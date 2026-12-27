@@ -13,7 +13,11 @@ lean -DwarningAsError=true --run Visibility.lean > "$work/visibility.tsv" || {
 diff -u vectors/visibility.tsv "$work/visibility.tsv"
 
 # Keep TLC state, crash traces and generated modules out of the checkout.
-cp Visibility.tla Visibility.cfg "$work"
-cd "$work"
-tlc -workers 1 Visibility.tla | tee tlc.log
-grep -Fxq 'Model checking completed. No error has been found.' tlc.log
+for model in Visibility Transaction Retention; do
+    cp "$model.tla" "$model.cfg" "$work"
+    (
+        cd "$work"
+        tlc -workers 1 "$model.tla" | tee tlc.log
+        grep -Fxq 'Model checking completed. No error has been found.' tlc.log
+    )
+done

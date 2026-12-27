@@ -1,14 +1,28 @@
 # Zerolith DB
 
 This repository bootstraps verification for a branchable PostgreSQL-compatible database.
-The only Rust code is a one-key visibility fixture. There is no server, persistent
-storage, network protocol or durability guarantee yet.
+The Rust fixtures exercise branch visibility and commit recovery. The database
+contracts describe the intended behavior. There is no server, persistent storage,
+wire protocol or production durability guarantee yet.
+
+## Database contracts
+
+| AEL source | Contract | Current evidence |
+| --- | --- | --- |
+| [Transactions](.ael/transactions.k) | READ COMMITTED captures a view for each ordinary SELECT. Private writes override the view. Commit publishes the whole batch. | [Transaction.tla](formal/Transaction.tla) interleaves a two-row writer with a reader, commit, abort and a fresh statement. |
+| [Branches](.ael/branches.k) | Fork pins the parent cut, including committed changes awaiting upload. Dropping an ancestor retains dependencies of live descendants. | [Retention.tla](formal/Retention.tla) checks that a grandchild still masks a deleted value when WAL, checkpoint and drop operations interleave. |
+| [Commit and recovery](.ael/commit.k) | One database orders branch events and commits. Acknowledgement follows durability and publication. Local mode assumes disk survival. Three-node mode requires durable majority agreement. | [Commit fixture](crates/verification/tests/commit.rs) checks one simulated log and concurrent single-key histories. |
+| [Visibility](.ael/visibility.k) | Each child inherits a snapshot and can override it with a value or tombstone. | Lean, TLC, Rust, Verus, Kani, Miri, Loom, proptest, cargo-fuzz and PostgreSQL exercise complementary parts of this example. |
+
+Run `ael vet` for declared gaps. The finite models do not establish the behavior
+of a future engine. Storage faults, replica elections and a live SQL server
+need separate integration tests.
 
 ## Start here
 
 Use an unprivileged account on x86-64 Linux with Git and Nix (flakes and nix-command enabled).
 The first setup needs network access. The flake provides AEL, Lean, TLC, PostgreSQL,
-Rustup, cargo-mutants and lint tools. Rustup installs the toolchains under your account.
+Rustup, Verus, cargo-fuzz, cargo-mutants and lint tools. Rustup installs the toolchains under your account.
 Kani downloads its own compiler and CBMC bundle on first use.
 
 ```sh
@@ -24,8 +38,30 @@ The checks can also run independently.
 | Command | Evidence |
 | --- | --- |
 | `tools/verify quick` | AEL bindings and pins, shell and workflow lint, Rust formatting and Clippy, Lean proofs and generated cases, TLC, Rust tests, PostgreSQL |
-| `tools/verify proofs` | Kani checks the Rust function for all optional byte values. Miri runs the vector test and its parser. |
+| `tools/verify proofs` | Verus proves the postcondition directly on Rust’s `visible` function. Kani checks it for all optional byte values. Miri runs the vector test and its parser. |
 | `tools/verify mutations` | cargo-mutants replaces the return value of `visible` in temporary copies and runs the tests. See `mutants.out/` for results. |
+
+## Faults and replay
+
+`tools/verify simulation` runs the commit integration tests also included in
+`quick`. Each of 64 seeds schedules overlapping reads, a pre-sync disk failure,
+a lost response after durability and crashes after acknowledgement. Recovery
+rebuilds volatile state from the synchronized log prefix. Porcupine checks
+whether the client history admits a legal single-key order. An unknown outcome
+can mean success or failure until a read rules one out. Negative tests reject
+stale reads after success and missing or reordered records. This is a bounded
+Jepsen-style history check without a live Jepsen cluster.
+
+```sh
+ZEROLITH_SEED=42 tools/verify simulation
+tools/verify fuzz
+```
+
+The fuzz gate runs 10,000 inputs against four reusable branch slots with a
+fixed seed. It compares each operation to an eager-copy oracle. Replay any
+failure with `cargo +nightly-2026-12-20 fuzz run visibility <artifact-path>`
+using the path reported under `fuzz/artifacts/visibility/`. Preserve a minimized
+counterexample as a regression before fixing it.
 
 ## One contract across tools
 

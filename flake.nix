@@ -22,7 +22,8 @@
       packages.${system}.ael = ael;
       devShells.${system}.default = pkgs.mkShell {
         packages = with pkgs; [
-          ael rustup lean4 tlaplus postgresql_18 cargo-mutants
+          ael rustup lean4 tlaplus postgresql_18 cargo-mutants cargo-fuzz
+          jq (pkgs.callPackage ./nix/verus.nix { })
           git curl cacert patchelf shellcheck actionlint
         ];
         AEL_NO_DAEMON = "1";

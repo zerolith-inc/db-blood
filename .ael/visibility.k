@@ -27,12 +27,13 @@ ael.Component("visibility") {
 }
 
 impl.Bind(ref.component("visibility")) {
-    owns = [impl.glob("crates/verification/src/**")]
+    owns = [impl.glob("crates/verification/src/**"), impl.glob("fuzz/fuzz_targets/**")]
     code = [impl.symbol("visible", file = "crates/verification/src/lib.rs")]
 }
 
 impl.Bind(ref.invariant("snapshot_isolation")) {
     verified_by = [
+        impl.file("fuzz/fuzz_targets/visibility.rs", purpose = "Compare nested fork reads with eager copies after every operation."),
         impl.file("formal/Visibility.tla", purpose = "Check ParentIsolation after each parent write."),
         impl.file("formal/Visibility.cfg", purpose = "Enable the fork and isolation properties."),
         impl.symbol("fork_during_publication", file = "crates/verification/src/tests.rs"),
@@ -42,6 +43,8 @@ impl.Bind(ref.invariant("snapshot_isolation")) {
 
 impl.Bind(ref.invariant("delete_hides_base")) {
     verified_by = [
+        impl.file("tools/verus", purpose = "Require a Verus proof of the fork_visibility postcondition on the Rust implementation."),
+        impl.file("fuzz/fuzz_targets/visibility.rs", purpose = "Exercise deletions and subsequent writes on ancestors."),
         impl.file("formal/Visibility.lean", purpose = "Prove deletion hides every base and generate executable cases."),
         impl.file("formal/Visibility.tla", purpose = "Check DeleteHidesBase after every reachable transition."),
         impl.file("formal/Visibility.cfg", purpose = "Include the deletion invariant in the TLC run."),

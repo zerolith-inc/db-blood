@@ -1,0 +1,111 @@
+import ael
+import ael.ref
+import ael.impl
+
+ael.Requirement("recover_committed_prefix") {
+    title = "Recover the committed prefix"
+    statement = "Recovery preserves every acknowledged transaction in database order within the configured failure budget."
+    description = "A later transaction can overwrite a key. The recovered history must still contain the earlier commit."
+}
+
+ael.Invariant("durable_before_ack") {
+    title = "Durability before success"
+    statement = "The database acknowledges a transaction only after durable commit and atomic publication to subsequent readers."
+    scope = [ref.component("commit")]
+}
+
+ael.Invariant("register_order") {
+    title = "Single key real-time order"
+    statement = "Completed autocommit reads and writes on one branch and key admit a sequential history respecting real-time precedence."
+    description = "Overlapping operations can take either legal order. A dropped response leaves the commit outcome unknown. This guarantee does not imply serializability across statements."
+    scope = [ref.component("commit")]
+}
+
+ael.Component("commit") {
+    title = "Commit and recovery"
+    statement = "One database orders commits and branch operations through a single leader across all its branches."
+    satisfies = [ref.requirement("recover_committed_prefix")]
+    preserves = [ref.invariant("durable_before_ack"), ref.invariant("register_order")]
+}
+
+ael.Assumption("surviving_log") {
+    title = "Durable media survives"
+    statement = "Synchronized WAL survives process failure on one host or the loss of one replica in a three-node group."
+    if_broken = "Losing the sole disk or a majority can lose committed data beyond the last externally recoverable position."
+}
+
+ael.Decision("database_commit_order") {
+    title = "Database-wide commit order"
+    statement = "One fenced leader assigns increasing database-local versions to commits, forks, drops and checkpoint publications."
+    rationale = "A single order makes the fork and its retention pin indivisible while allowing concurrent execution on different branches."
+    governs = [ref.component("commit")]
+    motivated_by = [ref.requirement("recover_committed_prefix")]
+    assumes = [ref.assumption("surviving_log")]
+}
+
+ael.State(ref.component("commit"), "history") {
+    title = "Ordered durability log"
+    statement = "The log records branch identity and transaction boundaries so recovery can distinguish the committed prefix from tentative entries."
+    form = "log"
+    persistence = "disk"
+    concurrency = "append_only"
+    description = "Local mode synchronizes a WAL on the host. HA mode also requires consensus and durable storage on a majority of three independent replicas."
+}
+
+ael.Operation(ref.component("commit"), "publish") {
+    title = "Publish committed changes"
+    statement = "The leader validates constraints, commits the entire batch durably, publishes its version and then reports success."
+    pre = ["The writer holds current authority and has validated the target branch identity and conflict conditions."]
+    post = [
+        "All row, index and transactional catalog changes are visible together at one version.",
+        "A later statement on the same branch cannot observe an older prefix.",
+        "S3 upload is asynchronous and does not determine the commit outcome."
+    ]
+    errors = {
+        rejected = "A definitive abort exposes no changes. A failed write is definitive only if commitment is impossible."
+        unknown = "After response loss the caller cannot infer rollback. Retrying a non-idempotent transaction may apply it twice."
+        unavailable = "Without current authority, stop acknowledging writes and serving fresh reads."
+    }
+    writes = [ref.component("commit").state("history")]
+    preserves = [ref.invariant("durable_before_ack"), ref.invariant("register_order")]
+}
+
+ael.Operation(ref.component("commit"), "recover") {
+    title = "Restore committed state"
+    statement = "Recovery installs a validated checkpoint and replays complete committed entries beyond its coverage in version order."
+    reads = [ref.component("commit").state("history")]
+    pre = ["Select a published checkpoint or the initial empty state and establish the authoritative commit boundary."]
+    post = [
+        "Replay restores the same rows, catalog, indexes, live branches and retention pins on every restart.",
+        "Ignore uncommitted suffixes and unpublished objects. Resolve committed transactions even when their client response was lost."
+    ]
+    errors = { incomplete = "Fail closed if any required committed history is unavailable or corrupt." }
+}
+
+impl.Bind(ref.component("commit")) {
+    owns = [impl.glob("crates/verification/tests/commit.rs")]
+}
+
+impl.Bind(ref.invariant("durable_before_ack")) {
+    verified_by = [
+        impl.symbol("simulate_commit_faults", file = "crates/verification/tests/commit.rs"),
+        impl.symbol("reject_invalid_recovery", file = "crates/verification/tests/commit.rs")
+    ]
+    unverified = [impl.Gap { reason = "The simulation models durability. Real fsync, quorum persistence, torn writes and leader fencing need an engine." }]
+}
+
+impl.Bind(ref.invariant("register_order")) {
+    verified_by = [
+        impl.symbol("simulate_commit_faults", file = "crates/verification/tests/commit.rs"),
+        impl.symbol("reject_invalid_histories", file = "crates/verification/tests/commit.rs"),
+        impl.file("crates/verification/tests/commit.rs", purpose = "Pin the register transition oracle and fault scheduler together with the histories.")
+    ]
+    unverified = [impl.Gap { reason = "A deployed replicated server could return stale reads during elections. Real cluster histories are pending." }]
+}
+
+ael.Config(ref.component("commit"), "durability") {
+    title = "Commit durability mode"
+    statement = "Local mode requires WAL synchronization and replicated mode additionally requires majority agreement on durable records."
+    values = ["local", "replicated"]
+    set_at = "boot"
+}
