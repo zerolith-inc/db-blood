@@ -3,8 +3,9 @@
 [実装マイルストーン](docs/milestones.md) · [Phase 1 確認用仕様（日本語）](docs/phase-1.md) · [PostgreSQL互換性の詳細と実測例](docs/postgres-compatibility.md) · [実装前の検証範囲と境界例](docs/verification-map.md)
 
 Zerolith DB is a self-hosted, branchable PostgreSQL-compatible database project in **Blood**.
-The executable currently checks single-key visibility after a fork. The SQL server, storage engine
-and management CLI are still at the specification stage.
+The [local KV engine](docs/local-kv.md) supports atomic batches, historical point and
+range reads and recovery from a write-ahead log. The default executable still runs
+the fork visibility reference. Branch management, SQL and the CLI are planned.
 
 ## Start here
 
@@ -34,6 +35,7 @@ The release build checks every field against the Lean output.
 | Run inside `nix develop` | Coverage |
 | --- | --- |
 | `tools/verify blood` | Workspace lint, VM replay, native I/O, 256 byte cases and release output |
+| `tools/verify kv` | Build the release KV probe, interrupt writers, reopen twice and check damaged logs. Also runs in `blood`. |
 | `tools/verify inventory` | [実装開始の条件と検証一覧](docs/preflight.md) · Check all AEL assignments without running experiments |
 | `tools/verify quick` | Blood, AEL, lint, Lean, TLC, Alloy, Z3, generated histories, file recovery and PostgreSQL |
 | `tools/verify simulation` | Kill a file writer at 13 boundaries and replay traces against TLA+ |
@@ -62,7 +64,7 @@ See [検証手法の選び方と限界](docs/verification-tools.md) and the sepa
 | [Isolation and locks](.ael/isolation.k) | Four isolation names, lock conflicts, rechecks and timeout behavior. | [Reference schedules](formal/postgres/isolation.py) on independent connections. |
 | [ORM workloads](.ael/orm_reference.k) | Native migrations, relations, rollback and reconnect. | [Five PostgreSQL clients](docs/orm-reference.md) with captured SQL and an independent check of generated constraints. |
 | [Fork order](.ael/fork_order.k) | Distinguish fork request, publication and parent acknowledgement. | [Two-row interleavings](formal/ForkOrder.tla). |
-| [Local replay](.ael/recovery_order.k) | Distinguish surviving log records, sync, publication and acknowledgement. | [Two local batches and repeated restart](formal/RecoveryOrder.tla). |
+| [Local replay](.ael/recovery_order.k) | Distinguish surviving log records, sync, publication and acknowledgement. | [Two local batches and repeated restart](formal/RecoveryOrder.tla), [Blood process tests](tools/kv-recovery). |
 | [PostgreSQL](.ael/postgres.k) | Wire sessions, SQL, catalogs, privileges and nine client workflows. | Reference server only. |
 | [Agent workspaces](.ael/control.k) | Tenant isolation, CLI, API, branch grants, TTL, request replay and activity. | [Dispatch and expiry](formal/Admission.tla) and [history window laws](formal/HistoryWindow.lean). Server checks pending. |
 | [Key order](.ael/key_order.k) | Ordered composite keys and null placement. | [Lean framing laws](formal/KeyOrder.lean) and [PostgreSQL ordering and COPY checks](formal/postgres/transfer.py). |
@@ -70,7 +72,7 @@ See [検証手法の選び方と限界](docs/verification-tools.md) and the sepa
 | [Branch oracle](.ael/branch_oracle.k) | Forks, pins, collection and two-sided diffs. | [Independent full-copy and delta models](formal/branch_oracle.py). |
 | [Quorum](.ael/quorum.k) | Majority durability, promotion and rejoining. | [Three members, one leadership change](formal/Quorum.tla). |
 | [Query oracles](.ael/query_oracles.k) | Relational rewrites and serial witnesses. | [Bag comparisons and observed histories](formal/postgres/query_oracles.py). |
-| [Storage](.ael/storage.k) | Versioned WAL, immutable sorted runs, range reads and cache eviction. | Pending physical storage tests. |
+| [Storage](.ael/storage.k) | Versioned WAL, immutable sorted runs, range reads and cache eviction. | Local WAL and memory index tested. Immutable runs and object storage pending. |
 | [Self-hosting](.ael/host.k) | Blood implementation, deployment profiles, archive restore and compute lifecycle. | Pending real process and storage tests. |
 | [Transactions](.ael/transactions.k) | READ COMMITTED captures a view for each ordinary SELECT. Private writes override the view. Commit publishes the whole batch. | [Transaction.tla](formal/Transaction.tla) interleaves a two-row writer with a reader, commit, abort and a fresh statement. |
 | [Branches](.ael/branches.k) | Fork pins the parent cut, including committed changes awaiting upload. Dropping an ancestor retains dependencies of live descendants. | [Retention.tla](formal/Retention.tla) checks that a grandchild still masks a deleted value when WAL, checkpoint and drop operations interleave. |
@@ -141,6 +143,9 @@ or declaration hash change (even a reordered call in a test) fails the baseline
 check. Repinning alone cannot approve a replacement. Review its inputs and
 negative controls before updating the verifier.
 
-PostgreSQL 18 application behavior is the compatibility target throughout development.
-Internal Blood APIs can change together with their callers. From the first release,
-track compatibility of published interfaces and persisted formats across upgrades.
+Target the latest stable PostgreSQL application behavior, currently pinned to
+PostgreSQL 18 for this project. Review and update the reference before changing
+major versions. Until the first stable Zerolith DB release, our own APIs and disk
+formats can change without backward compatibility. Keep regression coverage
+throughout development. From stable release onward, track compatibility of
+published interfaces and persisted formats across upgrades.
