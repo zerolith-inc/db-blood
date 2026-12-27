@@ -7,7 +7,7 @@ fn lean_vectors() {
         (field != "none").then(|| field.parse().expect("expected a byte or none"))
     }
 
-    let vectors = include_str!("../../../formal/vectors/visibility.tsv");
+    let vectors = include_str!("../../../../../formal/vectors/visibility.tsv");
     assert_eq!(vectors.lines().count(), 12);
     for row in vectors.lines() {
         let [base, op, argument, expected] = row.split('\t').collect::<Vec<_>>()[..] else {

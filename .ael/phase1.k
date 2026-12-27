@@ -104,6 +104,7 @@ ael.Flow("phase_one_acceptance") {
     mode = "pipeline"
     steps = [
         ref.flow("before_implementation"),
+        ref.flow("blood_reference"),
         "Build the Blood product from a pinned toolchain on clean Linux. Start a local store without a managed service. Check local psql, branch creation, isolated writes and restart.",
         ref.flow("pg_reference"), ref.flow("orm_reference"), ref.flow("expression_cases"), ref.flow("contention_cases"), ref.flow("portal_cases"),
         ref.flow("ddl_cut_acceptance"), ref.flow("client_matrix"), ref.flow("isolation_cases"), ref.flow("retained_fork_recovery"),

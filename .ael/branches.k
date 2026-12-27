@@ -147,7 +147,7 @@ impl.Bind(ref.invariant("branch_cut")) {
     verified_by = [
         impl.file("formal/Visibility.tla", purpose = "Check the value at the fork step and isolation after a parent update."),
         impl.file("formal/Visibility.cfg", purpose = "Select ForkCapturesParent and ParentIsolation."),
-        impl.file("fuzz/fuzz_targets/visibility.rs", purpose = "Compare nested snapshot values against independent eager copies.")
+        impl.file("verification/rust/fuzz/fuzz_targets/visibility.rs", purpose = "Compare nested snapshot values against independent eager copies.")
     ]
     unverified = [impl.Gap { reason = "The visibility example covers one key. A catalog, schema, indexes and concurrent fork publication still need integration tests." }]
 }

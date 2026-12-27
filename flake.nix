@@ -1,11 +1,14 @@
 {
-  description = "Zerolith DB verification environment";
+  description = "Zerolith DB in Blood";
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
   outputs = { nixpkgs, ... }:
     let
       system = "x86_64-linux";
       pkgs = import nixpkgs { inherit system; };
+      blood = pkgs.callPackage ./nix/blood.nix { };
+      # Blood links native tests with Clang, the LLVM linker and GNU startup objects.
+      bloodCC = pkgs.clang.override { bintools = pkgs.llvmPackages.bintools; };
       ormModules = pkgs.importNpmLock.buildNodeModules {
         npmRoot = ./formal/postgres/orm;
         inherit (pkgs) nodejs;
@@ -24,21 +27,48 @@
         installPhase = "install -Dm755 ael $out/bin/ael";
       };
     in {
-      packages.${system}.ael = ael;
-      devShells.${system}.default = pkgs.mkShell {
-        packages = with pkgs; [
-          ael rustup lean4 tlaplus alloy6 postgresql_18 cargo-mutants cargo-fuzz
-          (python3.withPackages (p: [ p.psycopg p.sqlalchemy p.alembic p.django ]))
-          (ruby.withPackages (p: [ p.activerecord p.pg ]))
-          nodejs prisma prisma-engines
-          jq (pkgs.callPackage ./nix/verus.nix { })
-          git curl cacert patchelf shellcheck actionlint
-        ];
-        ZDB_ORM_MODULES = "${ormModules}/node_modules";
-        AEL_NO_DAEMON = "1";
-        shellHook = ''
-          export PATH="$PATH:''${CARGO_HOME:-$HOME/.cargo}/bin"
-        '';
+      packages.${system} = {
+        inherit ael blood;
+        default = pkgs.stdenv.mkDerivation {
+          pname = "zerolith";
+          version = "0.1.0";
+          src = ./.;
+          nativeBuildInputs = [ blood bloodCC ];
+          BLOOD_CC = "${bloodCC}/bin/clang";
+          buildPhase = ''
+            export HOME=$TMPDIR
+            blood check
+            blood build --release -o zerolith
+            ./zerolith > visibility.tsv
+            diff -u formal/vectors/visibility.tsv visibility.tsv
+          '';
+          installPhase = "install -Dm755 zerolith $out/bin/zerolith";
+          meta.mainProgram = "zerolith";
+        };
+      };
+      devShells.${system} = {
+        default = pkgs.mkShell {
+          packages = with pkgs; [
+            ael blood bloodCC lean4 tlaplus alloy6 postgresql_18
+            (python3.withPackages (p: [ p.psycopg p.sqlalchemy p.alembic p.django ]))
+            (ruby.withPackages (p: [ p.activerecord p.pg ]))
+            nodejs prisma prisma-engines
+            jq
+            git curl cacert patchelf shellcheck actionlint
+          ];
+          BLOOD_CC = "${bloodCC}/bin/clang";
+          ZDB_ORM_MODULES = "${ormModules}/node_modules";
+          AEL_NO_DAEMON = "1";
+        };
+        rust-reference = pkgs.mkShell {
+          packages = with pkgs; [
+            rustup cargo-mutants cargo-fuzz jq git shellcheck
+            (pkgs.callPackage ./verification/rust/verus.nix { })
+          ];
+          shellHook = ''
+            export PATH="$PATH:''${CARGO_HOME:-$HOME/.cargo}/bin"
+          '';
+        };
       };
     };
 }

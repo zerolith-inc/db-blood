@@ -1,6 +1,6 @@
 # Zerolith DB
 
-- Build the Phase 1 product in Blood. Keep Rust as verification fixtures. Follow the AEL acceptance flows in .ael/phase1.k and keep the Japanese review guide in docs/phase-1.md aligned with the contracts.
+- Build the Phase 1 product in the root Blood package. Keep Cargo and Rust-only comparison fixtures under verification/rust in their own Nix shell and CI job. Do not add a Rust dependency to the default build or tests. Follow the AEL acceptance flows in .ael/phase1.k and keep the Japanese review guide in docs/phase-1.md aligned with the contracts.
 - Preserve PostgreSQL 18 application behavior by default. Resolve ambiguity on the pinned server, keep a minimal regression and consult Itsuki before accepting a material compatibility tradeoff.
 - Use the Nix environment and verification commands in README.md. Keep the repository runnable without a managed service.
 - Start a behavior change with its AEL requirement and invariant. Use Lean for pure laws, TLA+ for ordering, and PostgreSQL as the oracle for supported SQL behavior. Keep each model small and state what it covers.

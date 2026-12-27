@@ -10,7 +10,7 @@ ael.Requirement("self_host") {
 
 ael.Decision("blood_engine") {
     title = "Implement Phase 1 in Blood"
-    statement = "Use Blood for the initial server, SQL engine, storage, replication, management API and CLI. Keep Rust fixtures as independent verification tools."
+    statement = "Use Blood for the initial server, SQL engine, storage, replication, management API and CLI. Make the root package, default Nix shell, test, build and release commands Blood-native. Isolate Rust-only comparison fixtures in a separate workspace and CI job."
     rationale = "Deliver one self-hosted product while interest in Blood is timely. Keep the contracts, models, regression inputs and PostgreSQL oracle portable if the language changes."
     governs = [
         ref.component("host"), ref.component("postgres"), ref.component("control"),

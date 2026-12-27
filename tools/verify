@@ -1,67 +1,66 @@
 #!/usr/bin/env bash
-# Run inside the repository's Nix shell.
+# Run inside the default Blood development shell.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-export PATH="$PWD/target/verification-tools/bin:$PATH"
-miri=nightly-2026-12-20
-kani_version=0.68.0
+mkdir -p target/evidence
 
-setup() {
-    # rustup reads rust-toolchain.toml for the main compiler and components.
-    cargo --version
-    if ! rustup run "$miri" cargo miri --version >/dev/null 2>&1 ||
-       ! rustup component list --installed --toolchain "$miri" | grep -Fx rust-src >/dev/null; then
-        rustup toolchain install "$miri" --profile minimal --component rust-src,miri --no-self-update
+blood_test() {
+    local name=$1 minimum=$2 cases=$3 report="target/evidence/blood-$1.json"
+    local engine=native sanitizer=none
+    case "$name" in
+        vm|fuzz) engine=vm ;;
+        guard) engine=guarded ;;
+        asan|tsan|ubsan) sanitizer=$name ;;
+    esac
+    shift 3
+    if ! blood test --json "$@" >"$report" || ! jq -e \
+        --arg engine "$engine" --arg sanitizer "$sanitizer" \
+        --argjson minimum "$minimum" --argjson cases "$cases" '
+        .ok and .sanitizer == $sanitizer and .failed == 0 and .skipped == 0 and .refused == 0 and
+        .picked >= $minimum and .passed == .picked and
+        (.choices | length) == .picked and
+        all(.choices[]; .observation.engine == $engine and .observation.stop == "Complete" and
+            .observation.ran == .cases and .observation.ran >= $cases)
+    ' "$report" >/dev/null; then
+        cat "$report" >&2
+        return 1
     fi
-    cargo +"$miri" miri setup
-    if ! cargo install --list | grep -Fx "kani-verifier v$kani_version:" >/dev/null; then
-        cargo install --locked --root "$PWD/target/verification-tools" --version "=$kani_version" kani-verifier
-    fi
-    # The Kani proxy installs its matching CBMC bundle on first invocation.
-    cargo kani --version | grep -F "Kani Rust Verifier $kani_version "
-    cargo fetch --locked
-    tools/verus setup
-    tools/fuzz setup
+    jq -r --arg name "$name" '"Blood \($name): \(.passed) tests, \([.choices[].observation.ran] | add) cases"' "$report"
+}
+
+blood_checks() {
+    blood --version
+    blood check
+    blood lint
+    blood_test vm 3 1 --engine vm
+    blood_test native 2 1 --engine native --skip-tag generated
+    blood_test bytes 1 256 --engine native --tag bytes --seeds 256
+    blood build --release -o target/zerolith
+    target/zerolith >target/evidence/blood-visibility.tsv
+    diff -u formal/vectors/visibility.tsv target/evidence/blood-visibility.tsv
+}
+
+stress() {
+    local mode
+    for mode in guard asan tsan ubsan; do
+        blood_test "$mode" 2 1 --skip-tag generated "--$mode"
+    done
+    blood_test fuzz 1 10000 --tag generated --fuzz 10000
 }
 
 quick() {
     actionlint .github/workflows/verify.yml
-    shellcheck tools/verify tools/postgres tools/verus tools/fuzz formal/check.sh
+    shellcheck tools/verify tools/postgres formal/check.sh
     ael check --strict
-    cargo fmt --all -- --check
-    cargo clippy --workspace --all-targets --locked -- -D warnings
-    cargo fmt --manifest-path fuzz/Cargo.toml -- --check
-    cargo clippy --manifest-path fuzz/Cargo.toml --all-targets --locked -- -D warnings
+    blood_checks
     bash formal/check.sh
-    cargo test --workspace --locked
     tools/postgres
 }
 
-proofs() (
-    local work
-    work=$(mktemp -d)
-    trap 'rm -rf "$work"' EXIT
-    tools/verus check
-    cargo kani --lib --output-format terse | tee "$work/kani"
-    grep -Fq "Checking harness visibility_laws..." "$work/kani"
-    grep -Fq "VERIFICATION:- SUCCESSFUL" "$work/kani"
-    CARGO_TARGET_DIR="$work/build" cargo +"$miri" miri test --lib --locked tests::lean_vectors -- --exact | tee "$work/miri"
-    grep -Fq "test result: ok. 1 passed; 0 failed; 0 ignored;" "$work/miri"
-)
-
-mutations() {
-    cargo mutants --file crates/verification/src/lib.rs -F 'replace visible ->' --cargo-arg=--locked
-    test -s mutants.out/caught.txt
-    test ! -s mutants.out/unviable.txt
-}
-
 case "${1:-all}" in
-    setup) setup ;;
+    blood) blood_checks ;;
     quick) quick ;;
-    proofs) proofs ;;
-    mutations) mutations ;;
-    fuzz) tools/fuzz check ;;
-    simulation) cargo test --locked --test commit -- --nocapture ;;
-    all) quick; proofs; tools/fuzz check; mutations ;;
-    *) echo "Usage: tools/verify [setup|quick|proofs|fuzz|simulation|mutations|all]" >&2; exit 2 ;;
+    stress) stress ;;
+    all) quick; stress ;;
+    *) echo "Usage: tools/verify [blood|quick|stress|all]" >&2; exit 2 ;;
 esac

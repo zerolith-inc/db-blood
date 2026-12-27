@@ -104,22 +104,22 @@ ael.Operation(ref.component("commit"), "recover") {
 }
 
 impl.Bind(ref.component("commit")) {
-    owns = [impl.glob("crates/verification/tests/commit.rs")]
+    owns = [impl.glob("verification/rust/crates/verification/tests/commit.rs")]
 }
 
 impl.Bind(ref.invariant("durable_before_ack")) {
     verified_by = [
-        impl.symbol("simulate_commit_faults", file = "crates/verification/tests/commit.rs"),
-        impl.symbol("reject_invalid_recovery", file = "crates/verification/tests/commit.rs")
+        impl.symbol("simulate_commit_faults", file = "verification/rust/crates/verification/tests/commit.rs"),
+        impl.symbol("reject_invalid_recovery", file = "verification/rust/crates/verification/tests/commit.rs")
     ]
     unverified = [impl.Gap { reason = "The simulation models durability. Real fsync, quorum persistence, torn writes and leader fencing need an engine." }]
 }
 
 impl.Bind(ref.invariant("register_order")) {
     verified_by = [
-        impl.symbol("simulate_commit_faults", file = "crates/verification/tests/commit.rs"),
-        impl.symbol("reject_invalid_histories", file = "crates/verification/tests/commit.rs"),
-        impl.file("crates/verification/tests/commit.rs", purpose = "Pin the register transition oracle and fault scheduler together with the histories.")
+        impl.symbol("simulate_commit_faults", file = "verification/rust/crates/verification/tests/commit.rs"),
+        impl.symbol("reject_invalid_histories", file = "verification/rust/crates/verification/tests/commit.rs"),
+        impl.file("verification/rust/crates/verification/tests/commit.rs", purpose = "Pin the register transition oracle and fault scheduler together with the histories.")
     ]
     unverified = [impl.Gap { reason = "A deployed replicated server could return stale reads during elections. Real cluster histories are pending." }]
 }
