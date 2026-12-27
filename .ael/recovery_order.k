@@ -1,0 +1,37 @@
+import ael
+import ael.ref
+import ael.impl
+
+ael.Invariant("local_replay_prefix") {
+    title = "Whole local batches across restarts"
+    statement = "Every fresh local head reflects an ordered prefix of complete synchronized commits. Recovery includes every synchronized commit exactly once, including those never published or acknowledged before the crash."
+    description = "A valid surviving local commit record beyond the last confirmed sync must itself be synchronized before recovery exposes it. A partial batch never advances the commit boundary. A client timeout alone cannot establish the outcome."
+    scope = [ref.component("commit")]
+}
+
+ael.Flow("local_recovery_cases") {
+    title = "Recover local WAL at every commit boundary"
+    statement = "With surviving media in local or single_s3, distinguish written bytes, complete local commit records, confirmed synchronization, live publication, reply transmission and client receipt. ACK here is transaction success, not statement completion inside an open transaction."
+    mode = "pipeline"
+    steps = [
+        "On one branch start with an empty table indexed on label. A inserts (1, a), (2, a) and B inserts (3, b), (4, b) in that commit order. Check ordered effects by transaction identity, row scan and index scan. Exercise independent syncs and a group sync. Interleave reads and allow the replies to different sessions in either order.",
+        "Interrupt after either row, after each commit record, after sync, after publication, at a lost reply and after client success. Until publication readers may still see the previous prefix. Send success only after atomic publication of a synchronized batch.",
+        "Before sync returns, exercise both loss and survival of each possible contiguous tail. On restart validate the longest complete prefix of local commit records and synchronize it before exposure. Drop only a suffix proved tentative. For A followed by B allow neither, A, or A and B as permitted by the surviving records and the last successful sync, never B alone.",
+        "Inject short writes, disk full and failed sync. Do not advance confirmed durability on failure. If commitment is still possible, stop publication of the affected batch and resolve its fate by recovery. A definite abort must stay absent. Never automatically retry SQL on an unknown outcome.",
+        "Lose the reply to A and acknowledge B. Crash after replaying A but before replaying B, restart to completion and restart again. Withhold service until replay is complete. Require both batches exactly once, even after repeated restarts without new writes.",
+        "Remove or corrupt a required record, introduce a gap or make the authoritative boundary unverifiable. Refuse readiness and preserve the source for repair. Do not infer a safe truncation point from the last readable frame alone."
+    ]
+    satisfies = [ref.requirement("recover_committed_prefix")]
+    preserves = [ref.invariant("durable_before_ack"), ref.invariant("local_replay_prefix")]
+}
+
+impl.Bind(ref.flow("local_recovery_cases")) {
+    verified_by = [
+        impl.file("formal/RecoveryOrder.tla", purpose = "Explore two local batches, interrupted writes, surviving tails, separate or grouped synchronization, publication, lost replies and repeated replay of intact prefixes."),
+        impl.file("formal/RecoveryOrder.cfg", purpose = "Check the synchronization floor, ordered whole effects, reply ordering and recovery completion under fair recovery steps between failures.")
+    ]
+}
+
+impl.Bind(ref.invariant("local_replay_prefix")) {
+    unverified = [impl.Gap { reason = "Exercise real WAL framing, proof of the required boundary, corrupt or reordered bytes, I/O errors, process kills, index and row equivalence and client observations on Blood. Replicated authority needs separate evidence." }]
+}

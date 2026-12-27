@@ -6,6 +6,11 @@
     let
       system = "x86_64-linux";
       pkgs = import nixpkgs { inherit system; };
+      ormModules = pkgs.importNpmLock.buildNodeModules {
+        npmRoot = ./formal/postgres/orm;
+        inherit (pkgs) nodejs;
+        derivationArgs.npmFlags = [ "--ignore-scripts" ];
+      };
       ael = pkgs.stdenv.mkDerivation rec {
         pname = "ael";
         version = "0.3.0";
@@ -23,10 +28,13 @@
       devShells.${system}.default = pkgs.mkShell {
         packages = with pkgs; [
           ael rustup lean4 tlaplus postgresql_18 cargo-mutants cargo-fuzz
-          (python3.withPackages (p: [ p.psycopg ]))
+          (python3.withPackages (p: [ p.psycopg p.sqlalchemy p.alembic p.django ]))
+          (ruby.withPackages (p: [ p.activerecord p.pg ]))
+          nodejs prisma prisma-engines
           jq (pkgs.callPackage ./nix/verus.nix { })
           git curl cacert patchelf shellcheck actionlint
         ];
+        ZDB_ORM_MODULES = "${ormModules}/node_modules";
         AEL_NO_DAEMON = "1";
         shellHook = ''
           export PATH="$PATH:''${CARGO_HOME:-$HOME/.cargo}/bin"

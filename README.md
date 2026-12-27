@@ -19,6 +19,9 @@ Rust is used for independent checks. The commands below run those checks.
 | [Portals](.ael/portals.k) | Batches, response order and lifetime across savepoints and Sync. | [Protocol frames](formal/postgres/portals.py) and [finite SELECT portal model](formal/Portals.tla). |
 | [Sessions](.ael/sessions.k) | Savepoints, cursor lifetime, DDL visibility, prepared plans and extended protocol recovery. | [Session transcripts](formal/postgres/sessions.jsonl), [libpq cycles](formal/postgres/extended.py) and [a finite Sync model](formal/Extended.tla). |
 | [Isolation and locks](.ael/isolation.k) | Four isolation names, lock conflicts, rechecks and timeout behavior. | [Reference schedules](formal/postgres/isolation.py) on independent connections. |
+| [ORM workloads](.ael/orm_reference.k) | Native migrations, relations, rollback and reconnect. | [Five PostgreSQL clients](docs/orm-reference.md) with captured SQL and an independent check of generated constraints. |
+| [Fork order](.ael/fork_order.k) | Distinguish fork request, publication and parent acknowledgement. | [Two-row interleavings](formal/ForkOrder.tla). |
+| [Local replay](.ael/recovery_order.k) | Distinguish surviving log records, sync, publication and acknowledgement. | [Two local batches and repeated restart](formal/RecoveryOrder.tla). |
 | [PostgreSQL](.ael/postgres.k) | Wire sessions, SQL, catalogs, privileges and nine client workflows. | Reference server only. |
 | [Agent workspaces](.ael/control.k) | Tenant isolation, CLI, API, branch grants, TTL, request replay and activity. | Pending integration checks. |
 | [Storage](.ael/storage.k) | Versioned WAL, immutable sorted runs, range reads and cache eviction. | Pending physical storage tests. |
@@ -35,7 +38,8 @@ need separate integration tests.
 ## Start here
 
 Use an unprivileged account on x86-64 Linux with Git and Nix (flakes and nix-command enabled).
-The first setup needs network access. The flake provides AEL, Lean, TLC, PostgreSQL, Python with Psycopg,
+The first setup needs network access. The flake provides AEL, Lean, TLC, PostgreSQL, Python with Psycopg, Alembic, SQLAlchemy and Django,
+Ruby with Active Record, Node.js with Drizzle and Prisma,
 Rustup, Verus, cargo-fuzz, cargo-mutants and lint tools. Rustup installs the toolchains under your account.
 Kani downloads its own compiler and CBMC bundle on first use.
 
@@ -74,6 +78,11 @@ The type matrix uses a header per operation, followed by rows keyed by the
 left operand. Each cell stores a type OID, modifier and value, or an error
 marker, SQLSTATE and position. The verifier reconstructs every input from
 the ordered sample set and checks each matrix coordinate.
+
+The ORM checks create five private databases in that cluster. Nix provides
+the pinned client dependencies. Prisma generates its client and migration
+under the temporary directory. The server logs the SQL it receives for these
+fixtures. These statement traces are distinct from Simple Query responses.
 
 Review reference changes against the pinned PostgreSQL server before repinning.
 The fixture never replaces its expectations on a test run. Record candidate

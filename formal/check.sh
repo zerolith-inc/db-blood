@@ -19,7 +19,7 @@ lean -DwarningAsError=true --run Predicates.lean > "$work/predicates.tsv" || {
 diff -u vectors/predicates.tsv "$work/predicates.tsv"
 
 # Keep TLC state, crash traces and generated modules out of the checkout.
-for model in Visibility Transaction Retention Extended Portals; do
+for model in Visibility Transaction Retention Extended Portals ForkOrder RecoveryOrder; do
     cp "$model.tla" "$model.cfg" "$work"
     (
         cd "$work"
