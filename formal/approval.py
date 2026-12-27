@@ -18,9 +18,17 @@ class View:
 INITIAL = View()
 # An independent observation, including main-only cascade and unrelated row.
 PUBLISHED = View(("keep",), (1,), 10, 3, ("A",), "A", "review-A", 5)
+# Expected *terminal* outcomes, independent of response construction.
+# Denial happens before admission. Budget refusal is a label, not an HTTP code.
 REJECT = {
-    "source_edits_reverted", "target_edits_reverted", "policy", "revoked",
-    "expired", "failed_check", "masked_restore", "missing_identity_consent",
+    "source_edits_reverted": "409 stale_review",
+    "target_edits_reverted": "409 stale_review",
+    "policy": "409 stale_review",
+    "revoked": None,
+    "expired": "410 expired",
+    "failed_check": "409 conflict",
+    "masked_restore": "409 conflict",
+    "missing_identity_consent": "409 identity_consent_required",
 }
 
 
@@ -43,7 +51,7 @@ def exercise(change, remaining, stop, result_access, fault=None):
     limit = INITIAL.charged + remaining
     required = 2
     held = required if remaining >= required and change != "revoked" else 0
-    eligible = change not in REJECT
+    eligible = change == "ready"
     if fault == "compare values" and change == "target_edits_reverted":
         eligible = True
     log = []
@@ -57,12 +65,16 @@ def exercise(change, remaining, stop, result_access, fault=None):
     recorded = None
     if log:
         recorded = "published"
-    elif stop != "reserved" and change not in ("revoked", "ready"):
+    elif change == "ready" and stop != "reserved":
+        recorded = "budget refused"
+    elif stop != "reserved" and change != "revoked":
         recorded = "410 expired" if change == "expired" else "409 conflict"
         if change == "missing_identity_consent":
             recorded = "409 identity_consent_required"
         if change.endswith("_edits_reverted") or change == "policy":
             recorded = "409 stale_review"
+        if fault == "wrong expiry" and change == "expired":
+            recorded = "409 conflict"
         if fault == "forget conflict":
             recorded = None
     if fault == "record denial" and change == "revoked":
@@ -73,7 +85,9 @@ def exercise(change, remaining, stop, result_access, fault=None):
     # Before publication no new state was visible. Losing a reply after
     # publication and acknowledging it differ in what the client can prove.
     visible = replay(log, fault) if stop in ("lost_reply", "acknowledged") else INITIAL
-    receipt = recorded if stop == "acknowledged" else None
+    receipt = ("403 denied" if change == "revoked" else recorded) if stop == "acknowledged" else None
+    if fault == "wrong receipt" and receipt == "published":
+        receipt = "409 stale_review"
     view = replay(log, fault)
     if (stop in ("lost_reply", "acknowledged") and visible != view) or (
             receipt == "published" and view != PUBLISHED):
@@ -85,8 +99,14 @@ def exercise(change, remaining, stop, result_access, fault=None):
     expected = PUBLISHED if published else INITIAL
     if view != expected:
         raise AssertionError("atomic result")
-    if (change == "revoked" or stop == "reserved") and recorded is not None:
-        raise AssertionError("spurious record")
+    wanted = REJECT.get(change, "published" if remaining >= 2 else "budget refused")
+    if stop == "reserved":
+        wanted = None
+    if recorded != wanted:
+        raise AssertionError("decision mismatch")
+    first = ("403 denied" if change == "revoked" else wanted) if stop == "acknowledged" else None
+    if receipt != first:
+        raise AssertionError("initial reply")
 
     # The report is now expired. Replay the recorded result even when the
     # conditions for *publication* no longer hold. Request B has no such right.
@@ -96,16 +116,9 @@ def exercise(change, remaining, stop, result_access, fault=None):
         answer = "denied" if not allowed else (cached or "no prior decision")
         if not result_access and answer != "denied":
             raise AssertionError("revoked disclosure")
-        if result_access and request == "A" and stop != "reserved":
-            if change in ("source_edits_reverted", "target_edits_reverted", "policy"):
-                if answer != "409 stale_review":
-                    raise AssertionError("stale retry")
-            if change == "missing_identity_consent" and answer != "409 identity_consent_required":
-                raise AssertionError("consent retry")
-            if published and answer != "published":
-                raise AssertionError("lost decision")
-        if request != "A" and answer == "published":
-            raise AssertionError("wrong requester")
+        prior = wanted if request == "A" else None
+        if result_access and answer != (prior or "no prior decision"):
+            raise AssertionError("retry answer")
         if answer == "published":
             view = replay(log + [request], fault)
         if view != expected:
@@ -123,7 +136,8 @@ if __name__ == "__main__":
         ("skip cascade", "atomic result"), ("charge twice", "duplicated effect"),
         ("compare values", "atomic result"), ("publish reservation", "atomic result"),
         ("disclose cached", "revoked disclosure"), ("leak", "reservation"),
-        ("forget conflict", "consent retry"), ("record denial", "spurious record"),
+        ("forget conflict", "decision mismatch"), ("record denial", "decision mismatch"),
+        ("wrong receipt", "initial reply"), ("wrong expiry", "decision mismatch"),
     ]:
         for case in cases:
             try:
@@ -135,4 +149,4 @@ if __name__ == "__main__":
                 break
         else:
             raise AssertionError(f"surviving mutation: {fault}")
-    print("Approval: 216 schedules, 12 published, 8 counterexamples.")
+    print("Approval: 216 schedules, 12 published, 10 counterexamples.")

@@ -27,6 +27,7 @@ The release build checks every field against the Lean output.
 | Run inside `nix develop` | Coverage |
 | --- | --- |
 | `tools/verify blood` | Blood lint, VM and native tests, 256 byte cases and release output |
+| `tools/verify inventory` | [実装開始の条件と検証一覧](docs/preflight.md) · Check all AEL assignments without running experiments |
 | `tools/verify quick` | Blood, AEL, lint, Lean, TLC, Alloy, Z3, generated histories, file recovery and PostgreSQL |
 | `tools/verify simulation` | Kill a file writer at 13 boundaries and replay traces against TLA+ |
 | `tools/verify stress` | Native guard and sanitizer runs plus 10,000 VM histories |

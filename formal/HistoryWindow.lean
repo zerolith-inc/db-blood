@@ -56,3 +56,5 @@ example : ordinary 86402 defaultSeconds 2 ∧
   omega
 
 end HistoryWindow
+
+#print axioms HistoryWindow.preserve

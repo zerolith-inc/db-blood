@@ -118,6 +118,8 @@ def publish(objects, selected, candidate, fault):
 
 def sweep(objects, candidates, roots, fault):
     try:
+        if fault == "direct pins only":
+            roots = [r for r in roots if not isinstance(objects.get(r), tuple)]
         live = closure(objects, roots, fault)
         if fault != "skip revalidation":
             candidates = candidates - live
@@ -195,9 +197,12 @@ def collection(fault):
         garbage = objects.keys() - closure(objects, [selected])
         late = sweep(objects, garbage, [selected, "G"], fault)
         expect("mark then pin G", late, OLD | keep)
+        child = {"child-cut": ("G",)}
+        late = sweep(objects | child, garbage, [selected, "child-cut"], fault)
+        expect("mark then fork G", late, OLD | keep | child)
+        expect("late child view", restore(late, "G", fault), BEFORE)
         for order in permutations(("child", "reader")):
             pins = {"child": "child-cut", "reader": "G"}
-            child = {"child-cut": ("G",)}
             current = objects | child
             for release in (None, *order):
                 if release:
@@ -253,6 +258,7 @@ if __name__ == "__main__":
         ("trust dependencies", "wrong directory"),
         ("ignore generation", "stale B after A"),
         ("skip revalidation", "mark then pin G"),
+        ("direct pins only", "mark then fork G"),
     ]:
         try:
             check(mutation)

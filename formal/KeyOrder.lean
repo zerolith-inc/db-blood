@@ -151,3 +151,5 @@ example : readBinary true [253] = none := by decide
 example : readField false (readBinary false) [0] = none := by decide
 
 end KeyOrder
+
+#print axioms KeyOrder.pair_order

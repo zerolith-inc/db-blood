@@ -54,3 +54,5 @@ theorem rebuilt (keys cuts : List Nat) (base : Nat → Option (Option Nat))
   simp [readAt, stable cuts _ cut h]
 
 end RetainedIndex
+
+#print axioms RetainedIndex.rebuilt

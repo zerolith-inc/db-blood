@@ -1,5 +1,6 @@
 """Logical write accounting, bounded reference revision 1."""
 from dataclasses import dataclass
+from itertools import permutations
 from pathlib import Path
 from struct import pack
 
@@ -82,6 +83,8 @@ class Budget:
             rows = cost[0]
         if self.fault == "ignore spent":
             rows, size = total(held + [cost])
+        if self.fault == "either ledger":
+            rows, size = total((held or self.spent) + [cost])
         if rows > self.limit[0] or size > self.limit[1]:
             return "53400"
         if self.fault == "reject equality" and size == self.limit[1]:
@@ -185,9 +188,29 @@ def schedules(fault):
         expect(f"refused {second}", budget.counters(), counters)
 
 
+def combined(fault):
+    # Independent vector costs, all arrival orders. Verify every intermediate
+    # snapshot, including totals left unchanged by a refused third request.
+    vectors = {"insert_null": (1, 25), "sequence": (0, 25), "delete": (1, 9)}
+    for order in permutations(vectors):
+        for limit in (50, 58, 59, 60):
+            budget = Budget(2, limit, fault)
+            accepted = {}
+            for op in order:
+                fits = sum(b for _, b in accepted.values()) + vectors[op][1] <= limit
+                answer = budget.reserve(EFFECTS[op], independent=op == "sequence")
+                expect("combined ledgers", answer, "ok" if fits else "53400")
+                if fits:
+                    accepted[op] = vectors[op]
+                spent = accepted.get("sequence", ZERO)
+                reserved = [cost for name, cost in accepted.items() if name != "sequence"]
+                expect("combined balances", budget.counters(), (spent, total(reserved)))
+
+
 def check(fault=None):
     boundaries(fault)
     schedules(fault)
+    combined(fault)
 
 
 if __name__ == "__main__":
@@ -201,6 +224,7 @@ if __name__ == "__main__":
         ("discard on release", "release"),
         ("ignore earlier rows", "move_key after insert_null"),
         ("ignore spent", "insert_null after sequence"),
+        ("either ledger", "combined ledgers"),
     ]:
         try:
             check(mutation)

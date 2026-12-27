@@ -42,3 +42,5 @@ theorem release (spent held n cap : Nat) (within : spent + held ≤ cap) (owns :
   omega
 
 end Changes
+
+#print axioms Changes.transfer
