@@ -126,4 +126,10 @@ parent changes. A deletion masks the captured value.
 
 AEL pins the Blood package, compiler definition, tests and runners. Use
 `tools/evidence <base-revision>` to check previous bindings and reference inputs.
-AEL checks references and hashes. The verification commands run the proofs and tests.
+When Blood changes, each revision runs its own test suite. The check compares executed
+test declarations, labels and case counts across packages. It never links old tests
+against current internal APIs. Keep the regression cases when refactoring. Review
+changes to the checks themselves separately from the implementation.
+PostgreSQL 18 application behavior is the compatibility target throughout development.
+Internal Blood APIs can change together with their callers. From the first release,
+track compatibility of published interfaces and persisted formats across upgrades.

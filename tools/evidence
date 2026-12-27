@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 """Check execution floors independently of AEL's current file hashes."""
+import io
 import json
+import os
 import re
 import subprocess
 import sys
+import tarfile
 import tempfile
+from collections import Counter
 from pathlib import Path
 
 
@@ -80,8 +84,25 @@ def self_test():
             return
         raise AssertionError("control passed: " + check.__name__)
 
+
+    def sample(namespace, label="read", body="original", cases=8, ran=8):
+        name = namespace + "." + label
+        choice = {"name": name, "first": 0, "cases": cases,
+                  "observation": {"stop": "Complete", "ran": ran}}
+        report = {"ok": True, "picked": 1, "executed": 1, "passed": 1, "skipped": 0,
+                  "refused": 0, "omitted": 0, "choices": [choice]}
+        return blood_population(report, {name: {"text": f"namespace {namespace};", "hash": body}})
+
     rejected(blood_floor, "blood_test fuzz 1 1 --tag generated --fuzz 10000")
     rejected(blood_floor, "blood_test fuzz 1 10000 --tag generated --fuzz 1")
+    prior = sample("root")
+    moved = sample("pkg.storage")
+    preserve_tests(prior, moved)
+    rejected(preserve_tests, prior + moved, moved)
+    rejected(preserve_tests, prior, sample("root", label="different"))
+    rejected(preserve_tests, prior, sample("root", body="empty"))
+    rejected(preserve_tests, prior, sample("root", cases=1, ran=1))
+    rejected(sample, "root", "read", "original", 8, 0)
     rejected(postgres_checks, "python3 -I formal/postgres/plans.py", "")
     lean, records = "lean -DwarningAsError=true KeyOrder.lean", "python3 -I records.py"
     rejected(formal_checks, lean + "\n" + records, lean)
@@ -96,24 +117,51 @@ def self_test():
     rejected(corpus, "expected", ["a", "b"], ["a"])
 
 
+def blood_population(report, declarations):
+    choices = report["choices"]
+    if not (report["ok"] and report["picked"] == report["executed"] == report["passed"]
+            == len(choices) > 0 and report["skipped"] == report["refused"] == report["omitted"] == 0):
+        raise ValueError("incomplete Blood test run")
+    population = Counter()
+    for choice in choices:
+        name = choice["name"]
+        observed = choice["observation"]
+        if observed["stop"] != "Complete" or observed["ran"] != choice["cases"] or observed["ran"] < 1:
+            raise ValueError(f"incomplete Blood test: {name}")
+        # Blood's declaration hash tracks checks, generators and tags independently
+        # of the namespace and API spelling. It does not include the test name.
+        declaration = declarations[name]
+        namespace = declaration["text"].split(";", 1)[0].removeprefix("namespace ")
+        label = name.removeprefix(namespace + ".")
+        population[label, declaration["hash"], choice["first"], choice["cases"]] += 1
+    return population
+
+
+def blood_tests(root):
+    report = json.loads(subprocess.check_output(
+        ["blood", "test", "--json"], cwd=root, env=dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")))
+    names = [choice["name"] for choice in report["choices"]]
+    if not names:
+        raise ValueError("no Blood tests")
+    shown = json.loads(subprocess.check_output(["blood", "show", "--json", *names], cwd=root))
+    return blood_population(report, {item["name"]: item for item in shown.get("items", [shown])})
+
+
+def preserve_tests(before, after):
+    if missing := before - after:
+        raise ValueError(f"missing or changed Blood tests: {sorted(key[0] for key in missing)}")
+
+
 def previous_tests(revision):
-    old = git("ls-tree", "--name-only", revision).splitlines()
-    if "package.blood" not in old:
-        return  # The initial revision predates Blood.
-    tests = [name for name in old if name.endswith("_tests.blood")]
-    if not tests:
-        raise ValueError("no prior Blood tests")
+    # Run each workspace with its own declarations and APIs. Never copy old test
+    # sources into a new package layout or accept declarations that did not run.
     with tempfile.TemporaryDirectory() as tmp:
-        for src in Path(".").glob("*.blood"):
-            if not src.name.endswith("_tests.blood"):
-                Path(tmp, src.name).write_bytes(src.read_bytes())
-        for name in tests:
-            Path(tmp, name).write_bytes(subprocess.check_output(["git", "show", revision + ":" + name]))
-        output = subprocess.check_output(["blood", "test", "--json"], cwd=tmp)
-        report = json.loads(output)
-        if not (report["ok"] and report["picked"] == report["passed"] > 0
-                and report["skipped"] == report["refused"] == 0):
-            raise ValueError("incomplete prior Blood tests")
+        archive = subprocess.check_output(["git", "archive", revision])
+        with tarfile.open(fileobj=io.BytesIO(archive)) as tree:
+            tree.extractall(tmp, filter="data")
+        if not Path(tmp, "package.blood").exists():
+            return  # The initial revision predates Blood.
+        preserve_tests(blood_tests(tmp), blood_tests("."))
 
 
 def baseline(base):
