@@ -100,7 +100,7 @@ ael.Invariant("serial_execution") {
     title = "Serializable committed histories"
     statement = "Transactional reads and writes of committed SERIALIZABLE transactions on one branch admit a serial execution including predicates, absent rows and constraints."
     scope = [ref.component("transactions")]
-    description = "Check histories where all participating transactions use SERIALIZABLE. Never infer whole-transaction serializability from the single-key register check."
+    description = "Check histories where all participating transactions use SERIALIZABLE. Apply the specific PostgreSQL exceptions for TRUNCATE, live relation rewrites and internal catalog lookups in ddl_visibility. Keep transactional DML checks in force across other DDL. Never infer whole-transaction serializability from the single-key register check."
 }
 
 ael.Operation(ref.component("transactions"), "begin") {
@@ -109,7 +109,7 @@ ael.Operation(ref.component("transactions"), "begin") {
     post = [
         "Default to READ COMMITTED. Honor all four isolation names, READ ONLY and READ WRITE. SHOW preserves the requested isolation name, including READ UNCOMMITTED.",
         "Reject unsupported isolation requests and illegal mid-transaction changes explicitly. Never execute a requested stronger mode as READ COMMITTED.",
-        "At SERIALIZABLE keep a stable transaction view plus private changes. Detect nonserializable histories including write skew and phantoms before reporting success."
+        "At SERIALIZABLE keep a stable MVCC snapshot plus private changes, subject to PostgreSQL live DDL visibility. Detect nonserializable histories including write skew and phantoms before reporting success."
     ]
     errors = { serialization = "Emit 40001 on serialization failure. Retry the entire transaction from the client. Never silently replay client effects." }
     satisfies = [ref.requirement("serializable")]

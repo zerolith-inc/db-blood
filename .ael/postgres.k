@@ -20,8 +20,8 @@ ael.Component("postgres") {
     statement = "Plan and execute SQL against the connected branch's transactional catalog, rows and indexes."
     implements = [ref.interface("pgwire")]
     uses = [ref.component("control"), ref.component("transactions")]
-    satisfies = [ref.requirement("postgres_clients"), ref.requirement("read_committed"), ref.requirement("sql_surface"), ref.requirement("pg_semantics")]
-    preserves = [ref.invariant("sql_observations"), ref.invariant("index_equivalence")]
+    satisfies = [ref.requirement("postgres_clients"), ref.requirement("read_committed"), ref.requirement("sql_surface"), ref.requirement("pg_semantics"), ref.requirement("session_semantics")]
+    preserves = [ref.invariant("sql_observations"), ref.invariant("index_equivalence"), ref.invariant("sync_recovery")]
 }
 
 ael.Invariant("sql_observations") {
@@ -42,7 +42,7 @@ ael.Operation(ref.component("postgres"), "session") {
     statement = "Resolve an authorized DSN at startup. Bind all portals, prepared plans and transaction state to the immutable branch or named snapshot target. Historical sessions remain read-only at a fixed cut."
     interface = ref.interface("pgwire")
     calls = [ref.component("control").operation("admit")]
-    post = ["A normal connection to main requires no branch command. Revalidate cached plans after catalog changes."]
+    post = ["A normal connection to main requires no branch command. Revalidate cached plans after changes to their dependencies."]
     errors = { invalid_target = "Reject an invalid, retired or unauthorized target without falling back to main. A named snapshot has its own admission grant after source drop." }
 }
 
@@ -57,7 +57,7 @@ ael.Operation(ref.component("postgres"), "execute") {
     post = [
         "At READ COMMITTED, SELECT FOR UPDATE waits and rechecks the latest qualifying row. At REPEATABLE READ and SERIALIZABLE, conflicting changes since snapshot acquisition can require 40001. Retain locks through transaction end unless released by savepoint rollback.",
         "Enforce constraints against concurrent changes. Publish transactional DDL with its catalog, index and row changes or roll back the entire batch.",
-        "Expose branch-local metadata through pg_catalog and information_schema consistent with the transaction view."
+        "Explicit catalog reads use the SQL snapshot. Live name resolution follows PostgreSQL catalog invalidation and can see newer DDL. Retained views always resolve their own schema."
     ]
     errors = {
         foreign_key = "Report SQLSTATE 23503 for a foreign key violation."
@@ -101,7 +101,7 @@ ael.Operation(ref.component("postgres"), "migrate") {
     post = [
         "Cover ADD, DROP and RENAME COLUMN, ALTER TYPE with conversion, defaults, identity and serial columns, nullability, primary and unique keys, CHECK and foreign keys including composite keys.",
         "Cover ordinary and unique multi-column B-tree indexes with equality, range and ordered scans. A new index becomes usable only when complete at publication.",
-        "CREATE, ALTER and DROP update dependent metadata atomically. Enforce dependency checks, RESTRICT and explicit CASCADE. Validate existing rows before making a constraint visible.",
+        "CREATE, ALTER and DROP update dependent metadata atomically. Enforce dependency checks, RESTRICT and explicit CASCADE. Validate existing rows by default. Where PostgreSQL accepts NOT VALID, publish the constraint as unvalidated and enforce it on subsequent writes before the explicit validation scan.",
         "Support INSERT with multiple VALUES or SELECT, UPDATE FROM, DELETE USING, RETURNING and ON CONFLICT DO NOTHING or DO UPDATE against a unique arbiter.",
         "Enforce immediate and deferrable foreign keys on both sides, including NO ACTION, RESTRICT, CASCADE, SET NULL and SET DEFAULT. Check the same invariants after conflict waits."
     ]

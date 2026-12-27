@@ -7,12 +7,21 @@ from psycopg import pq
 
 
 def response(result):
+    if result.status == pq.ExecStatus.EMPTY_QUERY:
+        return {"empty": True}
     if result.status == pq.ExecStatus.FATAL_ERROR:
-        return {"error": result.error_field(pq.DiagnosticField.SQLSTATE).decode()}
+        fields = pq.DiagnosticField
+        error = {"error": result.error_field(fields.SQLSTATE).decode()}
+        for field in (fields.STATEMENT_POSITION, fields.SCHEMA_NAME, fields.TABLE_NAME,
+                      fields.COLUMN_NAME, fields.DATATYPE_NAME, fields.CONSTRAINT_NAME):
+            value = result.error_field(field)
+            if value is not None:
+                error[field.name.lower()] = value.decode()
+        return error
     if result.status not in (pq.ExecStatus.COMMAND_OK, pq.ExecStatus.TUPLES_OK):
         raise RuntimeError(result.error_message)
     out = {"tag": result.command_status.decode()}
-    if result.nfields:
+    if result.status == pq.ExecStatus.TUPLES_OK:
         out["fields"] = [
             [result.fname(i).decode(), result.ftype(i), result.fmod(i)]
             for i in range(result.nfields)
@@ -46,10 +55,11 @@ def replay(path):
             actual = observe(conn, expected["sql"])
             if actual != expected:
                 raise AssertionError(f"{path}:{line}\nexpected {expected}\nobserved {actual}")
-        print(f"Matched {len(cases)} simple Query messages including metadata and transaction state.")
+        print(f"{path.name}: matched {len(cases)} simple Query messages including metadata and transaction state.")
     finally:
         conn.finish()
 
 
 if __name__ == "__main__":
-    replay(Path(__file__).with_name("queries.jsonl"))
+    for name in ("queries.jsonl", "sessions.jsonl"):
+        replay(Path(__file__).with_name(name))

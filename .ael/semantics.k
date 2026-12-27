@@ -21,7 +21,7 @@ ael.Operation(ref.component("postgres"), "resolve_types") {
     title = "Resolve names and types"
     statement = "Resolve each reference and operator under the active schema path, argument types, compatible casts and parameter context."
     post = [
-        "Fold unquoted identifiers, preserve quoted case, honor aliases and search_path, distinguish unknown columns from ambiguous references and re-resolve prepared names on path or catalog changes.",
+        "Fold unquoted identifiers, preserve quoted case, honor aliases and search_path, distinguish unknown columns from ambiguous references and re-resolve prepared names after a search path change or relevant dependency invalidation.",
         "Distinguish untyped string literals, typed text and unbound parameters. Resolve overloaded operators by available implicit conversions, not general string coercion. Reject unresolved or ambiguous parameter types.",
         "Resolve common types for CASE, COALESCE, UNION, VALUES and arrays including domains, unknown inputs and nested set operations. Expose the selected result type even when every returned value is NULL or no row is returned.",
         "Preserve integer truncation toward zero, numeric scale and rounding, overflow, special floating values, typmod enforcement, fixed character padding and differences between explicit casts and assignment."
@@ -54,7 +54,7 @@ ael.Operation(ref.component("postgres"), "relational") {
         "Keep duplicate matches and null-extension in outer joins. ON and WHERE predicates are not interchangeable. Preserve USING column merging, LATERAL correlation, empty scalar subqueries and 21000 for multiple scalar rows.",
         "Preserve duplicate counts for ALL variants of UNION, INTERSECT and EXCEPT. Follow PostgreSQL precedence, parentheses, DISTINCT and DISTINCT ON with an ordered first row.",
         "Group NULLs together, distinguish count(*) and count(expression) and preserve empty aggregate values. Support aggregate FILTER, DISTINCT and ordered aggregate inputs.",
-        "For windows honor PARTITION BY, peer ties, rank versus dense_rank, default frames and explicit ROWS, RANGE and GROUPS boundaries. Window ordering alone does not impose final output order.",
+        "For windows honor PARTITION BY, peer ties, rank versus dense_rank, default frames and explicit ROWS, RANGE and GROUPS boundaries including EXCLUDE GROUP and EXCLUDE TIES. Preserve grouping sets, ROLLUP, GROUPING flags and FETCH WITH TIES. Window ordering alone does not impose final output order.",
         "Preserve default and explicit NULL ordering. LIMIT NULL is unbounded, OFFSET NULL is zero. Reject negative LIMIT with 2201W and negative OFFSET with 2201X. Test deterministic slices with a total order.",
         "Preserve recursive CTE termination and deduplication rules, and data-modifying CTE visibility through RETURNING. Do not assume an execution order between sibling writers."
     ]
@@ -78,18 +78,21 @@ ael.Flow("pg_reference") {
     statement = "Keep deterministic SQL transcripts and synchronized session schedules reproducible on the pinned PostgreSQL reference server."
     mode = "pipeline"
     steps = [
-        "Start a fresh UTF-8 cluster in C locale with UTC time. Run formal/postgres/queries.jsonl in order on one session. Each entry is one Query message. Compare all recorded results and final transaction status.",
+        "Start a fresh UTF-8 cluster in C locale with UTC time. Replay queries.jsonl and sessions.jsonl each on a fresh session in file order. Include diagnostic fields, empty commands and zero-column tuple counts. Each entry is one Query message. Compare all recorded results and final transaction status.",
         "Run formal/postgres/isolation.py on independent connections. Synchronize lock waits using observed blockers. Test both orders of each lock pair and permit either deadlock victim with the corresponding committed state.",
+        "Run formal/postgres/extended.py with the same reference cluster. Compare prepared parameter and result metadata, NULL versus empty payload, skipped requests and successful or failed publication at Sync.",
         "Review any reference drift before replacing expectations. On the product replay identical workloads on equivalent fresh data and preserve failures separately. Passing the reference alone cannot establish product compatibility."
     ]
-    satisfies = [ref.requirement("pg_semantics"), ref.requirement("pg_isolation")]
+    satisfies = [ref.requirement("pg_semantics"), ref.requirement("pg_isolation"), ref.requirement("session_semantics")]
 }
 
 impl.Bind(ref.flow("pg_reference")) {
     verified_by = [
         impl.file("tools/postgres", purpose = "Create the disposable PostgreSQL cluster and run all reference checks."),
         impl.file("formal/postgres/queries.jsonl", purpose = "Freeze the SQL, text results, column metadata, command tags, errors and transaction states observed on PostgreSQL 18.7."),
+        impl.file("formal/postgres/sessions.jsonl", purpose = "Freeze cursor, savepoint, prepared plan, DDL, MERGE, diagnostic and relational expression outcomes."),
         impl.file("formal/postgres/queries.py", purpose = "Replay each simple Query and compare every response before ReadyForQuery."),
+        impl.file("formal/postgres/extended.py", purpose = "Exercise extended query metadata, binary parameters and implicit, explicit and deferred pipeline recovery."),
         impl.file("formal/postgres/isolation.py", purpose = "Check lock matrices, synchronized transactions, timeout effects, cancellation and extended query bindings on PostgreSQL.")
     ]
 }

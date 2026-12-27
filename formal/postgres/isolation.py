@@ -198,6 +198,114 @@ class Isolation(unittest.TestCase):
         self.a.execute("COMMIT")
         self.assertEqual(waiting.result(), [(20,), (30,)])
 
+    def test_rewrite_before_first_access(self):
+        a, b = self.a, self.b
+        for level in ("READ COMMITTED", "REPEATABLE READ", "SERIALIZABLE"):
+            for finish in ("COMMIT", "ROLLBACK"):
+                with self.subTest(level=level, finish=finish):
+                    a.execute(f"BEGIN ISOLATION LEVEL {level}")
+                    a.execute("SELECT 42")
+                    b.execute("BEGIN")
+                    b.execute("ALTER TABLE accounts ALTER COLUMN v TYPE text USING v::text")
+                    b.execute(finish)
+                    query = "SELECT v FROM accounts ORDER BY id"
+                    cur = a.execute(query)
+                    self.assertEqual(cur.description[0].type_code, 25 if finish == "COMMIT" else 23)
+                    expected = [(10,), (20,)]
+                    if finish == "COMMIT":
+                        expected = [("10",), ("20",)] if level == "READ COMMITTED" else []
+                    self.assertEqual(cur.fetchall(), expected)
+                    a.execute("COMMIT")
+                    if finish == "COMMIT":
+                        self.assertEqual(outcome(a, query), [("10",), ("20",)])
+                        b.execute("ALTER TABLE accounts ALTER COLUMN v TYPE int USING v::int")
+
+    def test_reader_delays_rewrite(self):
+        self.a.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        query = "SELECT v FROM accounts ORDER BY id"
+        self.assertEqual(outcome(self.a, query), [(10,), (20,)])
+        waiting = self.blocked("ALTER TABLE accounts ALTER COLUMN v TYPE text USING v::text")
+        self.assertEqual(outcome(self.a, query), [(10,), (20,)])
+        self.a.execute("COMMIT")
+        self.assertEqual(waiting.result(), "ALTER TABLE")
+        self.assertEqual(outcome(self.a, query), [("10",), ("20",)])
+
+    def test_metadata_and_catalog_snapshots(self):
+        a, b = self.a, self.b
+        a.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        a.execute("SELECT 42")
+        b.execute("ALTER TABLE accounts ADD COLUMN extra int DEFAULT 99")
+        catalog = ("SELECT attname FROM pg_catalog.pg_attribute "
+                   "WHERE attrelid='accounts'::regclass AND attnum>0 ORDER BY attnum")
+        self.assertEqual(outcome(a, "SELECT * FROM accounts WHERE id=1"), [(1, 10, 99)])
+        self.assertEqual(outcome(a, catalog), [("id",), ("v",)])
+        a.execute("COMMIT")
+        self.assertEqual(outcome(a, catalog), [("id",), ("v",), ("extra",)])
+
+    def test_truncate_visibility(self):
+        for level in ("REPEATABLE READ", "SERIALIZABLE"):
+            with self.subTest(level=level):
+                self.a.execute(f"BEGIN ISOLATION LEVEL {level}")
+                self.a.execute("SELECT 42")
+                self.b.execute(f"BEGIN ISOLATION LEVEL {level}")
+                self.b.execute("TRUNCATE accounts")
+                self.b.execute("INSERT INTO accounts VALUES (3,30)")
+                self.b.execute("COMMIT")
+                self.assertEqual(outcome(self.a, "SELECT * FROM accounts"), [])
+                self.a.execute("COMMIT")
+                self.assertEqual(outcome(self.a, "SELECT * FROM accounts"), [(3, 30)])
+                self.a.execute("UPDATE accounts SET v=40")
+
+    def test_cursor_keeps_its_view(self):
+        self.a.execute("BEGIN")
+        self.a.execute("DECLARE existing CURSOR FOR SELECT v FROM accounts ORDER BY id")
+        self.b.execute("UPDATE accounts SET v=v+1")
+        self.assertEqual(outcome(self.a, "FETCH ALL FROM existing"), [(10,), (20,)])
+        self.assertEqual(outcome(self.a, "SELECT v FROM accounts ORDER BY id"), [(11,), (21,)])
+        self.a.execute("COMMIT")
+
+    def test_chain_starts_new_snapshot(self):
+        self.a.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        query = "SELECT v FROM accounts WHERE id=1"
+        self.assertEqual(outcome(self.a, query), [(10,)])
+        for end, new in [("COMMIT", 11), ("ROLLBACK", 12)]:
+            self.b.execute("UPDATE accounts SET v=v+1 WHERE id=1")
+            self.assertEqual(outcome(self.a, query), [(new-1,)])
+            self.a.execute(end + " AND CHAIN")
+            self.assertEqual(outcome(self.a, query), [(new,)])
+        self.a.execute("ROLLBACK")
+
+    def test_upsert_filter_still_locks(self):
+        self.a.execute("BEGIN")
+        self.assertEqual(outcome(self.a, "INSERT INTO accounts VALUES(1,50) ON CONFLICT(id) "
+                                 "DO UPDATE SET v=excluded.v WHERE false RETURNING v"), [])
+        lock = "SELECT v FROM accounts WHERE id=1 FOR UPDATE NOWAIT"
+        self.assertEqual(outcome(self.b, lock), "55P03")
+        self.a.execute("COMMIT")
+        self.assertEqual(outcome(self.b, lock), [(10,)])
+
+    def test_merge_rechecks_condition(self):
+        a = self.a
+        a.execute("BEGIN")
+        a.execute("UPDATE accounts SET v=11 WHERE id=1")
+        waiting = self.blocked(
+            "MERGE INTO accounts t USING (VALUES(1)) s(id) ON t.id=s.id "
+            "WHEN MATCHED AND t.v=10 THEN DELETE "
+            "WHEN MATCHED THEN UPDATE SET v=t.v+1 RETURNING merge_action(),old.v,new.v")
+        a.execute("COMMIT")
+        self.assertEqual(waiting.result(), [("UPDATE", 11, 12)])
+        self.assertEqual(outcome(a, "SELECT * FROM accounts WHERE id=1"), [(1, 12)])
+
+    def test_merge_concurrent_insert(self):
+        self.a.execute("BEGIN")
+        self.a.execute("INSERT INTO accounts VALUES(3,30)")
+        waiting = self.blocked(
+            "MERGE INTO accounts t USING (VALUES(3)) s(id) ON t.id=s.id "
+            "WHEN MATCHED THEN UPDATE SET v=31 WHEN NOT MATCHED THEN INSERT VALUES (s.id,32)")
+        self.a.execute("COMMIT")
+        self.assertEqual(waiting.result(), "23505")
+        self.assertEqual(outcome(self.b, "SELECT v FROM accounts WHERE id=3"), [(30,)])
+
     def test_ddl_wait(self):
         for finish in ("ROLLBACK", "COMMIT"):
             self.a.execute("BEGIN")

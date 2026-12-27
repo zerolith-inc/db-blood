@@ -91,7 +91,7 @@ ael.Flow("phase_one_acceptance") {
     mode = "pipeline"
     steps = [
         "Build the Blood product from a pinned toolchain on clean Linux. Start a local store without a managed service. Check local psql, branch creation, isolated writes and restart.",
-        ref.flow("pg_reference"), ref.flow("client_matrix"), ref.flow("isolation_cases"), ref.flow("retained_fork_recovery"),
+        ref.flow("pg_reference"), ref.flow("ddl_cut_acceptance"), ref.flow("client_matrix"), ref.flow("isolation_cases"), ref.flow("retained_fork_recovery"),
         ref.flow("workspace_cases"), ref.flow("durability_cases"),
         "Record the candidate revision, exact inputs and environments, failures and limitations per workflow. A skipped case, mock-only result or missing candidate is not a pass."
     ]

@@ -20,7 +20,7 @@ ael.Operation(ref.component("transactions"), "isolation") {
     statement = "Take a statement or transaction snapshot at the point PostgreSQL would first need it, respecting earlier private writes."
     post = [
         "READ UNCOMMITTED reports its own name but uses READ COMMITTED visibility. Never expose dirty reads. A new ordinary statement can see later commits and phantoms.",
-        "REPEATABLE READ and SERIALIZABLE fix the snapshot at the first query or data modification requiring one, not at BEGIN. Later ordinary reads retain it, including predicate scans and absent rows.",
+        "REPEATABLE READ and SERIALIZABLE fix the snapshot at the first query or data modification requiring one, not at BEGIN. Later ordinary reads retain that snapshot, including predicate scans and absent rows. Apply the live rewrite and catalog rules of ddl_visibility when DDL changes the relation.",
         "REPEATABLE READ permits write skew on disjoint rows. SERIALIZABLE must prevent a nonserializable committed result, including cycles through empty predicate reads. Do not prescribe which participant aborts.",
         "Apply transaction defaults to future transactions, SET TRANSACTION to the current one, and SET LOCAL until end or savepoint rollback. A read-only transaction cannot write or lock rows of persistent tables. Existing temporary tables allow both operations in a live session.",
         "Honor SERIALIZABLE READ ONLY DEFERRABLE by allowing snapshot acquisition to wait for a safe read-only snapshot. DEFERRABLE has no effect in other modes."
