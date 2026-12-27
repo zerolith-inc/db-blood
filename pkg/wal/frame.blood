@@ -1,0 +1,126 @@
+namespace wal
+
+@derive(Copy, Eq, Show)
+pub enum Error { Corrupt, InvalidBatch }
+
+pub struct Frame {
+    changes: Vec<types.Change>,
+    size: u64,
+    checksum: u32,
+}
+
+// Little-endian ZWL1. The database-scoped version is both the commit position
+// and transaction ID. Epoch 1 is fixed for a single local authority.
+priv const SIZE_AT: u64 = 68
+priv const CRC_AT: u64 = SIZE_AT + 4
+pub const HEADER_SIZE: u64 = CRC_AT + 4
+priv const FOOTER_SIZE: u64 = 8
+priv const LENGTHS: u64 = 8
+priv const MAX_SIZE: u64 = 16 * 1024 * 1024
+priv const TOMBSTONE: u32 = 0xffff_ffff
+
+pub fn checksum(data: [u8]) -> u32 {
+    std.hash.crc32c(data)
+}
+
+priv fn identity(target: types.Snapshot, previous: u32) -> Vec<u8> {
+    let out = Vec.with_capacity_u8(HEADER_SIZE)
+    out.push_str("ZWL1")
+    out.push_u32_le(1)
+    out.push_bytes(target.tenant.bytes)
+    out.push_bytes(target.database.bytes)
+    out.push_bytes(target.branch.bytes)
+    out.push_u64_le(target.version.value)
+    out.push_u32_le(previous)
+    out
+}
+
+// Continue the header CRC over the payload and commit marker. Hashing the
+// stored CRC as well would cancel out the identity and previous chain link.
+priv fn footer(data: [u8]) -> Vec<u8> {
+    let crc = std.hash.crc32c_from(std.bytes.load_u32_le(data, CRC_AT), data[HEADER_SIZE..data.len()])
+    let out = Vec.with_capacity_u8(FOOTER_SIZE)
+    out.push_str("CMIT")
+    let chain = std.hash.crc32c_from(crc, out)
+    out.push_u32_le(chain)
+    out
+}
+
+pub fn encode(target: types.Snapshot, previous: u32, changes: Vec<types.Change>) -> Vec<u8> fails { Error } {
+    if target.version.value == 0 || changes.is_empty() { fail Error.InvalidBatch }
+    let out = identity(target, previous)
+    out.push_u64_le(0)
+    for change in changes {
+        let key_len = change.key.len()
+        let value_len = match change.value {
+            .Some(v) => v.len(),
+            .None => 0u64,
+        }
+        if out.len() + LENGTHS + key_len + value_len + FOOTER_SIZE > MAX_SIZE { fail Error.InvalidBatch }
+        out.push_u32_le(key_len.to_u32())
+        out.push_u32_le(if change.value is .None { TOMBSTONE } else { value_len.to_u32() })
+        out.push_bytes(change.key)
+        if change.value is .Some(v) { out.push_bytes(v) }
+    }
+    let size = out.len() + FOOTER_SIZE
+    out.put_u32_le(SIZE_AT, size.to_u32())
+    let crc = checksum(out[0..CRC_AT])
+    out.put_u32_le(CRC_AT, crc)
+    let commit = footer(out)
+    out.append_copy(commit)
+    out
+}
+
+// A partial header must still match all available identity and CRC bytes.
+pub fn frame_size(target: types.Snapshot, previous: u32, header: [u8]) -> Option<u64> fails { Error } {
+    let expected = identity(target, previous)
+    let n = std.num.min(header.len(), SIZE_AT)
+    if target.version.value == 0 || !std.bytes.eq(expected[0..n], header[0..n]) { fail Error.Corrupt }
+    if header.len() < CRC_AT { return .None }
+    let size = std.bytes.load_u32_le(header, SIZE_AT).to_u64()
+    if size < HEADER_SIZE + LENGTHS + FOOTER_SIZE || size > MAX_SIZE { fail Error.Corrupt }
+    let crc = checksum(header[0..CRC_AT])
+    expected.push_u32_le(size.to_u32())
+    expected.push_u32_le(crc)
+    let end = std.num.min(header.len(), HEADER_SIZE)
+    if !std.bytes.eq(expected[CRC_AT..end], header[CRC_AT..end]) { fail Error.Corrupt }
+    if end < HEADER_SIZE { return .None }
+    .Some(size)
+}
+
+// Only for a single frame returned by encode or validated by decode.
+pub fn frame_checksum(encoded: [u8]) -> u32 requires encoded.len() >= HEADER_SIZE + FOOTER_SIZE {
+    std.bytes.load_u32_le(encoded, encoded.len() - 4)
+}
+
+pub fn decode(target: types.Snapshot, previous: u32, data: [u8]) -> Option<Frame> fails { Error } {
+    let .Some(size) = frame_size(target, previous, data)? else { return .None }
+    let end = size - FOOTER_SIZE
+    if data.len() > end {
+        let commit = footer(data[0..end])
+        let available = std.num.min(size, data.len()) - end
+        if !std.bytes.eq(data[end..end + available], commit[0..available]) { fail Error.Corrupt }
+    }
+    // Check any visible length fields in a torn tail too. Materialize only
+    // after the complete commit record and checksum have been verified.
+    let changes: Vec<types.Change> = []
+    let at = HEADER_SIZE
+    while at < end {
+        if end - at < LENGTHS { fail Error.Corrupt }
+        if data.len() < at + LENGTHS { return .None }
+        let key_len = std.bytes.load_u32_le(data, at).to_u64()
+        let value_len = std.bytes.load_u32_le(data, at + 4)
+        at = at + LENGTHS
+        let split = at + key_len
+        let next = split + if value_len == TOMBSTONE { 0u64 } else { value_len.to_u64() }
+        if next > end { fail Error.Corrupt }
+        if data.len() >= size {
+            let key = data[at..split].to_vec()
+            let value: Option<Vec<u8>> = if value_len == TOMBSTONE { .None } else { .Some(data[split..next].to_vec()) }
+            changes.push(.{ key, value })
+        }
+        at = next
+    }
+    if data.len() < size { return .None }
+    .Some(.{ changes, size, checksum: frame_checksum(data[0..size]) })
+}

@@ -1,0 +1,83 @@
+namespace commit
+
+// Once append starts, a failure can leave a complete commit on disk.
+// This handle must stop serving fresh reads and writes until reopened.
+@derive(Copy, Eq, Show)
+pub enum Error { Invalid, Corrupt, Unknown, Unavailable }
+
+pub service Events default Silent {
+    fn reached(stage: str) fails { std.sys.IoError }
+}
+
+pub layer Silent: Events {
+    fn reached(_stage: str) {}
+}
+
+pub linear struct Store {
+    priv lock: std.os.Fd,
+    priv log: std.os.Fd,
+    priv path: str,
+    priv head: Head,
+    priv index: storage.Index,
+    priv ready: bool,
+}
+
+pub fn Store.close(move store: Store) needs { std.sys.Fs } {
+    let Store { log, lock, .. } = move store
+    std.sys.Fs.close_quiet(move log)
+    std.sys.Fs.close_quiet(move lock)
+}
+
+pub fn Store.snapshot(store: Store) -> types.Snapshot fails { Error } {
+    if !store.ready { fail .Unavailable }
+    store.head.snapshot
+}
+
+priv fn check_view(store: Store, at: types.Version) fails { Error } {
+    if at.value > store.snapshot()?.version.value { fail .Invalid }
+}
+
+pub fn Store.get(store: Store, at: types.Version, key: Vec<u8>) -> Option<Vec<u8>> fails { Error } {
+    check_view(store, at)?
+    store.index.get(at, key)
+}
+
+pub fn Store.scan(store: Store, at: types.Version, lower: Vec<u8>, upper: Option<Vec<u8>>)
+    -> Vec<types.Change> fails { Error } {
+    check_view(store, at)?
+    store.index.scan(at, lower, upper)
+}
+
+pub fn Store.write(mut store: Store, changes: Vec<types.Change>) -> types.Version
+    needs { std.sys.Fs, Events } fails { Error, std.sys.IoError } {
+    if !store.ready { fail .Unavailable }
+    let next = successor(store.head)?
+    let encoded = try { wal.encode(next, store.head.checksum, changes)? } catch {
+        wal.Error.InvalidBatch | wal.Error.Corrupt => fail Error.Invalid
+    }
+    if encoded.len() > std.sys.MAX_FILE_LEN - store.head.end { fail .Invalid }
+    let pending = Head {
+        snapshot: next, end: store.head.end + encoded.len(), checksum: wal.frame_checksum(encoded),
+    }
+    Events.reached("before")?
+    store.ready = false
+    try {
+        let written = std.sys.Fs.write_at(store.log, store.head.end, encoded)?
+        if written != encoded.len() { fail Error.Unknown }
+        Events.reached("written")?
+        std.sys.Fs.sync(store.log, .Stable)?
+        // The data flush protects a surviving frame. Only the independently
+        // synced head makes its absence detectable on the next open.
+        Events.reached("wal_synced")?
+        save_head(pending, store.path)?
+        Events.reached("head_synced")?
+        store.index.apply(next.version, changes)
+        store.head = pending
+        Events.reached("published")?
+    } catch {
+        std.sys.IoError { .. } => fail Error.Unknown,
+        _ => ?
+    }
+    store.ready = true
+    next.version
+}

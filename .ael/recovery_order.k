@@ -31,13 +31,18 @@ ael.Flow("local_recovery_cases") {
 impl.Bind(ref.flow("local_recovery_cases")) {
     verified_by = [
         impl.file("formal/RecoveryOrder.tla", purpose = "Explore two local batches, interrupted writes, surviving tails, separate or grouped synchronization, publication, lost replies and repeated replay of intact prefixes."),
-        impl.file("formal/RecoveryOrder.cfg", purpose = "Check the synchronization floor and pre-crash write ceiling, ordered whole effects, reply ordering and recovery completion under fair recovery steps between failures.")
+        impl.file("formal/RecoveryOrder.cfg", purpose = "Check the synchronization floor and pre-crash write ceiling, ordered whole effects, reply ordering and recovery completion under fair recovery steps between failures."),
+        impl.file("kvcheck.blood", purpose = "Use the local store from a separate process and stop inside append, sync, publication and replay."),
+        impl.file("tools/kv-recovery", purpose = "Check real process kills, earlier reads, exclusive access, torn tails and refusal on missing or damaged required records."),
+        impl.file("tools/verify", purpose = "Build the release KV probe and require its process checks in the Blood suite.")
     ]
 }
 
 impl.Bind(ref.invariant("local_replay_prefix")) {
     verified_by = [
-        impl.file("formal/replay.py", purpose = "再生の全ステップが合法で確認済みの接頭辞を保つ。")
+        impl.file("formal/replay.py", purpose = "再生の全ステップが合法で確認済みの接頭辞を保つ。"),
+        impl.file("pkg/commit/store_tests.blood", purpose = "Check uncertain outcomes and recovery after write, sync and head replacement faults in SimDisk."),
+        impl.file("pkg/wal/frame_tests.blood", purpose = "Check byte truncation, damaged frames, invalid routing, bad lengths and predecessor mismatch.")
     ]
-    unverified = [impl.Gap { reason = "Exercise real WAL framing, proof of the required boundary, corrupt or reordered bytes, I/O errors, process kills, index and row equivalence and client observations on Blood. Replicated authority needs separate evidence." }]
+    unverified = [impl.Gap { reason = "Exercise group sync, checkpoint replay, row and index equivalence, physical media faults and concurrent SQL client observations. Replicated authority needs separate evidence." }]
 }

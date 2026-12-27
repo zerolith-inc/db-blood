@@ -1,0 +1,151 @@
+#!/usr/bin/env python3
+"""Kill the Blood KV probe at commit and replay boundaries on local files."""
+import select
+import signal
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+EMPTY = b"0\n"
+A = EMPTY + b"1 01=61 02=61\n"
+AB = A + b"2 02= 03=ff00\n"
+REFUSED = b"refused\n"
+
+
+def check(db, action, expected):
+    result = subprocess.run([sys.argv[1], db, action, "-"], stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, timeout=10)
+    if (result.returncode, result.stdout) != (int(expected == REFUSED), expected):
+        raise AssertionError(f"{db.name} {action}: expected {expected!r}, got {result}")
+
+
+def refuse(db, action="inspect"):
+    def sources():
+        return {f.name: f.read_bytes() for f in db.iterdir() if f.name in ("wal", "head")}
+
+    before = sources()
+    check(db, action, REFUSED)
+    if sources() != before:
+        raise AssertionError(f"{db.name}: modified source on refusal")
+
+
+def interrupt(db, action, stop):
+    with subprocess.Popen([sys.argv[1], db, action, stop], stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE) as child:
+        try:
+            ready, _, _ = select.select([child.stdout], [], [], 10)
+            if not ready or child.stdout.read1() != b"paused\n":
+                raise AssertionError(f"missed {action} {stop}")
+            if stop in ("written", "replay"):
+                refuse(db, "b")  # A second writer must not recover or append.
+        finally:
+            child.kill()
+            child.wait(timeout=10)
+        if child.returncode != -signal.SIGKILL or child.stdout.read():
+            raise AssertionError(f"did not block at {action} {stop}")
+
+
+def restart(db, expected, wal):
+    for _ in range(2):
+        check(db, "inspect", expected)
+        if (db / "wal").read_bytes() != wal:
+            raise AssertionError(f"{db.name}: unexpected recovered WAL, expected {len(wal)} bytes")
+
+
+def crashes(root, action, prior, committed):
+    cuts = required = 0
+    for stop in ("before", "written", "wal_synced", "head_synced", "published", "ack"):
+        db = root / f"{action}-{stop}"
+        db.mkdir()
+        check(db, "init", EMPTY)
+        check(db, "inspect" if action == "a" else "a", prior)
+        wal, head = db / "wal", db / "head"
+        prefix, floor = wal.read_bytes(), head.read_bytes()
+        interrupt(db, action, stop)
+        raw = wal.read_bytes()
+        if (head.read_bytes() == floor) != (stop in ("before", "written", "wal_synced")):
+            raise AssertionError(f"{db.name}: incorrect head at interruption")
+        if stop == "before":
+            if raw != prefix:
+                raise AssertionError(f"{db.name}: WAL advanced before write")
+            restart(db, prior, prefix)
+            continue
+        if not raw.startswith(prefix) or len(raw) == len(prefix):
+            raise AssertionError(f"{db.name}: missing append")
+        if stop in ("head_synced", "published", "ack"):
+            # No intervening restart may repair the witness before this check.
+            # Once the head is durable *every* shorter tail must be rejected.
+            for end in range(len(prefix), len(raw)):
+                wal.write_bytes(raw[:end])
+                refuse(db)
+                required += 1
+            wal.write_bytes(raw)
+        restart(db, committed, raw)
+        # A complete survivor must itself become required before serving.
+        wal.write_bytes(prefix)
+        refuse(db)
+        if stop == "written":
+            # SIGKILL leaves the page cache intact. Model each shorter surviving
+            # tail using only the actual bytes emitted by the interrupted writer.
+            head.write_bytes(floor)
+            for end in range(len(prefix), len(raw)):
+                wal.write_bytes(raw[:end])
+                restart(db, prior, prefix)
+                cuts += 1
+    return cuts, required
+
+
+def replay(root):
+    db = root / "replay"
+    db.mkdir()
+    wal, head = db / "wal", db / "head"
+    check(db, "init", EMPTY)
+    interrupt(db, "a", "published")  # Lost reply, then B succeeds.
+    a = wal.read_bytes()
+    check(db, "b", AB)
+    ab, floor = wal.read_bytes(), head.read_bytes()
+    refuse(db, "init")
+    interrupt(db, "inspect", "replay")
+    restart(db, AB, ab)
+
+    other = root / "other"
+    other.mkdir()
+    check(other, "init", EMPTY)
+    check(other, "b", EMPTY + b"1 02= 03=ff00\n")
+    check(other, "a", EMPTY + b"1 02= 03=ff00\n2 01=61 02=61 03=ff00\n")
+    # Two valid batches in the opposite order, with their own valid head.
+    head.write_bytes((other / "head").read_bytes())
+    refuse(db)
+    head.write_bytes(floor)
+    for source, original in ((head, floor), (wal, ab)):
+        source.unlink()
+        refuse(db)
+        source.write_bytes(original[:-1])
+        refuse(db)
+        for offset in (0, -1):
+            damaged = bytearray(original)
+            damaged[offset] ^= 1
+            source.write_bytes(damaged)
+            refuse(db)
+        source.write_bytes(original)
+    b = ab[len(a):]
+    for damaged in (a, b, b + a):
+        wal.write_bytes(damaged)
+        refuse(db)
+    wal.write_bytes(ab)
+    check(db, "a", AB + b"3 01=61 02=61 03=ff00\n")
+    wal.write_bytes(a + wal.read_bytes()[len(ab):])  # Gap before a valid later frame.
+    refuse(db)
+    wal.unlink()
+    head.unlink()
+    refuse(db)  # Recovery must never bootstrap a new empty database.
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    a, a_required = crashes(root, "a", EMPTY, A)
+    b, b_required = crashes(root, "b", A, AB)
+    replay(root)
+    print(f"Blood KV: 14 process kills, {a + b} incomplete tails, "
+          f"{a_required + b_required} required truncations rejected, replay and corruption checked.")

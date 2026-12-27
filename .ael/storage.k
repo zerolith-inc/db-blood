@@ -83,9 +83,14 @@ ael.Operation(ref.component("storage"), "rewrite") {
     preserves = [ref.invariant("layout_independence")]
 }
 
+impl.Bind(ref.component("storage")) {
+    owns = [impl.glob("pkg/storage/**"), impl.glob("pkg/wal/**"), impl.glob("pkg/types/kv.blood")]
+}
+
 impl.Bind(ref.invariant("layout_independence")) {
     verified_by = [
-        impl.file("formal/retained_index.py", purpose = "圧縮とGCをまたいで各保護時点の結果を保持する。")
+        impl.file("formal/retained_index.py", purpose = "圧縮とGCをまたいで各保護時点の結果を保持する。"),
+        impl.file("pkg/storage/index_tests.blood", purpose = "Compare the ordered memory index to independent snapshots across binary ranges, duplicates, empty values and deletions.")
     ]
     unverified = [impl.Gap { reason = "Compare real point, range and index reads with eager snapshots. Measure copied bytes at fork and inject short writes, corrupt blocks, cold cache and GC races." }]
 }

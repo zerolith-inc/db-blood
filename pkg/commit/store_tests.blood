@@ -1,0 +1,69 @@
+namespace commit
+
+priv fn open_test(mode: Mode) -> Store needs { std.sys.Fs, Events } fails { Error, std.sys.IoError } {
+    Store.open("data", mode, .{ bytes: [1; 16] }, .{ bytes: [2; 16] }, .{ bytes: [3; 16] })?
+}
+
+priv fn failed_append(mut store: Store, batch: Vec<types.Change>)
+    needs { std.sys.Fs, Events, std.r#test.Asserts } fails { Error, std.sys.IoError } {
+    let unknown = try { let _ = store.write(batch)?; false } catch { Error.Unknown => true, _ => ? }
+    assert unknown
+    assert (try store.snapshot()) is .Err(Error.Unavailable)
+    let blocked = try { let _ = store.write(batch)?; false } catch { Error.Unavailable => true, _ => ? }
+    assert blocked
+}
+
+priv fn interrupt(edits: Vec<types.Change>, update: Vec<types.Change>, fault: std.sim.SimFsFaults)
+    -> (types.Version, u64, Vec<u8>)
+    needs { std.sys.Fs, std.sim.Disk, Events, std.r#test.Asserts } fails { Error, std.sys.IoError } {
+    let store = open_test(.Create)?
+    defer Store.close(move store)
+    let v = store.write(edits)?
+    assert v.value == 1
+    assert store.get(v, [1])? == .Some([])
+    assert (try store.get(.{ value: 2 }, [2])) is .Err(Error.Invalid)
+    let size = std.sys.Fs.stat("data/wal")?.len
+    let head = std.sys.Fs.read("data/head")?
+    std.sim.Env.disk_faults(fault)
+    failed_append(mut store, update)?
+    (v, size, head)
+}
+
+@tag("native")
+test "short write, full disk and failed sync fence the writer until recovery" {
+    // SimDisk counts operations from creation. Initialization and batch A
+    // consume nine write/sync calls including three data writes. B's WAL
+    // append is write 4, sync is operation 11, then head replacement 12..14.
+    let faults: Vec<std.sim.SimFsFaults> = [
+        .{ eio_at: 0, space: 1 },
+        .{ eio_at: 0, space: 0, short_write_at: 4 },
+        .{ eio_at: 11, space: 0 },
+        .{ eio_at: 12, space: 0 },
+        .{ eio_at: 13, space: 0 },
+        .{ eio_at: 14, space: 0 },
+    ]
+    for i in 0..faults.len() {
+        provide { std.sim.SimDisk, std.sys.SimFs, Silent } {
+            std.sys.Fs.make_dir_all("data")?
+            let edits: Vec<types.Change> = [.{ key: [1], value: .Some([]) }]
+            let update: Vec<types.Change> = [.{ key: [1], value: .None }, .{ key: [2], value: .Some([2]) }]
+            let (v, size, head) = interrupt(edits, update, faults[i])?
+            std.sim.Env.disk_faults(.{ eio_at: 0, space: 0 })
+            let after = std.sys.Fs.stat("data/wal")?.len
+            if i == 0 { assert after == size } else { assert after > size }
+            if i < 5 { assert std.sys.Fs.read("data/head")? == head }
+            let reopened = open_test(.Recover)?
+            defer Store.close(move reopened)
+            let latest = reopened.snapshot()?.version
+            assert reopened.scan(v, [], .None)? == edits
+            if i < 2 {
+                assert latest == v
+                assert std.sys.Fs.stat("data/wal")?.len == size
+            } else {
+                assert latest.value == 2
+                assert reopened.get(latest, [1])? == .None
+                assert reopened.get(latest, [2])? == .Some([2])
+            }
+        }
+    }
+}

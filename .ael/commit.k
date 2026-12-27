@@ -108,7 +108,10 @@ ael.Operation(ref.component("commit"), "recover") {
 }
 
 impl.Bind(ref.component("commit")) {
-    owns = [impl.glob("verification/rust/crates/verification/tests/commit.rs")]
+    owns = [
+        impl.glob("verification/rust/crates/verification/tests/commit.rs"),
+        impl.glob("pkg/commit/**")
+    ]
 }
 
 impl.Bind(ref.invariant("durable_before_ack")) {
@@ -117,7 +120,7 @@ impl.Bind(ref.invariant("durable_before_ack")) {
         impl.symbol("simulate_commit_faults", file = "verification/rust/crates/verification/tests/commit.rs"),
         impl.symbol("reject_invalid_recovery", file = "verification/rust/crates/verification/tests/commit.rs")
     ]
-    unverified = [impl.Gap { reason = "The simulation models durability. Real fsync, quorum persistence, torn writes and leader fencing need an engine." }]
+    unverified = [impl.Gap { reason = "Verify client-visible publication and acknowledgements over SQL, group sync, quorum persistence and leader fencing beyond the single-writer KV tests." }]
 }
 
 impl.Bind(ref.invariant("register_order")) {

@@ -1,0 +1,73 @@
+namespace commit
+
+// Validate lengths before allocating. Never search past an invalid frame.
+priv fn read_frame(log: std.os.Fd, head: Head, remaining: u64) -> Option<wal.Frame>
+    needs { std.sys.Fs } fails { std.sys.IoError, wal.Error, Error } {
+    let target = successor(head)?
+    let header = std.sys.Fs.read_exact_at(log, head.end, std.num.min(remaining, wal.HEADER_SIZE))?
+    let .Some(size) = wal.frame_size(target, head.checksum, header)? else { return .None }
+    let rest = std.sys.Fs.read_exact_at(log, head.end + wal.HEADER_SIZE,
+        std.num.min(size, remaining) - wal.HEADER_SIZE)?
+    header.append_copy(rest)
+    wal.decode(target, head.checksum, header)?
+}
+
+// The durable head is a floor. A complete frame can survive a crash
+// between writing the commit record and replacing the head.
+priv fn recover(log: std.os.Fd, path: str, move initial: Head, mut index: storage.Index) -> Head
+    needs { std.sys.Fs, Events } fails { std.sys.IoError, Error } {
+    let required = load_head(path, initial.snapshot)?
+    let length = std.sys.Fs.size(log)?
+    if length < required.end { fail Error.Corrupt }
+    let current = move initial
+    let matched = required == current
+    while current.end < length {
+        let record = try { read_frame(log, current, length - current.end)? } catch {
+            wal.Error.Corrupt | wal.Error.InvalidBatch => fail Error.Corrupt,
+            _ => ?
+        }
+        let .Some(frame) = record else { break }
+        current = Head { snapshot: successor(current)?, end: current.end + frame.size, checksum: frame.checksum }
+        if required == current { matched = true }
+        if !matched && current.end >= required.end { fail Error.Corrupt }
+        index.apply(current.snapshot.version, frame.changes)
+        Events.reached("replay")?
+    }
+    if !matched { fail Error.Corrupt }
+    // No mutation before verifying the complete required prefix.
+    if current.end != length { std.sys.Fs.truncate(log, current.end)? }
+    std.sys.Fs.sync(log, .Stable)?
+    if current != required { save_head(current, path)? }
+    current
+}
+
+@derive(Copy, Eq, Show)
+pub enum Mode { Create, Recover }
+
+// The caller supplies a dedicated, existing directory and stable IDs.
+// Never initialize a nonempty directory, including one missing its head.
+pub fn Store.open(dir: str, mode: Mode, tenant: types.TenantId, database: types.DatabaseId, branch: types.BranchId)
+    -> Store needs { std.sys.Fs, Events } fails { std.sys.IoError, Error } {
+    let lock = std.sys.Fs.open(dir, .ReadNonBlockNoFollow)?
+    errdefer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+    let fresh = mode == .Create
+    if fresh && !std.sys.Fs.list(dir)?.is_empty() { fail Error.Invalid }
+    let log = std.sys.Fs.open("$dir/wal", if fresh { .ReadWriteCreateNew } else { .ReadWriteNoFollow })?
+    errdefer std.sys.Fs.close_quiet(move log)
+    if std.sys.Fs.stat_fd(log)?.kind != .File { fail Error.Corrupt }
+    let path = "$dir/head"
+    let initial = Head {
+        snapshot: .{ tenant, database, branch, version: .{ value: 0 } },
+        end: 0, checksum: 0,
+    }
+    let index = storage.Index.new()
+    let head = if fresh {
+        std.sys.Fs.sync(log, .Stable)?
+        save_head(initial, path)?
+        initial
+    } else {
+        recover(log, path, move initial, mut index)?
+    }
+    Store { lock: move lock, log: move log, path, head, index: move index, ready: true }
+}
