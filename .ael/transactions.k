@@ -38,6 +38,7 @@ ael.State(ref.component("transactions"), "workspace") {
 
 ael.Operation(ref.component("transactions"), "select") {
     title = "Read statement snapshot"
+    description = "For a split read, permission to finish after retirement extends only through the executing fetch. The snapshot stays stable but every subsequent fetch requires fresh authority."
     statement = "Each live READ COMMITTED statement captures one branch view and overlays prior writes from the current transaction."
     calls = [ref.component("storage").operation("lookup")]
     reads = [ref.component("transactions").state("workspace")]

@@ -19,6 +19,7 @@ ael.Operation(ref.component("postgres"), "describe_binding") {
 
 ael.Operation(ref.component("postgres"), "fetch_portal") {
     title = "Execute, suspend and resume a bound result"
+    description = "Apply scope_binding at dispatch of every Execute, including resumed, pipelined or final zero-row probes. Bind, Flush, Sync and a retained cursor position confer no permission to fetch."
     statement = "Each portal keeps its own bindings and next row. Observe the rows and terminal response for each Execute separately, including across Flush and explicit-transaction Sync."
     interface = ref.interface("pgwire")
     post = [

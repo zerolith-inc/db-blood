@@ -164,7 +164,8 @@ ael.Config(ref.component("branches"), "retention") {
     title = "History retention period"
     statement = "Configure a nonnegative database history window in seconds for point-in-time reads, branching and committed activity."
     set_at = "dynamic"
-    description = "Expose the effective oldest accessible cut. Preserve the predecessor needed at the lower bound, plus all pinned roots. Shrinking the window cannot revoke an acquired pin. Expanding it cannot re-create reclaimed history."
+    default = "86400"
+    description = "Use elapsed seconds on the authoritative UTC timeline. Include both now and now minus the window. For a version selector test its commit time, for a time selector test the requested instant. Keep the predecessor needed to reconstruct the inclusive lower bound even when its own version has expired. Physical retention never extends ordinary access. Zero disables ordinary history without disabling live heads or independent pins. Expose the effective oldest accessible cut. Shrinking cannot revoke an acquired pin. Expanding cannot re-create reclaimed history."
 }
 
 ael.Operation(ref.component("branches"), "resolve") {
