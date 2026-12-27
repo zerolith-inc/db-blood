@@ -43,7 +43,7 @@ ael.Operation(ref.component("transactions"), "recheck") {
         "Foreign key checks coordinate referencing inserts with key changes and deletes. Check ordinary non-deferrable unique keys per affected row. Check DEFERRABLE INITIALLY IMMEDIATE uniqueness and immediate foreign keys by statement end. Validate deferred checks on SET CONSTRAINTS IMMEDIATE or COMMIT. An unsuccessful commit publishes no partial effects."
     ]
     errors = {
-        constraint = "Preserve 23502 for NOT NULL, 23503 for foreign key, 23505 for unique and 23514 for CHECK. Preserve available schema, table, column and constraint diagnostics."
+        constraint = "Preserve 23502 for NOT NULL, 23503 for missing referenced keys or NO ACTION, 23001 for a parent change rejected by RESTRICT, 23505 for unique and 23514 for CHECK. Preserve available schema, table, column and constraint diagnostics."
     }
     preserves = [ref.invariant("atomic_batch")]
 }

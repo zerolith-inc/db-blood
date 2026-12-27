@@ -15,6 +15,19 @@ ael.Decision("verification_first") {
     description = "Use Lean for pure laws, TLA+ for ordering, PostgreSQL 18 for SQL, Blood verification for product code and seeded simulation for failures. Keep Rust evidence scoped to its fixtures. Preserve minimized failures, versions, seeds and schedules. Bind verifiers only for behavior they actually exercise."
 }
 
+ael.Flow("before_implementation") {
+    title = "Prepare acceptance evidence before changing the engine"
+    statement = "For each behavior, enumerate outcomes, independently check the expected result and freeze its strongest applicable executable evidence before implementing it."
+    mode = "pipeline"
+    steps = [
+        "Name the requirement, invariant, observable inputs, initial data, session state and permitted outcomes. Include empty inputs, mutations, error timing, rollback, retry and concurrent effects where applicable.",
+        "Prove pure laws in Lean. For ordering, model the smallest distinguishing states in TLA+ and record bounds. For PostgreSQL behavior, minimize and replay real observations including diagnostics and final state. Keep permitted nondeterminism explicit.",
+        "Challenge the expected outcome with a counterexample or intentionally wrong result. Review it independently. Retain the distinguishing input and review verifier bindings, then pin the checks before engine changes.",
+        "For each uncovered obligation record the missing evidence and affected entry point. Resolve material compatibility tradeoffs before changing the contract. Keep candidate output separate and never convert missing evidence into a pass."
+    ]
+    satisfies = [ref.requirement("phase_one")]
+}
+
 ael.Decision("library_boundary") {
     title = "Reuse compatible libraries"
     statement = "Prefer existing libraries for protocol handling, parsing, compression, object I/O and other utilities when they preserve the contracts."
@@ -90,8 +103,10 @@ ael.Flow("phase_one_acceptance") {
     statement = "Require reproducible installation, client workflows, transaction schedules, branching, authorization, archival recovery and replicated failover before declaring Phase 1 complete."
     mode = "pipeline"
     steps = [
+        ref.flow("before_implementation"),
         "Build the Blood product from a pinned toolchain on clean Linux. Start a local store without a managed service. Check local psql, branch creation, isolated writes and restart.",
-        ref.flow("pg_reference"), ref.flow("ddl_cut_acceptance"), ref.flow("client_matrix"), ref.flow("isolation_cases"), ref.flow("retained_fork_recovery"),
+        ref.flow("pg_reference"), ref.flow("expression_cases"), ref.flow("contention_cases"), ref.flow("portal_cases"),
+        ref.flow("ddl_cut_acceptance"), ref.flow("client_matrix"), ref.flow("isolation_cases"), ref.flow("retained_fork_recovery"),
         ref.flow("workspace_cases"), ref.flow("durability_cases"),
         "Record the candidate revision, exact inputs and environments, failures and limitations per workflow. A skipped case, mock-only result or missing candidate is not a pass."
     ]

@@ -1,0 +1,50 @@
+# トランザクション競合の再現手順
+
+[既存の分離レベル・ロック行列](../formal/postgres/isolation.py)を補う、PostgreSQL 18.7 の固定スケジュール21本です。[AEL の合格条件](../.ael/contention.k)と[実行する SQL](../formal/postgres/contention.py)を対応させています。
+
+## 読み方
+
+- 各試験は独立したスキーマで、`accounts(id PRIMARY KEY, v)` の初期行は `(1,10), (2,20)` です。特記のない操作は READ COMMITTED で行い、表中の値は主に id=1 の v を示します。
+- A・B・C は別接続です。B→A は B が A を待つことを示します。観測専用の接続から `pg_blocking_pids` で待ち先を確認してから次へ進みます。安全なスナップショットの待機には `pg_safe_snapshot_blocking_pids` を使います。経過時間だけで待機を判定しません。
+- 全接続のトランザクション終了後、観測接続で主キー順に全行を照合します。明示的なブロック内で文が失敗した場合は、失敗状態、次の通常文の `25P02`、COMMIT の応答 `ROLLBACK`、待機状態への復帰も検査します。
+
+## 待ち行列と SAVEPOINT
+
+| 試験名（`test_` を省略） | 操作と期待結果 |
+| --- | --- |
+| `queued_exclusive` | A が通常の SELECT を行い、B が ACCESS EXCLUSIVE、C が SELECT を要求。B→A、C→B の順に確認。A の終了後も C は B を待ち、B が 11 を確定した後に 11 を読みます。 |
+| `queued_cancel` | 同じ順で B を取り消すと `57014`。A が読取ロックを持ったまま C は 10 を読みます。 |
+| `upgrade_rollback` | A が ACCESS SHARE を取得し、SAVEPOINT 後に ACCESS EXCLUSIVE を追加。ROLLBACK TO で B の SELECT は通り、C の ACCESS EXCLUSIVE NOWAIT は `55P03` です。 |
+| `row_upgrade_rollback` | A が FOR KEY SHARE を取得し、SAVEPOINT 後に FOR UPDATE を追加。ROLLBACK TO で B の非キー更新は 11 を確定できます。C の FOR UPDATE NOWAIT は A の終了まで `55P03` です。 |
+| `prior_row_lock` | A が FOR UPDATE 後に SAVEPOINT を設け、11 への変更を取り消すと値は 10。B の更新は A の終了を待ち、10 から 11 に変えます。 |
+| `nested_release` | A が内側の変更を RELEASE すると A は 11、C は 10 を読みます。B の更新が A の最上位トランザクション ID を待つことを `pg_locks` でも確認。外側の ROLLBACK TO 後、C の新しい FOR UPDATE NOWAIT は 10 を取得できますが、すでに待っていた B は A の終了を待ってから 10 を 11 に変えます。 |
+
+最後の例では、変更が取り消された時点と、既存の待機者が再開する時点が異なります。内部のトランザクション ID は参照機の待ち先を特定するために使います。
+
+## 更新と外部キー
+
+| 試験名 | 操作と期待結果 |
+| --- | --- |
+| `committed_middle`・`aborted_middle` | A が +1、B が +2、C が +4。B→A、C→B を確認し、`RETURNING old.v,new.v` を照合。A は 10→11、B は 11→13。B の確定時は C が 13→17、取消時は 11→15 です。 |
+| `locking_predicate` | B の `WHERE v=10 FOR UPDATE` は A が 11 を確定するまで待ち、条件を再評価して 0 行を返します。 |
+| `conditional_upsert` | B の UPSERT は A の確定後に `WHERE accounts.v=10` が偽になり、戻り行は 0 件。C の FOR UPDATE NOWAIT は `55P03`、通常の更新は B の確定を待って 11→12 です。 |
+| `fixed_snapshot_commit`・`fixed_snapshot_abort` | B が REPEATABLE READ で 10 を読んだ後、A が +1、B が +2。A が確定すると B は `40001` で最終値 11。A が取り消すと B が 10→12 を確定します。 |
+| `child_commit`・`child_abort` | A が親 1 を参照する子を追加。C の非キー更新は 11 を確定できますが、B の親削除は A を待ちます。A が確定すると DELETE が `23503` で親子とも残り、取り消すと削除できて親 2 だけが残ります。 |
+| `deferred_parent_commit`・`deferred_parent_abort` | A が親 1 を削除。B は親 2 を 99 に変更し、遅延外部キーで親 1 を参照する子を追加できます。B の COMMIT が A を待ち、A の確定時は `23503` で直ちに待機状態に戻り、親 2 は 20、子は 0 件。A の取消時は親 1 が残り、親 2 は 99、子は 1 件です。 |
+
+## 直列化と中断
+
+| 試験名 | 操作と期待結果 |
+| --- | --- |
+| `range_repeatable_read`・`range_serializable` | A・B がともに id 3〜9 の空きを確認し、それぞれ 3 と 4 を追加してから確定。REPEATABLE READ では両方残ります。SERIALIZABLE では一方の COMMIT が `40001`。失敗側は BEGIN からやり直すと既存の 1 行を読み、追加を見送ります。 |
+| `safe_snapshot` | SERIALIZABLE の A が 11 に更新中、SERIALIZABLE READ ONLY DEFERRABLE の B の最初の SELECT が A を待ちます。この例では A の確定後も B は 10 を 2 回読み、終了後の新しい読み取りは 11 です。 |
+| `cancel_releases_earlier_writes` | A が 1 行目を変更。B が 2 行目を 99 に変えてから 1 行目で待ち、C が 2 行目で B を待ちます。B を取り消すと `57014`。B の失敗状態を解消する前に C は 20→22 を確定でき、最終値は 11 と 22 です。 |
+| `three_way_deadlock` | 3 行目に 30 を追加。各接続が担当行に +1、次の行に +2 を要求し、A→B→C→A の循環を確認。`40P01` は 1 接続だけ。中断される接続を固定せず、成功した 2 接続の加算だけを初期値に適用して全行と比較します。 |
+
+## 実行と検証範囲
+
+リポジトリ直下で `nix develop -c tools/postgres` を実行します。専用 Unix ソケットの一時クラスタを作り、終了時に破棄します。同じ一時クラスタの環境でこの試験だけを起動するコマンドは `python3 -I formal/postgres/contention.py -v` です。`ZDB_REFERENCE_SOCKET` はそのクラスタのソケットディレクトリを指します。
+
+この結果は参照機で指定順に実行した場合に限ります。Blood との比較、任意の実行順での直列化可能性、待ち時間の上限や公平性、障害復旧、ブランチ間の分離は別途検証が必要です。
+
+[待ち先の観測](https://www.postgresql.org/docs/18/functions-info.html) ／ [ロックの競合と寿命](https://www.postgresql.org/docs/18/explicit-locking.html) ／ [分離レベルと直列化](https://www.postgresql.org/docs/18/transaction-iso.html)

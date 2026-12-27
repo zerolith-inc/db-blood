@@ -12,8 +12,14 @@ lean -DwarningAsError=true --run Visibility.lean > "$work/visibility.tsv" || {
 }
 diff -u vectors/visibility.tsv "$work/visibility.tsv"
 
+lean -DwarningAsError=true --run Predicates.lean > "$work/predicates.tsv" || {
+    cat "$work/predicates.tsv" >&2
+    exit 1
+}
+diff -u vectors/predicates.tsv "$work/predicates.tsv"
+
 # Keep TLC state, crash traces and generated modules out of the checkout.
-for model in Visibility Transaction Retention Extended; do
+for model in Visibility Transaction Retention Extended Portals; do
     cp "$model.tla" "$model.cfg" "$work"
     (
         cd "$work"

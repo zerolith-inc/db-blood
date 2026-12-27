@@ -61,5 +61,5 @@ def replay(path):
 
 
 if __name__ == "__main__":
-    for name in ("queries.jsonl", "sessions.jsonl"):
+    for name in ("queries.jsonl", "sessions.jsonl", "boundaries.jsonl", "migrations.jsonl", "catalog.jsonl"):
         replay(Path(__file__).with_name(name))

@@ -1,6 +1,6 @@
 # Zerolith DB
 
-[Phase 1 確認用仕様（日本語）](docs/phase-1.md) · [PostgreSQL互換性の詳細と実測例](docs/postgres-compatibility.md)
+[Phase 1 確認用仕様（日本語）](docs/phase-1.md) · [PostgreSQL互換性の詳細と実測例](docs/postgres-compatibility.md) · [実装前の検証範囲と境界例](docs/verification-map.md)
 
 Zerolith DB targets a self-hosted, branchable PostgreSQL-compatible database
 written in Blood. The repository currently contains specifications, formal models
@@ -13,6 +13,10 @@ Rust is used for independent checks. The commands below run those checks.
 | --- | --- | --- |
 | [Phase 1](.ael/phase1.k) | Release scope, library boundaries and end-to-end acceptance scenarios. | Planned product checks. |
 | [Query semantics](.ael/semantics.k) | Results, types, errors and transaction status per frontend message. | [Simple Query transcripts](formal/postgres/queries.jsonl) from PostgreSQL 18.7. |
+| [Type resolution and predicates](.ael/expressions.k) | Expression contexts, errors and three-valued logic. | [Lean laws](formal/Predicates.lean), [SQL consumers](formal/postgres/predicates.py) and [ordered type pairs](formal/postgres/resolution.py). |
+| [SQL boundaries](.ael/boundaries.k) | Query composition, containers, migrations, privileges, catalog introspection and index visibility. | [Recorded responses](formal/postgres/boundaries.jsonl), [migrations](formal/postgres/migrations.jsonl), [roles and metadata](formal/postgres/catalog.jsonl) and [access path comparisons](formal/postgres/plans.py). |
+| [Contention](.ael/contention.k) | Wait queues, savepoint rollback, foreign keys and serialization outcomes. | [Observed wait edges and committed rows](formal/postgres/contention.py). |
+| [Portals](.ael/portals.k) | Batches, response order and lifetime across savepoints and Sync. | [Protocol frames](formal/postgres/portals.py) and [finite SELECT portal model](formal/Portals.tla). |
 | [Sessions](.ael/sessions.k) | Savepoints, cursor lifetime, DDL visibility, prepared plans and extended protocol recovery. | [Session transcripts](formal/postgres/sessions.jsonl), [libpq cycles](formal/postgres/extended.py) and [a finite Sync model](formal/Extended.tla). |
 | [Isolation and locks](.ael/isolation.k) | Four isolation names, lock conflicts, rechecks and timeout behavior. | [Reference schedules](formal/postgres/isolation.py) on independent connections. |
 | [PostgreSQL](.ael/postgres.k) | Wire sessions, SQL, catalogs, privileges and nine client workflows. | Reference server only. |
@@ -55,7 +59,7 @@ The checks can also run independently.
 
 Run `nix develop -c tools/postgres` to check the oracle alone. This also runs
 in `quick`. The disposable cluster listens on a private Unix socket. The
-reference uses UTF-8, C locale and UTC. Each transcript starts a new session. Each line contains
+reference uses UTF-8, C locale and UTC. Each Simple Query transcript starts a new session. Each line contains
 one simple Query message, its ordered responses and the resulting connection
 state. Fields record name, built-in type OID and type modifier. A JSON null
 represents SQL NULL. Keep statement boundaries and compare exact rows only
@@ -63,8 +67,13 @@ when the workload determines them. The separate session tests include all
 ordered table and row lock pairs, concurrent writes and extended bindings.
 Errors retain SQLSTATE, character position and available object diagnostics.
 The extended checks use libpq pipelines to distinguish statement success from
-commit at Sync. The TLC model covers a single Boolean row and one connection,
-excluding savepoints and transaction boundaries inside a cycle.
+commit at Sync. The Extended model covers a single Boolean row and one connection,
+excluding savepoints and transaction boundaries inside a cycle. The separate
+Portals model covers two named SELECT portals with one savepoint level.
+The type matrix uses a header per operation, followed by rows keyed by the
+left operand. Each cell stores a type OID, modifier and value, or an error
+marker, SQLSTATE and position. The verifier reconstructs every input from
+the ordered sample set and checks each matrix coordinate.
 
 Review reference changes against the pinned PostgreSQL server before repinning.
 The fixture never replaces its expectations on a test run. Record candidate

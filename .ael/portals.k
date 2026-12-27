@@ -1,0 +1,73 @@
+import ael
+import ael.ref
+import ael.impl
+
+ael.Operation(ref.component("postgres"), "describe_binding") {
+    title = "Describe the prepared statement and each bound result"
+    statement = "Resolve parameter types at Parse. Bind chooses input and output formats independently for each portal. Describe reports metadata without advancing execution."
+    interface = ref.interface("pgwire")
+    post = [
+        "ParseComplete precedes the statement's ParameterDescription, including an explicit zero parameter count. Follow with RowDescription for a row-producing statement, otherwise NoData. The statement reports format zero for every field, even after a binary Bind.",
+        "After BindComplete, Describe portal returns RowDescription or NoData alone. Preserve column order, aliases, source relation OID and attribute number (both zero for computed expressions), type OID, signed type length, type modifier and actual format.",
+        "No format codes select all text. One code applies to all fields. Per-field codes follow the corresponding parameter or result order. Treat length -1 as NULL and 0 as empty. Use network byte order for binary int4.",
+        "Distinguish an empty prepared query (NoData, EmptyQueryResponse), a command without RETURNING (NoData, CommandComplete), a zero-column SELECT (zero-field RowDescription and DataRow), and a typed result with zero rows.",
+        "Execute itself sends no ParameterDescription or RowDescription. Repeated Describe of a suspended portal keeps its formats and position."
+    ]
+    satisfies = [ref.requirement("session_semantics")]
+    preserves = [ref.invariant("sql_observations")]
+}
+
+ael.Operation(ref.component("postgres"), "fetch_portal") {
+    title = "Execute, suspend and resume a bound result"
+    statement = "Each portal keeps its own bindings and next row. Observe the rows and terminal response for each Execute separately, including across Flush and explicit-transaction Sync."
+    interface = ref.interface("pgwire")
+    post = [
+        "For an ordered SELECT, Execute(0) drains all remaining rows. A positive limit larger than the remaining count completes immediately. Reaching a positive limit exactly yields PortalSuspended without CommandComplete, even on the last row.",
+        "On resumption send only the next rows. The completing SELECT tag counts rows in that Execute alone. After an exact final batch another Execute returns SELECT 0. A fully drained SELECT does not restart on another Execute.",
+        "An INSERT RETURNING can suspend output after applying all changes. Closing the result early discards unread rows without undoing the writes. With three inserts returning one field per row, fetching one then draining reports INSERT 0 2. Fetching exactly three suspends and a final drain reports INSERT 0 0. Both leave three rows.",
+        "Flush makes queued responses readable before the client sends Sync. Flush sends no acknowledgement or ReadyForQuery and leaves the implicit unit open. A later error can still roll back an already acknowledged write.",
+        "Each Sync reports one ReadyForQuery. Implicit success or abort ends portals with status I. An explicit transaction with status T keeps its portals. A failed explicit block reports E until recovery."
+    ]
+    satisfies = [ref.requirement("session_semantics")]
+    preserves = [ref.invariant("sql_observations"), ref.invariant("sync_recovery")]
+}
+
+ael.Operation(ref.component("postgres"), "portal_lifetime") {
+    title = "Track statement and portal names independently"
+    statement = "Keep separate session-local namespaces for prepared statements and portals. A bound portal retains its plan through source replacement or close."
+    interface = ref.interface("pgwire")
+    post = [
+        "Allow the same name for a statement and a portal. Closing one sends CloseComplete and releases only its own name. Repeating Close for an absent name also succeeds. Bind a fresh portal after Close without parsing the source again.",
+        "An unnamed Parse replaces the unnamed statement independently of either portal. An unnamed Bind replaces the unnamed portal independently of either statement. A nonempty Simple Query such as SAVEPOINT replaces both unnamed objects but preserves named objects in an open explicit transaction. An empty Query drops the unnamed statement but leaves the unnamed portal usable there.",
+        "Prepared statements survive implicit Sync and transaction end unless independently removed or replaced. End both named and unnamed ordinary portals at commit or rollback, including when suspended. An explicit Sync alone does not remove them.",
+        "ROLLBACK TO removes portals created in the discarded scope. An earlier portal keeps movement made in that scope. RELEASE promotes an open portal to the surrounding transaction."
+    ]
+    errors = {
+        duplicate = "Binding an occupied named portal reports 42P03, even after the SELECT has completed. The remaining extended requests are ignored through Sync."
+        missing = "Describe or Execute a missing portal with SQLSTATE 34000. Describe or Bind a missing prepared statement with 26000. Recovery after Sync must not replay skipped work."
+    }
+    satisfies = [ref.requirement("session_semantics")]
+    preserves = [ref.invariant("sql_observations"), ref.invariant("sync_recovery")]
+}
+
+ael.Flow("portal_cases") {
+    title = "Compare extended protocol message sequences"
+    statement = "On a fresh protocol 3.0 session per case, require the same ordered response types, field metadata, row payloads, command tags, SQLSTATE, transaction status and subsequent effects as PostgreSQL 18.7. Reference traces alone cannot establish Blood compatibility."
+    mode = "pipeline"
+    steps = [
+        "Describe the same statement and multiple portals with text, binary and mixed formats. Compare direct and computed columns, empty and NULL values, NoData and zero-field responses.",
+        "Read rows 1,2,3 in batches 2+1 and 2+2, then with no limit. Read through Flush before sending another request. Check the final tag and absence of unsolicited descriptions or ReadyForQuery.",
+        "Interleave bound results, rebind after Close, replace unnamed objects and reuse a statement name while the previous plan is suspended. Repeat across Sync, Simple Query, savepoint rollback, release and transaction end.",
+        "Observe INSERT RETURNING effects after early Close and completion. Flush a successful write before a duplicate error, discard queued work through Sync and inspect the recovered session."
+    ]
+    satisfies = [ref.requirement("postgres_clients"), ref.requirement("session_semantics")]
+    preserves = [ref.invariant("sql_observations"), ref.invariant("sync_recovery")]
+}
+
+impl.Bind(ref.flow("portal_cases")) {
+    verified_by = [
+        impl.file("formal/postgres/portals.py", purpose = "Replay ordinary protocol 3.0 operations and compare ordered frames on the disposable PostgreSQL 18.7 socket."),
+        impl.file("formal/Portals.tla", purpose = "Model two named SELECT portals, three rows, limits zero through four, explicit Sync and one savepoint level."),
+        impl.file("formal/Portals.cfg", purpose = "Check row advancement, exact-limit suspension and portal lifetimes on successful operations.")
+    ]
+}

@@ -1,0 +1,379 @@
+"""Fixed PostgreSQL 18.7 schedules. Only the observer decides when a wait exists."""
+import os
+import time
+import unittest
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+import psycopg
+from psycopg.pq import TransactionStatus as Tx
+
+
+READ = "SELECT id,v FROM accounts ORDER BY id"
+EXCLUSIVE = "LOCK TABLE accounts IN ACCESS EXCLUSIVE MODE"
+INITIAL = [(1, 10), (2, 20)]
+UPDATE = "UPDATE accounts SET v=v+1 WHERE id=1 RETURNING old.v,new.v"
+
+
+def result(conn, sql):
+    try:
+        cur = conn.execute(sql)
+        return cur.fetchall() if cur.description else cur.statusmessage
+    except psycopg.Error as exc:
+        if exc.sqlstate is None:
+            raise
+        return exc.sqlstate
+
+
+class Contention(unittest.TestCase):
+    def setUp(self):
+        def connect():
+            conn = psycopg.connect(host=os.environ["ZDB_REFERENCE_SOCKET"], autocommit=True,
+                                   prepare_threshold=None)
+            self.addCleanup(conn.close)
+            return conn
+
+        self.a, self.b, self.c, self.observer = (connect() for _ in range(4))
+        self.pool = self.enterContext(ThreadPoolExecutor(max_workers=3))
+        self.assertEqual(self.observer.info.server_version, 180007)
+        schema = psycopg.sql.Identifier(f"{self._testMethodName}_{self.observer.info.backend_pid}")
+        self.observer.execute(psycopg.sql.SQL("CREATE SCHEMA {}").format(schema))
+        for conn in (self.a, self.b, self.c, self.observer):
+            conn.execute(psycopg.sql.SQL("SET search_path TO {}").format(schema))
+            conn.execute("SET statement_timeout='10s'")
+        self.observer.execute("CREATE TABLE accounts (id int PRIMARY KEY, v int NOT NULL)")
+        self.observer.execute("INSERT INTO accounts VALUES (1,10), (2,20)")
+
+    def waiting(self, conn, sql, blocker, *, snapshot=False):
+        future = self.pool.submit(result, conn, sql)
+        self.edge(conn, blocker, future, snapshot=snapshot)
+        return future
+
+    def edge(self, conn, blocker, future, *, snapshot=False):
+        query = ("SELECT pg_safe_snapshot_blocking_pids(%s::int)" if snapshot
+                 else "SELECT pg_blocking_pids(%s::int)")
+        pid, expected = conn.info.backend_pid, blocker.info.backend_pid
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if future.done():
+                self.fail(f"{pid} finished before release by {expected}: {future.result()}")
+            blockers = self.observer.execute(query, (pid,)).fetchone()[0]
+            if expected in blockers:
+                return
+            time.sleep(0.005)
+        self.fail(f"Expected {pid} to wait on {expected}, last blockers {blockers}")
+
+    def finish(self, conn, command="COMMIT", expected=None):
+        self.assertEqual(result(conn, command), expected or command)
+        self.assertEqual(conn.info.transaction_status, Tx.IDLE)
+
+    def failed(self, conn):
+        self.assertEqual(conn.info.transaction_status, Tx.INERROR)
+        self.assertEqual(result(conn, "SELECT 1"), "25P02")
+        self.finish(conn, expected="ROLLBACK")
+
+    def final(self, rows):
+        for conn in (self.a, self.b, self.c):
+            self.assertEqual(conn.info.transaction_status, Tx.IDLE)
+        self.assertEqual(result(self.observer, READ), rows)
+
+    def reader_queue(self):
+        a, b, c = self.a, self.b, self.c
+        a.execute("BEGIN")
+        self.assertEqual(result(a, READ), INITIAL)
+        b.execute("BEGIN")
+        lock = self.waiting(b, EXCLUSIVE, a)
+        reader = self.waiting(c, READ, b)
+        return lock, reader
+
+    def test_queued_exclusive(self):
+        lock, reader = self.reader_queue()
+        self.finish(self.a)
+        self.assertEqual(lock.result(), "LOCK TABLE")
+        self.assertEqual(result(self.b, UPDATE), [(10, 11)])
+        self.edge(self.c, self.b, reader)
+        self.finish(self.b)
+        self.assertEqual(reader.result(), [(1, 11), (2, 20)])
+        self.final([(1, 11), (2, 20)])
+
+    def test_queued_cancel(self):
+        lock, reader = self.reader_queue()
+        self.b.cancel_safe(timeout=3)
+        self.assertEqual(lock.result(), "57014")
+        self.assertEqual(reader.result(), INITIAL)
+        self.failed(self.b)
+        self.finish(self.a)
+        self.final(INITIAL)
+
+    def test_upgrade_rollback(self):
+        a, b, c = self.a, self.b, self.c
+        a.execute("BEGIN")
+        a.execute("LOCK TABLE accounts IN ACCESS SHARE MODE")
+        a.execute("SAVEPOINT s")
+        a.execute(EXCLUSIVE)
+        reader = self.waiting(b, READ, a)
+        a.execute("ROLLBACK TO s")
+        self.assertEqual(reader.result(), INITIAL)
+        c.execute("BEGIN")
+        self.assertEqual(result(c, EXCLUSIVE + " NOWAIT"), "55P03")
+        self.failed(c)
+        self.finish(a)
+        self.final(INITIAL)
+
+    def test_row_upgrade_rollback(self):
+        a, b, c = self.a, self.b, self.c
+        a.execute("BEGIN")
+        a.execute("SELECT id FROM accounts WHERE id=1 FOR KEY SHARE")
+        a.execute("SAVEPOINT s")
+        a.execute("SELECT id FROM accounts WHERE id=1 FOR UPDATE")
+        writer = self.waiting(b, UPDATE, a)
+        a.execute("ROLLBACK TO s")
+        self.assertEqual(writer.result(), [(10, 11)])
+        probe = "SELECT v FROM accounts WHERE id=1 FOR UPDATE NOWAIT"
+        self.assertEqual(result(c, probe), "55P03")
+        self.finish(a)
+        self.assertEqual(result(c, probe), [(11,)])
+        self.final([(1, 11), (2, 20)])
+
+    def test_prior_row_lock(self):
+        a, b = self.a, self.b
+        a.execute("BEGIN")
+        a.execute("SELECT * FROM accounts WHERE id=1 FOR UPDATE")
+        a.execute("SAVEPOINT s")
+        self.assertEqual(result(a, UPDATE), [(10, 11)])
+        a.execute("ROLLBACK TO s")
+        self.assertEqual(result(a, READ), INITIAL)
+        writer = self.waiting(b, UPDATE, a)
+        self.finish(a)
+        self.assertEqual(writer.result(), [(10, 11)])
+        self.final([(1, 11), (2, 20)])
+
+    def test_nested_release(self):
+        a, b = self.a, self.b
+        a.execute("BEGIN")
+        xid = a.execute("SELECT pg_current_xact_id()::text").fetchone()[0]
+        a.execute("SAVEPOINT s")
+        a.execute("SAVEPOINT t")
+        self.assertEqual(result(a, UPDATE), [(10, 11)])
+        a.execute("RELEASE t")
+        self.assertEqual(result(a, READ), [(1, 11), (2, 20)])
+        self.assertEqual(result(self.c, READ), INITIAL)
+        writer = self.waiting(b, UPDATE, a)
+        # RELEASE has already removed the inner XID lock. B waits on A's top XID.
+        lock = self.observer.execute(
+            "SELECT transactionid::text FROM pg_locks WHERE pid=%s AND NOT granted",
+            (b.info.backend_pid,),
+        )
+        self.assertEqual(lock.fetchall(), [(xid,)])
+        a.execute("ROLLBACK TO s")
+        self.assertEqual(result(self.c, "SELECT v FROM accounts WHERE id=1 FOR UPDATE NOWAIT"),
+                         [(10,)])
+        self.edge(b, a, writer)
+        self.finish(a)
+        self.assertEqual(writer.result(), [(10, 11)])
+        self.final([(1, 11), (2, 20)])
+
+    def increments(self, middle, before):
+        a, b, c = self.a, self.b, self.c
+        a.execute("BEGIN")
+        b.execute("BEGIN")
+        self.assertEqual(result(a, UPDATE), [(10, 11)])
+        second = self.waiting(b, "UPDATE accounts SET v=v+2 WHERE id=1 RETURNING old.v,new.v", a)
+        third = self.waiting(c, "UPDATE accounts SET v=v+4 WHERE id=1 RETURNING old.v,new.v", b)
+        self.finish(a)
+        self.assertEqual(second.result(), [(11, 13)])
+        self.edge(c, b, third)
+        self.finish(b, middle)
+        self.assertEqual(third.result(), [(before, before + 4)])
+        self.final([(1, before + 4), (2, 20)])
+
+    def test_committed_middle(self):
+        self.increments("COMMIT", 13)
+
+    def test_aborted_middle(self):
+        self.increments("ROLLBACK", 11)
+
+    def test_locking_predicate(self):
+        self.a.execute("BEGIN")
+        self.assertEqual(result(self.a, UPDATE), [(10, 11)])
+        reader = self.waiting(self.b, "SELECT id FROM accounts WHERE v=10 FOR UPDATE", self.a)
+        self.finish(self.a)
+        self.assertEqual(reader.result(), [])
+        self.final([(1, 11), (2, 20)])
+
+    def test_conditional_upsert(self):
+        a, b, c = self.a, self.b, self.c
+        a.execute("BEGIN")
+        self.assertEqual(result(a, UPDATE), [(10, 11)])
+        b.execute("BEGIN")
+        upsert = self.waiting(b, "INSERT INTO accounts VALUES (1,90) ON CONFLICT (id) "
+                             "DO UPDATE SET v=excluded.v WHERE accounts.v=10 RETURNING v", a)
+        self.finish(a)
+        self.assertEqual(upsert.result(), [])
+        self.assertEqual(result(c, "SELECT v FROM accounts WHERE id=1 FOR UPDATE NOWAIT"), "55P03")
+        writer = self.waiting(c, UPDATE, b)
+        self.finish(b)
+        self.assertEqual(writer.result(), [(11, 12)])
+        self.final([(1, 12), (2, 20)])
+
+    def fixed_snapshot(self, resolution):
+        a, b = self.a, self.b
+        b.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        self.assertEqual(result(b, READ), INITIAL)
+        a.execute("BEGIN")
+        self.assertEqual(result(a, UPDATE), [(10, 11)])
+        writer = self.waiting(b, "UPDATE accounts SET v=v+2 WHERE id=1 RETURNING old.v,new.v", a)
+        self.finish(a, resolution)
+        if resolution == "COMMIT":
+            self.assertEqual(writer.result(), "40001")
+            self.failed(b)
+            self.final([(1, 11), (2, 20)])
+        else:
+            self.assertEqual(writer.result(), [(10, 12)])
+            self.finish(b)
+            self.final([(1, 12), (2, 20)])
+
+    def test_fixed_snapshot_commit(self):
+        self.fixed_snapshot("COMMIT")
+
+    def test_fixed_snapshot_abort(self):
+        self.fixed_snapshot("ROLLBACK")
+
+    def immediate_reference(self, resolution):
+        a, b = self.a, self.b
+        a.execute("CREATE TABLE child (pid int REFERENCES accounts)")
+        a.execute("BEGIN")
+        self.assertEqual(result(a, "INSERT INTO child VALUES (1)"), "INSERT 0 1")
+        self.assertEqual(result(self.c, UPDATE), [(10, 11)])
+        b.execute("BEGIN")
+        delete = self.waiting(b, "DELETE FROM accounts WHERE id=1 RETURNING id", a)
+        self.finish(a, resolution)
+        if resolution == "COMMIT":
+            self.assertEqual(delete.result(), "23503")
+            self.failed(b)
+            self.final([(1, 11), (2, 20)])
+            self.assertEqual(result(self.observer, "SELECT pid FROM child"), [(1,)])
+        else:
+            self.assertEqual(delete.result(), [(1,)])
+            self.finish(b)
+            self.final([(2, 20)])
+            self.assertEqual(result(self.observer, "SELECT pid FROM child"), [])
+
+    def test_child_commit(self):
+        self.immediate_reference("COMMIT")
+
+    def test_child_abort(self):
+        self.immediate_reference("ROLLBACK")
+
+    def deferred_reference(self, resolution):
+        a, b = self.a, self.b
+        a.execute("CREATE TABLE child (pid int REFERENCES accounts DEFERRABLE INITIALLY DEFERRED)")
+        a.execute("BEGIN")
+        self.assertEqual(result(a, "DELETE FROM accounts WHERE id=1"), "DELETE 1")
+        b.execute("BEGIN")
+        self.assertEqual(result(b, "UPDATE accounts SET v=99 WHERE id=2"), "UPDATE 1")
+        self.assertEqual(result(b, "INSERT INTO child VALUES (1)"), "INSERT 0 1")
+        commit = self.waiting(b, "COMMIT", a)
+        self.assertEqual(result(self.observer, READ), INITIAL)
+        self.assertEqual(result(self.observer, "SELECT pid FROM child"), [])
+        self.finish(a, resolution)
+        if resolution == "COMMIT":
+            self.assertEqual(commit.result(), "23503")
+            self.final([(2, 20)])
+            self.assertEqual(result(self.observer, "SELECT pid FROM child"), [])
+        else:
+            self.assertEqual(commit.result(), "COMMIT")
+            self.final([(1, 10), (2, 99)])
+            self.assertEqual(result(self.observer, "SELECT pid FROM child"), [(1,)])
+
+    def test_deferred_parent_commit(self):
+        self.deferred_reference("COMMIT")
+
+    def test_deferred_parent_abort(self):
+        self.deferred_reference("ROLLBACK")
+
+    def empty_range(self, level):
+        begin = "BEGIN ISOLATION LEVEL " + level
+        read = "SELECT id FROM accounts WHERE id BETWEEN 3 AND 9 ORDER BY id"
+        sessions = [self.a, self.b]
+        for conn in sessions:
+            conn.execute(begin)
+            self.assertEqual(result(conn, read), [])
+        for key, conn in enumerate(sessions, 3):
+            self.assertEqual(result(conn, f"INSERT INTO accounts VALUES ({key},1)"), "INSERT 0 1")
+        outcomes = [result(conn, "COMMIT") for conn in sessions]
+        if level == "REPEATABLE READ":
+            self.assertEqual(outcomes, ["COMMIT", "COMMIT"])
+            self.final(INITIAL + [(3, 1), (4, 1)])
+        else:
+            self.assertCountEqual(outcomes, ["COMMIT", "40001"])
+            winner = 3 + outcomes.index("COMMIT")
+            retry = sessions[outcomes.index("40001")]
+            self.assertEqual(retry.info.transaction_status, Tx.IDLE)
+            retry.execute(begin)
+            self.assertEqual(result(retry, read), [(winner,)])
+            self.finish(retry)
+            self.final(INITIAL + [(winner, 1)])
+
+    def test_range_repeatable_read(self):
+        self.empty_range("REPEATABLE READ")
+
+    def test_range_serializable(self):
+        self.empty_range("SERIALIZABLE")
+
+    def test_safe_snapshot(self):
+        a, b = self.a, self.b
+        a.execute("BEGIN ISOLATION LEVEL SERIALIZABLE")
+        self.assertEqual(result(a, UPDATE), [(10, 11)])
+        b.execute("BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY DEFERRABLE")
+        reader = self.waiting(b, READ, a, snapshot=True)
+        self.finish(a)
+        self.assertEqual(reader.result(), INITIAL)
+        self.assertEqual(result(b, READ), INITIAL)
+        self.finish(b)
+        self.final([(1, 11), (2, 20)])
+
+    def test_cancel_releases_earlier_writes(self):
+        a, b, c = self.a, self.b, self.c
+        a.execute("BEGIN")
+        self.assertEqual(result(a, UPDATE), [(10, 11)])
+        b.execute("BEGIN")
+        self.assertEqual(result(b, "UPDATE accounts SET v=99 WHERE id=2"), "UPDATE 1")
+        middle = self.waiting(b, UPDATE, a)
+        last = self.waiting(c, "UPDATE accounts SET v=v+2 WHERE id=2 RETURNING old.v,new.v", b)
+        b.cancel_safe(timeout=3)
+        self.assertEqual(middle.result(), "57014")
+        self.assertEqual(last.result(), [(20, 22)])
+        self.failed(b)
+        self.finish(a)
+        self.final([(1, 11), (2, 22)])
+
+    def test_three_way_deadlock(self):
+        sessions = [self.a, self.b, self.c]
+        self.observer.execute("INSERT INTO accounts VALUES (3,30)")
+        for key, conn in enumerate(sessions, 1):
+            conn.execute("BEGIN")
+            self.assertEqual(result(conn, f"UPDATE accounts SET v=v+1 WHERE id={key}"), "UPDATE 1")
+        pending = {
+            self.waiting(self.a, "UPDATE accounts SET v=v+2 WHERE id=2", self.b): 0,
+            self.waiting(self.b, "UPDATE accounts SET v=v+2 WHERE id=3", self.c): 1,
+            self.waiting(self.c, "UPDATE accounts SET v=v+2 WHERE id=1", self.a): 2,
+        }
+        # Each survivor must end its transaction to let the next waiter finish.
+        values = [10, 20, 30]
+        victims = []
+        for future in as_completed(pending, timeout=12):
+            i = pending[future]
+            if future.result() == "40P01":
+                victims.append(i)
+                self.failed(sessions[i])
+            else:
+                self.assertEqual(future.result(), "UPDATE 1")
+                self.finish(sessions[i])
+                values[i] += 1
+                values[(i + 1) % 3] += 2
+        self.assertEqual(len(victims), 1)
+        self.final(list(enumerate(values, 1)))
+
+
+if __name__ == "__main__":
+    unittest.main()

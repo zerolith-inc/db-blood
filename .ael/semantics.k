@@ -78,8 +78,9 @@ ael.Flow("pg_reference") {
     statement = "Keep deterministic SQL transcripts and synchronized session schedules reproducible on the pinned PostgreSQL reference server."
     mode = "pipeline"
     steps = [
-        "Start a fresh UTF-8 cluster in C locale with UTC time. Replay queries.jsonl and sessions.jsonl each on a fresh session in file order. Include diagnostic fields, empty commands and zero-column tuple counts. Each entry is one Query message. Compare all recorded results and final transaction status.",
+        "Start a fresh UTF-8 cluster in C locale with UTC time. Replay queries.jsonl, sessions.jsonl, boundaries.jsonl, migrations.jsonl and catalog.jsonl each on a fresh session in file order. Include diagnostic fields, empty commands and zero-column tuple counts. Each entry is one Query message. Compare all recorded results and final transaction status.",
         "Run formal/postgres/isolation.py on independent connections. Synchronize lock waits using observed blockers. Test both orders of each lock pair and permit either deadlock victim with the corresponding committed state.",
+        "Exercise the typed expression matrix and predicate laws, concurrent wait schedules, portal frames and physical access paths on the same reference release.",
         "Run formal/postgres/extended.py with the same reference cluster. Compare prepared parameter and result metadata, NULL versus empty payload, skipped requests and successful or failed publication at Sync.",
         "Review any reference drift before replacing expectations. On the product replay identical workloads on equivalent fresh data and preserve failures separately. Passing the reference alone cannot establish product compatibility."
     ]
@@ -91,6 +92,9 @@ impl.Bind(ref.flow("pg_reference")) {
         impl.file("tools/postgres", purpose = "Create the disposable PostgreSQL cluster and run all reference checks."),
         impl.file("formal/postgres/queries.jsonl", purpose = "Freeze the SQL, text results, column metadata, command tags, errors and transaction states observed on PostgreSQL 18.7."),
         impl.file("formal/postgres/sessions.jsonl", purpose = "Freeze cursor, savepoint, prepared plan, DDL, MERGE, diagnostic and relational expression outcomes."),
+        impl.file("formal/postgres/boundaries.jsonl", purpose = "Compare scalar, container, recursive, aggregate, join and window boundaries."),
+        impl.file("formal/postgres/migrations.jsonl", purpose = "Check referential actions, identity progress, validation, dependencies and remaining state."),
+        impl.file("formal/postgres/catalog.jsonl", purpose = "Check transactional metadata, cached statement execution, privileges and row policies."),
         impl.file("formal/postgres/queries.py", purpose = "Replay each simple Query and compare every response before ReadyForQuery."),
         impl.file("formal/postgres/extended.py", purpose = "Exercise extended query metadata, binary parameters and implicit, explicit and deferred pipeline recovery."),
         impl.file("formal/postgres/isolation.py", purpose = "Check lock matrices, synchronized transactions, timeout effects, cancellation and extended query bindings on PostgreSQL.")
