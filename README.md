@@ -84,6 +84,9 @@ parent changes. A deletion masks the captured value.
    server and checks row outcomes. PostgreSQL compatibility tests need a second
    server once the database exists.
 
+The visibility fixture carries its Verus postcondition inline. AEL pins that
+small file in full so a weakened annotation also triggers review.
+
 AEL checks references and detects changed pins. It does not execute proofs.
 Review changes to specifications and verifier pins together with the corresponding
 evidence. The workflow validates the checked-out revision. Protecting changes to

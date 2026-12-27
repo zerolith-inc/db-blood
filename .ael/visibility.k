@@ -43,6 +43,7 @@ impl.Bind(ref.invariant("snapshot_isolation")) {
 
 impl.Bind(ref.invariant("delete_hides_base")) {
     verified_by = [
+        impl.file("crates/verification/src/lib.rs", purpose = "Pin the inline Verus postcondition and its proof target in this small reference fixture."),
         impl.file("tools/verus", purpose = "Require a Verus proof of the fork_visibility postcondition on the Rust implementation."),
         impl.file("fuzz/fuzz_targets/visibility.rs", purpose = "Exercise deletions and subsequent writes on ancestors."),
         impl.file("formal/Visibility.lean", purpose = "Prove deletion hides every base and generate executable cases."),
