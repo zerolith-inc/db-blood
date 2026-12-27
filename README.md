@@ -1,14 +1,21 @@
 # Zerolith DB
 
-This repository bootstraps verification for a branchable PostgreSQL-compatible database.
-The Rust fixtures exercise branch visibility and commit recovery. The database
-contracts describe the intended behavior. There is no server, persistent storage,
-wire protocol or production durability guarantee yet.
+[Phase 1 確認用仕様（日本語）](docs/phase-1.md)
+
+Zerolith DB targets a self-hosted, branchable PostgreSQL-compatible database
+written in Blood. The repository currently contains specifications, formal models
+and verification fixtures. The Blood server and CLI are still to be built.
+Rust is used for independent checks. The commands below run those checks.
 
 ## Database contracts
 
 | AEL source | Contract | Current evidence |
 | --- | --- | --- |
+| [Phase 1](.ael/phase1.k) | Release scope, library boundaries and end-to-end acceptance scenarios. | Planned product checks. |
+| [PostgreSQL](.ael/postgres.k) | Wire sessions, SQL, catalogs, privileges and nine client workflows. | Reference server only. |
+| [Agent workspaces](.ael/control.k) | Tenant isolation, CLI, API, branch grants, TTL, request replay and activity. | Pending integration checks. |
+| [Storage](.ael/storage.k) | Versioned WAL, immutable sorted runs, range reads and cache eviction. | Pending physical storage tests. |
+| [Self-hosting](.ael/host.k) | Blood implementation, deployment profiles, archive restore and compute lifecycle. | Pending real process and storage tests. |
 | [Transactions](.ael/transactions.k) | READ COMMITTED captures a view for each ordinary SELECT. Private writes override the view. Commit publishes the whole batch. | [Transaction.tla](formal/Transaction.tla) interleaves a two-row writer with a reader, commit, abort and a fresh statement. |
 | [Branches](.ael/branches.k) | Fork pins the parent cut, including committed changes awaiting upload. Dropping an ancestor retains dependencies of live descendants. | [Retention.tla](formal/Retention.tla) checks that a grandchild still masks a deleted value when WAL, checkpoint and drop operations interleave. |
 | [Commit and recovery](.ael/commit.k) | One database orders branch events and commits. Acknowledgement follows durability and publication. Local mode assumes disk survival. Three-node mode requires durable majority agreement. | [Commit fixture](crates/verification/tests/commit.rs) checks one simulated log and concurrent single-key histories. |

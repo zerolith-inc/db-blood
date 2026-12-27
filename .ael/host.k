@@ -1,0 +1,126 @@
+import ael
+import ael.ref
+import ael.impl
+
+ael.Requirement("self_host") {
+    title = "Self-hosted Phase 1"
+    statement = "Run one Linux executable locally, with an existing S3-compatible bucket, or as a three-node replicated group with object storage. No hosted control plane is required."
+    description = "Allow idle compute to suspend automatically. Operators can distinguish the acknowledged WAL position from the independently restorable object-store position."
+}
+
+ael.Decision("blood_engine") {
+    title = "Implement Phase 1 in Blood"
+    statement = "Use Blood for the initial server, SQL engine, storage, replication, management API and CLI. Keep Rust fixtures as independent verification tools."
+    rationale = "Deliver one self-hosted product while interest in Blood is timely. Keep the contracts, models, regression inputs and PostgreSQL oracle portable if the language changes."
+    governs = [
+        ref.component("host"), ref.component("postgres"), ref.component("control"),
+        ref.component("branches"), ref.component("transactions"), ref.component("commit"), ref.component("storage")
+    ]
+    motivated_by = [ref.requirement("self_host")]
+}
+
+ael.Component("host") {
+    title = "Storage and compute lifecycle"
+    statement = "Manage database compute, durable WAL, shared immutable storage and disposable caches under one database authority."
+    uses = [ref.component("commit"), ref.component("branches"), ref.component("storage")]
+    satisfies = [ref.requirement("self_host"), ref.requirement("recover_committed_prefix")]
+    preserves = [ref.invariant("restorable_root"), ref.invariant("safe_wake")]
+}
+
+ael.Invariant("restorable_root") {
+    title = "Verified restore boundary"
+    statement = "An advertised external restore point identifies a published checkpoint and a contiguous committed suffix with all transitively required data durable in object storage."
+    description = "Local-only mode has no external restore point. Only a validated publication record advances the external position. Never infer it from file names or upload order."
+    scope = [ref.component("host")]
+}
+
+ael.Invariant("safe_wake") {
+    title = "Safe compute suspension"
+    statement = "Suspension cannot lose committed state or interrupt active transactions. After wake no request observes stale authority, an incomplete replay or a revived expired branch."
+    scope = [ref.component("host")]
+}
+
+ael.Operation(ref.component("host"), "archive") {
+    title = "Publish an external restore point"
+    statement = "Asynchronously persist immutable runs, manifests and committed WAL under a database-specific prefix. Publish the restore record only after checking its dependencies and commit evidence."
+    calls = [ref.component("storage").operation("rewrite"), ref.component("branches").operation("checkpoint")]
+    post = ["Retain the prior restore point until its replacement is independently recoverable. Protect published roots during GC."]
+    errors = { interrupted = "Keep the last complete boundary visible. Retry safely without making client commit success depend on an upload." }
+    preserves = [ref.invariant("restorable_root")]
+}
+
+ael.Operation(ref.component("host"), "restore") {
+    title = "Restore from external storage"
+    statement = "On explicit disaster restore to an isolated target, validate the selected published root and replay only through the advertised external position."
+    calls = [ref.component("commit").operation("recover")]
+    post = ["Report the restored position. Never present an older archive as an up-to-date restart of the original writer."]
+    errors = { incomplete = "Refuse a corrupt or incomplete dependency chain. Do not silently restore an earlier position." }
+    preserves = [ref.invariant("restorable_root")]
+}
+
+ael.Operation(ref.component("host"), "suspend") {
+    title = "Suspend idle compute"
+    statement = "After the configured idle interval, serialize admission with draining and release idle compute and disposable caches."
+    pre = ["No active transaction, pinned statement or unresolved publication depends on the compute being released."]
+    post = ["Keep the wake listener, WAL durability, quorum duties and all recovery roots available."]
+    errors = { busy = "Cancel suspension or queue the arriving work for wake. Never discard work to reach idle." }
+    preserves = [ref.invariant("safe_wake")]
+}
+
+ael.Operation(ref.component("host"), "resume") {
+    title = "Resume a database"
+    statement = "Coalesce concurrent wake requests. Establish authority and restore the current committed prefix before allowing admission."
+    calls = [ref.component("commit").operation("recover")]
+    post = ["A running database reuses its current authoritative view. A cold cache reads verified files on demand."]
+    errors = { unavailable = "Block or fail if authority or necessary durable state is missing. Never serve an earlier external restore point as current." }
+    preserves = [ref.invariant("safe_wake")]
+}
+
+impl.Bind(ref.invariant("restorable_root")) {
+    unverified = [impl.Gap { reason = "Exercise real uploads, interrupted publication, missing dependencies, cold caches and fresh-host restore against an S3-compatible endpoint." }]
+}
+
+impl.Bind(ref.invariant("safe_wake")) {
+    unverified = [impl.Gap { reason = "Race suspension and recovery with active transactions, simultaneous connects, TTL expiry and leadership changes on the server." }]
+}
+
+ael.Config(ref.component("host"), "deployment") {
+    title = "Deployment profiles"
+    statement = "Select a persistent data directory and a compatible durability profile before opening the store."
+    values = ["local", "single_s3", "ha_s3"]
+    default = "local"
+    set_at = "boot"
+    description = "local uses one disk with synchronized WAL and local checkpoint files. single_s3 uses the same WAL guarantee and asynchronous object storage. ha_s3 uses three independent durable WAL replicas, majority commit and asynchronous object storage."
+}
+
+ael.Config(ref.component("host"), "idle_seconds") {
+    title = "Idle suspension interval"
+    statement = "A positive idle interval triggers automatic suspension of unused database compute. Zero disables automatic suspension."
+    set_at = "dynamic"
+    description = "Measure elapsed idle time with a monotonic clock. An open transaction counts as active. Keep session state for idle connections or wait for their release."
+}
+
+ael.Operation(ref.component("host"), "start") {
+    title = "Start or reopen a database"
+    statement = "zerolith start opens a local data directory and listens on loopback for PostgreSQL clients on port 5432 by default."
+    post = [
+        "Lock the directory against concurrent writers. Distinguish a new empty store from restart. Validate identity, format, profile and durable membership before accepting work.",
+        "Both S3 profiles take an existing endpoint, bucket and isolated prefix with credentials supplied separately. Require verifiable reads, range reads, immutable writes and safe publication under one authority.",
+        "HA requires stable distinct member IDs, peer addresses and independent WAL directories. Reopening one replica alone cannot bootstrap a different cluster or force local mode.",
+        "Report readiness only after recovery and authority checks. On graceful shutdown stop admission, drain or abort open transactions and retain the synchronized prefix."
+    ]
+    errors = { invalid = "Reject ambiguous existing storage, incompatible profiles, conflicting membership or unusable configuration without reformatting the directory or replacing a remote root." }
+    calls = [ref.component("commit").operation("recover")]
+    satisfies = [ref.requirement("self_host")]
+}
+
+ael.Operation(ref.component("host"), "status") {
+    title = "Report durability and capacity"
+    statement = "zerolith status exposes scoped readiness, profile, authority, replica health, committed position, local persistence, archive coverage and effective retention."
+    post = [
+        "Report branch and database IDs, compute state, WAL bytes, run bytes, cache usage, active pins, pending uploads and the oldest accessible position. Distinguish unknown from zero.",
+        "During upload failure report degraded archive health, retain uncovered WAL and bound pending work. Apply backpressure or refuse work before exhausting safe durable space. Never delete protected history to admit writes.",
+        "On local disk loss only explicitly archived history is externally recoverable. Report a missing archive as unavailable. Do not claim zero data loss after destruction of the sole disk or a replicated majority."
+    ]
+    preserves = [ref.invariant("restorable_root")]
+}

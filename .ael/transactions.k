@@ -4,21 +4,21 @@ import ael.impl
 
 ael.Requirement("read_committed") {
     title = "PostgreSQL read committed"
-    statement = "Each ordinary SELECT sees one committed branch snapshot plus the transaction's own preceding changes."
+    statement = "At READ COMMITTED on a live connection each ordinary SELECT sees one committed branch snapshot plus the transaction's own preceding changes."
     description = "READ COMMITTED is the default. Two statements in one transaction may see different concurrent commits. This contract excludes sequences and volatile external effects."
 }
 
 ael.Component("transactions") {
     title = "Transaction visibility"
     statement = "Transactions bind to one tenant, database and branch identity and keep tentative changes private."
-    uses = [ref.component("commit")]
-    satisfies = [ref.requirement("read_committed")]
-    preserves = [ref.invariant("statement_view"), ref.invariant("atomic_batch")]
+    uses = [ref.component("commit"), ref.component("storage")]
+    satisfies = [ref.requirement("read_committed"), ref.requirement("serializable")]
+    preserves = [ref.invariant("statement_view"), ref.invariant("atomic_batch"), ref.invariant("serial_execution")]
 }
 
 ael.Invariant("statement_view") {
     title = "Stable statement view"
-    statement = "An ordinary scan chooses the newest reachable committed version at statement start unless a private write overrides it."
+    statement = "At READ COMMITTED a live scan chooses the newest reachable committed version at statement start unless a private write overrides it."
     scope = [ref.component("transactions")]
     description = "Each ancestor is bounded by the corresponding fork version. A visible tombstone ends lookup. A statement never mixes two snapshots."
 }
@@ -38,19 +38,20 @@ ael.State(ref.component("transactions"), "workspace") {
 
 ael.Operation(ref.component("transactions"), "select") {
     title = "Read statement snapshot"
-    statement = "Each statement captures one branch view and overlays prior writes from the current transaction."
+    statement = "Each live READ COMMITTED statement captures one branch view and overlays prior writes from the current transaction."
+    calls = [ref.component("storage").operation("lookup")]
     reads = [ref.component("transactions").state("workspace")]
-    pre = ["The session is authorized for this tenant, database and immutable branch identity."]
+    pre = ["The session is authorized for this tenant, database and immutable branch or named snapshot identity."]
     post = ["A concurrent commit after capture cannot change an ordinary SELECT already in progress."]
-    errors = { denied = "Reject cross-tenant access and stale or dropped branch identities." }
+    errors = { denied = "Reject cross-tenant access and retired session targets. A live snapshot ID is independent of the source branch. A pinned statement may finish after retirement." }
     satisfies = [ref.requirement("read_committed")]
 }
 
 ael.Operation(ref.component("transactions"), "modify") {
     title = "Stage row changes"
-    statement = "Conflicting updates wait for the concurrent writer and recheck the predicate against the committed replacement row."
+    statement = "At READ COMMITTED conflicting updates wait for the concurrent writer and recheck the predicate against the committed replacement row."
     writes = [ref.component("transactions").state("workspace")]
-    post = ["Skip a deleted row or a row that no longer matches. After concurrent abort use the previous committed row."]
+    post = ["At READ COMMITTED skip a deleted row or a row that no longer matches. After concurrent abort use the previous committed row."]
     errors = {
         duplicate_key = "Report SQLSTATE 23505 for an unhandled unique violation."
         deadlock = "Abort the deadlock victim with SQLSTATE 40P01."
@@ -88,4 +89,53 @@ impl.Bind(ref.invariant("atomic_batch")) {
         impl.file("formal/Transaction.cfg", purpose = "Enable AtomicBatch during model checking.")
     ]
     unverified = [impl.Gap { reason = "Crash recovery of a real multi-key batch including indexes and transactional DDL remains untested." }]
+}
+
+ael.Requirement("serializable") {
+    title = "Serializable transactions"
+    statement = "A client may explicitly request SERIALIZABLE and retry a transaction when concurrent results cannot be reconciled with a serial execution."
+}
+
+ael.Invariant("serial_execution") {
+    title = "Serializable committed histories"
+    statement = "Committed SERIALIZABLE transactions on one branch admit an equivalent serial execution including predicates, absent rows and constraints."
+    scope = [ref.component("transactions")]
+    description = "Check histories where all participating transactions use SERIALIZABLE. Never infer whole-transaction serializability from the single-key register check."
+}
+
+ael.Operation(ref.component("transactions"), "begin") {
+    title = "Transaction options and lifetime"
+    statement = "Start explicit transactions with BEGIN or START TRANSACTION and use implicit transactions for commands outside a block."
+    post = [
+        "Default to READ COMMITTED. Honor explicit SERIALIZABLE, READ ONLY and READ WRITE. Report the effective settings through SHOW.",
+        "Reject unsupported isolation requests and illegal mid-transaction changes explicitly. Never execute a requested stronger mode as READ COMMITTED.",
+        "At SERIALIZABLE keep a stable transaction view plus private changes. Detect nonserializable histories including write skew and phantoms before reporting success."
+    ]
+    errors = { serialization = "Emit 40001 on serialization failure. Retry the entire transaction from the client. Never silently replay client effects." }
+    satisfies = [ref.requirement("serializable")]
+    preserves = [ref.invariant("serial_execution")]
+}
+
+ael.Operation(ref.component("transactions"), "savepoint") {
+    title = "Nested savepoint recovery"
+    statement = "SAVEPOINT records a private boundary in an explicit transaction and ROLLBACK TO restores that boundary even after a statement failure."
+    post = [
+        "Resolve the most recent matching name. ROLLBACK TO keeps the target usable and discards newer savepoints, changes and locks acquired after it.",
+        "RELEASE combines the selected scope and its nested work into the outer transaction without making any change public.",
+        "Restore transactional DDL, rows, indexes and local settings together. Transaction end removes all savepoints."
+    ]
+    errors = { unknown_name = "Report the PostgreSQL error for a missing savepoint without publishing tentative work." }
+    preserves = [ref.invariant("atomic_batch")]
+}
+
+ael.Operation(ref.component("transactions"), "allocate") {
+    title = "Branch-local sequence values"
+    calls = [ref.component("commit").operation("publish")]
+    statement = "Allocation on an existing sequence is visible to concurrent users of the same branch and survives rollback of the calling transaction."
+    description = "Order nextval and setval on an existing sequence independently of the caller's row transaction. Persist this position in WAL before reporting allocation. Fork, pin and recovery include allocations through their cut even if the allocating transaction later aborts. A new sequence created in a private catalog becomes public only at commit."
+    post = ["Compare nextval, currval, setval, defaults and failed inserts with PostgreSQL within one branch. Existing sequence allocations are excluded from transactional rollback and row diffs. Gaps and independent child allocation are legal. Reject changes to persistent sequences on read-only views with 25006."]
+}
+
+impl.Bind(ref.invariant("serial_execution")) {
+    unverified = [impl.Gap { reason = "Check write skew, predicate phantoms and concurrent unique insertion with a serial history oracle and a live server." }]
 }

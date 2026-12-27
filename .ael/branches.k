@@ -2,12 +2,23 @@ import ael
 import ael.ref
 import ael.impl
 
+ael.Requirement("branch_history") {
+    title = "Time travel and comparison"
+    statement = "Read or fork any retained committed cut, pin a snapshot for later restoration and compare branch changes from their common ancestor."
+}
+
 ael.Component("branches") {
     title = "Branch lifecycle"
     statement = "The branch catalog maps names to immutable identities, pinned ancestor versions and independent writable heads."
     uses = [ref.component("commit")]
-    satisfies = [ref.requirement("fork_visibility")]
-    preserves = [ref.invariant("branch_cut"), ref.invariant("reachable_history")]
+    satisfies = [ref.requirement("fork_visibility"), ref.requirement("branch_history")]
+    preserves = [ref.invariant("branch_cut"), ref.invariant("reachable_history"), ref.invariant("historical_views")]
+}
+
+ael.Invariant("historical_views") {
+    title = "Consistent historical views"
+    statement = "Historical reads and restored branches reproduce the selected committed view. Applying each side's net diff to the common base reproduces that side's logical rows and schema."
+    scope = [ref.component("branches")]
 }
 
 ael.Invariant("branch_cut") {
@@ -21,7 +32,7 @@ ael.Invariant("reachable_history") {
     title = "Retain live history"
     statement = "Every retained snapshot produces identical reads before and after compaction, reclamation or removal of an ancestor."
     scope = [ref.component("branches")]
-    description = "Live heads, descendant cuts, active readers, retained time-travel snapshots and recovery checkpoints are roots. Traverse dependencies transitively, including WAL tails and deletion markers."
+    description = "Live heads, descendant cuts, active readers, retained time-travel windows, named snapshots, common bases for live diffs and recovery checkpoints are roots. Traverse dependencies transitively, including WAL tails and deletion markers."
 }
 
 ael.State(ref.component("branches"), "catalog") {
@@ -30,6 +41,44 @@ ael.State(ref.component("branches"), "catalog") {
     form = "store"
     persistence = "disk"
     concurrency = "mvcc"
+}
+
+ael.Operation(ref.component("branches"), "snapshot") {
+    title = "Read a historical cut"
+    statement = "Resolve a retained version or the last commit at or before a requested time in the branch timeline. Pin the complete read-only view for the reader."
+    reads = [ref.component("branches").state("catalog")]
+    post = ["Return the resolved version. Use this cut for rows, schema and indexes even as the live head advances."]
+    errors = { unavailable_version = "Reject a cut outside the retained timeline. Never substitute the oldest retained version or the current head." }
+    preserves = [ref.invariant("reachable_history")]
+}
+
+ael.Operation(ref.component("branches"), "pin") {
+    title = "Manage named snapshots"
+    statement = "Create or release a durable named pin on a resolved cut in commit order. Restore by forking the pin into a fresh writable branch."
+    writes = [ref.component("branches").state("catalog")]
+    calls = [ref.component("commit").operation("publish")]
+    post = ["A snapshot has its own immutable ID and grant and survives source drop. Release rejects new statements against that ID. Already running statements, other roots and restored branches keep their pins."]
+    preserves = [ref.invariant("reachable_history")]
+}
+
+ael.Operation(ref.component("branches"), "restore") {
+    title = "Restore a named snapshot"
+    statement = "Atomically branch from a durable snapshot into a new identity without moving any existing head or requiring the original source to remain live."
+    pre = ["Authorize the snapshot and destination in the same tenant and database. Resolve a live named pin."]
+    post = ["Publish the new name and pin its lineage together in commit order without copying the underlying database."]
+    errors = { conflict = "Reject a missing pin or occupied name without changing the catalog." }
+    writes = [ref.component("branches").state("catalog")]
+    calls = [ref.component("commit").operation("publish")]
+    preserves = [ref.invariant("branch_cut"), ref.invariant("reachable_history"), ref.invariant("historical_views")]
+}
+
+ael.Operation(ref.component("branches"), "diff") {
+    title = "Compare branch histories"
+    statement = "Pin both endpoints and their latest shared lineage cut. Return each side's net schema and row changes relative to that base."
+    post = ["Identify all three versions. Omit reverted changes. Report both sides of divergent edits without applying either side."]
+    calls = [ref.component("branches").operation("snapshot")]
+    errors = { no_base = "Reject unrelated histories or an unavailable base without producing a partial comparison." }
+    preserves = [ref.invariant("reachable_history")]
 }
 
 ael.Operation(ref.component("branches"), "fork") {
@@ -90,6 +139,10 @@ ael.Decision("immutable_runs") {
     motivated_by = [ref.invariant("reachable_history")]
 }
 
+impl.Bind(ref.invariant("historical_views")) {
+    unverified = [impl.Gap { reason = "Compare restored views and reconstructed diff endpoints with independently saved row and schema snapshots across source removal." }]
+}
+
 impl.Bind(ref.invariant("branch_cut")) {
     verified_by = [
         impl.file("formal/Visibility.tla", purpose = "Check the value at the fork step and isolation after a parent update."),
@@ -105,4 +158,35 @@ impl.Bind(ref.invariant("reachable_history")) {
         impl.file("formal/Retention.cfg", purpose = "Check NoResurrection across all reachable retention states.")
     ]
     unverified = [impl.Gap { reason = "Until compaction and GC exist, tests cannot rule out reclaiming a file or WAL tail needed by a grandchild." }]
+}
+
+ael.Config(ref.component("branches"), "retention") {
+    title = "History retention period"
+    statement = "Configure a nonnegative database history window in seconds for point-in-time reads, branching and committed activity."
+    set_at = "dynamic"
+    description = "Expose the effective oldest accessible cut. Preserve the predecessor needed at the lower bound, plus all pinned roots. Shrinking the window cannot revoke an acquired pin. Expanding it cannot re-create reclaimed history."
+}
+
+ael.Operation(ref.component("branches"), "resolve") {
+    title = "Resolve a history selector"
+    statement = "Resolve one branch ID with either a database-local version, a UTC instant, or no selector for its current head."
+    post = [
+        "Assign nondecreasing commit times in publication order across restart and failover. Break timestamp ties by highest committed version. Include the boundary itself.",
+        "Return the latest visible branch state through the selected position. A branch starts at creation with the captured parent cut. Later parent changes are never included.",
+        "Keep historical connections read-only across statements and transactions for the lifetime of their authorized target. Source drop retires branch-based views but leaves independent named pins usable. Reject attempts to advance to live or acquire write locks. Use current admission permissions."
+    ]
+    errors = { outside = "Reject future positions, pre-creation times and expired cuts. A named pin remains separately usable until released." }
+    preserves = [ref.invariant("historical_views")]
+}
+
+ael.Operation(ref.component("branches"), "changes") {
+    title = "Encode logical differences"
+    statement = "Compare pinned schemas by stable object identity and rows by primary key, retaining old and new values for each side."
+    post = [
+        "Report created, altered, renamed and dropped tables, columns, indexes, policies and constraints with ordered definitions. Reused names with new identities are drop plus create.",
+        "For a stable primary key report insert, update and delete. Key changes are delete plus insert. Without a comparable key report differences in full-row multiplicities, preserving NULLs and duplicates.",
+        "Include all rows on the present side of a created or dropped table. Decode each side with its own schema. Keep output order stable by side, object and key or canonical row.",
+        "Return base, left and right identities and cuts, and a cursor on truncation. Equal endpoints have empty changes. No implicit merge or conflict resolution."
+    ]
+    preserves = [ref.invariant("historical_views")]
 }

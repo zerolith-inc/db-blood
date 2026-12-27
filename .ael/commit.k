@@ -16,7 +16,7 @@ ael.Invariant("durable_before_ack") {
 
 ael.Invariant("register_order") {
     title = "Single key real-time order"
-    statement = "Completed autocommit reads and writes on one branch and key admit a sequential history respecting real-time precedence."
+    statement = "Completed live-head autocommit reads and writes on one branch and key admit a sequential history respecting real-time precedence."
     description = "Overlapping operations can take either legal order. A dropped response leaves the commit outcome unknown. This guarantee does not imply serializability across statements."
     scope = [ref.component("commit")]
 }
@@ -24,8 +24,28 @@ ael.Invariant("register_order") {
 ael.Component("commit") {
     title = "Commit and recovery"
     statement = "One database orders commits and branch operations through a single leader across all its branches."
+    uses = [ref.component("storage")]
     satisfies = [ref.requirement("recover_committed_prefix")]
-    preserves = [ref.invariant("durable_before_ack"), ref.invariant("register_order")]
+    preserves = [ref.invariant("durable_before_ack"), ref.invariant("register_order"), ref.invariant("quorum_authority")]
+}
+
+ael.Invariant("quorum_authority") {
+    title = "Exclusive replicated authority"
+    statement = "In replicated mode only the current majority-authorized leader may commit or serve fresh reads. Every new leader includes the entire previously committed prefix."
+    scope = [ref.component("commit")]
+}
+
+ael.Operation(ref.component("commit"), "failover") {
+    title = "Replace the write leader"
+    statement = "After one replica fails, a communicating majority of the three WAL replicas establishes a fenced leader and recovers the committed prefix before resuming service."
+    post = ["Once communication stabilizes, resume progress with two replicas. Reconcile a rejoining replica's divergent tentative suffix before serving from it."]
+    errors = { no_quorum = "Stop committing and serving fresh reads until authority is reestablished. Never downgrade to local durability." }
+    calls = [ref.component("commit").operation("recover")]
+    preserves = [ref.invariant("quorum_authority"), ref.invariant("durable_before_ack")]
+}
+
+impl.Bind(ref.invariant("quorum_authority")) {
+    unverified = [impl.Gap { reason = "Test three independent WAL replicas under partition, crash, election, delayed old-leader traffic and rejoin. The current simulator has a single log." }]
 }
 
 ael.Assumption("surviving_log") {
@@ -55,10 +75,11 @@ ael.State(ref.component("commit"), "history") {
 ael.Operation(ref.component("commit"), "publish") {
     title = "Publish committed changes"
     statement = "The leader validates constraints, commits the entire batch durably, publishes its version and then reports success."
+    calls = [ref.component("storage").operation("append")]
     pre = ["The writer holds current authority and has validated the target branch identity and conflict conditions."]
     post = [
         "All row, index and transactional catalog changes are visible together at one version.",
-        "A later statement on the same branch cannot observe an older prefix.",
+        "A newly acquired live-head snapshot on that branch includes this commit. Existing transaction snapshots and explicit historical views retain their selected cut.",
         "S3 upload is asynchronous and does not determine the commit outcome."
     ]
     errors = {

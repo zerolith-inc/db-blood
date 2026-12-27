@@ -1,0 +1,198 @@
+import ael
+import ael.ref
+import ael.impl
+
+ael.Requirement("agent_branches") {
+    title = "Isolated agent workspaces"
+    statement = "An agent can create, list, connect to, inspect and retire bounded-lifetime branches through the same management API used by the CLI."
+    description = "Scope access and history to tenant, database and immutable branch identity. Support independent agents and runs on one host."
+}
+
+ael.Interface("branch_api") {
+    title = "Branch management API"
+    statement = "Expose branch identities, scoped connection details, snapshots, diffs and operation history. Mutations accept stable request identifiers."
+    mechanism = "api"
+    delivery = "A caller can retry an unknown management outcome with the original request identifier."
+}
+
+ael.Component("control") {
+    title = "Tenant and branch management"
+    statement = "Enforce permissions and branch lifetimes for SQL connections and management operations."
+    implements = [ref.interface("branch_api"), ref.interface("cli")]
+    uses = [ref.component("branches"), ref.component("commit"), ref.component("host")]
+    satisfies = [ref.requirement("agent_branches")]
+    preserves = [ref.invariant("scope_binding"), ref.invariant("request_identity")]
+}
+
+ael.Invariant("scope_binding") {
+    title = "Authority follows identity"
+    category = "security"
+    statement = "Every operation requires current permission on its target identities. A grant never follows a reused name or confers authority over sibling or ancestor heads."
+    description = "Check permissions at admission and for new statements, and validate write authority at commit. A pinned read already in progress may finish."
+    scope = [ref.component("control")]
+}
+
+ael.Invariant("request_identity") {
+    title = "One management effect per request"
+    statement = "An admitted management request binds its ID to one payload and terminal result across response loss, restart and failover."
+    description = "Scope by parent resource and principal. Record terminal business rejections such as a duplicate name as well as successful effects. Persist a successful result and mutation in the same commit. Never replay a mutation against a different identity. This does not deduplicate SQL submissions."
+    scope = [ref.component("control")]
+}
+
+ael.Operation(ref.component("control"), "admit") {
+    title = "Admit a connection"
+    statement = "Authenticate the caller and validate the requested branch or independent named snapshot and credential lifetime before admitting a session."
+    calls = [ref.component("host").operation("resume")]
+    post = ["After any wake, revalidate permissions, expirations and the same identity before exposing data."]
+    errors = { expired = "Deny expired credentials and expired branches even if cleanup is pending." }
+    preserves = [ref.invariant("scope_binding")]
+}
+
+ael.Operation(ref.component("control"), "manage") {
+    title = "Manage a workspace"
+    statement = "Create or drop a branch, manage named snapshots, set a branch TTL, or grant and revoke branch-specific access under current management permissions."
+    interface = ref.interface("branch_api")
+    calls = [
+        ref.component("branches").operation("fork"), ref.component("branches").operation("drop"),
+        ref.component("branches").operation("pin"), ref.component("branches").operation("restore"),
+        ref.component("commit").operation("publish")
+    ]
+    post = [
+        "A successful creation returns the fresh identity, source cut and connection target. A retry after reauthorization reports the original outcome without renewing access.",
+        "Record caller, agent and run when present, request, target, operation and committed version. Never record credentials in history.",
+        "At TTL expiry block new work and retire the identity through the same drop operation, preserving all dependent cuts."
+    ]
+    errors = { conflict = "Reject reuse of a request identifier with a different operation or payload." }
+    preserves = [ref.invariant("scope_binding"), ref.invariant("request_identity")]
+}
+
+ael.Operation(ref.component("control"), "inspect") {
+    title = "Inspect workspaces"
+    statement = "List authorized branches, inspect history by agent or run, and read snapshots and diffs only with permission on all requested views."
+    interface = ref.interface("branch_api")
+    calls = [ref.component("branches").operation("snapshot"), ref.component("branches").operation("diff")]
+    preserves = [ref.invariant("scope_binding")]
+}
+
+impl.Bind(ref.invariant("scope_binding")) {
+    unverified = [impl.Gap { reason = "Exercise actual SQL and API access across tenants, revocation, credential expiry, name reuse and wake-up." }]
+}
+
+impl.Bind(ref.invariant("request_identity")) {
+    unverified = [impl.Gap { reason = "Replay concurrent management requests and lost responses through real recovery and failover." }]
+}
+
+ael.Interface("cli") {
+    title = "Server and agent commands"
+    statement = "One zerolith executable provides start, status, branch, snapshot, access, history and restore commands with machine-readable output."
+    mechanism = "api"
+    description = "Use the same validation, request identifiers, permissions and results as the management API. On --json write one JSON result to stdout, diagnostics to stderr and exit zero only on success."
+}
+
+ael.State(ref.component("control"), "registry") {
+    title = "Tenant and database registry"
+    statement = "A tenant owns isolated database identities, each with its own main branch, membership, scoped grants, request results and activity history."
+    form = "store"
+    persistence = "disk"
+    concurrency = "mvcc"
+    description = "A database identity namespaces versions, catalogs, caches, locks, WAL and objects. Independent databases may use identical names and keys. A branch belongs to exactly one database."
+}
+
+ael.Operation(ref.component("control"), "provision") {
+    title = "Provision a database"
+    statement = "The operator creates a tenant and a database with an initial administrator and an empty main branch."
+    interface = ref.interface("branch_api")
+    post = [
+        "Return stable tenant, database and branch IDs. Reject duplicate names within one parent. Only a tenant administrator may create additional databases in that tenant.",
+        "The local bootstrap creates one default tenant and database on an empty store. Restart reopens them by identity and never reinitializes damaged or incompatible data.",
+        "The initial database administrator has admission, SQL administration and lifecycle rights on current and future branches and snapshots in that database. Authenticate the local operator explicitly. Loopback alone conveys no privilege.",
+        "Reserve main against expiry and branch drop. Other names are nonempty case-sensitive UTF-8 path segments, unique among live branches in that database."
+    ]
+    writes = [ref.component("control").state("registry")]
+    errors = { denied = "A caller with a branch grant alone cannot list tenants or provision databases." }
+}
+
+ael.Operation(ref.component("control"), "access") {
+    title = "Delegate restricted access"
+    statement = "Grant an authenticated principal explicit rights on a database, branch or named snapshot, optionally bounded by expiry and agent run."
+    interface = ref.interface("branch_api")
+    post = [
+        "Default deny. Database administrators manage grants. Branch rights are connect, read, write, schema, fork, export, history and manage. Snapshot rights are read, export and manage. Database rights include create_branch. A fork needs fork and export on the source plus create_branch on the database.",
+        "Require export for named snapshot creation and export plus create_branch for restore. The database administrator grants access to new targets. Creation alone does not confer admission. A grantee with source export must be authorized for the entire view. Restrict diffs to authorized endpoints and base. No historical schema, role change or snapshot restores revoked admission.",
+        "Issue branch-specific DSNs bound to tenant, database and immutable target. Local shorthand uses the default tenant and database. A scoped credential cannot select another target by changing the DSN.",
+        "Check expiry against authoritative time at or after the deadline. A credential expires independently of its branch. Revocation and TTL prevent new statements and later commit, including on existing pooled sessions.",
+        "Authenticate remote traffic over TLS. Return secrets only at issuance. Redact them from logs, history, command diagnostics, pagination cursors and retry results."
+    ]
+    errors = { invalid_scope = "Reject ambiguous, unauthorized or expired targets without revealing inaccessible names or metadata." }
+    preserves = [ref.invariant("scope_binding")]
+}
+
+ael.Operation(ref.component("control"), "request") {
+    title = "Management request and response"
+    statement = "Expose versioned JSON operations under /v1 with explicit database scope and stable results for automation."
+    interface = ref.interface("branch_api")
+    pre = [
+        "Use POST /v1/tenants and POST /v1/tenants/{tenant}/databases for provisioning. For existing databases use /v1/tenants/{tenant}/databases/{database} and immutable resource IDs.",
+        "A mutation carries request_id and its typed payload. Scope provisioning retries to the caller and parent. Resolve any CLI name to an ID once before submission."
+    ]
+    post = [
+        "POST /branches takes name, source_branch_id and optionally version or at, or a snapshot_id instead of a source. ttl_seconds is optional and positive. Return id, name, source cut, head, expires_at and a credential-free connection target.",
+        "GET /branches lists visible branches. PATCH /branches/{id} sets ttl_seconds from the change commit or clears it with null. A deadline already reached cannot be extended. DELETE /branches/{id} retires the identity. Expiry and deletion race through one retirement. Never retarget an old request to a reused name.",
+        "POST /snapshots records name, branch_id and an optional cut. GET /snapshots lists pins. DELETE /snapshots/{id} releases one pin. GET /view resolves a branch and cut or a snapshot to a read-only connection pinned through close.",
+        "GET /diff takes left and right endpoints, each with an optional cut. GET /history filters by branch_id, agent_id, run_id and version range. Return stable pages in committed order with an opaque cursor bound to caller, filters and pinned versions. Reauthorize each page.",
+        "POST /grants takes principal, scope, rights, SQL role and optional expiry. DELETE /grants/{id} revokes. POST /credentials issues a scoped credential and DELETE /credentials/{id} revokes it. GET /requests/{id} returns the caller's recorded outcome subject to current permission.",
+        "Persist successful outcomes with the effect and final business conflicts before replying. Concurrent identical retries converge. Retain IDs and terminal results for the database lifetime. Include request_id, operation, resource ID and committed version in the response.",
+        "Authentication, authorization and malformed requests fail before admission and reserve no ID. An unknown result is nonterminal. After a recorded business rejection use a new ID for a changed intent. Use 2xx for success. For failures return a stable code, request_id when supplied and retry guidance. CLI maps failures to nonzero exit and preserves the code."
+    ]
+    errors = {
+        invalid = "400 for inconsistent selectors, invalid TTL, malformed names or requests."
+        forbidden = "401 for missing authentication, 403 for insufficient operation rights, 404 for absent or hidden resources."
+        conflict = "409 for an occupied name, stale identity precondition or different payload under an earlier request_id."
+        unavailable_version = "410 for a known authorized expired cut or cursor. Never advance to a different view."
+        unavailable = "503 for missing authority or possible response loss. Query the outcome or retry the identical management request. A missing result alone does not prove abort."
+    }
+    calls = [
+        ref.component("control").operation("provision"), ref.component("control").operation("manage"),
+        ref.component("control").operation("access"), ref.component("control").operation("credential"),
+        ref.component("control").operation("inspect")
+    ]
+    preserves = [ref.invariant("request_identity"), ref.invariant("scope_binding")]
+}
+
+ael.Operation(ref.component("control"), "command") {
+    title = "Operate from the CLI"
+    statement = "Map CLI operations to the management API with named targets or IDs, an explicit context and reusable request IDs."
+    interface = ref.interface("cli")
+    post = [
+        "Support tenant create NAME, database create NAME, request show REQUEST_ID, branch ttl NAME --seconds SECONDS or --clear, and branch view NAME --at CUT for a read-only target.",
+        "Support branch create NAME --from SOURCE [--at CUT] [--ttl SECONDS], list, drop, diff LEFT RIGHT, and branch create NAME --snapshot ID.",
+        "Support snapshot create NAME --from SOURCE [--at CUT], list, drop and read-only connection details. Support access grant, access issue --grant ID --ttl SECONDS --output FILE, access revoke --grant ID or --credential ID and history filtered by agent and run.",
+        "Before first send, persist the request ID, resolved immutable target IDs and canonical nonsecret arguments locally. A retry reuses that payload even after name reuse. If lost, require original IDs or outcome lookup before replay. Return the selected immutable IDs and request ID for automation. Allow explicit --request-id and expose unresolved outcomes without automatically resubmitting SQL."
+    ]
+    calls = [ref.component("control").operation("request")]
+}
+
+ael.Operation(ref.component("control"), "credential") {
+    title = "Issue a scoped SQL credential"
+    statement = "An administrator or the authenticated grantee can request a time-limited SQL credential for an active grant."
+    interface = ref.interface("branch_api")
+    pre = ["Supply grant_id, positive ttl_seconds and optional run_id. Require connect on a live branch or read on a named snapshot and a permitted SQL role."]
+    post = [
+        "Bind the credential to that principal, role, target ID and run. Limit access to the intersection of current grant rights and SQL privileges. Honor the earliest applicable deadline.",
+        "Return credential ID, expiry, username and connection target. Deliver the password once over the authenticated channel. The CLI writes it only to an explicitly selected private output destination.",
+        "On retry return the original nonsecret metadata. If delivery was lost, revoke that ID and issue a replacement under a fresh request ID. Grant revocation invalidates all credentials derived from it."
+    ]
+    errors = { invalid_grant = "Reject a missing, expired, revoked or mismatched grant without creating a credential." }
+    preserves = [ref.invariant("scope_binding"), ref.invariant("request_identity")]
+}
+
+ael.Operation(ref.component("control"), "audit") {
+    title = "Inspect committed activity"
+    statement = "Associate committed SQL writes and lifecycle changes with tenant, database, immutable target, principal, version, commit time and operation."
+    post = [
+        "Capture authenticated agent and run context when supplied. Distinguish caller labels from authenticated identity. Include source cut for forks and request_id for management changes.",
+        "History follows database order across failover. Keep entries for retired identities within retention, while preserving access restrictions. Do not log raw SQL parameters, row contents or secrets.",
+        "An aborted transaction adds no committed activity. Deduplicated management retries share a single activity entry."
+    ]
+    preserves = [ref.invariant("scope_binding"), ref.invariant("request_identity")]
+}

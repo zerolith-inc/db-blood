@@ -1,0 +1,157 @@
+import ael
+import ael.ref
+import ael.impl
+
+ael.Requirement("postgres_clients") {
+    title = "Practical PostgreSQL compatibility"
+    statement = "Unmodified PostgreSQL clients can connect, introspect a branch, migrate its schema and transact on it using the Phase 1 SQL surface and client workflows."
+    description = "Compare supported behavior against PostgreSQL 18. Reject unsupported features explicitly, including requests for isolation guarantees the engine cannot provide."
+}
+
+ael.Interface("pgwire") {
+    title = "PostgreSQL frontend protocol"
+    statement = "Support startup, authentication, simple and extended query cycles, prepared statements, text and binary values, cancellation and error recovery."
+    mechanism = "wire"
+    compatibility = "PostgreSQL protocol 3.0 with the supported types and catalog queries in the Phase 1 matrix."
+}
+
+ael.Component("postgres") {
+    title = "SQL server"
+    statement = "Plan and execute SQL against the connected branch's transactional catalog, rows and indexes."
+    implements = [ref.interface("pgwire")]
+    uses = [ref.component("control"), ref.component("transactions")]
+    satisfies = [ref.requirement("postgres_clients"), ref.requirement("read_committed"), ref.requirement("sql_surface")]
+    preserves = [ref.invariant("sql_observations"), ref.invariant("index_equivalence")]
+}
+
+ael.Invariant("sql_observations") {
+    title = "Client-visible SQL behavior"
+    statement = "For a supported workload on equivalent initial data, result values, types, affected counts, transaction status, SQLSTATE and final logical state match the PostgreSQL oracle."
+    description = "Compare complete unordered results as multisets. Respect explicit ordering and permit ties. For LIMIT or OFFSET require a total order for exact comparison or validate membership in the allowed slices. Compare concurrent outcomes against legal schedules."
+    scope = [ref.component("postgres")]
+}
+
+ael.Invariant("index_equivalence") {
+    title = "Indexes reflect the same view as rows"
+    statement = "At one statement snapshot, an index plan and a full scan satisfy the same query semantics including private changes, inherited entries and tombstones. Compare complete matches before any nondeterministic slicing."
+    scope = [ref.component("postgres")]
+}
+
+ael.Operation(ref.component("postgres"), "session") {
+    title = "Open a branch session"
+    statement = "Resolve an authorized DSN at startup. Bind all portals, prepared plans and transaction state to the immutable branch or named snapshot target. Historical sessions remain read-only at a fixed cut."
+    interface = ref.interface("pgwire")
+    calls = [ref.component("control").operation("admit")]
+    post = ["A normal connection to main requires no branch command. Revalidate cached plans after catalog changes."]
+    errors = { invalid_target = "Reject an invalid, retired or unauthorized target without falling back to main. A named snapshot has its own admission grant after source drop." }
+}
+
+ael.Operation(ref.component("postgres"), "execute") {
+    title = "Execute SQL"
+    statement = "Execute simple and parameterized statements through the same transaction engine in autocommit and explicit transactions."
+    interface = ref.interface("pgwire")
+    calls = [
+        ref.component("transactions").operation("select"), ref.component("transactions").operation("modify"),
+        ref.component("transactions").operation("commit"), ref.component("transactions").operation("rollback")
+    ]
+    post = [
+        "At READ COMMITTED, SELECT FOR UPDATE waits and rechecks the latest qualifying row. At SERIALIZABLE, conflicting changes since snapshot acquisition can require 40001. Retain locks through transaction end unless released by savepoint rollback.",
+        "Enforce constraints against concurrent changes. Publish transactional DDL with its catalog, index and row changes or roll back the entire batch.",
+        "Expose branch-local metadata through pg_catalog and information_schema consistent with the transaction view."
+    ]
+    errors = {
+        foreign_key = "Report SQLSTATE 23503 for a foreign key violation."
+        failed_transaction = "After an error in an explicit transaction reject ordinary commands with 25P02 until recovery."
+        protocol_sync = "After an extended query error discard messages through Sync, then return ReadyForQuery with the actual transaction status."
+    }
+    preserves = [ref.invariant("sql_observations"), ref.invariant("index_equivalence")]
+}
+
+impl.Bind(ref.invariant("sql_observations")) {
+    unverified = [impl.Gap { reason = "The existing PostgreSQL fixture has no candidate server. Compare real clients, SQL transcripts and concurrent schedules against both servers." }]
+}
+
+impl.Bind(ref.invariant("index_equivalence")) {
+    unverified = [impl.Gap { reason = "Force both plans on the same snapshots before and after fork, rollback, compaction and restart once the executor exists." }]
+}
+
+ael.Requirement("sql_surface") {
+    title = "Phase 1 SQL surface"
+    statement = "Support relational queries, transactional schema migrations, constraints, access policies and typed parameters for the listed client workflows."
+    description = "The floor includes every operation below plus the real queries emitted by the client matrix. Reject unsupported syntax or semantics without effects. Physical PostgreSQL files, WAL format, extension ABI and server internals are outside compatibility."
+}
+
+ael.Operation(ref.component("postgres"), "query") {
+    title = "Relational query surface"
+    statement = "Resolve quoted and schema-qualified names, aliases, casts, expressions, parameter types and NULL semantics against the session's search path."
+    post = [
+        "Support SELECT, DISTINCT, WHERE, INNER, LEFT, RIGHT, FULL and CROSS JOIN, correlated subqueries, EXISTS, UNION ALL, CTEs and recursive CTEs.",
+        "Support GROUP BY, HAVING, count, sum, avg, min, max, window functions including row_number, rank and aggregate OVER, ORDER BY with NULL placement, LIMIT and OFFSET.",
+        "Support boolean, smallint, integer, bigint, real, double precision, numeric with precision and scale, text, varchar, bytea, uuid, date, time, timestamp, timestamptz, interval, jsonb and arrays of supported scalar types.",
+        "Round-trip NULL, empty strings, Unicode, numeric boundaries, timestamps with offsets, JSONB field and containment operators and array subscripts through text and binary bindings.",
+        "Provide SHOW, SET, SET LOCAL and RESET for search_path, TimeZone and transaction isolation, and identify the actual server and its compatibility target."
+    ]
+    errors = { unsupported = "Return an explicit error on an unsupported feature, type or setting. Never accept a setting and ignore its effects." }
+    satisfies = [ref.requirement("sql_surface")]
+}
+
+ael.Operation(ref.component("postgres"), "migrate") {
+    title = "Transactional schema migrations"
+    statement = "Create, rename and drop schemas, tables and indexes, and alter columns and constraints using the same branch transaction as data changes."
+    post = [
+        "Cover ADD, DROP and RENAME COLUMN, ALTER TYPE with conversion, defaults, identity and serial columns, nullability, primary and unique keys, CHECK and foreign keys including composite keys.",
+        "Cover ordinary and unique multi-column B-tree indexes with equality, range and ordered scans. A new index becomes usable only when complete at publication.",
+        "CREATE, ALTER and DROP update dependent metadata atomically. Enforce dependency checks, RESTRICT and explicit CASCADE. Validate existing rows before making a constraint visible.",
+        "Support INSERT with multiple VALUES or SELECT, UPDATE FROM, DELETE USING, RETURNING and ON CONFLICT DO NOTHING or DO UPDATE against a unique arbiter.",
+        "Enforce immediate foreign keys on both sides, including NO ACTION, RESTRICT, CASCADE, SET NULL and SET DEFAULT. Check the same invariants after conflict waits."
+    ]
+    errors = {
+        invalid_data = "Compare invalid conversions, NOT NULL, CHECK, unique and referential violations with PostgreSQL. A failed migration leaves no partial catalog or backfill after rollback."
+        stale_plan = "Invalidate dependent plans or fail with the PostgreSQL error when the prepared result shape can no longer be honored."
+    }
+    satisfies = [ref.requirement("sql_surface")]
+    preserves = [ref.invariant("index_equivalence")]
+}
+
+ael.Operation(ref.component("postgres"), "policy") {
+    title = "SQL authorization and row policies"
+    statement = "Enforce roles, membership, GRANT, REVOKE, object privileges and row-level security inside the caller's branch authority."
+    post = [
+        "Support SET ROLE and RESET ROLE within authorized membership. SQL privileges cannot expand the tenant, database or branch grant.",
+        "Support ENABLE, DISABLE and FORCE ROW LEVEL SECURITY and CREATE, ALTER and DROP POLICY with USING and WITH CHECK. Test owner, member and unprivileged roles against PostgreSQL.",
+        "Apply current access restrictions to historical reads, snapshots, diffs and their metadata. Reject an inspection if equivalent filtering cannot be enforced.",
+        "A branch fork copies schema policies but grants no admission to the target. Roles and grants on a child cannot change its parent."
+    ]
+    errors = { denied = "Reject insufficient privileges with 42501 where PostgreSQL reports an error. Preserve filtering where it hides rows instead." }
+    satisfies = [ref.requirement("sql_surface")]
+}
+
+ael.Operation(ref.component("postgres"), "protocol") {
+    title = "Wire session lifecycle"
+    statement = "Negotiate startup, authenticate, report session parameters and support repeated simple and extended queries on one connection."
+    interface = ref.interface("pgwire")
+    post = [
+        "Support protocol 3.0 startup and version negotiation, TLS for remote sessions, SCRAM-SHA-256, ParameterStatus, BackendKeyData and ReadyForQuery.",
+        "Handle Query with multiple statements, Parse, Bind, Describe, Execute with row limits, portal suspension, Close, Flush, Sync, Terminate and cancellation of the matching active command.",
+        "Support named and unnamed statements and portals, parameter inference, per-column formats, RowDescription, affected row counts and transaction states idle, active transaction and failed transaction.",
+        "After cancellation roll back the interrupted statement when still abortable. Resolve an in-flight commit by its durable outcome. Disconnect releases session resources and aborts uncommitted work."
+    ]
+    errors = { invalid_message = "For invalid messages, transaction errors and synchronization, compare protocol outcomes and subsequent usability with the pinned server." }
+    preserves = [ref.invariant("sql_observations")]
+}
+
+ael.Flow("client_matrix") {
+    title = "Required client workflows"
+    statement = "Run each workflow on PostgreSQL 18 and the Blood server with the same client version, driver settings and initial schema."
+    mode = "pipeline"
+    steps = [
+        "Record exact client, driver, ORM and server versions, SQL, protocol formats, configuration and normalized observations. Only the target and credentials may vary.",
+        "With psql run a migration, parameterized CRUD, a duplicate key recovered through a savepoint and table description. With DBeaver browse schemas, columns, indexes and foreign keys and edit a row.",
+        "With sqlx and PostgreSQL JDBC exercise pooling, prepared bindings, NULL and binary data, rollback and connection reuse after error.",
+        "With each of Drizzle, Prisma, SQLAlchemy with Alembic, Django ORM and Active Record use its PostgreSQL provider for schema migration, relation load, parameterized CRUD, uniqueness failure, rollback and reconnect.",
+        "Compare actual pg_catalog and information_schema queries including namespaces, classes, attributes, types, indexes, constraints, defaults and object relationships. Normalize generated identifiers by consistent identity mapping.",
+        "Repeat branch-local operations after a fork. Verify the parent separately. Record any unsupported operation or work-around as a failing case for that workflow."
+    ]
+    satisfies = [ref.requirement("postgres_clients")]
+    preserves = [ref.invariant("sql_observations")]
+}
