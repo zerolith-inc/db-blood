@@ -56,6 +56,7 @@ ael.Operation(ref.component("storage"), "append") {
         "Group sync may cover several batches. A short write, disk full or failed synchronization cannot count as durable. Report uncertainty if the outcome cannot be determined."
     ]
     errors = { damaged = "Stop recovery on missing or corrupt committed bytes. Obtain a verified replacement before publishing the affected state." }
+    preserves = [ref.invariant("local_replay_prefix")]
 }
 
 ael.Operation(ref.component("storage"), "lookup") {
@@ -83,5 +84,8 @@ ael.Operation(ref.component("storage"), "rewrite") {
 }
 
 impl.Bind(ref.invariant("layout_independence")) {
+    verified_by = [
+        impl.file("formal/retained_index.py", purpose = "圧縮とGCをまたいで各保護時点の結果を保持する。")
+    ]
     unverified = [impl.Gap { reason = "Compare real point, range and index reads with eager snapshots. Measure copied bytes at fork and inject short writes, corrupt blocks, cold cache and GC races." }]
 }

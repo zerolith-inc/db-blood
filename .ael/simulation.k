@@ -56,6 +56,7 @@ ael.Flow("independent_checks") {
         "Mutate guards, result comparisons and publication order one at a time. Preserve the killing trace. Report survived and unbuildable mutants separately. Interrupt real writes at sync and manifest boundaries and compare recovered generations with the legal prefixes from the model."
     ]
     satisfies = [ref.requirement("phase_one")]
+    preserves = [ref.invariant("evidence_integrity"), ref.invariant("serial_execution"), ref.invariant("sql_observations")]
 }
 
 impl.Bind(ref.invariant("observable_decision")) {

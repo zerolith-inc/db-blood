@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""Trace AEL obligations to observations from this invocation only."""
+import csv
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+REPORT = Path("target/evidence/readiness.json")
+INVENTORY = Path("formal/vectors/preflight.tsv")
+ROOT = "phase_one_acceptance"
+
+
+def require(ok, reason):
+    if not ok:
+        raise ValueError(reason)
+
+
+def ids(refs):
+    return [r["id"] for r in refs]
+
+
+def graph(matches, cases):
+    kinds = {}
+    for item in matches:
+        entity = item["entity"]
+        key = entity["key"]
+        kinds.setdefault(key["kind"], {})[key["id"]] = item
+    invs = kinds["invariant"]
+    require(len(cases) == len(invs) and {c["invariant"] for c in cases} == set(invs),
+            "missing, duplicate or stale invariant case")
+    flows = {}
+    for name, item in kinds["flow"].items():
+        body = item["entity"]["body"]["Flow"]
+        steps = body["steps"]
+        rules = ids(body["preserves"])
+        require(steps and rules and set(rules) <= invs.keys(), f"{name}: missing steps or invariants")
+        flows[name] = dict(steps=steps, invariants=rules, requirements=ids(body["satisfies"]))
+    reached = set()
+    todo = [ROOT]
+    while todo:
+        name = todo.pop()
+        if name not in reached:
+            reached.add(name)
+            todo.extend(s["id"] for s in flows[name]["steps"] if isinstance(s, dict))
+    require(reached == flows.keys(), f"unreachable flows: {flows.keys() - reached}")
+    requirements = {}
+    for key in kinds["requirement"]:
+        links = [name for name, f in flows.items() if key in f["requirements"]]
+        require(links, f"uncovered requirement: {key}")
+        requirements[key] = links
+
+    operations = {}
+    for name, item in kinds["operation"].items():
+        entity = item["entity"]
+        op = entity["body"]["Operation"]
+        rules = ids(op.get("preserves", []))
+        require(rules and set(rules) <= invs.keys(), f"uncovered operation: {name}")
+        operations[name] = dict(invariants=rules, expected=op.get("post") or [entity["statement"]],
+                                errors=op.get("errors", {}))
+    with Path("formal/vectors/operations.tsv").open() as f:
+        for group in csv.DictReader(f, delimiter="\t"):
+            flow = group["flow"]
+            for op in group["operations"].split():
+                key = group["component"] + "::" + op
+                require(key in operations and "flow" not in operations[key],
+                        f"unknown or duplicate operation: {key}")
+                require(flow in flows and set(operations[key]["invariants"]) & set(flows[flow]["invariants"]),
+                        f"{key}: unrelated flow {flow}")
+                operations[key]["flow"] = flow
+    for key, op in operations.items():
+        require("flow" in op, f"missing acceptance schedule: {key}")
+    obligations = {}
+    for case in cases:
+        key = case["invariant"]
+        binding = invs[key]["impl_binding"]
+        source = "formal/" + case["source"]
+        require(all(case.values()) and source in {x.get("path") for x in binding["verified_by"]}
+                and Path(source).is_file(), f"{key}: missing verifier or condition")
+        links = [name for name, flow in flows.items() if key in flow["invariants"]]
+        require(links, f"no acceptance flow for {key}")
+        gaps = [g["reason"] for g in binding.get("unverified", [])]
+        require(all(reason.strip() for reason in gaps), f"{key}: empty gap")
+        obligations[key] = dict(case, flows=links, gaps=gaps, reference="not_run",
+                                candidate="pending" if key != "evidence_integrity" else "review_required")
+    return dict(requirements=requirements, operations=operations, flows=flows, invariants=obligations)
+
+
+def inventory():
+    compiled = json.loads(subprocess.check_output(["ael", "inspect", "--all", "--json"]))
+    with INVENTORY.open() as f:
+        cases = list(csv.DictReader(f, delimiter="\t"))
+    result = graph(compiled["matches"], cases)
+    # Check the compiled, unpaginated list against the separate gap query.
+    gaps = json.loads(subprocess.check_output(
+        ["ael", "vet", "--section", "gaps", "--limit", "1000", "--json"]))["gaps"]
+    actual = sorted(("invariant." + k, reason) for k, v in result["invariants"].items()
+                    for reason in v["gaps"])
+    require(len(actual) == gaps["total"] and actual == sorted(
+        (x["entity"], x["reason"]) for x in gaps["items"]), "unassigned AEL gap")
+    print("AEL preflight:", ", ".join(f"{len(items)} {group}" for group, items in result.items()),
+          f"and {len(actual)} gap entries", flush=True)
+    for broken in (cases[1:], cases[:-1] + [cases[0]], [dict(cases[0], source="missing")] + cases[1:]):
+        try:
+            graph(compiled["matches"], broken)
+        except ValueError:
+            continue
+        raise AssertionError("accepted a missing, duplicate or unbound case")
+    for stage in ("reference", "stress", "independent"):
+        try:
+            witnesses(stage, result, "")
+        except ValueError:
+            continue
+        raise AssertionError(f"accepted empty {stage} output")
+    return result
+
+
+def witnesses(stage, report, output):
+    if stage == "reference":
+        required = [item["witness"] for item in report["invariants"].values()]
+        required += ["TLC checked " + path.stem + "\n" for path in Path("formal").glob("*.cfg")]
+        required += ["Blood vm:", "Blood native:", "Blood bytes:", "Logical meter v1:",
+                     "Archive restore, reachability and run accounting passed.",
+                     "Approval: 216 schedules", "AuthorityRetry witness:", "AuthorityRetry ManagementOnly:", "ForkRecovery: Prefix violated",
+                     "Alloy: masked lineage", "Z3 rejected", "Hypothesis: generated", "prisma: matched",
+                     "Matched 2 queries on 2 actual access paths at 7 visibility boundaries."]
+    elif stage == "stress":
+        required = ["Blood " + mode + ":" for mode in ("guard", "asan", "tsan", "ubsan", "fuzz")]
+    else:
+        required = ["32 comparisons passed, 32 attempts skipped", "Elle offline checks passed: 5"]
+        required += ["Apalache " + name + ": counterexample" for name in
+                     ("Visibility", "Retention", "Outcome", "Extended")]
+    missing = [s for s in required if s not in output]
+    require(not missing, f"{stage}: missing observations {missing}")
+
+
+def save(report):
+    tmp = REPORT.with_suffix(".tmp")
+    tmp.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+    tmp.replace(REPORT)
+
+
+def run(mode):
+    REPORT.parent.mkdir(parents=True, exist_ok=True)
+    stages = ("reference", "stress", "independent")
+    report = dict(started=datetime.now(timezone.utc).isoformat(), mode=mode, product="pending",
+                  revision=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+                  dirty=bool(subprocess.check_output(["git", "status", "--porcelain"])),
+                  suites=dict.fromkeys((*stages, "soak", "rust-reference"), "not_run"))
+    save(report)
+    report.update(inventory())
+    save(report)
+    if mode == "inventory":
+        return
+    for stage in stages if mode == "all" else stages[:1]:
+        report["suites"][stage] = "running"
+        save(report)
+        try:
+            result = subprocess.run(["tools/verify", stage], text=True, stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT)
+            print(result.stdout, end="", flush=True)
+            result.check_returncode()
+            witnesses(stage, report, result.stdout)
+        except Exception as error:
+            report["suites"][stage] = "failed"
+            report["failure"] = str(error)
+            save(report)
+            raise
+        report["suites"][stage] = "passed"
+        if stage == "reference":
+            for case in report["invariants"].values():
+                case["reference"] = "observed"
+        save(report)
+    print(f"Reference evidence recorded in {REPORT}. Product acceptance pending.")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2 or sys.argv[1] not in ("inventory", "quick", "all"):
+        raise SystemExit("usage: tools/readiness inventory|quick|all")
+    run(sys.argv[1])

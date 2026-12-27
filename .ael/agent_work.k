@@ -79,6 +79,7 @@ ael.Flow("review_cases") {
 
 impl.Bind(ref.invariant("exact_review")) {
     verified_by = [
+        impl.file("formal/approval.py", purpose = "審査した両端の版が同じときだけ一度反映する。"),
         impl.file("formal/Changes.lean", purpose = "Prove the per-key three-way comparison rules for comparable optional values."),
         impl.file("formal/Review.tla", purpose = "Race two approvals against head changes, invalidation and reply loss for one ready report."),
         impl.file("formal/Review.cfg", purpose = "Check freshness, at most one effect, replay and enabled approvals."),
@@ -89,6 +90,7 @@ impl.Bind(ref.invariant("exact_review")) {
 
 impl.Bind(ref.invariant("bounded_work")) {
     verified_by = [
+        impl.file("formal/logical_meter.py", purpose = "消費済みと予約中の合計を両次元で上限内に保つ。"),
         impl.file("formal/Changes.lean", purpose = "Prove conservation of a charged dimension on transfer and release."),
         impl.file("formal/Budget.tla", purpose = "Interleave two distinct reservations, release, expiry and publication with row limits 0..2 and byte limits 0..3."),
         impl.file("formal/Budget.cfg", purpose = "Reject overcommit, false refusal, lost charges and post-expiry commit.")

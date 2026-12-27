@@ -44,6 +44,7 @@ ael.Operation(ref.component("postgres"), "session") {
     calls = [ref.component("control").operation("admit")]
     post = ["A normal connection to main requires no branch command. Revalidate cached plans after changes to their dependencies."]
     errors = { invalid_target = "Reject an invalid, retired or unauthorized target without falling back to main. A named snapshot has its own admission grant after source drop." }
+    preserves = [ref.invariant("scope_binding"), ref.invariant("statement_view")]
 }
 
 ael.Operation(ref.component("postgres"), "execute") {
@@ -68,11 +69,17 @@ ael.Operation(ref.component("postgres"), "execute") {
 }
 
 impl.Bind(ref.invariant("sql_observations")) {
+    verified_by = [
+        impl.file("formal/postgres/negative.py", purpose = "Reject changed observations on the pinned reference."),
+        impl.file("formal/postgres/queries.py", purpose = "同じ入力で結果・型・エラー・接続状態を照合する。")
+    ]
     unverified = [impl.Gap { reason = "The existing PostgreSQL fixture has no candidate server. Compare real clients, SQL transcripts and concurrent schedules against both servers." }]
 }
 
 impl.Bind(ref.invariant("index_equivalence")) {
-    verified_by = [impl.file("formal/postgres/plans.py", purpose = "Compare PostgreSQL sequential and named index paths with expected rows across private writes and fixed snapshots.")]
+    verified_by = [
+        impl.file("formal/RetainedIndex.lean", purpose = "Show compaction preserves the winning mutation and logical posting lists for every retained cut."),
+        impl.file("formal/postgres/plans.py", purpose = "Compare PostgreSQL sequential and named index paths with expected rows across private writes and fixed snapshots.")]
     unverified = [impl.Gap { reason = "Force both plans on the same snapshots before and after fork, rollback, compaction and restart once the executor exists." }]
 }
 
@@ -94,6 +101,7 @@ ael.Operation(ref.component("postgres"), "query") {
     ]
     errors = { unsupported = "Return an explicit error on an unsupported feature, type or setting. Never accept a setting and ignore its effects." }
     satisfies = [ref.requirement("sql_surface")]
+    preserves = [ref.invariant("sql_observations"), ref.invariant("predicate_truth")]
 }
 
 ael.Operation(ref.component("postgres"), "migrate") {
@@ -125,6 +133,7 @@ ael.Operation(ref.component("postgres"), "policy") {
     ]
     errors = { denied = "Reject insufficient privileges with 42501 where PostgreSQL reports an error. Preserve filtering where it hides rows instead." }
     satisfies = [ref.requirement("sql_surface")]
+    preserves = [ref.invariant("scope_binding"), ref.invariant("sql_observations")]
 }
 
 ael.Operation(ref.component("postgres"), "protocol") {

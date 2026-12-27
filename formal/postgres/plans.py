@@ -72,7 +72,24 @@ def check(reader, writer):
         compare(reader, "unchanged snapshot", BASE)
     with reader.transaction():
         compare(reader, "new snapshot", LATEST)
-    print("Matched 2 queries on 2 actual access paths at 5 visibility boundaries.")
+    # Fix the snapshot without taking a lock on either index. The physical
+    # rebuild can finish while the old row versions are still protected.
+    with reader.transaction():
+        reader.execute("SELECT pg_current_snapshot()")
+        writer.execute("UPDATE choices SET active=false,label='moved' WHERE id=3")
+        writer.execute("REINDEX TABLE choices")
+        compare(reader, "old snapshot on rebuilt indexes", LATEST)
+    with reader.transaction():
+        changed = {k: [r for r in rows if r[0] != 3] for k, rows in LATEST.items()}
+        compare(reader, "after rebuild", changed)
+        try:
+            compare(reader, "stale expectation", LATEST)
+        except AssertionError as exc:
+            if exc.args[0][3:] != (COLUMNS, changed["ranked"], LATEST["ranked"]):
+                raise
+        else:
+            raise AssertionError("stale result survived index rebuild")
+    print("Matched 2 queries on 2 actual access paths at 7 visibility boundaries. Rejected stale rows.")
 
 
 if __name__ == "__main__":

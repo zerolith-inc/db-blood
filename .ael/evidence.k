@@ -32,6 +32,7 @@ ael.Flow("evidence_cases") {
 
 impl.Bind(ref.invariant("evidence_integrity")) {
     verified_by = [
+        impl.file("tools/readiness", purpose = "Check coverage against the compiled AEL graph and distinguish execution from pending product work."),
         impl.file("tools/evidence", purpose = "Compare previous bindings and expected results, check execution floors and run negative controls."),
         impl.file("tools/verify", purpose = "Run the declared local and CI suites, separating independent and soak checks."),
         impl.file("verification/rust/tools/verify", purpose = "Run isolated comparison tests and proofs with their original vector data."),
@@ -75,5 +76,6 @@ ael.Component("evidence") {
 }
 
 impl.Bind(ref.component("evidence")) {
-    owns = [impl.glob("formal/apalache/check.py")]
+    owns = [impl.glob("formal/apalache/check.py"),
+        impl.glob("formal/approval.py"), impl.glob("formal/wake.py"), impl.glob("formal/register.py"), impl.glob("formal/logical_meter.py"), impl.glob("formal/negative/**")]
 }

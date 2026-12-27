@@ -26,6 +26,7 @@ ael.Flow("before_implementation") {
         "For each uncovered obligation record the missing evidence and affected entry point. Resolve material compatibility tradeoffs before changing the contract. Keep candidate output separate and never convert missing evidence into a pass."
     ]
     satisfies = [ref.requirement("phase_one")]
+    preserves = [ref.invariant("evidence_integrity")]
 }
 
 ael.Decision("library_boundary") {
@@ -50,6 +51,7 @@ ael.Flow("retained_fork_recovery") {
         "Repeat in S3 profiles after upload resumes and a complete external restore point is published. Clear caches, restore into a fresh isolated directory at that point and repeat the assertions."
     ]
     satisfies = [ref.requirement("branch_history"), ref.requirement("shared_storage"), ref.requirement("fork_visibility")]
+    preserves = [ref.invariant("historical_views"), ref.invariant("reachable_history"), ref.invariant("index_equivalence"), ref.invariant("branch_cut")]
 }
 
 ael.Flow("isolation_cases") {
@@ -67,6 +69,7 @@ ael.Flow("isolation_cases") {
         "Compare RLS visibility and rejected writes for distinct roles before and after privilege changes and pooled connection reuse."
     ]
     satisfies = [ref.requirement("read_committed"), ref.requirement("serializable"), ref.requirement("sql_surface")]
+    preserves = [ref.invariant("statement_view"), ref.invariant("atomic_batch"), ref.invariant("serial_execution"), ref.invariant("lock_compatibility")]
 }
 
 ael.Flow("workspace_cases") {
@@ -83,6 +86,7 @@ ael.Flow("workspace_cases") {
         "Resolve before, at and after a retained commit by time and version. Race a pinned read with GC. Reject expired cuts while preserving acquired pins and test diff pagination during concurrent edits."
     ]
     satisfies = [ref.requirement("agent_branches"), ref.requirement("branch_history")]
+    preserves = [ref.invariant("request_identity"), ref.invariant("scope_binding"), ref.invariant("safe_wake"), ref.invariant("historical_views")]
 }
 
 ael.Flow("durability_cases") {
@@ -96,6 +100,7 @@ ael.Flow("durability_cases") {
         "Compare single-key histories with a real-time register oracle. Verify multi-row batches, branch catalog, grants, deduplication and index state separately against the committed trace."
     ]
     satisfies = [ref.requirement("recover_committed_prefix"), ref.requirement("self_host")]
+    preserves = [ref.invariant("durable_before_ack"), ref.invariant("register_order"), ref.invariant("replicated_prefix"), ref.invariant("restorable_root"), ref.invariant("safe_wake"), ref.invariant("local_replay_prefix")]
 }
 
 ael.Flow("phase_one_acceptance") {
@@ -104,6 +109,8 @@ ael.Flow("phase_one_acceptance") {
     mode = "pipeline"
     steps = [
         ref.flow("before_implementation"),
+        ref.flow("preflight_cases"), ref.flow("retained_index_cases"), ref.flow("decision_recovery_cases"),
+        ref.flow("archive_gc_cases"), ref.flow("logical_meter_cases"), ref.flow("fork_recovery_cases"), ref.flow("authority_retry_cases"),
         ref.flow("blood_reference"),
         "Build the Blood product from a pinned toolchain on clean Linux. Start a local store without a managed service. Check local psql, branch creation, isolated writes and restart.",
         ref.flow("pg_reference"), ref.flow("orm_reference"), ref.flow("expression_cases"), ref.flow("contention_cases"), ref.flow("portal_cases"),
@@ -115,4 +122,5 @@ ael.Flow("phase_one_acceptance") {
         "Record the candidate revision, exact inputs and environments, failures and limitations per workflow. A skipped case, mock-only result or missing candidate is not a pass."
     ]
     satisfies = [ref.requirement("phase_one")]
+    preserves = [ref.invariant("evidence_integrity")]
 }

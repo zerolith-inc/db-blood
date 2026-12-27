@@ -31,6 +31,7 @@ ael.Operation(ref.component("transactions"), "isolation") {
         concurrent_change = "At REPEATABLE READ or SERIALIZABLE a row changed or deleted since the snapshot can cause 40001 after the conflicting writer commits. On abort, continue with the original row."
     }
     satisfies = [ref.requirement("pg_isolation")]
+    preserves = [ref.invariant("statement_view"), ref.invariant("serial_execution")]
 }
 
 ael.Operation(ref.component("transactions"), "recheck") {
@@ -92,5 +93,8 @@ ael.Operation(ref.component("transactions"), "interrupt") {
 }
 
 impl.Bind(ref.invariant("lock_compatibility")) {
+    verified_by = [
+        impl.file("formal/postgres/isolation.py", purpose = "競合時のNOWAITは55P03を返す。")
+    ]
     unverified = [impl.Gap { reason = "The reference schedules establish PostgreSQL outcomes. Replay against the Blood lock manager and compare wait edges, transaction states and committed effects." }]
 }

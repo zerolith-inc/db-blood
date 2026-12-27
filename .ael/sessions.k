@@ -92,6 +92,7 @@ ael.Operation(ref.component("transactions"), "scope_exit") {
 
 impl.Bind(ref.invariant("sync_recovery")) {
     verified_by = [
+        impl.file("formal/postgres/extended.py", purpose = "Observe pipeline errors and implicit commit boundaries."),
         impl.file("formal/Extended.tla", purpose = "Model a single-session Boolean write, discard until Sync and explicit versus implicit transaction recovery."),
         impl.file("formal/Extended.cfg", purpose = "Check publication and recovery boundaries across the finite protocol model.")
     ]
@@ -141,6 +142,7 @@ ael.Operation(ref.component("transactions"), "ddl_visibility") {
         "Never apply this exception to an explicitly pinned historical view, named snapshot or inherited fork cut. Keep its original schema, rows and index roots reachable through compaction and restart."
     ]
     satisfies = [ref.requirement("pg_isolation")]
+    preserves = [ref.invariant("statement_view"), ref.invariant("historical_views")]
 }
 
 ael.Flow("ddl_cut_acceptance") {
@@ -155,5 +157,5 @@ ael.Flow("ddl_cut_acceptance") {
         "Run the live side against PostgreSQL. Use the saved immutable cut as the branch oracle. A reference-only run cannot pass the combined product scenario."
     ]
     satisfies = [ref.requirement("pg_isolation"), ref.requirement("branch_history")]
-    preserves = [ref.invariant("branch_cut"), ref.invariant("reachable_history")]
+    preserves = [ref.invariant("branch_cut"), ref.invariant("reachable_history"), ref.invariant("index_equivalence"), ref.invariant("statement_view")]
 }

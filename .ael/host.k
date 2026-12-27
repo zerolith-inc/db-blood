@@ -77,10 +77,16 @@ ael.Operation(ref.component("host"), "resume") {
 }
 
 impl.Bind(ref.invariant("restorable_root")) {
+    verified_by = [
+        impl.file("formal/archive_gc.py", purpose = "必要な全依存と連続したログが揃った時点のみ復元する。")
+    ]
     unverified = [impl.Gap { reason = "Exercise real uploads, interrupted publication, missing dependencies, cold caches and fresh-host restore against an S3-compatible endpoint." }]
 }
 
 impl.Bind(ref.invariant("safe_wake")) {
+    verified_by = [
+        impl.file("formal/wake.py", purpose = "現行の権限と復元済みの版で一度だけ再開する。")
+    ]
     unverified = [impl.Gap { reason = "Race suspension and recovery with active transactions, simultaneous connects, TTL expiry and leadership changes on the server." }]
 }
 
@@ -112,6 +118,7 @@ ael.Operation(ref.component("host"), "start") {
     errors = { invalid = "Reject ambiguous existing storage, incompatible profiles, conflicting membership or unusable configuration without reformatting the directory or replacing a remote root." }
     calls = [ref.component("commit").operation("recover")]
     satisfies = [ref.requirement("self_host")]
+    preserves = [ref.invariant("safe_wake"), ref.invariant("local_replay_prefix")]
 }
 
 ael.Operation(ref.component("host"), "status") {

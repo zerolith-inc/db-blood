@@ -67,7 +67,8 @@ ael.Component("storage_reference") {
 }
 
 impl.Bind(ref.component("storage_reference")) {
-    owns = [impl.glob("formal/records.py"), impl.glob("formal/branch_oracle.py"), impl.glob("formal/histories.py"), impl.glob("formal/replay.py")]
+    owns = [impl.glob("formal/records.py"), impl.glob("formal/branch_oracle.py"), impl.glob("formal/histories.py"), impl.glob("formal/replay.py"),
+        impl.glob("formal/archive_gc.py"), impl.glob("formal/retained_index.py")]
 }
 
 ael.Operation(ref.component("storage"), "journal_replay") {

@@ -140,11 +140,15 @@ ael.Decision("immutable_runs") {
 }
 
 impl.Bind(ref.invariant("historical_views")) {
+    verified_by = [
+        impl.file("formal/branch_oracle.py", purpose = "祖先削除後も差分から両端の行と定義を再現する。")
+    ]
     unverified = [impl.Gap { reason = "Compare restored views and reconstructed diff endpoints with independently saved row and schema snapshots across source removal." }]
 }
 
 impl.Bind(ref.invariant("branch_cut")) {
     verified_by = [
+        impl.file("formal/ForkOrder.tla", purpose = "確定順で分岐に先行する版を継承する。"),
         impl.file("formal/Visibility.tla", purpose = "Check the value at the fork step and isolation after a parent update."),
         impl.file("formal/Visibility.cfg", purpose = "Select ForkCapturesParent and ParentIsolation."),
         impl.file("verification/rust/fuzz/fuzz_targets/visibility.rs", purpose = "Compare nested snapshot values against independent eager copies.")
@@ -154,6 +158,8 @@ impl.Bind(ref.invariant("branch_cut")) {
 
 impl.Bind(ref.invariant("reachable_history")) {
     verified_by = [
+        impl.file("formal/retained_index.py", purpose = "Compare indexed historical reads through release and compaction."),
+        impl.file("formal/archive_gc.py", purpose = "削除直前に依存を再確認する。"),
         impl.file("formal/Retention.tla", purpose = "Model a grandchild relying on a deletion during WAL trimming, checkpoint publication and recovery."),
         impl.file("formal/Retention.cfg", purpose = "Check NoResurrection across all reachable retention states.")
     ]

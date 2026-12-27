@@ -46,6 +46,7 @@ ael.Operation(ref.component("transactions"), "select") {
     post = ["A concurrent commit after capture cannot change an ordinary SELECT already in progress."]
     errors = { denied = "Reject cross-tenant access and retired session targets. A live snapshot ID is independent of the source branch. A pinned statement may finish after retirement." }
     satisfies = [ref.requirement("read_committed")]
+    preserves = [ref.invariant("statement_view")]
 }
 
 ael.Operation(ref.component("transactions"), "modify") {
@@ -57,6 +58,7 @@ ael.Operation(ref.component("transactions"), "modify") {
         duplicate_key = "Report SQLSTATE 23505 for an unhandled unique violation."
         deadlock = "Abort the deadlock victim with SQLSTATE 40P01."
     }
+    preserves = [ref.invariant("atomic_batch"), ref.invariant("lock_compatibility")]
 }
 
 ael.Operation(ref.component("transactions"), "commit") {
@@ -86,6 +88,8 @@ impl.Bind(ref.invariant("statement_view")) {
 
 impl.Bind(ref.invariant("atomic_batch")) {
     verified_by = [
+        impl.file("formal/ForkRecovery.cfg", purpose = "Require atomic catalog, row and index publication in recovery."),
+        impl.file("formal/ForkRecovery.tla", purpose = "行・DDL・索引をまとめて確定または破棄する。"),
         impl.file("formal/Transaction.tla", purpose = "Check AtomicBatch across interleaved statement reads and writer steps."),
         impl.file("formal/Transaction.cfg", purpose = "Enable AtomicBatch during model checking.")
     ]
@@ -135,8 +139,12 @@ ael.Operation(ref.component("transactions"), "allocate") {
     statement = "Ordinary allocation on a shared sequence survives rollback. A newly created or transactionally restarted sequence stays private until commit."
     description = "Order nextval and setval on the current public sequence independently of the caller's row transaction. Persist this position in WAL before reporting allocation. Fork, pin and recovery include allocations through their cut even if the allocating transaction later aborts. For a sequence created or restarted in the open transaction, publish the new state and its allocations only with that transaction. Abort restores the prior public state but does not rewind session-local currval."
     post = ["Compare nextval, currval, setval, defaults and failed inserts with PostgreSQL within one branch. ALTER SEQUENCE RESTART is transactional and blocks competing allocation until resolution. Exclude sequence allocations from row diffs. Gaps and independent child allocation are legal. Reject changes to persistent sequences on read-only views with 25006."]
+    preserves = [ref.invariant("atomic_batch"), ref.invariant("branch_cut")]
 }
 
 impl.Bind(ref.invariant("serial_execution")) {
+    verified_by = [
+        impl.file("formal/postgres/query_oracles.py", purpose = "依存に整合する直列順があるときだけ全件確定する。")
+    ]
     unverified = [impl.Gap { reason = "Check write skew, predicate phantoms and concurrent unique insertion with a serial history oracle and a live server." }]
 }

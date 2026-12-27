@@ -1,0 +1,105 @@
+"""Mutate only a private copy. A violation must have the expected kind and a trace."""
+from pathlib import Path
+import subprocess
+import tempfile
+import re
+import json
+
+ROOT = Path(__file__).resolve().parents[1]
+# Model, changed expression, replacement, required original detector.
+RULES = [
+    ("Visibility", "UNCHANGED <<base, delta>>", "base' = parent' /\\ UNCHANGED delta", "ParentIsolation"),
+    ("Quorum", "IF Len(wal[2]) >= Len(wal[i])", "IF Len(wal[2]) < Len(wal[i])", "Preserve"),
+    ("Admission", 'StartFetch == /\\ agent = "queued" /\\ valid',
+     'StartFetch == /\\ agent = "queued"', "Dispatch"),
+    ("Budget", "spentBytes' = spentBytes + i", "spentBytes' = spentBytes", "Accounting"),
+    ("Extended", "IF discard THEN committed ELSE staged", "staged", "PublishOnlyOnSuccess"),
+    ("ForkOrder", "cut' = parent", "cut' = requested", "PublicationOrder"),
+    ("Outcome", """row' = IF d = "committed" THEN 1 ELSE 0""", "row' = 0", "Evidence"),
+    ("Portals", 'IF capped THEN "suspended" ELSE "complete"', '"complete"', "Movement"),
+    ("Quorum", "shown[e] # None /\\ Round(e)", "shown[e] # None", "Responses"),
+    ("RecoveryOrder", "(1..Applied) \\ sent", "(1..Complete) \\ sent", "WholePrefix"),
+    ("Retention", 'Trim == /\\ wal /\\ (~Pinned \\/ image = "published")',
+     'Trim == /\\ wal /\\ (~Pinned \\/ image # "absent")', "NoResurrection"),
+    ("Review", "main = 0 /\\ valid /\\ authorized /\\ winner = 0",
+     "main = 0 /\\ valid /\\ winner = 0", "Fresh"),
+    ("Transaction", "result' = <<result[1], cut[2], own>>",
+     "result' = <<result[1], committed[2], own>>", "StatementView"),
+    ("Visibility", 'delta = "delete" -> "none"', 'delta = "delete" -> base', "DeleteHidesBase"),
+]
+
+
+def mutate(path, src, dst):
+    code = (ROOT / path).read_text()
+    if code.count(src) != 1 or src == dst:
+        raise ValueError((path, src))
+    return code.replace(src, dst)
+
+
+def reject_tla(model, src, dst, invariant):
+    with tempfile.TemporaryDirectory() as tmp:
+        Path(tmp, model + ".tla").write_text(mutate(model + ".tla", src, dst))
+        Path(tmp, model + ".cfg").write_bytes((ROOT / (model + ".cfg")).read_bytes())
+        result = subprocess.run(["tlc", "-workers", "1", model], cwd=tmp, text=True,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=90)
+        trace = result.stdout
+        if not (result.returncode in (12, 13) and
+                re.search(rf"(?:Invariant|Action property) {invariant} is violated", trace)
+                and "State 2:" in trace):
+            raise AssertionError((model, result.returncode, trace[-2400:]))
+        print(f"TLC rejected {model} through {invariant}", flush=True)
+
+
+def reject_other_rules():
+    with tempfile.TemporaryDirectory() as directory:
+        tmp = Path(directory)
+
+        def run(*args):
+            return subprocess.run(args, cwd=tmp, text=True, stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT, timeout=60)
+
+        # Retaining only positive entries loses the tombstone proof obligation.
+        (tmp / "RetainedIndex.lean").write_text(mutate(
+            "RetainedIndex.lean", "decide (winner c xs = some x)",
+            "decide (winner c xs = some x) && x.row.isSome"))
+        result = run("lean", "-DwarningAsError=true", "RetainedIndex.lean")
+        if result.returncode != 1 or "⊢ x.row.isSome = true" not in result.stdout:
+            raise AssertionError(result)
+        print("Lean rejected compaction without winning tombstones")
+
+        (tmp / "Masked.als").write_text(mutate(
+            "Masked.als", "(Fork + Restore) - Marked", "(Fork + Restore)"))
+        result = run("alloy6", "exec", "-q", "-t", "none", "-o", "unsafe", "-c", "*", "Masked.als")
+        check = json.loads((tmp / "unsafe/receipt.json").read_text())["commands"]["Isolation"]
+        if result.returncode != 1 or check["type"] != "check" or not check["solution"]:
+            raise AssertionError(result)
+        print("Alloy rejected approval of masked descendants")
+
+        (tmp / "Budget.smt2").write_text(mutate(
+            "Budget.smt2", "(<= extra (mod", "(< extra (mod"))
+        solver = run("z3", "-T:15", "Budget.smt2")
+        if solver.returncode != 0 or solver.stdout.split() != ["sat", "sat"]:
+            raise AssertionError(solver)
+        print("Z3 rejected erroneous refusal at the exact byte limit")
+
+        for src in ROOT.parent.glob("*.blood"):
+            (tmp / src.name).write_bytes(src.read_bytes())
+        (tmp / "visibility.blood").write_text(mutate(
+            "../visibility.blood", ".Delete => .None", ".Delete => base"))
+        result = run("blood", "test", "--json", "--skip-tag", "generated")
+        report = json.loads(result.stdout)
+        if result.returncode != 1 or report["failed"] != 1 or not any(
+            c["name"].endswith(".a deletion masks the inherited row")
+            and c["observation"]["stop"] == "Failed" and "assert failed" in c["observation"]["detail"]
+            for c in report["choices"]
+        ):
+            raise AssertionError(result)
+        print("Blood rejected deletion that returns the inherited row")
+
+
+if __name__ == "__main__":
+    if len(RULES) != 14 or len({r[0] for r in RULES}) != 12:
+        raise AssertionError("missing TLC mutation")
+    for rule in RULES:
+        reject_tla(*rule)
+    reject_other_rules()

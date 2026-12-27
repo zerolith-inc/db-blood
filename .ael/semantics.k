@@ -85,6 +85,7 @@ ael.Flow("pg_reference") {
         "Review any reference drift before replacing expectations. On the product replay identical workloads on equivalent fresh data and preserve failures separately. Passing the reference alone cannot establish product compatibility."
     ]
     satisfies = [ref.requirement("pg_semantics"), ref.requirement("pg_isolation"), ref.requirement("session_semantics")]
+    preserves = [ref.invariant("sql_observations"), ref.invariant("predicate_truth"), ref.invariant("statement_view")]
 }
 
 impl.Bind(ref.flow("pg_reference")) {

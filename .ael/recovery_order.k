@@ -33,5 +33,8 @@ impl.Bind(ref.flow("local_recovery_cases")) {
 }
 
 impl.Bind(ref.invariant("local_replay_prefix")) {
+    verified_by = [
+        impl.file("formal/replay.py", purpose = "再生の全ステップが合法で確認済みの接頭辞を保つ。")
+    ]
     unverified = [impl.Gap { reason = "Exercise real WAL framing, proof of the required boundary, corrupt or reordered bytes, I/O errors, process kills, index and row equivalence and client observations on Blood. Replicated authority needs separate evidence." }]
 }

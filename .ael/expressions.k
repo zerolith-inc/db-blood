@@ -81,7 +81,7 @@ ael.Flow("expression_cases") {
         "Repeat on a fresh candidate schema. Check that failures never leave rows or an aborted session behind after an implicit command."
     ]
     satisfies = [ref.requirement("typed_evaluation"), ref.requirement("pg_semantics")]
-    preserves = [ref.invariant("predicate_truth")]
+    preserves = [ref.invariant("predicate_truth"), ref.invariant("sql_observations")]
 }
 
 impl.Bind(ref.invariant("predicate_truth")) {

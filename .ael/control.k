@@ -75,10 +75,16 @@ ael.Operation(ref.component("control"), "inspect") {
 }
 
 impl.Bind(ref.invariant("scope_binding")) {
+    verified_by = [
+        impl.file("formal/AuthorityRetry.tla", purpose = "進行中の取得単位で止まり次回取得を拒否する。")
+    ]
     unverified = [impl.Gap { reason = "Exercise actual SQL and API access across tenants, revocation, credential expiry, name reuse and wake-up." }]
 }
 
 impl.Bind(ref.invariant("request_identity")) {
+    verified_by = [
+        impl.file("formal/AuthorityRetry.tla", purpose = "元の不変IDと記録済みの決定を一度だけ使う。")
+    ]
     unverified = [impl.Gap { reason = "Replay concurrent management requests and lost responses through real recovery and failover." }]
 }
 
@@ -110,6 +116,7 @@ ael.Operation(ref.component("control"), "provision") {
     ]
     writes = [ref.component("control").state("registry")]
     errors = { denied = "A caller with a branch grant alone cannot list tenants or provision databases." }
+    preserves = [ref.invariant("scope_binding"), ref.invariant("request_identity")]
 }
 
 ael.Operation(ref.component("control"), "access") {
@@ -170,6 +177,7 @@ ael.Operation(ref.component("control"), "command") {
         "Before first send, persist the request ID, resolved immutable target IDs and canonical nonsecret arguments locally. A retry reuses that payload even after name reuse. If lost, require original IDs or outcome lookup before replay. Return the selected immutable IDs and request ID for automation. Allow explicit --request-id and expose unresolved outcomes without automatically resubmitting SQL."
     ]
     calls = [ref.component("control").operation("request")]
+    preserves = [ref.invariant("scope_binding"), ref.invariant("request_identity")]
 }
 
 ael.Operation(ref.component("control"), "credential") {

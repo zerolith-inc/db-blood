@@ -45,6 +45,9 @@ ael.Operation(ref.component("commit"), "failover") {
 }
 
 impl.Bind(ref.invariant("quorum_authority")) {
+    verified_by = [
+        impl.file("formal/Quorum.tla", purpose = "現在の過半数を得たリーダーのみ応答する。")
+    ]
     unverified = [impl.Gap { reason = "Test three independent WAL replicas under partition, crash, election, delayed old-leader traffic and rejoin. The current simulator has a single log." }]
 }
 
@@ -101,6 +104,7 @@ ael.Operation(ref.component("commit"), "recover") {
         "Ignore uncommitted suffixes and unpublished objects. Resolve committed transactions even when their client response was lost."
     ]
     errors = { incomplete = "Fail closed if any required committed history is unavailable or corrupt." }
+    preserves = [ref.invariant("local_replay_prefix"), ref.invariant("durable_before_ack")]
 }
 
 impl.Bind(ref.component("commit")) {
@@ -109,6 +113,7 @@ impl.Bind(ref.component("commit")) {
 
 impl.Bind(ref.invariant("durable_before_ack")) {
     verified_by = [
+        impl.file("formal/RecoveryOrder.tla", purpose = "成功応答済みの全更新を復元する。"),
         impl.symbol("simulate_commit_faults", file = "verification/rust/crates/verification/tests/commit.rs"),
         impl.symbol("reject_invalid_recovery", file = "verification/rust/crates/verification/tests/commit.rs")
     ]
@@ -117,6 +122,7 @@ impl.Bind(ref.invariant("durable_before_ack")) {
 
 impl.Bind(ref.invariant("register_order")) {
     verified_by = [
+        impl.file("formal/register.py", purpose = "実時間順を満たす単一キー履歴だけを受理する。"),
         impl.symbol("simulate_commit_faults", file = "verification/rust/crates/verification/tests/commit.rs"),
         impl.symbol("reject_invalid_histories", file = "verification/rust/crates/verification/tests/commit.rs"),
         impl.file("verification/rust/crates/verification/tests/commit.rs", purpose = "Pin the register transition oracle and fault scheduler together with the histories.")
