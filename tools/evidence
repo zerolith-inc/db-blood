@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""Check execution floors independently of AEL's current file hashes."""
+import json
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+
+def git(*args):
+    return subprocess.check_output(["git", *args], text=True)
+
+
+def bindings(pins):
+    return {(entity, path) for entity, data in json.loads(pins)["entities"].items()
+            for path in data.get("verifier_files", {})}
+
+
+def floors(fuzz, runner, configs):
+    counts = re.findall(r"^\s*runs=(\d+)$", fuzz, re.M)
+    if len(counts) != 1 or int(counts[0]) < 10000:
+        raise ValueError("libFuzzer requires at least 10000 runs")
+    models = re.findall(r"^for model in (.*); do$", runner, re.M)
+    if len(models) != 1 or not configs or set(models[0].split()) != configs:
+        raise ValueError("TLC must run every model with a checked-in configuration")
+
+
+def preserve(previous, current, moved=None):
+    moved = moved or {}
+    required = {(key, moved.get(path, path)) for key, path in bindings(previous)}
+    if removed := required - bindings(current):
+        raise ValueError(f"removed evidence: {sorted(removed)}")
+
+
+def corpus(name, old, new):
+    # An existing transcript is ordered and stateful, not just a case count.
+    if not old or new[:len(old)] != old:
+        raise ValueError(f"changed or truncated baseline: {name}")
+
+
+def blood_floor(script):
+    counts = re.findall(r"^\s*blood_test fuzz 1 (\d+) --tag generated --fuzz (\d+)$", script, re.M)
+    if len(counts) != 1 or min(map(int, counts[0])) < 10000:
+        raise ValueError("Blood requires at least 10000 generated cases")
+
+
+def postgres_checks(before, after):
+    def calls(script):
+        return set(re.findall(r"^python3 -I (formal/postgres/[\w./]+\.py)$", script, re.M))
+
+    if not calls(before) or (calls(before) - calls(after)):
+        raise ValueError(f"missing PostgreSQL checks: {sorted(calls(before) - calls(after))}")
+
+
+def exact(name, old, new):
+    if not old or old != new:
+        raise ValueError(f"changed binary vector: {name}")
+
+
+def self_test():
+    def rejected(check, *args):
+        try:
+            check(*args)
+        except ValueError:
+            return
+        raise AssertionError("control passed: " + check.__name__)
+
+    rejected(blood_floor, "blood_test fuzz 1 1 --tag generated --fuzz 10000")
+    rejected(blood_floor, "blood_test fuzz 1 10000 --tag generated --fuzz 1")
+    rejected(postgres_checks, "python3 -I formal/postgres/plans.py", "")
+    rejected(exact, "run.hex", b"abcd", b"abce")
+    one = "for model in A; do"
+    floors("runs=10000", one, {"A"})
+    rejected(floors, "runs=1", one, {"A"})
+    rejected(floors, "runs=10000", one, {"A", "B"})
+    rejected(preserve, '{"entities":{"i":{"verifier_files":{"a":{}}}}}', '{"entities":{}}')
+    rejected(corpus, "expected", ["a", "b"], ["a", "c"])
+    rejected(corpus, "expected", ["a", "b"], ["a"])
+
+
+def previous_tests(revision):
+    old = git("ls-tree", "--name-only", revision).splitlines()
+    if "package.blood" not in old:
+        return  # The initial revision predates Blood.
+    tests = [name for name in old if name.endswith("_tests.blood")]
+    if not tests:
+        raise ValueError("no prior Blood tests")
+    with tempfile.TemporaryDirectory() as tmp:
+        for src in Path(".").glob("*.blood"):
+            if not src.name.endswith("_tests.blood"):
+                Path(tmp, src.name).write_bytes(src.read_bytes())
+        for name in tests:
+            Path(tmp, name).write_bytes(subprocess.check_output(["git", "show", revision + ":" + name]))
+        output = subprocess.check_output(["blood", "test", "--json"], cwd=tmp)
+        report = json.loads(output)
+        if not (report["ok"] and report["picked"] == report["passed"] > 0
+                and report["skipped"] == report["refused"] == 0):
+            raise ValueError("incomplete prior Blood tests")
+
+
+def baseline(base):
+    revision = git("rev-parse", "--verify", f"{base}^{{commit}}").strip()
+    moved = {}
+    for line in git("diff", "--find-renames", "--name-status", revision, "--").splitlines():
+        if line.startswith("R"):
+            _, old, new = line.split("\t")
+            moved[old] = new
+    preserve(git("show", revision + ":.ael/ael.pins"), Path(".ael/ael.pins").read_text(), moved)
+    postgres_checks(git("show", revision + ":tools/postgres"), Path("tools/postgres").read_text())
+    if git("diff", "--name-only", revision, "--", "*.blood"):
+        previous_tests(revision)
+    for name in git("ls-tree", "-r", "--name-only", revision, "formal", "tools").splitlines():
+        path = Path(moved.get(name, name))
+        if not path.is_file():
+            raise ValueError(f"missing previous verifier or input: {name}")
+        if path.suffix in {".jsonl", ".tsv"}:
+            corpus(name, git("show", revision + ":" + name).splitlines(),
+                   path.read_text().splitlines())
+        if path.suffix == ".hex":
+            exact(name, subprocess.check_output(["git", "show", revision + ":" + name]), path.read_bytes())
+        if path.suffix == ".cfg":
+            def clauses(text):
+                return {line.split(chr(92) + "*", 1)[0].strip() for line in text.splitlines()} - {""}
+            before = clauses(git("show", revision + ":" + name))
+            if missing := before - clauses(path.read_text()):
+                raise ValueError(f"{name}: removed TLC checks {sorted(missing)}")
+    subprocess.run(["ael", "diff", "--base", revision, "--fail-on-breaking"], check=True)
+
+
+if __name__ == "__main__":
+    self_test()
+    blood_floor(Path("tools/verify").read_text())
+    floors(Path("verification/rust/tools/fuzz").read_text(), Path("formal/check.sh").read_text(),
+           {path.stem for path in Path("formal").glob("*.cfg")})
+    if len(sys.argv) == 2:
+        baseline(sys.argv[1])
+    elif len(sys.argv) != 1:
+        raise SystemExit("usage: tools/evidence [base-revision]")
+    print("Evidence floors and negative controls passed.")

@@ -110,7 +110,7 @@ ael.Flow("phase_one_acceptance") {
         ref.flow("ddl_cut_acceptance"), ref.flow("client_matrix"), ref.flow("isolation_cases"), ref.flow("retained_fork_recovery"),
         ref.flow("record_cases"), ref.flow("archive_interruption_cases"), ref.flow("key_order_cases"), ref.flow("branch_oracle_cases"),
         ref.flow("replicated_quorum_cases"), ref.flow("query_oracles"), ref.flow("transfer_cases"),
-        ref.flow("review_cases"), ref.flow("workspace_protection_cases"), ref.flow("simulation_cases"), ref.flow("independent_checks"),
+        ref.flow("review_cases"), ref.flow("workspace_protection_cases"), ref.flow("simulation_cases"), ref.flow("independent_checks"), ref.flow("evidence_cases"),
         ref.flow("workspace_cases"), ref.flow("agent_pressure_cases"), ref.flow("fork_order_cases"), ref.flow("local_recovery_cases"), ref.flow("durability_cases"),
         "Record the candidate revision, exact inputs and environments, failures and limitations per workflow. A skipped case, mock-only result or missing candidate is not a pass."
     ]

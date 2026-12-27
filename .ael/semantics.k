@@ -105,6 +105,7 @@ ael.Component("postgres_reference") {
     title = "PostgreSQL reference harness"
     statement = "Replay deterministic SQL and synchronized schedules on a disposable PostgreSQL cluster independently of the product server."
     runtime = "python_psycopg"
+    preserves = [ref.invariant("evidence_integrity")]
 }
 
 impl.Bind(ref.component("postgres_reference")) {

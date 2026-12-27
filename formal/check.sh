@@ -30,6 +30,10 @@ jq -e '.commands |
 echo "Alloy: masked lineage witnesses and bounded isolation check passed."
 python3 -I records.py
 python3 -I branch_oracle.py
+python3 -I -B histories.py
+z3 -T:15 Budget.smt2 > "$work/solver"
+diff -u <(printf '%s\n' sat unsat) "$work/solver"
+python3 -I replay.py
 
 # Keep TLC state, crash traces and generated modules out of the checkout.
 for model in Visibility Transaction Retention Extended Portals ForkOrder RecoveryOrder Quorum Admission Review Budget Outcome; do

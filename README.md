@@ -27,11 +27,14 @@ The release build checks every field against the Lean output.
 | Run inside `nix develop` | Coverage |
 | --- | --- |
 | `tools/verify blood` | Blood lint, VM and native tests, 256 byte cases and release output |
-| `tools/verify quick` | Blood, AEL, lint, Lean, TLC, Alloy and PostgreSQL |
+| `tools/verify quick` | Blood, AEL, lint, Lean, TLC, Alloy, Z3, generated histories, file recovery and PostgreSQL |
+| `tools/verify simulation` | Kill a file writer at 13 boundaries and replay traces against TLA+ |
 | `tools/verify stress` | Native guard and sanitizer runs plus 10,000 VM histories |
-| `tools/verify all` | CI runs quick and stress on trusted revisions |
+| `tools/verify independent` | SQLancer, Elle and Apalache |
+| `tools/verify all` | CI runs quick, stress and independent on trusted revisions |
+| `tools/verify soak 60` | One minute of pgbench followed by restart and reconciliation. Weekly CI uses 3,600 seconds. |
 
-See the separate
+See [検証手法の選び方と限界](docs/verification-tools.md) and the separate
 [comparison workspace](verification/rust/README.md). CI runs those Rust fixtures in their own job.
 
 ## Database contracts
@@ -119,4 +122,6 @@ parent changes. A deletion masks the captured value.
    server and checks row outcomes. PostgreSQL compatibility tests need a second
    server once the database exists.
 
-AEL pins the Blood package, compiler definition, tests and runners.
+AEL pins the Blood package, compiler definition, tests and runners. Use
+`tools/evidence <base-revision>` to check previous bindings and reference inputs.
+AEL checks references and hashes. The verification commands run the proofs and tests.

@@ -1,0 +1,79 @@
+import ael
+import ael.ref
+import ael.impl
+
+ael.Decision("evidence_selection") {
+    title = "Choose verifiers by independent failure detection"
+    statement = "Cover each applicable failure class with a repeatable check. For equivalent scope prefer the tool which detects the fixed negative controls, applies closest to the product, shrinks or replays failures and has the smallest maintenance footprint, in that order."
+    rationale = "Counting tools obscures blind spots. Separate logical proofs, bounded searches, reference behavior, implementation traces, and deployed system evidence. Never count a fixture as the Blood server."
+    governs = [ref.requirement("phase_one")]
+}
+
+ael.Invariant("evidence_integrity") {
+    title = "A passing check must exercise its declared subject"
+    statement = "Preserve the accepted verifier population across revisions. Detect removed checks and changed reference inputs even when repinned. Require positive witnesses and distinguishing failures and preserve the failed input for replay."
+    scope = [ref.component("evidence"), ref.component("storage_reference"), ref.component("postgres_reference")]
+}
+
+ael.Flow("evidence_cases") {
+    title = "Cross-check the implementation boundary before release"
+    statement = "Check the same frozen contract by independent methods. Include the observed implementation, environment and limits in the evidence."
+    mode = "pipeline"
+    steps = [
+        "Interrupt a file-backed two-batch test process at each write, sync, publication and acknowledgement boundary. Match every observed step from the initial state through recovery against RecoveryOrder. Reject incomplete traces, fabricated early replies and skipped actions. Distinguish process death from power loss.",
+        "Exercise shared budget arithmetic at the machine word boundary. Reject wrapping acceptance. Generate and shrink branch histories across drop, fork, pin, restore and collection. Compare every available cut with the independent eager copies.",
+        "Run upstream SQL regression inputs unchanged on the pinned reference and compare their complete expected output. Cross-check generated inputs and history anomalies. Require a negative control for each checker before using it to qualify a product revision.",
+        "Soak a disposable reference cluster with concurrent transfers at a fixed offered rate. After restart compare committed count, each account balance and totals with the history. Report duration, throughput and latency without treating reference performance as product evidence.",
+        "Check the base revision's evidence and runner changes separately from current pins. Keep old verifier inputs for unchanged guarantees. Refuse a missing previous check, reduced execution count or unreviewed replacement. Keep failure traces and report unknown or unexecuted work separately."
+    ]
+    satisfies = [ref.requirement("phase_one")]
+    preserves = [ref.invariant("evidence_integrity"), ref.invariant("local_replay_prefix"), ref.invariant("bounded_work")]
+}
+
+impl.Bind(ref.invariant("evidence_integrity")) {
+    verified_by = [
+        impl.file("tools/evidence", purpose = "Compare previous bindings and expected results, check execution floors and run negative controls."),
+        impl.file("tools/verify", purpose = "Run the declared local and CI suites, separating independent and soak checks."),
+        impl.file("verification/rust/tools/verify", purpose = "Run isolated comparison tests and proofs with their original vector data."),
+        impl.file("verification/rust/tools/fuzz", purpose = "Require all 10000 AddressSanitizer fuzz iterations."),
+        impl.file("formal/check.sh", purpose = "Execute Lean, TLC, Alloy, branch properties, replay checks and the solver."),
+        impl.file("formal/vectors/visibility.tsv", purpose = "Keep the exact twelve child-read cases."),
+        impl.file(".github/workflows/verify.yml", purpose = "Run revision checks and preserve failure output in CI.")
+    ]
+    unverified = [impl.Gap { reason = "A local checkout cannot enforce protected-branch policy. Deliberate changes to the trusted CI entry point and semantic changes to models require independent review." }]
+}
+
+impl.Bind(ref.flow("evidence_cases")) {
+    verified_by = [
+        impl.file("formal/Replay.tla", purpose = "Validate complete observed histories against the RecoveryOrder actions without accepting dead ends."),
+        impl.file("formal/replay.py", purpose = "Stop a real writer at thirteen boundaries and reject three invalid traces on the reference format."),
+        impl.file("formal/Budget.smt2", purpose = "Find a wrapping counterexample and check overflow-safe admission of unsigned 64-bit work."),
+        impl.file("formal/histories.py", purpose = "Shrink generated branch, pin and GC histories against the complete copy oracle."),
+        impl.file("tools/postgres", purpose = "Check upstream PostgreSQL regression transcripts and post-restart balance conservation.")
+    ]
+}
+
+impl.Bind(ref.flow("independent_checks")) {
+    verified_by = [
+        impl.file("tools/apalache", purpose = "Launch independent bounded model checks."),
+        impl.file("nix/apalache.nix", purpose = "Fix the Apalache distribution."),
+        impl.file("formal/apalache/check.py", purpose = "Require matching TLC predicates and witnesses for four faulty models."),
+        impl.file("tools/elle", purpose = "Require all five offline history verdicts."),
+        impl.file("nix/elle.nix", purpose = "Pin the offline checker and its dependencies."),
+        impl.file("formal/elle/check.clj", purpose = "Separate serial and snapshot histories, unknown outcomes and aborted reads."),
+        impl.file("tools/sqlancer", purpose = "Check the generated and skipped inputs in a private PostgreSQL cluster."),
+        impl.file("nix/sqlancer.nix", purpose = "Pin the SQLancer runtime."),
+        impl.file("nix/SqlancerCheck.java", purpose = "Check completed NoREC comparisons on the fixed reference dataset.")
+    ]
+}
+
+ael.Component("evidence") {
+    title = "Independent model checks"
+    statement = "Run bounded cross-checks on the exact safety predicates used in the explicit state models."
+    runtime = "python"
+    preserves = [ref.invariant("evidence_integrity")]
+}
+
+impl.Bind(ref.component("evidence")) {
+    owns = [impl.glob("formal/apalache/check.py")]
+}

@@ -18,6 +18,30 @@ pg_ctl -D "$work/data" -o "-k $work -h '' -c TimeZone=UTC -c DateStyle=ISO,YMD -
     cat "$work/log" >&2
     exit 1
 }
+if [[ ${1:-} == soak ]]; then
+    seconds=${2:-3600}
+    [[ $seconds =~ ^[1-9][0-9]*$ ]] || exit 2
+    export PGHOST="$work" PGPORT=5432 PGUSER=postgres PGDATABASE=postgres LC_ALL=C
+    pgbench -i -s 1
+    pgbench -c 4 -j 2 -R 100 -P 30 -T "$seconds" --random-seed=42 --exit-on-abort 2>&1 | tee "$work/results"
+    committed=$(awk '/^number of transactions actually processed:/ {print $NF}' "$work/results")
+    [[ $committed =~ ^[1-9][0-9]*$ ]]
+    pg_ctl -D "$work/data" -m fast -w restart -l "$work/log" >/dev/null
+    # Enforce per-account and aggregate conservation after reopening.
+    psql -XAt -v ON_ERROR_STOP=1 -v n="$committed" <<'SQL' | grep -Fx t
+SELECT (SELECT count(*) FROM pgbench_history) = :n
+   AND (SELECT count(*) = 100000 AND min(aid) = 1 AND max(aid) = 100000 FROM pgbench_accounts)
+   AND (SELECT count(*) = 10 AND min(tid) = 1 AND max(tid) = 10 FROM pgbench_tellers)
+   AND (SELECT count(*) = 1 AND min(bid) = 1 FROM pgbench_branches)
+   AND NOT EXISTS (
+       SELECT 1 FROM pgbench_accounts a FULL JOIN
+         (SELECT aid, sum(delta) AS balance FROM pgbench_history GROUP BY aid) h USING (aid)
+       WHERE a.abalance IS DISTINCT FROM coalesce(h.balance, 0))
+   AND (SELECT sum(bbalance) FROM pgbench_branches) = (SELECT sum(delta) FROM pgbench_history)
+   AND (SELECT sum(tbalance) FROM pgbench_tellers) = (SELECT sum(delta) FROM pgbench_history);
+SQL
+    exit 0
+fi
 psql -X -q -v ON_ERROR_STOP=1 -h "$work" -p 5432 -U postgres -d postgres <<'SQL'
 CREATE TEMP TABLE cases (
     id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -44,6 +68,20 @@ echo "PostgreSQL row operations matched all 12 Lean cases."
 # Reuse this isolated reference cluster. Never target a developer's database.
 export ZDB_REFERENCE_SOCKET="$work" PGHOST="$work" PGPORT=5432 PGUSER=postgres PGDATABASE=postgres
 export PGOPTIONS="-c TimeZone=UTC -c DateStyle=ISO,YMD -c IntervalStyle=postgres -c statement_timeout=10s"
+# Upstream transcripts include psql diagnostics and intentional SQL errors.
+# Keep their DateStyle and setup tables in a separate database.
+(
+    createdb upstream
+    export PGDATABASE=upstream PGOPTIONS="-c DateStyle=Postgres,MDY -c statement_timeout=10s"
+    sed -n '/^CREATE TABLE CHAR_TBL(/,/^VACUUM VARCHAR_TBL;/p' \
+        "$ZDB_PG_REGRESS/sql/test_setup.sql" | psql -Xq -v ON_ERROR_STOP=1
+    for suite in boolean int2 int4 int8 char varchar text bit case uuid; do
+        psql -Xaq < "$ZDB_PG_REGRESS/sql/$suite.sql" > "$work/$suite.out" 2>&1
+        test -s "$work/$suite.out"
+        diff -u "$ZDB_PG_REGRESS/expected/$suite.out" "$work/$suite.out"
+    done
+    echo "PostgreSQL upstream: matched 10 complete regression transcripts."
+)
 python3 -I formal/postgres/queries.py
 python3 -I formal/postgres/isolation.py
 python3 -I formal/postgres/extended.py

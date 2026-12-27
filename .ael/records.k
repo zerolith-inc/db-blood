@@ -63,10 +63,11 @@ ael.Component("storage_reference") {
     title = "Independent storage examples"
     statement = "Exercise finite run bytes and full-copy branch histories outside the product process."
     runtime = "python"
+    preserves = [ref.invariant("evidence_integrity")]
 }
 
 impl.Bind(ref.component("storage_reference")) {
-    owns = [impl.glob("formal/records.py"), impl.glob("formal/branch_oracle.py")]
+    owns = [impl.glob("formal/records.py"), impl.glob("formal/branch_oracle.py"), impl.glob("formal/histories.py"), impl.glob("formal/replay.py")]
 }
 
 ael.Operation(ref.component("storage"), "journal_replay") {
