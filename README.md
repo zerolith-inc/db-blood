@@ -136,7 +136,11 @@ AEL pins the Blood package, compiler definition, tests and runners. Use
 When Blood changes, each revision runs its own test suite. The check compares executed
 test declarations, labels and case counts across packages. It never links old tests
 against current internal APIs. Keep the regression cases when refactoring. Review
-changes to the checks themselves separately from the implementation.
+changes to the checks themselves separately from the implementation. A test label
+or declaration hash change (even a reordered call in a test) fails the baseline
+check. Repinning alone cannot approve a replacement. Review its inputs and
+negative controls before updating the verifier.
+
 PostgreSQL 18 application behavior is the compatibility target throughout development.
 Internal Blood APIs can change together with their callers. From the first release,
 track compatibility of published interfaces and persisted formats across upgrades.
