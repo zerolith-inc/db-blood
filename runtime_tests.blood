@@ -1,0 +1,101 @@
+namespace zerolith
+
+priv fn deliver(byte: u8) -> u8 needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(.localhost(0), .{})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let sender = std.sys.Net.connect(.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move sender)
+    let receiver = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move receiver)
+    let payload: Vec<u8> = [byte]
+    std.sys.Net.send(sender, payload)?
+    let data = std.bytes.Bytes.new()
+    let n = std.sys.Net.recv_upto(receiver, mut data, 1)?
+    if n != 1 { fail std.sys.IoError { kind: .UnexpectedEof, path: "loopback" } }
+    data.view_of()[0]
+}
+
+priv fn probe(path: str) -> u8
+    needs { std.sys.Clock, std.sys.Random, std.sys.Fs, runtime.Objects, std.sys.Net, std.tasks.Tasks, std.r#test.Asserts }
+    fails { std.sys.IoError, std.os.Errno } {
+    let bytes = std.sys.Random.bytes(1)?
+    std.sys.Fs.write(path, bytes)?
+    let stored = scope {
+        let task = fork { runtime.Objects.get(path)? }
+        std.tasks.Task.join(move task)?
+    }
+    let now = std.sys.Clock.now()
+    std.sys.Clock.sleep(std.time.millis(1))
+    assert std.sys.Clock.now() > now
+    deliver(stored[0])?
+}
+
+@tag("live")
+test "live object read and loopback delivery" {
+    provide { runtime.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("key")?
+        assert probe(path)? == std.sys.Fs.read(path)?[0]
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum Outcome { ReadError, ConnectTimeout, Delivered(u8) }
+
+priv fn observe() -> Outcome
+    needs { std.sys.Clock, std.sys.Random, std.sys.Fs, runtime.Objects, std.sys.Net, std.tasks.Tasks, std.r#test.Asserts }
+    fails { std.sys.IoError, std.os.Errno } {
+    try { Outcome.Delivered(probe("key")?) } catch {
+        std.sys.IoError { kind: .Other { code }, .. } if code == std.os.EIO => .ReadError,
+        std.sys.IoError { kind: .TimedOut, .. } => .ConnectTimeout,
+        _ => ?
+    }
+}
+
+priv fn scenario() -> Vec<Outcome>
+    needs { std.sys.Clock, std.sys.Random, std.sys.Fs, runtime.Objects, std.sys.Net, std.tasks.Tasks,
+            std.sim.ClockCtrl, std.sim.Disk, std.sim.NetCtrl, std.r#test.Asserts }
+    fails { std.sys.IoError, std.os.Errno } {
+    std.sim.ClockCtrl.set_step(0)
+    std.sim.Env.disk_faults(.{ eio_at: 0, space: 0, read_eio_at: 1 })
+    let wall = std.sys.Clock.wall()
+    let first = observe()?
+    std.sim.Env.disk_faults(.{ eio_at: 0, space: 0 })
+    std.sim.Env.set_net_faults(.{ connect_timeout_one_in: 1 })
+    std.sim.ClockCtrl.set_wall_skew(-5000000)
+    let second = observe()?
+    assert std.sys.Clock.wall().ns < wall.ns
+    std.sim.Env.set_net_faults(.{})
+    let last = observe()?
+    assert std.sys.Clock.now() == 2000000
+    [first, second, last]
+}
+
+@tag("simulation")
+test "replay read error, connect timeout and successful delivery" {
+    let draws: Vec<u64> = []
+    let trace: Vec<Outcome> = []
+    provide { runtime.Simulated } {
+        std.sim.Env.seed(42)
+        trace = scenario()?
+        draws = std.sim.Env.draws()
+        assert trace == [.ReadError, .ConnectTimeout, .Delivered(std.sys.Fs.read("key")?[0])]
+    }
+    for _ in 0..2u64 {
+        provide { runtime.Simulated } {
+            std.sim.Env.replay_strict(draws)
+            assert scenario()? == trace
+            assert std.sim.Env.check_exact() == .None
+        }
+    }
+
+    // An extra draw must not go unnoticed even if all visible outcomes agree.
+    draws.push(0)
+    provide { runtime.Simulated } {
+        std.sim.Env.replay_strict(draws)
+        assert scenario()? == trace
+        assert std.sim.Env.check_exact() is .Some(_)
+    }
+}

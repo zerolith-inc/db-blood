@@ -78,10 +78,14 @@ ael.Flow("blood_reference") {
 
 impl.Bind(ref.flow("blood_reference")) {
     verified_by = [
-        impl.file("package.blood", purpose = "Pin the compiler and package entry point."),
+        impl.file("workspace.blood", purpose = "Pin the compiler and include the root package and pkg members."),
+        impl.file("package.blood", purpose = "Select the root executable and its test dependencies."),
         impl.file("main.blood", purpose = "Emit the ordered visibility cases from the release executable."),
         impl.file("visibility.blood", purpose = "Resolve one key in the Blood reference."),
         impl.file("visibility_tests.blood", purpose = "Compare generated histories with independent copies and exercise byte boundaries."),
+        impl.file("pkg/types/package.blood", purpose = "Keep identity types independent of host capabilities."),
+        impl.file("pkg/types/identity.blood", purpose = "Distinguish tenant, database, branch and database-local version."),
+        impl.file("pkg/types/identity_tests.blood", purpose = "Check that snapshot identity includes all four coordinates."),
         impl.file("nix/blood.nix", purpose = "Pin the compiler distribution."),
         impl.file("flake.nix", purpose = "Build and run the Blood package in isolation."),
         impl.file("tools/verify", purpose = "Check nonempty VM and native reports and exact Lean output.")

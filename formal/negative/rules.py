@@ -4,6 +4,7 @@ import subprocess
 import tempfile
 import re
 import json
+import shutil
 
 ROOT = Path(__file__).resolve().parents[1]
 # Model, changed expression, replacement, required original detector.
@@ -86,9 +87,10 @@ def reject_other_rules():
 
         for src in ROOT.parent.glob("*.blood"):
             (tmp / src.name).write_bytes(src.read_bytes())
+        shutil.copytree(ROOT.parent / "pkg", tmp / "pkg")
         (tmp / "visibility.blood").write_text(mutate(
             "../visibility.blood", ".Delete => .None", ".Delete => base"))
-        result = run("blood", "test", "--json", "--skip-tag", "generated")
+        result = run("blood", "test", "--json", "--engine", "native", "--skip-tag", "generated,simulation")
         report = json.loads(result.stdout)
         if result.returncode != 1 or report["failed"] != 1 or not any(
             c["name"].endswith(".a deletion masks the inherited row")
@@ -97,6 +99,22 @@ def reject_other_rules():
         ):
             raise AssertionError(result)
         print("Blood rejected deletion that returns the inherited row")
+
+        # A test declaration can keep its hash while calling a private copy
+        # instead of the implementation. Both properties must observe a lost put.
+        (tmp / "visibility.blood").write_text(mutate(
+            "../visibility.blood", ".Put(value) => .Some(value)", ".Put(value) => .None"))
+        result = run("blood", "test", "--json", "--engine", "vm", "--tag", "bytes,generated")
+        report = json.loads(result.stdout)
+        detected = {c["name"].rsplit(".", 1)[-1] for c in report["choices"]
+                    if c["observation"]["stop"] == "Failed"
+                    and c["observation"]["detail"] == "assertion_failed"}
+        if result.returncode != 1 or report["failed"] != 2 or detected != {
+            "every byte can be inherited or overwritten",
+            "fork and edit histories match an eager copy",
+        }:
+            raise AssertionError(result)
+        print("Blood rejected lost writes in both byte and generated histories")
 
 
 if __name__ == "__main__":

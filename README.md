@@ -21,12 +21,19 @@ blood test
 blood run
 ```
 
+The [Blood workspace](workspace.blood) includes the root executable and `pkg/*`.
+[types](pkg/types/identity.blood) defines scoped snapshot identities.
+[runtime](pkg/runtime/runtime.blood) groups live and simulated providers.
+Request individual services in engine code and select providers at the entry point.
+The [runtime tests](runtime_tests.blood) exercise a local file and loopback TCP,
+then use the same probe under the VM with deterministic tasks and injected faults.
+
 Both `nix run` and `blood run` print the [12 visibility cases](formal/vectors/visibility.tsv).
 The release build checks every field against the Lean output.
 
 | Run inside `nix develop` | Coverage |
 | --- | --- |
-| `tools/verify blood` | Blood lint, VM and native tests, 256 byte cases and release output |
+| `tools/verify blood` | Workspace lint, VM replay, native I/O, 256 byte cases and release output |
 | `tools/verify inventory` | [実装開始の条件と検証一覧](docs/preflight.md) · Check all AEL assignments without running experiments |
 | `tools/verify quick` | Blood, AEL, lint, Lean, TLC, Alloy, Z3, generated histories, file recovery and PostgreSQL |
 | `tools/verify simulation` | Kill a file writer at 13 boundaries and replay traces against TLA+ |

@@ -60,6 +60,14 @@ ael.Flow("independent_checks") {
     preserves = [ref.invariant("evidence_integrity"), ref.invariant("serial_execution"), ref.invariant("sql_observations")]
 }
 
+impl.Bind(ref.flow("simulation_cases")) {
+    verified_by = [
+        impl.file("pkg/runtime/package.blood", purpose = "Keep host capabilities at the caller."),
+        impl.file("pkg/runtime/runtime.blood", purpose = "Select real or simulated providers for clocks, timers, entropy, tasks, filesystem, object reads and network."),
+        impl.file("runtime_tests.blood", purpose = "Exercise the same probe on live files and TCP and replay an ordered read error, timeout and recovery twice. This only checks the runtime boundary.")
+    ]
+}
+
 impl.Bind(ref.invariant("observable_decision")) {
     verified_by = [
         impl.file("formal/Outcome.tla", purpose = "Model tracked decision, reply loss, earlier restore, evidence expiry and query."),
