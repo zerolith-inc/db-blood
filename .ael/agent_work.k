@@ -1,0 +1,97 @@
+import ael
+import ael.ref
+import ael.impl
+
+ael.Requirement("reviewed_work") {
+    title = "Review and accept a bounded agent change"
+    statement = "Give an agent an isolated workspace and a shared change budget. Preview the complete effect on main, test it and require explicit approval to publish it."
+    description = "All management mutations below use the scoped /v1 API, immutable identities, current authorization, request_id, recorded terminal outcomes and JSON CLI rules of control.request. Never replay agent SQL on main."
+}
+
+ael.Invariant("exact_review") {
+    title = "Only the approved result can become visible"
+    statement = "One decision publishes all and only the reviewed target effects once, or none. A different source or target head, invalid authority, expired review, failed check, conflict or masked origin cannot publish."
+    scope = [ref.component("control"), ref.component("branches"), ref.component("commit")]
+}
+
+ael.Operation(ref.component("control"), "preview") {
+    title = "Preview a branch against main"
+    interface = ref.interface("branch_api")
+    statement = "POST /reviews or zerolith review create SOURCE --into main [--checks FILE] materializes an immutable proposal without altering either branch."
+    pre = ["Require a database administrator with complete access to the base and both views. Require a live ordinary source distinct from main, in the same database, with a retained common base. A branch grant alone never admits review or approval."]
+    post = [
+        "Pin the latest common cut, immutable branch IDs and both exact heads. Keep review metadata outside both heads. Bind the ordered checks, policy versions, SQL execution identity, candidate effects and applicable budget identity to review_id. GET /reviews/{id} or review show ID returns the frozen report under current rights. Do not refresh a stale report in place.",
+        "Compare by stable table and primary key identity. Apply only source changes relative to the base to a private view of current main. Preserve main-only changes. Skip identical final values. Report differing edits to the same key, edit versus deletion, colliding insertions and incompatible schema dependencies as blocking conflicts. Treat key moves as deletion plus insertion. Reject a changed table without an unambiguous key. Never guess correspondence by name.",
+        "Include compatible schema changes in dependency order. Show before and after schema, affected keys, counts per operation and table, dropped data, rewrites, lock requirements and all indirect effects including foreign key actions. Compute counts and bytes on the target, including main-only rows affected by cascades. Return blocking diagnostics for unresolved constraints, schema conflicts, unmodelled side effects or incomplete estimates. An incomplete page never stands for the complete report.",
+        "Never copy branch sequence counters. Show and separately approve any required transactional advancement of a supported ascending identity on main, fencing cached ranges. Never rewind it. Block if collision freedom cannot be established. A preview consumes no real sequence values.",
+        "Validate immediate and deferred constraints, then evaluate ordered checks against the complete target candidate. Each must be a single side-effect-free deterministic SELECT returning exactly one boolean column and one row equal to TRUE. Reject NULL, false, zero or extra rows or columns, errors, timeout, writes including CTEs, volatile or external dependencies and unknown functions. Fix role, namespace, types and session settings. Include administrator-required checks even when the caller supplies none.",
+        "Return ready, blocked or empty, immutable versions, all warnings and check outcomes. Keep report and pins through an explicit deadline no later than 24 hours after creation or the source deadline. A closed, expired or consumed review admits no new application. Release its pins after the last reader. DELETE /reviews/{id} or review close ID closes without changing either branch."
+    ]
+    preserves = [ref.invariant("exact_review"), ref.invariant("reachable_history"), ref.invariant("scope_binding")]
+}
+
+ael.Operation(ref.component("control"), "approve") {
+    title = "Approve and publish a frozen proposal"
+    interface = ref.interface("branch_api")
+    statement = "POST /reviews/{id}/approve or zerolith review approve ID --source-version S --main-version M [--allow-identity-advance] explicitly approves one ready review and publishes it in one transaction."
+    pre = ["Bind approval to the report ID and both reviewed versions. Require the currently authenticated database administrator with full review access and target SQL privileges. Never grant approval by creating, inspecting or validating a proposal. If the report advances any identity, require allow_identity_advance=true via the explicit CLI flag or API field. Absent or false means 409 identity_consent_required with no changes. Consent applies only to the exact listed adjustments."]
+    post = [
+        "Under one serialized commit decision recheck original identities, both heads including intervening edits reverted to identical values, current rights, deadlines, policy and budget. Revalidate all checks and constraints on the exact proposed result. Never auto-rebase, pick a winner, drop a failed check or hold a main lock while awaiting human approval.",
+        "Atomically publish target schema, rows, indexes, sequence adjustments, budget charge, approval identity, source provenance, consumed review and management outcome with one main version. Preserve the source. Concurrent approvals under different request IDs have at most one winner. Authorized identical retries return the recorded result even after consumption or subsequent review expiry. Recheck current result access independently from eligibility to apply the proposal. Response loss is not permission to apply again.",
+        "On failure leave main unchanged and release provisional resources. Report 409 stale_review on either head or policy change, conflict for blocked, empty or consumed reviews, 410 for expired reports, and the existing authorization or availability errors. A stale proposal requires a new review and explicit approval."
+    ]
+    preserves = [ref.invariant("exact_review"), ref.invariant("request_identity"), ref.invariant("durable_before_ack")]
+}
+
+ael.Invariant("bounded_work") {
+    title = "Shared agent budget"
+    statement = "For each configured dimension, charged work plus all outstanding reservations never exceeds the limit across concurrent sessions, branches, rolls of credentials, run labels, retries and recovery."
+    scope = [ref.component("control"), ref.component("transactions"), ref.component("commit")]
+}
+
+ael.Operation(ref.component("control"), "budget") {
+    title = "Assign and account for change limits"
+    interface = ref.interface("branch_api")
+    statement = "PUT /budgets/{principal} or zerolith budget set PRINCIPAL sets optional nonnegative rows, write_bytes and execution_ms limits for an authenticated principal within one database. GET or budget show exposes limits, spent and reserved totals."
+    pre = ["Only the administrator assigns limits. No policy means unrestricted by this facility. Zero means no use of that dimension. Preserve spent counters on edits, reject a reduction below spent plus reserved. Only explicit administrative renewal with no outstanding work starts a fresh budget identity."]
+    post = [
+        "Charge every applied logical row mutation including equal-value updates, repeated changes, COPY, data-changing CTEs, referential actions and affected rows of bulk DDL. Skipped conflicts and unmatched rows cost zero. Do not change PostgreSQL command tags. A key change costs one update with both keys. Reject unmeterable destructive actions before effect.",
+        "Count uncompressed logical write bytes using the versioned canonical record before physical splitting, one operation tag, stable object identity, length-framed key or row identity, changed key if any and complete resulting tuple with type and NULL framing. Deletions omit the new tuple. Include catalog and sequence records. Exclude indexes, replicas, WAL framing and compaction. Freeze byte vectors per encoding revision before enabling budgets.",
+        "Reserve every required row and byte increment together before applying work, including work that streams. On exhaustion raise 53400 and abort the statement with ordinary transaction error semantics. ROLLBACK TO frees just discarded reservations, RELEASE transfers them to the parent. At commit validate scope and atomically convert reservations into spent counters with the changes. Independently durable sequence allocations are charged independently. Charge publication on main to the approving principal for the target work, separately from source edits.",
+        "Meter monotonic elapsed execution per active request in started milliseconds, including waits after dispatch. Exclude idle sessions and queue time before dispatch. Concurrent requests add. Reserve before consuming each slice and stop work on exhaustion. Spent time is never refunded on abort. Fence any unreturned time grant on crash and count outstanding granted milliseconds as spent exactly once. An independent resource stop or cancellation may interrupt a fetch even when mere expiry would allow completion.",
+        "Resolve in-doubt transactions before releasing their reservations. Reconnection, savepoints, lost replies, failover and replay cannot recreate spent capacity. Keep accounting separate from branch TTL, physical disk limits and the main and recovery reserve."
+    ]
+    preserves = [ref.invariant("bounded_work"), ref.invariant("scope_binding")]
+}
+
+ael.Flow("review_cases") {
+    title = "Accept only the reviewed change"
+    statement = "Exercise proposal creation, denial, competing approvals, retry after a lost response, and budget exhaustion through actual SQL, API and CLI."
+    mode = "pipeline"
+    steps = [
+        "Fork two rows. Independently edit distinct rows on main and trial, require both values in the candidate. Reject divergent edits on one row. Add a new referencing child on main after the fork and require its cascade deletion in the reviewed effects and charge. Repeat with a restricted reference and with a duplicate unique key.",
+        "Try false, NULL, empty, two rows, a modifying CTE and a successful check. Race approval with a changed head restored to its old value, name reuse, revocation, expiry, policy changes and duplicate approvals. Require separate consent for an advancing identity, then retry after publication with the review expired and result access intact. Revoke result access and refuse further disclosure. Crash before and after publication. Check main, audit, quota and retry outcomes together.",
+        "Give two sessions one shared remaining row. Permit one reservation, release on abort and retry the other. Repeat at byte limit minus one, equal and plus one. Include COPY, SAVEPOINT, cascade, no-op updates, sequence gaps, execution timeout and restart with outstanding reservations."
+    ]
+    satisfies = [ref.requirement("reviewed_work")]
+    preserves = [ref.invariant("exact_review"), ref.invariant("bounded_work")]
+}
+
+impl.Bind(ref.invariant("exact_review")) {
+    verified_by = [
+        impl.file("formal/Changes.lean", purpose = "Prove the per-key three-way comparison rules for comparable optional values."),
+        impl.file("formal/Review.tla", purpose = "Race two approvals against head changes, invalidation and reply loss for one ready report."),
+        impl.file("formal/Review.cfg", purpose = "Check freshness, at most one effect, replay and enabled approvals."),
+        impl.file("formal/postgres/review.py", purpose = "Observe cascade, restriction, sequence collision and the shapes of SQL check results on PostgreSQL.")
+    ]
+    unverified = [impl.Gap { reason = "Exercise full target staging, SQL check restrictions, locks, actual authority, durable replay and CLI on Blood." }]
+}
+
+impl.Bind(ref.invariant("bounded_work")) {
+    verified_by = [
+        impl.file("formal/Changes.lean", purpose = "Prove conservation of a charged dimension on transfer and release."),
+        impl.file("formal/Budget.tla", purpose = "Interleave two distinct reservations, release, expiry and publication with row limits 0..2 and byte limits 0..3."),
+        impl.file("formal/Budget.cfg", purpose = "Reject overcommit, false refusal, lost charges and post-expiry commit.")
+    ]
+    unverified = [impl.Gap { reason = "Verify real byte vectors, concurrent runtime metering, savepoints, durable reservations, bulk changes and independent sequence work against the product." }]
+}

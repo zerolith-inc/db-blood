@@ -27,7 +27,7 @@
       packages.${system}.ael = ael;
       devShells.${system}.default = pkgs.mkShell {
         packages = with pkgs; [
-          ael rustup lean4 tlaplus postgresql_18 cargo-mutants cargo-fuzz
+          ael rustup lean4 tlaplus alloy6 postgresql_18 cargo-mutants cargo-fuzz
           (python3.withPackages (p: [ p.psycopg p.sqlalchemy p.alembic p.django ]))
           (ruby.withPackages (p: [ p.activerecord p.pg ]))
           nodejs prisma prisma-engines

@@ -20,11 +20,19 @@ diff -u vectors/predicates.tsv "$work/predicates.tsv"
 
 lean -DwarningAsError=true KeyOrder.lean
 lean -DwarningAsError=true HistoryWindow.lean
+lean -DwarningAsError=true Changes.lean
+alloy6 exec -q -t none -o "$work/masking" -c '*' Masked.als
+jq -e '.commands |
+    (.Witness.solution | length) == 1 and
+    (.BrokenRule.solution | length) == 1 and
+    .Isolation.type == "check" and (.Isolation.solution | length) == 0' \
+    "$work/masking/receipt.json" >/dev/null
+echo "Alloy: masked lineage witnesses and bounded isolation check passed."
 python3 -I records.py
 python3 -I branch_oracle.py
 
 # Keep TLC state, crash traces and generated modules out of the checkout.
-for model in Visibility Transaction Retention Extended Portals ForkOrder RecoveryOrder Quorum Admission; do
+for model in Visibility Transaction Retention Extended Portals ForkOrder RecoveryOrder Quorum Admission Review Budget Outcome; do
     cp "$model.tla" "$model.cfg" "$work"
     (
         cd "$work"

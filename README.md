@@ -12,6 +12,9 @@ Rust is used for independent checks. The commands below run those checks.
 | AEL source | Contract | Current evidence |
 | --- | --- | --- |
 | [Phase 1](.ael/phase1.k) | Release scope, library boundaries and end-to-end acceptance scenarios. | Planned product checks. |
+| [Reviewed changes](.ael/agent_work.k) | Explicit approval, validation and shared limits. | [Three-way rules](formal/Changes.lean), [review](formal/Review.tla), [budgets](formal/Budget.tla) and [target SQL](formal/postgres/review.py). |
+| [Workspace protection](.ael/workspaces.k) | Masked copies, attribution, checkpoints and retained bytes. | [Bounded Alloy lineage checks](formal/Masked.als). |
+| [Failure replay](.ael/simulation.k) | Runtime boundaries, outcome lookup, failure schedules and independent checks. | [Tracked transaction model](formal/Outcome.tla). Product replay pending. |
 | [Query semantics](.ael/semantics.k) | Results, types, errors and transaction status per frontend message. | [Simple Query transcripts](formal/postgres/queries.jsonl) from PostgreSQL 18.7. |
 | [Type resolution and predicates](.ael/expressions.k) | Expression contexts, errors and three-valued logic. | [Lean laws](formal/Predicates.lean), [SQL consumers](formal/postgres/predicates.py) and [ordered type pairs](formal/postgres/resolution.py). |
 | [SQL boundaries](.ael/boundaries.k) | Query composition, containers, migrations, privileges, catalog introspection and index visibility. | [Recorded responses](formal/postgres/boundaries.jsonl), [migrations](formal/postgres/migrations.jsonl), [roles and metadata](formal/postgres/catalog.jsonl) and [access path comparisons](formal/postgres/plans.py). |
@@ -43,7 +46,7 @@ need separate integration tests.
 ## Start here
 
 Use an unprivileged account on x86-64 Linux with Git and Nix (flakes and nix-command enabled).
-The first setup needs network access. The flake provides AEL, Lean, TLC, PostgreSQL, Python with Psycopg, Alembic, SQLAlchemy and Django,
+The first setup needs network access. The flake provides AEL, Lean, TLC, Alloy 6, PostgreSQL, Python with Psycopg, Alembic, SQLAlchemy and Django,
 Ruby with Active Record, Node.js with Drizzle and Prisma,
 Rustup, Verus, cargo-fuzz, cargo-mutants and lint tools. Rustup installs the toolchains under your account.
 Kani downloads its own compiler and CBMC bundle on first use.
@@ -60,7 +63,7 @@ The checks can also run independently.
 
 | Command | Evidence |
 | --- | --- |
-| `tools/verify quick` | AEL bindings and pins, shell and workflow lint, Rust formatting and Clippy, Lean proofs and generated cases, TLC, Rust tests, PostgreSQL |
+| `tools/verify quick` | AEL bindings and pins, shell and workflow lint, Rust formatting and Clippy, Lean proofs and generated cases, TLC, Alloy, Rust tests, PostgreSQL |
 | `tools/verify proofs` | Verus proves the postcondition directly on Rust’s `visible` function. Kani checks it for all optional byte values. Miri runs the vector test and its parser. |
 | `tools/verify mutations` | cargo-mutants replaces the return value of `visible` in temporary copies and runs the tests. See `mutants.out/` for results. |
 
