@@ -48,6 +48,8 @@ Capacity == /\ ~(main = "active" /\ agent = "active")
             /\ (recovery = "waiting" => ENABLED Recover)
             /\ (agent = "queued" /\ valid /\ main \in {"idle", "done"}
                 => ENABLED StartFetch)
+\* Denial in this model is solely an authorization outcome, never a queue policy.
+Denial == agent = "denied" => ~valid
 Dispatch == [][(agent # "active" /\ agent' = "active")
                => (valid /\ main \notin {"waiting", "active"})]_vars
 Output == [][(rows' # rows) => (agent = "active" /\ rows' = rows + 1
