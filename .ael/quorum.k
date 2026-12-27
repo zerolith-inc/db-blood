@@ -1,0 +1,36 @@
+import ael
+import ael.ref
+import ael.impl
+
+ael.Invariant("replicated_prefix") {
+    title = "Recover the agreed database prefix before serving"
+    statement = "A change agreed durably by a majority of distinct WAL replicas survives leadership change even before publication or reply. An isolated or superseded leader cannot authorize new success or fresh reads."
+    description = "Recover ordered transaction and branch identities, not just a matching version number. Reconciliation may replace a divergent tentative tail. Previously authorized replies can still arrive."
+    scope = [ref.component("commit")]
+}
+
+ael.Flow("replicated_quorum_cases") {
+    title = "Fence the old leader and recover on a majority"
+    statement = "Exercise ha_s3 with three independently persisted voting members, one database and one leadership change. Measure authority at the decision to serve, separately from later packet delivery."
+    mode = "pipeline"
+    steps = [
+        "Start empty on main. Submit A and B in order on leader 1, then C on replacement 2. Use separate append-only effects so the ordered identities remain visible. Repeat with a fork, its retention pin and a child commit. Pause object uploads.",
+        "Stop at each replica synchronization, at majority agreement, after atomic publication and after sending success. Delay or drop replies. A single durable copy cannot justify success. Two distinct durable votes for the same ordered batch under current authority suffice for durability. Require publication before success.",
+        "Isolate 1. Delay old requests and duplicate votes across the election, including after process restart. A replica that persisted a higher epoch must reject older writes. A single reachable member must never authorize success or a fresh read. Do not count S3, cached votes or retransmissions as extra replicas.",
+        "Have 2 recover with 3. Preserve every agreed batch in order, including a majority entry never published or acknowledged. An unresolved minority entry may be adopted by agreement or discarded. Withhold service until the new authority is established and replay reaches the recovered boundary. Compare fresh reads with published history.",
+        "Commit C with one member down. Rejoin the old leader with a conflicting tentative suffix and reconcile it before using its log. Remove quorum again, then restore a stable pair. Require each stable pair containing the replacement leader to converge on the published log and regain authority, including after a different pair published the last batch. Require progress on the stable majority and no rollback of published history. Check delayed replies separately from newly issued ones."
+    ]
+    satisfies = [ref.requirement("recover_committed_prefix"), ref.requirement("self_host")]
+    preserves = [ref.invariant("quorum_authority"), ref.invariant("replicated_prefix"), ref.invariant("durable_before_ack"), ref.invariant("register_order")]
+}
+
+impl.Bind(ref.flow("replicated_quorum_cases")) {
+    verified_by = [
+        impl.file("formal/Quorum.tla", purpose = "Interleave two old batches, durable promises, one election, prefix adoption, a new batch, rejoin, partitions, publication, success and live reads."),
+        impl.file("formal/Quorum.cfg", purpose = "Check durable prefix preservation, fencing, publication and client observations, plus progress after a stable majority can communicate.")
+    ]
+}
+
+impl.Bind(ref.invariant("replicated_prefix")) {
+    unverified = [impl.Gap { reason = "Run the three Blood processes with independent WAL directories. Check persistent terms and votes across restart, real transport and sync failures, repeated elections, branch effects and externally recorded client histories." }]
+}

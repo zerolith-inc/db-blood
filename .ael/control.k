@@ -196,3 +196,20 @@ ael.Operation(ref.component("control"), "audit") {
     ]
     preserves = [ref.invariant("scope_binding"), ref.invariant("request_identity")]
 }
+
+ael.Flow("agent_pressure_cases") {
+    title = "Resource pressure and expiry across parallel agents"
+    description = "Open product choices: default workload priority under contention, continuation of a suspended portal after access expires and the default duration of ordinary history. Do not infer defaults or report those cases passed until resolved."
+    statement = "Keep resource accounting consistent under tenant, branch, session and request churn. Apply configured priorities and budgets without compromising isolation, progress of recovery or retention."
+    mode = "pipeline"
+    steps = [
+        "Track simultaneous sessions and runnable queries, memory grants, spill and private run bytes, pinned obsolete bytes, outstanding object requests and unsynced WAL separately. Attribute work to immutable tenant, database and branch IDs. Avoid counting the same shared run repeatedly as physical allocation.",
+        "Fill available execution slots with scans on independent child branches. Submit another branch request, a main write, a cancellation and a recovery action. Observe queue time and admission separately for each. Run again with one run distributed across many child branches and with the same name in another tenant.",
+        "Bound waiting and in-flight reservations. At admission and dispatch recheck validity and deadline against the original identity. A cancelled or expired queued operation has no effects. On error or disconnect release its reservations exactly once. Never release a pin still owned by a reader or a descendant.",
+        "Interrupt an admitted write before commit and revoke its grant. Deny commit if authority has been lost at the commit decision. If already committed, preserve it across response loss. No automatic SQL retry. Recheck each management page independently even when the original endpoint versions remain pinned.",
+        "Run a read across expiry, resume a suspended result, request a new statement and reconnect using the retired identity after creating a branch of the same name. Keep an executing read's snapshot stable and refuse new statements. Exercise the selected continuation policy separately.",
+        "Set the history window to zero, a positive value and a shorter value while snapshots, children and active readers exist. Check the predecessor at the lower bound, exact-boundary ties and explicit pins. An expired ordinary selector must not silently resolve to a newer version."
+    ]
+    satisfies = [ref.requirement("agent_branches"), ref.requirement("branch_history")]
+    preserves = [ref.invariant("scope_binding"), ref.invariant("reachable_history"), ref.invariant("safe_wake")]
+}

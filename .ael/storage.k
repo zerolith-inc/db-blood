@@ -12,8 +12,8 @@ ael.Component("storage") {
     title = "Versioned physical storage"
     statement = "Encode committed batches, merge sorted runs with memory deltas and publish immutable replacement files for branch-local changes."
     implements = [ref.interface("store_format")]
-    satisfies = [ref.requirement("shared_storage")]
-    preserves = [ref.invariant("layout_independence")]
+    satisfies = [ref.requirement("shared_storage"), ref.requirement("ordered_storage_keys")]
+    preserves = [ref.invariant("layout_independence"), ref.invariant("key_boundaries")]
 }
 
 ael.Interface("store_format") {

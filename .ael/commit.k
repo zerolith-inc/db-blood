@@ -26,7 +26,7 @@ ael.Component("commit") {
     statement = "One database orders commits and branch operations through a single leader across all its branches."
     uses = [ref.component("storage")]
     satisfies = [ref.requirement("recover_committed_prefix")]
-    preserves = [ref.invariant("durable_before_ack"), ref.invariant("register_order"), ref.invariant("quorum_authority"), ref.invariant("local_replay_prefix")]
+    preserves = [ref.invariant("durable_before_ack"), ref.invariant("register_order"), ref.invariant("quorum_authority"), ref.invariant("local_replay_prefix"), ref.invariant("replicated_prefix")]
 }
 
 ael.Invariant("quorum_authority") {

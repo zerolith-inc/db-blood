@@ -1,0 +1,98 @@
+import ael
+import ael.ref
+import ael.impl
+
+ael.Operation(ref.component("storage"), "read_record") {
+    title = "Validate a range before interpreting its payload"
+    statement = "Use bounded records with explicit identity, lengths and integrity checks. Validate a replacement completely before any reader or restore operation selects it."
+    post = [
+        "Require the expected tenant, database, immutable file, record kind and version. A checksum-valid block from a different object, offset or generation does not satisfy this request.",
+        "Check offsets and encoded and decoded lengths against configured bounds, the parent index and the actual bytes returned before allocating a decoded buffer. Reject unknown mandatory flags and codecs. Consume exactly the advertised range.",
+        "Validate the integrity of both routing metadata and payload. A checksum is for accidental corruption. Keep confidential access and authorization independent of it.",
+        "On a corrupt cache hit evict and retry against the expected immutable object. Never fall through to an older visible value, an empty range or a different generation on a required read failure."
+    ]
+    preserves = [ref.invariant("layout_independence")]
+}
+
+ael.Operation(ref.component("storage"), "seal_run") {
+    title = "Seal one branch-private run"
+    statement = "Freeze one contiguous input set against an expected generation. Publish an immutable run with a range directory and an independently readable trailing locator."
+    post = [
+        "Track branch, relation or index, key encoding, schema encoding, collation version, row count, logical key bounds and minimum and maximum commit positions. Never compare incompatible encodings as if their bytes had the same order.",
+        "Order keys ascending in the encoded comparison space. Within a logical key store versions newest first. Include all versions of a key needed at a range boundary even if split across adjacent blocks. Disallow duplicate logical key and version pairs in the resulting run.",
+        "Use inclusive block extrema and half-open caller ranges. Preserve explicit distinction between deletion, SQL NULL, empty bytes and absence. Do not use a partial filter to suppress an inherited value without proof.",
+        "A directory maps each block to its object-relative offset, encoded and decoded lengths, record count and key bounds. The footer locates the directory and the expected file extent. Validate coverage, order and counts at sealing and restore. Check a fetched block against its directory entry.",
+        "Publish with a generation precondition after verifying the replacement and its dependencies. An obsolete writer cannot overwrite a newer manifest. Keep the previous input generation reachable until no retained root, active lease or in-flight rewrite needs it."
+    ]
+    preserves = [ref.invariant("layout_independence")]
+}
+
+ael.Operation(ref.component("storage"), "compact_versions") {
+    title = "Retain the necessary versions for every protected cut"
+    statement = "Choose private inputs using byte and read costs. A compaction is admissible only when every protected cut keeps its point, range and index results."
+    post = [
+        "Freeze the input set and lineage cuts. Keep versions inside the history window plus its visible predecessor and each older version selected by a root. Treat private transaction state separately from committed inputs.",
+        "An older value might live in an unselected run or a shared ancestor. Keep the visible tombstone unless no such value could resurface in any protected view. Revalidate newly admitted pins and the surviving dependencies before retiring inputs.",
+        "Do not reclaim from reference counts on branch names. Mark immutable dependencies through descendants, active statements, live cursors, snapshots, common diff bases, restore points and replay suffixes. Abort deletion on incomplete reachability information.",
+        "Measure input and output bytes, temporary space, obsolete but pinned bytes, remote ranges fetched, generation retries and read amplification. Never start a replacement that consumes reserved recovery capacity. Recheck after interruption without publishing partial work."
+    ]
+    preserves = [ref.invariant("layout_independence"), ref.invariant("reachable_history")]
+}
+
+ael.Flow("record_cases") {
+    title = "Reference bytes and retained-version scans"
+    statement = "Check a bounded binary reference profile with verified directory offsets, split keys, exact ranges and tombstones. Keep the example independent of the eventual product codec."
+    mode = "pipeline"
+    steps = [
+        "Freeze a small run as bytes. Reconstruct all visible keys at each retained cut using independent snapshots and compare every interval, including empty ranges, across legal block splits and after pruning.",
+        "In the finite fixture allow up to 4096 decoded bytes per frame, check both adjacent seven-byte entry counts, and reject 4097 raw bytes. Reject every truncated prefix and single-bit corruption of the required run. Recompute integrity fields for malformed lengths, directory offsets, unsupported versions, wrong identities, unknown kinds and invalid ordering to exercise structural validation independently.",
+        "Require product codecs and recovery to preserve these observations on real immutable objects and local files. Include short reads, unavailable objects and cache races independently of this finite example."
+    ]
+    satisfies = [ref.requirement("shared_storage")]
+    preserves = [ref.invariant("layout_independence")]
+}
+
+impl.Bind(ref.flow("record_cases")) {
+    verified_by = [
+        impl.file("formal/records.py", purpose = "Check the reference record decoder, pruned and unpruned range scans, split keys, structural faults and integrity failures."),
+        impl.file("formal/vectors/run.hex", purpose = "Freeze the reference byte representation of the three-block example.")
+    ]
+}
+
+ael.Component("storage_reference") {
+    title = "Independent storage examples"
+    statement = "Exercise finite run bytes and full-copy branch histories outside the product process."
+    runtime = "python"
+}
+
+impl.Bind(ref.component("storage_reference")) {
+    owns = [impl.glob("formal/records.py"), impl.glob("formal/branch_oracle.py")]
+}
+
+ael.Operation(ref.component("storage"), "journal_replay") {
+    title = "Distinguish a tentative tail from missing durable history"
+    statement = "Validate segment identity, ordering and complete transaction framing against independently established durable obligations before replay."
+    post = [
+        "Bind a segment to its store, database, authority epoch, start position and previous segment boundary. Include record kind, format, byte length, position, transaction identity, branch and integrity metadata. Check length arithmetic without wraparound before reading a frame.",
+        "An ordered commit record identifies its complete effect set and predecessor. Account for every effect exactly once and reject missing, repeated or conflicting parts. No partial transaction or orphaned fragment may become visible. Replay catalog and index dependencies at the same version as their rows.",
+        "A checkpoint covers complete transactions through its published position. Skip already covered effects by stable identity and position. Refuse incompatible history, conflicting contents at an occupied position or gaps. Reprocessing an identical operation during retry cannot duplicate it.",
+        "A valid local commit record surviving beyond the last confirmed sync is eligible for validation and resynchronization. In replicated mode apply the agreed prefix established by current authority. Bytes present on a single replica cannot decide commitment.",
+        "Stop on damage inside required history or when the required boundary cannot be established. Preserve evidence. Truncate a damaged suffix only with proof that every removed effect is outside the required history. Do not scan ahead for another apparent frame header."
+    ]
+    preserves = [ref.invariant("layout_independence")]
+}
+
+ael.Flow("archive_interruption_cases") {
+    title = "Interrupt durable replacement, upload and collection"
+    statement = "Inspect the selected restore position and every retained dependency while publishing a second generation over an existing complete generation."
+    mode = "pipeline"
+    steps = [
+        "Create a published generation G with a retained reader and child. Change one key and delete another. Stage G+1 with a new directory, run, catalog and WAL suffix. Delay a required block, repeat a successful upload after response loss and inject a stale completion from G.",
+        "Before each upload, after each upload, during manifest write and on both sides of publication, restart without cache. The old generation remains usable while its roots exist. A complete but unselected upload does not advance the advertised restore point.",
+        "Race two compactions from the same G. Only a publication based on the actual input generation may advance it. Never delete the winner's shared dependencies when cleaning up a losing rewrite. Admit a pin between marking and deletion and revalidate that pin.",
+        "Restore the selected version to a fresh isolated directory. Compare rows, scans, index entries, catalog, retention roots and management outcomes. With a required range missing or corrupt, refuse restoration without substituting an older generation. A corrupt cache alone permits a verified refetch.",
+        "Track external coverage and WAL bytes independently. On archive unavailability or capacity exhaustion protect recovery and active views, stop unsafe new work and expose the limiting resource. Releasing the last root permits removal only after dependency revalidation."
+    ]
+    satisfies = [ref.requirement("recover_committed_prefix"), ref.requirement("shared_storage")]
+    preserves = [ref.invariant("restorable_root"), ref.invariant("reachable_history"), ref.invariant("layout_independence")]
+}

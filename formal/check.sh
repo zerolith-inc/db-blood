@@ -18,8 +18,12 @@ lean -DwarningAsError=true --run Predicates.lean > "$work/predicates.tsv" || {
 }
 diff -u vectors/predicates.tsv "$work/predicates.tsv"
 
+lean -DwarningAsError=true KeyOrder.lean
+python3 -I records.py
+python3 -I branch_oracle.py
+
 # Keep TLC state, crash traces and generated modules out of the checkout.
-for model in Visibility Transaction Retention Extended Portals ForkOrder RecoveryOrder; do
+for model in Visibility Transaction Retention Extended Portals ForkOrder RecoveryOrder Quorum; do
     cp "$model.tla" "$model.cfg" "$work"
     (
         cd "$work"

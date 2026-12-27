@@ -24,6 +24,11 @@ Rust is used for independent checks. The commands below run those checks.
 | [Local replay](.ael/recovery_order.k) | Distinguish surviving log records, sync, publication and acknowledgement. | [Two local batches and repeated restart](formal/RecoveryOrder.tla). |
 | [PostgreSQL](.ael/postgres.k) | Wire sessions, SQL, catalogs, privileges and nine client workflows. | Reference server only. |
 | [Agent workspaces](.ael/control.k) | Tenant isolation, CLI, API, branch grants, TTL, request replay and activity. | Pending integration checks. |
+| [Key order](.ael/key_order.k) | Ordered composite keys and null placement. | [Lean framing laws](formal/KeyOrder.lean) and [PostgreSQL ordering and COPY checks](formal/postgres/transfer.py). |
+| [Record validation](.ael/records.k) | Block boundaries, compaction and retention. | [Finite binary example](formal/records.py) with corrupted and truncated records. |
+| [Branch oracle](.ael/branch_oracle.k) | Forks, pins, collection and two-sided diffs. | [Independent full-copy and delta models](formal/branch_oracle.py). |
+| [Quorum](.ael/quorum.k) | Majority durability, promotion and rejoining. | [Three members, one leadership change](formal/Quorum.tla). |
+| [Query oracles](.ael/query_oracles.k) | Relational rewrites and serial witnesses. | [Bag comparisons and observed histories](formal/postgres/query_oracles.py). |
 | [Storage](.ael/storage.k) | Versioned WAL, immutable sorted runs, range reads and cache eviction. | Pending physical storage tests. |
 | [Self-hosting](.ael/host.k) | Blood implementation, deployment profiles, archive restore and compute lifecycle. | Pending real process and storage tests. |
 | [Transactions](.ael/transactions.k) | READ COMMITTED captures a view for each ordinary SELECT. Private writes override the view. Commit publishes the whole batch. | [Transaction.tla](formal/Transaction.tla) interleaves a two-row writer with a reader, commit, abort and a fresh statement. |
