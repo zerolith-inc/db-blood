@@ -1,6 +1,6 @@
 # Zerolith DB
 
-[Phase 1 確認用仕様（日本語）](docs/phase-1.md) · [PostgreSQL互換性の詳細と実測例](docs/postgres-compatibility.md) · [実装前の検証範囲と境界例](docs/verification-map.md)
+[実装マイルストーン](docs/milestones.md) · [Phase 1 確認用仕様（日本語）](docs/phase-1.md) · [PostgreSQL互換性の詳細と実測例](docs/postgres-compatibility.md) · [実装前の検証範囲と境界例](docs/verification-map.md)
 
 Zerolith DB is a self-hosted, branchable PostgreSQL-compatible database project in **Blood**.
 The executable currently checks single-key visibility after a fork. The SQL server, storage engine
