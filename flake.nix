@@ -1,0 +1,34 @@
+{
+  description = "Zerolith DB verification environment";
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+
+  outputs = { nixpkgs, ... }:
+    let
+      system = "x86_64-linux";
+      pkgs = import nixpkgs { inherit system; };
+      ael = pkgs.stdenv.mkDerivation rec {
+        pname = "ael";
+        version = "0.3.0";
+        src = pkgs.fetchurl {
+          url = "https://github.com/0xff-ai/ael/releases/download/v${version}/ael-x86_64-unknown-linux-gnu.tar.gz";
+          hash = "sha256-d/tQN5+JHzrjkjzRbb2dZLXajfy8Oxn8WFg6ySQMS0w=";
+        };
+        sourceRoot = ".";
+        nativeBuildInputs = [ pkgs.autoPatchelfHook ];
+        buildInputs = [ pkgs.stdenv.cc.cc.lib ];
+        installPhase = "install -Dm755 ael $out/bin/ael";
+      };
+    in {
+      packages.${system}.ael = ael;
+      devShells.${system}.default = pkgs.mkShell {
+        packages = with pkgs; [
+          ael rustup lean4 tlaplus postgresql_18 cargo-mutants
+          git curl cacert patchelf shellcheck actionlint
+        ];
+        AEL_NO_DAEMON = "1";
+        shellHook = ''
+          export PATH="$PATH:''${CARGO_HOME:-$HOME/.cargo}/bin"
+        '';
+      };
+    };
+}
