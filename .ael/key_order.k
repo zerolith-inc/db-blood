@@ -33,13 +33,14 @@ ael.Flow("key_order_cases") {
     description = "The reference codec in formal/KeyOrder.lean covers int2 and bytea. Other types and production encodings need independent conformance evidence."
     mode = "pipeline"
     steps = [
+        ael.Step(ref.component("storage").operation("order_key")) { action = "Encode a compound key with NULLs and descending fields. Compare byte sorting with the specified tuple order. Compare an ordered index interval and a heap scan at both endpoints, including duplicates and NULLs." },
         "First reproduce collisions between (empty,00) and (00,empty) under concatenation, raw signed inversion at -1 and 0, and failed DESC on empty and 00 without a terminator.",
         "For int2 add 32768 and emit two big-endian bytes. For bytea emit 01 before each byte and terminate with 00. For DESC complement the entire payload including its terminator. Prefix non-null payloads with 01. Encode NULL alone as 00 for FIRST or 02 for LAST.",
         "Check round trips and comparison with arbitrary tails. Include both integer limits, -1, 0, empty, embedded 00 and FF. Reject truncated or invalid encodings. Vary direction and NULL placement separately for adjacent fields.",
         "Replay the SQL in docs/key-order.md. Check both scan directions, complete leading groups, duplicate keys with different locators and both NULL uniqueness modes. Repeat against Blood across flush, replay and compaction."
     ]
     satisfies = [ref.requirement("ordered_storage_keys")]
-    preserves = [ref.invariant("key_boundaries")]
+    preserves = [ref.invariant("key_boundaries"), ref.invariant("index_equivalence")]
 }
 
 impl.Bind(ref.invariant("key_boundaries")) {

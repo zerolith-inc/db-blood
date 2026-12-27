@@ -59,6 +59,17 @@ ael.Flow("isolation_cases") {
     statement = "Compare supported SQL with independent PostgreSQL sessions using synchronization barriers and fixed inputs."
     mode = "pipeline"
     steps = [
+        ael.Step(ref.component("transactions").operation("allocate")) { action = "Allocate from an existing sequence then roll back. Require the next allocation to advance. On the candidate fork before the next allocation. Check that advancing the parent leaves the child's captured sequence state unchanged." },
+        ael.Step(ref.component("transactions").operation("begin")) { action = "Start repeatable read before another connection commits. Take the first snapshot afterwards and require the committed change." },
+        ael.Step(ref.component("transactions").operation("commit")) { action = "Commit two row changes and read from another session. Never expose only one change from the batch." },
+        ael.Step(ref.component("transactions").operation("ddl_visibility")) { action = "Fix a repeatable read snapshot then rewrite an unread table. Compare catalog, relation descriptor and row visibility separately. On the candidate pin the pre-rewrite cut. Require its original rows and types even when the live repeatable read sees an empty table." },
+        ael.Step(ref.component("transactions").operation("isolation")) { action = "Update between two reads. Require a new statement snapshot at read committed and the original snapshot at repeatable read." },
+        ael.Step(ref.component("transactions").operation("modify")) { action = "Change a waiting update target so its predicate no longer matches. Require zero affected rows at read committed." },
+        ael.Step(ref.component("transactions").operation("predicate_conflicts")) { action = "Let two serializable writers observe an empty predicate then insert distinct keys into it. Require a serialization failure." },
+        ael.Step(ref.component("transactions").operation("recheck")) { action = "Commit a conflicting row change while a writer waits. Re-evaluate the candidate under the selected isolation level." },
+        ael.Step(ref.component("transactions").operation("rollback")) { action = "Write a row and take a lock, then roll back. Require no visible row and release of the lock." },
+        ael.Step(ref.component("transactions").operation("savepoint")) { action = "Fail a statement after a savepoint, roll back to it twice and require the earlier changes to survive." },
+        ael.Step(ref.component("transactions").operation("select")) { action = "Read after an uncommitted private write. Return the private row only to the writer." },
         "Hold a reader mid-scan across a two-row commit. Require a consistent original view, then the new pair in the next READ COMMITTED statement. Repeat with abort.",
         "Read 10 in a SERIALIZABLE transaction. Commit a concurrent change to 20. Require 10 on a repeated ordinary read and 40001 on SELECT FOR UPDATE of that changed row. A new live transaction reads 20.",
         "Compare a scan of keys 1 and 2 with a descending index. Either key is legal for LIMIT 1 alone. ORDER BY key ASC LIMIT 1 must select 1 on both plans.",
@@ -69,7 +80,7 @@ ael.Flow("isolation_cases") {
         "Compare RLS visibility and rejected writes for distinct roles before and after privilege changes and pooled connection reuse."
     ]
     satisfies = [ref.requirement("read_committed"), ref.requirement("serializable"), ref.requirement("sql_surface")]
-    preserves = [ref.invariant("statement_view"), ref.invariant("atomic_batch"), ref.invariant("serial_execution"), ref.invariant("lock_compatibility")]
+    preserves = [ref.invariant("statement_view"), ref.invariant("atomic_batch"), ref.invariant("serial_execution"), ref.invariant("lock_compatibility"), ref.invariant("branch_cut"), ref.invariant("historical_views")]
 }
 
 ael.Flow("workspace_cases") {
@@ -77,6 +88,15 @@ ael.Flow("workspace_cases") {
     statement = "Exercise authorization, idempotency, time travel and wake-up against actual API, CLI and SQL entry points."
     mode = "pipeline"
     steps = [
+        ael.Step(ref.component("postgres").operation("session")) { action = "Retire a bound branch and reuse its name. Refuse to redirect existing prepared statements to the replacement." },
+        ael.Step(ref.component("control").operation("access")) { action = "Grant trial only. Check trial admission, refuse main and revoke the grant before another request." },
+        ael.Step(ref.component("control").operation("audit")) { action = "Commit one edit and roll another back. Require the committed record to identify the immutable target, principal and version without a committed edit for the rollback." },
+        ael.Step(ref.component("control").operation("command")) { action = "Lose the CLI drop response and reuse the branch name. Require retry to address the original immutable target." },
+        ael.Step(ref.component("control").operation("credential")) { action = "Issue a trial credential and let it expire. Reject a new statement and refuse using it for another branch." },
+        ael.Step(ref.component("control").operation("inspect")) { action = "List branches as a restricted principal. Omit unauthorized branches and refuse their history and diffs." },
+        ael.Step(ref.component("control").operation("manage")) { action = "Expire trial while a reader is pinned. Finish that read, refuse new work on the retired ID and permit fresh name reuse." },
+        ael.Step(ref.component("control").operation("provision")) { action = "Bootstrap one empty directory and reopen it. Preserve the initial tenant, database and main IDs. Reject duplicate names, branch-only provisioning, loopback without operator authorization, main expiry and main deletion." },
+        ael.Step(ref.component("control").operation("request")) { action = "Replay the same ID after a recorded name conflict and name release. Return the conflict again without creating a branch." },
         "As the administrator grant an agent connect, read and write on trial with a matching SQL role. Issue a short-lived credential, update trial and deny the same credential on main. Revoke the grant and reject further writes on the existing session.",
         "Use two tenants with the same database and branch names. Lose a committed fork response, restart or change leader, then retry twice. Require one identity and one history entry. Change the payload and require conflict.",
         "Reject a duplicate branch name, free the name and replay the same request. Require the recorded conflict. Lose a CLI drop before delivery and recreate that name. Retrying the drop must not touch the new ID.",
@@ -94,13 +114,15 @@ ael.Flow("durability_cases") {
     statement = "Exercise real processes and independent storage directories in all three profiles, retaining client histories and durable positions."
     mode = "pipeline"
     steps = [
+        ael.Step(ref.component("host").operation("start")) { action = "Start a second writer on the same directory with a distinct port. Reject it and keep the first ready. Reopen a stopped HA member as local or with conflicting membership and reject without rewriting metadata. Reject a fresh HA configuration with duplicate member IDs before writing any files. Never initialize a damaged existing store, even when the identity parses but has the wrong shape." },
+        ael.Step(ref.component("control").operation("provision")) { action = "Bootstrap only an empty store. Restore an existing store with a missing or unreadable identity and require refusal without creating default IDs or replacing any files." },
         "Interrupt writes before sync, after sync, after publication and after success. Resolve unknown responses against the committed prefix. Check acknowledged history, torn tails, failed sync, repeated replay and corrupt committed records.",
         "In S3 profiles interrupt individual uploads and publication. Remove a required archived block and require explicit restore failure. Recover from the last complete reported point after loss of local media. Do not assume unarchived commits survive that loss.",
         "In HA partition the leader away from two replicas. Check that only the majority can progress, including fresh reads. Replace the leader, rejoin the old node, then remove quorum and verify no success until recovery.",
         "Compare single-key histories with a real-time register oracle. Verify multi-row batches, branch catalog, grants, deduplication and index state separately against the committed trace."
     ]
     satisfies = [ref.requirement("recover_committed_prefix"), ref.requirement("self_host")]
-    preserves = [ref.invariant("durable_before_ack"), ref.invariant("register_order"), ref.invariant("replicated_prefix"), ref.invariant("restorable_root"), ref.invariant("safe_wake"), ref.invariant("local_replay_prefix")]
+    preserves = [ref.invariant("durable_before_ack"), ref.invariant("register_order"), ref.invariant("replicated_prefix"), ref.invariant("restorable_root"), ref.invariant("safe_wake"), ref.invariant("local_replay_prefix"), ref.invariant("scope_binding"), ref.invariant("request_identity")]
 }
 
 ael.Flow("phase_one_acceptance") {
@@ -113,7 +135,7 @@ ael.Flow("phase_one_acceptance") {
         ref.flow("archive_gc_cases"), ref.flow("logical_meter_cases"), ref.flow("fork_recovery_cases"), ref.flow("authority_retry_cases"),
         ref.flow("blood_reference"),
         "Build the Blood product from a pinned toolchain on clean Linux. Start a local store without a managed service. Check local psql, branch creation, isolated writes and restart.",
-        ref.flow("pg_reference"), ref.flow("orm_reference"), ref.flow("expression_cases"), ref.flow("contention_cases"), ref.flow("portal_cases"),
+        ref.flow("pg_reference"), ref.flow("startup_cases"), ref.flow("orm_reference"), ref.flow("expression_cases"), ref.flow("contention_cases"), ref.flow("portal_cases"),
         ref.flow("ddl_cut_acceptance"), ref.flow("client_matrix"), ref.flow("isolation_cases"), ref.flow("retained_fork_recovery"),
         ref.flow("record_cases"), ref.flow("archive_interruption_cases"), ref.flow("key_order_cases"), ref.flow("branch_oracle_cases"),
         ref.flow("replicated_quorum_cases"), ref.flow("query_oracles"), ref.flow("transfer_cases"),

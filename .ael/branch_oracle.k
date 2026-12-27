@@ -5,10 +5,21 @@ import ael.impl
 ael.Flow("branch_oracle_cases") {
     title = "Compare committed branch histories with complete copies"
     statement = "After each operation compare a parent-linked delta history with independent full copies at every accessible cut, named pin and open reader. Compare live endpoints and their latest shared cut by identity, even when the values agree."
-    description = "Use a single database, committed row and schema edits, exact branch versions and explicit expiry. This checks logical models before Blood integration. Physical indexes, wall-clock selectors, concurrency and recovery need separate checks."
+    description = "Use a single database, committed row and schema edits, database-wide version selectors and explicit expiry. This checks logical models before Blood integration. Physical indexes, wall-clock selectors, concurrency and recovery need separate checks."
     mode = "pipeline"
     steps = [
+        ael.Step(ref.component("branches").operation("changes")) { action = "Replace a column under its old name and edit a keyed row. Require distinct column identities and exact before and after row images." },
+        ael.Step(ref.component("branches").operation("diff")) { action = "Edit both descendants, then revert one edit. Require the latest common cut by identity and omit the reverted difference." },
+        ael.Step(ref.component("branches").operation("drop")) { action = "Drop trial, recreate its name and retry a write to the old ID. Reject it without touching the replacement. Refuse to drop main." },
+        ael.Step(ref.component("branches").operation("fork")) { action = "Create a child before the parent update uploads. Require the captured parent rows and no later parent changes." },
+        ael.Step(ref.component("branches").operation("pin")) { action = "Acquire a reader, release its named pin and retry opening it. Keep the reader and reject the new open." },
+        ael.Step(ref.component("branches").operation("reclaim")) { action = "Expire an old cut with a live descendant. Reclaim and read the descendant using its original parent state." },
+        ael.Step(ref.component("branches").operation("resolve")) { action = "Advance only main after creating trial. Resolve trial at that database position to its own last state, excluding the main update." },
+        ael.Step(ref.component("branches").operation("restore")) { action = "Restore the retained pin after source deletion. Require a fresh writable ID and unchanged existing heads." },
+        ael.Step(ref.component("branches").operation("snapshot")) { action = "Pin the first version, update its source and check the original schema and rows across reads. Reject a pre-creation cut." },
         "Fork trial from main with items (1,base) and (2,keep). Update row 1 and add parent_only on main. Delete row 1, change row 2 and add child_only on trial. Pin trial, fork leaf and advance trial. Also fork its retained earlier version.",
+        "Create trial at position 1 and change only main at 2. Fork trial through 2 before and after a later trial edit. Both forks and a named pin through 2 must select trial at 1, with the original rows and schema. Reject pre-creation, uncommitted, future and expired positions. Reject explicit fork and pin at an expired position even when that position still supplies the current head. Permit implicit head access. Expiry must not revoke a named pin or prevent resolving a later retained position on an unchanged branch.",
+        "Reject dropping the reserved main identity both alone and with descendants. Preserve every name, head, pin and reader on rejection.",
         "Drop trial, reuse its name with a fresh identity and reject commits to the retired identity. Restore the pin to a new writable branch, release it during a read, reject new uses and preserve the reader. Reject occupied names and unavailable cuts without changing any view.",
         "For each ordered pair of live heads, compare the latest common cut and both sets of net changes by stable schema identity and primary key. Match old and new values, omit reversions and replay each side from the base. Exercise divergent edits and replacement of a schema object under the same name.",
         "Enumerate the 27 combinations in which parent, child and grandchild independently keep, update or delete the same inherited row. Drop the child and check the remaining comparison after collection.",

@@ -77,7 +77,8 @@ need separate integration tests.
 ## PostgreSQL reference
 
 Run `nix develop -c tools/postgres` to check the oracle alone. This also runs
-in `quick`. The disposable cluster listens on a private Unix socket. The
+in `quick`. The main disposable cluster listens on a private Unix socket. A separate
+loopback-only cluster verifies libpq startup over TLS with SCRAM-SHA-256. The
 reference uses UTF-8, C locale and UTC. Each Simple Query transcript starts a new session. Each line contains
 one simple Query message, its ordered responses and the resulting connection
 state. Fields record name, built-in type OID and type modifier. A JSON null

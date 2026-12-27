@@ -33,7 +33,11 @@ def generated(events):
         elif op == "drop" and len(model.names) > 1:
             step(op, choose(set(model.names) - {MAIN}, i))
         elif op == "pin":
-            step(op, branch, choose(model.timeline[branch], j)[1])
+            version = choose(model.timeline[branch], j)[1]
+            if version not in model.positions:
+                step(op, branch, version, error="unavailable")
+                version = None  # The live head remains independently usable.
+            step(op, branch, version)
         elif op == "restore" and model.pins:
             step(op, name, choose(model.pins, i), error=collision)
         elif op in ("read", "release") and model.pins:

@@ -22,6 +22,7 @@ ael.Flow("orm_reference") {
     statement = "Keep executable inputs and actual statements from reference clients independent of the product under test."
     mode = "pipeline"
     steps = [
+        ael.Step(ref.component("postgres").operation("orm_roundtrip")) { action = "Execute each pinned client workflow and compare emitted statements, errors and rollback observations with PostgreSQL." },
         "Use separate databases for SQLAlchemy with Alembic, Django ORM, Active Record, Drizzle and Prisma. Require the same logical rows, unique name and referenced columns. Preserve each migration's actions and deferral settings.",
         "Check the real PostgreSQL server log for each client's SQL, transaction rollback, failure code and reconnection. Do not replace ORM emissions with hand-written equivalent SQL.",
         "Normalize only incidental values such as backend IDs and temporary paths. Review changes to observed SQL before accepting an updated version. Do not use query count as an application compatibility metric.",

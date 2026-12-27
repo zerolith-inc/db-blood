@@ -87,7 +87,7 @@ impl.Bind(ref.invariant("safe_wake")) {
     verified_by = [
         impl.file("formal/wake.py", purpose = "現行の権限と復元済みの版で一度だけ再開する。")
     ]
-    unverified = [impl.Gap { reason = "Race suspension and recovery with active transactions, simultaneous connects, TTL expiry and leadership changes on the server." }]
+    unverified = [impl.Gap { reason = "Check concurrent process exclusion, empty bootstrap, stable IDs, invalid memberships and damaged stores on the Blood server. Race suspension and recovery with active transactions, simultaneous connects, TTL expiry and leadership changes on the server." }]
 }
 
 ael.Config(ref.component("host"), "deployment") {

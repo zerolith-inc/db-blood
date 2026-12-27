@@ -93,6 +93,18 @@ PrefixSafety ==
 \* At election, even a never-published agreement must be inherited.
 \* Every disk majority prefix must remain represented on a majority.
 Histories == {<<"A">>, Old, <<"C">>, <<"A", "C">>, Append(Old, "C")}
+\* With one prior proposer, the two voters' pre-election logs are
+\* comparable. A duplicate from merging them can still preserve every
+\* agreed prefix. Check provenance separately from that lower bound.
+ElectionSource == [][
+    IF adopted = None
+    THEN adopted' # None =>
+         /\ promised' \in Pairs /\ 2 \in promised'
+         /\ \E i \in promised' : adopted' = wal[i]
+    ELSE adopted' = adopted
+]_vars
+LegalHistories == /\ LiveHead \in Histories \cup {<<>>}
+                  /\ \A i \in Nodes : wal[i] \in Histories \cup {<<>>}
 Preserve == [][ /\ Prefix(LiveHead, LiveHead')
                 /\ \A p \in Histories : OnTwo(p) =>
                      /\ OnTwo(p)'

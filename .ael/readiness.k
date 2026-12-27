@@ -7,7 +7,7 @@ ael.Flow("preflight_cases") {
     statement = "Derive the population from the evaluated specification, including unbound and partial entities. A passing reference check never discharges a candidate obligation."
     mode = "pipeline"
     steps = [
-        "Map every requirement, fully qualified operation and invariant to a reachable Phase 1 acceptance flow, a concrete experiment, an expected observation, a distinguishing failure and an evidence source. Refuse omissions, stale references and unresolved gaps. Include the inline acceptance steps and the original reasons for every gap.",
+        "Bind each operation to a qualified AEL step with a concrete input and expected observation in its declared flow. Check secondary obligations across flows. Map every requirement, fully qualified operation and invariant to a reachable Phase 1 acceptance flow, a concrete experiment, an expected observation, a distinguishing failure and an evidence source. Refuse omissions, stale references and unresolved gaps. Include the inline acceptance steps and the original reasons for every gap.",
         "Separate the current run from plans and old results. Require positive executions before accepting negative controls. Modify a private copy of the input or rule and require the intended contradiction or counterexample. Parser failures, empty runs, generic nonzero exits and timeouts cannot satisfy a negative control.",
         "Require review of newly encountered failures, freeze the distinguishing cases and rerun. Retain failed experiments and pending product checks with their acceptance conditions. Do not infer release readiness from preflight success."
     ]
@@ -20,12 +20,17 @@ ael.Flow("retained_index_cases") {
     statement = "For every retained cut, including a fixed reader on a retired branch, retain the winning mutation per key including a tombstone. Lookup by a rebuilt index must agree with scanning that cut."
     mode = "pipeline"
     steps = [
+        ael.Step(ref.component("postgres").operation("access_paths")) { action = "Compare an indexed predicate at the same retained cut with forced index and sequential plans. Require equal rows and field metadata. Compare NULLs, type OIDs, modifiers and ordered row counts as well as keys." },
+        ael.Step(ref.component("postgres").operation("execute")) { action = "Bind a parameter equal to a simple literal. Require the same matching rows before and after concurrent reindexing in one fixed snapshot. Compare command tag and transaction status in both runs." },
+        ael.Step(ref.component("storage").operation("compact_versions")) { action = "Compact around a pinned deletion and an older ancestor value. Reject resurrection at every retained cut." },
+        ael.Step(ref.component("storage").operation("lookup")) { action = "Query a tombstone and a SQL NULL by index and by scan. Require absence and a present NULL respectively." },
+        ael.Step(ref.component("storage").operation("rewrite")) { action = "Replace runs during an active historical read. Preserve its rows, column identities and origins before retiring inputs." },
         "Fork with duplicate secondary values. Update one key, delete another and set a third to SQL NULL. Hold a historical reader and descendant across a later update, drop, compaction and reclamation. Preserve the winning logical origin and column identity. Test a dropped and recreated column with the same name.",
         "Check the result before and after replacing runs including stale index candidates and a shared ancestor. Reject resurrected deletes, missing old winners, stale postings, lost NULLs, duplicate or missing rows. Hold a repeatable read snapshot on PostgreSQL across concurrent writes and an index rebuild and compare both actual plans with fixed expected rows.",
         "Repeat on the candidate with forced plans and real files after a restart. An unreadable required block is an error even if an older index entry matches."
     ]
     satisfies = [ref.requirement("shared_storage"), ref.requirement("branch_history"), ref.requirement("sql_surface")]
-    preserves = [ref.invariant("index_equivalence"), ref.invariant("historical_views"), ref.invariant("layout_independence"), ref.invariant("reachable_history")]
+    preserves = [ref.invariant("index_equivalence"), ref.invariant("historical_views"), ref.invariant("layout_independence"), ref.invariant("reachable_history"), ref.invariant("sql_observations")]
 }
 
 ael.Flow("decision_recovery_cases") {
@@ -33,7 +38,10 @@ ael.Flow("decision_recovery_cases") {
     statement = "One recovered decision binds authorization, budget, audit and visible effects. Replaying a recorded outcome requires current result access."
     mode = "pipeline"
     steps = [
+        ael.Step(ref.component("host").operation("suspend")) { action = "Keep a transaction open beyond idle expiry. Require it to remain usable and prevent suspension until it ends." },
+        ael.Step(ref.component("host").operation("resume")) { action = "Race two arrivals after sleep. Require one current owner and no dispatch before complete replay and reauthorization." },
         "From a frozen report for a two-row cascade including an independently consented identity advance, race expiry, stale heads, exhausted quota, failed checks, loss of result access and a second approval. Preserve preexisting effects. Reject masked descendants.",
+        ael.Step(ref.component("control").operation("approve")) { action = "Observe the entire main view before each crash. A reservation and a durable but unpublished decision must still expose the initial rows, index, sequence, charge, audit, origin and version. After publication expose the complete new view even if the reply is lost." },
         "Cut before and after the durable publication. Resolve the outstanding reservation with no hold left, replay twice, require a single atomic charge, mutation, origin and terminal outcome or no publication. Reject a second effect after losing the response. Preserve the 409 result for stale versions and absent identity consent across retries. A denial before admission does not bind a request ID. Compare the initial response with the durable decision and authorized retries for every outcome including expired, blocked and budget refusals. Treat a final business refusal separately from an interrupted request. Match old decisions even if the review has since expired, subject to current result access.",
         "Veto suspension during work. Race two arrivals on a sleeping database with recovery, epoch replacement, expiry and name reuse. Require a single wake owner for each epoch and no dispatch before current authority, complete replay and a fresh grant check.",
         "Repeat through management and SQL endpoints with persisted counters and a surviving quorum. Compare all fields, authorization decisions and the durable audit record after recovery."
@@ -45,7 +53,7 @@ ael.Flow("decision_recovery_cases") {
 impl.Bind(ref.flow("preflight_cases")) {
     verified_by = [
         impl.file("tools/readiness", purpose = "Reconcile the complete evaluated specification with runtime observations, candidate obligations and gaps."),
-        impl.file("formal/vectors/operations.tsv", purpose = "Require one primary acceptance schedule per fully qualified operation."),
+        impl.file("formal/vectors/operations.tsv", purpose = "Require one primary schedule per qualified operation and preserve all additional operation-to-flow edges."),
         impl.file("formal/vectors/preflight.tsv", purpose = "Freeze each distinguishing failure, reference source, expected detector and candidate condition."),
         impl.file("formal/negative/rules.py", purpose = "Challenge TLC, Lean, Alloy, Z3 and native Blood in private copies."),
         impl.file("formal/postgres/negative.py", purpose = "Mutate actual lock and Simple Query expectations on the pinned server.")
@@ -65,5 +73,12 @@ impl.Bind(ref.flow("retained_index_cases")) {
         impl.file("formal/RetainedIndex.lean", purpose = "Prove retained winners and rebuilt logical index entries agree."),
         impl.file("formal/retained_index.py", purpose = "Compare retained rows, origins, column identities and secondary entries against eager copies."),
         impl.file("formal/postgres/plans.py", purpose = "Check fixed snapshots and actual heap and index scans across reindex.")
+    ]
+}
+
+impl.Bind(ref.flow("durability_cases")) {
+    verified_by = [
+        impl.file("formal/store_open.py", purpose = "Use independent directory descriptors and temporary Linux files to check exclusive open, stable IDs and refusal without destructive initialization."),
+        impl.file("formal/replay.py", purpose = "Compare process interruption traces with local recovery actions.")
     ]
 }

@@ -150,6 +150,8 @@ ael.Flow("ddl_cut_acceptance") {
     statement = "Check the same table rewrite through a live transaction and preexisting branch history without conflating their read contracts."
     mode = "pipeline"
     steps = [
+        ael.Step(ref.component("postgres").operation("migrate")) { action = "Alter a column referenced by a view. Require 0A000 and the unchanged catalog." },
+        ael.Step(ref.component("postgres").operation("migration")) { action = "Rewrite a previously unread table from integer to text after taking a repeatable read snapshot. Require the PostgreSQL empty scan and preserve separately pinned history. Compare result field types and rows with the pinned server in the old and a fresh transaction." },
         "On main create t(v integer) with value 10. Record the version, open a named snapshot and fork a child at that cut. Do not hold a live SQL table lock in the parent.",
         "In a live REPEATABLE READ transaction on main fix the snapshot with SELECT 42. A second connection commits ALTER TABLE t ALTER COLUMN v TYPE text USING v::text.",
         "Require type text and zero rows in the original transaction, then text value '10' in a fresh transaction. On the child, the historical cut and a branch restored from the named pin require integer 10.",
@@ -157,5 +159,5 @@ ael.Flow("ddl_cut_acceptance") {
         "Run the live side against PostgreSQL. Use the saved immutable cut as the branch oracle. A reference-only run cannot pass the combined product scenario."
     ]
     satisfies = [ref.requirement("pg_isolation"), ref.requirement("branch_history")]
-    preserves = [ref.invariant("branch_cut"), ref.invariant("reachable_history"), ref.invariant("index_equivalence"), ref.invariant("statement_view")]
+    preserves = [ref.invariant("branch_cut"), ref.invariant("reachable_history"), ref.invariant("index_equivalence"), ref.invariant("statement_view"), ref.invariant("sql_observations")]
 }

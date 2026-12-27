@@ -33,6 +33,7 @@ ael.Flow("simulation_cases") {
     statement = "Record revision, initial state, configuration, generator version, seed, event order, faults, acknowledgements, state observations and permitted results. Replay twice. Reject extra, missing, reordered or unused events and unreached fault injections. Require progress after healing."
     mode = "pipeline"
     steps = [
+        ael.Step(ref.component("control").operation("sql_outcome")) { action = "Disconnect after a tracked commit but before receipt. Resolve its single durable outcome without rerunning SQL. Repeat the lookup under a different tenant. Do not disclose the original decision." },
         "Separate authoritative expiry from elapsed timers. Roll time back after a deadline and promote an older clock. Never revive expired access. With uncertain time refuse deadline-sensitive admission and commit. Do not use an unconfirmed 48-hour forward jump to reclaim history. After reconciliation advance history monotonically.",
         "Stop uploads and fill normal disk space. Reserve room for recovery, cancellation and safe cleanup. Inject short WAL writes, failed sync and durable deletion failure separately. No successful unpersisted deletion or trimming of uncovered WAL. Free space, restore uploads and restart twice.",
         "Cycle creation, writes, expiry and name reuse while retaining the original child. Replay old deletion. After the last pin, window and checkpoint dependency disappear, require reclamation of unreachable private runs, caches and reservations. Count permanent request results separately.",
@@ -42,7 +43,7 @@ ael.Flow("simulation_cases") {
         "Track UPDATE RETURNING. Contrast Flush followed by rollback with lost commit acknowledgement after publication. Observe committed, then repeat the same lookup after leader replacement, evidence expiry and restoration to an earlier archive. Do not reuse the earlier committed answer without evidence. Never infer abort from absence. Verify the same actions against real files, processes and transport."
     ]
     satisfies = [ref.requirement("self_host"), ref.requirement("recover_committed_prefix")]
-    preserves = [ref.invariant("observable_decision"), ref.invariant("durable_before_ack"), ref.invariant("reachable_history")]
+    preserves = [ref.invariant("observable_decision"), ref.invariant("durable_before_ack"), ref.invariant("reachable_history"), ref.invariant("scope_binding")]
 }
 
 ael.Flow("independent_checks") {

@@ -44,6 +44,9 @@ ael.Flow("record_cases") {
     statement = "Check a bounded binary reference profile with verified directory offsets, split keys, exact ranges and tombstones. Keep the example independent of the eventual product codec."
     mode = "pipeline"
     steps = [
+        ael.Step(ref.component("storage").operation("journal_replay")) { action = "Compare a run checkpoint with the remaining journal. Reject a missing required frame even when all run blocks and checksums are valid. Never fill the gap with an older version." },
+        ael.Step(ref.component("storage").operation("read_record")) { action = "Alter a required block or supply a valid block from the wrong offset. Reject both before decoding values." },
+        ael.Step(ref.component("storage").operation("seal_run")) { action = "Split versions of a single key across adjacent blocks. Compare every retained range with the unsplit input." },
         "Freeze a small run as bytes. Reconstruct all visible keys at each retained cut using independent snapshots and compare every interval, including empty ranges, across legal block splits and after pruning.",
         "In the finite fixture allow up to 4096 decoded bytes per frame, check both adjacent seven-byte entry counts, and reject 4097 raw bytes. Reject every truncated prefix and single-bit corruption of the required run. Recompute integrity fields for malformed lengths, directory offsets, unsupported versions, wrong identities, unknown kinds and invalid ordering to exercise structural validation independently.",
         "Require product codecs and recovery to preserve these observations on real immutable objects and local files. Include short reads, unavailable objects and cache races independently of this finite example."
@@ -54,7 +57,7 @@ ael.Flow("record_cases") {
 
 impl.Bind(ref.flow("record_cases")) {
     verified_by = [
-        impl.file("formal/records.py", purpose = "Check the reference record decoder, pruned and unpruned range scans, split keys, structural faults and integrity failures."),
+        impl.file("formal/records.py", purpose = "Check the reference record decoder, required two-effect journal suffix after a valid checkpoint, pruned and unpruned range scans, split keys, structural faults and integrity failures."),
         impl.file("formal/vectors/run.hex", purpose = "Freeze the reference byte representation of the three-block example.")
     ]
 }
@@ -81,7 +84,7 @@ ael.Operation(ref.component("storage"), "journal_replay") {
         "A valid local commit record surviving beyond the last confirmed sync is eligible for validation and resynchronization. In replicated mode apply the agreed prefix established by current authority. Bytes present on a single replica cannot decide commitment.",
         "Stop on damage inside required history or when the required boundary cannot be established. Preserve evidence. Truncate a damaged suffix only with proof that every removed effect is outside the required history. Do not scan ahead for another apparent frame header."
     ]
-    preserves = [ref.invariant("layout_independence")]
+    preserves = [ref.invariant("layout_independence"), ref.invariant("local_replay_prefix"), ref.invariant("replicated_prefix")]
 }
 
 ael.Flow("archive_interruption_cases") {
@@ -89,6 +92,9 @@ ael.Flow("archive_interruption_cases") {
     statement = "Inspect the selected restore position and every retained dependency while publishing a second generation over an existing complete generation."
     mode = "pipeline"
     steps = [
+        ael.Step(ref.component("host").operation("archive")) { action = "Interrupt publication after object upload. Keep the prior external position until verified publication." },
+        ael.Step(ref.component("host").operation("restore")) { action = "Remove one referenced block. Refuse the requested restore without selecting an earlier root." },
+        ael.Step(ref.component("host").operation("status")) { action = "Pause uploads while committing locally. Show separate committed and externally recoverable positions and no external point in local mode." },
         "Create a published generation G with a retained reader and child. Change one key and delete another. Stage G+1 with a new directory, run, catalog and WAL suffix. Delay a required block, repeat a successful upload after response loss and inject a stale completion from G.",
         "Before each upload, after each upload, during manifest write and on both sides of publication, restart without cache. The old generation remains usable while its roots exist. A complete but unselected upload does not advance the advertised restore point.",
         "Race two compactions from the same G. Only a publication based on the actual input generation may advance it. Never delete the winner's shared dependencies when cleaning up a losing rewrite. Admit a pin between marking and deletion and revalidate that pin.",

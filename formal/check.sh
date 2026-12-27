@@ -37,6 +37,7 @@ diff -u <(printf '%s\n' sat unsat) "$work/solver"
 python3 -I replay.py
 python3 -I retained_index.py
 python3 -I approval.py
+python3 -I store_open.py
 python3 -I archive_gc.py
 python3 -I logical_meter.py
 python3 -I wake.py

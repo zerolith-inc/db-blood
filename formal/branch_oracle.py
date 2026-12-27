@@ -18,8 +18,21 @@ class Copies:
         self.lineage = {START: [START]}
         self.names = {MAIN: "main"}
         self.timeline = {MAIN: [START]}
+        self.positions = {0: {MAIN: START}}
         self.pins = {}
         self.readers = {}
+
+    def publish(self, t):
+        # Record every branch head at this database commit, even unchanged ones.
+        self.positions[t] = {i: cuts[-1] for i, cuts in self.timeline.items()}
+
+    def resolve(self, branch, version):
+        history = self.timeline.get(branch)
+        if not history:
+            return None
+        if version is None:
+            return history[-1]
+        return self.positions.get(version, {}).get(branch)
 
     def create(self, t, name, source):
         if name in self.names.values():
@@ -29,13 +42,11 @@ class Copies:
         self.timeline[t] = [cut]
         self.images[cut] = self.images[source].copy()
         self.lineage[cut] = self.lineage[source] + [cut]
+        self.publish(t)
 
     def fork(self, t, name, branch, version=None):
-        history = self.timeline.get(branch, [])
-        if not history:
-            return "unavailable"
-        source = history[-1] if version is None else (branch, version)
-        if source not in history:
+        source = self.resolve(branch, version)
+        if source is None:
             return "unavailable"
         return self.create(t, name, source)
 
@@ -53,16 +64,21 @@ class Copies:
         self.timeline[branch].append(cut)
         self.images[cut] = image
         self.lineage[cut] = self.lineage[prev] + [cut]
+        self.publish(t)
 
     def drop(self, t, branch):
+        if branch == MAIN:
+            return "reserved"
         del self.names[branch]
         del self.timeline[branch]
+        self.publish(t)
 
     def pin(self, t, branch, version):
-        cut = (branch, version)
-        if cut not in self.timeline.get(branch, []):
+        cut = self.resolve(branch, version)
+        if cut is None:
             return "unavailable"
         self.pins[t] = cut
+        self.publish(t)
 
     def restore(self, t, name, pin):
         if pin not in self.pins:
@@ -76,11 +92,13 @@ class Copies:
 
     def release(self, t, pin):
         del self.pins[pin]
+        self.publish(t)
 
     def close(self, t, reader):
         del self.readers[reader]
 
     def expire(self, t):
+        self.positions.clear()
         for history in self.timeline.values():
             del history[:-1]
 
@@ -111,6 +129,7 @@ class Deltas:
         self.ids = {"main": MAIN}
         self.heads = {MAIN: START}
         self.visible = {START}
+        self.positions = {0}
         self.pins = {}
         self.readers = {}
 
@@ -119,10 +138,20 @@ class Deltas:
         self.nodes[cut] = (previous, delta.copy())
         self.heads[branch] = cut
         self.visible.add(cut)
+        self.positions.add(t)
+
+    def resolve(self, branch, version):
+        if version is None:
+            return self.heads.get(branch)
+        if version not in self.positions:
+            return None
+        # Only a change to this branch can advance its view.
+        return max((cut for cut in self.visible if cut[0] == branch and cut[1] <= version),
+                   default=None)
 
     def fork(self, t, name, branch, version=None):
-        source = self.heads.get(branch) if version is None else (branch, version)
-        if source not in self.visible:
+        source = self.resolve(branch, version)
+        if source is None:
             return "unavailable"
         return self.attach(t, name, source)
 
@@ -138,14 +167,19 @@ class Deltas:
         self.append(branch, t, self.heads[branch], changes)
 
     def drop(self, t, branch):
+        if branch == MAIN:
+            return "reserved"
         del self.heads[branch]
         self.ids = {name: i for name, i in self.ids.items() if i != branch}
         self.visible = {cut for cut in self.visible if cut[0] != branch}
+        self.positions.add(t)
 
     def pin(self, t, branch, version):
-        if (branch, version) not in self.visible:
+        cut = self.resolve(branch, version)
+        if cut is None:
             return "unavailable"
-        self.pins[t] = (branch, version)
+        self.pins[t] = cut
+        self.positions.add(t)
 
     def restore(self, t, name, pin):
         if pin not in self.pins:
@@ -159,11 +193,13 @@ class Deltas:
 
     def release(self, t, pin):
         del self.pins[pin]
+        self.positions.add(t)
 
     def close(self, t, reader):
         del self.readers[reader]
 
     def expire(self, t):
+        self.positions.clear()
         self.visible = set(self.heads.values())
 
     def gc(self, t):
@@ -241,6 +277,10 @@ class Trace:
         check("identities", b.ids, {name: i for i, name in a.names.items()})
         check("heads", b.heads, heads)
         check("versions", b.visible, visible)
+        check("committed positions", b.positions, set(a.positions))
+        for branch, version in visible | set(product(heads, a.positions)):
+            check(("resolve", branch, version),
+                  b.resolve(branch, version), a.resolve(branch, version))
         check("pins", b.pins, a.pins)
         check("readers", b.readers, a.readers)
         roots = visible | set(a.pins.values()) | set(a.readers.values())
@@ -303,7 +343,7 @@ def lifecycle():
     step("edit", restored, {"row:2": "other", "column:3": "renamed"})
     step("gc")
     step("close", reader)
-    step("drop", restored)
+    retained = step("drop", restored)
     step("gc")
     check("leaf", trace.deltas.scan((leaf, leaf)),
           {"column:1": "label", "column:3": "child_only", "row:2": "child"})
@@ -311,11 +351,50 @@ def lifecycle():
     # identity is still a drop + create, even when the definitions agree.
     step("edit", leaf, {"row:2": "temporary"})
     step("edit", leaf, {"row:2": "child", "column:3": None, "column:4": "child_only"})
-    sibling = step("fork", "sibling", leaf, leaf)
+    sibling = step("fork", "sibling", leaf, retained)
     changed = step("edit", sibling, {"row:2": "sibling"})
     check("replacement diff", trace.deltas.diff(trace.deltas.heads[leaf], (sibling, changed)),
           ((leaf, leaf), [("column:3", "child_only", None), ("column:4", None, "child_only")],
            [("row:2", "child", "sibling")]))
+    return trace.t
+
+
+def database_positions():
+    trace = Trace("database positions")
+    step = trace.step
+    trial = step("fork", "trial", MAIN)
+    other = step("edit", MAIN, {"row:1": "parent", "column:2": "parent_only"})
+    early = step("fork", "early", trial, other)
+    later = step("edit", trial, {"row:1": "child", "column:3": "child_only"})
+    old = step("fork", "old", trial, other)
+    pin = step("pin", trial, other)
+    check("selected trial version", trace.deltas.pins[pin], (trial, trial))
+    for child in (early, old):
+        check("selected predecessor", trace.deltas.nodes[child, child][0], (trial, trial))
+        check("selected view", trace.deltas.scan((child, child)), ITEMS)
+    step("pin", trial, 0, error="unavailable")
+    missing = step("pin", trial, trace.t + 10, error="unavailable")
+    step("fork", "gap", trial, missing, error="unavailable")
+    step("read", pin)
+    step("drop", MAIN, error="reserved")
+    step("expire")
+    step("gc")
+    step("fork", "expired", trial, other, error="unavailable")
+    step("pin", trial, other, error="unavailable")
+    step("pin", trial, later, error="unavailable")
+    step("fork", "expired_head", trial, later, error="unavailable")
+    live = step("fork", "live", trial)
+    check("implicit head", trace.deltas.nodes[live, live][0], (trial, later))
+    restored = step("restore", "restored", pin)
+    check("restored predecessor", trace.deltas.scan((restored, restored)), ITEMS)
+    fresh = step("pin", trial, restored)
+    check("unchanged since expiry", trace.deltas.pins[fresh], (trial, later))
+    return trace.t
+
+
+def protected_main():
+    trace = Trace("only main")
+    trace.step("drop", MAIN, error="reserved")
     return trace.t
 
 
@@ -412,3 +491,5 @@ if __name__ == "__main__":
     steps = lifecycle() + independent_roots() + divergent_edits() + deep_chain()
     mutations()
     print(f"branch oracle: {steps} steps, 100 generations, 4 mutations detected")
+    extra = database_positions() + protected_main()
+    print(f"branch selectors: {extra} steps, database positions and protected main")

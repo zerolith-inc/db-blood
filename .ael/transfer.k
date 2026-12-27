@@ -30,12 +30,13 @@ ael.Flow("transfer_cases") {
     statement = "Use real client streams, independent sessions and PostgreSQL ordering as reference observations."
     mode = "pipeline"
     steps = [
+        ael.Step(ref.component("postgres").operation("copy_rows")) { action = "Copy one valid and one invalid row in the same transfer. Require the matching diagnostic and no partial insertion. Inspect the destination in another session after rollback and require its original contents." },
         "Send CSV and binary data with one-byte chunks. Compare a full exported binary stream to independently encoded bytes, and successful imports to exact rows.",
         "Exercise late errors, explicit rollback to a savepoint and a subsequent command. Observe advisory lock contention from another session before and after reset.",
         "Cross both directions and both NULL placements on each of int2 and bytea. Compare typed SQL order with the reference byte ordering, including duplicate locators and prefix keys."
     ]
     satisfies = [ref.requirement("postgres_clients"), ref.requirement("ordered_storage_keys")]
-    preserves = [ref.invariant("key_boundaries"), ref.invariant("sql_observations")]
+    preserves = [ref.invariant("key_boundaries"), ref.invariant("sql_observations"), ref.invariant("atomic_batch")]
 }
 
 impl.Bind(ref.flow("transfer_cases")) {

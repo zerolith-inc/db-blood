@@ -60,6 +60,11 @@ WholePrefix == /\ image \in {<<>>, <<1, 2>>, <<1, 2, 3, 4>>}
                /\ Serving => sent \subseteq 1..Applied
                /\ phase = "ready" => 3 * Applied = wal
 
+\* Compare against the actual pre-crash write boundary, including a
+\* second crash during recovery. A full unwritten batch also looks whole.
+CrashPrefix == [][ phase' = "scan" =>
+                    /\ synced' = synced
+                    /\ 3 * synced <= wal' /\ wal' <= wal ]_vars
 Order == [][ /\ synced' >= synced
              /\ (phase = "scan" /\ phase' = "redo" =>
                    /\ wal' = 3 * synced'

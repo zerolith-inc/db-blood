@@ -78,6 +78,22 @@ ael.Flow("pg_reference") {
     statement = "Keep deterministic SQL transcripts and synchronized session schedules reproducible on the pinned PostgreSQL reference server."
     mode = "pipeline"
     steps = [
+        ael.Step(ref.component("postgres").operation("catalog_context")) { action = "Change the effective role and path between executions. Compare catalog visibility and selected relation with PostgreSQL." },
+        ael.Step(ref.component("postgres").operation("cursor")) { action = "Roll back to a savepoint after fetching. Compare the next row and lifetime of cursors created before and after the savepoint." },
+        ael.Step(ref.component("postgres").operation("describe_binding")) { action = "Describe an untyped parameter then bind a typed one with binary output. Compare parameter OIDs, field formats and errors." },
+        ael.Step(ref.component("postgres").operation("migration_constraints")) { action = "Insert a violating child with deferred checks. Compare error timing, diagnostic names, transaction state and surviving rows." },
+        ael.Step(ref.component("postgres").operation("policy")) { action = "Switch roles across a prepared read of a protected table. Require the newly applicable policy and matching rows. Check that role reset restores the original visibility on the next execution." },
+        ael.Step(ref.component("postgres").operation("pool_reset")) { action = "Set session state and prepare a statement, then DISCARD ALL while idle. Require reset settings and no reusable statement." },
+        ael.Step(ref.component("postgres").operation("prepared_environment")) { action = "Change search_path between executions of an unqualified prepared read. Require the newly resolved relation or the matching cached-plan error." },
+        ael.Step(ref.component("postgres").operation("protocol")) { action = "Send a query, cause an error and synchronize. Require the expected ReadyForQuery status and successful next query." },
+        ael.Step(ref.component("postgres").operation("query")) { action = "Compare a correlated aggregate over two outer rows. Require one sum of 30 and the expected int8 result metadata." },
+        ael.Step(ref.component("postgres").operation("query_levels")) { action = "Reference an outer column in a subquery aggregate and add an ungrouped projection. Require SQLSTATE 42803." },
+        ael.Step(ref.component("postgres").operation("relational")) { action = "Join disjoint keys with FULL JOIN USING. Compare the merged key and the two original null-extended keys separately. Repeat a totally ordered indexed join using sequential scans. Require identical rows, multiplicities and field types." },
+        ael.Step(ref.component("postgres").operation("resolve_types")) { action = "Resolve an untyped parameter used only with IS NULL. Require SQLSTATE 42P18." },
+        ael.Step(ref.component("postgres").operation("returning")) { action = "Update a row with RETURNING. Compare old and new images, command count and the stored row." },
+        ael.Step(ref.component("postgres").operation("session")) { action = "Begin a transaction and bind a portal, then disconnect. Check from a new session that private writes and session-local state are gone." },
+        ael.Step(ref.component("postgres").operation("simple_batch")) { action = "Send a valid insert followed by invalid syntax in one Query. Require syntax failure without an inserted row." },
+        ael.Step(ref.component("postgres").operation("write_effects")) { action = "Fail the second row of a multi-row insert. Require no inserted row and the same subsequent transaction status." },
         "Start a fresh UTF-8 cluster in C locale with UTC time. Replay queries.jsonl, sessions.jsonl, boundaries.jsonl, migrations.jsonl and catalog.jsonl each on a fresh session in file order. Include diagnostic fields, empty commands and zero-column tuple counts. Each entry is one Query message. Compare all recorded results and final transaction status.",
         "Run formal/postgres/isolation.py on independent connections. Synchronize lock waits using observed blockers. Test both orders of each lock pair and permit either deadlock victim with the corresponding committed state.",
         "Exercise the typed expression matrix and predicate laws, concurrent wait schedules, portal frames and physical access paths on the same reference release.",
@@ -85,7 +101,7 @@ ael.Flow("pg_reference") {
         "Review any reference drift before replacing expectations. On the product replay identical workloads on equivalent fresh data and preserve failures separately. Passing the reference alone cannot establish product compatibility."
     ]
     satisfies = [ref.requirement("pg_semantics"), ref.requirement("pg_isolation"), ref.requirement("session_semantics")]
-    preserves = [ref.invariant("sql_observations"), ref.invariant("predicate_truth"), ref.invariant("statement_view")]
+    preserves = [ref.invariant("sql_observations"), ref.invariant("predicate_truth"), ref.invariant("statement_view"), ref.invariant("scope_binding"), ref.invariant("index_equivalence")]
 }
 
 impl.Bind(ref.flow("pg_reference")) {

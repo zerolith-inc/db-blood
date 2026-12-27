@@ -172,11 +172,61 @@ def faults(blob):
         reject(encode(rows, (1,)))
 
 
+# A verified run through position 5 and one independently required transaction
+# at 6, with two effects followed by a commit. This is a finite wire example.
+EFFECT, COMMIT = 4, 5
+PART = Struct(">BBBBBB")  # epoch, previous cut, transaction, ordinal, key, value
+EXTENT = OVERHEAD + PART.size
+
+
+def recover_suffix(run, journal, required, *, trust_length=False):
+    image = dict(scan(validate(run), 5, 0, 256))
+    if required == 5 or (trust_length and len(journal) < 3 * EXTENT):
+        return image
+    require(required == 6 and len(journal) == 3 * EXTENT)
+    parts = []
+    for ordinal, kind in enumerate((EFFECT, EFFECT, COMMIT)):
+        fields = PART.unpack(read(journal, kind, ordinal * EXTENT, EXTENT))
+        require(fields[:4] == (7, 5, required, ordinal))
+        parts.append(fields[4:])
+    first, second, keys = parts
+    require(first[0] != second[0] and keys == (first[0], second[0]))
+    image.update((key, bytes([value])) for key, value in (first, second))
+    return image
+
+
+def journal_cases(run):
+    a = frame(EFFECT, 0, PART.pack(7, 5, 6, 0, 1, 42))
+    b = frame(EFFECT, EXTENT, PART.pack(7, 5, 6, 1, 3, 43))
+    end = frame(COMMIT, 2 * EXTENT, PART.pack(7, 5, 6, 2, 1, 3))
+    complete = a + b + end
+    expected = {1: b"*", 2: b"", 3: b"+"}
+    for _ in range(2):
+        require(recover_suffix(run, complete, 6) == expected)
+    require(recover_suffix(run, a + b, 5) == SNAPSHOTS[5])
+    bad = [complete[:i] for i in range(len(complete))]
+    bad.extend([b + end, a + end, b + a + end, a + a + b + end, a + a + end,
+                a + b + end[:-1] + bytes([end[-1] ^ 1])])
+    for fields in [(8, 5, 6, 1, 3, 43), (7, 4, 6, 1, 3, 43), (7, 5, 7, 1, 3, 43),
+                   (7, 5, 6, 0, 3, 43), (7, 5, 6, 1, 1, 43), (7, 5, 6, 1, 2, 43)]:
+        bad.append(a + frame(EFFECT, EXTENT, PART.pack(*fields)) + end)
+    for damaged in bad:
+        try:
+            recover_suffix(run, damaged, 6)
+        except InvalidRecord:
+            continue
+        raise AssertionError("accepted damage inside required suffix")
+    if recover_suffix(run, a + end, 6, trust_length=True) != SNAPSHOTS[5]:
+        raise AssertionError("missing witness for silent fallback to checkpoint")
+    print(f"Journal: {len(bad)} required suffix faults rejected, silent fallback exposed.")
+
+
 if __name__ == "__main__":
     golden = bytes.fromhex(Path(__file__).with_name("vectors").joinpath("run.hex").read_text())
     require(encode(ROWS, (2, 4)) == golden)
     validate(golden)
     faults(golden)
+    journal_cases(golden)
     compacted = tuple(r for r in ROWS if r[:2] != (1, 2))
     # Losing a tombstone would expose the older NULL at v4.
     try:

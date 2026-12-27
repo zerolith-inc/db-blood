@@ -75,6 +75,13 @@ ael.Flow("expression_cases") {
     statement = "Check the frozen cross-product of ordered operands and contexts plus independent three-valued logic and SQL consumer checks."
     mode = "pipeline"
     steps = [
+        ael.Step(ref.component("postgres").operation("coercion")) { action = "Compare an explicit truncating varchar cast with assignment of an overlong value. Require assignment error 22001." },
+        ael.Step(ref.component("postgres").operation("common_type")) { action = "Compare left-associated UNION of two NULLs then an integer with a single VALUES list. Require 42804 only for the former." },
+        ael.Step(ref.component("postgres").operation("containers")) { action = "Compare a NULL array with a NULL element under concatenation. Require unchanged versus extended array." },
+        ael.Step(ref.component("postgres").operation("expressions")) { action = "Evaluate NULL NOT IN a nonempty set and compare with NOT EXISTS. Distinguish unknown from true." },
+        ael.Step(ref.component("postgres").operation("operator_resolution")) { action = "Compare integer and numeric operands in both orders. Require the pinned operator result and type OID." },
+        ael.Step(ref.component("postgres").operation("predicate")) { action = "Pass an unknown predicate to WHERE and CHECK. Require row filtering and successful constraint validation respectively." },
+        ael.Step(ref.component("postgres").operation("value_boundaries")) { action = "Add a calendar day and 24 hours across New York spring DST. Require different instants one hour apart." },
         "Evaluate each typed and unknown sample in each allowed position of the resolution matrix. Include failed resolutions. Refuse missing, extra or duplicated matrix coordinates.",
         "Compare successful field OID, type modifier, text value or SQL NULL, command tag, result cardinality and idle state. For failures compare SQLSTATE and position. Preserve the exact failing expression in diagnostics.",
         "Exercise the full three-value algebra against Lean-generated vectors. Require a single row with Boolean fields in each truth and membership probe. Independently compare membership with the same values in arrays and a subquery, including empty and null inputs.",

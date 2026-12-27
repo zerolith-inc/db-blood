@@ -40,12 +40,14 @@ ael.Flow("workspace_protection_cases") {
     statement = "Exercise authorized views, descendants and storage accounting through restart and reclamation."
     mode = "pipeline"
     steps = [
+        ael.Step(ref.component("control").operation("explain_work")) { action = "Compare a scoped edit with its named checkpoint. Require the correct origin and exclude unrelated tenant data. Remove checkpoint permission. Refuse subsequent provenance reads through the old ID." },
+        ael.Step(ref.component("control").operation("masked_copy")) { action = "Restore a descendant of a masked branch. Require masking to survive restoration and prohibit approval into main. Retry creation with the same request ID, then revoke access. Require one masked ID and no later disclosure." },
         "Prepare two input copies differing only in a replaced value. Compare sanitized SQL results, index scans, COPY, visible catalogs and generated values for fixed replacement and schema. Reject an omitted column, unique collision and interrupted transformation. Reject a cross-root diff and an approval after snapshot, restore and fork.",
         "Update one row, abort a second update, compact, checkpoint, drop, restore and check origin. Include denied access, no primary key, lost attribution and two agents reusing a label.",
         "Pin one 10-byte run from two roots, with one private 3-byte run on the first. Require 13 physical bytes, 13 and 10 referenced, 3 and 0 individually releasable in the absence of other dependencies. Hold the private run via a reader and require zero immediately releasable. Repeat after reader release and GC."
     ]
     satisfies = [ref.requirement("reviewed_work"), ref.requirement("branch_history")]
-    preserves = [ref.invariant("masked_lineage"), ref.invariant("reachable_history")]
+    preserves = [ref.invariant("masked_lineage"), ref.invariant("reachable_history"), ref.invariant("scope_binding"), ref.invariant("request_identity")]
 }
 
 impl.Bind(ref.invariant("masked_lineage")) {

@@ -55,6 +55,12 @@ ael.Flow("contention_cases") {
     description = "Replay against Blood remains pending. These schedules do not establish fairness or serializability over arbitrary histories."
     mode = "pipeline"
     steps = [
+        ael.Step(ref.component("transactions").operation("contended_write")) { action = "Race ON CONFLICT with a competing insert. Compare chosen action, returned row and final state after release." },
+        ael.Step(ref.component("transactions").operation("interrupt")) { action = "Cancel a blocked statement inside a transaction. Compare the error, failed transaction state and recovery after rollback." },
+        ael.Step(ref.component("transactions").operation("queue_handoff")) { action = "Queue an exclusive request before a new compatible reader. Check blocking order and acquisition after release." },
+        ael.Step(ref.component("transactions").operation("row_locks")) { action = "Hold an update lock and request NOWAIT then SKIP LOCKED. Require 55P03 and omission respectively." },
+        ael.Step(ref.component("transactions").operation("scope_exit")) { action = "Release an inner savepoint then roll back its parent. Compare an existing wait and a fresh lock request separately." },
+        ael.Step(ref.component("transactions").operation("table_locks")) { action = "Exercise every ordered pair of table modes in separate transactions. Require the PostgreSQL conflict matrix." },
         "Start each case with accounts (1,10), (2,20). Confirm each required wait against the blocker PID before advancing. Use safe snapshot blockers for the deferrable reader. Check final ordered rows through the observer after transaction resolution.",
         "Queue B behind A and C behind B on the table. Grant B, change 10 to 11, then commit and require C to see 11. Repeat with B cancelled while A remains active and require C to see 10.",
         "Roll back table and row lock upgrades and a write under a prior row lock. Release an inner savepoint containing a write, then roll back its enclosing scope. Check which competitors advance at each boundary.",

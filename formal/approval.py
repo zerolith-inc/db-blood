@@ -85,10 +85,15 @@ def exercise(change, remaining, stop, result_access, fault=None):
     # Before publication no new state was visible. Losing a reply after
     # publication and acknowledging it differ in what the client can prove.
     visible = replay(log, fault) if stop in ("lost_reply", "acknowledged") else INITIAL
+    if held and eligible and ((fault == "show reservation" and stop == "reserved") or
+                              (fault == "show unpublished" and stop == "durable")):
+        visible = replay(["A"], fault)
     receipt = ("403 denied" if change == "revoked" else recorded) if stop == "acknowledged" else None
     if fault == "wrong receipt" and receipt == "published":
         receipt = "409 stale_review"
     view = replay(log, fault)
+    if stop in ("reserved", "durable") and visible != INITIAL:
+        raise AssertionError("before publication")
     if (stop in ("lost_reply", "acknowledged") and visible != view) or (
             receipt == "published" and view != PUBLISHED):
         raise AssertionError("acknowledged state")
@@ -137,6 +142,7 @@ if __name__ == "__main__":
         ("compare values", "atomic result"), ("publish reservation", "atomic result"),
         ("disclose cached", "revoked disclosure"), ("leak", "reservation"),
         ("forget conflict", "decision mismatch"), ("record denial", "decision mismatch"),
+        ("show reservation", "before publication"), ("show unpublished", "before publication"),
         ("wrong receipt", "initial reply"), ("wrong expiry", "decision mismatch"),
     ]:
         for case in cases:
@@ -149,4 +155,4 @@ if __name__ == "__main__":
                 break
         else:
             raise AssertionError(f"surviving mutation: {fault}")
-    print("Approval: 216 schedules, 12 published, 10 counterexamples.")
+    print("Approval: 216 schedules, 12 published, 12 counterexamples.")

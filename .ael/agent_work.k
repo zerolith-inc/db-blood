@@ -69,12 +69,14 @@ ael.Flow("review_cases") {
     statement = "Exercise proposal creation, denial, competing approvals, retry after a lost response, and budget exhaustion through actual SQL, API and CLI."
     mode = "pipeline"
     steps = [
+        ael.Step(ref.component("control").operation("approve")) { action = "Race two approvals for one frozen report. Require one publication, one charge and no additional effect on replay. Cut power before sync. For every acknowledged approval require the exact durable outcome on restart." },
+        ael.Step(ref.component("control").operation("preview")) { action = "Update a reviewed head and restore its original value. Reject approval of the original report as stale. Pin both endpoints during GC and refuse a caller lacking read rights on either." },
         "Fork two rows. Independently edit distinct rows on main and trial, require both values in the candidate. Reject divergent edits on one row. Add a new referencing child on main after the fork and require its cascade deletion in the reviewed effects and charge. Repeat with a restricted reference and with a duplicate unique key.",
         "Try false, NULL, empty, two rows, a modifying CTE and a successful check. Race approval with a changed head restored to its old value, name reuse, revocation, expiry, policy changes and duplicate approvals. Require separate consent for an advancing identity, then retry after publication with the review expired and result access intact. Revoke result access and refuse further disclosure. Crash before and after publication. Check main, audit, quota and retry outcomes together.",
         "Give two sessions one shared remaining row. Permit one reservation, release on abort and retry the other. Repeat at byte limit minus one, equal and plus one. Include COPY, SAVEPOINT, cascade, no-op updates, sequence gaps, execution timeout and restart with outstanding reservations."
     ]
     satisfies = [ref.requirement("reviewed_work")]
-    preserves = [ref.invariant("exact_review"), ref.invariant("bounded_work")]
+    preserves = [ref.invariant("exact_review"), ref.invariant("bounded_work"), ref.invariant("durable_before_ack"), ref.invariant("reachable_history"), ref.invariant("scope_binding")]
 }
 
 impl.Bind(ref.invariant("exact_review")) {

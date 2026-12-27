@@ -10,6 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 RULES = [
     ("Visibility", "UNCHANGED <<base, delta>>", "base' = parent' /\\ UNCHANGED delta", "ParentIsolation"),
     ("Quorum", "IF Len(wal[2]) >= Len(wal[i])", "IF Len(wal[2]) < Len(wal[i])", "Preserve"),
+    ("Quorum", "THEN wal[2] ELSE wal[i]", r"THEN wal[2] \o wal[i] ELSE wal[i]", "ElectionSource"),
     ("Admission", 'StartFetch == /\\ agent = "queued" /\\ valid',
      'StartFetch == /\\ agent = "queued"', "Dispatch"),
     ("Budget", "spentBytes' = spentBytes + i", "spentBytes' = spentBytes", "Accounting"),
@@ -19,6 +20,7 @@ RULES = [
     ("Portals", 'IF capped THEN "suspended" ELSE "complete"', '"complete"', "Movement"),
     ("Quorum", "shown[e] # None /\\ Round(e)", "shown[e] # None", "Responses"),
     ("RecoveryOrder", "(1..Applied) \\ sent", "(1..Complete) \\ sent", "WholePrefix"),
+    ("RecoveryOrder", r"wal' \in (3 * synced)..wal", r"wal' \in (3 * synced)..6", "CrashPrefix"),
     ("Retention", 'Trim == /\\ wal /\\ (~Pinned \\/ image = "published")',
      'Trim == /\\ wal /\\ (~Pinned \\/ image # "absent")', "NoResurrection"),
     ("Review", "main = 0 /\\ valid /\\ authorized /\\ winner = 0",
@@ -98,7 +100,7 @@ def reject_other_rules():
 
 
 if __name__ == "__main__":
-    if len(RULES) != 14 or len({r[0] for r in RULES}) != 12:
+    if len(RULES) != 16 or len({r[0] for r in RULES}) != 12:
         raise AssertionError("missing TLC mutation")
     for rule in RULES:
         reject_tla(*rule)
