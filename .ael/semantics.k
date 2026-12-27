@@ -1,0 +1,105 @@
+import ael
+import ael.ref
+import ael.impl
+
+ael.Decision("postgres_default") {
+    title = "Default to PostgreSQL behavior"
+    statement = "Preserve PostgreSQL 18 application semantics wherever possible and request a product decision before making a material compatibility tradeoff."
+    rationale = "A working application should be able to switch endpoints without rewriting its queries or relying on silent changes in results."
+    governs = [ref.component("postgres"), ref.component("transactions")]
+    motivated_by = [ref.requirement("postgres_clients")]
+    description = "For ambiguity, minimize the case and run it on the pinned server with recorded session settings and concurrency order. Keep the result as a regression. Before diverging, present the observed behavior, alternatives, affected applications and costs. Uncovered behavior is not permission to diverge. Preserve the existing boundary for physical files, WAL format and extension ABI."
+}
+
+ael.Requirement("pg_semantics") {
+    title = "PostgreSQL query semantics"
+    statement = "For every supported SQL construct preserve PostgreSQL 18 expression semantics, type resolution, result metadata, errors and transaction effects in composition."
+    description = "A finite corpus supplies examples, not an exhaustive whitelist. Compare command tags, column names, type OIDs and modifiers, NULL positions, exact values, SQLSTATE and post-command transaction state. Compare built-in identifiers directly and user-created identifiers by a consistent mapping."
+}
+
+ael.Operation(ref.component("postgres"), "resolve_types") {
+    title = "Resolve names and types"
+    statement = "Resolve each reference and operator under the active schema path, argument types, compatible casts and parameter context."
+    post = [
+        "Fold unquoted identifiers, preserve quoted case, honor aliases and search_path, distinguish unknown columns from ambiguous references and re-resolve prepared names on path or catalog changes.",
+        "Distinguish untyped string literals, typed text and unbound parameters. Resolve overloaded operators by available implicit conversions, not general string coercion. Reject unresolved or ambiguous parameter types.",
+        "Resolve common types for CASE, COALESCE, UNION, VALUES and arrays including domains, unknown inputs and nested set operations. Expose the selected result type even when every returned value is NULL or no row is returned.",
+        "Preserve integer truncation toward zero, numeric scale and rounding, overflow, special floating values, typmod enforcement, fixed character padding and differences between explicit casts and assignment."
+    ]
+    errors = {
+        arithmetic = "Preserve 22012 for division by zero and 22003 for out-of-range numeric operations."
+        conversion = "Preserve 22P02 for invalid text input, 22001 for overlength assignment and 42804 for incompatible types."
+        resolution = "Distinguish 42703 missing column, 42702 ambiguous column, 42P01 missing relation, 42883 absent operator or function, and 42P18 indeterminate parameter type."
+    }
+    preserves = [ref.invariant("sql_observations")]
+}
+
+ael.Operation(ref.component("postgres"), "expressions") {
+    title = "Evaluate typed expressions"
+    statement = "Preserve three-valued logic, short-circuit behavior, comparison semantics and type-specific boundaries across scalar and compound expressions."
+    post = [
+        "WHERE, HAVING and JOIN ON accept only true. CHECK rejects false but permits unknown. Preserve IS DISTINCT FROM, NULLIF, IN and NOT IN with NULL, ANY and ALL over empty or nullable arrays, and row comparisons.",
+        "Preserve CASE and COALESCE evaluation of necessary alternatives without promising left-to-right evaluation of general Boolean expressions or suppressing planning-time errors.",
+        "Preserve multibyte length versus byte length, collation-sensitive comparisons, bytea round trips, UUID normalization, array lower bounds, slices, NULL elements and out-of-range reads.",
+        "For JSONB preserve JSON null versus SQL NULL, missing field and path results, normalized duplicate keys, containment and array indexing. Match text extraction separately from JSONB extraction.",
+        "Distinguish local timestamps and instants. Use the active TimeZone for conversions, date boundaries and DST transitions. Preserve interval arithmetic, transaction-stable time and statement-stable time. Fix variable inputs or compare relations rather than absolute clocks."
+    ]
+    preserves = [ref.invariant("sql_observations")]
+}
+
+ael.Operation(ref.component("postgres"), "relational") {
+    title = "Compose relational operators"
+    statement = "Apply PostgreSQL cardinality, ordering and duplicate rules across joins, subqueries, set operations, grouping and windows."
+    post = [
+        "Keep duplicate matches and null-extension in outer joins. ON and WHERE predicates are not interchangeable. Preserve USING column merging, LATERAL correlation, empty scalar subqueries and 21000 for multiple scalar rows.",
+        "Preserve duplicate counts for ALL variants of UNION, INTERSECT and EXCEPT. Follow PostgreSQL precedence, parentheses, DISTINCT and DISTINCT ON with an ordered first row.",
+        "Group NULLs together, distinguish count(*) and count(expression) and preserve empty aggregate values. Support aggregate FILTER, DISTINCT and ordered aggregate inputs.",
+        "For windows honor PARTITION BY, peer ties, rank versus dense_rank, default frames and explicit ROWS, RANGE and GROUPS boundaries. Window ordering alone does not impose final output order.",
+        "Preserve default and explicit NULL ordering. LIMIT NULL is unbounded, OFFSET NULL is zero. Reject negative LIMIT with 2201W and negative OFFSET with 2201X. Test deterministic slices with a total order.",
+        "Preserve recursive CTE termination and deduplication rules, and data-modifying CTE visibility through RETURNING. Do not assume an execution order between sibling writers."
+    ]
+    preserves = [ref.invariant("sql_observations"), ref.invariant("index_equivalence")]
+}
+
+ael.Operation(ref.component("postgres"), "write_effects") {
+    title = "Check complete statement outcomes"
+    statement = "Preserve statement atomicity, row counts, returned values and subsequent session usability, including after constraint or protocol errors."
+    post = [
+        "For UPDATE FROM with multiple source matches, allow one legal matching row per target, checking returned and persisted values together. DELETE USING must not delete a single target twice.",
+        "Test defaults, generated and identity columns, ordinary UNIQUE with NULLs and NULLS NOT DISTINCT, immediate and deferred checks, cascades, and failed multi-row statements. Earlier rows of a failed statement cannot survive.",
+        "Preserve the exact frontend message boundary. Multiple statements in one simple Query share an implicit block unless explicitly divided by transaction control. Stop at the first error even if a later command is ROLLBACK.",
+        "Extended Parse accepts one statement. Verify typed parameters, Bind formats and recovery at Sync. Inspect ReadyForQuery I, T or E independently of whether rows were returned."
+    ]
+    preserves = [ref.invariant("sql_observations")]
+}
+
+ael.Flow("pg_reference") {
+    title = "Record reference observations"
+    statement = "Keep deterministic SQL transcripts and synchronized session schedules reproducible on the pinned PostgreSQL reference server."
+    mode = "pipeline"
+    steps = [
+        "Start a fresh UTF-8 cluster in C locale with UTC time. Run formal/postgres/queries.jsonl in order on one session. Each entry is one Query message. Compare all recorded results and final transaction status.",
+        "Run formal/postgres/isolation.py on independent connections. Synchronize lock waits using observed blockers. Test both orders of each lock pair and permit either deadlock victim with the corresponding committed state.",
+        "Review any reference drift before replacing expectations. On the product replay identical workloads on equivalent fresh data and preserve failures separately. Passing the reference alone cannot establish product compatibility."
+    ]
+    satisfies = [ref.requirement("pg_semantics"), ref.requirement("pg_isolation")]
+}
+
+impl.Bind(ref.flow("pg_reference")) {
+    verified_by = [
+        impl.file("tools/postgres", purpose = "Create the disposable PostgreSQL cluster and run all reference checks."),
+        impl.file("formal/postgres/queries.jsonl", purpose = "Freeze the SQL, text results, column metadata, command tags, errors and transaction states observed on PostgreSQL 18.7."),
+        impl.file("formal/postgres/queries.py", purpose = "Replay each simple Query and compare every response before ReadyForQuery."),
+        impl.file("formal/postgres/isolation.py", purpose = "Check lock matrices, synchronized transactions, timeout effects, cancellation and extended query bindings on PostgreSQL.")
+    ]
+}
+
+ael.Component("postgres_reference") {
+    title = "PostgreSQL reference harness"
+    statement = "Replay deterministic SQL and synchronized schedules on a disposable PostgreSQL cluster independently of the product server."
+    runtime = "python_psycopg"
+}
+
+impl.Bind(ref.component("postgres_reference")) {
+    owns = [impl.glob("formal/postgres/**")]
+}

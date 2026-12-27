@@ -1,6 +1,6 @@
 # Zerolith DB
 
-[Phase 1 確認用仕様（日本語）](docs/phase-1.md)
+[Phase 1 確認用仕様（日本語）](docs/phase-1.md) · [PostgreSQL互換性の詳細と実測例](docs/postgres-compatibility.md)
 
 Zerolith DB targets a self-hosted, branchable PostgreSQL-compatible database
 written in Blood. The repository currently contains specifications, formal models
@@ -12,6 +12,8 @@ Rust is used for independent checks. The commands below run those checks.
 | AEL source | Contract | Current evidence |
 | --- | --- | --- |
 | [Phase 1](.ael/phase1.k) | Release scope, library boundaries and end-to-end acceptance scenarios. | Planned product checks. |
+| [Query semantics](.ael/semantics.k) | Results, types, errors and transaction status per frontend message. | [Simple Query transcripts](formal/postgres/queries.jsonl) from PostgreSQL 18.7. |
+| [Isolation and locks](.ael/isolation.k) | Four isolation names, lock conflicts, rechecks and timeout behavior. | [Reference schedules](formal/postgres/isolation.py) on independent connections. |
 | [PostgreSQL](.ael/postgres.k) | Wire sessions, SQL, catalogs, privileges and nine client workflows. | Reference server only. |
 | [Agent workspaces](.ael/control.k) | Tenant isolation, CLI, API, branch grants, TTL, request replay and activity. | Pending integration checks. |
 | [Storage](.ael/storage.k) | Versioned WAL, immutable sorted runs, range reads and cache eviction. | Pending physical storage tests. |
@@ -28,7 +30,7 @@ need separate integration tests.
 ## Start here
 
 Use an unprivileged account on x86-64 Linux with Git and Nix (flakes and nix-command enabled).
-The first setup needs network access. The flake provides AEL, Lean, TLC, PostgreSQL,
+The first setup needs network access. The flake provides AEL, Lean, TLC, PostgreSQL, Python with Psycopg,
 Rustup, Verus, cargo-fuzz, cargo-mutants and lint tools. Rustup installs the toolchains under your account.
 Kani downloads its own compiler and CBMC bundle on first use.
 
@@ -47,6 +49,21 @@ The checks can also run independently.
 | `tools/verify quick` | AEL bindings and pins, shell and workflow lint, Rust formatting and Clippy, Lean proofs and generated cases, TLC, Rust tests, PostgreSQL |
 | `tools/verify proofs` | Verus proves the postcondition directly on Rust’s `visible` function. Kani checks it for all optional byte values. Miri runs the vector test and its parser. |
 | `tools/verify mutations` | cargo-mutants replaces the return value of `visible` in temporary copies and runs the tests. See `mutants.out/` for results. |
+
+## PostgreSQL reference
+
+Run `nix develop -c tools/postgres` to check the oracle alone. This also runs
+in `quick`. The disposable cluster listens on a private Unix socket. The
+reference uses UTF-8, C locale and UTC. Each line in the transcript contains
+one simple Query message, its ordered responses and the resulting connection
+state. Fields record name, built-in type OID and type modifier. A JSON null
+represents SQL NULL. Keep statement boundaries and compare exact rows only
+when the workload determines them. The separate session tests include all
+ordered table and row lock pairs, concurrent writes and extended bindings.
+
+Review reference changes against the pinned PostgreSQL server before repinning.
+The fixture never replaces its expectations on a test run. Record candidate
+results separately once the Blood server exists.
 
 ## Faults and replay
 

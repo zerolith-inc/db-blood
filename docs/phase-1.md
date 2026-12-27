@@ -72,6 +72,8 @@ zerolith branch diff main trial --json
 
 ## 3. PostgreSQLで使っている何が動くか
 
+[互換性の詳細とPostgreSQL実機での確認例](postgres-compatibility.md)に、分離レベル別の読み取り結果、ロック待ち、エラー後の状態、クエリの型と値をまとめました。アプリから見える挙動は原則としてPostgreSQL 18に合わせます。大きなトレードオフが生じる場合は、互換性を変更する前に判断を仰ぎます。
+
 | 利用先 | Phase 1で合格させる操作 |
 | --- | --- |
 | psql | テーブル作成、パラメータ付き読み書き、重複エラーからの復帰、表定義の表示 |
@@ -81,7 +83,7 @@ zerolith branch diff main trial --json
 
 - **SQL**　各種JOIN、集計、ウィンドウ関数、再帰CTE、サブクエリ、UPSERT、RETURNING、スキーマ変更、複合索引、主キー・外部キー・一意性・CHECK・NOT NULLを扱います。
 - **型**　整数、浮動小数、NUMERIC、文字列、真偽値、バイナリ、UUID、日時、JSONB、配列などが対象です。値の型、NULL、文字表現とバイナリ表現を照合します。
-- **トランザクション**　標準はREAD COMMITTEDで、通常の読み取りは文ごとに状態を確定します。SERIALIZABLE、行ロック、SAVEPOINT、DDLのロールバックも対象です。競合で再試行が必要なら呼び出し元へ通知します。連番の払い出しはロールバックしても戻りません。
+- **トランザクション**　標準はREAD COMMITTEDで、通常の読み取りは文ごとに状態を確定します。READ UNCOMMITTED、REPEATABLE READ、SERIALIZABLE、行ロック、SAVEPOINT、DDLのロールバックも対象です。競合で再試行が必要なら呼び出し元へ通知します。通常の採番はロールバックしても戻りません。新規作成・再開始したシーケンスは例外です。
 - **互換性の判定**　同じ初期状態と操作で、PostgreSQL 18と結果、型、件数、エラーコード、トランザクションの状態、最終データを比較します。対応していない機能や分離レベルは明示的に拒否します。
 
 [SQLとクライアント別の条件](../.ael/postgres.k) ／ [トランザクションと競合](../.ael/transactions.k)

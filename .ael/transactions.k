@@ -12,20 +12,20 @@ ael.Component("transactions") {
     title = "Transaction visibility"
     statement = "Transactions bind to one tenant, database and branch identity and keep tentative changes private."
     uses = [ref.component("commit"), ref.component("storage")]
-    satisfies = [ref.requirement("read_committed"), ref.requirement("serializable")]
-    preserves = [ref.invariant("statement_view"), ref.invariant("atomic_batch"), ref.invariant("serial_execution")]
+    satisfies = [ref.requirement("read_committed"), ref.requirement("serializable"), ref.requirement("pg_isolation")]
+    preserves = [ref.invariant("statement_view"), ref.invariant("atomic_batch"), ref.invariant("serial_execution"), ref.invariant("lock_compatibility")]
 }
 
 ael.Invariant("statement_view") {
     title = "Stable statement view"
-    statement = "At READ COMMITTED a live scan chooses the newest reachable committed version at statement start unless a private write overrides it."
+    statement = "At READ COMMITTED a live scan chooses the newest reachable committed version at execution snapshot acquisition unless a private write overrides it."
     scope = [ref.component("transactions")]
-    description = "Each ancestor is bounded by the corresponding fork version. A visible tombstone ends lookup. A statement never mixes two snapshots."
+    description = "Each ancestor is bounded by the corresponding fork version. A visible tombstone ends lookup. A relation lock wait before execution can precede snapshot acquisition. Ordinary snapshot reads exclude volatile effects, sequences and the post-wait rechecks of locking or modifying commands."
 }
 
 ael.Invariant("atomic_batch") {
     title = "Atomic transaction visibility"
-    statement = "Other transactions see all committed effects of a transaction together and never see rolled-back changes."
+    statement = "Transactional row, index and catalog effects become visible atomically. Abort publishes none of these changes. Ordinary allocations on shared sequences are independent. A private creation or restart is transactional."
     scope = [ref.component("transactions"), ref.component("commit")]
 }
 
@@ -98,7 +98,7 @@ ael.Requirement("serializable") {
 
 ael.Invariant("serial_execution") {
     title = "Serializable committed histories"
-    statement = "Committed SERIALIZABLE transactions on one branch admit an equivalent serial execution including predicates, absent rows and constraints."
+    statement = "Transactional reads and writes of committed SERIALIZABLE transactions on one branch admit a serial execution including predicates, absent rows and constraints."
     scope = [ref.component("transactions")]
     description = "Check histories where all participating transactions use SERIALIZABLE. Never infer whole-transaction serializability from the single-key register check."
 }
@@ -107,7 +107,7 @@ ael.Operation(ref.component("transactions"), "begin") {
     title = "Transaction options and lifetime"
     statement = "Start explicit transactions with BEGIN or START TRANSACTION and use implicit transactions for commands outside a block."
     post = [
-        "Default to READ COMMITTED. Honor explicit SERIALIZABLE, READ ONLY and READ WRITE. Report the effective settings through SHOW.",
+        "Default to READ COMMITTED. Honor all four isolation names, READ ONLY and READ WRITE. SHOW preserves the requested isolation name, including READ UNCOMMITTED.",
         "Reject unsupported isolation requests and illegal mid-transaction changes explicitly. Never execute a requested stronger mode as READ COMMITTED.",
         "At SERIALIZABLE keep a stable transaction view plus private changes. Detect nonserializable histories including write skew and phantoms before reporting success."
     ]
@@ -131,9 +131,9 @@ ael.Operation(ref.component("transactions"), "savepoint") {
 ael.Operation(ref.component("transactions"), "allocate") {
     title = "Branch-local sequence values"
     calls = [ref.component("commit").operation("publish")]
-    statement = "Allocation on an existing sequence is visible to concurrent users of the same branch and survives rollback of the calling transaction."
-    description = "Order nextval and setval on an existing sequence independently of the caller's row transaction. Persist this position in WAL before reporting allocation. Fork, pin and recovery include allocations through their cut even if the allocating transaction later aborts. A new sequence created in a private catalog becomes public only at commit."
-    post = ["Compare nextval, currval, setval, defaults and failed inserts with PostgreSQL within one branch. Existing sequence allocations are excluded from transactional rollback and row diffs. Gaps and independent child allocation are legal. Reject changes to persistent sequences on read-only views with 25006."]
+    statement = "Ordinary allocation on a shared sequence survives rollback. A newly created or transactionally restarted sequence stays private until commit."
+    description = "Order nextval and setval on the current public sequence independently of the caller's row transaction. Persist this position in WAL before reporting allocation. Fork, pin and recovery include allocations through their cut even if the allocating transaction later aborts. For a sequence created or restarted in the open transaction, publish the new state and its allocations only with that transaction. Abort restores the prior public state but does not rewind session-local currval."
+    post = ["Compare nextval, currval, setval, defaults and failed inserts with PostgreSQL within one branch. ALTER SEQUENCE RESTART is transactional and blocks competing allocation until resolution. Exclude sequence allocations from row diffs. Gaps and independent child allocation are legal. Reject changes to persistent sequences on read-only views with 25006."]
 }
 
 impl.Bind(ref.invariant("serial_execution")) {

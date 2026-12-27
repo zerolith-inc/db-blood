@@ -23,6 +23,7 @@
       devShells.${system}.default = pkgs.mkShell {
         packages = with pkgs; [
           ael rustup lean4 tlaplus postgresql_18 cargo-mutants cargo-fuzz
+          (python3.withPackages (p: [ p.psycopg ]))
           jq (pkgs.callPackage ./nix/verus.nix { })
           git curl cacert patchelf shellcheck actionlint
         ];

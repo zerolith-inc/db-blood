@@ -20,14 +20,14 @@ ael.Component("postgres") {
     statement = "Plan and execute SQL against the connected branch's transactional catalog, rows and indexes."
     implements = [ref.interface("pgwire")]
     uses = [ref.component("control"), ref.component("transactions")]
-    satisfies = [ref.requirement("postgres_clients"), ref.requirement("read_committed"), ref.requirement("sql_surface")]
+    satisfies = [ref.requirement("postgres_clients"), ref.requirement("read_committed"), ref.requirement("sql_surface"), ref.requirement("pg_semantics")]
     preserves = [ref.invariant("sql_observations"), ref.invariant("index_equivalence")]
 }
 
 ael.Invariant("sql_observations") {
     title = "Client-visible SQL behavior"
     statement = "For a supported workload on equivalent initial data, result values, types, affected counts, transaction status, SQLSTATE and final logical state match the PostgreSQL oracle."
-    description = "Compare complete unordered results as multisets. Respect explicit ordering and permit ties. For LIMIT or OFFSET require a total order for exact comparison or validate membership in the allowed slices. Compare concurrent outcomes against legal schedules."
+    description = "Compare complete unordered results as multisets. Preserve duplicate multiplicities. Respect ordering with ties, accounting for values changed after sorting during locking waits. For LIMIT or OFFSET require a total order for exact comparison or validate membership in the allowed slices. Compare concurrent outcomes against legal schedules."
     scope = [ref.component("postgres")]
 }
 
@@ -55,7 +55,7 @@ ael.Operation(ref.component("postgres"), "execute") {
         ref.component("transactions").operation("commit"), ref.component("transactions").operation("rollback")
     ]
     post = [
-        "At READ COMMITTED, SELECT FOR UPDATE waits and rechecks the latest qualifying row. At SERIALIZABLE, conflicting changes since snapshot acquisition can require 40001. Retain locks through transaction end unless released by savepoint rollback.",
+        "At READ COMMITTED, SELECT FOR UPDATE waits and rechecks the latest qualifying row. At REPEATABLE READ and SERIALIZABLE, conflicting changes since snapshot acquisition can require 40001. Retain locks through transaction end unless released by savepoint rollback.",
         "Enforce constraints against concurrent changes. Publish transactional DDL with its catalog, index and row changes or roll back the entire batch.",
         "Expose branch-local metadata through pg_catalog and information_schema consistent with the transaction view."
     ]
@@ -103,7 +103,7 @@ ael.Operation(ref.component("postgres"), "migrate") {
         "Cover ordinary and unique multi-column B-tree indexes with equality, range and ordered scans. A new index becomes usable only when complete at publication.",
         "CREATE, ALTER and DROP update dependent metadata atomically. Enforce dependency checks, RESTRICT and explicit CASCADE. Validate existing rows before making a constraint visible.",
         "Support INSERT with multiple VALUES or SELECT, UPDATE FROM, DELETE USING, RETURNING and ON CONFLICT DO NOTHING or DO UPDATE against a unique arbiter.",
-        "Enforce immediate foreign keys on both sides, including NO ACTION, RESTRICT, CASCADE, SET NULL and SET DEFAULT. Check the same invariants after conflict waits."
+        "Enforce immediate and deferrable foreign keys on both sides, including NO ACTION, RESTRICT, CASCADE, SET NULL and SET DEFAULT. Check the same invariants after conflict waits."
     ]
     errors = {
         invalid_data = "Compare invalid conversions, NOT NULL, CHECK, unique and referential violations with PostgreSQL. A failed migration leaves no partial catalog or backfill after rollback."
