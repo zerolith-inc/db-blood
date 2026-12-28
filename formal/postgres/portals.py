@@ -142,6 +142,18 @@ class Portals(unittest.TestCase):
                           PARSED, BOUND, row(b"1"), row(b"2"), SUSPENDED,
                           row(b"3"), complete("SELECT 1"))
 
+    def test_bind_fixes_own_write_boundary(self):
+        self.command("BEGIN", "BEGIN", b"T")
+        self.command("CREATE TEMP TABLE items(k bigint)", "CREATE TABLE", b"T")
+        self.command("INSERT INTO items VALUES(1)", "INSERT 0 1", b"T")
+        self.sync(parse("", "SELECT * FROM items ORDER BY k") + bind("", ""), PARSED, BOUND, status=b"T")
+        # A separate portal is necessary: nonempty Simple Query and a
+        # second unnamed Bind each replace the unnamed SELECT portal.
+        self.sync(parse("", "INSERT INTO items VALUES(2)") + bind("writer", "") + execute("writer"),
+                  PARSED, BOUND, complete("INSERT 0 1"), status=b"T")
+        self.sync(execute("") + execute(""), row(b"1"), complete("SELECT 1"), complete("SELECT 0"), status=b"T")
+        self.command("ROLLBACK", "ROLLBACK")
+
     def test_unlimited_and_empty(self):
         self.sync(parse("", SERIES) + bind("", "") + execute(""),
                   PARSED, BOUND, row(b"1"), row(b"2"), row(b"3"), complete("SELECT 3"))

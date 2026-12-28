@@ -187,6 +187,86 @@ def rebind(exchange, observer):
              wire["row"](b"1", None, None), wire["complete"]("SELECT 1"), idle)
 
 
+def portal_lifetime(exchange, observer):
+    sql = "SELECT * FROM views ORDER BY k"
+    execute(observer, "CREATE TABLE views(k bigint PRIMARY KEY, v text)", {"tag": "CREATE TABLE"})
+    execute(observer, "INSERT INTO views VALUES(1,NULL)", {"tag": "INSERT 0 1"})
+    oid = execute(observer, sql, dict(tag="SELECT 1", fields=FIELDS, rows=BASE[:1])).ftable(0)
+    columns = frames["columns"](oid)
+    parse, bind = wire["parse"]("", sql), wire["bind"]("", "")
+    describe, fetch = wire["describe"](b"P", ""), wire["execute"]("")
+    close, closed = wire["close"](b"P", ""), wire["CLOSED"]
+    parsed, bound, no_data = wire["PARSED"], wire["BOUND"], wire["NO_DATA"]
+    sync, flush = wire["message"](b"S"), wire["message"](b"H")
+    idle, active, failed = (b"Z", b"I"), (b"Z", b"T"), (b"Z", b"E")
+    complete, row = wire["complete"], wire["row"]
+    first, second, third = row(b"1", None), row(b"2", b""), row(b"3", b"x")
+    missing = b"E", [b"C34000"]
+    empty = b"I", b""
+
+    def query(text):
+        return wire["message"](b"Q", wire["string"](text))
+
+    def begin():
+        exchange(query("BEGIN"), complete("BEGIN"), active)
+
+    # Describe after Execute must not turn COMMIT into a silent rollback.
+    begin()
+    insert = wire["parse"]("", "INSERT INTO views VALUES(2,'')") + bind + fetch
+    exchange(insert + sync, parsed, bound, complete("INSERT 0 1"), active)
+    exchange(parse + bind + sync, parsed, bound, active)
+    exchange(fetch + sync, first, second, complete("SELECT 2"), active)
+    exchange(describe + sync, columns, active)
+    exchange(fetch + describe + fetch + sync, complete("SELECT 0"), columns, complete("SELECT 0"), active)
+    exchange(query("COMMIT"), complete("COMMIT"), idle)
+    execute(observer, sql, dict(tag="SELECT 2", fields=FIELDS, rows=BASE))
+    exchange(describe + sync, missing, idle)
+
+    # Replace a still-bound reader. Parse and Describe statement may look
+    # at newer catalog versions but cannot advance or refresh that reader.
+    begin()
+    exchange(parse + sync, parsed, active)
+    execute(observer, "INSERT INTO views VALUES(3,'x')", {"tag": "INSERT 0 1"})
+    exchange(bind + sync, bound, active)
+    execute(observer, "UPDATE views SET v='new' WHERE k=3", {"tag": "UPDATE 1"})
+    exchange(wire["describe"](b"S", "") + describe + describe + fetch + sync,
+             wire["parameters"](), columns, columns, columns, first, second, third, complete("SELECT 3"), active)
+    exchange(bind + sync, bound, active)
+    execute(observer, "DELETE FROM views WHERE k=3", {"tag": "DELETE 1"})
+    exchange(bind + flush, bound)
+    execute(observer, "INSERT INTO views VALUES(4,NULL)", {"tag": "INSERT 0 1"})
+    exchange(wire["close"](b"S", "") + fetch + sync, closed, first, second, complete("SELECT 2"), active)
+    exchange(parse + bind + close + close + bind + sync, parsed, bound, closed, closed, bound, active)
+    exchange(query(""), empty, active)
+    exchange(fetch + sync, first, second, row(b"4", None), complete("SELECT 3"), active)
+    exchange(query("ROLLBACK"), complete("ROLLBACK"), idle)
+    exchange(fetch + sync, missing, idle)
+
+    # An implicit unit also starts the SELECT at Bind, even without Sync.
+    exchange(parse + bind + flush, parsed, bound)
+    execute(observer, "DELETE FROM views WHERE k=4", {"tag": "DELETE 1"})
+    exchange(fetch + fetch + sync, first, second, row(b"4", None), complete("SELECT 3"), complete("SELECT 0"), idle)
+    exchange(bind + close + fetch + sync, bound, closed, missing, idle)
+    exchange(wire["parse"]("", "") + bind + fetch + fetch + sync, parsed, bound, empty, empty, idle)
+
+    begin()
+    exchange(wire["parse"]("", "DELETE FROM views") + bind + fetch + describe + sync,
+             parsed, bound, complete("DELETE 2"), no_data, active)
+    exchange(fetch + sync, (b"E", [b"C55000"]), failed)
+    exchange(describe + sync, no_data, failed)
+    exchange(query("ROLLBACK"), complete("ROLLBACK"), idle)
+    begin()
+    exchange(parse + bind + sync, parsed, bound, active)
+    exchange(wire["parse"]("", "SELCT") + fetch + sync, (b"E", [b"C42601", b"P1"]), failed)
+    exchange(describe + sync, (b"E", [b"C25P02"]), failed)
+    exchange(query("ROLLBACK"), complete("ROLLBACK"), idle)
+
+    # Leave both a staged deletion and an unexecuted SELECT for Terminate.
+    begin()
+    exchange(query("DELETE FROM views"), complete("DELETE 2"), active)
+    exchange(parse + bind + sync, parsed, bound, active)
+
+
 def transcript(conn, observer, oid):
     # Split Describe / Execute / Sync with Flush. Reading the next response
     # also detects a premature ReadyForQuery or duplicate RowDescription.
@@ -236,6 +316,7 @@ def transcript(conn, observer, oid):
         parse_analysis(exchange, run, observer)
         bind_casts(exchange, run, observer)
         rebind(exchange, observer)
+        portal_lifetime(exchange, observer)
         conn.finish()
         check("after Terminate", reader.read(1), b"")
 
@@ -263,6 +344,7 @@ def scenario(dsn, reference):
         finally:
             conn.finish()
         readback(observer, BASE + [["3", "猫"]])
+        execute(observer, "SELECT * FROM views ORDER BY k", dict(tag="SELECT 2", fields=FIELDS, rows=BASE))
 
 
 if __name__ == "__main__":
