@@ -1,6 +1,6 @@
 # トランザクション競合の再現手順
 
-[既存の分離レベル・ロック行列](../formal/postgres/isolation.py)を補う、PostgreSQL 18.7 の固定スケジュール40本です。[AEL の合格条件](../.ael/contention.k)と[実行する SQL](../formal/postgres/contention.py)を対応させています。
+[既存の分離レベル・ロック行列](../formal/postgres/isolation.py)を補う、PostgreSQL 18.7 の固定スケジュール43本です。[AEL の合格条件](../.ael/contention.k)と[実行する SQL](../formal/postgres/contention.py)を対応させています。
 
 ## 読み方
 
@@ -25,6 +25,9 @@
 | `release_ownership` | 外側・内側・RELEASE 後にロックだけの取得や更新を行う18通りで、待機対象の XID と外側への巻き戻し後の再開時点を照合します。 |
 | `compatible_row_reader` | A の FOR KEY SHARE に対して B が FOR UPDATE を待っていても、C の FOR SHARE は NOWAIT、SKIP LOCKED、通常のいずれでも 10 を取得します。C が表の ACCESS SHARE を持ち D が ACCESS EXCLUSIVE を待つ場合も確認します。 |
 | `first_conflicting_xid` | A と B が行1を SHARE で持ち、B は行2で C を待ちます。C が行1を要求すると待ち先は A だけです。B を取り消すと循環は起きず、先に A を終了すると B と C の一方だけが `40P01` を受けます。 |
+| `row_xid_order` | 行1で共存できる A、B の6組と、片方以上に競合する C の要求を組み合わせた13通りを検査します。A が先に行1を取得する順に固定し、B が事前に行2をロックする場合も加えた計26通りで、C は競合する保持者のうち XID が先に割り当てられた側を待ちます。両方に競合すれば、その終了後にもう一方を待ちます。 |
+| `reversed_share_cycle` | B が行3をロックした後、行1を A、B の順に SHARE で取得します。B が行2で C を待つと、行1を更新する C は B を待ち、A が SHARE を保持したまま B、C の一方が `40P01` を受けます。B の中断時は C が改めて A を待ちます。 |
+| `released_row_relock` | 内側の行ロックを RELEASE して外側で再取得する16組に、競合するロック要求を組み合わせた50通りと非キー更新15通りを検査します。弱い6組と同等4組では B が最上位 XID を待ち、外側の ROLLBACK TO 後も待つ間に C の新規 FOR UPDATE NOWAIT は通ります。強い6組では B が外側のサブトランザクションを待ち、ROLLBACK TO で再開します。 |
 | `released_row_modes` | 行ロックの競合10組それぞれで、内側の RELEASE 後に待ち始めた B が外側の ROLLBACK TO を越えて A の最上位 XID を待つことを確認します。 |
 | `long_tuple_queue` | 行1で C→F→B→A の順に待ち、C は行2を保持します。別表で A→E→D が成立し、D が行2を要求します。A が E より先に進んでも、行1は B、F、C の順で取得します。 |
 | `row_holder_recheck` | 行1を SHARE で持つ A を B が待ち始めた後、C が SHARE を取得し、行2で B を待ちます。A の終了で B の待ち先が C に変わり、初めて循環が成立します。B・C の一方だけが `40P01` を受けます。 |
@@ -77,5 +80,7 @@
 - REPEATABLE READ と SERIALIZABLE は最初の文で時点を固定します。SERIALIZABLE の書き手は確定時に、空の範囲も含めて読み取ったキーの更新を調べます。競合すると取引全体を取り消します。この判定は保守的で、PostgreSQL が許す直列化可能な履歴でも再試行が必要になる場合があります。
 - 書き手はキーのロックを要求し、待機時は同じ引数で再開します。取得した時点の値で更新式を計算できます。SAVEPOINT 後の取消、同名の再利用、ロックと更新の取得元によって内側の RELEASE 後の待ち先が変わる18通り、待機の取消による先行書き込みの解放を検査します。
 - 実ディスク上で、親の書き込み中に子を分岐して同じキーに別の値を確定します。終了時の未確定更新が再起動後に見えず、親子の確定済みの行だけが残ることを確認します。
+
+[ロック管理の試験](../pkg/locks/manager_tests.blood)では、保持者の片方ずつを別の行で待たせ、循環が成立するかどうかで上記26通りの待ち先を識別します。再取得の50通りでは、ROLLBACK TO 後の再試行と新しい NOWAIT の結果を照合します。非キー更新15通りの SQL は PostgreSQL 側で検査します。
 
 ロック管理単体では行4モードと表8モードを検査し、取引からの書き込みには行の UPDATE モードを使います。SQL のロック選択、待機後の述語評価、制約、タイムアウト、接続の応答は後続の検証対象です。
