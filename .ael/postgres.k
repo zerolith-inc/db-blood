@@ -82,6 +82,7 @@ impl.Bind(ref.invariant("sql_observations")) {
         impl.file("pkg/executor/namespace_tests.blood", purpose = "Reject implicit catalog collisions before publication, excessive columns and mismatched operator types at their source."),
         impl.file("formal/postgres/relations.py", purpose = "Check the built-in relations that precede public tables in the pinned default search path."),
         impl.file("pkg/executor/index_size_tests.blood", purpose = "Check PostgreSQL compressed and uncompressed B-tree boundaries, diagnostic names, rollback and backfill retry."),
+        impl.file("formal/postgres/tuple_limits.py", purpose = "Replay PostgreSQL heap and B-tree size boundaries including PGLZ, diagnostic names and transaction rollback."),
         impl.file("formal/postgres/local_server.py", purpose = "Check the exact Simple Query sequence and observations, including transaction state after errors and effects visible on reconnect."),
         impl.file("formal/postgres/parser.jsonl", purpose = "Distinguish parse failures from later errors by checking whether a leading statement ran on PostgreSQL 18.7."),
         impl.file("pkg/parser/parser_tests.blood", purpose = "Parse whole Query messages from the PostgreSQL transcripts, check statement counts and character positions, and retain owned diagnostics."),
