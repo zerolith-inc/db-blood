@@ -84,6 +84,7 @@ impl.Bind(ref.component("transactions")) {
 
 impl.Bind(ref.invariant("statement_view")) {
     verified_by = [
+        impl.file("pkg/transactions/portal_retry_tests.blood", purpose = "Retain the bound private prefix for point reads and scans after a portal row wait."),
         impl.file("pkg/executor/planning_tests.blood", purpose = "Compare two reads inside a SQL transaction before and after another transaction publishes its update."),
         impl.file("pkg/transactions/allocation_tests.blood", purpose = "Keep private locator reservations disjoint from concurrent exclusive edits, including rollback and publication."),
         impl.file("pkg/executor/contention_tests.blood", purpose = "Compare SQL row waits, predicate rechecks, primary-key contention and reverse-order publication of distinct inserts through recovery."),
@@ -96,6 +97,7 @@ impl.Bind(ref.invariant("statement_view")) {
 
 impl.Bind(ref.invariant("atomic_batch")) {
     verified_by = [
+        impl.file("pkg/transactions/portal_retry_tests.blood", purpose = "Publish all completed writes across a portal retry and discard only the unfinished attempt."),
         impl.file("pkg/executor/expiry_tests.blood", purpose = "Abort private writes and release the session transaction even if deadline synchronization fails during rollback or resume."),
         impl.file("pkg/executor/origin_tests.blood", purpose = "Keep the OID allocator independent of transactional catalog changes across abort and restart."),
         impl.file("pkg/executor/publication_tests.blood", purpose = "Keep both parallel CREATE INDEX results after reopening, reject duplicate tables promptly and report branch retirement as rollback."),

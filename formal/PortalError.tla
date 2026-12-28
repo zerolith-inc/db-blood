@@ -25,16 +25,17 @@ SimpleFailure == /\ tx = "T" /\ ~discard /\ tx' = "E" /\ discard' = FALSE
                               THEN "command" ELSE portal
 
 \* A Parse or lookup error leaves the descriptor. A planning failure
-\* follows replacement but precedes the command tag. Formats are checked
+\* follows replacement but precedes the command tag. A read-only locking
+\* SELECT fails during Bind after the tag but before row setup. Formats are checked
 \* after the row descriptor exists. Execute errors follow successful Bind.
 Fail == /\ ~discard /\ tx # "I"
         /\ action' \in IF tx = "T" THEN {"parse", "lookup", "plan", "formats",
-                                         "executeRows", "executeCommand"}
+                                         "lockStart", "executeRows", "executeCommand"}
                        ELSE {"parse", "lookup"}
         /\ tx' = "E" /\ discard' = TRUE /\ reply' = "error"
         /\ portal' = CASE action' = "plan" -> "empty"
                         [] action' \in {"formats", "executeRows"} -> "rows"
-                        [] action' = "executeCommand" -> "command"
+                        [] action' \in {"lockStart", "executeCommand"} -> "command"
                         [] OTHER -> IF tx = "T" /\ portal = "end" THEN "command" ELSE portal
 
 Skip == /\ discard /\ action' = "ignored" /\ reply' = "none"
@@ -72,7 +73,7 @@ FailureStage == [][/\ (action' \in {"parse", "lookup"} /\ portal = "end" /\ tx =
                          portal' = "command")
                    /\ (action' = "plan" => portal' = "empty")
                    /\ (action' \in {"formats", "executeRows"} => portal' = "rows")
-                   /\ (action' = "executeCommand" => portal' = "command")
+                   /\ (action' \in {"lockStart", "executeCommand"} => portal' = "command")
                    /\ (action' = "execute" /\ portal \in {"command", "rows"} => reply' = "25P02")
                    /\ (action' = "execute" /\ portal = "empty" => reply' = "EmptyQueryResponse")
                    /\ (action' = "describe" /\ portal # "absent" =>

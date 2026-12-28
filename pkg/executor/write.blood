@@ -43,16 +43,21 @@ priv fn index_row(mut e: transactions.Engine, tx: u64, table: catalog.Table, ind
     }
 }
 
-priv fn resolve_values(table: catalog.Table, rows: Vec<Vec<parser.Literal>>, at: parser.Locations)
-    -> Vec<Vec<keys.Value>> fails { Diagnostic } {
+// None denotes a numeric-to-bigint cast that overflows after analysis.
+// Unknown strings, including out-of-range values, fail during analysis.
+priv fn resolve_values(table: catalog.Table, rows: Vec<Vec<parser.Literal>>, at: parser.Locations, mut params: Parameters)
+    -> Option<Vec<Vec<keys.Value>>> fails { Diagnostic } {
     // Resolve every VALUES expression before enforcing row constraints.
     let batch: Vec<Vec<keys.Value>> = []
     let range_error = false
     for row in rows {
         let offsets = at.values[batch.len()]
-        // Parse constants for this VALUES row before checking its shape
-        // or coercing unknown literals to their target column types.
-        for i in 0..row.len() { numeric_input(row[i], offsets[i])? }
+        // Transform references and constants before checking row width.
+        // Type inference and unknown-string coercion happen during assignment.
+        for i in 0..row.len() {
+            if row[i] is .Parameter(n) { check_reference(params, n, offsets[i])? }
+            else { numeric_input(row[i], offsets[i])? }
+        }
         if row.len() != rows[0].len() { fail Diagnostic { code: "42601", position: offsets[0] } }
         if row.len() > table.columns.len() {
             fail Diagnostic { code: "42601", position: offsets[table.columns.len()] }
@@ -62,20 +67,26 @@ priv fn resolve_values(table: catalog.Table, rows: Vec<Vec<parser.Literal>>, at:
             let kind = table.columns[i].kind
             // A numeric-to-bigint cast runs after unknown literals in
             // the entire VALUES list have been resolved.
-            if kind is .Bigint && row[i] is .WideInteger(_) {
+            if row[i] is .Parameter(n) {
+                values.push(resolve_parameter(mut params, n, kind, offsets[i], 0)?)
+            } else if kind is .Bigint && row[i] is .WideInteger(_) {
                 range_error = true
             } else { values.push(convert(kind, row[i], offsets[i])?) }
         }
+        // PostgreSQL resolves all references in one row before coercing
+        // them. Subsequent rows see these parameters as already typed.
+        params.inferred_in_row = []
         for _ in row.len()..table.columns.len() { values.push(.Null) }
         batch.push(move values)
     }
-    if range_error { fail Diagnostic { code: "22003" } }
-    batch
+    if range_error { return .None }
+    .Some(batch)
 }
 
-priv fn insert_rows(mut e: transactions.Engine, tx: u64, table: catalog.Table, indexes: [WriteIndex], rows: Vec<Vec<parser.Literal>>, at: parser.Locations) -> Output
+priv fn insert_rows(mut e: transactions.Engine, tx: u64, table: catalog.Table, indexes: [WriteIndex], rows: Vec<Vec<parser.Literal>>, at: parser.Locations, mut params: Parameters, mut command_started: bool) -> Output
     needs { Pglz } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
-    let batch = resolve_values(table, rows, at)?
+    let .Some(batch) = resolve_values(table, rows, at, mut params)? else { fail Diagnostic { code: "22003" } }
+    command_started = true
     let .Some(id) = e.reserve_range(tx, catalog.counter(table.name)?, batch.len())? else { fail Diagnostic { code: "54000" } }
     for values in batch {
         id += 1
@@ -90,23 +101,26 @@ priv fn insert_rows(mut e: transactions.Engine, tx: u64, table: catalog.Table, i
 }
 
 priv fn resolve_assignment(table: catalog.Table, assignment: Option<parser.Equality>, at: parser.Locations)
-    -> (u64, keys.Value) fails { Diagnostic } {
+    -> Option<(u64, keys.Value)> fails { Diagnostic } {
     let pos = 0u64
     let value = keys.Value.Null
     if assignment is .Some(set) {
         if system_column(set.column).is_some() { fail Diagnostic { code: "0A000", position: at.target } }
         pos = column(table, set.column, at.target)?
         numeric_input(set.value, at.assignment)?
-        value = convert(table.columns[pos].kind, set.value, at.assignment)?
+        let kind = table.columns[pos].kind
+        if kind is .Bigint && set.value is .WideInteger(_) { return .None }
+        value = convert(kind, set.value, at.assignment)?
     }
-    (pos, value)
+    .Some((pos, value))
 }
 
 priv fn modify(mut e: transactions.Engine, tx: u64, table: catalog.Table, indexes: [WriteIndex], predicate: Option<parser.Equality>,
-    assignment: Option<parser.Equality>, at: parser.Locations) -> Output
+    assignment: Option<parser.Equality>, at: parser.Locations, mut params: Parameters, mut command_started: bool) -> Output
     needs { Pglz } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
-    let candidates = records(mut e, tx, table, stored_filter(table, predicate, at)?, .Heap)?
-    let (pos, value) = resolve_assignment(table, assignment, at)?
+    let candidates = records(mut e, tx, table, stored_filter(table, predicate, at, mut params)?, .Heap)?
+    let .Some((pos, value)) = resolve_assignment(table, assignment, at)? else { fail Diagnostic { code: "22003" } }
+    command_started = true
     let count = 0u64
     for candidate in candidates {
         // Validate the projected tuple before attempting the physical update.
