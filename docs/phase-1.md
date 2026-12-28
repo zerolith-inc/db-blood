@@ -10,7 +10,7 @@
 
 | 場面 | 確定した仕様 | 利用上の注意 |
 | --- | --- | --- |
-| 多数のブランチが同時に重い処理を始める | 復旧とキャンセルに必要な余力を確保します。作業ブランチは通常処理の空きを使えます。競合したら、次に空いた枠は実行可能な `main` の要求に先に渡します。 | 優先順位だけで実行中の処理を打ち切りません。混雑が続くと作業ブランチの待ち時間が延びます。 |
+| 多数のブランチが同時に重い処理を始める | 復旧とキャンセルに必要な余力を確保します。作業ブランチは通常処理の空きを使えます。競合時は `main` を含む保護ブランチを優先し、接続数にかかわらずブランチごとに公平に割り当てます。 | 優先順位だけで実行中の処理を打ち切りません。混雑が続くと作業ブランチの待ち時間が延びます。 |
 | ローカルでSQLの実行中に届いたキャンセルを、ファイル記述子不足で受け付けられない | 完了したQueryの応答は返し、その接続の次のQueryは、先に届いたキャンセルを処理してから開始します。 | 別の接続は読み取りを実行できます。その完了時にも受付が止まっていれば、その接続も次のQueryは受付の回復を待ちます。送信終了時に次のQueryが未完成なら取引を取り消してロックを解放し、受信済みなら回復後に応答を返します。 |
 | 同じSimple Queryの途中で、確定直後に時計が戻り次の文を開始できない | 完了済みの応答を順に1回ずつ返し、`FATAL 57P01` で接続を閉じます。 | `COMMIT` の応答を受けた取引は確定済みです。切断時に `ReadyForQuery` は返りません。 |
 | ローカルの接続上限を引き上げる | WALとキャンセル用の空きがあれば、回復直後の接続から通常どおり認証してSQLを実行できます。 | キャンセル専用の枠しか残っていないときは通常接続に `53300` を返します。 |
@@ -64,13 +64,35 @@ zerolith branch diff main trial --json
 ### 誰が何をできるか
 
 - 実際に作業を渡すときは、管理者が `trial` の接続・読み取り・書き込み権限と対応するSQLロールを付与します。エージェントはその権限で期限付きの接続情報を取得できます。パスワードは発行時に一度だけ受け取ります。この接続情報で `main` には入れません。
-- テナントごとに複数のDBを持てます。各DBには削除・期限設定できない `main` があります。同じ名前のDBやブランチが他のテナントにあっても別物です。
+- 管理の起点はDBです。DB内のブランチと名前付きスナップショットには別々に権限を付与します。認可にはDB ID、対象の種類と不変ID、所属する範囲を使います。
 - 接続時に対象を決めます。接続中にSQLで別ブランチへ移ることはできません。削除した名前を再利用しても、古い接続、権限、操作履歴は元のIDに紐づきます。
 - 読み取り、書き込み、スキーマ変更、分岐、履歴閲覧、管理の権限を分けます。ブランチ権限の内側でSQLのロールと行単位のポリシーを適用します。
 - 認証情報とブランチに別々の有効期限を設定できます。期限切れ・権限取り消し後の新しい文やコミットは拒否します。すでに実行中の読み取りは、その取得要求の範囲で完了できます。
 - ブランチ管理はCLIと管理APIで同じ操作を使えます。期限の解除は `zerolith branch ttl trial --clear`、応答を受け取れなかった操作の照会は `zerolith request show REQUEST_ID` で行えます。エージェントIDや実行IDで確定した操作を追跡できます。パスワード、SQLの引数、行の内容は履歴に残しません。
 
 [管理APIとCLIの入出力・エラー一覧](../.ael/control.k)
+
+### 顧客ごとに本番ブランチを持つ
+
+[顧客分離の受け入れ条件](../.ael/branch_scope.k)では、アプリが顧客IDごとにDB IDと本番ブランチの不変IDの組を保存します。ブランチIDはDB内でのみ一意です。顧客台帳、組織、契約、料金プラン、配置の自動化はOSSの起動条件に含めません。DB管理者は信頼する前提です。書き込みの確定順、機器、復旧単位はDB内で共有します。処理時間からの推測防止、専用の性能や障害分離は保証しません。
+
+たとえば管理者が `main` の12版のスキーマと初期データに顧客情報が含まれないことを確認し、作成ごとにその版を承認します。以下は実装予定の操作です。
+
+```sh
+zerolith branch create A --from-template main --at 12
+zerolith branch create B --from-template main --at 12
+zerolith branch create A/staging --from A
+zerolith branch create B/staging --from B
+```
+
+- **分岐元と権限の範囲を分けます。** AとBは独立した保護済みの本番です。共通のテンプレートの権限や過去の履歴は引き継ぎません。作成後に `main` のスキーマを変更しても既存の顧客ブランチには反映されません。全顧客への一括配布はPhase 1の対象外です。通常の分岐・復元は同じ範囲に限ります。別の顧客やマスク済みデータから顧客を初期化できません。
+- **名前は親ごと、スナップショット名は分離範囲ごとに解決します。** Aだけに権限があれば、Bの有無で一覧、件数、エラー、統計、差分や再送結果が変わってはいけません。接続プールの再利用時にも照合します。
+- **保護中は削除と期限設定を拒否し、許可された通常のSQLは実行できます。** `main` は常時保護します。他は管理者が `branch protect NAME` と `branch unprotect NAME` で切り替えます。期限は保護の前に明示的に解除します。保護を外しても所属や権限は変わりません。
+- **移出入は1つの確定版に限定します。** `zerolith branch export A --at VERSION --output FILE` でスキーマ、行、索引定義、採番状態とマスクの由来を取り出します。元の権限、認証情報、履歴は含めません。`zerolith branch import NAME --input FILE` で信頼した出力を検査し、新しいDBの保護済み `main` として一括公開します。既存DBの上書きやマスクの解除はできません。
+
+管理操作の再送はDB・認証済み主体・要求IDで識別します。DB作成と移入はローカルストア・操作者・要求IDを使います。移行前の異なるテナントでDB IDが重複し得るため、旧形式は元のファイルを保持して拒否します。新形式は空の保存先で開始します。
+
+現行のBlood実装では、別の親に同名の `staging` を作ると2件目が拒否されます。顧客分離は[参照モデルでの検証段階](verification-map.md)です。実機で受け入れ試験に通るまでは顧客間の分離に利用できません。
 
 ## 2. 同時に変更した場合
 
@@ -94,6 +116,10 @@ zerolith branch diff main trial --json
 
 **過去の読み取り**ではバージョンか日時を選びます。日時ならその時刻以前の最後の確定状態を返し、同時刻はバージョン順で決めます。保持期間外やブランチ作成前の指定はエラーです。読み取り中の時点と名前を付けて保存した時点は、通常の履歴回収から保護します。
 
+通常の `SELECT` でも、`WHERE` と `ORDER BY` の列名と型は読み取り時点の表定義で確認します。`tableoid` はその表の OID です。`WHERE tableoid=NULL` は0行を返し、単一の表では `ORDER BY tableoid` の全行が同順位です。`ORDER BY xmin` は PostgreSQL と同じく `42883` になります。行の物理位置やトランザクション ID、コマンド ID の実値が必要な式は未対応で、現時点では `0A000` を返します。
+
+履歴接続では、更新や行ロックを伴う読み取りを実行する前に、保存した表定義で列名と型を確認します。例えば `WHERE ctid=1` は演算子のエラー（`42883`）、`FOR UPDATE OF public.t` は対象名の構文エラー（`42601`）です。正しく解決できた場合は読み取り専用エラー（`25006`）を返します。
+
 通常の履歴は過去参照・過去からの分岐・確定した操作履歴に適用します。初期値は経過時間で86,400秒です。ちょうど24時間前を含みます。例えば最後の更新が30時間前なら、24時間前を日時指定するとその更新後の状態が見えます。30時間前のバージョンを直接指定すると期間外です。保存済みの時点は権限のあるスナップショットIDで参照できます。
 
 保持期間を0秒にすると通常の過去参照は無効になります。現在の状態、取得済みの読み取り、子ブランチ、差分の共通祖先、名前付きスナップショット、復旧に必要なデータは引き続き保護します。期間を延ばしても回収済みの履歴は復元されません。
@@ -110,6 +136,14 @@ zerolith branch diff main trial --json
 | DBeaver | スキーマ、列、索引、外部キーの表示と行編集 |
 | sqlx、PostgreSQL JDBC | 接続プール、準備済み文、NULL・バイナリ値、ロールバック、エラー後の接続再利用 |
 | Drizzle、Prisma、SQLAlchemy＋Alembic、Django ORM、Active Record | 通常のPostgreSQL接続設定でマイグレーション、関連データ取得、作成・参照・更新・削除、一意制約違反、ロールバック、再接続 |
+
+[pgJDBC 42.7.8 の接続試験](../.ael/startup.k)は JVM が UTC のときにローカルの `main` へ接続し、`DateStyle=ISO` と `TimeZone=UTC`、ドライバーが単独で実行する `SET application_name` の反映を確認します。拡張 Query を使うプールの操作は別に判定します。
+
+Simple Query では、明示的な取引の外での `COMMIT` と `ROLLBACK` は `25P01`、取引中の再度の `BEGIN` は `25001` の警告を、それぞれの完了応答の直前に1回返します。暗黙の取引から最初の `BEGIN` へ移る際は警告しません。失敗中の `BEGIN` は `25P02` で拒否し、`COMMIT` は警告なしで `ROLLBACK` として完了します。
+
+別の2接続で、Simple Query の `SET application_name` を PostgreSQL 18.7 と照合します。1回の Query に複数の SET があっても、すべての完了応答やエラーの後、ReadyForQuery の直前に最後の有効値を1回だけ通知します。前回の通知と同じ値に戻った場合は通知しません。`DEFAULT` は接続ごとの起動値に戻します。
+
+明示トランザクション中の変更はその Query の末尾で通知します。COMMIT で値を保持し、ROLLBACK で取引前の値に戻します。途中でエラーや待機中の取消が起きると、そのエラー応答で取引前の値に戻るため、続く ROLLBACK では再通知しません。同じ Query の途中で COMMIT が成功した場合、後の文が失敗しても確定した値は残ります。ロック待ちの途中では設定値を通知せず、再開後の完了時に判定します。
 
 - **SQL**　各種JOIN、集計、ウィンドウ関数、再帰CTE、サブクエリ、UPSERT、RETURNING、スキーマ変更、複合索引、主キー・外部キー・一意性・CHECK・NOT NULLを扱います。
 - **型**　整数、浮動小数、NUMERIC、文字列、真偽値、バイナリ、UUID、日時、JSONB、配列などが対象です。値の型、NULL、文字表現とバイナリ表現を照合します。
@@ -132,13 +166,14 @@ zerolith branch diff main trial --json
 - 確定した変更はまずWALという復旧用ログに記録します。整列済みの読み取り専用ファイルを共有し、子が変更した分だけ別に保存します。S3の転送が遅れていても、必要なログを保持していれば分岐できます。
 - 応答を受け取れなかった書き込みは成功している場合があります。管理操作は同じIDで照会・再試行します。確定した重複名エラーも記録します。通常のSQLを無条件に再送すると、二重に反映される可能性があります。明示的な取引では、書き込み前に取得した追跡IDで確定結果を照会できます。証拠が失われた場合は不明と返します。
 - ディスク消失後の[外部復元](archive-gc.md)は、報告した位置で止めます。それより後の完全な WAL が残っていても取り込みません。必要なデータが欠けていれば、以前の位置に戻さず復元を拒否します。
-- [S3 の公開・復元試験](../formal/s3_restore.py)では、停止中の DB からローカルの使い捨て S3 互換サーバーへ匿名で公開します。別の書き手が先に公開した場合は更新を拒否し、応答を失った同じ公開の再送は受け入れます。チェックポイントをまたぐ競合では、先に公開された位置が[自分の履歴に含まれると確認できれば](archive-gc.md)、最新のトークンで再試行できます。元のディスクを削除した後は S3 の公開記録から復元します。
-- 同じ試験で、稼働中のエンジンが位置 12 を固定した後、S3 の PUT 応答を保留します。その間に同じエンジンで書き込み 13 を同期し、チェックポイント 14 で旧ログを回収します。転送中は 11、応答後は 12、応答を失った場合は 11 を復元し、どちらも再起動後の次の公開で 14 まで進めます。
-- 位置 13 までの WAL を含む同じデータを再取得しても、指定した位置 12 で止めます。必要な run の 404、WAL の 1 バイト不足、サーバー停止時には、同名のローカルファイルがあっても復元先を公開しません。認証付き通信、稼働中の DB サーバーからの非同期転送は別途検証します。
-- チェックポイントで古い WAL を回収した後も、公開済みの履歴を引き継いだことを確認してから外部復元の位置を進めます。以前の復元先で別の書き込みを行った場合、最新の公開トークンを渡しても公開済みの履歴を置き換えられません。古い値の回収で両者の行と時刻がすべて一致した場合も、[履歴を記録したマニフェスト](archive-gc.md)で区別し、同じ位置での再発行と次の位置への更新を拒否します。
-- [ローカルの公開記録を読む試験](../pkg/host/selector_tests.blood)では、公開先を排他ロックし、親ディレクトリを同期してから復元位置を読みます。公開処理が改名直後に停止した場合も、ロックや同期に失敗すれば位置を返しません。
+- The [S3 test](../formal/s3_restore.py) publishes from a quiescent database to an anonymous loopback server. A stale writer loses the race. An exact retry succeeds after reply loss. Across checkpoints, a writer can retry with the latest token if it [proves ancestry](archive-gc.md). Restore uses the S3 selector after source loss.
+- Quiescent publication to local storage or S3 holds the source lock and reuses one private replay directory under `.archive-v2/replay-<database hex>`. After repeated kills during verification of 12, position 11 stays restorable. A damaged WAL header, a bad final checksum or a missing manifest leaves the interrupted replay intact. A successful retry removes the replay and publishes 12. Both locations retain unrelated `.verify-*` files.
+- The running engine pins 12 while the test delays an S3 PUT reply. The same engine syncs commit 13, checkpoints at 14 and collects the old log. Restore returns 11 during the stall, 12 after a successful reply and 11 after reply loss. In both cases the reopened engine can publish 14.
+- Repeated downloads of a WAL through 13 stop at the selected position 12. A missing run, a WAL one byte short or an offline server prevents installation even with matching local files. Authenticated transport and asynchronous transfer from the running SQL server remain unverified.
+- The [manifest history](archive-gc.md) distinguishes divergent writes after old WAL collection even when the remaining rows and timestamps match. The latest token cannot authorize a divergent copy to reconfirm or advance the selected position.
+- The [local selector test](../pkg/host/selector_tests.blood) requires an exclusive destination lock and a parent directory sync before reporting a restore point. Failure of either operation prevents a result even after an interrupted rename.
 - `zerolith status` で確定済みの位置と外部復元できる位置を分けて表示します。転送障害で空き容量が足りなくなれば、復旧に必要な履歴を残して新規書き込みを制限します。
-- 一定時間使われていないDBは計算処理を休止できます。処理中のトランザクションは維持し、接続受付とログの複製は続けます。再開時に最新状態と権限を確認し、期限の切れた接続は拒否します。
+- 自動休止は任意で、既定は無効です。有効時もトランザクションを中断せず、接続受付とログの複製を続けます。再起動、リーダー交代、休止からの再開時には必ず復旧と権限の再確認を終えてから要求を通します。
 
 [コミットとリーダー交代](../.ael/commit.k) ／ [起動・休眠・S3・復旧](../.ael/host.k)
 
@@ -162,3 +197,17 @@ zerolith branch diff main trial --json
 **後続の範囲**には、自動マージ、スキーマ競合の解決、グラフ、ベクトルと全文の複合検索、型付きSDK、マネージド提供、単一DBの水平分割があります。PostgreSQLの物理ファイル、WALのバイナリ形式、C拡張の互換性もPhase 1では保証しません。
 
 [Phase 1の合格条件と試験手順](../.ael/phase1.k) ／ [検証環境](../README.md)
+
+## Standalone storage identity
+
+Start with a private, empty store. A local server records one 128-bit database
+ID in `identity.v2` (ZID2) and opens `db.v2`. Checkpoint manifests (ZJM3),
+durable heads (ZHD2) and WAL frames (ZWL2) bind replay to this database.
+A checkpoint also records a digest of its predecessor, committed WAL prefix
+and ordered blocks so converging data cannot erase a difference in history.
+The CLI journal (ZCJ2) scopes requests by database, principal and request ID.
+
+Stores and journals from the tenant-based pre-release must remain separate.
+Opening an old or mixed store fails. There is no in-place upgrade. Keep the
+original files and names intact. A fresh installation needs a new empty
+directory. The same rule applies to the destination of a cold restore.

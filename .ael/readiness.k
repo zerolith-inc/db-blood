@@ -34,10 +34,11 @@ ael.Flow("retained_index_cases") {
 }
 
 ael.Flow("decision_recovery_cases") {
-    title = "Recheck review, accounting and wake at the same decision"
+    title = "Recheck review, accounting and admission at the same decision"
     statement = "One recovered decision binds authorization, budget, audit and visible effects. Replaying a recorded outcome requires current result access."
     mode = "pipeline"
     steps = [
+        "Run every reference wake schedule. On every product race two connections with restart and leadership change, recovering one authority and rechecking grants before dispatch. Also exercise suspension and wake on hosts offering the optional timer.",
         ael.Step(ref.component("host").operation("suspend")) { action = "Keep a transaction open beyond idle expiry. Require it to remain usable and prevent suspension until it ends." },
         ael.Step(ref.component("host").operation("resume")) { action = "Race two arrivals after sleep. Require one current owner and no dispatch before complete replay and reauthorization." },
         "From a frozen report for a two-row cascade including an independently consented identity advance, race expiry, stale heads, exhausted quota, failed checks, loss of result access and a second approval. Preserve preexisting effects. Reject masked descendants.",
@@ -56,6 +57,11 @@ impl.Bind(ref.flow("preflight_cases")) {
         impl.file("formal/vectors/operations.tsv", purpose = "Require one primary schedule per qualified operation and preserve all additional operation-to-flow edges."),
         impl.file("formal/vectors/preflight.tsv", purpose = "Freeze each distinguishing failure, reference source, expected detector and candidate condition."),
         impl.file("formal/negative/rules.py", purpose = "Challenge TLC, Lean, Alloy, Z3 and native Blood in private copies."),
+        impl.file("formal/branch_scope.py", purpose = "Exercise the customer scope reference model independently from product behavior."),
+        impl.file("formal/vectors/branch_scope.tsv", purpose = "Require every distinct branch scope fault and its expected detector."),
+        impl.file("formal/BranchScope.lean", purpose = "Check the laws for scoped identity and review."),
+        impl.file("formal/ProtectedAdmission.tla", purpose = "Check protected branch service before product admission tests."),
+        impl.file("formal/ProtectedAdmission.cfg", purpose = "Select admission safety, progress and witnesses."),
         impl.file("formal/postgres/negative.py", purpose = "Mutate actual lock and Simple Query expectations on the pinned server.")
     ]
 }

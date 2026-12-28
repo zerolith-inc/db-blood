@@ -5,7 +5,7 @@ import ael.impl
 ael.Requirement("self_host") {
     title = "Self-hosted Phase 1"
     statement = "Run one Linux executable locally, with an existing S3-compatible bucket, or as a three-node replicated group with object storage. No hosted control plane is required."
-    description = "Allow idle compute to suspend automatically. Operators can distinguish the acknowledged WAL position from the independently restorable object-store position."
+    description = "Idle suspension is optional and off by default. Always verify recovery and reauthorization before serving. Operators can distinguish the acknowledged WAL position from the independently restorable object-store position."
 }
 
 ael.Decision("blood_engine") {
@@ -39,8 +39,8 @@ ael.Invariant("restorable_root") {
 }
 
 ael.Invariant("safe_wake") {
-    title = "Safe compute suspension"
-    statement = "Suspension cannot lose committed state or interrupt active transactions. After wake no request observes stale authority, an incomplete replay or a revived expired branch."
+    title = "Safe restart and optional wake"
+    statement = "Suspension cannot lose committed state or interrupt active transactions. After restart, failover or wake no request observes stale authority, an incomplete replay or a revived expired branch."
     scope = [ref.component("host")]
 }
 
@@ -64,7 +64,7 @@ ael.Operation(ref.component("host"), "restore") {
 
 ael.Operation(ref.component("host"), "suspend") {
     title = "Suspend idle compute"
-    statement = "After the configured idle interval, serialize admission with draining and release idle compute and disposable caches."
+    statement = "When supported and enabled, after the configured idle interval, serialize admission with draining and release idle compute and disposable caches."
     pre = ["No active transaction, pinned statement or unresolved publication depends on the compute being released."]
     post = ["Keep the wake listener, WAL durability, quorum duties and all recovery roots available."]
     errors = { busy = "Cancel suspension or queue the arriving work for wake. Never discard work to reach idle." }
@@ -73,7 +73,7 @@ ael.Operation(ref.component("host"), "suspend") {
 
 ael.Operation(ref.component("host"), "resume") {
     title = "Resume a database"
-    statement = "Coalesce concurrent wake requests. Establish authority and restore the current committed prefix before allowing admission."
+    statement = "Coalesce concurrent arrivals during restart, leadership change or optional wake. Establish authority and restore the current committed prefix before allowing admission."
     calls = [ref.component("commit").operation("recover")]
     post = ["A running database reuses its current authoritative view. A cold cache reads verified files on demand."]
     errors = { unavailable = "Block or fail if authority or necessary durable state is missing. Never serve an earlier external restore point as current." }
@@ -82,9 +82,11 @@ ael.Operation(ref.component("host"), "resume") {
 
 impl.Bind(ref.invariant("restorable_root")) {
     verified_by = [
+        impl.file("pkg/host/archive_scratch_tests.blood", purpose = "Reject a different database before reclaiming interrupted verification scratch."),
         impl.file("pkg/host/selector_tests.blood", purpose = "Require local publication exclusion and durable selector visibility before reporting the restore point."),
         impl.file("formal/LiveArchive.tla", purpose = "Interleave one pinned upload, one commit and one rotation. Check selector safety and retry after GC with and without a PUT reply."),
-        impl.file("formal/s3_restore.py", purpose = "Check conditional S3 publication, delayed writers, exact replay after source loss, reopening and refusal without local substitution."),
+        impl.file("formal/s3_restore.py", purpose = "Check anonymous S3 GETs, conditional publication, delayed writers, exact replay after source loss, reopening and refusal without local substitution."),
+        impl.file("formal/negative/restore_start.py", purpose = "After source loss, boot the published SQL store with the same database ID and retain a new write across restart."),
         impl.file("formal/archive_restore.py", purpose = "Check exact external replay bounds and rejection of incomplete checkpoint and WAL files using Blood local storage in isolation."),
         impl.file("formal/archive_gc.py", purpose = "必要な全依存と連続したログが揃った時点のみ復元する。")
     ]
@@ -93,11 +95,11 @@ impl.Bind(ref.invariant("restorable_root")) {
 
 impl.Bind(ref.invariant("safe_wake")) {
     verified_by = [
-        impl.file("formal/local_process.py", purpose = "Check local startup, single-writer exclusion, durable commit with one free descriptor, cancellation under connection pressure, ordinary connections after limit restoration, shutdown, stable tenant and database identities across restart and damaged-store refusal through the release executable."),
+        impl.file("formal/local_process.py", purpose = "Check local startup, single-writer exclusion, durable commit with one free descriptor, cancellation under connection pressure, ordinary connections after limit restoration, shutdown, stable storage and database identities across restart and damaged-store refusal through the release executable."),
         impl.file("pkg/host/local_tests.blood", purpose = "Check exclusive local bootstrap, stable identities, directory shape and refusal of damaged, foreign or mismatched state on Linux. Fail before initializing state if the directory containing the new data root cannot be synced."),
         impl.file("formal/wake.py", purpose = "現行の権限と復元済みの版で一度だけ再開する。")
     ]
-    unverified = [impl.Gap { reason = "Local bootstrap, exclusion and restart are checked on the Blood server. Check stable IDs through the management API and invalid memberships in replicated mode. Race suspension and recovery with active transactions, simultaneous connects, TTL expiry and leadership changes on the server." }]
+    unverified = [impl.Gap { reason = "Local bootstrap, exclusion and restart are checked on the Blood server. Check stable IDs through the management API and invalid memberships in replicated mode. Race optional suspension and mandatory recovery with active transactions, simultaneous connects, TTL expiry and leadership changes on the server." }]
 }
 
 ael.Config(ref.component("host"), "deployment") {
@@ -111,15 +113,16 @@ ael.Config(ref.component("host"), "deployment") {
 
 ael.Config(ref.component("host"), "idle_seconds") {
     title = "Idle suspension interval"
-    statement = "A positive idle interval triggers automatic suspension of unused database compute. Zero disables automatic suspension."
+    statement = "Zero disables automatic suspension. Only hosts offering idle suspension accept a positive interval. Reject unsupported positive values explicitly."
     set_at = "dynamic"
+    default = "0"
     description = "Measure elapsed idle time with a monotonic clock. An open transaction counts as active. Keep session state for idle connections or wait for their release."
 }
 
 ael.Operation(ref.component("host"), "start") {
     title = "Start or reopen a database"
     statement = "zerolith start opens a local data directory and listens on loopback for PostgreSQL clients on port 5432 by default."
-    description = "Initialize a private local directory only when it has no entries. Persist distinct random tenant and database IDs. Reopen only with the same IDs bound to the recovered journal. Never replace a missing identity or journal, even after interrupted initialization."
+    description = "Initialize a private local directory only when it has no entries. Persist a fresh globally unique database ID. Reopen only with that same ID bound to the recovered journal. Never replace a missing identity or journal, even after interrupted initialization."
     post = [
         "Lock the directory against concurrent writers. Distinguish a new empty store from restart. Validate identity, format, profile and durable membership before accepting work.",
         "Both S3 profiles take an existing endpoint, bucket and isolated prefix with credentials supplied separately. Require verifiable reads, range reads, immutable writes and safe publication under one authority.",
@@ -136,7 +139,7 @@ ael.Operation(ref.component("host"), "status") {
     title = "Report durability and capacity"
     statement = "zerolith status exposes scoped readiness, profile, authority, replica health, committed position, local persistence, archive coverage and effective retention."
     post = [
-        "Report branch and database IDs, compute state, WAL bytes, run bytes, cache usage, active pins, pending uploads and the oldest accessible position. Distinguish unknown from zero.",
+        "Restrict database-wide status and capacity to database administrators. Report branch and database IDs, compute state, WAL bytes, run bytes, cache usage, active pins, pending uploads and the oldest accessible position. Distinguish unknown from zero.",
         "During upload failure report degraded archive health, retain uncovered WAL and bound pending work. Apply backpressure or refuse work before exhausting safe durable space. Never delete protected history to admit writes.",
         "On local disk loss only explicitly archived history is externally recoverable. Report a missing archive as unavailable. Do not claim zero data loss after destruction of the sole disk or a replicated majority."
     ]

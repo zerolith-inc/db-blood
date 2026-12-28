@@ -25,7 +25,7 @@ tools/verify before branches::fork >plan
 jq -e '.operation.actions.branch_oracle_cases and .operation.errors.unavailable_version and
        (.flows.branch_oracle_cases.requirements | index("branch_history")) and
        (.flows.branch_oracle_cases.verifiers | index("formal/branch_oracle.py")) and
-       (.invariants | keys == ["branch_cut", "reachable_history"]) and
+       (.invariants | keys == ["branch_cut", "protected_scope", "reachable_history"]) and
        (.invariants.branch_cut | .fault and .required and .gaps[0] and
         (.verifiers | index("formal/ForkOrder.tla")) and .reference == "not_run")' plan >/dev/null
 tools/verify before branch_cut >plan
@@ -52,3 +52,61 @@ git add pkg/branches/views.blood
 git hook run pre-commit
 grep -Fxq previous target/evidence/readiness.json
 echo "Preflight: targets, staged pins and report preservation checked."
+
+# Rehearse an API migration in a small private Blood package. Both the test
+# and its helper call the old API, which cannot run the patched declarations.
+mkdir -p target/transition/docs
+cp -r .ael target/transition/
+cd target/transition
+git init -q
+echo 'Package { name: "storage" }' >package.blood
+echo 'namespace storage
+fn lookup(scope: u64, id: u64) -> u64 { scope + id }' >store.blood
+echo 'namespace storage
+priv fn check_snapshot() needs { std.r#test.Asserts } {
+    assert lookup(0, 1) == 1
+}
+test "bounds" (seed: u64) { check_snapshot(); assert lookup(0, seed) == seed }' >store_tests.blood
+echo 'namespace storage
+test "unrelated" { assert 1u64 == 1 }' >other_tests.blood
+git add .
+transition=docs/blood-transition.patch
+stage_plan() {
+    git diff -- "$1" >"$transition"
+    git add "$transition"
+    base=$(git write-tree)
+    rm "$transition"
+}
+compare_tests() {
+    python3 -I -c 'import runpy, sys; runpy.run_path("../../tools/evidence")["previous_checks"](sys.argv[1], True)' "$base"
+}
+reject_plan() {
+    if compare_tests >log 2>&1; then echo "accepted: $1" >&2; exit 1; fi
+    grep -Fq "$1" log || { cat log; exit 1; }
+}
+sed -i 's/lookup(0, /lookup(/g' store_tests.blood
+sed -i 's/scope: u64, //; s/scope + //' store.blood
+stage_plan store_tests.blood
+compare_tests
+echo '// unreviewed' >>other_tests.blood
+reject_plan 'changed Blood test file: other_tests.blood'
+rm other_tests.blood
+reject_plan 'changed Blood test file: other_tests.blood'
+git restore other_tests.blood
+cp store_tests.blood approved
+echo '// unreviewed' >>store_tests.blood
+reject_plan 'changed Blood test file: store_tests.blood'
+git show "$base:$transition" >"$transition"
+echo '# unreviewed' >>"$transition"
+reject_plan 'changed binary vector: docs/blood-transition.patch'
+
+# Even a plan in the base cannot rename helpers or shrink seeded coverage.
+sed 's/check_snapshot/renamed/g' approved >store_tests.blood
+stage_plan store_tests.blood
+reject_plan "missing Blood declarations: ['storage.check_snapshot']"
+sed 's/(seed: u64) {/{ let seed = 1u64;/' approved >store_tests.blood
+stage_plan store_tests.blood
+reject_plan "missing or changed Blood tests or helpers: ['storage.bounds']"
+stage_plan store.blood
+reject_plan 'only modify existing Blood test files'
+echo "Preflight: reviewed test migration matched and unapproved edits, coverage loss and product patches rejected."

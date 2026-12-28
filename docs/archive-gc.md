@@ -19,21 +19,21 @@
 - G の 5 個、A の 7 個の依存対象をそれぞれ一つずつ欠落または破損させます。書きかけのマニフェストも破損に含めます。WAL は先頭・末尾の欠落、重複、逆順、公開位置の超過、未確定を試します。参照先を確定できない場合は GC も削除を中止します。
 - アップロード内容とは別に保持したチェックポイントの位置と依存先、各確定記録を照合します。位置 2 までのチェックポイントを位置 3 までと申告して WAL 4 だけを適用すると、キー 1 が `old` のまま復元されてしまいます。この申告や、同じ世代名でディレクトリ・カタログ・run・WAL を差し替えた場合は、最終行が偶然一致しても公開・復元・GC を止めます。
 
-## チェックポイントをまたぐ再公開
+## Publishing across checkpoints
 
-位置 2 から復元したコピーで位置 3 と 4 に値 99 を書き、位置 5 でチェックポイントを作ります。元の DB がすでに位置 3 で値 30 を公開していれば、コピーに最新の公開トークンを渡しても公開は失敗し、復元値は 30 のままです。[実ディスク試験](../pkg/host/archive_tests.blood)と[公開順序モデル](../formal/ArchiveLineage.tla)で確認します。
+A copy restored at position 2 writes 99 at positions 3 and 4 and checkpoints at 5. If the original database has already published 30 at position 3, even the latest publication token cannot authorize the copy to replace it. A restore still returns 30. The [disk tests](../pkg/host/archive_tests.blood) and [publication model](../formal/ArchiveLineage.tla) cover this case.
 
-ローカルの公開処理は、書き込み可能な元 DB と専用の公開先を使います。公開先の `selected` を切り替える前に、検証済みの旧・新トークン、マニフェストと WAL の公開範囲の情報を元 DB の `log-世代/lineage` に同期します。切り替えの前後どちらで停止しても、復旧時に実際の `selected` と照合できます。チェックポイントはこの記録を検査して次のログに書いてから `current` を切り替えます。旧ログと一緒に旧記録を回収します。通常の記録は 172 バイトです。
+Local publication requires a writable source and a dedicated destination. Before replacing `selected-v2`, the publisher syncs a 172-byte `ZAL3` receipt in `log2-<generation>/lineage.v3` on the source. It records both verified tokens, the manifest digest and the published WAL extent and digest. If the process stops on either side of the switch, a retry can compare both tokens with the actual selector. A checkpoint verifies the receipt and writes it into the next log before switching `current.v3`. Collection removes the old receipt with its log.
 
-位置 2 を公開し、位置 3 の公開準備後に停止した DB を A と B にコピーします。A が位置 4 でチェックポイントを作り、公開準備を終えても、B が先に位置 3 を公開する場合があります。A の古い ETag による更新は失敗します。位置 3 が A の履歴に含まれることを確かめ、最新のトークンで再試行すると位置 4 に進めます。[S3 試験](../formal/s3_restore.py)では、位置 6 まで準備と中断を繰り返し、位置 3 と 4 で続けて競合する場合も確認します。
+Suppose publication stops after preparing 3 against 2. Copy the source to A and B. A checkpoints and prepares 4, then B publishes 3 first. The store rejects A's stale ETag. A can retry with the latest token once it verifies that its history includes 3. The [S3 test](../formal/s3_restore.py) repeats interrupted preparations through 6 with competing publications at 3 and 4.
 
-未確定の候補を新しい候補で置き換えるとき、元の基点・候補のトークンと、一つ前の記録があればその SHA-256 を不変オブジェクト（`ZLP1`）に保存し、読み戻して検査します。手元には先頭の SHA-256 だけを追加するため、記録（`ZAL2`）は 204 バイトです。新しい世代から手元の 2 トークンで確認できない公開位置に再試行するときだけ、記録を新しい順に検査します。必要な記録が欠けている場合や破損した場合は更新を拒否します。直近の候補が公開済みと確認できると参照を外します。他のコピーが使う可能性があるため、この処理で外部の記録は削除しません。公開済み DB の復元にはこれらの記録は不要です。
+When a new preparation displaces an unresolved one, the publisher writes and reads back an immutable `ZLP2` object containing the old base and candidate tokens and the SHA-256 digest of any previous link. A 204-byte `ZAL4` receipt stores the newest link digest. A retry in a later generation follows these links from newest to oldest only if neither local token proves ancestry. Missing or damaged evidence required for the update stops publication. Confirming the latest candidate releases the local reference. Other copies may still need the remote objects, so the publisher leaves them in place. Restore needs only the selected dependencies.
 
-位置 3 で値 30 と 99 に分かれた後、両方で位置 4 に値 40 を同時刻に書き、保持期間後に同じ時刻で位置 5 のチェックポイントを作ると、残る行と時刻がすべて一致します。元の DB が位置 3 と 5 を公開した場合も、コピーによる位置 5 の再発行と位置 6 への更新を拒否します。
+Two histories can diverge at position 3, writing 30 and 99, then both write 40 at 4 and checkpoint at 5 after the retention window. Even with identical remaining rows and timestamps, the second writer cannot reconfirm 5 or advance to 6 after the first publishes 3 and 5.
 
-この違いを古い WAL の回収後も残すため、`ZJM2` マニフェストは公開の有無にかかわらず 32 バイトの履歴情報を持ちます。世代 0 は全バイト 0 です。以降は直前のマニフェスト全体、確定済み WAL 範囲、次の各ブロックを順にそれぞれ SHA-256 で要約し、固定長の要約を連結して再度 SHA-256 を取ります。空の WAL も 1 件として含めます。公開トークンはマニフェスト全体を照合するため、履歴情報の違いも反映されます。回収した更新内容の復元や、保存ファイルを自由に書き換えられる相手に対する認証はできません。
+Every `ZJM3` manifest includes 32 bytes of history, initially all zero. Each checkpoint hashes the previous sealed manifest, the committed WAL prefix (including an empty prefix) and each ordered new block separately with SHA-256. It hashes the concatenated digests again. The publication token covers the entire manifest, preserving the distinction after WAL collection. This digest cannot recover discarded updates or authenticate a writer with unrestricted access to the files.
 
-同じ公開位置の DB は、手元の `lineage` がなくても再発行して記録を作れます。公開位置から復元した DB には復元時に記録を作ります。旧ログを回収して世代をまたぐ連続性を確認できない場合は上書きを拒否します。履歴情報を持たない旧形式 `ZJM1` は読み込みません。
+An exact retry can reconstruct a missing local receipt. Restore writes one for the selected position. If collection has removed the old logs and ancestry cannot be proven, publication fails. Recovery refuses older manifest formats.
 
 ## ディスク消失後に公開位置で止める検査
 
@@ -48,17 +48,17 @@
 
 [順序モデル](../formal/ArchiveRestore.tla)から各位置で中断なし、先頭の WAL 再生中、再生後の同期直後の 3 通りを生成します。中断時には別プロセスの同時オープンが失敗することを確かめてから復旧プロセスを強制終了します。各経路で 2 回開き直し、行と差分、上表の結果を照合します。位置 12 で必須 run または末尾の WAL が欠落・破損した場合は、入力を変えずに復旧を拒否します。
 
-選択済みの公開記録には、世代、DB 全体の位置、WAL の終端、マニフェスト・head・WAL の公開範囲・各 run のキーと SHA-256 を渡します。復元処理はテナントと DB の ID、世代、依存先、head の終端を照合します。空の専用ディレクトリを排他ロックし、`.restore` で再生して DB 全体の位置が一致した後に `db` へ改名し、親ディレクトリを同期して位置を返します。強制終了の前後で `db` が存在しないことを確認し、新しい空のディレクトリで再試行します。
+選択済みの公開記録には、世代、DB 全体の位置、WAL の終端、マニフェスト・head・WAL の公開範囲・各 run のキーと SHA-256 を渡します。移行前のBloodの復元処理はテナントと DB の ID、世代、依存先、head の終端を照合します。空の専用ディレクトリを排他ロックし、`.restore` で再生して DB 全体の位置が一致した後に `db` へ改名し、親ディレクトリを同期して位置を返します。強制終了の前後で `db` が存在しないことを確認し、新しい空のディレクトリで再試行します。
 
-`nix develop -c tools/verify branches` で実行できます。この試験では公開記録の選択とオブジェクトの提供を試験側で行います。
+Run `nix develop -c tools/verify branches` for these cases. The local restore fixture supplies the selected publication and objects.
 
-## S3 互換ストアでの公開と競合
+## Conditional publication on S3
 
-同じコマンドで[匿名のループバック試験](../formal/s3_restore.py)も実行します。Nix で固定した `rclone serve s3` が条件付き PUT を処理し、重複作成と古い ETag による更新を HTTP 412 で拒否することを先に確認します。
+The same command runs an [anonymous loopback test](../formal/s3_restore.py). It first verifies that the pinned `rclone serve s3` rejects duplicate creation and replacement with a stale ETag with HTTP 412.
 
-停止中の DB をロックし、テナントと DB の ID ごとにマニフェスト、head、確定範囲の WAL、各 run を SHA-256 のキーで保存します。既存のオブジェクトは上書きしません。全件を読み戻し、元 DB 内の一時ディレクトリで検証・再生してから、既存形式の公開記録 `selected` を切り替えます。初回は `If-None-Match: *`、更新は公開記録の取得時に受け取った ETag を `If-Match` に指定します。通信失敗で結果が不明な場合は、同じ公開を再送して確認できます。
+The publisher locks a quiescent database and stores its manifest, head, committed WAL prefix and runs under database-specific keys derived from SHA-256 digests. It never overwrites an existing immutable object. It reads every object back, verifies the bytes and replays the database in a private directory on the source. It then creates `selected-v2` with `If-None-Match: *` or replaces it with `If-Match` using the ETag from the selector read. Retrying the same publication resolves an uncertain outcome after a lost reply.
 
-位置 11 から 12 への切り替え直前に停止すると 11 を復元できます。切り替え直後に応答を失っても 12 が残ります。別の履歴で位置 13 まで進めた書き手は、遅れて再開しても、最新の公開トークンを渡し直しても上書きできません。元 DB を削除後、別々の空ディレクトリで位置 12 のファイルと再起動後の状態を照合します。必要な WAL を削除すると復元は失敗します。
+Stopping just before the switch from 11 to 12 leaves 11 restorable. Losing the reply after the switch leaves 12 selected. A delayed writer with a divergent history through 13 cannot overwrite it even with the latest token. After deleting the sources, the test restores 12 into two empty directories and checks the installed bytes and reopened state. Removing the required WAL prevents restore.
 
 ## 誰が解放すると回収できるか
 

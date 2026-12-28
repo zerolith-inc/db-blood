@@ -8,17 +8,16 @@ pub struct Selection {
 }
 
 priv fn object_ref(objects: str, digest: [u8; 32]) -> ObjectRef {
-    ObjectRef { key: "$objects/${std.enc.hex_str(digest)}", digest }
+    ObjectRef { key: "$objects/v2-${std.enc.hex_str(digest)}", digest }
 }
 
-// ZAP1: IDs, generation, position, WAL end, manifest/head/WAL digests,
+// ZAP2: database ID, generation, position, WAL end, manifest/head/WAL digests,
 // ordered run digests, then SHA-256 over all preceding bytes. Never
 // interpret untrusted strings as filenames. Relocating the directory is safe.
-priv fn selection_bytes(point: Publication, tenant: types.TenantId, database: types.DatabaseId)
+priv fn selection_bytes(point: Publication, database: types.DatabaseId)
     -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
-    out.push_str("ZAP1")
-    out.push_bytes(tenant.bytes)
+    out.push_str("ZAP2")
     out.push_bytes(database.bytes)
     out.push_u64_le(point.generation)
     out.push_u64_le(point.position)
@@ -38,56 +37,73 @@ priv fn ref_at(objects: str, data: [u8], at: u64) -> ObjectRef {
     object_ref(objects, digest)
 }
 
-priv fn decode_selection(objects: str, tenant: types.TenantId, database: types.DatabaseId, data: [u8])
+priv fn decode_selection(objects: str, database: types.DatabaseId, data: [u8])
     -> Selection fails { commit.Error } {
-    if data.len() < 188 || (data.len() - 188) % 32 != 0 ||
-        !std.bytes.eq(data[0..4], "ZAP1") || !std.bytes.eq(data[4..20], tenant.bytes) ||
-        !std.bytes.eq(data[20..36], database.bytes) { fail commit.Error.Corrupt }
+    if data.len() < 172 || (data.len() - 172) % 32 != 0 ||
+        !std.bytes.eq(data[0..4], "ZAP2") ||
+        !std.bytes.eq(data[4..20], database.bytes) { fail commit.Error.Corrupt }
     let limit = data.len() - 32
     let token = std.crypto.sha256(data[0..limit])
     if !std.bytes.eq(data[limit..data.len()], token) { fail commit.Error.Corrupt }
     let runs: Vec<ObjectRef> = []
-    let at = 156u64
+    let at = 140u64
     while at < limit {
         runs.push(ref_at(objects, data, at))
         at += 32
     }
     Selection { token, point: .{
-        generation: std.bytes.load_u64_le(data, 36),
-        position: std.bytes.load_u64_le(data, 44),
-        end: std.bytes.load_u64_le(data, 52),
-        manifest: ref_at(objects, data, 60),
-        head: ref_at(objects, data, 92),
-        wal: ref_at(objects, data, 124),
+        generation: std.bytes.load_u64_le(data, 20),
+        position: std.bytes.load_u64_le(data, 28),
+        end: std.bytes.load_u64_le(data, 36),
+        manifest: ref_at(objects, data, 44),
+        head: ref_at(objects, data, 76),
+        wal: ref_at(objects, data, 108),
         runs,
     } }
 }
 
 // Read only the atomic record. Restore verifies the referenced objects
 // again, even after an apparently successful publication.
-pub fn selected(objects: str, tenant: types.TenantId, database: types.DatabaseId)
+pub fn selected(objects: str, database: types.DatabaseId)
     -> Option<Selection> needs { std.sys.Fs, runtime.Objects } fails { std.sys.IoError, commit.Error } {
     if runtime.Objects.local() {
         let lock = locked_dir(objects, true)?
         defer std.sys.Fs.close_quiet(move lock)
-        let (current, _) = read_selection(pinned_dir(lock, objects), objects, tenant, database)?
+        let (current, _) = read_selection(pinned_dir(lock, objects), objects, database)?
         return current
     }
-    let (current, _) = read_selection(objects, objects, tenant, database)?
+    let (current, _) = read_selection(objects, objects, database)?
     current
 }
 
 // Local callers hold the publication lock. A publisher can exit after
 // rename, so stabilize that name and reused objects before reading.
-priv fn read_selection(dest: str, objects: str, tenant: types.TenantId, database: types.DatabaseId)
+priv fn read_selection(dest: str, objects: str, database: types.DatabaseId)
     -> (Option<Selection>, str) needs { std.sys.Fs, runtime.Objects } fails { std.sys.IoError, commit.Error } {
-    if runtime.Objects.local() { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dest))? }
+    if runtime.Objects.local() {
+        let names = std.sys.Fs.list_lossless(dest)?
+        if !names.invalid.is_empty() { fail commit.Error.Corrupt }
+        for entry in names.entries {
+            if entry.name == "selected" || entry.name.len() == 64 { fail commit.Error.Corrupt }
+        }
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dest))?
+    } else {
+        if objects != "database-v2/${std.enc.hex_str(database.bytes)}" { fail commit.Error.Invalid }
+        let legacy = try {
+            let _ = runtime.Objects.selector("$dest/selected")?
+            true
+        } catch {
+            std.sys.IoError { kind: .NotFound, .. } => false,
+            _ => ?
+        }
+        if legacy { fail commit.Error.Corrupt }
+    }
     let (data, tag) = try {
-        runtime.Objects.selector("$dest/selected")?
+        runtime.Objects.selector("$dest/selected-v2")?
     } catch {
         std.sys.IoError { kind: .NotFound, .. } => return (.None, ""),
         _ => ?
     }
     // Returned object paths must outlive the pinned directory descriptor.
-    (.Some(decode_selection(objects, tenant, database, data)?), tag)
+    (.Some(decode_selection(objects, database, data)?), tag)
 }

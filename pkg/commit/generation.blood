@@ -19,9 +19,9 @@ pub fn Journal.close(move journal: Journal) needs { std.sys.Fs } {
 
 // The same generation number can occur on different restored histories.
 // Bind both the head and each frame to the exact predecessor directory.
-priv fn log_id(manifest: Manifest, tenant: types.TenantId, database: types.DatabaseId) -> types.BranchId {
+priv fn log_id(manifest: Manifest, database: types.DatabaseId) -> types.BranchId {
     let bytes: [u8; 16] = [0; 16]
-    let data = manifest_bytes(manifest, tenant, database)
+    let data = manifest_bytes(manifest, database)
     std.bytes.store_u64_le_slice(mut bytes, 0, manifest.generation)
     std.bytes.store_u32_le_slice(mut bytes, 8, wal.checksum(data.view_of()))
     types.BranchId { bytes }
@@ -39,19 +39,19 @@ priv fn collect(root: str, manifest: Manifest) needs { std.sys.Fs } fails { std.
     for run in manifest.runs { let _ = live.insert(run_name(run)) }
     for entry in std.sys.Fs.list(root)? {
         let parts = entry.name.split("-")
-        if parts.len() == 3 && parts[0] == "run" && entry.kind == .File &&
+        if parts.len() == 3 && parts[0] == "run2" && entry.kind == .File &&
             number(parts[1]) is .Some(_) && number(parts[2]) is .Some(_) &&
             !live.contains(entry.name) {
             std.sys.Fs.remove("$root/${entry.name}")?
         }
-        if parts.len() == 2 && parts[0] == "log" && entry.kind == .Dir &&
+        if parts.len() == 2 && parts[0] == "log2" && entry.kind == .Dir &&
             number(parts[1]) is .Some(g) && g != manifest.generation {
             std.sys.Fs.remove_tree("$root/${entry.name}")?
         }
     }
 }
 
-pub fn Journal.open(dir: str, mode: Mode, tenant: types.TenantId, database: types.DatabaseId)
+pub fn Journal.open(dir: str, mode: Mode, database: types.DatabaseId)
     -> Journal needs { std.sys.Fs, Events } fails { std.sys.IoError, Error } {
     let lock = std.sys.Fs.open(dir, .ReadNonBlockNoFollow)?
     errdefer std.sys.Fs.close_quiet(move lock)
@@ -61,25 +61,26 @@ pub fn Journal.open(dir: str, mode: Mode, tenant: types.TenantId, database: type
     } else { dir.clone() }
     let initial_blocks: Vec<Vec<u8>> = []
     let manifest = if mode == .Create {
-        if !std.sys.Fs.list(root)?.is_empty() { fail Error.Invalid }
-        std.sys.Fs.create_dir("$root/log-0")?
+        let names = std.sys.Fs.list_lossless(root)?
+        if !names.entries.is_empty() || !names.invalid.is_empty() { fail Error.Invalid }
+        std.sys.Fs.create_dir("$root/log2-0")?
         Manifest { generation: 0, runs: [] }
     } else {
-        let current = load_manifest(root, tenant, database)?
+        let current = load_manifest(root, database)?
+        check_generation_names(root, database, current)?
         for run in current.runs { initial_blocks.push(read_run(run, root)?) }
         current
     }
-    let store = Store.open("$root/log-${manifest.generation}", mode, tenant, database, log_id(manifest, tenant, database))?
+    let store = Store.open("$root/log2-${manifest.generation}", mode, database, log_id(manifest, database))?
     errdefer Store.close(move store)
     if mode == .Create {
-        publish_manifest(manifest, root, tenant, database)?
+        publish_manifest(manifest, root, database)?
     } else {
-        // A process may have died after rename but before directory sync.
         // Stabilize the selected name before deleting any predecessor.
         std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root))?
         collect(root, manifest)?
         // The writer lock excludes any surviving upload owner.
-        if std.sys.Fs.exists("$root/.archive")? { std.sys.Fs.remove_tree("$root/.archive")? }
+        if std.sys.Fs.exists("$root/.archive-v2")? { std.sys.Fs.remove_tree("$root/.archive-v2")? }
     }
     Journal { lock: move lock, root, manifest, initial_blocks: move initial_blocks, store: move store, ready: true }
 }
@@ -126,16 +127,16 @@ pub fn Journal.rotate(mut journal: Journal, blocks: Vec<Vec<u8>>)
     let root = journal.root.clone()
     let history = checkpoint_history(journal, blocks)?
     let next = stage_manifest(journal.manifest, root, blocks, history)?
-    let path = "$root/log-${next.generation}"
+    let path = "$root/log2-${next.generation}"
     std.sys.Fs.create_dir(path)?
-    let fresh = Store.open(path, .Create, scope.tenant, scope.database, log_id(next, scope.tenant, scope.database))?
+    let fresh = Store.open(path, .Create, scope.database, log_id(next, scope.database))?
     errdefer Store.close(move fresh)
     carry_lineage(journal, next, path)?
     std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root))?
-    if load_manifest(root, scope.tenant, scope.database)? != journal.manifest { fail Error.Corrupt }
+    if load_manifest(root, scope.database)? != journal.manifest { fail Error.Corrupt }
     try {
         Events.reached("sealed")?
-        publish_manifest(next, root, scope.tenant, scope.database)?
+        publish_manifest(next, root, scope.database)?
         Events.reached("switched")?
         collect(root, next)?
     } catch { std.sys.IoError { .. } => fail Error.Unknown }
@@ -150,7 +151,6 @@ pub fn Journal.rotate(mut journal: Journal, blocks: Vec<Vec<u8>>)
 // authority. Discard it on close or after a crash.
 pub struct ArchiveCut {
     path: str,
-    tenant: types.TenantId,
     database: types.DatabaseId,
     priv generation: u64,
     priv end: u64,
@@ -170,17 +170,16 @@ pub fn Journal.pin_archive(journal: Journal) -> ArchiveCut
     needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     let scope = journal.check()?
     let root = journal.root.clone()
-    let tenant = scope.tenant
     let database = scope.database
     let generation = journal.manifest.generation
     let head = journal.store.head
-    if load_manifest(root, tenant, database)? != journal.manifest ||
+    if load_manifest(root, database)? != journal.manifest ||
         load_head(journal.store.path, scope)? != head { fail Error.Corrupt }
     check_wal(journal.store.log)?
-    let path = "$root/.archive"
+    let path = "$root/.archive-v2"
     std.sys.Fs.create_dir_mode(path, 0o700)?
     try {
-        let log = "$path/log-$generation"
+        let log = "$path/log2-$generation"
         std.sys.Fs.create_dir_mode(log, 0o700)?
         let runs: Vec<[u8; 32]> = []
         for run in journal.manifest.runs {
@@ -189,14 +188,14 @@ pub fn Journal.pin_archive(journal: Journal) -> ArchiveCut
             std.sys.Fs.write("$path/${run_name(run)}", data)?
         }
         let prefix = std.sys.Fs.read_exact_at(journal.store.log, 0, head.end)?
-        std.sys.Fs.write("$log/wal", prefix)?
+        std.sys.Fs.write("$log/wal.v2", prefix)?
         let header = head_bytes(head).into_vec()
-        let manifest = sealed_manifest(journal.manifest, tenant, database).into_vec()
-        std.sys.Fs.write("$log/head", header)?
-        std.sys.Fs.write("$path/current", manifest)?
+        let manifest = sealed_manifest(journal.manifest, database).into_vec()
+        std.sys.Fs.write("$log/head.v2", header)?
+        std.sys.Fs.write("$path/current.v3", manifest)?
         let digest = std.crypto.sha256(manifest)
-        let previous = load_lineage("$root/log-$generation", digest, journal.store.log, head.end)?
-        ArchiveCut { path, tenant, database, generation, end: head.end, runs: move runs,
+        let previous = load_lineage("$root/log2-$generation", digest, journal.store.log, head.end)?
+        ArchiveCut { path, database, generation, end: head.end, runs: move runs,
             wal: std.crypto.sha256(prefix), head: std.crypto.sha256(header), manifest: digest, previous }
     } catch {
         err => { std.sys.Fs.remove_tree(path)?; fail err },
@@ -210,10 +209,10 @@ pub fn Journal.record_archive(journal: Journal, cut: ArchiveCut, proof: Lineage)
     needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     let scope = journal.check()?
     let generation = journal.manifest.generation
-    if cut.path != "${journal.root}/.archive" || cut.tenant != scope.tenant ||
+    if cut.path != "${journal.root}/.archive-v2" ||
         cut.database != scope.database || generation < cut.generation { fail Error.Invalid }
-    let current = sealed_manifest(journal.manifest, scope.tenant, scope.database)
-    let log = "${journal.root}/log-$generation"
+    let current = sealed_manifest(journal.manifest, scope.database)
+    let log = "${journal.root}/log2-$generation"
     let same = generation == cut.generation
     save_lineage(log, std.crypto.sha256(current.view_of()), if same { cut.end } else { 0 },
         if same { cut.wal } else { std.crypto.sha256([]) }, proof.base, proof.candidate, proof.pending)?

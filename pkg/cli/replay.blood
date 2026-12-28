@@ -1,6 +1,6 @@
 namespace command
 
-pub struct Context { tenant: str, database: str, principal: str }
+pub struct Context { database: str, principal: str }
 pub struct Prepared { request: Request, id: u64, request_id: str }
 pub enum Preparation { Resolve(Resource), Ready(Prepared) }
 
@@ -12,12 +12,35 @@ priv fn field(mut data: std.bytes.Bytes, value: str) {
     data.push_str(value)
 }
 
+priv const FORMAT: str = "ZCJ2"
+priv const PREFIX: str = "zcj2-"
+
+// A bare digest may belong to either of two legacy tenants sharing this
+// database ID. Check the entire locked directory, including records moved
+// under a new name. Read just the format after the fixed-width target ID.
+priv fn check_namespace(root: str) needs { std.sys.Fs } fails { ReplayError, std.sys.IoError } {
+    let files = std.sys.Fs.list_lossless(root)?
+    if !files.invalid.is_empty() { fail ReplayError.Corrupt }
+    for entry in files.entries {
+        if entry.kind != .File || !entry.name.starts_with(PREFIX) || entry.name.len() != PREFIX.len() + 64 {
+            fail ReplayError.Corrupt
+        }
+        for b in std.bytes.of_str(entry.name)[PREFIX.len()..] {
+            if !std.text.is_ascii_digit(b) && (b < 'a' || b > 'f') { fail ReplayError.Corrupt }
+        }
+        let fd = std.sys.Fs.open("$root/${entry.name}", .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        if std.sys.Fs.size(fd)? < 12 || !std.bytes.eq(std.sys.Fs.read_exact_at(fd, 8, 4)?, FORMAT) {
+            fail ReplayError.Corrupt
+        }
+    }
+}
+
 // Never use caller text as a path. Compare the full scoped key on read,
 // including field boundaries, independently of the filename digest.
 priv fn journal_key(context: Context, request_id: str) -> std.bytes.Bytes {
     let key = std.bytes.Bytes.new()
-    key.push_str("ZCJ1")
-    field(mut key, context.tenant)
+    key.push_str(FORMAT)
     field(mut key, context.database)
     field(mut key, context.principal)
     field(mut key, request_id)
@@ -55,7 +78,7 @@ priv fn recover(data: [u8], key: std.bytes.Bytes, cmd: Command, name: str, reque
 // that result for a fresh command. Only Ready may be sent, including retries.
 pub fn prepare(dir: str, context: Context, cmd: Command, resolved: Option<u64>) -> Preparation
     needs { std.sys.Fs, std.sys.Random } fails { ReplayError, std.sys.IoError, std.os.Errno } {
-    if context.tenant.is_empty() || context.database.is_empty() || context.principal.is_empty() {
+    if context.database.is_empty() || context.principal.is_empty() {
         fail ReplayError.Invalid
     }
     let .Some(item) = resource(cmd.operation) else { fail ReplayError.Invalid }
@@ -81,7 +104,8 @@ pub fn prepare(dir: str, context: Context, cmd: Command, resolved: Option<u64>) 
     let root = if std.sys.Fs.native_fd(lock).is_some() {
         "/proc/self/fd/${lock.borrow().raw_fd()}/."
     } else { dir.clone() }
-    let path = "$root/${std.enc.hex_str(std.hash.blake3(key.view_of()))}"
+    check_namespace(root)?
+    let path = "$root/${PREFIX}${std.enc.hex_str(std.hash.blake3(key.view_of()))}"
     // At most six JSON bytes per request-ID byte. The fixed allowance covers
     // two 255-byte segments (one JSON-escaped), route, numeric fields and framing.
     let limit = key.len() + 6 * request_id.len() + 4096

@@ -1,0 +1,127 @@
+namespace executor
+
+// System attributes and whole-row references participate in analysis
+// without occupying a column slot in a stored row.
+@derive(Copy, Eq)
+priv enum SystemType { Tid, Oid, Xid, Cid, WholeRow }
+
+priv fn system_column(name: str) -> Option<SystemType> {
+    if name == "ctid" { return .Some(.Tid) }
+    if name == "tableoid" { return .Some(.Oid) }
+    if name == "xmin" || name == "xmax" { return .Some(.Xid) }
+    if name == "cmin" || name == "cmax" { return .Some(.Cid) }
+    .None
+}
+
+priv fn system_sortable(kind: SystemType) -> bool { kind is .Tid || kind is .Oid || kind is .WholeRow }
+
+priv fn system_reference(table: catalog.Table, name: str) -> Option<SystemType> {
+    if (try column(table, name, 0)) is .Ok(_) { return .None }
+    if system_column(name) is .Some(kind) { return .Some(kind) }
+    if name == table.name { return .Some(.WholeRow) }
+    .None
+}
+
+// Analysis can finish before any row access. An int8-to-oid cast
+// is evaluated only after ORDER BY, lock targets and assignments resolve.
+priv enum Filter { Rows(RowFilter), TableOid(u32), TupleAttribute, OidOverflow }
+
+priv fn analyze_filter(table: catalog.Table, predicate: Option<parser.Equality>, at: parser.Locations)
+    -> Filter fails { Diagnostic } {
+    let .Some(filter) = predicate else { return .Rows(.All) }
+    let .Some(kind) = system_reference(table, filter.column) else { return .Rows(stored_filter(table, predicate, at)?) }
+    if kind is .WholeRow { return .Rows(stored_filter(table, predicate, at)?) }
+    numeric_input(filter.value, at.operand)?
+    match filter.value {
+        .Null => return .Rows(.Never),
+        .String(text) => {
+            if kind is .Tid {
+                if !valid_tid(text) { fail Diagnostic { code: "22P02", position: at.operand } }
+            } else {
+                let n = unsigned_input(std.bytes.trim_ascii(text), true, at.operand)?
+                if !fits_system_id(n) { fail Diagnostic { code: "22003", position: at.operand } }
+                if kind is .Oid { return .TableOid(n.to_u32()) }
+            }
+        },
+        .Integer(n) => {
+            let int4 = n >= std.i32.MIN.to_i64() && n <= std.i32.MAX.to_i64()
+            if kind is .Oid {
+                if !int4 && (n < 0 || n > std.u32.MAX.to_i64()) { return .OidOverflow }
+                return .TableOid(n.to_u32())
+            } else if !(kind is .Xid && int4) {
+                fail Diagnostic { code: "42883", position: at.comparison }
+            }
+        },
+        .WideInteger(_) => fail Diagnostic { code: "42883", position: at.comparison },
+    }
+    .TupleAttribute
+}
+
+@derive(Copy)
+priv enum SortKey { Constant, Column(u64), WholeRow, Tid }
+
+priv fn analyze_order(table: catalog.Table, order: Option<str>, at: parser.Locations)
+    -> SortKey fails { Diagnostic } {
+    let .Some(field) = order else { return .Constant }
+    let .Some(kind) = system_reference(table, field) else { return .Column(column(table, field, at.ordering)?) }
+    if !system_sortable(kind) { fail Diagnostic { code: "42883", position: at.ordering } }
+    if kind is .WholeRow { return .WholeRow }
+    if kind is .Tid { return .Tid }
+    // Every row in this single-relation SELECT has the same tableoid.
+    .Constant
+}
+
+// PostgreSQL uint32in_subr accepts both zero- and sign-extended values
+// from strtoul. tidin uses decimal only and reports all failures as 22P02.
+priv fn fits_system_id(n: u64) -> bool {
+    n <= std.u32.MAX.to_u64() || n >= std.u64.MAX - std.i32.MAX.to_u64()
+}
+
+priv fn unsigned_input(input: [u8], auto_base: bool, position: i32) -> u64 fails { Diagnostic } {
+    let at = 0u64
+    while at < input.len && std.bytes.is_space(input[at]) { at += 1 }
+    let negative = at < input.len && input[at] == '-'
+    if negative || (at < input.len && input[at] == '+') { at += 1 }
+    let radix = 10u64
+    if auto_base && at + 1 < input.len && input[at] == '0' {
+        match input[at + 1] {
+            'x' | 'X' => { radix = 16; at += 2 },
+            'b' | 'B' => { radix = 2; at += 2 },
+            _ => { radix = 8 },
+        }
+    }
+    if at == input.len { fail Diagnostic { code: "22P02", position } }
+    let n = 0u64
+    while at < input.len {
+        let .Some(digit) = std.enc.hex_nibble(input[at]) else { fail Diagnostic { code: "22P02", position } }
+        if digit.to_u64() >= radix { fail Diagnostic { code: "22P02", position } }
+        if n > (std.u64.MAX - digit.to_u64()) / radix { fail Diagnostic { code: "22003", position } }
+        n = n * radix + digit.to_u64()
+        at += 1
+    }
+    if negative && n != 0 { std.u64.MAX - n + 1 } else { n }
+}
+
+// tidin locates the first two coordinates and stops at the closing
+// parenthesis. A delimiter at the conversion start consumes no digits
+// and yields zero, as in PostgreSQL 18 strtoul handling.
+priv fn valid_tid(text: str) -> bool {
+    let bytes = std.bytes.of_str(text)
+    let at = 0u64
+    for delim in std.bytes.of_str("(,)") {
+        let start = at
+        while at < bytes.len() && bytes[at] != delim {
+            if bytes[at] == ')' { return false }
+            if delim == '(' && bytes[at] == ',' { break }
+            at += 1
+        }
+        if at == bytes.len() { return false }
+        if delim != '(' && at != start {
+            let .Ok(n) = try unsigned_input(bytes[start..at], false, 0) else { return false }
+            if delim == ',' && !fits_system_id(n) { return false }
+            if delim == ')' && n > std.u16.MAX.to_u64() { return false }
+        }
+        at += 1
+    }
+    true
+}

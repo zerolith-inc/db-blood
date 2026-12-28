@@ -24,10 +24,10 @@ def verified(version, edits=0):
 
 
 def check_head(data, commits, size):
-    # Each new WAL generation starts at zero. ZHD1 stores the local version
+    # Each new WAL generation starts at zero. ZHD2 stores the local version
     # and required prefix length after its magic and three 16-byte IDs.
-    assert len(data) == 76 and data.startswith(b"ZHD1")
-    process["compare"]("WAL head", struct.unpack_from("<QQ", data, 52), (commits, size))
+    assert len(data) == 60 and data.startswith(b"ZHD2")
+    process["compare"]("WAL head", struct.unpack_from("<QQ", data, 36), (commits, size))
 
 
 def inspect_wal(db):
@@ -50,7 +50,7 @@ def stale_checkpoint(db, version):
     # The old durable head still matches, so opening must succeed. Require
     # the SQL comparison itself to detect the missing commit.
     stale = shutil.copytree(db, db.with_name("stale"))
-    (stale / "log-1/wal").write_bytes(b"")
+    (stale / "log2-1/wal.v2").write_bytes(b"")
     invoke(stale, "inspect", verified(version))
     p = inspect_wal(stale)
     if p.returncode != 1 or not p.stdout.startswith("mismatch child_only SELECT * FROM items ORDER BY id "):
@@ -64,7 +64,7 @@ def short_write(db, frame, version):
     limit = frame.rindex(b"ZCR1")
     prefix = frame[:limit]
     assert b"wal_only" in prefix and b"CMIT" not in prefix
-    manifest, head, wal = db / "current", db / "log-1/head", db / "log-1/wal"
+    manifest, head, wal = db / "current.v3", db / "log2-1/head.v2", db / "log2-1/wal.v2"
     base, before = manifest.read_bytes(), head.read_bytes()
     limits = resource.getrlimit(resource.RLIMIT_FSIZE)
     # Inherit a blocked SIGXFSZ so a retry gets EFBIG and reaches the
@@ -85,16 +85,16 @@ def short_write(db, frame, version):
 def crashes(db, checkpoint, write):
     db.mkdir()
     interrupt(db, "prepare", checkpoint)
-    old = db / "log-0"
+    old = db / "log2-0"
     if checkpoint == "switched":
-        assert b"retired_only" in (old / "wal").read_bytes()
+        assert b"retired_only" in (old / "wal.v2").read_bytes()
     else:
         assert not old.exists()
     # The catalog metadata run starts with the reserved ID, ZBC1 and version.
-    meta = (db / f"run-1-{2**64 - 1}").read_bytes()
+    meta = (db / f"run2-1-{2**64 - 1}").read_bytes()
     assert meta[8:12] == b"ZBC1"
     version, = struct.unpack_from("<Q", meta, 12)
-    manifest, head, wal = db / "current", db / "log-1/head", db / "log-1/wal"
+    manifest, head, wal = db / "current.v3", db / "log2-1/head.v2", db / "log2-1/wal.v2"
     base, before = manifest.read_bytes(), head.read_bytes()
     check_head(before, 0, 0)
     assert wal.read_bytes() == b""
@@ -102,7 +102,7 @@ def crashes(db, checkpoint, write):
         invoke(db, "inspect", verified(version))
         assert wal.read_bytes() == b"" and head.read_bytes() == before and manifest.read_bytes() == base
     assert not old.exists()
-    assert not any(b"retired_only" in run.read_bytes() for run in db.glob("run-*"))
+    assert not any(b"retired_only" in run.read_bytes() for run in db.glob("run2-*"))
 
     if write == "wal_synced":
         partial = shutil.copytree(db, db.with_name("partial"))
