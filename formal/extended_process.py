@@ -523,6 +523,58 @@ def result_formats(exchange, run, observer):
     exchange(run(sql) + sync, parsed, bound, columns(0, 0), *result(text), idle)
 
 
+def fetch_portal(exchange, run, observer):
+    parse, bind, fetch, row, complete = (wire[k] for k in ("parse", "bind", "execute", "row", "complete"))
+    parsed, bound, suspended, closed = (wire[k] for k in ("PARSED", "BOUND", "SUSPENDED", "CLOSED"))
+    portal, close = wire["describe"](b"P", ""), wire["close"](b"P", "")
+    sync, flush = wire["message"](b"S"), wire["message"](b"H")
+    idle, active, missing = (b"Z", b"I"), (b"Z", b"T"), (b"E", [b"C34000"])
+    query = "SELECT * FROM batches ORDER BY k"
+    execute(observer, "CREATE TABLE batches(k bigint PRIMARY KEY, v text)", {"tag": "CREATE TABLE"})
+    execute(observer, "INSERT INTO batches VALUES(3,'x'),(1,NULL),(2,'x')", {"tag": "INSERT 0 3"})
+    oid = execute(observer, query, dict(tag="SELECT 3", fields=FIELDS,
+                                       rows=[["1", None], ["2", "x"], ["3", "x"]])).ftable(0)
+    first, second, third = row(b"1", None), row(b"2", b"x"), row(b"3", b"x")
+    start = parse("", query) + bind("", "")
+    one, two, drain = fetch("", 1), fetch("", 2), fetch("")
+    zero = complete("SELECT 0")
+    exchange(start + two + flush, parsed, bound, first, second, suspended)
+    exchange(portal + one + two + drain + sync, frames["columns"](oid), third, suspended, zero, zero, idle)
+    exchange(bind("", "") + two + two + sync, bound, first, second, suspended, third, complete("SELECT 1"), idle)
+    exchange(bind("", "") + one + drain + sync, bound, first, suspended, second, third, complete("SELECT 2"), idle)
+    exchange(bind("", "") + fetch("", 4) + sync, bound, first, second, third, complete("SELECT 3"), idle)
+    exchange(bind("", "") + fetch("", 0xffffffff) + sync, bound, first, second, third, complete("SELECT 3"), idle)
+    exchange(bind("", "") + one + sync, bound, first, suspended, idle)
+    exchange(one + drain + sync, missing, idle)
+    exchange(bind("", "") + one + close + one + drain + sync, bound, first, suspended, closed, missing, idle)
+    exchange(bind("", "") + one + close + bind("", "") + one + sync,
+             bound, first, suspended, closed, bound, first, suspended, idle)
+
+    exchange(run("BEGIN") + sync, parsed, bound, wire["NO_DATA"], complete("BEGIN"), active)
+    filtered = parse("", "SELECT * FROM batches WHERE v=$1 ORDER BY k")
+    mixed = bind("", "", values=[b"x"], inputs=[1], outputs=[1, 0])
+    column = wire["column"]
+    description = wire["description"](column("k", 20, 8, fmt=1, table=oid, number=1),
+                                      column("v", 25, -1, table=oid, number=2))
+    exchange(filtered + mixed + sync, parsed, bound, active)
+    execute(observer, "UPDATE batches SET v='y' WHERE k=2", {"tag": "UPDATE 1"})
+    exchange(one + sync, row(pack("!q", 2), b"x"), suspended, active)
+    execute(observer, "DELETE FROM batches WHERE k=3", {"tag": "DELETE 1"})
+    exchange(parse("", query) + portal + sync, parsed, description, active)
+    exchange(portal + one + flush, description, row(pack("!q", 3), b"x"), suspended)
+    exchange(drain + close + sync, zero, closed, active)
+    exchange(bind("", "") + one + close + one + drain + sync,
+             bound, first, suspended, closed, missing, (b"Z", b"E"))
+    exchange(run("ROLLBACK") + sync, parsed, bound, wire["NO_DATA"], complete("ROLLBACK"), idle)
+    exchange(start + drain + sync, parsed, bound, first, row(b"2", b"y"), complete("SELECT 2"), idle)
+    exchange(filtered + mixed + one + sync, parsed, bound, zero, idle)
+    exchange(start + one + parse("", "SELCT") + one + sync,
+             parsed, bound, first, suspended, (b"E", [b"C42601", b"P1"]), idle)
+    exchange(drain + sync, missing, idle)
+    exchange(parse("", "SELECT 'batches'::regclass::oid AS x") + bind("", "") + one + one + sync,
+             parsed, bound, row(str(oid).encode()), suspended, zero, idle)
+
+
 def transcript(conn, observer, oid):
     # Split Describe / Execute / Sync with Flush. Reading the next response
     # also detects a premature ReadyForQuery or duplicate RowDescription.
@@ -575,6 +627,7 @@ def transcript(conn, observer, oid):
         result_formats(exchange, run, observer)
         input_parameters(exchange, run, observer)
         failed_portal(exchange, run, observer)
+        fetch_portal(exchange, run, observer)
         portal_lifetime(exchange, observer)
         conn.finish()
         check("after Terminate", reader.read(1), b"")
