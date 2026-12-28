@@ -92,6 +92,7 @@ impl.Bind(ref.flow("protected_branch_cases")) {
         impl.file("formal/vectors/legacy_stores.json", purpose = "Retain two acknowledged pre-release stores with different tenant IDs and the same database ID."),
         impl.file("formal/ProtectedAdmission.tla", purpose = "Interleave grants to two protected branches, spare work, recovery and cancellation."),
         impl.file("formal/ProtectedAdmission.cfg", purpose = "Select the finite admission model and its checks."),
+        impl.file("formal/protected_admission.py", purpose = "Compare durable SQL write order for one pipelined and four independently connected sessions on two protected branches. Exclude a lock waiter and check protection changes on existing sessions."),
         impl.file("formal/negative/rules.py", purpose = "Reject session-biased service and blocked recovery or cancellation.")
     ]
 }

@@ -1,0 +1,177 @@
+"""Observe foreground grants by durable write order on the local SQL server."""
+from contextlib import ExitStack, closing, contextmanager
+import os
+from pathlib import Path
+import runpy
+import select
+import signal
+import socket
+import sys
+import tempfile
+import time
+
+import psycopg
+
+workspace = runpy.run_path(str(Path(__file__).with_name("local_workspace.py")))
+local, cli, check = (workspace[key] for key in ("local", "cli", "check"))
+frames = local["frames"]
+
+
+@contextmanager
+def stopped(proc):
+    proc.send_signal(signal.SIGSTOP)
+    try:
+        check(os.WIFSTOPPED(os.waitpid(proc.pid, os.WUNTRACED)[1]), True)
+        yield
+    finally:
+        proc.send_signal(signal.SIGCONT)
+
+
+def burst(stack, conn, start, count):
+    # Each complete Simple Query commits separately. All frames fit in one
+    # socket read. Do not infer execution order from TCP response timing.
+    sock = stack.enter_context(socket.socket(fileno=os.dup(conn.pgconn.socket)))
+    sock.settimeout(5)
+    reader = stack.enter_context(sock.makefile("rb"))
+    sock.sendall(b"".join(frames["message"](b"Q", frames["string"](
+        f"INSERT INTO items VALUES ({i},'ok')")) for i in range(start, start + count)))
+
+    def drain():
+        for _ in range(count):
+            check(frames["receive"](reader), frames["complete"]("INSERT 0 1"))
+            check(frames["receive"](reader), (b"Z", b"I"))
+
+    return drain
+
+
+def writes(after):
+    rows = cli("history", "--from-version", str(after + 1))["activity"]
+    return [row["branch_id"] for row in rows if row["operation"] == "write"]
+
+
+def alternating(observed, a, b):
+    if observed not in ([a, b] * 4, [b, a] * 4):
+        raise AssertionError(("protected branch turns", a, b, observed))
+
+
+def cancel_queued(proc, main, work):
+    # Queue both sockets in one poll batch. The first protected response
+    # witnesses a grant after intake, while the work Query still has none.
+    with ExitStack() as stack:
+        sock = stack.enter_context(socket.socket(fileno=os.dup(work.pgconn.socket)))
+        sock.settimeout(5)
+        reader = stack.enter_context(sock.makefile("rb"))
+        for explicit in (False, True):
+            if explicit:
+                local["query"](work, "BEGIN; UPDATE items SET label='private' WHERE id=1",
+                               [{"tag": "BEGIN"}, {"tag": "UPDATE 1"}], "INTRANS")
+            queries = ("INSERT INTO items VALUES (4,'cancelled')",
+                       "COMMIT" if explicit else "INSERT INTO items VALUES (5,'next')")
+            cut = cli("history")["cut"]
+            with stopped(proc):
+                sock.sendall(b"".join(frames["message"](b"Q", frames["string"](sql)) for sql in queries))
+                drain = burst(stack, main, 200 if explicit else 100, 60)
+            check(select.select([main.pgconn.socket], [], [], 5)[0], [main.pgconn.socket])
+            with stopped(proc):
+                check(select.select([sock], [], [], 0)[0], [])
+                cancel = local["send_cancel"](stack, work)
+            local["cancel_eof"](cancel)
+            # Cancellation must finish while main is still taking grants.
+            check(cut < cli("history")["cut"] < cut + 60, True)
+            check(frames["receive"](reader), (b"E", [b"C57014"]))
+            check(frames["receive"](reader), (b"Z", b"E" if explicit else b"I"))
+            check(frames["receive"](reader), frames["complete"]("ROLLBACK" if explicit else "INSERT 0 1"))
+            check(frames["receive"](reader), (b"Z", b"I"))
+            drain()
+            check(work.execute("SELECT * FROM items ORDER BY id").fetchall(),
+                  [(1, "base"), (2, "keep"), (5, "next")])
+
+
+def exercise(root):
+    local["configure"](root)
+    data, state = root / "db", root / "state"
+    for directory in (data, state):
+        directory.mkdir(mode=0o700)
+    os.environ.update(ZEROLITH_ADMIN_SOCKET=str(root / "operator.sock"), ZEROLITH_STATE_DIR=str(state))
+    port = local["free_port"]()
+    with local["running"](sys.argv[1], data, port) as (proc, main), ExitStack() as stack:
+        def connect(name):
+            return stack.enter_context(closing(psycopg.connect(workspace["dsn"](port, name), autocommit=True)))
+
+        workspace["sql"](port, "main", workspace["diffs"]["CASES"]["demo"][0], "CREATE TABLE\nCREATE INDEX\nINSERT 0 2\n")
+        template = ("--from-template", "main", "--at", str(workspace["catalog"]()["main"]["head"]))
+        a, b = [cli("branch", "create", name, *template)["id"] for name in ("A", "B")]
+        x, y = [cli("branch", "create", name + "/job", "--from", name)["id"] for name in ("A", "B")]
+        one = connect("B")
+        many = [connect(name) for name in ("A", f"branch:{a}", "name:A", "A")]
+        left, right = connect("A/job"), connect("B/job")
+
+        cli("branch", "create", "queued", "--from", "main")
+
+        # A locked protected Query cannot consume every grant. The first
+        # work write must finish while the holder is still in its transaction.
+        holder, waiter = connect("A"), connect("A")
+        local["query"](holder, "BEGIN; UPDATE items SET label='held' WHERE id=2",
+                       [{"tag": "BEGIN"}, {"tag": "UPDATE 1"}], "INTRANS")
+        waiter.pgconn.send_query(b"UPDATE items SET label='private' WHERE id=1; DELETE FROM items")
+        prefix = local["next_result"](waiter, time.monotonic() + 5, "missing suspended prefix")
+        check((prefix.command_status, waiter.pgconn.is_busy()), (b"UPDATE 1", True))
+        local["query"](left, "INSERT INTO items VALUES (3,'spare')", [{"tag": "INSERT 0 1"}])
+        # A still has four runnable sessions. Its blocked fifth session
+        # cannot count as a grant and give B consecutive turns.
+        cut = cli("history")["cut"]
+        with stopped(proc):
+            drains = [burst(stack, one, 4, 4)]
+            drains.extend(burst(stack, conn, 4 + i, 1) for i, conn in enumerate(many))
+        for drain in drains:
+            drain()
+        alternating(writes(cut), a, b)
+
+        cut = cli("history")["cut"]
+        with local["free_descriptors"](proc, 1):
+            with stopped(proc):
+                drains = [burst(stack, conn, 10, 2) for conn in (main, left, right)]
+                cancel = local["send_cancel"](stack, waiter)
+            local["cancel_eof"](cancel)
+            local["completion"](waiter, [{"error": "57014"}], "IDLE")
+            for drain in drains:
+                drain()
+        local["query"](holder, "ROLLBACK", [{"tag": "ROLLBACK"}])
+        observed = writes(cut)
+        check(observed[:2], [0, 0])
+        check(sorted(observed[2:]), [x, x, y, y])
+
+        # Reclassify an existing connection in both directions. Send a
+        # complete write before expiry but resume the server after it.
+        cli("branch", "unprotect", "B")
+        cut = cli("history")["cut"]
+        with stopped(proc):
+            drains = [burst(stack, conn, 20, 1) for conn in (one, many[0])]
+        for drain in drains:
+            drain()
+        check(writes(cut), [a, b])
+        cli("branch", "protect", "B")
+        cli("branch", "create", "short", "--from", "main")
+        short = connect("short")
+        ttl = cli("branch", "ttl", "short", "--seconds", "2")
+        with stopped(proc):
+            short.pgconn.send_query(b"DELETE FROM items")
+            drains = [burst(stack, one, 30, 4)]
+            drains.extend(burst(stack, conn, 30 + i, 1) for i, conn in enumerate(many))
+            drains.extend(burst(stack, conn, 30, 3) for conn in (left, right))
+            check(time.time() < ttl["expires_at"], True)
+            time.sleep(ttl["expires_at"] - time.time() + .05)
+        workspace["revoked"](local["next_result"](short, time.monotonic() + 5, "queued expiry"))
+        for drain in drains:
+            drain()
+        observed = writes(ttl["version"])
+        alternating(observed[:8], a, b)
+        check(sorted(observed[8:]), [x] * 3 + [y] * 3)
+
+        cancel_queued(proc, main, connect("queued"))
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as tmp:
+        exercise(Path(tmp))
+    print("Local SQL: protected branch turns, spare work, cancellation and queued expiry checked.")
