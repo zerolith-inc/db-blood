@@ -11,6 +11,7 @@ import tempfile
 import time
 
 
+BINARY = b"una\xffvailable\n"
 WRONG = "ok [[65],[66]]"
 LONG = "B" * 16384
 WRITE_FAULTS = ("blocked", "resumed")
@@ -61,6 +62,9 @@ def relay(binary):
         print("able", flush=True)
     elif fault in ("wrong", "split"):
         print(WRONG, flush=True)
+    elif fault == "binary":
+        sys.stdout.buffer.write(BINARY)
+        sys.stdout.buffer.flush()
     elif fault == "partial":
         # Finish after the original deadline but before a renewed one.
         print(response[:2], end="", flush=True)
@@ -99,6 +103,11 @@ def challenge(root, fault):
     if fault in ("wrong", "split"):
         error = AssertionError((WRONG, "unavailable"))
         assert duplicate["response"] == WRONG
+    elif fault == "binary":
+        assert duplicate["response"] == {"hex": BINARY.hex()}, duplicate
+        assert failure["error"].startswith("UnicodeDecodeError("), failure
+        assert "UnicodeDecodeError:" in result.stderr
+        return
     elif fault in ("partial", "silent", *WRITE_FAULTS):
         error = TimeoutError(duplicate["request"])
         assert duplicate["response"] == ("unavail" if fault in ("partial", "resumed") else None)
@@ -119,7 +128,7 @@ if __name__ == "__main__":
     else:
         with tempfile.TemporaryDirectory() as root, ThreadPoolExecutor(max_workers=2) as pool:
             cases = [pool.submit(challenge, Path(root) / fault, fault)
-                     for fault in ("wrong", "split", "eof", "silent", "partial", *WRITE_FAULTS)]
+                     for fault in ("wrong", "split", "eof", "binary", "silent", "partial", *WRITE_FAULTS)]
             for case in cases:
                 case.result()
         print("Handoff: rejected duplicate vote success and retained the failing exchange.")
