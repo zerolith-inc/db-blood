@@ -101,9 +101,22 @@ priv fn check_record(file: std.os.Fd, header: [u8], size: u64)
     }
 }
 
+// Compare every available identity byte of an interrupted block zero.
+// The ballot between member and database may differ across generations.
+priv fn matches_zero(owner: Owner, data: [u8]) -> bool {
+    let .Some(id) = owner.member else {
+        return data.len() < 11 || !std.bytes.eq(data[8..11], "ZRP")
+    }
+    if data.len() <= 8 { return true }
+    let end = std.num.min(data.len(), 12)
+    if !std.bytes.eq(data[8..end], "ZRP3"[..end - 8]) { return false }
+    if data.len() >= 13 && data[12] != id { return false }
+    data.len() <= 30 || std.bytes.eq(data[30..], owner.database.bytes[..data.len() - 30])
+}
+
 // An interrupted run can contain just a prefix of the logical ID.
 // Reject misplaced records before recovery can collect them as stale runs.
-priv fn check_run_name(root: str, name: str) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+priv fn check_run_name(root: str, name: str, owner: Owner, installed: bool) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     let parts = name.split("-")
     if parts.len() != 3 { fail Error.Corrupt }
     let generation = number(parts[1]) ?? fail Error.Corrupt
@@ -115,22 +128,27 @@ priv fn check_run_name(root: str, name: str) needs { std.sys.Fs } fails { std.sy
     let n = std.num.min(size, 8)
     let expected: [u8; 8] = [0; 8]
     std.bytes.store_u64_le_slice(mut expected, 0, id)
-    let header = std.sys.Fs.read_exact_at(file, 0, std.num.min(size, 12))?
+    let header = std.sys.Fs.read_exact_at(file, 0, std.num.min(size, 46))?
+    if id == 0 {
+        if owner.member.is_some() && (size > 46 || (installed && size != 46)) { fail Error.Corrupt }
+        if !matches_zero(owner, header) && (installed || !types.zero_filled(file, size)?) { fail Error.Corrupt }
+    }
     check_record(file, header, size)?
-    if !std.bytes.eq(header[..n], expected[..n]) && !types.zero_filled(file, size)? {
+    if !std.bytes.eq(header[..n], expected[..n]) && (installed || !types.zero_filled(file, size)?) {
         fail Error.Corrupt
     }
 }
 
-priv fn check_generation_names(root: str, database: types.DatabaseId, manifest: Manifest)
+priv fn check_generation_names(root: str, owner: Owner, manifest: Manifest)
     needs { std.sys.Fs } fails { std.sys.IoError, Error } {
-    check_entries(root, database, manifest.generation, Set.new())?
+    check_entries(root, owner, manifest.generation, Set.new())?
 }
 
-// During append the selected runs are already validated and immutable.
-// Require all their names without opening every block on every commit.
-priv fn check_entries(root: str, database: types.DatabaseId, active: u64, installed: Set<str>)
+// During append recheck the identity block, but only require the names of
+// the other immutable selected runs.
+priv fn check_entries(root: str, owner: Owner, active: u64, installed: Set<str>)
     needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let database = owner.database
     let seen = 0u64
     let names = std.sys.Fs.list_lossless(root)?
     if !names.invalid.is_empty() { fail Error.Corrupt }
@@ -147,8 +165,9 @@ priv fn check_entries(root: str, database: types.DatabaseId, active: u64, instal
             check_metadata(file, "ZJM3", database, true)?
         } else if name.starts_with("run2-") {
             if entry.kind != .File { fail Error.Corrupt }
-            if installed.contains(name) { seen += 1 }
-            else { check_run_name(root, name)? }
+            let selected = installed.contains(name)
+            if selected { seen += 1 }
+            if !selected || name.ends_with("-0") { check_run_name(root, name, owner, selected)? }
         } else if name.starts_with("log2-") {
             let generation = number(name[5..]) ?? fail Error.Corrupt
             if name != "log2-$generation" || entry.kind != .Dir { fail Error.Corrupt }
