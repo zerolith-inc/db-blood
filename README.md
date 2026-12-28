@@ -23,6 +23,9 @@ blood test
 blood run
 ```
 
+Before changing behavior, [choose the counterexample and enable the local Git hook](docs/preflight.md#実装に入る前に).
+The [db-verification skill](.agents/skills/db-verification/SKILL.md) walks through the same process for agents.
+
 The [Blood workspace](workspace.blood) includes the root executable and `pkg/*`.
 [types](pkg/types/identity.blood) defines scoped snapshot identities.
 [runtime](pkg/runtime/runtime.blood) groups live and simulated providers.
@@ -39,6 +42,7 @@ The release build checks every field against the Lean output.
 | `blood test --engine native -k transactions -k locks` | [Concurrent KV schedules](docs/transaction-schedules.md), lock matrix, branch isolation and restart |
 | `tools/verify branches` | [Branch KV](docs/branch-kv.md) against eager copies, process kills, checkpoint reuse and damage. Also runs in `kv`. |
 | `tools/verify kv` | [Local store](docs/verification-tools.md) — TLC-generated crash schedules, native trace validation, SimDisk replay, damaged logs and Lean revision lookup. Also runs in `blood`. |
+| `tools/verify before [target]` | List AEL targets or inspect one operation (`branches::fork`) or invariant (`branch_cut`). Preserves the last execution report. |
 | `tools/verify inventory` | [実装開始の条件と検証一覧](docs/preflight.md) · Check all AEL assignments without running experiments |
 | `tools/verify compat` | [PostgreSQL comparison](docs/compatibility-checks.md) on independent disposable clusters |
 | `tools/verify quick` | Blood, AEL, lint, Lean, TLC, Alloy, Z3, generated histories, file recovery and PostgreSQL |
