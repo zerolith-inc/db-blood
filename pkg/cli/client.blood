@@ -1,0 +1,138 @@
+namespace command
+
+pub struct Reply { status: u16, body: str }
+
+// A transport returns status zero when it could not obtain a complete reply.
+// It must not resubmit on its own, even if delivery is uncertain.
+pub service Transport {
+    fn send(req: Request) -> Reply
+}
+
+priv fn failure(status: u16, code: str, request_id: Option<str>, retry: str) -> Reply {
+    let r = control.failure(status, code, request_id, retry)
+    .{ status: r.status, body: r.body }
+}
+
+priv fn unavailable(id: Option<str>) -> Reply {
+    failure(503, "unavailable", id, if id.is_some() { "same_request_id" } else { "retry" })
+}
+
+priv fn get(path: str) -> Reply needs { Transport } fails { Reply } {
+    let r = Transport.send(.{ method: "GET", path: path.clone(), body: "" })
+    if r.status == 0 { fail unavailable(.None) }
+    if r.status != 200 { fail r }
+    r
+}
+
+priv fn segment(value: str) -> str {
+    if value == "." { return "%2E" }
+    if value == ".." { return "%2E%2E" }
+    let encoded = ""
+    std.url.encode_component(mut encoded, value)
+    encoded
+}
+
+@derive(std.Json)
+priv struct Entry { id: u64, name: str }
+@derive(std.Json)
+priv struct BranchList { branches: Vec<Entry> }
+@derive(std.Json)
+priv struct SnapshotList { snapshots: Vec<Entry> }
+
+priv fn listing(base: str, snapshots: bool) -> Vec<Entry> needs { Transport } fails { Reply } {
+    if snapshots {
+        let r = get("$base/snapshots")?
+        let .Ok(list) = try std.json.decode<SnapshotList>(r.body) else { fail unavailable(.None) }
+        return list.snapshots
+    }
+    let r = get("$base/branches")?
+    let .Ok(list) = try std.json.decode<BranchList>(r.body) else { fail unavailable(.None) }
+    list.branches
+}
+
+priv fn resolve(entries: Vec<Entry>, target: Target) -> u64 fails { Reply } {
+    match target {
+        .Id(id) => id,
+        .Name(name) => {
+            let found: Option<u64> = .None
+            for item in entries {
+                if item.name == name {
+                    if found.is_some() { fail unavailable(.None) }
+                    found = .Some(item.id)
+                }
+            }
+            let .Some(id) = found else { fail failure(404, "not_found", .None, "fix_request") }
+            id
+        },
+    }
+}
+
+priv fn lookup(base: str, resource: Resource) -> u64 needs { Transport } fails { Reply } {
+    match resource {
+        .Branch(.Id(id)) | .Snapshot(.Id(id)) => id,
+        .Branch(t) => resolve(listing(base, false)?, t)?,
+        .Snapshot(t) => resolve(listing(base, true)?, t)?,
+    }
+}
+
+priv fn prepare_send(dir: str, context: Context, cmd: Command, resolved: Option<u64>) -> Preparation
+    needs { std.sys.Fs, std.sys.Random } fails { Reply } {
+    try { prepare(dir, context, cmd, resolved)? } catch {
+        ReplayError.Invalid => fail failure(400, "invalid", cmd.request_id, "fix_request"),
+        ReplayError.Conflict => fail failure(409, "conflict", cmd.request_id, "new_request_id"),
+        ReplayError.Missing | ReplayError.Corrupt => fail failure(409, "conflict", cmd.request_id, "lookup_request"),
+        _ => fail unavailable(cmd.request_id),
+    }
+}
+
+priv fn mutate(dir: str, context: Context, base: str, cmd: Command) -> Reply
+    needs { std.sys.Fs, std.sys.Random, Transport } fails { Reply } {
+    // Only a fresh named command can ask for resolution. Reopening a saved
+    // request never consults the current owner, even if the name is absent.
+    let state = prepare_send(dir, context, cmd, .None)?
+    if state is .Resolve(item) {
+        let id = lookup(base, item)?
+        state = prepare_send(dir, context, cmd, .Some(id))?
+    }
+    let .Ready(saved) = state else { fail unavailable(cmd.request_id) }
+    let wire = saved.request
+    let reply = Transport.send(.{ method: wire.method, path: "$base${wire.path}", body: wire.body })
+    if reply.status == 0 { fail unavailable(.Some(saved.request_id)) }
+    reply
+}
+
+priv fn dispatch(dir: str, cmd: Command) -> Reply needs { std.sys.Fs, std.sys.Random, Transport } fails { Reply } {
+    let scope = get("/v1/context")?
+    let .Ok(context) = try std.json.decode<Context>(scope.body) else { fail unavailable(cmd.request_id) }
+    if context.tenant.is_empty() || context.database.is_empty() || context.principal.is_empty() {
+        fail unavailable(cmd.request_id)
+    }
+    let base = "/v1/tenants/${segment(context.tenant)}/databases/${segment(context.database)}"
+    let path = match cmd.operation {
+        .Branches => "/branches",
+        .Snapshots => "/snapshots",
+        .Show(id) => "/requests/${segment(id)}",
+        .BranchView { target, at } => {
+            let id = lookup(base, .Branch(target.clone()))?
+            match at {
+                .Time(t) => "/view?branch_id=$id&at=$t",
+                .Version(v) => "/view?branch_id=$id&version=$v",
+                .Head => fail failure(400, "invalid", .None, "fix_request"),
+            }
+        },
+        .SnapshotView(t) => "/view?snapshot_id=${lookup(base, .Snapshot(t.clone()))?}",
+        .Diff { left, right } => {
+            // Both names must refer to the same listing.
+            let entries: Vec<Entry> = if left is .Name(_) || right is .Name(_) { listing(base, false)? } else { [] }
+            "/diff?left=${resolve(entries, left)?}&right=${resolve(entries, right)?}"
+        },
+        _ => return mutate(dir, context, base, cmd)?,
+    }
+    get("$base$path")?
+}
+
+pub fn run(dir: str, cmd: Command) -> Reply needs { std.sys.Fs, std.sys.Random, Transport } {
+    match try dispatch(dir, cmd) {
+        .Ok(reply) | .Err(reply) => reply,
+    }
+}
