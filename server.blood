@@ -8,6 +8,7 @@ priv enum StartupFailure { Busy, InvalidStore }
 
 priv struct Client {
     watch: Watch = .Read,
+    cancel_deadline: Option<u64> = .None,
     fd: i32, pid: u32, login: pgwire.Handshake, session: executor.Session,
     input: std.bytes.Bytes, output: std.bytes.Bytes, waiting: bool = false, closing: bool = false,
 }
@@ -59,7 +60,9 @@ priv fn admit(mut c: Client, verifier: pgwire.Verifier)
     if answer is .Some(pair) {
         let (reply, size) = pair
         c.input.consume(size)
-        c.output.push_bytes(reply)
+        if c.cancel_deadline.is_some() && !c.login.accepting_startup() && c.login.cancellation().is_none() {
+            refuse(mut c, "53300", "remaining connection slot is reserved for cancellation")?
+        } else { c.output.push_bytes(reply) }
     }
 }
 
@@ -131,13 +134,20 @@ priv fn close_client(mut c: Client, mut e: transactions.Engine, mut poll: std.sy
 }
 
 priv fn accept_one(listener: std.os.Fd, mut poll: std.sys.Poller, mut clients: Vec<Client>, pid: u32)
-    -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Fs } fails { std.sys.IoError } {
+    -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     // Durable head replacement opens one temporary file, then syncs
     // its directory after closing it. Reserve that slot during accept.
+    let cancel_only = false
     let socket = try {
         let spare = std.sys.Fs.open("/dev/null", .Read)?
         defer std.sys.Fs.close_quiet(move spare)
-        std.sys.Net.accept_nonblocking(listener)?
+        let accepted = std.sys.Net.accept_nonblocking(listener)?
+        // The listener is shared. With one spare left, accept only the
+        // short startup exchange needed to receive a cancellation.
+        if (try std.sys.Fs.open("/dev/null", .Read)) is .Ok(probe) {
+            std.sys.Fs.close_quiet(move probe)
+        } else { cancel_only = true }
+        move accepted
     } catch {
         err => {
             if err.kind is .Other(code) {
@@ -151,7 +161,9 @@ priv fn accept_one(listener: std.os.Fd, mut poll: std.sys.Poller, mut clients: V
     }
     errdefer std.sys.Net.close_quiet(move socket)
     std.sys.Poll.register_fd(mut poll, socket.borrow(), .{ raw: pid.to_u64() }, std.sys.Interest.of(.Readable))?
-    clients.push(Client.new(std.os.into_raw(move socket), pid))
+    let c = Client.new(std.os.into_raw(move socket), pid)
+    if cancel_only { c.cancel_deadline = .Some(std.sys.Clock.now() + 250000000) }
+    clients.push(move c)
     true
 }
 
@@ -223,6 +235,10 @@ priv fn serve(path: str, port: u16, file: str)
         let i = clients.len()
         while i > 0 {
             i -= 1
+            if clients[i].cancel_deadline is .Some(until) && std.sys.Clock.now() >= until {
+                clients[i].closing = true
+                clients[i].output.clear()
+            }
             if clients[i].output.len() == 0 && !clients[i].closing {
                 try {
                     dispatch(mut clients[i], mut local.engine, verifier)?
