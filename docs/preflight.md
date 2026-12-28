@@ -1,70 +1,70 @@
-# Phase 1の実装を始める条件
+# Prerequisites for Phase 1 implementation
 
-**仕様から検証方法を引き、意図的な間違いを検出できた範囲を確認します。** 現在の対象は参照プログラム、形式モデル、PostgreSQL 18.7です。Bloodサーバーを起動して確認する項目は、合格条件を固定したうえで未合格として残します。
+**Start with the specification, find the relevant checks and establish which deliberate faults they detect.** Current checks cover reference programs, formal models and PostgreSQL 18.7. Fix acceptance criteria for checks that require a running Blood server and leave them pending until they pass on that server.
 
-## 実装に入る前に
+## Before implementation
 
-[検証先行の手順](../.ael/phase1.k)に沿って、まず「どんな間違いを、何を見て判別できるか」を決めます。[エージェント用の手順](../.agents/skills/db-verification/SKILL.md)も同じ基準を使います。
+Follow the [verification-first workflow](../.ael/phase1.k). First identify a fault and the observation that distinguishes it from correct behavior. The [agent instructions](../.agents/skills/db-verification/SKILL.md) use the same criteria.
 
 ```sh
 nix develop
-tools/verify before                     # 操作と不変条件の一覧
-tools/verify before branches::fork      # 入力条件、期待結果、エラー、関連する検証
-tools/verify before branch_cut          # 不変条件から反例と検証先を引く
+tools/verify before                     # List operations and invariants
+tools/verify before branches::fork      # Show preconditions, expected results, errors and related checks
+tools/verify before branch_cut          # Find the counterexample and checks for an invariant
 ```
 
-`before` は現在の AEL と対応表を照合し、計画を JSON で出力します。直前の実行結果は残ります。`flows` から要件と検証ファイルをたどり、`operation.actions` で今回の操作を確認します。`invariants` の `fault` と `witness` は不変条件ごとの代表例です。対象の操作に固有の失敗も選びます。未定義の挙動は先に AEL と対応表に追加します。
+`before` checks the current AEL against the mappings and prints a JSON plan. It preserves the previous run's results. Follow `flows` to the requirements and verification files. Check `operation.actions` for the operation in scope. The `fault` and `witness` fields under `invariants` give a representative example for each invariant. Also choose a failure specific to the operation. If behavior is undefined, add it to AEL and the mappings first.
 
-たとえば、親の値が A のときに子を作り、親だけを B に更新します。子からは A が読めるはずです。親の最新版を追う誤実装なら B が見えます。
+For example, fork a child while the parent contains A, then update only the parent to B. The child should read A. An implementation that follows the latest parent version would read B.
 
-1. 実装前に `python3 -I formal/branch_oracle.py` で全件コピーと差分モデルの一致を確かめ、[親の最新版を追わせる変更](../formal/branch_oracle.py)を検出できることを確認します。修正なら旧版で失敗する最小の入力も残します。期待値と判定方法を独立にレビューして固定します。
-2. 実装後は同じ条件を製品の入口で試し、`tools/verify branches` で実プロセスの分岐や再起動を確認します。新しい反例が既存の試験に含まれなければ回帰例を加えます。参照モデルの一致だけでは並行する SQL の結果まで判定できません。
-3. PR に対象の要件と不変条件、比較元、再現コマンド、実装前の反例と検出理由、実装後の観測結果、未確認の範囲を残します。乱数や障害順序が影響する場合は seed と実行順も添えます。[マージ担当](review.md)が同じ条件で結果を比較します。
+1. Before implementation, run `python3 -I formal/branch_oracle.py` to check agreement between full copies and the delta model. Confirm that it detects [the mutation that follows the latest parent](../formal/branch_oracle.py). For a fix, keep a minimal input that fails on the old revision. Independently review and freeze the expected result and decision procedure.
+2. After implementation, exercise the product entry point under the same conditions. Run `tools/verify branches` to check branching and restart in real processes. Add a regression case for any new counterexample. Agreement between the reference models alone cannot establish the outcome of concurrent SQL.
+3. Record the requirement and invariant, base revision, reproduction commands, initial counterexample, reason for detection, observations after implementation and remaining gaps in the PR. Include the seed and schedule if randomness or fault order matters. The [person merging the PR](review.md) compares results under the same conditions.
 
-### コミット前の検査
+### Pre-commit checks
 
-新しいクローンでは `git config --get core.hooksPath` と `git rev-parse --git-path hooks` で既存の設定とフックを確認します。既存のフックがなければ次を一度実行します。設定は同じクローンの worktree で共有されます。既存のフックがあればその中から [pre-commit](../.githooks/pre-commit) を呼びます。
+In a new clone, inspect existing settings and hooks with `git config --get core.hooksPath` and `git rev-parse --git-path hooks`. If there are no existing hooks, run the following command once. Worktrees of the same clone share this setting. If a hook already exists, have it invoke [pre-commit](../.githooks/pre-commit).
 
 ```sh
 git config --local core.hooksPath .githooks
 ```
 
-製品や検証系を変更したコミットでは、ステージした内容を一時ディレクトリに展開し、`ael check --strict` と `tools/verify before` を実行します。検証器と pin の不一致や、操作と不変条件の対応漏れはここで止まります。失敗したら `git diff --cached` で対象を確認し、意図した変更だけをレビュー後に `ael pin` で固定します。実験の実行順や期待値の妥当性はフックでは判定できません。CI では比較元の検証器と全試験も実行します。
+For product or verification changes, the hook exports the staged files to a temporary directory and runs `ael check --strict` and `tools/verify before`. A verifier that differs from its pin or an incomplete operation or invariant mapping blocks the commit. On failure, inspect the staged changes with `git diff --cached`. Review intentional changes before recording them with `ael pin`. The hook cannot assess the order of experiments or the validity of expected results. CI also runs the verifier from the base revision and the full test suite.
 
-## どこまで確認するか
+## Evidence requirements
 
-| 判断 | 必要な証拠 |
+| Decision | Required evidence |
 | --- | --- |
-| 検証先の漏れがない | AELを評価した全要件が試験手順につながり、全操作が対象を明記した AEL の試験手順につながり、その手順全体で各操作の不変条件をすべて扱う。全手順がPhase 1から到達できる。 |
-| 実装前に調べられる範囲を調べた | 各不変条件の参照元と実行結果が一致する。主な実験に加え、下表の複合ケースも実行する。 |
-| 誤りを検出できる | 変更した規則や入力が、想定した不変条件・証明・観測結果で拒否される。正常例にも到達する。 |
-| 実装後に調べる範囲を分けた | 実機が必要な理由と、製品に与える入力・許容結果・検査経路を残す。実行した参照試験から製品の合否を推定しない。 |
-| 独立レビューで重大な漏れが残っていない | 別の担当者が仕様と検査を突き合わせ、指摘した見逃しを再現する。修正後に同じ誤りを検出できることを確認し、改めてレビューする。 |
+| Verification coverage is complete | Every evaluated AEL requirement leads to a test flow. Each operation has flows that explicitly target it and together cover all its invariants. Every flow is reachable from Phase 1. |
+| All checks available before implementation have run | The reference source for each invariant matches the observed result. Run the combined cases below alongside the primary experiments. |
+| The checks can detect errors | A changed rule or input fails on the expected invariant, proof or observation. The valid case is reachable too. |
+| Product checks are identified separately | Record why the real product is required, the input, allowed outcomes and the path through the checks. Draw conclusions about the product only from product runs. |
+| Independent review found no outstanding material gaps | A second reviewer compares the specification with the checks and reproduces missed faults. After a fix, verify detection of the same fault and repeat the review. |
 
-判定単位は[不変条件ごとの代表的な反例](../formal/vectors/preflight.tsv)です。[各操作の主な試験手順](../formal/vectors/operations.tsv)にはコンポーネント名を含めており、ブランチの復元とホストの復元も区別します。各操作の最初の割り当てを主な手順とし、追加の割り当てもすべて照合します。操作に紐づかない自然文の手順も空白だけなら拒否します。`tools/evidence <base-revision>` は比較元と現在の AEL をそれぞれ評価し、各フローで自然文・操作・参照先が順番どおりに残っているか確認します。途中への追加は許し、置換・順序変更・削除は検出します。文面を意図的に改訂する場合も検証内容の変更として扱います。
+Use a [representative counterexample for each invariant](../formal/vectors/preflight.tsv). The [primary test flow for each operation](../formal/vectors/operations.tsv) includes the component name to distinguish operations such as restoring a branch and restoring a host. The first assignment is primary. Check all additional assignments too. Reject blank prose steps even when they have no operation binding. `tools/evidence <base-revision>` evaluates AEL on both revisions and checks that each flow retains its prose, operations and references in order. It permits insertions and detects replacements, reordering and deletions. Treat intentional wording changes to these steps as verification changes.
 
-手順内の `ael.Step` が別の操作を指す場合や、操作に必要な不変条件が手順全体から抜けた場合は失敗します。例えば WAL 再生には、ファイルの検査、ローカル復旧、複製時の合意の3つが必要です。索引検査に差し替えると、共通の不変条件があっても失敗します。
+The check fails if an `ael.Step` points to a different operation or the flows collectively omit a required invariant. WAL replay, for example, requires file checks, local recovery and replication consensus. Substituting an index check fails even if some invariants overlap.
 
-[判定レポート](../target/evidence/readiness.json) の `operations` から操作ごとの `actions`、事前条件、事後条件、エラーを確認できます。対応表の検査では、手順の自然言語の正しさや、全分岐の実行までは保証できません。製品での各操作の判定は `pending` です。
+The `operations` section of the [readiness report](../target/evidence/readiness.json) lists each operation's `actions`, preconditions, postconditions and errors. Checking the mappings cannot establish that prose is correct or that all execution paths ran. Each product operation remains `pending`.
 
-## 機能の組み合わせで起きる誤り
+## Faults across features
 
-| 組み合わせ | 最小の見落としと判定 |
+| Combination | Minimal failure and distinguishing check |
 | --- | --- |
-| [分岐・DDL・復旧](fork-recovery.md) | 親の列追加と行更新を確定する前に分岐した子に、新しい列や索引値を見せません。再生中にもう一度停止しても確定済みの分岐は残ります。 |
-| [索引再構築・過去参照・GC](../formal/retained_index.py) | 親を削除しても読者と孫が必要とする削除記録、SQL NULL、列IDと出所を保持します。同名の列を再作成しても過去の索引と混ぜません。[Lean](../formal/RetainedIndex.lean)で任意の保護時点の選択結果を証明し、[PostgreSQL](../formal/postgres/plans.py)でREINDEXをまたぐ新旧の実行計画と行を確認します。 |
-| [再送・権限失効・リーダー交代](authority-retry.md) | 応答が消えた作成要求は元のIDを返します。管理権を再付与しても失効したSQL権限は戻りません。 |
-| [休止と再開](../formal/wake.py) | 同時に届いた2件を1人の復旧担当に集約し、旧世代・再生途中・失効済みの要求が実行に入る経路を拒否します。 |
-| [公開・アーカイブ・回収](archive-gc.md) | マニフェストに書かれた位置だけを信じると、必要な更新を飛ばせます。独立に保存したチェックポイントの情報と復元できる行を照合します。 |
-| [複製と復旧](quorum.md) | 同じ更新を含む2台のログを連結すると二重に反映されます。選挙で採用したログの出所を検査します。[ローカルの復旧](recovery-order.md)では、停止前に書かなかったフレームの出現も拒否します。 |
-| [チェックポイントと WAL](../formal/records.py) | 正常なファイルの直後に2件の更新が必要な例で、186通りの欠落、順序違反、破損などを拒否します。古いファイルだけを返す誤りも確認します。 |
-| [起動と初期化](../formal/store_open.py) | Linux の一時ディレクトリを別々の記述子で開き、二重取得、壊れた識別情報からの再初期化、DB ID の1ビット破損、整合性検査を通る別の ID と WAL の組み合わせ、HA から local への変更を拒否します。実プロセスの起動や障害時の永続性は製品で確認します。 |
-| [接続の確立](../formal/postgres/startup.py) | 専用の PostgreSQL 18.7 へループバックで接続し、証明書の検証、SCRAM-SHA-256、接続先、トランザクション状態を確認します。基本の認証方式を選ぶため、この試験ではチャネルバインディングを無効にしています。 |
-| [審査・予算・復旧](../formal/approval.py) | 親子2行の削除と採番変更を一括で扱います。予約中と永続化後の公開前は元の行、採番、課金、監査記録だけが見えることを調べます。クラッシュ後の予約残高をゼロにし、確定後の応答消失でも課金・来歴・反映は各1回です。権限不足と、同じ要求IDで再取得できる業務上の拒否を区別します。 |
-| [論理書き込み量](logical-meter.md) | 上限直前・一致・超過、すでに確保した行と消費したバイト、SAVEPOINTを確認します。独立に確定した採番の費用は払い戻しません。符号化は参照例です。 |
-| [単一キーの履歴](../formal/register.py) | 応答を失った書き込みの成否を両方許しても、成功応答後の古い値は拒否します。2書き込み・2読み取りの実時間順と許される結果を2方式で照合します。 |
+| [Forks, DDL and recovery](fork-recovery.md) | A child forked before the parent commits a new column and a row update must see neither the new column nor its index value. Committed forks survive a second interruption during replay. |
+| [Index rebuilds, historical reads and GC](../formal/retained_index.py) | After parent deletion, preserve tombstones, SQL NULLs, column IDs and provenance needed by readers and grandchildren. Recreating a column under the same name must keep its index separate from historical indexes. [Lean](../formal/RetainedIndex.lean) proves selection at any protected cut. [PostgreSQL](../formal/postgres/plans.py) checks old and new plans and rows across REINDEX. |
+| [Retries, revocation and leader changes](authority-retry.md) | A create request whose response was lost returns the original ID on retry. Restoring administrative rights does not restore revoked SQL access. |
+| [Suspension and wake-up](../formal/wake.py) | Two simultaneous requests share one recovery worker. Reject execution with an old generation, incomplete replay or expired authority. |
+| [Publication, archival and reclamation](archive-gc.md) | Trusting the manifest position alone can skip required updates. Compare recoverable rows with independently saved checkpoint information. |
+| [Replication and recovery](quorum.md) | Concatenating logs from two replicas with the same update applies it twice. Check the provenance of the log selected at election. [Local recovery](recovery-order.md) also rejects frames never written before the stop. |
+| [Checkpoints and WAL](../formal/records.py) | For a valid file followed by two required updates, reject 186 cases including omissions, ordering violations and corruption. Also detect returning only the old file. |
+| [Startup and initialization](../formal/store_open.py) | Open a temporary Linux directory through separate descriptors. Reject double acquisition, reinitialization from corrupt identity data, a one-bit error in the database ID, a different valid ID paired with the WAL and switching from HA to local. Check actual process startup and durability under faults on the product. |
+| [Connection startup](../formal/postgres/startup.py) | Connect to a dedicated PostgreSQL 18.7 instance over loopback. Verify the certificate, SCRAM-SHA-256, connection target and transaction state. Disable channel binding for this test to select the basic authentication mechanism. |
+| [Review, budgets and recovery](../formal/approval.py) | Group deletion of two rows (parent and child) with a sequence change. During reservation and after persistence but before publication, only the original rows, sequence, charges and audit records are visible. A crash leaves no outstanding reservation. A lost reply after commit still produces one charge, one provenance record and one application. Distinguish insufficient permissions from a business rejection retrievable with the same request ID. |
+| [Logical write volume](logical-meter.md) | Check values just below, at and above the limit, previously reserved rows, consumed bytes and SAVEPOINT. Never refund independently committed sequence advances. The encoding is a reference example. |
+| [Single-key histories](../formal/register.py) | Even when a write with a lost reply may have succeeded or failed, reject stale values after an acknowledged write. Cross-check real-time order and allowed results for two writes and two reads with two independent methods. |
 
-## 手元で確かめる
+## Running locally
 
 ```sh
 nix develop -c tools/verify inventory
@@ -72,6 +72,6 @@ nix develop -c tools/verify quick
 nix develop -c jq '.suites, .invariants.safe_wake' target/evidence/readiness.json
 ```
 
-`inventory` は対応関係だけを検査し、`quick` は実験を実行します。どちらも [判定プログラム](../tools/readiness) が今回の結果を新しく書きます。CIの `all` は追加でBloodの負荷試験と独立検証を含めます。週次の長時間試験と別ジョブのRustはこのレポートの実行範囲外です。
+`inventory` checks mappings only. `quick` runs experiments. Both use the [readiness checker](../tools/readiness) to write a fresh report. CI's `all` also runs Blood load tests and independent checks. The weekly soak and separate Rust job fall outside this report.
 
-`reference` の `observed` は今回の参照検査で検出を確認したという意味です。`candidate` はBlood実機待ち、`gaps` はAELで明記した不足、`flows` は合格条件を定義した手順です。検証基盤自体の変更は独立したレビューが必要です。試験の標準出力やCI自体を偽装する変更の妥当性まで、同じCIだけで保証することはできません。
+An `observed` result under `reference` means this run detected the fault in the reference check. `candidate` awaits the Blood product, `gaps` lists limitations recorded in AEL and `flows` defines acceptance criteria. Changes to the verification infrastructure require independent review. CI alone cannot assess the integrity of changes that falsify test output or CI itself.

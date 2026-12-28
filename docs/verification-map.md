@@ -1,157 +1,157 @@
-# PostgreSQL互換性を実装前にどう判定するか
+# Assessing PostgreSQL compatibility before implementation
 
-**同じSQLを実行したとき、どの時点で何が見え、失敗後に何が残るかまで先に決めます。** 現在はPostgreSQL 18.7の参照結果と形式モデルを再現できます。Blood版では、[M5の直接実行](#m5-の分岐と-ddl)で照合できた入力と、接続経由で検証が残る入力を区別します。
+**For the same SQL, define what becomes visible, when it becomes visible, and what remains after a failure.** The PostgreSQL 18.7 reference results and formal models are reproducible today. For Blood, we distinguish inputs verified through [direct execution in M5](#m5-branching-and-ddl) from those that still need verification over a connection.
 
-[Phase 1の全体像](phase-1.md) ／ [分離レベルと基本SQL](postgres-compatibility.md) ／ [接続間の競合44例](transaction-schedules.md) ／ [ポータルと通信順](pgwire-portals.md)
+[Phase 1 overview](phase-1.md) / [Isolation levels and basic SQL](postgres-compatibility.md) / [44 cases of contention across connections](transaction-schedules.md) / [Portals and message ordering](pgwire-portals.md)
 
-## 実装に進む条件
+## When to start implementation
 
-[実装前の手順を定めたAEL](../.ael/phase1.k)に沿って、機能ごとに次の順で進めます。
+Follow the [AEL pre-implementation workflow](../.ael/phase1.k) for each feature.
 
-1. 初期データ、接続ごとの権限・設定、操作順、許される結果を決めます。成功例と対になる失敗例を用意し、失敗のタイミング、再試行、取り消し後の状態も書きます。
-2. 値の法則はLean、操作順は小さなTLA+モデル、SQLの解釈と通信はPostgreSQL実機で確かめます。複数の方法が使える部分では、両方が同じ入力で一致するかも照合します。
-3. 想定した誤りを実際に検出できるか確かめます。別の担当者が期待結果を確認し、反例と検証ファイルを固定します。互換性を下げる大きな判断は、具体的な影響と代替案を示して相談します。
-4. 実装時は期待値を変えず、製品の結果を別に保存します。複数の正解がある場合は、許された結果とその結果に対応する最終状態を組にして判定します。実行していない条件は未検証のまま残します。
+1. Specify the initial data, each connection's permissions and settings, the order of operations, and the allowed outcomes. Pair each success case with a failure case. Document when the failure occurs, how retries work, and the state after rollback.
+2. Check value semantics in Lean, operation ordering in small TLA+ models, and SQL semantics and protocol behavior on a real PostgreSQL server. Where two methods apply, check that they agree on the same inputs.
+3. Confirm that the checks detect the anticipated errors. Have someone else review the expected results, then pin the counterexamples and verification files. Before accepting a material compatibility tradeoff, discuss the concrete impact and alternatives.
+4. During implementation, keep the expected results fixed and save product results separately. When several outcomes are valid, check each allowed outcome together with its corresponding final state. Leave untested conditions marked as unverified.
 
-## どこまで確かめられるか
+## Current verification coverage
 
-| 対象 | 現在実行できる確認 | この確認の限界 |
+| Area | Checks available today | Limits |
 | --- | --- | --- |
-| [本番反映](agent-work.md) | [Lean](../formal/Changes.lean)で主キー単位の3者比較、[TLA+](../formal/Review.tla)で2件の承認と版変更・失効・応答消失、[PostgreSQL](../formal/postgres/review.py)で連鎖削除・制約・採番衝突・検証結果7通り | 列定義や複数表を含む実際の反映、権限、永続化はBloodで検査 |
-| [変更予算](../formal/Budget.tla) | 2取引、行数上限0〜2、容量上限0〜3の全組み合わせで予約・解放・失効・確定を検査。Leanで振替時の合計を証明 | 実時間やレコードのバイト計数、部分ロールバックは未検証 |
-| [マスキング](../formal/Masked.als) | Alloyで最大7個のビューに対する読み取り先と承認可否を検査。復元後の再分岐と直前の親しか確認しない誤りの実例も必須 | 元の値の変換、物理ファイル、権限の実装は別途検査 |
-| [取引の結果照会](../formal/Outcome.tla) | 追跡対象1件の応答消失、証拠の期限切れ、古い復元点を検査。証拠がない状態で取消と答える誤りを検出 | SQL関数や復旧後の実機照会は未検証 |
-| [顧客別の権限](../formal/BranchScope.lean)と[参照モデル](../formal/branch_scope.py) | 範囲外の要素を加えても名前解決が変わらないこと、古い接続と越境承認の拒否を証明。9対象の512通りの権限集合、別DBの同一ID、旧形式の混在、同名の子とスナップショット、失効と移出入を検査 | 移出入は信頼済みの1表1行。CRCは偶発破損用。認証、実バイト形式、SQLやAPIの分離は実機で別途検査 |
-| [保護ブランチの順番](../formal/ProtectedAdmission.tla) | 通常1枠でAが2接続、Bが1接続。保護枝の交代、空き枠での作業、混雑中の復旧と取消を検査 | 処理の進行を仮定。複数枠、任意個の枝、待ち時間や物理的な資源分離は対象外 |
-| [並行要求と失効](../formal/Admission.tla) | 通常処理1枠、mainの要求1件、同じポータルの1行ずつの取得2回、失効、復旧を任意の順で検査。実行中の取得完了、有効な再取得を拒否しないこと、失効後の再開拒否、空き枠の利用、競合時の優先順、復旧可能性を確認 | 処理可能な要求は最終的に処理するという弱公平性を仮定。実機の資源量、待ち時間、複数の顧客、キャンセル、認証と通信は別途検査 |
-| [履歴の保持境界](../formal/HistoryWindow.lean) | 秒単位の任意の時刻で24時間の下限、未来、保持無効を証明。下限時点の最後の確定状態を残せば、期間内の各時点で同時刻のバージョン順を含めて同じ状態を選べることを証明 | 既存の1ブランチで履歴が揃っている場合。実際の時計精度、物理回収と依存先、期間変更の実機試験は別途必要 |
-| [3値論理](../formal/Predicates.lean) | 二重否定、De Morgan則、フィルタと制約の違い、任意長の有限リストの否定と量化を証明 | 比較済みの真理値が入力です。式の評価順や例外は別に検査します。 |
-| [SQLでの真理値](../formal/postgres/predicates.py) | Leanの9組を実機に照合し、要素が0、1、NULLで長さ0〜4の全配列と左辺3種類の363通りを検査。配列自体がNULLの3通りも検査 | 比較演算子は整数の等価・不等価です。 |
-| [型と代入](../formal/postgres/resolution.py) | 4,860通りの値、型、型修飾子、エラーと位置。代入は読み戻した値も検査 | 型ごとに選んだ標本です。型の全値やカスタム演算子は網羅しません。 |
-| [Simple Query](../formal/postgres/queries.py) | 基本194、セッション263、式とクエリの境界92、移行106、カタログと権限106の計761メッセージ | メッセージには複数文が含まれます。件数はSQL構文の対応率を表しません。 |
-| [並行実行](transaction-schedules.md) | 既存27本に47本を追加。DROP INDEX の待機中に索引の対象表が変わった場合のロック解放と名前解決、複数の保持者の XID 順、RELEASE 後の再取得を含む待ち先、実行順、SQLSTATE、確定行を観測 | 指定した競合の再現です。任意の履歴での直列化可能性は別に検証します。 |
-| [拡張問い合わせ](pgwire-portals.md) | libpqの5本と通信フレーム単位の18本。TLA+でエラー回復とポータルを別々に検査 | 生の通信試験はローカルのプロトコル3.0です。ネットワーク切断や全クライアントは未検証です。 |
-| [索引と可視性](../formal/postgres/plans.py) | 2種類の問い合わせを2経路で7時点ずつ、期待行と列情報まで検査 | PostgreSQL上の同一表で検査します。分岐、圧縮、再起動後の製品索引は別に確認します。 |
-| [ORM](orm-reference.md) | 5系統を別々のDBで実行。SQLとエラー計171件を記録し、実際に生成された外部キーも検査 | 参照DBでの固定ワークフローです。Bloodと分岐先への接続は未検証です。 |
-| [親の更新と分岐](fork-order.md) | TLA+で64状態。受付と分岐確定の間に親が確定する場合、子の編集と削除を検査 | 親の2行更新、分岐1回、子の編集1回に限定します。 |
-| [ローカル復旧](recovery-order.md) | TLA+で111状態。未同期末尾の残存、同期後の公開、応答消失、再生中の再停止を検査 | 2バッチ、連続したログが対象です。実ディスク障害や多数決による復旧は別途検証します。 |
+| [Applying changes to production](agent-work.md) | [Lean](../formal/Changes.lean) checks a three-way comparison by primary key. [TLA+](../formal/Review.tla) covers two approvals, version changes, expiration, and lost responses. [PostgreSQL](../formal/postgres/review.py) covers cascading deletes, constraints, identity collisions, and seven validation outcomes. | Check permissions and persistence in Blood, along with applying changes that involve column definitions or multiple tables. |
+| [Change budgets](../formal/Budget.tla) | Check reservations, releases, expiration, and commits for two transactions across every combination of row limits from 0 to 2 and byte limits from 0 to 3. Lean proves that transfers preserve the total. | Real time, counting record bytes, and partial rollback remain unverified. |
+| [Masking](../formal/Masked.als) | Alloy checks read targets and approval eligibility for up to seven views. It must also produce examples of branching again after restore and the error of checking only the immediate parent. | Transforming original values, physical files, and enforcement of permissions need separate checks. |
+| [Transaction outcome lookup](../formal/Outcome.tla) | For one tracked transaction, check lost responses, expired evidence, and an old restore point. Detect the error of reporting an abort when evidence is missing. | SQL functions and lookups on a real server after recovery remain unverified. |
+| [Per-customer permissions](../formal/BranchScope.lean) and [reference model](../formal/branch_scope.py) | Prove that adding entries outside the scope leaves name resolution unchanged, and that stale connections and cross-scope approvals are rejected. Check all 512 permission sets over nine targets, identical IDs in separate databases, mixed legacy formats, children and snapshots with identical names, revocation, export, and import. | Exports and imports use one trusted table with one row. CRC covers accidental corruption. Authentication, the actual byte format, and isolation through SQL and APIs need checks on a real system. |
+| [Scheduling protected branches](../formal/ProtectedAdmission.tla) | With one foreground slot, A has two connections and B has one. Check that protected branches take turns, work can use a spare slot, and recovery and cancellation proceed under load. | Assumes service makes progress. Multiple slots, arbitrary branch counts, wait times, and physical resource isolation are outside scope. |
+| [Concurrent requests and expiration](../formal/Admission.tla) | Explore all interleavings of one request on main, two single-row fetches from the same portal, expiration, and recovery with one foreground slot. Check that an active fetch finishes, a valid next fetch is accepted, resumption after expiration is denied, spare capacity is used, priority holds under contention, and recovery remains possible. | Assumes weak fairness, so continuously enabled service eventually runs. Real resource capacity, wait times, multiple customers, cancellation, authentication, and protocol behavior need separate checks. |
+| [History retention boundaries](../formal/HistoryWindow.lean) | Prove the 24-hour lower bound and the rules for future times and disabled retention for arbitrary timestamps in seconds. Prove that keeping the last committed state at the lower bound preserves state selection at every point in the window, including version order for equal timestamps. | Assumes one existing branch with complete history. Clock precision, physical reclamation and its dependencies, and changes to the retention period need tests on a real system. |
+| [Three-valued logic](../formal/Predicates.lean) | Prove double negation, De Morgan's laws, the distinction between filters and constraints, and negation and quantification over finite lists of arbitrary length. | Inputs are truth values from completed comparisons. Evaluation order and exceptions need separate checks. |
+| [Truth values in SQL](../formal/postgres/predicates.py) | Compare Lean's nine pairs with a real server. Check 363 combinations of three left operands and every array of length 0–4 over 0, 1, and NULL. Check three more cases where the array itself is NULL. | Comparisons cover integer equality and inequality. |
+| [Types and assignment](../formal/postgres/resolution.py) | Check values, types, type modifiers, errors, and error positions in 4,860 cases. Read assigned values back as well. | Covers selected samples for each type. Exhaustive value sets and custom operators are outside scope. |
+| [Simple Query](../formal/postgres/queries.py) | Check 761 messages covering basics (194), sessions (263), expression and query boundaries (92), migrations (106), and catalogs and permissions (106). | A message can contain several statements. Message counts do not measure SQL syntax coverage. |
+| [Concurrency](transaction-schedules.md) | The suite adds 47 schedules to the existing 27. Observe blockers, execution order, SQLSTATE, and committed rows. Cases cover lock release and name resolution when the indexed table changes while DROP INDEX waits, XID order among multiple holders, and lock reacquisition after RELEASE. | Reproduces specified conflicts. Serializability over arbitrary histories needs separate verification. |
+| [Extended query protocol](pgwire-portals.md) | Run five libpq cases and 18 frame-level cases. TLA+ checks error recovery and portals separately. | Raw protocol tests use version 3.0 locally. Network disconnects and the full range of clients remain unverified. |
+| [Indexes and visibility](../formal/postgres/plans.py) | Check expected rows and column metadata for two queries, each using two access paths at seven points in time. | Uses the same PostgreSQL table throughout. Product indexes after branching, compaction, and restart need separate checks. |
+| [ORMs](orm-reference.md) | Run five ORM families in separate databases. Record 171 SQL statements and errors in total and check the foreign keys the ORMs actually create. | Covers fixed workflows on the reference database. Connections to Blood and to child branches remain unverified. |
+| [Parent updates and branching](fork-order.md) | Explore 64 TLA+ states, including a parent commit between accepting and finalizing a fork, and edits and deletions in the child. | Limited to a two-row parent update, one fork, and one child edit. |
+| [Local recovery](recovery-order.md) | Explore 111 TLA+ states, including survival of an unsynced tail, publication after sync, lost responses, and a second stop during replay. | Covers two batches and a contiguous log. Physical disk failures and quorum recovery need separate checks. |
 
-## ストレージ、分岐、分散コミットの追加検証
+## Additional checks for storage, branching, and distributed commits
 
-| 契約 | 確かめられる範囲 |
+| Contract | Coverage |
 | --- | --- |
-| [複合キー](key-order.md) | Leanでint2と有限長byteaの可逆性と順序を証明。PostgreSQLでも2列の方向・NULL順の16通りを全体と先頭列を固定した範囲で照合します。 |
-| [ファイル形式と回収](storage-records.md) | 固定した参照バイト列の破損、ブロック境界、保持時点での7,200通りの範囲読み取りを検査します。 |
-| [ブランチの独立参照モデル](branch-oracle.md) | 100世代を含む840操作を全コピーと差分の両方で実行し、共通祖先、両側の変更、GC後の結果を照合します。 |
-| [3台でのリーダー交代](quorum.md) | 交代1回の有限モデルで合意、公開、最新読み取り、復帰した相手の追従を検査します。 |
-| [SQLの変形・直列化・COPY](postgres-compatibility.md) | 1,600組の入力、3接続の18履歴、CSVとバイナリの転送・中止・接続再利用を実機で検査します。 |
+| [Composite keys](key-order.md) | Lean proves reversibility and ordering for int2 and finite bytea values. PostgreSQL also checks all 16 combinations of sort direction and NULL placement across two columns, both over the full range and with the first column fixed. |
+| [File formats and reclamation](storage-records.md) | Check corruption of pinned reference bytes, block boundaries, and 7,200 range reads at retained points in time. |
+| [Independent branch reference model](branch-oracle.md) | Run 840 operations spanning 100 generations using both full copies and deltas. Compare the common ancestor, changes on both sides, and results after GC. |
+| [Leader change on three nodes](quorum.md) | A finite model with one leader change checks agreement, publication, reads of the latest state, and catch-up by a returning peer. |
+| [SQL rewrites, serializability, and COPY](postgres-compatibility.md) | Check 1,600 input pairs, 18 histories across three connections, and CSV and binary transfers, aborts, and connection reuse on a real server. |
 
-## 実装で間違えやすい境界
+## Implementation pitfalls
 
-### 1. 型が決まるタイミング
+### 1. When types are resolved
 
-[型のAEL](../.ael/expressions.k)と[固定した結果](../formal/postgres/resolution.jsonl)を対応させています。型付き20種類に、型未定の文字列とNULLを加えます。左右を交換した場合も別々に検査します。
+The [AEL type requirements](../.ael/expressions.k) correspond to [pinned results](../formal/postgres/resolution.jsonl). The inputs include 20 typed values, an untyped string, and an untyped NULL. Swapping left and right operands gives a separate test case.
 
-| 操作 | 組み合わせ | 件数 |
+| Operation | Combinations | Cases |
 | --- | --- | --- |
-| 等価、大小、加算、減算、CASE、COALESCE、GREATEST、ARRAY | 8 × 22 × 22 | 3,872 |
-| 乗算、除算、剰余 | 3 × 数値6種類 × 数値6種類 | 108 |
-| 明示キャストと実際の列への代入 | 2 × 22 × 20 | 880 |
+| Equality, ordering, addition, subtraction, CASE, COALESCE, GREATEST, ARRAY | 8 × 22 × 22 | 3,872 |
+| Multiplication, division, remainder | 3 × 6 numeric types × 6 numeric types | 108 |
+| Explicit casts and assignments to actual columns | 2 × 22 × 20 | 880 |
 
-1,372通りで値またはSQL NULLが返り、3,488通りでエラーが返ります。例えば長すぎる文字列を明示的に短くする変換が成功しても、同じ文字列をそのまま列に入れると `22001` になります。検査では型のOID、長さや精度を表す型修飾子、値を別々に比較します。
+Of these cases, 1,372 return a value or SQL NULL and 3,488 return an error. For example, an explicit cast can successfully truncate an overlong string even when inserting the same string directly into a column fails with `22001`. The checks compare the type OID, the type modifier specifying length or precision, and the value separately.
 
-- `$1 IS NULL` だけでは型が決まらず `42P18`。先に `$1 IS NULL`、次に `$1::int` を使う式は `42P08`。整数への変換を先に書くと準備に成功します。
-- `NULL UNION NULL` の後で整数と合わせると、先の2項で既にtextに決まり `42804` になります。同じ3値を1つのVALUESに並べると整数に決まります。
-- 同じドメイン同士のCOALESCEはドメインを維持します。整数と混ぜると基底の整数型になります。評価された負数が正数ドメインの制約に違反すると `23514` です。
-- `NULL` を含む比較では、`NOT IN` が不明でも `NOT EXISTS` は真になり得ます。WHERE、JOINのON、HAVING、FILTER、CASE WHENは真だけを採用し、CHECKは偽だけを拒否します。
+- `$1 IS NULL` alone leaves the type unresolved and returns `42P18`. Using `$1 IS NULL` first and `$1::int` later in the expression returns `42P08`. Putting the integer cast first lets the statement prepare successfully.
+- Combining `NULL UNION NULL` with an integer afterward returns `42804` because the first two terms have already resolved to text. Putting all three values in one VALUES clause resolves to integer.
+- COALESCE preserves the domain when both operands have the same domain. Mixing in an integer yields the underlying integer type. Evaluating a negative number that violates a positive-number domain constraint returns `23514`.
+- In comparisons involving `NULL`, `NOT IN` can be unknown while `NOT EXISTS` is true. WHERE, JOIN ON, HAVING, FILTER, and CASE WHEN accept only true. CHECK rejects only false.
 
-PostgreSQL 18の[演算子の選択](https://www.postgresql.org/docs/18/typeconv-oper.html)、[共通型の決定](https://www.postgresql.org/docs/18/typeconv-union-case.html)、[配列と副問い合わせの比較](https://www.postgresql.org/docs/18/functions-comparisons.html)も参照できます。
+See the PostgreSQL 18 documentation on [operator selection](https://www.postgresql.org/docs/18/typeconv-oper.html), [common type resolution](https://www.postgresql.org/docs/18/typeconv-union-case.html), and [array and subquery comparisons](https://www.postgresql.org/docs/18/functions-comparisons.html).
 
-### 2. 日時、文字列、配列とJSONB
+### 2. Dates and times, strings, arrays, and JSONB
 
-[境界条件のAEL](../.ael/boundaries.k) ／ [実行SQLとすべての応答](../formal/postgres/boundaries.jsonl)
+[AEL boundary conditions](../.ael/boundaries.k) / [SQL and all recorded responses](../formal/postgres/boundaries.jsonl)
 
-| 入力や操作 | PostgreSQL 18.7の観測結果 |
+| Input or operation | Observed behavior in PostgreSQL 18.7 |
 | --- | --- |
-| New Yorkの2024年3月10日午前0時に1日と24時間を加える | 間隔同士は等価でも、翌日午前0時と午前1時に分かれます。11月3日は翌日午前0時と当日午後11時です。 |
-| 時刻の上端 | `24:00:00` を保持でき、0秒を加えると午前0時に戻ります。1マイクロ秒超過は `22008`。秒への丸めは年をまたぎます。 |
-| 異なる照合順序の文字列 | CとPOSIXを両方明示すると連結でも `42P21`。列から暗黙に引き継ぐと連結でき、大小比較は `42P22`、連結結果のソートは `42P21` です。 |
-| 配列のNULL | 整数配列にNULL配列を連結しても元のままです。NULL整数なら要素が増えます。NULL要素同士は配列の等価比較で一致し、包含と重なりでは一致しません。 |
-| 配列の次元 | 2次元配列を添字1個で読むと要素型のNULL、書くと `2202E`。1次元配列を負の添字まで拡張すると下限が変わり、間はNULLで埋まります。 |
-| JSONBの包含 | JSONB配列では同じオブジェクトが複数の部分一致を満たせます。SQLの `jsonb[]` では要素の等価性が必要です。 |
-| JSONBの更新 | 添字5への代入は足りない位置をJSON nullで埋めます。`jsonb_set` は末尾に1個追加します。SQL NULLを渡すと通常版はSQL NULL、既定の `jsonb_set_lax` はJSON nullを格納します。 |
+| Add one day and 24 hours to midnight on March 10, 2024, in New York | The intervals compare equal, yet the results are midnight and 1 a.m. the next day, respectively. On November 3, the results are midnight the next day and 11 p.m. the same day. |
+| Upper limit for time | PostgreSQL can store `24:00:00`. Adding zero seconds wraps it to midnight. Exceeding the limit by one microsecond returns `22008`. Rounding to seconds can cross a year boundary. |
+| Strings with different collations | Explicitly specifying both C and POSIX returns `42P21` even for concatenation. With implicit collations inherited from columns, concatenation succeeds, ordering comparisons return `42P22`, and sorting the concatenated result returns `42P21`. |
+| NULLs in arrays | Concatenating a NULL array to an integer array leaves it unchanged. Concatenating a NULL integer adds an element. NULL elements match each other for array equality but fail to match for containment and overlap. |
+| Array dimensions | With a single subscript on a two-dimensional array, a read returns NULL of the element type and a write returns `2202E`. Extending a one-dimensional array to a negative subscript changes the lower bound and fills the gap with NULLs. |
+| JSONB containment | In a JSONB array, one object can satisfy several partial matches. SQL `jsonb[]` requires element equality. |
+| JSONB updates | Assignment at subscript 5 fills missing positions with JSON null. `jsonb_set` appends one element. Given an SQL NULL as the new value, the regular function returns SQL NULL and the default `jsonb_set_lax` behavior stores JSON null. |
 
-### 3. クエリを組み合わせたとき
+### 3. Combining queries
 
-- 再帰CTEで開始値がsmallint、再帰項がintegerだと `42804`。再帰項もsmallintにそろえると1、2、3を返します。通常のUNION ALLではintegerに昇格します。
-- 未参照の読み取りCTEはMATERIALIZEDでもゼロ除算を評価しません。未参照のINSERTを含むCTEは後続のSELECTから挿入した2行が見えます。
-- 内側のSELECTに書いた `sum(v)` が外側の列だけを参照すると、外側の10と20を集計して1行の30を返します。内側の入力を2行にするとスカラー副問い合わせで `21000` になり得ます。
-- LEFT JOINの右側で計算した定数やCOALESCEも、結合相手のない行ではNULLです。FULL JOIN USINGでは、統合キーと左右それぞれの修飾付きキーを区別します。
-- 空入力の `GROUP BY ()` はcountが0の1行、通常のキー指定では0行です。GROUP BYの裸の別名は参照できますが、同名の入力列があれば入力列を優先します。
-- NULL、NULL、1、5をNULLS FIRSTで並べると、先頭の2行で前後10のRANGEは各2行、前後1グループのGROUPSは各3行を数えます。負のROWS幅は `22013` です。
+- A recursive CTE with a smallint seed and an integer recursive term returns `42804`. Using smallint for the recursive term as well returns 1, 2, 3. An ordinary UNION ALL promotes the result to integer.
+- An unreferenced read-only CTE skips evaluation of a division by zero even with MATERIALIZED. When an unreferenced CTE contains an INSERT, a subsequent SELECT sees the two inserted rows.
+- If `sum(v)` in an inner SELECT references only an outer column, it aggregates the outer values 10 and 20 into one row containing 30. With two inner input rows, a scalar subquery can return `21000`.
+- Even constants and COALESCE expressions computed on the right side of a LEFT JOIN become NULL for unmatched rows. In FULL JOIN USING, distinguish the merged key from the qualified key on each side.
+- For empty input, `GROUP BY ()` produces one row with a count of 0. Grouping by a regular key produces no rows. GROUP BY can reference a bare alias, but an input column with the same name takes precedence.
+- Sort NULL, NULL, 1, 5 with NULLS FIRST. For each of the first two rows, a RANGE frame extending 10 in either direction counts two rows. A GROUPS frame extending one group in either direction counts three. A negative ROWS offset returns `22013`.
 
-### 4. マイグレーション、権限、カタログ
+### 4. Migrations, permissions, and catalogs
 
-[外部キーと移行の記録](../formal/postgres/migrations.jsonl) ／ [カタログと権限の記録](../formal/postgres/catalog.jsonl)
+[Foreign key and migration records](../formal/postgres/migrations.jsonl) / [Catalog and permission records](../formal/postgres/catalog.jsonl)
 
-| 操作 | 判定する時点と結果 |
+| Operation | When the check runs and what it returns |
 | --- | --- |
-| 参照されている親の削除 | 遅延NO ACTIONは確定前に子も削除すれば成功します。RESTRICTは遅延指定でも親のDELETEまたはキーのUPDATEで直ちに `23001` になります。 |
-| 子のSET NULLとSET DEFAULT | NOT NULL違反は削除時に `23502`。削除時点の既定値が親にない非NULLキーなら `23503`。既定値なしでNULLを許す単一列なら親だけ消せます。複合キーの一部だけがNULLならMATCH SIMPLEは許可、MATCH FULLは拒否します。 |
-| 自動採番 | SYSTEM VALUEで1を手動挿入しても未採番です。次に自動で1を取得して重複すると `23505`。次の番号は2です。USER VALUEでは入力した999を無視して採番します。 |
-| NOT NULL NOT VALID | 既存NULLがあっても追加できます。新しいNULLは拒否し、修正前のVALIDATEも `23502`。修正後に検証済みへ変わります。 |
-| 依存関係のある型変更 | ビューや生成列から参照中なら `0A000`。ビュー削除後も整数の外部キーに対してtextへの変更は `42804`、bigintへの変更は成功します。 |
-| ORMが読むメタデータ | 列を削除しても後続列の番号は詰まりません。複合外部キーの列の対応順、索引の式・条件・INCLUDE列、ロールバック前後の列名と索引定義を確認します。 |
-| 同じ準備済み文をロール変更後に再実行 | 参照できる行は実行時のロールに従います。権限の継承とSET ROLEの可否は独立です。表のSELECT権限があってもスキーマのUSAGEがないと、非修飾名を解決できず `42P01` になる例があります。 |
-| 行レベルセキュリティ | 見えない行のUPDATEは0件、更新後の行がWITH CHECK違反なら `42501`。非表示行と一意キーが衝突すると、DO NOTHINGは0件、DO UPDATEは `42501` になります。 |
+| Delete a referenced parent row | Deferred NO ACTION succeeds if the child is also deleted before commit. Even when declared deferrable, RESTRICT immediately returns `23001` on a parent DELETE or key UPDATE. |
+| SET NULL and SET DEFAULT on child rows | A NOT NULL violation returns `23502` at deletion. If the default at deletion is a non-NULL key absent from the parent, the operation returns `23503`. With one nullable column and no default, the parent alone can be deleted. If only part of a composite key is NULL, MATCH SIMPLE accepts it and MATCH FULL rejects it. |
+| Identity generation | Manually inserting 1 with SYSTEM VALUE leaves the sequence untouched. The next generated value is 1, causing a duplicate and `23505`. The following value is 2. USER VALUE ignores the supplied 999 and generates a value. |
+| NOT NULL NOT VALID | The constraint can be added despite existing NULLs. It rejects new NULLs, and VALIDATE before repair also returns `23502`. After repair, validation marks the constraint as valid. |
+| Change a type with dependencies | A dependent view or generated column causes `0A000`. Even after dropping the view, changing to text with an integer foreign key returns `42804`. Changing to bigint succeeds. |
+| Metadata read by ORMs | Dropping a column preserves the numbers of later columns. Check the order of column mappings in composite foreign keys, index expressions, predicates and INCLUDE columns, and column names and index definitions before and after rollback. |
+| Re-execute a prepared statement after changing roles | The role at execution determines which rows are visible. Privilege inheritance is independent of permission to SET ROLE. Even with SELECT on the table, missing USAGE on its schema can prevent resolution of an unqualified name and cause `42P01`. |
+| Row-level security | Updating an invisible row affects zero rows. If the updated row violates WITH CHECK, the operation returns `42501`. On a unique key conflict with a hidden row, DO NOTHING affects zero rows and DO UPDATE returns `42501`. |
 
-[PostgreSQLの行ポリシー](https://www.postgresql.org/docs/18/ddl-rowsecurity.html)の確認に加え、製品ではDBやブランチの利用権限、履歴・差分を読む際の制限を別途検証します。
+In addition to checking [PostgreSQL row policies](https://www.postgresql.org/docs/18/ddl-rowsecurity.html), verify access to databases and branches and restrictions on reading history and diffs separately in the product.
 
-### 5. 同じ読み取り時点での索引比較
+### 5. Comparing index scans at the same snapshot
 
-REPEATABLE READで、部分索引を使う並べ替えと式索引を使う検索を行います。開始直後、自分の更新・削除・再挿入後、SAVEPOINTでの取消後、他の接続の確定直後、新しいトランザクションの5時点を比べます。
+Under REPEATABLE READ, sort using a partial index and search using an expression index. Before rebuilding the indexes, compare the results at five points — at transaction start, after the transaction's own updates, deletions, and reinsertion, after rollback to a savepoint, immediately after another connection commits, and in a new transaction.
 
-各時点で全表走査と指定した索引走査が実際に実行されたことを `EXPLAIN ANALYZE` で確認します。両経路が同じ誤答を返す場合も検出するため、事前に定めた行と列情報を両方に照合します。製品の合格条件は結果と可視性で、PostgreSQL固有の実行計画の形は要求しません。
+At each point, use `EXPLAIN ANALYZE` to verify that the full table scan and the specified index scan both ran. Check both paths against predefined rows and column metadata to catch cases where both return the same wrong answer. Product acceptance depends on results and visibility. The execution plan may differ from PostgreSQL's.
 
-## 障害を同じ順で再現する
+## Replaying faults in the same order
 
-[障害試験のAEL](../.ael/simulation.k)では、Bloodの時計、乱数、実行順、ディスク、オブジェクト入出力、通信を差し替え可能にします。同じ初期状態、シード、同時刻の選択順、障害を記録して2回再生します。障害が発火しなかった試験、イベントの余りや欠落、復旧後に処理を再開できない試験は失敗です。
+The [AEL fault test contract](../.ael/simulation.k) requires replaceable sources of time and randomness, scheduling, disk and object I/O, and communication in Blood. Record the initial state, seed, tie-breaking order for simultaneous events, and faults. Replay the same run twice. A run fails if a fault never triggers, events are extra or missing, or processing cannot resume after recovery.
 
-- 時計を戻しても失効した権限は復活しません。未確認の48時間の進みで履歴を回収しません。
-- 通常のディスク枠を使い切った場合とクライアントが受信を止めた場合に、復旧やキャンセルが進むことを確認します。
-- 短命ブランチを作り直し、保持が必要な要求記録と不要になった私有データを区別します。列を同名で再作成しても過去の型と値を保存し、ファイル形式の移行途中に停止しても新旧のファイルが混ざらないことを検査します。
+- Moving the clock backward must leave expired permissions invalid. An unconfirmed 48-hour jump forward must preserve history.
+- Check that recovery and cancellation make progress when normal disk space is exhausted and when a client stops receiving data.
+- Recreate a short-lived branch and distinguish request records that must be retained from private data that can be discarded. Check that recreating a column under the same name preserves historical types and values, and that stopping during a file format migration leaves no mixture of old and new files.
 
-現在は[Bloodの可視性試験と独立した検証](verification-tools.md)に加え、テスト用のファイルへ書き込むプロセスを13か所で停止し、記録した動作をTLA+と照合します。Apalacheは4モデル、Elleは保存した履歴、SQLancerはPostgreSQL 18.7を検査します。Bloodサーバーの障害再生、電源断、実レプリカの履歴検査、PostgreSQLとの比較は実装後の合格条件です。
+Alongside the [Blood visibility tests and independent checks](verification-tools.md), current tests stop a process writing to a test file at 13 points and compare the recorded behavior with TLA+. Apalache checks four models, Elle checks saved histories, and SQLancer checks PostgreSQL 18.7. Fault replay on the Blood server, power loss, history checks on real replicas, and comparison with PostgreSQL are acceptance criteria once the corresponding features are implemented.
 
-## 再現方法
+## Reproducing the results
 
 ```sh
 nix develop -c tools/postgres
 nix develop -c tools/verify quick
 ```
 
-前者はローカルの使い捨てクラスタで実行し、後者ではLeanの出力と固定した表の一致、TLCの状態探索、AELの検証先の一致も確認します。参照結果は実行時に上書きしません。判定コード自体が整数の1を真として通す、余分な2行目を無視する、INSERTの応答と異なる値が保存されたのに通す、という誤りも実機で検査します。
+The first command runs against a disposable local cluster. The second also checks that Lean output matches the pinned tables, explores states with TLC, and verifies that AEL points to the expected checks. Runs leave reference results unchanged. Tests on a real server also check for errors in the verdict logic itself, such as accepting integer 1 as true, ignoring an extra second row, or accepting a stored value that differs from the INSERT response.
 
-## M5 の分岐と DDL
+## M5 branching and DDL
 
-`nix develop -c python3 -I formal/postgres/direct_sql.py` で、[デモ](phase-1.md)の親子に対する[73件の Query と期待値](../formal/postgres/direct_sql.jsonl)を PostgreSQL 18.7 で再現します。`fork` の行ではその文の直前に親を複製します。`index` を指定した29文では全件走査と指定索引の実行計画を確認し、結果・列情報を同じ期待値と比較します。同じラベルの2行が別々に読め、片方の削除と取り消しで見える行が変わることを確認します。デモの3文を1件の Query として送り、途中で失敗した場合の DDL の取り消しも検査します。主キー重複・NOT NULL 違反・失敗後の文について SQLSTATE と取引状態を確認します。
+Run `nix develop -c python3 -I formal/postgres/direct_sql.py` to reproduce [73 Query messages and their expected results](../formal/postgres/direct_sql.jsonl) on PostgreSQL 18.7 for the parent and child in the [demo](phase-1.md). For each `fork` entry, the test clones the parent immediately before the statement. For the 29 statements specifying an `index`, it checks execution plans for a full scan and the specified index, then compares both sets of results and column metadata with the same expectations. It verifies that two rows with the same label can be read separately and that deleting one and rolling back the deletion change which rows are visible. It also sends the three demo statements as one Query and checks DDL rollback on failure partway through. It checks SQLSTATE and transaction status for duplicate primary keys, NOT NULL violations, and statements after a failure.
 
-[比較器](../formal/postgres/direct_sql.py)は親子の取り違え、削除した行の復活、片方の経路だけに残った古い行、取り消した列の残存、親子の列名の混同、ROLLBACK の差し替え、非一意索引の一意化など17件の誤りを検出します。ここでは親の複製に PostgreSQL の TEMPLATE を使います。製品の分岐時の転送量や復旧の保証は、Blood で測る必要があります。
+The [comparator](../formal/postgres/direct_sql.py) detects 17 errors, including swapping parent and child, resurrecting a deleted row, leaving a stale row on only one access path, retaining a rolled-back column, confusing parent and child column names, substituting another command for ROLLBACK, and making a nonunique index unique. The test uses PostgreSQL's TEMPLATE to clone the parent. Use Blood to measure the amount of data transferred at fork time and verify the product's recovery guarantees.
 
-`nix develop -c blood test --engine native -k executor` は[同じ73件をBloodで実行](../pkg/executor/direct_tests.blood)します。親を確定済みの版から分岐し、結果の順序、タグ、列名、型、値、エラーの位置と診断名、取引状態を比較します。29組の検索では、取引エンジンが走査したキー範囲を記録し、指定の範囲を1回だけ走査したことを検査します。[索引から1件だけ消した試験](../pkg/executor/boundary_tests.blood)では、その行を全件走査だけが返すことも確認します。
+`nix develop -c blood test --engine native -k executor` runs [the same 73 cases in Blood](../pkg/executor/direct_tests.blood). It forks from a committed version of the parent and compares result order, command tags, column names, types, values, error positions, diagnostic names, and transaction status. For the 29 pairs of lookups, it records the key ranges scanned by the transaction engine and verifies that the specified range was scanned exactly once. A [test that removes one index entry](../pkg/executor/boundary_tests.blood) confirms that only the full scan returns the affected row.
 
-[実行計画の試験](../pkg/executor/planning_tests.blood)では、等値条件のある列にその文から見える二次索引があれば、その索引を選択します。索引作成の取り消しや別取引の確定を挟み、読み取った行と実際の走査範囲を照合します。両経路の比較には走査方法を明示できます。未対応の句は実行時に拒否します。[行の競合試験](../pkg/executor/contention_tests.blood)では、更新の待機後も元の文の対象を保ち、確定した行の条件を再評価します。別々の行を追加した取引が逆順で確定しても行番号が衝突しないことを再起動後に確認します。表ロック待ちと行ロック待ちの両方で、先行する文の結果を重複して返さずに再開します。
+The [planning tests](../pkg/executor/planning_tests.blood) check that a statement selects a visible secondary index on a column with an equality condition. They compare rows read and ranges actually scanned across rollback of index creation and commits by other transactions. Tests can specify the scan method to compare the two paths. Unsupported clauses are rejected at execution. The [row contention tests](../pkg/executor/contention_tests.blood) verify that after waiting for an update, the engine preserves the original statement's targets and rechecks the predicate against the committed row. After restart, they verify that row numbers do not collide even when transactions inserting distinct rows commit in reverse order. Execution resumes after both table and row lock waits without repeating results from earlier statements.
 
-[索引の境界試験](../pkg/executor/index_size_tests.blood)は、標準の8 KiBページとPGLZ圧縮での単一text列を対象にします。[名前解決の試験](../pkg/executor/namespace_tests.blood)では、暗黙の `pg_catalog` と同名のユーザー表への誤更新を拒否します。実際のカタログ照会、複数列の索引、通信経由でのSQL互換性は別途検証します。
+The [index limit tests](../pkg/executor/index_size_tests.blood) cover a single text column with standard 8 KiB pages and PGLZ compression. The [name resolution tests](../pkg/executor/namespace_tests.blood) reject accidental updates to a user table that shares a name with a relation in the implicit `pg_catalog` schema. Actual catalog queries, multicolumn indexes, and SQL compatibility over the wire need separate checks.
 
-`nix develop -c tools/verify branches` では[SQLを実行するプロセス](../sqlcheck.blood)を[7回強制終了](../formal/sql_process.py)します。チェックポイントの公開と回収、WALの一部書き込みと同期、応答、再生中に停止させます。復旧後の行、列、実際に走査したキー範囲に加え、主キーと二次索引の全エントリも照合します。チェックポイント後のWALだけにある変更を落とすと、DBを開けてもSQLの比較は失敗します。
+`nix develop -c tools/verify branches` [forcibly stops](../formal/sql_process.py) the [SQL process](../sqlcheck.blood) seven times. The stops cover checkpoint publication and reclamation, partial WAL writes and sync, responses, and replay. After recovery, it checks rows, columns, actual key ranges scanned, and every primary and secondary index entry. If a change present only in the WAL after the checkpoint is lost, the SQL comparison fails even if the database opens.
 
-同じ行を再度書き込んで最終値だけが一致する場合も、親と子の確定版、WAL の確定件数と長さ、2回目の再起動後のヘッダーまで比較して二重公開を検出します。システム列を条件に使う検索と、システム索引に対する DDL の権限診断は、PostgreSQL との照合が残っています。
+Writing the same row twice can leave the expected final value. To detect duplicate publication, the test also compares committed versions on the parent and child, the WAL commit count and length, and the header after a second restart. Queries with predicates on system columns and permission diagnostics for DDL on system indexes still need comparison with PostgreSQL.
 
-## M6 のローカル接続
+## M6 local connections
 
-`nix build` の後、`nix develop -c python3 -I formal/local_process.py result/bin/zerolith` で [Blood の実プロセス](../formal/local_process.py)を起動します。専用の一時ディレクトリと一時的な SCRAM 検証子を使います。管理者 `postgres` で IPv4 ループバックの `main` に接続し、[psql と Simple Query の期待値](../formal/postgres/local_server.py)および[分割・連続送信の応答](../formal/postgres/simple_frames.py)を照合します。
+After `nix build`, run `nix develop -c python3 -I formal/local_process.py result/bin/zerolith` to start the [actual Blood process](../formal/local_process.py). The test uses a dedicated temporary directory and a temporary SCRAM verifier. It connects to `main` over IPv4 loopback as the `postgres` administrator and checks [expected psql and Simple Query results](../formal/postgres/local_server.py) and [responses to fragmented and back-to-back messages](../formal/postgres/simple_frames.py).
 
-別接続の未確定更新を読み取れないこと、行の待機後に確定・切断の結果を反映することを確認します。同じ保存先での二重起動は別ポートでも拒否します。通常停止と強制終了の両方で未確定行が消え、成功応答を受けた行は再起動後も残ります。停止後に保存先を破損させると再初期化を拒否します。
+The test verifies that one connection cannot read another's uncommitted updates and that a waiter on a row sees the effects of a commit or disconnect. A second process using the same storage directory must fail to start even on a different port. After either a normal shutdown or forced termination, uncommitted rows disappear and acknowledged rows survive restart. If the storage directory is corrupted after shutdown, the server refuses to reinitialize it.
 
-この検査は管理API、ブランチ限定の資格情報、TLS、拡張問い合わせ、psql の表定義表示、9クライアントの全操作をカバーしません。PostgreSQL 同士で校正する互換性検査と製品での合否は区別します。
+This check excludes the management API, branch-scoped credentials, TLS, extended queries, table descriptions in psql, and the full set of operations across all nine clients. Calibration between two PostgreSQL servers and product acceptance have separate verdicts.

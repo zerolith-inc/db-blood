@@ -1,54 +1,54 @@
-# 論理書き込み量と予約
+# Logical write volume and reservations
 
-**行数と書き込み量は変更前にまとめて予約します。** どちらかが上限を超えると `53400` で文を止めます。独立して確定した採番の書き込み量は、その後のロールバックでも消えません。
+**The database reserves the row count and write volume together before applying a change.** If either limit would be exceeded, the statement stops with `53400`. A later rollback does not erase the bytes charged for a sequence advance that committed independently.
 
-[変更予算の契約](../.ael/agent_work.k)に対する[検査条件](../.ael/logical_meter.k)です。[参照コード](../formal/logical_meter.py)をリポジトリ直下で `nix develop -c python3 -I formal/logical_meter.py` として実行します。
+The [change budget contract](../.ael/agent_work.k) defines the requirements for these [checks](../.ael/logical_meter.k). Run the [reference implementation](../formal/logical_meter.py) from the repository root with `nix develop -c python3 -I formal/logical_meter.py`.
 
-## 何を数えるか
+## What counts
 
-圧縮や物理的な分割をする前の論理レコードを、適用した変更ごとに数えます。索引、WAL のヘッダー、複製、コンパクションは含めません。キーを変更する更新は旧キーと新キーを記録して 1 行です。値が変わらない更新も、実際に 2 回適用した場合は 2 行分を計上します。
+For each change applied, count the logical record before compression or splitting into physical records. Exclude indexes, WAL headers, replication, and compaction. An update that changes a key records both the old and new keys and counts as one row. Applying an update twice counts as two rows even if the value stays the same.
 
-[固定ベクトル](../formal/vectors/logical_meter.tsv)の各行には例の名前、行数、バイト数、全バイトの 16 進表記をタブ区切りで保存しています。実行時に期待値を書き換えません。各例でバイト列と長さを照合し、上限が必要量より 1 小さい場合、等しい場合、1 大きい場合を試します。行の変更には行数上限 0 の試験も加えます。
+Each line of the [fixed test vectors](../formal/vectors/logical_meter.tsv) contains the example name, row count, byte count, and full byte sequence in hexadecimal, separated by tabs. The checks never rewrite the expected values at runtime. For each example, they compare the byte sequence and its length and test limits one below, equal to, and one above the required amount. Row changes also get a test with a row limit of zero.
 
-| 例 | 対象と結果 | 行数 | バイト数 |
+| Example | Operation | Rows | Bytes |
 | --- | --- | ---: | ---: |
-| `insert_null` | `('a', -1, NULL)` を挿入 | 1 | 25 |
-| `insert_empty` | 第 3 列を空文字列にして挿入 | 1 | 27 |
-| `insert_utf8` | 第 3 列を「雪」にして挿入 | 1 | 30 |
-| `other_object` | 上と同じ行を別の表に挿入 | 1 | 30 |
-| `update_equal` | `('a', -1, '雪')` を同じ値に更新 | 1 | 31 |
-| `move_key` | 旧キー `a` から `('雪', -1, '')` に更新 | 1 | 35 |
-| `delete` | キー `a` を削除 | 1 | 9 |
-| `catalog` | 属性 `name` を `items` に設定 | 0 | 22 |
-| `sequence` | 採番位置 `last` を 42 に設定 | 0 | 25 |
+| `insert_null` | Insert `('a', -1, NULL)` | 1 | 25 |
+| `insert_empty` | Insert with an empty string in the third column | 1 | 27 |
+| `insert_utf8` | Insert with “雪” in the third column | 1 | 30 |
+| `other_object` | Insert the same row as above into another table | 1 | 30 |
+| `update_equal` | Update `('a', -1, '雪')` to the same values | 1 | 31 |
+| `move_key` | Update the row at key `a` to `('雪', -1, '')` | 1 | 35 |
+| `delete` | Delete key `a` | 1 | 9 |
+| `catalog` | Set the `name` attribute to `items` | 0 | 22 |
+| `sequence` | Set the sequence position `last` to 42 | 0 | 25 |
 
-次の 2 例では、1 件目を受け付けた後に 2 件目だけを `53400` で拒否し、両方のカウンタが変わらないことを確かめます。
+The next two examples verify that the first operation succeeds, only the second is rejected with `53400`, and the rejection leaves both counters unchanged.
 
-| 上限 | 1 件目 | 2 件目 | 拒否直後の予約中（行／バイト） | 使用済み（行／バイト） |
+| Limits | First operation | Second operation | Reserved immediately after rejection (rows/bytes) | Used (rows/bytes) |
 | --- | --- | --- | ---: | ---: |
-| 1 行、100 バイト | NULL を含む挿入 | キー変更 | 1／25 | 0／0 |
-| 1 行、25 バイト | 独立した採番 | NULL を含む挿入 | 0／0 | 0／25 |
+| 1 row, 100 bytes | Insert with NULL | Change key | 1/25 | 0/0 |
+| 1 row, 25 bytes | Independent sequence advance | Insert with NULL | 0/0 | 0/25 |
 
-## 比較用の符号化 v1
+## Reference encoding v1
 
-この例では数値は上位バイトから、文字列は UTF-8 で格納します。長さはすべてバイト単位です。
+These examples store numbers in big-endian order and strings in UTF-8. All lengths are in bytes.
 
-1. 版番号 1 を 1 バイト、操作を ASCII 1 バイト（挿入 I、更新 U、削除 D、カタログ C、採番 S）、固定のオブジェクト ID を符号なし 4 バイトで置きます。表は `0x01020304`、別の表は `0x01020305`、カタログは 2、シーケンスは 3 です。
-2. キーの長さを符号なし 2 バイトで置き、キーを続けます。削除はここで終わります。更新に限りキー変更の有無を 0 または 1 の 1 バイトで示し、変更時は同じ形式で新キーを追加します。
-3. 結果の列数を 1 バイトで置き、全列を順に記録します。各列は型 1 バイトと値の有無 1 バイトで始まります。型は ASCII の `t`（文字列）、`i`（符号付き 4 バイト整数）、`b`（符号付き 8 バイト整数）です。NULL は値なしの 0 で終わり、値ありの 1 には符号なし 2 バイトの長さと値が続きます。空文字列にも長さ 0 の 2 バイトがあります。
+1. Write version 1 as one byte, the operation as one ASCII byte (I for insert, U for update, D for delete, C for catalog, S for sequence), and a fixed object ID as an unsigned four-byte integer. The IDs are `0x01020304` for the table, `0x01020305` for the other table, 2 for the catalog, and 3 for the sequence.
+2. Write the key length as an unsigned two-byte integer, followed by the key. A delete ends here. For updates only, write a one-byte flag (0 or 1) indicating whether the key changed. If it changed, append the new key in the same format.
+3. Write the resulting column count as one byte, then record every column in order. Each column starts with a one-byte type tag and a one-byte presence flag. The ASCII type tags are `t` for a string, `i` for a signed four-byte integer, and `b` for a signed eight-byte integer. A NULL ends with the presence flag set to 0. A flag of 1 is followed by an unsigned two-byte length and the value. Even an empty string has a two-byte length field set to 0.
 
-## SAVEPOINT と独立した採番
+## SAVEPOINT and independent sequence advances
 
-上限を 2 行、85 バイトとします。親で `insert_null` を予約し、SAVEPOINT 後に `move_key` を予約します。この時点で 2 行、60 バイトを予約済みです。独立した採番の 25 バイトがちょうど入ります。上限が 84 バイトなら採番は `53400` となり、先の予約はそのままです。
+Set the limits to 2 rows and 85 bytes. Reserve `insert_null` in the parent transaction, then reserve `move_key` after a SAVEPOINT. The reservations now total 2 rows and 60 bytes. The 25 bytes for an independent sequence advance fit exactly. With an 84-byte limit, the sequence advance fails with `53400` and leaves the earlier reservations intact.
 
-| 上限 85 バイトのとき | 予約中（行／バイト） | 使用済み（行／バイト） |
+| With an 85-byte limit | Reserved (rows/bytes) | Used (rows/bytes) |
 | --- | ---: | ---: |
-| 独立した採番が確定 | 2／60 | 0／25 |
-| ROLLBACK TO でキー変更を取り消す | 1／25 | 0／25 |
-| 同じ SAVEPOINT で削除を予約し RELEASE で親へ移す | 2／34 | 0／25 |
-| 親を COMMIT した場合 | 0／0 | 2／59 |
-| 親を ROLLBACK した場合 | 0／0 | 0／25 |
+| Independent sequence advance commits | 2/60 | 0/25 |
+| ROLLBACK TO undoes the key change | 1/25 | 0/25 |
+| Reserve a delete at the same SAVEPOINT and transfer the reservation to the parent with RELEASE | 2/34 | 0/25 |
+| If the parent issues COMMIT | 0/0 | 2/59 |
+| If the parent issues ROLLBACK | 0/0 | 0/25 |
 
-同じ検査で、NULL と空文字列の混同、新キーの欠落、上限と等しい予約の拒否、既存の予約を無視した採番、予約済み行数や使用済みバイト数の見落とし、ROLLBACK TO による採番分の返却、RELEASE による予約の消失を一つずつ検出します。
+The same checks detect each of the following errors individually. They catch conflating NULL with an empty string, omitting the new key, rejecting a reservation that exactly meets the limit, advancing a sequence without accounting for existing reservations, overlooking reserved rows or used bytes, refunding the sequence charge on ROLLBACK TO, and losing a reservation on RELEASE.
 
-符号幅、型記号、メタデータだけの変更を 0 行とする扱いは、この比較例に限った取り決めです。製品の符号化と他の型への適用は別途確定が必要です。採番は独立して永続化する場合だけを扱います。複数取引の競合は[予算モデル](../formal/Budget.tla)で扱い、Blood での実際の計数、クラッシュ時の予約の復元、実行時間の計測は製品試験に残ります。
+The field widths, type tags, and convention of counting metadata-only changes as zero rows apply only to these reference examples. The product encoding and how it applies to other types remain to be specified. The examples cover only sequence advances that persist independently. The [budget model](../formal/Budget.tla) covers contention between transactions. Product tests still need to verify actual metering in Blood, recovery of reservations after a crash, and execution time measurement.

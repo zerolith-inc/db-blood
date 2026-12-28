@@ -1,46 +1,46 @@
-# Zerolith DB　Phase 1 確認用仕様
+# Zerolith DB Phase 1 review guide
 
-**普段はPostgreSQL用のアプリから使い、エージェントには本番のある時点から分けた書き込み可能なDBを渡せます。** エージェントが列を増やしても、行を消しても、本番には反映されません。作業後は差分を見て、ブランチごと破棄できます。通常の分岐から成果を取り込むには、本番に生じる変更を審査し、管理者がその内容を明示的に承認します。
+**Use your existing PostgreSQL applications and give an agent a writable database forked from a point in production history.** The agent can add columns or delete rows without affecting production. When the work is done, you can inspect the diff and discard the entire branch. To bring changes from a regular fork into production, an administrator must review their effects on production and explicitly approve them.
 
-初期製品のサーバー、SQL、ストレージ、複製、管理API、CLIを **Blood** で作ります。Linuxで単一バイナリを動かすセルフホスト型OSSを目指します。現在は[ローカルのブランチ対応KV](branch-kv.md)で[複数の取引](transaction-schedules.md#bloodのkvで確認する範囲)を実行し、[デモのSQLをBloodに直接渡して検証](verification-map.md#m5-の分岐と-ddl)できます。[ローカルサーバー](verification-map.md#m6-のローカル接続)では、管理者が `psql` から `main` に接続できます。以下は管理APIやCLIを含むPhase 1の仕様です。
+We are building the initial server, SQL engine, storage, replication, management API and CLI in **Blood**. The goal is a self-hosted, open-source database that runs as a single Linux binary. Today, the [local branchable KV store](branch-kv.md) can run [multiple transactions](transaction-schedules.md#coverage-in-bloods-key-value-layer), and you can [test the demo SQL directly in Blood](verification-map.md#m5-branching-and-ddl). Administrators can connect to `main` with `psql` on the [local server](verification-map.md#m6-local-connections). The rest of this guide describes the Phase 1 specification, including the planned management API and CLI.
 
-[実装マイルストーン](milestones.md)で、開発の順序と各段階の完了条件を確認できます。
+See the [implementation milestones](milestones.md) for the development sequence and acceptance criteria at each stage.
 
-## エージェント利用時の標準動作
+## Default behavior for agent workloads
 
-| 場面 | 確定した仕様 | 利用上の注意 |
+| Situation | Specified behavior | What to expect |
 | --- | --- | --- |
-| 多数のブランチが同時に重い処理を始める | 復旧とキャンセルに必要な余力を確保します。作業ブランチは通常処理の空きを使えます。競合時は `main` を含む保護ブランチを優先し、接続数にかかわらずブランチごとに公平に割り当てます。 | 優先順位だけで実行中の処理を打ち切りません。混雑が続くと作業ブランチの待ち時間が延びます。 |
-| ローカルでSQLの実行中に届いたキャンセルを、ファイル記述子不足で受け付けられない | 完了したQueryの応答は返し、その接続の次のQueryは、先に届いたキャンセルを処理してから開始します。 | 別の接続は読み取りを実行できます。その完了時にも受付が止まっていれば、その接続も次のQueryは受付の回復を待ちます。送信終了時に次のQueryが未完成なら取引を取り消してロックを解放し、受信済みなら回復後に応答を返します。 |
-| 同じSimple Queryの途中で、確定直後に時計が戻り次の文を開始できない | 完了済みの応答を順に1回ずつ返し、`FATAL 57P01` で接続を閉じます。 | `COMMIT` の応答を受けた取引は確定済みです。切断時に `ReadyForQuery` は返りません。 |
-| ローカルの接続上限を引き上げる | WALとキャンセル用の空きがあれば、回復直後の接続から通常どおり認証してSQLを実行できます。 | キャンセル専用の枠しか残っていないときは通常接続に `53300` を返します。 |
-| 分割取得の途中で認証情報やブランチの期限が切れる、または権限を取り消す | 実行中の1回分を返し、次の `Execute` や `FETCH` は行を返す前に拒否します。 | 送信済みでも待機中なら実行開始時に再確認します。[取得件数による違い](pgwire-portals.md#分割取得と権限の失効)があります。 |
-| 過去の状態を参照する | 通常の履歴は初期設定で直近24時間を保持します。長期保存したい時点には名前付きスナップショットを作成します。 | 更新が多いほど必要容量が増えます。別途保護されたデータは24時間経っても回収できないことがあります。 |
+| Many branches start heavy workloads at once | The server reserves capacity for recovery and cancellation. Work branches can use spare foreground capacity. Under contention, protected branches including `main` take priority and receive a fair share per branch regardless of connection count. | Priority alone never interrupts running work. Sustained load can increase wait times on work branches. |
+| The local server lacks a free file descriptor to accept a cancellation that arrives during SQL execution | The server replies to the completed Query and handles the pending cancellation before starting the next Query on that connection. | Another connection can still run a read. If the listener is still blocked when that read finishes, that connection's next Query must also wait. If the client closes its sending side with an incomplete next Query, the server rolls back the transaction and releases locks. If the full Query has arrived, the server replies once the listener recovers. |
+| The clock moves backward just after a commit, preventing the next statement in the same Simple Query from starting | The server sends each completed response once, in order, and closes the connection with `FATAL 57P01`. | A transaction for which you received a `COMMIT` response has committed. The server closes without sending `ReadyForQuery`. |
+| You raise the local connection limit | If enough capacity remains for WAL and cancellation, ordinary authentication and SQL execution work from the first connection after capacity returns. | When only the cancellation slot remains, ordinary connections receive `53300`. |
+| Credentials or the branch expire, or permissions are revoked, while fetching results in batches | The current fetch finishes. The server rejects the next `Execute` or `FETCH` before returning any rows. | The server rechecks queued requests at dispatch, even if the client has already sent them. See [how the requested row count affects the result](pgwire-portals.md#batched-reads-and-loss-of-authorization). |
+| You need an earlier state | By default, ordinary history covers the last 24 hours. Create a named snapshot to keep a point in time longer. | More updates require more storage. Other protections may prevent reclamation even after 24 hours. |
 
-[受け入れ条件](../.ael/control.k)と[検証範囲](verification-map.md)を分けて記載しています。
+See the [acceptance criteria](../.ael/control.k) and [verification coverage](verification-map.md) for the requirements and the checks performed so far.
 
-## エージェントの作業を本番へ取り込む
+## Apply an agent's work to production
 
-1. 通常の作業ブランチか、元の値を置き換えたマスキング付きブランチを渡します。後者は再分岐や復元後も本番への反映対象外です。
-2. 必要に応じて、同じエージェントの全接続に共通の行数・書き込み量・実行時間の上限を設定します。
-3. 管理者が本番で生じる変更を連鎖削除まで含めて確認します。検証SQLを実行し、競合や未確認の影響が残っていれば反映を止めます。
-4. 承認時に作業側と本番の両方の版を確認します。審査後にどちらかが変われば再審査です。成功時は変更全体を一度に確定します。
+1. Give the agent a regular work branch or a masked branch with the original values replaced. Changes from masked branches remain ineligible for production even after further forks or restores.
+2. If needed, set limits on row changes, write volume and execution time across all connections for the same agent.
+3. An administrator reviews the effects on production, including cascading deletes. Run validation SQL and block the changes if any conflicts or unverified effects remain.
+4. At approval, verify the versions of both the work branch and production. A change to either version requires a new review. On success, all changes commit together.
 
-[管理者が使うコマンド、予算の数え方、承認できない例、行の由来と容量の確認](agent-work.md)
+See [administrator commands, budget accounting, blocked approvals, row origins and storage usage](agent-work.md).
 
-## 既存の基本方針
+## Core design decisions
 
-| 判断 | 提案 | ユーザーから見た意味 |
+| Decision | Proposed approach | What it means for users |
 | --- | --- | --- |
-| 過去に戻す | 保存した時点から新しいブランチを作る | 復元に失敗しても現在のデータはそのままです。元のブランチを削除した後も、保存済みのスナップショットから復元できます。 |
-| 差分の見せ方 | 共通祖先から左右それぞれの変更を返す | 両方が同じ行を編集しても、片方が隠れません。主キーのない表は同じ内容の行が何件増減したかを返します。 |
-| 本番の分岐権限 | コピー元の全データを持ち出せる権限と作成先の権限を要求する | 一部の行だけ読めるエージェントが分岐して残りの行を取得することを防ぎます。管理者が作業用ブランチを用意して、そこだけの権限を渡せます。 |
-| 操作のやり直し | 管理APIの成功結果と確定した業務エラーをリクエストIDでDBの存続中保持する | 作成の応答を受け取れなくても同じIDで照会・再試行できます。リクエスト数に応じた保存コストがかかります。通常のSQLは自動再送しません。 |
-| 互換性の合格ライン | PostgreSQL 18を基準に、下記9クライアントの指定操作をすべて通す | SQLの一部が通っただけで互換とは表記しません。バージョンを記録し、確認した範囲を明示します。 |
+| Restore a past state | Create a new branch from a saved point in time. | A failed restore leaves current data intact. You can restore a saved snapshot even after deleting the original branch. |
+| Present a diff | Show changes on both sides relative to the common ancestor. | If both sides edit the same row, you see both edits. For tables without a primary key, the diff shows the change in the number of copies of each distinct row. |
+| Authorize a production fork | Require permission to export all source data and permission to create the destination. | An agent allowed to read only some rows cannot fork the branch to access the rest. An administrator can prepare a work branch and grant access to that branch alone. |
+| Retry an operation | Keep successful management API results and final business errors by request ID for the database's lifetime. | If a create response is lost, you can look up or retry the operation with the same ID. Storage costs grow with the number of requests. The system never automatically resends ordinary SQL. |
+| Assess compatibility | Use PostgreSQL 18 as the baseline and pass all specified operations for the nine clients below. | Passing a subset of SQL tests is insufficient for a compatibility claim. We record versions and state exactly what we verified. |
 
-## 1. エージェントに作業を渡す
+## 1. Give an agent a work branch
 
-ローカルの利用イメージです。初期管理者はそのDBの全ブランチを操作できます。管理者が起動して、別のターミナルから管理者として操作します。接続時の認証情報は表示例から省いています。
+This example illustrates the planned local workflow. The initial administrator can operate on every branch in the database. Start the server as the administrator, then run the remaining commands as the administrator in another terminal. The examples omit connection credentials.
 
 ```sh
 zerolith start
@@ -59,24 +59,24 @@ psql postgres://localhost:5432/trial -c \
 zerolith branch diff main trial --json
 ```
 
-この時点で `main` には元の2行が残ります。`trial` だけに列が増え、2番の行だけが残ります。サーバーの再起動後も同じ結果を求めます。これが最初に人に見せられるデモです。**Phase 1の完了には、後述の障害試験と互換性試験も必要です。**
+At this point, `main` still contains the two original rows. Only `trial` has the extra column, and only row 2 remains there. The same results must hold after a server restart. This is the first demo we plan to show. **Completing Phase 1 also requires the failure and compatibility tests below.**
 
-### 誰が何をできるか
+### Permissions and access
 
-- 実際に作業を渡すときは、管理者が `trial` の接続・読み取り・書き込み権限と対応するSQLロールを付与します。エージェントはその権限で期限付きの接続情報を取得できます。パスワードは発行時に一度だけ受け取ります。この接続情報で `main` には入れません。
-- 管理の起点はDBです。DB内のブランチと名前付きスナップショットには別々に権限を付与します。認可にはDB ID、対象の種類と不変ID、所属する範囲を使います。
-- 接続時に対象を決めます。接続中にSQLで別ブランチへ移ることはできません。削除した名前を再利用しても、古い接続、権限、操作履歴は元のIDに紐づきます。
-- 読み取り、書き込み、スキーマ変更、分岐、履歴閲覧、管理の権限を分けます。ブランチ権限の内側でSQLのロールと行単位のポリシーを適用します。
-- 認証情報とブランチに別々の有効期限を設定できます。期限切れ・権限取り消し後の新しい文やコミットは拒否します。すでに実行中の読み取りは、その取得要求の範囲で完了できます。
-- ブランチ管理はCLIと管理APIで同じ操作を使えます。期限の解除は `zerolith branch ttl trial --clear`、応答を受け取れなかった操作の照会は `zerolith request show REQUEST_ID` で行えます。エージェントIDや実行IDで確定した操作を追跡できます。パスワード、SQLの引数、行の内容は履歴に残しません。
+- To hand off the work, an administrator grants the agent connect, read and write permissions on `trial` and the corresponding SQL role. The agent can then obtain time-limited credentials. The password is available only once, at issuance. These credentials cannot connect to `main`.
+- The database is the root of administration. Grant access to branches and named snapshots separately within it. Authorization uses the database ID, the resource kind and immutable ID, and the scope to which the resource belongs.
+- A connection selects its target at startup. SQL cannot switch an open connection to another branch. Reusing a deleted name leaves existing connections, grants and operation history tied to the original ID.
+- Separate permissions govern reads, writes, schema changes, branching, history access and administration. SQL roles and row-level policies apply within the limits of branch permissions.
+- Credentials and branches can expire independently. After expiry or revocation, the server rejects new statements and commits. A read already in progress can finish the current fetch up to its requested limit.
+- The CLI and management API offer the same branch operations. Use `zerolith branch ttl trial --clear` to remove a deadline and `zerolith request show REQUEST_ID` to look up an operation whose response was lost. You can trace committed operations by agent ID or run ID. History excludes passwords, SQL arguments and row contents.
 
-[管理APIとCLIの入出力・エラー一覧](../.ael/control.k)
+See [management API and CLI inputs, outputs and errors](../.ael/control.k).
 
-### 顧客ごとに本番ブランチを持つ
+### A production branch for each customer
 
-[顧客分離の受け入れ条件](../.ael/branch_scope.k)では、アプリが顧客IDごとにDB IDと本番ブランチの不変IDの組を保存します。ブランチIDはDB内でのみ一意です。顧客台帳、組織、契約、料金プラン、配置の自動化はOSSの起動条件に含めません。DB管理者は信頼する前提です。書き込みの確定順、機器、復旧単位はDB内で共有します。処理時間からの推測防止、専用の性能や障害分離は保証しません。
+Under the [customer isolation acceptance criteria](../.ael/branch_scope.k), the application maps each customer ID to the database ID and the production branch's immutable ID. Branch IDs are unique only within a database. Running the open-source database requires no customer registry, organizations, contracts, pricing plans or placement automation. The design trusts database administrators. All branches in a database share commit order, hardware and a recovery unit. The design does not prevent inference from timing or guarantee dedicated performance or fault isolation.
 
-たとえば管理者が `main` の12版のスキーマと初期データに顧客情報が含まれないことを確認し、作成ごとにその版を承認します。以下は実装予定の操作です。
+For example, an administrator verifies that the schema and seed data at version 12 of `main` contain no customer information and approves that version for each new customer. The following commands are planned.
 
 ```sh
 zerolith branch create A --from-template main --at 12
@@ -85,110 +85,110 @@ zerolith branch create A/staging --from A
 zerolith branch create B/staging --from B
 ```
 
-- **分岐元と権限の範囲を分けます。** AとBは独立した保護済みの本番です。共通のテンプレートの権限や過去の履歴は引き継ぎません。作成後に `main` のスキーマを変更しても既存の顧客ブランチには反映されません。全顧客への一括配布はPhase 1の対象外です。通常の分岐・復元は同じ範囲に限ります。別の顧客やマスク済みデータから顧客を初期化できません。
-- **名前は親ごと、スナップショット名は分離範囲ごとに解決します。** Aだけに権限があれば、Bの有無で一覧、件数、エラー、統計、差分や再送結果が変わってはいけません。接続プールの再利用時にも照合します。
-- **保護中は削除と期限設定を拒否し、許可された通常のSQLは実行できます。** `main` は常時保護します。他は管理者が `branch protect NAME` と `branch unprotect NAME` で切り替えます。期限は保護の前に明示的に解除します。保護を外しても所属や権限は変わりません。
-- **移出入は1つの確定版に限定します。** `zerolith branch export A --at VERSION --output FILE` でスキーマ、行、索引定義、採番状態とマスクの由来を取り出します。元の権限、認証情報、履歴は含めません。`zerolith branch import NAME --input FILE` で信頼した出力を検査し、新しいDBの保護済み `main` として一括公開します。既存DBの上書きやマスクの解除はできません。
+- **Fork ancestry and authorization scope are independent.** A and B are separate protected production branches. Neither inherits the shared template's permissions or prior history. Later schema changes on `main` leave existing customer branches unchanged. Rolling changes out to all customers at once is outside Phase 1. Regular forks and restores stay within the same scope. You cannot initialize a customer from another customer or from masked data.
+- **Branch names resolve within a parent, and snapshot names resolve within an isolation scope.** For a user authorized only for A, the existence of B must have no effect on listings, counts, errors, statistics, diffs or retry results. Check this property when reusing pooled connections as well.
+- **Protected branches reject deletion and expiry settings while allowing authorized SQL.** The `main` branch is always protected. Administrators can toggle protection on other branches with `branch protect NAME` and `branch unprotect NAME`. Explicitly clear any deadline before enabling protection. Removing protection preserves scope membership and permissions.
+- **Exports and imports cover a single committed version.** Use `zerolith branch export A --at VERSION --output FILE` to export the schema, rows, index definitions, sequence state and masking provenance. The export excludes source permissions, credentials and history. Use `zerolith branch import NAME --input FILE` to validate a trusted export and publish it atomically as the protected `main` of a new database. Imports cannot overwrite an existing database or remove masking.
 
-管理操作の再送はDB・認証済み主体・要求IDで識別します。DB作成と移入はローカルストア・操作者・要求IDを使います。移行前の異なるテナントでDB IDが重複し得るため、旧形式は元のファイルを保持して拒否します。新形式は空の保存先で開始します。
+Management retries use the database, authenticated principal and request ID to identify the operation. Database creation and imports use the local store, operator and request ID. Database IDs could overlap across tenants in the old format, so the database rejects that format and preserves the original files. Start the new format in an empty storage location.
 
-現行のBlood実装では、別の親に同名の `staging` を作ると2件目が拒否されます。顧客分離は[参照モデルでの検証段階](verification-map.md)です。実機で受け入れ試験に通るまでは顧客間の分離に利用できません。
+The current Blood implementation rejects a second branch named `staging` even under a different parent. Customer isolation is still at the [reference model verification stage](verification-map.md). Do not rely on it to separate customers until the implementation passes acceptance tests on a real system.
 
-## 2. 同時に変更した場合
+## 2. Concurrent changes
 
-[全コピーと差分の照合](branch-oracle.md) ／ [親のトランザクション中に分岐する手順](fork-order.md)に、分岐の受付、親の確定、分岐の確定、親への応答の順で結果がどう変わるかを記載しています。
+[Comparing diffs against full copies](branch-oracle.md) and [forking during a parent transaction](fork-order.md) explain how results depend on the order of fork admission, parent commit, fork commit and acknowledgment to the parent.
 
-[ローカルKVの履歴回収](branch-kv.md#履歴回収の追加検証)では、保持する版の間で読み取りと差分が変わらないことをLeanで証明します。Bloodでは操作順を変えて全件コピーと照合し、チェックポイント作成と復旧が続けて失敗した場合にも削除した値が復活しないことを調べます。
+For [history reclamation in the local KV store](branch-kv.md#additional-checks-for-history-reclamation), Lean proves that reads at retained versions and diffs between them stay unchanged. The Blood tests vary the order of operations, compare results with full copies and check that deleted values stay deleted even after consecutive failures during checkpoint creation and recovery.
 
-次はデモを広げた合格試験です。S3への転送を止めたまま分岐し、親子で別の変更を加えます。
+The following acceptance test extends the demo. Pause transfers to S3, fork the branch while transfers remain paused and make different changes on the parent and child.
 
-| 読む場所 | 1番の行 | 2番の行 | 追加された列 |
+| Read from | Row 1 | Row 2 | Added column |
 | --- | --- | --- | --- |
-| 分岐した瞬間 | base | keep | なし |
-| 親の main | parent | keep | parent_only |
-| 子の trial | 削除済み | child | child_only |
-| trial から作った孫の leaf | 削除済み | child | child_only |
+| Fork point | base | keep | none |
+| Parent main | parent | keep | parent_only |
+| Child trial | deleted | child | child_only |
+| Grandchild leaf forked from trial | deleted | child | child_only |
 
-1. 子のスナップショットを保存し、孫を作ります。差分は共通祖先から見て、親では1番が更新、子と孫では1番が削除、2番が更新となります。
-2. 子を削除して保存した時点から別のブランチを復元します。スナップショットを削除した後も、復元先の行・列・索引が子と一致し、そこに書き込んでも親と孫が変わらないことを確認します。その後、復元先を削除します。
-3. 通常の履歴保持期間を過ぎた後に、ファイルの再編と不要データの回収を行い、プロセスを強制終了します。
-4. 再起動後、親と孫が表の結果と一致することを確かめます。全件走査でも索引経由でも、孫で1番の行が復活したら失敗です。子が期限切れで削除される場合も同じです。
+1. Save a snapshot of the child and create the grandchild. Relative to the common ancestor, the diff must show an update to row 1 on the parent and a deletion of row 1 and an update to row 2 on both the child and grandchild.
+2. Delete the child and restore the snapshot to another branch. After deleting the snapshot, verify that the restored branch still matches the child's rows, columns and indexes and that writing to it leaves the parent and grandchild unchanged. Then delete the restored branch.
+3. After the ordinary history retention period elapses, compact files, reclaim obsolete data and kill the process.
+4. Restart and check the parent and grandchild against the table. If either a full scan or an index scan finds row 1 on the grandchild, the test fails. The same criteria apply when the child is deleted on expiry.
 
-**過去の読み取り**ではバージョンか日時を選びます。日時ならその時刻以前の最後の確定状態を返し、同時刻はバージョン順で決めます。保持期間外やブランチ作成前の指定はエラーです。読み取り中の時点と名前を付けて保存した時点は、通常の履歴回収から保護します。
+**Historical reads** take a version or timestamp. A timestamp selects the last committed state at or before that time, with version order breaking ties. Requests outside retention or before branch creation fail. Ordinary history reclamation preserves points in time held by active reads and named snapshots.
 
-通常の `SELECT` でも、`WHERE` と `ORDER BY` の列名と型は読み取り時点の表定義で確認します。`tableoid` はその表の OID です。`WHERE tableoid=NULL` は0行を返し、単一の表では `ORDER BY tableoid` の全行が同順位です。`ORDER BY xmin` は PostgreSQL と同じく `42883` になります。行の物理位置やトランザクション ID、コマンド ID の実値が必要な式は未対応で、現時点では `0A000` を返します。
+For an ordinary `SELECT`, the server also resolves column names and types in `WHERE` and `ORDER BY` against the table definition at the read point. `tableoid` is the OID of that table. `WHERE tableoid=NULL` returns no rows. For a single table, all rows tie under `ORDER BY tableoid`. As in PostgreSQL, `ORDER BY xmin` fails with `42883`. Expressions that require actual physical row locations, transaction IDs or command IDs are currently unsupported and return `0A000`.
 
-履歴接続では、更新や行ロックを伴う読み取りを実行する前に、保存した表定義で列名と型を確認します。例えば `WHERE ctid=1` は演算子のエラー（`42883`）、`FOR UPDATE OF public.t` は対象名の構文エラー（`42601`）です。正しく解決できた場合は読み取り専用エラー（`25006`）を返します。
+On a historical connection, the server resolves column names and types against the saved table definition before executing a write or a read that locks rows. For example, `WHERE ctid=1` produces an operator error (`42883`), and `FOR UPDATE OF public.t` produces a syntax error in the target name (`42601`). If resolution succeeds, the server returns a read-only error (`25006`).
 
-通常の履歴は過去参照・過去からの分岐・確定した操作履歴に適用します。初期値は経過時間で86,400秒です。ちょうど24時間前を含みます。例えば最後の更新が30時間前なら、24時間前を日時指定するとその更新後の状態が見えます。30時間前のバージョンを直接指定すると期間外です。保存済みの時点は権限のあるスナップショットIDで参照できます。
+Ordinary retention applies to historical reads, forks from the past and the history of committed operations. The default window covers 86,400 seconds of elapsed time, including the point exactly 24 hours ago. For example, if the last update was 30 hours ago, a timestamp 24 hours ago returns the state after that update. Requesting the version from 30 hours ago directly falls outside the window. Authorized users can access saved points by snapshot ID.
 
-保持期間を0秒にすると通常の過去参照は無効になります。現在の状態、取得済みの読み取り、子ブランチ、差分の共通祖先、名前付きスナップショット、復旧に必要なデータは引き続き保護します。期間を延ばしても回収済みの履歴は復元されません。
+Setting retention to zero seconds disables ordinary historical reads. The database still protects the current state, snapshots already acquired by readers, child branches, common ancestors needed for diffs, named snapshots and data needed for recovery. Extending the window cannot restore history that has already been reclaimed.
 
-[分岐・時点指定・差分](../.ael/branches.k) ／ [実ファイルと読み取り](../.ael/storage.k)
+[Branching, point-in-time selection and diffs](../.ael/branches.k) · [Files and reads](../.ael/storage.k)
 
-## 3. PostgreSQLで使っている何が動くか
+## 3. PostgreSQL compatibility
 
-[互換性の詳細とPostgreSQL実機での確認例](postgres-compatibility.md)に、分離レベル別の読み取り結果、ロック待ち、エラー後の状態、クエリの型と値をまとめました。通常の接続では表の書き換え後に古い読み取り時点から0行に見える場合もPostgreSQLに合わせます。保存した履歴や別ブランチは元の表定義と行を維持します。アプリから見える挙動は原則としてPostgreSQL 18に合わせます。大きなトレードオフが生じる場合は、互換性を変更する前に判断を仰ぎます。
+[Compatibility details and examples from a live PostgreSQL server](postgres-compatibility.md) cover read results by isolation level, lock waits, state after errors, query types and values. Ordinary connections follow PostgreSQL even when a table rewrite makes an older snapshot see zero rows. Saved history and other branches retain the original table definition and rows. The default is to match PostgreSQL 18 behavior as seen by applications. If that entails a material tradeoff, seek a decision before changing compatibility.
 
-| 利用先 | Phase 1で合格させる操作 |
+| Client | Required Phase 1 operations |
 | --- | --- |
-| psql | テーブル作成、パラメータ付き読み書き、重複エラーからの復帰、表定義の表示 |
-| DBeaver | スキーマ、列、索引、外部キーの表示と行編集 |
-| sqlx、PostgreSQL JDBC | 接続プール、準備済み文、NULL・バイナリ値、ロールバック、エラー後の接続再利用 |
-| Drizzle、Prisma、SQLAlchemy＋Alembic、Django ORM、Active Record | 通常のPostgreSQL接続設定でマイグレーション、関連データ取得、作成・参照・更新・削除、一意制約違反、ロールバック、再接続 |
+| psql | Create tables, run parameterized reads and writes, recover from duplicate key errors and display table definitions. |
+| DBeaver | Inspect schemas, columns, indexes and foreign keys, and edit rows. |
+| sqlx, PostgreSQL JDBC | Use connection pools, prepared statements, NULL and binary values, rollbacks and connection reuse after errors. |
+| Drizzle, Prisma, SQLAlchemy with Alembic, Django ORM, Active Record | With standard PostgreSQL connection settings, run migrations, fetch related data, create, read, update and delete records, handle unique constraint violations, roll back and reconnect. |
 
-[pgJDBC 42.7.8 の接続試験](../.ael/startup.k)は JVM が UTC のときにローカルの `main` へ接続し、`DateStyle=ISO` と `TimeZone=UTC`、ドライバーが単独で実行する `SET application_name` の反映を確認します。拡張 Query を使うプールの操作は別に判定します。
+The [pgJDBC 42.7.8 connection test](../.ael/startup.k) connects to the local `main` with the JVM set to UTC. It checks `DateStyle=ISO`, `TimeZone=UTC` and the effect of the driver's standalone `SET application_name`. Connection pool operations that use the extended query protocol have separate acceptance criteria.
 
-Simple Query では、明示的な取引の外での `COMMIT` と `ROLLBACK` は `25P01`、取引中の再度の `BEGIN` は `25001` の警告を、それぞれの完了応答の直前に1回返します。暗黙の取引から最初の `BEGIN` へ移る際は警告しません。失敗中の `BEGIN` は `25P02` で拒否し、`COMMIT` は警告なしで `ROLLBACK` として完了します。
+In the Simple Query protocol, `COMMIT` and `ROLLBACK` outside an explicit transaction each produce warning `25P01`. A repeated `BEGIN` inside a transaction produces warning `25001`. Each warning appears once, immediately before its command completion. Moving from an implicit transaction into the first `BEGIN` produces no warning. In a failed transaction, the server rejects `BEGIN` with `25P02` and completes `COMMIT` as `ROLLBACK` without a warning.
 
-別の2接続で、Simple Query の `SET application_name` を PostgreSQL 18.7 と照合します。1回の Query に複数の SET があっても、すべての完了応答やエラーの後、ReadyForQuery の直前に最後の有効値を1回だけ通知します。前回の通知と同じ値に戻った場合は通知しません。`DEFAULT` は接続ごとの起動値に戻します。
+We compare Simple Query behavior for `SET application_name` with PostgreSQL 18.7 across two separate connections. Even if a Query contains multiple SET statements, the server reports only the final effective value, once, after all command completions or errors and immediately before ReadyForQuery. It sends no notification if the value returns to the one last reported. `DEFAULT` restores the startup value for that connection.
 
-明示トランザクション中の変更はその Query の末尾で通知します。COMMIT で値を保持し、ROLLBACK で取引前の値に戻します。途中でエラーや待機中の取消が起きると、そのエラー応答で取引前の値に戻るため、続く ROLLBACK では再通知しません。同じ Query の途中で COMMIT が成功した場合、後の文が失敗しても確定した値は残ります。ロック待ちの途中では設定値を通知せず、再開後の完了時に判定します。
+Inside an explicit transaction, the server reports changes at the end of the Query. COMMIT preserves the value, and ROLLBACK restores the pre-transaction value. A statement error or a cancellation during a wait restores the pre-transaction value in the error response, so the subsequent ROLLBACK sends no further notification. A successful COMMIT partway through a Query preserves the committed value even if a later statement fails. During a lock wait the server sends no setting notification. It decides what to report when the Query resumes and finishes.
 
-- **SQL**　各種JOIN、集計、ウィンドウ関数、再帰CTE、サブクエリ、UPSERT、RETURNING、スキーマ変更、複合索引、主キー・外部キー・一意性・CHECK・NOT NULLを扱います。
-- **型**　整数、浮動小数、NUMERIC、文字列、真偽値、バイナリ、UUID、日時、JSONB、配列などが対象です。値の型、NULL、文字表現とバイナリ表現を照合します。
-- **トランザクション**　標準はREAD COMMITTEDで、通常の読み取りは文ごとに状態を確定します。READ UNCOMMITTED、REPEATABLE READ、SERIALIZABLE、行ロック、SAVEPOINT、DDLのロールバックも対象です。[索引削除と競合する表作成や読み取り](transaction-schedules.md#drop-index-と名前の再利用)では、待機中に確定した名前の変更を反映します。競合で再試行が必要なら呼び出し元へ通知します。通常の採番はロールバックしても戻りません。新規作成・再開始したシーケンスは例外です。
-- **互換性の判定**　同じ初期状態と操作で、PostgreSQL 18と結果、型、件数、エラーコード、トランザクションの状態、最終データを比較します。対応していない機能や分離レベルは明示的に拒否します。
+- **SQL** coverage includes multiple JOIN types, aggregates, window functions, recursive CTEs, subqueries, UPSERT, RETURNING, schema changes, composite indexes, primary keys, foreign keys, uniqueness, CHECK and NOT NULL.
+- **Types** include integers, floating-point numbers, NUMERIC, strings, Booleans, binary data, UUID, dates and times, JSONB and arrays. Compare value types, NULL handling and both text and binary representations.
+- **Transactions** default to READ COMMITTED, where each ordinary read uses a statement snapshot. Coverage also includes READ UNCOMMITTED, REPEATABLE READ, SERIALIZABLE, row locks, SAVEPOINT and DDL rollback. [Table creation and reads that conflict with index removal](transaction-schedules.md#drop-index-and-name-reuse) must reflect name changes committed during the wait. The server tells the caller when a conflict requires a retry. Ordinary sequence allocations survive rollback. Newly created or restarted sequences are exceptions.
+- **Compatibility checks** compare results, types, row counts, error codes, transaction state and final data against PostgreSQL 18 from the same initial state and operations. The server explicitly rejects unsupported features and isolation levels.
 
-[5種類のORMが実際に発行するSQLと制約の違い](orm-reference.md) ／ [SQLとクライアント別の条件](../.ael/postgres.k) ／ [トランザクションと競合](../.ael/transactions.k)
+[SQL emitted by five ORMs and differences in constraints](orm-reference.md) · [SQL and client-specific criteria](../.ael/postgres.k) · [Transactions and conflicts](../.ael/transactions.k)
 
-## 4. どこまで障害に耐えるか
+## 4. Failure tolerance
 
-[ファイルの構造と回収](storage-records.md) ／ [3台のWALとリーダー交代](quorum.md) ／ [ローカルWALの停止位置ごとの復旧結果](recovery-order.md)で、同期前後、公開前後、成功応答の消失、復旧中の再停止を区別します。
+[File layout and reclamation](storage-records.md), [three-node WAL replication and leader changes](quorum.md) and [local WAL recovery by interruption point](recovery-order.md) distinguish failures before and after sync, before and after publication, lost acknowledgments and a second crash during recovery.
 
-| 構成 | 書き込み成功を返す条件 | 障害後に戻せる範囲 |
+| Configuration | When the server acknowledges a write | Recovery guarantee |
 | --- | --- | --- |
-| ローカル1台 | ディスクにWALを同期し、確定した変更を公開 | ディスクが残ればプロセス停止前に成功した変更を復旧。ディスクを失うと復旧保証はありません。 |
-| 1台＋S3互換ストレージ | ローカルと同じ。S3への転送は非同期 | ディスクを失った場合は、S3だけで復元できると確認した位置までです。 |
-| 3台＋S3互換ストレージ | 3台中2台以上がWALを永続化し、合意して変更を公開 | 1台故障しても成功済みの変更を保持します。過半数を失った場合は書き込みと最新状態の読み取りを止めます。 |
+| One local node | The server syncs WAL to disk and publishes the committed changes. | If the disk survives, acknowledged changes survive a process crash. There is no recovery guarantee after disk loss. |
+| One node with S3-compatible storage | The same conditions as one local node. S3 transfers run asynchronously. | After disk loss, recovery extends only to the point verified as restorable from S3 alone. |
+| Three nodes with S3-compatible storage | At least two of the three nodes persist the WAL, and the cluster reaches consensus and publishes the changes. | Acknowledged changes survive one node failure. Losing a majority stops writes and reads of the latest state. |
 
-- 1つのDBには、全ブランチを通じて書き込み順を決めるリーダーが1つあります。古いリーダーは復帰しても勝手に書き込みを再開できません。
-- 確定した変更はまずWALという復旧用ログに記録します。整列済みの読み取り専用ファイルを共有し、子が変更した分だけ別に保存します。S3の転送が遅れていても、必要なログを保持していれば分岐できます。
-- 応答を受け取れなかった書き込みは成功している場合があります。管理操作は同じIDで照会・再試行します。確定した重複名エラーも記録します。通常のSQLを無条件に再送すると、二重に反映される可能性があります。明示的な取引では、書き込み前に取得した追跡IDで確定結果を照会できます。証拠が失われた場合は不明と返します。
-- ディスク消失後の[外部復元](archive-gc.md)は、報告した位置で止めます。それより後の完全な WAL が残っていても取り込みません。必要なデータが欠けていれば、以前の位置に戻さず復元を拒否します。
-- [S3 復元試験](../formal/s3_restore.py)では、ローカルの使い捨て S3 互換サーバーから匿名で取得します。位置 13 までの WAL を含む同じデータを再取得しても、指定した位置 12 で止めます。必要な run の 404、WAL の 1 バイト不足、サーバー停止時には、同名のローカルファイルがあっても復元先を公開しません。公開記録の作成・選択、認証付き通信、DB サーバーへの統合は別途検証します。
-- `zerolith status` で確定済みの位置と外部復元できる位置を分けて表示します。転送障害で空き容量が足りなくなれば、復旧に必要な履歴を残して新規書き込みを制限します。
-- 自動休止は任意で、既定は無効です。有効時もトランザクションを中断せず、接続受付とログの複製を続けます。再起動、リーダー交代、休止からの再開時には必ず復旧と権限の再確認を終えてから要求を通します。
+- Each database has one leader that orders writes across all branches. A former leader cannot resume writes on its own when it rejoins.
+- The database first records committed changes in a write-ahead log (WAL) for recovery. Branches share sorted, read-only files and store only the child's changes separately. You can fork even when S3 transfers lag, as long as the required log is available.
+- A write may have succeeded even if you lost the response. Look up or retry a management operation with the same ID. The server also records final duplicate-name errors. Blindly retrying ordinary SQL may apply a change twice. For explicit transactions, you can look up the commit outcome using a tracking ID obtained before writing. If the evidence is lost, the outcome is unknown.
+- After disk loss, [external restore](archive-gc.md) stops at the reported position, even if complete WAL exists beyond it. If required data is missing, the restore fails without falling back to an earlier position.
+- The [S3 restore test](../formal/s3_restore.py) fetches data anonymously from a disposable local S3-compatible server. Repeatedly fetching the same data with WAL through position 13 still stops at the requested position 12. A 404 for a required run, a WAL file one byte short or a server outage prevents publication of the restored database even if local files with matching names exist. Creating and selecting publication records, authenticated transfers and database server integration require separate verification.
+- `zerolith status` shows the committed position and the external recovery point separately. If transfer failures leave too little free space, the server limits new writes and preserves the history needed for recovery.
+- Automatic suspension is optional and disabled by default. Even when enabled, it leaves transactions uninterrupted and keeps accepting connections and replicating the log. After a restart, leader change or resume from suspension, the server admits requests only after recovery and authorization checks finish.
 
-[コミットとリーダー交代](../.ael/commit.k) ／ [起動・休眠・S3・復旧](../.ael/host.k)
+[Commits and leader changes](../.ael/commit.k) · [Startup, suspension, S3 and recovery](../.ael/host.k)
 
-## 5. どうやって完成と判断するか
+## 5. Phase 1 acceptance
 
-[PostgreSQLとの比較手順](compatibility-checks.md)では、比較器の校正と製品での実測を区別します。
+The [PostgreSQL comparison procedure](compatibility-checks.md) distinguishes calibration of the comparator from measurements on the product.
 
-[実装を始める条件](preflight.md)から、各操作の合格手順と実装を待つ項目を確認できます。[実装前の検証範囲と境界例](verification-map.md)に、事前に固定する期待結果、実機と形式モデルの使い分け、製品で残る検証をまとめています。
+See the [prerequisites for implementation](preflight.md) for each operation's acceptance procedure and the items awaiting implementation. The [verification map and boundary cases](verification-map.md) describe the expected results fixed in advance, when to use live systems or formal models and which product checks remain.
 
-| 証拠 | 判断できること |
+| Evidence | What it establishes |
 | --- | --- |
-| AEL | 要件、操作、失敗時の結果、検証先の対応関係と未検証箇所 |
-| Lean・TLA+ | 値の上書き・削除と3値論理の法則、有限モデルでの同時操作・履歴回収・ポータルの寿命 |
-| PostgreSQL実機との比較 | 指定したSQL・クライアント操作が同じ意味で動くか |
-| Bloodの検証と実プロセスの試験 | 実装が仕様を満たすか。障害の再現、3台の分断・復帰、S3からの復元を含みます。 |
+| AEL | How requirements, operations, failure outcomes and verification targets relate, and where verification is missing. |
+| Lean and TLA+ | Laws for overwrites, deletion and three-valued logic, plus concurrency, history reclamation and portal lifetimes in finite models. |
+| Comparison with a live PostgreSQL server | Whether the specified SQL and client operations have the same semantics. |
+| Blood checks and real-process tests | Whether the implementation meets the specification, including reproducible failures, partition and recovery of a three-node cluster and restore from S3. |
 
-ローカルKVでは、TLA+で生成した操作をBloodで実行し、記録した順序をTLCで再検査します。復旧した全版は独立した全件コピーと照合します。SimDiskで障害を繰り返し、版検索の二分探索をLeanで検証します。PostgreSQL 3台での停止・昇格試験は履歴の判定器を検査します。M7ではBlood 3台で分断と再参加を含む[多数決の受け入れ手順](../.ael/quorum.k)が別途必要です。
+For the local KV store, we generate operations with TLA+, run them in Blood and recheck the recorded order with TLC. We compare every recovered version against an independent full copy. We inject repeated faults with SimDisk and verify the binary search for versions in Lean. Shutdown and promotion tests on three PostgreSQL nodes validate the history checker. M7 separately requires the [quorum acceptance procedure](../.ael/quorum.k) on three Blood nodes, including network partitions and nodes rejoining.
 
-[既定の実行ファイル](../main.blood)は分岐した子から見える値を1キーで確かめます。別の[KV試験用の実行ファイル](../kvcheck.blood)で実際の保存と復旧を検証します。[ローカルKV](local-kv.md)では、親ディレクトリの切り替え時も保存先を維持し、ハードリンクで共有されたWALを拒否します。復旧直後の再停止で確定した履歴が残ることも検査します。通常のビルドとテストにCargoは不要です。独立したRustの比較試験は専用環境に分けました。[検証手法と対象範囲](verification-tools.md)に、各試験で保証できることをまとめています。対象の実装がない試験や未実行の試験は未合格のまま残します。
+The [default executable](../main.blood) checks the value of one key as seen from a forked child. A separate [KV test executable](../kvcheck.blood) exercises real persistence and recovery. The [local KV tests](local-kv.md) verify that the storage destination stays fixed even if the parent directory is swapped, the store rejects WAL shared through hard links and committed history survives another crash immediately after recovery. You can build and test the default package without Cargo. Independent Rust comparisons run in a dedicated environment. See [verification methods and coverage](verification-tools.md) for the guarantees each test provides. A test cannot count as passing until the relevant implementation exists and the test has run.
 
-**後続の範囲**には、自動マージ、スキーマ競合の解決、グラフ、ベクトルと全文の複合検索、型付きSDK、マネージド提供、単一DBの水平分割があります。PostgreSQLの物理ファイル、WALのバイナリ形式、C拡張の互換性もPhase 1では保証しません。
+**Later work** includes automatic merges, schema conflict resolution, graphs, combined vector and full-text search, typed SDKs, a managed service and horizontal sharding of a single database. Phase 1 also makes no compatibility guarantees for PostgreSQL physical files, the WAL binary format or C extensions.
 
-[Phase 1の合格条件と試験手順](../.ael/phase1.k) ／ [検証環境](../README.md)
+[Phase 1 acceptance criteria and test procedures](../.ael/phase1.k) · [Verification environment](../README.md)
