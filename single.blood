@@ -1,0 +1,106 @@
+namespace zerolith
+
+priv struct S3Endpoint { port: u16 = 0, bucket: str = "" }
+
+priv fn valid_endpoint(s3: S3Endpoint) -> bool {
+    s3.port != 0 && runtime.valid_bucket(s3.bucket)
+}
+
+// The selector is the operator's external boundary. Do not infer it from
+// the running writer, a local receipt or the newest uploaded WAL object.
+priv fn archive_command(restore: bool, path: str, database: types.DatabaseId, token: [u8; 32]) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, runtime.Objects, commit.Events } {
+    try {
+        if restore {
+            let position = host.restore_single(path, database, token)?
+            std.sys.Stdio.write_out("restored $position\n")?
+        } else {
+            let prefix = "database-v2/${std.enc.hex_str(database.bytes)}"
+            let .Some(point) = host.selected(prefix, database)? else { fail commit.Error.Unavailable }
+            std.sys.Stdio.write_out("selected ${point.point.position} ${std.enc.hex_str(point.token)}\n")?
+        }
+        0
+    } catch {
+        _ => { std.sys.Stdio.eprintln("zerolith: archive unavailable or restore refused"); 1 },
+    }
+}
+
+// Only one pinned cut can exist. The SQL owner keeps the pin until the
+// worker returns, including shutdown during a transfer. Deliver the
+// preparation back to the owner before sending the conditional PUT.
+priv enum ArchiveWork { Prepare(host.Archive), Publish(host.Archive, host.AuthorizedArchive) }
+priv enum ArchiveReply { Prepared(host.PreparedArchive), Published, Failed }
+
+priv fn transfer_archive(job: ArchiveWork, db: types.DatabaseId) -> ArchiveReply
+    needs { std.sys.Fs, runtime.Objects, commit.Events }
+    fails { std.sys.IoError, branches.Error, commit.Error } {
+    match job {
+        .Prepare(pin) => {
+            let prefix = "database-v2/${std.enc.hex_str(db.bytes)}"
+            let expected: Option<[u8; 32]> = match host.selected(prefix, db)? {
+                .Some(current) => .Some(current.token),
+                .None => .None,
+            }
+            .Prepared(host.prepare_archive(pin, prefix, expected)?)
+        },
+        .Publish(pin, authorized) => {
+            let _ = host.finish_archive(pin, authorized)?
+            .Published
+        },
+    }
+}
+
+priv fn archive_worker(work: std.sync.Channel<ArchiveWork>, replies: std.sync.Channel<ArchiveReply>,
+    db: types.DatabaseId) needs { std.sys.Fs, runtime.Objects, commit.Events } {
+    while (try work.recv()) is .Ok(job) {
+        let reply = transfer_archive(job, db) ?? ArchiveReply.Failed
+        let _ = replies.send(move reply)
+    }
+}
+
+priv struct ArchiveProgress {
+    pin: Option<host.Archive> = .None,
+    cursor: Option<(u64, u64)> = .None,
+    retry: u64 = 0,
+}
+
+priv fn close_progress(move state: ArchiveProgress) needs { std.sys.Fs } {
+    if state.pin is .Some(pin) { let _ = host.Archive.close(move pin) }
+}
+
+// A failure keeps the entire local prefix and retries from the latest
+// durable cut. Commits during either worker phase coalesce into one pin.
+priv fn poll_archive(work: std.sync.Channel<ArchiveWork>, replies: std.sync.Channel<ArchiveReply>,
+    mut state: ArchiveProgress, engine: transactions.Engine)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { branches.Error } {
+    let now = std.sys.Clock.now()
+    if now < state.retry { return }
+    if state.pin is .Some(pin) {
+        let .Ok(reply) = replies.try_recv() else { return }
+        if reply is .Prepared(prepared) {
+            let result: Option<host.AuthorizedArchive> = try host.authorize_archive(engine, pin, prepared)
+            if result is .Some(authorized) {
+                let _ = work.send(.Publish(pin.clone(), move authorized))
+                return
+            }
+        }
+        if std.mem.replace(mut state.pin, .None) is .Some(done) { let _ = host.Archive.close(move done) }
+        if !(reply is .Published) {
+            state.cursor = .None
+            state.retry = now + 1000000000
+            std.sys.Stdio.eprintln("zerolith: archive degraded, retrying")
+            return
+        }
+    }
+    let cursor = engine.archive_cursor()?
+    if state.cursor == .Some(cursor) { return }
+    let pinned: Option<host.Archive> = try host.pin_archive(engine)
+    if pinned is .Some(next) {
+        state.cursor = .Some(cursor)
+        state.pin = .Some(next.clone())
+        let _ = work.send(.Prepare(move next))
+        return
+    }
+    state.retry = now + 1000000000
+    std.sys.Stdio.eprintln("zerolith: archive degraded, retrying")
+}

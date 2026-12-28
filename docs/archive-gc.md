@@ -60,6 +60,48 @@ The publisher locks a quiescent database and stores its manifest, head, committe
 
 Stopping just before the switch from 11 to 12 leaves 11 restorable. Losing the reply after the switch leaves 12 selected. A delayed writer with a divergent history through 13 cannot overwrite it even with the latest token. After deleting the sources, the test restores 12 into two empty directories and checks the installed bytes and reopened state. Removing the required WAL prevents restore.
 
+## Running the single_s3 SQL server
+
+Use a trusted, anonymous S3 service on 127.0.0.1 with an existing bucket.
+This example assumes the [local SCRAM setup](../README.md#run-the-local-server-checks)
+and a service on port 9000 that enforces conditional PUTs. The default profile
+is still `local`. Each profile requires its own private data directory.
+
+```sh
+zerolith start --profile single_s3 --data-dir writer --s3-port 9000 --bucket zdb
+```
+
+Save the 32-digit hexadecimal database ID printed to stderr outside the
+writer disk. The server uses `database-v2/<id>/` in the bucket. Restart a
+surviving writer with the same arguments, including during an S3 outage.
+SQL commits wait for the local WAL sync. A worker uploads one pinned image
+at a time and retries from the latest local cut on failure. Budget local
+space for the live store, a pinned copy and verification replay.
+
+After losing the writer disk, fence the old writer before restoring. Use
+the saved database ID as `DB_ID`. The first command returns
+`selected POSITION TOKEN` from the published selector. Supply that exact
+`TOKEN` to restore into a new empty directory.
+
+```sh
+zerolith archive-status --database-id "$DB_ID" --s3-port 9000 --bucket zdb
+# Set TOKEN to the selected token before continuing.
+mkdir -m 700 recovered &&
+  zerolith restore --database-id "$DB_ID" --token "$TOKEN" --data-dir recovered --s3-port 9000 --bucket zdb &&
+  zerolith start --profile single_s3 --data-dir recovered --s3-port 9000 --bucket zdb
+```
+
+Only start the recovered server after `restore` reports `restored POSITION`.
+A missing or changed selector, a missing dependency or a corrupt replay
+prevents recovery. Use a fresh empty directory after an interrupted restore.
+Later local commits can be lost. The selector reports the last publication.
+Restore rechecks all referenced data. This loopback implementation does
+not authenticate storage clients or provide distributed writer fencing.
+
+Run `nix develop -c python3 -I formal/single_server.py result/bin/zerolith`
+after `nix build` to exercise a disposable rclone service, the SQL server
+and [bounded crash schedules](../formal/SingleServer.tla).
+
 ## 誰が解放すると回収できるか
 
 子の分岐点から G へ、G からディレクトリを経て共有 run へと参照をたどります。子と読み取り中の処理のうちどちらを先に解放しても、もう一方が残る限り G と WAL 2 を保持します。両方の解放後には G 固有のデータを回収し、勝った世代の共有 run と WAL 3、4 を残します。削除候補の決定後に G を固定した場合も、削除直前に参照を確認し直します。
