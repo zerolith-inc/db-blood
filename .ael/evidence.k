@@ -27,6 +27,7 @@ ael.Flow("evidence_cases") {
         "Replay upstream driver, ORM and application tests and binary protocol workflows on private endpoints. Count executed cases, distinguish missing, skipped and failed checks, and retain the first divergent response with its reproduction input.",
         "Soak a disposable reference cluster with concurrent transfers at a fixed offered rate. After restart compare committed count, each account balance and totals with the history. Report duration, throughput and latency without treating reference performance as product evidence.",
         "Before implementation, resolve a qualified operation or invariant to its acceptance criteria, distinguishing fault, evidence sources and open gaps without replacing execution results. Reject unknown targets. At commit time check the staged contract, verifier pins and coverage in isolation from unstaged fixes. Neither check counts as an executed experiment.",
+        "Interrupt a Blood handoff with a false success for a duplicate vote. Require the original failure, the selected synchronization and delivery schedule, completed and partial observations, and ordered member requests and replies including any unanswered request. Keep this evidence separate from the four complete histories.",
         "Check the base revision's evidence and runner changes separately from current pins. Keep old verifier inputs for unchanged guarantees. Refuse a missing previous check, reduced execution count or unreviewed replacement. Keep failure traces and report unknown or unexecuted work separately."
     ]
     satisfies = [ref.requirement("phase_one")]
@@ -39,6 +40,8 @@ impl.Bind(ref.invariant("evidence_integrity")) {
         impl.file(".github/scripts/test_preflight.sh", purpose = "Exercise target selection and reject a stale staged verifier even when the working copy is restored."),
         impl.file("tools/readiness", purpose = "Check coverage against the compiled AEL graph and distinguish execution from pending product work."),
         impl.file("tools/evidence", purpose = "Compare previous bindings and expected results, check execution floors and run negative controls."),
+        impl.file("formal/quorum_process.py", purpose = "Retain the active handoff schedule, partial histories and pipe exchanges on failure without accepting incomplete runs."),
+        impl.file("formal/negative/quorum_failure.py", purpose = "Replace a real duplicate-vote denial with success and require the rejection and its replay evidence."),
         impl.file("tools/verify", purpose = "Run the declared local and CI suites, separating independent and soak checks."),
         impl.file("verification/rust/tools/verify", purpose = "Run isolated comparison tests and proofs with their original vector data."),
         impl.file("verification/rust/tools/fuzz", purpose = "Require all 10000 AddressSanitizer fuzz iterations."),
