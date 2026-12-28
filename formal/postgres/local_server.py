@@ -276,7 +276,7 @@ def reference(dsn):
             client_controls(*check_client(client))
             detected = controls(transcript)
             wire = runpy.run_path(str(HERE / "simple_frames.py"))
-            wire["check_negotiation"](admin.info.host, admin.info.port)
+            wire["check_negotiation"](admin.info.host, admin.info.port, "3.2")
             frames = wire["check_connection"](pq.PGconn.connect(client.encode()))
             rejected = wire["controls"](frames)
         finally:

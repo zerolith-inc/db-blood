@@ -597,7 +597,7 @@ def cancel_under_pressure(proc, port, holder, waiter):
 
 
 def sessions(proc, port):
-    frames["check_negotiation"](HOST, port)
+    frames["check_negotiation"](HOST, port, "3.0")
     dsn = client["local_dsn"](HOST, port)
     # Validate admission with the same authenticated role and another database.
     other = psycopg.pq.PGconn.connect(client["local_dsn"](HOST, port, dbname="missing").encode())

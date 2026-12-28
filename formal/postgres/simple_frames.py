@@ -55,11 +55,29 @@ def receive(reader, *, fatal=False):
     return tag, body
 
 
-def check_negotiation(host, port):
+def check_negotiation(host, port, ceiling):
     # Both local endpoints decline each method once. A repeat is parsed
     # as an unsupported protocol version, even across the other method.
     unix = host.startswith("/")
     address = os.path.join(host, f".s.PGSQL.{port}") if unix else (host, port)
+    # PostgreSQL replies in the legacy wire format for majors 1 and 2.
+    # Only newer ErrorResponse frames carry a SQLSTATE.
+    for major in (0, 1, 2, 4, 65535):
+        with socket.socket(socket.AF_UNIX if unix else socket.AF_INET) as sock:
+            sock.settimeout(5)
+            sock.connect(address)
+            options = b"user\0postgres\0database\0main\0\0"
+            sock.sendall(pack("!IHH", len(options) + 8, major, 0) + options)
+            with sock.makefile("rb") as reader:
+                if major in (1, 2):
+                    expected = (f"EFATAL:  unsupported frontend protocol {major}.0: "
+                                f"server supports 3.0 to {ceiling}\n\0").encode()
+                    if reader.read(len(expected)) != expected:
+                        raise AssertionError(("legacy fatal startup response", major))
+                elif receive(reader, fatal=True) != (b"E", [b"C0A000"]):
+                    raise AssertionError(("unsupported protocol major", major))
+                if reader.read(1):
+                    raise AssertionError(("data after unsupported startup", major))
     ssl, gss = 80877103, 80877104
     for first, other in ((ssl, gss), (gss, ssl)):
         for offers in ((first,), (first, other)):
