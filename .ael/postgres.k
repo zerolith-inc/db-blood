@@ -69,11 +69,12 @@ ael.Operation(ref.component("postgres"), "execute") {
 }
 
 impl.Bind(ref.component("postgres")) {
-    owns = [impl.glob("pkg/parser/**"), impl.glob("pkg/executor/**"), impl.glob("pkg/catalog/**")]
+    owns = [impl.glob("pkg/parser/**"), impl.glob("pkg/executor/**"), impl.glob("pkg/pgwire/**"), impl.glob("pkg/catalog/**")]
 }
 
 impl.Bind(ref.invariant("sql_observations")) {
     verified_by = [
+        impl.file("pkg/pgwire/reply_tests.blood", purpose = "Compare Simple Query wire bytes, field origins, NULL lengths, error fields and prefix-only output during waits with one final ReadyForQuery."),
         impl.file("pkg/executor/namespace_tests.blood", purpose = "Reject implicit catalog collisions before publication, excessive columns and mismatched operator types at their source."),
         impl.file("formal/postgres/relations.py", purpose = "Check the built-in relations that precede public tables in the pinned default search path."),
         impl.file("pkg/executor/index_size_tests.blood", purpose = "Check PostgreSQL compressed and uncompressed B-tree boundaries, diagnostic names, rollback and backfill retry."),
