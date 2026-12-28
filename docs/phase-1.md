@@ -143,8 +143,6 @@ with unnamed portals and no row limit. An unnamed statement survives Sync.
 In an explicit transaction, Describe still works after Execute. A SELECT sees
 committed rows and the session's own writes up to Bind. A second Execute on a
 drained SELECT returns `SELECT 0`. Repeating DML without RETURNING gives `55000`.
-The [full acceptance criteria](../.ael/portals.k) also cover named objects and
-partial fetches.
 
 **Analysis and revalidation.** Parse checks relation and column names, WHERE
 operators, assignment targets, string conversions and VALUES widths. After an
@@ -155,6 +153,39 @@ changes the result of `SELECT *`, Bind fails before BindComplete and Describe
 statement fails just after reporting zero parameters. Both report `0A000`.
 Reparse to see the new column. Replacing a rolled-back column with one of the
 same type and a different name also invalidates the old result.
+
+**Batched SELECT.** For a named or unnamed three-row SELECT, limits of 2 then 2
+produce two rows and PortalSuspended, followed by one row and `SELECT 1`.
+Limits of 2 then 1 suspend on the final row too. The next Execute returns
+`SELECT 0`. A limit of zero drains the remaining rows. An explicit transaction
+allows resumption across Sync. INSERT RETURNING remains a separate acceptance
+target.
+
+**Named portals.** The [portal checks](../.ael/portals.k) also compare named
+`prepare` and `exec_prepared` calls with PostgreSQL 18.7. A statement and a
+portal can share a name. Duplicate names within one namespace fail with `42P05`
+for Parse and `42P03` for Bind. Closing or reusing a statement name preserves
+each existing portal's parameters, formats and snapshot. Commit and rollback
+release ordinary portals while retaining prepared statements. The [bounded
+model](../formal/NamedBindings.tla) checks two portals across one external
+commit and reuse of the source name. Each SELECT resumes at its own next row
+after Sync, even if another portal is closed and rebound under the same name.
+
+Protocol names match on the first 63 bytes, even when that boundary splits a
+UTF-8 character. In an explicit transaction, a named SELECT portal keeps its
+table in use from Bind until Close or transaction end. The same session gets
+`55006` on `ALTER TABLE ... ADD COLUMN` while that portal is open, even after
+fetching all rows or closing the source statement. Parse alone permits the
+change.
+
+A Simple Query ALTER TABLE replaces the unnamed portal before checking table
+use, so a suspended unnamed SELECT alone allows the change.
+
+After a named SELECT suspends and the client sends Flush, a Simple Query UPDATE
+before Sync leaves the bound formats and remaining rows intact. Closing the
+portal permits ADD COLUMN. Describe of the original statement then reports its
+parameter types and fails with `0A000`. After rollback, the same statement can
+bind again.
 
 **Parameters.** For INSERT VALUES and column equality, Parse infers parameter
 types from columns when OIDs are omitted or zero. Explicit OIDs 20 and 25 mean
@@ -203,6 +234,14 @@ concurrent UPDATE and ADD COLUMN. DML and DDL return `25006` at Execute and a
 locking SELECT returns it at Bind. Reusing a branch or snapshot name cannot
 restore access through the retired ID. Even a drained portal rejects Execute.
 A fresh ROLLBACK can still run after failure.
+
+[The historical executor test](../pkg/executor/history_fetch_tests.blood) drops
+a branch, reaches its TTL or releases a snapshot with unread rows, at
+exact-limit suspension, and after completion. Each next Execute fails before
+returning a row or completion tag. The internal executor API restores the
+committed `application_name`, reports `E` at Sync and accepts a newly bound
+ROLLBACK. The SQL server closes the connection with `FATAL 57P01` on target
+invalidation.
 
 [pgJDBC 42.7.8 の接続試験](../.ael/startup.k)は JVM が UTC のときにローカルの `main` へ接続し、`DateStyle=ISO` と `TimeZone=UTC`、ドライバーが単独で実行する `SET application_name` の反映を確認します。拡張 Query を使うプールの操作は別に判定します。
 
