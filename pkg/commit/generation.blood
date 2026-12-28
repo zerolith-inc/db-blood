@@ -56,48 +56,55 @@ pub fn Journal.open(dir: str, mode: Mode, database: types.DatabaseId)
     Journal.open_checked(dir, mode, database, []) { _ => true }?
 }
 
-// Block zero with a ZRP header is reserved for member journals, including
-// earlier versions. A local callback can only narrow the accepted images.
-priv fn member_image(blocks: Vec<Vec<u8>>) -> bool {
-    if blocks.is_empty() || blocks[0].len() < 11 { return false }
-    let meta = blocks[0].view_of()
-    std.bytes.load_u64_le(meta, 0) == 0 && std.bytes.eq(meta[8..11], "ZRP")
+// Bind the same owner to every generation, including the unpublished
+// predecessor of a new member. Local callbacks may only narrow ownership.
+@derive(Copy)
+priv struct Owner {
+    database: types.DatabaseId,
+    member: Option<u8>,
+}
+
+priv fn Owner.accepts(owner: Owner, blocks: Vec<Vec<u8>>) -> bool {
+    if owner.member.is_some() {
+        if blocks.is_empty() || blocks[0].len() != 46 { return false }
+        let meta = blocks[0].view_of()
+        return std.bytes.load_u64_le(meta, 0) == 0 && matches_zero(owner, meta)
+    }
+    // A generic journal can order its runs arbitrarily.
+    for block in blocks {
+        let data = block.view_of()
+        if data.len() >= 8 && std.bytes.load_u64_le(data, 0) == 0 && !matches_zero(owner, data) { return false }
+    }
+    true
 }
 
 pub fn Journal.open_checked(dir: str, mode: Mode, database: types.DatabaseId,
                            genesis: Vec<Vec<u8>>, owns: Vec<Vec<u8>> -> bool)
     -> Journal needs { std.sys.Fs, Events } fails { std.sys.IoError, Error } {
-    Journal.open_owned(dir, mode, database, genesis) { blocks =>
-        !member_image(blocks) && owns(blocks)
-    }?
+    Journal.open_owned(dir, mode, .{ database, member: .None }, genesis, owns)?
 }
 
 pub fn Journal.open_member(dir: str, mode: Mode, database: types.DatabaseId, id: u8,
                           genesis: Vec<Vec<u8>>)
     -> Journal needs { std.sys.Fs, Events } fails { std.sys.IoError, Error } {
     if id < 1 || id > 3 { fail Error.Invalid }
-    Journal.open_owned(dir, mode, database, genesis) { blocks =>
-        if !member_image(blocks) || blocks[0].len() != 46 { false } else {
-            let meta = blocks[0].view_of()
-            std.bytes.eq(meta[8..12], "ZRP3") && meta[12] == id && std.bytes.eq(meta[30..46], database.bytes)
-        }
-    }?
+    Journal.open_owned(dir, mode, .{ database, member: .Some(id) }, genesis) { _ => true }?
 }
 
 // On creation, publish only the image supplied by the owner. On restart,
 // check ownership of the selected image under the generation lock, before
 // Store recovery can repair the WAL or head and before collecting old files.
-priv fn Journal.open_owned(dir: str, mode: Mode, database: types.DatabaseId,
+priv fn Journal.open_owned(dir: str, mode: Mode, owner: Owner,
                           genesis: Vec<Vec<u8>>, owns: Vec<Vec<u8>> -> bool)
     -> Journal needs { std.sys.Fs, Events } fails { std.sys.IoError, Error } {
-    if mode == .Create && !owns(genesis) { fail Error.Invalid }
-    let journal = Journal.acquire(dir, mode, database, owns)?
+    if mode == .Create && (!owner.accepts(genesis) || !owns(genesis)) { fail Error.Invalid }
+    let journal = Journal.acquire(dir, mode, owner, owns)?
     errdefer Journal.close(move journal)
     if mode == .Create {
         // Generation zero is an unpublished predecessor for a nonempty
         // initial image. A crash must never select it as a local journal.
         if genesis.is_empty() {
-            publish_manifest(journal.manifest, journal.root, database)?
+            publish_manifest(journal.manifest, journal.root, owner.database)?
         } else {
             journal.install(genesis, true)?
         }
@@ -105,9 +112,10 @@ priv fn Journal.open_owned(dir: str, mode: Mode, database: types.DatabaseId,
     move journal
 }
 
-priv fn Journal.acquire(dir: str, mode: Mode, database: types.DatabaseId,
+priv fn Journal.acquire(dir: str, mode: Mode, owner: Owner,
                         owns: Vec<Vec<u8>> -> bool)
     -> Journal needs { std.sys.Fs, Events } fails { std.sys.IoError, Error } {
+    let database = owner.database
     let lock = std.sys.Fs.open(dir, .ReadNonBlockNoFollow)?
     errdefer std.sys.Fs.close_quiet(move lock)
     std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
@@ -122,13 +130,14 @@ priv fn Journal.acquire(dir: str, mode: Mode, database: types.DatabaseId,
         Manifest { generation: 0, runs: [] }
     } else {
         let current = load_manifest(root, database)?
-        check_generation_names(root, database, current)?
+        check_generation_names(root, owner, current)?
         for run in current.runs { initial_blocks.push(read_run(run, root)?) }
-        if !owns(initial_blocks) { fail Error.Corrupt }
+        if !owner.accepts(initial_blocks) || !owns(initial_blocks) { fail Error.Corrupt }
         current
     }
     let store = Store.open("$root/log2-${manifest.generation}", mode, database, log_id(manifest, database))?
     errdefer Store.close(move store)
+    store.bind(root, manifest, owner)?
     if mode == .Recover {
         // A process may have died after rename but before directory sync.
         // Stabilize the selected name before deleting any predecessor.
@@ -136,7 +145,6 @@ priv fn Journal.acquire(dir: str, mode: Mode, database: types.DatabaseId,
         let _ = check_root(root, manifest, manifest, store)?
         collect(root, manifest)?
     }
-    store.bind(root, manifest)?
     Journal { lock: move lock, root, manifest, initial_blocks: move initial_blocks,
         store: move store, ready: true }
 }
@@ -195,6 +203,7 @@ priv fn check_log_binding(dir: str, store: Store) -> u64
 // A journal owns a selected generation. A standalone KV Store has no
 // selector, so its write path needs only the ordinary descriptor checks.
 priv struct Selection {
+    owner: Owner,
     root: str,
     dir: str,
     selector: std.bytes.Bytes,
@@ -202,12 +211,12 @@ priv struct Selection {
     runs: Set<str>,
 }
 
-priv fn Store.bind(mut store: Store, root: str, manifest: Manifest)
+priv fn Store.bind(mut store: Store, root: str, manifest: Manifest, owner: Owner)
     needs { std.sys.Fs } fails { std.sys.IoError } {
     let runs: Set<str> = Set.new()
     for run in manifest.runs { let _ = runs.insert(run_name(run)) }
     store.selection = .Some(Selection {
-        generation: manifest.generation, runs: move runs,
+        owner, generation: manifest.generation, runs: move runs,
         root: root.clone(), dir: "$root/log2-${manifest.generation}",
         selector: sealed_manifest(manifest, store.head.snapshot.database),
     })
@@ -223,7 +232,7 @@ priv fn check_selected(store: Store, end: u64)
         check_log_binding(selection.dir, store)? != end ||
         std.sys.Fs.stat_fd(store.log)?.changed.ns != store.changed ||
         load_head(store.path, head.snapshot)? != head { fail Error.Corrupt }
-    check_entries(selection.root, head.snapshot.database, selection.generation, selection.runs)?
+    check_entries(selection.root, selection.owner, selection.generation, selection.runs)?
     check_log_names(selection.dir, head.snapshot.database)?
     // Timestamp granularity varies across filesystems. Check the stream
     // identity directly even if an equal-length replacement kept its time.
@@ -253,7 +262,8 @@ priv fn check_root(root: str, selected: Manifest, writer: Manifest, store: Store
     if first {
         if std.sys.Fs.exists("$root/current.v3")? { fail Error.Corrupt }
     } else if load_manifest(root, database)? != selected { fail Error.Corrupt }
-    check_generation_names(root, database, writer)?
+    let .Some(selection) = store.selection else { fail Error.Corrupt }
+    check_generation_names(root, selection.owner, writer)?
     check_dependencies(root, writer, store)?
 }
 
@@ -273,6 +283,9 @@ pub fn Journal.rotate(mut journal: Journal, blocks: Vec<Vec<u8>>)
 priv fn Journal.install(mut journal: Journal, blocks: Vec<Vec<u8>>, first: bool)
     needs { std.sys.Fs, Events } fails { std.sys.IoError, Error } {
     let scope = journal.check()?
+    let .Some(selection) = journal.store.selection else { fail Error.Corrupt }
+    let owner = selection.owner
+    if !owner.accepts(blocks) { fail Error.Invalid }
     journal.ready = false
     let root = journal.root.clone()
     let digest = check_root(root, journal.manifest, journal.manifest, journal.store, first)?
@@ -282,7 +295,7 @@ priv fn Journal.install(mut journal: Journal, blocks: Vec<Vec<u8>>, first: bool)
     std.sys.Fs.create_dir(path)?
     let fresh = Store.open(path, .Create, scope.database, log_id(next, scope.database))?
     errdefer Store.close(move fresh)
-    fresh.bind(root, next)?
+    fresh.bind(root, next, owner)?
     std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root))?
     try {
         Events.reached("sealed")?
