@@ -321,6 +321,57 @@ def input_parameters(exchange, run, observer):
     execute(observer, query, selected(rows[:2] + [["7", "retry"]] + rows[2:]))
 
 
+def failed_portal(exchange, run, observer):
+    parse, bind, complete = wire["parse"], wire["bind"]("", ""), wire["complete"]
+    parsed, bound, no_data = wire["PARSED"], wire["BOUND"], wire["NO_DATA"]
+    describe, fetch, sync = wire["describe"](b"P", ""), wire["execute"](""), wire["message"](b"S")
+    idle, active, failed = (b"Z", b"I"), (b"Z", b"T"), (b"Z", b"E")
+    refused, empty = (b"E", [b"C25P02"]), (b"I", b"")
+    syntax = parse("", "SELCT")
+    syntax_error = b"E", [b"C42601", b"P1"]
+    overflow = parse("", "INSERT INTO rescue VALUES(9223372036854775808)") + wire["bind"]("", "", outputs=[1])
+    select = parse("", "SELECT * FROM rescue ORDER BY k")
+    insert = run("INSERT INTO rescue VALUES(2)")
+    execute(observer, "CREATE TABLE rescue(k bigint PRIMARY KEY, v text)", {"tag": "CREATE TABLE"})
+    execute(observer, "INSERT INTO rescue VALUES(1)", {"tag": "INSERT 0 1"})
+
+    # The failure can precede portal replacement, leave an empty portal,
+    # or follow installation of a row descriptor. Check each frame separately.
+    for old, request, replies, metadata, execution in [
+        ("ROLLBACK", overflow, [parsed, (b"E", [b"C22003"])], no_data, empty),
+        ("COMMIT", overflow, [parsed, (b"E", [b"C22003"])], no_data, empty),
+        ("ROLLBACK", select + wire["bind"]("", "", outputs=[1, 0, 1]),
+         [parsed, (b"E", [b"C08P01"])], refused, refused),
+        ("ROLLBACK", syntax, [syntax_error], no_data, refused),
+        ("COMMIT", wire["close"](b"S", "") + bind, [wire["CLOSED"], (b"E", [b"C26000"])], no_data, refused),
+        ("ROLLBACK", select + wire["bind"]("", "", outputs=[2]) + fetch,
+         [parsed, bound, (b"E", [b"C22023"])], refused, refused),
+        ("ROLLBACK", parse("", "INSERT INTO rescue VALUES(NULL)") + bind + fetch,
+         [parsed, bound, (b"E", [b"C23502", b"ck", b"spublic", b"trescue"])], no_data, refused),
+    ]:
+        exchange(wire["message"](b"Q", wire["string"]("BEGIN")), complete("BEGIN"), active)
+        exchange(parse("", old) + bind + sync, parsed, bound, active)
+        exchange(request + run("ROLLBACK") + sync, *replies, failed)
+        exchange(describe + sync, metadata, failed)
+        exchange(fetch + sync, execution, failed)
+        exchange(insert + sync, refused, failed)
+        execute(observer, "SELECT * FROM rescue ORDER BY k", dict(tag="SELECT 1", fields=FIELDS, rows=BASE[:1]))
+
+        # A new recovery portal survives both Sync and a further Parse error in E.
+        exchange(parse("", "ROLLBACK") + sync, parsed, failed)
+        exchange(fetch + sync, execution, failed)
+        exchange(bind + sync, bound, failed)
+        exchange(syntax + sync, syntax_error, failed)
+        exchange(parse("", "") + bind + sync, parsed, refused, failed)
+        exchange(wire["message"](b"Q", wire["string"]("INSERT INTO rescue VALUES(2)")), refused, failed)
+        exchange(describe + fetch + sync, no_data, complete("ROLLBACK"), idle)
+        exchange(fetch + sync, (b"E", [b"C34000"]), idle)
+
+    exchange(insert + sync, parsed, bound, no_data, complete("INSERT 0 1"), idle)
+    execute(observer, "SELECT * FROM rescue ORDER BY k",
+            dict(tag="SELECT 2", fields=FIELDS, rows=[["1", None], ["2", None]]))
+
+
 def portal_lifetime(exchange, observer):
     sql = "SELECT * FROM views ORDER BY k"
     execute(observer, "CREATE TABLE views(k bigint PRIMARY KEY, v text)", {"tag": "CREATE TABLE"})
@@ -523,6 +574,7 @@ def transcript(conn, observer, oid):
         rebind(exchange, observer)
         result_formats(exchange, run, observer)
         input_parameters(exchange, run, observer)
+        failed_portal(exchange, run, observer)
         portal_lifetime(exchange, observer)
         conn.finish()
         check("after Terminate", reader.read(1), b"")
