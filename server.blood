@@ -170,6 +170,27 @@ priv fn service_reserved(mut slot: Option<Reserved>, queued: bool, verifier: pgw
     } else { close_client(mut r.client, mut e, mut poll) }
 }
 
+priv fn service_clients(mut clients: Vec<Client>, verifier: pgwire.Verifier,
+    mut e: transactions.Engine, mut poll: std.sys.Poller)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
+    let i = clients.len()
+    while i > 0 {
+        i -= 1
+        if !clients[i].login.ready() && !clients[i].closing {
+            if startup(mut clients[i], verifier, false) is .Some(request) {
+                cancel_wait(mut clients, mut e, mut poll, request) ?? std.sys.Stdio.eprintln("zerolith: cancellation failed")
+            }
+            clients[i].notified = false
+        }
+        if clients[i].closing && clients[i].output.len() == 0 {
+            close_client(mut clients[i], mut e, mut poll)
+            let _ = clients.swap_remove(i) ?? fail std.sys.io(.Invalid, "client")
+        } else {
+            update_watch(mut clients[i], mut poll)?
+        }
+    }
+}
+
 priv fn accept_one(listener: std.os.Fd, mut poll: std.sys.Poller, mut clients: Vec<Client>,
     mut slot: Option<Reserved>, pid: u32)
     -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
@@ -284,31 +305,24 @@ priv fn serve(path: str, port: u16, file: str)
             let incoming = poll_clients(mut poll, mut events, mut clients, timeout)?
             timeout = 0
             service_reserved(mut slot, incoming && budget > 0, verifier, mut clients, mut local.engine, mut poll)?
-            if !incoming || budget == 0 { break }
-            if !accept_one(listener, mut poll, mut clients, mut slot, pid)? {
+            if incoming && budget > 0 {
+                if accept_one(listener, mut poll, mut clients, mut slot, pid)? {
+                    pid += 1
+                    budget -= 1
+                    continue
+                }
                 // Do not spin on a readable listener when out of descriptors.
                 std.sys.Poll.deregister_fd(mut poll, listener.borrow())?
                 retry_at = std.sys.Clock.now() + 25000000
-                break
             }
-            pid += 1
-            budget -= 1
-        }
-        let i = clients.len()
-        while i > 0 {
-            i -= 1
-            if !clients[i].login.ready() && !clients[i].closing {
-                if startup(mut clients[i], verifier, false) is .Some(request) {
-                    cancel_wait(mut clients, mut local.engine, mut poll, request) ?? std.sys.Stdio.eprintln("zerolith: cancellation failed")
-                }
-                clients[i].notified = false
-            }
-            if clients[i].closing && clients[i].output.len() == 0 {
-                close_client(mut clients[i], mut local.engine, mut poll)
-                let _ = clients.swap_remove(i) ?? fail std.sys.io(.Invalid, "client")
-            } else {
-                update_watch(mut clients[i], mut poll)?
-            }
+            let before = clients.len()
+            service_clients(mut clients, verifier, mut local.engine, mut poll)?
+            if retry_at == 0 || clients.len() == before { break }
+            // Closing a holder can free both the row and the descriptor
+            // needed for a queued cancellation. Retry before dispatch,
+            // sharing this turn's intake budget even if more peers close.
+            std.sys.Poll.register_fd(mut poll, listener.borrow(), .{ raw: 0 }, std.sys.Interest.of(.Readable))?
+            retry_at = 0
         }
         // Finish a finite round before including newcomers. A single
         // Query or resume can hold the loop while cancellations arrive.
