@@ -116,7 +116,7 @@ impl.Bind(ref.invariant("sql_observations")) {
     ]
     unverified = [
         impl.Gap { reason = "Compare predicates and ordering that require actual tuple locations or transaction and command IDs. PostgreSQL evaluates these values. The candidate currently rejects such reads with 0A000." },
-        impl.Gap { reason = "The existing PostgreSQL fixture has no candidate server. Compare real clients, SQL transcripts and concurrent schedules against both servers." }
+        impl.Gap { reason = "The unnamed portal transcript covers a subset of SQL. Compare the remaining real clients, SQL transcripts and concurrent schedules against both servers." }
     ]
 }
 

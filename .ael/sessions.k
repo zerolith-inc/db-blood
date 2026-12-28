@@ -97,7 +97,7 @@ impl.Bind(ref.invariant("sync_recovery")) {
         impl.file("formal/Extended.tla", purpose = "Model a single-session Boolean write, discard until Sync and explicit versus implicit transaction recovery."),
         impl.file("formal/Extended.cfg", purpose = "Check publication and recovery boundaries across the finite protocol model.")
     ]
-    unverified = [impl.Gap { reason = "The model excludes savepoints, COPY and intermediate transaction control within a cycle. Check the actual Blood message decoder, publication and cleanup on a live connection." }]
+    unverified = [impl.Gap { reason = "The model excludes savepoints, COPY and intermediate transaction control within a cycle. Exercise the remaining message and transaction combinations on live PostgreSQL and Blood connections." }]
 }
 
 ael.Operation(ref.component("postgres"), "migration") {

@@ -137,6 +137,80 @@ Setting retention to zero seconds disables ordinary historical reads. The databa
 | sqlx, PostgreSQL JDBC | Use connection pools, prepared statements, NULL and binary values, rollbacks and connection reuse after errors. |
 | Drizzle, Prisma, SQLAlchemy with Alembic, Django ORM, Active Record | With standard PostgreSQL connection settings, run migrations, fetch related data, create, read, update and delete records, handle unique constraint violations, roll back and reconnect. |
 
+The [extended query process test](../formal/extended_process.py) uses libpq 18.7
+`exec_params` and raw frames to compare single DDL, DML and SELECT statements
+with unnamed portals and no row limit. An unnamed statement survives Sync.
+In an explicit transaction, Describe still works after Execute. A SELECT sees
+committed rows and the session's own writes up to Bind. A second Execute on a
+drained SELECT returns `SELECT 0`. Repeating DML without RETURNING gives `55000`.
+The [full acceptance criteria](../.ael/portals.k) also cover named objects and
+partial fetches.
+
+**Analysis and revalidation.** Parse checks relation and column names, WHERE
+operators, assignment targets, string conversions and VALUES widths. After an
+INSERT, parsing `SELECT * FROM t ORDER BY bad` before Sync gives `42703` at
+position 26. Another connection sees only rows committed through the preceding
+Sync. The first connection can retry the INSERT. If a concurrent ADD COLUMN
+changes the result of `SELECT *`, Bind fails before BindComplete and Describe
+statement fails just after reporting zero parameters. Both report `0A000`.
+Reparse to see the new column. Replacing a rolled-back column with one of the
+same type and a different name also invalidates the old result.
+
+**Parameters.** For INSERT VALUES and column equality, Parse infers parameter
+types from columns when OIDs are omitted or zero. Explicit OIDs 20 and 25 mean
+bigint and text. Describe statement lists types in parameter order. Bind accepts
+text or binary per parameter and distinguishes NULL from an empty string.
+A binary bigint uses eight signed bytes in network order. Short input gives
+`08P01` and long input gives `22P03`. Conversion failure skips BindComplete
+and discards requests through Sync. Rebinding uses fresh values. Replacing the
+statement leaves an existing portal's values intact.
+
+Assigning `9223372036854775808` to bigint gives `22003`. Quoted input fails at
+Parse with a position. Numeric input passes Parse and fails at Bind without a
+position, even for an UPDATE matching no rows. After Sync without Execute,
+another connection cannot see the preceding uncommitted INSERT. A bigint
+equality comparison matches no rows and assignment to text preserves the digits.
+
+**Result formats.** Bind defaults to text and accepts one code for all columns
+or one per column. Text uses 0 and binary uses 1. Binary bigint and oid use
+eight and four bytes respectively in network order. Text retains its UTF-8
+bytes. Lengths −1 and 0 distinguish NULL and empty text. Portal Describe and
+Execute keep the selected formats across explicit Sync and statement replacement
+until the next Bind. Statement Describe and Simple Query always use text.
+
+Multiple result codes must match the number of result columns or Bind returns
+`08P01`. Describe portal echoes even an unsupported code. Execute reports
+`22023` just before sending the first row. Empty results and commands without
+result columns avoid that error.
+
+**Visibility and recovery.** Flush exposes responses while writes stay private.
+A successful implicit Sync publishes them. After an error, the server discards
+requests through Sync. In a failed explicit transaction it reports `E` and
+rejects further writes. A previously bound COMMIT or ROLLBACK cannot end the
+failed block. After a Parse error its Execute gives `25P02`. After numeric
+overflow during Bind, Execute gives EmptyQueryResponse. A SELECT result format
+count mismatch leaves both Describe portal and Execute reporting `25P02`.
+
+With a pending ROLLBACK, an input format count or parameter count mismatch at
+Bind leaves Execute reporting `25P02`. A value read or conversion failure
+already replaced the portal, so Execute returns EmptyQueryResponse. In the
+failed block a parameterized ROLLBACK cannot bind. A fresh parameterless
+ROLLBACK bound after failure remains executable across Sync and another Parse
+error, and restores idle status `I`.
+
+**Historical sessions.** The original rows and columns survive rebind after a
+concurrent UPDATE and ADD COLUMN. DML and DDL return `25006` at Execute and a
+locking SELECT returns it at Bind. Reusing a branch or snapshot name cannot
+restore access through the retired ID. Even a drained portal rejects Execute.
+A fresh ROLLBACK can still run after failure.
+
+When extended queries follow Simple Query `SET application_name`, warnings
+immediately precede the corresponding command completion. After ROLLBACK or
+an explicit transaction error at Parse, Bind or Execute, the server reports
+the restored value once, immediately before ReadyForQuery at Sync. Flush sends
+no notification. Committing the setting or completing COMMIT as ROLLBACK after
+failure sends no duplicate. Extended SET remains a separate target.
+
 The [pgJDBC 42.7.8 connection test](../.ael/startup.k) connects to the local `main` with the JVM set to UTC. It checks `DateStyle=ISO`, `TimeZone=UTC` and the effect of the driver's standalone `SET application_name`. Connection pool operations that use the extended query protocol have separate acceptance criteria.
 
 In the Simple Query protocol, `COMMIT` and `ROLLBACK` outside an explicit transaction each produce warning `25P01`. A repeated `BEGIN` inside a transaction produces warning `25001`. Each warning appears once, immediately before its command completion. Moving from an implicit transaction into the first `BEGIN` produces no warning. In a failed transaction, the server rejects `BEGIN` with `25P02` and completes `COMMIT` as `ROLLBACK` without a warning.
