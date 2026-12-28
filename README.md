@@ -38,6 +38,7 @@ The release build checks every field against the Lean output.
 | `tools/verify branches` | [Branch KV](docs/branch-kv.md) against eager copies, process kills, checkpoint reuse and damage. Also runs in `kv`. |
 | `tools/verify kv` | [Local store](docs/verification-tools.md) — TLC-generated crash schedules, native trace validation, SimDisk replay, damaged logs and Lean revision lookup. Also runs in `blood`. |
 | `tools/verify inventory` | [実装開始の条件と検証一覧](docs/preflight.md) · Check all AEL assignments without running experiments |
+| `tools/verify compat` | [PostgreSQL comparison](docs/compatibility-checks.md) on independent disposable clusters |
 | `tools/verify quick` | Blood, AEL, lint, Lean, TLC, Alloy, Z3, generated histories, file recovery and PostgreSQL |
 | `tools/verify simulation` | Kill a file writer at 13 boundaries and replay traces against TLA+ |
 | `tools/verify stress` | Native guard and sanitizer runs plus 10,000 VM histories |

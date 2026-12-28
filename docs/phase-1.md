@@ -133,6 +133,8 @@ zerolith branch diff main trial --json
 
 ## 5. どうやって完成と判断するか
 
+[PostgreSQLとの比較手順](compatibility-checks.md)では、比較器の校正と製品での実測を区別します。
+
 [実装を始める条件](preflight.md)から、各操作の合格手順と実装を待つ項目を確認できます。[実装前の検証範囲と境界例](verification-map.md)に、事前に固定する期待結果、実機と形式モデルの使い分け、製品で残る検証をまとめています。
 
 | 証拠 | 判断できること |

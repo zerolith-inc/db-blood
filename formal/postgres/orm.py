@@ -55,11 +55,12 @@ def check_reference_actions(name, observer):
                     raise AssertionError((name, "expected cascade", rows))
 
 
-def run_client(name, admin, socket, project):
+def run_client(name, admin, socket, project, *, capture=True):
     database = "orm_" + name
     ident = sql.Identifier(database)
     admin.execute(sql.SQL("CREATE DATABASE {}").format(ident))
-    admin.execute(sql.SQL("ALTER DATABASE {} SET log_statement='all'").format(ident))
+    if capture:
+        admin.execute(sql.SQL("ALTER DATABASE {} SET log_statement='all'").format(ident))
     env = dict(os.environ, PGDATABASE=database, CHECKPOINT_DISABLE="1",
                PRISMA_GENERATE_SKIP_AUTOINSTALL="1", HOME=str(project),
                DATABASE_URL=f"postgresql://postgres@localhost:5432/{database}?host={socket}")
@@ -75,7 +76,8 @@ def run_client(name, admin, socket, project):
         run(["prisma", "db", "execute", "--file", "migration.sql"])
     run(CLIENTS[name])
     # Verify stored metadata independently. Keep observer statements out of client traces.
-    admin.execute(sql.SQL("ALTER DATABASE {} RESET log_statement").format(ident))
+    if capture:
+        admin.execute(sql.SQL("ALTER DATABASE {} RESET log_statement").format(ident))
     with psycopg.connect(host=str(socket), dbname=database, application_name="zdb_orm_observer") as observer:
         row = observer.execute("""
             SELECT (SELECT count(*) FROM authors), (SELECT count(*) FROM books),
@@ -123,7 +125,7 @@ def records(admin, socket):
     raise AssertionError("missing PostgreSQL log sentinel")
 
 
-def observe():
+def observe(*, capture=True):
     socket = Path(os.environ["ZDB_REFERENCE_SOCKET"])
     project = socket / "clients"
     shutil.copytree(SOURCE, project)
@@ -131,7 +133,9 @@ def observe():
     clients = {name: {} for name in CLIENTS}
     traces = {name: [] for name in CLIENTS}
     with psycopg.connect(host=str(socket), dbname="postgres", autocommit=True) as admin:
-        authors = {name: run_client(name, admin, socket, project) for name in CLIENTS}
+        authors = {name: run_client(name, admin, socket, project, capture=capture) for name in CLIENTS}
+        if not capture:
+            return sorted(authors)
         for entry in records(admin, socket):
             name = entry["dbname"][4:]
             message = entry["message"]
@@ -174,4 +178,8 @@ def check(traces):
 
 
 if __name__ == "__main__":
-    check(observe())
+    import sys
+    if sys.argv[1:] == ["--workloads"]:
+        print(json.dumps(observe(capture=False)))
+    else:
+        check(observe())
