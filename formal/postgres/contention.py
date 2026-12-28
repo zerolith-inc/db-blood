@@ -33,7 +33,7 @@ class Contention(unittest.TestCase):
             return conn
 
         self.a, self.b, self.c, self.observer = (connect() for _ in range(4))
-        self.pool = self.enterContext(ThreadPoolExecutor(max_workers=5))
+        self.pool = self.enterContext(ThreadPoolExecutor(max_workers=6))
         self.assertEqual(self.observer.info.server_version, 180007)
         schema = psycopg.sql.Identifier(f"{self._testMethodName}_{self.observer.info.backend_pid}")
         self.observer.execute(psycopg.sql.SQL("CREATE SCHEMA {}").format(schema))
@@ -102,30 +102,37 @@ class Contention(unittest.TestCase):
         self.final([(1, 11), (2, 20)])
 
     def test_disjoint_table_queue(self):
+        self.table_queues(linked=False)
+
+    def test_linked_table_queues(self):
+        self.table_queues(linked=True)
+
+    def table_queues(self, linked):
         self.observer.execute("CREATE TABLE shared_table (v int)")
         self.observer.execute("CREATE TABLE other_table (v int)")
         a, b, c = self.a, self.b, self.c
-        d, e, f = (self.session() for _ in range(3))
-        pool = self.enterContext(ThreadPoolExecutor(max_workers=5))
-        for conn in (a, b, c, d, e, f):
+        d, e = self.session(), self.session()
+        # With A on both paths the detector matters. Let D, the request
+        # closing the cycle, run detection before any earlier waiter.
+        bypassing = a if linked else self.session()
+        for conn in (a, b, c, d, e) if linked else (a, b, c, d, e, bypassing):
+            if linked:
+                conn.execute("SET deadlock_timeout='500ms'" if conn is d
+                             else "SET deadlock_timeout='6s'")
             conn.execute("BEGIN")
-        for conn in (c, f):
+        for conn in (c, bypassing):
             conn.execute("LOCK shared_table IN ACCESS SHARE MODE")
         a.execute("LOCK accounts IN ACCESS SHARE MODE")
         d.execute("LOCK other_table IN ACCESS SHARE MODE")
 
-        def queue(conn, sql, blocker):
-            future = pool.submit(result, conn, sql)
-            self.edge(conn, blocker, future)
-            return future
-
-        write = queue(b, EXCLUSIVE, a)
-        read = queue(c, READ, b)
-        other = queue(e, "LOCK other_table IN ACCESS EXCLUSIVE MODE", d)
-        bypass = queue(f, "LOCK other_table IN ACCESS SHARE MODE", e)
-        cycle = queue(d, "LOCK shared_table IN ACCESS EXCLUSIVE MODE", f)
+        write = self.waiting(b, EXCLUSIVE, a)
+        read = self.waiting(c, READ, b)
+        other = self.waiting(e, "LOCK other_table IN ACCESS EXCLUSIVE MODE", d)
+        bypass = self.waiting(bypassing, "LOCK other_table IN ACCESS SHARE MODE", e)
+        cycle = self.waiting(d, "LOCK shared_table IN ACCESS EXCLUSIVE MODE", bypassing)
         self.assertEqual(bypass.result(timeout=5), "LOCK TABLE")
-        self.finish(f)
+        if not linked:
+            self.finish(bypassing)
         self.edge(d, c, cycle)
         self.edge(c, b, read)
         self.finish(a)
@@ -349,6 +356,71 @@ class Contention(unittest.TestCase):
         self.finish(d)
         self.final(INITIAL)
 
+    def test_first_conflicting_xid(self):
+        a, b, c = self.a, self.b, self.c
+        share = "SELECT v FROM accounts WHERE id=1 FOR SHARE"
+        first = "SELECT v FROM accounts WHERE id=1 FOR UPDATE"
+        for cancel in (True, False):
+            for conn in (a, b, c):
+                conn.execute("BEGIN")
+            for holder in (a, b):
+                self.assertEqual(result(holder, share), [(10,)])
+            other = "SELECT v FROM accounts WHERE id=2 FOR UPDATE"
+            self.assertEqual(result(c, other), [(20,)])
+            second = self.waiting(b, other, c)
+            third = self.waiting(c, first, a)
+            self.assertEqual(self.observer.execute(
+                "SELECT pg_blocking_pids(%s)", (c.info.backend_pid,)).fetchone()[0],
+                [a.info.backend_pid])
+            if cancel:
+                b.cancel_safe(timeout=3)
+                self.assertEqual(second.result(), "57014")
+                self.failed(b)
+                self.edge(c, a, third)
+                self.finish(a)
+                self.assertEqual(third.result(), [(10,)])
+                self.finish(c)
+            else:
+                self.finish(a)
+                self.edge(c, b, third)
+                outcomes = [future.result(timeout=8) for future in (second, third)]
+                self.assertEqual(outcomes.count("40P01"), 1)
+                for conn, outcome, value in zip((b, c), outcomes, (20, 10)):
+                    if outcome == "40P01":
+                        self.failed(conn)
+                    else:
+                        self.assertEqual(outcome, [(value,)])
+                        self.finish(conn)
+            self.final(INITIAL)
+
+    def test_released_row_modes(self):
+        a, b = self.a, self.b
+        lock = "SELECT v FROM accounts WHERE id=1 FOR "
+        modes = ("KEY SHARE", "SHARE", "NO KEY UPDATE", "UPDATE")
+        for holder, conflicts in zip(modes, ("...X", "..XX", ".XXX", "XXXX")):
+            for mode, conflict in zip(modes, conflicts):
+                if conflict != "X":
+                    continue
+                with self.subTest(holder=holder, waiter=mode):
+                    a.execute("BEGIN")
+                    xid = a.execute("SELECT pg_current_xact_id()::text").fetchone()[0]
+                    a.execute("SAVEPOINT s")
+                    a.execute("SAVEPOINT t")
+                    a.execute(lock + holder)
+                    a.execute("RELEASE t")
+                    b.execute("BEGIN")
+                    waiter = self.waiting(b, lock + mode, a)
+                    query = "SELECT transactionid::text FROM pg_locks WHERE pid=%s AND NOT granted"
+                    pid = (b.info.backend_pid,)
+                    self.assertEqual(self.observer.execute(query, pid).fetchall(), [(xid,)])
+                    a.execute("ROLLBACK TO s")
+                    self.edge(b, a, waiter)
+                    self.assertEqual(self.observer.execute(query, pid).fetchall(), [(xid,)])
+                    self.finish(a)
+                    self.assertEqual(waiter.result(timeout=5), [(10,)])
+                    self.finish(b)
+                    self.final(INITIAL)
+
     def test_row_holder_recheck(self):
         a, b, c = self.a, self.b, self.c
         for conn in (a, b, c):
@@ -432,6 +504,39 @@ class Contention(unittest.TestCase):
         self.assertEqual(writer.result(), "LOCK TABLE")
         self.finish(e)
         self.final([(1, 13), (2, 24)])
+
+    def test_long_tuple_queue(self):
+        self.observer.execute("CREATE TABLE other_table (v int)")
+        a, b, c = self.a, self.b, self.c
+        d, e, f = (self.session() for _ in range(3))
+        for conn in (a, b, c, d, e, f):
+            conn.execute("BEGIN")
+        lock = "SELECT v FROM accounts WHERE id=1 FOR UPDATE"
+        other = "SELECT v FROM accounts WHERE id=2 FOR UPDATE"
+        a.execute(lock)
+        c.execute(other)
+        second = self.waiting(b, lock, a)
+        middle = self.waiting(f, lock, b)
+        last = self.waiting(c, lock, f)
+        read = "LOCK other_table IN ACCESS SHARE MODE"
+        d.execute(read)
+        writer = self.waiting(e, "LOCK other_table IN ACCESS EXCLUSIVE MODE", d)
+        reader = self.waiting(a, read, e)
+        fourth = self.waiting(d, other, c)
+        self.assertEqual(reader.result(timeout=5), "LOCK TABLE")
+        self.finish(a)
+        self.assertEqual(second.result(timeout=5), [(10,)])
+        self.finish(b)
+        self.assertEqual(middle.result(timeout=5), [(10,)])
+        self.edge(c, f, last)
+        self.finish(f)
+        self.assertEqual(last.result(timeout=5), [(10,)])
+        self.finish(c)
+        self.assertEqual(fourth.result(timeout=5), [(20,)])
+        self.finish(d)
+        self.assertEqual(writer.result(timeout=5), "LOCK TABLE")
+        self.finish(e)
+        self.final(INITIAL)
 
     def test_tuple_lock_cycle(self):
         a, b, c = self.a, self.b, self.c

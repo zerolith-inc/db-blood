@@ -1,6 +1,6 @@
 # トランザクション競合の再現手順
 
-[既存の分離レベル・ロック行列](../formal/postgres/isolation.py)を補う、PostgreSQL 18.7 の固定スケジュール36本です。[AEL の合格条件](../.ael/contention.k)と[実行する SQL](../formal/postgres/contention.py)を対応させています。
+[既存の分離レベル・ロック行列](../formal/postgres/isolation.py)を補う、PostgreSQL 18.7 の固定スケジュール40本です。[AEL の合格条件](../.ael/contention.k)と[実行する SQL](../formal/postgres/contention.py)を対応させています。
 
 ## 読み方
 
@@ -14,6 +14,7 @@
 | --- | --- |
 | `queued_exclusive` | A が通常の SELECT を行い、B が ACCESS EXCLUSIVE、C が SELECT を要求。B→A、C→B の順に確認。A の終了後も C は B を待ち、B が 11 を確定した後に 11 を読みます。 |
 | `disjoint_table_queue` | C と F が共有する表を D が要求し、別の表で D→F→E→D の循環が生じます。F が先に進んでも、最初の表では C は B を待ち、更新後の 11 を読みます。 |
+| `linked_table_queues` | 上の F を A と同じ接続にして、最後に要求した D が最初に循環を検出するように `deadlock_timeout` を設定します。A が E より先に進むだけで循環が解け、C は B の後で 11 を読みます。検出者が違えば C が先に進む場合もあります。 |
 | `queued_cancel` | 同じ順で B を取り消すと `57014`。A が読取ロックを持ったまま C は 10 を読みます。 |
 | `upgrade_rollback` | A が ACCESS SHARE を取得し、SAVEPOINT 後に ACCESS EXCLUSIVE を追加。ROLLBACK TO で B の SELECT は通り、C の ACCESS EXCLUSIVE NOWAIT は `55P03` です。 |
 | `row_upgrade_rollback` | A が FOR KEY SHARE を取得し、SAVEPOINT 後に FOR UPDATE を追加。ROLLBACK TO で B の非キー更新は 11 を確定できます。C の FOR UPDATE NOWAIT は A の終了まで `55P03` です。 |
@@ -23,6 +24,9 @@
 | `wait_across_release` | 内側のロック取得または更新の時点から待機し、RELEASE で待ち先が最上位に切り替わることを確認します。 |
 | `release_ownership` | 外側・内側・RELEASE 後にロックだけの取得や更新を行う18通りで、待機対象の XID と外側への巻き戻し後の再開時点を照合します。 |
 | `compatible_row_reader` | A の FOR KEY SHARE に対して B が FOR UPDATE を待っていても、C の FOR SHARE は NOWAIT、SKIP LOCKED、通常のいずれでも 10 を取得します。C が表の ACCESS SHARE を持ち D が ACCESS EXCLUSIVE を待つ場合も確認します。 |
+| `first_conflicting_xid` | A と B が行1を SHARE で持ち、B は行2で C を待ちます。C が行1を要求すると待ち先は A だけです。B を取り消すと循環は起きず、先に A を終了すると B と C の一方だけが `40P01` を受けます。 |
+| `released_row_modes` | 行ロックの競合10組それぞれで、内側の RELEASE 後に待ち始めた B が外側の ROLLBACK TO を越えて A の最上位 XID を待つことを確認します。 |
+| `long_tuple_queue` | 行1で C→F→B→A の順に待ち、C は行2を保持します。別表で A→E→D が成立し、D が行2を要求します。A が E より先に進んでも、行1は B、F、C の順で取得します。 |
 | `row_holder_recheck` | 行1を SHARE で持つ A を B が待ち始めた後、C が SHARE を取得し、行2で B を待ちます。A の終了で B の待ち先が C に変わり、初めて循環が成立します。B・C の一方だけが `40P01` を受けます。 |
 | `tuple_wait_chain` | A が内側の FOR UPDATE を RELEASE し、B→A、C→B となった後に外側まで戻します。D は行1を NOWAIT で取得し、行2で D→C→B→A を確認します。C を取り消すと D が行2を 20→24 に更新でき、B は A の終了を待ちます。 |
 | `table_cycle_preserves_tuple_order` | 行1で C→B→A、別表で A→E→D が成立した後、D が C の行2を要求します。表では A が E より先に進み、行1では B が 11→12、C が 12→13 の順で更新します。 |
