@@ -145,6 +145,7 @@ impl.Bind(ref.component("branches")) {
 
 impl.Bind(ref.invariant("historical_views")) {
     verified_by = [
+        impl.file("pkg/branches/managed_tests.blood", purpose = "After clock rollback, bound ordinary history by the durable time floor while rejecting future selectors."),
         impl.file("formal/RowDiff.lean", purpose = "Prove reversible edits per stable key and per full-row count under append-only NULL extension."),
         impl.file("pkg/catalog/row_diff_tests.blood", purpose = "Replay ordered changes on both sides of the same base, including changed keys, duplicates and NULLs across added columns."),
         impl.file("pkg/branches/catalog_tests.blood", purpose = "Check database positions, stable identities and inclusive time bounds across collection."),

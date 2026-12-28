@@ -49,3 +49,57 @@ test "expiry denies resuming a lock wait before the blocker finishes" {
         assert a.query(mut e, 3, "ROLLBACK")?.state == .Idle
     }
 }
+
+@tag("native")
+test "ordinary reads do not move the commit clock forward" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        assert s.query(mut e, 1, "CREATE TABLE t(k bigint)")?.results == [.Command("CREATE TABLE")]
+        assert s.query(mut e, 3, "SELECT * FROM t")?.results[0] is .Rows { .. }
+        assert s.query(mut e, 2, "INSERT INTO t VALUES(1)")?.results == [.Command("INSERT 0 1")]
+    }
+}
+
+@tag("native")
+test "expiry outlives rollback empty and failed SQL dispatches" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        let i = 0u64
+        for sql in ["ROLLBACK", "COMMIT", "", "SELECT (", "SELECT * FROM missing"] {
+            let path = "data$i"
+            i += 1
+            std.sys.Fs.make_dir_all(path)?
+            {
+                let db = branches.Database.open(path, .Create, .{ bytes: [1;16] }, .{ bytes: [2;16] })?
+                defer branches.Database.close(move db)
+                let _ = db.request(1, .{ principal: "p" }, "fork",
+                    .Fork { branch: 0, at: .Head, name: "tmp", ttl: .Some(2) })?
+            }
+            {
+                let e = open_engine(path, .Recover)?
+                defer transactions.Engine.close(move e)
+                let s = Session.new(1)
+                assert s.query(mut e, 2, "BEGIN")?.state == .InTrans
+                if sql == "COMMIT" || sql == "SELECT * FROM missing" {
+                    assert s.query(mut e, 2, "SELECT (")?.state == .InError
+                }
+                let reply = s.query(mut e, 3, sql)?
+                if sql == "ROLLBACK" || sql == "COMMIT" {
+                    assert reply.state == .Idle && reply.results == [.Command("ROLLBACK")]
+                } else {
+                    if sql == "" { assert reply.results == [.Empty] }
+                    else { assert reply.state == .InError && reply.results[0] is .Failure(_) }
+                    s.disconnect(mut e)?
+                }
+                assert (try { let _ = s.query(mut e, 2, "BEGIN")?; false } catch { branches.Error.Invalid => true, _ => ? })
+            }
+            std.sim.Disk.crash(0)
+            let e = open_engine(path, .Recover)?
+            defer transactions.Engine.close(move e)
+            let s = Session.new(1)
+            assert (try { let _ = s.query(mut e, 2, "BEGIN")?; false } catch { branches.Error.Invalid => true, _ => ? })
+        }
+    }
+}
