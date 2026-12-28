@@ -34,6 +34,7 @@ impl.Bind(ref.flow("replicated_quorum_cases")) {
         impl.file("formal/Quorum.cfg", purpose = "Check the source of the adopted history, durable prefix preservation, fencing, publication and client observations, plus progress after a stable majority can communicate."),
         impl.file("formal/Handoff.tla", purpose = "Hold the sent A reply and the third member's vote across isolation, election and restart. Distinguish a tentative B from an unpublished agreement."),
         impl.file("formal/Handoff.cfg", purpose = "Check vote identity, durable fencing, delayed delivery, the first recovered read and exact convergence after C."),
+        impl.file("formal/quorum_process.py", purpose = "Relay votes between three Blood processes, isolate the old leader, kill and reopen member 3 after its promise and compare all four schedules with handoff.check."),
         impl.file("formal/negative/handoff.py", purpose = "Require four complete ordered TLC traces and compare every observation with the controlled handoff schedule.")
     ]
 }
@@ -42,9 +43,10 @@ impl.Bind(ref.invariant("replicated_prefix")) {
     verified_by = [
         impl.file("formal/ReplicatedPrefix.lean", purpose = "Prefer the newer accepted epoch, preserve comparable same-epoch inputs and exclude equal-length conflicts from prefix agreement."),
         impl.file("pkg/replication/handoff_tests.blood", purpose = "Check serialized Blood votes, fencing after reopen, publication and AC versus ABC on three native directories."),
+        impl.file("formal/quorum_process.py", purpose = "Observe durable epochs, rejection of stale requests and votes, first fresh history and exact AC or ABC after rejoin over local pipes."),
         impl.file("pkg/replication/branch_tests.blood", purpose = "Recover the published journal through the branch database and check parent and child effects."),
         impl.file("formal/Quorum.tla", purpose = "新リーダーと再参加後の履歴に確定済みの全記録を含める。"),
         impl.file("formal/Handoff.tla", purpose = "Preserve A or AB across restart of the intersecting voter, then reconcile the old WAL to AC or ABC.")
     ]
-    unverified = [impl.Gap { reason = "Run the three Blood processes with independent WAL directories. Check persistent terms and votes across restart, real transport and sync failures, repeated elections, branch effects and externally recorded client histories." }]
+    unverified = [impl.Gap { reason = "Extend the controlled three-process handoff to transport and sync failures beyond the scheduled cut, repeated elections, branch effects and externally recorded SQL histories." }]
 }
