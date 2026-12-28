@@ -100,6 +100,8 @@ The [TLA+ model](../formal/Portals.tla) covers two named SELECT portals with thr
 
 These tests establish reference behavior. Comparison with the Blood server, authentication negotiation, asynchronous notifications, and network failures are outside their scope.
 
+Separately, [the two-server test](../formal/extended_process.py) interleaves named and unnamed SELECT batches while another connection updates and deletes rows. Two portals bound on opposite sides of an update return different versions of the same key, even after the source statement is closed and replaced. It checks the original Bind snapshot, per-column formats, repeated Describe, Flush, Sync, Close and reuse after errors. [The Blood executor tests](../pkg/executor/fetch_tests.blood) check that resuming never rescans the table and that branch expiry prevents the next batch or completion tag. The first Execute loads the matching rows into memory and retains their order for ORDER BY. The limit controls how many rows each response returns.
+
 ## Batched reads and loss of authorization
 
 The following additional requirements apply to Zerolith branches and credentials. They are separate from the message sequences observed on PostgreSQL.
