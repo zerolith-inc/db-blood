@@ -138,3 +138,59 @@ test "an exhausted shared counter on main still records another branch's expiry"
         assert (try { let _ = e.begin_at(1, .ReadCommitted, true, 2)?; false } catch { branches.Error.Invalid => true, _ => ? })
     }
 }
+
+@tag("native")
+test "expiry precedes a contested relation probe and survives restart" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        {
+            let e = open_store(.Create)?
+            defer Engine.close(move e)
+            let _ = e.db.request(1, .{ principal: "p" }, "new",
+                .Fork { branch: 0, at: .Head, name: "trial", ttl: .Some(2) })?
+            let blocker = e.begin_at(1, .ReadCommitted, false, 2)?
+            let tx = e.begin_at(1, .ReadCommitted, false, 2)?
+            assert e.relation(blocker, [5], .TableAccessExclusive)?
+            assert (try { let _ = e.start_relation_probe(tx, 3, [5])?; false } catch { branches.Error.Invalid => true, _ => ? })
+            // Do not let cleanup at the deadline mask a missing clock record.
+            assert e.commit_tx(tx, 2)? == .RolledBack
+            e.abort(blocker)?
+        }
+        std.sim.Disk.crash(0)
+        let e = open_store(.Recover)?
+        defer Engine.close(move e)
+        assert (try { let _ = e.begin_at(1, .ReadCommitted, true, 2)?; false } catch { branches.Error.Invalid => true, _ => ? })
+    }
+}
+
+@tag("native")
+@tag("faults")
+test "expiry sync failure unwinds a pending relation probe and its transaction" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+        let _ = e.db.request(1, .{ principal: "p" }, "new",
+            .Fork { branch: 0, at: .Head, name: "trial", ttl: .Some(2) })?
+        let blocker = e.begin_at(1, .ReadCommitted, false, 2)?
+        let tx = e.begin_at(1, .RepeatableRead, false, 2)?
+        e.start_at(tx, 2)?
+        put(mut e, tx, 2, 22)?
+        e.end_statement(tx)?
+        assert e.relation(blocker, [5], .TableAccessExclusive)?
+        assert !e.start_relation_probe(tx, 2, [5])?
+        let _ = std.sim.Disk.run(.Cut { at: 2, before: true })?
+        assert (try { let _ = e.start_relation_probe(tx, 3, [5])?; false } catch { branches.Error.Unavailable => true, _ => ? })
+        let .Cut { edges, hit } = std.sim.Disk.run(.CutState)? else { fail Error.Invalid }
+        assert hit && edges == 2
+        let i = index(e, tx)?
+        assert e.active[i].failed && e.active[i].reader == 0 && e.active[i].relation.is_none()
+        assert e.active[i].edits.is_empty() && e.manager.mark(tx) == 0
+        e.abort(blocker)?
+        // The database is fenced, so check the queue directly before ending tx.
+        assert e.manager.acquire(e.next, 1, [5], .TableAccessExclusive, .Nowait) == .Granted
+        e.manager.finish(e.next)
+        assert (try { let _ = e.commit_tx(tx, 3)?; false } catch { branches.Error.Unavailable => true, _ => ? })
+        assert e.active.is_empty()
+    }
+}
