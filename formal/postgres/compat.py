@@ -24,16 +24,15 @@ PG_ARGS = ["-h", "", "-p", "5432", "-c", "TimeZone=UTC", "-c", "DateStyle=ISO,YM
 @contextmanager
 def endpoint(directory, launcher=None):
     directory.mkdir()
-    data = directory / "data"
     if launcher:
         cmd = [launcher, directory]
     else:
-        subprocess.run(["initdb", "-D", data, "--no-locale", "-E", "UTF8", "-U", "postgres",
+        subprocess.run(["initdb", "-D", directory, "--no-locale", "-E", "UTF8", "-U", "postgres",
                         "--auth-local=trust", "--auth-host=reject"], check=True, stdout=subprocess.DEVNULL)
-        cmd = ["postgres", "-D", data, "-k", directory, *PG_ARGS]
+        cmd = ["postgres", "-D", directory, "-k", directory, *PG_ARGS]
     dsn = psycopg.conninfo.make_conninfo(host=str(directory), port=5432, user="postgres",
                                         dbname="postgres", connect_timeout=3)
-    log = directory / "server.log"
+    log = directory.with_suffix(".log")
     with log.open("w") as stream:
         proc = subprocess.Popen(cmd, stdout=stream, stderr=subprocess.STDOUT)
         try:
@@ -135,6 +134,7 @@ def check(left, right, report):
             report["differences"][key] = {"expected": expected, "observed": actual}
 
     controls()
+    report["suites"]["blood_branch_rows"] = runpy.run_path(str(HERE / "branch_rows.py"))["run"](left)
     transcripts(left, right, record)
     upstream = runpy.run_path(str(HERE / "upstream.py"))
     upstream["regressions"](left, right, record)
@@ -182,7 +182,10 @@ def main(launcher=None, replay=None):
         raise
     finally:
         REPORT.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
-    print(f"Compatibility {mode}: {len(report['cases'])} comparisons. Product acceptance pending.")
+    if replay:
+        print(f"Replayed one {replay[0]} case. Product acceptance pending.")
+    else:
+        print(f"Compatibility {mode}: {len(report['cases'])} comparisons. Product acceptance pending.")
 
 
 if __name__ == "__main__":
