@@ -50,3 +50,39 @@ priv fn plan_statement(mut e: transactions.Engine, tx: u64, schema: catalog.Tabl
     }
     plan
 }
+
+// PostgreSQL analyzes DML and locking SELECT before the executor's
+// read-only check. DDL is rejected earlier. Only read the immutable
+// catalog here, never enter planning, row locks or allocation.
+priv fn reject_write(mut e: transactions.Engine, tx: u64, now: u64, stmt: parser.Statement, at: parser.Locations)
+    needs { std.sys.Fs, commit.Events } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    if !(stmt is .Select { .. } || stmt is .Insert { .. } || stmt is .Update { .. } || stmt is .Delete { .. }) {
+        fail Diagnostic { code: "25006" }
+    }
+    let (name, _) = resolve_relation(stmt, at)?
+    e.start_at(tx, now)?
+    let table = read_schema(mut e, tx, name, catalog.table_key(name)?, at.relation)?
+    // A cast of an int8 constant to oid runs after all name and
+    // operator resolution, including ORDER BY and lock targets.
+    let cast_error: Option<Diagnostic> = .None
+    match stmt {
+        .Insert { rows, .. } => { let _ = resolve_values(table, rows, at)? },
+        .Update { column: field, value, predicate, .. } => {
+            cast_error = analyze_filter(table, predicate, at)?
+            let _ = resolve_assignment(table, .Some(.{ column: field.clone(), value: value.clone() }), at)?
+        },
+        .Delete { predicate, .. } => { cast_error = analyze_filter(table, predicate, at)? },
+        .Select { predicate, order, .. } => {
+            cast_error = analyze_filter(table, predicate, at)?
+            if order is .Some(field) {
+                if system_reference(table, field) is .Some(kind) {
+                    if !system_sortable(kind) { fail Diagnostic { code: "42883", position: at.ordering } }
+                } else { let _ = column(table, field, at.ordering)? }
+            }
+            if at.lock_error is .Some((code, position)) { fail Diagnostic { code: code.clone(), position } }
+        },
+        _ => {},
+    }
+    if cast_error is .Some(error) { fail error }
+    fail Diagnostic { code: "25006" }
+}

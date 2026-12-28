@@ -12,15 +12,8 @@ priv fn put(mut e: transactions.Engine, tx: u64, key: Vec<u8>, value: Option<Vec
     e.stage(tx, .{ key: key.clone(), value: value.clone() })?
 }
 
-priv fn system_column(name: str) -> bool {
-    for system in ["ctid", "xmin", "xmax", "cmin", "cmax", "tableoid"] {
-        if name == system { return true }
-    }
-    false
-}
-
 priv fn append_column(mut table: catalog.Table, col: parser.Column) fails { Diagnostic } {
-    if system_column(col.name) { fail Diagnostic { code: "42701" } }
+    if system_column(col.name).is_some() { fail Diagnostic { code: "42701" } }
     let primary = false
     for field in table.columns {
         if field.name == col.name { fail Diagnostic { code: "42701" } }
@@ -90,8 +83,13 @@ priv fn reserve_primary(mut e: transactions.Engine, tx: u64, table: str, oid: u3
     }
 }
 
-priv fn relation(stmt: parser.Statement) -> (str, locks.Mode) fails { Diagnostic } {
-    match stmt {
+// PostgreSQL's DDL relation lookup has no parser cursor position.
+priv fn relation_position(stmt: parser.Statement, at: parser.Locations) -> i32 {
+    if stmt is .Index { .. } || stmt is .Add { .. } { 0 } else { at.relation }
+}
+
+priv fn resolve_relation(stmt: parser.Statement, at: parser.Locations) -> (str, locks.Mode) fails { Diagnostic } {
+    let (name, mode): (str, locks.Mode) = match stmt {
         .Select { table, .. } => (table.clone(), .TableAccessShare),
         .Create { table, .. } => (table.clone(), .TableAccessExclusive),
         .Add { table, .. } => (table.clone(), .TableAccessExclusive),
@@ -101,24 +99,6 @@ priv fn relation(stmt: parser.Statement) -> (str, locks.Mode) fails { Diagnostic
         .Delete { table, .. } => (table.clone(), .TableRowExclusive),
         _ => fail Diagnostic { code: "0A000" },
     }
-}
-
-// PostgreSQL's DDL relation lookup has no parser cursor position.
-priv fn relation_position(stmt: parser.Statement, at: parser.Locations) -> i32 {
-    if stmt is .Index { .. } || stmt is .Add { .. } { 0 } else { at.relation }
-}
-
-priv fn execute_one(mut e: transactions.Engine, tx: u64, now: u64, stmt: parser.Statement, at: parser.Locations, path: Option<Path>, origins: bool)
-    -> Option<Output>
-    needs { Pglz, std.sys.Fs, commit.Events }
-    fails { Diagnostic, catalog.Error, transactions.Error, branches.Error, commit.Error, std.sys.IoError } {
-    if stmt is .ObjectIds(refs) {
-        e.start_at(tx, now)?
-        let result = object_ids(mut e, tx, refs)?
-        e.end_statement(tx)?
-        return .Some(result)
-    }
-    let (name, mode) = relation(stmt)?
     // CREATE targets the default creation schema (public). Unqualified
     // references search pg_catalog first. Never bind an unsupported
     // system object to a same-named user table.
@@ -131,6 +111,29 @@ priv fn execute_one(mut e: transactions.Engine, tx: u64, now: u64, stmt: parser.
             fail Diagnostic { code: "0A000" }
         }
     }
+    (name, mode)
+}
+
+priv fn read_schema(mut e: transactions.Engine, tx: u64, name: str, key: Vec<u8>, position: i32)
+    -> catalog.Table fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    let .Some(bytes) = e.get(tx, key)? else { fail Diagnostic { code: "42P01", position } }
+    if bytes.is_empty() { fail Diagnostic { code: "42809", position } }
+    let schema = catalog.decode(bytes)?
+    if schema.name != name { fail catalog.Error.Corrupt }
+    schema
+}
+
+priv fn execute_one(mut e: transactions.Engine, tx: u64, now: u64, stmt: parser.Statement, at: parser.Locations, path: Option<Path>, origins: bool)
+    -> Option<Output>
+    needs { Pglz, std.sys.Fs, commit.Events }
+    fails { Diagnostic, catalog.Error, transactions.Error, branches.Error, commit.Error, std.sys.IoError } {
+    if stmt is .ObjectIds(refs) {
+        e.start_at(tx, now)?
+        let result = object_ids(mut e, tx, refs)?
+        e.end_statement(tx)?
+        return .Some(result)
+    }
+    let (name, mode) = resolve_relation(stmt, at)?
     let key = catalog.table_key(name)?
     if !e.resume_write(tx)? {
         // New tables have no public relation to lock. Competing creators
@@ -166,10 +169,7 @@ priv fn dispatch(mut e: transactions.Engine, tx: u64, now: u64, name: str, key: 
         put(mut e, tx, key, .Some(catalog.encode(definition)?))?
         return .Command("CREATE TABLE")
     }
-    let .Some(bytes) = e.get(tx, key)? else { fail Diagnostic { code: "42P01", position: relation_position(stmt, at) } }
-    if bytes.is_empty() { fail Diagnostic { code: "42809", position: relation_position(stmt, at) } }
-    let schema = catalog.decode(bytes)?
-    if schema.name != name { fail catalog.Error.Corrupt }
+    let schema = read_schema(mut e, tx, name, key, relation_position(stmt, at))?
     let plan = plan_statement(mut e, tx, schema, stmt, path)?
     match stmt {
         .Add { column: col, .. } => {
@@ -185,9 +185,9 @@ priv fn dispatch(mut e: transactions.Engine, tx: u64, now: u64, name: str, key: 
             .Command("ALTER TABLE")
         },
         .Index { name: idx_name, column: field, .. } => {
-            if system_column(field) {
+            if system_column(field) is .Some(kind) {
                 // xid and cid lack a default B-tree operator class.
-                fail Diagnostic { code: if field == "ctid" || field == "tableoid" { "0A000" } else { "42704" } }
+                fail Diagnostic { code: if system_sortable(kind) { "0A000" } else { "42704" } }
             }
             let idx = catalog.Index { name: idx_name.clone(), column: column(schema, field, 0)? }
             let oid = allocate_oids(mut e, tx, now, 1)?
