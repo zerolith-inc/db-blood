@@ -258,23 +258,24 @@ def host_faults(root, files, points):
     return checked
 
 
-with tempfile.TemporaryDirectory() as tmp:
-    root = Path(tmp)
-    plans = schedules(root)
-    files, points = archive(root / "source")
-    kills = 0
-    for position, stop in plans:
-        db = root / f"{position}-{stop}"
-        stage(db, files, points[position])
-        if stop != "-":
-            interrupt(db, "inspect", stop)
-            kills += 1
-        restored(db, position)
-    damaged = damage(root, files, points)
-    compare("reached", (kills, damaged), (4, 4))
-    controls(root, files, points)
-    host_cases(root, files, points, plans)
-    rejected = host_faults(root, files, points)
-    print(f"Host restore: {len(plans)} schedules, {kills} process kills, {rejected} rejected publications.")
-    print(f"ArchiveRestore: {len(plans)} TLC schedules, {kills} process kills, {damaged} damaged inputs, "
-          "early admission, surplus replay and silent fallback rejected.")
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        plans = schedules(root)
+        files, points = archive(root / "source")
+        kills = 0
+        for position, stop in plans:
+            db = root / f"{position}-{stop}"
+            stage(db, files, points[position])
+            if stop != "-":
+                interrupt(db, "inspect", stop)
+                kills += 1
+            restored(db, position)
+        damaged = damage(root, files, points)
+        compare("reached", (kills, damaged), (4, 4))
+        controls(root, files, points)
+        host_cases(root, files, points, plans)
+        rejected = host_faults(root, files, points)
+        print(f"Host restore: {len(plans)} schedules, {kills} process kills, {rejected} rejected publications.")
+        print(f"ArchiveRestore: {len(plans)} TLC schedules, {kills} process kills, {damaged} damaged inputs, "
+              "early admission, surplus replay and silent fallback rejected.")
