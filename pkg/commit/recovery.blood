@@ -1,5 +1,11 @@
 namespace commit
 
+// A directory lock cannot serialize writes through another name for this WAL.
+priv fn check_wal(log: std.os.Fd) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let stat = std.sys.Fs.stat_fd(log)?
+    if stat.kind != .File || stat.nlink != 1 { fail Error.Corrupt }
+}
+
 // Validate lengths before allocating. Never search past an invalid frame.
 priv fn read_frame(log: std.os.Fd, head: Head, remaining: u64) -> Option<wal.Frame>
     needs { std.sys.Fs } fails { std.sys.IoError, wal.Error, Error } {
@@ -35,7 +41,10 @@ priv fn recover(log: std.os.Fd, path: str, move initial: Head, mut index: storag
     }
     if !matched { fail Error.Corrupt }
     // No mutation before verifying the complete required prefix.
-    if current.end != length { std.sys.Fs.truncate(log, current.end)? }
+    if current.end != length {
+        check_wal(log)?
+        std.sys.Fs.truncate(log, current.end)?
+    }
     std.sys.Fs.sync(log, .Stable)?
     Events.reached("recovery_synced")?
     if current != required { save_head(current, path)? }
@@ -52,12 +61,18 @@ pub fn Store.open(dir: str, mode: Mode, tenant: types.TenantId, database: types.
     let lock = std.sys.Fs.open(dir, .ReadNonBlockNoFollow)?
     errdefer std.sys.Fs.close_quiet(move lock)
     std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+    // Linux procfs keeps every path operation, including write_durable's
+    // sibling temp, rename and parent sync, relative to the still-open lock.
+    // Virtual filesystems own their paths and have no kernel descriptors.
+    let root = if std.sys.Fs.native_fd(lock).is_some() {
+        "/proc/self/fd/${lock.borrow().raw_fd()}/."
+    } else { dir.clone() }
     let fresh = mode == .Create
-    if fresh && !std.sys.Fs.list(dir)?.is_empty() { fail Error.Invalid }
-    let log = std.sys.Fs.open("$dir/wal", if fresh { .ReadWriteCreateNew } else { .ReadWriteNoFollow })?
+    if fresh && !std.sys.Fs.list(root)?.is_empty() { fail Error.Invalid }
+    let log = std.sys.Fs.open("$root/wal", if fresh { .ReadWriteCreateNew } else { .ReadWriteNoFollow })?
     errdefer std.sys.Fs.close_quiet(move log)
-    if std.sys.Fs.stat_fd(log)?.kind != .File { fail Error.Corrupt }
-    let path = "$dir/head"
+    check_wal(log)?
+    let path = "$root/head"
     let initial = Head {
         snapshot: .{ tenant, database, branch, version: .{ value: 0 } },
         end: 0, checksum: 0,

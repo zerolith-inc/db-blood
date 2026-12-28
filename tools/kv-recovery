@@ -5,6 +5,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 
 EMPTY = b"0\n"
@@ -30,20 +31,71 @@ def refuse(db, action="inspect"):
         raise AssertionError(f"{db.name}: modified source on refusal")
 
 
-def interrupt(db, action, stop):
+@contextmanager
+def paused(db, action, stop):
     with subprocess.Popen([sys.argv[1], db, action, stop], stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE) as child:
         try:
             ready, _, _ = select.select([child.stdout], [], [], 10)
             if not ready or child.stdout.read1() != b"paused\n":
                 raise AssertionError(f"missed {action} {stop}")
-            if stop in ("written", "replay"):
-                refuse(db, "b")  # A second writer must not recover or append.
+            yield child
         finally:
-            child.kill()
-            child.wait(timeout=10)
-        if child.returncode != -signal.SIGKILL or child.stdout.read():
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=10)
+
+
+def interrupt(db, action, stop):
+    with paused(db, action, stop) as child:
+        if stop in ("written", "replay"):
+            refuse(db, "b")  # A second writer must not recover or append.
+        child.kill()
+        if child.wait(timeout=10) != -signal.SIGKILL or child.stdout.read():
             raise AssertionError(f"did not block at {action} {stop}")
+
+
+def redirected(root):
+    original, other = root / "original/db", root / "other-db/db"
+    for db in (original, other):
+        db.mkdir(parents=True)
+        check(db, "init", EMPTY)
+    check(other, "b", EMPTY + b"1 02= 03=ff00\n")
+    before = (other / "head").read_bytes(), (other / "wal").read_bytes()
+    initial = (original / "head").read_bytes()
+    link = root / "current"
+    link.symlink_to(original.parent)
+    with paused(link / "db", "a", "wal_synced") as child:
+        link.unlink()
+        link.symlink_to(other.parent)
+        refuse(original, "b")
+        out, _ = child.communicate(b"\n", timeout=10)
+        if child.returncode or out != A:
+            raise AssertionError("lost the locked directory")
+    if before != ((other / "head").read_bytes(), (other / "wal").read_bytes()):
+        raise AssertionError("modified the redirected database")
+    if (original / "head").read_bytes() == initial:
+        raise AssertionError("acknowledged without advancing the original head")
+    check(original, "inspect", A)
+    check(other, "inspect", EMPTY + b"1 02= 03=ff00\n")
+
+
+def linked_wal(root):
+    db, copy = root / "source", root / "copy"
+    db.mkdir()
+    copy.mkdir()
+    check(db, "init", EMPTY)
+    check(db, "a", A)
+    with paused(db, "b", "before") as child:
+        for name in ("wal", "head"):
+            (copy / name).hardlink_to(db / name)
+        refuse(copy, "b")
+        out, _ = child.communicate(b"\n", timeout=10)
+        if child.returncode != 1 or out != REFUSED:
+            raise AssertionError("appended to a newly shared WAL")
+    refuse(db)
+    (copy / "wal").unlink()
+    check(db, "inspect", A)
 
 
 def restart(db, expected, wal):
@@ -147,5 +199,7 @@ with tempfile.TemporaryDirectory() as tmp:
     a, a_required = crashes(root, "a", EMPTY, A)
     b, b_required = crashes(root, "b", A, AB)
     replay(root)
+    redirected(root)
+    linked_wal(root)
     print(f"Blood KV: 14 process kills, {a + b} incomplete tails, "
           f"{a_required + b_required} required truncations rejected, replay and corruption checked.")
