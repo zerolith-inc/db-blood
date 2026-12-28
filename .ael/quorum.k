@@ -30,13 +30,17 @@ ael.Flow("replicated_quorum_cases") {
 impl.Bind(ref.flow("replicated_quorum_cases")) {
     verified_by = [
         impl.file("formal/Quorum.tla", purpose = "Interleave two old batches, durable promises, one election, prefix adoption, a new batch, rejoin, partitions, publication, success and live reads."),
-        impl.file("formal/Quorum.cfg", purpose = "Check the source of the adopted history, durable prefix preservation, fencing, publication and client observations, plus progress after a stable majority can communicate.")
+        impl.file("formal/Quorum.cfg", purpose = "Check the source of the adopted history, durable prefix preservation, fencing, publication and client observations, plus progress after a stable majority can communicate."),
+        impl.file("formal/Handoff.tla", purpose = "Hold the sent A reply and the third member's vote across isolation, election and restart. Distinguish a tentative B from an unpublished agreement."),
+        impl.file("formal/Handoff.cfg", purpose = "Check vote identity, durable fencing, delayed delivery, the first recovered read and exact convergence after C."),
+        impl.file("formal/negative/handoff.py", purpose = "Require four complete ordered TLC traces and compare every observation with the controlled handoff schedule.")
     ]
 }
 
 impl.Bind(ref.invariant("replicated_prefix")) {
     verified_by = [
-        impl.file("formal/Quorum.tla", purpose = "新リーダーと再参加後の履歴に確定済みの全記録を含める。")
+        impl.file("formal/Quorum.tla", purpose = "新リーダーと再参加後の履歴に確定済みの全記録を含める。"),
+        impl.file("formal/Handoff.tla", purpose = "Preserve A or AB across restart of the intersecting voter, then reconcile the old WAL to AC or ABC.")
     ]
     unverified = [impl.Gap { reason = "Run the three Blood processes with independent WAL directories. Check persistent terms and votes across restart, real transport and sync failures, repeated elections, branch effects and externally recorded client histories." }]
 }
