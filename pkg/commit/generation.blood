@@ -51,7 +51,7 @@ priv fn collect(root: str, manifest: Manifest) needs { std.sys.Fs } fails { std.
     }
 }
 
-pub fn Journal.open(dir: str, mode: Mode, database: types.DatabaseId)
+pub fn Journal.open(dir: str, mode: Mode, database: types.DatabaseId, configured: Option<str> = .None)
     -> Journal needs { std.sys.Fs, Events } fails { std.sys.IoError, Error } {
     let lock = std.sys.Fs.open(dir, .ReadNonBlockNoFollow)?
     errdefer std.sys.Fs.close_quiet(move lock)
@@ -59,7 +59,8 @@ pub fn Journal.open(dir: str, mode: Mode, database: types.DatabaseId)
     let root = if std.sys.Fs.native_fd(lock).is_some() {
         "/proc/self/fd/${lock.borrow().raw_fd()}/."
     } else { dir.clone() }
-    let locked = check_binding(dir, lock)?
+    let caller = configured ?? dir.clone()
+    let locked = check_binding(caller, lock)?
     let initial_blocks: Vec<Vec<u8>> = []
     let manifest = if mode == .Create {
         let names = std.sys.Fs.list_lossless(root)?
@@ -72,18 +73,19 @@ pub fn Journal.open(dir: str, mode: Mode, database: types.DatabaseId)
         for run in current.runs { initial_blocks.push(read_run(run, root)?) }
         current
     }
-    let store = Store.open("$root/log2-${manifest.generation}", mode, database, log_id(manifest, database))?
+    let (store, log_root) = open_log("$root/log2-${manifest.generation}", mode, database, log_id(manifest, database))?
     errdefer Store.close(move store)
-    store.bind(dir, locked, root, manifest)?
+    store.bind(caller, locked, root, manifest)?
     if mode == .Create {
         publish_manifest(manifest, root, database)?
     } else {
+        recover(mut store, log_root)?
         // Stabilize the selected name before deleting any predecessor.
         std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root))?
         let _ = check_root(root, manifest, manifest, store)?
         collect(root, manifest)?
     }
-    check_directory(dir, locked)?
+    check_directory(caller, locked)?
     Journal { lock: move lock, root, manifest, initial_blocks: move initial_blocks,
         store: move store, ready: true }
 }
@@ -180,17 +182,22 @@ priv fn Store.bind(mut store: Store, caller: str, locked: std.sys.Stat, root: st
     store.changed = std.sys.Fs.stat_fd(store.log)?.changed.ns
 }
 
+priv fn check_namespace(selection: Selection, database: types.DatabaseId, wal_changed: i64)
+    needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let current = std.sys.Fs.read_regular_bounded_nofollow("${selection.root}/current.v3", selection.selector.len())?
+    if !std.bytes.eq(current.view_of(), selection.selector.view_of()) { fail Error.Corrupt }
+    check_entries(selection.root, database, selection.generation, selection.runs, wal_changed)?
+    check_log_names(selection.dir, database)?
+    check_directory(selection.caller, selection.locked)?
+}
+
 priv fn check_selected(store: Store, end: u64)
     needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     let .Some(selection) = store.selection else { return }
     let head = store.head
-    let current = std.sys.Fs.read_regular_bounded_nofollow("${selection.root}/current.v3", selection.selector.len())?
     let log = check_log_binding(selection.dir, store)?
-    if !std.bytes.eq(current.view_of(), selection.selector.view_of()) ||
-        log.len != end || log.changed.ns != store.changed ||
+    if log.len != end || log.changed.ns != store.changed ||
         load_head(store.path, head.snapshot)? != head { fail Error.Corrupt }
-    check_entries(selection.root, head.snapshot.database, selection.generation, selection.runs, log.changed.ns)?
-    check_log_names(selection.dir, head.snapshot.database)?
     // Timestamp granularity varies across filesystems. Check the stream
     // identity directly even if an equal-length replacement kept its time.
     if end > 0 {
@@ -198,7 +205,7 @@ priv fn check_selected(store: Store, end: u64)
         let bytes = std.sys.Fs.read_exact_at(store.log, 0, wal.HEADER_SIZE)?
         if (try wal.frame_size(first, 0, bytes)) is .Err(_) { fail Error.Corrupt }
     }
-    check_directory(selection.caller, selection.locked)?
+    check_namespace(selection, head.snapshot.database, log.changed.ns)?
 }
 
 priv fn check_dependencies(root: str, manifest: Manifest, store: Store) -> [u8; 32]

@@ -22,7 +22,7 @@ Work through the list in order, starting with the first unchecked item. Check of
 
   **Acceptance criteria** — Interrupt a multi-key update [before and after sync, publication and acknowledgment](recovery-order.md). Acknowledged updates must survive, and partial updates must never become visible. Repeated recovery must produce the same result and detect corruption in the committed range.
 
-  **Results** — `nix develop -c tools/verify kv` covered 14 forced process terminations, 217 ways to truncate the uncommitted tail and 651 cases of missing data after persisting the commit position. See [operations and recovery guarantees](local-kv.md) for read examples and fault conditions.
+  **Results** — `nix develop -c tools/verify kv` covered 14 forced process terminations, 185 ways to truncate the uncommitted tail and 555 cases of missing data after persisting the commit position. See [operations and recovery guarantees](local-kv.md) for read examples and fault conditions.
 
 - [x] **M3 Branchable KV store**
 
