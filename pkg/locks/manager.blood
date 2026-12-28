@@ -1,0 +1,127 @@
+namespace locks
+
+@derive(Eq)
+priv struct Request { owner: u64, branch: u64, key: Vec<u8>, mode: Mode }
+
+pub struct Manager {
+    priv held: Vec<Request>,
+    priv queue: Vec<Request>,
+}
+
+pub fn Manager.new() -> Manager {
+    Manager { held: [], queue: [] }
+}
+
+// Grants are in acquisition order. Count only this owner's entries so
+// unrelated releases cannot invalidate a savepoint. RELEASE drops the mark
+// in the caller without changing ownership of any grant.
+pub fn Manager.mark(m: Manager, owner: u64) -> u64 {
+    let count = 0u64
+    for grant in m.held {
+        if grant.owner == owner { count += 1 }
+    }
+    count
+}
+
+pub fn Manager.rollback(mut m: Manager, owner: u64, mark: u64) {
+    m.queue.retain { request => request.owner != owner }
+    let count = 0u64
+    m.held.retain { grant =>
+        if grant.owner == owner { count += 1 }
+        grant.owner != owner || count <= mark
+    }
+}
+
+priv fn conflicts(a: Request, b: Request) -> bool {
+    if a.owner == b.owner || a.branch != b.branch || a.key != b.key { return false }
+    let (bit, _) = masks(a.mode)
+    let (_, blocked) = masks(b.mode)
+    (bit & blocked) != 0
+}
+
+// Keep retries in place. An upgrade goes ahead of the first waiter
+// blocked by the owner's current grants, avoiding a cycle on its own lock.
+priv fn position(m: Manager, request: Request) -> u64 {
+    for i in 0..m.queue.len() {
+        if m.queue[i].owner == request.owner { return i }
+        if !conflicts(request, m.queue[i]) { continue }
+        for grant in m.held {
+            if grant.owner == request.owner && conflicts(grant, m.queue[i]) { return i }
+        }
+    }
+    m.queue.len()
+}
+
+priv fn blockers(m: Manager, request: Request, at: u64) -> Vec<u64> {
+    let owners: Vec<u64> = []
+    for grant in m.held {
+        if conflicts(request, grant) { owners.push(grant.owner) }
+    }
+    for i in 0..at {
+        if conflicts(request, m.queue[i]) { owners.push(m.queue[i].owner) }
+    }
+    owners
+}
+
+// Derive edges from the live queue so cancellation, downgrade and release
+// cannot leave stale dependencies. Walk iteratively even for long chains.
+priv fn dependencies(m: Manager, owner: u64, mut pending: Vec<u64>, include_queue: bool) -> std.BTreeSet<u64> {
+    let visited: std.BTreeSet<u64> = std.BTreeSet.new()
+    let next = 0u64
+    while next < pending.len() {
+        let other = pending[next]
+        next += 1
+        if !visited.insert(other) { continue }
+        if other == owner { break }
+        for i in 0..m.queue.len() {
+            if m.queue[i].owner == other {
+                let end = if include_queue { i } else { 0 }
+                for blocker in blockers(m, m.queue[i], end) { pending.push(blocker) }
+                break
+            }
+        }
+    }
+    visited
+}
+
+// A cycle involving a queue edge need not abort anyone. Put owners whose
+// grants we need (transitively) first, then this request. No grant held
+// outside that group can block it, and stable order within each group
+// preserves the previously acyclic edges.
+priv fn priority(needed: std.BTreeSet<u64>, owner: u64, other: u64) -> u64 {
+    if needed.contains(other) { return 0 }
+    if other == owner { return 1 }
+    2
+}
+
+// An owner has at most one outstanding request. Retry it with identical
+// arguments until granted or cancel it with rollback. The caller must
+// roll back the victim's grants after Deadlock.
+pub fn Manager.acquire(mut m: Manager, owner: u64, branch: u64, key: Vec<u8>, mode: Mode, policy: Policy) -> Outcome {
+    let request = Request { owner, branch, key: key.clone(), mode }
+    for grant in m.held {
+        if grant == request { return .Granted }
+    }
+    let at = position(m, request)
+    let pending = blockers(m, request, at)
+    if pending.is_empty() {
+        m.queue.retain { waiter => waiter.owner != owner }
+        m.held.push(move request)
+        return .Granted
+    }
+    if policy is .Nowait { return .Unavailable }
+    if policy is .Skip { return .Skipped }
+    if at < m.queue.len() && m.queue[at].owner == owner { return .Waiting }
+    let inserted = try m.queue.insert(at, move request)
+    assert inserted is .Ok(_)
+    if dependencies(m, owner, mut pending, true).contains(owner) {
+        let holders = blockers(m, m.queue[at], 0)
+        let needed = dependencies(m, owner, mut holders, false)
+        if needed.contains(owner) {
+            m.queue.retain { waiter => waiter.owner != owner }
+            return .Deadlock
+        }
+        m.queue.sort_by { a, b => priority(needed, owner, a.owner).cmp(priority(needed, owner, b.owner)) }
+    }
+    .Waiting
+}
