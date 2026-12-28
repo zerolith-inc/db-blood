@@ -83,7 +83,8 @@ impl.Bind(ref.invariant("sql_observations")) {
         impl.file("pkg/pgwire/startup_tests.blood", purpose = "Check incremental startup, one refusal per SSL or GSS negotiation method, fatal 0A000 on repetition, protocol negotiation and authentication exchange before Simple Query."),
         impl.file("pkg/pgwire/frontend_tests.blood", purpose = "Consume one complete frontend frame and preserve later messages across partial reads and recoverable Query errors."),
         impl.file("pkg/pgwire/reply_tests.blood", purpose = "Compare Simple Query wire bytes, field origins, NULL lengths, error fields and prefix-only output during waits with one final ReadyForQuery."),
-        impl.file("formal/local_process.py", purpose = "Replay psql and Simple Query through the release server, cancel lock waits in explicit and implicit transactions under descriptor pressure with queued startups and a paused event loop, race holder commit against libpq cancellation on ordinary and reserved connections, check ordinary logins after capacity returns, release locks on truncated input, drain accepted work after a half-close, and use libpq to verify each restart."),
+        impl.file("formal/local_process.py", purpose = "Replay psql and Simple Query through the release server, cancel lock waits in explicit and implicit transactions under descriptor pressure with queued startups and a paused event loop, race holder commit against libpq cancellation on ordinary and reserved connections, check ordinary logins after capacity returns, release locks on truncated input, drain accepted work after a half-close, and use libpq to verify each restart. Check COMMIT before a fatal error and EOF against PostgreSQL and recover the row after a local clock rollback."),
+        impl.file("formal/postgres/rollback_clock.c", purpose = "Roll back only the tested server's wall clock after its WAL append, leaving monotonic time and the host clock alone."),
         impl.file("pkg/executor/drop_index_tests.blood", purpose = "Replay PostgreSQL 18.7 DROP INDEX tags, SQLSTATE, identity replacement and concurrent name resolution. Reject unsupported DropStmt clauses."),
         impl.file("pkg/executor/origin_tests.blood", purpose = "Check source table OIDs and column numbers against regclass after ALTER, rollback and restart."),
         impl.file("pkg/executor/width_tests.blood", purpose = "Exercise physical row width, alignment, NULL bitmap, compression and external values at the pinned heap limits."),
@@ -205,6 +206,7 @@ ael.Flow("client_matrix") {
         "Record exact client, driver, ORM and server versions, SQL, protocol formats, configuration and normalized observations. Only the target and credentials may vary.",
         "With psql run a migration, parameterized CRUD, a duplicate key recovered through a savepoint and table description. With DBeaver browse schemas, columns, indexes and foreign keys and edit a row.",
         "With sqlx and PostgreSQL JDBC exercise pooling, prepared bindings, NULL and binary data, rollback and connection reuse after error.",
+        ael.Step(ref.component("postgres").operation("protocol")) { action = "Use pgJDBC 42.7.8 in extended mode with prepareThreshold=-1. Commit bytea 00ff, NULL and empty bytes, then insert a fourth row in an explicit transaction. Require 23505 on a duplicate, 25P02 on the next insert and idle after rollback. Borrow the same physical connection again and require autocommit, binary int8 and bytea fields and exactly the three committed rows in key order." },
         "With each of Drizzle, Prisma, SQLAlchemy with Alembic, Django ORM and Active Record use its PostgreSQL provider for schema migration, relation load, parameterized CRUD, uniqueness failure, rollback and reconnect.",
         "Compare actual pg_catalog and information_schema queries including namespaces, classes, attributes, types, indexes, constraints, defaults and object relationships. Normalize generated identifiers by consistent identity mapping.",
         "Repeat branch-local operations after a fork. Verify the parent separately. Record any unsupported operation or work-around as a failing case for that workflow."
@@ -215,6 +217,9 @@ ael.Flow("client_matrix") {
 
 impl.Bind(ref.flow("client_matrix")) {
     verified_by = [
+        impl.file("formal/postgres/JdbcPool.java", purpose = "Observe prepared writes, the fourth row and its byte 0x2a before failure, transaction states and binary results across two logical leases on one pgJDBC connection."),
+        impl.file("nix/sqlancer.nix", purpose = "Run the JDBC probe with the pinned PostgreSQL driver and Unix socket transport."),
+        impl.file("formal/postgres/compat.py", purpose = "Check the frozen JDBC transcript on PostgreSQL 18.7, reject mutations and compare the same workload on the peer."),
         impl.file("formal/postgres/describe_notes.sql", purpose = "Match every catalog query issued by psql 18.7 for the notes table, normalizing its single generated OID."),
         impl.file("formal/postgres/local_server.py", purpose = "Record psql 18.7 parameterized CRUD, a duplicate key recovered with a savepoint, table description and index names on PostgreSQL. Product and other client runs remain separate.")
     ]

@@ -1,0 +1,109 @@
+namespace httpwire
+
+@derive(Copy, Eq, Show)
+pub enum Error { Invalid, TooLarge }
+
+@derive(Eq, Show)
+pub struct Request { method: str, path: str, body: str }
+
+@derive(Eq, Show)
+pub struct Response { status: u16, body: str }
+
+priv const HEADER_LIMIT: u64 = 16384
+priv const REQUEST_LIMIT: u64 = 1048576
+priv const RESPONSE_LIMIT: u64 = 67108864
+
+// llhttp stops at the first header boundary. end is zero for a partial
+// header and negative on rejection. All offsets and lengths are bytes.
+@repr(C) @derive(Copy)
+priv struct Headers {
+    end: i64
+    length: u64
+    method_end: u64
+    target: u64
+    target_len: u64
+    status: u64
+}
+
+pub extern service Http {
+    priv fn headers(input: [u8], response: i32) -> Headers = "zdb_http_headers"
+}
+
+priv fn text(bytes: [u8]) -> str fails { Error } {
+    let .Ok(value) = try std.text.from_utf8_slice(bytes) else { fail .Invalid }
+    value
+}
+
+priv fn check_target(method: str, path: str) fails { Error } {
+    if method != "GET" && method != "POST" && method != "PATCH" && method != "DELETE" { fail .Invalid }
+    if !path.starts_with("/") { fail .Invalid }
+    for b in std.bytes.of_str(path) {
+        if b <= 32 || b >= 127 || b == '#' { fail .Invalid }
+    }
+}
+
+priv fn check_status(status: u16) fails { Error } {
+    // The management API uses final, JSON-bearing responses only.
+    if status < 200 || status > 599 || status == 204 || status == 304 { fail .Invalid }
+}
+
+// The caller retains the whole prefix on None. Do not scan or copy partial
+// bodies, even when a response takes many reads to arrive.
+priv fn decode(raw: [u8], response: bool) -> Option<Headers> needs { Http } fails { Error } {
+    if raw.len() == 0 { return .None }
+    let limit = if response { RESPONSE_LIMIT } else { REQUEST_LIMIT }
+    let size = if raw.len() < HEADER_LIMIT { raw.len() } else { HEADER_LIMIT }
+    let head = Http.headers(raw[..size], if response { 1i32 } else { 0i32 })
+    if head.end < 0 { fail .Invalid }
+    if head.end == 0 {
+        if raw.len() >= HEADER_LIMIT { fail .TooLarge }
+        return .None
+    }
+    if head.length > limit { fail .TooLarge }
+    let total = head.end.to_u64() + head.length
+    if raw.len() > total { fail .Invalid }
+    if raw.len() < total { return .None }
+    .Some(head)
+}
+
+pub fn decode_request(raw: [u8]) -> Option<Request> needs { Http } fails { Error } {
+    let .Some(head) = decode(raw, false)? else { return .None }
+    let method = text(raw[..head.method_end])?
+    let path = text(raw[head.target..head.target + head.target_len])?
+    check_target(method, path)?
+    .Some(Request { method, path, body: text(raw[head.end.to_u64()..])? })
+}
+
+pub fn decode_response(raw: [u8]) -> Option<Response> needs { Http } fails { Error } {
+    let .Some(head) = decode(raw, true)? else { return .None }
+    let status = head.status.to_u16()
+    check_status(status)?
+    .Some(Response { status, body: text(raw[head.end.to_u64()..])? })
+}
+
+priv fn encode(start: str, body: str, limit: u64) -> std.bytes.Bytes fails { Error } {
+    if body.len() > limit { fail .TooLarge }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(start)
+    bytes.push_str("Content-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n")
+    if bytes.len() > HEADER_LIMIT { fail .TooLarge }
+    bytes.push_str(body)
+    bytes
+}
+
+pub fn encode_request(req: Request) -> std.bytes.Bytes fails { Error } {
+    if req.path.len() > HEADER_LIMIT { fail .TooLarge }
+    check_target(req.method, req.path)?
+    encode("${req.method} ${req.path} HTTP/1.1\r\nHost: localhost\r\n", req.body, REQUEST_LIMIT)?
+}
+
+pub fn encode_response(res: Response) -> std.bytes.Bytes fails { Error } {
+    check_status(res.status)?
+    let reason = match res.status {
+        200 => "OK", 201 => "Created", 400 => "Bad Request", 401 => "Unauthorized",
+        403 => "Forbidden", 404 => "Not Found", 409 => "Conflict", 410 => "Gone",
+        413 => "Content Too Large", 500 => "Internal Server Error", 503 => "Service Unavailable",
+        _ => "",
+    }
+    encode("HTTP/1.1 ${res.status} $reason\r\n", res.body, RESPONSE_LIMIT)?
+}

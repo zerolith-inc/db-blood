@@ -1,0 +1,145 @@
+namespace control
+
+pub struct Response { status: u16, body: str }
+
+@derive(std.Json)
+priv struct Target { branch_id: u64, dbname: str }
+
+// On refusal there is no new resource. Identify the submitted branch or pin.
+priv fn submitted(action: branches.Action) -> (str, u64) fails { Error } {
+    match action {
+        .Fork { name, .. } | .Restore { name, .. } | .Pin { name, .. } => {
+            if (try branches.check_segment(name)) is .Err(_) { fail .Invalid }
+        },
+        _ => {},
+    }
+    match action {
+        .Fork { ttl, .. } | .Restore { ttl, .. } | .Lifetime { ttl, .. } => if ttl == .Some(0) { fail .Invalid },
+        _ => {},
+    }
+    match action {
+        .Fork { branch, .. } => ("fork", branch),
+        .Restore { pin, .. } => ("restore", pin),
+        .Pin { branch, .. } => ("pin", branch),
+        .Drop(id) => ("drop", id),
+        .Release(id) => ("release", id),
+        .Lifetime { id, .. } => ("lifetime", id),
+    }
+}
+
+priv fn check_cut(branch: u64, at: branches.Selector, cut: u64, version: u64) fails { Error } {
+    if cut < branch || cut >= version { fail .Invalid }
+    if at is .Version(limit) {
+        if limit < cut || limit >= version { fail .Invalid }
+    }
+}
+
+// A receipt has no commit clock. Check the shape and lower bound without
+// recomputing a deadline relative to the retry.
+priv fn check_deadline(ttl: Option<u64>, expires_at: Option<u64>) fails { Error } {
+    if ttl is .Some(seconds) {
+        let .Some(deadline) = expires_at else { fail .Invalid }
+        if seconds > deadline { fail .Invalid }
+    } else if expires_at.is_some() { fail .Invalid }
+}
+
+priv fn refusal(item: branches.Receipt, id: u64) -> (u16, str) fails { Error } {
+    match item.outcome {
+        .Occupied => {
+            match item.action {
+                .Fork { at, .. } | .Pin { at, .. } => check_cut(id, at, id, item.version)?,
+                .Restore { .. } => if id == 0 || id >= item.version { fail .Invalid },
+                _ => fail .Invalid,
+            }
+            (409, "conflict")
+        },
+        .Missing => {
+            if id == 0 && !(item.action is .Restore { .. }) && !(item.action is .Release(_)) { fail .Invalid }
+            (404, "not_found")
+        },
+        .Expired => {
+            if id >= item.version { fail .Invalid }
+            match item.action {
+                .Fork { at, .. } | .Pin { at, .. } => if id == 0 && at == .Head { fail .Invalid },
+                .Lifetime { .. } => if id == 0 { fail .Invalid },
+                _ => fail .Invalid,
+            }
+            (410, "unavailable_version")
+        },
+        .Protected => {
+            match item.action {
+                .Drop(0) | .Lifetime { id: 0, .. } => (403, "forbidden"),
+                _ => fail .Invalid,
+            }
+        },
+        _ => fail .Invalid,
+    }
+}
+
+// The caller has already reauthorized this decision. Never consult the live
+// name, current head, clock or audit labels to reconstruct its public fields.
+pub fn response(item: branches.Receipt) -> Response fails { Error } {
+    let version = item.version
+    if version == 0 || !branches.valid_request_id(item.request_id) { fail .Invalid }
+    let (operation, id) = submitted(item.action)?
+    let out = std.json.Writer.new()
+    out.begin_object()
+    out.field_str("request_id", item.request_id)
+    out.field_str("operation", operation)
+    out.field_u64("version", version)
+    let status: u16 = match item.outcome {
+        .Created { source, expires_at } => {
+            match item.action {
+                .Fork { name, ttl, .. } | .Restore { name, ttl, .. } => {
+                    if item.action is .Fork { at, .. } {
+                        check_cut(id, at, source, version)?
+                    } else if source >= id || id >= version { fail .Invalid }
+                    check_deadline(ttl, expires_at)?
+                    out.field_str("name", name)
+                },
+                _ => fail .Invalid,
+            }
+            out.field_u64("id", version)
+            out.field_u64("source_cut", source)
+            out.field_u64("head", version)
+            out.field("expires_at", expires_at)
+            out.field("target", Target { branch_id: version, dbname: "branch:$version" })
+            201
+        },
+        .Pinned(cut) => {
+            let .Pin { at, name, .. } = item.action else { fail .Invalid }
+            check_cut(id, at, cut, version)?
+            out.field_u64("id", version)
+            out.field_str("name", name)
+            out.field_u64("source_cut", cut)
+            201
+        },
+        .Retired => {
+            if !(item.action is .Drop(_)) || id == 0 || id >= version { fail .Invalid }
+            out.field_u64("id", id)
+            200
+        },
+        .Released => {
+            if !(item.action is .Release(_)) || id == 0 || id >= version { fail .Invalid }
+            out.field_u64("id", id)
+            200
+        },
+        .Changed(expires_at) => {
+            let .Lifetime { ttl, .. } = item.action else { fail .Invalid }
+            if id == 0 || id >= version { fail .Invalid }
+            check_deadline(ttl, expires_at)?
+            out.field_u64("id", id)
+            out.field("expires_at", expires_at)
+            200
+        },
+        .Occupied | .Missing | .Expired | .Protected => {
+            let (status, code) = refusal(item, id)?
+            out.field_u64("id", id)
+            out.field_str("code", code)
+            out.field_str("retry", "new_request_id")
+            status
+        },
+    }
+    out.end_object()
+    .{ status, body: std.json.Writer.finish(move out) }
+}
