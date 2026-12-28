@@ -25,47 +25,59 @@ priv fn checkpoint_history(journal: Journal, blocks: Vec<Vec<u8>>) -> [u8; 32]
     digest.finish()
 }
 
-// ZAL1 is optional local evidence, never a selector. A prepared upload may
-// have stopped on either side of the external rename. Both tokens denote
-// verified prefixes of this exact manifest and WAL. Keep only this pair.
-pub fn save_lineage(log: str, manifest: [u8; 32], end: u64, digest: [u8; 32], base: [u8], candidate: [u8])
+// Both local tokens and any displaced candidates describe verified
+// prefixes of the same manifest and WAL. The receipt is not a selector.
+pub struct Lineage {
+    base: [u8; 32],
+    candidate: [u8; 32],
+    pending: Option<[u8; 32]>,
+}
+
+pub fn save_lineage(log: str, manifest: [u8; 32], end: u64, digest: [u8; 32],
+    base: [u8], candidate: [u8], pending: Option<[u8; 32]>)
     needs { std.sys.Fs } fails { std.sys.IoError }
     requires base.len() == 32 && candidate.len() == 32 {
     let data = std.bytes.Bytes.new()
-    data.push_str("ZAL1")
+    data.push_str(if pending.is_some() { "ZAL2" } else { "ZAL1" })
     data.push_bytes(manifest)
     data.push_u64_le(end)
     data.push_bytes(digest)
     data.push_bytes(base)
     data.push_bytes(candidate)
+    if pending is .Some(root) { data.push_bytes(root) }
     let checksum = std.crypto.sha256(data.view_of())
     data.push_bytes(checksum)
     std.sys.Fs.write_durable("$log/lineage", data.view_of(), .Stable)?
 }
 
-priv fn load_lineage(log: str, manifest: [u8; 32], file: std.os.Fd, available: u64)
-    -> Option<std.bytes.Bytes> needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+priv fn lineage_digest(bytes: [u8], at: u64) -> [u8; 32] {
+    let digest: [u8; 32] = [0; 32]
+    for i in 0..32 { digest[i] = bytes[at + i] }
+    digest
+}
+
+pub fn load_lineage(log: str, manifest: [u8; 32], file: std.os.Fd, available: u64)
+    -> Option<Lineage> needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     let data = try {
-        std.sys.Fs.read_regular_bounded_nofollow("$log/lineage", 172)?
+        std.sys.Fs.read_regular_bounded_nofollow("$log/lineage", 204)?
     } catch {
         std.sys.IoError { kind: .NotFound, .. } => return .None,
         _ => ?
     }
     let bytes = data.view_of()
-    if bytes.len() != 172 || !std.bytes.eq(bytes[0..4], "ZAL1") ||
-        !std.bytes.eq(bytes[4..36], manifest) ||
-        !std.bytes.eq(bytes[140..172], std.crypto.sha256(bytes[0..140])) { fail Error.Corrupt }
+    if bytes.len() != 172 && bytes.len() != 204 { fail Error.Corrupt }
+    let limit = bytes.len() - 32
+    let magic = if limit == 140 { "ZAL1" } else { "ZAL2" }
+    if !std.bytes.eq(bytes[0..4], magic) || !std.bytes.eq(bytes[4..36], manifest) ||
+        !std.bytes.eq(bytes[limit..bytes.len()], std.crypto.sha256(bytes[0..limit])) { fail Error.Corrupt }
     let end = std.bytes.load_u64_le(bytes, 36)
     if end > available { fail Error.Corrupt }
     if !std.bytes.eq(bytes[44..76], prefix_digest(file, end)?) { fail Error.Corrupt }
-    .Some(move data)
-}
-
-pub fn require_ancestor(log: str, manifest: [u8; 32], file: std.os.Fd, end: u64, token: [u8; 32])
-    needs { std.sys.Fs } fails { std.sys.IoError, Error } {
-    let .Some(data) = load_lineage(log, manifest, file, end)? else { fail Error.Invalid }
-    let bytes = data.view_of()
-    if !std.bytes.eq(bytes[76..108], token) && !std.bytes.eq(bytes[108..140], token) { fail Error.Invalid }
+    .Some(Lineage {
+        base: lineage_digest(bytes, 76),
+        candidate: lineage_digest(bytes, 108),
+        pending: if limit == 140 { .None } else { .Some(lineage_digest(bytes, 140)) },
+    })
 }
 
 // Install inside the staged log before switching current. Recovery and
@@ -79,8 +91,7 @@ priv fn carry_lineage(journal: Journal, next: Manifest, path: str) needs { std.s
     let .Some(data) = load_lineage(log, std.crypto.sha256(old.view_of()), journal.store.log, head.end)? else {
         fail Error.Corrupt
     }
-    let bytes = data.view_of()
     let fresh = sealed_manifest(next, scope.tenant, scope.database)
     save_lineage(path, std.crypto.sha256(fresh.view_of()), 0, std.crypto.sha256([]),
-        bytes[76..108], bytes[108..140])?
+        data.base, data.candidate, data.pending)?
 }
