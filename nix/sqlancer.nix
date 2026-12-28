@@ -28,6 +28,11 @@ runCommand "sqlancer-postgres-${version}" {
   nativeBuildInputs = [ jdk21_headless makeWrapper ];
 } ''
   mkdir -p "$out/classes"
+  cp ${../formal/postgres/JdbcStartup.java} JdbcStartup.java
+  javac -cp "${jdbcClasspath}" -d "$out/classes" JdbcStartup.java
+  makeWrapper ${jdk21_headless}/bin/java "$out/bin/jdbc-startup" \
+    --add-flags "-ea -Duser.timezone=UTC -cp $out/classes:${jdbcClasspath} JdbcStartup"
+
   cp ${./SqlancerCheck.java} SqlancerCheck.java
   javac -cp "${classpath}" -d "$out/classes" SqlancerCheck.java
   makeWrapper ${jdk21_headless}/bin/java "$out/bin/sqlancer-postgres" \
