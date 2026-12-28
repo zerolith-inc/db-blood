@@ -86,6 +86,8 @@ impl.Bind(ref.flow("protected_branch_cases")) {
         impl.file("formal/branch_scope.py", purpose = "Check the two-customer, same-name reference cases and negative controls."),
         impl.file("formal/negative/storage_format.py", purpose = "Start two standalone servers and refuse legacy, mixed and foreign inputs without repair or collection."),
         impl.file("formal/vectors/legacy_stores.json", purpose = "Retain two acknowledged pre-release stores with different tenant IDs and the same database ID."),
+        impl.file("pkg/host/format_tests.blood", purpose = "Refuse legacy selector names and bytes before publishing objects."),
+        impl.file("pkg/host/mixed_wal_tests.blood", purpose = "Refuse an obsolete WAL suffix or damaged first frame before any upload or verification cleanup."),
         impl.file("formal/ProtectedAdmission.tla", purpose = "Interleave grants to two protected branches, spare work, recovery and cancellation."),
         impl.file("formal/ProtectedAdmission.cfg", purpose = "Select the finite admission model and its checks."),
         impl.file("formal/negative/rules.py", purpose = "Reject session-biased service and blocked recovery or cancellation.")
