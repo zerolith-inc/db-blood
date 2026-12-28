@@ -167,7 +167,7 @@ impl.Bind(ref.invariant("historical_views")) {
         impl.file("pkg/branches/comparison_tests.blood", purpose = "Pin the latest common base and both selected views across retirement and collection. Check independent readers and cleanup on failure."),
         impl.file("formal/postgres/logical_diff.py", purpose = "Reconstruct the schema and row images on both sides of a PostgreSQL fork, including replaced indexes, new tables, NULL multiplicities and duplicate key diagnostics."),
         impl.file("formal/vectors/logical_diff.tsv", purpose = "Fix both SQL histories and expected changes, including duplicate NULL and empty rows in a newly created table, primary names on CREATE and ALTER, equal leading values in different insertion orders, and cross-table index moves."),
-        impl.file("formal/branch_oracle.py", purpose = "祖先削除後も差分から両端の行と定義を再現する。")
+        impl.file("formal/branch_oracle.py", purpose = "Reconstruct rows and definitions at both endpoints from deltas even after ancestor deletion.")
     ]
     unverified = [impl.Gap { reason = "Compare restored views and reconstructed diff endpoints with independently saved row and schema snapshots across source removal." }]
 }
@@ -176,7 +176,7 @@ impl.Bind(ref.invariant("branch_cut")) {
     verified_by = [
         impl.file("pkg/branches/managed_tests.blood", purpose = "Check committed decisions and conflicts across a lost WAL response, checkpoint, TTL changes, pinned reads and name reuse."),
         impl.file("pkg/executor/retention_tests.blood", purpose = "Fork during private parent DDL and keep the child schema, rows and index separate through restore."),
-        impl.file("formal/ForkOrder.tla", purpose = "確定順で分岐に先行する版を継承する。"),
+        impl.file("formal/ForkOrder.tla", purpose = "Inherit the version immediately preceding the fork in commit order."),
         impl.file("formal/Visibility.tla", purpose = "Check the value at the fork step and isolation after a parent update."),
         impl.file("formal/Visibility.cfg", purpose = "Select ForkCapturesParent and ParentIsolation."),
         impl.file("verification/rust/fuzz/fuzz_targets/visibility.rs", purpose = "Compare nested snapshot values against independent eager copies.")
@@ -194,7 +194,7 @@ impl.Bind(ref.invariant("reachable_history")) {
         impl.file("formal/BranchExpiry.cfg", purpose = "Check deadline boundaries, single retirement and progress under fair cleanup."),
         impl.file("pkg/executor/retention_tests.blood", purpose = "Reopen a local nested SQL branch twice after deleting its ancestor, releasing the pin and checkpointing beyond retention."),
         impl.file("formal/retained_index.py", purpose = "Compare indexed historical reads through release and compaction."),
-        impl.file("formal/archive_gc.py", purpose = "削除直前に依存を再確認する。"),
+        impl.file("formal/archive_gc.py", purpose = "Recheck dependencies immediately before deletion."),
         impl.file("formal/Retention.tla", purpose = "Model a grandchild relying on a deletion during WAL trimming, checkpoint publication and recovery."),
         impl.file("pkg/branches/codec_tests.blood", purpose = "Validate retained links and strictly ordered immutable runs before publication."),
         impl.file("formal/Compaction.lean", purpose = "Prove lookup and two-sided net change preservation between protected cuts."),
