@@ -204,10 +204,9 @@ class Portals(unittest.TestCase):
                   row(binary, b"\0\xff"), complete("SELECT 1"),
                   BOUND, row(b"-42", br"\x00ff"), complete("SELECT 1"))
 
-    def test_describe_attribute_origins(self):
-        self.command("CREATE TEMP TABLE items(id int, label varchar(5))", "CREATE TABLE")
+    def relation_oid(self, name):
         # Map this session's generated relation OID via an independent SQL lookup.
-        self.exchange(message(b"Q", string("SELECT 'items'::regclass::oid AS id")),
+        self.exchange(message(b"Q", string(f"SELECT '{name}'::regclass::oid AS id")),
                       description(column("id", 26)))
         tag, body = self.receive()
         oid = int(body[6:])
@@ -215,6 +214,11 @@ class Portals(unittest.TestCase):
         self.assertEqual((tag, body), row(str(oid).encode()))
         self.assertEqual(self.receive(), complete("SELECT 1"))
         self.assertEqual(self.receive(), (b"Z", b"I"))
+        return oid
+
+    def test_describe_attribute_origins(self):
+        self.command("CREATE TEMP TABLE items(id int, label varchar(5))", "CREATE TABLE")
+        oid = self.relation_oid("items")
         sql = "SELECT label AS renamed, id + 1 AS computed, id FROM items"
         expected = description(column("renamed", 1043, -1, 9, table=oid, number=2),
                                column("computed"), column("id", table=oid, number=1))
@@ -304,7 +308,7 @@ class Portals(unittest.TestCase):
                 self.command("ROLLBACK", "ROLLBACK")
                 self.sync(close(b"S", "q"), CLOSED)
 
-    def test_read_only_simple_query_replacement(self):
+    def test_read_only_portal_replacement(self):
         # Historical Blood sessions use a pinned cut. Match their read-only
         # command boundary on a regular table (temporary tables allow writes).
         self.command("CREATE TABLE pinned_rows(k bigint)", "CREATE TABLE")
@@ -322,6 +326,19 @@ class Portals(unittest.TestCase):
                 self.exchange(message(b"Q", string(sql)), (b"E", code), (b"Z", b"E"))
                 self.sync(describe(b"P", ""), descriptor, status=b"E")
                 self.sync(execute(""), refused, status=b"E")
+                self.command("ROLLBACK", "ROLLBACK")
+        fields = description(column("k", 20, 8, table=self.relation_oid("pinned_rows"), number=1))
+        for sql, statement, code, retry in [
+            ("INSERT INTO pinned_rows VALUES(9223372036854775808)", NO_DATA, b"22003", (b"I", b"")),
+            ("SELECT * FROM pinned_rows FOR UPDATE", fields, b"25006", refused),
+            ("SELECT * FROM pinned_rows WHERE xmin=1 FOR SHARE", fields, b"25006", refused),
+        ]:
+            with self.subTest(bind=sql):
+                self.command("BEGIN READ ONLY", "BEGIN", b"T")
+                self.sync(parse("", sql) + describe(b"S", "") + bind("", ""),
+                          PARSED, parameters(), statement, (b"E", code), status=b"E")
+                self.sync(describe(b"P", ""), NO_DATA, status=b"E")
+                self.sync(execute(""), retry, status=b"E")
                 self.command("ROLLBACK", "ROLLBACK")
         self.sync(select + bind("", "") + execute(""), PARSED, BOUND, row(b"7"), complete("SELECT 1"))
         self.command("DROP TABLE pinned_rows", "DROP TABLE")

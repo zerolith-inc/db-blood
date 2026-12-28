@@ -200,7 +200,10 @@ error, and restores idle status `I`.
 
 **Historical sessions.** The original rows and columns survive rebind after a
 concurrent UPDATE and ADD COLUMN. DML and DDL return `25006` at Execute and a
-locking SELECT returns it at Bind. Reusing a branch or snapshot name cannot
+locking SELECT returns it at Bind. In a failed block, Describe portal then
+returns NoData and Execute reports `25P02`. Numeric overflow at Bind also
+leaves NoData, but Execute returns EmptyQueryResponse because planning
+failed before portal startup. Reusing a branch or snapshot name cannot
 restore access through the retired ID. Even a drained portal rejects Execute.
 A fresh ROLLBACK can still run after failure.
 
