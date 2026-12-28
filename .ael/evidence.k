@@ -56,6 +56,10 @@ impl.Bind(ref.flow("evidence_cases")) {
 
 impl.Bind(ref.flow("independent_checks")) {
     verified_by = [
+        impl.file("formal/KVTrace.tla", purpose = "Generate two-call schedules and complete allowed process traces for local WAL batches."),
+        impl.file("formal/kv_trace.py", purpose = "Match native Blood traces against TLC and check every returned version against full copies."),
+        impl.file("formal/replicas.py", purpose = "Exercise the register oracle on PostgreSQL only, including a real stale read."),
+        impl.file("tools/index-lookup", purpose = "Guard correspondence between Blood revision search and its Lean translation."),
         impl.file("tools/apalache", purpose = "Launch independent bounded model checks."),
         impl.file("nix/apalache.nix", purpose = "Fix the Apalache distribution."),
         impl.file("formal/apalache/check.py", purpose = "Require matching TLC predicates and witnesses for four faulty models."),
@@ -76,6 +80,6 @@ ael.Component("evidence") {
 }
 
 impl.Bind(ref.component("evidence")) {
-    owns = [impl.glob("formal/apalache/check.py"),
+    owns = [impl.glob("formal/apalache/check.py"), impl.glob("formal/kv_trace.py"), impl.glob("formal/replicas.py"),
         impl.glob("formal/store_open.py"), impl.glob("formal/approval.py"), impl.glob("formal/wake.py"), impl.glob("formal/register.py"), impl.glob("formal/logical_meter.py"), impl.glob("formal/negative/**")]
 }

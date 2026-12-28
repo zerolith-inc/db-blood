@@ -89,6 +89,9 @@ impl.Bind(ref.component("storage")) {
 
 impl.Bind(ref.invariant("layout_independence")) {
     verified_by = [
+        impl.file("formal/IndexLookup.lean", purpose = "Prove the translated binary search selects the last eligible revision of a sorted history."),
+        impl.file("tools/index-lookup", purpose = "Detect drift of translated definitions and run the lookup checks."),
+        impl.file("pkg/storage/lookup_tests.blood", purpose = "Compare point and range reads with a linear scan at revision boundaries."),
         impl.file("formal/retained_index.py", purpose = "圧縮とGCをまたいで各保護時点の結果を保持する。"),
         impl.file("pkg/storage/index_tests.blood", purpose = "Compare the ordered memory index to independent snapshots across binary ranges, duplicates, empty values and deletions.")
     ]

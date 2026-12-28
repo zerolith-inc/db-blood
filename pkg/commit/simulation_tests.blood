@@ -1,0 +1,153 @@
+namespace commit
+
+// Operation IDs are distinct from versions. A failed write is never resubmitted.
+priv fn pair(id: u8) -> Vec<types.Change> {
+    [.{ key: [2], value: .Some([id, id]) }, .{ key: [1], value: .Some([id]) }]
+}
+
+priv fn history(store: Store, ids: Vec<u8>) -> Vec<Vec<types.Change>>
+    needs { std.r#test.Asserts } fails { Error } {
+    assert store.snapshot()?.version.value == ids.len()
+    let views: Vec<Vec<types.Change>> = []
+    for v in 0..=ids.len() {
+        let at = types.Version { value: v }
+        let rows = store.scan(at, [], .None)?
+        if v == 0 {
+            assert rows.is_empty()
+            assert store.get(at, [1])? == .None
+            assert store.get(at, [2])? == .None
+        } else {
+            let id = ids[v - 1]
+            assert rows == [.{ key: [1], value: .Some([id]) }, .{ key: [2], value: .Some([id, id]) }]
+            assert store.get(at, [1])? == .Some([id])
+            assert store.get(at, [2])? == .Some([id, id])
+        }
+        views.push(move rows)
+    }
+    views
+}
+
+priv fn require_cut(at: u64)
+    needs { std.sim.Disk, std.r#test.Asserts } fails { Error, std.sys.IoError } {
+    let .Cut { edges, hit } = std.sim.Disk.run(.CutState)? else { fail Error.Invalid }
+    std.r#test.assert_msg(hit && edges == at, "expected SimDisk cut at $at, hit=$hit edges=$edges")
+}
+
+priv fn interrupt_recovery(before: bool)
+    needs { std.sys.Fs, std.sim.Disk, Events, std.r#test.Asserts } fails { Error, std.sys.IoError } {
+    // Fail the WAL sync after private replay. A partial handle must never escape.
+    let _ = std.sim.Disk.run(.Cut { at: 1, before })?
+    let stopped = try {
+        let store = open_test(.Recover)?
+        Store.close(move store)
+        false
+    } catch {
+        std.sys.IoError { kind: .Other { code }, .. } if code == std.sim.CUT_ERRNO => true,
+        _ => ?
+    }
+    assert stopped
+    require_cut(1)?
+    let _ = std.sim.Disk.run(.Cut { at: 0, before: false })?
+}
+
+@derive(Eq)
+priv struct Observation {
+    head_changed: bool,
+    wal_len: u64,
+    views: Vec<Vec<types.Change>>,
+}
+
+priv fn simulate(first: u64, second: u64) -> Vec<Observation>
+    needs { std.sys.Fs, std.sim.Disk, Events, std.r#test.Asserts } fails { Error, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("data")?
+    let ids: Vec<u8> = [1]
+    let trace: Vec<Observation> = []
+    for cut in [first, second] {
+        let id = (trace.len() + 2).to_u8()
+        // Each write has seven SimDisk edges, from WAL append to directory sync.
+        let at = cut / 2 + 1
+        let before = cut % 2 == 0
+        let (head, size) = {
+            let store = open_test(if id == 2 { .Create } else { .Recover })?
+            defer Store.close(move store)
+            if id == 2 { assert store.write(pair(1))?.value == 1 }
+            let _ = history(store, ids)?
+            let head = std.sys.Fs.read("data/head")?
+            let size = std.sys.Fs.stat("data/wal")?.len
+            let _ = std.sim.Disk.run(.Cut { at, before })?
+            let unknown = try { let _ = store.write(pair(id))?; false } catch { Error.Unknown => true, _ => ? }
+            assert unknown
+            assert (try store.snapshot()) is .Err(Error.Unavailable)
+            require_cut(at)?
+            (head, size)
+        }
+
+        // Before WAL sync, model a process stop with surviving bytes. From
+        // sync onward also crash SimDisk, varying the fate of the head rename.
+        if cut < 3 {
+            let _ = std.sim.Disk.run(.Cut { at: 0, before: false })?
+        } else {
+            let _ = std.sim.Disk.run(.CutCrash { seed: first * 14 + second })?
+        }
+        let head_changed = std.sys.Fs.read("data/head")? != head
+        let wal_len = std.sys.Fs.stat("data/wal")?.len
+        if cut == 0 {
+            assert wal_len == size && !head_changed
+        } else {
+            assert wal_len > size
+            ids.push(id)
+        }
+        // Cut 11 follows rename. Cut 13 follows the directory sync.
+        if cut < 11 { assert !head_changed }
+        if cut == 13 { assert head_changed }
+        interrupt_recovery(before)?
+        let recovered = open_test(.Recover)?
+        defer Store.close(move recovered)
+        let views = history(recovered, ids)?
+        trace.push(.{ head_changed, wal_len, views: move views })
+    }
+    let live = {
+        let writer = open_test(.Recover)?
+        defer Store.close(move writer)
+        ids.push(4)
+        // Check that the sweep still covers every edge of a successful write.
+        let _ = std.sim.Disk.run(.Cut { at: 0, before: false })?
+        assert writer.write(pair(4))?.value == ids.len()
+        let .Cut { edges, hit } = std.sim.Disk.run(.CutState)? else { fail Error.Invalid }
+        assert edges == 7 && !hit
+        history(writer, ids)?
+    }
+    let reopened = open_test(.Recover)?
+    defer Store.close(move reopened)
+    assert history(reopened, ids)? == live
+    trace
+}
+
+priv fn run_cuts(first: u64, second: u64) -> Vec<Observation>
+    needs { std.r#test.Asserts } fails { Error, std.sys.IoError } {
+    provide { std.sim.SimDisk, std.sys.SimFs, Silent } {
+        simulate(first, second)?
+    }
+}
+
+// Count observed classes: no new version, surviving frame under the old
+// head, and replaced head without acknowledgement.
+priv fn outcome(observation: Observation, previous: u64) -> u64 {
+    if observation.views.len() == previous { 0 } else if observation.head_changed { 2 } else { 1 }
+}
+
+@tag("native")
+@tag("faults")
+test "replay paired SimDisk cuts across writes and recovery" {
+    let counts: Vec<u64> = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+    for first in 0..14u64 {
+        for second in 0..14u64 {
+            let trace = run_cuts(first, second)?
+            for _ in 0..2u64 { assert run_cuts(first, second)? == trace }
+            let a = outcome(trace[0], 2)
+            let b = outcome(trace[1], trace[0].views.len())
+            counts[a * 3 + b] += 1
+        }
+    }
+    for n in counts { assert n > 0 }
+}

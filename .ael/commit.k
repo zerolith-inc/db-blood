@@ -125,6 +125,7 @@ impl.Bind(ref.invariant("durable_before_ack")) {
 
 impl.Bind(ref.invariant("register_order")) {
     verified_by = [
+        impl.file("formal/replicas.py", purpose = "Calibrate real-time ordering on two synchronous PostgreSQL writes, standby restart, replay pause and promotion."),
         impl.file("formal/register.py", purpose = "実時間順を満たす単一キー履歴だけを受理する。"),
         impl.symbol("simulate_commit_faults", file = "verification/rust/crates/verification/tests/commit.rs"),
         impl.symbol("reject_invalid_histories", file = "verification/rust/crates/verification/tests/commit.rs"),

@@ -34,6 +34,7 @@ ael.Flow("simulation_cases") {
     mode = "pipeline"
     steps = [
         ael.Step(ref.component("control").operation("sql_outcome")) { action = "Disconnect after a tracked commit but before receipt. Resolve its single durable outcome without rerunning SQL. Repeat the lookup under a different tenant. Do not disclose the original decision." },
+        "Exercise repeated storage faults on the same Blood engine with deterministic schedules. Force rare legal boundary cases, count actual outcomes by class, replay each schedule twice and compare all historical reads with independent expected results. Fail on an unreached class.",
         "Separate authoritative expiry from elapsed timers. Roll time back after a deadline and promote an older clock. Never revive expired access. With uncertain time refuse deadline-sensitive admission and commit. Do not use an unconfirmed 48-hour forward jump to reclaim history. After reconciliation advance history monotonically.",
         "Stop uploads and fill normal disk space. Reserve room for recovery, cancellation and safe cleanup. Inject short WAL writes, failed sync and durable deletion failure separately. No successful unpersisted deletion or trimming of uncovered WAL. Free space, restore uploads and restart twice.",
         "Cycle creation, writes, expiry and name reuse while retaining the original child. Replay old deletion. After the last pin, window and checkpoint dependency disappear, require reclamation of unreachable private runs, caches and reservations. Count permanent request results separately.",
@@ -51,6 +52,9 @@ ael.Flow("independent_checks") {
     statement = "Pin tool versions and inputs per suite before using the evidence. Record bounds, unsupported cases, failures and minimized counterexamples. An absent engine or skipped generator does not pass."
     mode = "pipeline"
     steps = [
+        "Generate bounded operation and interruption schedules from TLA+ and run them on Blood. Require complete observed traces to belong to the model for that schedule, from private replay through recovery sync and open, append, publication and return. Compare every historical view with independent full copies. Reject reordered and missing events even when final rows match.",
+        "Prove the revision search over ordered histories against the last visible change, including deletion and boundary cuts. Check the correspondence with the shipped Blood lookup. Record the translation and library assumptions separately from an implementation proof. Extend to transaction visibility when that implementation exists.",
+        "Calibrate the register history checker with real replica stops, recovery and reads on an isolated PostgreSQL cluster. Never substitute that evidence for the three Blood replicas required by replicated_quorum_cases.",
         "Check masked lineage and restoration in Alloy including a positive witness and a deliberately broken rule. Cross-check finite TLA+ safety properties in Apalache with explicit bounds, retain TLC for temporal properties and require a known counterexample before trusting a translation.",
         "Use SQLancer on the supported SQL subset and differential fuzzing against PostgreSQL 18 and Blood on identical isolated fixtures. Fix session settings and seeds. Compare bags unless ordered, types, SQLSTATE, transaction state and final writes. Retain generated unsupported inputs separately without dropping mismatches.",
         "Record Jepsen invocations, completions, indeterminate results, partitions and recoveries on real replicas. Check compatible transactional histories with Elle at their requested isolation level and registers against real-time order. Keep SQL and management effects outside those models under independent trace checks.",
@@ -62,6 +66,7 @@ ael.Flow("independent_checks") {
 
 impl.Bind(ref.flow("simulation_cases")) {
     verified_by = [
+        impl.file("pkg/commit/simulation_tests.blood", purpose = "Reach repeated write and recovery faults using the native Blood store on SimDisk."),
         impl.file("pkg/runtime/package.blood", purpose = "Keep host capabilities at the caller."),
         impl.file("pkg/runtime/runtime.blood", purpose = "Select real or simulated providers for clocks, timers, entropy, tasks, filesystem, object reads and network."),
         impl.file("runtime_tests.blood", purpose = "Exercise the same probe on live files and TCP and replay an ordered read error, timeout and recovery twice. This only checks the runtime boundary.")

@@ -40,6 +40,9 @@ impl.Bind(ref.flow("local_recovery_cases")) {
 
 impl.Bind(ref.invariant("local_replay_prefix")) {
     verified_by = [
+        impl.file("formal/KVTrace.tla", purpose = "Enumerate process interruptions and complete replay sequences for two Blood batches."),
+        impl.file("formal/kv_trace.py", purpose = "Check all generated traces, deletion and empty-value visibility across repeated restarts."),
+        impl.file("pkg/commit/simulation_tests.blood", purpose = "Replay paired disk faults and require witnesses for recovered outcomes."),
         impl.file("formal/replay.py", purpose = "再生の全ステップが合法で確認済みの接頭辞を保つ。"),
         impl.file("pkg/commit/store_tests.blood", purpose = "Check uncertain outcomes and recovery after write, sync and head replacement faults in SimDisk."),
         impl.file("pkg/wal/frame_tests.blood", purpose = "Check byte truncation, damaged frames, invalid routing, bad lengths and predecessor mismatch.")

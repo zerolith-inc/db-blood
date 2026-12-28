@@ -35,12 +35,12 @@ The release build checks every field against the Lean output.
 | Run inside `nix develop` | Coverage |
 | --- | --- |
 | `tools/verify blood` | Workspace lint, VM replay, native I/O, 256 byte cases and release output |
-| `tools/verify kv` | Build the release KV probe, interrupt writers, reopen twice and check damaged logs. Also runs in `blood`. |
+| `tools/verify kv` | [Local store](docs/verification-tools.md) — TLC-generated crash schedules, native trace validation, SimDisk replay, damaged logs and Lean revision lookup. Also runs in `blood`. |
 | `tools/verify inventory` | [実装開始の条件と検証一覧](docs/preflight.md) · Check all AEL assignments without running experiments |
 | `tools/verify quick` | Blood, AEL, lint, Lean, TLC, Alloy, Z3, generated histories, file recovery and PostgreSQL |
 | `tools/verify simulation` | Kill a file writer at 13 boundaries and replay traces against TLA+ |
 | `tools/verify stress` | Native guard and sanitizer runs plus 10,000 VM histories |
-| `tools/verify independent` | SQLancer, Elle and Apalache |
+| `tools/verify independent` | Three local PostgreSQL replicas, SQLancer, Elle and Apalache |
 | `tools/verify all` | CI runs quick, stress and independent on trusted revisions |
 | `tools/verify soak 60` | One minute of pgbench followed by restart and reconciliation. Weekly CI uses 3,600 seconds. |
 
