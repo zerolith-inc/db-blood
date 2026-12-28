@@ -49,7 +49,7 @@
           version = "0.1.0";
           src = ./.;
           nativeBuildInputs = [ blood bloodCC ];
-          buildInputs = [ pgQuery pgPglz ];
+          buildInputs = [ pgQuery pgPglz pkgs.llhttp ];
           BLOOD_CC = "${bloodCC}/bin/clang";
           buildPhase = ''
             export HOME=$TMPDIR
@@ -65,7 +65,7 @@
       devShells.${system} = {
         default = pkgs.mkShell {
           packages = with pkgs; [
-            ael blood bloodCC lean4 tlaplus alloy6 z3 postgresql_18 pgQuery pgPglz
+            ael blood bloodCC lean4 tlaplus alloy6 z3 postgresql_18 pgQuery pgPglz llhttp
             (python3.withPackages (p: [ p.hypothesis p.psycopg p.sqlalchemy p.alembic p.django p.pytest ]))
             (ruby.withPackages (p: [ p.activerecord p.pg ]))
             nodejs prisma prisma-engines
