@@ -174,6 +174,17 @@ RULES = [
     ("AllocationOrder", "Blocked(t) == mode", "Blocked(t) == FALSE /\\ mode", "Dependency"),
     ("AllocationOrder", "Stale == mode", "Stale == FALSE /\\ mode", "Dependency"),
     ("Visibility", 'delta = "delete" -> "none"', 'delta = "delete" -> base', "DeleteHidesBase"),
+    ("NamedBindings", "Bind(p,v) ==", r"Bind(p,v) == /\ FALSE", "CanBind"),
+    ("NamedBindings", "<<plan,v,head>>", "<<3-plan,v,head>>", "Capture"),
+    ("NamedBindings", "<<plan,v,head>>", "<<plan,3-v,head>>", "Capture"),
+    ("NamedBindings", "![p] = head]", "![p] = 0]", "Capture"),
+    ("NamedBindings", "row == <<bound[p][1],", "row == <<IF plan = 0 THEN bound[p][1] ELSE plan,", "Result"),
+    ("NamedBindings", "bound[p][2], pin[p]", "3-bound[p][2], pin[p]", "Result"),
+    ("NamedBindings", "bound[p][2], pin[p]", "bound[p][2], head", "Result"),
+    ("NamedBindings", "THEN <<>> ELSE row", "THEN bound[p] ELSE row", "Result"),
+    ("NamedBindings", "    /\\ pin' = [pin EXCEPT ![p] = 0]\n    /\\ UNCHANGED <<plan,head,bound>>",
+     "    /\\ pin' = Empty\n    /\\ UNCHANGED <<plan,head,bound>>", "Independent"),
+    ("NamedBindings", "[bound EXCEPT ![p] = Vacant]", "bound", "Closed"),
 ]
 
 
@@ -281,7 +292,7 @@ def reject_other_rules():
 
 
 if __name__ == "__main__":
-    if len(RULES) != 145 or len({r[0] for r in RULES}) != 26:
+    if len(RULES) != 155 or len({r[0] for r in RULES}) != 27:
         raise AssertionError("missing TLC mutation")
     reject_tla_rules()
     reject_other_rules()
