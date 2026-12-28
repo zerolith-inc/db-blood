@@ -63,6 +63,8 @@ class Member:
         if result.startswith("probe "):
             proof = peer.send(result) if peer else replay or "offline"
             result = self.send(proof)
+        if result.startswith("decide "):
+            result = self.send(peer.send(result) if peer else "offline")
         return result, proof
 
 
@@ -75,6 +77,66 @@ def accepted(result):
 def denied(result):
     require(result, "unavailable")
     return []
+
+
+def decision_window(stack, root, operation, hold):
+    """Delay the right probe or an already decided reply across the same cut."""
+    root.mkdir()
+    one, two, three = (Member(stack, root, i) for i in (1, 2, 3))
+
+    def install(leader, term):
+        leader.send(f"promise {term} {term}")
+        choice = leader.send("adopt " + three.send(f"promise {term} {term}"))
+        vote = three.send("follow " + choice)
+        return accepted(leader.serve("publish " + vote, three)[0])
+
+    require(install(one, 1), [])
+    a = three.send("follow " + one.send("propose 1 A"))
+    require(accepted(one.serve("publish " + a, three)[0]), ["A"])
+    b = three.send("follow " + one.send("propose 1 B"))
+    require(json.loads(one.send("inspect"))["published"], 1)
+    probe = one.send("publish " + b if operation == "publish" else "fresh")
+    require(probe.split()[0], "probe")
+    proof = three.send(probe)
+    require(json.loads(proof)["challenge"], probe.split()[1])
+    require(wal(proof), ["A", "B"])
+    if hold == "reply":
+        request = one.send(proof)
+        require(request.split()[0], "decide")
+        require(three.send("publication"), "1")
+        packet = three.send(request)
+        expected = ["A", "B"] if operation == "publish" else ["A"]
+        require(history(json.loads(packet)["entries"]), expected)
+        # Publication is observable on 3 before the result reaches 1.
+        require(three.send("publication"), str(len(expected)))
+        three.close()
+        three = Member(stack, root, 3, recover=True)
+        require(three.send("publication"), str(len(expected)))
+
+    # No more messages from 1 can contribute to the election or C.
+    require(install(two, 2), ["A", "B"])
+    c = three.send("follow " + two.send("propose 2 C"))
+    require(accepted(two.serve("publish " + c, three)[0]), ["A", "B", "C"])
+    if hold == "probe":
+        request = one.send(proof)
+        require(request.split()[0], "decide")
+        denied(one.send("offline"))
+        require(json.loads(one.send("inspect"))["published"], 1)
+    else:
+        require(accepted(one.send(packet)), expected)
+        require(json.loads(one.send("inspect"))["published"], len(expected))
+    denied(three.send(request))
+    denied(one.serve("fresh")[0])
+    require(accepted(two.serve("fresh", three)[0]), ["A", "B", "C"])
+
+    # Even a complete decision from this pair is for just one request.
+    first = two.send(three.send(two.send("fresh")))
+    reply = three.send(first)
+    require(accepted(two.send(reply)), ["A", "B", "C"])
+    again = two.send(three.send(two.send("fresh")))
+    require(again.split()[0], "decide")
+    denied(two.send(reply))
+    require(three.send("publication"), "3")
 
 
 def schedule(stack, root, sync, reply):
@@ -151,6 +213,8 @@ def schedule(stack, root, sync, reply):
     denied(two.serve("fresh", one)[0])
     record("rejoin1", wal(one.send("follow " + c)))
     require(accepted(two.serve("fresh", one)[0]), trace[-1][1])
+    decision_window(stack, root / "decision", "fresh" if sync == "one" else "publish",
+                    "probe" if reply == "drop" else "reply")
     return trace
 
 

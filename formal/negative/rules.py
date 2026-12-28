@@ -108,6 +108,8 @@ RULES = [
     ("DropIndexOwner", "IF target = owner", "IF TRUE", "LockOwner"),
     ("DropIndexOwner", r"""held' = held \cup {"ix"}""", "held' = held", "ProtectName"),
     ("Visibility", "UNCHANGED <<base, delta>>", "base' = parent' /\\ UNCHANGED delta", "ParentIsolation"),
+    ("PeerDecision", "current == epoch = 1", "current == TRUE", "NoLateDecision"),
+    ("PeerDecision", "THEN published' ELSE", "THEN AB ELSE", "PublishedBeforeReply"),
     ("Handoff", "Distinct(votes')", "Len(votes')", "DistinctVotes"),
     ("Handoff", r"epoch = leader /\ batch = wal[leader]", "epoch = leader", "DistinctVotes"),
     ("Handoff", "term' = promise", "term' = 1", "DurableFence"),
@@ -261,7 +263,7 @@ def reject_other_rules():
 
 
 if __name__ == "__main__":
-    if len(RULES) != 140 or len({r[0] for r in RULES}) != 23:
+    if len(RULES) != 142 or len({r[0] for r in RULES}) != 24:
         raise AssertionError("missing TLC mutation")
     for rule in RULES:
         reject_tla(*rule)
