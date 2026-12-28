@@ -1,0 +1,77 @@
+namespace host
+
+// The CAS token covers the full record. A generation can have many WAL
+// extents, and a journal version is not the database-wide position.
+pub struct Selection {
+    token: [u8; 32],
+    point: Publication,
+}
+
+priv fn object_ref(objects: str, digest: [u8; 32]) -> ObjectRef {
+    ObjectRef { key: "$objects/${std.enc.hex_str(digest)}", digest }
+}
+
+// ZAP1: IDs, generation, position, WAL end, manifest/head/WAL digests,
+// ordered run digests, then SHA-256 over all preceding bytes. Never
+// interpret untrusted strings as filenames. Relocating the directory is safe.
+priv fn selection_bytes(point: Publication, tenant: types.TenantId, database: types.DatabaseId)
+    -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("ZAP1")
+    out.push_bytes(tenant.bytes)
+    out.push_bytes(database.bytes)
+    out.push_u64_le(point.generation)
+    out.push_u64_le(point.position)
+    out.push_u64_le(point.end)
+    out.push_bytes(point.manifest.digest)
+    out.push_bytes(point.head.digest)
+    out.push_bytes(point.wal.digest)
+    for run in point.runs { out.push_bytes(run.digest) }
+    let token = std.crypto.sha256(out.view_of())
+    out.push_bytes(token)
+    out
+}
+
+priv fn ref_at(objects: str, data: [u8], at: u64) -> ObjectRef {
+    let digest: [u8; 32] = [0; 32]
+    for i in 0..32 { digest[i] = data[at + i] }
+    object_ref(objects, digest)
+}
+
+priv fn decode_selection(objects: str, tenant: types.TenantId, database: types.DatabaseId, data: [u8])
+    -> Selection fails { commit.Error } {
+    if data.len() < 188 || (data.len() - 188) % 32 != 0 ||
+        !std.bytes.eq(data[0..4], "ZAP1") || !std.bytes.eq(data[4..20], tenant.bytes) ||
+        !std.bytes.eq(data[20..36], database.bytes) { fail commit.Error.Corrupt }
+    let limit = data.len() - 32
+    let token = std.crypto.sha256(data[0..limit])
+    if !std.bytes.eq(data[limit..data.len()], token) { fail commit.Error.Corrupt }
+    let runs: Vec<ObjectRef> = []
+    let at = 156u64
+    while at < limit {
+        runs.push(ref_at(objects, data, at))
+        at += 32
+    }
+    Selection { token, point: .{
+        generation: std.bytes.load_u64_le(data, 36),
+        position: std.bytes.load_u64_le(data, 44),
+        end: std.bytes.load_u64_le(data, 52),
+        manifest: ref_at(objects, data, 60),
+        head: ref_at(objects, data, 92),
+        wal: ref_at(objects, data, 124),
+        runs,
+    } }
+}
+
+// Read only the atomic record. Restore verifies the referenced objects
+// again, even after an apparently successful publication.
+pub fn selected(objects: str, tenant: types.TenantId, database: types.DatabaseId)
+    -> Option<Selection> needs { std.sys.Fs } fails { std.sys.IoError, commit.Error } {
+    let data = try {
+        std.sys.Fs.read_regular_bounded_nofollow("$objects/selected", std.sys.MAX_FILE_LEN)?
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None,
+        _ => ?
+    }
+    .Some(decode_selection(objects, tenant, database, data.view_of())?)
+}
