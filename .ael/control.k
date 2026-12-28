@@ -76,6 +76,7 @@ ael.Operation(ref.component("control"), "inspect") {
 
 impl.Bind(ref.invariant("scope_binding")) {
     verified_by = [
+        impl.file("formal/local_workspace.py", purpose = "Use the private local operator socket and SCRAM SQL sessions to check explicit database scope, branch name and ID admission, stale sessions, main protection and expiry before commit."),
         impl.file("pkg/cli/client_tests.blood", purpose = "Scope CLI reads to the current database, distinguish branches and snapshots and encode opaque outcome IDs as path segments."),
         impl.file("pkg/cli/command_tests.blood", purpose = "Preserve names and explicit IDs for branch view NAME --at CUT and snapshot view NAME. Require a version or time only for a branch and reject mutation requests for both reads."),
         impl.file("formal/Listing.lean", purpose = "Prove selection of exactly the permitted live roots, preserving strict ID order independently of permission order and duplicates."),
@@ -107,6 +108,7 @@ impl.Bind(ref.component("control")) {
 
 impl.Bind(ref.invariant("request_identity")) {
     verified_by = [
+        impl.file("formal/local_workspace.py", purpose = "Drive the release CLI and an independent HTTP client against the same store. Retain the fork and a recorded conflict through restart, then retry a named drop after name reuse."),
         impl.file("formal/CommandReplay.tla", purpose = "Interleave one drop or TTL request, interruption, name reuse, lost requests and replies, and loss of the local record."),
         impl.file("formal/CommandReplay.cfg", purpose = "Require the original durable target before send, refuse changed name retries and distinguish lookup from replay."),
         impl.file("pkg/cli/client_tests.blood", purpose = "Require a saved binding before sending a named drop, inject request and response loss against real control dispatch, reuse the name and replay without listing. Reject missing journals and interrupted sync before submission."),
