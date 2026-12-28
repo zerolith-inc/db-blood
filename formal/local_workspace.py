@@ -94,10 +94,12 @@ def early_errors(executable, root):
         [*create[:-1], "--request-id", "job", "--json"],
         ["request", "show", "job", "--unknown", "--json"],
         ["request", "show", "job", "--json", "--from", "main"],
+        ["request", "show", "job", "--json", "--from", "-"],
         ["--from", "main", "request", "show", "job", "--json"],
         ["--json", "request", "show", "job", "--unknown"],
     ]:
         run(args, 2, dict(invalid, request_id="job"))
+    run(["request", "show", "-", "--json", "--from", "main"], 2, dict(invalid, request_id="-"))
     for key in ["-job", "--json", '猫"=1']:
         run([*create, f"--request-id={key}", "--json"], 2, dict(invalid, request_id=key))
     # An option missing its value must not swallow the end of options or
@@ -118,6 +120,7 @@ def early_errors(executable, root):
         ["request", "show", "job", "--unknown", "--request-id=other", "--json"],
         ["request", "show", "job", "--json", "--", "other"],
         ["request", "show", "job", "other", "--json"],
+        ["request", "show", "job", "-", "--json"],
         ["request", "show", "--unknown", "--json"],
         ["request", "show", "--from", "main", "--json"],
         [*create, "--json", "--", "--request-id=fake"],
