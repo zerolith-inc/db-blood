@@ -1,12 +1,18 @@
 namespace replication
 
-// These calls borrow the actual locked disks synchronously. A detached
-// vote, a repeated member or a promised but uninstalled log cannot serve.
-priv fn pair(leader: Replica, peer: Replica) fails { commit.Error } {
-    if !leader.ready || !peer.ready || leader.id == peer.id ||
-        leader.tenant != peer.tenant || leader.database != peer.database ||
-        leader.promised.leader != leader.id || leader.promised != peer.promised {
+priv fn pair(node: Replica, other: Vote, leader: u8) fails { commit.Error } {
+    if !node.ready || !valid(other.id) || node.id == other.id ||
+        std.enc.hex_str(node.tenant.bytes) != other.tenant ||
+        std.enc.hex_str(node.database.bytes) != other.database ||
+        node.promised.leader != leader || other.leader != leader ||
+        node.promised.epoch != other.epoch || other.accepted > other.epoch {
         fail commit.Error.Unavailable
+    }
+    // A zero-length journal frame publishes the leader's current tail.
+    // Validate the entire image before the first append or generation switch.
+    if other.accepted == 0 && !other.entries.is_empty() { fail commit.Error.Corrupt }
+    for event in other.entries {
+        if event.is_empty() || event.len() > commit.MAX_ENTRY_SIZE { fail commit.Error.Corrupt }
     }
 }
 
@@ -22,7 +28,7 @@ pub fn Replica.promise(mut node: Replica, epoch: u64, candidate: u8)
     install(mut node, next, accepted, move entries)?
 }
 
-priv fn matches(a: Replica, b: Replica, count: u64) -> bool {
+priv fn matches(a: Replica, b: Vote, count: u64) -> bool {
     if count > a.entries.len() || count > b.entries.len() { return false }
     for i in 0..count {
         if a.entries[i] != b.entries[i] { return false }
@@ -34,7 +40,13 @@ priv fn matches(a: Replica, b: Replica, count: u64) -> bool {
 // continue from this choice, even when a different peer is available.
 pub fn Replica.recover(mut leader: Replica, mut peer: Replica)
     needs { std.sys.Fs, commit.Events } fails { commit.Error } {
-    pair(leader, peer)?
+    leader.adopt(peer.vote("")?)?
+    peer.follow(leader)?
+}
+
+pub fn Replica.adopt(mut leader: Replica, peer: Vote)
+    needs { std.sys.Fs, commit.Events } fails { commit.Error } {
+    pair(leader, peer, leader.id)?
     let ballot = leader.promised
     if leader.accepted < ballot.epoch {
         if leader.accepted == peer.accepted &&
@@ -46,15 +58,20 @@ pub fn Replica.recover(mut leader: Replica, mut peer: Replica)
         let entries = if take_peer { peer.entries.clone() } else { leader.entries.clone() }
         install(mut leader, ballot, ballot.epoch, move entries)?
     }
-    peer.follow(leader)?
 }
 
 pub fn Replica.follow(mut peer: Replica, leader: Replica)
     needs { std.sys.Fs, commit.Events } fails { commit.Error } {
-    pair(leader, peer)?
-    if leader.accepted != leader.promised.epoch { fail commit.Error.Unavailable }
+    peer.accept(leader.vote("")?)?
+}
+
+pub fn Replica.accept(mut peer: Replica, leader: Vote)
+    needs { std.sys.Fs, commit.Events } fails { commit.Error } {
+    pair(peer, leader, leader.id)?
+    if leader.accepted != leader.epoch { fail commit.Error.Unavailable }
     if peer.accepted < leader.accepted {
-        install(mut peer, leader.promised, leader.accepted, leader.entries.clone())?
+        let ballot = peer.promised
+        install(mut peer, ballot, leader.accepted, leader.entries.clone())?
         return
     }
     if !matches(peer, leader, peer.entries.len()) { fail commit.Error.Corrupt }
@@ -72,13 +89,18 @@ pub fn Replica.propose(mut leader: Replica, epoch: u64, event: Vec<u8>)
     append(mut leader, event)?
 }
 
-priv fn agreed(leader: Replica, peer: Replica, count: u64) fails { commit.Error } {
-    pair(leader, peer)?
+priv fn agreed(leader: Replica, peer: Vote, count: u64) fails { commit.Error } {
+    pair(leader, peer, leader.id)?
     if leader.accepted != leader.promised.epoch || peer.accepted != leader.accepted ||
         !matches(leader, peer, count) { fail commit.Error.Unavailable }
 }
 
 pub fn Replica.publish(mut leader: Replica, peer: Replica) -> u64
+    needs { std.sys.Fs, commit.Events } fails { commit.Error } {
+    publish_pair(mut leader, peer.vote("")?)?
+}
+
+priv fn publish_pair(mut leader: Replica, peer: Vote) -> u64
     needs { std.sys.Fs, commit.Events } fails { commit.Error } {
     let end = leader.entries.len()
     agreed(leader, peer, end)?
@@ -87,6 +109,10 @@ pub fn Replica.publish(mut leader: Replica, peer: Replica) -> u64
 }
 
 pub fn Replica.fresh(leader: Replica, peer: Replica) -> Vec<Vec<u8>> fails { commit.Error } {
+    read_pair(leader, peer.vote("")?)?
+}
+
+priv fn read_pair(leader: Replica, peer: Vote) -> Vec<Vec<u8>> fails { commit.Error } {
     let .Some(end) = leader.published else { fail commit.Error.Unavailable }
     agreed(leader, peer, end)?
     leader.entries.slice(0, end)

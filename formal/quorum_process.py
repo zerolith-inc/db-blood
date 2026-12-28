@@ -1,0 +1,159 @@
+"""Relay local replica traffic for the four Handoff schedules."""
+from contextlib import ExitStack
+import json
+from pathlib import Path
+import runpy
+import select
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+
+
+check = runpy.run_path(str(Path(__file__).with_name("negative") / "handoff.py"))["check"]
+
+
+def require(value, expected):
+    if value != expected:
+        raise AssertionError((value, expected))
+
+
+def history(entries):
+    return [bytes(event).decode("ascii") for event in entries]
+
+
+def wal(packet):
+    return history(json.loads(packet)["entries"])
+
+
+class Member:
+    def __init__(self, stack, root, number, recover=False):
+        path = root / str(number)
+        if not recover:
+            path.mkdir()
+        self.process = stack.enter_context(subprocess.Popen(
+            [sys.argv[1], path, str(number), "recover" if recover else "create"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+        ))
+        stack.callback(self.close)
+        require(json.loads(self.send("inspect"))["id"], number)
+
+    def close(self):
+        if self.process.poll() is None:
+            self.process.kill()
+        self.process.wait(timeout=10)
+
+    def send(self, command):
+        self.process.stdin.write(command + "\n")
+        self.process.stdin.flush()
+        out = self.process.stdout
+        if not select.select([out], [], [], 10)[0]:
+            raise TimeoutError(command)
+        line = out.readline()
+        if not line.endswith("\n"):
+            raise AssertionError(("missing reply", command, line))
+        return line.rstrip("\n")
+
+    def serve(self, command, peer=None, replay=None):
+        # Only the current pair can exchange new probes. While partitioned
+        # the proxy may return an old packet or report the cut explicitly.
+        result = self.send(command)
+        proof = None
+        if result.startswith("probe "):
+            proof = peer.send(result) if peer else replay or "offline"
+            result = self.send(proof)
+        return result, proof
+
+
+def accepted(result):
+    if not result.startswith("ok "):
+        raise AssertionError(result)
+    return history(json.loads(result[3:]))
+
+
+def denied(result):
+    require(result, "unavailable")
+    return []
+
+
+def schedule(stack, root, sync, reply):
+    trace = []
+
+    def record(name, value):
+        trace.append([name, value])
+
+    one, two, three = (Member(stack, root, i) for i in (1, 2, 3))
+
+    def install(leader, promise):
+        choice = leader.send("adopt " + promise)
+        vote = three.send("follow " + choice)
+        return accepted(leader.serve("publish " + vote, three)[0])
+
+    one.send("promise 1 1")
+    require(install(one, three.send("promise 1 1")), [])
+    a = one.send("propose 1 A")
+    cached = three.send("follow " + a)
+    sent, proof = one.serve("publish " + cached, three)
+    if not proof:
+        raise AssertionError("no live proof for A")
+    record("send1", accepted(sent))
+    b = one.send("propose 1 B")
+    record("sync1", wal(b))
+    for label, packet in (("duplicate1", b), ("cached3", cached)):
+        # The old pair can still communicate here.
+        record(label, denied(one.serve("publish " + packet, three)[0]))
+
+    held = three.send("follow " + b) if sync == "two" else cached
+    record("isolate1", wal(three.send("inspect")))
+    two.send("promise 2 2")
+    record("promise3", json.loads(three.send("promise 2 2"))["epoch"])
+    three.process.kill()
+    require(three.process.wait(timeout=10), -signal.SIGKILL)
+    three = Member(stack, root, 3, recover=True)
+    promise = three.send("inspect")
+    record("restart3", json.loads(promise)["epoch"])
+    require(json.loads(promise)["leader"], 2)
+    record("append1to3", denied(three.send("follow " + b)))
+    record("delayed3", denied(one.serve("publish " + held)[0]))
+    fresh, replayed = one.serve("fresh", replay=proof)
+    require(replayed, proof)
+    record("fresh1", denied(fresh))
+    require(json.loads(one.send("inspect"))["published"], 1)
+
+    # Deliver only the saved packet to the client, never a new read on 1.
+    proxy, client = socket.socketpair()
+    with proxy, client:
+        if reply == "deliver":
+            proxy.sendall(sent.encode())
+        proxy.shutdown(socket.SHUT_WR)
+        with client.makefile("r") as stream:
+            arrived = stream.read()
+        record("arrival1", accepted(arrived) if arrived else [])
+
+    install(two, promise)
+    record("fresh2", accepted(two.serve("fresh", three)[0]))
+    c = two.send("propose 2 C")
+    record("sync2", wal(c))
+    vote = three.send("follow " + c)
+    record("sync3", wal(vote))
+    record("publish2", accepted(two.serve("publish " + vote, three)[0]))
+    denied(two.serve("fresh")[0])
+    one.send("promise 2 2")
+    denied(two.serve("fresh", one)[0])
+    record("rejoin1", wal(one.send("follow " + c)))
+    require(accepted(two.serve("fresh", one)[0]), trace[-1][1])
+    return trace
+
+
+if __name__ == "__main__":
+    runs = {}
+    for sync in ("one", "two"):
+        for reply in ("drop", "deliver"):
+            with tempfile.TemporaryDirectory() as root, ExitStack() as stack:
+                runs[f"{sync}-{reply}"] = schedule(stack, Path(root), sync, reply)
+    target = Path("target/evidence/quorum-process.json")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(runs, indent=2, sort_keys=True) + "\n")
+    check(runs)
+    print("Handoff: 4 Blood histories, 3 independent WALs, 4 SIGKILLs, AC and ABC.")
