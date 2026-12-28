@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Change only the reply to leader 1's duplicate vote on a real handoff."""
+"""Exercise complete and interrupted pipe replies during a real handoff."""
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 
 
 WRONG = "ok [[65],[66]]"
@@ -14,6 +16,7 @@ WRONG = "ok [[65],[66]]"
 def relay(binary):
     if sys.argv[2] != "1":
         os.execv(binary, [binary, *sys.argv[1:]])
+    fault = os.environ["QUORUM_FAULT"]
     with subprocess.Popen([binary, *sys.argv[1:]], text=True,
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE) as leader:
         try:
@@ -24,39 +27,74 @@ def relay(binary):
                 if request.startswith("publish ") and json.loads(request[8:])["id"] == 1:
                     assert response == "unavailable\n"
                     break
+                if fault == "split" and request == "propose 1 B\n":
+                    print(response[:3], end="", flush=True)
+                    time.sleep(0.05)
+                    response = response[3:]
                 print(response, end="", flush=True)
             else:
                 return
         finally:
             leader.kill()
-    print(WRONG, flush=True)
+    if fault in ("wrong", "split"):
+        print(WRONG, flush=True)
+    elif fault == "partial":
+        # Finish after the original deadline but before a renewed one.
+        print(response[:2], end="", flush=True)
+        time.sleep(5)
+        print(response[2:7], end="", flush=True)
+        time.sleep(8)
+        print(response[7:], end="", flush=True)
+    elif fault == "silent":
+        time.sleep(13)
+    else:
+        assert fault == "eof"
 
 
-def challenge(root):
+def challenge(root, fault):
+    root.mkdir()
     proxy = Path(__file__).resolve()
     driver = proxy.parents[1] / "quorum_process.py"
+    start = time.monotonic()
     result = subprocess.run(
         [sys.executable, "-I", driver, proxy], cwd=root, text=True, capture_output=True,
-        env=dict(os.environ, QUORUM_BINARY=str(Path(sys.argv[1]).resolve())), timeout=30,
+        env=dict(os.environ, QUORUM_BINARY=str(Path(sys.argv[1]).resolve()), QUORUM_FAULT=fault),
+        timeout=30,
     )
-    error = (WRONG, "unavailable")
-    assert result.returncode == 1 and f"AssertionError: {error!r}" in result.stderr, result
+    elapsed = time.monotonic() - start
+    assert result.returncode == 1, result
     evidence = root / "target/evidence"
     assert not (evidence / "quorum-process.json").exists()
     failure = json.loads((evidence / "quorum-process-failure.json").read_text())
-    assert failure["error"] == repr(AssertionError(error))
     assert (failure["schedule"], failure["sync"], failure["reply"]) == ("one-drop", "one", "drop")
-    assert failure["histories"] == {"one-drop": [["send1", ["A"]], ["sync1", ["A", "B"]]]}
+    assert failure["histories"] == {"one-drop": [["send1", ["A"]], ["sync1", ["A", "B"]]]}, (
+        fault, elapsed, failure["histories"], failure["error"])
     proposal, duplicate = failure["traffic"]["one-drop"][-2:]
     assert proposal["request"] == "propose 1 B" and proposal["member"] == 1
     assert duplicate["request"] == "publish " + proposal["response"]
-    assert duplicate["member"] == 1 and duplicate["response"] == WRONG
-    print("Handoff: rejected duplicate vote success and retained the failing exchange.")
+    assert duplicate["member"] == 1
+    if fault in ("wrong", "split"):
+        error = AssertionError((WRONG, "unavailable"))
+        assert duplicate["response"] == WRONG
+    elif fault in ("partial", "silent"):
+        error = TimeoutError(duplicate["request"])
+        assert duplicate["response"] == ("unavail" if fault == "partial" else None)
+        assert 10 <= elapsed < 13, elapsed
+    else:
+        error = AssertionError(("missing reply", duplicate["request"], ""))
+        assert duplicate["response"] is None
+    assert failure["error"] == repr(error), failure
+    assert f"{type(error).__name__}: {error}" in result.stderr, result
 
 
 if __name__ == "__main__":
     if len(sys.argv) == 4:
         relay(os.environ["QUORUM_BINARY"])
     else:
-        with tempfile.TemporaryDirectory() as root:
-            challenge(Path(root))
+        with tempfile.TemporaryDirectory() as root, ThreadPoolExecutor(max_workers=2) as pool:
+            cases = [pool.submit(challenge, Path(root) / fault, fault)
+                     for fault in ("wrong", "split", "eof", "silent", "partial")]
+            for case in cases:
+                case.result()
+        print("Handoff: rejected duplicate vote success and retained the failing exchange.")
+        print("Handoff: split reply, unanswered EOF, silent and partial reply timeouts checked.")
