@@ -1,119 +1,119 @@
-# PostgreSQL 18.7 の拡張問い合わせとポータル
+# Extended queries and portals in PostgreSQL 18.7
 
-**最終行を受け取った時点でも、問い合わせは中断中のことがあります。** クライアントが指定した件数にちょうど達すると、次の行がなくても `PortalSuspended` が返ります。結果を読み切ったか、変更が確定したかは別々に判定します。
+**A query can still be suspended after the client receives the last row.** When the server returns exactly the number of rows the client requested, it sends `PortalSuspended` even if there are no more rows. Check separately whether the client has read the entire result and whether the changes have committed.
 
-[受け入れ条件の AEL](../.ael/portals.k) ／ [実機で照合するメッセージ列](../formal/postgres/portals.py) ／ [既存のセッション仕様](../.ael/sessions.k)
+[AEL acceptance criteria](../.ael/portals.k) · [Message sequences checked against PostgreSQL](../formal/postgres/portals.py) · [Existing session specification](../.ael/sessions.k)
 
-## 1. 3行を分けて読む
+## 1. Reading three rows in batches
 
-`Parse` で次の SQL に名前 `q` を付けます。`Bind` で作るポータル `p` は、実行に使う値、結果の形式、次に読む位置を保持します。
+Use `Parse` to name the following statement `q`. `Bind` creates portal `p`, which holds the values for execution, the result formats, and the position of the next row to read.
 
 ```sql
 SELECT n FROM (VALUES (1),(2),(3)) AS t(n) ORDER BY n
 ```
 
-明示的なトランザクションを開始せず、表の各行で応答を読み終えてから次の行を送ります。括弧内の最後の数字は Execute で要求する最大行数です。
+Start without an explicit transaction. For each row of the table, read all the responses before sending the next group of messages. The last number in each Execute request is the maximum row count.
 
-| 送信順 | 受信順 |
+| Messages sent in order | Responses received in order |
 | --- | --- |
 | Parse(q) → Bind(p, q) → Execute(p, 2) → Flush | ParseComplete → BindComplete → DataRow(1) → DataRow(2) → PortalSuspended |
 | Execute(p, 1) → Flush | DataRow(3) → PortalSuspended |
 | Execute(p, 1) → Execute(p, 0) → Sync | CommandComplete(SELECT 0) → CommandComplete(SELECT 0) → ReadyForQuery(I) |
 
-- 最後の行を含む回でも、上限に達した場合は完了タグが付きません。読み切った後の Execute でも先頭には戻りません。
-- 2回目を上限2件または無制限の0に変えると、3行目に続いてその場で `SELECT 1` が返ります。最初から0なら3行と `SELECT 3` です。タグの件数は完了した回に送った行数です。
-- Execute 自体は列情報を送りません。Flush に専用の応答はなく、Sync を送る前にそれまでの応答を読めます。
+- When a batch reaches the limit, it has no completion tag, even if it contains the last row. Further Execute requests on an exhausted portal do not rewind it.
+- If the second request uses a limit of 2 or 0 (unlimited), the server returns `SELECT 1` immediately after the third row. With a limit of 0 from the start, it returns three rows and `SELECT 3`. The tag counts only the rows sent by the Execute that completed the query.
+- Execute itself sends no column metadata. Flush has no response of its own and lets the client read all responses so far before sending Sync.
 
-### INSERT RETURNING の完了タグと保存行数
+### INSERT RETURNING completion tags and stored rows
 
-一時表に `INSERT INTO events VALUES (1),(2),(3) RETURNING 1` を実行します。返す値を定数にして、挿入順が結果の順序を保証するとは仮定しません。
+Run `INSERT INTO events VALUES (1),(2),(3) RETURNING 1` on a temporary table. Returning a constant avoids assuming that insertion order determines result order.
 
-| 最初の Execute | 次の操作と応答 | Sync 成功後に増えた行 |
+| First Execute | Next action and response | Rows added after a successful Sync |
 | --- | --- | --- |
-| 上限1件で1行、中断 | 無制限で2行、`INSERT 0 2` | 1、2、3 |
-| 上限3件で3行、中断 | 無制限で0行、`INSERT 0 0` | 1、2、3 |
-| 上限1件で1行、中断 | 別のポータルで件数を確認後、Close で CloseComplete | 1、2、3 |
+| Limit 1, one row, suspended | Unlimited, two rows, `INSERT 0 2` | 1, 2, 3 |
+| Limit 3, three rows, suspended | Unlimited, zero rows, `INSERT 0 0` | 1, 2, 3 |
+| Limit 1, one row, suspended | Count rows through another portal, then send Close and receive CloseComplete | 1, 2, 3 |
 
-1回目の挿入を確定し、同じ文をもう一度実行して1行だけ受け取ると、同じ接続からは **Close 前に既に6行** 見えます。残りの結果を破棄して確定しても、再読した値は 1、1、2、2、3、3 です。
+Commit the first insert, execute the same statement again, and receive just one row. The same connection can already see **six rows before Close**. Discard the remaining results and commit. Reading the values again yields 1, 1, 2, 2, 3, 3.
 
-## 2. Flush までに成功しても取り消される例
+## 2. Rolling back a change that succeeded before Flush
 
-主キー付きの空の一時表に対して `INSERT INTO events VALUES($1)` を準備します。各段階で同じ接続を使います。
+Prepare `INSERT INTO events VALUES($1)` against an empty temporary table with a primary key. Use the same connection throughout.
 
-1. 値1を Bind → Execute → Flush すると、BindComplete と `INSERT 0 1` を読めます。ReadyForQuery は届きません。
-2. 同じ1を Bind → Execute → Flush すると、BindComplete に続いて ErrorResponse（SQLSTATE `23505`）が届きます。
-3. 値2の Bind → Execute → 準備済み文の Close → Sync を送ります。Sync より前の操作は飛ばされ、応答は ReadyForQuery(I) だけです。
-4. 残っている準備済み文に3を渡して実行し、同じ送信単位で全行を読むと3だけが返ります。1は取り消され、2は実行されていません。Sync は ReadyForQuery(I) を返します。
+1. Send Bind → Execute → Flush with the value 1. The server returns BindComplete and `INSERT 0 1` without ReadyForQuery.
+2. Send Bind → Execute → Flush with 1 again. The server returns BindComplete followed by ErrorResponse (SQLSTATE `23505`).
+3. Send Bind with 2 → Execute → Close the prepared statement → Sync. The server skips everything before Sync and returns only ReadyForQuery(I).
+4. Execute the still-open prepared statement with 3 and read all rows in the same batch. Only 3 comes back. The server rolled back 1 and skipped the insert of 2. Sync returns ReadyForQuery(I).
 
-明示的なトランザクションでは正常時の Sync は `T`、エラー後は `E` を返します。`E` のまま再度 Sync しても `E` が続きます。下記の SAVEPOINT の例では `ROLLBACK TO` で `T` に復帰します。
+In an explicit transaction, Sync returns `T` on success and `E` after an error. Sending Sync again in state `E` leaves the connection in `E`. The SAVEPOINT example below uses `ROLLBACK TO` to return to `T`.
 
-## 3. 準備済み文とポータルの寿命
+## 3. Prepared statement and portal lifetimes
 
-| 操作 | 準備済み文 | ポータル |
+| Operation | Prepared statements | Portals |
 | --- | --- | --- |
-| 無名 Parse | 無名の文を置換 | 元の文に結び付けた無名・名前付きの両方を続行可能 |
-| 無名 Bind | そのまま | 無名だけを置換し、名前付きの読み取り位置を維持 |
-| 明示的なブロック内で空文字の Simple Query | 無名の文が消える | EmptyQueryResponse → ReadyForQuery(T) の後も無名を再開可能 |
-| 同じブロック内で Simple Query の `SAVEPOINT s` | 無名が消え、名前付きが残る | 無名が消え、名前付きが残る |
-| 正常な明示的ブロック内の Sync | 維持 | `T` を返し、中断位置を維持 |
-| 暗黙の確定、または拡張問い合わせで COMMIT・ROLLBACK | 無名も名前付きも再度 Bind 可能 | 中断中でもどちらも終了 |
+| Unnamed Parse | Replaces the unnamed statement | Both unnamed and named portals bound to the original statement can resume |
+| Unnamed Bind | Unchanged | Replaces only the unnamed portal and preserves the positions of named portals |
+| Empty Simple Query string in an explicit transaction block | Removes the unnamed statement | The unnamed portal can resume after EmptyQueryResponse → ReadyForQuery(T) |
+| Simple Query containing `SAVEPOINT s` in the same block | Removes the unnamed statement and keeps named statements | Removes the unnamed portal and keeps named portals |
+| Sync in an explicit transaction block with no errors | Preserved | Returns `T` and preserves suspended positions |
+| Implicit commit, or COMMIT or ROLLBACK via the extended protocol | Both unnamed and named statements can be bound again | Closes both kinds of portals, even when suspended |
 
-トランザクション終了の試験では、別名の文とポータルで COMMIT または ROLLBACK を実行します。Simple Query による無名オブジェクトの置換と、トランザクション終了の効果を区別できます。
+The transaction-end tests execute COMMIT or ROLLBACK through a separately named statement and portal. This isolates the effect of ending the transaction from the replacement of unnamed objects by Simple Query.
 
-- 文とポータルに同じ名前 `q` を使えます。1行目で中断し、文だけを Close して同名の `SELECT 9` を Parse しても、元のポータルは2、3を返します。ポータルも Close して新しい文を Bind すると9を返します。どちらも Close を繰り返すと毎回 CloseComplete が返ります。
-- 完了済みでも Close 前の名前付きポータルに重ねて Bind すると `42P03` です。存在しないポータルの Describe・Execute は `34000`、存在しない文の Describe・Bind は `26000` です。
-- SAVEPOINT 前に作った outer と、その後に作った inner で各1行読みます。`ROLLBACK TO` すると outer の次は2、inner は `34000` です。Sync → `ROLLBACK TO` で復帰して inner を作り直し、1行目で中断して RELEASE すると、inner は2、3を、outer は3を返します。
+- A statement and a portal can share the name `q`. Suspend the portal after the first row, Close only the statement, and Parse `SELECT 9` under the same name. The original portal still returns 2 and 3. Close the portal as well and Bind the new statement to get 9. Repeated Close requests for either object return CloseComplete each time.
+- Binding over an existing named portal before Close returns `42P03` even if execution has completed. Describe or Execute on a missing portal returns `34000`. Describe or Bind on a missing statement returns `26000`.
+- Create a portal named outer before a SAVEPOINT and another named inner after it. Read one row from each. After `ROLLBACK TO`, outer returns 2 next and inner returns `34000`. Recover with Sync → `ROLLBACK TO`, recreate inner, suspend it after its first row, and issue RELEASE. Now inner returns 2 and 3, and outer returns 3.
 
-## 4. Describe の列情報と形式
+## 4. Column metadata and formats in Describe
 
-`SELECT $1::int AS k, $2::text AS v, $3::bytea AS b` では次の順に照合します。
+For `SELECT $1::int AS k, $2::text AS v, $3::bytea AS b`, check the following sequence.
 
-1. Parse → Describe(文) → Flush に対して ParseComplete → ParameterDescription(23, 25, 17) → RowDescription が届きます。列名は k、v、b、型長は 4、−1、−1 です。
-2. Bind → Describe(ポータル) に対して BindComplete → RowDescription が届きます。パラメータ型の通知は付きません。ポータルごとに指定した形式で、同じ文の再 Describe は全列テキストのままです。
-3. 形式コードは0がテキスト、1がバイナリです。指定なしは全列0、1個なら全列共通、列数分なら列ごとに適用します。入力と出力を独立に切り替えます。例えばテキストの `-42` と `\x00ff` はバイナリでは `ff ff ff d6` と `00 ff` です。逆方向も照合します。
-4. 形式を (1, 0, 1) にしたポータルで −42、「日本語」、`00 ff` を読み、中断中に別のポータルで7、空文字、NULLを読みます。元のポータルを Describe し直しても形式と位置が保たれます。長さ −1 は NULL、長さ0は空の値です。
+1. Parse → Describe(statement) → Flush yields ParseComplete → ParameterDescription(23, 25, 17) → RowDescription. The column names are k, v, b and the type lengths are 4, −1, −1.
+2. Bind → Describe(portal) yields BindComplete → RowDescription without parameter type information. Each portal reports its own formats. Describing the same statement again still reports text for every column.
+3. Format code 0 means text and 1 means binary. Omitting the codes selects 0 for all columns. One code applies to all columns, and one code per column sets each individually. Switch input and output formats independently. For example, the text values `-42` and `\x00ff` become `ff ff ff d6` and `00 ff` in binary. Check the reverse direction as well.
+4. Read −42, “日本語”, and `00 ff` through a portal with formats (1, 0, 1). While it is suspended, read 7, an empty string, and NULL through another portal. Describing the original portal again preserves its formats and position. A length of −1 denotes NULL and a length of 0 denotes an empty value.
 
-一時表 `items(id int, label varchar(5))` から `SELECT label AS renamed, id + 1 AS computed, id FROM items` を実行した場合、行がなくても以下の列情報を返します。表の OID は同じ接続で `'items'::regclass::oid` から取得して照合します。
+Given the temporary table `items(id int, label varchar(5))`, run `SELECT label AS renamed, id + 1 AS computed, id FROM items`. The server returns the following metadata even when the table has no rows. Check the table OID against `'items'::regclass::oid` on the same connection.
 
-| 列 | 表 OID | 表の列番号 | 型 OID | 型長 | 型修飾子 | 形式 |
+| Column | Table OID | Table column number | Type OID | Type length | Type modifier | Format |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| renamed | items の OID | 2 | 1043 | −1 | 9 | 0 |
+| renamed | OID of items | 2 | 1043 | −1 | 9 | 0 |
 | computed | 0 | 0 | 23 | 4 | −1 | 0 |
-| id | items の OID | 1 | 23 | 4 | −1 | 0 |
+| id | OID of items | 1 | 23 | 4 | −1 | 0 |
 
-### 空の問い合わせ、0列、0行の区別
+### Empty queries, zero columns, and zero rows
 
-| SQL | ポータルの Describe | Execute |
+| SQL | Describe(portal) | Execute |
 | --- | --- | --- |
-| 空文字 | NoData | EmptyQueryResponse |
+| Empty string | NoData | EmptyQueryResponse |
 | `CREATE TEMP TABLE empty(i int)` | NoData | CommandComplete(CREATE TABLE) |
-| `SELECT` | RowDescription(0列) | DataRow(0列) → CommandComplete(SELECT 1) |
-| `SELECT 1 AS n WHERE false` | RowDescription(整数1列) | CommandComplete(SELECT 0) |
+| `SELECT` | RowDescription(0 columns) | DataRow(0 columns) → CommandComplete(SELECT 1) |
+| `SELECT 1 AS n WHERE false` | RowDescription(1 integer column) | CommandComplete(SELECT 0) |
 
-パラメータのない文を Describe した場合も、先頭に件数0の ParameterDescription が付きます。
+Describing a statement without parameters still returns ParameterDescription with a count of zero first.
 
-## 検証の範囲
+## Verification scope
 
-[検証用クライアント](../formal/postgres/portals.py) は `ZDB_REFERENCE_SOCKET` が指す一時 PostgreSQL 18.7 の Unix ソケットにだけ接続します。テストごとに新しいプロトコル 3.0 の接続を開き、起動後の応答の種類、順番、内容と、終了時に余分な応答がないことを検査します。エラーの照合対象は SQLSTATE です。既存の [libpq 試験](../formal/postgres/extended.py) と併せて確認します。
+The [test client](../formal/postgres/portals.py) connects only to the temporary PostgreSQL 18.7 instance through the Unix socket specified by `ZDB_REFERENCE_SOCKET`. Each test opens a fresh protocol 3.0 connection, checks the types, order, and contents of responses after startup, and checks for extra responses at the end. For errors, it compares SQLSTATEs. Run these checks alongside the existing [libpq tests](../formal/postgres/extended.py).
 
-[TLA+モデル](../formal/Portals.tla)では、明示的なトランザクション内で名前付きSELECTポータル2個、各3行、取得上限0〜4、SAVEPOINTを1段に限定します。Bind、Execute、Close、Sync、SAVEPOINT、ROLLBACK TO、RELEASE、トランザクション終了の成功する操作を組み合わせ、取得位置、中断の有無、破棄される範囲を検査します。例えば、残り3行を上限3件で取得して完了とする誤った規則は、Bind直後のExecuteで反例になります。読み飛ばしとエラー回復は[別のモデル](../formal/Extended.tla)に分けています。
+The [TLA+ model](../formal/Portals.tla) covers two named SELECT portals with three rows each in an explicit transaction, fetch limits of 0–4, and one level of SAVEPOINT. It combines successful Bind, Execute, Close, Sync, SAVEPOINT, ROLLBACK TO, RELEASE, and transaction-end operations to check fetch positions, suspension, and which portals get discarded. For example, a rule that treats fetching exactly three remaining rows with a limit of three as completion produces a counterexample on the first Execute after Bind. A [separate model](../formal/Extended.tla) covers skipped messages and error recovery.
 
-ここで固定したのは比較元の挙動です。Blood サーバーとの比較、認証方式の交渉、非同期通知、通信障害は対象外です。
+These tests establish reference behavior. Comparison with the Blood server, authentication negotiation, asynchronous notifications, and network failures are outside their scope.
 
-## 分割取得と権限の失効
+## Batched reads and loss of authorization
 
-これはZerolithのブランチと認証情報に適用する追加条件です。PostgreSQL実機で確認した通信順とは区別します。
+The following additional requirements apply to Zerolith branches and credentials. They are separate from the message sequences observed on PostgreSQL.
 
-1. 3行ある結果に対して `Execute(p, 2)` を実行します。1行目を送った後で権限が失効しても、2行目まで返し、`PortalSuspended` で中断します。
-2. 続く `Execute(p, 1)` は3行目を返す前に拒否します。失効前にパイプラインで届いていても、実行開始が期限以降なら同じです。残り0行で完了タグだけを取得する場合も再確認します。
-3. 最初から `Execute(p, 0)` が実行中なら、その1回で残りをすべて返せます。失効後に新しく `Execute(p, 0)` を始めることはできません。
+1. Run `Execute(p, 2)` on a three-row result. If authorization expires after the first row is sent, return the second row as well and suspend with `PortalSuspended`.
+2. Reject the next `Execute(p, 1)` before returning the third row. This also applies to a pipelined request received before expiry if execution starts at or after expiry. Recheck authorization even when zero rows remain and the client only needs the completion tag.
+3. If `Execute(p, 0)` is already running, it can return all remaining rows in that request. A new `Execute(p, 0)` cannot start after expiry.
 
-SQLの `FETCH` も要求ごとに再確認します。`Flush` で処理済みの応答を送ることや、`Sync` で通信を同期することは追加取得の許可にはなりません。書き込みは結果を取得済みでもコミット時に権限を再確認します。
+Recheck authorization for each SQL `FETCH` request as well. Sending buffered responses with `Flush` or synchronizing the protocol with `Sync` grants no permission to fetch additional rows. For writes, recheck authorization at commit even if the client has already received the results.
 
-## ローカル接続を実装する前の比較
+## Reference checks before implementing local connections
 
-`nix develop -c python3 -I formal/postgres/local_server.py` は、空の `main` を使い、PostgreSQL 18.7 でデモの一括投入と重複時の取り消しを確認します。同じ接続で16件の Simple Query を送り、空文字・NULL・日本語、構文エラー、途中の COMMIT、失敗した取引と回復を照合します。未確定の追加行を読み取ってから切断し、再接続で確定した2行だけが見え、切断前と同じ主キーを追加して取り消せることを確認します。比較器は列値の取り違えや取引状態の誤りなど12件の負例を拒否します。
+`nix develop -c python3 -I formal/postgres/local_server.py` starts with an empty `main` and checks the demo's batch insert and rollback on duplicate keys against PostgreSQL 18.7. It sends 16 Simple Query messages over the same connection and compares empty strings, NULLs, Japanese text, syntax errors, a mid-batch COMMIT, failed transactions, and recovery. It reads an uncommitted insert and disconnects. On reconnect, it verifies that only the two committed rows are visible and that it can insert the same primary key used before disconnection and roll back. The comparator rejects 12 negative cases, including swapped column values and incorrect transaction states.
 
-続けて psql 18.7 の `\bind` で追加、検索、更新、削除を実行します。重複キーの `23505` を SAVEPOINT で回復し、それより前の変更が確定したことと、`\d` の列・制約・索引の表示を照合します。操作対象外の2行目が最後まで変わらないことも確認します。ここでの合格は参照機の記録に限ります。Blood の起動、認証、再起動とほかのクライアントは別途検証します。
+Next, the test uses `\bind` in psql 18.7 to insert, query, update, and delete rows. It recovers from a duplicate key error (`23505`) using a SAVEPOINT, checks that earlier changes committed, and verifies the columns, constraints, and indexes displayed by `\d`. It also checks that the second row, which the operations leave untouched, stays unchanged throughout. A pass here covers only the reference server's recorded behavior. Blood startup, authentication, restarts, and other clients require separate verification.
 
-同じコマンドで[通信記録](../formal/postgres/simple_frames.py)も検査します。別の接続で長さの途中と日本語の途中で送信を分け、続く Query をまとめて送ります。14件の応答順、カタログと照合した表ごとの OID、列番号、各 Query の末尾に1回だけ届く ReadyForQuery を確認し、12件の誤応答を拒否します。
+The same command also checks the [wire traces](../formal/postgres/simple_frames.py). On a separate connection, the test splits writes within a length field and within a Japanese character, then sends subsequent Query messages together. It checks the response sequence for 14 cases, each table's OID against the catalog, column numbers, and exactly one ReadyForQuery at the end of each Query. It rejects 12 incorrect responses.

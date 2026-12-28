@@ -227,6 +227,48 @@ def restore_lineage(refs, position, end):
     return receipt + hashlib.sha256(receipt).digest()
 
 
+def staged_lineage(root, files, points):
+    refs = publication(root / "receipts", files, points[12])
+    receipt = restore_lineage(refs, 12, points[12][1])
+    linked = b"ZAL4" + receipt[4:-32] + bytes(range(32))
+    linked += hashlib.sha256(linked).digest()
+    db = root / "staged-lineage"
+    stage(db, files, points[12])
+    log = db / WAL.parent
+    name = ".lineage.v3.blood-tmp-7-8"
+    for record in (receipt, linked):
+        for partial in (b"ZAL", record[:17], record, bytes(len(record))):
+            (log / name).write_bytes(partial)
+            invoke(db, "inspect", cases["edit"])
+            compare("never promote scratch", (log / "lineage.v3").exists(), False)
+        (log / name).unlink()
+        (log / "lineage.v3").write_bytes(record)
+        invoke(db, "inspect", cases["edit"])
+        (log / "lineage.v3").unlink()
+
+    # Recovery must refuse the mixed namespace before repairing a torn
+    # tail, collecting another log or discarding the interrupted upload.
+    (db / WAL).write_bytes((db / WAL).read_bytes() + files[WAL][points[12][1]:][:3])
+    scratch = db / ".archive-v2"
+    scratch.mkdir()
+    (scratch / "marker").write_bytes(b"preserve")
+    retired = db / "log2-0"
+    retired.mkdir()
+    for directory, key, bad in [
+        (log, name, b"ZAL2"), (retired, name, b"ZAL1"),
+        (log, name, receipt[:4] + bytes(32)),
+        (log, name, bytes(32) + b"ZAL1"),
+        (log, name + "-extra", receipt), (log, ".lineage.blood-tmp-7-8", receipt),
+        (log, "lineage.v3", receipt[:17]), (retired, "lineage.v3", linked[:172]),
+    ]:
+        path = directory / key
+        path.write_bytes(bad)
+        before = contents(db)
+        invoke(db, "inspect")
+        compare("preserve mixed lineage", contents(db), before)
+        path.unlink()
+
+
 def host_cases(root, files, points, plans):
     for position, stop in sorted(plans):
         work = root / f"host-{position}-{stop}"
@@ -308,9 +350,32 @@ def legacy_staging(root, files, points):
         compare("original input " + key, obj.read_bytes(), legacy)
         obj.write_bytes(data)
     wal = refs[2][0]
+    # The next frame is not part of the selected publication. Its CRC
+    # cannot invalidate a complete cut, but a foreign format is forbidden.
+    original = wal.read_bytes()
+    for offset in (56, len(original) - end - 1):
+        data = bytearray(original)
+        data[end + offset] ^= 1
+        wal.write_bytes(data)
+        selected = root / f"unpublished-{offset}"
+        selected.mkdir(mode=0o700)
+        result = subprocess.run(request(selected, refs, 12, end), capture_output=True, timeout=10)
+        compare("surplus CRC", (result.returncode, result.stdout), (0, b"restored 12\n"))
+        compare("only selected WAL", (selected / "db.v2" / WAL).read_bytes(), original[:end])
+        compare("archive intact", wal.read_bytes(), data)
+        restored(selected / "db.v2", 12)
+    wal.write_bytes(original)
     wal.write_bytes(wal.read_bytes() + stale)
     refused(request(dest, refs, 12, end))
     compare("mixed surplus frames", list(dest.iterdir()), [])
+    combined = len(original) - end + len(stale)
+    for size in (0, 75, 0xffffffff, combined, combined + 1):
+        data = bytearray(original + stale)
+        data[end + 52:end + 56] = size.to_bytes(4, "little")
+        wal.write_bytes(data)
+        refused(request(dest, refs, 12, end))
+        compare("invalid surplus length", list(dest.iterdir()), [])
+        compare("preserve malformed archive", wal.read_bytes(), data)
 
     # The inherited checkpoint is a valid publication with an empty WAL.
     checkpoint = contents(db)
@@ -406,6 +471,7 @@ if __name__ == "__main__":
         damaged = damage(root, files, points)
         compare("reached", (kills, damaged), (4, 4))
         controls(root, files, points)
+        staged_lineage(root, files, points)
         legacy_staging(root, files, points)
         host_cases(root, files, points, plans)
         rejected = host_faults(root, files, points)

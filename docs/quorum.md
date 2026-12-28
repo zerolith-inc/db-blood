@@ -1,39 +1,39 @@
-# 3 台の WAL とリーダー交代
+# WAL replication across three nodes and leader changes
 
-**過半数で合意した履歴は、公開前や応答前にリーダーが停止しても残します。** `ha_s3` では、同じデータベースの全ブランチで履歴の順序を共有します。1 台だけが残った場合は書き込みの成功応答も最新状態の読み取りも止めます。S3 への転送完了や、同じ 1 台からの複数の応答は過半数に数えません。
+**History agreed on by a majority survives even if the leader stops before publishing it or sending a response.** In `ha_s3`, all branches of a database share a single history order. If only one node remains, the system stops acknowledging writes and serving reads of the latest state. Neither a completed S3 upload nor multiple responses from the same node count toward a majority.
 
-[受け入れ条件 `replicated_quorum_cases`](../.ael/quorum.k) は、[コミットと復旧](../.ael/commit.k) のうち、永続化、合意、公開、成功応答と切替の順序を扱います。ここでの読み取りは新しく取得する最新のスナップショットです。取得済みのスナップショットや過去の時点を指定した読み取りは対象外です。
+The [`replicated_quorum_cases` acceptance criteria](../.ael/quorum.k) cover the ordering of persistence, consensus, publication, success responses, and failover in [commit and recovery](../.ael/commit.k). Each read here obtains a fresh snapshot of the latest state. Reads from existing snapshots and reads as of a specified point in the past are outside the scope of these checks.
 
-## 観測する履歴
+## Observable histories
 
-空の表に旧リーダー 1 が A、B の順で別々のトランザクションを提案し、交代後に新リーダー 2 が C を追加します。各操作で別の行を挿入し、コミット順に識別子を比較します。A、B、C はデータベース全体の履歴上の操作です。ブランチ作成に置き換えた場合は、作成と親の履歴の保持を同じ 1 操作として確認します。
+Starting with an empty table, the old leader, node 1, proposes two separate transactions, A and then B. After the leader change, the new leader, node 2, adds C. Each operation inserts a distinct row. The test compares row identifiers in commit order. A, B, and C are operations in the database-wide history. When branch creation takes the place of an insert, the test checks that creating the branch and retaining the parent's history form a single operation.
 
-| 交代時の状態 | 引き継ぐ履歴と応答 |
+| State at the leader change | History carried forward and permitted responses |
 | --- | --- |
-| A は 1 台だけに同期済み | 成功を返せません。回復時の合意で A が採用される場合と、除かれる場合があります。 |
-| A は 2 台が同じ世代で受理し同期済み。未公開 | 新リーダーは A を引き継ぎます。交代前の公開が間に合わなければ、その時点の読み取りは空でも構いません。 |
-| A を公開し、成功応答が消失 | 交代後の最新読み取りは A を含みます。タイムアウトだけで SQL を再送すると処理が重複し得ます。 |
-| A は確定。B は 1 台だけ。残る 2 台は A を採用して C を確定 | 履歴は A、C です。旧ノードの A、B を同じ長さだからと採用せず、B を取り除き C に追いつかせます。 |
-| A、B ともに過半数で確定 | 交代後は A、B を順に復旧し、その後の C を含めて A、B、C とします。 |
-| 切替の前後で全台を分断 | 新たな成功応答や最新読み取りを認めません。分断前に送信済みの応答が届くことはあります。 |
+| Only one node has synced A | No success response is allowed. Consensus during recovery may retain or discard A. |
+| Two nodes have accepted and synced A in the same generation, but A is unpublished | The new leader retains A. If the old leader did not publish A before the change, a read at that point may still return an empty result. |
+| A was published, but the success response was lost | A read of the latest state after the change includes A. Retrying SQL on a timeout alone can duplicate the operation. |
+| A committed. Only one node has B. The other two retain A and commit C. | The history is A, C. The old node's A, B has the same length, but the system discards B and brings that node up to date with C. |
+| A and B both committed by majority agreement | Recovery restores A and then B. Adding C produces A, B, C. |
+| All nodes are isolated from one another around the leader change | No new success responses or reads of the latest state are allowed. Responses sent before the partition may still arrive. |
 
-## 有限モデルでの決め方
+## How the finite model makes decisions
 
-[Quorum.tla](../formal/Quorum.tla) は固定の 3 台と 2 世代、1 回の交代を扱います。各台の `wal` は完全に同期した操作の列です。旧世代の A と B は最初から送信済みとし、各台で順に同期します。通信できる組は 3 台全部、いずれかの 2 台、または全台孤立の間で何度でも変えられます。分断後や交代後にも、遅延していた旧世代の要求が届き得ます。
+[Quorum.tla](../formal/Quorum.tla) models three fixed nodes, two generations, and one leader change. Each node's `wal` is a sequence of fully synced operations. The model starts with A and B already sent in the old generation. Each node syncs them in order. All three nodes may be connected, any single pair may be connected, or all nodes may be isolated. Connectivity may change any number of times. Delayed requests from the old generation may still arrive after a partition or a leader change.
 
-1. 候補 2 は以後の旧世代の要求を拒否する約束を永続化します。もう 1 台も同じ約束を永続化し、2 台の受理済みログから引き継ぐ列を選びます。旧世代の提案者が 1 台だけなので、両者は必ず片方が他方の先頭部分になり、長い方を採用できます。**複数世代で分岐したログを長さだけで選ぶ規則には一般化できません。**
-2. 各台は引き継いだ列を新世代の記録とともに再び永続化します。選挙に参加しなかった台の異なる末尾はこの時点で置き換えます。新リーダーは自身ともう 1 台でこの処理を終え、復旧した列を公開してから最新読み取りや C の処理を開始します。空の列でも新世代の確認が必要です。
-3. 公開には、リーダー自身と別の 1 台が同じ先頭部分を同期済みであることを求めます。最新読み取りと成功応答のたびに、その世代に応じる過半数を改めて確認し、公開した列を使います。確認と応答の許可を 1 操作にまとめ、実際の到着はモデル化しません。
+1. Candidate 2 persists a promise to reject further requests from the old generation. One other node persists the same promise. The two nodes select a sequence to carry forward from their accepted logs. The old generation has only one proposer, so one log must be a prefix of the other and the longer log is safe to choose. **This length rule does not generalize to logs that diverge across multiple generations.**
+2. Each node persists the selected sequence again along with the new generation record. This replaces any divergent tail on the node that did not participate in the election. The new leader completes this step on itself and one other node, then publishes the recovered sequence before serving reads of the latest state or processing C. Even an empty sequence requires confirmation in the new generation.
+3. Publication requires the leader and one other node to have synced the same prefix. For each read of the latest state and each success response, the leader reconfirms that a majority will respond in that generation and uses the published sequence. The model combines confirmation and authorization to respond into one operation. It does not model delivery.
 
-[検査設定](../formal/Quorum.cfg) の `PrefixSafety` と `Preserve` は、投票結果とは別に、ディスクの全 3 組から同じ先頭部分を持つ組を探します。未公開を含めて、2 台にある先頭部分の消失と交代時の取りこぼしを検出します。この比較が成立するのは上記の有限な履歴に限ります。実機で異なる世代のログを単純に数えて合意を判定することはできません。
+In the [check configuration](../formal/Quorum.cfg), `PrefixSafety` and `Preserve` examine all three pairs of disks for a common prefix independently of the vote. They detect the loss of a prefix present on two nodes, including an unpublished prefix, and any failure to carry it forward during a leader change. This comparison works only for the finite histories above. On a real system, counting logs across different generations is insufficient to establish consensus.
 
-2 台がそれぞれ A を持つとき、A、A を引き継いでも先頭の A は残ります。この重複を防ぐため、`ElectionSource` は選出時に採用した履歴が投票したどちらか 1 台の選出直前のログと一致し、以後変わらないことを検査します。`LegalHistories` は各台のログと公開済みの履歴を、空、A、A と B、C、A と C、A と B と C の 6 通りに限定して照合します。
+When two nodes each hold A, choosing A, A would still preserve the initial A. To catch this duplication, `ElectionSource` checks that the history selected at election time matches one voter's log immediately before the election and that the selection never changes. `LegalHistories` limits each node's log and the published history to six sequences. These are the empty sequence, A, (A, B), C, (A, C), and (A, B, C).
 
-`Fencing` は永続化した約束の撤回、旧世代からの追記、権限のない公開を検査します。`Responses` は応答を許可した時点の通信可能な組、世代、公開済みの履歴と応答内容を照合します。`Progress` は候補 2 が立候補済みで同じ相手と継続して通信でき、実行可能な交代・同期・公開の処理を放置し続けない場合に、最終的に C が公開され、その相手も C まで同期し、2 台で応答権限を持てることを検査します。別の 2 台で既に C を公開していた場合も追従が必要です。選挙開始や復旧時間の上限は保証しません。
+`Fencing` checks for revoked persistent promises, appends from the old generation, and unauthorized publication. `Responses` checks each response against the connectivity, generation, and published history at the instant the response was authorized. `Progress` assumes that candidate 2 has started its campaign, stays connected to the same peer, and that enabled leader change, sync, and publication steps are never postponed indefinitely. Under these conditions, it checks that C is eventually published, the peer syncs through C, and the pair gains authority to respond. The peer must catch up even if a different pair already published C. The model guarantees neither the start of an election nor a bound on recovery time.
 
-## 反例の再現
+## Reproducing a counterexample
 
-リポジトリのルートから通常の検査を実行し、一時コピーに短い方の履歴を選ぶ誤りを入れます。後半の TLC は `Preserve` 違反で停止します。
+From the repository root, run the standard check, then introduce a fault in a temporary copy that selects the shorter history. The second TLC run stops with a `Preserve` violation.
 
 ```sh
 nix develop -c bash <<'SH'
@@ -48,15 +48,15 @@ tlc -workers 1 Quorum.tla
 SH
 ```
 
-最短の反例では 2 が立候補し、1 と 3 が順に A を同期します。続いて 2 が 1 から票を得た時に、1 の A を捨てて自分の空の列を選ぶと、未公開の A が失われます。ほかに以下の誤りも個別に一時コピーで検出できます。
+In the shortest counterexample, node 2 declares its candidacy, then nodes 1 and 3 sync A in turn. When node 2 receives node 1's vote, it discards node 1's A and selects its own empty sequence, losing the unpublished A. The following faults can also be detected individually in temporary copies.
 
-| 誤り | 検出する例 |
+| Fault | Example that exposes it |
 | --- | --- |
-| 選出時に候補のログへ相手のログを連結 | 1 と 2 が A を 1 回ずつ同期すると、候補 2 が A、A を採用します。[`ElectionSource` の回帰試験](../formal/negative/rules.py)が公開前に拒否します。 |
-| `OldSync` が世代の約束を無視 | 2 が立候補した直後に旧世代の A を受理します。 |
-| `Serve` が過半数を再確認しない | 全台孤立後に 1 が空の履歴を最新として返します。 |
-| 成功応答が公開位置の代わりにローカル WAL 末尾を使う | 1 は A、B を同期、2 は A だけを同期。A の公開直後に B まで成功扱いします。 |
-| C 公開後に旧リーダー 1 の再参加を禁止 | 2 と 3 が C を公開した後、1 と 2 の通信だけが安定しても 1 は追いつかず、過半数が回復しません。 |
-| `NewSync` を無効化 | 新リーダーと相手が通信できても C を公開できない実行が続きます。 |
+| Append the peer's log to the candidate's log at election time | Nodes 1 and 2 each sync A once, and candidate 2 selects A, A. The [`ElectionSource` regression test](../formal/negative/rules.py) rejects this before publication. |
+| `OldSync` ignores the generation promise | Node 2 accepts A from the old generation immediately after declaring its candidacy. |
+| `Serve` skips the majority recheck | Node 1 returns an empty history as the latest state after all nodes become isolated. |
+| Acknowledge success through the local WAL tail instead of the published position | Node 1 syncs A and B, while node 2 syncs only A. Immediately after publishing A, node 1 also acknowledges B. |
+| Prevent old leader 1 from rejoining after C is published | After nodes 2 and 3 publish C, only the link between nodes 1 and 2 stabilizes. Node 1 never catches up, so the majority never recovers. |
+| Disable `NewSync` | Execution can continue indefinitely without publishing C even though the new leader and its peer can communicate. |
 
-この検査では、1 台の停止を通信不能として表します。[ローカル WAL の復旧](recovery-order.md) と組み合わせたプロセス再起動、投票やログの実際の同期、破損、複数候補の競合、繰り返す交代、通信中の遅延・重複応答、実際の行・索引・ブランチの復旧は、独立した保存先を持つ Blood の 3 プロセスで別途検証します。
+This check represents a stopped node as unreachable. Separate tests will use three Blood processes, each with independent storage, to verify process restarts combined with [local WAL recovery](recovery-order.md), actual syncing of votes and logs, corruption, competing candidates, repeated leader changes, delayed or duplicate responses in transit, and recovery of actual rows, indexes, and branches.

@@ -102,7 +102,7 @@ impl.Bind(ref.invariant("scope_binding")) {
         impl.file("formal/BranchExpiry.tla", purpose = "Order TTL changes, retries, pending work and retirement with a pinned reader and descendant."),
         impl.file("formal/BranchExpiry.cfg", purpose = "Check deadline boundaries, single retirement and progress under fair cleanup."),
         impl.file("pkg/executor/owner_tests.blood", purpose = "Keep simultaneous and reopened engines distinct even when their local transaction numbers and branch IDs match."),
-        impl.file("formal/AuthorityRetry.tla", purpose = "進行中の取得単位で止まり次回取得を拒否する。")
+        impl.file("formal/AuthorityRetry.tla", purpose = "Stop at the end of the current fetch and reject the next one.")
     ]
     unverified = [impl.Gap { reason = "Exercise actual SQL and API access across customer scopes, revocation, credential expiry, name reuse and recovery." }]
 }
@@ -118,6 +118,7 @@ impl.Bind(ref.invariant("request_identity")) {
         impl.file("formal/CommandReplay.cfg", purpose = "Require the original durable target before send, refuse changed name retries and distinguish lookup from replay."),
         impl.file("pkg/cli/replay_tests.blood", purpose = "Reopen private CLI journals, bind named retries to the original ID and payload, and reject missing records, mismatched context, corruption and concurrent opens."),
         impl.file("pkg/cli/database_tests.blood", purpose = "Refuse old or mixed replay journals without a write. Keep request IDs independent across databases and principals."),
+        impl.file("pkg/cli/temporary_tests.blood", purpose = "Replay a published request across an interrupted sibling write. Never replay or remove the temporary file. Refuse legacy or malformed siblings without writing."),
         impl.file("formal/Command.lean", purpose = "Recover the selected resource kind, ID and action from typed CLI routes and bodies, preserving explicit request and resource IDs."),
         impl.file("pkg/cli/command_tests.blood", purpose = "Resolve branch and snapshot selectors separately and decode CLI mutations through the management API. Preserve an explicitly assigned leading hyphen in a request ID without consuming a following flag. Reject ambiguous options, changed IDs and unsupported commands."),
         impl.file("pkg/http/frame_tests.blood", purpose = "Before management admission, deliver only one complete local HTTP/1.1 frame. Check every split of independent client requests and a UTF-8 response, exact byte counts, bounded lengths and rejection of ambiguous framing. This does not check authorization or replay."),
@@ -134,7 +135,7 @@ impl.Bind(ref.invariant("request_identity")) {
         impl.file("pkg/branches/receipt_tests.blood", purpose = "Preserve the caller, request ID, typed branch payload, version and terminal result in one record and reject malformed or truncated encodings."),
         impl.file("formal/RequestRecovery.tla", purpose = "Check a first decision and its stable retry against the submitted request through restart, retirement and name reuse."),
         impl.file("formal/RequestRecovery.cfg", purpose = "Require the original effect, response identity and durable acceptance or rejection."),
-        impl.file("formal/AuthorityRetry.tla", purpose = "元の不変IDと記録済みの決定を一度だけ使う。")
+        impl.file("formal/AuthorityRetry.tla", purpose = "Use the original immutable ID and recorded decision exactly once.")
     ]
     unverified = [impl.Gap { reason = "Replay concurrent management requests and lost responses through real recovery and failover." }]
 }

@@ -1,0 +1,150 @@
+namespace commit
+
+// Write through the existing name. A descriptor or inode check alone
+// cannot detect these substitutions.
+priv layer ReplaceFile(when: str, path: str, bytes: Vec<u8>): Events needs { std.sys.Fs } {
+    fn reached(stage: str) fails { std.sys.IoError } {
+        if stage == when { std.sys.Fs.write(path, bytes)? }
+    }
+}
+
+@tag("live")
+test "checkpoint selection rejects a replaced recovery root before staging" {
+    provide { std.sys.Host, Silent } {
+        for fault in ["foreign", "legacy", "run"] {
+            let tmp = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let root = tmp.path()
+            let journal = Journal.open(root, .Create, .{ bytes: [2; 16] })?
+            defer Journal.close(move journal)
+            journal.rotate([block(1, 7)])?
+            journal.append([42])?
+            if fault == "foreign" { publish_manifest(journal.manifest, root, .{ bytes: [3; 16] })? }
+            if fault == "legacy" { std.sys.Fs.write("$root/current.v3", std.bytes.of_str("ZJM2"))? }
+            if fault == "run" { std.sys.Fs.write("$root/run2-1-1", block(1, 8))? }
+            let before = std.sys.Fs.read("$root/current.v3")?
+            let wal_bytes = std.sys.Fs.read("$root/log2-1/wal.v2")?
+            let refused = try { journal.rotate([block(2, 42)])?; false } catch { Error.Corrupt => true, _ => ? }
+            assert refused
+            assert (try journal.tail()) is .Err(Error.Unavailable)
+            assert std.sys.Fs.read("$root/current.v3")? == before
+            assert std.sys.Fs.read("$root/log2-1/wal.v2")? == wal_bytes
+            assert !std.sys.Fs.exists("$root/log2-2")?
+            assert !std.sys.Fs.exists("$root/run2-2-2")?
+        }
+    }
+}
+
+@tag("live")
+test "checkpoint selection preserves both generations on changes at publication or collection" {
+    provide { std.sys.Host, Silent } {
+        let other = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move other)
+        let foreign = Journal.open(other.path(), .Create, .{ bytes: [3; 16] })?
+        defer Journal.close(move foreign)
+        foreign.rotate([block(1, 42)])?
+        for stage in ["sealed", "switched"] {
+            for file in ["log2-1/head.v2", "log2-0/head.v2", "log2-0/wal.v2", "log2-1/wal.v2", "run2-1-1", "current.v3"] {
+                let tmp = std.r#test.TempDir.new()?
+                defer std.r#test.TempDir.close_quiet(move tmp)
+                let root = tmp.path()
+                let journal = Journal.open(root, .Create, .{ bytes: [2; 16] })?
+                defer Journal.close(move journal)
+                journal.append([42])?
+                let before = std.sys.Fs.read("$root/current.v3")?
+                let wal_bytes = std.sys.Fs.read("$root/log2-0/wal.v2")?
+                let changed = if file == "current.v3" { std.sys.Fs.read(other.join("current.v3")?)? }
+                    else if file == "log2-0/wal.v2" {
+                        let damaged = wal_bytes.clone()
+                        damaged[wal.HEADER_SIZE + 8] = 43
+                        damaged
+                    } else if file == "log2-1/wal.v2" { wal_bytes.clone() }
+                    else if file == "run2-1-1" { block(1, 43) }
+                    else { std.sys.Fs.read(other.join("log2-1/head.v2")?)? }
+                provide { ReplaceFile(stage, "$root/$file", changed) } {
+                    let refused = try { journal.rotate([block(1, 42)])?; false } catch { Error.Unknown => true, _ => ? }
+                    assert refused
+                }
+                assert (try journal.tail()) is .Err(Error.Unavailable)
+                assert std.sys.Fs.read("$root/$file")? == changed
+                if file != "current.v3" {
+                    assert (std.sys.Fs.read("$root/current.v3")? == before) == (stage == "sealed")
+                }
+                if file != "log2-0/wal.v2" { assert std.sys.Fs.read("$root/log2-0/wal.v2")? == wal_bytes }
+                assert std.sys.Fs.exists("$root/log2-1")?
+                assert std.sys.Fs.exists("$root/run2-1-1")?
+            }
+        }
+    }
+}
+
+@tag("live")
+test "checkpoint selection rechecks the recovered root before deleting the previous WAL" {
+    provide { std.sys.Host, Silent } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let database: types.DatabaseId = .{ bytes: [2; 16] }
+        {
+            let journal = Journal.open(root, .Create, database)?
+            defer Journal.close(move journal)
+            journal.append([42])?
+            provide { StopSwitched } {
+                let stopped = try { journal.rotate([block(1, 42)])?; false } catch { Error.Unknown => true, _ => ? }
+                assert stopped
+            }
+        }
+        let previous = std.sys.Fs.read("$root/log2-0/wal.v2")?
+        provide { ReplaceFile("recovery_synced", "$root/run2-1-1", block(1, 43)) } {
+            let refused = try {
+                let journal = Journal.open(root, .Recover, database)?
+                Journal.close(move journal)
+                false
+            } catch { Error.Corrupt => true, _ => ? }
+            assert refused
+        }
+        assert std.sys.Fs.read("$root/log2-0/wal.v2")? == previous
+    }
+}
+
+priv layer ReplaceReceipt(when: str, path: str, fault: str): Events needs { std.sys.Fs } {
+    fn reached(stage: str) fails { std.sys.IoError } {
+        if stage != when { return }
+        if fault == "missing" { std.sys.Fs.remove(path)?; return }
+        let bytes = std.sys.Fs.read(path)?
+        // A different pending candidate with the correct manifest and checksum.
+        bytes[140] = 9
+        let checksum = std.crypto.sha256(bytes[..172])
+        for i in 0..32 { bytes[172 + i] = checksum[i] }
+        std.sys.Fs.write(path, bytes)?
+    }
+}
+
+@tag("live")
+test "checkpoint refuses removal or substitution of the carried proof" {
+    provide { std.sys.Host, Silent } {
+        for fault in ["substitute", "missing"] {
+            for stage in ["sealed", "switched"] {
+                let tmp = std.r#test.TempDir.new()?
+                defer std.r#test.TempDir.close_quiet(move tmp)
+                let root = tmp.path()
+                let journal = Journal.open(root, .Create, .{ bytes: [2; 16] })?
+                defer Journal.close(move journal)
+                let before = std.sys.Fs.read("$root/current.v3")?
+                save_lineage("$root/log2-0", std.crypto.sha256(before), 0, std.crypto.sha256([]),
+                    [1; 32], [2; 32], .Some([3; 32]))?
+                let prior = std.sys.Fs.read("$root/log2-0/lineage.v3")?
+                journal.append([42])?
+                let wal_bytes = std.sys.Fs.read("$root/log2-0/wal.v2")?
+                provide { ReplaceReceipt(stage, "$root/log2-1/lineage.v3", fault) } {
+                    let refused = try { journal.rotate([block(1, 42)])?; false } catch { Error.Unknown => true, _ => ? }
+                    assert refused
+                }
+                assert (try journal.tail()) is .Err(Error.Unavailable)
+                assert (std.sys.Fs.read("$root/current.v3")? == before) == (stage == "sealed")
+                assert std.sys.Fs.read("$root/log2-0/wal.v2")? == wal_bytes
+                assert std.sys.Fs.read("$root/log2-0/lineage.v3")? == prior
+            }
+        }
+    }
+}
