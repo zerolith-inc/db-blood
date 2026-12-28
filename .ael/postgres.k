@@ -74,7 +74,7 @@ impl.Bind(ref.component("postgres")) {
 
 impl.Bind(ref.invariant("sql_observations")) {
     verified_by = [
-        impl.file("formal/postgres/contention.py", purpose = "Observe PostgreSQL waits for CREATE TABLE and SELECT across DROP INDEX, including primary key names, error positions and final rows."),
+        impl.file("formal/postgres/contention.py", purpose = "Observe PostgreSQL waits for CREATE TABLE and SELECT across DROP INDEX, including primary key names, error positions and final rows. Check that a waiting DROP INDEX releases the old table before waiting on the replacement owner."),
         impl.file("formal/DropIndexOwner.tla", purpose = "Model one replacement or rollback, a waiting DROP INDEX and an optional reader of the new owner."),
         impl.file("formal/DropIndexOwner.cfg", purpose = "Check release before retry, reader exclusion and deletion under the confirmed owner's lock."),
         impl.file("formal/DataRow.lean", purpose = "Prove the four-byte length and field payload round trip, preserving NULL, empty data and arbitrary trailing bytes."),
