@@ -1,0 +1,131 @@
+namespace commit
+
+// The outer lock spans all generations. The inner Store's branch field
+// identifies the generation, independent of logical branch ids in events.
+pub linear struct Journal {
+    priv lock: std.os.Fd,
+    priv root: str,
+    priv manifest: Manifest,
+    priv store: Store,
+    priv ready: bool,
+}
+
+pub fn Journal.close(move journal: Journal) needs { std.sys.Fs } {
+    let Journal { lock, store, .. } = move journal
+    Store.close(move store)
+    std.sys.Fs.close_quiet(move lock)
+}
+
+priv fn log_id(generation: u64) -> types.BranchId {
+    let bytes: [u8; 16] = [0; 16]
+    std.bytes.store_u64_le_slice(mut bytes, 0, generation)
+    types.BranchId { bytes }
+}
+
+priv fn number(s: str) -> Option<u64> {
+    let n: Option<u64> = try std.num.parse_u64(s)
+    n
+}
+
+// Only sweep owned files in this dedicated directory. Interrupted switches
+// may leave a previous log or a staged next log alongside the selected one.
+priv fn collect(root: str, manifest: Manifest) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let live: Set<str> = Set.new()
+    for run in manifest.runs { let _ = live.insert(run_name(run)) }
+    for entry in std.sys.Fs.list(root)? {
+        let parts = entry.name.split("-")
+        if parts.len() == 3 && parts[0] == "run" && entry.kind == .File &&
+            number(parts[1]) is .Some(_) && number(parts[2]) is .Some(_) &&
+            !live.contains(entry.name) {
+            std.sys.Fs.remove("$root/${entry.name}")?
+        }
+        if parts.len() == 2 && parts[0] == "log" && entry.kind == .Dir &&
+            number(parts[1]) is .Some(g) && g != manifest.generation {
+            std.sys.Fs.remove_tree("$root/${entry.name}")?
+        }
+    }
+}
+
+pub fn Journal.open(dir: str, mode: Mode, tenant: types.TenantId, database: types.DatabaseId)
+    -> Journal needs { std.sys.Fs, Events } fails { std.sys.IoError, Error } {
+    let lock = std.sys.Fs.open(dir, .ReadNonBlockNoFollow)?
+    errdefer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+    let root = if std.sys.Fs.native_fd(lock).is_some() {
+        "/proc/self/fd/${lock.borrow().raw_fd()}/."
+    } else { dir.clone() }
+    let manifest = if mode == .Create {
+        if !std.sys.Fs.list(root)?.is_empty() { fail Error.Invalid }
+        std.sys.Fs.create_dir("$root/log-0")?
+        Manifest { generation: 0, runs: [] }
+    } else {
+        let current = load_manifest(root, tenant, database)?
+        for run in current.runs { let _ = read_run(run, root)? }
+        current
+    }
+    let store = Store.open("$root/log-${manifest.generation}", mode, tenant, database, log_id(manifest.generation))?
+    errdefer Store.close(move store)
+    if mode == .Create {
+        publish_manifest(manifest, root, tenant, database)?
+    } else {
+        // A process may have died after rename but before directory sync.
+        // Stabilize the selected name before deleting any predecessor.
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root))?
+        collect(root, manifest)?
+    }
+    Journal { lock: move lock, root, manifest, store: move store, ready: true }
+}
+
+priv fn Journal.check(journal: Journal) -> types.Snapshot fails { Error } {
+    if !journal.ready { fail Error.Unavailable }
+    journal.store.snapshot()?
+}
+
+pub fn Journal.blocks(journal: Journal) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let _ = journal.check()?
+    let blocks: Vec<Vec<u8>> = []
+    for run in journal.manifest.runs { blocks.push(read_run(run, journal.root)?) }
+    blocks
+}
+
+pub fn Journal.tail(journal: Journal) -> Vec<Vec<u8>> fails { Error } {
+    let last = journal.check()?.version.value
+    let events: Vec<Vec<u8>> = []
+    for i in 0..last {
+        let .Some(data) = journal.store.get(.{ value: i + 1 }, [])? else { fail Error.Corrupt }
+        events.push(move data)
+    }
+    events
+}
+
+pub fn Journal.append(mut journal: Journal, data: Vec<u8>)
+    needs { std.sys.Fs, Events } fails { std.sys.IoError, Error } {
+    let _ = journal.check()?
+    let _ = journal.store.write([.{ key: [], value: .Some(data.clone()) }])?
+}
+
+// The caller includes every retained dependency in blocks. A failed switch
+// fences this handle until open has resolved the durable selector.
+pub fn Journal.rotate(mut journal: Journal, blocks: Vec<Vec<u8>>)
+    needs { std.sys.Fs, Events } fails { std.sys.IoError, Error } {
+    let scope = journal.check()?
+    journal.ready = false
+    let root = journal.root.clone()
+    let next = stage_manifest(journal.manifest, root, blocks)?
+    let path = "$root/log-${next.generation}"
+    std.sys.Fs.create_dir(path)?
+    let fresh = Store.open(path, .Create, scope.tenant, scope.database, log_id(next.generation))?
+    errdefer Store.close(move fresh)
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root))?
+    if load_manifest(root, scope.tenant, scope.database)? != journal.manifest { fail Error.Corrupt }
+    try {
+        Events.reached("sealed")?
+        publish_manifest(next, root, scope.tenant, scope.database)?
+        Events.reached("switched")?
+        collect(root, next)?
+    } catch { std.sys.IoError { .. } => fail Error.Unknown }
+    let previous = std.mem.replace(mut journal.store, move fresh)
+    Store.close(move previous)
+    journal.manifest = move next
+    journal.ready = true
+}

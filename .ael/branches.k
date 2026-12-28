@@ -161,6 +161,7 @@ impl.Bind(ref.invariant("reachable_history")) {
         impl.file("formal/retained_index.py", purpose = "Compare indexed historical reads through release and compaction."),
         impl.file("formal/archive_gc.py", purpose = "削除直前に依存を再確認する。"),
         impl.file("formal/Retention.tla", purpose = "Model a grandchild relying on a deletion during WAL trimming, checkpoint publication and recovery."),
+        impl.file("pkg/commit/generation_tests.blood", purpose = "Check immutable run reuse, selector validation and repeated recovery across 38 simulated disk interruptions."),
         impl.file("formal/Retention.cfg", purpose = "Check NoResurrection across all reachable retention states.")
     ]
     unverified = [impl.Gap { reason = "Until compaction and GC exist, tests cannot rule out reclaiming a file or WAL tail needed by a grandchild." }]

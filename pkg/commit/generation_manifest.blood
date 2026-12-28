@@ -1,0 +1,106 @@
+namespace commit
+
+// current is both the atomic selector and a complete ordered run directory.
+// A run's first eight bytes are its logical id. Its physical name includes
+// the generation that first installed these exact bytes.
+@derive(Copy, Eq)
+priv struct Run {
+    origin: u64,
+    id: u64,
+    length: u64,
+    checksum: u32,
+}
+
+@derive(Eq)
+priv struct Manifest {
+    generation: u64,
+    runs: Vec<Run>,
+}
+
+priv fn run_name(run: Run) -> str {
+    "run-${run.origin}-${run.id}"
+}
+
+priv fn read_run(run: Run, root: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let data = std.sys.Fs.read_regular_bounded_nofollow("$root/${run_name(run)}", run.length)?
+    if data.len() != run.length || data.len() < 8 || std.bytes.load_u64_le(data.view_of(), 0) != run.id ||
+        wal.checksum(data.view_of()) != run.checksum { fail Error.Corrupt }
+    data.into_vec()
+}
+
+priv fn publish_manifest(manifest: Manifest, root: str, tenant: types.TenantId, database: types.DatabaseId)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("ZJM1")
+    out.push_bytes(tenant.bytes)
+    out.push_bytes(database.bytes)
+    out.push_u64_le(manifest.generation)
+    out.push_u64_le(manifest.runs.len())
+    for run in manifest.runs {
+        out.push_u64_le(run.origin)
+        out.push_u64_le(run.id)
+        out.push_u64_le(run.length)
+        out.push_u32_le(run.checksum)
+    }
+    let checksum = wal.checksum(out.view_of())
+    out.push_u32_le(checksum)
+    std.sys.Fs.write_durable("$root/current", out.view_of(), .Stable)?
+}
+
+priv fn load_manifest(root: str, tenant: types.TenantId, database: types.DatabaseId) -> Manifest
+    needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let data = std.sys.Fs.read_regular_bounded_nofollow("$root/current", std.sys.MAX_FILE_LEN)?
+    if data.len() < 56 || (data.len() - 56) % 28 != 0 { fail Error.Corrupt }
+    let bytes = data.view_of()
+    let end = data.len() - 4
+    if !std.bytes.eq(bytes[0..4], "ZJM1") || !std.bytes.eq(bytes[4..20], tenant.bytes) ||
+        !std.bytes.eq(bytes[20..36], database.bytes) || std.bytes.load_u64_le(bytes, 44) != (data.len() - 56) / 28 ||
+        wal.checksum(bytes[0..end]) != std.bytes.load_u32_le(bytes, end) { fail Error.Corrupt }
+    let generation = std.bytes.load_u64_le(bytes, 36)
+    if (generation == 0) != (data.len() == 56) { fail Error.Corrupt }
+    let runs: Vec<Run> = []
+    let ids: Set<u64> = Set.new()
+    let at = 52u64
+    while at < end {
+        let run = Run {
+            origin: std.bytes.load_u64_le(bytes, at),
+            id: std.bytes.load_u64_le(bytes, at + 8),
+            length: std.bytes.load_u64_le(bytes, at + 16),
+            checksum: std.bytes.load_u32_le(bytes, at + 24),
+        }
+        if run.origin == 0 || run.origin > generation || !ids.insert(run.id) ||
+            run.length < 8 || run.length > std.sys.MAX_FILE_LEN { fail Error.Corrupt }
+        runs.push(run)
+        at = at + 28
+    }
+    Manifest { generation, runs }
+}
+
+priv fn stage_manifest(manifest: Manifest, root: str, blocks: Vec<Vec<u8>>) -> Manifest
+    needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    if blocks.is_empty() || manifest.generation == std.u64.MAX { fail Error.Invalid }
+    let generation = manifest.generation + 1
+    let previous: Map<u64, Run> = Map.new()
+    for run in manifest.runs { previous.insert(run.id, run) }
+    let runs: Vec<Run> = []
+    let ids: Set<u64> = Set.new()
+    for block in blocks {
+        if block.len() < 8 || block.len() > std.sys.MAX_FILE_LEN { fail Error.Invalid }
+        let id = std.bytes.load_u64_le(block, 0)
+        if !ids.insert(id) { fail Error.Invalid }
+        let run = Run { origin: generation, id, length: block.len(), checksum: wal.checksum(block) }
+        if previous.get_cloned(id) is .Some(old) {
+            if old.length == run.length && old.checksum == run.checksum && read_run(old, root)? == block {
+                runs.push(old)
+                continue
+            }
+        }
+        let fd = std.sys.Fs.open("$root/${run_name(run)}", .CreateNew)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, block)?
+        std.sys.Fs.sync(fd, .Stable)?
+        if read_run(run, root)? != block { fail Error.Corrupt }
+        runs.push(run)
+    }
+    Manifest { generation, runs }
+}
