@@ -28,8 +28,11 @@ def wal(packet):
 
 
 class Member:
-    def __init__(self, stack, root, number, recover=False):
+    def __init__(self, stack, root, number, traffic, recover=False):
         path = root / str(number)
+        self.number = number
+        self.traffic = traffic
+        traffic.append(dict(member=number, directory=str(path), recover=recover))
         if not recover:
             path.mkdir()
         self.process = stack.enter_context(subprocess.Popen(
@@ -45,15 +48,19 @@ class Member:
         self.process.wait(timeout=10)
 
     def send(self, command):
+        exchange = dict(member=self.number, request=command, response=None)
+        self.traffic.append(exchange)
         self.process.stdin.write(command + "\n")
         self.process.stdin.flush()
         out = self.process.stdout
         if not select.select([out], [], [], 10)[0]:
             raise TimeoutError(command)
         line = out.readline()
+        if line:
+            exchange["response"] = line.rstrip("\n")
         if not line.endswith("\n"):
             raise AssertionError(("missing reply", command, line))
-        return line.rstrip("\n")
+        return exchange["response"]
 
     def serve(self, command, peer=None, replay=None):
         # Only the current pair can exchange new probes. While partitioned
@@ -77,13 +84,11 @@ def denied(result):
     return []
 
 
-def schedule(stack, root, sync, reply):
-    trace = []
-
+def schedule(stack, root, sync, reply, trace, traffic):
     def record(name, value):
         trace.append([name, value])
 
-    one, two, three = (Member(stack, root, i) for i in (1, 2, 3))
+    one, two, three = (Member(stack, root, i, traffic) for i in (1, 2, 3))
 
     def install(leader, promise):
         choice = leader.send("adopt " + promise)
@@ -114,7 +119,7 @@ def schedule(stack, root, sync, reply):
     record("promise3", json.loads(three.send("promise 2 2"))["epoch"])
     three.process.kill()
     require(three.process.wait(timeout=10), -signal.SIGKILL)
-    three = Member(stack, root, 3, recover=True)
+    three = Member(stack, root, 3, traffic, recover=True)
     promise = three.send("inspect")
     record("restart3", json.loads(promise)["epoch"])
     require(json.loads(promise)["leader"], 2)
@@ -151,17 +156,31 @@ def schedule(stack, root, sync, reply):
     denied(two.serve("fresh", one)[0])
     record("rejoin1", wal(one.send("follow " + c)))
     require(accepted(two.serve("fresh", one)[0]), trace[-1][1])
-    return trace
 
 
 if __name__ == "__main__":
-    runs = {}
-    for sync in ("one", "two"):
-        for reply in ("drop", "deliver"):
-            with tempfile.TemporaryDirectory() as root, ExitStack() as stack:
-                runs[f"{sync}-{reply}"] = schedule(stack, Path(root), sync, reply)
     target = Path("target/evidence/quorum-process.json")
+    failure = target.with_name("quorum-process-failure.json")
     target.parent.mkdir(parents=True, exist_ok=True)
+    target.unlink(missing_ok=True)
+    failure.unlink(missing_ok=True)
+    runs, traffic = {}, {}
+    try:
+        for sync in ("one", "two"):
+            for reply in ("drop", "deliver"):
+                key = f"{sync}-{reply}"
+                active = dict(schedule=key, sync=sync, reply=reply)
+                runs[key], traffic[key] = [], []
+                with tempfile.TemporaryDirectory() as root, ExitStack() as stack:
+                    schedule(stack, Path(root), sync, reply, runs[key], traffic[key])
+        active = dict(schedule="check")
+        check(runs)
+    except Exception as error:
+        report = dict(**active, histories=runs, traffic=traffic, error=repr(error))
+        try:
+            failure.write_text(json.dumps(report, indent=2) + "\n")
+        except OSError as write_error:
+            error.add_note(f"Cannot preserve {failure}: {write_error}")
+        raise
     target.write_text(json.dumps(runs, indent=2, sort_keys=True) + "\n")
-    check(runs)
     print("Handoff: 4 Blood histories, 3 independent WALs, 4 SIGKILLs, AC and ABC.")
