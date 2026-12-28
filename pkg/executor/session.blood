@@ -29,7 +29,7 @@ pub enum State { Idle, InTrans, InError }
 
 @derive(Eq, Show)
 pub struct Reply {
-    results: Vec<Output>, state: State, waiting: bool = false,
+    results: Vec<Output>, state: State, waiting: bool = false, suspended: bool = false,
     // None selects the connection's startup value. An empty string overrides it.
     application_name: Option<str> = .None,
 }
@@ -48,6 +48,7 @@ priv fn ends_block(stmt: parser.Statement) -> bool {
 priv struct Pending {
     phase: Phase = .Simple,
     params: Parameters = .{},
+    fetch: Fetch = .{},
     sql: str, statements: Vec<parser.Located>, path: Option<Path>, at: u64,
     drop_lock: Option<Vec<u8>> = .None,
 }
@@ -57,7 +58,7 @@ priv struct Prepared { batch: Pending, description: Output }
 // An empty query (also a Bind that failed before setting the command tag)
 // can return EmptyQueryResponse repeatedly. Execution and transaction abort
 // consume a nonempty batch but leave its descriptor for Describe.
-priv enum Execution { Empty, Ready(Pending), Finished }
+priv enum Execution { Empty, Ready(Pending), Suspended(Fetch), Finished }
 priv struct Portal { execution: Execution, description: Output }
 
 @derive(Copy)
@@ -166,7 +167,7 @@ priv fn reject(mut s: Session, mut e: transactions.Engine) fails { transactions.
         // Only the transition into a failed block invalidates existing plans.
         // A subsequent Bind in that block can prepare a real recovery command.
         if std.mem.replace(mut s.portal, .None) is .Some(portal) {
-            if portal.execution is .Ready(_) { portal.execution = .Finished }
+            if !(portal.execution is .Empty) { portal.execution = .Finished }
             s.portal = .Some(move portal)
         }
         s.state = .InError
@@ -271,28 +272,59 @@ pub fn Session.describe_portal(mut s: Session, mut e: transactions.Engine) -> Re
     reply(s, [plan.description.clone()])
 }
 
-pub fn Session.execute_live(mut s: Session, mut e: transactions.Engine) -> Reply
+pub fn Session.execute_live(mut s: Session, mut e: transactions.Engine, limit: u64 = 0) -> Reply
     needs { std.sys.Clock, std.sys.Fs, commit.Events, Pglz }
     fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
     bind(mut s, e)?
     if s.pending.is_some() { fail transactions.Error.Invalid }
     let .Some(portal) = std.mem.replace(mut s.portal, .None) else { return s.protocol_error(mut e, "34000")? }
-    let empty = portal.execution is .Empty
-    if !empty && std.mem.replace(mut portal.execution, .Finished) is .Ready(batch) {
-        s.portal = .Some(move portal)
-        batch.phase = .Execute
-        return run(mut s, mut e, .None, mut batch)?
-    }
-    let drained = portal.description is .Rows { .. }
+    let execution = std.mem.replace(mut portal.execution, .Finished)
+    if execution is .Empty { portal.execution = .Empty }
     s.portal = .Some(move portal)
+    let remaining: Option<Fetch> = match move execution {
+        .Ready(batch) => {
+            // The initial run admits the statement before reading the Bind cut.
+            batch.phase = .Execute
+            batch.fetch.limit = limit
+            let reply = run(mut s, mut e, .None, mut batch)?
+            finish_fetch(mut s, mut reply, mut batch.fetch)?
+            return reply
+        },
+        .Suspended(fetch) => .Some(move fetch),
+        .Empty | .Finished => .None,
+    }
     // Even a zero-row fetch is a new dispatch, never a cached response.
     let now = seconds(.None)
     observe_dispatch(mut s, mut e, now)?
     recheck_target(mut s, mut e, now)?
-    if empty { return reply(s, [.Empty]) }
+    let .Some(plan) = s.portal else { fail transactions.Error.Invalid }
+    if plan.execution is .Empty { return reply(s, [.Empty]) }
     if s.state == .InError { return s.protocol_error(mut e, "25P02")? }
-    if !drained { return s.protocol_error(mut e, "55000")? }
-    reply(s, [.Command("SELECT 0")])
+    let .Rows { fields, .. } = plan.description else { return s.protocol_error(mut e, "55000")? }
+    let .Some(fetch) = move remaining else {
+        return reply(s, [.Command("SELECT 0")])
+    }
+    fetch.limit = limit
+    let output = try { take_rows(mut fetch, fields)? } catch {
+        _ => { reject(mut s, mut e)?; fail branches.Error.Corrupt },
+    }
+    let page = reply(s, [output])
+    finish_fetch(mut s, mut page, mut fetch)?
+    page
+}
+
+// A full batch suspends even when there is nothing left to retain. In
+// that case the next admitted Execute uses the ordinary drained path.
+priv fn finish_fetch(mut s: Session, mut reply: Reply, mut fetch: Fetch) fails { transactions.Error } {
+    if fetch.limit == 0 || reply.waiting { return }
+    let .Rows { rows, .. } = reply.results[0] else { return }
+    if rows.len() != fetch.limit { return }
+    reply.suspended = true
+    if fetch.next < fetch.data.len() {
+        let .Some(portal) = std.mem.replace(mut s.portal, .None) else { fail transactions.Error.Invalid }
+        portal.execution = .Suspended(std.mem.replace(mut fetch, .{}))
+        s.portal = .Some(move portal)
+    }
 }
 
 // Sync commits only a successful implicit unit. reject() has already
@@ -511,7 +543,7 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
                 })
                 .Some(Output.SetApplicationName(value.clone()))
             } else if stmt is .DropIndex(name) { drop_index(mut e, s.tx, now, name, mut batch.drop_lock)? }
-            else { execute_one(mut e, s.tx, now, stmt, located.at, batch.path, s.origins, batch.phase, mut batch.params)? }
+            else { execute_one(mut e, s.tx, now, stmt, located.at, batch.path, s.origins, batch.phase, mut batch.params, mut batch.fetch)? }
         } catch {
             Diagnostic { code, schema, table, column, constraint, position } =>
                 .Some(.Failure(.{ code, schema, table, column, constraint, position: parser.character_position(batch.sql, position) })),

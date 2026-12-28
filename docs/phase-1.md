@@ -113,7 +113,9 @@ zerolith branch diff main trial --json
 | sqlx、PostgreSQL JDBC | 接続プール、準備済み文、NULL・バイナリ値、ロールバック、エラー後の接続再利用 |
 | Drizzle、Prisma、SQLAlchemy＋Alembic、Django ORM、Active Record | 通常のPostgreSQL接続設定でマイグレーション、関連データ取得、作成・参照・更新・削除、一意制約違反、ロールバック、再接続 |
 
-[拡張 Query の実プロセス試験](../formal/extended_process.py)では、libpq 18.7 の `exec_params` で無名の文とポータルを使い、件数制限なしで単文の DDL、DML、SELECT を比較します。無名の文は Sync を越えて再利用でき、明示トランザクション中は実行後もポータルを Describe できます。SELECT は Bind 時点までの確定行と自分の先行変更を読み、後続の変更を含めません。完了後の再 Execute は SELECT なら `SELECT 0`、RETURNING のない DML なら `55000` を返します。2 列の SELECT に書式指定なし・一括テキスト・列別テキストのいずれも指定できます。別接続で列を追加して `SELECT *` の結果型が変わると、Bind は完了前に、文の Describe はパラメータ数 0 を返した直後に `0A000` で失敗します。再度 Parse すると新しい列も取得できます。Flush 直後は別接続に変更が見えず、成功した Sync で公開されます。エラー後は Sync まで後続を破棄し、明示トランザクションの失敗は Sync 後の ROLLBACK で回復します。名前付きオブジェクトや分割取得などの[全受入条件](../.ael/portals.k)は別途確認します。
+[The extended query test](../formal/extended_process.py) uses libpq 18.7 `exec_params` to compare single DDL, DML and SELECT statements through an unnamed portal without a row limit. The unnamed statement survives Sync. In an explicit transaction, Describe still works after execution. SELECT sees committed rows and the transaction's earlier writes at Bind, excluding subsequent changes. Repeating a completed SELECT returns `SELECT 0`. Repeating DML without RETURNING reports `55000`. A two-column SELECT accepts default, global text and per-column text formats. If a concurrent column addition changes the result type of `SELECT *`, Bind fails before completion and Describe statement fails after reporting zero parameters, both with `0A000`. A fresh Parse picks up the new column. A second connection sees implicit changes after successful Sync. Flush alone leaves them private. After an error, requests are discarded through Sync. A fresh ROLLBACK then recovers a failed explicit transaction.
+
+For an unnamed three-row SELECT, limits of 2 then 2 produce two rows and PortalSuspended, followed by one row and `SELECT 1`. Limits of 2 then 1 suspend on the final row too. The next Execute returns `SELECT 0`. A limit of zero drains the remaining rows. An explicit transaction allows resumption across Sync. [The full acceptance criteria](../.ael/portals.k) also cover named objects and INSERT RETURNING.
 
 
 無名文の INSERT VALUES と列の等価条件では、Parse 時に `$1` などの型を列から推論し、文の Describe で番号順に返します。OID は省略または 0 が推論、20 が bigint、25 が text です。Bind でテキストとバイナリを引数ごとに指定でき、NULL と空文字を区別します。バイナリの bigint は符号付き 8 バイトのネットワークバイト順で、短い場合は `08P01`、長い場合は `22P03` です。変換失敗時は BindComplete を返さず、Sync まで後続を破棄します。再 Bind では新しい値を使い、Parse で文を差し替えても既存ポータルの値は変わりません。
@@ -128,7 +130,9 @@ Bind の結果形式は省略時がテキストです。テキスト（0）と�
 
 Parse では表名・列名、WHERE の演算子、代入先、文字列の型変換、VALUES の列数を調べます。たとえば INSERT の実行後、同じ Sync までに `SELECT * FROM t ORDER BY bad` を Parse だけすると、存在しない列を指す `42703` が位置 26 で返ります。別接続で直前の Sync までに確定した行だけが残ることと、元の接続で INSERT を再試行できることを確認します。
 
-履歴接続では、Bind 後に元の表を更新して列を追加しても、再 Bind を含め接続時の行と列を読みます。通常の DML と DDL は Execute、行ロック付き SELECT は Bind で `25006` を返します。分岐やスナップショットを同名で作り直しても、旧 ID での Execute は読み切った後も拒否され、失敗後に新たに Bind した ROLLBACK は実行できます。
+Historical sessions retain the original rows and columns even after an update, a column addition and a fresh Bind. Ordinary DML and DDL report `25006` at Execute, and locking SELECT reports it at Bind. Reusing a branch or snapshot name never restores the old ID.
+
+[The historical executor test](../pkg/executor/history_fetch_tests.blood) drops a branch, reaches its TTL or releases a snapshot with unread rows, at exact-limit suspension, and after completion. Each next Execute fails before returning a row or completion tag. The internal executor API restores the committed `application_name`, reports `E` at Sync and accepts a newly bound ROLLBACK. The SQL server closes the connection with `FATAL 57P01` on target invalidation.
 
 bigint 列に `9223372036854775808` を代入すると、引用符付きなら Parse で位置付きの `22003`、数値なら Parse 成功後の Bind で位置なしの `22003` が返ります。対象行のない UPDATE も同じです。失敗した文を Execute せずに Sync しても、直前の未確定の INSERT は別接続から見えません。bigint 列との等値比較は 0 件になり、text 列への代入では数字がそのまま保存されます。
 

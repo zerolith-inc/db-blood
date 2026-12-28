@@ -55,15 +55,19 @@ psql -X -W 'host=127.0.0.1 port=5432 user=postgres dbname=main sslmode=disable r
 This step of M6 serves the local administrator on IPv4 loopback and supports
 Simple Query for the demo SQL subset. The [extended query check](formal/extended_process.py)
 also exercises libpq 18.7 `exec_params` with a single SELECT, DDL or DML
-statement and an unnamed portal without a row limit. INSERT VALUES and column
+statement and an unnamed portal. INSERT VALUES and column
 equality accept bigint and text parameters in either format, including NULL. Bind
 selects text or binary results for bigint, text and oid. The raw protocol
-checks also mix formats by column.
-SELECT reads the snapshot held at Bind. A drained portal still supports Describe
-and returns SELECT 0 on another Execute until replacement, Close or transaction end.
-Flush makes responses available. Sync publishes a
-successful implicit transaction. Named statements
-and suspended portals remain separate acceptance targets.
+checks also mix formats by column and fetch an unnamed SELECT in batches.
+The first Execute scans the Bind snapshot once. Later requests reuse the
+remaining rows and sort order after checking branch access again. An exact
+limit yields PortalSuspended even on the last row. Execute(0) drains the
+rest. The SELECT tag counts only the completing batch. A drained portal
+still supports Describe and returns SELECT 0 on another Execute until
+replacement, Close or transaction end.
+Flush makes responses available. Sync publishes a successful implicit
+transaction and preserves portals inside an open explicit transaction.
+Named objects and INSERT RETURNING remain separate acceptance targets.
 A client can cancel a lock wait. Uninterrupted computation still runs to
 completion on the event loop. TLS, branch credentials and the management
 CLI remain separate acceptance targets.
