@@ -1,11 +1,15 @@
 #!/usr/bin/env bash
-# Exercise the Git entry point in a disposable copy of the index.
+# Exercise the Git entry point in a disposable copy of the tracked working files.
 set -euo pipefail
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-git checkout-index -a --prefix="$tmp/"
+git ls-files -z | xargs -0 cp -a --parents -t "$tmp"
+# Git hooks and callers can export absolute paths into the original checkout.
+mapfile -t local_vars < <(git rev-parse --local-env-vars)
+unset "${local_vars[@]}"
 cd "$tmp"
 git init -q
+[[ $(git rev-parse --show-toplevel) == "$(pwd -P)" ]]
 git config core.hooksPath .githooks
 git add -A
 git -c user.name=Test -c user.email=test@example.org commit --no-gpg-sign -qm baseline
