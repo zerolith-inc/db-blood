@@ -74,6 +74,7 @@ impl.Bind(ref.component("postgres")) {
 
 impl.Bind(ref.invariant("sql_observations")) {
     verified_by = [
+        impl.file("pkg/executor/select_attributes_tests.blood", purpose = "Compare ordinary SELECT system attribute diagnostics, error precedence, NULL predicates and tableoid matches with PostgreSQL 18.7."),
         impl.file("pkg/executor/history_error_tests.blood", purpose = "Compare PostgreSQL 18.7 read-only diagnostics, character positions and failed transaction recovery for DML, locking SELECT and DDL."),
         impl.file("formal/postgres/contention.py", purpose = "Observe PostgreSQL waits for CREATE TABLE and SELECT across DROP INDEX, including primary key names, error positions and final rows. Check that a waiting DROP INDEX releases the old table before waiting on the replacement owner."),
         impl.file("formal/DropIndexOwner.tla", purpose = "Model one replacement or rollback, a waiting DROP INDEX and an optional reader of the new owner."),
@@ -112,7 +113,10 @@ impl.Bind(ref.invariant("sql_observations")) {
         impl.file("formal/postgres/negative.py", purpose = "Reject changed observations on the pinned reference."),
         impl.file("formal/postgres/queries.py", purpose = "Compare results, types, errors and connection state for identical inputs.")
     ]
-    unverified = [impl.Gap { reason = "The existing PostgreSQL fixture has no candidate server. Compare real clients, SQL transcripts and concurrent schedules against both servers." }]
+    unverified = [
+        impl.Gap { reason = "Compare predicates and ordering that require actual tuple locations or transaction and command IDs. PostgreSQL evaluates these values. The candidate currently rejects such reads with 0A000." },
+        impl.Gap { reason = "The existing PostgreSQL fixture has no candidate server. Compare real clients, SQL transcripts and concurrent schedules against both servers." }
+    ]
 }
 
 impl.Bind(ref.invariant("index_equivalence")) {
