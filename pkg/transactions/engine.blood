@@ -135,6 +135,26 @@ pub fn Engine.abort(mut e: Engine, id: u64) fails { Error, branches.Error } {
     e.active.retain { tx => tx.id != id }
 }
 
+// A fixed snapshot can see a shared allocation while missing its owner's
+// private rows. Keep that boundary after the reader commits. A reader that
+// aborts before the writer validates leaves no such dependency.
+priv fn observe_allocations(mut e: Engine, i: u64, committing: bool) fails { branches.Error } {
+    if !(e.active[i].level is .Serializable) || e.active[i].reader == 0 { return }
+    let branch = e.active[i].branch
+    for j in 0..e.active.len() {
+        if j == i || e.active[j].branch != branch || !(e.active[j].level is .Serializable) { continue }
+        let owner = if committing { j } else { i }
+        let reader = if committing { i } else { j }
+        let .Some(first) = e.active[owner].own_allocations.first_cloned() else { continue }
+        let handle = e.active[reader].reader
+        if handle != 0 && e.db.cut(handle)? >= first {
+            // Later allocations can cover earlier versions in a checkpoint.
+            // Validate this owner's actual read spans without masking them.
+            e.active[owner].own_allocations.clear()
+        }
+    }
+}
+
 pub fn Engine.commit_tx(mut e: Engine, id: u64, now: u64) -> Resolution
     needs { std.sys.Fs, commit.Events } fails { Error, branches.Error, commit.Error, std.sys.IoError } {
     let i = index(e, id)?
@@ -149,12 +169,14 @@ pub fn Engine.commit_tx(mut e: Engine, id: u64, now: u64) -> Resolution
         fail err
     }
     if e.active[i].edits.is_empty() && e.active[i].ranges.is_empty() {
+        observe_allocations(mut e, i, true)?
         e.abort(id)?
         return .ReadOnly
     }
     // Validate serializable writers in publication order. A read-only
     // transaction can serialize at its snapshot. Include empty intervals.
     if e.active[i].level is .Serializable {
+        observe_allocations(mut e, i, false)?
         let stale = changed(e.db, e.active[i])?
         if stale {
             e.abort(id)?
@@ -166,6 +188,7 @@ pub fn Engine.commit_tx(mut e: Engine, id: u64, now: u64) -> Resolution
         e.abort(id)?
         fail err
     }
+    observe_allocations(mut e, i, true)?
     e.abort(id)?
     if changes.is_empty() { return .ReadOnly }
     let version = e.db.apply(now, .Write { branch, changes: move changes })?
