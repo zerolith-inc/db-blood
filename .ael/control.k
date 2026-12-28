@@ -78,7 +78,7 @@ impl.Bind(ref.invariant("scope_binding")) {
     verified_by = [
         impl.file("formal/HistoryClock.tla", purpose = "Order explicit history selection, clock correction, restart and a new branch deadline installed after admission."),
         impl.file("formal/HistoryClock.cfg", purpose = "Check inclusive retention, durable expiry and stale dispatch against the new deadline."),
-        impl.file("pkg/transactions/expiry_tests.blood", purpose = "Reject a new statement and read-only commit on an expired branch at every isolation level, allowing the running read to finish. Persist expiry across a shared counter retry or exhausted allocation, crash and clock rollback."),
+        impl.file("pkg/transactions/expiry_tests.blood", purpose = "Reject a new statement and read-only commit on an expired branch at every isolation level, allowing the running read to finish. Persist expiry across a shared counter retry or exhausted allocation, crash and clock rollback. Reuse the retired name at the deadline without changing active reads or inherited cuts."),
         impl.file("pkg/executor/expiry_tests.blood", purpose = "Reject COMMIT and further SQL at expiry before asynchronous cleanup. Report failed deadline synchronization on submission and resume. Allow DROP INDEX catalog reads before expiry on main and a fork, and stop a waiting drop at the fork deadline."),
         impl.file("pkg/branches/managed_tests.blood", purpose = "Check committed decisions and conflicts across a lost WAL response, checkpoint, TTL changes, pinned reads and name reuse."),
         impl.file("formal/ExpiryFloor.tla", purpose = "Remember crossed deadlines across crashes and backwards clock adjustments without publishing an edit."),
@@ -93,6 +93,7 @@ impl.Bind(ref.invariant("scope_binding")) {
 
 impl.Bind(ref.invariant("request_identity")) {
     verified_by = [
+        impl.file("pkg/transactions/expiry_tests.blood", purpose = "Check name reuse for a new request and preserve the original decision for both accepted and rejected requests across recovery."),
         impl.file("pkg/branches/managed_tests.blood", purpose = "Check committed decisions and conflicts across a lost WAL response, checkpoint, TTL changes, pinned reads and name reuse."),
         impl.file("formal/ExpiryFloor.tla", purpose = "Remember crossed deadlines across crashes and backwards clock adjustments without publishing an edit."),
         impl.file("formal/ExpiryFloor.cfg", purpose = "Require durable admission before reply, version preservation and untimed refusal."),
