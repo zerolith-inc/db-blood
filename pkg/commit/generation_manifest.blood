@@ -77,33 +77,65 @@ priv fn load_manifest(root: str, database: types.DatabaseId) -> Manifest
     decode_manifest(data.view_of(), database)?
 }
 
+// Visible low bytes of an incomplete little-endian field bound its
+// value from below. A complete field must also meet the lower limit.
+priv fn word_prefix(bytes: [u8], at: u64, low: u64, high: u64) -> Option<u64> fails { Error } {
+    if at >= bytes.len() { return .None }
+    if bytes.len() - at >= 8 {
+        let value = std.bytes.load_u64_le(bytes, at)
+        if value < low || value > high { fail Error.Corrupt }
+        return .Some(value)
+    }
+    let visible: [u8; 8] = [0; 8]
+    for i in 0..bytes.len() - at { visible[i] = bytes[at + i] }
+    // All lower limits fit in one byte. If the visible value is too
+    // small, the least possible completion sets the next byte to one.
+    if std.bytes.load_u64_le(visible, 0) < low { visible[bytes.len() - at] = 1 }
+    if std.bytes.load_u64_le(visible, 0) > high { fail Error.Corrupt }
+    .None
+}
+
+priv fn check_seal(bytes: [u8], end: u64) fails { Error } {
+    if bytes.len() <= end { return }
+    let crc: [u8; 4] = [0; 4]
+    std.bytes.store_u32_le_slice(mut crc, 0, wal.checksum(bytes[..end]))
+    if bytes.len() - end > 4 || !std.bytes.eq(bytes[end..], crc[..bytes.len() - end]) { fail Error.Corrupt }
+}
+
 priv fn decode_manifest(bytes: [u8], database: types.DatabaseId) -> Manifest fails { Error } {
-    if bytes.len() < 72 || (bytes.len() - 72) % 28 != 0 { fail Error.Corrupt }
-    let end = bytes.len() - 4
-    if !std.bytes.eq(bytes[0..4], "ZJM3") ||
-        !std.bytes.eq(bytes[4..20], database.bytes) || std.bytes.load_u64_le(bytes, 28) != (bytes.len() - 72) / 28 ||
-        wal.checksum(bytes[0..end]) != std.bytes.load_u32_le(bytes, end) { fail Error.Corrupt }
-    let generation = std.bytes.load_u64_le(bytes, 20)
-    if (generation == 0) != (bytes.len() == 72) { fail Error.Corrupt }
+    let .Some(manifest) = manifest_prefix(bytes, database, std.u64.MAX)? else { fail Error.Corrupt }
+    manifest
+}
+
+// Recovery may ignore a proper prefix only under a staging name. Decode
+// visible fields by the same rules as the published directory.
+priv fn manifest_prefix(bytes: [u8], database: types.DatabaseId, newest: u64) -> Option<Manifest> fails { Error } {
+    if bytes.len() < 20 || !std.bytes.eq(bytes[..4], "ZJM3") ||
+        !std.bytes.eq(bytes[4..20], database.bytes) { fail Error.Corrupt }
+    let .Some(generation) = word_prefix(bytes, 20, 0, newest)? else { return .None }
+    let limit = if generation == 0 { 0u64 } else { (std.sys.MAX_FILE_LEN - 72) / 28 }
+    let .Some(count) = word_prefix(bytes, 28, if generation == 0 { 0 } else { 1 }, limit)? else { return .None }
+    let end = 68 + count * 28
+    check_seal(bytes, end)?
+    let history: [u8; 32] = [0; 32]
+    for i in 0..std.num.min(32, bytes.len() - 36) { history[i] = bytes[36 + i] }
+    if generation == 0 && history != [0; 32] { fail Error.Corrupt }
+    if bytes.len() < 68 { return .None }
+    if generation != 0 && history == [0; 32] { fail Error.Corrupt }
     let runs: Vec<Run> = []
     let ids: Set<u64> = Set.new()
-    let history: [u8; 32] = [0; 32]
-    for i in 0..32 { history[i] = bytes[36 + i] }
-    if (generation == 0) != (history == [0; 32]) { fail Error.Corrupt }
     let at = 68u64
     while at < end {
-        let run = Run {
-            origin: std.bytes.load_u64_le(bytes, at),
-            id: std.bytes.load_u64_le(bytes, at + 8),
-            length: std.bytes.load_u64_le(bytes, at + 16),
-            checksum: std.bytes.load_u32_le(bytes, at + 24),
-        }
-        if run.origin == 0 || run.origin > generation || !ids.insert(run.id) ||
-            run.length < 8 || run.length > std.sys.MAX_FILE_LEN { fail Error.Corrupt }
-        runs.push(run)
-        at = at + 28
+        let .Some(origin) = word_prefix(bytes, at, 1, generation)? else { return .None }
+        let .Some(id) = word_prefix(bytes, at + 8, 0, std.u64.MAX)? else { return .None }
+        if !ids.insert(id) { fail Error.Corrupt }
+        let .Some(length) = word_prefix(bytes, at + 16, 8, std.sys.MAX_FILE_LEN)? else { return .None }
+        if bytes.len() < at + 28 { return .None }
+        runs.push(Run { origin, id, length, checksum: std.bytes.load_u32_le(bytes, at + 24) })
+        at += 28
     }
-    Manifest { generation, history, runs }
+    if bytes.len() != end + 4 { return .None }
+    .Some(Manifest { generation, history, runs })
 }
 
 priv fn stage_manifest(manifest: Manifest, root: str, blocks: Vec<Vec<u8>>, history: [u8; 32]) -> Manifest
