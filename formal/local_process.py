@@ -370,7 +370,47 @@ def reset_waiter(dsn, holder, observer):
     readback(observer, ITEMS)
 
 
-def sessions(port):
+def cancel_under_pressure(proc, port, holder, waiter):
+    # Leave two descriptors after the ordinary clients. The WAL head
+    # needs one of them. The other must remain available to libpq cancel.
+    used = {int(fd) for fd in os.listdir(f"/proc/{proc.pid}/fd")}
+    free = [fd for fd in range(max(used) + 3) if fd not in used]
+    limit = resource.prlimit(proc.pid, resource.RLIMIT_NOFILE)
+    try:
+        resource.prlimit(proc.pid, resource.RLIMIT_NOFILE, (free[1] + 1, limit[1]))
+        with socket.create_connection((HOST, port), timeout=4) as peer, peer.makefile("rb") as reader:
+            packet = struct.pack("!I", 196608) + b"user\0postgres\0database\0main\0\0"
+            peer.sendall(struct.pack("!I", len(packet) + 4) + packet)
+            result = frames["receive"](reader)
+            if result != (b"E", [b"C53300"]) or reader.read(1):
+                raise AssertionError(("normal startup consumed cancellation reserve", result))
+        # A connection still waiting for its startup packet must release
+        # this slot in bounded time, even if no other client disconnects.
+        with socket.create_connection((HOST, port), timeout=4) as idle:
+            idle.sendall(b"\0")
+            cancel_waiter(holder, waiter)
+            if idle.recv(1):
+                raise AssertionError("partial startup was admitted")
+        # A delayed cancellation must not target a later wait.
+        query(holder, "BEGIN; UPDATE items SET label='later' WHERE id=2",
+              [{"tag": "BEGIN"}, {"tag": "UPDATE 1"}], "INTRANS")
+        waiter.pgconn.send_query(b"BEGIN; UPDATE items SET label='next' WHERE id=2; ROLLBACK")
+        deadline = time.monotonic() + 5
+        if response(next_result(waiter, deadline, "missing next wait")) != {"tag": "BEGIN"}:
+            raise AssertionError("expected a new wait")
+        query(holder, "ROLLBACK", [{"tag": "ROLLBACK"}])
+        answers = []
+        while (result := next_result(waiter, deadline, "later wait stalled")) is not None:
+            answers.append(response(result))
+        if answers != [{"tag": "UPDATE 1"}, {"tag": "ROLLBACK"}]:
+            raise AssertionError(("late cancel", answers))
+        readback(waiter, ITEMS)
+    finally:
+        if proc.poll() is None:
+            resource.prlimit(proc.pid, resource.RLIMIT_NOFILE, limit)
+
+
+def sessions(proc, port):
     dsn = client["local_dsn"](HOST, port)
     # Validate admission with the same authenticated role and another database.
     other = psycopg.pq.PGconn.connect(client["local_dsn"](HOST, port, dbname="missing").encode())
@@ -392,6 +432,7 @@ def sessions(port):
         readback(second, ITEMS)
         reset_waiter(dsn, first, second)
         cancel_waiter(first, second)
+        cancel_under_pressure(proc, port, first, second)
         contention(dsn, first, True, half_close=True)
         readback(second, dict(ITEMS, tag="SELECT 3", rows=[*ITEMS["rows"], ["9", "marker"]]))
         query(second, "DELETE FROM items WHERE id=9", [{"tag": "DELETE 1"}])
@@ -412,7 +453,7 @@ def lifecycle(executable, root):
         reserve_for_commit(proc, conn, port)
         conn.close()
         # Includes disconnect in an open transaction, reconnect and key reuse.
-        sessions(port)
+        sessions(proc, port)
         other = free_port()
         if other == port:
             raise AssertionError("writer lost its listening port")

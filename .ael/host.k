@@ -89,7 +89,7 @@ impl.Bind(ref.invariant("restorable_root")) {
 
 impl.Bind(ref.invariant("safe_wake")) {
     verified_by = [
-        impl.file("formal/local_process.py", purpose = "Check local startup, single-writer exclusion, durable commit with one free descriptor, shutdown, stable tenant and database identities across restart and damaged-store refusal through the release executable."),
+        impl.file("formal/local_process.py", purpose = "Check local startup, single-writer exclusion, durable commit with one free descriptor, cancellation under connection pressure, shutdown, stable tenant and database identities across restart and damaged-store refusal through the release executable."),
         impl.file("pkg/host/local_tests.blood", purpose = "Check exclusive local bootstrap, stable identities, directory shape and refusal of damaged, foreign or mismatched state on Linux."),
         impl.file("formal/wake.py", purpose = "現行の権限と復元済みの版で一度だけ再開する。")
     ]

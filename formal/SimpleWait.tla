@@ -2,10 +2,12 @@
 EXTENDS Sequences, Naturals
 \* Connection A holds the row. B has submitted BEGIN; UPDATE; COMMIT
 \* followed by a second Query. A disconnects or commits. B may depart.
-VARIABLES locked, half, holder, peer, sent, value
-vars == <<locked, half, holder, peer, sent, value>>
+VARIABLES free, probe, locked, half, holder, peer, sent, value
+query == <<locked, half, holder, peer, sent, value>>
+vars == <<free, probe, query>>
 
-Init == /\ locked = FALSE /\ half = FALSE /\ holder = "active" /\ peer = "pending" /\ sent = <<>> /\ value = 0
+Init == /\ free \in {2,3} /\ probe = "new"
+        /\ locked = FALSE /\ half = FALSE /\ holder = "active" /\ peer = "pending" /\ sent = <<>> /\ value = 0
 Release == /\ holder = "active" /\ holder' \in {"commit","disconnect"}
            /\ UNCHANGED locked
            /\ value' = IF holder' = "commit" THEN 1 ELSE 0
@@ -37,9 +39,23 @@ Cancel == /\ peer = "waiting" /\ peer' = "cancelled"
           /\ locked' = FALSE
           /\ sent' = sent \o <<"57014","failed">>
           /\ UNCHANGED <<half, holder, value>>
-Next == Cancel \/ Release \/ Prefix \/ Retry \/ Resume \/ Read \/ Leave \/ HalfClose
-Spec == Init /\ [][Next]_vars /\ WF_vars(Release) /\ WF_vars(Prefix)
-        /\ WF_vars(Resume) /\ WF_vars(Read)
+\* free counts descriptors after the two existing sessions. A single
+\* startup can consume the cancel slot only until classified or timed out.
+Accept == /\ probe = "new" /\ free >= 2 /\ probe' = "startup"
+          /\ free' = free - 1 /\ UNCHANGED query
+Classify == /\ probe = "startup"
+            /\ probe' \in (IF free >= 2 THEN {"client","closed"} ELSE {"closed"})
+            /\ free' = IF probe' = "closed" THEN free + 1 ELSE free
+            /\ UNCHANGED query
+NextProbe == Accept \/ Classify
+Reserve == /\ free >= 1
+           /\ (probe # "startup" => free >= 2)
+           /\ (probe = "startup" => ENABLED (NextProbe /\ probe' = "closed"))
+QueryStep == Cancel \/ Release \/ Prefix \/ Retry \/ Resume \/ Read \/ Leave \/ HalfClose
+Next == NextProbe \/ (QueryStep /\ UNCHANGED <<free, probe>>)
+Drain == probe = "startup" ~> probe # "startup"
+Spec == Init /\ WF_vars(Classify) /\ [][Next]_vars /\ WF_query(Release) /\ WF_query(Prefix)
+        /\ WF_query(Resume) /\ WF_query(Read)
 Once == LET completed == peer \in {"ready","done"}
             prefix == <<"begin","update","commit","idle">>
         IN /\ locked = (peer = "waiting")
