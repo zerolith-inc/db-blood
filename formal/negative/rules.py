@@ -9,6 +9,11 @@ import shutil
 ROOT = Path(__file__).resolve().parents[1]
 # Model, changed expression, replacement, required original detector.
 RULES = [
+    ("HistoryClock", "Max(t, floor)", "t", "Retained"),
+    ("HistoryClock", "disk' = floor'", "disk' = disk", "Durable"),
+    ("HistoryClock", "floor' = disk", "floor' = 2", "Durable"),
+    ("HistoryClock", "Max(token, floor)", "floor", "Checked"),
+    ("HistoryClock", "floor' <= 3", "floor' < 3", "Retained"),
     ("ExpiryFloor", "~Crossing", "TRUE", "BeforeReply"),
     ("ExpiryFloor", "AppendFrame(<<now, 0>>)", "AppendFrame(<<now, 1>>)", "Preserve"),
     ("ExpiryFloor", "AppendFrame(<<now, 0>>)", "AppendFrame(<<2, 0>>)", "Preserve"),
@@ -186,7 +191,7 @@ def reject_other_rules():
 
 
 if __name__ == "__main__":
-    if len(RULES) != 68 or len({r[0] for r in RULES}) != 17:
+    if len(RULES) != 73 or len({r[0] for r in RULES}) != 18:
         raise AssertionError("missing TLC mutation")
     for rule in RULES:
         reject_tla(*rule)

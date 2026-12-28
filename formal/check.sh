@@ -49,7 +49,7 @@ python3 -I wake.py
 python3 -I register.py
 
 # Keep TLC state, crash traces and generated modules out of the checkout.
-for model in Visibility Transaction AllocationOrder CounterRead SavepointWaiters Retention Extended Portals ForkOrder RecoveryOrder Quorum Admission Review Budget Outcome ForkRecovery AuthorityRetry RequestRecovery BranchExpiry ExpiryFloor; do
+for model in Visibility Transaction AllocationOrder CounterRead SavepointWaiters Retention Extended Portals ForkOrder RecoveryOrder Quorum Admission Review Budget Outcome ForkRecovery AuthorityRetry RequestRecovery BranchExpiry ExpiryFloor HistoryClock; do
     cp "$model.tla" "$model.cfg" "$work"
     (
         cd "$work"
@@ -57,6 +57,13 @@ for model in Visibility Transaction AllocationOrder CounterRead SavepointWaiters
         grep -Fxq 'Model checking completed. No error has been found.' "$model.log"
         echo "TLC checked $model"
     )
+done
+
+for witness in 'late admission' 'before ttl' 'inclusive' 'retired history'; do
+    grep -Fxq "\"$witness\"" "$work/HistoryClock.log" || {
+        echo "Missing HistoryClock witness: $witness" >&2
+        exit 1
+    }
 done
 
 # Require each allocation schedule even when all invariants pass.
