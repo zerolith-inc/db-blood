@@ -1,0 +1,76 @@
+namespace branches
+
+// A deadline crossing must survive even when the operation that observed
+// it was a read, a rejection or a retry. This frame advances the clock
+// without changing the version, branch heads or request history.
+priv fn crosses(c: Catalog, before: u64, now: u64) -> bool {
+    for root in c.live {
+        if root.expires_at is .Some(at) && before < at && at <= now { return true }
+    }
+    false
+}
+
+priv fn replay_clock(c: Catalog, before: u64, data: Vec<u8>) -> u64 fails { Error } {
+    let r = std.bytes.Reader.new(data)
+    let .Some(tag) = r.take(4) else { fail .Corrupt }
+    if !std.bytes.eq(tag, "ZBT1") || r.u64_le() != .Some(c.version) { fail .Corrupt }
+    let .Some(now) = r.u64_le() else { fail .Corrupt }
+    if !r.is_empty() || !crosses(c, before, now) { fail .Corrupt }
+    now
+}
+
+priv fn observe(mut db: Database, now: u64) needs { std.sys.Fs, commit.Events } fails { Error } {
+    ready(db)?
+    if now <= db.observed { return }
+    if crosses(db.catalog, db.observed, now) {
+        let frame = Vec.with_capacity_u8(20)
+        frame.push_str("ZBT1")
+        frame.push_u64_le(db.catalog.version)
+        frame.push_u64_le(now)
+        db.ready = false
+        try { db.journal.append(frame)? } catch { _ => fail Error.Unavailable }
+        db.ready = true
+    }
+    db.observed = now
+}
+
+// A dispatch uses the same branch for its catalog lookups, lock checks
+// and validation. An admission cannot follow a database across reopen.
+@derive(Copy)
+pub struct Access { priv instance: u64, priv branch: u64, priv at: Option<u64> }
+
+pub fn Database.unbounded(db: Database, branch: u64) -> Access fails { Error } {
+    let access = Access { instance: db.instance, branch, at: .None }
+    let _ = db.current(access)?
+    access
+}
+
+pub fn Database.admit(mut db: Database, branch: u64, now: u64) -> Access
+    needs { std.sys.Fs, commit.Events } fails { Error } {
+    observe(mut db, now)?
+    let access = Access { instance: db.instance, branch, at: .Some(now) }
+    let _ = db.current(access)?
+    access
+}
+
+pub fn Database.current(db: Database, access: Access) -> u64 fails { Error } {
+    ready(db)?
+    if access.instance != db.instance { fail .Invalid }
+    let root = db.catalog.live[find_root(db.catalog.live, access.branch)?]
+    if (access.at.is_none() && root.expires_at.is_some()) || expired(root, db.observed) { fail .Invalid }
+    root.cut
+}
+
+pub fn Database.check_live(mut db: Database, branch: u64, now: u64) -> u64
+    needs { std.sys.Fs, commit.Events } fails { Error } {
+    let access = db.admit(branch, now)?
+    db.current(access)?
+}
+
+pub fn Database.heads_at(mut db: Database, now: u64) -> Vec<Root>
+    needs { std.sys.Fs, commit.Events } fails { Error } {
+    observe(mut db, now)?
+    let live = db.catalog.live.clone()
+    live.retain { root => !expired(root, db.observed) }
+    live
+}

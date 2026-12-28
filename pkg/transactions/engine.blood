@@ -14,6 +14,7 @@ pub struct Span { lower: Vec<u8>, upper: Option<Vec<u8>> }
 priv struct Transaction {
     id: u64,
     branch: u64,
+    access: branches.Access,
     level: Isolation,
     read_only: bool,
     reader: u64,
@@ -66,12 +67,23 @@ pub fn Engine.manage(mut e: Engine, now: u64, command: branches.Command) -> u64
 
 pub fn Engine.begin(mut e: Engine, branch: u64, level: Isolation, read_only: bool) -> u64
     fails { Error, branches.Error } {
-    let _ = e.db.head(branch)?
+    let access = e.db.unbounded(branch)?
+    begin_with(mut e, branch, level, read_only, access)?
+}
+
+pub fn Engine.begin_at(mut e: Engine, branch: u64, level: Isolation, read_only: bool, now: u64) -> u64
+    needs { std.sys.Fs, commit.Events } fails { Error, branches.Error } {
+    let access = e.db.admit(branch, now)?
+    begin_with(mut e, branch, level, read_only, access)?
+}
+
+priv fn begin_with(mut e: Engine, branch: u64, level: Isolation, read_only: bool, access: branches.Access) -> u64
+    fails { Error } {
     let id = e.next
     if id == std.u64.MAX { fail Error.Invalid }
     e.next += 1
     e.active.push(.{
-        id, branch, level, read_only, reader: 0, executing: false, failed: false,
+        id, branch, access, level, read_only, reader: 0, executing: false, failed: false,
         prior: 0, prior_ranges: 0, edits: [], ranges: [], scopes: [], next_scope: 1, reads: [],
         own_allocations: std.BTreeSet.new(), locked: .None, waiting: .None, relation: .None,
     })
@@ -96,22 +108,38 @@ priv fn fixed(level: Isolation) -> bool {
     level is .RepeatableRead || level is .Serializable
 }
 
-pub fn Engine.check_live(mut e: Engine, branch: u64, now: u64) fails { branches.Error } {
+pub fn Engine.check_live(mut e: Engine, branch: u64, now: u64)
+    needs { std.sys.Fs, commit.Events } fails { branches.Error } {
     let _ = e.db.check_live(branch, now)?
 }
 
+// The pure entry point cannot synchronize a deadline crossing. Only
+// branches without a deadline can start a statement through it.
 pub fn Engine.start(mut e: Engine, id: u64, now: u64) fails { Error, branches.Error } {
     let i = require_state(e, id, false)?
-    let branch = e.active[i].branch
-    let opening = e.active[i].reader == 0
-    let result = if opening { try e.db.acquire(now, .Branch { id: branch, at: .Head }) }
-        else { try e.db.check_live(branch, now) }
-    match result {
-        .Ok(reader) => { if opening { e.active[i].reader = reader } },
-        .Err(err) => {
-            e.reject(id)?
-            fail err
-        },
+    let admission = try e.db.unbounded(e.active[i].branch)
+    start_with(mut e, i, now, admission)?
+}
+
+pub fn Engine.start_at(mut e: Engine, id: u64, now: u64)
+    needs { std.sys.Fs, commit.Events } fails { Error, branches.Error } {
+    let i = require_state(e, id, false)?
+    let admission = try e.db.admit(e.active[i].branch, now)
+    start_with(mut e, i, now, admission)?
+}
+
+priv fn start_with(mut e: Engine, i: u64, now: u64, admission: Result<branches.Access, branches.Error>)
+    fails { Error, branches.Error } {
+    let access = match admission {
+        .Ok(access) => access,
+        .Err(err) => { e.reject(e.active[i].id)?; fail err },
+    }
+    e.active[i].access = access
+    if e.active[i].reader == 0 {
+        match try e.db.open_statement(access, now) {
+            .Ok(reader) => e.active[i].reader = reader,
+            .Err(err) => { e.reject(e.active[i].id)?; fail err },
+        }
     }
     e.active[i].prior = e.active[i].edits.len()
     e.active[i].prior_ranges = e.active[i].ranges.len()
@@ -168,9 +196,9 @@ pub fn Engine.commit_tx(mut e: Engine, id: u64, now: u64) -> Resolution
         return .RolledBack
     }
     let branch = e.active[i].branch
-    if (try e.db.check_live(branch, now)) is .Err(err) {
-        e.abort(id)?
-        fail err
+    match try e.db.admit(branch, now) {
+        .Ok(access) => e.active[i].access = access,
+        .Err(err) => { e.abort(id)?; fail err },
     }
     if e.active[i].edits.is_empty() && e.active[i].ranges.is_empty() {
         observe_allocations(mut e, i, true)?
