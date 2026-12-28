@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Exercise the Git entry point in a disposable copy of the index.
+set -euo pipefail
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+git checkout-index -a --prefix="$tmp/"
+cd "$tmp"
+git init -q
+git config core.hooksPath .githooks
+git add -A
+git -c user.name=Test -c user.email=test@example.org commit -qm baseline
+
+mkdir -p target/evidence
+echo previous >target/evidence/readiness.json
+tools/verify before branches::fork >plan
+jq -e '.operation.actions.branch_oracle_cases and .operation.errors.unavailable_version and
+       (.flows.branch_oracle_cases.requirements | index("branch_history")) and
+       (.flows.branch_oracle_cases.verifiers | index("formal/branch_oracle.py")) and
+       (.invariants | keys == ["branch_cut", "reachable_history"]) and
+       (.invariants.branch_cut | .fault and .required and .gaps[0] and
+        (.verifiers | index("formal/ForkOrder.tla")) and .reference == "not_run")' plan >/dev/null
+tools/verify before branch_cut >plan
+jq -e '.invariants | keys == ["branch_cut"]' plan >/dev/null
+if tools/verify before branches::unknown >log 2>&1; then
+    echo "accepted an unknown operation" >&2
+    exit 1
+fi
+
+grep -Fq 'Unknown AEL target' log
+
+echo '# changed' >>formal/branch_oracle.py
+git add formal/branch_oracle.py
+git show HEAD:formal/branch_oracle.py >formal/branch_oracle.py
+if git hook run pre-commit >log 2>&1; then
+    echo "unstaged repair hid staged verifier drift" >&2
+    exit 1
+fi
+grep -Fq 'drift/verifier-modified' log || { cat log; exit 1; }
+git add formal/branch_oracle.py
+echo '# changed' >>formal/branch_oracle.py
+echo '// staged' >>pkg/branches/views.blood
+git add pkg/branches/views.blood
+git hook run pre-commit
+grep -Fxq previous target/evidence/readiness.json
+echo "Preflight: targets, staged pins and report preservation checked."
