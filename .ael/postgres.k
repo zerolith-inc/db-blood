@@ -69,7 +69,7 @@ ael.Operation(ref.component("postgres"), "execute") {
 }
 
 impl.Bind(ref.component("postgres")) {
-    owns = [impl.glob("pkg/parser/**"), impl.glob("pkg/executor/**")]
+    owns = [impl.glob("pkg/parser/**"), impl.glob("pkg/executor/**"), impl.glob("pkg/catalog/**")]
 }
 
 impl.Bind(ref.invariant("sql_observations")) {
@@ -92,6 +92,8 @@ impl.Bind(ref.invariant("sql_observations")) {
 impl.Bind(ref.invariant("index_equivalence")) {
     verified_by = [
         impl.file("formal/RetainedIndex.lean", purpose = "Show compaction preserves the winning mutation and logical posting lists for every retained cut."),
+        impl.file("pkg/catalog/codec_tests.blood", purpose = "Require intact typed schema and row frames including append-only changes and NULL extension of inherited rows."),
+        impl.file("pkg/catalog/keys_tests.blood", purpose = "Keep physical locators in disjoint, typed table and index namespaces, including duplicate values."),
         impl.file("pkg/executor/direct_tests.blood", purpose = "Compare both paths independently with each PostgreSQL result across the same committed and private changes."),
         impl.file("pkg/executor/boundary_tests.blood", purpose = "Check backfill and historical index deletion across checkpoint, primary key reuse and restart."),
         impl.file("formal/postgres/plans.py", purpose = "Compare PostgreSQL sequential and named index paths with expected rows across private writes and fixed snapshots.")]
