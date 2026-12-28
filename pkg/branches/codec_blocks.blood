@@ -22,24 +22,29 @@ priv fn valid_graph(c: Catalog) -> bool {
         ids.insert(node.id)
         heads.insert(node.branch, node.id)
     }
-    if !unique_roots(c.live) || !unique_roots(c.pins) { return false }
+    if !unique_roots(c.live, false) || !unique_roots(c.pins, true) { return false }
     let main = false
     for root in c.live {
         if heads.get_cloned(root.id) != .Some(root.cut) { return false }
-        if root.id == 0 { main = std.bytes.eq(root.name, "main") }
+        if root.protected && root.expires_at.is_some() { return false }
+        if root.id == 0 { main = root.protected && std.bytes.eq(root.name, "main") }
     }
-    if !main || !valid_receipts(c) { return false }
+    if !main || !valid_receipts(c) || !valid_writes(c) { return false }
     for pin in c.pins {
         if pin.cut >= pin.id || pin.id > c.version || !ids.contains(pin.cut) || ids.contains(pin.id) { return false }
     }
     true
 }
 
-priv fn unique_roots(roots: Vec<Root>) -> bool {
+priv fn unique_roots(roots: Vec<Root>, pins: bool) -> bool {
     let names: Set<Vec<u8>> = Set.new()
     let ids: Set<u64> = Set.new()
     for root in roots {
-        if !names.insert(root.name.clone()) || !ids.insert(root.id) { return false }
+        let key: Vec<u8> = []
+        if pins { key.push_u64_le(root.scope) }
+        else { put_optional_time(mut key, root.parent_id) }
+        key.push_bytes(root.name)
+        if !names.insert(move key) || !ids.insert(root.id) { return false }
     }
     true
 }
@@ -67,19 +72,28 @@ priv fn read_roots(mut r: std.bytes.Reader) -> Option<Vec<Root>> {
     .Some(roots)
 }
 
+// ZBC3 prefixes the receipt section with retained SQL attribution.
 // ZBC2 adds the durable decision history before the ZBC1 root directory.
-// Both store the id/prior directory so rewiring a retained path needn't
+// All store the id/prior directory so rewiring a retained path needn't
 // rewrite unchanged ZBR1 rows. Reader leases do not survive process exit.
 priv fn encode_blocks(c: Catalog) -> Vec<Vec<u8>> fails { Error } {
     if !valid_graph(c) { fail .Invalid }
     let blocks: Vec<Vec<u8>> = []
     let meta = Vec.with_capacity_u8(28)
     meta.push_u64_le(std.u64.MAX)
-    meta.push_str(if c.receipts.is_empty() { "ZBC1" } else { "ZBC2" })
+    meta.push_str(if !c.writes.is_empty() { "ZBC3" } else if c.receipts.is_empty() { "ZBC1" } else { "ZBC2" })
     meta.push_u64_le(c.version)
     meta.push_u64_le(c.floor)
     for time in c.times { meta.push_u64_le(time) }
-    if !c.receipts.is_empty() {
+    if !c.writes.is_empty() {
+        meta.push_u64_le(c.writes.len())
+        for w in c.writes {
+            meta.push_u64_le(w.version)
+            meta.push_u64_le(w.branch)
+            put_actor(mut meta, w.actor)?
+        }
+    }
+    if !c.receipts.is_empty() || !c.writes.is_empty() {
         meta.push_u64_le(c.receipts.len())
         for item in c.receipts { put_receipt(mut meta, item)? }
     }
@@ -106,24 +120,37 @@ priv fn parse_blocks(blocks: Vec<Vec<u8>>) -> Option<Catalog> {
     let r = std.bytes.Reader.new(blocks[0])
     if r.u64_le()? != std.u64.MAX { return .None }
     let format = r.take(4)?
-    let managed = std.bytes.eq(format, "ZBC2")
+    let attributed = std.bytes.eq(format, "ZBC3")
+    let managed = attributed || std.bytes.eq(format, "ZBC2")
     if !managed && !std.bytes.eq(format, "ZBC1") { return .None }
     let version = r.u64_le()?
     let floor = r.u64_le()?
     if version >= r.remaining() / 8 { return .None }
     let times: Vec<u64> = []
     for _ in 0..=version { times.push(r.u64_le()?) }
+    let writes: Vec<SqlWrite> = []
+    if attributed {
+        let count = r.u64_le()?
+        if count == 0 || count > version { return .None }
+        for _ in 0..count {
+            writes.push(.{ version: r.u64_le()?, branch: r.u64_le()?, actor: read_actor(mut r)? })
+        }
+    }
     let receipts: Vec<Receipt> = []
     if managed {
         let count = r.u64_le()?
-        if count == 0 || count > version { return .None }
+        if (!attributed && count == 0) || count > version - writes.len() { return .None }
         for _ in 0..count { receipts.push(read_receipt(mut r)?) }
     }
     let live = read_roots(mut r)?
-    for item in receipts {
-        if (try project_deadline(mut live, item)) is .Err(_) { return .None }
-    }
     let pins = read_roots(mut r)?
+    let .Ok(main) = try find_root(live, 0) else { return .None }
+    live[main].protected = true
+    for item in receipts {
+        if item.outcome is .Pinned(_) {
+            if (try project(mut pins, receipts, item)) is .Err(_) { return .None }
+        } else if (try project(mut live, receipts, item)) is .Err(_) { return .None }
+    }
     if r.remaining() != (blocks.len() - 1) * 16 { return .None }
     let nodes: Vec<Node> = []
     for i in 1..blocks.len() {
@@ -133,11 +160,12 @@ priv fn parse_blocks(blocks: Vec<Vec<u8>>) -> Option<Catalog> {
         let run = std.bytes.Reader.new(blocks[i])
         if run.u64_le()? != id || !std.bytes.eq(run.take(4)?, "ZBR1") { return .None }
         let branch = run.u64_le()?
-        let changes = read_changes(mut run)?
+        let count = run.u32_le()?.to_u64()
+        let changes = read_changes(mut run, count)?
         if !run.is_empty() { return .None }
         nodes.push(.{ id, branch, prior, changes })
     }
-    .Some(.{ version, floor, nodes, live, pins, readers: [], times, receipts })
+    .Some(.{ version, floor, nodes, live, pins, readers: [], times, receipts, writes })
 }
 
 priv fn decode_blocks(blocks: Vec<Vec<u8>>) -> Catalog fails { Error } {
