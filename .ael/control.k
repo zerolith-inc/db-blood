@@ -101,7 +101,7 @@ impl.Bind(ref.invariant("scope_binding")) {
 }
 
 impl.Bind(ref.component("control")) {
-    owns = [impl.glob("pkg/control/**"), impl.glob("pkg/cli/**")]
+    owns = [impl.glob("pkg/control/**"), impl.glob("pkg/cli/**"), impl.glob("pkg/http/**")]
 }
 
 impl.Bind(ref.invariant("request_identity")) {
@@ -112,6 +112,7 @@ impl.Bind(ref.invariant("request_identity")) {
         impl.file("formal/Command.lean", purpose = "Recover the selected resource kind, ID and action from typed CLI routes and bodies, preserving explicit request and resource IDs."),
         impl.file("pkg/cli/command_tests.blood", purpose = "Resolve branch and snapshot selectors separately and decode CLI mutations through the management API. Preserve an explicitly assigned leading hyphen in a request ID without consuming a following flag. Reject ambiguous options, changed IDs and unsupported commands."),
         impl.file("pkg/control/dispatch_tests.blood", purpose = "Dispatch six JSON mutations for an already authorized actor and database. Check durable receipts, another run, principal isolation, invalid input, changed payloads and lost replies on a real file store. Confirm that observing expiry on rejected input leaves the request ID free and consumes no operation version."),
+        impl.file("pkg/http/frame_tests.blood", purpose = "Before management admission, deliver only one complete local HTTP/1.1 frame. Check every split of independent client requests and a UTF-8 response, exact byte counts, bounded lengths and rejection of ambiguous framing. This does not check authorization or replay."),
         impl.file("formal/Response.lean", purpose = "Recover the original public decision, prove that new targets use the creation version and keep replay independent of audit labels."),
         impl.file("pkg/control/response_tests.blood", purpose = "Check all six durable operations, terminal HTTP statuses and retry codes, credential-free targets, exact cuts and deadlines, and rejection of mismatched outcomes."),
         impl.file("formal/Mutation.lean", purpose = "Recover the original selectors and TTL patch from every accepted typed source and lifetime change."),
