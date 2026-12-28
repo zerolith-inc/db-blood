@@ -247,7 +247,78 @@ def publish(root):
           "interruption and lost reply, 11 -> 12, cold restores and missing WAL.")
 
 
+def checkpoint_race(root, last):
+    # B is a copy made after preparing 3. For the longer schedule a
+    # second copy can still win at 4 after B has already won at 3.
+    (root / "store/zdb").mkdir(parents=True)
+    a, b, c = (root / name for name in "ABC")
+    a.mkdir(mode=0o700)
+    key = "01" * 16 + "/" + "02" * 16 + "/selected"
+    for action in ("init", "seed", "fork"):
+        fixture["invoke"](a, action, fixture["cases"][action])
+
+    def command(db, token="-", stop="-"):
+        return [sys.argv[1], db, "publish", stop, str(port), token]
+
+    def publish_at(db, token, position):
+        out = subprocess.check_output(command(db, token), text=True, timeout=10)
+        selected = request(port, key)[0][-32:].hex()
+        compare("checkpoint publication", out, f"published {position} {selected}\n")
+        return selected
+
+    with server(root, writable=True) as (port, log):
+        old = publish_at(a, "-", 2)
+        fixture["invoke"](a, "parent", fixture["cases"]["parent"])
+        with paused(command(a, old, "archive_prepared")):
+            pass
+        shutil.copytree(a, b)
+        for position in range(4, last + 1):
+            fixture["invoke"](a, "collect", fixture["cases"]["parent"])
+            compare("collected", (a / f"log-{position - 4}").exists(), False)
+            with paused(command(a, old, "archive_prepared"), resume=position == last):
+                compare("prior selection", request(port, key)[0][-32:].hex(), old)
+                if position == last:
+                    winner = publish_at(b, old, 3)
+            if position == 4 and last > 4:
+                shutil.copytree(a, c)
+        compare("stale CAS", request(port, key)[0][-32:].hex(), winner)
+        fixture["refused"](command(a, old))
+        if last > 4:
+            start = len(gets(log))
+            with paused(command(a, winner, "archive_prepared"), resume=True):
+                reads = gets(log)[start:]
+                # The last GET after the selector supplies the proof for 3.
+                proof = reads[reads.index(key) + 1:][-1]
+                winner = publish_at(c, winner, 4)
+            # The newer proof for 4 is also required. Locate it while
+            # stopping before the conditional write, then damage it.
+            probe = shutil.copytree(a, root / "probe")
+            start = len(gets(log))
+            with paused(command(probe, winner, "archive_prepared")):
+                reads = gets(log)[start:]
+                needed = reads[reads.index(key) + 1:][-1]
+            compare("separate candidates", proof != needed, True)
+            data = request(port, needed)[0]
+            request(port, needed, "DELETE", status=204)
+            fixture["refused"](command(a, winner))
+            request(port, needed, "PUT", data[:-1] + bytes([data[-1] ^ 1]))
+            fixture["refused"](command(a, winner))
+            compare("unproven successor", request(port, key)[0][-32:].hex(), winner)
+            request(port, needed, "PUT", data)
+        publish_at(a, winner, last)
+        shutil.rmtree(a)
+        target = root / "cold"
+        target.mkdir(mode=0o700)
+        out = subprocess.check_output([sys.argv[1], target, "cold", "-", str(port), "-"],
+                                      text=True, timeout=10)
+        compare("checkpoint restore", out, f"restored {last}\n")
+        fixture["invoke"](target / "db", "inspect", fixture["cases"]["parent"])
+    print(f"S3 checkpoint: stale CAS, verified retry and cold restore at {last}.")
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         scenario(Path(tmp))
         publish(Path(tmp) / "publish")
+        for last in (4, 6):
+            checkpoint_race(Path(tmp) / f"race-{last}", last)

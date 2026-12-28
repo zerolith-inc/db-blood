@@ -26,7 +26,7 @@ WAL, HEAD = Path("log-1/wal"), Path("log-1/head")
 
 def lineage(work):
     shutil.copy(Path(__file__).with_name("ArchiveLineage.tla"), work)
-    for fault in ("none", "position", "forget", "image"):
+    for fault in ("none", "position", "forget", "image", "overwrite"):
         (work / "ArchiveLineage.cfg").write_text(
             f'INIT Init\nNEXT Next\nINVARIANT ExtendsSelection Cases\nCONSTANT Fault = "{fault}"\n')
         run = subprocess.run(["tlc", "-workers", "1", "ArchiveLineage"], cwd=work,
@@ -37,16 +37,21 @@ def lineage(work):
             compare("lineage outcomes", sorted(re.findall(
                 r'^<<"lineage", "([AB])", ([23]), (TRUE|FALSE)>>$', run.stdout, re.M)),
                 [("A", "2", "TRUE"), ("A", "3", "TRUE"), ("B", "2", "TRUE"), ("B", "3", "FALSE")])
+            compare("retries after stale CAS", sorted(re.findall(
+                r'^<<"race", (TRUE|FALSE), (\d+), (TRUE|FALSE)>>$', run.stdout, re.M)),
+                [("FALSE", "3", "TRUE"), ("FALSE", "99", "FALSE"),
+                 ("TRUE", "3", "TRUE"), ("TRUE", "4", "TRUE"), ("TRUE", "99", "FALSE")])
             compare("compacted histories", sorted(re.findall(
                 r'^<<"compact", "([AB])", "(\w+)", (TRUE|FALSE)>>$', run.stdout, re.M)),
                 [(w, phase, str(w == "A").upper()) for w in "AB" for phase in ("afterRetry", "direct", "retried")])
         else:
             witness = {
                 "position": ('writer = "B"', 'selected = 3', 'published = TRUE'),
+                "overwrite": ('phase = "checked"', 'selected = 3', 'published = FALSE'),
                 "forget": ('writer = "A"', 'selected = 2', 'published = FALSE'),
                 "image": ('writer = "B"', 'selected = 5', 'published = TRUE'),
             }[fault]
-            state = "State 6:" if fault == "image" else "State 5:"
+            state = {"image": "State 6:", "overwrite": "State 7:"}.get(fault, "State 5:")
             if not run.returncode or "Invariant ExtendsSelection is violated." not in run.stdout or not all(
                     line in run.stdout.split(state)[-1] for line in witness):
                 raise AssertionError(run.stdout)
