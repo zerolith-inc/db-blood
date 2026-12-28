@@ -27,7 +27,7 @@ def fixtures():
         cases[case] = (json.loads(seed), json.loads(left), json.loads(right))
         expected[case] = json.loads(changes)
     required = {"demo", "divergent", "edits", "created", "replacement", "created_bag",
-                "primary_name", "moved_index", "added_primary"}
+                "primary_name", "moved_index", "added_primary", "index_to_bag", "added_primary_row"}
     if missing := required - cases.keys():
         raise ValueError(f"missing logical diff cases: {missing}")
     return cases, expected
@@ -62,17 +62,21 @@ def duplicate_key(conn):
     raise AssertionError("duplicate primary key accepted")
 
 
+def table_columns(conn):
+    return conn.execute("""
+        SELECT table_name, column_name, data_type, is_nullable, column_default
+        FROM information_schema.columns WHERE table_schema = 'public'
+        ORDER BY table_name, ordinal_position
+    """).fetchall()
+
+
 def snapshot(conn, inherited, case, side):
     # Compare OIDs only within one database, before and after its own edits.
     # A fresh relation belongs to its side even if both sides chose the same
     # name and definition. Replay allocates unrelated OIDs for fresh objects.
     origins = {name: ("base", inherited[oid]) if oid in inherited else (side, name)
                for oid, name in relations(conn).items()}
-    columns = conn.execute("""
-        SELECT table_name, column_name, data_type, is_nullable, column_default
-        FROM information_schema.columns WHERE table_schema = 'public'
-        ORDER BY table_name, ordinal_position
-    """).fetchall()
+    columns = table_columns(conn)
     indexes = conn.execute("""
         SELECT tablename, indexname, indexdef FROM pg_indexes
         WHERE schemaname = 'public' ORDER BY tablename, indexname
@@ -84,11 +88,19 @@ def snapshot(conn, inherited, case, side):
     return dict(columns=columns, indexes=indexes, rows=rows, origins=origins, duplicate=duplicate)
 
 
+def insert_row(base, table, row):
+    inserted = base.execute(SQL("INSERT INTO {} VALUES ({}) RETURNING *").format(
+        Identifier(table), SQL(",").join(SQL("%s") for _ in row)), row).fetchone()
+    if inserted != tuple(row):
+        raise AssertionError(("new row", row, inserted))
+
+
 def reconstruct(base, changes, case, side):
     # Consume the full before-images before any schema edits, then add
     # after-images at their new widths. Discard the replay between sides.
     with base.transaction(force_rollback=True):
         inherited = relations(base)
+        columns = table_columns(base)
         for op, table, *args in changes:
             if op in ("delete", "update"):
                 old = args[0]
@@ -97,11 +109,19 @@ def reconstruct(base, changes, case, side):
                 if removed != [tuple(old)]:
                     raise AssertionError(("old row", old, removed))
             elif op == "count":
-                row, before, _ = args
+                row, before, after = args
+                names = [name for owner, name, *_ in columns if owner == table]
+                width = len(names)
+                if len(row) < width or (after == 0 and len(row) != width):
+                    raise AssertionError(("old width", row, width))
+                # An inherited index has no table columns. Inherited rows can
+                # match a wider image only through NULL extension.
                 removed = 0
-                if table in inherited.values():
-                    removed = base.execute(SQL("DELETE FROM {} WHERE v IS NOT DISTINCT FROM %s").format(
-                        Identifier(table)), row).rowcount
+                if names and all(value is None for value in row[width:]):
+                    match_row = SQL(" AND ").join(
+                        SQL("{} IS NOT DISTINCT FROM %s").format(Identifier(name)) for name in names)
+                    removed = base.execute(SQL("DELETE FROM {} WHERE {}").format(
+                        Identifier(table), match_row), row[:width]).rowcount
                 if removed != before:
                     raise AssertionError(("old count", row, before, removed))
 
@@ -136,13 +156,10 @@ def reconstruct(base, changes, case, side):
                     base.execute(SQL("CREATE INDEX {} ON {} ({})").format(
                         Identifier(name), Identifier(table), Identifier(column)))
                 case ["insert", table, row] | ["update", table, _, row]:
-                    inserted = base.execute(SQL("INSERT INTO {} VALUES ({}) RETURNING *").format(
-                        Identifier(table), SQL(",").join(SQL("%s") for _ in row)), row).fetchone()
-                    if inserted != tuple(row):
-                        raise AssertionError(("new row", row, inserted))
+                    insert_row(base, table, row)
                 case ["count", table, row, _, after]:
                     for _ in range(after):
-                        base.execute(SQL("INSERT INTO {} VALUES (%s)").format(Identifier(table)), row)
+                        insert_row(base, table, row)
                 case ["delete", _, _]:
                     pass
                 case _:
@@ -221,6 +238,11 @@ def replay_controls(case, base, views):
         bad_images = [
             ("old count", [right[0], ["count", "bag", [None], 1, 2], right[2]]),
         ]
+    elif case == "index_to_bag":
+        bad_images = [("old count", [*right[:2], ["count", "bag", [None], 1, 1]])]
+    elif case == "added_primary_row":
+        bad_views = [("right", "rows", [right[0], ["count", "t", ["ok", 2], 0, 1]])]
+        bad_images = [("old count", [right[0], ["count", "t", ["ok", 1], 1, 1]])]
     elif case == "replacement":
         bad_views = [("right", "origins", []), ("left", "origins", right)]
         bad_images = [("old index", [["drop_index", "items", "items_label", "id"], right[1]])]
