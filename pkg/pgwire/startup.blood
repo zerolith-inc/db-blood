@@ -36,3 +36,82 @@ priv fn startup(input: [u8]) -> Option<(Startup, u64)> fails { AdmissionError } 
     if database != "main" { fail AdmissionError.Database(database) }
     .Some((.Open { user, database }, size))
 }
+
+priv enum Stage { Startup, Initial, Proof(Exchange), Ready }
+pub struct Handshake { priv stage: Stage }
+
+pub fn Handshake.new() -> Handshake { .{ stage: .Startup } }
+pub fn Handshake.ready(h: Handshake) -> bool { h.stage is .Ready }
+
+priv fn authentication(mut out: Vec<u8>, code: u32, data: str) fails { Error } {
+    let at = begin_frame(mut out, 'R')
+    out.push_u32_be(code)
+    out.push_str(data)
+    end_frame(mut out, at)?
+}
+
+priv fn welcome(mut out: Vec<u8>, pid: u32) needs { std.sys.Random } fails { Error, std.os.Errno } {
+    authentication(mut out, 0, "")?
+    for field in ["server_version\018.7", "server_encoding\0UTF8", "client_encoding\0UTF8",
+                  "DateStyle\0ISO, MDY", "TimeZone\0UTC", "integer_datetimes\0on",
+                  "standard_conforming_strings\0on", "session_authorization\0postgres"] {
+        let at = begin_frame(mut out, 'S')
+        out.push_str(field)
+        out.push(0)
+        end_frame(mut out, at)?
+    }
+    let at = begin_frame(mut out, 'K')
+    out.push_u32_be(pid)
+    out.push_bytes(std.sys.Random.bytes(4)?)
+    end_frame(mut out, at)?
+    out.push_bytes(['Z',0,0,0,5,'I'])
+}
+
+pub fn fatal(code: str, message: str) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = []
+    let at = begin_frame(mut out, 'E')
+    out.push_str("SFATAL\0VFATAL\0C")
+    cstring(mut out, code)?
+    out.push('M')
+    cstring(mut out, message)?
+    out.push(0)
+    end_frame(mut out, at)?
+    out
+}
+
+pub fn Handshake.receive(mut h: Handshake, input: [u8], v: Verifier, pid: u32)
+    -> Option<(Vec<u8>, u64)> needs { std.sys.Random } fails { AdmissionError, Error, std.os.Errno } {
+    let out: Vec<u8> = []
+    if h.stage is .Startup {
+        let .Some(pair) = startup(input)? else { return .None }
+        let (request, size) = pair
+        if request is .Negotiate { return .Some((['N'], size)) }
+        authentication(mut out, 10, "SCRAM-SHA-256\0\0")?
+        h.stage = .Initial
+        return .Some((out, size))
+    }
+    if h.ready() { fail AdmissionError.Protocol }
+    if input.is_empty() { return .None }
+    if input[0] != 'p' { fail AdmissionError.Protocol }
+    if input.len() < 5 { return .None }
+    let size = 1 + std.bytes.load_u32_be(input, 1).to_u64()
+    if size < 5 || size > 10001 { fail AdmissionError.Protocol }
+    if input.len() < size { return .None }
+    let body = input[5..size]
+    if h.stage is .Initial {
+        if body.len() < 18 || !std.bytes.eq(body[..14], "SCRAM-SHA-256\0") ||
+            std.bytes.load_u32_be(body, 14).to_u64() != body.len() - 18 { fail AdmissionError.Protocol }
+        let .Ok(text) = try std.text.from_utf8_slice(body[18..]) else { fail AdmissionError.Protocol }
+        let nonce = std.enc.base64_str(std.sys.Random.bytes(18)?, .Standard)
+        let x = challenge(v, text, nonce)?
+        authentication(mut out, 11, x.first)?
+        h.stage = .Proof(x)
+    } else {
+        let .Proof(x) = h.stage else { fail AdmissionError.Protocol }
+        let .Ok(text) = try std.text.from_utf8_slice(body) else { fail AdmissionError.Protocol }
+        authentication(mut out, 12, confirm(v, x, text)?)?
+        welcome(mut out, pid)?
+        h.stage = .Ready
+    }
+    .Some((out, size))
+}
