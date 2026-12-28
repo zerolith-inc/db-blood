@@ -53,13 +53,32 @@ priv fn collect(root: str, manifest: Manifest) needs { std.sys.Fs } fails { std.
 
 pub fn Journal.open(dir: str, mode: Mode, tenant: types.TenantId, database: types.DatabaseId)
     -> Journal needs { std.sys.Fs, Events } fails { std.sys.IoError, Error } {
-    Journal.open_checked(dir, mode, tenant, database) { _ => true }?
+    Journal.open_checked(dir, mode, tenant, database, []) { _ => true }?
 }
 
-// Check ownership of the selected image under the generation lock, before
+// On creation, publish only the image supplied by the owner. On restart,
+// check ownership of the selected image under the generation lock, before
 // Store recovery can repair the WAL or head and before collecting old files.
 pub fn Journal.open_checked(dir: str, mode: Mode, tenant: types.TenantId, database: types.DatabaseId,
-                           owns: Vec<Vec<u8>> -> bool)
+                           genesis: Vec<Vec<u8>>, owns: Vec<Vec<u8>> -> bool)
+    -> Journal needs { std.sys.Fs, Events } fails { std.sys.IoError, Error } {
+    if mode == .Create && !owns(genesis) { fail Error.Invalid }
+    let journal = Journal.acquire(dir, mode, tenant, database, owns)?
+    errdefer Journal.close(move journal)
+    if mode == .Create {
+        // Generation zero is an unpublished predecessor for a nonempty
+        // initial image. A crash must never select it as a local journal.
+        if genesis.is_empty() {
+            publish_manifest(journal.manifest, journal.root, tenant, database)?
+        } else {
+            journal.install(genesis, true)?
+        }
+    }
+    move journal
+}
+
+priv fn Journal.acquire(dir: str, mode: Mode, tenant: types.TenantId, database: types.DatabaseId,
+                        owns: Vec<Vec<u8>> -> bool)
     -> Journal needs { std.sys.Fs, Events } fails { std.sys.IoError, Error } {
     let lock = std.sys.Fs.open(dir, .ReadNonBlockNoFollow)?
     errdefer std.sys.Fs.close_quiet(move lock)
@@ -80,9 +99,7 @@ pub fn Journal.open_checked(dir: str, mode: Mode, tenant: types.TenantId, databa
     }
     let store = Store.open("$root/log-${manifest.generation}", mode, tenant, database, log_id(manifest, tenant, database))?
     errdefer Store.close(move store)
-    if mode == .Create {
-        publish_manifest(manifest, root, tenant, database)?
-    } else {
+    if mode == .Recover {
         // A process may have died after rename but before directory sync.
         // Stabilize the selected name before deleting any predecessor.
         std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root))?
@@ -128,6 +145,11 @@ pub fn Journal.append(mut journal: Journal, data: Vec<u8>)
 // fences this handle until open has resolved the durable selector.
 pub fn Journal.rotate(mut journal: Journal, blocks: Vec<Vec<u8>>)
     needs { std.sys.Fs, Events } fails { std.sys.IoError, Error } {
+    journal.install(blocks, false)?
+}
+
+priv fn Journal.install(mut journal: Journal, blocks: Vec<Vec<u8>>, first: bool)
+    needs { std.sys.Fs, Events } fails { std.sys.IoError, Error } {
     let scope = journal.check()?
     journal.ready = false
     let root = journal.root.clone()
@@ -137,7 +159,9 @@ pub fn Journal.rotate(mut journal: Journal, blocks: Vec<Vec<u8>>)
     let fresh = Store.open(path, .Create, scope.tenant, scope.database, log_id(next, scope.tenant, scope.database))?
     errdefer Store.close(move fresh)
     std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root))?
-    if load_manifest(root, scope.tenant, scope.database)? != journal.manifest { fail Error.Corrupt }
+    if first {
+        if std.sys.Fs.exists("$root/current")? { fail Error.Corrupt }
+    } else if load_manifest(root, scope.tenant, scope.database)? != journal.manifest { fail Error.Corrupt }
     try {
         Events.reached("sealed")?
         publish_manifest(next, root, scope.tenant, scope.database)?
