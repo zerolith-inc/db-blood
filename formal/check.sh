@@ -48,7 +48,7 @@ python3 -I wake.py
 python3 -I register.py
 
 # Keep TLC state, crash traces and generated modules out of the checkout.
-for model in Visibility Transaction AllocationOrder CounterRead SavepointWaiters Retention Extended Portals ForkOrder RecoveryOrder Quorum Admission Review Budget Outcome ForkRecovery AuthorityRetry RequestRecovery BranchExpiry; do
+for model in Visibility Transaction AllocationOrder CounterRead SavepointWaiters Retention Extended Portals ForkOrder RecoveryOrder Quorum Admission Review Budget Outcome ForkRecovery AuthorityRetry RequestRecovery BranchExpiry ExpiryFloor; do
     cp "$model.tla" "$model.cfg" "$work"
     (
         cd "$work"
@@ -79,6 +79,28 @@ for witness in 'crash before sync' 'bound at admission' 'original after reuse' '
         exit 1
     }
 done
+
+while IFS= read -r witness; do
+    grep -Fxq "$witness" "$work/ExpiryFloor.log" || {
+        echo "Missing ExpiryFloor witness: $witness" >&2
+        exit 1
+    }
+done <<'EOF'
+"untimed refused"
+"before deadline"
+<<"synced", "read">>
+<<"synced", "extend">>
+<<"synced", "clear">>
+<<"synced", "commit">>
+<<"synced", "main">>
+"lost before sync"
+"lost reply"
+<<"rollback", "read">>
+<<"rollback", "extend">>
+<<"rollback", "clear">>
+<<"rollback", "commit">>
+"checkpoint and commit"
+EOF
 
 # Exercise both orders of retirement, retry, and both sides of the deadline.
 while IFS= read -r witness; do

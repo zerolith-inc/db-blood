@@ -79,6 +79,8 @@ impl.Bind(ref.invariant("scope_binding")) {
         impl.file("pkg/transactions/expiry_tests.blood", purpose = "Reject a new statement and read-only commit on an expired branch at every isolation level, allowing the running read to finish."),
         impl.file("pkg/executor/expiry_tests.blood", purpose = "Reject COMMIT and further SQL at expiry before asynchronous cleanup."),
         impl.file("pkg/branches/managed_tests.blood", purpose = "Check committed decisions and conflicts across a lost WAL response, checkpoint, TTL changes, pinned reads and name reuse."),
+        impl.file("formal/ExpiryFloor.tla", purpose = "Remember crossed deadlines across crashes and backwards clock adjustments without publishing an edit."),
+        impl.file("formal/ExpiryFloor.cfg", purpose = "Require durable admission before reply, version preservation and untimed refusal."),
         impl.file("formal/BranchExpiry.tla", purpose = "Order TTL changes, retries, pending work and retirement with a pinned reader and descendant."),
         impl.file("formal/BranchExpiry.cfg", purpose = "Check deadline boundaries, single retirement and progress under fair cleanup."),
         impl.file("pkg/executor/owner_tests.blood", purpose = "Keep simultaneous and reopened engines distinct even when their local transaction numbers and branch IDs match."),
@@ -90,6 +92,8 @@ impl.Bind(ref.invariant("scope_binding")) {
 impl.Bind(ref.invariant("request_identity")) {
     verified_by = [
         impl.file("pkg/branches/managed_tests.blood", purpose = "Check committed decisions and conflicts across a lost WAL response, checkpoint, TTL changes, pinned reads and name reuse."),
+        impl.file("formal/ExpiryFloor.tla", purpose = "Remember crossed deadlines across crashes and backwards clock adjustments without publishing an edit."),
+        impl.file("formal/ExpiryFloor.cfg", purpose = "Require durable admission before reply, version preservation and untimed refusal."),
         impl.file("formal/BranchExpiry.tla", purpose = "Order TTL changes, retries, pending work and retirement with a pinned reader and descendant."),
         impl.file("formal/BranchExpiry.cfg", purpose = "Check deadline boundaries, single retirement and progress under fair cleanup."),
         impl.file("pkg/branches/receipt_tests.blood", purpose = "Preserve the caller, request ID, typed branch payload, version and terminal result in one record and reject malformed or truncated encodings."),

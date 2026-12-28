@@ -9,6 +9,16 @@ import shutil
 ROOT = Path(__file__).resolve().parents[1]
 # Model, changed expression, replacement, required original detector.
 RULES = [
+    ("ExpiryFloor", "~Crossing", "TRUE", "BeforeReply"),
+    ("ExpiryFloor", "AppendFrame(<<now, 0>>)", "AppendFrame(<<now, 1>>)", "Preserve"),
+    ("ExpiryFloor", "AppendFrame(<<now, 0>>)", "AppendFrame(<<2, 0>>)", "Preserve"),
+    ("ExpiryFloor", "live' = Replay(root, wal)", "live' = root", "Durable"),
+    ("ExpiryFloor", "AppendFrame(<<live.floor, 1>>)", "AppendFrame(<<1, 1>>)", "Preserve"),
+    ("ExpiryFloor", "root' = Image(live.floor,", "root' = Image(1,", "Preserve"),
+    ("ExpiryFloor", "now # 0", "TRUE", "Boundary"),
+    ("ExpiryFloor", r"now < 2 /\ live.floor < 2", r'now < 2 /\ (live.floor < 2 \/ interrupted = "denied")', "Boundary"),
+    ("ExpiryFloor", "now # 0", "now > 1", "Boundary"),
+    ("ExpiryFloor", "Sync ==", r'Sync == /\ op # "commit"', "MustDecide"),
     ("BranchExpiry", "write' = IF Live THEN", """write' = IF deadline = 3 /\\ Live THEN write ELSE IF Live THEN""", "MustDecide"),
     ("BranchExpiry", "reader' = IF Live THEN",
      """reader' = IF deadline = 3 /\\ reader = "A" THEN reader ELSE IF Live THEN""", "MustDecide"),
@@ -176,7 +186,7 @@ def reject_other_rules():
 
 
 if __name__ == "__main__":
-    if len(RULES) != 58 or len({r[0] for r in RULES}) != 16:
+    if len(RULES) != 68 or len({r[0] for r in RULES}) != 17:
         raise AssertionError("missing TLC mutation")
     for rule in RULES:
         reject_tla(*rule)
