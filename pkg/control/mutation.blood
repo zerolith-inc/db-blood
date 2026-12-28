@@ -1,0 +1,110 @@
+namespace control
+
+@derive(Copy, Eq, Show)
+pub enum Error { Invalid, NotFound }
+
+pub struct Mutation { request_id: str, action: branches.Action }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct CreateBranch {
+    request_id: str,
+    name: str,
+    source_branch_id: std.FieldPatch<u64>,
+    snapshot_id: std.FieldPatch<u64>,
+    version: std.FieldPatch<u64>,
+    at: std.FieldPatch<u64>,
+    ttl_seconds: std.FieldPatch<u64>,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct CreateSnapshot {
+    request_id: str,
+    name: str,
+    branch_id: u64,
+    version: std.FieldPatch<u64>,
+    at: std.FieldPatch<u64>,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ChangeLifetime { request_id: str, ttl_seconds: std.FieldPatch<u64> }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Delete { request_id: str }
+
+priv fn decode<T: std.Json>(body: str) -> T fails { Error } {
+    let .Ok(value) = try std.json.decode<T>(body) else { fail .Invalid }
+    value
+}
+
+// Missing POST fields select a default. Only PATCH gives null a meaning.
+priv fn optional(field: std.FieldPatch<u64>) -> Option<u64> fails { Error } {
+    match field {
+        .Unchanged => .None,
+        .Set { value } => .Some(value),
+        .Clear => fail .Invalid,
+    }
+}
+
+priv fn selector(version: std.FieldPatch<u64>, at: std.FieldPatch<u64>) -> branches.Selector fails { Error } {
+    if optional(version)? is .Some(v) {
+        if !at.is_unchanged() { fail .Invalid }
+        return .Version(v)
+    }
+    if optional(at)? is .Some(t) { return .Time(t) }
+    .Head
+}
+
+priv fn create_branch(body: str) -> Mutation fails { Error } {
+    let req = decode<CreateBranch>(body)?
+    if (try branches.check_segment(req.name)) is .Err(_) { fail .Invalid }
+    let ttl = optional(req.ttl_seconds)?
+    if ttl == .Some(0) { fail .Invalid }
+    let at = selector(req.version, req.at)?
+    let action: branches.Action = if optional(req.source_branch_id)? is .Some(branch) {
+        if !req.snapshot_id.is_unchanged() { fail .Invalid }
+        .Fork { branch, at, name: req.name, ttl }
+    } else {
+        let .Some(pin) = optional(req.snapshot_id)? else { fail .Invalid }
+        if at != .Head { fail .Invalid }
+        .Restore { pin, name: req.name, ttl }
+    }
+    .{ request_id: req.request_id, action }
+}
+
+priv fn parse_action(method: str, path: str, body: str) -> Mutation fails { Error } {
+    if method == "POST" && path == "/branches" { return create_branch(body)? }
+    if method == "POST" && path == "/snapshots" {
+        let req = decode<CreateSnapshot>(body)?
+        if (try branches.check_segment(req.name)) is .Err(_) { fail .Invalid }
+        let at = selector(req.version, req.at)?
+        return .{ request_id: req.request_id, action: .Pin { branch: req.branch_id, name: req.name, at } }
+    }
+
+    let parts = path.splitn("/", 4)
+    if parts.len() != 3 || !parts[0].is_empty() { fail .NotFound }
+    let branch = parts[1] == "branches"
+    if !branch && parts[1] != "snapshots" { fail .NotFound }
+    if method != "DELETE" && !(method == "PATCH" && branch) { fail .NotFound }
+    if parts[2].starts_with("+") { fail .Invalid }
+    let number: Option<u64> = try std.num.parse_u64(parts[2])
+    let .Some(id) = number else { fail .Invalid }
+    if method == "PATCH" {
+        let req = decode<ChangeLifetime>(body)?
+        let .Some(ttl) = req.ttl_seconds.into_option() else { fail .Invalid }
+        if ttl == .Some(0) { fail .Invalid }
+        return .{ request_id: req.request_id, action: .Lifetime { id, ttl } }
+    }
+    let req = decode<Delete>(body)?
+    let action: branches.Action = if branch { .Drop(id) } else { .Release(id) }
+    .{ request_id: req.request_id, action }
+}
+
+pub fn mutation(method: str, path: str, body: str) -> Mutation fails { Error } {
+    let item = parse_action(method, path, body)?
+    if item.request_id.is_empty() || item.request_id.contains("\0") { fail .Invalid }
+    item
+}
