@@ -39,8 +39,11 @@ priv struct Pending {
     drop_lock: Option<Vec<u8>> = .None,
 }
 
-// A portal owns a copy so that replacing its source cannot retarget Execute.
 priv struct Prepared { batch: Pending, description: Output }
+
+// Bind owns the batch independently of its source. Execute transfers it
+// once to run (or its waiting continuation), leaving metadata for Describe.
+priv struct Portal { batch: Option<Pending>, description: Output }
 
 pub struct Session {
     priv branch: u64,
@@ -50,7 +53,7 @@ pub struct Session {
     priv state: State,
     priv pending: Option<Pending>,
     priv prepared: Option<Prepared> = .None,
-    priv portal: Option<Prepared> = .None,
+    priv portal: Option<Portal> = .None,
     priv completed: Vec<Output> = [],
 }
 
@@ -162,11 +165,27 @@ pub fn Session.resolve_live(mut s: Session, mut e: transactions.Engine, formats:
     run(mut s, mut e, .None, batch)?
 }
 
+priv fn drop_portal(mut s: Session, mut e: transactions.Engine) fails { transactions.Error, branches.Error } {
+    if s.tx != 0 { e.close_portal(s.tx)? }
+    s.portal = .None
+}
+
+pub fn Session.close_live(mut s: Session, mut e: transactions.Engine, portal: bool) -> Reply
+    fails { transactions.Error, branches.Error } {
+    bind(mut s, e)?
+    if s.pending.is_some() { fail transactions.Error.Invalid }
+    if portal { drop_portal(mut s, mut e)? } else { s.prepared = .None }
+    .{ results: [.Empty], state: s.state }
+}
+
 pub fn Session.describe_portal(mut s: Session, mut e: transactions.Engine) -> Reply
     fails { transactions.Error, branches.Error } {
     bind(mut s, e)?
     if s.pending.is_some() { fail transactions.Error.Invalid }
     let .Some(plan) = s.portal else { return s.protocol_error(mut e, "34000")? }
+    if s.state == .InError && plan.description is .Rows { .. } {
+        return s.protocol_error(mut e, "25P02")?
+    }
     .{ results: [plan.description.clone()], state: s.state }
 }
 
@@ -175,10 +194,26 @@ pub fn Session.execute_live(mut s: Session, mut e: transactions.Engine) -> Reply
     fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
     bind(mut s, e)?
     if s.pending.is_some() { fail transactions.Error.Invalid }
-    let .Some(plan) = std.mem.replace(mut s.portal, .None) else { return s.protocol_error(mut e, "34000")? }
-    let batch = move plan.batch
-    batch.phase = .Execute
-    run(mut s, mut e, .None, batch)?
+    let .Some(portal) = std.mem.replace(mut s.portal, .None) else { return s.protocol_error(mut e, "34000")? }
+    if std.mem.replace(mut portal.batch, .None) is .Some(batch) {
+        if batch.statements.is_empty() {
+            portal.batch = .Some(move batch)
+            s.portal = .Some(move portal)
+            return .{ results: [.Empty], state: s.state }
+        }
+        s.portal = .Some(move portal)
+        batch.phase = .Execute
+        return run(mut s, mut e, .None, batch)?
+    }
+    let drained = portal.description is .Rows { .. }
+    s.portal = .Some(move portal)
+    if s.state == .InError { return s.protocol_error(mut e, "25P02")? }
+    // Even a zero-row fetch is a new dispatch, never a cached response.
+    let now = seconds(.None)
+    observe_dispatch(mut s, mut e, now)?
+    check_live(mut s, mut e, now)?
+    if !drained { return s.protocol_error(mut e, "55000")? }
+    .{ results: [.Command("SELECT 0")], state: s.state }
 }
 
 // Sync commits only a successful implicit unit. reject() has already
@@ -188,7 +223,7 @@ pub fn Session.sync_live(mut s: Session, mut e: transactions.Engine) -> State
     fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
     bind(mut s, e)?
     if s.pending.is_some() { fail transactions.Error.Invalid }
-    if s.state != .InTrans { s.portal = .None }
+    if s.state == .Idle { drop_portal(mut s, mut e)? }
     let now = seconds(.None)
     observe_dispatch(mut s, mut e, now)?
     if s.state is .Idle && s.tx != 0 { let _ = finish(mut s, mut e, now)? }
@@ -214,7 +249,7 @@ priv fn submit(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, s
             return .{ results: [.Failure(diag)], state: s.state }
         },
     }
-    if phase == .Simple && !statements.is_empty() { s.portal = .None }
+    if phase == .Simple && !statements.is_empty() { drop_portal(mut s, mut e)? }
     if phase == .Parse && statements.len() > 1 { return s.protocol_error(mut e, "42601")? }
     run(mut s, mut e, fixed, .{ sql: sql.clone(), statements, path: path.clone(), at: 0, phase })?
 }
@@ -282,7 +317,8 @@ priv fn run(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, batc
                     if results[0] is .Rows { fields, .. } && count > 1 && count != fields.len() {
                         return s.protocol_error(mut e, "08P01")?
                     }
-                    s.portal = .Some(.{ batch: batch.clone(), description: results[0].clone() })
+                    if !(results[0] is .Rows { .. }) { drop_portal(mut s, mut e)? }
+                    s.portal = .Some(.{ batch: .Some(batch.clone()), description: results[0].clone() })
                 }
             }
         }
@@ -290,6 +326,14 @@ priv fn run(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, batc
         err => { s.completed = move results; fail err },
     }
     .{ results, state: s.state, waiting: s.pending.is_some() }
+}
+
+priv fn check_live(mut s: Session, mut e: transactions.Engine, now: u64)
+    needs { std.sys.Fs, commit.Events } fails { transactions.Error, branches.Error } {
+    if s.tx != 0 && (try e.check_live(s.branch, now)) is .Err(err) {
+        reject(mut s, mut e)?
+        fail err
+    }
 }
 
 priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, batch: Pending,
@@ -335,10 +379,7 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
         }
         // Name resolution and a resumed row wait may precede Engine.start.
         // Recheck the original identity before either can return anything.
-        if s.tx != 0 && (try e.check_live(s.branch, now)) is .Err(err) {
-            reject(mut s, mut e)?
-            fail err
-        }
+        check_live(mut s, mut e, now)?
         if s.tx == 0 { s.tx = e.begin_at(s.branch, .ReadCommitted, false, now)? }
         if stmt is .Begin {
             s.state = .InTrans
