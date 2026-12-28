@@ -495,3 +495,119 @@ test "retired stream identity survives in the head and in the WAL alone" {
 test "unpublished stream identity survives in its installed head" {
     provide { std.sys.Host, Silent } { detached_head(false)? }
 }
+
+@tag("native")
+test "a replacement after head sync cannot be acknowledged" {
+    for stage in ["head_synced", "published"] {
+        provide { std.sim.SimDisk, std.sys.SimFs, Silent } {
+            std.sys.Fs.make_dir_all("data")?
+            let store = open_test(.Create)?
+            defer Store.close(move store)
+            assert store.write(pair(1))?.value == 1
+            let bytes = std.sys.Fs.read("data/wal.v2")?
+            bytes.append_copy(wal.encode(successor(store.head)?, store.head.checksum, pair(3))?)
+            provide { ReplaceFile(stage, "data/wal.v2", bytes) } {
+                failed_append(mut store, pair(2))?
+            }
+            assert std.sys.Fs.read("data/wal.v2")? == bytes
+        }
+    }
+}
+
+@tag("native")
+test "replay cannot promote different WAL bytes" {
+    for stage in ["replay", "recovery_synced"] {
+        provide { std.sim.SimDisk, std.sys.SimFs, Silent } {
+            std.sys.Fs.make_dir_all("data")?
+            let (old, changed) = {
+                let store = open_test(.Create)?
+                defer Store.close(move store)
+                let old = std.sys.Fs.read("data/head.v2")?
+                let changed = wal.encode(successor(store.head)?, store.head.checksum, pair(2))?
+                assert store.write(pair(1))?.value == 1
+                (old, changed)
+            }
+            std.sys.Fs.write("data/head.v2", old)?
+            provide { ReplaceFile(stage, "data/wal.v2", changed) } {
+                let refused = try {
+                    let store = open_test(.Recover)?
+                    Store.close(move store)
+                    false
+                } catch { Error.Corrupt => true, _ => ? }
+                assert refused
+            }
+            assert std.sys.Fs.read("data/head.v2")? == old
+            assert std.sys.Fs.read("data/wal.v2")? == changed
+        }
+    }
+}
+
+@tag("live")
+test "a detached directory without other evidence cannot authorize a torn foreign head" {
+    provide { std.sys.Host, Silent } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let db: types.DatabaseId = .{ bytes: [0,0,0,0,90,67,74,49,1,0,0,0,0,0,0,0] }
+        {
+            let journal = Journal.open(root, .Create, db)?
+            defer Journal.close(move journal)
+            for _ in 0..374 { journal.rotate([block(1, 1)])? }
+        }
+        let record = std.text.from_hex(OLD_DROP)?
+        for id in [373u64, 372] {
+            let dir = "$root/log2-$id"
+            std.sys.Fs.create_dir(dir)?
+            let path = "$dir/.head.v2.blood-tmp-7-8"
+            std.sys.Fs.write(path, record[..56].to_vec())?
+            let refused = try {
+                let journal = Journal.open(root, .Recover, db)?
+                Journal.close(move journal)
+                false
+            } catch { Error.Corrupt => true, _ => ? }
+            assert refused && std.bytes.eq(std.sys.Fs.read(path)?, record[..56])
+            std.sys.Fs.remove(path)?
+        }
+        let live = Journal.open(root, .Recover, db)?
+        defer Journal.close(move live)
+        assert live.blocks()? == [block(1, 1)]
+    }
+}
+
+// Model two writes in one filesystem timestamp tick by sampling the common
+// metadata after replacement. Keep the decoded head and expected frame.
+priv fn same_tick(replay: bool) needs { std.sys.Fs, Events, std.r#test.Asserts, std.sys.Env }
+    fails { Error, std.sys.IoError, wal.Error } {
+    let tmp = std.r#test.TempDir.new()?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let store = Store.open(tmp.path(), .Create, .{ bytes: [2; 16] }, .{ bytes: [3; 16] })?
+    defer Store.close(move store)
+    assert store.write(pair(1))?.value == 1
+    let prior = store.head
+    let next = successor(prior)?
+    let frame = wal.encode(next, prior.checksum, pair(2))?
+    let changed = wal.encode(next, prior.checksum, pair(3))?
+    assert frame.len() == changed.len()
+    assert store.write(pair(2))?.value == 2
+    let decoded = store.head
+    if replay { save_head(prior, store.path)? }
+    assert std.sys.Fs.write_at(store.log, prior.end, changed)? == frame.len()
+    let image = std.sys.Fs.stat_fd(store.log)?
+    store.changed = image.changed.ns
+    let refused = try {
+        if replay { check_repair(store, image, prior, decoded)? }
+        else { check_selected(store, decoded.end, frame)? }
+        false
+    } catch { Error.Corrupt => true, _ => ? }
+    assert refused
+}
+
+@tag("live")
+test "replay rechecks its decoded prefix on a coarse clock" {
+    provide { std.sys.Host, Silent } { same_tick(true)? }
+}
+
+@tag("live")
+test "publication rechecks the last frame on a coarse clock" {
+    provide { std.sys.Host, Silent } { same_tick(false)? }
+}
