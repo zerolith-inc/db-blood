@@ -196,6 +196,11 @@ ID in `identity.v2` (ZID2) and opens `db.v2`. Checkpoint manifests (ZJM3),
 durable heads (ZHD2) and WAL frames (ZWL2) bind replay to this database.
 A checkpoint also records a digest of its predecessor, committed WAL prefix
 and ordered blocks so converging data cannot erase a difference in history.
+Before staging a checkpoint, the writer verifies the selected manifest, runs,
+head and complete WAL. It rechecks both generations and the selected manifest
+before publication and cleanup. A mismatch stops the switch and leaves the
+previous WAL available for repair. Recovery rechecks the selected generation
+before removing old files.
 The CLI journal (ZCJ2) scopes requests by database, principal and request ID.
 
 Stores and journals from the tenant-based pre-release must remain separate.
