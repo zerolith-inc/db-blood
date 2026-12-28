@@ -111,7 +111,7 @@ impl.Bind(ref.invariant("sql_observations")) {
         impl.file("formal/postgres/upstream.py", purpose = "Check pinned pg_regress, isolation, wire protocol and external client cases."),
         impl.file("formal/postgres/django_settings.py", purpose = "Bind upstream Django application tests to the private PostgreSQL endpoint."),
         impl.file("formal/postgres/negative.py", purpose = "Reject changed observations on the pinned reference."),
-        impl.file("formal/postgres/queries.py", purpose = "同じ入力で結果・型・エラー・接続状態を照合する。")
+        impl.file("formal/postgres/queries.py", purpose = "Compare results, types, errors and connection state for identical inputs.")
     ]
     unverified = [
         impl.Gap { reason = "Compare predicates and ordering that require actual tuple locations or transaction and command IDs. PostgreSQL evaluates these values. The candidate currently rejects such reads with 0A000." },
