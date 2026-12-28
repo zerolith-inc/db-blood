@@ -377,6 +377,9 @@ def synchronous_insert(proc, conn, suffix=""):
     while int(stat.read_text().split()[13]) < start + 3:
         if time.monotonic() >= deadline or select.select([conn.pgconn.socket], [], [], 0.002)[0]:
             raise AssertionError("missed synchronous insert")
+    # The process may already have passed three ticks on our first read.
+    if select.select([conn.pgconn.socket], [], [], 0)[0]:
+        raise AssertionError("insert replied before cancellation")
 
 
 def reference_wait(holder, deadline):
@@ -388,13 +391,13 @@ def reference_wait(holder, deadline):
         time.sleep(0.005)
 
 
-def cancel_after_sync(holder, waiter, observer, proc=None):
+def cancel_after_sync(holder, waiter, observer, proc=None, *, full=False):
     # Query A has no lock wait. PostgreSQL interrupts the sleep. Blood
     # currently finishes synchronous work before processing the cancel.
     # In either case the same session's Query B must be unaffected.
     query(holder, "BEGIN; UPDATE items SET label='holder' WHERE id=2",
           [{"tag": "BEGIN"}, {"tag": "UPDATE 1"}], "INTRANS")
-    with ExitStack() as stack:
+    with ExitStack() as stack, ExitStack() as limit:
         if proc is None:
             waiter.pgconn.send_query(b"SELECT pg_sleep(10)")
             deadline = time.monotonic() + 5
@@ -406,12 +409,27 @@ def cancel_after_sync(holder, waiter, observer, proc=None):
             expected = [{"error": "57014"}]
         else:
             query(observer, "CREATE TABLE work(i bigint PRIMARY KEY)", [{"tag": "CREATE TABLE"}])
-            stack.enter_context(free_descriptors(proc, 1))
-            synchronous_insert(proc, waiter)
+            if full:
+                # A durable commit itself needs a descriptor.
+                query(waiter, "BEGIN", [{"tag": "BEGIN"}], "INTRANS")
+            limit.enter_context(free_descriptors(proc, 0 if full else 1))
+            synchronous_insert(proc, waiter, "; ROLLBACK" if full else "")
             expected = [{"tag": "INSERT 0 3500"}]
+            if full:
+                expected.append({"tag": "ROLLBACK"})
         cancel = send_cancel(stack, waiter)
         completion(waiter, expected, "IDLE")
         waiter.pgconn.send_query(b"BEGIN; UPDATE items SET label='next' WHERE id=2; COMMIT")
+        if full:
+            # Force another round trip before sampling both sockets. A
+            # stalled event loop must not pass the missing-prefix check.
+            query(observer, client["SELECT"], [client["BASE"]])
+            ready = select.select([cancel.socket, waiter.pgconn.socket], [], [], 0.1)[0]
+            if cancel.socket in ready:
+                raise AssertionError("cancellation did not defer at zero capacity")
+            if waiter.pgconn.socket in ready:
+                raise AssertionError("next Query started before deferred cancellation")
+            limit.close()
         tags = [{"tag": "BEGIN"}, {"tag": "UPDATE 1"}, {"tag": "COMMIT"}]
         deadline = time.monotonic() + 5
         if proc is None:
@@ -424,6 +442,8 @@ def cancel_after_sync(holder, waiter, observer, proc=None):
         query(holder, "COMMIT", [{"tag": "COMMIT"}])
         completion(waiter, tags, "IDLE")
         query(observer, client["SELECT"], [dict(client["BASE"], rows=[["1", "base"], ["2", "next"]])])
+        if full:
+            query(observer, "SELECT * FROM work", [{"tag": "SELECT 0", "fields": [["i", 20, -1]], "rows": []}])
 
 
 def cancel_before_next(proc, holder, waiter, observer, dsn):
@@ -471,8 +491,8 @@ def cancel_at_release(executable, root, case, waiter_first):
         waiter, holder = [stack.enter_context(closing(psycopg.connect(dsn, autocommit=True))) for _ in range(2)]
         if not waiter_first:
             waiter, holder = holder, waiter
-        if case == "boundary":
-            cancel_after_sync(holder, waiter, observer, proc)
+        if case in ("boundary", "boundary_full"):
+            cancel_after_sync(holder, waiter, observer, proc, full=case == "boundary_full")
             return
         if case == "held":
             cancel_before_next(proc, holder, waiter, observer, dsn)
@@ -747,8 +767,9 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as root:
         configure(Path(root))
         lifecycle(executable, Path(root))
-        for case in ("during", "queued", "ordinary", "reset", "restore", "full", "held", "boundary"):
+        for case in ("during", "queued", "ordinary", "reset", "restore", "full", "held", "boundary", "boundary_full"):
             for waiter_first in (True, False):
                 cancel_at_release(executable, Path(root), case, waiter_first)
     print("M6 Query boundary: PostgreSQL 18.7 and both local connection orders checked.")
+    print("M6 deferred cancellation: zero free descriptors, independent read and next commit in both orders.")
     print("M6 local process: startup, exclusion, cancel, descriptor recovery, disconnect, SIGTERM, SIGKILL and damaged store checked.")

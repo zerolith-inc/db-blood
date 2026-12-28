@@ -63,7 +63,14 @@ During == /\ probe = "new" /\ peer = "waiting" /\ Release /\ holder' = "commit"
 \* queued and no waiter. Prefix starts the next Query on this socket.
 \* Draining the old request must leave that Query untouched.
 Boundary == /\ probe = "new" /\ free = 2 /\ peer = "pending" /\ holder = "active"
-            /\ probe' = "prior" /\ free' = 1 /\ UNCHANGED query
+            /\ probe' \in {"prior","full"} /\ free' = IF probe' = "prior" THEN 1 ELSE 0
+            /\ UNCHANGED query
+\* Only an external limit cut can remove even WAL capacity. While the
+\* prior cancellation cannot be accepted, one unrelated read can finish.
+\* Assume eventual limit restoration for progress, not for safety.
+Full == probe \in {"full","observed"}
+Observe == /\ probe = "full" /\ probe' = "observed" /\ UNCHANGED <<free, query>>
+Reopen == /\ Full /\ probe' = "prior" /\ free' = 1 /\ UNCHANGED query
 Discard == /\ probe = "prior" /\ probe' = "served" /\ UNCHANGED <<free, query>>
 \* A lower soft limit leaves only WAL capacity and defers a queued
 \* cancellation. Admission can recover on holder reset (before retry),
@@ -82,11 +89,11 @@ Standby == /\ probe \in {"held","deferred"} /\ Cancel
            /\ probe' = "served" /\ UNCHANGED free
 Stall == /\ probe = "received" /\ probe' = "expired"
          /\ UNCHANGED <<free, query>>
-Pending == probe \in {"prior","received","expired","behind","ordinary","backlog","deferred","recovered","restored","held"}
+Pending == Full \/ probe \in {"prior","received","expired","behind","ordinary","backlog","deferred","recovered","restored","held"}
 Deliver == /\ Pending /\ Cancel /\ probe \notin {"held","deferred"}
            /\ probe' = "closed" /\ free' = IF probe \in {"backlog","recovered","restored"} THEN free ELSE free + 1
-NextProbe == Boundary \/ Discard \/ Accept \/ Classify \/ Handoff \/ Ordinary \/ During \/ Defer \/ Recover \/ Restore \/ Held \/ Standby \/ Stall \/ Deliver
-Reserve == /\ free >= 1
+NextProbe == Observe \/ Reopen \/ Boundary \/ Discard \/ Accept \/ Classify \/ Handoff \/ Ordinary \/ During \/ Defer \/ Recover \/ Restore \/ Held \/ Standby \/ Stall \/ Deliver
+Reserve == /\ IF Full THEN free = 0 ELSE free >= 1
            /\ (probe \notin {"startup","served"} /\ ~Pending => free >= 2)
            /\ (probe = "startup" => ENABLED (NextProbe /\ probe' = "closed"))
 QueryStep == Cancel \/ Release \/ Prefix \/ Retry \/ Resume \/ Read \/ Leave \/ HalfClose
@@ -99,8 +106,11 @@ Service == /\ (probe = "startup" /\ free = 1 /\ peer = "waiting" =>
 Priority == Pending => ~ENABLED (Next /\ Resume)
 BoundaryOrder == probe = "prior" => /\ ~ENABLED (Next /\ Prefix)
                                     /\ ENABLED (Next /\ Discard)
+DeferredOrder == Full => /\ ~ENABLED (Next /\ Prefix)
+                         /\ ENABLED (Next /\ Reopen)
+                         /\ (probe = "full" => ENABLED (Next /\ Observe))
 Drain == (probe = "startup" \/ Pending) ~> probe \in {"client","closed","served"}
-Spec == Init /\ WF_vars(Discard) /\ WF_vars(Classify) /\ WF_vars(Standby) /\ WF_vars(Deliver) /\ [][Next]_vars /\ WF_query(Release) /\ WF_query(Prefix)
+Spec == Init /\ WF_vars(Reopen) /\ WF_vars(Discard) /\ WF_vars(Classify) /\ WF_vars(Standby) /\ WF_vars(Deliver) /\ [][Next]_vars /\ WF_query(Release) /\ WF_query(Prefix)
         /\ WF_query(Resume) /\ WF_query(Read)
 Once == LET completed == peer \in {"ready","done"}
             prefix == <<"begin","update","commit","idle">>
