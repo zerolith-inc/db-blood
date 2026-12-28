@@ -111,6 +111,7 @@ impl.Bind(ref.flow("archive_interruption_cases")) {
     verified_by = [
         impl.file("formal/ArchiveRestore.tla", purpose = "Generate isolated recovery schedules on either side of external publication and reject admission before complete replay and sync."),
         impl.file("formal/archive_restore.py", purpose = "After removing the source, stage archived Blood files, interrupt recovery and distinguish a stale pin from a valid but unpublished WAL tail."),
+        impl.file("pkg/host/archive_tests.blood", purpose = "Publish a bounded Blood journal into independent local objects. Reject stale, divergent and incomplete replacements, retry after response loss and restore the selected prefix cold after disk loss."),
         impl.file("formal/branch_process.py", purpose = "Provide eager-copy views and check exclusive open during each process interruption."),
         impl.file("branchcheck.blood", purpose = "Drive real checkpoint, replay, release and further writes through the branch database."),
         impl.file("tools/verify", purpose = "Run the archive fixture in the native branch suite.")
