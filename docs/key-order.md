@@ -1,43 +1,44 @@
-# ソート済み run のキー順と列境界
+# Key order and column boundaries in sorted runs
 
-[契約](../.ael/key_order.k) の `key_order_cases` は、同じ索引定義の下で
-`int2` と `bytea` を比較する参照例です。[Lean](../formal/KeyOrder.lean) の
-`Bytes` は符号なしバイトの列で、先頭から辞書順に比較します。
+The `key_order_cases` in the [contract](../.ael/key_order.k) provide reference examples for comparing
+`int2` and `bytea` under a single index definition. In [Lean](../formal/KeyOrder.lean),
+`Bytes` is a sequence of unsigned bytes compared lexicographically from the first byte.
 
-## 先に壊れる例を確認する
+## Start with the failure cases
 
-| 入力 | 誤った扱い | 起こること |
+| Input | Incorrect approach | Result |
 |---|---|---|
-| `(空, 00)` と `(00, 空)` | 生の値を連結 | 両方とも `00` になり、別の行を同じキーとして扱う |
-| `-1` と `0` | 2 の補数を上位バイトから比較 | `ff ff` が `00 00` の後に来る |
-| 空と `00` を DESC | 生の各バイトだけ反転 | 空は `ff` より前のままで、範囲の両端が逆転しない |
+| `(empty, 00)` and `(00, empty)` | Concatenate the raw values | Both become `00`, so distinct rows share a key |
+| `-1` and `0` | Compare two's complement representations most significant byte first | `ff ff` sorts after `00 00` |
+| Empty and `00` in DESC order | Invert only the raw bytes | Empty still sorts before `ff`, so the endpoints do not reverse |
 
-## 参照符号
+## Reference encoding
 
-- `int2` に 32768 を加え、上位バイトから 2 バイトにします。昇順の
-  `-32768, -1, 0, 32767` は順に `00 00`、`7f ff`、`80 00`、`ff ff` です。
-- `bytea` の各バイト b を `01 b` にして、末尾に `00` を付けます。
-  空は `00`、値 `00 ff` は `01 00 01 ff 00` です。
-- DESC では終端までの各バイトを 255 から引きます。ここまでが値の部分です。
-  その先頭に非 NULL を示す `01` を付けます。NULL は FIRST なら `00`、
-  LAST なら `02` の 1 バイトだけです。指定を省くと ASC は LAST、DESC は FIRST です。
+- Add 32768 to the `int2` value and write it as two bytes, most significant byte first.
+  In ascending order, `-32768, -1, 0, 32767` encode as `00 00`, `7f ff`, `80 00`, and `ff ff`, respectively.
+- Encode each byte b of a `bytea` value as `01 b` and append `00`.
+  An empty value encodes as `00`, and the value `00 ff` encodes as `01 00 01 ff 00`.
+- For DESC, subtract each byte from 255, including the terminator. This completes the value portion.
+  Prefix it with `01` to mark a non-NULL value. NULL takes just one byte, `00` for FIRST
+  or `02` for LAST. The defaults are LAST for ASC and FIRST for DESC.
 
-同じDB、ブランチ、キー空間、索引と比較定義の中で列を連結します。
-二次索引では後ろに行の識別子、さらにコミット版の降順が続きます。
-列の比較が同順のときだけ次を調べます。たとえば `n = 0` は、最初の列
-`01 80 00` が一致するすべての行・版を対象にします。範囲の下端と上端は
-このグループの直前と直後です。次の列が空の行だけを探す場合は、その列の
-終端までを含めます。逆走すると全列の向きと NULL の位置が一緒に逆転します。
+Concatenate columns within the same database, branch, keyspace, index, and comparison definition.
+In a secondary index, the row identifier follows the columns, followed by the commit version in descending order.
+Compare the next column only when the current column ties. For example, `n = 0` selects every row and
+version whose first column matches `01 80 00`. The lower and upper bounds fall immediately before and
+after this group. To find only rows with an empty value in the next column, extend the prefix through
+that column's terminator. A backward scan reverses both the direction and NULL placement of every column.
 
-比較に使う情報は、その時点のカタログの型、演算子クラス、照合順序と版、
-列ごとの向きと NULL 順、符号化版です。比較定義の異なるバイトをそのまま
-マージしたり、ブロックを読み飛ばす判断に使ったりしません。比較キーだけでは
-元の値を復元できない型では元の値も保持します。実データの圧縮方式は未決定です。
+Comparison uses the catalog metadata at the selected point in time — type, operator class, collation and
+its version, direction and NULL placement per column, and encoding version. Never merge raw bytes across
+different comparison definitions or use such comparisons to skip blocks. For types whose comparison keys
+cannot reconstruct the original values, retain the original values too. The compression scheme for stored
+data remains undecided.
 
-## PostgreSQL 18.7 での参照入力
+## Reference input for PostgreSQL 18.7
 
-リポジトリの一時クラスタと同条件の UTF-8、C ロケール、UTC で実行します。
-下の SQL は 1 セッションで完結します。
+Use UTF-8, the C locale, and UTC to match the repository's temporary cluster.
+Run the following SQL in a single session.
 
 ```sql
 CREATE TEMP TABLE k (id int PRIMARY KEY, n int2, b bytea);
@@ -66,44 +67,44 @@ SELECT (SELECT count(*) FROM u), (SELECT count(*) FROM v),
        (NULL::bytea = NULL::bytea) IS UNKNOWN;
 ```
 
-| 問い合わせ | 期待値 |
+| Query | Expected result |
 |---|---|
-| 順方向 | 2, 3, 7, 6, 5, 9, 4, 8, 10, 1 |
-| 逆方向 | 1, 10, 8, 4, 9, 5, 6, 7, 3, 2 |
-| 先頭列が 0 | 7, 6, 5, 9, 4, 8 |
-| さらに 2 バイトのゼロより小さい | 5, 9, 4 |
-| 通常の UNIQUE、NULLS NOT DISTINCT の件数と NULL 比較 | 4, 3, true |
+| Forward | 2, 3, 7, 6, 5, 9, 4, 8, 10, 1 |
+| Backward | 1, 10, 8, 4, 9, 5, 6, 7, 3, 2 |
+| First column equals 0 | 7, 6, 5, 9, 4, 8 |
+| Also require the second column to be less than two zero bytes | 5, 9, 4 |
+| Counts for ordinary UNIQUE and NULLS NOT DISTINCT, followed by the NULL comparison | 4, 3, true |
 
-最初の 4 問では同順の行を並べるために `id` を指定しています。後の 2 表では
-`INCLUDE(id)` に異なる値が入っても、重複の判定に使うのは `(n,b)` だけです。
-通常の UNIQUE では NULL を含む組が重複できます。
-NULLS NOT DISTINCT でも `(0,NULL)` と `(1,NULL)` は両方残ります。
+The first four queries use `id` to break ties. In the last two tables, even when `INCLUDE(id)`
+stores different values, only `(n,b)` determines whether a row is a duplicate.
+Ordinary UNIQUE allows repeated tuples containing NULL.
+Even with NULLS NOT DISTINCT, both `(0,NULL)` and `(1,NULL)` survive.
 
-## どこまで確かめたか
+## Verification scope
 
-`nix develop -c lean -DwarningAsError=true formal/KeyOrder.lean` で、
-`int2` の全域と任意長の有限バイト列について次を検証します。
+Run `nix develop -c lean -DwarningAsError=true formal/KeyOrder.lean` to check the following
+properties over the full `int2` domain and finite byte sequences of arbitrary length.
 
-- `int2_roundtrip`、`binary_roundtrip`、`field_roundtrip` は先頭の値を復元し、
-  後続バイトをそのまま残します。`no_collision` は同じ符号列から異なる値や
-  境界を取り出せないことを示します。
-- `int2_order`、`binary_order`、`field_order` は任意の後続バイトを付けた場合も
-  昇降順と NULL 順を保つことを示します。`pair_order` でこれらの列を合成できます。
-  不正な入力の拒否は具体例で確認しています。
+- `int2_roundtrip`, `binary_roundtrip`, and `field_roundtrip` recover the first value and leave
+  trailing bytes intact. `no_collision` shows that the same encoding cannot yield different
+  values or field boundaries.
+- `int2_order`, `binary_order`, and `field_order` show that ascending and descending order and NULL
+  placement hold even with arbitrary trailing bytes. `pair_order` lets you compose these columns.
+  Concrete examples check rejection of malformed inputs.
 
-上記 SQL の先頭 4 問は PostgreSQL 18.7 で `EXPLAIN ANALYZE` を確認し、
-`Seq Scan` と `k_order` の `Index Only Scan` で同じ結果を得ました。
-逆方向では `Index Only Scan Backward` を確認しました。再現時は同じセッションで
-`enable_indexscan`、`enable_indexonlyscan`、`enable_bitmapscan` を off にして
-全件走査を確認し、前二つを戻して `enable_seqscan` と `enable_sort` を off にして
-索引走査を確認します。設定だけで実行経路を判断しません。
+For the first four queries above, we inspected `EXPLAIN ANALYZE` on PostgreSQL 18.7 and obtained
+identical results from a `Seq Scan` and a scan of `k_order` using `Index Only Scan`. The backward query used
+an `Index Only Scan Backward`. To reproduce this in the same session, turn off `enable_indexscan`,
+`enable_indexonlyscan`, and `enable_bitmapscan` and verify the sequential scan. Turn the first two
+back on, then turn off `enable_seqscan` and `enable_sort` and verify the index scan.
+Always inspect the actual plan, since the settings alone do not establish which path ran.
 
-この SQL は手動の参照入力です。Lean の証明は照合順序付きテキスト、他の型、
-SQL の制約判定や実ファイルを対象に含めていません。
+The SQL is a manual reference input. The Lean proof excludes collated text, other types,
+SQL constraint checks, and physical files.
 
-## Blood の複合キー
+## Composite keys in Blood
 
-`nix develop -c blood test --engine native -k keys` で[符号化と復号](../pkg/keys/codec_tests.blood)と[範囲走査](../pkg/keys/group_tests.blood)を確認できます。
-対象は int2、int4、bigint、bytea、C 照合の UTF-8 text です。各列の向きと NULL 順を独立に設定できます。
+Run `nix develop -c blood test --engine native -k keys` to check [encoding and decoding](../pkg/keys/codec_tests.blood) and [range scans](../pkg/keys/group_tests.blood).
+The tests cover int2, int4, bigint, bytea, and UTF-8 text with C collation. Each column has independent settings for direction and NULL placement.
 
-上の10行に削除済みの行を加えてローカル KV に書き込み、WAL 再生とコンパクション後の再起動を挟んで、順方向の全行、先頭列の一致、重複、範囲の両端を照合します。逆順はメモリ上で結果を反転した検査です。索引の逆走査、異なる符号化版の拒否、SQL 実行計画と制約は後続で検証します。
+The tests write the ten rows above and a deleted row to the local key-value store. Across WAL replay and a restart after compaction, they check all rows in forward order, first-column matches, duplicates, and both range endpoints. The reverse-order check reverses the results in memory. Backward index scans, rejection of mismatched encoding versions, SQL query plans, and constraints remain for later verification.

@@ -1,34 +1,34 @@
-# SQLancer による PostgreSQL 18.7 の意味検査
+# Checking PostgreSQL 18.7 semantics with SQLancer
 
-`nix develop -c tools/sqlancer` で実行します。一般ユーザーで実行してください。
-Nix が SQLancer 2.0.0 と JDBC、Unix ソケット用ライブラリをハッシュで固定します。
-毎回 UTF-8、C ロケール、UTC のクラスタを作り、TCP を無効にします。
-接続先の指定は受け付けません。Java 側も PostgreSQL の版、データディレクトリ、
-Unix ソケット接続を確認してからテーブルを作ります。終了時にクラスタを削除します。
+Run `nix develop -c tools/sqlancer` as an unprivileged user.
+Nix pins SQLancer 2.0.0, JDBC and the Unix socket library by hash.
+Each run creates a UTF-8 cluster with the C locale and UTC time zone and disables TCP.
+The runner accepts no external connection target. The Java code also checks the PostgreSQL version,
+data directory and Unix socket connection before creating tables. The runner removes the cluster on exit.
 
-## 合格条件
+## Acceptance criteria
 
-SQLancer の PostgreSQL 用 NoREC は、生成した述語が `WHERE` で残す行数と、
-同じ述語を各行で整数に変換して合計した値を照合します。例えば初期データでは
-`SELECT c1 FROM t0 WHERE c1` の行数と `SELECT sum(c1::int) FROM t0` がともに 2 です。
+SQLancer's PostgreSQL NoREC oracle counts the rows that a generated predicate selects in `WHERE`.
+It compares that count with the sum of the same predicate cast to an integer for each row.
+For example, on the initial data, `SELECT c1 FROM t0 WHERE c1` returns two rows and
+`SELECT sum(c1::int) FROM t0` returns 2.
 
-- [入力と実行条件](../nix/SqlancerCheck.java) は整数、真偽値、テキストの 4 行で、
-  NULL と重複値を含みます。seed 42、式の最大深さ 2、単一スレッドで 64 回試行します。
-  SQLancer 2.0.0 が生成する DDL には PostgreSQL 18.7 が拒否する
-  `UNLOGGED` のパーティションテーブルもあるため、スキーマと初期データは固定します。
-- 32 回の照合完了を要求します。残り 32 回は SQLancer が除外した試行です。
-  例として PostgreSQL が実行できない `FULL JOIN` の条件や不正な型変換があります。
-  生成した SQL 全体と除外分を別々にハッシュ照合します。件数や対象が変わった場合、
-  値の不一致、例外、タイムアウトの場合はいずれも失敗します。
-- [independent_checks](../.ael/simulation.k) のうち、ここで確認するのは
-  PostgreSQL 内の行数の整合性です。Blood との同一入力での差分検査、行の内容や型、
-  SQLSTATE、トランザクション状態、最終書き込みの照合は別途必要です。
+- The [input and run configuration](../nix/SqlancerCheck.java) use four rows of integers, Booleans and text,
+  including NULLs and duplicates. Run 64 attempts on one thread with seed 42 and maximum expression depth 2.
+  The schema and initial data are fixed because SQLancer 2.0.0 can generate DDL for
+  `UNLOGGED` partitioned tables that PostgreSQL 18.7 rejects.
+- Exactly 32 comparisons must complete. SQLancer skips the other 32 attempts for reasons such as
+  unsupported `FULL JOIN` conditions or invalid casts. Check separate hashes for all generated SQL
+  and the skipped subset. Changes to the counts or cases, mismatched values, exceptions and timeouts all fail the check.
+- Within [independent_checks](../.ael/simulation.k), this test establishes row count consistency inside PostgreSQL.
+  Comparing identical inputs against Blood still requires separate checks for row contents, types,
+  SQLSTATE, transaction state and final writes.
 
-## 再現と調査
+## Reproduction and investigation
 
-同じリビジョンで同じコマンドを実行します。実行ごとに表示される
-`target/sqlancer/run.*/` に、SQLancer の実行途中までの入力 `postgres-cur.log`、
-除外分 `skipped.sql`、診断 `sqlancer.log`、サーバー記録 `postgres.log` が残ります。
-正常終了時には先頭の時刻を除いた `generated.sql` も残ります。
-不一致は両方の SQL と行数を確認し、初期データと SQL を最小化して回帰例を保存します。
-生成器や入力の変更時は、除外分も含めた差分を確認した上でハッシュを更新してください。
+Repeat the same command at the same revision. Each run prints its `target/sqlancer/run.*/` directory.
+It contains SQLancer input up to the current step in `postgres-cur.log`, skipped inputs in `skipped.sql`,
+diagnostics in `sqlancer.log` and server logs in `postgres.log`.
+Successful runs also retain `generated.sql` with the leading timestamp removed.
+For a mismatch, inspect both SQL statements and row counts. Minimize the initial data and SQL and save a regression case.
+When changing the generator or inputs, review the diff including skipped inputs before updating hashes.
