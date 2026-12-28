@@ -139,12 +139,11 @@ Setting retention to zero seconds disables ordinary historical reads. The databa
 
 The [extended query process test](../formal/extended_process.py) uses libpq 18.7
 `exec_params` and raw frames to compare single DDL, DML and SELECT statements
-with unnamed portals and no row limit. An unnamed statement survives Sync.
+with named and unnamed portals, including limited SELECT batches.
+An unnamed statement survives Sync.
 In an explicit transaction, Describe still works after Execute. A SELECT sees
 committed rows and the session's own writes up to Bind. A second Execute on a
 drained SELECT returns `SELECT 0`. Repeating DML without RETURNING gives `55000`.
-The [full acceptance criteria](../.ael/portals.k) also cover named objects and
-partial fetches.
 
 **Analysis and revalidation.** Parse checks relation and column names, WHERE
 operators, assignment targets, string conversions and VALUES widths. After an
@@ -160,6 +159,44 @@ Parse and Bind check the original branch even for DDL and empty SQL. Expiry
 or drop and name reuse prevent both operations on the old branch. Statement
 Describe checks the target before returning parameter types, including for
 NoData. A lock wait during row revalidation never repeats that parameter list.
+
+**Batched SELECT.** For a named or unnamed three-row SELECT, limits of 2 then 2
+produce two rows and PortalSuspended, followed by one row and `SELECT 1`.
+Limits of 2 then 1 suspend on the final row too. The next Execute returns
+`SELECT 0`. A limit of zero drains the remaining rows. An explicit transaction
+allows resumption across Sync. INSERT RETURNING remains a separate acceptance
+target.
+
+When a client pipelines an INSERT, a named binary SELECT in two batches and
+Sync, then closes its write side, the server processes both batches through
+Flush and Sync before EOF. The test checks the final `SELECT 2` tag, one idle
+ReadyForQuery and the committed insert after restart.
+
+**Named portals.** The [portal checks](../.ael/portals.k) also compare named
+`prepare` and `exec_prepared` calls with PostgreSQL 18.7. A statement and a
+portal can share a name. Duplicate names within one namespace fail with `42P05`
+for Parse and `42P03` for Bind. Closing or reusing a statement name preserves
+each existing portal's parameters, formats and snapshot. Commit and rollback
+release ordinary portals while retaining prepared statements. The [bounded
+model](../formal/NamedBindings.tla) checks two portals across one external
+commit and reuse of the source name. Each SELECT resumes at its own next row
+after Sync, even if another portal is closed and rebound under the same name.
+
+Protocol names match on the first 63 bytes, even when that boundary splits a
+UTF-8 character. In an explicit transaction, a named SELECT portal keeps its
+table in use from Bind until Close or transaction end. The same session gets
+`55006` on `ALTER TABLE ... ADD COLUMN` while that portal is open, even after
+fetching all rows or closing the source statement. Parse alone permits the
+change.
+
+A Simple Query ALTER TABLE replaces the unnamed portal before checking table
+use, so a suspended unnamed SELECT alone allows the change.
+
+After a named SELECT suspends and the client sends Flush, a Simple Query UPDATE
+before Sync leaves the bound formats and remaining rows intact. Closing the
+portal permits ADD COLUMN. Describe of the original statement then reports its
+parameter types and fails with `0A000`. After rollback, the same statement can
+bind again.
 
 **Parameters.** For INSERT VALUES and column equality, Parse infers parameter
 types from columns when OIDs are omitted or zero. Explicit OIDs 20 and 25 mean
@@ -211,6 +248,9 @@ leaves NoData, but Execute returns EmptyQueryResponse because planning
 failed before portal startup. Reusing a branch or snapshot name cannot
 restore access through the retired ID. Even a drained portal rejects Execute.
 A fresh ROLLBACK can still run after failure.
+A failed named Bind for SELECT FOR UPDATE leaves NoData on its own portal.
+The unnamed SELECT retains its row descriptor, so Describe in the failed
+transaction reports `25P02`.
 
 After Close on an idle connection or an extended COMMIT or ROLLBACK,
 a Simple Query before Sync returns its own idle ReadyForQuery. This includes
@@ -221,11 +261,22 @@ Parse, Bind and Describe may acquire locks without executing a command.
 From idle, a Simple Query before Execute still has its own idle response,
 including errors such as a missing table (`42P01`). Even an empty Query ends
 the implicit portal. An explicit block retains it on an empty Query.
+A named statement survives the switch after Parse or Bind. An INSERT via
+Simple Query publishes before Sync. Execute of the expired portal fails with
+`34000`, then a fresh Bind can read the inserted row in binary.
 
 Once an implicit command executes, even a SELECT, Blood rejects the switch
 with `0A000` and discards work through Sync. Rebinding does not clear this
 restriction. PostgreSQL 18.7 reports T then I for an INSERT via Simple Query
 and fails the next Parse with `XX000`. Neither server publishes the writes.
+
+[The historical executor test](../pkg/executor/history_fetch_tests.blood) drops
+a branch, reaches its TTL or releases a snapshot with unread rows, at
+exact-limit suspension, and after completion. Each next Execute fails before
+returning a row or completion tag. The internal executor API restores the
+committed `application_name`, reports `E` at Sync and accepts a newly bound
+ROLLBACK. The SQL server closes the connection with `FATAL 57P01` on target
+invalidation.
 
 When extended queries follow Simple Query `SET application_name`, warnings
 immediately precede the corresponding command completion. After ROLLBACK or

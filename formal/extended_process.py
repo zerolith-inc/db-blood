@@ -1,4 +1,4 @@
-"""One unnamed protocol 3.0 case per fresh connection, with a separate libpq observer.
+"""Named and unnamed protocol 3.0 exchanges on one connection, with a separate libpq observer.
 
 The transcript steps share session and database state. For example, parse_analysis
 creates and populates t before bind_casts, and portal_lifetime leaves a DELETE
@@ -8,6 +8,7 @@ from contextlib import closing, contextmanager
 import os
 from pathlib import Path
 import runpy
+import select
 import socket
 from struct import pack
 import sys
@@ -628,6 +629,23 @@ def mixed_boundaries(exchange, observer, oid, reference):
     exchange(query(""), (b"I", b""), idle)
     exchange(wire["execute"]("") + sync, (b"E", [b"C34000"]), idle)
 
+    # A Simple Query ends the implicit portal but preserves the named plan.
+    name = "before_execute"
+    statement = parse(name, "SELECT * FROM cycles WHERE k=$1")
+    for prefix, expected in [
+        (statement, [parsed]),
+        (statement + wire["bind"](name, name, [b"1"]), [parsed, bound]),
+    ]:
+        exchange(prefix + flush, *expected)
+        exchange(query(insert), complete("INSERT 0 1"), idle)
+        execute(observer, lookup, dict(tag="SELECT 1", fields=FIELDS, rows=[["4", None]]))
+        exchange(wire["execute"](name) + sync, (b"E", [b"C34000"]), idle)
+        exchange(wire["bind"](name, name, [b"4"], outputs=[1, 0]) + wire["execute"](name)
+                 + wire["close"](b"S", name) + sync,
+                 bound, wire["row"](pack("!q", 4), None), complete("SELECT 1"), wire["CLOSED"], idle)
+        exchange(run("DELETE FROM cycles WHERE k=4") + sync, parsed, bound, complete("DELETE 1"), idle)
+        execute(observer, lookup, absent)
+
     for end, abort in [("COMMIT", False), ("ROLLBACK", False), ("COMMIT", True)]:
         exchange(query("BEGIN"), complete("BEGIN"), active)
         if abort:
@@ -788,7 +806,313 @@ def metadata_rebind(exchange, observer):
              parsed, bound, fields("published"), complete("SELECT 0"), idle)
 
 
+def simple_ddl(exchange, observer):
+    message, complete, row = wire["message"], wire["complete"], wire["row"]
+    sync, active = message(b"S"), (b"Z", b"T")
+
+    def simple(sql):
+        return message(b"Q", wire["string"](sql))
+
+    exchange(simple("BEGIN"), complete("BEGIN"), active)
+    exchange(wire["parse"]("", SELECT) + wire["bind"]("", "") + wire["execute"]("", 1) + sync,
+             wire["PARSED"], wire["BOUND"], row(b"1", None), wire["SUSPENDED"], active)
+    exchange(simple("ALTER TABLE cycles ADD COLUMN w text"), complete("ALTER TABLE"), active)
+    exchange(wire["describe"](b"P", "") + sync, (b"E", [b"C34000"]), (b"Z", b"E"))
+    exchange(simple("ROLLBACK"), complete("ROLLBACK"), (b"Z", b"I"))
+    readback(observer, BASE)
+
+
+def mixed_named(exchange, observer, oid):
+    parse, bind, fetch, describe = (wire[k] for k in ("parse", "bind", "execute", "describe"))
+    message, complete, row, column = (wire[k] for k in ("message", "complete", "row", "column"))
+    sync, flush = message(b"S"), message(b"H")
+    idle, active, failed = ((b"Z", code) for code in (b"I", b"T", b"E"))
+    name = "mixed"
+    mixed = wire["description"](column("k", 20, 8, fmt=1, table=oid, number=1),
+                                column("v", 25, -1, table=oid, number=2))
+
+    def simple(sql):
+        return message(b"Q", wire["string"](sql))
+
+    exchange(simple("BEGIN"), complete("BEGIN"), active)
+    exchange(parse(name, SELECT) + bind(name, name, outputs=[1, 0]) + fetch(name, 1) + flush,
+             wire["PARSED"], wire["BOUND"], row(pack("!q", 1), None), wire["SUSPENDED"])
+    exchange(simple("UPDATE cycles SET v='later' WHERE k=2"), complete("UPDATE 1"), active)
+    exchange(sync, active)
+    readback(observer, BASE)
+    exchange(describe(b"P", name) + fetch(name) + wire["close"](b"P", name) + sync,
+             mixed, row(pack("!q", 2), b""), complete("SELECT 1"), wire["CLOSED"], active)
+    exchange(simple("ALTER TABLE cycles ADD COLUMN w text"), complete("ALTER TABLE"), active)
+    exchange(describe(b"S", name) + sync, wire["parameters"](), (b"E", [b"C0A000"]), failed)
+    exchange(simple("ROLLBACK"), complete("ROLLBACK"), idle)
+    exchange(bind(name, name) + fetch(name) + wire["close"](b"S", name) + sync,
+             wire["BOUND"], row(b"1", None), row(b"2", b""), complete("SELECT 2"), wire["CLOSED"], idle)
+    readback(observer, BASE)
+
+
+def fetch_portal(exchange, run, observer):
+    parse, bind, fetch, row, complete = (wire[k] for k in ("parse", "bind", "execute", "row", "complete"))
+    parsed, bound, suspended, closed = (wire[k] for k in ("PARSED", "BOUND", "SUSPENDED", "CLOSED"))
+    portal, close = wire["describe"](b"P", ""), wire["close"](b"P", "")
+    sync, flush = wire["message"](b"S"), wire["message"](b"H")
+    idle, active, missing = (b"Z", b"I"), (b"Z", b"T"), (b"E", [b"C34000"])
+    query = "SELECT * FROM batches ORDER BY k"
+    execute(observer, "CREATE TABLE batches(k bigint PRIMARY KEY, v text)", {"tag": "CREATE TABLE"})
+    execute(observer, "INSERT INTO batches VALUES(3,'x'),(1,NULL),(2,'x')", {"tag": "INSERT 0 3"})
+    oid = execute(observer, query, dict(tag="SELECT 3", fields=FIELDS,
+                                       rows=[["1", None], ["2", "x"], ["3", "x"]])).ftable(0)
+    first, second, third = row(b"1", None), row(b"2", b"x"), row(b"3", b"x")
+    start = parse("", query) + bind("", "")
+    one, two, drain = fetch("", 1), fetch("", 2), fetch("")
+    zero = complete("SELECT 0")
+    exchange(start + two + flush, parsed, bound, first, second, suspended)
+    exchange(portal + one + two + drain + sync, frames["columns"](oid), third, suspended, zero, zero, idle)
+    exchange(bind("", "") + two + two + sync, bound, first, second, suspended, third, complete("SELECT 1"), idle)
+    exchange(bind("", "") + one + drain + sync, bound, first, suspended, second, third, complete("SELECT 2"), idle)
+    exchange(bind("", "") + fetch("", 4) + sync, bound, first, second, third, complete("SELECT 3"), idle)
+    exchange(bind("", "") + fetch("", 0xffffffff) + sync, bound, first, second, third, complete("SELECT 3"), idle)
+    exchange(bind("", "") + one + sync, bound, first, suspended, idle)
+    exchange(one + drain + sync, missing, idle)
+    exchange(bind("", "") + one + close + one + drain + sync, bound, first, suspended, closed, missing, idle)
+    exchange(bind("", "") + one + close + bind("", "") + one + sync,
+             bound, first, suspended, closed, bound, first, suspended, idle)
+
+    exchange(run("BEGIN") + sync, parsed, bound, wire["NO_DATA"], complete("BEGIN"), active)
+    filtered = parse("", "SELECT * FROM batches WHERE v=$1 ORDER BY k")
+    mixed = bind("", "", values=[b"x"], inputs=[1], outputs=[1, 0])
+    column = wire["column"]
+    description = wire["description"](column("k", 20, 8, fmt=1, table=oid, number=1),
+                                      column("v", 25, -1, table=oid, number=2))
+    exchange(filtered + mixed + sync, parsed, bound, active)
+    execute(observer, "UPDATE batches SET v='y' WHERE k=2", {"tag": "UPDATE 1"})
+    exchange(one + sync, row(pack("!q", 2), b"x"), suspended, active)
+    execute(observer, "DELETE FROM batches WHERE k=3", {"tag": "DELETE 1"})
+    exchange(parse("", query) + portal + sync, parsed, description, active)
+    exchange(portal + one + flush, description, row(pack("!q", 3), b"x"), suspended)
+    exchange(drain + close + sync, zero, closed, active)
+    exchange(bind("", "") + one + close + one + drain + sync,
+             bound, first, suspended, closed, missing, (b"Z", b"E"))
+    exchange(run("ROLLBACK") + sync, parsed, bound, wire["NO_DATA"], complete("ROLLBACK"), idle)
+    exchange(start + drain + sync, parsed, bound, first, row(b"2", b"y"), complete("SELECT 2"), idle)
+    exchange(filtered + mixed + one + sync, parsed, bound, zero, idle)
+    exchange(start + one + parse("", "SELCT") + one + sync,
+             parsed, bound, first, suspended, (b"E", [b"C42601", b"P1"]), idle)
+    exchange(drain + sync, missing, idle)
+    exchange(parse("", "SELECT 'batches'::regclass::oid AS x") + bind("", "") + one + one + sync,
+             parsed, bound, row(str(oid).encode()), suspended, zero, idle)
+
+
+def named_fetch(exchange, observer):
+    parse, bind, describe, fetch, close = (wire[k] for k in ("parse", "bind", "describe", "execute", "close"))
+    parsed, bound, suspended, closed = (wire[k] for k in ("PARSED", "BOUND", "SUSPENDED", "CLOSED"))
+    message, row, complete, column = (wire[k] for k in ("message", "row", "complete", "column"))
+    sync, flush = message(b"S"), message(b"H")
+    idle, active, failed = ((b"Z", code) for code in (b"I", b"T", b"E"))
+    sql = "SELECT * FROM pages ORDER BY k"
+    execute(observer, "CREATE TABLE pages(k bigint PRIMARY KEY, v text)", {"tag": "CREATE TABLE"})
+    execute(observer, "INSERT INTO pages VALUES(5,'x'),(2,'y'),(1,'x'),(4,'y'),(3,'x')", {"tag": "INSERT 0 5"})
+    oid = execute(observer, sql, dict(tag="SELECT 5", fields=FIELDS,
+                  rows=[["1", "x"], ["2", "y"], ["3", "x"], ["4", "y"], ["5", "x"]])).ftable(0)
+    mixed = wire["description"](column("k", 20, 8, fmt=1, table=oid, number=1),
+                                column("v", 25, -1, table=oid, number=2))
+    text = frames["columns"](oid)
+    a, b = "page", "other"
+    left, right = fetch(a, 1), fetch(b, 1)
+    exchange(message(b"Q", wire["string"]("BEGIN")), complete("BEGIN"), active)
+    exchange(parse(a, "SELECT * FROM pages WHERE v=$1 ORDER BY k")
+             + bind(a, a, [b"x"], inputs=[1], outputs=[1, 0]) + flush, parsed, bound)
+    execute(observer, "UPDATE pages SET v='y' WHERE k=3", {"tag": "UPDATE 1"})
+    exchange(bind(b, a, [b"y"]) + sync, bound, active)
+    execute(observer, "DELETE FROM pages WHERE k=4", {"tag": "DELETE 1"})
+    exchange(left + right + flush, row(pack("!q", 1), b"x"), suspended, row(b"2", b"y"), suspended)
+    # Both suspended plans keep their own version of row 3 after source replacement.
+    exchange(close(b"S", a) + parse(a, sql) + bind("", a) + fetch("", 2) + sync,
+             closed, parsed, bound, row(b"1", b"x"), row(b"2", b"y"), suspended, active)
+    exchange(describe(b"P", b) + describe(b"P", a) + right + left + sync, text, mixed,
+             row(b"3", b"y"), suspended, row(pack("!q", 3), b"x"), suspended, active)
+    # Replace only the first portal. Neither remaining position may move.
+    exchange(close(b"P", a) + bind(a, a) + describe(b"P", a) + left + right + flush,
+             closed, bound, text, row(b"1", b"x"), suspended, row(b"4", b"y"), suspended)
+    exchange(fetch("") + fetch(b) + sync,
+             row(b"3", b"y"), row(b"5", b"x"), complete("SELECT 2"), complete("SELECT 0"), active)
+    exchange(bind(a, a) + left + close(b"S", a) + sync, (b"E", [b"C42P03"]), failed)
+    exchange(left + sync, (b"E", [b"C25P02"]), failed)
+    exchange(message(b"Q", wire["string"]("ROLLBACK")), complete("ROLLBACK"), idle)
+    exchange(left + sync, (b"E", [b"C34000"]), idle)
+    exchange(bind(a, a) + left + fetch(a) + sync, bound, row(b"1", b"x"), suspended,
+             row(b"2", b"y"), row(b"3", b"y"), row(b"5", b"x"), complete("SELECT 3"), idle)
+
+
+def named_clients(conn, observer):
+    name = "取得".encode()
+    sql = b"SELECT * FROM cycles WHERE k=$1"
+    check("prepare", conn.prepare(name, sql).status, pq.ExecStatus.COMMAND_OK)
+    check("duplicate statement", local["response"](conn.prepare(name, b"DELETE FROM cycles")), {"error": "42P05"})
+    check("other session", local["response"](observer.exec_prepared(name, [b"1"])), {"error": "26000"})
+    for key, value in [(1, None), (2, "")]:
+        result = conn.exec_prepared(name, [str(key).encode()])
+        check("exec_prepared", local["response"](result),
+              dict(tag="SELECT 1", fields=FIELDS, rows=[[str(key), value]]))
+    check("bad input", local["response"](conn.exec_prepared(name, [b"x"])), {"error": "22P02"})
+    result = conn.exec_prepared(name, [pack("!q", 2)], [1], 1)
+    check("binary retry", (result.status, result.get_value(0, 0), result.get_value(0, 1)),
+          (pq.ExecStatus.TUPLES_OK, pack("!q", 2), b""))
+    check("close", conn.close_prepared(name).status, pq.ExecStatus.COMMAND_OK)
+    check("prepared state", conn.transaction_status, pq.TransactionStatus.IDLE)
+
+
+def protocol_names(exchange, sql, text, mixed):
+    parse, bind, describe, fetch, close = (wire[k] for k in ("parse", "bind", "describe", "execute", "close"))
+    parsed, bound, closed = wire["PARSED"], wire["BOUND"], wire["CLOSED"]
+    sync, idle = wire["message"](b"S"), (b"Z", b"I")
+    prefix = "n" * 62
+    # 猫 and 献 share E7 at byte 63. 日 starts with E6.
+    for name, alias, other in [(prefix + "x", prefix + "xy", prefix + "y"),
+                               (prefix + "猫", prefix + "献", prefix + "日")]:
+        exchange(parse(name, sql) + sync, parsed, idle)
+        exchange(parse(alias, sql) + sync, (b"E", [b"C42P05"]), idle)
+        exchange(bind(other, other, [b"1"]) + sync, (b"E", [b"C26000"]), idle)
+        first = bind(name, alias, [b"1"], outputs=[1, 0])
+        exchange(first + bind(alias, name, [b"2"]) + sync, bound, (b"E", [b"C42P03"]), idle)
+        exchange(first + fetch(other) + sync, bound, (b"E", [b"C34000"]), idle)
+        exchange(describe(b"S", alias) + first + describe(b"P", alias) + close(b"S", alias)
+                 + fetch(alias) + close(b"P", alias) + fetch(name) + sync,
+                 wire["parameters"](20), text, bound, mixed, closed, wire["row"](pack("!q", 1), b"a"),
+                 wire["complete"]("SELECT 1"), closed, (b"E", [b"C34000"]), idle)
+        exchange(describe(b"S", name) + sync, (b"E", [b"C26000"]), idle)
+
+
+def portal_ddl(exchange, run, observer):
+    parse, bind, fetch, close = (wire[k] for k in ("parse", "bind", "execute", "close"))
+    parsed, bound, closed = wire["PARSED"], wire["BOUND"], wire["CLOSED"]
+    message, complete, row = wire["message"], wire["complete"], wire["row"]
+    sync, suspended = message(b"S"), wire["SUSPENDED"]
+    idle, active, failed = ((b"Z", code) for code in (b"I", b"T", b"E"))
+    first, second = row(b"1", None), row(b"2", b"")
+
+    def query(sql):
+        return message(b"Q", wire["string"](sql))
+
+    for phase in ("parsed", "bound", "paused", "exact", "drained", "closed"):
+        table = "held_" + phase
+        sql = f"SELECT * FROM {table} ORDER BY k"
+        alter = f"ALTER TABLE {table} ADD COLUMN w text"
+        execute(observer, f"CREATE TABLE {table}(k bigint PRIMARY KEY, v text)", {"tag": "CREATE TABLE"})
+        execute(observer, f"INSERT INTO {table} VALUES(1,NULL),(2,'')", {"tag": "INSERT 0 2"})
+        exchange(query("BEGIN"), complete("BEGIN"), active)
+        exchange(parse(table, sql) + sync, parsed, active)
+        if phase == "parsed":
+            # An open portal on a different table must not prevent this ALTER.
+            exchange(parse("", SELECT) + bind("other", "") + sync, parsed, bound, active)
+        else:
+            exchange(bind("held", table) + close(b"S", table) + sync, bound, closed, active)
+        if phase in ("paused", "closed"):
+            exchange(fetch("held", 1) + sync, first, suspended, active)
+        if phase == "closed":
+            exchange(close(b"P", "held") + sync, closed, active)
+        if phase == "exact":
+            exchange(fetch("held", 2) + sync, first, second, suspended, active)
+        if phase == "drained":
+            exchange(fetch("held") + sync, first, second, complete("SELECT 2"), active)
+        if phase in ("parsed", "closed"):
+            exchange(query(alter), complete("ALTER TABLE"), active)
+            exchange(query("COMMIT"), complete("COMMIT"), idle)
+            execute(observer, sql, dict(tag="SELECT 2", fields=FIELDS + [["w", 25, -1]],
+                                        rows=[["1", None, None], ["2", "", None]]))
+        else:
+            if phase == "bound":
+                exchange(run(alter) + sync, parsed, bound, wire["NO_DATA"], (b"E", [b"C55006"]), failed)
+            else:
+                exchange(query(alter), (b"E", [b"C55006"]), failed)
+            exchange(query("COMMIT"), complete("ROLLBACK"), idle)
+            execute(observer, sql, dict(tag="SELECT 2", fields=FIELDS, rows=BASE))
+
+
+def named_portals(exchange, observer, sock):
+    parse, bind, describe, fetch, close = (wire[k] for k in ("parse", "bind", "describe", "execute", "close"))
+    parsed, bound, closed = wire["PARSED"], wire["BOUND"], wire["CLOSED"]
+    message, row, complete, column = (wire[k] for k in ("message", "row", "complete", "column"))
+    sync, flush = message(b"S"), message(b"H")
+    idle, active, failed = ((b"Z", code) for code in (b"I", b"T", b"E"))
+    missing, absent = (b"E", [b"C34000"]), (b"E", [b"C26000"])
+    one = complete("SELECT 1")
+    sql = "SELECT * FROM bindings WHERE k=$1"
+    execute(observer, "CREATE TABLE bindings(k bigint PRIMARY KEY, v text)", {"tag": "CREATE TABLE"})
+    execute(observer, "INSERT INTO bindings VALUES(1,'a'),(2,'b')", {"tag": "INSERT 0 2"})
+    oid = execute(observer, "SELECT * FROM bindings ORDER BY k",
+                  dict(tag="SELECT 2", fields=FIELDS, rows=[["1", "a"], ["2", "b"]])).ftable(0)
+    if not oid:
+        raise AssertionError("missing bindings origin")
+    text = frames["columns"](oid)
+    mixed = wire["description"](column("k", 20, 8, fmt=1, table=oid, number=1),
+                                column("v", 25, -1, table=oid, number=2))
+    protocol_names(exchange, sql, text, mixed)
+    a, b = "取得", "B"
+    first = bind(a, a, [b"1"], outputs=[1, 0])
+    second = bind(b, a, [pack("!q", 2)], inputs=[1])
+    statement = describe(b"S", a)
+    drop = close(b"S", a)
+    begin = message(b"Q", wire["string"]("BEGIN"))
+    exchange(parse(a, sql) + statement + parse(b, "INSERT INTO bindings VALUES($1,$2)") + sync,
+             parsed, wire["parameters"](20), text, parsed, idle)
+    exchange(parse(a, "DELETE FROM bindings") + drop + sync, (b"E", [b"C42P05"]), idle)
+    # Flush an acknowledgement before the blocked Bind. A native executor
+    # test also requires the wait state, independent of network timing.
+    execute(observer, "BEGIN", {"tag": "BEGIN"}, "INTRANS")
+    execute(observer, "ALTER TABLE bindings ADD COLUMN delayed text", {"tag": "ALTER TABLE"}, "INTRANS")
+    exchange(close(b"P", "absent") + flush, closed)
+    exchange(first + fetch(a) + sync)
+    check("Bind blocked behind DDL", select.select([sock], [], [], 0.1)[0], [])
+    execute(observer, "ROLLBACK", {"tag": "ROLLBACK"})
+    exchange(b"", bound, row(pack("!q", 1), b"a"), one, idle)
+    exchange(begin, complete("BEGIN"), active)
+    exchange(first + flush, bound)
+    execute(observer, "UPDATE bindings SET v='new'", {"tag": "UPDATE 2"})
+    exchange(second + bind("", a, [b"1"]) + statement + sync,
+             bound, bound, wire["parameters"](20), text, active)
+    execute(observer, "DELETE FROM bindings", {"tag": "DELETE 2"})
+    # Source close and reuse must leave all three existing plans untouched.
+    exchange(drop + drop + parse(a, "DELETE FROM bindings") + describe(b"P", b) + describe(b"P", a)
+             + fetch(b) + fetch("") + fetch(a) + fetch(a) + sync,
+             closed, closed, parsed, text, mixed, row(b"2", b"new"), one, row(b"1", b"new"), one,
+             row(pack("!q", 1), b"a"), one, complete("SELECT 0"), active)
+    release = close(b"P", a)
+    exchange(release + release + bind(a, b, [b"3", b"local"]) + fetch(a) + sync,
+             closed, closed, bound, complete("INSERT 0 1"), active)
+    exchange(bind(b, a) + drop + sync, (b"E", [b"C42P03"]), failed)
+    exchange(fetch(b) + sync, (b"E", [b"C25P02"]), failed)
+    exchange(message(b"Q", wire["string"]("ROLLBACK")), complete("ROLLBACK"), idle)
+    exchange(fetch(b) + sync, missing, idle)
+    exchange(statement + drop + sync, wire["parameters"](), wire["NO_DATA"], closed, idle)
+    exchange(statement + sync, absent, idle)
+    exchange(first + sync, absent, idle)
+
+    # A private write after Bind is absent from the earlier view only.
+    exchange(begin, complete("BEGIN"), active)
+    exchange(parse(a, sql) + bind("old", a, [b"3"]) + bind("write", b, [b"3", b"x"]) + fetch("write")
+             + bind("new", a, [b"3"]) + sync, parsed, bound, bound, complete("INSERT 0 1"), bound, active)
+    exchange(message(b"Q", wire["string"]("INSERT INTO bindings VALUES(4,'y')")), complete("INSERT 0 1"), active)
+    exchange(fetch("new") + fetch("old") + sync, row(b"3", b"x"), one, complete("SELECT 0"), active)
+    exchange(parse("end", "COMMIT") + bind("end", "end") + fetch("end") + sync,
+             parsed, bound, complete("COMMIT"), idle)
+    exchange(describe(b"P", "new") + sync, missing, idle)
+    exchange(bind("new", a, [b"3"]) + fetch("new") + sync, bound, row(b"3", b"x"), one, idle)
+    exchange(fetch("new") + sync, missing, idle)
+    execute(observer, "SELECT * FROM bindings ORDER BY k",
+            dict(tag="SELECT 2", fields=FIELDS, rows=[["3", "x"], ["4", "y"]]))
+
+    # Even a completed portal still occupies its name until Close or transaction end.
+    exchange(first + fetch(a) + first + drop + sync, bound, complete("SELECT 0"), (b"E", [b"C42P03"]), idle)
+    execute(observer, "ALTER TABLE bindings ADD COLUMN w text", {"tag": "ALTER TABLE"})
+    stale = b"E", [b"C0A000"]
+    exchange(first + sync, stale, idle)
+    exchange(statement + sync, wire["parameters"](20), stale, idle)
+    exchange(drop + parse(a, sql) + bind(a, a, [b"4"]) + fetch(a) + sync,
+             closed, parsed, bound, row(b"4", b"y", None), one, idle)
+
+
 def transcript(conn, observer, oid, reference):
+    server = "PostgreSQL 18.7" if reference else "Blood"
     # Split Describe / Execute / Sync with Flush. Reading the next response
     # also detects a premature ReadyForQuery or duplicate RowDescription.
     parse, bind, describe, execute_portal = (wire[k] for k in ("parse", "bind", "describe", "execute"))
@@ -812,7 +1136,9 @@ def transcript(conn, observer, oid, reference):
 
         exchange(portal(SELECT) + flush, parsed, bound, frames["columns"](oid))
         exchange(execute_portal("") + sync, row(b"1", None), row(b"2", b""), complete("SELECT 2"), idle)
-        reject_mutations(exchange, observer, "PostgreSQL 18.7" if reference else "Blood")
+        reject_mutations(exchange, observer, server)
+        simple_ddl(exchange, observer)
+        mixed_named(exchange, observer, oid)
         insert = run("INSERT INTO cycles VALUES(3,'猫')")
         exchange(insert + flush, parsed, bound, no_data, complete("INSERT 0 1"))
         readback(observer, BASE)
@@ -848,7 +1174,14 @@ def transcript(conn, observer, oid, reference):
         mixed_boundaries(exchange, observer, oid, reference)
         mixed_settings(exchange, run, observer)
         metadata_rebind(exchange, observer)
+        fetch_portal(exchange, run, observer)
+        named_fetch(exchange, observer)
+        named_portals(exchange, observer, sock)
+        portal_ddl(exchange, run, observer)
+        print(f"{server}: named portals, mixed fetches and DDL matched.")
         portal_lifetime(exchange, observer)
+        exchange(bind("left", "取得", [b"3"]) + bind("right", "取得", [b"4"]) + sync,
+                 bound, bound, (b"Z", b"T"))
         conn.finish()
         check("after Terminate", reader.read(1), b"")
 
@@ -862,6 +1195,10 @@ def half_close(dsn, observer):
     flush, sync = wire["message"](b"H"), wire["message"](b"S")
     idle = (b"Z", b"I")
     bad = wire["parse"]("", "SELECT * FROM nowhere")
+    name = "fin"
+    batches = (wire["parse"](name, SELECT) + wire["bind"](name, name, outputs=[1])
+               + wire["execute"](name, 1) + flush + wire["execute"](name) + sync)
+    row = wire["row"]
     committed = []
     for key, (prefix, tail, responses, publish) in enumerate([
         (b"", sync, [idle], True),
@@ -872,6 +1209,9 @@ def half_close(dsn, observer):
         (b"", flush + sync[:-1], [], False),
         (b"", flush + bad[:-1], [], False),
         (b"", flush + sync + sync[:-1], [idle], True),
+        (b"", batches, [wire["PARSED"], wire["BOUND"], row(pack("!q", 1), None), wire["SUSPENDED"],
+                        row(pack("!q", 2), b""), row(pack("!q", 3), "猫".encode()),
+                        wire["complete"]("SELECT 2"), idle], True),
     ], 1):
         insert = (wire["parse"]("", f"INSERT INTO fin VALUES({key})")
                   + wire["bind"]("", "") + wire["execute"](""))
@@ -912,6 +1252,7 @@ def scenario(dsn, reference):
         try:
             check("connection", conn.status, pq.ConnStatus.OK)
             check("protocol", conn.full_protocol_version, 30000)
+            named_clients(conn, observer)
             transcript(conn, observer, oid, reference)
         finally:
             conn.finish()
