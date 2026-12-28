@@ -111,6 +111,12 @@ zerolith branch diff main trial --json
 | sqlx、PostgreSQL JDBC | 接続プール、準備済み文、NULL・バイナリ値、ロールバック、エラー後の接続再利用 |
 | Drizzle、Prisma、SQLAlchemy＋Alembic、Django ORM、Active Record | 通常のPostgreSQL接続設定でマイグレーション、関連データ取得、作成・参照・更新・削除、一意制約違反、ロールバック、再接続 |
 
+[pgJDBC 42.7.8 の接続試験](../.ael/startup.k)は JVM が UTC のときにローカルの `main` へ接続し、`DateStyle=ISO` と `TimeZone=UTC`、ドライバーが単独で実行する `SET application_name` の反映を確認します。拡張 Query を使うプールの操作は別に判定します。
+
+別の2接続で、単独の SET が完了した後、値が変わったときだけ ReadyForQuery の前に ParameterStatus が届くことを確認します。片方の変更後も、もう片方では同じ値の再設定で通知が出ず、DEFAULT でその接続の初期値に戻る必要があります。
+
+PostgreSQL 18.7 は明示トランザクション内の SET で新しい値を通知し、ROLLBACK で直前の値を通知します。1回の Query で SET を2文送ると、両方が完了してから最後の値だけを通知します。現状の Blood は両方とも `0A000` で拒否するため、この2件は互換性が未達です。拒否時は設定を変えず、明示トランザクションは失敗状態から ROLLBACK で待機状態へ戻り、複数文の暗黙トランザクションは直ちに待機状態へ戻ることを確認します。
+
 - **SQL**　各種JOIN、集計、ウィンドウ関数、再帰CTE、サブクエリ、UPSERT、RETURNING、スキーマ変更、複合索引、主キー・外部キー・一意性・CHECK・NOT NULLを扱います。
 - **型**　整数、浮動小数、NUMERIC、文字列、真偽値、バイナリ、UUID、日時、JSONB、配列などが対象です。値の型、NULL、文字表現とバイナリ表現を照合します。
 - **トランザクション**　標準はREAD COMMITTEDで、通常の読み取りは文ごとに状態を確定します。READ UNCOMMITTED、REPEATABLE READ、SERIALIZABLE、行ロック、SAVEPOINT、DDLのロールバックも対象です。[索引削除と競合する表作成や読み取り](transaction-schedules.md#drop-index-と名前の再利用)では、待機中に確定した名前の変更を反映します。競合で再試行が必要なら呼び出し元へ通知します。通常の採番はロールバックしても戻りません。新規作成・再開始したシーケンスは例外です。
