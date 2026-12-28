@@ -239,6 +239,13 @@ def legacy_staging(root, files, points):
         invoke(db, action, expected)
     path = db / "log2-0/wal.v2"
     original = path.read_bytes()
+    active = db / WAL
+    clean = active.read_bytes()
+    active.write_bytes(files[WAL] + stale)
+    before = contents(db)
+    refused([sys.argv[1], db, "inspect", "replay"])
+    compare("mixed active generation before replay", contents(db), before)
+    active.write_bytes(clean)
     path.write_bytes(original + stale)
     before = contents(db)
     refused([sys.argv[1], db, "inspect", "-"])
