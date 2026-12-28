@@ -971,6 +971,94 @@ def fetch_portal(exchange, run, observer):
              parsed, bound, row(str(oid).encode()), suspended, zero, idle)
 
 
+def insert_returning(exchange, run, observer):
+    parse, bind, fetch, describe, close = (wire[k] for k in ("parse", "bind", "execute", "describe", "close"))
+    parsed, bound, suspended, closed = (wire[k] for k in ("PARSED", "BOUND", "SUSPENDED", "CLOSED"))
+    column, row, complete, send = (wire[k] for k in ("column", "row", "complete", "message"))
+    sync, flush, idle, active = send(b"S"), send(b"H"), (b"Z", b"I"), (b"Z", b"T")
+    select = "SELECT * FROM gifts ORDER BY k"
+
+    def visible(rows):
+        return execute(observer, select, dict(tag=f"SELECT {len(rows)}", fields=FIELDS, rows=rows)).ftable(0)
+
+    execute(observer, "CREATE TABLE gifts(k bigint PRIMARY KEY, v text)", {"tag": "CREATE TABLE"})
+    oid = visible([])
+    sql = "INSERT INTO gifts VALUES ($1,$2),(1,NULL),(2,'') RETURNING v,*,k"
+    statement, portal = describe(b"S", "give"), describe(b"P", "p")
+    one, drain = fetch("p", 1), fetch("p")
+    zero = complete("INSERT 0 0")
+
+    def fields(binary):
+        v = column("v", 25, -1, table=oid, number=2)
+        k = column("k", 20, 8, table=oid, number=1)
+        return wire["description"](v, column("k", 20, 8, fmt=binary, table=oid, number=1), v, k)
+
+    cat = "猫".encode()
+    values = [pack("!q", 3), cat]
+    mixed = bind("p", "give", values, [1, 0], [0, 1, 0, 0])
+    exchange(parse("give", sql) + statement + mixed + portal + sync,
+             parsed, wire["parameters"](20, 25), fields(0), bound, fields(1), idle)
+    visible([])
+    exchange(bind("p", "give", values, [1], [1, 0]) + drain + sync, (b"E", [b"C08P01"]), idle)
+    exchange(run("BEGIN") + mixed + one + sync, parsed, bound, wire["NO_DATA"], complete("BEGIN"),
+             bound, row(cat, pack("!q", 3), cat, b"3"), suspended, active)
+    visible([])
+    # All writes are visible to a later statement before the portal is drained.
+    exchange(close(b"S", "give") + run(select) + portal + sync, closed, parsed, bound, frames["columns"](oid),
+             row(b"1", None), row(b"2", b""), row(b"3", cat), complete("SELECT 3"), fields(1), active)
+    exchange(drain + one + sync, row(None, pack("!q", 1), None, b"1"), row(b"", pack("!q", 2), b"", b"2"),
+             complete("INSERT 0 2"), zero, active)
+    exchange(run("COMMIT") + sync, parsed, bound, wire["NO_DATA"], complete("COMMIT"), idle)
+    rows = [["1", None], ["2", ""], ["3", "猫"]]
+    visible(rows)
+
+    def start(values, targets="k", formats=()):
+        return parse("", f"INSERT INTO gifts VALUES {values} RETURNING {targets}") + bind("p", "", outputs=formats)
+
+    exchange(start("(4),(5),(6)", formats=[1]) + one + flush, parsed, bound, row(pack("!q", 4)), suspended)
+    visible(rows)
+    exchange(close(b"P", "p") + sync, closed, idle)
+    rows += [[str(i), None] for i in range(4, 7)]
+    visible(rows)
+    exchange(start("(7),(8),(9)") + fetch("p", 3) + drain + drain + sync,
+             parsed, bound, row(b"7"), row(b"8"), row(b"9"), suspended, zero, zero, idle)
+    rows += [[str(i), None] for i in range(7, 10)]
+    visible(rows)
+
+    duplicate = (b"E", [b"C23505", b"ngifts_pkey", b"spublic", b"tgifts"])
+    # A failed Simple Query leaves a row-producing descriptor in the failed block.
+    failed = (b"Z", b"E")
+    exchange(run("BEGIN") + sync, parsed, bound, wire["NO_DATA"], complete("BEGIN"), active)
+    exchange(send(b"Q", wire["string"]("INSERT INTO gifts VALUES (10),(1) RETURNING *")), duplicate, failed)
+    exchange(describe(b"P", "") + sync, (b"E", [b"C25P02"]), failed)
+    exchange(run("ROLLBACK") + sync, parsed, bound, wire["NO_DATA"], complete("ROLLBACK"), idle)
+    visible(rows)
+    # A late duplicate produces no prefix, and also aborts an earlier flushed batch.
+    exchange(start("(10),(11)") + one + flush, parsed, bound, row(b"10"), suspended)
+    exchange(close(b"P", "p") + start("(12),(1)") + one + run("DELETE FROM gifts") + sync,
+             closed, parsed, bound, duplicate, idle)
+    visible(rows)
+    exchange(start("(10),(11)", formats=[2]) + one + sync, parsed, bound, (b"E", [b"C22023"]), idle)
+    visible(rows)
+    bad = "INSERT INTO gifts VALUES (10,'猫') RETURNING k, missing"
+    exchange(parse("", bad) + sync, (b"E", [b"C42703", f"P{bad.index('missing') + 1}".encode()]), idle)
+    wide = "INSERT INTO gifts VALUES (10) RETURNING " + ",".join(["k"] * 1665)
+    exchange(parse("", wide) + bind("p", "") + drain + sync, parsed, bound, (b"E", [b"C54011"]), idle)
+    # The bound INSERT plan does not acquire an active SELECT reader. Local
+    # DDL succeeds but invalidates the row to be inserted at Execute.
+    exchange(run("BEGIN") + start("(10)", "*") + sync, parsed, bound, wire["NO_DATA"], complete("BEGIN"),
+             parsed, bound, active)
+    exchange(run("ALTER TABLE gifts ADD extra text") + portal + drain + sync,
+             parsed, bound, wire["NO_DATA"], complete("ALTER TABLE"), frames["columns"](oid),
+             (b"E", [b"C42804"]), (b"Z", b"E"))
+    exchange(run("ROLLBACK") + sync, parsed, bound, wire["NO_DATA"], complete("ROLLBACK"), idle)
+    visible(rows)
+    query = "INSERT INTO gifts VALUES (10,'retry') RETURNING *"
+    exchange(send(b"Q", wire["string"](query)), frames["columns"](oid), row(b"10", b"retry"),
+             complete("INSERT 0 1"), idle)
+    visible(rows + [["10", "retry"]])
+
+
 def named_fetch(exchange, observer):
     parse, bind, describe, fetch, close = (wire[k] for k in ("parse", "bind", "describe", "execute", "close"))
     parsed, bound, suspended, closed = (wire[k] for k in ("PARSED", "BOUND", "SUSPENDED", "CLOSED"))
@@ -1244,6 +1332,8 @@ def transcript(conn, observer, oid, reference):
         mixed_settings(exchange, run, observer)
         metadata_rebind(exchange, observer)
         fetch_portal(exchange, run, observer)
+        insert_returning(exchange, run, observer)
+        print(f"{server}: INSERT RETURNING batches, Close and rollback matched.")
         named_fetch(exchange, observer)
         named_portals(exchange, observer, sock)
         portal_ddl(exchange, run, observer)

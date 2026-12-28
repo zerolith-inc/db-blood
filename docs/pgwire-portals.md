@@ -26,7 +26,7 @@ Start without an explicit transaction. For each row of the table, read all the r
 
 ### INSERT RETURNING completion tags and stored rows
 
-Run `INSERT INTO events VALUES (1),(2),(3) RETURNING 1` on a temporary table. Returning a constant avoids assuming that insertion order determines result order.
+On PostgreSQL, run `INSERT INTO events VALUES (1),(2),(3) RETURNING 1` on a temporary table. Returning a constant avoids assuming that insertion order determines result order.
 
 | First Execute | Next action and response | Rows added after a successful Sync |
 | --- | --- | --- |
@@ -35,6 +35,14 @@ Run `INSERT INTO events VALUES (1),(2),(3) RETURNING 1` on a temporary table. Re
 | Limit 1, one row, suspended | Count rows through another portal, then send Close and receive CloseComplete | 1, 2, 3 |
 
 Commit the first insert, execute the same statement again, and receive just one row. The same connection can already see **six rows before Close**. Discard the remaining results and commit. Reading the values again yields 1, 1, 2, 2, 3, 3.
+
+The [shared transcript](../formal/extended_process.py) uses a regular table and
+returns stored columns, including `RETURNING v,*,k`. It checks the full private
+batch before draining, committed rows after early Close and rollback after a
+late duplicate. The [bounded model](../formal/Returning.tla) runs one implicit
+three-row insert with limits of 0–4, repeated Execute, Close, failure and Sync.
+Four negative controls check partial staging, undo at Close, cumulative counts
+and publication after failure.
 
 ## 2. Rolling back a change that succeeded before Flush
 

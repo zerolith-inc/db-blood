@@ -133,6 +133,10 @@ RULES = [
     ("Admission", 'StartFetch == /\\ agent = "queued" /\\ valid',
      'StartFetch == /\\ agent = "queued"', "Dispatch"),
     ("Budget", "spentBytes' = spentBytes + i", "spentBytes' = spentBytes", "Accounting"),
+    ("Returning", "staged' = 3", "staged' = position'", "WholeBatch"),
+    ("Returning", "staged' = staged", "staged' = 0", "KeepWrites"),
+    ("Returning", "IF capped THEN n ELSE left", "IF capped THEN n ELSE 3", "Completion"),
+    ("Returning", """event' = "error" /\\ staged' = 0""", """event' = "error" /\\ staged' = staged""", "AtomicSync"),
     ("Extended", "IF discard THEN committed ELSE staged", "staged", "PublishOnlyOnSuccess"),
     ("ForkOrder", "cut' = parent", "cut' = requested", "PublicationOrder"),
     ("Outcome", """row' = IF d = "committed" THEN 1 ELSE 0""", "row' = 0", "Evidence"),
@@ -281,7 +285,7 @@ def reject_other_rules():
 
 
 if __name__ == "__main__":
-    if len(RULES) != 145 or len({r[0] for r in RULES}) != 26:
+    if len(RULES) != 149 or len({r[0] for r in RULES}) != 27:
         raise AssertionError("missing TLC mutation")
     reject_tla_rules()
     reject_other_rules()

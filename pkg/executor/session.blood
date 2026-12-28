@@ -66,6 +66,7 @@ priv struct Portal {
     execution: Execution, description: Output, formats: Vec<u16>,
     // A SELECT keeps its relation open after the scan releases its reader.
     relation: Option<str> = .None,
+    returning: bool = false,
 }
 
 @derive(Copy)
@@ -336,8 +337,9 @@ pub fn Session.describe_portal(mut s: Session, mut e: transactions.Engine, name:
     if discarding(mut s, e)? { return reply(s, []) }
     let .Some(plan) = s.portals.get_view(name) else { return s.protocol_error(mut e, "34000")? }
     let description = plan.description.clone()
+    let returns_rows = plan.returning || description is .Rows { .. }
     recheck_cached(mut s, mut e)?
-    if s.state == .InError && description is .Rows { .. } {
+    if s.state == .InError && returns_rows {
         return s.protocol_error(mut e, "25P02")?
     }
     reply(s, [move description])
@@ -356,9 +358,7 @@ pub fn Session.execute_live(mut s: Session, mut e: transactions.Engine, limit: u
             // The initial run admits the statement before reading the Bind cut.
             batch.phase = .Execute
             batch.fetch.limit = limit
-            let reply = run(mut s, mut e, .None, mut batch)?
-            finish_fetch(mut s, name, mut reply, mut batch.fetch)?
-            return reply
+            return run(mut s, mut e, .None, mut batch)?
         },
         .Suspended(fetch) => .Some(move fetch),
         .Empty | .Finished => .None,
@@ -370,7 +370,7 @@ pub fn Session.execute_live(mut s: Session, mut e: transactions.Engine, limit: u
     if s.state == .InError { return s.protocol_error(mut e, "25P02")? }
     let .Rows { fields, .. } = plan.description else { return s.protocol_error(mut e, "55000")? }
     let .Some(fetch) = move remaining else {
-        return reply(s, [.Command("SELECT 0")])
+        return reply(s, [.Command(if plan.returning { "INSERT 0 0" } else { "SELECT 0" })])
     }
     fetch.limit = limit
     let output = try { take_rows(mut fetch, fields)? } catch {
@@ -533,6 +533,7 @@ priv fn run(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, mut 
                         if batch.statements[0].statement is .Select { table, .. } {
                             portal.relation = .Some(table.clone())
                         }
+                        portal.returning = batch.statements[0].statement is .Insert { returning, .. } && !returning.is_empty()
                         portal.execution = .Ready(batch.clone())
                         portal.description = results[0].clone()
                         s.portals.insert(batch.portal.clone(), move portal)
@@ -553,7 +554,10 @@ priv fn run(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, mut 
     if !results.is_empty() && results[results.len()-1] is .Failure(_) {
         reject(mut s, mut e, batch.phase != .Simple)?
     }
-    reply(s, move results)
+    let response = reply(s, move results)
+    // The first Execute can finish in resume_at after a write lock wait.
+    if batch.phase == .Execute { finish_fetch(mut s, batch.portal, mut response, mut batch.fetch)? }
+    response
 }
 
 priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, mut batch: Pending,
@@ -657,10 +661,11 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
             if answer is .Some(output) && !(output is .Failure(_)) {
                 if batch.phase == .Simple { drop_portal(mut s, mut e)? }
             } else if command_started {
-                // Failure after portal startup leaves a non-executable
-                // command with NoData, even when startup occurs at Bind.
+                // A failed Simple Query with RETURNING still has a row
+                // descriptor. Describe must reject it in the failed block.
+                let returning = stmt is .Insert { returning: targets, .. } && !targets.is_empty()
                 drop_portal(mut s, mut e, batch.portal, batch.phase != .Simple)?
-                s.portals.insert(batch.portal.clone(), .{ execution: .Finished, description: .Empty, formats: [] })
+                s.portals.insert(batch.portal.clone(), .{ execution: .Finished, description: .Empty, formats: [], returning })
             }
         }
         let .Some(output) = answer else {

@@ -76,7 +76,10 @@ T then I without publishing the row. The next INSERT failed with XX000,
 `StartTransactionCommand: unexpected state STARTED`.
 Prepared statements survive transaction end. Closing or reusing a statement
 name preserves each portal's values, snapshot, formats and next row.
-INSERT RETURNING remains a separate acceptance target.
+`INSERT ... VALUES ... RETURNING` accepts column names and `*` in any order.
+The first Execute stages all rows. Closing a suspended portal discards unread
+results and leaves the writes in the transaction. The `INSERT 0 n` tag counts
+only the rows sent by the completing Execute.
 A client can cancel a lock wait. Uninterrupted computation still runs to
 completion on the event loop. TLS, branch credentials and the management
 CLI remain separate acceptance targets.
