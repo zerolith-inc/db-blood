@@ -93,6 +93,7 @@ impl.Bind(ref.invariant("restorable_root")) {
 impl.Bind(ref.invariant("safe_wake")) {
     verified_by = [
         impl.file("formal/local_process.py", purpose = "Check local startup, single-writer exclusion, durable commit with one free descriptor, cancellation under connection pressure, ordinary connections after limit restoration, shutdown, stable storage and database identities across restart and damaged-store refusal through the release executable."),
+        impl.file("pkg/host/restore_parent_tests.blood", purpose = "Refuse restore before staging if the parent of the destination cannot be synchronized."),
         impl.file("pkg/host/local_tests.blood", purpose = "Check exclusive local bootstrap, stable identities, directory shape and refusal of damaged, foreign or mismatched state on Linux. Fail before initializing state if the directory containing the new data root cannot be synced."),
         impl.file("formal/wake.py", purpose = "現行の権限と復元済みの版で一度だけ再開する。")
     ]

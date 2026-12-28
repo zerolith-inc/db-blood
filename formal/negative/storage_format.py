@@ -2,6 +2,7 @@
 import json
 from pathlib import Path
 import runpy
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -72,6 +73,25 @@ def check(binary, kv, root):
     # reopening each database. Never synthesize old bytes from new output.
     fixtures = Path(__file__).resolve().parents[1] / "vectors" / "legacy_stores.json"
     one, three = [{k: bytes.fromhex(v) for k, v in f.items()} for f in json.loads(fixtures.read_text())]
+    for current, old, tmp in (
+        ("db/current", one["db/current"], "db.v2/.current.v3.blood-tmp-7-8"),
+        ("db/log-0/head", one["db/log-0/head"], "db.v2/log2-0/.head.v2.blood-tmp-7-8"),
+        ("db/log-0/head", one["db/log-0/head"], "db.v2/log2-77/.head.v2.blood-tmp-7-8"),
+    ):
+        new = keys[current]
+        for bad in (old, b[new], b[new][:20]):
+            rejection(binary, root, a | {tmp: bad})
+        rejection(binary, root, a | {tmp.split(".blood-tmp-")[0] + ".blood-tmp-bad": a[new]})
+        for cut in (0, 3, 19, len(a[new])):
+            scratch = root / "scratch"
+            shutil.copytree(root / "a", scratch)
+            file = scratch / tmp
+            file.parent.mkdir(exist_ok=True)
+            file.write_bytes(a[new][:cut])
+            with local["running"](binary, scratch, local["free_port"]()) as (_, conn):
+                if conn.execute("SELECT * FROM t").fetchall() != []:
+                    raise AssertionError("temporary file was promoted")
+            shutil.rmtree(scratch)
     for n, old in [(1, one), (3, three)]:
         if old["identity"][:37] != b"ZID1\0" + bytes([n]) * 16 + bytes([2]) * 16:
             raise AssertionError("legacy identity")
@@ -80,6 +100,7 @@ def check(binary, kv, root):
         for path, new in keys.items():
             rejection(binary, root, a | {new: old[path]})
         for path, value in {
+            "db.v2/.current.blood-tmp-7-8": old["db/current"],
             "identity": old["identity"], "db.v2/current": old["db/current"],
             "db.v2/log-77/wal": old["db/log-0/wal"], "db.v2/run-7-1": b"keep",
             "db.v2/log2-0/wal": old["db/log-0/wal"], "db.v2/log2-0/head": old["db/log-0/head"],

@@ -264,6 +264,21 @@ def legacy_staging(root, files, points):
         compare("original input " + key, obj.read_bytes(), legacy)
         obj.write_bytes(data)
     wal = refs[2][0]
+    # The next frame is not part of the selected publication. Its CRC
+    # cannot invalidate a complete cut, but a foreign format is forbidden.
+    original = wal.read_bytes()
+    for offset in (56, len(original) - end - 1):
+        data = bytearray(original)
+        data[end + offset] ^= 1
+        wal.write_bytes(data)
+        selected = root / f"unpublished-{offset}"
+        selected.mkdir(mode=0o700)
+        result = subprocess.run(request(selected, refs, 12, end), capture_output=True, timeout=10)
+        compare("surplus CRC", (result.returncode, result.stdout), (0, b"restored 12\n"))
+        compare("only selected WAL", (selected / "db.v2" / WAL).read_bytes(), original[:end])
+        compare("archive intact", wal.read_bytes(), data)
+        restored(selected / "db.v2", 12)
+    wal.write_bytes(original)
     wal.write_bytes(wal.read_bytes() + stale)
     refused(request(dest, refs, 12, end))
     compare("mixed surplus frames", list(dest.iterdir()), [])
