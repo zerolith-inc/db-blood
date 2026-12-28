@@ -298,19 +298,25 @@ priv fn serve(path: str, port: u16, file: str)
     let clients: Vec<Client> = []
     let slot: Option<Reserved> = .None
     let pid = 1u32
-    let retry_at = 0u64
+    let deferred = false
     let events = Vec.with_capacity(std.sys.POLL_BATCH)
     let remaining = 0u64
     while std.sys.Signals.try_recv(signals)?.is_none() {
-        if retry_at != 0 && std.sys.Clock.now() >= retry_at {
-            std.sys.Poll.register_fd(mut poll, listener.borrow(), .{ raw: 0 }, std.sys.Interest.of(.Readable))?
-            retry_at = 0
-        }
         // One Linux listen queue (including the extra entry at the
         // backlog boundary) per SQL turn, even under continuous intake.
         let budget = options.backlog.to_u64() + 1
         let timeout = if remaining == 0 { 25000000u64 } else { 0u64 }
+        // Suppress a full listener only while sleeping. A client event
+        // can wake the loop after capacity has returned without any local
+        // descriptor closing. Always drain admission before the next SQL.
+        if deferred && timeout != 0 {
+            std.sys.Poll.deregister_fd(mut poll, listener.borrow())?
+            let _ = poll_clients(mut poll, mut events, mut clients, timeout)?
+            std.sys.Poll.register_fd(mut poll, listener.borrow(), .{ raw: 0 }, std.sys.Interest.of(.Readable))?
+            timeout = 0
+        }
         loop {
+            deferred = false
             let incoming = poll_clients(mut poll, mut events, mut clients, timeout)?
             timeout = 0
             service_reserved(mut slot, incoming && budget > 0, verifier, mut clients, mut local.engine, mut poll)?
@@ -320,18 +326,13 @@ priv fn serve(path: str, port: u16, file: str)
                     budget -= 1
                     continue
                 }
-                // Do not spin on a readable listener when out of descriptors.
-                std.sys.Poll.deregister_fd(mut poll, listener.borrow())?
-                retry_at = std.sys.Clock.now() + 25000000
+                deferred = true
             }
             let before = clients.len()
             service_clients(mut clients, verifier, mut local.engine, mut poll)?
-            if retry_at == 0 || clients.len() == before { break }
-            // Closing a holder can free both the row and the descriptor
-            // needed for a queued cancellation. Retry before dispatch,
-            // sharing this turn's intake budget even if more peers close.
-            std.sys.Poll.register_fd(mut poll, listener.borrow(), .{ raw: 0 }, std.sys.Interest.of(.Readable))?
-            retry_at = 0
+            // Closing a holder may free both the row and a descriptor.
+            // Retry within the same intake budget before resuming the waiter.
+            if !deferred || clients.len() == before { break }
         }
         // Finish a finite round before including newcomers. A single
         // Query or resume can hold the loop while cancellations arrive.
