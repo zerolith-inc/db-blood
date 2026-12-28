@@ -34,10 +34,11 @@ ael.Flow("retained_index_cases") {
 }
 
 ael.Flow("decision_recovery_cases") {
-    title = "Recheck review, accounting and wake at the same decision"
+    title = "Recheck review, accounting and admission at the same decision"
     statement = "One recovered decision binds authorization, budget, audit and visible effects. Replaying a recorded outcome requires current result access."
     mode = "pipeline"
     steps = [
+        "Run every reference wake schedule. On every product race two connections with restart and leadership change, recovering one authority and rechecking grants before dispatch. Also exercise suspension and wake on hosts offering the optional timer.",
         ael.Step(ref.component("host").operation("suspend")) { action = "Keep a transaction open beyond idle expiry. Require it to remain usable and prevent suspension until it ends." },
         ael.Step(ref.component("host").operation("resume")) { action = "Race two arrivals after sleep. Require one current owner and no dispatch before complete replay and reauthorization." },
         "From a frozen report for a two-row cascade including an independently consented identity advance, race expiry, stale heads, exhausted quota, failed checks, loss of result access and a second approval. Preserve preexisting effects. Reject masked descendants.",
