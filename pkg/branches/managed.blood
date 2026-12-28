@@ -23,7 +23,16 @@ priv fn lookup(c: Catalog, principal: str, request_id: str) -> Option<Receipt> {
     .None
 }
 
+// NUL is outside the caller namespace. A retirement is a managed drop
+// with a stable internal request ID, recorded in the same WAL entry.
+priv const EXPIRY_ACTOR: str = "\0expiry"
+
 priv fn check_request(actor: Actor, request_id: str, action: Action, now: u64) fails { Error } {
+    if actor.principal == EXPIRY_ACTOR {
+        let .Drop(id) = action else { fail .Invalid }
+        if request_id != "$id" || actor.agent.is_some() || actor.run.is_some() { fail .Invalid }
+        return
+    }
     if actor.principal.is_empty() || request_id.is_empty() || request_id.contains("\0") ||
         actor.principal.contains("\0") { fail .Invalid }
     match action {
@@ -78,6 +87,10 @@ priv fn decide(c: Catalog, action: Action, now: u64) -> Outcome fails { Error } 
 priv fn check_decision(c: Catalog, version: u64, time: u64, item: Receipt) fails { Error } {
     if version != item.version || lookup(c, item.actor.principal, item.request_id).is_some() { fail .Invalid }
     check_request(item.actor, item.request_id, item.action, time)?
+    if item.actor.principal == EXPIRY_ACTOR {
+        let .Drop(id) = item.action else { fail .Invalid }
+        if !expired(c.live[find_root(c.live, id)?], time) { fail .Invalid }
+    }
     if item.outcome != decide(c, item.action, time)? { fail .Invalid }
 }
 
@@ -126,10 +139,13 @@ pub fn Database.receipt(db: Database, principal: str, request_id: str) -> Option
 // Never resolve a retry against a different head or a reused name.
 pub fn Database.request(mut db: Database, now: u64, actor: Actor, request_id: str, action: Action)
     -> Receipt needs { std.sys.Fs, commit.Events } fails { Error, commit.Error, std.sys.IoError } {
+    observe(mut db, now)?
+    if actor.principal == EXPIRY_ACTOR { fail Error.Invalid }
     if db.receipt(actor.principal, request_id)? is .Some(prior) {
         if prior.actor != actor || prior.action != action { fail Error.Conflict }
         return prior
     }
+    if now < db.observed { fail Error.Invalid }
     check_request(actor, request_id, action, now)?
     let item = Receipt { actor: actor.clone(), request_id: request_id.clone(), action: action.clone(),
         version: db.catalog.version + 1, outcome: decide(db.catalog, action, now)? }
@@ -139,12 +155,17 @@ pub fn Database.request(mut db: Database, now: u64, actor: Actor, request_id: st
 
 pub fn Database.expire(mut db: Database, now: u64) -> u64
     needs { std.sys.Fs, commit.Events } fails { Error, commit.Error, std.sys.IoError } {
-    ready(db)?
+    observe(mut db, now)?
+    if now < db.observed { fail Error.Invalid }
     let due: Vec<u64> = []
     for root in db.catalog.live {
         if expired(root, now) { due.push(root.id) }
     }
-    for id in due { let _ = db.apply(now, .Drop(id))? }
+    for id in due {
+        let item = Receipt { actor: .{ principal: EXPIRY_ACTOR }, request_id: "$id",
+            version: db.catalog.version + 1, action: .Drop(id), outcome: .Retired }
+        append_edit(mut db, now, .Managed(item))?
+    }
     due.len()
 }
 

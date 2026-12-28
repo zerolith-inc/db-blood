@@ -21,6 +21,7 @@ pub linear struct Database {
     priv catalog: Catalog,
     priv ready: bool,
     priv next_reader: u64,
+    priv observed: u64,
 }
 
 pub fn Database.close(move db: Database) needs { std.sys.Fs } {
@@ -39,16 +40,31 @@ pub fn Database.open(dir: str, mode: commit.Mode, tenant: types.TenantId, databa
         let (version, time, edit) = decode_edit(data)?
         try { publish(mut catalog, version, time, edit)? } catch { _ => fail Error.Corrupt }
     }
-    Database { journal: move journal, catalog: move catalog, ready: true, next_reader: 1 }
+    let observed = catalog.times[catalog.version]
+    Database { observed, journal: move journal, catalog: move catalog, ready: true, next_reader: 1 }
 }
 
 priv fn ready(db: Database) fails { Error } {
     if !db.ready { fail .Unavailable }
 }
 
+// Remember even rejected dispatches. Untimed operations within the same
+// dispatch (locks, catalog lookups and validation) share this time floor.
+priv fn observe(mut db: Database, now: u64) fails { Error } {
+    ready(db)?
+    if now > db.observed { db.observed = now }
+}
+
+pub fn Database.check_live(mut db: Database, branch: u64, now: u64) -> u64 fails { Error } {
+    observe(mut db, now)?
+    db.head(branch)?
+}
+
 pub fn Database.heads(db: Database) -> Vec<Root> fails { Error } {
     ready(db)?
-    db.catalog.live.clone()
+    let live = db.catalog.live.clone()
+    live.retain { root => !expired(root, db.observed) }
+    live
 }
 
 pub fn Database.pins(db: Database) -> Vec<Root> fails { Error } {
@@ -79,7 +95,8 @@ priv fn prepare(c: Catalog, now: u64, command: Command) -> Edit fails { Error } 
 // borrow orders writes, branch events, reader registration and reclamation.
 pub fn Database.apply(mut db: Database, now: u64, command: Command) -> u64
     needs { std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error, Error } {
-    ready(db)?
+    observe(mut db, now)?
+    if now < db.observed { fail Error.Invalid }
     let version = db.catalog.version + 1
     if command is .Checkpoint {
         let next = checkpoint(db.catalog, now)?
@@ -103,15 +120,22 @@ priv fn append_edit(mut db: Database, now: u64, edit: Edit)
     if data.len() > commit.MAX_ENTRY_SIZE { fail Error.Invalid }
     db.ready = false
     db.journal.append(data)?
-    publish(mut db.catalog, version, now, edit)?
+    publish_validated(mut db.catalog, version, now, edit)?
     db.ready = true
+}
+
+// A read's selector uses the supplied timestamp, including its future
+// bound. A clock correction must never reopen an already expired identity.
+priv fn selected(mut db: Database, now: u64, view: View) -> u64 fails { Error } {
+    observe(mut db, now)?
+    if now < db.observed && view is .Branch { id, .. } { let _ = db.head(id)? }
+    select_cut(db.catalog, now, view)?
 }
 
 // Reader IDs are local to this open handle. Releasing a name cannot
 // invalidate a previously acquired view. Closing the database ends them all.
 pub fn Database.acquire(mut db: Database, now: u64, view: View) -> u64 fails { Error } {
-    ready(db)?
-    let cut = select_cut(db.catalog, now, view)?
+    let cut = selected(mut db, now, view)?
     let id = db.next_reader
     if id == std.u64.MAX { fail .Unavailable }
     db.next_reader += 1
@@ -146,9 +170,7 @@ pub fn Database.scan_with(db: Database, reader: u64, lower: Vec<u8>, upper: Opti
 
 pub fn Database.diff(db: Database, left: u64, right: u64) -> Diff fails { Error } {
     ready(db)?
-    let a = find_root(db.catalog.live, left)?
-    let b = find_root(db.catalog.live, right)?
-    diff(db.catalog, db.catalog.live[a].cut, db.catalog.live[b].cut)
+    diff(db.catalog, db.head(left)?, db.head(right)?)
 }
 
 // A net diff would miss an update back to the same value. Walk the
@@ -182,7 +204,7 @@ pub fn Database.changed_except(db: Database, branch: u64, reader: u64, lower: Ve
 
 pub fn Database.head(db: Database, branch: u64) -> u64 fails { Error } {
     ready(db)?
-    db.catalog.live[find_root(db.catalog.live, branch)?].cut
+    resolve(db.catalog, branch, .Head, db.observed)?
 }
 
 pub fn Database.latest(db: Database, branch: u64, key: Vec<u8>) -> Option<Vec<u8>> fails { Error } {
