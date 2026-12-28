@@ -105,6 +105,10 @@ def schedule(stack, root, sync, reply):
         record(label, denied(one.serve("publish " + packet, three)[0]))
 
     held = three.send("follow " + b) if sync == "two" else cached
+    if sync == "two":
+        # A delayed prefix is neither a new vote nor a corrupt suffix.
+        denied(three.send("follow " + a))
+        require(three.send("follow " + b), held)
     record("isolate1", wal(three.send("inspect")))
     two.send("promise 2 2")
     record("promise3", json.loads(three.send("promise 2 2"))["epoch"])
@@ -133,11 +137,15 @@ def schedule(stack, root, sync, reply):
 
     install(two, promise)
     record("fresh2", accepted(two.serve("fresh", three)[0]))
+    before_c = two.send("inspect")
     c = two.send("propose 2 C")
     record("sync2", wal(c))
     vote = three.send("follow " + c)
     record("sync3", wal(vote))
     record("publish2", accepted(two.serve("publish " + vote, three)[0]))
+    denied(three.send("follow " + before_c))
+    require(three.send("inspect"), vote)
+    require(accepted(two.serve("fresh", three)[0]), wal(c))
     denied(two.serve("fresh")[0])
     one.send("promise 2 2")
     denied(two.serve("fresh", one)[0])

@@ -44,6 +44,7 @@ impl.Bind(ref.invariant("replicated_prefix")) {
         impl.file("formal/ReplicatedPrefix.lean", purpose = "Prefer the newer accepted epoch, preserve comparable same-epoch inputs and exclude equal-length conflicts from prefix agreement."),
         impl.file("pkg/replication/handoff_tests.blood", purpose = "Check serialized Blood votes, fencing after reopen, publication and AC versus ABC on three native directories."),
         impl.file("formal/quorum_process.py", purpose = "Observe durable epochs, rejection of stale requests and votes, first fresh history and exact AC or ABC after rejoin over local pipes."),
+        impl.file("pkg/replication/peer_tests.blood", purpose = "Refuse a delayed same-epoch prefix without losing the longer WAL, distinguish a divergent prefix and reject an empty event before appending anything."),
         impl.file("pkg/replication/branch_tests.blood", purpose = "Recover the published journal through the branch database and check parent and child effects."),
         impl.file("formal/Quorum.tla", purpose = "新リーダーと再参加後の履歴に確定済みの全記録を含める。"),
         impl.file("formal/Handoff.tla", purpose = "Preserve A or AB across restart of the intersecting voter, then reconcile the old WAL to AC or ABC.")
