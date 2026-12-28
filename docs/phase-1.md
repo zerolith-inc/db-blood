@@ -320,7 +320,10 @@ head and complete WAL. It rechecks both generations and the selected manifest
 before publication and cleanup. A mismatch stops the switch and leaves the
 previous WAL available for repair. Recovery rechecks the selected generation
 before removing old files.
-The CLI journal (ZCJ2) scopes requests by database, principal and request ID.
+The CLI journal scopes its ZCJ2 key by database, principal and request ID.
+Each record starts with ZCR2 and four reserved zero bytes, followed by the
+key and numeric target ID. This keeps all target IDs distinct from the type
+tags used by WAL and checkpoint files.
 
 Stores and journals from the tenant-based pre-release must remain separate.
 Opening an old or mixed store fails. There is no in-place upgrade. Keep the
