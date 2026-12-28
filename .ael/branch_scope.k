@@ -62,6 +62,8 @@ ael.Flow("protected_branch_cases") {
         ael.Step(ref.component("branches").operation("pin")) { action = "Pin both staging branches as saved in their own scopes. Reject a local duplicate. Revoke branch access and check the separate pin grants." },
         ael.Step(ref.component("branches").operation("restore")) { action = "Restore saved to a fresh A child after source retirement. Reject restoration into B even when the caller controls both scopes." },
         ael.Step(ref.component("branches").operation("diff")) { action = "Compare two authorized A views from their retained base. Refuse A versus B through the shared template and revoke base access between pages." },
+        "Reject checkpoint edges from shared KV forks into customer data. Check each managed cut against the source timeline through its original selector, including intervening deletes. Reject activity or authority that uses a known write or snapshot as a branch ID even after collection.",
+        "Open two comparisons on one database. Substitute one or all reader IDs. Refuse reads and cleanup through the altered handle without releasing either original set.",
         ael.Step(ref.component("branches").operation("drop")) { action = "Refuse retirement of protected A. On a separate unprotected root with a live child, retire and reuse the root name. Require the original child and pin bindings by immutable ID." },
         ael.Step(ref.component("control").operation("preview")) { action = "Require current authority on both endpoints and their base. Preview a same-scope peer transfer. Reject either masked endpoint, B and shared main before exposing the comparison." },
         ael.Step(ref.component("control").operation("approve")) { action = "Approve A/staging into A exactly once. Also admit an authorized same-scope peer target and an unprotected A without changing the boundary. Refuse B and main as targets even with both grants. Change a reviewed target and restore its value. Refuse stale approval and masked descendants after restore. Leave rows, sequence and audit untouched on denial." },
@@ -75,6 +77,7 @@ ael.Flow("protected_branch_cases") {
 
 impl.Bind(ref.invariant("protected_scope")) {
     verified_by = [
+        impl.file("pkg/branches/retained_graph_tests.blood", purpose = "Reject shared forks of private cuts, stale selectors, write IDs used as branches and substituted comparison readers."),
         impl.file("formal/BranchScope.lean", purpose = "Prove scoped lookup, immutable target checks and same-scope approval laws."),
         impl.file("formal/branch_scope.py", purpose = "Compare scoped observations and portable logical images in a bounded reference model with targeted faults.")
     ]
