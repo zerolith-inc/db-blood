@@ -7,6 +7,7 @@ from itertools import product
 from pathlib import Path
 import fcntl
 import hashlib
+import json
 import os
 import re
 import select
@@ -226,6 +227,60 @@ def host_cases(root, files, points, plans):
         compare("preserve archive", contents(work / "objects"), before)
 
 
+def legacy_staging(root, files, points):
+    old = json.loads(Path(__file__).with_name("vectors").joinpath("legacy_stores.json").read_text())[0]
+    stale = bytes.fromhex(old["db/log-0/wal"])
+    db = root / "interrupted"
+    db.mkdir()
+    for action, expected in cases.items():
+        if action == "collect":
+            interrupt(db, action, "switched")
+            break
+        invoke(db, action, expected)
+    path = db / "log2-0/wal.v2"
+    original = path.read_bytes()
+    path.write_bytes(original + stale)
+    before = contents(db)
+    refused([sys.argv[1], db, "inspect", "-"])
+    compare("mixed unselected generation", contents(db), before)
+    path.write_bytes(original)
+    invoke(db, "inspect", cases["collect"])
+    compare("valid predecessor collected", path.exists(), False)
+
+    refs = publication(root / "mixed", files, points[12])
+    end = points[12][1]
+    dest = root / "fresh"
+    dest.mkdir(mode=0o700)
+    for i, key in enumerate(("db/current", "db/log-0/head", "db/log-0/wal")):
+        obj = refs[i][0]
+        data = obj.read_bytes()
+        legacy = bytes.fromhex(old[key])
+        if i == 2:
+            legacy *= 1 + end // len(legacy)
+        obj.write_bytes(legacy)
+        digest = hashlib.sha256(legacy[:end] if i == 2 else legacy).hexdigest()
+        refused(request(dest, [*refs[:i], (obj, digest), *refs[i + 1:]], 12, end))
+        compare("no legacy staging " + key, list(dest.iterdir()), [])
+        compare("original input " + key, obj.read_bytes(), legacy)
+        obj.write_bytes(data)
+    wal = refs[2][0]
+    wal.write_bytes(wal.read_bytes() + stale)
+    refused(request(dest, refs, 12, end))
+    compare("mixed surplus frames", list(dest.iterdir()), [])
+
+    # The inherited checkpoint is a valid publication with an empty WAL.
+    checkpoint = contents(db)
+    compare("empty at switch", checkpoint[WAL], b"")
+    refs = publication(root / "empty", checkpoint, (checkpoint[HEAD], 0))
+    wal = refs[2][0]
+    wal.write_bytes(stale)
+    refused(request(dest, refs, 10, 0))
+    compare("legacy WAL with zero selected bytes", list(dest.iterdir()), [])
+    wal.write_bytes(b"")
+    result = subprocess.run(request(dest, refs, 10, 0), capture_output=True, timeout=10)
+    compare("empty WAL", (result.returncode, result.stdout), (0, b"restored 10\n"))
+
+
 def host_faults(root, files, points):
     store = root / "objects"
     refs = publication(store, files, points[12])
@@ -306,6 +361,7 @@ if __name__ == "__main__":
         damaged = damage(root, files, points)
         compare("reached", (kills, damaged), (4, 4))
         controls(root, files, points)
+        legacy_staging(root, files, points)
         host_cases(root, files, points, plans)
         rejected = host_faults(root, files, points)
         print(f"Host restore: {len(plans)} schedules, {kills} process kills, {rejected} rejected publications.")
