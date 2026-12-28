@@ -1,0 +1,141 @@
+namespace executor
+
+@derive(Eq, Show)
+pub enum Path { Heap, Index(str) }
+
+@derive(Eq, Show)
+pub struct Field { name: str, oid: u64, modifier: i64 = -1 }
+
+@derive(Eq, Show)
+pub struct Diagnostic {
+    code: str, schema: str = "", table: str = "", column: str = "", constraint: str = "", position: i32 = 0,
+}
+
+@derive(Eq, Show)
+pub enum Output {
+    Empty
+    Command(str)
+    Rows { tag: str, fields: Vec<Field>, rows: Vec<Vec<Option<str>>>, path: Path }
+    Failure(Diagnostic)
+}
+
+@derive(Copy, Eq, Show)
+pub enum State { Idle, InTrans, InError }
+
+@derive(Eq, Show)
+pub struct Reply { results: Vec<Output>, state: State, waiting: bool = false }
+
+priv struct Pending { statements: Vec<parser.Statement>, path: Path, at: u64 }
+pub struct Session {
+    priv branch: u64,
+    priv tx: u64,
+    priv state: State,
+    priv pending: Option<Pending>,
+}
+
+pub fn Session.new(branch: u64) -> Session {
+    .{ branch, tx: 0, state: .Idle, pending: .None }
+}
+
+pub fn Session.disconnect(mut s: Session, mut e: transactions.Engine)
+    fails { transactions.Error, branches.Error } {
+    if s.tx != 0 { e.abort(s.tx)? }
+    s.tx = 0
+    s.state = .Idle
+    s.pending = .None
+}
+
+priv fn reject(mut s: Session, mut e: transactions.Engine) fails { transactions.Error, branches.Error } {
+    if s.state is .Idle { s.disconnect(mut e)? }
+    else if s.state is .InTrans {
+        e.reject(s.tx)?
+        s.state = .InError
+    }
+}
+
+pub fn Session.execute(mut s: Session, mut e: transactions.Engine, now: u64, sql: str, path: Path) -> Reply
+    needs { std.sys.Fs, commit.Events, parser.PgQuery }
+    fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
+    if s.pending.is_some() { fail transactions.Error.Invalid }
+    let statements = match try parser.batch(sql) {
+        .Ok(batch) => batch,
+        .Err(error) => {
+            reject(mut s, mut e)?
+            let diag: Diagnostic = match error {
+                .Syntax { position, .. } => .{ code: "42601", position },
+                .InvalidInput => .{ code: "22021" },
+                .InvalidResult => .{ code: "XX000" },
+            }
+            return .{ results: [.Failure(diag)], state: s.state }
+        },
+    }
+    if statements.is_empty() { return .{ results: [.Empty], state: s.state } }
+    run(mut s, mut e, now, .{ statements, path: path.clone(), at: 0 })?
+}
+
+// Prefix results are delivered only once. Resume the exact statement
+// that blocked, without repeating any preceding writes or COMMIT.
+pub fn Session.resume(mut s: Session, mut e: transactions.Engine, now: u64) -> Reply
+    needs { std.sys.Fs, commit.Events }
+    fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
+    let .Some(batch) = std.mem.replace(mut s.pending, .None) else { fail transactions.Error.Invalid }
+    run(mut s, mut e, now, batch)?
+}
+
+priv fn finish(mut s: Session, mut e: transactions.Engine, now: u64)
+    needs { std.sys.Fs, commit.Events }
+    fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
+    let tx = std.mem.replace(mut s.tx, 0)
+    s.state = .Idle
+    if tx != 0 { let _ = e.commit_tx(tx, now)? }
+}
+
+priv fn run(mut s: Session, mut e: transactions.Engine, now: u64, batch: Pending) -> Reply
+    needs { std.sys.Fs, commit.Events }
+    fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
+    let results: Vec<Output> = []
+    for i in batch.at..batch.statements.len() {
+        let stmt = batch.statements[i]
+        if stmt is .Rollback || stmt is .Commit {
+            if stmt is .Rollback || s.state is .InError {
+                s.disconnect(mut e)?
+                results.push(.Command("ROLLBACK"))
+            } else {
+                finish(mut s, mut e, now)?
+                results.push(.Command("COMMIT"))
+            }
+            continue
+        }
+        if s.state is .InError {
+            results.push(.Failure(.{ code: "25P02" }))
+            break
+        }
+        if s.tx == 0 { s.tx = e.begin(s.branch, .ReadCommitted, false)? }
+        if stmt is .Begin {
+            s.state = .InTrans
+            results.push(.Command("BEGIN"))
+            continue
+        }
+        let answer: Option<Output> = try { execute_one(mut e, s.tx, now, stmt, batch.path)? } catch {
+            Diagnostic { code, schema, table, column, constraint, position } =>
+                .Some(.Failure(.{ code, schema, table, column, constraint, position })),
+            transactions.Error.LockUnavailable => .Some(.Failure(.{ code: "55P03" })),
+            transactions.Error.Deadlock => .Some(.Failure(.{ code: "40P01" })),
+            catalog.Error.Invalid => .Some(.Failure(.{ code: "XX000" })),
+            catalog.Error.Corrupt => { s.disconnect(mut e)?; fail branches.Error.Corrupt },
+            _ => ?,
+        }
+        let .Some(output) = answer else {
+            s.pending = .Some(.{ statements: batch.statements.clone(), path: batch.path.clone(), at: i })
+            return .{ results, state: s.state, waiting: true }
+        }
+        let failed = output is .Failure(_)
+        results.push(output)
+        if failed {
+            reject(mut s, mut e)?
+            break
+        }
+    }
+    if s.state is .Idle { finish(mut s, mut e, now)? }
+    .{ results, state: s.state }
+}
