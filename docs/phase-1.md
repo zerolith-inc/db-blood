@@ -156,6 +156,11 @@ statement fails just after reporting zero parameters. Both report `0A000`.
 Reparse to see the new column. Replacing a rolled-back column with one of the
 same type and a different name also invalidates the old result.
 
+Parse and Bind check the original branch even for DDL and empty SQL. Expiry
+or drop and name reuse prevent both operations on the old branch. Statement
+Describe checks the target before returning parameter types, including for
+NoData. A lock wait during row revalidation never repeats that parameter list.
+
 **Parameters.** For INSERT VALUES and column equality, Parse infers parameter
 types from columns when OIDs are omitted or zero. Explicit OIDs 20 and 25 mean
 bigint and text. Describe statement lists types in parameter order. Bind accepts

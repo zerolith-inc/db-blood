@@ -30,6 +30,8 @@ pub enum State { Idle, InTrans, InError }
 @derive(Eq, Show)
 pub struct Reply {
     results: Vec<Output>, state: State, waiting: bool = false,
+    // A Describe statement prefix, including Some([]) for zero parameters.
+    parameter_types: Option<Vec<u32>> = .None,
     // None selects the connection's startup value. An empty string overrides it.
     application_name: Option<str> = .None,
 }
@@ -235,8 +237,11 @@ pub fn Session.resolve_live(mut s: Session, mut e: transactions.Engine, formats:
     let .Some(plan) = s.prepared else { return s.protocol_error(mut e, "26000")? }
     if formats.is_none() && plan.description is .Empty {
         // NoData can still be preceded by inferred parameter types.
+        let types = plan.batch.params.types.clone()
         recheck_cached(mut s, mut e)?
-        return reply(s, [.Empty])
+        let response = reply(s, [.Empty])
+        response.parameter_types = .Some(move types)
+        return response
     }
     let batch = plan.batch.clone()
     batch.phase = match formats { .None => .Describe, .Some(count) => .Bind(count) }
@@ -250,7 +255,12 @@ pub fn Session.resolve_live(mut s: Session, mut e: transactions.Engine, formats:
         s.portal = .Some(.{ execution: .Empty, description: .Empty })
         if (try decode_inputs(mut batch.params, inputs)) is .Err(err) { return s.protocol_error(mut e, err.code)? }
     }
-    run(mut s, mut e, .None, mut batch)?
+    // Describe reports types after admission but before row revalidation.
+    // A wait returns this prefix once. Resume only supplies the remaining result.
+    let describe = formats.is_none() && s.state != .InError
+    let response = run(mut s, mut e, .None, mut batch)?
+    if describe { response.parameter_types = .Some(move batch.params.types) }
+    response
 }
 
 priv fn drop_portal(mut s: Session, mut e: transactions.Engine) fails { transactions.Error, branches.Error } {
@@ -415,8 +425,10 @@ priv fn run(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, mut 
     fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
     let results: Vec<Output> = []
     try {
-        if batch.statements.is_empty() { results.push(.Empty) }
-        else { run_statements(mut s, mut e, fixed, mut batch, mut results)? }
+        if batch.statements.is_empty() {
+            if analyzing(batch.phase) { recheck_cached(mut s, mut e)? }
+            results.push(.Empty)
+        } else { run_statements(mut s, mut e, fixed, mut batch, mut results)? }
         if analyzing(batch.phase) && s.pending.is_none() && !(results[0] is .Failure(_)) {
             if batch.phase == .Parse {
                 if !batch.statements.is_empty() && (batch.params.types.contains(0) || !batch.params.sparse.is_empty()) {
@@ -479,7 +491,11 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
                     results.push(.Failure(.{ code: "0A000" }))
                     return
                 },
-                _ => { results.push(.Empty); return },
+                _ => {
+                    if !historical && !ends_block(stmt) { recheck_target(mut s, mut e, now)? }
+                    results.push(.Empty)
+                    return
+                },
             }
         }
         if ends_block(stmt) {
