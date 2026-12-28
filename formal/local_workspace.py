@@ -451,6 +451,118 @@ def replay(executable, root):
         check(endpoint.exists(), False)
 
 
+def activity_settings(conn):
+    query = local["query"]
+    query(conn, "SET application_name='prior'", [{"tag": "SET"}])
+    for label in ("discard", "failed", "saved"):
+        query(conn, f"BEGIN; SET application_name='{label}'; UPDATE audit_t SET v='updated'",
+              [{"tag": "BEGIN"}, {"tag": "SET"}, {"tag": "UPDATE 1"}], "INTRANS")
+        check(conn.info.parameter_status("application_name"), label)
+        if label == "failed":
+            query(conn, "INSERT INTO audit_t VALUES (1,'duplicate')",
+                  [dict(error="23505", schema_name="public", table_name="audit_t",
+                        constraint_name="audit_t_pkey")], "INERROR")
+            check(conn.info.parameter_status("application_name"), "prior")
+        command = "COMMIT" if label == "saved" else "ROLLBACK"
+        query(conn, command, [{"tag": command}])
+        check(conn.info.parameter_status("application_name"), "saved" if label == "saved" else "prior")
+
+
+def activity(executable, root):
+    local["configure"](root)
+    data, state = root / "db", root / "state"
+    for directory in (data, state):
+        directory.mkdir(mode=0o700)
+    os.environ.update(ZEROLITH_ADMIN_SOCKET=str(root / "operator.sock"), ZEROLITH_STATE_DIR=str(state))
+    port = local["free_port"]()
+    create = ("branch", "create", "trial", "--from", "id:0", "--request-id", "original")
+    with local["running"](executable, data, port) as (proc, admin):
+        ctx = api("GET", "/v1/context", 200)
+        path = f"/v1/tenants/{ctx['tenant']}/databases/{ctx['database']}/history"
+        check(catalog()["main"]["head"], 0)
+        check(api("GET", path, 200), dict(cut=0, activity=[]))
+        sql(port, "main", "CREATE TABLE audit_t(k bigint PRIMARY KEY, v text)", "CREATE TABLE\n")
+        base = catalog()["main"]["head"]
+        fork = cli(*create)
+        old = fork["id"]
+        check(cli(*create), fork)
+        cli(*create[:-1], "occupied", error="conflict")
+        with closing(psycopg.connect(dsn(port, "trial"), autocommit=True)) as conn:
+            edit = "INSERT INTO audit_t VALUES (1,'private')"
+            local["query"](conn, f"BEGIN; {edit}; ROLLBACK",
+                           [{"tag": "BEGIN"}, {"tag": "INSERT 0 1"}, {"tag": "ROLLBACK"}])
+            local["query"](conn, f"BEGIN; {edit}; {edit}",
+                           [{"tag": "BEGIN"}, {"tag": "INSERT 0 1"}, dict(error="23505", schema_name="public",
+                                    table_name="audit_t", constraint_name="audit_t_pkey")], "INERROR")
+            local["query"](conn, "ROLLBACK", [{"tag": "ROLLBACK"}])
+            local["query"](conn, f"BEGIN; {edit}; UPDATE audit_t SET v='changed'; COMMIT",
+                           [{"tag": "BEGIN"}, {"tag": "INSERT 0 1"}, {"tag": "UPDATE 1"}, {"tag": "COMMIT"}])
+            local["query"](conn, "BEGIN; DELETE FROM audit_t", [{"tag": "BEGIN"}, {"tag": "DELETE 1"}], "INTRANS")
+        write = catalog()["trial"]["head"]
+        pin = cli("snapshot", "create", "saved", "--from", f"id:{old}", "--request-id", "pin")["id"]
+        release = cli("snapshot", "drop", f"id:{pin}", "--request-id", "release")["version"]
+        drop = cli("branch", "drop", f"id:{old}", "--request-id", "drop")["version"]
+        new = cli(*create[:-1], "again")["id"]
+        check(cli(*create), fork)
+        expected = [
+            (base, "write", 0, None, None, None), (old, "fork", old, None, base, "original"),
+            (write, "write", old, None, None, None), (pin, "pin", None, pin, write, "pin"),
+            (release, "release", None, pin, None, "release"), (drop, "drop", old, None, None, "drop"),
+            (new, "fork", new, None, base, "again"),
+        ]
+        result = cli("history")
+        check(api("GET", path, 200), result)
+        check(result["cut"], new)
+        rows = result["activity"]
+        check(len(rows), len(expected))
+        for row, (version, operation, branch, snapshot, source, request) in zip(rows, expected, strict=True):
+            check(row["time"] > 0, True)
+            check(row, dict(ctx, time=row["time"], version=version, operation=operation,
+                            branch_id=branch, snapshot_id=snapshot, principal="postgres",
+                            source_cut=source, request_id=request, agent_id=None, run_id=None))
+        check(cli("history", "--branch-id", str(old))["activity"], [rows[i] for i in (1, 2, 5)])
+        check(cli("history", "--branch-id", str(pin))["activity"], [])
+        check(cli("history", "--agent-id", "a&b", "--run-id", "r")["activity"], [])
+        check(cli("history", "--from-version", str(write), "--to-version", str(pin))["activity"], rows[2:4])
+        for query in ["branch_id=trial", "run_id=%GG", "agent_id=", "limit=0", "limit=1&limit=2",
+                      "cursor=1", "from_version=2&to_version=1", "principal=postgres", "to_version=+3"]:
+            check(api("GET", path + "?" + query, 400)["code"], "invalid")
+        for opts in [("--request-id", "x"), ("--limit", "0"), ("--from", "main"), ("--left-at", "1")]:
+            cli("history", *opts, error="invalid")
+        cli("branch", "list", "--agent-id", "x", error="invalid")
+        first = cli("history", "--limit", "3")
+        check(first["activity"], rows[:3])
+        token = first["cursor"]
+        check(len(bytes.fromhex(token)), 16)
+        url = path + "?limit=3&cursor=" + token
+        for option in ("branch_id=0", "run_id=a", "agent_id=b", "from_version=0", "to_version=100"):
+            check(api("GET", url + "&" + option, 400)["code"], "invalid")
+        cli("history", "--limit", "2", "--cursor", token, error="invalid")
+        sql(port, "trial", edit, "INSERT 0 1\n")
+        second = api("GET", url, 200)
+        check(second["cut"], new)
+        check(second["activity"], rows[3:6])
+        check(cli("history", "--limit", "3", "--cursor", token), second)
+        last = dict(activity=rows[6:], cut=new)
+        for _ in range(2):
+            check(cli("history", "--limit", "3", "--cursor", second["cursor"]), last)
+        fresh = cli("history")
+        check(fresh["activity"][:-1], rows)
+        check(fresh["activity"][-1], dict(rows[2], branch_id=new, version=catalog()["trial"]["head"],
+                                          time=fresh["activity"][-1]["time"]))
+        local["stop"](proc, admin, signal.SIGKILL)
+    with local["running"](executable, data, port) as (proc, admin):
+        check(api("GET", url, 410)["code"], "unavailable_version")
+        check(cli(*create), fork)
+        check(cli("history"), fresh)
+        with closing(psycopg.connect(dsn(port, "trial"), autocommit=True)) as conn:
+            activity_settings(conn)
+        after = cli("history")["activity"]
+        check(after[:-1], fresh["activity"])
+        check(after[-1], dict(rows[2], branch_id=new, version=catalog()["trial"]["head"], time=after[-1]["time"]))
+        local["stop"](proc, admin, signal.SIGTERM)
+
+
 def diff_pages(port, path):
     seed, left, right = diffs["CASES"]["divergent"]
     sql(port, "main", seed, "CREATE TABLE\nCREATE INDEX\nINSERT 0 2\n")
@@ -549,6 +661,8 @@ def diff_process(executable, root, exercise):
 
 
 if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as tmp:
+        activity(sys.argv[1], Path(tmp))
     for exercise in (diff_pages, large_diff):
         with tempfile.TemporaryDirectory() as tmp:
             diff_process(sys.argv[1], Path(tmp), exercise)

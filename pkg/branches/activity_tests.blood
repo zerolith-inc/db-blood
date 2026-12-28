@@ -1,0 +1,75 @@
+namespace branches
+
+test "activity actor framing does not reinterpret legacy edits or accept truncated writes" {
+    let a = Actor { principal: "user", agent: .Some("ロボット"), run: .Some("run") }
+    let old = encode_edit(3, 99, .Write { branch: 1, changes: run_rows() })?
+    let edit = Edit.Sql { branch: 1, changes: run_rows(), actor: a }
+    let frame = encode_edit(3, 99, edit)?
+    assert frame.slice(0, 29) == old.slice(0, 29)
+    assert frame.slice(29, 33) == [255,255,255,255]
+    let (version, time, decoded) = decode_edit(frame)?
+    assert version == 3 && time == 99 && decoded == edit
+    for i in 0..frame.len() { assert (try decode_edit(frame.slice(0, i))) is .Err(Error.Corrupt) }
+    let trailing = old.clone()
+    trailing.push_bytes(frame.slice(33, frame.len()))
+    assert (try decode_edit(trailing)) is .Err(Error.Corrupt)
+    frame.push(0)
+    assert (try decode_edit(frame)) is .Err(Error.Corrupt)
+    for principal in ["", "\0expiry", "a\0b"] {
+        let bad = Edit.Sql { branch: 0, changes: run_rows(), actor: .{ principal: principal.clone() } }
+        let empty = initial()
+        assert (try publish(mut empty, 1, 3, bad)) is .Err(Error.Invalid)
+    }
+}
+
+test "activity checkpoint rejects duplicate versions, impossible targets and receipt collisions" {
+    let c = initial()
+    let a = Actor { principal: "a" }
+    publish(mut c, 1, 3, .Sql { branch: 0, changes: run_rows(), actor: a.clone() })?
+    publish(mut c, 2, 3, .Managed(.{ actor: a.clone(), request_id: "fork", version: 2, action: trial(10),
+        outcome: .Created { source: 1, expires_at: .Some(13) } }))?
+    publish(mut c, 3, 3, .Sql { branch: 2, changes: run_rows(), actor: a.clone() })?
+    let blocks = encode_blocks(checkpoint(c, 4)?)?
+    assert decode_blocks(blocks)? == checkpoint(c, 4)?
+    // Reserved id, magic, version, floor, five times, SQL count, then
+    // (version, branch, principal length, "a", absent agent and run).
+    let first = 28u64 + 5*8 + 8
+    for pos in [0u64, 1, 2, 5] {
+        let bad = blocks.clone()
+        bad[0].put_u64_le(first + 23, pos)
+        assert (try decode_blocks(bad)) is .Err(Error.Corrupt)
+    }
+    for branch in [1u64, 3] {
+        let bad = blocks.clone()
+        bad[0].put_u64_le(first + 23 + 8, branch)
+        assert (try decode_blocks(bad)) is .Err(Error.Corrupt)
+    }
+}
+
+@tag("native")
+test "activity after a lost managed reply belongs only to the original actor" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let a = Actor { principal: "a", run: .Some("first") }
+        {
+            let db = open_db(.Create)?
+            defer Database.close(move db)
+            let stopped = try {
+                provide { GuardSync } { let _ = db.request(7, a, "x", trial(10))? }
+                false
+            } catch { commit.Error.Unknown => true, _ => ? }
+            assert stopped
+            assert (try db.activity(7, 0, 1)) is .Err(Error.Unavailable)
+        }
+        std.sim.Disk.crash(0)
+        for i in 0..2u64 {
+            let db = open_db(.Recover)?
+            defer Database.close(move db)
+            let retry = Actor { principal: "a", run: .Some("other") }
+            assert db.request(8+i, retry, "x", trial(10))?.version == 1
+            assert db.activity(8+i, 0, 2)? == [Activity { tenant: .{ bytes: [1;16] }, database: .{ bytes: [2;16] },
+                target: 1, actor: a.clone(), operation: .Fork, version: 1, time: 7, request_id: .Some("x"), source: .Some(0) }]
+            let _ = db.apply(8+i, .Checkpoint)?
+        }
+    }
+}
