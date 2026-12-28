@@ -63,6 +63,11 @@ def check(binary, kv, root):
     for path in keys.values():
         rejection(binary, root, a | {path: b[path]})
 
+    # Never collect another database that was placed under a stale log name.
+    misplaced = {"db.v2/log2-1/" + path.removeprefix("db.v2/"): data
+                 for path, data in b.items() if path.startswith("db.v2/")}
+    rejection(binary, root, a | misplaced)
+
     # Captured with 19640ef after CREATE TABLE t1 / t3 and verified by
     # reopening each database. Never synthesize old bytes from new output.
     fixtures = Path(__file__).resolve().parents[1] / "vectors" / "legacy_stores.json"
