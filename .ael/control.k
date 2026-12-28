@@ -95,7 +95,7 @@ impl.Bind(ref.invariant("scope_binding")) {
         impl.file("formal/BranchExpiry.tla", purpose = "Order TTL changes, retries, pending work and retirement with a pinned reader and descendant."),
         impl.file("formal/BranchExpiry.cfg", purpose = "Check deadline boundaries, single retirement and progress under fair cleanup."),
         impl.file("pkg/pgwire/startup_tests.blood", purpose = "Check PostgreSQL startup against the available database names, including rejection of trial when only main is available, and SCRAM-SHA-256 against the RFC 7677 exchange."),
-        impl.file("formal/local_process.py", purpose = "Require explicit SCRAM authentication even for the local administrator and isolate simultaneous transactions."),
+        impl.file("formal/local_process.py", purpose = "Require explicit SCRAM authentication even for the local administrator and isolate simultaneous transactions. Check the recovered WAL commit time after a clock tick during direct and resumed Simple Queries."),
         impl.file("pkg/executor/owner_tests.blood", purpose = "Keep simultaneous and reopened engines distinct even when their local transaction numbers and branch IDs match."),
         impl.file("formal/AuthorityRetry.tla", purpose = "進行中の取得単位で止まり次回取得を拒否する。")
     ]
