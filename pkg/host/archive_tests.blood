@@ -169,3 +169,171 @@ test "archive advances from empty through two checkpoints and rejects a damaged 
         assert !std.sys.Fs.exists("$target/db")?
     }
 }
+
+priv layer StopPrepared: commit.Events {
+    fn reached(stage: str) fails { std.sys.IoError } {
+        if stage == "archive_prepared" { fail std.sys.IoError { kind: .Invalid, path: stage.clone() } }
+    }
+}
+
+priv layer StopSealed: commit.Events {
+    fn reached(stage: str) fails { std.sys.IoError } {
+        if stage == "sealed" { fail std.sys.IoError { kind: .Invalid, path: stage.clone() } }
+    }
+}
+
+priv layer StopSwitched: commit.Events {
+    fn reached(stage: str) fails { std.sys.IoError } {
+        if stage == "switched" { fail std.sys.IoError { kind: .Invalid, path: stage.clone() } }
+    }
+}
+
+@tag("live")
+test "archive carries either durable selection through skipped checkpoints and restore" {
+    provide { std.sys.Host, runtime.LocalObjects, commit.Silent } {
+        for switched in [false, true] {
+            let tmp = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let source = tmp.join("source")?
+            let objects = tmp.join("objects")?
+            let target = tmp.join("target")?
+            for dir in [source.clone(), objects.clone(), target.clone()] { std.sys.Fs.create_dir_mode(dir, 0o700)? }
+            let tenant: types.TenantId = .{ bytes: [1; 16] }
+            let database: types.DatabaseId = .{ bytes: [2; 16] }
+            {
+                let db = branches.Database.open(source, .Create, tenant, database)?
+                defer branches.Database.close(move db)
+                assert db.apply(1, .Write { branch: 0, changes: [.{ key: [1], value: .Some([10]) }] })? == 1
+            }
+            let first = archive(source, objects, tenant, database, .None)?
+            {
+                let db = branches.Database.open(source, .Recover, tenant, database)?
+                defer branches.Database.close(move db)
+                assert db.apply(2, .Write { branch: 0, changes: [.{ key: [1], value: .Some([20]) }] })? == 2
+            }
+            if switched {
+                provide { LostPublication } {
+                    assert (try { let _ = archive(source, objects, tenant, database, .Some(first.token))?; false } catch {
+                        commit.Error.Unknown => true, _ => ?
+                    })
+                }
+            } else {
+                provide { StopPrepared } {
+                    assert (try { let _ = archive(source, objects, tenant, database, .Some(first.token))?; false } catch {
+                        std.sys.IoError { path: "archive_prepared", .. } => true, _ => ?
+                    })
+                }
+            }
+            let .Some(old) = selected(objects, tenant, database)? else { fail commit.Error.Corrupt }
+            assert (old.token == first.token) == !switched
+            {
+                let db = branches.Database.open(source, .Recover, tenant, database)?
+                defer branches.Database.close(move db)
+                assert db.apply(3, .Write { branch: 0, changes: [.{ key: [1], value: .Some([30]) }] })? == 3
+                assert (try {
+                    if switched {
+                        provide { StopSwitched } { let _ = db.apply(90000, .Checkpoint)? }
+                    } else {
+                        provide { StopSealed } { let _ = db.apply(90000, .Checkpoint)? }
+                    }
+                    false
+                } catch { commit.Error.Unknown => true, _ => ? })
+            }
+            {
+                let db = branches.Database.open(source, .Recover, tenant, database)?
+                defer branches.Database.close(move db)
+                if !switched { assert db.apply(90000, .Checkpoint)? == 4 }
+                assert db.apply(90001, .Checkpoint)? == 5
+            }
+            assert !std.sys.Fs.exists("$source/log-0")? && !std.sys.Fs.exists("$source/log-1")?
+            let advanced = archive(source, objects, tenant, database, .Some(old.token))?
+            assert advanced.point.generation == 2 && advanced.point.position == 5
+            std.sys.Fs.remove_tree(source)?
+            assert restore(target, tenant, database, advanced.point)? == 5
+            let fork = "$target/db"
+            {
+                let db = branches.Database.open(fork, .Recover, tenant, database)?
+                defer branches.Database.close(move db)
+                assert db.latest(0, [1])? == .Some([30])
+                assert db.apply(90002, .Checkpoint)? == 6
+            }
+            let next = archive(fork, objects, tenant, database, .Some(advanced.token))?
+            assert next.point.position == 6
+            // Reconfirm a legacy source without evidence before rotation.
+            std.sys.Fs.remove("$fork/log-3/lineage")?
+            assert archive(fork, objects, tenant, database, .None)?.token == next.token
+            {
+                let db = branches.Database.open(fork, .Recover, tenant, database)?
+                defer branches.Database.close(move db)
+                assert db.apply(90003, .Checkpoint)? == 7
+            }
+            assert archive(fork, objects, tenant, database, .Some(next.token))?.point.position == 7
+        }
+    }
+}
+
+@tag("live")
+test "archive rejects a divergent restore after its checkpoint collects the conflicting WAL" {
+    provide { std.sys.Host, runtime.LocalObjects, commit.Silent } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let source = tmp.join("source")?
+        let objects = tmp.join("objects")?
+        let previous = tmp.join("previous")?
+        let target = tmp.join("target")?
+        for dir in [source.clone(), objects.clone(), previous.clone(), target.clone()] { std.sys.Fs.create_dir_mode(dir, 0o700)? }
+        let tenant: types.TenantId = .{ bytes: [1; 16] }
+        let database: types.DatabaseId = .{ bytes: [2; 16] }
+        assert selected(objects, tenant, database)?.is_none()
+        {
+            let db = branches.Database.open(source, .Create, tenant, database)?
+            defer branches.Database.close(move db)
+            assert db.apply(1, .Write { branch: 0, changes: [.{ key: [1], value: .Some([10]) }] })? == 1
+            assert db.apply(2, .Checkpoint)? == 2
+        }
+        let old = archive(source, objects, tenant, database, .None)?
+        assert restore(previous, tenant, database, old.point)? == 2
+        {
+            let db = branches.Database.open(source, .Recover, tenant, database)?
+            defer branches.Database.close(move db)
+            assert db.apply(3, .Write { branch: 0, changes: [.{ key: [1], value: .Some([30]) }] })? == 3
+        }
+        let winner = archive(source, objects, tenant, database, .Some(old.token))?
+        let fresh: Option<[u8; 32]> = .Some(winner.token)
+        let fork = "$previous/db"
+        for n in [3u64, 4u64] {
+            {
+                let db = branches.Database.open(fork, .Recover, tenant, database)?
+                defer branches.Database.close(move db)
+                assert db.apply(n, .Write { branch: 0, changes: [.{ key: [1], value: .Some([99]) }] })? == n
+            }
+            assert (try { let _ = archive(fork, objects, tenant, database, fresh)?; false } catch {
+                commit.Error.Invalid => true, _ => ?
+            })
+        }
+        {
+            let db = branches.Database.open(fork, .Recover, tenant, database)?
+            defer branches.Database.close(move db)
+            assert db.apply(5, .Checkpoint)? == 5
+        }
+        assert !std.sys.Fs.exists("$fork/log-1")?
+        assert (try { let _ = archive(fork, objects, tenant, database, fresh)?; false } catch {
+            commit.Error.Invalid => true, _ => ?
+        })
+        // A receipt transplanted from the winner is not evidence for this checkpoint.
+        std.sys.Fs.write("$fork/log-2/lineage", std.sys.Fs.read("$source/log-1/lineage")?)?
+        assert (try { let _ = archive(fork, objects, tenant, database, fresh)?; false } catch {
+            commit.Error.Corrupt => true, _ => ?
+        })
+        std.sys.Fs.remove_tree(source)?
+        std.sys.Fs.remove_tree(previous)?
+        let .Some(cold) = selected(objects, tenant, database)? else { fail commit.Error.Corrupt }
+        assert cold.token == winner.token && !cold.point.runs.is_empty()
+        assert restore(target, tenant, database, cold.point)? == 3
+        {
+            let db = branches.Database.open("$target/db", .Recover, tenant, database)?
+            defer branches.Database.close(move db)
+            assert db.latest(0, [1])? == .Some([30])
+        }
+    }
+}

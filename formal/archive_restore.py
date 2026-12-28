@@ -24,6 +24,27 @@ cases = dict(branch["scenario"]())
 WAL, HEAD = Path("log-1/wal"), Path("log-1/head")
 
 
+def lineage(work):
+    shutil.copy(Path(__file__).with_name("ArchiveLineage.tla"), work)
+    for fault in ("none", "position", "forget"):
+        (work / "ArchiveLineage.cfg").write_text(
+            f'INIT Init\nNEXT Next\nINVARIANT ExtendsSelection Cases\nCONSTANT Fault = "{fault}"\n')
+        run = subprocess.run(["tlc", "-workers", "1", "ArchiveLineage"], cwd=work,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60)
+        if fault == "none":
+            if run.returncode or "Model checking completed. No error has been found." not in run.stdout:
+                raise AssertionError(run.stdout)
+            compare("lineage outcomes", sorted(re.findall(
+                r'^<<"lineage", "([AB])", ([23]), (TRUE|FALSE)>>$', run.stdout, re.M)),
+                [("A", "2", "TRUE"), ("A", "3", "TRUE"), ("B", "2", "TRUE"), ("B", "3", "FALSE")])
+        else:
+            witness = ('writer = "B"', 'selected = 3', 'published = TRUE') if fault == "position" else (
+                'writer = "A"', 'selected = 2', 'published = FALSE')
+            if not run.returncode or "Invariant ExtendsSelection is violated." not in run.stdout or not all(
+                    line in run.stdout.split("State 5:")[-1] for line in witness):
+                raise AssertionError(run.stdout)
+
+
 def schedules(work):
     shutil.copy(Path(__file__).with_name("ArchiveRestore.tla"), work)
 
@@ -166,6 +187,16 @@ def refused(command):
     compare("refuse restore", (p.returncode, p.stdout), (1, "refused\n"))
 
 
+def restore_lineage(refs, position, end):
+    # Derive the receipt independently from the requested ZAP1 record.
+    ids = bytes([1]) * 16 + bytes([2]) * 16
+    digests = [bytes.fromhex(digest) for _, digest in refs]
+    record = b"ZAP1" + ids + struct.pack("<QQQ", 1, position, end) + b"".join(digests)
+    token = hashlib.sha256(record).digest()
+    receipt = b"ZAL1" + digests[0] + struct.pack("<Q", end) + digests[2] + token + token
+    return receipt + hashlib.sha256(receipt).digest()
+
+
 def host_cases(root, files, points, plans):
     for position, stop in sorted(plans):
         work = root / f"host-{position}-{stop}"
@@ -201,7 +232,8 @@ def host_cases(root, files, points, plans):
         command = request(target, refs, position, end)
         p = subprocess.run(command, capture_output=True, text=True, timeout=10)
         compare("reported restore position", (p.returncode, p.stdout), (0, f"restored {position}\n"))
-        expected = files | {HEAD: head, WAL: files[WAL][:end]}
+        expected = files | {HEAD: head, WAL: files[WAL][:end],
+                            Path("log-1/lineage"): restore_lineage(refs, position, end)}
         compare("published bytes", contents(target / "db"), expected)
         refused(command)
         compare("preserve target", contents(target / "db"), expected)
@@ -260,6 +292,7 @@ def host_faults(root, files, points):
 
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
+    lineage(root)
     plans = schedules(root)
     files, points = archive(root / "source")
     kills = 0
