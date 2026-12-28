@@ -123,7 +123,7 @@ test "standalone admission checks the locked namespace before each append" {
 
 // Captured from 7ac87c0, dropping branch 843335770 for tenant t,
 // database d, principal p and request r. Its ID spells ZHD2.
-priv fn misplaced_cli(selector: bool, cut: Option<u64> = .None)
+priv fn misplaced_cli(selector: bool, cut: Option<u64> = .None, generation: u64 = 0)
     needs { std.sys.Fs, Events, std.r#test.Asserts, std.sys.Env }
     fails { std.sys.IoError, std.Malformed, Error } {
     let tmp = std.r#test.TempDir.new()?
@@ -133,6 +133,7 @@ priv fn misplaced_cli(selector: bool, cut: Option<u64> = .None)
     {
         let journal = Journal.open(root, .Create, db)?
         defer Journal.close(move journal)
+        for _ in 0..generation { journal.rotate([block(1, 1)])? }
         journal.append([42])?
     }
     let record = std.text.from_hex("5a484432000000005a434a31010000000000000074010000000000000064010000000000000070010000000000000072060000000000000044454c45544513000000000000002f6272616e636865732f38343333333537373012000000000000007b22726571756573745f6964223a2272227da6304224")?
@@ -145,10 +146,10 @@ priv fn misplaced_cli(selector: bool, cut: Option<u64> = .None)
         record.put_u32_le(end, crc)
     }
     if cut is .Some(n) { record = record[..n].to_vec() }
-    let dir = "$root/log2-1"
+    let dir = "$root/log2-${generation + 1}"
     std.sys.Fs.create_dir(dir)?
     let path = if selector { "$root/.current.v3.blood-tmp-7-8" } else { "$dir/.head.v2.blood-tmp-7-8" }
-    let live = if selector { "$root/current.v3" } else { "$root/log2-0/head.v2" }
+    let live = if selector { "$root/current.v3" } else { "$root/log2-$generation/head.v2" }
     let clean = std.sys.Fs.read(live)?
     assert std.bytes.eq(clean[..20], record[..20])
     std.sys.Fs.write(path, record)?
@@ -285,5 +286,70 @@ test "staged selector refuses every visible impossible generation in a torn lega
     provide { std.sys.Host, Silent } {
         misplaced_cli(true, .Some(71))?
         for n in 21..119 { misplaced_cli(true, .Some(n))? }
+    }
+}
+
+@tag("live")
+test "staged selector rejects an impossible partial run even at the next generation" {
+    provide { std.sys.Host, Silent } { misplaced_cli(true, .Some(71), 371)? }
+}
+
+@tag("live")
+test "staged head preserves a legacy record cut to exactly the head size" {
+    provide { std.sys.Host, Silent } { misplaced_cli(false, .Some(60))? }
+}
+
+@tag("live")
+test "publication checks the appended stream even when its timestamp was sampled after replacement" {
+    provide { std.sys.Host, Silent } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = Store.open(tmp.path(), .Create, .{ bytes: [2; 16] }, .{ bytes: [3; 16] })?
+        defer Store.close(move store)
+        let edits: Vec<types.Change> = [.{ key: [1], value: .Some([2]) }]
+        assert store.write(edits)?.value == 1
+        let next = successor(store.head)?
+        let frame = wal.encode(next, store.head.checksum, edits)?
+        let foreign = wal.encode(.{ database: .{ bytes: [9; 16] }, ..next }, store.head.checksum, edits)?
+        assert frame.len() == foreign.len()
+        let end = store.head.end + frame.len()
+        let other = std.sys.Fs.open(tmp.join("wal.v2")?, .ReadWriteNoFollow)?
+        defer std.sys.Fs.close_quiet(move other)
+        assert std.sys.Fs.write_at(store.log, store.head.end, frame)? == frame.len()
+        store.changed = std.sys.Fs.stat_fd(store.log)?.changed.ns
+        std.sys.Fs.sync(store.log, .Stable)?
+        check_selected(store, end)?
+        assert std.sys.Fs.write_at(other, store.head.end, foreign)? == frame.len()
+        store.changed = std.sys.Fs.stat_fd(store.log)?.changed.ns
+        std.sys.Fs.sync(store.log, .Stable)?
+        let refused = try { check_selected(store, end)?; false } catch { Error.Corrupt => true, _ => ? }
+        assert refused
+    }
+}
+
+@tag("live")
+test "every staged head and selector prefix preserves the live journal" {
+    provide { std.sys.Host, Silent } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let db: types.DatabaseId = .{ bytes: [0,0,0,0,90,67,74,49,1,0,0,0,0,0,0,0] }
+        {
+            let journal = Journal.open(root, .Create, db)?
+            defer Journal.close(move journal)
+            journal.rotate([block(1, 7), block(2, 8)])?
+            journal.append([42])?
+        }
+        for (dir, name) in [(root.clone(), "current.v3"), ("$root/log2-1", "head.v2")] {
+            let record = std.sys.Fs.read("$dir/$name")?
+            let path = "$dir/.$name.blood-tmp-7-8"
+            for n in 0..=record.len() {
+                std.sys.Fs.write(path, record[..n].to_vec())?
+                let journal = Journal.open(root, .Recover, db)?
+                defer Journal.close(move journal)
+                assert journal.tail()? == [[42]]
+                assert std.sys.Fs.read("$dir/$name")? == record
+            }
+        }
     }
 }
