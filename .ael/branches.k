@@ -154,6 +154,7 @@ impl.Bind(ref.invariant("historical_views")) {
 
 impl.Bind(ref.invariant("branch_cut")) {
     verified_by = [
+        impl.file("pkg/executor/retention_tests.blood", purpose = "Fork during private parent DDL and keep the child schema, rows and index separate through restore."),
         impl.file("formal/ForkOrder.tla", purpose = "確定順で分岐に先行する版を継承する。"),
         impl.file("formal/Visibility.tla", purpose = "Check the value at the fork step and isolation after a parent update."),
         impl.file("formal/Visibility.cfg", purpose = "Select ForkCapturesParent and ParentIsolation."),
@@ -164,6 +165,7 @@ impl.Bind(ref.invariant("branch_cut")) {
 
 impl.Bind(ref.invariant("reachable_history")) {
     verified_by = [
+        impl.file("pkg/executor/retention_tests.blood", purpose = "Reopen a local nested SQL branch twice after deleting its ancestor, releasing the pin and checkpointing beyond retention."),
         impl.file("formal/retained_index.py", purpose = "Compare indexed historical reads through release and compaction."),
         impl.file("formal/archive_gc.py", purpose = "削除直前に依存を再確認する。"),
         impl.file("formal/Retention.tla", purpose = "Model a grandchild relying on a deletion during WAL trimming, checkpoint publication and recovery."),

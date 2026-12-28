@@ -1,0 +1,79 @@
+namespace executor
+
+priv fn check_items(mut e: transactions.Engine, branch: u64, now: u64, extra: str, expected_rows: Vec<Vec<Option<str>>>)
+    needs { std.sys.Fs, commit.Events, parser.PgQuery, std.r#test.Asserts }
+    fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
+    let s = Session.new(branch)
+    let fields: Vec<Field> = [.{ name: "id", oid: 20 }, .{ name: "label", oid: 25 }, .{ name: extra.clone(), oid: 25 }]
+    let all = s.execute(mut e, now, "SELECT * FROM items ORDER BY id", .Heap)?
+    assert all.state is .Idle && !all.waiting
+    assert all.results == [.Rows { tag: "SELECT ${expected_rows.len()}", fields: fields.clone(),
+        rows: expected_rows.clone(), path: .Heap }]
+    for value in ["base", "parent", "keep", "child", "changed"] {
+        let wanted: Vec<Vec<Option<str>>> = []
+        for row in expected_rows {
+            if row[1] == .Some(value.clone()) { wanted.push(row.clone()) }
+        }
+        for path in [Path.Heap, Path.Index("items_label")] {
+            let reply = s.execute(mut e, now, "SELECT * FROM items WHERE label='${value}' ORDER BY id", path)?
+            assert reply.state is .Idle && !reply.waiting
+            assert reply.results == [.Rows { tag: "SELECT ${wanted.len()}", fields: fields.clone(),
+                rows: wanted.clone(), path: path.clone() }]
+        }
+    }
+}
+
+@tag("live")
+test "a nested fork keeps its own schema and index through ancestor deletion, collection and two restarts" {
+    provide { std.sys.Host, commit.Silent, parser.PgQuery } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.join("db")?
+        std.sys.Fs.make_dir_all(dir)?
+        let parent_rows: Vec<Vec<Option<str>>> = [[.Some("1"), .Some("parent"), .None], [.Some("2"), .Some("keep"), .None]]
+        let child_rows: Vec<Vec<Option<str>>> = [[.Some("2"), .Some("child"), .None]]
+        let leaf = 0u64
+        {
+            let e = open_engine(dir, .Create)?
+            defer transactions.Engine.close(move e)
+            let s = Session.new(0)
+            let setup = s.execute(mut e, 1, """
+                CREATE TABLE items(id bigint PRIMARY KEY,label text NOT NULL);
+                CREATE INDEX items_label ON items(label);
+                INSERT INTO items VALUES (1,'base'),(2,'keep')
+                """, .Heap)?
+            assert setup.results == [.Command("CREATE TABLE"), .Command("CREATE INDEX"), .Command("INSERT 0 2")]
+            let _ = s.execute(mut e, 2, "BEGIN; UPDATE items SET label='parent' WHERE id=1; ALTER TABLE items ADD parent_only text", .Heap)?
+            let trial = e.manage(3, .Fork { branch: 0, at: .Head, name: std.bytes.of_str("trial") })?
+            let child = Session.new(trial)
+            let edited = child.execute(mut e, 4, """
+                ALTER TABLE items ADD child_only text;
+                DELETE FROM items WHERE id=1;
+                UPDATE items SET label='child' WHERE id=2
+                """, .Heap)?
+            assert edited.results == [.Command("ALTER TABLE"), .Command("DELETE 1"), .Command("UPDATE 1")]
+            assert s.execute(mut e, 5, "COMMIT", .Heap)?.results == [.Command("COMMIT")]
+            let pin = e.manage(6, .Pin { branch: trial, at: .Head, name: std.bytes.of_str("saved") })?
+            leaf = e.manage(7, .Fork { branch: trial, at: .Head, name: std.bytes.of_str("leaf") })?
+            let _ = e.manage(8, .Drop(trial))?
+            let restored = e.manage(9, .Restore { pin, name: std.bytes.of_str("restored") })?
+            let _ = e.manage(10, .Release(pin))?
+            check_items(mut e, restored, 10, "child_only", child_rows)?
+            let restored_session = Session.new(restored)
+            assert restored_session.execute(mut e, 11, "UPDATE items SET label='changed'", .Heap)?.results == [.Command("UPDATE 1")]
+            check_items(mut e, restored, 11, "child_only", [[.Some("2"), .Some("changed"), .None]])?
+            check_items(mut e, leaf, 11, "child_only", child_rows)?
+            check_items(mut e, 0, 11, "parent_only", parent_rows)?
+            let _ = e.manage(12, .Drop(restored))?
+            let _ = e.manage(90000, .Checkpoint)?
+            check_items(mut e, leaf, 90000, "child_only", child_rows)?
+            check_items(mut e, 0, 90000, "parent_only", parent_rows)?
+        }
+        for _ in 0..2 {
+            let e = open_engine(dir, .Recover)?
+            defer transactions.Engine.close(move e)
+            check_items(mut e, leaf, 90001, "child_only", child_rows)?
+            check_items(mut e, 0, 90001, "parent_only", parent_rows)?
+        }
+    }
+}
