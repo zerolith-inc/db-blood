@@ -4,13 +4,13 @@ namespace transactions
 pub enum Isolation { ReadUncommitted, ReadCommitted, RepeatableRead, Serializable }
 
 @derive(Copy, Eq, Show)
-pub enum Error { Invalid, Failed, MissingSavepoint, ReadOnly, Serialization, LockUnavailable, Deadlock }
+pub enum Error { Invalid, Failed, MissingSavepoint, ReadOnly, Serialization, LockUnavailable, Waiting, Deadlock }
 
 @derive(Copy, Eq, Show)
 pub enum Resolution { Published(u64), ReadOnly, RolledBack }
 
-priv struct Savepoint { scope_id: u64, name: str, edits: u64, mark: u64 }
-priv struct Span { lower: Vec<u8>, upper: Option<Vec<u8>> }
+priv struct Savepoint { scope_id: u64, name: str, edits: u64, ranges: u64, mark: u64 }
+pub struct Span { lower: Vec<u8>, upper: Option<Vec<u8>> }
 priv struct Transaction {
     id: u64,
     branch: u64,
@@ -20,26 +20,34 @@ priv struct Transaction {
     executing: bool,
     failed: bool,
     prior: u64,
+    prior_ranges: u64,
     edits: Vec<types.Change>,
+    ranges: Vec<Reservation>,
     scopes: Vec<Savepoint>,
     next_scope: u64,
     reads: Vec<Span>,
     locked: Option<Vec<u8>>,
-    waiting: Option<Vec<u8>>,
+    waiting: Option<(Vec<u8>, locks.Mode)>,
+    relation: Option<(Vec<u8>, locks.Mode)>,
 }
 
 // A database has one mutable owner. Sessions keep opaque transaction IDs
 // and yield between calls, including when a lock request must wait.
 pub linear struct Engine {
     priv db: branches.Database,
+    priv instance: u64,
     priv active: Vec<Transaction>,
     priv manager: locks.Manager,
     priv next: u64,
+    priv trace: Option<Vec<Span>>,
 }
 
 pub fn Engine.new(move db: branches.Database) -> Engine {
-    Engine { db: move db, active: [], manager: locks.Manager.new(), next: 1 }
+    Engine { db: move db, instance: std.sync.next_unique_id(), active: [], manager: locks.Manager.new(), next: 1, trace: .None }
 }
+
+// An open instance owns its transaction numbers, including after a reopen.
+pub fn Engine.instance_id(e: Engine) -> u64 { e.instance }
 
 pub fn Engine.close(move e: Engine) needs { std.sys.Fs } {
     let Engine { db, .. } = move e
@@ -62,7 +70,7 @@ pub fn Engine.begin(mut e: Engine, branch: u64, level: Isolation, read_only: boo
     e.next += 1
     e.active.push(.{
         id, branch, level, read_only, reader: 0, executing: false, failed: false,
-        prior: 0, edits: [], scopes: [], next_scope: 1, reads: [], locked: .None, waiting: .None,
+        prior: 0, prior_ranges: 0, edits: [], ranges: [], scopes: [], next_scope: 1, reads: [], locked: .None, waiting: .None, relation: .None,
     })
     id
 }
@@ -77,7 +85,7 @@ priv fn index(e: Engine, id: u64) -> u64 fails { Error } {
 priv fn require_state(e: Engine, id: u64, executing: bool) -> u64 fails { Error } {
     let i = index(e, id)?
     if e.active[i].failed { fail .Failed }
-    if e.active[i].executing != executing || e.active[i].waiting.is_some() { fail Error.Invalid }
+    if e.active[i].executing != executing || e.active[i].waiting.is_some() || e.active[i].relation.is_some() { fail Error.Invalid }
     i
 }
 
@@ -99,6 +107,7 @@ pub fn Engine.start(mut e: Engine, id: u64, now: u64) fails { Error, branches.Er
         },
     }
     e.active[i].prior = e.active[i].edits.len()
+    e.active[i].prior_ranges = e.active[i].ranges.len()
     e.active[i].executing = true
 }
 
@@ -126,7 +135,7 @@ pub fn Engine.abort(mut e: Engine, id: u64) fails { Error, branches.Error } {
 pub fn Engine.commit_tx(mut e: Engine, id: u64, now: u64) -> Resolution
     needs { std.sys.Fs, commit.Events } fails { Error, branches.Error, commit.Error, std.sys.IoError } {
     let i = index(e, id)?
-    if e.active[i].executing { fail Error.Invalid }
+    if e.active[i].executing || e.active[i].relation.is_some() { fail Error.Invalid }
     if e.active[i].failed {
         e.abort(id)?
         return .RolledBack
@@ -136,7 +145,7 @@ pub fn Engine.commit_tx(mut e: Engine, id: u64, now: u64) -> Resolution
         e.abort(id)?
         fail err
     }
-    if e.active[i].edits.is_empty() {
+    if e.active[i].edits.is_empty() && e.active[i].ranges.is_empty() {
         e.abort(id)?
         return .ReadOnly
     }
@@ -150,7 +159,12 @@ pub fn Engine.commit_tx(mut e: Engine, id: u64, now: u64) -> Resolution
         }
     }
     let changes = std.mem.replace(mut e.active[i].edits, [])
+    if (try publish_ranges(e.db, e.active[i], mut changes)) is .Err(err) {
+        e.abort(id)?
+        fail err
+    }
     e.abort(id)?
+    if changes.is_empty() { return .ReadOnly }
     let version = e.db.apply(now, .Write { branch, changes: move changes })?
     .Published(version)
 }

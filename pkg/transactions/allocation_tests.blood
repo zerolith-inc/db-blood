@@ -1,0 +1,371 @@
+namespace transactions
+
+priv fn counter_bytes(n: u64) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    bytes.push_u64_be(n)
+    bytes
+}
+
+@tag("native")
+test "repeatable read keeps its row snapshot while reserving disjoint insert locations" {
+    for early in [true, false] {
+        provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+            std.sys.Fs.make_dir_all("data")?
+            let e = open_store(.Create)?
+            defer Engine.close(move e)
+            let a = e.begin(0, .RepeatableRead, false)?
+            let b = e.begin(0, .RepeatableRead, false)?
+            for tx in [a, b] {
+                e.start(tx, 1)?
+                assert e.scan(tx, [2], .None)?.is_empty()
+                e.end_statement(tx)?
+            }
+            e.start(a, 1)?
+            assert e.reserve_range(a, [1], 1)? == .Some(0)
+            put(mut e, a, 2, 11)?
+            e.end_statement(a)?
+            if early { assert e.commit_tx(a, 2)? == .Published(1) }
+            e.start(b, 2)?
+            assert e.reserve_range(b, [1], 1)? == .Some(1)
+            put(mut e, b, 3, 22)?
+            e.end_statement(b)?
+            if !early { assert e.commit_tx(a, 2)? == .Published(1) }
+            e.start(b, 2)?
+            assert e.get(b, [2])? is .None && e.get(b, [3])? == .Some([22])
+            e.end_statement(b)?
+            assert e.commit_tx(b, 3)? == .Published(2)
+            assert e.db.latest(0, [1])? == .Some(counter_bytes(2))
+            assert e.db.latest(0, [2])? == .Some([11]) && e.db.latest(0, [3])? == .Some([22])
+        }
+    }
+}
+
+@tag("native")
+test "read-only reservation failure releases earlier table locks" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+        let a = e.begin(0, .ReadCommitted, true)?
+        let b = e.begin(0, .ReadCommitted, false)?
+        assert e.relation(a, [5], .TableAccessShare)?
+        assert !e.relation(b, [5], .TableAccessExclusive)?
+        e.start(a, 1)?
+        assert (try { let _ = e.reserve_range(a, [1], 1)?; false } catch { Error.ReadOnly => true, _ => ? })
+        assert (try { let _ = e.get(a, [1])?; false } catch { Error.Failed => true, _ => ? })
+        assert e.commit_tx(a, 1)? == .RolledBack
+        assert e.relation(b, [5], .TableAccessExclusive)?
+    }
+}
+
+@tag("native")
+test "a table wait on a retired branch releases the snapshot and rolls back" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+        let branch = e.manage(1, .Fork { branch: 0, at: .Head, name: [1] })?
+        let a = e.begin(branch, .ReadCommitted, false)?
+        let b = e.begin(branch, .RepeatableRead, false)?
+        e.start(b, 1)?
+        put(mut e, b, 2, 22)?
+        e.end_statement(b)?
+        assert e.relation(a, [5], .TableAccessExclusive)?
+        assert !e.relation(b, [5], .TableAccessShare)?
+        let _ = e.manage(2, .Drop(branch))?
+        assert (try { let _ = e.relation(b, [5], .TableAccessShare)?; false } catch { branches.Error.Invalid => true, _ => ? })
+        assert e.manager.mark(b) == 0
+        assert e.active[index(e, b)?].reader == 0
+        assert e.commit_tx(b, 2)? == .RolledBack
+        e.abort(a)?
+    }
+}
+
+@tag("native")
+@tag("faults")
+test "a failed sync unwinds both pending table and counter waits" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+        let a = e.begin(0, .ReadCommitted, false)?
+        let b = e.begin(0, .RepeatableRead, false)?
+        let c = e.begin(0, .ReadCommitted, false)?
+        e.start(b, 1)?
+        put(mut e, b, 2, 22)?
+        e.end_statement(b)?
+        assert e.relation(a, [5], .TableAccessExclusive)?
+        assert !e.relation(b, [5], .TableAccessShare)?
+        e.start(a, 1)?
+        put(mut e, a, 1, 11)?
+        e.end_statement(a)?
+        e.start(c, 1)?
+        assert (try { let _ = e.reserve_range(c, [1], 1)?; false } catch { Error.Waiting => true, _ => ? })
+        let _ = std.sim.Disk.run(.Cut { at: 2, before: true })?
+        assert (try { let _ = e.commit_tx(a, 2)?; false } catch { commit.Error.Unknown => true, _ => ? })
+        assert (try { let _ = e.relation(b, [5], .TableAccessShare)?; false } catch { branches.Error.Unavailable => true, _ => ? })
+        assert e.commit_tx(b, 2)? == .RolledBack
+        assert (try { let _ = e.resume_write(c)?; false } catch { branches.Error.Unavailable => true, _ => ? })
+        assert e.commit_tx(c, 2)? == .RolledBack
+    }
+}
+
+@tag("native")
+test "corrupt counters cannot publish earlier changes from the same statement" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+        let a = e.begin(0, .ReadCommitted, false)?
+        e.start(a, 1)?
+        put(mut e, a, 1, 1)?
+        e.end_statement(a)?
+        assert e.commit_tx(a, 1)? == .Published(1)
+        let b = e.begin(0, .ReadCommitted, false)?
+        e.start(b, 2)?
+        put(mut e, b, 2, 22)?
+        assert (try { let _ = e.reserve_range(b, [1], 1)?; false } catch { branches.Error.Corrupt => true, _ => ? })
+        let c = e.begin(0, .ReadCommitted, false)?
+        e.start(c, 2)?
+        assert e.lock(c, [1], .Skip)? == .Locked(.Some([1]))
+        assert e.lock(c, [2], .Skip)? == .Locked(.None)
+        assert (try { e.end_statement(b)?; false } catch { Error.Failed => true, _ => ? })
+        assert e.commit_tx(b, 2)? == .RolledBack
+        assert e.db.head(0)? == 1 && e.get(c, [2])? is .None
+    }
+}
+
+@tag("native")
+@tag("faults")
+test "private relation names become unavailable after a concurrent WAL sync failure" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+        accounts(mut e)?
+        let a = e.begin(0, .ReadCommitted, false)?
+        e.start(a, 2)?
+        put(mut e, a, 3, 33)?
+        assert e.lock(a, [1], .Wait)? is .Locked(_)
+        e.stage(a, .{ key: [1], value: .None })?
+        e.end_statement(a)?
+        assert e.relation_exists(a, [3])? && !e.relation_exists(a, [1])?
+        let b = e.begin(0, .ReadCommitted, false)?
+        e.start(b, 2)?
+        put(mut e, b, 2, 22)?
+        e.end_statement(b)?
+        let _ = std.sim.Disk.run(.Cut { at: 2, before: true })?
+        assert (try { let _ = e.commit_tx(b, 2)?; false } catch { commit.Error.Unknown => true, _ => ? })
+        for key in [2u8, 3, 1] {
+            assert (try { let _ = e.relation_exists(a, [key])?; false } catch { branches.Error.Unavailable => true, _ => ? })
+        }
+        e.abort(a)?
+    }
+}
+
+@tag("native")
+test "a locator reservation waits for the counter writer and resumes at its committed value" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+        let a = e.begin(0, .ReadCommitted, false)?
+        let b = e.begin(0, .ReadCommitted, false)?
+        e.start(a, 1)?
+        assert e.lock(a, [1], .Wait)? == .Locked(.None)
+        e.start(b, 1)?
+        put(mut e, b, 2, 20)?
+        assert (try { let _ = e.reserve_range(b, [1], 2)?; false } catch { Error.Waiting => true, _ => ? })
+        assert (try { let _ = e.resume_write(b)?; false } catch { Error.Waiting => true, _ => ? })
+        assert (try { let _ = e.lock(b, [1], .Wait)?; false } catch { Error.Invalid => true, _ => ? })
+        e.stage(a, .{ key: [1], value: .Some(counter_bytes(7)) })?
+        e.end_statement(a)?
+        assert e.commit_tx(a, 2)? == .Published(1)
+        assert e.resume_write(b)?
+        assert e.get(b, [1])? == .None
+        assert e.lock(b, [2], .Wait)? == .Locked(.None)
+        assert e.reserve_range(b, [1], 2)? == .Some(7)
+        assert e.reserve_range(b, [1], 2)? == .Some(7)
+        put(mut e, b, 3, 30)?
+        e.end_statement(b)?
+        let c = e.begin(0, .ReadCommitted, false)?
+        e.start(c, 2)?
+        assert e.get(c, [1])? == .Some(counter_bytes(7))
+        assert e.get(c, [3])? == .None
+        assert e.reserve_range(c, [1], 1)? == .Some(9)
+        e.abort(c)?
+        assert e.commit_tx(b, 3)? == .Published(2)
+        let d = e.begin(0, .ReadCommitted, true)?
+        e.start(d, 3)?
+        assert e.get(d, [1])? == .Some(counter_bytes(9))
+        assert e.get(d, [2])? == .None
+        assert e.get(d, [3])? == .Some([30])
+    }
+}
+
+@tag("native")
+test "a counter writer waits for both locator reservations even when the later one commits first" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+        let a = e.begin(0, .ReadCommitted, false)?
+        let b = e.begin(0, .ReadCommitted, false)?
+        let c = e.begin(0, .ReadCommitted, false)?
+        e.start(a, 1)?
+        assert e.reserve_range(a, [1], 2)? == .Some(0)
+        put(mut e, a, 2, 20)?
+        e.end_statement(a)?
+        e.start(b, 1)?
+        assert e.reserve_range(b, [1], 1)? == .Some(2)
+        put(mut e, b, 3, 30)?
+        e.end_statement(b)?
+        e.start(c, 1)?
+        assert e.lock(c, [1], .Skip)? == .Skipped
+        assert e.lock(c, [1], .Wait)? == .Waiting
+        assert e.commit_tx(b, 2)? == .Published(1)
+        assert e.lock(c, [1], .Wait)? == .Waiting
+        assert e.commit_tx(a, 3)? == .Published(2)
+        assert e.lock(c, [1], .Wait)? == .Locked(.Some(counter_bytes(3)))
+    }
+}
+
+@tag("native")
+test "rolling back a locator reservation releases its lock and its range" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+        let a = e.begin(0, .ReadCommitted, false)?
+        let b = e.begin(0, .ReadCommitted, false)?
+        e.savepoint(a, "s")?
+        e.start(a, 1)?
+        assert e.reserve_range(a, [1], 4)? == .Some(0)
+        put(mut e, a, 2, 20)?
+        e.end_statement(a)?
+        e.start(b, 1)?
+        assert e.lock(b, [1], .Wait)? == .Waiting
+        e.rollback_to(a, "s")?
+        assert e.lock(b, [1], .Wait)? == .Locked(.None)
+        e.abort(b)?
+        e.start(a, 1)?
+        assert e.reserve_range(a, [1], 1)? == .Some(0)
+        e.abort(a)?
+        let c = e.begin(0, .ReadCommitted, false)?
+        e.start(c, 1)?
+        assert e.lock(c, [1], .Nowait)? == .Locked(.None)
+        assert e.get(c, [2])? == .None
+    }
+}
+
+@tag("native")
+test "locator waits participate in row deadlock detection and release the victim's edits" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+        let a = e.begin(0, .ReadCommitted, false)?
+        let b = e.begin(0, .ReadCommitted, false)?
+        e.start(a, 1)?
+        e.start(b, 1)?
+        assert e.lock(a, [1], .Wait)? == .Locked(.None)
+        put(mut e, b, 2, 20)?
+        assert e.lock(a, [2], .Wait)? == .Waiting
+        assert (try { let _ = e.reserve_range(b, [1], 1)?; false } catch { Error.Deadlock => true, _ => ? })
+        assert e.lock(a, [2], .Wait)? == .Locked(.None)
+        assert e.commit_tx(b, 2)? == .RolledBack
+    }
+}
+
+@tag("native")
+test "a transaction cannot mix direct edits and locator publication on one key" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+        let a = e.begin(0, .ReadCommitted, false)?
+        e.start(a, 1)?
+        assert e.lock(a, [1], .Wait)? == .Locked(.None)
+        e.stage(a, .{ key: [1], value: .Some(counter_bytes(5)) })?
+        e.end_statement(a)?
+        e.start(a, 1)?
+        assert (try { let _ = e.reserve_range(a, [1], 1)?; false } catch { Error.Invalid => true, _ => ? })
+        assert e.reserve_range(a, [2], 1)? == .Some(0)
+        assert e.lock(a, [2], .Wait)? == .Locked(.None)
+        assert (try { e.stage(a, .{ key: [2], value: .None })?; false } catch { Error.Invalid => true, _ => ? })
+        e.end_statement(a)?
+        assert e.commit_tx(a, 2)? == .Published(1)
+        let b = e.begin(0, .ReadCommitted, true)?
+        e.start(b, 2)?
+        assert e.get(b, [1])? == .Some(counter_bytes(5))
+        assert e.get(b, [2])? == .Some(counter_bytes(1))
+    }
+}
+
+@tag("native")
+test "serializable locator conflicts cannot publish a dependency cycle with an absent row" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+        let a = e.begin(0, .Serializable, false)?
+        let b = e.begin(0, .Serializable, false)?
+        e.start(a, 1)?
+        assert e.reserve_range(a, [1], 1)? == .Some(0)
+        put(mut e, a, 2, 0)?
+        e.end_statement(a)?
+        e.start(b, 1)?
+        assert e.get(b, [2])? == .None
+        assert (try { let _ = e.reserve_range(b, [1], 1)?; false } catch { Error.Waiting => true, _ => ? })
+        assert e.commit_tx(a, 2)? == .Published(1)
+        assert (try { let _ = e.resume_write(b)?; false } catch { Error.Serialization => true, _ => ? })
+        assert e.commit_tx(b, 2)? == .RolledBack
+    }
+}
+
+@tag("native")
+test "locator-only statements have independent retry and savepoint boundaries" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+        let a = e.begin(0, .ReadCommitted, false)?
+        e.start(a, 1)?
+        assert e.reserve_range(a, [1], 1)? == .Some(0)
+        e.end_statement(a)?
+        e.savepoint(a, "s")?
+        e.start(a, 1)?
+        assert e.reserve_range(a, [1], 1)? == .Some(1)
+        e.end_statement(a)?
+        e.rollback_to(a, "s")?
+        let b = e.begin(0, .ReadCommitted, false)?
+        e.start(b, 1)?
+        assert e.reserve_range(b, [1], 1)? == .Some(1)
+        e.abort(b)?
+        assert e.commit_tx(a, 2)? == .Published(1)
+        let c = e.begin(0, .ReadCommitted, true)?
+        e.start(c, 2)?
+        assert e.get(c, [1])? == .Some(counter_bytes(1))
+    }
+}
+
+@tag("native")
+test "serializable existence checks include missing keys in the pinned view" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+        let a = e.begin(0, .Serializable, false)?
+        let b = e.begin(0, .Serializable, false)?
+        e.start(a, 1)?
+        e.start(b, 1)?
+        assert !e.relation_exists(a, [1])? && !e.relation_exists(b, [2])?
+        put(mut e, a, 2, 5)?
+        put(mut e, b, 1, 6)?
+        e.end_statement(a)?
+        assert e.commit_tx(a, 2)? == .Published(1)
+        assert !e.relation_exists(b, [2])?
+        e.end_statement(b)?
+        assert (try { let _ = e.commit_tx(b, 3)?; false } catch { Error.Serialization => true, _ => ? })
+    }
+}
