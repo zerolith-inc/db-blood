@@ -168,7 +168,10 @@ def replay(executable, root):
             check(catalog()["trial"]["id"], new["id"])
             missing(port, created["target"]["dbname"])
             # The old connection must not execute against either identity.
-            result = bound.exec_(b"DELETE FROM items")
+            # PQexec drains to disconnect and can replace the server error
+            # with a client-side EOF. Inspect the first PGresult directly.
+            bound.send_query(b"DELETE FROM items")
+            result = bound.get_result()
             revoked(result)
         finally:
             bound.finish()
@@ -196,7 +199,8 @@ def replay(executable, root):
             if not 0 < delay <= 3:
                 raise AssertionError(("invalid deadline", delay))
             time.sleep(delay + .05)
-            revoked(active.pgconn.exec_(b"COMMIT"))
+            active.pgconn.send_query(b"COMMIT")
+            revoked(local["next_result"](active, time.monotonic() + 4, "expiry at commit"))
             revoked(local["next_result"](waiting, time.monotonic() + 4, "expiry while waiting"))
         missing(port, "trial")
         check(set(catalog()), {"main", "leaf"})
