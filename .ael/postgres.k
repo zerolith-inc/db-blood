@@ -79,6 +79,7 @@ impl.Bind(ref.invariant("sql_observations")) {
         impl.file("pkg/parser/statements_tests.blood", purpose = "Check typed DDL and row operands and reject silent loss of SQL clauses when converting PostgreSQL parse trees."),
         impl.file("pkg/executor/direct_tests.blood", purpose = "Replay each direct Query with its transaction state, tags, errors, column metadata and rows on live Blood branches."),
         impl.file("pkg/executor/boundary_tests.blood", purpose = "Separate syntax, unsupported operations and execution failure across an explicit commit and a failed transaction."),
+        impl.file("pkg/executor/write_tests.blood", purpose = "Check type conversion, arity, affected rows, key changes and constraint failures in direct statements."),
         impl.file("formal/postgres/compat.py", purpose = "Calibrate per-message comparison on separate disposable clusters. Record product trials separately."),
         impl.file("formal/postgres/known.json", purpose = "Require a reviewed signature for each tolerated pair of observations."),
         impl.file("formal/postgres/upstream.py", purpose = "Check pinned pg_regress, isolation, wire protocol and external client cases."),
@@ -96,6 +97,7 @@ impl.Bind(ref.invariant("index_equivalence")) {
         impl.file("pkg/catalog/keys_tests.blood", purpose = "Keep physical locators in disjoint, typed table and index namespaces, including duplicate values."),
         impl.file("pkg/executor/direct_tests.blood", purpose = "Compare both paths independently with each PostgreSQL result across the same committed and private changes."),
         impl.file("pkg/executor/boundary_tests.blood", purpose = "Check backfill and historical index deletion across checkpoint, primary key reuse and restart."),
+        impl.file("pkg/executor/write_tests.blood", purpose = "Inspect physical entries for both secondary indexes after key moves, NULL transitions, deletion and rollback."),
         impl.file("formal/postgres/plans.py", purpose = "Compare PostgreSQL sequential and named index paths with expected rows across private writes and fixed snapshots.")]
     unverified = [impl.Gap { reason = "Force both plans on the same snapshots before and after fork, rollback, compaction and restart once the executor exists." }]
 }
