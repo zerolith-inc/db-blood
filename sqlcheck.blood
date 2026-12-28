@@ -1,0 +1,139 @@
+namespace zerolith.sqlcheck
+
+// Drive the real SQL and branch APIs up to a process boundary selected by the parent.
+priv fn commands(mut e: transactions.Engine, branch: u64, now: u64, sql: str, expected: Vec<executor.Output>)
+    needs { std.sys.Fs, commit.Events, parser.PgQuery, executor.Pglz }
+    fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
+    let s = executor.Session.new(branch)
+    let reply = s.execute(mut e, now, sql, .Heap)?
+    if reply.waiting || reply.state != .Idle || reply.results != expected { fail branches.Error.Invalid }
+}
+
+priv fn prepare(mut e: transactions.Engine)
+    needs { std.sys.Fs, commit.Events, parser.PgQuery, executor.Pglz }
+    fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
+    commands(mut e, 0, 1, """
+        CREATE TABLE items(id bigint PRIMARY KEY, label text NOT NULL);
+        CREATE INDEX items_label ON items(label);
+        INSERT INTO items VALUES (1,'base'),(2,'keep')
+        """, [.Command("CREATE TABLE"), .Command("CREATE INDEX"), .Command("INSERT 0 2")])?
+    let trial = e.manage(2, .Fork { branch: 0, at: .Head, name: std.bytes.of_str("trial") })?
+    commands(mut e, 0, 3, "UPDATE items SET label='parent' WHERE id=1; ALTER TABLE items ADD parent_only text",
+        [.Command("UPDATE 1"), .Command("ALTER TABLE")])?
+    commands(mut e, trial, 4, """
+        DELETE FROM items WHERE id=1;
+        ALTER TABLE items ADD child_only text;
+        UPDATE items SET label='child' WHERE id=2
+        """, [.Command("DELETE 1"), .Command("ALTER TABLE"), .Command("UPDATE 1")])?
+    let pin = e.manage(5, .Pin { branch: trial, at: .Head, name: std.bytes.of_str("saved") })?
+    let _ = e.manage(6, .Fork { branch: trial, at: .Head, name: std.bytes.of_str("leaf") })?
+    let _ = e.manage(7, .Drop(trial))?
+    let restored = e.manage(8, .Restore { pin, name: std.bytes.of_str("restored") })?
+    let _ = e.manage(9, .Release(pin))?
+    commands(mut e, restored, 10, "ALTER TABLE items ADD retired_only text; UPDATE items SET label='gone'",
+        [.Command("ALTER TABLE"), .Command("UPDATE 1")])?
+    let _ = e.manage(11, .Drop(restored))?
+    let _ = e.manage(90000, .Checkpoint)?
+    commit.Events.reached("collected")?
+}
+
+priv fn survivor(db: branches.Database) -> u64 fails { branches.Error } {
+    let heads = db.heads()?
+    if heads.len() != 2 || !db.pins()?.is_empty() { fail branches.Error.Invalid }
+    let leaf = 0u64
+    for h in heads {
+        if h.id == 0 && h.name == std.bytes.of_str("main") { continue }
+        if h.id == 0 || h.name != std.bytes.of_str("leaf") || leaf != 0 { fail branches.Error.Invalid }
+        leaf = h.id
+    }
+    if leaf == 0 { fail branches.Error.Invalid }
+    leaf
+}
+
+priv fn inspect(mut e: transactions.Engine, branch: u64, extra: str, rows: Vec<Vec<Option<str>>>, wal: bool)
+    needs { std.sys.Fs, std.sys.Stdio, commit.Events, parser.PgQuery, executor.Pglz }
+    fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error, catalog.Error } {
+    let s = executor.Session.new(branch)
+    let fields: Vec<executor.Field> = [.{ name: "id", oid: 20 }, .{ name: "label", oid: 25 }, .{ name: extra.clone(), oid: 25 }]
+    if wal { fields.push(.{ name: "wal_only", oid: 25 }) }
+    for label in ["", "base", "keep", "parent", "child", "gone", "replayed"] {
+        let sql = "SELECT * FROM items"
+        let paths: Vec<executor.Path> = [.Heap]
+        if label != "" {
+            sql.push(" WHERE label='$label'")
+            paths.push(.Index("items_label"))
+        }
+        sql.push(" ORDER BY id")
+        let wanted: Vec<Vec<Option<str>>> = []
+        for row in rows {
+            if label == "" || row[1] == .Some(label.clone()) { wanted.push(row.clone()) }
+        }
+        for path in paths {
+            e.trace_scans()
+            let reply = s.execute(mut e, 90001, sql, path)?
+            let spans = e.take_scans()
+            let bounds = match path {
+                .Heap => catalog.heap_group("items")?,
+                .Index(name) => catalog.index_group("items", name, .TextC, .Text(label.clone()))?,
+            }
+            if spans.len() != 1 || spans[0].lower != bounds.lower || spans[0].upper != bounds.upper {
+                fail branches.Error.Invalid
+            }
+            if reply.waiting || reply.state != .Idle || reply.results != [.Rows {
+                tag: "SELECT ${wanted.len()}", fields: fields.clone(), rows: wanted.clone(), path: path.clone()
+            }] {
+                std.sys.Stdio.write_out("mismatch $extra $sql ${std.text.show(reply)}\n")?
+                fail branches.Error.Invalid
+            }
+        }
+    }
+}
+
+priv fn run(dir: str, action: str)
+    needs { std.sys.Fs, std.sys.Stdio, commit.Events, parser.PgQuery, executor.Pglz }
+    fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error, catalog.Error } {
+    let mode: commit.Mode = if action == "prepare" { .Create } else { .Recover }
+    let db = branches.Database.open(dir, mode, .{ bytes: [1; 16] }, .{ bytes: [2; 16] })?
+    let leaf = try { if action == "prepare" { 0u64 } else { survivor(db)? } } catch {
+        _ => { branches.Database.close(move db); fail branches.Error.Invalid }
+    }
+    let e = transactions.Engine.new(move db)
+    defer transactions.Engine.close(move e)
+    if action == "prepare" { return prepare(mut e)? }
+    if action == "edit" {
+        // One implicit transaction changes the catalog, heap and index together.
+        commands(mut e, leaf, 90001, """
+            ALTER TABLE items ADD wal_only text;
+            UPDATE items SET label='replayed' WHERE id=2;
+            INSERT INTO items VALUES (3,'replayed','leaf','wal')
+            """, [.Command("ALTER TABLE"), .Command("UPDATE 1"), .Command("INSERT 0 1")])?
+        commit.Events.reached("ack")?
+        return
+    }
+    inspect(mut e, 0, "parent_only", [[.Some("1"), .Some("parent"), .None], [.Some("2"), .Some("keep"), .None]], false)?
+    if action == "inspect" {
+        inspect(mut e, leaf, "child_only", [[.Some("2"), .Some("child"), .None]], false)?
+    } else if action == "inspect-wal" {
+        inspect(mut e, leaf, "child_only", [
+            [.Some("2"), .Some("replayed"), .None, .None],
+            [.Some("3"), .Some("replayed"), .Some("leaf"), .Some("wal")],
+        ], true)?
+    } else { fail branches.Error.Invalid }
+    std.sys.Stdio.write_out("verified\n")?
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() != 3 { return 2 }
+    provide { zerolith.kvcheck.Gate, parser.PgQuery, executor.Pglz } {
+        try {
+            run(args[0], args[1])?
+            0
+        } catch {
+            _ => {
+                std.sys.Stdio.write_out("refused\n")?
+                1
+            }
+        }
+    }
+}

@@ -151,6 +151,8 @@ ael.Flow("phase_one_acceptance") {
 impl.Bind(ref.flow("retained_fork_recovery")) {
     verified_by = [
         impl.file("formal/postgres/direct_sql.jsonl", purpose = "Freeze SQL, rows, metadata, tags and transaction states for the initial fork, divergent edits and rolled back DDL."),
-        impl.file("formal/postgres/direct_sql.py", purpose = "Use a PostgreSQL template copy as the logical fork and compare actual index and sequential plans. This does not establish fork cost, retention or Blood recovery.")
+        impl.file("formal/postgres/direct_sql.py", purpose = "Use a PostgreSQL template copy as the logical fork and compare actual index and sequential plans. This does not establish fork cost, retention or Blood recovery."),
+        impl.file("sqlcheck.blood", purpose = "Run local SQL on divergent branches, retire the ancestor and restored copy, and compare recovered rows, column metadata and actual heap and index ranges on main and leaf."),
+        impl.file("formal/sql_process.py", purpose = "Kill the local process around checkpoint collection, WAL sync, SQL completion and replay. Reopen twice per crash scenario and reject a stale checkpoint missing the surviving SQL transaction.")
     ]
 }
