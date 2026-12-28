@@ -173,3 +173,64 @@ test "managed checkpoints reject inconsistent decisions even after the resource 
     bad.receipts.push(item)
     assert (try encode_blocks(bad)) is .Err(Error.Invalid)
 }
+
+@tag("live")
+test "expiry denies diff and latest read before cleanup" {
+    provide { std.sys.Host, commit.Silent } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("db")?
+        std.sys.Fs.make_dir_all(path)?
+        let tenant: types.TenantId = .{ bytes: [1; 16] }
+        let database: types.DatabaseId = .{ bytes: [2; 16] }
+        let a = Actor { principal: "a" }
+        {
+            let db = Database.open(path, .Create, tenant, database)?
+            defer Database.close(move db)
+            assert db.request(1, a, "new", trial(2))?.version == 1
+            assert db.apply(2, .Write { branch: 1, changes: [.{ key: [1], value: .Some([7]) }] })? == 2
+            assert db.request(3, a, "late", .Lifetime { id: 1, ttl: .None })?.outcome == .Expired
+            assert db.apply(3, .Checkpoint)? == 4
+        }
+        let db = Database.open(path, .Recover, tenant, database)?
+        defer Database.close(move db)
+        assert (try db.acquire(3, .Branch { id: 1, at: .Head })) is .Err(Error.Invalid)
+        assert (try db.latest(1, [1])) is .Err(Error.Invalid)
+        assert (try db.diff(0, 1)) is .Err(Error.Invalid)
+        assert (try db.diff(1, 0)) is .Err(Error.Invalid)
+        assert db.heads()?.len() == 1
+        assert db.expire(3)? == 1
+        assert (try db.latest(1, [1])) is .Err(Error.Invalid)
+        assert (try db.diff(0, 1)) is .Err(Error.Invalid)
+    }
+}
+
+@tag("native")
+test "expiry after a denied acquisition fences untimed lookups and records one durable retirement" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let a = Actor { principal: "a" }
+        {
+            let db = open_db(.Create)?
+            defer Database.close(move db)
+            assert db.request(1, a, "fork", trial(2))?.version == 1
+            assert db.latest(1, [1])? == .None
+            assert (try db.acquire(3, .Branch { id: 1, at: .Head })) is .Err(Error.Invalid)
+            assert (try db.latest(1, [1])) is .Err(Error.Invalid)
+            assert (try db.diff(1, 0)) is .Err(Error.Invalid)
+            assert (try db.acquire(2, .Branch { id: 1, at: .Head })) is .Err(Error.Invalid)
+            assert db.expire(4)? == 1
+            assert db.request(5, a, "reuse", trial(10))?.version == 3
+            assert db.apply(6, .Checkpoint)? == 4
+        }
+        std.sim.Disk.crash(0)
+        let db = open_db(.Recover)?
+        defer Database.close(move db)
+        assert db.expire(7)? == 0
+        assert db.catalog.receipts.len() == 3
+        let event = db.catalog.receipts[1]
+        assert event.actor.principal != a.principal && event.action == .Drop(1)
+        assert event.outcome == .Retired && event.version == 2 && db.catalog.times[2] == 4
+        assert db.head(3)? == 3
+    }
+}
