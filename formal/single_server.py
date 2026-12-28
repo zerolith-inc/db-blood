@@ -203,8 +203,8 @@ def check(root, port):
         proc.terminate()
         compare("shutdown", proc.wait(timeout=10), 0)
     with running(target, port) as (_, conn):
-        compare("post-restore restart", conn.execute("SELECT id FROM items ORDER BY id").fetchall(),
-                [(1,), (2,), (3,), (4,), (6,)])
+        compare("post-restore restart", conn.execute("SELECT * FROM items ORDER BY id").fetchall(),
+                [(n, "saved") for n in (1, 2, 3, 4, 6)])
     print("Resident single_s3: delayed PUT, rollback, offline restart, retry, exact restore, new commit.")
 
 

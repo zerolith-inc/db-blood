@@ -240,3 +240,17 @@ TLA+では1接続・1行のモデルで、エラー後の読み飛ばし、明�
 `nix develop -c blood test --engine native -k parser` は PostgreSQL 18.7 の参照試験と同じ5ファイルの761メッセージと、失敗の段階を実機で判別した[5件](../formal/postgres/parser.jsonl)を読み、正常終了時の文数、空入力、後続文の構文エラー位置などを検査します。実行エラーで後続文が省略される場合、応答済みの文数を下限にします。この検査だけでは行や型の一致を判定できません。
 
 [実行用の命令への変換](../pkg/parser/statements.blood)では、デモで使う bigint・text の列定義、主キー・NOT NULL、単一列の非一意索引、列追加、行操作、等値条件、昇順の並べ替え、取引開始・確定・中止を扱います。対応外の句を含む文は、元の順番を保ったまま `Unsupported` として渡します。[変換の検査](../pkg/parser/statements_tests.blood)には、複数代入、部分索引、INSERT 内の LIMIT などを落とす誤変換を検出する入力も含めます。カタログ上の名前解決と SQL 実行結果は別に照合します。
+
+### Open projection gap observed in the archive test
+
+On the local Simple Query server at `fbdee60`, the last statement returns
+`0A000`. The pinned PostgreSQL 18.7 server returns 1, 2, 3, 4 and 6.
+The [single_s3 restart check](../formal/single_server.py) checks both columns
+using `SELECT * FROM items ORDER BY id`. Keep this narrower projection as a
+separate compatibility case.
+
+```sql
+CREATE TABLE items(id bigint PRIMARY KEY, label text);
+INSERT INTO items VALUES (1,'saved'), (2,'saved'), (3,'saved'), (4,'saved'), (6,'saved');
+SELECT id FROM items ORDER BY id;
+```
