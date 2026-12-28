@@ -9,6 +9,11 @@ import shutil
 ROOT = Path(__file__).resolve().parents[1]
 # Model, changed expression, replacement, required original detector.
 RULES = [
+    ("BranchExpiry", "write' = IF Live THEN", """write' = IF deadline = 3 /\\ Live THEN write ELSE IF Live THEN""", "MustDecide"),
+    ("BranchExpiry", "reader' = IF Live THEN",
+     """reader' = IF deadline = 3 /\\ reader = "A" THEN reader ELSE IF Live THEN""", "MustDecide"),
+    ("BranchExpiry", "    /\\ replay' = receipt", """    /\\ replay' = (IF owner = "B" THEN replay ELSE receipt)""", "MustDecide"),
+    ("BranchExpiry", "receipt' = <<op,", """receipt' = <<(IF owner = "B" THEN "clear" ELSE op),""", "MustDecide"),
     ("BranchExpiry", "UNCHANGED <<now, owner, deadline, receipt, replay, attempts, drops,\n                         reader, descendant, cut>>",
      """deadline' = IF Live THEN now + 2 ELSE deadline
           /\\ UNCHANGED <<now, owner, receipt, replay, attempts, drops, reader, descendant, cut>>""", "StableDeadline"),
@@ -171,7 +176,7 @@ def reject_other_rules():
 
 
 if __name__ == "__main__":
-    if len(RULES) != 54 or len({r[0] for r in RULES}) != 16:
+    if len(RULES) != 58 or len({r[0] for r in RULES}) != 16:
         raise AssertionError("missing TLC mutation")
     for rule in RULES:
         reject_tla(*rule)
