@@ -237,4 +237,4 @@ TLA+では1接続・1行のモデルで、エラー後の読み飛ばし、明�
 
 [parser](../pkg/parser/parser.blood) は Nix で固定した libpg_query（PostgreSQL 18.4 由来）で Query 全体を一度に解析します。C の結果を解放する前に AST と診断を Blood の文字列へ移します。エラー位置は先頭を1とする文字数、AST 内の位置はバイト数です。ライブラリの診断には SQLSTATE がありません。実行時のエラーを含めた SQLSTATE の照合は SQL 実行・接続の検査で行います。
 
-`nix develop -c blood test --engine native -k parser` は PostgreSQL 18.7 の参照試験と同じ5ファイルの761メッセージを読み、正常終了時の文数、空入力、後続文の構文エラー位置などを検査します。実行エラーで後続文が省略される場合、応答済みの文数を下限にします。この検査だけでは行や型の一致を判定できません。
+`nix develop -c blood test --engine native -k parser` は PostgreSQL 18.7 の参照試験と同じ5ファイルの761メッセージと、失敗の段階を実機で判別した[5件](../formal/postgres/parser.jsonl)を読み、正常終了時の文数、空入力、後続文の構文エラー位置などを検査します。実行エラーで後続文が省略される場合、応答済みの文数を下限にします。この検査だけでは行や型の一致を判定できません。
