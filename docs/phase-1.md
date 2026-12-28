@@ -2,7 +2,7 @@
 
 **Use your existing PostgreSQL applications and give an agent a writable database forked from a point in production history.** The agent can add columns or delete rows without affecting production. When the work is done, you can inspect the diff and discard the entire branch. To bring changes from a regular fork into production, an administrator must review their effects on production and explicitly approve them.
 
-We are building the initial server, SQL engine, storage, replication, management API and CLI in **Blood**. The goal is a self-hosted, open-source database that runs as a single Linux binary. Today, the [local branchable KV store](branch-kv.md) can run [multiple transactions](transaction-schedules.md#coverage-in-bloods-key-value-layer), and you can [test the demo SQL directly in Blood](verification-map.md#m5-branching-and-ddl). Administrators can connect to `main` with `psql` on the [local server](verification-map.md#m6-local-connections). The rest of this guide describes the Phase 1 specification, including the planned management API and CLI.
+We are building the initial server, SQL engine, storage, replication, management API and CLI in **Blood**. The goal is a self-hosted, open-source database that runs as a single Linux binary. Today, the [local branchable KV store](branch-kv.md) can run [multiple transactions](transaction-schedules.md#coverage-in-bloods-key-value-layer), and you can [test the demo SQL directly in Blood](verification-map.md#m5-branching-and-ddl). A local administrator can [create branches with the CLI or API](../README.md#branch-a-local-database), update them independently with `psql` and inspect the differences. The requirements below also cover planned work such as branch-scoped credentials.
 
 See the [implementation milestones](milestones.md) for the development sequence and acceptance criteria at each stage.
 
@@ -40,7 +40,7 @@ See [administrator commands, budget accounting, blocked approvals, row origins a
 
 ## 1. Give an agent a work branch
 
-This example illustrates the planned local workflow. The initial administrator can operate on every branch in the database. Start the server as the administrator, then run the remaining commands as the administrator in another terminal. The examples omit connection credentials.
+For this local workflow, [configure the operator socket and administrator credentials](../README.md#branch-a-local-database) first. The initial administrator can operate on every branch in the database. Start the server as the administrator, then run the remaining commands as the administrator in another terminal. The examples omit connection credentials.
 
 ```sh
 zerolith start
@@ -61,6 +61,24 @@ zerolith branch diff main trial --json
 
 At this point, `main` still contains the two original rows. Only `trial` has the extra column, and only row 2 remains there. The same results must hold after a server restart. This is the first demo we plan to show. **Completing Phase 1 also requires the failure and compatibility tests below.**
 
+### Inspect committed activity
+
+Run `zerolith history --branch-id 3 --limit 10 --json` or use the database's `GET /history?branch_id=3&limit=10`. The immutable ID still selects a retired branch after name reuse. Omit the branch filter to include snapshot operations with their own `snapshot_id`. The server intersects exact `--agent-id` and `--run-id` filters with inclusive `--from-version` and `--to-version` bounds. HTTP uses `agent_id`, `run_id`, `from_version` and `to_version`.
+
+The `activity` array follows database commit order. A transaction with several SQL writes records one event at commit. Local sessions use the authenticated principal `postgres` without agent or run IDs. Changing `application_name` does not change this identity. Automatic expiry records `expire` with a null principal. Rollbacks, reads, internal allocations, rejected mutations and retries add no events. Older writes without recorded actors stay unattributed. Receipts remain available after activity ages out.
+
+### Compare and page through changes
+
+Run `zerolith branch diff main trial --limit 2 --json` for two changes per page, left side first. Select each endpoint independently with `--left-version` or `--left-at` (Unix seconds) and the corresponding right options. Each omitted selector uses the initial head. HTTP accepts immutable IDs in `GET /diff?left=0&right=3&limit=2` and optional `left_version`, `left_at`, `right_version` or `right_at`. The server pins the common base and both endpoints, rechecks both branches on each fetch and splits responses at 64 MiB even without a limit. A single oversized change returns 413.
+
+For history and diffs, repeat the same options and limit with `--cursor TOKEN` or `&cursor=TOKEN`. Each fetch rechecks access and excludes later commits. Each operation retains up to 32 scans with the last 64 cursors per scan. Restart the scan after a 410 response due to eviction, five minutes of inactivity, server restart or loss of the next retained event.
+
+### Connect to a historical view
+
+Use `zerolith branch view trial --at 42 --json`, `--at at:SECONDS` for a Unix timestamp, or `zerolith snapshot view save --json`. The CLI and scoped `GET /view` return the selected `cut` and a credential-free `target.dbname`. Pass that name to `psql -d` with the usual administrator settings.
+
+The server rechecks `history:BRANCH_ID:CUT` or `snapshot:SNAPSHOT_ID:CUT` at login and pins the read-only view until disconnect. Branch retirement or snapshot release stops the corresponding session at the next statement. An independent snapshot survives retirement of its source. Prefix literal names beginning with `branch:`, `history:`, `snapshot:` or `name:` with `name:`.
+
 ### Permissions and access
 
 - To hand off the work, an administrator grants the agent connect, read and write permissions on `trial` and the corresponding SQL role. The agent can then obtain time-limited credentials. The password is available only once, at issuance. These credentials cannot connect to `main`.
@@ -76,7 +94,7 @@ See [management API and CLI inputs, outputs and errors](../.ael/control.k).
 
 Under the [customer isolation acceptance criteria](../.ael/branch_scope.k), the application maps each customer ID to the database ID and the production branch's immutable ID. Branch IDs are unique only within a database. Running the open-source database requires no customer registry, organizations, contracts, pricing plans or placement automation. The design trusts database administrators. All branches in a database share commit order, hardware and a recovery unit. The design does not prevent inference from timing or guarantee dedicated performance or fault isolation.
 
-For example, an administrator verifies that the schema and seed data at version 12 of `main` contain no customer information and approves that version for each new customer. The following commands are planned.
+For example, the local administrator checks that version 12 of `main` contains only the approved schema and seed data, then explicitly selects that version for each customer.
 
 ```sh
 zerolith branch create A --from-template main --at 12
@@ -92,7 +110,7 @@ zerolith branch create B/staging --from B
 
 Management retries use the database, authenticated principal and request ID to identify the operation. Database creation and imports use the local store, operator and request ID. Database IDs could overlap across tenants in the old format, so the database rejects that format and preserves the original files. Start the new format in an empty storage location.
 
-The current Blood implementation rejects a second branch named `staging` even under a different parent. Customer isolation is still at the [reference model verification stage](verification-map.md). Do not rely on it to separate customers until the implementation passes acceptance tests on a real system.
+The [local administrator checks](../formal/local_workspace.py) create both `A/staging` and `B/staging` and reject cross-scope copies and comparisons. Reusing a parent path cannot reattach its former children. Protection blocks deletion and TTL changes while still allowing authorized SQL. Clear a deadline before enabling protection. These checks use a trusted administrator. Restricted credentials and portable export and import still require separate acceptance tests.
 
 ## 2. Concurrent changes
 

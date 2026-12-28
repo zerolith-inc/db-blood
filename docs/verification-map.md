@@ -154,4 +154,6 @@ After `nix build`, run `nix develop -c python3 -I formal/local_process.py result
 
 The test verifies that one connection cannot read another's uncommitted updates and that a waiter on a row sees the effects of a commit or disconnect. A second process using the same storage directory must fail to start even on a different port. After either a normal shutdown or forced termination, uncommitted rows disappear and acknowledged rows survive restart. If the storage directory is corrupted after shutdown, the server refuses to reinitialize it.
 
-This check excludes the management API, branch-scoped credentials, TLS, extended queries, table descriptions in psql, and the full set of operations across all nine clients. Calibration between two PostgreSQL servers and product acceptance have separate verdicts.
+Run `nix develop -c python3 -I formal/local_workspace.py result/bin/zerolith` to exercise the [local operator API, CLI and psql](../formal/local_workspace.py) under the same OS user. The test checks rows, columns and indexes on both branches, pinned diffs, snapshot restore, protected paths, retries after name reuse, expiry during a lock wait and automatic retirement. It compares receipts and activity across two forced stops.
+
+Branch-scoped credentials, TLS, extended queries, psql schema inspection and the full nine-client matrix remain separate checks. PostgreSQL reference runs calibrate the comparison tools.

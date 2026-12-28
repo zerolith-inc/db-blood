@@ -1,6 +1,6 @@
 # Phase 1 implementation milestones
 
-With **direct SQL execution in M5**, you can change rows and columns independently on parent and child branches, query through indexes and read data after a restart. M6 will make the same operations available through `psql` and the CLI. M8 requires passing [all Phase 1 acceptance procedures](../.ael/phase1.k).
+M5 covers direct SQL execution. In M6, a local administrator can edit branches independently through `psql`, compare them through the CLI and read them again after restart. M8 requires all [Phase 1 acceptance flows](../.ael/phase1.k).
 
 Work through the list in order, starting with the first unchecked item. Check off a milestone once you can reproduce its acceptance criteria with the Blood implementation at that stage. Link to the procedure and results. The package names indicate where most of the implementation belongs. Add further functionality as later milestones require it.
 
@@ -68,7 +68,7 @@ Work through the list in order, starting with the first unchecked item. Check of
 
   **Acceptance criteria** — Start the server with `zerolith start` on a clean Linux system and load initial data with `psql`. Create branches and inspect diffs through the CLI and management API. Credentials restricted to a work branch must fail to connect to `main`. Both parent and child must retain the correct rows, columns and indexes after restart. Verify [customer isolation](../.ael/branch_scope.k) with identically named work branches, connections after access is revoked, changes to branch protection, exports and imports.
 
-  **Progress** — The [local connection checks](verification-map.md#m6-local-connections) verified administrator access to `main`, initial data loading, waits, disconnects and reading data back after shutdown. Remaining work includes branching and diffs through the management API and CLI, connections restricted to a work branch and comparisons between parent and child after restart.
+  [Local process checks](verification-map.md#m6-local-connections) cover administrator login, initial data, waits, disconnects, branch creation, comparison and recovery of both branches. Branch-scoped credentials and portable export and import remain open.
 
 ## Failure handling and release
 
