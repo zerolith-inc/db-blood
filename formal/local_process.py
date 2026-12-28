@@ -391,10 +391,11 @@ def reference_wait(holder, deadline):
         time.sleep(0.005)
 
 
-def cancel_after_sync(holder, waiter, observer, proc=None, *, full=False):
+def cancel_after_sync(holder, waiter, observer, proc=None, *, deferred_reader=None):
     # Query A has no lock wait. PostgreSQL interrupts the sleep. Blood
     # currently finishes synchronous work before processing the cancel.
     # In either case the same session's Query B must be unaffected.
+    full = deferred_reader is not None
     query(holder, "BEGIN; UPDATE items SET label='holder' WHERE id=2",
           [{"tag": "BEGIN"}, {"tag": "UPDATE 1"}], "INTRANS")
     with ExitStack() as stack, ExitStack() as limit:
@@ -421,14 +422,22 @@ def cancel_after_sync(holder, waiter, observer, proc=None, *, full=False):
         completion(waiter, expected, "IDLE")
         waiter.pgconn.send_query(b"BEGIN; UPDATE items SET label='next' WHERE id=2; COMMIT")
         if full:
-            # Force another round trip before sampling both sockets. A
+            # Force another round trip before sampling the sockets. A
             # stalled event loop must not pass the missing-prefix check.
-            query(observer, client["SELECT"], [client["BASE"]])
-            ready = select.select([cancel.socket, waiter.pgconn.socket], [], [], 0.1)[0]
+            query(deferred_reader, client["SELECT"], [client["BASE"]])
+            # Queue a second read followed by FIN. This socket was
+            # accepted before B's, so B can dispatch first on recovery.
+            reader = deferred_reader.pgconn
+            reader.send_query(client["SELECT"].encode())
+            with socket.socket(fileno=os.dup(reader.socket)) as sock:
+                sock.shutdown(socket.SHUT_WR)
+            ready = select.select([cancel.socket, waiter.pgconn.socket, reader.socket], [], [], 0.1)[0]
             if cancel.socket in ready:
                 raise AssertionError("cancellation did not defer at zero capacity")
             if waiter.pgconn.socket in ready:
                 raise AssertionError("next Query started before deferred cancellation")
+            if reader.socket in ready:
+                raise AssertionError("reader crossed a deferred Query boundary")
             limit.close()
         tags = [{"tag": "BEGIN"}, {"tag": "UPDATE 1"}, {"tag": "COMMIT"}]
         deadline = time.monotonic() + 5
@@ -439,6 +448,8 @@ def cancel_after_sync(holder, waiter, observer, proc=None, *, full=False):
             if prefix is None or response(prefix) != tags.pop(0) or not waiter.pgconn.is_busy():
                 raise AssertionError("missing BEGIN before second Query wait")
         cancel_eof(cancel)
+        if full:
+            completion(deferred_reader, [client["BASE"]], "IDLE")
         query(holder, "COMMIT", [{"tag": "COMMIT"}])
         completion(waiter, tags, "IDLE")
         query(observer, client["SELECT"], [dict(client["BASE"], rows=[["1", "base"], ["2", "next"]])])
@@ -488,11 +499,14 @@ def cancel_at_release(executable, root, case, waiter_first):
         if case == "ordinary":
             early = stack.enter_context(socket.create_connection((HOST, port), timeout=3))
             negotiate(early)
+        reader = None
+        if case == "boundary_full":
+            reader = stack.enter_context(closing(psycopg.connect(dsn, autocommit=True)))
         waiter, holder = [stack.enter_context(closing(psycopg.connect(dsn, autocommit=True))) for _ in range(2)]
         if not waiter_first:
             waiter, holder = holder, waiter
         if case in ("boundary", "boundary_full"):
-            cancel_after_sync(holder, waiter, observer, proc, full=case == "boundary_full")
+            cancel_after_sync(holder, waiter, observer, proc, deferred_reader=reader)
             return
         if case == "held":
             cancel_before_next(proc, holder, waiter, observer, dsn)
