@@ -1,0 +1,71 @@
+namespace executor
+
+pub struct Input { format: u16, bytes: Option<Vec<u8>> }
+
+// Keep the declared arity and the readable prefix even if the frame
+// ends early. PostgreSQL converts earlier values before reporting 08P01.
+pub struct BindInputs { count: u64 = 0, values: Vec<Input> = [], malformed: bool = false }
+
+// Parse fills the OID vector in parameter-number order. Only the portal's
+// copy receives values, so a new Bind cannot overwrite the prepared plan.
+priv struct Parameters {
+    enabled: bool = false,
+    inferred_in_row: Vec<u64> = [],
+    types: Vec<u32> = [],
+    values: Vec<keys.Value> = [],
+}
+
+pub fn Session.parameter_types(s: Session) -> Vec<u32> {
+    if s.prepared is .Some(plan) { return plan.batch.params.types.clone() }
+    []
+}
+
+priv fn decode_input(oid: u32, input: Input) -> keys.Value fails { Diagnostic } {
+    if input.format > 1 { fail Diagnostic { code: "22023" } }
+    let .Some(bytes) = input.bytes else { return .Null }
+    if input.format == 1 && oid == 20 {
+        if bytes.len() < 8 { fail Diagnostic { code: "08P01" } }
+        if bytes.len() > 8 { fail Diagnostic { code: "22P03" } }
+        return .Bigint(std.bytes.load_u64_be(bytes, 0).to_i64())
+    }
+    let .Ok(text) = try std.text.from_utf8_slice(bytes) else { fail Diagnostic { code: "22021" } }
+    if text.contains("\0") { fail Diagnostic { code: "22021" } }
+    if oid == 25 { return .Text(text) }
+    coerce(.Bigint, .String(text))?
+}
+
+priv fn decode_inputs(mut p: Parameters, inputs: BindInputs) fails { Diagnostic } {
+    for i in 0..p.types.len() {
+        if i == inputs.values.len() { break }
+        p.values.push(decode_input(p.types[i], inputs.values[i])?)
+    }
+    if inputs.malformed || inputs.values.len() != p.types.len() { fail Diagnostic { code: "08P01" } }
+}
+
+// Column equality requires matching types. Assignment to text also
+// accepts an already typed bigint via its decimal output function.
+priv fn resolve_parameter(mut p: Parameters, n: u64, kind: keys.Kind, position: i32, comparison: i32) -> keys.Value
+    fails { Diagnostic } {
+    // An OID array must fit PostgreSQL's single-allocation limit. For
+    // holes beyond the protocol's u16 count, avoid allocating the gap.
+    if !p.enabled || n == 0 || n > 0x3fff_ffff / 4 { fail Diagnostic { code: "42P02", position } }
+    if n > 65535 { fail Diagnostic { code: "42P18" } }
+    if p.types.len() < n {
+        p.types.reserve(n - p.types.len())
+        while p.types.len() < n { p.types.push(0) }
+    }
+    let expected = if kind is .Bigint { 20u32 } else { 25u32 }
+    if p.types[n-1] == 0 {
+        p.types[n-1] = expected
+        if comparison == 0 { p.inferred_in_row.push(n) }
+    }
+    let oid = p.types[n-1]
+    if oid != expected {
+        if comparison != 0 { fail Diagnostic { code: "42883", position: comparison } }
+        if p.inferred_in_row.contains(n) { fail Diagnostic { code: "42P08", position } }
+        if expected == 20 { fail Diagnostic { code: "42804", position } }
+    }
+    if p.values.is_empty() { return .Null }
+    if expected == 25 && p.values[n-1] is .Bigint(number) { return .Text("${number}") }
+    p.values[n-1].clone()
+}

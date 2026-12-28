@@ -51,31 +51,48 @@ priv fn plan_statement(mut e: transactions.Engine, tx: u64, schema: catalog.Tabl
     plan
 }
 
-// PostgreSQL analyzes DML and locking SELECT before the executor's
-// read-only check. DDL is rejected earlier. Only read the immutable
-// catalog here, never enter planning, row locks or allocation.
-priv fn reject_write(mut e: transactions.Engine, tx: u64, now: u64, stmt: parser.Statement, at: parser.Locations)
+// A historical DML command never acquires a live relation lock. Parse
+// and Describe still resolve the pinned schema. PostgreSQL starts a
+// locking SELECT at Bind, but starts DML and utility commands at Execute.
+priv fn read_only_command(mut e: transactions.Engine, tx: u64, now: u64, stmt: parser.Statement,
+    at: parser.Locations, origins: bool, phase: Phase, mut params: Parameters) -> Output
     needs { std.sys.Fs, commit.Events } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    if !analyzing(phase) && phase != .Simple { fail Diagnostic { code: "25006" } }
     if !(stmt is .Select { .. } || stmt is .Insert { .. } || stmt is .Update { .. } || stmt is .Delete { .. }) {
         fail Diagnostic { code: "25006" }
     }
     let (name, _) = resolve_relation(stmt, at)?
     e.start_at(tx, now)?
     let table = read_schema(mut e, tx, name, catalog.table_key(name)?, at.relation)?
-    // A cast of an int8 constant to oid runs after all name and
-    // operator resolution, including ORDER BY and lock targets.
+    resolve_operands(table, stmt, at, phase, mut params, true)?
+    if phase == .Simple || (stmt is .Select { .. } && phase is .Bind(_)) { fail Diagnostic { code: "25006" } }
+    let result = if stmt is .Select { .. } {
+        Output.Rows { fields: row_fields(mut e, tx, table, origins)?, rows: [], tag: "", path: .Heap }
+    } else { Output.Empty }
+    e.end_statement(tx)?
+    result
+}
+
+priv fn resolve_operands(table: catalog.Table, stmt: parser.Statement, at: parser.Locations,
+    phase: Phase, mut params: Parameters, read_only_command: bool = false) fails { Diagnostic } {
+    // Fold numeric assignments and int8-to-oid casts only after resolving
+    // unknown strings, operators, ORDER BY and every locking target.
     let cast_error: Option<Diagnostic> = .None
     match stmt {
-        .Insert { rows, .. } => { let _ = resolve_values(table, rows, at)? },
-        .Update { column: field, value, predicate, .. } => {
-            cast_error = analyze_filter(table, predicate, at)?
-            let _ = resolve_assignment(table, .Some(.{ column: field.clone(), value: value.clone() }), at)?
+        .Insert { rows, .. } => {
+            if resolve_values(table, rows, at, mut params)?.is_none() { cast_error = .Some(.{ code: "22003" }) }
         },
-        .Delete { predicate, .. } => { cast_error = analyze_filter(table, predicate, at)? },
+        .Update { column: field, value, predicate, .. } => {
+            cast_error = analyze_filter(table, predicate, at, mut params, read_only_command)?
+            let set = parser.Equality { column: field.clone(), value: value.clone() }
+            if resolve_assignment(table, .Some(set), at)?.is_none() { cast_error = .Some(.{ code: "22003" }) }
+        },
+        .Delete { predicate, .. } => { cast_error = analyze_filter(table, predicate, at, mut params, read_only_command)? },
         .Select { predicate, order, .. } => {
-            cast_error = analyze_filter(table, predicate, at)?
+            cast_error = analyze_filter(table, predicate, at, mut params, read_only_command)?
             if order is .Some(field) {
                 if system_reference(table, field) is .Some(kind) {
+                    if !read_only_command && !(kind is .WholeRow) { fail Diagnostic { code: "42703", position: at.ordering } }
                     if !system_sortable(kind) { fail Diagnostic { code: "42883", position: at.ordering } }
                 } else { let _ = column(table, field, at.ordering)? }
             }
@@ -83,6 +100,5 @@ priv fn reject_write(mut e: transactions.Engine, tx: u64, now: u64, stmt: parser
         },
         _ => {},
     }
-    if cast_error is .Some(error) { fail error }
-    fail Diagnostic { code: "25006" }
+    if (phase is .Bind(_) || phase == .Simple) && cast_error is .Some(error) { fail error }
 }
