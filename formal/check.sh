@@ -22,6 +22,7 @@ lean -DwarningAsError=true KeyOrder.lean | sed "s/^'KeyOrder/Lean checked KeyOrd
 lean -DwarningAsError=true Rewrite.lean
 lean -DwarningAsError=true HistoryWindow.lean
 lean -DwarningAsError=true Mutation.lean
+lean -DwarningAsError=true Command.lean
 lean -DwarningAsError=true Response.lean
 lean -DwarningAsError=true Compaction.lean
 lean -DwarningAsError=true Changes.lean
@@ -51,7 +52,7 @@ python3 -I wake.py
 python3 -I register.py
 
 # Keep TLC state, crash traces and generated modules out of the checkout.
-for model in Visibility Transaction AllocationOrder CounterRead SavepointWaiters Retention Extended Portals ForkOrder RecoveryOrder Quorum Admission Review Budget Outcome ForkRecovery AuthorityRetry RequestRecovery BranchExpiry ExpiryFloor HistoryClock BatchExpiry DropIndexOwner; do
+for model in Visibility Transaction AllocationOrder CounterRead SavepointWaiters Retention Extended Portals ForkOrder RecoveryOrder Quorum Admission Review Budget Outcome ForkRecovery AuthorityRetry RequestRecovery CommandReplay BranchExpiry ExpiryFloor HistoryClock DropIndexOwner BatchExpiry; do
     cp "$model.tla" "$model.cfg" "$work"
     (
         cd "$work"
@@ -104,6 +105,24 @@ for witness in 'crash before sync' 'bound at admission' 'original after reuse' '
         exit 1
     }
 done
+
+while IFS= read -r witness; do
+    grep -Fxq "$witness" "$work/CommandReplay.log" || {
+        echo "Missing CommandReplay witness: $witness" >&2
+        exit 1
+    }
+done <<'EOF'
+"after sync"
+"before sync"
+"lost request"
+"lost response"
+"missing record"
+"original ID"
+"other arguments"
+"other database"
+"outcome found"
+"outcome unknown"
+EOF
 
 while IFS= read -r witness; do
     grep -Fxq "$witness" "$work/ExpiryFloor.log" || {
