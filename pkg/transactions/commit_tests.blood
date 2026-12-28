@@ -62,3 +62,105 @@ test "commit_tx consumes an uncertain writer and recovers the whole batch twice"
         }
     }
 }
+
+@tag("native")
+test "a failed statement start cannot leave earlier writes committable" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+        accounts(mut e)?
+        let a = e.begin(0, .ReadCommitted, false)?
+        let b = e.begin(0, .ReadCommitted, false)?
+        e.start(a, 10)?
+        put(mut e, a, 1, 11)?
+        e.end_statement(a)?
+        e.start(b, 11)?
+        put(mut e, b, 2, 22)?
+        e.end_statement(b)?
+        assert e.commit_tx(b, 11)? is .Published(2)
+        assert (try { e.start(a, 10)?; false } catch { branches.Error.Invalid => true, _ => ? })
+        let c = e.begin(0, .ReadCommitted, false)?
+        e.start(c, 12)?
+        let acquired = e.lock(c, [1], .Wait)?
+        assert e.commit_tx(a, 12)? is .RolledBack
+        assert acquired == .Locked(.Some([10]))
+        assert e.db.latest(0, [1])? == .Some([10])
+        assert e.db.latest(0, [2])? == .Some([22])
+    }
+}
+
+@tag("native")
+@tag("faults")
+test "a fenced database refuses even a private value or tombstone" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+        accounts(mut e)?
+        let reader = e.begin(0, .ReadCommitted, false)?
+        e.start(reader, 2)?
+        put(mut e, reader, 1, 11)?
+        assert e.lock(reader, [2], .Wait)? is .Locked(_)
+        e.stage(reader, .{ key: [2], value: .None })?
+        e.end_statement(reader)?
+        e.start(reader, 2)?
+        assert e.get(reader, [1])? == .Some([11]) && e.get(reader, [2])? is .None
+        let writer = e.begin(0, .ReadCommitted, false)?
+        e.start(writer, 2)?
+        put(mut e, writer, 3, 33)?
+        e.end_statement(writer)?
+        let _ = std.sim.Disk.run(.Cut { at: 2, before: true })?
+        assert (try { let _ = e.commit_tx(writer, 2)?; false } catch { commit.Error.Unknown => true, _ => ? })
+        let .Cut { edges, hit } = std.sim.Disk.run(.CutState)? else { fail Error.Invalid }
+        assert hit && edges == 2
+        for key in [3u8, 1, 2] {
+            assert (try { let _ = e.get(reader, [key])?; false } catch { branches.Error.Unavailable => true, _ => ? })
+        }
+        assert (try { let _ = e.scan(reader, [], .None)?; false } catch { branches.Error.Unavailable => true, _ => ? })
+        e.abort(reader)?
+        assert e.manager.mark(reader) == 0 && e.active.is_empty()
+    }
+}
+
+@tag("native")
+@tag("faults")
+test "every torn prefix before WAL sync preserves the last acknowledged two-key state twice" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let file = "data/log-0/wal"
+        let stable = {
+            let e = open_store(.Create)?
+            defer Engine.close(move e)
+            accounts(mut e)?
+            let prior = std.sys.Fs.stat(file)?.len
+            let tx = e.begin(0, .ReadCommitted, false)?
+            e.start(tx, 2)?
+            put(mut e, tx, 1, 11)?
+            put(mut e, tx, 2, 22)?
+            e.end_statement(tx)?
+            let _ = std.sim.Disk.run(.Cut { at: 2, before: true })?
+            assert (try { let _ = e.commit_tx(tx, 2)?; false } catch { commit.Error.Unknown => true, _ => ? })
+            let .Cut { edges, hit } = std.sim.Disk.run(.CutState)? else { fail Error.Invalid }
+            assert hit && edges == 2
+            prior
+        }
+        let _ = std.sim.Disk.run(.Cut { at: 0, before: false })?
+        let complete = std.sys.Fs.read(file)?
+        assert stable > 0 && complete.len() > stable + 1
+        for end in stable..complete.len() {
+            std.sys.Fs.write(file, complete.slice(0, end))?
+            for attempt in 0..2u64 {
+                if attempt != 0 { let _ = std.sim.Disk.run(.CutCrash { seed: end })? }
+                let e = open_store(.Recover)?
+                defer Engine.close(move e)
+                let tx = e.begin(0, .ReadCommitted, true)?
+                e.start(tx, 3)?
+                assert e.db.head(0)? == 1 && std.sys.Fs.stat(file)?.len == stable
+                assert e.scan(tx, [], .None)? == [
+                    .{ key: [1], value: .Some([10]) }, .{ key: [2], value: .Some([20]) },
+                ]
+            }
+        }
+    }
+}
