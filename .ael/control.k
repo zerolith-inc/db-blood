@@ -290,6 +290,7 @@ ael.Flow("agent_pressure_cases") {
     steps = [
         ael.Step(ref.component("control").operation("admit")) { action = "Exhaust work capacity and enqueue main and recovery work. Preserve both reserves and deny an expired waiter on recheck." },
         "Queue a complete Simple Query on a live work branch before its deadline. Keep main writes ready across expiry. Refuse the queued write with fatal 57P01 before the backlog drains and retain only the main writes.",
+        "Pipeline empty Queries on another connection to the expired branch. Preserve each empty response and allow a ready main write to finish before that pipeline drains.",
         "Keep unrelated protected writes queued while a work branch expires during a lock wait. Deny the suspended statement before the backlog drains, without committing its prefix. Under the same pressure complete cancellation of a queued Query before granting its successor.",
         "With protected work ready, send Flush and an extended Parse on a work branch. Keep Parse queued, cancel it with 57014 and skip Bind and Execute through Sync. Report idle exactly once and preserve the rows.",
         "Hold 32 idle local operator connections and queue a GET /v1/context on the next connection. Keep serving SQL and wait without busy polling while full. When one peer disconnects, serve the queued request with HTTP 200 and the original administrator context.",

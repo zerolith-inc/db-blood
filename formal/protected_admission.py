@@ -246,7 +246,7 @@ def sync_release(proc, stack, connect, main, spare, a, x):
 
 def expired_query(proc, stack, connect, main):
     cli("branch", "create", "pending", "--from", "main")
-    work = connect("pending")
+    work, idle = connect("pending"), connect("pending")
     ttl = cli("branch", "ttl", "pending", "--seconds", "2")
     with during_burst(proc, ttl["version"], 12) as until:
         work.pgconn.send_query(b"DELETE FROM items")
@@ -258,6 +258,30 @@ def expired_query(proc, stack, connect, main):
         workspace["revoked"](local["next_result"](work, time.monotonic() + 5, "queued expiry"))
     drain()
     check(writes(ttl["version"]), [0] * 12)
+
+    # Empty Queries remain legal on the expired connection. They must
+    # not monopolize dispatch while the protected branch is ready.
+    sock = stack.enter_context(socket.socket(fileno=os.dup(idle.pgconn.socket)))
+    sock.settimeout(5)
+    reader = stack.enter_context(sock.makefile("rb"))
+
+    def empty_reply():
+        check(frames["receive"](reader), (b"I", b""))
+        check(frames["receive"](reader), (b"Z", b"I"))
+
+    remaining = 8
+    with stepping(proc) as until:
+        sock.sendall(frames["message"](b"Q", frames["string"]("")) * remaining)
+        finish = burst(stack, main, 512, 1)
+        while main.pgconn.socket not in until(main.pgconn.socket, sock):
+            empty_reply()
+            remaining -= 1
+            if not remaining:
+                raise AssertionError("expired connection drained before main")
+    finish()
+    for _ in range(remaining):
+        empty_reply()
+    check(writes(ttl["version"]), [0] * 13)
 
 
 def exercise(root):
