@@ -356,6 +356,42 @@ def reserved_startups(proc, port):
                     check(reader.read(1), b"")
 
 
+def list_pages(executable, root):
+    local["configure"](root)
+    os.environ.update(ZEROLITH_ADMIN_SOCKET=str(root / "operator.sock"),
+                      ZEROLITH_STATE_DIR=str(root / "state"))
+    (root / "state").mkdir(mode=0o700)
+    with local["running"](executable, root / "db", local["free_port"]()) as (proc, admin):
+        base = "/v1/databases/" + api("GET", "/v1/context", 200)["database"]
+        check(api("GET", base + "/snapshots", 200), {"snapshots": []})
+        names = ["\x01" * 254 + str(i) for i in range(3)]
+        for kind, key, other in [("branch", "branches", "snapshots"), ("snapshot", "snapshots", "branches")]:
+            path = base + "/" + key
+            ids = [cli(kind, "create", name, "--from", "main")["id"] for name in names]
+            full = api("GET", path, 200)
+            check([r["id"] for r in full[key]], ([0] if kind == "branch" else []) + ids)
+            check(cli(kind, "list"), full)
+            for invalid in ("?", "?limit=0", "?limit=+1", "?limit=1&limit=2", "?cursor=x", "?branch_id=0"):
+                check(api("GET", path + invalid, 400)["code"], "invalid")
+            first = api("GET", path + "?limit=1", 200)
+            token = first["cursor"]
+            check(api("GET", path + "?limit=2&cursor=" + token, 400)["code"], "invalid")
+            check(api("GET", base + "/" + other + "?limit=1&cursor=" + token, 400)["code"], "invalid")
+            rows = first[key]
+            for _ in full[key][1:]:
+                next_path = path + "?limit=1&cursor=" + token
+                page = api("GET", next_path, 200)
+                check(api("GET", next_path, 200), page)
+                rows.extend(page[key])
+                token = page.get("cursor")
+            check(token, None)
+            check_sequence(rows, full[key])
+            cli(kind, "drop", names[-1])
+            cli(kind, "create", names[-1], "--from", "main")
+            check(api("GET", next_path, 410)["code"], "unavailable_version")
+        local["stop"](proc, admin, signal.SIGTERM)
+
+
 def replay(executable, root):
     local["configure"](root)
     data, state = root / "db", root / "state"
@@ -888,6 +924,8 @@ def diff_process(executable, root, exercise):
 
 
 if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as tmp:
+        list_pages(sys.argv[1], Path(tmp))
     with tempfile.TemporaryDirectory() as tmp:
         database_replay(sys.argv[1], Path(tmp))
     with tempfile.TemporaryDirectory() as tmp:
