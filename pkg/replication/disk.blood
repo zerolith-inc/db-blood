@@ -8,6 +8,7 @@ priv struct Ballot { epoch: u64, leader: u8 }
 
 pub linear struct Replica {
     priv journal: commit.Journal,
+    priv directory: str,
     priv tenant: types.TenantId,
     priv database: types.DatabaseId,
     priv id: u8,
@@ -15,6 +16,7 @@ pub linear struct Replica {
     priv accepted: u64,
     priv entries: Vec<Vec<u8>>,
     priv published: Option<u64>,
+    priv pending: bool,
     priv ready: bool,
 }
 
@@ -28,7 +30,7 @@ priv fn valid(id: u8) -> bool { id >= 1 && id <= 3 }
 priv fn image(id: u8, ballot: Ballot, accepted: u64, entries: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
     let meta = Vec.with_capacity_u8(30)
     meta.push_u64_le(0)
-    meta.push_str("ZRP1")
+    meta.push_str("ZRP2")
     meta.push(id)
     meta.push(ballot.leader)
     meta.push_u64_le(ballot.epoch)
@@ -43,48 +45,58 @@ priv fn image(id: u8, ballot: Ballot, accepted: u64, entries: Vec<Vec<u8>>) -> V
     blocks
 }
 
+// Empty frames bind the exact WAL tail. On the leader the first one
+// fences reads before dispatch, the second records the completed decision.
+// On the peer there is just the decision. Never extend an uncertain tail.
+priv fn apply_frame(mut node: Replica, event: Vec<u8>) fails { commit.Error } {
+    if !event.is_empty() {
+        if node.pending { fail commit.Error.Corrupt }
+        node.entries.push(event.clone())
+    } else if node.id == node.promised.leader && !node.pending {
+        node.pending = true
+    } else {
+        node.published = .Some(node.entries.len())
+        node.pending = false
+    }
+}
+
 pub fn Replica.open(dir: str, mode: commit.Mode, tenant: types.TenantId, database: types.DatabaseId, id: u8)
     -> Replica needs { std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error } {
     if !valid(id) { fail commit.Error.Invalid }
     let journal = commit.Journal.open_checked(dir, mode, tenant, database) { blocks =>
         if blocks.is_empty() || blocks[0].len() != 30 { false } else {
             let meta = blocks[0].view_of()
-            std.bytes.load_u64_le(meta, 0) == 0 && std.bytes.eq(meta[8..12], "ZRP1") && meta[12] == id
+            std.bytes.load_u64_le(meta, 0) == 0 && std.bytes.eq(meta[8..12], "ZRP2") && meta[12] == id
         }
     }?
-    errdefer commit.Journal.close(move journal)
-    let promised = Ballot { epoch: 0, leader: 0 }
-    let accepted = 0u64
-    let entries: Vec<Vec<u8>> = []
-    let published: Option<u64> = .None
+    let node = Replica { journal: move journal, directory: dir.clone(), tenant, database, id,
+        promised: .{ epoch: 0, leader: 0 }, accepted: 0, entries: [], published: .None,
+        pending: false, ready: true }
+    errdefer Replica.close(move node)
     if mode == .Create {
-        journal.rotate(image(id, promised, accepted, entries))?
-    } else {
-        let blocks = journal.blocks()?
-        let meta = blocks[0].view_of()
-        promised = .{ leader: meta[13], epoch: std.bytes.load_u64_le(meta, 14) }
-        accepted = std.bytes.load_u64_le(meta, 22)
-        if accepted > promised.epoch || (promised.epoch == 0 && promised.leader != 0) ||
-            (promised.epoch != 0 && !valid(promised.leader)) ||
-            (accepted == 0 && blocks.len() != 1) { fail commit.Error.Corrupt }
-        for i in 1..blocks.len() {
-            let block = blocks[i].view_of()
-            if block.len() <= 8 || std.bytes.load_u64_le(block, 0) != i { fail commit.Error.Corrupt }
-            entries.push(block[8..block.len()].to_vec())
-        }
-        let tail = journal.tail()?
-        for event in tail {
-            if accepted == 0 || accepted != promised.epoch { fail commit.Error.Corrupt }
-            // Empty frames are publication barriers, never branch events.
-            if event.is_empty() {
-                // The deciding peer records the publication before replying.
-                // The leader records its receipt at the same boundary.
-                published = .Some(entries.len())
-            } else { entries.push(event.clone()) }
-        }
+        node.journal.rotate(image(id, node.promised, 0, []))?
+        return move node
     }
-    Replica { journal: move journal, tenant, database, id, promised, accepted,
-        entries: move entries, published, ready: true }
+    let blocks = node.journal.blocks()?
+    let meta = blocks[0].view_of()
+    let promised = Ballot { leader: meta[13], epoch: std.bytes.load_u64_le(meta, 14) }
+    let accepted = std.bytes.load_u64_le(meta, 22)
+    if accepted > promised.epoch || (promised.epoch == 0 && promised.leader != 0) ||
+        (promised.epoch != 0 && !valid(promised.leader)) ||
+        (accepted == 0 && blocks.len() != 1) { fail commit.Error.Corrupt }
+    node.promised = promised
+    node.accepted = accepted
+    for i in 1..blocks.len() {
+        let block = blocks[i].view_of()
+        if block.len() <= 8 || std.bytes.load_u64_le(block, 0) != i { fail commit.Error.Corrupt }
+        node.entries.push(block[8..block.len()].to_vec())
+    }
+    let tail = node.journal.tail()?
+    for event in tail {
+        if accepted == 0 || accepted != promised.epoch { fail commit.Error.Corrupt }
+        apply_frame(mut node, event)?
+    }
+    move node
 }
 
 // Promising a new ballot or installing its selected prefix invalidates
@@ -98,6 +110,7 @@ priv fn install(mut node: Replica, ballot: Ballot, accepted: u64, move entries: 
     node.accepted = accepted
     node.entries = move entries
     node.published = .None
+    node.pending = false
     node.ready = true
 }
 
@@ -106,7 +119,6 @@ priv fn append(mut node: Replica, event: Vec<u8>)
     node.ready = false
     try { node.journal.append(event)? }
     catch { std.sys.IoError { .. } => fail commit.Error.Unknown, _ => ? }
-    if event.is_empty() { node.published = .Some(node.entries.len()) }
-    else { node.entries.push(event.clone()) }
+    apply_frame(mut node, event)?
     node.ready = true
 }
