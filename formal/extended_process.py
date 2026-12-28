@@ -277,6 +277,34 @@ def input_parameters(exchange, run, observer):
     exchange(run("ROLLBACK") + sync, parsed, bound, no_data, complete("ROLLBACK"), idle)
     execute(observer, query, selected(rows))
 
+    # The same 08P01 can precede or follow replacement of the old portal.
+    describe = wire["describe"](b"P", "")
+    refused, empty = (b"E", [b"C25P02"]), (b"I", b"")
+    truncated = wire["message"](b"B", pack("!HHHI", 0, 0, 1, 4) + b"1")
+    for request, error, execution in [
+        (bind([]), b"C08P01", refused),
+        (bind([b"1"], 0, 1), b"C08P01", refused),
+        (truncated, b"C08P01", empty),
+        (bind([b"1"], 1), b"C08P01", empty),
+        (bind([b"123456789"], 1), b"C22P03", empty),
+        (bind([b"bad"]), b"C22P02", empty),
+        (bind([b"1"], 2), b"C22023", empty),
+    ]:
+        exchange(run("BEGIN") + sync, parsed, bound, no_data, complete("BEGIN"), active)
+        exchange(parse("ROLLBACK") + bind([]) + sync, parsed, bound, active)
+        exchange(parse(by_key) + request + run("ROLLBACK") + sync, parsed, (b"E", [error]), failed)
+        exchange(describe + fetch + sync, no_data, execution, failed)
+        exchange(run("INSERT INTO vals VALUES(10)") + sync, refused, failed)
+
+        # In E a newly bound recovery command survives both checks. Even
+        # an unused declared parameter prevents Bind before input conversion.
+        exchange(parse("ROLLBACK") + bind([]) + sync, parsed, bound, failed)
+        exchange(parse("ROLLBACK", 20) + bind([]) + sync, parsed, (b"E", [b"C08P01"]), failed)
+        exchange(bind([b"bad"]) + sync, refused, failed)
+        exchange(bind([b"1"]) + sync, refused, failed)
+        exchange(fetch + sync, complete("ROLLBACK"), idle)
+    execute(observer, query, selected(rows))
+
     exchange(parse(by_key) + statement + sync, parsed, params(20), columns, idle)
     exchange(bind([b"42"]) + fetch + sync, bound, row(b"42", literal.encode()), one, idle)
     exchange(bind([pack("!q", 1)], 1, outputs=(1,)) + fetch + sync,
