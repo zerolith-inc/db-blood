@@ -21,7 +21,7 @@ ael.Interface("store_format") {
     statement = "Version WAL frames, immutable runs and manifests independently of the compiler's memory representation."
     mechanism = "format"
     compatibility = "Record format version, object kind, length, identity and checksum. Reject unsupported versions and malformed lengths before using their contents. Preserve source files on rejection."
-    description = "The manifest identifies the tenant, database, generation, covered commit version, branch lineage and pins, catalog roots, run identities and required log intervals. Use stable IDs across renames."
+    description = "The manifest identifies the database, protection scopes, authority parents, protection flags, generation, covered commit version, branch lineage and pins, catalog roots, run identities and required log intervals. Use stable IDs across renames."
 }
 
 ael.Invariant("layout_independence") {
@@ -32,7 +32,7 @@ ael.Invariant("layout_independence") {
 
 ael.State(ref.component("storage"), "versions") {
     title = "Sorted version runs"
-    statement = "Within a tenant and database order entries by branch, stable relation or index identity, logical key and descending commit version."
+    statement = "Within a database order entries by branch, stable relation or index identity, logical key and descending commit version."
     form = "store"
     persistence = "disk"
     concurrency = "mvcc"

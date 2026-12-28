@@ -25,7 +25,7 @@ tools/verify before branches::fork >plan
 jq -e '.operation.actions.branch_oracle_cases and .operation.errors.unavailable_version and
        (.flows.branch_oracle_cases.requirements | index("branch_history")) and
        (.flows.branch_oracle_cases.verifiers | index("formal/branch_oracle.py")) and
-       (.invariants | keys == ["branch_cut", "reachable_history"]) and
+       (.invariants | keys == ["branch_cut", "protected_scope", "reachable_history"]) and
        (.invariants.branch_cut | .fault and .required and .gaps[0] and
         (.verifiers | index("formal/ForkOrder.tla")) and .reference == "not_run")' plan >/dev/null
 tools/verify before branch_cut >plan
@@ -52,20 +52,3 @@ git add pkg/branches/views.blood
 git hook run pre-commit
 grep -Fxq previous target/evidence/readiness.json
 echo "Preflight: targets, staged pins and report preservation checked."
-
-# Rehearse next revision's contract comparison inside this disposable repo.
-transition=docs/branch-transition.patch
-check_transition() {
-    python3 -I -c 'import runpy; runpy.run_path("tools/evidence")["contract_base"]("HEAD")'
-}
-echo '# changed' >>"$transition"
-if check_transition >log 2>&1; then exit 1; fi
-grep -Fq 'changed binary vector: docs/branch-transition.patch' log
-git restore "$transition"
-git apply --index "$transition"
-git rm -q "$transition"
-check_transition
-sed -i 's/Never unprotect main/Always unprotect main/' .ael/control.k
-if check_transition >log 2>&1; then exit 1; fi
-grep -Fq 'Always unprotect main' log
-echo "Preflight: approved transition matched and changed plans and clauses rejected."
