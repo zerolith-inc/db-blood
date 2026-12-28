@@ -325,10 +325,28 @@ def legacy_staging(root, files, points):
         invoke(db, action, expected)
     path = db / "log2-0/wal.v2"
     original = path.read_bytes()
+    active = db / WAL
+    clean = active.read_bytes()
+    active.write_bytes(files[WAL] + stale)
+    before = contents(db)
+    refused([sys.argv[1], db, "inspect", "replay"])
+    compare("mixed active generation before replay", contents(db), before)
+    active.write_bytes(clean)
     path.write_bytes(original + stale)
     before = contents(db)
     refused([sys.argv[1], db, "inspect", "-"])
     compare("mixed unselected generation", contents(db), before)
+    # The legacy frame starts where a current frame requires change lengths.
+    # Use the actual retired stream and the next genuine header, so checking
+    # just the directory generation or header cannot detect this mix.
+    first = int.from_bytes(original[52:56], "little")
+    size = int.from_bytes(original[first + 52:first + 56], "little")
+    assert stale[:4] == b"ZWL1" and 68 < size < len(stale)
+    for visible in (8, size - 60):
+        path.write_bytes(original[:first + 60] + stale[:visible])
+        before = contents(db)
+        refused([sys.argv[1], db, "inspect", "-"])
+        compare("legacy frame inside a torn change", contents(db), before)
     path.write_bytes(original)
     invoke(db, "inspect", cases["collect"])
     compare("valid predecessor collected", path.exists(), False)

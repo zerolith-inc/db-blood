@@ -96,6 +96,7 @@ impl.Bind(ref.flow("protected_branch_cases")) {
 
 impl.Bind(ref.decision("standalone_identity")) {
     verified_by = [
+        impl.file("append_selection_tests.blood", purpose = "Refuse detached generation and WAL names, changed selectors, stale heads and foreign heads before journal appends, including expiry writes during a checkpoint."),
         impl.file("checkpoint_files_tests.blood", purpose = "On native disk, refuse replaced log directories, renamed WALs and mixed log files before staging or collecting a checkpoint.")
     ]
 }
