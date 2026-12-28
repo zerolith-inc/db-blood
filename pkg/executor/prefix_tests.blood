@@ -1,0 +1,130 @@
+namespace executor
+
+// A single-row fetch admitted at 2 must remain available when the next
+// dispatch at 3 fails. The deadline and clock come from expiry_tests.
+priv fn fetched_seven() -> Output {
+    .Rows { tag: "SELECT 1", fields: [.{ name: "k", oid: 20 }], rows: [[.Some("7")]], path: .Heap }
+}
+
+@tag("native")
+test "completed prefix retains a fetch once even when the next dispatch expires" {
+    provide { std.sys.Clock.Test, std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        create_trial("data")?
+        let e = open_engine("data", .Recover)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(1)
+        let _ = s.query(mut e, 1, "CREATE TABLE t(k bigint); INSERT INTO t VALUES (7)")?
+        let normal = s.query(mut e, 1, "SELECT * FROM t; SELECT * FROM missing")?
+        assert normal.results.len() == 2 && normal.results[0] == fetched_seven() && normal.results[1] is .Failure(_)
+        assert s.take_completed().is_empty()
+        start_batch_clock()
+        let sql = "SELECT * FROM t; SELECT * FROM t"
+        assert (try { let _ = s.query_live(mut e, sql)?; false } catch { branches.Error.Invalid => true, _ => ? })
+        assert s.state == .Idle && s.tx == 0 && s.pending.is_none()
+        assert s.take_completed() == [fetched_seven()]
+        assert s.take_completed().is_empty()
+    }
+}
+
+@tag("native")
+test "completed prefix reports a published COMMIT before expiry" {
+    provide { std.sys.Clock.Test, std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        create_trial("data")?
+        let e = open_engine("data", .Recover)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(1)
+        let _ = s.query(mut e, 1, "CREATE TABLE t(k bigint); INSERT INTO t VALUES (7)")?
+        let pin = e.manage(1, .Pin { branch: 1, at: .Head, name: [97] })?
+        assert s.query(mut e, 1, "BEGIN; UPDATE t SET k=8")?.state == .InTrans
+        start_batch_clock()
+        let sql = "COMMIT; SELECT * FROM t"
+        assert (try { let _ = s.query_live(mut e, sql)?; false } catch { branches.Error.Invalid => true, _ => ? })
+        assert s.state == .Idle && s.tx == 0
+        assert e.manage(3, .Release(pin))? == pin + 2
+        assert s.take_completed() == [.Command("COMMIT")]
+        assert s.take_completed().is_empty()
+    }
+}
+
+@tag("native")
+test "completed prefix on resume excludes commands already returned while waiting" {
+    provide { std.sys.Clock.Test, std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        create_trial("data")?
+        let e = open_engine("data", .Recover)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(1)
+        let a = Session.new(1)
+        let _ = s.query(mut e, 1, "CREATE TABLE t(k bigint); INSERT INTO t VALUES (7)")?
+        assert a.query(mut e, 1, "BEGIN; ALTER TABLE t ADD v text")?.state == .InTrans
+        let wait = s.query(mut e, 1, "BEGIN; SELECT * FROM t; SELECT * FROM t")?
+        assert wait.waiting && wait.results == [.Command("BEGIN")]
+        assert s.take_completed().is_empty()
+        assert a.query(mut e, 1, "ROLLBACK")?.state == .Idle
+        start_batch_clock()
+        assert (try { let _ = s.resume_live(mut e)?; false } catch { branches.Error.Invalid => true, _ => ? })
+        assert s.state == .InError && s.pending.is_none()
+        assert s.take_completed() == [fetched_seven()]
+        assert s.take_completed().is_empty()
+        assert s.query(mut e, 3, "ROLLBACK")?.state == .Idle
+    }
+}
+
+@tag("native")
+test "completed prefix excludes the last command if implicit commit fails" {
+    provide { std.sys.Clock.Test, std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        create_trial("data")?
+        let e = open_engine("data", .Recover)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(1)
+        let _ = s.query(mut e, 1, "CREATE TABLE t(k bigint); INSERT INTO t VALUES (7)")?
+        let pin = e.manage(1, .Pin { branch: 1, at: .Head, name: [97] })?
+        // Enter at 0, read at 1, stage the edit at 2, fail commit at 3.
+        std.sys.Clock.Test.reset()
+        std.sys.Clock.Test.set_step(std.time.seconds(1))
+        let sql = "SELECT * FROM t; UPDATE t SET k=8"
+        assert (try { let _ = s.query_live(mut e, sql)?; false } catch { branches.Error.Invalid => true, _ => ? })
+        assert s.state == .Idle && s.tx == 0
+        assert s.take_completed() == [fetched_seven()]
+        assert e.manage(3, .Release(pin))? == pin + 1
+    }
+}
+
+@tag("native")
+test "completed prefix expires on the next call even before dispatch" {
+    provide { std.sys.Clock.Test, std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        for path in ["query", "resume", "disconnect"] {
+            create_trial(path)?
+            let e = open_engine(path, .Recover)?
+            defer transactions.Engine.close(move e)
+            let s = Session.new(1)
+            let _ = s.query(mut e, 1, "CREATE TABLE t(k bigint); INSERT INTO t VALUES (7)")?
+            start_batch_clock()
+            let sql = "SELECT * FROM t; SELECT * FROM t"
+            assert (try { let _ = s.query_live(mut e, sql)?; false } catch { branches.Error.Invalid => true, _ => ? })
+            if path == "query" { assert s.query(mut e, 3, "")?.results == [.Empty] }
+            else if path == "resume" {
+                assert (try { let _ = s.resume(mut e, 3)?; false } catch { transactions.Error.Invalid => true, _ => ? })
+            } else { s.disconnect(mut e)? }
+            assert s.take_completed().is_empty()
+        }
+    }
+}
+
+@tag("native")
+test "completed prefix keeps results in order despite rollback of a private update" {
+    provide { std.sys.Clock.Test, std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        create_trial("data")?
+        let e = open_engine("data", .Recover)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(1)
+        let _ = s.query(mut e, 1, "CREATE TABLE t(k bigint); INSERT INTO t VALUES (6)")?
+        let pin = e.manage(1, .Pin { branch: 1, at: .Head, name: [97] })?
+        std.sys.Clock.Test.reset()
+        std.sys.Clock.Test.set_step(std.time.seconds(1))
+        let sql = "UPDATE t SET k=7; SELECT * FROM t; SELECT * FROM t"
+        assert (try { let _ = s.query_live(mut e, sql)?; false } catch { branches.Error.Invalid => true, _ => ? })
+        assert s.state == .Idle && s.tx == 0
+        assert s.take_completed() == [.Command("UPDATE 1"), fetched_seven()]
+        assert e.manage(3, .Release(pin))? == pin + 1
+    }
+}

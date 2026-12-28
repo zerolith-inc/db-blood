@@ -145,6 +145,9 @@ impl.Bind(ref.component("branches")) {
 
 impl.Bind(ref.invariant("historical_views")) {
     verified_by = [
+        impl.file("formal/HistoryClock.tla", purpose = "Order explicit history selection, clock correction, restart and a new branch deadline installed after admission."),
+        impl.file("formal/HistoryClock.cfg", purpose = "Check inclusive retention, durable expiry and stale dispatch against the new deadline."),
+        impl.file("pkg/branches/managed_tests.blood", purpose = "After clock rollback, bound ordinary history by the durable time floor while rejecting future selectors."),
         impl.file("formal/RowDiff.lean", purpose = "Prove reversible edits per stable key and per full-row count under append-only NULL extension."),
         impl.file("pkg/catalog/row_diff_tests.blood", purpose = "Replay ordered changes on both sides of the same base, including changed keys, duplicates and NULLs across added columns."),
         impl.file("pkg/executor/diff_tests.blood", purpose = "Replay both ordered SQL change lists through live forks, including same-name index replacement and independent equal OIDs after collection, generated constraint names and name reuse across tables."),
@@ -160,6 +163,7 @@ impl.Bind(ref.invariant("historical_views")) {
 
 impl.Bind(ref.invariant("branch_cut")) {
     verified_by = [
+        impl.file("pkg/branches/managed_tests.blood", purpose = "Check committed decisions and conflicts across a lost WAL response, checkpoint, TTL changes, pinned reads and name reuse."),
         impl.file("pkg/executor/retention_tests.blood", purpose = "Fork during private parent DDL and keep the child schema, rows and index separate through restore."),
         impl.file("formal/ForkOrder.tla", purpose = "確定順で分岐に先行する版を継承する。"),
         impl.file("formal/Visibility.tla", purpose = "Check the value at the fork step and isolation after a parent update."),
@@ -171,7 +175,12 @@ impl.Bind(ref.invariant("branch_cut")) {
 
 impl.Bind(ref.invariant("reachable_history")) {
     verified_by = [
+        impl.file("pkg/branches/managed_tests.blood", purpose = "Check committed decisions and conflicts across a lost WAL response, checkpoint, TTL changes, pinned reads and name reuse."),
         impl.file("pkg/branches/comparison_tests.blood", purpose = "Pin the latest common base and both selected views across retirement and collection. Check independent readers and cleanup on failure."),
+        impl.file("formal/ExpiryFloor.tla", purpose = "Remember crossed deadlines across crashes and backwards clock adjustments without publishing an edit."),
+        impl.file("formal/ExpiryFloor.cfg", purpose = "Require durable admission before reply, version preservation and untimed refusal."),
+        impl.file("formal/BranchExpiry.tla", purpose = "Order TTL changes, retries, pending work and retirement with a pinned reader and descendant."),
+        impl.file("formal/BranchExpiry.cfg", purpose = "Check deadline boundaries, single retirement and progress under fair cleanup."),
         impl.file("pkg/executor/retention_tests.blood", purpose = "Reopen a local nested SQL branch twice after deleting its ancestor, releasing the pin and checkpointing beyond retention."),
         impl.file("formal/retained_index.py", purpose = "Compare indexed historical reads through release and compaction."),
         impl.file("formal/archive_gc.py", purpose = "削除直前に依存を再確認する。"),

@@ -21,6 +21,8 @@ pub linear struct Database {
     priv catalog: Catalog,
     priv ready: bool,
     priv next_reader: u64,
+    priv observed: u64,
+    priv instance: u64,
 }
 
 pub fn Database.close(move db: Database) needs { std.sys.Fs } {
@@ -35,11 +37,18 @@ pub fn Database.open(dir: str, mode: commit.Mode, tenant: types.TenantId, databa
     let blocks = journal.blocks()?
     let catalog = if blocks.is_empty() { initial() } else { decode_blocks(blocks)? }
     let tail = journal.tail()?
+    let observed = catalog.times[catalog.version]
     for data in tail {
+        if std.bytes.starts_with(data, "ZBT1") || std.bytes.starts_with(data, "ZBH1") {
+            observed = replay_clock(catalog, observed, data)?
+            continue
+        }
         let (version, time, edit) = decode_edit(data)?
+        if time < observed { fail Error.Corrupt }
+        observed = time
         try { publish(mut catalog, version, time, edit)? } catch { _ => fail Error.Corrupt }
     }
-    Database { journal: move journal, catalog: move catalog, ready: true, next_reader: 1 }
+    Database { observed, instance: std.sync.next_unique_id(), journal: move journal, catalog: move catalog, ready: true, next_reader: 1 }
 }
 
 priv fn ready(db: Database) fails { Error } {
@@ -48,7 +57,9 @@ priv fn ready(db: Database) fails { Error } {
 
 pub fn Database.heads(db: Database) -> Vec<Root> fails { Error } {
     ready(db)?
-    db.catalog.live.clone()
+    let live = db.catalog.live.clone()
+    live.retain { root => root.expires_at.is_none() }
+    live
 }
 
 pub fn Database.pins(db: Database) -> Vec<Root> fails { Error } {
@@ -79,7 +90,19 @@ priv fn prepare(c: Catalog, now: u64, command: Command) -> Edit fails { Error } 
 // borrow orders writes, branch events, reader registration and reclamation.
 pub fn Database.apply(mut db: Database, now: u64, command: Command) -> u64
     needs { std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error, Error } {
-    ready(db)?
+    db.observe(now)?
+    if now < db.observed { fail Error.Invalid }
+    match command {
+        .Fork { at, .. } | .Pin { at, .. } => observe_selector(mut db, now, at)?,
+        _ => {},
+    }
+    if command is .Fork { .. } || command is .Restore { .. } {
+        let _ = retire_due(mut db, now, now)?
+    } else if command is .Checkpoint && oldest(now) > 0 {
+        // A checkpoint alone can collect expired heads outside the inclusive
+        // history window. Each retirement precedes the checkpoint version.
+        let _ = retire_due(mut db, now, oldest(now) - 1)?
+    }
     let version = db.catalog.version + 1
     if command is .Checkpoint {
         let next = checkpoint(db.catalog, now)?
@@ -87,23 +110,71 @@ pub fn Database.apply(mut db: Database, now: u64, command: Command) -> u64
         db.ready = false
         db.journal.rotate(blocks)?
         db.catalog = move next
+        db.observed = now
     } else {
         let edit = prepare(db.catalog, now, command)?
-        validate(db.catalog, version, now, edit)?
-        let data = encode_edit(version, now, edit)?
-        db.ready = false
-        db.journal.append(data)?
-        publish(mut db.catalog, version, now, edit)?
+        append_edit(mut db, now, edit)?
     }
     db.ready = true
     version
 }
 
+priv fn append_edit(mut db: Database, now: u64, edit: Edit)
+    needs { std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error, Error } {
+    let version = db.catalog.version + 1
+    validate(db.catalog, version, now, edit)?
+    let data = encode_edit(version, now, edit)?
+    if data.len() > commit.MAX_ENTRY_SIZE { fail Error.Invalid }
+    db.ready = false
+    db.journal.append(data)?
+    publish_validated(mut db.catalog, version, now, edit)?
+    db.observed = now
+    db.ready = true
+}
+
+// A read's selector uses the supplied timestamp, including its future
+// bound. A clock correction must never reopen an already expired identity.
+priv fn selected(mut db: Database, now: u64, view: View) -> u64
+    needs { std.sys.Fs, commit.Events } fails { Error } {
+    if view is .Branch { at, .. } { observe_selector(mut db, now, at)? }
+    if now < db.observed {
+        let _ = select_cut(db.catalog, db.observed, view)?
+    }
+    select_cut(db.catalog, now, view)?
+}
+
 // Reader IDs are local to this open handle. Releasing a name cannot
 // invalidate a previously acquired view. Closing the database ends them all.
-pub fn Database.acquire(mut db: Database, now: u64, view: View) -> u64 fails { Error } {
-    ready(db)?
-    let cut = select_cut(db.catalog, now, view)?
+pub fn Database.acquire(mut db: Database, now: u64, view: View) -> u64
+    needs { std.sys.Fs, commit.Events } fails { Error } {
+    db.observe(now)?
+    let cut = selected(mut db, now, view)?
+    register(mut db, cut)?
+}
+
+pub fn Database.open_statement(mut db: Database, access: Access, now: u64) -> u64
+    needs { std.sys.Fs, commit.Events } fails { Error } {
+    if access.instance != db.instance { fail .Invalid }
+    // A local dispatch observes newly installed or crossed deadlines
+    // even when its admission timestamp no longer matches.
+    db.observe(now)?
+    if access.at != .Some(now) { fail .Invalid }
+    register_statement(mut db, access, now)?
+}
+
+pub fn Database.open_untimed(mut db: Database, access: Access, now: u64) -> u64 fails { Error } {
+    if access.at.is_some() { fail .Invalid }
+    let _ = db.untimed_statement(access.branch)?
+    register_statement(mut db, access, now)?
+}
+
+priv fn register_statement(mut db: Database, access: Access, now: u64) -> u64 fails { Error } {
+    let cut = db.current(access)?
+    if now < db.catalog.times[db.catalog.version] { fail .Invalid }
+    register(mut db, cut)?
+}
+
+priv fn register(mut db: Database, cut: u64) -> u64 fails { Error } {
     let id = db.next_reader
     if id == std.u64.MAX { fail .Unavailable }
     db.next_reader += 1
@@ -138,24 +209,22 @@ pub fn Database.scan_with(db: Database, reader: u64, lower: Vec<u8>, upper: Opti
 
 pub fn Database.diff(db: Database, left: u64, right: u64) -> Diff fails { Error } {
     ready(db)?
-    let a = find_root(db.catalog.live, left)?
-    let b = find_root(db.catalog.live, right)?
-    diff(db.catalog, db.catalog.live[a].cut, db.catalog.live[b].cut)
+    diff(db.catalog, db.head(left)?, db.head(right)?)
 }
 
 // A net diff would miss an update back to the same value. Walk the
 // revisions newer than this pinned ancestor, including tombstones.
 pub fn Database.changed(db: Database, branch: u64, reader: u64, lower: Vec<u8>, upper: Option<Vec<u8>>)
     -> bool fails { Error } {
-    db.changed_except(branch, reader, lower, upper, std.BTreeSet.new())?
+    db.changed_except(db.unbounded(branch)?, reader, lower, upper, std.BTreeSet.new())?
 }
 
 // Exclusions identify whole publications. Compaction can discard older
 // writes to their keys, so callers must check for conflicts before masking them.
-pub fn Database.changed_except(db: Database, branch: u64, reader: u64, lower: Vec<u8>, upper: Option<Vec<u8>>,
+pub fn Database.changed_except(db: Database, access: Access, reader: u64, lower: Vec<u8>, upper: Option<Vec<u8>>,
     excluded: std.BTreeSet<u64>) -> bool fails { Error } {
     let base = db.cut(reader)?
-    let at = db.catalog.live[find_root(db.catalog.live, branch)?].cut
+    let at = db.current(access)?
     while at > base {
         let i = node_index(db.catalog, at)
         at = db.catalog.nodes[i].prior
@@ -173,10 +242,14 @@ pub fn Database.changed_except(db: Database, branch: u64, reader: u64, lower: Ve
 }
 
 pub fn Database.head(db: Database, branch: u64) -> u64 fails { Error } {
-    ready(db)?
-    db.catalog.live[find_root(db.catalog.live, branch)?].cut
+    db.current(db.unbounded(branch)?)?
 }
 
 pub fn Database.latest(db: Database, branch: u64, key: Vec<u8>) -> Option<Vec<u8>> fails { Error } {
     get(db.catalog, db.head(branch)?, key)
+}
+
+
+pub fn Database.read_live(db: Database, access: Access, key: Vec<u8>) -> Option<Vec<u8>> fails { Error } {
+    get(db.catalog, db.current(access)?, key)
 }

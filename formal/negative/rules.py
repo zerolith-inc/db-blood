@@ -9,6 +9,56 @@ import shutil
 ROOT = Path(__file__).resolve().parents[1]
 # Model, changed expression, replacement, required original detector.
 RULES = [
+    ("BatchExpiry", 'Dispatch("first", "reading", now)', 'Dispatch("first", "reading", Start)', "DispatchBoundary"),
+    ("BatchExpiry", 'Dispatch("update", path, now)', 'Dispatch("update", path, Start)', "DispatchBoundary"),
+    ("BatchExpiry", 'Dispatch("waiting", "last", now)', 'Dispatch("waiting", "last", Start)', "ResumeBoundary"),
+    ("BatchExpiry", 'Commit("implicit", now)', 'Commit("implicit", Start)', "CommitBoundary"),
+    ("BatchExpiry", 'Commit("explicit", now)', 'Commit("explicit", Start)', "CommitBoundary"),
+    ("BatchExpiry", "stage' = IF stage", "stage' = IF ~Live(now) THEN \"denied\" ELSE IF stage", "PinnedResult"),
+    ("BatchExpiry", 'Live(t) == t < 2', 'Live(t) == t <= 2', "DispatchBoundary"),
+    ("BatchExpiry", 'Dispatch("last", "rereading", now)', 'Dispatch("last", "rereading", Start)', "DispatchBoundary"),
+    ("BatchExpiry", 'Commit(kind, t) ==', r'Commit(kind, t) == /\ Live(t)', "MustDecide"),
+    ("BatchExpiry", "visible' = Live(t)\n    /\\ stage' = IF visible'", "visible' = TRUE\n    /\\ stage' = IF Live(t)", "Publication"),
+    ("HistoryClock", "Max(t, floor)", "t", "Retained"),
+    ("HistoryClock", "Max(t, floor) /\\ disk' = floor'", "Max(t, floor) /\\ disk' = disk", "Durable"),
+    ("HistoryClock", "floor' = disk", "floor' = 2", "Durable"),
+    ("HistoryClock", "Max(token, floor)", "floor", "Checked"),
+    ("HistoryClock", "Max(floor, token)", "floor", "Recorded"),
+    ("HistoryClock", "floor' <= 3", "floor' < 3", "Retained"),
+    ("ExpiryFloor", "~Crossing", "TRUE", "BeforeReply"),
+    ("ExpiryFloor", "AppendFrame(<<now, 0>>)", "AppendFrame(<<now, 1>>)", "Preserve"),
+    ("ExpiryFloor", "AppendFrame(<<now, 0>>)", "AppendFrame(<<2, 0>>)", "Preserve"),
+    ("ExpiryFloor", "live' = Replay(root, wal)", "live' = root", "Durable"),
+    ("ExpiryFloor", "AppendFrame(<<live.floor, 1>>)", "AppendFrame(<<1, 1>>)", "Preserve"),
+    ("ExpiryFloor", "root' = Image(live.floor,", "root' = Image(1,", "Preserve"),
+    ("ExpiryFloor", "now # 0", "TRUE", "Boundary"),
+    ("ExpiryFloor", r"now < 2 /\ live.floor < 2", r'now < 2 /\ (live.floor < 2 \/ interrupted = "denied")', "Boundary"),
+    ("ExpiryFloor", "now # 0", "now > 1", "Boundary"),
+    ("ExpiryFloor", "Sync ==", r'Sync == /\ op # "commit"', "MustDecide"),
+    ("BranchExpiry", "write' = IF Live THEN", """write' = IF deadline = 3 /\\ Live THEN write ELSE IF Live THEN""", "MustDecide"),
+    ("BranchExpiry", "reader' = IF Live THEN",
+     """reader' = IF deadline = 3 /\\ reader = "A" THEN reader ELSE IF Live THEN""", "MustDecide"),
+    ("BranchExpiry", "    /\\ replay' = receipt", """    /\\ replay' = (IF owner = "B" THEN replay ELSE receipt)""", "MustDecide"),
+    ("BranchExpiry", "receipt' = <<op,", """receipt' = <<(IF owner = "B" THEN "clear" ELSE op),""", "MustDecide"),
+    ("BranchExpiry", "UNCHANGED <<now, owner, deadline, receipt, replay, attempts, drops,\n                         reader, descendant, cut>>",
+     """deadline' = IF Live THEN now + 2 ELSE deadline
+          /\\ UNCHANGED <<now, owner, receipt, replay, attempts, drops, reader, descendant, cut>>""", "StableDeadline"),
+    ("BranchExpiry", 'Commit ==', r'Commit == /\ (deadline # 3 \/ ~Live)', "MustDecide"),
+    ("BranchExpiry", 'Fetch ==', r'Fetch == /\ (now # 2 \/ reader # "A")', "MustDecide"),
+    ("BranchExpiry", 'Retry ==', r'Retry ==' + '\n    ' + r'/\ owner = "A"', "MustDecide"),
+    ("BranchExpiry", 'Retry ==', r'Retry ==' + '\n    ' + r'/\ receipt # <<>> /\ receipt[3]', "MustDecide"),
+    ("BranchExpiry", 'Retire(cause) ==', r'Retire(cause) ==' + '\n    ' + r'/\ owner # "B"', "MustDecide"),
+    ("BranchExpiry", "deadline' = IF Live", r"deadline' = IF Live \/ now = deadline", "PatchBoundary"),
+    ("BranchExpiry", "THEN 0 ELSE now + 2", "THEN 0 ELSE deadline + 2", "PatchBoundary"),
+    ("BranchExpiry", "deadline' = deadline\n",
+     """deadline' = IF receipt[1] = "extend" /\\ receipt[3] THEN now + 2 ELSE deadline\n""", "ReplayStable"),
+    ("BranchExpiry", 'IF owner = "A" THEN drops + 1 ELSE drops', "drops + 1", "OneRetirement"),
+    ("BranchExpiry", 'IF owner = "A" THEN "free" ELSE owner', '"free"', "FreshIdentity"),
+    ("BranchExpiry", "reader' = IF Live", "reader' = IF owner = \"A\"", "FetchBoundary"),
+    ("BranchExpiry", "write' = IF Live", "write' = IF owner = \"A\"", "WriteBoundary"),
+    ("BranchExpiry", 'cut /\\ reader # "running"', "cut", "Pinned"),
+    ("BranchExpiry", 'reader # "running" /\\ ~descendant', 'reader # "running"', "Pinned"),
+    ("BranchExpiry", 'IF cut THEN "A"', "IF cut THEN owner", "PinnedResult"),
     ("DropIndexOwner", r"held' = held \ {target}", "held' = held", "ReleaseOld"),
     ("DropIndexOwner", r'~(target = "u" /\ reader)', 'TRUE', "WaitForReader"),
     ("DropIndexOwner", "IF target = owner", "IF TRUE", "LockOwner"),
@@ -158,7 +208,7 @@ def reject_other_rules():
 
 
 if __name__ == "__main__":
-    if len(RULES) != 42 or len({r[0] for r in RULES}) != 16:
+    if len(RULES) != 88 or len({r[0] for r in RULES}) != 20:
         raise AssertionError("missing TLC mutation")
     for rule in RULES:
         reject_tla(*rule)
