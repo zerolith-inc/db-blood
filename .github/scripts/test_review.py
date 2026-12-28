@@ -1,4 +1,4 @@
-"""Run with python3 -I .github/scripts/test_review.py from the repo root."""
+"""Run with nix develop .#review -c python3 -I .github/scripts/test_review.py from the repo root."""
 import runpy
 import unittest
 
@@ -11,6 +11,24 @@ class ReviewTest(unittest.TestCase):
         contracts = review["context"]("f12c5d0^", "f12c5d0")
         for path in ("evidence", "recovery_order", "visibility"):
             self.assertIn(f".ael/{path}.k", contracts)
+
+    def test_lookup_is_bound_to_commit_and_path(self):
+        lookup = review["lookup"]
+        sha = review["git"]("rev-parse", "f12c5d0")
+        self.assertIn("blood_test", lookup(sha, "read_source", "tools/verify"))
+        self.assertIn("tools/verify:", lookup(sha, "search_source", "blood_test"))
+        self.assertNotIn("pr_review", lookup(sha, "read_source", ".ael/evidence.k"))
+        with self.assertRaises(ValueError):
+            lookup(sha, "read_source", "../.git/config")
+
+    def test_lookups_are_bounded_per_review(self):
+        handle = review["source_tools"](review["git"]("rev-parse", "f12c5d0"))
+        params = {"tool": "read_source", "arguments": {"query": "tools/verify"}}
+        with self.assertRaises(ValueError):
+            handle("item/commandExecution/requestApproval", {})
+        for _ in range(12):
+            self.assertTrue(handle("item/tool/call", params)["success"])
+        self.assertFalse(handle("item/tool/call", params)["success"])
 
     def test_result_requires_evidence(self):
         result = review["report"]
