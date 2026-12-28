@@ -32,10 +32,9 @@ priv fn append_column(mut table: catalog.Table, col: parser.Column) fails { Diag
         kind: if col.kind is .Text { .TextC } else { .Bigint } })
 }
 
-priv fn allocate_oids(mut e: transactions.Engine, tx: u64, count: u64) -> u32
-    fails { Diagnostic, transactions.Error, branches.Error } {
-    let .Some(start) = e.reserve_range(tx, catalog.oid_counter(), count)? else { fail Diagnostic { code: "54000" } }
-    if start + count > 4294967296u64 - 16384 { fail Diagnostic { code: "54000" } }
+priv fn allocate_oids(mut e: transactions.Engine, tx: u64, now: u64, count: u64) -> u32
+    needs { std.sys.Fs, commit.Events } fails { Diagnostic, transactions.Error, branches.Error, commit.Error, std.sys.IoError } {
+    let .Some(start) = e.reserve_shared(tx, now, catalog.oid_counter(), count, 4294967296u64 - 16384)? else { fail Diagnostic { code: "54000" } }
     (start + 16384).to_u32()
 }
 
@@ -98,9 +97,16 @@ priv fn relation_position(stmt: parser.Statement, at: parser.Locations) -> i32 {
     if stmt is .Index { .. } || stmt is .Add { .. } { 0 } else { at.relation }
 }
 
-priv fn execute_one(mut e: transactions.Engine, tx: u64, now: u64, stmt: parser.Statement, at: parser.Locations, path: Option<Path>)
+priv fn execute_one(mut e: transactions.Engine, tx: u64, now: u64, stmt: parser.Statement, at: parser.Locations, path: Option<Path>, origins: bool)
     -> Option<Output>
-    needs { Pglz } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    needs { Pglz, std.sys.Fs, commit.Events }
+    fails { Diagnostic, catalog.Error, transactions.Error, branches.Error, commit.Error, std.sys.IoError } {
+    if stmt is .ObjectIds(refs) {
+        e.start(tx, now)?
+        let result = object_ids(mut e, tx, refs)?
+        e.end_statement(tx)?
+        return .Some(result)
+    }
     let (name, mode) = relation(stmt)?
     // CREATE targets the default creation schema (public). Unqualified
     // references search pg_catalog first. Never bind an unsupported
@@ -124,14 +130,15 @@ priv fn execute_one(mut e: transactions.Engine, tx: u64, now: u64, stmt: parser.
         }
         e.start(tx, now)?
     }
-    let output = dispatch(mut e, tx, name, key, stmt, at, path)?
+    let output = dispatch(mut e, tx, now, name, key, stmt, at, path, origins)?
     e.end_statement(tx)?
     .Some(output)
 }
 
-priv fn dispatch(mut e: transactions.Engine, tx: u64, name: str, key: Vec<u8>, stmt: parser.Statement, at: parser.Locations, path: Option<Path>)
+priv fn dispatch(mut e: transactions.Engine, tx: u64, now: u64, name: str, key: Vec<u8>, stmt: parser.Statement, at: parser.Locations, path: Option<Path>, origins: bool)
     -> Output
-    needs { Pglz } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    needs { Pglz, std.sys.Fs, commit.Events }
+    fails { Diagnostic, catalog.Error, transactions.Error, branches.Error, commit.Error, std.sys.IoError } {
     if stmt is .Create { columns, .. } {
         let definition = catalog.Table { name: name.clone(), columns: [], indexes: [] }
         let primary = false
@@ -142,7 +149,7 @@ priv fn dispatch(mut e: transactions.Engine, tx: u64, name: str, key: Vec<u8>, s
         }
         for col in columns { append_column(mut definition, col)? }
         if e.get(tx, key)?.is_some() { fail Diagnostic { code: "42P07" } }
-        let oid = allocate_oids(mut e, tx, if primary { 2 } else { 1 })?
+        let oid = allocate_oids(mut e, tx, now, if primary { 2 } else { 1 })?
         reserve(mut e, tx, name, true, oid)?
         if primary { reserve_primary(mut e, tx, name, oid + 1)? }
         put(mut e, tx, key, .Some(catalog.encode(definition)?))?
@@ -160,7 +167,7 @@ priv fn dispatch(mut e: transactions.Engine, tx: u64, name: str, key: Vec<u8>, s
                 fail Diagnostic { code: "23502", schema: "public", table: name.clone(), column: col.name.clone() }
             }
             if col.primary {
-                let oid = allocate_oids(mut e, tx, 1)?
+                let oid = allocate_oids(mut e, tx, now, 1)?
                 reserve_primary(mut e, tx, name, oid)?
             }
             put(mut e, tx, key, .Some(catalog.encode(schema)?))?
@@ -172,7 +179,7 @@ priv fn dispatch(mut e: transactions.Engine, tx: u64, name: str, key: Vec<u8>, s
                 fail Diagnostic { code: if field == "ctid" || field == "tableoid" { "0A000" } else { "42704" } }
             }
             let idx = catalog.Index { name: idx_name.clone(), column: column(schema, field, 0)? }
-            let oid = allocate_oids(mut e, tx, 1)?
+            let oid = allocate_oids(mut e, tx, now, 1)?
             reserve(mut e, tx, idx_name, false, oid)?
             let data = records(mut e, tx, schema, .None, .Heap, at)?
             for row in data { post(mut e, tx, schema, idx, row, true)? }
@@ -182,7 +189,7 @@ priv fn dispatch(mut e: transactions.Engine, tx: u64, name: str, key: Vec<u8>, s
             put(mut e, tx, data_key, .Some(definition))?
             .Command("CREATE INDEX")
         },
-        .Select { predicate, order, .. } => select_rows(mut e, tx, schema, predicate, order, plan.path, at)?,
+        .Select { predicate, order, .. } => select_rows(mut e, tx, schema, predicate, order, plan.path, at, origins)?,
         .Insert { rows, .. } => insert_rows(mut e, tx, schema, plan.writes, rows, at)?,
         .Update { column: field, value, predicate, .. } =>
             modify(mut e, tx, schema, plan.writes, predicate, .Some(.{ column: field.clone(), value: value.clone() }), at)?,

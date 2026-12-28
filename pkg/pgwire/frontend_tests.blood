@@ -1,0 +1,87 @@
+namespace pgwire
+
+// PostgreSQL 18.7, protocol 3.0, client_encoding=UTF8. Every cut inside
+// a message (including the length word and a UTF-8 character) needs more data.
+priv fn check_frontend(input: [u8], size: u64, expected: Frontend)
+    needs { std.r#test.Asserts } fails { InputError } {
+    for end in 0..size {
+        assert decode(input[..end])? is .None
+    }
+    for end in size..input.len() + 1 {
+        let .Some(pair) = decode(input[..end])? else { fail InputError.Invalid }
+        let (message, consumed) = pair
+        assert message == expected && consumed == size
+    }
+}
+
+test "pipelined empty Query, UTF-8 multi-statement Query and Terminate consume one frame at a time" {
+    let bytes = std.text.from_hex("510000000500510000001b53454c4543542027e78cab273b2053454c4543542031005800000004")?
+    check_frontend(bytes, 6, .Query(""))?
+    check_frontend(bytes[6..], 28, .Query("SELECT '猫'; SELECT 1"))?
+    check_frontend(bytes[34..], 5, .Terminate)?
+}
+
+test "a multi-byte length includes its own four bytes and excludes the tag" {
+    let sql = std.text.repeat(" ", 251)
+    let bytes: Vec<u8> = ['Q', 0, 0, 1, 0]
+    bytes.push_str(sql)
+    bytes.push(0)
+    check_frontend(bytes, 257, .Query(sql))?
+}
+
+test "other tags preserve binary payloads and empty messages" {
+    let bytes: Vec<u8> = ['B', 0, 0, 0, 7, 0, 255, 0, 'S', 0, 0, 0, 4]
+    check_frontend(bytes, 8, .Other('B', [0, 255, 0]))?
+    check_frontend(bytes[8..], 5, .Other('S', []))?
+}
+
+test "PostgreSQL consumes the whole Terminate message even with trailing data" {
+    check_frontend(['X', 0, 0, 0, 5, 'x', 'Q'], 6, .Terminate)?
+}
+
+test "invalid lengths fail at the header before waiting for a body" {
+    assert (try decode(['Q', 0, 0, 0, 3])) is .Err(InputError.Invalid)
+    assert (try decode(['B', 0, 0, 0, 0])) is .Err(InputError.Invalid)
+    assert (try decode(['Q', 255, 255, 255, 255])) is .Err(InputError.Invalid)
+    // PQ_LARGE_MESSAGE_LIMIT for Query and PQ_SMALL_MESSAGE_LIMIT for Terminate.
+    assert decode(['Q', 0x3f, 255, 255, 254])? is .None
+    assert (try decode(['Q', 0x3f, 255, 255, 255])) is .Err(InputError.Invalid)
+    assert decode(['X', 0, 0, 0x27, 0x10])? is .None
+    assert (try decode(['X', 0, 0, 0x27, 0x11])) is .Err(InputError.Invalid)
+}
+
+test "malformed Query bodies consume exactly one frame and preserve the next Query" {
+    // PostgreSQL reports 08P01 for missing terminators or trailing bytes.
+    assert (try decode(['Q', 0, 0, 0, 4])) is .Err(InputError.Body(5))
+    assert (try decode(['Q', 0, 0, 0, 5, 255])) is .Err(InputError.Body(6))
+    let extra: Vec<u8> = ['Q', 0, 0, 0, 7, 'x', 0, 0, 'Q', 0, 0, 0, 5, 0]
+    assert decode(extra[..7])? is .None
+    assert (try decode(extra)) is .Err(InputError.Body(8))
+    check_frontend(extra[8..], 6, .Query(""))?
+    // UTF-8 errors before the first terminator take precedence (22021).
+    let bad: Vec<u8> = ['Q', 0, 0, 0, 6, 255, 0, 'Q', 0, 0, 0, 5, 0]
+    assert decode(bad[..6])? is .None
+    assert (try decode(bad)) is .Err(InputError.Encoding(7))
+    check_frontend(bad[7..], 6, .Query(""))?
+    assert (try decode(['Q', 0, 0, 0, 7, 255, 0, 'x'])) is .Err(InputError.Encoding(8))
+    assert (try decode(['Q', 0, 0, 0, 7, 'x', 0, 255])) is .Err(InputError.Body(8))
+}
+
+test "small message lengths are bounded before receiving the payload" {
+    for tag in std.bytes.of_str("CDEHSXcf") {
+        assert decode([tag, 0, 0, 0x27, 0x10])? is .None
+        assert (try decode([tag, 0, 0, 0x27, 0x11])) is .Err(InputError.Invalid)
+    }
+    for tag in std.bytes.of_str("BPQFd") {
+        assert decode([tag, 0, 0, 0x27, 0x11])? is .None
+        assert (try decode([tag, 0x3f, 255, 255, 255])) is .Err(InputError.Invalid)
+    }
+}
+
+test "unknown post-startup tags fail before reading the length" {
+    // PostgreSQL 18.7 emits FATAL 08P01 even with only a tag available.
+    for tag in std.bytes.of_str("?p") {
+        assert (try decode([tag])) is .Err(InputError.UnknownTag)
+        assert (try decode([tag, 0, 0, 0, 4])) is .Err(InputError.UnknownTag)
+    }
+}

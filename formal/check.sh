@@ -24,6 +24,7 @@ lean -DwarningAsError=true HistoryWindow.lean
 lean -DwarningAsError=true Compaction.lean
 lean -DwarningAsError=true Changes.lean
 lean -DwarningAsError=true RetainedIndex.lean
+lean -DwarningAsError=true DataRow.lean
 alloy6 exec -q -t none -o "$work/masking" -c '*' Masked.als
 jq -e '.commands |
     (.Witness.solution | length) == 1 and
@@ -47,7 +48,7 @@ python3 -I wake.py
 python3 -I register.py
 
 # Keep TLC state, crash traces and generated modules out of the checkout.
-for model in Visibility Transaction SavepointWaiters Retention Extended Portals ForkOrder RecoveryOrder Quorum Admission Review Budget Outcome ForkRecovery AuthorityRetry RequestRecovery; do
+for model in Visibility Transaction AllocationOrder CounterRead SavepointWaiters Retention Extended Portals ForkOrder RecoveryOrder Quorum Admission Review Budget Outcome ForkRecovery AuthorityRetry RequestRecovery; do
     cp "$model.tla" "$model.cfg" "$work"
     (
         cd "$work"
@@ -55,6 +56,21 @@ for model in Visibility Transaction SavepointWaiters Retention Extended Portals 
         grep -Fxq 'Model checking completed. No error has been found.' "$model.log"
         echo "TLC checked $model"
     )
+done
+
+# Require each allocation schedule even when all invariants pass.
+for witness in early late reverse reuse 'durable retry' conflict; do
+    grep -Fxq "\"$witness\"" "$work/AllocationOrder.log" || {
+        echo "Missing AllocationOrder witness: $witness" >&2
+        exit 1
+    }
+done
+
+for witness in 'active observer' 'aborted observer' 'covered deletion' 'covered update' 'adjacent change' 'exclusive end' 'earlier snapshot' 'intermediate snapshot'; do
+    grep -Fxq "\"$witness\"" "$work/CounterRead.log" || {
+        echo "Missing CounterRead witness: $witness" >&2
+        exit 1
+    }
 done
 
 for witness in 'crash before sync' 'original after reuse' 'checkpoint plus WAL' 'occupied after release' 'changed payload'; do

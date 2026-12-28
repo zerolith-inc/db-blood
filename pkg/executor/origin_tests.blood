@@ -1,0 +1,168 @@
+namespace executor
+
+@tag("native")
+test "regclass expressions and source columns share stable object IDs across ALTER and restart" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let first = 0u32
+        let second = 0u32
+        let sql = "SELECT 'a'::regclass::oid AS a, 'b'::regclass::oid AS b"
+        {
+            let e = open_engine("data", .Create)?
+            defer transactions.Engine.close(move e)
+            let s = Session.new(0)
+            s.describe_sources()
+            let _ = s.execute(mut e, 1, "CREATE TABLE a(k bigint,v text); CREATE TABLE b(k bigint)", .Heap)?
+            let .Rows { fields: left, .. } = s.execute(mut e, 2, "SELECT * FROM a", .Heap)?.results[0] else { fail NotFound {} }
+            let .Rows { fields: right, .. } = s.execute(mut e, 2, "SELECT * FROM b", .Heap)?.results[0] else { fail NotFound {} }
+            first = left[0].table_oid
+            second = right[0].table_oid
+            assert first >= 16384 && second >= 16384 && first != second
+            assert left[0].number == 1 && left[1].number == 2 && left[1].table_oid == first
+            let ids = s.execute(mut e, 3, sql, .Heap)?
+            assert ids.results == [.Rows { fields: [.{ name: "a", oid: 26 }, .{ name: "b", oid: 26 }],
+                rows: [[.Some("$first"), .Some("$second")]], tag: "SELECT 1", path: .Heap }]
+            let _ = s.execute(mut e, 4, "BEGIN; CREATE TABLE absent(x text); ROLLBACK; ALTER TABLE a ADD col bigint", .Heap)?
+            let missing = s.execute(mut e, 5, "SELECT 'absent'::regclass::oid AS x", .Heap)?
+            assert missing.results == [.Failure(.{ code: "42P01", position: 8 })]
+        }
+        let e = open_engine("data", .Recover)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        s.describe_sources()
+        let .Rows { fields, .. } = s.execute(mut e, 6, "SELECT * FROM a", .Heap)?.results[0] else { fail NotFound {} }
+        assert fields.len() == 3 && fields[2].table_oid == first && fields[2].number == 3
+        let .Rows { rows, .. } = s.execute(mut e, 7, sql, .Heap)?.results[0] else { fail NotFound {} }
+        assert rows == [[.Some("$first"),.Some("$second")]]
+        let _ = s.execute(mut e, 8, "CREATE TABLE c(v text)", .Heap)?
+        let .Rows { fields: added, .. } = s.execute(mut e, 9, "SELECT * FROM c", .Heap)?.results[0] else { fail NotFound {} }
+        assert added[0].table_oid != first && added[0].table_oid != second
+    }
+}
+
+@tag("native")
+test "catalog casts preserve alias, type and expression boundaries" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        s.describe_sources()
+        let _ = s.query(mut e, 1, "CREATE TABLE abc(k bigint PRIMARY KEY)")?
+        let reply = s.query(mut e, 2, "SELECT ' ABC '::regclass::oid AS x, 'abc_pkey'::regclass::oid AS y")?
+        let .Rows { fields, rows, .. } = reply.results[0] else { fail NotFound {} }
+        assert fields == [.{ name: "x", oid: 26 }, .{ name: "y", oid: 26 }]
+        assert rows.len() == 1 && rows[0][0].is_some() && rows[0][1].is_some() && rows[0][0] != rows[0][1]
+        for other in ["SELECT 'abc'::regclass::oid AS a WHERE false", "SELECT 'abc'::regclass::oid AS a, 1",
+            "SELECT 'abc'::regclass::oid[] AS a", "SELECT 'abc'::regclass::text AS a", "SELECT 'abc'::regclass::oid AS a LIMIT 0"] {
+            assert parser.batch(other)? == [.Unsupported]
+        }
+    }
+}
+
+@tag("native")
+test "regclass uses PostgreSQL identifier whitespace and UTF-8 byte limits without aborting earlier writes" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        s.describe_sources()
+        // PostgreSQL 18.7: compare the cast to the source OID of the stored name.
+        let a = std.text.repeat("a", 63)
+        let prefix = std.text.repeat("a", 62)
+        let cats = std.text.repeat("猫", 21)
+        for (table, expr, stored) in [
+            ("t", "E'\\013t'", "t"),
+            ("${a}a", "'${a}a'", a),
+            ("${prefix}猫", "'${prefix}猫'", prefix),
+            ("${cats}猫", "'${cats}猫'", cats),
+            ("É猫T", "E' \\t\\013É猫T\\r\\n\\f\\013 '", "É猫t"),
+            // U+3000 belongs to the identifier.
+            ("　t", "'　t'", "　t"),
+        ] {
+            assert s.query(mut e, 1, "CREATE TABLE $table(k bigint)")?.results == [.Command("CREATE TABLE")]
+            let reply = s.query(mut e, 1, "INSERT INTO $table VALUES(9); SELECT ${expr}::regclass::oid AS x")?
+            let .Rows { fields, rows, .. } = s.query(mut e, 1, "SELECT * FROM $stored")?.results[0] else { fail NotFound {} }
+            let oid = fields[0].table_oid
+            assert reply.state is .Idle
+            assert reply.results == [.Command("INSERT 0 1"),
+                .Rows { fields: [.{ name: "x", oid: 26 }], rows: [[.Some("$oid")]], tag: "SELECT 1", path: .Heap }]
+            assert oid >= 16384 && rows == [[.Some("9")]]
+        }
+        let missing = std.text.repeat("b", 64)
+        let failed = s.query(mut e, 4, "INSERT INTO t VALUES(10); SELECT '$missing'::regclass::oid AS x")?
+        assert failed.state is .Idle && failed.results == [.Command("INSERT 0 1"), .Failure(.{ code: "42P01", position: 34 })]
+        let .Rows { rows, .. } = s.query(mut e, 5, "SELECT * FROM t")?.results[0] else { fail NotFound {} }
+        assert rows == [[.Some("9")]]
+    }
+}
+
+@tag("native")
+test "resolve every regclass before applying the PostgreSQL target list limit" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        s.describe_sources()
+        let _ = s.query(mut e, 1, "CREATE TABLE a(k bigint)")?
+        let cols = std.text.repeat("'a'::regclass::oid AS x,", 1664)
+        let .Rows { fields, rows, .. } = s.query(mut e, 2, "SELECT ${cols[..cols.len()-1]}")?.results[0] else { fail NotFound {} }
+        assert fields.len() == 1664 && rows[0].len() == 1664
+        for (name, code, position) in [("a","54011",0i32),("missing","42P01",39969)] {
+            let q = "INSERT INTO a VALUES(9); SELECT $cols'${name}'::regclass::oid AS x"
+            let reply = s.query(mut e, 3, q)?
+            assert reply.state is .Idle && reply.results == [.Command("INSERT 0 1"), .Failure(.{ code: code.clone(), position })]
+        }
+        let .Rows { rows: after, .. } = s.query(mut e, 4, "SELECT * FROM a")?.results[0] else { fail NotFound {} }
+        assert after.is_empty()
+    }
+}
+
+@tag("native")
+test "rolled back source OIDs cannot alias a fresh relation even across restart" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let ids: Set<u32> = Set.new()
+        for mode in [commit.Mode.Create, commit.Mode.Recover] {
+            let e = open_engine("data", mode)?
+            defer transactions.Engine.close(move e)
+            let s = Session.new(0)
+            s.describe_sources()
+            for _ in 0..2 {
+                let answer = s.query(mut e, 1, "BEGIN; CREATE TABLE gone(k bigint); SELECT * FROM gone; SELECT 'gone'::regclass::oid AS x; ROLLBACK")?
+                let .Rows { fields, .. } = answer.results[2] else { fail NotFound {} }
+                let .Rows { rows, .. } = answer.results[3] else { fail NotFound {} }
+                let oid = fields[0].table_oid
+                assert oid >= 16384 && rows == [[.Some("$oid")]] && ids.insert(oid)
+                assert s.query(mut e, 1, "SELECT * FROM gone")?.results == [.Failure(.{ code: "42P01", position: 15 })]
+            }
+        }
+    }
+}
+
+@tag("native")
+@tag("faults")
+test "a sync failure during object allocation never exposes an uncommitted table" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        {
+            let e = open_engine("data", .Create)?
+            defer transactions.Engine.close(move e)
+            let s = Session.new(0)
+            let _ = std.sim.Disk.run(.Cut { at: 2, before: true })?
+            let failed = try {
+                let _ = s.query(mut e, 1, "BEGIN; CREATE TABLE hidden(k bigint); SELECT * FROM hidden")?
+                false
+            } catch { commit.Error.Unknown => true, _ => ? }
+            assert failed
+            assert s.query(mut e, 2, "COMMIT")?.results == [.Command("ROLLBACK")]
+        }
+        let _ = std.sim.Disk.run(.Cut { at: 0, before: false })?
+        let e = open_engine("data", .Recover)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        assert s.query(mut e, 3, "SELECT * FROM hidden")?.results == [.Failure(.{ code: "42P01", position: 15 })]
+    }
+}

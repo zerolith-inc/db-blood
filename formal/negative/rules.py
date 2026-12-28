@@ -42,6 +42,22 @@ RULES = [
      "main = 0 /\\ valid /\\ winner = 0", "Fresh"),
     ("Transaction", "result' = <<result[1], cut[2], own>>",
      "result' = <<result[1], committed[2], own>>", "StatementView"),
+    ("CounterRead", 'observer = "active" /\\ Visible', 'FALSE', "NoCycle"),
+    ("CounterRead", """observer' = "commit" /\\ Visible""", 'FALSE', "NoCycle"),
+    ("CounterRead", """observer' = "commit" /\\ Visible""", 'Visible', "SelfOnly"),
+    ("CounterRead", "Relevant(Counter) \\subseteq skip",
+     r'(Relevant(Counter) \ {i \in kept : log[i] = "delete"}) \subseteq skip', "NoLostConflict"),
+    ("CounterRead", "THEN skip \\cup {Len(log')}", 'THEN skip', "SelfOnly"),
+    ("CounterRead", "Relevant(Span) \\subseteq mask", "Relevant(Counter) \\subseteq mask", "NoLostConflict"),
+    ("AllocationOrder", "Max(high, live) + 1", "high + 1", "Disjoint"),
+    ("AllocationOrder", "Max(high, live) + 1", 'Max(IF mode = "RR" THEN Cut ELSE high, live) + 1', "Disjoint"),
+    ("AllocationOrder", "Max(high, ticket[t])", "ticket[t]", "PrivateBatch"),
+    ("AllocationOrder", "1..Cut", "1..Len(rows)", "FixedView"),
+    ("AllocationOrder", 'IF mode = "OID" THEN next ELSE high', "high", "SharedDurable"),
+    ("AllocationOrder", "high' = high\n", """high' = IF mode = "OID" THEN 0 ELSE high\n""", "SharedDurable"),
+    ("AllocationOrder", "<<ticket[t], high,", '<<IF mode = "OID" THEN high ELSE ticket[t], high,', "SameStatement"),
+    ("AllocationOrder", "Blocked(t) == mode", "Blocked(t) == FALSE /\\ mode", "Dependency"),
+    ("AllocationOrder", "Stale == mode", "Stale == FALSE /\\ mode", "Dependency"),
     ("Visibility", 'delta = "delete" -> "none"', 'delta = "delete" -> base', "DeleteHidesBase"),
 ]
 
@@ -136,7 +152,7 @@ def reject_other_rules():
 
 
 if __name__ == "__main__":
-    if len(RULES) != 23 or len({r[0] for r in RULES}) != 13:
+    if len(RULES) != 38 or len({r[0] for r in RULES}) != 15:
         raise AssertionError("missing TLC mutation")
     for rule in RULES:
         reject_tla(*rule)
