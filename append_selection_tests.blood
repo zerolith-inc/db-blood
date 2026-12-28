@@ -1,0 +1,147 @@
+namespace zerolith
+
+@tag("live")
+test "append selection keeps every acknowledged entry through restart after a log rename" {
+    provide { std.sys.Host, commit.Silent } {
+        let database: types.DatabaseId = .{ bytes: [2; 16] }
+        for rename in [false, true] {
+            let tmp = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let root = tmp.path()
+            let log = "$root/log2-0"
+            let saved = "$root/log2-77"
+            let acknowledged = {
+                let journal = commit.Journal.open(root, .Create, database)?
+                defer commit.Journal.close(move journal)
+                journal.append([7])?
+                if rename {
+                    std.sys.Fs.rename(log, saved)?
+                    std.sys.Fs.create_dir(log)?
+                    for name in ["head.v2", "wal.v2"] {
+                        std.sys.Fs.write("$log/$name", std.sys.Fs.read("$saved/$name")?)?
+                    }
+                }
+                let ok = try { journal.append([8])?; true } catch { commit.Error.Corrupt => false, _ => ? }
+                if !ok {
+                    for name in ["head.v2", "wal.v2"] {
+                        assert std.sys.Fs.read("$log/$name")? == std.sys.Fs.read("$saved/$name")?
+                    }
+                }
+                ok
+            }
+            if rename {
+                let refused = try {
+                    let wrong = commit.Journal.open(root, .Recover, database)?
+                    commit.Journal.close(move wrong)
+                    false
+                } catch { commit.Error.Corrupt => true, _ => ? }
+                assert refused
+                for name in ["head.v2", "wal.v2"] {
+                    assert std.sys.Fs.read("$log/$name")? == std.sys.Fs.read("$saved/$name")?
+                }
+                // Undo the injected displacement only after verifying that
+                // recovery refused both copies without collecting either.
+                std.sys.Fs.remove_tree(log)?
+                std.sys.Fs.rename(saved, log)?
+            }
+            let recovered = commit.Journal.open(root, .Recover, database)?
+            defer commit.Journal.close(move recovered)
+            if acknowledged { assert recovered.tail()? == [[7], [8]] }
+            else { assert recovered.tail()? == [[7]] }
+            assert acknowledged == !rename
+        }
+    }
+}
+
+@tag("live")
+test "append selection rejects a foreign head before checkpoint clock and expiry writes" {
+    provide { std.sys.Host, commit.Silent } {
+        let other = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move other)
+        let foreign = commit.Journal.open(other.path(), .Create, .{ bytes: [3; 16] })?
+        defer commit.Journal.close(move foreign)
+        let replacement = std.sys.Fs.read(other.join("log2-0/head.v2")?)?
+        for fault in ["intact", "clock", "retirement"] {
+            let tmp = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let root = tmp.path()
+            let db = branches.Database.open(root, .Create, .{ bytes: [2; 16] })?
+            defer branches.Database.close(move db)
+            let fork = branches.Action.Fork { branch: 0, at: .Head, name: "due", ttl: .Some(10) }
+            assert db.request(10, .{ principal: "a" }, "new", fork)?.version == 1
+            if fault == "intact" {
+                assert db.apply(90000, .Checkpoint)? == 3
+                continue
+            }
+            if fault == "retirement" { db.observe(20)? }
+            let wal_bytes = std.sys.Fs.read("$root/log2-0/wal.v2")?
+            let current = std.sys.Fs.read("$root/current.v3")?
+            let head = "$root/log2-0/head.v2"
+            std.sys.Fs.write(head, replacement)?
+            let refused = try { let _ = db.apply(90000, .Checkpoint)?; false } catch {
+                branches.Error.Unavailable => fault == "clock",
+                commit.Error.Corrupt => fault == "retirement",
+                _ => ?
+            }
+            assert refused
+            assert std.sys.Fs.read(head)? == replacement
+            assert std.sys.Fs.read("$root/log2-0/wal.v2")? == wal_bytes
+            assert std.sys.Fs.read("$root/current.v3")? == current
+            assert !std.sys.Fs.exists("$root/log2-1")?
+        }
+    }
+}
+
+@tag("live")
+test "append selection checks each name and the exact selector and head before writing" {
+    provide { std.sys.Host, commit.Silent } {
+        let database: types.DatabaseId = .{ bytes: [2; 16] }
+        let other = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move other)
+        let alternate = commit.Journal.open(other.path(), .Create, database)?
+        defer commit.Journal.close(move alternate)
+        alternate.rotate([[1, 0, 0, 0, 0, 0, 0, 0, 9]])?
+        for fault in ["directory", "wal", "selector", "head", "length"] {
+            let tmp = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let root = tmp.path()
+            let journal = commit.Journal.open(root, .Create, database)?
+            defer commit.Journal.close(move journal)
+            journal.rotate([[1, 0, 0, 0, 0, 0, 0, 0, 7]])?
+            let dir = "$root/log2-1"
+            let selector = "$root/current.v3"
+            let path = "$dir/wal.v2"
+            let head = "$dir/head.v2"
+            let initial = std.sys.Fs.read(head)?
+            journal.append([7])?
+            let original = std.sys.Fs.read(path)?
+            if fault == "directory" {
+                std.sys.Fs.rename(dir, "$root/saved")?
+                std.sys.Fs.create_dir(dir)?
+                std.sys.Fs.rename("$root/saved/wal.v2", path)?
+                std.sys.Fs.rename("$root/saved/head.v2", head)?
+            }
+            if fault == "wal" {
+                std.sys.Fs.rename(path, "$root/saved")?
+                std.sys.Fs.write(path, original)?
+            }
+            if fault == "selector" {
+                // Same database and generation, different history, written in place.
+                std.sys.Fs.write(selector, std.sys.Fs.read(other.join("current.v3")?)?)?
+            }
+            if fault == "head" { std.sys.Fs.write(head, initial)? }
+            if fault == "length" { std.sys.Fs.write(path, [])? }
+            let current = std.sys.Fs.read(selector)?
+            let before = std.sys.Fs.read(head)?
+            let named = std.sys.Fs.read(path)?
+            let refused = try { journal.append([8])?; false } catch { commit.Error.Corrupt => true, _ => ? }
+            assert refused
+            assert (try journal.tail()) is .Err(commit.Error.Unavailable)
+            assert std.sys.Fs.read(selector)? == current
+            assert std.sys.Fs.read(head)? == before
+            assert std.sys.Fs.read(path)? == named
+            if fault == "wal" { assert std.sys.Fs.read("$root/saved")? == original }
+            if fault == "directory" { assert !std.sys.Fs.exists("$root/saved/head.v2")? }
+        }
+    }
+}
