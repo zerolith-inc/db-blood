@@ -1,0 +1,97 @@
+namespace parser
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Bigint, Text }
+
+@derive(Eq, Show)
+pub struct Column { name: str, kind: Kind, primary: bool = false, required: bool = false }
+
+@derive(Eq, Show)
+pub enum Literal { Null, Integer(i64), String(str) }
+
+@derive(Eq, Show)
+pub struct Equality { column: str, value: Literal }
+
+@derive(Eq, Show)
+pub enum Statement {
+    Create { table: str, columns: Vec<Column> }
+    Index { name: str, table: str, column: str }
+    Add { table: str, column: Column }
+    Insert { table: str, rows: Vec<Vec<Literal>> }
+    Update { table: str, column: str, value: Literal, predicate: Option<Equality> }
+    Delete { table: str, predicate: Option<Equality> }
+    Select { table: str, predicate: Option<Equality>, order: Option<str> }
+    Begin
+    Commit
+    Rollback
+    Unsupported
+}
+
+// Syntax errors reject the Query before execution. Preserve the position
+// of an unsupported statement in a valid batch for ordered execution.
+pub fn batch(sql: str) -> Vec<Statement> needs { PgQuery } fails { Error } {
+    let json = parse(sql)?
+    let .Ok(root) = try std.json.Value.parse(json) else { fail .InvalidResult }
+    let .Ok(nodes) = try root.get("stmts") else { fail .InvalidResult }
+    if !nodes.is_array() { fail .InvalidResult }
+    let out: Vec<Statement> = []
+    for i in 0..nodes.len() {
+        let .Ok(item) = try nodes.at(i) else { fail .InvalidResult }
+        let .Ok(stmt) = try item.get("stmt") else { fail .InvalidResult }
+        let decoded: Option<Statement> = try statement(stmt)
+        out.push(decoded ?? Statement.Unsupported)
+    }
+    out
+}
+
+// The AST comes only from the pinned grammar. For each supported node
+// require all fields to be understood, including nested clauses.
+priv fn fields(node: std.json.Value, allowed: [str]) fails { NotFound } {
+    let .Object { keys, .. } = node else { fail NotFound {} }
+    for i in 0..keys.len() {
+        let known = for key in allowed {
+            if key == keys.get(i) { break true }
+        } else { false }
+        if !known { fail NotFound {} }
+    }
+}
+
+priv fn text(node: std.json.Value, key: str) -> str fails { NotFound } {
+    node.get(key)?.as_str() ?? fail NotFound {}
+}
+
+priv fn one(nodes: std.json.Value) -> std.json.Value fails { NotFound } {
+    if nodes.len() != 1 { fail NotFound {} }
+    nodes.at(0)?
+}
+
+priv fn relation(node: std.json.Value) -> str fails { NotFound } {
+    fields(node, ["relname", "inh", "relpersistence", "location"])?
+    if text(node, "relpersistence")? != "p" || node.get("inh")?.as_bool() != .Some(true) { fail NotFound {} }
+    text(node, "relname")?
+}
+
+priv fn statement(node: std.json.Value) -> Statement fails { NotFound } {
+    if (try node.get("TransactionStmt")) is .Ok(tx) {
+        fields(tx, ["kind", "location"])?
+        let kind = text(tx, "kind")?
+        if kind == "TRANS_STMT_BEGIN" || kind == "TRANS_STMT_START" { return .Begin }
+        if kind == "TRANS_STMT_COMMIT" { return .Commit }
+        if kind == "TRANS_STMT_ROLLBACK" { return .Rollback }
+        fail NotFound {}
+    }
+    if (try node.get("SelectStmt")) is .Ok(query) { return select_rows(query)? }
+    if (try node.get("InsertStmt")) is .Ok(insert) { return insert_rows(insert)? }
+    if (try node.get("DeleteStmt")) is .Ok(del) {
+        fields(del, ["relation", "whereClause"])?
+        return .Delete { table: relation(del.get("relation")?)?, predicate: predicate(del)? }
+    }
+    if (try node.get("UpdateStmt")) is .Ok(update) {
+        fields(update, ["relation", "targetList", "whereClause"])?
+        let target = one(update.get("targetList")?)?.get("ResTarget")?
+        fields(target, ["name", "val", "location"])?
+        return .Update { table: relation(update.get("relation")?)?, column: text(target, "name")?,
+            value: literal(target.get("val")?)?, predicate: predicate(update)? }
+    }
+    ddl(node)?
+}
