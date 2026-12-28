@@ -1,0 +1,57 @@
+namespace host
+
+@tag("live")
+test "archive selector refuses to report an unsynced rename" {
+    provide { std.sys.Host, runtime.LocalObjects, commit.Silent } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let source = tmp.join("source")?
+        let objects = tmp.join("objects")?
+        std.sys.Fs.create_dir_mode(source, 0o700)?
+        std.sys.Fs.create_dir_mode(objects, 0o700)?
+        let tenant: types.TenantId = .{ bytes: [1; 16] }
+        let database: types.DatabaseId = .{ bytes: [2; 16] }
+        let path = "$objects/selected"
+        let empty = branches.Database.open(source, .Create, tenant, database)?
+        branches.Database.close(move empty)
+        let old = archive(source, objects, tenant, database, .None)?
+        let prior = std.sys.Fs.read(path)?
+        {
+            let db = branches.Database.open(source, .Recover, tenant, database)?
+            defer branches.Database.close(move db)
+            assert db.apply(1, .Write { branch: 0, changes: [.{ key: [1], value: .Some([10]) }] })? == 1
+        }
+        let next = archive(source, objects, tenant, database, .Some(old.token))?
+        let record = std.sys.Fs.read(path)?
+        assert next.token != old.token && record != prior
+        // Replay the last rename with two real records. Closing the publisher
+        // descriptor releases its lock without syncing the directory.
+        let busy = {
+            let publisher = std.sys.Fs.open(objects, .ReadNonBlockNoFollow)?
+            defer std.sys.Fs.close_quiet(move publisher)
+            std.sys.Fs.lock(publisher, .ExclusiveNonBlocking)?
+            std.sys.Fs.rename(path, "$objects/staged")?
+            std.sys.Fs.write_durable(path, prior, .Stable)?
+            std.sys.Fs.rename("$objects/staged", path)?
+            let blocked = try { let _ = selected(objects, tenant, database)?; false } catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => true, _ => ?
+            }
+            assert std.sys.Fs.read(path)? == record
+            blocked
+        }
+        let parent = std.sys.Fs.stat(objects)?
+        let rejected = provide { ParentSyncFault(parent) } {
+            try { let _ = selected(objects, tenant, database)?; false } catch {
+                std.sys.IoError { kind: .Other { code }, .. } if code == std.os.EIO => true,
+                _ => ?
+            }
+        }
+        assert std.sys.Fs.read(path)? == record
+        assert (busy, rejected) == (true, true)
+        let .Some(retry) = selected(objects, tenant, database)? else { fail commit.Error.Corrupt }
+        assert retry.token == next.token && retry.point.position == 1
+        assert retry.point.wal.key == next.point.wal.key
+        assert std.sys.Fs.read(retry.point.wal.key)? == std.sys.Fs.read("$source/log-0/wal")?
+        assert std.sys.Fs.read(path)? == record
+    }
+}
