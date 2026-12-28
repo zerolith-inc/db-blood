@@ -21,7 +21,7 @@ frames = runpy.run_path(str(Path(__file__).with_name("simple_frames.py")))
 complete, string = frames["complete"], frames["string"]
 IDLE = (b"Z", b"I")
 ACTIVE = (b"Z", b"T")
-UNSUPPORTED = (b"E", [b"C0A000"])
+FAILED = (b"Z", b"E")
 
 # Session, stage, SQL, expected ParameterStatus (None means no notification).
 SETTINGS = [
@@ -46,21 +46,69 @@ SETTINGS = [
     ("peer", "peer unchanged", "SET application_name = 'second'", None),
     ("peer", "peer default", "SET application_name = DEFAULT", "peer"),
 ]
-BOUNDARIES = [
-    ("begin", "BEGIN"),
-    ("transaction", "SET application_name = 'tx'"),
-    ("rollback", "ROLLBACK"),
-    ("after rollback", "SET application_name = 'mixed'"),
-    ("batch", "SET application_name = 'multi'; SET application_name = 'end'"),
-    ("after batch", "SET application_name = 'mixed'"),
-]
 
 
 def status(name):
     return b"S", string("application_name") + string(name)
 
 
-def verify_jdbc(actual, *, local):
+SET = complete("SET")
+BEGIN = complete("BEGIN")
+ROLLBACK = complete("ROLLBACK")
+COMMIT = complete("COMMIT")
+NO_TX = (b"N", [b"SWARNING", b"VWARNING", b"C25P01", b"Mthere is no transaction in progress"])
+NESTED = (b"N", [b"SWARNING", b"VWARNING", b"C25001", b"Mthere is already a transaction in progress"])
+# One row per Query, including all frames through ReadyForQuery.
+BOUNDARIES = [
+    ("first", "begin", "BEGIN", [BEGIN, ACTIVE]),
+    ("first", "transaction", "SET application_name = 'tx'", [SET, status("tx"), ACTIVE]),
+    ("peer", "peer during tx", "SET application_name = DEFAULT", [SET, IDLE]),
+    ("first", "rollback", "ROLLBACK", [ROLLBACK, status("mixed"), IDLE]),
+    ("first", "after rollback", "SET application_name = 'mixed'", [SET, IDLE]),
+    ("first", "batch", "SET application_name = 'multi'; SET application_name = 'end'",
+     [SET, SET, status("end"), IDLE]),
+    ("first", "after batch", "SET application_name = 'mixed'", [SET, status("mixed"), IDLE]),
+    ("first", "net zero", "SET application_name = DEFAULT; SET application_name = 'mixed'", [SET, SET, IDLE]),
+    ("first", "default in tx", "BEGIN; SET application_name = DEFAULT", [BEGIN, SET, status("first"), ACTIVE]),
+    ("first", "repeat in tx", "SET application_name = DEFAULT", [SET, ACTIVE]),
+    ("first", "error", "SELECT * FROM absent", [(b"E", [b"C42P01", b"P15"]), status("mixed"), FAILED]),
+    ("first", "blocked", "SET application_name = 'bad'", [(b"E", [b"C25P02"]), FAILED]),
+    ("first", "abort", "ROLLBACK", [ROLLBACK, IDLE]),
+    ("first", "implicit failure", "SET application_name = 'tmp'; SELECT * FROM absent; SET application_name = 'bad'",
+     [SET, (b"E", [b"C42P01", b"P45"]), IDLE]),
+    ("first", "commit prefix", "BEGIN; SET application_name = 'a'; COMMIT; SET application_name = 'b'; SELECT * FROM absent",
+     [BEGIN, SET, COMMIT, SET, (b"E", [b"C42P01", b"P86"]), status("a"), IDLE]),
+    ("first", "clear in tx", "BEGIN; SET application_name = ''", [BEGIN, SET, status(""), ACTIVE]),
+    ("first", "commit", "COMMIT", [COMMIT, IDLE]),
+    ("first", "from empty", "BEGIN; SET application_name = 'x'", [BEGIN, SET, status("x"), ACTIVE]),
+    ("first", "syntax error", "SELCT 1", [(b"E", [b"C42601", b"P1"]), status(""), FAILED]),
+    ("first", "failed commit", "COMMIT", [ROLLBACK, IDLE]),
+    ("first", "restore startup", "SET application_name = DEFAULT", [SET, status("first"), IDLE]),
+    ("first", "idle commit", "COMMIT", [NO_TX, COMMIT, IDLE]),
+    ("first", "idle rollback", "ROLLBACK", [NO_TX, ROLLBACK, IDLE]),
+    ("first", "implicit commit", "SET application_name = 'foo'; COMMIT", [SET, NO_TX, COMMIT, status("foo"), IDLE]),
+    ("first", "implicit rollback", "SET application_name = 'a'; ROLLBACK", [SET, NO_TX, ROLLBACK, IDLE]),
+    ("first", "promote", "SET application_name = 'a'; BEGIN; ROLLBACK", [SET, BEGIN, ROLLBACK, IDLE]),
+    ("first", "nested batch", "BEGIN; SET application_name = 'tx'; BEGIN",
+     [BEGIN, SET, NESTED, BEGIN, status("tx"), ACTIVE]),
+    ("first", "repeat begin", "BEGIN", [NESTED, BEGIN, ACTIVE]),
+    ("first", "nested rollback", "ROLLBACK", [ROLLBACK, status("foo"), IDLE]),
+    ("first", "nested change", "BEGIN; BEGIN; SET application_name = 'tx'",
+     [BEGIN, NESTED, BEGIN, SET, status("tx"), ACTIVE]),
+    ("first", "nested failure", "BEGIN; SELECT * FROM absent",
+     [NESTED, BEGIN, (b"E", [b"C42P01", b"P22"]), status("foo"), FAILED]),
+    ("first", "failed begin", "BEGIN", [(b"E", [b"C25P02"]), FAILED]),
+    ("first", "commit after warning", "COMMIT", [ROLLBACK, IDLE]),
+    ("first", "implicit prefix", "SET application_name = 'next'; COMMIT; SELECT * FROM absent",
+     [SET, NO_TX, COMMIT, (b"E", [b"C42P01", b"P54"]), status("next"), IDLE]),
+    ("first", "multiple warnings", "ROLLBACK; COMMIT; BEGIN; BEGIN; ROLLBACK",
+     [NO_TX, ROLLBACK, NO_TX, COMMIT, BEGIN, NESTED, BEGIN, ROLLBACK, IDLE]),
+    ("first", "notice parse error", "COMMIT; SELCT 1", [(b"E", [b"C42601", b"P9"]), IDLE]),
+    ("first", "retained value", "SET application_name = 'next'", [SET, IDLE]),
+]
+
+
+def verify_jdbc(actual):
     def expect(stage, expected):
         if actual[stage] != expected:
             raise AssertionError((stage, expected, actual[stage]))
@@ -75,26 +123,8 @@ def verify_jdbc(actual, *, local):
     for _, stage, _, changed in SETTINGS:
         expect(stage, [done, IDLE] if changed is None else [done, status(changed), IDLE])
 
-    # Only the candidate may lack these forms. Validate recovery independently
-    # for each missing form and keep the difference visible to the caller.
-    gaps = []
-    expect("begin", [complete("BEGIN"), ACTIVE])
-    if local and actual["transaction"][0] == UNSUPPORTED:
-        gaps.append("transaction")
-        expect("transaction", [UNSUPPORTED, (b"Z", b"E")])
-        expect("rollback", [complete("ROLLBACK"), IDLE])
-    else:
-        expect("transaction", [done, status("tx"), ACTIVE])
-        expect("rollback", [complete("ROLLBACK"), status("mixed"), IDLE])
-    expect("after rollback", [done, IDLE])
-    if local and actual["batch"][0] == UNSUPPORTED:
-        gaps.append("batch")
-        expect("batch", [UNSUPPORTED, IDLE])
-        expect("after batch", [done, IDLE])
-    else:
-        expect("batch", [done, done, status("end"), IDLE])
-        expect("after batch", [done, status("mixed"), IDLE])
-    return gaps
+    for _, stage, _, expected in BOUNDARIES:
+        expect(stage, expected)
 
 
 def jdbc_mutations(actual):
@@ -126,18 +156,69 @@ def jdbc_mutations(actual):
     yield "after rollback", [done, status("mixed"), IDLE]
     yield "batch", [*actual["batch"][:-1], status("multi"), IDLE]
     yield "after batch", [done, status("end"), IDLE]
+    yield "transaction", [(b"E", [b"C0A000"]), FAILED]
+    yield "batch", [(b"E", [b"C0A000"]), IDLE]
+    yield "peer during tx", [done, status("tx"), IDLE]
+    yield "net zero", [done, done, status("mixed"), IDLE]
+    yield "default in tx", [BEGIN, done, status("mixed"), ACTIVE]
+    yield "repeat in tx", [done, status("first"), ACTIVE]
+    yield "error", [actual["error"][0], FAILED]
+    yield "blocked", [done, status("bad"), ACTIVE]
+    yield "abort", [ROLLBACK, status("mixed"), IDLE]
+    yield "implicit failure", [done, actual["implicit failure"][1], status("tmp"), IDLE]
+    yield "commit prefix", [*actual["commit prefix"][:-2], status("b"), IDLE]
+    yield "clear in tx", [BEGIN, done, ACTIVE]
+    yield "commit", [COMMIT, status(""), IDLE]
+    yield "from empty", [BEGIN, done, IDLE]
+    yield "syntax error", [status(""), actual["syntax error"][0], FAILED]
+    yield "failed commit", [COMMIT, IDLE]
+    yield "restore startup", [done, status("peer"), IDLE]
+    yield "idle commit", [COMMIT, IDLE]
+    yield "implicit commit", [SET, COMMIT, NO_TX, status("foo"), IDLE]
+    yield "implicit rollback", [SET, NO_TX, ROLLBACK, status("a"), IDLE]
+    yield "nested batch", [BEGIN, SET, NESTED, NESTED, BEGIN, status("tx"), ACTIVE]
+    yield "repeat begin", [NO_TX, BEGIN, ACTIVE]
+    yield "nested failure", [*actual["nested failure"][:-2], FAILED]
+    yield "failed begin", [NESTED, *actual["failed begin"]]
+    yield "commit after warning", [NO_TX, ROLLBACK, IDLE]
+
+
+def transaction_clients(params):
+    client = runpy.run_path(str(Path(__file__).with_name("local_server.py")))
+    dsn = psycopg.conninfo.make_conninfo(**params)
+    check("psql warnings", client["psql"](dsn, "SET application_name = 'foo'; COMMIT; BEGIN; BEGIN; ROLLBACK"),
+          (0, b"SET\nCOMMIT\nBEGIN\nBEGIN\nROLLBACK\n", b"WARNING:  25P01\nWARNING:  25001\n"))
+
+    with psycopg.connect(dsn, application_name="first", autocommit=True) as db:
+        notices = []
+        db.add_notice_handler(lambda diag: notices.append((diag.severity_nonlocalized, diag.sqlstate)))
+
+        def query(sql, tags, warnings, name, state):
+            notices.clear()
+            observed = client["observe"](db.pgconn, sql)
+            check(sql, observed, dict(sql=sql, results=tags, state=state))
+            check(sql, notices, [("WARNING", code) for code in warnings])
+            check(sql, db.info.parameter_status("application_name"), name)
+
+        query("ROLLBACK", [{"tag": "ROLLBACK"}], ["25P01"], "first", "IDLE")
+        query("SET application_name = 'foo'; COMMIT", [{"tag": "SET"}, {"tag": "COMMIT"}], ["25P01"], "foo", "IDLE")
+        query("BEGIN; SET application_name = 'tx'; BEGIN", [{"tag": "BEGIN"}, {"tag": "SET"}, {"tag": "BEGIN"}],
+              ["25001"], "tx", "INTRANS")
+        query("SELECT * FROM absent", [{"error": "42P01", "statement_position": "15"}], [], "foo", "INERROR")
+        query("BEGIN", [{"error": "25P02"}], [], "foo", "INERROR")
+        query("COMMIT", [{"tag": "ROLLBACK"}], [], "foo", "IDLE")
 
 
 def jdbc_startup(port, passfile, *, local=False):
     # Check status ordering and suppression independently of the driver's cache.
     params = dict(host="127.0.0.1", port=port, dbname="main", user="postgres",
                   sslmode="disable", gssencmode="disable", require_auth="scram-sha-256",
-                  passfile=str(passfile), connect_timeout=5, max_protocol_version="3.0", autocommit=True)
+                  passfile=str(passfile), connect_timeout=5, max_protocol_version="3.0")
     actual = {}
     with ExitStack() as stack:
         sessions = {}
         for name in ("first", "peer"):
-            conn = stack.enter_context(psycopg.connect(**params, application_name=name))
+            conn = stack.enter_context(psycopg.connect(**params, application_name=name, autocommit=True))
             actual[name] = conn.info.parameter_status("application_name")
             sock = stack.enter_context(socket.socket(fileno=os.dup(conn.pgconn.socket)))
             sock.settimeout(5)
@@ -154,31 +235,46 @@ def jdbc_startup(port, passfile, *, local=False):
                 response.append(frames["receive"](reader))
             actual[stage] = response
 
-        for session, stage, sql, _ in SETTINGS:
+        for session, stage, sql, _ in SETTINGS + BOUNDARIES:
             query(session, stage, sql)
-        for stage, sql in BOUNDARIES:
-            query("first", stage, sql)
         for conn, _, reader in sessions.values():
             conn.close()
             if reader.read(1):
                 raise AssertionError("trailing frame after SET")
 
-    gaps = verify_jdbc(actual, local=local)
+    # Diagnose the former compatibility gaps, including their recovery
+    # frames, independently of the strict comparison on both servers.
+    unsupported = (b"E", [b"C0A000"])
+    gaps = []
+    if actual["transaction"][0] == unsupported:
+        gaps.append("transaction")
+        check("rejected SET", actual["transaction"], [unsupported, FAILED])
+        check("rejected rollback", actual["rollback"], [ROLLBACK, IDLE])
+        check("after rejected rollback", actual["after rollback"], [SET, IDLE])
+    if actual["batch"][0] == unsupported:
+        gaps.append("batch")
+        check("rejected batch", actual["batch"], [unsupported, IDLE])
+        check("after rejected batch", actual["after batch"], [SET, IDLE])
+    if gaps:
+        raise AssertionError(("0A000 compatibility gap", gaps))
+
+    verify_jdbc(actual)
     count = 0
     for stage, changed in jdbc_mutations(actual):
         try:
-            verify_jdbc({**actual, stage: changed}, local=local)
+            verify_jdbc({**actual, stage: changed})
         except AssertionError as exc:
             if exc.args != ((stage, actual[stage], changed),):
                 raise
             count += 1
         else:
             raise AssertionError(("missed startup mutation", stage, changed))
+    transaction_clients(params)
     server = "M6 local" if local else "PostgreSQL 18.7"
     if local:
         for stage in ("transaction", "batch"):
-            outcome = "0A000, compatibility pending" if stage in gaps else "matched PostgreSQL"
-            print(f"{server}: SET {stage} {outcome}.")
+            print(f"{server}: SET {stage} matched PostgreSQL.")
+    print(f"{server}: transaction warnings matched via psql, libpq and Simple Query frames.")
     print(f"{server}: SET transaction, rollback and batch checked, {count} startup mutations rejected.")
 
 

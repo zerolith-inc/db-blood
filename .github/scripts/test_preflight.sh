@@ -25,7 +25,7 @@ tools/verify before branches::fork >plan
 jq -e '.operation.actions.branch_oracle_cases and .operation.errors.unavailable_version and
        (.flows.branch_oracle_cases.requirements | index("branch_history")) and
        (.flows.branch_oracle_cases.verifiers | index("formal/branch_oracle.py")) and
-       (.invariants | keys == ["branch_cut", "reachable_history"]) and
+       (.invariants | keys == ["branch_cut", "protected_scope", "reachable_history"]) and
        (.invariants.branch_cut | .fault and .required and .gaps[0] and
         (.verifiers | index("formal/ForkOrder.tla")) and .reference == "not_run")' plan >/dev/null
 tools/verify before branch_cut >plan

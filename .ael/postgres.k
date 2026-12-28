@@ -179,7 +179,7 @@ ael.Operation(ref.component("postgres"), "policy") {
     title = "SQL authorization and row policies"
     statement = "Enforce roles, membership, GRANT, REVOKE, object privileges and row-level security inside the caller's branch authority."
     post = [
-        "Support SET ROLE and RESET ROLE within authorized membership. SQL privileges cannot expand the tenant, database or branch grant.",
+        "Support SET ROLE and RESET ROLE within authorized membership. SQL privileges cannot expand the database, scope or branch grant.",
         "Support ENABLE, DISABLE and FORCE ROW LEVEL SECURITY and CREATE, ALTER and DROP POLICY with USING and WITH CHECK. Test owner, member and unprivileged roles against PostgreSQL.",
         "Apply current access restrictions to historical reads, snapshots, diffs and their metadata. Reject an inspection if equivalent filtering cannot be enforced.",
         "A branch fork copies schema policies but grants no admission to the target. Roles and grants on a child cannot change its parent."
