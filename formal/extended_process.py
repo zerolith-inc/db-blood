@@ -191,6 +191,7 @@ def rebind(exchange, observer):
                                   column("w", 25, -1, table=oid, number=3))
     exchange(parse + bind + portal + run + sync, parsed, bound, current,
              wire["row"](b"1", None, None), wire["complete"]("SELECT 1"), idle)
+    return oid
 
 
 def input_parameters(exchange, run, observer):
@@ -337,6 +338,7 @@ def input_parameters(exchange, run, observer):
     exchange(run("ROLLBACK") + sync, parsed, bound, no_data, complete("ROLLBACK"), idle)
     exchange(parse(insert) + bind([b"7", b"retry"]) + fetch + sync, parsed, bound, complete("INSERT 0 1"), idle)
     execute(observer, query, selected(rows[:2] + [["7", "retry"]] + rows[2:]))
+    return oid
 
 
 def failed_portal(exchange, run, observer):
@@ -719,6 +721,8 @@ def transcript(conn, observer, oid, server):
         insert = run("INSERT INTO cycles VALUES(3,'猫')")
         exchange(insert + flush, parsed, bound, no_data, complete("INSERT 0 1"))
         readback(observer, BASE)
+        # A premature ReadyForQuery must not satisfy the next Sync.
+        exchange(describe(b"P", "") + flush, no_data)
         exchange(sync, idle)
         published = BASE + [["3", "猫"]]
         readback(observer, published)
@@ -740,9 +744,11 @@ def transcript(conn, observer, oid, server):
                  row(b"1", None), row(b"2", b""), row(b"3", "猫".encode()), complete("SELECT 3"), idle)
         parse_analysis(exchange, run, observer)
         bind_casts(exchange, run, observer)
-        rebind(exchange, observer)
+        rebound = rebind(exchange, observer)
         result_formats(exchange, run, observer)
-        input_parameters(exchange, run, observer)
+        vals = input_parameters(exchange, run, observer)
+        check("distinct relation origins", len({oid, rebound, vals}), 3)
+        check("nonzero parameter relation", bool(vals), True)
         failed_portal(exchange, run, observer)
         mixed_settings(exchange, run, observer)
         metadata_rebind(exchange, observer)
