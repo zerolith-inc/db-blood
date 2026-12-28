@@ -108,11 +108,11 @@ priv fn dispatch(mut c: Client, mut e: transactions.Engine)
 }
 
 // Only a Query can acquire a lock or become the target of a cancel.
-// Keep reading control frames, including a split Terminate, so an idle
-// transaction can always disconnect and release the locks it holds.
+// Read through a partial frame: FIN there aborts the transaction.
+// Once a whole Query is buffered, preserve it even across a half-close.
 priv fn needs_admission(c: Client) -> bool {
     c.query is .Waiting ||
-        (c.query is .Complete && !c.input.is_empty() && c.input.view_of()[0] == 'Q')
+        (c.query is .Complete && pgwire.buffered_query(c.input.view_of()))
 }
 
 // While waiting on a row or table the current Query already belongs to
@@ -120,8 +120,6 @@ priv fn needs_admission(c: Client) -> bool {
 // the executor drains this Query. A completed prefix can still be sent.
 priv fn update_watch(mut c: Client, mut poll: std.sys.Poller)
     needs { std.sys.Poll } fails { std.sys.IoError } {
-    // During deferred admission, allow EOF on an idle socket but do not
-    // accumulate more pipelined input behind a completed Query.
     let paused = needs_admission(c)
     let next: Watch = if c.output.len() != 0 { .Write } else if paused { .Paused } else { .Read }
     if c.watch == next { return }
@@ -237,19 +235,17 @@ priv fn has_spare() -> bool needs { std.sys.Fs } {
 }
 
 priv fn accept_one(listener: std.os.Fd, mut poll: std.sys.Poller, mut clients: Vec<Client>,
-    mut slot: Option<Reserved>, pid: u32, standby: bool)
+    mut slot: Option<Reserved>, pid: u32)
     -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     // Durable head replacement opens one temporary file, then syncs
     // its directory after closing it. Reserve that slot during accept.
-    let cancel_only = standby
-    let socket = try {
+    let (socket, cancel_only) = try {
         let spare = std.sys.Fs.open("/dev/null", .Read)?
         defer std.sys.Fs.close_quiet(move spare)
         let accepted = std.sys.Net.accept_nonblocking(listener)?
-        // The listener is shared. With one spare left, accept only the
-        // short startup exchange needed to receive a cancellation.
-        if !has_spare() { cancel_only = true }
-        move accepted
+        // Classify each socket by current capacity, even when the standby
+        // was exchanged before a limit increase. The WAL slot is held here.
+        (move accepted, !has_spare())
     } catch {
         err => {
             if err.kind is .Other(code) {
@@ -338,9 +334,9 @@ priv fn serve(path: str, port: u16, file: str)
     std.sys.Poll.register_fd(mut poll, listener.borrow(), .{ raw: 0 }, std.sys.Interest.of(.Readable))?
     let clients: Vec<Client> = []
     let slot: Option<Reserved> = .None
-    // The standby is held separately from the free descriptor required
-    // by the WAL. Exchange it only for a cancellation startup. The host
-    // can lower the soft limit while both SQL sessions remain connected.
+    // Keep a descriptor for cancellation separate from the WAL spare.
+    // Releasing it lets accept retry under a lower soft limit. Capacity
+    // may change again before that retry or a later queued connection.
     let standby = std.os.into_raw(std.sys.Fs.open("/dev/null", .Read)?)
     if !has_spare() { release_standby(mut standby) }
     defer release_standby(mut standby)
@@ -368,7 +364,7 @@ priv fn serve(path: str, port: u16, file: str)
             timeout = 0
             service_reserved(mut slot, incoming && budget > 0, verifier, mut clients, mut local.engine, mut poll)?
             if incoming && budget > 0 {
-                if accept_one(listener, mut poll, mut clients, mut slot, pid, standby < 0)? {
+                if accept_one(listener, mut poll, mut clients, mut slot, pid)? {
                     pid += 1
                     budget -= 1
                     continue
