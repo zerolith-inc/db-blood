@@ -1,0 +1,87 @@
+namespace host
+
+pub linear struct Local {
+    tenant: types.TenantId,
+    database: types.DatabaseId,
+    engine: transactions.Engine,
+    priv lock: std.os.Fd,
+}
+
+pub fn Local.close(move local: Local) needs { std.sys.Fs } {
+    let Local { engine, lock, .. } = move local
+    transactions.Engine.close(move engine)
+    std.sys.Fs.close_quiet(move lock)
+}
+
+// ZID1 binds profile 0 (local, no membership) to two 128-bit IDs.
+// The journal verifies both IDs independently, including on an empty WAL.
+priv fn new_identity() -> std.bytes.Bytes needs { std.sys.Random } fails { std.os.Errno } {
+    let data = std.bytes.Bytes.new()
+    data.push_str("ZID1")
+    data.push_bytes([0])
+    data.push_bytes(std.sys.Random.bytes(32)?)
+    let crc = std.hash.crc32c(data.view_of())
+    data.push_u32_le(crc)
+    data
+}
+
+priv fn identity(data: [u8]) -> (types.TenantId, types.DatabaseId) fails { commit.Error } {
+    if data.len() != 41 || !std.bytes.eq(data[0..4], "ZID1") || data[4] != 0 ||
+        std.hash.crc32c(data[0..37]) != std.bytes.load_u32_le(data, 37) {
+        fail commit.Error.Corrupt
+    }
+    let tenant: [u8; 16] = [0; 16]
+    let database: [u8; 16] = [0; 16]
+    for i in 0..16 {
+        tenant[i] = data[5 + i]
+        database[i] = data[21 + i]
+    }
+    if tenant == database || tenant == [0; 16] || database == [0; 16] { fail commit.Error.Corrupt }
+    (types.TenantId { bytes: tenant }, types.DatabaseId { bytes: database })
+}
+
+priv fn open_mode(root: str) -> commit.Mode needs { std.sys.Fs } fails { std.sys.IoError, commit.Error } {
+    let names = std.sys.Fs.list_lossless(root)?
+    if !names.invalid.is_empty() { fail commit.Error.Invalid }
+    if names.entries.is_empty() { return .Create }
+    if names.entries.len() != 2 { fail commit.Error.Invalid }
+    for entry in names.entries {
+        if entry.name == "identity" && entry.kind == .File { continue }
+        if entry.name == "db" && entry.kind == .Dir { continue }
+        fail commit.Error.Invalid
+    }
+    .Recover
+}
+
+pub fn Local.open(path: str) -> Local needs { std.sys.Fs, std.sys.Random, commit.Events }
+    fails { std.sys.IoError, std.os.Errno, commit.Error, branches.Error } {
+    let lock = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    errdefer std.sys.Fs.close_quiet(move lock)
+    let stat = std.sys.Fs.stat_fd(lock)?
+    if stat.kind != .Dir || stat.mode & 0o077 != 0 { fail commit.Error.Invalid }
+    std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+    // Pin the parent before deciding whether to bootstrap. The journal
+    // retains its own generation lock under db until Engine.close.
+    let root = if std.sys.Fs.native_fd(lock).is_some() {
+        "/proc/self/fd/${lock.borrow().raw_fd()}/."
+    } else { path.clone() }
+    let mode = open_mode(root)?
+    let file = "$root/identity"
+    let data = if mode == .Create { new_identity()? } else {
+        std.sys.Fs.read_regular_bounded_nofollow(file, 41)?
+    }
+    let (tenant, database) = identity(data.view_of())?
+    let dir = "$root/db"
+    if mode == .Create { std.sys.Fs.create_dir_mode(dir, 0o700)? }
+    let db = branches.Database.open(dir, mode, tenant, database)?
+    errdefer branches.Database.close(move db)
+    if mode == .Create {
+        // Publish identity last. An interrupted bootstrap with only db
+        // must never be mistaken for a new empty store.
+        std.sys.Fs.write_durable(file, data.view_of(), .Stable)?
+    } else {
+        // A previous writer could have died after rename but before sync.
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root))?
+    }
+    Local { tenant, database, engine: transactions.Engine.new(move db), lock: move lock }
+}
