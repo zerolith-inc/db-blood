@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from urllib.parse import quote
 
 import psycopg
 
@@ -53,6 +54,17 @@ def cli(*args, error=None):
     if error:
         check(body["code"], error)
     return body
+
+
+def long_request_ids(prefix):
+    # The second ID fits under 16 KiB until it is encoded as a path segment.
+    for name, key in [("long-id", "a" * 17000), ("escaped-id", "猫/?%+#" * 900)]:
+        args = ("branch", "create", name, "--from", "id:0", "--request-id", key)
+        receipt = cli(*args)
+        check(receipt["request_id"], key)
+        check(cli(*args), receipt)
+        check(cli("request", "show", key), receipt)
+        check(api("GET", prefix + "/requests/" + quote(key, safe=""), 200), receipt)
 
 
 def dsn(port, name):
@@ -223,6 +235,7 @@ def replay(executable, root):
         sql(port, "leaf", table, trial)
         sql(port, "leaf", "SELECT * FROM items WHERE label='child'", trial)
         compare("leaf", base["head"], catalog()["main"], leaf, "divergent")
+        long_request_ids(prefix)
         local["stop"](proc, admin, signal.SIGTERM)
 
 
