@@ -640,6 +640,20 @@ def mixed_boundaries(exchange, observer, oid, reference):
         exchange(run("ROLLBACK") + flush, parsed, bound, complete("ROLLBACK"))
         exchange(query(sql) + sync, *expected, idle, idle)
 
+    # A rejected Query body never reaches SQL processing. It ends the implicit
+    # unit but preserves the unnamed statement, even before the next Sync.
+    for prefix, expected in [
+        (parse("", insert), [parsed]),
+        (run(insert), [parsed, bound, complete("INSERT 0 1")]),
+    ]:
+        for body, code in [(b"\xff\0", b"C22021"), (b"SELECT\0x", b"C08P01")]:
+            exchange(prefix + flush, *expected)
+            exchange(wire["message"](b"Q", body), (b"E", [code]), idle)
+            exchange(wire["describe"](b"S", "") + flush, wire["parameters"](), wire["NO_DATA"])
+            exchange(sync, idle)
+            execute(observer, lookup, absent)
+            exchange(run(lookup) + sync, parsed, bound, complete("SELECT 0"), idle)
+
     # An implicit Execute needs Sync even after replacing its portal.
     for prefix, expected in [
         (run(insert), [parsed, bound, complete("INSERT 0 1")]),
@@ -942,3 +956,5 @@ if __name__ == "__main__":
             with local["running"](sys.argv[1], data, port) as (_, conn):
                 check_committed(conn.pgconn, committed)
             print("Blood: unnamed extended cycles matched.")
+            print("Known difference after implicit Execute: Blood rejects Simple Query with 0A000 through Sync. "
+                  "PostgreSQL 18.7 reports T, I and XX000 at the next Parse.")

@@ -222,8 +222,14 @@ From idle, a Simple Query before Execute still has its own idle response,
 including errors such as a missing table (`42P01`). Even an empty Query ends
 the implicit portal. An explicit block retains it on an empty Query.
 
-Once an implicit command executes, even a SELECT, Blood rejects the switch
-with `0A000` and discards work through Sync. Rebinding does not clear this
+A malformed Query body reports invalid UTF-8 (`22021`) or trailing data
+(`08P01`) and its own ReadyForQuery, even after an implicit Execute. This
+aborts implicit work but leaves the prepared statement available for Describe
+before Sync.
+
+Once an implicit command executes, even a SELECT, Blood rejects a switch
+to a well-formed Query with `0A000` in both the server and the Session API.
+The server discards work through Sync. Rebinding does not clear this
 restriction. PostgreSQL 18.7 reports T then I for an INSERT via Simple Query
 and fails the next Parse with `XX000`. Neither server publishes the writes.
 
