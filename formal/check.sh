@@ -24,6 +24,7 @@ lean -DwarningAsError=true HistoryWindow.lean
 lean -DwarningAsError=true Mutation.lean
 lean -DwarningAsError=true Command.lean
 lean -DwarningAsError=true Response.lean
+lean -DwarningAsError=true Listing.lean
 lean -DwarningAsError=true Compaction.lean
 lean -DwarningAsError=true Changes.lean
 lean -DwarningAsError=true RowDiff.lean
