@@ -5,7 +5,7 @@ priv const PROTOCOL_3_0: u32 = 0x0003_0000
 @derive(Eq, Show)
 priv enum Startup {
     Negotiate,
-    Open { user: str, database: str, version: u32, options: Vec<str> },
+    Open { user: str, database: str, version: u32, options: Vec<str>, application_names: Vec<str> },
 }
 
 priv fn startup(input: [u8]) -> Option<(Startup, u64)> fails { AdmissionError } {
@@ -22,32 +22,35 @@ priv fn startup(input: [u8]) -> Option<(Startup, u64)> fails { AdmissionError } 
     let user = ""
     let database = ""
     let options: Vec<str> = []
+    let application_names: Vec<str> = []
     let i = 0u64
     while i + 1 < parts.len() {
         let value = parts[i+1]
         match parts[i] {
             "user" => { if user != "" { fail AdmissionError.Protocol }; user = value.clone() },
             "database" => { if database != "" { fail AdmissionError.Protocol }; database = value.clone() },
-            "application_name" => {},
             "client_encoding" => {
                 if !std.text.eq_ignore_ascii_case(value, "UTF8") && !std.text.eq_ignore_ascii_case(value, "UTF-8") {
                     fail AdmissionError.Protocol
                 }
             },
             name => {
-                if !name.starts_with("_pq_.") { fail AdmissionError.Protocol }
-                options.push(name.clone())
+                if std.text.eq_ignore_ascii_case(name, "application_name") {
+                    application_names.push(value.clone())
+                } else if name.starts_with("_pq_.") {
+                    options.push(name.clone())
+                } else { fail AdmissionError.Protocol }
             },
         }
         i += 2
     }
     if user != "postgres" { fail AdmissionError.Denied }
     if database != "main" { fail AdmissionError.Database(database) }
-    .Some((.Open { user, database, version, options }, size))
+    .Some((.Open { user, database, version, options, application_names }, size))
 }
 
 priv enum Stage { Startup, Initial, Proof(Exchange), Ready }
-pub struct Handshake { priv stage: Stage }
+pub struct Handshake { priv stage: Stage, priv application_names: Vec<str> = [] }
 
 pub fn Handshake.new() -> Handshake { .{ stage: .Startup } }
 pub fn Handshake.ready(h: Handshake) -> bool { h.stage is .Ready }
@@ -59,8 +62,32 @@ priv fn authentication(mut out: Vec<u8>, code: u32, data: str) fails { Error } {
     end_frame(mut out, at)?
 }
 
-priv fn welcome(mut out: Vec<u8>, pid: u32) needs { std.sys.Random } fails { Error, std.os.Errno } {
+// PostgreSQL emits a truncation notice for each setting, but reports only
+// the last name. The identifier limit applies before pg_clean_ascii escaping.
+priv fn application_status(mut out: Vec<u8>, names: Vec<str>) fails { Error } {
+    let value = ""
+    for name in names {
+        let end = std.text.floor_char_boundary(name, 63)
+        value = name[..end].clone()
+        if end < name.len() {
+            let notice = begin_frame(mut out, 'N')
+            out.push_str("SNOTICE\0VNOTICE\0C42622\0Midentifier \"$name\" will be truncated to \"$value\"\0\0")
+            end_frame(mut out, notice)?
+        }
+    }
+    let at = begin_frame(mut out, 'S')
+    out.push_str("application_name\0")
+    for b in std.bytes.of_str(value) {
+        if b >= 32 && b <= 126 { out.push(b) }
+        else { out.push_str("\\x${std.enc.hex_str([b])}") }
+    }
+    out.push(0)
+    end_frame(mut out, at)?
+}
+
+priv fn welcome(mut out: Vec<u8>, pid: u32, names: Vec<str>) needs { std.sys.Random } fails { Error, std.os.Errno } {
     authentication(mut out, 0, "")?
+    application_status(mut out, names)?
     for field in ["server_version\018.7", "server_encoding\0UTF8", "client_encoding\0UTF8",
                   "DateStyle\0ISO, MDY", "TimeZone\0UTC", "integer_datetimes\0on",
                   "standard_conforming_strings\0on", "session_authorization\0postgres"] {
@@ -94,7 +121,7 @@ pub fn Handshake.receive(mut h: Handshake, input: [u8], v: Verifier, pid: u32)
     if h.stage is .Startup {
         let .Some(pair) = startup(input)? else { return .None }
         let (request, size) = pair
-        let .Open { version, options, .. } = request else { return .Some((['N'], size)) }
+        let .Open { version, options, application_names, .. } = request else { return .Some((['N'], size)) }
         if version > PROTOCOL_3_0 || !options.is_empty() {
             let at = begin_frame(mut out, 'v')
             out.push_u32_be(PROTOCOL_3_0)
@@ -103,6 +130,7 @@ pub fn Handshake.receive(mut h: Handshake, input: [u8], v: Verifier, pid: u32)
             end_frame(mut out, at)?
         }
         authentication(mut out, 10, "SCRAM-SHA-256\0\0")?
+        h.application_names = application_names
         h.stage = .Initial
         return .Some((out, size))
     }
@@ -126,7 +154,8 @@ pub fn Handshake.receive(mut h: Handshake, input: [u8], v: Verifier, pid: u32)
         let .Proof(x) = h.stage else { fail AdmissionError.Protocol }
         let .Ok(text) = try std.text.from_utf8_slice(body) else { fail AdmissionError.Protocol }
         authentication(mut out, 12, confirm(v, x, text)?)?
-        welcome(mut out, pid)?
+        welcome(mut out, pid, h.application_names)?
+        h.application_names = []
         h.stage = .Ready
     }
     .Some((out, size))
