@@ -101,7 +101,7 @@ impl.Bind(ref.component("control")) {
 
 impl.Bind(ref.invariant("request_identity")) {
     verified_by = [
-        impl.file("pkg/control/dispatch_tests.blood", purpose = "Dispatch six JSON mutations for an already authorized actor and database. Check durable receipts, another run, principal isolation, invalid input, changed payloads and lost replies on a real file store. Confirm that observing expiry on rejected input leaves the request ID free and consumes no operation version."),
+        impl.file("pkg/control/dispatch_tests.blood", purpose = "Dispatch six JSON mutations for an already authorized actor and database. On clock rollback, replay known results and return 503 for new decisions without reserving the ID. Check durable receipts, another run, principal isolation, invalid input, changed payloads and lost replies on a real file store. Confirm that observing expiry on rejected input leaves the request ID free and consumes no operation version."),
         impl.file("formal/Response.lean", purpose = "Recover the original public decision, prove that new targets use the creation version and keep replay independent of audit labels."),
         impl.file("pkg/control/response_tests.blood", purpose = "Check all six durable operations, terminal HTTP statuses and retry codes, credential-free targets, exact cuts and deadlines, and rejection of mismatched outcomes."),
         impl.file("formal/Mutation.lean", purpose = "Recover the original selectors and TTL patch from every accepted typed source and lifetime change."),
