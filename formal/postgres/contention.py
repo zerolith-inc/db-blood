@@ -33,7 +33,7 @@ class Contention(unittest.TestCase):
             return conn
 
         self.a, self.b, self.c, self.observer = (connect() for _ in range(4))
-        self.pool = self.enterContext(ThreadPoolExecutor(max_workers=3))
+        self.pool = self.enterContext(ThreadPoolExecutor(max_workers=5))
         self.assertEqual(self.observer.info.server_version, 180007)
         schema = psycopg.sql.Identifier(f"{self._testMethodName}_{self.observer.info.backend_pid}")
         self.observer.execute(psycopg.sql.SQL("CREATE SCHEMA {}").format(schema))
@@ -320,6 +320,92 @@ class Contention(unittest.TestCase):
                             self.finish(a)
                         self.finish(b, "ROLLBACK")
                         self.final(INITIAL)
+
+    def test_compatible_row_reader(self):
+        a, b, c = self.a, self.b, self.c
+        read = "SELECT v FROM accounts WHERE id=1 FOR "
+        a.execute("BEGIN")
+        self.assertEqual(result(a, read + "KEY SHARE"), [(10,)])
+        b.execute("BEGIN")
+        writer = self.waiting(b, read + "UPDATE", a)
+        for suffix in (" NOWAIT", " SKIP LOCKED", ""):
+            c.execute("BEGIN")
+            self.assertEqual(result(c, read + "SHARE" + suffix), [(10,)])
+            self.edge(b, a, writer)
+            self.finish(c)
+        # Even with a table upgrade ahead of a queued exclusive request,
+        # the row remains compatible with the only current holder.
+        d = self.session()
+        c.execute("BEGIN")
+        c.execute("LOCK accounts IN ACCESS SHARE MODE")
+        d.execute("BEGIN")
+        exclusive = self.waiting(d, EXCLUSIVE, c)
+        self.assertEqual(result(c, read + "SHARE"), [(10,)])
+        self.finish(c)
+        self.finish(a)
+        self.assertEqual(writer.result(), [(10,)])
+        self.finish(b)
+        self.assertEqual(exclusive.result(), "LOCK TABLE")
+        self.finish(d)
+        self.final(INITIAL)
+
+    def test_tuple_wait_chain(self):
+        a, b, c, d = self.a, self.b, self.c, self.session()
+        lock = "SELECT v FROM accounts WHERE id=1 FOR UPDATE"
+        for conn in (a, b, c, d):
+            conn.execute("BEGIN")
+        a.execute("SAVEPOINT outer_scope")
+        a.execute("SAVEPOINT s")
+        self.assertEqual(result(a, lock), [(10,)])
+        a.execute("RELEASE s")
+        c.execute("UPDATE accounts SET v=22 WHERE id=2")
+        second = self.waiting(b, lock, a)
+        third = self.waiting(c, lock, b)
+        a.execute("ROLLBACK TO outer_scope")
+        self.assertEqual(result(d, lock + " NOWAIT"), [(10,)])
+        fourth = self.waiting(d, "UPDATE accounts SET v=24 WHERE id=2 RETURNING old.v,new.v", c)
+        for waiter, blocker in ((d, c), (c, b), (b, a)):
+            blockers = self.observer.execute("SELECT pg_blocking_pids(%s)",
+                                             (waiter.info.backend_pid,)).fetchone()[0]
+            self.assertEqual(blockers, [blocker.info.backend_pid])
+        c.cancel_safe(timeout=3)
+        self.assertEqual(third.result(), "57014")
+        self.failed(c)
+        self.assertEqual(fourth.result(), [(20, 24)])
+        self.finish(d)
+        self.edge(b, a, second)
+        self.finish(a)
+        self.assertEqual(second.result(), [(10,)])
+        self.finish(b)
+        self.final([(1, 10), (2, 24)])
+
+    def test_table_cycle_preserves_tuple_order(self):
+        self.observer.execute("CREATE TABLE other_table (v int)")
+        a, b, c, d, e = self.a, self.b, self.c, self.session(), self.session()
+        for conn in (a, b, c, d, e):
+            conn.execute("BEGIN")
+        self.assertEqual(result(a, UPDATE), [(10, 11)])
+        c.execute("UPDATE accounts SET v=22 WHERE id=2")
+        second = self.waiting(b, UPDATE, a)
+        third = self.waiting(c, UPDATE, b)
+        read = "LOCK other_table IN ACCESS SHARE MODE"
+        d.execute(read)
+        writer = self.waiting(e, "LOCK other_table IN ACCESS EXCLUSIVE MODE", d)
+        reader = self.waiting(a, read, e)
+        fourth = self.waiting(d, "UPDATE accounts SET v=24 WHERE id=2", c)
+        self.assertEqual(reader.result(timeout=5), "LOCK TABLE")
+        self.edge(c, b, third)
+        self.finish(a)
+        self.assertEqual(second.result(timeout=5), [(11, 12)])
+        self.edge(c, b, third)
+        self.finish(b)
+        self.assertEqual(third.result(), [(12, 13)])
+        self.finish(c)
+        self.assertEqual(fourth.result(), "UPDATE 1")
+        self.finish(d)
+        self.assertEqual(writer.result(), "LOCK TABLE")
+        self.finish(e)
+        self.final([(1, 13), (2, 24)])
 
     def test_tuple_lock_cycle(self):
         a, b, c = self.a, self.b, self.c
