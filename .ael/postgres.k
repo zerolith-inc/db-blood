@@ -74,6 +74,7 @@ impl.Bind(ref.component("postgres")) {
 
 impl.Bind(ref.invariant("sql_observations")) {
     verified_by = [
+        impl.file("pkg/executor/index_size_tests.blood", purpose = "Check PostgreSQL compressed and uncompressed B-tree boundaries, diagnostic names, rollback and backfill retry."),
         impl.file("formal/postgres/parser.jsonl", purpose = "Distinguish parse failures from later errors by checking whether a leading statement ran on PostgreSQL 18.7."),
         impl.file("pkg/parser/parser_tests.blood", purpose = "Parse whole Query messages from the PostgreSQL transcripts, check statement counts and character positions, and retain owned diagnostics."),
         impl.file("pkg/parser/statements_tests.blood", purpose = "Check typed DDL and row operands and reject silent loss of SQL clauses when converting PostgreSQL parse trees."),
@@ -95,6 +96,7 @@ impl.Bind(ref.invariant("sql_observations")) {
 
 impl.Bind(ref.invariant("index_equivalence")) {
     verified_by = [
+        impl.file("pkg/executor/index_size_tests.blood", purpose = "Check PostgreSQL compressed and uncompressed B-tree boundaries, diagnostic names, rollback and backfill retry."),
         impl.file("formal/RetainedIndex.lean", purpose = "Show compaction preserves the winning mutation and logical posting lists for every retained cut."),
         impl.file("pkg/catalog/codec_tests.blood", purpose = "Require intact typed schema and row frames including append-only changes and NULL extension of inherited rows."),
         impl.file("pkg/catalog/keys_tests.blood", purpose = "Keep physical locators in disjoint, typed table and index namespaces, including duplicate values."),
