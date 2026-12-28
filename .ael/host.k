@@ -22,9 +22,13 @@ ael.Decision("blood_engine") {
 ael.Component("host") {
     title = "Storage and compute lifecycle"
     statement = "Manage database compute, durable WAL, shared immutable storage and disposable caches under one database authority."
-    uses = [ref.component("commit"), ref.component("branches"), ref.component("storage")]
+    uses = [ref.component("transactions"), ref.component("commit"), ref.component("branches"), ref.component("storage")]
     satisfies = [ref.requirement("self_host"), ref.requirement("recover_committed_prefix")]
     preserves = [ref.invariant("restorable_root"), ref.invariant("safe_wake")]
+}
+
+impl.Bind(ref.component("host")) {
+    owns = [impl.glob("pkg/host/**")]
 }
 
 ael.Invariant("restorable_root") {
@@ -85,6 +89,7 @@ impl.Bind(ref.invariant("restorable_root")) {
 
 impl.Bind(ref.invariant("safe_wake")) {
     verified_by = [
+        impl.file("pkg/host/local_tests.blood", purpose = "Check exclusive local bootstrap, stable identities, directory shape and refusal of damaged, foreign or mismatched state on Linux."),
         impl.file("formal/wake.py", purpose = "現行の権限と復元済みの版で一度だけ再開する。")
     ]
     unverified = [impl.Gap { reason = "Check concurrent process exclusion, empty bootstrap, stable IDs, invalid memberships and damaged stores on the Blood server. Race suspension and recovery with active transactions, simultaneous connects, TTL expiry and leadership changes on the server." }]
@@ -109,6 +114,7 @@ ael.Config(ref.component("host"), "idle_seconds") {
 ael.Operation(ref.component("host"), "start") {
     title = "Start or reopen a database"
     statement = "zerolith start opens a local data directory and listens on loopback for PostgreSQL clients on port 5432 by default."
+    description = "Initialize a private local directory only when it has no entries. Persist distinct random tenant and database IDs. Reopen only with the same IDs bound to the recovered journal. Never replace a missing identity or journal, even after interrupted initialization."
     post = [
         "Lock the directory against concurrent writers. Distinguish a new empty store from restart. Validate identity, format, profile and durable membership before accepting work.",
         "Both S3 profiles take an existing endpoint, bucket and isolated prefix with credentials supplied separately. Require verifiable reads, range reads, immutable writes and safe publication under one authority.",

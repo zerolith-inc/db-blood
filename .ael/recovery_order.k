@@ -47,6 +47,7 @@ impl.Bind(ref.invariant("local_replay_prefix")) {
         impl.file("formal/kv_trace.py", purpose = "Check all generated traces, deletion and empty-value visibility across repeated restarts."),
         impl.file("pkg/commit/simulation_tests.blood", purpose = "Replay paired disk faults and require witnesses for recovered outcomes."),
         impl.file("formal/replay.py", purpose = "再生の全ステップが合法で確認済みの接頭辞を保つ。"),
+        impl.file("pkg/host/local_tests.blood", purpose = "Reopen the local host twice across WAL replay and checkpoint rotation. Refuse missing or foreign durable state without reinitializing it."),
         impl.file("pkg/branches/large_batch_tests.blood", purpose = "Recover one large branch write on disk from the WAL and again from an immutable checkpoint run."),
         impl.file("pkg/commit/store_tests.blood", purpose = "Check uncertain outcomes and recovery after write, sync and head replacement faults in SimDisk."),
         impl.file("pkg/wal/frame_tests.blood", purpose = "Check byte truncation, damaged frames, invalid routing, bad lengths and predecessor mismatch.")
