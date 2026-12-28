@@ -193,7 +193,21 @@ model](../formal/NamedBindings.tla) checks two portals across one external
 commit and reuse of the source name. Each SELECT resumes at its own next row
 after Sync, even if another portal is closed and rebound under the same name.
 
-At the transaction layer, RELEASE preserves a portal's original view of
+**Savepoints.** The [process checks](../formal/savepoint_process.py) compare
+Simple Query and extended execution on PostgreSQL 18.7 and Blood. After an
+extended query error, Sync ends the discard period. A fresh ROLLBACK TO
+restores the most recent matching boundary, including DDL, locks, rows and
+both SET and SET LOCAL values for application_name. The target remains
+available until RELEASE or transaction end.
+
+ROLLBACK TO removes portals bound in the discarded scope. Earlier portals
+keep their positions. For example, bind an INSERT RETURNING before the
+savepoint and fetch one result inside it. Rolling back the insert still
+leaves the remaining results available. An Execute rejected with `25P02`
+preserves an earlier binding, while retrying the portal that caused the
+duplicate key error returns `55000` after recovery.
+
+RELEASE promotes open portals and preserves each portal's original view of
 private writes. Retrying it after a row lock wait preserves later completed
 writes for subsequently bound portals and for commit.
 
