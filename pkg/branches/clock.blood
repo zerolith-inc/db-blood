@@ -1,0 +1,113 @@
+namespace branches
+
+// A deadline crossing must survive even when the operation that observed
+// it was a read, a rejection or a retry. This frame advances the clock
+// without changing the version, branch heads or request history.
+priv fn crosses(c: Catalog, before: u64, now: u64) -> bool {
+    for root in c.live {
+        if root.expires_at is .Some(at) && before < at && at <= now { return true }
+    }
+    false
+}
+
+priv fn replay_clock(c: Catalog, before: u64, data: Vec<u8>) -> u64 fails { Error } {
+    let r = std.bytes.Reader.new(data)
+    let .Some(tag) = r.take(4) else { fail .Corrupt }
+    if r.u64_le() != .Some(c.version) { fail .Corrupt }
+    let .Some(now) = r.u64_le() else { fail .Corrupt }
+    if !r.is_empty() || now <= before { fail .Corrupt }
+    if std.bytes.eq(tag, "ZBH1") {
+        if oldest(now) <= oldest(before) { fail .Corrupt }
+    } else if !std.bytes.eq(tag, "ZBT1") || !crosses(c, before, now) { fail .Corrupt }
+    now
+}
+
+pub fn Database.observe(mut db: Database, now: u64) needs { std.sys.Fs, commit.Events } fails { Error } {
+    ready(db)?
+    db.observe_deadlines(now)?
+}
+
+// Cleanup remains possible on a fenced handle. It accesses no data and
+// needs the journal only when it would be the first to cross a deadline.
+pub fn Database.observe_deadlines(mut db: Database, now: u64) needs { std.sys.Fs, commit.Events } fails { Error } {
+    if now > db.observed && crosses(db.catalog, db.observed, now) {
+        db.save_clock("ZBT1", now)?
+    }
+}
+
+// Only explicit history selectors evaluate the moving lower bound. Keep
+// the new bound even for a rejected lookup. A live head or a named pin
+// does not move it, and multiple lookups in a second share one sync.
+priv fn observe_selector(mut db: Database, now: u64, at: Selector)
+    needs { std.sys.Fs, commit.Events } fails { Error } {
+    if !(at is .Head) && oldest(now) > oldest(db.observed) {
+        db.save_clock("ZBH1", now)?
+    }
+}
+
+priv fn Database.save_clock(mut db: Database, tag: str, now: u64)
+    needs { std.sys.Fs, commit.Events } fails { Error } {
+    ready(db)?
+    let frame = Vec.with_capacity_u8(20)
+    frame.push_str(tag)
+    frame.push_u64_le(db.catalog.version)
+    frame.push_u64_le(now)
+    db.ready = false
+    try { db.journal.append(frame)? } catch { _ => fail Error.Unavailable }
+    db.ready = true
+    db.observed = now
+}
+
+// A dispatch uses the same branch for its catalog lookups, lock checks
+// and validation. An admission cannot follow a database across reopen.
+@derive(Copy)
+pub struct Access { priv instance: u64, priv branch: u64, priv at: Option<u64> }
+
+// A pure statement cannot observe a wall clock when any deadline may
+// require I/O, including one on a different branch.
+pub fn Database.untimed_statement(db: Database, branch: u64) -> Access fails { Error } {
+    ready(db)?
+    for root in db.catalog.live {
+        if root.expires_at.is_some() { fail .Invalid }
+    }
+    db.unbounded(branch)?
+}
+
+pub fn Database.unbounded(db: Database, branch: u64) -> Access fails { Error } {
+    let access = Access { instance: db.instance, branch, at: .None }
+    let _ = db.current(access)?
+    access
+}
+
+pub fn Database.admit(mut db: Database, branch: u64, now: u64) -> Access
+    needs { std.sys.Fs, commit.Events } fails { Error } {
+    db.observe(now)?
+    let access = Access { instance: db.instance, branch, at: .Some(now) }
+    let _ = db.current(access)?
+    access
+}
+
+pub fn Database.current(db: Database, access: Access) -> u64 fails { Error } {
+    ready(db)?
+    if access.instance != db.instance { fail .Invalid }
+    let root = db.catalog.live[find_root(db.catalog.live, access.branch)?]
+    if root.expires_at is .Some(deadline) {
+        let .Some(at) = access.at else { fail .Invalid }
+        if at >= deadline || db.observed >= deadline { fail .Invalid }
+    }
+    root.cut
+}
+
+pub fn Database.check_live(mut db: Database, branch: u64, now: u64) -> u64
+    needs { std.sys.Fs, commit.Events } fails { Error } {
+    let access = db.admit(branch, now)?
+    db.current(access)?
+}
+
+pub fn Database.heads_at(mut db: Database, now: u64) -> Vec<Root>
+    needs { std.sys.Fs, commit.Events } fails { Error } {
+    db.observe(now)?
+    let live = db.catalog.live.clone()
+    live.retain { root => !expired(root, db.observed) }
+    live
+}

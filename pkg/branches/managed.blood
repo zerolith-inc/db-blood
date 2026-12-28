@@ -1,0 +1,234 @@
+namespace branches
+
+priv fn expired(root: Root, now: u64) -> bool {
+    if root.expires_at is .Some(deadline) { return now >= deadline }
+    false
+}
+
+priv fn deadline(now: u64, ttl: Option<u64>) -> Option<u64> fails { Error } {
+    let .Some(seconds) = ttl else { return .None }
+    if seconds == 0 || seconds > std.u64.MAX - now { fail .Invalid }
+    .Some(now + seconds)
+}
+
+pub fn check_segment(name: str) fails { Error } {
+    if name.is_empty() || name.len() > 255 || name.contains("\0") || name.contains("/") ||
+        name == "." || name == ".." { fail .Invalid }
+}
+
+priv fn lookup(c: Catalog, principal: str, request_id: str) -> Option<Receipt> {
+    for item in c.receipts {
+        if item.actor.principal == principal && item.request_id == request_id { return .Some(item.clone()) }
+    }
+    .None
+}
+
+// NUL is outside the caller namespace. A retirement is a managed drop
+// with a stable internal request ID, recorded in the same WAL entry.
+priv const EXPIRY_ACTOR: str = "\0expiry"
+
+priv fn check_request(actor: Actor, request_id: str, action: Action, now: u64) fails { Error } {
+    if actor.principal == EXPIRY_ACTOR {
+        let .Drop(id) = action else { fail .Invalid }
+        if request_id != "$id" || actor.agent.is_some() || actor.run.is_some() { fail .Invalid }
+        return
+    }
+    if actor.principal.is_empty() || request_id.is_empty() || request_id.contains("\0") ||
+        actor.principal.contains("\0") { fail .Invalid }
+    match action {
+        .Fork { name, ttl, .. } | .Restore { name, ttl, .. } => {
+            check_segment(name)?
+            let _ = deadline(now, ttl)?
+        },
+        .Pin { name, .. } => check_segment(name)?,
+        .Lifetime { ttl, .. } => { let _ = deadline(now, ttl)? },
+        _ => {},
+    }
+}
+
+// The writer evaluates selectors and deadlines at its publication point.
+// A failed business precondition still occupies a position in the journal.
+priv fn decide(c: Catalog, action: Action, now: u64) -> Outcome fails { Error } {
+    match action {
+        .Fork { branch, at, name, .. } | .Pin { branch, at, name } => {
+            if (try find_root(c.live, branch)) is .Err(_) { return .Missing }
+            let .Ok(source) = try resolve(c, branch, at, now) else { return .Expired }
+            let bytes = std.bytes.of_str(name)
+            if action is .Fork { ttl, .. } {
+                if (try free_name(c.live, bytes)) is .Err(_) { return .Occupied }
+                return .Created { source, expires_at: deadline(now, ttl)? }
+            }
+            if (try free_name(c.pins, bytes)) is .Err(_) { return .Occupied }
+            .Pinned(source)
+        },
+        .Restore { pin, name, ttl } => {
+            let .Ok(i) = try find_root(c.pins, pin) else { return .Missing }
+            if (try free_name(c.live, std.bytes.of_str(name))) is .Err(_) { return .Occupied }
+            .Created { source: c.pins[i].cut, expires_at: deadline(now, ttl)? }
+        },
+        .Lifetime { id, ttl } => {
+            if id == 0 { return .Protected }
+            let .Ok(i) = try find_root(c.live, id) else { return .Missing }
+            if expired(c.live[i], now) { return .Expired }
+            .Changed(deadline(now, ttl)?)
+        },
+        .Drop(id) => {
+            if id == 0 { return .Protected }
+            if (try find_root(c.live, id)) is .Err(_) { return .Missing }
+            .Retired
+        },
+        .Release(id) => {
+            if (try find_root(c.pins, id)) is .Err(_) { return .Missing }
+            .Released
+        },
+    }
+}
+
+priv fn check_decision(c: Catalog, version: u64, time: u64, item: Receipt) fails { Error } {
+    if version != item.version || lookup(c, item.actor.principal, item.request_id).is_some() { fail .Invalid }
+    check_request(item.actor, item.request_id, item.action, time)?
+    if item.actor.principal == EXPIRY_ACTOR {
+        let .Drop(id) = item.action else { fail .Invalid }
+        if !expired(c.live[find_root(c.live, id)?], time) { fail .Invalid }
+    }
+    if item.outcome != decide(c, item.action, time)? { fail .Invalid }
+}
+
+priv fn effect(item: Receipt) -> Option<Edit> fails { Error } {
+    match item.outcome {
+        .Created { source, .. } => match item.action {
+            .Fork { name, .. } | .Restore { name, .. } => .Some(.Fork { source, name: std.bytes.of_str(name) }),
+            _ => fail .Invalid,
+        },
+        .Pinned(source) => {
+            let .Pin { name, .. } = item.action else { fail .Invalid }
+            .Some(.Pin { source, name: std.bytes.of_str(name) })
+        },
+        .Retired => {
+            let .Drop(id) = item.action else { fail .Invalid }
+            .Some(.Drop(id))
+        },
+        .Released => {
+            let .Release(id) = item.action else { fail .Invalid }
+            .Some(.Release(id))
+        },
+        _ => .None,
+    }
+}
+
+// Deadlines are a projection of the same durable outcomes, including
+// PATCH-to-null. A retired identity never transfers its deadline by name.
+priv fn project_deadline(mut roots: Vec<Root>, item: Receipt) fails { Error } {
+    let (id, until) = match item.outcome {
+        .Created { expires_at, .. } => (item.version, expires_at),
+        .Changed(value) => {
+            let .Lifetime { id, .. } = item.action else { fail .Invalid }
+            (id, value)
+        },
+        _ => return,
+    }
+    if (try find_root(roots, id)) is .Ok(i) { roots[i].expires_at = until }
+}
+
+pub fn Database.receipt(db: Database, principal: str, request_id: str) -> Option<Receipt> fails { Error } {
+    ready(db)?
+    lookup(db.catalog, principal, request_id)
+}
+
+// The control layer authenticates and reauthorizes before every call.
+// Never resolve a retry against a different head or a reused name.
+pub fn Database.request(mut db: Database, now: u64, actor: Actor, request_id: str, action: Action)
+    -> Receipt needs { std.sys.Fs, commit.Events } fails { Error, commit.Error, std.sys.IoError } {
+    db.observe(now)?
+    if actor.principal == EXPIRY_ACTOR { fail Error.Invalid }
+    if db.receipt(actor.principal, request_id)? is .Some(prior) {
+        // The original run is audit evidence, not part of the request key.
+        if prior.action != action { fail Error.Conflict }
+        return prior
+    }
+    if now < db.observed { fail Error.Invalid }
+    check_request(actor, request_id, action, now)?
+    // A fresh allocation can reclaim a due name even before the next
+    // maintenance tick. Retries above never allocate or advance the cut.
+    if action is .Fork { .. } || action is .Restore { .. } {
+        let _ = retire_due(mut db, now, now)?
+    }
+    let item = Receipt { actor: actor.clone(), request_id: request_id.clone(), action: action.clone(),
+        version: db.catalog.version + 1, outcome: decide(db.catalog, action, now)? }
+    append_edit(mut db, now, .Managed(item.clone()))?
+    item
+}
+
+pub fn Database.expire(mut db: Database, now: u64) -> u64
+    needs { std.sys.Fs, commit.Events } fails { Error, commit.Error, std.sys.IoError } {
+    db.observe(now)?
+    if now < db.observed { fail Error.Invalid }
+    retire_due(mut db, now, now)?
+}
+
+// Select deadlines through the cutoff, but publish at the current time.
+priv fn retire_due(mut db: Database, now: u64, through: u64) -> u64
+    needs { std.sys.Fs, commit.Events } fails { Error, commit.Error, std.sys.IoError } {
+    let due: Vec<u64> = []
+    for root in db.catalog.live {
+        if expired(root, through) { due.push(root.id) }
+    }
+    for id in due {
+        let item = Receipt { actor: .{ principal: EXPIRY_ACTOR }, request_id: "$id",
+            version: db.catalog.version + 1, action: .Drop(id), outcome: .Retired }
+        append_edit(mut db, now, .Managed(item))?
+    }
+    due.len()
+}
+
+// A checkpoint can outlive both the source and its name. Check what is
+// independent of that discarded history without resolving the request again.
+priv fn valid_receipts(c: Catalog) -> bool {
+    let last = 0u64
+    let seen: Set<str> = Set.new()
+    for item in c.receipts {
+        if item.version <= last || item.version > c.version { return false }
+        last = item.version
+        let time = c.times[last]
+        if (try check_request(item.actor, item.request_id, item.action, time)) is .Err(_) { return false }
+        if !seen.insert("${item.actor.principal}\0${item.request_id}") { return false }
+        match item.outcome {
+            .Created { source, expires_at } => {
+                if source >= last { return false }
+                match item.action {
+                    .Fork { ttl, .. } | .Restore { ttl, .. } => {
+                        if (try deadline(time, ttl)) != .Ok(expires_at) { return false }
+                    },
+                    _ => return false,
+                }
+            },
+            .Changed(until) => {
+                let .Lifetime { id, ttl } = item.action else { return false }
+                if id == 0 || id >= last || (try deadline(time, ttl)) != .Ok(until) { return false }
+            },
+            .Pinned(cut) => if cut >= last || !(item.action is .Pin { .. }) { return false },
+            .Retired => {
+                let .Drop(id) = item.action else { return false }
+                if id == 0 || id >= last { return false }
+            },
+            .Released => {
+                let .Release(id) = item.action else { return false }
+                if id == 0 || id >= last { return false }
+            },
+            .Protected => match item.action {
+                .Drop(0) | .Lifetime { id: 0, .. } => {},
+                _ => return false,
+            },
+            .Occupied => match item.action {
+                .Fork { .. } | .Pin { .. } | .Restore { .. } => {},
+                _ => return false,
+            },
+            .Expired => match item.action {
+                .Fork { .. } | .Pin { .. } | .Lifetime { .. } => {},
+                _ => return false,
+            },
+            .Missing => {},
+        }
+    }
+    true
+}

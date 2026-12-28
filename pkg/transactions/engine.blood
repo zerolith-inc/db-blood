@@ -14,6 +14,7 @@ pub struct Span { lower: Vec<u8>, upper: Option<Vec<u8>> }
 priv struct Transaction {
     id: u64,
     branch: u64,
+    access: branches.Access,
     level: Isolation,
     read_only: bool,
     reader: u64,
@@ -67,12 +68,23 @@ pub fn Engine.manage(mut e: Engine, now: u64, command: branches.Command) -> u64
 
 pub fn Engine.begin(mut e: Engine, branch: u64, level: Isolation, read_only: bool) -> u64
     fails { Error, branches.Error } {
-    let _ = e.db.head(branch)?
+    let access = e.db.unbounded(branch)?
+    begin_with(mut e, branch, level, read_only, access)?
+}
+
+pub fn Engine.begin_at(mut e: Engine, branch: u64, level: Isolation, read_only: bool, now: u64) -> u64
+    needs { std.sys.Fs, commit.Events } fails { Error, branches.Error } {
+    let access = e.db.admit(branch, now)?
+    begin_with(mut e, branch, level, read_only, access)?
+}
+
+priv fn begin_with(mut e: Engine, branch: u64, level: Isolation, read_only: bool, access: branches.Access) -> u64
+    fails { Error } {
     let id = e.next
     if id == std.u64.MAX { fail Error.Invalid }
     e.next += 1
     e.active.push(.{
-        id, branch, level, read_only, reader: 0, executing: false, failed: false,
+        id, branch, access, level, read_only, reader: 0, executing: false, failed: false,
         prior: 0, prior_ranges: 0, edits: [], ranges: [], scopes: [], next_scope: 1, reads: [],
         own_allocations: std.BTreeSet.new(), locked: .None, waiting: .None, relation: .None,
     })
@@ -97,19 +109,60 @@ priv fn fixed(level: Isolation) -> bool {
     level is .RepeatableRead || level is .Serializable
 }
 
+pub fn Engine.check_live(mut e: Engine, branch: u64, now: u64)
+    needs { std.sys.Fs, commit.Events } fails { branches.Error } {
+    let _ = e.db.admit(branch, now)?
+}
+
+pub fn Engine.observe(mut e: Engine, now: u64) needs { std.sys.Fs, commit.Events } fails { branches.Error } {
+    e.db.observe_deadlines(now)?
+}
+
+// In-memory dispatch is available only for a database without deadlines.
+// Production SQL uses start_at even on main.
 pub fn Engine.start(mut e: Engine, id: u64, now: u64) fails { Error, branches.Error } {
     let i = require_state(e, id, false)?
-    let branch = e.active[i].branch
-    let opening = e.active[i].reader == 0
-    let result = if opening { try e.db.acquire(now, .Branch { id: branch, at: .Head }) }
-        else { try e.db.head(branch) }
-    match result {
-        .Ok(reader) => { if opening { e.active[i].reader = reader } },
-        .Err(err) => {
-            e.reject(id)?
-            fail err
-        },
+    let admission = try {
+        let access = e.db.untimed_statement(e.active[i].branch)?
+        let reader = if e.active[i].reader == 0 { e.db.open_untimed(access, now)? } else { e.active[i].reader }
+        (access, reader)
     }
+    start_with(mut e, i, admission)?
+}
+
+pub fn Engine.start_at(mut e: Engine, id: u64, now: u64)
+    needs { std.sys.Fs, commit.Events } fails { Error, branches.Error } {
+    let i = require_state(e, id, false)?
+    let access = admit_statement(mut e, i, now)?
+    start_admitted(mut e, i, access, now)?
+}
+
+// Admission precedes any relation wait. The reader is opened only
+// after the lock is granted, using the successful attempt's access.
+priv fn admit_statement(mut e: Engine, i: u64, now: u64) -> branches.Access
+    needs { std.sys.Fs, commit.Events } fails { Error, branches.Error } {
+    try { e.db.admit(e.active[i].branch, now)? } catch {
+        err => { e.reject(e.active[i].id)?; fail err },
+    }
+}
+
+priv fn start_admitted(mut e: Engine, i: u64, access: branches.Access, now: u64)
+    needs { std.sys.Fs, commit.Events } fails { Error, branches.Error } {
+    let admission = try {
+        let reader = if e.active[i].reader == 0 { e.db.open_statement(access, now)? } else { e.active[i].reader }
+        (access, reader)
+    }
+    start_with(mut e, i, admission)?
+}
+
+priv fn start_with(mut e: Engine, i: u64, admission: Result<(branches.Access, u64), branches.Error>)
+    fails { Error, branches.Error } {
+    let (access, reader) = match admission {
+        .Ok(pair) => pair,
+        .Err(err) => { e.reject(e.active[i].id)?; fail err },
+    }
+    e.active[i].access = access
+    e.active[i].reader = reader
     e.active[i].prior = e.active[i].edits.len()
     e.active[i].prior_ranges = e.active[i].ranges.len()
     e.active[i].probe_mark = .None
@@ -157,20 +210,26 @@ priv fn observe_allocations(mut e: Engine, i: u64, committing: bool) fails { bra
     }
 }
 
+pub fn Engine.has_writes(e: Engine, id: u64) -> bool fails { Error } {
+    let tx = e.active[require_state(e, id, false)?]
+    !tx.edits.is_empty() || !tx.ranges.is_empty()
+}
+
 pub fn Engine.commit_tx(mut e: Engine, id: u64, now: u64) -> Resolution
     needs { std.sys.Fs, commit.Events } fails { Error, branches.Error, commit.Error, std.sys.IoError } {
     let i = index(e, id)?
     if e.active[i].executing || e.active[i].relation.is_some() { fail Error.Invalid }
     if e.active[i].failed {
         e.abort(id)?
+        e.db.observe_deadlines(now)?
         return .RolledBack
     }
     let branch = e.active[i].branch
-    if (try e.db.head(branch)) is .Err(err) {
-        e.abort(id)?
-        fail err
+    match try e.db.admit(branch, now) {
+        .Ok(access) => e.active[i].access = access,
+        .Err(err) => { e.abort(id)?; fail err },
     }
-    if e.active[i].edits.is_empty() && e.active[i].ranges.is_empty() {
+    if !e.has_writes(id)? {
         observe_allocations(mut e, i, true)?
         e.abort(id)?
         return .ReadOnly

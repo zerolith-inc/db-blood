@@ -5,7 +5,7 @@ pub enum Row { Locked(Option<Vec<u8>>), Waiting, Skipped }
 
 priv fn live_branch(mut e: Engine, i: u64) -> u64 fails { Error, branches.Error } {
     let branch = e.active[i].branch
-    if (try e.db.head(branch)) is .Err(err) {
+    if (try e.db.current(e.active[i].access)) is .Err(err) {
         e.reject(e.active[i].id)?
         fail err
     }
@@ -60,8 +60,8 @@ pub fn Engine.lock(mut e: Engine, id: u64, key: Vec<u8>, policy: locks.Policy)
         .Skipped => return .Skipped,
         _ => {},
     }
-    let branch = e.active[i].branch
-    if fixed(e.active[i].level) && e.db.changed(branch, e.active[i].reader, key, successor(key))? {
+    let access = e.active[i].access
+    if fixed(e.active[i].level) && e.db.changed_except(access, e.active[i].reader, key, successor(key), std.BTreeSet.new())? {
         e.reject(id)?
         fail .Serialization
     }
@@ -73,7 +73,7 @@ pub fn Engine.lock(mut e: Engine, id: u64, key: Vec<u8>, policy: locks.Policy)
     if e.active[i].level is .Serializable {
         e.active[i].reads.push(.{ lower: key.clone(), upper: successor(key) })
     }
-    .Locked(e.db.latest(branch, key)?)
+    .Locked(e.db.read_live(access, key)?)
 }
 
 pub fn Engine.stage(mut e: Engine, id: u64, change: types.Change) fails { Error } {
@@ -92,6 +92,12 @@ pub fn Engine.stage(mut e: Engine, id: u64, change: types.Change) fails { Error 
 // blocked by DDL must bind to the schema that survives the wait.
 pub fn Engine.relation(mut e: Engine, id: u64, key: Vec<u8>, mode: locks.Mode) -> bool
     fails { Error, branches.Error } {
+    let i = relation_index(e, id, key, mode)?
+    let _ = live_branch(mut e, i)?
+    acquire_relation(mut e, i, key, mode)?
+}
+
+priv fn relation_index(e: Engine, id: u64, key: Vec<u8>, mode: locks.Mode) -> u64 fails { Error } {
     let i = index(e, id)?
     if e.active[i].failed { fail .Failed }
     if e.active[i].executing { fail Error.Invalid }
@@ -100,7 +106,13 @@ pub fn Engine.relation(mut e: Engine, id: u64, key: Vec<u8>, mode: locks.Mode) -
         let (target, requested) = pending
         if key != target || mode != requested { fail Error.Invalid }
     }
-    let branch = live_branch(mut e, i)?
+    i
+}
+
+priv fn acquire_relation(mut e: Engine, i: u64, key: Vec<u8>, mode: locks.Mode) -> bool
+    fails { Error, branches.Error } {
+    let id = e.active[i].id
+    let branch = e.active[i].branch
     match e.manager.acquire_in(id, branch, key, mode, .Wait, current_scope(e.active[i])) {
         .Granted => { e.active[i].relation = .None; true },
         .Waiting => { e.active[i].relation = .Some((key.clone(), mode)); false },
@@ -113,11 +125,12 @@ pub fn Engine.relation(mut e: Engine, id: u64, key: Vec<u8>, mode: locks.Mode) -
 // Only the successful attempt can append a grant. Reusing a lock from
 // an earlier statement leaves the acquisition log at the same mark.
 pub fn Engine.start_relation_probe(mut e: Engine, id: u64, now: u64, key: Vec<u8>) -> bool
-    fails { Error, branches.Error } {
+    needs { std.sys.Fs, commit.Events } fails { Error, branches.Error } {
+    let i = relation_index(e, id, key, .TableAccessExclusive)?
+    let access = admit_statement(mut e, i, now)?
     let mark = e.manager.mark(id)
-    if !e.relation(id, key, .TableAccessExclusive)? { return false }
-    e.start(id, now)?
-    let i = index(e, id)?
+    if !acquire_relation(mut e, i, key, .TableAccessExclusive)? { return false }
+    start_admitted(mut e, i, access, now)?
     e.active[i].probe_mark = .Some(mark)
     true
 }

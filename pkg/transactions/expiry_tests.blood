@@ -1,0 +1,263 @@
+namespace transactions
+
+@tag("live")
+test "expiry preserves an in flight read but fences every isolation level before another statement or commit" {
+    provide { std.sys.Host, commit.Silent } {
+        for level in [Isolation.RepeatableRead, Isolation.Serializable, Isolation.ReadCommitted, Isolation.ReadUncommitted] {
+            let tmp = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let path = tmp.join("db")?
+            std.sys.Fs.make_dir_all(path)?
+            let tenant: types.TenantId = .{ bytes: [1; 16] }
+            let database: types.DatabaseId = .{ bytes: [2; 16] }
+            {
+                let db = branches.Database.open(path, .Create, tenant, database)?
+                defer branches.Database.close(move db)
+                assert db.request(1, .{ principal: "a" }, "new",
+                    .Fork { branch: 0, at: .Head, name: "trial", ttl: .Some(2) })?.version == 1
+                assert db.apply(2, .Write { branch: 1, changes: [.{ key: [1], value: .Some([7]) }] })? == 2
+                assert db.apply(2, .Checkpoint)? == 3
+            }
+            let db = branches.Database.open(path, .Recover, tenant, database)?
+            let e = Engine.new(move db)
+            defer Engine.close(move e)
+            assert (try { let _ = e.begin(1, level, true)?; false } catch { branches.Error.Invalid => true, _ => ? })
+            let tx = e.begin_at(1, level, true, 2)?
+            let running = e.begin_at(1, level, true, 2)?
+            e.start_at(running, 2)?
+            e.start_at(tx, 2)?
+            assert e.get(tx, [1])? == .Some([7])
+            e.end_statement(tx)?
+            assert (try { e.start_at(tx, 3)?; false } catch { branches.Error.Invalid => true, _ => ? })
+            assert e.commit_tx(tx, 3)? == .RolledBack
+            assert e.get(running, [1])? == .Some([7])
+            e.end_statement(running)?
+            assert (try { let _ = e.commit_tx(running, 3)?; false } catch { branches.Error.Invalid => true, _ => ? })
+            assert e.active.is_empty()
+        }
+    }
+}
+
+@tag("native")
+test "expiry is durable even if a main reader aborts at the deadline" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        {
+            let e = open_store(.Create)?
+            defer Engine.close(move e)
+            let _ = e.db.request(1, .{ principal: "p" }, "new",
+                .Fork { branch: 0, at: .Head, name: "temp", ttl: .Some(2) })?
+            // A pure statement cannot serve this database even just before
+            // expiry. Its caller must use the durable dispatch path.
+            for t in 2..4u64 {
+                let pure = e.begin(0, .ReadCommitted, true)?
+                assert (try { e.start(pure, t)?; false } catch { branches.Error.Invalid => true, _ => ? })
+                e.abort(pure)?
+            }
+            let tx = e.begin(0, .ReadCommitted, true)?
+            e.start_at(tx, 3)?
+            e.end_statement(tx)?
+            e.abort(tx)?
+            assert (try { let _ = e.begin_at(1, .ReadCommitted, true, 2)?; false } catch { branches.Error.Invalid => true, _ => ? })
+        }
+        std.sim.Disk.crash(0)
+        let e = open_store(.Recover)?
+        defer Engine.close(move e)
+        assert (try { let _ = e.begin_at(1, .ReadCommitted, true, 2)?; false } catch { branches.Error.Invalid => true, _ => ? })
+    }
+}
+
+@tag("native")
+test "expiry crossed during a failed transaction commit survives restart" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        {
+            let e = open_store(.Create)?
+            defer Engine.close(move e)
+            let _ = e.db.request(1, .{ principal: "p" }, "new",
+                .Fork { branch: 0, at: .Head, name: "temp", ttl: .Some(2) })?
+            let tx = e.begin_at(1, .ReadCommitted, false, 2)?
+            e.reject(tx)?
+            assert e.commit_tx(tx, 3)? == .RolledBack
+            assert e.active.is_empty()
+        }
+        std.sim.Disk.crash(0)
+        let e = open_store(.Recover)?
+        defer Engine.close(move e)
+        assert (try { let _ = e.begin_at(1, .ReadCommitted, true, 2)?; false } catch { branches.Error.Invalid => true, _ => ? })
+    }
+}
+
+@tag("native")
+test "expiry fences a shared range retry after a row wait and survives clock rollback" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        {
+            let e = open_store(.Create)?
+            defer Engine.close(move e)
+            let _ = e.db.request(1, .{ principal: "p" }, "new",
+                .Fork { branch: 0, at: .Head, name: "trial", ttl: .Some(2) })?
+            let tx = e.begin_at(1, .ReadCommitted, false, 2)?
+            let blocker = e.begin_at(1, .ReadCommitted, false, 2)?
+            e.start_at(tx, 2)?
+            assert e.reserve_shared(tx, 2, [1], 1, 10)? == .Some(0)
+            e.start_at(blocker, 2)?
+            assert e.lock(blocker, [2], .Wait)? == .Locked(.None)
+            assert e.lock(tx, [2], .Wait)? == .Waiting
+            e.abort(blocker)?
+            assert e.resume_write(tx)?
+            assert e.reserve_shared(tx, 2, [1], 1, 10)? == .Some(0)
+            assert (try { let _ = e.reserve_shared(tx, 3, [1], 1, 10)?; false } catch { branches.Error.Invalid => true, _ => ? })
+            assert e.manager.mark(tx) == 0
+            e.abort(tx)?
+        }
+        std.sim.Disk.crash(0)
+        let e = open_store(.Recover)?
+        defer Engine.close(move e)
+        assert (try { let _ = e.begin_at(1, .ReadCommitted, true, 2)?; false } catch { branches.Error.Invalid => true, _ => ? })
+    }
+}
+
+@tag("native")
+test "an exhausted shared counter on main still records another branch's expiry" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        {
+            let e = open_store(.Create)?
+            defer Engine.close(move e)
+            let _ = e.db.request(1, .{ principal: "p" }, "new",
+                .Fork { branch: 0, at: .Head, name: "trial", ttl: .Some(2) })?
+            let tx = e.begin_at(0, .ReadCommitted, false, 2)?
+            e.start_at(tx, 2)?
+            assert e.reserve_shared(tx, 3, [1], 1, 0)? == .None
+            e.abort(tx)?
+        }
+        std.sim.Disk.crash(0)
+        let e = open_store(.Recover)?
+        defer Engine.close(move e)
+        assert (try { let _ = e.begin_at(1, .ReadCommitted, true, 2)?; false } catch { branches.Error.Invalid => true, _ => ? })
+    }
+}
+
+@tag("native")
+test "expiry precedes a contested relation probe and survives restart" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        {
+            let e = open_store(.Create)?
+            defer Engine.close(move e)
+            let _ = e.db.request(1, .{ principal: "p" }, "new",
+                .Fork { branch: 0, at: .Head, name: "trial", ttl: .Some(2) })?
+            let blocker = e.begin_at(1, .ReadCommitted, false, 2)?
+            let tx = e.begin_at(1, .ReadCommitted, false, 2)?
+            assert e.relation(blocker, [5], .TableAccessExclusive)?
+            assert (try { let _ = e.start_relation_probe(tx, 3, [5])?; false } catch { branches.Error.Invalid => true, _ => ? })
+            // Do not let cleanup at the deadline mask a missing clock record.
+            assert e.commit_tx(tx, 2)? == .RolledBack
+            e.abort(blocker)?
+        }
+        std.sim.Disk.crash(0)
+        let e = open_store(.Recover)?
+        defer Engine.close(move e)
+        assert (try { let _ = e.begin_at(1, .ReadCommitted, true, 2)?; false } catch { branches.Error.Invalid => true, _ => ? })
+    }
+}
+
+@tag("native")
+@tag("faults")
+test "expiry sync failure unwinds a pending relation probe and its transaction" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+        let _ = e.db.request(1, .{ principal: "p" }, "new",
+            .Fork { branch: 0, at: .Head, name: "trial", ttl: .Some(2) })?
+        let blocker = e.begin_at(1, .ReadCommitted, false, 2)?
+        let tx = e.begin_at(1, .RepeatableRead, false, 2)?
+        e.start_at(tx, 2)?
+        put(mut e, tx, 2, 22)?
+        e.end_statement(tx)?
+        assert e.relation(blocker, [5], .TableAccessExclusive)?
+        assert !e.start_relation_probe(tx, 2, [5])?
+        let _ = std.sim.Disk.run(.Cut { at: 2, before: true })?
+        assert (try { let _ = e.start_relation_probe(tx, 3, [5])?; false } catch { branches.Error.Unavailable => true, _ => ? })
+        let .Cut { edges, hit } = std.sim.Disk.run(.CutState)? else { fail Error.Invalid }
+        assert hit && edges == 2
+        let i = index(e, tx)?
+        assert e.active[i].failed && e.active[i].reader == 0 && e.active[i].relation.is_none()
+        assert e.active[i].edits.is_empty() && e.manager.mark(tx) == 0
+        e.abort(blocker)?
+        // The database is fenced, so check the queue directly before ending tx.
+        assert e.manager.acquire(e.next, 1, [5], .TableAccessExclusive, .Nowait) == .Granted
+        e.manager.finish(e.next)
+        assert (try { let _ = e.commit_tx(tx, 3)?; false } catch { branches.Error.Unavailable => true, _ => ? })
+        assert e.active.is_empty()
+    }
+}
+
+@tag("native")
+test "expiry retires a fork before name reuse while earlier readers and children keep the old cut" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let actor = branches.Actor { principal: "p" }
+        let fork = branches.Action.Fork { branch: 0, at: .Head, name: "trial", ttl: .Some(2) }
+        {
+            let e = open_store(.Create)?
+            defer Engine.close(move e)
+            assert e.db.request(1, actor, "first", fork)?.version == 1
+            let tx = e.begin_at(1, .ReadCommitted, false, 2)?
+            e.start_at(tx, 2)?
+            put(mut e, tx, 1, 7)?
+            e.end_statement(tx)?
+            assert e.commit_tx(tx, 2)? == .Published(2)
+            let child = e.manage(2, .Fork { branch: 1, at: .Head, name: [99] })?
+            let reader = e.begin_at(1, .ReadCommitted, true, 2)?
+            e.start_at(reader, 2)?
+            // The due retirement and the new identity have distinct versions.
+            let fresh = e.manage(3, .Fork { branch: 0, at: .Head, name: std.bytes.of_str("trial") })?
+            assert fresh == child + 2
+            assert e.get(reader, [1])? == .Some([7])
+            e.abort(reader)?
+            assert e.db.latest(child, [1])? == .Some([7])
+            assert e.db.latest(fresh, [1])? == .None
+            assert e.db.request(3, actor, "first", fork)?.version == 1
+            assert e.manage(3, .Checkpoint)? == fresh + 1
+        }
+        std.sim.Disk.crash(0)
+        let e = open_store(.Recover)?
+        defer Engine.close(move e)
+        assert e.db.heads_at(4)?.len() == 3
+        assert e.db.request(4, actor, "first", fork)?.version == 1
+        assert e.db.latest(3, [1])? == .Some([7])
+        assert e.db.latest(5, [1])? == .None
+    }
+}
+
+@tag("native")
+test "expiry retires a fork before managed restore without changing the original success or refusal" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let actor = branches.Actor { principal: "p" }
+        let fork = branches.Action.Fork { branch: 0, at: .Head, name: "trial", ttl: .Some(2) }
+        let restore = branches.Action.Restore { pin: 2, name: "trial", ttl: .Some(1) }
+        {
+            let e = open_store(.Create)?
+            defer Engine.close(move e)
+            assert e.db.request(1, actor, "first", fork)?.version == 1
+            assert e.db.request(2, actor, "save", .Pin { branch: 1, at: .Head, name: "old" })?.outcome == .Pinned(1)
+            assert e.db.request(2, actor, "busy", restore)?.outcome == .Occupied
+            assert e.db.request(3, actor, "retry", restore)?.outcome == .Created { source: 1, expires_at: .Some(4) }
+        }
+        std.sim.Disk.crash(0)
+        let e = open_store(.Recover)?
+        defer Engine.close(move e)
+        assert e.db.request(4, actor, "first", fork)?.version == 1
+        assert e.db.request(4, actor, "busy", restore)?.outcome == .Occupied
+        assert e.db.request(4, actor, "retry", restore)?.version == 5
+        let next = e.db.request(4, actor, "next", fork)?
+        assert next.version == 7
+        assert next.outcome == .Created { source: 0, expires_at: .Some(6) }
+        assert e.db.expire(4)? == 0
+        assert e.db.heads_at(4)?.len() == 2
+    }
+}

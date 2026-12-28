@@ -36,6 +36,7 @@ pub struct Session {
     priv tx: u64,
     priv state: State,
     priv pending: Option<Pending>,
+    priv completed: Vec<Output> = [],
 }
 
 pub fn Session.new(branch: u64) -> Session {
@@ -45,7 +46,14 @@ pub fn Session.new(branch: u64) -> Session {
 // Wire clients include source identities even for empty result sets.
 pub fn Session.describe_sources(mut s: Session) { s.origins = true }
 
+// After a failed submission or resume, take only the results completed by
+// that call. A normal reply (including a wait) already owns its results.
+pub fn Session.take_completed(mut s: Session) -> Vec<Output> {
+    std.mem.replace(mut s.completed, [])
+}
+
 priv fn bind(mut s: Session, e: transactions.Engine) fails { transactions.Error } {
+    s.completed = []
     let instance = e.instance_id()
     if s.owner is .Some(id) {
         if id != instance { fail transactions.Error.Invalid }
@@ -72,21 +80,49 @@ priv fn reject(mut s: Session, mut e: transactions.Engine) fails { transactions.
 pub fn Session.query(mut s: Session, mut e: transactions.Engine, now: u64, sql: str) -> Reply
     needs { std.sys.Fs, commit.Events, parser.PgQuery, Pglz }
     fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
-    submit(mut s, mut e, now, sql, .None)?
+    provide { std.sys.Clock.Fixed } {
+        submit(mut s, mut e, .Some(now), sql, .None)?
+    }
+}
+
+// The server samples the injected wall clock at every admission boundary.
+// Deterministic transcripts supply one fixed time for the whole message.
+pub fn Session.query_live(mut s: Session, mut e: transactions.Engine, sql: str) -> Reply
+    needs { std.sys.Clock, std.sys.Fs, commit.Events, parser.PgQuery, Pglz }
+    fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
+    submit(mut s, mut e, .None, sql, .None)?
+}
+
+priv fn seconds(fixed: Option<u64>) -> u64 needs { std.sys.Clock } {
+    if fixed is .Some(now) { return now }
+    (std.sys.Clock.wall().ns / 1000000000).to_u64()
 }
 
 // The comparison harness can force either physical plan on the same SQL.
 pub fn Session.execute(mut s: Session, mut e: transactions.Engine, now: u64, sql: str, path: Path) -> Reply
     needs { std.sys.Fs, commit.Events, parser.PgQuery, Pglz }
     fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
-    submit(mut s, mut e, now, sql, .Some(path.clone()))?
+    provide { std.sys.Clock.Fixed } {
+        submit(mut s, mut e, .Some(now), sql, .Some(path.clone()))?
+    }
 }
 
-priv fn submit(mut s: Session, mut e: transactions.Engine, now: u64, sql: str, path: Option<Path>) -> Reply
-    needs { std.sys.Fs, commit.Events, parser.PgQuery, Pglz }
+// Even rollback and malformed batches can cross a deadline. If recording
+// it fails, release local locks and pins before reporting the storage error.
+priv fn observe_dispatch(mut s: Session, mut e: transactions.Engine, now: u64)
+    needs { std.sys.Fs, commit.Events } fails { transactions.Error, branches.Error } {
+    if (try e.observe(now)) is .Err(err) {
+        s.disconnect(mut e)?
+        fail err
+    }
+}
+
+priv fn submit(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, sql: str, path: Option<Path>) -> Reply
+    needs { std.sys.Clock, std.sys.Fs, commit.Events, parser.PgQuery, Pglz }
     fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
     bind(mut s, e)?
     if s.pending.is_some() { fail transactions.Error.Invalid }
+    observe_dispatch(mut s, mut e, seconds(fixed))?
     let statements = match try parser.located(sql) {
         .Ok(batch) => batch,
         .Err(error) => {
@@ -100,7 +136,7 @@ priv fn submit(mut s: Session, mut e: transactions.Engine, now: u64, sql: str, p
         },
     }
     if statements.is_empty() { return .{ results: [.Empty], state: s.state } }
-    run(mut s, mut e, now, .{ sql: sql.clone(), statements, path: path.clone(), at: 0 })?
+    run(mut s, mut e, fixed, .{ sql: sql.clone(), statements, path: path.clone(), at: 0 })?
 }
 
 // Prefix results are delivered only once. Resume the exact statement
@@ -108,9 +144,24 @@ priv fn submit(mut s: Session, mut e: transactions.Engine, now: u64, sql: str, p
 pub fn Session.resume(mut s: Session, mut e: transactions.Engine, now: u64) -> Reply
     needs { std.sys.Fs, commit.Events, Pglz }
     fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
+    provide { std.sys.Clock.Fixed } {
+        resume_at(mut s, mut e, .Some(now))?
+    }
+}
+
+pub fn Session.resume_live(mut s: Session, mut e: transactions.Engine) -> Reply
+    needs { std.sys.Clock, std.sys.Fs, commit.Events, Pglz }
+    fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
+    resume_at(mut s, mut e, .None)?
+}
+
+priv fn resume_at(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>) -> Reply
+    needs { std.sys.Clock, std.sys.Fs, commit.Events, Pglz }
+    fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
     bind(mut s, e)?
     let .Some(batch) = std.mem.replace(mut s.pending, .None) else { fail transactions.Error.Invalid }
-    run(mut s, mut e, now, batch)?
+    observe_dispatch(mut s, mut e, seconds(fixed))?
+    run(mut s, mut e, fixed, batch)?
 }
 
 priv fn finish(mut s: Session, mut e: transactions.Engine, now: u64) -> transactions.Resolution
@@ -122,18 +173,33 @@ priv fn finish(mut s: Session, mut e: transactions.Engine, now: u64) -> transact
     e.commit_tx(tx, now)?
 }
 
-priv fn run(mut s: Session, mut e: transactions.Engine, now: u64, batch: Pending) -> Reply
-    needs { std.sys.Fs, commit.Events, Pglz }
+priv fn run(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, batch: Pending) -> Reply
+    needs { std.sys.Clock, std.sys.Fs, commit.Events, Pglz }
     fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
     let results: Vec<Output> = []
+    try {
+        run_statements(mut s, mut e, fixed, batch, mut results)?
+    } catch {
+        err => { s.completed = move results; fail err },
+    }
+    .{ results, state: s.state, waiting: s.pending.is_some() }
+}
+
+priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, batch: Pending,
+    mut results: Vec<Output>)
+    needs { std.sys.Clock, std.sys.Fs, commit.Events, Pglz }
+    fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
     let drop_lock = batch.drop_lock.clone()
     for i in batch.at..batch.statements.len() {
+        let now = seconds(fixed)
+        observe_dispatch(mut s, mut e, now)?
         let stmt = batch.statements[i].statement
         if stmt is .Rollback || stmt is .Commit {
             if stmt is .Rollback || s.state is .InError {
                 s.disconnect(mut e)?
                 results.push(.Command("ROLLBACK"))
             } else {
+                if s.tx == 0 { e.check_live(s.branch, now)? }
                 let outcome = finish(mut s, mut e, now)?
                 results.push(.Command(if outcome is .RolledBack { "ROLLBACK" } else { "COMMIT" }))
             }
@@ -143,7 +209,13 @@ priv fn run(mut s: Session, mut e: transactions.Engine, now: u64, batch: Pending
             results.push(.Failure(.{ code: "25P02" }))
             break
         }
-        if s.tx == 0 { s.tx = e.begin(s.branch, .ReadCommitted, false)? }
+        // Name resolution and a resumed row wait may precede Engine.start.
+        // Recheck the original identity before either can return anything.
+        if s.tx != 0 && (try e.check_live(s.branch, now)) is .Err(err) {
+            reject(mut s, mut e)?
+            fail err
+        }
+        if s.tx == 0 { s.tx = e.begin_at(s.branch, .ReadCommitted, false, now)? }
         if stmt is .Begin {
             s.state = .InTrans
             results.push(.Command("BEGIN"))
@@ -165,15 +237,21 @@ priv fn run(mut s: Session, mut e: transactions.Engine, now: u64, batch: Pending
         }
         let .Some(output) = answer else {
             s.pending = .Some(.{ sql: batch.sql.clone(), statements: batch.statements.clone(), path: batch.path.clone(), at: i, drop_lock })
-            return .{ results, state: s.state, waiting: true }
+            return
         }
         let failed = output is .Failure(_)
-        results.push(output)
         if failed {
             reject(mut s, mut e)?
-            break
+        } else if s.state is .Idle && i + 1 == batch.statements.len() {
+            // The last statement is only complete after implicit commit.
+            // A read without private writes can finish on its pinned view.
+            let end = seconds(fixed)
+            observe_dispatch(mut s, mut e, end)?
+            if output is .Rows { .. } && !e.has_writes(s.tx)? {
+                s.disconnect(mut e)?
+            } else { let _ = finish(mut s, mut e, end)? }
         }
+        results.push(output)
+        if failed { break }
     }
-    if s.state is .Idle { let _ = finish(mut s, mut e, now)? }
-    .{ results, state: s.state }
 }
