@@ -211,6 +211,55 @@ def expired_waiter(proc, stack, connect, main):
     check(writes(ttl["version"]), [spare_id] * 2 + [0] * 12)
 
 
+def sync_release(proc, stack, connect, main, spare, a, x):
+    holder, waiter = connect("A"), connect("A")
+    wire = frames["wire"]
+    sock = stack.enter_context(socket.socket(fileno=os.dup(holder.pgconn.socket)))
+    sock.settimeout(5)
+    reader = stack.enter_context(sock.makefile("rb"))
+    sock.sendall(wire["parse"]("", "UPDATE items SET label='held' WHERE id=2")
+                 + wire["bind"]("", "") + wire["execute"]("") + wire["message"](b"H"))
+    for frame in (wire["PARSED"], wire["BOUND"], frames["complete"]("UPDATE 1")):
+        check(frames["receive"](reader), frame)
+
+    cut = cli("history")["cut"]
+    with stepping(proc) as until:
+        waiter.pgconn.send_query(b"UPDATE items SET label='prefix' WHERE id=1; "
+                                 b"UPDATE items SET label='resumed' WHERE id=2")
+        until(waiter.pgconn.socket)
+        prefix = local["next_result"](waiter, time.monotonic() + 5, "missing suspended prefix")
+        check((prefix.command_status, waiter.pgconn.is_busy()), (b"UPDATE 1", True))
+        # Spare work proves the protected retry has blocked. Keep the
+        # second grant ready to prevent an idle poll before Sync and main.
+        drain_spare = burst(stack, spare, 400, 2)
+        until(spare.pgconn.socket)
+        sock.sendall(wire["message"](b"S"))
+        drain = burst(stack, main, 400, 12)
+    check(frames["receive"](reader), (b"Z", b"I"))
+    local["completion"](waiter, [{"tag": "UPDATE 1"}], "IDLE")
+    drain_spare()
+    drain()
+    check(waiter.execute("SELECT * FROM items ORDER BY id").fetchall()[:2],
+          [(1, "prefix"), (2, "resumed")])
+    check(writes(cut), [x, x, a, 0, a] + [0] * 11)
+
+
+def expired_query(proc, stack, connect, main):
+    cli("branch", "create", "pending", "--from", "main")
+    work = connect("pending")
+    ttl = cli("branch", "ttl", "pending", "--seconds", "2")
+    with during_burst(proc, ttl["version"], 12) as until:
+        work.pgconn.send_query(b"DELETE FROM items")
+        drain = burst(stack, main, 500, 12)
+        check(until(main.pgconn.socket, work.pgconn.socket), [main.pgconn.socket])
+        check(time.time() < ttl["expires_at"], True)
+        time.sleep(ttl["expires_at"] - time.time() + .05)
+        until(work.pgconn.socket)
+        workspace["revoked"](local["next_result"](work, time.monotonic() + 5, "queued expiry"))
+    drain()
+    check(writes(ttl["version"]), [0] * 12)
+
+
 def exercise(root):
     local["configure"](root)
     data, state = root / "db", root / "state"
@@ -301,6 +350,8 @@ def exercise(root):
 
         cancel_extended(proc, main, connect("queued"))
         cancel_queued(proc, main, connect("queued"))
+        sync_release(proc, stack, connect, main, left, a, x)
+        expired_query(proc, stack, connect, main)
 
 
 if __name__ == "__main__":
