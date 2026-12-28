@@ -60,17 +60,17 @@ def check_negotiation(host, port, ceiling):
     # as an unsupported protocol version, even across the other method.
     unix = host.startswith("/")
     address = os.path.join(host, f".s.PGSQL.{port}") if unix else (host, port)
-    # PostgreSQL replies in the legacy wire format for majors 1 and 2.
+    # PostgreSQL replies in the legacy wire format for nonzero versions below 3.0.
     # Only newer ErrorResponse frames carry a SQLSTATE.
-    for major in (0, 1, 2, 4, 65535):
+    for major, minor in ((0, 0), (0, 1), (0, 65535), (1, 0), (2, 0), (4, 0), (65535, 0)):
         with socket.socket(socket.AF_UNIX if unix else socket.AF_INET) as sock:
             sock.settimeout(5)
             sock.connect(address)
             options = b"user\0postgres\0database\0main\0\0"
-            sock.sendall(pack("!IHH", len(options) + 8, major, 0) + options)
+            sock.sendall(pack("!IHH", len(options) + 8, major, minor) + options)
             with sock.makefile("rb") as reader:
-                if major in (1, 2):
-                    expected = (f"EFATAL:  unsupported frontend protocol {major}.0: "
+                if (0, 0) < (major, minor) < (3, 0):
+                    expected = (f"EFATAL:  unsupported frontend protocol {major}.{minor}: "
                                 f"server supports 3.0 to {ceiling}\n\0").encode()
                     if reader.read(len(expected)) != expected:
                         raise AssertionError(("legacy fatal startup response", major))
