@@ -510,6 +510,40 @@ def inconsistent_probe(stack, root, traffic):
     require(accepted(one.serve("publish " + vote, three)[0]), ["A", "B"])
 
 
+def invalid_command(root, command):
+    with subprocess.Popen([sys.argv[1], root, "1", "create"], stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as node:
+        try:
+            if command:
+                node.stdin.write(command)
+                node.stdin.flush()
+            else:
+                node.stdin.close()
+            require(node.wait(timeout=10) > 0, True)
+            require(node.stdout.read(), b"")
+            require(b"blood failure: commit.Error" in node.stderr.read(), True)
+        finally:
+            if node.poll() is None:
+                node.kill()
+
+
+def decision_io(stack, root, traffic, publish):
+    one, _, three = start_at_a(stack, root, traffic)
+    vote = three.send("follow " + one.send("propose 1 B"))
+    command = "publish " + vote if publish else "fresh"
+    request = one.send(three.send(one.send(command)))
+    require(request.split()[0], "decide")
+    require(wal(three.send(request)), ["A", "B"] if publish else ["A"])
+    require(three.send("publication"), "2" if publish else "1")
+    require(one.send("io-loss"), "unknown" if publish else "unavailable")
+    if publish:
+        denied(one.serve("fresh", three)[0])
+        one = restart(stack, root, one, traffic)
+        denied(one.serve("fresh", three)[0])
+        require(accepted(one.serve(command, three)[0]), ["A", "B"])
+    require(accepted(one.serve("fresh", three)[0]), ["A", "B"] if publish else ["A"])
+
+
 def malformed_reply(stack, root, fault, traffic):
     """Corrupt a complete line at each stage of the same publication."""
     def corrupt(reply):
@@ -615,6 +649,16 @@ if __name__ == "__main__":
             traffic[key] = []
             with tempfile.TemporaryDirectory() as root, ExitStack() as stack:
                 malformed_reply(stack, Path(root) / key, fault, traffic[key])
+        for command in (b"", b"\xff\n", b"decide not-json\n"):
+            active = dict(schedule="invalid-command", command=command.hex())
+            with tempfile.TemporaryDirectory() as root:
+                invalid_command(root, command)
+        for publish in (True, False):
+            key = "publication-io" if publish else "fresh-io"
+            active = dict(schedule=key)
+            traffic[key] = []
+            with tempfile.TemporaryDirectory() as root, ExitStack() as stack:
+                decision_io(stack, Path(root) / key, traffic[key], publish)
         active = dict(schedule="check")
         check(runs)
     except Exception as error:
