@@ -6,7 +6,6 @@ import runpy
 import socket
 from struct import unpack, unpack_from
 
-import psycopg
 from psycopg import pq
 
 HERE = Path(__file__).resolve().parent
@@ -21,6 +20,7 @@ QUERIES = {
     "tables": "CREATE TABLE a(k bigint PRIMARY KEY, v text); CREATE TABLE b(k bigint PRIMARY KEY, v text)",
     "seed": "INSERT INTO a VALUES (1,NULL),(2,''),(3,'猫'); " + SELECT,
     "other": "SELECT * FROM b ORDER BY k",
+    "catalog": "SELECT 'a'::regclass::oid AS a, 'b'::regclass::oid AS b",
     "parse": "BEGIN; INSERT INTO a VALUES(4,'日'); SELCT 1",
     "implicit": "INSERT INTO a VALUES(4,'tmp'); INSERT INTO a VALUES(2,'dup'); DELETE FROM a",
     "after implicit": SELECT,
@@ -106,6 +106,8 @@ def verify(transcript):
     duplicate = (b"E", [b"C23505", b"na_pkey", b"spublic", b"ta"])
     check("seed", complete("INSERT 0 3"), *result)
     check("other", columns(b), complete("SELECT 0"))
+    check("catalog", description(column("a", 26), column("b", 26)),
+          row(str(a).encode(), str(b).encode()), complete("SELECT 1"))
     check("parse", (b"E", [b"C42601", b"P37"]))
     check("implicit", complete("INSERT 0 1"), duplicate)
     check("after implicit", *result)
@@ -138,19 +140,13 @@ def check_connection(conn):
     return transcript
 
 
-def check_server(host, port, user="postgres", dbname="main"):
-    dsn = psycopg.conninfo.make_conninfo(
-        host=host, port=port, user=user, dbname=dbname, connect_timeout=5,
-        sslmode="disable", gssencmode="disable", client_encoding="UTF8", max_protocol_version="3.0")
-    return check_connection(pq.PGconn.connect(dsn.encode()))
-
-
 def controls(transcript):
     a = origin(transcript["seed"][1])
     b = origin(transcript["other"][0])
     seed = transcript["seed"]
     result = transcript["after rollback"]
     changes = [
+        ("catalog", [transcript["catalog"][0], row(str(b).encode(), str(a).encode()), complete("SELECT 1"), (b"Z", b"I")]),
         ("tables", transcript["tables"][:-1]),
         ("tables", [*transcript["tables"], (b"Z", b"I")]),
         ("seed", [*seed[:2], seed[5], *seed[2:5], seed[-1]]),

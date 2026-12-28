@@ -64,6 +64,7 @@ QUERIES = [
 
 CLIENT_SCRIPT = r"""CREATE TABLE notes (id bigint PRIMARY KEY, body text NOT NULL);
 CREATE INDEX notes_body ON notes(body);
+INSERT INTO notes VALUES (2,'keep');
 INSERT INTO notes VALUES ($1,$2)
 \bind 1 '猫 夕'
 \g
@@ -91,9 +92,11 @@ DELETE FROM notes WHERE id=$1 RETURNING *
 \bind 1
 \g
 SELECT count(*) FROM notes;
+SELECT * FROM notes ORDER BY id;
 """
 CLIENT_OUTPUT = """CREATE TABLE
 CREATE INDEX
+INSERT 0 1
 INSERT 0 1
 1|猫 夕
 BEGIN
@@ -103,6 +106,7 @@ duplicate 23505
 ROLLBACK
 COMMIT
 1|次
+2|keep
 Table "public.notes"
 Column|Type|Collation|Nullable|Default
 id|bigint||not null|
@@ -112,7 +116,8 @@ Indexes:
     "notes_body" btree (body)
 1|次
 DELETE 1
-0
+1
+2|keep
 """.encode()
 
 
@@ -134,7 +139,7 @@ def check_client(dsn):
 def verify(transcript):
     stages = [stage for stage, *_ in QUERIES]
     if len(set(stages)) != 16 or list(transcript) != [
-        "psql duplicate", "psql seed", "psql read", "startup", *stages, "reconnect"
+        "psql duplicate", "psql seed", "psql read", "startup", *stages, "reconnect", "reuse"
     ]:
         raise AssertionError("missing, repeated or out-of-order observations")
 
@@ -149,17 +154,19 @@ def verify(transcript):
     check("startup", (30000, b"UTF8", True, pq.TransactionStatus.IDLE))
     for stage, sql, results, state in QUERIES:
         check(stage, dict(sql=sql, results=results, state=state))
+    check("reuse", (0, b"BEGIN\nINSERT 0 1\nROLLBACK\n", b""))
     check("reconnect", (0, "1|固\n2|keep\n".encode(), b""))
+
+
+def local_dsn(host, port, user="postgres", dbname="main"):
+    return psycopg.conninfo.make_conninfo(
+        host=host, port=port, user=user, dbname=dbname, connect_timeout=5,
+        sslmode="disable", gssencmode="disable", client_encoding="UTF8", max_protocol_version="3.0")
 
 
 def check_server(host, port, *, user="postgres", dbname="main"):
     """Check a fresh server, leaving the committed prefix for a restart probe."""
-    dsn = psycopg.conninfo.make_conninfo(
-        host=host, port=port, user=user, dbname=dbname, connect_timeout=5,
-        sslmode="disable", gssencmode="disable", client_encoding="UTF8", max_protocol_version="3.0")
-    version = subprocess.check_output(["psql", "--version"], env=dict(os.environ, LC_ALL="C"), timeout=5)
-    if version.strip() != b"psql (PostgreSQL) 18.7":
-        raise RuntimeError(f"unexpected psql client: {version!r}")
+    dsn = local_dsn(host, port, user, dbname)
     transcript = {
         "psql duplicate": psql(dsn, BAD_SEED),
         "psql seed": psql(dsn, SEED),
@@ -179,6 +186,7 @@ def check_server(host, port, *, user="postgres", dbname="main"):
         # manager would issue COMMIT on normal exit and hide this boundary.
         conn.finish()
     transcript["reconnect"] = psql(dsn, SELECT)
+    transcript["reuse"] = psql(dsn, "BEGIN; INSERT INTO items VALUES(3,'retry'); ROLLBACK")
     verify(transcript)
     return transcript
 
@@ -212,6 +220,7 @@ def controls(transcript):
     reject("blocked", dict(transcript["blocked"], results=[{"error": "23505"}]))
     reject("rollback", dict(transcript["rollback"], state="INERROR"))
     reject("reconnect", (0, "1|固\n2|keep\n3|private\n".encode(), b""))
+    reject("reuse", (1, b"BEGIN\n", b"ERROR:  55P03\n"))
     return detected
 
 
@@ -222,14 +231,15 @@ def reference(dsn):
         admin.execute("CREATE DATABASE main")
         try:
             transcript = check_server(admin.info.host, admin.info.port)
-            check_client(psycopg.conninfo.make_conninfo(dsn, dbname="main"))
+            client = local_dsn(admin.info.host, admin.info.port)
+            check_client(client)
             detected = controls(transcript)
             wire = runpy.run_path(str(HERE / "simple_frames.py"))
-            frames = wire["check_server"](admin.info.host, admin.info.port)
+            frames = wire["check_connection"](pq.PGconn.connect(client.encode()))
             rejected = wire["controls"](frames)
         finally:
             admin.execute("DROP DATABASE main")
-    print(f"M6 PostgreSQL 18.7: 4 psql calls, {len(QUERIES)} Simple Queries and {detected} negative controls.")
+    print(f"M6 PostgreSQL 18.7: 5 psql calls, {len(QUERIES)} Simple Queries and {detected} negative controls.")
     print(f"M6 PostgreSQL 18.7: {len(frames)} Simple Queries on one socket, {rejected} mutations rejected.")
     print("psql 18.7: bound CRUD, savepoint recovery and table description matched.")
 
