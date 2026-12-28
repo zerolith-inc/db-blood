@@ -192,3 +192,97 @@ test "command supplies the saved ID when a 503 omits it after submission" {
         assert saved.id == 7
     }
 }
+
+@tag("live")
+test "command recovers an interrupted drop by the returned target after journal loss and name reuse" {
+    provide { std.sys.Host, commit.Silent } {
+        for loss in [Stage.LoseRequest, Stage.LoseResponse] {
+            let tmp = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let db = tmp.join("db")?
+            let dir = tmp.join("journal")?
+            let clean = tmp.join("empty")?
+            std.sys.Fs.make_dir_all(db)?
+            std.sys.Fs.create_dir_mode(dir, 0o700)?
+            std.sys.Fs.create_dir_mode(clean, 0o700)?
+            let store = branches.Database.open(db, .Create, .{ bytes: [1; 16] }, .{ bytes: [2; 16] })?
+            branches.Database.close(move store)
+            let create = parse(["branch", "create", "trial", "--from", "main"])?
+            provide { Api(db, dir, .Normal) } {
+                assert run(dir, create).status == 201
+            }
+            let lost = provide { Api(db, dir, loss) } {
+                run(dir, parse(["branch", "drop", "trial", "--json"])?)
+            }
+            assert lost.status == 503
+            let body = std.json.Value.parse(lost.body)?
+            let .Some(id) = body.get("request_id")?.as_str() else { fail Error.Invalid }
+            let .Some(target) = body.get("target_id")?.as_u64() else { fail Error.Invalid }
+            assert body.get("code")?.as_str() == .Some("unavailable")
+            assert body.get("retry")?.as_str() == .Some("same_request_id")
+            assert target == 1 && body.len() == 4
+            provide { Api(db, clean, .Normal) } {
+                let show = parse(["request", "show", id.clone()])?
+                let before = run(clean, show)
+                if loss == .LoseRequest {
+                    assert before.status == 404
+                    assert run(clean, parse(["branch", "drop", "id:1"])?).status == 200
+                } else { assert before.status == 200 }
+                assert run(clean, create).status == 201
+                assert run(clean, parse(["branch", "drop", "trial", "--request-id", id.clone()])?).status == 409
+                let replay = run(clean, parse(["branch", "drop", "id:$target", "--request-id", id.clone()])?)
+                assert replay.status == (if loss == .LoseRequest { 404 } else { 200 })
+                if loss == .LoseResponse { assert replay.body == before.body }
+                let receipt = std.json.Value.parse(replay.body)?
+                assert receipt.get("id")?.as_u64() == .Some(1)
+                assert receipt.get("request_id")?.as_str() == .Some(id.clone())
+                assert replay.body == run(clean, show).body
+                assert run(clean, parse(["branch", "list"])?).body.contains(r#""id":3,"name":"trial""#)
+            }
+        }
+    }
+}
+
+@tag("native")
+test "command returns the resolved target when a 503 omits the request ID" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed, Unavailable(false) } {
+        std.sys.Fs.make_dir_all("data")?
+        let reply = run("data", parse(["branch", "drop", "trial"])?)
+        assert reply.status == 503
+        let body = std.json.Value.parse(reply.body)?
+        assert body.get("target_id")?.as_u64() == .Some(7)
+    }
+}
+
+priv layer Refused: Transport {
+    fn send(req: Request) -> Reply {
+        if req.path == "/v1/context" { return .{ status: 200, body: CONTEXT } }
+        assert req.method == "POST" && req.path == "$BASE/branches"
+        .{ status: 503, body: r#"{"code":"busy","request_id":"known","retry":"lookup_request"}"# }
+    }
+}
+
+@tag("native")
+test "command pairs a matching 503 diagnostic with the source ID before creation is confirmed" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed, Refused } {
+        std.sys.Fs.make_dir_all("data")?
+        let create = parse(["branch", "create", "trial", "--from", "id:0", "--request-id", "known"])?
+        let reply = run("data", create)
+        assert reply.status == 503
+        let body = std.json.Value.parse(reply.body)?
+        assert body.get("code")?.as_str() == .Some("busy")
+        assert body.get("retry")?.as_str() == .Some("lookup_request")
+        assert body.get("request_id")?.as_str() == .Some("known")
+        assert body.get("target_id")?.as_u64() == .Some(0)
+        assert body.len() == 4
+
+        let other = parse(["branch", "create", "trial", "--from", "id:9", "--request-id", "other"])?
+        let mismatch = run("data", other)
+        assert mismatch.status == 503
+        let local = std.json.Value.parse(mismatch.body)?
+        assert local.get("code")?.as_str() == .Some("unavailable")
+        assert local.get("retry")?.as_str() == .Some("same_request_id")
+        assert local.get("request_id")?.as_str() == .Some("other")
+        assert local.get("target_id")?.as_u64() == .Some(9)
+    }
+}
