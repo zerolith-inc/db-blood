@@ -26,6 +26,7 @@ ael.Flow("evidence_cases") {
         "Compare independent fresh endpoints per ordered frontend message and per upstream regression and isolation case. Require the pinned reference to satisfy frozen expectations first. Keep exact reviewed differences by case and reject changed differences, missing inputs, false passes and unknown failures. A second PostgreSQL process calibrates comparison only.",
         "Replay upstream driver, ORM and application tests and binary protocol workflows on private endpoints. Count executed cases, distinguish missing, skipped and failed checks, and retain the first divergent response with its reproduction input.",
         "Soak a disposable reference cluster with concurrent transfers at a fixed offered rate. After restart compare committed count, each account balance and totals with the history. Report duration, throughput and latency without treating reference performance as product evidence.",
+        "Before implementation, resolve a qualified operation or invariant to its acceptance criteria, distinguishing fault, evidence sources and open gaps without replacing execution results. Reject unknown targets. At commit time check the staged contract, verifier pins and coverage in isolation from unstaged fixes. Neither check counts as an executed experiment.",
         "Check the base revision's evidence and runner changes separately from current pins. Keep old verifier inputs for unchanged guarantees. Refuse a missing previous check, reduced execution count or unreviewed replacement. Keep failure traces and report unknown or unexecuted work separately."
     ]
     satisfies = [ref.requirement("phase_one")]
@@ -34,6 +35,8 @@ ael.Flow("evidence_cases") {
 
 impl.Bind(ref.invariant("evidence_integrity")) {
     verified_by = [
+        impl.file(".githooks/pre-commit", purpose = "Check staged AEL bindings and the acceptance inventory in a separate directory."),
+        impl.file(".github/scripts/test_preflight.sh", purpose = "Exercise target selection and reject a stale staged verifier even when the working copy is restored."),
         impl.file("tools/readiness", purpose = "Check coverage against the compiled AEL graph and distinguish execution from pending product work."),
         impl.file("tools/evidence", purpose = "Compare previous bindings and expected results, check execution floors and run negative controls."),
         impl.file("tools/verify", purpose = "Run the declared local and CI suites, separating independent and soak checks."),
