@@ -36,6 +36,7 @@ pub struct Session {
     priv tx: u64,
     priv state: State,
     priv pending: Option<Pending>,
+    priv completed: Vec<Output> = [],
 }
 
 pub fn Session.new(branch: u64) -> Session {
@@ -45,7 +46,14 @@ pub fn Session.new(branch: u64) -> Session {
 // Wire clients include source identities even for empty result sets.
 pub fn Session.describe_sources(mut s: Session) { s.origins = true }
 
+// After a failed submission or resume, take only the results completed by
+// that call. A normal reply (including a wait) already owns its results.
+pub fn Session.take_completed(mut s: Session) -> Vec<Output> {
+    std.mem.replace(mut s.completed, [])
+}
+
 priv fn bind(mut s: Session, e: transactions.Engine) fails { transactions.Error } {
+    s.completed = []
     let instance = e.instance_id()
     if s.owner is .Some(id) {
         if id != instance { fail transactions.Error.Invalid }
@@ -169,6 +177,18 @@ priv fn run(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, batc
     needs { std.sys.Clock, std.sys.Fs, commit.Events, Pglz }
     fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
     let results: Vec<Output> = []
+    try {
+        run_statements(mut s, mut e, fixed, batch, mut results)?
+    } catch {
+        err => { s.completed = move results; fail err },
+    }
+    .{ results, state: s.state, waiting: s.pending.is_some() }
+}
+
+priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, batch: Pending,
+    mut results: Vec<Output>)
+    needs { std.sys.Clock, std.sys.Fs, commit.Events, Pglz }
+    fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
     let drop_lock = batch.drop_lock.clone()
     for i in batch.at..batch.statements.len() {
         let now = seconds(fixed)
@@ -217,23 +237,21 @@ priv fn run(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, batc
         }
         let .Some(output) = answer else {
             s.pending = .Some(.{ sql: batch.sql.clone(), statements: batch.statements.clone(), path: batch.path.clone(), at: i, drop_lock })
-            return .{ results, state: s.state, waiting: true }
+            return
         }
         let failed = output is .Failure(_)
-        results.push(output)
         if failed {
             reject(mut s, mut e)?
-            break
+        } else if s.state is .Idle && i + 1 == batch.statements.len() {
+            // The last statement is only complete after implicit commit.
+            // A read without private writes can finish on its pinned view.
+            let end = seconds(fixed)
+            observe_dispatch(mut s, mut e, end)?
+            if output is .Rows { .. } && !e.has_writes(s.tx)? {
+                s.disconnect(mut e)?
+            } else { let _ = finish(mut s, mut e, end)? }
         }
+        results.push(output)
+        if failed { break }
     }
-    if s.state is .Idle && s.tx != 0 {
-        let now = seconds(fixed)
-        observe_dispatch(mut s, mut e, now)?
-        // A completed fetch can release its locks without starting new
-        // work. An earlier write in the same Query still needs validation.
-        if results[results.len()-1] is .Rows { .. } && !e.has_writes(s.tx)? {
-            s.disconnect(mut e)?
-        } else { let _ = finish(mut s, mut e, now)? }
-    }
-    .{ results, state: s.state }
 }
