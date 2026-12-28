@@ -204,7 +204,7 @@ priv fn dispatch(mut c: Client, mut e: transactions.Engine)
 // Once a whole Query is buffered, preserve it even across a half-close.
 priv fn needs_admission(c: Client) -> bool {
     c.query is .Waiting ||
-        (c.query is .Complete && pgwire.buffered_query(c.input.view_of()))
+        (c.query is .Complete && pgwire.buffered_query_size(c.input.view_of()).is_some())
 }
 
 // While waiting on a row or table the current Query already belongs to
@@ -236,12 +236,22 @@ priv fn wake_waiters(mut clients: Vec<Client>, branch: Option<u64>) {
 
 // The cancellation connection receives EOF only. A completed Query leaves
 // no cancellation flag for a later Query on the same connection.
-priv fn cancel_wait(mut clients: Vec<Client>, mut e: transactions.Engine,
+priv fn cancel_query(mut clients: Vec<Client>, mut e: transactions.Engine,
     mut poll: std.sys.Poller, request: pgwire.Cancellation)
     needs { std.sys.Poll } fails { std.sys.IoError, transactions.Error, branches.Error, pgwire.Error } {
     for i in 0..clients.len() {
-        if clients[i].closing || !(clients[i].query is .Waiting) || !clients[i].login.matches(request) { continue }
-        let reply = clients[i].session.cancel(mut e)?
+        if clients[i].closing || !clients[i].login.matches(request) { continue }
+        let reply = if clients[i].query is .Waiting {
+            clients[i].session.cancel(mut e)?
+        } else {
+            // Only the head Query has entered the grant queue. Discard
+            // its frame without decoding or disturbing the next Query.
+            if clients[i].queued == 0 || clients[i].query is .Complete { return }
+            let .Some(size) = pgwire.buffered_query_size(clients[i].input.view_of()) else { return }
+            let error = clients[i].session.protocol_error(mut e, "57014")?
+            clients[i].input.consume(size)
+            error
+        }
         clients[i].query = .Complete
         clients[i].queued = 0
         let branch = clients[i].branch
@@ -295,7 +305,7 @@ priv fn service_reserved(mut slot: Option<Reserved>, queued: bool, verifier: pgw
     // the negotiation reply can span both cancellation and expiry.
     let expired = std.sys.Clock.now() >= r.until
     if startup(mut r.client, verifier, true, mut e)? is .Some(request) {
-        cancel_wait(mut clients, mut e, mut poll, request) ?? std.sys.Stdio.eprintln("zerolith: cancellation failed")
+        cancel_query(mut clients, mut e, mut poll, request) ?? std.sys.Stdio.eprintln("zerolith: cancellation failed")
     }
     let done = r.client.closing && r.client.output.len() == 0
     if !done && !queued && !expired {
@@ -304,23 +314,17 @@ priv fn service_reserved(mut slot: Option<Reserved>, queued: bool, verifier: pgw
     } else { close_client(mut r.client, mut e, mut poll) }
 }
 
-priv fn service_clients(mut clients: Vec<Client>, verifier: pgwire.Verifier, deferred: bool,
+priv fn service_clients(mut clients: Vec<Client>, verifier: pgwire.Verifier,
     mut e: transactions.Engine, mut poll: std.sys.Poller)
     needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, commit.Events, std.sys.Clock } fails { std.sys.IoError, branches.Error } {
     let i = clients.len()
     while i > 0 {
         i -= 1
-        // An empty listener or one full backlog's worth of admissions
-        // covers arrivals during the preceding SQL turn. Newer arrivals
-        // must not keep an established session paused indefinitely.
-        if !deferred && clients[i].query is .Complete {
-            clients[i].query = .Idle
-        }
         // Only startup changes its watch here. A paused SQL socket
         // must dispatch its buffered frame before another read sees FIN.
         if !clients[i].login.ready() && !clients[i].closing {
             if startup(mut clients[i], verifier, false, mut e)? is .Some(request) {
-                cancel_wait(mut clients, mut e, mut poll, request) ?? std.sys.Stdio.eprintln("zerolith: cancellation failed")
+                cancel_query(mut clients, mut e, mut poll, request) ?? std.sys.Stdio.eprintln("zerolith: cancellation failed")
             }
             clients[i].notified = false
             update_watch(mut clients[i], mut poll)?
@@ -370,7 +374,7 @@ priv fn prepare(mut c: Client, mut poll: std.sys.Poller, turn: u64, mut e: trans
         }
     }
     if !c.closing && c.login.ready() && c.output.len() == 0 && c.queued == 0 {
-        if c.query is .Waiting || pgwire.buffered_query(c.input.view_of()) {
+        if c.query is .Waiting || pgwire.buffered_query_size(c.input.view_of()).is_some() {
             c.queued = turn
         } else if c.input.len() != 0 {
             // Partial frames, Terminate and protocol errors need no SQL
@@ -573,7 +577,7 @@ priv fn serve(path: str, port: u16, file: str, socket: Option<str>)
                 deferred = true
             }
             let before = clients.len()
-            service_clients(mut clients, verifier, deferred, mut local.engine, mut poll)?
+            service_clients(mut clients, verifier, mut local.engine, mut poll)?
             // Closing a holder may free both the row and a descriptor.
             // Retry within the same intake budget before resuming the waiter.
             if !deferred || clients.len() == before { break }
@@ -584,7 +588,12 @@ priv fn serve(path: str, port: u16, file: str, socket: Option<str>)
                 else { std.sys.Fs.close_quiet(move fd) }
             }
         }
-        for i in 0..clients.len() { prepare(mut clients[i], mut poll, turn, mut local.engine)? }
+        // Finish the entire admission pass before exposing a pipelined
+        // Query to cancellation, regardless of startup socket order.
+        for i in 0..clients.len() {
+            if !deferred && clients[i].query is .Complete { clients[i].query = .Idle }
+            prepare(mut clients[i], mut poll, turn, mut local.engine)?
+        }
         let next = next_client(clients, deferred, last, mut local.engine)?
         immediate = next.is_some()
         if next is .Some((j, branch)) {
