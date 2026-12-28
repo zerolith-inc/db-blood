@@ -1,10 +1,14 @@
-"""Fetch one selected publication from a disposable path-style S3 endpoint."""
+"""Publish and restore a verified journal from a disposable path-style S3 endpoint."""
 from contextlib import contextmanager
 from http.client import HTTPConnection
+import hashlib
 import os
 from pathlib import Path
 import re
 import runpy
+import select
+import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -15,11 +19,11 @@ HEAD, WAL, compare = (fixture[name] for name in ("HEAD", "WAL", "compare"))
 
 
 @contextmanager
-def server(root):
+def server(root, writable=False):
     log = root / "server.log"
     with log.open("wb") as out, subprocess.Popen(
         ["rclone", "serve", "s3", root / "store", "--config", "/dev/null",
-         "--addr", "127.0.0.1:0", "--read-only", "-vv"],
+         "--addr", "127.0.0.1:0", *(() if writable else ("--read-only",)), "-vv"],
         env={"PATH": os.environ["PATH"], "HOME": str(root)},
         stdout=out, stderr=subprocess.STDOUT,
     ) as child:
@@ -49,18 +53,11 @@ def verify_fixture(port, log, objects, missing):
     # Check the independent HTTP observations before counting the candidate's GETs.
     start = len(gets(log))
     for key, expected in objects.items():
-        conn = HTTPConnection("127.0.0.1", port, timeout=5)
-        try:
-            conn.request("GET", "/zdb/" + key)
-            response = conn.getresponse()
-            body = response.read()
-            if key == missing:
-                compare(key, response.status, 404)
-                compare("S3 error", b"<Code>NoSuchKey</Code>" in body, True)
-            else:
-                compare(key, (response.status, body), (200, expected))
-        finally:
-            conn.close()
+        body, _ = request(port, key, status=404 if key == missing else 200)
+        if key == missing:
+            compare("S3 error", b"<Code>NoSuchKey</Code>" in body, True)
+        else:
+            compare(key, body, expected)
     observed = gets(log)[start:]
     check_reads(observed, objects)
     try:
@@ -127,6 +124,130 @@ def scenario(root):
           "404, short WAL and offline refused without publication.")
 
 
+def request(port, key, method="GET", data=None, headers=None, status=200):
+    conn = HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        conn.request(method, "/zdb/" + key, data, headers or {})
+        response = conn.getresponse()
+        body = response.read()
+        compare((method, key), response.status, status)
+        return body, response.getheader("ETag")
+    finally:
+        conn.close()
+
+
+def conditions(port):
+    create = {"If-None-Match": "*"}
+    request(port, "probe", "PUT", b"a", create)
+    body, tag = request(port, "probe")
+    compare("first write", body, b"a")
+    request(port, "probe", "PUT", b"b", create, 412)
+    request(port, "probe", "PUT", b"c", {"If-Match": tag})
+    request(port, "probe", "PUT", b"d", {"If-Match": tag}, 412)
+    compare("stale write", request(port, "probe")[0], b"c")
+
+
+@contextmanager
+def paused(command, resume=False):
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+        try:
+            if not select.select([child.stdout], [], [], 10)[0] or child.stdout.read1() != b"paused\n":
+                raise AssertionError(("pause", command))
+            yield
+            if resume:
+                output, _ = child.communicate(b"go\n", timeout=10)
+                compare("stale completion", (child.returncode, output), (1, b"refused\n"))
+                return
+        finally:
+            child.kill()
+            child.wait(timeout=10)
+        compare(command[3], child.returncode, -signal.SIGKILL)
+
+
+def publish(root):
+    (root / "store/zdb").mkdir(parents=True)
+    files, points = fixture["archive"](root / "original")
+    # Two complete sources with different WAL extents and a third writer
+    # whose edit at 12 conflicts with the winner's pin release.
+    first, winner, other = (root / name for name in ("first", "winner", "other"))
+    for db, position in [(first, 11), (winner, 12), (other, 11)]:
+        fixture["stage"](db, files, points[position])
+    for _ in range(2):
+        subprocess.run([sys.argv[1], other, "edit", "-"], check=True,
+                       stdout=subprocess.DEVNULL, timeout=10)
+
+    prefix = "01" * 16 + "/" + "02" * 16 + "/"
+    key = prefix + "selected"
+    refs = {pos: fixture["publication"](root / str(pos), files, point) for pos, point in points.items()}
+    receipts = {pos: fixture["restore_lineage"](refs[pos], pos, point[1]) for pos, point in points.items()}
+    old, new = (receipts[pos][-64:-32].hex() for pos in (11, 12))
+    wal = prefix + refs[12][2][1]
+    for pos in points:
+        shutil.rmtree(root / str(pos))
+
+    def command(db, token="-", stop="-", action="publish"):
+        return [sys.argv[1], db, action, stop, str(port), token]
+
+    def published(db, expected, position, token):
+        output = subprocess.check_output(command(db, expected), text=True, timeout=10)
+        compare("publication", output, f"published {position} {token}\n")
+
+    def selected(token):
+        data, _ = request(port, key)
+        compare("selection", data[-32:].hex(), token)
+        compare("record checksum", hashlib.sha256(data[:-32]).digest(), data[-32:])
+
+    def cold(label, position):
+        target = root / label
+        target.mkdir(mode=0o700)
+        start = len(gets(log))
+        output = subprocess.check_output(command(target, action="cold"), text=True, timeout=10)
+        compare(label, output, f"restored {position}\n")
+        check_reads(gets(log)[start:], [key, *(prefix + digest for _, digest in refs[position])])
+        head, end = points[position]
+        compare("cold bytes", fixture["contents"](target / "db"),
+                files | {HEAD: head, WAL: files[WAL][:end], Path("log-1/lineage"): receipts[position]})
+        fixture["restored"](target / "db", position)
+
+    with server(root, writable=True) as (port, log):
+        conditions(port)
+        with paused(command(other, "-", "archive_prepared"), resume=True):
+            request(port, key, status=404)
+            published(first, "-", 11, old)
+        selected(old)
+        published(first, "-", 11, old)
+        # An existing key is only reusable after checking its actual bytes.
+        request(port, wal, "PUT", b"wrong")
+        fixture["refused"](command(winner, old))
+        compare("immutable collision", request(port, wal)[0], b"wrong")
+        selected(old)
+        request(port, wal, "DELETE", status=204)
+        with paused(command(winner, old, "archive_prepared")):
+            selected(old)
+        cold("previous", 11)
+        shutil.rmtree(root / "previous")
+        with paused(command(other, old, "archive_prepared"), resume=True):
+            with paused(command(winner, old, "archived")):
+                selected(new)
+        selected(new)
+        published(winner, old, 12, new)
+        fixture["refused"](command(other, new))
+        selected(new)
+        for db in (first, winner, other):
+            shutil.rmtree(db)
+        cold("cold", 12)
+        cold("again", 12)
+        request(port, wal, "DELETE", status=204)
+        target = root / "missing"
+        target.mkdir(mode=0o700)
+        fixture["refused"](command(target, action="cold"))
+        compare("missing dependency", (target / "db").exists(), False)
+        selected(new)
+    print("S3 publication: conditional create and replace, stale writers, immutable collision, "
+          "interruption and lost reply, 11 -> 12, cold restores and missing WAL.")
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         scenario(Path(tmp))
+        publish(Path(tmp) / "publish")
