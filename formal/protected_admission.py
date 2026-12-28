@@ -3,6 +3,7 @@ from contextlib import ExitStack, closing, contextmanager
 import os
 from pathlib import Path
 import runpy
+import select
 import signal
 import socket
 import sys
@@ -53,6 +54,39 @@ def alternating(observed, a, b):
         raise AssertionError(("protected branch turns", a, b, observed))
 
 
+def cancel_queued(proc, main, work):
+    # Queue both sockets in one poll batch. The first protected response
+    # witnesses a grant after intake, while the work Query still has none.
+    with ExitStack() as stack:
+        sock = stack.enter_context(socket.socket(fileno=os.dup(work.pgconn.socket)))
+        sock.settimeout(5)
+        reader = stack.enter_context(sock.makefile("rb"))
+        for explicit in (False, True):
+            if explicit:
+                local["query"](work, "BEGIN; UPDATE items SET label='private' WHERE id=1",
+                               [{"tag": "BEGIN"}, {"tag": "UPDATE 1"}], "INTRANS")
+            queries = ("INSERT INTO items VALUES (4,'cancelled')",
+                       "COMMIT" if explicit else "INSERT INTO items VALUES (5,'next')")
+            cut = cli("history")["cut"]
+            with stopped(proc):
+                sock.sendall(b"".join(frames["message"](b"Q", frames["string"](sql)) for sql in queries))
+                drain = burst(stack, main, 200 if explicit else 100, 60)
+            check(select.select([main.pgconn.socket], [], [], 5)[0], [main.pgconn.socket])
+            with stopped(proc):
+                check(select.select([sock], [], [], 0)[0], [])
+                cancel = local["send_cancel"](stack, work)
+            local["cancel_eof"](cancel)
+            # Cancellation must finish while main is still taking grants.
+            check(cut < cli("history")["cut"] < cut + 60, True)
+            check(frames["receive"](reader), (b"E", [b"C57014"]))
+            check(frames["receive"](reader), (b"Z", b"E" if explicit else b"I"))
+            check(frames["receive"](reader), frames["complete"]("ROLLBACK" if explicit else "INSERT 0 1"))
+            check(frames["receive"](reader), (b"Z", b"I"))
+            drain()
+            check(work.execute("SELECT * FROM items ORDER BY id").fetchall(),
+                  [(1, "base"), (2, "keep"), (5, "next")])
+
+
 def exercise(root):
     local["configure"](root)
     data, state = root / "db", root / "state"
@@ -71,6 +105,8 @@ def exercise(root):
         one = connect("B")
         many = [connect(name) for name in ("A", f"branch:{a}", "name:A", "A")]
         left, right = connect("A/job"), connect("B/job")
+
+        cli("branch", "create", "queued", "--from", "main")
 
         # A locked protected Query cannot consume every grant. The first
         # work write must finish while the holder is still in its transaction.
@@ -131,6 +167,8 @@ def exercise(root):
         observed = writes(ttl["version"])
         alternating(observed[:8], a, b)
         check(sorted(observed[8:]), [x] * 3 + [y] * 3)
+
+        cancel_queued(proc, main, connect("queued"))
 
 
 if __name__ == "__main__":
