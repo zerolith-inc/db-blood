@@ -9,6 +9,34 @@ import shutil
 ROOT = Path(__file__).resolve().parents[1]
 # Model, changed expression, replacement, required original detector.
 RULES = [
+    ("SimpleWait", 'IF free >= 2 THEN', 'IF free >= 2 /\\ probe # "fresh" THEN', "Admission"),
+    ("SimpleWait", r"Finish \/ Eof", "Finish", "FrameOrder"),
+    ("SimpleWait", 'Eof == /\\ probe = "partial"', 'Eof == /\\ probe \\in {"partial","buffered"}', "FrameOrder"),
+    ("SimpleWait", r"Terminate \/ NextProbe", "NextProbe", "DeferredOrder"),
+    ("SimpleWait", 'probe = "served" /\\ free > 1', 'probe = "served" /\\ free > 0', "Reserve"),
+    ("SimpleWait", r"~Pending /\ QueryStep", r"(~Pending \/ Full) /\ QueryStep", "DeferredOrder"),
+    ("SimpleWait", r"Observe \/ Reopen \/ Boundary", r"Reopen \/ Boundary", "DeferredOrder"),
+    ("SimpleWait", r"Observe \/ Reopen \/ Boundary", r"Observe \/ Boundary", "DeferredOrder"),
+    ("SimpleWait", "~Pending /\\ QueryStep", '(~Pending \\/ probe = "prior") /\\ QueryStep', "BoundaryOrder"),
+    ("SimpleWait", "Boundary \\/ Discard \\/ Accept", "Boundary \\/ Accept", "BoundaryOrder"),
+    ("SimpleWait", "~Pending /\\ QueryStep", '(~Pending \\/ probe = "recovered") /\\ QueryStep', "Priority"),
+    ("SimpleWait", "~Pending /\\ QueryStep", '(~Pending \\/ probe = "restored") /\\ QueryStep', "Priority"),
+    ("SimpleWait", "~Pending /\\ QueryStep", '(~Pending \\/ probe = "held") /\\ QueryStep', "Priority"),
+    ("SimpleWait", 'probe\' = "held" /\\ UNCHANGED free', 'probe\' = "held" /\\ free\' = 0', "Reserve"),
+    ("SimpleWait", "~Pending /\\ QueryStep", '(~Pending \\/ probe = "backlog") /\\ QueryStep', "Priority"),
+    ("SimpleWait", "~Pending /\\ QueryStep", '(~Pending \\/ probe = "behind") /\\ QueryStep', "Priority"),
+    ("SimpleWait", "~Pending /\\ QueryStep", '(~Pending \\/ probe = "ordinary") /\\ QueryStep', "Priority"),
+    ("SimpleWait", "IF free >= 2 THEN", "IF free >= 1 THEN", "Reserve"),
+    ("SimpleWait", "Classify == /\\ probe", "Classify == /\\ free > 1 /\\ probe", "Reserve"),
+    ("SimpleWait", "Classify \\/ Handoff", "Classify", "Service"),
+    ("SimpleWait", r"Pending /\ Cancel", r'Pending /\ (IF probe = "expired" THEN UNCHANGED query ELSE Cancel)', "Service"),
+    ("SimpleWait", 'Cancel == /\\ peer = "waiting"', 'Cancel == /\\ peer = "ready"', "Cancellable"),
+    ("SimpleWait", 'sent \\o <<"57014","failed">>', 'sent \\o <<"update","commit","idle">>', "Once"),
+    ("SimpleWait", "peer' = \"gone\"\n         /\\ locked' = FALSE",
+     "peer' = \"gone\"\n         /\\ UNCHANGED locked", "Once"),
+    ("SimpleWait", r"Leave == /\ ~half", r"Leave == /\ TRUE", "Once"),
+    ("SimpleWait", "sent' = sent /", "sent' = Append(sent, \"begin\") /", "Once"),
+    ("SimpleWait", "value' = value + 2", "value' = 2", "Once"),
     ("CommandReplay", 'Send ==\n    /\\ phase = "ready"', 'Send ==\n    /\\ phase \\in {"resolved", "ready"}', "BeforeSend"),
     ("CommandReplay", "disk' = draft", "disk' = [draft EXCEPT !.cmd.request = 2]", "Journal"),
     ("CommandReplay", "IF matches THEN disk ELSE Empty", "IF matches THEN Bind(cmd, owner) ELSE Empty", "BeforeSend"),
@@ -233,7 +261,7 @@ def reject_other_rules():
 
 
 if __name__ == "__main__":
-    if len(RULES) != 113 or len({r[0] for r in RULES}) != 22:
+    if len(RULES) != 140 or len({r[0] for r in RULES}) != 23:
         raise AssertionError("missing TLC mutation")
     for rule in RULES:
         reject_tla(*rule)
