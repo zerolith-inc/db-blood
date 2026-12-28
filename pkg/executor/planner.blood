@@ -51,6 +51,22 @@ priv fn plan_statement(mut e: transactions.Engine, tx: u64, schema: catalog.Tabl
     plan
 }
 
+// Only live portals need to retain resources against same-session DDL.
+// Historical sessions plan on their fixed cut when execution begins.
+priv fn bind_plan(mut e: transactions.Engine, tx: u64, schema: catalog.Table,
+    stmt: parser.Statement, filter: Option<Filter>) -> Binding
+    fails { transactions.Error, branches.Error, catalog.Error } {
+    if stmt is .Insert { .. } { return .Insert(schema.columns.len()) }
+    let .Some(condition) = filter else { return .Deferred }
+    // Strict equality against NULL folds away the scan. A numeric outside
+    // bigint range also cannot match but still requires the table in PG.
+    if condition is .Rows(.Column(_, .Null)) ||
+        (stmt is .Select { predicate: .Some(eq), .. } && eq.value is .Null) { return .NoRows }
+    let path = if condition is .Rows(.Never) { Path.Heap }
+        else { plan_statement(mut e, tx, schema, stmt, .None)?.path }
+    .Scan { table: schema.name.clone(), path }
+}
+
 // A historical DML command never acquires a live relation lock. Parse
 // and Describe still resolve the pinned schema. PostgreSQL starts a
 // locking SELECT at Bind, but starts DML and utility commands at Execute.
@@ -64,7 +80,7 @@ priv fn read_only_command(mut e: transactions.Engine, tx: u64, now: u64, stmt: p
     let (name, _) = resolve_relation(stmt, at)?
     e.start_at(tx, now)?
     let table = read_schema(mut e, tx, name, catalog.table_key(name)?, at.relation)?
-    resolve_operands(table, stmt, at, phase, mut params, true)?
+    let _ = resolve_operands(table, stmt, at, phase, mut params, true)?
     // Portal startup follows planning and precedes the read-only check.
     if phase == .Simple || (stmt is .Select { .. } && phase is .Bind(_)) {
         command_started = true
@@ -78,9 +94,10 @@ priv fn read_only_command(mut e: transactions.Engine, tx: u64, now: u64, stmt: p
 }
 
 priv fn resolve_operands(table: catalog.Table, stmt: parser.Statement, at: parser.Locations,
-    phase: Phase, mut params: Parameters, read_only_command: bool = false) fails { Diagnostic } {
+    phase: Phase, mut params: Parameters, read_only_command: bool = false) -> Option<Filter> fails { Diagnostic } {
     // Fold numeric assignments and int8-to-oid casts only after resolving
     // unknown strings, operators, ORDER BY and every locking target.
+    let selected: Option<Filter> = .None
     let overflow = false
     match stmt {
         .Insert { rows, .. } => {
@@ -97,11 +114,13 @@ priv fn resolve_operands(table: catalog.Table, stmt: parser.Statement, at: parse
             else { let _ = stored_filter(table, predicate, at, mut params)? }
         },
         .Select { predicate, order, .. } => {
-            overflow = analyze_filter(table, predicate, at, mut params)? is .OidOverflow
+            selected = .Some(analyze_filter(table, predicate, at, mut params)?)
+            overflow = selected is .Some(.OidOverflow)
             let _ = analyze_order(table, order, at)?
             if at.lock_error is .Some((code, position)) { fail Diagnostic { code: code.clone(), position } }
         },
         _ => {},
     }
     if (phase is .Bind(_) || phase == .Simple) && overflow { fail Diagnostic { code: "22003" } }
+    selected
 }

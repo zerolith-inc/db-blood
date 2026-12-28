@@ -123,7 +123,18 @@ priv fn read_schema(mut e: transactions.Engine, tx: u64, name: str, key: Vec<u8>
     schema
 }
 
-priv fn execute_one(mut e: transactions.Engine, s: Session, now: u64, stmt: parser.Statement, at: parser.Locations, path: Option<Path>, phase: Phase, portal: str, mut params: Parameters, mut fetch: Fetch, mut command_started: bool)
+// Tables and indexes share a namespace. Check only the relations
+// actually opened by this session, after acquiring the DDL lock.
+priv fn in_use(s: Session, name: str) -> bool {
+    for portal in s.portals.values_view() {
+        if portal.binding is .Scan { table, path } {
+            if table == name || (path is .Index(index) && index == name) { return true }
+        }
+    }
+    false
+}
+
+priv fn execute_one(mut e: transactions.Engine, s: Session, now: u64, stmt: parser.Statement, at: parser.Locations, path: Option<Path>, phase: Phase, portal: str, mut binding: Binding, mut params: Parameters, mut fetch: Fetch, mut command_started: bool)
     -> Option<Output>
     needs { Pglz, std.sys.Fs, commit.Events }
     fails { Diagnostic, catalog.Error, transactions.Error, branches.Error, commit.Error, std.sys.IoError } {
@@ -149,22 +160,19 @@ priv fn execute_one(mut e: transactions.Engine, s: Session, now: u64, stmt: pars
         }
         e.start_at(tx, now)?
     }
-    // Check local portal use after taking the normal relation lock.
-    if stmt is .Add { .. } || stmt is .Index { .. } {
-        for plan in s.portals.values_view() {
-            if plan.relation is .Some(table) && table == name { fail Diagnostic { code: "55006" } }
-        }
-    }
-    let output = dispatch(mut e, tx, now, name, key, stmt, at, path, s.origins, phase, mut params, mut fetch, mut command_started)?
+    if (stmt is .Add { .. } || stmt is .Index { .. }) && in_use(s, name) { fail Diagnostic { code: "55006" } }
+    let output = dispatch(mut e, s, now, name, key, stmt, at, path, phase, mut binding, mut params, mut fetch, mut command_started)?
     if phase is .Bind(_) && stmt is .Select { .. } { e.hold_portal(tx, portal)? }
     else { e.end_statement(tx)? }
     .Some(output)
 }
 
-priv fn dispatch(mut e: transactions.Engine, tx: u64, now: u64, name: str, key: Vec<u8>, stmt: parser.Statement, at: parser.Locations, path: Option<Path>, origins: bool, phase: Phase, mut params: Parameters, mut fetch: Fetch, mut command_started: bool)
+priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, key: Vec<u8>, stmt: parser.Statement, at: parser.Locations, path: Option<Path>, phase: Phase, mut binding: Binding, mut params: Parameters, mut fetch: Fetch, mut command_started: bool)
     -> Output
     needs { Pglz, std.sys.Fs, commit.Events }
     fails { Diagnostic, catalog.Error, transactions.Error, branches.Error, commit.Error, std.sys.IoError } {
+    let tx = s.tx
+    let origins = s.origins
     if stmt is .Create { columns, .. } {
         let definition = catalog.Table { name: name.clone(), columns: [], indexes: [] }
         let primary = false
@@ -183,13 +191,23 @@ priv fn dispatch(mut e: transactions.Engine, tx: u64, now: u64, name: str, key: 
     }
     let schema = read_schema(mut e, tx, name, key, relation_position(stmt, at))?
     if analyzing(phase) {
-        resolve_operands(schema, stmt, at, phase, mut params)?
+        let filter = resolve_operands(schema, stmt, at, phase, mut params)?
+        if phase is .Bind(_) && s.target is .Live(_) {
+            binding = bind_plan(mut e, tx, schema, stmt, filter)?
+        }
         if stmt is .Select { .. } {
             return .Rows { fields: row_fields(schema, if origins { object_id(mut e, tx, schema.name)? } else { 0u32 }), rows: [], tag: "", path: .Heap }
         }
         return .Empty
     }
-    let plan = plan_statement(mut e, tx, schema, stmt, path)?
+    // ADD COLUMN is the only supported change to an existing row type.
+    // Writes still maintain the indexes visible at execution.
+    if binding is .Insert(width) && width != schema.columns.len() { fail Diagnostic { code: "42804" } }
+    let plan: Plan = match binding {
+        .Scan { path: selected, .. } => .{ path: selected.clone(), writes: [] },
+        .NoRows => return take_rows(mut fetch, row_fields(schema, if origins { object_id(mut e, tx, name)? } else { 0u32 }))?,
+        _ => plan_statement(mut e, tx, schema, stmt, path)?,
+    }
     match stmt {
         .Add { column: col, .. } => {
             append_column(mut schema, col)?
