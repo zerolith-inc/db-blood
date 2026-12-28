@@ -1,0 +1,116 @@
+namespace zerolith.nativeprobe
+
+// Each argument is "time edge command id [successors...]". A zero edge
+// disables cuts. The operation number, unlike a commit version, never repeats.
+priv fn number(s: str) -> u64 fails { branches.Error } {
+    let n: Option<u64> = try std.num.parse_u64(s)
+    let .Some(value) = n else { fail branches.Error.Invalid }
+    value
+}
+
+priv fn command(parts: Vec<str>, step: u64) -> branches.Command fails { branches.Error } {
+    let id = number(parts[3])?
+    match parts[2] {
+        "fork" => .Fork { branch: id, at: .Head, name: [1] },
+        "pin" => .Pin { branch: id, at: .Head, name: [2] },
+        "drop" => .Drop(id),
+        "restore" => .Restore { pin: id, name: [1] },
+        "release" => .Release(id),
+        "checkpoint" => .Checkpoint,
+        "link" | "delete" | "seed" => {
+            let changes: Vec<types.Change> = []
+            for key in 1..=4u64 {
+                let value = Vec.with_capacity_u8(9)
+                value.push_u64_le(step)
+                value.push(number(parts[3 + key])?.to_u8())
+                changes.push(.{ key: [key.to_u8()], value: .Some(value) })
+            }
+            // The same key twice in one batch. A deletion must win over
+            // both the private edit and an inherited, committed value.
+            if parts[2] != "link" {
+                changes.push(.{ key: [5], value: .Some([1]) })
+                if parts[2] == "delete" { changes.push(.{ key: [5], value: .None }) }
+            }
+            .Write { branch: id, changes: move changes }
+        },
+        _ => fail branches.Error.Invalid,
+    }
+}
+
+priv fn reader(mut db: branches.Database, now: u64, view: branches.View, label: str, mut out: str)
+    fails { branches.Error } {
+    let r = try { db.acquire(now, view)? } catch {
+        branches.Error.Invalid => { out.push("$label unavailable\n"); return },
+        _ => ?
+    }
+    out.push("$label ${db.cut(r)?}")
+    let rows = db.scan(r, [], .None)?
+    for row in rows {
+        let .Some(value) = row.value else { fail branches.Error.Invalid }
+        out.push(" ${std.enc.hex_str(row.key)}=${std.enc.hex_str(value)}")
+    }
+    for key in 1..=5u8 {
+        let point: Option<Vec<u8>> = .None
+        for row in rows {
+            if row.key == [key] { point = row.value.clone() }
+        }
+        if db.get(r, [key])? != point { fail branches.Error.Invalid }
+    }
+    out.push("\n")
+    db.finish(r)?
+}
+
+priv fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sim.Disk, commit.Events }
+    fails { branches.Error, commit.Error, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("data")?
+    let trace = ""
+    for i in 0..args.len() {
+        let parts = args[i].split(" ")
+        let now = number(parts[0])?
+        let edge = number(parts[1])?
+        let step = i + 1
+        {
+            let mode: commit.Mode = if i == 0 { .Create } else { .Recover }
+            let db = branches.Database.open("data", mode, .{ bytes: [1; 16] }, .{ bytes: [2; 16] })?
+            defer branches.Database.close(move db)
+            let _ = std.sim.Disk.run(.Cut { at: edge, before: edge == 1 })?
+            let reply = try {
+                let version = db.apply(now, command(parts, step)?)?
+                "ack $version"
+            } catch {
+                commit.Error.Unknown => {
+                    if !((try db.heads()) is .Err(branches.Error.Unavailable)) { fail branches.Error.Invalid }
+                    "unknown"
+                },
+                _ => ?
+            }
+            let .Cut { edges, hit } = std.sim.Disk.run(.CutState)? else { fail branches.Error.Invalid }
+            if hit != (edge != 0) || (hit && edges != edge) { fail branches.Error.Invalid }
+            std.sys.Stdio.write_out("$step $now $reply $edges\n")?
+        }
+        // Wait for the external observer to receive the reply and notify
+        // the reader. The second client never shares the writer's catalog.
+        let notice = std.bytes.Bytes.new()
+        if std.sys.Stdio.read_in(mut notice)? != 1 { fail branches.Error.Invalid }
+        let _ = std.sim.Disk.run(.CutCrash { seed: step })?
+        let db = branches.Database.open("data", .Recover, .{ bytes: [1; 16] }, .{ bytes: [2; 16] })?
+        defer branches.Database.close(move db)
+        for root in db.heads()? {
+            let id = root.id
+            reader(mut db, now, .Branch { id, at: .Head }, "$step $id head", mut trace)?
+            for v in 0..=step {
+                reader(mut db, now, .Branch { id, at: .Version(v) }, "$step $id $v", mut trace)?
+            }
+        }
+        for pin in db.pins()? {
+            reader(mut db, now, .Snapshot(pin.id), "$step ${pin.id} pin", mut trace)?
+        }
+    }
+    std.sys.Stdio.write_out(trace)?
+}
+
+pub fn main() needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, branches.Error, commit.Error } {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        run(std.os.args())?
+    }
+}

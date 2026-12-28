@@ -23,22 +23,27 @@ LATEST = {
 }
 
 
-def scans(plan):
-    if plan.get("Relation Name") == "choices":
+def scans(plan, relation):
+    if plan.get("Relation Name") == relation:
         yield plan["Node Type"], plan.get("Index Name"), plan["Actual Loops"]
     for child in plan.get("Plans", []):
-        yield from scans(child)
+        yield from scans(child, relation)
+
+
+def checked_paths(conn, sql, relation, index, stage):
+    for sequential in (True, False):
+        conn.execute("SET LOCAL enable_seqscan = " + ("on" if sequential else "off"))
+        conn.execute("SET LOCAL enable_indexscan = " + ("off" if sequential else "on"))
+        plan = conn.execute("EXPLAIN (ANALYZE, COSTS OFF, FORMAT JSON) " + sql).fetchone()[0][0]
+        required = ("Seq Scan", None, 1) if sequential else ("Index Scan", index, 1)
+        if list(scans(plan["Plan"], relation)) != [required]:
+            raise AssertionError((stage, sql, required, plan))
+        yield required
 
 
 def compare(conn, stage, expected):
     for index, sql in QUERIES.items():
-        for sequential in (True, False):
-            conn.execute("SET LOCAL enable_seqscan = " + ("on" if sequential else "off"))
-            conn.execute("SET LOCAL enable_indexscan = " + ("off" if sequential else "on"))
-            plan = conn.execute("EXPLAIN (ANALYZE, COSTS OFF, FORMAT JSON) " + sql).fetchone()[0][0]
-            required = ("Seq Scan", None, 1) if sequential else ("Index Scan", index, 1)
-            if list(scans(plan["Plan"])) != [required]:
-                raise AssertionError((stage, sql, required, plan))
+        for required in checked_paths(conn, sql, "choices", index, stage):
             cursor = conn.execute(sql)
             result = cursor.pgresult
             fields = [(result.fname(i).decode(), result.ftype(i), result.fmod(i))
