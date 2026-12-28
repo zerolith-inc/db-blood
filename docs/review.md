@@ -9,7 +9,7 @@
 
 ## マージ前の判断
 
-最新のコミットで両方の結果を確認します。ブランチ保護による強制はありません。軽微な指摘は成功扱いです。重大な指摘はマージを保留し、実際の入力や仕様で確認します。修正すれば次の push で再確認されます。誤指摘には根拠を付けて、別の推論で裁定を依頼できます。反証は失敗した役割だけに渡します。
+最新のコミットで、チェック名の PR 番号が対象と一致する両方の結果を確認します。ブランチ保護による強制はありません。軽微な指摘は成功扱いです。重大な指摘はマージを保留し、実際の入力や仕様で確認します。修正すれば次の push で再確認されます。誤指摘には根拠を付けて、別の推論で裁定を依頼できます。反証は失敗した役割だけに渡します。
 
 ```sh
 gh workflow run review.yml --ref main -f pr=42 -f dispute_head="$(git rev-parse HEAD)" -f dispute='実測結果と根拠をここに記載'
@@ -21,7 +21,7 @@ gh workflow run review.yml --ref main -f pr=42 -f dispute_head="$(git rev-parse 
 gh workflow run review.yml --ref main -f pr=42
 ```
 
-マイルストーンの完了前に、統合 PR の先頭から見て、着手前の祖先コミットを40桁で指定します。`integration/defect` と `integration/scope` でコンポーネントをまたぐ変更を確認します。
+マイルストーンの完了前に、着手前の祖先コミットを40桁で指定します。統合 PR はマージ後も振り返りのために再確認できます。`integration/defect` と `integration/scope` でコンポーネントをまたぐ変更を確認します。
 
 ```sh
 gh workflow run review.yml --ref main -f pr=42 -f since="$(git rev-parse "$MILESTONE_BASE")"

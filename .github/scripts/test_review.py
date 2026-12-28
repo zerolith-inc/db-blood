@@ -6,6 +6,12 @@ review = runpy.run_path(".github/scripts/review.py")
 
 
 class ReviewTest(unittest.TestCase):
+    def test_verifier_contracts_are_included_by_binding(self):
+        # A real change to tools/verify without any contract name in its path.
+        contracts = review["context"]("f12c5d0^", "f12c5d0")
+        for path in ("evidence", "recovery_order", "visibility"):
+            self.assertIn(f".ael/{path}.k", contracts)
+
     def test_result_requires_evidence(self):
         result = review["report"]
         for incomplete in ({}, {"findings": [{}]}, {"findings": [{"severity": "block"}]}):

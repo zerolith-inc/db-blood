@@ -1,4 +1,5 @@
 """Review same-repository PRs from the trusted main checkout. Never run PR code."""
+from fnmatch import fnmatchcase
 import hashlib
 import json
 import os
@@ -51,12 +52,17 @@ def diff(base, head):
 
 def context(base, head):
     # Only read the base's contracts. Proposed changes to them are in the diff.
-    files = git("diff", "--name-only", base, head)
-    paths = ["docs/milestones.md", ".ael/phase1.k"]
+    files = git("diff", "--no-renames", "--name-only", "-z", base, head).split("\0")
+    contracts = {"docs/milestones.md": git("show", f"{base}:docs/milestones.md")}
     for path in git("ls-tree", "-r", "--name-only", base, ".ael").splitlines():
-        if path.endswith(".k") and Path(path).stem in files and path not in paths:
-            paths.append(path)
-    return {p: git("show", f"{base}:{p}") for p in paths}
+        if not path.endswith(".k"):
+            continue
+        source = git("show", f"{base}:{path}")
+        bindings = re.findall(r'impl\.(?:file|glob)\("([^"]+)"', source)
+        if (path == ".ael/phase1.k" or path in files
+                or any(fnmatchcase(f, pattern) for pattern in bindings for f in files)):
+            contracts[path] = source
+    return contracts
 
 
 def linked_requests(number):
@@ -141,8 +147,9 @@ def main():
     pr = request(f"{API}/pulls/{number}", "GH_TOKEN")
     head = pr["head"]["sha"]
     since, dispute = env.get("SINCE", ""), env.get("DISPUTE", "").strip()
-    if pr["head"]["repo"]["full_name"] != REPO or pr["state"] != "open":
-        raise ValueError("Expected an open same-repository PR")
+    if pr["head"]["repo"]["full_name"] != REPO or not (
+            pr["state"] == "open" or (since and pr["merged"])):
+        raise ValueError("Expected an open PR or a merged milestone in this repository")
     if env.get("EXPECTED_HEAD") and env["EXPECTED_HEAD"] != head:
         print("Superseded revision")
         return
@@ -167,7 +174,7 @@ def main():
         runs = request(f"{API}/commits/{before}/check-runs?per_page=100", "GH_TOKEN")["check_runs"]
 
     def review(role):
-        name = f"{mode}/{role}"
+        name = f"{mode}/{role} · PR #{number}"
         old = prior(runs, name, prefix)
         same = old and old["external_id"] == identity
         if dispute and (not same or old["conclusion"] != "failure"):
