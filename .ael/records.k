@@ -71,7 +71,7 @@ ael.Component("storage_reference") {
 
 impl.Bind(ref.component("storage_reference")) {
     owns = [impl.glob("formal/records.py"), impl.glob("formal/branch_oracle.py"), impl.glob("formal/branch_process.py"), impl.glob("formal/branch_stateful.py"), impl.glob("formal/histories.py"), impl.glob("formal/replay.py"),
-        impl.glob("formal/archive_gc.py"), impl.glob("formal/retained_index.py")]
+        impl.glob("formal/archive_gc.py"), impl.glob("formal/archive_restore.py"), impl.glob("formal/retained_index.py")]
 }
 
 ael.Operation(ref.component("storage"), "journal_replay") {
@@ -99,8 +99,19 @@ ael.Flow("archive_interruption_cases") {
         "Before each upload, after each upload, during manifest write and on both sides of publication, restart without cache. The old generation remains usable while its roots exist. A complete but unselected upload does not advance the advertised restore point.",
         "Race two compactions from the same G. Only a publication based on the actual input generation may advance it. Never delete the winner's shared dependencies when cleaning up a losing rewrite. Admit a pin between marking and deletion and revalidate that pin.",
         "Restore the selected version to a fresh isolated directory. Compare rows, scans, index entries, catalog, retention roots and management outcomes. With a required range missing or corrupt, refuse restoration without substituting an older generation. A corrupt cache alone permits a verified refetch.",
+        "In single_s3 lose the writer disk after checkpoint 10, edit 11, pin release 12 and another edit 13. Supply complete WAL through 13 but publish only through 11 or 12. Interrupt isolated restore during replay and after synchronization. Admit no partial target. Retry and reopen twice. Compare all branch views, diffs, pin release and the next version. A normal local restart with the same surplus frames must instead recover through 13.",
         "Track external coverage and WAL bytes independently. On archive unavailability or capacity exhaustion protect recovery and active views, stop unsafe new work and expose the limiting resource. Releasing the last root permits removal only after dependency revalidation."
     ]
     satisfies = [ref.requirement("recover_committed_prefix"), ref.requirement("shared_storage")]
     preserves = [ref.invariant("restorable_root"), ref.invariant("reachable_history"), ref.invariant("layout_independence")]
+}
+
+impl.Bind(ref.flow("archive_interruption_cases")) {
+    verified_by = [
+        impl.file("formal/ArchiveRestore.tla", purpose = "Generate isolated recovery schedules on either side of external publication and reject admission before complete replay and sync."),
+        impl.file("formal/archive_restore.py", purpose = "After removing the source, stage archived Blood files, interrupt recovery and distinguish a stale pin from a valid but unpublished WAL tail."),
+        impl.file("formal/branch_process.py", purpose = "Provide eager-copy views and check exclusive open during each process interruption."),
+        impl.file("branchcheck.blood", purpose = "Drive real checkpoint, replay, release and further writes through the branch database."),
+        impl.file("tools/verify", purpose = "Run the archive fixture in the native branch suite.")
+    ]
 }

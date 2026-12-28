@@ -82,6 +82,7 @@ ael.Operation(ref.component("host"), "resume") {
 
 impl.Bind(ref.invariant("restorable_root")) {
     verified_by = [
+        impl.file("formal/archive_restore.py", purpose = "Check exact external replay bounds and rejection of incomplete checkpoint and WAL files using Blood local storage in isolation."),
         impl.file("formal/archive_gc.py", purpose = "必要な全依存と連続したログが揃った時点のみ復元する。")
     ]
     unverified = [impl.Gap { reason = "Exercise real uploads, interrupted publication, missing dependencies, cold caches and fresh-host restore against an S3-compatible endpoint." }]
