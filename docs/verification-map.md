@@ -141,3 +141,5 @@ nix develop -c tools/verify quick
 この判定は、呼び出し側が走査方法を指定する直接実行が対象です。未対応の句は実行時に拒否します。[行の競合試験](../pkg/executor/contention_tests.blood)では、更新の待機後も元の文の対象を保ち、確定した行の条件を再評価します。別々の行を追加した取引が逆順で確定しても行番号が衝突しないことを再起動後に確認します。表ロック待ちと行ロック待ちの両方で、先行する文の結果を重複して返さずに再開します。
 
 [索引の境界試験](../pkg/executor/index_size_tests.blood)は、標準の8 KiBページとPGLZ圧縮での単一text列を対象にします。[名前解決の試験](../pkg/executor/namespace_tests.blood)では、暗黙の `pg_catalog` と同名のユーザー表への誤更新を拒否します。実際のカタログ照会、複数列の索引、通信経由でのSQL互換性は別途検証します。
+
+`nix develop -c tools/verify branches` では[SQLを実行するプロセス](../sqlcheck.blood)を[6回強制終了](../formal/sql_process.py)します。チェックポイントの公開と回収、WAL同期、応答、再生中に停止させ、復旧後の行、列、実際に走査した索引のキー範囲を照合します。チェックポイント後のWALだけにある変更を落とすと、DBを開けてもSQLの比較は失敗します。

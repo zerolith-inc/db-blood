@@ -1,0 +1,89 @@
+namespace executor
+
+// PostgreSQL 18.7, 8 KiB pages, default PGLZ. Use literal VALUES so these
+// probes go through the same Simple Query entry point as the review case.
+priv fn bigint_columns(count: u64) -> str {
+    let cols = "k0 bigint"
+    for i in 1..count { cols = "$cols,k$i bigint" }
+    cols
+}
+
+@tag("native")
+test "heap width rejects 1018 bigints and rolls back the preceding DELETE" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let cols = bigint_columns(1017)
+        let vals = "1${std.text.repeat(",1", 1016)}"
+        let setup = s.execute(mut e, 1, "CREATE TABLE items(id bigint PRIMARY KEY,label text NOT NULL); INSERT INTO items VALUES (1,'base'),(2,'keep'); CREATE TABLE fit($cols); CREATE TABLE big($cols,k1017 bigint)", .Heap)?
+        assert setup.results == [.Command("CREATE TABLE"), .Command("INSERT 0 2"), .Command("CREATE TABLE"), .Command("CREATE TABLE")]
+        assert s.execute(mut e, 2, "INSERT INTO fit VALUES ($vals)", .Heap)?.results == [.Command("INSERT 0 1")]
+        let reply = s.execute(mut e, 3, "DELETE FROM items WHERE id=2; INSERT INTO big VALUES ($vals,1)", .Heap)?
+        assert !reply.waiting && reply.state is .Idle
+        assert reply.results == [.Command("DELETE 1"), .Failure(.{ code: "54000" })]
+        let .Rows { rows, .. } = s.execute(mut e, 4, "SELECT * FROM items ORDER BY id", .Heap)?.results[0] else { fail NotFound {} }
+        assert rows == [[.Some("1"), .Some("base")], [.Some("2"), .Some("keep")]]
+        let .Rows { rows: empty, .. } = s.execute(mut e, 5, "SELECT * FROM big", .Heap)?.results[0] else { fail NotFound {} }
+        assert empty.is_empty()
+        // The first NULL adds a bitmap even though the payload shrinks.
+        assert s.execute(mut e, 6, "UPDATE fit SET k0=NULL", .Heap)?.results == [.Failure(.{ code: "54000" })]
+    }
+}
+
+@tag("native")
+test "heap width with a NULL bitmap checks each affected row and rolls back the whole statement" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let cols = bigint_columns(1018)
+        // With 1018 columns and any NULL, 1001 non-NULL bigints fit exactly.
+        let tail = std.text.repeat(",1", 999)
+        let setup = s.execute(mut e, 1, "CREATE TABLE t($cols); INSERT INTO t VALUES (1${tail},NULL),(2${tail},1)", .Heap)?
+        assert setup.results == [.Command("CREATE TABLE"), .Command("INSERT 0 2")]
+        let query = "SELECT * FROM t ORDER BY k0"
+        let before = s.execute(mut e, 2, query, .Heap)?
+        let .Rows { rows, .. } = before.results[0] else { fail NotFound {} }
+        assert rows.len() == 2 && rows[0][1000].is_none() && rows[1][1000] == .Some("1")
+        assert s.execute(mut e, 3, "UPDATE t SET k1001=1 WHERE k0=0", .Heap)?.results == [.Command("UPDATE 0")]
+        for stmt in ["UPDATE t SET k1001=1", "INSERT INTO t VALUES (3${tail},1,NULL),(4${tail},1,1)"] {
+            let reply = s.execute(mut e, 4, stmt, .Heap)?
+            assert reply.state is .Idle && reply.results == [.Failure(.{ code: "54000" })]
+            assert s.execute(mut e, 4, query, .Heap)? == before
+        }
+    }
+}
+
+@tag("native")
+test "heap width accounts for text bytes, bigint alignment, PGLZ and external pointers" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let cols = bigint_columns(1014)
+        let vals = "1${std.text.repeat(",1", 1013)}"
+        let setup = s.execute(mut e, 1, "CREATE TABLE mix($cols,k1014 bigint,v text); CREATE TABLE ext($cols,v text,s text); CREATE TABLE pad(v text,$cols,k1014 bigint,s text)", .Heap)?
+        assert setup.results == [.Command("CREATE TABLE"), .Command("CREATE TABLE"), .Command("CREATE TABLE")]
+        // 16 bytes remain. The 128-byte value compresses to 13 bytes.
+        let compressed = std.text.repeat("a", 128)
+        assert s.execute(mut e, 2, "INSERT INTO mix VALUES ($vals,1,'猫猫猫猫猫'),($vals,1,'$compressed')", .Heap)?.results == [.Command("INSERT 0 2")]
+        assert s.execute(mut e, 3, "UPDATE mix SET v='b猫猫猫猫猫'", .Heap)?.results == [.Failure(.{ code: "54000" })]
+        assert s.execute(mut e, 4, "INSERT INTO pad VALUES ('1234567',$vals,1,'1234567')", .Heap)?.results == [.Command("INSERT 0 1")]
+        assert s.execute(mut e, 5, "UPDATE pad SET v='12345678'", .Heap)?.results == [.Failure(.{ code: "54000" })]
+        // 24 bytes remain. All three values externalize to 18 bytes.
+        for v in [index_sample(), std.text.repeat("a", 3000), std.text.repeat("a", 24)] {
+            assert s.execute(mut e, 6, "INSERT INTO ext VALUES ($vals,'$v','12345')", .Heap)?.results == [.Command("INSERT 0 1")]
+            assert s.execute(mut e, 6, "UPDATE ext SET s='123456'", .Heap)?.results == [.Failure(.{ code: "54000" })]
+        }
+        // 23 bytes + short header is too small to externalize.
+        let inline = std.text.repeat("a", 23)
+        assert s.execute(mut e, 8, "INSERT INTO ext VALUES ($vals,'$inline','12345')", .Heap)?.results == [.Failure(.{ code: "54000" })]
+        // A compressed inline datum needs 4-byte alignment.
+        assert s.execute(mut e, 9, "INSERT INTO ext VALUES ($vals,'1234567','$compressed')", .Heap)?.results == [.Command("INSERT 0 1")]
+        assert s.execute(mut e, 10, "INSERT INTO ext VALUES ($vals,'12345678','$compressed')", .Heap)?.results == [.Failure(.{ code: "54000" })]
+    }
+}

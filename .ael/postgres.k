@@ -69,13 +69,14 @@ ael.Operation(ref.component("postgres"), "execute") {
 }
 
 impl.Bind(ref.component("postgres")) {
-    owns = [impl.glob("pkg/parser/**"), impl.glob("pkg/executor/**"), impl.glob("pkg/pgwire/**"), impl.glob("pkg/catalog/**")]
+    owns = [impl.glob("pkg/parser/**"), impl.glob("pkg/executor/**"), impl.glob("pkg/catalog/**"), impl.glob("pkg/pgwire/**"), impl.glob("formal/sql_process.py")]
 }
 
 impl.Bind(ref.invariant("sql_observations")) {
     verified_by = [
         impl.file("formal/DataRow.lean", purpose = "Prove the four-byte length and field payload round trip, preserving NULL, empty data and arbitrary trailing bytes."),
         impl.file("pkg/pgwire/reply_tests.blood", purpose = "Compare Simple Query wire bytes, field origins, NULL lengths, error fields and prefix-only output during waits with one final ReadyForQuery."),
+        impl.file("pkg/executor/width_tests.blood", purpose = "Exercise physical row width, alignment, NULL bitmap, compression and external values at the pinned heap limits."),
         impl.file("pkg/executor/namespace_tests.blood", purpose = "Reject implicit catalog collisions before publication, excessive columns and mismatched operator types at their source."),
         impl.file("formal/postgres/relations.py", purpose = "Check the built-in relations that precede public tables in the pinned default search path."),
         impl.file("pkg/executor/index_size_tests.blood", purpose = "Check PostgreSQL compressed and uncompressed B-tree boundaries, diagnostic names, rollback and backfill retry."),
@@ -101,6 +102,7 @@ impl.Bind(ref.invariant("sql_observations")) {
 
 impl.Bind(ref.invariant("index_equivalence")) {
     verified_by = [
+        impl.file("pkg/executor/publication_tests.blood", purpose = "Exercise both physical indexes after concurrent backfill and check atomic rejection of an oversized key."),
         impl.file("pkg/executor/index_size_tests.blood", purpose = "Check PostgreSQL compressed and uncompressed B-tree boundaries, diagnostic names, rollback and backfill retry."),
         impl.file("formal/RetainedIndex.lean", purpose = "Show compaction preserves the winning mutation and logical posting lists for every retained cut."),
         impl.file("pkg/catalog/codec_tests.blood", purpose = "Require intact typed schema and row frames including append-only changes and NULL extension of inherited rows."),
@@ -110,7 +112,7 @@ impl.Bind(ref.invariant("index_equivalence")) {
         impl.file("pkg/executor/write_tests.blood", purpose = "Inspect physical entries for both secondary indexes after key moves, NULL transitions, deletion and rollback."),
         impl.file("pkg/executor/retention_tests.blood", purpose = "Compare three-column rows and five index probes on restored and surviving branches before and after compaction."),
         impl.file("formal/postgres/plans.py", purpose = "Compare PostgreSQL sequential and named index paths with expected rows across private writes and fixed snapshots.")]
-    unverified = [impl.Gap { reason = "Force both plans on the same snapshots before and after fork, rollback, compaction and restart once the executor exists." }]
+    unverified = [impl.Gap { reason = "Direct SQL exercises both paths for the demo. Force both plans across the full candidate corpus before and after fork, rollback, compaction and restart, including historical connections." }]
 }
 
 ael.Requirement("sql_surface") {

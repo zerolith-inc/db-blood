@@ -89,11 +89,12 @@ impl.Bind(ref.invariant("statement_view")) {
         impl.file("formal/Transaction.tla", purpose = "Check FreshStart, StableCut and StatementView across interleaved statement reads and writer steps."),
         impl.file("formal/Transaction.cfg", purpose = "Enable FreshStart, StableCut and StatementView during model checking.")
     ]
-    unverified = [impl.Gap { reason = "Real SQL snapshots, lock rechecks and historical ancestor lookup require the transaction and SQL engines." }]
+    unverified = [impl.Gap { reason = "Direct SQL covers statement cuts and lock rechecks for the demo. Repeat all SQL schedules and historical ancestor reads over live connections." }]
 }
 
 impl.Bind(ref.invariant("atomic_batch")) {
     verified_by = [
+        impl.file("pkg/executor/publication_tests.blood", purpose = "Keep both parallel CREATE INDEX results after reopening, reject duplicate tables promptly and report branch retirement as rollback."),
         impl.file("pkg/executor/contention_tests.blood", purpose = "Compare SQL row waits, predicate rechecks, primary-key contention and reverse-order publication of distinct inserts through recovery."),
         impl.file("pkg/transactions/transactions_tests.blood", purpose = "Check multi-key publication, savepoint rollback and lock lifetime on the branch KV engine."),
         impl.file("pkg/transactions/recovery_tests.blood", purpose = "Reopen a local database after a fork during a tentative two-key update. Check both branches and discard an unfinished writer."),
@@ -103,7 +104,7 @@ impl.Bind(ref.invariant("atomic_batch")) {
         impl.file("formal/Transaction.tla", purpose = "Check AtomicBatch across interleaved statement reads and writer steps."),
         impl.file("formal/Transaction.cfg", purpose = "Enable AtomicBatch during model checking.")
     ]
-    unverified = [impl.Gap { reason = "Crash recovery of a real multi-key batch including indexes and transactional DDL remains untested." }]
+    unverified = [impl.Gap { reason = "Local direct SQL covers recovery of multi-key batches with indexes and DDL. Replay the full batch and crash matrix through live connections and remote profiles." }]
 }
 
 ael.Requirement("serializable") {
