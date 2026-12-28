@@ -56,11 +56,11 @@
 
 - [x] **M5　エンジンにSQLを直接渡して実行**
 
-  `parser`、`catalog` と、走査経路を選択する `executor` をつなぎ、テーブル・索引の作成、行の読み書き、列追加を扱います。
+  `parser`、`catalog` と、呼び出し側が指定した走査経路を実行する `executor` をつなぎ、テーブル・索引の作成、行の読み書き、列追加を扱います。
 
   **完了条件**　[最初のデモ](phase-1.md)のSQLを実行し、親子で行と列を独立して変更できる。全件走査と索引経由で結果が一致し、DDLのロールバックを含めて[PostgreSQL 18の観測結果](postgres-compatibility.md)と照合できる。
 
-  **確認結果**　`nix develop -c blood test --engine native -k executor` で21件を確認しました。[実ファイルでの直接実行](../pkg/executor/direct_tests.blood)では、PostgreSQL 18.7と同じ73件のQueryを送り、うち29件で全件走査と索引走査の両方を照合しました。[復元試験](../pkg/executor/retention_tests.blood)では、祖先の削除と履歴回収を経て2回開き直し、列、行、索引を確認しました。[検証範囲と残る制約](verification-map.md#m5-の分岐と-ddl)も参照してください。
+  **確認結果**　`nix develop -c blood test --engine native -k executor` で32件を確認しました。[実ファイルでの直接実行](../pkg/executor/direct_tests.blood)では、PostgreSQL 18.7と同じ73件のQueryを送り、うち29件で全件走査と索引走査の両方を照合しました。[復元試験](../pkg/executor/retention_tests.blood)では、祖先の削除と履歴回収を経て2回開き直し、列、行、索引を確認しました。[検証範囲と残る制約](verification-map.md#m5-の分岐と-ddl)も参照してください。
 
 - [ ] **M6　ローカルで使えるSQLサーバーと管理CLI**
 
