@@ -48,6 +48,29 @@ priv fn check_key(key: str) fails { commit.Error } {
 pub fn restore(target: str, database: types.DatabaseId, point: Publication) -> u64
     needs { std.sys.Fs, runtime.Objects, commit.Events }
     fails { std.sys.IoError, commit.Error, branches.Error } {
+    restore_profile(target, database, point, .Local)?
+}
+
+pub fn restore_single(target: str, database: types.DatabaseId, token: [u8; 32]) -> u64
+    needs { std.sys.Fs, runtime.Objects, commit.Events }
+    fails { std.sys.IoError, commit.Error, branches.Error } {
+    if runtime.Objects.local() { fail commit.Error.Invalid }
+    let point = requested_point(database, token)?
+    restore_profile(target, database, point, .SingleS3, .Some(token))?
+}
+
+priv fn requested_point(database: types.DatabaseId, token: [u8; 32]) -> Publication
+    needs { std.sys.Fs, runtime.Objects } fails { std.sys.IoError, commit.Error } {
+    let .Some(current) = selected("database-v2/${std.enc.hex_str(database.bytes)}", database)?
+        else { fail commit.Error.Unavailable }
+    if current.token != token { fail commit.Error.Invalid }
+    move current.point
+}
+
+priv fn restore_profile(target: str, database: types.DatabaseId, point: Publication, profile: Profile,
+    expected: Option<[u8; 32]> = .None) -> u64
+    needs { std.sys.Fs, runtime.Objects, commit.Events }
+    fails { std.sys.IoError, commit.Error, branches.Error } {
     let lock = locked_dir(target)?
     defer std.sys.Fs.close_quiet(move lock)
     let root = pinned_dir(lock, target)
@@ -59,7 +82,7 @@ pub fn restore(target: str, database: types.DatabaseId, point: Publication) -> u
     check_key(point.wal.key)?
     for run in point.runs { check_key(run.key)? }
     let stage = "$root/.restore-v2"
-    stage_restore(stage, database, point)?
+    stage_restore(stage, database, point, expected)?
     let db = branches.Database.open(stage, .Recover, database)?
     defer branches.Database.close(move db)
     let position = db.version()?
@@ -70,7 +93,7 @@ pub fn restore(target: str, database: types.DatabaseId, point: Publication) -> u
     commit.save_lineage(log, point.manifest.digest, point.end, point.wal.digest, token, token, .None)?
     // The final rename makes the pair usable together. An interruption
     // before that point leaves a nonempty, unbootable destination.
-    let id = identity_bytes(database.bytes)
+    let id = identity_bytes(database.bytes, profile)
     std.sys.Fs.write_durable("$root/identity.v2", id.view_of(), .Stable)?
     std.sys.Fs.rename(stage, "$root/db.v2")?
     try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root))? }
@@ -80,7 +103,7 @@ pub fn restore(target: str, database: types.DatabaseId, point: Publication) -> u
 
 // Validate all dependencies before creating any files. Release the fetched
 // buffers before ordinary recovery reopens the staged database.
-priv fn stage_restore(stage: str, database: types.DatabaseId, point: Publication)
+priv fn stage_restore(stage: str, database: types.DatabaseId, point: Publication, expected: Option<[u8; 32]>)
     needs { std.sys.Fs, runtime.Objects } fails { std.sys.IoError, commit.Error, branches.Error } {
     // Only the selected prefix is authenticated by the publication.
     let manifest = fetch(point.manifest, .None)?
@@ -90,6 +113,9 @@ priv fn stage_restore(stage: str, database: types.DatabaseId, point: Publication
         fetch(point.runs[i], .None)?
     }?
     if branches.restore_position(image.blocks, image.tail)? != point.position { fail commit.Error.Corrupt }
+    // A pending publication can complete during any dependency GET. Check
+    // the operator's token again after replay, before creating the stage.
+    if expected is .Some(token) { let _ = requested_point(database, token)? }
     let log = "$stage/log2-${point.generation}"
     std.sys.Fs.create_dir_mode(stage, 0o700)?
     std.sys.Fs.create_dir_mode(log, 0o700)?

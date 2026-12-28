@@ -28,7 +28,7 @@ ael.Component("host") {
 }
 
 impl.Bind(ref.component("host")) {
-    owns = [impl.glob("pkg/host/**"), impl.glob("server.blood"), impl.glob("pkg/runtime/s3.c")]
+    owns = [impl.glob("pkg/host/**"), impl.glob("server.blood"), impl.glob("single.blood"), impl.glob("pkg/runtime/s3.c")]
 }
 
 ael.Invariant("restorable_root") {
@@ -82,6 +82,9 @@ ael.Operation(ref.component("host"), "resume") {
 
 impl.Bind(ref.invariant("restorable_root")) {
     verified_by = [
+        impl.file("formal/restore_status.py", purpose = "Compare live SQL and checkpoint cuts with verified S3 replay, missing objects, selector loss and interrupted uploads without changing either store."),
+        impl.file("formal/SingleServer.tla", purpose = "Bound one SQL commit during a pinned transfer, crash or finish, retry and restore from the selected prefix."),
+        impl.file("formal/single_server.py", purpose = "Hold a WAL PUT during SQL commits, recover offline, retry and restore only the explicit selected cut after source loss."),
         impl.file("pkg/host/archive_scratch_tests.blood", purpose = "Reject a different database before reclaiming interrupted verification scratch."),
         impl.file("pkg/host/selector_tests.blood", purpose = "Require local publication exclusion and durable selector visibility before reporting the restore point."),
         impl.file("formal/LiveArchive.tla", purpose = "Interleave one pinned upload, one commit and one rotation. Check selector safety and retry after GC with and without a PUT reply."),
@@ -95,8 +98,10 @@ impl.Bind(ref.invariant("restorable_root")) {
 
 impl.Bind(ref.invariant("safe_wake")) {
     verified_by = [
+        impl.file("formal/single_server.py", purpose = "Hold a WAL PUT during SQL commits, recover offline, retry and restore only the explicit selected cut after source loss."),
         impl.file("formal/local_process.py", purpose = "Check local startup, single-writer exclusion, durable commit with one free descriptor, cancellation under connection pressure, ordinary connections after limit restoration, shutdown, stable storage and database identities across restart and damaged-store refusal through the release executable."),
         impl.file("pkg/host/restore_parent_tests.blood", purpose = "Refuse restore before staging if the parent of the destination cannot be synchronized."),
+        impl.file("pkg/host/single_restore_parent_tests.blood", purpose = "Fail single_s3 restore before fetching dependencies if syncing the destination parent fails."),
         impl.file("pkg/host/local_tests.blood", purpose = "Check exclusive local bootstrap, stable identities, directory shape and refusal of damaged, foreign or mismatched state on Linux. Fail before initializing state if the directory containing the new data root cannot be synced."),
         impl.file("formal/wake.py", purpose = "Resume exactly once with current permissions and the restored version.")
     ]
