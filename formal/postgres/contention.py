@@ -223,9 +223,10 @@ class Contention(unittest.TestCase):
         third = self.waiting(c, "UPDATE accounts SET v=25 WHERE id=2 RETURNING old.v,new.v", b)
         self.finish(a)
         self.edge(b, c, second)
-        victim = next(as_completed((second, third), timeout=8))
-        self.assertEqual(victim.result(), "40P01")
-        if victim is second:
+        # Both replies can arrive in either order after the victim aborts.
+        outcomes = [future.result(timeout=8) for future in (second, third)]
+        self.assertEqual(outcomes.count("40P01"), 1)
+        if outcomes[0] == "40P01":
             self.failed(b)
             self.assertEqual(third.result(), [(20, 25)])
             self.finish(c)
