@@ -201,6 +201,7 @@ impl.Bind(ref.invariant("reachable_history")) {
         impl.file("pkg/branches/recovery_tests.blood", purpose = "Combine checkpoint failure, interrupted recovery and a lost write reply on the same simulated disk."),
         impl.file("pkg/branches/compact_tests.blood", purpose = "Check live roots, independent readers and physical pruning of obsolete edits."),
         impl.file("pkg/commit/generation_tests.blood", purpose = "Check immutable run reuse, selector validation and repeated recovery across 38 simulated disk interruptions."),
+        impl.file("pkg/commit/checkpoint_history_tests.blood", purpose = "Bind an immutable generation to its predecessor, committed WAL and ordered blocks even for equivalent layouts."),
         impl.file("formal/Retention.cfg", purpose = "Check NoResurrection across all reachable retention states.")
     ]
     unverified = [impl.Gap { reason = "Local serialized KV retention is checked. Exercise concurrent statements, cursors, remote objects and replica recovery before release." }]

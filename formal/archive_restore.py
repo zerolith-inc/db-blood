@@ -21,7 +21,7 @@ import tempfile
 branch = runpy.run_path(str(Path(__file__).with_name("branch_process.py")))
 invoke, interrupt, compare = (branch[k] for k in ("invoke", "interrupt", "compare"))
 cases = dict(branch["scenario"]())
-WAL, HEAD = Path("log-1/wal"), Path("log-1/head")
+WAL, HEAD = Path("log2-1/wal.v2"), Path("log2-1/head.v2")
 
 
 def schedules(work):
@@ -56,11 +56,29 @@ def contents(db):
     return {p.relative_to(db): p.read_bytes() for p in db.rglob("*") if p.is_file()}
 
 
+def run_names(manifest):
+    return [Path(f"run2-{origin}-{key}") for origin, key, _, _ in
+            struct.iter_unpack("<QQQI", manifest[68:-4])]
+
+
+def checkpoint_identity(previous, wal, blocks):
+    return hashlib.sha256(b"".join(hashlib.sha256(data).digest() for data in (previous, wal, *blocks))).digest()
+
+
 def archive(db):
     db.mkdir()
     points = {}
     for action, expected in cases.items():
+        if action == "collect":
+            previous = (db / "current.v3").read_bytes()
+            wal = (db / "log2-0/wal.v2").read_bytes()
+            compare("initial manifest", (previous[:4], len(previous), previous[36:68]), (b"ZJM3", 72, bytes(32)))
         invoke(db, action, expected)
+        if action == "collect":
+            manifest = (db / "current.v3").read_bytes()
+            blocks = [(db / name).read_bytes() for name in run_names(manifest)]
+            compare("checkpoint ancestry", (manifest[:4], manifest[36:68]),
+                    (b"ZJM3", checkpoint_identity(previous, wal, blocks)))
         if action in ("edit", "release"):
             # Record the acknowledged extent independently of the head decoder.
             points[11 if action == "edit" else 12] = ((db / HEAD).read_bytes(), (db / WAL).stat().st_size)
@@ -120,7 +138,7 @@ def controls(root, files, points):
 def damage(root, files, points):
     # An intact earlier frame remains when just the last frame is lost.
     checked = 0
-    for name in (Path("run-1-1"), WAL):
+    for name in (Path("run2-1-1"), WAL):
         for loss in ("missing", "corrupt"):
             db = root / (name.name + loss)
             stage(db, files, points[12])
@@ -143,11 +161,10 @@ def publication(store, files, point):
     # Selection and object transport are fixtures. Supply the *whole* WAL.
     # The publication binds run objects in the checkpoint directory's order.
     head, end = point
-    manifest = files[Path("current")]
-    runs = [Path(f"run-{origin}-{key}") for origin, key, _, _ in
-            struct.iter_unpack("<QQQI", manifest[52:-4])]
+    manifest = files[Path("current.v3")]
+    runs = run_names(manifest)
     refs = []
-    for name in [Path("current"), HEAD, WAL, *runs]:
+    for name in [Path("current.v3"), HEAD, WAL, *runs]:
         path = store / name
         path.parent.mkdir(parents=True, exist_ok=True)
         data = head if name == HEAD else files[name]
@@ -156,8 +173,8 @@ def publication(store, files, point):
     return refs
 
 
-def request(target, refs, position, end, stop="-", generation=1, tenant=1, database=2):
-    return [sys.argv[1], target, "archive", stop, str(tenant), str(database), str(generation),
+def request(target, refs, position, end, stop="-", generation=1, database=2):
+    return [sys.argv[1], target, "archive", stop, str(database), str(generation),
             str(position), str(end), *(arg for pair in refs for arg in pair)]
 
 
@@ -180,7 +197,7 @@ def host_cases(root, files, points, plans):
                 try:
                     if not select.select([child.stdout], [], [], 10)[0] or child.stdout.read1() != b"paused\n":
                         raise AssertionError(("archive", stop))
-                    compare("early publication", (target / "db").exists(), False)
+                    compare("early publication", (target / "db.v2").exists(), False)
                     fd = os.open(target, os.O_RDONLY | os.O_DIRECTORY)
                     try:
                         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -189,23 +206,23 @@ def host_cases(root, files, points, plans):
                         pass
                     finally:
                         os.close(fd)
-                    invoke(target / "db", "inspect")
+                    invoke(target / "db.v2", "inspect")
                     refused(request(target, refs, position, end))
                 finally:
                     child.kill()
                     child.wait(timeout=10)
                 compare(stop, child.returncode, -signal.SIGKILL)
-            compare("interrupted publication", (target / "db").exists(), False)
+            compare("interrupted publication", (target / "db.v2").exists(), False)
             target = work / "retry"
             target.mkdir(mode=0o700)
         command = request(target, refs, position, end)
         p = subprocess.run(command, capture_output=True, text=True, timeout=10)
         compare("reported restore position", (p.returncode, p.stdout), (0, f"restored {position}\n"))
         expected = files | {HEAD: head, WAL: files[WAL][:end]}
-        compare("published bytes", contents(target / "db"), expected)
+        compare("published bytes", contents(target / "db.v2"), expected)
         refused(command)
-        compare("preserve target", contents(target / "db"), expected)
-        restored(target / "db", position)
+        compare("preserve target", contents(target / "db.v2"), expected)
+        restored(target / "db.v2", position)
         compare("preserve archive", contents(work / "objects"), before)
 
 
@@ -221,7 +238,7 @@ def host_faults(root, files, points):
         target.mkdir(mode=0o700)
         before = contents(store)
         refused(request(target, objects, position, extent, **ids))
-        compare("unpublished", (target / "db").exists(), False)
+        compare("unpublished", (target / "db.v2").exists(), False)
         compare("preserve inputs", contents(store), before)
         checked += 1
 
@@ -230,7 +247,16 @@ def host_faults(root, files, points):
     (occupied / "unrelated").write_bytes(b"keep")
     refused(request(occupied, refs, 12, end))
     compare("preserve unrelated target", contents(occupied), {Path("unrelated"): b"keep"})
-    reject(tenant=3)
+    # A content digest alone used to be a valid key. Even a valid new
+    # manifest under that name must be refused before staging a restore.
+    legacy = store / refs[0][1]
+    legacy.write_bytes(refs[0][0].read_bytes())
+    dest = root / "legacy-key"
+    dest.mkdir(mode=0o700)
+    refused(request(dest, [(legacy, refs[0][1]), *refs[1:]], 12, end))
+    compare("legacy name refusal", list(dest.iterdir()), [])
+    compare("legacy object intact", legacy.read_bytes(), refs[0][0].read_bytes())
+    reject(database=1)
     reject(database=3)
     reject(generation=2)
     reject(position=11)

@@ -5,8 +5,10 @@ EXTENDS TLC
 \* resolved "trial" to A. Its name may be reused once, even before sync.
 \* RequestRecovery checks the server decision. Here delivery only determines
 \* whether a later request show can find a result. All sends lose their reply.
+\* format describes the directory observed at preparation, never a caller
+\* option. A foreign record can coexist with an otherwise exact match.
 Command(args) ==
-    [tenant |-> 1, db |-> 1, principal |-> 1, request |-> 1,
+    [format |-> "ZCJ2", db |-> 1, principal |-> 1, request |-> 1,
      name |-> "trial", args |-> args]
 Bind(cmd, id) == [cmd |-> cmd, target |-> id]
 Empty == Bind(Command("none"), "none")
@@ -52,7 +54,7 @@ LoseRecord ==
 Resume(cmd) ==
     LET saved == disk.cmd
         matches == /\ disk # Empty
-                   /\ saved.tenant = cmd.tenant /\ saved.db = cmd.db
+                   /\ cmd.format = "ZCJ2" /\ saved.db = cmd.db
                    /\ saved.principal = cmd.principal /\ saved.request = cmd.request
                    /\ saved.name = cmd.name /\ saved.args = cmd.args
     IN /\ phase = "retry"
@@ -71,7 +73,7 @@ Lookup ==
     /\ phase' = IF delivered THEN "found" ELSE "unknown"
     /\ UNCHANGED <<original, owner, draft, disk, cause, delivered>>
 
-Inputs == {original, [original EXCEPT !.tenant = 2], [original EXCEPT !.db = 2],
+Inputs == {original, [original EXCEPT !.format = "mixed"], [original EXCEPT !.format = "ZCJ1"], [original EXCEPT !.db = 2],
            [original EXCEPT !.principal = 2], [original EXCEPT !.request = 2],
            [original EXCEPT !.name = "other"], [original EXCEPT !.args = "ttl 20"]}
 Next == Reuse \/ Persist \/ Send \/ Interrupt \/ LoseRecord
