@@ -5,6 +5,7 @@ namespace commit
 pub struct DataRoot {
     path: str,
     identity: std.bytes.Bytes,
+    locked: std.sys.Stat,
 }
 
 pub fn data_mode(root: str) -> Mode needs { std.sys.Fs } fails { std.sys.IoError, Error } {
@@ -23,6 +24,9 @@ pub fn data_mode(root: str) -> Mode needs { std.sys.Fs } fails { std.sys.IoError
 priv fn check_caller(selection: Selection) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     check_directory(selection.caller, selection.locked)?
     if selection.configured is .Some(root) {
+        let named = std.sys.Fs.lstat(root.path)?
+        check_identity(named, root.locked)?
+        if named.mode & 0o077 != 0 { fail Error.Corrupt }
         let mode = try { data_mode(root.path)? } catch {
             Error.Invalid => fail Error.Corrupt, _ => ?
         }
@@ -55,19 +59,6 @@ priv fn check_retired(file: std.os.Fd, database: types.DatabaseId, generation: u
     }
 }
 
-// A staged selector can be stale or name the next switch. Its generation
-// is little endian, so the visible low bytes already give a lower bound.
-priv fn check_staged_generation(file: std.os.Fd, active: u64)
-    needs { std.sys.Fs } fails { std.sys.IoError, Error } {
-    let size = std.sys.Fs.size(file)?
-    if size <= 20 { return }
-    let visible = std.sys.Fs.read_exact_at(file, 20, std.num.min(8, size - 20))?
-    let bytes: [u8; 8] = [0; 8]
-    for i in 0..visible.len() { bytes[i] = visible[i] }
-    let generation = std.bytes.load_u64_le(bytes, 0)
-    if generation > active && generation - active > 1 { fail Error.Corrupt }
-}
-
 // Interrupted writes can end inside either the format tag or the ID.
 // Compare every available byte before treating them as disposable.
 priv fn check_metadata(file: std.os.Fd, magic: str, database: types.DatabaseId, staged: bool,
@@ -82,10 +73,19 @@ priv fn check_metadata(file: std.os.Fd, magic: str, database: types.DatabaseId, 
     let header = std.sys.Fs.read_exact_at(file, 0, n)?
     if magic == "ZHD2" && size > 60 { fail Error.Corrupt }
     if std.bytes.eq(header, expected.view_of()[..n]) {
-        // A legacy target can spell ZJM3, and a database ID can contain
-        // ZCJ1. Only a complete selector may share a sealed CLI prefix.
-        if size >= 72 && std.bytes.eq(header[8..12], "ZCJ1") && types.has_record(file, header, size)? {
-            let _ = decode_manifest(std.sys.Fs.read_exact_at(file, 0, size)?, database)?
+        if !staged || size <= 20 { return }
+        let bytes = std.sys.Fs.read_exact_at(file, 0, size)?
+        if magic == "ZHD2" {
+            check_seal(bytes, 56)?
+            if generation is .Some(id) { let _ = word_prefix(bytes, 20, 0, id)? }
+        } else {
+            let .Some(active) = generation else { fail Error.Corrupt }
+            let newest = if active == std.u64.MAX { active } else { active + 1 }
+            let parsed = manifest_prefix(bytes, database, newest)?
+            // An intact legacy record can share its leading target and
+            // scope bytes with a selector. Never discard it as a torn write.
+            if parsed.is_none() && std.bytes.eq(header[8..12], "ZCJ1") &&
+                types.has_record(file, header, size)? { fail Error.Corrupt }
         }
         return
     }
@@ -206,8 +206,7 @@ priv fn check_entries(root: str, owner: Owner, active: u64,
             if types.durable_target(name, std.sys.Fs.native_fd(file).is_none()) != .Some("current.v3") {
                 fail Error.Corrupt
             }
-            check_metadata(file, "ZJM3", database, true)?
-            check_staged_generation(file, active)?
+            check_metadata(file, "ZJM3", database, true, .Some(active))?
         } else if name.starts_with("run2-") {
             if entry.kind != .File { fail Error.Corrupt }
             if installed.get_cloned_str(name) is .Some((run, stat)) {
