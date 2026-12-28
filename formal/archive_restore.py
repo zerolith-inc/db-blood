@@ -368,6 +368,14 @@ def legacy_staging(root, files, points):
     wal.write_bytes(wal.read_bytes() + stale)
     refused(request(dest, refs, 12, end))
     compare("mixed surplus frames", list(dest.iterdir()), [])
+    # The size field precedes the header CRC. A short read must not
+    # bypass a length check once all four size bytes have arrived.
+    for available in range(56, 60):
+        data = original[:end + 52] + bytes(4) + original[end + 56:end + available]
+        wal.write_bytes(data)
+        refused(request(dest, refs, 12, end))
+        compare("short header with impossible length", list(dest.iterdir()), [])
+        compare("preserve short archive", wal.read_bytes(), data)
     combined = len(original) - end + len(stale)
     for size in (0, 75, 0xffffffff, combined, combined + 1):
         data = bytearray(original + stale)

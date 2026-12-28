@@ -88,6 +88,30 @@ priv fn check_log_names(dir: str, database: types.DatabaseId, selected: Option<t
     }
 }
 
+// A run ID alone cannot establish ownership. An old record can have
+// the same first eight bytes as a legitimate numeric ID. In that case
+// verify the old record checksum before treating it as a collision.
+priv fn check_record(file: std.os.Fd, header: [u8], size: u64)
+    needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    if header.len() < 4 { return }
+    let tag = header[..4]
+    let extent = if std.bytes.eq(tag, "ZWL1") { 76u64 }
+        else if std.bytes.eq(tag, "ZWL2") { wal.HEADER_SIZE }
+        else if std.bytes.eq(tag, "ZHD1") || std.bytes.eq(tag, "ZHD2") ||
+                std.bytes.eq(tag, "ZJM1") || std.bytes.eq(tag, "ZJM2") || std.bytes.eq(tag, "ZJM3") ||
+                std.bytes.eq(tag, "ZID1") || std.bytes.eq(tag, "ZID2") { size }
+        else { return }
+    if size < extent || extent < 8 { return }
+    let at = 0u64
+    let crc = 0u32
+    while at < extent - 4 {
+        let n = std.num.min(extent - 4 - at, 4096)
+        crc = std.hash.crc32c_from(crc, std.sys.Fs.read_exact_at(file, at, n)?)
+        at += n
+    }
+    if crc == std.bytes.load_u32_le(std.sys.Fs.read_exact_at(file, at, 4)?, 0) { fail Error.Corrupt }
+}
+
 // An interrupted run can contain just a prefix of the logical ID.
 // Reject misplaced records before recovery can collect them as stale runs.
 priv fn check_run_name(root: str, name: str) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
@@ -102,7 +126,9 @@ priv fn check_run_name(root: str, name: str) needs { std.sys.Fs } fails { std.sy
     let n = std.num.min(size, 8)
     let expected: [u8; 8] = [0; 8]
     std.bytes.store_u64_le_slice(mut expected, 0, id)
-    if !std.bytes.eq(std.sys.Fs.read_exact_at(file, 0, n)?, expected[..n]) && !types.zero_filled(file, size)? {
+    let header = std.sys.Fs.read_exact_at(file, 0, n)?
+    check_record(file, header, size)?
+    if !std.bytes.eq(header, expected[..n]) && !types.zero_filled(file, size)? {
         fail Error.Corrupt
     }
 }
@@ -113,8 +139,14 @@ priv fn check_generation_names(root: str, database: types.DatabaseId, manifest: 
     if !names.invalid.is_empty() { fail Error.Corrupt }
     for entry in names.entries {
         let name = entry.name
-        if name == "current" || name == ".archive" || name.starts_with("run-") || name.starts_with("log-") {
-            fail Error.Corrupt
+        if name == "current.v3" && entry.kind == .File { continue }
+        // Only the private cut belongs to the journal. A numbered replay
+        // directory may predate this writer and must survive collection.
+        if entry.kind == .Dir && name == ".archive-v2" { continue }
+        if entry.kind == .Dir && name.starts_with(".verify-") {
+            let slot = number(name[8..]) ?? fail Error.Corrupt
+            if name != ".verify-$slot" { fail Error.Corrupt }
+            continue
         }
         if name.contains(".blood-tmp-") {
             if entry.kind != .File { fail Error.Corrupt }
@@ -124,15 +156,18 @@ priv fn check_generation_names(root: str, database: types.DatabaseId, manifest: 
                 fail Error.Corrupt
             }
             check_metadata(file, "ZJM3", database.bytes, true)?
-        }
-        if name.starts_with("run2-") {
+        } else if name.starts_with("run2-") {
             if entry.kind != .File { fail Error.Corrupt }
             check_run_name(root, name)?
-        }
-        if name.starts_with("log2-") {
-            if entry.kind != .Dir { fail Error.Corrupt }
+        } else if name.starts_with("log2-") {
+            let generation = number(name[5..]) ?? fail Error.Corrupt
+            if name != "log2-$generation" || entry.kind != .Dir { fail Error.Corrupt }
             // The active log is checked under its own lock by Store.open.
-            if name != "log2-${manifest.generation}" { check_log_names("$root/$name", database, .None)? }
+            if generation != manifest.generation { check_log_names("$root/$name", database, .None)? }
+        } else {
+            // This directory is dedicated to one journal. Refuse any
+            // unclaimed file or subtree before repairing the selected WAL.
+            fail Error.Corrupt
         }
     }
     // Check the selected receipt against both the manifest and its WAL

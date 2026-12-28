@@ -343,6 +343,24 @@ def quiescent_retry(root, port=None):
         compare("unchanged archive", fixture["contents"](objects), original_objects)
 
     old = publish_at(11)
+    # The journal permits numbered verification directories, but does not
+    # own them. Reject other spellings and file types before either path
+    # can modify the source or the selected archive.
+    for name in (".verify-", ".verify-01", ".verify-18446744073709551616", ".verify-other", ".archive-v20"):
+        unexpected = source / name
+        unexpected.mkdir()
+        (unexpected / "user").write_bytes(b"keep")
+        reject_invalid_source()
+        fixture["invoke"](source, "inspect")
+        compare("preserve unexpected directory", (unexpected / "user").read_bytes(), b"keep")
+        shutil.rmtree(unexpected)
+    for name in (".verify-1", ".archive-v2"):
+        unexpected = source / name
+        unexpected.write_bytes(b"keep")
+        reject_invalid_source()
+        fixture["invoke"](source, "inspect")
+        compare("preserve unexpected file", unexpected.read_bytes(), b"keep")
+        unexpected.unlink()
     fixture["invoke"](source, "release", fixture["cases"]["release"])
     before = fixture["contents"](source)
     # Stop after all uploads to separate immutable objects from replay scratch.
