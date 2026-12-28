@@ -25,12 +25,12 @@ priv fn check_retired(file: std.os.Fd, database: types.DatabaseId, generation: u
 
 // Interrupted writes can end inside either the format tag or the ID.
 // Compare every available byte before treating them as disposable.
-priv fn check_metadata(file: std.os.Fd, magic: str, database: types.DatabaseId, staged: bool,
+priv fn check_metadata(file: std.os.Fd, magic: str, binding: [u8], staged: bool,
                        generation: Option<u64> = .None)
     needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     let expected = std.bytes.Bytes.new()
     expected.push_str(magic)
-    expected.push_bytes(database.bytes)
+    expected.push_bytes(binding)
     if !staged && generation is .Some(id) { expected.push_u64_le(id) }
     let size = std.sys.Fs.size(file)?
     let n = std.num.min(size, expected.len())
@@ -43,7 +43,8 @@ priv fn check_metadata(file: std.os.Fd, magic: str, database: types.DatabaseId, 
 
 // A failed generation switch may leave incomplete files. Never treat a
 // legacy log or a renamed foreign stream as one of those disposable files.
-priv fn check_log_names(dir: str, database: types.DatabaseId, retired: Option<u64> = .None)
+priv fn check_log_names(dir: str, database: types.DatabaseId, retired: Option<u64> = .None,
+                        manifest: Option<[u8; 32]> = .None)
     needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     let names = std.sys.Fs.list_lossless(dir)?
     if !names.invalid.is_empty() { fail Error.Corrupt }
@@ -52,17 +53,34 @@ priv fn check_log_names(dir: str, database: types.DatabaseId, retired: Option<u6
         // A log has no subdirectories. Never collect a nested database or
         // an unrecognized file just because its parent has an old number.
         if entry.kind != .File { fail Error.Corrupt }
-        // Active WAL is decoded on its locked descriptor by recover or checkpoint_wal_digest.
+        // The caller checks the active WAL against its selected branch.
         if name == "wal.v2" && retired.is_none() { continue }
         let file = std.sys.Fs.open("$dir/$name", .ReadNonBlockNoFollow)?
         defer std.sys.Fs.close_quiet(move file)
         if name == "wal.v2" {
             if retired is .Some(generation) { check_retired(file, database, generation)? }
-        } else {
-            if name != "head.v2" && types.durable_target(name, std.sys.Fs.native_fd(file).is_none()) != .Some("head.v2") {
-                fail Error.Corrupt
+            continue
+        }
+        let staged = types.durable_target(name, std.sys.Fs.native_fd(file).is_none())
+        if name == "head.v2" || staged == .Some("head.v2") {
+            check_metadata(file, "ZHD2", database.bytes, name != "head.v2", retired)?
+        } else if name == "lineage.v3" || staged == .Some("lineage.v3") {
+            // A retired log has no surviving manifest to compare against.
+            // A bare KV store never has a journal receipt.
+            if retired.is_none() && manifest.is_none() { fail Error.Corrupt }
+            let size = std.sys.Fs.size(file)?
+            let temporary = name != "lineage.v3"
+            if size > 204 || (!temporary && size != 172 && size != 204) { fail Error.Corrupt }
+            let linked = size > 172 || (temporary && size >= 4 &&
+                std.bytes.eq(std.sys.Fs.read_exact_at(file, 0, 4)?, "ZAL4"))
+            let magic = if linked { "ZAL4" } else { "ZAL3" }
+            if manifest is .Some(digest) {
+                check_metadata(file, magic, digest, temporary)?
+            } else {
+                check_metadata(file, magic, [], temporary)?
             }
-            check_metadata(file, "ZHD2", database, name != "head.v2", retired)?
+        } else {
+            fail Error.Corrupt
         }
     }
 }
@@ -125,6 +143,15 @@ priv fn check_run_name(root: str, name: str) needs { std.sys.Fs } fails { std.sy
 priv fn check_generation_names(root: str, database: types.DatabaseId, manifest: Manifest)
     needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     check_entries(root, database, manifest.generation, Set.new())?
+    // Check the selected receipt against both the manifest and its WAL
+    // before recovery can repair a torn tail or replace the head.
+    let dir = "$root/log2-${manifest.generation}"
+    if std.sys.Fs.exists("$dir/lineage.v3")? {
+        let file = std.sys.Fs.open("$dir/wal.v2", .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move file)
+        let current = sealed_manifest(manifest, database)
+        let _ = load_lineage(dir, std.crypto.sha256(current.view_of()), file, std.sys.Fs.size(file)?)?
+    }
 }
 
 // During append the selected runs are already validated and immutable.
@@ -137,6 +164,14 @@ priv fn check_entries(root: str, database: types.DatabaseId, active: u64, instal
     for entry in names.entries {
         let name = entry.name
         if name == "current.v3" && entry.kind == .File { continue }
+        // Only the private cut belongs to the journal. A numbered replay
+        // directory may predate this writer and must survive collection.
+        if entry.kind == .Dir && name == ".archive-v2" { continue }
+        if entry.kind == .Dir && name.starts_with(".verify-") {
+            let slot = number(name[8..]) ?? fail Error.Corrupt
+            if name != ".verify-$slot" { fail Error.Corrupt }
+            continue
+        }
         if name.contains(".blood-tmp-") {
             if entry.kind != .File { fail Error.Corrupt }
             let file = std.sys.Fs.open("$root/$name", .ReadNonBlockNoFollow)?
@@ -144,7 +179,7 @@ priv fn check_entries(root: str, database: types.DatabaseId, active: u64, instal
             if types.durable_target(name, std.sys.Fs.native_fd(file).is_none()) != .Some("current.v3") {
                 fail Error.Corrupt
             }
-            check_metadata(file, "ZJM3", database, true)?
+            check_metadata(file, "ZJM3", database.bytes, true)?
         } else if name.starts_with("run2-") {
             if entry.kind != .File { fail Error.Corrupt }
             if installed.contains(name) { seen += 1 }

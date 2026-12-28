@@ -71,7 +71,8 @@ pub fn Journal.open(dir: str, mode: Mode, database: types.DatabaseId)
         for run in current.runs { initial_blocks.push(read_run(run, root)?) }
         current
     }
-    let store = Store.open("$root/log2-${manifest.generation}", mode, database, log_id(manifest, database))?
+    let store = Store.open("$root/log2-${manifest.generation}", mode, database, log_id(manifest, database),
+        .Some(manifest_digest(manifest, database)))?
     errdefer Store.close(move store)
     if mode == .Create {
         publish_manifest(manifest, root, database)?
@@ -80,6 +81,8 @@ pub fn Journal.open(dir: str, mode: Mode, database: types.DatabaseId)
         std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root))?
         let _ = check_root(root, manifest, manifest, store)?
         collect(root, manifest)?
+        // The writer lock excludes any surviving upload owner.
+        if std.sys.Fs.exists("$root/.archive-v2")? { std.sys.Fs.remove_tree("$root/.archive-v2")? }
     }
     store.bind(root, manifest)?
     Journal { lock: move lock, root, manifest, initial_blocks: move initial_blocks,
@@ -169,7 +172,7 @@ priv fn check_selected(store: Store, end: u64)
         std.sys.Fs.stat_fd(store.log)?.changed.ns != store.changed ||
         load_head(store.path, head.snapshot)? != head { fail Error.Corrupt }
     check_entries(selection.root, head.snapshot.database, selection.generation, selection.runs)?
-    check_log_names(selection.dir, head.snapshot.database)?
+    check_log_names(selection.dir, head.snapshot.database, .None, .Some(std.crypto.sha256(selection.selector.view_of())))?
     // Timestamp granularity varies across filesystems. Check the stream
     // identity directly even if an equal-length replacement kept its time.
     if end > 0 {
@@ -185,7 +188,7 @@ priv fn check_dependencies(root: str, manifest: Manifest, store: Store) -> [u8; 
     let scope = store.snapshot()?
     let _ = check_log_binding(dir, store)?
     let digest = checkpoint_wal_digest(store)?
-    check_log_names(dir, scope.database)?
+    check_log_names(dir, scope.database, .None, .Some(manifest_digest(manifest, scope.database)))?
     for run in manifest.runs { let _ = read_run(run, root)? }
     digest
 }
@@ -200,10 +203,14 @@ priv fn check_root(root: str, selected: Manifest, writer: Manifest, store: Store
     check_dependencies(root, writer, store)?
 }
 
-priv fn check_switch(journal: Journal, selected: Manifest, next: Manifest, fresh: Store, digest: [u8; 32])
+priv fn check_switch(journal: Journal, selected: Manifest, next: Manifest, fresh: Store,
+                     digest: [u8; 32], carried: Option<Lineage>)
     needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     if check_root(journal.root, selected, journal.manifest, journal.store)? != digest { fail Error.Corrupt }
     let _ = check_dependencies(journal.root, next, fresh)?
+    let dir = "${journal.root}/log2-${next.generation}"
+    let identity = manifest_digest(next, fresh.head.snapshot.database)
+    if load_lineage(dir, identity, fresh.log, 0)? != carried { fail Error.Corrupt }
 }
 
 // The caller includes every retained dependency in blocks. A failed switch
@@ -221,13 +228,14 @@ pub fn Journal.rotate(mut journal: Journal, blocks: Vec<Vec<u8>>)
     let fresh = Store.open(path, .Create, scope.database, log_id(next, scope.database))?
     errdefer Store.close(move fresh)
     fresh.bind(root, next)?
+    let carried = carry_lineage(journal, next, path)?
     std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root))?
     try {
         Events.reached("sealed")?
-        check_switch(journal, journal.manifest, next, fresh, digest)?
+        check_switch(journal, journal.manifest, next, fresh, digest, carried)?
         publish_manifest(next, root, scope.database)?
         Events.reached("switched")?
-        check_switch(journal, next, next, fresh, digest)?
+        check_switch(journal, next, next, fresh, digest, carried)?
         collect(root, next)?
     } catch { _ => fail Error.Unknown }
     let previous = std.mem.replace(mut journal.store, move fresh)
@@ -235,4 +243,75 @@ pub fn Journal.rotate(mut journal: Journal, blocks: Vec<Vec<u8>>)
     journal.initial_blocks = []
     journal.manifest = move next
     journal.ready = true
+}
+
+// A single private copy belongs to the current writer. It has no recovery
+// authority. Discard it on close or after a crash.
+pub struct ArchiveCut {
+    path: str,
+    database: types.DatabaseId,
+    priv generation: u64,
+    priv end: u64,
+    wal: [u8; 32],
+    head: [u8; 32],
+    manifest: [u8; 32],
+    runs: Vec<[u8; 32]>,
+    previous: Option<Lineage>,
+}
+
+pub fn ArchiveCut.close(move cut: ArchiveCut) -> bool needs { std.sys.Fs } {
+    // A failed cleanup still excludes another transfer until recovery.
+    try { std.sys.Fs.remove_tree(cut.path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn Journal.pin_archive(journal: Journal) -> ArchiveCut
+    needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let scope = journal.check()?
+    let root = journal.root.clone()
+    let database = scope.database
+    let generation = journal.manifest.generation
+    let head = journal.store.head
+    if load_manifest(root, database)? != journal.manifest ||
+        load_head(journal.store.path, scope)? != head { fail Error.Corrupt }
+    check_wal(journal.store.log)?
+    let path = "$root/.archive-v2"
+    std.sys.Fs.create_dir_mode(path, 0o700)?
+    try {
+        let log = "$path/log2-$generation"
+        std.sys.Fs.create_dir_mode(log, 0o700)?
+        let runs: Vec<[u8; 32]> = []
+        for run in journal.manifest.runs {
+            let data = read_run(run, root)?
+            runs.push(std.crypto.sha256(data))
+            std.sys.Fs.write("$path/${run_name(run)}", data)?
+        }
+        let prefix = std.sys.Fs.read_exact_at(journal.store.log, 0, head.end)?
+        std.sys.Fs.write("$log/wal.v2", prefix)?
+        let header = head_bytes(head).into_vec()
+        let manifest = sealed_manifest(journal.manifest, database).into_vec()
+        std.sys.Fs.write("$log/head.v2", header)?
+        std.sys.Fs.write("$path/current.v3", manifest)?
+        let digest = std.crypto.sha256(manifest)
+        let previous = load_lineage("$root/log2-$generation", digest, journal.store.log, head.end)?
+        ArchiveCut { path, database, generation, end: head.end, runs: move runs,
+            wal: std.crypto.sha256(prefix), head: std.crypto.sha256(header), manifest: digest, previous }
+    } catch {
+        err => { std.sys.Fs.remove_tree(path)?; fail err },
+    }
+}
+
+// Only the same open owner can install the worker's verified receipt.
+// Rotation has already folded the pinned WAL into the new manifest history,
+// just as if carry_lineage had run after the worker prepared its proof.
+pub fn Journal.record_archive(journal: Journal, cut: ArchiveCut, proof: Lineage)
+    needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let scope = journal.check()?
+    let generation = journal.manifest.generation
+    if cut.path != "${journal.root}/.archive-v2" ||
+        cut.database != scope.database || generation < cut.generation { fail Error.Invalid }
+    let current = sealed_manifest(journal.manifest, scope.database)
+    let log = "${journal.root}/log2-$generation"
+    let same = generation == cut.generation
+    save_lineage(log, std.crypto.sha256(current.view_of()), if same { cut.end } else { 0 },
+        if same { cut.wal } else { std.crypto.sha256([]) }, proof.base, proof.candidate, proof.pending)?
 }
