@@ -268,6 +268,43 @@ def historical(executable, root):
         local["stop"](proc, admin, signal.SIGTERM)
 
 
+def displaced_endpoint(executable, root, replacement):
+    local["configure"](root)
+    data = root / "db"
+    data.mkdir(mode=0o700)
+    endpoint = root / "operator.sock"
+    os.environ["ZEROLITH_ADMIN_SOCKET"] = str(endpoint)
+    with local["running"](executable, data, local["free_port"]()) as (proc, conn):
+        check(api("GET", "/v1/context", 200)["principal"], "postgres")
+        endpoint.rename(root / "moved.sock")
+        with socket.socket(socket.AF_UNIX) as other:
+            if replacement == "file":
+                endpoint.write_bytes(b"preserve me")
+            else:
+                other.bind(str(endpoint))
+                other.listen()
+            before = endpoint.stat()
+            local["stop"](proc, conn, signal.SIGTERM)
+            check(endpoint.exists(), True)
+            check(os.path.samestat(before, endpoint.stat()), True)
+            if replacement == "file":
+                check(endpoint.read_bytes(), b"preserve me")
+            else:
+                with socket.socket(socket.AF_UNIX) as client_socket:
+                    client_socket.settimeout(2)
+                    client_socket.connect(str(endpoint))
+                    with closing(other.accept()[0]) as peer:
+                        peer.sendall(b"ok")
+                        check(client_socket.recv(2), b"ok")
+
+
+def reserved_startups(proc, port):
+    with local["free_descriptors"](proc, 1):
+        for name in (b"main", b"branch:0", b"trial", b"name:trial"):
+            with socket.create_connection((local["HOST"], port), timeout=5) as peer:
+                local["reject_startup"](peer, name)
+
+
 def replay(executable, root):
     local["configure"](root)
     data, state = root / "db", root / "state"
@@ -293,6 +330,7 @@ def replay(executable, root):
         sql(port, "main", seed, "CREATE TABLE\nCREATE INDEX\nINSERT 0 2\n")
         base = catalog()["main"]
         created = cli("branch", "create", "trial", "--from", "main", "--ttl", "3600")
+        reserved_startups(proc, port)
         key, original = created["request_id"], created["id"]
         check(created["target"], {"branch_id": original, "dbname": f"branch:{original}"})
         check(created["source_cut"], base["head"])
@@ -400,9 +438,13 @@ def replay(executable, root):
         sql(port, "main", table, "1|parent|\n2|keep|\n")
         sql(port, "leaf", table, trial)
         sql(port, "leaf", "SELECT * FROM items WHERE label='child'", trial)
+        sql(port, "main", "SELECT * FROM items WHERE label='parent'", "1|parent|\n")
+        for name in ("main", "leaf"):
+            sql(port, name, "BEGIN; DROP INDEX items_label; ROLLBACK", "BEGIN\nDROP INDEX\nROLLBACK\n")
         compare("leaf", base["head"], catalog()["main"], leaf, "divergent")
         long_request_ids(prefix)
         local["stop"](proc, admin, signal.SIGTERM)
+        check(endpoint.exists(), False)
 
 
 if __name__ == "__main__":
@@ -411,5 +453,8 @@ if __name__ == "__main__":
         replay(sys.argv[1], Path(tmp))
     with tempfile.TemporaryDirectory() as tmp:
         historical(sys.argv[1], Path(tmp))
+    for replacement in ("file", "socket"):
+        with tempfile.TemporaryDirectory() as tmp:
+            displaced_endpoint(sys.argv[1], Path(tmp), replacement)
     print("M6 historical views: typed psql targets, fixed rows, read-only transactions and retirement checked.")
     print("M6 local workspace: psql, HTTP, CLI, two pinned diffs, name reuse, expiry and two crash recoveries checked.")
