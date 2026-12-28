@@ -10,6 +10,7 @@ from hypothesis import given, seed, settings, strategies as st
 import psycopg
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from plans import checked_paths
 from queries import observe, response
 from resolution import grids, statement
 
@@ -90,25 +91,6 @@ def expect(conn, sql, fields, rows, tag="SELECT"):
         raise AssertionError((sql, expected, actual, conn.info.transaction_status))
 
 
-def scan_nodes(node):
-    if node.get("Relation Name") == "probe":
-        yield node["Node Type"], node.get("Index Name"), node["Actual Loops"]
-    for child in node.get("Plans", []):
-        yield from scan_nodes(child)
-
-
-def compare_plans(conn, sql, fields, rows):
-    conn.execute("SET LOCAL enable_bitmapscan = off")
-    for sequential in (True, False):
-        conn.execute("SET LOCAL enable_seqscan = " + ("on" if sequential else "off"))
-        conn.execute("SET LOCAL enable_indexscan = " + ("off" if sequential else "on"))
-        plan = conn.execute("EXPLAIN (ANALYZE, COSTS OFF, FORMAT JSON) " + sql).fetchone()[0][0]
-        wanted = ("Seq Scan", None, 1) if sequential else ("Index Scan", "probe_pkey", 1)
-        if list(scan_nodes(plan["Plan"])) != [wanted]:
-            raise AssertionError((sql, wanted, plan))
-        expect(conn, sql, fields, rows)
-
-
 def check(conn, tree, pivot):
     predicate, truth = interpret(tree)
     rows = [[str(i), None if x is None else str(x)] for i, x in enumerate(VALUES)]
@@ -157,7 +139,10 @@ def check(conn, tree, pivot):
             expect(conn, "SELECT id,x,seen FROM probe ORDER BY id", fields + [("seen", 16)], final)
 
     # DQP. Verify actual executed scans, including loops, on the same snapshot.
-    compare_plans(conn, query + " ORDER BY id", fields, selected)
+    conn.execute("SET LOCAL enable_bitmapscan = off")
+    ordered = query + " ORDER BY id"
+    for _ in checked_paths(conn, ordered, "probe", "probe_pkey", "generated"):
+        expect(conn, ordered, fields, selected)
 
 
 @contextmanager
