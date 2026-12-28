@@ -3,9 +3,9 @@
 [実装マイルストーン](docs/milestones.md) · [Phase 1 確認用仕様（日本語）](docs/phase-1.md) · [PostgreSQL互換性の詳細と実測例](docs/postgres-compatibility.md) · [実装前の検証範囲と境界例](docs/verification-map.md)
 
 Zerolith DB is a self-hosted, branchable PostgreSQL-compatible database project in **Blood**.
-The [local KV engine](docs/local-kv.md) supports atomic batches, historical point and
-range reads and recovery from a write-ahead log. The default executable still runs
-the fork visibility reference. Branch management, SQL and the CLI are planned.
+The [branchable KV engine](docs/branch-kv.md) supports atomic batches, historical reads,
+named snapshots, two-sided diffs and local recovery from shared immutable runs and WAL.
+The default executable runs the fork visibility reference. SQL and the CLI are planned.
 
 ## Start here
 
@@ -35,6 +35,7 @@ The release build checks every field against the Lean output.
 | Run inside `nix develop` | Coverage |
 | --- | --- |
 | `tools/verify blood` | Workspace lint, VM replay, native I/O, 256 byte cases and release output |
+| `tools/verify branches` | [Branch KV](docs/branch-kv.md) against eager copies, process kills, checkpoint reuse and damage. Also runs in `kv`. |
 | `tools/verify kv` | [Local store](docs/verification-tools.md) — TLC-generated crash schedules, native trace validation, SimDisk replay, damaged logs and Lean revision lookup. Also runs in `blood`. |
 | `tools/verify inventory` | [実装開始の条件と検証一覧](docs/preflight.md) · Check all AEL assignments without running experiments |
 | `tools/verify quick` | Blood, AEL, lint, Lean, TLC, Alloy, Z3, generated histories, file recovery and PostgreSQL |
@@ -69,10 +70,10 @@ See [検証手法の選び方と限界](docs/verification-tools.md) and the sepa
 | [Agent workspaces](.ael/control.k) | Tenant isolation, CLI, API, branch grants, TTL, request replay and activity. | [Dispatch and expiry](formal/Admission.tla) and [history window laws](formal/HistoryWindow.lean). Server checks pending. |
 | [Key order](.ael/key_order.k) | Ordered composite keys and null placement. | [Lean framing laws](formal/KeyOrder.lean) and [PostgreSQL ordering and COPY checks](formal/postgres/transfer.py). |
 | [Record validation](.ael/records.k) | Block boundaries, compaction and retention. | [Finite binary example](formal/records.py) with corrupted and truncated records. |
-| [Branch oracle](.ael/branch_oracle.k) | Forks, pins, collection and two-sided diffs. | [Independent full-copy and delta models](formal/branch_oracle.py). |
+| [Branch oracle](.ael/branch_oracle.k) | Forks, pins, collection and two-sided diffs. | [Full-copy and delta models](formal/branch_oracle.py) and [native recovery](formal/branch_process.py). |
 | [Quorum](.ael/quorum.k) | Majority durability, promotion and rejoining. | [Three members, one leadership change](formal/Quorum.tla). |
 | [Query oracles](.ael/query_oracles.k) | Relational rewrites and serial witnesses. | [Bag comparisons and observed histories](formal/postgres/query_oracles.py). |
-| [Storage](.ael/storage.k) | Versioned WAL, immutable sorted runs, range reads and cache eviction. | Local WAL and memory index tested. Immutable runs and object storage pending. |
+| [Storage](.ael/storage.k) | Versioned WAL, immutable sorted runs, range reads and cache eviction. | Local WAL and memory index tested. Local immutable runs checked. Object storage pending. |
 | [Self-hosting](.ael/host.k) | Blood implementation, deployment profiles, archive restore and compute lifecycle. | Pending real process and storage tests. |
 | [Transactions](.ael/transactions.k) | READ COMMITTED captures a view for each ordinary SELECT. Private writes override the view. Commit publishes the whole batch. | [Transaction.tla](formal/Transaction.tla) interleaves a two-row writer with a reader, commit, abort and a fresh statement. |
 | [Branches](.ael/branches.k) | Fork pins the parent cut, including committed changes awaiting upload. Dropping an ancestor retains dependencies of live descendants. | [Retention.tla](formal/Retention.tla) checks that a grandchild still masks a deleted value when WAL, checkpoint and drop operations interleave. |

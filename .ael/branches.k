@@ -159,7 +159,7 @@ impl.Bind(ref.invariant("branch_cut")) {
         impl.file("formal/Visibility.cfg", purpose = "Select ForkCapturesParent and ParentIsolation."),
         impl.file("verification/rust/fuzz/fuzz_targets/visibility.rs", purpose = "Compare nested snapshot values against independent eager copies.")
     ]
-    unverified = [impl.Gap { reason = "The visibility example covers one key. A catalog, schema, indexes and concurrent fork publication still need integration tests." }]
+    unverified = [impl.Gap { reason = "The native KV checks cover a serialized branch catalog. SQL schema, indexes and concurrent fork publication still need integration tests." }]
 }
 
 impl.Bind(ref.invariant("reachable_history")) {
@@ -172,7 +172,7 @@ impl.Bind(ref.invariant("reachable_history")) {
         impl.file("pkg/commit/generation_tests.blood", purpose = "Check immutable run reuse, selector validation and repeated recovery across 38 simulated disk interruptions."),
         impl.file("formal/Retention.cfg", purpose = "Check NoResurrection across all reachable retention states.")
     ]
-    unverified = [impl.Gap { reason = "Until compaction and GC exist, tests cannot rule out reclaiming a file or WAL tail needed by a grandchild." }]
+    unverified = [impl.Gap { reason = "Local serialized KV retention is checked. Exercise concurrent statements, cursors, remote objects and replica recovery before release." }]
 }
 
 ael.Config(ref.component("branches"), "retention") {

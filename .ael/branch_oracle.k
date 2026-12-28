@@ -36,6 +36,9 @@ ael.Flow("branch_oracle_cases") {
 impl.Bind(ref.flow("branch_oracle_cases")) {
     verified_by = [
         impl.file("formal/branch_oracle.py", purpose = "Replay deterministic committed histories through complete copies and parent-linked deltas, compare all retained views and two-sided diffs, and detect injected errors."),
+        impl.file("branchcheck.blood", purpose = "Observe one durable branch action per process through the public local Blood database API."),
+        impl.file("pkg/branches/database_tests.blood", purpose = "Hold a reader over release, expiry and reclamation, then recover the restored branch and independent writes."),
+        impl.file("tools/verify", purpose = "Run the release-mode branch process against the independent oracle in the KV suite."),
         impl.file("formal/branch_process.py", purpose = "Generate local KV expectations with eager copies, check resurrection and common-base counterexamples, and drive the native crash and storage checks.")
     ]
 }
