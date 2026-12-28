@@ -211,18 +211,31 @@ change.
 A Simple Query ALTER TABLE replaces the unnamed portal before checking table
 use, so a suspended unnamed SELECT alone allows the change.
 
-The same lifetime applies to the secondary index selected at Bind. Dropping
-that index fails with `55006` even when the lookup finds no rows. Dropping
-another index on the same table succeeds. An equality against a literal or
-bound NULL needs no scan, so it holds neither table nor index open for DDL.
+The same lifetime applies to a SELECT's secondary index. Dropping that
+index fails with `55006` even when the lookup finds no rows. Dropping another
+index on the same table succeeds. A live bound SELECT uses the first matching
+secondary index in catalog key order for a stored column equality or, with no
+predicate, a single-column ORDER BY. An ordered traversal reads the entire
+posting range, including NULLs last.
 
-**Plan-dependent differences.** The [transcript](../formal/extended_process.py)
-checks the PostgreSQL 18.7 plans with EXPLAIN. On this fixture, PostgreSQL
-uses the index for `ORDER BY k` and rejects DROP INDEX. Blood sorts heap rows
-and permits the drop. For UPDATE and DELETE with `WHERE k=1`, both allow
-the drop between Bind and Execute. PostgreSQL then reports `XX000` when its
-plan needs the missing index. Blood scans the heap and modifies two rows.
-Both tests roll back. These cases remain compatibility gaps.
+UPDATE and DELETE retain the chosen equality index's OID at Bind and open
+it at Execute. DROP INDEX succeeds between those steps. If the index was
+removed, even if replaced under the same name, Execute fails with `XX000`
+before changing rows. COMMIT then rolls back. Writes maintain the indexes
+visible at execution. The [wire transcript](../formal/extended_process.py)
+checks the PostgreSQL 18.7 plans with EXPLAIN and compares these effects.
+[Native tests](../pkg/executor/portal_plan_tests.blood) check the actual
+storage ranges read by each path.
+
+A literal NULL equality or a custom plan with a NULL parameter needs no scan.
+A generic equality plan keeps its scan even with a NULL argument. After five
+custom plans, Blood compares the estimated generic cost with the average
+custom cost including planning. For a fresh indexed bigint and text table,
+the sixth NULL Bind holds the scan after zero or one NULL in the first five.
+It skips the scan after two or five. Closing and parsing the statement again
+resets this history. The estimate assumes one relation with default page and
+tuple costs. PostgreSQL statistics, competing paths and other query shapes
+can produce different plans and therefore different DDL outcomes.
 
 INSERT captures the target row width at Bind. ADD COLUMN can run before
 Execute, but the old INSERT then fails with `42804` and the transaction
