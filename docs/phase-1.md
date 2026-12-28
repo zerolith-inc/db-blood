@@ -181,6 +181,10 @@ release ordinary portals while retaining prepared statements. The [bounded
 model](../formal/NamedBindings.tla) checks two portals across one external
 commit and reuse of the source name. Each SELECT resumes at its own next row
 after Sync, even if another portal is closed and rebound under the same name.
+After reading both Bind names, the server reports a missing statement
+(`26000`) before checking the input format count or a truncated input header.
+The executor returns portal formats with admitted Describe and Execute results.
+A retired snapshot cannot supply cached formats.
 
 At the transaction layer, RELEASE preserves a portal's original view of
 private writes. Retrying it after a row lock wait preserves later completed
@@ -189,7 +193,7 @@ writes for subsequently bound portals and for commit.
 Protocol names match on the first 63 bytes, even when that boundary splits a
 UTF-8 character. In an explicit transaction, a named SELECT portal keeps its
 table in use from Bind until Close or transaction end. The same session gets
-`55006` on `ALTER TABLE ... ADD COLUMN` while that portal is open, even after
+`55006` on `ALTER TABLE ... ADD COLUMN` or `CREATE INDEX` while it is open, even after
 fetching all rows or closing the source statement. Parse alone permits the
 change.
 

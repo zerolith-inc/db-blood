@@ -1062,6 +1062,25 @@ def portal_ddl(exchange, run, observer):
     def query(sql):
         return message(b"Q", wire["string"](sql))
 
+    execute(observer, "CREATE TABLE indexed_portal(k bigint)", {"tag": "CREATE TABLE"})
+    index = "CREATE INDEX held_ix ON indexed_portal(k)"
+    exchange(parse("scan", "SELECT * FROM indexed_portal") + sync, parsed, idle)
+    for phase in ("bound", "drained", "closed"):
+        exchange(query("BEGIN"), complete("BEGIN"), active)
+        exchange(bind("held", "scan") + sync, bound, active)
+        if phase == "closed":
+            exchange(close(b"P", "held") + sync, closed, active)
+            exchange(query(index), complete("CREATE INDEX"), active)
+            exchange(query("COMMIT"), complete("COMMIT"), idle)
+            execute(observer, "DROP INDEX held_ix", {"tag": "DROP INDEX"})
+            continue
+        if phase == "drained":
+            exchange(fetch("held") + sync, complete("SELECT 0"), active)
+            exchange(run(index) + sync, parsed, bound, wire["NO_DATA"], (b"E", [b"C55006"]), failed)
+        else:
+            exchange(query(index), (b"E", [b"C55006"]), failed)
+        exchange(query("COMMIT"), complete("ROLLBACK"), idle)
+
     for phase in ("parsed", "bound", "paused", "exact", "drained", "closed"):
         table = "held_" + phase
         sql = f"SELECT * FROM {table} ORDER BY k"
@@ -1124,6 +1143,11 @@ def named_portals(exchange, observer, sock):
     begin = message(b"Q", wire["string"]("BEGIN"))
     exchange(parse(a, sql) + statement + parse(b, "INSERT INTO bindings VALUES($1,$2)") + sync,
              parsed, wire["parameters"](20), text, parsed, idle)
+    for name, error in [("missing", absent), (a, (b"E", [b"C08P01"]))]:
+        for malformed in (bind(a, name, [b"1"], inputs=[0, 0]),
+                          message(b"B", wire["string"](a) + wire["string"](name))):
+            exchange(malformed + fetch(a) + sync, error, idle)
+    exchange(first + fetch(a) + sync, bound, row(pack("!q", 1), b"a"), one, idle)
     exchange(parse(a, "DELETE FROM bindings") + drop + sync, (b"E", [b"C42P05"]), idle)
     # Flush an acknowledgement before the blocked Bind. A native executor
     # test also requires the wait state, independent of network timing.

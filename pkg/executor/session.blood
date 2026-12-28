@@ -30,6 +30,8 @@ pub enum State { Idle, InTrans, InError }
 @derive(Eq, Show)
 pub struct Reply {
     results: Vec<Output>, state: State, waiting: bool = false, suspended: bool = false,
+    // Only admitted Describe portal and Execute row replies carry formats.
+    formats: Vec<u16> = [],
     // A Describe statement prefix, including Some([]) for zero parameters.
     parameter_types: Option<Vec<u32>> = .None,
     // None selects the connection's startup value. An empty string overrides it.
@@ -253,14 +255,15 @@ pub fn Session.parse_live(mut s: Session, mut e: transactions.Engine, sql: str, 
 
 // A Sync may have released the locks acquired by Parse. Resolve against
 // the current catalog and keep the original result type fixed. Describe
-// statement has no format list and does not replace the bound portal.
-pub fn Session.resolve_live(mut s: Session, mut e: transactions.Engine, formats: Option<u64>, inputs: BindInputs = .{},
+// statement has no Bind header. Bind supplies the wire input format
+// count separately because zero or one code can cover many values.
+pub fn Session.resolve_live(mut s: Session, mut e: transactions.Engine, input_codes: Option<u64>, inputs: BindInputs = .{},
     statement: str = "", portal: str = "") -> Reply
     needs { std.sys.Clock, std.sys.Fs, commit.Events, Pglz }
     fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
     if discarding(mut s, e)? { return reply(s, []) }
     let .Some(plan) = s.prepared.get_view(statement) else { return s.protocol_error(mut e, "26000")? }
-    if formats.is_none() && plan.description is .Empty {
+    if input_codes.is_none() && plan.description is .Empty {
         // NoData can still be preceded by inferred parameter types.
         let types = plan.batch.params.types.clone()
         recheck_cached(mut s, mut e)?
@@ -269,13 +272,16 @@ pub fn Session.resolve_live(mut s: Session, mut e: transactions.Engine, formats:
         return response
     }
     let batch = plan.batch.clone()
-    batch.phase = match formats { .None => .Describe, .Some(count) => .Bind(count) }
-    if formats.is_some() {
+    batch.phase = .Describe
+    if input_codes is .Some(codes) {
+        batch.phase = .Bind(inputs.formats.len())
         // Bind can fail before run_statements checks the target. Admit the
         // original identity before diagnostics or replacing the old portal.
         let recovery = inputs.count == 0 && !batch.statements.is_empty() && ends_block(batch.statements[0].statement)
         if !recovery { recheck_cached(mut s, mut e)? }
-        if inputs.count != batch.params.types.len() { return s.protocol_error(mut e, "08P01")? }
+        if inputs.fault == .Header || (codes > 1 && codes != inputs.count) || inputs.count != batch.params.types.len() {
+            return s.protocol_error(mut e, "08P01")?
+        }
         if s.state == .InError && !recovery {
             return s.protocol_error(mut e, "25P02")?
         }
@@ -288,7 +294,7 @@ pub fn Session.resolve_live(mut s: Session, mut e: transactions.Engine, formats:
     }
     // Describe reports types after admission but before row revalidation.
     // A wait returns this prefix once. Resume only supplies the remaining result.
-    let describe = formats.is_none() && s.state != .InError
+    let describe = input_codes.is_none() && s.state != .InError
     let response = run(mut s, mut e, .None, mut batch)?
     if describe { response.parameter_types = .Some(move batch.params.types) }
     response
@@ -301,11 +307,6 @@ priv fn drop_portal(mut s: Session, mut e: transactions.Engine, name: str = "", 
         }
     }
     let _ = s.portals.remove(name)
-}
-
-pub fn Session.portal_formats(s: Session, name: str) -> Vec<u16> {
-    if s.portals.get_view(name) is .Some(portal) { return portal.formats.clone() }
-    []
 }
 
 pub fn Session.close_live(mut s: Session, mut e: transactions.Engine, portal: bool, name: str = "") -> Reply
@@ -334,13 +335,15 @@ priv fn recheck_target(mut s: Session, mut e: transactions.Engine, now: u64, ext
 pub fn Session.describe_portal(mut s: Session, mut e: transactions.Engine, name: str = "") -> Reply
     needs { std.sys.Clock, std.sys.Fs, commit.Events } fails { transactions.Error, branches.Error } {
     if discarding(mut s, e)? { return reply(s, []) }
-    let .Some(plan) = s.portals.get_view(name) else { return s.protocol_error(mut e, "34000")? }
-    let description = plan.description.clone()
+    if !s.portals.contains(name) { return s.protocol_error(mut e, "34000")? }
     recheck_cached(mut s, mut e)?
-    if s.state == .InError && description is .Rows { .. } {
+    let .Some(plan) = s.portals.get_view(name) else { fail transactions.Error.Invalid }
+    if s.state == .InError && plan.description is .Rows { .. } {
         return s.protocol_error(mut e, "25P02")?
     }
-    reply(s, [move description])
+    let response = reply(s, [plan.description.clone()])
+    if plan.description is .Rows { .. } { response.formats = plan.formats.clone() }
+    response
 }
 
 pub fn Session.execute_live(mut s: Session, mut e: transactions.Engine, limit: u64 = 0, name: str = "") -> Reply
@@ -356,9 +359,7 @@ pub fn Session.execute_live(mut s: Session, mut e: transactions.Engine, limit: u
             // The initial run admits the statement before reading the Bind cut.
             batch.phase = .Execute
             batch.fetch.limit = limit
-            let reply = run(mut s, mut e, .None, mut batch)?
-            finish_fetch(mut s, name, mut reply, mut batch.fetch)?
-            return reply
+            return run(mut s, mut e, .None, mut batch)?
         },
         .Suspended(fetch) => .Some(move fetch),
         .Empty | .Finished => .None,
@@ -384,9 +385,11 @@ pub fn Session.execute_live(mut s: Session, mut e: transactions.Engine, limit: u
 // A full batch suspends even when there is nothing left to retain. In
 // that case the next admitted Execute uses the ordinary drained path.
 priv fn finish_fetch(mut s: Session, name: str, mut reply: Reply, mut fetch: Fetch) fails { transactions.Error } {
-    if fetch.limit == 0 || reply.waiting { return }
+    if reply.waiting { return }
     let .Rows { rows, .. } = reply.results[0] else { return }
-    if rows.len() != fetch.limit { return }
+    let .Some(plan) = s.portals.get_view(name) else { fail transactions.Error.Invalid }
+    reply.formats = plan.formats.clone()
+    if fetch.limit == 0 || rows.len() != fetch.limit { return }
     reply.suspended = true
     if fetch.next < fetch.data.len() {
         let .Some(portal) = s.portals.remove(name) else { fail transactions.Error.Invalid }
@@ -553,7 +556,10 @@ priv fn run(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, mut 
     if !results.is_empty() && results[results.len()-1] is .Failure(_) {
         reject(mut s, mut e, batch.phase != .Simple)?
     }
-    reply(s, move results)
+    let response = reply(s, move results)
+    // The first Execute can finish in resume_at after a write lock wait.
+    if batch.phase == .Execute { finish_fetch(mut s, batch.portal, mut response, mut batch.fetch)? }
+    response
 }
 
 priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, mut batch: Pending,
