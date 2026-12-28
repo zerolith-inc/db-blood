@@ -3,6 +3,7 @@ import os
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from itertools import product
 
 import psycopg
 from psycopg.pq import TransactionStatus as Tx
@@ -10,6 +11,9 @@ from psycopg.pq import TransactionStatus as Tx
 
 READ = "SELECT id,v FROM accounts ORDER BY id"
 EXCLUSIVE = "LOCK TABLE accounts IN ACCESS EXCLUSIVE MODE"
+ROW_LOCK = "SELECT v FROM accounts WHERE id=1 FOR "
+ROW_MODES = ("KEY SHARE", "SHARE", "NO KEY UPDATE", "UPDATE")
+ROW_CONFLICTS = ("...X", "..XX", ".XXX", "XXXX")
 INITIAL = [(1, 10), (2, 20)]
 UPDATE = "UPDATE accounts SET v=v+1 WHERE id=1 RETURNING old.v,new.v"
 
@@ -393,12 +397,142 @@ class Contention(unittest.TestCase):
                         self.finish(conn)
             self.final(INITIAL)
 
+    def wait_xid(self, conn, xid):
+        waits = self.observer.execute(
+            "SELECT transactionid::text FROM pg_locks WHERE pid=%s AND NOT granted",
+            (conn.info.backend_pid,)).fetchall()
+        self.assertEqual(waits, [(xid,)])
+
+    def test_row_xid_survives_rollback(self):
+        a, b, c = self.a, self.b, self.c
+        for statement, first in (("SELECT v FROM accounts WHERE id=2 FOR UPDATE", b),
+                                 ("LOCK TABLE accounts IN ROW SHARE MODE", a)):
+            b.execute("BEGIN")
+            b.execute("SAVEPOINT s")
+            b.execute(statement)
+            b.execute("ROLLBACK TO s")
+            b.execute("RELEASE s")
+            assigned = b.execute("SELECT pg_current_xact_id_if_assigned()::text").fetchone()[0]
+            self.assertEqual(assigned is not None, first is b)
+            a.execute("BEGIN")
+            for holder in (a, b):
+                holder.execute(ROW_LOCK + "SHARE")
+            waiter = self.waiting(c, ROW_LOCK + "UPDATE", first)
+            self.finish(first)
+            second = a if first is b else b
+            self.edge(c, second, waiter)
+            self.finish(second)
+            self.assertEqual(waiter.result(timeout=5), [(10,)])
+            self.final(INITIAL)
+
+    def test_row_xid_order(self):
+        # A locks row 1 first. B can already have an XID from another row.
+        a, b, c = self.a, self.b, self.c
+        cases = 0
+        for i, j, k in product(range(4), repeat=3):
+            if ROW_CONFLICTS[i][j] == "X":
+                continue
+            for reverse in (False, True):
+                order = ((b, j), (a, i)) if reverse else ((a, i), (b, j))
+                blockers = [conn for conn, mode in order if ROW_CONFLICTS[mode][k] == "X"]
+                if not blockers:
+                    continue
+                with self.subTest(first=ROW_MODES[i], second=ROW_MODES[j],
+                                  waiter=ROW_MODES[k], reverse=reverse):
+                    for conn in (a, b, c):
+                        conn.execute("BEGIN")
+                    if reverse:
+                        b.execute("SELECT v FROM accounts WHERE id=2 FOR UPDATE")
+                    a.execute(ROW_LOCK + ROW_MODES[i])
+                    b.execute(ROW_LOCK + ROW_MODES[j])
+                    xids = {conn: conn.execute("SELECT pg_current_xact_id()::text").fetchone()[0]
+                            for conn in (a, b)}
+                    self.assertEqual(int(xids[b]) < int(xids[a]), reverse)
+                    waiter = self.pool.submit(result, c, ROW_LOCK + ROW_MODES[k])
+                    for blocker in blockers:
+                        self.edge(c, blocker, waiter)
+                        self.wait_xid(c, xids[blocker])
+                        self.finish(blocker)
+                    self.assertEqual(waiter.result(timeout=5), [(10,)])
+                    self.finish(c)
+                    for conn in (a, b):
+                        if conn not in blockers:
+                            self.finish(conn)
+                    self.final(INITIAL)
+                    cases += 1
+        self.assertEqual(cases, 26)
+
+    def test_reversed_share_cycle(self):
+        a, b, c = self.a, self.b, self.c
+        self.observer.execute("INSERT INTO accounts VALUES (3,30)")
+        for conn in (a, b, c):
+            conn.execute("BEGIN")
+        b.execute("SELECT v FROM accounts WHERE id=3 FOR UPDATE")
+        for holder in (a, b):
+            holder.execute(ROW_LOCK + "SHARE")
+        c.execute("UPDATE accounts SET v=21 WHERE id=2")
+        second = self.waiting(b, "UPDATE accounts SET v=22 WHERE id=2", c)
+        third = self.waiting(c, UPDATE, b)
+        # The cycle must be detected while A still holds SHARE. If B loses,
+        # C must then wait for A before it can update the row.
+        if second.result(timeout=8) == "UPDATE 1":
+            self.assertEqual(third.result(timeout=5), "40P01")
+            self.failed(c)
+            self.finish(b)
+            self.finish(a)
+            self.final([(1, 10), (2, 22), (3, 30)])
+        else:
+            self.assertEqual(second.result(), "40P01")
+            self.failed(b)
+            self.edge(c, a, third)
+            self.finish(a)
+            self.assertEqual(third.result(timeout=5), [(10, 11)])
+            self.finish(c)
+            self.final([(1, 11), (2, 21), (3, 30)])
+
+    def test_released_row_relock(self):
+        a, b, c = self.a, self.b, self.c
+        cases = 0
+        requests = [(k, ROW_LOCK + mode) for k, mode in enumerate(ROW_MODES)]
+        requests.append((ROW_MODES.index("NO KEY UPDATE"), UPDATE))
+        for i, j, (k, sql) in product(range(4), range(4), requests):
+            if ROW_CONFLICTS[max(i, j)][k] != "X":
+                continue
+            with self.subTest(inner=ROW_MODES[i], outer=ROW_MODES[j], waiter=sql):
+                a.execute("BEGIN")
+                top = a.execute("SELECT pg_current_xact_id()::text").fetchone()[0]
+                a.execute("SAVEPOINT s")
+                a.execute("SAVEPOINT t")
+                a.execute(ROW_LOCK + ROW_MODES[i])
+                a.execute("RELEASE t")
+                # Only the parent subtransaction and top-level XID remain.
+                [(outer,)] = self.observer.execute(
+                    "SELECT transactionid::text FROM pg_locks WHERE pid=%s AND granted "
+                    "AND locktype='transactionid' AND transactionid::text<>%s",
+                    (a.info.backend_pid, top)).fetchall()
+                a.execute(ROW_LOCK + ROW_MODES[j])
+                b.execute("BEGIN")
+                waiter = self.waiting(b, sql, a)
+                self.wait_xid(b, top if j <= i else outer)
+                a.execute("ROLLBACK TO s")
+                if j <= i:
+                    self.assertEqual(result(c, ROW_LOCK + "UPDATE NOWAIT"), [(10,)])
+                    self.edge(b, a, waiter)
+                    self.wait_xid(b, top)
+                    self.finish(a)
+                self.assertEqual(waiter.result(timeout=5), [(10, 11)] if sql == UPDATE else [(10,)])
+                if j > i:
+                    self.finish(a)
+                self.finish(b, "ROLLBACK")
+                self.final(INITIAL)
+                cases += 1
+        self.assertEqual(cases, 50 + 15)
+
     def test_released_row_modes(self):
         a, b = self.a, self.b
         lock = "SELECT v FROM accounts WHERE id=1 FOR "
-        modes = ("KEY SHARE", "SHARE", "NO KEY UPDATE", "UPDATE")
-        for holder, conflicts in zip(modes, ("...X", "..XX", ".XXX", "XXXX")):
-            for mode, conflict in zip(modes, conflicts):
+        for holder, conflicts in zip(ROW_MODES, ROW_CONFLICTS):
+            for mode, conflict in zip(ROW_MODES, conflicts):
                 if conflict != "X":
                     continue
                 with self.subTest(holder=holder, waiter=mode):

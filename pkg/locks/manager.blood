@@ -8,15 +8,18 @@ priv struct Grant { request: Request, scope_id: u64, released: bool = false, wri
 // Zero waits for the top-level transaction even if the grant is rolled back.
 @derive(Copy)
 priv struct Xid { owner: u64, mark: u64 }
+@derive(Copy)
+priv struct Assignment { owner: u64, scope_id: u64 }
 priv struct Wait { request: Request, xid: Option<Xid> }
 
 pub struct Manager {
     priv held: Vec<Grant>,
     priv queue: Vec<Wait>,
+    priv assignments: Vec<Assignment>,
 }
 
 pub fn Manager.new() -> Manager {
-    Manager { held: [], queue: [] }
+    Manager { held: [], queue: [], assignments: [] }
 }
 
 // Grants are in acquisition order. Count only this owner's entries so
@@ -38,6 +41,7 @@ pub fn Manager.written(mut m: Manager, owner: u64, branch: u64, key: Vec<u8>, sc
     for grant in m.held {
         if grant.request == request && grant.written { return }
     }
+    assign(mut m, owner, scope_id)
     m.held.push(.{ request: move request, scope_id, written: true })
 }
 
@@ -73,6 +77,7 @@ pub fn Manager.rollback(mut m: Manager, owner: u64, mark: u64) {
 // survives even if an earlier ROLLBACK TO already removed the grant.
 pub fn Manager.finish(mut m: Manager, owner: u64) {
     m.rollback(owner, 0)
+    m.assignments.retain { item => item.owner != owner }
     for i in 0..m.queue.len() {
         if m.queue[i].xid is .Some(xid) && xid.owner == owner { m.queue[i].xid = .None }
     }
@@ -90,6 +95,8 @@ priv fn conflicts(a: Request, b: Request) -> bool {
 priv fn position(m: Manager, request: Request) -> u64 {
     for i in 0..m.queue.len() {
         if m.queue[i].request.owner == request.owner { return i }
+    }
+    for i in 0..m.queue.len() {
         if !conflicts(request, m.queue[i].request) { continue }
         for grant in m.held {
             if grant.request.owner == request.owner && conflicts(grant.request, m.queue[i].request) { return i }
@@ -111,16 +118,34 @@ priv fn queued_behind(m: Manager, request: Request, at: u64) -> bool {
     false
 }
 
-// A tuple owner waits on one conflicting XID at a time, in member
-// order. A locker and its first write can refer to the same original
-// tuple. Only compare scope IDs inside that owner's transaction.
+// A transaction keeps its XID until finish, even when it rolls back
+// its first row lock. A child's first assignment also assigns its as
+// yet unassigned ancestors. Scope IDs increase on entry and restart.
+priv fn assigned(m: Manager, owner: u64, scope_id: u64) -> u64 {
+    for i in 0..m.assignments.len() {
+        let item = m.assignments[i]
+        if item.owner == owner && item.scope_id >= scope_id { return i }
+    }
+    m.assignments.len()
+}
+
+priv fn assign(mut m: Manager, owner: u64, scope_id: u64) {
+    if assigned(m, owner, scope_id) == m.assignments.len() {
+        m.assignments.push(.{ owner, scope_id })
+    }
+}
+
+// Only the earliest conflicting member is a live XID dependency.
+// Break ties within the same assignment by enclosing scope first.
 priv fn target(m: Manager, request: Request) -> Option<Xid> {
     let selected = m.held.len()
+    let earliest = m.assignments.len()
     for i in 0..m.held.len() {
         if !conflicts(request, m.held[i].request) { continue }
-        if selected == m.held.len() || (m.held[i].request.owner == m.held[selected].request.owner
-            && m.held[i].scope_id < m.held[selected].scope_id) {
+        let order = assigned(m, m.held[i].request.owner, m.held[i].scope_id)
+        if order < earliest || (order == earliest && m.held[i].scope_id < m.held[selected].scope_id) {
             selected = i
+            earliest = order
         }
     }
     if selected == m.held.len() { return .None }
@@ -265,6 +290,14 @@ pub fn Manager.acquire_in(mut m: Manager, owner: u64, branch: u64, key: Vec<u8>,
     let contested = false
     for grant in m.held {
         if grant.request == request { return .Granted }
+        // A weaker row request reuses the existing acquisition, including
+        // its original scope. Table modes have independent lifetimes.
+        if row(mode) && row(grant.request.mode) && owner == grant.request.owner
+            && branch == grant.request.branch && key == grant.request.key {
+            let (_, held) = masks(grant.request.mode)
+            let (_, wanted) = masks(mode)
+            if (held & wanted) == wanted { return .Granted }
+        }
         if conflicts(request, grant.request) { contested = true }
     }
     let at = position(m, request)
@@ -277,6 +310,7 @@ pub fn Manager.acquire_in(mut m: Manager, owner: u64, branch: u64, key: Vec<u8>,
     if row(mode) && !ahead && xid.is_none() && contested { xid = target(m, request) }
     if !contested && xid.is_none() && (!ahead || (row(mode) && !retry)) {
         m.queue.retain { waiter => waiter.request.owner != owner }
+        if row(mode) { assign(mut m, owner, scope_id) }
         m.held.push(.{ request: move request, scope_id })
         return .Granted
     }
