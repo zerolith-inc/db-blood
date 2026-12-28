@@ -70,6 +70,7 @@ ael.Flow("isolation_cases") {
         ael.Step(ref.component("transactions").operation("recheck")) { action = "Commit a conflicting row change while a writer waits. Re-evaluate the candidate under the selected isolation level." },
         ael.Step(ref.component("transactions").operation("rollback")) { action = "Write a row and take a lock, then roll back. Require no visible row and release of the lock." },
         ael.Step(ref.component("transactions").operation("savepoint")) { action = "Fail a statement after a savepoint, roll back to it twice and require the earlier changes to survive." },
+        "Use Simple and extended queries to shadow a savepoint, fail inside it, restore the parent setting and recover twice. RELEASE exposes the older boundary. Compare 25P01 outside a block, 3B001 for missing names, 25P02 for blocked work and ROLLBACK for an unrecovered COMMIT. Check row and DDL visibility, lock retention after RELEASE and cleanup on disconnect.",
         ael.Step(ref.component("transactions").operation("select")) { action = "Read after an uncommitted private write. Return the private row only to the writer." },
         "Hold a reader mid-scan across a two-row commit. Require a consistent original view, then the new pair in the next READ COMMITTED statement. Repeat with abort.",
         "Read 10 in a SERIALIZABLE transaction. Commit a concurrent change to 20. Require 10 on a repeated ordinary read and 40001 on SELECT FOR UPDATE of that changed row. A new live transaction reads 20.",
