@@ -1,5 +1,5 @@
 """Exercise the local operator API, CLI and psql against one release process."""
-from contextlib import closing
+from contextlib import ExitStack, closing
 import http.client
 import json
 import select
@@ -314,6 +314,35 @@ def displaced_endpoint(executable, root, replacement):
                         check(client_socket.recv(2), b"ok")
 
 
+def operator_capacity(proc, admin, ctx):
+    with ExitStack() as stack:
+        peers = [stack.enter_context(socket.socket(socket.AF_UNIX)) for _ in range(33)]
+        for peer in peers:
+            peer.settimeout(5)
+            peer.connect(os.environ["ZEROLITH_ADMIN_SOCKET"])
+        queued = peers[-1]
+        queued.sendall(b"GET /v1/context HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        local["query"](admin, "BEGIN", [{"tag": "BEGIN"}], "INTRANS")
+
+        # A spinning loop stays runnable even when descheduled. Sample across
+        # several 25 ms poll intervals, allowing for periodic housekeeping.
+        stat = Path(f"/proc/{proc.pid}/stat")
+        sleeping = 0
+        for _ in range(10):
+            check(select.select([queued], [], [], 0.01)[0], [])
+            sleeping += stat.read_text().split()[2] == "S"
+        local["query"](admin, "ROLLBACK", [{"tag": "ROLLBACK"}])
+        check(select.select([queued], [], [], 0)[0], [])
+        if sleeping < 5:
+            raise AssertionError(("operator listener busy while full", sleeping))
+
+        peers[0].close()
+        with http.client.HTTPResponse(queued) as response:
+            response.begin()
+            check(response.status, 200)
+            check(json.load(response), ctx)
+
+
 def reserved_startups(proc, port):
     with local["free_descriptors"](proc, 1):
         for name in (b"main", b"branch:0", b"trial", b"name:trial"):
@@ -347,6 +376,7 @@ def replay(executable, root):
         ctx = api("GET", "/v1/context", 200)
         check(ctx, dict(database=database, principal="postgres"))
         check(endpoint.stat().st_mode & 0o777, 0o600)
+        operator_capacity(proc, admin, ctx)
         prefix = f"/v1/databases/{database}"
         other = f"{int(database, 16) ^ 1:032x}"
         api("GET", f"/v1/databases/{other}/branches", 404)

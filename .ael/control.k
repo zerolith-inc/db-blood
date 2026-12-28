@@ -284,6 +284,7 @@ ael.Flow("agent_pressure_cases") {
     mode = "pipeline"
     steps = [
         ael.Step(ref.component("control").operation("admit")) { action = "Exhaust work capacity and enqueue main and recovery work. Preserve both reserves and deny an expired waiter on recheck." },
+        "Hold 32 idle local operator connections and queue a GET /v1/context on the next connection. Keep serving SQL and wait without busy polling while full. When one peer disconnects, serve the queued request with HTTP 200 and the original administrator context.",
         "Track simultaneous sessions and runnable queries, memory grants, spill and private run bytes, pinned obsolete bytes, outstanding object requests and unsynced WAL separately. Attribute work to immutable database and branch IDs within their protection scopes. Avoid counting the same shared run repeatedly as physical allocation.",
         "Fill available execution slots with scans on independent child branches. Submit another branch request, a main write, a cancellation and a recovery action. Verify recovery and cancellation remain runnable. At the next shared grant admit the eligible main write before the waiting branch. Once spare capacity returns, let eligible branch work proceed. Observe queue time and admission separately for each. Run again with one run distributed across many child branches and with the same name in another customer scope and another database.",
         "Bound waiting and in-flight reservations. At admission and dispatch recheck validity and deadline against the original identity. A cancelled or expired queued operation has no effects. On error or disconnect release its reservations exactly once. Never release a pin still owned by a reader or a descendant.",
@@ -298,6 +299,7 @@ ael.Flow("agent_pressure_cases") {
 
 impl.Bind(ref.flow("agent_pressure_cases")) {
     verified_by = [
+        impl.file("formal/local_workspace.py", purpose = "With 32 idle operator peers and one queued request, check SQL progress, observe the release process sleeping while the request waits and verify its HTTP response after one disconnect."),
         impl.file("formal/Admission.tla", purpose = "Interleave two fetches, loss of authority, a main request and independent recovery."),
         impl.file("formal/Admission.cfg", purpose = "Check dispatch order, expiry safety, completion and progress under weak fairness."),
         impl.file("formal/HistoryWindow.lean", purpose = "Prove the inclusive elapsed-time boundary and preservation of the latest eligible state across trimming.")
