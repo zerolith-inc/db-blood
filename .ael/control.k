@@ -76,6 +76,8 @@ ael.Operation(ref.component("control"), "inspect") {
 
 impl.Bind(ref.invariant("scope_binding")) {
     verified_by = [
+        impl.file("formal/Listing.lean", purpose = "Prove selection of exactly the permitted live roots, preserving strict ID order independently of permission order and duplicates."),
+        impl.file("pkg/control/list_tests.blood", purpose = "List branches and independent pins with supplied ID permissions. Check current heads, deadlines, name reuse, release, failed sync and clock rollback across file recovery."),
         impl.file("pkg/control/dispatch_tests.blood", purpose = "For an already authorized caller, observe expiry during outcome lookup and deny access after restart and clock rollback. Covers branch deadlines only."),
         impl.file("formal/HistoryClock.tla", purpose = "Order explicit history selection, clock correction, restart and a new branch deadline installed after admission."),
         impl.file("formal/HistoryClock.cfg", purpose = "Check inclusive retention, durable expiry and stale dispatch against the new deadline."),
