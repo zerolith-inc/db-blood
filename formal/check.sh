@@ -73,7 +73,7 @@ for witness in 'active observer' 'aborted observer' 'covered deletion' 'covered 
     }
 done
 
-for witness in 'crash before sync' 'original after reuse' 'checkpoint plus WAL' 'occupied after release' 'changed payload'; do
+for witness in 'crash before sync' 'bound at admission' 'original after reuse' 'checkpoint plus WAL' 'occupied after release' 'changed payload'; do
     grep -Fxq "\"$witness\"" "$work/RequestRecovery.log" || {
         echo "Missing RequestRecovery witness: $witness" >&2
         exit 1

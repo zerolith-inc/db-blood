@@ -37,7 +37,10 @@ Apply(s, b) ==
 RECURSIVE Replay(_, _)
 Replay(s, log) == IF log = <<>> THEN s ELSE Replay(Apply(s, Head(log)), Tail(log))
 
-Admit(r, ttl) ==
+\* Preparation issues no acceptance, reservation, reply or effect. An
+\* admission is the single durable decision at AdmitAndSync. Neither
+\* the client nor another operation can observe a prepared proposal.
+Prepare(r, ttl) ==
     /\ stage = "idle" /\ live.results[r] = Missing
     /\ pending' = Answer(r, ttl, Missing)
     /\ stage' = "prepared" /\ reply' = Silent
@@ -47,7 +50,7 @@ Proposal ==
     LET id == IF live.name = 0 THEN Len(live.created) + 1 ELSE 0
     IN Batch(pending.key, id, Result(pending.ttl, id, live.version + 1))
 
-Sync ==
+AdmitAndSync ==
     /\ stage = "prepared"
     /\ wal' = Append(wal, Proposal)
     /\ live' = Apply(live, Proposal)
@@ -88,9 +91,9 @@ Restart ==
 \* cannot trust the stored proposal or the echoed request ID and TTL.
 Next == \/ \E r \in Requests, ttl \in Payloads :
               /\ input' = <<r, ttl>>
-              /\ (Admit(r, ttl) \/ Retry(r, ttl))
+              /\ (Prepare(r, ttl) \/ Retry(r, ttl))
         \/ /\ UNCHANGED input
-           /\ (Sync \/ Restart \/ Respond \/ Retire \/ Checkpoint)
+           /\ (AdmitAndSync \/ Restart \/ Respond \/ Retire \/ Checkpoint)
 Spec == Init /\ [][Next]_vars
 
 \* The first fork always succeeds. Only a drop at position 2 lets the
@@ -118,6 +121,9 @@ StableReply ==
            /\ reply.result = IF input[2] = original.ttl THEN original ELSE Mismatch
 
 Cases ==
+    /\ (interrupted = <<"synced", 1, 10, 0>> /\ reply = Answer(1, 20, Mismatch)
+        /\ live.version = 1 /\ live.results[1] = Result(10, 1, 1))
+       => PrintT("bound at admission")
     /\ (interrupted = <<"prepared", 1, 10, 0>> /\ reply = Answer(1, 10, Result(10, 1, 1))
         /\ live.version = 1 /\ root.version = 0)
        => PrintT("crash before sync")
