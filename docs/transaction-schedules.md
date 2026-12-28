@@ -1,6 +1,6 @@
 # トランザクション競合の再現手順
 
-[既存の分離レベル・ロック行列](../formal/postgres/isolation.py)を補う、PostgreSQL 18.7 の固定スケジュール28本です。[AEL の合格条件](../.ael/contention.k)と[実行する SQL](../formal/postgres/contention.py)を対応させています。
+[既存の分離レベル・ロック行列](../formal/postgres/isolation.py)を補う、PostgreSQL 18.7 の固定スケジュール31本です。[AEL の合格条件](../.ael/contention.k)と[実行する SQL](../formal/postgres/contention.py)を対応させています。
 
 ## 読み方
 
@@ -13,12 +13,15 @@
 | 試験名（`test_` を省略） | 操作と期待結果 |
 | --- | --- |
 | `queued_exclusive` | A が通常の SELECT を行い、B が ACCESS EXCLUSIVE、C が SELECT を要求。B→A、C→B の順に確認。A の終了後も C は B を待ち、B が 11 を確定した後に 11 を読みます。 |
+| `disjoint_table_queue` | C と F が共有する表を D が要求し、別の表で D→F→E→D の循環が生じます。F が先に進んでも、最初の表では C は B を待ち、更新後の 11 を読みます。 |
 | `queued_cancel` | 同じ順で B を取り消すと `57014`。A が読取ロックを持ったまま C は 10 を読みます。 |
 | `upgrade_rollback` | A が ACCESS SHARE を取得し、SAVEPOINT 後に ACCESS EXCLUSIVE を追加。ROLLBACK TO で B の SELECT は通り、C の ACCESS EXCLUSIVE NOWAIT は `55P03` です。 |
 | `row_upgrade_rollback` | A が FOR KEY SHARE を取得し、SAVEPOINT 後に FOR UPDATE を追加。ROLLBACK TO で B の非キー更新は 11 を確定できます。C の FOR UPDATE NOWAIT は A の終了まで `55P03` です。 |
 | `released_write_queue` | A の更新と RELEASE の後、B→A と C→B を観測し、A の確定後も C→B を確認します。更新は 10→11→13→17 です。 |
 | `rolled_back_release_queue` | B→A と C→B の後で A が外側まで戻すと、新規 NOWAIT は 10 を取得できます。既存の待ち順は変わらず、A の終了後に B が 10→12、C が 12→16 に更新します。 |
 | `cancel_before_rewind`・`cancel_after_rewind` | B を取り消して C が A を待ち始めた後に A が外側まで戻すと、C は A の終了まで待ちます。A が先に戻してから B を取り消すと、C は直ちに 10→14 に更新します。 |
+| `release_ownership` | 外側・内側・RELEASE 後にロックだけの取得や更新を行う18通りで、待機対象の XID と外側への巻き戻し後の再開時点を照合します。 |
+| `tuple_lock_cycle` | B が A の最上位 XID を待ち、C が B のタプルロックを待ちます。A が外側まで戻して C の行を要求すると、3者のうち1者だけが `40P01` を受けます。 |
 | `replacement_cycle` | A が外側まで戻した行を C がロックし、B の行を待ちます。A の終了で B の待ち先が C になり、循環が成立します。どちらか一方だけが `40P01` を受け、他方の更新だけが残ります。 |
 | `rolled_back_lock_read` | SERIALIZABLE の A、B が別々の行を FOR UPDATE で読んで ROLLBACK TO した後、相手が読んだ行を更新します。A の確定後に B の COMMIT が `40001` となり、最終値は 10 と 21 です。 |
 | `prior_row_lock` | A が FOR UPDATE 後に SAVEPOINT を設け、11 への変更を取り消すと値は 10。B の更新は A の終了を待ち、10 から 11 に変えます。 |

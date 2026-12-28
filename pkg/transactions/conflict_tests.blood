@@ -175,3 +175,91 @@ test "after an XID wait ends the replacement row holder can complete a hard cycl
         }
     }
 }
+
+priv fn touch(mut e: Engine, id: u64, op: str)
+    needs { std.r#test.Asserts } fails { Error, branches.Error } {
+    if op == "-" { return }
+    e.start(id, 1)?
+    let .Locked(.Some(current)) = e.lock(id, [1], .Wait)? else { fail Error.Invalid }
+    if op == "U" { e.stage(id, .{ key: [1], value: .Some([current[0] + 1]) })? }
+    e.end_statement(id)?
+}
+
+@tag("native")
+test "row ownership over 18 combinations of lock and update across release" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+        accounts(mut e)?
+        let top: Vec<str> = ["-L-", "-LL", "-U-", "-UL", "-UU"]
+        for before in ["-", "L", "U"] {
+            for inner in ["L", "U"] {
+                for after in ["-", "L", "U"] {
+                    let a = e.begin(0, .ReadCommitted, false)?
+                    let b = e.begin(0, .ReadCommitted, false)?
+                    e.savepoint(a, "s")?
+                    touch(mut e, a, before)?
+                    e.savepoint(a, "t")?
+                    touch(mut e, a, inner)?
+                    e.release(a, "t")?
+                    touch(mut e, a, after)?
+                    e.start(b, 1)?
+                    assert e.lock(b, [1], .Wait)? == .Waiting
+                    e.rollback_to(a, "s")?
+                    let waits = top.contains("$before$inner$after")
+                    if waits {
+                        assert e.lock(b, [1], .Wait)? == .Waiting
+                        e.abort(a)?
+                    }
+                    assert e.lock(b, [1], .Wait)? == .Locked(.Some([10]))
+                    if !waits { e.abort(a)? }
+                    e.abort(b)?
+                }
+            }
+        }
+    }
+}
+
+@tag("native")
+test "a waiting update holds the tuple lock in a three way deadlock" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+        accounts(mut e)?
+        let a = e.begin(0, .ReadCommitted, false)?
+        let b = e.begin(0, .ReadCommitted, false)?
+        let c = e.begin(0, .ReadCommitted, false)?
+        e.savepoint(a, "outer")?
+        e.savepoint(a, "inner")?
+        touch(mut e, a, "U")?
+        e.release(a, "inner")?
+        e.start(c, 1)?
+        put(mut e, c, 2, 22)?
+        e.end_statement(c)?
+        e.start(b, 1)?
+        e.start(c, 1)?
+        assert e.lock(b, [1], .Wait)? == .Waiting
+        assert e.lock(c, [1], .Wait)? == .Waiting
+        e.rollback_to(a, "outer")?
+        assert e.lock(b, [1], .Wait)? == .Waiting
+        assert e.lock(c, [1], .Wait)? == .Waiting
+        e.start(a, 1)?
+        // The synchronous manager rejects the request closing the cycle.
+        assert (try { let _ = e.lock(a, [2], .Wait)?; false } catch { Error.Deadlock => true, _ => ? })
+        assert e.commit_tx(a, 2)? == .RolledBack
+        assert e.lock(b, [1], .Wait)? == .Locked(.Some([10]))
+        e.stage(b, .{ key: [1], value: .Some([11]) })?
+        e.end_statement(b)?
+        assert e.commit_tx(b, 2)? == .Published(2)
+        assert e.lock(c, [1], .Wait)? == .Locked(.Some([11]))
+        e.stage(c, .{ key: [1], value: .Some([12]) })?
+        e.end_statement(c)?
+        assert e.commit_tx(c, 3)? == .Published(3)
+        let d = e.begin(0, .ReadCommitted, true)?
+        e.start(d, 3)?
+        assert e.get(d, [1])? == .Some([12])
+        assert e.get(d, [2])? == .Some([22])
+    }
+}

@@ -37,9 +37,15 @@ class Contention(unittest.TestCase):
         self.assertEqual(self.observer.info.server_version, 180007)
         schema = psycopg.sql.Identifier(f"{self._testMethodName}_{self.observer.info.backend_pid}")
         self.observer.execute(psycopg.sql.SQL("CREATE SCHEMA {}").format(schema))
-        for conn in (self.a, self.b, self.c, self.observer):
+
+        def configure(conn):
             conn.execute(psycopg.sql.SQL("SET search_path TO {}").format(schema))
             conn.execute("SET statement_timeout='10s'")
+            return conn
+
+        self.session = lambda: configure(connect())
+        for conn in (self.a, self.b, self.c, self.observer):
+            configure(conn)
         self.observer.execute("CREATE TABLE accounts (id int PRIMARY KEY, v int NOT NULL)")
         self.observer.execute("INSERT INTO accounts VALUES (1,10), (2,20)")
 
@@ -93,6 +99,45 @@ class Contention(unittest.TestCase):
         self.edge(self.c, self.b, reader)
         self.finish(self.b)
         self.assertEqual(reader.result(), [(1, 11), (2, 20)])
+        self.final([(1, 11), (2, 20)])
+
+    def test_disjoint_table_queue(self):
+        self.observer.execute("CREATE TABLE shared_table (v int)")
+        self.observer.execute("CREATE TABLE other_table (v int)")
+        a, b, c = self.a, self.b, self.c
+        d, e, f = (self.session() for _ in range(3))
+        pool = self.enterContext(ThreadPoolExecutor(max_workers=5))
+        for conn in (a, b, c, d, e, f):
+            conn.execute("BEGIN")
+        for conn in (c, f):
+            conn.execute("LOCK shared_table IN ACCESS SHARE MODE")
+        a.execute("LOCK accounts IN ACCESS SHARE MODE")
+        d.execute("LOCK other_table IN ACCESS SHARE MODE")
+
+        def queue(conn, sql, blocker):
+            future = pool.submit(result, conn, sql)
+            self.edge(conn, blocker, future)
+            return future
+
+        write = queue(b, EXCLUSIVE, a)
+        read = queue(c, READ, b)
+        other = queue(e, "LOCK other_table IN ACCESS EXCLUSIVE MODE", d)
+        bypass = queue(f, "LOCK other_table IN ACCESS SHARE MODE", e)
+        cycle = queue(d, "LOCK shared_table IN ACCESS EXCLUSIVE MODE", f)
+        self.assertEqual(bypass.result(timeout=5), "LOCK TABLE")
+        self.finish(f)
+        self.edge(d, c, cycle)
+        self.edge(c, b, read)
+        self.finish(a)
+        self.assertEqual(write.result(timeout=5), "LOCK TABLE")
+        self.assertEqual(result(b, UPDATE), [(10, 11)])
+        self.finish(b)
+        self.assertEqual(read.result(timeout=5), [(1, 11), (2, 20)])
+        self.finish(c)
+        self.assertEqual(cycle.result(timeout=5), "LOCK TABLE")
+        self.finish(d)
+        self.assertEqual(other.result(timeout=5), "LOCK TABLE")
+        self.finish(e)
         self.final([(1, 11), (2, 20)])
 
     def test_queued_cancel(self):
@@ -211,6 +256,72 @@ class Contention(unittest.TestCase):
 
     def test_cancel_after_rewind(self):
         self.cancel_first(False)
+
+    def test_release_ownership(self):
+        # Before inner SAVEPOINT, inside it, after RELEASE. Check the
+        # complete 3 x 2 x 3 matrix against the observed top-level waits.
+        a, b = self.a, self.b
+        ops = {"L": "SELECT v FROM accounts WHERE id=1 FOR UPDATE", "U": UPDATE}
+        top = {"-L-", "-LL", "-U-", "-UL", "-UU"}
+        for before in "-LU":
+            for inner in "LU":
+                for after in "-LU":
+                    case = before + inner + after
+                    with self.subTest(case=case):
+                        a.execute("BEGIN")
+                        xid = a.execute("SELECT pg_current_xact_id()::text").fetchone()[0]
+                        a.execute("SAVEPOINT s")
+                        if before != "-":
+                            a.execute(ops[before])
+                        a.execute("SAVEPOINT t")
+                        a.execute(ops[inner])
+                        a.execute("RELEASE t")
+                        if after != "-":
+                            a.execute(ops[after])
+                        b.execute("BEGIN")
+                        waiter = self.waiting(b, UPDATE, a)
+                        waits = self.observer.execute(
+                            "SELECT transactionid::text FROM pg_locks WHERE pid=%s AND NOT granted "
+                            "AND locktype='transactionid'", (b.info.backend_pid,)).fetchall()
+                        self.assertEqual(len(waits), 1)
+                        self.assertEqual(waits[0][0] == xid, case in top)
+                        a.execute("ROLLBACK TO s")
+                        if case in top:
+                            self.edge(b, a, waiter)
+                            self.finish(a)
+                        self.assertEqual(waiter.result(timeout=5), [(10, 11)])
+                        if case not in top:
+                            self.finish(a)
+                        self.finish(b, "ROLLBACK")
+                        self.final(INITIAL)
+
+    def test_tuple_lock_cycle(self):
+        a, b, c = self.a, self.b, self.c
+        self.released_writer()
+        c.execute("BEGIN")
+        c.execute("UPDATE accounts SET v=22 WHERE id=2")
+        second = self.waiting(b, UPDATE, a)
+        third = self.waiting(c, UPDATE, b)
+        a.execute("ROLLBACK TO outer_scope")
+        self.edge(b, a, second)
+        self.edge(c, b, third)
+        first = self.waiting(a, "UPDATE accounts SET v=21 WHERE id=2", c)
+        pending = {first: a, second: b, third: c}
+        victims = []
+        for future in as_completed(pending, timeout=12):
+            conn = pending[future]
+            if future.result() == "40P01":
+                victims.append(conn)
+                self.failed(conn)
+            else:
+                if conn is a:
+                    self.assertEqual(future.result(), "UPDATE 1")
+                else:
+                    old = 11 if conn is c and second.result() == [(10, 11)] else 10
+                    self.assertEqual(future.result(), [(old, old + 1)])
+                self.finish(conn)
+        self.assertEqual(len(victims), 1)
+        self.final([(1, 12), (2, 22)] if victims[0] is a else [(1, 11), (2, 21)])
 
     def test_replacement_cycle(self):
         a, b, c = self.a, self.b, self.c
