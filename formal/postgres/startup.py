@@ -19,10 +19,12 @@ def check(label, actual, expected):
 def jdbc_startup(port, passfile):
     # Check status ordering and suppression independently of the driver's cache.
     frames = runpy.run_path(str(Path(__file__).with_name("simple_frames.py")))
-    with psycopg.connect(host="127.0.0.1", port=port, dbname="main", user="postgres",
-                         sslmode="disable", gssencmode="disable", require_auth="scram-sha-256",
-                         passfile=str(passfile), connect_timeout=5, max_protocol_version="3.0",
-                         application_name="first", autocommit=True) as db:
+    params = dict(host="127.0.0.1", port=port, dbname="main", user="postgres",
+                  sslmode="disable", gssencmode="disable", require_auth="scram-sha-256",
+                  passfile=str(passfile), connect_timeout=5, max_protocol_version="3.0", autocommit=True)
+    with (psycopg.connect(**params, application_name="first") as db,
+          psycopg.connect(**params, application_name="peer") as peer):
+        check("peer application_name", peer.info.parameter_status("application_name"), "peer")
         check("fresh application_name", db.info.parameter_status("application_name"), "first")
         reply = subprocess.check_output(["jdbc-startup", str(port)], text=True, timeout=20,
                                         env=dict(os.environ, PGPASSFILE=str(passfile)))
@@ -31,21 +33,38 @@ def jdbc_startup(port, passfile):
             "TimeZone=UTC", "application_name=PostgreSQL JDBC Driver", "IDLE",
         ])
 
-        with socket.socket(fileno=os.dup(db.pgconn.socket)) as sock, sock.makefile("rb") as reader:
-            sock.settimeout(5)
-            for sql, changed in [
-                ("SET application_name = 'first'", None),
-                ("SET application_name = 'PostgreSQL JDBC Driver'", "PostgreSQL JDBC Driver"),
-                ("SET application_name TO 'a''猫'", r"a'\xe7\x8c\xab"),
-                ("SET application_name TO 'a''猫'", None),
-                ("SET application_name = ''", ""),
-            ]:
-                sock.sendall(frames["message"](b"Q", frames["string"](sql)))
-                check(sql, frames["receive"](reader), frames["complete"]("SET"))
-                if changed is not None:
-                    status = frames["string"]("application_name") + frames["string"](changed)
-                    check(sql, frames["receive"](reader), (b"S", status))
-                check(sql, frames["receive"](reader), (b"Z", b"I"))
+        def settings(conn, cases):
+            with socket.socket(fileno=os.dup(conn.pgconn.socket)) as sock, sock.makefile("rb") as reader:
+                sock.settimeout(5)
+                for sql, changed in cases:
+                    sock.sendall(frames["message"](b"Q", frames["string"](sql)))
+                    check(sql, frames["receive"](reader), frames["complete"]("SET"))
+                    if changed is not None:
+                        status = frames["string"]("application_name") + frames["string"](changed)
+                        check(sql, frames["receive"](reader), (b"S", status))
+                    check(sql, frames["receive"](reader), (b"Z", b"I"))
+
+        settings(peer, [("SET application_name = 'second'", "second")])
+        settings(db, [
+            ("SET application_name = 'first'", None),
+            ("SET application_name = 'PostgreSQL JDBC Driver'", "PostgreSQL JDBC Driver"),
+            ("SET application_name TO 'a''猫'", r"a'\xe7\x8c\xab"),
+            ("SET application_name TO 'a''猫'", None),
+            ("SET application_name = ''", ""),
+            ("SET application_name = DEFAULT", "first"),
+            ("SET application_name = 'second'", "second"),
+            ("SET application_name = DEFAULT", "first"),
+            ("SET application_name TO DEFAULT", None),
+            ("SET application_name = 'DEFAULT'", "DEFAULT"),
+            ("SET application_name = 123", "123"),
+            ("SET application_name = 00123", None),
+            ("SET application_name = 0", "0"),
+            ("SET application_name = -1", "-1"),
+            ("SET application_name = 3.40", "3.40"),
+            ("SET application_name = 1E+2", "1E+2"),
+            ("SET application_name = MiXeD", "mixed"),
+        ])
+        settings(peer, [("SET application_name = DEFAULT", "peer")])
 
 
 def session(work, port):
