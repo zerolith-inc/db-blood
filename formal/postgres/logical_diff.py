@@ -26,6 +26,10 @@ def fixtures():
             raise ValueError(f"duplicate logical diff case: {case}")
         cases[case] = (json.loads(seed), json.loads(left), json.loads(right))
         expected[case] = json.loads(changes)
+    required = {"demo", "divergent", "edits", "created", "replacement", "created_bag",
+                "primary_name", "moved_index", "added_primary"}
+    if missing := required - cases.keys():
+        raise ValueError(f"missing logical diff cases: {missing}")
     return cases, expected
 
 
@@ -39,14 +43,26 @@ def verify(case, candidate):
         raise AssertionError(("logical diff", case, EXPECTED[case], candidate))
 
 
-def relations(conn):
+def relations(conn, *, tables_only=False):
     return dict(conn.execute("""
         SELECT oid, relname FROM pg_class
-        WHERE relnamespace = 'public'::regnamespace AND relkind IN ('r', 'i')
-    """).fetchall())
+        WHERE relnamespace = 'public'::regnamespace
+          AND (relkind = 'r' OR (relkind = 'i' AND NOT %s))
+    """, (tables_only,)).fetchall())
 
 
-def snapshot(conn, inherited, side):
+def duplicate_key(conn):
+    # Probe the committed and reconstructed primary_name table alike. A
+    # savepoint keeps the surrounding reconstruction usable after the error.
+    try:
+        with conn.transaction(force_rollback=True):
+            conn.execute("INSERT INTO t(id) VALUES (1), (1)")
+    except psycopg.errors.UniqueViolation as exc:
+        return exc.sqlstate, exc.diag.constraint_name
+    raise AssertionError("duplicate primary key accepted")
+
+
+def snapshot(conn, inherited, case, side):
     # Compare OIDs only within one database, before and after its own edits.
     # A fresh relation belongs to its side even if both sides chose the same
     # name and definition. Replay allocates unrelated OIDs for fresh objects.
@@ -64,10 +80,11 @@ def snapshot(conn, inherited, side):
     tables = sorted({name for name, *_ in columns})
     rows = {name: conn.execute(SQL("SELECT * FROM {} ORDER BY 1").format(Identifier(name))).fetchall()
             for name in tables}
-    return dict(columns=columns, indexes=indexes, rows=rows, origins=origins)
+    duplicate = duplicate_key(conn) if case in ("primary_name", "added_primary") and side == "right" else None
+    return dict(columns=columns, indexes=indexes, rows=rows, origins=origins, duplicate=duplicate)
 
 
-def reconstruct(base, changes, side):
+def reconstruct(base, changes, case, side):
     # Consume the full before-images before any schema edits, then add
     # after-images at their new widths. Discard the replay between sides.
     with base.transaction(force_rollback=True):
@@ -93,8 +110,16 @@ def reconstruct(base, changes, side):
                 case ["create_table", table, [["id", "bigint", "primary_key"], [name, "text", "nullable"]]]:
                     base.execute(SQL("CREATE TABLE {} (id bigint PRIMARY KEY, {} text)").format(
                         Identifier(table), Identifier(name)))
+                case ["create_table", table, [["id", "bigint", "primary_key"],
+                                              [name, "text", "nullable"]], str(constraint)]:
+                    base.execute(SQL("CREATE TABLE {} (id bigint CONSTRAINT {} PRIMARY KEY, {} text)").format(
+                        Identifier(table), Identifier(constraint), Identifier(name)))
                 case ["create_table", table, [["v", "text", "nullable"]]]:
                     base.execute(SQL("CREATE TABLE {} (v text)").format(Identifier(table)))
+                case ["add_column", table, name, "bigint", "primary_key", *names] if len(names) <= 1:
+                    clause = SQL("CONSTRAINT {} ").format(Identifier(names[0])) if names else SQL("")
+                    base.execute(SQL("ALTER TABLE {} ADD COLUMN {} bigint {}PRIMARY KEY").format(
+                        Identifier(table), Identifier(name), clause))
                 case ["add_column", table, name, "text", "nullable"]:
                     base.execute(SQL("ALTER TABLE {} ADD COLUMN {} text").format(
                         Identifier(table), Identifier(name)))
@@ -122,11 +147,11 @@ def reconstruct(base, changes, side):
                     pass
                 case _:
                     raise AssertionError(("unexpected change", change))
-        return snapshot(base, inherited, side)
+        return snapshot(base, inherited, case, side)
 
 
 def check_view(case, side, expected, actual):
-    for part in ("columns", "indexes", "rows", "origins"):
+    for part in ("columns", "duplicate", "indexes", "rows", "origins"):
         if expected[part] != actual[part]:
             raise AssertionError((case, side, part, expected[part], actual[part]))
 
@@ -199,12 +224,27 @@ def replay_controls(case, base, views):
     elif case == "replacement":
         bad_views = [("right", "origins", []), ("left", "origins", right)]
         bad_images = [("old index", [["drop_index", "items", "items_label", "id"], right[1]])]
+    elif case in ("primary_name", "added_primary"):
+        if views["right"]["duplicate"] != ("23505", "t_pkey1"):
+            raise AssertionError(("primary key diagnostic", views["right"]["duplicate"]))
+        bad_views = [("right", "duplicate", [right[0][:-1]])]
+    elif case == "moved_index":
+        # Creating i on a before releasing z's i must fail with 42P07.
+        reversed_edits = right[::-1]
+        try:
+            reconstruct(base, reversed_edits, case, "right")
+        except psycopg.errors.DuplicateTable:
+            pass
+        else:
+            raise AssertionError("index name reused before drop")
+        reject(("logical diff", case), verify, case, EXPECTED[case] | {"right": reversed_edits})
+        return 1
     for side, part, changes in bad_views:
-        actual = reconstruct(base, changes, side)
+        actual = reconstruct(base, changes, case, side)
         reject((case, side, part), check_view, case, side, views[side], actual)
         reject(("logical diff", case), verify, case, EXPECTED[case] | {side: changes})
     for image, changes in bad_images:
-        reject((image,), reconstruct, base, changes, "right")
+        reject((image,), reconstruct, base, changes, case, "right")
         reject(("logical diff", case), verify, case, EXPECTED[case] | {"right": changes})
     return len(bad_views) + len(bad_images)
 
@@ -224,7 +264,7 @@ def replay(dsn):
                 stack.callback(admin.execute, "DROP DATABASE diff_base")
                 with connect("base") as base:
                     base.execute(seed)
-                    oid, = base.execute("SELECT 'items'::regclass::oid").fetchone()
+                    tables = relations(base, tables_only=True)
 
                 views = {}
                 for side, queries in (("left", left), ("right", right)):
@@ -237,13 +277,13 @@ def replay(dsn):
                             conn.execute(query)
                     with connect(side) as conn:
                         # Same inherited relation OID, different committed definitions.
-                        if conn.execute("SELECT 'items'::regclass::oid").fetchone() != (oid,):
+                        if not tables.items() <= relations(conn, tables_only=True).items():
                             raise AssertionError(("changed inherited OID", case, side))
-                        views[side] = snapshot(conn, inherited, side)
+                        views[side] = snapshot(conn, inherited, case, side)
 
                 with connect("base") as base:
                     for side, view in views.items():
-                        check_view(case, side, view, reconstruct(base, EXPECTED[case][side], side))
+                        check_view(case, side, view, reconstruct(base, EXPECTED[case][side], case, side))
                     verify(case, json.loads(json.dumps(EXPECTED[case])))
                     detected += replay_controls(case, base, views)
     detected += candidate_controls()
