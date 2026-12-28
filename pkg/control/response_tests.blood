@@ -1,0 +1,139 @@
+namespace control
+
+priv fn recorded(action: branches.Action, outcome: branches.Outcome) -> branches.Receipt {
+    .{ actor: .{ principal: "private", agent: .Some("worker"), run: .Some("first") },
+        request_id: "q\"\n", action: action.clone(), version: 9, outcome }
+}
+
+priv fn identifies(body: std.json.Value, operation: str, id: u64) -> bool fails { std.NotFound } {
+    body.get("operation")?.as_str() == .Some(operation.clone()) &&
+        body.get("request_id")?.as_str() == .Some("q\"\n") &&
+        body.get("version")?.as_u64() == .Some(9) && body.get("id")?.as_u64() == .Some(id)
+}
+
+test "control returns the creation head and target even when the submitted selector differs from the cut" {
+    let item = recorded(.Fork { branch: 2, at: .Version(7), name: "試\"験\\", ttl: .Some(10) },
+        .Created { source: 3, expires_at: .Some(110) })
+    let first = response(item)?
+    let body = std.json.Value.parse(first.body)?
+    assert first.status == 201 && body.len() == 9 && identifies(body, "fork", 9)?
+    assert body.get("name")?.as_str() == .Some("試\"験\\")
+    assert body.get("source_cut")?.as_u64() == .Some(3)
+    assert body.get("head")?.as_u64() == .Some(9)
+    assert body.get("expires_at")?.as_u64() == .Some(110)
+    let target = body.get("target")?
+    assert target.len() == 2 && target.get("branch_id")?.as_u64() == .Some(9)
+    assert target.get("dbname")?.as_str() == .Some("branch:9")
+
+    // The caller's new run and the original audit labels are both private.
+    item.actor.run = .Some("second")
+    let retry = response(item)?
+    assert retry.status == first.status && retry.body == first.body
+}
+
+test "control distinguishes a snapshot from a branch restored at its original cut" {
+    let pin = response(recorded(.Pin { branch: 0, at: .Time(10), name: "save" }, .Pinned(0)))?
+    let snapshot = std.json.Value.parse(pin.body)?
+    assert pin.status == 201 && snapshot.len() == 6 && identifies(snapshot, "pin", 9)?
+    assert snapshot.get("name")?.as_str() == .Some("save") && snapshot.get("source_cut")?.as_u64() == .Some(0)
+
+    let restored = response(recorded(.Restore { pin: 5, name: "copy", ttl: .None },
+        .Created { source: 0, expires_at: .None }))?
+    let body = std.json.Value.parse(restored.body)?
+    assert restored.status == 201 && body.len() == 9 && identifies(body, "restore", 9)?
+    assert body.get("name")?.as_str() == .Some("copy") && body.get("expires_at")?.is_null()
+    assert body.get("source_cut")?.as_u64() == .Some(0) && body.get("head")?.as_u64() == .Some(9)
+    let target = body.get("target")?
+    assert target.len() == 2 && target.get("branch_id")?.as_u64() == .Some(9)
+    assert target.get("dbname")?.as_str() == .Some("branch:9")
+}
+
+test "control never substitutes the decision version for a changed or retired identity" {
+    let drop = response(recorded(.Drop(2), .Retired))?
+    let retired = std.json.Value.parse(drop.body)?
+    assert drop.status == 200 && retired.len() == 4 && identifies(retired, "drop", 2)?
+    let release = response(recorded(.Release(5), .Released))?
+    let released = std.json.Value.parse(release.body)?
+    assert release.status == 200 && released.len() == 4 && identifies(released, "release", 5)?
+    let patch = response(recorded(.Lifetime { id: 2, ttl: .Some(10) }, .Changed(.Some(110))))?
+    let changed = std.json.Value.parse(patch.body)?
+    assert patch.status == 200 && changed.len() == 5 && identifies(changed, "lifetime", 2)?
+    assert changed.get("expires_at")?.as_u64() == .Some(110)
+    let clear = response(recorded(.Lifetime { id: 2, ttl: .None }, .Changed(.None)))?
+    let cleared = std.json.Value.parse(clear.body)?
+    assert clear.status == 200 && cleared.len() == 5 && identifies(cleared, "lifetime", 2)?
+    assert cleared.get("expires_at")?.is_null()
+}
+
+test "control preserves full width commit versions and deadlines in the connection target and body" {
+    let item = recorded(.Fork { branch: 0, at: .Head, name: "trial", ttl: .Some(1) },
+        .Created { source: 0, expires_at: .Some(std.u64.MAX) })
+    item.version = std.u64.MAX
+    let body = std.json.Value.parse(response(item)?.body)?
+    assert body.get("id")?.as_u64() == .Some(std.u64.MAX)
+    assert body.get("version")?.as_u64() == .Some(std.u64.MAX)
+    assert body.get("expires_at")?.as_u64() == .Some(std.u64.MAX)
+    assert body.get("target")?.get("dbname")?.as_str() == .Some("branch:18446744073709551615")
+}
+
+priv struct DecisionCase {
+    action: branches.Action, operation: str, id: u64, allowed: Vec<branches.Outcome>,
+}
+
+test "control rejects mismatched decisions and reports each terminal rejection on the submitted identity" {
+    let outcomes: Vec<branches.Outcome> = [
+        .Created { source: 3, expires_at: .None }, .Pinned(3), .Retired, .Released, .Changed(.None),
+        .Occupied, .Missing, .Expired, .Protected,
+    ]
+    let cases: Vec<DecisionCase> = [
+        .{ action: .Fork { branch: 2, at: .Head, name: "b", ttl: .None }, operation: "fork", id: 2,
+            allowed: [.Created { source: 3, expires_at: .None }, .Occupied, .Missing, .Expired] },
+        .{ action: .Restore { pin: 5, name: "b", ttl: .None }, operation: "restore", id: 5,
+            allowed: [.Created { source: 3, expires_at: .None }, .Occupied, .Missing] },
+        .{ action: .Pin { branch: 2, at: .Head, name: "p" }, operation: "pin", id: 2,
+            allowed: [.Pinned(3), .Occupied, .Missing, .Expired] },
+        .{ action: .Drop(2), operation: "drop", id: 2, allowed: [.Retired, .Missing] },
+        .{ action: .Release(5), operation: "release", id: 5, allowed: [.Released, .Missing] },
+        .{ action: .Lifetime { id: 2, ttl: .None }, operation: "lifetime", id: 2,
+            allowed: [.Changed(.None), .Missing, .Expired] },
+        .{ action: .Drop(0), operation: "drop", id: 0, allowed: [.Protected] },
+        .{ action: .Lifetime { id: 0, ttl: .None }, operation: "lifetime", id: 0, allowed: [.Protected] },
+    ]
+    for case in cases {
+        for outcome in outcomes {
+            let item = recorded(case.action, outcome)
+            if !case.allowed.contains(outcome) {
+                assert (try response(item)) is .Err(Error.Invalid)
+                continue
+            }
+            let reply = response(item)?
+            let (status, code) = match outcome {
+                .Occupied => (409u16, "conflict"),
+                .Missing => (404u16, "not_found"),
+                .Expired => (410u16, "unavailable_version"),
+                .Protected => (403u16, "forbidden"),
+                _ => continue,
+            }
+            let body = std.json.Value.parse(reply.body)?
+            assert reply.status == status && body.len() == 6 && identifies(body, case.operation, case.id)?
+            assert body.get("code")?.as_str() == .Some(code)
+            assert body.get("retry")?.as_str() == .Some("new_request_id")
+            item.actor.run = .Some("retry")
+            assert response(item)?.body == reply.body
+        }
+    }
+}
+
+test "control rejects impossible cuts, target versions and deadline pairs without querying live state" {
+    let fork = branches.Action.Fork { branch: 2, at: .Version(4), name: "b", ttl: .Some(10) }
+    for item in [
+        recorded(fork, .Created { source: 5, expires_at: .Some(10) }),
+        recorded(fork, .Created { source: 3, expires_at: .None }),
+        recorded(fork, .Created { source: 3, expires_at: .Some(9) }),
+        recorded(.Restore { pin: 5, name: "b", ttl: .None }, .Created { source: 5, expires_at: .None }),
+        recorded(.Pin { branch: 2, at: .Head, name: "p" }, .Pinned(9)),
+        recorded(.Drop(9), .Retired), recorded(.Release(0), .Released),
+        recorded(.Lifetime { id: 2, ttl: .None }, .Changed(.Some(1))),
+        recorded(.Lifetime { id: 9, ttl: .None }, .Changed(.None)),
+    ] { assert (try response(item)) is .Err(Error.Invalid) }
+}
