@@ -51,7 +51,7 @@ priv fn collect(root: str, manifest: Manifest) needs { std.sys.Fs } fails { std.
     }
 }
 
-pub fn Journal.open(dir: str, mode: Mode, database: types.DatabaseId, configured: Option<str> = .None)
+pub fn Journal.open(dir: str, mode: Mode, database: types.DatabaseId, configured: Option<DataRoot> = .None)
     -> Journal needs { std.sys.Fs, Events } fails { std.sys.IoError, Error } {
     Journal.open_checked(dir, mode, database, [], configured) { _ => true }?
 }
@@ -79,7 +79,7 @@ priv fn Owner.accepts(owner: Owner, blocks: Vec<Vec<u8>>) -> bool {
 }
 
 pub fn Journal.open_checked(dir: str, mode: Mode, database: types.DatabaseId,
-                           genesis: Vec<Vec<u8>>, configured: Option<str> = .None, owns: Vec<Vec<u8>> -> bool)
+                           genesis: Vec<Vec<u8>>, configured: Option<DataRoot> = .None, owns: Vec<Vec<u8>> -> bool)
     -> Journal needs { std.sys.Fs, Events } fails { std.sys.IoError, Error } {
     Journal.open_owned(dir, mode, .{ database, member: .None }, genesis, configured, owns)?
 }
@@ -101,7 +101,7 @@ pub fn Journal.open_member_checked(dir: str, mode: Mode, database: types.Databas
 // check ownership of the selected image under the generation lock, before
 // Store recovery can repair the WAL or head and before collecting old files.
 priv fn Journal.open_owned(dir: str, mode: Mode, owner: Owner,
-                          genesis: Vec<Vec<u8>>, configured: Option<str>, owns: Vec<Vec<u8>> -> bool)
+                          genesis: Vec<Vec<u8>>, configured: Option<DataRoot>, owns: Vec<Vec<u8>> -> bool)
     -> Journal needs { std.sys.Fs, Events } fails { std.sys.IoError, Error } {
     if mode == .Create && (!owner.accepts(genesis) || !owns(genesis)) { fail Error.Invalid }
     let journal = Journal.acquire(dir, mode, owner, configured, owns)?
@@ -118,7 +118,7 @@ priv fn Journal.open_owned(dir: str, mode: Mode, owner: Owner,
     move journal
 }
 
-priv fn Journal.acquire(dir: str, mode: Mode, owner: Owner, configured: Option<str>,
+priv fn Journal.acquire(dir: str, mode: Mode, owner: Owner, configured: Option<DataRoot>,
                         owns: Vec<Vec<u8>> -> bool)
     -> Journal needs { std.sys.Fs, Events } fails { std.sys.IoError, Error } {
     let database = owner.database
@@ -128,7 +128,7 @@ priv fn Journal.acquire(dir: str, mode: Mode, owner: Owner, configured: Option<s
     let root = if std.sys.Fs.native_fd(lock).is_some() {
         "/proc/self/fd/${lock.borrow().raw_fd()}/."
     } else { dir.clone() }
-    let caller = configured ?? dir.clone()
+    let caller = if configured is .Some(host) { "${host.path}/db.v2" } else { dir.clone() }
     let locked = check_binding(caller, lock)?
     let initial_blocks: Vec<Vec<u8>> = []
     let manifest = if mode == .Create {
@@ -145,7 +145,7 @@ priv fn Journal.acquire(dir: str, mode: Mode, owner: Owner, configured: Option<s
     }
     let (store, log_root) = open_log("$root/log2-${manifest.generation}", mode, database, log_id(manifest, database))?
     errdefer Store.close(move store)
-    store.bind(caller, locked, root, manifest, owner)?
+    store.bind(caller, configured, locked, root, manifest, owner)?
     if mode == .Recover {
         recover(mut store, log_root)?
         // Stabilize the selected name before deleting any predecessor.
@@ -224,6 +224,7 @@ priv struct Selection {
     // The pinned path follows a rename. Keep the caller's name independently
     // so a writer cannot acknowledge work on an unreachable directory.
     caller: str,
+    configured: Option<DataRoot>,
     locked: std.sys.Stat,
     root: str,
     dir: str,
@@ -232,7 +233,7 @@ priv struct Selection {
     runs: Map<str, (Run, std.sys.Stat)>,
 }
 
-priv fn Store.bind(mut store: Store, caller: str, locked: std.sys.Stat, root: str, manifest: Manifest, owner: Owner)
+priv fn Store.bind(mut store: Store, caller: str, configured: Option<DataRoot>, locked: std.sys.Stat, root: str, manifest: Manifest, owner: Owner)
     needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     check_directory(caller, locked)?
     let runs: Map<str, (Run, std.sys.Stat)> = Map.new()
@@ -243,7 +244,7 @@ priv fn Store.bind(mut store: Store, caller: str, locked: std.sys.Stat, root: st
         runs.insert(name, (run, stat))
     }
     store.selection = .Some(Selection {
-        caller: caller.clone(), locked, owner,
+        caller: caller.clone(), configured: configured.clone(), locked, owner,
         generation: manifest.generation, runs: move runs,
         root: root.clone(), dir: "$root/log2-${manifest.generation}",
         selector: sealed_manifest(manifest, store.head.snapshot.database),
@@ -257,12 +258,16 @@ priv fn check_namespace(selection: Selection, database: types.DatabaseId, wal_ch
     if !std.bytes.eq(current.view_of(), selection.selector.view_of()) { fail Error.Corrupt }
     check_entries(selection.root, selection.owner, selection.generation, selection.runs, wal_changed)?
     check_log_names(selection.dir, database)?
-    check_directory(selection.caller, selection.locked)?
+    check_caller(selection)?
 }
 
 priv fn check_selected(store: Store, end: u64)
     needs { std.sys.Fs } fails { std.sys.IoError, Error } {
-    let .Some(selection) = store.selection else { return }
+    let .Some(selection) = store.selection else {
+        check_log_names(store.root, store.head.snapshot.database)?
+        let _ = check_binding("${store.root}/wal.v2", store.log)?
+        return
+    }
     let head = store.head
     let log = check_log_binding(selection.dir, store)?
     if log.len != end || log.changed.ns != store.changed ||
@@ -291,7 +296,7 @@ priv fn check_dependencies(root: str, manifest: Manifest, store: Store) -> [u8; 
         let .Some((_, installed)) = selection.runs.get_cloned_str(name) else { fail Error.Corrupt }
         check_installed(root, name, installed)?
     }
-    check_directory(selection.caller, selection.locked)?
+    check_caller(selection)?
     digest
 }
 
@@ -336,7 +341,7 @@ priv fn Journal.install(mut journal: Journal, blocks: Vec<Vec<u8>>, first: bool)
     std.sys.Fs.create_dir(path)?
     let fresh = Store.open(path, .Create, scope.database, log_id(next, scope.database))?
     errdefer Store.close(move fresh)
-    fresh.bind(selection.caller, selection.locked, root, next, owner)?
+    fresh.bind(selection.caller, selection.configured, selection.locked, root, next, owner)?
     std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root))?
     try {
         Events.reached("sealed")?

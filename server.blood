@@ -14,6 +14,7 @@ priv enum StartupFailure { Busy, InvalidStore }
 priv struct Client {
     watch: Watch = .Read, notified: bool = false,
     fd: i32, pid: u32, login: pgwire.Handshake, session: executor.Session,
+    cycle: pgwire.Cycle = pgwire.Cycle.new(),
     input: std.bytes.Bytes, output: std.bytes.Bytes, query: QueryState = .Idle, closing: bool = false,
 }
 
@@ -81,33 +82,80 @@ priv fn admit(mut c: Client, verifier: pgwire.Verifier, cancel_only: bool)
     }
 }
 
+priv fn send_reply(mut c: Client, reply: executor.Reply) fails { pgwire.Error } {
+    c.query = if reply.waiting { .Waiting } else { .Complete }
+    let bytes = if c.cycle.active() { c.cycle.encode(reply)? } else { c.login.encode(reply)? }
+    c.output.push_bytes(bytes)
+}
+
 priv fn dispatch(mut c: Client, mut e: transactions.Engine)
     needs { std.sys.Clock, std.sys.Fs, commit.Events, parser.PgQuery, executor.Pglz }
     fails { pgwire.Error, transactions.Error, branches.Error, commit.Error, std.sys.IoError } {
-    let reply = if c.query is .Waiting { c.session.resume_live(mut e)? } else {
-        match try pgwire.decode(c.input.view_of()) {
+    let reply = loop {
+        if c.query is .Waiting { break c.session.resume_live(mut e)? }
+        let skipped = c.cycle.skipped(c.input.view_of())
+        if skipped != 0 { c.input.consume(skipped) }
+        break match try pgwire.decode(c.input.view_of()) {
             .Ok(.None) => return,
             .Ok(.Some(pair)) => {
                 let (message, size) = pair
                 c.input.consume(size)
                 match message {
                     .Terminate => { c.closing = true; return },
-                    .Query(sql) => c.session.query_live(mut e, sql)?,
-                    .Other(_, _) => { refuse(mut c, "0A000", "unsupported frontend message")?; return },
+                    .Query(sql) => {
+                        c.cycle.begin_query()
+                        c.session.query_live(mut e, sql)?
+                    },
+                    .Other('F' | 'c' | 'd' | 'f', _) => { refuse(mut c, "0A000", "unsupported frontend message")?; return },
+                    .Other(tag, body) => match c.cycle.receive(tag, body) {
+                        .Parse(sql, types) => c.session.parse_live(mut e, sql, types)?,
+                        .Bind(count, inputs) => c.session.resolve_live(mut e, .Some(count), inputs)?,
+                        .Statement => c.session.resolve_live(mut e, .None)?,
+                        .Close(portal) => c.session.close_live(mut e, portal)?,
+                        .Portal => c.session.describe_portal(mut e)?,
+                        .Execute => c.session.execute_live(mut e)?,
+                        .Flush => {
+                            // Flush has no reply of its own. Process buffered frames
+                            // before reading FIN, respecting cancellation admission.
+                            if c.output.len() != 0 || needs_admission(c) { return }
+                            continue
+                        },
+                        .Sync => {
+                            let state = c.session.sync_live(mut e)?
+                            c.output.push_bytes(c.cycle.synced(mut c.login, state, c.session.application_name())?)
+                            return
+                        },
+                        .InvalidSync => c.session.protocol_error(mut e, "08P01", .Sync)?,
+                        .Reject(code) => { c.cycle.reject(); c.session.protocol_error(mut e, code)? },
+                    },
                 }
             },
             .Err(.Invalid) => { c.closing = true; return },
             .Err(.UnknownTag) => { refuse(mut c, "08P01", "invalid frontend message type")?; return },
-            .Err(.Body(size)) => { c.input.consume(size); c.session.protocol_error(mut e, "08P01")? },
-            .Err(.Encoding(size)) => { c.input.consume(size); c.session.protocol_error(mut e, "22021")? },
+            // A complete but malformed Q owns its ReadyForQuery even when
+            // there is implicit work to abort. It never reaches SQL entry.
+            .Err(.Body(size)) => {
+                c.input.consume(size)
+                c.cycle.begin_query()
+                c.session.protocol_error(mut e, "08P01", .Query)?
+            },
+            .Err(.Encoding(size)) => {
+                c.input.consume(size)
+                c.cycle.begin_query()
+                c.session.protocol_error(mut e, "22021", .Query)?
+            },
         }
     }
-    c.query = if reply.waiting { .Waiting } else { .Complete }
-    let bytes = c.login.encode(reply)?
-    c.output.push_bytes(bytes)
+    try { send_reply(mut c, reply)? } catch {
+        pgwire.Error.InvalidFormat => {
+            let failure = c.session.protocol_error(mut e, "22023")?
+            send_reply(mut c, failure)?
+        },
+        _ => ?,
+    }
 }
 
-// Only a Query can acquire a lock or become the target of a cancel.
+// Query, Parse, Bind, Describe and Execute can wait and become cancel targets.
 // Read through a partial frame: FIN there aborts the transaction.
 // Once a whole Query is buffered, preserve it even across a half-close.
 priv fn needs_admission(c: Client) -> bool {
@@ -142,9 +190,7 @@ priv fn cancel_wait(mut clients: Vec<Client>, mut e: transactions.Engine,
     for i in 0..clients.len() {
         if clients[i].closing || !(clients[i].query is .Waiting) || !clients[i].login.matches(request) { continue }
         let reply = clients[i].session.cancel(mut e)?
-        clients[i].query = .Complete
-        let bytes = clients[i].login.encode(reply)?
-        clients[i].output.push_bytes(bytes)
+        send_reply(mut clients[i], reply)?
         update_watch(mut clients[i], mut poll)?
         return
     }
