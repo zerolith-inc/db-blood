@@ -1,0 +1,64 @@
+namespace control
+
+// Failures without a durable decision have no operation version or resource ID.
+pub fn failure(status: u16, code: str, request_id: Option<str>, retry: str) -> Response {
+    let out = std.json.Writer.new()
+    out.begin_object()
+    out.field_str("code", code)
+    if request_id is .Some(id) { out.field_str("request_id", id) }
+    out.field_str("retry", retry)
+    out.end_object()
+    .{ status, body: std.json.Writer.finish(move out) }
+}
+
+// Only on a rejected body, recover an unambiguous ID for the diagnostic.
+@derive(std.Json)
+priv struct RequestId { request_id: str }
+
+priv fn supplied_id(body: str) -> Option<str> {
+    let .Ok(item) = try std.json.decode<RequestId>(body) else { return .None }
+    if item.request_id.is_empty() || item.request_id.contains("\0") { return .None }
+    .Some(item.request_id)
+}
+
+priv fn recorded_response(item: branches.Receipt) -> Response fails { branches.Error } {
+    let .Ok(reply) = try response(item) else { fail .Corrupt }
+    reply
+}
+
+// Internal dispatch only. The caller must authorize the actor, database and
+// operation on every attempt, including retries under a different run.
+pub fn submit(mut e: transactions.Engine, now: u64, actor: branches.Actor, method: str, path: str, body: str)
+    -> Response needs { std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error, branches.Error } {
+    let input = match try mutation(method, path, body) {
+        .Ok(input) => input,
+        .Err(err) => {
+            // Rejected inputs bypass the deadline observation in Engine.request.
+            e.observe(now)?
+            return match err {
+                .Invalid => failure(400, "invalid", supplied_id(body), "fix_request"),
+                .NotFound => failure(404, "not_found", supplied_id(body), "fix_request"),
+            }
+        },
+    }
+    let item = try { e.request(now, actor, input.request_id, input.action)? } catch {
+        branches.Error.Invalid => return failure(400, "invalid", .Some(input.request_id), "fix_request"),
+        branches.Error.Conflict => return failure(409, "conflict", .Some(input.request_id), "new_request_id"),
+        _ => ?
+    }
+    recorded_response(item)?
+}
+
+// The caller has reauthorized this principal and database. An absent record
+// does not establish an abort, so retries must retain the original ID.
+pub fn outcome(mut e: transactions.Engine, now: u64, principal: str, request_id: str)
+    -> Response needs { std.sys.Fs, commit.Events } fails { branches.Error } {
+    if principal.is_empty() || principal.contains("\0") || request_id.is_empty() || request_id.contains("\0") {
+        e.observe(now)?
+        return failure(400, "invalid", .None, "fix_request")
+    }
+    let .Some(item) = e.receipt(now, principal, request_id)? else {
+        return failure(404, "not_found", .Some(request_id.clone()), "same_request_id")
+    }
+    recorded_response(item)?
+}
