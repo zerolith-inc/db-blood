@@ -53,6 +53,41 @@ git hook run pre-commit
 grep -Fxq previous target/evidence/readiness.json
 echo "Preflight: targets, staged pins and report preservation checked."
 
+# Reuse the collector on a private copy. A matching log from a different run
+# or revision must never satisfy the current run's verification requirements.
+GITHUB_RUN_ID=42 python3 -I - <<'PY'
+from pathlib import Path
+import runpy
+
+collect = runpy.run_path("tools/readiness")["stage_output"]
+root = Path("target/evidence")
+for part in ("engine", "models"):
+    (root / f"ci-{part}.log").write_text(part)
+    (root / f"ci-{part}.revision").write_text("42 head")
+assert collect("reference", "head", True) == "engine\nmodels"
+marker = root / "ci-models.revision"
+for wrong in ("41 head", "42 other", None):
+    if wrong is None:
+        marker.unlink()
+    else:
+        marker.write_text(wrong)
+    try:
+        collect("reference", "head", True)
+    except (ValueError, FileNotFoundError):
+        continue
+    raise AssertionError(f"accepted missing or stale model evidence {wrong}")
+PY
+
+# Retain a failed report even if a sibling job did not publish a result.
+echo "42 $(git rev-parse HEAD)" >target/evidence/ci-engine.revision
+if GITHUB_RUN_ID=42 CHECKS_RESULT=failure tools/readiness collect >log 2>&1; then
+    echo "accepted incomplete verification groups" >&2
+    exit 1
+fi
+jq -e '.suites.reference == "failed" and .suites.stress == "failed" and
+       .suites.independent == "not_run" and .product == "pending" and
+       (.failure | contains("ci-models.revision"))' target/evidence/readiness.json >/dev/null
+
 # Rehearse an API migration in a small private Blood package. Both the test
 # and its helper call the old API, which cannot run the patched declarations.
 mkdir -p target/transition/docs

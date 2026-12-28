@@ -105,7 +105,7 @@ impl.Bind(ref.invariant("atomic_batch")) {
         impl.file("pkg/transactions/recovery_tests.blood", purpose = "Reopen a local database after a fork during a tentative two-key update. Check both branches and discard an unfinished writer."),
         impl.file("pkg/transactions/commit_tests.blood", purpose = "Cut a two-key transaction around WAL append and sync. Check fencing, refusal of a retry and two recoveries of the complete batch."),
         impl.file("formal/ForkRecovery.cfg", purpose = "Require atomic catalog, row and index publication in recovery."),
-        impl.file("formal/ForkRecovery.tla", purpose = "行・DDL・索引をまとめて確定または破棄する。"),
+        impl.file("formal/ForkRecovery.tla", purpose = "Commit or discard rows, DDL and indexes together."),
         impl.file("formal/AllocationOrder.tla", purpose = "Interleave two private locator or shared OID reservations with fixed row snapshots, statement retry, abort and reverse publication."),
         impl.file("formal/AllocationOrder.cfg", purpose = "Check disjoint tickets, transactional locator publication, durable OIDs, stable retries and serializable locator dependencies."),
         impl.file("formal/Transaction.tla", purpose = "Check AtomicBatch across interleaved statement reads and writer steps."),
@@ -167,7 +167,7 @@ impl.Bind(ref.invariant("serial_execution")) {
         impl.file("pkg/transactions/allocation_tests.blood", purpose = "Prevent locator ordering from contradicting a serializable read of an absent row."),
         impl.file("pkg/transactions/conflict_tests.blood", purpose = "Keep dependencies from locking reads across rollback to savepoint."),
         impl.file("pkg/transactions/transactions_tests.blood", purpose = "Compare repeatable read with serializable writers after both scan an empty range."),
-        impl.file("formal/postgres/query_oracles.py", purpose = "依存に整合する直列順があるときだけ全件確定する。")
+        impl.file("formal/postgres/query_oracles.py", purpose = "Commit all transactions only if a serial order respects their dependencies.")
     ]
     unverified = [impl.Gap { reason = "Check write skew, predicate phantoms and concurrent unique insertion with a serial history oracle and a live server." }]
 }

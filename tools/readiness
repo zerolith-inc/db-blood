@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Trace AEL obligations to observations from this invocation only."""
+from collections import Counter
 import csv
 from datetime import datetime, timezone
 import json
+import os
 import re
 from pathlib import Path
 import subprocess
@@ -200,7 +202,7 @@ def outcomes(output, label, names):
 
 def reference_counts(output):
     # Drop-in counterexamples may share an invariant, so check their multiplicity too.
-    for label, n in [("TLC rejected ", 135),
+    for label, n in [("TLC rejected ", 145),
                      ("TLC rejected ProtectedAdmission through FairShare", 1),
                      ("TLC rejected ProtectedAdmission through Priority", 1),
                      ("TLC rejected ProtectedAdmission through Reserve", 2),
@@ -222,7 +224,14 @@ def reference_counts(output):
     outcomes(output, "AuthorityRetry ", "RecoveredRegistry: DropTarget: FetchBoundary: WriteBoundary: ManagementOnly:")
     outcomes(output, "ForkRecovery: ", "LiveCut ReplayCut ParentBatch Prefix")
     outcomes(output, "Wake ", "IdleOnly: SingleOwner: CurrentAuthority: CompleteReplay: CurrentGrant: BoundIdentity:")
-    outcomes(output, "TLC rejected ", "Admission AllocationOrder BatchExpiry BranchExpiry Budget CommandReplay CounterRead DropIndexOwner ExpiryFloor Extended ForkOrder HistoryClock Outcome Portals Quorum RecoveryOrder RequestRecovery Retention Review SimpleWait Transaction Visibility")
+    outcomes(output, "TLC rejected ", "Admission AllocationOrder BatchExpiry BranchExpiry Budget CommandReplay CounterRead DropIndexOwner ExpiryFloor Extended ForkOrder HistoryClock Outcome Portals PortalView Quorum RecoveryOrder RequestRecovery Retention Review SimpleWait Transaction Visibility")
+    outcomes(output, "TLC rejected Rebind through ", "NoStalePortal Lifetime Revalidate")
+    outcomes(output, "TLC rejected PortalError through ", "Recovery FailureStage SimpleBoundary")
+    # Snapshot has separate mutations for external commits and private edits.
+    portal_view = Counter(line.removeprefix("TLC rejected PortalView through ")
+                          for line in output.splitlines() if line.startswith("TLC rejected PortalView "))
+    require(portal_view == {"Snapshot": 2, "Release": 1, "Lifetime": 1},
+            f"unexpected PortalView counterexamples: {portal_view}")
     for client, floor in [("sqlalchemy", 40), ("django", 29), ("active_record", 49),
                           ("drizzle", 27), ("prisma", 26)]:
         match = re.search(rf"^{client}: matched (\d+) PostgreSQL statements and errors\.$", output, re.M)
@@ -234,13 +243,16 @@ def reference_counts(output):
         require(count and f"{path.name}: matched {count} simple Query messages" in output,
                 f"missing transcript: {path}")
     counts = [int(n) for n in re.findall(r"^Ran (\d+) tests in ", output, re.M)]
-    require(len(counts) == 5 and all(n >= floor for n, floor in zip(counts, [27, 5, 47, 18, 7]))
+    require(len(counts) == 5 and all(n >= floor for n, floor in zip(counts, [27, 5, 47, 19, 7]))
             and output.splitlines().count("OK") == 5, f"incomplete PostgreSQL schedules: {counts}")
 
 
-def jdbc_witnesses(output):
+def protocol_witnesses(output):
     lines = output.splitlines()
     required = []
+    for server in ("PostgreSQL 18.7",):
+        required.append(f"{server}: unnamed extended cycles matched.")
+        required.append(f"{server}: unnamed extended controls rejected wrong rows, DataRow and response order.")
     for server in ("PostgreSQL 18.7", "M6 local"):
         required.append(f"{server}: pgJDBC startup and standalone application_name changes matched.")
         required.append(f"{server}: SET transaction, rollback and batch checked, 66 startup mutations rejected.")
@@ -314,7 +326,7 @@ def witnesses(stage, report, output):
             "direct_sql.jsonl: matched 73 simple Query messages, 58 scans and 17 negative controls on PostgreSQL 18.7.",
             "Matched 2 queries on 2 actual access paths at 7 visibility boundaries.",
         ]
-        required.extend(jdbc_witnesses(output))
+        required.extend(protocol_witnesses(output))
     elif stage == "stress":
         required = ["Blood " + mode + ":" for mode in ("guard", "asan", "tsan", "ubsan", "fuzz")]
     else:
@@ -333,7 +345,25 @@ def save(report):
     tmp.replace(REPORT)
 
 
-def run(mode):
+def stage_output(stage, revision, collect):
+    if collect:
+        # CI publishes a revision marker only after each command and tee succeed.
+        parts = ("engine", "models") if stage == "reference" else (stage,)
+        logs = []
+        for part in parts:
+            marker = REPORT.with_name(f"ci-{part}.revision")
+            require(marker.read_text().split() == [os.environ["GITHUB_RUN_ID"], revision],
+                    f"wrong run or revision for {part}")
+            logs.append(marker.with_suffix(".log").read_text())
+        return "\n".join(logs)
+    result = subprocess.run(["tools/verify", stage], text=True, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT)
+    print(result.stdout, end="", flush=True)
+    result.check_returncode()
+    return result.stdout
+
+
+def run(mode, *, collect=False):
     REPORT.parent.mkdir(parents=True, exist_ok=True)
     stages = ("reference", "stress", "independent")
     report = dict(started=datetime.now(timezone.utc).isoformat(), mode=mode, product="pending",
@@ -345,39 +375,52 @@ def run(mode):
     save(report)
     if mode == "inventory":
         return
+    failures = []
     for stage in stages if mode == "all" else stages[:1]:
+        if collect and stage == "independent" and not REPORT.with_name("ci-independent.log").exists():
+            # The extended job stops before independent checks if stress fails.
+            failures.append("independent checks did not run")
+            continue
         report["suites"][stage] = "running"
         save(report)
         try:
-            result = subprocess.run(["tools/verify", stage], text=True, stdout=subprocess.PIPE,
-                                    stderr=subprocess.STDOUT)
-            print(result.stdout, end="", flush=True)
-            result.check_returncode()
-            report.setdefault("observations", {})[stage] = witnesses(stage, report, result.stdout)
+            output = stage_output(stage, report["revision"], collect)
+            report.setdefault("observations", {})[stage] = witnesses(stage, report, output)
+            if stage == "reference":
+                comparison = json.loads(REPORT.with_name("compat.json").read_text())
+                require(comparison["revision"] == report["revision"] and comparison["mode"] == "calibration"
+                        and comparison["status"] == "completed" and comparison["product"] == "pending"
+                        and len(comparison["cases"]) == 781 and "client/pgjdbc-pool" in comparison["cases"]
+                        and set(comparison["cases"].values()) == {"matched"},
+                        "incomplete comparison evidence")
+                report["compatibility"] = comparison["suites"]
+                for case in report["invariants"].values():
+                    case["reference"] = "observed"
         except Exception as error:
             report["suites"][stage] = "failed"
+            failures.append(f"{stage}: {error}")
             report["failure"] = str(error)
             save(report)
-            raise
+            if not collect:
+                raise
+            continue
         report["suites"][stage] = "passed"
-        if stage == "reference":
-            comparison = json.loads(REPORT.with_name("compat.json").read_text())
-            require(comparison["revision"] == report["revision"] and comparison["mode"] == "calibration"
-                    and comparison["status"] == "completed" and comparison["product"] == "pending"
-                    and len(comparison["cases"]) == 781 and "client/pgjdbc-pool" in comparison["cases"]
-                    and set(comparison["cases"].values()) == {"matched"},
-                    "incomplete comparison evidence")
-            report["compatibility"] = comparison["suites"]
-            for case in report["invariants"].values():
-                case["reference"] = "observed"
         save(report)
+    if collect and os.environ.get("CHECKS_RESULT") != "success":
+        failures.append("verification group failed or skipped")
+    if failures:
+        report["failure"] = "; ".join(failures)
+        save(report)
+        raise ValueError(report["failure"])
     print(f"Reference evidence recorded in {REPORT}. Product acceptance pending.")
 
 
 if __name__ == "__main__":
     if len(sys.argv) in (2, 3) and sys.argv[1] == "before":
         print(json.dumps(before(*sys.argv[2:]), ensure_ascii=False, indent=2))
+    elif sys.argv[1:] == ["collect"]:
+        run("all", collect=True)
     elif len(sys.argv) == 2 and sys.argv[1] in ("inventory", "quick", "all"):
         run(sys.argv[1])
     else:
-        raise SystemExit("usage: tools/readiness before [operation|invariant]|inventory|quick|all")
+        raise SystemExit("usage: tools/readiness before [operation|invariant]|inventory|quick|all|collect")
