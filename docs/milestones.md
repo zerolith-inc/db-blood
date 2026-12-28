@@ -52,7 +52,7 @@
 
   **完了条件**　[並行操作](transaction-schedules.md)で、他の取引の未確定変更が見えず、自分の変更は読める。READ COMMITTEDでは次の文で他の取引の確定を観測でき、SAVEPOINTまでの巻き戻しと全体の中止を区別できる。
 
-  **確認結果**　`nix develop -c blood test --engine native -k transactions -k locks` で[取引の可視性](../pkg/transactions/transactions_tests.blood)、[実ファイル再起動と待機解除](../pkg/transactions/recovery_tests.blood)、[行・表の競合80組](../pkg/locks/modes_tests.blood)、[待機順と取消・循環](../pkg/transactions/conflict_tests.blood)を含む34件を確認しました。[KVでの実行範囲](transaction-schedules.md#bloodのkvで確認する範囲)とSQL接続の合格判定を分けています。
+  **確認結果**　`nix develop -c blood test --engine native -k transactions -k locks` で[取引の可視性](../pkg/transactions/transactions_tests.blood)、[実ファイル再起動と待機解除](../pkg/transactions/recovery_tests.blood)、[行・表の競合80組](../pkg/locks/modes_tests.blood)、[待機順と取消・循環](../pkg/transactions/conflict_tests.blood)を含む39件を確認しました。[KVでの実行範囲](transaction-schedules.md#bloodのkvで確認する範囲)とSQL接続の合格判定を分けています。
 
 - [ ] **M5　エンジンにSQLを直接渡して実行**
 
