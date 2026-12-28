@@ -1,7 +1,6 @@
 """Observe committed cuts without opening the live writer or repairing either store."""
+from contextlib import contextmanager
 from hashlib import sha256
-from http.server import BaseHTTPRequestHandler, HTTPServer
-from threading import Thread
 from pathlib import Path
 import runpy
 import shutil
@@ -56,6 +55,36 @@ def replace(root, port, path, data=None):
         compare(key, s3["request"](port, key)[0], data)
 
 
+@contextmanager
+def switch_on_get(root, port, selector, digest, replacement=None):
+    # The relay has read the dependency from S3 but has not returned it yet.
+    path = f"/zdb/database-v2/{selector.parent.name}/v2-{digest.hex()}"
+    switched = False
+
+    def respond(request, reply):
+        nonlocal switched
+        if request.command == "GET" and request.path == path and reply.status == 200:
+            replace(root, port, selector, replacement)
+            switched = True
+        return True
+
+    with s3["forwarding"](port, respond) as relay:
+        yield relay
+    compare("selector switched before dependency reply", switched, True)
+
+
+def interrupted_restore(root, port, selector, record, digest, target, replacement=None):
+    target.mkdir(mode=0o700)
+    before = target.stat().st_mtime_ns
+    with switch_on_get(root, port, selector, digest, replacement) as relay:
+        run = subprocess.run([sys.argv[1], "restore", *endpoint(relay), "--database-id",
+                              selector.parent.name, "--data-dir", target, "--token", record[-32:].hex()],
+                             capture_output=True, timeout=10)
+    compare("selector changed during GET", selector.read_bytes() if selector.exists() else None, replacement)
+    compare("stale restore", (run.returncode, run.stdout), (1, b""))
+    compare("untouched target", (target.stat().st_mtime_ns, list(target.iterdir())), (before, []))
+
+
 def sql(root, port):
     data = root / "plain"
     with local["running"](sys.argv[1], data, free_port()) as (_, conn):
@@ -103,7 +132,7 @@ def sql(root, port):
         selector = store / "selected-v2"
         conn.execute("CREATE TABLE items(id bigint PRIMARY KEY, label text)")
         server["insert"](conn, 1)
-        published(3)
+        prior = published(3)
         report(data, 3, port, 3, 3, stable=False)
     report(data, None)
     divergent = root / "divergent"
@@ -160,30 +189,17 @@ def sql(root, port):
         replace(root, port, path, original)
     report(data, 5, port, 5, 5)
 
-    # Change the selector only after serving the exact WAL for the first
-    # selection. An earlier second read cannot validate this observation.
-    class Switch(BaseHTTPRequestHandler):
-        def do_GET(self):
-            key = self.path.removeprefix("/zdb/")
-            code = 200 if (root / "store/zdb" / key).is_file() else 404
-            body, _ = s3["request"](port, key, status=code)
-            if key == prefix + "v2-" + record[108:140].hex():
-                replace(root, port, selector)
-            self.send_response_only(code)
-            self.send_header("ETag", '"token"')
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+    with switch_on_get(root, port, selector, record[108:140]) as relay:
+        report(data, 5, relay, 5, "unavailable", stable=False)
+        compare("WAL read before selector loss", selector.exists(), False)
 
-    with HTTPServer(("127.0.0.1", 0), Switch) as proxy:
-        worker = Thread(target=proxy.serve_forever, args=(.02,))
-        worker.start()
-        try:
-            report(data, 5, proxy.server_port, 5, "unavailable", stable=False)
-            compare("WAL read before selector loss", selector.exists(), False)
-        finally:
-            proxy.shutdown()
-            worker.join()
+    replace(root, port, selector, prior)
+    target = root / "retry"
+    interrupted_restore(root, port, selector, prior, prior[108:140], target, record)
+    compare("retry current selection", subprocess.check_output(
+        [sys.argv[1], "restore", *args, "--data-dir", target, "--token", token],
+        timeout=10, text=True), "restored 5\n")
+    report(target, 5, port, 5, 5)
 
 
 def checkpoint(root, port):
@@ -199,7 +215,12 @@ def checkpoint(root, port):
                                      timeout=10, text=True)
     database = "02" * 16
     data = root / "restored"
-    data.mkdir(mode=0o700)
+    store = root / "store/zdb/database-v2" / database
+    selector = store / "selected-v2"
+    record = selector.read_bytes()
+    # The final run digest immediately precedes the selector token.
+    interrupted_restore(root, port, selector, record, record[-64:-32], data)
+    replace(root, port, selector, record)
     command = [sys.argv[1], "restore", *endpoint(port), "--database-id", database,
                "--data-dir", data, "--token", output.split()[2]]
     compare("restore", subprocess.check_output(command, timeout=10, text=True), "restored 12\n")
@@ -221,8 +242,6 @@ def checkpoint(root, port):
     report(data, None, port)
     local_run.write_bytes(original)
     report(data, 12, port, 12, 12)
-    store = root / "store/zdb/database-v2" / database
-    record = (store / "selected-v2").read_bytes()
     run = store / ("v2-" + record[140:172].hex())
     original = run.read_bytes()
     replace(root, port, run)

@@ -132,8 +132,11 @@ mkdir -m 700 recovered &&
 ```
 
 Only start the recovered server after `restore` reports `restored POSITION`.
-A missing or changed selector, a missing dependency or a corrupt replay
-prevents recovery. Use a fresh empty directory after an interrupted restore.
+After fetching and replaying all dependencies, restore reads the selector
+again before writing to the target. A missing or changed selector, a missing
+dependency or a corrupt replay leaves the target empty. If publication
+advanced, check the new token with `archive-status` and retry. Keep the old
+writer fenced through startup. Use a fresh empty directory after an interrupted restore.
 Later local commits can be lost. The selector reports the last publication.
 Restore rechecks all referenced data. This loopback implementation does
 not authenticate storage clients or provide distributed writer fencing.

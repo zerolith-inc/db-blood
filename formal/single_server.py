@@ -22,7 +22,7 @@ free_port = local["free_port"]
 
 def model(root):
     shutil.copy(HERE / "SingleServer.tla", root)
-    for fault in ("none", "early", "rewind", "drop", "surplus"):
+    for fault in ("none", "early", "rewind", "drop", "surplus", "stale"):
         (root / "SingleServer.cfg").write_text(
             f'INIT Init\nNEXT Next\nINVARIANT Boundary Cases\nCONSTANT Fault = "{fault}"\n')
         run = subprocess.run(["tlc", "-workers", "1", "SingleServer"], cwd=root,
@@ -33,9 +33,10 @@ def model(root):
             compare("restore coverage", set(re.findall(
                 r'^<<"restored", (TRUE|FALSE), (\d+)>>$', run.stdout, re.M)),
                 {("TRUE", "1"), ("TRUE", "3"), ("FALSE", "1"), ("FALSE", "2"), ("FALSE", "3")})
+            compare("late publication", '<<"refused", 1, 2>>' in run.stdout, True)
         elif not run.returncode or "Invariant Boundary is violated." not in run.stdout:
             raise AssertionError((fault, run.stdout))
-    print("SingleServer: verified disk and selector cuts, rejected four faulty schedules.", flush=True)
+    print("SingleServer: verified disk and selector cuts, rejected five faulty schedules.", flush=True)
 
 
 def endpoint(port):
