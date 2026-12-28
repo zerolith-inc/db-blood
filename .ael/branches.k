@@ -4,12 +4,12 @@ import ael.impl
 
 ael.Requirement("branch_history") {
     title = "Time travel and comparison"
-    statement = "Read or fork any retained committed cut, pin a snapshot for later restoration and compare branch changes from their common ancestor."
+    statement = "Read or fork authorized retained committed cuts, pin snapshots for later restoration and compare authorized branch changes from their common ancestor within one protection scope."
 }
 
 ael.Component("branches") {
     title = "Branch lifecycle"
-    statement = "The branch catalog maps names to immutable identities, pinned ancestor versions and independent writable heads."
+    statement = "The branch catalog maps hierarchical names to immutable database-local identities, pinned ancestor versions and independent writable heads. Store the authority tree independently of fork history."
     uses = [ref.component("commit")]
     satisfies = [ref.requirement("fork_visibility"), ref.requirement("branch_history")]
     preserves = [ref.invariant("branch_cut"), ref.invariant("reachable_history"), ref.invariant("historical_views")]
@@ -25,7 +25,7 @@ ael.Invariant("branch_cut") {
     title = "Atomic fork boundary"
     statement = "A fork captures one committed parent version across rows, schema and indexes, including durable changes awaiting upload."
     scope = [ref.component("branches")]
-    description = "Resolve inherited versions at each ancestor cut. Writes on any branch stay private to that branch and its subsequent descendants."
+    description = "Resolve inherited versions at each immutable ancestor cut. Writes stay private to that branch and its subsequent descendants. Storage ancestry conveys no authority over another view, including a shared template."
 }
 
 ael.Invariant("reachable_history") {
@@ -37,7 +37,7 @@ ael.Invariant("reachable_history") {
 
 ael.State(ref.component("branches"), "catalog") {
     title = "Branch history roots"
-    statement = "Each root identifies a database, branch, committed version and all dependencies required to reconstruct the snapshot."
+    statement = "Each root identifies a DatabaseId, BranchId, committed version, protection scope and all dependencies required to reconstruct the snapshot. A named pin has its own SnapshotId."
     form = "store"
     persistence = "disk"
     concurrency = "mvcc"
@@ -57,56 +57,65 @@ ael.Operation(ref.component("branches"), "pin") {
     statement = "Create or release a durable named pin on a resolved cut in commit order. Restore by forking the pin into a fresh writable branch."
     writes = [ref.component("branches").state("catalog")]
     calls = [ref.component("commit").operation("publish")]
-    post = ["A snapshot has its own immutable ID and grant and survives source drop. Release rejects new statements against that ID. Already running statements, other roots and restored branches keep their pins."]
-    preserves = [ref.invariant("reachable_history")]
+    post = [
+        "Allocate a fresh immutable SnapshotId in the source database. Keep the source protection scope and a separate grant. Require a free snapshot name within that scope. Source drop or name reuse never redirects or invalidates the pin.",
+        "Release rejects new statements against that ID. Already running statements, other roots and restored branches keep their pins."
+    ]
+    preserves = [ref.invariant("protected_scope"), ref.invariant("reachable_history")]
 }
 
 ael.Operation(ref.component("branches"), "restore") {
     title = "Restore a named snapshot"
     statement = "Atomically branch from a durable snapshot into a new identity without moving any existing head or requiring the original source to remain live."
-    pre = ["Authorize the snapshot and destination in the same tenant and database. Resolve a live named pin."]
-    post = ["Publish the new name and pin its lineage together in commit order without copying the underlying database."]
+    pre = ["Authorize the live named pin and destination namespace in the same database and protection scope. Reject a different scope even with rights to both."]
+    post = ["Publish the new name and pin its lineage together in commit order without copying the underlying database. Preserve scope and masked origin, never grants or credentials."]
     errors = { conflict = "Reject a missing pin or occupied name without changing the catalog." }
     writes = [ref.component("branches").state("catalog")]
     calls = [ref.component("commit").operation("publish")]
-    preserves = [ref.invariant("branch_cut"), ref.invariant("reachable_history"), ref.invariant("historical_views")]
+    preserves = [ref.invariant("protected_scope"), ref.invariant("branch_cut"), ref.invariant("reachable_history"), ref.invariant("historical_views")]
 }
 
 ael.Operation(ref.component("branches"), "diff") {
     title = "Compare branch histories"
     statement = "Pin both endpoints and their latest shared lineage cut. Return each side's net schema and row changes relative to that base."
+    pre = ["Authorize both endpoints and the base in one database and protection scope. A physical common template does not permit a cross-customer comparison."]
     post = ["Identify all three versions. Omit reverted changes. Report both sides of divergent edits without applying either side."]
     calls = [ref.component("branches").operation("snapshot")]
     errors = { no_base = "Reject unrelated histories or an unavailable base without producing a partial comparison." }
-    preserves = [ref.invariant("reachable_history")]
+    preserves = [ref.invariant("protected_scope"), ref.invariant("reachable_history")]
 }
 
 ael.Operation(ref.component("branches"), "fork") {
     title = "Create writable branch"
     statement = "Fork publishes a fresh identity and pins its source snapshot together in the database commit order."
-    pre = ["Authorize the source and target in the same tenant and database. Resolve a live source identity and a retained committed cut."]
+    pre = [
+        "Authorize the live source ID, retained committed cut and destination namespace in one database. Ordinary forks must stay within the source protection scope.",
+        "Only explicit creation from an approved customer-free template cut may start a new customer scope. Never fork customer data into another scope even with rights on both sides."
+    ]
     post = [
         "Default to the source head at the fork's position in commit order. Never include tentative changes.",
         "A child can fork again. A descendant inherits the complete lineage bounded at every fork.",
+        "Persist source ID and cut independently of the authority parent. Publish a new BranchId with its scope and no inherited grants. For a template fork the new scope's visible history starts at creation.",
         "Do not copy the full database or wait for an object-store flush."
     ]
     errors = {
         unavailable_version = "Reject an expired or unreachable cut without creating a branch."
-        name_conflict = "Reject a duplicate live name without replacing its identity."
+        name_conflict = "Reject a duplicate live sibling name without replacing its identity or exposing hidden names."
     }
     reads = [ref.component("branches").state("catalog")]
     writes = [ref.component("branches").state("catalog")]
     calls = [ref.component("commit").operation("publish")]
-    preserves = [ref.invariant("branch_cut"), ref.invariant("reachable_history")]
+    preserves = [ref.invariant("protected_scope"), ref.invariant("branch_cut"), ref.invariant("reachable_history")]
 }
 
 ael.Operation(ref.component("branches"), "drop") {
     title = "Retire branch identity"
     statement = "Drop removes the branch name and rejects further commits against the retired identity."
-    post = ["Name reuse allocates a fresh identity. Keep data reachable through descendants and already pinned readers."]
+    pre = ["At retirement require a live unprotected identity. Reject main and all other protected branches without changing names, heads, deadlines or pins."]
+    post = ["Name reuse allocates a fresh identity. Keep data reachable through descendants, snapshots and already pinned readers. Retain their scope and authority parent identities even after parent retirement. Never attach them to a replacement by name."]
     writes = [ref.component("branches").state("catalog")]
     calls = [ref.component("commit").operation("publish")]
-    preserves = [ref.invariant("reachable_history")]
+    preserves = [ref.invariant("protected_scope"), ref.invariant("reachable_history")]
 }
 
 ael.Operation(ref.component("branches"), "checkpoint") {

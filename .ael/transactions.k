@@ -10,7 +10,7 @@ ael.Requirement("read_committed") {
 
 ael.Component("transactions") {
     title = "Transaction visibility"
-    statement = "Transactions bind to one tenant, database and branch identity and keep tentative changes private."
+    statement = "Transactions bind to one database, immutable scope and branch identity and keep tentative changes private."
     uses = [ref.component("commit"), ref.component("storage")]
     satisfies = [ref.requirement("read_committed"), ref.requirement("serializable"), ref.requirement("pg_isolation")]
     preserves = [ref.invariant("statement_view"), ref.invariant("atomic_batch"), ref.invariant("serial_execution"), ref.invariant("lock_compatibility")]
@@ -42,9 +42,9 @@ ael.Operation(ref.component("transactions"), "select") {
     statement = "Each live READ COMMITTED statement captures one branch view and overlays prior writes from the current transaction."
     calls = [ref.component("storage").operation("lookup")]
     reads = [ref.component("transactions").state("workspace")]
-    pre = ["The session is authorized for this tenant, database and immutable branch or named snapshot identity."]
+    pre = ["The session is authorized for this database, scope and immutable branch or named snapshot identity."]
     post = ["A concurrent commit after capture cannot change an ordinary SELECT already in progress."]
-    errors = { denied = "Reject cross-tenant access and retired session targets. A live snapshot ID is independent of the source branch. A pinned statement may finish after retirement." }
+    errors = { denied = "Reject cross-scope access and retired session targets. A live snapshot ID is independent of the source branch. A pinned statement may finish after retirement." }
     satisfies = [ref.requirement("read_committed")]
     preserves = [ref.invariant("statement_view")]
 }
