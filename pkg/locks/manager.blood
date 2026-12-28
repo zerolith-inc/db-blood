@@ -3,7 +3,7 @@ namespace locks
 @derive(Eq)
 priv struct Request { owner: u64, branch: u64, key: Vec<u8>, mode: Mode }
 priv struct Grant { request: Request, scope_id: u64, released: bool = false, written: bool = false }
-priv struct Wait { request: Request, xid: Option<u64> }
+priv struct Wait { request: Request, xid: Option<u64>, holders: Vec<u64> }
 
 pub struct Manager {
     priv held: Vec<Grant>,
@@ -83,18 +83,48 @@ priv fn position(m: Manager, request: Request) -> u64 {
     m.queue.len()
 }
 
+priv fn row(mode: Mode) -> bool {
+    mode is .KeyShare || mode is .Share || mode is .NoKeyUpdate || mode is .Update
+}
+
+// A row waiter acquires a tuple lock before waiting for the row holder.
+// Compatible tuple modes can proceed together. Derive ownership from the
+// live order so cancellation immediately promotes the next eligible waiter.
+priv fn owns_tuple(m: Manager, request: Request, at: u64) -> bool {
+    for i in 0..at {
+        if conflicts(request, m.queue[i].request) { return false }
+    }
+    true
+}
+
 priv fn blockers(m: Manager, request: Request, at: u64, xid: Option<u64>, include_queue: bool) -> Vec<u64> {
     if xid is .Some(holder) { return [holder] }
     let owners: Vec<u64> = []
-    for grant in m.held {
-        if conflicts(request, grant.request) { owners.push(grant.request.owner) }
-    }
+    let tuple = row(request.mode)
+    let waiting = false
     for i in 0..at {
-        // The head updater already owns the tuple lock while waiting
-        // on an XID. Followers cannot resolve a cycle by passing it.
-        if !include_queue && m.queue[i].xid.is_none() { continue }
-        if conflicts(request, m.queue[i].request) { owners.push(m.queue[i].request.owner) }
+        if !conflicts(request, m.queue[i].request) { continue }
+        waiting = true
+        // A granted tuple lock is a hard edge, even before RELEASE.
+        // Earlier requests still waiting for it are only queue edges.
+        if include_queue || (tuple && owns_tuple(m, m.queue[i].request, i)) {
+            owners.push(m.queue[i].request.owner)
+        }
     }
+    // Table requests compete with both grants and the queue. A tuple
+    // waiter cannot inspect a replacement row until it owns the tuple.
+    if tuple && waiting { return owners }
+    // An updater already asleep on a row only rechecks later compatible
+    // arrivals when its original blockers have released their grants.
+    let retry = tuple && at < m.queue.len() && m.queue[at].request.owner == request.owner
+    let original: Vec<u64> = []
+    for grant in m.held {
+        if !conflicts(request, grant.request) { continue }
+        let owner = grant.request.owner
+        owners.push(owner)
+        if retry && m.queue[at].holders.contains(owner) { original.push(owner) }
+    }
+    if !original.is_empty() { return original }
     owners
 }
 
@@ -139,9 +169,12 @@ pub fn Manager.acquire_in(mut m: Manager, owner: u64, branch: u64, key: Vec<u8>,
     let request = Request { owner, branch, key: key.clone(), mode }
     let oldest = std.u64.MAX
     let released: Option<u64> = .None
+    let contested = false
     for grant in m.held {
         if grant.request == request { return .Granted }
-        if mode is .Update && grant.request.mode is .Update && grant.scope_id < oldest && conflicts(request, grant.request) {
+        if !conflicts(request, grant.request) { continue }
+        contested = true
+        if mode is .Update && grant.request.mode is .Update && grant.scope_id < oldest {
             oldest = grant.scope_id
             released = .None
             if grant.released { released = .Some(grant.request.owner) }
@@ -149,23 +182,17 @@ pub fn Manager.acquire_in(mut m: Manager, owner: u64, branch: u64, key: Vec<u8>,
     }
     let at = position(m, request)
     let retry = at < m.queue.len() && m.queue[at].request.owner == owner
+    // Only a conflict on the row sends a new caller to the tuple queue.
+    // Once queued, retries retain their place even on a restored row.
+    if row(mode) && !retry && !contested {
+        m.held.push(.{ request: move request, scope_id })
+        return .Granted
+    }
     let xid: Option<u64> = .None
     if retry { xid = m.queue[at].xid }
-    let end = at
-    if xid.is_none() {
-        xid = released
-        for i in 0..at {
-            if !conflicts(request, m.queue[i].request) { continue }
-            xid = .None
-            // A restored row can be locked without waiting for an old
-            // XID. Fresh callers still conflict with every live grant.
-            if !retry && m.queue[i].xid.is_some() && blockers(m, request, 0, .None, false).is_empty() {
-                end = 0
-            }
-            break
-        }
-    }
-    let pending = blockers(m, request, end, xid, true)
+    let head = row(mode) && owns_tuple(m, request, at)
+    if xid.is_none() && head { xid = released }
+    let pending = blockers(m, request, at, xid, true)
     if pending.is_empty() {
         m.queue.retain { waiter => waiter.request.owner != owner }
         m.held.push(.{ request: move request, scope_id })
@@ -173,10 +200,13 @@ pub fn Manager.acquire_in(mut m: Manager, owner: u64, branch: u64, key: Vec<u8>,
     }
     if policy is .Nowait { return .Unavailable }
     if policy is .Skip { return .Skipped }
+    let holders: Vec<u64> = []
+    if head && xid.is_none() { holders = pending.clone() }
     if retry {
         m.queue[at].xid = xid
+        m.queue[at].holders = move holders
     } else {
-        let inserted = try m.queue.insert(at, Wait { request: move request, xid })
+        let inserted = try m.queue.insert(at, Wait { request: move request, xid, holders: move holders })
         assert inserted is .Ok(_)
     }
     // A retry may be the first time a replacement holder forms a cycle.
