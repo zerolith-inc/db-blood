@@ -133,6 +133,7 @@ impl.Bind(ref.flow("portal_cases")) {
         impl.file("formal/Extended.tla", purpose = "Check one Boolean write across Flush, Simple Query SET in an explicit transaction, empty Parse and the switch to Simple Query before and after implicit Execute."),
         impl.file("formal/Extended.cfg", purpose = "Require preserved staged writes and publication only at a successful boundary."),
         impl.file("pkg/transactions/portal_tests.blood", purpose = "Check committed and private prefixes, reader release and savepoint scope."),
+        impl.file("pkg/transactions/portal_retry_tests.blood", purpose = "Resume a waiting portal with its bound view and commit both later private statements."),
         impl.file("pkg/executor/cycle_entry_tests.blood", purpose = "Prevent direct Simple Query submission from publishing an implicit Execute before Sync."),
         impl.file("pkg/executor/portal_wait_tests.blood", purpose = "Exercise indexed Bind after a DDL wait, resume and cancellation."),
         impl.file("formal/PortalError.tla", purpose = "One explicit transaction and one unnamed portal across Parse, Bind and Execute failures, repeated Sync and recovery."),
