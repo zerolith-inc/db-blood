@@ -44,7 +44,11 @@ ael.Flow("key_order_cases") {
 }
 
 impl.Bind(ref.invariant("key_boundaries")) {
-    verified_by = [impl.file("formal/KeyOrder.lean", purpose = "Prove reversible int2 and bytea framing and comparison with arbitrary suffixes for the reference codec.")]
+    verified_by = [
+        impl.file("formal/KeyOrder.lean", purpose = "Prove reversible int2 and bytea framing and comparison with arbitrary suffixes for the reference codec."),
+        impl.file("pkg/keys/codec_tests.blood", purpose = "Check typed framing, order, NULL placement, suffixes and malformed inputs across five field types."),
+        impl.file("pkg/keys/group_tests.blood", purpose = "Compare complete leading groups and range endpoints before and after local WAL replay and compaction.")
+    ]
     unverified = [
         impl.Gap { reason = "Validate production codecs, operator classes, collation versions and physical range bounds on Blood." },
         impl.Gap { reason = "Run the SQL probes against actual candidate index and sequential scans, including after storage transitions." }

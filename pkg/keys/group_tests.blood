@@ -1,0 +1,142 @@
+namespace keys
+
+priv fn scan(index: std.BTreeMap<Vec<u8>, i32>, bounds: Group) -> Vec<i32> {
+    let hi: std.Bound<Vec<u8>> = match bounds.upper {
+        .Some(key) => .Excluded(key.clone()),
+        .None => .Unbounded,
+    }
+    let ids: Vec<i32> = []
+    index.for_each_range(.Included(bounds.lower.clone()), hi) { _, id => ids.push(id) }
+    ids
+}
+
+priv fn example() -> (Vec<Column>, Vec<Vec<Value>>) {
+    // docs/key-order.md: n ASC, b DESC NULLS LAST, id ASC.
+    let columns: Vec<Column> = [
+        .{ kind: .Int2 }, .{ kind: .Bytea, desc: true, nulls: .Last }, .{ kind: .Int4 },
+    ]
+    let rows: Vec<Vec<Value>> = [
+        [.Null, .Null, .Int4(1)],
+        [.Int2(-32768), .Bytea([255]), .Int4(2)],
+        [.Int2(-1), .Bytea([0]), .Int4(3)],
+        [.Int2(0), .Bytea([]), .Int4(4)],
+        [.Int2(0), .Bytea([0]), .Int4(5)],
+        [.Int2(0), .Bytea([0, 0]), .Int4(6)],
+        [.Int2(0), .Bytea([255]), .Int4(7)],
+        [.Int2(0), .Null, .Int4(8)],
+        [.Int2(0), .Bytea([0]), .Int4(9)],
+        [.Int2(32767), .Bytea([]), .Int4(10)],
+    ]
+    (columns, rows)
+}
+
+test "the PostgreSQL k_order example retains duplicates and excludes whole endpoint groups" {
+    let (columns, rows) = example()
+    let index: std.BTreeMap<Vec<u8>, i32> = std.BTreeMap.new()
+    for row in rows {
+        let key = encode(columns, row)?
+        let tuple = decode(columns, key)?
+        assert tuple.values == row
+        assert tuple.size == key.len()
+        let .Int4(id) = row[2] else { fail Error.InvalidKey }
+        index.insert(key, id)
+    }
+    let all = scan(index, group(columns, [])?)
+    assert all == [2, 3, 7, 6, 5, 9, 4, 8, 10, 1]
+    all.reverse()
+    assert all == [1, 10, 8, 4, 9, 5, 6, 7, 3, 2]
+    assert scan(index, group(columns, [.Int2(0)])?) == [7, 6, 5, 9, 4, 8]
+    assert scan(index, group(columns, [.Int2(0), .Bytea([0])])?) == [5, 9]
+    assert scan(index, group(columns, [.Int2(0), .Bytea([])])?) == [4]
+    assert scan(index, group(columns, [.Int2(0), .Null])?) == [8]
+    // b < 0000 skips the entire DESC endpoint and stops before NULL.
+    let endpoint = group(columns, [.Int2(0), .Bytea([0, 0])])?
+    let .Some(lower) = endpoint.upper else { fail Error.InvalidKey }
+    let stop = group(columns, [.Int2(0), .Null])?
+    assert scan(index, .{ lower, upper: .Some(stop.lower) }) == [5, 9, 4]
+}
+
+test "a complete leading tuple bounds every suffix including FF and leaves it unread" {
+    let columns: Vec<Column> = [
+        .{ kind: .Int2, nulls: .First }, .{ kind: .Bytea, desc: true, nulls: .Last },
+    ]
+    assert (try group(columns, [.Null, .Null, .Null])) is .Err(Error.InvalidKey)
+    let leading: Vec<Value> = [.Int2(32767), .Bytea([0])]
+    let bounds = group(columns, leading)?
+    assert bounds.lower == [1, 255, 255, 1, 254, 255, 255]
+    assert bounds.upper == .Some([1, 255, 255, 1, 255])
+    let .Some(end) = bounds.upper else { fail Error.InvalidKey }
+    assert end == encode(columns, [.Int2(32767), .Bytea([])])?
+    let tails: Vec<Vec<u8>> = [[], [0], [255], [255, 255, 0], [255, 255, 255]]
+    for tail in tails {
+        let key = bounds.lower.clone()
+        key.push_bytes(tail)
+        assert bounds.lower <= key && key < end
+        let decoded = decode(columns, key)?
+        assert decoded.values == leading
+        assert std.bytes.eq(key[decoded.size..], tail)
+    }
+    let n = group(columns, [.Int2(32767)])?
+    assert n.upper == .Some([2])
+    assert encode(columns, [.Null, .Null])? < n.lower
+}
+
+priv fn stored_ids(db: branches.Database, reader: u64, columns: Vec<Column>, bounds: Group)
+    -> Vec<i32> fails { Error, branches.Error } {
+    let ids: Vec<i32> = []
+    for row in db.scan(reader, bounds.lower, bounds.upper)? {
+        let tuple = decode(columns, row.key)?
+        if tuple.size != row.key.len() { fail Error.Corrupt }
+        let .Int4(id) = tuple.values[2] else { fail Error.Corrupt }
+        ids.push(id)
+    }
+    ids
+}
+
+@tag("live")
+test "the k_order interval survives WAL replay, checkpoint and shadowed entry collection" {
+    provide { std.sys.Host, commit.Silent } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("runs")?
+        std.sys.Fs.make_dir_all(path)?
+        let (columns, rows) = example()
+        let entries: Vec<types.Change> = []
+        for row in rows {
+            entries.push(.{ key: encode(columns, row)?, value: .Some([]) })
+        }
+        for step in 0..3u64 {
+            let mode: commit.Mode = if step == 0 { .Create } else { .Recover }
+            let db = branches.Database.open(path, mode, .{ bytes: [1; 16] }, .{ bytes: [2; 16] })?
+            defer branches.Database.close(move db)
+            if step == 0 {
+                let old = encode(columns, [.Int2(0), .Bytea([0]), .Int4(11)])?
+                let _ = db.apply(1, .Write { branch: 0, changes: [.{ key: old.clone(), value: .Some([]) }] })?
+                entries.push(.{ key: old, value: .None })
+                let _ = db.apply(2, .Write { branch: 0, changes: entries.clone() })?
+            }
+            let reader = db.acquire(90000, .Branch { id: 0, at: .Head })?
+            assert stored_ids(db, reader, columns, group(columns, [])?)? == [2, 3, 7, 6, 5, 9, 4, 8, 10, 1]
+            assert stored_ids(db, reader, columns, group(columns, [.Int2(0)])?)? == [7, 6, 5, 9, 4, 8]
+            assert stored_ids(db, reader, columns, group(columns, [.Int2(0), .Bytea([0])])?)? == [5, 9]
+            let endpoint = group(columns, [.Int2(0), .Bytea([0, 0])])?
+            let .Some(lower) = endpoint.upper else { fail Error.InvalidKey }
+            let stop = group(columns, [.Int2(0), .Null])?
+            assert stored_ids(db, reader, columns, .{ lower, upper: .Some(stop.lower) })? == [5, 9, 4]
+            db.finish(reader)?
+            if step == 1 { let _ = db.apply(90000, .Checkpoint)? }
+        }
+    }
+}
+
+test "the exclusive upper bound of a leading integer never includes the adjacent group" {
+    let columns: Vec<Column> = [.{ kind: .Int2 }, .{ kind: .Bytea }]
+    let index: std.BTreeMap<Vec<u8>, i32> = std.BTreeMap.new()
+    for n in [-257i16, -256, -255, -1, 0, 1, 255, 256, 257] {
+        index.insert(encode(columns, [.Int2(n), .Bytea([])])?, n.to_i32())
+    }
+    for n in [-257i16, -256, -1, 0, 255, 256] {
+        let bounds = group(columns, [.Int2(n)])?
+        assert scan(index, bounds) == [n.to_i32()]
+    }
+}
