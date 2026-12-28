@@ -1,11 +1,14 @@
 """Observe foreground grants by durable write order on the local SQL server."""
 from contextlib import ExitStack, closing, contextmanager
+import http.client
+import json
 import os
 from pathlib import Path
 import runpy
 import select
 import signal
 import socket
+import subprocess
 import sys
 import tempfile
 import time
@@ -25,6 +28,47 @@ def stopped(proc):
         yield
     finally:
         proc.send_signal(signal.SIGCONT)
+
+
+@contextmanager
+def stepping(proc):
+    # Pause after every socket write so verifier scheduling cannot
+    # change how much of the protected burst runs before an observation.
+    gate = Path(os.environ["ZEROLITH_STATE_DIR"]) / "step"
+
+    def until(*sockets):
+        for _ in range(100):
+            if ready := select.select(sockets, [], [], 0)[0]:
+                return ready
+            proc.send_signal(signal.SIGCONT)
+            check(os.WIFSTOPPED(os.waitpid(proc.pid, os.WUNTRACED)[1]), True)
+        raise AssertionError("no response in 100 sends")
+
+    with stopped(proc):
+        gate.touch()
+        try:
+            yield until
+        finally:
+            gate.unlink()
+
+
+@contextmanager
+def during_burst(proc, cut, count):
+    database = workspace["api"]("GET", "/v1/context", 200)["database"]
+    with closing(http.client.HTTPConnection("localhost", timeout=5)) as conn:
+        with stepping(proc) as until:
+            yield until
+            # Queue the CLI's GET before resuming. The operator serves it
+            # alongside the next grant, regardless of verifier scheduling.
+            conn.sock = socket.socket(socket.AF_UNIX)
+            conn.sock.settimeout(5)
+            conn.sock.connect(os.environ["ZEROLITH_ADMIN_SOCKET"])
+            conn.request("GET", f"/v1/databases/{database}/history")
+        with conn.getresponse() as response:
+            check(response.status, 200)
+            delta = json.load(response)["cut"] - cut
+            if not 0 < delta < count:
+                raise AssertionError(("expected a cut during the burst", delta, count))
 
 
 def burst(stack, conn, start, count):
@@ -68,23 +112,81 @@ def cancel_queued(proc, main, work):
             queries = ("INSERT INTO items VALUES (4,'cancelled')",
                        "COMMIT" if explicit else "INSERT INTO items VALUES (5,'next')")
             cut = cli("history")["cut"]
-            with stopped(proc):
+            with during_burst(proc, cut, 60) as until:
                 sock.sendall(b"".join(frames["message"](b"Q", frames["string"](sql)) for sql in queries))
                 drain = burst(stack, main, 200 if explicit else 100, 60)
-            check(select.select([main.pgconn.socket], [], [], 5)[0], [main.pgconn.socket])
-            with stopped(proc):
+                check(until(main.pgconn.socket), [main.pgconn.socket])
                 check(select.select([sock], [], [], 0)[0], [])
                 cancel = local["send_cancel"](stack, work)
-            local["cancel_eof"](cancel)
-            # Cancellation must finish while main is still taking grants.
-            check(cut < cli("history")["cut"] < cut + 60, True)
-            check(frames["receive"](reader), (b"E", [b"C57014"]))
-            check(frames["receive"](reader), (b"Z", b"E" if explicit else b"I"))
+                until(sock)
+                local["cancel_eof"](cancel)
+                check(frames["receive"](reader), (b"E", [b"C57014"]))
+                check(frames["receive"](reader), (b"Z", b"E" if explicit else b"I"))
             check(frames["receive"](reader), frames["complete"]("ROLLBACK" if explicit else "INSERT 0 1"))
             check(frames["receive"](reader), (b"Z", b"I"))
             drain()
             check(work.execute("SELECT * FROM items ORDER BY id").fetchall(),
                   [(1, "base"), (2, "keep"), (5, "next")])
+
+
+def history_turns(proc, connect, rival, live, a):
+    cut = workspace["catalog"]()["main"]["head"]
+    history = f"history:0:{cut}"
+    cli("branch", "create", history, "--from", "main")
+    pin = cli("snapshot", "create", "saved", "--from", "main")["id"]
+    reader = connect(f"history:{a}:{a}")
+
+    def contest(view, view_first, previous=rival):
+        # A live and historical connection to A share one turn. B must
+        # yield to protected A after winning, and win after live A.
+        query = workspace["client"]["SELECT"]
+        local["query"](previous, query, [workspace["client"]["BASE"]])
+        with stepping(proc) as until:
+            for conn in (view, rival):
+                conn.pgconn.send_query(query.encode())
+            check(until(view.pgconn.socket, rival.pgconn.socket),
+                  [(view if view_first else rival).pgconn.socket])
+        for conn in (view, rival):
+            local["completion"](conn, [workspace["client"]["BASE"]], "IDLE")
+
+    contest(connect("name:" + history), False)
+    contest(connect(f"snapshot:{pin}:{cut}"), False)
+    contest(connect(history), True)
+    contest(reader, True)
+    contest(reader, False, previous=live)
+    cli("branch", "unprotect", "A")
+    contest(reader, False)
+    cli("branch", "protect", "A")
+    contest(reader, True)
+
+
+def expired_waiter(proc, stack, connect, main):
+    cli("branch", "create", "locked", "--from", "main")
+    holder, waiter = connect("locked"), connect("locked")
+    spare_id = cli("branch", "create", "spare", "--from", "main")["id"]
+    spare = connect("spare")
+    local["query"](holder, "BEGIN; UPDATE items SET label='held' WHERE id=2",
+                   [{"tag": "BEGIN"}, {"tag": "UPDATE 1"}], "INTRANS")
+    ttl = cli("branch", "ttl", "locked", "--seconds", "2")
+    # Two spare grants and possibly one retirement also advance the cut.
+    with during_burst(proc, ttl["version"] + 2, 12) as until:
+        waiter.pgconn.send_query(b"UPDATE items SET label='private' WHERE id=1; DELETE FROM items")
+        until(waiter.pgconn.socket)
+        prefix = local["next_result"](waiter, time.monotonic() + 5, "missing suspended prefix")
+        check((prefix.command_status, waiter.pgconn.is_busy()), (b"UPDATE 1", True))
+        # The older waiter retries before spare wins. Keep one more
+        # spare Query ready so there is no idle poll before main arrives.
+        drain_spare = burst(stack, spare, 50, 2)
+        until(spare.pgconn.socket)
+        drain = burst(stack, main, 60, 12)
+        until(main.pgconn.socket)
+        check(time.time() < ttl["expires_at"], True)
+        time.sleep(ttl["expires_at"] - time.time() + .05)
+        until(waiter.pgconn.socket)
+        workspace["revoked"](local["next_result"](waiter, time.monotonic() + 5, "blocked expiry"))
+    drain_spare()
+    drain()
+    check(writes(ttl["version"]), [spare_id] * 2 + [0] * 12)
 
 
 def exercise(root):
@@ -94,7 +196,11 @@ def exercise(root):
         directory.mkdir(mode=0o700)
     os.environ.update(ZEROLITH_ADMIN_SOCKET=str(root / "operator.sock"), ZEROLITH_STATE_DIR=str(state))
     port = local["free_port"]()
-    with local["running"](sys.argv[1], data, port) as (proc, main), ExitStack() as stack:
+    library = root / "admission_send.so"
+    source = Path(__file__).with_name("admission_send.c")
+    subprocess.run([os.environ["BLOOD_CC"], "-shared", "-fPIC", source, "-o", library], check=True)
+    env = dict(LD_PRELOAD=str(library), TEST_STEP=str(state / "step"))
+    with local["running"](sys.argv[1], data, port, **env) as (proc, main), ExitStack() as stack:
         def connect(name):
             return stack.enter_context(closing(psycopg.connect(workspace["dsn"](port, name), autocommit=True)))
 
@@ -107,6 +213,9 @@ def exercise(root):
         left, right = connect("A/job"), connect("B/job")
 
         cli("branch", "create", "queued", "--from", "main")
+
+        history_turns(proc, connect, one, many[0], a)
+        expired_waiter(proc, stack, connect, main)
 
         # A locked protected Query cannot consume every grant. The first
         # work write must finish while the holder is still in its transaction.
@@ -174,4 +283,4 @@ def exercise(root):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exercise(Path(tmp))
-    print("Local SQL: protected branch turns, spare work, cancellation and queued expiry checked.")
+    print("Local SQL: protected live and historical turns, spare work, cancellation, queued and blocked expiry checked.")

@@ -66,6 +66,7 @@ ael.Flow("protected_branch_cases") {
         ael.Step(ref.component("control").operation("preview")) { action = "Require current authority on both endpoints and their base. Preview a same-scope peer transfer. Reject either masked endpoint, B and shared main before exposing the comparison." },
         ael.Step(ref.component("control").operation("approve")) { action = "Approve A/staging into A exactly once. Also admit an authorized same-scope peer target and an unprotected A without changing the boundary. Refuse B and main as targets even with both grants. Change a reviewed target and restore its value. Refuse stale approval and masked descendants after restore. Leave rows, sequence and audit untouched on denial." },
         ael.Step(ref.component("control").operation("admit")) { action = "Keep A and B eligible while A opens more sessions. Check bounded turn-taking by protected branch at shared grants, separate recovery and cancellation progress, then work admission as protected demand clears." },
+        "Share a protected branch turn between live and historical sessions on its immutable ID, including main. Recheck protection on existing connections. Neither an independent snapshot nor a work branch named after a history selector inherits that priority.",
         ael.Step(ref.component("control").operation("export_branch")) { action = "Pin A before a concurrent edit. Export that version alone. Repeat after masking. Revoke before release and require no artifact. Distinguish portable export from a snapshot or a disaster backup." },
         ael.Step(ref.component("control").operation("import_branch")) { action = "Remove source storage. Import into a new database, compare schema, rows, both scan plans and next sequence allocation, and refuse old credentials. Keep an imported masked view masked and reject its use in reviews. Reject altered bytes and overwrite. Crash before publication and after commit before reply, then reopen and retry twice." }
     ]
@@ -92,6 +93,7 @@ impl.Bind(ref.flow("protected_branch_cases")) {
         impl.file("formal/vectors/legacy_stores.json", purpose = "Retain two acknowledged pre-release stores with different tenant IDs and the same database ID."),
         impl.file("formal/ProtectedAdmission.tla", purpose = "Interleave grants to two protected branches, spare work, recovery and cancellation."),
         impl.file("formal/ProtectedAdmission.cfg", purpose = "Select the finite admission model and its checks."),
+        impl.file("formal/admission_send.c", purpose = "Separate actual socket writes to observe which of two ready sessions received the first reply."),
         impl.file("formal/protected_admission.py", purpose = "Compare durable SQL write order for one pipelined and four independently connected sessions on two protected branches. Exclude a lock waiter and check protection changes on existing sessions."),
         impl.file("formal/negative/rules.py", purpose = "Reject session-biased service and blocked recovery or cancellation.")
     ]
