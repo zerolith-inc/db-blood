@@ -48,7 +48,7 @@ python3 -I wake.py
 python3 -I register.py
 
 # Keep TLC state, crash traces and generated modules out of the checkout.
-for model in Visibility Transaction AllocationOrder SavepointWaiters Retention Extended Portals ForkOrder RecoveryOrder Quorum Admission Review Budget Outcome ForkRecovery AuthorityRetry; do
+for model in Visibility Transaction AllocationOrder CounterRead SavepointWaiters Retention Extended Portals ForkOrder RecoveryOrder Quorum Admission Review Budget Outcome ForkRecovery AuthorityRetry; do
     cp "$model.tla" "$model.cfg" "$work"
     (
         cd "$work"
@@ -62,6 +62,13 @@ done
 for witness in early late reverse reuse 'durable retry' conflict; do
     grep -Fxq "\"$witness\"" "$work/AllocationOrder.log" || {
         echo "Missing AllocationOrder witness: $witness" >&2
+        exit 1
+    }
+done
+
+for witness in 'active observer' 'aborted observer' 'covered deletion' 'covered update' 'adjacent change' 'exclusive end' 'earlier snapshot' 'intermediate snapshot'; do
+    grep -Fxq "\"$witness\"" "$work/CounterRead.log" || {
+        echo "Missing CounterRead witness: $witness" >&2
         exit 1
     }
 done
