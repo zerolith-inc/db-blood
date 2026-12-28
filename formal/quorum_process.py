@@ -125,6 +125,30 @@ def restart(stack, root, member, traffic):
     return Member(stack, root, member.number, traffic, recover=True)
 
 
+def failed_head(stack, root, traffic):
+    """Lose the deciding member's head replacement after the WAL append."""
+    one, _, three = start_at_a(stack, root, traffic)
+    vote = three.send("follow " + one.send("propose 1 B"))
+    request = one.send(three.send(one.send("publish " + vote)))
+    require(request.split()[0], "decide")
+    head, = (root / "3").glob("log-*/head")
+    saved = head.with_name("before")
+    head.rename(saved)
+    head.mkdir()
+    try:
+        decision = three.send(request)
+    finally:
+        head.rmdir()
+        saved.rename(head)
+    require(decision, "unknown")
+    require(one.send(decision), "unknown")
+    three = restart(stack, root, three, traffic)
+    require(three.send("publication"), "2")
+    denied(one.serve("fresh", three)[0])
+    require(accepted(one.serve("publish " + three.send("inspect"), three)[0]), ["A", "B"])
+    require(accepted(one.serve("fresh", three)[0]), ["A", "B"])
+
+
 def large_history(stack, root, traffic):
     """A full-history vote and its challenge must survive arbitrary pipe reads."""
     one, two, three = start_at_a(stack, root, traffic)
@@ -366,6 +390,10 @@ if __name__ == "__main__":
         traffic["large-history"] = []
         with tempfile.TemporaryDirectory() as root, ExitStack() as stack:
             large_history(stack, Path(root) / "large", traffic["large-history"])
+        active = dict(schedule="failed-head")
+        traffic["failed-head"] = []
+        with tempfile.TemporaryDirectory() as root, ExitStack() as stack:
+            failed_head(stack, Path(root) / "fault", traffic["failed-head"])
         active = dict(schedule="check")
         check(runs)
     except Exception as error:
