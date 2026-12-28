@@ -84,6 +84,7 @@ impl.Bind(ref.component("transactions")) {
 
 impl.Bind(ref.invariant("statement_view")) {
     verified_by = [
+        impl.file("pkg/transactions/allocation_tests.blood", purpose = "Keep private locator reservations disjoint from concurrent exclusive edits, including rollback and publication."),
         impl.file("pkg/transactions/transactions_tests.blood", purpose = "Hold a statement reader through publication and reclamation, then refresh it. Check private changes and tombstones."),
         impl.file("formal/Transaction.tla", purpose = "Check FreshStart, StableCut and StatementView across interleaved statement reads and writer steps."),
         impl.file("formal/Transaction.cfg", purpose = "Enable FreshStart, StableCut and StatementView during model checking.")
@@ -93,6 +94,7 @@ impl.Bind(ref.invariant("statement_view")) {
 
 impl.Bind(ref.invariant("atomic_batch")) {
     verified_by = [
+        impl.file("pkg/transactions/allocation_tests.blood", purpose = "Keep private locator reservations disjoint from concurrent exclusive edits, including rollback and publication."),
         impl.file("pkg/transactions/transactions_tests.blood", purpose = "Check multi-key publication, savepoint rollback and lock lifetime on the branch KV engine."),
         impl.file("pkg/transactions/recovery_tests.blood", purpose = "Reopen a local database after a fork during a tentative two-key update. Check both branches and discard an unfinished writer."),
         impl.file("pkg/transactions/commit_tests.blood", purpose = "Cut a two-key transaction around WAL append and sync. Check fencing, refusal of a retry and two recoveries of the complete batch."),
@@ -152,6 +154,7 @@ ael.Operation(ref.component("transactions"), "allocate") {
 
 impl.Bind(ref.invariant("serial_execution")) {
     verified_by = [
+        impl.file("pkg/transactions/allocation_tests.blood", purpose = "Prevent locator ordering from contradicting a serializable read of an absent row."),
         impl.file("pkg/transactions/conflict_tests.blood", purpose = "Keep dependencies from locking reads across rollback to savepoint."),
         impl.file("pkg/transactions/transactions_tests.blood", purpose = "Compare repeatable read with serializable writers after both scan an empty range."),
         impl.file("formal/postgres/query_oracles.py", purpose = "依存に整合する直列順があるときだけ全件確定する。")
