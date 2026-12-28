@@ -77,6 +77,7 @@ impl.Bind(ref.invariant("sql_observations")) {
         impl.file("formal/DataRow.lean", purpose = "Prove the four-byte length and field payload round trip, preserving NULL, empty data and arbitrary trailing bytes."),
         impl.file("pkg/pgwire/frontend_tests.blood", purpose = "Consume one complete frontend frame and preserve later messages across partial reads and recoverable Query errors."),
         impl.file("pkg/pgwire/reply_tests.blood", purpose = "Compare Simple Query wire bytes, field origins, NULL lengths, error fields and prefix-only output during waits with one final ReadyForQuery."),
+        impl.file("pkg/executor/drop_index_tests.blood", purpose = "Replay PostgreSQL 18.7 DROP INDEX tags, SQLSTATE, identity replacement and concurrent name resolution. Reject unsupported DropStmt clauses."),
         impl.file("pkg/executor/origin_tests.blood", purpose = "Check source table OIDs and column numbers against regclass after ALTER, rollback and restart."),
         impl.file("pkg/executor/width_tests.blood", purpose = "Exercise physical row width, alignment, NULL bitmap, compression and external values at the pinned heap limits."),
         impl.file("pkg/executor/namespace_tests.blood", purpose = "Reject implicit catalog collisions before publication, excessive columns and mismatched operator types at their source."),
@@ -106,6 +107,7 @@ impl.Bind(ref.invariant("sql_observations")) {
 
 impl.Bind(ref.invariant("index_equivalence")) {
     verified_by = [
+        impl.file("pkg/executor/drop_index_tests.blood", purpose = "Check rollback scan bounds, inherited posting removal after restart, table locking and independent index replacement on a fork."),
         impl.file("pkg/executor/planning_tests.blood", purpose = "Choose a visible index for equality and trace its real bounds across rollback and two reads of the same transaction."),
         impl.file("pkg/executor/publication_tests.blood", purpose = "Exercise both physical indexes after concurrent backfill and check atomic rejection of an oversized key."),
         impl.file("pkg/executor/index_size_tests.blood", purpose = "Check PostgreSQL compressed and uncompressed B-tree boundaries, diagnostic names, rollback and backfill retry."),
