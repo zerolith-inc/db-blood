@@ -1,4 +1,9 @@
-"""The same unnamed libpq and protocol 3.0 workload on two disposable servers."""
+"""One unnamed protocol 3.0 case per fresh connection, with a separate libpq observer.
+
+The transcript steps share session and database state. For example, parse_analysis
+creates and populates t before bind_casts, and portal_lifetime leaves a DELETE
+open for the observer to check after Terminate.
+"""
 from contextlib import closing, contextmanager
 import os
 from pathlib import Path
@@ -770,6 +775,11 @@ def scenario(dsn, reference):
             conn.finish()
         readback(observer, BASE + [["3", "猫"]])
         execute(observer, "SELECT * FROM views ORDER BY k", dict(tag="SELECT 2", fields=FIELDS, rows=BASE))
+        # A snapshot read can still see both rows while the DELETE holds their locks.
+        observer.send_query(b"UPDATE views SET v='released'")
+        local["completion"](other, [{"tag": "UPDATE 2"}], "IDLE")
+        execute(observer, "SELECT * FROM views ORDER BY k",
+                dict(tag="SELECT 2", fields=FIELDS, rows=[["1", "released"], ["2", "released"]]))
 
 
 if __name__ == "__main__":

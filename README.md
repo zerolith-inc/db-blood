@@ -1,6 +1,6 @@
 # Zerolith DB
 
-[実装マイルストーン](docs/milestones.md) · [Phase 1 確認用仕様（日本語）](docs/phase-1.md) · [PostgreSQL互換性の詳細と実測例](docs/postgres-compatibility.md) · [実装前の検証範囲と境界例](docs/verification-map.md)
+[Implementation milestones](docs/milestones.md) · [Phase 1 specification](docs/phase-1.md) · [PostgreSQL compatibility and examples](docs/postgres-compatibility.md) · [Verification scope and edge cases](docs/verification-map.md)
 
 Zerolith DB is a self-hosted, branchable PostgreSQL-compatible database project in **Blood**.
 The [branchable KV engine](docs/branch-kv.md) supports atomic batches, historical reads,
@@ -74,7 +74,7 @@ A client can cancel a lock wait. Uninterrupted computation still runs to
 completion on the event loop. TLS, branch credentials and the management
 CLI remain separate acceptance targets.
 
-Before changing behavior, [choose the counterexample and enable the local Git hook](docs/preflight.md#実装に入る前に).
+Before changing behavior, [choose the counterexample and enable the local Git hook](docs/preflight.md#before-implementation).
 The [db-verification skill](.agents/skills/db-verification/SKILL.md) walks through the same process for agents.
 
 The [Blood workspace](workspace.blood) includes the root executable and `pkg/*`.
@@ -94,7 +94,7 @@ The release build checks every field against the Lean output.
 | `tools/verify branches` | [Branch KV](docs/branch-kv.md) against eager copies, generated histories, process kills, compound faults, checkpoint reuse and damage. Also runs in `kv`. |
 | `tools/verify kv` | [Local store](docs/verification-tools.md) — TLC-generated crash schedules, native trace validation, SimDisk replay, damaged logs and Lean revision lookup. Also runs in `blood`. |
 | `tools/verify before [target]` | List AEL targets or inspect one operation (`branches::fork`) or invariant (`branch_cut`). Preserves the last execution report. |
-| `tools/verify inventory` | [実装開始の条件と検証一覧](docs/preflight.md) · Check all AEL assignments without running experiments |
+| `tools/verify inventory` | [Prerequisites and verification inventory](docs/preflight.md) · Check all AEL assignments without running experiments |
 | `tools/verify compat` | [PostgreSQL comparison](docs/compatibility-checks.md) on independent disposable clusters |
 | `tools/verify quick` | Blood, AEL, lint, Lean, TLC, Alloy, Z3, generated histories, file recovery and PostgreSQL |
 | `tools/verify simulation` | Kill a file writer at 13 boundaries and replay traces against TLA+ |
@@ -103,7 +103,7 @@ The release build checks every field against the Lean output.
 | `tools/verify all` | CI runs quick, stress and independent on trusted revisions |
 | `tools/verify soak 60` | One minute of pgbench followed by restart and reconciliation. Weekly CI uses 3,600 seconds. |
 
-See [検証手法の選び方と限界](docs/verification-tools.md) and the separate
+See [Choosing verification methods and understanding their limits](docs/verification-tools.md) and the separate
 [comparison workspace](verification/rust/README.md). CI runs those Rust fixtures in their own job.
 
 ## Database contracts
