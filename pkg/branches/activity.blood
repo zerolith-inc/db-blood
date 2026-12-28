@@ -1,0 +1,99 @@
+namespace branches
+
+@derive(Copy, Eq, Show)
+pub enum ActivityKind { Write, Fork, Restore, Pin, Drop, Release, Lifetime, Expire, Template, Protect, Unprotect }
+
+@derive(Eq, Show)
+pub struct Activity {
+    database: types.DatabaseId,
+    version: u64,
+    time: u64,
+    target: u64,
+    scope: u64 = 0,
+    actor: Actor,
+    operation: ActivityKind,
+    source: Option<u64> = .None,
+    request_id: Option<str> = .None,
+}
+
+// SQL attribution outlives the row runs of a retired branch. The existing
+// time directory and management receipts remain the authority for their data.
+@derive(Eq, Show)
+priv struct SqlWrite { version: u64, branch: u64, actor: Actor }
+
+priv fn valid_writes(c: Catalog) -> bool {
+    let last = 0u64
+    let receipt = 0u64
+    for w in c.writes {
+        if w.version <= last || w.version > c.version || w.branch >= w.version || !valid_actor(w.actor) {
+            return false
+        }
+        last = w.version
+        while receipt < c.receipts.len() && c.receipts[receipt].version < last { receipt += 1 }
+        if receipt < c.receipts.len() && c.receipts[receipt].version == last { return false }
+        let i = node_index(c, last)
+        if i < c.nodes.len() && c.nodes[i].id == last && c.nodes[i].branch != w.branch { return false }
+    }
+    true
+}
+
+priv fn management_event(db: Database, item: Receipt) -> Option<Activity> fails { Error } {
+    let (operation, target, source): (ActivityKind, u64, Option<u64>) = match item.outcome {
+        .Created { source, .. } => {
+            let kind: ActivityKind = match item.action {
+                .Restore { .. } => .Restore,
+                .Template { .. } => .Template,
+                _ => .Fork,
+            }
+            (kind, item.version, .Some(source))
+        },
+        .Pinned(cut) => (.Pin, item.version, .Some(cut)),
+        .Protection(value) => {
+            let .Protection { id, .. } = item.action else { return .None }
+            let kind: ActivityKind = if value { .Protect } else { .Unprotect }
+            (kind, id, .None)
+        },
+        .Changed(_) => {
+            let .Lifetime { id, .. } = item.action else { return .None }
+            (.Lifetime, id, .None)
+        },
+        .Retired => {
+            let .Drop(id) = item.action else { return .None }
+            let kind: ActivityKind = if item.actor.principal == EXPIRY_ACTOR { .Expire } else { .Drop }
+            (kind, id, .None)
+        },
+        .Released => {
+            let .Release(id) = item.action else { return .None }
+            (.Release, id, .None)
+        },
+        .Missing | .Protected | .Expired | .Occupied => return .None,
+    }
+    .Some(.{ database: db.database, version: item.version, time: db.catalog.times[item.version],
+        actor: item.actor.clone(), operation, target, source, scope: scope_of(db.catalog.receipts, target)?,
+        request_id: .Some(item.request_id.clone()) })
+}
+
+// Both streams are already ordered by the same database version. Seek to
+// the inclusive retention boundary and merge only the requested page.
+pub fn Database.activity(mut db: Database, now: u64, after: u64, limit: u64) -> Vec<Activity>
+    needs { std.sys.Fs, commit.Events } fails { Error } {
+    db.observe(now)?
+    observe_selector(mut db, now, .Time(now))?
+    let start = oldest(db.observed)
+    let c = db.catalog
+    let i = c.writes.view_of().partition_point { w => w.version <= after || c.times[w.version] < start }
+    let j = c.receipts.view_of().partition_point { r => r.version <= after || c.times[r.version] < start }
+    let page: Vec<Activity> = []
+    while page.len() < limit && (i < c.writes.len() || j < c.receipts.len()) {
+        if j == c.receipts.len() || (i < c.writes.len() && c.writes[i].version < c.receipts[j].version) {
+            let w = c.writes[i]
+            page.push(.{ database: db.database, version: w.version, time: c.times[w.version],
+                target: w.branch, scope: scope_of(c.receipts, w.branch)?, actor: w.actor.clone(), operation: .Write })
+            i += 1
+        } else {
+            if management_event(db, c.receipts[j])? is .Some(event) { page.push(event) }
+            j += 1
+        }
+    }
+    page
+}

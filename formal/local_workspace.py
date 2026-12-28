@@ -1,0 +1,872 @@
+"""Exercise the local operator API, CLI and psql against one release process."""
+from contextlib import closing
+import http.client
+import json
+import select
+import os
+from pathlib import Path
+import runpy
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from urllib.parse import quote
+
+import psycopg
+
+HERE = Path(__file__).resolve().parent
+local = runpy.run_path(str(HERE / "local_process.py"))
+client = local["client"]
+diffs = runpy.run_path(str(HERE / "postgres/logical_diff.py"))
+
+
+def check(actual, expected):
+    if actual != expected:
+        raise AssertionError((actual, expected))
+
+
+def check_sequence(observed, expected):
+    """Check the real sequence first, then lose or transpose one response."""
+    check(observed, expected)
+    for damaged in (observed[:1] + observed[2:], [observed[1], observed[0], *observed[2:]]):
+        try:
+            check(damaged, expected)
+        except AssertionError:
+            continue
+        raise AssertionError("missing or transposed response accepted")
+
+
+def api(method, path, status, body=None):
+    with closing(http.client.HTTPConnection("localhost", timeout=5)) as conn:
+        conn.sock = socket.socket(socket.AF_UNIX)
+        conn.sock.settimeout(5)
+        conn.sock.connect(os.environ["ZEROLITH_ADMIN_SOCKET"])
+        payload = json.dumps(body).encode() if body is not None else None
+        conn.request(method, path, payload, {"Content-Type": "application/json"})
+        # Keep the socket open locally. HTTPConnection.getresponse can detach
+        # it on Connection: close, hiding trailing bytes and missing EOF.
+        with conn.sock.makefile("rb") as stream:
+            check(stream.readline().split()[:2], [b"HTTP/1.1", str(status).encode()])
+            headers = http.client.parse_headers(stream)
+            check(headers.get_all("Content-Type"), ["application/json"])
+            check(headers.get_all("Connection"), ["close"])
+            raw = stream.read()
+            check(headers.get_all("Content-Length"), [str(len(raw))])
+        return json.loads(raw)
+
+
+def cli(*args, error=None):
+    result = subprocess.run([sys.argv[1], *args, "--json"], capture_output=True, timeout=10)
+    if (result.returncode == 0) != (error is None) or result.returncode < 0:
+        raise AssertionError((args, result))
+    body = json.loads(result.stdout)
+    if error:
+        check(body["code"], error)
+    return body
+
+
+def long_request_ids(prefix):
+    # The second ID fits under 16 KiB until it is encoded as a path segment.
+    for name, key in [("long-id", "a" * 17000), ("escaped-id", "猫/?%+#" * 900)]:
+        args = ("branch", "create", name, "--from", "id:0", "--request-id", key)
+        receipt = cli(*args)
+        check(receipt["request_id"], key)
+        check(cli(*args), receipt)
+        check(cli("request", "show", key), receipt)
+        check(api("GET", prefix + "/requests/" + quote(key, safe=""), 200), receipt)
+
+
+def early_errors(executable, root):
+    env = dict(os.environ, ZEROLITH_STATE_DIR=str(root / "state"))
+    env.pop("ZEROLITH_ADMIN_SOCKET", None)
+    drop = ["branch", "drop", "trial"]
+    create = ["branch", "create", "trial", "--from", "main", "--ttl", "0"]
+
+    def run(args, status, expected):
+        result = subprocess.run([executable, *args], env=env, capture_output=True, timeout=10)
+        check(result.returncode, status)
+        if not result.stdout.strip():
+            raise AssertionError(("missing JSON result", args, result.stderr))
+        check(json.loads(result.stdout), expected)
+        return result.stderr
+
+    invalid = dict(code="invalid", retry="fix_request")
+    named = [*drop, "--request-id", "existing", "--json"]
+    diagnostic = run(named, 2, dict(invalid, request_id="existing"))
+    check(b"ZEROLITH_ADMIN_SOCKET" in diagnostic, True)
+    env["ZEROLITH_ADMIN_SOCKET"] = str(root / "absent.sock")
+    run(named, 1, dict(code="unavailable", request_id="existing", retry="same_request_id"))
+    run([*create, "--request-id", "job", "--json"], 2, dict(invalid, request_id="job"))
+    run([*named, "--unknown"], 2, dict(invalid, request_id="existing"))
+    for args in [
+        [*create[:-1], "--request-id=job", "--json"],
+        [*create[:-1], "--request-id", "job", "--json"],
+        ["request", "show", "job", "--unknown", "--json"],
+        ["request", "show", "job", "--json", "--from", "main"],
+        ["request", "show", "job", "--json", "--from", "-"],
+        ["--from", "main", "request", "show", "job", "--json"],
+        ["--json", "request", "show", "job", "--unknown"],
+    ]:
+        run(args, 2, dict(invalid, request_id="job"))
+    run(["request", "show", "-", "--json", "--from", "main"], 2, dict(invalid, request_id="-"))
+    for key in ["-job", "--json", '猫"=1']:
+        run([*create, f"--request-id={key}", "--json"], 2, dict(invalid, request_id=key))
+    # An option missing its value must not swallow the end of options or
+    # hide a second request ID from the early diagnostic.
+    missing_source = ["branch", "create", "trial", "--json", "--from"]
+    run(["--request-id=job", *missing_source, "--", "--request-id=fake"], 2, dict(invalid, request_id="job"))
+    for args in [
+        [*create, "--json"],
+        [*drop, "--request-id", "--json"],
+        [*drop, "--json", "--request-id"],
+        [*drop, "--request-id", "-job", "--json"],
+        [*drop, "--request-id=", "--json"],
+        [*named, "--request-id=existing"],
+        [*named, "--request-id", "other"],
+        [*named, "--request-id"],
+        ["request", "show", "job", "--request-id=other", "--json"],
+        ["--request-id=other", "request", "show", "job", "--json"],
+        ["request", "show", "job", "--unknown", "--request-id=other", "--json"],
+        ["request", "show", "job", "--json", "--", "other"],
+        ["request", "show", "job", "other", "--json"],
+        ["request", "show", "job", "-", "--json"],
+        ["request", "show", "--unknown", "--json"],
+        ["request", "show", "--from", "main", "--json"],
+        [*create, "--json", "--", "--request-id=fake"],
+        [*missing_source, "--", "--request-id=fake"],
+        ["--request-id=job", *missing_source, "--request-id=other"],
+    ]:
+        run(args, 2, invalid)
+
+
+def dsn(port, name):
+    return client["local_dsn"](local["HOST"], port, dbname=name)
+
+
+def sql(port, name, statement, expected):
+    check(client["psql"](dsn(port, name), statement), (0, expected.encode(), b""))
+
+
+def missing(port, name):
+    conn = psycopg.pq.PGconn.connect(dsn(port, name).encode())
+    try:
+        check(conn.status, psycopg.pq.ConnStatus.BAD)
+        check(name.encode() in conn.error_message, True)
+    finally:
+        conn.finish()
+
+
+def revoked(result):
+    check(result.status, psycopg.pq.ExecStatus.FATAL_ERROR)
+    check(result.error_field(psycopg.pq.DiagnosticField.SQLSTATE), b"57P01")
+    check(result.error_field(psycopg.pq.DiagnosticField.SEVERITY), b"FATAL")
+
+
+def catalog():
+    return {row["name"]: row for row in cli("branch", "list")["branches"]}
+
+
+def compare(name, base, left, right, case):
+    reply = cli("branch", "diff", "main", name)
+    check(reply["base"], {"branch_id": 0, "cut": base})
+    for side, item in [("left", left), ("right", right)]:
+        check(reply[side], {"branch_id": item["id"], "cut": item["head"]})
+    diffs["verify"](case, reply["changes"])
+
+
+def read_only(conn, rows):
+    query = local["query"]
+    query(conn, client["SELECT"], [rows])
+    query(conn, "BEGIN; DELETE FROM items", [{"tag": "BEGIN"}, {"error": "25006"}], "INERROR")
+    query(conn, client["SELECT"], [{"error": "25P02"}], "INERROR")
+    query(conn, "ROLLBACK", [{"tag": "ROLLBACK"}])
+    query(conn, "SELECT * FROM items FOR UPDATE", [{"error": "25006"}])
+    query(conn, client["SELECT"], [rows])
+
+
+def revoked_view(conn):
+    conn.pgconn.send_query(client["SELECT"].encode())
+    revoked(local["next_result"](conn, time.monotonic() + 4, "retired view"))
+
+
+def historical(executable, root):
+    local["configure"](root)
+    data, state = root / "db", root / "state"
+    for directory in (data, state):
+        directory.mkdir(mode=0o700)
+    os.environ.update(ZEROLITH_ADMIN_SOCKET=str(root / "operator.sock"), ZEROLITH_STATE_DIR=str(state))
+    port = local["free_port"]()
+
+    def connect(name):
+        return closing(psycopg.connect(dsn(port, name), autocommit=True))
+
+    def view(kind, name, identity, cut, *args):
+        result = cli(kind, "view", name, *args)
+        tag = "history" if kind == "branch" else "snapshot"
+        target = {kind + "_id": identity, "dbname": f"{tag}:{identity}:{cut}"}
+        check(result, dict(target=target, read_only=True, cut=cut))
+        return result
+
+    with local["running"](executable, data, port) as (proc, admin):
+        ctx = api("GET", "/v1/context", 200)
+        path = f"/v1/databases/{ctx['database']}/view"
+        # Initial main has cut zero at the epoch. The time is in the window,
+        # but a direct version lookup of that same predecessor is expired.
+        instant = int(time.time()) - 1
+        empty = view("branch", "main", 0, 0, "--at", f"at:{instant}")
+        check(api("GET", f"{path}?at={instant}&branch_id=0", 200), empty)
+        for query in ("", "?", "?branch_id=0", "?at=1", "?branch_id=0&version=1&at=1",
+                      "?snapshot_id=1&version=2", "?snapshot_id=1&snapshot_id=1",
+                      "?branch_id=0&branch_id=0", "?version=+1&branch_id=0",
+                      "?branch_id=0&version=18446744073709551616", "?branch_id=0&v=1"):
+            check(api("GET", path + query, 400)["code"], "invalid")
+        for query in ("version=0", "at=0", "version=999999", "at=9999999999"):
+            check(api("GET", path + "?branch_id=0&" + query, 410)["code"], "unavailable_version")
+        sql(port, "main", client["SEED"], "CREATE TABLE\nCREATE INDEX\nINSERT 0 2\n")
+        with connect(empty["target"]["dbname"]) as reader:
+            local["query"](reader, client["SELECT"], [{"error": "42P01", "statement_position": "15"}])
+
+        branch = cli("branch", "create", "past", "--from", "main")["id"]
+        pin = cli("snapshot", "create", "past", "--from", "past")["id"]
+        old = view("branch", "past", branch, branch, "--at", str(pin))
+        check(view("branch", f"id:{branch}", branch, branch, "--at", f"at:{int(time.time())}"), old)
+        check(api("GET", f"{path}?version={branch}&branch_id={branch}", 200), old)
+        saved = view("snapshot", "past", pin, branch)
+        check(api("GET", f"{path}?snapshot_id={pin}", 200), saved)
+        history, snapshot = (item["target"]["dbname"] for item in (old, saved))
+        for name in (history, snapshot, "history:bad", "snapshot:bad"):
+            cli("branch", "create", name, "--from", "main")
+            sql(port, "name:" + name, "UPDATE items SET label='alias' WHERE id=1", "UPDATE 1\n")
+            sql(port, "name:" + name, client["SELECT"], "1|alias\n2|keep\n")
+        for name in ("history:bad", "snapshot:bad", f"history:{branch}:{pin}", f"snapshot:{pin}:0"):
+            missing(port, name)
+        with connect(history) as reader, connect(snapshot) as pinned, connect(history) as failed:
+            sql(port, "past", "ALTER TABLE items ADD v text; DELETE FROM items", "ALTER TABLE\nDELETE 2\n")
+            for conn in (reader, pinned):
+                read_only(conn, client["BASE"])
+            for name in (history, snapshot):
+                sql(port, name, client["SELECT"], "1|base\n2|keep\n")
+            local["query"](failed, "SET application_name='history'", [{"tag": "SET"}])
+            check(failed.info.parameter_status("application_name"), "history")
+            local["query"](failed, "BEGIN; DELETE FROM items", [{"tag": "BEGIN"}, {"error": "25006"}], "INERROR")
+            cli("branch", "drop", "past")
+            replacement = cli("branch", "create", "past", "--from", "main")["id"]
+            revoked_view(reader)
+            revoked_view(failed)
+            missing(port, history)
+            api("GET", f"{path}?branch_id={branch}&version={branch}", 404)
+            read_only(pinned, client["BASE"])
+            check(view("snapshot", "past", pin, branch), saved)
+        live = view("branch", "past", replacement, replacement, "--at", str(replacement))["target"]["dbname"]
+        local["stop"](proc, admin, signal.SIGKILL)
+
+    with local["running"](executable, data, port) as (proc, admin):
+        missing(port, history)
+        sql(port, snapshot, client["SELECT"], "1|base\n2|keep\n")
+        with connect(snapshot) as pinned, connect(live) as reader:
+            local["query"](pinned, "BEGIN", [{"tag": "BEGIN"}], "INTRANS")
+            cli("snapshot", "drop", "past")
+            new_pin = cli("snapshot", "create", "past", "--from", "main")["id"]
+            revoked_view(pinned)
+            missing(port, snapshot)
+            api("GET", f"{path}?snapshot_id={pin}", 404)
+            current = view("snapshot", "past", new_pin, catalog()["main"]["head"])
+            read_only(reader, client["BASE"])
+            deadline = cli("branch", "ttl", "past", "--seconds", "2")["expires_at"]
+            time.sleep(max(0, deadline - time.time() + .05))
+            revoked_view(reader)
+            missing(port, live)
+            api("GET", f"{path}?branch_id={replacement}&version={replacement}", 404)
+            sql(port, current["target"]["dbname"], client["SELECT"], "1|base\n2|keep\n")
+        local["stop"](proc, admin, signal.SIGTERM)
+
+
+def displaced_endpoint(executable, root, replacement):
+    local["configure"](root)
+    data = root / "db"
+    data.mkdir(mode=0o700)
+    endpoint = root / "operator.sock"
+    os.environ["ZEROLITH_ADMIN_SOCKET"] = str(endpoint)
+    with local["running"](executable, data, local["free_port"]()) as (proc, conn):
+        check(api("GET", "/v1/context", 200)["principal"], "postgres")
+        endpoint.rename(root / "moved.sock")
+        with socket.socket(socket.AF_UNIX) as other:
+            if replacement == "file":
+                endpoint.write_bytes(b"preserve me")
+            else:
+                other.bind(str(endpoint))
+                other.listen()
+            before = endpoint.stat()
+            local["stop"](proc, conn, signal.SIGTERM)
+            check(endpoint.exists(), True)
+            check(os.path.samestat(before, endpoint.stat()), True)
+            if replacement == "file":
+                check(endpoint.read_bytes(), b"preserve me")
+            else:
+                with socket.socket(socket.AF_UNIX) as client_socket:
+                    client_socket.settimeout(2)
+                    client_socket.connect(str(endpoint))
+                    with closing(other.accept()[0]) as peer:
+                        peer.sendall(b"ok")
+                        check(client_socket.recv(2), b"ok")
+
+
+def reserved_startups(proc, port):
+    with local["free_descriptors"](proc, 1):
+        for name in (b"main", b"branch:0", b"trial", b"name:trial"):
+            with socket.create_connection((local["HOST"], port), timeout=5) as peer:
+                local["reject_startup"](peer, name)
+
+
+def replay(executable, root):
+    local["configure"](root)
+    data, state = root / "db", root / "state"
+    state.mkdir(mode=0o700)
+    data.mkdir(mode=0o700)
+    endpoint = root / "operator.sock"
+    os.environ.update(ZEROLITH_ADMIN_SOCKET=str(endpoint), ZEROLITH_STATE_DIR=str(state))
+    port = local["free_port"]()
+    seed, _, edits = diffs["CASES"]["demo"]
+    divergent = diffs["CASES"]["divergent"]
+    check((divergent[0], divergent[2]), (seed, edits))
+    table = "SELECT * FROM items ORDER BY id"
+    main, trial = "1|base\n2|keep\n", "2|child|\n"
+    with local["running"](executable, data, port) as (proc, admin):
+        identity = (data / "identity.v2").read_bytes()
+        check((identity[:5], len(identity)), (b"ZID2\x00", 25))
+        database = identity[5:21].hex()
+        ctx = api("GET", "/v1/context", 200)
+        check(ctx, dict(database=database, principal="postgres"))
+        check(endpoint.stat().st_mode & 0o777, 0o600)
+        prefix = f"/v1/databases/{database}"
+        other = f"{int(database, 16) ^ 1:032x}"
+        api("GET", f"/v1/databases/{other}/branches", 404)
+        api("GET", f"/v1/tenants/{other}/databases/{database}/branches", 404)
+        missing(port, "trial")
+        sql(port, "main", seed, "CREATE TABLE\nCREATE INDEX\nINSERT 0 2\n")
+        base = catalog()["main"]
+        created = cli("branch", "create", "trial", "--from", "main", "--ttl", "3600")
+        reserved_startups(proc, port)
+        key, original = created["request_id"], created["id"]
+        check(created["target"], {"branch_id": original, "dbname": f"branch:{original}"})
+        check(created["source_cut"], base["head"])
+        check(created["expires_at"] > time.time(), True)
+        check(api("GET", prefix + "/requests/" + key, 200), created)
+        check(cli("request", "show", key), created)
+        check(cli("branch", "ttl", "trial", "--clear")["expires_at"], None)
+        sql(port, "trial", edits[0], "ALTER TABLE\nDELETE 1\nUPDATE 1\n")
+        sql(port, "main", table, main)
+        sql(port, created["target"]["dbname"], table, trial)
+        # The typed target remains unambiguous even when a name looks like an ID.
+        alias = created["target"]["dbname"]
+        cli("branch", "create", alias, "--from", "main")
+        sql(port, alias, table, trial)
+        sql(port, "name:" + alias, table, main)
+        cli("branch", "drop", "name:" + alias)
+        heads = catalog()
+        check(heads["main"], base)
+        compare("trial", base["head"], base, heads["trial"], "demo")
+        occupied = dict(name="trial", source_branch_id=0, request_id="occupied")
+        rejected = api("POST", prefix + "/branches", 409, occupied)
+        check(rejected["code"], "conflict")
+        local["stop"](proc, admin, signal.SIGKILL)
+
+    with local["running"](executable, data, port) as (proc, admin):
+        check(api("GET", "/v1/context", 200), ctx)
+        check(catalog(), heads)
+        check(cli("branch", "create", "trial", "--from", "main", "--ttl", "3600",
+                  "--request-id", key), created)
+        sql(port, "trial", table, trial)
+        sql(port, "main", table, main)
+        compare("trial", base["head"], base, heads["trial"], "demo")
+        for statement, tag in zip(divergent[1], ["UPDATE 1\n", "ALTER TABLE\n"], strict=True):
+            sql(port, "main", statement, tag)
+        pin = cli("snapshot", "create", "save", "--from", "trial")
+        check(pin["source_cut"], heads["trial"]["head"])
+        check(cli("snapshot", "list")["snapshots"],
+              [dict(id=pin["id"], name="save", scope=0, source_cut=pin["source_cut"])])
+        leaf = cli("branch", "create", "leaf", "--from", "trial")
+        compare("leaf", base["head"], catalog()["main"], leaf, "divergent")
+        bound = psycopg.pq.PGconn.connect(dsn(port, "trial").encode())
+        try:
+            check(bound.status, psycopg.pq.ConnStatus.OK)
+            old = cli("branch", "drop", "trial")
+            check(old["id"], original)
+            check(api("POST", prefix + "/branches", 409, occupied), rejected)
+            missing(port, "trial")
+            new = cli("branch", "create", "trial", "--from", "main")
+            check(new["id"] > old["version"], True)
+            check(cli("branch", "drop", "trial", "--request-id", old["request_id"]), old)
+            check(catalog()["trial"]["id"], new["id"])
+            missing(port, created["target"]["dbname"])
+            # The old connection must not execute against either identity.
+            # PQexec drains to disconnect and can replace the server error
+            # with a client-side EOF. Inspect the first PGresult directly.
+            bound.send_query(b"DELETE FROM items")
+            result = bound.get_result()
+            revoked(result)
+        finally:
+            bound.finish()
+        restored = cli("branch", "create", "restored", "--snapshot", str(pin["id"]))
+        check(restored["source_cut"], pin["source_cut"])
+        check(cli("snapshot", "drop", "save")["id"], pin["id"])
+        check(cli("snapshot", "list"), {"snapshots": []})
+        sql(port, "restored", table, trial)
+        sql(port, "restored", "SELECT * FROM items WHERE label='child'", trial)
+        sql(port, "restored", "UPDATE items SET label='only here' WHERE id=2", "UPDATE 1\n")
+        sql(port, "restored", table, "2|only here|\n")
+        cli("branch", "drop", "restored")
+        cli("branch", "drop", "main", error="conflict")
+        cli("branch", "ttl", "main", "--seconds", "1", error="conflict")
+        # Align to the first second beyond the actual published deadline.
+        ttl = cli("branch", "ttl", "trial", "--seconds", "2")
+        deadline = ttl["expires_at"]
+        with (closing(psycopg.connect(dsn(port, "trial"), autocommit=True)) as active,
+              closing(psycopg.connect(dsn(port, "trial"), autocommit=True)) as waiting):
+            local["query"](active, "BEGIN; DELETE FROM items", [{"tag": "BEGIN"}, {"tag": "DELETE 2"}], "INTRANS")
+            waiting.pgconn.send_query(b"SELECT * FROM items WHERE id=2; DELETE FROM items; SELECT * FROM items")
+            first = local["next_result"](waiting, time.monotonic() + 4, "missing prefix")
+            check((first.command_status, first.ntuples, first.get_value(0, 1)), (b"SELECT 1", 1, b"keep"))
+            check(select.select([waiting.pgconn.socket], [], [], .05)[0], [])
+            delay = deadline - time.time()
+            if not 0 < delay <= 3:
+                raise AssertionError(("invalid deadline", delay))
+            time.sleep(delay + .05)
+            active.pgconn.send_query(b"COMMIT")
+            revoked(local["next_result"](active, time.monotonic() + 4, "expiry at commit"))
+            revoked(local["next_result"](waiting, time.monotonic() + 4, "expiry while waiting"))
+        missing(port, "trial")
+        check(set(catalog()), {"main", "leaf"})
+        # No fork, restore or explicit drop should be necessary to retire a
+        # branch. The next independent edit must follow exactly one retirement.
+        time.sleep(1.05)
+        sentinel = cli("snapshot", "create", "after_expiry", "--from", "main")
+        check(sentinel["version"], ttl["version"] + 2)
+        local["stop"](proc, admin, signal.SIGKILL)
+
+    with local["running"](executable, data, port) as (proc, admin):
+        check(set(catalog()), {"main", "leaf"})
+        check(cli("request", "show", key), created)
+        check(api("POST", prefix + "/branches", 409, occupied), rejected)
+        retired = cli("branch", "ttl", "id:" + str(new["id"]), "--clear", error="not_found")
+        check(retired["version"], sentinel["version"] + 1)
+        missing(port, "restored")
+        sql(port, "main", table, "1|parent|\n2|keep|\n")
+        sql(port, "leaf", table, trial)
+        sql(port, "leaf", "SELECT * FROM items WHERE label='child'", trial)
+        sql(port, "main", "SELECT * FROM items WHERE label='parent'", "1|parent|\n")
+        for name in ("main", "leaf"):
+            sql(port, name, "BEGIN; DROP INDEX items_label; ROLLBACK", "BEGIN\nDROP INDEX\nROLLBACK\n")
+        compare("leaf", base["head"], catalog()["main"], leaf, "divergent")
+        long_request_ids(prefix)
+        local["stop"](proc, admin, signal.SIGTERM)
+        check(endpoint.exists(), False)
+
+
+def database_replay(executable, root):
+    # Two independent stores share one CLI journal. Equal local IDs and request
+    # IDs must still allow different payloads and return the original decisions.
+    local["configure"](root)
+    state = root / "state"
+    state.mkdir(mode=0o700)
+    os.environ.update(ZEROLITH_ADMIN_SOCKET=str(root / "operator.sock"), ZEROLITH_STATE_DIR=str(state))
+    stores = []
+    for name in ("red", "blue"):
+        data = root / name
+        data.mkdir(mode=0o700)
+        with local["running"](executable, data, local["free_port"]()):
+            db = api("GET", "/v1/context", 200)["database"]
+            args = ("branch", "create", name, "--from", "id:0", "--request-id", "shared")
+            receipt = cli(*args)
+            check((receipt["name"], receipt["id"]), (name, 1))
+            stores.append((db, data, args, receipt))
+    check(stores[0][0] != stores[1][0], True)
+    check(len(list(state.iterdir())), 2)
+    retries = []
+    for i, (db, data, args, receipt) in enumerate(stores):
+        other, _, changed, _ = stores[1 - i]
+        with local["running"](executable, data, local["free_port"]()):
+            retries.append(cli(*args))
+            check(retries[-1], receipt)
+            check(cli("request", "show", "shared"), receipt)
+            cli(*changed, error="conflict")
+            for prefix in (f"/v1/databases/{other}", f"/v1/tenants/{other}/databases/{db}"):
+                api("GET", prefix + "/requests/shared", 404)
+                api("GET", prefix + "/history", 404)
+                api("POST", prefix + "/branches", 404,
+                    dict(request_id="wrong", name="unexpected", source_branch_id=0))
+            api("GET", f"/v1/databases/{db}/requests/wrong", 404)
+            # Even current bytes under an old storage key block the whole set.
+            old = state / ("0" * 64)
+            old.write_bytes(next(state.iterdir()).read_bytes())
+            before = {p.name: p.read_bytes() for p in state.iterdir()}
+            cli(*args, error="conflict")
+            cli(*changed[:-1], "new", error="conflict")
+            check({p.name: p.read_bytes() for p in state.iterdir()}, before)
+            old.unlink()
+            check(cli(*args), receipt)
+            check(set(catalog()), {"main", receipt["name"]})
+            api("GET", f"/v1/databases/{db}/requests/new", 404)
+            history = cli("history")
+            check(api("GET", f"/v1/databases/{db}/history", 200), history)
+            check([(row["database"], row["branch_id"], row["operation"], row["request_id"])
+                   for row in history["activity"]], [(db, 1, "fork", "shared")])
+    check_sequence(retries, [store[3] for store in stores])
+
+
+def activity_settings(conn):
+    query = local["query"]
+    query(conn, "SET application_name='prior'", [{"tag": "SET"}])
+    for label in ("discard", "failed", "saved"):
+        query(conn, f"BEGIN; SET application_name='{label}'; UPDATE audit_t SET v='updated'",
+              [{"tag": "BEGIN"}, {"tag": "SET"}, {"tag": "UPDATE 1"}], "INTRANS")
+        check(conn.info.parameter_status("application_name"), label)
+        if label == "failed":
+            query(conn, "INSERT INTO audit_t VALUES (1,'duplicate')",
+                  [dict(error="23505", schema_name="public", table_name="audit_t",
+                        constraint_name="audit_t_pkey")], "INERROR")
+            check(conn.info.parameter_status("application_name"), "prior")
+        command = "COMMIT" if label == "saved" else "ROLLBACK"
+        query(conn, command, [{"tag": command}])
+        check(conn.info.parameter_status("application_name"), "saved" if label == "saved" else "prior")
+
+
+def protected_paths(executable, root):
+    local["configure"](root)
+    data, state = root / "db", root / "state"
+    for directory in (data, state):
+        directory.mkdir(mode=0o700)
+    os.environ.update(ZEROLITH_ADMIN_SOCKET=str(root / "operator.sock"), ZEROLITH_STATE_DIR=str(state))
+    port = local["free_port"]()
+    query = "SELECT * FROM items ORDER BY id"
+
+    def conflict(method, branch, key, **options):
+        body = dict(request_id=key, **options)
+        result = api(method, f"{base}/branches/{branch}", 409, body)
+        check((result["code"], result["id"]), ("conflict", branch))
+        return result
+
+    def replay_creation(args, first):
+        key = first["request_id"]
+        check(cli(*args, "--request-id", key), first)
+        check(cli("request", "show", key), first)
+        check(api("GET", f"{base}/requests/{key}", 200), first)
+
+    with local["running"](executable, data, port) as (proc, admin):
+        base = "/v1/databases/" + api("GET", "/v1/context", 200)["database"]
+        check(catalog()["main"]["protected"], True)
+        conflict("PATCH", 0, "unprotect-main", protected=False)
+        conflict("PATCH", 0, "expire-main", ttl_seconds=60)
+        conflict("DELETE", 0, "drop-main")
+        sql(port, "main", diffs["CASES"]["demo"][0], "CREATE TABLE\nCREATE INDEX\nINSERT 0 2\n")
+        cut = str(catalog()["main"]["head"])
+        template = ("--from-template", "main", "--at", cut)
+        approve = ("branch", "create", "A", *template)
+        a = cli(*approve)
+        sql(port, "main", "DELETE FROM items", "DELETE 2\n")
+        b = cli("branch", "create", "B", *template)
+        for item in (a, b):
+            check((item["protected"], item["parent_id"], item["source_cut"]), (True, None, int(cut)))
+            sql(port, item["name"], query, "1|base\n2|keep\n")
+        conflict("DELETE", a["id"], "drop-a")
+        conflict("PATCH", a["id"], "expire-a", ttl_seconds=60)
+        sql(port, "A", "UPDATE items SET label='alpha' WHERE id=1", "UPDATE 1\n")
+        args = ("branch", "create", "A/staging", "--from", "A")
+        left = cli(*args)
+        right = cli("branch", "create", "B/staging", "--from", "B")
+        team = cli("branch", "create", "A/team", "--from", "A")
+        sql(port, "A/team", "DELETE FROM items", "DELETE 2\n")
+        # Source and authority parent differ. Reuse the latter while the former stays live.
+        nested = ("branch", "create", "A/team/staging", "--from", "A")
+        child = cli(*nested)
+        entries = cli("branch", "list")["branches"]
+        check(entries, api("GET", base + "/branches", 200)["branches"])
+        check([(r["id"], r["parent_id"], r["scope"]) for r in entries if r["name"] == "staging"],
+              [(left["id"], a["id"], a["id"]), (right["id"], b["id"], b["id"]),
+               (child["id"], team["id"], a["id"])])
+        for row, parent in [(left, a), (right, b), (child, team)]:
+            check((row["name"], row["parent_id"], row["protected"]), ("staging", parent["id"], False))
+        cli(*args, error="conflict")
+        missing(port, "staging")
+        for name in ("A/staging", "name:A/staging", "A/team/staging", child["target"]["dbname"]):
+            sql(port, name, query, "1|alpha\n2|keep\n")
+        sql(port, "B/staging", query, "1|base\n2|keep\n")
+        cli("branch", "create", "A/other", "--from", "B", error="not_found")
+        cli("branch", "diff", "A/staging", "B/staging", error="not_found")
+        check(cli("branch", "diff", "A/staging", "A/team/staging")["changes"], dict(left=[], right=[]))
+        pins = [cli("snapshot", "create", "saved", "--from", name) for name in ("A/staging", "B/staging")]
+        check([(p["id"], p["scope"]) for p in cli("snapshot", "list")["snapshots"]],
+              [(pins[0]["id"], a["id"]), (pins[1]["id"], b["id"])])
+        cli("snapshot", "view", "saved", error="invalid")
+        cli("snapshot", "create", "saved", "--from", "A", error="conflict")
+        pin = str(pins[0]["id"])
+        cli("branch", "create", "B/copy", "--snapshot", pin, error="not_found")
+        cli("branch", "ttl", "A/staging", "--seconds", "600")
+        conflict("PATCH", left["id"], "live-ttl", protected=True)
+        cli("branch", "ttl", "A/staging", "--clear")
+        protect = cli("branch", "protect", "A/staging")
+        check((protect["protected"], protect["id"]), (True, left["id"]))
+        replay_creation(args, left)
+        conflict("DELETE", left["id"], "drop-protected")
+        conflict("PATCH", left["id"], "expire-protected", ttl_seconds=60)
+        sql(port, "A/staging", "DELETE FROM items", "DELETE 2\n")
+        check(cli("branch", "unprotect", "A/staging")["protected"], False)
+        cli("branch", "drop", "A/staging")
+        replacement = cli(*args)
+        check(replacement["id"] != left["id"], True)
+        check(cli("branch", "protect", "A/staging", "--request-id", protect["request_id"]), protect)
+        replay_creation(args, left)
+        cli("branch", "create", "A/copy", "--snapshot", pin)
+        sql(port, "A/copy", query, "1|alpha\n2|keep\n")
+        cli("branch", "drop", "A/team")
+        missing(port, "A/team/staging")
+        cli("branch", "create", "A/team", "--from", "A")
+        missing(port, "A/team/staging")
+        cli("branch", "drop", "A/team/staging", error="not_found")
+        new_child = cli(*nested)
+        check(new_child["parent_id"] != team["id"], True)
+        sql(port, "A/team/staging", "DELETE FROM items", "DELETE 2\n")
+        check(cli("branch", "unprotect", "A")["protected"], False)
+        cli("branch", "create", "B/other", "--from", "A", error="not_found")
+        replay_creation(approve, a)
+        replay_creation(nested, child)
+        cli("branch", "create", "A/staging", "--from", "A", "--request-id", child["request_id"], error="conflict")
+        local["stop"](proc, admin, signal.SIGKILL)
+
+    with local["running"](executable, data, port):
+        for command, receipt in [(approve, a), (args, left), (nested, child)]:
+            replay_creation(command, receipt)
+        sql(port, child["target"]["dbname"], query, "1|alpha\n2|keep\n")
+        sql(port, "A/team/staging", query, "")
+        rows = {r["id"]: r for r in cli("branch", "list")["branches"]}
+        check(rows[child["id"]]["parent_id"], team["id"])
+        check(rows[replacement["id"]]["protected"], False)
+        check((rows[a["id"]]["protected"], rows[b["id"]]["protected"]), (False, True))
+        history = cli("history", "--branch-id", str(left["id"]))["activity"]
+        check([r["operation"] for r in history], ["fork", "lifetime", "lifetime", "protect", "write", "unprotect", "drop"])
+        check(history[3]["request_id"], protect["request_id"])
+        check({r["scope"] for r in history}, {a["id"]})
+        check([r["operation"] for r in cli("history", "--branch-id", str(a["id"]))["activity"]],
+              ["template", "write", "unprotect"])
+
+
+def activity(executable, root):
+    local["configure"](root)
+    data, state = root / "db", root / "state"
+    for directory in (data, state):
+        directory.mkdir(mode=0o700)
+    os.environ.update(ZEROLITH_ADMIN_SOCKET=str(root / "operator.sock"), ZEROLITH_STATE_DIR=str(state))
+    port = local["free_port"]()
+    create = ("branch", "create", "trial", "--from", "id:0", "--request-id", "original")
+    with local["running"](executable, data, port) as (proc, admin):
+        ctx = api("GET", "/v1/context", 200)
+        path = f"/v1/databases/{ctx['database']}/history"
+        check(catalog()["main"]["head"], 0)
+        check(api("GET", path, 200), dict(cut=0, activity=[]))
+        sql(port, "main", "CREATE TABLE audit_t(k bigint PRIMARY KEY, v text)", "CREATE TABLE\n")
+        base = catalog()["main"]["head"]
+        fork = cli(*create)
+        old = fork["id"]
+        check(cli(*create), fork)
+        cli(*create[:-1], "occupied", error="conflict")
+        with closing(psycopg.connect(dsn(port, "trial"), autocommit=True)) as conn:
+            edit = "INSERT INTO audit_t VALUES (1,'private')"
+            local["query"](conn, f"BEGIN; {edit}; ROLLBACK",
+                           [{"tag": "BEGIN"}, {"tag": "INSERT 0 1"}, {"tag": "ROLLBACK"}])
+            local["query"](conn, f"BEGIN; {edit}; {edit}",
+                           [{"tag": "BEGIN"}, {"tag": "INSERT 0 1"}, dict(error="23505", schema_name="public",
+                                    table_name="audit_t", constraint_name="audit_t_pkey")], "INERROR")
+            local["query"](conn, "ROLLBACK", [{"tag": "ROLLBACK"}])
+            local["query"](conn, f"BEGIN; {edit}; UPDATE audit_t SET v='changed'; COMMIT",
+                           [{"tag": "BEGIN"}, {"tag": "INSERT 0 1"}, {"tag": "UPDATE 1"}, {"tag": "COMMIT"}])
+            local["query"](conn, "BEGIN; DELETE FROM audit_t", [{"tag": "BEGIN"}, {"tag": "DELETE 1"}], "INTRANS")
+        write = catalog()["trial"]["head"]
+        pin = cli("snapshot", "create", "saved", "--from", f"id:{old}", "--request-id", "pin")["id"]
+        release = cli("snapshot", "drop", f"id:{pin}", "--request-id", "release")["version"]
+        drop = cli("branch", "drop", f"id:{old}", "--request-id", "drop")["version"]
+        new = cli(*create[:-1], "again")["id"]
+        check(cli(*create), fork)
+        expected = [
+            (base, "write", 0, None, None, None), (old, "fork", old, None, base, "original"),
+            (write, "write", old, None, None, None), (pin, "pin", None, pin, write, "pin"),
+            (release, "release", None, pin, None, "release"), (drop, "drop", old, None, None, "drop"),
+            (new, "fork", new, None, base, "again"),
+        ]
+        result = cli("history")
+        check(api("GET", path, 200), result)
+        check(result["cut"], new)
+        rows = result["activity"]
+        check(len(rows), len(expected))
+        for row, (version, operation, branch, snapshot, source, request) in zip(rows, expected, strict=True):
+            check(row["time"] > 0, True)
+            check(row, dict(ctx, time=row["time"], version=version, operation=operation, scope=0,
+                            branch_id=branch, snapshot_id=snapshot, principal="postgres",
+                            source_cut=source, request_id=request, agent_id=None, run_id=None))
+        check(cli("history", "--branch-id", str(old))["activity"], [rows[i] for i in (1, 2, 5)])
+        check(cli("history", "--branch-id", str(pin))["activity"], [])
+        check(cli("history", "--agent-id", "a&b", "--run-id", "r")["activity"], [])
+        check(cli("history", "--from-version", str(write), "--to-version", str(pin))["activity"], rows[2:4])
+        for query in ["branch_id=trial", "run_id=%GG", "agent_id=", "limit=0", "limit=1&limit=2",
+                      "cursor=1", "from_version=2&to_version=1", "principal=postgres", "to_version=+3"]:
+            check(api("GET", path + "?" + query, 400)["code"], "invalid")
+        for opts in [("--request-id", "x"), ("--limit", "0"), ("--from", "main"), ("--left-at", "1")]:
+            cli("history", *opts, error="invalid")
+        cli("branch", "list", "--agent-id", "x", error="invalid")
+        first = cli("history", "--limit", "3")
+        check(first["activity"], rows[:3])
+        token = first["cursor"]
+        check(len(bytes.fromhex(token)), 16)
+        url = path + "?limit=3&cursor=" + token
+        for option in ("branch_id=0", "run_id=a", "agent_id=b", "from_version=0", "to_version=100"):
+            check(api("GET", url + "&" + option, 400)["code"], "invalid")
+        cli("history", "--limit", "2", "--cursor", token, error="invalid")
+        sql(port, "trial", edit, "INSERT 0 1\n")
+        second = api("GET", url, 200)
+        check(second["cut"], new)
+        check(second["activity"], rows[3:6])
+        check(cli("history", "--limit", "3", "--cursor", token), second)
+        last = dict(activity=rows[6:], cut=new)
+        for _ in range(2):
+            check(cli("history", "--limit", "3", "--cursor", second["cursor"]), last)
+        fresh = cli("history")
+        check(fresh["activity"][:-1], rows)
+        check(fresh["activity"][-1], dict(rows[2], branch_id=new, version=catalog()["trial"]["head"],
+                                          time=fresh["activity"][-1]["time"]))
+        local["stop"](proc, admin, signal.SIGKILL)
+    with local["running"](executable, data, port) as (proc, admin):
+        check(api("GET", url, 410)["code"], "unavailable_version")
+        check(cli(*create), fork)
+        check(cli("history"), fresh)
+        with closing(psycopg.connect(dsn(port, "trial"), autocommit=True)) as conn:
+            activity_settings(conn)
+        after = cli("history")["activity"]
+        check(after[:-1], fresh["activity"])
+        check(after[-1], dict(rows[2], branch_id=new, version=catalog()["trial"]["head"], time=after[-1]["time"]))
+        local["stop"](proc, admin, signal.SIGTERM)
+
+
+def diff_pages(port, path):
+    seed, left, right = diffs["CASES"]["divergent"]
+    sql(port, "main", seed, "CREATE TABLE\nCREATE INDEX\nINSERT 0 2\n")
+    base = catalog()["main"]["head"]
+    branch = cli("branch", "create", "paged", "--from", "main")["id"]
+    for stmt, tag in zip(left, ["UPDATE 1\n", "ALTER TABLE\n"], strict=True):
+        sql(port, "main", stmt, tag)
+    sql(port, "paged", right[0], "ALTER TABLE\nDELETE 1\nUPDATE 1\n")
+    heads = catalog()
+    a, b = heads["main"]["head"], heads["paged"]["head"]
+    cuts = dict(base=dict(branch_id=0, cut=base), left=dict(branch_id=0, cut=a),
+                right=dict(branch_id=branch, cut=b))
+    edits = diffs["EXPECTED"]["divergent"]
+    whole = dict(**cuts, changes=edits)
+    url = f"{path}?left=0&right={branch}"
+    args = ("branch", "diff", "main", "paged")
+    check(api("GET", url, 200), whole)
+    check(cli(*args), whole)
+    page = api("GET", url + "&limit=2", 200)
+    token = page.pop("cursor")
+    check(len(bytes.fromhex(token)), 16)
+    check(page, dict(**cuts, changes=dict(left=edits["left"], right=[])))
+    resume = url + "&limit=2&cursor=" + token
+    for other in [resume.replace("left=0", f"left={branch}"), resume.replace("limit=2", "limit=3"),
+                  resume + f"&right_version={b}", resume + "&cursor=" + token]:
+        check(api("GET", other, 400)["code"], "invalid")
+    api("GET", resume.replace("/databases/", "/databases/other"), 404)
+    for invalid in ["&limit=0", "&limit=1&limit=1", "&left_at=1&left_version=1",
+                    "&right_version=1&right_at=2", "&left=0", "&right_at=+1",
+                    "&left_version=18446744073709551616", "&cursor=", "&cursor=not-a-handle"]:
+        check(api("GET", url + invalid, 400)["code"], "invalid")
+    for gone in ["&left_version=0", "&right_version=0", "&right_at=0", "&left_at=9999999999",
+                 "&cursor=" + "0" * 32]:
+        check(api("GET", url + gone, 410)["code"], "unavailable_version")
+    instant = int(time.time())
+    time.sleep(max(0, instant + 1.02 - time.time()))
+    sql(port, "main", "DELETE FROM items", "DELETE 2\n")
+    sql(port, "paged", "DELETE FROM items", "DELETE 1\n")
+    for filters, flags in [(f"left_version={a}&right_at={instant}", ("--left-version", str(a), "--right-at", str(instant))),
+                           (f"left_at={instant}&right_version={b}", ("--left-at", str(instant), "--right-version", str(b)))]:
+        check(api("GET", url + "&" + filters, 200), whole)
+        check(cli(*args, *flags), whole)
+    check(api("GET", url + f"&left_version={base}&right_version={branch}", 200)["changes"],
+          dict(left=[], right=[]))
+    middle = cli(*args, "--limit", "2", "--cursor", token)
+    check(api("GET", resume, 200), middle)
+    last = middle.pop("cursor")
+    check(middle, dict(**cuts, changes=dict(left=[], right=edits["right"][:2])))
+    final = dict(**cuts, changes=dict(left=[], right=edits["right"][2:]))
+    end = cli(*args, "--limit", "2", "--cursor", last)
+    check(end, final)
+    check_sequence([page, middle, end], [
+        dict(**cuts, changes=dict(left=edits["left"], right=[])),
+        dict(**cuts, changes=dict(left=[], right=edits["right"][:2])),
+        final,
+    ])
+    check(api("GET", resume.replace(token, last), 200), final)
+    deadline = cli("branch", "ttl", "paged", "--seconds", "2")["expires_at"]
+    time.sleep(max(0, deadline - time.time() + .05))
+    check(api("GET", resume, 404)["code"], "not_found")
+    cli("branch", "create", "paged", "--from", "main")
+    api("GET", resume, 404)
+    cli(*args, "--limit", "2", "--cursor", token, error="invalid")
+
+
+def large_diff(port, path):
+    # JSON encodes each SOH as six bytes. Exercise the real response ceiling
+    # independently of the explicit change limit, without huge SQL commands.
+    sql(port, "main", "CREATE TABLE wide(id bigint PRIMARY KEY, v text)", "CREATE TABLE\n")
+    branch = cli("branch", "create", "wide", "--from", "main")["id"]
+    url = f"{path}?left=0&right={branch}"
+    value = "\x01" * (2 * 1024 * 1024)
+    with closing(psycopg.connect(dsn(port, "wide"), autocommit=True)) as conn:
+        for i in range(6):
+            check(conn.execute(f"INSERT INTO wide VALUES ({i},'{value}')").statusmessage, "INSERT 0 1")
+        first = api("GET", url, 200)
+        second = api("GET", url + "&cursor=" + first.pop("cursor"), 200)
+        before, after = first.pop("changes"), second.pop("changes")
+        check(first, second)
+        check([len(before["right"]), len(after["right"])], [5, 1])
+        check(before["left"] + after["left"], [])
+        for i, change in enumerate(before["right"] + after["right"]):
+            check(change == ["insert", "wide", [i, value]], True)
+        check(conn.execute(f"INSERT INTO wide VALUES (6,'{value * 6}')").statusmessage, "INSERT 0 1")
+        check(api("GET", url + "&limit=6", 200)["changes"] == before, True)
+        cut = catalog()["wide"]["head"]
+        check(api("GET", f"{path}?left={branch}&right={branch}&left_version={cut - 1}", 413)["code"], "too_large")
+
+
+def diff_process(executable, root, exercise):
+    local["configure"](root)
+    data = root / "db"
+    (root / "state").mkdir(mode=0o700)
+    os.environ.update(ZEROLITH_STATE_DIR=str(root / "state"))
+    data.mkdir(mode=0o700)
+    os.environ.update(ZEROLITH_ADMIN_SOCKET=str(root / "operator.sock"))
+    port = local["free_port"]()
+    with local["running"](executable, data, port) as (proc, admin):
+        ctx = api("GET", "/v1/context", 200)
+        exercise(port, f"/v1/databases/{ctx['database']}/diff")
+        local["stop"](proc, admin, signal.SIGTERM)
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as tmp:
+        database_replay(sys.argv[1], Path(tmp))
+    with tempfile.TemporaryDirectory() as tmp:
+        activity(sys.argv[1], Path(tmp))
+    with tempfile.TemporaryDirectory() as tmp:
+        protected_paths(sys.argv[1], Path(tmp))
+    for exercise in (diff_pages, large_diff):
+        with tempfile.TemporaryDirectory() as tmp:
+            diff_process(sys.argv[1], Path(tmp), exercise)
+    with tempfile.TemporaryDirectory() as tmp:
+        early_errors(sys.argv[1], Path(tmp))
+        replay(sys.argv[1], Path(tmp))
+    with tempfile.TemporaryDirectory() as tmp:
+        historical(sys.argv[1], Path(tmp))
+    for replacement in ("file", "socket"):
+        with tempfile.TemporaryDirectory() as tmp:
+            displaced_endpoint(sys.argv[1], Path(tmp), replacement)
+    print("M6 historical views: typed psql targets, fixed rows, read-only transactions and retirement checked.")
+    print("M6 local workspace: psql, HTTP, CLI, two pinned diffs, name reuse, expiry and two crash recoveries checked.")

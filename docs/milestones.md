@@ -1,6 +1,6 @@
 # Phase 1 実装マイルストーン
 
-**M5のSQL直接実行**まで、親子のブランチで行と列を独立して変更し、索引を使った検索や再起動後の読み取りを試せます。M6で同じ操作を `psql` とCLIから試せるようにし、M8で[Phase 1の全受け入れ手順](../.ael/phase1.k)を通します。
+M5 covers direct SQL execution. In M6, a local administrator can edit branches independently through `psql`, compare them through the CLI and read them again after restart. M8 requires all [Phase 1 acceptance flows](../.ael/phase1.k).
 
 上から順に、最初の未完了項目が次の着手点です。各項目は、その段階のBlood実装で完了条件を再現できた時点でチェックし、確認手順と結果へのリンクを添えます。パッケージ名は主な実装先を示します。後の段階で必要な機能は順次追加します。
 
@@ -68,7 +68,7 @@
 
   **完了条件**　クリーンなLinux環境で `zerolith start` から起動し、`psql` で初期データを投入できる。CLIと管理APIから分岐・差分確認ができ、作業ブランチ限定の資格情報では `main` に接続できない。再起動後も親子の行・列・索引がそれぞれ正しい。[顧客ごとの分離](../.ael/branch_scope.k)を同名の作業先、失効後の接続、保護変更と移出入で確認する。
 
-  **途中結果**　[ローカル接続の検査](verification-map.md#m6-のローカル接続)で、管理者による `main` への接続、初期投入、待機と切断、停止後の読み戻しを確認しました。管理APIとCLIからの分岐・差分、作業ブランチ限定の接続、再起動後の親子比較は残っています。
+  [Local process checks](verification-map.md#m6-のローカル接続) cover administrator login, initial data, waits, disconnects, branch creation, comparison and recovery of both branches. Branch-scoped credentials and portable export and import remain open.
 
 ## 障害対応とリリース
 

@@ -154,4 +154,6 @@ nix develop -c tools/verify quick
 
 別接続の未確定更新を読み取れないこと、行の待機後に確定・切断の結果を反映することを確認します。同じ保存先での二重起動は別ポートでも拒否します。通常停止と強制終了の両方で未確定行が消え、成功応答を受けた行は再起動後も残ります。停止後に保存先を破損させると再初期化を拒否します。
 
-この検査は管理API、ブランチ限定の資格情報、TLS、拡張問い合わせ、psql の表定義表示、9クライアントの全操作をカバーしません。PostgreSQL 同士で校正する互換性検査と製品での合否は区別します。
+Run `nix develop -c python3 -I formal/local_workspace.py result/bin/zerolith` to exercise the [local operator API, CLI and psql](../formal/local_workspace.py) under the same OS user. The test checks rows, columns and indexes on both branches, pinned diffs, snapshot restore, protected paths, retries after name reuse, expiry during a lock wait and automatic retirement. It compares receipts and activity across two forced stops.
+
+Branch-scoped credentials, TLS, extended queries, psql schema inspection and the full nine-client matrix remain separate checks. PostgreSQL reference runs calibrate the comparison tools.

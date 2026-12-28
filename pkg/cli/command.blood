@@ -12,6 +12,8 @@ pub enum Resource { Branch(Target), Snapshot(Target) }
 @derive(Eq, Show)
 pub enum Operation {
     Fork { source: Target, at: branches.Selector, name: str, ttl: Option<u64> },
+    Template { source: Target, version: u64, name: str },
+    Protection { target: Target, protected: bool },
     Restore { pin: u64, name: str, ttl: Option<u64> },
     Pin { source: Target, at: branches.Selector, name: str },
     Drop(Target),
@@ -22,10 +24,11 @@ pub enum Operation {
     BranchView { target: Target, at: branches.Selector },
     SnapshotView(Target),
     Diff { left: Target, right: Target },
+    History,
     Show(str),
 }
 
-pub struct Command { json: bool, request_id: Option<str>, operation: Operation }
+pub struct Command { json: bool, request_id: Option<str>, operation: Operation, page_options: str = "", parent: Option<str> = .None }
 pub struct Request { method: str, path: str, body: str }
 
 @derive(cli.Command)
@@ -34,12 +37,25 @@ priv struct Args {
     words: Vec<str>,
     @cli.Command(count: true)
     json: u64,
+    @cli.Command(prescan: true)
     request_id: Option<str>,
     from: Option<str>,
+    from_template: Option<str>,
     snapshot: Option<str>,
     at: Option<str>,
     ttl: Option<str>,
     seconds: Option<str>,
+    left_version: Option<str>,
+    left_at: Option<str>,
+    right_version: Option<str>,
+    right_at: Option<str>,
+    branch_id: Option<str>,
+    agent_id: Option<str>,
+    run_id: Option<str>,
+    from_version: Option<str>,
+    to_version: Option<str>,
+    limit: Option<str>,
+    cursor: Option<str>,
     @cli.Command(count: true)
     clear: u64,
 }
@@ -69,12 +85,21 @@ priv fn name(text: str) -> str fails { Error } {
     text.clone()
 }
 
+priv fn check_path(text: str) fails { Error } {
+    if text.is_empty() || text.starts_with("/") || text.ends_with("/") || text.contains("//") { fail .Invalid }
+    for part in text.split("/") {
+        if (try branches.check_segment(part)) is .Err(_) { fail .Invalid }
+    }
+}
+
 // Numeric names stay names. Strip exactly one prefix so that name:id:7
 // references the literal name "id:7" and name:name:x references "name:x".
-priv fn target(text: str) -> Target fails { Error } {
+priv fn target(text: str, branch: bool = true) -> Target fails { Error } {
     if (try text.strip_prefix("id:")) is .Ok(id) { return .Id(number(id)?) }
-    if (try text.strip_prefix("name:")) is .Ok(n) { return .Name(name(n)?) }
-    .Name(name(text)?)
+    let value = text.strip_prefix("name:") ?? text.clone()
+    if !branch { return .Name(name(value)?) }
+    check_path(value)?
+    .Name(value)
 }
 
 priv fn check_request_id(text: str) fails { Error } {
@@ -85,6 +110,11 @@ priv fn create(a: Args, branch: bool) -> Operation fails { Error } {
     if a.words.len() != 3 || (!branch && a.ttl.is_some()) { fail .Invalid }
     let dest = name(a.words[2])?
     let ttl = lifetime(a.ttl)?
+    if a.from_template is .Some(value) {
+        if !branch || value.starts_with("-") || a.from.is_some() || a.snapshot.is_some() || ttl.is_some() { fail .Invalid }
+        let .Version(version) = cut(a.at)? else { fail .Invalid }
+        return .Template { source: target(value)?, version, name: dest }
+    }
     if a.snapshot is .Some(value) {
         if !branch || a.from.is_some() || a.at.is_some() { fail .Invalid }
         let pin = if (try value.strip_prefix("id:")) is .Ok(id) { number(id)? } else { number(value)? }
@@ -102,6 +132,12 @@ priv fn create(a: Args, branch: bool) -> Operation fails { Error } {
 
 priv fn operation(a: Args) -> Operation fails { Error } {
     let words = a.words
+    if a.from_template.is_some() && (words.len() != 3 || words[0] != "branch" || words[1] != "create") { fail .Invalid }
+    if words.len() == 1 && words[0] == "history" {
+        if a.request_id.is_some() || a.from.is_some() || a.snapshot.is_some() || a.at.is_some() ||
+            a.ttl.is_some() || a.seconds.is_some() || a.clear != 0 { fail .Invalid }
+        return .History
+    }
     if words.len() < 2 { fail .Invalid }
     let branch = words[0] == "branch"
     let snapshot = words[0] == "snapshot"
@@ -119,12 +155,15 @@ priv fn operation(a: Args) -> Operation fails { Error } {
     }
     if a.at.is_some() { fail .Invalid }
     if (branch || snapshot) && words[1] == "drop" && words.len() == 3 {
-        let item = target(words[2])?
+        let item = target(words[2], branch)?
         return if branch { .Drop(item) } else { .Release(item) }
+    }
+    if branch && words.len() == 3 && (words[1] == "protect" || words[1] == "unprotect") {
+        return .Protection { target: target(words[2])?, protected: words[1] == "protect" }
     }
     if a.request_id.is_some() { fail .Invalid }
     if snapshot && words[1] == "view" && words.len() == 3 {
-        return .SnapshotView(target(words[2])?)
+        return .SnapshotView(target(words[2], false)?)
     }
     if (branch || snapshot) && words[1] == "list" && words.len() == 2 {
         return if branch { .Branches } else { .Snapshots }
@@ -139,19 +178,125 @@ priv fn operation(a: Args) -> Operation fails { Error } {
     fail .Invalid
 }
 
+priv fn check_id_option(args: Vec<str>, id: str) fails { Error } {
+    check_request_id(id)?
+    // A missing value for another option can swallow an ID flag. Refuse
+    // ambiguous spellings even when the parser reports just one hit.
+    let seen = false
+    for arg in args {
+        if arg == "--" { break }
+        if arg != "--request-id" && !arg.starts_with("--request-id=") { continue }
+        if seen || (arg == "--request-id" && id.starts_with("-")) { fail .Invalid }
+        seen = true
+    }
+    if !seen { fail .Invalid }
+}
+
+priv fn is_option(word: str) -> bool {
+    word != "-" && word.starts_with("-")
+}
+
+// Diagnostic only. Collect operands independently of option order. Use the
+// CLI schema for arity, but never consume the next flag as a missing value.
+pub fn supplied_id(args: Vec<str>) -> Option<str> {
+    let spec = cli.describe<Args>("zerolith")
+    let end = args.index_of("--") ?? args.len()
+    let flag: Option<u64> = .None
+    let words: Vec<u64> = []
+    let i = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        if i < end && is_option(arg) {
+            if arg == "--request-id" || arg.starts_with("--request-id=") {
+                if flag.is_some() { return .None }
+                flag = .Some(i)
+            }
+            if cli.next_value_words_bytes(spec, std.bytes.of_str(arg)) == 1 &&
+                i + 1 < end && !is_option(args[i + 1]) { i += 1 }
+        } else if i != end { words.push(i) }
+        i += 1
+    }
+    if words.len() >= 2 && args[words[0]] == "request" && args[words[1]] == "show" {
+        if flag.is_some() || words.len() != 3 || !branches.valid_request_id(args[words[2]]) { return .None }
+        return .Some(args[words[2]].clone())
+    }
+    let .Some(start) = flag else { return .None }
+    let hits = cli.prescan(spec, args[start..end])
+    if hits.len() != 1 { return .None }
+    let .Some(id) = hits[0].text else { return .None }
+    if (try check_id_option(args, id)) is .Err(_) { return .None }
+    .Some(id.clone())
+}
+
+pub fn valid_cursor(token: str) -> bool {
+    if token.len() != 32 { return false }
+    for b in std.bytes.of_str(token) {
+        if std.enc.hex_nibble(b).is_none() { return false }
+    }
+    true
+}
+
+priv fn page_options(a: Args, op: Operation) -> str fails { Error } {
+    let history = op is .History
+    if !history && (a.branch_id.is_some() || a.agent_id.is_some() || a.run_id.is_some() ||
+        a.from_version.is_some() || a.to_version.is_some()) { fail .Invalid }
+    if !(op is .Diff { .. }) && (a.left_version.is_some() || a.left_at.is_some() ||
+        a.right_version.is_some() || a.right_at.is_some()) { fail .Invalid }
+    if (a.left_version.is_some() && a.left_at.is_some()) ||
+        (a.right_version.is_some() && a.right_at.is_some()) { fail .Invalid }
+    let out = ""
+    for (key, value) in [("left_version", a.left_version.clone()), ("left_at", a.left_at.clone()),
+                         ("right_version", a.right_version.clone()), ("right_at", a.right_at.clone())] {
+        if value is .Some(text) { out.push("&$key=${number(text)?}") }
+    }
+    if history {
+        if a.branch_id is .Some(id) { out.push("&branch_id=${number(id)?}") }
+        let lower = 0u64
+        if a.from_version is .Some(text) {
+            lower = number(text)?
+            out.push("&from_version=$lower")
+        }
+        if a.to_version is .Some(text) {
+            let upper = number(text)?
+            if upper < lower { fail .Invalid }
+            out.push("&to_version=$upper")
+        }
+        for (key, value) in [("agent_id", a.agent_id.clone()), ("run_id", a.run_id.clone())] {
+            if value is .Some(id) {
+                if id.is_empty() || id.starts_with("--") { fail .Invalid }
+                out.push("&$key=${segment(id)}")
+            }
+        }
+    }
+    if lifetime(a.limit)? is .Some(n) { out.push("&limit=$n") }
+    if a.cursor is .Some(token) {
+        if !valid_cursor(token) { fail .Invalid }
+        out.push("&cursor=$token")
+    }
+    if out.is_empty() { return "" }
+    if history {
+        let .Ok(query) = try out.strip_prefix("&") else { fail .Invalid }
+        return "?$query"
+    }
+    if !(op is .Diff { .. }) { fail .Invalid }
+    out
+}
+
 pub fn parse(args: Vec<str>) -> Command fails { Error } {
     let .Ok(a) = try cli.parse<Args>(args) else { fail .Invalid }
     if a.json > 1 { fail .Invalid }
-    if a.request_id is .Some(id) {
-        // A separate value may be a missing value followed by another
-        // flag. Only accept a leading hyphen in the attached form.
-        if id.starts_with("-") {
-            for arg in args {
-                if arg == "--" { break }
-                if arg == "--request-id" { fail .Invalid }
-            }
-        }
-        check_request_id(id)?
+    if a.request_id is .Some(id) { check_id_option(args, id)? }
+    let parent: Option<str> = .None
+    if a.words.len() == 3 && a.words[0] == "branch" && a.words[1] == "create" && a.words[2].contains("/") {
+        if a.from_template.is_some() { fail .Invalid }
+        check_path(a.words[2])?
+        let parts = a.words[2].split("/")
+        let leaf = parts[parts.len() - 1].clone()
+        let .Ok(path) = try a.words[2].strip_suffix("/$leaf") else { fail .Invalid }
+        parent = .Some(path)
+        a.words[2] = leaf
     }
-    .{ json: a.json == 1, request_id: a.request_id.clone(), operation: operation(a)? }
+    let op = operation(a)?
+    let options = page_options(a, op)?
+    .{ json: a.json == 1, request_id: a.request_id.clone(), operation: op, page_options: options, parent }
 }

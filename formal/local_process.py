@@ -896,9 +896,9 @@ def reset_waiter(dsn, holder, observer):
     readback(observer, ITEMS)
 
 
-def reject_startup(peer):
+def reject_startup(peer, database=b"main"):
     with peer.makefile("rb") as reader:
-        packet = struct.pack("!I", 196608) + b"user\0postgres\0database\0main\0\0"
+        packet = struct.pack("!I", 196608) + b"user\0postgres\0database\0" + database + b"\0\0"
         # Split the length word across a read without any queued successor.
         peer.sendall(b"\0")
         if select.select([peer], [], [], 0.05)[0]:

@@ -2,7 +2,7 @@
 
 **普段はPostgreSQL用のアプリから使い、エージェントには本番のある時点から分けた書き込み可能なDBを渡せます。** エージェントが列を増やしても、行を消しても、本番には反映されません。作業後は差分を見て、ブランチごと破棄できます。通常の分岐から成果を取り込むには、本番に生じる変更を審査し、管理者がその内容を明示的に承認します。
 
-初期製品のサーバー、SQL、ストレージ、複製、管理API、CLIを **Blood** で作ります。Linuxで単一バイナリを動かすセルフホスト型OSSを目指します。現在は[ローカルのブランチ対応KV](branch-kv.md)で[複数の取引](transaction-schedules.md#bloodのkvで確認する範囲)を実行し、[デモのSQLをBloodに直接渡して検証](verification-map.md#m5-の分岐と-ddl)できます。[ローカルサーバー](verification-map.md#m6-のローカル接続)では、管理者が `psql` から `main` に接続できます。以下は管理APIやCLIを含むPhase 1の仕様です。
+The Phase 1 target is a self-hosted Linux binary built in **Blood**. The [local KV store](branch-kv.md) runs [concurrent transactions](transaction-schedules.md) and supports [direct SQL checks](verification-map.md#m5-の分岐と-ddl). A local administrator can [create branches with the CLI or API](../README.md#branch-a-local-database), update them independently with `psql` and inspect the differences. The requirements below also cover planned work such as branch-scoped credentials.
 
 [実装マイルストーン](milestones.md)で、開発の順序と各段階の完了条件を確認できます。
 
@@ -61,6 +61,24 @@ zerolith branch diff main trial --json
 
 この時点で `main` には元の2行が残ります。`trial` だけに列が増え、2番の行だけが残ります。サーバーの再起動後も同じ結果を求めます。これが最初に人に見せられるデモです。**Phase 1の完了には、後述の障害試験と互換性試験も必要です。**
 
+### Inspect committed activity
+
+Run `zerolith history --branch-id 3 --limit 10 --json` or use the database's `GET /history?branch_id=3&limit=10`. The immutable ID still selects a retired branch after name reuse. Omit the branch filter to include snapshot operations with their own `snapshot_id`. The server intersects exact `--agent-id` and `--run-id` filters with inclusive `--from-version` and `--to-version` bounds. HTTP uses `agent_id`, `run_id`, `from_version` and `to_version`.
+
+The `activity` array follows database commit order. A transaction with several SQL writes records one event at commit. Local sessions use the authenticated principal `postgres` without agent or run IDs. Changing `application_name` does not change this identity. Automatic expiry records `expire` with a null principal. Rollbacks, reads, internal allocations, rejected mutations and retries add no events. Older writes without recorded actors stay unattributed. Receipts remain available after activity ages out.
+
+### Compare and page through changes
+
+Run `zerolith branch diff main trial --limit 2 --json` for two changes per page, left side first. Select each endpoint independently with `--left-version` or `--left-at` (Unix seconds) and the corresponding right options. Each omitted selector uses the initial head. HTTP accepts immutable IDs in `GET /diff?left=0&right=3&limit=2` and optional `left_version`, `left_at`, `right_version` or `right_at`. The server pins the common base and both endpoints, rechecks both branches on each fetch and splits responses at 64 MiB even without a limit. A single oversized change returns 413.
+
+For history and diffs, repeat the same options and limit with `--cursor TOKEN` or `&cursor=TOKEN`. Each fetch rechecks access and excludes later commits. Each operation retains up to 32 scans with the last 64 cursors per scan. Restart the scan after a 410 response due to eviction, five minutes of inactivity, server restart or loss of the next retained event.
+
+### Connect to a historical view
+
+Use `zerolith branch view trial --at 42 --json`, `--at at:SECONDS` for a Unix timestamp, or `zerolith snapshot view save --json`. The CLI and scoped `GET /view` return the selected `cut` and a credential-free `target.dbname`. Pass that name to `psql -d` with the usual administrator settings.
+
+The server rechecks `history:BRANCH_ID:CUT` or `snapshot:SNAPSHOT_ID:CUT` at login and pins the read-only view until disconnect. Branch retirement or snapshot release stops the corresponding session at the next statement. An independent snapshot survives retirement of its source. Prefix literal names beginning with `branch:`, `history:`, `snapshot:` or `name:` with `name:`.
+
 ### 誰が何をできるか
 
 - 実際に作業を渡すときは、管理者が `trial` の接続・読み取り・書き込み権限と対応するSQLロールを付与します。エージェントはその権限で期限付きの接続情報を取得できます。パスワードは発行時に一度だけ受け取ります。この接続情報で `main` には入れません。
@@ -76,7 +94,7 @@ zerolith branch diff main trial --json
 
 [顧客分離の受け入れ条件](../.ael/branch_scope.k)では、アプリが顧客IDごとにDB IDと本番ブランチの不変IDの組を保存します。ブランチIDはDB内でのみ一意です。顧客台帳、組織、契約、料金プラン、配置の自動化はOSSの起動条件に含めません。DB管理者は信頼する前提です。書き込みの確定順、機器、復旧単位はDB内で共有します。処理時間からの推測防止、専用の性能や障害分離は保証しません。
 
-たとえば管理者が `main` の12版のスキーマと初期データに顧客情報が含まれないことを確認し、作成ごとにその版を承認します。以下は実装予定の操作です。
+For example, the local administrator checks that version 12 of `main` contains only the approved schema and seed data, then explicitly selects that version for each customer.
 
 ```sh
 zerolith branch create A --from-template main --at 12
@@ -92,7 +110,7 @@ zerolith branch create B/staging --from B
 
 管理操作の再送はDB・認証済み主体・要求IDで識別します。DB作成と移入はローカルストア・操作者・要求IDを使います。移行前の異なるテナントでDB IDが重複し得るため、旧形式は元のファイルを保持して拒否します。新形式は空の保存先で開始します。
 
-現行のBlood実装では、別の親に同名の `staging` を作ると2件目が拒否されます。顧客分離は[参照モデルでの検証段階](verification-map.md)です。実機で受け入れ試験に通るまでは顧客間の分離に利用できません。
+The [local administrator checks](../formal/local_workspace.py) create both `A/staging` and `B/staging` and reject cross-scope copies and comparisons. Reusing a parent path cannot reattach its former children. Protection blocks deletion and TTL changes while still allowing authorized SQL. Clear a deadline before enabling protection. These checks use a trusted administrator. Restricted credentials and portable export and import still require separate acceptance tests.
 
 ## 2. 同時に変更した場合
 

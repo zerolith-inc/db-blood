@@ -9,7 +9,7 @@ priv fn initial() -> Catalog {
     Catalog {
         version: 0, floor: 0, times: [0],
         nodes: [.{ id: 0, branch: 0, prior: 0, changes: [] }],
-        live: [.{ id: 0, name: std.bytes.of_str("main"), cut: 0 }],
+        live: [.{ id: 0, name: std.bytes.of_str("main"), cut: 0, protected: true }],
         pins: [], readers: [],
     }
 }
@@ -21,10 +21,11 @@ priv fn find_root(roots: Vec<Root>, id: u64) -> u64 fails { Error } {
     fail .Invalid
 }
 
-priv fn free_name(roots: Vec<Root>, name: Vec<u8>) fails { Error } {
+priv fn free_name(roots: Vec<Root>, name: Vec<u8>, parent_id: Option<u64> = .None, pin_scope: Option<u64> = .None) fails { Error } {
     if name.is_empty() || name.len() > 255 { fail .Invalid }
     for root in roots {
-        if root.name == name { fail .Invalid }
+        let same = if pin_scope is .Some(scope) { root.scope == scope } else { root.parent_id == parent_id }
+        if same && root.name == name { fail .Invalid }
     }
 }
 
@@ -58,15 +59,15 @@ priv fn resolve(c: Catalog, branch: u64, selector: Selector, now: u64) -> u64 fa
 // preconditions on the recorded source cut, never a new wall clock.
 priv fn validate(c: Catalog, version: u64, time: u64, edit: Edit) fails { Error } {
     if version != c.times.len() || time < c.times[c.version] { fail .Invalid }
+    if edit is .Sql { actor, .. } && !valid_actor(actor) { fail .Invalid }
     match edit {
         .Managed(item) => check_decision(c, version, time, item)?,
-        .Write { branch, changes } => {
+        .Write { branch, changes } | .Sql { branch, changes, .. } => {
             let i = find_root(c.live, branch)?
             if expired(c.live[i], time) || changes.is_empty() { fail .Invalid }
         },
         .Drop(id) => {
-            if id == 0 { fail .Invalid }
-            let _ = find_root(c.live, id)?
+            if c.live[find_root(c.live, id)?].protected { fail .Invalid }
         },
         .Release(id) => { let _ = find_root(c.pins, id)? },
         .Fork { name, source } => {
@@ -74,7 +75,7 @@ priv fn validate(c: Catalog, version: u64, time: u64, edit: Edit) fails { Error 
             require_cut(c, source)?
         },
         .Pin { name, source } => {
-            free_name(c.pins, name)?
+            free_name(c.pins, name, .None, .Some(0))?
             require_cut(c, source)?
         },
     }
@@ -83,6 +84,8 @@ priv fn validate(c: Catalog, version: u64, time: u64, edit: Edit) fails { Error 
 priv fn require_cut(c: Catalog, source: u64) fails { Error } {
     let i = node_index(c, source)
     if i == c.nodes.len() || c.nodes[i].id != source { fail .Invalid }
+    // Unmanaged KV commands can only create shared, top-level names.
+    if scope_of(c.receipts, c.nodes[i].branch)? != 0 { fail .Invalid }
 }
 
 priv fn publish(mut c: Catalog, version: u64, time: u64, edit: Edit) fails { Error } {
@@ -93,8 +96,9 @@ priv fn publish(mut c: Catalog, version: u64, time: u64, edit: Edit) fails { Err
 priv fn publish_validated(mut c: Catalog, version: u64, time: u64, edit: Edit) fails { Error } {
     if edit is .Managed(item) {
         if effect(item)? is .Some(mutation) { apply_effect(mut c, version, mutation)? }
-        project_deadline(mut c.live, item)?
         c.receipts.push(item.clone())
+        if item.outcome is .Pinned(_) { project(mut c.pins, c.receipts, item)? }
+        else { project(mut c.live, c.receipts, item)? }
     } else { apply_effect(mut c, version, edit)? }
     c.times.push(time)
     c.version = version
@@ -103,8 +107,9 @@ priv fn publish_validated(mut c: Catalog, version: u64, time: u64, edit: Edit) f
 priv fn apply_effect(mut c: Catalog, version: u64, edit: Edit) fails { Error } {
     match edit {
         .Managed(_) => fail .Invalid,
-        .Write { branch, changes } => {
+        .Write { branch, changes } | .Sql { branch, changes, .. } => {
             let i = find_root(c.live, branch)?
+            if edit is .Sql { actor, .. } { c.writes.push(.{ version, branch, actor: actor.clone() }) }
             let prior = c.live[i].cut
             c.nodes.push(.{ id: version, branch, prior, changes: changes.clone() })
             c.live[i].cut = version
