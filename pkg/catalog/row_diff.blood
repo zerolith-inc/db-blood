@@ -1,0 +1,109 @@
+namespace catalog
+
+@derive(Eq, Show)
+pub enum RowChange {
+    Insert(Vec<keys.Value>),
+    Delete(Vec<keys.Value>),
+    Update { before: Vec<keys.Value>, after: Vec<keys.Value> },
+    Count { row: Vec<keys.Value>, before: u64, after: u64 },
+}
+
+// One representative per side suffices for a group of identical full rows.
+// Keep offsets into the original views so projection never widens old images.
+@derive(Copy)
+priv struct RowGroup {
+    old_index: u64 = 0,
+    new_index: u64 = 0,
+    before: u64 = 0,
+    after: u64 = 0,
+}
+
+priv fn primary_column(table: Table) -> Option<u64> fails { Error } {
+    let position: Option<u64> = .None
+    for i in 0..table.columns.len() {
+        if table.columns[i].primary {
+            if position.is_some() { fail .Invalid }
+            position = .Some(i)
+        }
+    }
+    position
+}
+
+priv fn comparison_key(columns: Vec<keys.Column>, pk: Option<u64>, row: Vec<keys.Value>)
+    -> Vec<u8> fails { Error } {
+    if pk is .Some(i) {
+        if row[i] is .Null { fail .Corrupt }
+        let .Ok(key) = try keys.encode([columns[i]], [row[i].clone()]) else { fail .Corrupt }
+        return key
+    }
+    let projected = row.clone()
+    for _ in row.len()..columns.len() { projected.push(.Null) }
+    let .Ok(key) = try keys.encode(columns, projected) else { fail .Corrupt }
+    key
+}
+
+priv fn group_rows(mut groups: std.BTreeMap<Vec<u8>, RowGroup>, columns: Vec<keys.Column>, pk: Option<u64>,
+    width: u64, rows: Vec<Vec<keys.Value>>, from_base: bool) fails { Error } {
+    for i in 0..rows.len() {
+        if rows[i].len() != width { fail .Corrupt }
+        let key = comparison_key(columns, pk, rows[i])?
+        let group = match groups.get_cloned(key) {
+            .Some(g) => g,
+            .None => RowGroup {},
+        }
+        if from_base {
+            group.old_index = i
+            group.before += 1
+        } else {
+            group.new_index = i
+            group.after += 1
+        }
+        if pk.is_some() && (group.before > 1 || group.after > 1) { fail .Corrupt }
+        groups.insert(key, group)
+    }
+}
+
+priv fn unchanged(old: Vec<keys.Value>, row: Vec<keys.Value>) -> bool {
+    for i in 0..old.len() {
+        if old[i] != row[i] { return false }
+    }
+    for i in old.len()..row.len() {
+        if !(row[i] is .Null) { return false }
+    }
+    true
+}
+
+// The caller pairs tables by identity. Created and dropped tables use the
+// present schema on both sides and an empty view on the missing side.
+// In the current append-only DDL, inherited columns keep their ordinals.
+pub fn row_diff(base: Table, old: Vec<Vec<keys.Value>>, target: Table, rows: Vec<Vec<keys.Value>>)
+    -> Vec<RowChange> fails { Error } {
+    if base.columns.len() > target.columns.len() { fail .Invalid }
+    for i in 0..base.columns.len() {
+        if base.columns[i].kind != target.columns[i].kind { fail .Invalid }
+    }
+    let pk = primary_column(base)?
+    if pk != primary_column(target)? { pk = .None }
+    let columns: Vec<keys.Column> = []
+    for field in target.columns { columns.push(.{ kind: field.kind, nulls: .First }) }
+    let groups: std.BTreeMap<Vec<u8>, RowGroup> = std.BTreeMap.new()
+    group_rows(mut groups, columns, pk, base.columns.len(), old, true)?
+    group_rows(mut groups, columns, pk, target.columns.len(), rows, false)?
+
+    let changes: Vec<RowChange> = []
+    groups.for_each { _, group =>
+        if pk.is_none() {
+            if group.before != group.after {
+                let row = if group.after == 0 { old[group.old_index].clone() } else { rows[group.new_index].clone() }
+                changes.push(.Count { row, before: group.before, after: group.after })
+            }
+        } else if group.before == 0 {
+            changes.push(.Insert(rows[group.new_index].clone()))
+        } else if group.after == 0 {
+            changes.push(.Delete(old[group.old_index].clone()))
+        } else if !unchanged(old[group.old_index], rows[group.new_index]) {
+            changes.push(.Update { before: old[group.old_index].clone(), after: rows[group.new_index].clone() })
+        }
+    }
+    changes
+}
