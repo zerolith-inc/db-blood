@@ -1,0 +1,197 @@
+"""M6 local process acceptance. Pass the path to the foreground zerolith executable."""
+from contextlib import closing, contextmanager
+from pathlib import Path
+from base64 import b64encode
+from hashlib import pbkdf2_hmac, sha256
+from hmac import digest
+import os
+import runpy
+import secrets
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+from threading import Timer
+import time
+
+import psycopg
+
+client = runpy.run_path(str(Path(__file__).with_name("postgres") / "local_server.py"))
+frames = runpy.run_path(str(Path(__file__).with_name("postgres") / "simple_frames.py"))
+HOST = "127.0.0.1"
+ITEMS = client["COMMITTED"]
+AFTER_CRASH = dict(ITEMS, tag="SELECT 3", rows=[*ITEMS["rows"], ["4", "durable"]])
+VALUES = {"tag": "SELECT 3", "fields": [["k", 20, -1], ["v", 25, -1]],
+          "rows": [["1", ""], ["2", None], ["3", "猫"]]}
+
+
+def free_port():
+    with socket.socket() as sock:
+        sock.bind((HOST, 0))
+        return sock.getsockname()[1]
+
+
+def configure(root):
+    # Never pass the client password to the server. Use the standard
+    # PostgreSQL verifier format and require SCRAM on every client.
+    for name in list(os.environ):
+        if name.startswith("PG"):
+            del os.environ[name]
+    password, salt = secrets.token_hex(24), secrets.token_bytes(16)
+    salted = pbkdf2_hmac("sha256", password.encode(), salt, 4096)
+    stored = sha256(digest(salted, b"Client Key", "sha256")).digest()
+    server = digest(salted, b"Server Key", "sha256")
+    verifier = root / "operator"
+    passfile = root / "pgpass"
+    for path in [verifier, passfile]:
+        path.touch(mode=0o600)
+    verifier.write_bytes(b"SCRAM-SHA-256$4096:" + b64encode(salt) + b"$" + b64encode(stored) + b":" + b64encode(server) + b"\n")
+    passfile.write_text(f"{HOST}:*:*:postgres:{password}\n")
+    os.environ.update(PGPASSFILE=str(passfile), PGREQUIREAUTH="scram-sha-256",
+                      ZEROLITH_ADMIN_FILE=str(verifier))
+
+
+def server_env():
+    return {name: value for name, value in os.environ.items() if not name.startswith("PG")}
+
+
+def command(executable, data, port):
+    return [executable, "start", "--data-dir", data, "--port", str(port)]
+
+
+def refused(executable, data, port, stage):
+    # A hang, signal or successful exit is not an explicit rejection.
+    result = subprocess.run(command(executable, data, port), env=server_env(), stdin=subprocess.DEVNULL, timeout=10)
+    if result.returncode <= 0:
+        raise AssertionError((stage, "expected refusal", result.returncode))
+
+
+@contextmanager
+def running(executable, data, port):
+    dsn = client["local_dsn"](HOST, port)
+    with subprocess.Popen(command(executable, data, port), env=server_env(), stdin=subprocess.DEVNULL) as proc:
+        # libpq's connect_timeout does not bound a blocked Simple Query.
+        watchdog = Timer(60, proc.kill)
+        watchdog.start()
+        try:
+            deadline = time.monotonic() + 15
+            while proc.poll() is None:
+                try:
+                    conn = psycopg.connect(dsn, autocommit=True)
+                except psycopg.OperationalError as exc:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("PostgreSQL startup") from exc
+                    time.sleep(0.05)
+                    continue
+                # Never retry a SQL mismatch after a successful handshake.
+                with closing(conn):
+                    yield proc, conn
+                return
+            raise AssertionError(("exited before PostgreSQL readiness", proc.returncode))
+        finally:
+            watchdog.cancel()
+            if proc.poll() is None:
+                proc.kill()
+
+
+def query(conn, sql, results, state="IDLE"):
+    actual = client["observe"](conn.pgconn, sql)
+    expected = dict(sql=sql, results=results, state=state)
+    if actual != expected:
+        raise AssertionError(("local SQL", expected, actual))
+
+
+def readback(conn, items):
+    query(conn, client["SELECT"], [items])
+    query(conn, "SELECT * FROM t ORDER BY k", [VALUES])
+
+
+def pending(conn, visible):
+    query(conn, "BEGIN; INSERT INTO items VALUES(3,'private')",
+          [{"tag": "BEGIN"}, {"tag": "INSERT 0 1"}], "INTRANS")
+    query(conn, client["SELECT"], [visible], "INTRANS")
+
+
+def stop(proc, conn, sig):
+    if proc.poll() is not None:
+        raise AssertionError(("exited before signal", sig, proc.returncode))
+    proc.send_signal(sig)
+    if sig == signal.SIGTERM:
+        # Permit both abort and drain. Disconnect without COMMIT or ROLLBACK.
+        conn.close()
+    expected = 0 if sig == signal.SIGTERM else -signal.SIGKILL
+    if proc.wait(timeout=10) != expected:
+        raise AssertionError(("shutdown", sig, expected, proc.returncode))
+
+
+def damaged_store(executable, data):
+    # Damage the stopped store in place without assuming any file names.
+    # Replace entries so we never write through a symlink or shared inode.
+    for path in data.rglob("*"):
+        if path.is_file():
+            path.unlink()
+            path.write_bytes(b"broken")
+
+    def snapshot():
+        return {p: None if p.is_dir() else p.read_bytes() for p in data.rglob("*")}
+
+    before = snapshot()
+    if not any(before.values()):
+        raise AssertionError("no persistent files to damage")
+    refused(executable, data, free_port(), "damaged store")
+    if snapshot() != before:
+        raise AssertionError("rewrote damaged store on refusal")
+
+
+def sessions(port):
+    dsn = client["local_dsn"](HOST, port)
+    client["check_server"](HOST, port)
+    frames["check_connection"](psycopg.pq.PGconn.connect(dsn.encode()))
+    with closing(psycopg.connect(dsn, autocommit=True)) as first, closing(psycopg.connect(dsn, autocommit=True)) as second:
+        if first.info.backend_pid == second.info.backend_pid:
+            raise AssertionError("duplicate backend PID")
+        query(first, "BEGIN; UPDATE items SET label='private' WHERE id=2",
+              [{"tag": "BEGIN"}, {"tag": "UPDATE 1"}], "INTRANS")
+        readback(second, ITEMS)
+        query(first, "ROLLBACK", [{"tag": "ROLLBACK"}])
+        readback(second, ITEMS)
+
+
+def lifecycle(executable, root):
+    data = root / "data"
+    data.mkdir()
+    port = free_port()
+    with running(executable, data, port) as (proc, conn):
+        conn.close()
+        # Includes disconnect in an open transaction, reconnect and key reuse.
+        sessions(port)
+        other = free_port()
+        if other == port:
+            raise AssertionError("writer lost its listening port")
+        refused(executable, data, other, "second writer")
+        with closing(psycopg.connect(client["local_dsn"](HOST, port), autocommit=True)) as live:
+            readback(live, ITEMS)
+            pending(live, client["PRIVATE"])
+            stop(proc, live, signal.SIGTERM)
+
+    # Reuse the contender's port after release. A previous clean shutdown
+    # alone cannot account for the newly acknowledged row after SIGKILL.
+    with running(executable, data, other) as (proc, conn):
+        readback(conn, ITEMS)
+        query(conn, "INSERT INTO items VALUES(4,'durable')", [{"tag": "INSERT 0 1"}])
+        pending(conn, dict(ITEMS, tag="SELECT 4", rows=[*client["PRIVATE"]["rows"], ["4", "durable"]]))
+        stop(proc, conn, signal.SIGKILL)
+
+    with running(executable, data, free_port()) as (proc, conn):
+        readback(conn, AFTER_CRASH)
+        stop(proc, conn, signal.SIGTERM)
+    damaged_store(executable, data)
+
+
+if __name__ == "__main__":
+    executable, = sys.argv[1:]
+    with tempfile.TemporaryDirectory() as root:
+        configure(Path(root))
+        lifecycle(executable, Path(root))
+    print("M6 local process: startup, exclusion, disconnect, SIGTERM, SIGKILL and damaged store checked.")
