@@ -611,3 +611,99 @@ test "replay rechecks its decoded prefix on a coarse clock" {
 test "publication rechecks the last frame on a coarse clock" {
     provide { std.sys.Host, Silent } { same_tick(false)? }
 }
+
+@tag("live")
+test "staged heads survive a second stop during predecessor collection" {
+    provide { std.sys.Host, Silent } {
+        for cut in [44u64, 60] {
+            let tmp = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let root = tmp.path()
+            let db: types.DatabaseId = .{ bytes: [2; 16] }
+            let dir = "$root/log2-0"
+            {
+                let journal = Journal.open(root, .Create, db)?
+                defer Journal.close(move journal)
+                let empty = std.sys.Fs.read("$dir/head.v2")?
+                journal.append([42])?
+                let head = std.sys.Fs.read("$dir/head.v2")?
+                std.sys.Fs.write("$dir/.head.v2.blood-tmp-7-8", head[..cut].to_vec())?
+                std.sys.Fs.write("$dir/head.v2", empty)?
+            }
+            {
+                let journal = Journal.open(root, .Recover, db)?
+                defer Journal.close(move journal)
+                assert journal.tail()? == [[42]]
+                provide { StopSwitched } {
+                    let stopped = try { journal.rotate([block(1, 42)])?; false } catch { Error.Unknown => true, _ => ? }
+                    assert stopped
+                }
+            }
+            // A collector may lose both installed names before the directory.
+            std.sys.Fs.remove("$dir/head.v2")?
+            std.sys.Fs.remove("$dir/wal.v2")?
+            let journal = Journal.open(root, .Recover, db)?
+            defer Journal.close(move journal)
+            assert journal.blocks()? == [block(1, 42)]
+            assert journal.tail()?.is_empty()
+            assert !std.sys.Fs.exists(dir)?
+        }
+    }
+}
+
+@tag("live")
+test "staged heads require the actual frame before truncating a torn tail" {
+    provide { std.sys.Host, Silent } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let db: types.DatabaseId = .{ bytes: [2; 16] }
+        let branch: types.BranchId = .{ bytes: [3; 16] }
+        let (empty, short) = {
+            let store = Store.open(root, .Create, db, branch)?
+            defer Store.close(move store)
+            let old = std.sys.Fs.read(store.path)?
+            assert store.write([.{ key: [1], value: .Some([]) }])?.value == 1
+            (old, std.sys.Fs.read(store.path)?)
+        }
+        let stage = "$root/.head.v2.blood-tmp-7-8"
+        let next = types.Snapshot { database: db, branch, version: .{ value: 1 } }
+        let full = wal.encode(next, 0, [.{ key: [1], value: .Some([2]) }])?
+        assert full.len() == 78 && std.bytes.load_u64_le(short, 44) == 77
+        for cut in [44u64, 60] {
+            std.sys.Fs.write(stage, short[..cut].to_vec())?
+            std.sys.Fs.write("$root/head.v2", empty)?
+            let torn = full[..77].to_vec()
+            std.sys.Fs.write("$root/wal.v2", torn)?
+            let refused = try {
+                let store = Store.open(root, .Recover, db, branch)?
+                Store.close(move store)
+                false
+            } catch { Error.Corrupt => true, _ => ? }
+            assert refused
+            assert std.sys.Fs.read("$root/wal.v2")? == torn
+            assert std.sys.Fs.read("$root/head.v2")? == empty
+            assert std.bytes.eq(std.sys.Fs.read(stage)?, short[..cut])
+        }
+    }
+}
+
+@tag("live")
+test "repair rechecks the torn suffix on a coarse clock" {
+    provide { std.sys.Host, Silent } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = Store.open(tmp.path(), .Create, .{ bytes: [2; 16] }, .{ bytes: [3; 16] })?
+        defer Store.close(move store)
+        let frame = wal.encode(successor(store.head)?, 0, pair(1))?
+        assert store.write(pair(1))?.value == 1
+        check_selected(store, store.head.end, frame)?
+        for magic in ["ZWL2", "ZWL1"] {
+            assert std.sys.Fs.write_at(store.log, store.head.end, std.bytes.of_str(magic))? == 4
+            let sample = std.sys.Fs.stat_fd(store.log)?
+            let refused = try { check_repair(store, sample, store.head, store.head)?; false }
+                catch { Error.Corrupt => true, _ => ? }
+            assert refused == (magic == "ZWL1")
+        }
+    }
+}
