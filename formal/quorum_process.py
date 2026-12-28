@@ -9,6 +9,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 
 
 check = runpy.run_path(str(Path(__file__).with_name("negative") / "handoff.py"))["check"]
@@ -37,7 +38,7 @@ class Member:
             path.mkdir()
         self.process = stack.enter_context(subprocess.Popen(
             [sys.argv[1], path, str(number), "recover" if recover else "create"],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         ))
         stack.callback(self.close)
         require(json.loads(self.send("inspect"))["id"], number)
@@ -50,16 +51,32 @@ class Member:
     def send(self, command):
         exchange = dict(member=self.number, request=command, response=None)
         self.traffic.append(exchange)
-        self.process.stdin.write(command + "\n")
+        self.process.stdin.write((command + "\n").encode())
         self.process.stdin.flush()
         out = self.process.stdout
-        if not select.select([out], [], [], 10)[0]:
-            raise TimeoutError(command)
-        line = out.readline()
-        if line:
-            exchange["response"] = line.rstrip("\n")
-        if not line.endswith("\n"):
+        deadline = time.monotonic() + 10
+        data = bytearray()
+        while True:
+            remaining = deadline - time.monotonic()
+            ready = remaining > 0 and select.select([out], [], [], remaining)[0]
+            if not ready or time.monotonic() >= deadline:
+                if data:
+                    exchange["response"] = data.decode(errors="backslashreplace")
+                raise TimeoutError(command)
+            # Readiness guarantees bytes or EOF, not a whole line. read1
+            # performs at most one pipe read before we check the deadline again.
+            chunk = out.read1(65536)
+            data.extend(chunk)
+            if not chunk or b"\n" in chunk:
+                break
+        if not data.endswith(b"\n"):
+            line = data.decode(errors="backslashreplace")
+            exchange["response"] = line or None
             raise AssertionError(("missing reply", command, line))
+        line = data.decode()
+        exchange["response"] = line.removesuffix("\n")
+        if "\n" in exchange["response"]:
+            raise AssertionError(("multiple replies", command, line))
         return exchange["response"]
 
     def serve(self, command, peer=None, replay=None):
