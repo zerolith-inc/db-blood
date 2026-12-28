@@ -1,0 +1,158 @@
+namespace control
+
+priv fn open_engine(path: str, mode: commit.Mode) -> transactions.Engine
+    needs { std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error, branches.Error } {
+    let db = branches.Database.open(path, mode, .{ bytes: [1; 16] }, .{ bytes: [2; 16] })?
+    transactions.Engine.new(move db)
+}
+
+priv fn decision(reply: Response, status: u16, operation: str, id: u64, version: u64) -> std.json.Value
+    needs { std.r#test.Asserts } fails { std.json.Bad, std.NotFound } {
+    let body = std.json.Value.parse(reply.body)?
+    assert reply.status == status
+    assert body.get("operation")?.as_str() == .Some(operation.clone())
+    assert body.get("id")?.as_u64() == .Some(id)
+    assert body.get("version")?.as_u64() == .Some(version)
+    body
+}
+
+priv fn same_reply(actual: Response, first: Response) needs { std.r#test.Asserts } {
+    assert actual.status == first.status && actual.body == first.body
+}
+
+@tag("live")
+test "control dispatch crosses a deadline on lookup and replays all six operations after name reuse" {
+    provide { std.sys.Host, commit.Silent } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("db")?
+        std.sys.Fs.make_dir_all(path)?
+        let actor = branches.Actor { principal: "a", run: .Some("first") }
+        let fork = r#"{"request_id":"f","name":"trial","source_branch_id":0,"ttl_seconds":10}"#
+        let (created, pinned, changed) = {
+            let e = open_engine(path, .Create)?
+            defer transactions.Engine.close(move e)
+            let first = submit(mut e, 1, actor, "POST", "/branches", fork)?
+            let body = decision(first, 201, "fork", 1, 1)?
+            assert body.get("expires_at")?.as_u64() == .Some(11)
+            let pin = submit(mut e, 2, actor, "POST", "/snapshots",
+                r#"{"request_id":"p","name":"save","branch_id":1}"#)?
+            assert decision(pin, 201, "pin", 2, 2)?.get("source_cut")?.as_u64() == .Some(1)
+            let patch = submit(mut e, 3, actor, "PATCH", "/branches/1", r#"{"request_id":"t","ttl_seconds":2}"#)?
+            assert decision(patch, 200, "lifetime", 1, 3)?.get("expires_at")?.as_u64() == .Some(5)
+            e.check_live(1, 4)?
+            same_reply(outcome(mut e, 5, "a", "f")?, first)
+            (first, pin, patch)
+        }
+        let e = open_engine(path, .Recover)?
+        defer transactions.Engine.close(move e)
+        // Only the lookup crossed the new deadline. Clock rollback must not reopen branch 1.
+        assert (try e.check_live(1, 4)) is .Err(branches.Error.Invalid)
+        let late = submit(mut e, 5, actor, "PATCH", "/branches/1", r#"{"request_id":"late","ttl_seconds":null}"#)?
+        assert decision(late, 410, "lifetime", 1, 4)?.get("code")?.as_str() == .Some("unavailable_version")
+        // Version 5 retires the expired identity before the new allocation.
+        let copy = submit(mut e, 5, actor, "POST", "/branches",
+            r#"{"request_id":"r","name":"trial","snapshot_id":2}"#)?
+        assert decision(copy, 201, "restore", 6, 6)?.get("source_cut")?.as_u64() == .Some(1)
+        let release = submit(mut e, 6, actor, "DELETE", "/snapshots/2", r#"{"request_id":"s"}"#)?
+        let _ = decision(release, 200, "release", 2, 7)?
+        actor.run = .Some("second")
+        same_reply(submit(mut e, 7, actor, "POST", "/branches", fork)?, created)
+        e.check_live(6, 7)?
+        let drop = submit(mut e, 7, actor, "DELETE", "/branches/6", r#"{"request_id":"d"}"#)?
+        let _ = decision(drop, 200, "drop", 6, 8)?
+        assert (try e.check_live(6, 7)) is .Err(branches.Error.Invalid)
+        for (id, reply) in [("f", created), ("p", pinned), ("t", changed), ("late", late),
+                            ("r", copy), ("s", release), ("d", drop)] {
+            same_reply(outcome(mut e, 8, "a", id)?, reply)
+        }
+    }
+}
+
+priv fn check_failure(reply: Response, status: u16, code: str, id: Option<str>, retry: str)
+    needs { std.r#test.Asserts } fails { std.json.Bad, std.NotFound } {
+    let body = std.json.Value.parse(reply.body)?
+    assert reply.status == status
+    assert body.get("code")?.as_str() == .Some(code.clone())
+    assert body.get("retry")?.as_str() == .Some(retry.clone())
+    if id is .Some(value) {
+        assert body.len() == 3 && body.get("request_id")?.as_str() == .Some(value.clone())
+    } else { assert body.len() == 2 }
+}
+
+@tag("live")
+test "control dispatch reserves only admitted IDs and preserves the principal's original rejection" {
+    provide { std.sys.Host, commit.Silent } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("db")?
+        std.sys.Fs.make_dir_all(path)?
+        let a = branches.Actor { principal: "a" }
+        let b = branches.Actor { principal: "b" }
+        let fork = r#"{"request_id":"q","source_branch_id":0,"name":"trial","ttl_seconds":10}"#
+        let denied = {
+            let e = open_engine(path, .Create)?
+            defer transactions.Engine.close(move e)
+            for bad in ["{", r#"{"request_id":"a","request_id":"b"}"#] {
+                check_failure(submit(mut e, 1, a, "POST", "/branches", bad)?, 400, "invalid", .None, "fix_request")?
+            }
+            check_failure(submit(mut e, 1, a, "POST", "/branches", r#"{"request_id":"q","name":"trial"}"#)?,
+                400, "invalid", .Some("q"), "fix_request")?
+            check_failure(submit(mut e, 1, a, "POST", "/other", fork)?, 404, "not_found", .Some("q"), "fix_request")?
+            check_failure(outcome(mut e, 1, "a", "q")?, 404, "not_found", .Some("q"), "same_request_id")?
+            let first = submit(mut e, 1, a, "POST", "/branches", fork)?
+            let _ = decision(first, 201, "fork", 1, 1)?
+            check_failure(outcome(mut e, 1, "b", "q")?, 404, "not_found", .Some("q"), "same_request_id")?
+            let mismatch = submit(mut e, 2, a, "POST", "/branches",
+                r#"{"request_id":"q","source_branch_id":0,"name":"trial","ttl_seconds":20}"#)?
+            check_failure(mismatch, 409, "conflict", .Some("q"), "new_request_id")?
+            same_reply(outcome(mut e, 2, "a", "q")?, first)
+            let busy = submit(mut e, 2, b, "POST", "/branches", fork)?
+            assert decision(busy, 409, "fork", 0, 2)?.get("code")?.as_str() == .Some("conflict")
+            assert e.manage(3, .Checkpoint)? == 3
+            let _ = submit(mut e, 4, a, "DELETE", "/branches/1", r#"{"request_id":"d"}"#)?
+            busy
+        }
+        let e = open_engine(path, .Recover)?
+        defer transactions.Engine.close(move e)
+        b.run = .Some("retry")
+        same_reply(outcome(mut e, 5, "b", "q")?, denied)
+        same_reply(submit(mut e, 5, b, "POST", "/branches", fork)?, denied)
+        let fresh = submit(mut e, 5, b, "POST", "/branches",
+            r#"{"request_id":"new","source_branch_id":0,"name":"trial"}"#)?
+        let _ = decision(fresh, 201, "fork", 5, 5)?
+    }
+}
+
+priv layer LoseReply: commit.Events {
+    fn reached(stage: str) fails { std.sys.IoError } {
+        if stage == "wal_synced" { fail std.sys.IoError { kind: .Invalid, path: stage.clone() } }
+    }
+}
+
+@tag("live")
+test "control dispatch propagates response loss and a fenced handle until recovery" {
+    provide { std.sys.Host, commit.Silent } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("db")?
+        std.sys.Fs.make_dir_all(path)?
+        let actor = branches.Actor { principal: "a" }
+        let fork = r#"{"request_id":"lost","name":"trial","source_branch_id":0}"#
+        {
+            let e = open_engine(path, .Create)?
+            defer transactions.Engine.close(move e)
+            let lost = try {
+                provide { LoseReply } { let _ = submit(mut e, 1, actor, "POST", "/branches", fork)? }
+                false
+            } catch { commit.Error.Unknown => true, _ => ? }
+            assert lost
+            assert (try outcome(mut e, 2, "a", "lost")) is .Err(branches.Error.Unavailable)
+        }
+        let e = open_engine(path, .Recover)?
+        defer transactions.Engine.close(move e)
+        let saved = outcome(mut e, 3, "a", "lost")?
+        let _ = decision(saved, 201, "fork", 1, 1)?
+        same_reply(submit(mut e, 3, actor, "POST", "/branches", fork)?, saved)
+    }
+}
