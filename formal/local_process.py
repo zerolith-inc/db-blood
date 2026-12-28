@@ -199,9 +199,9 @@ def committed_under_pressure(conn):
 
 
 @contextmanager
-def running(executable, data, port):
+def running(executable, data, port, **extra_env):
     dsn = client["local_dsn"](HOST, port)
-    with subprocess.Popen(command(executable, data, port), env=server_env(), stdin=subprocess.DEVNULL) as proc:
+    with subprocess.Popen(command(executable, data, port), env=server_env() | extra_env, stdin=subprocess.DEVNULL) as proc:
         # libpq's connect_timeout does not bound a blocked Simple Query.
         watchdog = Timer(60, proc.kill)
         watchdog.start()
@@ -476,6 +476,36 @@ def synchronous_insert(proc, conn, suffix="", *, holder=None):
     # The process may already have passed three ticks on our first read.
     if select.select([conn.pgconn.socket], [], [], 0)[0]:
         raise AssertionError("insert already replied")
+
+
+def fatal_after_commit(conn, suffix):
+    query(conn, "BEGIN; INSERT INTO t VALUES(7)", [{"tag": "BEGIN"}, {"tag": "INSERT 0 1"}], "INTRANS")
+    # Read through EOF directly. libpq can discard a result when the backend dies.
+    with socket.socket(fileno=os.dup(conn.pgconn.socket)) as sock, sock.makefile("rb") as reader:
+        sock.settimeout(5)
+        sock.sendall(frames["message"](b"Q", b"COMMIT; " + suffix + b"\0"))
+        commit = frames["receive"](reader)
+        error = frames["receive"](reader, fatal=True)
+        if commit != frames["complete"]("COMMIT") or error != (b"E", [b"C57P01"]) or reader.read(1):
+            raise AssertionError(("expected COMMIT, FATAL 57P01 and EOF", commit, error))
+
+
+def rollback_clock(executable, root):
+    data = root / "rollback-clock"
+    with running(executable, data, free_port()) as (proc, conn):
+        query(conn, "CREATE TABLE t(k bigint PRIMARY KEY)", [{"tag": "CREATE TABLE"}])
+        stop(proc, conn, signal.SIGTERM)
+
+    clock = root / "clock.so"
+    source = Path(__file__).with_name("postgres") / "rollback_clock.c"
+    subprocess.run([os.environ["BLOOD_CC"], "-shared", "-fPIC", source, "-o", clock], check=True)
+    wal = data / "db/log-0/wal"
+    with running(executable, data, free_port(), LD_PRELOAD=str(clock), TEST_UTC=str(int(time.time())),
+                 TEST_WAL=str(wal), TEST_OFFSET=str(wal.stat().st_size)) as (proc, conn):
+        fatal_after_commit(conn, b"SELECT * FROM t")
+        stop(proc, conn, signal.SIGKILL)
+    with running(executable, data, free_port()) as (_, conn):
+        query(conn, "SELECT * FROM t", [{"tag": "SELECT 1", "fields": [["k", 20, -1]], "rows": [["7"]]}])
 
 
 def commit_clock(executable, root, resumed):
@@ -769,6 +799,9 @@ def cancel_reference():
             cancel_waiter(holder, waiter, reference=True)
             query(holder, "UPDATE items SET label='base' WHERE id=1", [{"tag": "UPDATE 1"}])
             cancel_after_sync(holder, waiter, observer)
+            # PostgreSQL supplies the fatal frame order, independent of the local clock policy.
+            query(observer, "CREATE TEMP TABLE t(k bigint PRIMARY KEY)", [{"tag": "CREATE TABLE"}])
+            fatal_after_commit(observer, b"DO $$ BEGIN PERFORM pg_terminate_backend(pg_backend_pid()); END $$")
 
 
 def reset_waiter(dsn, holder, observer):
@@ -933,6 +966,7 @@ if __name__ == "__main__":
     cancel_reference()
     with tempfile.TemporaryDirectory() as root:
         configure(Path(root))
+        rollback_clock(executable, Path(root))
         for resumed in (False, True):
             commit_clock(executable, Path(root), resumed)
         lifecycle(executable, Path(root))

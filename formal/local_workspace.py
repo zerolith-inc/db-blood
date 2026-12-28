@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from urllib.parse import quote
 
 import psycopg
 
@@ -53,6 +54,80 @@ def cli(*args, error=None):
     if error:
         check(body["code"], error)
     return body
+
+
+def long_request_ids(prefix):
+    # The second ID fits under 16 KiB until it is encoded as a path segment.
+    for name, key in [("long-id", "a" * 17000), ("escaped-id", "猫/?%+#" * 900)]:
+        args = ("branch", "create", name, "--from", "id:0", "--request-id", key)
+        receipt = cli(*args)
+        check(receipt["request_id"], key)
+        check(cli(*args), receipt)
+        check(cli("request", "show", key), receipt)
+        check(api("GET", prefix + "/requests/" + quote(key, safe=""), 200), receipt)
+
+
+def early_errors(executable, root):
+    env = dict(os.environ, ZEROLITH_STATE_DIR=str(root / "state"))
+    env.pop("ZEROLITH_ADMIN_SOCKET", None)
+    drop = ["branch", "drop", "trial"]
+    create = ["branch", "create", "trial", "--from", "main", "--ttl", "0"]
+
+    def run(args, status, expected):
+        result = subprocess.run([executable, *args], env=env, capture_output=True, timeout=10)
+        check(result.returncode, status)
+        if not result.stdout.strip():
+            raise AssertionError(("missing JSON result", args, result.stderr))
+        check(json.loads(result.stdout), expected)
+        return result.stderr
+
+    invalid = dict(code="invalid", retry="fix_request")
+    named = [*drop, "--request-id", "existing", "--json"]
+    diagnostic = run(named, 2, dict(invalid, request_id="existing"))
+    check(b"ZEROLITH_ADMIN_SOCKET" in diagnostic, True)
+    env["ZEROLITH_ADMIN_SOCKET"] = str(root / "absent.sock")
+    run(named, 1, dict(code="unavailable", request_id="existing", retry="same_request_id"))
+    run([*create, "--request-id", "job", "--json"], 2, dict(invalid, request_id="job"))
+    run([*named, "--unknown"], 2, dict(invalid, request_id="existing"))
+    for args in [
+        [*create[:-1], "--request-id=job", "--json"],
+        [*create[:-1], "--request-id", "job", "--json"],
+        ["request", "show", "job", "--unknown", "--json"],
+        ["request", "show", "job", "--json", "--from", "main"],
+        ["request", "show", "job", "--json", "--from", "-"],
+        ["--from", "main", "request", "show", "job", "--json"],
+        ["--json", "request", "show", "job", "--unknown"],
+    ]:
+        run(args, 2, dict(invalid, request_id="job"))
+    run(["request", "show", "-", "--json", "--from", "main"], 2, dict(invalid, request_id="-"))
+    for key in ["-job", "--json", '猫"=1']:
+        run([*create, f"--request-id={key}", "--json"], 2, dict(invalid, request_id=key))
+    # An option missing its value must not swallow the end of options or
+    # hide a second request ID from the early diagnostic.
+    missing_source = ["branch", "create", "trial", "--json", "--from"]
+    run(["--request-id=job", *missing_source, "--", "--request-id=fake"], 2, dict(invalid, request_id="job"))
+    for args in [
+        [*create, "--json"],
+        [*drop, "--request-id", "--json"],
+        [*drop, "--json", "--request-id"],
+        [*drop, "--request-id", "-job", "--json"],
+        [*drop, "--request-id=", "--json"],
+        [*named, "--request-id=existing"],
+        [*named, "--request-id", "other"],
+        [*named, "--request-id"],
+        ["request", "show", "job", "--request-id=other", "--json"],
+        ["--request-id=other", "request", "show", "job", "--json"],
+        ["request", "show", "job", "--unknown", "--request-id=other", "--json"],
+        ["request", "show", "job", "--json", "--", "other"],
+        ["request", "show", "job", "other", "--json"],
+        ["request", "show", "job", "-", "--json"],
+        ["request", "show", "--unknown", "--json"],
+        ["request", "show", "--from", "main", "--json"],
+        [*create, "--json", "--", "--request-id=fake"],
+        [*missing_source, "--", "--request-id=fake"],
+        ["--request-id=job", *missing_source, "--request-id=other"],
+    ]:
+        run(args, 2, invalid)
 
 
 def dsn(port, name):
@@ -290,7 +365,8 @@ def replay(executable, root):
         cli("branch", "drop", "main", error="forbidden")
         cli("branch", "ttl", "main", "--seconds", "1", error="forbidden")
         # Align to the first second beyond the actual published deadline.
-        deadline = cli("branch", "ttl", "trial", "--seconds", "2")["expires_at"]
+        ttl = cli("branch", "ttl", "trial", "--seconds", "2")
+        deadline = ttl["expires_at"]
         with (closing(psycopg.connect(dsn(port, "trial"), autocommit=True)) as active,
               closing(psycopg.connect(dsn(port, "trial"), autocommit=True)) as waiting):
             local["query"](active, "BEGIN; DELETE FROM items", [{"tag": "BEGIN"}, {"tag": "DELETE 2"}], "INTRANS")
@@ -307,22 +383,31 @@ def replay(executable, root):
             revoked(local["next_result"](waiting, time.monotonic() + 4, "expiry while waiting"))
         missing(port, "trial")
         check(set(catalog()), {"main", "leaf"})
+        # No fork, restore or explicit drop should be necessary to retire a
+        # branch. The next independent edit must follow exactly one retirement.
+        time.sleep(1.05)
+        sentinel = cli("snapshot", "create", "after_expiry", "--from", "main")
+        check(sentinel["version"], ttl["version"] + 2)
         local["stop"](proc, admin, signal.SIGKILL)
 
     with local["running"](executable, data, port) as (proc, admin):
         check(set(catalog()), {"main", "leaf"})
         check(cli("request", "show", key), created)
         check(api("POST", prefix + "/branches", 409, occupied), rejected)
+        retired = cli("branch", "ttl", "id:" + str(new["id"]), "--clear", error="not_found")
+        check(retired["version"], sentinel["version"] + 1)
         missing(port, "restored")
         sql(port, "main", table, "1|parent|\n2|keep|\n")
         sql(port, "leaf", table, trial)
         sql(port, "leaf", "SELECT * FROM items WHERE label='child'", trial)
         compare("leaf", base["head"], catalog()["main"], leaf, "divergent")
+        long_request_ids(prefix)
         local["stop"](proc, admin, signal.SIGTERM)
 
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
+        early_errors(sys.argv[1], Path(tmp))
         replay(sys.argv[1], Path(tmp))
     with tempfile.TemporaryDirectory() as tmp:
         historical(sys.argv[1], Path(tmp))

@@ -11,6 +11,7 @@ pub struct Response { status: u16, body: str }
 
 priv const HEADER_LIMIT: u64 = 16384
 priv const REQUEST_LIMIT: u64 = 1048576
+priv const ENCODED_ID_LIMIT: u64 = 3 * REQUEST_LIMIT
 priv const RESPONSE_LIMIT: u64 = 67108864
 
 // llhttp stops at the first header boundary. end is zero for a partial
@@ -47,35 +48,105 @@ priv fn check_status(status: u16) fails { Error } {
     if status < 200 || status > 599 || status == 204 || status == 304 { fail .Invalid }
 }
 
+// A scoped request lookup can require three URL bytes per input byte.
+// Keep the scope, protocol and fields in the ordinary budget.
+priv fn lookup_start(raw: [u8]) -> Option<u64> {
+    let prefix = "GET /v1/tenants/"
+    if !std.bytes.starts_with(raw, std.bytes.of_str(prefix)) { return .None }
+    let pos = prefix.len()
+    for separator in ["/databases/", "/requests/"] {
+        let end = std.bytes.find_byte3(raw, pos, HEADER_LIMIT, '/', '?', ' ')
+        if end == pos || !std.bytes.starts_with(raw[end..HEADER_LIMIT], std.bytes.of_str(separator)) {
+            return .None
+        }
+        pos = end + separator.len()
+    }
+    .Some(pos)
+}
+
+// Retain the entire growing prefix until one frame completes. Only offsets
+// are cached, so the caller's buffer can move between reads.
+pub struct RequestDecoder {
+    priv id_start: u64 = 0
+    priv id_end: u64 = 0
+    priv scanned: u64 = 0
+    priv head: Option<Headers> = .None
+}
+
+pub fn RequestDecoder.new() -> RequestDecoder { .{} }
+
+priv fn request_budget(mut d: RequestDecoder, raw: [u8]) -> Option<u64> fails { Error } {
+    if raw.len() < HEADER_LIMIT { return .Some(HEADER_LIMIT) }
+    if d.id_start == 0 {
+        let .Some(start) = lookup_start(raw) else { return .Some(HEADER_LIMIT) }
+        d.id_start = start
+        d.id_end = start
+    }
+    let end = d.id_end
+    while end < raw.len() && raw[end] != ' ' {
+        if raw[end] == '/' || raw[end] == '?' { return .Some(HEADER_LIMIT) }
+        if raw[end] <= 32 || raw[end] >= 127 || raw[end] == '#' { fail .Invalid }
+        if end - d.id_start == ENCODED_ID_LIMIT { fail .TooLarge }
+        end += 1
+    }
+    d.id_end = end
+    if end == raw.len() { return .None }
+    .Some(HEADER_LIMIT + (end - d.id_start))
+}
+
 // The caller retains the whole prefix on None. Do not scan or copy partial
 // bodies, even when a response takes many reads to arrive.
-priv fn decode(raw: [u8], response: bool) -> Option<Headers> needs { Http } fails { Error } {
+priv fn headers(raw: [u8], response: bool, budget: u64) -> Option<Headers> needs { Http } fails { Error } {
     if raw.len() == 0 { return .None }
     let limit = if response { RESPONSE_LIMIT } else { REQUEST_LIMIT }
-    let size = if raw.len() < HEADER_LIMIT { raw.len() } else { HEADER_LIMIT }
+    let size = if raw.len() < budget { raw.len() } else { budget }
     let head = Http.headers(raw[..size], if response { 1i32 } else { 0i32 })
     if head.end < 0 { fail .Invalid }
     if head.end == 0 {
-        if raw.len() >= HEADER_LIMIT { fail .TooLarge }
+        if raw.len() >= budget { fail .TooLarge }
         return .None
     }
     if head.length > limit { fail .TooLarge }
-    let total = head.end.to_u64() + head.length
-    if raw.len() > total { fail .Invalid }
-    if raw.len() < total { return .None }
     .Some(head)
 }
 
-pub fn decode_request(raw: [u8]) -> Option<Request> needs { Http } fails { Error } {
-    let .Some(head) = decode(raw, false)? else { return .None }
+priv fn complete(raw: [u8], head: Headers) -> bool fails { Error } {
+    let total = head.end.to_u64() + head.length
+    if raw.len() > total { fail .Invalid }
+    raw.len() == total
+}
+
+pub fn RequestDecoder.receive(mut d: RequestDecoder, raw: [u8]) -> Option<Request> needs { Http } fails { Error } {
+    if raw.len() < d.scanned || raw.len() < d.id_end { fail .Invalid }
+    if d.head.is_none() {
+        let .Some(budget) = request_budget(mut d, raw)? else { return .None }
+        // Avoid reparsing a large target on each partial header field. Keep
+        // three bytes of overlap until llhttp can validate the whole head.
+        if budget > HEADER_LIMIT && raw.len() < budget {
+            let from = if d.scanned == 0 { d.id_end } else { d.scanned - 3 }
+            if std.bytes.find(raw, from, raw.len(), std.bytes.of_str("\r\n\r\n")) == raw.len() {
+                d.scanned = raw.len()
+                return .None
+            }
+        }
+        d.head = headers(raw, false, budget)?
+    }
+    let .Some(head) = d.head else { return .None }
+    if !complete(raw, head)? { return .None }
     let method = text(raw[..head.method_end])?
     let path = text(raw[head.target..head.target + head.target_len])?
     check_target(method, path)?
     .Some(Request { method, path, body: text(raw[head.end.to_u64()..])? })
 }
 
+pub fn decode_request(raw: [u8]) -> Option<Request> needs { Http } fails { Error } {
+    let decoder = RequestDecoder.new()
+    decoder.receive(raw)?
+}
+
 pub fn decode_response(raw: [u8]) -> Option<Response> needs { Http } fails { Error } {
-    let .Some(head) = decode(raw, true)? else { return .None }
+    let .Some(head) = headers(raw, true, HEADER_LIMIT)? else { return .None }
+    if !complete(raw, head)? { return .None }
     let status = head.status.to_u16()
     check_status(status)?
     .Some(Response { status, body: text(raw[head.end.to_u64()..])? })
@@ -86,13 +157,17 @@ priv fn encode(start: str, body: str, limit: u64) -> std.bytes.Bytes fails { Err
     let bytes = std.bytes.Bytes.new()
     bytes.push_str(start)
     bytes.push_str("Content-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n")
-    if bytes.len() > HEADER_LIMIT { fail .TooLarge }
+    if bytes.len() > HEADER_LIMIT {
+        let decoder = RequestDecoder.new()
+        let .Some(budget) = request_budget(mut decoder, bytes.view_of())? else { fail .Invalid }
+        if bytes.len() > budget { fail .TooLarge }
+    }
     bytes.push_str(body)
     bytes
 }
 
 pub fn encode_request(req: Request) -> std.bytes.Bytes fails { Error } {
-    if req.path.len() > HEADER_LIMIT { fail .TooLarge }
+    if req.path.len() > HEADER_LIMIT + ENCODED_ID_LIMIT { fail .TooLarge }
     check_target(req.method, req.path)?
     encode("${req.method} ${req.path} HTTP/1.1\r\nHost: localhost\r\n", req.body, REQUEST_LIMIT)?
 }
