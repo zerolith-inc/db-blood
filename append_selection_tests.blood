@@ -145,3 +145,216 @@ test "append selection checks each name and the exact selector and head before w
         }
     }
 }
+
+priv layer DisplaceLog(when: str, root: str, replacement: str): commit.Events needs { std.sys.Fs } {
+    fn reached(stage: str) fails { std.sys.IoError } {
+        if stage != when { return }
+        std.sys.Fs.rename("$root/log2-0", "$replacement/displaced")?
+        std.sys.Fs.rename("$replacement/stale", "$root/log2-0")?
+    }
+}
+
+@tag("live")
+test "append publication never acknowledges a displaced directory at a commit boundary" {
+    provide { std.sys.Host, commit.Silent } {
+        for stage in ["before", "written", "wal_synced", "head_synced", "published"] {
+            let tmp = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let root = tmp.join("db")?
+            let spare = tmp.path()
+            std.sys.Fs.create_dir(root)?
+            std.sys.Fs.create_dir("$spare/stale")?
+            let database: types.DatabaseId = .{ bytes: [2; 16] }
+            {
+                let journal = commit.Journal.open(root, .Create, database)?
+                defer commit.Journal.close(move journal)
+                journal.append([7])?
+                for name in ["head.v2", "wal.v2"] {
+                    std.sys.Fs.write("$spare/stale/$name", std.sys.Fs.read("$root/log2-0/$name")?)?
+                }
+                provide { DisplaceLog(stage, root, spare) } {
+                    let refused = try { journal.append([8])?; false } catch {
+                        commit.Error.Corrupt => stage == "before",
+                        commit.Error.Unknown => stage != "before",
+                        _ => ?
+                    }
+                    assert refused
+                }
+                assert (try journal.tail()) is .Err(commit.Error.Unavailable)
+            }
+            let recovered = commit.Journal.open(root, .Recover, database)?
+            defer commit.Journal.close(move recovered)
+            assert recovered.tail()? == [[7]]
+        }
+    }
+}
+
+@tag("live")
+test "append publication refuses a changed WAL identity or mixed names before writing" {
+    provide { std.sys.Host, commit.Silent } {
+        let other = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move other)
+        let foreign = commit.Journal.open(other.path(), .Create, .{ bytes: [3; 16] })?
+        defer commit.Journal.close(move foreign)
+        foreign.append([7])?
+        let bytes = std.sys.Fs.read(other.join("log2-0/wal.v2")?)?
+        for name in ["wal.v2", "wal", "head"] {
+            let tmp = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let root = tmp.path()
+            let journal = commit.Journal.open(root, .Create, .{ bytes: [2; 16] })?
+            defer commit.Journal.close(move journal)
+            journal.append([7])?
+            let log = "$root/log2-0"
+            let head = std.sys.Fs.read("$log/head.v2")?
+            assert std.sys.Fs.read("$log/wal.v2")?.len() == bytes.len()
+            std.sys.Fs.write("$log/$name", bytes)?
+            let before = std.sys.Fs.read("$log/wal.v2")?
+            let refused = try { journal.append([8])?; false } catch { commit.Error.Corrupt => true, _ => ? }
+            assert refused
+            assert (try journal.tail()) is .Err(commit.Error.Unavailable)
+            assert std.sys.Fs.read("$log/$name")? == bytes
+            assert std.sys.Fs.read("$log/wal.v2")? == before
+            assert std.sys.Fs.read("$log/head.v2")? == head
+        }
+    }
+}
+
+@tag("live")
+test "retired WAL inspection checks the database of the second frame" {
+    provide { std.sys.Host, commit.Silent } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let database: types.DatabaseId = .{ bytes: [2; 16] }
+        let first = {
+            let journal = commit.Journal.open(root, .Create, database)?
+            defer commit.Journal.close(move journal)
+            journal.append([7])?
+            let frame = std.sys.Fs.read("$root/log2-0/wal.v2")?
+            journal.rotate([[1, 0, 0, 0, 0, 0, 0, 0]])?
+            frame
+        }
+        let stream = types.BranchId { bytes: [0; 16] }
+        for i in 0..16 { stream.bytes[i] = first[24 + i] }
+        for foreign in [true, false] {
+            let data = first.clone()
+            let db = if foreign { types.DatabaseId { bytes: [3; 16] } } else { database }
+            let second = wal.encode(.{ database: db, branch: stream, version: .{ value: 2 } },
+                wal.frame_checksum(first), [.{ key: [], value: .Some([8]) }])?
+            data.append_copy(second)
+            let path = "$root/log2-0/wal.v2"
+            if foreign { std.sys.Fs.create_dir("$root/log2-0")? }
+            std.sys.Fs.write(path, data)?
+            let refused = try {
+                let reopened = commit.Journal.open(root, .Recover, database)?
+                commit.Journal.close(move reopened)
+                false
+            } catch { commit.Error.Corrupt => true, _ => ? }
+            assert refused == foreign
+            if foreign { assert std.sys.Fs.read(path)? == data }
+            else { assert !std.sys.Fs.exists(path)? }
+        }
+    }
+}
+
+@tag("live")
+test "run identity accepts a complete numeric ID that resembles a shorter record" {
+    provide { std.sys.Host, commit.Silent } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let database: types.DatabaseId = .{ bytes: [2; 16] }
+        let block = std.bytes.of_str("ZID2")
+        let crc = wal.checksum(block)
+        block.push_u32_le(crc)
+        {
+            let journal = commit.Journal.open(tmp.path(), .Create, database)?
+            defer commit.Journal.close(move journal)
+            journal.rotate([block.clone()])?
+        }
+        let recovered = commit.Journal.open(tmp.path(), .Recover, database)?
+        defer commit.Journal.close(move recovered)
+        assert recovered.blocks()? == [block]
+    }
+}
+
+@tag("live")
+test "run identity preserves legacy frames even when the tenant starts with a replay tag" {
+    provide { std.sys.Host, commit.Silent } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let database: types.DatabaseId = .{ bytes: [2; 16] }
+        let root = tmp.path()
+        let journal = commit.Journal.open(root, .Create, database)?
+        commit.Journal.close(move journal)
+        // First frame of legacy_stores.json with one tenant field varied.
+        let frame = std.text.from_hex("5a574c310100000001010101010101010101010101010101020202020202020202020202020202020000000000000000ed431854000000000100000000000000000000008f00000000ca089700000000330000005a424531010000000000000099c3326b0000000001000000000000000001000000020000000800000001080000000000000002434d4954eee01ce6")?
+        let path = "$root/run2-1-${std.bytes.load_u64_le(frame, 0)}"
+        for tag in ["ZCJ1", "ZCJ2"] {
+            for i in 0..4 { frame[8 + i] = std.bytes.of_str(tag)[i] }
+            let header = wal.checksum(frame[..72])
+            frame.put_u32_le(72, header)
+            let end = frame.len() - 4
+            let crc = std.hash.crc32c_from(header, frame[76..end])
+            frame.put_u32_le(end, crc)
+            std.sys.Fs.write(path, frame)?
+            let refused = try {
+                let recovered = commit.Journal.open(root, .Recover, database)?
+                commit.Journal.close(move recovered)
+                false
+            } catch { commit.Error.Corrupt => true, _ => ? }
+            assert refused
+            assert std.sys.Fs.read(path)? == frame
+        }
+    }
+}
+
+@tag("live")
+test "append publication refuses mixed generation roots before writing" {
+    provide { std.sys.Host, commit.Silent } {
+        for name in ["head", "wal", "current", "log-0", "run-3-1"] {
+            let tmp = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let root = tmp.path()
+            let journal = commit.Journal.open(root, .Create, .{ bytes: [2; 16] })?
+            defer commit.Journal.close(move journal)
+            journal.append([7])?
+            let wal_path = "$root/log2-0/wal.v2"
+            let before = std.sys.Fs.read(wal_path)?
+            let current = std.sys.Fs.read("$root/current.v3")?
+            let head = std.sys.Fs.read("$root/log2-0/head.v2")?
+            if name == "log-0" { std.sys.Fs.create_dir("$root/$name")? }
+            else { std.sys.Fs.write("$root/$name", [8])? }
+            let refused = try { journal.append([9])?; false } catch { commit.Error.Corrupt => true, _ => ? }
+            assert refused
+            assert (try journal.tail()) is .Err(commit.Error.Unavailable)
+            assert std.sys.Fs.read(wal_path)? == before
+            assert std.sys.Fs.read("$root/current.v3")? == current
+            assert std.sys.Fs.read("$root/log2-0/head.v2")? == head
+            if name == "log-0" { assert std.sys.Fs.exists("$root/$name")? }
+            else { assert std.sys.Fs.read("$root/$name")? == [8] }
+        }
+    }
+}
+
+@tag("live")
+test "append publication retains the durable head when a selected run goes missing" {
+    provide { std.sys.Host, commit.Silent } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.join("db")?
+        std.sys.Fs.create_dir(root)?
+        let journal = commit.Journal.open(root, .Create, .{ bytes: [2; 16] })?
+        defer commit.Journal.close(move journal)
+        journal.rotate([[1, 0, 0, 0, 0, 0, 0, 0]])?
+        journal.append([7])?
+        let before = std.sys.Fs.read("$root/log2-1/wal.v2")?
+        let head = std.sys.Fs.read("$root/log2-1/head.v2")?
+        std.sys.Fs.rename("$root/run2-1-1", tmp.join("saved")?)?
+        let refused = try { journal.append([8])?; false } catch { commit.Error.Corrupt => true, _ => ? }
+        assert refused
+        assert (try journal.tail()) is .Err(commit.Error.Unavailable)
+        assert std.sys.Fs.read("$root/log2-1/wal.v2")? == before
+        assert std.sys.Fs.read("$root/log2-1/head.v2")? == head
+    }
+}

@@ -246,10 +246,13 @@ def legacy_staging(root, files, points):
     refused([sys.argv[1], db, "inspect", "replay"])
     compare("mixed active generation before replay", contents(db), before)
     active.write_bytes(clean)
-    path.write_bytes(original + stale)
-    before = contents(db)
-    refused([sys.argv[1], db, "inspect", "-"])
-    compare("mixed unselected generation", contents(db), before)
+    # Use generation zero in its original directory. A complete local first
+    # frame must not hide a legacy or foreign frame at the next boundary.
+    for suffix in (stale, files[WAL]):
+        path.write_bytes(original + suffix)
+        before = contents(db)
+        refused([sys.argv[1], db, "inspect", "-"])
+        compare("unselected generation with a different stream", contents(db), before)
     # The legacy frame starts where a current frame requires change lengths.
     # Use the actual retired stream and the next genuine header, so checking
     # just the directory generation or header cannot detect this mix.
