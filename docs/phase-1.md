@@ -113,6 +113,8 @@ zerolith branch diff main trial --json
 
 [pgJDBC 42.7.8 の接続試験](../.ael/startup.k)は JVM が UTC のときにローカルの `main` へ接続し、`DateStyle=ISO` と `TimeZone=UTC`、ドライバーが単独で実行する `SET application_name` の反映を確認します。拡張 Query を使うプールの操作は別に判定します。
 
+Simple Query では、明示的な取引の外での `COMMIT` と `ROLLBACK` は `25P01`、取引中の再度の `BEGIN` は `25001` の警告を、それぞれの完了応答の直前に1回返します。暗黙の取引から最初の `BEGIN` へ移る際は警告しません。失敗中の `BEGIN` は `25P02` で拒否し、`COMMIT` は警告なしで `ROLLBACK` として完了します。
+
 別の2接続で、Simple Query の `SET application_name` を PostgreSQL 18.7 と照合します。1回の Query に複数の SET があっても、すべての完了応答やエラーの後、ReadyForQuery の直前に最後の有効値を1回だけ通知します。前回の通知と同じ値に戻った場合は通知しません。`DEFAULT` は接続ごとの起動値に戻します。
 
 明示トランザクション中の変更はその Query の末尾で通知します。COMMIT で値を保持し、ROLLBACK で取引前の値に戻します。途中でエラーや待機中の取消が起きると、そのエラー応答で取引前の値に戻るため、続く ROLLBACK では再通知しません。同じ Query の途中で COMMIT が成功した場合、後の文が失敗しても確定した値は残ります。ロック待ちの途中では設定値を通知せず、再開後の完了時に判定します。

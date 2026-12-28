@@ -56,6 +56,8 @@ SET = complete("SET")
 BEGIN = complete("BEGIN")
 ROLLBACK = complete("ROLLBACK")
 COMMIT = complete("COMMIT")
+NO_TX = (b"N", [b"SWARNING", b"VWARNING", b"C25P01", b"Mthere is no transaction in progress"])
+NESTED = (b"N", [b"SWARNING", b"VWARNING", b"C25001", b"Mthere is already a transaction in progress"])
 # One row per Query, including all frames through ReadyForQuery.
 BOUNDARIES = [
     ("first", "begin", "BEGIN", [BEGIN, ACTIVE]),
@@ -82,6 +84,27 @@ BOUNDARIES = [
     ("first", "syntax error", "SELCT 1", [(b"E", [b"C42601", b"P1"]), status(""), FAILED]),
     ("first", "failed commit", "COMMIT", [ROLLBACK, IDLE]),
     ("first", "restore startup", "SET application_name = DEFAULT", [SET, status("first"), IDLE]),
+    ("first", "idle commit", "COMMIT", [NO_TX, COMMIT, IDLE]),
+    ("first", "idle rollback", "ROLLBACK", [NO_TX, ROLLBACK, IDLE]),
+    ("first", "implicit commit", "SET application_name = 'foo'; COMMIT", [SET, NO_TX, COMMIT, status("foo"), IDLE]),
+    ("first", "implicit rollback", "SET application_name = 'a'; ROLLBACK", [SET, NO_TX, ROLLBACK, IDLE]),
+    ("first", "promote", "SET application_name = 'a'; BEGIN; ROLLBACK", [SET, BEGIN, ROLLBACK, IDLE]),
+    ("first", "nested batch", "BEGIN; SET application_name = 'tx'; BEGIN",
+     [BEGIN, SET, NESTED, BEGIN, status("tx"), ACTIVE]),
+    ("first", "repeat begin", "BEGIN", [NESTED, BEGIN, ACTIVE]),
+    ("first", "nested rollback", "ROLLBACK", [ROLLBACK, status("foo"), IDLE]),
+    ("first", "nested change", "BEGIN; BEGIN; SET application_name = 'tx'",
+     [BEGIN, NESTED, BEGIN, SET, status("tx"), ACTIVE]),
+    ("first", "nested failure", "BEGIN; SELECT * FROM absent",
+     [NESTED, BEGIN, (b"E", [b"C42P01", b"P22"]), status("foo"), FAILED]),
+    ("first", "failed begin", "BEGIN", [(b"E", [b"C25P02"]), FAILED]),
+    ("first", "commit after warning", "COMMIT", [ROLLBACK, IDLE]),
+    ("first", "implicit prefix", "SET application_name = 'next'; COMMIT; SELECT * FROM absent",
+     [SET, NO_TX, COMMIT, (b"E", [b"C42P01", b"P54"]), status("next"), IDLE]),
+    ("first", "multiple warnings", "ROLLBACK; COMMIT; BEGIN; BEGIN; ROLLBACK",
+     [NO_TX, ROLLBACK, NO_TX, COMMIT, BEGIN, NESTED, BEGIN, ROLLBACK, IDLE]),
+    ("first", "notice parse error", "COMMIT; SELCT 1", [(b"E", [b"C42601", b"P9"]), IDLE]),
+    ("first", "retained value", "SET application_name = 'next'", [SET, IDLE]),
 ]
 
 
@@ -150,18 +173,52 @@ def jdbc_mutations(actual):
     yield "syntax error", [status(""), actual["syntax error"][0], FAILED]
     yield "failed commit", [COMMIT, IDLE]
     yield "restore startup", [done, status("peer"), IDLE]
+    yield "idle commit", [COMMIT, IDLE]
+    yield "implicit commit", [SET, COMMIT, NO_TX, status("foo"), IDLE]
+    yield "implicit rollback", [SET, NO_TX, ROLLBACK, status("a"), IDLE]
+    yield "nested batch", [BEGIN, SET, NESTED, NESTED, BEGIN, status("tx"), ACTIVE]
+    yield "repeat begin", [NO_TX, BEGIN, ACTIVE]
+    yield "nested failure", [*actual["nested failure"][:-2], FAILED]
+    yield "failed begin", [NESTED, *actual["failed begin"]]
+    yield "commit after warning", [NO_TX, ROLLBACK, IDLE]
+
+
+def transaction_clients(params):
+    client = runpy.run_path(str(Path(__file__).with_name("local_server.py")))
+    dsn = psycopg.conninfo.make_conninfo(**params)
+    check("psql warnings", client["psql"](dsn, "SET application_name = 'foo'; COMMIT; BEGIN; BEGIN; ROLLBACK"),
+          (0, b"SET\nCOMMIT\nBEGIN\nBEGIN\nROLLBACK\n", b"WARNING:  25P01\nWARNING:  25001\n"))
+
+    with psycopg.connect(dsn, application_name="first", autocommit=True) as db:
+        notices = []
+        db.add_notice_handler(lambda diag: notices.append((diag.severity_nonlocalized, diag.sqlstate)))
+
+        def query(sql, tags, warnings, name, state):
+            notices.clear()
+            observed = client["observe"](db.pgconn, sql)
+            check(sql, observed, dict(sql=sql, results=tags, state=state))
+            check(sql, notices, [("WARNING", code) for code in warnings])
+            check(sql, db.info.parameter_status("application_name"), name)
+
+        query("ROLLBACK", [{"tag": "ROLLBACK"}], ["25P01"], "first", "IDLE")
+        query("SET application_name = 'foo'; COMMIT", [{"tag": "SET"}, {"tag": "COMMIT"}], ["25P01"], "foo", "IDLE")
+        query("BEGIN; SET application_name = 'tx'; BEGIN", [{"tag": "BEGIN"}, {"tag": "SET"}, {"tag": "BEGIN"}],
+              ["25001"], "tx", "INTRANS")
+        query("SELECT * FROM absent", [{"error": "42P01", "statement_position": "15"}], [], "foo", "INERROR")
+        query("BEGIN", [{"error": "25P02"}], [], "foo", "INERROR")
+        query("COMMIT", [{"tag": "ROLLBACK"}], [], "foo", "IDLE")
 
 
 def jdbc_startup(port, passfile, *, local=False):
     # Check status ordering and suppression independently of the driver's cache.
     params = dict(host="127.0.0.1", port=port, dbname="main", user="postgres",
                   sslmode="disable", gssencmode="disable", require_auth="scram-sha-256",
-                  passfile=str(passfile), connect_timeout=5, max_protocol_version="3.0", autocommit=True)
+                  passfile=str(passfile), connect_timeout=5, max_protocol_version="3.0")
     actual = {}
     with ExitStack() as stack:
         sessions = {}
         for name in ("first", "peer"):
-            conn = stack.enter_context(psycopg.connect(**params, application_name=name))
+            conn = stack.enter_context(psycopg.connect(**params, application_name=name, autocommit=True))
             actual[name] = conn.info.parameter_status("application_name")
             sock = stack.enter_context(socket.socket(fileno=os.dup(conn.pgconn.socket)))
             sock.settimeout(5)
@@ -212,10 +269,12 @@ def jdbc_startup(port, passfile, *, local=False):
             count += 1
         else:
             raise AssertionError(("missed startup mutation", stage, changed))
+    transaction_clients(params)
     server = "M6 local" if local else "PostgreSQL 18.7"
     if local:
         for stage in ("transaction", "batch"):
             print(f"{server}: SET {stage} matched PostgreSQL.")
+    print(f"{server}: transaction warnings matched via psql, libpq and Simple Query frames.")
     print(f"{server}: SET transaction, rollback and batch checked, {count} startup mutations rejected.")
 
 

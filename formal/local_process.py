@@ -814,7 +814,7 @@ def setting_wait(holder, waiter, *, reference=False):
                 if frame != actual:
                     raise AssertionError(("SET during wait", frame, actual))
 
-        for cancel in (False, True):
+        for cancel, nested in ((False, False), (True, False), (False, True)):
             query(holder, "BEGIN; UPDATE items SET label='busy' WHERE id=2",
                   [{"tag": "BEGIN"}, {"tag": "UPDATE 1"}], "INTRANS")
             if cancel:
@@ -825,8 +825,11 @@ def setting_wait(holder, waiter, *, reference=False):
                 send("SET application_name = 'pending'; " + sql)
                 prefix = [done("SET")]
             else:
-                send("BEGIN; SET application_name = 'saved'; " + sql)
+                name = "resumed" if nested else "saved"
+                send(f"BEGIN; SET application_name = '{name}'; " + ("BEGIN; " if nested else "") + sql)
                 prefix = [done("BEGIN"), done("SET")]
+                if nested:
+                    prefix.extend([startup["NESTED"], done("BEGIN")])
             if reference:
                 reference_wait(holder, time.monotonic() + 5)
             else:
@@ -839,7 +842,7 @@ def setting_wait(holder, waiter, *, reference=False):
                 expect(done("ROLLBACK"), idle)
             query(holder, "ROLLBACK", [{"tag": "ROLLBACK"}])
             if not cancel:
-                expect(*prefix, done("UPDATE 1"), done("COMMIT"), status("saved"), idle)
+                expect(*prefix, done("UPDATE 1"), done("COMMIT"), status(name), idle)
         send("SET application_name = DEFAULT")
         expect(done("SET"), status(original), idle)
 
