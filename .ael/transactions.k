@@ -105,6 +105,8 @@ impl.Bind(ref.invariant("atomic_batch")) {
         impl.file("pkg/transactions/commit_tests.blood", purpose = "Cut a two-key transaction around WAL append and sync. Check fencing, refusal of a retry and two recoveries of the complete batch."),
         impl.file("formal/ForkRecovery.cfg", purpose = "Require atomic catalog, row and index publication in recovery."),
         impl.file("formal/ForkRecovery.tla", purpose = "行・DDL・索引をまとめて確定または破棄する。"),
+        impl.file("formal/AllocationOrder.tla", purpose = "Interleave two private locator or shared OID reservations with fixed row snapshots, statement retry, abort and reverse publication."),
+        impl.file("formal/AllocationOrder.cfg", purpose = "Check disjoint tickets, transactional locator publication, durable OIDs, stable retries and serializable locator dependencies."),
         impl.file("formal/Transaction.tla", purpose = "Check AtomicBatch across interleaved statement reads and writer steps."),
         impl.file("formal/Transaction.cfg", purpose = "Enable AtomicBatch during model checking.")
     ]

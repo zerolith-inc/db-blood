@@ -541,3 +541,111 @@ test "a malformed counter rejects the allocation and unwinds to the savepoint" {
         assert e.db.latest(0, [3])? == .Some([30])
     }
 }
+
+@tag("native")
+test "serializable scan can include its own independent allocation on an absent or existing counter" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+        for n in 0..2 {
+            let a = e.begin(0, .Serializable, false)?
+            e.start(a, 1)?
+            assert e.scan(a, [1,8], .Some([1,9]))?.len() == n
+            e.end_statement(a)?
+            e.start(a, 1)?
+            assert e.reserve_shared(a, 1, [1,8], 1, 10)? == .Some(n)
+            put(mut e, a, 2, 20)?
+            e.end_statement(a)?
+            assert e.commit_tx(a, 1)? == .Published(2 * (n + 1))
+            assert e.db.latest(0, [1,8])? == .Some(counter_bytes(n + 1))
+            assert e.db.latest(0, [2])? == .Some([20])
+        }
+    }
+}
+
+@tag("native")
+test "independent allocations survive rollback to savepoint without moving the serializable reader" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+        let a = e.begin(0, .Serializable, false)?
+        e.savepoint(a, "s")?
+        e.start(a, 1)?
+        assert e.reserve_shared(a, 1, [1], 1, 10)? == .Some(0)
+        e.end_statement(a)?
+        e.rollback_to(a, "s")?
+        e.start(a, 1)?
+        assert e.get(a, [1])? == .None
+        assert e.reserve_shared(a, 1, [1], 1, 10)? == .Some(1)
+        assert e.reserve_shared(a, 1, [1], 1, 10)? == .Some(1)
+        put(mut e, a, 2, 20)?
+        e.end_statement(a)?
+        assert e.commit_tx(a, 2)? == .Published(3)
+        assert e.db.latest(0, [1])? == .Some(counter_bytes(2))
+    }
+}
+
+@tag("native")
+test "a serializable counter read detects an overwritten update or delete even after compaction" {
+    for deleted in [false, true] {
+        provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+            std.sys.Fs.make_dir_all("data")?
+            let e = open_store(.Create)?
+            defer Engine.close(move e)
+            let seed = e.begin(0, .ReadCommitted, false)?
+            e.start(seed, 1)?
+            assert e.reserve_shared(seed, 1, [1], 1, 10)? == .Some(0)
+            e.abort(seed)?
+            let a = e.begin(0, .Serializable, false)?
+            e.start(a, 1)?
+            assert e.get(a, [1])? == .Some(counter_bytes(1))
+            let b = e.begin(0, .Serializable, false)?
+            e.start(b, 1)?
+            assert e.lock(b, [1], .Wait)? == .Locked(.Some(counter_bytes(1)))
+            let value: Option<Vec<u8>> = if deleted { .None } else { .Some(counter_bytes(5)) }
+            e.stage(b, .{ key: [1], value })?
+            e.end_statement(b)?
+            assert e.commit_tx(b, 2)? == .Published(2)
+            let start = if deleted { 0u64 } else { 5u64 }
+            assert e.reserve_shared(a, 3, [1], 1, 10)? == .Some(start)
+            put(mut e, a, 2, 20)?
+            e.end_statement(a)?
+            let _ = e.manage(90000, .Checkpoint)?
+            assert (try { let _ = e.commit_tx(a, 90000)?; false } catch { Error.Serialization => true, _ => ? })
+            assert e.db.latest(0, [1])? == .Some(counter_bytes(start + 1))
+            assert e.db.latest(0, [2])? == .None
+        }
+    }
+}
+
+@tag("native")
+test "serializable scan still detects a concurrent allocation on the same key or an adjacent key" {
+    let keys: Vec<Vec<u8>> = [[1,8], [1,8,0], [1,9]]
+    for other in keys {
+        provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+            std.sys.Fs.make_dir_all("data")?
+            let e = open_store(.Create)?
+            defer Engine.close(move e)
+            let a = e.begin(0, .Serializable, false)?
+            e.start(a, 1)?
+            assert e.scan(a, [1,8], .Some([1,9]))?.is_empty()
+            assert e.reserve_shared(a, 1, [1,8], 1, 10)? == .Some(0)
+            put(mut e, a, 2, 20)?
+            e.end_statement(a)?
+            let b = e.begin(0, .Serializable, false)?
+            e.start(b, 2)?
+            let start = if other == [1,8] { 1u64 } else { 0u64 }
+            assert e.reserve_shared(b, 2, other, 1, 10)? == .Some(start)
+            e.abort(b)?
+            if other == [1,9] {
+                assert e.commit_tx(a, 3)? == .Published(3)
+            } else {
+                assert (try { let _ = e.commit_tx(a, 3)?; false } catch { Error.Serialization => true, _ => ? })
+                assert e.db.latest(0, [2])? == .None
+            }
+            assert e.db.latest(0, other)? == .Some(counter_bytes(start + 1))
+        }
+    }
+}
