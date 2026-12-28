@@ -82,6 +82,7 @@ impl.Bind(ref.invariant("sql_observations")) {
         impl.file("pkg/executor/write_tests.blood", purpose = "Check type conversion, arity, affected rows, key changes and constraint failures in direct statements."),
         impl.file("pkg/executor/ddl_tests.blood", purpose = "Reject invisible relations and system column collisions, and retain generated primary key names."),
         impl.file("pkg/executor/diagnostic_tests.blood", purpose = "Compare error priority, SQLSTATE and one-based character position across multibyte Query batches."),
+        impl.file("pkg/executor/integer_tests.blood", purpose = "Check the SQLSTATE and value of signed, separated and nondecimal bigint input."),
         impl.file("formal/postgres/compat.py", purpose = "Calibrate per-message comparison on separate disposable clusters. Record product trials separately."),
         impl.file("formal/postgres/known.json", purpose = "Require a reviewed signature for each tolerated pair of observations."),
         impl.file("formal/postgres/upstream.py", purpose = "Check pinned pg_regress, isolation, wire protocol and external client cases."),

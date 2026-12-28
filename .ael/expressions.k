@@ -103,6 +103,7 @@ impl.Bind(ref.invariant("predicate_truth")) {
 impl.Bind(ref.flow("expression_cases")) {
     verified_by = [
         impl.file("formal/postgres/resolution.py", purpose = "Check both operand orders, common types, explicit casts and actual column assignments."),
+        impl.file("pkg/executor/integer_tests.blood", purpose = "Distinguish PostgreSQL bigint syntax errors, signed limits and overflow ordering during literal conversion."),
         impl.file("formal/postgres/resolution.jsonl", purpose = "Freeze each PostgreSQL result or SQLSTATE and error position by ordered matrix coordinate.")
     ]
 }
