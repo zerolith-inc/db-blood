@@ -170,6 +170,8 @@ impl.Bind(ref.invariant("reachable_history")) {
         impl.file("formal/archive_gc.py", purpose = "削除直前に依存を再確認する。"),
         impl.file("formal/Retention.tla", purpose = "Model a grandchild relying on a deletion during WAL trimming, checkpoint publication and recovery."),
         impl.file("pkg/branches/codec_tests.blood", purpose = "Validate retained links and strictly ordered immutable runs before publication."),
+        impl.file("formal/Compaction.lean", purpose = "Prove lookup and two-sided net change preservation between protected cuts."),
+        impl.file("pkg/branches/recovery_tests.blood", purpose = "Combine checkpoint failure, interrupted recovery and a lost write reply on the same simulated disk."),
         impl.file("pkg/branches/compact_tests.blood", purpose = "Check live roots, independent readers and physical pruning of obsolete edits."),
         impl.file("pkg/commit/generation_tests.blood", purpose = "Check immutable run reuse, selector validation and repeated recovery across 38 simulated disk interruptions."),
         impl.file("formal/Retention.cfg", purpose = "Check NoResurrection across all reachable retention states.")

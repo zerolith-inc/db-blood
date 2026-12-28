@@ -1,0 +1,130 @@
+namespace branches
+
+priv layer LostCheckpointReply: commit.Events {
+    fn reached(stage: str) fails { std.sys.IoError } {
+        if stage == "switched" { fail std.sys.IoError { kind: .Invalid, path: stage.clone() } }
+    }
+}
+
+priv fn break_checkpoint(switched: bool)
+    needs { std.sys.Fs, std.sim.Disk, commit.Events, std.r#test.Asserts }
+    fails { std.sys.IoError, commit.Error, Error } {
+    let db = open_db(.Create)?
+    defer Database.close(move db)
+    assert db.apply(1, .Write { branch: 0, changes: [.{ key: [1], value: .Some([1]) }] })? == 1
+    assert db.apply(2, .Fork { branch: 0, at: .Head, name: [2] })? == 2
+    assert db.apply(3, .Write { branch: 2, changes: [.{ key: [1], value: .None }] })? == 3
+    // The pin keeps a later cut. The deletion in the middle must survive trimming.
+    assert db.apply(4, .Write { branch: 2, changes: [.{ key: [2], value: .Some([]) }] })? == 4
+    assert db.apply(5, .Pin { branch: 2, at: .Head, name: [5] })? == 5
+    assert db.apply(6, .Drop(2))? == 6
+    let old = std.sys.Fs.read("data/current")?
+    if !switched { std.sim.Env.disk_faults(.{ eio_at: 0, space: 1 }) }
+    let stopped = try {
+        provide { LostCheckpointReply } { let _ = db.apply(90000, .Checkpoint)? }
+        false
+    } catch {
+        commit.Error.Unknown => switched,
+        std.sys.IoError { kind: .Other { code }, .. } => !switched && code == std.os.ENOSPC,
+        _ => ?
+    }
+    std.sim.Env.disk_faults(.{ eio_at: 0, space: 0 })
+    assert stopped
+    assert (std.sys.Fs.read("data/current")? != old) == switched
+    assert (try db.heads()) is .Err(Error.Unavailable)
+    let fenced = try { let _ = db.apply(90000, .Release(5))?; false } catch { Error.Unavailable => true, _ => ? }
+    assert fenced
+}
+
+// A missing WAL sync would otherwise move the disk cut to a later operation.
+// Even an after-cut must interrupt the sync before its completion event.
+priv layer GuardSync: commit.Events {
+    fn reached(stage: str) fails { std.sys.IoError } {
+        if stage == "recovery_synced" || stage == "wal_synced" {
+            fail std.sys.IoError { kind: .Invalid, path: stage.clone() }
+        }
+    }
+}
+
+priv fn break_recovery(before: bool)
+    needs { std.sys.Fs, std.sim.Disk, commit.Events, std.r#test.Asserts }
+    fails { std.sys.IoError, commit.Error, Error } {
+    // The first disk edge is the WAL sync after private replay.
+    let _ = std.sim.Disk.run(.Cut { at: 1, before })?
+    let stopped = try {
+        let db = open_db(.Recover)?
+        Database.close(move db)
+        false
+    } catch {
+        std.sys.IoError { kind: .Other { code }, .. } if code == std.sim.CUT_ERRNO => true,
+        _ => ?
+    }
+    let .Cut { edges, hit } = std.sim.Disk.run(.CutState)? else { fail Error.Invalid }
+    assert stopped && hit && edges == 1
+    let _ = std.sim.Disk.run(.CutCrash { seed: 1 })?
+}
+
+priv fn recover_pin(switched: bool, before: bool)
+    needs { std.sys.Fs, std.sim.Disk, commit.Events, std.r#test.Asserts }
+    fails { std.sys.IoError, commit.Error, Error } {
+    std.sys.Fs.make_dir_all("data")?
+    break_checkpoint(switched)?
+    std.sim.Disk.crash(0)
+    provide { GuardSync } { break_recovery(before)? }
+    // Identical rows on both paths cannot tell us whether the checkpoint committed.
+    let restored = if switched { 8u64 } else { 7u64 }
+    {
+        let db = open_db(.Recover)?
+        defer Database.close(move db)
+        assert db.heads()?.len() == 1
+        assert db.apply(90001, .Restore { pin: 5, name: [2] })? == restored
+        let r = db.acquire(90001, .Branch { id: restored, at: .Head })?
+        assert db.get(r, [1])? == .None
+        assert db.scan(r, [], .None)? == [.{ key: [2], value: .Some([]) }]
+        db.finish(r)?
+        // Lose the reply after WAL sync but before publishing the new head.
+        let _ = std.sim.Disk.run(.Cut { at: 2, before: false })?
+        let stopped = try {
+            provide { GuardSync } {
+                let _ = db.apply(90002, .Write { branch: restored, changes: [.{ key: [2], value: .Some([9]) }] })?
+            }
+            false
+        } catch { commit.Error.Unknown => true, _ => ? }
+        let .Cut { edges, hit } = std.sim.Disk.run(.CutState)? else { fail Error.Invalid }
+        assert stopped && hit && edges == 2
+        assert (try db.pins()) is .Err(Error.Unavailable)
+    }
+    let _ = std.sim.Disk.run(.CutCrash { seed: 2 })?
+    for pass in 0..2 {
+        let db = open_db(.Recover)?
+        defer Database.close(move db)
+        let pin = db.acquire(90003, .Snapshot(5))?
+        assert db.scan(pin, [], .None)? == [.{ key: [2], value: .Some([]) }]
+        db.finish(pin)?
+        let live = db.acquire(90003, .Branch { id: restored, at: .Head })?
+        assert db.scan(live, [], .None)? == [.{ key: [2], value: .Some([9]) }]
+        db.finish(live)?
+        assert db.diff(0, restored)? == Diff {
+            base: 1, left: 1, right: restored + 1, lhs: [],
+            rhs: [
+                .{ key: [1], before: .Some([1]), after: .None },
+                .{ key: [2], before: .None, after: .Some([9]) },
+            ],
+        }
+        if pass == 0 { assert db.apply(90003, .Checkpoint)? == restored + 2 }
+    }
+}
+
+@tag("native")
+@tag("compound")
+test "branch checkpoint failure followed by a recovery cut and lost write reply" {
+    for switched in [false, true] {
+        for before in [false, true] {
+            for _ in 0..3 {
+                provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+                    recover_pin(switched, before)?
+                }
+            }
+        }
+    }
+}

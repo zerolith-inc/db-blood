@@ -43,7 +43,7 @@ The release build checks every field against the Lean output.
 | --- | --- |
 | `tools/verify blood` | Workspace lint, VM replay, native I/O, 256 byte cases and release output |
 | `blood test --engine native -k transactions -k locks` | [Concurrent KV schedules](docs/transaction-schedules.md), lock matrix, branch isolation and restart |
-| `tools/verify branches` | [Branch KV](docs/branch-kv.md) against eager copies, process kills, checkpoint reuse and damage. Also runs in `kv`. |
+| `tools/verify branches` | [Branch KV](docs/branch-kv.md) against eager copies, generated histories, process kills, compound faults, checkpoint reuse and damage. Also runs in `kv`. |
 | `tools/verify kv` | [Local store](docs/verification-tools.md) — TLC-generated crash schedules, native trace validation, SimDisk replay, damaged logs and Lean revision lookup. Also runs in `blood`. |
 | `tools/verify before [target]` | List AEL targets or inspect one operation (`branches::fork`) or invariant (`branch_cut`). Preserves the last execution report. |
 | `tools/verify inventory` | [実装開始の条件と検証一覧](docs/preflight.md) · Check all AEL assignments without running experiments |
