@@ -143,30 +143,45 @@ def restart(stack, root, member, traffic):
     return Member(stack, root, member.number, traffic, recover=True)
 
 
-def failed_head(stack, root, traffic):
-    """Lose the deciding member's head replacement after the WAL append."""
+def failed_head(stack, root, traffic, *, after_sync):
+    """Block the deciding peer's head at append preflight or after marker sync."""
     one, _, three = start_at_a(stack, root, traffic)
     vote = three.send("follow " + one.send("propose 1 B"))
+    require(wal(vote), ["A", "B"])
+    require(three.send("publication"), "1")
     request = one.send(three.send(one.send("publish " + vote)))
     require(request.split()[0], "decide")
     head, = (root / "3").glob("log2-*/head.v2")
+    log = head.with_name("wal.v2")
+    expected_log = log.read_bytes()
+    if after_sync:
+        before = expected_log
+        require(three.send("pause-" + request), "wal_synced")
+        expected_log = log.read_bytes()
+        require(expected_log.startswith(before) and len(expected_log) > len(before), True)
     saved = head.with_name("before")
     head.rename(saved)
     head.mkdir()
     try:
-        decision = three.send(request)
+        # A single newline releases the peer paused inside the original decision.
+        decision = three.send("" if after_sync else request)
     finally:
         head.rmdir()
         saved.rename(head)
     require(decision, "unknown")
     require(one.send(decision), "unknown")
+    require(three.send("publication"), "1")
+    require(one.send("publication"), "1")
     # The deciding member cannot promise a new result until it recovers.
     # Its explicit refusal must leave the original leader available to retry.
     require(one.serve("publish " + vote, three), ("unavailable", "unavailable"))
+    require(log.read_bytes(), expected_log)
     three = restart(stack, root, three, traffic)
-    require(three.send("publication"), "2")
+    require(three.send("publication"), "2" if after_sync else "1")
     denied(one.serve("fresh", three)[0])
-    require(accepted(one.serve("publish " + three.send("inspect"), three)[0]), ["A", "B"])
+    recovered = three.send("inspect")
+    require(recovered, vote)
+    require(accepted(one.serve("publish " + recovered, three)[0]), ["A", "B"])
     require(accepted(one.serve("fresh", three)[0]), ["A", "B"])
 
 
@@ -524,10 +539,11 @@ if __name__ == "__main__":
         traffic["large-history"] = []
         with tempfile.TemporaryDirectory() as root, ExitStack() as stack:
             large_history(stack, Path(root) / "large", traffic["large-history"])
-        active = dict(schedule="failed-head")
-        traffic["failed-head"] = []
-        with tempfile.TemporaryDirectory() as root, ExitStack() as stack:
-            failed_head(stack, Path(root) / "fault", traffic["failed-head"])
+        for key, after_sync in (("preflight-head", False), ("failed-head", True)):
+            active = dict(schedule=key)
+            traffic[key] = []
+            with tempfile.TemporaryDirectory() as root, ExitStack() as stack:
+                failed_head(stack, Path(root) / key, traffic[key], after_sync=after_sync)
         for operation in ("publish", "fresh"):
             for epoch in (1, 2):
                 key = f"decision-{operation}-epoch-{epoch}"
@@ -560,3 +576,4 @@ if __name__ == "__main__":
     print("Handoff: 4 Blood histories, 3 independent WALs, 4 SIGKILLs, AC and ABC.")
     print("Peer decisions: 4 delivery windows, 4 lost publications, 4 orphan requests.")
     print("Handoff: multi-read votes published through restart and election.")
+    print("Peer head faults: recovered A after preflight rejection and AB after WAL sync.")
