@@ -163,6 +163,7 @@ impl.Bind(ref.flow("retained_fork_recovery")) {
 impl.Bind(ref.flow("workspace_cases")) {
     verified_by = [
         impl.file("formal/local_workspace.py", purpose = "Resolve version, time and pin targets with the local administrator API and CLI. Use psql and libpq to check pinned SQL through DDL, branch deletion, expiry, snapshot release, name reuse and restart."),
+        impl.file("history_connection_tests.blood", purpose = "At the durable lower bound after restart and clock rollback, reopen the predecessor by exact target until the next commit enters the boundary."),
         impl.file("pkg/executor/history_tests.blood", purpose = "Check actual reader release on disconnect, inclusive expiry and pinned reads during collection.")
     ]
 }
