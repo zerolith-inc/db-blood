@@ -75,12 +75,12 @@ impl.Bind(ref.component("postgres")) {
 impl.Bind(ref.invariant("sql_observations")) {
     verified_by = [
         impl.file("formal/DataRow.lean", purpose = "Prove the four-byte length and field payload round trip, preserving NULL, empty data and arbitrary trailing bytes."),
-        impl.file("formal/SimpleWait.tla", purpose = "Distinguish a blocked peer from the holder that must commit or disconnect before resumption."),
-        impl.file("formal/SimpleWait.cfg", purpose = "Require cancellation during a wait, one prefix, one completion, a consistent read and progress for a pair of pipelined queries."),
+        impl.file("formal/SimpleWait.tla", purpose = "Distinguish a blocked peer from the holder that must commit or disconnect before resumption. Model handoff of one reserved startup slot and service of a complete cancellation across a stalled event loop."),
+        impl.file("formal/SimpleWait.cfg", purpose = "Require cancellation during a wait even after the startup deadline, one prefix, one completion, a consistent read and progress for a pair of pipelined queries."),
         impl.file("pkg/pgwire/startup_tests.blood", purpose = "Check incremental startup, protocol negotiation and authentication exchange before Simple Query."),
         impl.file("pkg/pgwire/frontend_tests.blood", purpose = "Consume one complete frontend frame and preserve later messages across partial reads and recoverable Query errors."),
         impl.file("pkg/pgwire/reply_tests.blood", purpose = "Compare Simple Query wire bytes, field origins, NULL lengths, error fields and prefix-only output during waits with one final ReadyForQuery."),
-        impl.file("formal/local_process.py", purpose = "Replay psql and Simple Query through the release server, cancel lock waits in explicit and implicit transactions, drain accepted work after a half-close, and use libpq to verify each restart."),
+        impl.file("formal/local_process.py", purpose = "Replay psql and Simple Query through the release server, cancel lock waits in explicit and implicit transactions under descriptor pressure with queued startups and a paused event loop, drain accepted work after a half-close, and use libpq to verify each restart."),
         impl.file("pkg/executor/origin_tests.blood", purpose = "Check source table OIDs and column numbers against regclass after ALTER, rollback and restart."),
         impl.file("pkg/executor/width_tests.blood", purpose = "Exercise physical row width, alignment, NULL bitmap, compression and external values at the pinned heap limits."),
         impl.file("pkg/executor/namespace_tests.blood", purpose = "Reject implicit catalog collisions before publication, excessive columns and mismatched operator types at their source."),
@@ -185,6 +185,7 @@ ael.Operation(ref.component("postgres"), "protocol") {
         "Support protocol 3.0 startup and version negotiation, TLS for remote sessions, SCRAM-SHA-256, ParameterStatus, BackendKeyData and ReadyForQuery.",
         "Handle Query with multiple statements, Parse, Bind, Describe, Execute with row limits, portal suspension, Close, Flush, Sync, Terminate and cancellation of the matching active command.",
         "Support named and unnamed statements and portals, parameter inference, per-column formats, RowDescription, affected row counts and transaction states idle, active transaction and failed transaction.",
+        "At the local connection limit keep one descriptor for durable commits. If another connection queues, let an incomplete reserved startup yield the slot. Process a complete matching cancellation before expiring that startup or resuming the suspended Query.",
         "After cancellation roll back the interrupted statement when still abortable. Resolve an in-flight commit by its durable outcome. Disconnect releases session resources and aborts uncommitted work."
     ]
     errors = { invalid_message = "For invalid messages, transaction errors and synchronization, compare protocol outcomes and subsequent usability with the pinned server." }

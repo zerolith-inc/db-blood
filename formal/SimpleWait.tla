@@ -40,21 +40,34 @@ Cancel == /\ peer = "waiting" /\ peer' = "cancelled"
           /\ sent' = sent \o <<"57014","failed">>
           /\ UNCHANGED <<half, holder, value>>
 \* free counts descriptors after the two existing sessions. A single
-\* startup can consume the cancel slot only until classified or timed out.
+\* startup may use the cancel slot. One queued successor and one delay
+\* crossing the deadline suffice to distinguish the two loss cases.
 Accept == /\ probe = "new" /\ free >= 2 /\ probe' = "startup"
           /\ free' = free - 1 /\ UNCHANGED query
 Classify == /\ probe = "startup"
             /\ probe' \in (IF free >= 2 THEN {"client","closed"} ELSE {"closed"})
             /\ free' = IF probe' = "closed" THEN free + 1 ELSE free
             /\ UNCHANGED query
-NextProbe == Accept \/ Classify
+\* A queued, complete cancellation replaces an incomplete startup in
+\* the same slot, without a timer tick or a spare descriptor.
+Handoff == /\ probe = "startup" /\ free = 1 /\ peer = "waiting"
+           /\ probe' = "received" /\ UNCHANGED <<free, query>>
+Stall == /\ probe = "received" /\ probe' = "expired"
+         /\ UNCHANGED <<free, query>>
+Pending == probe \in {"received","expired"}
+Deliver == /\ Pending /\ Cancel
+           /\ probe' = "closed" /\ free' = free + 1
+NextProbe == Accept \/ Classify \/ Handoff \/ Stall \/ Deliver
 Reserve == /\ free >= 1
-           /\ (probe # "startup" => free >= 2)
+           /\ (probe # "startup" /\ ~Pending => free >= 2)
            /\ (probe = "startup" => ENABLED (NextProbe /\ probe' = "closed"))
 QueryStep == Cancel \/ Release \/ Prefix \/ Retry \/ Resume \/ Read \/ Leave \/ HalfClose
-Next == NextProbe \/ (QueryStep /\ UNCHANGED <<free, probe>>)
-Drain == probe = "startup" ~> probe # "startup"
-Spec == Init /\ WF_vars(Classify) /\ [][Next]_vars /\ WF_query(Release) /\ WF_query(Prefix)
+Next == NextProbe \/ (~Pending /\ QueryStep /\ UNCHANGED <<free, probe>>)
+Service == /\ (probe = "startup" /\ free = 1 /\ peer = "waiting" =>
+               ENABLED (Next /\ probe' = "received"))
+           /\ (Pending => ~ENABLED (Next /\ probe' = "closed" /\ peer' # "cancelled"))
+Drain == (probe = "startup" \/ Pending) ~> probe \in {"client","closed"}
+Spec == Init /\ WF_vars(Classify) /\ WF_vars(Deliver) /\ [][Next]_vars /\ WF_query(Release) /\ WF_query(Prefix)
         /\ WF_query(Resume) /\ WF_query(Read)
 Once == LET completed == peer \in {"ready","done"}
             prefix == <<"begin","update","commit","idle">>

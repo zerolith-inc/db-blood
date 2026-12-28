@@ -1,5 +1,5 @@
 """M6 local process acceptance. Pass the path to the foreground zerolith executable."""
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 from base64 import b64encode
 from hashlib import pbkdf2_hmac, sha256
@@ -286,7 +286,34 @@ def next_result(conn, deadline, failure):
     return conn.pgconn.get_result()
 
 
-def cancel_waiter(holder, waiter, *, reference=False):
+def cancel_across_stall(proc, waiter):
+    # Negotiate on the libpq cancel socket to prove the server has accepted
+    # it. Freeze the loop in place of a long synchronous SQL statement.
+    cancel = waiter.pgconn.cancel_conn()
+    poll = psycopg.pq.PollingStatus
+    try:
+        cancel.start()
+        with socket.socket(fileno=os.dup(cancel.socket)) as sock:
+            sock.settimeout(3)
+            sock.sendall(struct.pack("!II", 8, 80877103))  # SSLRequest
+            if sock.recv(1) != b"N":
+                raise AssertionError("missing negotiation on reserved slot")
+            proc.send_signal(signal.SIGSTOP)
+            try:
+                if not os.WIFSTOPPED(os.waitpid(proc.pid, os.WUNTRACED)[1]):
+                    raise AssertionError("server did not pause")
+                if cancel.poll() != poll.WRITING or cancel.poll() != poll.READING:
+                    raise AssertionError(("libpq did not send cancellation", cancel.error_message))
+                time.sleep(0.35)  # Pass the 250 ms deadline with the complete request queued.
+            finally:
+                proc.send_signal(signal.SIGCONT)
+            if not select.select([sock], [], [], 3)[0] or cancel.poll() != poll.OK:
+                raise AssertionError(("cancellation did not receive EOF", cancel.error_message))
+    finally:
+        cancel.finish()
+
+
+def cancel_waiter(holder, waiter, *, reference=False, stall=None):
     busy = dict(ITEMS, rows=[ITEMS["rows"][0], ["2", "busy"]])
     for explicit in (True, False):
         query(holder, "BEGIN; UPDATE items SET label='busy' WHERE id=2",
@@ -311,7 +338,10 @@ def cancel_waiter(holder, waiter, *, reference=False):
                 results.append(response(prefix))
             if results != [{"tag": "UPDATE 1"}] or not waiter.pgconn.is_busy():
                 raise AssertionError(("expected suspended UPDATE", results))
-        waiter.cancel_safe(timeout=3)
+        if stall is not None and explicit:
+            cancel_across_stall(stall, waiter)
+        else:
+            waiter.cancel_safe(timeout=3)
         deadline = time.monotonic() + 5
         while (result := next_result(waiter, deadline, "waiter did not cancel")) is not None:
             results.append(response(result))
@@ -380,7 +410,11 @@ def cancel_under_pressure(proc, port, holder, waiter):
         resource.prlimit(proc.pid, resource.RLIMIT_NOFILE, (free[1] + 1, limit[1]))
         with socket.create_connection((HOST, port), timeout=4) as peer, peer.makefile("rb") as reader:
             packet = struct.pack("!I", 196608) + b"user\0postgres\0database\0main\0\0"
-            peer.sendall(struct.pack("!I", len(packet) + 4) + packet)
+            # Split the length word across a read without any queued successor.
+            peer.sendall(b"\0")
+            if select.select([peer], [], [], 0.05)[0]:
+                raise AssertionError("incomplete startup received a response")
+            peer.sendall(struct.pack("!I", len(packet) + 4)[1:] + packet)
             result = frames["receive"](reader)
             if result != (b"E", [b"C53300"]) or reader.read(1):
                 raise AssertionError(("normal startup consumed cancellation reserve", result))
@@ -391,6 +425,14 @@ def cancel_under_pressure(proc, port, holder, waiter):
             cancel_waiter(holder, waiter)
             if idle.recv(1):
                 raise AssertionError("partial startup was admitted")
+        cancel_waiter(holder, waiter, stall=proc)
+        # Thirteen serial 250 ms timeouts would exceed cancel_safe's 3 s.
+        with ExitStack() as stack:
+            queued = [stack.enter_context(socket.create_connection((HOST, port), timeout=4))
+                      for _ in range(13)]
+            cancel_waiter(holder, waiter)
+            if any(peer.recv(1) for peer in queued):
+                raise AssertionError("idle startup was admitted")
         # A delayed cancellation must not target a later wait.
         query(holder, "BEGIN; UPDATE items SET label='later' WHERE id=2",
               [{"tag": "BEGIN"}, {"tag": "UPDATE 1"}], "INTRANS")
