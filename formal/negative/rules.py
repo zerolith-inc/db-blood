@@ -9,6 +9,10 @@ import shutil
 ROOT = Path(__file__).resolve().parents[1]
 # Model, changed expression, replacement, required original detector.
 RULES = [
+    ("DropIndexOwner", r"held' = held \ {target}", "held' = held", "ReleaseOld"),
+    ("DropIndexOwner", r'~(target = "u" /\ reader)', 'TRUE', "WaitForReader"),
+    ("DropIndexOwner", "IF target = owner", "IF TRUE", "LockOwner"),
+    ("DropIndexOwner", r"""held' = held \cup {"ix"}""", "held' = held", "ProtectName"),
     ("Visibility", "UNCHANGED <<base, delta>>", "base' = parent' /\\ UNCHANGED delta", "ParentIsolation"),
     ("Quorum", "IF Len(wal[2]) >= Len(wal[i])", "IF Len(wal[2]) < Len(wal[i])", "Preserve"),
     ("Quorum", "THEN wal[2] ELSE wal[i]", r"THEN wal[2] \o wal[i] ELSE wal[i]", "ElectionSource"),
@@ -152,7 +156,7 @@ def reject_other_rules():
 
 
 if __name__ == "__main__":
-    if len(RULES) != 38 or len({r[0] for r in RULES}) != 15:
+    if len(RULES) != 42 or len({r[0] for r in RULES}) != 16:
         raise AssertionError("missing TLC mutation")
     for rule in RULES:
         reject_tla(*rule)
