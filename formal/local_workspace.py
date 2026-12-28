@@ -93,6 +93,8 @@ def early_errors(executable, root):
         [*create[:-1], "--request-id=job", "--json"],
         [*create[:-1], "--request-id", "job", "--json"],
         ["request", "show", "job", "--unknown", "--json"],
+        ["request", "show", "job", "--json", "--from", "main"],
+        ["--from", "main", "request", "show", "job", "--json"],
         ["--json", "request", "show", "job", "--unknown"],
     ]:
         run(args, 2, dict(invalid, request_id="job"))
@@ -112,6 +114,9 @@ def early_errors(executable, root):
         [*named, "--request-id", "other"],
         [*named, "--request-id"],
         ["request", "show", "job", "--request-id=other", "--json"],
+        ["--request-id=other", "request", "show", "job", "--json"],
+        ["request", "show", "job", "--unknown", "--request-id=other", "--json"],
+        ["request", "show", "job", "--json", "--", "other"],
         ["request", "show", "job", "other", "--json"],
         ["request", "show", "--unknown", "--json"],
         ["request", "show", "--from", "main", "--json"],
