@@ -1191,29 +1191,47 @@ def bound_plans(exchange, run, observer, reference):
     exchange(query(alter), busy, failed)
     rollback()
 
-    # The same DDL has different outcomes when the access paths differ.
     ordered = "SELECT * FROM planned ORDER BY k"
     uses_index(ordered)
     begin(ordered)
-    if reference:
-        exchange(query(drop), busy, failed)
-    else:
-        exchange(query(drop), complete("DROP INDEX"), active)
+    exchange(query(drop), busy, failed)
     rollback()
-    for command, tag in [("UPDATE planned SET v='z'", "UPDATE 2"), ("DELETE FROM planned", "DELETE 2")]:
+    begin(ordered)
+    exchange(query("DROP INDEX other_ix"), complete("DROP INDEX"), active)
+    exchange(close(b"P", "held") + sync, closed, active)
+    exchange(query(drop), complete("DROP INDEX"), active)
+    rollback()
+    begin("SELECT * FROM planned")
+    exchange(query(drop), complete("DROP INDEX"), active)
+    rollback()
+
+    commands = [("UPDATE planned SET v='z'", "UPDATE 2"), ("DELETE FROM planned", "DELETE 2")]
+    for command, tag in commands:
         predicate = command + " WHERE k=1"
-        begin(predicate)
-        exchange(query(alter), complete("ALTER TABLE"), active)
-        exchange(fetch("held") + sync, complete(tag), active)
-        rollback()
         uses_index(predicate)
+        for ddl in (alter, "DROP INDEX other_ix"):
+            begin(predicate)
+            exchange(query(ddl), complete("ALTER TABLE" if ddl == alter else "DROP INDEX"), active)
+            exchange(fetch("held") + sync, complete(tag), active)
+            rollback()
+        for suffix, expected in [("", tag), (" WHERE k=NULL", tag.split()[0] + " 0")]:
+            begin(command + suffix)
+            exchange(query(drop), complete("DROP INDEX"), active)
+            exchange(fetch("held") + sync, complete(expected), active)
+            rollback()
         begin(predicate)
         exchange(query(drop), complete("DROP INDEX"), active)
-        if reference:
-            exchange(fetch("held") + sync, (b"E", [b"CXX000"]), failed)
-        else:
-            exchange(fetch("held") + sync, complete(tag), active)
-        rollback()
+        exchange(fetch("held") + run("COMMIT") + sync, (b"E", [b"CXX000"]), failed)
+        exchange(query("COMMIT"), complete("ROLLBACK"), idle)
+        execute(observer, sql, original)
+
+    begin("DELETE FROM planned WHERE k=$1", values=[b"1"])
+    exchange(query(drop), complete("DROP INDEX"), active)
+    exchange(query("CREATE INDEX plan_ix ON planned(k)"), complete("CREATE INDEX"), active)
+    exchange(fetch("held") + sync, (b"E", [b"CXX000"]), failed)
+    exchange(query("COMMIT"), complete("ROLLBACK"), idle)
+    execute(observer, sql, original)
+
     # Building an index can update planner statistics even across ROLLBACK.
     # Run these controls after the cases that require a specific PG scan.
     for operand, values in [("NULL", []), ("$1", [None])]:
@@ -1226,6 +1244,36 @@ def bound_plans(exchange, run, observer, reference):
     execute(observer, sql, original)
     execute(observer, drop, {"tag": "DROP INDEX"})
     execute(observer, "DROP INDEX other_ix", {"tag": "DROP INDEX"})
+
+    # Keep the unanalysed index statistics independent of the DDL above.
+    execute(observer, "CREATE TABLE reuse(k bigint, v text)", {"tag": "CREATE TABLE"})
+    execute(observer, "CREATE INDEX reuse_ix ON reuse(k)", {"tag": "CREATE INDEX"})
+    execute(observer, "INSERT INTO reuse VALUES(1)", {"tag": "INSERT 0 1"})
+    for nulls, generic in [(0, True), (1, True), (2, False), (5, False)]:
+        exchange(query("BEGIN"), complete("BEGIN"), active)
+        exchange(parse("repeat", "SELECT * FROM reuse WHERE k=$1") + sync, parsed, active)
+        for i in range(5):
+            value = None if i < nulls else b"1"
+            result = [complete("SELECT 0")] if value is None else [row(b"1", None), complete("SELECT 1")]
+            exchange(bind("", "repeat", [value]) + fetch("") + sync, bound, *result, active)
+        exchange(bind("held", "repeat", [None]) + close(b"S", "repeat") + sync, bound, closed, active)
+        ddl = "ALTER TABLE reuse ADD w text" if nulls == 0 else "DROP INDEX reuse_ix"
+        if generic:
+            if nulls:
+                exchange(fetch("held") + sync, complete("SELECT 0"), active)
+            exchange(query(ddl), busy, failed)
+        else:
+            exchange(query(ddl), complete("DROP INDEX"), active)
+            exchange(query("ALTER TABLE reuse ADD w text"), complete("ALTER TABLE"), active)
+            exchange(fetch("held") + sync, complete("SELECT 0"), active)
+        rollback()
+
+    # A fresh Parse under the same name has no cost history.
+    exchange(query("BEGIN"), complete("BEGIN"), active)
+    exchange(parse("repeat", "SELECT * FROM reuse WHERE k=$1") + bind("held", "repeat", [None]) + sync,
+             parsed, bound, active)
+    exchange(query("ALTER TABLE reuse ADD w text"), complete("ALTER TABLE"), active)
+    rollback()
 
     insert = "INSERT INTO planned VALUES(2)"
     for statement in (insert, "INSERT INTO planned VALUES(2,'x'),(3,'y')"):
