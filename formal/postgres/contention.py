@@ -175,6 +175,67 @@ class Contention(unittest.TestCase):
     def test_released_write_queue(self):
         self.increments("COMMIT", 13, released=True)
 
+    def test_rolled_back_release_queue(self):
+        self.increments("COMMIT", 12, released=True, rewind=True)
+
+    def released_writer(self):
+        self.a.execute("BEGIN")
+        self.a.execute("SAVEPOINT outer_scope")
+        self.a.execute("SAVEPOINT s")
+        self.assertEqual(result(self.a, UPDATE), [(10, 11)])
+        self.a.execute("RELEASE s")
+        self.b.execute("BEGIN")
+
+    def cancel_first(self, early):
+        a, b, c = self.a, self.b, self.c
+        self.released_writer()
+        second = self.waiting(b, UPDATE, a)
+        third = self.waiting(c, "UPDATE accounts SET v=v+4 WHERE id=1 RETURNING old.v,new.v", b)
+        if not early:
+            a.execute("ROLLBACK TO outer_scope")
+        b.cancel_safe(timeout=3)
+        self.assertEqual(second.result(), "57014")
+        self.failed(b)
+        if early:
+            self.edge(c, a, third)
+            a.execute("ROLLBACK TO outer_scope")
+            self.edge(c, a, third)
+            self.finish(a)
+        self.assertEqual(third.result(), [(10, 14)])
+        if not early:
+            self.finish(a)
+        self.final([(1, 14), (2, 20)])
+
+    def test_cancel_before_rewind(self):
+        self.cancel_first(True)
+
+    def test_cancel_after_rewind(self):
+        self.cancel_first(False)
+
+    def test_replacement_cycle(self):
+        a, b, c = self.a, self.b, self.c
+        self.released_writer()
+        b.execute("UPDATE accounts SET v=21 WHERE id=2")
+        second = self.waiting(b, "UPDATE accounts SET v=v+2 WHERE id=1 RETURNING old.v,new.v", a)
+        a.execute("ROLLBACK TO outer_scope")
+        c.execute("BEGIN")
+        self.assertEqual(result(c, "SELECT v FROM accounts WHERE id=1 FOR UPDATE NOWAIT"), [(10,)])
+        third = self.waiting(c, "UPDATE accounts SET v=25 WHERE id=2 RETURNING old.v,new.v", b)
+        self.finish(a)
+        self.edge(b, c, second)
+        victim = next(as_completed((second, third), timeout=8))
+        self.assertEqual(victim.result(), "40P01")
+        if victim is second:
+            self.failed(b)
+            self.assertEqual(third.result(), [(20, 25)])
+            self.finish(c)
+            self.final([(1, 10), (2, 25)])
+        else:
+            self.failed(c)
+            self.assertEqual(second.result(), [(10, 12)])
+            self.finish(b)
+            self.final([(1, 12), (2, 21)])
+
     def test_rolled_back_lock_read(self):
         for conn, key in ((self.a, 1), (self.b, 2)):
             conn.execute("BEGIN ISOLATION LEVEL SERIALIZABLE")
@@ -196,10 +257,12 @@ class Contention(unittest.TestCase):
         self.assertEqual(writer.result(), [])
         self.final(INITIAL)
 
-    def increments(self, middle, before, *, released=False):
+    def increments(self, middle, before, *, released=False, rewind=False):
         a, b, c = self.a, self.b, self.c
         a.execute("BEGIN")
         b.execute("BEGIN")
+        if rewind:
+            a.execute("SAVEPOINT outer_scope")
         if released:
             a.execute("SAVEPOINT s")
         self.assertEqual(result(a, UPDATE), [(10, 11)])
@@ -207,8 +270,13 @@ class Contention(unittest.TestCase):
             a.execute("RELEASE s")
         second = self.waiting(b, "UPDATE accounts SET v=v+2 WHERE id=1 RETURNING old.v,new.v", a)
         third = self.waiting(c, "UPDATE accounts SET v=v+4 WHERE id=1 RETURNING old.v,new.v", b)
+        if rewind:
+            a.execute("ROLLBACK TO outer_scope")
+            self.edge(b, a, second)
+            self.edge(c, b, third)
+            self.assertEqual(result(self.observer, "SELECT v FROM accounts WHERE id=1 FOR UPDATE NOWAIT"), [(10,)])
         self.finish(a)
-        self.assertEqual(second.result(), [(11, 13)])
+        self.assertEqual(second.result(), [(10, 12)] if rewind else [(11, 13)])
         self.edge(c, b, third)
         self.finish(b, middle)
         self.assertEqual(third.result(), [(before, before + 4)])

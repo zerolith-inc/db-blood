@@ -57,19 +57,25 @@ for model in Visibility Transaction SavepointWaiters Retention Extended Portals 
 done
 
 # Require C's blocked retry before B resumes, plus every terminal observation
-# <<C request, A end, B end, old B, old C, final row>>.
+# <<C request, A end, B end, old B, old C, final row, rolled back to outer savepoint>>.
 grep '^<<' "$work/SavepointWaiters.log" | LC_ALL=C sort > "$work/witnesses"
 diff -u - "$work/witnesses" <<'EOF'
-<<"done", "abort", "abort", 10, 10, 14>>
-<<"done", "abort", "commit", 10, 12, 16>>
-<<"done", "commit", "abort", 11, 11, 15>>
-<<"done", "commit", "commit", 11, 13, 17>>
-<<"nowait", "abort", "abort", 10, 10, 10>>
-<<"nowait", "abort", "commit", 10, 10, 11>>
-<<"nowait", "commit", "abort", 10, 10, 10>>
-<<"nowait", "commit", "commit", 10, 10, 11>>
-<<"retry", "abort">>
-<<"retry", "commit">>
+<<"done", "abort", "abort", 10, 10, 14, FALSE>>
+<<"done", "abort", "abort", 10, 10, 14, TRUE>>
+<<"done", "abort", "commit", 10, 12, 16, FALSE>>
+<<"done", "abort", "commit", 10, 12, 16, TRUE>>
+<<"done", "commit", "abort", 10, 10, 14, TRUE>>
+<<"done", "commit", "abort", 11, 11, 15, FALSE>>
+<<"done", "commit", "commit", 10, 12, 16, TRUE>>
+<<"done", "commit", "commit", 11, 13, 17, FALSE>>
+<<"nowait", "abort", "abort", 10, 10, 10, TRUE>>
+<<"nowait", "abort", "commit", 10, 10, 11, TRUE>>
+<<"nowait", "commit", "abort", 10, 10, 10, TRUE>>
+<<"nowait", "commit", "commit", 10, 10, 11, TRUE>>
+<<"retry", "abort", FALSE>>
+<<"retry", "abort", TRUE>>
+<<"retry", "commit", FALSE>>
+<<"retry", "commit", TRUE>>
 EOF
 
 # Mutate only the scratch module. A syntax error or deadlock is not evidence.
@@ -86,6 +92,8 @@ reject_waiter_fault() {
 }
 reject_waiter_fault QueueOrder "s/queue' = queue$/queue' = IF a' = \"commit\" THEN <<>> ELSE queue/" \
     'Release WaitB WaitC FinishA ResumeC'
+reject_waiter_fault QueueOrder "s/queue' = queue$/queue' = IF rewound THEN <<>> ELSE queue/" \
+    'Release WaitB WaitC RollbackTo FreshProbe FinishA ResumeC'
 reject_waiter_fault XidLifetime 's/~xidWait /TRUE /' \
     'Release WaitB RollbackTo ResumeB'
 reject_waiter_fault SurvivingRow "s/IF a' = \"commit\" .* THEN 11/IF a' = \"commit\" THEN 11/" \

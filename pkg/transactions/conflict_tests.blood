@@ -62,3 +62,116 @@ test "two waiters preserve row order after a released write commits" {
         assert e.lock(c, [1], .Wait)? == .Locked(.Some([13]))
     }
 }
+
+
+@tag("native")
+test "an outer rollback frees the row for new work without reversing the existing waiters" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+        accounts(mut e)?
+        let a = e.begin(0, .ReadCommitted, false)?
+        let b = e.begin(0, .ReadCommitted, false)?
+        let c = e.begin(0, .ReadCommitted, false)?
+        e.savepoint(a, "outer")?
+        e.savepoint(a, "inner")?
+        e.start(a, 1)?
+        put(mut e, a, 1, 11)?
+        e.end_statement(a)?
+        e.release(a, "inner")?
+        e.start(b, 1)?
+        e.start(c, 1)?
+        assert e.lock(b, [1], .Wait)? == .Waiting
+        assert e.lock(c, [1], .Wait)? == .Waiting
+        e.rollback_to(a, "outer")?
+        let fresh = e.begin(0, .ReadCommitted, false)?
+        e.start(fresh, 1)?
+        assert e.lock(fresh, [1], .Nowait)? == .Locked(.Some([10]))
+        e.abort(fresh)?
+        assert e.lock(b, [1], .Wait)? == .Waiting
+        assert e.lock(c, [1], .Wait)? == .Waiting
+        assert e.commit_tx(a, 2)? == .ReadOnly
+        assert e.lock(c, [1], .Wait)? == .Waiting
+        assert e.lock(b, [1], .Wait)? == .Locked(.Some([10]))
+        e.stage(b, .{ key: [1], value: .Some([12]) })?
+        e.end_statement(b)?
+        assert e.commit_tx(b, 3)? == .Published(2)
+        assert e.lock(c, [1], .Wait)? == .Locked(.Some([12]))
+    }
+}
+
+@tag("native")
+test "cancelling the first waiter before or after rollback changes the next writer's wait" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+        accounts(mut e)?
+        for early in [true, false] {
+            let a = e.begin(0, .ReadCommitted, false)?
+            let b = e.begin(0, .ReadCommitted, false)?
+            let c = e.begin(0, .ReadCommitted, false)?
+            e.savepoint(a, "s")?
+            e.savepoint(a, "t")?
+            e.start(a, 1)?
+            put(mut e, a, 1, 11)?
+            e.end_statement(a)?
+            e.release(a, "t")?
+            e.start(b, 1)?
+            e.start(c, 1)?
+            assert e.lock(b, [1], .Wait)? == .Waiting
+            assert e.lock(c, [1], .Wait)? == .Waiting
+            if !early { e.rollback_to(a, "s")? }
+            e.reject(b)?
+            if early {
+                assert e.lock(c, [1], .Wait)? == .Waiting
+                e.rollback_to(a, "s")?
+                assert e.lock(c, [1], .Wait)? == .Waiting
+                e.abort(a)?
+            }
+            assert e.lock(c, [1], .Wait)? == .Locked(.Some([10]))
+            if !early { e.abort(a)? }
+            e.abort(b)?
+            e.abort(c)?
+        }
+    }
+}
+
+@tag("native")
+test "after an XID wait ends the replacement row holder can complete a hard cycle" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+        accounts(mut e)?
+        let a = e.begin(0, .ReadCommitted, false)?
+        let b = e.begin(0, .ReadCommitted, false)?
+        let c = e.begin(0, .ReadCommitted, false)?
+        e.savepoint(a, "s")?
+        e.savepoint(a, "t")?
+        e.start(a, 1)?
+        put(mut e, a, 1, 11)?
+        e.end_statement(a)?
+        e.release(a, "t")?
+        e.start(b, 1)?
+        put(mut e, b, 2, 21)?
+        assert e.lock(b, [1], .Wait)? == .Waiting
+        e.rollback_to(a, "s")?
+        e.start(c, 1)?
+        assert e.lock(c, [1], .Nowait)? == .Locked(.Some([10]))
+        assert e.lock(c, [2], .Wait)? == .Waiting
+        e.abort(a)?
+        let victim = try { let _ = e.lock(b, [1], .Wait)?; false } catch { Error.Deadlock => true, _ => ? }
+        if victim {
+            assert e.lock(c, [2], .Wait)? == .Locked(.Some([20]))
+            assert e.commit_tx(b, 1)? == .RolledBack
+            e.abort(c)?
+        } else {
+            assert (try { let _ = e.lock(c, [2], .Wait)?; false } catch { Error.Deadlock => true, _ => ? })
+            assert e.lock(b, [1], .Wait)? == .Locked(.Some([10]))
+            assert e.commit_tx(c, 1)? == .RolledBack
+            e.abort(b)?
+        }
+    }
+}
