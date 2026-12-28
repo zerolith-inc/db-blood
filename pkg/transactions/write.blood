@@ -1,0 +1,70 @@
+namespace transactions
+
+@derive(Eq, Show)
+pub enum Row { Locked(Option<Vec<u8>>), Waiting, Skipped }
+
+// A waiter resumes with the same key. The executor evaluates the
+// predicate and update expression on the returned row, never on the
+// candidate read before a wait. Ordinary scans keep their original cut.
+pub fn Engine.lock(mut e: Engine, id: u64, key: Vec<u8>, policy: locks.Policy)
+    -> Row fails { Error, branches.Error } {
+    let i = index(e, id)?
+    if e.active[i].failed { fail .Failed }
+    if !e.active[i].executing { fail Error.Invalid }
+    if e.active[i].waiting is .Some(pending) {
+        if pending != key || !(policy is .Wait) { fail Error.Invalid }
+    }
+    if e.active[i].read_only {
+        e.reject(id)?
+        fail .ReadOnly
+    }
+    let branch = e.active[i].branch
+    let _ = e.db.head(branch)?
+    e.active[i].locked = .None
+    match e.manager.acquire(id, branch, key, .Update, policy) {
+        .Waiting => {
+            // A previous RELEASE can redirect an existing tuple wait
+            // to the writer's top-level transaction (nested_release).
+            if e.active[i].waiting.is_none() {
+                for tx in e.active {
+                    if tx.id == id || tx.branch != branch || tx.released.is_empty() { continue }
+                    let pos = tx.edits.len()
+                    while pos > 0 {
+                        pos -= 1
+                        if tx.edits[pos].key == key {
+                            if tx.released.contains(pos) { e.manager.follow(id, tx.id) }
+                            break
+                        }
+                    }
+                }
+            }
+            e.active[i].waiting = .Some(key.clone())
+            return .Waiting
+        },
+        .Skipped => return .Skipped,
+        .Unavailable => {
+            e.reject(id)?
+            fail .LockUnavailable
+        },
+        .Deadlock => {
+            e.reject(id)?
+            fail .Deadlock
+        },
+        .Granted => e.active[i].waiting = .None,
+    }
+    if fixed(e.active[i].level) && e.db.changed(branch, e.active[i].reader, key, successor(key))? {
+        e.reject(id)?
+        fail .Serialization
+    }
+    e.active[i].locked = .Some(key.clone())
+    if own(e.active[i], key, e.active[i].edits.len()) is .Some(value) { return .Locked(value.clone()) }
+    .Locked(e.db.latest(branch, key)?)
+}
+
+pub fn Engine.stage(mut e: Engine, id: u64, change: types.Change) fails { Error } {
+    let i = require_state(e, id, true)?
+    let .Some(key) = e.active[i].locked else { fail .Invalid }
+    if key != change.key { fail .Invalid }
+    e.active[i].edits.push(change.clone())
+    e.active[i].locked = .None
+}

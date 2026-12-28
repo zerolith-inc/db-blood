@@ -79,7 +79,7 @@ ael.Operation(ref.component("transactions"), "rollback") {
 }
 
 impl.Bind(ref.component("transactions")) {
-    owns = [impl.glob("pkg/transactions/**")]
+    owns = [impl.glob("pkg/transactions/**"), impl.glob("pkg/locks/**")]
 }
 
 impl.Bind(ref.invariant("statement_view")) {
@@ -94,6 +94,7 @@ impl.Bind(ref.invariant("statement_view")) {
 impl.Bind(ref.invariant("atomic_batch")) {
     verified_by = [
         impl.file("pkg/transactions/transactions_tests.blood", purpose = "Check multi-key publication, savepoint rollback and lock lifetime on the branch KV engine."),
+        impl.file("pkg/transactions/recovery_tests.blood", purpose = "Reopen a local database after a fork during a tentative two-key update. Check both branches and discard an unfinished writer."),
         impl.file("formal/ForkRecovery.cfg", purpose = "Require atomic catalog, row and index publication in recovery."),
         impl.file("formal/ForkRecovery.tla", purpose = "行・DDL・索引をまとめて確定または破棄する。"),
         impl.file("formal/Transaction.tla", purpose = "Check AtomicBatch across interleaved statement reads and writer steps."),
