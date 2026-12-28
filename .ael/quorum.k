@@ -22,6 +22,8 @@ ael.Flow("replicated_quorum_cases") {
         "Stop at each replica synchronization, at majority agreement, after atomic publication and after sending success. Delay or drop replies. A single durable copy cannot justify success. Two distinct durable votes for the same ordered batch under current authority suffice for durability. Require publication before success.",
         "Isolate 1. Delay old requests and duplicate votes across the election, including after process restart. A replica that persisted a higher epoch must reject older writes. A single reachable member must never authorize success or a fresh read. Do not count S3, cached votes or retransmissions as extra replicas.",
         "On 1 and 3 sync AB after publishing A. For publish and fresh, hold the matching challenge response across isolation of 1 and publication of ABC by 2 and 3. The matching response alone must not publish B or authorize a read. Reject a delayed decision request on 3. Separately hold the completed reply: verify 3 has durably published the exact boundary before delivery, allow only that result to arrive and refuse reuse on a new request.",
+        "Hold the actual request for fresh or publish after its matching probe. Kill 1, elect 2 with the restarted 1 and publish ABC without 3. Deliver the old request to isolated 3, still in its original epoch. Require explicit refusal and no publication. Also cut the live pair before the decision without killing either member. Require a single-use, synchronous rendezvous with the waiting leader at authorization. A delayed packet alone cannot establish reachability.",
+        "Before dispatching a new publication persist uncertainty on the leader. After 3 decides AB with 1 or AC with 2, lose the response or kill and reopen the leader. Stop 3 and synchronize the third member. Refuse fresh reads of A even after restart until the current pair reestablishes publication. Require the full result on retry and after restart. Preserve fresh A while B is still tentative before dispatch.",
         "Have 2 recover with 3. Preserve every agreed batch in order, including a majority entry never published or acknowledged. If both voters hold only A, recover A once and verify a fresh read before C. An unresolved minority entry may be adopted by agreement or discarded. Withhold service until the new authority is established and replay reaches the recovered boundary. Compare fresh reads with published history.",
         "Commit C with one member down. Rejoin the old leader with a conflicting tentative suffix and reconcile it before using its log. Remove quorum again, then restore a stable pair. Require each stable pair containing the replacement leader to converge on the published log and regain authority, including after a different pair published the last batch. Require progress on the stable majority and no rollback of published history. Check delayed replies separately from newly issued ones."
     ]
@@ -32,13 +34,13 @@ ael.Flow("replicated_quorum_cases") {
 impl.Bind(ref.flow("replicated_quorum_cases")) {
     verified_by = [
         impl.file("formal/Quorum.tla", purpose = "Interleave two old batches, durable promises, one election, prefix adoption, a new batch, rejoin, partitions, publication, success and live reads."),
-        impl.file("formal/PeerDecision.tla", purpose = "Interleave one election with a matching probe, the serving decision on the peer and delivery of its completed reply."),
+        impl.file("formal/PeerDecision.tla", purpose = "Interleave the matching probe and decision with isolation of either voter, delivery, loss, restart and publication on the surviving pair."),
         impl.file("formal/PeerDecision.cfg", purpose = "Require publication before success and forbid decisions or changed replies after the cut."),
         impl.file("quorumcheck.blood", purpose = "Run one WAL member and transport distinct probe, decision request and completed reply packets over lockstep pipes."),
         impl.file("formal/Quorum.cfg", purpose = "Check the source of the adopted history, durable prefix preservation, fencing, publication and client observations, plus progress after a stable majority can communicate."),
         impl.file("formal/Handoff.tla", purpose = "Hold the sent A reply and the third member's vote across isolation, election and restart. Distinguish a tentative B from an unpublished agreement."),
         impl.file("formal/Handoff.cfg", purpose = "Check vote identity, durable fencing, delayed delivery, the first recovered read and exact convergence after C."),
-        impl.file("formal/quorum_process.py", purpose = "Relay votes between three Blood processes, isolate the old leader, kill and reopen member 3 after its promise and compare all four schedules with handoff.check."),
+        impl.file("formal/quorum_process.py", purpose = "Relay votes between three Blood processes, isolate the old leader, kill and reopen member 3 after its promise and compare all four schedules with handoff.check. Exercise lost publication replies, pair changes and delayed requests to a member with an unchanged ballot."),
         impl.file("formal/negative/handoff.py", purpose = "Require four complete ordered TLC traces and compare every observation with the controlled handoff schedule.")
     ]
 }
@@ -55,5 +57,5 @@ impl.Bind(ref.invariant("replicated_prefix")) {
         impl.file("formal/Quorum.tla", purpose = "新リーダーと再参加後の履歴に確定済みの全記録を含める。"),
         impl.file("formal/Handoff.tla", purpose = "Preserve A or AB across restart of the intersecting voter, then reconcile the old WAL to AC or ABC.")
     ]
-    unverified = [impl.Gap { reason = "Extend the controlled three-process handoff to transport and sync failures beyond the scheduled cut, repeated elections, branch effects and externally recorded SQL histories." }]
+    unverified = [impl.Gap { reason = "The synchronous rendezvous is local to one host. Verify distributed authority under network partitions, transport and sync failures beyond the scheduled cuts, repeated elections, branch effects and externally recorded SQL histories." }]
 }

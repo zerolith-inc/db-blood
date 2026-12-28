@@ -86,20 +86,105 @@ def denied(result):
     return []
 
 
-def decision_window(stack, root, operation, hold, traffic):
-    """Delay the right probe or an already decided reply across the same cut."""
+def establish(leader, peer, term):
+    leader.send(f"promise {term} {leader.number}")
+    promise = peer.send(f"promise {term} {leader.number}")
+    vote = peer.send("follow " + leader.send("adopt " + promise))
+    return accepted(leader.serve("publish " + vote, peer)[0])
+
+
+def start_at_a(stack, root, traffic):
     root.mkdir()
     one, two, three = (Member(stack, root, i, traffic) for i in (1, 2, 3))
-
-    def install(leader, term):
-        leader.send(f"promise {term} {term}")
-        choice = leader.send("adopt " + three.send(f"promise {term} {term}"))
-        vote = three.send("follow " + choice)
-        return accepted(leader.serve("publish " + vote, three)[0])
-
-    require(install(one, 1), [])
+    require(establish(one, three, 1), [])
     a = three.send("follow " + one.send("propose 1 A"))
     require(accepted(one.serve("publish " + a, three)[0]), ["A"])
+    return one, two, three
+
+
+def restart(stack, root, member, traffic):
+    member.close()
+    require(member.process.returncode, -signal.SIGKILL)
+    return Member(stack, root, member.number, traffic, recover=True)
+
+
+def orphan_request(stack, root, operation, crash, traffic):
+    """3 never hears of a higher ballot. Send the actual request after the cut."""
+    one, two, three = start_at_a(stack, root, traffic)
+    b = three.send("follow " + one.send("propose 1 B"))
+    probe = one.send("publish " + b if operation == "publish" else "fresh")
+    request = one.send(three.send(probe))
+    require(request.split()[0], "decide")
+    if crash:
+        one = restart(stack, root, one, traffic)
+        require(establish(two, one, 2), ["A", "B"])
+        c = one.send("follow " + two.send("propose 2 C"))
+        require(accepted(two.serve("publish " + c, one)[0]), ["A", "B", "C"])
+    else:
+        # Cut the local IPC channel while the sender is still waiting.
+        channel, = root.glob("decision-*")
+        traffic.append(dict(cut=channel.name))
+        channel.unlink()
+    require(json.loads(three.send("inspect"))["epoch"], 1)
+    denied(three.send(request))
+    require(three.send("publication"), "1")
+    if crash:
+        require(accepted(two.serve("fresh", one)[0]), ["A", "B", "C"])
+    else:
+        denied(one.send("offline"))
+        denied(three.send(request))
+        require(accepted(one.serve("publish " + b, three)[0]), ["A", "B"])
+
+
+def lost_publication(stack, root, replace, crash, traffic):
+    """Lose the decision, then lose its author. Retry on the surviving pair."""
+    one, two, three = start_at_a(stack, root, traffic)
+    b = one.send("propose 1 B")
+    if replace:
+        one.close()
+        require(establish(two, three, 2), ["A"])
+        leader, term, tail = two, 2, two.send("propose 2 C")
+        expected = ["A", "C"]
+    else:
+        leader, term, tail = one, 1, b
+        expected = ["A", "B"]
+    vote = three.send("follow " + tail)
+    require(accepted(leader.serve("fresh", three)[0]), ["A"])
+    request = leader.send(three.send(leader.send("publish " + vote)))
+    require(request.split()[0], "decide")
+    require(wal(three.send(request)), expected)
+    require(three.send("publication"), "2")
+    if crash:
+        leader = restart(stack, root, leader, traffic)
+    else:
+        denied(leader.send("offline"))
+    denied(leader.serve("fresh", three)[0])
+    three.close()
+    peer = Member(stack, root, 1, traffic, recover=True) if replace else two
+    peer.send(f"promise {term} {leader.number}")
+    vote = peer.send("follow " + leader.send("inspect"))
+    require(wal(vote), expected)
+    denied(leader.serve("fresh", peer)[0])
+    leader = restart(stack, root, leader, traffic)
+    denied(leader.serve("fresh", peer)[0])
+    # A second failed attempt must not clear the first uncertainty.
+    retry = leader.send(peer.send(leader.send("publish " + vote)))
+    require(retry.split()[0], "decide")
+    denied(leader.send("offline"))
+    denied(peer.send(retry))
+    denied(leader.serve("fresh", peer)[0])
+    require(accepted(leader.serve("publish " + vote, peer)[0]), expected)
+    require(accepted(leader.serve("fresh", peer)[0]), expected)
+    leader = restart(stack, root, leader, traffic)
+    require(accepted(leader.serve("fresh", peer)[0]), expected)
+    three = Member(stack, root, 3, traffic, recover=True)
+    require(three.send("publication"), "2")
+    require(accepted(leader.serve("fresh", three)[0]), expected)
+
+
+def decision_window(stack, root, operation, hold, traffic):
+    """Delay the right probe or an already decided reply across the same cut."""
+    one, two, three = start_at_a(stack, root, traffic)
     b = three.send("follow " + one.send("propose 1 B"))
     require(json.loads(one.send("inspect"))["published"], 1)
     probe = one.send("publish " + b if operation == "publish" else "fresh")
@@ -112,6 +197,7 @@ def decision_window(stack, root, operation, hold, traffic):
         require(request.split()[0], "decide")
         require(three.send("publication"), "1")
         packet = three.send(request)
+        denied(three.send(request))
         expected = ["A", "B"] if operation == "publish" else ["A"]
         require(history(json.loads(packet)["entries"]), expected)
         # Publication is observable on 3 before the result reaches 1.
@@ -121,7 +207,7 @@ def decision_window(stack, root, operation, hold, traffic):
         require(three.send("publication"), str(len(expected)))
 
     # No more messages from 1 can contribute to the election or C.
-    require(install(two, 2), ["A", "B"])
+    require(establish(two, three, 2), ["A", "B"])
     c = three.send("follow " + two.send("propose 2 C"))
     require(accepted(two.serve("publish " + c, three)[0]), ["A", "B", "C"])
     if hold == "probe":
@@ -237,6 +323,11 @@ if __name__ == "__main__":
                 runs[key], traffic[key] = [], []
                 with tempfile.TemporaryDirectory() as root, ExitStack() as stack:
                     schedule(stack, Path(root), sync, reply, runs[key], traffic[key])
+                    active["case"] = "lost-publication"
+                    lost_publication(stack, Path(root) / "lost", sync == "two", reply == "drop", traffic[key])
+                    active["case"] = "orphan-request"
+                    orphan_request(stack, Path(root) / "orphan", "fresh" if sync == "one" else "publish",
+                                   reply == "drop", traffic[key])
         active = dict(schedule="check")
         check(runs)
     except Exception as error:
@@ -248,3 +339,4 @@ if __name__ == "__main__":
         raise
     target.write_text(json.dumps(runs, indent=2, sort_keys=True) + "\n")
     print("Handoff: 4 Blood histories, 3 independent WALs, 4 SIGKILLs, AC and ABC.")
+    print("Peer decisions: 4 delivery windows, 4 lost publications, 4 orphan requests.")

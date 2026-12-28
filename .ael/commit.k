@@ -46,9 +46,11 @@ ael.Operation(ref.component("commit"), "failover") {
 
 impl.Bind(ref.invariant("quorum_authority")) {
     verified_by = [
-        impl.file("formal/Quorum.tla", purpose = "現在の過半数を得たリーダーのみ応答する。")
+        impl.file("formal/Quorum.tla", purpose = "現在の過半数を得たリーダーのみ応答する。"),
+        impl.file("formal/PeerDecision.tla", purpose = "Fence a decision when the waiting member disappears even if its peer has not observed a newer epoch."),
+        impl.file("formal/quorum_process.py", purpose = "Reject delayed requests on a lone member and fence old fresh reads across loss, restart and pair change.")
     ]
-    unverified = [impl.Gap { reason = "Test three independent WAL replicas under partition, crash, election, delayed old-leader traffic and rejoin. The current simulator has a single log." }]
+    unverified = [impl.Gap { reason = "Extend the local three-process authority test to independent hosts with real network partitions, crashes and delayed old-leader traffic." }]
 }
 
 ael.Assumption("surviving_log") {

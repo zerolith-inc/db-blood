@@ -4,37 +4,58 @@ EXTENDS Naturals, Sequences
 \* the request for a decision, or the decision itself across one election.
 A == <<"A">>
 AB == <<"A", "B">>
-VARIABLES op, phase, epoch, published, sent, atCut, received
-vars == <<op, phase, epoch, published, sent, atCut, received>>
+VARIABLES op, phase, epoch, live, published, sent, atCut, received, pending
+vars == <<op, phase, epoch, live, published, sent, atCut, received, pending>>
 
 Init == /\ op \in {"publish", "fresh"} /\ phase = "probe"
-        /\ epoch = 1 /\ published = A
+        /\ epoch = 1 /\ live = TRUE /\ published = A /\ pending = FALSE
         /\ sent = <<>> /\ atCut = <<>> /\ received = <<>>
 
 Probe == /\ phase = "probe" /\ phase' = "request"
-         /\ UNCHANGED <<op, epoch, published, sent, atCut, received>>
+         /\ pending' = (op = "publish")
+         /\ UNCHANGED <<op, epoch, live, published, sent, atCut, received>>
 
-\* The current member checks its promise in the same step as publication
-\* and fixing the exact success packet. An old request may arrive after 2 wins.
+\* The rendezvous with 1 and the ballot on 3 must both be current.
 Decide == /\ phase = "request" /\ phase' = "reply"
-          /\ LET current == epoch = 1 IN
+          /\ LET current == epoch = 1 /\ live IN
              /\ published' = IF current /\ op = "publish" THEN AB ELSE published
              /\ sent' = IF current THEN published' ELSE <<>>
-          /\ UNCHANGED <<op, epoch, atCut, received>>
+          /\ UNCHANGED <<op, epoch, live, atCut, received, pending>>
 
-Cut == /\ epoch = 1 /\ epoch' = 2 /\ atCut' = sent
-       /\ UNCHANGED <<op, phase, published, sent, received>>
+\* 2 may win with 3 (fencing 3's ballot) or with a restarted 1
+\* (revoking the request while 3's ballot is unchanged).
+CutOccurred == epoch = 2 \/ ~live
+Cut == /\ ~CutOccurred /\ phase \in {"probe", "request", "reply"}
+       /\ epoch' \in {1, 2} /\ live' \in BOOLEAN /\ (epoch' = 2 \/ ~live')
+       /\ atCut' = sent
+       /\ UNCHANGED <<op, phase, published, sent, received, pending>>
 
-Deliver == /\ phase = "reply" /\ epoch = 2 /\ phase' = "done"
+Deliver == /\ phase = "reply" /\ CutOccurred /\ phase' = "done"
            /\ received' = sent
-           /\ UNCHANGED <<op, epoch, published, sent, atCut>>
+           /\ UNCHANGED <<op, epoch, live, published, sent, atCut, pending>>
 
-Next == Probe \/ Decide \/ Cut \/ Deliver \/ (phase = "done" /\ UNCHANGED vars)
+\* In the other schedule 3 goes down after deciding. 1 can only see its
+\* own marker and the replacement's synced AB with no publication record.
+Lose == /\ phase = "reply" /\ ~CutOccurred /\ op = "publish"
+        /\ phase' \in {"lost", "restart"}
+        /\ UNCHANGED <<op, epoch, live, published, sent, atCut, received, pending>>
+Reopen == /\ phase = "restart" /\ phase' = "lost" /\ pending' = pending
+          /\ UNCHANGED <<op, epoch, live, published, sent, atCut, received>>
+Fresh == /\ phase = "lost" /\ phase' = "checked"
+         /\ received' = IF pending THEN <<>> ELSE A
+         /\ UNCHANGED <<op, epoch, live, published, sent, atCut, pending>>
+Republish == /\ phase = "checked" /\ phase' = "recovered"
+             /\ pending' = FALSE /\ received' = AB
+             /\ UNCHANGED <<op, epoch, live, published, sent, atCut>>
 
-\* atCut records only a completed response, never a vote for the right nonce.
-NoLateDecision == epoch = 2 => sent = atCut
+Next == Probe \/ Decide \/ Cut \/ Deliver \/ Lose \/ Reopen \/ Fresh \/ Republish
+        \/ (phase \in {"done", "recovered"} /\ UNCHANGED vars)
+
+NoLateDecision == CutOccurred => sent = atCut
 PublishedBeforeReply == /\ (sent # <<>> => sent = published)
                         /\ (published = AB => op = "publish" /\ sent = AB)
-ExactResult == phase = "reply" /\ epoch = 1 => sent = IF op = "publish" THEN AB ELSE A
+ExactResult == phase = "reply" /\ ~CutOccurred => sent = IF op = "publish" THEN AB ELSE A
 DeliveryOnly == phase = "done" => received = atCut
+NoRollback == phase = "checked" => received = <<>>
+Recovered == phase = "recovered" => ~pending /\ received = published
 =============================================================================

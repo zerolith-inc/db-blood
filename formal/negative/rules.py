@@ -110,6 +110,10 @@ RULES = [
     ("Visibility", "UNCHANGED <<base, delta>>", "base' = parent' /\\ UNCHANGED delta", "ParentIsolation"),
     ("PeerDecision", "current == epoch = 1", "current == TRUE", "NoLateDecision"),
     ("PeerDecision", "THEN published' ELSE", "THEN AB ELSE", "PublishedBeforeReply"),
+    ("PeerDecision", r"epoch = 1 /\ live IN", "epoch = 1 IN", "NoLateDecision"),
+    ("PeerDecision", "pending' = pending", "pending' = FALSE", "NoRollback"),
+    ("PeerDecision", "IF pending THEN <<>> ELSE A", "A", "NoRollback"),
+    ("PeerDecision", "received' = AB", "received' = A", "Recovered"),
     ("Handoff", "Distinct(votes')", "Len(votes')", "DistinctVotes"),
     ("Handoff", r"epoch = leader /\ batch = wal[leader]", "epoch = leader", "DistinctVotes"),
     ("Handoff", "term' = promise", "term' = 1", "DurableFence"),
@@ -263,7 +267,7 @@ def reject_other_rules():
 
 
 if __name__ == "__main__":
-    if len(RULES) != 142 or len({r[0] for r in RULES}) != 24:
+    if len(RULES) != 146 or len({r[0] for r in RULES}) != 24:
         raise AssertionError("missing TLC mutation")
     for rule in RULES:
         reject_tla(*rule)
