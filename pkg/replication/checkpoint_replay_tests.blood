@@ -1,0 +1,79 @@
+namespace replication
+
+// Use the raw journal to seal each image and bind the surviving WAL to it.
+// Change only the accepted epoch or event tag, never an outer checksum.
+priv fn checkpoint_replay(accepted: u8, tag: str, recoverable: bool)
+    needs { std.sys.Fs, std.sys.Env, commit.Events, std.r#test.Asserts } fails { std.sys.IoError, commit.Error } {
+    let tmp = std.r#test.TempDir.new()?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let path = tmp.path()
+    let db: types.DatabaseId = .{ bytes: [2; 16] }
+    let genesis = genesis_block(3, 2)
+    let meta = genesis.clone()
+    meta[13] = 1
+    meta[14] = 1
+    meta[22] = accepted
+    let event: Vec<u8> = []
+    event.push_u64_le(256)
+    event.push_str(tag)
+    event.push(7)
+    let head = "$path/log2-2/head.v2"
+    let wal = "$path/log2-2/wal.v2"
+    let (old_head, floor) = {
+        let journal = commit.Journal.open_member(path, .Create, db, 3, [genesis.clone()])?
+        defer commit.Journal.close(move journal)
+        let previous = std.sys.Fs.read("$path/log2-1/head.v2")?
+        journal.rotate([meta.clone(), event.clone()])?
+        let before = std.sys.Fs.read(head)?
+        provide { StopAfterSync } {
+            let stopped = try { journal.append([8])?; false } catch { commit.Error.Unknown => true, _ => ? }
+            assert stopped
+        }
+        (move previous, move before)
+    }
+    // Recreate the predecessor left by a crash before collection.
+    std.sys.Fs.create_dir("$path/log2-1")?
+    std.sys.Fs.write("$path/log2-1/head.v2", old_head)?
+    std.sys.Fs.write("$path/log2-1/wal.v2", [])?
+    std.sys.Fs.write("$path/run2-1-0", genesis)?
+    let selector = std.sys.Fs.read("$path/current.v3")?
+    let synced = std.sys.Fs.read(wal)?
+    assert !synced.is_empty() && std.sys.Fs.read(head)? == floor
+    if recoverable {
+        let node = member(path, .Recover, 3)?
+        defer Replica.close(move node)
+        assert node.vote("")?.entries == [[7], [8]]
+        assert std.sys.Fs.read(head)? != floor
+        assert !std.sys.Fs.exists("$path/log2-1")? && !std.sys.Fs.exists("$path/run2-1-0")?
+    } else {
+        let refused = try {
+            let node = member(path, .Recover, 3)?
+            Replica.close(move node)
+            false
+        } catch { commit.Error.Corrupt => true, _ => ? }
+        assert refused
+        assert std.sys.Fs.read(head)? == floor
+        assert std.sys.Fs.read("$path/log2-1/head.v2")? == old_head
+        assert std.sys.Fs.read("$path/log2-1/wal.v2")?.is_empty()
+        assert std.sys.Fs.read("$path/run2-1-0")? == genesis
+    }
+    assert std.sys.Fs.read(wal)? == synced
+    assert std.sys.Fs.read("$path/current.v3")? == selector
+    assert std.sys.Fs.read("$path/run2-2-0")? == meta
+    assert std.sys.Fs.read("$path/run2-2-256")? == event
+}
+
+@tag("live")
+test "member checkpoint replay repairs the head and collects the predecessor" {
+    provide { std.sys.Host, commit.Silent } { checkpoint_replay(1, "ZRE1", true)? }
+}
+
+@tag("live")
+test "member checkpoint replay refuses an acceptance above the promise before repair" {
+    provide { std.sys.Host, commit.Silent } { checkpoint_replay(2, "ZRE1", false)? }
+}
+
+@tag("live")
+test "member checkpoint replay refuses a malformed event before repair" {
+    provide { std.sys.Host, commit.Silent } { checkpoint_replay(1, "ZRE0", false)? }
+}
