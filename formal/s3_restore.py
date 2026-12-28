@@ -111,7 +111,8 @@ def scenario(root):
         compare(label, (result.returncode, result.stdout), (0, "restored 12\n"))
         check_reads(observed, [key for key, _ in refs])
         compare("installed", fixture["contents"](target / "db"),
-                files | {HEAD: head, WAL: files[WAL][:end]})
+                files | {HEAD: head, WAL: files[WAL][:end],
+                         Path("log-1/lineage"): fixture["restore_lineage"](selected, 12, end)})
 
     with server(root) as (port, log):
         verify_fixture(port, log, objects | {missing: None}, missing)
