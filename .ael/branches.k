@@ -170,6 +170,7 @@ impl.Bind(ref.invariant("branch_cut")) {
 
 impl.Bind(ref.invariant("reachable_history")) {
     verified_by = [
+        impl.file("pkg/branches/comparison_tests.blood", purpose = "Pin the latest common base and both selected views across retirement and collection. Check independent readers and cleanup on failure."),
         impl.file("pkg/executor/retention_tests.blood", purpose = "Reopen a local nested SQL branch twice after deleting its ancestor, releasing the pin and checkpointing beyond retention."),
         impl.file("formal/retained_index.py", purpose = "Compare indexed historical reads through release and compaction."),
         impl.file("formal/archive_gc.py", purpose = "削除直前に依存を再確認する。"),

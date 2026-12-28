@@ -23,6 +23,7 @@ lean -DwarningAsError=true Rewrite.lean
 lean -DwarningAsError=true HistoryWindow.lean
 lean -DwarningAsError=true Compaction.lean
 lean -DwarningAsError=true Changes.lean
+lean -DwarningAsError=true RowDiff.lean
 lean -DwarningAsError=true RetainedIndex.lean
 lean -DwarningAsError=true DataRow.lean
 alloy6 exec -q -t none -o "$work/masking" -c '*' Masked.als
