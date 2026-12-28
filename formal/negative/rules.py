@@ -1,5 +1,7 @@
 """Mutate only a private copy. A violation must have the expected kind and a trace."""
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import os
 import subprocess
 import tempfile
 import re
@@ -171,18 +173,30 @@ def mutate(path, src, dst):
     return code.replace(src, dst)
 
 
-def reject_tla(model, src, dst, invariant):
+def reject_tla(rule):
+    model, src, dst, invariant = rule
     with tempfile.TemporaryDirectory() as tmp:
         Path(tmp, model + ".tla").write_text(mutate(model + ".tla", src, dst))
         Path(tmp, model + ".cfg").write_bytes((ROOT / (model + ".cfg")).read_bytes())
-        result = subprocess.run(["tlc", "-workers", "1", model], cwd=tmp, text=True,
+        # TLC extracts standard modules into java.io.tmpdir and removes them on exit.
+        options = os.environ.get("JAVA_TOOL_OPTIONS", "")
+        env = dict(os.environ, JAVA_TOOL_OPTIONS=f'{options} "-Djava.io.tmpdir={tmp}"')
+        result = subprocess.run(["tlc", "-workers", "1", model], cwd=tmp, env=env, text=True,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=90)
         trace = result.stdout
         if not (result.returncode in (12, 13) and
                 re.search(rf"(?:Invariant|Action property) {invariant} is violated", trace)
                 and "State 2:" in trace):
             raise AssertionError((model, result.returncode, trace[-2400:]))
-        print(f"TLC rejected {model} through {invariant}", flush=True)
+        return f"TLC rejected {model} through {invariant}"
+
+
+def reject_tla_rules():
+    # Each JVM has its own scratch directory. Consume in rule order so failures
+    # propagate and the evidence stream stays identical to a serial run.
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        for witness in pool.map(reject_tla, RULES):
+            print(witness, flush=True)
 
 
 def reject_other_rules():
@@ -258,6 +272,5 @@ def reject_other_rules():
 if __name__ == "__main__":
     if len(RULES) != 135 or len({r[0] for r in RULES}) != 23:
         raise AssertionError("missing TLC mutation")
-    for rule in RULES:
-        reject_tla(*rule)
+    reject_tla_rules()
     reject_other_rules()
