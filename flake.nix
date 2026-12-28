@@ -49,7 +49,7 @@
           version = "0.1.0";
           src = ./.;
           nativeBuildInputs = [ blood bloodCC ];
-          buildInputs = [ pgQuery pgPglz ];
+          buildInputs = [ pgQuery pgPglz pkgs.curl ];
           BLOOD_CC = "${bloodCC}/bin/clang";
           buildPhase = ''
             export HOME=$TMPDIR
@@ -73,7 +73,7 @@
             (pkgs.callPackage ./nix/apalache.nix { })
             (pkgs.callPackage ./nix/elle.nix { })
             (pkgs.callPackage ./nix/sqlancer.nix { })
-            git curl cacert patchelf shellcheck actionlint
+            git curl rclone cacert patchelf shellcheck actionlint
           ];
           BLOOD_CC = "${bloodCC}/bin/clang";
           ZDB_DJANGO_TESTS = "${pkgs.python3Packages.django.src}/tests";
