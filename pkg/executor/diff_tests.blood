@@ -1,0 +1,83 @@
+namespace executor
+
+priv fn diff_query(mut e: transactions.Engine, mut s: Session, now: u64, sql: str)
+    needs { std.sys.Fs, commit.Events, parser.PgQuery, Pglz, std.r#test.Asserts }
+    fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
+    let reply = s.query(mut e, now, sql)?
+    assert reply.state is .Idle && !reply.waiting && !reply.results.is_empty()
+    for result in reply.results { assert result is .Command(_) }
+}
+
+@tag("live")
+test "logical diff matches both ordered PostgreSQL histories after a real SQL fork" {
+    provide { std.sys.Host, commit.Silent, parser.PgQuery, Pglz } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let input = std.text.from_utf8(std.sys.Fs.read("formal/vectors/logical_diff.tsv")?)?
+        let pairs = 0u64
+        for line in input.split("\n") {
+            if line.is_empty() { continue }
+            let parts = line.split("\t")
+            assert parts.len() == 5
+            let dir = tmp.join(parts[0])?
+            std.sys.Fs.make_dir_all(dir)?
+            let e = open_engine(dir, .Create)?
+            defer transactions.Engine.close(move e)
+            let parent = Session.new(0)
+            diff_query(mut e, mut parent, 1, std.json.decode<str>(parts[1])?)?
+            let child = e.manage(2, .Fork { branch: 0, at: .Head, name: [1] })?
+            let trial = Session.new(child)
+            for sql in std.json.decode<Vec<str>>(parts[2])? { diff_query(mut e, mut parent, 3, sql)? }
+            for sql in std.json.decode<Vec<str>>(parts[3])? { diff_query(mut e, mut trial, 4, sql)? }
+
+            let main = branches.View.Branch { id: 0, at: .Head }
+            let side = branches.View.Branch { id: child, at: .Head }
+            let diff = changes(mut e, 4, main, side)?
+            assert diff.base.branch == 0 && diff.base.cut == child - 1
+            assert diff.left.branch == 0 && diff.left.cut >= diff.base.cut
+            assert diff.right.branch == child && diff.right.cut >= child
+            let actual = std.json.object()
+            actual.push("left", diff.lhs)
+            actual.push("right", diff.rhs)
+            assert std.json.ObjectBuilder.finish(move actual) == std.json.Value.parse(parts[4])?
+
+            let equal = changes(mut e, 4, side, side)?
+            assert equal.base == diff.right && equal.left == diff.right && equal.right == diff.right
+            assert equal.lhs == std.json.Value.parse("[]")? && equal.rhs == equal.lhs
+            pairs += 1
+        }
+        assert pairs == 12
+    }
+}
+
+@tag("native")
+test "logical diff separates equal OIDs across branches and retains the creating branch after collection" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let child = e.manage(1, .Fork { branch: 0, at: .Head, name: [1] })?
+        for id in [0u64, child] {
+            let s = Session.new(id)
+            diff_query(mut e, mut s, 2, "CREATE TABLE t(k bigint NOT NULL); CREATE INDEX i ON t(k)")?
+        }
+        let pin = e.manage(3, .Pin { branch: child, at: .Head, name: [2] })?
+        let leaf = e.manage(4, .Fork { branch: child, at: .Head, name: [3] })?
+        let s = Session.new(leaf)
+        diff_query(mut e, mut s, 5, "ALTER TABLE t ADD v text; DROP INDEX i; CREATE INDEX i ON t(k)")?
+        let _ = e.manage(6, .Drop(child))?
+        let _ = e.manage(90000, .Checkpoint)?
+        let main = branches.View.Branch { id: 0, at: .Head }
+        let side = branches.View.Branch { id: leaf, at: .Head }
+        let ids = e.with_comparison(90000, main, side) { db, readers =>
+            (identity(db, readers.left, "t")?, identity(db, readers.right, "t")?)
+        }?
+        assert ids.0.oid == ids.1.oid && ids.0.branch == 0 && ids.1.branch == child
+        let diff = changes(mut e, 90000, .Snapshot(pin), side)?
+        assert diff.base == diff.left && diff.left.branch == child && diff.right.branch == leaf
+        assert diff.lhs == std.json.Value.parse("[]")?
+        assert diff.rhs == std.json.Value.parse("""
+            [["add_column","t","v","text","nullable"],["drop_index","t","i","k"],["create_index","t","i","k"]]
+            """)?
+    }
+}
