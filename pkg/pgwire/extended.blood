@@ -1,16 +1,20 @@
 namespace pgwire
 
-// Session owns the plan. Its unnamed portal's wire formats survive Parse
-// replacement and an explicit transaction's Sync, including across waits.
+// Session owns plans and formats. Keep only the current Describe or
+// Execute target here so a resumed reply uses the same metadata.
 @derive(Copy, Eq)
 priv enum CycleStage { Idle, Parsing, Binding, Statement, Portal, Closing, Active, Discard }
 
 pub struct Cycle {
     priv stage: CycleStage = .Idle,
-    priv formats: Vec<u16> = [],
+    priv name: str = "",
 }
 
-pub enum Action { Parse(str, Vec<u32>), Bind(u64, executor.BindInputs), Statement, Portal, Close(bool), Execute, Flush, Sync, InvalidSync, Reject(str) }
+pub enum Action {
+    Parse(str, str, Vec<u32>), Bind(str, str, executor.BindInputs),
+    Statement(str), Portal(str), Close(bool, str), Execute(u64, str),
+    Flush, Sync, InvalidSync, Reject(str)
+}
 
 pub fn Cycle.new() -> Cycle { .{} }
 pub fn Cycle.active(c: Cycle) -> bool { c.stage != .Idle }
@@ -32,24 +36,47 @@ pub fn Cycle.skipped(c: Cycle, input: [u8]) -> u64 {
     at
 }
 
-priv fn parse_message(body: [u8]) -> Action {
-    if body.is_empty() { return .Reject("08P01") }
-    if body[0] != 0 { return .Reject("0A000") }
-    let .Some(n) = std.bytes.find_byte_opt(body[1..], 0) else { return .Reject("08P01") }
-    let .Ok(sql) = try std.text.from_utf8_slice(body[1..n+1]) else { return .Reject("22021") }
-    if body.len() < n + 4 { return .Reject("08P01") }
-    let count = std.bytes.load_u16_be(body, n + 2).to_u64()
-    if body.len() != n + 4 + count * 4 { return .Reject("08P01") }
-    let types: Vec<u32> = []
-    for i in 0..count { types.push(std.bytes.load_u32_be(body, n + 4 + 4 * i)) }
-    .Parse(sql, types)
+@derive(Copy)
+priv enum StringError { Unterminated, Encoding }
+
+priv fn read_string(body: [u8], mut at: u64) -> str fails { StringError } {
+    let .Some(n) = std.bytes.find_byte_opt(body[at..], 0) else { fail .Unterminated }
+    let .Ok(text) = try std.text.from_utf8_slice(body[at..at+n]) else { fail .Encoding }
+    at += n + 1
+    text
 }
 
-priv fn bind_message(mut c: Cycle, body: [u8]) -> Action {
-    if body.len() < 6 { return .Reject("08P01") }
-    if body[0] != 0 || body[1] != 0 { return .Reject("0A000") }
-    let codes = std.bytes.load_u16_be(body, 2).to_u64()
-    let at = 4 + 2 * codes
+// PostgreSQL keys both namespaces by the first 63 bytes, even across a
+// UTF8 character. Validate the whole string before encoding that raw prefix.
+// A 126-digit key cannot collide with a shorter, unencoded name.
+priv fn read_name(body: [u8], mut at: u64) -> str fails { StringError } {
+    let start = at
+    let name = read_string(body, mut at)?
+    if name.len() < 63 { return name }
+    std.enc.hex_str(body[start..start+63])
+}
+
+priv fn parse_message(body: [u8]) -> Action fails { StringError } {
+    let at = 0u64
+    let name = read_name(body, mut at)?
+    let sql = read_string(body, mut at)?
+    if body.len() < at + 2 { return .Reject("08P01") }
+    let count = std.bytes.load_u16_be(body, at).to_u64()
+    at += 2
+    if body.len() != at + count * 4 { return .Reject("08P01") }
+    let types: Vec<u32> = []
+    for i in 0..count { types.push(std.bytes.load_u32_be(body, at + 4 * i)) }
+    .Parse(name, sql, types)
+}
+
+priv fn bind_message(mut c: Cycle, body: [u8]) -> Action fails { StringError } {
+    let at = 0u64
+    let portal = read_name(body, mut at)?
+    let statement = read_name(body, mut at)?
+    if body.len() < at + 4 { return .Reject("08P01") }
+    let codes = std.bytes.load_u16_be(body, at).to_u64()
+    let start = at + 2
+    at = start + 2 * codes
     if at + 2 > body.len() { return .Reject("08P01") }
     let count = std.bytes.load_u16_be(body, at).to_u64()
     if codes > 1 && codes != count { return .Reject("08P01") }
@@ -59,7 +86,7 @@ priv fn bind_message(mut c: Cycle, body: [u8]) -> Action {
     for i in 0..count {
         if at + 4 > body.len() { break }
         let format = if codes == 0 { 0u16 }
-            else { std.bytes.load_u16_be(body, if codes == 1 { 4 } else { 4 + 2 * i }) }
+            else { std.bytes.load_u16_be(body, if codes == 1 { start } else { start + 2 * i }) }
         let length = std.bytes.load_u32_be(body, at).to_u64()
         at += 4
         if length == 0xffff_ffff { values.push(.{ format, bytes: .None }); continue }
@@ -69,53 +96,65 @@ priv fn bind_message(mut c: Cycle, body: [u8]) -> Action {
     }
     // Only the header can fail before statement lookup and arity checks.
     if values.len() != count || at + 2 > body.len() {
-        return .Bind(0, .{ count, values, malformed: true })
+        return .Bind(portal, statement, .{ count, values, malformed: true })
     }
     let outputs = std.bytes.load_u16_be(body, at).to_u64()
     at += 2
     if body.len() != at + 2 * outputs {
-        return .Bind(0, .{ count, values, malformed: true })
+        return .Bind(portal, statement, .{ count, values, malformed: true })
     }
-    c.formats = []
-    for i in 0..outputs { c.formats.push(std.bytes.load_u16_be(body, at + 2 * i)) }
-    .Bind(outputs, .{ count, values })
+    let formats: Vec<u16> = []
+    for i in 0..outputs { formats.push(std.bytes.load_u16_be(body, at + 2 * i)) }
+    .Bind(portal, statement, .{ count, values, formats })
 }
 
 pub fn Cycle.receive(mut c: Cycle, tag: u8, body: [u8]) -> Action {
+    try { decode_action(mut c, tag, body)? } catch {
+        StringError.Unterminated => .Reject("08P01"),
+        StringError.Encoding => .Reject("22021"),
+    }
+}
+
+priv fn decode_action(mut c: Cycle, tag: u8, body: [u8]) -> Action fails { StringError } {
     if tag == 'H' && body.is_empty() { return .Flush }
     match tag {
         'P' => {
             c.stage = .Parsing
-            parse_message(body)
+            parse_message(body)?
         },
-        'B' => bind_message(mut c, body),
-        'C' => {
-            if body.len() < 2 || (body[0] != 'P' && body[0] != 'S') { return .Reject("08P01") }
-            if body[1] != 0 { return .Reject("0A000") }
-            if body.len() != 2 { return .Reject("08P01") }
-            c.stage = .Closing
-            .Close(body[0] == 'P')
-        },
-        'D' => {
-            if std.bytes.eq(body, ['S', 0]) {
-                c.stage = .Statement
-                return .Statement
+        'B' => bind_message(mut c, body)?,
+        'C' | 'D' => {
+            if body.is_empty() || (body[0] != 'P' && body[0] != 'S') { return .Reject("08P01") }
+            let at = 1u64
+            let name = read_name(body, mut at)?
+            if at != body.len() { return .Reject("08P01") }
+            if tag == 'C' {
+                c.stage = .Closing
+                return .Close(body[0] == 'P', name)
             }
-            if !std.bytes.eq(body, ['P', 0]) { return .Reject("0A000") }
+            c.name = name.clone()
+            if body[0] == 'S' {
+                c.stage = .Statement
+                return .Statement(name)
+            }
             c.stage = .Portal
-            .Portal
+            .Portal(name)
         },
         'E' => {
-            if !std.bytes.eq(body, [0, 0, 0, 0, 0]) { return .Reject("0A000") }
+            let at = 0u64
+            let name = read_name(body, mut at)?
+            if at + 4 != body.len() { return .Reject("08P01") }
             c.stage = .Active
-            .Execute
+            c.name = name.clone()
+            let limit = std.bytes.load_u32_be(body, at).to_i32()
+            .Execute(if limit > 0 { limit.to_u64() } else { 0 }, name)
         },
         'S' => {
             if body.is_empty() { return .Sync }
             // Even an invalid Sync ends discard. Its error owns an immediate
             // ReadyForQuery and can only leave the session idle or failed.
             c.stage = .Idle
-            c.formats = []
+            c.name = ""
             .InvalidSync
         },
         'H' => .Reject("08P01"),
@@ -125,7 +164,7 @@ pub fn Cycle.receive(mut c: Cycle, tag: u8, body: [u8]) -> Action {
 
 pub fn Cycle.synced(mut c: Cycle, mut h: Handshake, state: executor.State, name: Option<str>) -> Vec<u8> fails { Error } {
     c.stage = .Idle
-    if state != .InTrans { c.formats = [] }
+    c.name = ""
     let out: Vec<u8> = []
     ready(mut out, mut h, state, name)?
     out
@@ -133,7 +172,7 @@ pub fn Cycle.synced(mut c: Cycle, mut h: Handshake, state: executor.State, name:
 
 pub fn Cycle.reject(mut c: Cycle) { c.stage = .Discard }
 
-pub fn Cycle.encode(mut c: Cycle, reply: executor.Reply) -> Vec<u8> fails { Error } {
+pub fn Cycle.encode(mut c: Cycle, reply: executor.Reply, session: executor.Session) -> Vec<u8> fails { Error } {
     let out: Vec<u8> = []
     if reply.parameter_types is .Some(types) {
         if c.stage != .Statement { fail Error.InvalidReply }
@@ -145,7 +184,7 @@ pub fn Cycle.encode(mut c: Cycle, reply: executor.Reply) -> Vec<u8> fails { Erro
     if reply.waiting { return out }
     // A transaction warning belongs to its Execute, before CommandComplete.
     if c.stage == .Active && reply.results.len() == 2 && reply.results[0] is .Warning(_) && reply.results[1] is .Command(_) {
-        return encode_results(reply, false, c.formats)?
+        return encode_results(reply, false, [])?
     }
     if reply.results.len() != 1 { fail Error.InvalidReply }
     let stage = std.mem.replace(mut c.stage, .Active)
@@ -160,12 +199,12 @@ pub fn Cycle.encode(mut c: Cycle, reply: executor.Reply) -> Vec<u8> fails { Erro
         .Binding => ['2', 0, 0, 0, 4],
         .Statement | .Portal => {
             if reply.results[0] is .Rows { fields, .. } {
-                if stage == .Portal { describe(mut out, fields, c.formats)? }
+                if stage == .Portal { describe(mut out, fields, session.portal_formats(c.name))? }
                 else { describe(mut out, fields, [])? }
             } else { out.push_bytes(['n', 0, 0, 0, 4]) }
             out
         },
-        .Active => encode_results(reply, false, c.formats)?,
+        .Active => encode_results(reply, false, session.portal_formats(c.name))?,
         _ => fail Error.InvalidReply,
     }
 }
