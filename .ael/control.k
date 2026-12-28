@@ -108,7 +108,7 @@ impl.Bind(ref.component("control")) {
 
 impl.Bind(ref.invariant("request_identity")) {
     verified_by = [
-        impl.file("formal/local_workspace.py", purpose = "Drive the release CLI and an independent HTTP client against the same store. Retain the fork and a recorded conflict through restart, then retry a named drop after name reuse. Compare fork receipts with retries and both lookup clients for long ASCII and escaped UTF-8 IDs."),
+        impl.file("formal/local_workspace.py", purpose = "Drive the release CLI and an independent HTTP client against the same store. Retain the fork and a recorded conflict through restart, then retry a named drop after name reuse. Compare fork receipts with retries and both lookup clients for long ASCII and escaped UTF-8 IDs. Keep an unambiguous request ID on early CLI errors, including a missing option value and an invalid show option."),
         impl.file("formal/CommandReplay.tla", purpose = "Interleave one drop or TTL request, interruption, name reuse, lost requests and replies, and loss of the local record."),
         impl.file("formal/CommandReplay.cfg", purpose = "Require the original durable target before send, refuse changed name retries and distinguish lookup from replay."),
         impl.file("pkg/cli/client_tests.blood", purpose = "Require a saved binding before sending a named drop, inject request and response loss against real control dispatch, reuse the name and replay without listing. Reject named retries without a journal and interrupted sync before submission. On transport loss or 503 return request_id and target_id separately from terminal results. After journal loss, query the outcome and replay by the returned ID despite name reuse."),
