@@ -9,7 +9,8 @@ The [transaction engine](pkg/transactions/engine.blood) adds statement snapshots
 The [SQL executor](pkg/executor/session.blood) runs the Phase 1 demo directly on local branches.
 Run `nix develop -c blood test --engine native -k executor` for SQL and
 `nix develop -c tools/verify branches` for process recovery.
-The default executable runs the fork visibility reference. Server connections and the CLI follow in M6.
+Run `zerolith start` for a local Simple Query server. With no arguments the
+executable prints the twelve fork visibility witnesses.
 
 ## Start here
 
@@ -25,6 +26,34 @@ blood check
 blood test
 blood run
 ```
+
+### Run the local server checks
+
+On Linux, the following test creates a temporary database and credentials, connects
+with psql and libpq, and verifies recovery after normal and forced shutdown.
+The two intentional refusals (a second writer and a damaged store) print startup errors.
+
+```sh
+nix build
+nix develop -c python3 -I formal/local_process.py result/bin/zerolith
+```
+
+For a persistent database, set `ZEROLITH_ADMIN_FILE` to a private file (mode
+0600) outside the data directory containing one PostgreSQL SCRAM-SHA-256
+verifier with at least 4096 iterations. Use the matching password in psql.
+The server creates the data directory if absent. An existing directory must
+be private (0700) and either empty or a valid local store.
+
+```sh
+ZEROLITH_ADMIN_FILE="$HOME/.config/zerolith/operator" result/bin/zerolith start --data-dir zerolith-data --port 5432
+# In another shell with PostgreSQL 18
+psql -X -W 'host=127.0.0.1 port=5432 user=postgres dbname=main sslmode=disable require_auth=scram-sha-256' \
+  -c 'CREATE TABLE example(k bigint PRIMARY KEY); INSERT INTO example VALUES (1); SELECT * FROM example'
+```
+
+This step of M6 serves the local administrator on IPv4 loopback and supports
+Simple Query for the demo SQL subset. TLS, extended query messages, branch
+credentials and the management CLI remain separate acceptance targets.
 
 Before changing behavior, [choose the counterexample and enable the local Git hook](docs/preflight.md#実装に入る前に).
 The [db-verification skill](.agents/skills/db-verification/SKILL.md) walks through the same process for agents.
@@ -91,8 +120,8 @@ See [検証手法の選び方と限界](docs/verification-tools.md) and the sepa
 | [Visibility](.ael/visibility.k) | Each child inherits a snapshot and can override it with a value or tombstone. | Blood, Lean, TLC, PostgreSQL and independent reference tests exercise complementary parts of this example. |
 
 Run `ael vet` for declared gaps. The finite models do not establish the behavior
-of a future engine. Storage faults, replica elections and a live SQL server
-need separate integration tests.
+of the running engine. Check the separate process tests for storage faults
+and local SQL. Replica elections still need live integration tests.
 
 ## PostgreSQL reference
 
@@ -122,7 +151,7 @@ fixtures. These statement traces are distinct from Simple Query responses.
 
 Review reference changes against the pinned PostgreSQL server before repinning.
 The fixture never replaces its expectations on a test run. Record candidate
-results separately once the Blood server exists.
+results separately for each Blood server revision.
 
 ## One contract across tools
 
@@ -141,8 +170,8 @@ parent changes. A deletion masks the captured value.
    The [executable](main.blood) applies [the same function](visibility.blood) to the frozen cases.
 4. [PostgreSQL](tools/postgres) replays the same cases as INSERT, UPSERT and DELETE
    in a temporary cluster on a private Unix socket. This exercises the reference
-   server and checks row outcomes. PostgreSQL compatibility tests need a second
-   server once the database exists.
+   server and checks row outcomes. The local server test replays its own
+   connection and recovery scenarios on the Blood executable.
 
 AEL pins the Blood package, compiler definition, tests and runners. Use
 `tools/evidence <base-revision>` to check previous bindings and reference inputs.
