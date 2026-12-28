@@ -1,0 +1,93 @@
+namespace replication
+
+// These calls borrow the actual locked disks synchronously. A detached
+// vote, a repeated member or a promised but uninstalled log cannot serve.
+priv fn pair(leader: Replica, peer: Replica) fails { commit.Error } {
+    if !leader.ready || !peer.ready || leader.id == peer.id ||
+        leader.tenant != peer.tenant || leader.database != peer.database ||
+        leader.promised.leader != leader.id || leader.promised != peer.promised {
+        fail commit.Error.Unavailable
+    }
+}
+
+pub fn Replica.promise(mut node: Replica, epoch: u64, candidate: u8)
+    needs { std.sys.Fs, commit.Events } fails { commit.Error } {
+    if !valid(candidate) || epoch == 0 { fail commit.Error.Invalid }
+    if !node.ready { fail commit.Error.Unavailable }
+    let next = Ballot { epoch, leader: candidate }
+    if node.promised == next { return }
+    if epoch <= node.promised.epoch { fail commit.Error.Unavailable }
+    let entries = node.entries.clone()
+    let accepted = node.accepted
+    install(mut node, next, accepted, move entries)?
+}
+
+priv fn matches(a: Replica, b: Replica, count: u64) -> bool {
+    if count > a.entries.len() || count > b.entries.len() { return false }
+    for i in 0..count {
+        if a.entries[i] != b.entries[i] { return false }
+    }
+    true
+}
+
+// Install on the proposer first. After a crash the same ballot must
+// continue from this choice, even when a different peer is available.
+pub fn Replica.recover(mut leader: Replica, mut peer: Replica)
+    needs { std.sys.Fs, commit.Events } fails { commit.Error } {
+    pair(leader, peer)?
+    let ballot = leader.promised
+    if leader.accepted < ballot.epoch {
+        if leader.accepted == peer.accepted &&
+            !matches(leader, peer, std.num.min(leader.entries.len(), peer.entries.len())) {
+            fail commit.Error.Corrupt
+        }
+        let take_peer = peer.accepted > leader.accepted ||
+            (peer.accepted == leader.accepted && peer.entries.len() > leader.entries.len())
+        let entries = if take_peer { peer.entries.clone() } else { leader.entries.clone() }
+        install(mut leader, ballot, ballot.epoch, move entries)?
+    }
+    peer.follow(leader)?
+}
+
+pub fn Replica.follow(mut peer: Replica, leader: Replica)
+    needs { std.sys.Fs, commit.Events } fails { commit.Error } {
+    pair(leader, peer)?
+    if leader.accepted != leader.promised.epoch { fail commit.Error.Unavailable }
+    if peer.accepted < leader.accepted {
+        install(mut peer, leader.promised, leader.accepted, leader.entries.clone())?
+        return
+    }
+    if !matches(peer, leader, peer.entries.len()) { fail commit.Error.Corrupt }
+    for i in peer.entries.len()..leader.entries.len() {
+        append(mut peer, leader.entries[i])?
+    }
+}
+
+// A proposal only records one local vote. No version is acknowledged here.
+pub fn Replica.propose(mut leader: Replica, epoch: u64, event: Vec<u8>)
+    needs { std.sys.Fs, commit.Events } fails { commit.Error } {
+    if !leader.ready || leader.promised.leader != leader.id || leader.accepted != epoch ||
+        leader.promised.epoch != epoch || leader.published.is_none() { fail commit.Error.Unavailable }
+    if event.is_empty() || event.len() > commit.MAX_ENTRY_SIZE { fail commit.Error.Invalid }
+    append(mut leader, event)?
+}
+
+priv fn agreed(leader: Replica, peer: Replica, count: u64) fails { commit.Error } {
+    pair(leader, peer)?
+    if leader.accepted != leader.promised.epoch || peer.accepted != leader.accepted ||
+        !matches(leader, peer, count) { fail commit.Error.Unavailable }
+}
+
+pub fn Replica.publish(mut leader: Replica, peer: Replica) -> u64
+    needs { std.sys.Fs, commit.Events } fails { commit.Error } {
+    let end = leader.entries.len()
+    agreed(leader, peer, end)?
+    if leader.published != .Some(end) { append(mut leader, [])? }
+    end
+}
+
+pub fn Replica.fresh(leader: Replica, peer: Replica) -> Vec<Vec<u8>> fails { commit.Error } {
+    let .Some(end) = leader.published else { fail commit.Error.Unavailable }
+    agreed(leader, peer, end)?
+    leader.entries.slice(0, end)
+}
