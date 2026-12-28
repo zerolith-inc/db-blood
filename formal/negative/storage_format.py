@@ -98,6 +98,11 @@ def check(binary, kv, root):
             raise AssertionError("legacy identity")
         rejection(binary, root, old)
         rejection(binary, root, a | old)
+        valid = (1).to_bytes(8, "little") + b"keep"
+        for name in ("run2-0-1", "run2-1-1"):
+            rejection(binary, root, a | {"db.v2/" + name: old["db/log-0/wal"]})
+        for name in ("run2-0-1", "run2-01-1", "run2-1-01", "run2-1-2"):
+            rejection(binary, root, a | {"db.v2/" + name: valid})
         for path, new in keys.items():
             rejection(binary, root, a | {new: old[path]})
         for path, value in {
@@ -110,7 +115,8 @@ def check(binary, kv, root):
         }.items():
             # A torn new tail and an obsolete run make early repair or GC observable.
             wal = keys["db/log-0/wal"]
-            rejection(binary, root, a | {path: value, wal: a[wal] + b"ZW", "db.v2/run2-7-1": b"keep"})
+            for run in (b"keep", valid):
+                rejection(binary, root, a | {path: value, wal: a[wal] + b"ZW", "db.v2/run2-7-1": run})
         wal = keys["db/log-0/wal"]
         rejection(binary, root, a | {wal: a[wal] + old["db/log-0/wal"]})
         # Collection must validate every frame of an abandoned generation,

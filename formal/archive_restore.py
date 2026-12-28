@@ -282,6 +282,14 @@ def legacy_staging(root, files, points):
     wal.write_bytes(wal.read_bytes() + stale)
     refused(request(dest, refs, 12, end))
     compare("mixed surplus frames", list(dest.iterdir()), [])
+    combined = len(original) - end + len(stale)
+    for size in (0, 75, 0xffffffff, combined, combined + 1):
+        data = bytearray(original + stale)
+        data[end + 52:end + 56] = size.to_bytes(4, "little")
+        wal.write_bytes(data)
+        refused(request(dest, refs, 12, end))
+        compare("invalid surplus length", list(dest.iterdir()), [])
+        compare("preserve malformed archive", wal.read_bytes(), data)
 
     # The inherited checkpoint is a valid publication with an empty WAL.
     checkpoint = contents(db)
