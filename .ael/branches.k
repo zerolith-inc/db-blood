@@ -147,6 +147,7 @@ impl.Bind(ref.invariant("historical_views")) {
     verified_by = [
         impl.file("pkg/branches/catalog_tests.blood", purpose = "Check database positions, stable identities and inclusive time bounds across collection."),
         impl.file("pkg/branches/views_tests.blood", purpose = "Check ordered scans, tombstones, shared cuts and two-sided changes."),
+        impl.file("formal/postgres/logical_diff.py", purpose = "Reconstruct the schema and row images on both sides of a PostgreSQL fork, including replaced indexes, new tables and NULL multiplicities."),
         impl.file("formal/branch_oracle.py", purpose = "祖先削除後も差分から両端の行と定義を再現する。")
     ]
     unverified = [impl.Gap { reason = "Compare restored views and reconstructed diff endpoints with independently saved row and schema snapshots across source removal." }]
