@@ -1,0 +1,85 @@
+namespace zerolith.quorumcheck
+
+// Private lockstep pipe. Only one request may be outstanding, including
+// the nested probe. Never treat a broken pipe or malformed vote as a denial.
+priv fn receive() -> str needs { std.sys.Stdio } fails { std.sys.IoError, commit.Error } {
+    let buf = std.bytes.Bytes.new()
+    while buf.len() < 4096 {
+        if std.sys.Stdio.read_in(mut buf)? == 0 { fail commit.Error.Invalid }
+        if buf.view_of()[buf.len() - 1] == 10 {
+            let .Ok(line) = try buf.to_str() else { fail commit.Error.Invalid }
+            return line.trim()
+        }
+    }
+    fail commit.Error.Invalid
+}
+
+priv fn packet(line: str) -> replication.Vote fails { commit.Error } {
+    let vote: Option<replication.Vote> = try std.json.decode(line)
+    vote ?? fail commit.Error.Invalid
+}
+
+priv layer Pipe: replication.Peer needs { std.sys.Stdio } {
+    fn probe(challenge: str) -> replication.Vote fails { std.sys.IoError, commit.Error } {
+        std.sys.Stdio.write_out("probe $challenge\n")?
+        let line = receive()?
+        if line == "offline" { fail commit.Error.Unavailable }
+        packet(line)?
+    }
+}
+
+priv fn apply(mut node: replication.Replica, line: str) -> str
+    needs { std.sys.Fs, std.sys.Random, commit.Events, replication.Peer }
+    fails { std.sys.IoError, commit.Error } {
+    let fields = line.split(" ")
+    match fields[0] {
+        "promise" | "propose" => {
+            if fields.len() != 3 { fail commit.Error.Invalid }
+            let value: Option<u64> = try std.num.parse_u64(fields[1])
+            let term = value ?? fail commit.Error.Invalid
+            if fields[0] == "promise" {
+                let candidate: Option<u8> = try std.num.parse_u8(fields[2])
+                let id = candidate ?? fail commit.Error.Invalid
+                node.promise(term, id)?
+            } else {
+                node.propose(term, std.bytes.of_str(fields[2]))?
+            }
+        },
+        "adopt" | "follow" | "publish" => {
+            if fields.len() != 2 { fail commit.Error.Invalid }
+            let vote = packet(fields[1])?
+            if fields[0] == "adopt" { node.adopt(vote)? }
+            else if fields[0] == "follow" { node.accept(vote)? }
+            else { return "ok ${std.json.encode(node.publish_remote(vote)?)}" }
+        },
+        "probe" => {
+            if fields.len() != 2 { fail commit.Error.Invalid }
+            return std.json.encode(node.vote(fields[1])?)
+        },
+        "fresh" => return "ok ${std.json.encode(node.fresh_remote()?)}",
+        "inspect" => {},
+        _ => fail commit.Error.Invalid,
+    }
+    std.json.encode(node.vote("")?)
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random }
+    fails { std.sys.IoError, commit.Error } {
+    let args = std.os.args()
+    if args.len() != 3 { return 2 }
+    let member: Option<u8> = try std.num.parse_u8(args[1])
+    let id = member ?? return 2
+    let mode: commit.Mode = match args[2] { "create" => .Create, "recover" => .Recover, _ => return 2 }
+    provide { commit.Silent, Pipe } {
+        let node = replication.Replica.open(args[0], mode, .{ bytes: [1; 16] }, .{ bytes: [2; 16] }, id)?
+        defer replication.Replica.close(move node)
+        loop {
+            let line = receive()?
+            let result = try { apply(mut node, line)? } catch {
+                commit.Error.Unavailable => "unavailable",
+                _ => ?,
+            }
+            std.sys.Stdio.write_out("$result\n")?
+        }
+    }
+}
