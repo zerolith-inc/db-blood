@@ -168,3 +168,87 @@ test "DROP INDEX waits for pending writers and holds the table through commit" {
         e.abort(tx)?
     }
 }
+
+// PostgreSQL 18.7 retains AccessExclusive on u, not t. Keeping t would
+// block C's second SELECT and turn B's subsequent ALTER into 40P01.
+@tag("native")
+test "DROP INDEX releases the stale owner before a later lock request" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let a = Session.new(0)
+        let b = Session.new(0)
+        let c = Session.new(0)
+        let _ = a.query(mut e, 1, "CREATE TABLE z(k bigint); CREATE TABLE t(v text); CREATE TABLE u(k bigint); CREATE INDEX ix ON t(v)")?
+        let swap = a.query(mut e, 2, "BEGIN; DROP INDEX ix; CREATE INDEX ix ON u(k)")?
+        assert swap.results == [.Command("BEGIN"),.Command("DROP INDEX"),.Command("CREATE INDEX")]
+        assert b.query(mut e, 3, "BEGIN; DROP INDEX ix")?.waiting
+        assert a.query(mut e, 4, "COMMIT")?.results == [.Command("COMMIT")]
+        assert b.resume(mut e, 5)?.results == [.Command("DROP INDEX")]
+        assert c.query(mut e, 6, "BEGIN; SELECT * FROM z")?.results[1] is .Rows { .. }
+        let read = c.query(mut e, 7, "SELECT * FROM t")?
+        let alter = b.query(mut e, 8, "ALTER TABLE z ADD COLUMN v text")?
+        assert alter.waiting && alter.results.is_empty()
+        assert !read.waiting && read.results[0] is .Rows { .. }
+        assert c.query(mut e, 9, "COMMIT")?.results == [.Command("COMMIT")]
+        assert b.resume(mut e, 10)?.results == [.Command("ALTER TABLE")]
+        assert b.query(mut e, 11, "COMMIT")?.results == [.Command("COMMIT")]
+    }
+}
+
+// pg_blocking_pids(B) changes from A to C. C can still read t while B waits.
+@tag("native")
+test "DROP INDEX waits again on the replacement owner without blocking the old one" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let a = Session.new(0)
+        let b = Session.new(0)
+        let c = Session.new(0)
+        let _ = a.query(mut e, 1, "CREATE TABLE t(v text); CREATE TABLE u(k bigint); CREATE INDEX ix ON t(v)")?
+        assert c.query(mut e, 2, "BEGIN; SELECT * FROM u")?.results[1] is .Rows { .. }
+        let swap = a.query(mut e, 3, "BEGIN; DROP INDEX ix; CREATE INDEX ix ON u(k)")?
+        assert swap.results == [.Command("BEGIN"),.Command("DROP INDEX"),.Command("CREATE INDEX")]
+        assert b.query(mut e, 4, "BEGIN; DROP INDEX ix")?.waiting
+        assert a.query(mut e, 5, "COMMIT")?.results == [.Command("COMMIT")]
+        let again = b.resume(mut e, 6)?
+        assert again.waiting && again.results.is_empty()
+        let read = c.query(mut e, 7, "SELECT * FROM t")?
+        assert !read.waiting && read.results[0] is .Rows { .. }
+        assert c.query(mut e, 8, "COMMIT")?.results == [.Command("COMMIT")]
+        assert b.resume(mut e, 9)?.results == [.Command("DROP INDEX")]
+        assert c.query(mut e, 10, "SELECT * FROM u")?.waiting
+        assert b.query(mut e, 11, "COMMIT")?.results == [.Command("COMMIT")]
+        assert c.resume(mut e, 12)?.results[0] is .Rows { .. }
+    }
+}
+
+// A pre-existing lock on t would itself block the competing DROP. Supply
+// a stale candidate directly to exercise both upgrade and grant reuse.
+@tag("native")
+test "DROP INDEX discards only the probe and keeps earlier locks on the same table" {
+    for exclusive in [false, true] {
+        provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+            std.sys.Fs.make_dir_all("data")?
+            let e = open_engine("data", .Create)?
+            defer transactions.Engine.close(move e)
+            let b = Session.new(0)
+            let c = Session.new(0)
+            let _ = b.query(mut e, 1, "CREATE TABLE t(v text); CREATE TABLE u(k bigint); CREATE INDEX ix ON u(k)")?
+            let sql = if exclusive { "ALTER TABLE t ADD COLUMN i bigint" } else { "SELECT * FROM t" }
+            let before = b.query(mut e, 2, "BEGIN; $sql")?
+            assert before.state is .InTrans && !before.waiting
+            let pending: Option<Vec<u8>> = .Some(catalog.table_key("t")?)
+            assert drop_index(mut e, b.tx, 3, "ix", mut pending)? == .Some(.Command("DROP INDEX"))
+            let read = c.query(mut e, 4, "SELECT * FROM t")?
+            assert read.waiting == exclusive
+            if !exclusive { assert c.query(mut e, 5, "ALTER TABLE t ADD COLUMN j bigint")?.waiting }
+            assert b.query(mut e, 6, "COMMIT")?.results == [.Command("COMMIT")]
+            let done = c.resume(mut e, 7)?
+            if exclusive { assert done.results[0] is .Rows { .. } }
+            else { assert done.results == [.Command("ALTER TABLE")] }
+        }
+    }
+}

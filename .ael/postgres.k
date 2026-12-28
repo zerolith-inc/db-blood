@@ -58,6 +58,7 @@ ael.Operation(ref.component("postgres"), "execute") {
     post = [
         "At READ COMMITTED, SELECT FOR UPDATE waits and rechecks the latest qualifying row. At REPEATABLE READ and SERIALIZABLE, conflicting changes since snapshot acquisition can require 40001. Retain transaction locks until commit or abort of the owning scope. A top-level error can release them before the client clears its failed block.",
         "Enforce constraints against concurrent changes. Publish transactional DDL with its catalog, index and row changes or roll back the entire batch.",
+        "After a DROP INDEX wait, recheck the name under the requested table lock. If the owner changed, discard only the provisional lock acquired for this lookup before waiting on the new table. Retain earlier locks and hold the confirmed owner through transaction end.",
         "Explicit catalog reads use the SQL snapshot. Live name resolution follows PostgreSQL catalog invalidation and can see newer DDL. Retained views always resolve their own schema."
     ]
     errors = {
@@ -74,6 +75,8 @@ impl.Bind(ref.component("postgres")) {
 
 impl.Bind(ref.invariant("sql_observations")) {
     verified_by = [
+        impl.file("formal/DropIndexOwner.tla", purpose = "Model one replacement or rollback, a waiting DROP INDEX and an optional reader of the new owner."),
+        impl.file("formal/DropIndexOwner.cfg", purpose = "Check release before retry, reader exclusion and deletion under the confirmed owner's lock."),
         impl.file("formal/DataRow.lean", purpose = "Prove the four-byte length and field payload round trip, preserving NULL, empty data and arbitrary trailing bytes."),
         impl.file("pkg/pgwire/frontend_tests.blood", purpose = "Consume one complete frontend frame and preserve later messages across partial reads and recoverable Query errors."),
         impl.file("pkg/pgwire/reply_tests.blood", purpose = "Compare Simple Query wire bytes, field origins, NULL lengths, error fields and prefix-only output during waits with one final ReadyForQuery."),
