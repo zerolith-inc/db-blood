@@ -52,7 +52,9 @@ psql -X -W 'host=127.0.0.1 port=5432 user=postgres dbname=main sslmode=disable r
 ```
 
 This step of M6 serves the local administrator on IPv4 loopback and supports
-Simple Query for the demo SQL subset. TLS, extended query messages, branch
+Simple Query for the demo SQL subset. A client can cancel its suspended
+Query during a lock wait. Uninterrupted computation still runs to completion
+on the event loop. TLS, extended query messages, branch
 credentials and the management CLI remain separate acceptance targets.
 
 Before changing behavior, [choose the counterexample and enable the local Git hook](docs/preflight.md#実装に入る前に).
