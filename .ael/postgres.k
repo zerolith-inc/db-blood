@@ -110,7 +110,7 @@ impl.Bind(ref.invariant("index_equivalence")) {
         impl.file("pkg/executor/write_tests.blood", purpose = "Inspect physical entries for both secondary indexes after key moves, NULL transitions, deletion and rollback."),
         impl.file("pkg/executor/retention_tests.blood", purpose = "Compare three-column rows and five index probes on restored and surviving branches before and after compaction."),
         impl.file("formal/postgres/plans.py", purpose = "Compare PostgreSQL sequential and named index paths with expected rows across private writes and fixed snapshots.")]
-    unverified = [impl.Gap { reason = "Force both plans on the same snapshots before and after fork, rollback, compaction and restart once the executor exists." }]
+    unverified = [impl.Gap { reason = "Direct SQL exercises both paths for the demo. Force both plans across the full candidate corpus before and after fork, rollback, compaction and restart, including historical connections." }]
 }
 
 ael.Requirement("sql_surface") {
