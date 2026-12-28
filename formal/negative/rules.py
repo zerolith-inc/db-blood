@@ -17,6 +17,20 @@ RULES = [
     ("Visibility", "UNCHANGED <<base, delta>>", "base' = parent' /\\ UNCHANGED delta", "ParentIsolation"),
     ("Quorum", "IF Len(wal[2]) >= Len(wal[i])", "IF Len(wal[2]) < Len(wal[i])", "Preserve"),
     ("Quorum", "THEN wal[2] ELSE wal[i]", r"THEN wal[2] \o wal[i] ELSE wal[i]", "ElectionSource"),
+    ("RequestRecovery", "Append(wal, Proposal)",
+     "Append(wal, [Proposal EXCEPT !.result = Missing])", "DurableResults"),
+    ("RequestRecovery", "root' = live",
+     r"root' = [live EXCEPT !.results = [r \in Requests |-> IF live.results[r].id = 0 THEN Missing ELSE live.results[r]]]",
+     "DurableResults"),
+    ("RequestRecovery", "THEN saved ELSE Mismatch",
+     r"THEN [saved EXCEPT !.id = IF @ # 0 /\ live.name # 0 THEN live.name ELSE @] ELSE Mismatch", "StableReply"),
+    ("RequestRecovery", "IF ttl = saved.ttl THEN saved ELSE Mismatch", "saved", "StableReply"),
+    ("RequestRecovery", "Answer(r, ttl, Missing)", "Answer(r, 10, Missing)", "InputIdentity"),
+    ("RequestRecovery", "[pending EXCEPT !.result = live.results[pending.key]]",
+     r"IF pending.key = 2 /\ live.results[1] # Missing THEN Answer(1,live.results[1].ttl,live.results[1]) "
+     "ELSE [pending EXCEPT !.result = live.results[pending.key]]", "InputIdentity"),
+    ("RequestRecovery", "IN reply' = Answer(r, ttl, result)",
+     r"IN reply' = IF r = 2 /\ interrupted # <<>> THEN Answer(r, saved.ttl, saved) ELSE Answer(r, ttl, result)", "InputIdentity"),
     ("Admission", 'StartFetch == /\\ agent = "queued" /\\ valid',
      'StartFetch == /\\ agent = "queued"', "Dispatch"),
     ("Budget", "spentBytes' = spentBytes + i", "spentBytes' = spentBytes", "Accounting"),
@@ -143,7 +157,7 @@ def reject_other_rules():
 
 
 if __name__ == "__main__":
-    if len(RULES) != 35 or len({r[0] for r in RULES}) != 15:
+    if len(RULES) != 42 or len({r[0] for r in RULES}) != 16:
         raise AssertionError("missing TLC mutation")
     for rule in RULES:
         reject_tla(*rule)
