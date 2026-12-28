@@ -204,6 +204,8 @@ def contention(dsn, holder, commit, *, half_close=False):
             sock.settimeout(5)
             sql = ["BEGIN; UPDATE items SET label='keep' WHERE label='keep'; COMMIT",
                    "UPDATE items SET label='keep' WHERE id=2"]
+            if half_close:
+                sql[0] = sql[0].replace("; COMMIT", "; INSERT INTO items VALUES(9,'marker'); COMMIT")
             send = frames["message"]
             sock.sendall(b"".join(send(b"Q", frames["string"](q)) for q in sql))
             # The Blood executor flushes the completed prefix on suspension.
@@ -230,6 +232,8 @@ def contention(dsn, holder, commit, *, half_close=False):
             else:
                 holder.close()
             tags = ["UPDATE 0" if commit else "UPDATE 1", "COMMIT"]
+            if half_close:
+                tags.insert(-1, "INSERT 0 1")
             expected = [frames["complete"](t) for t in tags]
             expected += [(b"Z", b"I"), frames["complete"]("UPDATE 1"), (b"Z", b"I")]
             actual = [frames["receive"](reader) for _ in expected]
@@ -262,6 +266,8 @@ def sessions(port):
         query(first, "ROLLBACK", [{"tag": "ROLLBACK"}])
         readback(second, ITEMS)
         contention(dsn, first, True, half_close=True)
+        readback(second, dict(ITEMS, tag="SELECT 3", rows=[*ITEMS["rows"], ["9", "marker"]]))
+        query(second, "DELETE FROM items WHERE id=9", [{"tag": "DELETE 1"}])
         readback(second, ITEMS)
         for commit in (True, False):
             contention(dsn, first, commit)
