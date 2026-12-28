@@ -59,13 +59,22 @@ class Member:
         deadline = start + 10
         data = bytearray()
 
+        def received(*, on_timeout=False):
+            try:
+                return data.decode()
+            except UnicodeDecodeError:
+                exchange["response"] = {"hex": data.hex()}
+                if not on_timeout:
+                    raise
+                return None
+
         def wait(readers, writers):
             remaining = deadline - time.monotonic()
             ready = remaining > 0 and any(select.select(readers, writers, [], remaining))
             if not ready or time.monotonic() >= deadline:
                 exchange["elapsed"] = time.monotonic() - start
-                if data:
-                    exchange["response"] = data.decode(errors="backslashreplace")
+                if data and (prefix := received(on_timeout=True)) is not None:
+                    exchange["response"] = prefix
                 raise TimeoutError(command)
 
         fd = self.process.stdin.fileno()
@@ -87,11 +96,10 @@ class Member:
             data.extend(chunk)
             if not chunk or b"\n" in chunk:
                 break
+        line = received()
         if not data.endswith(b"\n"):
-            line = data.decode(errors="backslashreplace")
             exchange["response"] = line or None
             raise AssertionError(("missing reply", command, line))
-        line = data.decode()
         exchange["response"] = line.removesuffix("\n")
         if "\n" in exchange["response"]:
             raise AssertionError(("multiple replies", command, line))
