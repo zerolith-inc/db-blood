@@ -12,6 +12,18 @@ BindEnd == /\ tx # "I" /\ ~discard /\ action' = "bindEnd"
            /\ portal' = "end" /\ reply' = "bound"
            /\ UNCHANGED <<tx, discard>>
 
+BindRows == /\ tx = "T" /\ ~discard /\ action' = "bindRows"
+            /\ portal' = "rows" /\ reply' = "bound"
+            /\ UNCHANGED <<tx, discard>>
+
+\* Simple Query reports failed ReadyForQuery directly. Its temporary
+\* portal only replaces the previous descriptor after analysis.
+SimpleFailure == /\ tx = "T" /\ ~discard /\ tx' = "E" /\ discard' = FALSE
+                 /\ action' \in {"simpleAnalysis", "simpleInsert"}
+                 /\ reply' = "E"
+                 /\ portal' = IF action' = "simpleInsert" \/ portal = "end"
+                              THEN "command" ELSE portal
+
 \* A Parse or lookup error leaves the descriptor. A planning failure
 \* follows replacement but precedes the command tag. Formats are checked
 \* after the row descriptor exists. Execute errors follow successful Bind.
@@ -42,7 +54,7 @@ Probe == /\ tx = "E" /\ ~discard /\ action' \in {"describe", "execute"}
             THEN /\ tx' = "I" /\ portal' = "absent"
             ELSE UNCHANGED <<tx, portal>>
 
-Next == BindEnd \/ Fail \/ Skip \/ Sync \/ Probe
+Next == BindEnd \/ BindRows \/ SimpleFailure \/ Fail \/ Skip \/ Sync \/ Probe
 Spec == Init /\ [][Next]_vars
 
 Recovery == [][/\ (tx = "T" /\ tx' = "E" => portal' # "end")
@@ -51,6 +63,11 @@ Recovery == [][/\ (tx = "T" /\ tx' = "E" => portal' # "end")
                     (tx' = "I") <=> (portal = "end"))
                /\ (tx = "E" /\ portal = "end" /\ action' # "execute" => portal' = "end")
                /\ (discard \/ action' = "sync" => UNCHANGED <<tx, portal>>)]_vars
+SimpleBoundary == [][/\ (action' = "simpleAnalysis" =>
+                           portal' = IF portal = "end" THEN "command" ELSE portal)
+                     /\ (action' = "simpleInsert" => portal' = "command")
+                     /\ (action' \in {"simpleAnalysis", "simpleInsert"} =>
+                           tx' = "E" /\ ~discard')]_vars
 FailureStage == [][/\ (action' \in {"parse", "lookup"} /\ portal = "end" /\ tx = "T" =>
                          portal' = "command")
                    /\ (action' = "plan" => portal' = "empty")

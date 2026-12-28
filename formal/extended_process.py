@@ -244,6 +244,19 @@ def input_parameters(exchange, run, observer):
         exchange(parse(sql, *types) + statement + sync, (b"E", error), idle)
         exchange(statement + sync, (b"E", [b"C26000"]), idle)
 
+    # An empty Parse preserves even an unresolved OID. No expression
+    # needs a type until Bind attempts to decode the supplied parameter.
+    prior = run("INSERT INTO vals VALUES(9)")
+    inserted = parsed, bound, no_data, complete("INSERT 0 1")
+    exchange(prior + parse("", 0) + statement + sync, *inserted, parsed, params(0), no_data, idle)
+    execute(observer, by_key, selected([["9", None]]), values=[b"9"])
+    exchange(bind([]) + sync, (b"E", [b"C08P01"]), idle)
+    for value in (None, b"1"):
+        exchange(bind([value]) + fetch + sync, (b"E", [b"CXX000"]), idle)
+    execute(observer, "DELETE FROM vals WHERE k=9", {"tag": "DELETE 1"})
+    exchange(prior + parse("BEGIN", 0) + statement + sync, *inserted, (b"E", [b"C42P18"]), idle)
+    execute(observer, query, selected(rows))
+
     # All operands in one row are transformed before assignment. The
     # following row already knows the first row's inferred parameter type.
     execute(observer, "BEGIN", {"tag": "BEGIN"}, "INTRANS")
@@ -334,6 +347,22 @@ def failed_portal(exchange, run, observer):
     insert = run("INSERT INTO rescue VALUES(2)")
     execute(observer, "CREATE TABLE rescue(k bigint PRIMARY KEY, v text)", {"tag": "CREATE TABLE"})
     execute(observer, "INSERT INTO rescue VALUES(1)", {"tag": "INSERT 0 1"})
+
+    # Simple Query discards the statement first. A missing relation
+    # precedes portal replacement, a row constraint follows it.
+    missing = (b"E", [b"C42P01", b"P15"])
+    duplicate = (b"E", [b"C23505", b"nrescue_pkey", b"spublic", b"trescue"])
+    for source, sql, error, metadata in [
+        (parse("", "ROLLBACK"), "SELECT * FROM missing", missing, no_data),
+        (select, "SELECT * FROM missing", missing, refused),
+        (select, "INSERT INTO rescue VALUES(1)", duplicate, no_data),
+    ]:
+        exchange(wire["message"](b"Q", wire["string"]("BEGIN")), complete("BEGIN"), active)
+        exchange(source + bind + sync, parsed, bound, active)
+        exchange(wire["message"](b"Q", wire["string"](sql)), error, failed)
+        exchange(describe + sync, metadata, failed)
+        exchange(fetch + sync, refused, failed)
+        exchange(run("ROLLBACK") + sync, parsed, bound, no_data, complete("ROLLBACK"), idle)
 
     # The failure can precede portal replacement, leave an empty portal,
     # or follow installation of a row descriptor. Check each frame separately.
@@ -523,7 +552,7 @@ def result_formats(exchange, run, observer):
     exchange(run(sql) + sync, parsed, bound, columns(0, 0), *result(text), idle)
 
 
-def mixed_settings(exchange, run):
+def mixed_settings(exchange, run, observer):
     startup = local["startup"]
     status, complete = startup["status"], wire["complete"]
     idle, active, failed = startup["IDLE"], startup["ACTIVE"], startup["FAILED"]
@@ -532,6 +561,17 @@ def mixed_settings(exchange, run):
 
     def simple(sql, *expected):
         exchange(wire["message"](b"Q", wire["string"](sql)), *expected)
+
+    simple("BEGIN", complete("BEGIN"), active)
+    exchange(run("INSERT INTO cycles VALUES(4)") + flush, *ack, complete("INSERT 0 1"))
+    simple("SET application_name='label'", complete("SET"), status("label"), active)
+    lookup = "SELECT * FROM cycles WHERE k=4"
+    execute(observer, lookup, dict(tag="SELECT 0", fields=FIELDS, rows=[]))
+    exchange(sync, active)
+    execute(observer, lookup, dict(tag="SELECT 0", fields=FIELDS, rows=[]))
+    simple("COMMIT", complete("COMMIT"), idle)
+    execute(observer, lookup, dict(tag="SELECT 1", fields=FIELDS, rows=[["4", None]]))
+    execute(observer, "DELETE FROM cycles WHERE k=4", {"tag": "DELETE 1"})
 
     simple("SET application_name='before'", complete("SET"), status("before"), idle)
     simple("BEGIN; SET application_name='temp'", complete("BEGIN"), complete("SET"), status("temp"), active)
@@ -610,7 +650,7 @@ def transcript(conn, observer, oid):
         result_formats(exchange, run, observer)
         input_parameters(exchange, run, observer)
         failed_portal(exchange, run, observer)
-        mixed_settings(exchange, run)
+        mixed_settings(exchange, run, observer)
         portal_lifetime(exchange, observer)
         conn.finish()
         check("after Terminate", reader.read(1), b"")

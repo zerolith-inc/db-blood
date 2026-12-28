@@ -57,6 +57,11 @@ ael.Flow("portal_cases") {
     mode = "pipeline"
     steps = [
         ael.Step(ref.component("postgres").operation("extended_cycle")) { action = "Cause a Bind error, then send Execute before Sync. Require discarded commands and recovery at Sync." },
+        "An empty Parse has no statement to analyze. Keep supplied parameter OIDs, even zero, in ParameterDescription. Bind still checks arity before trying to decode a value for an unresolved type.",
+        "Simple Query removes the unnamed statement at entry. Replace the unnamed portal only after successful analysis and planning. An execution failure leaves the new descriptor in the failed block. Successful execution closes the temporary portal.",
+        "In BEGIN, Flush an extended INSERT. Before Sync issue Simple Query SET application_name. Require SET, ParameterStatus and ReadyForQuery T, then another T at Sync. Keep the row private until COMMIT returns I. Read it on another connection.",
+        "After an implicit INSERT, Parse an empty string with one zero OID and Describe the statement. Require ParseComplete, ParameterDescription [0], NoData and publication at Sync. Bind without a parameter fails with 08P01 and with a NULL or text parameter fails with XX000. Repeat the INSERT with a nonempty unresolved Parse and require 42P18 and no publication.",
+        "In BEGIN bind an unnamed ROLLBACK or SELECT. Fail Simple Query on a missing relation and require E, then NoData or 25P02 respectively at Describe and 25P02 at Execute. A duplicate INSERT instead leaves its own NoData descriptor. Recover with a fresh ROLLBACK.",
         "On one connection use Simple Query to set application_name to before, then BEGIN and SET temp. In extended Execute require 25001 immediately before repeated BEGIN completion. Flush a ROLLBACK completion, then issue COMMIT before Sync. Require 25P01 before COMMIT completion, then one restored before ParameterStatus immediately before idle ReadyForQuery. Check idle ROLLBACK warns too.",
         "Commit a Simple Query SET kept with extended COMMIT without repeating the notification. After BEGIN and SET tx, fail separately at Parse (42P01), Bind (08P01) and Execute (23505). Ignore queued ROLLBACK, report the error then restored kept before failed ReadyForQuery at Sync. Reject BEGIN with 25P02. COMMIT must complete as ROLLBACK without warning or another status. Repeat kept without notification.",
         "Before ParseComplete resolve SELECT and DML relation and column names, predicates, ORDER BY, assignment targets, unknown literals and VALUES widths. Report analysis errors immediately with PostgreSQL character positions, even without Bind or Execute. Leave row constraints and numeric-to-bigint casts for later phases.",
@@ -101,6 +106,10 @@ impl.Bind(ref.flow("portal_cases")) {
     verified_by = [
         impl.file("formal/extended_process.py", purpose = "Compare libpq and exact unnamed portal frames through Flush and Sync on PostgreSQL and Blood."),
         impl.file("formal/postgres/portals.py", purpose = "Replay ordinary protocol 3.0 operations and compare ordered frames on the disposable PostgreSQL 18.7 socket."),
+        impl.file("formal/Extended.tla", purpose = "Check one Boolean write across Flush, Simple Query SET in an explicit transaction and empty Parse before implicit Sync."),
+        impl.file("formal/Extended.cfg", purpose = "Require preserved staged writes and publication only at a successful boundary."),
+        impl.file("pkg/transactions/portal_tests.blood", purpose = "Check committed and private prefixes, reader release and savepoint scope."),
+        impl.file("pkg/executor/portal_wait_tests.blood", purpose = "Exercise indexed Bind after a DDL wait, resume and cancellation."),
         impl.file("formal/PortalError.tla", purpose = "One explicit transaction and one unnamed portal across Parse, Bind and Execute failures, repeated Sync and recovery."),
         impl.file("formal/PortalError.cfg", purpose = "Check failed portal responses and distinguish a stale transaction end from a new recovery Bind."),
         impl.file("formal/PortalView.tla", purpose = "One SELECT portal, two external commits and two private writes in either order, unlimited Execute and replacement."),
