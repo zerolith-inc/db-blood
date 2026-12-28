@@ -44,6 +44,18 @@ def report(data, committed, port=None, selected="none", external="none", tail=0,
     compare("status", (run.returncode, run.stdout), (int(external == "unavailable"), expected))
 
 
+def replace(root, port, path, data=None):
+    # Direct filesystem replacement can leave rclone serving stale lengths.
+    # Inject faults through S3 and independently check the resulting GET.
+    key = str(path.relative_to(root / "store/zdb"))
+    if data is None:
+        s3["request"](port, key, "DELETE", status=204)
+        s3["request"](port, key, status=404)
+    else:
+        s3["request"](port, key, "PUT", data)
+        compare(key, s3["request"](port, key)[0], data)
+
+
 def sql(root, port):
     data = root / "plain"
     with local["running"](sys.argv[1], data, free_port()) as (_, conn):
@@ -120,30 +132,30 @@ def sql(root, port):
         conn.execute("UPDATE items SET label='different' WHERE id=1")
         server["insert"](conn, 2)
     report(divergent, 5, port, 5, "unavailable")
-    selector.unlink()
+    replace(root, port, selector)
     report(data, 5, port, "unknown", "unavailable")
     wrong = bytearray(record[:-32])
     wrong[4] ^= 1
-    selector.write_bytes(wrong + sha256(wrong).digest())
+    replace(root, port, selector, wrong + sha256(wrong).digest())
     report(data, 5, port, "unknown", "unavailable")
     # A checksummed claim of an earlier position still references the full WAL.
     wrong = bytearray(record[:-32])
     wrong[28:36] = (4).to_bytes(8, "little")
-    selector.write_bytes(wrong + sha256(wrong).digest())
+    replace(root, port, selector, wrong + sha256(wrong).digest())
     report(data, 5, port, 4, "unavailable")
-    selector.write_bytes(record)
+    replace(root, port, selector, record)
     args = [*endpoint(port), "--database-id", database]
     token = record[-32:].hex()
     for offset in (108, 44, 76):
         path = store / ("v2-" + record[offset:offset+32].hex())
         original = path.read_bytes()
-        path.unlink()
+        replace(root, port, path)
         compare("metadata only", subprocess.check_output(
             [sys.argv[1], "archive-status", *args], timeout=10, text=True), f"selected 5 {token}\n")
         report(data, 5, port, 5, "unavailable")
-        path.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+        replace(root, port, path, original[:-1] + bytes([original[-1] ^ 1]))
         report(data, 5, port, 5, "unavailable")
-        path.write_bytes(original)
+        replace(root, port, path, original)
     report(data, 5, port, 5, 5)
 
     # Change the selector only after serving the exact WAL for the first
@@ -154,7 +166,7 @@ def sql(root, port):
             code = 200 if (root / "store/zdb" / key).is_file() else 404
             body, _ = s3["request"](port, key, status=code)
             if key == prefix + "v2-" + record[108:140].hex():
-                selector.unlink()
+                replace(root, port, selector)
             self.send_response_only(code)
             self.send_header("ETag", '"token"')
             self.send_header("Content-Length", str(len(body)))
@@ -194,11 +206,11 @@ def checkpoint(root, port):
     record = (store / "selected-v2").read_bytes()
     run = store / ("v2-" + record[140:172].hex())
     original = run.read_bytes()
-    run.unlink()
+    replace(root, port, run)
     report(data, 12, port, 12, "unavailable")
-    run.write_bytes(original[:-1])
+    replace(root, port, run, original[:-1])
     report(data, 12, port, 12, "unavailable")
-    run.write_bytes(original)
+    replace(root, port, run, original)
     subprocess.run([sys.argv[2], data / "db.v2", "collect-again", "-"], check=True,
                    timeout=10, capture_output=True)
     report(data, 13, port, 12, 12)
