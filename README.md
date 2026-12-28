@@ -61,9 +61,15 @@ selects text or binary results for bigint, text and oid. The raw protocol
 checks also mix formats by column.
 SELECT reads the snapshot held at Bind. A drained portal still supports Describe
 and returns SELECT 0 on another Execute until replacement, Close or transaction end.
-Flush makes responses available. Sync publishes a
-successful implicit transaction. Named statements
-and suspended portals remain separate acceptance targets.
+Flush makes responses available. Inside BEGIN, a Simple Query after Flush
+reports its own transaction status. Sync leaves the write private until COMMIT.
+An empty Simple Query drops the unnamed statement but keeps the portal.
+For an implicit transaction, send Sync to publish successful writes before
+switching to Simple Query. Blood rejects the unsynchronized switch with
+0A000. On PostgreSQL 18.7, INSERT, Flush, Simple Query SET and Sync reported
+T then I without publishing the row. The next INSERT failed with XX000,
+`StartTransactionCommand: unexpected state STARTED`.
+Named statements and suspended portals remain separate acceptance targets.
 A client can cancel a lock wait. Uninterrupted computation still runs to
 completion on the event loop. TLS, branch credentials and the management
 CLI remain separate acceptance targets.

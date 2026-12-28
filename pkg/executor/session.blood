@@ -90,6 +90,8 @@ pub fn Session.historical(mut e: transactions.Engine, now: u64, view: branches.V
     .{ target: .Historical(access, version), owner: .Some(e.instance_id()), tx: 0, state: .Idle, pending: .None }
 }
 
+pub fn Session.in_block(s: Session) -> bool { s.state != .Idle }
+
 pub fn Session.version(s: Session) -> Option<u64> {
     if s.target is .Historical(_, version) { return .Some(version) }
     .None
@@ -328,7 +330,6 @@ priv fn submit(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, s
             return reply(s, [.Failure(diag)])
         },
     }
-    if phase == .Simple && s.state != .InError && !statements.is_empty() { drop_portal(mut s, mut e)? }
     if phase == .Parse && statements.len() > 1 { return s.protocol_error(mut e, "42601")? }
     for oid in types {
         if oid != 0 && oid != 20 && oid != 25 { return s.protocol_error(mut e, "0A000")? }
@@ -402,8 +403,8 @@ priv fn run(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, mut 
         else { run_statements(mut s, mut e, fixed, mut batch, mut results)? }
         if analyzing(batch.phase) && s.pending.is_none() && !(results[0] is .Failure(_)) {
             if batch.phase == .Parse {
-                for oid in batch.params.types {
-                    if oid == 0 { return s.protocol_error(mut e, "42P18")? }
+                if !batch.statements.is_empty() && batch.params.types.contains(0) {
+                    return s.protocol_error(mut e, "42P18")?
                 }
                 s.prepared = .Some(.{ batch: batch.clone(), description: results[0].clone() })
             } else {
@@ -496,11 +497,15 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
             }
         }
         if stmt is .Begin {
+            if batch.phase == .Simple { drop_portal(mut s, mut e)? }
             if s.state is .InTrans { results.push(.Warning(.AlreadyInTransaction)) }
             s.state = .InTrans
             results.push(.Command("BEGIN"))
             continue
         }
+        // Utility commands enter execution directly. DML still has to
+        // resolve its operands before replacing the unnamed portal.
+        let command_started = stmt is .Create { .. } || stmt is .Add { .. } || stmt is .Index { .. } || stmt is .DropIndex(_)
         let answer: Option<Output> = try {
             if historical && (locking || !(stmt is .Select { .. } || stmt is .ObjectIds(_) || stmt is .Unsupported || stmt is .SetApplicationName(_))) {
                 .Some(read_only_command(mut e, s.tx, now, stmt, located.at, s.origins, batch.phase, mut batch.params)?)
@@ -511,7 +516,7 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
                 })
                 .Some(Output.SetApplicationName(value.clone()))
             } else if stmt is .DropIndex(name) { drop_index(mut e, s.tx, now, name, mut batch.drop_lock)? }
-            else { execute_one(mut e, s.tx, now, stmt, located.at, batch.path, s.origins, batch.phase, mut batch.params)? }
+            else { execute_one(mut e, s.tx, now, stmt, located.at, batch.path, s.origins, batch.phase, mut batch.params, mut command_started)? }
         } catch {
             Diagnostic { code, schema, table, column, constraint, position } =>
                 .Some(.Failure(.{ code, schema, table, column, constraint, position: parser.character_position(batch.sql, position) })),
@@ -522,6 +527,16 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
             branches.Error.Invalid => { reject(mut s, mut e)?; fail branches.Error.Invalid },
             branches.Error.Unavailable => { reject(mut s, mut e)?; fail branches.Error.Unavailable },
             err => { reject(mut s, mut e)?; fail err },
+        }
+        if batch.phase == .Simple && s.state == .InTrans {
+            if answer is .Some(output) && !(output is .Failure(_)) {
+                drop_portal(mut s, mut e)?
+            } else if command_started {
+                // A failed or cancelled command leaves NoData in the
+                // failed block. Earlier errors retain the old descriptor.
+                drop_portal(mut s, mut e)?
+                s.portal = .Some(.{ execution: .Finished, description: .Empty })
+            }
         }
         let .Some(output) = answer else {
             batch.at = i
