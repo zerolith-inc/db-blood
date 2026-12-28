@@ -746,6 +746,46 @@ def transcript(conn, observer, oid, server):
         check("after Terminate", reader.read(1), b"")
 
 
+def check_committed(conn, rows):
+    execute(conn, "SELECT * FROM fin ORDER BY k", dict(tag=f"SELECT {len(rows)}", fields=FIELDS[:1], rows=rows))
+
+
+def half_close(dsn, observer):
+    execute(observer, "CREATE TABLE fin(k bigint PRIMARY KEY)", {"tag": "CREATE TABLE"})
+    flush, sync = wire["message"](b"H"), wire["message"](b"S")
+    idle = (b"Z", b"I")
+    bad = wire["parse"]("", "SELECT * FROM nowhere")
+    committed = []
+    for key, (prefix, tail, responses, publish) in enumerate([
+        (b"", sync, [idle], True),
+        (b"", flush + sync, [idle], True),
+        (flush, flush * 2 + wire["close"](b"P", "") + sync, [wire["CLOSED"], idle], True),
+        (b"", flush + bad + sync, [(b"E", [b"C42P01", b"P15"]), idle], False),
+        (b"", flush, [], False),
+        (b"", flush + sync[:-1], [], False),
+        (b"", flush + bad[:-1], [], False),
+        (b"", flush + sync + sync[:-1], [idle], True),
+    ], 1):
+        insert = (wire["parse"]("", f"INSERT INTO fin VALUES({key})")
+                  + wire["bind"]("", "") + wire["execute"](""))
+        with (
+            closing(psycopg.connect(dsn, autocommit=True)) as conn,
+            socket.socket(fileno=os.dup(conn.pgconn.socket)) as sock,
+            sock.makefile("rb") as reader,
+        ):
+            sock.settimeout(5)
+            sock.sendall(prefix + insert + tail)
+            sock.shutdown(socket.SHUT_WR)
+            expected = [wire["PARSED"], wire["BOUND"], wire["complete"]("INSERT 0 1"), *responses]
+            for frame in expected:
+                check(("half-close", key), frames["receive"](reader) if reader.peek(1) else None, frame)
+            check(("EOF", key), reader.read(1), b"")
+        if publish:
+            committed.append([str(key)])
+        check_committed(observer, committed)
+    return committed
+
+
 def scenario(dsn, reference):
     check("libpq", pq.version(), 180007)
     with closing(psycopg.connect(dsn, autocommit=True)) as other:
@@ -770,6 +810,7 @@ def scenario(dsn, reference):
             conn.finish()
         readback(observer, BASE + [["3", "猫"]])
         execute(observer, "SELECT * FROM views ORDER BY k", dict(tag="SELECT 2", fields=FIELDS, rows=BASE))
+        return half_close(dsn, observer)
 
 
 if __name__ == "__main__":
@@ -785,5 +826,7 @@ if __name__ == "__main__":
             data.mkdir(mode=0o700)
             port = local["free_port"]()
             with local["running"](sys.argv[1], data, port):
-                scenario(dsn(local["HOST"], port), False)
+                committed = scenario(dsn(local["HOST"], port), False)
+            with local["running"](sys.argv[1], data, port) as (_, conn):
+                check_committed(conn.pgconn, committed)
             print("Blood: unnamed extended cycles matched.")

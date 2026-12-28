@@ -57,6 +57,8 @@ ael.Flow("portal_cases") {
     mode = "pipeline"
     steps = [
         ael.Step(ref.component("postgres").operation("extended_cycle")) { action = "Cause a Bind error, then send Execute before Sync. Require discarded commands and recovery at Sync." },
+        "Send an implicit INSERT through Execute, Flush and Sync together, then half-close the client write side before reading. Require ParseComplete, BindComplete, INSERT 0 1, one idle ReadyForQuery and EOF. Check publication on another connection and after Blood restarts. Repeat with Flush before Parse and Close, and with a failing Parse before Sync. Preserve ordered responses and roll back the failed cycle.",
+        "After the INSERT and Flush, omit Sync or truncate its header or the next Parse body before half-close. Require the INSERT completion then EOF without ReadyForQuery or publication. A truncated message after a complete Sync cannot undo that Sync.",
         "An empty Parse has no statement to analyze. Keep supplied parameter OIDs, even zero, in ParameterDescription. Bind still checks arity before trying to decode a value for an unresolved type.",
         "Simple Query removes the unnamed statement at entry. Replace the unnamed portal only after successful analysis and planning. An execution failure leaves the new descriptor in the failed block. Successful execution closes the temporary portal.",
         "In BEGIN, Parse and Bind an unnamed SELECT with binary bigint and text results. Flush, then send an empty Simple Query before Sync. Require EmptyQueryResponse and ReadyForQuery T, then T again at Sync. Describe and execute the portal with its original formats and rows. Describe the removed statement and require 26000, E and successful rollback.",
