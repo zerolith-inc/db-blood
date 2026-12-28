@@ -1,8 +1,9 @@
-"""The same unnamed libpq and protocol 3.0 workload on two disposable servers."""
+"""The same libpq and protocol 3.0 workload on two disposable servers."""
 from contextlib import closing
 import os
 from pathlib import Path
 import runpy
+import select
 import socket
 from struct import pack
 import sys
@@ -558,6 +559,106 @@ def mixed_settings(exchange, run):
         simple("SET application_name='kept'", complete("SET"), idle)
 
 
+def named_clients(conn, observer):
+    name = "取得".encode()
+    sql = b"SELECT * FROM cycles WHERE k=$1"
+    check("prepare", conn.prepare(name, sql).status, pq.ExecStatus.COMMAND_OK)
+    check("duplicate statement", local["response"](conn.prepare(name, b"DELETE FROM cycles")), {"error": "42P05"})
+    check("other session", local["response"](observer.exec_prepared(name, [b"1"])), {"error": "26000"})
+    for key, value in [(1, None), (2, "")]:
+        result = conn.exec_prepared(name, [str(key).encode()])
+        check("exec_prepared", local["response"](result),
+              dict(tag="SELECT 1", fields=FIELDS, rows=[[str(key), value]]))
+    check("bad input", local["response"](conn.exec_prepared(name, [b"x"])), {"error": "22P02"})
+    result = conn.exec_prepared(name, [pack("!q", 2)], [1], 1)
+    check("binary retry", (result.status, result.get_value(0, 0), result.get_value(0, 1)),
+          (pq.ExecStatus.TUPLES_OK, pack("!q", 2), b""))
+    check("close", conn.close_prepared(name).status, pq.ExecStatus.COMMAND_OK)
+    check("prepared state", conn.transaction_status, pq.TransactionStatus.IDLE)
+
+
+def named_portals(exchange, observer, sock):
+    parse, bind, describe, fetch, close = (wire[k] for k in ("parse", "bind", "describe", "execute", "close"))
+    parsed, bound, closed = wire["PARSED"], wire["BOUND"], wire["CLOSED"]
+    message, row, complete, column = (wire[k] for k in ("message", "row", "complete", "column"))
+    sync, flush = message(b"S"), message(b"H")
+    idle, active, failed = ((b"Z", code) for code in (b"I", b"T", b"E"))
+    missing, absent = (b"E", [b"C34000"]), (b"E", [b"C26000"])
+    one = complete("SELECT 1")
+    sql = "SELECT * FROM bindings WHERE k=$1"
+    execute(observer, "CREATE TABLE bindings(k bigint PRIMARY KEY, v text)", {"tag": "CREATE TABLE"})
+    execute(observer, "INSERT INTO bindings VALUES(1,'a'),(2,'b')", {"tag": "INSERT 0 2"})
+    oid = execute(observer, "SELECT * FROM bindings ORDER BY k",
+                  dict(tag="SELECT 2", fields=FIELDS, rows=[["1", "a"], ["2", "b"]])).ftable(0)
+    if not oid:
+        raise AssertionError("missing bindings origin")
+    text = frames["columns"](oid)
+    mixed = wire["description"](column("k", 20, 8, fmt=1, table=oid, number=1),
+                                column("v", 25, -1, table=oid, number=2))
+    a, b = "取得", "B"
+    first = bind(a, a, [b"1"], outputs=[1, 0])
+    second = bind(b, a, [pack("!q", 2)], inputs=[1])
+    statement = describe(b"S", a)
+    drop = close(b"S", a)
+    begin = message(b"Q", wire["string"]("BEGIN"))
+    exchange(parse(a, sql) + statement + parse(b, "INSERT INTO bindings VALUES($1,$2)") + sync,
+             parsed, wire["parameters"](20), text, parsed, idle)
+    exchange(parse(a, "DELETE FROM bindings") + drop + sync, (b"E", [b"C42P05"]), idle)
+    # Flush an acknowledgement before the blocked Bind. A native executor
+    # test also requires the wait state, independent of network timing.
+    execute(observer, "BEGIN", {"tag": "BEGIN"}, "INTRANS")
+    execute(observer, "ALTER TABLE bindings ADD COLUMN delayed text", {"tag": "ALTER TABLE"}, "INTRANS")
+    exchange(close(b"P", "absent") + flush, closed)
+    exchange(first + fetch(a) + sync)
+    check("Bind blocked behind DDL", select.select([sock], [], [], 0.1)[0], [])
+    execute(observer, "ROLLBACK", {"tag": "ROLLBACK"})
+    exchange(b"", bound, row(pack("!q", 1), b"a"), one, idle)
+    exchange(begin, complete("BEGIN"), active)
+    exchange(first + flush, bound)
+    execute(observer, "UPDATE bindings SET v='new'", {"tag": "UPDATE 2"})
+    exchange(second + bind("", a, [b"1"]) + statement + sync,
+             bound, bound, wire["parameters"](20), text, active)
+    execute(observer, "DELETE FROM bindings", {"tag": "DELETE 2"})
+    # Source close and reuse must leave all three existing plans untouched.
+    exchange(drop + drop + parse(a, "DELETE FROM bindings") + describe(b"P", b) + describe(b"P", a)
+             + fetch(b) + fetch("") + fetch(a) + fetch(a) + sync,
+             closed, closed, parsed, text, mixed, row(b"2", b"new"), one, row(b"1", b"new"), one,
+             row(pack("!q", 1), b"a"), one, complete("SELECT 0"), active)
+    release = close(b"P", a)
+    exchange(release + release + bind(a, b, [b"3", b"local"]) + fetch(a) + sync,
+             closed, closed, bound, complete("INSERT 0 1"), active)
+    exchange(bind(b, a) + drop + sync, (b"E", [b"C42P03"]), failed)
+    exchange(fetch(b) + sync, (b"E", [b"C25P02"]), failed)
+    exchange(message(b"Q", wire["string"]("ROLLBACK")), complete("ROLLBACK"), idle)
+    exchange(fetch(b) + sync, missing, idle)
+    exchange(statement + drop + sync, wire["parameters"](), wire["NO_DATA"], closed, idle)
+    exchange(statement + sync, absent, idle)
+    exchange(first + sync, absent, idle)
+
+    # A private write after Bind is absent from the earlier view only.
+    exchange(begin, complete("BEGIN"), active)
+    exchange(parse(a, sql) + bind("old", a, [b"3"]) + bind("write", b, [b"3", b"x"]) + fetch("write")
+             + bind("new", a, [b"3"]) + sync, parsed, bound, bound, complete("INSERT 0 1"), bound, active)
+    exchange(message(b"Q", wire["string"]("INSERT INTO bindings VALUES(4,'y')")), complete("INSERT 0 1"), active)
+    exchange(fetch("new") + fetch("old") + sync, row(b"3", b"x"), one, complete("SELECT 0"), active)
+    exchange(parse("end", "COMMIT") + bind("end", "end") + fetch("end") + sync,
+             parsed, bound, complete("COMMIT"), idle)
+    exchange(describe(b"P", "new") + sync, missing, idle)
+    exchange(bind("new", a, [b"3"]) + fetch("new") + sync, bound, row(b"3", b"x"), one, idle)
+    exchange(fetch("new") + sync, missing, idle)
+    execute(observer, "SELECT * FROM bindings ORDER BY k",
+            dict(tag="SELECT 2", fields=FIELDS, rows=[["3", "x"], ["4", "y"]]))
+
+    # Even a completed portal still occupies its name until Close or transaction end.
+    exchange(first + fetch(a) + first + drop + sync, bound, complete("SELECT 0"), (b"E", [b"C42P03"]), idle)
+    execute(observer, "ALTER TABLE bindings ADD COLUMN w text", {"tag": "ALTER TABLE"})
+    stale = b"E", [b"C0A000"]
+    exchange(first + sync, stale, idle)
+    exchange(statement + sync, wire["parameters"](20), stale, idle)
+    exchange(drop + parse(a, sql) + bind(a, a, [b"4"]) + fetch(a) + sync,
+             closed, parsed, bound, row(b"4", b"y", None), one, idle)
+
+
 def transcript(conn, observer, oid):
     # Split Describe / Execute / Sync with Flush. Reading the next response
     # also detects a premature ReadyForQuery or duplicate RowDescription.
@@ -611,7 +712,10 @@ def transcript(conn, observer, oid):
         input_parameters(exchange, run, observer)
         failed_portal(exchange, run, observer)
         mixed_settings(exchange, run)
+        named_portals(exchange, observer, sock)
         portal_lifetime(exchange, observer)
+        exchange(bind("left", "取得", [b"3"]) + bind("right", "取得", [b"4"]) + sync,
+                 bound, bound, (b"Z", b"T"))
         conn.finish()
         check("after Terminate", reader.read(1), b"")
 
@@ -635,6 +739,7 @@ def scenario(dsn, reference):
         try:
             check("connection", conn.status, pq.ConnStatus.OK)
             check("protocol", conn.full_protocol_version, 30000)
+            named_clients(conn, observer)
             transcript(conn, observer, oid)
         finally:
             conn.finish()
@@ -646,7 +751,7 @@ if __name__ == "__main__":
     dsn = local["client"]["local_dsn"]
     if len(sys.argv) == 1:
         scenario(dsn(os.environ["ZDB_REFERENCE_SOCKET"], 5432, dbname="extended_cycles"), True)
-        print("PostgreSQL 18.7: unnamed extended cycles matched.")
+        print("PostgreSQL 18.7: named and unnamed extended cycles matched.")
     else:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -656,4 +761,4 @@ if __name__ == "__main__":
             port = local["free_port"]()
             with local["running"](sys.argv[1], data, port):
                 scenario(dsn(local["HOST"], port), False)
-            print("Blood: unnamed extended cycles matched.")
+            print("Blood: named and unnamed extended cycles matched.")

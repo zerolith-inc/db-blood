@@ -66,6 +66,9 @@ ael.Flow("portal_cases") {
         ael.Step(ref.component("postgres").operation("fetch_portal")) { action = "Fetch exactly the last row at the Execute limit. Require suspension and completion on the next Execute." },
         "Bind an ordinary SELECT at its statement snapshot and private command boundary. Include earlier writes in this transaction. Exclude later writes here or committed elsewhere. Describe does not scan data or refresh that boundary. Recheck access before every Execute, even when drained.",
         ael.Step(ref.component("postgres").operation("portal_lifetime")) { action = "Replace an unnamed statement with an empty simple query in a transaction. Check that its existing unnamed portal can resume." },
+        "Use real libpq prepare and exec_prepared with a UTF8 name on both servers. Require session isolation, 42P05 on duplicate Parse without replacement, 22P02 on bad input and successful binary retry. Compare parameter and row metadata, including 0A000 after a committed ADD COLUMN until Close and fresh Parse.",
+        "Bind named and unnamed portals concurrently with different values and formats. Update between Binds, delete before Execute and close and reuse the source name. Each Execute(0) reads its own committed and private prefix. Require 42P03 even after completion, ignore queued Close through Sync, and retain statements but remove portals at transaction end.",
+        "Resume a named Bind blocked behind DDL with the original arguments and destination. Check independent reader release on Close, rollback, failure, commit and disconnect. On a timed branch deny drained and pending named results at expiry.",
         "For a historical connection keep the original row and schema through concurrent UPDATE and ADD COLUMN, rebind, Close and transaction end. Release its borrowed reader only at disconnect. After branch deletion or snapshot release and name reuse, reject both first and drained Execute against the retired ID even in E. Allow a newly bound ROLLBACK.",
         "Execute an empty portal without a transaction, release its named snapshot and repeat Execute before Sync. Reject the retired identity before returning another empty result.",
         "With the original schema in a read-only transaction, reject bad names and unknown strings at Parse, numeric overflow and locking SELECT at Bind, and valid DML or DDL only at Execute. Verify 25006, E, recovery via fresh ROLLBACK and unchanged pinned rows.",
@@ -99,8 +102,12 @@ ael.Flow("portal_cases") {
 
 impl.Bind(ref.flow("portal_cases")) {
     verified_by = [
-        impl.file("formal/extended_process.py", purpose = "Compare libpq and exact unnamed portal frames through Flush and Sync on PostgreSQL and Blood."),
+        impl.file("formal/extended_process.py", purpose = "Compare libpq and exact named and unnamed portal frames through Flush and Sync on PostgreSQL and Blood."),
         impl.file("formal/postgres/portals.py", purpose = "Replay ordinary protocol 3.0 operations and compare ordered frames on the disposable PostgreSQL 18.7 socket."),
+        impl.file("formal/NamedBindings.tla", purpose = "One reusable statement name, two plans, two values, two concurrently bound names and one external commit."),
+        impl.file("formal/NamedBindings.cfg", purpose = "Check independent plan, value and reader ownership through source reuse, execution, Close and transaction end."),
+        impl.file("pkg/executor/named_tests.blood", purpose = "Resume the original named Bind after a DDL wait and recheck branch expiry for each result."),
+        impl.file("pkg/transactions/named_tests.blood", purpose = "Inspect distinct reader handles and their lifetime at savepoint and transaction boundaries."),
         impl.file("formal/PortalError.tla", purpose = "One explicit transaction and one unnamed portal across Parse, Bind and Execute failures, repeated Sync and recovery."),
         impl.file("formal/PortalError.cfg", purpose = "Check failed portal responses and distinguish a stale transaction end from a new recovery Bind."),
         impl.file("formal/PortalView.tla", purpose = "One SELECT portal, two external commits and two private writes in either order, unlimited Execute and replacement."),
