@@ -125,6 +125,23 @@ def restart(stack, root, member, traffic):
     return Member(stack, root, member.number, traffic, recover=True)
 
 
+def large_history(stack, root, traffic):
+    """A full-history vote and its challenge must survive arbitrary pipe reads."""
+    one, two, three = start_at_a(stack, root, traffic)
+    events = ["A"]
+    for size in (1300, 16384):
+        event = "B" * size
+        events.append(event)
+        vote = three.send("follow " + one.send("propose 1 " + event))
+        require(wal(vote), events)
+        require(accepted(one.serve("publish " + vote, three)[0]), events)
+        one = restart(stack, root, one, traffic)
+        require(accepted(one.serve("fresh", three)[0]), events)
+    one.close()
+    require(establish(two, three, 2), events)
+    require(accepted(two.serve("fresh", three)[0]), events)
+
+
 def orphan_request(stack, root, operation, crash, traffic):
     """3 never hears of a higher ballot. Send the actual request after the cut."""
     one, two, three = start_at_a(stack, root, traffic)
@@ -148,7 +165,7 @@ def orphan_request(stack, root, operation, crash, traffic):
     if crash:
         require(accepted(two.serve("fresh", one)[0]), ["A", "B", "C"])
     else:
-        denied(one.send("offline"))
+        require(one.send("offline"), "unknown" if operation == "publish" else "unavailable")
         denied(three.send(request))
         require(accepted(one.serve("publish " + b, three)[0]), ["A", "B"])
 
@@ -174,7 +191,7 @@ def lost_publication(stack, root, replace, crash, traffic):
     if crash:
         leader = restart(stack, root, leader, traffic)
     else:
-        denied(leader.send("offline"))
+        require(leader.send("offline"), "unknown")
     denied(leader.serve("fresh", three)[0])
     three.close()
     peer = Member(stack, root, 1, traffic, recover=True) if replace else two
@@ -187,7 +204,7 @@ def lost_publication(stack, root, replace, crash, traffic):
     # A second failed attempt must not clear the first uncertainty.
     retry = leader.send(peer.send(leader.send("publish " + vote)))
     require(retry.split()[0], "decide")
-    denied(leader.send("offline"))
+    require(leader.send("offline"), "unknown")
     denied(peer.send(retry))
     denied(leader.serve("fresh", peer)[0])
     require(accepted(leader.serve("publish " + vote, peer)[0]), expected)
@@ -230,7 +247,7 @@ def decision_window(stack, root, operation, hold, traffic):
     if hold == "probe":
         request = one.send(proof)
         require(request.split()[0], "decide")
-        denied(one.send("offline"))
+        require(one.send("offline"), "unknown" if operation == "publish" else "unavailable")
         require(json.loads(one.send("inspect"))["published"], 1)
     else:
         require(accepted(one.send(packet)), expected)
@@ -345,6 +362,10 @@ if __name__ == "__main__":
                     active["case"] = "orphan-request"
                     orphan_request(stack, Path(root) / "orphan", "fresh" if sync == "one" else "publish",
                                    reply == "drop", traffic[key])
+        active = dict(schedule="large-history")
+        traffic["large-history"] = []
+        with tempfile.TemporaryDirectory() as root, ExitStack() as stack:
+            large_history(stack, Path(root) / "large", traffic["large-history"])
         active = dict(schedule="check")
         check(runs)
     except Exception as error:
@@ -357,3 +378,4 @@ if __name__ == "__main__":
     target.write_text(json.dumps(runs, indent=2, sort_keys=True) + "\n")
     print("Handoff: 4 Blood histories, 3 independent WALs, 4 SIGKILLs, AC and ABC.")
     print("Peer decisions: 4 delivery windows, 4 lost publications, 4 orphan requests.")
+    print("Handoff: multi-read votes published through restart and election.")
