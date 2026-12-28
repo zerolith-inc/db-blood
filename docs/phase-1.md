@@ -192,3 +192,17 @@ Simple Query では、明示的な取引の外での `COMMIT` と `ROLLBACK` は
 **後続の範囲**には、自動マージ、スキーマ競合の解決、グラフ、ベクトルと全文の複合検索、型付きSDK、マネージド提供、単一DBの水平分割があります。PostgreSQLの物理ファイル、WALのバイナリ形式、C拡張の互換性もPhase 1では保証しません。
 
 [Phase 1の合格条件と試験手順](../.ael/phase1.k) ／ [検証環境](../README.md)
+
+## Standalone storage identity
+
+Start with a private, empty store. A local server records one 128-bit database
+ID in `identity.v2` (ZID2) and opens `db.v2`. Checkpoint manifests (ZJM3),
+durable heads (ZHD2) and WAL frames (ZWL2) bind replay to this database.
+A checkpoint also records a digest of its predecessor, committed WAL prefix
+and ordered blocks so converging data cannot erase a difference in history.
+The CLI journal (ZCJ2) scopes requests by database, principal and request ID.
+
+Stores and journals from the tenant-based pre-release must remain separate.
+Opening an old or mixed store fails. There is no in-place upgrade. Keep the
+original files and names intact. A fresh installation needs a new empty
+directory. The same rule applies to the destination of a cold restore.
