@@ -1,95 +1,95 @@
-# トランザクション競合の再現手順
+# Reproducing transaction contention
 
-[既存の分離レベル・ロック行列](../formal/postgres/isolation.py)を補う、PostgreSQL 18.7 の固定スケジュール47本です。[AEL の合格条件](../.ael/contention.k)と[実行する SQL](../formal/postgres/contention.py)を対応させています。
+These 47 fixed schedules for PostgreSQL 18.7 supplement the [isolation level and lock matrix](../formal/postgres/isolation.py). They map the [AEL acceptance criteria](../.ael/contention.k) to the [SQL the tests execute](../formal/postgres/contention.py).
 
-## 読み方
+## How to read the schedules
 
-- 各試験は独立したスキーマで、`accounts(id PRIMARY KEY, v)` の初期行は `(1,10), (2,20)` です。特記のない操作は READ COMMITTED で行い、表中の値は主に id=1 の v を示します。
-- A・B・C は別接続です。B→A は B が A を待つことを示します。観測専用の接続から `pg_blocking_pids` で待ち先を確認してから次へ進みます。安全なスナップショットの待機には `pg_safe_snapshot_blocking_pids` を使います。経過時間だけで待機を判定しません。
-- 全接続のトランザクション終了後、観測接続で主キー順に全行を照合します。明示的なブロック内で文が失敗した場合は、失敗状態、次の通常文の `25P02`、COMMIT の応答 `ROLLBACK`、待機状態への復帰も検査します。
+- Each test runs in its own schema. The table `accounts(id PRIMARY KEY, v)` starts with rows `(1,10), (2,20)`. Operations use READ COMMITTED unless otherwise specified. Most values in the tables refer to v for id=1.
+- A, B, and C are separate connections. B→A means B is waiting for A. Before proceeding, a dedicated observer connection uses `pg_blocking_pids` to identify the blocker. For safe snapshot waits, it uses `pg_safe_snapshot_blocking_pids`. Elapsed time alone never establishes that a connection is waiting.
+- Once all connections have finished their transactions, the observer checks every row in primary key order. If a statement fails inside an explicit transaction block, the test also checks the failed transaction state, `25P02` on the next ordinary statement, the `ROLLBACK` response to COMMIT, and the return to idle.
 
-## DROP INDEX と名前の再利用
+## DROP INDEX and name reuse
 
-| 試験名（`test_` を省略） | 操作と期待結果 |
+| Test name (without `test_`) | Operations and expected results |
 | --- | --- |
-| `primary_name_after_drop` | A が表 `t` を作成中に、B も主キー付きで同名の表を作成します。B→A を確認し、C が別表の索引 `t_pkey` を削除・確定した後も B→A が続きます。A がロールバックすると B は `t_pkey` を主キー名に使えます。重複挿入は同じ制約名で `23505` になり、行は 1 件です。 |
-| `select_during_drop_index` | A が索引 `ix` を削除し、B の `SELECT * FROM ix` が A を待ちます。同名の表を確定すると 1 行、ロールバックすると `42809`、削除だけを確定すると `42P01`、別表の索引として再作成すると `42809` です。エラー位置はすべて 15 です。 |
-| `drop_index_rechecks_owner` | A が `t` の索引 `ix` を削除し、同名の索引を `u` に作成します。B の `DROP INDEX ix` が `t` で A を待つ間に C が `u` を読みます。A の確定後、B は `u` で C を待ち、`pg_locks` に B の `t` のロックは残らず、C は `t` を読めます。C の確定で B の削除が成功し、C が再び `u` を読むと B の確定まで待ちます。確定後に `ix` が消えたことを確認します。 |
+| `primary_name_after_drop` | While A is creating table `t`, B tries to create a table of the same name with a primary key. Verify B→A. Even after C drops index `t_pkey` on another table and commits, B→A persists. When A rolls back, B can use `t_pkey` as the primary key name. A duplicate insert fails with `23505` and the same constraint name. One row remains. |
+| `select_during_drop_index` | A drops index `ix`, and B's `SELECT * FROM ix` waits for A. If A commits a table with the same name, B gets one row. If A rolls back, B gets `42809`. Committing only the drop gives `42P01`, and recreating the index on another table gives `42809`. All errors report position 15. |
+| `drop_index_rechecks_owner` | On table `t`, A drops index `ix` and then creates an index of the same name on `u`. While B's `DROP INDEX ix` waits for A on `t`, C reads `u`. After A commits, B waits for C on `u`, `pg_locks` shows no remaining lock by B on `t`, and C can read `t`. When C commits, B's drop succeeds. C's next read of `u` waits for B to commit. Verify that `ix` is gone after the commit. |
 
-## 待ち行列と SAVEPOINT
+## Wait queues and SAVEPOINT
 
-| 試験名（`test_` を省略） | 操作と期待結果 |
+| Test name (without `test_`) | Operations and expected results |
 | --- | --- |
-| `queued_exclusive` | A が通常の SELECT を行い、B が ACCESS EXCLUSIVE、C が SELECT を要求。B→A、C→B の順に確認。A の終了後も C は B を待ち、B が 11 を確定した後に 11 を読みます。 |
-| `disjoint_table_queue` | C と F が共有する表を D が要求し、別の表で D→F→E→D の循環が生じます。F が先に進んでも、最初の表では C は B を待ち、更新後の 11 を読みます。 |
-| `linked_table_queues` | 上の F を A と同じ接続にして、最後に要求した D が最初に循環を検出するように `deadlock_timeout` を設定します。A が E より先に進むだけで循環が解け、C は B の後で 11 を読みます。検出者が違えば C が先に進む場合もあります。 |
-| `queued_cancel` | 同じ順で B を取り消すと `57014`。A が読取ロックを持ったまま C は 10 を読みます。 |
-| `upgrade_rollback` | A が ACCESS SHARE を取得し、SAVEPOINT 後に ACCESS EXCLUSIVE を追加。ROLLBACK TO で B の SELECT は通り、C の ACCESS EXCLUSIVE NOWAIT は `55P03` です。 |
-| `row_upgrade_rollback` | A が FOR KEY SHARE を取得し、SAVEPOINT 後に FOR UPDATE を追加。ROLLBACK TO で B の非キー更新は 11 を確定できます。C の FOR UPDATE NOWAIT は A の終了まで `55P03` です。 |
-| `released_write_queue` | A の更新と RELEASE の後、B→A と C→B を観測し、A の確定後も C→B を確認します。更新は 10→11→13→17 です。 |
-| `rolled_back_release_queue` | B→A と C→B の後で A が外側まで戻すと、新規 NOWAIT は 10 を取得できます。既存の待ち順は変わらず、A の終了後に B が 10→12、C が 12→16 に更新します。 |
-| `cancel_before_rewind`・`cancel_after_rewind` | B を取り消して C が A を待ち始めた後に A が外側まで戻すと、C は A の終了まで待ちます。A が先に戻してから B を取り消すと、C は直ちに 10→14 に更新します。 |
-| `wait_across_release` | 内側のロック取得または更新の時点から待機し、RELEASE で待ち先が最上位に切り替わることを確認します。 |
-| `release_ownership` | 外側・内側・RELEASE 後にロックだけの取得や更新を行う18通りで、待機対象の XID と外側への巻き戻し後の再開時点を照合します。 |
-| `compatible_row_reader` | A の FOR KEY SHARE に対して B が FOR UPDATE を待っていても、C の FOR SHARE は NOWAIT、SKIP LOCKED、通常のいずれでも 10 を取得します。C が表の ACCESS SHARE を持ち D が ACCESS EXCLUSIVE を待つ場合も確認します。 |
-| `first_conflicting_xid` | A と B が行1を SHARE で持ち、B は行2で C を待ちます。C が行1を要求すると待ち先は A だけです。B を取り消すと循環は起きず、先に A を終了すると B と C の一方だけが `40P01` を受けます。 |
-| `row_xid_order` | 行1で共存できる A、B の6組と、片方以上に競合する C の要求を組み合わせた13通りを検査します。A が先に行1を取得する順に固定し、B が事前に行2をロックする場合も加えた計26通りで、C は競合する保持者のうち XID が先に割り当てられた側を待ちます。両方に競合すれば、その終了後にもう一方を待ちます。 |
-| `row_xid_survives_rollback` | B が別の行をロックして SAVEPOINT まで戻すと、行を解放しても最上位 XID は残ります。表の ROW SHARE だけを取得して戻す場合は XID が割り当てられず、後続の待ち先が逆になります。 |
-| `reversed_share_cycle` | B が行3をロックした後、行1を A、B の順に SHARE で取得します。B が行2で C を待つと、行1を更新する C は B を待ち、A が SHARE を保持したまま B、C の一方が `40P01` を受けます。B の中断時は C が改めて A を待ちます。 |
-| `released_row_relock` | 内側の行ロックを RELEASE して外側で再取得する16組に、競合するロック要求を組み合わせた50通りと非キー更新15通りを検査します。弱い6組と同等4組では B が最上位 XID を待ち、外側の ROLLBACK TO 後も待つ間に C の新規 FOR UPDATE NOWAIT は通ります。強い6組では B が外側のサブトランザクションを待ち、ROLLBACK TO で再開します。 |
-| `released_row_modes` | 行ロックの競合10組それぞれで、内側の RELEASE 後に待ち始めた B が外側の ROLLBACK TO を越えて A の最上位 XID を待つことを確認します。 |
-| `long_tuple_queue` | 行1で C→F→B→A の順に待ち、C は行2を保持します。別表で A→E→D が成立し、D が行2を要求します。A が E より先に進んでも、行1は B、F、C の順で取得します。 |
-| `row_holder_recheck` | 行1を SHARE で持つ A を B が待ち始めた後、C が SHARE を取得し、行2で B を待ちます。A の終了で B の待ち先が C に変わり、初めて循環が成立します。B・C の一方だけが `40P01` を受けます。 |
-| `tuple_wait_chain` | A が内側の FOR UPDATE を RELEASE し、B→A、C→B となった後に外側まで戻します。D は行1を NOWAIT で取得し、行2で D→C→B→A を確認します。C を取り消すと D が行2を 20→24 に更新でき、B は A の終了を待ちます。 |
-| `table_cycle_preserves_tuple_order` | 行1で C→B→A、別表で A→E→D が成立した後、D が C の行2を要求します。表では A が E より先に進み、行1では B が 11→12、C が 12→13 の順で更新します。 |
-| `tuple_lock_cycle` | B が A の最上位 XID を待ち、C が B のタプルロックを待ちます。A が外側まで戻して C の行を要求すると、3者のうち1者だけが `40P01` を受けます。 |
-| `replacement_cycle` | A が外側まで戻した行を C がロックし、B の行を待ちます。A の終了で B の待ち先が C になり、循環が成立します。どちらか一方だけが `40P01` を受け、他方の更新だけが残ります。 |
-| `rolled_back_lock_read` | SERIALIZABLE の A、B が別々の行を FOR UPDATE で読んで ROLLBACK TO した後、相手が読んだ行を更新します。A の確定後に B の COMMIT が `40001` となり、最終値は 10 と 21 です。 |
-| `prior_row_lock` | A が FOR UPDATE 後に SAVEPOINT を設け、11 への変更を取り消すと値は 10。B の更新は A の終了を待ち、10 から 11 に変えます。 |
-| `nested_release` | A が内側の変更を RELEASE すると A は 11、C は 10 を読みます。B の更新が A の最上位トランザクション ID を待つことを `pg_locks` でも確認。外側の ROLLBACK TO 後、C の新しい FOR UPDATE NOWAIT は 10 を取得できますが、すでに待っていた B は A の終了を待ってから 10 を 11 に変えます。 |
+| `queued_exclusive` | A runs a plain SELECT, B requests ACCESS EXCLUSIVE, and C requests a SELECT. Verify B→A, then C→B. C continues to wait for B after A finishes and reads 11 after B commits 11. |
+| `disjoint_table_queue` | D requests a lock on a table shared by C and F, forming a D→F→E→D cycle involving another table. Even when F proceeds first, C still waits for B on the original table and reads the updated value of 11. |
+| `linked_table_queues` | Use A's connection for F in the preceding schedule and set `deadlock_timeout` so that D, the last requester, detects the cycle first. Letting A proceed before E suffices to break the cycle. C reads 11 after B. If another connection detects the cycle first, C may proceed first. |
+| `queued_cancel` | Queue a SELECT, an ACCESS EXCLUSIVE request, and another SELECT as above, then cancel B. B gets `57014`. C reads 10 while A still holds its read lock. |
+| `upgrade_rollback` | A acquires ACCESS SHARE and adds ACCESS EXCLUSIVE after a SAVEPOINT. After ROLLBACK TO, B's SELECT succeeds and C's ACCESS EXCLUSIVE NOWAIT gets `55P03`. |
+| `row_upgrade_rollback` | A acquires FOR KEY SHARE and adds FOR UPDATE after a SAVEPOINT. After ROLLBACK TO, B can commit a non-key update to 11. C's FOR UPDATE NOWAIT gets `55P03` until A finishes. |
+| `released_write_queue` | After A updates and issues RELEASE, observe B→A and C→B. Verify that C→B persists after A commits. The update sequence is 10→11→13→17. |
+| `rolled_back_release_queue` | Once B→A and C→B hold, A rolls back to the outer savepoint. A new NOWAIT request can then obtain 10. The existing queue retains its order. After A finishes, B updates 10→12 and C updates 12→16. |
+| `cancel_before_rewind`, `cancel_after_rewind` | If B is canceled and C starts waiting for A before A rolls back to the outer savepoint, C waits until A finishes. If A rolls back to the savepoint before B is canceled, C immediately updates 10→14. |
+| `wait_across_release` | Start waiting when the inner subtransaction acquires a lock or performs an update. Verify that RELEASE redirects the wait to the top-level transaction. |
+| `release_ownership` | Check 18 combinations of lock-only operations and updates in the outer subtransaction, in the inner subtransaction, and after RELEASE. Verify which XID blocks the waiter and when the waiter resumes after a rollback to the outer savepoint. |
+| `compatible_row_reader` | Even while B's FOR UPDATE waits for A's FOR KEY SHARE, C's FOR SHARE reads 10 with NOWAIT, with SKIP LOCKED, and with neither option. Also check the case where C holds ACCESS SHARE on the table and D is waiting for ACCESS EXCLUSIVE. |
+| `first_conflicting_xid` | A and B hold SHARE on row 1, and B waits for C on row 2. When C requests row 1, it waits only for A. Canceling B avoids a cycle. If A finishes first, exactly one of B and C gets `40P01`. |
+| `row_xid_order` | Combine six compatible pairs of locks held by A and B on row 1 with requests from C that conflict with at least one holder, for 13 cases. A always acquires row 1 first. Repeat with B locking row 2 in advance, for 26 cases in total. C waits for the conflicting holder whose XID was assigned first. If both conflict, C waits for the other holder once the first finishes. |
+| `row_xid_survives_rollback` | When B locks another row and rolls back to a SAVEPOINT, it releases the row but retains its top-level XID. If B acquires only ROW SHARE on the table and rolls back to the savepoint, it receives no XID, reversing the subsequent wait order. |
+| `reversed_share_cycle` | B locks row 3, then A and B acquire SHARE on row 1 in that order. When B waits for C on row 2, C's update to row 1 waits for B. One of B and C gets `40P01` while A still holds SHARE. If B aborts, C then waits for A. |
+| `released_row_relock` | Test 16 pairs of row lock modes by issuing RELEASE on the inner savepoint and reacquiring the lock in the outer subtransaction. Combining the pairs with conflicting lock requests gives 50 cases, plus 15 non-key update cases. For the six weaker and four equal reacquisitions, B waits for the top-level XID and keeps waiting after the outer ROLLBACK TO, while C's new FOR UPDATE NOWAIT succeeds. For the six stronger reacquisitions, B waits for the outer subtransaction and resumes on ROLLBACK TO. |
+| `released_row_modes` | For each of the ten conflicting pairs of row lock modes, verify that B starts waiting for A's top-level XID after the inner RELEASE and continues waiting across the outer ROLLBACK TO. |
+| `long_tuple_queue` | The wait chain on row 1 is C→F→B→A, and C holds row 2. Once A→E→D holds on another table, D requests row 2. Even if A proceeds before E, B, F, and C acquire row 1 in that order. |
+| `row_holder_recheck` | B starts waiting for A, which holds SHARE on row 1. C then acquires SHARE and waits for B on row 2. Only when A finishes and B starts waiting for C does a cycle form. Exactly one of B and C gets `40P01`. |
+| `tuple_wait_chain` | A issues RELEASE after an inner FOR UPDATE. Once B→A and C→B hold, A rolls back to the outer savepoint. D acquires row 1 with NOWAIT. Verify D→C→B→A when D requests row 2. Canceling C lets D update row 2 from 20 to 24, while B waits for A to finish. |
+| `table_cycle_preserves_tuple_order` | Once C→B→A holds on row 1 and A→E→D holds on another table, D requests row 2, held by C. A proceeds before E on the table. On row 1, B updates 11→12, then C updates 12→13. |
+| `tuple_lock_cycle` | B waits for A's top-level XID, and C waits for B's tuple lock. When A rolls back to the outer savepoint and requests C's row, exactly one of the three gets `40P01`. |
+| `replacement_cycle` | C locks the row A released by rolling back to the outer savepoint, then waits for B's row. When A finishes, B starts waiting for C, forming a cycle. Exactly one of B and C gets `40P01`, and only the other's update remains. |
+| `rolled_back_lock_read` | At SERIALIZABLE, A and B each read a different row with FOR UPDATE, issue ROLLBACK TO, then update the row the other read. After A commits, B's COMMIT fails with `40001`. The final values are 10 and 21. |
+| `prior_row_lock` | A creates a SAVEPOINT after FOR UPDATE and rolls back a change to 11, leaving the value at 10. B's update waits for A to finish, then changes 10 to 11. |
+| `nested_release` | When A issues RELEASE after an inner change, A reads 11 and C reads 10. Also use `pg_locks` to verify that B's update waits for A's top-level transaction ID. After the outer ROLLBACK TO, C's new FOR UPDATE NOWAIT can obtain 10, but B, already waiting, waits for A to finish before changing 10 to 11. |
 
-最後の例では、変更が取り消された時点と、既存の待機者が再開する時点が異なります。内部のトランザクション ID は参照機の待ち先を特定するために使います。
+In the last example, the change is undone before the existing waiter resumes. Internal transaction IDs identify which transaction blocks a waiter on the reference server.
 
-## 更新と外部キー
+## Updates and foreign keys
 
-| 試験名 | 操作と期待結果 |
+| Test name | Operations and expected results |
 | --- | --- |
-| `committed_middle`・`aborted_middle` | A が +1、B が +2、C が +4。B→A、C→B を確認し、`RETURNING old.v,new.v` を照合。A は 10→11、B は 11→13。B の確定時は C が 13→17、取消時は 11→15 です。 |
-| `replaced_candidate` | A がキー1を削除し、B の UPDATE が A を待っている間に A が同じキー・値を再挿入して確定します。B の更新件数は0です。SQL では同じ主キーの再利用と同じ行の更新を区別する必要があります。 |
-| `locking_predicate` | B の `WHERE v=10 FOR UPDATE` は A が 11 を確定するまで待ち、条件を再評価して 0 行を返します。 |
-| `conditional_upsert` | B の UPSERT は A の確定後に `WHERE accounts.v=10` が偽になり、戻り行は 0 件。C の FOR UPDATE NOWAIT は `55P03`、通常の更新は B の確定を待って 11→12 です。 |
-| `fixed_snapshot_commit`・`fixed_snapshot_abort` | B が REPEATABLE READ で 10 を読んだ後、A が +1、B が +2。A が確定すると B は `40001` で最終値 11。A が取り消すと B が 10→12 を確定します。 |
-| `child_commit`・`child_abort` | A が親 1 を参照する子を追加。C の非キー更新は 11 を確定できますが、B の親削除は A を待ちます。A が確定すると DELETE が `23503` で親子とも残り、取り消すと削除できて親 2 だけが残ります。 |
-| `deferred_parent_commit`・`deferred_parent_abort` | A が親 1 を削除。B は親 2 を 99 に変更し、遅延外部キーで親 1 を参照する子を追加できます。B の COMMIT が A を待ち、A の確定時は `23503` で直ちに待機状態に戻り、親 2 は 20、子は 0 件。A の取消時は親 1 が残り、親 2 は 99、子は 1 件です。 |
+| `committed_middle`, `aborted_middle` | A adds 1, B adds 2, and C adds 4. Verify B→A and C→B and check `RETURNING old.v,new.v`. A updates 10→11 and B updates 11→13. C updates 13→17 if B commits or 11→15 if B rolls back. |
+| `replaced_candidate` | A deletes key 1. While B's UPDATE waits for A, A reinserts the same key and value and commits. B updates zero rows. SQL must distinguish reuse of a primary key from an update to the same row. |
+| `locking_predicate` | B's `WHERE v=10 FOR UPDATE` waits for A to commit 11, reevaluates the predicate, and returns zero rows. |
+| `conditional_upsert` | After A commits, `WHERE accounts.v=10` is false for B's UPSERT, which returns zero rows. C's FOR UPDATE NOWAIT gets `55P03`. An ordinary update waits for B to commit, then changes 11→12. |
+| `fixed_snapshot_commit`, `fixed_snapshot_abort` | After B reads 10 at REPEATABLE READ, A adds 1 and B attempts to add 2. If A commits, B gets `40001` and the final value is 11. If A rolls back, B commits 10→12. |
+| `child_commit`, `child_abort` | A inserts a child row referencing parent 1. C can commit a non-key update to 11, but B's delete of the parent waits for A. If A commits, DELETE fails with `23503` and both parent and child remain. If A rolls back, the delete succeeds and only parent 2 remains. |
+| `deferred_parent_commit`, `deferred_parent_abort` | A deletes parent 1. B can change parent 2 to 99 and insert a child row referencing parent 1 through a deferred foreign key. B's COMMIT waits for A. If A commits, B gets `23503` and immediately returns to idle. Parent 2 has value 20 and there are no child rows. If A rolls back, parent 1 remains, parent 2 has value 99, and there is one child row. |
 
-## 直列化と中断
+## Serialization and aborts
 
-| 試験名 | 操作と期待結果 |
+| Test name | Operations and expected results |
 | --- | --- |
-| `range_repeatable_read`・`range_serializable` | A・B がともに id 3〜9 の空きを確認し、それぞれ 3 と 4 を追加してから確定。REPEATABLE READ では両方残ります。SERIALIZABLE では一方の COMMIT が `40001`。失敗側は BEGIN からやり直すと既存の 1 行を読み、追加を見送ります。 |
-| `safe_snapshot` | SERIALIZABLE の A が 11 に更新中、SERIALIZABLE READ ONLY DEFERRABLE の B の最初の SELECT が A を待ちます。この例では A の確定後も B は 10 を 2 回読み、終了後の新しい読み取りは 11 です。 |
-| `cancel_releases_earlier_writes` | A が 1 行目を変更。B が 2 行目を 99 に変えてから 1 行目で待ち、C が 2 行目で B を待ちます。B を取り消すと `57014`。B の失敗状態を解消する前に C は 20→22 を確定でき、最終値は 11 と 22 です。 |
-| `three_way_deadlock` | 3 行目に 30 を追加。各接続が担当行に +1、次の行に +2 を要求し、A→B→C→A の循環を確認。`40P01` は 1 接続だけ。中断される接続を固定せず、成功した 2 接続の加算だけを初期値に適用して全行と比較します。 |
+| `range_repeatable_read`, `range_serializable` | A and B both find no rows with ids 3 through 9. They insert 3 and 4 respectively, then attempt to commit. At REPEATABLE READ, both rows remain. At SERIALIZABLE, one COMMIT fails with `40001`. Retrying from BEGIN, the failed transaction sees the one existing row in the range and skips the insert. |
+| `safe_snapshot` | While A is updating the value to 11 at SERIALIZABLE, B's first SELECT at SERIALIZABLE READ ONLY DEFERRABLE waits for A. In this schedule, B reads 10 twice even after A commits. A fresh read after B finishes returns 11. |
+| `cancel_releases_earlier_writes` | A changes row 1. B changes row 2 to 99 and then waits on row 1. C waits for B on row 2. Canceling B yields `57014`. C can commit 20→22 before B clears its failed transaction state. The final values are 11 and 22. |
+| `three_way_deadlock` | Add a third row with value 30. Each connection adds 1 to its own row and requests an increment of 2 on the next row. Verify the A→B→C→A cycle. Exactly one connection gets `40P01`. Allow any connection to abort. Apply only the increments from the two successful connections to the initial values and compare every row. |
 
-[SavepointWaiters](../formal/SavepointWaiters.tla) は1行に対する RELEASE 後の既存の待機順と、新しい NOWAIT の取得を扱います。TLC で56状態を探索し、再試行と終了結果16通りの到達、順番の入れ替わり2通り・早期再開・取り消した値の公開の検出を確認します。取り消し時点の違いと2行の循環は PostgreSQL と Blood で別に検査します。
+[SavepointWaiters](../formal/SavepointWaiters.tla) models the order of existing waiters after RELEASE and acquisition by a new NOWAIT request on a single row. TLC explores 56 states and checks that all 16 combinations of retry and completion outcomes are reachable. It also checks that the model detects two queue reorderings, premature resumption, and publication of a rolled-back value. PostgreSQL and Blood tests separately cover differences in cancellation timing and cycles involving two rows.
 
-## 実行と検証範囲
+## Running the tests and interpreting the results
 
-リポジトリ直下で `nix develop -c tools/postgres` を実行します。専用 Unix ソケットの一時クラスタを作り、終了時に破棄します。同じ一時クラスタの環境でこの試験だけを起動するコマンドは `python3 -I formal/postgres/contention.py -v` です。`ZDB_REFERENCE_SOCKET` はそのクラスタのソケットディレクトリを指します。
+Run `nix develop -c tools/postgres` from the repository root. It creates a temporary cluster with a dedicated Unix socket and discards the cluster on exit. To run just these tests in that cluster's environment, use `python3 -I formal/postgres/contention.py -v`. `ZDB_REFERENCE_SOCKET` points to the cluster's socket directory.
 
-この結果は参照機で指定順に実行した場合に限ります。SQL 経由の Blood との比較、任意の実行順での直列化可能性、待ち時間の上限や公平性は別途検証が必要です。
+These results apply only to the specified orderings on the reference server. Comparisons with Blood over SQL, serializability under arbitrary execution orders, bounds on wait times, and fairness require separate verification.
 
-[待ち先の観測](https://www.postgresql.org/docs/18/functions-info.html) ／ [ロックの競合と寿命](https://www.postgresql.org/docs/18/explicit-locking.html) ／ [分離レベルと直列化](https://www.postgresql.org/docs/18/transaction-iso.html)
+[Identifying blockers](https://www.postgresql.org/docs/18/functions-info.html) / [Lock conflicts and lifetimes](https://www.postgresql.org/docs/18/explicit-locking.html) / [Isolation levels and serialization](https://www.postgresql.org/docs/18/transaction-iso.html)
 
-## BloodのKVで確認する範囲
+## Coverage in Blood's key-value layer
 
-`nix develop -c blood test --engine native -k transactions -k locks` で実行できます。[取引エンジン](../pkg/transactions/engine.blood)が1つのDBを所有し、呼び出し側は複数の取引IDを使って操作を交互に進めます。
+Run `nix develop -c blood test --engine native -k transactions -k locks`. The [transaction engine](../pkg/transactions/engine.blood) owns one database, and the caller interleaves operations using multiple transaction IDs.
 
-- READ COMMITTED と READ UNCOMMITTED は文ごとに読み取り時点を固定します。読み取り中に2キーがまとめて更新され、24時間を過ぎて回収処理が走っても、同じ文では古い2件が見えます。次の文では両方とも新しくなります。
-- REPEATABLE READ と SERIALIZABLE は最初の文で時点を固定します。SERIALIZABLE の書き手は確定時に、空の範囲も含めて読み取ったキーの更新を調べます。競合すると取引全体を取り消します。この判定は保守的で、PostgreSQL が許す直列化可能な履歴でも再試行が必要になる場合があります。
-- 書き手はキーのロックを要求し、待機時は同じ引数で再開します。取得した時点の値で更新式を計算できます。SAVEPOINT 後の取消、同名の再利用、ロックと更新の取得元によって内側の RELEASE 後の待ち先が変わる18通り、待機の取消による先行書き込みの解放を検査します。
-- 実ディスク上で、親の書き込み中に子を分岐して同じキーに別の値を確定します。終了時の未確定更新が再起動後に見えず、親子の確定済みの行だけが残ることを確認します。
+- READ COMMITTED and READ UNCOMMITTED fix the snapshot for each statement. If two keys are updated together during a read and garbage collection runs after 24 hours have elapsed, the same statement still sees both old values. The next statement sees both new values.
+- REPEATABLE READ and SERIALIZABLE fix the snapshot at the first statement. At commit, a SERIALIZABLE writer checks for changes to the keys and ranges it read, including empty ranges. A conflict aborts the entire transaction. This conservative check can require retries even for serializable histories that PostgreSQL allows.
+- Writers request key locks and resume with the same arguments after waiting. They can evaluate update expressions using the value at lock acquisition. Tests cover rollback after SAVEPOINT, reuse of a savepoint name, 18 cases where the source of locks and updates determines which transaction blocks a waiter after the inner RELEASE, and the release of earlier writes when a wait is canceled.
+- On a real disk, fork a child while the parent is writing and commit different values for the same key. Verify that updates still uncommitted at shutdown are invisible after restart and that only the committed rows on the parent and child remain.
 
-[ロック管理の試験](../pkg/locks/manager_tests.blood)では、保持者の片方ずつを別の行で待たせ、循環が成立するかどうかで上記26通りの待ち先を識別します。再取得の50通りでは、ROLLBACK TO 後の再試行と新しい NOWAIT の結果を照合します。非キー更新15通りの SQL は PostgreSQL 側で検査します。
+The [lock manager tests](../pkg/locks/manager_tests.blood) identify the blocker in each of the 26 cases above by making each holder in turn wait on another row and checking whether a cycle forms. For the 50 reacquisition cases, they check the results of a retry after ROLLBACK TO and a new NOWAIT request. PostgreSQL tests cover the SQL for the 15 non-key update cases.
 
-ロック管理単体では行4モードと表8モードを検査し、取引からの書き込みには行の UPDATE モードを使います。SQL のロック選択、待機後の述語評価、制約、タイムアウト、接続の応答は後続の検証対象です。
+The standalone lock manager tests cover four row lock modes and eight table lock modes. Transactional writes use the UPDATE row lock mode. Future tests will cover SQL lock selection, predicate evaluation after waiting, constraints, timeouts, and connection responses.

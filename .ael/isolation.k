@@ -102,7 +102,7 @@ impl.Bind(ref.invariant("lock_compatibility")) {
         impl.file("pkg/locks/manager_tests.blood", purpose = "Check queue priority, upgrades, cancellation and deadlock handling."),
         impl.file("pkg/locks/retry_tests.blood", purpose = "Alternate competing upgrades and require a single stable queue entry per waiting owner."),
         impl.file("pkg/transactions/recovery_tests.blood", purpose = "Check waiting writer cancellation and the lifetime of a wait after nested RELEASE."),
-        impl.file("formal/postgres/isolation.py", purpose = "競合時のNOWAITは55P03を返す。")
+        impl.file("formal/postgres/isolation.py", purpose = "Return 55P03 on a NOWAIT conflict.")
     ]
     unverified = [impl.Gap { reason = "The reference schedules establish PostgreSQL outcomes. Replay against the Blood lock manager and compare wait edges, transaction states and committed effects." }]
 }

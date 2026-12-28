@@ -46,7 +46,7 @@ impl.Bind(ref.invariant("local_replay_prefix")) {
         impl.file("formal/KVTrace.tla", purpose = "Enumerate process interruptions and complete replay sequences for two Blood batches."),
         impl.file("formal/kv_trace.py", purpose = "Check all generated traces, deletion and empty-value visibility across repeated restarts."),
         impl.file("pkg/commit/simulation_tests.blood", purpose = "Replay paired disk faults and require witnesses for recovered outcomes."),
-        impl.file("formal/replay.py", purpose = "再生の全ステップが合法で確認済みの接頭辞を保つ。"),
+        impl.file("formal/replay.py", purpose = "Require every replay step to be legal and preserve the acknowledged prefix."),
         impl.file("pkg/host/local_tests.blood", purpose = "Reopen the local host twice across WAL replay and checkpoint rotation. Refuse missing or foreign durable state without reinitializing it. Fail before initializing state if the directory containing the new data root cannot be synced."),
         impl.file("pkg/branches/large_batch_tests.blood", purpose = "Recover one large branch write on disk from the WAL and again from an immutable checkpoint run."),
         impl.file("pkg/commit/store_tests.blood", purpose = "Check uncertain outcomes and recovery after write, sync and head replacement faults in SimDisk."),

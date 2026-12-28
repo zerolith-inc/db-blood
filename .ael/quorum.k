@@ -36,7 +36,7 @@ impl.Bind(ref.flow("replicated_quorum_cases")) {
 
 impl.Bind(ref.invariant("replicated_prefix")) {
     verified_by = [
-        impl.file("formal/Quorum.tla", purpose = "新リーダーと再参加後の履歴に確定済みの全記録を含める。")
+        impl.file("formal/Quorum.tla", purpose = "Include every committed record in the new leader's history and in the history after rejoining.")
     ]
     unverified = [impl.Gap { reason = "Run the three Blood processes with independent WAL directories. Check persistent terms and votes across restart, real transport and sync failures, repeated elections, branch effects and externally recorded client histories." }]
 }
