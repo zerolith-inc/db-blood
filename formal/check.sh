@@ -21,6 +21,7 @@ diff -u vectors/predicates.tsv "$work/predicates.tsv"
 lean -DwarningAsError=true KeyOrder.lean | sed "s/^'KeyOrder/Lean checked KeyOrder: 'KeyOrder/"
 lean -DwarningAsError=true Rewrite.lean
 lean -DwarningAsError=true HistoryWindow.lean
+lean -DwarningAsError=true Compaction.lean
 lean -DwarningAsError=true Changes.lean
 lean -DwarningAsError=true RetainedIndex.lean
 alloy6 exec -q -t none -o "$work/masking" -c '*' Masked.als
