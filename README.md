@@ -31,7 +31,7 @@ blood run
 
 On Linux, the following test creates a temporary database and credentials, connects
 with psql and libpq, and verifies recovery after normal and forced shutdown.
-The two intentional refusals (a second writer and a damaged store) print startup errors.
+The test checks the specific startup errors for a second writer and a damaged store.
 
 ```sh
 nix build
