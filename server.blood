@@ -7,7 +7,7 @@ priv enum Watch { Read, Write, Paused }
 priv enum StartupFailure { Busy, InvalidStore }
 
 priv struct Client {
-    watch: Watch = .Read,
+    watch: Watch = .Read, notified: bool = false,
     fd: i32, pid: u32, login: pgwire.Handshake, session: executor.Session,
     input: std.bytes.Bytes, output: std.bytes.Bytes, waiting: bool = false, closing: bool = false,
 }
@@ -65,10 +65,9 @@ priv fn admit(mut c: Client, verifier: pgwire.Verifier, cancel_only: bool)
     }
 }
 
-priv fn dispatch(mut c: Client, mut e: transactions.Engine, verifier: pgwire.Verifier)
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Random, commit.Events, parser.PgQuery, executor.Pglz }
-    fails { pgwire.Error, std.os.Errno, transactions.Error, branches.Error, commit.Error, std.sys.IoError } {
-    if !c.login.ready() { return admit(mut c, verifier, false)? }
+priv fn dispatch(mut c: Client, mut e: transactions.Engine)
+    needs { std.sys.Clock, std.sys.Fs, commit.Events, parser.PgQuery, executor.Pglz }
+    fails { pgwire.Error, transactions.Error, branches.Error, commit.Error, std.sys.IoError } {
     let now = (std.sys.Clock.wall().ns / 1000000000).to_u64()
     let reply = if c.waiting { c.session.resume(mut e, now)? } else {
         match try pgwire.decode(c.input.view_of()) {
@@ -134,31 +133,38 @@ priv fn close_client(mut c: Client, mut e: transactions.Engine, mut poll: std.sy
 
 priv struct Reserved { client: Client, until: u64 }
 
-// Read even on a timer or listener wakeup. A synchronous Query may have
-// kept a complete CancelRequest waiting in the socket past the deadline.
+// Startup connections are also the cancellation channel. Read them
+// nonblocking even if a poll batch was full or a timer already expired.
+priv fn startup(mut c: Client, verifier: pgwire.Verifier, reserved: bool)
+    -> Option<pgwire.Cancellation> needs { std.sys.Net, std.sys.Random, std.sys.Stdio } {
+    let alive = c.output.len() != 0 || transfer(mut c, false)
+    if alive && c.output.len() == 0 {
+        try { admit(mut c, verifier, reserved)? } catch {
+            _ => {
+                std.sys.Stdio.eprintln("zerolith: startup closed on processing error")
+                alive = false
+            },
+        }
+        if c.login.cancellation() is .Some(request) {
+            c.closing = true
+            return .Some(request)
+        }
+    }
+    // Flush negotiation or 53300 before handing off the descriptor.
+    if alive && c.output.len() != 0 { alive = transfer(mut c, true) }
+    if !alive { c.closing = true; c.output.clear() }
+    .None
+}
+
 priv fn service_reserved(mut slot: Option<Reserved>, queued: bool, verifier: pgwire.Verifier,
     mut clients: Vec<Client>, mut e: transactions.Engine, mut poll: std.sys.Poller)
     needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
     let .Some(r) = std.mem.replace(mut slot, .None) else { return }
-    let alive = r.client.output.len() != 0 || transfer(mut r.client, false)
-    if alive && r.client.output.len() == 0 {
-        try {
-            admit(mut r.client, verifier, true)?
-            if r.client.login.cancellation() is .Some(request) {
-                cancel_wait(mut clients, mut e, mut poll, request)?
-                r.client.closing = true
-            }
-        } catch {
-            _ => {
-                std.sys.Stdio.eprintln("zerolith: reserved startup closed on processing error")
-                alive = false
-            },
-        }
+    if startup(mut r.client, verifier, true) is .Some(request) {
+        cancel_wait(mut clients, mut e, mut poll, request) ?? std.sys.Stdio.eprintln("zerolith: cancellation failed")
     }
-    // Flush negotiation or 53300 before handing off the descriptor.
-    if alive && r.client.output.len() != 0 { alive = transfer(mut r.client, true) }
     let done = r.client.closing && r.client.output.len() == 0
-    if alive && !done && !queued && std.sys.Clock.now() < r.until {
+    if !done && !queued && std.sys.Clock.now() < r.until {
         update_watch(mut r.client, mut poll)?
         slot = .Some(move r)
     } else { close_client(mut r.client, mut e, mut poll) }
@@ -200,6 +206,32 @@ priv fn accept_one(listener: std.os.Fd, mut poll: std.sys.Poller, mut clients: V
     true
 }
 
+// A full batch can hide a ready listener. Coalesce client events until
+// the listener is found or one rotation of the registered sockets ends.
+priv fn poll_clients(mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>,
+    mut clients: Vec<Client>, timeout: u64) -> bool
+    needs { std.sys.Poll } fails { std.sys.IoError } {
+    let incoming = false
+    let delay = timeout
+    for _ in 0..((clients.len() + 1) / std.sys.POLL_BATCH + 1) {
+        let n = std.sys.Poll.wait(mut poll, mut events, .Some(delay))?
+        delay = 0
+        for event in events {
+            if event.token.raw == 0 { incoming = true; continue }
+            for i in 0..clients.len() {
+                if clients[i].pid.to_u64() != event.token.raw { continue }
+                if event.error {
+                    clients[i].closing = true
+                    clients[i].output.clear()
+                } else { clients[i].notified = true }
+                break
+            }
+        }
+        if incoming || n < std.sys.POLL_BATCH { break }
+    }
+    incoming
+}
+
 priv fn serve(path: str, port: u16, file: str)
     needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Random,
         commit.Events, parser.PgQuery, executor.Pglz }
@@ -226,7 +258,8 @@ priv fn serve(path: str, port: u16, file: str)
     let address = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(2130706433), port)
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer std.sys.Signals.close(move signals) ?? ()
-    let listener = std.sys.Net.listen(address, std.sys.ListenOptions {})?
+    let options = std.sys.ListenOptions {}
+    let listener = std.sys.Net.listen(address, options)?
     defer std.sys.Net.close_quiet(move listener)
     std.sys.Net.set_nonblocking(listener, true)?
     let poll = std.sys.Poll.open()?
@@ -237,57 +270,38 @@ priv fn serve(path: str, port: u16, file: str)
     let pid = 1u32
     let retry_at = 0u64
     let events = Vec.with_capacity(std.sys.POLL_BATCH)
+    let remaining = 0u64
     while std.sys.Signals.try_recv(signals)?.is_none() {
         if retry_at != 0 && std.sys.Clock.now() >= retry_at {
             std.sys.Poll.register_fd(mut poll, listener.borrow(), .{ raw: 0 }, std.sys.Interest.of(.Readable))?
             retry_at = 0
         }
-        let _ = std.sys.Poll.wait(mut poll, mut events, .Some(25000000))?
-        let incoming = false
-        for event in events {
-            if event.token.raw == 0 { incoming = true; continue }
-            for i in 0..clients.len() {
-                if clients[i].pid.to_u64() != event.token.raw { continue }
-                // A read-side hangup may accompany the last bytes, including Terminate.
-                let writing = clients[i].watch is .Write
-                if event.error || (!(clients[i].watch is .Paused) && !transfer(mut clients[i], writing)) {
-                    clients[i].closing = true
-                    clients[i].output.clear()
-                }
-                break
-            }
-        }
-        service_reserved(mut slot, incoming, verifier, mut clients, mut local.engine, mut poll)?
-        if incoming {
-            if accept_one(listener, mut poll, mut clients, mut slot, pid)? {
-                pid += 1
-                // Service the new slot before resuming waits or starting more SQL.
-                service_reserved(mut slot, false, verifier, mut clients, mut local.engine, mut poll)?
-            } else {
-                // Do not spin on a readable listener when no file
-                // descriptor is available. Existing SQL keeps running.
+        // One Linux listen queue (including the extra entry at the
+        // backlog boundary) per SQL turn, even under continuous intake.
+        let budget = options.backlog.to_u64() + 1
+        let timeout = if remaining == 0 { 25000000u64 } else { 0u64 }
+        loop {
+            let incoming = poll_clients(mut poll, mut events, mut clients, timeout)?
+            timeout = 0
+            service_reserved(mut slot, incoming && budget > 0, verifier, mut clients, mut local.engine, mut poll)?
+            if !incoming || budget == 0 { break }
+            if !accept_one(listener, mut poll, mut clients, mut slot, pid)? {
+                // Do not spin on a readable listener when out of descriptors.
                 std.sys.Poll.deregister_fd(mut poll, listener.borrow())?
                 retry_at = std.sys.Clock.now() + 25000000
+                break
             }
+            pid += 1
+            budget -= 1
         }
         let i = clients.len()
         while i > 0 {
             i -= 1
-            if clients[i].output.len() == 0 && !clients[i].closing {
-                try {
-                    dispatch(mut clients[i], mut local.engine, verifier)?
-                    if clients[i].login.cancellation() is .Some(request) {
-                        clients[i].closing = true
-                        cancel_wait(mut clients, mut local.engine, mut poll, request)?
-                    }
-                } catch {
-                    commit.Error.Unknown | branches.Error.Unavailable => fail branches.Error.Unavailable,
-                    _ => {
-                        clients[i].closing = true
-                        clients[i].output.clear()
-                        std.sys.Stdio.eprintln("zerolith: session closed on processing error")
-                    },
+            if !clients[i].login.ready() && !clients[i].closing {
+                if startup(mut clients[i], verifier, false) is .Some(request) {
+                    cancel_wait(mut clients, mut local.engine, mut poll, request) ?? std.sys.Stdio.eprintln("zerolith: cancellation failed")
                 }
+                clients[i].notified = false
             }
             if clients[i].closing && clients[i].output.len() == 0 {
                 close_client(mut clients[i], mut local.engine, mut poll)
@@ -295,6 +309,37 @@ priv fn serve(path: str, port: u16, file: str)
             } else {
                 update_watch(mut clients[i], mut poll)?
             }
+        }
+        // Finish a finite round before including newcomers. A single
+        // Query or resume can hold the loop while cancellations arrive.
+        if remaining == 0 || remaining > clients.len() { remaining = clients.len() }
+        while remaining > 0 {
+            remaining -= 1
+            let j = remaining
+            // Read only on the client's turn. A second read could see
+            // FIN before dispatching the Query from the first one.
+            if clients[j].notified && !(clients[j].watch is .Paused) {
+                clients[j].notified = false
+                let writing = clients[j].watch is .Write
+                if !transfer(mut clients[j], writing) {
+                    clients[j].closing = true
+                    clients[j].output.clear()
+                    continue
+                }
+                update_watch(mut clients[j], mut poll)?
+            }
+            if clients[j].closing || !clients[j].login.ready() || clients[j].output.len() != 0 ||
+                (!clients[j].waiting && clients[j].input.len() == 0) { continue }
+            try { dispatch(mut clients[j], mut local.engine)? } catch {
+                commit.Error.Unknown | branches.Error.Unavailable => fail branches.Error.Unavailable,
+                _ => {
+                    clients[j].closing = true
+                    clients[j].output.clear()
+                    std.sys.Stdio.eprintln("zerolith: session closed on processing error")
+                },
+            }
+            update_watch(mut clients[j], mut poll)?
+            break
         }
     }
     if slot is .Some(r) { close_client(mut r.client, mut local.engine, mut poll) }
