@@ -1,0 +1,124 @@
+namespace keys
+
+// The caller selects one compatible index definition and namespace. Neither
+// types nor locator/version suffixes are part of the comparison tuple.
+@derive(Copy, Eq, Show)
+pub enum Kind { Int2, Int4, Bigint, Bytea, TextC }
+
+@derive(Copy, Eq, Show)
+pub enum Nulls { Default, First, Last }
+
+@derive(Copy, Eq, Show)
+pub struct Column {
+    kind: Kind,
+    desc: bool = false,
+    nulls: Nulls = .Default,
+}
+
+@derive(Eq, Show)
+pub enum Value { Null, Int2(i16), Int4(i32), Bigint(i64), Bytea(Vec<u8>), Text(str) }
+
+@derive(Copy, Eq, Show)
+pub enum Error { InvalidKey, Corrupt }
+
+pub struct Decoded {
+    values: Vec<Value>,
+    size: u64,
+}
+
+priv fn Column.null_tag(c: Column) -> u8 {
+    match c.nulls {
+        .Default => if c.desc { 0 } else { 2 },
+        .First => 0,
+        .Last => 2,
+    }
+}
+
+// Flip the sign bit for unsigned comparison. DESC complements the result,
+// so the same XOR mask also recovers the original two's-complement bits.
+priv fn int2_mask(desc: bool) -> u16 { if desc { 0x7fff } else { 0x8000 } }
+priv fn int4_mask(desc: bool) -> u32 { if desc { 0x7fff_ffff } else { 0x8000_0000 } }
+priv fn bigint_mask(desc: bool) -> u64 { if desc { 0x7fff_ffff_ffff_ffff } else { 0x8000_0000_0000_0000 } }
+
+priv fn push_binary(mut out: Vec<u8>, data: [u8], desc: bool) {
+    let mask: u8 = if desc { 255 } else { 0 }
+    for b in data {
+        out.push(1 ^ mask)
+        out.push(b ^ mask)
+    }
+    out.push(mask)
+}
+
+pub fn encode(columns: [Column], values: [Value]) -> Vec<u8> fails { Error } {
+    if columns.len() != values.len() { fail Error.InvalidKey }
+    let out: Vec<u8> = []
+    for i in 0..columns.len() {
+        let c = columns[i]
+        if values[i] is .Null {
+            out.push(c.null_tag())
+            continue
+        }
+        out.push(1)
+        match values[i] {
+            .Int2(n) if c.kind == .Int2 => out.push_u16_be(n.to_u16() ^ int2_mask(c.desc)),
+            .Int4(n) if c.kind == .Int4 => out.push_u32_be(n.to_u32() ^ int4_mask(c.desc)),
+            .Bigint(n) if c.kind == .Bigint => out.push_u64_be(n.to_u64() ^ bigint_mask(c.desc)),
+            .Bytea(data) if c.kind == .Bytea => push_binary(mut out, data, c.desc),
+            .Text(s) if c.kind == .TextC => {
+                if s.contains("\0") { fail Error.InvalidKey }
+                push_binary(mut out, s, c.desc)
+            },
+            _ => fail Error.InvalidKey,
+        }
+    }
+    out
+}
+
+priv fn read_binary(mut r: std.bytes.Reader, desc: bool) -> Vec<u8> fails { Error } {
+    let mask: u8 = if desc { 255 } else { 0 }
+    let data: Vec<u8> = []
+    while r.u8() is .Some(tag) {
+        if tag == mask { return data }
+        if tag != (1 ^ mask) { fail Error.Corrupt }
+        let .Some(b) = r.u8() else { fail Error.Corrupt }
+        data.push(b ^ mask)
+    }
+    fail Error.Corrupt
+}
+
+priv fn read_field(mut r: std.bytes.Reader, c: Column) -> Value fails { Error } {
+    let .Some(tag) = r.u8() else { fail Error.Corrupt }
+    if tag == c.null_tag() { return .Null }
+    if tag != 1 { fail Error.Corrupt }
+    match c.kind {
+        .Int2 => {
+            let .Some(n) = r.u16_be() else { fail Error.Corrupt }
+            .Int2((n ^ int2_mask(c.desc)).to_i16())
+        },
+        .Int4 => {
+            let .Some(n) = r.u32_be() else { fail Error.Corrupt }
+            .Int4((n ^ int4_mask(c.desc)).to_i32())
+        },
+        .Bigint => {
+            let .Some(n) = r.u64_be() else { fail Error.Corrupt }
+            .Bigint((n ^ bigint_mask(c.desc)).to_i64())
+        },
+        .Bytea => .Bytea(read_binary(mut r, c.desc)?),
+        .TextC => {
+            let data = read_binary(mut r, c.desc)?
+            let .Ok(s) = try std.bytes.Bytes.from_vec(move data).into_str() else { fail Error.Corrupt }
+            if s.contains("\0") { fail Error.Corrupt }
+            .Text(s)
+        },
+    }
+}
+
+// Only consume the requested leading columns. data[size..] belongs to the caller.
+pub fn decode(columns: [Column], data: [u8]) -> Decoded fails { Error } {
+    let r = std.bytes.Reader.new(data)
+    let values: Vec<Value> = []
+    for c in columns {
+        values.push(read_field(mut r, c)?)
+    }
+    .{ values, size: r.pos() }
+}
