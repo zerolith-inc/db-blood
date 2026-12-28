@@ -17,6 +17,7 @@ ael.Flow("replicated_quorum_cases") {
         ael.Step(ref.component("commit").operation("failover")) { action = "Isolate leader 1 after a majority sync. Require 2 and 3 to recover that exact prefix and refuse new successes from 1." },
         ael.Step(ref.component("commit").operation("publish")) { action = "Withhold one vote, then sync on two distinct current members. Require no premature success and one atomic publication." },
         ael.Step(ref.component("storage").operation("journal_replay")) { action = "Keep an unagreed tail on only the old member. Reopen against the new majority and never infer commitment from those bytes alone." },
+        "In the serialized disk path, bind each WAL directory to one of three fixed IDs in the same tenant and database. Persist one candidate per epoch. Before publishing the adopted log require two current voters to synchronize it. Keep the last publication readable on that pair while a longer proposal is tentative. Select by accepted epoch before length, require prefix compatibility within an epoch, and replace even an equally long conflicting old suffix. Replay the published database journal including parent, fork and child edits.",
         "Start empty on main. Submit A and B in order on leader 1, then C on replacement 2. Use separate append-only effects so the ordered identities remain visible. Repeat with a fork, its retention pin and a child commit. Pause object uploads.",
         "Stop at each replica synchronization, at majority agreement, after atomic publication and after sending success. Delay or drop replies. A single durable copy cannot justify success. Two distinct durable votes for the same ordered batch under current authority suffice for durability. Require publication before success.",
         "Isolate 1. Delay old requests and duplicate votes across the election, including after process restart. A replica that persisted a higher epoch must reject older writes. A single reachable member must never authorize success or a fresh read. Do not count S3, cached votes or retransmissions as extra replicas.",
@@ -39,6 +40,9 @@ impl.Bind(ref.flow("replicated_quorum_cases")) {
 
 impl.Bind(ref.invariant("replicated_prefix")) {
     verified_by = [
+        impl.file("formal/ReplicatedPrefix.lean", purpose = "Prefer the newer accepted epoch, preserve comparable same-epoch inputs and exclude equal-length conflicts from prefix agreement."),
+        impl.file("pkg/replication/handoff_tests.blood", purpose = "Check serialized Blood votes, fencing after reopen, publication and AC versus ABC on three native directories."),
+        impl.file("pkg/replication/branch_tests.blood", purpose = "Recover the published journal through the branch database and check parent and child effects."),
         impl.file("formal/Quorum.tla", purpose = "新リーダーと再参加後の履歴に確定済みの全記録を含める。"),
         impl.file("formal/Handoff.tla", purpose = "Preserve A or AB across restart of the intersecting voter, then reconcile the old WAL to AC or ABC.")
     ]
