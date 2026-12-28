@@ -25,7 +25,7 @@ pub enum State { Idle, InTrans, InError }
 @derive(Eq, Show)
 pub struct Reply { results: Vec<Output>, state: State, waiting: bool = false }
 
-priv struct Pending { statements: Vec<parser.Statement>, path: Path, at: u64 }
+priv struct Pending { sql: str, statements: Vec<parser.Located>, path: Path, at: u64 }
 pub struct Session {
     priv branch: u64,
     priv tx: u64,
@@ -57,12 +57,16 @@ pub fn Session.execute(mut s: Session, mut e: transactions.Engine, now: u64, sql
     needs { std.sys.Fs, commit.Events, parser.PgQuery }
     fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
     if s.pending.is_some() { fail transactions.Error.Invalid }
-    let statements = match try parser.batch(sql) {
+    let statements = match try parser.located(sql) {
         .Ok(batch) => batch,
         .Err(error) => {
             reject(mut s, mut e)?
             let diag: Diagnostic = match error {
-                .Syntax { position, .. } => .{ code: "42601", position },
+                .Syntax { message, position } => {
+                    // The pinned parser exposes only its untranslated diagnostic.
+                    let encoding = message.starts_with("invalid byte sequence for encoding ")
+                    .{ code: if encoding { "22021" } else { "42601" }, position }
+                },
                 .InvalidInput => .{ code: "22021" },
                 .InvalidResult => .{ code: "XX000" },
             }
@@ -70,7 +74,7 @@ pub fn Session.execute(mut s: Session, mut e: transactions.Engine, now: u64, sql
         },
     }
     if statements.is_empty() { return .{ results: [.Empty], state: s.state } }
-    run(mut s, mut e, now, .{ statements, path: path.clone(), at: 0 })?
+    run(mut s, mut e, now, .{ sql: sql.clone(), statements, path: path.clone(), at: 0 })?
 }
 
 // Prefix results are delivered only once. Resume the exact statement
@@ -95,7 +99,7 @@ priv fn run(mut s: Session, mut e: transactions.Engine, now: u64, batch: Pending
     fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
     let results: Vec<Output> = []
     for i in batch.at..batch.statements.len() {
-        let stmt = batch.statements[i]
+        let stmt = batch.statements[i].statement
         if stmt is .Rollback || stmt is .Commit {
             if stmt is .Rollback || s.state is .InError {
                 s.disconnect(mut e)?
@@ -116,9 +120,9 @@ priv fn run(mut s: Session, mut e: transactions.Engine, now: u64, batch: Pending
             results.push(.Command("BEGIN"))
             continue
         }
-        let answer: Option<Output> = try { execute_one(mut e, s.tx, now, stmt, batch.path)? } catch {
+        let answer: Option<Output> = try { execute_one(mut e, s.tx, now, stmt, batch.statements[i].at, batch.path)? } catch {
             Diagnostic { code, schema, table, column, constraint, position } =>
-                .Some(.Failure(.{ code, schema, table, column, constraint, position })),
+                .Some(.Failure(.{ code, schema, table, column, constraint, position: parser.character_position(batch.sql, position) })),
             transactions.Error.LockUnavailable => .Some(.Failure(.{ code: "55P03" })),
             transactions.Error.Deadlock => .Some(.Failure(.{ code: "40P01" })),
             catalog.Error.Invalid => .Some(.Failure(.{ code: "XX000" })),
@@ -126,7 +130,7 @@ priv fn run(mut s: Session, mut e: transactions.Engine, now: u64, batch: Pending
             _ => ?,
         }
         let .Some(output) = answer else {
-            s.pending = .Some(.{ statements: batch.statements.clone(), path: batch.path.clone(), at: i })
+            s.pending = .Some(.{ sql: batch.sql.clone(), statements: batch.statements.clone(), path: batch.path.clone(), at: i })
             return .{ results, state: s.state, waiting: true }
         }
         let failed = output is .Failure(_)
