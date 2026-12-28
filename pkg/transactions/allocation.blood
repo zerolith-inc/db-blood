@@ -1,0 +1,58 @@
+namespace transactions
+
+// A range belongs to one SQL statement. It is private until that
+// transaction publishes the rows. The order of commits may differ from
+// the order in which sessions obtained their ranges.
+priv struct Reservation { key: Vec<u8>, start: u64, end: u64 }
+
+priv fn high_water(db: branches.Database, branch: u64, key: Vec<u8>) -> u64 fails { branches.Error } {
+    let .Some(bytes) = db.latest(branch, key)? else { return 0 }
+    let reader = std.bytes.Reader.new(bytes)
+    let .Some(value) = reader.u64_be() else { fail branches.Error.Corrupt }
+    if !reader.is_empty() { fail branches.Error.Corrupt }
+    value
+}
+
+pub fn Engine.reserve_range(mut e: Engine, id: u64, key: Vec<u8>, count: u64)
+    -> Option<u64> fails { Error, branches.Error } {
+    let i = require_state(e, id, true)?
+    if count == 0 || e.active[i].read_only { fail Error.Invalid }
+    // A direct edit and a reservation cannot both determine the published
+    // value. Other transactions may reserve concurrently, but an ordinary
+    // writer must finish before we read the committed high-water mark.
+    if last_edit(e.active[i], key, e.active[i].edits.len()).is_some() { fail Error.Invalid }
+    if fixed(e.active[i].level) {
+        // A fixed snapshot cannot order an allocation after a concurrent
+        // writer while retaining earlier predicate reads. Reuse lock's
+        // version check and serializable dependency tracking.
+        if e.lock(id, key, .Wait)? is .Waiting { fail Error.Waiting }
+        e.active[i].locked = .None
+    } else if acquire_row(mut e, i, key, .Share, .Wait)? is .Waiting { fail Error.Waiting }
+    let branch = e.active[i].branch
+    let start = high_water(e.db, branch, key)?
+    for tx in e.active {
+        if tx.branch != branch { continue }
+        for j in 0..tx.ranges.len() {
+            let r = tx.ranges[j]
+            if r.key != key { continue }
+            if tx.id == id && j >= tx.prior_ranges {
+                if r.end - r.start != count { fail Error.Invalid }
+                return .Some(r.start)
+            }
+            if r.end > start { start = r.end }
+        }
+    }
+    if count > std.u64.MAX - start { return .None }
+    e.active[i].ranges.push(.{ key: key.clone(), start, end: start + count })
+    .Some(start)
+}
+
+priv fn publish_ranges(db: branches.Database, tx: Transaction, mut changes: Vec<types.Change>)
+    fails { branches.Error } {
+    for r in tx.ranges {
+        if r.end <= high_water(db, tx.branch, r.key)? { continue }
+        let value: Vec<u8> = []
+        value.push_u64_be(r.end)
+        changes.push(.{ key: r.key.clone(), value: .Some(value) })
+    }
+}

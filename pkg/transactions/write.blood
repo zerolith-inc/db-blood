@@ -3,34 +3,26 @@ namespace transactions
 @derive(Eq, Show)
 pub enum Row { Locked(Option<Vec<u8>>), Waiting, Skipped }
 
-// A waiter resumes with the same key. The executor evaluates the
-// predicate and update expression on the returned row, never on the
-// candidate read before a wait. Ordinary scans keep their original cut.
-pub fn Engine.lock(mut e: Engine, id: u64, key: Vec<u8>, policy: locks.Policy)
-    -> Row fails { Error, branches.Error } {
-    let i = index(e, id)?
-    if e.active[i].failed { fail .Failed }
-    if !e.active[i].executing { fail Error.Invalid }
+// Reservations and writes share one row queue. A retry must preserve the
+// requested mode, including when the same bytes are used as a raw KV key.
+priv fn acquire_row(mut e: Engine, i: u64, key: Vec<u8>, mode: locks.Mode, policy: locks.Policy)
+    -> locks.Outcome fails { Error, branches.Error } {
+    let id = e.active[i].id
     if e.active[i].waiting is .Some(pending) {
-        if pending != key || !(policy is .Wait) { fail Error.Invalid }
-    }
-    if e.active[i].read_only {
-        e.reject(id)?
-        fail .ReadOnly
+        let (target, requested) = pending
+        if key != target || mode != requested || !(policy is .Wait) { fail Error.Invalid }
     }
     let branch = e.active[i].branch
     if (try e.db.head(branch)) is .Err(err) {
         e.reject(id)?
         fail err
     }
-    e.active[i].locked = .None
+    if mode is .Update { e.active[i].locked = .None }
     let scope_id = current_scope(e.active[i])
-    match e.manager.acquire_in(id, branch, key, .Update, policy, scope_id) {
-        .Waiting => {
-            e.active[i].waiting = .Some(key.clone())
-            return .Waiting
-        },
-        .Skipped => return .Skipped,
+    let outcome = e.manager.acquire_in(id, branch, key, mode, policy, scope_id)
+    match outcome {
+        .Waiting => e.active[i].waiting = .Some((key.clone(), mode)),
+        .Skipped => {},
         .Unavailable => {
             e.reject(id)?
             fail .LockUnavailable
@@ -41,6 +33,27 @@ pub fn Engine.lock(mut e: Engine, id: u64, key: Vec<u8>, policy: locks.Policy)
         },
         .Granted => e.active[i].waiting = .None,
     }
+    outcome
+}
+
+// A waiter resumes with the same key. The executor evaluates the
+// predicate and update expression on the returned row, never on the
+// candidate read before a wait. Ordinary scans keep their original cut.
+pub fn Engine.lock(mut e: Engine, id: u64, key: Vec<u8>, policy: locks.Policy)
+    -> Row fails { Error, branches.Error } {
+    let i = index(e, id)?
+    if e.active[i].failed { fail .Failed }
+    if !e.active[i].executing { fail Error.Invalid }
+    if e.active[i].read_only {
+        e.reject(id)?
+        fail .ReadOnly
+    }
+    match acquire_row(mut e, i, key, .Update, policy)? {
+        .Waiting => return .Waiting,
+        .Skipped => return .Skipped,
+        _ => {},
+    }
+    let branch = e.active[i].branch
     if fixed(e.active[i].level) && e.db.changed(branch, e.active[i].reader, key, successor(key))? {
         e.reject(id)?
         fail .Serialization
@@ -60,7 +73,47 @@ pub fn Engine.stage(mut e: Engine, id: u64, change: types.Change) fails { Error 
     let i = require_state(e, id, true)?
     let .Some(key) = e.active[i].locked else { fail .Invalid }
     if key != change.key { fail .Invalid }
+    for r in e.active[i].ranges {
+        if r.key == key { fail Error.Invalid }
+    }
     e.manager.written(id, e.active[i].branch, key, current_scope(e.active[i]))
     e.active[i].edits.push(change.clone())
     e.active[i].locked = .None
+}
+
+// Acquire the relation before opening the statement reader. A caller
+// blocked by DDL must bind to the schema that survives the wait.
+pub fn Engine.relation(mut e: Engine, id: u64, key: Vec<u8>, mode: locks.Mode) -> bool
+    fails { Error, branches.Error } {
+    let i = index(e, id)?
+    if e.active[i].failed { fail .Failed }
+    if e.active[i].executing { fail Error.Invalid }
+    if mode is .KeyShare || mode is .Share || mode is .NoKeyUpdate || mode is .Update { fail Error.Invalid }
+    if e.active[i].relation is .Some(pending) {
+        let (target, requested) = pending
+        if key != target || mode != requested { fail Error.Invalid }
+    }
+    let branch = e.active[i].branch
+    let _ = e.db.head(branch)?
+    match e.manager.acquire_in(id, branch, key, mode, .Wait, current_scope(e.active[i])) {
+        .Granted => { e.active[i].relation = .None; true },
+        .Waiting => { e.active[i].relation = .Some((key.clone(), mode)); false },
+        .Deadlock => { e.reject(id)?; fail Error.Deadlock },
+        _ => fail Error.Invalid,
+    }
+}
+
+// Retry the contested key first. Keep the reader and acquired locks,
+// discarding only staged changes from this unfinished statement. This
+// permits deterministic SQL commands to rebuild from the same candidates.
+pub fn Engine.resume_write(mut e: Engine, id: u64) -> bool fails { Error, branches.Error } {
+    let i = index(e, id)?
+    let .Some((key, mode)) = e.active[i].waiting.clone() else { return false }
+    if mode is .Share {
+        if acquire_row(mut e, i, key, mode, .Wait)? is .Waiting { fail Error.Waiting }
+    } else if e.lock(id, key, .Wait)? is .Waiting { fail Error.Waiting }
+    let prior = e.active[i].prior
+    e.active[i].edits.truncate(prior)
+    e.active[i].locked = .None
+    true
 }
