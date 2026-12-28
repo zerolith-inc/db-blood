@@ -189,10 +189,10 @@ Multiple result codes must match the number of result columns or Bind returns
 result columns avoid that error.
 
 **Visibility and recovery.** Flush exposes responses while writes stay private.
-A successful implicit Sync publishes them. After an error, the server discards
-requests through Sync. Direct Session calls also discard queued requests
-after an extended error. They return no results or parameter metadata
-until Sync, including for a queued Simple Query or ROLLBACK.
+A successful implicit Sync publishes them. After an extended error, the
+server and direct Session calls discard queued requests through Sync.
+This includes target rejection on resume. Even a queued Simple Query
+or ROLLBACK returns no results or parameter metadata.
 In a failed explicit transaction Sync reports `E` and the session
 rejects further writes. A previously bound COMMIT or ROLLBACK cannot end the
 failed block. After a Parse error its Execute gives `25P02`. After numeric
@@ -237,8 +237,10 @@ before Sync.
 
 Once an implicit command executes, even a SELECT, Blood rejects a switch
 to a well-formed Query with `0A000` in both the server and the Session API.
-The server discards work through Sync. Rebinding does not clear this
-restriction. PostgreSQL 18.7 reports T then I for an INSERT via Simple Query
+Rebinding before the switch cannot bypass this check. The rejection rolls
+back the unit and returns idle immediately. Another Query can run before
+Sync, which reports idle again. PostgreSQL 18.7 reports T then I for an INSERT
+via Simple Query
 and fails the next Parse with `XX000`. If the client instead tries Bind first
 after Sync, both servers report `26000`. The well-formed Query removed the
 unnamed statement at entry. Neither server publishes the writes.

@@ -679,14 +679,23 @@ def mixed_boundaries(exchange, observer, oid, reference):
     # Probe Bind first in a separate cycle. PostgreSQL's next Parse has
     # its own failure mode, checked independently below.
     exchange(run(insert) + flush, parsed, bound, complete("INSERT 0 1"))
-    switch = query("INSERT INTO cycles VALUES(5)") + sync
+    switch = query("INSERT INTO cycles VALUES(5)")
+    rejected = b"E", [b"C0A000"]
     if reference:
-        exchange(switch, complete("INSERT 0 1"), active, idle)
+        exchange(switch + sync, complete("INSERT 0 1"), active, idle)
     else:
-        exchange(switch, (b"E", [b"C0A000"]), idle)
+        exchange(switch + sync, rejected, idle, idle)
     exchange(bind + sync, (b"E", [b"C26000"]), idle)
     execute(observer, lookup, absent)
     execute(observer, "SELECT * FROM cycles WHERE k=5", absent)
+
+    if not reference:
+        exchange(run(insert) + flush, parsed, bound, complete("INSERT 0 1"))
+        exchange(switch, rejected, idle)
+        exchange(query(lookup), *selected, idle)
+        execute(observer, lookup, absent)
+        execute(observer, "SELECT * FROM cycles WHERE k=5", absent)
+        exchange(sync, idle)
 
     # An implicit Execute needs Sync even after replacing its portal.
     for prefix, expected in [
@@ -698,15 +707,16 @@ def mixed_boundaries(exchange, observer, oid, reference):
         exchange(run("COMMIT") + flush, parsed, bound, complete("COMMIT"))
         exchange(prefix + flush, *expected)
         execute(observer, lookup, absent)
-        switch = query("INSERT INTO cycles VALUES(5)") + sync
         if reference:
             # PostgreSQL 18.7 leaves the transaction in STARTED and fails the next Parse.
-            exchange(switch, complete("INSERT 0 1"), active, idle)
+            exchange(switch, complete("INSERT 0 1"), active)
+            exchange(sync, idle)
             execute(observer, lookup, absent)
             execute(observer, "SELECT * FROM cycles WHERE k=5", absent)
             exchange(run(insert) + sync, (b"E", [b"CXX000"]), idle)
         else:
-            exchange(switch, (b"E", [b"C0A000"]), idle)
+            exchange(switch, rejected, idle)
+            exchange(sync, idle)
         execute(observer, "SELECT * FROM cycles WHERE k=5", absent)
         execute(observer, lookup, absent)
         exchange(run(lookup) + sync, parsed, bound, complete("SELECT 0"), idle)
@@ -990,5 +1000,5 @@ if __name__ == "__main__":
             with local["running"](sys.argv[1], data, port) as (_, conn):
                 check_committed(conn.pgconn, committed)
             print("Blood: unnamed extended cycles matched.")
-            print("Known difference after implicit Execute: Blood rejects Simple Query with 0A000 through Sync. "
+            print("Known difference after implicit Execute: Blood rejects Simple Query with 0A000 and I before Sync, then I. "
                   "PostgreSQL 18.7 reports T, I and XX000 at the next Parse.")

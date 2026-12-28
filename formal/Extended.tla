@@ -23,10 +23,9 @@ Read == /\ ~discard /\ block = "analysis"
         /\ UNCHANGED <<discard, committed, staged>>
 
 \* Model an empty Simple Query. Check actual INSERT publication on the wire.
-Simple == /\ ~discard /\ block \in {"analysis", "implicit"}
-          /\ discard' = (block = "implicit")
-          /\ block' = IF discard' THEN "implicit" ELSE "idle"
-          /\ event' = "simple" /\ UNCHANGED <<committed, staged>>
+Simple == /\ ~discard /\ block \in {"idle", "analysis", "implicit"}
+          /\ block' = "idle" /\ staged' = committed
+          /\ event' = "simple" /\ UNCHANGED <<committed, discard>>
 
 Write == /\ ~discard /\ block # "failed"
          /\ block' = IF block \in {"idle", "analysis"} THEN "implicit" ELSE block
@@ -85,7 +84,6 @@ FailedSync == [][event' = "sync_error" =>
 PendingWrite == [][event' \in {"flush", "emptyParse", "simpleSet"} =>
                      UNCHANGED <<block, discard, committed, staged>>]_vars
 SimpleBoundary == [][event' = "simple" =>
-                      IF block = "analysis" THEN block' = "idle" /\ ~discard'
-                      ELSE discard' /\ block' = "implicit"]_vars
+                      block' = "idle" /\ ~discard' /\ committed' = committed /\ staged' = committed]_vars
 IdleIsClean == block \in {"idle", "analysis"} => ~discard /\ committed = staged
 =========================================================================
