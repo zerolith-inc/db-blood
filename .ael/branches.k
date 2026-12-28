@@ -145,6 +145,7 @@ impl.Bind(ref.component("branches")) {
 
 impl.Bind(ref.invariant("historical_views")) {
     verified_by = [
+        impl.file("pkg/executor/history_error_tests.blood", purpose = "Resolve DML and locking SELECT against the acquired schema after live DDL. Reject before any scan or publication even while the live relation is locked."),
         impl.file("pkg/executor/history_tests.blood", purpose = "Read the original SQL schema, rows and index after live DDL, rollback, collection and restart. Deny writes and row locks and release the reader only at disconnect."),
         impl.file("formal/local_workspace.py", purpose = "Replay the pinned demo and divergent SQL vectors over psql and the release CLI. Compare both sides and all three cuts after parent retirement and two process kills."),
         impl.file("formal/HistoryClock.tla", purpose = "Order explicit history selection, clock correction, restart and a new branch deadline installed after admission."),
