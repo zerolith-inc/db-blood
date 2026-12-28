@@ -1,0 +1,330 @@
+namespace locks
+
+@derive(Eq)
+priv struct Request { owner: u64, branch: u64, key: Vec<u8>, mode: Mode }
+priv struct Grant { request: Request, scope_id: u64, released: bool = false, written: bool = false }
+
+// A nonzero mark identifies the grant within its owner's acquisition log.
+// Zero waits for the top-level transaction even if the grant is rolled back.
+@derive(Copy)
+priv struct Xid { owner: u64, mark: u64 }
+@derive(Copy)
+priv struct Assignment { owner: u64, scope_id: u64 }
+priv struct Wait { request: Request, xid: Option<Xid> }
+
+pub struct Manager {
+    priv held: Vec<Grant>,
+    priv queue: Vec<Wait>,
+    priv assignments: Vec<Assignment>,
+}
+
+pub fn Manager.new() -> Manager {
+    Manager { held: [], queue: [], assignments: [] }
+}
+
+// Grants are in acquisition order. Count only this owner's entries so
+// unrelated releases cannot invalidate a savepoint. A first write after a lock
+// is logged separately so rollback can restore the lock-only state.
+pub fn Manager.mark(m: Manager, owner: u64) -> u64 {
+    let count = 0u64
+    for grant in m.held {
+        if grant.request.owner == owner { count += 1 }
+    }
+    count
+}
+
+// For an exclusive lock the original tuple can have both a locker and
+// an updater. Keep the first of each and wait on the older scope. Later
+// updates affect private successors, not the contested tuple.
+pub fn Manager.written(mut m: Manager, owner: u64, branch: u64, key: Vec<u8>, scope_id: u64) {
+    let request = Request { owner, branch, key: key.clone(), mode: .Update }
+    for grant in m.held {
+        if grant.request == request && grant.written { return }
+    }
+    assign(mut m, owner, scope_id)
+    m.held.push(.{ request: move request, scope_id, written: true })
+}
+
+pub fn Manager.release(mut m: Manager, owner: u64, mark: u64) {
+    let count = 0u64
+    for i in 0..m.held.len() {
+        if m.held[i].request.owner != owner { continue }
+        count += 1
+        if count > mark { m.held[i].released = true }
+    }
+    for i in 0..m.queue.len() {
+        if m.queue[i].xid is .Some(xid) && xid.owner == owner && xid.mark > mark {
+            m.queue[i].xid = .Some(.{ owner, mark: 0 })
+        }
+    }
+}
+
+pub fn Manager.rollback(mut m: Manager, owner: u64, mark: u64) {
+    m.queue.retain { waiter => waiter.request.owner != owner }
+    let count = 0u64
+    m.held.retain { grant =>
+        if grant.request.owner == owner { count += 1 }
+        grant.request.owner != owner || count <= mark
+    }
+    for i in 0..m.queue.len() {
+        if m.queue[i].xid is .Some(xid) && xid.owner == owner && xid.mark > mark {
+            m.queue[i].xid = .None
+        }
+    }
+}
+
+// Ending an XID wakes the first waiter. Its place in the tuple queue
+// survives even if an earlier ROLLBACK TO already removed the grant.
+pub fn Manager.finish(mut m: Manager, owner: u64) {
+    m.rollback(owner, 0)
+    m.assignments.retain { item => item.owner != owner }
+    for i in 0..m.queue.len() {
+        if m.queue[i].xid is .Some(xid) && xid.owner == owner { m.queue[i].xid = .None }
+    }
+}
+
+priv fn conflicts(a: Request, b: Request) -> bool {
+    if a.owner == b.owner || a.branch != b.branch || a.key != b.key { return false }
+    let (bit, _) = masks(a.mode)
+    let (_, blocked) = masks(b.mode)
+    (bit & blocked) != 0
+}
+
+// Keep retries in place. An upgrade goes ahead of the first waiter
+// blocked by the owner's current grants, avoiding a cycle on its own lock.
+priv fn position(m: Manager, request: Request) -> u64 {
+    for i in 0..m.queue.len() {
+        if m.queue[i].request.owner == request.owner { return i }
+    }
+    for i in 0..m.queue.len() {
+        if !conflicts(request, m.queue[i].request) { continue }
+        for grant in m.held {
+            if grant.request.owner == request.owner && conflicts(grant.request, m.queue[i].request) { return i }
+        }
+    }
+    m.queue.len()
+}
+
+priv fn row(mode: Mode) -> bool {
+    mode is .KeyShare || mode is .Share || mode is .NoKeyUpdate || mode is .Update
+}
+
+// On rows the first compatible requests own the tuple lock. Cancellation
+// promotes the next eligible waiter without changing the remaining order.
+priv fn queued_behind(m: Manager, request: Request, at: u64) -> bool {
+    for i in 0..at {
+        if conflicts(request, m.queue[i].request) { return true }
+    }
+    false
+}
+
+// A transaction keeps its XID until finish, even when it rolls back
+// its first row lock. A child's first assignment also assigns its as
+// yet unassigned ancestors. Scope IDs increase on entry and restart.
+priv fn assigned(m: Manager, owner: u64, scope_id: u64) -> u64 {
+    for i in 0..m.assignments.len() {
+        let item = m.assignments[i]
+        if item.owner == owner && item.scope_id >= scope_id { return i }
+    }
+    m.assignments.len()
+}
+
+priv fn assign(mut m: Manager, owner: u64, scope_id: u64) {
+    if assigned(m, owner, scope_id) == m.assignments.len() {
+        m.assignments.push(.{ owner, scope_id })
+    }
+}
+
+// Only the earliest conflicting member is a live XID dependency.
+// Break ties within the same assignment by enclosing scope first.
+priv fn target(m: Manager, request: Request) -> Option<Xid> {
+    let selected = m.held.len()
+    let earliest = m.assignments.len()
+    for i in 0..m.held.len() {
+        if !conflicts(request, m.held[i].request) { continue }
+        let order = assigned(m, m.held[i].request.owner, m.held[i].scope_id)
+        if order < earliest || (order == earliest && m.held[i].scope_id < m.held[selected].scope_id) {
+            selected = i
+            earliest = order
+        }
+    }
+    if selected == m.held.len() { return .None }
+    let owner = m.held[selected].request.owner
+    let mark = 0u64
+    if !m.held[selected].released {
+        for i in 0..(selected + 1) {
+            if m.held[i].request.owner == owner { mark += 1 }
+        }
+    }
+    .Some(.{ owner, mark })
+}
+
+priv fn same_table(a: Request, b: Request) -> bool {
+    !row(a.mode) && !row(b.mode) && a.branch == b.branch && a.key == b.key
+}
+
+@derive(Copy)
+priv struct Path { owner: u64, table: Option<u64> = .None }
+@derive(Copy)
+priv enum Cycle { Clear, Hard, Table(u64) }
+
+priv fn follow(m: Manager, i: u64, path: Path, omitted: Vec<u64>, mut pending: Vec<Path>) {
+    let request = m.queue[i].request
+    let table = path.table
+    if row(request.mode) {
+        // A queued writer cannot inspect replacement grants until it
+        // owns the tuple. While asleep its sole dependency is the XID.
+        if m.queue[i].xid is .Some(x) {
+            pending.push(.{ owner: x.owner, table })
+            return
+        }
+        if !queued_behind(m, request, i) {
+            if target(m, request) is .Some(x) { pending.push(.{ owner: x.owner, table }) }
+            return
+        }
+    } else {
+        for grant in m.held {
+            if conflicts(request, grant.request) {
+                pending.push(.{ owner: grant.request.owner, table })
+            }
+        }
+        for k in omitted {
+            if same_table(request, m.queue[k].request) { return }
+        }
+        if table.is_none() { table = .Some(i) }
+    }
+    for j in 0..i {
+        if conflicts(request, m.queue[j].request) {
+            pending.push(.{ owner: m.queue[j].request.owner, table })
+        }
+    }
+}
+
+// Follow live waits breadth first. Carry the first reversible edge along
+// each path so the shortest cycle picks a specific table, even if a
+// longer path goes through other queues. Tuple order stays fixed.
+priv fn walk(m: Manager, start: u64, omitted: Vec<u64>) -> (std.BTreeSet<u64>, Cycle) {
+    let visited: std.BTreeSet<u64> = std.BTreeSet.new()
+    let pending: Vec<Path> = [.{ owner: start }]
+    let next = 0u64
+    while next < pending.len() {
+        let path = pending[next]
+        next += 1
+        if next > 1 && path.owner == start {
+            if path.table is .Some(i) { return (move visited, .Table(i)) }
+            return (move visited, .Hard)
+        }
+        if !visited.insert(path.owner) { continue }
+        for i in 0..m.queue.len() {
+            if m.queue[i].request.owner != path.owner { continue }
+            follow(m, i, path, omitted, mut pending)
+            break
+        }
+    }
+    (move visited, .Clear)
+}
+
+// Restore a table's queue subject to all paths outside it. Fill from
+// the back, picking the latest waiter no other remaining waiter needs.
+// Only swap slots belonging to this table.
+priv fn restore(mut m: Manager, at: u64, omitted: Vec<u64>) {
+    let slots: Vec<u64> = []
+    let needs: Vec<std.BTreeSet<u64>> = []
+    for i in 0..m.queue.len() {
+        if !same_table(m.queue[at].request, m.queue[i].request) { continue }
+        slots.push(i)
+        let (reachable, _) = walk(m, m.queue[i].request.owner, omitted)
+        needs.push(move reachable)
+    }
+    let end = slots.len()
+    while end > 1 {
+        let pick = end
+        while pick > 0 {
+            pick -= 1
+            let owner = m.queue[slots[pick]].request.owner
+            let needed = for j in 0..end {
+                if j != pick && needs[j].contains(owner) { break true }
+            } else { false }
+            if !needed { break }
+        }
+        end -= 1
+        while pick < end {
+            m.queue.swap(slots[pick], slots[pick + 1])
+            needs.swap(pick, pick + 1)
+            pick += 1
+        }
+    }
+}
+
+// Temporarily exclude only table queue edges on a witnessed cycle.
+// A remaining hard cycle rejects the requester without changing order.
+// Reintroduce the affected queues in reverse so each sees every order
+// already fixed. An unchanged feasible queue retains its original order.
+priv fn resolve(mut m: Manager, owner: u64) -> bool {
+    let omitted: Vec<u64> = []
+    loop {
+        let (_, cycle) = walk(m, owner, omitted)
+        match cycle {
+            .Hard => return false,
+            .Clear => break,
+            .Table(at) => omitted.push(at),
+        }
+    }
+    while !omitted.is_empty() {
+        let last = omitted.len() - 1
+        restore(mut m, omitted[last], omitted)
+        omitted.truncate(last)
+    }
+    true
+}
+
+// An owner has at most one outstanding request. Retry it with identical
+// arguments until granted or cancel it with rollback. The caller must
+// roll back the victim's grants after Deadlock.
+pub fn Manager.acquire(mut m: Manager, owner: u64, branch: u64, key: Vec<u8>, mode: Mode, policy: Policy) -> Outcome {
+    m.acquire_in(owner, branch, key, mode, policy, 0)
+}
+
+pub fn Manager.acquire_in(mut m: Manager, owner: u64, branch: u64, key: Vec<u8>, mode: Mode, policy: Policy, scope_id: u64) -> Outcome {
+    let request = Request { owner, branch, key: key.clone(), mode }
+    let contested = false
+    for grant in m.held {
+        if grant.request == request { return .Granted }
+        // A weaker row request reuses the existing acquisition, including
+        // its original scope. Table modes have independent lifetimes.
+        if row(mode) && row(grant.request.mode) && owner == grant.request.owner
+            && branch == grant.request.branch && key == grant.request.key {
+            let (_, held) = masks(grant.request.mode)
+            let (_, wanted) = masks(mode)
+            if (held & wanted) == wanted { return .Granted }
+        }
+        if conflicts(request, grant.request) { contested = true }
+    }
+    let at = position(m, request)
+    let retry = at < m.queue.len() && m.queue[at].request.owner == owner
+    let xid: Option<Xid> = .None
+    if retry { xid = m.queue[at].xid }
+    // Only a conflict sends a fresh caller to the tuple queue. Once in
+    // it, retries keep their place, including on a restored row.
+    let ahead = queued_behind(m, request, at)
+    if row(mode) && !ahead && xid.is_none() && contested { xid = target(m, request) }
+    if !contested && xid.is_none() && (!ahead || (row(mode) && !retry)) {
+        m.queue.retain { waiter => waiter.request.owner != owner }
+        if row(mode) { assign(mut m, owner, scope_id) }
+        m.held.push(.{ request: move request, scope_id })
+        return .Granted
+    }
+    if policy is .Nowait { return .Unavailable }
+    if policy is .Skip { return .Skipped }
+    if retry {
+        m.queue[at].xid = xid
+    } else {
+        let inserted = try m.queue.insert(at, Wait { request: move request, xid })
+        assert inserted is .Ok(_)
+    }
+    if !resolve(mut m, owner) {
+        m.queue.retain { waiter => waiter.request.owner != owner }
+        return .Deadlock
+    }
+    .Waiting
+}

@@ -46,15 +46,58 @@ python3 -I wake.py
 python3 -I register.py
 
 # Keep TLC state, crash traces and generated modules out of the checkout.
-for model in Visibility Transaction Retention Extended Portals ForkOrder RecoveryOrder Quorum Admission Review Budget Outcome ForkRecovery AuthorityRetry; do
+for model in Visibility Transaction SavepointWaiters Retention Extended Portals ForkOrder RecoveryOrder Quorum Admission Review Budget Outcome ForkRecovery AuthorityRetry; do
     cp "$model.tla" "$model.cfg" "$work"
     (
         cd "$work"
-        tlc -workers 1 "$model.tla" | tee tlc.log
-        grep -Fxq 'Model checking completed. No error has been found.' tlc.log
+        tlc -workers 1 "$model.tla" | tee "$model.log"
+        grep -Fxq 'Model checking completed. No error has been found.' "$model.log"
         echo "TLC checked $model"
     )
 done
+
+# Require C's blocked retry before B resumes, plus every terminal observation
+# <<C request, A end, B end, old B, old C, final row, rolled back to outer savepoint>>.
+grep '^<<' "$work/SavepointWaiters.log" | LC_ALL=C sort > "$work/witnesses"
+diff -u - "$work/witnesses" <<'EOF'
+<<"done", "abort", "abort", 10, 10, 14, FALSE>>
+<<"done", "abort", "abort", 10, 10, 14, TRUE>>
+<<"done", "abort", "commit", 10, 12, 16, FALSE>>
+<<"done", "abort", "commit", 10, 12, 16, TRUE>>
+<<"done", "commit", "abort", 10, 10, 14, TRUE>>
+<<"done", "commit", "abort", 11, 11, 15, FALSE>>
+<<"done", "commit", "commit", 10, 12, 16, TRUE>>
+<<"done", "commit", "commit", 11, 13, 17, FALSE>>
+<<"nowait", "abort", "abort", 10, 10, 10, TRUE>>
+<<"nowait", "abort", "commit", 10, 10, 11, TRUE>>
+<<"nowait", "commit", "abort", 10, 10, 10, TRUE>>
+<<"nowait", "commit", "commit", 10, 10, 11, TRUE>>
+<<"retry", "abort", FALSE>>
+<<"retry", "abort", TRUE>>
+<<"retry", "commit", FALSE>>
+<<"retry", "commit", TRUE>>
+EOF
+
+# Mutate only the scratch module. A syntax error or deadlock is not evidence.
+reject_waiter_fault() {
+    local invariant=$1 mutation=$2 expected=$3 status=0
+    sed "$mutation" SavepointWaiters.tla > "$work/SavepointWaiters.tla"
+    (cd "$work" && tlc -workers 1 SavepointWaiters) > "$work/fault.log" 2>&1 || status=$?
+    if [[ $status != 12 ]] || ! grep -Fxq "Error: Invariant $invariant is violated." "$work/fault.log" ||
+        [[ $(sed -nE 's/^State [0-9]+: <([A-Za-z]+) line .*/\1/p' "$work/fault.log" | paste -sd ' ') != "$expected" ]]; then
+        cat "$work/fault.log" >&2
+        exit 1
+    fi
+    echo "SavepointWaiters rejected $invariant: $expected"
+}
+reject_waiter_fault QueueOrder "s/queue' = queue$/queue' = IF a' = \"commit\" THEN <<>> ELSE queue/" \
+    'Release WaitB WaitC FinishA ResumeC'
+reject_waiter_fault QueueOrder "s/queue' = queue$/queue' = IF rewound THEN <<>> ELSE queue/" \
+    'Release WaitB WaitC RollbackTo FreshProbe FinishA ResumeC'
+reject_waiter_fault XidLifetime 's/~xidWait /TRUE /' \
+    'Release WaitB RollbackTo ResumeB'
+reject_waiter_fault SurvivingRow "s/IF a' = \"commit\" .* THEN 11/IF a' = \"commit\" THEN 11/" \
+    'Release WaitB RollbackTo Probe FinishA'
 
 python3 -I negative/rules.py
 python3 -I negative/fork_recovery.py

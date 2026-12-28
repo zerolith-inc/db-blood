@@ -1,0 +1,156 @@
+namespace transactions
+
+@derive(Copy, Eq, Show)
+pub enum Isolation { ReadUncommitted, ReadCommitted, RepeatableRead, Serializable }
+
+@derive(Copy, Eq, Show)
+pub enum Error { Invalid, Failed, MissingSavepoint, ReadOnly, Serialization, LockUnavailable, Deadlock }
+
+@derive(Copy, Eq, Show)
+pub enum Resolution { Published(u64), ReadOnly, RolledBack }
+
+priv struct Savepoint { scope_id: u64, name: str, edits: u64, mark: u64 }
+priv struct Span { lower: Vec<u8>, upper: Option<Vec<u8>> }
+priv struct Transaction {
+    id: u64,
+    branch: u64,
+    level: Isolation,
+    read_only: bool,
+    reader: u64,
+    executing: bool,
+    failed: bool,
+    prior: u64,
+    edits: Vec<types.Change>,
+    scopes: Vec<Savepoint>,
+    next_scope: u64,
+    reads: Vec<Span>,
+    locked: Option<Vec<u8>>,
+    waiting: Option<Vec<u8>>,
+}
+
+// A database has one mutable owner. Sessions keep opaque transaction IDs
+// and yield between calls, including when a lock request must wait.
+pub linear struct Engine {
+    priv db: branches.Database,
+    priv active: Vec<Transaction>,
+    priv manager: locks.Manager,
+    priv next: u64,
+}
+
+pub fn Engine.new(move db: branches.Database) -> Engine {
+    Engine { db: move db, active: [], manager: locks.Manager.new(), next: 1 }
+}
+
+pub fn Engine.close(move e: Engine) needs { std.sys.Fs } {
+    let Engine { db, .. } = move e
+    branches.Database.close(move db)
+}
+
+// Branch lifecycle and GC share the publication order. Only commit_tx
+// may publish transactional data while the engine owns the database.
+pub fn Engine.manage(mut e: Engine, now: u64, command: branches.Command) -> u64
+    needs { std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error, branches.Error, Error } {
+    if command is .Write { .. } { fail Error.Invalid }
+    e.db.apply(now, command)?
+}
+
+pub fn Engine.begin(mut e: Engine, branch: u64, level: Isolation, read_only: bool) -> u64
+    fails { Error, branches.Error } {
+    let _ = e.db.head(branch)?
+    let id = e.next
+    if id == std.u64.MAX { fail Error.Invalid }
+    e.next += 1
+    e.active.push(.{
+        id, branch, level, read_only, reader: 0, executing: false, failed: false,
+        prior: 0, edits: [], scopes: [], next_scope: 1, reads: [], locked: .None, waiting: .None,
+    })
+    id
+}
+
+priv fn index(e: Engine, id: u64) -> u64 fails { Error } {
+    for i in 0..e.active.len() {
+        if e.active[i].id == id { return i }
+    }
+    fail Error.Invalid
+}
+
+priv fn require_state(e: Engine, id: u64, executing: bool) -> u64 fails { Error } {
+    let i = index(e, id)?
+    if e.active[i].failed { fail .Failed }
+    if e.active[i].executing != executing || e.active[i].waiting.is_some() { fail Error.Invalid }
+    i
+}
+
+priv fn fixed(level: Isolation) -> bool {
+    level is .RepeatableRead || level is .Serializable
+}
+
+pub fn Engine.start(mut e: Engine, id: u64, now: u64) fails { Error, branches.Error } {
+    let i = require_state(e, id, false)?
+    let branch = e.active[i].branch
+    let opening = e.active[i].reader == 0
+    let result = if opening { try e.db.acquire(now, .Branch { id: branch, at: .Head }) }
+        else { try e.db.head(branch) }
+    match result {
+        .Ok(reader) => { if opening { e.active[i].reader = reader } },
+        .Err(err) => {
+            e.reject(id)?
+            fail err
+        },
+    }
+    e.active[i].prior = e.active[i].edits.len()
+    e.active[i].executing = true
+}
+
+priv fn finish_reader(mut e: Engine, i: u64) fails { branches.Error } {
+    if e.active[i].reader != 0 {
+        e.db.finish(e.active[i].reader)?
+        e.active[i].reader = 0
+    }
+}
+
+pub fn Engine.end_statement(mut e: Engine, id: u64) fails { Error, branches.Error } {
+    let i = require_state(e, id, true)?
+    if !fixed(e.active[i].level) { finish_reader(mut e, i)? }
+    e.active[i].executing = false
+    e.active[i].locked = .None
+}
+
+pub fn Engine.abort(mut e: Engine, id: u64) fails { Error, branches.Error } {
+    let i = index(e, id)?
+    e.manager.finish(id)
+    finish_reader(mut e, i)?
+    e.active.retain { tx => tx.id != id }
+}
+
+pub fn Engine.commit_tx(mut e: Engine, id: u64, now: u64) -> Resolution
+    needs { std.sys.Fs, commit.Events } fails { Error, branches.Error, commit.Error, std.sys.IoError } {
+    let i = index(e, id)?
+    if e.active[i].executing { fail Error.Invalid }
+    if e.active[i].failed {
+        e.abort(id)?
+        return .RolledBack
+    }
+    let branch = e.active[i].branch
+    if (try e.db.head(branch)) is .Err(err) {
+        e.abort(id)?
+        fail err
+    }
+    if e.active[i].edits.is_empty() {
+        e.abort(id)?
+        return .ReadOnly
+    }
+    // Validate serializable writers in publication order. A read-only
+    // transaction can serialize at its snapshot. Include empty intervals.
+    if e.active[i].level is .Serializable {
+        let stale = changed(e.db, e.active[i])?
+        if stale {
+            e.abort(id)?
+            fail .Serialization
+        }
+    }
+    let changes = std.mem.replace(mut e.active[i].edits, [])
+    e.abort(id)?
+    let version = e.db.apply(now, .Write { branch, changes: move changes })?
+    .Published(version)
+}

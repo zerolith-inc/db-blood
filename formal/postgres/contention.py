@@ -3,6 +3,7 @@ import os
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from itertools import product
 
 import psycopg
 from psycopg.pq import TransactionStatus as Tx
@@ -10,6 +11,9 @@ from psycopg.pq import TransactionStatus as Tx
 
 READ = "SELECT id,v FROM accounts ORDER BY id"
 EXCLUSIVE = "LOCK TABLE accounts IN ACCESS EXCLUSIVE MODE"
+ROW_LOCK = "SELECT v FROM accounts WHERE id=1 FOR "
+ROW_MODES = ("KEY SHARE", "SHARE", "NO KEY UPDATE", "UPDATE")
+ROW_CONFLICTS = ("...X", "..XX", ".XXX", "XXXX")
 INITIAL = [(1, 10), (2, 20)]
 UPDATE = "UPDATE accounts SET v=v+1 WHERE id=1 RETURNING old.v,new.v"
 
@@ -33,13 +37,19 @@ class Contention(unittest.TestCase):
             return conn
 
         self.a, self.b, self.c, self.observer = (connect() for _ in range(4))
-        self.pool = self.enterContext(ThreadPoolExecutor(max_workers=3))
+        self.pool = self.enterContext(ThreadPoolExecutor(max_workers=6))
         self.assertEqual(self.observer.info.server_version, 180007)
         schema = psycopg.sql.Identifier(f"{self._testMethodName}_{self.observer.info.backend_pid}")
         self.observer.execute(psycopg.sql.SQL("CREATE SCHEMA {}").format(schema))
-        for conn in (self.a, self.b, self.c, self.observer):
+
+        def configure(conn):
             conn.execute(psycopg.sql.SQL("SET search_path TO {}").format(schema))
             conn.execute("SET statement_timeout='10s'")
+            return conn
+
+        self.session = lambda: configure(connect())
+        for conn in (self.a, self.b, self.c, self.observer):
+            configure(conn)
         self.observer.execute("CREATE TABLE accounts (id int PRIMARY KEY, v int NOT NULL)")
         self.observer.execute("INSERT INTO accounts VALUES (1,10), (2,20)")
 
@@ -93,6 +103,52 @@ class Contention(unittest.TestCase):
         self.edge(self.c, self.b, reader)
         self.finish(self.b)
         self.assertEqual(reader.result(), [(1, 11), (2, 20)])
+        self.final([(1, 11), (2, 20)])
+
+    def test_disjoint_table_queue(self):
+        self.table_queues(linked=False)
+
+    def test_linked_table_queues(self):
+        self.table_queues(linked=True)
+
+    def table_queues(self, linked):
+        self.observer.execute("CREATE TABLE shared_table (v int)")
+        self.observer.execute("CREATE TABLE other_table (v int)")
+        a, b, c = self.a, self.b, self.c
+        d, e = self.session(), self.session()
+        # With A on both paths the detector matters. Let D, the request
+        # closing the cycle, run detection before any earlier waiter.
+        bypassing = a if linked else self.session()
+        for conn in (a, b, c, d, e) if linked else (a, b, c, d, e, bypassing):
+            if linked:
+                conn.execute("SET deadlock_timeout='500ms'" if conn is d
+                             else "SET deadlock_timeout='6s'")
+            conn.execute("BEGIN")
+        for conn in (c, bypassing):
+            conn.execute("LOCK shared_table IN ACCESS SHARE MODE")
+        a.execute("LOCK accounts IN ACCESS SHARE MODE")
+        d.execute("LOCK other_table IN ACCESS SHARE MODE")
+
+        write = self.waiting(b, EXCLUSIVE, a)
+        read = self.waiting(c, READ, b)
+        other = self.waiting(e, "LOCK other_table IN ACCESS EXCLUSIVE MODE", d)
+        bypass = self.waiting(bypassing, "LOCK other_table IN ACCESS SHARE MODE", e)
+        cycle = self.waiting(d, "LOCK shared_table IN ACCESS EXCLUSIVE MODE", bypassing)
+        self.assertEqual(bypass.result(timeout=5), "LOCK TABLE")
+        if not linked:
+            self.finish(bypassing)
+        self.edge(d, c, cycle)
+        self.edge(c, b, read)
+        self.finish(a)
+        self.assertEqual(write.result(timeout=5), "LOCK TABLE")
+        self.assertEqual(result(b, UPDATE), [(10, 11)])
+        self.finish(b)
+        self.assertEqual(read.result(timeout=5), [(1, 11), (2, 20)])
+        self.finish(c)
+        self.assertEqual(cycle.result(timeout=5), "LOCK TABLE")
+        self.finish(d)
+        self.assertEqual(other.result(timeout=5), "LOCK TABLE")
+        self.finish(e)
         self.final([(1, 11), (2, 20)])
 
     def test_queued_cancel(self):
@@ -172,15 +228,544 @@ class Contention(unittest.TestCase):
         self.assertEqual(writer.result(), [(10, 11)])
         self.final([(1, 11), (2, 20)])
 
-    def increments(self, middle, before):
+    def test_released_write_queue(self):
+        self.increments("COMMIT", 13, released=True)
+
+    def test_rolled_back_release_queue(self):
+        self.increments("COMMIT", 12, released=True, rewind=True)
+
+    def released_writer(self):
+        self.a.execute("BEGIN")
+        self.a.execute("SAVEPOINT outer_scope")
+        self.a.execute("SAVEPOINT s")
+        self.assertEqual(result(self.a, UPDATE), [(10, 11)])
+        self.a.execute("RELEASE s")
+        self.b.execute("BEGIN")
+
+    def cancel_first(self, early):
+        a, b, c = self.a, self.b, self.c
+        self.released_writer()
+        second = self.waiting(b, UPDATE, a)
+        third = self.waiting(c, "UPDATE accounts SET v=v+4 WHERE id=1 RETURNING old.v,new.v", b)
+        if not early:
+            a.execute("ROLLBACK TO outer_scope")
+        b.cancel_safe(timeout=3)
+        self.assertEqual(second.result(), "57014")
+        self.failed(b)
+        if early:
+            self.edge(c, a, third)
+            a.execute("ROLLBACK TO outer_scope")
+            self.edge(c, a, third)
+            self.finish(a)
+        self.assertEqual(third.result(), [(10, 14)])
+        if not early:
+            self.finish(a)
+        self.final([(1, 14), (2, 20)])
+
+    def test_cancel_before_rewind(self):
+        self.cancel_first(True)
+
+    def test_cancel_after_rewind(self):
+        self.cancel_first(False)
+
+    def test_wait_across_release(self):
+        a, b = self.a, self.b
+        for sql in (UPDATE, "SELECT v FROM accounts WHERE id=1 FOR UPDATE"):
+            a.execute("BEGIN")
+            xid = a.execute("SELECT pg_current_xact_id()::text").fetchone()[0]
+            a.execute("SAVEPOINT s")
+            a.execute("SAVEPOINT t")
+            a.execute(sql)
+            b.execute("BEGIN")
+            waiter = self.waiting(b, UPDATE, a)
+            query = "SELECT transactionid::text FROM pg_locks WHERE pid=%s AND NOT granted"
+            pid = (b.info.backend_pid,)
+            self.assertNotEqual(self.observer.execute(query, pid).fetchall(), [(xid,)])
+            a.execute("RELEASE t")
+            deadline = time.monotonic() + 5
+            while self.observer.execute(query, pid).fetchall() != [(xid,)]:
+                if waiter.done() or time.monotonic() > deadline:
+                    self.fail("wait did not transfer to the top-level XID")
+                time.sleep(0.005)
+            a.execute("ROLLBACK TO s")
+            self.edge(b, a, waiter)
+            self.finish(a)
+            self.assertEqual(waiter.result(timeout=5), [(10, 11)])
+            self.finish(b, "ROLLBACK")
+            self.final(INITIAL)
+
+    def test_release_ownership(self):
+        # Before inner SAVEPOINT, inside it, after RELEASE. Check the
+        # complete 3 x 2 x 3 matrix against the observed top-level waits.
+        a, b = self.a, self.b
+        ops = {"L": "SELECT v FROM accounts WHERE id=1 FOR UPDATE", "U": UPDATE}
+        top = {"-L-", "-LL", "-U-", "-UL", "-UU"}
+        for before in "-LU":
+            for inner in "LU":
+                for after in "-LU":
+                    case = before + inner + after
+                    with self.subTest(case=case):
+                        a.execute("BEGIN")
+                        xid = a.execute("SELECT pg_current_xact_id()::text").fetchone()[0]
+                        a.execute("SAVEPOINT s")
+                        if before != "-":
+                            a.execute(ops[before])
+                        a.execute("SAVEPOINT t")
+                        a.execute(ops[inner])
+                        a.execute("RELEASE t")
+                        if after != "-":
+                            a.execute(ops[after])
+                        b.execute("BEGIN")
+                        waiter = self.waiting(b, UPDATE, a)
+                        waits = self.observer.execute(
+                            "SELECT transactionid::text FROM pg_locks WHERE pid=%s AND NOT granted "
+                            "AND locktype='transactionid'", (b.info.backend_pid,)).fetchall()
+                        self.assertEqual(len(waits), 1)
+                        self.assertEqual(waits[0][0] == xid, case in top)
+                        a.execute("ROLLBACK TO s")
+                        if case in top:
+                            self.edge(b, a, waiter)
+                            self.finish(a)
+                        self.assertEqual(waiter.result(timeout=5), [(10, 11)])
+                        if case not in top:
+                            self.finish(a)
+                        self.finish(b, "ROLLBACK")
+                        self.final(INITIAL)
+
+    def test_compatible_row_reader(self):
+        a, b, c = self.a, self.b, self.c
+        read = "SELECT v FROM accounts WHERE id=1 FOR "
+        a.execute("BEGIN")
+        self.assertEqual(result(a, read + "KEY SHARE"), [(10,)])
+        b.execute("BEGIN")
+        writer = self.waiting(b, read + "UPDATE", a)
+        for suffix in (" NOWAIT", " SKIP LOCKED", ""):
+            c.execute("BEGIN")
+            self.assertEqual(result(c, read + "SHARE" + suffix), [(10,)])
+            self.edge(b, a, writer)
+            self.finish(c)
+        # Even with a table upgrade ahead of a queued exclusive request,
+        # the row remains compatible with the only current holder.
+        d = self.session()
+        c.execute("BEGIN")
+        c.execute("LOCK accounts IN ACCESS SHARE MODE")
+        d.execute("BEGIN")
+        exclusive = self.waiting(d, EXCLUSIVE, c)
+        self.assertEqual(result(c, read + "SHARE"), [(10,)])
+        self.finish(c)
+        self.finish(a)
+        self.assertEqual(writer.result(), [(10,)])
+        self.finish(b)
+        self.assertEqual(exclusive.result(), "LOCK TABLE")
+        self.finish(d)
+        self.final(INITIAL)
+
+    def test_first_conflicting_xid(self):
+        a, b, c = self.a, self.b, self.c
+        share = "SELECT v FROM accounts WHERE id=1 FOR SHARE"
+        first = "SELECT v FROM accounts WHERE id=1 FOR UPDATE"
+        for cancel in (True, False):
+            for conn in (a, b, c):
+                conn.execute("BEGIN")
+            for holder in (a, b):
+                self.assertEqual(result(holder, share), [(10,)])
+            other = "SELECT v FROM accounts WHERE id=2 FOR UPDATE"
+            self.assertEqual(result(c, other), [(20,)])
+            second = self.waiting(b, other, c)
+            third = self.waiting(c, first, a)
+            self.assertEqual(self.observer.execute(
+                "SELECT pg_blocking_pids(%s)", (c.info.backend_pid,)).fetchone()[0],
+                [a.info.backend_pid])
+            if cancel:
+                b.cancel_safe(timeout=3)
+                self.assertEqual(second.result(), "57014")
+                self.failed(b)
+                self.edge(c, a, third)
+                self.finish(a)
+                self.assertEqual(third.result(), [(10,)])
+                self.finish(c)
+            else:
+                self.finish(a)
+                self.edge(c, b, third)
+                outcomes = [future.result(timeout=8) for future in (second, third)]
+                self.assertEqual(outcomes.count("40P01"), 1)
+                for conn, outcome, value in zip((b, c), outcomes, (20, 10)):
+                    if outcome == "40P01":
+                        self.failed(conn)
+                    else:
+                        self.assertEqual(outcome, [(value,)])
+                        self.finish(conn)
+            self.final(INITIAL)
+
+    def wait_xid(self, conn, xid):
+        waits = self.observer.execute(
+            "SELECT transactionid::text FROM pg_locks WHERE pid=%s AND NOT granted",
+            (conn.info.backend_pid,)).fetchall()
+        self.assertEqual(waits, [(xid,)])
+
+    def test_row_xid_survives_rollback(self):
+        a, b, c = self.a, self.b, self.c
+        for statement, first in (("SELECT v FROM accounts WHERE id=2 FOR UPDATE", b),
+                                 ("LOCK TABLE accounts IN ROW SHARE MODE", a)):
+            b.execute("BEGIN")
+            b.execute("SAVEPOINT s")
+            b.execute(statement)
+            b.execute("ROLLBACK TO s")
+            b.execute("RELEASE s")
+            assigned = b.execute("SELECT pg_current_xact_id_if_assigned()::text").fetchone()[0]
+            self.assertEqual(assigned is not None, first is b)
+            a.execute("BEGIN")
+            for holder in (a, b):
+                holder.execute(ROW_LOCK + "SHARE")
+            waiter = self.waiting(c, ROW_LOCK + "UPDATE", first)
+            self.finish(first)
+            second = a if first is b else b
+            self.edge(c, second, waiter)
+            self.finish(second)
+            self.assertEqual(waiter.result(timeout=5), [(10,)])
+            self.final(INITIAL)
+
+    def test_row_xid_order(self):
+        # A locks row 1 first. B can already have an XID from another row.
+        a, b, c = self.a, self.b, self.c
+        cases = 0
+        for i, j, k in product(range(4), repeat=3):
+            if ROW_CONFLICTS[i][j] == "X":
+                continue
+            for reverse in (False, True):
+                order = ((b, j), (a, i)) if reverse else ((a, i), (b, j))
+                blockers = [conn for conn, mode in order if ROW_CONFLICTS[mode][k] == "X"]
+                if not blockers:
+                    continue
+                with self.subTest(first=ROW_MODES[i], second=ROW_MODES[j],
+                                  waiter=ROW_MODES[k], reverse=reverse):
+                    for conn in (a, b, c):
+                        conn.execute("BEGIN")
+                    if reverse:
+                        b.execute("SELECT v FROM accounts WHERE id=2 FOR UPDATE")
+                    a.execute(ROW_LOCK + ROW_MODES[i])
+                    b.execute(ROW_LOCK + ROW_MODES[j])
+                    xids = {conn: conn.execute("SELECT pg_current_xact_id()::text").fetchone()[0]
+                            for conn in (a, b)}
+                    self.assertEqual(int(xids[b]) < int(xids[a]), reverse)
+                    waiter = self.pool.submit(result, c, ROW_LOCK + ROW_MODES[k])
+                    for blocker in blockers:
+                        self.edge(c, blocker, waiter)
+                        self.wait_xid(c, xids[blocker])
+                        self.finish(blocker)
+                    self.assertEqual(waiter.result(timeout=5), [(10,)])
+                    self.finish(c)
+                    for conn in (a, b):
+                        if conn not in blockers:
+                            self.finish(conn)
+                    self.final(INITIAL)
+                    cases += 1
+        self.assertEqual(cases, 26)
+
+    def test_reversed_share_cycle(self):
+        a, b, c = self.a, self.b, self.c
+        self.observer.execute("INSERT INTO accounts VALUES (3,30)")
+        for conn in (a, b, c):
+            conn.execute("BEGIN")
+        b.execute("SELECT v FROM accounts WHERE id=3 FOR UPDATE")
+        for holder in (a, b):
+            holder.execute(ROW_LOCK + "SHARE")
+        c.execute("UPDATE accounts SET v=21 WHERE id=2")
+        second = self.waiting(b, "UPDATE accounts SET v=22 WHERE id=2", c)
+        third = self.waiting(c, UPDATE, b)
+        # The cycle must be detected while A still holds SHARE. If B loses,
+        # C must then wait for A before it can update the row.
+        if second.result(timeout=8) == "UPDATE 1":
+            self.assertEqual(third.result(timeout=5), "40P01")
+            self.failed(c)
+            self.finish(b)
+            self.finish(a)
+            self.final([(1, 10), (2, 22), (3, 30)])
+        else:
+            self.assertEqual(second.result(), "40P01")
+            self.failed(b)
+            self.edge(c, a, third)
+            self.finish(a)
+            self.assertEqual(third.result(timeout=5), [(10, 11)])
+            self.finish(c)
+            self.final([(1, 11), (2, 21), (3, 30)])
+
+    def test_released_row_relock(self):
+        a, b, c = self.a, self.b, self.c
+        cases = 0
+        requests = [(k, ROW_LOCK + mode) for k, mode in enumerate(ROW_MODES)]
+        requests.append((ROW_MODES.index("NO KEY UPDATE"), UPDATE))
+        for i, j, (k, sql) in product(range(4), range(4), requests):
+            if ROW_CONFLICTS[max(i, j)][k] != "X":
+                continue
+            with self.subTest(inner=ROW_MODES[i], outer=ROW_MODES[j], waiter=sql):
+                a.execute("BEGIN")
+                top = a.execute("SELECT pg_current_xact_id()::text").fetchone()[0]
+                a.execute("SAVEPOINT s")
+                a.execute("SAVEPOINT t")
+                a.execute(ROW_LOCK + ROW_MODES[i])
+                a.execute("RELEASE t")
+                # Only the parent subtransaction and top-level XID remain.
+                [(outer,)] = self.observer.execute(
+                    "SELECT transactionid::text FROM pg_locks WHERE pid=%s AND granted "
+                    "AND locktype='transactionid' AND transactionid::text<>%s",
+                    (a.info.backend_pid, top)).fetchall()
+                a.execute(ROW_LOCK + ROW_MODES[j])
+                b.execute("BEGIN")
+                waiter = self.waiting(b, sql, a)
+                self.wait_xid(b, top if j <= i else outer)
+                a.execute("ROLLBACK TO s")
+                if j <= i:
+                    self.assertEqual(result(c, ROW_LOCK + "UPDATE NOWAIT"), [(10,)])
+                    self.edge(b, a, waiter)
+                    self.wait_xid(b, top)
+                    self.finish(a)
+                self.assertEqual(waiter.result(timeout=5), [(10, 11)] if sql == UPDATE else [(10,)])
+                if j > i:
+                    self.finish(a)
+                self.finish(b, "ROLLBACK")
+                self.final(INITIAL)
+                cases += 1
+        self.assertEqual(cases, 50 + 15)
+
+    def test_released_row_modes(self):
+        a, b = self.a, self.b
+        lock = "SELECT v FROM accounts WHERE id=1 FOR "
+        for holder, conflicts in zip(ROW_MODES, ROW_CONFLICTS):
+            for mode, conflict in zip(ROW_MODES, conflicts):
+                if conflict != "X":
+                    continue
+                with self.subTest(holder=holder, waiter=mode):
+                    a.execute("BEGIN")
+                    xid = a.execute("SELECT pg_current_xact_id()::text").fetchone()[0]
+                    a.execute("SAVEPOINT s")
+                    a.execute("SAVEPOINT t")
+                    a.execute(lock + holder)
+                    a.execute("RELEASE t")
+                    b.execute("BEGIN")
+                    waiter = self.waiting(b, lock + mode, a)
+                    query = "SELECT transactionid::text FROM pg_locks WHERE pid=%s AND NOT granted"
+                    pid = (b.info.backend_pid,)
+                    self.assertEqual(self.observer.execute(query, pid).fetchall(), [(xid,)])
+                    a.execute("ROLLBACK TO s")
+                    self.edge(b, a, waiter)
+                    self.assertEqual(self.observer.execute(query, pid).fetchall(), [(xid,)])
+                    self.finish(a)
+                    self.assertEqual(waiter.result(timeout=5), [(10,)])
+                    self.finish(b)
+                    self.final(INITIAL)
+
+    def test_row_holder_recheck(self):
+        a, b, c = self.a, self.b, self.c
+        for conn in (a, b, c):
+            conn.execute("BEGIN")
+        share = "SELECT v FROM accounts WHERE id=1 FOR SHARE"
+        self.assertEqual(result(a, share), [(10,)])
+        b.execute("UPDATE accounts SET v=22 WHERE id=2")
+        second = self.waiting(b, "SELECT v FROM accounts WHERE id=1 FOR UPDATE", a)
+        self.assertEqual(result(c, share), [(10,)])
+        third = self.waiting(c, "UPDATE accounts SET v=24 WHERE id=2", b)
+        self.edge(b, a, second)
+        self.finish(a)
+        self.edge(b, c, second)
+        outcomes = [future.result(timeout=8) for future in (second, third)]
+        self.assertEqual(outcomes.count("40P01"), 1)
+        if outcomes[0] == "40P01":
+            self.failed(b)
+            self.assertEqual(third.result(), "UPDATE 1")
+            self.finish(c)
+            self.final([(1, 10), (2, 24)])
+        else:
+            self.failed(c)
+            self.assertEqual(second.result(), [(10,)])
+            self.finish(b)
+            self.final([(1, 10), (2, 22)])
+
+    def test_tuple_wait_chain(self):
+        a, b, c, d = self.a, self.b, self.c, self.session()
+        lock = "SELECT v FROM accounts WHERE id=1 FOR UPDATE"
+        for conn in (a, b, c, d):
+            conn.execute("BEGIN")
+        a.execute("SAVEPOINT outer_scope")
+        a.execute("SAVEPOINT s")
+        self.assertEqual(result(a, lock), [(10,)])
+        a.execute("RELEASE s")
+        c.execute("UPDATE accounts SET v=22 WHERE id=2")
+        second = self.waiting(b, lock, a)
+        third = self.waiting(c, lock, b)
+        a.execute("ROLLBACK TO outer_scope")
+        self.assertEqual(result(d, lock + " NOWAIT"), [(10,)])
+        fourth = self.waiting(d, "UPDATE accounts SET v=24 WHERE id=2 RETURNING old.v,new.v", c)
+        for waiter, blocker in ((d, c), (c, b), (b, a)):
+            blockers = self.observer.execute("SELECT pg_blocking_pids(%s)",
+                                             (waiter.info.backend_pid,)).fetchone()[0]
+            self.assertEqual(blockers, [blocker.info.backend_pid])
+        c.cancel_safe(timeout=3)
+        self.assertEqual(third.result(), "57014")
+        self.failed(c)
+        self.assertEqual(fourth.result(), [(20, 24)])
+        self.finish(d)
+        self.edge(b, a, second)
+        self.finish(a)
+        self.assertEqual(second.result(), [(10,)])
+        self.finish(b)
+        self.final([(1, 10), (2, 24)])
+
+    def test_table_cycle_preserves_tuple_order(self):
+        self.observer.execute("CREATE TABLE other_table (v int)")
+        a, b, c, d, e = self.a, self.b, self.c, self.session(), self.session()
+        for conn in (a, b, c, d, e):
+            conn.execute("BEGIN")
+        self.assertEqual(result(a, UPDATE), [(10, 11)])
+        c.execute("UPDATE accounts SET v=22 WHERE id=2")
+        second = self.waiting(b, UPDATE, a)
+        third = self.waiting(c, UPDATE, b)
+        read = "LOCK other_table IN ACCESS SHARE MODE"
+        d.execute(read)
+        writer = self.waiting(e, "LOCK other_table IN ACCESS EXCLUSIVE MODE", d)
+        reader = self.waiting(a, read, e)
+        fourth = self.waiting(d, "UPDATE accounts SET v=24 WHERE id=2", c)
+        self.assertEqual(reader.result(timeout=5), "LOCK TABLE")
+        self.edge(c, b, third)
+        self.finish(a)
+        self.assertEqual(second.result(timeout=5), [(11, 12)])
+        self.edge(c, b, third)
+        self.finish(b)
+        self.assertEqual(third.result(), [(12, 13)])
+        self.finish(c)
+        self.assertEqual(fourth.result(), "UPDATE 1")
+        self.finish(d)
+        self.assertEqual(writer.result(), "LOCK TABLE")
+        self.finish(e)
+        self.final([(1, 13), (2, 24)])
+
+    def test_long_tuple_queue(self):
+        self.observer.execute("CREATE TABLE other_table (v int)")
+        a, b, c = self.a, self.b, self.c
+        d, e, f = (self.session() for _ in range(3))
+        for conn in (a, b, c, d, e, f):
+            conn.execute("BEGIN")
+        lock = "SELECT v FROM accounts WHERE id=1 FOR UPDATE"
+        other = "SELECT v FROM accounts WHERE id=2 FOR UPDATE"
+        a.execute(lock)
+        c.execute(other)
+        second = self.waiting(b, lock, a)
+        middle = self.waiting(f, lock, b)
+        last = self.waiting(c, lock, f)
+        read = "LOCK other_table IN ACCESS SHARE MODE"
+        d.execute(read)
+        writer = self.waiting(e, "LOCK other_table IN ACCESS EXCLUSIVE MODE", d)
+        reader = self.waiting(a, read, e)
+        fourth = self.waiting(d, other, c)
+        self.assertEqual(reader.result(timeout=5), "LOCK TABLE")
+        self.finish(a)
+        self.assertEqual(second.result(timeout=5), [(10,)])
+        self.finish(b)
+        self.assertEqual(middle.result(timeout=5), [(10,)])
+        self.edge(c, f, last)
+        self.finish(f)
+        self.assertEqual(last.result(timeout=5), [(10,)])
+        self.finish(c)
+        self.assertEqual(fourth.result(timeout=5), [(20,)])
+        self.finish(d)
+        self.assertEqual(writer.result(timeout=5), "LOCK TABLE")
+        self.finish(e)
+        self.final(INITIAL)
+
+    def test_tuple_lock_cycle(self):
+        a, b, c = self.a, self.b, self.c
+        self.released_writer()
+        c.execute("BEGIN")
+        c.execute("UPDATE accounts SET v=22 WHERE id=2")
+        second = self.waiting(b, UPDATE, a)
+        third = self.waiting(c, UPDATE, b)
+        a.execute("ROLLBACK TO outer_scope")
+        self.edge(b, a, second)
+        self.edge(c, b, third)
+        first = self.waiting(a, "UPDATE accounts SET v=21 WHERE id=2", c)
+        pending = {first: a, second: b, third: c}
+        victims = []
+        for future in as_completed(pending, timeout=12):
+            conn = pending[future]
+            if future.result() == "40P01":
+                victims.append(conn)
+                self.failed(conn)
+            else:
+                if conn is a:
+                    self.assertEqual(future.result(), "UPDATE 1")
+                else:
+                    old = 11 if conn is c and second.result() == [(10, 11)] else 10
+                    self.assertEqual(future.result(), [(old, old + 1)])
+                self.finish(conn)
+        self.assertEqual(len(victims), 1)
+        self.final([(1, 12), (2, 22)] if victims[0] is a else [(1, 11), (2, 21)])
+
+    def test_replacement_cycle(self):
+        a, b, c = self.a, self.b, self.c
+        self.released_writer()
+        b.execute("UPDATE accounts SET v=21 WHERE id=2")
+        second = self.waiting(b, "UPDATE accounts SET v=v+2 WHERE id=1 RETURNING old.v,new.v", a)
+        a.execute("ROLLBACK TO outer_scope")
+        c.execute("BEGIN")
+        self.assertEqual(result(c, "SELECT v FROM accounts WHERE id=1 FOR UPDATE NOWAIT"), [(10,)])
+        third = self.waiting(c, "UPDATE accounts SET v=25 WHERE id=2 RETURNING old.v,new.v", b)
+        self.finish(a)
+        self.edge(b, c, second)
+        # Both replies can arrive in either order after the victim aborts.
+        outcomes = [future.result(timeout=8) for future in (second, third)]
+        self.assertEqual(outcomes.count("40P01"), 1)
+        if outcomes[0] == "40P01":
+            self.failed(b)
+            self.assertEqual(third.result(), [(20, 25)])
+            self.finish(c)
+            self.final([(1, 10), (2, 25)])
+        else:
+            self.failed(c)
+            self.assertEqual(second.result(), [(10, 12)])
+            self.finish(b)
+            self.final([(1, 12), (2, 21)])
+
+    def test_rolled_back_lock_read(self):
+        for conn, key in ((self.a, 1), (self.b, 2)):
+            conn.execute("BEGIN ISOLATION LEVEL SERIALIZABLE")
+            conn.execute("SAVEPOINT s")
+            self.assertEqual(result(conn, f"SELECT v FROM accounts WHERE id={key} FOR UPDATE"), [(key * 10,)])
+            conn.execute("ROLLBACK TO s")
+        self.assertEqual(result(self.a, "UPDATE accounts SET v=21 WHERE id=2"), "UPDATE 1")
+        self.assertEqual(result(self.b, "UPDATE accounts SET v=11 WHERE id=1"), "UPDATE 1")
+        self.finish(self.a)
+        self.finish(self.b, expected="40001")
+        self.final([(1, 10), (2, 21)])
+
+    def test_replaced_candidate(self):
+        self.a.execute("BEGIN")
+        self.assertEqual(result(self.a, "DELETE FROM accounts WHERE id=1"), "DELETE 1")
+        writer = self.waiting(self.b, UPDATE, self.a)
+        self.assertEqual(result(self.a, "INSERT INTO accounts VALUES (1,10)"), "INSERT 0 1")
+        self.finish(self.a)
+        self.assertEqual(writer.result(), [])
+        self.final(INITIAL)
+
+    def increments(self, middle, before, *, released=False, rewind=False):
         a, b, c = self.a, self.b, self.c
         a.execute("BEGIN")
         b.execute("BEGIN")
+        if rewind:
+            a.execute("SAVEPOINT outer_scope")
+        if released:
+            a.execute("SAVEPOINT s")
         self.assertEqual(result(a, UPDATE), [(10, 11)])
+        if released:
+            a.execute("RELEASE s")
         second = self.waiting(b, "UPDATE accounts SET v=v+2 WHERE id=1 RETURNING old.v,new.v", a)
         third = self.waiting(c, "UPDATE accounts SET v=v+4 WHERE id=1 RETURNING old.v,new.v", b)
+        if rewind:
+            a.execute("ROLLBACK TO outer_scope")
+            self.edge(b, a, second)
+            self.edge(c, b, third)
+            self.assertEqual(result(self.observer, "SELECT v FROM accounts WHERE id=1 FOR UPDATE NOWAIT"), [(10,)])
         self.finish(a)
-        self.assertEqual(second.result(), [(11, 13)])
+        self.assertEqual(second.result(), [(10, 12)] if rewind else [(11, 13)])
         self.edge(c, b, third)
         self.finish(b, middle)
         self.assertEqual(third.result(), [(before, before + 4)])

@@ -1,0 +1,214 @@
+namespace transactions
+
+priv fn open_store(mode: commit.Mode) -> Engine needs { std.sys.Fs, commit.Events }
+    fails { std.sys.IoError, commit.Error, branches.Error } {
+    let db = branches.Database.open("data", mode, .{ bytes: [1; 16] }, .{ bytes: [2; 16] })?
+    Engine.new(move db)
+}
+
+priv fn put(mut e: Engine, tx: u64, key: u8, value: u8)
+    needs { std.r#test.Asserts } fails { Error, branches.Error } {
+    assert e.lock(tx, [key], .Wait)? is .Locked(_)
+    e.stage(tx, .{ key: [key], value: .Some([value]) })?
+}
+
+priv fn accounts(mut e: Engine)
+    needs { std.r#test.Asserts, std.sys.Fs, commit.Events } fails { Error, std.sys.IoError, commit.Error, branches.Error } {
+    let a = e.begin(0, .ReadCommitted, false)?
+    e.start(a, 1)?
+    put(mut e, a, 1, 10)?
+    put(mut e, a, 2, 20)?
+    e.end_statement(a)?
+    assert e.commit_tx(a, 1)? == .Published(1)
+}
+
+@tag("native")
+test "one statement holds its cut across publication and collection, then refreshes" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        for level in [Isolation.ReadCommitted, Isolation.ReadUncommitted] {
+            let path = std.text.show(level)
+            std.sys.Fs.make_dir_all(path)?
+            let db = branches.Database.open(path, .Create, .{ bytes: [1; 16] }, .{ bytes: [2; 16] })?
+            let e = Engine.new(move db)
+            defer Engine.close(move e)
+            accounts(mut e)?
+            let a = e.begin(0, .ReadCommitted, false)?
+            let b = e.begin(0, level, false)?
+            e.start(b, 2)?
+            put(mut e, b, 3, 30)?
+            e.end_statement(b)?
+            e.start(a, 2)?
+            put(mut e, a, 1, 11)?
+            put(mut e, a, 2, 22)?
+            e.end_statement(a)?
+            e.start(b, 2)?
+            assert e.get(b, [1])? == .Some([10])
+            assert e.get(b, [3])? == .Some([30])
+            assert e.commit_tx(a, 2)? == .Published(2)
+            assert e.manage(90000, .Checkpoint)? == 3
+            assert e.get(b, [2])? == .Some([20])
+            assert e.scan(b, [2], .Some([4]))? == [
+                .{ key: [2], value: .Some([20]) }, .{ key: [3], value: .Some([30]) },
+            ]
+            e.end_statement(b)?
+            e.start(b, 90000)?
+            assert e.get(b, [1])? == .Some([11])
+            assert e.get(b, [2])? == .Some([22])
+            e.abort(b)?
+        }
+    }
+}
+
+@tag("native")
+test "savepoints shadow names and undo deletes, failures and locks at the matching depth" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+        accounts(mut e)?
+        let a = e.begin(0, .ReadCommitted, false)?
+        let b = e.begin(0, .ReadCommitted, false)?
+        e.start(a, 1)?
+        put(mut e, a, 1, 11)?
+        e.end_statement(a)?
+        e.savepoint(a, "s")?
+        e.start(a, 1)?
+        assert e.lock(a, [2], .Wait)? == .Locked(.Some([20]))
+        e.stage(a, .{ key: [2], value: .None })?
+        e.end_statement(a)?
+        e.savepoint(a, "s")?
+        e.start(a, 1)?
+        assert e.get(a, [2])? == .None
+        assert e.scan(a, [], .None)? == [.{ key: [1], value: .Some([11]) }]
+        put(mut e, a, 2, 99)?
+        e.reject(a)?
+        assert (try { let _ = e.start(a, 1)?; false } catch { Error.Failed => true, _ => ? })
+        e.rollback_to(a, "s")?
+        e.rollback_to(a, "s")?
+        e.start(a, 1)?
+        assert e.get(a, [2])? == .None
+        e.end_statement(a)?
+        e.release(a, "s")?
+        e.rollback_to(a, "s")?
+        e.start(b, 1)?
+        assert e.lock(b, [1], .Skip)? == .Skipped
+        assert e.lock(b, [2], .Nowait)? == .Locked(.Some([20]))
+        e.abort(b)?
+        e.start(a, 1)?
+        assert e.get(a, [1])? == .Some([11])
+        assert e.get(a, [2])? == .Some([20])
+        e.end_statement(a)?
+        assert e.commit_tx(a, 2)? == .Published(2)
+    }
+}
+
+@tag("native")
+test "blocked writers recheck the successor on commit and the original on abort" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+        accounts(mut e)?
+        for publish in [false, true] {
+            let a = e.begin(0, .ReadCommitted, false)?
+            let b = e.begin(0, .ReadCommitted, false)?
+            let c = e.begin(0, .ReadCommitted, false)?
+            e.start(a, 1)?
+            put(mut e, a, 1, 11)?
+            e.end_statement(a)?
+            e.start(b, 1)?
+            e.start(c, 1)?
+            assert e.lock(b, [1], .Wait)? == .Waiting
+            assert e.lock(c, [1], .Wait)? == .Waiting
+            if publish { assert e.commit_tx(a, 1)? == .Published(2) } else { e.abort(a)? }
+            assert e.lock(c, [1], .Wait)? == .Waiting
+            let expected = if publish { 11u8 } else { 10u8 }
+            assert e.lock(b, [1], .Wait)? == .Locked(.Some([expected]))
+            e.stage(b, .{ key: [1], value: .Some([expected + 2]) })?
+            e.end_statement(b)?
+            if publish { assert e.commit_tx(b, 1)? == .Published(3) } else { e.abort(b)? }
+            let after = if publish { 13u8 } else { 10u8 }
+            assert e.lock(c, [1], .Wait)? == .Locked(.Some([after]))
+            e.abort(c)?
+        }
+    }
+}
+
+@tag("native")
+test "empty predicates distinguish repeatable read and serializable, including after a checkpoint" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+        let now = 1u64
+        for level in [Isolation.Serializable, Isolation.RepeatableRead] {
+            let a = e.begin(0, level, false)?
+            let b = e.begin(0, level, false)?
+            let observer = e.begin(0, level, true)?
+            let low = if level is .Serializable { 3u8 } else { 10u8 }
+            e.start(a, now)?
+            e.start(b, now)?
+            e.start(observer, now)?
+            assert e.get(observer, [low])? == .None
+            e.end_statement(observer)?
+            assert e.scan(a, [low], .Some([low + 7]))?.is_empty()
+            assert e.scan(b, [low], .Some([low + 7]))?.is_empty()
+            put(mut e, a, low, 1)?
+            put(mut e, b, low + 1, 2)?
+            e.end_statement(a)?
+            e.end_statement(b)?
+            assert e.commit_tx(a, now)? is .Published(_)
+            now += 90000
+            let _ = e.manage(now, .Checkpoint)?
+            e.start(b, now)?
+            e.start(observer, now)?
+            assert e.get(observer, [low])? == .None
+            e.abort(observer)?
+            if level is .RepeatableRead { assert e.get(b, [low])? == .None }
+            e.end_statement(b)?
+            if level is .Serializable {
+                assert (try { let _ = e.commit_tx(b, now)?; false } catch { Error.Serialization => true, _ => ? })
+            } else {
+                assert e.commit_tx(b, now)? is .Published(_)
+            }
+        }
+        let c = e.begin(0, .ReadCommitted, true)?
+        e.start(c, now)?
+        assert e.get(c, [3])? == .Some([1])
+        assert e.get(c, [4])? == .None
+        assert e.get(c, [11])? == .Some([2])
+        assert (try { let _ = e.lock(c, [3], .Wait)?; false } catch { Error.ReadOnly => true, _ => ? })
+        assert e.commit_tx(c, now)? == .RolledBack
+    }
+}
+
+@tag("native")
+test "a fixed snapshot starts on first use, detects identical rewrites and survives branch retirement only mid-statement" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+        let a = e.begin(0, .RepeatableRead, false)?
+        accounts(mut e)?
+        e.start(a, 1)?
+        assert e.get(a, [1])? == .Some([10])
+        e.end_statement(a)?
+        let b = e.begin(0, .ReadCommitted, false)?
+        e.start(b, 1)?
+        put(mut e, b, 1, 10)?
+        e.end_statement(b)?
+        assert e.commit_tx(b, 1)? == .Published(2)
+        e.start(a, 1)?
+        assert (try { let _ = e.lock(a, [1], .Wait)?; false } catch { Error.Serialization => true, _ => ? })
+        e.abort(a)?
+        let child = e.manage(2, .Fork { branch: 0, at: .Head, name: [1] })?
+        let c = e.begin(child, .RepeatableRead, false)?
+        e.start(c, 2)?
+        let _ = e.manage(3, .Drop(child))?
+        let _ = e.manage(4, .Fork { branch: 0, at: .Head, name: [1] })?
+        assert e.get(c, [1])? == .Some([10])
+        e.end_statement(c)?
+        assert (try { let _ = e.start(c, 4)?; false } catch { branches.Error.Invalid => true, _ => ? })
+        e.abort(c)?
+    }
+}

@@ -1,0 +1,340 @@
+namespace transactions
+
+@tag("native")
+test "serializable locking reads remain dependencies after rollback to savepoint" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+        accounts(mut e)?
+        let a = e.begin(0, .Serializable, false)?
+        let b = e.begin(0, .Serializable, false)?
+        e.savepoint(a, "s")?
+        e.start(a, 1)?
+        assert e.lock(a, [1], .Wait)? == .Locked(.Some([10]))
+        e.end_statement(a)?
+        e.rollback_to(a, "s")?
+        e.savepoint(b, "s")?
+        e.start(b, 1)?
+        assert e.lock(b, [2], .Wait)? == .Locked(.Some([20]))
+        e.end_statement(b)?
+        e.rollback_to(b, "s")?
+        e.start(a, 1)?
+        put(mut e, a, 2, 21)?
+        e.end_statement(a)?
+        e.start(b, 1)?
+        put(mut e, b, 1, 11)?
+        e.end_statement(b)?
+        assert e.commit_tx(a, 2)? == .Published(2)
+        assert (try { let _ = e.commit_tx(b, 2)?; false } catch { Error.Serialization => true, _ => ? })
+        let c = e.begin(0, .ReadCommitted, true)?
+        e.start(c, 2)?
+        assert e.get(c, [1])? == .Some([10])
+        assert e.get(c, [2])? == .Some([21])
+    }
+}
+
+@tag("native")
+test "two waiters preserve row order after a released write commits" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+        accounts(mut e)?
+        let a = e.begin(0, .ReadCommitted, false)?
+        let b = e.begin(0, .ReadCommitted, false)?
+        let c = e.begin(0, .ReadCommitted, false)?
+        e.savepoint(a, "s")?
+        e.start(a, 1)?
+        put(mut e, a, 1, 11)?
+        e.end_statement(a)?
+        e.release(a, "s")?
+        e.start(b, 1)?
+        e.start(c, 1)?
+        assert e.lock(b, [1], .Wait)? == .Waiting
+        assert e.lock(c, [1], .Wait)? == .Waiting
+        assert e.commit_tx(a, 2)? == .Published(2)
+        assert e.lock(c, [1], .Wait)? == .Waiting
+        assert e.lock(b, [1], .Wait)? == .Locked(.Some([11]))
+        e.stage(b, .{ key: [1], value: .Some([13]) })?
+        e.end_statement(b)?
+        assert e.commit_tx(b, 3)? == .Published(3)
+        assert e.lock(c, [1], .Wait)? == .Locked(.Some([13]))
+    }
+}
+
+
+@tag("native")
+test "an outer rollback frees the row for new work without reversing the existing waiters" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+        accounts(mut e)?
+        let a = e.begin(0, .ReadCommitted, false)?
+        let b = e.begin(0, .ReadCommitted, false)?
+        let c = e.begin(0, .ReadCommitted, false)?
+        e.savepoint(a, "outer")?
+        e.savepoint(a, "inner")?
+        e.start(a, 1)?
+        put(mut e, a, 1, 11)?
+        e.end_statement(a)?
+        e.release(a, "inner")?
+        e.start(b, 1)?
+        e.start(c, 1)?
+        assert e.lock(b, [1], .Wait)? == .Waiting
+        assert e.lock(c, [1], .Wait)? == .Waiting
+        e.rollback_to(a, "outer")?
+        let fresh = e.begin(0, .ReadCommitted, false)?
+        e.start(fresh, 1)?
+        assert e.lock(fresh, [1], .Nowait)? == .Locked(.Some([10]))
+        e.abort(fresh)?
+        assert e.lock(b, [1], .Wait)? == .Waiting
+        assert e.lock(c, [1], .Wait)? == .Waiting
+        assert e.commit_tx(a, 2)? == .ReadOnly
+        assert e.lock(c, [1], .Wait)? == .Waiting
+        assert e.lock(b, [1], .Wait)? == .Locked(.Some([10]))
+        e.stage(b, .{ key: [1], value: .Some([12]) })?
+        e.end_statement(b)?
+        assert e.commit_tx(b, 3)? == .Published(2)
+        assert e.lock(c, [1], .Wait)? == .Locked(.Some([12]))
+    }
+}
+
+@tag("native")
+test "cancelling the first waiter before or after rollback changes the next writer's wait" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+        accounts(mut e)?
+        for early in [true, false] {
+            let a = e.begin(0, .ReadCommitted, false)?
+            let b = e.begin(0, .ReadCommitted, false)?
+            let c = e.begin(0, .ReadCommitted, false)?
+            e.savepoint(a, "s")?
+            e.savepoint(a, "t")?
+            e.start(a, 1)?
+            put(mut e, a, 1, 11)?
+            e.end_statement(a)?
+            e.release(a, "t")?
+            e.start(b, 1)?
+            e.start(c, 1)?
+            assert e.lock(b, [1], .Wait)? == .Waiting
+            assert e.lock(c, [1], .Wait)? == .Waiting
+            if !early { e.rollback_to(a, "s")? }
+            e.reject(b)?
+            if early {
+                assert e.lock(c, [1], .Wait)? == .Waiting
+                e.rollback_to(a, "s")?
+                assert e.lock(c, [1], .Wait)? == .Waiting
+                e.abort(a)?
+            }
+            assert e.lock(c, [1], .Wait)? == .Locked(.Some([10]))
+            if !early { e.abort(a)? }
+            e.abort(b)?
+            e.abort(c)?
+        }
+    }
+}
+
+@tag("native")
+test "after an XID wait ends the replacement row holder can complete a hard cycle" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+        accounts(mut e)?
+        let a = e.begin(0, .ReadCommitted, false)?
+        let b = e.begin(0, .ReadCommitted, false)?
+        let c = e.begin(0, .ReadCommitted, false)?
+        e.savepoint(a, "s")?
+        e.savepoint(a, "t")?
+        e.start(a, 1)?
+        put(mut e, a, 1, 11)?
+        e.end_statement(a)?
+        e.release(a, "t")?
+        e.start(b, 1)?
+        put(mut e, b, 2, 21)?
+        assert e.lock(b, [1], .Wait)? == .Waiting
+        e.rollback_to(a, "s")?
+        e.start(c, 1)?
+        assert e.lock(c, [1], .Nowait)? == .Locked(.Some([10]))
+        assert e.lock(c, [2], .Wait)? == .Waiting
+        e.abort(a)?
+        let victim = try { let _ = e.lock(b, [1], .Wait)?; false } catch { Error.Deadlock => true, _ => ? }
+        if victim {
+            assert e.lock(c, [2], .Wait)? == .Locked(.Some([20]))
+            assert e.commit_tx(b, 1)? == .RolledBack
+            e.abort(c)?
+        } else {
+            assert (try { let _ = e.lock(c, [2], .Wait)?; false } catch { Error.Deadlock => true, _ => ? })
+            assert e.lock(b, [1], .Wait)? == .Locked(.Some([10]))
+            assert e.commit_tx(c, 1)? == .RolledBack
+            e.abort(b)?
+        }
+    }
+}
+
+priv fn touch(mut e: Engine, id: u64, op: str)
+    fails { Error, branches.Error } {
+    if op == "-" { return }
+    e.start(id, 1)?
+    let .Locked(.Some(current)) = e.lock(id, [1], .Wait)? else { fail Error.Invalid }
+    if op == "U" { e.stage(id, .{ key: [1], value: .Some([current[0] + 1]) })? }
+    e.end_statement(id)?
+}
+
+@tag("native")
+test "row ownership over 18 combinations of lock and update across release" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+        accounts(mut e)?
+        let top: Vec<str> = ["-L-", "-LL", "-U-", "-UL", "-UU"]
+        for before in ["-", "L", "U"] {
+            for inner in ["L", "U"] {
+                for after in ["-", "L", "U"] {
+                    let a = e.begin(0, .ReadCommitted, false)?
+                    let b = e.begin(0, .ReadCommitted, false)?
+                    e.savepoint(a, "s")?
+                    touch(mut e, a, before)?
+                    e.savepoint(a, "t")?
+                    touch(mut e, a, inner)?
+                    e.release(a, "t")?
+                    touch(mut e, a, after)?
+                    e.start(b, 1)?
+                    assert e.lock(b, [1], .Wait)? == .Waiting
+                    e.rollback_to(a, "s")?
+                    let waits = top.contains("$before$inner$after")
+                    if waits {
+                        assert e.lock(b, [1], .Wait)? == .Waiting
+                        e.abort(a)?
+                    }
+                    assert e.lock(b, [1], .Wait)? == .Locked(.Some([10]))
+                    if !waits { e.abort(a)? }
+                    e.abort(b)?
+                }
+            }
+        }
+    }
+}
+
+@tag("native")
+test "a waiting update holds the tuple lock in a three way deadlock" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+        accounts(mut e)?
+        let a = e.begin(0, .ReadCommitted, false)?
+        let b = e.begin(0, .ReadCommitted, false)?
+        let c = e.begin(0, .ReadCommitted, false)?
+        e.savepoint(a, "outer")?
+        e.savepoint(a, "inner")?
+        touch(mut e, a, "U")?
+        e.release(a, "inner")?
+        e.start(c, 1)?
+        put(mut e, c, 2, 22)?
+        e.end_statement(c)?
+        e.start(b, 1)?
+        e.start(c, 1)?
+        assert e.lock(b, [1], .Wait)? == .Waiting
+        assert e.lock(c, [1], .Wait)? == .Waiting
+        e.rollback_to(a, "outer")?
+        assert e.lock(b, [1], .Wait)? == .Waiting
+        assert e.lock(c, [1], .Wait)? == .Waiting
+        e.start(a, 1)?
+        // The synchronous manager rejects the request closing the cycle.
+        assert (try { let _ = e.lock(a, [2], .Wait)?; false } catch { Error.Deadlock => true, _ => ? })
+        assert e.commit_tx(a, 2)? == .RolledBack
+        assert e.lock(b, [1], .Wait)? == .Locked(.Some([10]))
+        e.stage(b, .{ key: [1], value: .Some([11]) })?
+        e.end_statement(b)?
+        assert e.commit_tx(b, 2)? == .Published(2)
+        assert e.lock(c, [1], .Wait)? == .Locked(.Some([11]))
+        e.stage(c, .{ key: [1], value: .Some([12]) })?
+        e.end_statement(c)?
+        assert e.commit_tx(c, 3)? == .Published(3)
+        let d = e.begin(0, .ReadCommitted, true)?
+        e.start(d, 3)?
+        assert e.get(d, [1])? == .Some([12])
+        assert e.get(d, [2])? == .Some([22])
+    }
+}
+
+@tag("native")
+test "release transfers an existing tuple wait before outer rollback" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+        accounts(mut e)?
+        for op in ["L", "U"] {
+            let a = e.begin(0, .ReadCommitted, false)?
+            let b = e.begin(0, .ReadCommitted, false)?
+            e.savepoint(a, "s")?
+            e.savepoint(a, "t")?
+            touch(mut e, a, op)?
+            e.start(b, 1)?
+            assert e.lock(b, [1], .Wait)? == .Waiting
+            e.release(a, "t")?
+            // Observe the new wait before the next rollback, like pg_locks.
+            assert e.lock(b, [1], .Wait)? == .Waiting
+            e.rollback_to(a, "s")?
+            assert e.lock(b, [1], .Wait)? == .Waiting
+            e.abort(a)?
+            assert e.lock(b, [1], .Wait)? == .Locked(.Some([10]))
+            e.abort(b)?
+        }
+    }
+}
+
+@tag("native")
+test "a tuple waiter depends on the waiting locker and not the restored row holder" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+        accounts(mut e)?
+        let a = e.begin(0, .ReadCommitted, false)?
+        let b = e.begin(0, .ReadCommitted, false)?
+        let c = e.begin(0, .ReadCommitted, false)?
+        let d = e.begin(0, .ReadCommitted, false)?
+        e.savepoint(a, "outer")?
+        e.savepoint(a, "inner")?
+        touch(mut e, a, "L")?
+        e.release(a, "inner")?
+        e.start(c, 1)?
+        put(mut e, c, 2, 22)?
+        e.end_statement(c)?
+        e.start(b, 1)?
+        e.start(c, 1)?
+        assert e.lock(b, [1], .Wait)? == .Waiting
+        assert e.lock(c, [1], .Wait)? == .Waiting
+        e.rollback_to(a, "outer")?
+        e.start(d, 1)?
+        assert e.lock(d, [1], .Nowait)? == .Locked(.Some([10]))
+        e.end_statement(d)?
+        e.start(d, 1)?
+        assert e.lock(d, [2], .Wait)? == .Waiting
+        assert e.lock(c, [1], .Wait)? == .Waiting
+        assert e.lock(b, [1], .Wait)? == .Waiting
+        e.reject(c)?
+        assert e.commit_tx(c, 2)? == .RolledBack
+        assert e.lock(d, [2], .Wait)? == .Locked(.Some([20]))
+        e.stage(d, .{ key: [2], value: .Some([24]) })?
+        e.end_statement(d)?
+        assert e.commit_tx(d, 2)? == .Published(2)
+        assert e.lock(b, [1], .Wait)? == .Waiting
+        assert e.commit_tx(a, 2)? == .ReadOnly
+        assert e.lock(b, [1], .Wait)? == .Locked(.Some([10]))
+        e.end_statement(b)?
+        assert e.commit_tx(b, 2)? == .ReadOnly
+        let reader = e.begin(0, .ReadCommitted, true)?
+        e.start(reader, 2)?
+        assert e.get(reader, [1])? == .Some([10])
+        assert e.get(reader, [2])? == .Some([24])
+    }
+}

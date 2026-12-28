@@ -1,0 +1,178 @@
+namespace transactions
+
+@tag("live")
+test "a fork during an open transaction excludes tentative changes, including after WAL recovery" {
+    provide { std.sys.Host, commit.Silent } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("db")?
+        std.sys.Fs.make_dir_all(path)?
+        let tenant: types.TenantId = .{ bytes: [1; 16] }
+        let database: types.DatabaseId = .{ bytes: [2; 16] }
+        {
+            let db = branches.Database.open(path, .Create, tenant, database)?
+            let e = Engine.new(move db)
+            defer Engine.close(move e)
+            accounts(mut e)?
+            let a = e.begin(0, .ReadCommitted, false)?
+            e.start(a, 1)?
+            put(mut e, a, 1, 11)?
+            put(mut e, a, 2, 22)?
+            e.end_statement(a)?
+            let child = e.manage(2, .Fork { branch: 0, at: .Head, name: [1] })?
+            assert child == 2
+            let b = e.begin(child, .ReadCommitted, false)?
+            e.start(b, 2)?
+            assert e.lock(b, [1], .Nowait)? == .Locked(.Some([10]))
+            e.stage(b, .{ key: [1], value: .Some([]) })?
+            e.end_statement(b)?
+            assert e.commit_tx(b, 3)? == .Published(3)
+            assert e.commit_tx(a, 4)? == .Published(4)
+            let c = e.begin(0, .ReadCommitted, false)?
+            e.start(c, 4)?
+            put(mut e, c, 1, 99)?
+        }
+        let db = branches.Database.open(path, .Recover, tenant, database)?
+        let e = Engine.new(move db)
+        defer Engine.close(move e)
+        let parent = e.begin(0, .ReadCommitted, true)?
+        let child = e.begin(2, .ReadCommitted, true)?
+        e.start(parent, 5)?
+        e.start(child, 5)?
+        assert e.scan(parent, [], .None)? == [
+            .{ key: [1], value: .Some([11]) }, .{ key: [2], value: .Some([22]) },
+        ]
+        assert e.scan(child, [], .None)? == [
+            .{ key: [1], value: .Some([]) }, .{ key: [2], value: .Some([20]) },
+        ]
+    }
+}
+
+@tag("native")
+test "a cancelled waiter no longer blocks a third transaction, even before block termination" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+        accounts(mut e)?
+        let a = e.begin(0, .ReadCommitted, false)?
+        let b = e.begin(0, .ReadCommitted, false)?
+        let c = e.begin(0, .ReadCommitted, false)?
+        e.start(a, 1)?
+        e.start(b, 1)?
+        e.start(c, 1)?
+        put(mut e, a, 1, 11)?
+        put(mut e, b, 2, 99)?
+        assert e.lock(b, [1], .Wait)? == .Waiting
+        assert e.lock(c, [2], .Wait)? == .Waiting
+        assert (try { let _ = e.end_statement(b)?; false } catch { Error.Invalid => true, _ => ? })
+        e.reject(b)?
+        assert e.lock(c, [2], .Wait)? == .Locked(.Some([20]))
+        e.stage(c, .{ key: [2], value: .Some([22]) })?
+        e.end_statement(c)?
+        assert e.commit_tx(c, 1)? == .Published(2)
+        assert (try { let _ = e.start(b, 1)?; false } catch { Error.Failed => true, _ => ? })
+        assert e.commit_tx(b, 1)? == .RolledBack
+        e.end_statement(a)?
+        assert e.commit_tx(a, 1)? == .Published(3)
+    }
+}
+
+@tag("native")
+test "dropping a writer's branch rejects its commit and discards the transaction" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+        let branch = e.manage(1, .Fork { branch: 0, at: .Head, name: [1] })?
+        let a = e.begin(branch, .RepeatableRead, false)?
+        e.start(a, 1)?
+        put(mut e, a, 1, 11)?
+        e.end_statement(a)?
+        let _ = e.manage(2, .Drop(branch))?
+        let fresh = e.manage(3, .Fork { branch: 0, at: .Head, name: [1] })?
+        assert (try { let _ = e.commit_tx(a, 4)?; false } catch { branches.Error.Invalid => true, _ => ? })
+        assert (try { e.start(a, 4)?; false } catch { Error.Invalid => true, _ => ? })
+        let b = e.begin(fresh, .ReadCommitted, true)?
+        e.start(b, 4)?
+        assert e.get(b, [1])? == .None
+    }
+}
+
+@tag("native")
+test "a waiter on a released inner write follows the top transaction while a new lock sees the rollback" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+        accounts(mut e)?
+        let a = e.begin(0, .ReadCommitted, false)?
+        let b = e.begin(0, .ReadCommitted, false)?
+        let c = e.begin(0, .ReadCommitted, false)?
+        e.savepoint(a, "s")?
+        e.savepoint(a, "t")?
+        e.start(a, 1)?
+        put(mut e, a, 1, 11)?
+        e.end_statement(a)?
+        e.release(a, "t")?
+        e.start(b, 1)?
+        assert e.lock(b, [1], .Wait)? == .Waiting
+        e.rollback_to(a, "s")?
+        e.start(c, 1)?
+        assert e.lock(c, [1], .Nowait)? == .Locked(.Some([10]))
+        e.abort(c)?
+        assert e.lock(b, [1], .Wait)? == .Waiting
+        assert e.commit_tx(a, 1)? == .ReadOnly
+        assert e.lock(b, [1], .Wait)? == .Locked(.Some([10]))
+        e.abort(b)?
+    }
+}
+
+@tag("native")
+test "a resumed wait on a retired branch fails the statement and releases its pinned reader" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+        let branch = e.manage(1, .Fork { branch: 0, at: .Head, name: [1] })?
+        let holder = e.begin(branch, .ReadCommitted, false)?
+        let waiter = e.begin(branch, .ReadCommitted, false)?
+        e.start(holder, 2)?
+        e.start(waiter, 2)?
+        put(mut e, holder, 1, 10)?
+        put(mut e, waiter, 2, 20)?
+        assert e.lock(waiter, [1], .Wait)? is .Waiting
+        let _ = e.manage(3, .Drop(branch))?
+        assert (try { let _ = e.lock(waiter, [1], .Wait)?; false } catch { branches.Error.Invalid => true, _ => ? })
+        let i = index(e, waiter)?
+        assert e.active[i].failed && !e.active[i].executing
+        assert e.active[i].reader == 0 && e.active[i].waiting.is_none() && e.active[i].edits.is_empty()
+        assert e.manager.mark(waiter) == 0
+        assert e.commit_tx(waiter, 4)? is .RolledBack
+        e.abort(holder)?
+        let _ = e.manage(90000, .Checkpoint)?
+    }
+}
+
+@tag("native")
+test "rolling back to the same name twice creates distinct replacement subtransactions" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+        let tx = e.begin(0, .ReadCommitted, false)?
+        let i = index(e, tx)?
+        e.savepoint(tx, "s")?
+        for _ in 0..2 {
+            let prior = current_scope(e.active[i])
+            e.start(tx, 1)?
+            put(mut e, tx, 1, 11)?
+            e.end_statement(tx)?
+            e.rollback_to(tx, "s")?
+            assert current_scope(e.active[i]) > prior
+            assert e.manager.mark(tx) == 0
+        }
+        e.release(tx, "s")?
+        assert e.commit_tx(tx, 1)? is .ReadOnly
+    }
+}

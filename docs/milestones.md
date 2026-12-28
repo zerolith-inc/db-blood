@@ -1,6 +1,6 @@
 # Phase 1 実装マイルストーン
 
-最初の大きな目標は **M3のブランチ対応KVエンジン** です。SQLを実装する前に、分岐・更新・削除・再起動を試せます。M6で同じ操作を `psql` とCLIから試せるようにし、M8で[Phase 1の全受け入れ手順](../.ael/phase1.k)を通します。
+**M4のトランザクション対応KV**まで、分岐・並行更新・取り消し・再起動を試せます。M6で同じ操作を `psql` とCLIから試せるようにし、M8で[Phase 1の全受け入れ手順](../.ael/phase1.k)を通します。
 
 上から順に、最初の未完了項目が次の着手点です。各項目は、その段階のBlood実装で完了条件を再現できた時点でチェックし、確認手順と結果へのリンクを添えます。パッケージ名は主な実装先を示します。後の段階で必要な機能は順次追加します。
 
@@ -46,11 +46,13 @@
 
 ## SQLとアプリケーション接続
 
-- [ ] **M4　トランザクション対応KV**
+- [x] **M4　トランザクション対応KV**
 
   `transactions` に文ごとの読み取り時点、未確定の変更、ロック、SAVEPOINTを実装します。
 
   **完了条件**　[並行操作](transaction-schedules.md)で、他の取引の未確定変更が見えず、自分の変更は読める。READ COMMITTEDでは次の文で他の取引の確定を観測でき、SAVEPOINTまでの巻き戻しと全体の中止を区別できる。
+
+  **確認結果**　`nix develop -c blood test --engine native -k transactions -k locks` で[取引の可視性](../pkg/transactions/transactions_tests.blood)、[実ファイル再起動と待機解除](../pkg/transactions/recovery_tests.blood)、[行・表の競合80組](../pkg/locks/modes_tests.blood)、[待機順と取消・循環](../pkg/transactions/conflict_tests.blood)、[確定中断と2度の復旧](../pkg/transactions/commit_tests.blood)を含む53件を確認しました。[KVでの実行範囲](transaction-schedules.md#bloodのkvで確認する範囲)とSQL接続の合格判定を分けています。
 
 - [ ] **M5　エンジンにSQLを直接渡して実行**
 
