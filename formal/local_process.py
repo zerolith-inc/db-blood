@@ -292,7 +292,7 @@ def negotiate(sock):
         raise AssertionError("missing startup negotiation")
 
 
-def cancel_across_stall(proc, waiter, *, holder=None, queued_port=None, early=None):
+def cancel_across_stall(proc, waiter, *, holder=None, queued_port=None, early=None, reset=False):
     # Freeze the loop in place of a long synchronous SQL statement.
     cancel = waiter.pgconn.cancel_conn()
     poll = psycopg.pq.PollingStatus
@@ -318,9 +318,13 @@ def cancel_across_stall(proc, waiter, *, holder=None, queued_port=None, early=No
                     os.dup2(early.fileno(), cancel.socket)
                 if cancel.poll() != poll.WRITING or cancel.poll() != poll.READING:
                     raise AssertionError(("libpq did not send cancellation", cancel.error_message))
-                if early is None:
+                if reset:
+                    with socket.socket(fileno=os.dup(holder.pgconn.socket)) as sock:
+                        sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                    holder.close()
+                elif early is None:
                     time.sleep(0.35)  # Pass the 250 ms deadline with the complete request queued.
-                if holder is not None:
+                if holder is not None and not reset:
                     holder.pgconn.send_query(b"COMMIT")
             finally:
                 proc.send_signal(signal.SIGCONT)
@@ -331,13 +335,14 @@ def cancel_across_stall(proc, waiter, *, holder=None, queued_port=None, early=No
 
 
 @contextmanager
-def two_free_descriptors(proc):
-    # One for WAL replacement, one for libpq cancellation.
+def free_descriptors(proc, count):
+    # Set the limit just below the next free slot. Include occupied
+    # descriptors above the WAL spare so closing the holder frees a slot.
     used = {int(fd) for fd in os.listdir(f"/proc/{proc.pid}/fd")}
-    free = [fd for fd in range(max(used) + 3) if fd not in used]
+    free = [fd for fd in range(max(used) + count + 2) if fd not in used]
     limit = resource.prlimit(proc.pid, resource.RLIMIT_NOFILE)
     try:
-        resource.prlimit(proc.pid, resource.RLIMIT_NOFILE, (free[1] + 1, limit[1]))
+        resource.prlimit(proc.pid, resource.RLIMIT_NOFILE, (free[count], limit[1]))
         yield
     finally:
         if proc.poll() is None:
@@ -353,7 +358,7 @@ def completion(conn, expected, state):
         raise AssertionError(("completion", expected, state, results, conn.info.transaction_status.name))
 
 
-def cancel_at_commit(executable, root, case, waiter_first):
+def cancel_at_release(executable, root, case, waiter_first):
     port = free_port()
     dsn = client["local_dsn"](HOST, port)
     with running(executable, root / f"{case}-{waiter_first}", port) as (proc, observer), ExitStack() as stack:
@@ -365,7 +370,7 @@ def cancel_at_commit(executable, root, case, waiter_first):
         if not waiter_first:
             waiter, holder = holder, waiter
         if case != "ordinary":
-            stack.enter_context(two_free_descriptors(proc))
+            stack.enter_context(free_descriptors(proc, 1 if case == "reset" else 2))
         if case == "during":
             query(holder, "CREATE TABLE work(i bigint PRIMARY KEY)", [{"tag": "CREATE TABLE"}])
         query(holder, "BEGIN; UPDATE items SET label='holder' WHERE id=2",
@@ -378,7 +383,7 @@ def cancel_at_commit(executable, root, case, waiter_first):
             prefix = "UPDATE 1"
         first = next_result(waiter, time.monotonic() + 5, "missing prefix")
         if first is None or response(first) != {"tag": prefix} or not waiter.pgconn.is_busy():
-            raise AssertionError("expected lock wait before commit")
+            raise AssertionError("expected lock wait before release")
         tags = [{"tag": "COMMIT"}]
         if case == "during":
             # Wait for CPU time in the synchronous batch, not just wall time
@@ -393,17 +398,21 @@ def cancel_at_commit(executable, root, case, waiter_first):
                     raise AssertionError("missed synchronous insert")
             waiter.cancel_safe(timeout=5)
             tags.insert(0, {"tag": "INSERT 0 3500"})
+        elif case == "reset":
+            cancel_across_stall(proc, waiter, holder=holder, reset=True)
         elif case == "queued":
             idle = stack.enter_context(socket.create_connection((HOST, port), timeout=3))
             negotiate(idle)
             cancel_across_stall(proc, waiter, holder=holder, queued_port=port)
         else:
             cancel_across_stall(proc, waiter, holder=holder, early=early)
-        completion(holder, tags, "IDLE")
+        if case != "reset":
+            completion(holder, tags, "IDLE")
         completion(waiter, [{"error": "57014"}], "INERROR" if case == "during" else "IDLE")
         if case == "during":
             query(waiter, "ROLLBACK", [{"tag": "ROLLBACK"}])
-        query(observer, client["SELECT"], [dict(client["BASE"], rows=[["1", "base"], ["2", "holder"]])])
+        expected = client["BASE"] if case == "reset" else dict(client["BASE"], rows=[["1", "base"], ["2", "holder"]])
+        query(observer, client["SELECT"], [expected])
         query(waiter, "BEGIN; UPDATE items SET label='next' WHERE id=2; COMMIT",
               [{"tag": "BEGIN"}, {"tag": "UPDATE 1"}, {"tag": "COMMIT"}])
         query(observer, client["SELECT"], [dict(client["BASE"], rows=[["1", "base"], ["2", "next"]])])
@@ -497,7 +506,7 @@ def reset_waiter(dsn, holder, observer):
 
 
 def cancel_under_pressure(proc, port, holder, waiter):
-    with two_free_descriptors(proc):
+    with free_descriptors(proc, 2):
         with socket.create_connection((HOST, port), timeout=4) as peer, peer.makefile("rb") as reader:
             packet = struct.pack("!I", 196608) + b"user\0postgres\0database\0main\0\0"
             # Split the length word across a read without any queued successor.
@@ -621,7 +630,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as root:
         configure(Path(root))
         lifecycle(executable, Path(root))
-        for case in ("during", "queued", "ordinary"):
+        for case in ("during", "queued", "ordinary", "reset"):
             for waiter_first in (True, False):
-                cancel_at_commit(executable, Path(root), case, waiter_first)
-    print("M6 local process: startup, exclusion, cancel, disconnect, SIGTERM, SIGKILL and damaged store checked.")
+                cancel_at_release(executable, Path(root), case, waiter_first)
+    print("M6 local process: startup, exclusion, cancel, descriptor recovery, disconnect, SIGTERM, SIGKILL and damaged store checked.")

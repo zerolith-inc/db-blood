@@ -59,12 +59,19 @@ Ordinary == /\ probe = "startup" /\ free = 2 /\ peer = "waiting"
             /\ probe' = "ordinary" /\ UNCHANGED <<free, query>>
 During == /\ probe = "new" /\ peer = "waiting" /\ Release /\ holder' = "commit"
           /\ probe' = "backlog" /\ UNCHANGED free
+\* A lower soft limit leaves only WAL capacity and defers a queued
+\* cancellation. Admission can recover on holder reset (before retry),
+\* or when the limit itself is restored (direct delivery below).
+Defer == /\ probe = "new" /\ free = 2 /\ holder = "active" /\ peer = "waiting"
+         /\ probe' = "deferred" /\ free' = 1 /\ UNCHANGED query
+Recover == /\ probe = "deferred" /\ Release /\ holder' = "disconnect"
+           /\ probe' = "recovered" /\ free' = free + 1
 Stall == /\ probe = "received" /\ probe' = "expired"
          /\ UNCHANGED <<free, query>>
-Pending == probe \in {"received","expired","behind","ordinary","backlog"}
+Pending == probe \in {"received","expired","behind","ordinary","backlog","deferred","recovered"}
 Deliver == /\ Pending /\ Cancel
-           /\ probe' = "closed" /\ free' = IF probe = "backlog" THEN free ELSE free + 1
-NextProbe == Accept \/ Classify \/ Handoff \/ Ordinary \/ During \/ Stall \/ Deliver
+           /\ probe' = "closed" /\ free' = IF probe \in {"backlog","recovered"} THEN free ELSE free + 1
+NextProbe == Accept \/ Classify \/ Handoff \/ Ordinary \/ During \/ Defer \/ Recover \/ Stall \/ Deliver
 Reserve == /\ free >= 1
            /\ (probe # "startup" /\ ~Pending => free >= 2)
            /\ (probe = "startup" => ENABLED (NextProbe /\ probe' = "closed"))
