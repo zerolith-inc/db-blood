@@ -11,14 +11,30 @@ Begin == /\ block = "idle" /\ ~discard
          /\ block' = "explicit" /\ event' = "begin"
          /\ UNCHANGED <<discard, committed, staged>>
 
+\* Parse, Bind and Describe may open a transaction without executing.
+\* Replacing a portal cannot undo a previous Execute.
+Analyze == /\ ~discard /\ block # "failed"
+           /\ block' = IF block = "idle" THEN "analysis" ELSE block
+           /\ event' = "analyze" /\ UNCHANGED <<discard, committed, staged>>
+
+\* A read Execute establishes the same boundary as a write.
+Read == /\ ~discard /\ block = "analysis"
+        /\ block' = "implicit" /\ event' = "read"
+        /\ UNCHANGED <<discard, committed, staged>>
+
+\* Model an empty Simple Query. Check actual INSERT publication on the wire.
+Simple == /\ ~discard /\ block \in {"idle", "analysis", "implicit"}
+          /\ block' = "idle" /\ staged' = committed
+          /\ event' = "simple" /\ UNCHANGED <<committed, discard>>
+
 Write == /\ ~discard /\ block # "failed"
-         /\ block' = IF block = "idle" THEN "implicit" ELSE block
+         /\ block' = IF block \in {"idle", "analysis"} THEN "implicit" ELSE block
          /\ staged' = ~staged /\ event' = "write"
          /\ UNCHANGED <<discard, committed>>
 
 \* A flushed command may be followed by a Simple Query in BEGIN.
 \* Neither its ReadyForQuery nor an empty Parse consumes the staged row.
-Preserve == /\ ~discard /\ block \in {"explicit", "implicit"}
+Preserve == /\ ~discard /\ block \in {"explicit", "implicit", "analysis"}
             /\ \/ event' \in {"flush", "emptyParse"}
                \/ block = "explicit" /\ event' = "simpleSet"
             /\ UNCHANGED <<block, discard, committed, staged>>
@@ -32,7 +48,7 @@ Skip == /\ discard /\ event' = "ignored"
         /\ UNCHANGED <<block, discard, committed, staged>>
 
 Sync == /\ event' = "sync" /\ discard' = FALSE
-        /\ IF block = "implicit"
+        /\ IF block \in {"analysis", "implicit"}
            THEN /\ block' = "idle"
                 /\ committed' = IF discard THEN committed ELSE staged
                 /\ staged' = committed'
@@ -50,7 +66,7 @@ Finish == /\ ~discard /\ block \in {"explicit", "failed"}
           /\ staged' = committed' /\ block' = "idle"
           /\ UNCHANGED discard
 
-Next == Begin \/ Write \/ Preserve \/ Error \/ Skip \/ Sync \/ DeferredFailure \/ Finish
+Next == Analyze \/ Read \/ Simple \/ Begin \/ Write \/ Preserve \/ Error \/ Skip \/ Sync \/ DeferredFailure \/ Finish
 Spec == Init /\ [][Next]_vars
 
 DiscardUntilSync == [][discard /\ event' # "sync" =>
@@ -61,11 +77,13 @@ PublishOnlyOnSuccess == [][committed' # committed =>
                                \/ block = "implicit" /\ event' = "sync"]_vars
 SyncBoundary == [][event' = "sync" =>
                     /\ discard' = FALSE
-                    /\ block' = (IF block = "implicit" THEN "idle" ELSE block)
+                    /\ block' = (IF block \in {"analysis", "implicit"} THEN "idle" ELSE block)
                     /\ (block = "implicit" /\ ~discard => committed' = staged)]_vars
 FailedSync == [][event' = "sync_error" =>
                  block' = "idle" /\ ~discard' /\ committed' = committed]_vars
 PendingWrite == [][event' \in {"flush", "emptyParse", "simpleSet"} =>
                      UNCHANGED <<block, discard, committed, staged>>]_vars
-IdleIsClean == block = "idle" => ~discard /\ committed = staged
+SimpleBoundary == [][event' = "simple" =>
+                      block' = "idle" /\ ~discard' /\ committed' = committed /\ staged' = committed]_vars
+IdleIsClean == block \in {"idle", "analysis"} => ~discard /\ committed = staged
 =========================================================================

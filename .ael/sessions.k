@@ -92,12 +92,13 @@ ael.Operation(ref.component("transactions"), "scope_exit") {
 
 impl.Bind(ref.invariant("sync_recovery")) {
     verified_by = [
-        impl.file("formal/extended_process.py", purpose = "Check PostgreSQL 18.7 visibility, discarded writes and explicit rollback after Sync. After Terminate require the original rows to remain visible and a conflicting observer UPDATE to complete within ten seconds."),
+        impl.file("pkg/executor/cycle_entry_tests.blood", purpose = "Check discard and recovery without a wire decoder, including implicit publication and explicit rollback."),
+        impl.file("formal/extended_process.py", purpose = "Check visibility on a second connection, discarded writes and explicit rollback after Sync on both live servers."),
         impl.file("formal/postgres/extended.py", purpose = "Observe pipeline errors and implicit commit boundaries."),
         impl.file("formal/Extended.tla", purpose = "Model a single-session Boolean write, discard until Sync and explicit versus implicit transaction recovery."),
         impl.file("formal/Extended.cfg", purpose = "Check publication and recovery boundaries across the finite protocol model.")
     ]
-    unverified = [impl.Gap { reason = "The model excludes savepoints, COPY and intermediate transaction control within a cycle. The PostgreSQL reference run leaves Blood decoder, publication and cleanup checks pending. Require the unnamed transcript and controls on a live Blood connection in #60." }]
+    unverified = [impl.Gap { reason = "The model excludes savepoints, COPY and intermediate transaction control within a cycle. Exercise the remaining message and transaction combinations on live PostgreSQL and Blood connections." }]
 }
 
 ael.Operation(ref.component("postgres"), "migration") {
