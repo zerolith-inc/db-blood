@@ -60,3 +60,13 @@ The Blood executor measures each supported INSERT, UPDATE and DELETE before stag
 For a table with a text primary key, bigint and text, inserting `('a', -1, NULL)` costs 44 bytes. Empty text costs 48 bytes and `'雪'` costs 51 bytes. An update restoring NULL after a transient change still counts both changes.
 
 `Session.pending_cost` reports the current transaction's DML. Parse, Describe and Bind add nothing. Execute stages the cost until successful implicit Sync or explicit commit. A failed implicit cycle discards it. `Session.committed_cost` reports publications observed by that session, saturating each counter at the unsigned 64-bit maximum.
+
+## Engine-local SQL reservations
+
+A trusted caller sets optional row and byte limits with `Engine.set_work_budget` and passes the returned identity to `Session.for_work`. The same principal keeps the same account across connections and branches in one open engine. A limit of zero blocks positive use of that dimension. An omitted limit allows use up to the counter's range. Edits preserve both counters and fail below their combined value.
+
+`Engine.work_usage` includes every unfinished reservation, even while a session waits for a row lock. On retry the engine restores the statement prefix. A successful publication transfers its reservation to spent work. An unknown outcome keeps the reservation until the engine closes. A reopened engine rejects old identities and has no recovered ledger.
+
+An implicit Execute holds capacity until Sync. A failed implicit cycle releases all its reservations immediately. For example, a waiting session inserts one row (49 bytes) and updates the first matching row (52 bytes). The lock owner holds 50 bytes on the second row. If the owner commits the predicate change, the waiter skips that row and the two sessions spend 151 bytes together. If the owner rolls back, the waiter must update both rows. It needs 153 bytes. At 152 bytes the entire implicit cycle fails with `53400`.
+
+Run `nix develop -c blood test --engine native -k 'logical cost' -k 'work budget'` to check the [v2 vectors](../pkg/executor/logical_cost_tests.blood) and [SQL schedules](../pkg/executor/work_budget_tests.blood). The [budget model](../formal/Budget.tla) covers contention and expiry. The [reservation model](../formal/WorkReservation.tla) checks a retried suffix and uncertain publication for two sessions.
