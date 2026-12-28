@@ -7,6 +7,101 @@ priv fn counter_bytes(n: u64) -> Vec<u8> {
 }
 
 @tag("native")
+test "read-only reservation failure releases earlier table locks" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+        let a = e.begin(0, .ReadCommitted, true)?
+        let b = e.begin(0, .ReadCommitted, false)?
+        assert e.relation(a, [5], .TableAccessShare)?
+        assert !e.relation(b, [5], .TableAccessExclusive)?
+        e.start(a, 1)?
+        assert (try { let _ = e.reserve_range(a, [1], 1)?; false } catch { Error.ReadOnly => true, _ => ? })
+        assert (try { let _ = e.get(a, [1])?; false } catch { Error.Failed => true, _ => ? })
+        assert e.commit_tx(a, 1)? == .RolledBack
+        assert e.relation(b, [5], .TableAccessExclusive)?
+    }
+}
+
+@tag("native")
+test "a table wait on a retired branch releases the snapshot and rolls back" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+        let branch = e.manage(1, .Fork { branch: 0, at: .Head, name: [1] })?
+        let a = e.begin(branch, .ReadCommitted, false)?
+        let b = e.begin(branch, .RepeatableRead, false)?
+        e.start(b, 1)?
+        put(mut e, b, 2, 22)?
+        e.end_statement(b)?
+        assert e.relation(a, [5], .TableAccessExclusive)?
+        assert !e.relation(b, [5], .TableAccessShare)?
+        let _ = e.manage(2, .Drop(branch))?
+        assert (try { let _ = e.relation(b, [5], .TableAccessShare)?; false } catch { branches.Error.Invalid => true, _ => ? })
+        assert e.manager.mark(b) == 0
+        assert e.active[index(e, b)?].reader == 0
+        assert e.commit_tx(b, 2)? == .RolledBack
+        e.abort(a)?
+    }
+}
+
+@tag("native")
+@tag("faults")
+test "a failed sync unwinds both pending table and counter waits" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+        let a = e.begin(0, .ReadCommitted, false)?
+        let b = e.begin(0, .RepeatableRead, false)?
+        let c = e.begin(0, .ReadCommitted, false)?
+        e.start(b, 1)?
+        put(mut e, b, 2, 22)?
+        e.end_statement(b)?
+        assert e.relation(a, [5], .TableAccessExclusive)?
+        assert !e.relation(b, [5], .TableAccessShare)?
+        e.start(a, 1)?
+        put(mut e, a, 1, 11)?
+        e.end_statement(a)?
+        e.start(c, 1)?
+        assert (try { let _ = e.reserve_range(c, [1], 1)?; false } catch { Error.Waiting => true, _ => ? })
+        let _ = std.sim.Disk.run(.Cut { at: 2, before: true })?
+        assert (try { let _ = e.commit_tx(a, 2)?; false } catch { commit.Error.Unknown => true, _ => ? })
+        assert (try { let _ = e.relation(b, [5], .TableAccessShare)?; false } catch { branches.Error.Unavailable => true, _ => ? })
+        assert e.commit_tx(b, 2)? == .RolledBack
+        assert (try { let _ = e.resume_write(c)?; false } catch { branches.Error.Unavailable => true, _ => ? })
+        assert e.commit_tx(c, 2)? == .RolledBack
+    }
+}
+
+@tag("native")
+test "corrupt counters cannot publish earlier changes from the same statement" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+        let a = e.begin(0, .ReadCommitted, false)?
+        e.start(a, 1)?
+        put(mut e, a, 1, 1)?
+        e.end_statement(a)?
+        assert e.commit_tx(a, 1)? == .Published(1)
+        let b = e.begin(0, .ReadCommitted, false)?
+        e.start(b, 2)?
+        put(mut e, b, 2, 22)?
+        assert (try { let _ = e.reserve_range(b, [1], 1)?; false } catch { branches.Error.Corrupt => true, _ => ? })
+        let c = e.begin(0, .ReadCommitted, false)?
+        e.start(c, 2)?
+        assert e.lock(c, [1], .Skip)? == .Locked(.Some([1]))
+        assert e.lock(c, [2], .Skip)? == .Locked(.None)
+        assert (try { e.end_statement(b)?; false } catch { Error.Failed => true, _ => ? })
+        assert e.commit_tx(b, 2)? == .RolledBack
+        assert e.db.head(0)? == 1 && e.get(c, [2])? is .None
+    }
+}
+
+@tag("native")
 @tag("faults")
 test "private relation names become unavailable after a concurrent WAL sync failure" {
     provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
