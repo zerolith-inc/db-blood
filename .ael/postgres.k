@@ -74,6 +74,7 @@ impl.Bind(ref.component("postgres")) {
 
 impl.Bind(ref.invariant("sql_observations")) {
     verified_by = [
+        impl.file("formal/postgres/tuple_limits.py", purpose = "Replay PostgreSQL heap and B-tree size boundaries including PGLZ, diagnostic names and transaction rollback."),
         impl.file("formal/postgres/local_server.py", purpose = "Check the exact Simple Query sequence and observations, including transaction state after errors and effects visible on reconnect."),
         impl.file("formal/postgres/parser.jsonl", purpose = "Distinguish parse failures from later errors by checking whether a leading statement ran on PostgreSQL 18.7."),
         impl.file("pkg/parser/parser_tests.blood", purpose = "Parse whole Query messages from the PostgreSQL transcripts, check statement counts and character positions, and retain owned diagnostics."),
