@@ -40,8 +40,8 @@ Cancel == /\ peer = "waiting" /\ peer' = "cancelled"
           /\ sent' = sent \o <<"57014","failed">>
           /\ UNCHANGED <<half, holder, value>>
 \* free counts descriptors after the two existing sessions. A single
-\* startup may use the cancel slot. One queued successor and one delay
-\* crossing the deadline suffice to distinguish the two loss cases.
+\* startup may use the cancel slot. Bound the backlog to one incomplete
+\* startup followed by one complete cancellation, and one deadline tick.
 Accept == /\ probe = "new" /\ free >= 2 /\ probe' = "startup"
           /\ free' = free - 1 /\ UNCHANGED query
 Classify == /\ probe = "startup"
@@ -51,13 +51,20 @@ Classify == /\ probe = "startup"
 \* A queued, complete cancellation replaces an incomplete startup in
 \* the same slot, without a timer tick or a spare descriptor.
 Handoff == /\ probe = "startup" /\ free = 1 /\ peer = "waiting"
-           /\ probe' = "received" /\ UNCHANGED <<free, query>>
+           /\ probe' \in {"received","behind"} /\ UNCHANGED <<free, query>>
+\* The ordinary startup may precede both SQL connections in dispatch
+\* order. During a synchronous holder Query, arrival is visible only
+\* on return from commit. No cancellation can retract that commit.
+Ordinary == /\ probe = "startup" /\ free = 2 /\ peer = "waiting"
+            /\ probe' = "ordinary" /\ UNCHANGED <<free, query>>
+During == /\ probe = "new" /\ peer = "waiting" /\ Release /\ holder' = "commit"
+          /\ probe' = "backlog" /\ UNCHANGED free
 Stall == /\ probe = "received" /\ probe' = "expired"
          /\ UNCHANGED <<free, query>>
-Pending == probe \in {"received","expired"}
+Pending == probe \in {"received","expired","behind","ordinary","backlog"}
 Deliver == /\ Pending /\ Cancel
-           /\ probe' = "closed" /\ free' = free + 1
-NextProbe == Accept \/ Classify \/ Handoff \/ Stall \/ Deliver
+           /\ probe' = "closed" /\ free' = IF probe = "backlog" THEN free ELSE free + 1
+NextProbe == Accept \/ Classify \/ Handoff \/ Ordinary \/ During \/ Stall \/ Deliver
 Reserve == /\ free >= 1
            /\ (probe # "startup" /\ ~Pending => free >= 2)
            /\ (probe = "startup" => ENABLED (NextProbe /\ probe' = "closed"))
@@ -66,6 +73,9 @@ Next == NextProbe \/ (~Pending /\ QueryStep /\ UNCHANGED <<free, probe>>)
 Service == /\ (probe = "startup" /\ free = 1 /\ peer = "waiting" =>
                ENABLED (Next /\ probe' = "received"))
            /\ (Pending => ~ENABLED (Next /\ probe' = "closed" /\ peer' # "cancelled"))
+\* Delivery includes draining the bounded queue. Check priority at the
+\* point of dispatch, not just eventual cancellation after a resume.
+Priority == Pending => ~ENABLED (Next /\ Resume)
 Drain == (probe = "startup" \/ Pending) ~> probe \in {"client","closed"}
 Spec == Init /\ WF_vars(Classify) /\ WF_vars(Deliver) /\ [][Next]_vars /\ WF_query(Release) /\ WF_query(Prefix)
         /\ WF_query(Resume) /\ WF_query(Read)

@@ -286,31 +286,127 @@ def next_result(conn, deadline, failure):
     return conn.pgconn.get_result()
 
 
-def cancel_across_stall(proc, waiter):
-    # Negotiate on the libpq cancel socket to prove the server has accepted
-    # it. Freeze the loop in place of a long synchronous SQL statement.
+def negotiate(sock):
+    sock.sendall(struct.pack("!II", 8, 80877103))  # SSLRequest
+    if sock.recv(1) != b"N":
+        raise AssertionError("missing startup negotiation")
+
+
+def cancel_across_stall(proc, waiter, *, holder=None, queued_port=None, early=None):
+    # Freeze the loop in place of a long synchronous SQL statement.
     cancel = waiter.pgconn.cancel_conn()
     poll = psycopg.pq.PollingStatus
     try:
-        cancel.start()
-        with socket.socket(fileno=os.dup(cancel.socket)) as sock:
-            sock.settimeout(3)
-            sock.sendall(struct.pack("!II", 8, 80877103))  # SSLRequest
-            if sock.recv(1) != b"N":
-                raise AssertionError("missing negotiation on reserved slot")
+        with ExitStack() as stack:
+            if holder is None:
+                cancel.start()
+                # Prove the reserved startup was accepted before the stall.
+                sock = stack.enter_context(socket.socket(fileno=os.dup(cancel.socket)))
+                sock.settimeout(3)
+                negotiate(sock)
             proc.send_signal(signal.SIGSTOP)
             try:
                 if not os.WIFSTOPPED(os.waitpid(proc.pid, os.WUNTRACED)[1]):
                     raise AssertionError("server did not pause")
+                if queued_port is not None:
+                    stack.enter_context(socket.create_connection((HOST, queued_port), timeout=3))
+                if holder is not None:
+                    cancel.start()
+                if early is not None:
+                    # Send libpq's unmodified packet on the negotiated socket
+                    # that the server accepted before either SQL connection.
+                    os.dup2(early.fileno(), cancel.socket)
                 if cancel.poll() != poll.WRITING or cancel.poll() != poll.READING:
                     raise AssertionError(("libpq did not send cancellation", cancel.error_message))
-                time.sleep(0.35)  # Pass the 250 ms deadline with the complete request queued.
+                if early is None:
+                    time.sleep(0.35)  # Pass the 250 ms deadline with the complete request queued.
+                if holder is not None:
+                    holder.pgconn.send_query(b"COMMIT")
             finally:
                 proc.send_signal(signal.SIGCONT)
-            if not select.select([sock], [], [], 3)[0] or cancel.poll() != poll.OK:
+            if not select.select([cancel.socket], [], [], 3)[0] or cancel.poll() != poll.OK:
                 raise AssertionError(("cancellation did not receive EOF", cancel.error_message))
     finally:
         cancel.finish()
+
+
+@contextmanager
+def two_free_descriptors(proc):
+    # One for WAL replacement, one for libpq cancellation.
+    used = {int(fd) for fd in os.listdir(f"/proc/{proc.pid}/fd")}
+    free = [fd for fd in range(max(used) + 3) if fd not in used]
+    limit = resource.prlimit(proc.pid, resource.RLIMIT_NOFILE)
+    try:
+        resource.prlimit(proc.pid, resource.RLIMIT_NOFILE, (free[1] + 1, limit[1]))
+        yield
+    finally:
+        if proc.poll() is None:
+            resource.prlimit(proc.pid, resource.RLIMIT_NOFILE, limit)
+
+
+def completion(conn, expected, state):
+    deadline = time.monotonic() + 10
+    results = []
+    while (result := next_result(conn, deadline, "missing completion")) is not None:
+        results.append(response(result))
+    if results != expected or conn.info.transaction_status.name != state:
+        raise AssertionError(("completion", expected, state, results, conn.info.transaction_status.name))
+
+
+def cancel_at_commit(executable, root, case, waiter_first):
+    port = free_port()
+    dsn = client["local_dsn"](HOST, port)
+    with running(executable, root / f"{case}-{waiter_first}", port) as (proc, observer), ExitStack() as stack:
+        query(observer, client["SEED"], [{"tag": "CREATE TABLE"}, {"tag": "CREATE INDEX"}, {"tag": "INSERT 0 2"}])
+        if case == "ordinary":
+            early = stack.enter_context(socket.create_connection((HOST, port), timeout=3))
+            negotiate(early)
+        waiter, holder = [stack.enter_context(closing(psycopg.connect(dsn, autocommit=True))) for _ in range(2)]
+        if not waiter_first:
+            waiter, holder = holder, waiter
+        if case != "ordinary":
+            stack.enter_context(two_free_descriptors(proc))
+        if case == "during":
+            query(holder, "CREATE TABLE work(i bigint PRIMARY KEY)", [{"tag": "CREATE TABLE"}])
+        query(holder, "BEGIN; UPDATE items SET label='holder' WHERE id=2",
+              [{"tag": "BEGIN"}, {"tag": "UPDATE 1"}], "INTRANS")
+        if case == "during":
+            waiter.pgconn.send_query(b"BEGIN; UPDATE items SET label='blocked' WHERE id=2; COMMIT")
+            prefix = "BEGIN"
+        else:
+            waiter.pgconn.send_query(b"UPDATE items SET label='early' WHERE id=1; UPDATE items SET label='blocked' WHERE id=2")
+            prefix = "UPDATE 1"
+        first = next_result(waiter, time.monotonic() + 5, "missing prefix")
+        if first is None or response(first) != {"tag": prefix} or not waiter.pgconn.is_busy():
+            raise AssertionError("expected lock wait before commit")
+        tags = [{"tag": "COMMIT"}]
+        if case == "during":
+            # Wait for CPU time in the synchronous batch, not just wall time
+            # since the send. A completed batch would not test this ordering.
+            sql = "INSERT INTO work VALUES " + ",".join(f"({i})" for i in range(3500)) + "; COMMIT"
+            stat = Path(f"/proc/{proc.pid}/stat")
+            start = int(stat.read_text().split()[13])
+            holder.pgconn.send_query(sql.encode())
+            deadline = time.monotonic() + 5
+            while int(stat.read_text().split()[13]) < start + 3:
+                if time.monotonic() >= deadline or select.select([holder.pgconn.socket], [], [], 0.002)[0]:
+                    raise AssertionError("missed synchronous insert")
+            waiter.cancel_safe(timeout=5)
+            tags.insert(0, {"tag": "INSERT 0 3500"})
+        elif case == "queued":
+            idle = stack.enter_context(socket.create_connection((HOST, port), timeout=3))
+            negotiate(idle)
+            cancel_across_stall(proc, waiter, holder=holder, queued_port=port)
+        else:
+            cancel_across_stall(proc, waiter, holder=holder, early=early)
+        completion(holder, tags, "IDLE")
+        completion(waiter, [{"error": "57014"}], "INERROR" if case == "during" else "IDLE")
+        if case == "during":
+            query(waiter, "ROLLBACK", [{"tag": "ROLLBACK"}])
+        query(observer, client["SELECT"], [dict(client["BASE"], rows=[["1", "base"], ["2", "holder"]])])
+        query(waiter, "BEGIN; UPDATE items SET label='next' WHERE id=2; COMMIT",
+              [{"tag": "BEGIN"}, {"tag": "UPDATE 1"}, {"tag": "COMMIT"}])
+        query(observer, client["SELECT"], [dict(client["BASE"], rows=[["1", "base"], ["2", "next"]])])
 
 
 def cancel_waiter(holder, waiter, *, reference=False, stall=None):
@@ -401,13 +497,7 @@ def reset_waiter(dsn, holder, observer):
 
 
 def cancel_under_pressure(proc, port, holder, waiter):
-    # Leave two descriptors after the ordinary clients. The WAL head
-    # needs one of them. The other must remain available to libpq cancel.
-    used = {int(fd) for fd in os.listdir(f"/proc/{proc.pid}/fd")}
-    free = [fd for fd in range(max(used) + 3) if fd not in used]
-    limit = resource.prlimit(proc.pid, resource.RLIMIT_NOFILE)
-    try:
-        resource.prlimit(proc.pid, resource.RLIMIT_NOFILE, (free[1] + 1, limit[1]))
+    with two_free_descriptors(proc):
         with socket.create_connection((HOST, port), timeout=4) as peer, peer.makefile("rb") as reader:
             packet = struct.pack("!I", 196608) + b"user\0postgres\0database\0main\0\0"
             # Split the length word across a read without any queued successor.
@@ -447,9 +537,6 @@ def cancel_under_pressure(proc, port, holder, waiter):
         if answers != [{"tag": "UPDATE 1"}, {"tag": "ROLLBACK"}]:
             raise AssertionError(("late cancel", answers))
         readback(waiter, ITEMS)
-    finally:
-        if proc.poll() is None:
-            resource.prlimit(proc.pid, resource.RLIMIT_NOFILE, limit)
 
 
 def sessions(proc, port):
@@ -534,4 +621,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as root:
         configure(Path(root))
         lifecycle(executable, Path(root))
+        for case in ("during", "queued", "ordinary"):
+            for waiter_first in (True, False):
+                cancel_at_commit(executable, Path(root), case, waiter_first)
     print("M6 local process: startup, exclusion, cancel, disconnect, SIGTERM, SIGKILL and damaged store checked.")
