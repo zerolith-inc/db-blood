@@ -9,6 +9,7 @@ damage only. Authentication and the actual file format are outside this model.
 import json
 from dataclasses import dataclass, replace
 from itertools import product
+from pathlib import Path
 from zlib import crc32
 
 
@@ -118,7 +119,7 @@ class Catalog:
             return next(t for t, e in self.live.items() if e.root == A and e.name == "staging")
         return target
 
-    def inspect(self, grants, target, base, request):
+    def inspect(self, grants, target, base, request, *, ancestor=None):
         listing = tuple(t for t in self.live if self.can_read(grants, t)
                         and (t[0] == target[0] or self.fault == "foreign listing"))
         allowed = self.can_read(grants, target)
@@ -126,7 +127,13 @@ class Catalog:
         if self.fault == "existence" and not allowed and target in self.live:
             history = "forbidden"
         diff = None
-        if allowed and (self.can_read(grants, base) or self.fault == "one endpoint"):
+        # By default the other endpoint is itself the common base.
+        if ancestor is None:
+            ancestor = base
+        can_compare = self.fault == "one endpoint" or (
+            self.can_read(grants, base) and
+            (self.fault == "skip ancestor" or self.can_read(grants, ancestor)))
+        if allowed and can_compare:
             same_mask = self.live[target].mask_root == self.live[base].mask_root
             if self.fault == "boolean mask":
                 same_mask = self.live[target].masked == self.live[base].masked
@@ -258,6 +265,9 @@ def exercise(fault=None):
     expect("CreateWork", c.create(WORK, Entry(A, "test", A, (seed,))), True)
     nested = (1, "branch", 8)
     expect("NestedName", c.create(nested, Entry(A, "staging", WORK, (seed,))), True)
+    peers = {LEFT, WORK}
+    expect("PeerDiff", c.inspect(peers | {A}, LEFT, WORK, CREATE_A, ancestor=A)[2], (seed, left))
+    expect("RevokeBase", c.inspect(peers, LEFT, WORK, CREATE_A, ancestor=A)[2], None)
     c.protected.remove(A)
     expect("UnprotectedRoot", c.transfer(all_access, LEFT, A), True)
     expect("PeerReview", c.transfer(all_access | {WORK}, LEFT, WORK), True)
@@ -311,22 +321,9 @@ def exercise(fault=None):
 
 def main():
     print(f"BranchScope: {exercise()} grant sets")
-    for fault, expected in (
-        ("foreign listing", "Listing"), ("raw diff", "RawDiff"), ("boolean mask", "IndependentMasks"),
-        ("foreign diff", "ForeignDiff"), ("scope names", "NestedName"), ("first template", "TemplateCut"),
-        ("unprotected template", "RootProtection"), ("masked target", "NoMaskedTarget"),
-        ("masked only", "OrdinaryExport"),
-        ("strip tenant", "LegacyStore"), ("global names", "CreateWorkspace"), ("global pins", "CreatePin"),
-        ("local ID", "Listing"), ("ignore kind", "Listing"), ("inherit grants", "Listing"),
-        ("existence", "Hidden"), ("one endpoint", "TwoEndpoints"),
-        ("cached outcome", "Hidden"), ("foreign restore", "NoForeignRestore"),
-        ("foreign review", "NoForeignReview"), ("masked review", "NoMaskedReview"),
-        ("unprotect", "ImmutableScope"), ("switch DSN", "Credential"),
-        ("reuse pool", "Pool"), ("follow name", "RecordedIdentity"), ("global request", "RequestScope"),
-        ("moving template", "TemplateCut"), ("masked template", "MaskedTemplate"),
-        ("include history", "SingleCut"), ("overwrite", "NoOverwrite"), ("skip recheck", "ExportRevoked"),
-        ("ignore damage", "Damage"), ("lose marker", "FreshRoot"),
-    ):
+    cases = Path(__file__).with_name("vectors") / "branch_scope.tsv"
+    for line in cases.read_text().splitlines():
+        fault, expected = line.split("\t")
         try:
             exercise(fault)
         except AssertionError as error:

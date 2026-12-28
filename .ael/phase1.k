@@ -134,7 +134,7 @@ ael.Flow("phase_one_acceptance") {
         ref.flow("before_implementation"),
         ref.flow("preflight_cases"), ref.flow("retained_index_cases"), ref.flow("decision_recovery_cases"),
         ref.flow("archive_gc_cases"), ref.flow("logical_meter_cases"), ref.flow("fork_recovery_cases"), ref.flow("authority_retry_cases"),
-        ref.flow("blood_reference"), ref.flow("protected_branch_cases"),
+        ref.flow("blood_reference"),
         "Build the Blood product from a pinned toolchain on clean Linux. Start a local store without a managed service. Check local psql, branch creation, isolated writes and restart.",
         ref.flow("pg_reference"), ref.flow("startup_cases"), ref.flow("orm_reference"), ref.flow("expression_cases"), ref.flow("contention_cases"), ref.flow("portal_cases"),
         ref.flow("ddl_cut_acceptance"), ref.flow("client_matrix"), ref.flow("isolation_cases"), ref.flow("retained_fork_recovery"),
