@@ -114,6 +114,7 @@ def early_errors(executable, root):
         ["request", "show", "job", "--request-id=other", "--json"],
         ["request", "show", "job", "other", "--json"],
         ["request", "show", "--unknown", "--json"],
+        ["request", "show", "--from", "main", "--json"],
         [*create, "--json", "--", "--request-id=fake"],
         [*missing_source, "--", "--request-id=fake"],
         ["--request-id=job", *missing_source, "--request-id=other"],
