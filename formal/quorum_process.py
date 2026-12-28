@@ -193,6 +193,25 @@ def failed_head(stack, root, traffic, *, after_sync):
     require(accepted(one.serve("fresh", three)[0]), ["A", "B"])
 
 
+def duplicate_decision(stack, root, traffic):
+    """Lose the completed publication and deliver only the duplicate's refusal."""
+    one, _, three = start_at_a(stack, root, traffic)
+    vote = three.send("follow " + one.send("propose 1 B"))
+    publish = "publish " + vote
+    request = one.send(three.send(one.send(publish)))
+    require(request.split()[0], "decide")
+    require(wal(three.send(request)), ["A", "B"])
+    require(three.send("publication"), "2")
+    refusal = three.send(request)
+    denied(refusal)
+    require(one.send(refusal), "unknown")
+    denied(one.serve("fresh", three)[0])
+    one = restart(stack, root, one, traffic)
+    denied(one.serve("fresh", three)[0])
+    require(accepted(one.serve(publish, three)[0]), ["A", "B"])
+    require(accepted(one.serve("fresh", three)[0]), ["A", "B"])
+
+
 def large_history(stack, root, traffic):
     """A full-history vote and its challenge must survive arbitrary pipe reads."""
     one, two, three = start_at_a(stack, root, traffic)
@@ -434,6 +453,7 @@ def decision_epoch(stack, root, operation, epoch, traffic):
     reply = two.send(request)
     if epoch == 2:
         denied(reply)
+        require(two.send(request), reply)
         denied(one.send(reply))
         require(two.send("publication"), "null")
     else:
@@ -543,6 +563,10 @@ if __name__ == "__main__":
                     active["case"] = "orphan-request"
                     orphan_request(stack, Path(root) / "orphan", "fresh" if sync == "one" else "publish",
                                    reply == "drop", traffic[key])
+        active = dict(schedule="duplicate-decision")
+        traffic["duplicate-decision"] = []
+        with tempfile.TemporaryDirectory() as root, ExitStack() as stack:
+            duplicate_decision(stack, Path(root) / "duplicate", traffic["duplicate-decision"])
         active = dict(schedule="large-history")
         traffic["large-history"] = []
         with tempfile.TemporaryDirectory() as root, ExitStack() as stack:
