@@ -1,0 +1,218 @@
+"""Single-writer SQL, delayed S3 publication and explicit disaster restore."""
+from contextlib import contextmanager
+from hashlib import sha256
+from pathlib import Path
+import re
+import runpy
+import shutil
+import subprocess
+import sys
+import tempfile
+from threading import Timer
+import time
+
+import psycopg
+
+HERE = Path(__file__).resolve().parent
+local = runpy.run_path(str(HERE / "local_process.py"))
+s3 = runpy.run_path(str(HERE / "s3_restore.py"))
+compare = s3["compare"]
+free_port = local["free_port"]
+
+
+def model(root):
+    shutil.copy(HERE / "SingleServer.tla", root)
+    for fault in ("none", "early", "rewind", "drop", "surplus"):
+        (root / "SingleServer.cfg").write_text(
+            f'INIT Init\nNEXT Next\nINVARIANT Boundary Cases\nCONSTANT Fault = "{fault}"\n')
+        run = subprocess.run(["tlc", "-workers", "1", "SingleServer"], cwd=root,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60)
+        if fault == "none":
+            if run.returncode or "No error has been found." not in run.stdout:
+                raise AssertionError(run.stdout)
+            compare("restore coverage", set(re.findall(
+                r'^<<"restored", (TRUE|FALSE), (\d+)>>$', run.stdout, re.M)),
+                {("TRUE", "1"), ("TRUE", "3"), ("FALSE", "1"), ("FALSE", "2"), ("FALSE", "3")})
+        elif not run.returncode or "Invariant Boundary is violated." not in run.stdout:
+            raise AssertionError((fault, run.stdout))
+    print("SingleServer: verified disk and selector cuts, rejected four faulty schedules.", flush=True)
+
+
+def endpoint(port):
+    return ["--s3-port", str(port), "--bucket", "zdb"]
+
+
+def command(data, port, remote):
+    return local["command"](sys.argv[1], data, port) + ["--profile", "single_s3", *endpoint(remote)]
+
+
+@contextmanager
+def running(data, remote):
+    port = free_port()
+    dsn = local["client"]["local_dsn"](local["HOST"], port)
+    with subprocess.Popen(command(data, port, remote), env=local["server_env"]()) as proc:
+        watchdog = Timer(25, proc.kill)
+        watchdog.start()
+        try:
+            deadline = time.monotonic() + 10
+            while proc.poll() is None and time.monotonic() < deadline:
+                try:
+                    conn = psycopg.connect(dsn, autocommit=True)
+                except psycopg.OperationalError:
+                    time.sleep(0.03)
+                    continue
+                with conn:
+                    yield proc, conn
+                return
+            raise AssertionError(("single_s3 startup", proc.poll()))
+        finally:
+            watchdog.cancel()
+            if proc.poll() is None:
+                proc.kill()
+
+
+def sql_rows(conn, count):
+    compare("SQL rows", conn.execute("SELECT * FROM items ORDER BY id").fetchall(),
+            [(n, "saved") for n in range(1, count + 1)])
+
+
+def insert(conn, n):
+    conn.execute(f"INSERT INTO items VALUES ({n},'saved')")
+
+
+def reject(args):
+    run = subprocess.run(args, timeout=10, capture_output=True)
+    compare(("refused", args), run.returncode, 1)
+
+
+def check(root, port):
+    data = root / "source"
+    local["configure"](root)
+    plain = root / "local"
+    with local["running"](sys.argv[1], plain, free_port()) as (_, conn):
+        conn.execute("CREATE TABLE items(id bigint PRIMARY KEY, label text)")
+        insert(conn, 1)
+        sql_rows(conn, 1)
+    print("Default local SQL accepted.", flush=True)
+    log = data / "db.v2/log2-0"
+    wal = log / "wal.v2"
+
+    def selected():
+        return s3["request"](port, key)[0]
+
+    def catch_up():
+        # No rotations or clock-only records in this workload. Independently
+        # compare the durable frame count and full WAL to the S3 selector.
+        position = int.from_bytes((log / "head.v2").read_bytes()[36:44], "little")
+        digest = sha256(wal.read_bytes()).digest()
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if (root / "store/zdb" / key).is_file():
+                record = selected()
+                if record[108:140] == digest:
+                    compare("selector", record[:20], b"ZAP2" + ident[5:21])
+                    compare("committed position", int.from_bytes(record[28:36], "little"), position)
+                    compare("selector checksum", sha256(record[:-32]).digest(), record[-32:])
+                    token = record[-32:].hex()
+                    compare("reported cut", subprocess.check_output(status, timeout=10, text=True),
+                            f"selected {position} {token}\n")
+                    return position, token
+            time.sleep(0.03)
+        raise AssertionError(("never published WAL", position, digest.hex()))
+
+    with running(data, port) as (_, conn):
+        ident = (data / "identity.v2").read_bytes()
+        compare("profile", ident[:5], b"ZID2\1")
+        database = ident[5:21].hex()
+        prefix = f"database-v2/{database}/"
+        key = prefix + "selected-v2"
+        args = [*endpoint(port), "--database-id", database]
+        status = [sys.argv[1], "archive-status", *args]
+        reject(command(plain, free_port(), port))
+        reject(command(data, free_port(), port))
+        local_id = (plain / "identity.v2").read_bytes()[5:21].hex()
+        reject([*status[:-1], local_id])
+        conn.execute("CREATE TABLE items(id bigint PRIMARY KEY, label text)")
+        insert(conn, 1)
+        first, stale = catch_up()
+        prior = selected()
+    reject(local["command"](sys.argv[1], data, free_port()))
+    with running(data, free_port()) as (_, conn):
+        sql_rows(conn, 1)
+        insert(conn, 2)
+        sql_rows(conn, 2)
+    held = prefix + "v2-" + sha256(wal.read_bytes()).hexdigest()
+    with s3["blocked_put"](port, True, held) as (relay, pending, resume):
+        with running(data, relay) as (proc, conn):
+            if not pending.wait(5):
+                raise AssertionError("No pinned WAL PUT")
+            start = time.monotonic()
+            conn.execute("BEGIN; INSERT INTO items VALUES (99,'aborted'); ROLLBACK")
+            insert(conn, 3)
+            sql_rows(conn, 3)
+            compare("prior selector during transfer", selected(), prior)
+            if time.monotonic() - start >= 4:
+                raise AssertionError("SQL waited for the 5s S3 timeout")
+            proc.kill()
+            proc.wait(timeout=5)
+            resume.set()
+    with running(data, free_port()) as (_, conn):
+        sql_rows(conn, 3)
+        compare("interrupted publication", selected(), prior)
+    held = prefix + "v2-" + sha256(wal.read_bytes()).hexdigest()
+    with s3["blocked_put"](port, False, held) as (relay, pending, resume):
+        with running(data, relay) as (_, conn):
+            if not pending.wait(5):
+                raise AssertionError("No retry after offline recovery")
+            insert(conn, 4)
+            sql_rows(conn, 4)
+            compare("still pinned", selected(), prior)
+            resume.set()
+            position, token = catch_up()
+            compare("commit only", position, first + 3)
+    with running(data, free_port()) as (_, conn):
+        insert(conn, 5)
+        sql_rows(conn, 5)
+    shutil.rmtree(data)
+    target = root / "restored"
+    target.mkdir(mode=0o700)
+    restore = [sys.argv[1], "restore", *args, "--data-dir", target, "--token", token]
+    reject([*restore[:-1], stale])
+    other = f"{int(database, 16) ^ 1:032x}"
+    reject([other if x == database else x for x in restore])
+    record = selected()
+    for missing in (key, prefix + "v2-" + record[108:140].hex()):
+        path = root / "store/zdb" / missing
+        original = path.read_bytes()
+        path.unlink()
+        if missing == key:
+            reject(status)
+        reject(restore)
+        compare("unpublished", list(target.iterdir()), [])
+        path.write_bytes(original)
+    compare("reported restore", subprocess.check_output(restore, timeout=10, text=True),
+            f"restored {position}\n")
+    reject(restore)
+    compare("restored identity", (target / "identity.v2").read_bytes(), ident)
+    with running(target, port) as (proc, conn):
+        sql_rows(conn, 4)
+        insert(conn, 6)
+        log = target / "db.v2/log2-0"
+        wal = log / "wal.v2"
+        compare("restored publication", catch_up()[0], position + 1)
+        proc.terminate()
+        compare("shutdown", proc.wait(timeout=10), 0)
+    with running(target, port) as (_, conn):
+        compare("post-restore restart", conn.execute("SELECT id FROM items ORDER BY id").fetchall(),
+                [(1,), (2,), (3,), (4,), (6,)])
+    print("Resident single_s3: delayed PUT, rollback, offline restart, retry, exact restore, new commit.")
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        model(root)
+        (root / "store/zdb").mkdir(parents=True)
+        with s3["server"](root, writable=True) as (port, _):
+            s3["conditions"](port)
+            check(root, port)
