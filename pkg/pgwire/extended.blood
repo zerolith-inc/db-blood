@@ -1,0 +1,104 @@
+namespace pgwire
+
+// One unnamed statement, one text portal, one unlimited Execute. Parse
+// and Execute can both suspend in the executor; retain the response phase.
+@derive(Copy, Eq)
+priv enum CycleStage { Idle, Parsing, Parsed, Bound, Executing, Done, Discard }
+
+pub struct Cycle {
+    priv stage: CycleStage = .Idle,
+    priv fields: Option<Vec<executor.Field>> = .None,
+}
+
+pub enum Action { Parse(str), Execute, Send(Vec<u8>), Sync, Reject(str) }
+
+pub fn Cycle.new() -> Cycle { .{} }
+pub fn Cycle.active(c: Cycle) -> bool { c.stage != .Idle }
+
+// While recovering, consume only complete frames. Do not decode ignored
+// bodies or wait for another poll per queued message. Leave Sync,
+// Terminate and framing errors to the regular decoder.
+pub fn Cycle.skipped(c: Cycle, input: [u8]) -> u64 {
+    if c.stage != .Discard { return 0 }
+    let at = 0u64
+    while at < input.len() && input[at] != 'S' && input[at] != 'X' {
+        let .Ok(.Some(size)) = try frame_size(input[at..]) else { break }
+        at += size
+    }
+    at
+}
+
+priv fn parse_message(body: [u8]) -> Action {
+    if body.is_empty() { return .Reject("08P01") }
+    if body[0] != 0 { return .Reject("0A000") }
+    let .Some(n) = std.bytes.find_byte_opt(body[1..], 0) else { return .Reject("08P01") }
+    let .Ok(sql) = try std.text.from_utf8_slice(body[1..n+1]) else { return .Reject("22021") }
+    if body.len() < n + 4 { return .Reject("08P01") }
+    if body[n+2] != 0 || body[n+3] != 0 { return .Reject("0A000") }
+    if body.len() != n + 4 { return .Reject("08P01") }
+    .Parse(sql)
+}
+
+pub fn Cycle.receive(mut c: Cycle, tag: u8, body: [u8]) -> Action fails { Error } {
+    if tag == 'S' && body.is_empty() { return .Sync }
+    if tag == 'H' && body.is_empty() { return .Send([]) }
+    match tag {
+        'P' => {
+            c.fields = .None
+            c.stage = .Parsing
+            parse_message(body)
+        },
+        'B' => {
+            // Empty portal and statement names, no parameter formats or
+            // values. Result format is absent or one explicit text format.
+            if body.len() < 8 { return .Reject("08P01") }
+            if !std.bytes.eq(body[..4], [0, 0, 0, 0]) { return .Reject("0A000") }
+            if body[4] != 0 || body[5] != 0 { return .Reject("08P01") }
+            if !std.bytes.eq(body[6..], [0, 0]) && !std.bytes.eq(body[6..], [0, 1, 0, 0]) {
+                return .Reject("0A000")
+            }
+            if c.stage != .Parsed { return .Reject("26000") }
+            c.stage = .Bound
+            .Send(['2', 0, 0, 0, 4])
+        },
+        'D' => {
+            if !std.bytes.eq(body, ['P', 0]) { return .Reject("0A000") }
+            if c.stage != .Bound { return .Reject("34000") }
+            let .Some(fields) = c.fields else { return .Send(['n', 0, 0, 0, 4]) }
+            let out: Vec<u8> = []
+            describe(mut out, fields)?
+            .Send(out)
+        },
+        'E' => {
+            if !std.bytes.eq(body, [0, 0, 0, 0, 0]) { return .Reject("0A000") }
+            if c.stage != .Bound { return .Reject("34000") }
+            c.stage = .Executing
+            .Execute
+        },
+        'S' | 'H' => .Reject("08P01"),
+        _ => .Reject("0A000"),
+    }
+}
+
+pub fn Cycle.synced(mut c: Cycle, state: executor.State) -> Vec<u8> {
+    c = Cycle.new()
+    let out: Vec<u8> = []
+    ready(mut out, state)
+    out
+}
+
+pub fn Cycle.reject(mut c: Cycle) { c.stage = .Discard }
+
+pub fn Cycle.encode(mut c: Cycle, reply: executor.Reply) -> Vec<u8> fails { Error } {
+    if reply.waiting { return [] }
+    if reply.results.len() != 1 { fail Error.InvalidReply }
+    if reply.results[0] is .Failure(_) { c.reject() }
+    if c.stage == .Parsing {
+        if reply.results[0] is .Rows { fields, .. } { c.fields = .Some(fields.clone()) }
+        c.stage = .Parsed
+        return ['1', 0, 0, 0, 4]
+    }
+    if c.stage == .Executing { c.stage = .Done }
+    // RowDescription belongs to Describe and ReadyForQuery to Sync.
+    encode_results(reply, false)?
+}

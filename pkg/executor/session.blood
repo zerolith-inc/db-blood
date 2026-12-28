@@ -26,7 +26,11 @@ pub enum State { Idle, InTrans, InError }
 @derive(Eq, Show)
 pub struct Reply { results: Vec<Output>, state: State, waiting: bool = false }
 
+@derive(Copy, Eq)
+priv enum Phase { Simple, Parse, Execute }
+
 priv struct Pending {
+    phase: Phase = .Simple,
     sql: str, statements: Vec<parser.Located>, path: Option<Path>, at: u64,
     drop_lock: Option<Vec<u8>> = .None,
 }
@@ -37,6 +41,7 @@ pub struct Session {
     priv tx: u64,
     priv state: State,
     priv pending: Option<Pending>,
+    priv prepared: Option<Pending> = .None,
     priv completed: Vec<Output> = [],
 }
 
@@ -68,6 +73,7 @@ pub fn Session.disconnect(mut s: Session, mut e: transactions.Engine)
     s.tx = 0
     s.state = .Idle
     s.pending = .None
+    s.prepared = .None
 }
 
 priv fn reject(mut s: Session, mut e: transactions.Engine) fails { transactions.Error, branches.Error } {
@@ -82,7 +88,7 @@ pub fn Session.query(mut s: Session, mut e: transactions.Engine, now: u64, sql: 
     needs { std.sys.Fs, commit.Events, parser.PgQuery, Pglz }
     fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
     provide { std.sys.Clock.Fixed } {
-        submit(mut s, mut e, .Some(now), sql, .None)?
+        submit(mut s, mut e, .Some(now), sql, .None, .Simple)?
     }
 }
 
@@ -91,7 +97,7 @@ pub fn Session.query(mut s: Session, mut e: transactions.Engine, now: u64, sql: 
 pub fn Session.query_live(mut s: Session, mut e: transactions.Engine, sql: str) -> Reply
     needs { std.sys.Clock, std.sys.Fs, commit.Events, parser.PgQuery, Pglz }
     fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
-    submit(mut s, mut e, .None, sql, .None)?
+    submit(mut s, mut e, .None, sql, .None, .Simple)?
 }
 
 priv fn seconds(fixed: Option<u64>) -> u64 needs { std.sys.Clock } {
@@ -104,7 +110,7 @@ pub fn Session.execute(mut s: Session, mut e: transactions.Engine, now: u64, sql
     needs { std.sys.Fs, commit.Events, parser.PgQuery, Pglz }
     fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
     provide { std.sys.Clock.Fixed } {
-        submit(mut s, mut e, .Some(now), sql, .Some(path.clone()))?
+        submit(mut s, mut e, .Some(now), sql, .Some(path.clone()), .Simple)?
     }
 }
 
@@ -118,12 +124,45 @@ priv fn observe_dispatch(mut s: Session, mut e: transactions.Engine, now: u64)
     }
 }
 
-priv fn submit(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, sql: str, path: Option<Path>) -> Reply
+// The unnamed, single-execution path keeps the typed statement until
+// Execute. Parse may wait for a relation lock, but cannot stage a write.
+pub fn Session.parse_live(mut s: Session, mut e: transactions.Engine, sql: str) -> Reply
+    needs { std.sys.Clock, std.sys.Fs, commit.Events, parser.PgQuery, Pglz }
+    fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
+    submit(mut s, mut e, .None, sql, .None, .Parse)?
+}
+
+pub fn Session.execute_live(mut s: Session, mut e: transactions.Engine) -> Reply
+    needs { std.sys.Clock, std.sys.Fs, commit.Events, Pglz }
+    fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
+    bind(mut s, e)?
+    if s.pending.is_some() { fail transactions.Error.Invalid }
+    let .Some(batch) = std.mem.replace(mut s.prepared, .None) else { fail transactions.Error.Invalid }
+    batch.phase = .Execute
+    run(mut s, mut e, .None, batch)?
+}
+
+// Sync commits only a successful implicit unit. reject() has already
+// aborted a failed one or marked the explicit transaction as failed.
+pub fn Session.sync_live(mut s: Session, mut e: transactions.Engine) -> State
+    needs { std.sys.Clock, std.sys.Fs, commit.Events }
+    fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
+    bind(mut s, e)?
+    if s.pending.is_some() { fail transactions.Error.Invalid }
+    s.prepared = .None
+    let now = seconds(.None)
+    observe_dispatch(mut s, mut e, now)?
+    if s.state is .Idle && s.tx != 0 { let _ = finish(mut s, mut e, now)? }
+    s.state
+}
+
+priv fn submit(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, sql: str, path: Option<Path>, phase: Phase) -> Reply
     needs { std.sys.Clock, std.sys.Fs, commit.Events, parser.PgQuery, Pglz }
     fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
     bind(mut s, e)?
     if s.pending.is_some() { fail transactions.Error.Invalid }
     observe_dispatch(mut s, mut e, seconds(fixed))?
+    s.prepared = .None
     let statements = match try parser.located(sql) {
         .Ok(batch) => batch,
         .Err(error) => {
@@ -136,8 +175,8 @@ priv fn submit(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, s
             return .{ results: [.Failure(diag)], state: s.state }
         },
     }
-    if statements.is_empty() { return .{ results: [.Empty], state: s.state } }
-    run(mut s, mut e, fixed, .{ sql: sql.clone(), statements, path: path.clone(), at: 0 })?
+    if phase == .Parse && statements.len() > 1 { return s.protocol_error(mut e, "42601")? }
+    run(mut s, mut e, fixed, .{ sql: sql.clone(), statements, path: path.clone(), at: 0, phase })?
 }
 
 // Prefix results are delivered only once. Resume the exact statement
@@ -179,7 +218,11 @@ priv fn run(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, batc
     fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
     let results: Vec<Output> = []
     try {
-        run_statements(mut s, mut e, fixed, batch, mut results)?
+        if batch.statements.is_empty() { results.push(.Empty) }
+        else { run_statements(mut s, mut e, fixed, batch, mut results)? }
+        if batch.phase == .Parse && s.pending.is_none() && !(results[0] is .Failure(_)) {
+            s.prepared = .Some(batch.clone())
+        }
     } catch {
         err => { s.completed = move results; fail err },
     }
@@ -195,6 +238,23 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
         let now = seconds(fixed)
         observe_dispatch(mut s, mut e, now)?
         let stmt = batch.statements[i].statement
+        if batch.phase == .Parse {
+            if s.state == .InError && !(stmt is .Rollback || stmt is .Commit) {
+                results.push(.Failure(.{ code: "25P02" }))
+                return
+            }
+            // Utility statements have no row metadata. Transaction control
+            // and DDL take effect at Execute, never at Parse or Describe.
+            match stmt {
+                .Select { .. } | .ObjectIds(_) | .Insert { .. } | .Update { .. } | .Delete { .. } => {},
+                .SetApplicationName(_) | .Unsupported => {
+                    reject(mut s, mut e)?
+                    results.push(.Failure(.{ code: "0A000" }))
+                    return
+                },
+                _ => { results.push(.Empty); return },
+            }
+        }
         if stmt is .Rollback || stmt is .Commit {
             if stmt is .Rollback || s.state is .InError {
                 s.disconnect(mut e)?
@@ -229,7 +289,7 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
                 if s.state != .Idle || batch.statements.len() != 1 { fail Diagnostic { code: "0A000" } }
                 .Some(Output.SetApplicationName(value.clone()))
             } else if stmt is .DropIndex(name) { drop_index(mut e, s.tx, now, name, mut drop_lock)? }
-            else { execute_one(mut e, s.tx, now, stmt, batch.statements[i].at, batch.path, s.origins)? }
+            else { execute_one(mut e, s.tx, now, stmt, batch.statements[i].at, batch.path, s.origins, batch.phase == .Parse)? }
         } catch {
             Diagnostic { code, schema, table, column, constraint, position } =>
                 .Some(.Failure(.{ code, schema, table, column, constraint, position: parser.character_position(batch.sql, position) })),
@@ -242,13 +302,13 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
             err => { reject(mut s, mut e)?; fail err },
         }
         let .Some(output) = answer else {
-            s.pending = .Some(.{ sql: batch.sql.clone(), statements: batch.statements.clone(), path: batch.path.clone(), at: i, drop_lock })
+            s.pending = .Some(.{ sql: batch.sql.clone(), statements: batch.statements.clone(), path: batch.path.clone(), at: i, drop_lock, phase: batch.phase })
             return
         }
         let failed = output is .Failure(_)
         if failed {
             reject(mut s, mut e)?
-        } else if s.state is .Idle && i + 1 == batch.statements.len() {
+        } else if batch.phase == .Simple && s.state is .Idle && i + 1 == batch.statements.len() {
             // The last statement is only complete after implicit commit.
             // A read without private writes can finish on its pinned view.
             let end = seconds(fixed)
