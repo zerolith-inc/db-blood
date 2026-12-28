@@ -84,7 +84,8 @@ impl.Bind(ref.component("transactions")) {
 
 impl.Bind(ref.invariant("statement_view")) {
     verified_by = [
-        impl.file("pkg/executor/planning_tests.blood", purpose = "Compare two reads inside a SQL transaction before and after another transaction publishes its update.")
+        impl.file("pkg/executor/planning_tests.blood", purpose = "Compare two reads inside a SQL transaction before and after another transaction publishes its update."),
+        impl.file("pkg/transactions/allocation_tests.blood", purpose = "Keep private locator reservations disjoint from concurrent exclusive edits, including rollback and publication."),
         impl.file("pkg/executor/contention_tests.blood", purpose = "Compare SQL row waits, predicate rechecks, primary-key contention and reverse-order publication of distinct inserts through recovery."),
         impl.file("pkg/transactions/transactions_tests.blood", purpose = "Hold a statement reader through publication and reclamation, then refresh it. Check private changes and tombstones."),
         impl.file("formal/Transaction.tla", purpose = "Check FreshStart, StableCut and StatementView across interleaved statement reads and writer steps."),
@@ -96,6 +97,7 @@ impl.Bind(ref.invariant("statement_view")) {
 impl.Bind(ref.invariant("atomic_batch")) {
     verified_by = [
         impl.file("pkg/executor/publication_tests.blood", purpose = "Keep both parallel CREATE INDEX results after reopening, reject duplicate tables promptly and report branch retirement as rollback."),
+        impl.file("pkg/transactions/allocation_tests.blood", purpose = "Keep private locator reservations disjoint from concurrent exclusive edits, including rollback and publication."),
         impl.file("pkg/executor/contention_tests.blood", purpose = "Compare SQL row waits, predicate rechecks, primary-key contention and reverse-order publication of distinct inserts through recovery."),
         impl.file("pkg/transactions/transactions_tests.blood", purpose = "Check multi-key publication, savepoint rollback and lock lifetime on the branch KV engine."),
         impl.file("pkg/transactions/recovery_tests.blood", purpose = "Reopen a local database after a fork during a tentative two-key update. Check both branches and discard an unfinished writer."),
