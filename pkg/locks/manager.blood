@@ -2,10 +2,11 @@ namespace locks
 
 @derive(Eq)
 priv struct Request { owner: u64, branch: u64, key: Vec<u8>, mode: Mode }
+priv struct Grant { request: Request, scope_id: u64, released: bool = false, written: bool = false }
 priv struct Wait { request: Request, xid: Option<u64> }
 
 pub struct Manager {
-    priv held: Vec<Request>,
+    priv held: Vec<Grant>,
     priv queue: Vec<Wait>,
 }
 
@@ -14,22 +15,42 @@ pub fn Manager.new() -> Manager {
 }
 
 // Grants are in acquisition order. Count only this owner's entries so
-// unrelated releases cannot invalidate a savepoint. RELEASE drops the mark
-// in the caller without changing ownership of any grant.
+// unrelated releases cannot invalidate a savepoint. A first write after a lock
+// is logged separately so rollback can restore the lock-only state.
 pub fn Manager.mark(m: Manager, owner: u64) -> u64 {
     let count = 0u64
     for grant in m.held {
-        if grant.owner == owner { count += 1 }
+        if grant.request.owner == owner { count += 1 }
     }
     count
+}
+
+// For an exclusive lock the original tuple can have both a locker and
+// an updater. Keep the first of each and wait on the older scope. Later
+// updates affect private successors, not the contested tuple.
+pub fn Manager.written(mut m: Manager, owner: u64, branch: u64, key: Vec<u8>, scope_id: u64) {
+    let request = Request { owner, branch, key: key.clone(), mode: .Update }
+    for grant in m.held {
+        if grant.request == request && grant.written { return }
+    }
+    m.held.push(.{ request: move request, scope_id, written: true })
+}
+
+pub fn Manager.release(mut m: Manager, owner: u64, mark: u64) {
+    let count = 0u64
+    for i in 0..m.held.len() {
+        if m.held[i].request.owner != owner { continue }
+        count += 1
+        if count > mark { m.held[i].released = true }
+    }
 }
 
 pub fn Manager.rollback(mut m: Manager, owner: u64, mark: u64) {
     m.queue.retain { waiter => waiter.request.owner != owner }
     let count = 0u64
     m.held.retain { grant =>
-        if grant.owner == owner { count += 1 }
-        grant.owner != owner || count <= mark
+        if grant.request.owner == owner { count += 1 }
+        grant.request.owner != owner || count <= mark
     }
 }
 
@@ -56,19 +77,22 @@ priv fn position(m: Manager, request: Request) -> u64 {
         if m.queue[i].request.owner == request.owner { return i }
         if !conflicts(request, m.queue[i].request) { continue }
         for grant in m.held {
-            if grant.owner == request.owner && conflicts(grant, m.queue[i].request) { return i }
+            if grant.request.owner == request.owner && conflicts(grant.request, m.queue[i].request) { return i }
         }
     }
     m.queue.len()
 }
 
-priv fn blockers(m: Manager, request: Request, at: u64, xid: Option<u64>) -> Vec<u64> {
+priv fn blockers(m: Manager, request: Request, at: u64, xid: Option<u64>, include_queue: bool) -> Vec<u64> {
     if xid is .Some(holder) { return [holder] }
     let owners: Vec<u64> = []
     for grant in m.held {
-        if conflicts(request, grant) { owners.push(grant.owner) }
+        if conflicts(request, grant.request) { owners.push(grant.request.owner) }
     }
     for i in 0..at {
+        // The head updater already owns the tuple lock while waiting
+        // on an XID. Followers cannot resolve a cycle by passing it.
+        if !include_queue && m.queue[i].xid.is_none() { continue }
         if conflicts(request, m.queue[i].request) { owners.push(m.queue[i].request.owner) }
     }
     owners
@@ -86,8 +110,7 @@ priv fn dependencies(m: Manager, owner: u64, mut pending: Vec<u64>, include_queu
         if other == owner { break }
         for i in 0..m.queue.len() {
             if m.queue[i].request.owner == other {
-                let end = if include_queue { i } else { 0 }
-                for blocker in blockers(m, m.queue[i].request, end, m.queue[i].xid) { pending.push(blocker) }
+                for blocker in blockers(m, m.queue[i].request, i, m.queue[i].xid, include_queue) { pending.push(blocker) }
                 break
             }
         }
@@ -109,19 +132,20 @@ priv fn priority(needed: std.BTreeSet<u64>, owner: u64, other: u64) -> u64 {
 // arguments until granted or cancel it with rollback. The caller must
 // roll back the victim's grants after Deadlock.
 pub fn Manager.acquire(mut m: Manager, owner: u64, branch: u64, key: Vec<u8>, mode: Mode, policy: Policy) -> Outcome {
-    m.request(owner, branch, key, mode, policy, .None)
+    m.acquire_in(owner, branch, key, mode, policy, 0)
 }
 
-// Only the first writer in the row queue waits on the top-level XID
-// of a released update. Its followers wait for their turn on the row.
-pub fn Manager.update(mut m: Manager, owner: u64, branch: u64, key: Vec<u8>, policy: Policy, released: Option<u64>) -> Outcome {
-    m.request(owner, branch, key, .Update, policy, released)
-}
-
-priv fn Manager.request(mut m: Manager, owner: u64, branch: u64, key: Vec<u8>, mode: Mode, policy: Policy, released: Option<u64>) -> Outcome {
+pub fn Manager.acquire_in(mut m: Manager, owner: u64, branch: u64, key: Vec<u8>, mode: Mode, policy: Policy, scope_id: u64) -> Outcome {
     let request = Request { owner, branch, key: key.clone(), mode }
+    let oldest = std.u64.MAX
+    let released: Option<u64> = .None
     for grant in m.held {
-        if grant == request { return .Granted }
+        if grant.request == request { return .Granted }
+        if mode is .Update && grant.request.mode is .Update && grant.scope_id < oldest && conflicts(request, grant.request) {
+            oldest = grant.scope_id
+            released = .None
+            if grant.released { released = .Some(grant.request.owner) }
+        }
     }
     let at = position(m, request)
     let retry = at < m.queue.len() && m.queue[at].request.owner == owner
@@ -135,16 +159,16 @@ priv fn Manager.request(mut m: Manager, owner: u64, branch: u64, key: Vec<u8>, m
             xid = .None
             // A restored row can be locked without waiting for an old
             // XID. Fresh callers still conflict with every live grant.
-            if !retry && m.queue[i].xid.is_some() && blockers(m, request, 0, .None).is_empty() {
+            if !retry && m.queue[i].xid.is_some() && blockers(m, request, 0, .None, false).is_empty() {
                 end = 0
             }
             break
         }
     }
-    let pending = blockers(m, request, end, xid)
+    let pending = blockers(m, request, end, xid, true)
     if pending.is_empty() {
         m.queue.retain { waiter => waiter.request.owner != owner }
-        m.held.push(move request)
+        m.held.push(.{ request: move request, scope_id })
         return .Granted
     }
     if policy is .Nowait { return .Unavailable }
@@ -157,11 +181,22 @@ priv fn Manager.request(mut m: Manager, owner: u64, branch: u64, key: Vec<u8>, m
     }
     // A retry may be the first time a replacement holder forms a cycle.
     if dependencies(m, owner, mut pending, true).contains(owner) {
-        let holders = blockers(m, m.queue[at].request, 0, xid)
+        let holders = blockers(m, m.queue[at].request, at, xid, false)
         let needed = dependencies(m, owner, mut holders, false)
         if needed.contains(owner) {
             m.queue.retain { waiter => waiter.request.owner != owner }
             return .Deadlock
+        }
+        // Keep every request that has no path back to this owner in
+        // its original order, including unrelated queues that happen
+        // to hold another grant requested by this owner.
+        for i in 0..m.queue.len() {
+            let other = m.queue[i].request.owner
+            if other == owner || needed.contains(other) { continue }
+            let edges = blockers(m, m.queue[i].request, i, m.queue[i].xid, true)
+            if !dependencies(m, owner, mut edges, true).contains(owner) {
+                let _ = needed.insert(other)
+            }
         }
         m.queue.sort_by { a, b => priority(needed, owner, a.request.owner).cmp(priority(needed, owner, b.request.owner)) }
     }
