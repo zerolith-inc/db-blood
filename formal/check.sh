@@ -81,6 +81,11 @@ for witness in '"first denied"' '"pinned finish"' '"next denied"' '"resume denie
     }
 done
 
+grep -Fxq '<<"named results", <<1, 1, 1>>, <<1, 2, 2>>>>' "$work/NamedBindings.log" || {
+    echo "Missing NamedBindings results after commit and reprepare" >&2
+    exit 1
+}
+
 for witness in 'late admission' 'before ttl' 'inclusive' 'retired history'; do
     grep -Fxq "\"$witness\"" "$work/HistoryClock.log" || {
         echo "Missing HistoryClock witness: $witness" >&2

@@ -178,9 +178,17 @@ portal can share a name. Duplicate names within one namespace fail with `42P05`
 for Parse and `42P03` for Bind. Closing or reusing a statement name preserves
 each existing portal's parameters, formats and snapshot. Commit and rollback
 release ordinary portals while retaining prepared statements. The [bounded
-model](../formal/NamedBindings.tla) checks two portals across one external
-commit and reuse of the source name. Each SELECT resumes at its own next row
-after Sync, even if another portal is closed and rebound under the same name.
+model](../formal/NamedBindings.tla) uses a one-row SELECT that returns a
+plan-specific literal, the bound parameter and the row version. Bind portal
+`a` with parameter 1, commit version 2 in another session, then bind `b` with
+parameter 2. Close the source and prepare plan 2 under the same name. The
+[check](../formal/check.sh) requires consecutive Execute(0) replies of
+`(1, 1, 1)` and `(1, 2, 2)`. Executing either portal again returns no rows.
+Each Execute releases only that portal's reader and leaves its name occupied.
+
+The [batch model](../formal/Portals.tla) separately checks that each SELECT
+resumes at its own next row after Sync, even if another portal is closed and
+rebound under the same name.
 
 At the transaction layer, RELEASE preserves a portal's original view of
 private writes. Retrying it after a row lock wait preserves later completed

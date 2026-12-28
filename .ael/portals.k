@@ -154,6 +154,7 @@ impl.Bind(ref.flow("portal_cases")) {
         impl.file("pkg/transactions/portal_retry_tests.blood", purpose = "Resume a waiting portal with its bound view and commit both later private statements."),
         impl.file("pkg/executor/cycle_entry_tests.blood", purpose = "Prevent direct Simple Query submission from publishing an implicit Execute before Sync."),
         impl.file("pkg/executor/portal_wait_tests.blood", purpose = "Exercise indexed Bind after a DDL wait, resume and cancellation."),
+        impl.file("formal/check.sh", purpose = "Require consecutive Execute results from two named portals bound across an external commit before the statement name is reused."),
         impl.file("formal/NamedBindings.tla", purpose = "One reusable statement name, two plans, two values, two concurrently bound names and one external commit."),
         impl.file("formal/NamedBindings.cfg", purpose = "Check independent plan, value and reader ownership through source reuse, execution, Close and transaction end."),
         impl.file("pkg/executor/named_tests.blood", purpose = "Resume the original named Bind after a DDL wait and recheck branch expiry for each result."),
