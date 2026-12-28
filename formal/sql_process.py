@@ -1,7 +1,9 @@
 """M5 local retained_fork_recovery: real SQL, checkpoint GC and a surviving WAL."""
 from pathlib import Path
+import resource
 import runpy
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -24,6 +26,31 @@ def stale_checkpoint(db):
         raise AssertionError(("missed stale leaf", p.returncode, p.stdout, p.stderr))
 
 
+def short_write(db, frame):
+    # Cap the actual append just before the second encoded heap row. The
+    # writer must observe a short write, with no commit marker or ACK.
+    assert frame.count(b"ZCR1") == 2
+    limit = frame.rindex(b"ZCR1")
+    prefix = frame[:limit]
+    assert b"wal_only" in prefix and b"CMIT" not in prefix
+    manifest, head, wal = db / "current", db / "log-1/head", db / "log-1/wal"
+    base, before = manifest.read_bytes(), head.read_bytes()
+    limits = resource.getrlimit(resource.RLIMIT_FSIZE)
+    # Inherit a blocked SIGXFSZ so a retry gets EFBIG and reaches the
+    # uncertain-outcome barrier instead of terminating on the signal.
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGXFSZ})
+    try:
+        resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limits[1]))
+        interrupt(db, "edit", "unknown")
+    finally:
+        resource.setrlimit(resource.RLIMIT_FSIZE, limits)
+        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+    assert wal.read_bytes() == prefix and head.read_bytes() == before
+    for _ in range(2):
+        invoke(db, "inspect", ["verified"])
+        assert wal.read_bytes() == b"" and head.read_bytes() == before and manifest.read_bytes() == base
+
+
 def crashes(db, checkpoint, write):
     db.mkdir()
     interrupt(db, "prepare", checkpoint)
@@ -40,12 +67,15 @@ def crashes(db, checkpoint, write):
     manifest, head, wal = db / "current", db / "log-1/head", db / "log-1/wal"
     base, before = manifest.read_bytes(), head.read_bytes()
     assert wal.read_bytes() == b""
+    if write == "wal_synced":
+        partial = shutil.copytree(db, db.with_name("partial"))
     interrupt(db, "edit", write)
     tail = wal.read_bytes()
     assert b"wal_only" in tail and manifest.read_bytes() == base
     assert (head.read_bytes() == before) == (write == "wal_synced")
     if write == "wal_synced":
         stale_checkpoint(db)
+        short_write(partial, tail)
 
     interrupt(db, "inspect-wal", "replay")
     for _ in range(2):
@@ -57,4 +87,4 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as root:
         crashes(Path(root, "published"), "switched", "ack")
         crashes(Path(root, "collected"), "collected", "wal_synced")
-    print("M5 local SQL: 6 process kills, repeated heap/index and schema checks, stale checkpoint rejected")
+    print("M5 local SQL: 7 process kills, repeated heap/index and schema checks, short write discarded, stale checkpoint rejected")
