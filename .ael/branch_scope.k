@@ -89,3 +89,9 @@ impl.Bind(ref.flow("protected_branch_cases")) {
         impl.file("formal/negative/rules.py", purpose = "Reject session-biased service and blocked recovery or cancellation.")
     ]
 }
+
+impl.Bind(ref.decision("standalone_identity")) {
+    verified_by = [
+        impl.file("checkpoint_files_tests.blood", purpose = "On native disk, refuse replaced log directories, renamed WALs and mixed log files before staging or collecting a checkpoint.")
+    ]
+}
