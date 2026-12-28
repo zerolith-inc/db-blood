@@ -48,7 +48,7 @@ def regressions(left, right, record):
         expected, status = pg_suite(left, kind)
         if status:
             path = Path(psycopg.conninfo.conninfo_to_dict(left)["host"]) / kind / "regression.diffs"
-            raise AssertionError((kind, "reference drift", path.read_text()[:4000]))
+            raise AssertionError((kind, "reference drift", path.read_text()))
         actual, status = pg_suite(right, kind)
         if status and expected == actual:
             raise AssertionError((kind, "runner failed with identical transcripts"))
@@ -67,7 +67,7 @@ def clients(dsn):
         result = subprocess.run(cmd, env=env, cwd=cwd, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, text=True, timeout=120)
         if result.returncode:
-            raise AssertionError((args, result.stdout[-3500:]))
+            raise AssertionError((args, result.stdout))
         return result.stdout
 
     for suite in ("extended", "transfer", "portals"):
@@ -92,7 +92,7 @@ def clients(dsn):
                      cwd=os.environ["ZDB_DJANGO_TESTS"])
         matched = re.search(r"Ran (\d+) tests? in .*\s+OK\s*$", output, re.M)
         if not matched:
-            raise AssertionError((label, output[-2000:]))
+            raise AssertionError((label, output))
         counts[label] = int(matched[1])
     if counts != {"extended": 5, "transfer": 7, "portals": 18, "psycopg": 84,
                   "psycopg_skipped": [("test_context_inerror_rollback_no_clobber[asyncio-pipeline=on]",
