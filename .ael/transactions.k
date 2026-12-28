@@ -151,6 +151,7 @@ ael.Operation(ref.component("transactions"), "allocate") {
 
 impl.Bind(ref.invariant("serial_execution")) {
     verified_by = [
+        impl.file("pkg/transactions/conflict_tests.blood", purpose = "Keep dependencies from locking reads across rollback to savepoint.")
         impl.file("pkg/transactions/transactions_tests.blood", purpose = "Compare repeatable read with serializable writers after both scan an empty range."),
         impl.file("formal/postgres/query_oracles.py", purpose = "依存に整合する直列順があるときだけ全件確定する。")
     ]
