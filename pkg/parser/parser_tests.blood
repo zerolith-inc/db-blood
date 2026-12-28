@@ -1,0 +1,99 @@
+namespace parser
+
+priv fn check_batch(json: str, expected: [str]) fails { std.json.Bad, NotFound } {
+    let tree = std.json.Value.parse(json)?
+    assert tree.get("version")?.as_u64() == .Some(180004)
+    let statements = tree.get("stmts")?
+    assert statements.is_array()
+    assert statements.len() == expected.len
+    for i in 0..expected.len {
+        assert statements.at(i)?.get("stmt")?.get(expected[i])?.is_object()
+    }
+}
+
+@tag("native")
+test "parse each Phase 1 demo batch in order" {
+    provide { PgQuery } {
+        let setup = parse("""
+            CREATE TABLE items (id bigint PRIMARY KEY, label text NOT NULL);
+            CREATE INDEX items_label ON items(label);
+            INSERT INTO items VALUES (1, 'base'), (2, 'keep');
+            """)?
+        let trial = parse("""
+            ALTER TABLE items ADD COLUMN child_only text;
+            DELETE FROM items WHERE id = 1;
+            UPDATE items SET label = 'child' WHERE id = 2;
+            """)?
+        check_batch(setup, ["CreateStmt", "IndexStmt", "InsertStmt"])?
+        check_batch(trial, ["AlterTableStmt", "DeleteStmt", "UpdateStmt"])?
+        check_batch(parse("; -- empty")?, [])?
+        check_batch(parse("SELECT ';';; /* ; */ SELECT 1;")?, ["SelectStmt", "SelectStmt"])?
+    }
+}
+
+@tag("native")
+test "later syntax failure rejects the whole query at a one-based character position" {
+    provide { PgQuery } {
+        let message = "syntax error at or near \"SELCT\""
+        assert (try parse("BEGIN; SELECT '猫'; SELCT 2; COMMIT")) ==
+            .Err(Error.Syntax { message: message.clone(), position: 20 })
+        assert (try parse("INSERT INTO items VALUES (3,'猫'); SELCT 1;")) ==
+            .Err(Error.Syntax { message, position: 35 })
+        assert (try parse("SELECT 1 +")) ==
+            .Err(Error.Syntax { message: "syntax error at end of input", position: 11 })
+        assert (try parse("SELECT 1\0; SELCT")) is .Err(Error.InvalidInput)
+    }
+}
+
+@tag("native")
+test "owned JSON and diagnostics survive later calls and arena cleanup" {
+    provide { PgQuery } {
+        let value = std.text.repeat("猫", 128)
+        let tree = parse("SELECT '$value'")?
+        let error = try parse("SELECT 1 +")
+        check_batch(parse("")?, [])?
+        assert std.text.contains(tree, value)
+        assert error == .Err(Error.Syntax { message: "syntax error at end of input", position: 11 })
+    }
+}
+
+// Use the same messages as the live server oracle. A failed execution may
+// skip later statements, so only successful messages give an exact count.
+// SQLSTATE 42601 can also come from execution (e.g. ALTER COLUMN).
+@tag("live")
+test "parse the PostgreSQL Query transcripts including execution-time errors" {
+    provide { std.sys.Host, PgQuery } {
+        let count = 0u64
+        for name in ["queries", "sessions", "boundaries", "migrations", "catalog"] {
+            let input = std.text.from_utf8(std.sys.Fs.read("formal/postgres/$name.jsonl")?)?
+            for line in input.split("\n") {
+                if line.is_empty() { continue }
+                let example = std.json.Value.parse(line)?
+                let sql = example.get("sql")?.as_str() ?? fail NotFound {}
+                let results = example.get("results")?
+                let last = results.at(results.len() - 1)?
+                let error = try last.get("error")
+                let pos = try last.get("statement_position")
+                let parsed = try parse(sql)
+                if error is .Ok(code) && code.as_str() == .Some("42601") && pos is .Ok(offset) {
+                    assert results.len() == 1
+                    let .Err(Error.Syntax { position, .. }) = parsed else { fail NotFound {} }
+                    assert offset.as_str() == .Some("$position")
+                } else {
+                    let .Ok(json) = parsed else { fail NotFound {} }
+                    let statements = std.json.Value.parse(json)?.get("stmts")?
+                    assert statements.is_array()
+                    if (try last.get("empty")) is .Ok(_) {
+                        assert statements.len() == 0
+                    } else if error is .Ok(_) {
+                        assert statements.len() >= results.len()
+                    } else {
+                        assert statements.len() == results.len()
+                    }
+                }
+                count += 1
+            }
+        }
+        assert count >= 761
+    }
+}
