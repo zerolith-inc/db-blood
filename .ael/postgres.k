@@ -74,6 +74,9 @@ impl.Bind(ref.component("postgres")) {
 
 impl.Bind(ref.invariant("sql_observations")) {
     verified_by = [
+        impl.file("formal/postgres/contention.py", purpose = "Observe PostgreSQL waits for CREATE TABLE and SELECT across DROP INDEX, including primary key names, error positions and final rows. Check that a waiting DROP INDEX releases the old table before waiting on the replacement owner."),
+        impl.file("formal/DropIndexOwner.tla", purpose = "Model one replacement or rollback, a waiting DROP INDEX and an optional reader of the new owner."),
+        impl.file("formal/DropIndexOwner.cfg", purpose = "Check release before retry, reader exclusion and deletion under the confirmed owner's lock."),
         impl.file("formal/DataRow.lean", purpose = "Prove the four-byte length and field payload round trip, preserving NULL, empty data and arbitrary trailing bytes."),
         impl.file("formal/SimpleWait.tla", purpose = "Distinguish a blocked peer from the holder that must commit or disconnect before resumption. Model handoff of one reserved startup slot and service of a complete cancellation across a stalled event loop, behind an incomplete queued startup, on an ordinary startup, during holder commit, or when the descriptor limit is restored without a disconnect."),
         impl.file("formal/SimpleWait.cfg", purpose = "Require cancellation during a wait even after the startup deadline, one prefix, one completion, a consistent read and progress for a pair of pipelined queries."),
@@ -81,6 +84,7 @@ impl.Bind(ref.invariant("sql_observations")) {
         impl.file("pkg/pgwire/frontend_tests.blood", purpose = "Consume one complete frontend frame and preserve later messages across partial reads and recoverable Query errors."),
         impl.file("pkg/pgwire/reply_tests.blood", purpose = "Compare Simple Query wire bytes, field origins, NULL lengths, error fields and prefix-only output during waits with one final ReadyForQuery."),
         impl.file("formal/local_process.py", purpose = "Replay psql and Simple Query through the release server, cancel lock waits in explicit and implicit transactions under descriptor pressure with queued startups and a paused event loop, race holder commit against libpq cancellation on ordinary and reserved connections, drain accepted work after a half-close, and use libpq to verify each restart."),
+        impl.file("pkg/executor/drop_index_tests.blood", purpose = "Replay PostgreSQL 18.7 DROP INDEX tags, SQLSTATE, identity replacement and concurrent name resolution. Reject unsupported DropStmt clauses."),
         impl.file("pkg/executor/origin_tests.blood", purpose = "Check source table OIDs and column numbers against regclass after ALTER, rollback and restart."),
         impl.file("pkg/executor/width_tests.blood", purpose = "Exercise physical row width, alignment, NULL bitmap, compression and external values at the pinned heap limits."),
         impl.file("pkg/executor/namespace_tests.blood", purpose = "Reject implicit catalog collisions before publication, excessive columns and mismatched operator types at their source."),
@@ -110,6 +114,7 @@ impl.Bind(ref.invariant("sql_observations")) {
 
 impl.Bind(ref.invariant("index_equivalence")) {
     verified_by = [
+        impl.file("pkg/executor/drop_index_tests.blood", purpose = "Check rollback scan bounds, inherited posting removal after restart, table locking and independent index replacement on a fork."),
         impl.file("pkg/executor/planning_tests.blood", purpose = "Choose a visible index for equality and trace its real bounds across rollback and two reads of the same transaction."),
         impl.file("pkg/executor/publication_tests.blood", purpose = "Exercise both physical indexes after concurrent backfill and check atomic rejection of an oversized key."),
         impl.file("pkg/executor/index_size_tests.blood", purpose = "Check PostgreSQL compressed and uncompressed B-tree boundaries, diagnostic names, rollback and backfill retry."),

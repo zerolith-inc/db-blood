@@ -1,0 +1,314 @@
+namespace executor
+
+// PostgreSQL 18.7, logical_diff.tsv replacement. Compare identities within
+// each database, never the allocator's numeric choice across databases.
+@tag("native")
+test "DROP INDEX and rebuild replace identity only on the committing branch" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let a = Session.new(0)
+        let seed = a.query(mut e, 1, "CREATE TABLE items(id bigint PRIMARY KEY,label text NOT NULL); CREATE INDEX items_label ON items(label); INSERT INTO items VALUES (1,'base'),(2,'keep')")?
+        assert seed.results == [.Command("CREATE TABLE"),.Command("CREATE INDEX"),.Command("INSERT 0 2")]
+        let branch = e.manage(2, .Fork { branch: 0, at: .Head, name: [1] })?
+        let b = Session.new(branch)
+        let oid = "SELECT 'items_label'::regclass::oid AS x"
+        let original = a.query(mut e, 2, oid)?
+        let .Rows { rows: initial, .. } = original.results[0] else { fail NotFound {} }
+        assert initial[0][0].is_some() && b.query(mut e, 2, oid)? == original
+        let replacement = "DROP INDEX items_label; CREATE INDEX items_label ON items(label)"
+        let left = a.query(mut e, 3, "BEGIN; $replacement; ROLLBACK")?
+        assert left.results == [.Command("BEGIN"),.Command("DROP INDEX"),.Command("CREATE INDEX"),.Command("ROLLBACK")]
+        assert b.query(mut e, 4, replacement)?.results == [.Command("DROP INDEX"),.Command("CREATE INDEX")]
+        let .Rows { rows: changed, .. } = b.query(mut e, 4, oid)?.results[0] else { fail NotFound {} }
+        assert changed[0][0].is_some() && changed != initial
+        let private = a.query(mut e, 5, "BEGIN; DROP INDEX items_label; CREATE INDEX items_label ON items(id); $oid")?
+        let .Rows { rows: staged, .. } = private.results[3] else { fail NotFound {} }
+        assert staged[0][0].is_some() && staged != initial
+        let read = "SELECT * FROM items WHERE label='keep'"
+        assert a.query(mut e, 5, read)?.results[0] is .Rows { path: .Heap, .. }
+        assert a.query(mut e, 6, "ROLLBACK")?.results == [.Command("ROLLBACK")]
+        assert a.query(mut e, 6, oid)? == original
+        e.trace_scans()
+        let .Rows { path, rows, .. } = a.query(mut e, 6, read)?.results[0] else { fail NotFound {} }
+        assert path == .Index("items_label") && rows == [[.Some("2"),.Some("keep")]]
+        let spans = e.take_scans()
+        let group = catalog.index_group("items", "items_label", .TextC, .Text("keep"))?
+        assert spans.len() == 2 && spans[1].lower == group.lower && spans[1].upper == group.upper
+        let .Rows { rows: right, path: rebuilt, .. } = b.query(mut e, 6, read)?.results[0] else { fail NotFound {} }
+        assert right == rows && rebuilt == path
+    }
+}
+
+@tag("native")
+test "DROP INDEX masks inherited duplicate and NULL postings through restart and name reuse" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let branch = 0u64
+        {
+            let e = open_engine("data", .Create)?
+            defer transactions.Engine.close(move e)
+            let a = Session.new(0)
+            let _ = a.query(mut e, 1, "CREATE TABLE t(k bigint PRIMARY KEY,v text); CREATE INDEX iv ON t(v); CREATE INDEX iv2 ON t(v); INSERT INTO t VALUES (1,'x'),(2,'x'),(3,NULL)")?
+            branch = e.manage(2, .Fork { branch: 0, at: .Head, name: [1] })?
+            let b = Session.new(branch)
+            assert b.query(mut e, 3, "DROP INDEX iv")?.results == [.Command("DROP INDEX")]
+        }
+        let e = open_engine("data", .Recover)?
+        defer transactions.Engine.close(move e)
+        let tx = e.begin(branch, .ReadCommitted, true)?
+        e.start(tx, 4)?
+        for key in [catalog.table_key("iv")?, catalog.relation_oid("iv")?, catalog.definition("t","iv")?] {
+            assert e.get(tx, key)?.is_none()
+        }
+        check_group(mut e, tx, "iv", .TextC, .Text("x"), [])?
+        check_group(mut e, tx, "iv", .TextC, .Null, [])?
+        check_group(mut e, tx, "iv2", .TextC, .Text("x"), [1,2])?
+        check_group(mut e, tx, "iv2", .TextC, .Null, [3])?
+        e.abort(tx)?
+        let child = Session.new(branch)
+        let parent = Session.new(0)
+        let read = "SELECT * FROM t WHERE v='x' ORDER BY k"
+        let .Rows { rows, path, .. } = parent.query(mut e, 4, read)?.results[0] else { fail NotFound {} }
+        assert rows == [[.Some("1"),.Some("x")],[.Some("2"),.Some("x")]] && path == .Index("iv")
+        assert child.query(mut e, 5, "DELETE FROM t WHERE k=1; CREATE INDEX iv ON t(v)")?.results == [.Command("DELETE 1"),.Command("CREATE INDEX")]
+        let .Rows { rows: now, path: rebuilt, .. } = child.query(mut e, 5, read)?.results[0] else { fail NotFound {} }
+        assert now == [[.Some("2"),.Some("x")]] && rebuilt == .Index("iv")
+    }
+}
+
+// PostgreSQL 18.7 returns these errors without a cursor or object fields.
+// Unsupported DropStmt variants must not silently act as plain DROP INDEX.
+@tag("native")
+test "DROP INDEX rejects other targets and unsupported clauses before modifying the catalog" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let _ = s.query(mut e, 1, "CREATE TABLE t(k bigint PRIMARY KEY,v text); CREATE INDEX ix ON t(v); CREATE INDEX pg_class_oid_index ON t(k)")?
+        for (name, code) in [("missing","42704"), ("t","42809"), ("t_pkey","2BP01"), ("pg_class","42809"), ("pg_class_oid_index","42501")] {
+            assert s.query(mut e, 2, "DROP INDEX $name")?.results == [.Failure(.{ code: code.clone() })]
+        }
+        for sql in ["DROP INDEX ix CASCADE", "DROP INDEX CONCURRENTLY ix", "DROP INDEX IF EXISTS ix",
+            "DROP INDEX public.ix", "DROP INDEX ix, t_pkey", "DROP TABLE ix", "DROP VIEW ix"] {
+            assert parser.batch(sql)? == [.Unsupported]
+            assert s.query(mut e, 2, sql)?.results == [.Failure(.{ code: "0A000" })]
+        }
+        assert s.query(mut e, 2, "CREATE INDEX pg_class_oid_index ON t(v)")?.results == [.Failure(.{ code: "42P07" })]
+        let bad = s.query(mut e, 3, "BEGIN; DROP INDEX ix; DROP INDEX ix; COMMIT")?
+        assert bad.state is .InError && bad.results == [.Command("BEGIN"),.Command("DROP INDEX"),.Failure(.{ code: "42704" })]
+        assert s.query(mut e, 4, "DROP INDEX ix")?.results == [.Failure(.{ code: "25P02" })]
+        assert s.query(mut e, 5, "COMMIT")?.results == [.Command("ROLLBACK")]
+        assert s.query(mut e, 6, "DROP INDEX ix; CREATE TABLE ix(k bigint)")?.results == [.Command("DROP INDEX"),.Command("CREATE TABLE")]
+    }
+}
+
+// Two sessions at READ COMMITTED. PostgreSQL 18.7 pg_blocking_pids()
+// reports no blocker for an invisible name, but waits on the old owner
+// before resolving a committed replacement under the same name.
+@tag("native")
+test "DROP INDEX rechecks the owning table after waiting for concurrent DDL" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let a = Session.new(0)
+        let b = Session.new(0)
+        let _ = a.query(mut e, 1, "CREATE TABLE t(v text); CREATE TABLE u(k bigint); INSERT INTO u VALUES(2)")?
+        for ddl in ["CREATE INDEX ix ON t(v)", "CREATE TABLE ix(i bigint)"] {
+            let _ = a.query(mut e, 2, "BEGIN; $ddl")?
+            let absent = b.query(mut e, 2, "DROP INDEX ix")?
+            assert !absent.waiting && absent.results == [.Failure(.{ code: "42704" })]
+            let _ = a.query(mut e, 2, "ROLLBACK")?
+        }
+        let _ = a.query(mut e, 3, "CREATE INDEX ix ON t(v)")?
+        for (change, end, expected) in [
+            ("DROP INDEX ix","ROLLBACK",Output.Command("DROP INDEX")),
+            ("DROP INDEX ix","COMMIT",Output.Failure(.{ code: "42704" })),
+            ("DROP INDEX ix; CREATE INDEX ix ON u(k)","COMMIT",Output.Command("DROP INDEX")),
+            ("DROP INDEX ix; CREATE TABLE ix(k bigint)","COMMIT",Output.Failure(.{ code: "42809" })),
+        ] {
+            let _ = a.query(mut e, 4, "BEGIN; $change")?
+            assert b.query(mut e, 4, "DROP INDEX ix")?.waiting
+            assert b.resume(mut e, 4)?.waiting
+            let _ = a.query(mut e, 4, end)?
+            let done = b.resume(mut e, 4)?
+            assert !done.waiting && done.results == [expected.clone()]
+            if expected == .Failure(.{ code: "42809" }) { break }
+            assert a.query(mut e, 4, "SELECT * FROM u WHERE k=2")?.results[0] is .Rows { path: .Heap, .. }
+            assert a.query(mut e, 4, "CREATE INDEX ix ON t(v)")?.results == [.Command("CREATE INDEX")]
+        }
+    }
+}
+
+@tag("native")
+test "DROP INDEX waits for pending writers and holds the table through commit" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let a = Session.new(0)
+        let b = Session.new(0)
+        let _ = a.query(mut e, 1, "CREATE TABLE t(k bigint PRIMARY KEY,v text); CREATE INDEX ix ON t(v)")?
+        let _ = a.query(mut e, 2, "BEGIN; INSERT INTO t VALUES(1,'x')")?
+        let wait = b.query(mut e, 3, "BEGIN; DROP INDEX ix")?
+        assert wait.waiting && wait.results == [.Command("BEGIN")]
+        let _ = a.query(mut e, 4, "COMMIT")?
+        assert b.resume(mut e, 5)?.results == [.Command("DROP INDEX")]
+        assert a.query(mut e, 5, "CREATE TABLE ix(k bigint)")?.results == [.Failure(.{ code: "42P07" })]
+        assert a.query(mut e, 5, "SELECT * FROM t WHERE v='x'")?.waiting
+        let _ = b.query(mut e, 6, "COMMIT")?
+        let .Rows { rows, path, .. } = a.resume(mut e, 7)?.results[0] else { fail NotFound {} }
+        assert path is .Heap && rows == [[.Some("1"),.Some("x")]]
+        let tx = e.begin(0, .ReadCommitted, true)?
+        e.start(tx, 8)?
+        check_group(mut e, tx, "ix", .TextC, .Text("x"), [])?
+        e.abort(tx)?
+    }
+}
+
+// PostgreSQL 18.7 retains AccessExclusive on u, not t. Keeping t would
+// block C's second SELECT and turn B's subsequent ALTER into 40P01.
+@tag("native")
+test "DROP INDEX releases the stale owner before a later lock request" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let a = Session.new(0)
+        let b = Session.new(0)
+        let c = Session.new(0)
+        let _ = a.query(mut e, 1, "CREATE TABLE z(k bigint); CREATE TABLE t(v text); CREATE TABLE u(k bigint); CREATE INDEX ix ON t(v)")?
+        let swap = a.query(mut e, 2, "BEGIN; DROP INDEX ix; CREATE INDEX ix ON u(k)")?
+        assert swap.results == [.Command("BEGIN"),.Command("DROP INDEX"),.Command("CREATE INDEX")]
+        assert b.query(mut e, 3, "BEGIN; DROP INDEX ix")?.waiting
+        assert a.query(mut e, 4, "COMMIT")?.results == [.Command("COMMIT")]
+        assert b.resume(mut e, 5)?.results == [.Command("DROP INDEX")]
+        assert c.query(mut e, 6, "BEGIN; SELECT * FROM z")?.results[1] is .Rows { .. }
+        let read = c.query(mut e, 7, "SELECT * FROM t")?
+        let alter = b.query(mut e, 8, "ALTER TABLE z ADD COLUMN v text")?
+        assert alter.waiting && alter.results.is_empty()
+        assert !read.waiting && read.results[0] is .Rows { .. }
+        assert c.query(mut e, 9, "COMMIT")?.results == [.Command("COMMIT")]
+        assert b.resume(mut e, 10)?.results == [.Command("ALTER TABLE")]
+        assert b.query(mut e, 11, "COMMIT")?.results == [.Command("COMMIT")]
+    }
+}
+
+// pg_blocking_pids(B) changes from A to C. C can still read t while B waits.
+@tag("native")
+test "DROP INDEX waits again on the replacement owner without blocking the old one" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let a = Session.new(0)
+        let b = Session.new(0)
+        let c = Session.new(0)
+        let _ = a.query(mut e, 1, "CREATE TABLE t(v text); CREATE TABLE u(k bigint); CREATE INDEX ix ON t(v)")?
+        assert c.query(mut e, 2, "BEGIN; SELECT * FROM u")?.results[1] is .Rows { .. }
+        let swap = a.query(mut e, 3, "BEGIN; DROP INDEX ix; CREATE INDEX ix ON u(k)")?
+        assert swap.results == [.Command("BEGIN"),.Command("DROP INDEX"),.Command("CREATE INDEX")]
+        assert b.query(mut e, 4, "BEGIN; DROP INDEX ix")?.waiting
+        assert a.query(mut e, 5, "COMMIT")?.results == [.Command("COMMIT")]
+        let again = b.resume(mut e, 6)?
+        assert again.waiting && again.results.is_empty()
+        let read = c.query(mut e, 7, "SELECT * FROM t")?
+        assert !read.waiting && read.results[0] is .Rows { .. }
+        assert c.query(mut e, 8, "COMMIT")?.results == [.Command("COMMIT")]
+        assert b.resume(mut e, 9)?.results == [.Command("DROP INDEX")]
+        assert c.query(mut e, 10, "SELECT * FROM u")?.waiting
+        assert b.query(mut e, 11, "COMMIT")?.results == [.Command("COMMIT")]
+        assert c.resume(mut e, 12)?.results[0] is .Rows { .. }
+    }
+}
+
+// A pre-existing lock on t would itself block the competing DROP. Supply
+// a stale candidate directly to exercise both upgrade and grant reuse.
+@tag("native")
+test "DROP INDEX discards only the probe and keeps earlier locks on the same table" {
+    for exclusive in [false, true] {
+        provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+            std.sys.Fs.make_dir_all("data")?
+            let e = open_engine("data", .Create)?
+            defer transactions.Engine.close(move e)
+            let b = Session.new(0)
+            let c = Session.new(0)
+            let _ = b.query(mut e, 1, "CREATE TABLE t(v text); CREATE TABLE u(k bigint); CREATE INDEX ix ON u(k)")?
+            let sql = if exclusive { "ALTER TABLE t ADD COLUMN i bigint" } else { "SELECT * FROM t" }
+            let before = b.query(mut e, 2, "BEGIN; $sql")?
+            assert before.state is .InTrans && !before.waiting
+            let pending: Option<Vec<u8>> = .Some(catalog.table_key("t")?)
+            assert drop_index(mut e, b.tx, 3, "ix", mut pending)? == .Some(.Command("DROP INDEX"))
+            let read = c.query(mut e, 4, "SELECT * FROM t")?
+            assert read.waiting == exclusive
+            if !exclusive { assert c.query(mut e, 5, "ALTER TABLE t ADD COLUMN j bigint")?.waiting }
+            assert b.query(mut e, 6, "COMMIT")?.results == [.Command("COMMIT")]
+            let done = c.resume(mut e, 7)?
+            if exclusive { assert done.results[0] is .Rows { .. } }
+            else { assert done.results == [.Command("ALTER TABLE")] }
+        }
+    }
+}
+
+@tag("native")
+test "CREATE TABLE reuses the primary name freed by DROP INDEX during a catalog wait" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let a = Session.new(0)
+        let b = Session.new(0)
+        let c = Session.new(0)
+        let seed = a.query(mut e, 1, "CREATE TABLE u(v bigint); CREATE INDEX t_pkey ON u(v)")?
+        assert seed.results == [.Command("CREATE TABLE"),.Command("CREATE INDEX")]
+        assert a.query(mut e, 2, "BEGIN; CREATE TABLE t(x bigint)")?.state is .InTrans
+        let create = b.query(mut e, 3, "CREATE TABLE t(k bigint PRIMARY KEY)")?
+        assert create.waiting && create.results.is_empty()
+        assert c.query(mut e, 4, "DROP INDEX t_pkey")?.results == [.Command("DROP INDEX")]
+        assert b.resume(mut e, 5)?.waiting
+        assert a.query(mut e, 6, "ROLLBACK")?.results == [.Command("ROLLBACK")]
+        let done = b.resume(mut e, 7)?
+        assert !done.waiting && done.state is .Idle && done.results == [.Command("CREATE TABLE")]
+        assert b.query(mut e, 8, "INSERT INTO t VALUES(1)")?.results == [.Command("INSERT 0 1")]
+        let duplicate = b.query(mut e, 9, "INSERT INTO t VALUES(1)")?
+        assert duplicate.results == [.Failure(.{ code: "23505", schema: "public", table: "t", constraint: "t_pkey" })]
+        let .Rows { rows, .. } = a.query(mut e, 10, "SELECT * FROM t")?.results[0] else { fail NotFound {} }
+        assert rows == [[.Some("1")]]
+    }
+}
+
+// PostgreSQL 18.7 waits for AccessShare on ix itself before deciding
+// whether the name denotes a table, an index or a missing relation.
+@tag("native")
+test "DROP INDEX holds the index against direct SELECT until commit or rollback" {
+    for (change, end, code) in [
+        ("; CREATE TABLE ix(v bigint); INSERT INTO ix VALUES(1)", "COMMIT", ""),
+        ("; CREATE TABLE ix(v bigint); INSERT INTO ix VALUES(1)", "ROLLBACK", "42809"),
+        ("", "COMMIT", "42P01"),
+        ("; CREATE INDEX ix ON u(v)", "COMMIT", "42809"),
+    ] {
+        provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+            std.sys.Fs.make_dir_all("data")?
+            let e = open_engine("data", .Create)?
+            defer transactions.Engine.close(move e)
+            let a = Session.new(0)
+            let b = Session.new(0)
+            let _ = a.query(mut e, 1, "CREATE TABLE t(v bigint); CREATE TABLE u(v bigint); CREATE INDEX ix ON t(v)")?
+            let swap = a.query(mut e, 2, "BEGIN; DROP INDEX ix$change")?
+            assert swap.state is .InTrans && !swap.waiting
+            let read = b.query(mut e, 3, "SELECT * FROM ix")?
+            assert read.waiting && read.results.is_empty()
+            assert b.resume(mut e, 4)?.waiting
+            assert a.query(mut e, 5, end)?.results == [.Command(end.clone())]
+            let done = b.resume(mut e, 6)?
+            assert !done.waiting && done.state is .Idle
+            if code.is_empty() {
+                let .Rows { rows, tag, .. } = done.results[0] else { fail NotFound {} }
+                assert tag == "SELECT 1" && rows == [[.Some("1")]]
+            } else { assert done.results == [.Failure(.{ code: code.clone(), position: 15 })] }
+        }
+    }
+}
