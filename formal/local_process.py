@@ -98,6 +98,39 @@ def limited_descriptors(proc, conn, port):
     readback(conn, ITEMS)
 
 
+def reserve_for_commit(proc, conn, port):
+    # Linux allocates the lowest free descriptor. Leave exactly one slot,
+    # enough for durable replacement of the WAL head or a new connection.
+    query(conn, "CREATE TABLE pressure(k bigint PRIMARY KEY)", [{"tag": "CREATE TABLE"}])
+    query(conn, "BEGIN; INSERT INTO pressure VALUES(1)",
+          [{"tag": "BEGIN"}, {"tag": "INSERT 0 1"}], "INTRANS")
+    used = {int(fd) for fd in os.listdir(f"/proc/{proc.pid}/fd")}
+    first_free = next(fd for fd in range(len(used) + 1) if fd not in used)
+    limit = resource.prlimit(proc.pid, resource.RLIMIT_NOFILE)
+    with socket.socket() as peer:
+        peer.settimeout(5)
+        try:
+            resource.prlimit(proc.pid, resource.RLIMIT_NOFILE, (first_free + 1, limit[1]))
+            peer.connect((HOST, port))
+            peer.sendall(bytes.fromhex("0000000804d2162f"))
+            early = bool(select.select([peer], [], [], 0.15)[0])
+            query(conn, "COMMIT", [{"tag": "COMMIT"}])
+            if early:
+                raise AssertionError("admitted a peer into the last descriptor")
+        finally:
+            if proc.poll() is None:
+                resource.prlimit(proc.pid, resource.RLIMIT_NOFILE, limit)
+        if peer.recv(1) != b"N":
+            raise AssertionError("listener failed to resume after commit")
+    with closing(psycopg.connect(client["local_dsn"](HOST, port), autocommit=True)) as observer:
+        committed_under_pressure(observer)
+
+
+def committed_under_pressure(conn):
+    query(conn, "SELECT * FROM pressure", [
+        {"tag": "SELECT 1", "fields": [["k", 20, -1]], "rows": [["1"]]}])
+
+
 @contextmanager
 def running(executable, data, port):
     dsn = client["local_dsn"](HOST, port)
@@ -279,6 +312,7 @@ def lifecycle(executable, root):
     data.mkdir(mode=0o700)
     port = free_port()
     with running(executable, data, port) as (proc, conn):
+        reserve_for_commit(proc, conn, port)
         conn.close()
         # Includes disconnect in an open transaction, reconnect and key reuse.
         sessions(port)
@@ -295,6 +329,7 @@ def lifecycle(executable, root):
     # Reuse the contender's port after release. A previous clean shutdown
     # alone cannot account for the newly acknowledged row after SIGKILL.
     with running(executable, data, other) as (proc, conn):
+        committed_under_pressure(conn)
         readback(conn, ITEMS)
         query(conn, "INSERT INTO items VALUES(4,'durable')", [{"tag": "INSERT 0 1"}])
         pending(conn, dict(ITEMS, tag="SELECT 4", rows=[*client["PRIVATE"]["rows"], ["4", "durable"]]))
