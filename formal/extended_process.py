@@ -641,6 +641,51 @@ def reject_mutations(exchange, observer, server):
     print(f"{server}: unnamed extended controls rejected wrong rows, DataRow and response order.")
 
 
+def metadata_rebind(exchange, observer):
+    def parse(sql):
+        return wire["parse"]("", sql)
+
+    bind, fetch, sync = wire["bind"]("", ""), wire["execute"](""), wire["message"](b"S")
+    statement, portal = (wire["describe"](kind, "") for kind in (b"S", b"P"))
+    parsed, bound, params = wire["PARSED"], wire["BOUND"], wire["parameters"]
+    complete, idle = wire["complete"], (b"Z", b"I")
+    execute(observer, "CREATE TABLE u(k bigint, v text)", {"tag": "CREATE TABLE"})
+    sql = "SELECT * FROM u"
+    oid = execute(observer, sql, dict(tag="SELECT 0", fields=FIELDS, rows=[])).ftable(0)
+    if not oid:
+        raise AssertionError("missing u origin")
+
+    def fields(name):
+        column = wire["column"]
+        return wire["description"](column("k", 20, 8, table=oid, number=1),
+                                   column("v", 25, -1, table=oid, number=2),
+                                   column(name, 25, -1, table=oid, number=3))
+
+    # Parameter references are transformed before assignment within each row.
+    exchange(parse("INSERT INTO u VALUES('1', $1)") + statement + sync,
+             parsed, params(25), wire["NO_DATA"], idle)
+    for values, code, position in [
+        ("('bad', $0)", b"C42P02", b"P29"),
+        ("('bad', $2147483647)", b"C42P02", b"P29"),
+        ("('bad', $1, $0)", b"C42P02", b"P33"),
+        ("('bad', $1),(4,$0)", b"C22P02", b"P22"),
+    ]:
+        exchange(parse("INSERT INTO u VALUES" + values) + statement + sync, (b"E", [code, position]), idle)
+        exchange(statement + sync, (b"E", [b"C26000"]), idle)
+
+    # The unnamed SELECT survives execution of the older ROLLBACK portal.
+    exchange(wire["message"](b"Q", wire["string"]("BEGIN; ALTER TABLE u ADD COLUMN draft text")),
+             complete("BEGIN"), complete("ALTER TABLE"), (b"Z", b"T"))
+    exchange(parse("ROLLBACK") + bind + parse(sql) + statement + fetch + sync,
+             parsed, bound, parsed, params(), fields("draft"), complete("ROLLBACK"), idle)
+    execute(observer, "ALTER TABLE u ADD COLUMN published text", {"tag": "ALTER TABLE"})
+    stale = (b"E", [b"C0A000"])
+    exchange(bind + portal + fetch + sync, stale, idle)
+    exchange(statement + sync, params(), stale, idle)
+    exchange(parse(sql) + bind + portal + fetch + sync,
+             parsed, bound, fields("published"), complete("SELECT 0"), idle)
+
+
 def transcript(conn, observer, oid, server):
     # Split Describe / Execute / Sync with Flush. Reading the next response
     # also detects a premature ReadyForQuery or duplicate RowDescription.
@@ -695,6 +740,7 @@ def transcript(conn, observer, oid, server):
         input_parameters(exchange, run, observer)
         failed_portal(exchange, run, observer)
         mixed_settings(exchange, run, observer)
+        metadata_rebind(exchange, observer)
         portal_lifetime(exchange, observer)
         conn.finish()
         check("after Terminate", reader.read(1), b"")
