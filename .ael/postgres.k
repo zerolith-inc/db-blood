@@ -69,7 +69,7 @@ ael.Operation(ref.component("postgres"), "execute") {
 }
 
 impl.Bind(ref.component("postgres")) {
-    owns = [impl.glob("pkg/parser/**"), impl.glob("pkg/executor/**"), impl.glob("pkg/catalog/**"), impl.glob("pkg/pgwire/**"), impl.glob("formal/sql_process.py")]
+    owns = [impl.glob("pkg/parser/**"), impl.glob("pkg/executor/**"), impl.glob("pkg/catalog/**"), impl.glob("pkg/pgwire/**"), impl.glob("formal/sql_process.py"), impl.glob("formal/extended_process.py")]
 }
 
 impl.Bind(ref.invariant("sql_observations")) {
@@ -85,6 +85,7 @@ impl.Bind(ref.invariant("sql_observations")) {
         impl.file("pkg/pgwire/startup_tests.blood", purpose = "Check incremental startup, one refusal per SSL or GSS negotiation method, fatal 0A000 on repetition, protocol negotiation and authentication exchange before Simple Query."),
         impl.file("pkg/pgwire/frontend_tests.blood", purpose = "Consume one complete frontend frame and preserve later messages across partial reads and recoverable Query errors."),
         impl.file("pkg/pgwire/reply_tests.blood", purpose = "Compare Simple Query wire bytes, field origins, NULL lengths, error fields and prefix-only output during waits with one final ReadyForQuery."),
+        impl.file("formal/extended_process.py", purpose = "Check PostgreSQL 18.7 exec_params command tags, typed rows, source identities, errors and transaction states for the local SQL subset."),
         impl.file("formal/local_process.py", purpose = "Replay psql and Simple Query through the release server, cancel lock waits in explicit and implicit transactions under descriptor pressure with queued startups and a paused event loop, race holder commit against libpq cancellation on ordinary and reserved connections, check ordinary logins after capacity returns, release locks on truncated input, drain accepted work after a half-close, and use libpq to verify each restart. Check COMMIT before a fatal error and EOF against PostgreSQL and recover the row after a local clock rollback."),
         impl.file("formal/postgres/rollback_clock.c", purpose = "Roll back only the tested server's wall clock after its WAL append, leaving monotonic time and the host clock alone."),
         impl.file("pkg/executor/drop_index_tests.blood", purpose = "Replay PostgreSQL 18.7 DROP INDEX tags, SQLSTATE, identity replacement and concurrent name resolution. Reject unsupported DropStmt clauses."),
@@ -115,7 +116,7 @@ impl.Bind(ref.invariant("sql_observations")) {
     ]
     unverified = [
         impl.Gap { reason = "Compare predicates and ordering that require actual tuple locations or transaction and command IDs. PostgreSQL evaluates these values. The candidate currently rejects such reads with 0A000." },
-        impl.Gap { reason = "The existing PostgreSQL fixture has no candidate server. Compare real clients, SQL transcripts and concurrent schedules against both servers." }
+        impl.Gap { reason = "The PostgreSQL 18.7 unnamed transcript and controls establish reference outcomes only. Require the same transcript and controls on the release Blood server in #60. Compare real clients, SQL transcripts and concurrent schedules against both servers." }
     ]
 }
 
