@@ -135,6 +135,7 @@ def check(left, right, report):
             report["differences"][key] = {"expected": expected, "observed": actual}
 
     controls()
+    report["suites"]["blood_branch_rows"] = runpy.run_path(str(HERE / "branch_rows.py"))["run"](left)
     transcripts(left, right, record)
     upstream = runpy.run_path(str(HERE / "upstream.py"))
     upstream["regressions"](left, right, record)

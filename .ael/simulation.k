@@ -35,6 +35,7 @@ ael.Flow("simulation_cases") {
     steps = [
         ael.Step(ref.component("control").operation("sql_outcome")) { action = "Disconnect after a tracked commit but before receipt. Resolve its single durable outcome without rerunning SQL. Repeat the lookup under a different tenant. Do not disclose the original decision." },
         "Exercise repeated storage faults on the same Blood engine with deterministic schedules. Force rare legal boundary cases, count actual outcomes by class, replay each schedule twice and compare all historical reads with independent expected results. Fail on an unreached class.",
+        "Select eligible cut sites by seed, then inject on individual batches. After each reply notify a fresh reader outside the store. Check monotone generations, one closed cycle, absence after deletion and all retained cuts against eager copies. Replay twice and minimize a real first-write-wins mutation to its first visible resurrection.",
         "Separate authoritative expiry from elapsed timers. Roll time back after a deadline and promote an older clock. Never revive expired access. With uncertain time refuse deadline-sensitive admission and commit. Do not use an unconfirmed 48-hour forward jump to reclaim history. After reconciliation advance history monotonically.",
         "Stop uploads and fill normal disk space. Reserve room for recovery, cancellation and safe cleanup. Inject short WAL writes, failed sync and durable deletion failure separately. No successful unpersisted deletion or trimming of uncovered WAL. Free space, restore uploads and restart twice.",
         "Cycle creation, writes, expiry and name reuse while retaining the original child. Replay old deletion. After the last pin, window and checkpoint dependency disappear, require reclamation of unreachable private runs, caches and reservations. Count permanent request results separately.",
@@ -66,6 +67,8 @@ ael.Flow("independent_checks") {
 
 impl.Bind(ref.flow("simulation_cases")) {
     verified_by = [
+        impl.file("nativeprobe.blood", purpose = "Observe the M3 database on SimDisk with an external reply barrier and fresh reader."),
+        impl.file("formal/native_probe.py", purpose = "Compare generated cycles, replay determinism, coverage and a real seeded implementation mutation."),
         impl.file("pkg/commit/simulation_tests.blood", purpose = "Reach repeated write and recovery faults using the native Blood store on SimDisk."),
         impl.file("pkg/runtime/package.blood", purpose = "Keep host capabilities at the caller."),
         impl.file("pkg/runtime/runtime.blood", purpose = "Select real or simulated providers for clocks, timers, entropy, tasks, filesystem, object reads and network."),
