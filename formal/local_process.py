@@ -5,6 +5,7 @@ from base64 import b64encode
 from hashlib import pbkdf2_hmac, sha256
 from hmac import digest
 import os
+import resource
 import runpy
 import secrets
 import select
@@ -63,9 +64,38 @@ def command(executable, data, port):
 
 def refused(executable, data, port, stage):
     # A hang, signal or successful exit is not an explicit rejection.
-    result = subprocess.run(command(executable, data, port), env=server_env(), stdin=subprocess.DEVNULL, timeout=10)
-    if result.returncode <= 0:
-        raise AssertionError((stage, "expected refusal", result.returncode))
+    result = subprocess.run(command(executable, data, port), env=server_env(), stdin=subprocess.DEVNULL,
+                            capture_output=True, timeout=10)
+    reason = {"second writer": b"data directory in use", "damaged store": b"invalid local store"}[stage]
+    if result.returncode != 1 or result.stderr != b"zerolith: " + reason + b"\n":
+        raise AssertionError((stage, "expected specific refusal", result.returncode, result.stderr))
+
+
+def limited_descriptors(proc, conn, port):
+    # Exercise the running process under a temporary Linux soft limit.
+    # The established transaction must outlive a deferred new admission.
+    query(conn, "BEGIN; INSERT INTO items VALUES (8,'pending')",
+          [{"tag": "BEGIN"}, {"tag": "INSERT 0 1"}], "INTRANS")
+    limit = resource.prlimit(proc.pid, resource.RLIMIT_NOFILE)
+    with socket.socket() as peer:
+        peer.settimeout(5)
+        try:
+            resource.prlimit(proc.pid, resource.RLIMIT_NOFILE, (3, limit[1]))
+            peer.connect((HOST, port))
+            peer.sendall(bytes.fromhex("0000000804d2162f"))  # SSLRequest
+            if select.select([peer], [], [], 0.1)[0] or proc.poll() is not None:
+                raise AssertionError("lost the listener at the descriptor limit")
+            visible = dict(ITEMS, tag="SELECT 3", rows=[*ITEMS["rows"], ["8", "pending"]])
+            query(conn, client["SELECT"], [visible], "INTRANS")
+            if select.select([peer], [], [], 0.1)[0]:
+                raise AssertionError("listener did not defer admission")
+        finally:
+            if proc.poll() is None:
+                resource.prlimit(proc.pid, resource.RLIMIT_NOFILE, limit)
+        if peer.recv(1) != b"N":
+            raise AssertionError("listener did not resume")
+    query(conn, "ROLLBACK", [{"tag": "ROLLBACK"}])
+    readback(conn, ITEMS)
 
 
 @contextmanager
@@ -165,7 +195,7 @@ def protocol_errors(dsn):
         conn.finish()
 
 
-def contention(dsn, holder, commit):
+def contention(dsn, holder, commit, *, half_close=False):
     query(holder, "BEGIN; UPDATE items SET label='busy' WHERE id=2",
           [{"tag": "BEGIN"}, {"tag": "UPDATE 1"}], "INTRANS")
     waiter = psycopg.pq.PGconn.connect(dsn.encode())
@@ -174,24 +204,39 @@ def contention(dsn, holder, commit):
             sock.settimeout(5)
             sql = ["BEGIN; UPDATE items SET label='keep' WHERE label='keep'; COMMIT",
                    "UPDATE items SET label='keep' WHERE id=2"]
-            sock.sendall(b"".join(frames["message"](b"Q", frames["string"](q)) for q in sql))
-            # The first Query is allowed to buffer its prefix. Its UPDATE
-            # must not finish while the holder is open.
-            prefix = []
+            send = frames["message"]
+            sock.sendall(b"".join(send(b"Q", frames["string"](q)) for q in sql))
+            # The Blood executor flushes the completed prefix on suspension.
+            # Read exactly that many bytes without buffered read-ahead.
+            begin = send(b"C", b"BEGIN\0")
+            prefix = b""
+            while len(prefix) < len(begin):
+                part = sock.recv(len(begin) - len(prefix))
+                if not part:
+                    raise AssertionError("waiter disconnected before BEGIN")
+                prefix += part
+            if prefix != begin:
+                raise AssertionError(("unexpected prefix", prefix))
+            if half_close:
+                sock.sendall(send(b"X"))
+                sock.shutdown(socket.SHUT_WR)
+            # Complete another round trip before releasing the holder.
+            busy = dict(ITEMS, rows=[ITEMS["rows"][0], ["2", "busy"]])
+            query(holder, client["SELECT"], [busy], "INTRANS")
             if select.select([sock], [], [], 0.1)[0]:
-                prefix.append(frames["receive"](reader))
-                if prefix != [frames["complete"]("BEGIN")]:
-                    raise AssertionError(prefix)
+                raise AssertionError("completion or disconnect before holder release")
             if commit:
                 query(holder, "COMMIT", [{"tag": "COMMIT"}])
             else:
                 holder.close()
-            tags = ["BEGIN", "UPDATE 0" if commit else "UPDATE 1", "COMMIT"]
+            tags = ["UPDATE 0" if commit else "UPDATE 1", "COMMIT"]
             expected = [frames["complete"](t) for t in tags]
             expected += [(b"Z", b"I"), frames["complete"]("UPDATE 1"), (b"Z", b"I")]
-            actual = prefix + [frames["receive"](reader) for _ in expected[len(prefix):]]
+            actual = [frames["receive"](reader) for _ in expected]
             if actual != expected:
                 raise AssertionError((expected, actual))
+            if half_close and reader.read(1):
+                raise AssertionError("response after Terminate")
     finally:
         waiter.finish()
 
@@ -216,6 +261,8 @@ def sessions(port):
         readback(second, ITEMS)
         query(first, "ROLLBACK", [{"tag": "ROLLBACK"}])
         readback(second, ITEMS)
+        contention(dsn, first, True, half_close=True)
+        readback(second, ITEMS)
         for commit in (True, False):
             contention(dsn, first, commit)
             readback(second, ITEMS)
@@ -235,6 +282,7 @@ def lifecycle(executable, root):
         refused(executable, data, other, "second writer")
         with closing(psycopg.connect(client["local_dsn"](HOST, port), autocommit=True)) as live:
             readback(live, ITEMS)
+            limited_descriptors(proc, live, port)
             pending(live, client["PRIVATE"])
             stop(proc, live, signal.SIGTERM)
 
@@ -246,7 +294,7 @@ def lifecycle(executable, root):
         pending(conn, dict(ITEMS, tag="SELECT 4", rows=[*client["PRIVATE"]["rows"], ["4", "durable"]]))
         stop(proc, conn, signal.SIGKILL)
 
-    with running(executable, data, free_port()) as (proc, conn):
+    with running(executable, data, other) as (proc, conn):
         readback(conn, AFTER_CRASH)
         stop(proc, conn, signal.SIGTERM)
     damaged_store(executable, data)
