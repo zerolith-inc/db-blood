@@ -45,6 +45,11 @@ def receive(reader, *, fatal=False):
     body = reader.read(length - 4)
     if len(body) != length - 4:
         raise AssertionError(("truncated frame", tag, length, body))
+    if tag == b"N":
+        if not body.endswith(b"\0\0"):
+            raise AssertionError(("unterminated NoticeResponse", body))
+        # Only the PostgreSQL source file, line and routine are engine-specific.
+        body = [f for f in body[:-2].split(b"\0") if f[:1] not in (b"F", b"L", b"R")]
     if tag == b"E":
         # Keep the diagnostic fields checked by queries.py, independent of locale and field order.
         if not body.endswith(b"\0\0"):
