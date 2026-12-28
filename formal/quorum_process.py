@@ -494,6 +494,22 @@ def mismatched_decision(stack, root, field, traffic):
     require(accepted(one.serve("fresh", three)[0]), ["A", "B"])
 
 
+def inconsistent_probe(stack, root, traffic):
+    """A malformed vote cannot advance publication or stop the leader."""
+    one, _, three = start_at_a(stack, root, traffic)
+    vote = three.send("follow " + one.send("propose 1 B"))
+    for operation in ("publish " + vote, "fresh"):
+        for field, value in (("accepted", 0), ("entries", [[65], []])):
+            packet = json.loads(three.send(one.send(operation)))
+            require(packet["accepted"], 1)
+            require(history(packet["entries"]), ["A", "B"])
+            packet[field] = value
+            denied(one.send(json.dumps(packet, separators=(",", ":"))))
+            require(three.send("publication"), "1")
+            require(accepted(one.serve("fresh", three)[0]), ["A"])
+    require(accepted(one.serve("publish " + vote, three)[0]), ["A", "B"])
+
+
 def malformed_reply(stack, root, fault, traffic):
     """Corrupt a complete line at each stage of the same publication."""
     def corrupt(reply):
@@ -563,6 +579,10 @@ if __name__ == "__main__":
                     active["case"] = "orphan-request"
                     orphan_request(stack, Path(root) / "orphan", "fresh" if sync == "one" else "publish",
                                    reply == "drop", traffic[key])
+        active = dict(schedule="inconsistent-probe")
+        traffic["inconsistent-probe"] = []
+        with tempfile.TemporaryDirectory() as root, ExitStack() as stack:
+            inconsistent_probe(stack, Path(root) / "probe", traffic["inconsistent-probe"])
         active = dict(schedule="duplicate-decision")
         traffic["duplicate-decision"] = []
         with tempfile.TemporaryDirectory() as root, ExitStack() as stack:
