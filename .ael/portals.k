@@ -57,6 +57,7 @@ ael.Flow("portal_cases") {
     mode = "pipeline"
     steps = [
         ael.Step(ref.component("postgres").operation("extended_cycle")) { action = "Cause a Bind error, then send Execute before Sync. Require discarded commands and recovery at Sync." },
+        "Before ParseComplete resolve SELECT and DML relation and column names, predicates, ORDER BY, assignment targets, unknown literals and VALUES widths. Report analysis errors immediately with PostgreSQL character positions, even without Bind or Execute. Leave row constraints and numeric-to-bigint casts for later phases.",
         "Execute an INSERT, then only Parse a SELECT with an unknown ORDER BY column. Require 42703 instead of ParseComplete, ReadyForQuery I at Sync, only the previously committed row on a second connection and successful reuse. Check invalid predicates, assignments and VALUES at Parse and repeat a failure inside BEGIN.",
         ael.Step(ref.component("postgres").operation("fetch_portal")) { action = "Fetch exactly the last row at the Execute limit. Require suspension and completion on the next Execute." },
         ael.Step(ref.component("postgres").operation("portal_lifetime")) { action = "Replace an unnamed statement with an empty simple query in a transaction. Check that its existing unnamed portal can resume." },
