@@ -28,7 +28,7 @@ ael.Component("host") {
 }
 
 impl.Bind(ref.component("host")) {
-    owns = [impl.glob("pkg/host/**"), impl.glob("server.blood")]
+    owns = [impl.glob("pkg/host/**"), impl.glob("server.blood"), impl.glob("pkg/runtime/s3.c")]
 }
 
 ael.Invariant("restorable_root") {
@@ -82,6 +82,8 @@ ael.Operation(ref.component("host"), "resume") {
 
 impl.Bind(ref.invariant("restorable_root")) {
     verified_by = [
+        impl.file("formal/s3_restore.py", purpose = "Check anonymous S3 GETs, exact replay after source loss, reopening and refusal without local substitution."),
+        impl.file("formal/archive_restore.py", purpose = "Check exact external replay bounds and rejection of incomplete checkpoint and WAL files using Blood local storage in isolation."),
         impl.file("formal/archive_gc.py", purpose = "必要な全依存と連続したログが揃った時点のみ復元する。")
     ]
     unverified = [impl.Gap { reason = "Exercise real uploads, interrupted publication, missing dependencies, cold caches and fresh-host restore against an S3-compatible endpoint." }]
