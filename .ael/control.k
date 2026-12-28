@@ -97,6 +97,8 @@ impl.Bind(ref.component("control")) {
 
 impl.Bind(ref.invariant("request_identity")) {
     verified_by = [
+        impl.file("formal/Response.lean", purpose = "Recover the original public decision, prove that new targets use the creation version and keep replay independent of audit labels."),
+        impl.file("pkg/control/response_tests.blood", purpose = "Check all six durable operations, terminal HTTP statuses and retry codes, credential-free targets, exact cuts and deadlines, and rejection of mismatched outcomes."),
         impl.file("formal/Mutation.lean", purpose = "Recover the original selectors and TTL patch from every accepted typed source and lifetime change."),
         impl.file("pkg/control/mutation_tests.blood", purpose = "Decode branch and snapshot JSON into the submitted request ID and exact action, rejecting malformed and ambiguous requests before admission."),
         impl.file("pkg/branches/managed_tests.blood", purpose = "Check committed decisions and conflicts across a lost WAL response, checkpoint, TTL changes, pinned reads and name reuse."),
