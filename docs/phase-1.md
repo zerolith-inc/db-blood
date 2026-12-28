@@ -116,6 +116,8 @@ The following acceptance test extends the demo. Pause transfers to S3, fork the 
 
 **Historical reads** take a version or timestamp. A timestamp selects the last committed state at or before that time, with version order breaking ties. Requests outside retention or before branch creation fail. Ordinary history reclamation preserves points in time held by active reads and named snapshots.
 
+For an ordinary `SELECT`, the server also resolves column names and types in `WHERE` and `ORDER BY` against the table definition at the read point. `tableoid` is the OID of that table. `WHERE tableoid=NULL` returns no rows. For a single table, all rows tie under `ORDER BY tableoid`. As in PostgreSQL, `ORDER BY xmin` fails with `42883`. Expressions that require actual physical row locations, transaction IDs or command IDs are currently unsupported and return `0A000`.
+
 On a historical connection, the server resolves column names and types against the saved table definition before executing a write or a read that locks rows. For example, `WHERE ctid=1` produces an operator error (`42883`), and `FOR UPDATE OF public.t` produces a syntax error in the target name (`42601`). If resolution succeeds, the server returns a read-only error (`25006`).
 
 Ordinary retention applies to historical reads, forks from the past and the history of committed operations. The default window covers 86,400 seconds of elapsed time, including the point exactly 24 hours ago. For example, if the last update was 30 hours ago, a timestamp 24 hours ago returns the state after that update. Requesting the version from 30 hours ago directly falls outside the window. Authorized users can access saved points by snapshot ID.
