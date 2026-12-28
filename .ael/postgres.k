@@ -68,8 +68,14 @@ ael.Operation(ref.component("postgres"), "execute") {
     preserves = [ref.invariant("sql_observations"), ref.invariant("index_equivalence")]
 }
 
+impl.Bind(ref.component("postgres")) {
+    owns = [impl.glob("pkg/parser/**")]
+}
+
 impl.Bind(ref.invariant("sql_observations")) {
     verified_by = [
+        impl.file("formal/postgres/parser.jsonl", purpose = "Distinguish parse failures from later errors by checking whether a leading statement ran on PostgreSQL 18.7."),
+        impl.file("pkg/parser/parser_tests.blood", purpose = "Parse whole Query messages from the PostgreSQL transcripts, check statement counts and character positions, and retain owned diagnostics."),
         impl.file("formal/postgres/compat.py", purpose = "Calibrate per-message comparison on separate disposable clusters. Record product trials separately."),
         impl.file("formal/postgres/known.json", purpose = "Require a reviewed signature for each tolerated pair of observations."),
         impl.file("formal/postgres/upstream.py", purpose = "Check pinned pg_regress, isolation, wire protocol and external client cases."),
