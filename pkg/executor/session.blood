@@ -248,11 +248,8 @@ pub fn Session.execute_live(mut s: Session, mut e: transactions.Engine) -> Reply
     bind(mut s, e)?
     if s.pending.is_some() { fail transactions.Error.Invalid }
     let .Some(portal) = std.mem.replace(mut s.portal, .None) else { return s.protocol_error(mut e, "34000")? }
-    if portal.execution is .Empty {
-        s.portal = .Some(move portal)
-        return .{ results: [.Empty], state: s.state }
-    }
-    if std.mem.replace(mut portal.execution, .Finished) is .Ready(batch) {
+    let empty = portal.execution is .Empty
+    if !empty && std.mem.replace(mut portal.execution, .Finished) is .Ready(batch) {
         s.portal = .Some(move portal)
         batch.phase = .Execute
         return run(mut s, mut e, .None, mut batch)?
@@ -262,7 +259,8 @@ pub fn Session.execute_live(mut s: Session, mut e: transactions.Engine) -> Reply
     // Even a zero-row fetch is a new dispatch, never a cached response.
     let now = seconds(.None)
     observe_dispatch(mut s, mut e, now)?
-    check_live(mut s, mut e, now)?
+    recheck_target(mut s, mut e, now)?
+    if empty { return .{ results: [.Empty], state: s.state } }
     if s.state == .InError { return s.protocol_error(mut e, "25P02")? }
     if !drained { return s.protocol_error(mut e, "55000")? }
     .{ results: [.Command("SELECT 0")], state: s.state }
@@ -390,9 +388,9 @@ priv fn run(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, mut 
     .{ results, state: s.state, waiting: s.pending.is_some() }
 }
 
-priv fn check_live(mut s: Session, mut e: transactions.Engine, now: u64)
+priv fn recheck_target(mut s: Session, mut e: transactions.Engine, now: u64)
     needs { std.sys.Fs, commit.Events } fails { transactions.Error, branches.Error } {
-    if s.tx != 0 && (try check_target(s, mut e, now)) is .Err(err) {
+    if (try check_target(s, mut e, now)) is .Err(err) {
         reject(mut s, mut e)?
         fail err
     }
@@ -409,8 +407,10 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
         let historical = s.target is .Historical(_, _)
         let locking = historical && located.locking.is_some()
         let stmt = if locking { located.locking ?? located.statement } else { located.statement }
+        // Check the original identity before analysis or a failed-block
+        // diagnostic. A newly bound rollback remains available for cleanup.
+        if historical && !ends_block(stmt) { recheck_target(mut s, mut e, now)? }
         if analyzing(batch.phase) {
-            if historical && !ends_block(stmt) { check_target(s, mut e, now)? }
             if s.state == .InError && !ends_block(stmt) {
                 results.push(.Failure(.{ code: "25P02" }))
                 return
@@ -439,15 +439,12 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
             continue
         }
         if s.state is .InError {
-            // A failed block cannot extend access to a retired historical
-            // target. Explicit rollback above remains available for cleanup.
-            if s.target is .Historical(_, _) { check_target(s, mut e, now)? }
             results.push(.Failure(.{ code: "25P02" }))
             break
         }
         // Name resolution and a resumed row wait may precede Engine.start.
         // Recheck the original identity before either can return anything.
-        check_live(mut s, mut e, now)?
+        if !historical && s.tx != 0 { recheck_target(mut s, mut e, now)? }
         if s.tx == 0 {
             s.tx = match s.target {
                 .Live(branch) => e.begin_at(branch, .ReadCommitted, false, now)?,
