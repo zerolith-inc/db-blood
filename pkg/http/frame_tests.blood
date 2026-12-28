@@ -1,0 +1,95 @@
+namespace httpwire
+
+// Captured with curl -q -H 'User-Agent:' --unix-socket ... --json '{"name":"猫"}'
+// and http.client.HTTPConnection("localhost").request("GET", ...).
+priv fn check_request(input: [u8], expected: Request)
+    needs { Http, std.r#test.Asserts } fails { Error } {
+    for end in 0..input.len() {
+        assert decode_request(input[..end])? is .None
+    }
+    let .Some(actual) = decode_request(input)? else { fail Error.Invalid }
+    assert actual == expected
+}
+
+@tag("native")
+test "local HTTP clients preserve the query and UTF-8 across every split" {
+    provide { Http } {
+        let json = "{\"name\":\"猫\"}"
+        let post = "POST /v1/tenants HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: 14\r\n\r\n$json"
+        check_request(std.bytes.of_str(post), .{ method: "POST", path: "/v1/tenants", body: json })?
+        let get = "GET /v1/history?run_id=a%2Fb&limit=2 HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: identity\r\n\r\n"
+        check_request(std.bytes.of_str(get), .{ method: "GET", path: "/v1/history?run_id=a%2Fb&limit=2", body: "" })?
+    }
+}
+
+@tag("native")
+test "both directions count bytes and close after one local HTTP exchange" {
+    provide { Http } {
+        let json = "{\"name\":\"猫\"}"
+        let headers = "Content-Type: application/json\r\nContent-Length: 14\r\nConnection: close\r\n\r\n"
+        let wire = "HTTP/1.1 201 Created\r\n$headers$json"
+        let expected = Response { status: 201, body: json.clone() }
+        assert std.bytes.eq(encode_response(expected)?.view_of(), wire)
+        let input = std.bytes.of_str(wire)
+        for end in 0..input.len() {
+            assert decode_response(input[..end])? is .None
+        }
+        assert decode_response(input)? == .Some(expected)
+        for method in ["GET", "POST", "PATCH", "DELETE"] {
+            let request = Request { method: method.clone(), path: "/v1/branches/3", body: json.clone() }
+            let frame = encode_request(request)?
+            assert std.bytes.eq(frame.view_of(), "$method /v1/branches/3 HTTP/1.1\r\nHost: localhost\r\n$headers$json")
+            assert decode_request(frame.view_of())? == .Some(request)
+        }
+    }
+}
+
+@tag("native")
+test "local HTTP rejects ambiguous framing and invalid text before admission" {
+    provide { Http } {
+        let start = "POST / HTTP/1.1\r\nHost: localhost\r\n"
+        for raw in [
+            "${start}Content-Length: 1\r\n\r\n{}",
+            "${start}Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}",
+            "${start}Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            "${start}\r\nGET / HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            "GET / HTTP/1.1\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: other\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: localhost\r\nHost: localhost\r\n\r\n",
+            "GET / HTTP/1.0\r\nHost: localhost\r\n\r\n",
+            "GET http://localhost/ HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            "PUT / HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        ] {
+            assert (try decode_request(std.bytes.of_str(raw))) is .Err(Error.Invalid)
+        }
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_str("${start}Content-Length: 1\r\n\r\n")
+        bytes.push_bytes([255])
+        assert (try decode_request(bytes.view_of())) is .Err(Error.Invalid)
+        for raw in ["HTTP/1.1 200 OK\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n{}"] {
+            assert (try decode_response(std.bytes.of_str(raw))) is .Err(Error.Invalid)
+        }
+        for path in ["http://localhost/", "/#frag", "/ HTTP/1.1\r\nX: x"] {
+            assert (try encode_request(.{ method: "GET", path: path.clone(), body: "" })) is .Err(Error.Invalid)
+        }
+    }
+}
+
+@tag("native")
+test "local HTTP bounds headers and declared lengths without waiting for the body" {
+    provide { Http } {
+        let start = "POST / HTTP/1.1\r\nHost: localhost\r\n"
+        let pad = std.text.repeat("x", 16384 - start.len() - 7)
+        let full = "${start}X: $pad\r\n\r\n"
+        assert decode_request(std.bytes.of_str(full))? is .Some(_)
+        let large = "${start}X: ${pad}x\r\n\r\n"
+        assert (try decode_request(std.bytes.of_str(large))) is .Err(Error.TooLarge)
+        let max = "${start}Content-Length: 1048576\r\n\r\n"
+        assert decode_request(std.bytes.of_str(max))? is .None
+        let over = "${start}Content-Length: 1048577\r\n\r\n"
+        assert (try decode_request(std.bytes.of_str(over))) is .Err(Error.TooLarge)
+        assert decode_response(std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 67108864\r\n\r\n"))? is .None
+        let response = "HTTP/1.1 200 OK\r\nContent-Length: 67108865\r\n\r\n"
+        assert (try decode_response(std.bytes.of_str(response))) is .Err(Error.TooLarge)
+    }
+}

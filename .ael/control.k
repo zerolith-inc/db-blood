@@ -82,8 +82,13 @@ impl.Bind(ref.invariant("scope_binding")) {
     unverified = [impl.Gap { reason = "Exercise actual SQL and API access across tenants, revocation, credential expiry, name reuse and wake-up." }]
 }
 
+impl.Bind(ref.component("control")) {
+    owns = [impl.glob("pkg/http/**")]
+}
+
 impl.Bind(ref.invariant("request_identity")) {
     verified_by = [
+        impl.file("pkg/http/frame_tests.blood", purpose = "Before management admission, deliver only one complete local HTTP/1.1 frame. Check every split of independent client requests and a UTF-8 response, exact byte counts, bounded lengths and rejection of ambiguous framing. This does not check authorization or replay."),
         impl.file("formal/RequestRecovery.tla", purpose = "Check a first decision and its stable retry against the submitted request through restart, retirement and name reuse."),
         impl.file("formal/RequestRecovery.cfg", purpose = "Require the original effect, response identity and durable acceptance or rejection."),
         impl.file("formal/AuthorityRetry.tla", purpose = "元の不変IDと記録済みの決定を一度だけ使う。")
