@@ -196,6 +196,10 @@ failed block. After a Parse error its Execute gives `25P02`. After numeric
 overflow during Bind, Execute gives EmptyQueryResponse. A SELECT result format
 count mismatch leaves both Describe portal and Execute reporting `25P02`.
 
+A complete Sync with trailing data ends discard and reports `08P01` followed
+immediately by ReadyForQuery. It rolls back an implicit unit (`I`) or fails
+the explicit block (`E`). The next request needs no extra Sync.
+
 With a pending ROLLBACK, an input format count or parameter count mismatch at
 Bind leaves Execute reporting `25P02`. A value read or conversion failure
 already replaced the portal, so Execute returns EmptyQueryResponse. In the
@@ -210,7 +214,8 @@ returns NoData and Execute reports `25P02`. Numeric overflow at Bind also
 leaves NoData, but Execute returns EmptyQueryResponse because planning
 failed before portal startup. Reusing a branch or snapshot name cannot
 restore access through the retired ID. Even a drained portal rejects Execute.
-A fresh ROLLBACK can still run after failure.
+Bind of a surviving SELECT checks the original identity before reporting
+`25P02`. A fresh ROLLBACK can still run after failure.
 
 After Close on an idle connection or an extended COMMIT or ROLLBACK,
 a Simple Query before Sync returns its own idle ReadyForQuery. This includes
@@ -231,7 +236,9 @@ Once an implicit command executes, even a SELECT, Blood rejects a switch
 to a well-formed Query with `0A000` in both the server and the Session API.
 The server discards work through Sync. Rebinding does not clear this
 restriction. PostgreSQL 18.7 reports T then I for an INSERT via Simple Query
-and fails the next Parse with `XX000`. Neither server publishes the writes.
+and fails the next Parse with `XX000`. If the client instead tries Bind first
+after Sync, both servers report `26000`. The well-formed Query removed the
+unnamed statement at entry. Neither server publishes the writes.
 
 When extended queries follow Simple Query `SET application_name`, warnings
 immediately precede the corresponding command completion. After ROLLBACK or
