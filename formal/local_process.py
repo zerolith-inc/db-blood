@@ -92,23 +92,26 @@ def limited_descriptors(proc, conn, port):
     readback(conn, ITEMS)
 
 
+def check_wal_slot(proc):
+    limit, _ = resource.prlimit(proc.pid, resource.RLIMIT_NOFILE)
+    used = {int(fd) for fd in os.listdir(f"/proc/{proc.pid}/fd")}
+    if limit - sum(fd < limit for fd in used) != 1:
+        raise AssertionError(("expected one free WAL descriptor", limit, used))
+
+
 def reserve_for_commit(proc, conn, port):
-    # Linux allocates the lowest free descriptor. Leave exactly one slot,
-    # enough for durable replacement of the WAL head or a new connection.
     query(conn, "CREATE TABLE pressure(k bigint PRIMARY KEY)", [{"tag": "CREATE TABLE"}])
     query(conn, "BEGIN; INSERT INTO pressure VALUES(1)",
           [{"tag": "BEGIN"}, {"tag": "INSERT 0 1"}], "INTRANS")
-    with socket.socket() as peer:
-        peer.settimeout(5)
-        with free_descriptors(proc, 1):
-            peer.connect((HOST, port))
-            peer.sendall(bytes.fromhex("0000000804d2162f"))
-            early = bool(select.select([peer], [], [], 0.15)[0])
+    # A negotiation reply proves acceptance, not consumption of the WAL
+    # descriptor. Check the actual slot while the startup is still open.
+    with free_descriptors(proc, 1):
+        with socket.create_connection((HOST, port), timeout=5) as peer:
+            negotiate(peer)
+            check_wal_slot(proc)
             query(conn, "COMMIT", [{"tag": "COMMIT"}])
-            if early:
-                raise AssertionError("admitted a peer into the last descriptor")
-        if peer.recv(1) != b"N":
-            raise AssertionError("listener failed to resume after commit")
+        with socket.create_connection((HOST, port), timeout=5) as peer:
+            reject_startup(peer)
     with closing(psycopg.connect(client["local_dsn"](HOST, port), autocommit=True)) as observer:
         committed_under_pressure(observer)
 
@@ -316,8 +319,7 @@ def cancel_across_stall(proc, waiter, *, holder=None, queued_port=None, early=No
                     holder.pgconn.send_query(b"COMMIT")
             finally:
                 proc.send_signal(signal.SIGCONT)
-            if not select.select([cancel.socket], [], [], 3)[0] or cancel.poll() != poll.OK:
-                raise AssertionError(("cancellation did not receive EOF", cancel.error_message))
+            cancel_eof(cancel)
     finally:
         cancel.finish()
 
@@ -346,6 +348,84 @@ def completion(conn, expected, state):
         raise AssertionError(("completion", expected, state, results, conn.info.transaction_status.name))
 
 
+def send_cancel(stack, conn):
+    cancel = conn.pgconn.cancel_conn()
+    stack.callback(cancel.finish)
+    cancel.start()
+    poll = psycopg.pq.PollingStatus
+    status = cancel.poll()
+    if status == poll.WRITING:  # TCP connect, skipped on the private Unix socket
+        status = cancel.poll()
+    if status != poll.READING:
+        raise AssertionError(("libpq did not send cancellation", cancel.error_message))
+    return cancel
+
+
+def cancel_eof(cancel):
+    if not select.select([cancel.socket], [], [], 3)[0] or cancel.poll() != psycopg.pq.PollingStatus.OK:
+        raise AssertionError(("cancellation did not receive EOF", cancel.error_message))
+
+
+def synchronous_insert(proc, conn, suffix=""):
+    # Wait for CPU time in the synchronous batch, not just wall time
+    # since the send. A completed batch would not test this ordering.
+    sql = "INSERT INTO work VALUES " + ",".join(f"({i})" for i in range(3500)) + suffix
+    stat = Path(f"/proc/{proc.pid}/stat")
+    start = int(stat.read_text().split()[13])
+    conn.pgconn.send_query(sql.encode())
+    deadline = time.monotonic() + 5
+    while int(stat.read_text().split()[13]) < start + 3:
+        if time.monotonic() >= deadline or select.select([conn.pgconn.socket], [], [], 0.002)[0]:
+            raise AssertionError("missed synchronous insert")
+
+
+def reference_wait(holder, deadline):
+    # PostgreSQL buffers the prefix. Observe the wait in this private cluster.
+    while not holder.execute("SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted "
+                             "AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))").fetchone()[0]:
+        if time.monotonic() >= deadline:
+            raise AssertionError("missing PostgreSQL lock wait")
+        time.sleep(0.005)
+
+
+def cancel_after_sync(holder, waiter, observer, proc=None):
+    # Query A has no lock wait. PostgreSQL interrupts the sleep. Blood
+    # currently finishes synchronous work before processing the cancel.
+    # In either case the same session's Query B must be unaffected.
+    query(holder, "BEGIN; UPDATE items SET label='holder' WHERE id=2",
+          [{"tag": "BEGIN"}, {"tag": "UPDATE 1"}], "INTRANS")
+    with ExitStack() as stack:
+        if proc is None:
+            waiter.pgconn.send_query(b"SELECT pg_sleep(10)")
+            deadline = time.monotonic() + 5
+            while not observer.execute("SELECT EXISTS (SELECT FROM pg_stat_activity "
+                                      "WHERE wait_event='PgSleep')").fetchone()[0]:
+                if time.monotonic() >= deadline:
+                    raise AssertionError("missed PostgreSQL sleep")
+                time.sleep(0.005)
+            expected = [{"error": "57014"}]
+        else:
+            query(observer, "CREATE TABLE work(i bigint PRIMARY KEY)", [{"tag": "CREATE TABLE"}])
+            stack.enter_context(free_descriptors(proc, 1))
+            synchronous_insert(proc, waiter)
+            expected = [{"tag": "INSERT 0 3500"}]
+        cancel = send_cancel(stack, waiter)
+        completion(waiter, expected, "IDLE")
+        waiter.pgconn.send_query(b"BEGIN; UPDATE items SET label='next' WHERE id=2; COMMIT")
+        tags = [{"tag": "BEGIN"}, {"tag": "UPDATE 1"}, {"tag": "COMMIT"}]
+        deadline = time.monotonic() + 5
+        if proc is None:
+            reference_wait(holder, deadline)
+        else:
+            prefix = next_result(waiter, deadline, "missing next wait")
+            if prefix is None or response(prefix) != tags.pop(0) or not waiter.pgconn.is_busy():
+                raise AssertionError("missing BEGIN before second Query wait")
+        cancel_eof(cancel)
+        query(holder, "COMMIT", [{"tag": "COMMIT"}])
+        completion(waiter, tags, "IDLE")
+        query(observer, client["SELECT"], [dict(client["BASE"], rows=[["1", "base"], ["2", "next"]])])
+
+
 def cancel_before_next(proc, holder, waiter, observer, dsn):
     # Both holders stay connected. Keep the second Query waiting until
     # the first is finished and check which transaction actually commits.
@@ -363,21 +443,15 @@ def cancel_before_next(proc, holder, waiter, observer, dsn):
         sock.sendall(b"".join(frames["message"](b"Q", frames["string"](sql)) for sql in batch))
         if frames["receive"](reader) != frames["complete"]("UPDATE 1"):
             raise AssertionError("missing private prefix before first wait")
-        cancel = waiter.pgconn.cancel_conn()
-        stack.callback(cancel.finish)
-        poll = psycopg.pq.PollingStatus
         with free_descriptors(proc, 1):
-            cancel.start()
-            if cancel.poll() != poll.WRITING or cancel.poll() != poll.READING:
-                raise AssertionError(("libpq did not send cancellation", cancel.error_message))
+            cancel = send_cancel(stack, waiter)
             visible = dict(client["BASE"], tag="SELECT 3", rows=[*client["BASE"]["rows"], ["3", "orig"]])
             query(observer, client["SELECT"], [visible])
             query(holder, "COMMIT", [{"tag": "COMMIT"}])
             actual = [frames["receive"](reader) for _ in range(3)]
             if actual != [(b"E", [b"C57014"]), (b"Z", b"I"), frames["complete"]("BEGIN")]:
                 raise AssertionError(("wrong cancellation target", actual))
-            if not select.select([cancel.socket], [], [], 3)[0] or cancel.poll() != poll.OK:
-                raise AssertionError("cancellation remained queued through commit")
+            cancel_eof(cancel)
         query(second, "ROLLBACK", [{"tag": "ROLLBACK"}])
         expected = [frames["complete"]("UPDATE 1"), frames["complete"]("COMMIT"), (b"Z", b"I")]
         actual = [frames["receive"](reader) for _ in expected]
@@ -397,10 +471,13 @@ def cancel_at_release(executable, root, case, waiter_first):
         waiter, holder = [stack.enter_context(closing(psycopg.connect(dsn, autocommit=True))) for _ in range(2)]
         if not waiter_first:
             waiter, holder = holder, waiter
+        if case == "boundary":
+            cancel_after_sync(holder, waiter, observer, proc)
+            return
         if case == "held":
             cancel_before_next(proc, holder, waiter, observer, dsn)
             return
-        if case not in ("ordinary", "restore"):
+        if case not in ("ordinary", "restore", "full"):
             stack.enter_context(free_descriptors(proc, 1 if case == "reset" else 2))
         if case == "during":
             query(holder, "CREATE TABLE work(i bigint PRIMARY KEY)", [{"tag": "CREATE TABLE"}])
@@ -417,35 +494,23 @@ def cancel_at_release(executable, root, case, waiter_first):
             raise AssertionError("expected lock wait before release")
         tags = [{"tag": "COMMIT"}]
         if case == "during":
-            # Wait for CPU time in the synchronous batch, not just wall time
-            # since the send. A completed batch would not test this ordering.
-            sql = "INSERT INTO work VALUES " + ",".join(f"({i})" for i in range(3500)) + "; COMMIT"
-            stat = Path(f"/proc/{proc.pid}/stat")
-            start = int(stat.read_text().split()[13])
-            holder.pgconn.send_query(sql.encode())
-            deadline = time.monotonic() + 5
-            while int(stat.read_text().split()[13]) < start + 3:
-                if time.monotonic() >= deadline or select.select([holder.pgconn.socket], [], [], 0.002)[0]:
-                    raise AssertionError("missed synchronous insert")
+            synchronous_insert(proc, holder, "; COMMIT")
             waiter.cancel_safe(timeout=5)
             tags.insert(0, {"tag": "INSERT 0 3500"})
-        elif case == "restore":
-            # No peer disconnects. Confirm another SQL turn took place
-            # while WAL had the only spare, then release the lock as
-            # soon as the descriptor limit is restored.
-            cancel = waiter.pgconn.cancel_conn()
-            stack.callback(cancel.finish)
-            poll = psycopg.pq.PollingStatus
-            with free_descriptors(proc, 1):
-                cancel.start()
-                if cancel.poll() != poll.WRITING or cancel.poll() != poll.READING:
-                    raise AssertionError(("libpq did not send cancellation", cancel.error_message))
+        elif case in ("restore", "full"):
+            # With one free descriptor the standby may already have
+            # served the cancel. At zero the listener must actually defer.
+            with free_descriptors(proc, 1 if case == "restore" else 0):
+                cancel = send_cancel(stack, waiter)
                 query(observer, client["SELECT"], [client["BASE"]])
-                if select.select([cancel.socket], [], [], 0)[0]:
-                    raise AssertionError("last descriptor was not reserved for WAL")
+                if case == "restore":
+                    check_wal_slot(proc)
+                    query(observer, "BEGIN; CREATE TABLE probe(i bigint); COMMIT",
+                          [{"tag": "BEGIN"}, {"tag": "CREATE TABLE"}, {"tag": "COMMIT"}])
+                elif select.select([cancel.socket], [], [], 0)[0]:
+                    raise AssertionError("listener did not defer at zero capacity")
             holder.pgconn.send_query(b"COMMIT")
-            if not select.select([cancel.socket], [], [], 3)[0] or cancel.poll() != poll.OK:
-                raise AssertionError(("cancellation not processed after capacity returned", cancel.error_message))
+            cancel_eof(cancel)
         elif case == "reset":
             cancel_across_stall(proc, waiter, holder=holder, reset=True)
         elif case == "queued":
@@ -478,12 +543,7 @@ def cancel_waiter(holder, waiter, *, reference=False, stall=None):
         deadline = time.monotonic() + 5
         results = []
         if reference:
-            # PostgreSQL buffers the prefix. Observe the wait in this private cluster.
-            while not holder.execute("SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted "
-                                     "AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))").fetchone()[0]:
-                if time.monotonic() >= deadline:
-                    raise AssertionError("missing PostgreSQL lock wait")
-                time.sleep(0.005)
+            reference_wait(holder, deadline)
         else:
             # Blood flushes the completed prefix on suspension.
             prefix = next_result(waiter, deadline, "missing prefix before cancellation")
@@ -517,10 +577,13 @@ def cancel_reference():
         raise RuntimeError("expected libpq 18.7")
     with tempfile.TemporaryDirectory(dir="/tmp") as tmp, client["compat"]["endpoint"](Path(tmp) / "pg") as dsn:
         with (closing(psycopg.connect(dsn, autocommit=True, max_protocol_version="3.0")) as holder,
-              closing(psycopg.connect(dsn, autocommit=True, max_protocol_version="3.0")) as waiter):
+              closing(psycopg.connect(dsn, autocommit=True, max_protocol_version="3.0")) as waiter,
+              closing(psycopg.connect(dsn, autocommit=True, max_protocol_version="3.0")) as observer):
             query(holder, client["SEED"] + " UPDATE items SET label='固' WHERE id=1",
                   [{"tag": "CREATE TABLE"}, {"tag": "CREATE INDEX"}, {"tag": "INSERT 0 2"}, {"tag": "UPDATE 1"}])
             cancel_waiter(holder, waiter, reference=True)
+            query(holder, "UPDATE items SET label='base' WHERE id=1", [{"tag": "UPDATE 1"}])
+            cancel_after_sync(holder, waiter, observer)
 
 
 def reset_waiter(dsn, holder, observer):
@@ -553,18 +616,23 @@ def reset_waiter(dsn, holder, observer):
     readback(observer, ITEMS)
 
 
+def reject_startup(peer):
+    with peer.makefile("rb") as reader:
+        packet = struct.pack("!I", 196608) + b"user\0postgres\0database\0main\0\0"
+        # Split the length word across a read without any queued successor.
+        peer.sendall(b"\0")
+        if select.select([peer], [], [], 0.05)[0]:
+            raise AssertionError("incomplete startup received a response")
+        peer.sendall(struct.pack("!I", len(packet) + 4)[1:] + packet)
+        result = frames["receive"](reader)
+        if result != (b"E", [b"C53300"]) or reader.read(1):
+            raise AssertionError(("normal startup consumed cancellation reserve", result))
+
+
 def cancel_under_pressure(proc, port, holder, waiter):
     with free_descriptors(proc, 2):
-        with socket.create_connection((HOST, port), timeout=4) as peer, peer.makefile("rb") as reader:
-            packet = struct.pack("!I", 196608) + b"user\0postgres\0database\0main\0\0"
-            # Split the length word across a read without any queued successor.
-            peer.sendall(b"\0")
-            if select.select([peer], [], [], 0.05)[0]:
-                raise AssertionError("incomplete startup received a response")
-            peer.sendall(struct.pack("!I", len(packet) + 4)[1:] + packet)
-            result = frames["receive"](reader)
-            if result != (b"E", [b"C53300"]) or reader.read(1):
-                raise AssertionError(("normal startup consumed cancellation reserve", result))
+        with socket.create_connection((HOST, port), timeout=4) as peer:
+            reject_startup(peer)
         # A connection still waiting for its startup packet must release
         # this slot in bounded time, even if no other client disconnects.
         with socket.create_connection((HOST, port), timeout=4) as idle:
@@ -679,7 +747,8 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as root:
         configure(Path(root))
         lifecycle(executable, Path(root))
-        for case in ("during", "queued", "ordinary", "reset", "restore", "held"):
+        for case in ("during", "queued", "ordinary", "reset", "restore", "full", "held", "boundary"):
             for waiter_first in (True, False):
                 cancel_at_release(executable, Path(root), case, waiter_first)
+    print("M6 Query boundary: PostgreSQL 18.7 and both local connection orders checked.")
     print("M6 local process: startup, exclusion, cancel, descriptor recovery, disconnect, SIGTERM, SIGKILL and damaged store checked.")
