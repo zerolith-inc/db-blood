@@ -26,7 +26,7 @@ WAL, HEAD = Path("log-1/wal"), Path("log-1/head")
 
 def lineage(work):
     shutil.copy(Path(__file__).with_name("ArchiveLineage.tla"), work)
-    for fault in ("none", "position", "forget"):
+    for fault in ("none", "position", "forget", "image"):
         (work / "ArchiveLineage.cfg").write_text(
             f'INIT Init\nNEXT Next\nINVARIANT ExtendsSelection Cases\nCONSTANT Fault = "{fault}"\n')
         run = subprocess.run(["tlc", "-workers", "1", "ArchiveLineage"], cwd=work,
@@ -37,11 +37,18 @@ def lineage(work):
             compare("lineage outcomes", sorted(re.findall(
                 r'^<<"lineage", "([AB])", ([23]), (TRUE|FALSE)>>$', run.stdout, re.M)),
                 [("A", "2", "TRUE"), ("A", "3", "TRUE"), ("B", "2", "TRUE"), ("B", "3", "FALSE")])
+            compare("compacted histories", sorted(re.findall(
+                r'^<<"compact", "([AB])", "(\w+)", (TRUE|FALSE)>>$', run.stdout, re.M)),
+                [(w, phase, str(w == "A").upper()) for w in "AB" for phase in ("afterRetry", "direct", "retried")])
         else:
-            witness = ('writer = "B"', 'selected = 3', 'published = TRUE') if fault == "position" else (
-                'writer = "A"', 'selected = 2', 'published = FALSE')
+            witness = {
+                "position": ('writer = "B"', 'selected = 3', 'published = TRUE'),
+                "forget": ('writer = "A"', 'selected = 2', 'published = FALSE'),
+                "image": ('writer = "B"', 'selected = 5', 'published = TRUE'),
+            }[fault]
+            state = "State 6:" if fault == "image" else "State 5:"
             if not run.returncode or "Invariant ExtendsSelection is violated." not in run.stdout or not all(
-                    line in run.stdout.split("State 5:")[-1] for line in witness):
+                    line in run.stdout.split(state)[-1] for line in witness):
                 raise AssertionError(run.stdout)
 
 
@@ -77,11 +84,29 @@ def contents(db):
     return {p.relative_to(db): p.read_bytes() for p in db.rglob("*") if p.is_file()}
 
 
+def run_names(manifest):
+    return [Path(f"run-{origin}-{key}") for origin, key, _, _ in
+            struct.iter_unpack("<QQQI", manifest[84:-4])]
+
+
+def checkpoint_identity(previous, wal, blocks):
+    return hashlib.sha256(b"".join(hashlib.sha256(data).digest() for data in (previous, wal, *blocks))).digest()
+
+
 def archive(db):
     db.mkdir()
     points = {}
     for action, expected in cases.items():
+        if action == "collect":
+            previous = (db / "current").read_bytes()
+            wal = (db / "log-0/wal").read_bytes()
+            compare("initial manifest", (previous[:4], len(previous), previous[52:84]), (b"ZJM2", 88, bytes(32)))
         invoke(db, action, expected)
+        if action == "collect":
+            manifest = (db / "current").read_bytes()
+            blocks = [(db / name).read_bytes() for name in run_names(manifest)]
+            compare("checkpoint ancestry", (manifest[:4], manifest[52:84]),
+                    (b"ZJM2", checkpoint_identity(previous, wal, blocks)))
         if action in ("edit", "release"):
             # Record the acknowledged extent independently of the head decoder.
             points[11 if action == "edit" else 12] = ((db / HEAD).read_bytes(), (db / WAL).stat().st_size)
@@ -165,8 +190,7 @@ def publication(store, files, point):
     # The publication binds run objects in the checkpoint directory's order.
     head, end = point
     manifest = files[Path("current")]
-    runs = [Path(f"run-{origin}-{key}") for origin, key, _, _ in
-            struct.iter_unpack("<QQQI", manifest[52:-4])]
+    runs = run_names(manifest)
     refs = []
     for name in [Path("current"), HEAD, WAL, *runs]:
         path = store / name

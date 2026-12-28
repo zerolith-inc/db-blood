@@ -337,3 +337,71 @@ test "archive rejects a divergent restore after its checkpoint collects the conf
         }
     }
 }
+
+@tag("live")
+test "archive distinguishes histories after compaction discards the conflicting value" {
+    provide { std.sys.Host, runtime.LocalObjects, commit.Silent } {
+        for retry in [false, true] {
+            let tmp = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let source = tmp.join("source")?
+            let objects = tmp.join("objects")?
+            let previous = tmp.join("previous")?
+            for dir in [source.clone(), objects.clone(), previous.clone()] { std.sys.Fs.create_dir_mode(dir, 0o700)? }
+            let tenant: types.TenantId = .{ bytes: [1; 16] }
+            let database: types.DatabaseId = .{ bytes: [2; 16] }
+            {
+                let db = branches.Database.open(source, .Create, tenant, database)?
+                defer branches.Database.close(move db)
+                assert db.apply(1, .Write { branch: 0, changes: [.{ key: [1], value: .Some([10]) }] })? == 1
+                assert db.apply(2, .Checkpoint)? == 2
+            }
+            let old = archive(source, objects, tenant, database, .None)?
+            assert restore(previous, tenant, database, old.point)? == 2
+            let fork = "$previous/db"
+            for dir in [source.clone(), fork.clone()] {
+                let db = branches.Database.open(dir, .Recover, tenant, database)?
+                defer branches.Database.close(move db)
+                let value = if dir == source { 30u8 } else { 99u8 }
+                assert db.apply(3, .Write { branch: 0, changes: [.{ key: [1], value: .Some([value]) }] })? == 3
+            }
+            let third = archive(source, objects, tenant, database, .Some(old.token))?
+            for dir in [source.clone(), fork.clone()] {
+                let db = branches.Database.open(dir, .Recover, tenant, database)?
+                defer branches.Database.close(move db)
+                assert db.apply(4, .Write { branch: 0, changes: [.{ key: [1], value: .Some([40]) }] })? == 4
+                assert db.apply(90000, .Checkpoint)? == 5
+                assert db.latest(0, [1])? == .Some([40])
+                assert !std.sys.Fs.exists("$dir/log-1")?
+            }
+            let winner = archive(source, objects, tenant, database, .Some(third.token))?
+            let receipt = "$fork/log-2/lineage"
+            let before = std.sys.Fs.read(receipt)?
+            if retry {
+                assert (try { let _ = archive(fork, objects, tenant, database, .None)?; false } catch {
+                    commit.Error.Invalid => true, _ => ?
+                })
+                assert std.sys.Fs.read(receipt)? == before
+            }
+            {
+                let db = branches.Database.open(fork, .Recover, tenant, database)?
+                defer branches.Database.close(move db)
+                assert db.apply(90001, .Write { branch: 0, changes: [.{ key: [1], value: .Some([60]) }] })? == 6
+            }
+            assert (try { let _ = archive(fork, objects, tenant, database, .Some(winner.token))?; false } catch {
+                commit.Error.Invalid => true, _ => ?
+            })
+            assert std.sys.Fs.read(receipt)? == before
+            let .Some(still) = selected(objects, tenant, database)? else { fail commit.Error.Corrupt }
+            assert still.token == winner.token
+            std.sys.Fs.remove("$source/log-2/lineage")?
+            assert archive(source, objects, tenant, database, .None)?.token == winner.token
+            {
+                let db = branches.Database.open(source, .Recover, tenant, database)?
+                defer branches.Database.close(move db)
+                assert db.apply(90001, .Checkpoint)? == 6
+            }
+            assert archive(source, objects, tenant, database, .Some(winner.token))?.point.position == 6
+        }
+    }
+}
