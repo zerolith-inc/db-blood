@@ -99,6 +99,7 @@ impl.Bind(ref.invariant("sql_observations")) {
 
 impl.Bind(ref.invariant("index_equivalence")) {
     verified_by = [
+        impl.file("pkg/executor/publication_tests.blood", purpose = "Exercise both physical indexes after concurrent backfill and check atomic rejection of an oversized key."),
         impl.file("pkg/executor/index_size_tests.blood", purpose = "Check PostgreSQL compressed and uncompressed B-tree boundaries, diagnostic names, rollback and backfill retry."),
         impl.file("formal/RetainedIndex.lean", purpose = "Show compaction preserves the winning mutation and logical posting lists for every retained cut."),
         impl.file("pkg/catalog/codec_tests.blood", purpose = "Require intact typed schema and row frames including append-only changes and NULL extension of inherited rows."),

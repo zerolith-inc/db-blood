@@ -1,0 +1,74 @@
+namespace executor
+
+@tag("live")
+test "parallel CREATE INDEX retains both definitions and backfills across restart" {
+    provide { std.sys.Host, commit.Silent, parser.PgQuery, Pglz } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("db")?
+        std.sys.Fs.make_dir_all(path)?
+        {
+            let e = open_engine(path, .Create)?
+            defer transactions.Engine.close(move e)
+            let a = Session.new(0)
+            let b = Session.new(0)
+            assert a.execute(mut e, 1, "CREATE TABLE items(id bigint PRIMARY KEY,label text NOT NULL); INSERT INTO items VALUES (1,'base'),(2,'keep')", .Heap)?.results == [.Command("CREATE TABLE"),.Command("INSERT 0 2")]
+            assert a.execute(mut e, 2, "BEGIN; CREATE INDEX items_label ON items(label)", .Heap)?.results == [.Command("BEGIN"), .Command("CREATE INDEX")]
+            let second = b.execute(mut e, 3, "CREATE INDEX items_id ON items(id)", .Heap)?
+            assert a.execute(mut e, 4, "COMMIT", .Heap)?.results == [.Command("COMMIT")]
+            assert !second.waiting && second.results == [.Command("CREATE INDEX")]
+        }
+        let e = open_engine(path, .Recover)?
+        defer transactions.Engine.close(move e)
+        let c = Session.new(0)
+        let q = "SELECT * FROM items WHERE label='keep'"
+        let .Rows { rows, .. } = c.execute(mut e, 6, q, .Heap)?.results[0] else { fail NotFound {} }
+        assert rows == [[.Some("2"),.Some("keep")]]
+        let .Rows { rows: by_label, .. } = c.execute(mut e, 7, q, .Index("items_label"))?.results[0] else { fail NotFound {} }
+        assert by_label == rows
+        let .Rows { rows: by_id, .. } = c.execute(mut e, 7, "SELECT * FROM items WHERE id=2", .Index("items_id"))?.results[0] else { fail NotFound {} }
+        assert by_id == rows
+        let v = index_sample()
+        assert c.execute(mut e, 8, "DELETE FROM items WHERE id=2; INSERT INTO items VALUES (3,'$v')", .Heap)?.results == [.Command("DELETE 1"), .Failure(.{ code: "54000", schema: "public", table: "items", constraint: "items_label" })]
+        let .Rows { rows: after, .. } = c.execute(mut e, 9, q, .Heap)?.results[0] else { fail NotFound {} }
+        assert after == rows
+        assert c.execute(mut e, 10, "CREATE INDEX items_label ON items(label)", .Heap)?.results == [.Failure(.{ code: "42P07" })]
+    }
+}
+
+@tag("native")
+test "an explicit block cannot report COMMIT after its waiting branch is retired" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let branch = e.manage(1, .Fork { branch: 0, at: .Head, name: [1] })?
+        let a = Session.new(branch)
+        let b = Session.new(branch)
+        let _ = a.execute(mut e, 2, "CREATE TABLE t(k bigint PRIMARY KEY); INSERT INTO t VALUES(1)", .Heap)?
+        let _ = a.execute(mut e, 3, "BEGIN; DELETE FROM t WHERE k=1", .Heap)?
+        let wait = b.execute(mut e, 4, "BEGIN; INSERT INTO t VALUES(2); DELETE FROM t WHERE k=1", .Heap)?
+        assert wait.waiting && wait.results == [.Command("BEGIN"),.Command("INSERT 0 1")]
+        let _ = e.manage(5, .Drop(branch))?
+        assert (try { let _ = b.resume(mut e, 6)?; false } catch { branches.Error.Invalid => true, _ => ? })
+        let end = b.execute(mut e, 7, "COMMIT", .Heap)?
+        assert end.state is .Idle && end.results == [.Command("ROLLBACK")]
+        a.disconnect(mut e)?
+    }
+}
+
+@tag("native")
+test "a reader cannot delay duplicate CREATE TABLE on an existing relation" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let reader = Session.new(0)
+        let writer = Session.new(0)
+        let _ = reader.execute(mut e, 1, "CREATE TABLE t(k bigint)", .Heap)?
+        let _ = reader.execute(mut e, 2, "BEGIN; SELECT * FROM t", .Heap)?
+        let conflict = writer.execute(mut e, 3, "CREATE TABLE t(k bigint)", .Heap)?
+        assert !conflict.waiting && conflict.results == [.Failure(.{ code: "42P07" })]
+        reader.disconnect(mut e)?
+    }
+}
