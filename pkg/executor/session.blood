@@ -71,6 +71,8 @@ pub struct Session {
     priv owner: Option<u64>,
     priv tx: u64,
     priv executed: bool = false,
+    // A failed cycle can be idle or in a failed explicit transaction.
+    priv discard: bool = false,
     priv state: State,
     priv pending: Option<Pending>,
     priv prepared: Option<Prepared> = .None,
@@ -145,10 +147,19 @@ priv fn bind(mut s: Session, e: transactions.Engine) fails { transactions.Error 
     } else { s.owner = .Some(instance) }
 }
 
+// Check ownership even when the request will have no response. An empty
+// result vector distinguishes a discarded request from EmptyQueryResponse.
+priv fn discarding(mut s: Session, e: transactions.Engine) -> bool fails { transactions.Error } {
+    bind(mut s, e)?
+    if s.pending.is_some() { fail transactions.Error.Invalid }
+    s.discard
+}
+
 pub fn Session.disconnect(mut s: Session, mut e: transactions.Engine)
     fails { transactions.Error, branches.Error } {
     bind(mut s, e)?
     s.prepared = .None
+    s.discard = false
     abort_unit(mut s, mut e)?
     if s.target is .Historical(access, _) {
         e.finish_history(access)?
@@ -234,8 +245,7 @@ pub fn Session.parse_live(mut s: Session, mut e: transactions.Engine, sql: str, 
 pub fn Session.resolve_live(mut s: Session, mut e: transactions.Engine, formats: Option<u64>, inputs: BindInputs = .{}) -> Reply
     needs { std.sys.Clock, std.sys.Fs, commit.Events, Pglz }
     fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
-    bind(mut s, e)?
-    if s.pending.is_some() { fail transactions.Error.Invalid }
+    if discarding(mut s, e)? { return reply(s, []) }
     let .Some(plan) = s.prepared else { return s.protocol_error(mut e, "26000")? }
     if formats.is_none() && plan.description is .Empty {
         // NoData can still be preceded by inferred parameter types.
@@ -276,8 +286,7 @@ priv fn drop_portal(mut s: Session, mut e: transactions.Engine) fails { transact
 
 pub fn Session.close_live(mut s: Session, mut e: transactions.Engine, portal: bool) -> Reply
     fails { transactions.Error, branches.Error } {
-    bind(mut s, e)?
-    if s.pending.is_some() { fail transactions.Error.Invalid }
+    if discarding(mut s, e)? { return reply(s, []) }
     if portal { drop_portal(mut s, mut e)? } else { s.prepared = .None }
     reply(s, [.Empty])
 }
@@ -292,8 +301,7 @@ priv fn recheck_cached(mut s: Session, mut e: transactions.Engine)
 
 pub fn Session.describe_portal(mut s: Session, mut e: transactions.Engine) -> Reply
     needs { std.sys.Clock, std.sys.Fs, commit.Events } fails { transactions.Error, branches.Error } {
-    bind(mut s, e)?
-    if s.pending.is_some() { fail transactions.Error.Invalid }
+    if discarding(mut s, e)? { return reply(s, []) }
     let .Some(plan) = s.portal else { return s.protocol_error(mut e, "34000")? }
     let description = plan.description.clone()
     recheck_cached(mut s, mut e)?
@@ -306,8 +314,7 @@ pub fn Session.describe_portal(mut s: Session, mut e: transactions.Engine) -> Re
 pub fn Session.execute_live(mut s: Session, mut e: transactions.Engine) -> Reply
     needs { std.sys.Clock, std.sys.Fs, commit.Events, Pglz }
     fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
-    bind(mut s, e)?
-    if s.pending.is_some() { fail transactions.Error.Invalid }
+    if discarding(mut s, e)? { return reply(s, []) }
     let .Some(portal) = std.mem.replace(mut s.portal, .None) else { return s.protocol_error(mut e, "34000")? }
     let empty = portal.execution is .Empty
     if !empty && std.mem.replace(mut portal.execution, .Finished) is .Ready(batch) {
@@ -332,6 +339,7 @@ pub fn Session.sync_live(mut s: Session, mut e: transactions.Engine) -> State
     fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
     bind(mut s, e)?
     if s.pending.is_some() { fail transactions.Error.Invalid }
+    s.discard = false
     if s.state == .Idle { drop_portal(mut s, mut e)? }
     let now = seconds(.None)
     observe_dispatch(mut s, mut e, now)?
@@ -342,8 +350,7 @@ pub fn Session.sync_live(mut s: Session, mut e: transactions.Engine) -> State
 priv fn submit(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, sql: str, path: Option<Path>, phase: Phase, types: [u32] = []) -> Reply
     needs { std.sys.Clock, std.sys.Fs, commit.Events, parser.PgQuery, Pglz }
     fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
-    bind(mut s, e)?
-    if s.pending.is_some() { fail transactions.Error.Invalid }
+    if discarding(mut s, e)? { return reply(s, []) }
     // Both Parse and a decoded Simple Query retire the unnamed statement
     // at entry, even when switching protocols would publish private work.
     s.prepared = .None
@@ -358,6 +365,7 @@ priv fn submit(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, s
         .Ok(batch) => batch,
         .Err(error) => {
             reject(mut s, mut e)?
+            s.discard = phase == .Parse
             let diag: Diagnostic = match error {
                 .Syntax { code, position, .. } => .{ code, position },
                 .InvalidInput => .{ code: "22021" },
@@ -468,6 +476,9 @@ priv fn run(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, mut 
         }
     } catch {
         err => { s.completed = move results; fail err },
+    }
+    if batch.phase != .Simple && !results.is_empty() && results[0] is .Failure(_) {
+        s.discard = true
     }
     reply(s, move results)
 }
@@ -609,12 +620,16 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
     }
 }
 
-// A recoverable wire error aborts an explicit transaction like a failed query.
-pub fn Session.protocol_error(mut s: Session, mut e: transactions.Engine, code: str) -> Reply
+// A malformed Query or Sync owns an immediate ReadyForQuery. Even a
+// malformed Sync ends discard, without committing the failed unit.
+@derive(Copy)
+pub enum ErrorSource { Extended, Query, Sync }
+
+pub fn Session.protocol_error(mut s: Session, mut e: transactions.Engine, code: str, source: ErrorSource = .Extended) -> Reply
     fails { transactions.Error, branches.Error } {
-    bind(mut s, e)?
-    if s.pending.is_some() { fail transactions.Error.Invalid }
+    if discarding(mut s, e)? && !(source is .Sync) { return reply(s, []) }
     reject(mut s, mut e)?
+    s.discard = source is .Extended
     reply(s, [.Failure(.{ code: code.clone() })])
 }
 
@@ -623,8 +638,8 @@ pub fn Session.protocol_error(mut s: Session, mut e: transactions.Engine, code: 
 pub fn Session.cancel(mut s: Session, mut e: transactions.Engine) -> Reply
     fails { transactions.Error, branches.Error } {
     bind(mut s, e)?
-    if s.pending.is_none() { fail transactions.Error.Invalid }
-    s.pending = .None
+    let .Some(batch) = std.mem.replace(mut s.pending, .None) else { fail transactions.Error.Invalid }
+    s.discard = batch.phase != .Simple
     reject(mut s, mut e)?
     reply(s, [.Failure(.{ code: "57014" })])
 }
