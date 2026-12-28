@@ -145,6 +145,26 @@ def damaged_store(executable, data):
         raise AssertionError("rewrote damaged store on refusal")
 
 
+def protocol_errors(dsn):
+    # A bad body retains framing and aborts the open transaction.
+    conn = psycopg.pq.PGconn.connect(dsn.encode())
+    try:
+        with socket.socket(fileno=os.dup(conn.socket)) as sock, sock.makefile("rb") as reader:
+            sock.settimeout(5)
+            send = frames["message"]
+            sock.sendall(send(b"Q", b"BEGIN\0") + send(b"Q", b"SELECT") + send(b"Q", b"ROLLBACK\0"))
+            actual = [frames["receive"](reader) for _ in range(6)]
+            expected = [frames["complete"]("BEGIN"), (b"Z", b"T"), (b"E", [b"C08P01"]),
+                        (b"Z", b"E"), frames["complete"]("ROLLBACK"), (b"Z", b"I")]
+            if actual != expected:
+                raise AssertionError((expected, actual))
+            sock.sendall(b"?")
+            if frames["receive"](reader) != (b"E", [b"C08P01"]) or reader.read(1):
+                raise AssertionError("unknown message must terminate the connection")
+    finally:
+        conn.finish()
+
+
 def contention(dsn, holder, commit):
     query(holder, "BEGIN; UPDATE items SET label='busy' WHERE id=2",
           [{"tag": "BEGIN"}, {"tag": "UPDATE 1"}], "INTRANS")
@@ -185,6 +205,7 @@ def sessions(port):
             raise AssertionError("unresolved database must be refused explicitly")
     finally:
         other.finish()
+    protocol_errors(dsn)
     client["check_server"](HOST, port)
     frames["check_connection"](psycopg.pq.PGconn.connect(dsn.encode()))
     with closing(psycopg.connect(dsn, autocommit=True)) as first, closing(psycopg.connect(dsn, autocommit=True)) as second:
