@@ -143,3 +143,5 @@ nix develop -c tools/verify quick
 [索引の境界試験](../pkg/executor/index_size_tests.blood)は、標準の8 KiBページとPGLZ圧縮での単一text列を対象にします。[名前解決の試験](../pkg/executor/namespace_tests.blood)では、暗黙の `pg_catalog` と同名のユーザー表への誤更新を拒否します。実際のカタログ照会、複数列の索引、通信経由でのSQL互換性は別途検証します。
 
 `nix develop -c tools/verify branches` では[SQLを実行するプロセス](../sqlcheck.blood)を[7回強制終了](../formal/sql_process.py)します。チェックポイントの公開と回収、WALの一部書き込みと同期、応答、再生中に停止させます。復旧後の行、列、実際に走査したキー範囲に加え、主キーと二次索引の全エントリも照合します。チェックポイント後のWALだけにある変更を落とすと、DBを開けてもSQLの比較は失敗します。
+
+同じ行を再度書き込んで最終値だけが一致する場合も、親と子の確定版、WAL の確定件数と長さ、2回目の再起動後のヘッダーまで比較して二重公開を検出します。システム列を条件に使う検索と、システム索引に対する DDL の権限診断は、PostgreSQL との照合が残っています。
