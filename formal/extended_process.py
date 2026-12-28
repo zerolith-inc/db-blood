@@ -528,6 +528,16 @@ def result_formats(exchange, run, observer):
     exchange(bind(1) + fetch + sync, bound, *result(binary), idle)
     exchange(bind(1) + bind() + portal + fetch + sync, bound, bound, columns(0, 0), *result(text), idle)
 
+    # Empty Simple Query has its own ReadyForQuery before Sync. It drops
+    # the statement without releasing the reader or changing its formats.
+    exchange(wire["message"](b"Q", wire["string"]("BEGIN")), complete("BEGIN"), active)
+    exchange(parse("", sql) + bind(1, 0) + wire["message"](b"H"), parsed, bound)
+    exchange(wire["message"](b"Q", wire["string"]("")), (b"I", b""), active)
+    exchange(sync, active)
+    exchange(portal + fetch + sync, columns(1, 0), *result(binary), active)
+    exchange(statement + sync, (b"E", [b"C26000"]), (b"Z", b"E"))
+    exchange(run("ROLLBACK") + sync, parsed, bound, wire["NO_DATA"], complete("ROLLBACK"), idle)
+
     # A new statement with a different result width cannot change the bound formats.
     exchange(run("BEGIN") + sync, parsed, bound, wire["NO_DATA"], complete("BEGIN"), active)
     exchange(parse("", sql) + bind(1, 0) + sync, parsed, bound, active)
