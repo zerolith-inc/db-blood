@@ -119,6 +119,7 @@ For a named or unnamed three-row SELECT, limits of 2 then 2 produce two rows and
 
 The [portal checks](../.ael/portals.k) also compare named `prepare` and `exec_prepared` calls with PostgreSQL 18.7. A statement and a portal can share a name. Duplicate names within one namespace fail with `42P05` for Parse and `42P03` for Bind. Closing or reusing a statement name preserves each existing portal's parameters, formats and snapshot. Commit and rollback release ordinary portals while retaining prepared statements. The [bounded model](../formal/NamedBindings.tla) checks two portals across one external commit and reuse of the source name. Each SELECT resumes at its own next row after Sync, even if another portal is closed and rebound under the same name.
 
+Protocol names match on the first 63 bytes, even when that boundary splits a UTF-8 character. In an explicit transaction, a named SELECT portal keeps its table in use from Bind until Close or transaction end. The same session gets `55006` on `ALTER TABLE ... ADD COLUMN` while that portal is open, even after fetching all rows or closing the source statement. Parse alone permits the change.
 
 無名文の INSERT VALUES と列の等価条件では、Parse 時に `$1` などの型を列から推論し、文の Describe で番号順に返します。OID は省略または 0 が推論、20 が bigint、25 が text です。Bind でテキストとバイナリを引数ごとに指定でき、NULL と空文字を区別します。バイナリの bigint は符号付き 8 バイトのネットワークバイト順で、短い場合は `08P01`、長い場合は `22P03` です。変換失敗時は BindComplete を返さず、Sync まで後続を破棄します。再 Bind では新しい値を使い、Parse で文を差し替えても既存ポータルの値は変わりません。
 
