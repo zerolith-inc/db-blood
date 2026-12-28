@@ -85,3 +85,14 @@ impl.Bind(ref.component("evidence")) {
     owns = [impl.glob("formal/apalache/check.py"), impl.glob("formal/kv_trace.py"), impl.glob("formal/replicas.py"),
         impl.glob("formal/store_open.py"), impl.glob("formal/approval.py"), impl.glob("formal/wake.py"), impl.glob("formal/register.py"), impl.glob("formal/logical_meter.py"), impl.glob("formal/negative/**")]
 }
+
+ael.Component("pr_review") {
+    title = "Independent change review"
+    statement = "Keep review inputs separate from author conversations. Bind each verdict to the reviewed revision, distinguish missing results from success and keep review separate from executable product evidence."
+    runtime = "python"
+    preserves = [ref.invariant("evidence_integrity")]
+}
+
+impl.Bind(ref.component("pr_review")) {
+    owns = [impl.glob(".github/scripts/review.py"), impl.glob(".github/scripts/test_review.py")]
+}
