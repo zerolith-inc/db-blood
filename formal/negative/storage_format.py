@@ -79,15 +79,16 @@ def check(binary, kv, root):
         ("db/log-0/head", one["db/log-0/head"], "db.v2/log2-77/.head.v2.blood-tmp-7-8"),
     ):
         new = keys[current]
-        for bad in (old, b[new], b[new][:20]):
+        for bad in (old, b[new], b[new][:20], bytes(20) + old):
             rejection(binary, root, a | {tmp: bad})
         rejection(binary, root, a | {tmp.split(".blood-tmp-")[0] + ".blood-tmp-bad": a[new]})
-        for cut in (0, 3, 19, len(a[new])):
+        # An unsynced write can leave the full length with only zeroes.
+        for image in (b"", a[new][:3], a[new][:19], a[new], bytes(len(a[new]))):
             scratch = root / "scratch"
             shutil.copytree(root / "a", scratch)
             file = scratch / tmp
             file.parent.mkdir(exist_ok=True)
-            file.write_bytes(a[new][:cut])
+            file.write_bytes(image)
             with local["running"](binary, scratch, local["free_port"]()) as (_, conn):
                 if conn.execute("SELECT * FROM t").fetchall() != []:
                     raise AssertionError("temporary file was promoted")
