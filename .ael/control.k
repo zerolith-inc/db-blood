@@ -102,7 +102,7 @@ impl.Bind(ref.invariant("scope_binding")) {
         impl.file("formal/BranchExpiry.tla", purpose = "Order TTL changes, retries, pending work and retirement with a pinned reader and descendant."),
         impl.file("formal/BranchExpiry.cfg", purpose = "Check deadline boundaries, single retirement and progress under fair cleanup."),
         impl.file("pkg/executor/owner_tests.blood", purpose = "Keep simultaneous and reopened engines distinct even when their local transaction numbers and branch IDs match."),
-        impl.file("formal/AuthorityRetry.tla", purpose = "進行中の取得単位で止まり次回取得を拒否する。")
+        impl.file("formal/AuthorityRetry.tla", purpose = "Stop at the end of the current fetch and reject the next one.")
     ]
     unverified = [impl.Gap { reason = "Exercise actual SQL and API access across customer scopes, revocation, credential expiry, name reuse and recovery." }]
 }
@@ -135,7 +135,7 @@ impl.Bind(ref.invariant("request_identity")) {
         impl.file("pkg/branches/receipt_tests.blood", purpose = "Preserve the caller, request ID, typed branch payload, version and terminal result in one record and reject malformed or truncated encodings."),
         impl.file("formal/RequestRecovery.tla", purpose = "Check a first decision and its stable retry against the submitted request through restart, retirement and name reuse."),
         impl.file("formal/RequestRecovery.cfg", purpose = "Require the original effect, response identity and durable acceptance or rejection."),
-        impl.file("formal/AuthorityRetry.tla", purpose = "元の不変IDと記録済みの決定を一度だけ使う。")
+        impl.file("formal/AuthorityRetry.tla", purpose = "Use the original immutable ID and recorded decision exactly once.")
     ]
     unverified = [impl.Gap { reason = "Replay concurrent management requests and lost responses through real recovery and failover." }]
 }
