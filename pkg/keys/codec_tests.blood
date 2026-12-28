@@ -1,0 +1,115 @@
+namespace keys
+
+test "raw concatenation, signed bits and unterminated DESC fail the key order contract" {
+    let empty: Vec<u8> = []
+    let zero: Vec<u8> = [0]
+    let left = empty.clone()
+    left.push_bytes(zero)
+    let right = zero.clone()
+    right.push_bytes(empty)
+    assert left == right
+
+    let negative: Vec<u8> = []
+    negative.push_u16_be((-1i16).to_u16())
+    let positive: Vec<u8> = [0, 0]
+    assert negative > positive
+    let inverted: Vec<u8> = [255 - zero[0]]
+    assert empty < inverted
+}
+
+test "reference field bytes and the mixed int2 bytea tuple are stable" {
+    let small = Column { kind: .Int2 }
+    let binary = Column { kind: .Bytea }
+    let descending = Column { desc: true, ..binary }
+    assert encode([small], [.Int2(std.i16.MIN)])? == [1, 0, 0]
+    assert encode([small], [.Int2(-1)])? == [1, 127, 255]
+    assert encode([small], [.Int2(0)])? == [1, 128, 0]
+    assert encode([small], [.Int2(std.i16.MAX)])? == [1, 255, 255]
+    assert encode([binary], [.Bytea([0, 255])])? == [1, 1, 0, 1, 255, 0]
+    assert encode([small, descending], [.Int2(0), .Bytea([0])])? == [1, 128, 0, 1, 254, 255, 255]
+    assert encode([binary, binary], [.Bytea([]), .Bytea([0])])? < encode([binary, binary], [.Bytea([0]), .Bytea([])])?
+    assert encode([binary, descending], [.Null, .Null])? == [2, 0]
+    assert encode([.{ kind: .Int4 }], [.Int4(-1)])? == [1, 127, 255, 255, 255]
+    assert encode([.{ kind: .Bigint, desc: true }], [.Bigint(0)])? == [1, 127, 255, 255, 255, 255, 255, 255, 255]
+    assert encode([.{ kind: .TextC }], [.Text("あ")])? == [1, 1, 227, 1, 129, 1, 130, 0]
+}
+
+test "malformed fields are rejected without interpreting them as nulls or truncated values" {
+    let small = Column { kind: .Int2 }
+    let binary = Column { kind: .Bytea }
+    let text = Column { kind: .TextC }
+    assert (try encode([small], [])) is .Err(Error.InvalidKey)
+    assert (try encode([small], [.Int4(0)])) is .Err(Error.InvalidKey)
+    assert (try encode([text], [.Text("a\0b")])) is .Err(Error.InvalidKey)
+    assert (try decode([small], [1, 128])) is .Err(Error.Corrupt)
+    assert (try decode([binary], [1, 1, 0])) is .Err(Error.Corrupt)
+    assert (try decode([binary], [1, 2, 0])) is .Err(Error.Corrupt)
+    assert (try decode([binary], [0])) is .Err(Error.Corrupt)
+    assert (try decode([.{ desc: true, ..binary }], [2])) is .Err(Error.Corrupt)
+    assert (try decode([.{ desc: true, ..binary }], [1, 253])) is .Err(Error.Corrupt)
+    assert (try decode([text], [1, 1, 255, 0])) is .Err(Error.Corrupt)
+    assert (try decode([text], [1, 1, 0, 0])) is .Err(Error.Corrupt)
+}
+
+// Inputs are in typed ascending order, without NULL. Put the largest tail
+// on the earlier key so it would expose a prefix error in either direction.
+priv fn check_order(kind: Kind, samples: Vec<Value>) needs { std.r#test.Asserts } fails { Error, std.NotFound } {
+    for desc in [false, true] {
+        for nulls in [Nulls.First, Nulls.Last] {
+            let c = Column { kind, desc, nulls }
+            let expected = samples.clone()
+            if desc { expected.reverse() }
+            if nulls == .First { expected.insert(0, .Null)? } else { expected.push(.Null) }
+            let previous: Vec<u8> = []
+            for value in expected {
+                let key = encode([c], [value.clone()])?
+                let n = key.len()
+                for cut in 0..n {
+                    assert (try decode([c], key[..cut])) is .Err(Error.Corrupt)
+                }
+                let low = key.clone()
+                low.push(0)
+                assert previous < low
+                key.push_bytes([255, 255, 0])
+                assert low < key
+                let decoded = decode([c], key)?
+                assert decoded.values == [value.clone()]
+                assert decoded.size == n
+                previous = key
+            }
+        }
+    }
+}
+
+test "typed order and exact decode boundaries hold with suffixes under every direction and null placement" {
+    check_order(.Int2, [.Int2(std.i16.MIN), .Int2(-1), .Int2(0), .Int2(std.i16.MAX)])?
+    check_order(.Int4, [.Int4(std.i32.MIN), .Int4(-65536), .Int4(-1), .Int4(0), .Int4(65536), .Int4(std.i32.MAX)])?
+    check_order(.Bigint, [
+        .Bigint(std.i64.MIN), .Bigint(-4294967296), .Bigint(-1), .Bigint(0),
+        .Bigint(4294967296), .Bigint(std.i64.MAX),
+    ])?
+    check_order(.Bytea, [.Bytea([]), .Bytea([0]), .Bytea([0, 0]), .Bytea([0, 255]), .Bytea([255])])?
+    check_order(.TextC, [.Text(""), .Text("A"), .Text("AA"), .Text("z"), .Text("é"), .Text("あ"), .Text("😀")])?
+}
+
+test "all byte values and multi-byte text retain their boundaries inside a mixed key" {
+    let columns: Vec<Column> = [
+        .{ kind: .Int4, desc: true, nulls: .Last },
+        .{ kind: .Bytea, nulls: .First },
+        .{ kind: .TextC, desc: true },
+        .{ kind: .Int2 },
+        .{ kind: .Bigint, desc: true },
+    ]
+    let bytes: Vec<u8> = []
+    for b in 0..256u64 { bytes.push(b.to_u8()) }
+    let values: Vec<Value> = [
+        .Int4(-65537), .Bytea(bytes), .Text("複合キーの境界を確認します"), .Null, .Bigint(std.i64.MIN),
+    ]
+    let key = encode(columns, values)?
+    let first = decode(columns[..2], key)?
+    assert first.size == 5 + 1 + 2 * 256 + 1
+    assert first.values == values.slice(0, 2)
+    let rest = decode(columns[2..], key[first.size..])?
+    assert first.size + rest.size == key.len()
+    assert rest.values == values.slice(2, values.len())
+}
