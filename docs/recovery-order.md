@@ -1,40 +1,40 @@
-# ローカル WAL と障害復旧
+# Local WAL and crash recovery
 
-**成功応答が届かなかった場合も、変更が確定していることがあります。** アプリはタイムアウトだけで失敗と判断して SQL を再送すると、同じ処理を二度実行するおそれがあります。ここでの ACK はトランザクションの成功応答です。トランザクション内の個々の文の成功とは区別します。
+**A transaction may have committed even if its success response never arrived.** An application that assumes a timeout means failure and resends the SQL risks executing the same operation twice. Here, ACK means a success response for the transaction as a whole. Individual statements within the transaction can succeed separately.
 
-[受け入れ条件 `local_recovery_cases`](../.ael/recovery_order.k) は、ローカルディスクが残る `local` と `single_s3` を対象にしています。S3 への転送状況はコミットを左右しません。`ha_s3` の確定には別途[過半数の合意](../.ael/commit.k)が必要です。
+The [`local_recovery_cases` acceptance criteria](../.ael/recovery_order.k) cover `local` and `single_s3` when the local disk survives. S3 upload progress has no bearing on the commit decision. In `ha_s3`, a commit also requires [majority agreement](../.ael/commit.k).
 
-## 停止位置ごとの期待値
+## Expected results by crash point
 
-空の表に、別々の接続から A が (1, 'a'), (2, 'a')、B が (3, 'b'), (4, 'b') をこの順に確定しようとします。各バッチの末尾にはコミット記録があります。復旧後に許されるのは空、A の 2 行、A と B の 4 行です。B だけ、片方の行だけ、同じバッチの重複は認めません。行の確認には主キー順を指定し、ラベルのインデックスを使った結果とも照合します。
+Two separate connections attempt to commit batches to an empty table in order. A inserts (1, 'a'), (2, 'a') and B inserts (3, 'b'), (4, 'b'). Each batch ends with a commit record. Recovery may return an empty table, both rows of A, or all four rows of A and B. It must never return B alone, a partial batch, or a duplicate batch. The test requests rows in primary key order and cross-checks them against results from the index on the label.
 
-| 停止時の条件 | 復旧して受け付けを再開した時の結果 |
+| State at the crash | Result when the database resumes serving requests after recovery |
 | --- | --- |
-| A の 1 行目または 2 行目まで。コミット記録は未書き込み | 空 |
-| A のコミット記録を書いたが同期完了は未確認。B は未着手 | 記録が失われたら空。完全で有効な記録が残れば、再同期して A |
-| A の同期完了後、公開前に停止。B は未着手 | A。停止前に他の接続が A を読めなかった場合も同じ |
-| A を公開して応答が消失、または ACK を受信。B の末尾は不完全 | A |
-| A の同期完了後、B のコミット記録を書いたが同期完了は未確認 | B の完全な記録が残れば再同期して A と B。残らなければ A |
-| まとめて同期する前に両方の記録を書き終えて停止 | 停止後に残った完全な履歴の先頭から、空、A、A と B のいずれか |
-| 両方の同期完了後。A の応答だけが消失し B は ACK を受信 | A と B。A の再生直後に再停止しても、次の復旧で 4 行ちょうど |
+| One or both rows of A have been written, but the commit record has not | Empty |
+| A's commit record has been written, but sync completion is unconfirmed. B has not started. | Empty if the record was lost. If a complete, valid record survives, sync it again and recover A. |
+| A has synced but has not been published. B has not started. | A, even if other connections could not read A before the crash |
+| A was published and the response was lost or the ACK was received. B's tail is incomplete. | A |
+| A has synced. B's commit record has been written, but sync completion is unconfirmed. | If B's complete record survives, sync it again and recover A and B. Otherwise recover A. |
+| Both commit records have been written, but the group sync has not started | Empty, A, or A and B, depending on the complete prefix that survives |
+| Both batches have synced. Only A's response was lost and B's ACK was received. | A and B. Even if another crash occurs immediately after replaying A, the next recovery must yield exactly four rows. |
 
-同期済みのコミットは必ず復旧します。その先は、順番と整合性を検証できた連続する完全なコミット記録までを再同期して採用します。通常動作中は同期、バッチ全体の公開、成功応答の送信の順を守ります。公開後の新しい読み取りにはそのバッチを含めます。以前に取得したスナップショットは更新しません。
+Recovery always restores synced commits. Beyond that point, it syncs again and accepts the contiguous sequence of complete commit records whose order and integrity it can verify. During normal operation, the system first syncs the batch, then publishes the entire batch, then sends the success response. New reads after publication include the batch. Existing snapshots remain unchanged.
 
-短い書き込みや容量不足、同期エラーでは、失敗した操作を根拠に同期済みの位置を進めません。確定の可能性が残る場合は結果不明として復旧で判定します。破棄できるのは未確定と確認できた末尾だけです。確定済みの記録の欠落や破損、必要な履歴の範囲を判定できない場合は、原本を保全して受け付けを停止します。上表はこのような破損がない場合です。
+After a short write, an out-of-space error, or a sync error, the system never uses the failed operation as evidence to advance the confirmed sync position. If the transaction may have committed, its outcome remains unknown until recovery determines it. The system may discard only a tail known to be uncommitted. If a committed record is missing or corrupt, or the system cannot determine the required history range, it preserves the original data and stops accepting requests. The table above assumes no such corruption.
 
-## TLC で検査する範囲
+## What TLC checks
 
-[RecoveryOrder.tla](../formal/RecoveryOrder.tla) は各バッチを 2 行とコミット記録の 3 フレームで表します。最初の停止までは 1 フレームごとの書き込み、同期、公開、応答を組み合わせます。`sent` は送信済み、`received` は届いた応答を表します。別接続への応答は順不同で、送信時に到達か消失かが決まります。
+[RecoveryOrder.tla](../formal/RecoveryOrder.tla) represents each batch as three frames, one for each of two rows and one for the commit record. Until the first crash, the model interleaves single-frame writes, syncs, publication, and responses. `sent` tracks responses sent and `received` tracks those delivered. Responses on separate connections can arrive in either order. The model decides at send time whether each response arrives or is lost.
 
-停止時には同期済みバッチの末尾から書き込み済みの末尾まで、任意の位置でログが途切れます。`synced` は検査用に同期完了を記憶する変数です。復旧処理はこれを参照して末尾を決めず、残存フレーム数から完全な記録を数え直します。再生中の結果は非公開で、途中で再度停止すると空から再構築します。最初の停止後は新しい書き込みを加えません。
+At a crash, the log can end anywhere between the end of the last synced batch and the end of the data written. The model records completed syncs in `synced` for verification. Recovery ignores this variable and uses the surviving frame count to determine how many complete records remain. Replay results remain private until replay finishes. A second crash during replay causes recovery to rebuild from scratch. The model adds no new writes after the first crash.
 
-[検査設定](../formal/RecoveryOrder.cfg) の `WholePrefix` は行の順番、過不足、応答済みの履歴を検査します。`Order` は同期済みの下限、残った完全な記録の採用、公開と応答の順序を検査します。`Progress` は、実行可能な復旧処理が継続的に放置されないという条件で、再生開始後に再停止がなければ受け付けを再開できることを検査します。復旧時間の上限は定めません。
+In the [check configuration](../formal/RecoveryOrder.cfg), `WholePrefix` checks row order, missing or extra rows, and acknowledged history. `Order` checks the lower bound set by completed syncs, inclusion of surviving complete records, and the order of publication and responses. `Progress` checks that the system eventually resumes serving requests if no further crash occurs after replay starts and enabled recovery steps are never postponed indefinitely. It sets no upper bound on recovery time.
 
-`CrashPrefix` は再生途中の再停止も含め、毎回の停止前後で WAL の長さを比べます。停止後の長さは、同期済みの末尾以上、停止直前の末尾以下です。停止だけでは同期確認の位置も変わりません。
+`CrashPrefix` compares WAL lengths before and after every crash, including a second crash during replay. The surviving WAL must extend at least to the synced end and at most to the end immediately before the crash. A crash alone also leaves the confirmed sync position unchanged.
 
-### 反例の再現
+### Reproducing a counterexample
 
-リポジトリのルートで実行します。最初に通常のモデルを検査し、一時コピーで、同期後なら公開前でも成功応答を送れてしまう誤りを入れます。後半の TLC は違反を検出して終了します。
+Run the following from the repository root. It first checks the original model, then introduces a fault in a temporary copy that allows a success response after sync but before publication. The second TLC run detects the violation and exits.
 
 ```sh
 nix develop -c bash <<'SH'
@@ -49,8 +49,8 @@ tlc -workers 1 RecoveryOrder.tla
 SH
 ```
 
-最短の反例は A の 2 行とコミット記録を書き、同期直後に公開を飛ばして応答を送る 5 操作です。この時点で公開済みの行は 0 件です。別の一時コピーでは、A のコミット記録まで残っているのに最後の同期確認位置で切る誤りも、3 フレームの書き込み、停止、再同期の 5 操作で検出できます。
+The shortest counterexample takes five operations. Write A's two rows and commit record, sync, then send the response immediately, skipping publication. At this point, zero rows have been published. A separate temporary copy can also expose the error of truncating the log at the last confirmed sync position even though A's commit record survived. This takes five operations as well, consisting of three frame writes, a crash, and a resync.
 
-[`CrashPrefix` の回帰試験](../formal/negative/rules.py)は、停止後に残せる長さの上限を一律 6 フレームに変えます。すると空の WAL で停止した直後に 1 フレームが現れた時点で違反になります。上限の検査がなければ、未書き込みの 3 フレームが現れて A の 2 行を復元する履歴も、完全なバッチの検査を通ってしまいます。
+The [`CrashPrefix` regression test](../formal/negative/rules.py) changes the maximum surviving WAL length to a fixed six frames. A violation occurs as soon as one frame appears after a crash with an empty WAL. Without the upper-bound check, even a history in which three unwritten frames appear and restore both rows of A would pass the whole-batch check.
 
-[既存の Rust 試験](../verification/rust/crates/verification/tests/commit.rs) は単一キーの応答履歴と、未同期部分を切り捨てる場合を扱います。TLC はフレームが先頭から連続して残る場合を検査します。[M2 の Blood 実装](local-kv.md)で、単一書き込み元の WAL 形式、同期、確定範囲の破損検出、I/O 障害と実プロセスの停止を検査します。複数バッチの一括同期、SQL の索引と行の一致、クライアントからの観測は後続の試験に残ります。
+The [existing Rust tests](../verification/rust/crates/verification/tests/commit.rs) cover the response history for a single key and the case where the unsynced tail is discarded. TLC checks cases in which the surviving frames form a contiguous prefix. Tests of the [M2 Blood implementation](local-kv.md) cover the single-writer WAL format, syncing, corruption detection in the committed range, I/O failures, and actual process termination. Group sync across multiple batches, consistency between SQL indexes and rows, and client observations remain for later tests.

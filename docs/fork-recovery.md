@@ -1,40 +1,40 @@
-# 列の追加中に分岐して再起動する
+# Forking during a column addition and restarting
 
-**子に新しい列があるのは、復旧した履歴で親の変更が分岐より先に確定した場合だけです。** 子の作成後に親が確定した場合、再起動しても子は古い列構成と行を読みます。親の COMMIT への応答が届いたかどうかで、この順序は変わりません。
+**The child has the new column only if the parent's change committed before the fork in the recovered history.** If the parent committed after the child was created, the child still reads the old schema and rows after restart. Whether the response to the parent's COMMIT arrived has no effect on this order.
 
-## 復旧後の期待値
+## Expected results after recovery
 
-[合格条件](../.ael/fork_recovery.k)では、親の `main` に `items(id integer primary key, v integer not null)` と `v` の索引を作り、行 `(1,10)` を確定します。親のトランザクションで `ALTER TABLE items ADD COLUMN extra integer`、続いて `UPDATE items SET v = 11 WHERE id = 1` を実行します。この一括変更を P、別接続から時点を指定せずに子の `trial` を作る操作を F とします。各文の後に取り消す場合も試します。
+Under the [acceptance criteria](../.ael/fork_recovery.k), the test starts on the parent branch `main`. It creates `items(id integer primary key, v integer not null)` and an index on `v`, then commits row `(1,10)`. A transaction on the parent executes `ALTER TABLE items ADD COLUMN extra integer` followed by `UPDATE items SET v = 11 WHERE id = 1`. P denotes this batch of changes. F denotes creating the child branch `trial` from another connection without specifying a point in time. The tests also cover rolling back after each statement.
 
-| 復旧した順序 | 親の extra 列と v | 子の extra 列と v |
+| Recovered order | Parent's extra column and v | Child's extra column and v |
 | --- | --- | --- |
-| 記録なし | なし、10 | 子なし |
-| P | あり、11 | 子なし |
-| F | なし、10 | なし、10 |
-| F → P | あり、11 | なし、10 |
-| P → F | あり、11 | あり、11 |
+| No records | Absent, 10 | No child |
+| P | Present, 11 | No child |
+| F | Absent, 10 | Absent, 10 |
+| F → P | Present, 11 | Absent, 10 |
+| P → F | Present, 11 | Present, 11 |
 
-列を追加した時点で分岐し、その後に親が取り消せば F の行に該当します。製品では競合するロックの解放後に新しい文を実行し、カタログで列を確認します。全表走査に加えて、索引で 10 と 11 をそれぞれ検索し、表の値でだけ id 1 が返ることを確かめます。
+A fork after the column addition followed by a rollback on the parent corresponds to the F row. In product tests, run a new statement after the conflicting locks are released and check the catalog for the column. In addition to a full table scan, use the index to look up 10 and 11 separately. Verify that only the lookup for the value shown in the table returns id 1.
 
-## 検査方法
+## Verification method
 
-[TLA+ モデル](../formal/ForkRecovery.tla)は、列の有無、行の値、索引キーを別々に表現します。ログには完全な記録が最大 2 件入ります。F の記録の値は分岐時点の参照先を表します。P と F をまとめて同期するときも順序を保ち、同期後に先頭から 1 件ずつ公開します。成功応答は公開後に個別に届き、届かない場合もあります。
+The [TLA+ model](../formal/ForkRecovery.tla) represents column presence, row value, and index key separately. The log holds at most two complete records. The values in the F record represent what the child references at the fork point. Even when P and F sync together, they retain their order. After sync, the system publishes one record at a time from the start of the log. Success responses may arrive individually after publication or may never arrive.
 
-停止時に同期済みの記録はすべて残り、それ以降は先頭から連続する任意の件数が残ります。最初の停止後は書き込みを加えず、残った記録を再同期して最初から再生します。再生途中にも再停止できます。全件の再生が終わるまで読み取りを受け付けません。
+All synced records survive a crash, along with any contiguous prefix of the remaining records. After the first crash, the model adds no writes. It syncs the surviving records again and replays them from the beginning. Another crash can occur during replay. The system accepts no reads until it has replayed every record.
 
-[検査設定](../formal/ForkRecovery.cfg)は、適用した記録の種類と順序から上表の期待値を求め、親と子の実際の状態を照合します。TLC は 113 状態を探索しました。[自動試験](../formal/negative/fork_recovery.py)では、上表の 5 行に成功応答の有無を組み合わせた 13 通りすべてに到達することを確認します。その後、一時コピーの遷移を 1 か所ずつ変更し、同じ設定で指定した違反と反例の状態を検出することを求めます。
+The [check configuration](../formal/ForkRecovery.cfg) derives the expected results in the table from the types and order of the applied records and compares them with the actual parent and child states. TLC explored 113 states. The [automated tests](../formal/negative/fork_recovery.py) verify that all 13 cases are reachable by combining the five rows above with the possible outcomes for each success response (delivered or lost). They then change one transition at a time in a temporary copy and require the same configuration to detect the specified violation and counterexample state.
 
-| 誤った遷移 | 最短の反例 | 検出した条件 |
+| Faulty transition | Shortest counterexample | Check that detected it |
 | --- | --- | --- |
-| F に親の未確定の列を含める | 列追加 → F を記録 → 同期 → F を公開 | `LiveCut` |
-| F の再生時にログ末尾の親の値を使う | 列追加 → 行更新 → F → P → 停止 → 再同期 → F を再生 | `ReplayCut` |
-| 子の復元後、親の索引だけ更新し忘れる | 直上と同じ順序で F を再生 → P を再生。親の行は 11、索引は 10 | `ParentBatch` |
-| 再停止時に再生済みの位置で同期済みログを切る | 列追加 → 行更新 → P → F → 停止 → 再同期 → P を再生 → 再停止。F が消える | `Prefix` |
+| Include the parent's uncommitted column in F | Add column → log F → sync → publish F | `LiveCut` |
+| Use the parent's value at the end of the log when replaying F | Add column → update row → F → P → crash → resync → replay F | `ReplayCut` |
+| Omit only the parent's index update after restoring the child | Follow the preceding sequence through replay of F → replay P. The parent row holds 11, but the index holds 10. | `ParentBatch` |
+| Truncate the synced log at the replay position on a second crash | Add column → update row → P → F → crash → resync → replay P → crash again. F disappears. | `Prefix` |
 
-リポジトリ直下で実行します。
+Run the following from the repository root.
 
 ```sh
 nix develop -c python3 -I formal/negative/fork_recovery.py
 ```
 
-対象は親の 1 行、索引 1 個、列追加 1 回、既定の分岐 1 回と、ローカルディスクが残る場合の順序です。[分岐の受付と子の編集](fork-order.md)、[不完全なログ末尾と復旧の進行](recovery-order.md)は別のモデルで扱います。実際の SQL とロック、WAL の破損、物理索引、Blood のプロセス停止と復旧は製品試験に残ります。
+The model covers one parent row, one index, one column addition, one fork at the default point, and operation ordering when the local disk survives. Separate models cover [fork admission and edits on the child](fork-order.md) and [incomplete log tails and recovery progress](recovery-order.md). Actual SQL and locking, WAL corruption, physical indexes, and termination and recovery of Blood processes remain for product tests.
