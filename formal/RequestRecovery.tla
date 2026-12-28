@@ -23,9 +23,9 @@ Silent == Answer(0, 0, Missing)
 \* The oracle retains only the ordered input intents at sync, never the
 \* assigned identity or recorded answer. interrupted identifies the
 \* last crash point and recovery root for the reachability checks only.
-VARIABLES stage, pending, live, root, wal, reply, intents, interrupted
-vars == <<stage, pending, live, root, wal, reply, intents, interrupted>>
-Init == /\ stage = "idle" /\ pending = Silent /\ live = Empty
+VARIABLES input, stage, pending, live, root, wal, reply, intents, interrupted
+vars == <<input, stage, pending, live, root, wal, reply, intents, interrupted>>
+Init == /\ input = <<0, 0>> /\ stage = "idle" /\ pending = Silent /\ live = Empty
         /\ root = Empty /\ wal = <<>> /\ reply = Silent
         /\ intents = <<>> /\ interrupted = <<>>
 
@@ -51,7 +51,7 @@ Sync ==
     /\ stage = "prepared"
     /\ wal' = Append(wal, Proposal)
     /\ live' = Apply(live, Proposal)
-    /\ intents' = Append(intents, <<pending.key, pending.ttl>>)
+    /\ intents' = Append(intents, input)
     /\ stage' = "synced"
     /\ UNCHANGED <<pending, root, reply, interrupted>>
 
@@ -84,8 +84,13 @@ Restart ==
     /\ stage' = "idle" /\ pending' = Silent /\ reply' = Silent
     /\ UNCHANGED <<root, wal, intents>>
 
-Next == (\E r \in Requests, ttl \in Payloads : Admit(r, ttl) \/ Retry(r, ttl))
-        \/ Sync \/ Restart \/ Respond \/ Retire \/ Checkpoint
+\* Capture the caller's intent before admission or lookup. The oracle
+\* cannot trust the stored proposal or the echoed request ID and TTL.
+Next == \/ \E r \in Requests, ttl \in Payloads :
+              /\ input' = <<r, ttl>>
+              /\ (Admit(r, ttl) \/ Retry(r, ttl))
+        \/ /\ UNCHANGED input
+           /\ (Sync \/ Restart \/ Respond \/ Retire \/ Checkpoint)
 Spec == Init /\ [][Next]_vars
 
 \* The first fork always succeeds. Only a drop at position 2 lets the
@@ -103,11 +108,14 @@ Effects ==
     /\ live.created = CASE Reused -> <<1, 2>> [] intents = <<>> -> <<>> [] OTHER -> <<1>>
     /\ live.name = CASE Reused -> 2 [] intents = <<>> \/ At(0) # {} -> 0 [] OTHER -> 1
 DurableResults == \A r \in Requests : live.results[r] = Expected(r)
+InputIdentity ==
+    /\ stage # "idle" => <<pending.key, pending.ttl>> = input
+    /\ reply # Silent => <<reply.key, reply.ttl>> = input
 StableReply ==
     reply # Silent =>
-        LET original == Expected(reply.key)
+        LET original == Expected(input[1])
         IN /\ original # Missing
-           /\ reply.result = IF reply.ttl = original.ttl THEN original ELSE Mismatch
+           /\ reply.result = IF input[2] = original.ttl THEN original ELSE Mismatch
 
 Cases ==
     /\ (interrupted = <<"prepared", 1, 10, 0>> /\ reply = Answer(1, 10, Result(10, 1, 1))
