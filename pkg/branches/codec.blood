@@ -1,0 +1,103 @@
+namespace branches
+
+// The journal checks scope, length and CRC before decoding. Each branch
+// record has its own kind and format. Integers are little endian throughout.
+priv const MAX_EDIT: u64 = 16 * 1024 * 1024 - 92 // one opaque change inside ZWL1
+priv const DELETE: u32 = 0xffff_ffff
+
+priv fn put_name(mut out: Vec<u8>, name: Vec<u8>) fails { Error } {
+    if name.is_empty() || name.len() > 255 { fail .Invalid }
+    out.push(name.len().to_u8())
+    out.push_bytes(name)
+}
+
+priv fn read_name(mut r: std.bytes.Reader) -> Option<Vec<u8>> {
+    let n = r.u8()?.to_u64()
+    if n == 0 { return .None }
+    .Some(r.take(n)?.to_vec())
+}
+
+// Each immutable run holds at most its original edit. Compaction may
+// remove shadowed keys but cannot enlarge that edit.
+priv fn put_changes(mut out: Vec<u8>, changes: Vec<types.Change>) fails { Error } {
+    if changes.len() > MAX_EDIT / 8 { fail .Invalid }
+    out.push_u32_le(changes.len().to_u32())
+    for i in 0..changes.len() {
+        let change = changes[i]
+        if i > 0 && std.bytes.cmp(changes[i - 1].key, change.key) != .Less { fail .Invalid }
+        let size = match change.value {
+            .Some(v) => v.len(),
+            .None => 0u64,
+        }
+        if out.len() + 8 + change.key.len() + size > MAX_EDIT { fail .Invalid }
+        out.push_u32_le(change.key.len().to_u32())
+        out.push_u32_le(if change.value is .None { DELETE } else { size.to_u32() })
+        out.push_bytes(change.key)
+        if change.value is .Some(v) { out.push_bytes(v) }
+    }
+}
+
+priv fn read_changes(mut r: std.bytes.Reader) -> Option<Vec<types.Change>> {
+    let count = r.u32_le()?.to_u64()
+    if count > r.remaining() / 8 { return .None }
+    let changes: Vec<types.Change> = []
+    for i in 0..count {
+        let n = r.u32_le()?.to_u64()
+        let m = r.u32_le()?
+        let key = r.take(n)?.to_vec()
+        if i > 0 && std.bytes.cmp(changes[i - 1].key, key) != .Less { return .None }
+        let value: Option<Vec<u8>> = if m == DELETE { .None } else { .Some(r.take(m.to_u64())?.to_vec()) }
+        changes.push(.{ key, value })
+    }
+    .Some(changes)
+}
+
+priv fn encode_edit(version: u64, time: u64, edit: Edit) -> Vec<u8> fails { Error } {
+    let out = Vec.with_capacity_u8(33)
+    out.push_str("ZBE1")
+    out.push_u64_le(version)
+    out.push_u64_le(time)
+    match edit {
+        .Write { branch, changes } => {
+            out.push(1)
+            out.push_u64_le(branch)
+            put_changes(mut out, changes)?
+        },
+        .Fork { name, source } | .Pin { name, source } => {
+            out.push(if edit is .Fork { .. } { 2 } else { 3 })
+            out.push_u64_le(source)
+            put_name(mut out, name)?
+        },
+        .Drop(id) | .Release(id) => {
+            out.push(if edit is .Drop(_) { 4 } else { 5 })
+            out.push_u64_le(id)
+        },
+    }
+    out
+}
+
+priv fn parse_edit(mut r: std.bytes.Reader) -> Option<(u64, u64, Edit)> {
+    if !std.bytes.eq(r.take(4)?, "ZBE1") { return .None }
+    let version = r.u64_le()?
+    let time = r.u64_le()?
+    let kind = r.u8()?
+    let id = r.u64_le()?
+    if id >= version { return .None }
+    let edit: Edit = match kind {
+        1 => .Write { branch: id, changes: read_changes(mut r)? },
+        2 => .Fork { name: read_name(mut r)?, source: id },
+        3 => .Pin { name: read_name(mut r)?, source: id },
+        4 => .Drop(id),
+        5 => .Release(id),
+        _ => return .None,
+    }
+    .Some((version, time, edit))
+}
+
+priv fn decode_edit(bytes: Vec<u8>) -> (u64, u64, Edit) fails { Error } {
+    if bytes.len() > MAX_EDIT { fail .Corrupt }
+    let r = std.bytes.Reader.new(bytes)
+    let .Some(row) = parse_edit(mut r) else { fail .Corrupt }
+    if !r.is_empty() { fail .Corrupt }
+    row
+}

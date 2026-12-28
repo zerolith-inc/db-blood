@@ -1,0 +1,139 @@
+namespace branches
+
+pub enum Command {
+    Write { branch: u64, changes: Vec<types.Change> },
+    Fork { branch: u64, at: Selector, name: Vec<u8> },
+    Pin { branch: u64, at: Selector, name: Vec<u8> },
+    Restore { pin: u64, name: Vec<u8> },
+    Drop(u64),
+    Release(u64),
+    Checkpoint,
+}
+
+@derive(Copy)
+pub enum View {
+    Branch { id: u64, at: Selector },
+    Snapshot(u64),
+}
+
+pub linear struct Database {
+    priv journal: commit.Journal,
+    priv catalog: Catalog,
+    priv ready: bool,
+    priv next_reader: u64,
+}
+
+pub fn Database.close(move db: Database) needs { std.sys.Fs } {
+    let Database { journal, .. } = move db
+    commit.Journal.close(move journal)
+}
+
+pub fn Database.open(dir: str, mode: commit.Mode, tenant: types.TenantId, database: types.DatabaseId)
+    -> Database needs { std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error, Error } {
+    let journal = commit.Journal.open(dir, mode, tenant, database)?
+    errdefer commit.Journal.close(move journal)
+    let blocks = journal.blocks()?
+    let catalog = if blocks.is_empty() { initial() } else { decode_blocks(blocks)? }
+    let tail = journal.tail()?
+    for data in tail {
+        let (version, time, edit) = decode_edit(data)?
+        try { publish(mut catalog, version, time, edit)? } catch { _ => fail Error.Corrupt }
+    }
+    Database { journal: move journal, catalog: move catalog, ready: true, next_reader: 1 }
+}
+
+priv fn ready(db: Database) fails { Error } {
+    if !db.ready { fail .Unavailable }
+}
+
+pub fn Database.heads(db: Database) -> Vec<Root> fails { Error } {
+    ready(db)?
+    db.catalog.live.clone()
+}
+
+pub fn Database.pins(db: Database) -> Vec<Root> fails { Error } {
+    ready(db)?
+    db.catalog.pins.clone()
+}
+
+priv fn select_cut(c: Catalog, now: u64, view: View) -> u64 fails { Error } {
+    match view {
+        .Branch { id, at } => resolve(c, id, at, now)?,
+        .Snapshot(id) => c.pins[find_root(c.pins, id)?].cut,
+    }
+}
+
+priv fn prepare(c: Catalog, now: u64, command: Command) -> Edit fails { Error } {
+    match command {
+        .Write { branch, changes } => .Write { branch, changes: sorted(changes) },
+        .Fork { branch, at, name } => .Fork { name: name.clone(), source: resolve(c, branch, at, now)? },
+        .Pin { branch, at, name } => .Pin { name: name.clone(), source: resolve(c, branch, at, now)? },
+        .Restore { pin, name } => .Fork { name: name.clone(), source: select_cut(c, now, .Snapshot(pin))? },
+        .Drop(id) => .Drop(id),
+        .Release(id) => .Release(id),
+        .Checkpoint => fail .Invalid,
+    }
+}
+
+// The caller supplies authoritative UTC seconds. The exclusive mutable
+// borrow orders writes, branch events, reader registration and reclamation.
+pub fn Database.apply(mut db: Database, now: u64, command: Command) -> u64
+    needs { std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error, Error } {
+    ready(db)?
+    let version = db.catalog.version + 1
+    if command is .Checkpoint {
+        let next = checkpoint(db.catalog, now)?
+        let blocks = encode_blocks(next)?
+        db.ready = false
+        db.journal.rotate(blocks)?
+        db.catalog = move next
+    } else {
+        let edit = prepare(db.catalog, now, command)?
+        validate(db.catalog, version, now, edit)?
+        let data = encode_edit(version, now, edit)?
+        db.ready = false
+        db.journal.append(data)?
+        publish(mut db.catalog, version, now, edit)?
+    }
+    db.ready = true
+    version
+}
+
+// Reader IDs are local to this open handle. Releasing a name cannot
+// invalidate a previously acquired view. Closing the database ends them all.
+pub fn Database.acquire(mut db: Database, now: u64, view: View) -> u64 fails { Error } {
+    ready(db)?
+    let cut = select_cut(db.catalog, now, view)?
+    let id = db.next_reader
+    if id == std.u64.MAX { fail .Unavailable }
+    db.next_reader += 1
+    db.catalog.readers.push(.{ id, name: [], cut })
+    id
+}
+
+pub fn Database.finish(mut db: Database, reader: u64) fails { Error } {
+    ready(db)?
+    let _ = find_root(db.catalog.readers, reader)?
+    db.catalog.readers.retain { root => root.id != reader }
+}
+
+pub fn Database.cut(db: Database, reader: u64) -> u64 fails { Error } {
+    ready(db)?
+    db.catalog.readers[find_root(db.catalog.readers, reader)?].cut
+}
+
+pub fn Database.get(db: Database, reader: u64, key: Vec<u8>) -> Option<Vec<u8>> fails { Error } {
+    get(db.catalog, db.cut(reader)?, key)
+}
+
+pub fn Database.scan(db: Database, reader: u64, lower: Vec<u8>, upper: Option<Vec<u8>>)
+    -> Vec<types.Change> fails { Error } {
+    scan(db.catalog, db.cut(reader)?, lower, upper)
+}
+
+pub fn Database.diff(db: Database, left: u64, right: u64) -> Diff fails { Error } {
+    ready(db)?
+    let a = find_root(db.catalog.live, left)?
+    let b = find_root(db.catalog.live, right)?
+    diff(db.catalog, db.catalog.live[a].cut, db.catalog.live[b].cut)
+}
