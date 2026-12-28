@@ -25,6 +25,16 @@ RULES = [
     ("CommandReplay", "disk' = draft", "disk' = [draft EXCEPT !.cmd.args = \"drop\"]", "Journal"),
     ("CommandReplay", "disk' = draft", "disk' = [draft EXCEPT !.cmd.db = 2]", "Journal"),
     ("CommandReplay", "draft' = Bind(cmd, id)", "draft' = Bind(cmd, owner)", "Journal"),
+    ("BatchExpiry", 'Dispatch("first", "reading", now)', 'Dispatch("first", "reading", Start)', "DispatchBoundary"),
+    ("BatchExpiry", 'Dispatch("update", path, now)', 'Dispatch("update", path, Start)', "DispatchBoundary"),
+    ("BatchExpiry", 'Dispatch("waiting", "last", now)', 'Dispatch("waiting", "last", Start)', "ResumeBoundary"),
+    ("BatchExpiry", 'Commit("implicit", now)', 'Commit("implicit", Start)', "CommitBoundary"),
+    ("BatchExpiry", 'Commit("explicit", now)', 'Commit("explicit", Start)', "CommitBoundary"),
+    ("BatchExpiry", "stage' = IF stage", "stage' = IF ~Live(now) THEN \"denied\" ELSE IF stage", "PinnedResult"),
+    ("BatchExpiry", 'Live(t) == t < 2', 'Live(t) == t <= 2', "DispatchBoundary"),
+    ("BatchExpiry", 'Dispatch("last", "rereading", now)', 'Dispatch("last", "rereading", Start)', "DispatchBoundary"),
+    ("BatchExpiry", 'Commit(kind, t) ==', r'Commit(kind, t) == /\ Live(t)', "MustDecide"),
+    ("BatchExpiry", "visible' = Live(t)\n    /\\ stage' = IF visible'", "visible' = TRUE\n    /\\ stage' = IF Live(t)", "Publication"),
     ("HistoryClock", "Max(t, floor)", "t", "Retained"),
     ("HistoryClock", "Max(t, floor) /\\ disk' = floor'", "Max(t, floor) /\\ disk' = disk", "Durable"),
     ("HistoryClock", "floor' = disk", "floor' = 2", "Durable"),
@@ -214,7 +224,7 @@ def reject_other_rules():
 
 
 if __name__ == "__main__":
-    if len(RULES) != 94 or len({r[0] for r in RULES}) != 20:
+    if len(RULES) != 104 or len({r[0] for r in RULES}) != 21:
         raise AssertionError("missing TLC mutation")
     for rule in RULES:
         reject_tla(*rule)
