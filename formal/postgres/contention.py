@@ -172,11 +172,39 @@ class Contention(unittest.TestCase):
         self.assertEqual(writer.result(), [(10, 11)])
         self.final([(1, 11), (2, 20)])
 
-    def increments(self, middle, before):
+    def test_released_write_queue(self):
+        self.increments("COMMIT", 13, released=True)
+
+    def test_rolled_back_lock_read(self):
+        for conn, key in ((self.a, 1), (self.b, 2)):
+            conn.execute("BEGIN ISOLATION LEVEL SERIALIZABLE")
+            conn.execute("SAVEPOINT s")
+            self.assertEqual(result(conn, f"SELECT v FROM accounts WHERE id={key} FOR UPDATE"), [(key * 10,)])
+            conn.execute("ROLLBACK TO s")
+        self.assertEqual(result(self.a, "UPDATE accounts SET v=21 WHERE id=2"), "UPDATE 1")
+        self.assertEqual(result(self.b, "UPDATE accounts SET v=11 WHERE id=1"), "UPDATE 1")
+        self.finish(self.a)
+        self.finish(self.b, expected="40001")
+        self.final([(1, 10), (2, 21)])
+
+    def test_replaced_candidate(self):
+        self.a.execute("BEGIN")
+        self.assertEqual(result(self.a, "DELETE FROM accounts WHERE id=1"), "DELETE 1")
+        writer = self.waiting(self.b, UPDATE, self.a)
+        self.assertEqual(result(self.a, "INSERT INTO accounts VALUES (1,10)"), "INSERT 0 1")
+        self.finish(self.a)
+        self.assertEqual(writer.result(), [])
+        self.final(INITIAL)
+
+    def increments(self, middle, before, *, released=False):
         a, b, c = self.a, self.b, self.c
         a.execute("BEGIN")
         b.execute("BEGIN")
+        if released:
+            a.execute("SAVEPOINT s")
         self.assertEqual(result(a, UPDATE), [(10, 11)])
+        if released:
+            a.execute("RELEASE s")
         second = self.waiting(b, "UPDATE accounts SET v=v+2 WHERE id=1 RETURNING old.v,new.v", a)
         third = self.waiting(c, "UPDATE accounts SET v=v+4 WHERE id=1 RETURNING old.v,new.v", b)
         self.finish(a)

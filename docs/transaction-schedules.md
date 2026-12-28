@@ -1,6 +1,6 @@
 # トランザクション競合の再現手順
 
-[既存の分離レベル・ロック行列](../formal/postgres/isolation.py)を補う、PostgreSQL 18.7 の固定スケジュール21本です。[AEL の合格条件](../.ael/contention.k)と[実行する SQL](../formal/postgres/contention.py)を対応させています。
+[既存の分離レベル・ロック行列](../formal/postgres/isolation.py)を補う、PostgreSQL 18.7 の固定スケジュール24本です。[AEL の合格条件](../.ael/contention.k)と[実行する SQL](../formal/postgres/contention.py)を対応させています。
 
 ## 読み方
 
@@ -16,6 +16,8 @@
 | `queued_cancel` | 同じ順で B を取り消すと `57014`。A が読取ロックを持ったまま C は 10 を読みます。 |
 | `upgrade_rollback` | A が ACCESS SHARE を取得し、SAVEPOINT 後に ACCESS EXCLUSIVE を追加。ROLLBACK TO で B の SELECT は通り、C の ACCESS EXCLUSIVE NOWAIT は `55P03` です。 |
 | `row_upgrade_rollback` | A が FOR KEY SHARE を取得し、SAVEPOINT 後に FOR UPDATE を追加。ROLLBACK TO で B の非キー更新は 11 を確定できます。C の FOR UPDATE NOWAIT は A の終了まで `55P03` です。 |
+| `released_write_queue` | A の更新と RELEASE の後、B→A と C→B を観測し、A の確定後も C→B を確認します。更新は 10→11→13→17 です。 |
+| `rolled_back_lock_read` | SERIALIZABLE の A、B が別々の行を FOR UPDATE で読んで ROLLBACK TO した後、相手が読んだ行を更新します。A の確定後に B の COMMIT が `40001` となり、最終値は 10 と 21 です。 |
 | `prior_row_lock` | A が FOR UPDATE 後に SAVEPOINT を設け、11 への変更を取り消すと値は 10。B の更新は A の終了を待ち、10 から 11 に変えます。 |
 | `nested_release` | A が内側の変更を RELEASE すると A は 11、C は 10 を読みます。B の更新が A の最上位トランザクション ID を待つことを `pg_locks` でも確認。外側の ROLLBACK TO 後、C の新しい FOR UPDATE NOWAIT は 10 を取得できますが、すでに待っていた B は A の終了を待ってから 10 を 11 に変えます。 |
 
@@ -26,6 +28,7 @@
 | 試験名 | 操作と期待結果 |
 | --- | --- |
 | `committed_middle`・`aborted_middle` | A が +1、B が +2、C が +4。B→A、C→B を確認し、`RETURNING old.v,new.v` を照合。A は 10→11、B は 11→13。B の確定時は C が 13→17、取消時は 11→15 です。 |
+| `replaced_candidate` | A がキー1を削除し、B の UPDATE が A を待っている間に A が同じキー・値を再挿入して確定します。B の更新件数は0です。SQL では同じ主キーの再利用と同じ行の更新を区別する必要があります。 |
 | `locking_predicate` | B の `WHERE v=10 FOR UPDATE` は A が 11 を確定するまで待ち、条件を再評価して 0 行を返します。 |
 | `conditional_upsert` | B の UPSERT は A の確定後に `WHERE accounts.v=10` が偽になり、戻り行は 0 件。C の FOR UPDATE NOWAIT は `55P03`、通常の更新は B の確定を待って 11→12 です。 |
 | `fixed_snapshot_commit`・`fixed_snapshot_abort` | B が REPEATABLE READ で 10 を読んだ後、A が +1、B が +2。A が確定すると B は `40001` で最終値 11。A が取り消すと B が 10→12 を確定します。 |
