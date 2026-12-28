@@ -61,10 +61,11 @@ priv fn verify_upload(objects: str, tenant: types.TenantId, database: types.Data
     position
 }
 
-// A fresh token alone cannot authorize rollback or a divergent history
-// in the same generation. An exact retry after a lost reply is harmless.
-priv fn check_base(current: Option<Selection>, expected: Option<[u8; 32]>, next: Selection, wal: [u8])
-    -> bool fails { commit.Error } {
+// Within a generation compare the actual prefix. After collection require
+// proof carried by checkpoint. Exact retries may use a stale precondition.
+priv fn check_base(log: str, file: std.os.Fd, current: Option<Selection>, expected: Option<[u8; 32]>,
+    next: Selection, wal: [u8])
+    -> bool needs { std.sys.Fs } fails { std.sys.IoError, commit.Error } {
     let .Some(old) = current else {
         if expected.is_some() { fail commit.Error.Invalid }
         return true
@@ -79,13 +80,17 @@ priv fn check_base(current: Option<Selection>, expected: Option<[u8; 32]>, next:
         for i in 0..old.point.runs.len() {
             if next.point.runs[i].digest != old.point.runs[i].digest { fail commit.Error.Invalid }
         }
-    } else if next.point.position == old.point.position { fail commit.Error.Invalid }
+    } else {
+        if next.point.position == old.point.position { fail commit.Error.Invalid }
+        commit.require_ancestor(log, next.point.manifest.digest, file, next.point.end, old.token)?
+    }
     true
 }
 
 // Synchronous local publication for a quiescent branch database and a
 // separate private directory dedicated to this database. Both directories
-// must already exist. Supply runtime.LocalObjects for the readback.
+// must already exist and be writable. Publication saves local evidence
+// in the source log. Supply runtime.LocalObjects for the readback.
 pub fn archive(source: str, objects: str, tenant: types.TenantId, database: types.DatabaseId,
     expected: Option<[u8; 32]>) -> Selection needs { std.sys.Fs, runtime.Objects, commit.Events }
     fails { std.sys.IoError, commit.Error, branches.Error } {
@@ -117,7 +122,13 @@ pub fn archive(source: str, objects: str, tenant: types.TenantId, database: type
     let current = selected(dest, tenant, database)?
     // Stabilize reused objects and any previously renamed selector.
     std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dest))?
-    if check_base(current, expected, next, prefix)? {
+    let publish = check_base(log, file, current, expected, next, prefix)?
+    // Persist evidence before selecting. Never record an unverified caller
+    // token, even when this is an exact retry with a stale precondition.
+    let base = match current { .Some(old) => old.token, .None => next.token }
+    commit.save_lineage(log, point.manifest.digest, end, point.wal.digest, base, next.token)?
+    if publish {
+        commit.Events.reached("archive_prepared")?
         try {
             std.sys.Fs.write_durable("$dest/selected", record.view_of(), .Stable)?
             commit.Events.reached("archived")?
