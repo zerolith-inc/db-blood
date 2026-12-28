@@ -1,0 +1,111 @@
+namespace executor
+
+priv fn open_engine(path: str, mode: commit.Mode) -> transactions.Engine
+    needs { std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error, branches.Error } {
+    let db = branches.Database.open(path, mode, .{ bytes: [1;16] }, .{ bytes: [2;16] })?
+    transactions.Engine.new(move db)
+}
+
+priv fn string_at(node: std.json.Value, name: str) -> str fails { NotFound } {
+    node.get(name)?.as_str() ?? fail NotFound {}
+}
+
+priv fn optional(node: std.json.Value, name: str) -> str fails { NotFound } {
+    if (try node.get(name)) is .Ok(value) { return value.as_str() ?? fail NotFound {} }
+    ""
+}
+
+priv fn expected(node: std.json.Value, path: Path) -> Output fails { NotFound } {
+    if (try node.get("error")) is .Ok(code) {
+        return .Failure(.{
+            code: code.as_str() ?? fail NotFound {}, schema: optional(node, "schema_name")?,
+            table: optional(node, "table_name")?, column: optional(node, "column_name")?,
+            constraint: optional(node, "constraint_name")?,
+        })
+    }
+    let tag = string_at(node, "tag")?
+    let .Ok(fields) = try node.get("fields") else { return .Command(tag) }
+    let metadata: Vec<Field> = []
+    for i in 0..fields.len() {
+        let field = fields.at(i)?
+        metadata.push(.{ name: field.at(0)?.as_str() ?? fail NotFound {},
+            oid: field.at(1)?.as_u64() ?? fail NotFound {}, modifier: field.at(2)?.as_i64() ?? fail NotFound {} })
+    }
+    let data = node.get("rows")?
+    let rows: Vec<Vec<Option<str>>> = []
+    for i in 0..data.len() {
+        let row = data.at(i)?
+        let values: Vec<Option<str>> = []
+        for j in 0..row.len() {
+            let value = row.at(j)?
+            if value is .Null { values.push(.None) }
+            else { values.push(.Some(value.as_str() ?? fail NotFound {})) }
+        }
+        rows.push(move values)
+    }
+    .Rows { tag, fields: metadata, rows, path: path.clone() }
+}
+
+priv fn replay(mut engine: transactions.Engine, mut session: Session, now: u64, entry: std.json.Value) -> u64
+    needs { std.sys.Fs, commit.Events, parser.PgQuery, std.r#test.Asserts }
+    fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error, NotFound } {
+    let sql = string_at(entry, "sql")?
+    let results = entry.get("results")?
+    let state = string_at(entry, "state")?
+    let paths: Vec<Path> = [.Heap]
+    if (try entry.get("index")) is .Ok(name) {
+        paths.push(.Index(name.as_str() ?? fail NotFound {}))
+    }
+    // No intervening changes, even in the private DDL and UPDATE cases.
+    // Compare each physical path with the independent reference.
+    for path in paths {
+        let reply = session.execute(mut engine, now, sql, path)?
+        assert reply.results.len() == results.len()
+        for i in 0..results.len() {
+            assert reply.results[i] == expected(results.at(i)?, path)?
+        }
+        assert state == match reply.state {
+            .Idle => "IDLE", .InTrans => "INTRANS", .InError => "INERROR",
+        }
+    }
+    paths.len()
+}
+
+@tag("live")
+test "replay PostgreSQL direct SQL observations on live branches and both scan paths" {
+    provide { std.sys.Host, commit.Silent, parser.PgQuery } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let input = std.text.from_utf8(std.sys.Fs.read("formal/postgres/direct_sql.jsonl")?)?
+        let messages = 0u64
+        let scans = 0u64
+        // Two independent databases, each with its own fork and sessions.
+        for prefix in ["", "demo_"] {
+            let path = tmp.join("${prefix}db")?
+            std.sys.Fs.make_dir_all(path)?
+            let engine = open_engine(path, .Create)?
+            defer transactions.Engine.close(move engine)
+            let parent = Session.new(0)
+            let child = Session.new(0)
+            let forked = false
+            for line in input.split("\n") {
+                if line.is_empty() { continue }
+                let entry = std.json.Value.parse(line)?
+                let branch = string_at(entry, "branch")?
+                if branch != "${prefix}main" && branch != "${prefix}trial" { continue }
+                messages += 1
+                if (try entry.get("fork")) is .Ok(source) {
+                    assert !forked && branch == "${prefix}trial" && source.as_str() == .Some("${prefix}main")
+                    let id = engine.manage(messages, .Fork { branch: 0, at: .Head, name: std.bytes.of_str(branch) })?
+                    child = Session.new(id)
+                    forked = true
+                }
+                let count = if branch == "${prefix}main" { replay(mut engine, mut parent, messages, entry)? }
+                    else { assert forked; replay(mut engine, mut child, messages, entry)? }
+                if count == 2 { scans += count }
+            }
+            assert forked
+        }
+        assert messages == 73 && scans == 58
+    }
+}

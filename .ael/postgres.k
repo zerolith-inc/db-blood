@@ -69,7 +69,7 @@ ael.Operation(ref.component("postgres"), "execute") {
 }
 
 impl.Bind(ref.component("postgres")) {
-    owns = [impl.glob("pkg/parser/**")]
+    owns = [impl.glob("pkg/parser/**"), impl.glob("pkg/executor/**")]
 }
 
 impl.Bind(ref.invariant("sql_observations")) {
@@ -77,6 +77,8 @@ impl.Bind(ref.invariant("sql_observations")) {
         impl.file("formal/postgres/parser.jsonl", purpose = "Distinguish parse failures from later errors by checking whether a leading statement ran on PostgreSQL 18.7."),
         impl.file("pkg/parser/parser_tests.blood", purpose = "Parse whole Query messages from the PostgreSQL transcripts, check statement counts and character positions, and retain owned diagnostics."),
         impl.file("pkg/parser/statements_tests.blood", purpose = "Check typed DDL and row operands and reject silent loss of SQL clauses when converting PostgreSQL parse trees."),
+        impl.file("pkg/executor/direct_tests.blood", purpose = "Replay each direct Query with its transaction state, tags, errors, column metadata and rows on live Blood branches."),
+        impl.file("pkg/executor/boundary_tests.blood", purpose = "Separate syntax, unsupported operations and execution failure across an explicit commit and a failed transaction."),
         impl.file("formal/postgres/compat.py", purpose = "Calibrate per-message comparison on separate disposable clusters. Record product trials separately."),
         impl.file("formal/postgres/known.json", purpose = "Require a reviewed signature for each tolerated pair of observations."),
         impl.file("formal/postgres/upstream.py", purpose = "Check pinned pg_regress, isolation, wire protocol and external client cases."),
@@ -90,6 +92,8 @@ impl.Bind(ref.invariant("sql_observations")) {
 impl.Bind(ref.invariant("index_equivalence")) {
     verified_by = [
         impl.file("formal/RetainedIndex.lean", purpose = "Show compaction preserves the winning mutation and logical posting lists for every retained cut."),
+        impl.file("pkg/executor/direct_tests.blood", purpose = "Compare both paths independently with each PostgreSQL result across the same committed and private changes."),
+        impl.file("pkg/executor/boundary_tests.blood", purpose = "Check backfill and historical index deletion across checkpoint, primary key reuse and restart."),
         impl.file("formal/postgres/plans.py", purpose = "Compare PostgreSQL sequential and named index paths with expected rows across private writes and fixed snapshots.")]
     unverified = [impl.Gap { reason = "Force both plans on the same snapshots before and after fork, rollback, compaction and restart once the executor exists." }]
 }
