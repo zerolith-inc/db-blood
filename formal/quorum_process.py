@@ -51,7 +51,9 @@ class Member:
         self.process.wait(timeout=10)
 
     def send(self, command):
-        exchange = dict(member=self.number, request=command, response=None)
+        # Preserve the exact bytes of non-text replies in JSON failure evidence.
+        request = dict(hex=command.hex()) if isinstance(command, bytes) else command
+        exchange = dict(member=self.number, request=request, response=None)
         self.traffic.append(exchange)
         start = time.monotonic()
         deadline = start + 10
@@ -67,7 +69,8 @@ class Member:
                 raise TimeoutError(command)
 
         fd = self.process.stdin.fileno()
-        pending = memoryview((command + "\n").encode())
+        payload = command if isinstance(command, bytes) else command.encode()
+        pending = memoryview(payload + b"\n")
         while pending:
             wait([], [fd])
             # A writable pipe guarantees room for PIPE_BUF bytes. Bypass the
@@ -432,7 +435,7 @@ def mismatched_decision(stack, root, field, traffic):
     require(wal(reply), ["A", "B"])
     require(three.send("publication"), "2")
     if field != "fresh":
-        wrong = dict(json.loads(old), id=2, epoch=2)
+        wrong = dict(json.loads(old), id=2, epoch=2, database="03" * 16)
         decision = json.loads(reply)
         if decision[field] == wrong[field]:
             raise AssertionError(("unchanged field", field))
@@ -451,6 +454,8 @@ def mismatched_decision(stack, root, field, traffic):
 def malformed_reply(stack, root, fault, traffic):
     """Corrupt a complete line at each stage of the same publication."""
     def corrupt(reply):
+        if fault == "non-utf8":
+            return b"\xff"
         if fault == "invalid":
             return "not-json"
         if fault == "truncated":
@@ -530,13 +535,13 @@ if __name__ == "__main__":
                 traffic[key] = []
                 with tempfile.TemporaryDirectory() as root, ExitStack() as stack:
                     decision_epoch(stack, Path(root) / key, operation, epoch, traffic[key])
-        for field in ("fresh", "challenge", "id", "epoch", "publish", "entries"):
+        for field in ("fresh", "challenge", "id", "epoch", "publish", "entries", "database"):
             key = f"mismatch-{field}"
             active = dict(schedule=key)
             traffic[key] = []
             with tempfile.TemporaryDirectory() as root, ExitStack() as stack:
                 mismatched_decision(stack, Path(root) / key, field, traffic[key])
-        for fault in ("invalid", "truncated", "missing-id", "id-type", "extra-field"):
+        for fault in ("invalid", "truncated", "missing-id", "id-type", "extra-field", "non-utf8"):
             key = f"malformed-{fault}"
             active = dict(schedule=key)
             traffic[key] = []
