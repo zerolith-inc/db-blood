@@ -98,7 +98,7 @@ SELECT n FROM (VALUES (1),(2),(3)) AS t(n) ORDER BY n
 
 [TLA+モデル](../formal/Portals.tla)では、明示的なトランザクション内で名前付きSELECTポータル2個、各3行、取得上限0〜4、SAVEPOINTを1段に限定します。Bind、Execute、Close、Sync、SAVEPOINT、ROLLBACK TO、RELEASE、トランザクション終了の成功する操作を組み合わせ、取得位置、中断の有無、破棄される範囲を検査します。例えば、残り3行を上限3件で取得して完了とする誤った規則は、Bind直後のExecuteで反例になります。読み飛ばしとエラー回復は[別のモデル](../formal/Extended.tla)に分けています。
 
-ここで固定したのは比較元の挙動です。Blood サーバーとの比較、認証方式の交渉、非同期通知、通信障害は対象外です。
+[両サーバーの実機試験](../formal/extended_process.py)では、無名 SELECT を分割し、別接続で更新・削除しても Bind 時点の行が返ること、列別の書式、再 Describe、Flush、Sync、Close、エラー後の再利用を照合します。[Blood の実行器試験](../pkg/executor/portal_tests.blood)では、途中でブランチの期限が切れると残りの行や完了タグを返さないことと、再開時に再スキャンしないことを検査します。最初の Execute で対象行をメモリに読み、ORDER BY があれば並び順も保持します。取得上限は応答の行数に適用します。
 
 ## 分割取得と権限の失効
 

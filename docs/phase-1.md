@@ -110,7 +110,9 @@ zerolith branch diff main trial --json
 | sqlx、PostgreSQL JDBC | 接続プール、準備済み文、NULL・バイナリ値、ロールバック、エラー後の接続再利用 |
 | Drizzle、Prisma、SQLAlchemy＋Alembic、Django ORM、Active Record | 通常のPostgreSQL接続設定でマイグレーション、関連データ取得、作成・参照・更新・削除、一意制約違反、ロールバック、再接続 |
 
-[拡張 Query の実プロセス試験](../formal/extended_process.py)では、libpq 18.7 の `exec_params` で無名の文とポータルを使い、件数制限なしで単文の DDL、DML、SELECT を比較します。無名の文は Sync を越えて再利用でき、明示トランザクション中は実行後もポータルを Describe できます。SELECT は Bind 時点までの確定行と自分の先行変更を読み、後続の変更を含めません。完了後の再 Execute は SELECT なら `SELECT 0`、RETURNING のない DML なら `55000` を返します。2 列の SELECT に書式指定なし・一括テキスト・列別テキストのいずれも指定できます。別接続で列を追加して `SELECT *` の結果型が変わると、Bind は完了前に、文の Describe はパラメータ数 0 を返した直後に `0A000` で失敗します。再度 Parse すると新しい列も取得できます。Flush 直後は別接続に変更が見えず、成功した Sync で公開されます。エラー後は Sync まで後続を破棄し、明示トランザクションの失敗は Sync 後の ROLLBACK で回復します。名前付きオブジェクトや分割取得などの[全受入条件](../.ael/portals.k)は別途確認します。
+[拡張 Query の実プロセス試験](../formal/extended_process.py)では、libpq 18.7 の `exec_params` で無名の文とポータルを使い、件数制限なしで単文の DDL、DML、SELECT を比較します。無名の文は Sync を越えて再利用でき、明示トランザクション中は実行後もポータルを Describe できます。SELECT は Bind 時点までの確定行と自分の先行変更を読み、後続の変更を含めません。完了後の再 Execute は SELECT なら `SELECT 0`、RETURNING のない DML なら `55000` を返します。2 列の SELECT に書式指定なし・一括テキスト・列別テキストのいずれも指定できます。別接続で列を追加して `SELECT *` の結果型が変わると、Bind は完了前に、文の Describe はパラメータ数 0 を返した直後に `0A000` で失敗します。再度 Parse すると新しい列も取得できます。Flush 直後は別接続に変更が見えず、成功した Sync で公開されます。エラー後は Sync まで後続を破棄し、明示トランザクションの失敗は Sync 後の ROLLBACK で回復します。
+
+無名 SELECT の分割取得では、3 行を 2 件ずつ読むと、最初の 2 行で中断し、残りの 1 行と `SELECT 1` で完了します。2 件、1 件の順に指定すると、最後の 1 行でも中断し、次の Execute で `SELECT 0` を返します。上限 0 は残りすべてを返します。明示トランザクション中は Sync を挟んでも続きから取得できます。名前付きオブジェクトや INSERT RETURNING などの[全受入条件](../.ael/portals.k)は別途確認します。
 
 
 無名文の INSERT VALUES と列の等価条件では、Parse 時に `$1` などの型を列から推論し、文の Describe で番号順に返します。OID は省略または 0 が推論、20 が bigint、25 が text です。Bind でテキストとバイナリを引数ごとに指定でき、NULL と空文字を区別します。バイナリの bigint は符号付き 8 バイトのネットワークバイト順で、短い場合は `08P01`、長い場合は `22P03` です。変換失敗時は BindComplete を返さず、Sync まで後続を破棄します。再 Bind では新しい値を使い、Parse で文を差し替えても既存ポータルの値は変わりません。
