@@ -78,7 +78,7 @@ impl.Bind(ref.flow("retained_index_cases")) {
 
 impl.Bind(ref.flow("durability_cases")) {
     verified_by = [
-        impl.file("pkg/replication/identity_tests.blood", purpose = "Stop after WAL sync on member 3. Reject member 1 without changing the selector, metadata, WAL or head, then replay the entry once and advance the head as member 3."),
+        impl.file("pkg/replication/identity_tests.blood", purpose = "Stop after WAL sync on member 3. Reject member 1 and local branch recovery with matching tenant and database IDs without changing the selector, metadata, WAL or head. Preserve an unselected run on local refusal. Replay the entry once and advance the head as member 3."),
         impl.file("formal/local_process.py", purpose = "Run the foreground Blood server on an empty directory and require exclusive open, SCRAM libpq sessions, SQL recovery and refusal of damaged state."),
         impl.file("formal/store_open.py", purpose = "Use independent directory descriptors and temporary Linux files to check exclusive open, stable IDs and refusal without destructive initialization."),
         impl.file("formal/replay.py", purpose = "Compare process interruption traces with local recovery actions.")
