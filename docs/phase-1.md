@@ -183,6 +183,11 @@ Fetching exactly three then draining gives `INSERT 0 0`. Further fetches return
 the same zero count. A local ADD COLUMN between Bind and Execute leaves the
 bound descriptor intact but invalidates the insert at Execute with `42804`.
 
+[Repeated projections](pgwire-portals.md#repeated-columns-and-row-size)
+must fit the portal tuple before any rows are sent. A row that fits the tuple
+but exceeds the DataRow buffer in its bound formats fails only when fetched.
+Both failures roll back implicit writes. Close can discard unread output.
+
 **Named portals.** The [portal checks](../.ael/portals.k) also compare named
 `prepare` and `exec_prepared` calls with PostgreSQL 18.7. A statement and a
 portal can share a name. Duplicate names within one namespace fail with `42P05`

@@ -41,8 +41,37 @@ returns stored columns, including `RETURNING v,*,k`. It checks the full private
 batch before draining, committed rows after early Close and rollback after a
 late duplicate. The [bounded model](../formal/Returning.tla) runs one implicit
 three-row insert with limits of 0–4, repeated Execute, Close, failure and Sync.
-Four negative controls check partial staging, undo at Close, cumulative counts
-and publication after failure.
+Five negative controls check partial staging, undo at Close, cumulative counts,
+publication during Execute and publication after failure.
+
+### Repeated columns and row size
+
+For an unindexed `t(v text)`, consider a Simple Query inserting one 1,310,720-byte
+ASCII literal and returning `v` 1,664 times. The declared Query length is
+1,314,087 bytes, below the 1,073,741,822-byte input limit. One heap column
+passes the width check. The encoded row takes 2,621,455 bytes, and the edit
+with its counter fits a 2,621,624-byte WAL frame (limit 1 GiB). Each field
+fits a signed 32-bit length. Together they require a DataRow length of
+2,181,044,742 bytes, above 2,147,483,647. [Lean](../formal/DataRow.lean)
+checks the arithmetic without allocating the row.
+
+The pinned PostgreSQL 18.7 source under `$ZDB_PG_REGRESS/../..` gives two
+different checkpoints for INSERT VALUES with ordinary text and bigint.
+
+* `FillPortalStore` copies every result to a minimal tuple before the first
+  fetch. `heap_compute_data_size_ext` rejects data over MaxAllocSize
+  (1,073,741,823) with `54000`. When only the aligned header pushes the
+  allocation over that limit, `palloc0` raises `XX000`.
+* `printtup` builds a StringInfo body for each fetched row. Its two-byte
+  count, four-byte lengths (including NULLs) and formatted values must
+  leave room for the trailing NUL. An overflow at this stage gives `54000`
+  only if the row is fetched. The four-byte message length is separate.
+
+These oversized outcomes are derived from source. The [scaled regression](../formal/negative/returning_size.blood.in)
+runs the Blood executor in a private copy with MaxAllocSize set to 255.
+On PostgreSQL 18.7, `pg_column_size(row(v,v))` for 118, 119 and 127 bytes
+of text returns 262, 264 and 287 bytes. Subtracting the eight-byte
+minimal-tuple offset gives 254, 256 and 279. No giant result is generated.
 
 ## 2. Rolling back a change that succeeded before Flush
 

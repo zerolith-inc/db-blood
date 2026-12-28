@@ -36,6 +36,7 @@ Next == (\E n \in 0..4 : Fetch(n)) \/ Close \/ Error \/ Sync
         \/ (state = "done" /\ UNCHANGED vars)
 Spec == Init /\ [][Next]_vars
 
+PrivateUntilSync == [][event' # "sync" => UNCHANGED published]_vars
 WholeBatch == state = "open" => staged = 3
 KeepWrites == [][event' = "close" => UNCHANGED staged]_vars
 Completion == [][event' = "complete" => count' = 3 - position /\ position' = 3]_vars

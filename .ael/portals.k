@@ -138,6 +138,8 @@ ael.Flow("portal_cases") {
         "Interleave bound results, rebind after Close, replace unnamed objects and reuse a statement name while the previous plan is suspended. Repeat across Sync, Simple Query, savepoint rollback, release and transaction end.",
         "On both servers return named columns and * from INSERT VALUES, including duplicates. Check parameter and source metadata, mixed formats and values through explicit Sync and statement Close. A first Execute stages the whole batch before output, even after a lock wait. Only the fetch count contributes to INSERT 0 n. Check a late duplicate and a format error leave no rows, then retry with Simple Query. A Simple Query duplicate in BEGIN leaves Describe portal reporting 25P02.",
         "Reject a missing RETURNING column at Parse, a mismatched result count at Bind and an oversized projection with 54011 at Execute. After Bind, allow a local ADD COLUMN, retain the old portal descriptor and fail Execute with 42804.",
+        "For INSERT VALUES check every projected minimal tuple before returning any rows. Check the DataRow body in the bound formats only when fetched. A size error aborts the unit before publication. Closing a valid portal discards unread output without checking its wire size.",
+        "Use size arithmetic and a reduced allocation bound in a private Blood copy. Reject a repeated column exceeding tuple data capacity with 54000 on the first Execute, including after an earlier valid row. Check header-only overflow, Simple Query rollback, suspended text output failure, binary and mixed formats, NULL lengths and early Close.",
         "Observe INSERT RETURNING effects after early Close and completion. Flush a successful write before a duplicate error, discard queued work through Sync and inspect the recovered session."
     ]
     satisfies = [ref.requirement("postgres_clients"), ref.requirement("session_semantics")]
@@ -150,6 +152,8 @@ impl.Bind(ref.flow("portal_cases")) {
         impl.file("tools/readiness", purpose = "Require the portal schedule count, named counterexamples and complete extended checks on both servers."),
         impl.file("formal/extended_process.py", purpose = "Compare libpq and exact named and unnamed portal frames through Flush and Sync on PostgreSQL and Blood."),
         impl.file("formal/postgres/portals.py", purpose = "Replay ordinary protocol 3.0 operations and compare ordered frames on the disposable PostgreSQL 18.7 socket."),
+        impl.file("formal/DataRow.lean", purpose = "Check that the PostgreSQL body limit implies a representable frame and that a legal input can overflow both limits."),
+        impl.file("formal/negative/returning_size.blood.in", purpose = "Check repeated projections in a private Blood copy with a reduced allocation limit through Simple Query, Execute, Close and Sync."),
         impl.file("formal/Returning.tla", purpose = "Model one implicit three-row INSERT through fetch limits zero to four, Close, failure and Sync."),
         impl.file("formal/Returning.cfg", purpose = "Check that output limits and Close preserve the full write and only a successful Sync publishes it."),
         impl.file("pkg/executor/returning_tests.blood", purpose = "Resume a blocked multi-row INSERT, suspend after one result and drain the remainder without replay."),
