@@ -1,0 +1,145 @@
+namespace catalog
+
+@derive(Copy, Eq, Show)
+pub enum Error { Invalid, Corrupt }
+
+@derive(Eq, Show)
+pub struct Field { name: str, kind: keys.Kind, primary: bool = false, required: bool = false }
+
+@derive(Eq, Show)
+pub struct Index { name: str, column: u64 }
+
+@derive(Eq, Show)
+pub struct Table { name: str, columns: Vec<Field>, indexes: Vec<Index> }
+
+// Never persist the compiler's enum discriminants. These tags also separate
+// index definitions whose comparison bytes could coincide (including NULL).
+priv fn kind_tag(kind: keys.Kind) -> u8 fails { Error } {
+    match kind {
+        .Bigint => 1,
+        .TextC => 2,
+        _ => fail .Invalid,
+    }
+}
+
+priv fn read_kind(tag: u8) -> keys.Kind fails { Error } {
+    match tag {
+        1 => .Bigint,
+        2 => .TextC,
+        _ => fail .Corrupt,
+    }
+}
+
+priv fn valid_name(name: str) -> bool { !name.is_empty() && !name.contains("\0") }
+
+priv fn valid_table(table: Table) -> bool {
+    if !valid_name(table.name) { return false }
+    let fields: std.BTreeSet<str> = std.BTreeSet.new()
+    for field in table.columns {
+        if !valid_name(field.name) || !fields.insert(field.name.clone()) { return false }
+    }
+    let indexes: std.BTreeSet<str> = std.BTreeSet.new()
+    for idx in table.indexes {
+        if idx.column >= table.columns.len() || !valid_name(idx.name) || !indexes.insert(idx.name.clone()) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn put_name(mut out: Vec<u8>, name: str) {
+    out.push_u64_be(name.len())
+    out.push_str(name)
+}
+
+priv fn read_name(mut r: std.bytes.Reader) -> str fails { Error } {
+    let .Some(n) = r.u64_be() else { fail .Corrupt }
+    if n > r.remaining() { fail .Corrupt }
+    let .Some(bytes) = r.take(n) else { fail .Corrupt }
+    let .Ok(name) = try std.text.from_utf8(bytes.to_vec()) else { fail .Corrupt }
+    name
+}
+
+pub fn encode(table: Table) -> Vec<u8> fails { Error } {
+    if !valid_table(table) { fail .Invalid }
+    let out: Vec<u8> = []
+    out.push_str("ZCT1")
+    put_name(mut out, table.name)
+    out.push_u64_be(table.columns.len())
+    for field in table.columns {
+        put_name(mut out, field.name)
+        out.push(kind_tag(field.kind)?)
+        let flags: u8 = if field.primary { 1 } else { 0 }
+        if field.required { flags += 2 }
+        out.push(flags)
+    }
+    out.push_u64_be(table.indexes.len())
+    for idx in table.indexes {
+        put_name(mut out, idx.name)
+        out.push_u64_be(idx.column)
+    }
+    out
+}
+
+pub fn decode(data: Vec<u8>) -> Table fails { Error } {
+    let r = std.bytes.Reader.new(data)
+    let .Some(magic) = r.take(4) else { fail .Corrupt }
+    if !std.bytes.eq(magic, "ZCT1") { fail .Corrupt }
+    let name = read_name(mut r)?
+    let .Some(count) = r.u64_be() else { fail .Corrupt }
+    if count > r.remaining() / 11 { fail .Corrupt }
+    let columns: Vec<Field> = []
+    for _ in 0..count {
+        let field = read_name(mut r)?
+        let .Some(tag) = r.u8() else { fail .Corrupt }
+        let .Some(flags) = r.u8() else { fail .Corrupt }
+        if flags > 3 { fail .Corrupt }
+        columns.push(.{ name: field, kind: read_kind(tag)?, primary: (flags & 1) != 0, required: (flags & 2) != 0 })
+    }
+    let .Some(total) = r.u64_be() else { fail .Corrupt }
+    if total > r.remaining() / 17 { fail .Corrupt }
+    let indexes: Vec<Index> = []
+    for _ in 0..total {
+        let idx = read_name(mut r)?
+        let .Some(column) = r.u64_be() else { fail .Corrupt }
+        indexes.push(.{ name: idx, column })
+    }
+    let table = Table { name, columns, indexes }
+    if !r.is_empty() || !valid_table(table) { fail .Corrupt }
+    table
+}
+
+// Store the arity and kinds at write time. A short payload is corruption,
+// even when the last complete value ends on an older schema boundary.
+pub fn encode_row(table: Table, values: Vec<keys.Value>) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = []
+    out.push_str("ZCR1")
+    out.push_u64_be(table.columns.len())
+    let columns: Vec<keys.Column> = []
+    for field in table.columns {
+        out.push(kind_tag(field.kind)?)
+        columns.push(.{ kind: field.kind })
+    }
+    let .Ok(payload) = try keys.encode(columns, values) else { fail .Invalid }
+    out.push_bytes(payload)
+    out
+}
+
+pub fn decode_row(table: Table, data: Vec<u8>) -> Vec<keys.Value> fails { Error } {
+    let r = std.bytes.Reader.new(data)
+    let .Some(magic) = r.take(4) else { fail .Corrupt }
+    if !std.bytes.eq(magic, "ZCR1") { fail .Corrupt }
+    let .Some(count) = r.u64_be() else { fail .Corrupt }
+    if count > table.columns.len() { fail .Corrupt }
+    let columns: Vec<keys.Column> = []
+    for i in 0..count {
+        let .Some(tag) = r.u8() else { fail .Corrupt }
+        let kind = read_kind(tag)?
+        if kind != table.columns[i].kind { fail .Corrupt }
+        columns.push(.{ kind })
+    }
+    let .Ok(row) = try keys.decode(columns, data[r.pos()..]) else { fail .Corrupt }
+    if row.size != r.remaining() { fail .Corrupt }
+    for _ in count..table.columns.len() { row.values.push(.Null) }
+    row.values
+}
