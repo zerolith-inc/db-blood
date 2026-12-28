@@ -122,3 +122,87 @@ test "ordinary reads before a pending deadline do not advance the commit floor" 
         assert s.query(mut e, 2, "INSERT INTO t VALUES(1)")?.results == [.Command("INSERT 0 1")]
     }
 }
+
+priv layer LostSyncReply: commit.Events {
+    fn reached(stage: str) fails { std.sys.IoError } {
+        if stage == "wal_synced" { fail std.sys.IoError { kind: .Invalid, path: stage.clone() } }
+    }
+}
+
+priv fn create_trial(path: str) needs { std.sys.Fs, commit.Events }
+    fails { std.sys.IoError, commit.Error, branches.Error } {
+    std.sys.Fs.make_dir_all(path)?
+    let db = branches.Database.open(path, .Create, .{ bytes: [1;16] }, .{ bytes: [2;16] })?
+    defer branches.Database.close(move db)
+    let _ = db.request(1, .{ principal: "p" }, "fork",
+        .Fork { branch: 0, at: .Head, name: "trial", ttl: .Some(2) })?
+}
+
+@tag("native")
+test "expiry sync failure during ROLLBACK releases the transaction without publishing staged rows" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        create_trial("data")?
+        {
+            let e = open_engine("data", .Recover)?
+            defer transactions.Engine.close(move e)
+            let s = Session.new(0)
+            assert s.query(mut e, 1, "CREATE TABLE t(k bigint)")?.results == [.Command("CREATE TABLE")]
+            assert s.query(mut e, 2, "BEGIN; INSERT INTO t VALUES(1)")?.state == .InTrans
+            let tx = s.tx
+            let failed = try {
+                provide { LostSyncReply } { let _ = s.query(mut e, 3, "ROLLBACK")? }
+                false
+            } catch { branches.Error.Unavailable => true, _ => ? }
+            assert failed
+            assert s.state == .Idle && s.tx == 0
+            assert (try { e.abort(tx)?; false } catch { transactions.Error.Invalid => true, _ => ? })
+        }
+        std.sim.Disk.crash(0)
+        let e = open_engine("data", .Recover)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let .Rows { rows, .. } = s.query(mut e, 2, "SELECT * FROM t")?.results[0] else { fail NotFound {} }
+        assert rows.is_empty()
+        assert (try { e.check_live(1, 2)?; false } catch { branches.Error.Invalid => true, _ => ? })
+    }
+}
+
+@tag("native")
+test "expiry on a fenced store cannot strand a failed block at ROLLBACK or COMMIT" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        for sql in ["ROLLBACK", "COMMIT"] {
+            create_trial(sql)?
+            let e = open_engine(sql, .Recover)?
+            defer transactions.Engine.close(move e)
+            let s = Session.new(0)
+            let failed = try {
+                provide { LostSyncReply } { let _ = s.query(mut e, 2, "BEGIN; CREATE TABLE hidden(k bigint)")? }
+                false
+            } catch { commit.Error.Unknown => true, _ => ? }
+            assert failed && s.state == .InError
+            assert (try { let _ = s.query(mut e, 3, sql)?; false } catch { branches.Error.Unavailable => true, _ => ? })
+            assert s.state == .Idle && s.tx == 0
+        }
+    }
+}
+
+@tag("native")
+test "expiry sync failure on resume clears the wait and aborts the block" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        create_trial("data")?
+        let e = open_engine("data", .Recover)?
+        defer transactions.Engine.close(move e)
+        let a = Session.new(0)
+        let b = Session.new(0)
+        let _ = a.query(mut e, 1, "CREATE TABLE t(k bigint PRIMARY KEY); INSERT INTO t VALUES(1)")?
+        assert a.query(mut e, 2, "BEGIN; DELETE FROM t")?.state == .InTrans
+        assert b.query(mut e, 2, "BEGIN; DELETE FROM t")?.waiting
+        let failed = try {
+            provide { LostSyncReply } { let _ = b.resume(mut e, 3)? }
+            false
+        } catch { branches.Error.Unavailable => true, _ => ? }
+        assert failed
+        assert b.state == .Idle && b.tx == 0 && b.pending.is_none()
+        a.disconnect(mut e)?
+    }
+}
