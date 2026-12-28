@@ -86,13 +86,17 @@ Restore == /\ probe = "deferred" /\ Release /\ holder' = "commit"
 Held == /\ probe = "deferred" /\ Release /\ holder' = "commit"
         /\ probe' = "held" /\ UNCHANGED free
 Standby == /\ probe \in {"held","deferred"} /\ Cancel
-           /\ probe' = "served" /\ UNCHANGED free
+           /\ probe' = "served" /\ free' \in {free, free + 1}
+\* A limit cut may put the startup fd above the soft limit. Its
+\* close then adds no usable slot. Only replenish from surplus.
+Refill == /\ probe = "served" /\ free > 1
+          /\ free' = free - 1 /\ UNCHANGED <<probe, query>>
 Stall == /\ probe = "received" /\ probe' = "expired"
          /\ UNCHANGED <<free, query>>
 Pending == Full \/ probe \in {"prior","received","expired","behind","ordinary","backlog","deferred","recovered","restored","held"}
 Deliver == /\ Pending /\ Cancel /\ probe \notin {"held","deferred"}
            /\ probe' = "closed" /\ free' = IF probe \in {"backlog","recovered","restored"} THEN free ELSE free + 1
-NextProbe == Observe \/ Reopen \/ Boundary \/ Discard \/ Accept \/ Classify \/ Handoff \/ Ordinary \/ During \/ Defer \/ Recover \/ Restore \/ Held \/ Standby \/ Stall \/ Deliver
+NextProbe == Refill \/ Observe \/ Reopen \/ Boundary \/ Discard \/ Accept \/ Classify \/ Handoff \/ Ordinary \/ During \/ Defer \/ Recover \/ Restore \/ Held \/ Standby \/ Stall \/ Deliver
 Reserve == /\ IF Full THEN free = 0 ELSE free >= 1
            /\ (probe \notin {"startup","served"} /\ ~Pending => free >= 2)
            /\ (probe = "startup" => ENABLED (NextProbe /\ probe' = "closed"))

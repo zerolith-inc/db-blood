@@ -97,6 +97,7 @@ def check_wal_slot(proc):
     used = {int(fd) for fd in os.listdir(f"/proc/{proc.pid}/fd")}
     if limit - sum(fd < limit for fd in used) != 1:
         raise AssertionError(("expected one free WAL descriptor", limit, used))
+    return next(fd for fd in range(limit) if fd not in used)
 
 
 def reserve_for_commit(proc, conn, port):
@@ -283,7 +284,7 @@ def negotiate(sock):
         raise AssertionError("missing startup negotiation")
 
 
-def cancel_across_stall(proc, waiter, *, holder=None, queued_port=None, early=None, reset=False):
+def cancel_across_stall(proc, waiter, *, holder=None, queued_port=None, early=None, reset=False, lower=False):
     # Freeze the loop in place of a long synchronous SQL statement.
     cancel = waiter.pgconn.cancel_conn()
     poll = psycopg.pq.PollingStatus
@@ -295,6 +296,13 @@ def cancel_across_stall(proc, waiter, *, holder=None, queued_port=None, early=No
                 sock = stack.enter_context(socket.socket(fileno=os.dup(cancel.socket)))
                 sock.settimeout(3)
                 negotiate(sock)
+                if lower:
+                    # Keep the WAL hole below the soft limit but exclude
+                    # the accepted socket. Closing it cannot add capacity.
+                    spare = check_wal_slot(proc)
+                    _, hard = resource.prlimit(proc.pid, resource.RLIMIT_NOFILE)
+                    resource.prlimit(proc.pid, resource.RLIMIT_NOFILE, (spare + 1, hard))
+                    check_wal_slot(proc)
             proc.send_signal(signal.SIGSTOP)
             try:
                 if not os.WIFSTOPPED(os.waitpid(proc.pid, os.WUNTRACED)[1]):
@@ -512,7 +520,7 @@ def cancel_at_release(executable, root, case, waiter_first):
             cancel_before_next(proc, holder, waiter, observer, dsn)
             return
         if case not in ("ordinary", "restore", "full"):
-            stack.enter_context(free_descriptors(proc, 1 if case == "reset" else 2))
+            stack.enter_context(free_descriptors(proc, 1 if case in ("reset", "refill") else 2))
         if case == "during":
             query(holder, "CREATE TABLE work(i bigint PRIMARY KEY)", [{"tag": "CREATE TABLE"}])
         query(holder, "BEGIN; UPDATE items SET label='holder' WHERE id=2",
@@ -545,6 +553,12 @@ def cancel_at_release(executable, root, case, waiter_first):
                     raise AssertionError("listener did not defer at zero capacity")
             holder.pgconn.send_query(b"COMMIT")
             cancel_eof(cancel)
+        elif case == "refill":
+            cancel_across_stall(proc, waiter, lower=True)
+            completion(waiter, [{"error": "57014"}], "IDLE")
+            check_wal_slot(proc)
+            query(holder, "COMMIT", tags)
+            return
         elif case == "reset":
             cancel_across_stall(proc, waiter, holder=holder, reset=True)
         elif case == "queued":
@@ -781,9 +795,14 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as root:
         configure(Path(root))
         lifecycle(executable, Path(root))
+        for order in (True, False):
+            cancel_at_release(executable, Path(root), "refill", order)
+            with running(executable, Path(root) / f"refill-{order}", free_port()) as (_, conn):
+                query(conn, client["SELECT"], [dict(client["BASE"], rows=[["1", "base"], ["2", "holder"]])])
         for case in ("during", "queued", "ordinary", "reset", "restore", "full", "held", "boundary", "boundary_full"):
             for waiter_first in (True, False):
                 cancel_at_release(executable, Path(root), case, waiter_first)
     print("M6 Query boundary: PostgreSQL 18.7 and both local connection orders checked.")
+    print("M6 WAL reserve: commit after lower descriptor limit during cancellation recovered in both orders.")
     print("M6 deferred cancellation: zero free descriptors, independent read and next commit in both orders.")
     print("M6 local process: startup, exclusion, cancel, descriptor recovery, disconnect, SIGTERM, SIGKILL and damaged store checked.")
