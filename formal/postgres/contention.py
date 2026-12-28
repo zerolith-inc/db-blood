@@ -349,6 +349,32 @@ class Contention(unittest.TestCase):
         self.finish(d)
         self.final(INITIAL)
 
+    def test_row_holder_recheck(self):
+        a, b, c = self.a, self.b, self.c
+        for conn in (a, b, c):
+            conn.execute("BEGIN")
+        share = "SELECT v FROM accounts WHERE id=1 FOR SHARE"
+        self.assertEqual(result(a, share), [(10,)])
+        b.execute("UPDATE accounts SET v=22 WHERE id=2")
+        second = self.waiting(b, "SELECT v FROM accounts WHERE id=1 FOR UPDATE", a)
+        self.assertEqual(result(c, share), [(10,)])
+        third = self.waiting(c, "UPDATE accounts SET v=24 WHERE id=2", b)
+        self.edge(b, a, second)
+        self.finish(a)
+        self.edge(b, c, second)
+        outcomes = [future.result(timeout=8) for future in (second, third)]
+        self.assertEqual(outcomes.count("40P01"), 1)
+        if outcomes[0] == "40P01":
+            self.failed(b)
+            self.assertEqual(third.result(), "UPDATE 1")
+            self.finish(c)
+            self.final([(1, 10), (2, 24)])
+        else:
+            self.failed(c)
+            self.assertEqual(second.result(), [(10,)])
+            self.finish(b)
+            self.final([(1, 10), (2, 22)])
+
     def test_tuple_wait_chain(self):
         a, b, c, d = self.a, self.b, self.c, self.session()
         lock = "SELECT v FROM accounts WHERE id=1 FOR UPDATE"
