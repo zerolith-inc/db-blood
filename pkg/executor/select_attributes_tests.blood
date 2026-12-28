@@ -1,0 +1,71 @@
+namespace executor
+
+// PostgreSQL 18.7, both autocommit and default_transaction_read_only=on.
+// OIDs vary by cluster. Compare each relation against its own regclass.
+priv fn check_select_attributes(mut e: transactions.Engine, mut s: Session, now: u64, oid: str, other: str,
+    expected: Vec<Vec<Option<str>>>)
+    needs { std.sys.Fs, commit.Events, parser.PgQuery, Pglz, std.r#test.Asserts }
+    fails { std.NotFound, std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
+    for (sql, code, position) in [
+        ("SELECT * FROM t WHERE ctid=1", "42883", 27i32),
+        ("SELECT * FROM t ORDER BY xmin", "42883", 26),
+        ("SELECT * FROM t ORDER BY cmax", "42883", 26),
+        ("SELECT * FROM t WHERE cmin=1", "42883", 27),
+        ("SELECT * FROM t WHERE xmin='08'", "22P02", 28),
+        ("SELECT * FROM t WHERE ctid='x'", "22P02", 28),
+        ("SELECT * FROM t WHERE tableoid='bad'", "22P02", 32),
+        ("SELECT * FROM t WHERE tableoid='4294967296'", "22003", 32),
+        ("SELECT * FROM t WHERE tableoid=4294967296", "22003", 0),
+        ("SELECT * FROM t WHERE tableoid=4294967296 ORDER BY missing", "42703", 52),
+        ("SELECT * FROM t WHERE tableoid=4294967296 ORDER BY xmin", "42883", 52),
+        ("SELECT * FROM t WHERE tableoid=9223372036854775808", "42883", 31),
+        ("SELECT * FROM t WHERE xmin=1 ORDER BY cmin", "42883", 39),
+        ("SELECT * FROM t WHERE ctid='(0,1)' ORDER BY missing", "42703", 45),
+        ("SELECT * FROM t WHERE oid=1", "42703", 23),
+    ] {
+        let reply = s.query(mut e, now, sql)?
+        assert reply.state is .Idle && !reply.waiting
+        assert reply.results == [.Failure(.{ code: code.clone(), position })]
+    }
+    for predicate in ["tableoid=NULL", "ctid=NULL", "xmin=NULL", "cmax=NULL", "tableoid=-1", "tableoid=$other"] {
+        let reply = s.query(mut e, now, "SELECT * FROM t WHERE $predicate")?
+        assert reply.results[0] is .Rows { tag: "SELECT 0", rows: empty, .. } && empty.is_empty()
+    }
+    for value in [oid.clone(), "'$oid'"] {
+        let reply = s.query(mut e, now, "SELECT * FROM t WHERE tableoid=$value ORDER BY k")?
+        let .Rows { rows, .. } = reply.results[0] else { fail NotFound {} }
+        assert rows == expected
+    }
+    let result = s.query(mut e, now, "SELECT * FROM t ORDER BY tableoid")?
+    let .Rows { tag: "SELECT 2", rows, .. } = result.results[0] else { fail NotFound {} }
+    // Both rows have the same ordering key.
+    assert rows == expected || rows == [expected[1].clone(), expected[0].clone()]
+}
+
+@tag("native")
+test "plain SELECT resolves system attributes at the live and historical catalog cuts" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let live = Session.new(0)
+        let seed = "CREATE TABLE u(k bigint); CREATE TABLE t(k bigint); INSERT INTO t VALUES(7),(4)"
+        assert live.query(mut e, 1, seed)?.results == [.Command("CREATE TABLE"), .Command("CREATE TABLE"), .Command("INSERT 0 2")]
+        let ids = live.query(mut e, 1, "SELECT 't'::regclass::oid AS a, 'u'::regclass::oid AS b")?
+        let .Rows { rows, .. } = ids.results[0] else { fail NotFound {} }
+        let .Some(oid) = rows[0][0] else { fail NotFound {} }
+        let .Some(other) = rows[0][1] else { fail NotFound {} }
+        assert oid != other
+        let view = Session.historical(mut e, 1, .Branch { id: 0, at: .Head })?
+        let original: Vec<Vec<Option<str>>> = [[.Some("4")], [.Some("7")]]
+        check_select_attributes(mut e, mut live, 1, oid, other, original)?
+        assert live.query(mut e, 2, "ALTER TABLE t ADD \"XMIN\" bigint")?.results == [.Command("ALTER TABLE")]
+        check_select_attributes(mut e, mut view, 2, oid, other, original)?
+        live.describe_sources()
+        check_select_attributes(mut e, mut live, 2, oid, other, [[.Some("4"), .None], [.Some("7"), .None]])?
+        let quoted = "SELECT * FROM t WHERE \"XMIN\"=1"
+        assert live.query(mut e, 2, quoted)?.results[0] is .Rows { tag: "SELECT 0", .. }
+        assert view.query(mut e, 2, quoted)?.results == [.Failure(.{ code: "42703", position: 23 })]
+        view.disconnect(mut e)?
+    }
+}

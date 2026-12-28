@@ -22,40 +22,54 @@ priv fn system_reference(table: catalog.Table, name: str) -> Option<SystemType> 
     .None
 }
 
-priv fn analyze_filter(table: catalog.Table, predicate: Option<parser.Equality>, at: parser.Locations,
-    mut params: Parameters, read_only_command: bool) -> Option<Diagnostic> fails { Diagnostic } {
-    let .Some(filter) = predicate else { return .None }
-    let .Some(kind) = system_reference(table, filter.column) else {
-        let _ = resolve_filter(table, predicate, at, mut params)?
-        return .None
-    }
-    if !read_only_command || kind is .WholeRow {
-        let _ = resolve_filter(table, predicate, at, mut params)?
-        return .None
-    }
+// Analysis can finish before any row access. An int8-to-oid cast
+// is evaluated only after ORDER BY, lock targets and assignments resolve.
+priv enum Filter { Rows(RowFilter), TableOid(u32), TupleAttribute, OidOverflow }
+
+priv fn analyze_filter(table: catalog.Table, predicate: Option<parser.Equality>, at: parser.Locations, mut params: Parameters)
+    -> Filter fails { Diagnostic } {
+    let .Some(filter) = predicate else { return .Rows(.All) }
+    let .Some(kind) = system_reference(table, filter.column) else { return .Rows(stored_filter(table, predicate, at, mut params)?) }
+    if kind is .WholeRow { return .Rows(stored_filter(table, predicate, at, mut params)?) }
     numeric_input(filter.value, at.operand)?
     match filter.value {
         .Parameter(_) => fail Diagnostic { code: "0A000", position: at.operand },
-        .Null => {},
+        .Null => return .Rows(.Never),
         .String(text) => {
             if kind is .Tid {
                 if !valid_tid(text) { fail Diagnostic { code: "22P02", position: at.operand } }
             } else {
                 let n = unsigned_input(std.bytes.trim_ascii(text), true, at.operand)?
                 if !fits_system_id(n) { fail Diagnostic { code: "22003", position: at.operand } }
+                if kind is .Oid { return .TableOid(n.to_u32()) }
             }
         },
         .Integer(n) => {
             let int4 = n >= std.i32.MIN.to_i64() && n <= std.i32.MAX.to_i64()
             if kind is .Oid {
-                if !int4 && (n < 0 || n > std.u32.MAX.to_i64()) { return .Some(.{ code: "22003" }) }
+                if !int4 && (n < 0 || n > std.u32.MAX.to_i64()) { return .OidOverflow }
+                return .TableOid(n.to_u32())
             } else if !(kind is .Xid && int4) {
                 fail Diagnostic { code: "42883", position: at.comparison }
             }
         },
         .WideInteger(_) => fail Diagnostic { code: "42883", position: at.comparison },
     }
-    .None
+    .TupleAttribute
+}
+
+@derive(Copy)
+priv enum SortKey { Constant, Column(u64), WholeRow, Tid }
+
+priv fn analyze_order(table: catalog.Table, order: Option<str>, at: parser.Locations)
+    -> SortKey fails { Diagnostic } {
+    let .Some(field) = order else { return .Constant }
+    let .Some(kind) = system_reference(table, field) else { return .Column(column(table, field, at.ordering)?) }
+    if !system_sortable(kind) { fail Diagnostic { code: "42883", position: at.ordering } }
+    if kind is .WholeRow { return .WholeRow }
+    if kind is .Tid { return .Tid }
+    // Every row in this single-relation SELECT has the same tableoid.
+    .Constant
 }
 
 // PostgreSQL uint32in_subr accepts both zero- and sign-extended values
