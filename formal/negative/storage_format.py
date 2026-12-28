@@ -99,6 +99,21 @@ def check(binary, kv, root):
         rejection(binary, root, old)
         rejection(binary, root, a | old)
         valid = (1).to_bytes(8, "little") + b"keep"
+        wal = keys["db/log-0/wal"]
+        repairable = a | {wal: a[wal] + b"ZW", "db.v2/run2-3-1": valid}
+        # Even a file named for the little-endian ID at its start can be
+        # a complete legacy record. Never collect it as an abandoned run.
+        for value in old.values():
+            run_id = int.from_bytes(value[:8], "little")
+            rejection(binary, root, repairable | {f"db.v2/run2-1-{run_id}": value})
+        rejection(binary, root, repairable | {"db.v2/" + k: v for k, v in old.items()})
+        rejection(binary, root, repairable | {
+            "db.v2/head": old["db/log-0/head"], "db.v2/wal": old["db/log-0/wal"],
+        })
+        for key, value in old.items():
+            rejection(binary, root, repairable | {"db.v2/" + Path(key).name: value})
+        for key in ("log2-01", "log2-+1", "log2-retired"):
+            rejection(binary, root, repairable | {"db.v2/" + key + "/wal.v2": a[wal]})
         for name in ("run2-0-1", "run2-1-1"):
             rejection(binary, root, a | {"db.v2/" + name: old["db/log-0/wal"]})
         for name in ("run2-0-1", "run2-01-1", "run2-1-01", "run2-1-2"):
