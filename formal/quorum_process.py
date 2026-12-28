@@ -142,6 +142,9 @@ def failed_head(stack, root, traffic):
         saved.rename(head)
     require(decision, "unknown")
     require(one.send(decision), "unknown")
+    # The deciding member cannot promise a new result until it recovers.
+    # Its explicit refusal must leave the original leader available to retry.
+    require(one.serve("publish " + vote, three), ("unavailable", "unavailable"))
     three = restart(stack, root, three, traffic)
     require(three.send("publication"), "2")
     denied(one.serve("fresh", three)[0])
