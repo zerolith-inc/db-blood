@@ -9,6 +9,10 @@ import shutil
 ROOT = Path(__file__).resolve().parents[1]
 # Model, changed expression, replacement, required original detector.
 RULES = [
+    ("ProtectedAdmission", "Branch(s) # Branch(last)", "s # last", "FairShare"),
+    ("ProtectedAdmission", r"StartWork == /\ queued = {}", r"StartWork == /\ TRUE", "Priority"),
+    ("ProtectedAdmission", r"Recover == /\ recovery", r'Recover == /\ active = "" /\ recovery', "Reserve"),
+    ("ProtectedAdmission", r"Cancel == /\ work", r'Cancel == /\ active = "" /\ work', "Reserve"),
     ("SimpleWait", 'IF free >= 2 THEN', 'IF free >= 2 /\\ probe # "fresh" THEN', "Admission"),
     ("SimpleWait", r"Finish \/ Eof", "Finish", "FrameOrder"),
     ("SimpleWait", 'Eof == /\\ probe = "partial"', 'Eof == /\\ probe \\in {"partial","buffered"}', "FrameOrder"),
@@ -252,7 +256,7 @@ def reject_other_rules():
 
 
 if __name__ == "__main__":
-    if len(RULES) != 131 or len({r[0] for r in RULES}) != 22:
+    if len(RULES) != 135 or len({r[0] for r in RULES}) != 23:
         raise AssertionError("missing TLC mutation")
     for rule in RULES:
         reject_tla(*rule)
