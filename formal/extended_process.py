@@ -584,6 +584,61 @@ def result_formats(exchange, run, observer):
     exchange(run(sql) + sync, parsed, bound, columns(0, 0), *result(text), idle)
 
 
+def mixed_boundaries(exchange, observer, oid, reference):
+    parsed, bound, complete = wire["PARSED"], wire["BOUND"], wire["complete"]
+    flush, sync = wire["message"](b"H"), wire["message"](b"S")
+    idle, active, failed = (b"Z", b"I"), (b"Z", b"T"), (b"Z", b"E")
+
+    def query(sql):
+        return wire["message"](b"Q", wire["string"](sql))
+
+    def run(sql):
+        return wire["parse"]("", sql) + wire["bind"]("", "") + wire["execute"]("")
+
+    insert = "INSERT INTO cycles VALUES(4)"
+    lookup = "SELECT * FROM cycles WHERE k=4"
+    absent = dict(tag="SELECT 0", fields=FIELDS, rows=[])
+    selected = frames["columns"](oid), complete("SELECT 0")
+    exchange(wire["close"](b"P", "") + flush, wire["CLOSED"])
+    exchange(query(lookup), *selected, idle)
+    exchange(sync, idle)
+
+    for end, abort in [("COMMIT", False), ("ROLLBACK", False), ("COMMIT", True)]:
+        exchange(query("BEGIN"), complete("BEGIN"), active)
+        if abort:
+            exchange(query("SELECT * FROM nowhere"), (b"E", [b"C42P01", b"P15"]), failed)
+        exchange(run(end) + flush, parsed, bound, complete("ROLLBACK" if abort else end))
+        exchange(query(insert), complete("INSERT 0 1"), idle)
+        # The Simple Query must publish before the client even sends Sync.
+        execute(observer, lookup, dict(tag="SELECT 1", fields=FIELDS, rows=[["4", None]]))
+        exchange(sync, idle)
+        exchange(run("DELETE FROM cycles WHERE k=4") + sync, parsed, bound, complete("DELETE 1"), idle)
+        execute(observer, lookup, absent)
+
+    for sql, expected in [(lookup, selected), ("", [(b"I", b"")])]:
+        exchange(query("BEGIN"), complete("BEGIN"), active)
+        exchange(run("ROLLBACK") + flush, parsed, bound, complete("ROLLBACK"))
+        exchange(query(sql) + sync, *expected, idle, idle)
+
+    # A new implicit Execute after transaction end needs its own Sync.
+    exchange(query("BEGIN"), complete("BEGIN"), active)
+    exchange(run("COMMIT") + flush, parsed, bound, complete("COMMIT"))
+    exchange(run(insert) + flush, parsed, bound, complete("INSERT 0 1"))
+    execute(observer, lookup, absent)
+    switch = query("INSERT INTO cycles VALUES(5)") + sync
+    if reference:
+        # PostgreSQL 18.7 leaves the transaction in STARTED and fails the next Parse.
+        exchange(switch, complete("INSERT 0 1"), active, idle)
+        execute(observer, lookup, absent)
+        execute(observer, "SELECT * FROM cycles WHERE k=5", absent)
+        exchange(run(insert) + sync, (b"E", [b"CXX000"]), idle)
+    else:
+        exchange(switch, (b"E", [b"C0A000"]), idle)
+    execute(observer, "SELECT * FROM cycles WHERE k=5", absent)
+    execute(observer, lookup, absent)
+    exchange(run(lookup) + sync, parsed, bound, complete("SELECT 0"), idle)
+
+
 def mixed_settings(exchange, run, observer):
     startup = local["startup"]
     status, complete = startup["status"], wire["complete"]
@@ -708,7 +763,7 @@ def metadata_rebind(exchange, observer):
              parsed, bound, fields("published"), complete("SELECT 0"), idle)
 
 
-def transcript(conn, observer, oid, server):
+def transcript(conn, observer, oid, reference):
     # Split Describe / Execute / Sync with Flush. Reading the next response
     # also detects a premature ReadyForQuery or duplicate RowDescription.
     parse, bind, describe, execute_portal = (wire[k] for k in ("parse", "bind", "describe", "execute"))
@@ -732,7 +787,7 @@ def transcript(conn, observer, oid, server):
 
         exchange(portal(SELECT) + flush, parsed, bound, frames["columns"](oid))
         exchange(execute_portal("") + sync, row(b"1", None), row(b"2", b""), complete("SELECT 2"), idle)
-        reject_mutations(exchange, observer, server)
+        reject_mutations(exchange, observer, "PostgreSQL 18.7" if reference else "Blood")
         insert = run("INSERT INTO cycles VALUES(3,'猫')")
         exchange(insert + flush, parsed, bound, no_data, complete("INSERT 0 1"))
         readback(observer, BASE)
@@ -765,6 +820,7 @@ def transcript(conn, observer, oid, server):
         check("distinct relation origins", len({oid, rebound, vals}), 3)
         check("nonzero parameter relation", bool(vals), True)
         failed_portal(exchange, run, observer)
+        mixed_boundaries(exchange, observer, oid, reference)
         mixed_settings(exchange, run, observer)
         metadata_rebind(exchange, observer)
         portal_lifetime(exchange, observer)
@@ -831,7 +887,7 @@ def scenario(dsn, reference):
         try:
             check("connection", conn.status, pq.ConnStatus.OK)
             check("protocol", conn.full_protocol_version, 30000)
-            transcript(conn, observer, oid, "PostgreSQL 18.7" if reference else "Blood")
+            transcript(conn, observer, oid, reference)
         finally:
             conn.finish()
         readback(observer, BASE + [["3", "猫"]])

@@ -204,6 +204,15 @@ locking SELECT returns it at Bind. Reusing a branch or snapshot name cannot
 restore access through the retired ID. Even a drained portal rejects Execute.
 A fresh ROLLBACK can still run after failure.
 
+After Close on an idle connection or an extended COMMIT or ROLLBACK,
+a Simple Query before Sync returns its own idle ReadyForQuery. This includes
+COMMIT completing as ROLLBACK in a failed block. A new Simple Query INSERT
+is visible to another session before Sync, which returns idle again.
+If a new implicit INSERT is pending, Blood rejects the switch with `0A000`
+and discards work through Sync. PostgreSQL 18.7 reports T then I for a
+second INSERT via Simple Query and fails the next Parse with `XX000`.
+Neither server publishes either row in this case.
+
 When extended queries follow Simple Query `SET application_name`, warnings
 immediately precede the corresponding command completion. After ROLLBACK or
 an explicit transaction error at Parse, Bind or Execute, the server reports
