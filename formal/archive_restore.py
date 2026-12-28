@@ -1,11 +1,17 @@
 """M7: restore a selected range of real Blood journal files after source disk loss.
 
-The archive and published byte ranges are fixtures. Only local replay, locking,
-reopening and the logical observations below are exercised on the product.
+Publication selection and transport are fixtures. Exercise host restore and
+ordinary local recovery independently on the same archived journal.
 """
 from itertools import product
 from pathlib import Path
+import fcntl
+import hashlib
+import os
 import re
+import select
+import signal
+import struct
 import runpy
 import shutil
 import subprocess
@@ -133,6 +139,125 @@ def damage(root, files, points):
     return checked
 
 
+def publication(store, files, point):
+    # Selection and object transport are fixtures. Supply the *whole* WAL.
+    # The publication binds run objects in the checkpoint directory's order.
+    head, end = point
+    manifest = files[Path("current")]
+    runs = [Path(f"run-{origin}-{key}") for origin, key, _, _ in
+            struct.iter_unpack("<QQQI", manifest[52:-4])]
+    refs = []
+    for name in [Path("current"), HEAD, WAL, *runs]:
+        path = store / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        data = head if name == HEAD else files[name]
+        path.write_bytes(data)
+        refs.append((path, hashlib.sha256(data[:end] if name == WAL else data).hexdigest()))
+    return refs
+
+
+def request(target, refs, position, end, stop="-", generation=1, tenant=1, database=2):
+    return [sys.argv[1], target, "archive", stop, str(tenant), str(database), str(generation),
+            str(position), str(end), *(arg for pair in refs for arg in pair)]
+
+
+def refused(command):
+    p = subprocess.run(command, capture_output=True, text=True, timeout=10)
+    compare("refuse restore", (p.returncode, p.stdout), (1, "refused\n"))
+
+
+def host_cases(root, files, points, plans):
+    for position, stop in sorted(plans):
+        work = root / f"host-{position}-{stop}"
+        refs = publication(work / "objects", files, points[position])
+        before = contents(work / "objects")
+        head, end = points[position]
+        target = work / "target"
+        target.mkdir(mode=0o700)
+        if stop != "-":
+            command = request(target, refs, position, end, stop)
+            with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+                try:
+                    if not select.select([child.stdout], [], [], 10)[0] or child.stdout.read1() != b"paused\n":
+                        raise AssertionError(("archive", stop))
+                    compare("early publication", (target / "db").exists(), False)
+                    fd = os.open(target, os.O_RDONLY | os.O_DIRECTORY)
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        raise AssertionError("restore did not lock its target")
+                    except BlockingIOError:
+                        pass
+                    finally:
+                        os.close(fd)
+                    invoke(target / "db", "inspect")
+                    refused(request(target, refs, position, end))
+                finally:
+                    child.kill()
+                    child.wait(timeout=10)
+                compare(stop, child.returncode, -signal.SIGKILL)
+            compare("interrupted publication", (target / "db").exists(), False)
+            target = work / "retry"
+            target.mkdir(mode=0o700)
+        command = request(target, refs, position, end)
+        p = subprocess.run(command, capture_output=True, text=True, timeout=10)
+        compare("reported restore position", (p.returncode, p.stdout), (0, f"restored {position}\n"))
+        expected = files | {HEAD: head, WAL: files[WAL][:end]}
+        compare("published bytes", contents(target / "db"), expected)
+        refused(command)
+        compare("preserve target", contents(target / "db"), expected)
+        restored(target / "db", position)
+        compare("preserve archive", contents(work / "objects"), before)
+
+
+def host_faults(root, files, points):
+    store = root / "objects"
+    refs = publication(store, files, points[12])
+    end = points[12][1]
+    checked = 0
+
+    def reject(objects=refs, position=12, extent=end, **ids):
+        nonlocal checked
+        target = root / f"rejected-{checked}"
+        target.mkdir(mode=0o700)
+        before = contents(store)
+        refused(request(target, objects, position, extent, **ids))
+        compare("unpublished", (target / "db").exists(), False)
+        compare("preserve inputs", contents(store), before)
+        checked += 1
+
+    occupied = root / "occupied"
+    occupied.mkdir(mode=0o700)
+    (occupied / "unrelated").write_bytes(b"keep")
+    refused(request(occupied, refs, 12, end))
+    compare("preserve unrelated target", contents(occupied), {Path("unrelated"): b"keep"})
+    reject(tenant=3)
+    reject(database=3)
+    reject(generation=2)
+    reject(position=11)
+    reject(position=13)
+    reject(extent=2**64 - 1)
+    # Even a digest matching the supplied extent cannot replace head evidence.
+    for size in (points[11][1], end + 1, len(files[WAL])):
+        wal = (store / WAL, hashlib.sha256(files[WAL][:size]).hexdigest())
+        reject([*refs[:2], wal, *refs[3:]], extent=size)
+    reject(refs[:-1])
+    reject(refs + refs[-1:])
+    reject([*refs[:3], *reversed(refs[3:])])
+    for i, (path, _) in enumerate(refs):
+        data = path.read_bytes()
+        path.unlink()
+        reject()
+        path.write_bytes(data)
+        # Valid internal checksums are not sufficient for a different object.
+        reject([*refs[:i], (path, "0" * 64), *refs[i + 1:]])
+        size = end if path == store / WAL else len(data)
+        corrupt = data[:size - 1] + bytes([data[size - 1] ^ 1])
+        path.write_bytes(corrupt)
+        reject([*refs[:i], (path, hashlib.sha256(corrupt).hexdigest()), *refs[i + 1:]])
+        path.write_bytes(data)
+    return checked
+
+
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
     plans = schedules(root)
@@ -148,5 +273,8 @@ with tempfile.TemporaryDirectory() as tmp:
     damaged = damage(root, files, points)
     compare("reached", (kills, damaged), (4, 4))
     controls(root, files, points)
+    host_cases(root, files, points, plans)
+    rejected = host_faults(root, files, points)
+    print(f"Host restore: {len(plans)} schedules, {kills} process kills, {rejected} rejected publications.")
     print(f"ArchiveRestore: {len(plans)} TLC schedules, {kills} process kills, {damaged} damaged inputs, "
           "early admission, surplus replay and silent fallback rejected.")
