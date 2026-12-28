@@ -54,8 +54,7 @@ priv fn check_request(actor: Actor, request_id: str, action: Action, now: u64, p
     }
 }
 
-// Top-level names live in the shared namespace. Resolve a nested
-// destination by its immutable parent before consulting name occupancy.
+// Resolve a nested destination by immutable parent before testing occupancy.
 priv fn destination(c: Catalog, parent_id: Option<u64>, now: u64) -> Option<u64> {
     let .Some(parent) = parent_id else { return .Some(0) }
     let .Ok(i) = try find_root(c.live, parent) else { return .None }
@@ -89,7 +88,14 @@ priv fn decide(c: Catalog, action: Action, now: u64, parent_id: Option<u64>) -> 
         },
         .Restore { pin, name, ttl } => {
             let .Ok(i) = try find_root(c.pins, pin) else { return .Missing }
-            if destination(c, parent_id, now) != .Some(c.pins[i].scope) { return .Missing }
+            let scope = c.pins[i].scope
+            if parent_id.is_none() && scope != 0 {
+                // The last branch may have retired while its pin remained.
+                // Only then can the pin supply the scope of a new root.
+                for root in c.live {
+                    if root.scope == scope && !expired(root, now) { return .Missing }
+                }
+            } else if destination(c, parent_id, now) != .Some(scope) { return .Missing }
             if (try free_name(c.live, std.bytes.of_str(name), parent_id)) is .Err(_) { return .Occupied }
             .Created { source: c.pins[i].cut, expires_at: deadline(now, ttl)? }
         },
@@ -149,18 +155,24 @@ priv fn effect(item: Receipt) -> Option<Edit> fails { Error } {
     }
 }
 
+priv fn receipt_index(receipts: Vec<Receipt>, id: u64) -> Option<u64> {
+    let i = receipts.view_of().partition_point { row => row.version < id }
+    if i == receipts.len() || receipts[i].version != id { return .None }
+    .Some(i)
+}
+
 // Receipts survive compaction and name reuse. Follow strictly older
 // authority IDs, even if the parent has retired. A raw KV fixture has
 // no managed creation and belongs to the shared scope.
 priv fn scope_of(receipts: Vec<Receipt>, target: u64) -> u64 fails { Error } {
     let id = target
     while id != 0 {
-        let i = receipts.view_of().partition_point { row => row.version < id }
-        if i == receipts.len() || receipts[i].version != id { return 0 }
+        let .Some(i) = receipt_index(receipts, id) else { return 0 }
         let row = receipts[i]
         let next = match row.action {
             .Template { .. } => return id,
-            .Fork { .. } | .Restore { .. } => row.parent_id ?? 0,
+            .Fork { .. } => row.parent_id ?? 0,
+            .Restore { pin, .. } => row.parent_id ?? pin,
             .Pin { branch, .. } => branch,
             _ => fail .Invalid,
         }
@@ -251,6 +263,18 @@ priv fn retire_due(mut db: Database, now: u64, through: u64) -> u64
     due.len()
 }
 
+// Compaction keeps the original predecessor of every retained fork.
+// A managed pin's decision also survives release, unlike a raw KV pin.
+priv fn valid_restore(c: Catalog, version: u64, pin: u64, source: u64) -> bool {
+    if source >= pin || pin >= version { return false }
+    if receipt_index(c.receipts, pin) is .Some(i) && c.receipts[i].outcome != .Pinned(source) { return false }
+    let i = node_index(c, version)
+    if i == c.nodes.len() || c.nodes[i].id != version { return true }
+    if c.nodes[i].branch != version || c.nodes[i].prior != source { return false }
+    let .Ok(scope) = try scope_of(c.receipts, pin) else { return false }
+    (try scope_of(c.receipts, c.nodes[node_index(c, source)].branch)) == .Ok(scope)
+}
+
 // A checkpoint can outlive both the source and its name. Check what is
 // independent of that discarded history without resolving the request again.
 priv fn valid_receipts(c: Catalog) -> bool {
@@ -265,13 +289,17 @@ priv fn valid_receipts(c: Catalog) -> bool {
         match item.outcome {
             .Created { source, expires_at } => {
                 if source >= last || (item.parent_id ?? 0) >= last { return false }
-                let origin = match item.action {
-                    .Restore { pin, .. } => pin,
-                    .Fork { branch, .. } | .Template { branch, .. } => branch,
+                let (origin, parent) = match item.action {
+                    .Restore { pin, .. } => {
+                        if !valid_restore(c, last, pin, source) { return false }
+                        (pin, item.parent_id ?? pin)
+                    },
+                    .Fork { branch, .. } | .Template { branch, .. } => (branch, item.parent_id ?? 0),
                     _ => return false,
                 }
-                if origin >= last || (try scope_of(c.receipts, origin)) !=
-                    (try scope_of(c.receipts, item.parent_id ?? 0)) { return false }
+                if origin >= last { return false }
+                let .Ok(scope) = try scope_of(c.receipts, origin) else { return false }
+                if (try scope_of(c.receipts, parent)) != .Ok(scope) { return false }
                 match item.action {
                     .Template { branch, version, .. } => {
                         if source < branch || source > version || version >= last || expires_at.is_some() { return false }
