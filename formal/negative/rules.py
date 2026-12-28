@@ -123,9 +123,11 @@ def reject_other_rules():
             (tmp / src.name).write_bytes(src.read_bytes())
         shutil.copytree(ROOT.parent / "pkg", tmp / "pkg")
         # The full native population also replays the SQL fixtures.
-        (tmp / "formal/postgres").mkdir(parents=True)
-        for src in (ROOT / "postgres").glob("*.jsonl"):
-            shutil.copyfile(src, tmp / "formal/postgres" / src.name)
+        for pattern in ("postgres/*.jsonl", "vectors/logical_diff.tsv"):
+            for src in ROOT.glob(pattern):
+                target = tmp / "formal" / src.relative_to(ROOT)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(src, target)
         (tmp / "visibility.blood").write_text(mutate(
             "../visibility.blood", ".Delete => .None", ".Delete => base"))
         result = run("blood", "test", "--json", "--engine", "native", "--skip-tag", "generated,simulation")
