@@ -1,7 +1,9 @@
 namespace command
 
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
 pub struct Context { database: str, principal: str }
-pub struct Prepared { request: Request, id: u64, request_id: str }
+pub struct Prepared { request: Request, id: u64, request_id: str, parent_id: Option<u64> }
 pub enum Preparation { Resolve(Resource), Ready(Prepared) }
 
 @derive(Copy, Eq, Show)
@@ -58,10 +60,17 @@ priv fn journal_key(context: Context, request_id: str) -> std.bytes.Bytes {
     key
 }
 
-priv fn binding(id: u64, key: std.bytes.Bytes, wire: Request) -> std.bytes.Bytes {
+priv fn binding(id: u64, key: std.bytes.Bytes, wire: Request, parent: Option<str>, parent_id: Option<u64>) -> std.bytes.Bytes {
     let data = std.bytes.Bytes.new()
     data.push_u64_le(id)
     data.push_bytes(key.view_of())
+    // A zero method length marks a nested destination. Its selector and ID
+    // are independent of the source selector, even when their strings match.
+    if parent is .Some(path) && parent_id is .Some(owner) {
+        data.push_u64_le(0)
+        data.push_u64_le(owner)
+        field(mut data, path)
+    }
     field(mut data, wire.method)
     field(mut data, wire.path)
     field(mut data, wire.body)
@@ -77,17 +86,23 @@ priv fn recover(data: [u8], key: std.bytes.Bytes, cmd: Command, name: str, reque
     let end = data.len() - 4
     if std.hash.crc32c(data[..end]) != std.bytes.load_u32_le(data, end) { fail .Corrupt }
     let id = std.bytes.load_u64_le(data, 0)
-    let .Ok(wire) = try request(cmd, id, request_id) else { fail .Conflict }
-    let expected = binding(id, key, wire)
+    let parent_id: Option<u64> = .None
+    if cmd.parent.is_some() {
+        let offset = 8 + key.len()
+        if end < offset + 16 || std.bytes.load_u64_le(data, offset) != 0 { fail .Conflict }
+        parent_id = .Some(std.bytes.load_u64_le(data, offset + 8))
+    }
+    let .Ok(wire) = try request(cmd, id, request_id, parent_id) else { fail .Conflict }
+    let expected = binding(id, key, wire, cmd.parent, parent_id)
     let n = expected.len()
     if end < n || !std.bytes.eq(data[..n], expected.view_of()) { fail .Conflict }
     if !name.is_empty() && !std.bytes.eq(data[n..end], name) { fail .Conflict }
-    .{ id, request_id: request_id.clone(), request: wire }
+    .{ id, request_id: request_id.clone(), request: wire, parent_id }
 }
 
 // Call first with None. Only Resolve permits a name lookup. Call again with
 // that result for a fresh command. Only Ready may be sent, including retries.
-pub fn prepare(dir: str, context: Context, cmd: Command, resolved: Option<u64>) -> Preparation
+pub fn prepare(dir: str, context: Context, cmd: Command, resolved: Option<u64>, parent_id: Option<u64> = .None) -> Preparation
     needs { std.sys.Fs, std.sys.Random } fails { ReplayError, std.sys.IoError, std.os.Errno } {
     if context.database.is_empty() || context.principal.is_empty() {
         fail ReplayError.Invalid
@@ -96,10 +111,13 @@ pub fn prepare(dir: str, context: Context, cmd: Command, resolved: Option<u64>) 
     let (name, target): (str, Option<u64>) = match item {
         .Branch(.Id(id)) | .Snapshot(.Id(id)) => ("", .Some(id)),
         .Branch(.Name(value)) | .Snapshot(.Name(value)) => {
-            if (try branches.check_segment(value)) is .Err(_) { fail ReplayError.Invalid }
-            if cmd.request_id.is_none() && resolved.is_none() { return .Resolve(item.clone()) }
+            if item is .Snapshot(_) && value.contains("/") { fail ReplayError.Invalid }
+            if (try check_path(value)) is .Err(_) { fail ReplayError.Invalid }
             (value.clone(), resolved)
         },
+    }
+    if cmd.request_id.is_none() && (target.is_none() || (cmd.parent.is_some() && parent_id.is_none())) {
+        return .Resolve(item.clone())
     }
     let request_id = match cmd.request_id {
         .Some(text) => text.clone(),
@@ -117,9 +135,9 @@ pub fn prepare(dir: str, context: Context, cmd: Command, resolved: Option<u64>) 
     } else { dir.clone() }
     check_namespace(root)?
     let path = "$root/${PREFIX}${std.enc.hex_str(std.hash.blake3(key.view_of()))}"
-    // At most six JSON bytes per request-ID byte. The fixed allowance covers
-    // two 255-byte segments (one JSON-escaped), route, numeric fields and framing.
-    let limit = key.len() + 6 * request_id.len() + 4096
+    // Allow escaped request and leaf, plus two paths. An explicit-ID retry
+    // can omit the original source path, which can span a full CLI argument.
+    let limit = key.len() + 6 * request_id.len() + 4096 + 2 * 1024 * 1024
     let saved: Option<std.bytes.Bytes> = try {
         .Some(std.sys.Fs.read_regular_bounded_nofollow(path, limit)?)
     } catch {
@@ -133,13 +151,13 @@ pub fn prepare(dir: str, context: Context, cmd: Command, resolved: Option<u64>) 
         std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root))?
         return .Ready(prior)
     }
-    if cmd.request_id.is_some() && !name.is_empty() { fail ReplayError.Missing }
+    if cmd.request_id.is_some() && (!name.is_empty() || cmd.parent.is_some()) { fail ReplayError.Missing }
     let .Some(id) = target else { fail ReplayError.Invalid }
-    let .Ok(wire) = try request(cmd, id, request_id) else { fail ReplayError.Invalid }
-    let data = binding(id, key, wire)
+    let .Ok(wire) = try request(cmd, id, request_id, parent_id) else { fail ReplayError.Invalid }
+    let data = binding(id, key, wire, cmd.parent, parent_id)
     data.push_str(name)
     let crc = std.hash.crc32c(data.view_of())
     data.push_u32_le(crc)
     std.sys.Fs.write_durable(path, data.view_of(), .Stable)?
-    .Ready(.{ request: wire, id, request_id })
+    .Ready(.{ request: wire, id, request_id, parent_id })
 }

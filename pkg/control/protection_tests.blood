@@ -1,0 +1,211 @@
+namespace control
+
+@tag("live")
+test "control protected tree accepts the same segment under different parents" {
+    provide { std.sys.Host, commit.Silent } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("db")?
+        std.sys.Fs.make_dir_all(path)?
+        let e = open_engine(path, .Create)?
+        defer transactions.Engine.close(move e)
+        let a = branches.Actor { principal: "admin" }
+        for (id, name) in [(1u64, "A"), (2, "B")] {
+            let root = "{\"request_id\":\"$name\",\"source_branch_id\":0,\"name\":\"$name\"}"
+            let _ = decision(submit(mut e, 1, a, "POST", "/branches", root)?, 201, "fork", id, id)?
+        }
+        for id in [1u64, 2] {
+            let fork = "{\"request_id\":\"s$id\",\"source_branch_id\":$id,\"parent_id\":$id,\"name\":\"staging\"}"
+            let _ = decision(submit(mut e, 2, a, "POST", "/branches", fork)?, 201, "fork", id+2, id+2)?
+        }
+        let duplicate = r#"{"request_id":"dup","source_branch_id":2,"parent_id":1,"name":"staging"}"#
+        let _ = decision(submit(mut e, 3, a, "POST", "/branches", duplicate)?, 409, "fork", 2, 5)?
+    }
+}
+
+@tag("live")
+test "control protected tree reports main lifecycle conflicts without retiring it" {
+    provide { std.sys.Host, commit.Silent } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("db")?
+        std.sys.Fs.make_dir_all(path)?
+        let e = open_engine(path, .Create)?
+        defer transactions.Engine.close(move e)
+        let a = branches.Actor { principal: "admin" }
+        e.check_live(0, 1)?
+        let drop = submit(mut e, 1, a, "DELETE", "/branches/0", r#"{"request_id":"d"}"#)?
+        let _ = decision(drop, 409, "drop", 0, 1)?
+        let edit = submit(mut e, 1, a, "PATCH", "/branches/0", r#"{"request_id":"t","ttl_seconds":3}"#)?
+        let _ = decision(edit, 409, "lifetime", 0, 2)?
+        let unlock = submit(mut e, 1, a, "PATCH", "/branches/0", r#"{"request_id":"u","protected":false}"#)?
+        let _ = decision(unlock, 409, "unprotect", 0, 3)?
+        e.check_live(0, 5)?
+    }
+}
+
+test "control requires explicit template approval and one typed patch" {
+    for body in [
+        r#"{"request_id":"t","template_branch_id":0,"name":"A"}"#,
+        r#"{"request_id":"t","template_branch_id":0,"at":0,"name":"A"}"#,
+        r#"{"request_id":"t","template_branch_id":0,"version":0,"name":"A","ttl_seconds":3}"#,
+        r#"{"request_id":"t","template_branch_id":0,"version":0,"name":"A","parent_id":1}"#,
+        r#"{"request_id":"t","template_branch_id":0,"version":0,"name":"A","source_branch_id":0}"#,
+        r#"{"request_id":"t","template_branch_id":0,"version":0,"name":"A","snapshot_id":1}"#,
+        r#"{"request_id":"t","source_branch_id":0,"name":"A","parent_id":null}"#,
+    ] { assert (try mutation("POST", "/branches", body)) is .Err(Error.Invalid) }
+    for body in [
+        r#"{"request_id":"p","protected":null}"#,
+        r#"{"request_id":"p","protected":1}"#,
+        r#"{"request_id":"p","protected":true,"ttl_seconds":null}"#,
+        r#"{"request_id":"p","protected":false,"ttl_seconds":3}"#,
+    ] { assert (try mutation("PATCH", "/branches/1", body)) is .Err(Error.Invalid) }
+}
+
+@tag("live")
+test "control protected tree keeps authorized destinations separate from fork cuts after WAL and checkpoint" {
+    provide { std.sys.Host, commit.Silent } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("db")?
+        std.sys.Fs.make_dir_all(path)?
+        let a = branches.Actor { principal: "admin" }
+        let first = {
+            let e = open_engine(path, .Create)?
+            defer transactions.Engine.close(move e)
+            let create = submit(mut e, 1, a, "POST", "/branches",
+                r#"{"request_id":"A","template_branch_id":0,"version":0,"name":"A"}"#)?
+            let body = decision(create, 201, "template", 1, 1)?
+            assert body.get("protected")?.as_bool() == .Some(true)
+            let tx = e.begin_at(0, .ReadCommitted, false, 2)?
+            e.start_at(tx, 2)?
+            assert e.lock(tx, [1], .Wait)? is .Locked(_)
+            e.stage(tx, .{ key: [1], value: .Some([7]) })?
+            e.end_statement(tx)?
+            assert e.commit_tx(tx, 2)? == .Published(2)
+            let b = submit(mut e, 2, a, "POST", "/branches",
+                r#"{"request_id":"B","template_branch_id":0,"version":0,"name":"B"}"#)?
+            assert decision(b, 201, "template", 3, 3)?.get("source_cut")?.as_u64() == .Some(0)
+            for (parent, id) in [(1u64,4u64),(3,5),(4,6)] {
+                let src = if parent == 3 { 3u64 } else { 1u64 }
+                let fork = "{\"request_id\":\"f$id\",\"source_branch_id\":$src,\"parent_id\":$parent,\"name\":\"staging\"}"
+                let child = decision(submit(mut e, 3, a, "POST", "/branches", fork)?, 201, "fork", id, id)?
+                assert child.get("parent_id")?.as_u64() == .Some(parent)
+                assert child.get("source_cut")?.as_u64() == .Some(src)
+            }
+            for (src, id) in [(4u64,7u64),(5,8)] {
+                let pin = "{\"request_id\":\"p$id\",\"branch_id\":$src,\"name\":\"saved\"}"
+                let _ = decision(submit(mut e, 3, a, "POST", "/snapshots", pin)?, 201, "pin", id, id)?
+            }
+            let duplicate = submit(mut e, 3, a, "POST", "/snapshots",
+                r#"{"request_id":"dup","branch_id":6,"name":"saved"}"#)?
+            let _ = decision(duplicate, 409, "pin", 6, 9)?
+            let moved = submit(mut e, 3, a, "POST", "/branches",
+                r#"{"request_id":"f6","source_branch_id":1,"parent_id":1,"name":"staging"}"#)?
+            assert moved.status == 409
+            assert e.version()? == 9
+            assert e.request(4, a, "drop", .Drop(4))?.outcome == .Retired
+            let restored = submit(mut e, 4, a, "POST", "/branches",
+                r#"{"request_id":"r","snapshot_id":7,"name":"staging","parent_id":1}"#)?
+            assert decision(restored, 201, "restore", 11, 11)?.get("source_cut")?.as_u64() == .Some(4)
+            create
+        }
+        for pass in 0..2u64 {
+            let e = open_engine(path, .Recover)?
+            defer transactions.Engine.close(move e)
+            let roots = e.roots(5, false)?
+            assert roots.len() == 6 && roots[0].protected && roots[1].protected && roots[2].protected
+            assert roots[4].id == 6 && roots[4].parent_id == .Some(4) && roots[4].scope == 1
+            assert roots[5].id == 11 && roots[5].parent_id == .Some(1) && roots[5].scope == 1
+            let pins = e.roots(5, true)?
+            assert pins.len() == 2 && pins[0].scope == 1 && pins[1].scope == 3
+            same_reply(outcome(mut e, 5, "admin", "A")?, first)
+            let activity = e.activity(5, 6, 4)?
+            assert activity.len() == 4
+            assert activity[0].target == 7 && activity[0].scope == 1
+            assert activity[1].target == 8 && activity[1].scope == 3
+            assert activity[2].target == 4 && activity[2].scope == 1
+            assert activity[3].target == 11 && activity[3].scope == 1
+            for body in [
+                r#"{"request_id":"bad","snapshot_id":7,"name":"hidden","parent_id":3}"#,
+                r#"{"request_id":"cross","source_branch_id":1,"parent_id":3,"name":"staging"}"#,
+                r#"{"request_id":"leak","source_branch_id":1,"name":"hidden"}"#,
+                r#"{"request_id":"customer","template_branch_id":1,"version":1,"name":"C"}"#,
+            ] { assert submit(mut e, 5, a, "POST", "/branches", body)?.status == 404 }
+            assert (try e.start_comparison(5, .Snapshot(7), .Snapshot(8))) is .Err(branches.Error.Conflict)
+            let ok = e.start_comparison(5, .Snapshot(7), .Branch { id: 11, at: .Head })?
+            e.finish_comparison(ok)?
+            if pass == 0 {
+                let _ = e.manage(5, .Checkpoint)?
+            } else {
+                let unlock = e.request(6, a, "unlock", .Protection { id: 1, protected: false })?
+                assert unlock.outcome == .Protection(false)
+                assert e.roots(6, false)?[1].scope == 1
+                assert e.request(6, a, "retire", .Drop(1))?.outcome == .Retired
+                let fresh = e.request(6, a, "reuse", .Template { branch: 0, version: 0, name: "A" })?
+                let stale = e.request(6, a, "old", .Restore { pin: 7, name: "staging", ttl: .None }, .Some(fresh.version))?
+                assert stale.outcome == .Missing
+                let orphan = e.roots(6, false)?[4]
+                assert orphan.id == 11 && orphan.parent_id == .Some(1) && orphan.scope == 1
+                assert e.roots(6, true)?[0].scope == 1
+                let _ = e.manage(6, .Checkpoint)?
+            }
+        }
+        let recovered = open_engine(path, .Recover)?
+        defer transactions.Engine.close(move recovered)
+        let orphan = recovered.roots(7, false)?[4]
+        assert orphan.id == 11 && orphan.parent_id == .Some(1) && orphan.scope == 1
+        assert recovered.roots(7, true)?[0].scope == 1
+    }
+}
+
+@tag("live")
+test "control protected tree replays the original protection on a retired identity" {
+    provide { std.sys.Host, commit.Silent } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("db")?
+        std.sys.Fs.make_dir_all(path)?
+        let a = branches.Actor { principal: "admin" }
+        let protect = r#"{"request_id":"p","protected":true}"#
+        let (first, denied) = {
+            let e = open_engine(path, .Create)?
+            defer transactions.Engine.close(move e)
+            let _ = e.request(1, a, "fork", .Fork { branch: 0, name: "test", at: .Head, ttl: .Some(3) })?
+            let busy = submit(mut e, 1, a, "PATCH", "/branches/1", r#"{"request_id":"q","protected":true}"#)?
+            let _ = decision(busy, 409, "protect", 1, 2)?
+            assert e.roots(2, false)?[1].expires_at == .Some(4)
+            let _ = e.request(2, a, "clear", .Lifetime { id: 1, ttl: .None })?
+            let first = submit(mut e, 2, a, "PATCH", "/branches/1", protect)?
+            assert decision(first, 200, "protect", 1, 4)?.get("protected")?.as_bool() == .Some(true)
+            let denied = submit(mut e, 3, a, "DELETE", "/branches/1", r#"{"request_id":"d"}"#)?
+            let _ = decision(denied, 409, "drop", 1, 5)?
+            assert e.request(3, a, "ttl", .Lifetime { id: 1, ttl: .Some(1) })?.outcome == .Protected
+            let denied_raw = try {
+                let _ = e.manage(3, .Drop(1))?
+                false
+            } catch { branches.Error.Invalid => true, _ => ? }
+            assert denied_raw
+            let _ = e.manage(4, .Checkpoint)?
+            (first, denied)
+        }
+        {
+            let e = open_engine(path, .Recover)?
+            defer transactions.Engine.close(move e)
+            assert e.roots(5, false)?[1].protected
+            let unprotect = submit(mut e, 5, a, "PATCH", "/branches/1", r#"{"request_id":"u","protected":false}"#)?
+            assert decision(unprotect, 200, "unprotect", 1, 8)?.get("protected")?.as_bool() == .Some(false)
+            assert e.request(5, a, "drop", .Drop(1))?.outcome == .Retired
+            assert e.request(5, a, "new", .Fork { branch: 0, name: "test", at: .Head, ttl: .None })?.version == 10
+        }
+        let e = open_engine(path, .Recover)?
+        defer transactions.Engine.close(move e)
+        same_reply(submit(mut e, 6, a, "PATCH", "/branches/1", protect)?, first)
+        same_reply(outcome(mut e, 6, "admin", "d")?, denied)
+        let log = e.activity(6, 3, 10)?
+        assert log.len() == 4 && log[0].operation == .Protect && log[1].operation == .Unprotect
+        assert log[0].target == 1 && log[1].target == 1
+        let roots = e.roots(6, false)?
+        assert roots.len() == 2 && roots[1].id == 10 && !roots[1].protected
+    }
+}
