@@ -74,6 +74,7 @@ impl.Bind(ref.component("postgres")) {
 
 impl.Bind(ref.invariant("sql_observations")) {
     verified_by = [
+        impl.file("pkg/executor/history_error_tests.blood", purpose = "Compare PostgreSQL 18.7 read-only diagnostics, character positions and failed transaction recovery for DML, locking SELECT and DDL."),
         impl.file("formal/postgres/contention.py", purpose = "Observe PostgreSQL waits for CREATE TABLE and SELECT across DROP INDEX, including primary key names, error positions and final rows. Check that a waiting DROP INDEX releases the old table before waiting on the replacement owner."),
         impl.file("formal/DropIndexOwner.tla", purpose = "Model one replacement or rollback, a waiting DROP INDEX and an optional reader of the new owner."),
         impl.file("formal/DropIndexOwner.cfg", purpose = "Check release before retry, reader exclusion and deletion under the confirmed owner's lock."),

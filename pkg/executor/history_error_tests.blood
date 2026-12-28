@@ -1,0 +1,74 @@
+namespace executor
+
+// PostgreSQL 18.7 with the original table and default_transaction_read_only=on.
+// Main has both names by the time the historical session tries to use them.
+@tag("native")
+test "historical DML and locking reads resolve the pinned catalog before read-only rejection" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let live = Session.new(0)
+        assert live.query(mut e, 1, "CREATE TABLE t(k bigint PRIMARY KEY); INSERT INTO t VALUES(7)")?.results ==
+            [.Command("CREATE TABLE"), .Command("INSERT 0 1")]
+        let s = Session.historical(mut e, 1, .Branch { id: 0, at: .Head })?
+        assert s.query(mut e, 1, "SELECT * FROM t")?.results == [fetched_seven()]
+        assert live.query(mut e, 2, "ALTER TABLE t ADD newcol bigint; CREATE TABLE added(k bigint)")?.results ==
+            [.Command("ALTER TABLE"), .Command("CREATE TABLE")]
+        let cut = e.roots(3, false)?[0].cut
+        // The live relation is exclusively locked. Even a valid write must
+        // fail immediately, before acquiring locks, scanning or reserving IDs.
+        assert live.query(mut e, 3, "BEGIN; ALTER TABLE t ADD pending text")?.results ==
+            [.Command("BEGIN"), .Command("ALTER TABLE")]
+        e.trace_scans()
+        for (sql, code, position) in [
+            ("DELETE FROM added", "42P01", 13i32),
+            ("SELECT * FROM added FOR UPDATE", "42P01", 15),
+            ("INSERT INTO added VALUES(7)", "42P01", 13),
+            ("UPDATE added SET k=1", "42P01", 8),
+            ("UPDATE t SET newcol=1", "42703", 14),
+            ("UPDATE t SET newcol=1 WHERE bad=2", "42703", 29),
+            ("UPDATE t SET k=1 WHERE newcol=2", "42703", 24),
+            ("DELETE FROM t WHERE newcol=1", "42703", 21),
+            ("SELECT * FROM t WHERE newcol=1 FOR SHARE", "42703", 23),
+            ("SELECT * FROM t ORDER BY newcol FOR KEY SHARE", "42703", 26),
+            ("SELECT * FROM t FOR UPDATE OF bad", "42P01", 31),
+            ("DELETE FROM t_pkey", "42809", 13),
+            ("SELECT * FROM t_pkey FOR UPDATE", "42809", 15),
+            ("INSERT INTO t VALUES(7,1)", "42601", 24),
+            ("INSERT INTO t VALUES('xx')", "22P02", 22),
+            ("UPDATE t SET k='xx'", "22P02", 16),
+            ("DELETE FROM t WHERE k='xx'", "22P02", 23),
+            ("UPDATE t SET ctid=1", "0A000", 14),
+            ("INSERT INTO t VALUES(9223372036854775808)", "22003", 0),
+            ("UPDATE t SET k=9223372036854775808", "22003", 0),
+            ("INSERT INTO t VALUES(7)", "25006", 0),
+            ("INSERT INTO t VALUES(NULL)", "25006", 0),
+            ("UPDATE t SET k=8", "25006", 0),
+            ("DELETE FROM t", "25006", 0),
+            ("SELECT * FROM t FOR UPDATE", "25006", 0),
+            ("SELECT * FROM t FOR NO KEY UPDATE", "25006", 0),
+            ("SELECT * FROM t FOR SHARE", "25006", 0),
+            ("SELECT * FROM t FOR KEY SHARE", "25006", 0),
+            ("ALTER TABLE added ADD v text", "25006", 0),
+            ("CREATE INDEX ix ON added(k)", "25006", 0),
+            ("DROP INDEX missing", "25006", 0),
+        ] {
+            let reply = s.query(mut e, 3, sql)?
+            assert reply.state is .Idle && !reply.waiting
+            assert reply.results == [.Failure(.{ code: code.clone(), position })]
+        }
+        let failed = s.query(mut e, 3, "BEGIN; /* 日本 */ UPDATE t SET newcol=1")?
+        assert failed.state is .InError && failed.results == [.Command("BEGIN"), .Failure(.{ code: "42703", position: 30 })]
+        assert s.query(mut e, 3, "DELETE FROM added")?.results == [.Failure(.{ code: "25P02" })]
+        assert s.query(mut e, 3, "ROLLBACK")?.results == [.Command("ROLLBACK")]
+        assert e.take_scans().is_empty()
+        assert s.query(mut e, 3, "SELECT * FROM t")?.results == [fetched_seven()]
+        s.disconnect(mut e)?
+        assert live.query(mut e, 3, "ROLLBACK")?.results == [.Command("ROLLBACK")]
+        assert e.roots(3, false)?[0].cut == cut
+        assert live.query(mut e, 3, "SELECT * FROM t FOR UPDATE")?.results == [.Failure(.{ code: "0A000" })]
+        let .Rows { rows, .. } = live.query(mut e, 3, "SELECT * FROM t")?.results[0] else { fail NotFound {} }
+        assert rows == [[.Some("7"), .None]]
+    }
+}
