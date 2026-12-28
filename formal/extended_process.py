@@ -239,6 +239,9 @@ def input_parameters(exchange, run, observer):
         (insert.replace("$2", "$1"), (), [b"C42P08", b"P28"]),
         (insert + ",($2,$1)", (), [b"C42804", b"P33"]),
         (by_key.replace("$1", "$65536"), (), [b"C42P18"]),
+        ("SELECT * FROM vals WHERE k=$65536 ORDER BY bad", (), [b"C42703", b"P44"]),
+        ("INSERT INTO vals VALUES($65536,$65536)", (), [b"C42P08", b"P32"]),
+        ("INSERT INTO vals VALUES($65536,NULL),('bad',NULL)", (), [b"C22P02", b"P39"]),
         (by_key.replace("$1", "$2147483647"), (), [b"C42P02", b"P28"]),
     ]:
         exchange(parse(sql, *types) + statement + sync, (b"E", error), idle)
@@ -253,6 +256,18 @@ def input_parameters(exchange, run, observer):
     exchange(bind([]) + sync, (b"E", [b"C08P01"]), idle)
     for value in (None, b"1"):
         exchange(bind([value]) + fetch + sync, (b"E", [b"CXX000"]), idle)
+    execute(observer, "DELETE FROM vals WHERE k=9", {"tag": "DELETE 1"})
+    exchange(prior + parse("", 23, 26) + statement + sync, *inserted, parsed, params(23, 26), no_data, idle)
+    execute(observer, by_key, selected([["9", None]]), values=[b"9"])
+    exchange(bind([b"-2147483648", b"4294967295"]) + fetch + sync, bound, (b"I", b""), idle)
+    exchange(bind([bytes(4), bytes(4)], 1) + fetch + sync, bound, (b"I", b""), idle)
+    for values, fmt, error in [
+        ([b"2147483648", None], 0, b"C22003"),
+        ([None, b"4294967296"], 0, b"C22003"),
+        ([bytes(3), None], 1, b"C08P01"),
+        ([None, bytes(5)], 1, b"C22P03"),
+    ]:
+        exchange(bind(values, fmt) + fetch + sync, (b"E", [error]), idle)
     execute(observer, "DELETE FROM vals WHERE k=9", {"tag": "DELETE 1"})
     exchange(prior + parse("BEGIN", 0) + statement + sync, *inserted, (b"E", [b"C42P18"]), idle)
     execute(observer, query, selected(rows))
