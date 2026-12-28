@@ -20,35 +20,82 @@ pub fn Replica.vote(node: Replica, challenge: str) -> Vote fails { commit.Error 
     Vote {
         tenant: std.enc.hex_str(node.tenant.bytes), database: std.enc.hex_str(node.database.bytes),
         id: node.id, epoch: node.promised.epoch, leader: node.promised.leader,
-        accepted: node.accepted, entries: node.entries.clone(), published: node.published,
+        accepted: node.accepted, entries: node.entries.clone(),
+        // Only the leader can advertise a published prefix for a new read.
+        published: if node.id == node.promised.leader { node.published } else { .None },
         challenge: challenge.clone(),
     }
 }
 
-pub service Peer {
-    fn probe(challenge: str) -> Vote fails { std.sys.IoError, commit.Error }
+@derive(std.Json)
+pub struct Request {
+    leader: Vote,
+    target: u8,
+    publish: bool,
 }
 
-// Each serialized decision starts a new round, including after a restart.
-// The transport must relay the challenge to the peer and return its reply.
-priv fn current() -> Vote needs { Peer, std.sys.Random } fails { std.sys.IoError, commit.Error } {
+// A complete result, not a vote that the recipient can use for a later read.
+@derive(std.Json)
+pub struct Decision {
+    challenge: str,
+    id: u8,
+    epoch: u64,
+    publish: bool,
+    entries: Vec<Vec<u8>>,
+}
+
+pub service Peer {
+    fn probe(challenge: str) -> Vote fails { std.sys.IoError, commit.Error }
+    fn decide(request: Request) -> Decision fails { std.sys.IoError, commit.Error }
+}
+
+pub fn Replica.publication(node: Replica) -> Option<u64> { node.published }
+
+// Serialized with promise and accept on the second member. A matching
+// probe can be in flight while this member changes ballots.
+pub fn Replica.decide(mut node: Replica, request: Request) -> Decision
+    needs { std.sys.Fs, commit.Events } fails { commit.Error } {
+    let leader = request.leader
+    if request.target != node.id || leader.challenge.is_empty() { fail commit.Error.Unavailable }
+    let end = if request.publish { leader.entries.len() }
+        else { leader.published ?? fail commit.Error.Unavailable }
+    agreed(node, leader, leader.id, end)?
+    if (node.published ?? 0) > end { fail commit.Error.Unavailable }
+    if request.publish { mark_publication(mut node, end)? }
+    Decision {
+        challenge: leader.challenge.clone(), id: node.id, epoch: node.promised.epoch,
+        publish: request.publish, entries: node.entries.slice(0, end),
+    }
+}
+
+priv fn remote(leader: Replica, target: Option<u8>, end: u64) -> Vec<Vec<u8>>
+    needs { Peer, std.sys.Random } fails { std.sys.IoError, commit.Error } {
     let .Ok(bytes) = try std.sys.Random.bytes(16) else { fail commit.Error.Unknown }
     let challenge = std.enc.hex_str(bytes)
-    let reply = Peer.probe(challenge)?
-    if reply.challenge != challenge { fail commit.Error.Unavailable }
-    reply
+    let peer = Peer.probe(challenge)?
+    if peer.challenge != challenge || (target ?? peer.id) != peer.id { fail commit.Error.Unavailable }
+    agreed(leader, peer, leader.id, end)?
+    let publish = target.is_some()
+    let result = Peer.decide(Request { leader: leader.vote(challenge)?, target: peer.id, publish })?
+    if result.challenge != challenge || result.id != peer.id || result.epoch != leader.promised.epoch ||
+        result.publish != publish || result.entries != leader.entries.slice(0, end) {
+        fail commit.Error.Unavailable
+    }
+    result.entries
 }
 
 pub fn Replica.publish_remote(mut leader: Replica, vote: Vote) -> Vec<Vec<u8>>
     needs { Peer, std.sys.Random, std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error } {
-    agreed(leader, vote, leader.entries.len())?
-    let live = current()?
-    if live.id != vote.id { fail commit.Error.Unavailable }
-    let end = publish_pair(mut leader, live)?
-    leader.entries.slice(0, end)
+    let end = leader.entries.len()
+    agreed(leader, vote, leader.id, end)?
+    let result = remote(leader, .Some(vote.id), end)?
+    // Mirror only the completed decision. No second publication on retry.
+    mark_publication(mut leader, end)?
+    result
 }
 
 pub fn Replica.fresh_remote(leader: Replica) -> Vec<Vec<u8>>
     needs { Peer, std.sys.Random } fails { std.sys.IoError, commit.Error } {
-    read_pair(leader, current()?)?
+    let .Some(end) = leader.published else { fail commit.Error.Unavailable }
+    remote(leader, .None, end)?
 }
