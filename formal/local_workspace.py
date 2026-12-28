@@ -231,15 +231,19 @@ def historical(executable, root):
             sql(port, "name:" + name, client["SELECT"], "1|alias\n2|keep\n")
         for name in ("history:bad", "snapshot:bad", f"history:{branch}:{pin}", f"snapshot:{pin}:0"):
             missing(port, name)
-        with connect(history) as reader, connect(snapshot) as pinned:
+        with connect(history) as reader, connect(snapshot) as pinned, connect(history) as failed:
             sql(port, "past", "ALTER TABLE items ADD v text; DELETE FROM items", "ALTER TABLE\nDELETE 2\n")
             for conn in (reader, pinned):
                 read_only(conn, client["BASE"])
             for name in (history, snapshot):
                 sql(port, name, client["SELECT"], "1|base\n2|keep\n")
+            local["query"](failed, "SET application_name='history'", [{"tag": "SET"}])
+            check(failed.info.parameter_status("application_name"), "history")
+            local["query"](failed, "BEGIN; DELETE FROM items", [{"tag": "BEGIN"}, {"error": "25006"}], "INERROR")
             cli("branch", "drop", "past")
             replacement = cli("branch", "create", "past", "--from", "main")["id"]
             revoked_view(reader)
+            revoked_view(failed)
             missing(port, history)
             api("GET", f"{path}?branch_id={branch}&version={branch}", 404)
             read_only(pinned, client["BASE"])
