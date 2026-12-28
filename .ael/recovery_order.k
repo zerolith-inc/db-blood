@@ -17,6 +17,7 @@ ael.Flow("local_recovery_cases") {
         ael.Step(ref.component("commit").operation("recover")) { action = "Interrupt after sync before publication. Require both rows and both index entries exactly once after two restarts." },
         ael.Step(ref.component("storage").operation("append")) { action = "Stop after one row without a commit record. Ensure no visible transaction after recovery." },
         ael.Step(ref.component("storage").operation("journal_replay")) { action = "Restore a checkpoint at A, remove one required frame of B and then supply a valid later frame. Refuse readiness and leave the source intact. An intact B must replay exactly once across restarts." },
+        "Commit a single branch write larger than 16 MiB on local disk. Require its exact version and contents after WAL replay and again after checkpoint rotation. For an uncommitted header with valid CRC, trim a torn frame at the Blood single-write limit on Linux and reject a larger declaration without modifying the WAL.",
         "Bind the local WAL, head replacement and directory sync to the directory locked at open. Redirect its parent path between WAL sync and head replacement. Only the original directory may change. Reject a hard-linked writable WAL before replay or append.",
         "Fail WAL sync with a complete batch still visible. Reopen, then lose all unsynchronized writes. Reopen again and require the same history including that batch.",
         "On one branch start with an empty table indexed on label. A inserts (1, a), (2, a) and B inserts (3, b), (4, b) in that commit order. Check ordered effects by transaction identity, row scan and index scan. Exercise independent syncs and a group sync. Interleave reads and allow the replies to different sessions in either order.",
@@ -46,6 +47,7 @@ impl.Bind(ref.invariant("local_replay_prefix")) {
         impl.file("formal/kv_trace.py", purpose = "Check all generated traces, deletion and empty-value visibility across repeated restarts."),
         impl.file("pkg/commit/simulation_tests.blood", purpose = "Replay paired disk faults and require witnesses for recovered outcomes."),
         impl.file("formal/replay.py", purpose = "再生の全ステップが合法で確認済みの接頭辞を保つ。"),
+        impl.file("pkg/branches/large_batch_tests.blood", purpose = "Recover one large branch write on disk from the WAL and again from an immutable checkpoint run."),
         impl.file("pkg/commit/store_tests.blood", purpose = "Check uncertain outcomes and recovery after write, sync and head replacement faults in SimDisk."),
         impl.file("pkg/wal/frame_tests.blood", purpose = "Check byte truncation, damaged frames, invalid routing, bad lengths and predecessor mismatch.")
     ]
