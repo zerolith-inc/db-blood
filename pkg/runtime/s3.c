@@ -4,28 +4,47 @@
 #include <stdlib.h>
 #include <string.h>
 
+static int setup(CURL *curl, const char *url, uint64_t limit) {
+    return curl_easy_setopt(curl, CURLOPT_URL, url) == CURLE_OK &&
+        curl_easy_setopt(curl, CURLOPT_PROXY, "") == CURLE_OK &&
+        curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L) == CURLE_OK &&
+        curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, 5000L) == CURLE_OK &&
+        curl_easy_setopt(curl, CURLOPT_MAXFILESIZE_LARGE, (curl_off_t)limit) == CURLE_OK;
+}
+
+// Capture the strong ETag from the same GET as the selector. Never use a
+// separate HEAD, a weak validator, or a list of validators for If-Match.
+static int read_tag(CURL *curl, unsigned char *out, size_t capacity, uint64_t *length) {
+    struct curl_header *header;
+    if (curl_easy_header(curl, "ETag", 0, CURLH_HEADER, -1, &header) != CURLHE_OK ||
+        header->amount != 1) return 0;
+    const char *tag = header->value;
+    size_t n = strlen(tag);
+    if (!n || n > capacity) return 0;
+    memcpy(out, tag, n);
+    *length = n;
+    return 1;
+}
+
 // Keep libcurl's varargs and the binary response buffer on the C side.
 // The pinned libcurl enforces MAXFILESIZE during transfer even without
 // Content-Length. Only a complete 200 may return an owned body.
-char *zdb_s3_get(const char *url, uint64_t limit, uint64_t *size, int32_t *status) {
+char *zdb_s3_get(const char *url, uint64_t limit, uint64_t *size, int32_t *status,
+                 unsigned char *tag, size_t capacity, uint64_t *tag_size) {
     CURL *curl = curl_easy_init();
     if (!curl) return NULL;
     char *bytes = NULL;
     size_t length = 0;
     FILE *stream = open_memstream(&bytes, &length);
     long code = 0;
-    int ok = stream &&
-        curl_easy_setopt(curl, CURLOPT_URL, url) == CURLE_OK &&
-        curl_easy_setopt(curl, CURLOPT_PROXY, "") == CURLE_OK &&
-        curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L) == CURLE_OK &&
-        curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, 5000L) == CURLE_OK &&
-        curl_easy_setopt(curl, CURLOPT_MAXFILESIZE_LARGE, (curl_off_t)limit) == CURLE_OK &&
+    int ok = stream && setup(curl, url, limit) &&
         curl_easy_setopt(curl, CURLOPT_WRITEDATA, stream) == CURLE_OK &&
         curl_easy_perform(curl) == CURLE_OK &&
         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code) == CURLE_OK;
+    if (ok && code == 200 && capacity) ok = read_tag(curl, tag, capacity, tag_size);
     curl_easy_cleanup(curl);
     if (stream && fclose(stream) != 0) ok = 0;
-    *status = code;
+    *status = ok ? code : 0;
     if (!ok || code != 200 || length > limit) {
         free(bytes);
         return NULL;
@@ -37,4 +56,28 @@ char *zdb_s3_get(const char *url, uint64_t limit, uint64_t *size, int32_t *statu
 void zdb_s3_take(char *bytes, unsigned char *out, size_t size) {
     if (size) memcpy(out, bytes, size);
     free(bytes);
+}
+
+static size_t discard(char *ptr, size_t size, size_t n, void *arg) {
+    (void)ptr;
+    (void)arg;
+    return size * n;
+}
+
+int32_t zdb_s3_put(const char *url, const unsigned char *data, size_t size, const char *condition) {
+    CURL *curl = curl_easy_init();
+    if (!curl) return 0;
+    struct curl_slist *headers = curl_slist_append(NULL, condition);
+    long code = 0;
+    int ok = headers && setup(curl, url, 65536) &&
+        curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, "PUT") == CURLE_OK &&
+        curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers) == CURLE_OK &&
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)size) == CURLE_OK &&
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDS, size ? (const char *)data : "") == CURLE_OK &&
+        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, discard) == CURLE_OK &&
+        curl_easy_perform(curl) == CURLE_OK &&
+        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code) == CURLE_OK;
+    curl_easy_cleanup(curl);
+    curl_slist_free_all(headers);
+    return ok ? code : 0;
 }

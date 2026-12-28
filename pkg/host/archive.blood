@@ -16,33 +16,26 @@ priv fn pinned_dir(fd: std.os.Fd, path: str) -> str needs { std.sys.Fs } {
 
 // A completed upload is immutable. Replay below reads every object back
 // under its expected digest, including objects reused after interruption.
-priv fn upload(objects: str, data: [u8]) -> ObjectRef needs { std.sys.Fs } fails { std.sys.IoError, commit.Error } {
+priv fn upload(objects: str, data: [u8]) -> ObjectRef needs { runtime.Objects } fails { std.sys.IoError, commit.Error } {
     let object = object_ref(objects, std.crypto.sha256(data))
-    if !std.sys.Fs.exists(object.key)? {
-        std.sys.Fs.write_durable(object.key, data, .Stable)?
-    } else {
-        let file = std.sys.Fs.open(object.key, .ReadNonBlockNoFollow)?
-        defer std.sys.Fs.close_quiet(move file)
-        let stat = std.sys.Fs.stat_fd(file)?
-        if stat.kind != .File || stat.nlink != 1 || stat.len != data.len() { fail commit.Error.Corrupt }
-    }
+    if !runtime.Objects.create(object.key, data)? { fail commit.Error.Corrupt }
     object
 }
 
-priv fn upload_file(objects: str, path: str) -> ObjectRef needs { std.sys.Fs } fails { std.sys.IoError, commit.Error } {
+priv fn upload_file(objects: str, path: str) -> ObjectRef needs { std.sys.Fs, runtime.Objects } fails { std.sys.IoError, commit.Error } {
     let data = std.sys.Fs.read_regular_bounded_nofollow(path, std.sys.MAX_FILE_LEN)?
     upload(objects, data.view_of())?
 }
 
 // Never open the source for recovery. A scratch replay checks every WAL
 // frame, branch event and run, and accounts for non-versioned clock frames.
-priv fn verify_upload(objects: str, tenant: types.TenantId, database: types.DatabaseId,
+priv fn verify_upload(scratch: str, tenant: types.TenantId, database: types.DatabaseId,
     point: Publication, names: Vec<str>) -> u64
     needs { std.sys.Fs, runtime.Objects, commit.Events }
     fails { std.sys.IoError, commit.Error, branches.Error } {
     let i = 0u64
-    while std.sys.Fs.exists("$objects/.verify-$i")? { i += 1 }
-    let stage = "$objects/.verify-$i"
+    while std.sys.Fs.exists("$scratch/.verify-$i")? { i += 1 }
+    let stage = "$scratch/.verify-$i"
     std.sys.Fs.create_dir_mode(stage, 0o700)?
     let position = try {
         let log = "$stage/log-${point.generation}"
@@ -87,16 +80,30 @@ priv fn check_base(log: str, file: std.os.Fd, current: Option<Selection>, expect
     true
 }
 
-// Synchronous local publication for a quiescent branch database and a
-// separate private directory dedicated to this database. Both directories
-// must already exist and be writable. Publication saves local evidence
-// in the source log. Supply runtime.LocalObjects for the readback.
+// Synchronous publication from a quiescent writable database. The caller
+// dedicates a private local directory or an S3 prefix to this database.
+// A remote destination never becomes a local path, even for scratch replay.
 pub fn archive(source: str, objects: str, tenant: types.TenantId, database: types.DatabaseId,
     expected: Option<[u8; 32]>) -> Selection needs { std.sys.Fs, runtime.Objects, commit.Events }
     fails { std.sys.IoError, commit.Error, branches.Error } {
     let writer = locked_dir(source, false)?
     defer std.sys.Fs.close_quiet(move writer)
     let root = pinned_dir(writer, source)
+    if runtime.Objects.local() {
+        let lock = locked_dir(objects, true)?
+        defer std.sys.Fs.close_quiet(move lock)
+        let dest = pinned_dir(lock, objects)
+        return publish_archive(root, tenant, database, objects, dest, expected)?
+    }
+    publish_archive(root, tenant, database, objects, objects, expected)?
+}
+
+// Keep the caller's keys in the returned selection. The descriptor-backed
+// local destination is valid only for the duration of the lock.
+priv fn publish_archive(root: str, tenant: types.TenantId, database: types.DatabaseId,
+    objects: str, dest: str, expected: Option<[u8; 32]>)
+    -> Selection needs { std.sys.Fs, runtime.Objects, commit.Events }
+    fails { std.sys.IoError, commit.Error, branches.Error } {
     let (generation, end, names) = commit.archive_extent(root, tenant, database)?
     let log = "$root/log-$generation"
     let file = std.sys.Fs.open("$log/wal", .ReadNonBlockNoFollow)?
@@ -104,9 +111,6 @@ pub fn archive(source: str, objects: str, tenant: types.TenantId, database: type
     let stat = std.sys.Fs.stat_fd(file)?
     if stat.kind != .File || stat.nlink != 1 || stat.len < end { fail commit.Error.Corrupt }
     let prefix = std.sys.Fs.read_exact_at(file, 0, end)?
-    let lock = locked_dir(objects, true)?
-    defer std.sys.Fs.close_quiet(move lock)
-    let dest = pinned_dir(lock, objects)
     let runs: Vec<ObjectRef> = []
     for name in names { runs.push(upload_file(dest, "$root/$name")?) }
     let point = Publication {
@@ -116,12 +120,13 @@ pub fn archive(source: str, objects: str, tenant: types.TenantId, database: type
         wal: upload(dest, prefix)?,
     }
     commit.Events.reached("uploaded")?
-    point.position = verify_upload(dest, tenant, database, point, names)?
+    let scratch = if runtime.Objects.local() { dest.clone() } else { root.clone() }
+    point.position = verify_upload(scratch, tenant, database, point, names)?
     let record = selection_bytes(point, tenant, database)
     let next = decode_selection(objects, tenant, database, record.view_of())?
-    let current = selected(dest, tenant, database)?
+    let (current, tag) = read_selection(dest, tenant, database)?
     // Stabilize reused objects and any previously renamed selector.
-    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dest))?
+    if runtime.Objects.local() { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dest))? }
     let publish = check_base(log, file, current, expected, next, prefix)?
     // Persist evidence before selecting. Never record an unverified caller
     // token, even when this is an exact retry with a stale precondition.
@@ -130,9 +135,11 @@ pub fn archive(source: str, objects: str, tenant: types.TenantId, database: type
     if publish {
         commit.Events.reached("archive_prepared")?
         try {
-            std.sys.Fs.write_durable("$dest/selected", record.view_of(), .Stable)?
+            if !runtime.Objects.publish("$dest/selected", record.view_of(), tag)? {
+                fail commit.Error.Invalid
+            }
             commit.Events.reached("archived")?
-        } catch { std.sys.IoError { .. } => fail commit.Error.Unknown }
+        } catch { std.sys.IoError { .. } => fail commit.Error.Unknown, _ => ? }
     }
     next
 }
