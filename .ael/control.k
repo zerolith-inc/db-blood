@@ -77,7 +77,7 @@ ael.Operation(ref.component("control"), "inspect") {
 impl.Bind(ref.invariant("scope_binding")) {
     verified_by = [
         impl.file("pkg/pgwire/startup_tests.blood", purpose = "Check PostgreSQL startup against the available database names, including rejection of trial when only main is available, and SCRAM-SHA-256 against the RFC 7677 exchange."),
-        impl.file("formal/local_process.py", purpose = "Require explicit SCRAM authentication even for the local administrator and isolate simultaneous transactions."),
+        impl.file("formal/local_process.py", purpose = "Require explicit SCRAM authentication even for the local administrator and isolate simultaneous transactions. Check the recovered WAL commit time after a clock tick during direct and resumed Simple Queries."),
         impl.file("formal/BatchExpiry.tla", purpose = "Check the clock at every dispatch, resume and commit within one Query, preserving an in-flight read."),
         impl.file("formal/BatchExpiry.cfg", purpose = "Require publication only before the deadline in explicit and implicit transactions."),
         impl.file("formal/HistoryClock.tla", purpose = "Order explicit history selection, clock correction, restart and a new branch deadline installed after admission."),

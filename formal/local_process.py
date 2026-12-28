@@ -450,20 +450,78 @@ def cancel_eof(cancel):
         raise AssertionError(("cancellation did not receive EOF", cancel.error_message))
 
 
-def synchronous_insert(proc, conn, suffix=""):
+def synchronous_insert(proc, conn, suffix="", *, holder=None):
     # Wait for CPU time in the synchronous batch, not just wall time
     # since the send. A completed batch would not test this ordering.
     sql = "INSERT INTO work VALUES " + ",".join(f"({i})" for i in range(3500)) + suffix
+    if holder is not None:
+        # Force the long INSERT to run in the resumed suffix of one Query.
+        query(holder, "BEGIN; INSERT INTO work VALUES (3500)",
+              [{"tag": "BEGIN"}, {"tag": "INSERT 0 1"}], "INTRANS")
+        sql = "BEGIN; INSERT INTO work VALUES (3500); " + sql + "; COMMIT"
     stat = Path(f"/proc/{proc.pid}/stat")
     start = int(stat.read_text().split()[13])
     conn.pgconn.send_query(sql.encode())
+    if holder is not None:
+        first = next_result(conn, time.monotonic() + 5, "missing BEGIN before lock wait")
+        if first is None or response(first) != {"tag": "BEGIN"} or not conn.pgconn.is_busy():
+            raise AssertionError("expected suspended INSERT")
+        start = int(stat.read_text().split()[13])
+        # The same event loop may resume the waiter before flushing ROLLBACK.
+        holder.pgconn.send_query(b"ROLLBACK")
     deadline = time.monotonic() + 5
     while int(stat.read_text().split()[13]) < start + 3:
         if time.monotonic() >= deadline or select.select([conn.pgconn.socket], [], [], 0.002)[0]:
             raise AssertionError("missed synchronous insert")
     # The process may already have passed three ticks on our first read.
     if select.select([conn.pgconn.socket], [], [], 0)[0]:
-        raise AssertionError("insert replied before cancellation")
+        raise AssertionError("insert already replied")
+
+
+def commit_clock(executable, root, resumed):
+    data = root / f"clock-{resumed}"
+    wal = data / "db/log-0/wal"
+    port = free_port()
+    with running(executable, data, port) as (proc, conn), ExitStack() as stack:
+        query(conn, "CREATE TABLE work(i bigint PRIMARY KEY)", [{"tag": "CREATE TABLE"}])
+        holder = None
+        tags = [{"tag": "INSERT 0 3500"}]
+        if resumed:
+            holder = stack.enter_context(closing(psycopg.connect(client["local_dsn"](HOST, port), autocommit=True)))
+            tags = [{"tag": "INSERT 0 1"}, *tags, {"tag": "COMMIT"}]
+        offset = wal.stat().st_size
+        synchronous_insert(proc, conn, holder=holder)
+        proc.send_signal(signal.SIGSTOP)
+        try:
+            if not os.WIFSTOPPED(os.waitpid(proc.pid, os.WUNTRACED)[1]) or wal.stat().st_size != offset:
+                raise AssertionError("missed pre-commit pause")
+            # The server records integer UTC seconds. Even a dispatch just
+            # before SIGSTOP must fall strictly outside the allowed range.
+            paused = int(time.time())
+            time.sleep(1)
+            earliest = int(time.time())
+            if earliest <= paused:
+                raise AssertionError("wall clock did not advance")
+        finally:
+            proc.send_signal(signal.SIGCONT)
+        completion(conn, tags, "IDLE")
+        latest = int(time.time())
+        if resumed:
+            completion(holder, [{"tag": "ROLLBACK"}], "IDLE")
+        stop(proc, conn, signal.SIGKILL)
+
+    with running(executable, data, free_port()) as (_, conn):
+        count = 3501 if resumed else 3500
+        query(conn, "SELECT * FROM work ORDER BY i", [
+            {"tag": f"SELECT {count}", "fields": [["i", 20, -1]], "rows": [[str(i)] for i in range(count)]}])
+        # One journal append has a 76-byte ZWL1 header, two lengths,
+        # an empty key and a ZBE1 value (version, UTC seconds, edit kind).
+        frame = wal.read_bytes()[offset:]
+        if not frame.startswith(b"ZWL1") or struct.unpack_from("<I", frame, 68)[0] != len(frame):
+            raise AssertionError("expected exactly one WAL frame")
+        magic, stamp, kind = struct.unpack_from("<4s8xQB", frame, 84)
+        if (magic, kind) != (b"ZBE1", 1) or not earliest <= stamp <= latest:
+            raise AssertionError(("WAL commit time", resumed, magic, kind, stamp, earliest, latest))
 
 
 def reference_wait(holder, deadline):
@@ -875,6 +933,8 @@ if __name__ == "__main__":
     cancel_reference()
     with tempfile.TemporaryDirectory() as root:
         configure(Path(root))
+        for resumed in (False, True):
+            commit_clock(executable, Path(root), resumed)
         lifecycle(executable, Path(root))
         for order in (True, False):
             cancel_at_release(executable, Path(root), "refill", order)
@@ -884,6 +944,7 @@ if __name__ == "__main__":
             for waiter_first in (True, False):
                 cancel_at_release(executable, Path(root), case, waiter_first)
     print("M6 Query boundary: PostgreSQL 18.7 and both local connection orders checked.")
+    print("M6 commit clock: direct and resumed INSERT times checked after restart.")
     print("M6 WAL reserve: commit after lower descriptor limit during cancellation recovered in both orders.")
     print("M6 deferred cancellation: zero free descriptors, independent read and next commit in both orders.")
     print("M6 admission: ordinary logins after recovery and rollback on truncated Query at FIN checked.")
