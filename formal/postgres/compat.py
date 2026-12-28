@@ -96,6 +96,7 @@ def jdbc_comparison(left, right, record):
         "insert 2 count 1 IDLE",
         "insert 3 count 1 IDLE",
         "insert 4 count 1 OPEN",
+        "pending 4 0x2a",
         "insert 1 error 23505 FAILED",
         "insert 5 error 25P02 FAILED",
         "rollback IDLE",
@@ -114,19 +115,21 @@ def jdbc_comparison(left, right, record):
         "insert 1 error 23505 FAILED": "insert 1 error 23503 FAILED",
         "insert 5 error 25P02 FAILED": "insert 5 count 1 OPEN",
         "rollback IDLE": "rollback FAILED",
+        "pending 4 0x2a": "",
         "reused true autocommit true": "reused false autocommit true",
         "payload bytea format 1": "payload bytea format 0",
         "row 1 0x00ff": "row 1 0xff",
         "row 2 NULL": "row 2 0x",
         "read IDLE": "row 4 0x2a\nread IDLE",
     }
-    for line, replacement in faults.items():
+    cases = [*faults.items(), ("pending 4 0x2a", "pending 4 0x2b")]
+    for line, replacement in cases:
         changed = reference.copy()
         index = changed.index(line)
         changed[index:index + 1] = replacement.splitlines()
         if compare(key, reference, changed, {}) != "mismatch":
             raise AssertionError(("missed JDBC mutation", replacement))
-    print(f"pgJDBC 42.7.8 on PostgreSQL 18.7: pooled rollback, {len(faults)} mutations rejected.")
+    print(f"pgJDBC 42.7.8 on PostgreSQL 18.7: pooled rollback, {len(cases)} mutations rejected.")
     record(key, reference, jdbc_pool(right))
 
 

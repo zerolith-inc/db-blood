@@ -60,6 +60,18 @@ public final class JdbcPool {
                     insert(session, write, 3, new byte[0]);
                     first.setAutoCommit(false);
                     insert(session, write, 4, new byte[] {42});
+                    try (var lookup = first.prepareStatement(
+                            "SELECT id, payload FROM jdbc_pool WHERE id = ?")) {
+                        lookup.setLong(1, 4);
+                        try (var rows = lookup.executeQuery()) {
+                            while (rows.next()) {
+                                long key = rows.getLong(1);
+                                byte[] value = rows.getBytes(2);
+                                System.out.println("pending " + key + " " + (rows.wasNull() ? "NULL"
+                                        : "0x" + HexFormat.of().formatHex(value)));
+                            }
+                        }
+                    }
                     insert(session, write, 1, null);
                     insert(session, write, 5, null);
                     first.rollback();
