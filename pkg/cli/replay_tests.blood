@@ -1,0 +1,190 @@
+namespace command
+
+priv fn owner() -> Context { .{ tenant: "t", database: "d", principal: "agent" } }
+
+priv fn refusal(path: str, who: Context, cmd: Command, resolved: Option<u64>) -> Option<ReplayError>
+    needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    try {
+        let _ = prepare(path, who, cmd, resolved)?
+        .None
+    } catch {
+        ReplayError.Missing => .Some(.Missing),
+        ReplayError.Conflict => .Some(.Conflict),
+        ReplayError.Invalid => .Some(.Invalid),
+        ReplayError.Corrupt => .Some(.Corrupt),
+        _ => ?
+    }
+}
+
+@tag("live")
+test "named retry after response loss uses the durable ID without resolving the new owner" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.path()
+        let cmd = parse(["branch", "drop", "trial"])?
+        let .Resolve(item) = prepare(path, owner(), cmd, .None)? else { fail Error.Invalid }
+        assert item == .Branch(.Name("trial"))
+        assert std.sys.Fs.list(path)?.is_empty()
+        let .Ready(first) = prepare(path, owner(), cmd, .Some(7))? else { fail Error.Invalid }
+        assert first.id == 7 && branches.valid_request_id(first.request_id)
+        assert std.sys.Fs.list(path)?.len() == 1
+        let key = first.request_id
+        let retry = parse(["branch", "drop", "name:trial", "--request-id", key.clone(), "--json"])?
+        let by_id = parse(["branch", "drop", "id:7", "--request-id", key.clone()])?
+        let .Ready(next) = prepare(path, owner(), cmd, .Some(8))? else { fail Error.Invalid }
+        assert next.id == 8 && next.request_id != key
+        for replay in [retry, by_id] {
+            let .Ready(saved) = prepare(path, owner(), replay, .None)? else { fail Error.Invalid }
+            assert saved.id == 7 && saved.request_id == key
+            let wire = saved.request
+            assert wire.method == first.request.method && wire.path == first.request.path
+            assert wire.body == first.request.body
+            let decoded = control.mutation(wire.method, wire.path, wire.body)?
+            assert decoded.action == .Drop(7) && decoded.request_id == key
+        }
+    }
+}
+
+@tag("live")
+test "a retry binds every context field, original name, operation, cut and arguments" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.path()
+        let op = Operation.Fork { source: .Name("trial"), at: .Time(9), name: "dest", ttl: .Some(10) }
+        let cmd = Command { json: false, request_id: .None, operation: op.clone() }
+        let .Ready(first) = prepare(path, owner(), cmd, .Some(4))? else { fail Error.Invalid }
+        let retry = Command { request_id: .Some(first.request_id.clone()), ..cmd }
+        let others: Vec<Context> = [
+            .{ tenant: "t2", ..owner() }, .{ database: "d2", ..owner() }, .{ principal: "b", ..owner() },
+        ]
+        for other in others {
+            assert refusal(path, other, retry, .None)? == .Some(.Missing)
+        }
+        let changes: Vec<Operation> = [
+            .Fork { source: .Name("other"), at: .Time(9), name: "dest", ttl: .Some(10) },
+            .Fork { source: .Id(5), at: .Time(9), name: "dest", ttl: .Some(10) },
+            .Fork { source: .Name("trial"), at: .Version(9), name: "dest", ttl: .Some(10) },
+            .Fork { source: .Name("trial"), at: .Time(9), name: "other", ttl: .Some(10) },
+            .Fork { source: .Name("trial"), at: .Time(9), name: "dest", ttl: .Some(20) },
+            .Pin { source: .Name("trial"), at: .Time(9), name: "dest" },
+        ]
+        for change in changes {
+            let changed = Command { operation: change.clone(), ..retry.clone() }
+            assert refusal(path, owner(), changed, .None)? == .Some(.Conflict)
+        }
+        let .Ready(original) = prepare(path, owner(), retry, .None)? else { fail Error.Invalid }
+        assert original.id == 4 && original.request.body == first.request.body
+        assert std.sys.Fs.list(path)?.len() == 1
+    }
+}
+
+@tag("live")
+test "request IDs are opaque and a missing record requires an explicit resource ID" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.path()
+        let key = std.text.repeat("../猫\n\"", 128)
+        let named = parse(["snapshot", "drop", "trial", "--request-id", key.clone()])?
+        let exact = parse(["snapshot", "drop", "id:12", "--request-id", key.clone()])?
+        assert refusal(path, owner(), named, .None)? == .Some(.Missing)
+        assert refusal(path, owner(), named, .Some(99))? == .Some(.Missing)
+        assert std.sys.Fs.list(path)?.is_empty()
+        for pass in 0..2 {
+            let .Ready(saved) = prepare(path, owner(), exact, .None)? else { fail Error.Invalid }
+            let wire = saved.request
+            let actual = control.mutation(wire.method, wire.path, wire.body)?
+            assert saved.id == 12 && saved.request_id == key
+            assert actual.request_id == key && actual.action == .Release(12)
+            assert refusal(path, owner(), named, .None)? == .Some(.Conflict)
+        }
+        let entries = std.sys.Fs.list(path)?
+        assert entries.len() == 1
+        let file = tmp.join(entries[0].name)?
+        let data = std.sys.Fs.read(file)?
+        data[0] = data[0] ^ 1
+        std.sys.Fs.write(file, data)?
+        assert refusal(path, owner(), exact, .None)? == .Some(.Corrupt)
+        assert std.sys.Fs.read(file)? == data
+        std.sys.Fs.remove(file)?
+        assert refusal(path, owner(), named, .None)? == .Some(.Missing)
+        assert prepare(path, owner(), exact, .None)? is .Ready(_)
+    }
+}
+
+@tag("live")
+test "a concurrent CLI cannot race publication or initialize a shared directory" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.path()
+        let cmd = parse(["branch", "ttl", "id:3", "--clear"])?
+        let lock = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move lock)
+        std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+        let busy = try { let _ = prepare(path, owner(), cmd, .None)?; false } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => true,
+            _ => ?
+        }
+        assert busy
+        assert std.sys.Fs.list(path)?.is_empty()
+        let shared = tmp.join("shared")?
+        std.sys.Fs.create_dir(shared)?
+        if std.sys.Fs.stat(shared)?.mode & 0o077 != 0 {
+            assert refusal(shared, owner(), cmd, .None)? == .Some(.Invalid)
+            assert std.sys.Fs.list(shared)?.is_empty()
+        }
+    }
+}
+
+priv fn interrupted(cmd: Command) -> bool needs { std.sys.Fs, std.sys.Random }
+    fails { ReplayError, std.sys.IoError, std.os.Errno } {
+    try { let _ = prepare("data", owner(), cmd, .None)?; false } catch {
+        std.sys.IoError { kind: .Other { code }, .. } if code == std.sim.CUT_ERRNO => true,
+        _ => ?
+    }
+}
+
+@tag("native")
+test "no send before durable publication or while a surviving rename still needs sync" {
+    for at in 1..=5 {
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+            std.sys.Fs.make_dir_all("data")?
+            let cmd = parse(["branch", "ttl", "id:7", "--seconds", "10", "--request-id", "r"])?
+            // SimDisk edges: create temp, write, file sync, rename, directory sync.
+            let _ = std.sim.Disk.run(.Cut { at, before: true })?
+            assert interrupted(cmd)?
+            let .Cut { edges, hit } = std.sim.Disk.run(.CutState)? else { fail Error.Invalid }
+            assert hit && edges == at
+            if at == 5 {
+                let _ = std.sim.Disk.run(.Cut { at: 1, before: true })?
+                assert interrupted(cmd)?
+                let _ = std.sim.Disk.run(.Cut { at: 0, before: false })?
+                let .Ready(saved) = prepare("data", owner(), cmd, .None)? else { fail Error.Invalid }
+                assert saved.id == 7 && saved.request_id == "r"
+                std.sim.Disk.crash(0)
+                let changed = parse(["branch", "ttl", "id:8", "--seconds", "10", "--request-id", "r"])?
+                assert refusal("data", owner(), changed, .None)? == .Some(.Conflict)
+            }
+        }
+    }
+}
+
+@tag("native")
+test "a generated ID collision cannot borrow an earlier request even with identical arguments" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("data")?
+        let cmd = parse(["branch", "drop", "trial"])?
+        let .Ready(first) = prepare("data", owner(), cmd, .Some(7))? else { fail Error.Invalid }
+        assert refusal("data", owner(), cmd, .Some(7))? == .Some(.Conflict)
+        let retry = Command { request_id: .Some(first.request_id.clone()), ..cmd }
+        let .Ready(saved) = prepare("data", owner(), retry, .None)? else { fail Error.Invalid }
+        assert saved.id == 7
+        let entries = std.sys.Fs.list("data")?
+        assert entries.len() == 1
+        std.sys.Fs.remove("data/${entries[0].name}")?
+        assert refusal("data", owner(), retry, .Some(8))? == .Some(.Missing)
+    }
+}

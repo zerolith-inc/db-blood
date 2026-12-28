@@ -9,6 +9,22 @@ import shutil
 ROOT = Path(__file__).resolve().parents[1]
 # Model, changed expression, replacement, required original detector.
 RULES = [
+    ("CommandReplay", 'Send ==\n    /\\ phase = "ready"', 'Send ==\n    /\\ phase \\in {"resolved", "ready"}', "BeforeSend"),
+    ("CommandReplay", "disk' = draft", "disk' = [draft EXCEPT !.cmd.request = 2]", "Journal"),
+    ("CommandReplay", "IF matches THEN disk ELSE Empty", "IF matches THEN Bind(cmd, owner) ELSE Empty", "BeforeSend"),
+    ("CommandReplay", "saved.db = cmd.db", "TRUE", "ByName"),
+    ("CommandReplay", "saved.args = cmd.args", "TRUE", "ByName"),
+    ("CommandReplay", "saved.request = cmd.request", "TRUE", "ByName"),
+    ("CommandReplay", "UNCHANGED <<original, owner, disk, input>>", r"disk' = Empty /\ UNCHANGED <<original, owner, input>>", "Survives"),
+    ("CommandReplay", 'IF matches THEN "ready" ELSE "refused"', 'IF matches THEN "ready" ELSE IF disk = Empty THEN "resolved" ELSE "refused"', "ByName"),
+    ("CommandReplay", 'ELSE "unknown"\n    /\\ UNCHANGED', 'ELSE "resolved"\n    /\\ UNCHANGED', "Outcome"),
+    ("CommandReplay", 'Send ==\n    /\\ phase = "ready"', 'Send ==\n    /\\ phase = "ready" /\\ owner = "A"', "CanSend"),
+    ("CommandReplay", "saved.tenant = cmd.tenant", "TRUE", "ByName"),
+    ("CommandReplay", "saved.principal = cmd.principal", "TRUE", "ByName"),
+    ("CommandReplay", "saved.name = cmd.name", "TRUE", "ByName"),
+    ("CommandReplay", "disk' = draft", "disk' = [draft EXCEPT !.cmd.args = \"drop\"]", "Journal"),
+    ("CommandReplay", "disk' = draft", "disk' = [draft EXCEPT !.cmd.db = 2]", "Journal"),
+    ("CommandReplay", "draft' = Bind(cmd, id)", "draft' = Bind(cmd, owner)", "Journal"),
     ("HistoryClock", "Max(t, floor)", "t", "Retained"),
     ("HistoryClock", "Max(t, floor) /\\ disk' = floor'", "Max(t, floor) /\\ disk' = disk", "Durable"),
     ("HistoryClock", "floor' = disk", "floor' = 2", "Durable"),
@@ -198,7 +214,7 @@ def reject_other_rules():
 
 
 if __name__ == "__main__":
-    if len(RULES) != 78 or len({r[0] for r in RULES}) != 19:
+    if len(RULES) != 94 or len({r[0] for r in RULES}) != 20:
         raise AssertionError("missing TLC mutation")
     for rule in RULES:
         reject_tla(*rule)
