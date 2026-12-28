@@ -48,7 +48,7 @@ python3 -I wake.py
 python3 -I register.py
 
 # Keep TLC state, crash traces and generated modules out of the checkout.
-for model in Visibility Transaction AllocationOrder CounterRead SavepointWaiters Retention Extended Portals ForkOrder RecoveryOrder Quorum Admission Review Budget Outcome ForkRecovery AuthorityRetry RequestRecovery; do
+for model in Visibility Transaction AllocationOrder CounterRead SavepointWaiters Retention Extended Portals ForkOrder RecoveryOrder Quorum Admission Review Budget Outcome ForkRecovery AuthorityRetry RequestRecovery BranchExpiry; do
     cp "$model.tla" "$model.cfg" "$work"
     (
         cd "$work"
@@ -79,6 +79,29 @@ for witness in 'crash before sync' 'bound at admission' 'original after reuse' '
         exit 1
     }
 done
+
+# Exercise both orders of retirement, retry, and both sides of the deadline.
+while IFS= read -r witness; do
+    grep -Fxq "$witness" "$work/BranchExpiry.log" || {
+        echo "Missing BranchExpiry witness: $witness" >&2
+        exit 1
+    }
+done <<'EOF'
+<<"clear", 1, TRUE, 0>>
+<<"extend", 1, TRUE, 3>>
+<<"clear", 2, FALSE, 2>>
+<<"extend", 2, FALSE, 2>>
+<<"clear", 3, FALSE, 2>>
+<<"extend", 3, FALSE, 2>>
+"pending cleanup"
+"extended"
+"retry at expiry"
+"cleared"
+"released cut"
+"next fetch refused"
+<<<<"delete", 2>>, <<"expiry", 2>>>>
+<<<<"expiry", 2>>, <<"delete", 2>>>>
+EOF
 
 # Require C's blocked retry before B resumes, plus every terminal observation
 # <<C request, A end, B end, old B, old C, final row, rolled back to outer savepoint>>.

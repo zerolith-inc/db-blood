@@ -9,6 +9,17 @@ import shutil
 ROOT = Path(__file__).resolve().parents[1]
 # Model, changed expression, replacement, required original detector.
 RULES = [
+    ("BranchExpiry", "deadline' = IF Live", r"deadline' = IF Live \/ now = deadline", "PatchBoundary"),
+    ("BranchExpiry", "THEN 0 ELSE now + 2", "THEN 0 ELSE deadline + 2", "PatchBoundary"),
+    ("BranchExpiry", "deadline' = deadline\n",
+     """deadline' = IF receipt[1] = "extend" /\\ receipt[3] THEN now + 2 ELSE deadline\n""", "ReplayStable"),
+    ("BranchExpiry", 'IF owner = "A" THEN drops + 1 ELSE drops', "drops + 1", "OneRetirement"),
+    ("BranchExpiry", 'IF owner = "A" THEN "free" ELSE owner', '"free"', "FreshIdentity"),
+    ("BranchExpiry", "reader' = IF Live", "reader' = IF owner = \"A\"", "FetchBoundary"),
+    ("BranchExpiry", "write' = IF Live", "write' = IF owner = \"A\"", "WriteBoundary"),
+    ("BranchExpiry", 'cut /\\ reader # "running"', "cut", "Pinned"),
+    ("BranchExpiry", 'reader # "running" /\\ ~descendant', 'reader # "running"', "Pinned"),
+    ("BranchExpiry", 'IF cut THEN "A"', "IF cut THEN owner", "PinnedResult"),
     ("Visibility", "UNCHANGED <<base, delta>>", "base' = parent' /\\ UNCHANGED delta", "ParentIsolation"),
     ("Quorum", "IF Len(wal[2]) >= Len(wal[i])", "IF Len(wal[2]) < Len(wal[i])", "Preserve"),
     ("Quorum", "THEN wal[2] ELSE wal[i]", r"THEN wal[2] \o wal[i] ELSE wal[i]", "ElectionSource"),
@@ -152,7 +163,7 @@ def reject_other_rules():
 
 
 if __name__ == "__main__":
-    if len(RULES) != 38 or len({r[0] for r in RULES}) != 15:
+    if len(RULES) != 48 or len({r[0] for r in RULES}) != 16:
         raise AssertionError("missing TLC mutation")
     for rule in RULES:
         reject_tla(*rule)
