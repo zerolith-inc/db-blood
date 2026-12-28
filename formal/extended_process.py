@@ -686,6 +686,34 @@ def metadata_rebind(exchange, observer):
              parsed, bound, fields("published"), complete("SELECT 0"), idle)
 
 
+def mixed_named(exchange, observer, oid):
+    parse, bind, fetch, describe = (wire[k] for k in ("parse", "bind", "execute", "describe"))
+    message, complete, row, column = (wire[k] for k in ("message", "complete", "row", "column"))
+    sync, flush = message(b"S"), message(b"H")
+    idle, active, failed = ((b"Z", code) for code in (b"I", b"T", b"E"))
+    name = "mixed"
+    mixed = wire["description"](column("k", 20, 8, fmt=1, table=oid, number=1),
+                                column("v", 25, -1, table=oid, number=2))
+
+    def simple(sql):
+        return message(b"Q", wire["string"](sql))
+
+    exchange(simple("BEGIN"), complete("BEGIN"), active)
+    exchange(parse(name, SELECT) + bind(name, name, outputs=[1, 0]) + fetch(name, 1) + flush,
+             wire["PARSED"], wire["BOUND"], row(pack("!q", 1), None), wire["SUSPENDED"])
+    exchange(simple("UPDATE cycles SET v='later' WHERE k=2"), complete("UPDATE 1"), active)
+    exchange(sync, active)
+    readback(observer, BASE)
+    exchange(describe(b"P", name) + fetch(name) + wire["close"](b"P", name) + sync,
+             mixed, row(pack("!q", 2), b""), complete("SELECT 1"), wire["CLOSED"], active)
+    exchange(simple("ALTER TABLE cycles ADD COLUMN w text"), complete("ALTER TABLE"), active)
+    exchange(describe(b"S", name) + sync, wire["parameters"](), (b"E", [b"C0A000"]), failed)
+    exchange(simple("ROLLBACK"), complete("ROLLBACK"), idle)
+    exchange(bind(name, name) + fetch(name) + wire["close"](b"S", name) + sync,
+             wire["BOUND"], row(b"1", None), row(b"2", b""), complete("SELECT 2"), wire["CLOSED"], idle)
+    readback(observer, BASE)
+
+
 def transcript(conn, observer, oid, server):
     # Split Describe / Execute / Sync with Flush. Reading the next response
     # also detects a premature ReadyForQuery or duplicate RowDescription.
@@ -711,6 +739,7 @@ def transcript(conn, observer, oid, server):
         exchange(portal(SELECT) + flush, parsed, bound, frames["columns"](oid))
         exchange(execute_portal("") + sync, row(b"1", None), row(b"2", b""), complete("SELECT 2"), idle)
         reject_mutations(exchange, observer, server)
+        mixed_named(exchange, observer, oid)
         insert = run("INSERT INTO cycles VALUES(3,'猫')")
         exchange(insert + flush, parsed, bound, no_data, complete("INSERT 0 1"))
         readback(observer, BASE)
