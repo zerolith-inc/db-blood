@@ -19,6 +19,9 @@ ael.Flow("startup_cases") {
         "Before restoring peer, repeat second on that connection and require no status despite intervening changes on first.",
         "With the current name mixed, BEGIN and SET application_name to tx in separate Queries. Require active state and a tx status after SET. ROLLBACK must report mixed before idle. In one Query setting multi then end, require two SET completions and only the final end status before idle. Repeat mixed after rollback and restore it after the batch to probe the resulting value.",
         "Report any candidate 0A000 for these two SET forms as a compatibility gap. Check rejection separately for no status or name change, failed explicit transaction until ROLLBACK, and idle state after rollback or implicit failure. Never count rejection as a PostgreSQL match.",
+        "Fail on either compatibility gap. Require identical responses on both servers. Emit at most one application_name status per Query, after completed commands and errors and immediately before ReadyForQuery, only for a net change. Check a batch returning to the initial value, an empty prior name, DEFAULT in a transaction, commit without repeated notification, and an interleaved peer.",
+        "On missing relation or syntax error after a reported SET, restore the committed name with the error before failed ReadyForQuery. A blocked SET returns 25P02 and ROLLBACK does not repeat the status. A final read in a successful implicit batch retains its SET. An implicit failing batch loses its SET. A COMMIT inside a batch preserves its SET even if a later statement fails.",
+        "With one row held, suspend a Query after SET and before UPDATE. Require one SET completion, no premature status, and a single final change on successful resume. Cancel a waiting Query with an already reported transaction value and require 57014, restoration and failed state before rollback. Allow PostgreSQL to buffer completed commands until the wait ends.",
         "Replay private mutations of the measured startup parameters, driver state, each SET response, completion and status order, redundant notifications, session interference, transaction states and rollback through the same verifier. Require rejection at the modified observation."
     ]
     satisfies = [ref.requirement("sql_surface"), ref.requirement("postgres_clients")]
@@ -29,7 +32,9 @@ impl.Bind(ref.flow("startup_cases")) {
     verified_by = [
         impl.file("formal/postgres/JdbcStartup.java", purpose = "Read the driver's parameters and state immediately after an ordinary connection."),
         impl.file("nix/sqlancer.nix", purpose = "Run the startup probe with pgJDBC 42.7.8 in UTC."),
-        impl.file("formal/local_process.py", purpose = "Run the same driver and parallel session status checks against the foreground Blood server and report transactional and batch SET gaps."),
+        impl.file("formal/local_process.py", purpose = "Run the same driver and parallel session status checks against the foreground Blood server and compare waiting, resumed and cancelled SET batches on both servers."),
+        impl.file("formal/SimpleWait.tla", purpose = "Bound a waiting Query to one optional SET before UPDATE and one queued read. Check status ordering on completion and suppression on abort."),
+        impl.file("formal/SimpleWait.cfg", purpose = "Check the Once invariant and wait progress."),
         impl.file("formal/postgres/simple_frames.py", purpose = "Frame and read the companion session's Simple Queries."),
         impl.file("formal/postgres/startup.py", purpose = "Use a private PostgreSQL 18.7 cluster to verify libpq TLS, SCRAM authentication, startup parameters and transaction state. Check pgJDBC and raw SET transcripts on both servers and reject mutations."),
         impl.file("tools/readiness", purpose = "Require the PostgreSQL and Blood startup runs, SET boundary observations and negative controls.")

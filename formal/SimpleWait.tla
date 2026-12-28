@@ -1,12 +1,13 @@
 ------------------------- MODULE SimpleWait -------------------------
 EXTENDS Sequences, Naturals
-\* Connection A holds the row. B has submitted BEGIN; UPDATE; COMMIT
+\* Connection A holds the row. B has submitted BEGIN; [SET]; UPDATE; COMMIT
 \* followed by a second Query. A disconnects or commits. B may depart.
-VARIABLES free, probe, locked, half, holder, peer, sent, value
+VARIABLES setting, free, probe, locked, half, holder, peer, sent, value
 query == <<locked, half, holder, peer, sent, value>>
 vars == <<free, probe, query>>
 
-Init == /\ free \in {2,3} /\ probe = "new"
+Init == /\ setting \in BOOLEAN
+        /\ free \in {2,3} /\ probe = "new"
         /\ locked = FALSE /\ half = FALSE /\ holder = "active" /\ peer = "pending" /\ sent = <<>> /\ value = 0
 Release == /\ holder = "active" /\ holder' \in {"commit","disconnect"}
            /\ UNCHANGED locked
@@ -14,14 +15,16 @@ Release == /\ holder = "active" /\ holder' \in {"commit","disconnect"}
            /\ UNCHANGED <<half, peer, sent>>
 Prefix == /\ peer = "pending" /\ peer' = "waiting"
           /\ locked' = TRUE
-          /\ sent' = <<"begin">> /\ UNCHANGED <<half, holder,value>>
+          /\ sent' = IF setting THEN <<"begin","set">> ELSE <<"begin">>
+          /\ UNCHANGED <<half, holder,value>>
 Retry == /\ peer = "waiting" /\ holder = "active"
          /\ UNCHANGED locked
          /\ sent' = sent /\ UNCHANGED <<half, peer, holder, value>>
 Resume == /\ peer = "waiting" /\ holder # "active"
           /\ locked' = FALSE
           /\ peer' = "ready" /\ value' = value + 2
-          /\ sent' = sent \o <<"update","commit","idle">> /\ UNCHANGED <<half, holder>>
+          /\ sent' = sent \o (IF setting THEN <<"update","commit","status","idle">> ELSE <<"update","commit","idle">>)
+          /\ UNCHANGED <<half, holder>>
 Read == /\ peer = "ready" /\ peer' = "done"
         /\ UNCHANGED locked
         /\ sent' = sent \o <<value,"idle">> /\ UNCHANGED <<half, holder,value>>
@@ -118,7 +121,8 @@ QueryStep == Cancel \/ Release \/ Prefix \/ Retry \/ Resume \/ Read \/ Leave \/ 
 \* The cancellation barrier applies to the next Query. A completed
 \* session can still terminate and release an open transaction.
 Terminate == Full /\ peer = "pending" /\ Leave /\ UNCHANGED <<free, probe>>
-Next == Terminate \/ NextProbe \/ (~Pending /\ QueryStep /\ UNCHANGED <<free, probe>>)
+Next == /\ UNCHANGED setting
+        /\ (Terminate \/ NextProbe \/ (~Pending /\ QueryStep /\ UNCHANGED <<free, probe>>))
 Admission == probe = "fresh" => /\ ENABLED (Next /\ probe' = "client")
                                 /\ ~ENABLED (Next /\ probe' = "closed")
 FrameOrder == /\ (probe = "partial" => ENABLED (Next /\ Finish) /\ ENABLED (Next /\ Release))
@@ -136,20 +140,21 @@ DeferredOrder == Full => /\ ~ENABLED (Next /\ Prefix)
                          /\ (peer = "pending" => ENABLED (Next /\ Terminate))
                          /\ (probe = "full" => ENABLED (Next /\ Observe))
 Drain == (probe \in {"startup","fresh"} \/ Pending) ~> probe \in {"client","closed","served"}
-Spec == Init /\ WF_vars(Reopen) /\ WF_vars(Discard) /\ WF_vars(Classify) /\ WF_vars(Standby) /\ WF_vars(Deliver) /\ [][Next]_vars /\ WF_query(Release) /\ WF_query(Prefix)
+Spec == Init /\ WF_vars(Reopen) /\ WF_vars(Discard) /\ WF_vars(Classify) /\ WF_vars(Standby) /\ WF_vars(Deliver) /\ [][Next]_<<setting,vars>> /\ WF_query(Release) /\ WF_query(Prefix)
         /\ WF_query(Resume) /\ WF_query(Read)
 Once == LET completed == peer \in {"ready","done"}
-            prefix == <<"begin","update","commit","idle">>
+            commands == IF setting THEN <<"begin","set">> ELSE <<"begin">>
+            prefix == commands \o <<"update","commit">> \o (IF setting THEN <<"status">> ELSE <<>>) \o <<"idle">>
         IN /\ locked = (peer = "waiting")
            /\ (half => peer # "gone")
            /\ value = (IF holder = "commit" THEN 1 ELSE 0) + (IF completed THEN 2 ELSE 0)
            /\ (completed => holder # "active")
            /\ CASE peer = "pending" -> sent = <<>>
-                [] peer = "waiting" -> sent = <<"begin">>
+                [] peer = "waiting" -> sent = commands
                 [] peer = "ready" -> sent = prefix
                 [] peer = "done" -> sent = prefix \o <<value,"idle">>
-                [] peer = "cancelled" -> sent = <<"begin","57014","failed">>
-                [] peer = "gone" -> sent \in {<<>>, <<"begin">>}
+                [] peer = "cancelled" -> sent = commands \o <<"57014","failed">>
+                [] peer = "gone" -> sent \in {<<>>, commands}
 Cancellable == peer = "waiting" => ENABLED (Next /\ Cancel /\ peer' = "cancelled")
 Progress == <>(peer \in {"done","gone","cancelled"} /\ holder # "active")
 ====================================================================

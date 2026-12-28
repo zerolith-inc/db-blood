@@ -113,9 +113,9 @@ zerolith branch diff main trial --json
 
 [pgJDBC 42.7.8 の接続試験](../.ael/startup.k)は JVM が UTC のときにローカルの `main` へ接続し、`DateStyle=ISO` と `TimeZone=UTC`、ドライバーが単独で実行する `SET application_name` の反映を確認します。拡張 Query を使うプールの操作は別に判定します。
 
-別の2接続で、単独の SET が完了した後、値が変わったときだけ ReadyForQuery の前に ParameterStatus が届くことを確認します。片方の変更後も、もう片方では同じ値の再設定で通知が出ず、DEFAULT でその接続の初期値に戻る必要があります。
+別の2接続で、Simple Query の `SET application_name` を PostgreSQL 18.7 と照合します。1回の Query に複数の SET があっても、すべての完了応答やエラーの後、ReadyForQuery の直前に最後の有効値を1回だけ通知します。前回の通知と同じ値に戻った場合は通知しません。`DEFAULT` は接続ごとの起動値に戻します。
 
-PostgreSQL 18.7 は明示トランザクション内の SET で新しい値を通知し、ROLLBACK で直前の値を通知します。1回の Query で SET を2文送ると、両方が完了してから最後の値だけを通知します。現状の Blood は両方とも `0A000` で拒否するため、この2件は互換性が未達です。拒否時は設定を変えず、明示トランザクションは失敗状態から ROLLBACK で待機状態へ戻り、複数文の暗黙トランザクションは直ちに待機状態へ戻ることを確認します。
+明示トランザクション中の変更はその Query の末尾で通知します。COMMIT で値を保持し、ROLLBACK で取引前の値に戻します。途中でエラーや待機中の取消が起きると、そのエラー応答で取引前の値に戻るため、続く ROLLBACK では再通知しません。同じ Query の途中で COMMIT が成功した場合、後の文が失敗しても確定した値は残ります。ロック待ちの途中では設定値を通知せず、再開後の完了時に判定します。
 
 - **SQL**　各種JOIN、集計、ウィンドウ関数、再帰CTE、サブクエリ、UPSERT、RETURNING、スキーマ変更、複合索引、主キー・外部キー・一意性・CHECK・NOT NULLを扱います。
 - **型**　整数、浮動小数、NUMERIC、文字列、真偽値、バイナリ、UUID、日時、JSONB、配列などが対象です。値の型、NULL、文字表現とバイナリ表現を照合します。
