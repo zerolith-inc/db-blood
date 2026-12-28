@@ -28,7 +28,7 @@ ael.Component("host") {
 }
 
 impl.Bind(ref.component("host")) {
-    owns = [impl.glob("pkg/host/**"), impl.glob("server.blood")]
+    owns = [impl.glob("pkg/host/**"), impl.glob("server.blood"), impl.glob("operator.blood"), impl.glob("management.blood")]
 }
 
 ael.Invariant("restorable_root") {

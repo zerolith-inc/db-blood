@@ -1,0 +1,94 @@
+namespace zerolith
+
+priv fn invalid_request() -> control.Response { control.failure(400, "invalid", .None, "fix_request") }
+priv fn missing_resource() -> control.Response { control.failure(404, "not_found", .None, "fix_request") }
+
+priv fn diff_ids(query: str) -> Option<(u64, u64)> {
+    let left: Option<u64> = .None
+    let right: Option<u64> = .None
+    for field in query.splitn("&", 3) {
+        let pair = field.splitn("=", 2)
+        if pair.len() != 2 || pair[1].starts_with("+") { return .None }
+        let id: Option<u64> = try std.num.parse_u64(pair[1])
+        if id.is_none() { return .None }
+        if pair[0] == "left" && left.is_none() { left = id }
+        else if pair[0] == "right" && right.is_none() { right = id }
+        else { return .None }
+    }
+    let .Some(a) = left else { return .None }
+    let .Some(b) = right else { return .None }
+    .Some((a, b))
+}
+
+priv fn diff_reply(mut e: transactions.Engine, now: u64, query: str)
+    -> control.Response needs { std.sys.Fs, commit.Events } fails { branches.Error } {
+    let .Some((left, right)) = diff_ids(query) else { return invalid_request() }
+    let diff = try {
+        executor.changes(mut e, now, .Branch { id: left, at: .Head }, .Branch { id: right, at: .Head })?
+    } catch {
+        catalog.Error.Corrupt | catalog.Error.Invalid => fail branches.Error.Corrupt,
+        branches.Error.Invalid => {
+            // A clock behind the latest commit also makes head selection invalid.
+            for id in [left, right] {
+                try { e.check_live(id, now)? } catch {
+                    branches.Error.Invalid => return missing_resource(),
+                    _ => ?
+                }
+            }
+            return control.failure(503, "unavailable", .None, "retry")
+        },
+        _ => ?
+    }
+    let out = std.json.Writer.new()
+    out.begin_object()
+    for (key, pos) in [("base", diff.base), ("left", diff.left), ("right", diff.right)] {
+        out.key(key)
+        out.begin_object()
+        out.field_u64("branch_id", pos.branch)
+        out.field_u64("cut", pos.cut)
+        out.end_object()
+    }
+    out.key("changes")
+    out.begin_object()
+    out.field("left", diff.lhs)
+    out.field("right", diff.rhs)
+    out.end_object()
+    out.end_object()
+    .{ status: 200, body: std.json.Writer.finish(move out) }
+}
+
+// Only the authenticated local database administrator can use this dispatcher.
+priv fn management(mut e: transactions.Engine, now: u64, scope: command.Context, req: httpwire.Request)
+    -> control.Response needs { std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error, branches.Error } {
+    // Even context discovery and rejected routes can be the first deadline crossing.
+    e.observe(now)?
+    if req.method == "GET" {
+        if !req.body.is_empty() { return invalid_request() }
+        if req.path == "/v1/context" { return .{ status: 200, body: std.json.encode(scope) } }
+    }
+    let base = "/v1/tenants/${scope.tenant}/databases/${scope.database}"
+    let .Ok(path) = try req.path.strip_prefix(base) else { return missing_resource() }
+    if !path.starts_with("/") { return missing_resource() }
+    if req.method != "GET" {
+        let actor = branches.Actor { principal: scope.principal.clone() }
+        return control.submit(mut e, now, actor, req.method, path, req.body)?
+    }
+    let target = path.splitn("?", 2)
+    if target[0] == "/diff" {
+        if target.len() != 2 { return invalid_request() }
+        return diff_reply(mut e, now, target[1])?
+    }
+    if target[0] == "/branches" || target[0] == "/snapshots" {
+        if target.len() != 1 { return invalid_request() }
+        return control.listing(mut e, now, path == "/snapshots", .None)?
+    }
+    if (try target[0].strip_prefix("/requests/")) is .Ok(segment) {
+        if target.len() != 1 || segment.contains("/") { return invalid_request() }
+        let id = ""
+        if (try std.url.decode_segment(segment, mut id)) is .Err(_) { return invalid_request() }
+        let reply = control.outcome(mut e, now, scope.principal, id)?
+        if reply.status == 201 { reply.status = 200 }
+        return reply
+    }
+    missing_resource()
+}

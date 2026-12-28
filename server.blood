@@ -13,7 +13,7 @@ priv enum StartupFailure { Busy, InvalidStore }
 
 priv struct Client {
     watch: Watch = .Read, notified: bool = false,
-    fd: i32, pid: u32, login: pgwire.Handshake, session: executor.Session,
+    fd: i32, pid: u32, branch: u64 = 0, login: pgwire.Handshake, session: executor.Session,
     input: std.bytes.Bytes, output: std.bytes.Bytes, query: QueryState = .Idle, closing: bool = false,
 }
 
@@ -50,9 +50,35 @@ priv fn refuse(mut c: Client, code: str, message: str) fails { pgwire.Error } {
     c.closing = true
 }
 
-priv fn admit(mut c: Client, verifier: pgwire.Verifier, cancel_only: bool)
-    needs { std.sys.Random } fails { pgwire.Error, std.os.Errno } {
-    let answer = try { c.login.receive(c.input.view_of(), verifier, c.pid)? } catch {
+priv fn wall_seconds() -> u64 needs { std.sys.Clock } {
+    (std.sys.Clock.wall().ns / 1000000000).to_u64()
+}
+
+// Bind the selected name once, before sending the challenge. The final
+// proof can only open that identity, even if the name has since moved.
+priv fn admit(mut c: Client, verifier: pgwire.Verifier, cancel_only: bool, mut e: transactions.Engine)
+    needs { std.sys.Random, std.sys.Clock, std.sys.Fs, commit.Events }
+    fails { pgwire.Error, std.os.Errno, branches.Error } {
+    let offered: Vec<str> = []
+    let ids: Vec<u64> = []
+    if !cancel_only && c.login.accepting_startup() && c.input.len() >= 8 {
+        let raw = c.input.view_of()
+        if std.bytes.load_u32_be(raw, 0).to_u64() <= raw.len() && std.bytes.load_u32_be(raw, 4) >> 16 == 3 {
+            for root in e.roots(wall_seconds(), false)? {
+                let .Ok(name) = try std.text.from_utf8(root.name) else { fail branches.Error.Corrupt }
+                offered.push("branch:${root.id}")
+                ids.push(root.id)
+                offered.push("name:$name")
+                ids.push(root.id)
+                if !name.starts_with("branch:") && !name.starts_with("name:") {
+                    offered.push(name)
+                    ids.push(root.id)
+                }
+            }
+        }
+    }
+    if cancel_only { offered.push("main") }
+    let answer = try { c.login.receive(c.input.view_of(), verifier, c.pid, offered)? } catch {
         pgwire.AdmissionError.Database(name) => { refuse(mut c, "3D000", "database \"$name\" does not exist")?; return },
         pgwire.AdmissionError.Unsupported(version) => {
             let major = version >> 16
@@ -77,7 +103,23 @@ priv fn admit(mut c: Client, verifier: pgwire.Verifier, cancel_only: bool)
         c.input.consume(size)
         if cancel_only && !c.login.accepting_startup() && c.login.cancellation().is_none() {
             refuse(mut c, "53300", "remaining connection slot is reserved for cancellation")?
-        } else { c.output.push_bytes(reply) }
+        } else {
+            if !ids.is_empty() {
+                let database = c.login.database()
+                for i in 0..offered.len() {
+                    if offered[i] == database { c.branch = ids[i]; break }
+                }
+            }
+            if c.login.ready() {
+                try { e.check_live(c.branch, wall_seconds())? } catch {
+                    branches.Error.Invalid => { refuse(mut c, "3D000", "database no longer available")?; return },
+                    _ => ?
+                }
+                c.session = executor.Session.new(c.branch)
+                c.session.describe_sources()
+            }
+            c.output.push_bytes(reply)
+        }
     }
 }
 
@@ -159,11 +201,13 @@ priv struct Reserved { client: Client, until: u64 }
 
 // Startup connections are also the cancellation channel. Read them
 // nonblocking even if a poll batch was full or a timer already expired.
-priv fn startup(mut c: Client, verifier: pgwire.Verifier, reserved: bool)
-    -> Option<pgwire.Cancellation> needs { std.sys.Net, std.sys.Random, std.sys.Stdio } {
+priv fn startup(mut c: Client, verifier: pgwire.Verifier, reserved: bool, mut e: transactions.Engine)
+    -> Option<pgwire.Cancellation> needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Clock, commit.Events }
+    fails { branches.Error } {
     let alive = c.output.len() != 0 || transfer(mut c, false)
     if alive && c.output.len() == 0 {
-        try { admit(mut c, verifier, reserved)? } catch {
+        try { admit(mut c, verifier, reserved, mut e)? } catch {
+            branches.Error.Unavailable | branches.Error.Corrupt => fail branches.Error.Unavailable,
             _ => {
                 std.sys.Stdio.eprintln("zerolith: startup closed on processing error")
                 alive = false
@@ -182,12 +226,12 @@ priv fn startup(mut c: Client, verifier: pgwire.Verifier, reserved: bool)
 
 priv fn service_reserved(mut slot: Option<Reserved>, queued: bool, verifier: pgwire.Verifier,
     mut clients: Vec<Client>, mut e: transactions.Engine, mut poll: std.sys.Poller)
-    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, commit.Events } fails { std.sys.IoError, branches.Error } {
     let .Some(r) = std.mem.replace(mut slot, .None) else { return }
     // Sample the deadline before the final read. A stall after sending
     // the negotiation reply can span both cancellation and expiry.
     let expired = std.sys.Clock.now() >= r.until
-    if startup(mut r.client, verifier, true) is .Some(request) {
+    if startup(mut r.client, verifier, true, mut e)? is .Some(request) {
         cancel_wait(mut clients, mut e, mut poll, request) ?? std.sys.Stdio.eprintln("zerolith: cancellation failed")
     }
     let done = r.client.closing && r.client.output.len() == 0
@@ -199,7 +243,7 @@ priv fn service_reserved(mut slot: Option<Reserved>, queued: bool, verifier: pgw
 
 priv fn service_clients(mut clients: Vec<Client>, verifier: pgwire.Verifier, deferred: bool,
     mut e: transactions.Engine, mut poll: std.sys.Poller)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, commit.Events, std.sys.Clock } fails { std.sys.IoError, branches.Error } {
     let i = clients.len()
     while i > 0 {
         i -= 1
@@ -212,7 +256,7 @@ priv fn service_clients(mut clients: Vec<Client>, verifier: pgwire.Verifier, def
         // Only startup changes its watch here. A paused SQL socket
         // must dispatch its buffered frame before another read sees FIN.
         if !clients[i].login.ready() && !clients[i].closing {
-            if startup(mut clients[i], verifier, false) is .Some(request) {
+            if startup(mut clients[i], verifier, false, mut e)? is .Some(request) {
                 cancel_wait(mut clients, mut e, mut poll, request) ?? std.sys.Stdio.eprintln("zerolith: cancellation failed")
             }
             clients[i].notified = false
@@ -298,10 +342,10 @@ priv fn release_standby(mut standby: i32) needs { std.sys.Fs } {
     }
 }
 
-priv fn serve(path: str, port: u16, file: str)
+priv fn serve(path: str, port: u16, file: str, socket: Option<str>)
     needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Random,
-        commit.Events, parser.PgQuery, executor.Pglz }
-    fails { std.sys.IoError, std.os.Errno, commit.Error, branches.Error, pgwire.AdmissionError, std.Malformed, StartupFailure } {
+        std.sys.Unix, httpwire.Http, commit.Events, parser.PgQuery, executor.Pglz }
+    fails { std.sys.IoError, std.os.Errno, commit.Error, branches.Error, pgwire.Error, pgwire.AdmissionError, std.Malformed, StartupFailure } {
     let secret = std.sys.Fs.open(file, .ReadNonBlockNoFollow)?
     let verifier = {
         defer std.sys.Fs.close_quiet(move secret)
@@ -331,6 +375,9 @@ priv fn serve(path: str, port: u16, file: str)
     let poll = std.sys.Poll.open()?
     defer std.sys.Poll.close(mut poll) ?? ()
     std.sys.Poll.register_fd(mut poll, listener.borrow(), .{ raw: 0 }, std.sys.Interest.of(.Readable))?
+    let admin = open_operator(socket, mut poll, .{ tenant: std.enc.hex_str(local.tenant.bytes),
+        database: std.enc.hex_str(local.database.bytes), principal: "postgres" })?
+    defer close_operator(mut admin)
     let clients: Vec<Client> = []
     let slot: Option<Reserved> = .None
     // Keep a descriptor for cancellation separate from the WAL spare.
@@ -412,6 +459,12 @@ priv fn serve(path: str, port: u16, file: str)
             if deferred && needs_admission(clients[j]) { continue }
             try { dispatch(mut clients[j], mut local.engine)? } catch {
                 commit.Error.Unknown | branches.Error.Unavailable => fail branches.Error.Unavailable,
+                branches.Error.Invalid => {
+                    let results = clients[j].session.take_completed()
+                    clients[j].output.push_bytes(pgwire.encode(.{ results, state: .Idle, waiting: true })?)
+                    refuse(mut clients[j], "57P01", "branch no longer available")?
+                    clients[j].session.disconnect(mut local.engine) ?? ()
+                },
                 _ => {
                     clients[j].closing = true
                     clients[j].output.clear()
@@ -421,6 +474,7 @@ priv fn serve(path: str, port: u16, file: str)
             update_watch(mut clients[j], mut poll)?
             break
         }
+        service_operator(mut admin, mut poll, mut local.engine)?
     }
     if slot is .Some(r) { close_client(mut r.client, mut local.engine, mut poll) }
     for i in 0..clients.len() { close_client(mut clients[i], mut local.engine, mut poll) }
