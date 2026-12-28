@@ -90,6 +90,109 @@ def compare(name, base, left, right, case):
     diffs["verify"](case, reply["changes"])
 
 
+def read_only(conn, rows):
+    query = local["query"]
+    query(conn, client["SELECT"], [rows])
+    query(conn, "BEGIN; DELETE FROM items", [{"tag": "BEGIN"}, {"error": "25006"}], "INERROR")
+    query(conn, client["SELECT"], [{"error": "25P02"}], "INERROR")
+    query(conn, "ROLLBACK", [{"tag": "ROLLBACK"}])
+    query(conn, "SELECT * FROM items FOR UPDATE", [{"error": "25006"}])
+    query(conn, client["SELECT"], [rows])
+
+
+def revoked_view(conn):
+    conn.pgconn.send_query(client["SELECT"].encode())
+    revoked(local["next_result"](conn, time.monotonic() + 4, "retired view"))
+
+
+def historical(executable, root):
+    local["configure"](root)
+    data, state = root / "db", root / "state"
+    for directory in (data, state):
+        directory.mkdir(mode=0o700)
+    os.environ.update(ZEROLITH_ADMIN_SOCKET=str(root / "operator.sock"), ZEROLITH_STATE_DIR=str(state))
+    port = local["free_port"]()
+
+    def connect(name):
+        return closing(psycopg.connect(dsn(port, name), autocommit=True))
+
+    def view(kind, name, identity, cut, *args):
+        result = cli(kind, "view", name, *args)
+        tag = "history" if kind == "branch" else "snapshot"
+        target = {kind + "_id": identity, "dbname": f"{tag}:{identity}:{cut}"}
+        check(result, dict(target=target, read_only=True, cut=cut))
+        return result
+
+    with local["running"](executable, data, port) as (proc, admin):
+        ctx = api("GET", "/v1/context", 200)
+        path = f"/v1/tenants/{ctx['tenant']}/databases/{ctx['database']}/view"
+        # Initial main has cut zero at the epoch. The time is in the window,
+        # but a direct version lookup of that same predecessor is expired.
+        instant = int(time.time()) - 1
+        empty = view("branch", "main", 0, 0, "--at", f"at:{instant}")
+        check(api("GET", f"{path}?at={instant}&branch_id=0", 200), empty)
+        for query in ("", "?", "?branch_id=0", "?at=1", "?branch_id=0&version=1&at=1",
+                      "?snapshot_id=1&version=2", "?snapshot_id=1&snapshot_id=1",
+                      "?branch_id=0&branch_id=0", "?version=+1&branch_id=0",
+                      "?branch_id=0&version=18446744073709551616", "?branch_id=0&v=1"):
+            check(api("GET", path + query, 400)["code"], "invalid")
+        for query in ("version=0", "at=0", "version=999999", "at=9999999999"):
+            check(api("GET", path + "?branch_id=0&" + query, 410)["code"], "unavailable_version")
+        sql(port, "main", client["SEED"], "CREATE TABLE\nCREATE INDEX\nINSERT 0 2\n")
+        with connect(empty["target"]["dbname"]) as reader:
+            local["query"](reader, client["SELECT"], [{"error": "42P01", "statement_position": "15"}])
+
+        branch = cli("branch", "create", "past", "--from", "main")["id"]
+        pin = cli("snapshot", "create", "past", "--from", "past")["id"]
+        old = view("branch", "past", branch, branch, "--at", str(pin))
+        check(view("branch", f"id:{branch}", branch, branch, "--at", f"at:{int(time.time())}"), old)
+        check(api("GET", f"{path}?version={branch}&branch_id={branch}", 200), old)
+        saved = view("snapshot", "past", pin, branch)
+        check(api("GET", f"{path}?snapshot_id={pin}", 200), saved)
+        history, snapshot = (item["target"]["dbname"] for item in (old, saved))
+        for name in (history, snapshot, "history:bad", "snapshot:bad"):
+            cli("branch", "create", name, "--from", "main")
+            sql(port, "name:" + name, "UPDATE items SET label='alias' WHERE id=1", "UPDATE 1\n")
+            sql(port, "name:" + name, client["SELECT"], "1|alias\n2|keep\n")
+        for name in ("history:bad", "snapshot:bad", f"history:{branch}:{pin}", f"snapshot:{pin}:0"):
+            missing(port, name)
+        with connect(history) as reader, connect(snapshot) as pinned:
+            sql(port, "past", "ALTER TABLE items ADD v text; DELETE FROM items", "ALTER TABLE\nDELETE 2\n")
+            for conn in (reader, pinned):
+                read_only(conn, client["BASE"])
+            for name in (history, snapshot):
+                sql(port, name, client["SELECT"], "1|base\n2|keep\n")
+            cli("branch", "drop", "past")
+            replacement = cli("branch", "create", "past", "--from", "main")["id"]
+            revoked_view(reader)
+            missing(port, history)
+            api("GET", f"{path}?branch_id={branch}&version={branch}", 404)
+            read_only(pinned, client["BASE"])
+            check(view("snapshot", "past", pin, branch), saved)
+        live = view("branch", "past", replacement, replacement, "--at", str(replacement))["target"]["dbname"]
+        local["stop"](proc, admin, signal.SIGKILL)
+
+    with local["running"](executable, data, port) as (proc, admin):
+        missing(port, history)
+        sql(port, snapshot, client["SELECT"], "1|base\n2|keep\n")
+        with connect(snapshot) as pinned, connect(live) as reader:
+            local["query"](pinned, "BEGIN", [{"tag": "BEGIN"}], "INTRANS")
+            cli("snapshot", "drop", "past")
+            new_pin = cli("snapshot", "create", "past", "--from", "main")["id"]
+            revoked_view(pinned)
+            missing(port, snapshot)
+            api("GET", f"{path}?snapshot_id={pin}", 404)
+            current = view("snapshot", "past", new_pin, catalog()["main"]["head"])
+            read_only(reader, client["BASE"])
+            deadline = cli("branch", "ttl", "past", "--seconds", "2")["expires_at"]
+            time.sleep(max(0, deadline - time.time() + .05))
+            revoked_view(reader)
+            missing(port, live)
+            api("GET", f"{path}?branch_id={replacement}&version={replacement}", 404)
+            sql(port, current["target"]["dbname"], client["SELECT"], "1|base\n2|keep\n")
+        local["stop"](proc, admin, signal.SIGTERM)
+
+
 def replay(executable, root):
     local["configure"](root)
     data, state = root / "db", root / "state"
@@ -221,4 +324,7 @@ def replay(executable, root):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         replay(sys.argv[1], Path(tmp))
+    with tempfile.TemporaryDirectory() as tmp:
+        historical(sys.argv[1], Path(tmp))
+    print("M6 historical views: typed psql targets, fixed rows, read-only transactions and retirement checked.")
     print("M6 local workspace: psql, HTTP, CLI, two pinned diffs, name reuse, expiry and two crash recoveries checked.")

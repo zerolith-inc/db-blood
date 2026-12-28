@@ -102,6 +102,9 @@ ael.Flow("workspace_cases") {
         "Use two tenants with the same database and branch names. Lose a committed fork response, restart or change leader, then retry twice. Require one identity and one history entry. Change the payload and require conflict.",
         "Reject a duplicate branch name, free the name and replay the same request. Require the recorded conflict. Lose a CLI drop before delivery and recreate that name. Retrying the drop must not touch the new ID.",
         "Authorize a named snapshot separately, retire its source and read the snapshot successfully. Release it during a scan. Finish that scan and reject the following statement.",
+        "Use the local administrator CLI branch view NAME --at VERSION or --at at:SECONDS and snapshot view NAME with scoped GET /view. Return read_only=true, the resolved cut and a credential-free target with branch_id or snapshot_id and dbname history:ID:CUT or snapshot:ID:CUT. Reserve typed prefixes even when invalid, and use name: for a literal branch.",
+        "Connect psql to the returned target. Cover a retained time whose last change predates the window. Reject ambiguous selectors, wrong cuts and stale IDs. Keep schema and rows through live edits and rollback, reject writes and row locks with 25006 and subsequent statements in the failed block with 25P02. Release readers on close.",
+        "After source retirement and name reuse, terminate the old branch view at next dispatch with 57P01 and preserve the named view through restart. Reject the old pin after release and the new branch view at TTL, both on existing connections and on reconnect.",
         "Hold an active transaction past the idle interval. Verify it survives. Release it, observe suspension, then race two new connections with revocation, branch expiry and recreation under the same name.",
         "Require one authoritative resume. Reject stale credentials and late commits, keep the new branch untouched, and deny cross-tenant reads including lists, diffs, cursors and historical views.",
         "Resolve before, at and after a retained commit by time and version. Race a pinned read with GC. Reject expired cuts while preserving acquired pins and test diff pagination during concurrent edits."
@@ -154,5 +157,12 @@ impl.Bind(ref.flow("retained_fork_recovery")) {
         impl.file("formal/postgres/direct_sql.py", purpose = "Use a PostgreSQL template copy as the logical fork and compare actual index and sequential plans. This does not establish fork cost, retention or Blood recovery."),
         impl.file("sqlcheck.blood", purpose = "Run local SQL on divergent branches, retire the ancestor and restored copy, and compare recovered rows, column metadata and actual heap and index ranges on main and leaf."),
         impl.file("formal/sql_process.py", purpose = "Kill the local process around checkpoint collection, WAL sync, SQL completion and replay. Reopen twice per crash scenario and reject a stale checkpoint missing the surviving SQL transaction.")
+    ]
+}
+
+impl.Bind(ref.flow("workspace_cases")) {
+    verified_by = [
+        impl.file("formal/local_workspace.py", purpose = "Resolve version, time and pin targets with the local administrator API and CLI. Use psql and libpq to check pinned SQL through DDL, branch deletion, expiry, snapshot release, name reuse and restart."),
+        impl.file("pkg/executor/history_tests.blood", purpose = "Check actual reader release on disconnect, inclusive expiry and pinned reads during collection.")
     ]
 }
