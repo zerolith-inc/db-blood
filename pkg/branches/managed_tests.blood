@@ -1,0 +1,156 @@
+namespace branches
+
+priv fn trial(ttl: u64) -> Action {
+    .Fork { branch: 0, at: .Head, name: "試験", ttl: .Some(ttl) }
+}
+
+@tag("native")
+test "managed success and occupied decision stay bound to their principal across name reuse and GC" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let a = Actor { principal: "a", agent: .Some("bot"), run: .Some("first") }
+        let b = Actor { principal: "b" }
+        let created = Receipt { actor: a.clone(), request_id: "same", action: trial(10), version: 1,
+            outcome: .Created { source: 0, expires_at: .Some(20) } }
+        let denied = Receipt { actor: b.clone(), request_id: "same", action: trial(10), version: 2, outcome: .Occupied }
+        {
+            let db = open_db(.Create)?
+            defer Database.close(move db)
+            assert db.request(10, a, "same", trial(10))? == created
+            assert db.receipt("b", "same")? == .None
+            assert db.request(11, b, "same", trial(10))? == denied
+            assert db.request(12, a, "same", trial(10))? == created
+            let conflict = try { let _ = db.request(13, a, "same", trial(11))?; false }
+                catch { Error.Conflict => true, _ => ? }
+            assert conflict
+            assert db.request(14, a, "drop", .Drop(1))?.outcome == .Retired
+            assert db.request(15, b, "same", trial(10))? == denied
+            assert db.apply(90000, .Checkpoint)? == 4
+            assert db.request(90001, b, "fresh", trial(10))?.version == 5
+        }
+        std.sim.Disk.crash(0)
+        let db = open_db(.Recover)?
+        defer Database.close(move db)
+        assert db.receipt("a", "same")? == .Some(created.clone())
+        assert db.request(90002, a, "same", trial(10))? == created
+        assert db.request(90002, b, "same", trial(10))? == denied
+        assert db.request(90002, a, "drop", .Drop(1))?.version == 3
+        assert db.head(5)? == 5
+        assert db.apply(90003, .Checkpoint)? == 6
+    }
+}
+
+@tag("native")
+test "managed TTL changes are anchored at commit and stop pending writes without retiring a reader or pin" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let a = Actor { principal: "a" }
+        let patch = Action.Lifetime { id: 1, ttl: .Some(3) }
+        let change: Vec<types.Change> = [.{ key: [1], value: .Some([7]) }]
+        {
+            let db = open_db(.Create)?
+            defer Database.close(move db)
+            assert db.request(1, a, "new", trial(2))?.version == 1
+            assert db.request(2, a, "extend", patch)?.outcome == .Changed(.Some(5))
+            assert db.apply(3, .Write { branch: 1, changes: change.clone() })? == 3
+            assert db.request(3, a, "pin", .Pin { branch: 1, at: .Time(3), name: "save" })?.outcome == .Pinned(3)
+            assert db.apply(4, .Checkpoint)? == 5
+        }
+        std.sim.Disk.crash(0)
+        let db = open_db(.Recover)?
+        defer Database.close(move db)
+        let view = View.Branch { id: 1, at: .Head }
+        let reader = db.acquire(4, view)?
+        assert db.request(5, a, "extend", patch)?.outcome == .Changed(.Some(5))
+        assert (try db.acquire(5, view)) is .Err(Error.Invalid)
+        let refused = try { let _ = db.apply(5, .Write { branch: 1, changes: change })?; false }
+            catch { Error.Invalid => true, _ => ? }
+        assert refused
+        assert db.request(5, a, "late", .Lifetime { id: 1, ttl: .None })?.outcome == .Expired
+        assert db.expire(5)? == 1
+        assert db.expire(6)? == 0
+        assert db.request(6, a, "late", .Lifetime { id: 1, ttl: .None })?.outcome == .Expired
+        let restored = db.request(6, a, "restore", .Restore { pin: 4, name: "試験", ttl: .Some(5) })?
+        assert restored.outcome == .Created { source: 3, expires_at: .Some(11) }
+        let id = restored.version
+        assert id == 8
+        assert db.request(7, a, "unpin", .Release(4))?.outcome == .Released
+        assert db.request(8, a, "clear", .Lifetime { id, ttl: .None })?.outcome == .Changed(.None)
+        assert db.apply(90000, .Checkpoint)? == 11
+        assert db.expire(90000)? == 0
+        assert db.latest(id, [1])? == .Some([7])
+        assert db.get(reader, [1])? == .Some([7])
+        db.finish(reader)?
+    }
+}
+
+@tag("native")
+test "managed malformed input cannot consume a request ID and main cannot be expired" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let db = open_db(.Create)?
+        defer Database.close(move db)
+        let a = Actor { principal: "a" }
+        for action in [trial(0), trial(std.u64.MAX), Action.Pin { branch: 0, at: .Head, name: "x/y" }] {
+            let refused = try { let _ = db.request(1, a, "id", action)?; false }
+                catch { Error.Invalid => true, _ => ? }
+            assert refused
+            assert db.receipt("a", "id")? == .None
+        }
+        assert db.request(1, a, "id", trial(1))?.version == 1
+        assert db.request(2, a, "expire", .Lifetime { id: 0, ttl: .Some(1) })?.outcome == .Protected
+        assert db.request(2, a, "drop", .Drop(0))?.outcome == .Protected
+        assert db.head(0)? == 0
+    }
+}
+
+@tag("native")
+test "managed lost WAL acknowledgement fences the handle and recovers the effect and outcome exactly once" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let a = Actor { principal: "a" }
+        {
+            let db = open_db(.Create)?
+            defer Database.close(move db)
+            let stopped = try {
+                provide { GuardSync } { let _ = db.request(7, a, "x", trial(10))? }
+                false
+            } catch { commit.Error.Unknown => true, _ => ? }
+            assert stopped
+            assert (try db.receipt("a", "x")) is .Err(Error.Unavailable)
+        }
+        std.sim.Disk.crash(0)
+        for i in 0..2u64 {
+            let db = open_db(.Recover)?
+            defer Database.close(move db)
+            let result = db.request(8+i, a, "x", trial(10))?
+            assert result.version == 1
+            assert result.outcome == .Created { source: 0, expires_at: .Some(17) }
+            assert db.heads()?.len() == 2
+            assert db.apply(8+i, .Checkpoint)? == 2+i
+        }
+    }
+}
+
+test "managed replay rejects a different result, principal collision or changed publication version" {
+    let c = initial()
+    let item = Receipt { actor: .{ principal: "a" }, request_id: "id", action: trial(10), version: 1,
+        outcome: .Created { source: 0, expires_at: .Some(18) } }
+    let bad = item.clone()
+    bad.outcome = .Occupied
+    assert (try publish(mut c, 1, 8, .Managed(bad))) is .Err(Error.Invalid)
+    assert (try publish(mut c, 1, 9, .Managed(item.clone()))) is .Err(Error.Invalid)
+    assert c == initial()
+    let data = encode_edit(1, 8, .Managed(item.clone()))?
+    let (version, time, edit) = decode_edit(data)?
+    publish(mut c, version, time, edit)?
+    assert (try publish(mut c, 2, 8, .Managed(item.clone()))) is .Err(Error.Invalid)
+    let duplicate = item.clone()
+    duplicate.version = 2
+    duplicate.outcome = .Occupied
+    assert (try publish(mut c, 2, 8, .Managed(duplicate))) is .Err(Error.Invalid)
+    assert decode_blocks(encode_blocks(c)?)? == c
+    let extra = encode_blocks(c)?
+    extra[0].push(0)
+    assert (try decode_blocks(extra)) is .Err(Error.Corrupt)
+}
