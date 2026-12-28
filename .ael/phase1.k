@@ -4,8 +4,8 @@ import ael.impl
 
 ael.Requirement("phase_one") {
     title = "Phase 1 release scope"
-    statement = "Ship a standalone self-hosted relational database that ordinary PostgreSQL applications and isolated agent runs can use against the same data."
-    description = "Target an open-source release of the Blood executable. All acceptance flows are required. A successful local demo establishes only that scenario. Advanced merge, graph, hybrid search, typed SDK, managed hosting, distributed SQL and HTAP are later work."
+    statement = "Ship a standalone self-hosted relational database for PostgreSQL applications, protected customer branches and isolated agent workspaces."
+    description = "Target an open-source release of the Blood executable. All acceptance flows are required. Automatic idle suspension is an optional capability. Test sleep-specific product transitions when offered and record capability absence explicitly otherwise. Always execute the reference schedules and the equivalent restart and failover checks. A successful local demo establishes only that scenario. Fleet-wide schema rollout, advanced merge, graph, hybrid search, typed SDK, managed hosting, distributed SQL and HTAP are later work."
 }
 
 ael.Decision("verification_first") {
@@ -88,7 +88,7 @@ ael.Flow("isolation_cases") {
 
 ael.Flow("workspace_cases") {
     title = "Agent lifecycle acceptance"
-    statement = "Exercise authorization, idempotency, time travel and wake-up against actual API, CLI and SQL entry points."
+    statement = "Exercise authorization, idempotency, time travel, restart and any supported idle wake through actual API, CLI and SQL entry points."
     mode = "pipeline"
     steps = [
         ael.Step(ref.component("postgres").operation("session")) { action = "Retire a bound branch and reuse its name. Refuse to redirect existing prepared statements to the replacement." },
@@ -98,14 +98,16 @@ ael.Flow("workspace_cases") {
         ael.Step(ref.component("control").operation("credential")) { action = "Issue a trial credential and let it expire. Reject a new statement and refuse using it for another branch." },
         ael.Step(ref.component("control").operation("inspect")) { action = "List branches as a restricted principal. Omit unauthorized branches and refuse their history and diffs." },
         ael.Step(ref.component("control").operation("manage")) { action = "Expire trial while a reader is pinned. Finish that read, refuse new work on the retired ID and permit fresh name reuse." },
-        ael.Step(ref.component("control").operation("provision")) { action = "Bootstrap one empty directory and reopen it. Preserve the initial tenant, database and main IDs. Reject duplicate names, branch-only provisioning, loopback without operator authorization, main expiry and main deletion." },
+        "Keep the fixture customer ID in the calling application. Persist its mapping to the returned database and protected root there. Require no tenant field, tenant endpoint or managed account. Run the equal-name scenario both in separate stores and as A/staging and B/staging in one database.",
+        ael.Step(ref.component("control").operation("provision")) { action = "Bootstrap one empty directory and reopen it. Preserve the initial database and main IDs. Require the application fixture to retain its customer mapping separately. Reject duplicate names, branch-only provisioning, loopback without operator authorization, main expiry and main deletion." },
         ael.Step(ref.component("control").operation("request")) { action = "Replay the same ID after a recorded name conflict and name release. Return the conflict again without creating a branch." },
         "As the administrator grant an agent connect, read and write on trial with a matching SQL role. Issue a short-lived credential, update trial and deny the same credential on main. Revoke the grant and reject further writes on the existing session.",
-        "Use two tenants with the same database and branch names. Lose a committed fork response, restart or change leader, then retry twice. Require one identity and one history entry. Change the payload and require conflict.",
+        "Use two independent local stores with the same database and branch names, then separate customer roots with identical child names in one database. Lose a committed fork response, restart or change leader, then retry twice. Require one identity and one history entry. Change the payload and require conflict.",
         "Reject a duplicate branch name, free the name and replay the same request. Require the recorded conflict. Lose a CLI drop before delivery and recreate that name. Retrying the drop must not touch the new ID.",
         "Authorize a named snapshot separately, retire its source and read the snapshot successfully. Release it during a scan. Finish that scan and reject the following statement.",
+        "Always run the following connection race across restart and leader change with suspension off. Verify no idle transaction is interrupted by the disabled timer. Additionally run the idle-triggered variant when supported.",
         "Hold an active transaction past the idle interval. Verify it survives. Release it, observe suspension, then race two new connections with revocation, branch expiry and recreation under the same name.",
-        "Require one authoritative resume. Reject stale credentials and late commits, keep the new branch untouched, and deny cross-tenant reads including lists, diffs, cursors and historical views.",
+        "Require one authoritative resume. Reject stale credentials and late commits, keep the new branch untouched, and deny cross-scope and cross-database reads including lists, diffs, cursors and historical views.",
         "Resolve before, at and after a retained commit by time and version. Race a pinned read with GC. Reject expired cuts while preserving acquired pins and test diff pagination during concurrent edits."
     ]
     satisfies = [ref.requirement("agent_branches"), ref.requirement("branch_history")]
@@ -136,7 +138,7 @@ ael.Flow("phase_one_acceptance") {
         ref.flow("before_implementation"),
         ref.flow("preflight_cases"), ref.flow("retained_index_cases"), ref.flow("decision_recovery_cases"),
         ref.flow("archive_gc_cases"), ref.flow("logical_meter_cases"), ref.flow("fork_recovery_cases"), ref.flow("authority_retry_cases"),
-        ref.flow("blood_reference"),
+        ref.flow("blood_reference"), ref.flow("protected_branch_cases"),
         "Build the Blood product from a pinned toolchain on clean Linux. Start a local store without a managed service. Check local psql, branch creation, isolated writes and restart.",
         ref.flow("pg_reference"), ref.flow("startup_cases"), ref.flow("orm_reference"), ref.flow("expression_cases"), ref.flow("contention_cases"), ref.flow("portal_cases"),
         ref.flow("ddl_cut_acceptance"), ref.flow("client_matrix"), ref.flow("isolation_cases"), ref.flow("retained_fork_recovery"),
