@@ -133,6 +133,11 @@ RULES = [
     ("Admission", 'StartFetch == /\\ agent = "queued" /\\ valid',
      'StartFetch == /\\ agent = "queued"', "Dispatch"),
     ("Budget", "spentBytes' = spentBytes + i", "spentBytes' = spentBytes", "Accounting"),
+    ("Returning", "        /\\ UNCHANGED published", "        /\\ published' = 3", "PrivateUntilSync"),
+    ("Returning", "staged' = 3", "staged' = position'", "WholeBatch"),
+    ("Returning", "staged' = staged", "staged' = 0", "KeepWrites"),
+    ("Returning", "IF capped THEN n ELSE left", "IF capped THEN n ELSE 3", "Completion"),
+    ("Returning", """event' = "error" /\\ staged' = 0""", """event' = "error" /\\ staged' = staged""", "AtomicSync"),
     ("Extended", "IF discard THEN committed ELSE staged", "staged", "PublishOnlyOnSuccess"),
     ("ForkOrder", "cut' = parent", "cut' = requested", "PublicationOrder"),
     ("Outcome", """row' = IF d = "committed" THEN 1 ELSE 0""", "row' = 0", "Evidence"),
@@ -290,9 +295,22 @@ def reject_other_rules():
             raise AssertionError(result)
         print("Blood rejected lost writes in both byte and generated histories")
 
+        # Exercise the real session and transaction paths with tiny rows.
+        shutil.copyfile(ROOT.parent / "visibility.blood", tmp / "visibility.blood")
+        executor = tmp / "pkg/executor"
+        (executor / "width.blood").write_text(mutate(
+            "../pkg/executor/width.blood", "RETURNING_MAX_ALLOC: u64 = 0x3fff_ffff",
+            "RETURNING_MAX_ALLOC: u64 = 255"))
+        shutil.copyfile(ROOT / "negative/returning_size.blood.in", executor / "returning_size_tests.blood")
+        result = run("blood", "test", "--json", "--engine", "native", "-k", "scaled RETURNING")
+        report = json.loads(result.stdout)
+        if result.returncode or report["picked"] != 2 or report["passed"] != 2:
+            raise AssertionError(result)
+        print("Blood checked scaled RETURNING tuple and DataRow bounds")
+
 
 if __name__ == "__main__":
-    if len(RULES) != 155 or len({r[0] for r in RULES}) != 27:
+    if len(RULES) != 160 or len({r[0] for r in RULES}) != 28:
         raise AssertionError("missing TLC mutation")
     reject_tla_rules()
     reject_other_rules()
