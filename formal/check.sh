@@ -31,6 +31,7 @@ jq -e '.commands |
 echo "Alloy: masked lineage witnesses and bounded isolation check passed."
 python3 -I records.py
 python3 -I branch_oracle.py
+python3 -I branch_process.py
 python3 -I -B histories.py
 z3 -T:15 Budget.smt2 > "$work/solver"
 diff -u <(printf '%s\n' sat unsat) "$work/solver"
