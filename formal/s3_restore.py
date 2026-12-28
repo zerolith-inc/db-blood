@@ -194,6 +194,23 @@ def blocked_put(port, lose, wal):
     # new WAL PUT until after the writer has synchronized and collected.
     pending, resume = Event(), Event()
 
+    def respond(request, reply):
+        if request.command == "PUT" and request.path == "/zdb/" + wal:
+            if reply.status != 200:
+                raise AssertionError((request.path, reply.status))
+            pending.set()
+            return resume.wait(10) and not lose
+        return True
+
+    with forwarding(port, respond) as proxy:
+        try:
+            yield proxy, pending, resume
+        finally:
+            resume.set()
+
+
+@contextmanager
+def forwarding(port, respond):
     class Relay(BaseHTTPRequestHandler):
         def forward(self):
             conn = HTTPConnection("127.0.0.1", port, timeout=5)
@@ -202,12 +219,8 @@ def blocked_put(port, lose, wal):
                 conn.request(self.command, self.path, data, dict(self.headers))
                 reply = conn.getresponse()
                 body = reply.read()
-                if self.command == "PUT" and self.path == "/zdb/" + wal:
-                    if reply.status != 200:
-                        raise AssertionError((self.path, reply.status))
-                    pending.set()
-                    if not resume.wait(10) or lose:
-                        return
+                if not respond(self, reply):
+                    return
                 self.send_response_only(reply.status)
                 for header in ("Content-Length", "ETag"):
                     if reply.getheader(header):
@@ -223,9 +236,8 @@ def blocked_put(port, lose, wal):
         worker = Thread(target=relay.serve_forever, args=(0.02,))
         worker.start()
         try:
-            yield relay.server_port, pending, resume
+            yield relay.server_port
         finally:
-            resume.set()
             relay.shutdown()
             worker.join()
 

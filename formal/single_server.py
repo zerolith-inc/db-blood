@@ -8,7 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from threading import Timer
+from threading import Event, Timer
 import time
 
 import psycopg
@@ -85,9 +85,74 @@ def reject(args):
     compare(("refused", args), run.returncode, 1)
 
 
+def descriptor_pressure(root, port, free):
+    data = root / f"pressure-{free}"
+    failed = Event()
+    # Pause the selector retry and the first GET installing the scratch replay.
+    stops = [(Event(), Event()) for _ in range(2)]
+
+    def respond(request, reply):
+        if request.command != "GET" or request.path.endswith("/selected"):
+            return True
+        selector = request.path.endswith("/selected-v2")
+        if selector and not failed.is_set():
+            request.send_response_only(503)
+            request.send_header("Content-Length", "0")
+            request.end_headers()
+            failed.set()
+            return False
+        pending, resume = stops[0 if selector else 1]
+        pending.set()
+        return resume.wait(10)
+
+    with s3["forwarding"](port, respond) as relay, running(data, relay) as (proc, holder):
+        with psycopg.connect(holder.info.dsn, autocommit=True) as waiter:
+            holder.execute("CREATE TABLE items(id bigint PRIMARY KEY, label text)")
+            if not failed.wait(3):
+                raise AssertionError("missing initial selector GET")
+            scratch = data / "db.v2/.archive-v2"
+            deadline = time.monotonic() + 3
+            while scratch.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            compare("initial pin released", scratch.exists(), False)
+            ident = (data / "identity.v2").read_bytes()[5:21].hex()
+            key = f"database-v2/{ident}/selected-v2"
+            selected = root / "store/zdb" / key
+            try:
+                with local["free_descriptors"](proc, free):
+                    holder.execute("INSERT INTO items VALUES (1,'固')")
+                    for index, (pending, resume) in enumerate(stops):
+                        if not pending.wait(4):
+                            raise AssertionError(("missing held GET", free, index))
+                        start = time.monotonic()
+                        if index == 0:
+                            holder.execute("INSERT INTO items VALUES (2,'keep')")
+                        local["cancel_waiter"](holder, waiter)
+                        compare("no premature publication", selected.exists(), False)
+                        if time.monotonic() - start >= 4:
+                            raise AssertionError(("SQL waited for S3", free, index))
+                        resume.set()
+                    digest = sha256((data / "db.v2/log2-0/wal.v2").read_bytes()).digest()
+                    deadline = time.monotonic() + 5
+                    while time.monotonic() < deadline:
+                        if selected.exists() and s3["request"](port, key)[0][108:140] == digest:
+                            break
+                        time.sleep(0.03)
+                    else:
+                        raise AssertionError(("missing publication after retry", free))
+            finally:
+                for _, resume in stops:
+                    resume.set()
+    with running(data, free_port()) as (_, conn):
+        local["query"](conn, local["client"]["SELECT"], [local["ITEMS"]])
+
+
 def check(root, port):
     data = root / "source"
     local["configure"](root)
+    for free in (3, 2, 4):
+        descriptor_pressure(root, port, free)
+    print("Resident single_s3: retry, replay, cancellation and commits with 2–4 free descriptors.", flush=True)
     plain = root / "local"
     with local["running"](sys.argv[1], plain, free_port()) as (_, conn):
         conn.execute("CREATE TABLE items(id bigint PRIMARY KEY, label text)")
