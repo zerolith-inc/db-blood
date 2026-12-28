@@ -1,8 +1,19 @@
+#define _GNU_SOURCE
+#include <limits.h>
+#include <unistd.h>
 #include <curl/curl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+// Give the long-lived worker its own descriptor table before SQL listens.
+// Retain the writer's pinned directory descriptors at their original numbers.
+// Refuse inline execution if the runtime could not start a worker thread.
+int32_t zdb_s3_isolate_worker(void) {
+    return gettid() != getpid() &&
+        close_range(3, UINT_MAX, CLOSE_RANGE_UNSHARE | CLOSE_RANGE_CLOEXEC) == 0;
+}
 
 static int setup(CURL *curl, const char *url, uint64_t limit) {
     return curl_easy_setopt(curl, CURLOPT_URL, url) == CURLE_OK &&
