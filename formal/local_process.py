@@ -21,6 +21,7 @@ import time
 import psycopg
 
 client = runpy.run_path(str(Path(__file__).with_name("postgres") / "local_server.py"))
+startup = runpy.run_path(str(Path(__file__).with_name("postgres") / "startup.py"))
 frames = runpy.run_path(str(Path(__file__).with_name("postgres") / "simple_frames.py"))
 response = runpy.run_path(str(Path(__file__).with_name("postgres") / "queries.py"))["response"]
 HOST = "127.0.0.1"
@@ -786,6 +787,66 @@ def cancel_waiter(holder, waiter, *, reference=False, stall=None):
         query(holder, client["SELECT"], [ITEMS])
 
 
+def setting_wait(holder, waiter, *, reference=False):
+    # A final read can release its pinned view without publishing a write.
+    original = waiter.info.parameter_status("application_name")
+    query(waiter, "SET application_name = 'reading'; " + client["SELECT"], [{"tag": "SET"}, ITEMS])
+    if waiter.info.parameter_status("application_name") != "reading":
+        raise AssertionError("lost SET before read-only batch completion")
+    query(waiter, "SET application_name = DEFAULT", [{"tag": "SET"}])
+    if waiter.info.parameter_status("application_name") != original:
+        raise AssertionError("failed to reset after read-only batch")
+
+    # Use the same connection for the two waits. The successful commit
+    # establishes the value that cancellation of the next Query restores.
+    done, receive = frames["complete"], frames["receive"]
+    status = startup["status"]
+    idle = (b"Z", b"I")
+    with socket.socket(fileno=os.dup(waiter.pgconn.socket)) as sock, sock.makefile("rb") as reader:
+        sock.settimeout(5)
+
+        def send(sql):
+            sock.sendall(frames["message"](b"Q", frames["string"](sql)))
+
+        def expect(*expected):
+            for frame in expected:
+                actual = receive(reader)
+                if frame != actual:
+                    raise AssertionError(("SET during wait", frame, actual))
+
+        for cancel, nested in ((False, False), (True, False), (False, True)):
+            query(holder, "BEGIN; UPDATE items SET label='busy' WHERE id=2",
+                  [{"tag": "BEGIN"}, {"tag": "UPDATE 1"}], "INTRANS")
+            if cancel:
+                send("BEGIN; SET application_name = 'visible'")
+                expect(done("BEGIN"), done("SET"), status("visible"), (b"Z", b"T"))
+            sql = "UPDATE items SET label='keep' WHERE id=2; COMMIT"
+            if cancel:
+                send("SET application_name = 'pending'; " + sql)
+                prefix = [done("SET")]
+            else:
+                name = "resumed" if nested else "saved"
+                send(f"BEGIN; SET application_name = '{name}'; " + ("BEGIN; " if nested else "") + sql)
+                prefix = [done("BEGIN"), done("SET")]
+                if nested:
+                    prefix.extend([startup["NESTED"], done("BEGIN")])
+            if reference:
+                reference_wait(holder, time.monotonic() + 5)
+            else:
+                expect(*prefix)
+                prefix = []
+            if cancel:
+                waiter.cancel_safe(timeout=3)
+                expect(*prefix, (b"E", [b"C57014"]), status("saved"), (b"Z", b"E"))
+                send("ROLLBACK")
+                expect(done("ROLLBACK"), idle)
+            query(holder, "ROLLBACK", [{"tag": "ROLLBACK"}])
+            if not cancel:
+                expect(*prefix, done("UPDATE 1"), done("COMMIT"), status(name), idle)
+        send("SET application_name = DEFAULT")
+        expect(done("SET"), status(original), idle)
+
+
 def cancel_reference():
     if psycopg.pq.version() != 180007:
         raise RuntimeError("expected libpq 18.7")
@@ -796,6 +857,7 @@ def cancel_reference():
             query(holder, client["SEED"] + " UPDATE items SET label='固' WHERE id=1",
                   [{"tag": "CREATE TABLE"}, {"tag": "CREATE INDEX"}, {"tag": "INSERT 0 2"}, {"tag": "UPDATE 1"}])
             disconnect_cases(dsn, observer)
+            setting_wait(holder, waiter, reference=True)
             cancel_waiter(holder, waiter, reference=True)
             query(holder, "UPDATE items SET label='base' WHERE id=1", [{"tag": "UPDATE 1"}])
             cancel_after_sync(holder, waiter, observer)
@@ -905,6 +967,7 @@ def sessions(proc, port):
         query(first, "ROLLBACK", [{"tag": "ROLLBACK"}])
         readback(second, ITEMS)
         reset_waiter(dsn, first, second)
+        setting_wait(first, second)
         cancel_waiter(first, second)
         cancel_under_pressure(proc, port, first, second)
         contention(dsn, first, True, half_close=True)
@@ -924,7 +987,6 @@ def lifecycle(executable, root):
         identity = (data / "identity").read_bytes()
         if len(identity) != 41 or identity[:5] != b"ZID1\x00" or identity[5:21] == identity[21:37]:
             raise AssertionError("missing distinct local identities")
-        startup = runpy.run_path(str(Path(__file__).with_name("postgres") / "startup.py"))
         startup["jdbc_startup"](port, root / "pgpass", local=True)
         print("M6 local: pgJDBC startup and standalone application_name changes matched.")
         reserve_for_commit(proc, conn, port)
