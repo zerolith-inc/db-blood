@@ -99,7 +99,7 @@ impl.Bind(ref.component("control")) {
 impl.Bind(ref.invariant("request_identity")) {
     verified_by = [
         impl.file("formal/Command.lean", purpose = "Recover the selected resource kind, ID and action from typed CLI routes and bodies, preserving explicit request and resource IDs."),
-        impl.file("pkg/cli/command_tests.blood", purpose = "Resolve branch and snapshot selectors separately and decode CLI mutations through the management API. Reject ambiguous options, changed IDs and unsupported commands."),
+        impl.file("pkg/cli/command_tests.blood", purpose = "Resolve branch and snapshot selectors separately and decode CLI mutations through the management API. Preserve an explicitly assigned leading hyphen in a request ID without consuming a following flag. Reject ambiguous options, changed IDs and unsupported commands."),
         impl.file("formal/Response.lean", purpose = "Recover the original public decision, prove that new targets use the creation version and keep replay independent of audit labels."),
         impl.file("pkg/control/response_tests.blood", purpose = "Check all six durable operations, terminal HTTP statuses and retry codes, credential-free targets, exact cuts and deadlines, and rejection of mismatched outcomes."),
         impl.file("formal/Mutation.lean", purpose = "Recover the original selectors and TTL patch from every accepted typed source and lifetime change."),
