@@ -22,6 +22,7 @@ lean -DwarningAsError=true KeyOrder.lean | sed "s/^'KeyOrder/Lean checked KeyOrd
 lean -DwarningAsError=true Rewrite.lean
 lean -DwarningAsError=true HistoryWindow.lean
 lean -DwarningAsError=true Mutation.lean
+lean -DwarningAsError=true Command.lean
 lean -DwarningAsError=true Response.lean
 lean -DwarningAsError=true Compaction.lean
 lean -DwarningAsError=true Changes.lean
