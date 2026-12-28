@@ -8,7 +8,7 @@ cd "$tmp"
 git init -q
 git config core.hooksPath .githooks
 git add -A
-git -c user.name=Test -c user.email=test@example.org commit -qm baseline
+git -c user.name=Test -c user.email=test@example.org commit --no-gpg-sign -qm baseline
 
 mkdir -p target/evidence
 echo previous >target/evidence/readiness.json
