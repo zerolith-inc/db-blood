@@ -93,6 +93,21 @@ def check(binary, kv, root):
                 if conn.execute("SELECT * FROM t").fetchall() != []:
                     raise AssertionError("temporary file was promoted")
             shutil.rmtree(scratch)
+    # Captured with 2db429e command.prepare for t/d/agent, branch drop id:7
+    # and request ID r. The target ID precedes the format tag.
+    journal = bytes.fromhex(
+        "07000000000000005a434a310100000000000000740100000000000000640500"
+        "0000000000006167656e74010000000000000072060000000000000044454c45"
+        "54450b000000000000002f6272616e636865732f3712000000000000007b2272"
+        "6571756573745f6964223a2272227dced73ee2"
+    )
+    wal = keys["db/log-0/wal"]
+    repair = a | {wal: a[wal] + b"ZW"}
+    rejection(binary, root, repair | {"db.v2/run2-3-7": journal})
+    # A full copy or a single displaced file under a different generation
+    # is not evidence of an interrupted switch.
+    for leaf in ("head.v2", "wal.v2"):
+        rejection(binary, root, repair | {"db.v2/log2-77/" + leaf: a["db.v2/log2-0/" + leaf]})
     for n, old in [(1, one), (3, three)]:
         if old["identity"][:37] != b"ZID1\0" + bytes([n]) * 16 + bytes([2]) * 16:
             raise AssertionError("legacy identity")
