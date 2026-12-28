@@ -113,9 +113,30 @@ zerolith branch diff main trial --json
 | sqlx、PostgreSQL JDBC | 接続プール、準備済み文、NULL・バイナリ値、ロールバック、エラー後の接続再利用 |
 | Drizzle、Prisma、SQLAlchemy＋Alembic、Django ORM、Active Record | 通常のPostgreSQL接続設定でマイグレーション、関連データ取得、作成・参照・更新・削除、一意制約違反、ロールバック、再接続 |
 
+[拡張 Query の実プロセス試験](../formal/extended_process.py)では、libpq 18.7 の `exec_params` で無名の文とポータルを使い、件数制限なしで単文の DDL、DML、SELECT を比較します。無名の文は Sync を越えて再利用でき、明示トランザクション中は実行後もポータルを Describe できます。SELECT は Bind 時点までの確定行と自分の先行変更を読み、後続の変更を含めません。完了後の再 Execute は SELECT なら `SELECT 0`、RETURNING のない DML なら `55000` を返します。2 列の SELECT に書式指定なし・一括テキスト・列別テキストのいずれも指定できます。別接続で列を追加して `SELECT *` の結果型が変わると、Bind は完了前に、文の Describe はパラメータ数 0 を返した直後に `0A000` で失敗します。再度 Parse すると新しい列も取得できます。Flush 直後は別接続に変更が見えず、成功した Sync で公開されます。エラー後は Sync まで後続を破棄し、明示トランザクションの失敗は Sync 後の ROLLBACK で回復します。名前付きオブジェクトや分割取得などの[全受入条件](../.ael/portals.k)は別途確認します。
+
+
+無名文の INSERT VALUES と列の等価条件では、Parse 時に `$1` などの型を列から推論し、文の Describe で番号順に返します。OID は省略または 0 が推論、20 が bigint、25 が text です。Bind でテキストとバイナリを引数ごとに指定でき、NULL と空文字を区別します。バイナリの bigint は符号付き 8 バイトのネットワークバイト順で、短い場合は `08P01`、長い場合は `22P03` です。変換失敗時は BindComplete を返さず、Sync まで後続を破棄します。再 Bind では新しい値を使い、Parse で文を差し替えても既存ポータルの値は変わりません。
+
+未実行の ROLLBACK があるとき、Bind の入力形式数や引数の件数が合わなければ、後の Execute は `25P02` です。値の読取りや変換に失敗すると、既に空のポータルに置き換わっているため、Execute は EmptyQueryResponse を返します。どちらも後続の書き込みは拒否されます。失敗状態では引数付きの ROLLBACK も Bind できず、失敗後に Bind した引数なしの ROLLBACK を引き続き実行できます。
+
+明示トランザクションが失敗すると、事前に Bind した未実行の ROLLBACK や COMMIT も実行できなくなります。Parse の失敗後はそのポータルの Execute が `25P02`、Bind 中の数値変換エラー後は空の応答、SELECT の結果形式数の不一致後は Describe と Execute が両方とも `25P02` です。いずれも Sync 後は `E` のままで、後続の書き込みも拒否されます。失敗後に新しく Bind した ROLLBACK は、その後の Sync や別の Parse の失敗を越えて実行でき、状態が `I` に戻ります。
+
+Bind の結果形式は省略時がテキストです。テキスト（0）とバイナリ（1）を全列一括または列ごとに指定できます。バイナリの bigint は符号付き 8 バイト、oid は 4 バイトで、どちらもネットワークバイト順です。text は UTF-8 のまま、NULL と空文字は長さ −1 と 0 で区別します。ポータルの Describe と Execute は明示トランザクション中の Sync や文の差し替えを越えて同じ形式を使い、次の Bind で切り替わります。文の Describe と Simple Query は常にテキストです。
+
+結果がある文で形式コードを複数指定し、列数と合わない場合は Bind で `08P01` が返ります。0・1 以外のコードもポータルの Describe まではそのまま返し、Execute で最初の行を送る直前に `22023` になります。0 行の検索や結果列のないコマンドではこのエラーは発生しません。
+
+Parse では表名・列名、WHERE の演算子、代入先、文字列の型変換、VALUES の列数を調べます。たとえば INSERT の実行後、同じ Sync までに `SELECT * FROM t ORDER BY bad` を Parse だけすると、存在しない列を指す `42703` が位置 26 で返ります。別接続で直前の Sync までに確定した行だけが残ることと、元の接続で INSERT を再試行できることを確認します。
+
+履歴接続では、Bind 後に元の表を更新して列を追加しても、再 Bind を含め接続時の行と列を読みます。通常の DML と DDL は Execute、行ロック付き SELECT は Bind で `25006` を返します。分岐やスナップショットを同名で作り直しても、旧 ID での Execute は読み切った後も拒否され、失敗後に新たに Bind した ROLLBACK は実行できます。
+
+bigint 列に `9223372036854775808` を代入すると、引用符付きなら Parse で位置付きの `22003`、数値なら Parse 成功後の Bind で位置なしの `22003` が返ります。対象行のない UPDATE も同じです。失敗した文を Execute せずに Sync しても、直前の未確定の INSERT は別接続から見えません。bigint 列との等値比較は 0 件になり、text 列への代入では数字がそのまま保存されます。
+
 [pgJDBC 42.7.8 の接続試験](../.ael/startup.k)は JVM が UTC のときにローカルの `main` へ接続し、`DateStyle=ISO` と `TimeZone=UTC`、ドライバーが単独で実行する `SET application_name` の反映を確認します。拡張 Query を使うプールの操作は別に判定します。
 
 Simple Query では、明示的な取引の外での `COMMIT` と `ROLLBACK` は `25P01`、取引中の再度の `BEGIN` は `25001` の警告を、それぞれの完了応答の直前に1回返します。暗黙の取引から最初の `BEGIN` へ移る際は警告しません。失敗中の `BEGIN` は `25P02` で拒否し、`COMMIT` は警告なしで `ROLLBACK` として完了します。
+
+同じ接続で Simple Query の `SET application_name` に続いて拡張 Query を使う場合も、警告は対象の完了応答の直前に返します。明示トランザクション中の Parse・Bind・Execute の失敗や ROLLBACK では、確定済みの値への復元を Sync の ReadyForQuery 直前に1回だけ通知します。Flush では通知しません。COMMIT で設定を確定したときや、失敗後に COMMIT が ROLLBACK として完了したときは再通知しません。拡張 Query での SET 自体は別途対応します。
 
 別の2接続で、Simple Query の `SET application_name` を PostgreSQL 18.7 と照合します。1回の Query に複数の SET があっても、すべての完了応答やエラーの後、ReadyForQuery の直前に最後の有効値を1回だけ通知します。前回の通知と同じ値に戻った場合は通知しません。`DEFAULT` は接続ごとの起動値に戻します。
 
