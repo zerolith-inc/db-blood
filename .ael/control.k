@@ -84,6 +84,8 @@ impl.Bind(ref.invariant("scope_binding")) {
 
 impl.Bind(ref.invariant("request_identity")) {
     verified_by = [
+        impl.file("formal/RequestRecovery.tla", purpose = "Check a first decision and its stable retry against the submitted request through restart, retirement and name reuse."),
+        impl.file("formal/RequestRecovery.cfg", purpose = "Require the original effect, response identity and durable acceptance or rejection."),
         impl.file("formal/AuthorityRetry.tla", purpose = "元の不変IDと記録済みの決定を一度だけ使う。")
     ]
     unverified = [impl.Gap { reason = "Replay concurrent management requests and lost responses through real recovery and failover." }]
