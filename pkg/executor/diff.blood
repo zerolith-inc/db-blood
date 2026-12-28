@@ -1,0 +1,189 @@
+namespace executor
+
+@derive(Eq, Show)
+pub struct Changes {
+    base: branches.Position,
+    left: branches.Position,
+    right: branches.Position,
+    lhs: std.json.Value,
+    rhs: std.json.Value,
+}
+
+@derive(Copy, Eq)
+priv struct Identity { branch: u64, oid: u32 }
+
+// A fork inherits its OID counter. Only a new relation writes relation_oid,
+// so the writer distinguishes independent creations even after later ALTERs.
+priv fn identity(db: branches.Database, reader: u64, name: str) -> Identity fails { branches.Error } {
+    let .Ok(key) = try catalog.relation_oid(name) else { fail .Corrupt }
+    let .Some((branch, data)) = db.origin(reader, key)? else { fail .Corrupt }
+    if data.len() != 4 { fail .Corrupt }
+    let oid = std.bytes.load_u32_be(data, 0)
+    if oid < 16384 { fail .Corrupt }
+    .{ branch, oid }
+}
+
+priv struct Secondary { id: Identity, index: catalog.Index }
+priv struct Image {
+    id: Identity,
+    table: catalog.Table,
+    primary: Option<str>,
+    indexes: Vec<Secondary>,
+    rows: Vec<Vec<keys.Value>>,
+}
+
+// Schema keys and per-table definition keys both scan in name order.
+priv fn images(db: branches.Database, reader: u64) -> Vec<Image> fails { branches.Error, catalog.Error } {
+    let result: Vec<Image> = []
+    let tables = catalog.tables()
+    for entry in db.scan(reader, tables.lower, tables.upper)? {
+        let .Some(data) = entry.value else { fail catalog.Error.Corrupt }
+        if data.is_empty() { continue } // Index namespace reservation.
+        let table = catalog.decode(data)?
+        if entry.key != catalog.table_key(table.name)? { fail catalog.Error.Corrupt }
+        let id = identity(db, reader, table.name)?
+        let primary: Option<str> = .None
+        for field in table.columns {
+            if !field.primary { continue }
+            let .Some(bytes) = db.get(reader, catalog.primary_name(table.name)?)? else { fail catalog.Error.Corrupt }
+            let .Ok(name) = try std.text.from_utf8(bytes) else { fail catalog.Error.Corrupt }
+            if name != primary_candidate(table.name, 0) { primary = .Some(name) }
+        }
+        let indexes: Vec<Secondary> = []
+        let defs = catalog.definitions(table.name)?
+        for item in db.scan(reader, defs.lower, defs.upper)? {
+            let .Some(bytes) = item.value else { fail catalog.Error.Corrupt }
+            let index = catalog.read_index(table, item.key, bytes)?
+            indexes.push(.{ id: identity(db, reader, index.name)?, index })
+        }
+        let rows: Vec<Vec<keys.Value>> = []
+        let heap = catalog.heap_group(table.name)?
+        for item in db.scan(reader, heap.lower, heap.upper)? {
+            let .Some(bytes) = item.value else { fail catalog.Error.Corrupt }
+            rows.push(catalog.decode_row(table, bytes)?)
+        }
+        result.push(.{ id, table, primary, indexes, rows })
+    }
+    result
+}
+
+priv fn string_value(s: str) -> std.json.Value { .Str { value: s.clone() } }
+
+priv fn array(move values: Vec<std.json.Value>) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for value in move values { items.push(move value) }
+    .List { items }
+}
+
+priv fn column_value(field: catalog.Field, add_to: Option<str>, primary: Option<str>) -> std.json.Value fails { catalog.Error } {
+    let kind = match field.kind { .Bigint => "bigint", .TextC => "text", _ => fail .Corrupt }
+    let constraint = if field.primary { "primary_key" } else if field.required { "not_null" } else { "nullable" }
+    let items = std.buf.new<std.json.Value>()
+    if add_to is .Some(table) {
+        items.push(string_value("add_column"))
+        items.push(string_value(table))
+    }
+    items.push(string_value(field.name))
+    items.push(string_value(kind))
+    items.push(string_value(constraint))
+    if field.primary && primary is .Some(name) { items.push(string_value(name)) }
+    .List { items }
+}
+
+priv fn row_value(row: Vec<keys.Value>) -> std.json.Value fails { catalog.Error } {
+    let items = std.buf.new<std.json.Value>()
+    for value in row {
+        items.push(match value {
+            .Null => .Null,
+            .Bigint(n) => std.json.Value.from_i64(n),
+            .Text(s) => string_value(s),
+            _ => fail .Corrupt,
+        })
+    }
+    .List { items }
+}
+
+priv fn row_edit(table: std.json.Value, edit: catalog.RowChange) -> std.json.Value fails { catalog.Error } {
+    match edit {
+        .Insert(row) => array([string_value("insert"), table.clone(), row_value(row)?]),
+        .Delete(row) => array([string_value("delete"), table.clone(), row_value(row)?]),
+        .Update { before, after } =>
+            array([string_value("update"), table.clone(), row_value(before)?, row_value(after)?]),
+        .Count { row, before, after } => array([string_value("count"), table.clone(), row_value(row)?,
+            std.json.Value.from_u64(before), std.json.Value.from_u64(after)]),
+    }
+}
+
+// Tables, generated primary keys and secondary indexes share one namespace.
+// Keep table order, moving later drops ahead of the first name allocation.
+priv struct Edits {
+    prefix: buf<std.json.Value>,
+    suffix: Vec<std.json.Value>,
+}
+
+priv fn Edits.emit(mut edits: Edits, move value: std.json.Value, allocates: bool) {
+    if allocates || !edits.suffix.is_empty() { edits.suffix.push(move value) }
+    else { edits.prefix.push(move value) }
+}
+
+priv fn index_edits(mut out: Edits, tag: str, source: Image, other: [Secondary]) {
+    let j = 0u64
+    for idx in source.indexes {
+        while j < other.len() && other[j].index.name.cmp(idx.index.name) is .Less { j += 1 }
+        if j < other.len() && other[j].id == idx.id { continue }
+        let value = array([string_value(tag), string_value(source.table.name), string_value(idx.index.name),
+            string_value(source.table.columns[idx.index.column].name)])
+        if tag == "drop_index" { out.prefix.push(move value) }
+        else { out.suffix.push(move value) }
+    }
+}
+
+// Current table DDL only appends fields. An inherited table keeps its ID,
+// name and position relative to all other inherited tables. New tables
+// contribute their entire contents, even if the other side created a peer.
+priv fn side_edits(base: Vec<Image>, target: Vec<Image>) -> std.json.Value fails { catalog.Error } {
+    let items = Edits { prefix: std.buf.new<std.json.Value>(), suffix: [] }
+    let i = 0u64
+    for image in target {
+        let table = image.table
+        let name = string_value(table.name)
+        let edits = if i < base.len() && base[i].id == image.id {
+            let old = base[i]
+            i += 1
+            if old.table.name != table.name { fail .Corrupt }
+            for j in old.table.columns.len()..table.columns.len() {
+                let field = table.columns[j]
+                items.emit(column_value(field, .Some(table.name.clone()), image.primary)?, field.primary)
+            }
+            index_edits(mut items, "drop_index", old, image.indexes)
+            index_edits(mut items, "create_index", image, old.indexes)
+            catalog.row_diff(old.table, old.rows, table, image.rows)?
+        } else {
+            let columns = std.buf.new<std.json.Value>()
+            for field in table.columns { columns.push(column_value(field, .None, .None)?) }
+            let create: Vec<std.json.Value> = [string_value("create_table"), name.clone(), .List { items: columns }]
+            if image.primary is .Some(constraint) { create.push(string_value(constraint)) }
+            items.suffix.push(array(move create))
+            index_edits(mut items, "create_index", image, [])
+            catalog.row_diff(table, [], table, image.rows)?
+        }
+        for edit in edits { items.emit(row_edit(name, edit)?, false) }
+    }
+    if i != base.len() { fail .Corrupt }
+    let Edits { prefix, suffix } = move items
+    for edit in move suffix { prefix.push(move edit) }
+    .List { items: prefix }
+}
+
+pub fn changes(mut e: transactions.Engine, now: u64, left: branches.View, right: branches.View)
+    -> Changes needs { std.sys.Fs, commit.Events } fails { branches.Error, catalog.Error } {
+    e.with_comparison(now, left, right) { db, readers =>
+        let base = db.position(readers.base)?
+        let a = db.position(readers.left)?
+        let b = db.position(readers.right)?
+        let original = if a == b { [] } else { images(db, readers.base)? }
+        let lhs = if a == base { array([]) } else { side_edits(original, images(db, readers.left)?)? }
+        let rhs = if b == base { array([]) } else { side_edits(original, images(db, readers.right)?)? }
+        Changes { base, left: a, right: b, lhs, rhs }
+    }?
+}
