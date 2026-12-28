@@ -302,6 +302,7 @@ impl.Bind(ref.flow("agent_pressure_cases")) {
         impl.file("formal/local_workspace.py", purpose = "With 32 idle operator peers and one queued request, check SQL progress, observe the release process sleeping while the request waits and verify its HTTP response after one disconnect."),
         impl.file("formal/Admission.tla", purpose = "Interleave two fetches, loss of authority, a main request and independent recovery."),
         impl.file("formal/Admission.cfg", purpose = "Check dispatch order, expiry safety, completion and progress under weak fairness."),
+        impl.file("formal/protected_admission.py", purpose = "Under local socket pressure check main before work, spare grants during lock waits, cancellation with one spare descriptor and a queued write across expiry."),
         impl.file("formal/HistoryWindow.lean", purpose = "Prove the inclusive elapsed-time boundary and preservation of the latest eligible state across trimming.")
     ]
 }
