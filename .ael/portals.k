@@ -105,6 +105,8 @@ ael.Flow("portal_cases") {
 
 impl.Bind(ref.flow("portal_cases")) {
     verified_by = [
+        impl.file("formal/negative/rules.py", purpose = "Require TLC counterexamples for lost statement lifetime, stale bindings and incorrect portal recovery at each failure boundary."),
+        impl.file("tools/readiness", purpose = "Require the portal schedule count, named counterexamples and complete extended checks on both servers."),
         impl.file("formal/extended_process.py", purpose = "Compare libpq and exact unnamed portal frames through Flush and Sync on PostgreSQL and Blood."),
         impl.file("formal/postgres/portals.py", purpose = "Replay ordinary protocol 3.0 operations and compare ordered frames on the disposable PostgreSQL 18.7 socket."),
         impl.file("formal/Extended.tla", purpose = "Check one Boolean write across Flush, Simple Query SET in an explicit transaction and empty Parse before implicit Sync."),

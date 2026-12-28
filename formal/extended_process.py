@@ -1,5 +1,5 @@
 """The same unnamed libpq and protocol 3.0 workload on two disposable servers."""
-from contextlib import closing
+from contextlib import closing, contextmanager
 import os
 from pathlib import Path
 import runpy
@@ -608,7 +608,40 @@ def mixed_settings(exchange, run, observer):
         simple("SET application_name='kept'", complete("SET"), idle)
 
 
-def transcript(conn, observer, oid):
+@contextmanager
+def require_mismatch(stage, wrong, observed):
+    try:
+        yield
+    except AssertionError as exc:
+        if exc.args != ((stage, wrong, observed),):
+            raise
+    else:
+        raise AssertionError(("accepted incorrect extended result", stage, wrong))
+
+
+def reject_mutations(exchange, observer, server):
+    wrong = [["1", ""], ["2", ""]]
+    result = dict(tag="SELECT 2", fields=FIELDS, rows=BASE)
+    with require_mismatch(SELECT, dict(result, rows=wrong), result):
+        readback(observer, wrong)
+
+    request = (wire["parse"]("", SELECT) + wire["bind"]("", "") +
+               wire["execute"]("") + wire["message"](b"S"))
+    parsed, bound = wire["PARSED"], wire["BOUND"]
+    first, empty = wire["row"](b"1", None), wire["row"](b"1", b"")
+    tail = wire["row"](b"2", b""), wire["complete"]("SELECT 2"), (b"Z", b"I")
+    exchange(request, parsed, bound, first, *tail)
+    # After the first mismatch, check every remaining frame through Sync.
+    with require_mismatch(request, empty, first):
+        exchange(request, parsed, bound, empty, *tail)
+    exchange(b"", *tail)
+    with require_mismatch(request, bound, parsed):
+        exchange(request, bound, parsed, first, *tail)
+    exchange(b"", bound, first, *tail)
+    print(f"{server}: unnamed extended controls rejected wrong rows, DataRow and response order.")
+
+
+def transcript(conn, observer, oid, server):
     # Split Describe / Execute / Sync with Flush. Reading the next response
     # also detects a premature ReadyForQuery or duplicate RowDescription.
     parse, bind, describe, execute_portal = (wire[k] for k in ("parse", "bind", "describe", "execute"))
@@ -632,6 +665,7 @@ def transcript(conn, observer, oid):
 
         exchange(portal(SELECT) + flush, parsed, bound, frames["columns"](oid))
         exchange(execute_portal("") + sync, row(b"1", None), row(b"2", b""), complete("SELECT 2"), idle)
+        reject_mutations(exchange, observer, server)
         insert = run("INSERT INTO cycles VALUES(3,'猫')")
         exchange(insert + flush, parsed, bound, no_data, complete("INSERT 0 1"))
         readback(observer, BASE)
@@ -685,7 +719,7 @@ def scenario(dsn, reference):
         try:
             check("connection", conn.status, pq.ConnStatus.OK)
             check("protocol", conn.full_protocol_version, 30000)
-            transcript(conn, observer, oid)
+            transcript(conn, observer, oid, "PostgreSQL 18.7" if reference else "Blood")
         finally:
             conn.finish()
         readback(observer, BASE + [["3", "猫"]])
