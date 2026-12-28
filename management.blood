@@ -3,21 +3,40 @@ namespace zerolith
 priv fn invalid_request() -> control.Response { control.failure(400, "invalid", .None, "fix_request") }
 priv fn missing_resource() -> control.Response { control.failure(404, "not_found", .None, "fix_request") }
 
-priv fn diff_ids(query: str) -> Option<(u64, u64)> {
+@derive(Copy, Eq)
+priv struct DiffFilters {
+    left: u64, right: u64, lhs: branches.Selector, rhs: branches.Selector, limit: Option<u64>,
+}
+
+priv fn diff_query(query: str) -> Option<(DiffFilters, Option<str>)> {
     let left: Option<u64> = .None
     let right: Option<u64> = .None
-    for field in query.splitn("&", 3) {
+    let lhs: branches.Selector = .Head
+    let rhs: branches.Selector = .Head
+    let limit: Option<u64> = .None
+    let cursor: Option<str> = .None
+    for field in query.splitn("&", 7) {
         let pair = field.splitn("=", 2)
         if pair.len() != 2 || pair[1].starts_with("+") { return .None }
-        let id: Option<u64> = try std.num.parse_u64(pair[1])
-        if id.is_none() { return .None }
-        if pair[0] == "left" && left.is_none() { left = id }
-        else if pair[0] == "right" && right.is_none() { right = id }
+        let key = pair[0]
+        if key == "cursor" && cursor.is_none() && command.valid_cursor(pair[1]) {
+            cursor = .Some(pair[1].clone())
+            continue
+        }
+        let number: Option<u64> = try std.num.parse_u64(pair[1])
+        let .Some(n) = number else { return .None }
+        if key == "left" && left.is_none() { left = number }
+        else if key == "right" && right.is_none() { right = number }
+        else if key == "left_version" && lhs is .Head { lhs = .Version(n) }
+        else if key == "right_version" && rhs is .Head { rhs = .Version(n) }
+        else if key == "left_at" && lhs is .Head { lhs = .Time(n) }
+        else if key == "right_at" && rhs is .Head { rhs = .Time(n) }
+        else if key == "limit" && limit.is_none() && n > 0 { limit = number }
         else { return .None }
     }
     let .Some(a) = left else { return .None }
     let .Some(b) = right else { return .None }
-    .Some((a, b))
+    .Some((DiffFilters { left: a, right: b, lhs, rhs, limit }, cursor))
 }
 
 priv fn view_selector(query: str) -> Option<branches.View> {
@@ -78,23 +97,39 @@ priv fn view_reply(mut e: transactions.Engine, now: u64, query: str)
     .{ status: 200, body: std.json.Writer.finish(move out) }
 }
 
-priv fn diff_reply(mut e: transactions.Engine, now: u64, query: str)
-    -> control.Response needs { std.sys.Fs, commit.Events } fails { branches.Error } {
-    let .Some((left, right)) = diff_ids(query) else { return invalid_request() }
+// An offset is meaningful only inside one comparison. Share its pins across
+// retries, including the last page. Never keep row images in the cursor table.
+priv struct DiffScan {
+    scope: command.Context, filters: DiffFilters, readers: branches.Comparison,
+    until: u64, offsets: Vec<(str, u64)> = [],
+}
+
+priv fn expire_diffs(mut e: transactions.Engine, mut pages: Vec<DiffScan>, tick: u64) fails { branches.Error } {
+    if pages.is_empty() { return }
+    for page in pages {
+        if tick >= page.until { e.finish_comparison(page.readers)? }
+    }
+    pages.retain { page => tick < page.until }
+}
+
+priv fn gone() -> control.Response { control.failure(410, "unavailable_version", .None, "fix_request") }
+
+priv fn page_token(mut scan: DiffScan, next: u64) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    for (token, offset) in scan.offsets {
+        if offset == next { return token.clone() }
+    }
+    let token = std.enc.hex_str(std.sys.Random.bytes(16)?)
+    if scan.offsets.len() == 64 { let _ = scan.offsets.try_remove(0) }
+    scan.offsets.push((token.clone(), next))
+    token
+}
+
+priv fn diff_page(e: transactions.Engine, mut scan: DiffScan, start: u64)
+    -> control.Response needs { std.sys.Random } fails { branches.Error } {
     let diff = try {
-        executor.changes(mut e, now, .Branch { id: left, at: .Head }, .Branch { id: right, at: .Head })?
+        e.read_comparison(scan.readers, executor.pinned_changes)?
     } catch {
         catalog.Error.Corrupt | catalog.Error.Invalid => fail branches.Error.Corrupt,
-        branches.Error.Invalid => {
-            // A clock behind the latest commit also makes head selection invalid.
-            for id in [left, right] {
-                try { e.check_live(id, now)? } catch {
-                    branches.Error.Invalid => return missing_resource(),
-                    _ => ?
-                }
-            }
-            return control.failure(503, "unavailable", .None, "retry")
-        },
         _ => ?
     }
     let out = std.json.Writer.new()
@@ -108,16 +143,99 @@ priv fn diff_reply(mut e: transactions.Engine, now: u64, query: str)
     }
     out.key("changes")
     out.begin_object()
-    out.field("left", diff.lhs)
-    out.field("right", diff.rhs)
+    let next = start
+    let total = diff.lhs.len() + diff.rhs.len()
+    let limit = scan.filters.limit ?? std.u64.MAX
+    for side in ["left", "right"] {
+        out.key(side)
+        out.begin_array()
+        let first = next
+        let left = side == "left"
+        let end = if left { diff.lhs.len() } else { total }
+        while next < end && (left || next >= diff.lhs.len()) && next - start < limit {
+            let item = if left { diff.lhs.at_view(next) } else { diff.rhs.at_view(next - diff.lhs.len()) }
+            let .Some(value) = item else { fail branches.Error.Corrupt }
+            // Charge the exact UTF-8 JSON size, delimiters, and (only on a
+            // non-final change) the fixed-size continuation field.
+            // A zero-length destination invokes Json's sizing pass without
+            // allocating a second copy of a potentially oversized row.
+            let empty: Vec<u8> = []
+            let size = 0u64
+            value.to_json(mut empty, mut size)
+            size += out.len() + r"]}}".len()
+            if next > first { size += 1 }
+            if left { size += r#","right":[]"#.len() }
+            if next + 1 < total { size += r#","cursor":"""#.len() + 32 }
+            if size > httpwire.RESPONSE_LIMIT { break }
+            out.value(value)
+            next += 1
+        }
+        out.end_array()
+    }
     out.end_object()
+    if next < total {
+        if next == start { return control.failure(413, "too_large", .None, "fix_request") }
+        let .Ok(token) = try page_token(mut scan, next) else {
+            return control.failure(503, "unavailable", .None, "retry")
+        }
+        out.field_str("cursor", token)
+    }
     out.end_object()
     .{ status: 200, body: std.json.Writer.finish(move out) }
 }
 
+priv fn diff_reply(mut e: transactions.Engine, mut pages: Vec<DiffScan>, now: u64, tick: u64,
+    scope: command.Context, query: str) -> control.Response needs { std.sys.Fs, std.sys.Random, commit.Events } fails { branches.Error } {
+    let .Some((filters, cursor)) = diff_query(query) else { return invalid_request() }
+    expire_diffs(mut e, mut pages, tick)?
+    for id in [filters.left, filters.right] {
+        try { e.check_live(id, now)? } catch {
+            branches.Error.Invalid => return missing_resource(),
+            _ => ?
+        }
+    }
+    let until = tick + 300000000000
+    if cursor is .Some(token) {
+        for i in 0..pages.len() {
+            let owner = pages[i].scope
+            for (key, offset) in pages[i].offsets {
+                if token != key { continue }
+                if owner.principal != scope.principal || owner.database != scope.database ||
+                    owner.tenant != scope.tenant { return missing_resource() }
+                if filters != pages[i].filters { return invalid_request() }
+                pages[i].until = until
+                return diff_page(e, mut pages[i], offset)?
+            }
+        }
+        return gone()
+    }
+    let readers = try {
+        e.start_comparison(now, .Branch { id: filters.left, at: filters.lhs },
+            .Branch { id: filters.right, at: filters.rhs })?
+    } catch {
+        branches.Error.Invalid => {
+            if filters.lhs is .Head && filters.rhs is .Head { return control.failure(503, "unavailable", .None, "retry") }
+            return gone()
+        },
+        _ => ?
+    }
+    let scan = DiffScan { scope: scope.clone(), filters, readers, until }
+    errdefer e.finish_comparison(readers) ?? ()
+    let reply = diff_page(e, mut scan, 0)?
+    if scan.offsets.is_empty() { e.finish_comparison(readers)? }
+    else {
+        if pages.len() == 32 {
+            let .Some(oldest) = pages.try_remove(0) else { fail branches.Error.Corrupt }
+            e.finish_comparison(oldest.readers)?
+        }
+        pages.push(move scan)
+    }
+    reply
+}
+
 // Only the authenticated local database administrator can use this dispatcher.
-priv fn management(mut e: transactions.Engine, now: u64, scope: command.Context, req: httpwire.Request)
-    -> control.Response needs { std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error, branches.Error } {
+priv fn management(mut e: transactions.Engine, mut diffs: Vec<DiffScan>, now: u64, scope: command.Context, req: httpwire.Request)
+    -> control.Response needs { std.sys.Fs, std.sys.Random, std.sys.Clock, commit.Events } fails { std.sys.IoError, commit.Error, branches.Error } {
     // Even context discovery and rejected routes can be the first deadline crossing.
     e.observe(now)?
     if req.method == "GET" {
@@ -138,7 +256,7 @@ priv fn management(mut e: transactions.Engine, now: u64, scope: command.Context,
     }
     if target[0] == "/diff" {
         if target.len() != 2 { return invalid_request() }
-        return diff_reply(mut e, now, target[1])?
+        return diff_reply(mut e, mut diffs, now, std.sys.Clock.now(), scope, target[1])?
     }
     if target[0] == "/branches" || target[0] == "/snapshots" {
         if target.len() != 1 { return invalid_request() }
