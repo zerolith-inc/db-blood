@@ -92,44 +92,56 @@ def limited_descriptors(proc, conn, port):
     readback(conn, ITEMS)
 
 
-def terminate_deferred(proc, port, observer):
-    dsn = client["local_dsn"](HOST, port)
-    for split in (False, True):
+def disconnect_cases(dsn, observer, proc=None, port=None):
+    terminate = frames["message"](b"X", b"")
+    commit = frames["message"](b"Q", b"COMMIT\0")
+    # Cut after the tag, inside the length or before the last body byte.
+    cases = [(terminate, b"", False), (terminate[:1], terminate[1:], True)]
+    cases.extend((commit[:end], b"", True) for end in (1, 3, -1))
+    for data, tail, half_close in cases:
         with closing(psycopg.connect(dsn, autocommit=True)) as conn, socket.socket() as queued:
             queued.settimeout(3)
             query(conn, "BEGIN; UPDATE items SET label='private' WHERE id=2",
                   [{"tag": "BEGIN"}, {"tag": "UPDATE 1"}], "INTRANS")
-            with free_descriptors(proc, 0), socket.socket(fileno=os.dup(conn.pgconn.socket)) as sock:
-                queued.connect((HOST, port))
-                queued.sendall(struct.pack("!II", 8, 80877103))
+            with ExitStack() as limit, socket.socket(fileno=os.dup(conn.pgconn.socket)) as sock:
+                if proc is not None:
+                    limit.enter_context(free_descriptors(proc, 0))
+                    queued.connect((HOST, port))
+                    queued.sendall(struct.pack("!II", 8, 80877103))
                 # Complete this session's first Query while admission is deferred.
                 query(conn, "UPDATE items SET label='pending' WHERE id=2", [{"tag": "UPDATE 1"}], "INTRANS")
-                if select.select([queued], [], [], 0.05)[0]:
+                if proc is not None and select.select([queued], [], [], 0.05)[0]:
                     raise AssertionError("expected deferred startup")
-                terminate = frames["message"](b"X", b"")
                 sock.settimeout(3)
-                if split:
-                    sock.sendall(terminate[:1])
+                sock.sendall(data)
+                if half_close:
                     if select.select([sock], [], [], 0.05)[0]:
-                        raise AssertionError("partial Terminate closed the connection")
-                    terminate = terminate[1:]
-                sock.sendall(terminate)
-                if split:
+                        raise AssertionError(("premature response to incomplete input", data))
+                    if tail:
+                        sock.sendall(tail)
                     sock.shutdown(socket.SHUT_WR)
                 if sock.recv(1):
-                    raise AssertionError("unexpected Terminate reply")
+                    raise AssertionError(("unexpected reply on disconnect", data))
                 # Check lock release before restoring the listener. This
                 # transaction rolls back and requires no durable commit.
                 query(observer, "BEGIN; UPDATE items SET label='acquired' WHERE id=2; ROLLBACK",
                       [{"tag": "BEGIN"}, {"tag": "UPDATE 1"}, {"tag": "ROLLBACK"}])
-            if queued.recv(1) != b"N":
+            if proc is not None and queued.recv(1) != b"N":
                 raise AssertionError("admission did not recover")
-        readback(observer, ITEMS)
+        if proc is None:
+            query(observer, client["SELECT"], [ITEMS])
+        else:
+            readback(observer, ITEMS)
 
 
-def check_wal_slot(proc):
+def check_wal_slot(proc, *, replenishing=False):
     limit, _ = resource.prlimit(proc.pid, resource.RLIMIT_NOFILE)
     used = {int(fd) for fd in os.listdir(f"/proc/{proc.pid}/fd")}
+    # With no startup open the loop can briefly probe /dev/null in the
+    # last slot. A retained standby still fails the second sample and COMMIT.
+    if replenishing and sum(fd < limit for fd in used) == limit:
+        time.sleep(0.001)
+        used = {int(fd) for fd in os.listdir(f"/proc/{proc.pid}/fd")}
     if limit - sum(fd < limit for fd in used) != 1:
         raise AssertionError(("expected one free WAL descriptor", limit, used))
     return next(fd for fd in range(limit) if fd not in used)
@@ -148,8 +160,37 @@ def reserve_for_commit(proc, conn, port):
             query(conn, "COMMIT", [{"tag": "COMMIT"}])
         with socket.create_connection((HOST, port), timeout=5) as peer:
             reject_startup(peer)
-    with closing(psycopg.connect(client["local_dsn"](HOST, port), autocommit=True)) as observer:
+    dsn = client["local_dsn"](HOST, port)
+    with closing(psycopg.connect(dsn, autocommit=True)) as observer:
         committed_under_pressure(observer)
+        restored_logins(proc, port, dsn)
+
+
+def restored_logins(proc, port, dsn):
+    # Keep the first login open so it cannot free capacity for the batch.
+    with ExitStack() as stack:
+        for count in (1, 2):
+            with socket.socket() as idle:
+                idle.settimeout(3)
+                try:
+                    with free_descriptors(proc, 1):
+                        idle.connect((HOST, port))
+                        negotiate(idle)
+                        check_wal_slot(proc)
+                        proc.send_signal(signal.SIGSTOP)
+                        if not os.WIFSTOPPED(os.waitpid(proc.pid, os.WUNTRACED)[1]):
+                            raise AssertionError("server did not pause")
+                    # Queue all TCP connects after restoration but before
+                    # the server can replenish or classify the first one.
+                    logins = [psycopg.generators.connect(dsn) for _ in range(count)]
+                    for login in logins:
+                        next(login)
+                finally:
+                    proc.send_signal(signal.SIGCONT)
+                for login in logins:
+                    pgconn = psycopg.waiting.wait_conn(login, timeout=5)
+                    conn = stack.enter_context(closing(psycopg.Connection(pgconn)))
+                    committed_under_pressure(conn)
 
 
 def committed_under_pressure(conn):
@@ -593,7 +634,7 @@ def cancel_at_release(executable, root, case, waiter_first):
         elif case == "refill":
             cancel_across_stall(proc, waiter, lower=True)
             completion(waiter, [{"error": "57014"}], "IDLE")
-            check_wal_slot(proc)
+            check_wal_slot(proc, replenishing=True)
             query(holder, "COMMIT", tags)
             return
         elif case == "reset":
@@ -666,6 +707,7 @@ def cancel_reference():
               closing(psycopg.connect(dsn, autocommit=True, max_protocol_version="3.0")) as observer):
             query(holder, client["SEED"] + " UPDATE items SET label='固' WHERE id=1",
                   [{"tag": "CREATE TABLE"}, {"tag": "CREATE INDEX"}, {"tag": "INSERT 0 2"}, {"tag": "UPDATE 1"}])
+            disconnect_cases(dsn, observer)
             cancel_waiter(holder, waiter, reference=True)
             query(holder, "UPDATE items SET label='base' WHERE id=1", [{"tag": "UPDATE 1"}])
             cancel_after_sync(holder, waiter, observer)
@@ -801,7 +843,7 @@ def lifecycle(executable, root):
         with closing(psycopg.connect(client["local_dsn"](HOST, port), autocommit=True)) as live:
             readback(live, ITEMS)
             limited_descriptors(proc, live, port)
-            terminate_deferred(proc, port, live)
+            disconnect_cases(client["local_dsn"](HOST, port), live, proc, port)
             pending(live, client["PRIVATE"])
             stop(proc, live, signal.SIGTERM)
 
@@ -843,4 +885,5 @@ if __name__ == "__main__":
     print("M6 Query boundary: PostgreSQL 18.7 and both local connection orders checked.")
     print("M6 WAL reserve: commit after lower descriptor limit during cancellation recovered in both orders.")
     print("M6 deferred cancellation: zero free descriptors, independent read and next commit in both orders.")
+    print("M6 admission: ordinary logins after recovery and rollback on truncated Query at FIN checked.")
     print("M6 local process: startup, exclusion, cancel, descriptor recovery, disconnect, SIGTERM, SIGKILL and damaged store checked.")
