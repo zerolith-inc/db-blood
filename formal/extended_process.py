@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import runpy
 import socket
+from struct import pack
 import sys
 import tempfile
 
@@ -267,6 +268,77 @@ def portal_lifetime(exchange, observer):
     exchange(parse + bind + sync, parsed, bound, active)
 
 
+def result_formats(exchange, run, observer):
+    sql = "SELECT * FROM nums ORDER BY k"
+    ids = "SELECT 'nums'::regclass::oid AS x"
+    execute(observer, "CREATE TABLE nums(k bigint, v text)", {"tag": "CREATE TABLE"})
+    execute(observer, "INSERT INTO nums VALUES(-9223372036854775808,NULL),(-42,''),"
+            "(9223372036854775807,'猫'),(NULL,'end')", {"tag": "INSERT 0 4"})
+    values = [(-(2**63), None), (-42, b""), (2**63 - 1, "猫".encode()), (None, b"end")]
+    text = [(str(k).encode() if k is not None else None, v) for k, v in values]
+    binary = [(pack("!q", k) if k is not None else None, v) for k, v in values]
+    expected = dict(tag="SELECT 4", fields=FIELDS, rows=[
+        [k.decode() if k is not None else None, v.decode() if v is not None else None] for k, v in text])
+    oid = execute(observer, sql, expected).ftable(0)
+    if not oid:
+        raise AssertionError("missing nums origin")
+
+    for query, types, rows in [(sql, [20, 25], binary), (ids, [26], [(pack("!I", oid),)])]:
+        result = observer.exec_params(query.encode(), None, result_format=1)
+        check(query, result.status, pq.ExecStatus.TUPLES_OK)
+        check(query, [(result.ftype(i), result.fformat(i)) for i in range(result.nfields)],
+              [(typ, 1) for typ in types])
+        check(query, [tuple(result.get_value(i, j) for j in range(result.nfields))
+                      for i in range(result.ntuples)], rows)
+        check(query, observer.transaction_status, pq.TransactionStatus.IDLE)
+
+    parse, column, row, complete = (wire[k] for k in ("parse", "column", "row", "complete"))
+    statement, portal = (wire["describe"](kind, "") for kind in (b"S", b"P"))
+    parsed, bound, params = wire["PARSED"], wire["BOUND"], wire["parameters"]()
+    fetch, sync = wire["execute"](""), wire["message"](b"S")
+    idle, active = (b"Z", b"I"), (b"Z", b"T")
+
+    def bind(*codes):
+        return wire["bind"]("", "", outputs=codes)
+
+    def columns(k, v):
+        return wire["description"](column("k", 20, 8, fmt=k, table=oid, number=1),
+                                   column("v", 25, -1, fmt=v, table=oid, number=2))
+
+    def result(rows):
+        return [row(*pair) for pair in rows] + [complete("SELECT 4")]
+
+    exchange(parse("", sql) + bind(1) + statement + portal + fetch + sync,
+             parsed, bound, params, columns(0, 0), columns(1, 1), *result(binary), idle)
+    exchange(bind(1, 0, 1) + fetch + sync, (b"E", [b"C08P01"]), idle)
+    exchange(bind(0, 1) + portal + fetch + sync, bound, columns(0, 1), *result(text), idle)
+    exchange(bind(1) + fetch + sync, bound, *result(binary), idle)
+    exchange(bind(1) + bind() + portal + fetch + sync, bound, bound, columns(0, 0), *result(text), idle)
+
+    # A new statement with a different result width cannot change the bound formats.
+    exchange(run("BEGIN") + sync, parsed, bound, wire["NO_DATA"], complete("BEGIN"), active)
+    exchange(parse("", sql) + bind(1, 0) + sync, parsed, bound, active)
+    exchange(parse("", ids) + portal + fetch + sync, parsed, columns(1, 0), *result(binary), active)
+    exchange(bind(1) + portal + fetch + sync, bound, wire["description"](column("x", 26, fmt=1)),
+             row(pack("!I", oid)), complete("SELECT 1"), active)
+    exchange(wire["message"](b"Q", wire["string"](sql)), columns(0, 0), *result(text), active)
+    exchange(run("ROLLBACK") + sync, parsed, bound, wire["NO_DATA"], complete("ROLLBACK"), idle)
+
+    # PostgreSQL checks the code only while starting the first DataRow.
+    exchange(parse("", "SELECT * FROM nums WHERE k=7") + bind(2) + portal + fetch + sync,
+             parsed, bound, columns(2, 2), complete("SELECT 0"), idle)
+    insert = parse("", "INSERT INTO nums VALUES(7,'private')") + bind(2, 1) + portal + fetch
+    invalid = parse("", sql) + bind(1, 256) + portal + fetch
+    failure = parsed, bound, columns(1, 256), (b"E", [b"C22023"])
+    exchange(insert + invalid + run("ROLLBACK") + sync, parsed, bound, wire["NO_DATA"],
+             complete("INSERT 0 1"), *failure, idle)
+    execute(observer, sql, expected)
+    exchange(run("BEGIN") + sync, parsed, bound, wire["NO_DATA"], complete("BEGIN"), active)
+    exchange(invalid + run("ROLLBACK") + sync, *failure, (b"Z", b"E"))
+    exchange(run("ROLLBACK") + sync, parsed, bound, wire["NO_DATA"], complete("ROLLBACK"), idle)
+    exchange(run(sql) + sync, parsed, bound, columns(0, 0), *result(text), idle)
+
+
 def transcript(conn, observer, oid):
     # Split Describe / Execute / Sync with Flush. Reading the next response
     # also detects a premature ReadyForQuery or duplicate RowDescription.
@@ -316,6 +388,7 @@ def transcript(conn, observer, oid):
         parse_analysis(exchange, run, observer)
         bind_casts(exchange, run, observer)
         rebind(exchange, observer)
+        result_formats(exchange, run, observer)
         portal_lifetime(exchange, observer)
         conn.finish()
         check("after Terminate", reader.read(1), b"")

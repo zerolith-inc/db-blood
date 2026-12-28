@@ -1,7 +1,7 @@
 namespace pgwire
 
 @derive(Copy, Eq, Show)
-pub enum Error { InvalidReply }
+pub enum Error { InvalidReply, InvalidFormat }
 
 // The length includes the length word itself but excludes the tag.
 priv fn begin_frame(mut out: Vec<u8>, tag: u8) -> u64 {
@@ -29,11 +29,19 @@ priv fn complete(mut out: Vec<u8>, tag: str) fails { Error } {
     end_frame(mut out, at)?
 }
 
-priv fn describe(mut out: Vec<u8>, fields: Vec<executor.Field>) fails { Error } {
+// Bind validated the number of codes against the portal's result width.
+priv fn format_at(formats: [u16], index: u64) -> u16 {
+    if formats.is_empty() { return 0 }
+    if formats.len() == 1 { return formats[0] }
+    formats[index]
+}
+
+priv fn describe(mut out: Vec<u8>, fields: Vec<executor.Field>, formats: [u16]) fails { Error } {
     if fields.len() > std.i16.MAX.to_u64() { fail Error.InvalidReply }
     let at = begin_frame(mut out, 'T')
     out.push_u16_be(fields.len().to_u16())
-    for field in fields {
+    for i in 0..fields.len() {
+        let field = fields[i]
         let width: i16 = match field.oid {
             20 => 8,  // int8
             25 => -1, // text
@@ -49,23 +57,34 @@ priv fn describe(mut out: Vec<u8>, fields: Vec<executor.Field>) fails { Error } 
         out.push_u32_be(field.oid.to_u32())
         out.push_u16_be(width.to_u16())
         out.push_u32_be(field.modifier.to_u32())
-        out.push_u16_be(0) // Simple Query always returns text format.
+        out.push_u16_be(format_at(formats, i))
     }
     end_frame(mut out, at)?
 }
 
-priv fn data_row(mut out: Vec<u8>, row: Vec<Option<str>>, columns: u64) fails { Error } {
-    if row.len() != columns { fail Error.InvalidReply }
+priv fn data_row(mut out: Vec<u8>, row: Vec<Option<str>>, fields: Vec<executor.Field>, formats: [u16]) fails { Error } {
+    if row.len() != fields.len() { fail Error.InvalidReply }
     let at = begin_frame(mut out, 'D')
-    out.push_u16_be(columns.to_u16())
-    for cell in row {
-        if cell is .Some(text) {
+    out.push_u16_be(row.len().to_u16())
+    for i in 0..row.len() {
+        // PostgreSQL initializes output functions on the first row, even
+        // for NULL cells. Describe and zero-row results accept any code.
+        let code = format_at(formats, i)
+        if code > 1 { fail Error.InvalidFormat }
+        let .Some(text) = row[i] else { out.push_u32_be(0xffff_ffff); continue }
+        if code == 0 || fields[i].oid == 25 {
             if text.len() > std.i32.MAX.to_u64() { fail Error.InvalidReply }
             out.push_u32_be(text.len().to_u32())
             out.push_str(text)
-        } else {
-            out.push_u32_be(0xffff_ffff)
-        }
+        } else if fields[i].oid == 20 {
+            let n = std.num.parse_i64(text) ?? fail Error.InvalidReply
+            out.push_u32_be(8)
+            out.push_u64_be(n.to_u64())
+        } else if fields[i].oid == 26 {
+            let oid = std.num.parse_u32(text) ?? fail Error.InvalidReply
+            out.push_u32_be(4)
+            out.push_u32_be(oid)
+        } else { fail Error.InvalidReply }
     }
     end_frame(mut out, at)?
 }
@@ -118,10 +137,10 @@ pub fn Handshake.encode(mut h: Handshake, reply: executor.Reply) -> Vec<u8> fail
 
 // Each execute/resume reply carries only newly completed statements.
 priv fn encode(reply: executor.Reply) -> Vec<u8> fails { Error } {
-    encode_results(reply, true)?
+    encode_results(reply, true, [])?
 }
 
-priv fn encode_results(reply: executor.Reply, simple: bool) -> Vec<u8> fails { Error } {
+priv fn encode_results(reply: executor.Reply, simple: bool, formats: [u16]) -> Vec<u8> fails { Error } {
     let out: Vec<u8> = []
     for result in reply.results {
         match result {
@@ -129,8 +148,8 @@ priv fn encode_results(reply: executor.Reply, simple: bool) -> Vec<u8> fails { E
             .Command(tag) => complete(mut out, tag)?,
             .SetApplicationName(_) => fail Error.InvalidReply,
             .Rows { tag, fields, rows, .. } => {
-                if simple { describe(mut out, fields)? }
-                for row in rows { data_row(mut out, row, fields.len())? }
+                if simple { describe(mut out, fields, formats)? }
+                for row in rows { data_row(mut out, row, fields, formats)? }
                 complete(mut out, tag)?
             },
             .Failure(error) => diagnostic(mut out, error)?,

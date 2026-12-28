@@ -110,7 +110,12 @@ zerolith branch diff main trial --json
 | sqlx、PostgreSQL JDBC | 接続プール、準備済み文、NULL・バイナリ値、ロールバック、エラー後の接続再利用 |
 | Drizzle、Prisma、SQLAlchemy＋Alembic、Django ORM、Active Record | 通常のPostgreSQL接続設定でマイグレーション、関連データ取得、作成・参照・更新・削除、一意制約違反、ロールバック、再接続 |
 
-[拡張 Query の実プロセス試験](../formal/extended_process.py)では、libpq 18.7 の `exec_params` で無名の文とポータルを使い、パラメータなし・テキスト形式・件数制限なしで単文の DDL、DML、SELECT を比較します。無名の文は Sync を越えて再利用でき、明示トランザクション中は実行後もポータルを Describe できます。SELECT は Bind 時点までの確定行と自分の先行変更を読み、後続の変更を含めません。完了後の再 Execute は SELECT なら `SELECT 0`、RETURNING のない DML なら `55000` を返します。2 列の SELECT に書式指定なし・一括テキスト・列別テキストのいずれも指定できます。別接続で列を追加して `SELECT *` の結果型が変わると、Bind は完了前に、文の Describe はパラメータ数 0 を返した直後に `0A000` で失敗します。再度 Parse すると新しい列も取得できます。Flush 直後は別接続に変更が見えず、成功した Sync で公開されます。エラー後は Sync まで後続を破棄し、明示トランザクションの失敗は Sync 後の ROLLBACK で回復します。名前付きオブジェクトや値の束縛、分割取得などの[全受入条件](../.ael/portals.k)は別途確認します。
+[拡張 Query の実プロセス試験](../formal/extended_process.py)では、libpq 18.7 の `exec_params` で無名の文とポータルを使い、パラメータなし・件数制限なしで単文の DDL、DML、SELECT を比較します。無名の文は Sync を越えて再利用でき、明示トランザクション中は実行後もポータルを Describe できます。SELECT は Bind 時点までの確定行と自分の先行変更を読み、後続の変更を含めません。完了後の再 Execute は SELECT なら `SELECT 0`、RETURNING のない DML なら `55000` を返します。2 列の SELECT に書式指定なし・一括テキスト・列別テキストのいずれも指定できます。別接続で列を追加して `SELECT *` の結果型が変わると、Bind は完了前に、文の Describe はパラメータ数 0 を返した直後に `0A000` で失敗します。再度 Parse すると新しい列も取得できます。Flush 直後は別接続に変更が見えず、成功した Sync で公開されます。エラー後は Sync まで後続を破棄し、明示トランザクションの失敗は Sync 後の ROLLBACK で回復します。名前付きオブジェクトや値の束縛、分割取得などの[全受入条件](../.ael/portals.k)は別途確認します。
+
+
+Bind の結果形式は省略時がテキストです。テキスト（0）とバイナリ（1）を全列一括または列ごとに指定できます。バイナリの bigint は符号付き 8 バイト、oid は 4 バイトで、どちらもネットワークバイト順です。text は UTF-8 のまま、NULL と空文字は長さ −1 と 0 で区別します。ポータルの Describe と Execute は明示トランザクション中の Sync や文の差し替えを越えて同じ形式を使い、次の Bind で切り替わります。文の Describe と Simple Query は常にテキストです。
+
+結果がある文で形式コードを複数指定し、列数と合わない場合は Bind で `08P01` が返ります。0・1 以外のコードもポータルの Describe まではそのまま返し、Execute で最初の行を送る直前に `22023` になります。0 行の検索や結果列のないコマンドではこのエラーは発生しません。
 
 Parse では表名・列名、WHERE の演算子、代入先、文字列の型変換、VALUES の列数を調べます。たとえば INSERT の実行後、同じ Sync までに `SELECT * FROM t ORDER BY bad` を Parse だけすると、存在しない列を指す `42703` が位置 26 で返ります。別接続で直前の Sync までに確定した行だけが残ることと、元の接続で INSERT を再試行できることを確認します。
 
