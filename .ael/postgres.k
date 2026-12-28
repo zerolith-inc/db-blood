@@ -185,7 +185,6 @@ ael.Operation(ref.component("postgres"), "protocol") {
         "Support protocol 3.0 startup and version negotiation, TLS for remote sessions, SCRAM-SHA-256, ParameterStatus, BackendKeyData and ReadyForQuery.",
         "Handle Query with multiple statements, Parse, Bind, Describe, Execute with row limits, portal suspension, Close, Flush, Sync, Terminate and cancellation of the matching active command.",
         "Support named and unnamed statements and portals, parameter inference, per-column formats, RowDescription, affected row counts and transaction states idle, active transaction and failed transaction.",
-        "At the local connection limit keep one descriptor for durable commits. If another connection queues, let an incomplete reserved startup yield the slot. Process a complete matching cancellation before expiring that startup or resuming the suspended Query.",
         "After cancellation roll back the interrupted statement when still abortable. Resolve an in-flight commit by its durable outcome. Disconnect releases session resources and aborts uncommitted work."
     ]
     errors = { invalid_message = "For invalid messages, transaction errors and synchronization, compare protocol outcomes and subsequent usability with the pinned server." }
