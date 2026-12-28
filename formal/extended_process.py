@@ -603,11 +603,7 @@ def mixed_boundaries(exchange, observer, oid, reference):
     exchange(query(lookup), *selected, idle)
     exchange(sync, idle)
 
-    for end, abort in [("COMMIT", False), ("ROLLBACK", False), ("COMMIT", True)]:
-        exchange(query("BEGIN"), complete("BEGIN"), active)
-        if abort:
-            exchange(query("SELECT * FROM nowhere"), (b"E", [b"C42P01", b"P15"]), failed)
-        exchange(run(end) + flush, parsed, bound, complete("ROLLBACK" if abort else end))
+    def publish_before_sync():
         exchange(query(insert), complete("INSERT 0 1"), idle)
         # The Simple Query must publish before the client even sends Sync.
         execute(observer, lookup, dict(tag="SELECT 1", fields=FIELDS, rows=[["4", None]]))
@@ -615,28 +611,57 @@ def mixed_boundaries(exchange, observer, oid, reference):
         exchange(run("DELETE FROM cycles WHERE k=4") + sync, parsed, bound, complete("DELETE 1"), idle)
         execute(observer, lookup, absent)
 
+    # Analysis can acquire locks and bind a snapshot without executing SQL.
+    parse, bind = wire["parse"], wire["bind"]("", "")
+    for prefix, expected in [
+        (parse("", lookup), [parsed]),
+        (parse("", lookup) + bind, [parsed, bound]),
+        (parse("", insert) + bind, [parsed, bound]),
+    ]:
+        exchange(prefix + flush, *expected)
+        publish_before_sync()
+        exchange(prefix + flush, *expected)
+        exchange(query("SELECT * FROM nowhere"), (b"E", [b"C42P01", b"P15"]), idle)
+        exchange(sync, idle)
+
+    exchange(parse("", lookup) + bind + flush, parsed, bound)
+    exchange(query(""), (b"I", b""), idle)
+    exchange(wire["execute"]("") + sync, (b"E", [b"C34000"]), idle)
+
+    for end, abort in [("COMMIT", False), ("ROLLBACK", False), ("COMMIT", True)]:
+        exchange(query("BEGIN"), complete("BEGIN"), active)
+        if abort:
+            exchange(query("SELECT * FROM nowhere"), (b"E", [b"C42P01", b"P15"]), failed)
+        exchange(run(end) + flush, parsed, bound, complete("ROLLBACK" if abort else end))
+        publish_before_sync()
+
     for sql, expected in [(lookup, selected), ("", [(b"I", b"")])]:
         exchange(query("BEGIN"), complete("BEGIN"), active)
         exchange(run("ROLLBACK") + flush, parsed, bound, complete("ROLLBACK"))
         exchange(query(sql) + sync, *expected, idle, idle)
 
-    # A new implicit Execute after transaction end needs its own Sync.
-    exchange(query("BEGIN"), complete("BEGIN"), active)
-    exchange(run("COMMIT") + flush, parsed, bound, complete("COMMIT"))
-    exchange(run(insert) + flush, parsed, bound, complete("INSERT 0 1"))
-    execute(observer, lookup, absent)
-    switch = query("INSERT INTO cycles VALUES(5)") + sync
-    if reference:
-        # PostgreSQL 18.7 leaves the transaction in STARTED and fails the next Parse.
-        exchange(switch, complete("INSERT 0 1"), active, idle)
+    # An implicit Execute needs Sync even after replacing its portal.
+    for prefix, expected in [
+        (run(insert), [parsed, bound, complete("INSERT 0 1")]),
+        (run(lookup), [parsed, bound, complete("SELECT 0")]),
+        (run(insert) + parse("", lookup) + bind, [parsed, bound, complete("INSERT 0 1"), parsed, bound]),
+    ]:
+        exchange(query("BEGIN"), complete("BEGIN"), active)
+        exchange(run("COMMIT") + flush, parsed, bound, complete("COMMIT"))
+        exchange(prefix + flush, *expected)
         execute(observer, lookup, absent)
+        switch = query("INSERT INTO cycles VALUES(5)") + sync
+        if reference:
+            # PostgreSQL 18.7 leaves the transaction in STARTED and fails the next Parse.
+            exchange(switch, complete("INSERT 0 1"), active, idle)
+            execute(observer, lookup, absent)
+            execute(observer, "SELECT * FROM cycles WHERE k=5", absent)
+            exchange(run(insert) + sync, (b"E", [b"CXX000"]), idle)
+        else:
+            exchange(switch, (b"E", [b"C0A000"]), idle)
         execute(observer, "SELECT * FROM cycles WHERE k=5", absent)
-        exchange(run(insert) + sync, (b"E", [b"CXX000"]), idle)
-    else:
-        exchange(switch, (b"E", [b"C0A000"]), idle)
-    execute(observer, "SELECT * FROM cycles WHERE k=5", absent)
-    execute(observer, lookup, absent)
-    exchange(run(lookup) + sync, parsed, bound, complete("SELECT 0"), idle)
+        execute(observer, lookup, absent)
+        exchange(run(lookup) + sync, parsed, bound, complete("SELECT 0"), idle)
 
 
 def mixed_settings(exchange, run, observer):
