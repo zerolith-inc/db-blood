@@ -925,8 +925,8 @@ def lifecycle(executable, root):
         if len(identity) != 41 or identity[:5] != b"ZID1\x00" or identity[5:21] == identity[21:37]:
             raise AssertionError("missing distinct local identities")
         startup = runpy.run_path(str(Path(__file__).with_name("postgres") / "startup.py"))
-        startup["jdbc_startup"](port, root / "pgpass")
-        print("M6 local: pgJDBC startup and application_name changes matched.")
+        startup["jdbc_startup"](port, root / "pgpass", local=True)
+        print("M6 local: pgJDBC startup and standalone application_name changes matched.")
         reserve_for_commit(proc, conn, port)
         conn.close()
         # Includes disconnect in an open transaction, reconnect and key reuse.

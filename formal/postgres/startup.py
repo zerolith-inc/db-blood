@@ -1,4 +1,5 @@
 """Exercise authenticated libpq and pgJDBC startup on a disposable loopback server."""
+from contextlib import ExitStack
 import os
 from pathlib import Path
 import runpy
@@ -16,55 +17,169 @@ def check(label, actual, expected):
         raise AssertionError(f"{label}: expected {expected!r}, got {actual!r}")
 
 
-def jdbc_startup(port, passfile):
+frames = runpy.run_path(str(Path(__file__).with_name("simple_frames.py")))
+complete, string = frames["complete"], frames["string"]
+IDLE = (b"Z", b"I")
+ACTIVE = (b"Z", b"T")
+UNSUPPORTED = (b"E", [b"C0A000"])
+
+# Session, stage, SQL, expected ParameterStatus (None means no notification).
+SETTINGS = [
+    ("peer", "peer change", "SET application_name = 'second'", "second"),
+    ("first", "unchanged", "SET application_name = 'first'", None),
+    ("first", "driver name", "SET application_name = 'PostgreSQL JDBC Driver'", "PostgreSQL JDBC Driver"),
+    ("first", "escaped", "SET application_name TO 'a''猫'", r"a'\xe7\x8c\xab"),
+    ("first", "repeat escaped", "SET application_name TO 'a''猫'", None),
+    ("first", "clear", "SET application_name = ''", ""),
+    ("first", "restore", "SET application_name = DEFAULT", "first"),
+    ("first", "change", "SET application_name = 'second'", "second"),
+    ("first", "default", "SET application_name = DEFAULT", "first"),
+    ("first", "repeat default", "SET application_name TO DEFAULT", None),
+    ("first", "literal", "SET application_name = 'DEFAULT'", "DEFAULT"),
+    ("first", "integer", "SET application_name = 123", "123"),
+    ("first", "normalized", "SET application_name = 00123", None),
+    ("first", "zero", "SET application_name = 0", "0"),
+    ("first", "negative", "SET application_name = -1", "-1"),
+    ("first", "decimal", "SET application_name = 3.40", "3.40"),
+    ("first", "exponent", "SET application_name = 1E+2", "1E+2"),
+    ("first", "identifier", "SET application_name = MiXeD", "mixed"),
+    ("peer", "peer unchanged", "SET application_name = 'second'", None),
+    ("peer", "peer default", "SET application_name = DEFAULT", "peer"),
+]
+BOUNDARIES = [
+    ("begin", "BEGIN"),
+    ("transaction", "SET application_name = 'tx'"),
+    ("rollback", "ROLLBACK"),
+    ("after rollback", "SET application_name = 'mixed'"),
+    ("batch", "SET application_name = 'multi'; SET application_name = 'end'"),
+    ("after batch", "SET application_name = 'mixed'"),
+]
+
+
+def status(name):
+    return b"S", string("application_name") + string(name)
+
+
+def verify_jdbc(actual, *, local):
+    def expect(stage, expected):
+        if actual[stage] != expected:
+            raise AssertionError((stage, expected, actual[stage]))
+
+    expect("peer", "peer")
+    expect("first", "first")
+    expect("pgJDBC", [
+        "42.7.8", "server_version=18.7", "client_encoding=UTF8", "DateStyle=ISO, MDY",
+        "TimeZone=UTC", "application_name=PostgreSQL JDBC Driver", "IDLE",
+    ])
+    done = complete("SET")
+    for _, stage, _, changed in SETTINGS:
+        expect(stage, [done, IDLE] if changed is None else [done, status(changed), IDLE])
+
+    # Only the candidate may lack these forms. Validate recovery independently
+    # for each missing form and keep the difference visible to the caller.
+    gaps = []
+    expect("begin", [complete("BEGIN"), ACTIVE])
+    if local and actual["transaction"][0] == UNSUPPORTED:
+        gaps.append("transaction")
+        expect("transaction", [UNSUPPORTED, (b"Z", b"E")])
+        expect("rollback", [complete("ROLLBACK"), IDLE])
+    else:
+        expect("transaction", [done, status("tx"), ACTIVE])
+        expect("rollback", [complete("ROLLBACK"), status("mixed"), IDLE])
+    expect("after rollback", [done, IDLE])
+    if local and actual["batch"][0] == UNSUPPORTED:
+        gaps.append("batch")
+        expect("batch", [UNSUPPORTED, IDLE])
+        expect("after batch", [done, IDLE])
+    else:
+        expect("batch", [done, done, status("end"), IDLE])
+        expect("after batch", [done, status("mixed"), IDLE])
+    return gaps
+
+
+def jdbc_mutations(actual):
+    yield "first", "peer"
+    yield "peer", "first"
+    for i, wrong in enumerate(["42.7.7", "server_version=18.6", "client_encoding=LATIN1",
+                               "DateStyle=ISO, DMY", "TimeZone=Asia/Tokyo", "application_name=", "OPEN"]):
+        reply = actual["pgJDBC"].copy()
+        reply[i] = wrong
+        yield "pgJDBC", reply
+
+    # Corrupt every changed value or insert the exact redundant notification.
+    current = {"first": "first", "peer": "peer"}
+    for session, stage, _, changed in SETTINGS:
+        wrong = current[session]
+        if changed is not None:
+            current[session] = changed
+        yield stage, [actual[stage][0], status(wrong), IDLE]
+    done, name, ready = actual["driver name"]
+    yield "driver name", [name, done, ready]
+    yield "driver name", [done, ready]
+    yield "driver name", [done, name, name, ready]
+    yield "driver name", [complete("RESET"), name, ready]
+    yield "driver name", [done, name, ACTIVE]
+    yield "peer default", [done, status("first"), ready]
+    yield "begin", [complete("BEGIN"), IDLE]
+    yield "transaction", [*actual["transaction"][:-1], IDLE]
+    yield "rollback", [complete("ROLLBACK"), status("tx"), IDLE]
+    yield "after rollback", [done, status("mixed"), IDLE]
+    yield "batch", [*actual["batch"][:-1], status("multi"), IDLE]
+    yield "after batch", [done, status("end"), IDLE]
+
+
+def jdbc_startup(port, passfile, *, local=False):
     # Check status ordering and suppression independently of the driver's cache.
-    frames = runpy.run_path(str(Path(__file__).with_name("simple_frames.py")))
     params = dict(host="127.0.0.1", port=port, dbname="main", user="postgres",
                   sslmode="disable", gssencmode="disable", require_auth="scram-sha-256",
                   passfile=str(passfile), connect_timeout=5, max_protocol_version="3.0", autocommit=True)
-    with (psycopg.connect(**params, application_name="first") as db,
-          psycopg.connect(**params, application_name="peer") as peer):
-        check("peer application_name", peer.info.parameter_status("application_name"), "peer")
-        check("fresh application_name", db.info.parameter_status("application_name"), "first")
+    actual = {}
+    with ExitStack() as stack:
+        sessions = {}
+        for name in ("first", "peer"):
+            conn = stack.enter_context(psycopg.connect(**params, application_name=name))
+            actual[name] = conn.info.parameter_status("application_name")
+            sock = stack.enter_context(socket.socket(fileno=os.dup(conn.pgconn.socket)))
+            sock.settimeout(5)
+            sessions[name] = conn, sock, stack.enter_context(sock.makefile("rb"))
         reply = subprocess.check_output(["jdbc-startup", str(port)], text=True, timeout=20,
                                         env=dict(os.environ, PGPASSFILE=str(passfile)))
-        check("pgJDBC startup", reply.splitlines(), [
-            "42.7.8", "server_version=18.7", "client_encoding=UTF8", "DateStyle=ISO, MDY",
-            "TimeZone=UTC", "application_name=PostgreSQL JDBC Driver", "IDLE",
-        ])
+        actual["pgJDBC"] = reply.splitlines()
 
-        def settings(conn, cases):
-            with socket.socket(fileno=os.dup(conn.pgconn.socket)) as sock, sock.makefile("rb") as reader:
-                sock.settimeout(5)
-                for sql, changed in cases:
-                    sock.sendall(frames["message"](b"Q", frames["string"](sql)))
-                    check(sql, frames["receive"](reader), frames["complete"]("SET"))
-                    if changed is not None:
-                        status = frames["string"]("application_name") + frames["string"](changed)
-                        check(sql, frames["receive"](reader), (b"S", status))
-                    check(sql, frames["receive"](reader), (b"Z", b"I"))
+        def query(session, stage, sql):
+            _, sock, reader = sessions[session]
+            sock.sendall(frames["message"](b"Q", string(sql)))
+            response = []
+            while not response or response[-1][0] != b"Z":
+                response.append(frames["receive"](reader))
+            actual[stage] = response
 
-        settings(peer, [("SET application_name = 'second'", "second")])
-        settings(db, [
-            ("SET application_name = 'first'", None),
-            ("SET application_name = 'PostgreSQL JDBC Driver'", "PostgreSQL JDBC Driver"),
-            ("SET application_name TO 'a''猫'", r"a'\xe7\x8c\xab"),
-            ("SET application_name TO 'a''猫'", None),
-            ("SET application_name = ''", ""),
-            ("SET application_name = DEFAULT", "first"),
-            ("SET application_name = 'second'", "second"),
-            ("SET application_name = DEFAULT", "first"),
-            ("SET application_name TO DEFAULT", None),
-            ("SET application_name = 'DEFAULT'", "DEFAULT"),
-            ("SET application_name = 123", "123"),
-            ("SET application_name = 00123", None),
-            ("SET application_name = 0", "0"),
-            ("SET application_name = -1", "-1"),
-            ("SET application_name = 3.40", "3.40"),
-            ("SET application_name = 1E+2", "1E+2"),
-            ("SET application_name = MiXeD", "mixed"),
-        ])
-        settings(peer, [("SET application_name = DEFAULT", "peer")])
+        for session, stage, sql, _ in SETTINGS:
+            query(session, stage, sql)
+        for stage, sql in BOUNDARIES:
+            query("first", stage, sql)
+        for conn, _, reader in sessions.values():
+            conn.close()
+            if reader.read(1):
+                raise AssertionError("trailing frame after SET")
+
+    gaps = verify_jdbc(actual, local=local)
+    count = 0
+    for stage, changed in jdbc_mutations(actual):
+        try:
+            verify_jdbc({**actual, stage: changed}, local=local)
+        except AssertionError as exc:
+            if exc.args != ((stage, actual[stage], changed),):
+                raise
+            count += 1
+        else:
+            raise AssertionError(("missed startup mutation", stage, changed))
+    server = "M6 local" if local else "PostgreSQL 18.7"
+    if local:
+        for stage in ("transaction", "batch"):
+            outcome = "0A000, compatibility pending" if stage in gaps else "matched PostgreSQL"
+            print(f"{server}: SET {stage} {outcome}.")
+    print(f"{server}: SET transaction, rollback and batch checked, {count} startup mutations rejected.")
 
 
 def session(work, port):
@@ -146,4 +261,4 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="zdb-startup.", dir="/tmp") as directory:
         run(Path(directory))
     print("PostgreSQL startup: TLS, SCRAM-SHA-256, SELECT and session state matched.")
-    print("PostgreSQL 18.7: pgJDBC startup and application_name changes matched.")
+    print("PostgreSQL 18.7: pgJDBC startup and standalone application_name changes matched.")
