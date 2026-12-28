@@ -44,39 +44,37 @@ priv fn convert(kind: keys.Kind, value: parser.Literal, position: i32) -> keys.V
     }
 }
 
-// None means the predicate cannot match any row.
-priv fn resolve_filter(table: catalog.Table, predicate: Option<parser.Equality>, at: parser.Locations)
-    -> Option<(u64, keys.Value)> fails { Diagnostic } {
-    let pos = 0u64
-    let target = keys.Value.Null
-    if predicate is .Some(filter) {
-        if filter.column == table.name && system_reference(table, filter.column) is .Some(.WholeRow) {
-            numeric_input(filter.value, at.operand)?
-            if filter.value is .Null { return .None }
-            if filter.value is .String(_) { fail Diagnostic { code: "0A000", position: at.operand } }
-            fail Diagnostic { code: "42883", position: at.comparison }
-        }
-        pos = column(table, filter.column, at.filter)?
+priv enum RowFilter { All, Never, Column(u64, keys.Value) }
+
+priv fn stored_filter(table: catalog.Table, predicate: Option<parser.Equality>, at: parser.Locations)
+    -> RowFilter fails { Diagnostic } {
+    let .Some(filter) = predicate else { return .All }
+    if filter.column == table.name && system_reference(table, filter.column) is .Some(.WholeRow) {
         numeric_input(filter.value, at.operand)?
-        if table.columns[pos].kind is .TextC && (filter.value is .Integer(_) || filter.value is .WideInteger(_)) {
-            fail Diagnostic { code: "42883", position: at.comparison }
-        }
-        if filter.value is .WideInteger(_) { return .None }
-        target = convert(table.columns[pos].kind, filter.value, at.operand)?
+        if filter.value is .Null { return .Never }
+        if filter.value is .String(_) { fail Diagnostic { code: "0A000", position: at.operand } }
+        fail Diagnostic { code: "42883", position: at.comparison }
     }
-    .Some((pos, target))
+    let pos = column(table, filter.column, at.filter)?
+    numeric_input(filter.value, at.operand)?
+    if table.columns[pos].kind is .TextC && (filter.value is .Integer(_) || filter.value is .WideInteger(_)) {
+        fail Diagnostic { code: "42883", position: at.comparison }
+    }
+    if filter.value is .WideInteger(_) { return .Never }
+    .Column(pos, convert(table.columns[pos].kind, filter.value, at.operand)?)
 }
 
-priv fn records(mut e: transactions.Engine, tx: u64, table: catalog.Table, predicate: Option<parser.Equality>, path: Path, at: parser.Locations)
+priv fn records(mut e: transactions.Engine, tx: u64, table: catalog.Table, filter: RowFilter, path: Path)
     -> Vec<Record> fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
-    let .Some((pos, target)) = resolve_filter(table, predicate, at)? else { return [] }
+    if filter is .Never { return [] }
     let group = match path {
         .Heap => catalog.heap_group(table.name)?,
         .Index(name) => {
+            let .Column(pos, target) = filter else { fail Diagnostic { code: "0A000" } }
             let key = catalog.definition(table.name, name)?
             let .Some(bytes) = e.get(tx, key)? else { fail Diagnostic { code: "0A000" } }
             let idx = catalog.read_index(table, key, bytes)?
-            if pos != idx.column || predicate.is_none() { fail Diagnostic { code: "0A000" } }
+            if pos != idx.column { fail Diagnostic { code: "0A000" } }
             catalog.index_group(table.name, name, table.columns[pos].kind, target)?
         },
     }
@@ -90,7 +88,7 @@ priv fn records(mut e: transactions.Engine, tx: u64, table: catalog.Table, predi
         }
         let .Some(bytes) = data else { fail catalog.Error.Corrupt }
         let values = catalog.decode_row(table, bytes)?
-        if predicate.is_some() && (target is .Null || values[pos] != target) { continue }
+        if filter is .Column(pos, target) && (target is .Null || values[pos] != target) { continue }
         out.push(.{ id, values: move values })
     }
     out
@@ -100,27 +98,36 @@ priv struct Tuple { key: Vec<u8>, cells: Vec<Option<str>> }
 
 priv fn select_rows(mut e: transactions.Engine, tx: u64, table: catalog.Table, predicate: Option<parser.Equality>,
     order: Option<str>, path: Path, at: parser.Locations, origins: bool) -> Output fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    let filter = analyze_filter(table, predicate, at)?
+    let sort = analyze_order(table, order, at)?
+    let oid = if origins || filter is .TableOid(_) { object_id(mut e, tx, table.name)? } else { 0u32 }
+    let scan: RowFilter = match filter {
+        .Rows(rows) => rows,
+        .TableOid(value) => if value == oid { .All } else { .Never },
+        .OidOverflow => fail Diagnostic { code: "22003" },
+        // Storage locators and MVCC versions cannot supply PostgreSQL tid/xid/cid.
+        .TupleAttribute => fail Diagnostic { code: "0A000" },
+    }
     let fields: Vec<Field> = []
-    let table_oid = if origins { object_id(mut e, tx, table.name)? } else { 0u32 }
+    let table_oid = if origins { oid } else { 0u32 }
     for field in table.columns {
         let number = if origins { (fields.len() + 1).to_i16() } else { 0i16 }
         fields.push(.{ name: field.name.clone(), table_oid, number, oid: if field.kind is .Bigint { 20 } else { 25 } })
     }
-    let data = records(mut e, tx, table, predicate, path, at)?
+    let data = records(mut e, tx, table, scan, path)?
+    if sort is .Tid && !data.is_empty() { fail Diagnostic { code: "0A000" } }
     let first = 0u64
     let columns: Vec<keys.Column> = []
-    if order is .Some(name) {
-        if system_reference(table, name) is .Some(.WholeRow) {
-            for field in table.columns { columns.push(.{ kind: field.kind }) }
-        } else {
-            first = column(table, name, at.ordering)?
-            columns.push(.{ kind: table.columns[first].kind })
-        }
+    if sort is .WholeRow {
+        for field in table.columns { columns.push(.{ kind: field.kind }) }
+    } else if sort is .Column(pos) {
+        first = pos
+        columns.push(.{ kind: table.columns[first].kind })
     }
     let tuples: Vec<Tuple> = []
     for row in data {
         let key: Vec<u8> = []
-        if order.is_some() {
+        if !columns.is_empty() {
             let .Ok(encoded) = try keys.encode(columns.view_of(), row.values.view_of()[first..first + columns.len()])
                 else { fail catalog.Error.Corrupt }
             key = encoded
@@ -136,7 +143,7 @@ priv fn select_rows(mut e: transactions.Engine, tx: u64, table: catalog.Table, p
         }
         tuples.push(.{ key, cells })
     }
-    if order.is_some() { tuples.sort_by { a, b => a.key.cmp(b.key) } }
+    if !columns.is_empty() { tuples.sort_by { a, b => a.key.cmp(b.key) } }
     let rows: Vec<Vec<Option<str>>> = []
     for tuple in tuples { rows.push(tuple.cells.clone()) }
     .Rows { tag: "SELECT ${rows.len()}", fields, rows, path: path.clone() }
