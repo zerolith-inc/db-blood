@@ -1,0 +1,134 @@
+"""The same unnamed libpq and protocol 3.0 workload on two disposable servers."""
+from contextlib import closing
+import os
+from pathlib import Path
+import runpy
+import socket
+import sys
+import tempfile
+
+import psycopg
+from psycopg import pq
+
+local = runpy.run_path(str(Path(__file__).with_name("local_process.py")))
+frames = local["frames"]
+wire = frames["wire"]
+SELECT = "SELECT * FROM cycles ORDER BY k"
+FIELDS = [["k", 20, -1], ["v", 25, -1]]
+BASE = [["1", None], ["2", ""]]
+
+
+def check(stage, actual, expected):
+    if actual != expected:
+        raise AssertionError((stage, expected, actual))
+
+
+def execute(conn, sql, expected, state="IDLE"):
+    result = conn.exec_params(sql.encode(), None)
+    if conn.status != pq.ConnStatus.OK:
+        raise AssertionError((sql, "lost extended session", result.error_message))
+    check(sql, local["response"](result), expected)
+    check(sql, pq.TransactionStatus(conn.transaction_status).name, state)
+    return result
+
+
+def readback(conn, rows):
+    result = execute(conn, SELECT, dict(tag=f"SELECT {len(rows)}", fields=FIELDS, rows=rows))
+    oid = result.ftable(0)
+    if not oid:
+        raise AssertionError("missing table origin")
+    check("field origins", [(result.ftable(i), result.ftablecol(i), result.fformat(i))
+                            for i in range(2)], [(oid, 1, 0), (oid, 2, 0)])
+    return oid
+
+
+def transcript(conn, observer, oid):
+    # Split Describe / Execute / Sync with Flush. Reading the next response
+    # also detects a premature ReadyForQuery or duplicate RowDescription.
+    parse, bind, describe, execute_portal = (wire[k] for k in ("parse", "bind", "describe", "execute"))
+    send, complete, row = wire["message"], wire["complete"], wire["row"]
+    parsed, bound, no_data = wire["PARSED"], wire["BOUND"], wire["NO_DATA"]
+    flush, sync, idle = send(b"H"), send(b"S"), (b"Z", b"I")
+
+    def portal(sql):
+        return parse("", sql) + bind("", "") + describe(b"P", "")
+
+    def run(sql):
+        return portal(sql) + execute_portal("")
+
+    with socket.socket(fileno=os.dup(conn.socket)) as sock, sock.makefile("rb") as reader:
+        sock.settimeout(5)
+
+        def exchange(request, *expected):
+            sock.sendall(request)
+            for frame in expected:
+                check(request, frames["receive"](reader), frame)
+
+        exchange(portal(SELECT) + flush, parsed, bound, frames["columns"](oid))
+        exchange(execute_portal("") + sync, row(b"1", None), row(b"2", b""), complete("SELECT 2"), idle)
+        insert = run("INSERT INTO cycles VALUES(3,'猫')")
+        exchange(insert + flush, parsed, bound, no_data, complete("INSERT 0 1"))
+        readback(observer, BASE)
+        exchange(sync, idle)
+        published = BASE + [["3", "猫"]]
+        readback(observer, published)
+
+        # A successful Execute in a failing implicit unit must also roll back.
+        duplicate = (b"E", [b"C23505", b"ncycles_pkey", b"spublic", b"tcycles"])
+        exchange(run("DELETE FROM cycles WHERE k=2") + insert + run("DELETE FROM cycles") + sync,
+                 parsed, bound, no_data, complete("DELETE 1"), parsed, bound, no_data, duplicate, idle)
+        readback(observer, published)
+        exchange(parse("", "DELETE FROM cycles; DELETE FROM cycles") + run("DELETE FROM cycles") + sync,
+                 (b"E", [b"C42601"]), idle)
+        exchange(parse("", SELECT) + bind("", "", values=[b"x"]) + execute_portal("") + sync,
+                 parsed, (b"E", [b"C08P01"]), idle)
+        exchange(run("BEGIN") + sync, parsed, bound, no_data, complete("BEGIN"), (b"Z", b"T"))
+        exchange(insert + run("ROLLBACK") + sync, parsed, bound, no_data, duplicate, (b"Z", b"E"))
+        exchange(run(SELECT) + sync, (b"E", [b"C25P02"]), (b"Z", b"E"))
+        exchange(run("ROLLBACK") + sync, parsed, bound, no_data, complete("ROLLBACK"), idle)
+        exchange(run(SELECT) + sync, parsed, bound, frames["columns"](oid),
+                 row(b"1", None), row(b"2", b""), row(b"3", "猫".encode()), complete("SELECT 3"), idle)
+        conn.finish()
+        check("after Terminate", reader.read(1), b"")
+
+
+def scenario(dsn, reference):
+    check("libpq", pq.version(), 180007)
+    with closing(psycopg.connect(dsn, autocommit=True)) as other:
+        observer = other.pgconn
+        if reference:
+            check("PostgreSQL", observer.server_version, 180007)
+        execute(observer, "CREATE TABLE cycles(k bigint PRIMARY KEY, v text)", {"tag": "CREATE TABLE"})
+        readback(observer, [])
+        execute(observer, "INSERT INTO cycles VALUES(1,NULL),(2,'old'),(4,'gone')", {"tag": "INSERT 0 3"})
+        execute(observer, "UPDATE cycles SET v='' WHERE k=2", {"tag": "UPDATE 1"})
+        execute(observer, "DELETE FROM cycles WHERE k=4", {"tag": "DELETE 1"})
+        execute(observer, "DELETE FROM cycles; SELECT * FROM cycles", {"error": "42601"})
+        execute(observer, "SELCT 1", {"error": "42601", "statement_position": "1"})
+        execute(observer, " -- empty", {"empty": True})
+        oid = readback(observer, BASE)
+        conn = pq.PGconn.connect(dsn.encode())
+        try:
+            check("connection", conn.status, pq.ConnStatus.OK)
+            check("protocol", conn.full_protocol_version, 30000)
+            transcript(conn, observer, oid)
+        finally:
+            conn.finish()
+        readback(observer, BASE + [["3", "猫"]])
+
+
+if __name__ == "__main__":
+    dsn = local["client"]["local_dsn"]
+    if len(sys.argv) == 1:
+        scenario(dsn(os.environ["ZDB_REFERENCE_SOCKET"], 5432, dbname="extended_cycles"), True)
+        print("PostgreSQL 18.7: unnamed extended cycles matched.")
+    else:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            local["configure"](root)
+            data = root / "data"
+            data.mkdir(mode=0o700)
+            port = local["free_port"]()
+            with local["running"](sys.argv[1], data, port):
+                scenario(dsn(local["HOST"], port), False)
+            print("Blood: unnamed extended cycles matched.")

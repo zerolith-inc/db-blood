@@ -110,6 +110,8 @@ zerolith branch diff main trial --json
 | sqlx、PostgreSQL JDBC | 接続プール、準備済み文、NULL・バイナリ値、ロールバック、エラー後の接続再利用 |
 | Drizzle、Prisma、SQLAlchemy＋Alembic、Django ORM、Active Record | 通常のPostgreSQL接続設定でマイグレーション、関連データ取得、作成・参照・更新・削除、一意制約違反、ロールバック、再接続 |
 
+[拡張 Query の実プロセス試験](../formal/extended_process.py)では、libpq 18.7 の `exec_params` で無名の文とポータルを使い、パラメータなし・テキスト形式・件数制限なしで単文の DDL、DML、SELECT を比較します。Flush 直後は別接続に変更が見えず、成功した Sync で公開されます。エラー後は Sync まで後続を破棄し、明示トランザクションの失敗は Sync 後の ROLLBACK で回復します。名前付きオブジェクトや値の束縛、分割取得などの[全受入条件](../.ael/portals.k)は別途確認します。
+
 [pgJDBC 42.7.8 の接続試験](../.ael/startup.k)は JVM が UTC のときにローカルの `main` へ接続し、`DateStyle=ISO` と `TimeZone=UTC`、ドライバーが単独で実行する `SET application_name` の反映を確認します。拡張 Query を使うプールの操作は別に判定します。
 
 - **SQL**　各種JOIN、集計、ウィンドウ関数、再帰CTE、サブクエリ、UPSERT、RETURNING、スキーマ変更、複合索引、主キー・外部キー・一意性・CHECK・NOT NULLを扱います。

@@ -59,6 +59,7 @@ ael.Flow("portal_cases") {
         ael.Step(ref.component("postgres").operation("extended_cycle")) { action = "Cause a Bind error, then send Execute before Sync. Require discarded commands and recovery at Sync." },
         ael.Step(ref.component("postgres").operation("fetch_portal")) { action = "Fetch exactly the last row at the Execute limit. Require suspension and completion on the next Execute." },
         ael.Step(ref.component("postgres").operation("portal_lifetime")) { action = "Replace an unnamed statement with an empty simple query in a transaction. Check that its existing unnamed portal can resume." },
+        "Use libpq 18.7 exec_params with no parameters and unnamed text portals on the local SQL subset. Compare single-statement DDL, DML and SELECT with PostgreSQL. Flush before Execute and Sync separately. Check publication from a second connection and error recovery on the first.",
         "Describe the same statement and multiple portals with text, binary and mixed formats. Compare direct and computed columns, empty and NULL values, NoData and zero-field responses.",
         "Read rows 1,2,3 in batches 2+1 and 2+2, then with no limit. Read through Flush before sending another request. Check the final tag and absence of unsolicited descriptions or ReadyForQuery.",
         "Interleave bound results, rebind after Close, replace unnamed objects and reuse a statement name while the previous plan is suspended. Repeat across Sync, Simple Query, savepoint rollback, release and transaction end.",
@@ -70,6 +71,7 @@ ael.Flow("portal_cases") {
 
 impl.Bind(ref.flow("portal_cases")) {
     verified_by = [
+        impl.file("formal/extended_process.py", purpose = "Compare libpq and exact unnamed portal frames through Flush and Sync on PostgreSQL and Blood."),
         impl.file("formal/postgres/portals.py", purpose = "Replay ordinary protocol 3.0 operations and compare ordered frames on the disposable PostgreSQL 18.7 socket."),
         impl.file("formal/Portals.tla", purpose = "Model two named SELECT portals, three rows, limits zero through four, explicit Sync and one savepoint level."),
         impl.file("formal/Portals.cfg", purpose = "Check row advancement, exact-limit suspension and portal lifetimes on successful operations.")
