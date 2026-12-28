@@ -1,0 +1,203 @@
+namespace branches
+
+@derive(Eq, Show)
+pub struct Actor { principal: str, agent: Option<str> = .None, run: Option<str> = .None }
+
+@derive(Eq, Show)
+pub enum Action {
+    Fork { branch: u64, at: Selector, name: str, ttl: Option<u64> },
+    Restore { pin: u64, name: str, ttl: Option<u64> },
+    Pin { branch: u64, at: Selector, name: str },
+    Drop(u64),
+    Release(u64),
+    Lifetime { id: u64, ttl: Option<u64> },
+}
+
+@derive(Eq, Show)
+pub enum Outcome {
+    Created { source: u64, expires_at: Option<u64> },
+    Pinned(u64),
+    Retired,
+    Released,
+    Changed(Option<u64>),
+    Occupied,
+    Missing,
+    Expired,
+    Protected,
+}
+
+@derive(Eq, Show)
+pub struct Receipt { actor: Actor, request_id: str, action: Action, version: u64, outcome: Outcome }
+
+// The enclosing WAL or checkpoint owns framing. Each receipt stores the
+// submitted selector and TTL separately from the resolved cut and deadline.
+// For creations the commit version is also the new identity.
+priv fn put_text(mut out: Vec<u8>, value: str) fails { Error } {
+    if value.len() > std.u32.MAX.to_u64() { fail .Invalid }
+    out.push_u32_le(value.len().to_u32())
+    out.push_str(value)
+}
+
+priv fn read_utf8(bytes: Vec<u8>) -> Option<str> {
+    let .Ok(value) = try std.text.from_utf8(bytes) else { return .None }
+    .Some(value)
+}
+
+priv fn read_text(mut r: std.bytes.Reader) -> Option<str> {
+    let n = r.u32_le()?.to_u64()
+    read_utf8(r.take(n)?.to_vec())
+}
+
+priv fn put_optional_text(mut out: Vec<u8>, value: Option<str>) fails { Error } {
+    match value {
+        .None => out.push(0),
+        .Some(text) => {
+            out.push(1)
+            put_text(mut out, text)?
+        },
+    }
+}
+
+priv fn read_optional_text(mut r: std.bytes.Reader) -> Option<Option<str>> {
+    match r.u8()? {
+        0 => .Some(.None),
+        1 => .Some(.Some(read_text(mut r)?)),
+        _ => .None,
+    }
+}
+
+priv fn put_optional_time(mut out: Vec<u8>, value: Option<u64>) {
+    match value {
+        .None => out.push(0),
+        .Some(time) => {
+            out.push(1)
+            out.push_u64_le(time)
+        },
+    }
+}
+
+priv fn read_optional_time(mut r: std.bytes.Reader) -> Option<Option<u64>> {
+    match r.u8()? {
+        0 => .Some(.None),
+        1 => .Some(.Some(r.u64_le()?)),
+        _ => .None,
+    }
+}
+
+priv fn put_action(mut out: Vec<u8>, action: Action) fails { Error } {
+    match action {
+        .Fork { branch, at, name, .. } | .Pin { branch, at, name } => {
+            out.push(if action is .Fork { .. } { 1 } else { 3 })
+            out.push_u64_le(branch)
+            match at {
+                .Head => out.push(0),
+                .Version(v) => {
+                    out.push(1)
+                    out.push_u64_le(v)
+                },
+                .Time(t) => {
+                    out.push(2)
+                    out.push_u64_le(t)
+                },
+            }
+            put_name(mut out, std.bytes.of_str(name))?
+            if action is .Fork { ttl, .. } { put_optional_time(mut out, ttl) }
+        },
+        .Restore { pin, name, ttl } => {
+            out.push(2)
+            out.push_u64_le(pin)
+            put_name(mut out, std.bytes.of_str(name))?
+            put_optional_time(mut out, ttl)
+        },
+        .Drop(id) | .Release(id) => {
+            out.push(if action is .Drop(_) { 4 } else { 5 })
+            out.push_u64_le(id)
+        },
+        .Lifetime { id, ttl } => {
+            out.push(6)
+            out.push_u64_le(id)
+            put_optional_time(mut out, ttl)
+        },
+    }
+}
+
+priv fn read_action(mut r: std.bytes.Reader) -> Option<Action> {
+    let tag = r.u8()?
+    let id = r.u64_le()?
+    let action: Action = match tag {
+        1 | 3 => {
+            let at: Selector = match r.u8()? {
+                0 => .Head,
+                1 => .Version(r.u64_le()?),
+                2 => .Time(r.u64_le()?),
+                _ => return .None,
+            }
+            let name = read_utf8(read_name(mut r)?)?
+            if tag == 1 {
+                .Fork { branch: id, at, name, ttl: read_optional_time(mut r)? }
+            } else {
+                .Pin { branch: id, at, name }
+            }
+        },
+        2 => .Restore { pin: id, name: read_utf8(read_name(mut r)?)?, ttl: read_optional_time(mut r)? },
+        4 => .Drop(id),
+        5 => .Release(id),
+        6 => .Lifetime { id, ttl: read_optional_time(mut r)? },
+        _ => return .None,
+    }
+    .Some(action)
+}
+
+priv fn put_receipt(mut out: Vec<u8>, item: Receipt) fails { Error } {
+    put_text(mut out, item.actor.principal)?
+    put_optional_text(mut out, item.actor.agent)?
+    put_optional_text(mut out, item.actor.run)?
+    put_text(mut out, item.request_id)?
+    put_action(mut out, item.action)?
+    out.push_u64_le(item.version)
+    match item.outcome {
+        .Created { source, expires_at } => {
+            out.push(1)
+            out.push_u64_le(source)
+            put_optional_time(mut out, expires_at)
+        },
+        .Pinned(cut) => {
+            out.push(2)
+            out.push_u64_le(cut)
+        },
+        .Retired => out.push(3),
+        .Released => out.push(4),
+        .Changed(deadline) => {
+            out.push(5)
+            put_optional_time(mut out, deadline)
+        },
+        .Occupied => out.push(6),
+        .Missing => out.push(7),
+        .Expired => out.push(8),
+        .Protected => out.push(9),
+    }
+}
+
+priv fn read_receipt(mut r: std.bytes.Reader) -> Option<Receipt> {
+    let actor = Actor {
+        principal: read_text(mut r)?,
+        agent: read_optional_text(mut r)?,
+        run: read_optional_text(mut r)?,
+    }
+    let request_id = read_text(mut r)?
+    let action = read_action(mut r)?
+    let version = r.u64_le()?
+    let outcome: Outcome = match r.u8()? {
+        1 => .Created { source: r.u64_le()?, expires_at: read_optional_time(mut r)? },
+        2 => .Pinned(r.u64_le()?),
+        3 => .Retired,
+        4 => .Released,
+        5 => .Changed(read_optional_time(mut r)?),
+        6 => .Occupied,
+        7 => .Missing,
+        8 => .Expired,
+        9 => .Protected,
+        _ => return .None,
+    }
+    .Some(.{ actor, request_id, action, version, outcome })
+}
