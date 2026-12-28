@@ -22,6 +22,7 @@ import psycopg
 
 client = runpy.run_path(str(Path(__file__).with_name("postgres") / "local_server.py"))
 frames = runpy.run_path(str(Path(__file__).with_name("postgres") / "simple_frames.py"))
+response = runpy.run_path(str(Path(__file__).with_name("postgres") / "queries.py"))["response"]
 HOST = "127.0.0.1"
 ITEMS = client["COMMITTED"]
 AFTER_CRASH = dict(ITEMS, tag="SELECT 3", rows=[*ITEMS["rows"], ["4", "durable"]])
@@ -38,9 +39,6 @@ def free_port():
 def configure(root):
     # Never pass the client password to the server. Use the standard
     # PostgreSQL verifier format and require SCRAM on every client.
-    for name in list(os.environ):
-        if name.startswith("PG"):
-            del os.environ[name]
     password, salt = secrets.token_hex(24), secrets.token_bytes(16)
     salted = pbkdf2_hmac("sha256", password.encode(), salt, 4096)
     stored = sha256(digest(salted, b"Client Key", "sha256")).digest()
@@ -279,6 +277,69 @@ def contention(dsn, holder, commit, *, half_close=False):
         waiter.finish()
 
 
+def next_result(conn, deadline, failure):
+    while conn.pgconn.is_busy():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not select.select([conn.pgconn.socket], [], [], remaining)[0]:
+            raise AssertionError(failure)
+        conn.pgconn.consume_input()
+    return conn.pgconn.get_result()
+
+
+def cancel_waiter(holder, waiter, *, reference=False):
+    busy = dict(ITEMS, rows=[ITEMS["rows"][0], ["2", "busy"]])
+    for explicit in (True, False):
+        query(holder, "BEGIN; UPDATE items SET label='busy' WHERE id=2",
+              [{"tag": "BEGIN"}, {"tag": "UPDATE 1"}], "INTRANS")
+        if explicit:
+            query(waiter, "BEGIN", [{"tag": "BEGIN"}], "INTRANS")
+        waiter.pgconn.send_query(b"UPDATE items SET label='early' WHERE id=1; "
+                                 b"UPDATE items SET label='blocked' WHERE id=2; DELETE FROM items")
+        deadline = time.monotonic() + 5
+        results = []
+        if reference:
+            # PostgreSQL buffers the prefix. Observe the wait in this private cluster.
+            while not holder.execute("SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted "
+                                     "AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))").fetchone()[0]:
+                if time.monotonic() >= deadline:
+                    raise AssertionError("missing PostgreSQL lock wait")
+                time.sleep(0.005)
+        else:
+            # Blood flushes the completed prefix on suspension.
+            prefix = next_result(waiter, deadline, "missing prefix before cancellation")
+            if prefix is not None:
+                results.append(response(prefix))
+            if results != [{"tag": "UPDATE 1"}] or not waiter.pgconn.is_busy():
+                raise AssertionError(("expected suspended UPDATE", results))
+        waiter.cancel_safe(timeout=3)
+        deadline = time.monotonic() + 5
+        while (result := next_result(waiter, deadline, "waiter did not cancel")) is not None:
+            results.append(response(result))
+        state = waiter.info.transaction_status.name
+        if results != [{"tag": "UPDATE 1"}, {"error": "57014"}] or state != ("INERROR" if explicit else "IDLE"):
+            raise AssertionError(("cancelled Query", explicit, results, state))
+        if explicit:
+            query(waiter, client["SELECT"], [{"error": "25P02"}], "INERROR")
+            query(waiter, "ROLLBACK", [{"tag": "ROLLBACK"}])
+        query(waiter, client["SELECT"], [ITEMS])
+        query(holder, client["SELECT"], [busy], "INTRANS")
+        query(holder, "COMMIT", [{"tag": "COMMIT"}])
+        query(waiter, client["SELECT"], [busy])
+        query(waiter, "UPDATE items SET label='keep' WHERE id=2", [{"tag": "UPDATE 1"}])
+        query(holder, client["SELECT"], [ITEMS])
+
+
+def cancel_reference():
+    if psycopg.pq.version() != 180007:
+        raise RuntimeError("expected libpq 18.7")
+    with tempfile.TemporaryDirectory(dir="/tmp") as tmp, client["compat"]["endpoint"](Path(tmp) / "pg") as dsn:
+        with (closing(psycopg.connect(dsn, autocommit=True, max_protocol_version="3.0")) as holder,
+              closing(psycopg.connect(dsn, autocommit=True, max_protocol_version="3.0")) as waiter):
+            query(holder, client["SEED"] + " UPDATE items SET label='固' WHERE id=1",
+                  [{"tag": "CREATE TABLE"}, {"tag": "CREATE INDEX"}, {"tag": "INSERT 0 2"}, {"tag": "UPDATE 1"}])
+            cancel_waiter(holder, waiter, reference=True)
+
+
 def reset_waiter(dsn, holder, observer):
     # A FIN still allows reply delivery. A reset must abort the whole
     # transaction and release its earlier row while the holder is active.
@@ -301,12 +362,7 @@ def reset_waiter(dsn, holder, observer):
     observer.pgconn.send_query(b"BEGIN; UPDATE items SET label='next' WHERE id=1")
     deadline = time.monotonic() + 5
     for tag in (b"BEGIN", b"UPDATE 1", None):
-        while observer.pgconn.is_busy():
-            remaining = max(0, deadline - time.monotonic())
-            if not select.select([observer.pgconn.socket], [], [], remaining)[0]:
-                raise AssertionError("reset waiter kept its previous lock")
-            observer.pgconn.consume_input()
-        result = observer.pgconn.get_result()
+        result = next_result(observer, deadline, "reset waiter kept its previous lock")
         if (None if result is None else result.command_status) != tag:
             raise AssertionError(("after reset", tag, result))
     query(observer, "ROLLBACK", [{"tag": "ROLLBACK"}])
@@ -335,6 +391,7 @@ def sessions(port):
         query(first, "ROLLBACK", [{"tag": "ROLLBACK"}])
         readback(second, ITEMS)
         reset_waiter(dsn, first, second)
+        cancel_waiter(first, second)
         contention(dsn, first, True, half_close=True)
         readback(second, dict(ITEMS, tag="SELECT 3", rows=[*ITEMS["rows"], ["9", "marker"]]))
         query(second, "DELETE FROM items WHERE id=9", [{"tag": "DELETE 1"}])
@@ -349,6 +406,9 @@ def lifecycle(executable, root):
     data.mkdir(mode=0o700)
     port = free_port()
     with running(executable, data, port) as (proc, conn):
+        identity = (data / "identity").read_bytes()
+        if len(identity) != 41 or identity[:5] != b"ZID1\x00" or identity[5:21] == identity[21:37]:
+            raise AssertionError("missing distinct local identities")
         reserve_for_commit(proc, conn, port)
         conn.close()
         # Includes disconnect in an open transaction, reconnect and key reuse.
@@ -366,6 +426,8 @@ def lifecycle(executable, root):
     # Reuse the contender's port after release. A previous clean shutdown
     # alone cannot account for the newly acknowledged row after SIGKILL.
     with running(executable, data, other) as (proc, conn):
+        if (data / "identity").read_bytes() != identity:
+            raise AssertionError("local identity changed on restart")
         committed_under_pressure(conn)
         readback(conn, ITEMS)
         query(conn, "INSERT INTO items VALUES(4,'durable')", [{"tag": "INSERT 0 1"}])
@@ -373,6 +435,8 @@ def lifecycle(executable, root):
         stop(proc, conn, signal.SIGKILL)
 
     with running(executable, data, other) as (proc, conn):
+        if (data / "identity").read_bytes() != identity:
+            raise AssertionError("local identity changed on restart")
         readback(conn, AFTER_CRASH)
         stop(proc, conn, signal.SIGTERM)
     damaged_store(executable, data)
@@ -380,7 +444,11 @@ def lifecycle(executable, root):
 
 if __name__ == "__main__":
     executable, = sys.argv[1:]
+    for name in list(os.environ):
+        if name.startswith("PG"):
+            del os.environ[name]
+    cancel_reference()
     with tempfile.TemporaryDirectory() as root:
         configure(Path(root))
         lifecycle(executable, Path(root))
-    print("M6 local process: startup, exclusion, disconnect, SIGTERM, SIGKILL and damaged store checked.")
+    print("M6 local process: startup, exclusion, cancel, disconnect, SIGTERM, SIGKILL and damaged store checked.")

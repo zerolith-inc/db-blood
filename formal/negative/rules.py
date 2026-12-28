@@ -9,6 +9,8 @@ import shutil
 ROOT = Path(__file__).resolve().parents[1]
 # Model, changed expression, replacement, required original detector.
 RULES = [
+    ("SimpleWait", 'Cancel == /\\ peer = "waiting"', 'Cancel == /\\ peer = "ready"', "Cancellable"),
+    ("SimpleWait", 'sent \\o <<"57014","failed">>', 'sent \\o <<"update","commit","idle">>', "Once"),
     ("SimpleWait", "peer' = \"gone\"\n         /\\ locked' = FALSE",
      "peer' = \"gone\"\n         /\\ UNCHANGED locked", "Once"),
     ("SimpleWait", r"Leave == /\ ~half", r"Leave == /\ TRUE", "Once"),
@@ -157,7 +159,7 @@ def reject_other_rules():
 
 
 if __name__ == "__main__":
-    if len(RULES) != 42 or len({r[0] for r in RULES}) != 16:
+    if len(RULES) != 44 or len({r[0] for r in RULES}) != 16:
         raise AssertionError("missing TLC mutation")
     for rule in RULES:
         reject_tla(*rule)

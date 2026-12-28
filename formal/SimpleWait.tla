@@ -31,7 +31,13 @@ HalfClose == /\ peer = "waiting" /\ ~half /\ half' = TRUE
 Leave == /\ ~half /\ peer \in {"pending","waiting"} /\ peer' = "gone"
          /\ locked' = FALSE
          /\ UNCHANGED <<half, holder,sent,value>>
-Next == Release \/ Prefix \/ Retry \/ Resume \/ Read \/ Leave \/ HalfClose
+\* A matching cancellation can win only while this Query is in flight.
+\* It cannot retract a completed statement or resume a cancelled write.
+Cancel == /\ peer = "waiting" /\ peer' = "cancelled"
+          /\ locked' = FALSE
+          /\ sent' = sent \o <<"57014","failed">>
+          /\ UNCHANGED <<half, holder, value>>
+Next == Cancel \/ Release \/ Prefix \/ Retry \/ Resume \/ Read \/ Leave \/ HalfClose
 Spec == Init /\ [][Next]_vars /\ WF_vars(Release) /\ WF_vars(Prefix)
         /\ WF_vars(Resume) /\ WF_vars(Read)
 Once == LET completed == peer \in {"ready","done"}
@@ -44,6 +50,8 @@ Once == LET completed == peer \in {"ready","done"}
                 [] peer = "waiting" -> sent = <<"begin">>
                 [] peer = "ready" -> sent = prefix
                 [] peer = "done" -> sent = prefix \o <<value,"idle">>
+                [] peer = "cancelled" -> sent = <<"begin","57014","failed">>
                 [] peer = "gone" -> sent \in {<<>>, <<"begin">>}
-Progress == <>(peer \in {"done","gone"} /\ holder # "active")
+Cancellable == peer = "waiting" => ENABLED (Next /\ Cancel /\ peer' = "cancelled")
+Progress == <>(peer \in {"done","gone","cancelled"} /\ holder # "active")
 ====================================================================

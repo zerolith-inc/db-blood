@@ -76,11 +76,11 @@ impl.Bind(ref.invariant("sql_observations")) {
     verified_by = [
         impl.file("formal/DataRow.lean", purpose = "Prove the four-byte length and field payload round trip, preserving NULL, empty data and arbitrary trailing bytes."),
         impl.file("formal/SimpleWait.tla", purpose = "Distinguish a blocked peer from the holder that must commit or disconnect before resumption."),
-        impl.file("formal/SimpleWait.cfg", purpose = "Require one prefix, one completion, a consistent read and progress for a pair of pipelined queries."),
+        impl.file("formal/SimpleWait.cfg", purpose = "Require cancellation during a wait, one prefix, one completion, a consistent read and progress for a pair of pipelined queries."),
         impl.file("pkg/pgwire/startup_tests.blood", purpose = "Check incremental startup, protocol negotiation and authentication exchange before Simple Query."),
         impl.file("pkg/pgwire/frontend_tests.blood", purpose = "Consume one complete frontend frame and preserve later messages across partial reads and recoverable Query errors."),
         impl.file("pkg/pgwire/reply_tests.blood", purpose = "Compare Simple Query wire bytes, field origins, NULL lengths, error fields and prefix-only output during waits with one final ReadyForQuery."),
-        impl.file("formal/local_process.py", purpose = "Replay psql and Simple Query through the release server, drain accepted work after a half-close, and use libpq to verify each restart."),
+        impl.file("formal/local_process.py", purpose = "Replay psql and Simple Query through the release server, cancel lock waits in explicit and implicit transactions, drain accepted work after a half-close, and use libpq to verify each restart."),
         impl.file("pkg/executor/origin_tests.blood", purpose = "Check source table OIDs and column numbers against regclass after ALTER, rollback and restart."),
         impl.file("pkg/executor/width_tests.blood", purpose = "Exercise physical row width, alignment, NULL bitmap, compression and external values at the pinned heap limits."),
         impl.file("pkg/executor/namespace_tests.blood", purpose = "Reject implicit catalog collisions before publication, excessive columns and mismatched operator types at their source."),
