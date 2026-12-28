@@ -31,6 +31,7 @@ lean -DwarningAsError=true Changes.lean
 lean -DwarningAsError=true RowDiff.lean
 lean -DwarningAsError=true RetainedIndex.lean
 lean -DwarningAsError=true DataRow.lean
+lean -DwarningAsError=true Savepoint.lean
 alloy6 exec -q -t none -o "$work/masking" -c '*' Masked.als
 jq -e '.commands |
     (.Witness.solution | length) == 1 and
@@ -55,7 +56,7 @@ python3 -I wake.py
 python3 -I register.py
 
 # Keep TLC state, crash traces and generated modules out of the checkout.
-for model in ProtectedAdmission Visibility Transaction AllocationOrder CounterRead SavepointWaiters Retention Extended Returning SimpleWait Portals NamedBindings PortalView PortalError Rebind ForkOrder RecoveryOrder Quorum Admission Review Budget Outcome ForkRecovery AuthorityRetry RequestRecovery DropIndexOwner BranchExpiry ExpiryFloor HistoryClock BatchExpiry CommandReplay; do
+for model in ProtectedAdmission Visibility Transaction AllocationOrder CounterRead SavepointWaiters SavepointScopes Retention Extended Returning SimpleWait Portals NamedBindings PortalView PortalError Rebind ForkOrder RecoveryOrder Quorum Admission Review Budget Outcome ForkRecovery AuthorityRetry RequestRecovery DropIndexOwner BranchExpiry ExpiryFloor HistoryClock BatchExpiry CommandReplay; do
     cp "$model.tla" "$model.cfg" "$work"
     (
         cd "$work"
@@ -64,6 +65,8 @@ for model in ProtectedAdmission Visibility Transaction AllocationOrder CounterRe
         echo "TLC checked $model"
     )
 done
+
+grep -Fxq '"failed inner scope with outer local setting"' "$work/SavepointScopes.log"
 
 for witness in '<<"A1", "B">>' '<<"A2", "B">>' '<<"B", "A1">>' '<<"B", "A2">>' \
     '"spare work"' '"busy recovery"' '"busy cancellation"'; do
