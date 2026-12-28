@@ -1,0 +1,90 @@
+namespace executor
+
+// Rechecking the predicate on the heap could hide stale index entries.
+// Compare the complete physical group with the expected primary keys.
+priv fn check_group(mut e: transactions.Engine, tx: u64, name: str, kind: keys.Kind, value: keys.Value, ids: [i64])
+    needs { std.r#test.Asserts } fails { transactions.Error, branches.Error, catalog.Error, NotFound } {
+    let group = catalog.index_group("t", name, kind, value)?
+    let entries = e.scan(tx, group.lower, group.upper)?
+    assert entries.len() == ids.len()
+    for id in ids {
+        let .Some(heap) = e.get(tx, catalog.primary("t", .Bigint, .Bigint(id))?)? else { fail NotFound {} }
+        let key = catalog.index("t", name, kind, value, catalog.locator(heap)?)?
+        assert e.get(tx, key)? == .Some(heap)
+    }
+}
+
+@tag("native")
+test "primary key moves and NULL transitions maintain every posting, including duplicate groups" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let setup = s.execute(mut e, 1, "CREATE TABLE t(k bigint PRIMARY KEY,v text,n bigint NOT NULL); CREATE INDEX iv ON t(v); CREATE INDEX ik ON t(k); INSERT INTO t VALUES (1,NULL,8),(2,NULL,9),(3,'v',7)", .Heap)?
+        assert setup.results == [.Command("CREATE TABLE"), .Command("CREATE INDEX"), .Command("CREATE INDEX"), .Command("INSERT 0 3")]
+        let before = e.begin(0, .ReadCommitted, true)?
+        e.start(before, 1)?
+        check_group(mut e, before, "iv", .TextC, .Null, [1,2])?
+        e.abort(before)?
+
+        let moved = s.execute(mut e, 2, "UPDATE t SET k=4 WHERE k=1; INSERT INTO t VALUES (1,'v',10)", .Heap)?
+        assert moved.results == [.Command("UPDATE 1"), .Command("INSERT 0 1")]
+        let duplicate = Output.Failure(.{ code: "23505", schema: "public", table: "t", constraint: "t_pkey" })
+        assert s.execute(mut e, 3, "INSERT INTO t VALUES (4,'bad',3)", .Heap)?.results == [duplicate.clone()]
+        let changed = s.execute(mut e, 4, "UPDATE t SET v='v' WHERE k=4; DELETE FROM t WHERE k=2", .Heap)?
+        assert changed.results == [.Command("UPDATE 1"), .Command("DELETE 1")]
+        let reply = s.execute(mut e, 5, "SELECT * FROM t WHERE v='v' ORDER BY k", .Index("iv"))?
+        let .Rows { rows, .. } = reply.results[0] else { fail NotFound {} }
+        assert rows == [[.Some("1"), .Some("v"), .Some("10")], [.Some("3"), .Some("v"), .Some("7")], [.Some("4"), .Some("v"), .Some("8")]]
+        let updated = s.execute(mut e, 6, "UPDATE t SET v=NULL WHERE k=3; UPDATE t SET k=4 WHERE k=4", .Heap)?
+        assert updated.results == [.Command("UPDATE 1"), .Command("UPDATE 1")]
+        assert s.execute(mut e, 7, "UPDATE t SET k=8 WHERE v='v'", .Heap)?.results == [duplicate]
+        let after = e.begin(0, .ReadCommitted, true)?
+        e.start(after, 7)?
+        check_group(mut e, after, "iv", .TextC, .Null, [3])?
+        check_group(mut e, after, "iv", .TextC, .Text("v"), [1,4])?
+        check_group(mut e, after, "ik", .Bigint, .Bigint(1), [1])?
+        check_group(mut e, after, "ik", .Bigint, .Bigint(2), [])?
+        check_group(mut e, after, "ik", .Bigint, .Bigint(4), [4])?
+        check_group(mut e, after, "ik", .Bigint, .Bigint(8), [])?
+        assert e.get(after, catalog.primary("t", .Bigint, .Bigint(2))?)? is .None
+        assert e.get(after, catalog.primary("t", .Bigint, .Bigint(8))?)? is .None
+        e.abort(after)?
+    }
+}
+
+@tag("native")
+test "coerce inputs before writes and apply NOT NULL only to affected rows" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let _ = s.execute(mut e, 1, "CREATE TABLE t(k bigint PRIMARY KEY,v text,n bigint NOT NULL); INSERT INTO t VALUES (3,'v',7),(4,NULL,8)", .Heap)?
+        let sql = "SELECT * FROM t ORDER BY k"
+        let initial = s.execute(mut e, 2, sql, .Heap)?
+        let empty = s.execute(mut e, 3, "UPDATE t SET n=NULL WHERE k=99; DELETE FROM t WHERE k=99", .Heap)?
+        assert empty.results == [.Command("UPDATE 0"), .Command("DELETE 0")]
+        for query in ["UPDATE t SET n=NULL WHERE k=3", "INSERT INTO t VALUES (23)"] {
+            let reply = s.execute(mut e, 4, query, .Heap)?
+            assert reply.results == [.Failure(.{ code: "23502", schema: "public", table: "t", column: "n" })]
+        }
+        let pk = s.execute(mut e, 5, "UPDATE t SET k=NULL WHERE k=4", .Heap)?
+        assert pk.results == [.Failure(.{ code: "23502", schema: "public", table: "t", column: "k" })]
+        for query in ["UPDATE t SET n='abc' WHERE k=0", "INSERT INTO t VALUES (1,NULL,NULL),('abc','',1)"] {
+            let reply = s.execute(mut e, 6, query, .Heap)?
+            let .Failure(error) = reply.results[0] else { fail NotFound {} }
+            assert error.code == "22P02"
+        }
+        for query in ["INSERT INTO t VALUES (23,NULL,5,'more')", "INSERT INTO t VALUES (2),(3,NULL)"] {
+            let reply = s.execute(mut e, 7, query, .Heap)?
+            let .Failure(error) = reply.results[0] else { fail NotFound {} }
+            assert error.code == "42601"
+        }
+        assert s.execute(mut e, 8, sql, .Heap)? == initial
+        let short = s.execute(mut e, 9, "CREATE TABLE u(v text,k bigint PRIMARY KEY,z text); INSERT INTO u VALUES ('a',2),('a',3); SELECT * FROM u ORDER BY k", .Heap)?
+        let .Rows { rows, .. } = short.results[2] else { fail NotFound {} }
+        assert rows == [[.Some("a"), .Some("2"), .None], [.Some("a"), .Some("3"), .None]]
+    }
+}
