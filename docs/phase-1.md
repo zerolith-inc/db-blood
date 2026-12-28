@@ -114,6 +114,8 @@ zerolith branch diff main trial --json
 
 Parse では表名・列名、WHERE の演算子、代入先、文字列の型変換、VALUES の列数を調べます。たとえば INSERT の実行後、同じ Sync までに `SELECT * FROM t ORDER BY bad` を Parse だけすると、存在しない列を指す `42703` が位置 26 で返ります。別接続で直前の Sync までに確定した行だけが残ることと、元の接続で INSERT を再試行できることを確認します。
 
+bigint 列に `9223372036854775808` を代入すると、引用符付きなら Parse で位置付きの `22003`、数値なら Parse 成功後の Bind で位置なしの `22003` が返ります。対象行のない UPDATE も同じです。失敗した文を Execute せずに Sync しても、直前の未確定の INSERT は別接続から見えません。bigint 列との等値比較は 0 件になり、text 列への代入では数字がそのまま保存されます。
+
 [pgJDBC 42.7.8 の接続試験](../.ael/startup.k)は JVM が UTC のときにローカルの `main` へ接続し、`DateStyle=ISO` と `TimeZone=UTC`、ドライバーが単独で実行する `SET application_name` の反映を確認します。拡張 Query を使うプールの操作は別に判定します。
 
 - **SQL**　各種JOIN、集計、ウィンドウ関数、再帰CTE、サブクエリ、UPSERT、RETURNING、スキーマ変更、複合索引、主キー・外部キー・一意性・CHECK・NOT NULLを扱います。

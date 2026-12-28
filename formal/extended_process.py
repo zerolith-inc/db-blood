@@ -93,6 +93,48 @@ def parse_analysis(exchange, run, observer):
             dict(tag="SELECT 2", fields=FIELDS, rows=[["1", None], ["2", None]]))
 
 
+def bind_casts(exchange, run, observer):
+    # parse_analysis committed keys 1 and 2. Do not Execute the failing
+    # statement: a late cast error would publish key 3 at implicit Sync.
+    parse, bind = wire["parse"], wire["bind"]("", "")
+    parsed, bound, no_data = wire["PARSED"], wire["BOUND"], wire["NO_DATA"]
+    sync, idle = wire["message"](b"S"), (b"Z", b"I")
+    complete = wire["complete"]
+    inserted = parsed, bound, no_data, complete("INSERT 0 1")
+    overflow = b"E", [b"C22003"]
+    bad = parse("", "INSERT INTO t VALUES(9223372036854775808)") + bind
+    insert = run("INSERT INTO t VALUES(3)")
+
+    def unchanged():
+        execute(observer, "SELECT * FROM t ORDER BY k",
+                dict(tag="SELECT 2", fields=FIELDS, rows=[["1", None], ["2", None]]))
+
+    exchange(insert + bad + sync, *inserted, parsed, overflow, idle)
+    unchanged()
+    exchange(wire["describe"](b"S", "") + bind + wire["execute"]("") + sync,
+             wire["parameters"](), no_data, overflow, idle)
+    for sql in [
+        "INSERT INTO t VALUES(-9223372036854775809)",
+        "INSERT INTO t VALUES(3),(9223372036854775808)",
+        "UPDATE t SET k=9223372036854775808 WHERE k=33",
+    ]:
+        exchange(parse("", sql) + bind + sync, parsed, overflow, idle)
+    # Unknown strings fail at Parse with a position, even after a wide numeric.
+    exchange(parse("", "INSERT INTO t VALUES(9223372036854775808),('bad')") + bind + sync,
+             (b"E", [b"C22P02", b"P44"]), idle)
+    exchange(run("DELETE FROM t WHERE k=9223372036854775808") + sync,
+             parsed, bound, no_data, complete("DELETE 0"), idle)
+    exchange(run("INSERT INTO t VALUES(NULL)") + sync,
+             parsed, bound, no_data, (b"E", [b"C23502", b"ck", b"spublic", b"tt"]), idle)
+    exchange(run("BEGIN") + sync, parsed, bound, no_data, complete("BEGIN"), (b"Z", b"T"))
+    exchange(insert + bad + run("ROLLBACK") + sync, *inserted, parsed, overflow, (b"Z", b"E"))
+    exchange(run("ROLLBACK") + sync, parsed, bound, no_data, complete("ROLLBACK"), idle)
+    unchanged()
+    exchange(run("INSERT INTO t VALUES(3,9223372036854775808)") + sync, *inserted, idle)
+    execute(observer, "SELECT * FROM t ORDER BY k",
+            dict(tag="SELECT 3", fields=FIELDS, rows=[["1", None], ["2", None], ["3", "9223372036854775808"]]))
+
+
 def rebind(exchange, observer):
     execute(observer, "CREATE TABLE rebound(k bigint PRIMARY KEY, v text)", {"tag": "CREATE TABLE"})
     execute(observer, "INSERT INTO rebound VALUES(1,NULL)", {"tag": "INSERT 0 1"})
@@ -192,6 +234,7 @@ def transcript(conn, observer, oid):
         exchange(run(SELECT) + sync, parsed, bound, frames["columns"](oid),
                  row(b"1", None), row(b"2", b""), row(b"3", "猫".encode()), complete("SELECT 3"), idle)
         parse_analysis(exchange, run, observer)
+        bind_casts(exchange, run, observer)
         rebind(exchange, observer)
         conn.finish()
         check("after Terminate", reader.read(1), b"")
