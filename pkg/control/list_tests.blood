@@ -1,0 +1,83 @@
+namespace control
+
+priv fn check_listing(reply: Response, expected: str)
+    needs { std.r#test.Asserts } fails { std.json.Bad } {
+    assert reply.status == 200
+    assert std.json.Value.parse(reply.body)? == std.json.Value.parse(expected)?
+}
+
+@tag("live")
+test "control listing preserves current heads and independent pins across expiry, rollback and name reuse" {
+    provide { std.sys.Host, commit.Silent } {
+        // Either endpoint may be the first and only observer of the deadline.
+        for snapshots in [false, true] {
+            let tmp = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let path = tmp.join("db")?
+            std.sys.Fs.make_dir_all(path)?
+            let actor = branches.Actor { principal: "a" }
+            let main = r#"{"id":0,"name":"main","head":0,"expires_at":null,"target":{"branch_id":0,"dbname":"branch:0"}}"#
+            let trial = r#"{"id":1,"name":"trial","head":2,"expires_at":6,"target":{"branch_id":1,"dbname":"branch:1"}}"#
+            let pin = r#"{"id":3,"name":"trial","source_cut":2}"#
+            let other = r#"{"id":4,"name":"a","source_cut":0}"#
+            {
+                let e = open_engine(path, .Create)?
+                defer transactions.Engine.close(move e)
+                assert e.request(1, actor, "f", .Fork { branch: 0, name: "trial", at: .Head, ttl: .Some(5) })?.version == 1
+                let tx = e.begin_at(1, .ReadCommitted, false, 2)?
+                e.start_at(tx, 2)?
+                assert e.lock(tx, [1], .Wait)? is .Locked(_)
+                e.stage(tx, .{ key: [1], value: .Some([7]) })?
+                e.end_statement(tx)?
+                assert e.commit_tx(tx, 2)? == .Published(2)
+                assert e.request(3, actor, "p", .Pin { branch: 1, at: .Head, name: "trial" })?.version == 3
+                assert e.request(4, actor, "q", .Pin { branch: 0, at: .Head, name: "a" })?.version == 4
+                assert e.manage(4, .Checkpoint)? == 5
+                check_listing(listing(mut e, 5, false, .None)?, "{\"branches\":[$main,$trial]}")?
+                check_listing(listing(mut e, 5, false, .Some([1, 1, 3]))?, "{\"branches\":[$trial]}")?
+                check_listing(listing(mut e, 5, true, .Some([4, 3, 4]))?, "{\"snapshots\":[$pin,$other]}")?
+                check_listing(listing(mut e, 5, false, .Some([]))?, r#"{"branches":[]}"#)?
+                check_listing(listing(mut e, 5, true, .Some([1]))?, r#"{"snapshots":[]}"#)?
+                if snapshots {
+                    check_listing(listing(mut e, 6, true, .Some([]))?, r#"{"snapshots":[]}"#)?
+                } else {
+                    check_listing(listing(mut e, 6, false, .None)?, "{\"branches\":[$main]}")?
+                }
+                check_listing(listing(mut e, 5, false, .Some([1]))?, r#"{"branches":[]}"#)?
+            }
+            let e = open_engine(path, .Recover)?
+            defer transactions.Engine.close(move e)
+            check_listing(listing(mut e, 5, false, .None)?, "{\"branches\":[$main]}")?
+            // Only retirement consumes version 6. The list itself never advances a head.
+            assert e.request(6, actor, "r", .Restore { pin: 3, name: "trial", ttl: .None })?.version == 7
+            check_listing(listing(mut e, 6, false, .Some([1]))?, r#"{"branches":[]}"#)?
+            check_listing(listing(mut e, 6, false, .Some([7]))?,
+                r#"{"branches":[{"id":7,"name":"trial","head":7,"expires_at":null,"target":{"branch_id":7,"dbname":"branch:7"}}]}"#)?
+            check_listing(listing(mut e, 6, true, .None)?, "{\"snapshots\":[$pin,$other]}")?
+            check_listing(listing(mut e, 6, true, .Some([3]))?, "{\"snapshots\":[$pin]}")?
+            assert e.request(7, actor, "s", .Release(3))?.outcome == .Released
+            check_listing(listing(mut e, 7, true, .Some([3]))?, r#"{"snapshots":[]}"#)?
+            check_listing(listing(mut e, 7, true, .None)?, "{\"snapshots\":[$other]}")?
+        }
+    }
+}
+
+@tag("live")
+test "control listing cannot return roots when the deadline sync loses its reply" {
+    provide { std.sys.Host, commit.Silent } {
+        for snapshots in [false, true] {
+            let tmp = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let path = tmp.join("db")?
+            std.sys.Fs.make_dir_all(path)?
+            let e = open_engine(path, .Create)?
+            defer transactions.Engine.close(move e)
+            let _ = e.request(1, .{ principal: "a" }, "f",
+                .Fork { branch: 0, name: "trial", at: .Head, ttl: .Some(1) })?
+            provide { LoseReply } {
+                assert (try listing(mut e, 2, snapshots, .None)) is .Err(branches.Error.Unavailable)
+            }
+            assert (try listing(mut e, 1, false, .None)) is .Err(branches.Error.Unavailable)
+        }
+    }
+}
