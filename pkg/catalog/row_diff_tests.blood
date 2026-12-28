@@ -1,0 +1,135 @@
+namespace catalog
+
+// Remove one exact image at a time, independently of key encoding and order.
+priv fn consume(mut rows: Vec<Vec<keys.Value>>, image: Vec<keys.Value>) {
+    for i in 0..rows.len() {
+        if rows[i] != image { continue }
+        rows[i] = rows[rows.len() - 1].clone()
+        rows.truncate(rows.len() - 1)
+        return
+    }
+    assert false
+}
+
+// Replay in both directions. After removing before- and after-images the
+// remaining bags must be identical modulo schema-only NULL extension.
+priv fn check_diff(base: Table, old: Vec<Vec<keys.Value>>, target: Table, rows: Vec<Vec<keys.Value>>,
+    expected: Vec<RowChange>) fails { Error } {
+    let changes = row_diff(base, old, target, rows)?
+    assert changes == expected
+    let left = old.clone()
+    let right = rows.clone()
+    for change in changes {
+        match change {
+            .Delete(row) => consume(mut left, row),
+            .Insert(row) => consume(mut right, row),
+            .Update { before, after } => {
+                consume(mut left, before)
+                consume(mut right, after)
+            },
+            .Count { row, before, after } => {
+                if before > 0 {
+                    for i in base.columns.len()..row.len() { assert row[i] is .Null }
+                }
+                for _ in 0..before { consume(mut left, row.slice(0, base.columns.len())) }
+                for _ in 0..after { consume(mut right, row) }
+            },
+        }
+    }
+    for row in left {
+        let projected = row.clone()
+        for _ in base.columns.len()..target.columns.len() { projected.push(.Null) }
+        consume(mut right, projected)
+    }
+    assert right.is_empty()
+}
+
+priv fn items() -> Table {
+    .{ name: "items", indexes: [], columns: [
+        .{ name: "id", kind: .Bigint, primary: true }, .{ name: "label", kind: .TextC },
+    ] }
+}
+
+priv fn bag() -> Table {
+    .{ name: "bag", indexes: [], columns: [.{ name: "v", kind: .TextC }] }
+}
+
+test "logical_diff.tsv edits reconstructs both sides from one base including the changed key and reverted update" {
+    let base = items()
+    let old: Vec<Vec<keys.Value>> = [[.Bigint(2), .Text("keep")], [.Bigint(1), .Text("base")]]
+    check_diff(base, old, base, [[.Bigint(3), .Text("keep")], [.Bigint(1), .Text("left")]], [
+        .Update { before: [.Bigint(1), .Text("base")], after: [.Bigint(1), .Text("left")] },
+        .Delete([.Bigint(2), .Text("keep")]), .Insert([.Bigint(3), .Text("keep")]),
+    ])?
+    let target = items()
+    target.columns.push(.{ name: "note", kind: .TextC })
+    check_diff(base, old, target, [[.Bigint(1), .Text("right"), .Text("new")], [.Bigint(2), .Text("keep"), .Null]], [
+        .Update { before: [.Bigint(1), .Text("base")], after: [.Bigint(1), .Text("right"), .Text("new")] },
+    ])?
+    let seed: Vec<Vec<keys.Value>> = [[.Null], [.Text("")], [.Null]]
+    check_diff(bag(), seed, bag(), [[.Null], [.Null], [.Text("")], [.Null], [.Null]], [
+        .Count { row: [.Null], before: 2, after: 4 },
+    ])?
+    check_diff(bag(), seed, bag(), [[.Text("")], [.Text("")], [.Text("")], [.Null]], [
+        .Count { row: [.Null], before: 2, after: 1 }, .Count { row: [.Text("")], before: 1, after: 3 },
+    ])?
+}
+
+test "only NULL extensions are invisible even across multiple added columns" {
+    let target = items()
+    target.columns.push(.{ name: "note", kind: .TextC })
+    target.columns.push(.{ name: "n", kind: .Bigint })
+    let old: Vec<Vec<keys.Value>> = [[.Bigint(1), .Null], [.Bigint(2), .Null]]
+    check_diff(items(), old, target, [[.Bigint(2), .Null, .Null, .Null], [.Bigint(1), .Null, .Null, .Bigint(0)]], [
+        .Update { before: [.Bigint(1), .Null], after: [.Bigint(1), .Null, .Null, .Bigint(0)] },
+    ])?
+}
+
+test "empty, created and dropped tables retain every image in canonical order" {
+    let rows: Vec<Vec<keys.Value>> = [[.Bigint(2), .Text("left")], [.Bigint(1), .Null]]
+    check_diff(items(), [], items(), [], [])?
+    check_diff(items(), [], items(), rows, [.Insert([.Bigint(1), .Null]), .Insert([.Bigint(2), .Text("left")])])?
+    check_diff(items(), rows, items(), [], [.Delete([.Bigint(1), .Null]), .Delete([.Bigint(2), .Text("left")])])?
+    check_diff(bag(), [], bag(), [[.Text("")], [.Null], [.Null], [.Text("")]], [
+        .Count { row: [.Null], before: 0, after: 2 }, .Count { row: [.Text("")], before: 0, after: 2 },
+    ])?
+}
+
+test "full rows compare across appended NULLs and retain the original width at count zero" {
+    let target = bag()
+    target.columns.push(.{ name: "n", kind: .Bigint })
+    let old: Vec<Vec<keys.Value>> = [[.Text("gone")], [.Null], [.Text("")], [.Null]]
+    check_diff(bag(), old, target, [[.Null, .Bigint(0)], [.Text(""), .Null], [.Null, .Null], [.Null, .Bigint(-1)]], [
+        .Count { row: [.Null, .Null], before: 2, after: 1 },
+        .Count { row: [.Null, .Bigint(-1)], before: 0, after: 1 },
+        .Count { row: [.Null, .Bigint(0)], before: 0, after: 1 },
+        .Count { row: [.Text("gone")], before: 1, after: 0 },
+    ])?
+}
+
+test "a nonleading key orders edits and a different key definition forces full-row counts" {
+    let table = items()
+    table.columns[0].primary = false
+    table.columns[1].primary = true
+    let old: Vec<Vec<keys.Value>> = [[.Bigint(-1), .Text("aa")], [.Bigint(1), .Text("a")]]
+    let rows: Vec<Vec<keys.Value>> = [[.Bigint(7), .Text("a")], [.Bigint(-1), .Text("")]]
+    check_diff(table, old, table, rows, [
+        .Insert([.Bigint(-1), .Text("")]),
+        .Update { before: [.Bigint(1), .Text("a")], after: [.Bigint(7), .Text("a")] },
+        .Delete([.Bigint(-1), .Text("aa")]),
+    ])?
+    check_diff(table, old, items(), rows, [
+        .Count { row: [.Bigint(-1), .Text("")], before: 0, after: 1 },
+        .Count { row: [.Bigint(-1), .Text("aa")], before: 1, after: 0 },
+        .Count { row: [.Bigint(1), .Text("a")], before: 1, after: 0 },
+        .Count { row: [.Bigint(7), .Text("a")], before: 0, after: 1 },
+    ])?
+}
+
+test "invalid row widths, NULL and duplicate stable keys cannot silently lose rows" {
+    assert (try row_diff(bag(), [[]], bag(), [])) is .Err(_)
+    assert (try row_diff(items(), [], items(), [[.Null, .Text("x")]])) is .Err(_)
+    let duplicates: Vec<Vec<keys.Value>> = [[.Bigint(1), .Text("x")], [.Bigint(1), .Text("y")]]
+    assert (try row_diff(items(), duplicates, items(), [])) is .Err(_)
+    assert (try row_diff(items(), [], items(), duplicates)) is .Err(_)
+}
