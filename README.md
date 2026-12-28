@@ -60,7 +60,7 @@ credentials remain separate acceptance targets.
 
 ### Branch a local database
 
-Before startup, use the same Unix account in both shells. Keep the socket and CLI state outside the database.
+In both shells use one Unix account and keep CLI files outside the store.
 
 ```sh
 install -d -m 700 "$HOME/.local/state/zerolith" "$HOME/.local/state/zerolith/requests"
@@ -70,10 +70,8 @@ export ZEROLITH_STATE_DIR="$HOME/.local/state/zerolith/requests"
 
 [Branch and compare](docs/phase-1.md#1-give-an-agent-a-work-branch)
 or [inspect history](docs/phase-1.md#inspect-committed-activity).
-Remove the example branch with `zerolith branch drop trial --json`.
-Keep CLI state across restarts to retry against the same ID.
-Check `zerolith request show REQUEST_ID --json` or retry the original command
-with `--request-id REQUEST_ID`.
+Drop `trial` with `zerolith branch drop trial --json`. Keep CLI state for retries.
+Use `zerolith request show REQUEST_ID --json` or repeat the command with `--request-id REQUEST_ID`.
 
 Before changing behavior, [choose the counterexample and enable the local Git hook](docs/preflight.md#before-implementation).
 The [db-verification skill](.agents/skills/db-verification/SKILL.md) walks through the same process for agents.

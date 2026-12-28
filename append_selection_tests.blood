@@ -358,3 +358,156 @@ test "append publication retains the durable head when a selected run goes missi
         assert std.sys.Fs.read("$root/log2-1/head.v2")? == head
     }
 }
+
+@tag("live")
+test "live selection never acknowledges an append on a replaced checkpoint block" {
+    provide { std.sys.Host, commit.Silent } {
+        let database: types.DatabaseId = .{ bytes: [2; 16] }
+        for fault in ["intact", "legacy", "overwrite", "rename"] {
+            let tmp = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let root = tmp.path()
+            let path = "$root/run2-1-1"
+            // First frame from formal/vectors/legacy_stores.json.
+            let legacy = std.text.from_hex("5a574c310100000001010101010101010101010101010101020202020202020202020202020202020000000000000000ed431854000000000100000000000000000000008f00000000ca089700000000330000005a424531010000000000000099c3326b0000000001000000000000000001000000020000000800000001080000000000000002434d4954eee01ce6")?
+            // Same length for every case, including an in-place edit after the ID.
+            let block = legacy.clone()
+            block.put_u64_le(0, 1)
+            let other = block.clone()
+            other[other.len() - 1] = other[other.len() - 1] ^ 1
+            let replacement = if fault == "legacy" { legacy.clone() } else { other.clone() }
+            let acknowledged = {
+                let journal = commit.Journal.open(root, .Create, database)?
+                defer commit.Journal.close(move journal)
+                journal.rotate([block.clone()])?
+                if fault == "rename" {
+                    std.sys.Fs.write("$root/new", replacement)?
+                    std.sys.Fs.rename("$root/new", path)?
+                } else if fault != "intact" { std.sys.Fs.write(path, replacement)? }
+                let before = std.sys.Fs.read("$root/log2-1/head.v2")?
+                let ok = try { journal.append([8])?; true } catch { commit.Error.Corrupt => false, _ => ? }
+                if !ok {
+                    assert (try journal.tail()) is .Err(commit.Error.Unavailable)
+                    assert std.sys.Fs.read("$root/log2-1/head.v2")? == before
+                    assert std.sys.Fs.read("$root/log2-1/wal.v2")?.is_empty()
+                    assert std.sys.Fs.read(path)? == replacement
+                }
+                ok
+            }
+            let reopened = try {
+                let recovered = commit.Journal.open(root, .Recover, database)?
+                defer commit.Journal.close(move recovered)
+                assert recovered.tail()? == [[8]]
+                true
+            } catch { commit.Error.Corrupt => false, _ => ? }
+            assert acknowledged == reopened
+            assert acknowledged == (fault == "intact")
+        }
+    }
+}
+
+priv fn copy_root(root: str, saved: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.create_dir("$saved-copy")?
+    std.sys.Fs.create_dir("$saved-copy/log2-0")?
+    for name in ["current.v3", "log2-0/head.v2", "log2-0/wal.v2"] {
+        std.sys.Fs.write("$saved-copy/$name", std.sys.Fs.read("$root/$name")?)?
+    }
+}
+
+priv layer DisplaceRoot(when: str, root: str, saved: str): commit.Events needs { std.sys.Fs } {
+    fn reached(stage: str) fails { std.sys.IoError } {
+        if stage != when { return }
+        std.sys.Fs.rename(root, saved)?
+        std.sys.Fs.rename("$saved-copy", root)?
+    }
+}
+
+@tag("live")
+test "live selection binds host transactions to the named db.v2 through publication" {
+    provide { std.sys.Host, commit.Silent } {
+        for stage in ["intact", "before", "written", "wal_synced", "head_synced", "published"] {
+            let tmp = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let path = tmp.join("data")?
+            std.sys.Fs.create_dir_mode(path, 0o700)?
+            let root = "$path/db.v2"
+            let saved = tmp.join("saved")?
+            let acknowledged = {
+                let local = host.Local.open(path)?
+                defer host.Local.close(move local)
+                copy_root(root, saved)?
+                let tx = local.engine.begin(0, .ReadCommitted, false)?
+                local.engine.start(tx, 1)?
+                assert local.engine.lock(tx, [7], .Wait)? == .Locked(.None)
+                local.engine.stage(tx, .{ key: [7], value: .Some([42]) })?
+                local.engine.end_statement(tx)?
+                provide { DisplaceRoot(stage, root, saved) } {
+                    try { local.engine.commit_tx(tx, 1)? == .Published(1) } catch {
+                        commit.Error.Corrupt => { assert stage == "before"; false },
+                        commit.Error.Unknown => { assert stage != "before" && stage != "intact"; false },
+                        _ => ?
+                    }
+                }
+            }
+            let reopened = host.Local.open(path)?
+            defer host.Local.close(move reopened)
+            let read = reopened.engine.begin(0, .ReadCommitted, true)?
+            reopened.engine.start(read, 2)?
+            let result = reopened.engine.get(read, [7])?
+            reopened.engine.abort(read)?
+            if acknowledged { assert result == .Some([42]) }
+            if stage != "intact" { assert result == .None }
+            if stage == "before" {
+                assert std.sys.Fs.read("$saved/log2-0/wal.v2")?.is_empty()
+            }
+            assert acknowledged == (stage == "intact")
+        }
+    }
+}
+
+@tag("live")
+test "live selection preserves checkpoint inputs on a displaced root before collection" {
+    provide { std.sys.Host, commit.Silent } {
+        for stage in ["before", "sealed", "switched", "recovery_synced"] {
+            let tmp = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let root = tmp.join("db")?
+            let saved = tmp.join("saved")?
+            let database: types.DatabaseId = .{ bytes: [2; 16] }
+            std.sys.Fs.create_dir(root)?
+            {
+                let journal = commit.Journal.open(root, .Create, database)?
+                defer commit.Journal.close(move journal)
+                journal.append([7])?
+                copy_root(root, saved)?
+                if stage == "recovery_synced" {
+                    std.sys.Fs.create_dir("$root/log2-1")?
+                } else {
+                    provide { DisplaceRoot(stage, root, saved) } {
+                        if stage == "before" { commit.Events.reached("before")? }
+                        let refused = try { journal.rotate([[1, 0, 0, 0, 0, 0, 0, 0, 7]])?; false } catch {
+                            commit.Error.Corrupt => stage == "before",
+                            commit.Error.Unknown => stage != "before",
+                            _ => ?
+                        }
+                        assert refused
+                    }
+                    assert (try journal.tail()) is .Err(commit.Error.Unavailable)
+                    assert std.sys.Fs.exists("$saved/log2-1")? == (stage != "before")
+                }
+            }
+            if stage == "recovery_synced" {
+                provide { DisplaceRoot(stage, root, saved) } {
+                    let refused = try {
+                        let recovered = commit.Journal.open(root, .Recover, database)?
+                        commit.Journal.close(move recovered)
+                        false
+                    } catch { commit.Error.Corrupt => true, _ => ? }
+                    assert refused
+                }
+                assert std.sys.Fs.exists("$saved/log2-1")?
+            }
+            assert std.sys.Fs.read("$saved/log2-0/wal.v2")? == std.sys.Fs.read("$root/log2-0/wal.v2")?
+        }
+    }
+}
