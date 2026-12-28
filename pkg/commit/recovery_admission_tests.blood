@@ -174,3 +174,107 @@ test "staged metadata preserves a legacy journal with the same head prefix" {
 test "staged metadata refuses a legacy journal with the same selector prefix" {
     provide { std.sys.Host, Silent } { misplaced_cli(true)? }
 }
+
+priv fn staged_selector(width: u64)
+    needs { std.sys.Fs, Events, std.r#test.Asserts, std.sys.Env }
+    fails { std.sys.IoError, Error } {
+    let tmp = std.r#test.TempDir.new()?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let other = std.r#test.TempDir.new()?
+    defer std.r#test.TempDir.close_quiet(move other)
+    let root = tmp.path()
+    let db: types.DatabaseId = .{ bytes: [0,0,0,0,90,67,74,49,64,0,0,0,0,0,0,0] }
+    let runs: Vec<Vec<u8>> = []
+    for i in 1..=7 {
+        let data = block(i, 1)
+        while data.len() < width { data.push(2) }
+        runs.push(data)
+    }
+    {
+        let journal = Journal.open(other.path(), .Create, db)?
+        defer Journal.close(move journal)
+        journal.append([42])?
+        journal.rotate(runs)?
+    }
+    let staged = std.sys.Fs.read(other.join("current.v3")?)?
+    {
+        let journal = Journal.open(root, .Create, db)?
+        defer Journal.close(move journal)
+        journal.append([42])?
+        provide { StopSealed } {
+            let stopped = try { journal.rotate(runs)?; false } catch { Error.Unknown => true, _ => ? }
+            assert stopped
+        }
+    }
+    assert std.sys.Fs.read(tmp.join("log2-1/head.v2")?)? == std.sys.Fs.read(other.join("log2-1/head.v2")?)?
+    for i in 1..=7 {
+        assert std.sys.Fs.read(tmp.join("run2-1-$i")?)? == std.sys.Fs.read(other.join("run2-1-$i")?)?
+    }
+    let selected = std.sys.Fs.read(tmp.join("current.v3")?)?
+    let path = tmp.join(".current.v3.blood-tmp-7-8")?
+    std.sys.Fs.write(path, staged)?
+    let journal = Journal.open(root, .Recover, db)?
+    defer Journal.close(move journal)
+    assert journal.tail()? == [[42]]
+    assert journal.blocks()?.is_empty()
+    assert std.sys.Fs.read(tmp.join("current.v3")?)? == selected
+    journal.append([43])?
+}
+
+@tag("live")
+test "staged selector with seven 21-byte runs recovers the previous tail" {
+    provide { std.sys.Host, Silent } { staged_selector(21)? }
+}
+
+@tag("live")
+test "staged selector with seven 20-byte runs is not a legacy CLI record" {
+    provide { std.sys.Host, Silent } { staged_selector(20)? }
+}
+
+@tag("live")
+test "standalone publication checks an equal length replacement before writing" {
+    provide { std.sys.Host, Silent } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let edits: Vec<types.Change> = [.{ key: [1], value: .Some([2]) }]
+        let store = Store.open(root, .Create, .{ bytes: [2; 16] }, .{ bytes: [3; 16] })?
+        defer Store.close(move store)
+        assert store.write(edits)?.value == 1
+        let foreign = wal.encode(.{ database: .{ bytes: [9; 16] }, branch: .{ bytes: [3; 16] },
+            version: .{ value: 1 } }, 0, edits)?
+        let head = std.sys.Fs.read("$root/head.v2")?
+        assert std.sys.Fs.lstat("$root/wal.v2")?.len == foreign.len()
+        let log = std.sys.Fs.open("$root/wal.v2", .ReadWriteNoFollow)?
+        defer std.sys.Fs.close_quiet(move log)
+        assert std.sys.Fs.write_at(log, 0, foreign)? == foreign.len()
+        assert std.sys.Fs.stat_fd(log)?.inode == std.sys.Fs.stat_fd(store.log)?.inode
+        let refused = try { let _ = store.write(edits)?; false } catch { Error.Corrupt => true, _ => ? }
+        assert refused
+        assert (try store.snapshot()) is .Err(Error.Unavailable)
+        assert std.sys.Fs.read("$root/wal.v2")? == foreign
+        assert std.sys.Fs.read("$root/head.v2")? == head
+    }
+}
+
+priv layer RemoveHead(path: str): Events needs { std.sys.Fs } {
+    fn reached(stage: str) fails { std.sys.IoError } {
+        if stage == "published" { std.sys.Fs.remove(path)? }
+    }
+}
+
+@tag("live")
+test "standalone publication cannot acknowledge a missing durable head" {
+    provide { std.sys.Host, Silent } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let store = Store.open(root, .Create, .{ bytes: [2; 16] }, .{ bytes: [3; 16] })?
+        defer Store.close(move store)
+        provide { RemoveHead("$root/head.v2") } {
+            failed_append(mut store, [.{ key: [1], value: .Some([2]) }])?
+        }
+        assert !std.sys.Fs.exists("$root/head.v2")?
+        assert std.sys.Fs.lstat("$root/wal.v2")?.len > 0
+    }
+}
