@@ -1183,6 +1183,14 @@ def bound_plans(exchange, run, observer, reference):
         exchange(query(ddl), busy, failed)
         rollback()
 
+    # A numeric outside bigint range cannot match, but PG's cast still
+    # scans the table without consulting the bigint index.
+    begin("SELECT * FROM planned WHERE k=9223372036854775808")
+    exchange(query(drop), complete("DROP INDEX"), active)
+    exchange(fetch("held") + sync, complete("SELECT 0"), active)
+    exchange(query(alter), busy, failed)
+    rollback()
+
     # The same DDL has different outcomes when the access paths differ.
     ordered = "SELECT * FROM planned ORDER BY k"
     uses_index(ordered)
