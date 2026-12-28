@@ -1,0 +1,145 @@
+namespace executor
+
+@tag("native")
+test "historical session keeps the acquired row after live changes, rollback and collection" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let live = Session.new(0)
+        assert live.version().is_none()
+        let _ = live.query(mut e, 10, "CREATE TABLE t(k bigint); CREATE INDEX ix ON t(k); INSERT INTO t VALUES(7)")?
+        let cut = e.roots(10, false)?[0].cut
+        let s = Session.historical(mut e, 10, .Branch { id: 0, at: .Time(10) })?
+        assert s.version() == .Some(cut)
+        assert s.query(mut e, 10, "SELECT * FROM t")?.results == [fetched_seven()]
+        assert live.query(mut e, 11, "UPDATE t SET k=8")?.results == [.Command("UPDATE 1")]
+        assert s.query(mut e, 12, "SELECT * FROM t")?.results == [fetched_seven()]
+        let by_version = Session.historical(mut e, 12, .Branch { id: 0, at: .Version(cut) })?
+        assert by_version.version() == .Some(cut)
+        assert by_version.query(mut e, 12, "SELECT * FROM t")?.results == [fetched_seven()]
+        by_version.disconnect(mut e)?
+        let old = s.query(mut e, 13, "BEGIN; SELECT * FROM t; SELECT * FROM t")?
+        assert old.state is .InTrans && old.results == [.Command("BEGIN"), fetched_seven(), fetched_seven()]
+        assert live.query(mut e, 14, "DROP INDEX ix; ALTER TABLE t ADD v text; CREATE TABLE new_t(k bigint)")?.results ==
+            [.Command("DROP INDEX"), .Command("ALTER TABLE"), .Command("CREATE TABLE")]
+        assert s.query(mut e, 15, "SELECT * FROM t; COMMIT")?.results == [fetched_seven(), .Command("COMMIT")]
+        assert s.query(mut e, 15, "SELECT * FROM new_t")?.results == [.Failure(.{ code: "42P01", position: 15 })]
+        let _ = e.manage(90000, .Checkpoint)?
+        assert (try Session.historical(mut e, 90000, .Branch { id: 0, at: .Version(cut) })) is .Err(branches.Error.Invalid)
+        assert (try Session.historical(mut e, 90000, .Branch { id: 0, at: .Time(10) })) is .Err(branches.Error.Invalid)
+        let indexed: Output = .Rows { tag: "SELECT 1", fields: [.{ name: "k", oid: 20 }],
+            rows: [[.Some("7")]], path: .Index("ix") }
+        assert s.query(mut e, 90000, "SELECT * FROM t WHERE k=7")?.results == [indexed.clone()]
+        assert s.execute(mut e, 90000, "SELECT * FROM t WHERE k=7", .Heap)?.results == [fetched_seven()]
+        let denied: Output = .Failure(.{ code: "25006" })
+        for sql in ["CREATE TABLE x(k bigint)", "ALTER TABLE t ADD v text", "CREATE INDEX ix2 ON t(k)", "DROP INDEX ix",
+            "INSERT INTO t VALUES(4)", "UPDATE t SET k=9", "DELETE FROM t", "SELECT * FROM t FOR UPDATE",
+            "SELECT * FROM t FOR SHARE", "SELECT * FROM t FOR KEY SHARE", "SELECT * FROM t FOR NO KEY UPDATE"] {
+            assert s.query(mut e, 90000, sql)?.results == [denied.clone()]
+        }
+        assert s.query(mut e, 90000, "SELECT * FROM t LIMIT 1")?.results == [.Failure(.{ code: "0A000" })]
+        let failed = s.query(mut e, 90000, "BEGIN; SELECT * FROM t; DELETE FROM t; SELECT * FROM t")?
+        assert failed.state is .InError && failed.results == [.Command("BEGIN"), fetched_seven(), denied.clone()]
+        assert s.query(mut e, 90000, "SELECT * FROM t")?.results == [.Failure(.{ code: "25P02" })]
+        assert s.query(mut e, 90000, "COMMIT; BEGIN; ROLLBACK; SELECT * FROM t WHERE k=7")?.results ==
+            [.Command("ROLLBACK"), .Command("BEGIN"), .Command("ROLLBACK"), indexed.clone()]
+        let .Rows { rows, .. } = live.query(mut e, 90000, "SELECT * FROM t")?.results[0] else { fail NotFound {} }
+        assert rows == [[.Some("8"), .None]]
+        let .Historical(access, _) = s.target else { fail NotFound {} }
+        e.check_history(access, 90000)?
+        s.disconnect(mut e)?
+        assert (try e.check_history(access, 90000)) is .Err(branches.Error.Invalid)
+        assert (try { let _ = s.query(mut e, 90000, "SELECT * FROM t")?; false } catch { transactions.Error.Invalid => true, _ => ? })
+    }
+}
+
+@tag("native")
+test "historical session binds the snapshot ID through source drop, restart and name reuse" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let pin = 0u64
+        let cut = 0u64
+        {
+            let e = open_engine("data", .Create)?
+            defer transactions.Engine.close(move e)
+            let branch = e.manage(1, .Fork { branch: 0, at: .Head, name: [1] })?
+            let live = Session.new(branch)
+            let _ = live.query(mut e, 2, "CREATE TABLE t(k bigint); INSERT INTO t VALUES(7)")?
+            cut = e.roots(2, false)?[1].cut
+            pin = e.manage(3, .Pin { branch, at: .Head, name: [2] })?
+            let saved = Session.historical(mut e, 3, .Snapshot(pin))?
+            let source = Session.historical(mut e, 3, .Branch { id: branch, at: .Head })?
+            assert (try Session.historical(mut e, 3, .Branch { id: branch, at: .Time(0) })) is .Err(branches.Error.Invalid)
+            let _ = e.manage(4, .Drop(branch))?
+            let _ = e.manage(5, .Fork { branch: 0, at: .Head, name: [1] })?
+            assert (try { let _ = source.query(mut e, 5, "SELECT * FROM t")?; false } catch { branches.Error.Invalid => true, _ => ? })
+            source.disconnect(mut e)?
+            let _ = e.manage(90000, .Checkpoint)?
+            assert saved.version() == .Some(cut)
+            assert saved.query(mut e, 90000, "SELECT * FROM t")?.results == [fetched_seven()]
+            saved.disconnect(mut e)?
+        }
+        std.sim.Disk.crash(0)
+        let e = open_engine("data", .Recover)?
+        defer transactions.Engine.close(move e)
+        let s = Session.historical(mut e, 90001, .Snapshot(pin))?
+        assert s.version() == .Some(cut)
+        assert s.query(mut e, 90001, "BEGIN; SELECT * FROM t")?.results == [.Command("BEGIN"), fetched_seven()]
+        let _ = e.manage(90002, .Release(pin))?
+        let _ = e.manage(90003, .Pin { branch: 0, at: .Head, name: [2] })?
+        assert (try { let _ = s.query(mut e, 90003, "SELECT * FROM t")?; false } catch { branches.Error.Invalid => true, _ => ? })
+        assert (try Session.historical(mut e, 90003, .Snapshot(pin))) is .Err(branches.Error.Invalid)
+        assert s.query(mut e, 90003, "ROLLBACK")?.state is .Idle
+        s.disconnect(mut e)?
+        let _ = e.manage(180000, .Checkpoint)?
+    }
+}
+
+@tag("native")
+test "historical session finishes an admitted read but rejects the next dispatch at the deadline" {
+    provide { std.sys.Clock.Test, std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        create_trial("data")?
+        let e = open_engine("data", .Recover)?
+        defer transactions.Engine.close(move e)
+        let live = Session.new(1)
+        let _ = live.query(mut e, 1, "CREATE TABLE t(k bigint); INSERT INTO t VALUES(7)")?
+        let view = branches.View.Branch { id: 1, at: .Time(1) }
+        let s = Session.historical(mut e, 1, view)?
+        let other = Session.historical(mut e, 1, view)?
+        assert other.query(mut e, 1, "BEGIN")?.state is .InTrans
+        start_batch_clock()
+        assert (try { let _ = s.query_live(mut e, "SELECT * FROM t; SELECT * FROM t")?; false } catch { branches.Error.Invalid => true, _ => ? })
+        assert s.take_completed() == [fetched_seven()]
+        assert (try { let _ = other.query(mut e, 3, "COMMIT")?; false } catch { branches.Error.Invalid => true, _ => ? })
+        assert (try Session.historical(mut e, 2, view)) is .Err(branches.Error.Invalid)
+        s.disconnect(mut e)?
+        other.disconnect(mut e)?
+    }
+}
+
+@tag("native")
+test "retiring a failed historical session takes precedence over a failed transaction diagnostic" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let live = Session.new(0)
+        assert live.query(mut e, 1, "CREATE TABLE t(k bigint)")?.results == [.Command("CREATE TABLE")]
+        let id = e.manage(2, .Fork { branch: 0, at: .Head, name: [1] })?
+        let pin = e.manage(2, .Pin { branch: id, at: .Head, name: [1] })?
+        let s = Session.historical(mut e, 2, .Branch { id, at: .Head })?
+        let snap = Session.historical(mut e, 2, .Snapshot(pin))?
+        let failed: Vec<Output> = [.Command("BEGIN"), .Failure(.{ code: "25006" })]
+        assert s.query(mut e, 2, "BEGIN; DELETE FROM t")?.results == failed
+        assert snap.query(mut e, 2, "BEGIN; DELETE FROM t")?.results == failed
+        let _ = e.manage(3, .Drop(id))?
+        let _ = e.manage(4, .Fork { branch: 0, at: .Head, name: [1] })?
+        assert (try { let _ = s.query(mut e, 4, "SELECT * FROM t")?; false } catch { branches.Error.Invalid => true, _ => ? })
+        assert snap.query(mut e, 4, "SELECT * FROM t")?.results == [.Failure(.{ code: "25P02" })]
+        let _ = e.manage(5, .Release(pin))?
+        assert (try { let _ = snap.query(mut e, 5, "SELECT * FROM t")?; false } catch { branches.Error.Invalid => true, _ => ? })
+        s.disconnect(mut e)?
+        snap.disconnect(mut e)?
+    }
+}
