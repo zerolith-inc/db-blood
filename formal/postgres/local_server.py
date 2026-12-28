@@ -62,14 +62,82 @@ QUERIES = [
 ]
 
 
-def psql(dsn, sql):
+CLIENT_SCRIPT = r"""CREATE TABLE notes (id bigint PRIMARY KEY, body text NOT NULL);
+CREATE INDEX notes_body ON notes(body);
+INSERT INTO notes VALUES ($1,$2)
+\bind 1 '猫 夕'
+\g
+SELECT * FROM notes WHERE id=$1
+\bind 1
+\g
+BEGIN;
+UPDATE notes SET body=$1 WHERE id=$2
+\bind '次' 1
+\g
+SAVEPOINT s;
+\set ON_ERROR_STOP off
+INSERT INTO notes VALUES ($1,$2)
+\bind 1 'duplicate'
+\g
+\echo duplicate :SQLSTATE
+\set ON_ERROR_STOP on
+ROLLBACK TO s;
+COMMIT;
+SELECT * FROM notes ORDER BY id;
+\t off
+\d public.notes
+\t on
+DELETE FROM notes WHERE id=$1 RETURNING *
+\bind 1
+\g
+SELECT count(*) FROM notes;
+"""
+CLIENT_OUTPUT = """CREATE TABLE
+CREATE INDEX
+INSERT 0 1
+1|猫 夕
+BEGIN
+UPDATE 1
+SAVEPOINT
+duplicate 23505
+ROLLBACK
+COMMIT
+1|次
+Table "public.notes"
+Column|Type|Collation|Nullable|Default
+id|bigint||not null|
+body|text||not null|
+Indexes:
+    "notes_pkey" PRIMARY KEY, btree (id)
+    "notes_body" btree (body)
+1|次
+DELETE 1
+0
+""".encode()
+
+
+def psql(dsn, sql, *, script=False):
     result = subprocess.run(["psql", "-XAt", "-w", "-v", "ON_ERROR_STOP=1",
-                             "-v", "VERBOSITY=sqlstate", "-d", dsn, "-c", sql],
-                            capture_output=True, env=dict(os.environ, LC_ALL="C"), timeout=10)
+                             "-v", "VERBOSITY=sqlstate", "-d", dsn, *([] if script else ["-c", sql])],
+                            input=sql.encode() if script else None, capture_output=True, env=dict(os.environ, LC_ALL="C"), timeout=10)
     return result.returncode, result.stdout, result.stderr
 
 
+def check_client(dsn):
+    """Exercise psql's extended bindings, savepoint recovery and catalog commands."""
+    actual = psql(dsn, CLIENT_SCRIPT, script=True)
+    expected = (0, CLIENT_OUTPUT, b"ERROR:  23505\n")
+    if actual != expected:
+        raise AssertionError(("psql client", expected, actual))
+
+
 def verify(transcript):
+    stages = [stage for stage, *_ in QUERIES]
+    if len(set(stages)) != 16 or list(transcript) != [
+        "psql duplicate", "psql seed", "psql read", "startup", *stages, "reconnect"
+    ]:
+        raise AssertionError("missing, repeated or out-of-order observations")
+
     def check(stage, expected):
         observed = transcript[stage]
         if observed != expected:
@@ -89,6 +157,9 @@ def check_server(host, port, *, user="postgres", dbname="main"):
     dsn = psycopg.conninfo.make_conninfo(
         host=host, port=port, user=user, dbname=dbname, connect_timeout=5,
         sslmode="disable", gssencmode="disable", client_encoding="UTF8", max_protocol_version="3.0")
+    version = subprocess.check_output(["psql", "--version"], env=dict(os.environ, LC_ALL="C"), timeout=5)
+    if version.strip() != b"psql (PostgreSQL) 18.7":
+        raise RuntimeError(f"unexpected psql client: {version!r}")
     transcript = {
         "psql duplicate": psql(dsn, BAD_SEED),
         "psql seed": psql(dsn, SEED),
@@ -144,13 +215,28 @@ def controls(transcript):
     return detected
 
 
+def reference(dsn):
+    with psycopg.connect(dsn, autocommit=True) as admin:
+        if admin.info.server_version != 180007:
+            raise RuntimeError("expected PostgreSQL 18.7")
+        admin.execute("CREATE DATABASE main")
+        try:
+            transcript = check_server(admin.info.host, admin.info.port)
+            check_client(psycopg.conninfo.make_conninfo(dsn, dbname="main"))
+            detected = controls(transcript)
+        finally:
+            admin.execute("DROP DATABASE main")
+    print(f"M6 PostgreSQL 18.7: 4 psql calls, {len(QUERIES)} Simple Queries and {detected} negative controls.")
+    print("psql 18.7: bound CRUD, savepoint recovery and table description matched.")
+
+
 if __name__ == "__main__":
     for key in list(os.environ):
         if key.startswith("PG"):
             del os.environ[key]
-    with tempfile.TemporaryDirectory(dir="/tmp") as tmp, compat["endpoint"](Path(tmp) / "ref") as dsn:
-        with psycopg.connect(dsn, autocommit=True) as admin:
-            admin.execute("CREATE DATABASE main")
-            transcript = check_server(admin.info.host, admin.info.port)
-        detected = controls(transcript)
-    print(f"M6 PostgreSQL 18.7: 4 psql calls, {len(QUERIES)} Simple Queries and {detected} negative controls.")
+    if socket := os.environ.get("ZDB_REFERENCE_SOCKET"):
+        reference(psycopg.conninfo.make_conninfo(host=socket, port=5432, user="postgres",
+                                                 dbname="postgres", connect_timeout=3))
+    else:
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp, compat["endpoint"](Path(tmp) / "ref") as dsn:
+            reference(dsn)

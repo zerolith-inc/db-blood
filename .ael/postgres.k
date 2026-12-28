@@ -74,6 +74,7 @@ impl.Bind(ref.component("postgres")) {
 
 impl.Bind(ref.invariant("sql_observations")) {
     verified_by = [
+        impl.file("formal/postgres/local_server.py", purpose = "Check the exact Simple Query sequence and observations, including transaction state after errors and effects visible on reconnect."),
         impl.file("formal/postgres/parser.jsonl", purpose = "Distinguish parse failures from later errors by checking whether a leading statement ran on PostgreSQL 18.7."),
         impl.file("pkg/parser/parser_tests.blood", purpose = "Parse whole Query messages from the PostgreSQL transcripts, check statement counts and character positions, and retain owned diagnostics."),
         impl.file("pkg/parser/statements_tests.blood", purpose = "Check typed DDL and row operands and reject silent loss of SQL clauses when converting PostgreSQL parse trees."),
@@ -177,4 +178,10 @@ ael.Flow("client_matrix") {
     ]
     satisfies = [ref.requirement("postgres_clients")]
     preserves = [ref.invariant("sql_observations")]
+}
+
+impl.Bind(ref.flow("client_matrix")) {
+    verified_by = [
+        impl.file("formal/postgres/local_server.py", purpose = "Record psql 18.7 parameterized CRUD, a duplicate key recovered with a savepoint, table description and index names on PostgreSQL. Product and other client runs remain separate.")
+    ]
 }
