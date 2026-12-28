@@ -62,7 +62,7 @@ impl.Bind(ref.flow("preflight_cases")) {
         impl.file("formal/BranchScope.lean", purpose = "Check the laws for scoped identity and review."),
         impl.file("formal/ProtectedAdmission.tla", purpose = "Check protected branch service before product admission tests."),
         impl.file("formal/ProtectedAdmission.cfg", purpose = "Select admission safety, progress and witnesses."),
-        impl.file("formal/extended_process.py", purpose = "Challenge live libpq rows, DataRow payloads and extended response order on PostgreSQL and Blood."),
+        impl.file("formal/extended_process.py", purpose = "Challenge live libpq rows, DataRow payloads and extended response order on PostgreSQL 18.7. Require independent Blood observations in #60."),
         impl.file("formal/postgres/negative.py", purpose = "Mutate actual lock and Simple Query expectations on the pinned server.")
     ]
 }
