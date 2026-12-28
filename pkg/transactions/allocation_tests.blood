@@ -233,3 +233,154 @@ test "shared allocation exhaustion cannot advance the sequence when its transact
         assert e.get(c, [1])? == .Some(counter_bytes(2))
     }
 }
+
+@tag("native")
+test "serializable shared allocation does not conflict with its own row commit" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+        let a = e.begin(0, .Serializable, false)?
+        e.start(a, 1)?
+        assert e.reserve_shared(a, 1, [1], 1, 10)? == .Some(0)
+        put(mut e, a, 2, 20)?
+        e.end_statement(a)?
+        assert e.commit_tx(a, 2)? == .Published(2)
+        assert e.db.latest(0, [1])? == .Some(counter_bytes(1))
+        assert e.db.latest(0, [2])? == .Some([20])
+    }
+}
+
+@tag("native")
+test "repeatable read advances shared allocations across statements and preserves the fork cut on abort" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+        let a = e.begin(0, .RepeatableRead, false)?
+        e.start(a, 1)?
+        assert e.reserve_shared(a, 1, [1], 1, 10)? == .Some(0)
+        e.end_statement(a)?
+        let child = e.manage(2, .Fork { branch: 0, at: .Head, name: [1] })?
+        e.start(a, 3)?
+        assert e.reserve_shared(a, 3, [1], 1, 10)? == .Some(1)
+        e.abort(a)?
+        assert e.db.latest(0, [1])? == .Some(counter_bytes(2))
+        assert e.db.latest(child, [1])? == .Some(counter_bytes(1))
+    }
+}
+
+@tag("native")
+test "read-only allocations reject the statement before acquiring a counter lock" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+        let writer = e.begin(0, .ReadCommitted, false)?
+        e.start(writer, 1)?
+        assert e.lock(writer, [1], .Wait)? == .Locked(.None)
+        for shared in [true, false] {
+            let a = e.begin(0, .RepeatableRead, true)?
+            e.start(a, 1)?
+            let denied = try {
+                if shared { let _ = e.reserve_shared(a, 1, [1], 1, 10)? }
+                else { let _ = e.reserve_range(a, [1], 1)? }
+                false
+            } catch { Error.ReadOnly => true, _ => ? }
+            assert denied
+            assert (try { let _ = e.get(a, [2])?; false } catch { Error.Failed => true, _ => ? })
+            assert e.commit_tx(a, 2)? == .RolledBack
+        }
+        assert e.db.head(0)? == 0
+    }
+}
+
+@tag("native")
+test "a shared allocator waits for restart and reuses its range after a later row wait" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+        let writer = e.begin(0, .ReadCommitted, false)?
+        let a = e.begin(0, .Serializable, false)?
+        let b = e.begin(0, .RepeatableRead, false)?
+        e.start(writer, 1)?
+        assert e.lock(writer, [1], .Wait)? == .Locked(.None)
+        e.stage(writer, .{ key: [1], value: .Some(counter_bytes(5)) })?
+        e.end_statement(writer)?
+        e.start(a, 1)?
+        assert (try { let _ = e.reserve_shared(a, 1, [1], 2, 10)?; false } catch { Error.Waiting => true, _ => ? })
+        assert (try { let _ = e.resume_write(a)?; false } catch { Error.Waiting => true, _ => ? })
+        assert e.commit_tx(writer, 2)? == .Published(1)
+        assert e.resume_write(a)?
+        assert e.reserve_shared(a, 2, [1], 2, 10)? == .Some(5)
+        e.start(b, 2)?
+        assert e.lock(b, [2], .Wait)? == .Locked(.None)
+        assert e.lock(a, [2], .Wait)? == .Waiting
+        assert e.reserve_shared(b, 3, [1], 1, 10)? == .Some(7)
+        e.abort(b)?
+        assert e.resume_write(a)?
+        assert e.reserve_shared(a, 4, [1], 2, 10)? == .Some(5)
+        put(mut e, a, 2, 20)?
+        e.end_statement(a)?
+        assert e.commit_tx(a, 4)? == .Published(4)
+        assert e.db.latest(0, [1])? == .Some(counter_bytes(8))
+    }
+}
+
+@tag("native")
+test "a refused shared publication releases locks and leaves no range for commit" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+        let a = e.begin(0, .ReadCommitted, false)?
+        e.start(a, 2)?
+        put(mut e, a, 2, 20)?
+        let _ = e.manage(3, .Fork { branch: 0, at: .Head, name: [1] })?
+        // A stale publication time fails validation before journal I/O.
+        assert (try { let _ = e.reserve_shared(a, 2, [1], 1, 10)?; false } catch { branches.Error.Invalid => true, _ => ? })
+        let b = e.begin(0, .ReadCommitted, false)?
+        e.start(b, 3)?
+        assert e.lock(b, [1], .Skip)? == .Locked(.None)
+        assert e.lock(b, [2], .Skip)? == .Locked(.None)
+        assert e.commit_tx(a, 4)? == .RolledBack
+        assert e.db.latest(0, [1])? == .None
+    }
+}
+
+@tag("native")
+test "a statement retry cannot turn a private locator into a durable shared allocation" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+        let a = e.begin(0, .ReadCommitted, false)?
+        e.start(a, 1)?
+        assert e.reserve_range(a, [1], 1)? == .Some(0)
+        assert (try { let _ = e.reserve_shared(a, 1, [1], 1, 10)?; false } catch { Error.Invalid => true, _ => ? })
+        e.abort(a)?
+        assert e.db.latest(0, [1])? == .None
+    }
+}
+
+@tag("native")
+test "a malformed counter rejects the allocation and unwinds to the savepoint" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+        accounts(mut e)?
+        let a = e.begin(0, .Serializable, false)?
+        e.start(a, 2)?
+        put(mut e, a, 3, 30)?
+        e.end_statement(a)?
+        e.savepoint(a, "s")?
+        e.start(a, 2)?
+        assert (try { let _ = e.reserve_range(a, [1], 1)?; false } catch { branches.Error.Corrupt => true, _ => ? })
+        assert (try { e.end_statement(a)?; false } catch { Error.Failed => true, _ => ? })
+        e.rollback_to(a, "s")?
+        assert e.commit_tx(a, 3)? == .Published(2)
+        assert e.db.latest(0, [3])? == .Some([30])
+    }
+}
