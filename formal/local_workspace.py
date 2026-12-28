@@ -187,7 +187,8 @@ def replay(executable, root):
         cli("branch", "drop", "main", error="forbidden")
         cli("branch", "ttl", "main", "--seconds", "1", error="forbidden")
         # Align to the first second beyond the actual published deadline.
-        deadline = cli("branch", "ttl", "trial", "--seconds", "2")["expires_at"]
+        ttl = cli("branch", "ttl", "trial", "--seconds", "2")
+        deadline = ttl["expires_at"]
         with (closing(psycopg.connect(dsn(port, "trial"), autocommit=True)) as active,
               closing(psycopg.connect(dsn(port, "trial"), autocommit=True)) as waiting):
             local["query"](active, "BEGIN; DELETE FROM items", [{"tag": "BEGIN"}, {"tag": "DELETE 2"}], "INTRANS")
@@ -204,12 +205,19 @@ def replay(executable, root):
             revoked(local["next_result"](waiting, time.monotonic() + 4, "expiry while waiting"))
         missing(port, "trial")
         check(set(catalog()), {"main", "leaf"})
+        # No fork, restore or explicit drop should be necessary to retire a
+        # branch. The next independent edit must follow exactly one retirement.
+        time.sleep(1.05)
+        sentinel = cli("snapshot", "create", "after_expiry", "--from", "main")
+        check(sentinel["version"], ttl["version"] + 2)
         local["stop"](proc, admin, signal.SIGKILL)
 
     with local["running"](executable, data, port) as (proc, admin):
         check(set(catalog()), {"main", "leaf"})
         check(cli("request", "show", key), created)
         check(api("POST", prefix + "/branches", 409, occupied), rejected)
+        retired = cli("branch", "ttl", "id:" + str(new["id"]), "--clear", error="not_found")
+        check(retired["version"], sentinel["version"] + 1)
         missing(port, "restored")
         sql(port, "main", table, "1|parent|\n2|keep|\n")
         sql(port, "leaf", table, trial)
