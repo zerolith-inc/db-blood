@@ -11,6 +11,8 @@ ROOT = Path(__file__).resolve().parents[1]
 RULES = [
     ("SimpleWait", "~Pending /\\ QueryStep", '(~Pending \\/ probe = "recovered") /\\ QueryStep', "Priority"),
     ("SimpleWait", "~Pending /\\ QueryStep", '(~Pending \\/ probe = "restored") /\\ QueryStep', "Priority"),
+    ("SimpleWait", "~Pending /\\ QueryStep", '(~Pending \\/ probe = "held") /\\ QueryStep', "Priority"),
+    ("SimpleWait", 'probe\' = "held" /\\ UNCHANGED free', 'probe\' = "held" /\\ free\' = 0', "Reserve"),
     ("SimpleWait", "~Pending /\\ QueryStep", '(~Pending \\/ probe = "backlog") /\\ QueryStep', "Priority"),
     ("SimpleWait", "~Pending /\\ QueryStep", '(~Pending \\/ probe = "behind") /\\ QueryStep', "Priority"),
     ("SimpleWait", "~Pending /\\ QueryStep", '(~Pending \\/ probe = "ordinary") /\\ QueryStep', "Priority"),
@@ -168,7 +170,7 @@ def reject_other_rules():
 
 
 if __name__ == "__main__":
-    if len(RULES) != 53 or len({r[0] for r in RULES}) != 16:
+    if len(RULES) != 55 or len({r[0] for r in RULES}) != 16:
         raise AssertionError("missing TLC mutation")
     for rule in RULES:
         reject_tla(*rule)

@@ -62,20 +62,26 @@ During == /\ probe = "new" /\ peer = "waiting" /\ Release /\ holder' = "commit"
 \* A lower soft limit leaves only WAL capacity and defers a queued
 \* cancellation. Admission can recover on holder reset (before retry),
 \* or when the limit is restored while the holder commits.
+\* With no recovery the independent standby descriptor is exchanged
+\* for a startup only, never consuming the last slot left for WAL.
 Defer == /\ probe = "new" /\ free = 2 /\ holder = "active" /\ peer = "waiting"
          /\ probe' = "deferred" /\ free' = 1 /\ UNCHANGED query
 Recover == /\ probe = "deferred" /\ Release /\ holder' = "disconnect"
            /\ probe' = "recovered" /\ free' = free + 1
 Restore == /\ probe = "deferred" /\ Release /\ holder' = "commit"
            /\ probe' = "restored" /\ free' = free + 1
+Held == /\ probe = "deferred" /\ Release /\ holder' = "commit"
+        /\ probe' = "held" /\ UNCHANGED free
+Standby == /\ probe \in {"held","deferred"} /\ Cancel
+           /\ probe' = "served" /\ UNCHANGED free
 Stall == /\ probe = "received" /\ probe' = "expired"
          /\ UNCHANGED <<free, query>>
-Pending == probe \in {"received","expired","behind","ordinary","backlog","deferred","recovered","restored"}
-Deliver == /\ Pending /\ Cancel
+Pending == probe \in {"received","expired","behind","ordinary","backlog","deferred","recovered","restored","held"}
+Deliver == /\ Pending /\ Cancel /\ probe \notin {"held","deferred"}
            /\ probe' = "closed" /\ free' = IF probe \in {"backlog","recovered","restored"} THEN free ELSE free + 1
-NextProbe == Accept \/ Classify \/ Handoff \/ Ordinary \/ During \/ Defer \/ Recover \/ Restore \/ Stall \/ Deliver
+NextProbe == Accept \/ Classify \/ Handoff \/ Ordinary \/ During \/ Defer \/ Recover \/ Restore \/ Held \/ Standby \/ Stall \/ Deliver
 Reserve == /\ free >= 1
-           /\ (probe # "startup" /\ ~Pending => free >= 2)
+           /\ (probe \notin {"startup","served"} /\ ~Pending => free >= 2)
            /\ (probe = "startup" => ENABLED (NextProbe /\ probe' = "closed"))
 QueryStep == Cancel \/ Release \/ Prefix \/ Retry \/ Resume \/ Read \/ Leave \/ HalfClose
 Next == NextProbe \/ (~Pending /\ QueryStep /\ UNCHANGED <<free, probe>>)
@@ -85,8 +91,8 @@ Service == /\ (probe = "startup" /\ free = 1 /\ peer = "waiting" =>
 \* Delivery includes draining the bounded queue. Check priority at the
 \* point of dispatch, not just eventual cancellation after a resume.
 Priority == Pending => ~ENABLED (Next /\ Resume)
-Drain == (probe = "startup" \/ Pending) ~> probe \in {"client","closed"}
-Spec == Init /\ WF_vars(Classify) /\ WF_vars(Deliver) /\ [][Next]_vars /\ WF_query(Release) /\ WF_query(Prefix)
+Drain == (probe = "startup" \/ Pending) ~> probe \in {"client","closed","served"}
+Spec == Init /\ WF_vars(Classify) /\ WF_vars(Standby) /\ WF_vars(Deliver) /\ [][Next]_vars /\ WF_query(Release) /\ WF_query(Prefix)
         /\ WF_query(Resume) /\ WF_query(Read)
 Once == LET completed == peer \in {"ready","done"}
             prefix == <<"begin","update","commit","idle">>

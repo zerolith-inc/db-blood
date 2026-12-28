@@ -346,6 +346,46 @@ def completion(conn, expected, state):
         raise AssertionError(("completion", expected, state, results, conn.info.transaction_status.name))
 
 
+def cancel_before_next(proc, holder, waiter, observer, dsn):
+    # Both holders stay connected. Keep the second Query waiting until
+    # the first is finished and check which transaction actually commits.
+    with ExitStack() as stack:
+        second = stack.enter_context(closing(psycopg.connect(dsn, autocommit=True)))
+        query(observer, "INSERT INTO items VALUES(3,'orig')", [{"tag": "INSERT 0 1"}])
+        for conn, key in ((holder, 2), (second, 3)):
+            query(conn, f"BEGIN; UPDATE items SET label='holder' WHERE id={key}",
+                  [{"tag": "BEGIN"}, {"tag": "UPDATE 1"}], "INTRANS")
+        sock = stack.enter_context(socket.socket(fileno=os.dup(waiter.pgconn.socket)))
+        sock.settimeout(5)
+        reader = stack.enter_context(sock.makefile("rb"))
+        batch = ("UPDATE items SET label='early' WHERE id=1; UPDATE items SET label='blocked' WHERE id=2",
+                 "BEGIN; UPDATE items SET label='next' WHERE id=3; COMMIT")
+        sock.sendall(b"".join(frames["message"](b"Q", frames["string"](sql)) for sql in batch))
+        if frames["receive"](reader) != frames["complete"]("UPDATE 1"):
+            raise AssertionError("missing private prefix before first wait")
+        cancel = waiter.pgconn.cancel_conn()
+        stack.callback(cancel.finish)
+        poll = psycopg.pq.PollingStatus
+        with free_descriptors(proc, 1):
+            cancel.start()
+            if cancel.poll() != poll.WRITING or cancel.poll() != poll.READING:
+                raise AssertionError(("libpq did not send cancellation", cancel.error_message))
+            visible = dict(client["BASE"], tag="SELECT 3", rows=[*client["BASE"]["rows"], ["3", "orig"]])
+            query(observer, client["SELECT"], [visible])
+            query(holder, "COMMIT", [{"tag": "COMMIT"}])
+            actual = [frames["receive"](reader) for _ in range(3)]
+            if actual != [(b"E", [b"C57014"]), (b"Z", b"I"), frames["complete"]("BEGIN")]:
+                raise AssertionError(("wrong cancellation target", actual))
+            if not select.select([cancel.socket], [], [], 3)[0] or cancel.poll() != poll.OK:
+                raise AssertionError("cancellation remained queued through commit")
+        query(second, "ROLLBACK", [{"tag": "ROLLBACK"}])
+        expected = [frames["complete"]("UPDATE 1"), frames["complete"]("COMMIT"), (b"Z", b"I")]
+        actual = [frames["receive"](reader) for _ in expected]
+        if actual != expected:
+            raise AssertionError(("late cancellation", actual))
+        query(observer, client["SELECT"], [dict(visible, rows=[["1", "base"], ["2", "holder"], ["3", "next"]])])
+
+
 def cancel_at_release(executable, root, case, waiter_first):
     port = free_port()
     dsn = client["local_dsn"](HOST, port)
@@ -357,6 +397,9 @@ def cancel_at_release(executable, root, case, waiter_first):
         waiter, holder = [stack.enter_context(closing(psycopg.connect(dsn, autocommit=True))) for _ in range(2)]
         if not waiter_first:
             waiter, holder = holder, waiter
+        if case == "held":
+            cancel_before_next(proc, holder, waiter, observer, dsn)
+            return
         if case not in ("ordinary", "restore"):
             stack.enter_context(free_descriptors(proc, 1 if case == "reset" else 2))
         if case == "during":
@@ -636,7 +679,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as root:
         configure(Path(root))
         lifecycle(executable, Path(root))
-        for case in ("during", "queued", "ordinary", "reset", "restore"):
+        for case in ("during", "queued", "ordinary", "reset", "restore", "held"):
             for waiter_first in (True, False):
                 cancel_at_release(executable, Path(root), case, waiter_first)
     print("M6 local process: startup, exclusion, cancel, descriptor recovery, disconnect, SIGTERM, SIGKILL and damaged store checked.")
