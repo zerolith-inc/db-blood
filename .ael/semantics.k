@@ -113,6 +113,7 @@ impl.Bind(ref.flow("pg_reference")) {
         impl.file("formal/postgres/migrations.jsonl", purpose = "Check referential actions, identity progress, validation, dependencies and remaining state."),
         impl.file("formal/postgres/catalog.jsonl", purpose = "Check transactional metadata, cached statement execution, privileges and row policies."),
         impl.file("formal/postgres/queries.py", purpose = "Replay each simple Query and compare every response before ReadyForQuery."),
+        impl.file("formal/postgres/simple_frames.py", purpose = "Check split and pipelined Query frames, relation and attribute metadata, diagnostics and the single final ReadyForQuery per message."),
         impl.file("formal/postgres/local_server.py", purpose = "Compare Simple Query results, transaction boundaries, disconnect rollback and psql reconnect on the pinned reference."),
         impl.file("formal/postgres/extended.py", purpose = "Exercise extended query metadata, binary parameters and implicit, explicit and deferred pipeline recovery."),
         impl.file("formal/postgres/isolation.py", purpose = "Check lock matrices, synchronized transactions, timeout effects, cancellation and extended query bindings on PostgreSQL.")

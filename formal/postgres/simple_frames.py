@@ -5,13 +5,11 @@ from pathlib import Path
 import runpy
 import socket
 from struct import unpack, unpack_from
-import tempfile
 
 import psycopg
 from psycopg import pq
 
 HERE = Path(__file__).resolve().parent
-endpoint = runpy.run_path(str(HERE / "compat.py"))["endpoint"]
 wire = runpy.run_path(str(HERE / "portals.py"))
 message, string = wire["message"], wire["string"]
 description, column = wire["description"], wire["column"]
@@ -174,15 +172,3 @@ def controls(transcript):
         else:
             raise AssertionError(("missed mutation", stage, changed))
     return len(changes)
-
-
-if __name__ == "__main__":
-    for key in list(os.environ):
-        if key.startswith("PG"):
-            del os.environ[key]
-    with tempfile.TemporaryDirectory(dir="/tmp") as tmp, endpoint(Path(tmp) / "ref") as dsn:
-        with psycopg.connect(dsn, autocommit=True) as admin:
-            admin.execute("CREATE DATABASE main")
-            transcript = check_server(admin.info.host, admin.info.port)
-        detected = controls(transcript)
-    print(f"M6 PostgreSQL 18.7: {len(QUERIES)} Simple Queries on one socket, {detected} mutations rejected.")

@@ -224,9 +224,13 @@ def reference(dsn):
             transcript = check_server(admin.info.host, admin.info.port)
             check_client(psycopg.conninfo.make_conninfo(dsn, dbname="main"))
             detected = controls(transcript)
+            wire = runpy.run_path(str(HERE / "simple_frames.py"))
+            frames = wire["check_server"](admin.info.host, admin.info.port)
+            rejected = wire["controls"](frames)
         finally:
             admin.execute("DROP DATABASE main")
     print(f"M6 PostgreSQL 18.7: 4 psql calls, {len(QUERIES)} Simple Queries and {detected} negative controls.")
+    print(f"M6 PostgreSQL 18.7: {len(frames)} Simple Queries on one socket, {rejected} mutations rejected.")
     print("psql 18.7: bound CRUD, savepoint recovery and table description matched.")
 
 
