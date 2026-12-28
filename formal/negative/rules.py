@@ -10,9 +10,10 @@ ROOT = Path(__file__).resolve().parents[1]
 # Model, changed expression, replacement, required original detector.
 RULES = [
     ("HistoryClock", "Max(t, floor)", "t", "Retained"),
-    ("HistoryClock", "disk' = floor'", "disk' = disk", "Durable"),
+    ("HistoryClock", "Max(t, floor) /\\ disk' = floor'", "Max(t, floor) /\\ disk' = disk", "Durable"),
     ("HistoryClock", "floor' = disk", "floor' = 2", "Durable"),
     ("HistoryClock", "Max(token, floor)", "floor", "Checked"),
+    ("HistoryClock", "Max(floor, token)", "floor", "Recorded"),
     ("HistoryClock", "floor' <= 3", "floor' < 3", "Retained"),
     ("ExpiryFloor", "~Crossing", "TRUE", "BeforeReply"),
     ("ExpiryFloor", "AppendFrame(<<now, 0>>)", "AppendFrame(<<now, 1>>)", "Preserve"),
@@ -48,6 +49,10 @@ RULES = [
     ("BranchExpiry", 'cut /\\ reader # "running"', "cut", "Pinned"),
     ("BranchExpiry", 'reader # "running" /\\ ~descendant', 'reader # "running"', "Pinned"),
     ("BranchExpiry", 'IF cut THEN "A"', "IF cut THEN owner", "PinnedResult"),
+    ("DropIndexOwner", r"held' = held \ {target}", "held' = held", "ReleaseOld"),
+    ("DropIndexOwner", r'~(target = "u" /\ reader)', 'TRUE', "WaitForReader"),
+    ("DropIndexOwner", "IF target = owner", "IF TRUE", "LockOwner"),
+    ("DropIndexOwner", r"""held' = held \cup {"ix"}""", "held' = held", "ProtectName"),
     ("Visibility", "UNCHANGED <<base, delta>>", "base' = parent' /\\ UNCHANGED delta", "ParentIsolation"),
     ("Quorum", "IF Len(wal[2]) >= Len(wal[i])", "IF Len(wal[2]) < Len(wal[i])", "Preserve"),
     ("Quorum", "THEN wal[2] ELSE wal[i]", r"THEN wal[2] \o wal[i] ELSE wal[i]", "ElectionSource"),
@@ -191,7 +196,7 @@ def reject_other_rules():
 
 
 if __name__ == "__main__":
-    if len(RULES) != 73 or len({r[0] for r in RULES}) != 18:
+    if len(RULES) != 78 or len({r[0] for r in RULES}) != 19:
         raise AssertionError("missing TLC mutation")
     for rule in RULES:
         reject_tla(*rule)

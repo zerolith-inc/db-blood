@@ -95,6 +95,88 @@ class Contention(unittest.TestCase):
         reader = self.waiting(c, READ, b)
         return lock, reader
 
+    def test_primary_name_after_drop(self):
+        a, b, c = self.a, self.b, self.c
+        a.execute("CREATE TABLE u(v bigint); CREATE INDEX t_pkey ON u(v)")
+        a.execute("BEGIN; CREATE TABLE t(x bigint)")
+        creator = self.waiting(b, "CREATE TABLE t(k bigint PRIMARY KEY)", a)
+        self.assertEqual(result(c, "DROP INDEX t_pkey"), "DROP INDEX")
+        self.edge(b, a, creator)
+        self.finish(a, "ROLLBACK")
+        self.assertEqual(creator.result(), "CREATE TABLE")
+        self.assertEqual(result(self.observer, "SELECT conname FROM pg_constraint "
+                                "WHERE conrelid='t'::regclass AND contype='p'"), [("t_pkey",)])
+        b.execute("INSERT INTO t VALUES(1)")
+        with self.assertRaises(psycopg.errors.UniqueViolation) as duplicate:
+            b.execute("INSERT INTO t VALUES(1)")
+        self.assertEqual(duplicate.exception.diag.constraint_name, "t_pkey")
+        self.assertEqual(result(self.observer, "SELECT * FROM t"), [(1,)])
+        self.final(INITIAL)
+
+    def test_select_during_drop_index(self):
+        a, b = self.a, self.b
+        a.execute("CREATE TABLE t(v bigint); CREATE TABLE u(v bigint)")
+        table = "CREATE TABLE ix(v bigint); INSERT INTO ix VALUES(1)"
+        for change, end, code, owner in [
+            (table, "COMMIT", None, None),
+            (table, "ROLLBACK", "42809", "t"),
+            ("", "COMMIT", "42P01", None),
+            ("CREATE INDEX ix ON u(v)", "COMMIT", "42809", "u"),
+        ]:
+            a.execute("CREATE INDEX ix ON t(v)")
+            a.execute("BEGIN; DROP INDEX ix;" + change)
+            # Keep the cursor and diagnostic position as well as SQLSTATE.
+            reader = self.pool.submit(b.execute, "SELECT * FROM ix")
+            self.edge(b, a, reader)
+            self.finish(a, end)
+            if code is None:
+                cursor = reader.result()
+                self.assertEqual(cursor.statusmessage, "SELECT 1")
+                self.assertEqual(cursor.fetchall(), [(1,)])
+                self.assertEqual(result(self.observer, "SELECT * FROM ix"), [(1,)])
+                a.execute("DROP TABLE ix")
+            else:
+                with self.assertRaises(psycopg.Error) as error:
+                    reader.result()
+                self.assertEqual(error.exception.sqlstate, code)
+                self.assertEqual(error.exception.diag.statement_position, "15")
+                self.assertEqual(result(self.observer, "SELECT indrelid::regclass::text FROM pg_index "
+                                        "WHERE indexrelid=to_regclass('ix')"), [(owner,)] if owner else [])
+                if owner:
+                    a.execute("DROP INDEX ix")
+            self.final(INITIAL)
+
+    def test_drop_index_rechecks_owner(self):
+        a, b, c = self.a, self.b, self.c
+
+        def waiting_on(table):
+            # Include both tables so a stale grant on t also fails the check.
+            locks = self.observer.execute(
+                "SELECT relation::regclass::text, mode, granted FROM pg_locks "
+                "WHERE pid=%s AND relation IN ('t'::regclass, 'u'::regclass)",
+                (b.info.backend_pid,),
+            )
+            self.assertEqual(locks.fetchall(), [(table, "AccessExclusiveLock", False)])
+
+        a.execute("CREATE TABLE t(v text); CREATE TABLE u(k bigint); CREATE INDEX ix ON t(v)")
+        a.execute("BEGIN; DROP INDEX ix; CREATE INDEX ix ON u(k)")
+        b.execute("BEGIN")
+        drop = self.waiting(b, "DROP INDEX ix", a)
+        waiting_on("t")
+        c.execute("BEGIN")
+        self.assertEqual(result(c, "SELECT * FROM u"), [])
+        self.finish(a)
+        self.edge(b, c, drop)
+        waiting_on("u")
+        self.assertEqual(result(c, "SELECT * FROM t"), [])
+        self.finish(c)
+        self.assertEqual(drop.result(), "DROP INDEX")
+        reader = self.waiting(c, "SELECT * FROM u", b)
+        self.finish(b)
+        self.assertEqual(reader.result(), [])
+        self.assertEqual(result(self.observer, "SELECT to_regclass('ix')"), [(None,)])
+        self.final(INITIAL)
+
     def test_queued_exclusive(self):
         lock, reader = self.reader_queue()
         self.finish(self.a)

@@ -50,7 +50,7 @@ python3 -I wake.py
 python3 -I register.py
 
 # Keep TLC state, crash traces and generated modules out of the checkout.
-for model in Visibility Transaction AllocationOrder CounterRead SavepointWaiters Retention Extended Portals ForkOrder RecoveryOrder Quorum Admission Review Budget Outcome ForkRecovery AuthorityRetry RequestRecovery BranchExpiry ExpiryFloor HistoryClock; do
+for model in Visibility Transaction AllocationOrder CounterRead SavepointWaiters Retention Extended Portals ForkOrder RecoveryOrder Quorum Admission Review Budget Outcome ForkRecovery AuthorityRetry RequestRecovery BranchExpiry ExpiryFloor HistoryClock DropIndexOwner; do
     cp "$model.tla" "$model.cfg" "$work"
     (
         cd "$work"
@@ -63,6 +63,13 @@ done
 for witness in 'late admission' 'before ttl' 'inclusive' 'retired history'; do
     grep -Fxq "\"$witness\"" "$work/HistoryClock.log" || {
         echo "Missing HistoryClock witness: $witness" >&2
+        exit 1
+    }
+done
+
+for witness in '<<"drop", "t", FALSE>>' '<<"drop", "t", TRUE>>' '<<"drop", "u", FALSE>>' '<<"wait", "u">>'; do
+    grep -Fxq "$witness" "$work/DropIndexOwner.log" || {
+        echo "Missing DropIndexOwner witness: $witness" >&2
         exit 1
     }
 done

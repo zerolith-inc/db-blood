@@ -23,7 +23,9 @@ SetTTL ==
 Dispatch ==
     /\ token # 0 /\ bounded
     /\ reply' = IF Max(token, floor) < 3 THEN "started" ELSE "refused"
-    /\ UNCHANGED <<floor, disk, token, bounded, past, reopened>>
+    /\ floor' = IF token >= 3 THEN Max(floor, token) ELSE floor
+    /\ disk' = floor' /\ past' = (past \/ token = 4)
+    /\ UNCHANGED <<token, bounded, reopened>>
 Restart ==
     /\ floor' = disk /\ token' = 0 /\ reopened' = TRUE /\ reply' = ""
     /\ UNCHANGED <<disk, bounded, past>>
@@ -31,9 +33,10 @@ Next == Restart \/ Dispatch \/ SetTTL \/ (\E t \in 2..4 : History(t) \/ Admit(t)
 Spec == Init /\ [][Next]_vars
 Retained == reply \in {"available","expired"} => (reply = "expired") = past
 Checked == reply \in {"started","refused"} => (reply = "started") = (token = 2 /\ floor = 2)
+Recorded == reply = "refused" => disk >= token
 Durable == floor = disk
 Cases ==
-    /\ (reply = "refused" /\ token = 4 /\ floor = 2) => PrintT("late admission")
+    /\ (reply = "refused" /\ token = 4 /\ floor = 4) => PrintT("late admission")
     /\ (reply = "started") => PrintT("before ttl")
     /\ (reply = "available" /\ floor = 3) => PrintT("inclusive")
     /\ (reply = "expired" /\ reopened) => PrintT("retired history")
