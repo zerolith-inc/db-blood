@@ -146,6 +146,13 @@ def damaged_store(executable, data):
 
 def sessions(port):
     dsn = client["local_dsn"](HOST, port)
+    # Validate admission with the same authenticated role and another database.
+    other = psycopg.pq.PGconn.connect(client["local_dsn"](HOST, port, dbname="missing").encode())
+    try:
+        if other.status != psycopg.pq.ConnStatus.BAD or b"missing" not in other.error_message:
+            raise AssertionError("unresolved database must be refused explicitly")
+    finally:
+        other.finish()
     client["check_server"](HOST, port)
     frames["check_connection"](psycopg.pq.PGconn.connect(dsn.encode()))
     with closing(psycopg.connect(dsn, autocommit=True)) as first, closing(psycopg.connect(dsn, autocommit=True)) as second:
@@ -160,7 +167,7 @@ def sessions(port):
 
 def lifecycle(executable, root):
     data = root / "data"
-    data.mkdir()
+    data.mkdir(mode=0o700)
     port = free_port()
     with running(executable, data, port) as (proc, conn):
         conn.close()
