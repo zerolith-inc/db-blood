@@ -245,6 +245,9 @@ def input_parameters(exchange, run, observer):
         (insert.replace("$2", "$1"), (), [b"C42P08", b"P28"]),
         (insert + ",($2,$1)", (), [b"C42804", b"P33"]),
         (by_key.replace("$1", "$65536"), (), [b"C42P18"]),
+        ("SELECT * FROM vals WHERE k=$65536 ORDER BY bad", (), [b"C42703", b"P44"]),
+        ("INSERT INTO vals VALUES($65536,$65536)", (), [b"C42P08", b"P32"]),
+        ("INSERT INTO vals VALUES($65536,NULL),('bad',NULL)", (), [b"C22P02", b"P39"]),
         (by_key.replace("$1", "$2147483647"), (), [b"C42P02", b"P28"]),
     ]:
         exchange(parse(sql, *types) + statement + sync, (b"E", error), idle)
@@ -259,6 +262,18 @@ def input_parameters(exchange, run, observer):
     exchange(bind([]) + sync, (b"E", [b"C08P01"]), idle)
     for value in (None, b"1"):
         exchange(bind([value]) + fetch + sync, (b"E", [b"CXX000"]), idle)
+    execute(observer, "DELETE FROM vals WHERE k=9", {"tag": "DELETE 1"})
+    exchange(prior + parse("", 23, 26) + statement + sync, *inserted, parsed, params(23, 26), no_data, idle)
+    execute(observer, by_key, selected([["9", None]]), values=[b"9"])
+    exchange(bind([b"-2147483648", b"4294967295"]) + fetch + sync, bound, (b"I", b""), idle)
+    exchange(bind([bytes(4), bytes(4)], 1) + fetch + sync, bound, (b"I", b""), idle)
+    for values, fmt, error in [
+        ([b"2147483648", None], 0, b"C22003"),
+        ([None, b"4294967296"], 0, b"C22003"),
+        ([bytes(3), None], 1, b"C08P01"),
+        ([None, bytes(5)], 1, b"C22P03"),
+    ]:
+        exchange(bind(values, fmt) + fetch + sync, (b"E", [error]), idle)
     execute(observer, "DELETE FROM vals WHERE k=9", {"tag": "DELETE 1"})
     exchange(prior + parse("BEGIN", 0) + statement + sync, *inserted, (b"E", [b"C42P18"]), idle)
     execute(observer, query, selected(rows))
@@ -569,6 +584,144 @@ def result_formats(exchange, run, observer):
     exchange(run(sql) + sync, parsed, bound, columns(0, 0), *result(text), idle)
 
 
+def mixed_boundaries(exchange, observer, oid, reference):
+    parsed, bound, complete = wire["PARSED"], wire["BOUND"], wire["complete"]
+    flush, sync = wire["message"](b"H"), wire["message"](b"S")
+    idle, active, failed = (b"Z", b"I"), (b"Z", b"T"), (b"Z", b"E")
+
+    def query(sql):
+        return wire["message"](b"Q", wire["string"](sql))
+
+    def run(sql):
+        return wire["parse"]("", sql) + wire["bind"]("", "") + wire["execute"]("")
+
+    insert = "INSERT INTO cycles VALUES(4)"
+    lookup = "SELECT * FROM cycles WHERE k=4"
+    absent = dict(tag="SELECT 0", fields=FIELDS, rows=[])
+    selected = frames["columns"](oid), complete("SELECT 0")
+    exchange(wire["close"](b"P", "") + flush, wire["CLOSED"])
+    exchange(query(lookup), *selected, idle)
+    exchange(sync, idle)
+
+    def publish_before_sync():
+        exchange(query(insert), complete("INSERT 0 1"), idle)
+        # The Simple Query must publish before the client even sends Sync.
+        execute(observer, lookup, dict(tag="SELECT 1", fields=FIELDS, rows=[["4", None]]))
+        exchange(sync, idle)
+        exchange(run("DELETE FROM cycles WHERE k=4") + sync, parsed, bound, complete("DELETE 1"), idle)
+        execute(observer, lookup, absent)
+
+    # Analysis can acquire locks and bind a snapshot without executing SQL.
+    parse, bind = wire["parse"], wire["bind"]("", "")
+    for prefix, expected in [
+        (parse("", lookup), [parsed]),
+        (parse("", lookup) + bind, [parsed, bound]),
+        (parse("", insert) + bind, [parsed, bound]),
+    ]:
+        exchange(prefix + flush, *expected)
+        publish_before_sync()
+        exchange(prefix + flush, *expected)
+        exchange(query("SELECT * FROM nowhere"), (b"E", [b"C42P01", b"P15"]), idle)
+        exchange(sync, idle)
+
+    exchange(parse("", lookup) + bind + flush, parsed, bound)
+    exchange(query(""), (b"I", b""), idle)
+    exchange(wire["execute"]("") + sync, (b"E", [b"C34000"]), idle)
+
+    for end, abort in [("COMMIT", False), ("ROLLBACK", False), ("COMMIT", True)]:
+        exchange(query("BEGIN"), complete("BEGIN"), active)
+        if abort:
+            exchange(query("SELECT * FROM nowhere"), (b"E", [b"C42P01", b"P15"]), failed)
+        exchange(run(end) + flush, parsed, bound, complete("ROLLBACK" if abort else end))
+        publish_before_sync()
+
+    for sql, expected in [(lookup, selected), ("", [(b"I", b"")])]:
+        exchange(query("BEGIN"), complete("BEGIN"), active)
+        exchange(run("ROLLBACK") + flush, parsed, bound, complete("ROLLBACK"))
+        exchange(query(sql) + sync, *expected, idle, idle)
+
+    # A rejected Query body never reaches SQL processing. It ends the implicit
+    # unit but preserves the unnamed statement, even before the next Sync.
+    for prefix, expected in [
+        (parse("", insert), [parsed]),
+        (run(insert), [parsed, bound, complete("INSERT 0 1")]),
+    ]:
+        for body, code in [(b"\xff\0", b"C22021"), (b"SELECT\0x", b"C08P01")]:
+            exchange(prefix + flush, *expected)
+            exchange(wire["message"](b"Q", body), (b"E", [code]), idle)
+            exchange(wire["describe"](b"S", "") + flush, wire["parameters"](), wire["NO_DATA"])
+            exchange(sync, idle)
+            execute(observer, lookup, absent)
+            exchange(run(lookup) + sync, parsed, bound, complete("SELECT 0"), idle)
+
+    # A complete Sync ends discard even when the body itself is invalid.
+    bad_sync = wire["message"](b"S", b"x")
+    invalid = (b"E", [b"C08P01"])
+    # An Execute must contain one terminated portal name and exactly one
+    # int32 row limit. A malformed frame aborts even an earlier implicit write.
+    for body in (b"", b"p", bytes(4), bytes(6), b"p" + bytes(4), b"p" + bytes(6)):
+        exchange(run(insert) + wire["message"](b"E", body) + run(insert) + sync,
+                 parsed, bound, complete("INSERT 0 1"), invalid, idle)
+        execute(observer, lookup, absent)
+    exchange(bad_sync + bad_sync, invalid, idle, invalid, idle)
+    exchange(run(insert) + flush, parsed, bound, complete("INSERT 0 1"))
+    exchange(bad_sync, invalid, idle)
+    execute(observer, lookup, absent)
+    exchange(bind + sync, bound, idle)
+    exchange(query("BEGIN"), complete("BEGIN"), active)
+    exchange(run(insert) + flush, parsed, bound, complete("INSERT 0 1"))
+    exchange(bad_sync, invalid, failed)
+    exchange(bind + flush, (b"E", [b"C25P02"]))
+    exchange(run("ROLLBACK") + bad_sync, invalid, failed)
+    exchange(run("ROLLBACK") + sync, parsed, bound, complete("ROLLBACK"), idle)
+    execute(observer, lookup, absent)
+
+    # Probe Bind first in a separate cycle. PostgreSQL's next Parse has
+    # its own failure mode, checked independently below.
+    exchange(run(insert) + flush, parsed, bound, complete("INSERT 0 1"))
+    switch = query("INSERT INTO cycles VALUES(5)")
+    rejected = b"E", [b"C0A000"]
+    if reference:
+        exchange(switch + sync, complete("INSERT 0 1"), active, idle)
+    else:
+        exchange(switch + sync, rejected, idle, idle)
+    exchange(bind + sync, (b"E", [b"C26000"]), idle)
+    execute(observer, lookup, absent)
+    execute(observer, "SELECT * FROM cycles WHERE k=5", absent)
+
+    if not reference:
+        exchange(run(insert) + flush, parsed, bound, complete("INSERT 0 1"))
+        exchange(switch, rejected, idle)
+        exchange(query(lookup), *selected, idle)
+        execute(observer, lookup, absent)
+        execute(observer, "SELECT * FROM cycles WHERE k=5", absent)
+        exchange(sync, idle)
+
+    # An implicit Execute needs Sync even after replacing its portal.
+    for prefix, expected in [
+        (run(insert), [parsed, bound, complete("INSERT 0 1")]),
+        (run(lookup), [parsed, bound, complete("SELECT 0")]),
+        (run(insert) + parse("", lookup) + bind, [parsed, bound, complete("INSERT 0 1"), parsed, bound]),
+    ]:
+        exchange(query("BEGIN"), complete("BEGIN"), active)
+        exchange(run("COMMIT") + flush, parsed, bound, complete("COMMIT"))
+        exchange(prefix + flush, *expected)
+        execute(observer, lookup, absent)
+        if reference:
+            # PostgreSQL 18.7 leaves the transaction in STARTED and fails the next Parse.
+            exchange(switch, complete("INSERT 0 1"), active)
+            exchange(sync, idle)
+            execute(observer, lookup, absent)
+            execute(observer, "SELECT * FROM cycles WHERE k=5", absent)
+            exchange(run(insert) + sync, (b"E", [b"CXX000"]), idle)
+        else:
+            exchange(switch, rejected, idle)
+            exchange(sync, idle)
+        execute(observer, "SELECT * FROM cycles WHERE k=5", absent)
+        execute(observer, lookup, absent)
+        exchange(run(lookup) + sync, parsed, bound, complete("SELECT 0"), idle)
+
+
 def mixed_settings(exchange, run, observer):
     startup = local["startup"]
     status, complete = startup["status"], wire["complete"]
@@ -693,7 +846,7 @@ def metadata_rebind(exchange, observer):
              parsed, bound, fields("published"), complete("SELECT 0"), idle)
 
 
-def transcript(conn, observer, oid, server):
+def transcript(conn, observer, oid, reference):
     # Split Describe / Execute / Sync with Flush. Reading the next response
     # also detects a premature ReadyForQuery or duplicate RowDescription.
     parse, bind, describe, execute_portal = (wire[k] for k in ("parse", "bind", "describe", "execute"))
@@ -717,7 +870,7 @@ def transcript(conn, observer, oid, server):
 
         exchange(portal(SELECT) + flush, parsed, bound, frames["columns"](oid))
         exchange(execute_portal("") + sync, row(b"1", None), row(b"2", b""), complete("SELECT 2"), idle)
-        reject_mutations(exchange, observer, server)
+        reject_mutations(exchange, observer, "PostgreSQL 18.7" if reference else "Blood")
         insert = run("INSERT INTO cycles VALUES(3,'猫')")
         exchange(insert + flush, parsed, bound, no_data, complete("INSERT 0 1"))
         readback(observer, BASE)
@@ -750,11 +903,52 @@ def transcript(conn, observer, oid, server):
         check("distinct relation origins", len({oid, rebound, vals}), 3)
         check("nonzero parameter relation", bool(vals), True)
         failed_portal(exchange, run, observer)
+        mixed_boundaries(exchange, observer, oid, reference)
         mixed_settings(exchange, run, observer)
         metadata_rebind(exchange, observer)
         portal_lifetime(exchange, observer)
         conn.finish()
         check("after Terminate", reader.read(1), b"")
+
+
+def check_committed(conn, rows):
+    execute(conn, "SELECT * FROM fin ORDER BY k", dict(tag=f"SELECT {len(rows)}", fields=FIELDS[:1], rows=rows))
+
+
+def half_close(dsn, observer):
+    execute(observer, "CREATE TABLE fin(k bigint PRIMARY KEY)", {"tag": "CREATE TABLE"})
+    flush, sync = wire["message"](b"H"), wire["message"](b"S")
+    idle = (b"Z", b"I")
+    bad = wire["parse"]("", "SELECT * FROM nowhere")
+    committed = []
+    for key, (prefix, tail, responses, publish) in enumerate([
+        (b"", sync, [idle], True),
+        (b"", flush + sync, [idle], True),
+        (flush, flush * 2 + wire["close"](b"P", "") + sync, [wire["CLOSED"], idle], True),
+        (b"", flush + bad + sync, [(b"E", [b"C42P01", b"P15"]), idle], False),
+        (b"", flush, [], False),
+        (b"", flush + sync[:-1], [], False),
+        (b"", flush + bad[:-1], [], False),
+        (b"", flush + sync + sync[:-1], [idle], True),
+    ], 1):
+        insert = (wire["parse"]("", f"INSERT INTO fin VALUES({key})")
+                  + wire["bind"]("", "") + wire["execute"](""))
+        with (
+            closing(psycopg.connect(dsn, autocommit=True)) as conn,
+            socket.socket(fileno=os.dup(conn.pgconn.socket)) as sock,
+            sock.makefile("rb") as reader,
+        ):
+            sock.settimeout(5)
+            sock.sendall(prefix + insert + tail)
+            sock.shutdown(socket.SHUT_WR)
+            expected = [wire["PARSED"], wire["BOUND"], wire["complete"]("INSERT 0 1"), *responses]
+            for frame in expected:
+                check(("half-close", key), frames["receive"](reader) if reader.peek(1) else None, frame)
+            check(("EOF", key), reader.read(1), b"")
+        if publish:
+            committed.append([str(key)])
+        check_committed(observer, committed)
+    return committed
 
 
 def scenario(dsn, reference):
@@ -776,7 +970,7 @@ def scenario(dsn, reference):
         try:
             check("connection", conn.status, pq.ConnStatus.OK)
             check("protocol", conn.full_protocol_version, 30000)
-            transcript(conn, observer, oid, "PostgreSQL 18.7" if reference else "Blood")
+            transcript(conn, observer, oid, reference)
         finally:
             conn.finish()
         readback(observer, BASE + [["3", "猫"]])
@@ -786,6 +980,7 @@ def scenario(dsn, reference):
         local["completion"](other, [{"tag": "UPDATE 2"}], "IDLE")
         execute(observer, "SELECT * FROM views ORDER BY k",
                 dict(tag="SELECT 2", fields=FIELDS, rows=[["1", "released"], ["2", "released"]]))
+        return half_close(dsn, observer)
 
 
 if __name__ == "__main__":
@@ -801,5 +996,9 @@ if __name__ == "__main__":
             data.mkdir(mode=0o700)
             port = local["free_port"]()
             with local["running"](sys.argv[1], data, port):
-                scenario(dsn(local["HOST"], port), False)
+                committed = scenario(dsn(local["HOST"], port), False)
+            with local["running"](sys.argv[1], data, port) as (_, conn):
+                check_committed(conn.pgconn, committed)
             print("Blood: unnamed extended cycles matched.")
+            print("Known difference after implicit Execute: Blood rejects Simple Query with 0A000 and I before Sync, then I. "
+                  "PostgreSQL 18.7 reports T, I and XX000 at the next Parse.")

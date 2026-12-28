@@ -51,32 +51,57 @@ priv fn plan_statement(mut e: transactions.Engine, tx: u64, schema: catalog.Tabl
     plan
 }
 
-// PostgreSQL analyzes DML and locking SELECT before the executor's
-// read-only check. DDL is rejected earlier. Only read the immutable
-// catalog here, never enter planning, row locks or allocation.
-priv fn reject_write(mut e: transactions.Engine, tx: u64, now: u64, stmt: parser.Statement, at: parser.Locations)
+// A historical DML command never acquires a live relation lock. Parse
+// and Describe still resolve the pinned schema. PostgreSQL starts a
+// locking SELECT at Bind, but starts DML and utility commands at Execute.
+priv fn read_only_command(mut e: transactions.Engine, tx: u64, now: u64, stmt: parser.Statement,
+    at: parser.Locations, origins: bool, phase: Phase, mut params: Parameters, mut command_started: bool) -> Output
     needs { std.sys.Fs, commit.Events } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    if !analyzing(phase) && phase != .Simple { fail Diagnostic { code: "25006" } }
     if !(stmt is .Select { .. } || stmt is .Insert { .. } || stmt is .Update { .. } || stmt is .Delete { .. }) {
         fail Diagnostic { code: "25006" }
     }
     let (name, _) = resolve_relation(stmt, at)?
     e.start_at(tx, now)?
     let table = read_schema(mut e, tx, name, catalog.table_key(name)?, at.relation)?
-    let filter = Filter.Rows(.All)
+    resolve_operands(table, stmt, at, phase, mut params, true)?
+    // Portal startup follows planning and precedes the read-only check.
+    if phase == .Simple || (stmt is .Select { .. } && phase is .Bind(_)) {
+        command_started = true
+        fail Diagnostic { code: "25006" }
+    }
+    let result = if stmt is .Select { .. } {
+        Output.Rows { fields: row_fields(table, if origins { object_id(mut e, tx, table.name)? } else { 0u32 }), rows: [], tag: "", path: .Heap }
+    } else { Output.Empty }
+    e.end_statement(tx)?
+    result
+}
+
+priv fn resolve_operands(table: catalog.Table, stmt: parser.Statement, at: parser.Locations,
+    phase: Phase, mut params: Parameters, read_only_command: bool = false) fails { Diagnostic } {
+    // Fold numeric assignments and int8-to-oid casts only after resolving
+    // unknown strings, operators, ORDER BY and every locking target.
+    let overflow = false
     match stmt {
-        .Insert { rows, .. } => { let _ = resolve_values(table, rows, at)? },
-        .Update { column: field, value, predicate, .. } => {
-            filter = analyze_filter(table, predicate, at)?
-            let _ = resolve_assignment(table, .Some(.{ column: field.clone(), value: value.clone() }), at)?
+        .Insert { rows, .. } => {
+            if resolve_values(table, rows, at, mut params)?.is_none() { overflow = true }
         },
-        .Delete { predicate, .. } => { filter = analyze_filter(table, predicate, at)? },
+        .Update { column: field, value, predicate, .. } => {
+            if read_only_command { overflow = analyze_filter(table, predicate, at, mut params)? is .OidOverflow }
+            else { let _ = stored_filter(table, predicate, at, mut params)? }
+            let set = parser.Equality { column: field.clone(), value: value.clone() }
+            if resolve_assignment(table, .Some(set), at)?.is_none() { overflow = true }
+        },
+        .Delete { predicate, .. } => {
+            if read_only_command { overflow = analyze_filter(table, predicate, at, mut params)? is .OidOverflow }
+            else { let _ = stored_filter(table, predicate, at, mut params)? }
+        },
         .Select { predicate, order, .. } => {
-            filter = analyze_filter(table, predicate, at)?
+            overflow = analyze_filter(table, predicate, at, mut params)? is .OidOverflow
             let _ = analyze_order(table, order, at)?
             if at.lock_error is .Some((code, position)) { fail Diagnostic { code: code.clone(), position } }
         },
         _ => {},
     }
-    if filter is .OidOverflow { fail Diagnostic { code: "22003" } }
-    fail Diagnostic { code: "25006" }
+    if (phase is .Bind(_) || phase == .Simple) && overflow { fail Diagnostic { code: "22003" } }
 }

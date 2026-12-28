@@ -75,6 +75,35 @@ class ReviewTest(unittest.TestCase):
             reused = review["evaluate"]("defect", {}, old, True, "", None)
             self.assertEqual(reused[:2], (result, summary))
 
+    def test_incremental_overflow_reviews_the_full_patch_with_previous_findings(self):
+        evaluate = review["evaluate"]
+        inputs = dict(head="head", patch="current patch", requests=[{"number": 1}],
+                      contracts={"a.k": "base"}, integration=True)
+        old = {"conclusion": "failure", "output": {"summary": "Prior blocker"}}
+        previous = dict(inputs, previous="Prior blocker")
+        delta = "変更"
+        incremental = dict(previous, incremental=delta)
+        size = len(json.dumps(incremental, ensure_ascii=False).encode())
+        for limit, expected, kind in [(size, incremental, "Incremental review"),
+                                      (size - 1, previous, "Full review")]:
+            with self.subTest(limit=limit), patch.dict(
+                evaluate.__globals__, MAX_INPUT_BYTES=limit, assess=lambda instructions, data: (instructions, data)
+            ):
+                instructions, payload, label = evaluate("defect", inputs, old, False, "", delta)
+                self.assertEqual(label, kind)
+                self.assertEqual(payload, expected)
+                self.assertIn("combined milestone", instructions)
+                self.assertEqual("incremental patch" in instructions, expected is incremental)
+                self.assertIn("unresolved blockers", instructions)
+
+    def test_oversized_required_evidence_still_stops_review(self):
+        evaluate = review["evaluate"]
+        old = {"conclusion": "failure", "output": {"summary": "Prior blocker"}}
+        with patch.dict(evaluate.__globals__, MAX_INPUT_BYTES=128):
+            for change, dispute in [("x" * 128, ""), ("patch", "x" * 128)]:
+                with self.assertRaisesRegex(ValueError, "Review input too large"):
+                    evaluate("scope", {"patch": change}, old, bool(dispute), dispute, "delta")
+
     def test_no_carry_over_between_prs_or_different_inputs(self):
         prior = review["prior"]
         run = {"app": {"slug": "github-actions"}, "name": "review/defect",

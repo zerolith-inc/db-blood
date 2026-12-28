@@ -1,0 +1,115 @@
+namespace executor
+
+@tag("native")
+test "Simple Query cannot publish an implicit Execute before Sync" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let observer = Session.new(0)
+        let _ = observer.query_live(mut e, "CREATE TABLE t(k bigint)")?
+        let empty = observer.query_live(mut e, "SELECT * FROM t")?
+        assert s.parse_live(mut e, "INSERT INTO t VALUES(1)")?.results == [.Empty]
+        assert s.resolve_live(mut e, .Some(0))?.results == [.Empty]
+        assert s.execute_live(mut e)?.results == [.Command("INSERT 0 1")]
+        let response = s.query_live(mut e, "INSERT INTO t VALUES(2)")?
+        assert observer.query_live(mut e, "SELECT * FROM t")? == empty
+        assert response.results == [.Failure(.{ code: "0A000" })]
+        assert s.sync_live(mut e)? == .Idle
+        assert observer.query_live(mut e, "SELECT * FROM t")? == empty
+        assert s.resolve_live(mut e, .Some(0))?.results == [.Failure(.{ code: "26000" })]
+        assert s.sync_live(mut e)? == .Idle
+        assert s.parse_live(mut e, "INSERT INTO t VALUES(1)")?.results == [.Empty]
+        assert s.resolve_live(mut e, .Some(0))?.results == [.Empty]
+        assert s.execute_live(mut e)?.results == [.Command("INSERT 0 1")]
+        assert s.query_live(mut e, "INSERT INTO t VALUES(2)")? == response
+        assert s.query_live(mut e, "SELECT * FROM t")? == empty
+        assert s.sync_live(mut e)? == .Idle
+        assert s.query_live(mut e, "INSERT INTO t VALUES(3)")?.results == [.Command("INSERT 0 1")]
+    }
+}
+
+@tag("native")
+test "Session discards queued writes after extended errors until Sync" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let observer = Session.new(0)
+        assert observer.query_live(mut e, "CREATE TABLE t(k bigint PRIMARY KEY)")?.results == [.Command("CREATE TABLE")]
+        let empty = observer.query_live(mut e, "SELECT * FROM t")?
+        for explicit in [false, true] {
+            for stage in ["Parse", "Bind", "Execute"] {
+                if explicit { assert s.query_live(mut e, "BEGIN")?.state == .InTrans }
+                assert s.parse_live(mut e, "INSERT INTO t VALUES(1)")?.results == [.Empty]
+                assert s.resolve_live(mut e, .Some(0))?.results == [.Empty]
+                assert s.execute_live(mut e)?.results == [.Command("INSERT 0 1")]
+                if stage == "Parse" {
+                    assert s.parse_live(mut e, "SELECT * FROM nowhere")?.results == [.Failure(.{ code: "42P01", position: 15 })]
+                } else if stage == "Bind" {
+                    assert s.parse_live(mut e, "INSERT INTO t VALUES(9223372036854775808)")?.results == [.Empty]
+                    assert s.resolve_live(mut e, .Some(0))?.results == [.Failure(.{ code: "22003" })]
+                } else {
+                    assert s.parse_live(mut e, "INSERT INTO t VALUES(1)")?.results == [.Empty]
+                    assert s.resolve_live(mut e, .Some(0))?.results == [.Empty]
+                    assert s.execute_live(mut e)?.results == [.Failure(.{ code: "23505", schema: "public", table: "t", constraint: "t_pkey" })]
+                }
+                let parsed = s.parse_live(mut e, "INSERT INTO t VALUES(2)")?
+                let bound = s.resolve_live(mut e, .Some(0))?
+                let ran = s.execute_live(mut e)?
+                if explicit {
+                    assert s.parse_live(mut e, "ROLLBACK")?.results.is_empty()
+                    assert s.resolve_live(mut e, .Some(0))?.results.is_empty()
+                    assert s.execute_live(mut e)?.results.is_empty()
+                }
+                assert observer.query_live(mut e, "SELECT * FROM t")? == empty
+                let state = if explicit { State.InError } else { State.Idle }
+                assert s.sync_live(mut e)? == state
+                assert observer.query_live(mut e, "SELECT * FROM t")? == empty
+                let ignored = Reply { results: [], state }
+                assert parsed == ignored && bound == ignored && ran == ignored
+                if explicit {
+                    assert s.parse_live(mut e, "INSERT INTO t VALUES(2)")?.results == [.Failure(.{ code: "25P02" })]
+                    assert s.query_live(mut e, "ROLLBACK")? == ignored
+                    assert s.sync_live(mut e)? == .InError
+                    assert s.query_live(mut e, "ROLLBACK")?.state == .Idle
+                }
+                assert s.parse_live(mut e, "INSERT INTO t VALUES(3)")?.results == [.Empty]
+                assert s.resolve_live(mut e, .Some(0))?.results == [.Empty]
+                assert s.execute_live(mut e)?.results == [.Command("INSERT 0 1")]
+                assert s.sync_live(mut e)? == .Idle
+                let .Rows { rows, .. } = observer.query_live(mut e, "SELECT * FROM t")?.results[0] else { fail NotFound {} }
+                assert rows == [[.Some("3")]]
+                assert observer.query_live(mut e, "DELETE FROM t")?.results == [.Command("DELETE 1")]
+            }
+        }
+    }
+}
+
+@tag("native")
+test "discard preserves the statement until Sync and suppresses Simple Query" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        assert s.query_live(mut e, "CREATE TABLE t(k bigint)")?.results == [.Command("CREATE TABLE")]
+        assert s.parse_live(mut e, "INSERT INTO t VALUES(1)")?.results == [.Empty]
+        assert s.resolve_live(mut e, .Some(0), .{ count: 1 })?.results == [.Failure(.{ code: "08P01" })]
+        let ignored = Reply { results: [], state: .Idle }
+        assert s.describe_portal(mut e)? == ignored
+        assert s.resolve_live(mut e, .None)? == ignored
+        assert s.close_live(mut e, false)? == ignored
+        assert s.query_live(mut e, "INSERT INTO t VALUES(2)")? == ignored
+        assert s.sync_live(mut e)? == .Idle
+        assert s.resolve_live(mut e, .Some(0))?.results == [.Empty]
+        assert s.execute_live(mut e)?.results == [.Command("INSERT 0 1")]
+        assert s.sync_live(mut e)? == .Idle
+        assert s.parse_live(mut e, "SELCT 1")?.results == [.Failure(.{ code: "42601", position: 1 })]
+        assert s.query_live(mut e, "DELETE FROM t")? == ignored
+        assert s.sync_live(mut e)? == .Idle
+        assert s.query_live(mut e, "DELETE FROM t")?.results == [.Command("DELETE 1")]
+    }
+}
