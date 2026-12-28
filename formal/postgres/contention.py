@@ -146,6 +146,37 @@ class Contention(unittest.TestCase):
                     a.execute("DROP INDEX ix")
             self.final(INITIAL)
 
+    def test_drop_index_rechecks_owner(self):
+        a, b, c = self.a, self.b, self.c
+
+        def waiting_on(table):
+            # Include both tables so a stale grant on t also fails the check.
+            locks = self.observer.execute(
+                "SELECT relation::regclass::text, mode, granted FROM pg_locks "
+                "WHERE pid=%s AND relation IN ('t'::regclass, 'u'::regclass)",
+                (b.info.backend_pid,),
+            )
+            self.assertEqual(locks.fetchall(), [(table, "AccessExclusiveLock", False)])
+
+        a.execute("CREATE TABLE t(v text); CREATE TABLE u(k bigint); CREATE INDEX ix ON t(v)")
+        a.execute("BEGIN; DROP INDEX ix; CREATE INDEX ix ON u(k)")
+        b.execute("BEGIN")
+        drop = self.waiting(b, "DROP INDEX ix", a)
+        waiting_on("t")
+        c.execute("BEGIN")
+        self.assertEqual(result(c, "SELECT * FROM u"), [])
+        self.finish(a)
+        self.edge(b, c, drop)
+        waiting_on("u")
+        self.assertEqual(result(c, "SELECT * FROM t"), [])
+        self.finish(c)
+        self.assertEqual(drop.result(), "DROP INDEX")
+        reader = self.waiting(c, "SELECT * FROM u", b)
+        self.finish(b)
+        self.assertEqual(reader.result(), [])
+        self.assertEqual(result(self.observer, "SELECT to_regclass('ix')"), [(None,)])
+        self.final(INITIAL)
+
     def test_queued_exclusive(self):
         lock, reader = self.reader_queue()
         self.finish(self.a)

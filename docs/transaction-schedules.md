@@ -1,6 +1,6 @@
 # トランザクション競合の再現手順
 
-[既存の分離レベル・ロック行列](../formal/postgres/isolation.py)を補う、PostgreSQL 18.7 の固定スケジュール46本です。[AEL の合格条件](../.ael/contention.k)と[実行する SQL](../formal/postgres/contention.py)を対応させています。
+[既存の分離レベル・ロック行列](../formal/postgres/isolation.py)を補う、PostgreSQL 18.7 の固定スケジュール47本です。[AEL の合格条件](../.ael/contention.k)と[実行する SQL](../formal/postgres/contention.py)を対応させています。
 
 ## 読み方
 
@@ -14,6 +14,7 @@
 | --- | --- |
 | `primary_name_after_drop` | A が表 `t` を作成中に、B も主キー付きで同名の表を作成します。B→A を確認し、C が別表の索引 `t_pkey` を削除・確定した後も B→A が続きます。A がロールバックすると B は `t_pkey` を主キー名に使えます。重複挿入は同じ制約名で `23505` になり、行は 1 件です。 |
 | `select_during_drop_index` | A が索引 `ix` を削除し、B の `SELECT * FROM ix` が A を待ちます。同名の表を確定すると 1 行、ロールバックすると `42809`、削除だけを確定すると `42P01`、別表の索引として再作成すると `42809` です。エラー位置はすべて 15 です。 |
+| `drop_index_rechecks_owner` | A が `t` の索引 `ix` を削除し、同名の索引を `u` に作成します。B の `DROP INDEX ix` が `t` で A を待つ間に C が `u` を読みます。A の確定後、B は `u` で C を待ち、`pg_locks` に B の `t` のロックは残らず、C は `t` を読めます。C の確定で B の削除が成功し、C が再び `u` を読むと B の確定まで待ちます。確定後に `ix` が消えたことを確認します。 |
 
 ## 待ち行列と SAVEPOINT
 
