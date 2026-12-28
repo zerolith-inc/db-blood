@@ -84,9 +84,43 @@ cancellation slots under the same open-file limit. The single_s3 server
 requires Linux support for `close_range` with `CLOSE_RANGE_UNSHARE` and
 `CLOSE_RANGE_CLOEXEC` and access to `/proc/thread-self/fd`.
 
+### Check the durability of a surviving writer
+
+Run as the operator with access to the private data directory. Match the
+profile and endpoint of the writer. The server may be running or stopped.
+
+```sh
+zerolith status --data-dir local-data
+zerolith status --profile single_s3 --data-dir writer --s3-port 9000 --bucket zdb
+```
+
+`committed` is the database position replayed through the local durable head.
+`wal_bytes` counts the current WAL file, including any `unconfirmed_bytes`
+beyond that head. Normal recovery may advance through a valid surviving tail.
+`run_bytes` counts the runs referenced by the current manifest. The command
+leaves the writer and archive unchanged. It requires space in `/tmp` for
+private local and external replay copies. A killed probe can leave its
+`zerolith-status-*` directory there.
+
+| Sample | Meaning |
+| --- | --- |
+| `selected=none external=none lag=none` | Local mode has no external coverage. |
+| `committed=5` with `selected=3 external=3 lag=2` | The selected archive replayed through position 3 on this history. Two later positions depend on the writer disk. |
+| `selected=3 external=unavailable lag=unknown` | Metadata was readable, but independent recovery or ancestry could not be verified. |
+| `selected=unknown external=unavailable lag=unknown` | The selector was missing, invalid or unreachable. |
+
+Exit 0 means a verified sample, including positive lag. Exit 1 means
+unavailable coverage or a failed local inspection. Retry if a concurrent
+commit, checkpoint or publication changed the sample. Exit 2 indicates
+invalid arguments. The check reads all selected dependencies and rechecks
+the selector. Keep the database ID separately for disaster recovery.
+
+### Restore after disk loss
+
 After losing the writer disk, fence the old writer before restoring. Use
 the saved database ID as `DB_ID`. The first command returns
-`selected POSITION TOKEN` from the published selector. Supply that exact
+`selected POSITION TOKEN` from the published selector. This metadata lookup
+can succeed even if a required object has disappeared. Supply that exact
 `TOKEN` to restore into a new empty directory.
 
 ```sh
