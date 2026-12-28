@@ -96,6 +96,7 @@ impl.Bind(ref.invariant("statement_view")) {
 
 impl.Bind(ref.invariant("atomic_batch")) {
     verified_by = [
+        impl.file("pkg/executor/origin_tests.blood", purpose = "Keep the OID allocator independent of transactional catalog changes across abort and restart."),
         impl.file("pkg/executor/publication_tests.blood", purpose = "Keep both parallel CREATE INDEX results after reopening, reject duplicate tables promptly and report branch retirement as rollback."),
         impl.file("pkg/transactions/allocation_tests.blood", purpose = "Keep private locator reservations disjoint from concurrent exclusive edits, including rollback and publication."),
         impl.file("pkg/executor/contention_tests.blood", purpose = "Compare SQL row waits, predicate rechecks, primary-key contention and reverse-order publication of distinct inserts through recovery."),
