@@ -398,6 +398,47 @@ def legacy_staging(root, files, points):
     compare("empty WAL", (result.returncode, result.stdout), (0, b"restored 10\n"))
 
 
+def dependency_staging(root, files, points):
+    # Even a matching object digest cannot override the manifest or head.
+    store = root / "dependencies"
+    refs = publication(store, files, points[12])
+    head, end = points[12]
+    target = root / "dependency-retry"
+    target.mkdir(mode=0o700)
+    old = json.loads(Path(__file__).with_name("vectors").joinpath("legacy_stores.json").read_text())[0]
+    legacy = bytes.fromhex(old["db/log-0/wal"])
+    last = refs[-1][0].read_bytes()
+    wal = files[WAL]
+    for label, index, data in [
+        ("legacy run", 3, legacy),
+        ("legacy last run", -1, legacy),
+        ("missing last run", -1, None),
+        ("short last run", -1, last[:-1]),
+        ("last run checksum", -1, last[:-1] + bytes([last[-1] ^ 1])),
+        ("selected WAL", 2, wal[:end - 1] + bytes([wal[end - 1] ^ 1]) + wal[end:]),
+    ]:
+        objects = refs.copy()
+        path = refs[index][0]
+        original = path.read_bytes()
+        if data is None:
+            path.unlink()
+        else:
+            path.write_bytes(data)
+            objects[index] = (path, hashlib.sha256(data[:end] if index == 2 else data).hexdigest())
+        before = contents(store)
+        refused(request(target, objects, 12, end))
+        compare("no staging for " + label, list(target.iterdir()), [])
+        compare("preserve " + label, contents(store), before)
+        path.write_bytes(original)
+    refused(request(target, refs, 11, end))
+    compare("no staging for wrong position", list(target.iterdir()), [])
+    result = subprocess.run(request(target, refs, 12, end), capture_output=True, timeout=10)
+    compare("retry original publication", (result.returncode, result.stdout), (0, b"restored 12\n"))
+    expected = files | {HEAD: head, WAL: wal[:end],
+                        Path("log2-1/lineage.v3"): restore_lineage(refs, 12, end)}
+    compare("retry installed bytes", contents(target / "db.v2"), expected)
+
+
 def host_faults(root, files, points):
     store = root / "objects"
     refs = publication(store, files, points[12])
@@ -482,6 +523,7 @@ if __name__ == "__main__":
         staged_lineage(root, files, points)
         legacy_staging(root, files, points)
         host_cases(root, files, points, plans)
+        dependency_staging(root, files, points)
         rejected = host_faults(root, files, points)
         print(f"Host restore: {len(plans)} schedules, {kills} process kills, {rejected} rejected publications.")
         print(f"ArchiveRestore: {len(plans)} TLC schedules, {kills} process kills, {damaged} damaged inputs, "
