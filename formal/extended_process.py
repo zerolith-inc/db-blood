@@ -24,8 +24,8 @@ def check(stage, actual, expected):
         raise AssertionError((stage, expected, actual))
 
 
-def execute(conn, sql, expected, state="IDLE"):
-    result = conn.exec_params(sql.encode(), None)
+def execute(conn, sql, expected, state="IDLE", *, values=None, types=None, formats=None):
+    result = conn.exec_params(sql.encode(), values, types, formats)
     if conn.status != pq.ConnStatus.OK:
         raise AssertionError((sql, "lost extended session", result.error_message))
     check(sql, local["response"](result), expected)
@@ -186,6 +186,100 @@ def rebind(exchange, observer):
                                   column("w", 25, -1, table=oid, number=3))
     exchange(parse + bind + portal + run + sync, parsed, bound, current,
              wire["row"](b"1", None, None), wire["complete"]("SELECT 1"), idle)
+
+
+def input_parameters(exchange, run, observer):
+    insert = "INSERT INTO vals VALUES($1,$2)"
+    by_key = "SELECT * FROM vals WHERE k=$1"
+    by_text = "SELECT * FROM vals WHERE v=$1"
+    query = "SELECT * FROM vals ORDER BY k"
+    literal = "猫'); DELETE FROM vals; -- $2"
+    added = {"tag": "INSERT 0 1"}
+    execute(observer, "CREATE TABLE vals(k bigint, v text)", {"tag": "CREATE TABLE"})
+    execute(observer, insert, added, values=[b"1", b""])
+    execute(observer, insert, added, values=[pack("!q", -(2**63)), None], types=[20, 25], formats=[1, 1])
+    execute(observer, insert, added, values=[None, b"null key"], formats=[1, 0])
+    execute(observer, "INSERT INTO vals VALUES($2,$1)", added,
+            values=[literal.encode(), b"0x2a"], types=[25, 0], formats=[1, 0])
+    execute(observer, "CREATE INDEX vals_key ON vals(k)", {"tag": "CREATE INDEX"})
+    rows = [[str(-(2**63)), None], ["1", ""], ["42", literal], [None, "null key"]]
+
+    def selected(data):
+        return dict(tag=f"SELECT {len(data)}", fields=FIELDS, rows=data)
+
+    oid = execute(observer, query, selected(rows)).ftable(0)
+    execute(observer, by_key, selected(rows[:1]), values=[pack("!q", -(2**63))], formats=[1])
+    execute(observer, by_text, selected(rows[1:2]), values=[b""], formats=[1])
+    execute(observer, by_text, selected(rows[2:3]), values=[literal.encode()], types=[25])
+    for sql in [by_text, by_key]:
+        execute(observer, sql, selected([]), values=[None])
+    execute(observer, by_key, {"error": "22P02"}, values=[b"bad"])
+    execute(observer, by_key, selected(rows[1:2]), values=[b"+01"])
+    execute(observer, "UPDATE vals SET v='same' WHERE k=$1", {"tag": "UPDATE 0"}, values=[b"0"])
+    execute(observer, "DELETE FROM vals WHERE v=$1", {"tag": "DELETE 0"}, values=[None])
+
+    def parse(sql, *oids):
+        return wire["message"](b"P", b"\0" + wire["string"](sql) + wire["vector"]("I", oids))
+
+    def bind(values, *inputs, outputs=()):
+        return wire["bind"]("", "", values, inputs, outputs)
+
+    parsed, bound, params = wire["PARSED"], wire["BOUND"], wire["parameters"]
+    row, complete, no_data = wire["row"], wire["complete"], wire["NO_DATA"]
+    statement, fetch, sync = wire["describe"](b"S", ""), wire["execute"](""), wire["message"](b"S")
+    idle, active, failed = (b"Z", b"I"), (b"Z", b"T"), (b"Z", b"E")
+    columns = frames["columns"](oid)
+    one = complete("SELECT 1")
+    for sql, types, error in [
+        (insert, (25, 25), [b"C42804", b"P25"]),
+        (by_key, (25,), [b"C42883", b"P27"]),
+        (by_text, (20,), [b"C42883", b"P27"]),
+        (by_key.replace("$1", "$0"), (), [b"C42P02", b"P28"]),
+        (by_key.replace("$1", "$2"), (), [b"C42P18"]),
+        (insert.replace("$2", "$1"), (), [b"C42P08", b"P28"]),
+    ]:
+        exchange(parse(sql, *types) + statement + sync, (b"E", error), idle)
+        exchange(statement + sync, (b"E", [b"C26000"]), idle)
+
+    exchange(parse(insert, 0, 25) + statement + sync, parsed, params(20, 25), no_data, idle)
+    for values, formats, error in [
+        ([None], (), b"C08P01"),
+        ([None, None], (1, 0, 1), b"C08P01"),
+        ([None, None], (2,), b"C22023"),
+        ([b"", None], (), b"C22P02"),
+        ([b"9223372036854775808", None], (0,), b"C22003"),
+        ([b"1234567", None], (1,), b"C08P01"),
+        ([b"123456789", None], (1,), b"C22P03"),
+        ([None, b"a\0b"], (0,), b"C22021"),
+        ([None, b"\xff"], (1,), b"C22021"),
+    ]:
+        exchange(bind(values, *formats) + fetch + sync, (b"E", [error]), idle)
+    exchange(statement + sync, params(20, 25), no_data, idle)
+    write = bind([pack("!q", 7), b"private"], 1) + fetch
+    bad = bind([b"bad", b""])
+    exchange(write + bad + run("DELETE FROM vals") + sync,
+             bound, complete("INSERT 0 1"), (b"E", [b"C22P02"]), idle)
+    execute(observer, query, selected(rows))
+    exchange(run("BEGIN") + sync, parsed, bound, no_data, complete("BEGIN"), active)
+    exchange(parse(insert) + write + sync, parsed, bound, complete("INSERT 0 1"), active)
+    exchange(bad + run("ROLLBACK") + sync, (b"E", [b"C22P02"]), failed)
+    exchange(run("ROLLBACK") + sync, parsed, bound, no_data, complete("ROLLBACK"), idle)
+    execute(observer, query, selected(rows))
+
+    exchange(parse(by_key) + statement + sync, parsed, params(20), columns, idle)
+    exchange(bind([b"42"]) + fetch + sync, bound, row(b"42", literal.encode()), one, idle)
+    exchange(bind([pack("!q", 1)], 1, outputs=(1,)) + fetch + sync,
+             bound, row(pack("!q", 1), b""), one, idle)
+    exchange(run("BEGIN") + sync, parsed, bound, no_data, complete("BEGIN"), active)
+    exchange(parse(by_text) + bind([literal.encode()]) + sync, parsed, bound, active)
+    exchange(parse(by_key, 20) + statement + fetch + sync,
+             parsed, params(20), columns, row(b"42", literal.encode()), one, active)
+    exchange(bind([b"1"]) + fetch + sync, bound, row(b"1", b""), one, active)
+    exchange(parse(by_key, 25) + fetch + sync, (b"E", [b"C42883", b"P27"]), failed)
+    exchange(statement + sync, (b"E", [b"C26000"]), failed)
+    exchange(run("ROLLBACK") + sync, parsed, bound, no_data, complete("ROLLBACK"), idle)
+    exchange(parse(insert) + bind([b"7", b"retry"]) + fetch + sync, parsed, bound, complete("INSERT 0 1"), idle)
+    execute(observer, query, selected(rows[:2] + [["7", "retry"]] + rows[2:]))
 
 
 def portal_lifetime(exchange, observer):
@@ -389,6 +483,7 @@ def transcript(conn, observer, oid):
         bind_casts(exchange, run, observer)
         rebind(exchange, observer)
         result_formats(exchange, run, observer)
+        input_parameters(exchange, run, observer)
         portal_lifetime(exchange, observer)
         conn.finish()
         check("after Terminate", reader.read(1), b"")
