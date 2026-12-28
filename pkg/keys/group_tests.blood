@@ -10,7 +10,7 @@ priv fn scan(index: std.BTreeMap<Vec<u8>, i32>, bounds: Group) -> Vec<i32> {
     ids
 }
 
-test "the PostgreSQL k_order example retains duplicates and excludes whole endpoint groups" {
+priv fn example() -> (Vec<Column>, Vec<Vec<Value>>) {
     // docs/key-order.md: n ASC, b DESC NULLS LAST, id ASC.
     let columns: Vec<Column> = [
         .{ kind: .Int2 }, .{ kind: .Bytea, desc: true, nulls: .Last }, .{ kind: .Int4 },
@@ -27,6 +27,11 @@ test "the PostgreSQL k_order example retains duplicates and excludes whole endpo
         [.Int2(0), .Bytea([0]), .Int4(9)],
         [.Int2(32767), .Bytea([]), .Int4(10)],
     ]
+    (columns, rows)
+}
+
+test "the PostgreSQL k_order example retains duplicates and excludes whole endpoint groups" {
+    let (columns, rows) = example()
     let index: std.BTreeMap<Vec<u8>, i32> = std.BTreeMap.new()
     for row in rows {
         let key = encode(columns, row)?
@@ -74,4 +79,52 @@ test "a complete leading tuple bounds every suffix including FF and leaves it un
     let n = group(columns, [.Int2(32767)])?
     assert n.upper == .Some([2])
     assert encode(columns, [.Null, .Null])? < n.lower
+}
+
+priv fn stored_ids(db: branches.Database, reader: u64, columns: Vec<Column>, bounds: Group)
+    -> Vec<i32> fails { Error, branches.Error } {
+    let ids: Vec<i32> = []
+    for row in db.scan(reader, bounds.lower, bounds.upper)? {
+        let tuple = decode(columns, row.key)?
+        if tuple.size != row.key.len() { fail Error.Corrupt }
+        let .Int4(id) = tuple.values[2] else { fail Error.Corrupt }
+        ids.push(id)
+    }
+    ids
+}
+
+@tag("live")
+test "the k_order interval survives WAL replay, checkpoint and shadowed entry collection" {
+    provide { std.sys.Host, commit.Silent } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("runs")?
+        std.sys.Fs.make_dir_all(path)?
+        let (columns, rows) = example()
+        let entries: Vec<types.Change> = []
+        for row in rows {
+            entries.push(.{ key: encode(columns, row)?, value: .Some([]) })
+        }
+        for step in 0..3u64 {
+            let mode: commit.Mode = if step == 0 { .Create } else { .Recover }
+            let db = branches.Database.open(path, mode, .{ bytes: [1; 16] }, .{ bytes: [2; 16] })?
+            defer branches.Database.close(move db)
+            if step == 0 {
+                let old = encode(columns, [.Int2(0), .Bytea([0]), .Int4(11)])?
+                let _ = db.apply(1, .Write { branch: 0, changes: [.{ key: old.clone(), value: .Some([]) }] })?
+                entries.push(.{ key: old, value: .None })
+                let _ = db.apply(2, .Write { branch: 0, changes: entries.clone() })?
+            }
+            let reader = db.acquire(90000, .Branch { id: 0, at: .Head })?
+            assert stored_ids(db, reader, columns, group(columns, [])?)? == [2, 3, 7, 6, 5, 9, 4, 8, 10, 1]
+            assert stored_ids(db, reader, columns, group(columns, [.Int2(0)])?)? == [7, 6, 5, 9, 4, 8]
+            assert stored_ids(db, reader, columns, group(columns, [.Int2(0), .Bytea([0])])?)? == [5, 9]
+            let endpoint = group(columns, [.Int2(0), .Bytea([0, 0])])?
+            let .Some(lower) = endpoint.upper else { fail Error.InvalidKey }
+            let stop = group(columns, [.Int2(0), .Null])?
+            assert stored_ids(db, reader, columns, .{ lower, upper: .Some(stop.lower) })? == [5, 9, 4]
+            db.finish(reader)?
+            if step == 1 { let _ = db.apply(90000, .Checkpoint)? }
+        }
+    }
 }
