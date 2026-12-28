@@ -91,6 +91,7 @@ ael.Flow("portal_cases") {
         "Use libpq 18.7 exec_params with no parameters and unnamed text portals on the local SQL subset. Compare single-statement DDL, DML and SELECT with PostgreSQL. Flush before Execute and Sync separately. Check publication from a second connection and error recovery on the first.",
         "Describe the same statement and multiple portals with text, binary and mixed formats. Compare direct and computed columns, empty and NULL values, NoData and zero-field responses.",
         "On both servers fetch an unnamed three-row SELECT through Flush in batches of 2+1, 2+2 and 1+0. Check exact-limit suspension, per-Execute tags, implicit expiry, early Close, recovery and reuse. Across explicit Sync, preserve a binary parameter and mixed results through concurrent update and delete, Parse replacement and repeated Describe. In Blood check one scan and deny expired resumes with or without remaining rows.",
+        "On both servers interleave two named SELECTs bound across an update with different parameters and formats. Suspend an unnamed sibling, replace the source and one suspended portal by name, then check independent positions, duplicate Bind, failed resume, rollback and retry. On Blood expire a branch with two suspended portals and deny both the next row and the final probe.",
         "Read rows 1,2,3 in batches 2+1 and 2+2, then with no limit. Read through Flush before sending another request. Check the final tag and absence of unsolicited descriptions or ReadyForQuery.",
         "Interleave bound results, rebind after Close, replace unnamed objects and reuse a statement name while the previous plan is suspended. Repeat across Sync, Simple Query, savepoint rollback, release and transaction end.",
         "Observe INSERT RETURNING effects after early Close and completion. Flush a successful write before a duplicate error, discard queued work through Sync and inspect the recovered session."
@@ -107,6 +108,7 @@ impl.Bind(ref.flow("portal_cases")) {
         impl.file("formal/PortalError.cfg", purpose = "Check failed portal responses and distinguish a stale transaction end from a new recovery Bind."),
         impl.file("formal/PortalView.tla", purpose = "One SELECT portal, two external commits and two private writes in either order, unlimited Execute and replacement."),
         impl.file("formal/PortalView.cfg", purpose = "Check both snapshot boundaries, descriptor lifetime and reader release."),
+        impl.file("pkg/executor/named_fetch_tests.blood", purpose = "Check independent scans and branch admission for two suspended named results."),
         impl.file("pkg/executor/history_fetch_tests.blood", purpose = "Reject retired historical targets at all three batch boundaries and check executor SET recovery."),
         impl.file("pkg/executor/history_portal_tests.blood", purpose = "Exercise historical portal identity, cut ownership and PostgreSQL 18.7 read-only error stages through recovery."),
         impl.file("pkg/executor/portal_tests.blood", purpose = "Check scan timing and deny first and drained Execute after branch expiry."),

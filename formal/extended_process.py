@@ -610,6 +610,47 @@ def fetch_portal(exchange, run, observer):
              parsed, bound, row(str(oid).encode()), suspended, zero, idle)
 
 
+def named_fetch(exchange, observer):
+    parse, bind, describe, fetch, close = (wire[k] for k in ("parse", "bind", "describe", "execute", "close"))
+    parsed, bound, suspended, closed = (wire[k] for k in ("PARSED", "BOUND", "SUSPENDED", "CLOSED"))
+    message, row, complete, column = (wire[k] for k in ("message", "row", "complete", "column"))
+    sync, flush = message(b"S"), message(b"H")
+    idle, active, failed = ((b"Z", code) for code in (b"I", b"T", b"E"))
+    sql = "SELECT * FROM pages ORDER BY k"
+    execute(observer, "CREATE TABLE pages(k bigint PRIMARY KEY, v text)", {"tag": "CREATE TABLE"})
+    execute(observer, "INSERT INTO pages VALUES(5,'x'),(2,'y'),(1,'x'),(4,'y'),(3,'x')", {"tag": "INSERT 0 5"})
+    oid = execute(observer, sql, dict(tag="SELECT 5", fields=FIELDS,
+                  rows=[["1", "x"], ["2", "y"], ["3", "x"], ["4", "y"], ["5", "x"]])).ftable(0)
+    mixed = wire["description"](column("k", 20, 8, fmt=1, table=oid, number=1),
+                                column("v", 25, -1, table=oid, number=2))
+    text = frames["columns"](oid)
+    a, b = "page", "other"
+    left, right = fetch(a, 1), fetch(b, 1)
+    exchange(message(b"Q", wire["string"]("BEGIN")), complete("BEGIN"), active)
+    exchange(parse(a, "SELECT * FROM pages WHERE v=$1 ORDER BY k")
+             + bind(a, a, [b"x"], inputs=[1], outputs=[1, 0]) + flush, parsed, bound)
+    execute(observer, "UPDATE pages SET v='y' WHERE k=3", {"tag": "UPDATE 1"})
+    exchange(bind(b, a, [b"y"]) + sync, bound, active)
+    execute(observer, "DELETE FROM pages WHERE k=4", {"tag": "DELETE 1"})
+    exchange(left + right + flush, row(pack("!q", 1), b"x"), suspended, row(b"2", b"y"), suspended)
+    # Both suspended plans keep their own version of row 3 after source replacement.
+    exchange(close(b"S", a) + parse(a, sql) + bind("", a) + fetch("", 2) + sync,
+             closed, parsed, bound, row(b"1", b"x"), row(b"2", b"y"), suspended, active)
+    exchange(describe(b"P", b) + describe(b"P", a) + right + left + sync, text, mixed,
+             row(b"3", b"y"), suspended, row(pack("!q", 3), b"x"), suspended, active)
+    # Replace only the first portal. Neither remaining position may move.
+    exchange(close(b"P", a) + bind(a, a) + describe(b"P", a) + left + right + flush,
+             closed, bound, text, row(b"1", b"x"), suspended, row(b"4", b"y"), suspended)
+    exchange(fetch("") + fetch(b) + sync,
+             row(b"3", b"y"), row(b"5", b"x"), complete("SELECT 2"), complete("SELECT 0"), active)
+    exchange(bind(a, a) + left + close(b"S", a) + sync, (b"E", [b"C42P03"]), failed)
+    exchange(left + sync, (b"E", [b"C25P02"]), failed)
+    exchange(message(b"Q", wire["string"]("ROLLBACK")), complete("ROLLBACK"), idle)
+    exchange(left + sync, (b"E", [b"C34000"]), idle)
+    exchange(bind(a, a) + left + fetch(a) + sync, bound, row(b"1", b"x"), suspended,
+             row(b"2", b"y"), row(b"3", b"y"), row(b"5", b"x"), complete("SELECT 3"), idle)
+
+
 def transcript(conn, observer, oid):
     # Split Describe / Execute / Sync with Flush. Reading the next response
     # also detects a premature ReadyForQuery or duplicate RowDescription.
@@ -664,6 +705,7 @@ def transcript(conn, observer, oid):
         failed_portal(exchange, run, observer)
         mixed_settings(exchange, run)
         fetch_portal(exchange, run, observer)
+        named_fetch(exchange, observer)
         portal_lifetime(exchange, observer)
         conn.finish()
         check("after Terminate", reader.read(1), b"")
