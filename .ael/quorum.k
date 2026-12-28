@@ -24,6 +24,7 @@ ael.Flow("replicated_quorum_cases") {
         "Start empty on main. Submit A and B in order on leader 1, then C on replacement 2. Use separate append-only effects so the ordered identities remain visible. Repeat with a fork, its retention pin and a child commit. Pause object uploads.",
         "Stop at each replica synchronization, at majority agreement, after atomic publication and after sending success. Delay or drop replies. A single durable copy cannot justify success. Two distinct durable votes for the same ordered batch under current authority suffice for durability. Require publication before success.",
         "Isolate 1. Delay old requests and duplicate votes across the election, including after process restart. A replica that persisted a higher epoch must reject older writes. A single reachable member must never authorize success or a fresh read. Do not count S3, cached votes or retransmissions as extra replicas.",
+        "Through SQL on 1 and 3, commit two rows, leave a third private and close. Reopen on 2 and 3 with member 2 empty, then restart the same pair. Read exactly the committed rows both times. Separately keep the old SQL engine alive after losing 3. Once 2 and 3 acknowledge a new value, refuse a fresh read on 1 before any failed commit, reject its staged commit and return no completed result for either request.",
         "On 1 and 3 sync AB after publishing A. For publish and fresh, hold the matching challenge response across isolation of 1 and publication of ABC by 2 and 3. The matching response alone must not publish B or authorize a read. Reject a delayed decision request on 3. Separately hold the completed reply: verify 3 has durably published the exact boundary before delivery, allow only that result to arrive and refuse reuse on a new request.",
         "Hold the actual request for fresh or publish after its matching probe. Kill 1, elect 2 with the restarted 1 and publish ABC without 3. Deliver the old request to isolated 3, still in its original epoch. Require explicit refusal and no publication. Also cut the live pair before the decision without killing either member. Require a single-use, synchronous rendezvous with the waiting leader at authorization. A delayed packet alone cannot establish reachability.",
         "Before dispatching a new publication persist uncertainty on the leader. After 3 decides AB with 1 or AC with 2, lose the response or kill and reopen the leader. Stop 3 and synchronize the third member. Refuse fresh reads of A even after restart until the current pair reestablishes publication. Require the full result on retry and after restart. Preserve fresh A while B is still tentative before dispatch.",
@@ -44,6 +45,7 @@ ael.Flow("replicated_quorum_cases") {
 
 impl.Bind(ref.flow("replicated_quorum_cases")) {
     verified_by = [
+        impl.file("replicated_sql_tests.blood", purpose = "Exercise SQL commit, rollback, fork, publication cuts and promotion on independently persisted Blood members in one process."),
         impl.file("formal/Quorum.tla", purpose = "Interleave two old batches, durable promises, one election, prefix adoption, a new batch, rejoin, partitions, publication, success and live reads."),
         impl.file("formal/PeerDecision.tla", purpose = "Interleave the matching probe and decision with isolation of either voter, delivery, loss, restart and publication on the surviving pair."),
         impl.file("formal/PeerDecision.cfg", purpose = "Require publication before success and forbid decisions or changed replies after the cut."),
@@ -58,6 +60,7 @@ impl.Bind(ref.flow("replicated_quorum_cases")) {
 
 impl.Bind(ref.invariant("replicated_prefix")) {
     verified_by = [
+        impl.file("replicated_sql_tests.blood", purpose = "Recover a child batch from the intersecting member before and after publication and recover an insert after a simulated disk crash."),
         impl.file("formal/PeerDecision.tla", purpose = "Separate the current peer's publication and read decisions from the arrival of packets at the old leader."),
         impl.file("quorumcheck.blood", purpose = "Observe the deciding member's publication independently of the leader and transport only the decided result."),
         impl.file("formal/ReplicatedPrefix.lean", purpose = "Prefer the newer accepted epoch, preserve comparable same-epoch inputs and exclude equal-length conflicts from prefix agreement."),
