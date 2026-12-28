@@ -1,6 +1,7 @@
-"""Exercise an authenticated libpq startup on a disposable loopback server."""
+"""Exercise authenticated libpq and pgJDBC startup on a disposable loopback server."""
 import os
 from pathlib import Path
+import runpy
 import secrets
 import socket
 import subprocess
@@ -15,12 +16,50 @@ def check(label, actual, expected):
         raise AssertionError(f"{label}: expected {expected!r}, got {actual!r}")
 
 
+def jdbc_startup(port, passfile):
+    # Check status ordering and suppression independently of the driver's cache.
+    frames = runpy.run_path(str(Path(__file__).with_name("simple_frames.py")))
+    with psycopg.connect(host="127.0.0.1", port=port, dbname="main", user="postgres",
+                         sslmode="disable", gssencmode="disable", require_auth="scram-sha-256",
+                         passfile=str(passfile), connect_timeout=5, max_protocol_version="3.0",
+                         application_name="first", autocommit=True) as db:
+        check("fresh application_name", db.info.parameter_status("application_name"), "first")
+        reply = subprocess.check_output(["jdbc-startup", str(port)], text=True, timeout=20,
+                                        env=dict(os.environ, PGPASSFILE=str(passfile)))
+        check("pgJDBC startup", reply.splitlines(), [
+            "42.7.8", "server_version=18.7", "client_encoding=UTF8", "DateStyle=ISO, MDY",
+            "TimeZone=UTC", "application_name=PostgreSQL JDBC Driver", "IDLE",
+        ])
+
+        with socket.socket(fileno=os.dup(db.pgconn.socket)) as sock, sock.makefile("rb") as reader:
+            sock.settimeout(5)
+            for sql, changed in [
+                ("SET application_name = 'first'", None),
+                ("SET application_name = 'PostgreSQL JDBC Driver'", "PostgreSQL JDBC Driver"),
+                ("SET application_name TO 'a''猫'", r"a'\xe7\x8c\xab"),
+                ("SET application_name TO 'a''猫'", None),
+                ("SET application_name = ''", ""),
+            ]:
+                sock.sendall(frames["message"](b"Q", frames["string"](sql)))
+                check(sql, frames["receive"](reader), frames["complete"]("SET"))
+                if changed is not None:
+                    status = frames["string"]("application_name") + frames["string"](changed)
+                    check(sql, frames["receive"](reader), (b"S", status))
+                check(sql, frames["receive"](reader), (b"Z", b"I"))
+
+
 def session(work, port):
     password = secrets.token_hex(32)
     with psycopg.connect(host=str(work), port=port, dbname="postgres", user="postgres",
                          autocommit=True) as admin:
         admin.execute("CREATE ROLE startup LOGIN")
         admin.pgconn.change_password(b"startup", password.encode())
+        admin.execute("CREATE DATABASE main")
+        jdbc_password = secrets.token_hex(32)
+        admin.pgconn.change_password(b"postgres", jdbc_password.encode())
+        passfile = work / "pgpass"
+        passfile.touch(mode=0o600)
+        passfile.write_text(f"127.0.0.1:{port}:main:postgres:{jdbc_password}\n")
 
     with psycopg.connect(
         host="127.0.0.1", port=port, dbname="postgres", user="startup", password=password,
@@ -51,6 +90,8 @@ def session(work, port):
         db.execute("COMMIT")
         check("COMMIT", info.transaction_status, TransactionStatus.IDLE)
 
+    jdbc_startup(port, passfile)
+
 
 def run(work):
     # Keep inherited libpq connection settings away from both local connections.
@@ -62,6 +103,7 @@ def run(work):
                     "--auth-local=trust", "--auth-host=reject"], check=True, stdout=subprocess.DEVNULL)
     (data / "pg_hba.conf").write_text(
         "local postgres postgres trust\n"
+        "hostnossl main postgres 127.0.0.1/32 scram-sha-256\n"
         "hostssl postgres startup 127.0.0.1/32 scram-sha-256\n"
     )
     subprocess.run(["openssl", "req", "-quiet", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
@@ -85,3 +127,4 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="zdb-startup.", dir="/tmp") as directory:
         run(Path(directory))
     print("PostgreSQL startup: TLS, SCRAM-SHA-256, SELECT and session state matched.")
+    print("PostgreSQL 18.7: pgJDBC startup and application_name changes matched.")

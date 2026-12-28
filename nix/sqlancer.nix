@@ -13,6 +13,9 @@ let
     })
     (maven "com/beust/jcommander/1.82/jcommander-1.82"
       "sha256-3urBV8jeaCKHjYXQx7yEZ6GcyEhNN3iPeATwOd3igLE=")
+    jdbcClasspath
+  ];
+  jdbcClasspath = lib.concatStringsSep ":" [
     (maven "org/postgresql/postgresql/42.7.8/postgresql-42.7.8"
       "sha256-KjKp3LxC1npQrToN5e/RAsjSvkZyAEXyy9ZonxYKt8c=")
     (maven "com/kohlschutter/junixsocket/junixsocket-common/2.10.1/junixsocket-common-2.10.1"
@@ -25,6 +28,11 @@ runCommand "sqlancer-postgres-${version}" {
   nativeBuildInputs = [ jdk21_headless makeWrapper ];
 } ''
   mkdir -p "$out/classes"
+  cp ${../formal/postgres/JdbcStartup.java} JdbcStartup.java
+  javac -cp "${jdbcClasspath}" -d "$out/classes" JdbcStartup.java
+  makeWrapper ${jdk21_headless}/bin/java "$out/bin/jdbc-startup" \
+    --add-flags "-ea -Duser.timezone=UTC -cp $out/classes:${jdbcClasspath} JdbcStartup"
+
   cp ${./SqlancerCheck.java} SqlancerCheck.java
   javac -cp "${classpath}" -d "$out/classes" SqlancerCheck.java
   makeWrapper ${jdk21_headless}/bin/java "$out/bin/sqlancer-postgres" \
