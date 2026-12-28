@@ -4,18 +4,20 @@ EXTENDS TLC
 \* One foreground slot. A and B can submit again after every finish.
 \* One eligible work request, one optional cancellation of that waiter
 \* and one optional recovery. Admission.tla covers expiry and resumption.
-A == {"A1", "A2"}
+\* A's historical reader shares its source's turn. A separate work
+\* session stays blocked on a lock until its optional deadline passes.
+A == {"A1", "A2", "history:A"}
 B == {"B"}
 Sessions == A \cup B
 Branch(s) == IF s \in A THEN A ELSE IF s \in B THEN B ELSE {}
 
-VARIABLES queued, active, last, work, recovery
-vars == <<queued, active, last, work, recovery>>
+VARIABLES queued, active, last, work, recovery, waiter
+vars == <<queued, active, last, work, recovery, waiter>>
 Init == /\ queued = {} /\ active = "" /\ last = ""
-        /\ work = "waiting" /\ recovery = "idle"
+        /\ work = "waiting" /\ recovery = "idle" /\ waiter = "blocked"
 
 Arrive == /\ \E s \in Sessions \ (queued \cup {active}) : queued' = queued \cup {s}
-          /\ UNCHANGED <<active, last, work, recovery>>
+          /\ UNCHANGED <<active, last, work, recovery, waiter>>
 
 \* Prefer a different branch, even when the previous winner has a
 \* second session waiting. Either branch may take the first grant.
@@ -24,30 +26,33 @@ StartProtected ==
     /\ \E s \in queued :
         /\ Branch(s) # Branch(last) \/ queued \subseteq Branch(last)
         /\ active' = s /\ last' = s /\ queued' = queued \ {s}
-    /\ UNCHANGED <<work, recovery>>
+    /\ UNCHANGED <<work, recovery, waiter>>
 
 StartWork == /\ queued = {} /\ active = "" /\ work = "waiting"
              /\ active' = "work" /\ work' = "running"
-             /\ UNCHANGED <<queued, last, recovery>>
+             /\ UNCHANGED <<queued, last, recovery, waiter>>
 Finish == /\ active # "" /\ active' = ""
           /\ work' = IF active = "work" THEN "done" ELSE work
-          /\ UNCHANGED <<queued, last, recovery>>
+          /\ UNCHANGED <<queued, last, recovery, waiter>>
 
 RequestCancellation == /\ work = "waiting" /\ work' = "cancelling"
-                       /\ UNCHANGED <<queued, active, last, recovery>>
+                       /\ UNCHANGED <<queued, active, last, recovery, waiter>>
 Cancel == /\ work = "cancelling" /\ work' = "cancelled"
-          /\ UNCHANGED <<queued, active, last, recovery>>
+          /\ UNCHANGED <<queued, active, last, recovery, waiter>>
 RequestRecovery == /\ recovery = "idle" /\ recovery' = "waiting"
-                   /\ UNCHANGED <<queued, active, last, work>>
+                   /\ UNCHANGED <<queued, active, last, work, waiter>>
 Recover == /\ recovery = "waiting" /\ recovery' = "done"
-           /\ UNCHANGED <<queued, active, last, work>>
+           /\ UNCHANGED <<queued, active, last, work, waiter>>
 
 Foreground == StartProtected \/ StartWork \/ Finish
-Next == Arrive \/ RequestCancellation \/ RequestRecovery \/ Foreground \/ Cancel \/ Recover
+Expire == /\ waiter = "blocked" /\ waiter' = "expired" /\ UNCHANGED <<queued, active, last, work, recovery>>
+Deny == /\ waiter = "expired" /\ waiter' = "denied" /\ UNCHANGED <<queued, active, last, work, recovery>>
+Next == Arrive \/ RequestCancellation \/ RequestRecovery \/ Foreground \/ Cancel \/ Recover \/ Expire \/ Deny
 \* Assume service, never fairness for a particular branch or session.
-Spec == Init /\ [][Next]_vars /\ WF_vars(Foreground) /\ WF_vars(Cancel \/ Recover)
+Spec == Init /\ [][Next]_vars /\ WF_vars(Foreground) /\ WF_vars(Cancel \/ Recover \/ Deny)
 
 Reserve ==
+    /\ (waiter = "expired" => ENABLED Deny)
     /\ (recovery = "waiting" => ENABLED Recover)
     /\ (work = "cancelling" => ENABLED Cancel)
     /\ (active = "" /\ queued = {} /\ work = "waiting" => ENABLED StartWork)
@@ -65,6 +70,7 @@ FairShare == [][
 ]_vars
 
 Progress ==
+    /\ (waiter = "expired" ~> waiter = "denied")
     /\ (active # "" ~> active = "")
     /\ (\A b \in {A, B} : (queued \cap b # {} /\ active \notin b) ~> active \in b)
     /\ (work = "cancelling" ~> work = "cancelled")
@@ -72,6 +78,7 @@ Progress ==
     /\ (<>[](queued = {}) => <>(work \in {"done", "cancelled"}))
 
 Cases == [][
+    /\ (queued # {} /\ active \in Sessions /\ waiter = "expired" /\ waiter' = "denied") => PrintT("busy expiry")
     /\ (queued = Sessions /\ work = "waiting" /\ last # "" /\ active' \in Sessions)
         => PrintT(<<last, active'>>)
     /\ (last # "" /\ active = "" /\ active' = "work") => PrintT("spare work")

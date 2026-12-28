@@ -66,6 +66,7 @@ for model in BranchProtection ProtectedAdmission Visibility Transaction Allocati
 done
 
 for witness in '<<"A1", "B">>' '<<"A2", "B">>' '<<"B", "A1">>' '<<"B", "A2">>' \
+    '<<"history:A", "B">>' '<<"B", "history:A">>' '"busy expiry"' \
     '"spare work"' '"busy recovery"' '"busy cancellation"'; do
     grep -Fxq "$witness" "$work/ProtectedAdmission.log" || {
         echo "Missing ProtectedAdmission witness: $witness" >&2
