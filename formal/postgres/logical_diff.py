@@ -4,6 +4,7 @@ Each side starts at a copy of the same committed database. Verify normalized
 changes only. The caller must check endpoint identities, cuts and pagination
 before passing a complete candidate to verify(). Never execute candidate SQL.
 """
+from collections import Counter
 from contextlib import ExitStack
 import json
 import os
@@ -27,7 +28,7 @@ def fixtures():
         cases[case] = (json.loads(seed), json.loads(left), json.loads(right))
         expected[case] = json.loads(changes)
     required = {"demo", "divergent", "edits", "created", "replacement", "created_bag",
-                "primary_name", "moved_index", "added_primary", "index_to_bag", "added_primary_row"}
+                "primary_name", "moved_index", "added_primary", "index_to_bag", "added_primary_row", "same_first"}
     if missing := required - cases.keys():
         raise ValueError(f"missing logical diff cases: {missing}")
     return cases, expected
@@ -82,7 +83,9 @@ def snapshot(conn, inherited, case, side):
         WHERE schemaname = 'public' ORDER BY tablename, indexname
     """).fetchall()
     tables = sorted({name for name, *_ in columns})
-    rows = {name: conn.execute(SQL("SELECT * FROM {} ORDER BY 1").format(Identifier(name))).fetchall()
+    # The order of tied rows is unspecified. Compare complete rows with
+    # multiplicity here. verify() separately checks the ordered edit stream.
+    rows = {name: Counter(conn.execute(SQL("SELECT * FROM {}").format(Identifier(name))))
             for name in tables}
     duplicate = duplicate_key(conn) if case in ("primary_name", "added_primary") and side == "right" else None
     return dict(columns=columns, indexes=indexes, rows=rows, origins=origins, duplicate=duplicate)
@@ -240,6 +243,8 @@ def replay_controls(case, base, views):
         ]
     elif case == "index_to_bag":
         bad_images = [("old count", [*right[:2], ["count", "bag", [None], 1, 1]])]
+    elif case == "same_first":
+        bad_views = [("right", "rows", [*right[:2], ["count", "t", ["x", 3], 0, 1]])]
     elif case == "added_primary_row":
         bad_views = [("right", "rows", [right[0], ["count", "t", ["ok", 2], 0, 1]])]
         bad_images = [("old count", [right[0], ["count", "t", ["ok", 1], 1, 1]])]
