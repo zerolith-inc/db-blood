@@ -33,6 +33,10 @@ priv fn analyzing(phase: Phase) -> bool {
     phase is .Parse || phase is .Describe || phase is .Bind(_)
 }
 
+priv fn ends_block(stmt: parser.Statement) -> bool {
+    stmt is .Rollback || stmt is .Commit
+}
+
 priv struct Pending {
     phase: Phase = .Simple,
     sql: str, statements: Vec<parser.Located>, path: Option<Path>, at: u64,
@@ -41,9 +45,11 @@ priv struct Pending {
 
 priv struct Prepared { batch: Pending, description: Output }
 
-// Bind owns the batch independently of its source. Execute transfers it
-// once to run (or its waiting continuation), leaving metadata for Describe.
-priv struct Portal { batch: Option<Pending>, description: Output }
+// An empty query (also a Bind that failed before setting the command tag)
+// can return EmptyQueryResponse repeatedly. Execution and transaction abort
+// consume a nonempty batch but leave its descriptor for Describe.
+priv enum Execution { Empty, Ready(Pending), Finished }
+priv struct Portal { execution: Execution, description: Output }
 
 pub struct Session {
     priv branch: u64,
@@ -97,6 +103,12 @@ priv fn reject(mut s: Session, mut e: transactions.Engine) fails { transactions.
     if s.state is .Idle { abort_unit(mut s, mut e)? }
     else if s.state is .InTrans {
         e.reject(s.tx)?
+        // Only the transition into a failed block invalidates existing plans.
+        // A subsequent Bind in that block can prepare a real recovery command.
+        if std.mem.replace(mut s.portal, .None) is .Some(portal) {
+            if portal.execution is .Ready(_) { portal.execution = .Finished }
+            s.portal = .Some(move portal)
+        }
         s.state = .InError
     }
 }
@@ -162,6 +174,15 @@ pub fn Session.resolve_live(mut s: Session, mut e: transactions.Engine, formats:
     }
     let batch = plan.batch.clone()
     batch.phase = match formats { .None => .Describe, .Some(count) => .Bind(count) }
+    if formats.is_some() {
+        // Lookup and failed-block checks precede replacement. Planning
+        // (including a possible lock wait) runs with the new portal in place.
+        if s.state == .InError && (batch.statements.is_empty() || !ends_block(batch.statements[0].statement)) {
+            return s.protocol_error(mut e, "25P02")?
+        }
+        drop_portal(mut s, mut e)?
+        s.portal = .Some(.{ execution: .Empty, description: .Empty })
+    }
     run(mut s, mut e, .None, batch)?
 }
 
@@ -195,12 +216,11 @@ pub fn Session.execute_live(mut s: Session, mut e: transactions.Engine) -> Reply
     bind(mut s, e)?
     if s.pending.is_some() { fail transactions.Error.Invalid }
     let .Some(portal) = std.mem.replace(mut s.portal, .None) else { return s.protocol_error(mut e, "34000")? }
-    if std.mem.replace(mut portal.batch, .None) is .Some(batch) {
-        if batch.statements.is_empty() {
-            portal.batch = .Some(move batch)
-            s.portal = .Some(move portal)
-            return .{ results: [.Empty], state: s.state }
-        }
+    if portal.execution is .Empty {
+        s.portal = .Some(move portal)
+        return .{ results: [.Empty], state: s.state }
+    }
+    if std.mem.replace(mut portal.execution, .Finished) is .Ready(batch) {
         s.portal = .Some(move portal)
         batch.phase = .Execute
         return run(mut s, mut e, .None, batch)?
@@ -249,7 +269,7 @@ priv fn submit(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, s
             return .{ results: [.Failure(diag)], state: s.state }
         },
     }
-    if phase == .Simple && !statements.is_empty() { drop_portal(mut s, mut e)? }
+    if phase == .Simple && s.state != .InError && !statements.is_empty() { drop_portal(mut s, mut e)? }
     if phase == .Parse && statements.len() > 1 { return s.protocol_error(mut e, "42601")? }
     run(mut s, mut e, fixed, .{ sql: sql.clone(), statements, path: path.clone(), at: 0, phase })?
 }
@@ -314,11 +334,13 @@ priv fn run(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, batc
                 let .Some(plan) = s.prepared else { fail transactions.Error.Invalid }
                 if !same_result(plan.description, results[0]) { return s.protocol_error(mut e, "0A000")? }
                 if batch.phase is .Bind(count) {
+                    // A wrong result count fails after installing the descriptor.
+                    if !batch.statements.is_empty() {
+                        s.portal = .Some(.{ execution: .Ready(batch.clone()), description: results[0].clone() })
+                    }
                     if results[0] is .Rows { fields, .. } && count > 1 && count != fields.len() {
                         return s.protocol_error(mut e, "08P01")?
                     }
-                    if !(results[0] is .Rows { .. }) { drop_portal(mut s, mut e)? }
-                    s.portal = .Some(.{ batch: .Some(batch.clone()), description: results[0].clone() })
                 }
             }
         }
@@ -346,7 +368,7 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
         observe_dispatch(mut s, mut e, now)?
         let stmt = batch.statements[i].statement
         if analyzing(batch.phase) {
-            if s.state == .InError && !(stmt is .Rollback || stmt is .Commit) {
+            if s.state == .InError && !ends_block(stmt) {
                 results.push(.Failure(.{ code: "25P02" }))
                 return
             }
@@ -362,7 +384,7 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
                 _ => { results.push(.Empty); return },
             }
         }
-        if stmt is .Rollback || stmt is .Commit {
+        if ends_block(stmt) {
             if stmt is .Rollback || s.state is .InError {
                 abort_unit(mut s, mut e)?
                 results.push(.Command("ROLLBACK"))
