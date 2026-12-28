@@ -405,7 +405,107 @@ def replay(executable, root):
         local["stop"](proc, admin, signal.SIGTERM)
 
 
+def diff_pages(port, path):
+    seed, left, right = diffs["CASES"]["divergent"]
+    sql(port, "main", seed, "CREATE TABLE\nCREATE INDEX\nINSERT 0 2\n")
+    base = catalog()["main"]["head"]
+    branch = cli("branch", "create", "paged", "--from", "main")["id"]
+    for stmt, tag in zip(left, ["UPDATE 1\n", "ALTER TABLE\n"], strict=True):
+        sql(port, "main", stmt, tag)
+    sql(port, "paged", right[0], "ALTER TABLE\nDELETE 1\nUPDATE 1\n")
+    heads = catalog()
+    a, b = heads["main"]["head"], heads["paged"]["head"]
+    cuts = dict(base=dict(branch_id=0, cut=base), left=dict(branch_id=0, cut=a),
+                right=dict(branch_id=branch, cut=b))
+    edits = diffs["EXPECTED"]["divergent"]
+    whole = dict(**cuts, changes=edits)
+    url = f"{path}?left=0&right={branch}"
+    args = ("branch", "diff", "main", "paged")
+    check(api("GET", url, 200), whole)
+    check(cli(*args), whole)
+    page = api("GET", url + "&limit=2", 200)
+    token = page.pop("cursor")
+    check(len(bytes.fromhex(token)), 16)
+    check(page, dict(**cuts, changes=dict(left=edits["left"], right=[])))
+    resume = url + "&limit=2&cursor=" + token
+    for other in [resume.replace("left=0", f"left={branch}"), resume.replace("limit=2", "limit=3"),
+                  resume + f"&right_version={b}", resume + "&cursor=" + token]:
+        check(api("GET", other, 400)["code"], "invalid")
+    api("GET", resume.replace("/databases/", "/databases/other"), 404)
+    for invalid in ["&limit=0", "&limit=1&limit=1", "&left_at=1&left_version=1",
+                    "&right_version=1&right_at=2", "&left=0", "&right_at=+1",
+                    "&left_version=18446744073709551616", "&cursor=", "&cursor=not-a-handle"]:
+        check(api("GET", url + invalid, 400)["code"], "invalid")
+    for gone in ["&left_version=0", "&right_version=0", "&right_at=0", "&left_at=9999999999",
+                 "&cursor=" + "0" * 32]:
+        check(api("GET", url + gone, 410)["code"], "unavailable_version")
+    instant = int(time.time())
+    time.sleep(max(0, instant + 1.02 - time.time()))
+    sql(port, "main", "DELETE FROM items", "DELETE 2\n")
+    sql(port, "paged", "DELETE FROM items", "DELETE 1\n")
+    for filters, flags in [(f"left_version={a}&right_at={instant}", ("--left-version", str(a), "--right-at", str(instant))),
+                           (f"left_at={instant}&right_version={b}", ("--left-at", str(instant), "--right-version", str(b)))]:
+        check(api("GET", url + "&" + filters, 200), whole)
+        check(cli(*args, *flags), whole)
+    check(api("GET", url + f"&left_version={base}&right_version={branch}", 200)["changes"],
+          dict(left=[], right=[]))
+    middle = cli(*args, "--limit", "2", "--cursor", token)
+    check(api("GET", resume, 200), middle)
+    last = middle.pop("cursor")
+    check(middle, dict(**cuts, changes=dict(left=[], right=edits["right"][:2])))
+    final = dict(**cuts, changes=dict(left=[], right=edits["right"][2:]))
+    check(cli(*args, "--limit", "2", "--cursor", last), final)
+    check(api("GET", resume.replace(token, last), 200), final)
+    deadline = cli("branch", "ttl", "paged", "--seconds", "2")["expires_at"]
+    time.sleep(max(0, deadline - time.time() + .05))
+    check(api("GET", resume, 404)["code"], "not_found")
+    cli("branch", "create", "paged", "--from", "main")
+    api("GET", resume, 404)
+    cli(*args, "--limit", "2", "--cursor", token, error="invalid")
+
+
+def large_diff(port, path):
+    # JSON encodes each SOH as six bytes. Exercise the real response ceiling
+    # independently of the explicit change limit, without huge SQL commands.
+    sql(port, "main", "CREATE TABLE wide(id bigint PRIMARY KEY, v text)", "CREATE TABLE\n")
+    branch = cli("branch", "create", "wide", "--from", "main")["id"]
+    url = f"{path}?left=0&right={branch}"
+    value = "\x01" * (2 * 1024 * 1024)
+    with closing(psycopg.connect(dsn(port, "wide"), autocommit=True)) as conn:
+        for i in range(6):
+            check(conn.execute(f"INSERT INTO wide VALUES ({i},'{value}')").statusmessage, "INSERT 0 1")
+        first = api("GET", url, 200)
+        second = api("GET", url + "&cursor=" + first.pop("cursor"), 200)
+        before, after = first.pop("changes"), second.pop("changes")
+        check(first, second)
+        check([len(before["right"]), len(after["right"])], [5, 1])
+        check(before["left"] + after["left"], [])
+        for i, change in enumerate(before["right"] + after["right"]):
+            check(change == ["insert", "wide", [i, value]], True)
+        check(conn.execute(f"INSERT INTO wide VALUES (6,'{value * 6}')").statusmessage, "INSERT 0 1")
+        check(api("GET", url + "&limit=6", 200)["changes"] == before, True)
+        cut = catalog()["wide"]["head"]
+        check(api("GET", f"{path}?left={branch}&right={branch}&left_version={cut - 1}", 413)["code"], "too_large")
+
+
+def diff_process(executable, root, exercise):
+    local["configure"](root)
+    data = root / "db"
+    (root / "state").mkdir(mode=0o700)
+    os.environ.update(ZEROLITH_STATE_DIR=str(root / "state"))
+    data.mkdir(mode=0o700)
+    os.environ.update(ZEROLITH_ADMIN_SOCKET=str(root / "operator.sock"))
+    port = local["free_port"]()
+    with local["running"](executable, data, port) as (proc, admin):
+        ctx = api("GET", "/v1/context", 200)
+        exercise(port, f"/v1/tenants/{ctx['tenant']}/databases/{ctx['database']}/diff")
+        local["stop"](proc, admin, signal.SIGTERM)
+
+
 if __name__ == "__main__":
+    for exercise in (diff_pages, large_diff):
+        with tempfile.TemporaryDirectory() as tmp:
+            diff_process(sys.argv[1], Path(tmp), exercise)
     with tempfile.TemporaryDirectory() as tmp:
         early_errors(sys.argv[1], Path(tmp))
         replay(sys.argv[1], Path(tmp))

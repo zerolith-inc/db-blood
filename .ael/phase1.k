@@ -99,6 +99,8 @@ ael.Flow("workspace_cases") {
         ael.Step(ref.component("control").operation("manage")) { action = "Expire trial while a reader is pinned. Finish that read, refuse new work on the retired ID and permit fresh name reuse." },
         ael.Step(ref.component("control").operation("provision")) { action = "Bootstrap one empty directory and reopen it. Preserve the initial tenant, database and main IDs. Reject duplicate names, branch-only provisioning, loopback without operator authorization, main expiry and main deletion." },
         ael.Step(ref.component("control").operation("request")) { action = "Replay the same ID after a recorded name conflict and name release. Return the conflict again without creating a branch." },
+        "Compare the divergent SQL fixture through scoped GET /diff and branch diff. Mix a version and a time in either order, advance both branches during pagination, and retry intermediate and final pages. Require the original cuts and exactly the original left then right changes. Reject changed targets, filters, principal or database and deny the next page after branch retirement.",
+        "With no limit, split six changes whose JSON strings each occupy 12 MiB into five and one under the 64 MiB response cap. Return 413 for one indivisible change over the cap. Reject an evicted or expired cursor and release the comparison readers.",
         "For local HTTP, keep the JSON request limit at 1 MiB and the request line plus headers at 16 KiB, excluding only the scoped GET /requests/{id} ID segment. Allow up to 3 MiB for that percent-encoded segment so every accepted mutation ID can be queried.",
         "Fork with a 17000-byte ASCII request ID and with an ID that exceeds 16 KiB only after percent encoding. For each, require the same receipt on retry, CLI request show and scoped HTTP GET.",
         "As the administrator grant an agent connect, read and write on trial with a matching SQL role. Issue a short-lived credential, update trial and deny the same credential on main. Revoke the grant and reject further writes on the existing session.",
@@ -166,6 +168,7 @@ impl.Bind(ref.flow("retained_fork_recovery")) {
 impl.Bind(ref.flow("workspace_cases")) {
     verified_by = [
         impl.file("formal/local_workspace.py", purpose = "Resolve version, time and pin targets with the local administrator API and CLI. Use psql and libpq to check pinned SQL through DDL, branch deletion, expiry, snapshot release, name reuse and restart."),
+        impl.file("diff_page_tests.blood", purpose = "Keep a retained time predecessor across updates, deny foreign contexts, bound scans and release readers on eviction and timeout."),
         impl.file("history_connection_tests.blood", purpose = "At the durable lower bound after restart and clock rollback, reopen the predecessor by exact target until the next commit enters the boundary."),
         impl.file("pkg/executor/history_tests.blood", purpose = "Check actual reader release on disconnect, inclusive expiry and pinned reads during collection.")
     ]
