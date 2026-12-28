@@ -74,6 +74,7 @@ impl.Bind(ref.component("postgres")) {
 
 impl.Bind(ref.invariant("sql_observations")) {
     verified_by = [
+        impl.file("pkg/executor/width_tests.blood", purpose = "Exercise physical row width, alignment, NULL bitmap, compression and external values at the pinned heap limits."),
         impl.file("pkg/executor/namespace_tests.blood", purpose = "Reject implicit catalog collisions before publication, excessive columns and mismatched operator types at their source."),
         impl.file("formal/postgres/relations.py", purpose = "Check the built-in relations that precede public tables in the pinned default search path."),
         impl.file("pkg/executor/index_size_tests.blood", purpose = "Check PostgreSQL compressed and uncompressed B-tree boundaries, diagnostic names, rollback and backfill retry."),
