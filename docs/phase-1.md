@@ -2,7 +2,7 @@
 
 **Use your existing PostgreSQL applications and give an agent a writable database forked from a point in production history.** The agent can add columns or delete rows without affecting production. When the work is done, you can inspect the diff and discard the entire branch. To bring changes from a regular fork into production, an administrator must review their effects on production and explicitly approve them.
 
-We are building the initial server, SQL engine, storage, replication, management API and CLI in **Blood**. The goal is a self-hosted, open-source database that runs as a single Linux binary. Today, the [local branchable KV store](branch-kv.md) can run [multiple transactions](transaction-schedules.md#coverage-in-bloods-key-value-layer), and you can [test the demo SQL directly in Blood](verification-map.md#m5-branching-and-ddl). A local administrator can [create branches with the CLI or API](../README.md#branch-a-local-database), update them independently with `psql` and inspect the differences. The requirements below also cover planned work such as branch-scoped credentials.
+The **Blood** server runs as one Linux binary. The [local KV store](branch-kv.md) supports [transactions](transaction-schedules.md#coverage-in-bloods-key-value-layer) and [direct SQL](verification-map.md#m5-branching-and-ddl). Local admins can branch, edit and compare. Scoped credentials are planned.
 
 See the [implementation milestones](milestones.md) for the development sequence and acceptance criteria at each stage.
 
@@ -14,7 +14,7 @@ See the [implementation milestones](milestones.md) for the development sequence 
 | The local server lacks a free file descriptor to accept a cancellation that arrives during SQL execution | The server replies to the completed Query and handles the pending cancellation before starting the next Query on that connection. | Another connection can still run a read. If the listener is still blocked when that read finishes, that connection's next Query must also wait. If the client closes its sending side with an incomplete next Query, the server rolls back the transaction and releases locks. If the full Query has arrived, the server replies once the listener recovers. |
 | The clock moves backward just after a commit, preventing the next statement in the same Simple Query from starting | The server sends each completed response once, in order, and closes the connection with `FATAL 57P01`. | A transaction for which you received a `COMMIT` response has committed. The server closes without sending `ReadyForQuery`. |
 | You raise the local connection limit | If enough capacity remains for WAL and cancellation, ordinary authentication and SQL execution work from the first connection after capacity returns. | When only the cancellation slot remains, ordinary connections receive `53300`. |
-| All 32 local operator connections are busy or idle | The server keeps serving SQL and waits without busy polling the operator socket. | A queued operator request can proceed as soon as one connection closes. |
+| All 32 operator slots are occupied | SQL continues without busy polling. | A disconnect lets the next request proceed. |
 | Credentials or the branch expire, or permissions are revoked, while fetching results in batches | The current fetch finishes. The server rejects the next `Execute` or `FETCH` before returning any rows. | The server rechecks queued requests at dispatch, even if the client has already sent them. See [how the requested row count affects the result](pgwire-portals.md#batched-reads-and-loss-of-authorization). |
 | You need an earlier state | By default, ordinary history covers the last 24 hours. Create a named snapshot to keep a point in time longer. | More updates require more storage. Other protections may prevent reclamation even after 24 hours. |
 
@@ -41,7 +41,7 @@ See [administrator commands, budget accounting, blocked approvals, row origins a
 
 ## 1. Give an agent a work branch
 
-For this local workflow, [configure the operator socket and administrator credentials](../README.md#branch-a-local-database) first. The initial administrator can operate on every branch in the database. Start the server as the administrator, then run the remaining commands as the administrator in another terminal. The examples omit connection credentials.
+[Configure the socket and credentials](../README.md#branch-a-local-database). Run server and clients as administrator in separate shells.
 
 ```sh
 zerolith start
@@ -64,21 +64,21 @@ At this point, `main` still contains the two original rows. Only `trial` has the
 
 ### Inspect committed activity
 
-Run `zerolith history --branch-id 3 --limit 10 --json` or use the database's `GET /history?branch_id=3&limit=10`. The immutable ID still selects a retired branch after name reuse. Omit the branch filter to include snapshot operations with their own `snapshot_id`. The server intersects exact `--agent-id` and `--run-id` filters with inclusive `--from-version` and `--to-version` bounds. HTTP uses `agent_id`, `run_id`, `from_version` and `to_version`.
+Use `zerolith history --branch-id 3 --limit 10 --json` or scoped `GET /history?branch_id=3&limit=10`. IDs survive retirement and name reuse. Omit the filter for snapshot events with `snapshot_id`. Combine exact `--agent-id` and `--run-id` with inclusive `--from-version` and `--to-version`. HTTP uses underscores.
 
-The `activity` array follows database commit order. A transaction with several SQL writes records one event at commit. Local sessions use the authenticated principal `postgres` without agent or run IDs. Changing `application_name` does not change this identity. Automatic expiry records `expire` with a null principal. Rollbacks, reads, internal allocations, rejected mutations and retries add no events. Older writes without recorded actors stay unattributed. Receipts remain available after activity ages out.
+`activity` lists commits in order, once per SQL write transaction. Local `postgres` has no agent or run, regardless of `application_name`. Expiry records `expire` with a null principal. Reads, rollback, allocations, rejections and retries add nothing. Legacy writes stay unattributed. Receipts outlive activity.
 
 ### Compare and page through changes
 
-Run `zerolith branch diff main trial --limit 2 --json` for two changes per page, left side first. Select each endpoint independently with `--left-version` or `--left-at` (Unix seconds) and the corresponding right options. Each omitted selector uses the initial head. HTTP accepts immutable IDs in `GET /diff?left=0&right=3&limit=2` and optional `left_version`, `left_at`, `right_version` or `right_at`. The server pins the common base and both endpoints, rechecks both branches on each fetch and splits responses at 64 MiB even without a limit. A single oversized change returns 413.
+`zerolith branch diff main trial --limit 2 --json` and scoped `GET /diff?left=0&right=3&limit=2` page left first. Select each side by version or Unix seconds with `--left-version`, `--left-at` and their right equivalents (HTTP uses underscores). The server pins the base and both cuts (initial heads by default). Pages stop at 64 MiB. One larger change returns 413.
 
-For history and diffs, repeat the same options and limit with `--cursor TOKEN` or `&cursor=TOKEN`. Each fetch rechecks access and excludes later commits. Each operation retains up to 32 scans with the last 64 cursors per scan. Restart the scan after a 410 response due to eviction, five minutes of inactivity, server restart or loss of the next retained event.
+Repeat options with `--cursor TOKEN` or `&cursor=TOKEN`. History and diffs recheck access, exclude later commits and each keep 32 scans of 64 cursors. Rescan on 410 after eviction, five idle minutes, restart or event expiry.
 
 ### Connect to a historical view
 
-Use `zerolith branch view trial --at 42 --json`, `--at at:SECONDS` for a Unix timestamp, or `zerolith snapshot view save --json`. The CLI and scoped `GET /view` return the selected `cut` and a credential-free `target.dbname`. Pass that name to `psql -d` with the usual administrator settings.
+`zerolith branch view trial --at 42 --json`, `--at at:SECONDS`, `zerolith snapshot view save --json` and scoped `GET /view` return a cut and credential-free `target.dbname`. Use `psql -d` with that name and administrator credentials.
 
-The server rechecks `history:BRANCH_ID:CUT` or `snapshot:SNAPSHOT_ID:CUT` at login and pins the read-only view until disconnect. Branch retirement or snapshot release stops the corresponding session at the next statement. An independent snapshot survives retirement of its source. Prefix literal names beginning with `branch:`, `history:`, `snapshot:` or `name:` with `name:`.
+Login validates `history:BRANCH_ID:CUT` or `snapshot:SNAPSHOT_ID:CUT` and pins a read-only view until disconnect. Retirement or release ends the corresponding session at the next statement. Snapshots survive source retirement. Escape literal `branch:`, `history:`, `snapshot:` or `name:` prefixes with `name:`.
 
 ### Permissions and access
 
@@ -95,7 +95,7 @@ See [management API and CLI inputs, outputs and errors](../.ael/control.k).
 
 Under the [customer isolation acceptance criteria](../.ael/branch_scope.k), the application maps each customer ID to the database ID and the production branch's immutable ID. Branch IDs are unique only within a database. Running the open-source database requires no customer registry, organizations, contracts, pricing plans or placement automation. The design trusts database administrators. All branches in a database share commit order, hardware and a recovery unit. The design does not prevent inference from timing or guarantee dedicated performance or fault isolation.
 
-For example, the local administrator checks that version 12 of `main` contains only the approved schema and seed data, then explicitly selects that version for each customer.
+Select the approved schema and seed data at `main` version 12.
 
 ```sh
 zerolith branch create A --from-template main --at 12
@@ -111,7 +111,7 @@ zerolith branch create B/staging --from B
 
 Management retries use the database, authenticated principal and request ID to identify the operation. Database creation and imports use the local store, operator and request ID. Database IDs could overlap across tenants in the old format, so the database rejects that format and preserves the original files. Start the new format in an empty storage location.
 
-The [local administrator checks](../formal/local_workspace.py) create both `A/staging` and `B/staging` and reject cross-scope copies and comparisons. Reusing a parent path cannot reattach its former children. Protection blocks deletion and TTL changes while still allowing authorized SQL. Clear a deadline before enabling protection. These checks use a trusted administrator. Restricted credentials and portable export and import still require separate acceptance tests.
+[Local admin checks](../formal/local_workspace.py) cover both staging paths and reject cross-scope copies and diffs. Reusing a path never reattaches children. Restricted access and export/import need separate checks.
 
 ## 2. Concurrent changes
 

@@ -93,12 +93,42 @@ def check(binary, kv, root):
                 if conn.execute("SELECT * FROM t").fetchall() != []:
                     raise AssertionError("temporary file was promoted")
             shutil.rmtree(scratch)
+    # Captured with 2db429e command.prepare for t/d/agent, branch drop id:7
+    # and request ID r. The target ID precedes the format tag.
+    journal = bytes.fromhex(
+        "07000000000000005a434a310100000000000000740100000000000000640500"
+        "0000000000006167656e74010000000000000072060000000000000044454c45"
+        "54450b000000000000002f6272616e636865732f3712000000000000007b2272"
+        "6571756573745f6964223a2272227dced73ee2"
+    )
+    wal = keys["db/log-0/wal"]
+    repair = a | {wal: a[wal] + b"ZW"}
+    rejection(binary, root, repair | {"db.v2/run2-3-7": journal})
+    # A full copy or a single displaced file under a different generation
+    # is not evidence of an interrupted switch.
+    for leaf in ("head.v2", "wal.v2"):
+        rejection(binary, root, repair | {"db.v2/log2-77/" + leaf: a["db.v2/log2-0/" + leaf]})
     for n, old in [(1, one), (3, three)]:
         if old["identity"][:37] != b"ZID1\0" + bytes([n]) * 16 + bytes([2]) * 16:
             raise AssertionError("legacy identity")
         rejection(binary, root, old)
         rejection(binary, root, a | old)
         valid = (1).to_bytes(8, "little") + b"keep"
+        wal = keys["db/log-0/wal"]
+        repairable = a | {wal: a[wal] + b"ZW", "db.v2/run2-3-1": valid}
+        # Even a file named for the little-endian ID at its start can be
+        # a complete legacy record. Never collect it as an abandoned run.
+        for value in old.values():
+            run_id = int.from_bytes(value[:8], "little")
+            rejection(binary, root, repairable | {f"db.v2/run2-1-{run_id}": value})
+        rejection(binary, root, repairable | {"db.v2/" + k: v for k, v in old.items()})
+        rejection(binary, root, repairable | {
+            "db.v2/head": old["db/log-0/head"], "db.v2/wal": old["db/log-0/wal"],
+        })
+        for key, value in old.items():
+            rejection(binary, root, repairable | {"db.v2/" + Path(key).name: value})
+        for key in ("log2-01", "log2-+1", "log2-retired"):
+            rejection(binary, root, repairable | {"db.v2/" + key + "/wal.v2": a[wal]})
         for name in ("run2-0-1", "run2-1-1"):
             rejection(binary, root, a | {"db.v2/" + name: old["db/log-0/wal"]})
         for name in ("run2-0-1", "run2-01-1", "run2-1-01", "run2-1-2"):

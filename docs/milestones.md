@@ -1,6 +1,6 @@
 # Phase 1 implementation milestones
 
-M5 covers direct SQL execution. In M6, a local administrator can edit branches independently through `psql`, compare them through the CLI and read them again after restart. M8 requires all [Phase 1 acceptance flows](../.ael/phase1.k).
+M5 supports direct SQL. M6 adds local `psql` and CLI access. M8 requires [all acceptance flows](../.ael/phase1.k).
 
 Work through the list in order, starting with the first unchecked item. Check off a milestone once you can reproduce its acceptance criteria with the Blood implementation at that stage. Link to the procedure and results. The package names indicate where most of the implementation belongs. Add further functionality as later milestones require it.
 
@@ -68,7 +68,7 @@ Work through the list in order, starting with the first unchecked item. Check of
 
   **Acceptance criteria** — Start the server with `zerolith start` on a clean Linux system and load initial data with `psql`. Create branches and inspect diffs through the CLI and management API. Credentials restricted to a work branch must fail to connect to `main`. Both parent and child must retain the correct rows, columns and indexes after restart. Verify [customer isolation](../.ael/branch_scope.k) with identically named work branches, connections after access is revoked, changes to branch protection, exports and imports.
 
-  [Local process checks](verification-map.md#m6-local-connections) cover administrator login, initial data, waits, disconnects, branch creation, comparison and recovery of both branches. Branch-scoped credentials and portable export and import remain open.
+  [Connection checks](verification-map.md#m6-local-connections) cover login, SQL waits and disconnects. [Workspace checks](../formal/local_workspace.py) cover local administrator operations, pinned diffs, retries, expiry and recovery of both branches. Scoped credentials and export/import remain open.
 
 ## Failure handling and release
 
