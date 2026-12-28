@@ -86,6 +86,10 @@ def check(binary, kv, root):
             rejection(binary, root, a | {path: value, wal: a[wal] + b"ZW", "db.v2/run2-7-1": b"keep"})
         wal = keys["db/log-0/wal"]
         rejection(binary, root, a | {wal: a[wal] + old["db/log-0/wal"]})
+        # Collection must validate every frame of an abandoned generation,
+        # even if the first frame belongs to this database.
+        for suffix in (old["db/log-0/wal"], b[wal]):
+            rejection(binary, root, a | {"db.v2/log2-77/wal.v2": a[wal] + suffix})
     cuts = legacy_cuts(kv, root, one["db/log-0/wal"])
     print(f"Storage format: two legacy stores, mixed generations, four foreign files and {cuts} WAL cuts refused.")
 

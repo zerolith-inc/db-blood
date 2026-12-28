@@ -256,6 +256,12 @@ def host_faults(root, files, points):
     refused(request(dest, [(legacy, refs[0][1]), *refs[1:]], 12, end))
     compare("legacy name refusal", list(dest.iterdir()), [])
     compare("legacy object intact", legacy.read_bytes(), refs[0][0].read_bytes())
+    for name in ("selected", "lineage", "identity", "current", "head", "wal", "run-1-0"):
+        key = store / name
+        key.write_bytes(refs[0][0].read_bytes())
+        refused(request(dest, [(key, refs[0][1]), *refs[1:]], 12, end))
+        compare("legacy key " + name, list(dest.iterdir()), [])
+        compare("legacy input " + name, key.read_bytes(), refs[0][0].read_bytes())
     reject(database=1)
     reject(database=3)
     reject(generation=2)
