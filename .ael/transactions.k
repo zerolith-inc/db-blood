@@ -84,6 +84,7 @@ impl.Bind(ref.component("transactions")) {
 
 impl.Bind(ref.invariant("statement_view")) {
     verified_by = [
+        impl.file("pkg/executor/planning_tests.blood", purpose = "Compare two reads inside a SQL transaction before and after another transaction publishes its update.")
         impl.file("pkg/executor/contention_tests.blood", purpose = "Compare SQL row waits, predicate rechecks, primary-key contention and reverse-order publication of distinct inserts through recovery."),
         impl.file("pkg/transactions/transactions_tests.blood", purpose = "Hold a statement reader through publication and reclamation, then refresh it. Check private changes and tombstones."),
         impl.file("formal/Transaction.tla", purpose = "Check FreshStart, StableCut and StatementView across interleaved statement reads and writer steps."),
