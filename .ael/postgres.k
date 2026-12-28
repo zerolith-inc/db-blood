@@ -182,6 +182,7 @@ ael.Flow("client_matrix") {
 
 impl.Bind(ref.flow("client_matrix")) {
     verified_by = [
+        impl.file("formal/postgres/describe_notes.sql", purpose = "Match every catalog query issued by psql 18.7 for the notes table, normalizing its single generated OID."),
         impl.file("formal/postgres/local_server.py", purpose = "Record psql 18.7 parameterized CRUD, a duplicate key recovered with a savepoint, table description and index names on PostgreSQL. Product and other client runs remain separate.")
     ]
 }

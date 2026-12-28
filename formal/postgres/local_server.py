@@ -7,6 +7,7 @@ from copy import deepcopy
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import subprocess
 import tempfile
@@ -84,8 +85,10 @@ INSERT INTO notes VALUES ($1,$2)
 \set ON_ERROR_STOP on
 ROLLBACK TO s;
 COMMIT;
-SELECT * FROM notes ORDER BY id;
+"""
+CLIENT_READBACK = r"""SELECT * FROM notes ORDER BY id;
 \t off
+\set ECHO_HIDDEN on
 \d public.notes
 \t on
 DELETE FROM notes WHERE id=$1 RETURNING *
@@ -105,7 +108,8 @@ SAVEPOINT
 duplicate 23505
 ROLLBACK
 COMMIT
-1|次
+""".encode()
+READBACK_OUTPUT = """1|次
 2|keep
 Table "public.notes"
 Column|Type|Collation|Nullable|Default
@@ -128,12 +132,46 @@ def psql(dsn, sql, *, script=False):
     return result.returncode, result.stdout, result.stderr
 
 
-def check_client(dsn):
-    """Exercise psql's extended bindings, savepoint recovery and catalog commands."""
-    actual = psql(dsn, CLIENT_SCRIPT, script=True)
-    expected = (0, CLIENT_OUTPUT, b"ERROR:  23505\n")
+def verify_client(write, read):
+    # psql emits its catalog SQL with ECHO_HIDDEN. Only the generated OID
+    # of public.notes varies. Preserve every reference to that same OID.
+    code, stdout, stderr = read
+    hidden = re.compile(rb"/\*+ QUERY \*+/\n(.*?)/\*+/\n\n", re.S)
+    queries = b"".join(hidden.findall(stdout))
+    ids = set(re.findall(rb"'([0-9]+)'", queries))
+    if len(ids) != 1 or int(next(iter(ids))) == 0:
+        raise AssertionError(("notes OID", ids))
+    normalized = queries.replace(b"'" + ids.pop() + b"'", b"'<notes>'")
+    if normalized != (HERE / "describe_notes.sql").read_bytes():
+        raise AssertionError(("psql catalog queries", queries))
+    actual = write, (code, hidden.sub(b"", stdout), stderr)
+    expected = (0, CLIENT_OUTPUT, b"ERROR:  23505\n"), (0, READBACK_OUTPUT, b"")
     if actual != expected:
         raise AssertionError(("psql client", expected, actual))
+
+
+def check_client(dsn):
+    write = psql(dsn, CLIENT_SCRIPT, script=True)
+    # Require the updated value to survive the session that committed it.
+    read = psql(dsn, CLIENT_READBACK, script=True)
+    verify_client(write, read)
+    return write, read
+
+
+def client_controls(write, read):
+    code, output, stderr = read
+    for changed, expected in [
+        (output.replace(b"2|keep\n", b""), "psql client"),
+        (output.replace(b"notes_body", b"wrong_index"), "psql client"),
+        (output.replace(b"pg_catalog.pg_class", b"pg_catalog.pg_type"), "psql catalog queries"),
+    ]:
+        try:
+            verify_client(write, (code, changed, stderr))
+        except AssertionError as exc:
+            if exc.args[0][0] != expected:
+                raise
+        else:
+            raise AssertionError(("missed psql mutation", expected))
 
 
 def verify(transcript):
@@ -166,6 +204,9 @@ def local_dsn(host, port, user="postgres", dbname="main"):
 
 def check_server(host, port, *, user="postgres", dbname="main"):
     """Check a fresh server, leaving the committed prefix for a restart probe."""
+    version = subprocess.check_output(["psql", "--version"], env=dict(os.environ, LC_ALL="C"), timeout=5)
+    if version.strip() != b"psql (PostgreSQL) 18.7":
+        raise RuntimeError(f"unexpected psql client: {version!r}")
     dsn = local_dsn(host, port, user, dbname)
     transcript = {
         "psql duplicate": psql(dsn, BAD_SEED),
@@ -232,7 +273,7 @@ def reference(dsn):
         try:
             transcript = check_server(admin.info.host, admin.info.port)
             client = local_dsn(admin.info.host, admin.info.port)
-            check_client(client)
+            client_controls(*check_client(client))
             detected = controls(transcript)
             wire = runpy.run_path(str(HERE / "simple_frames.py"))
             frames = wire["check_connection"](pq.PGconn.connect(client.encode()))
@@ -241,6 +282,7 @@ def reference(dsn):
             admin.execute("DROP DATABASE main")
     print(f"M6 PostgreSQL 18.7: 5 psql calls, {len(QUERIES)} Simple Queries and {detected} negative controls.")
     print(f"M6 PostgreSQL 18.7: {len(frames)} Simple Queries on one socket, {rejected} mutations rejected.")
+    print("psql catalog: 11 queries, 3 mutations rejected.")
     print("psql 18.7: bound CRUD, savepoint recovery and table description matched.")
 
 
