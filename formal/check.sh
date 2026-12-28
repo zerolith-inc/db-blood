@@ -25,6 +25,7 @@ lean -DwarningAsError=true Mutation.lean
 lean -DwarningAsError=true Command.lean
 lean -DwarningAsError=true Response.lean
 lean -DwarningAsError=true Listing.lean
+lean -DwarningAsError=true BranchScope.lean
 lean -DwarningAsError=true Compaction.lean
 lean -DwarningAsError=true Changes.lean
 lean -DwarningAsError=true RowDiff.lean
@@ -39,6 +40,7 @@ jq -e '.commands |
 echo "Alloy: masked lineage witnesses and bounded isolation check passed."
 python3 -I records.py
 python3 -I branch_oracle.py
+python3 -I branch_scope.py
 python3 -I branch_process.py
 python3 -I -B histories.py
 z3 -T:15 Budget.smt2 > "$work/solver"
@@ -53,7 +55,7 @@ python3 -I wake.py
 python3 -I register.py
 
 # Keep TLC state, crash traces and generated modules out of the checkout.
-for model in Visibility Transaction AllocationOrder CounterRead SavepointWaiters Retention Extended SimpleWait Portals ForkOrder RecoveryOrder Quorum Admission Review Budget Outcome ForkRecovery AuthorityRetry RequestRecovery DropIndexOwner BranchExpiry ExpiryFloor HistoryClock BatchExpiry CommandReplay; do
+for model in ProtectedAdmission Visibility Transaction AllocationOrder CounterRead SavepointWaiters Retention Extended SimpleWait Portals ForkOrder RecoveryOrder Quorum Admission Review Budget Outcome ForkRecovery AuthorityRetry RequestRecovery DropIndexOwner BranchExpiry ExpiryFloor HistoryClock BatchExpiry CommandReplay; do
     cp "$model.tla" "$model.cfg" "$work"
     (
         cd "$work"
@@ -61,6 +63,14 @@ for model in Visibility Transaction AllocationOrder CounterRead SavepointWaiters
         grep -Fxq 'Model checking completed. No error has been found.' "$model.log"
         echo "TLC checked $model"
     )
+done
+
+for witness in '<<"A1", "B">>' '<<"A2", "B">>' '<<"B", "A1">>' '<<"B", "A2">>' \
+    '"spare work"' '"busy recovery"' '"busy cancellation"'; do
+    grep -Fxq "$witness" "$work/ProtectedAdmission.log" || {
+        echo "Missing ProtectedAdmission witness: $witness" >&2
+        exit 1
+    }
 done
 
 for witness in '"first denied"' '"pinned finish"' '"next denied"' '"resume denied"' '"resumed"' '"read after edit denied"' \
