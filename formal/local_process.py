@@ -357,7 +357,7 @@ def cancel_at_release(executable, root, case, waiter_first):
         waiter, holder = [stack.enter_context(closing(psycopg.connect(dsn, autocommit=True))) for _ in range(2)]
         if not waiter_first:
             waiter, holder = holder, waiter
-        if case != "ordinary":
+        if case not in ("ordinary", "restore"):
             stack.enter_context(free_descriptors(proc, 1 if case == "reset" else 2))
         if case == "during":
             query(holder, "CREATE TABLE work(i bigint PRIMARY KEY)", [{"tag": "CREATE TABLE"}])
@@ -386,6 +386,23 @@ def cancel_at_release(executable, root, case, waiter_first):
                     raise AssertionError("missed synchronous insert")
             waiter.cancel_safe(timeout=5)
             tags.insert(0, {"tag": "INSERT 0 3500"})
+        elif case == "restore":
+            # No peer disconnects. Confirm another SQL turn took place
+            # while WAL had the only spare, then release the lock as
+            # soon as the descriptor limit is restored.
+            cancel = waiter.pgconn.cancel_conn()
+            stack.callback(cancel.finish)
+            poll = psycopg.pq.PollingStatus
+            with free_descriptors(proc, 1):
+                cancel.start()
+                if cancel.poll() != poll.WRITING or cancel.poll() != poll.READING:
+                    raise AssertionError(("libpq did not send cancellation", cancel.error_message))
+                query(observer, client["SELECT"], [client["BASE"]])
+                if select.select([cancel.socket], [], [], 0)[0]:
+                    raise AssertionError("last descriptor was not reserved for WAL")
+            holder.pgconn.send_query(b"COMMIT")
+            if not select.select([cancel.socket], [], [], 3)[0] or cancel.poll() != poll.OK:
+                raise AssertionError(("cancellation not processed after capacity returned", cancel.error_message))
         elif case == "reset":
             cancel_across_stall(proc, waiter, holder=holder, reset=True)
         elif case == "queued":
@@ -619,7 +636,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as root:
         configure(Path(root))
         lifecycle(executable, Path(root))
-        for case in ("during", "queued", "ordinary", "reset"):
+        for case in ("during", "queued", "ordinary", "reset", "restore"):
             for waiter_first in (True, False):
                 cancel_at_release(executable, Path(root), case, waiter_first)
     print("M6 local process: startup, exclusion, cancel, descriptor recovery, disconnect, SIGTERM, SIGKILL and damaged store checked.")

@@ -75,7 +75,7 @@ impl.Bind(ref.component("postgres")) {
 impl.Bind(ref.invariant("sql_observations")) {
     verified_by = [
         impl.file("formal/DataRow.lean", purpose = "Prove the four-byte length and field payload round trip, preserving NULL, empty data and arbitrary trailing bytes."),
-        impl.file("formal/SimpleWait.tla", purpose = "Distinguish a blocked peer from the holder that must commit or disconnect before resumption. Model handoff of one reserved startup slot and service of a complete cancellation across a stalled event loop, behind an incomplete queued startup, on an ordinary startup or during holder commit."),
+        impl.file("formal/SimpleWait.tla", purpose = "Distinguish a blocked peer from the holder that must commit or disconnect before resumption. Model handoff of one reserved startup slot and service of a complete cancellation across a stalled event loop, behind an incomplete queued startup, on an ordinary startup, during holder commit, or when the descriptor limit is restored without a disconnect."),
         impl.file("formal/SimpleWait.cfg", purpose = "Require cancellation during a wait even after the startup deadline, one prefix, one completion, a consistent read and progress for a pair of pipelined queries."),
         impl.file("pkg/pgwire/startup_tests.blood", purpose = "Check incremental startup, one refusal per SSL or GSS negotiation method, fatal 0A000 on repetition, protocol negotiation and authentication exchange before Simple Query."),
         impl.file("pkg/pgwire/frontend_tests.blood", purpose = "Consume one complete frontend frame and preserve later messages across partial reads and recoverable Query errors."),
