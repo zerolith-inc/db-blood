@@ -320,6 +320,11 @@ head and complete WAL. It rechecks both generations and the selected manifest
 before publication and cleanup. A mismatch stops the switch and leaves the
 previous WAL available for repair. Recovery rechecks the selected generation
 before removing old files.
+Each journal frame must contain one put at the empty key. A member also
+checks the checkpoint, accepted ballot and publication markers against
+the complete WAL before replay, repair or collection. A failed decision
+read after publication leaves the outcome unknown and fresh reads blocked
+until the leader confirms publication.
 The CLI journal scopes its ZCJ2 key by database, principal and request ID.
 Each record starts with ZCR2 and four reserved zero bytes, followed by the
 key and numeric target ID. This keeps all target IDs distinct from the type

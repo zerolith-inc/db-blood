@@ -3,19 +3,12 @@ namespace replication
 // One exclusive Journal per fixed member. Its manifest binds the database.
 // Block zero binds the same database, member and ballot to this generation.
 // Other blocks and subsequent WAL entries are database-wide journal events.
-@derive(Copy, Eq)
-priv struct Ballot { epoch: u64, leader: u8 }
-
 pub linear struct Replica {
     priv journal: commit.Journal,
     priv directory: str,
     priv database: types.DatabaseId,
     priv id: u8,
-    priv promised: Ballot,
-    priv accepted: u64,
-    priv entries: Vec<Vec<u8>>,
-    priv published: Option<u64>,
-    priv pending: bool,
+    priv state: commit.MemberImage,
     priv ready: bool,
 }
 
@@ -26,7 +19,7 @@ pub fn Replica.close(move node: Replica) needs { std.sys.Fs } {
 
 priv fn valid(id: u8) -> bool { id >= 1 && id <= 3 }
 
-priv fn image(database: types.DatabaseId, id: u8, ballot: Ballot, accepted: u64, entries: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+priv fn image(database: types.DatabaseId, id: u8, ballot: commit.Ballot, accepted: u64, entries: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
     let meta = Vec.with_capacity_u8(46)
     meta.push_u64_le(0)
     meta.push_str("ZRP3")
@@ -49,80 +42,24 @@ priv fn image(database: types.DatabaseId, id: u8, ballot: Ballot, accepted: u64,
     blocks
 }
 
-// Empty frames bind the exact WAL tail. On the leader the first one
-// fences reads before dispatch, the second records the completed decision.
-// On the peer there is just the decision. Never extend an uncertain tail.
-priv fn apply_frame(mut node: Replica, event: Vec<u8>) fails { commit.Error } {
-    if !event.is_empty() {
-        if node.pending { fail commit.Error.Corrupt }
-        node.entries.push(event.clone())
-    } else if node.id == node.promised.leader && !node.pending {
-        node.pending = true
-    } else {
-        node.published = .Some(node.entries.len())
-        node.pending = false
-    }
-}
-
-priv fn read_ballot(meta: [u8]) -> (Ballot, u64) {
-    let promised = Ballot { leader: meta[13], epoch: std.bytes.load_u64_le(meta, 14) }
-    (promised, std.bytes.load_u64_le(meta, 22))
-}
-
-// Journal has checked block zero's size and identity. Validate the entire
-// selected image under the same lock before it recovers the WAL or collects.
-priv fn valid_image(blocks: Vec<Vec<u8>>) -> bool {
-    let (promised, accepted) = read_ballot(blocks[0].view_of())
-    if accepted > promised.epoch || (promised.epoch == 0 && promised.leader != 0) ||
-        (promised.epoch != 0 && !valid(promised.leader)) ||
-        (accepted == 0 && blocks.len() != 1) { return false }
-    for i in 1..blocks.len() {
-        let block = blocks[i].view_of()
-        if block.len() <= 12 || block.len() - 12 > commit.MAX_ENTRY_SIZE ||
-            std.bytes.load_u64_le(block, 0) != i * 256 || !std.bytes.eq(block[8..12], "ZRE1") {
-            return false
-        }
-    }
-    true
-}
-
 pub fn Replica.open(dir: str, mode: commit.Mode, database: types.DatabaseId, id: u8)
     -> Replica needs { std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error } {
-    let initial = Ballot { epoch: 0, leader: 0 }
+    let initial = commit.Ballot { epoch: 0, leader: 0 }
     let genesis = if mode == .Create { image(database, id, initial, 0, []) } else { [] }
-    let journal = commit.Journal.open_member_checked(dir, mode, database, id, genesis, valid_image)?
-    let node = Replica { journal: move journal, directory: dir.clone(), database, id,
-        promised: initial, accepted: 0, entries: [], published: .None,
-        pending: false, ready: true }
-    errdefer Replica.close(move node)
-    if mode == .Create { return move node }
-    let blocks = node.journal.blocks()?
-    let (promised, accepted) = read_ballot(blocks[0].view_of())
-    node.promised = promised
-    node.accepted = accepted
-    for i in 1..blocks.len() {
-        node.entries.push(blocks[i].view_of()[12..].to_vec())
-    }
-    let tail = node.journal.tail()?
-    for event in tail {
-        if accepted == 0 || accepted != promised.epoch { fail commit.Error.Corrupt }
-        apply_frame(mut node, event)?
-    }
-    move node
+    let journal = commit.Journal.open_member(dir, mode, database, id, genesis)?
+    errdefer commit.Journal.close(move journal)
+    let state = journal.take_member()?
+    Replica { journal: move journal, directory: dir.clone(), database, id, state: move state, ready: true }
 }
 
 // Promising a new ballot or installing its selected prefix invalidates
 // local publication. A failed switch may already be durable. Reopen first.
-priv fn install(mut node: Replica, ballot: Ballot, accepted: u64, move entries: Vec<Vec<u8>>)
+priv fn install(mut node: Replica, ballot: commit.Ballot, accepted: u64, move entries: Vec<Vec<u8>>)
     needs { std.sys.Fs, commit.Events } fails { commit.Error } {
     node.ready = false
     try { node.journal.rotate(image(node.database, node.id, ballot, accepted, entries))? }
     catch { std.sys.IoError { .. } => fail commit.Error.Unknown, _ => ? }
-    node.promised = ballot
-    node.accepted = accepted
-    node.entries = move entries
-    node.published = .None
-    node.pending = false
+    node.state = commit.MemberImage { promised: ballot, accepted, entries: move entries }
     node.ready = true
 }
 
@@ -131,6 +68,6 @@ priv fn append(mut node: Replica, event: Vec<u8>)
     node.ready = false
     try { node.journal.append(event)? }
     catch { std.sys.IoError { .. } => fail commit.Error.Unknown, _ => ? }
-    apply_frame(mut node, event)?
+    node.state.apply(node.id, event)?
     node.ready = true
 }
