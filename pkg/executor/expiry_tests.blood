@@ -234,3 +234,96 @@ test "index deletion opens every catalog snapshot with the branch deadline in ef
         assert main.query(mut e, 3, "DROP INDEX ix")?.results == [.Command("DROP INDEX")]
     }
 }
+
+// A timed query enters at 1, dispatches its first statement at 2 and
+// reaches the next dispatch or implicit commit at the deadline, 3.
+priv fn start_batch_clock() needs { std.sys.Clock.TestControl } {
+    std.sys.Clock.Test.reset()
+    std.sys.Clock.Test.advance(std.time.seconds(1))
+    std.sys.Clock.Test.set_step(std.time.seconds(1))
+}
+
+@tag("native")
+test "batch expiry samples each dispatch and both commit paths without publishing private writes" {
+    provide { std.sys.Clock.Test, std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        let update = "UPDATE t SET k=2"
+        let i = 0u64
+        for sql in [update.clone(), "$update; COMMIT", "$update; SELECT * FROM t", "$update; DELETE FROM t"] {
+            let path = "db$i"
+            i += 1
+            create_trial(path)?
+            let pin = 0u64
+            {
+                let e = open_engine(path, .Recover)?
+                defer transactions.Engine.close(move e)
+                let s = Session.new(1)
+                let _ = s.query(mut e, 1, "CREATE TABLE t(k bigint); INSERT INTO t VALUES (1)")?
+                pin = e.manage(1, .Pin { branch: 1, at: .Head, name: [97] })?
+                if i == 2 { assert s.query(mut e, 1, "BEGIN")?.state == .InTrans }
+                start_batch_clock()
+                assert (try { let _ = s.query_live(mut e, sql)?; false } catch { branches.Error.Invalid => true, _ => ? })
+                assert s.state == .Idle && s.tx == 0
+            }
+            std.sim.Disk.crash(0)
+            let db = branches.Database.open(path, .Recover, .{ bytes: [1;16] }, .{ bytes: [2;16] })?
+            defer branches.Database.close(move db)
+            assert (try db.admit(1, 2)) is .Err(branches.Error.Invalid)
+            assert db.head(0)? == 0
+            // No update was published after the pin.
+            assert db.apply(3, .Release(pin))? == pin + 1
+        }
+    }
+}
+
+@tag("native")
+test "batch expiry permits the dispatched read and rejects the next one after clock rollback" {
+    provide { std.sys.Clock.Test, std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        create_trial("data")?
+        let e = open_engine("data", .Recover)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(1)
+        let _ = s.query(mut e, 1, "CREATE TABLE t(k bigint); INSERT INTO t VALUES (7)")?
+        start_batch_clock()
+        let .Rows { rows, .. } = s.query_live(mut e, "SELECT * FROM t")?.results[0] else { fail NotFound {} }
+        assert rows == [[.Some("7")]]
+        assert s.state == .Idle && s.tx == 0
+        assert (try { let _ = s.query(mut e, 2, "SELECT * FROM t")?; false } catch { branches.Error.Invalid => true, _ => ? })
+    }
+}
+
+@tag("native")
+test "batch expiry resamples after a suspended update before releasing its implicit commit" {
+    provide { std.sys.Clock.Test, std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        create_trial("data")?
+        let e = open_engine("data", .Recover)?
+        defer transactions.Engine.close(move e)
+        let a = Session.new(1)
+        let b = Session.new(1)
+        let _ = a.query(mut e, 1, "CREATE TABLE t(k bigint); INSERT INTO t VALUES (7)")?
+        let pin = e.manage(1, .Pin { branch: 1, at: .Head, name: [97] })?
+        assert a.query(mut e, 1, "BEGIN; UPDATE t SET k=8")?.state == .InTrans
+        assert b.query(mut e, 1, "UPDATE t SET k=9")?.waiting
+        assert a.query(mut e, 1, "ROLLBACK")?.state == .Idle
+        start_batch_clock()
+        assert (try { let _ = b.resume_live(mut e)?; false } catch { branches.Error.Invalid => true, _ => ? })
+        assert b.state == .Idle && b.tx == 0
+        assert e.manage(3, .Release(pin))? == pin + 1
+    }
+}
+
+@tag("native")
+test "batch expiry stops the second statement independently of commit validation" {
+    provide { std.sys.Clock.Test, std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        create_trial("data")?
+        let e = open_engine("data", .Recover)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(1)
+        let _ = s.query(mut e, 1, "CREATE TABLE t(k bigint); INSERT INTO t VALUES (1); COMMIT; BEGIN")?
+        assert s.state == .InTrans
+        start_batch_clock()
+        let sql = "UPDATE t SET k=2; SELECT * FROM t"
+        assert (try { let _ = s.query_live(mut e, sql)?; false } catch { branches.Error.Invalid => true, _ => ? })
+        assert s.state == .InError
+        assert s.query(mut e, 3, "COMMIT")?.results == [.Command("ROLLBACK")]
+    }
+}
