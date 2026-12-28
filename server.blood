@@ -1,6 +1,13 @@
 namespace zerolith
 
+@derive(Copy, Eq)
+priv enum Watch { Read, Write, Paused }
+
+@derive(Copy)
+priv enum StartupFailure { Busy, InvalidStore }
+
 priv struct Client {
+    watch: Watch = .Read,
     fd: i32, pid: u32, login: pgwire.Handshake, session: executor.Session,
     input: std.bytes.Bytes, output: std.bytes.Bytes, waiting: bool = false, closing: bool = false,
 }
@@ -83,27 +90,54 @@ priv fn dispatch(mut c: Client, mut e: transactions.Engine, verifier: pgwire.Ver
     c.output.push_bytes(pgwire.encode(reply)?)
 }
 
+// While waiting on a row or table the current Query already belongs to
+// the executor. Leave pipelined messages and any FIN in the socket until
+// the executor drains this Query. A completed prefix can still be sent.
+priv fn update_watch(mut c: Client, mut poll: std.sys.Poller)
+    needs { std.sys.Poll } fails { std.sys.IoError } {
+    let next: Watch = if c.output.len() != 0 { .Write } else if c.waiting { .Paused } else { .Read }
+    if c.watch == next { return }
+    if next is .Paused {
+        std.sys.Poll.deregister(mut poll, c.fd)?
+    } else {
+        let interest = std.sys.Interest.of(if next is .Write { .Writable } else { .Readable })
+        let token = std.sys.Token { raw: c.pid.to_u64() }
+        if c.watch is .Paused { std.sys.Poll.register(mut poll, c.fd, token, interest)? }
+        else { std.sys.Poll.modify(mut poll, c.fd, token, interest)? }
+    }
+    c.watch = next
+}
+
 priv fn close_client(mut c: Client, mut e: transactions.Engine, mut poll: std.sys.Poller)
     needs { std.sys.Net, std.sys.Poll } {
     c.session.disconnect(mut e) ?? ()
-    std.sys.Poll.deregister(mut poll, c.fd) ?? ()
+    if !(c.watch is .Paused) { std.sys.Poll.deregister(mut poll, c.fd) ?? () }
     std.sys.Net.close_quiet(move std.os.from_raw(c.fd))
 }
 
 priv fn accept_one(listener: std.os.Fd, mut poll: std.sys.Poller, mut clients: Vec<Client>, pid: u32)
-    needs { std.sys.Poll, std.sys.Net } fails { std.sys.IoError } {
+    -> bool needs { std.sys.Poll, std.sys.Net } fails { std.sys.IoError } {
     let socket = try { std.sys.Net.accept_nonblocking(listener)? } catch {
-        err => { if transient(err) { return }; fail err },
+        err => {
+            if err.kind is .Other(code) {
+                if code == std.os.EMFILE || code == std.os.ENFILE ||
+                    code == std.os.ENOBUFS || code == std.os.ENOMEM { return false }
+                if code == std.os.ECONNABORTED { return true }
+            }
+            if transient(err) { return true }
+            fail err
+        },
     }
     errdefer std.sys.Net.close_quiet(move socket)
     std.sys.Poll.register_fd(mut poll, socket.borrow(), .{ raw: pid.to_u64() }, std.sys.Interest.of(.Readable))?
     clients.push(Client.new(std.os.into_raw(move socket), pid))
+    true
 }
 
 priv fn serve(path: str, port: u16, file: str)
     needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Random,
         commit.Events, parser.PgQuery, executor.Pglz }
-    fails { std.sys.IoError, std.os.Errno, commit.Error, branches.Error, pgwire.AdmissionError, std.Malformed } {
+    fails { std.sys.IoError, std.os.Errno, commit.Error, branches.Error, pgwire.AdmissionError, std.Malformed, StartupFailure } {
     let secret = std.sys.Fs.open(file, .ReadNonBlockNoFollow)?
     let verifier = {
         defer std.sys.Fs.close_quiet(move secret)
@@ -117,7 +151,11 @@ priv fn serve(path: str, port: u16, file: str)
         },
         err => fail err,
     }
-    let local = host.Local.open(path)?
+    let local = try { host.Local.open(path)? } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => fail StartupFailure.Busy,
+        commit.Error.Corrupt | commit.Error.Invalid | branches.Error.Corrupt => fail StartupFailure.InvalidStore,
+        _ => ?,
+    }
     defer host.Local.close(move local)
     let address = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(2130706433), port)
     let signals = std.sys.Signals.open([.Int, .Term])?
@@ -130,18 +168,31 @@ priv fn serve(path: str, port: u16, file: str)
     std.sys.Poll.register_fd(mut poll, listener.borrow(), .{ raw: 0 }, std.sys.Interest.of(.Readable))?
     let clients: Vec<Client> = []
     let pid = 1u32
+    let retry_at = 0u64
     let events = Vec.with_capacity(std.sys.POLL_BATCH)
     while std.sys.Signals.try_recv(signals)?.is_none() {
+        if retry_at != 0 && std.sys.Clock.now() >= retry_at {
+            std.sys.Poll.register_fd(mut poll, listener.borrow(), .{ raw: 0 }, std.sys.Interest.of(.Readable))?
+            retry_at = 0
+        }
         let _ = std.sys.Poll.wait(mut poll, mut events, .Some(25000000))?
         for event in events {
             if event.token.raw == 0 {
-                accept_one(listener, mut poll, mut clients, pid)?
-                pid += 1
+                if accept_one(listener, mut poll, mut clients, pid)? {
+                    pid += 1
+                } else {
+                    // Do not spin on a readable listener when no file
+                    // descriptor is available. Existing SQL keeps running.
+                    std.sys.Poll.deregister_fd(mut poll, listener.borrow())?
+                    retry_at = std.sys.Clock.now() + 25000000
+                }
                 continue
             }
             for i in 0..clients.len() {
                 if clients[i].pid.to_u64() != event.token.raw { continue }
-                if event.error || event.hangup || !transfer(mut clients[i], event.writable) {
+                // A read-side hangup may accompany the last bytes, including Terminate.
+                let writing = clients[i].watch is .Write
+                if event.error || !transfer(mut clients[i], writing) {
                     clients[i].closing = true
                     clients[i].output.clear()
                 }
@@ -161,13 +212,11 @@ priv fn serve(path: str, port: u16, file: str)
                     },
                 }
             }
-            let write = clients[i].output.len() != 0
-            if clients[i].closing && !write {
+            if clients[i].closing && clients[i].output.len() == 0 {
                 close_client(mut clients[i], mut local.engine, mut poll)
                 let _ = clients.swap_remove(i) ?? fail std.sys.io(.Invalid, "client")
             } else {
-                let interest = std.sys.Interest.of(if write { .Writable } else { .Readable })
-                std.sys.Poll.modify(mut poll, clients[i].fd, .{ raw: clients[i].pid.to_u64() }, interest)?
+                update_watch(mut clients[i], mut poll)?
             }
         }
     }
