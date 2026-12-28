@@ -123,7 +123,7 @@ test "standalone admission checks the locked namespace before each append" {
 
 // Captured from 7ac87c0, dropping branch 843335770 for tenant t,
 // database d, principal p and request r. Its ID spells ZHD2.
-priv fn misplaced_cli(selector: bool, cut: Option<u64> = .None, generation: u64 = 0)
+priv fn misplaced_cli(selector: bool, cut: Option<u64> = .None, generation: u64 = 0, active: bool = false)
     needs { std.sys.Fs, Events, std.r#test.Asserts, std.sys.Env }
     fails { std.sys.IoError, std.Malformed, Error } {
     let tmp = std.r#test.TempDir.new()?
@@ -146,8 +146,8 @@ priv fn misplaced_cli(selector: bool, cut: Option<u64> = .None, generation: u64 
         record.put_u32_le(end, crc)
     }
     if cut is .Some(n) { record = record[..n].to_vec() }
-    let dir = "$root/log2-${generation + 1}"
-    std.sys.Fs.create_dir(dir)?
+    let dir = if active { "$root/log2-$generation" } else { "$root/log2-${generation + 1}" }
+    if !active { std.sys.Fs.create_dir(dir)? }
     let path = if selector { "$root/.current.v3.blood-tmp-7-8" } else { "$dir/.head.v2.blood-tmp-7-8" }
     let live = if selector { "$root/current.v3" } else { "$root/log2-$generation/head.v2" }
     let clean = std.sys.Fs.read(live)?
@@ -318,11 +318,11 @@ test "publication checks the appended stream even when its timestamp was sampled
         assert std.sys.Fs.write_at(store.log, store.head.end, frame)? == frame.len()
         store.changed = std.sys.Fs.stat_fd(store.log)?.changed.ns
         std.sys.Fs.sync(store.log, .Stable)?
-        check_selected(store, end)?
+        check_selected(store, end, frame)?
         assert std.sys.Fs.write_at(other, store.head.end, foreign)? == frame.len()
         store.changed = std.sys.Fs.stat_fd(store.log)?.changed.ns
         std.sys.Fs.sync(store.log, .Stable)?
-        let refused = try { check_selected(store, end)?; false } catch { Error.Corrupt => true, _ => ? }
+        let refused = try { check_selected(store, end, frame)?; false } catch { Error.Corrupt => true, _ => ? }
         assert refused
     }
 }
@@ -351,5 +351,86 @@ test "every staged head and selector prefix preserves the live journal" {
                 assert std.sys.Fs.read("$dir/$name")? == record
             }
         }
+    }
+}
+
+@tag("live")
+test "unpublished head cannot contain the start of a nonzero WAL position" {
+    provide { std.sys.Host, Silent } { misplaced_cli(false, .Some(39), 371)? }
+}
+
+@tag("live")
+test "every prefix of a genuine unpublished head preserves the previous WAL" {
+    provide { std.sys.Host, Silent } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let db: types.DatabaseId = .{ bytes: [0,0,0,0,90,67,74,49,1,0,0,0,0,0,0,0] }
+        {
+            let journal = Journal.open(root, .Create, db)?
+            defer Journal.close(move journal)
+            for _ in 0..371 { journal.rotate([block(1, 1)])? }
+            journal.append([42])?
+            provide { StopSealed } {
+                let stopped = try { journal.rotate([block(1, 1)])?; false } catch { Error.Unknown => true, _ => ? }
+                assert stopped
+            }
+        }
+        let dir = "$root/log2-372"
+        let head = std.sys.Fs.read("$dir/head.v2")?
+        assert std.bytes.load_u64_le(head, 20) == 372
+        assert std.bytes.load_u64_le(head, 36) == 0
+        for i in 0..=head.len() {
+            if i > 0 { std.sys.Fs.create_dir(dir)? }
+            std.sys.Fs.write("$dir/.head.v2.blood-tmp-7-8", head[..i].to_vec())?
+            let journal = Journal.open(root, .Recover, db)?
+            defer Journal.close(move journal)
+            assert journal.tail()? == [[42]]
+        }
+    }
+}
+
+@tag("live")
+test "active head staging checks the stream even before its seal" {
+    provide { std.sys.Host, Silent } { misplaced_cli(false, .Some(56), 0, true)? }
+}
+
+@tag("live")
+test "publication rejects different data in the same stream at the sampled timestamp" {
+    provide { std.sys.Host, Silent } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = Store.open(tmp.path(), .Create, .{ bytes: [2; 16] }, .{ bytes: [3; 16] })?
+        defer Store.close(move store)
+        let edits: Vec<types.Change> = [.{ key: [1], value: .Some([2]) }]
+        assert store.write(edits)?.value == 1
+        let next = successor(store.head)?
+        let frame = wal.encode(next, store.head.checksum, edits)?
+        let changed = wal.encode(next, store.head.checksum, [.{ key: [1], value: .Some([3]) }])?
+        assert frame.len() == changed.len() && wal.frame_checksum(frame) != wal.frame_checksum(changed)
+        let end = store.head.end + frame.len()
+        assert std.sys.Fs.write_at(store.log, store.head.end, frame)? == frame.len()
+        assert std.sys.Fs.write_at(store.log, store.head.end, changed)? == frame.len()
+        store.changed = std.sys.Fs.stat_fd(store.log)?.changed.ns
+        std.sys.Fs.sync(store.log, .Stable)?
+        let refused = try { check_selected(store, end, frame)?; false } catch { Error.Corrupt => true, _ => ? }
+        assert refused
+    }
+}
+
+@tag("live")
+test "publication refuses a shared log even at the sampled timestamp" {
+    provide { std.sys.Host, Silent } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.join("db")?
+        std.sys.Fs.create_dir(dir)?
+        let store = Store.open(dir, .Create, .{ bytes: [2; 16] }, .{ bytes: [3; 16] })?
+        defer Store.close(move store)
+        assert store.write([.{ key: [1], value: .Some([2]) }])?.value == 1
+        std.sys.Fs.link_os(std.path.OsPath.from_str("$dir/wal.v2"), std.path.OsPath.from_str(tmp.join("copy")?))?
+        store.changed = std.sys.Fs.stat_fd(store.log)?.changed.ns
+        let refused = try { check_selected(store, store.head.end)?; false } catch { Error.Corrupt => true, _ => ? }
+        assert refused
     }
 }
