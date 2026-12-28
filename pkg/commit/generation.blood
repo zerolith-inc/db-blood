@@ -6,6 +6,7 @@ pub linear struct Journal {
     priv lock: std.os.Fd,
     priv root: str,
     priv manifest: Manifest,
+    priv initial_blocks: Vec<Vec<u8>>,
     priv store: Store,
     priv ready: bool,
 }
@@ -16,9 +17,13 @@ pub fn Journal.close(move journal: Journal) needs { std.sys.Fs } {
     std.sys.Fs.close_quiet(move lock)
 }
 
-priv fn log_id(generation: u64) -> types.BranchId {
+// The same generation number can occur on different restored histories.
+// Bind both the head and each frame to the exact predecessor directory.
+priv fn log_id(manifest: Manifest, tenant: types.TenantId, database: types.DatabaseId) -> types.BranchId {
     let bytes: [u8; 16] = [0; 16]
-    std.bytes.store_u64_le_slice(mut bytes, 0, generation)
+    let data = manifest_bytes(manifest, tenant, database)
+    std.bytes.store_u64_le_slice(mut bytes, 0, manifest.generation)
+    std.bytes.store_u32_le_slice(mut bytes, 8, wal.checksum(data.view_of()))
     types.BranchId { bytes }
 }
 
@@ -54,16 +59,17 @@ pub fn Journal.open(dir: str, mode: Mode, tenant: types.TenantId, database: type
     let root = if std.sys.Fs.native_fd(lock).is_some() {
         "/proc/self/fd/${lock.borrow().raw_fd()}/."
     } else { dir.clone() }
+    let initial_blocks: Vec<Vec<u8>> = []
     let manifest = if mode == .Create {
         if !std.sys.Fs.list(root)?.is_empty() { fail Error.Invalid }
         std.sys.Fs.create_dir("$root/log-0")?
         Manifest { generation: 0, runs: [] }
     } else {
         let current = load_manifest(root, tenant, database)?
-        for run in current.runs { let _ = read_run(run, root)? }
+        for run in current.runs { initial_blocks.push(read_run(run, root)?) }
         current
     }
-    let store = Store.open("$root/log-${manifest.generation}", mode, tenant, database, log_id(manifest.generation))?
+    let store = Store.open("$root/log-${manifest.generation}", mode, tenant, database, log_id(manifest, tenant, database))?
     errdefer Store.close(move store)
     if mode == .Create {
         publish_manifest(manifest, root, tenant, database)?
@@ -73,7 +79,7 @@ pub fn Journal.open(dir: str, mode: Mode, tenant: types.TenantId, database: type
         std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root))?
         collect(root, manifest)?
     }
-    Journal { lock: move lock, root, manifest, store: move store, ready: true }
+    Journal { lock: move lock, root, manifest, initial_blocks: move initial_blocks, store: move store, ready: true }
 }
 
 priv fn Journal.check(journal: Journal) -> types.Snapshot fails { Error } {
@@ -81,8 +87,10 @@ priv fn Journal.check(journal: Journal) -> types.Snapshot fails { Error } {
     journal.store.snapshot()?
 }
 
-pub fn Journal.blocks(journal: Journal) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+pub fn Journal.blocks(mut journal: Journal) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     let _ = journal.check()?
+    // Transfer the validated image once without rereading the entire store.
+    if !journal.initial_blocks.is_empty() { return std.mem.replace(mut journal.initial_blocks, []) }
     let blocks: Vec<Vec<u8>> = []
     for run in journal.manifest.runs { blocks.push(read_run(run, journal.root)?) }
     blocks
@@ -114,7 +122,7 @@ pub fn Journal.rotate(mut journal: Journal, blocks: Vec<Vec<u8>>)
     let next = stage_manifest(journal.manifest, root, blocks)?
     let path = "$root/log-${next.generation}"
     std.sys.Fs.create_dir(path)?
-    let fresh = Store.open(path, .Create, scope.tenant, scope.database, log_id(next.generation))?
+    let fresh = Store.open(path, .Create, scope.tenant, scope.database, log_id(next, scope.tenant, scope.database))?
     errdefer Store.close(move fresh)
     std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root))?
     if load_manifest(root, scope.tenant, scope.database)? != journal.manifest { fail Error.Corrupt }
@@ -126,6 +134,7 @@ pub fn Journal.rotate(mut journal: Journal, blocks: Vec<Vec<u8>>)
     } catch { std.sys.IoError { .. } => fail Error.Unknown }
     let previous = std.mem.replace(mut journal.store, move fresh)
     Store.close(move previous)
+    journal.initial_blocks = []
     journal.manifest = move next
     journal.ready = true
 }

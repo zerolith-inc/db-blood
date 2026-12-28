@@ -130,6 +130,29 @@ def lifecycle(db, cases):
     invoke(db, "inspect", cases["collect-again"])
 
 
+def mixed_history(root, cases):
+    # Two independently restored directories, same database IDs and
+    # generation number. A valid suffix must belong to its exact checkpoint.
+    a, b = root / "left", root / "right"
+    for db in (a, b):
+        db.mkdir()
+        for action in cases:
+            if action == "edit":
+                break
+            if db == b and action == "child":
+                action = "parent"
+            subprocess.run([sys.argv[1], db, action, "-"], check=True,
+                           stdout=subprocess.DEVNULL, timeout=10)
+    invoke(a, "edit", cases["edit"])
+    subprocess.run([sys.argv[1], b, "release", "-"], check=True, stdout=subprocess.DEVNULL, timeout=10)
+    assert (a / "current").read_bytes() != (b / "current").read_bytes()
+    for name in ("log-1/head", "log-1/wal"):
+        (a / name).write_bytes((b / name).read_bytes())
+    before = {p: p.read_bytes() for p in a.rglob("*") if p.is_file()}
+    invoke(a, "inspect")
+    assert before == {p: p.read_bytes() for p in a.rglob("*") if p.is_file()}
+
+
 def crashes(db, cases, stop):
     db.mkdir()
     for action, expected in cases.items():
@@ -155,6 +178,7 @@ if __name__ == "__main__":
     if len(sys.argv) == 2:
         with tempfile.TemporaryDirectory() as root:
             lifecycle(Path(root, "normal"), cases)
+            mixed_history(Path(root), cases)
             for stage in ("sealed", "switched"):
                 crashes(Path(root, stage), cases, stage)
         print("M3 native: copies, diffs, shared parent, GC, corruption and 4 process kills checked")

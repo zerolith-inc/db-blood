@@ -26,7 +26,7 @@ ael.Flow("branch_oracle_cases") {
         "Expire ordinary history and collect unreachable deltas. Preserve transitive dependencies of live descendants, snapshots and readers until the last reference disappears. Require actual reclamation of unreachable history. Repeat through 100 successive forks with intermediate drops.",
         "In the native local KV, commit two keys on main and fork from the WAL before flush. Require metadata-only fork, frozen inheritance, a child deletion and empty values. Check all live point and ordered range reads and both sides of every diff against independent copies.",
         "Pin the child, fork a grandchild, modify and drop the child, restore the pin, expire ordinary history and checkpoint. Preserve the deletion, the exact latest common base and the unchanged parent run across a second checkpoint. Physically reclaim the retired private edit.",
-        "Interrupt fork after log sync and checkpoint before and after durable manifest publication. Recover twice, reject a concurrent opener and continue writing. Reject missing required runs or journal and damaged manifests without falling back to older state.",
+        "Interrupt fork after log sync and checkpoint before and after durable manifest publication. Recover twice, reject a concurrent opener and continue writing. Reject a journal from a different checkpoint of the same database generation, missing required runs or journal and damaged manifests without falling back to older state.",
         "Require distinguishing examples for a moving parent cut, a missing deletion, loss of a reader during collection and selection of an older common cut with identical contents."
     ]
     satisfies = [ref.requirement("fork_visibility"), ref.requirement("branch_history")]
@@ -36,6 +36,9 @@ ael.Flow("branch_oracle_cases") {
 impl.Bind(ref.flow("branch_oracle_cases")) {
     verified_by = [
         impl.file("formal/branch_oracle.py", purpose = "Replay deterministic committed histories through complete copies and parent-linked deltas, compare all retained views and two-sided diffs, and detect injected errors."),
+        impl.file("branchcheck.blood", purpose = "Observe one durable branch action per process through the public local Blood database API."),
+        impl.file("pkg/branches/database_tests.blood", purpose = "Hold a reader over release, expiry and reclamation, recover the restored branch and independent writes, and retain a deletion through 100 successive forks."),
+        impl.file("tools/verify", purpose = "Run the release-mode branch process against the independent oracle in the KV suite."),
         impl.file("formal/branch_process.py", purpose = "Generate local KV expectations with eager copies, check resurrection and common-base counterexamples, and drive the native crash and storage checks.")
     ]
 }
