@@ -1,0 +1,120 @@
+namespace executor
+
+priv struct Record { id: u64, values: Vec<keys.Value> }
+
+priv fn column(table: catalog.Table, name: str, position: i32) -> u64 fails { Diagnostic } {
+    for i in 0..table.columns.len() {
+        if table.columns[i].name == name { return i }
+    }
+    fail Diagnostic { code: "42703", position }
+}
+
+priv fn coerce(kind: keys.Kind, value: parser.Literal) -> keys.Value fails { Diagnostic } {
+    match value {
+        .Null => .Null,
+        .Integer(n) => if kind is .Bigint { .Bigint(n) } else { .Text("${n}") },
+        .WideInteger(text) => {
+            if kind is .Bigint { fail Diagnostic { code: "22003" } }
+            .Text(text.clone())
+        },
+        .String(text) => {
+            if kind is .TextC { return .Text(text.clone()) }
+            match try parser.parse_bigint(text) {
+                .Ok(n) => .Bigint(n),
+                .Err(.Syntax) => fail Diagnostic { code: "22P02" },
+                .Err(.Range) => fail Diagnostic { code: "22003" },
+            }
+        },
+    }
+}
+
+// Numeric input is checked during analysis, before a cast or operator
+// can discard the constant. The sign is not a digit.
+priv fn numeric_input(value: parser.Literal, position: i32) fails { Diagnostic } {
+    if value is .WideInteger(text) {
+        let limit = if text.starts_with("-") { 131073u64 } else { 131072u64 }
+        if text.len() > limit { fail Diagnostic { code: "22003", position } }
+    }
+}
+
+priv fn convert(kind: keys.Kind, value: parser.Literal, position: i32) -> keys.Value fails { Diagnostic } {
+    match try coerce(kind, value) {
+        .Ok(cell) => cell,
+        .Err(error) => fail Diagnostic { code: error.code, position: if value is .WideInteger(_) { 0 } else { position } },
+    }
+}
+
+priv fn records(mut e: transactions.Engine, tx: u64, table: catalog.Table, predicate: Option<parser.Equality>, path: Path, at: parser.Locations)
+    -> Vec<Record> fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    let pos = 0u64
+    let target = keys.Value.Null
+    if predicate is .Some(filter) {
+        pos = column(table, filter.column, at.filter)?
+        numeric_input(filter.value, at.operand)?
+        if table.columns[pos].kind is .TextC && (filter.value is .Integer(_) || filter.value is .WideInteger(_)) {
+            fail Diagnostic { code: "42883", position: at.comparison }
+        }
+        if filter.value is .WideInteger(_) { return [] }
+        target = convert(table.columns[pos].kind, filter.value, at.operand)?
+    }
+    let group = match path {
+        .Heap => catalog.heap_group(table.name)?,
+        .Index(name) => {
+            let key = catalog.definition(table.name, name)?
+            let .Some(bytes) = e.get(tx, key)? else { fail Diagnostic { code: "0A000" } }
+            let idx = catalog.read_index(table, key, bytes)?
+            if pos != idx.column || predicate.is_none() { fail Diagnostic { code: "0A000" } }
+            catalog.index_group(table.name, name, table.columns[pos].kind, target)?
+        },
+    }
+    let entries = e.scan(tx, group.lower, group.upper)?
+    let out: Vec<Record> = []
+    for entry in entries {
+        let id = catalog.locator(entry.key)?
+        let data = match path {
+            .Heap => entry.value.clone(),
+            .Index(_) => e.get(tx, catalog.heap(table.name, id)?)?,
+        }
+        let .Some(bytes) = data else { fail catalog.Error.Corrupt }
+        let values = catalog.decode_row(table, bytes)?
+        if predicate.is_some() && (target is .Null || values[pos] != target) { continue }
+        out.push(.{ id, values: move values })
+    }
+    out
+}
+
+priv struct Tuple { key: Vec<u8>, cells: Vec<Option<str>> }
+
+priv fn select_rows(mut e: transactions.Engine, tx: u64, table: catalog.Table, predicate: Option<parser.Equality>,
+    order: Option<str>, path: Path, at: parser.Locations) -> Output fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    let fields: Vec<Field> = []
+    for field in table.columns {
+        fields.push(.{ name: field.name.clone(), oid: if field.kind is .Bigint { 20 } else { 25 } })
+    }
+    let data = records(mut e, tx, table, predicate, path, at)?
+    let by = 0u64
+    if order is .Some(name) { by = column(table, name, at.ordering)? }
+    let tuples: Vec<Tuple> = []
+    for row in data {
+        let key: Vec<u8> = []
+        if order.is_some() {
+            let .Ok(encoded) = try keys.encode([.{ kind: table.columns[by].kind }], [row.values[by].clone()])
+                else { fail catalog.Error.Corrupt }
+            key = encoded
+        }
+        let cells: Vec<Option<str>> = []
+        for value in row.values {
+            match value {
+                .Null => cells.push(.None),
+                .Bigint(n) => cells.push(.Some("${n}")),
+                .Text(text) => cells.push(.Some(text.clone())),
+                _ => fail catalog.Error.Corrupt,
+            }
+        }
+        tuples.push(.{ key, cells })
+    }
+    if order.is_some() { tuples.sort_by { a, b => a.key.cmp(b.key) } }
+    let rows: Vec<Vec<Option<str>>> = []
+    for tuple in tuples { rows.push(tuple.cells.clone()) }
+    .Rows { tag: "SELECT ${rows.len()}", fields, rows, path: path.clone() }
+}

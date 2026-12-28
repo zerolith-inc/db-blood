@@ -1,0 +1,145 @@
+namespace executor
+
+@tag("native")
+test "failed blocks, unsupported clauses and syntax errors preserve different prefixes" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let setup = s.execute(mut e, 1, "CREATE TABLE t(k bigint PRIMARY KEY,v text); INSERT INTO t VALUES (1,''),(2,NULL)", .Heap)?
+        assert setup.results == [.Command("CREATE TABLE"), .Command("INSERT 0 2")]
+        let initial = s.execute(mut e, 2, "SELECT * FROM t ORDER BY k", .Heap)?
+        let .Rows { rows, .. } = initial.results[0] else { fail NotFound {} }
+        assert rows == [[.Some("1"), .Some("")], [.Some("2"), .None]]
+        let failed = s.execute(mut e, 3, "BEGIN; SELECT '猫'; SELCT 2; COMMIT", .Heap)?
+        assert failed.state is .Idle && failed.results.len() == 1
+        assert failed.results[0] == .Failure(.{ code: "42601", position: 20 })
+        let partial = s.execute(mut e, 4, "UPDATE t SET v='x'; DELETE FROM t WHERE k <> 0; DELETE FROM t", .Heap)?
+        assert partial.results == [.Command("UPDATE 2"), .Failure(.{ code: "0A000" })]
+        assert partial.state is .Idle
+        assert s.execute(mut e, 5, "SELECT * FROM t ORDER BY k", .Heap)? == initial
+        let error = s.execute(mut e, 6, "BEGIN; DELETE FROM t WHERE k=1; INSERT INTO t VALUES (2,'dup')", .Heap)?
+        assert error.state is .InError
+        assert error.results == [.Command("BEGIN"), .Command("DELETE 1"),
+            .Failure(.{ code: "23505", schema: "public", table: "t", constraint: "t_pkey" })]
+        let recovered = s.execute(mut e, 7, "COMMIT", .Heap)?
+        assert recovered.state is .Idle && recovered.results == [.Command("ROLLBACK")]
+        assert s.execute(mut e, 8, "SELECT * FROM t ORDER BY k", .Heap)? == initial
+        let kept = s.execute(mut e, 9, "BEGIN; UPDATE t SET v='ok' WHERE k=2; COMMIT; INSERT INTO t VALUES(1,'dup')", .Heap)?
+        assert kept.state is .Idle && kept.results.len() == 4
+        assert kept.results[2] == .Command("COMMIT") && kept.results[3] is .Failure(_)
+        let reply = s.execute(mut e, 10, "SELECT * FROM t WHERE k=2", .Heap)?
+        let .Rows { rows: changed, .. } = reply.results[0] else { fail NotFound {} }
+        assert changed == [[.Some("2"), .Some("ok")]]
+    }
+}
+
+@tag("live")
+test "index backfill and private DDL respect session visibility, checkpoint and WAL replay" {
+    provide { std.sys.Host, commit.Silent, parser.PgQuery, Pglz } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("db")?
+        std.sys.Fs.make_dir_all(path)?
+        let query = "SELECT * FROM t WHERE v='x' ORDER BY k"
+        let indexed = Path.Index("by_v")
+        let expected_rows: Vec<Vec<Option<str>>> = [[.Some("-1"), .Some("x")], [.Some("2"), .Some("x")]]
+        {
+            let e = open_engine(path, .Create)?
+            defer transactions.Engine.close(move e)
+            let s = Session.new(0)
+            let other = Session.new(0)
+            let _ = s.execute(mut e, 1, "CREATE TABLE t(k bigint PRIMARY KEY,v text); INSERT INTO t VALUES(2,'x'),(-1,'x'),(0,NULL)", .Heap)?
+            let _ = s.execute(mut e, 2, "BEGIN; CREATE INDEX by_v ON t(v); DELETE FROM t WHERE k=-1", .Heap)?
+            let committed = other.execute(mut e, 3, query, .Heap)?
+            let .Rows { rows: prior, .. } = committed.results[0] else { fail NotFound {} }
+            assert prior == expected_rows
+            let _ = s.execute(mut e, 3, "ALTER TABLE t ADD note text", .Heap)?
+            let tentative = s.execute(mut e, 3, query, indexed)?
+            let .Rows { rows, path: via, .. } = tentative.results[0] else { fail NotFound {} }
+            assert via == indexed && rows == [[.Some("2"), .Some("x"), .None]]
+            let blocked = other.execute(mut e, 3, query, .Heap)?
+            assert blocked.waiting && blocked.results.is_empty()
+            assert other.resume(mut e, 3)?.waiting
+            let completed = s.execute(mut e, 4, "ROLLBACK; CREATE INDEX by_v ON t(v)", .Heap)?
+            assert completed.results == [.Command("ROLLBACK"), .Command("CREATE INDEX")]
+            assert other.resume(mut e, 4)? == committed
+            let _ = e.manage(5, .Checkpoint)?
+            let delta = s.execute(mut e, 6, "DELETE FROM t WHERE k=2; INSERT INTO t VALUES(2,'new')", .Heap)?
+            assert delta.results == [.Command("DELETE 1"), .Command("INSERT 0 1")]
+        }
+        let e = open_engine(path, .Recover)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let all = s.execute(mut e, 7, "SELECT * FROM t ORDER BY k", .Heap)?
+        assert all.results == [.Rows { tag: "SELECT 3", path: .Heap,
+            fields: [.{ name: "k", oid: 20 }, .{ name: "v", oid: 25 }],
+            rows: [[.Some("-1"), .Some("x")], [.Some("0"), .None], [.Some("2"), .Some("new")]] }]
+        for plan in [Path.Heap, Path.Index("by_v")] {
+            let reply = s.execute(mut e, 7, query, plan)?
+            let .Rows { rows, path: via, .. } = reply.results[0] else { fail NotFound {} }
+            assert via == plan && rows == [[.Some("-1"), .Some("x")]]
+            let added = s.execute(mut e, 8, "SELECT * FROM t WHERE v='new'", plan)?
+            let .Rows { rows: found, path: used, .. } = added.results[0] else { fail NotFound {} }
+            assert used == plan && found == [[.Some("2"), .Some("new")]]
+        }
+    }
+}
+
+// A plan label is insufficient evidence. Remove just one index entry in
+// an isolated store and require only the indexed lookup to lose the row.
+@tag("native")
+test "a missing posting distinguishes an actual index scan from a second heap scan" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let setup = "CREATE TABLE t(k bigint PRIMARY KEY,v text); CREATE INDEX iv ON t(v); INSERT INTO t VALUES(1,'v')"
+        let _ = s.execute(mut e, 1, setup, .Heap)?
+        let sql = "SELECT * FROM t WHERE v='v'"
+        let indexed = Path.Index("iv")
+        let initial = s.execute(mut e, 2, sql, indexed)?
+        let .Rows { rows, .. } = initial.results[0] else { fail NotFound {} }
+        assert rows == [[.Some("1"), .Some("v")]]
+        let tx = e.begin(0, .ReadCommitted, false)?
+        e.start(tx, 2)?
+        let group = catalog.index_group("t", "iv", .TextC, .Text("v"))?
+        let entries = e.scan(tx, group.lower, group.upper)?
+        assert entries.len() == 1
+        assert e.lock(tx, entries[0].key, .Wait)? is .Locked(.Some(_))
+        e.stage(tx, .{ key: entries[0].key.clone(), value: .None })?
+        e.end_statement(tx)?
+        assert e.commit_tx(tx, 3)? is .Published(_)
+        let seq = s.execute(mut e, 4, sql, .Heap)?
+        let idx = s.execute(mut e, 4, sql, indexed)?
+        let .Rows { rows: kept, .. } = seq.results[0] else { fail NotFound {} }
+        let .Rows { rows: missing, .. } = idx.results[0] else { fail NotFound {} }
+        assert kept == rows && missing.is_empty()
+    }
+}
+
+@tag("native")
+test "a failed backfill or primary key move cannot change the schema or other rows" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let _ = s.execute(mut e, 1, "CREATE TABLE t(k bigint PRIMARY KEY,v text); INSERT INTO t VALUES(-1,'x'),(0,NULL),(2,'new')", .Heap)?
+        let query = "SELECT * FROM t ORDER BY k"
+        let initial = s.execute(mut e, 2, query, .Heap)?
+        for sql in ["INSERT INTO t VALUES (7,'a'),(7,'b')", "UPDATE t SET k=2 WHERE k=-1"] {
+            let reply = s.execute(mut e, 3, sql, .Heap)?
+            assert reply.results == [.Failure(.{ code: "23505", schema: "public", table: "t", constraint: "t_pkey" })]
+            assert s.execute(mut e, 3, query, .Heap)? == initial
+        }
+        let alter = s.execute(mut e, 4, "ALTER TABLE t ADD z text NOT NULL", .Heap)?
+        assert alter.results == [.Failure(.{ code: "23502", schema: "public", table: "t", column: "z" })]
+        assert s.execute(mut e, 5, query, .Heap)? == initial
+        let nulls = s.execute(mut e, 6, "SELECT * FROM t WHERE v=NULL", .Heap)?
+        let .Rows { rows, .. } = nulls.results[0] else { fail NotFound {} }
+        assert rows.is_empty()
+    }
+}

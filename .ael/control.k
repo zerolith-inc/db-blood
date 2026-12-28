@@ -76,6 +76,7 @@ ael.Operation(ref.component("control"), "inspect") {
 
 impl.Bind(ref.invariant("scope_binding")) {
     verified_by = [
+        impl.file("pkg/executor/owner_tests.blood", purpose = "Keep simultaneous and reopened engines distinct even when their local transaction numbers and branch IDs match."),
         impl.file("formal/AuthorityRetry.tla", purpose = "進行中の取得単位で止まり次回取得を拒否する。")
     ]
     unverified = [impl.Gap { reason = "Exercise actual SQL and API access across tenants, revocation, credential expiry, name reuse and wake-up." }]

@@ -1,0 +1,168 @@
+namespace executor
+
+@derive(Eq, Show)
+pub enum Path { Heap, Index(str) }
+
+@derive(Eq, Show)
+pub struct Field { name: str, oid: u64, modifier: i64 = -1 }
+
+@derive(Eq, Show)
+pub struct Diagnostic {
+    code: str, schema: str = "", table: str = "", column: str = "", constraint: str = "", position: i32 = 0,
+}
+
+@derive(Eq, Show)
+pub enum Output {
+    Empty
+    Command(str)
+    Rows { tag: str, fields: Vec<Field>, rows: Vec<Vec<Option<str>>>, path: Path }
+    Failure(Diagnostic)
+}
+
+@derive(Copy, Eq, Show)
+pub enum State { Idle, InTrans, InError }
+
+@derive(Eq, Show)
+pub struct Reply { results: Vec<Output>, state: State, waiting: bool = false }
+
+priv struct Pending { sql: str, statements: Vec<parser.Located>, path: Option<Path>, at: u64 }
+pub struct Session {
+    priv branch: u64,
+    priv owner: Option<u64>,
+    priv tx: u64,
+    priv state: State,
+    priv pending: Option<Pending>,
+}
+
+pub fn Session.new(branch: u64) -> Session {
+    .{ branch, owner: .None, tx: 0, state: .Idle, pending: .None }
+}
+
+priv fn bind(mut s: Session, e: transactions.Engine) fails { transactions.Error } {
+    let instance = e.instance_id()
+    if s.owner is .Some(id) {
+        if id != instance { fail transactions.Error.Invalid }
+    } else { s.owner = .Some(instance) }
+}
+
+pub fn Session.disconnect(mut s: Session, mut e: transactions.Engine)
+    fails { transactions.Error, branches.Error } {
+    bind(mut s, e)?
+    if s.tx != 0 { e.abort(s.tx)? }
+    s.tx = 0
+    s.state = .Idle
+    s.pending = .None
+}
+
+priv fn reject(mut s: Session, mut e: transactions.Engine) fails { transactions.Error, branches.Error } {
+    if s.state is .Idle { s.disconnect(mut e)? }
+    else if s.state is .InTrans {
+        e.reject(s.tx)?
+        s.state = .InError
+    }
+}
+
+pub fn Session.query(mut s: Session, mut e: transactions.Engine, now: u64, sql: str) -> Reply
+    needs { std.sys.Fs, commit.Events, parser.PgQuery, Pglz }
+    fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
+    submit(mut s, mut e, now, sql, .None)?
+}
+
+// The comparison harness can force either physical plan on the same SQL.
+pub fn Session.execute(mut s: Session, mut e: transactions.Engine, now: u64, sql: str, path: Path) -> Reply
+    needs { std.sys.Fs, commit.Events, parser.PgQuery, Pglz }
+    fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
+    submit(mut s, mut e, now, sql, .Some(path.clone()))?
+}
+
+priv fn submit(mut s: Session, mut e: transactions.Engine, now: u64, sql: str, path: Option<Path>) -> Reply
+    needs { std.sys.Fs, commit.Events, parser.PgQuery, Pglz }
+    fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
+    bind(mut s, e)?
+    if s.pending.is_some() { fail transactions.Error.Invalid }
+    let statements = match try parser.located(sql) {
+        .Ok(batch) => batch,
+        .Err(error) => {
+            reject(mut s, mut e)?
+            let diag: Diagnostic = match error {
+                .Syntax { code, position, .. } => .{ code, position },
+                .InvalidInput => .{ code: "22021" },
+                .InvalidResult => .{ code: "XX000" },
+            }
+            return .{ results: [.Failure(diag)], state: s.state }
+        },
+    }
+    if statements.is_empty() { return .{ results: [.Empty], state: s.state } }
+    run(mut s, mut e, now, .{ sql: sql.clone(), statements, path: path.clone(), at: 0 })?
+}
+
+// Prefix results are delivered only once. Resume the exact statement
+// that blocked, without repeating any preceding writes or COMMIT.
+pub fn Session.resume(mut s: Session, mut e: transactions.Engine, now: u64) -> Reply
+    needs { std.sys.Fs, commit.Events, Pglz }
+    fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
+    bind(mut s, e)?
+    let .Some(batch) = std.mem.replace(mut s.pending, .None) else { fail transactions.Error.Invalid }
+    run(mut s, mut e, now, batch)?
+}
+
+priv fn finish(mut s: Session, mut e: transactions.Engine, now: u64) -> transactions.Resolution
+    needs { std.sys.Fs, commit.Events }
+    fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
+    let tx = std.mem.replace(mut s.tx, 0)
+    s.state = .Idle
+    if tx == 0 { return .ReadOnly }
+    e.commit_tx(tx, now)?
+}
+
+priv fn run(mut s: Session, mut e: transactions.Engine, now: u64, batch: Pending) -> Reply
+    needs { std.sys.Fs, commit.Events, Pglz }
+    fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
+    let results: Vec<Output> = []
+    for i in batch.at..batch.statements.len() {
+        let stmt = batch.statements[i].statement
+        if stmt is .Rollback || stmt is .Commit {
+            if stmt is .Rollback || s.state is .InError {
+                s.disconnect(mut e)?
+                results.push(.Command("ROLLBACK"))
+            } else {
+                let outcome = finish(mut s, mut e, now)?
+                results.push(.Command(if outcome is .RolledBack { "ROLLBACK" } else { "COMMIT" }))
+            }
+            continue
+        }
+        if s.state is .InError {
+            results.push(.Failure(.{ code: "25P02" }))
+            break
+        }
+        if s.tx == 0 { s.tx = e.begin(s.branch, .ReadCommitted, false)? }
+        if stmt is .Begin {
+            s.state = .InTrans
+            results.push(.Command("BEGIN"))
+            continue
+        }
+        let answer: Option<Output> = try { execute_one(mut e, s.tx, now, stmt, batch.statements[i].at, batch.path)? } catch {
+            Diagnostic { code, schema, table, column, constraint, position } =>
+                .Some(.Failure(.{ code, schema, table, column, constraint, position: parser.character_position(batch.sql, position) })),
+            transactions.Error.Waiting => .None,
+            transactions.Error.Deadlock => .Some(.Failure(.{ code: "40P01" })),
+            catalog.Error.Invalid => .Some(.Failure(.{ code: "XX000" })),
+            catalog.Error.Corrupt | branches.Error.Corrupt => { reject(mut s, mut e)?; fail branches.Error.Corrupt },
+            branches.Error.Invalid => { reject(mut s, mut e)?; fail branches.Error.Invalid },
+            branches.Error.Unavailable => { reject(mut s, mut e)?; fail branches.Error.Unavailable },
+            _ => ?,
+        }
+        let .Some(output) = answer else {
+            s.pending = .Some(.{ sql: batch.sql.clone(), statements: batch.statements.clone(), path: batch.path.clone(), at: i })
+            return .{ results, state: s.state, waiting: true }
+        }
+        let failed = output is .Failure(_)
+        results.push(output)
+        if failed {
+            reject(mut s, mut e)?
+            break
+        }
+    }
+    if s.state is .Idle { let _ = finish(mut s, mut e, now)? }
+    .{ results, state: s.state }
+}

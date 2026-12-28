@@ -7,7 +7,7 @@ pub enum Kind { Bigint, Text }
 pub struct Column { name: str, kind: Kind, primary: bool = false, required: bool = false }
 
 @derive(Eq, Show)
-pub enum Literal { Null, Integer(i64), String(str) }
+pub enum Literal { Null, Integer(i64), WideInteger(str), String(str) }
 
 @derive(Eq, Show)
 pub struct Equality { column: str, value: Literal }
@@ -30,16 +30,47 @@ pub enum Statement {
 // Syntax errors reject the Query before execution. Preserve the position
 // of an unsupported statement in a valid batch for ordered execution.
 pub fn batch(sql: str) -> Vec<Statement> needs { PgQuery } fails { Error } {
+    let out: Vec<Statement> = []
+    for item in located(sql)? { out.push(item.statement.clone()) }
+    out
+}
+
+// Keep syntax offsets beside the typed operands. libpg_query uses byte
+// offsets. Reserve zero for absent positions and convert to characters
+// once when emitting an error, including any preceding statements.
+pub struct Locations {
+    relation: i32 = 0, primary: i32 = 0,
+    filter: i32 = 0, comparison: i32 = 0, operand: i32 = 0, ordering: i32 = 0,
+    target: i32 = 0, assignment: i32 = 0, values: Vec<Vec<i32>>,
+}
+pub struct Located { statement: Statement, at: Locations }
+
+priv fn location(node: std.json.Value) -> i32 {
+    let .Ok(value) = try node.get("location") else { return 0 }
+    let .Some(n) = value.as_u64() else { return 0 }
+    if n >= 2147483647 { return 0 }
+    n.to_i32() + 1
+}
+
+pub fn character_position(sql: str, byte: i32) -> i32 {
+    if byte <= 0 { return 0 }
+    let end = (byte - 1).to_u64()
+    if end > sql.len() { return 0 }
+    std.text.char_count(sql[..end]).to_i32() + 1
+}
+
+pub fn located(sql: str) -> Vec<Located> needs { PgQuery } fails { Error } {
     let json = parse(sql)?
     let .Ok(root) = try std.json.Value.parse(json) else { fail .InvalidResult }
     let .Ok(nodes) = try root.get("stmts") else { fail .InvalidResult }
     if !nodes.is_array() { fail .InvalidResult }
-    let out: Vec<Statement> = []
+    let out: Vec<Located> = []
     for i in 0..nodes.len() {
         let .Ok(item) = try nodes.at(i) else { fail .InvalidResult }
         let .Ok(stmt) = try item.get("stmt") else { fail .InvalidResult }
-        let decoded: Option<Statement> = try statement(stmt)
-        out.push(decoded ?? Statement.Unsupported)
+        let at = Locations { values: [] }
+        let decoded: Option<Statement> = try statement(stmt, mut at)
+        out.push(.{ statement: decoded ?? Statement.Unsupported, at })
     }
     out
 }
@@ -65,13 +96,14 @@ priv fn one(nodes: std.json.Value) -> std.json.Value fails { NotFound } {
     nodes.at(0)?
 }
 
-priv fn relation(node: std.json.Value) -> str fails { NotFound } {
+priv fn relation(node: std.json.Value, mut at: Locations) -> str fails { NotFound } {
     fields(node, ["relname", "inh", "relpersistence", "location"])?
     if text(node, "relpersistence")? != "p" || node.get("inh")?.as_bool() != .Some(true) { fail NotFound {} }
+    at.relation = location(node)
     text(node, "relname")?
 }
 
-priv fn statement(node: std.json.Value) -> Statement fails { NotFound } {
+priv fn statement(node: std.json.Value, mut at: Locations) -> Statement fails { NotFound } {
     if (try node.get("TransactionStmt")) is .Ok(tx) {
         fields(tx, ["kind", "location"])?
         let kind = text(tx, "kind")?
@@ -80,18 +112,20 @@ priv fn statement(node: std.json.Value) -> Statement fails { NotFound } {
         if kind == "TRANS_STMT_ROLLBACK" { return .Rollback }
         fail NotFound {}
     }
-    if (try node.get("SelectStmt")) is .Ok(query) { return select_rows(query)? }
-    if (try node.get("InsertStmt")) is .Ok(insert) { return insert_rows(insert)? }
+    if (try node.get("SelectStmt")) is .Ok(query) { return select_rows(query, mut at)? }
+    if (try node.get("InsertStmt")) is .Ok(insert) { return insert_rows(insert, mut at)? }
     if (try node.get("DeleteStmt")) is .Ok(del) {
         fields(del, ["relation", "whereClause"])?
-        return .Delete { table: relation(del.get("relation")?)?, predicate: predicate(del)? }
+        return .Delete { table: relation(del.get("relation")?, mut at)?, predicate: predicate(del, mut at)? }
     }
     if (try node.get("UpdateStmt")) is .Ok(update) {
         fields(update, ["relation", "targetList", "whereClause"])?
         let target = one(update.get("targetList")?)?.get("ResTarget")?
         fields(target, ["name", "val", "location"])?
-        return .Update { table: relation(update.get("relation")?)?, column: text(target, "name")?,
-            value: literal(target.get("val")?)?, predicate: predicate(update)? }
+        at.target = location(target)
+        at.assignment = location(target.get("val")?.get("A_Const")?)
+        return .Update { table: relation(update.get("relation")?, mut at)?, column: text(target, "name")?,
+            value: literal(target.get("val")?)?, predicate: predicate(update, mut at)? }
     }
-    ddl(node)?
+    ddl(node, mut at)?
 }

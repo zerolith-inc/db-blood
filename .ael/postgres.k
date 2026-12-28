@@ -69,16 +69,27 @@ ael.Operation(ref.component("postgres"), "execute") {
 }
 
 impl.Bind(ref.component("postgres")) {
-    owns = [impl.glob("pkg/parser/**"), impl.glob("pkg/catalog/**")]
+    owns = [impl.glob("pkg/parser/**"), impl.glob("pkg/executor/**"), impl.glob("pkg/catalog/**"), impl.glob("formal/sql_process.py")]
 }
 
 impl.Bind(ref.invariant("sql_observations")) {
     verified_by = [
+        impl.file("pkg/executor/width_tests.blood", purpose = "Exercise physical row width, alignment, NULL bitmap, compression and external values at the pinned heap limits."),
+        impl.file("pkg/executor/namespace_tests.blood", purpose = "Reject implicit catalog collisions before publication, excessive columns and mismatched operator types at their source."),
+        impl.file("formal/postgres/relations.py", purpose = "Check the built-in relations that precede public tables in the pinned default search path."),
+        impl.file("pkg/executor/index_size_tests.blood", purpose = "Check PostgreSQL compressed and uncompressed B-tree boundaries, diagnostic names, rollback and backfill retry."),
         impl.file("formal/postgres/tuple_limits.py", purpose = "Replay PostgreSQL heap and B-tree size boundaries including PGLZ, diagnostic names and transaction rollback."),
         impl.file("formal/postgres/local_server.py", purpose = "Check the exact Simple Query sequence and observations, including transaction state after errors and effects visible on reconnect."),
         impl.file("formal/postgres/parser.jsonl", purpose = "Distinguish parse failures from later errors by checking whether a leading statement ran on PostgreSQL 18.7."),
         impl.file("pkg/parser/parser_tests.blood", purpose = "Parse whole Query messages from the PostgreSQL transcripts, check statement counts and character positions, and retain owned diagnostics."),
         impl.file("pkg/parser/statements_tests.blood", purpose = "Check typed DDL and row operands and reject silent loss of SQL clauses when converting PostgreSQL parse trees."),
+        impl.file("pkg/executor/direct_tests.blood", purpose = "Replay each direct Query with its transaction state, tags, errors, column metadata and rows on live Blood branches."),
+        impl.file("pkg/executor/boundary_tests.blood", purpose = "Separate syntax, unsupported operations and execution failure across an explicit commit and a failed transaction."),
+        impl.file("pkg/executor/write_tests.blood", purpose = "Check type conversion, arity, affected rows, key changes and constraint failures in direct statements."),
+        impl.file("pkg/executor/ddl_tests.blood", purpose = "Reject invisible relations and system column collisions, and retain generated primary key names."),
+        impl.file("pkg/executor/retention_tests.blood", purpose = "Recover a multi-statement transaction whose encoded UPDATE exceeds sixteen MiB."),
+        impl.file("pkg/executor/diagnostic_tests.blood", purpose = "Compare error priority, SQLSTATE and one-based character position across multibyte Query batches."),
+        impl.file("pkg/executor/integer_tests.blood", purpose = "Check the SQLSTATE and value of signed, separated and nondecimal bigint input."),
         impl.file("formal/postgres/compat.py", purpose = "Calibrate per-message comparison on separate disposable clusters. Record product trials separately."),
         impl.file("formal/postgres/known.json", purpose = "Require a reviewed signature for each tolerated pair of observations."),
         impl.file("formal/postgres/upstream.py", purpose = "Check pinned pg_regress, isolation, wire protocol and external client cases."),
@@ -91,11 +102,18 @@ impl.Bind(ref.invariant("sql_observations")) {
 
 impl.Bind(ref.invariant("index_equivalence")) {
     verified_by = [
+        impl.file("pkg/executor/planning_tests.blood", purpose = "Choose a visible index for equality and trace its real bounds across rollback and two reads of the same transaction."),
+        impl.file("pkg/executor/publication_tests.blood", purpose = "Exercise both physical indexes after concurrent backfill and check atomic rejection of an oversized key."),
+        impl.file("pkg/executor/index_size_tests.blood", purpose = "Check PostgreSQL compressed and uncompressed B-tree boundaries, diagnostic names, rollback and backfill retry."),
         impl.file("formal/RetainedIndex.lean", purpose = "Show compaction preserves the winning mutation and logical posting lists for every retained cut."),
         impl.file("pkg/catalog/codec_tests.blood", purpose = "Require intact typed schema and row frames including append-only changes and NULL extension of inherited rows."),
         impl.file("pkg/catalog/keys_tests.blood", purpose = "Keep physical locators in disjoint, typed table and index namespaces, including duplicate values."),
+        impl.file("pkg/executor/direct_tests.blood", purpose = "Compare both paths independently with each PostgreSQL result across the same committed and private changes."),
+        impl.file("pkg/executor/boundary_tests.blood", purpose = "Check backfill and historical index deletion across checkpoint, primary key reuse and restart."),
+        impl.file("pkg/executor/write_tests.blood", purpose = "Inspect physical entries for both secondary indexes after key moves, NULL transitions, deletion and rollback."),
+        impl.file("pkg/executor/retention_tests.blood", purpose = "Compare three-column rows and five index probes on restored and surviving branches before and after compaction."),
         impl.file("formal/postgres/plans.py", purpose = "Compare PostgreSQL sequential and named index paths with expected rows across private writes and fixed snapshots.")]
-    unverified = [impl.Gap { reason = "Force both plans on the same snapshots before and after fork, rollback, compaction and restart once the executor exists." }]
+    unverified = [impl.Gap { reason = "Direct SQL exercises both paths for the demo. Force both plans across the full candidate corpus before and after fork, rollback, compaction and restart, including historical connections." }]
 }
 
 ael.Requirement("sql_surface") {

@@ -1,0 +1,164 @@
+namespace executor
+
+@tag("native")
+test "UPDATE waits on the original row and rechecks committed values without seeing later inserts" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        for outcome in ["COMMIT", "ROLLBACK", "replace"] {
+            std.sys.Fs.make_dir_all(outcome)?
+            let e = open_engine(outcome, .Create)?
+            defer transactions.Engine.close(move e)
+            let a = Session.new(0)
+            let b = Session.new(0)
+            let _ = a.execute(mut e, 1, "CREATE TABLE t(k bigint PRIMARY KEY,v text); CREATE INDEX iv ON t(v); INSERT INTO t VALUES(1,'a'),(2,'a')", .Heap)?
+            let sql = if outcome == "replace" { "BEGIN; DELETE FROM t WHERE k=2; INSERT INTO t VALUES(2,'a')" }
+                else { "BEGIN; UPDATE t SET v='b' WHERE k=2; INSERT INTO t VALUES(3,'a')" }
+            assert a.execute(mut e, 2, sql, .Heap)?.state is .InTrans
+            let waiting = b.execute(mut e, 3, "BEGIN; UPDATE t SET v='c' WHERE v='a'; COMMIT", .Heap)?
+            assert waiting.waiting && waiting.state is .InTrans && waiting.results == [.Command("BEGIN")]
+            let retry = b.resume(mut e, 4)?
+            assert retry.waiting && retry.results.is_empty()
+            let _ = a.execute(mut e, 5, if outcome == "ROLLBACK" { "ROLLBACK" } else { "COMMIT" }, .Heap)?
+            let done = b.resume(mut e, 6)?
+            let tag = if outcome == "ROLLBACK" { "UPDATE 2" } else { "UPDATE 1" }
+            assert !done.waiting && done.state is .Idle && done.results == [.Command(tag.clone()), .Command("COMMIT")]
+            let .Rows { rows, .. } = b.execute(mut e, 7, "SELECT * FROM t ORDER BY k", .Heap)?.results[0] else { fail NotFound {} }
+            let want: Vec<Vec<Option<str>>> = [[.Some("1"),.Some("c")]]
+            if outcome == "COMMIT" { want.push([.Some("2"),.Some("b")]); want.push([.Some("3"),.Some("a")]) }
+            else { want.push([.Some("2"),.Some(if outcome == "ROLLBACK" { "c" } else { "a" })]) }
+            assert rows == want
+            let .Rows { rows: indexed, .. } = b.execute(mut e, 7, "SELECT * FROM t WHERE v='c' ORDER BY k", .Index("iv"))?.results[0] else { fail NotFound {} }
+            if outcome == "ROLLBACK" { assert indexed == want }
+            else { assert indexed == [[.Some("1"),.Some("c")]] }
+        }
+    }
+}
+
+@tag("native")
+test "unique key waits roll back the entire implicit batch or insert each row once" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        for outcome in ["COMMIT", "ROLLBACK"] {
+            std.sys.Fs.make_dir_all(outcome)?
+            let e = open_engine(outcome, .Create)?
+            defer transactions.Engine.close(move e)
+            let a = Session.new(0)
+            let b = Session.new(0)
+            let _ = a.execute(mut e, 1, "CREATE TABLE t(k bigint PRIMARY KEY,v text); CREATE INDEX iv ON t(v); INSERT INTO t VALUES(1,'a')", .Heap)?
+            let _ = a.execute(mut e, 2, "BEGIN; INSERT INTO t VALUES(3,'a')", .Heap)?
+            let wait = b.execute(mut e, 3, "DELETE FROM t WHERE k=1; INSERT INTO t VALUES(4,'a'),(3,'b')", .Heap)?
+            assert wait.waiting && wait.results == [.Command("DELETE 1")]
+            assert b.resume(mut e, 4)?.waiting
+            let _ = a.execute(mut e, 5, outcome, .Heap)?
+            let done = b.resume(mut e, 6)?
+            assert !done.waiting && done.state is .Idle
+            let .Rows { rows, .. } = b.execute(mut e, 7, "SELECT * FROM t ORDER BY k", .Heap)?.results[0] else { fail NotFound {} }
+            if outcome == "COMMIT" {
+                assert done.results == [.Failure(.{ code: "23505", schema: "public", table: "t", constraint: "t_pkey" })]
+                assert rows == [[.Some("1"),.Some("a")],[.Some("3"),.Some("a")]]
+            } else {
+                assert done.results == [.Command("INSERT 0 2")]
+                assert rows == [[.Some("3"),.Some("b")],[.Some("4"),.Some("a")]]
+            }
+        }
+    }
+}
+
+@tag("native")
+test "distinct INSERTs commit in reverse order without reusing either locator on reopening" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        {
+            let e = open_engine("data", .Create)?
+            defer transactions.Engine.close(move e)
+            let a = Session.new(0)
+            let b = Session.new(0)
+            let _ = a.execute(mut e, 1, "CREATE TABLE t(k bigint PRIMARY KEY,v text); CREATE INDEX iv ON t(v)", .Heap)?
+            let _ = a.execute(mut e, 2, "BEGIN; INSERT INTO t VALUES(1,'x')", .Heap)?
+            let other = b.execute(mut e, 3, "INSERT INTO t VALUES(2,'x')", .Heap)?
+            assert !other.waiting && other.results == [.Command("INSERT 0 1")]
+            assert a.execute(mut e, 4, "COMMIT", .Heap)?.results == [.Command("COMMIT")]
+        }
+        let e = open_engine("data", .Recover)?
+        defer transactions.Engine.close(move e)
+        let c = Session.new(0)
+        assert c.execute(mut e, 5, "INSERT INTO t VALUES(3,'x')", .Heap)?.results == [.Command("INSERT 0 1")]
+        let .Rows { rows, .. } = c.execute(mut e, 6, "SELECT * FROM t WHERE v='x' ORDER BY k", .Index("iv"))?.results[0] else { fail NotFound {} }
+        assert rows == [[.Some("1"),.Some("x")],[.Some("2"),.Some("x")],[.Some("3"),.Some("x")]]
+    }
+}
+
+@tag("native")
+test "unique checks wait through non-key updates even when the original key is unchanged" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        for end in ["DELETE FROM t; COMMIT", "COMMIT", "ROLLBACK"] {
+            std.sys.Fs.make_dir_all(end)?
+            let e = open_engine(end, .Create)?
+            defer transactions.Engine.close(move e)
+            let a = Session.new(0)
+            let b = Session.new(0)
+            let _ = a.query(mut e, 1, "CREATE TABLE t(k bigint PRIMARY KEY,v text); INSERT INTO t VALUES(1,'a')")?
+            for value in ["a", "b"] {
+                let _ = a.query(mut e, 2, "BEGIN; UPDATE t SET v='$value'")?
+                let attempt = b.query(mut e, 2, "INSERT INTO t VALUES(1,'x')")?
+                assert attempt.waiting && attempt.results.is_empty()
+                assert b.resume(mut e, 2)?.waiting
+                let finish = a.query(mut e, 2, end)?
+                assert finish.state is .Idle && !finish.waiting
+                let reply = b.resume(mut e, 2)?
+                assert !reply.waiting && reply.state is .Idle
+                if end == "DELETE FROM t; COMMIT" { assert reply.results == [.Command("INSERT 0 1")] }
+                else { assert reply.results == [.Failure(.{ code: "23505", schema: "public", table: "t", constraint: "t_pkey" })] }
+                let .Rows { rows, .. } = a.query(mut e, 2, "SELECT * FROM t")?.results[0] else { fail NotFound {} }
+                let final_value = if end == "COMMIT" { value } else if end == "ROLLBACK" { "a" } else { "x" }
+                assert rows == [[.Some("1"),.Some(final_value.clone())]]
+            }
+        }
+    }
+}
+
+@tag("native")
+test "competing relation creators distinguish a catalog conflict from an already visible name" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        let table = "CREATE TABLE u(i bigint)"
+        let index = "CREATE INDEX u ON t(v)"
+        for first in [table.clone(), index.clone()] {
+            for second in [table.clone(), index.clone()] {
+                let path = "$first $second"
+                std.sys.Fs.make_dir_all(path)?
+                let e = open_engine(path, .Create)?
+                defer transactions.Engine.close(move e)
+                let a = Session.new(0)
+                let b = Session.new(0)
+                let _ = a.query(mut e, 1, "CREATE TABLE t(v text)")?
+                let _ = a.query(mut e, 2, "BEGIN; $first")?
+                assert b.query(mut e, 3, second)?.waiting
+                assert a.query(mut e, 4, "COMMIT")?.results == [.Command("COMMIT")]
+                let conflict = b.resume(mut e, 5)?
+                let both = first == table && second == table
+                let catalog_name = if both { "pg_type" } else { "pg_class" }
+                let constraint = if both { "pg_type_typname_nsp_index" } else { "pg_class_relname_nsp_index" }
+                assert conflict.results == [.Failure(.{ code: "23505", schema: "pg_catalog", table: catalog_name, constraint })]
+                assert b.query(mut e, 6, second)?.results == [.Failure(.{ code: "42P07" })]
+            }
+        }
+    }
+}
+
+@tag("native")
+test "UPDATE checks NOT NULL on a matched row before waiting for a concurrent delete" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let a = Session.new(0)
+        let b = Session.new(0)
+        let _ = a.query(mut e, 1, "CREATE TABLE t(k bigint PRIMARY KEY,v text NOT NULL); INSERT INTO t VALUES(1,'a'),(2,'b')")?
+        assert a.query(mut e, 2, "BEGIN; DELETE FROM t WHERE k=1")?.state is .InTrans
+        let reply = b.query(mut e, 3, "DELETE FROM t WHERE k=2; UPDATE t SET v=NULL WHERE k=1")?
+        assert !reply.waiting && reply.state is .Idle
+        assert reply.results == [.Command("DELETE 1"), .Failure(.{ code: "23502", schema: "public", table: "t", column: "v" })]
+        assert b.query(mut e, 4, "UPDATE t SET v=NULL WHERE k=3")?.results == [.Command("UPDATE 0")]
+        let _ = a.query(mut e, 5, "COMMIT")?
+        let .Rows { rows, .. } = b.query(mut e, 6, "SELECT * FROM t")?.results[0] else { fail NotFound {} }
+        assert rows == [[.Some("2"),.Some("b")]]
+    }
+}
