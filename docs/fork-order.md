@@ -1,37 +1,37 @@
-# 親の更新中にブランチを作る
+# Creating a branch while the parent is being updated
 
-**時点を指定せずに分岐すると、DB の確定順で分岐より前に確定した親の変更だけが子に入ります。** 分岐の要求を受け付けた後でも、子の作成が確定する前に親が更新を確定すれば、子は更新後の値を読みます。親のクライアントに COMMIT の応答が届いている必要はありません。
+**When you fork without specifying a point in time, the child inherits only the parent changes that precede the fork in the database's commit order.** If the parent commits an update after the database accepts the fork request but before it commits the creation of the child, the child reads the updated values. The parent's client need not have received the COMMIT response yet.
 
-## 2 行で確かめる手順
+## Two-row test procedure
 
-[合格条件](../.ael/fork_order.k)では、親に `accounts(id integer primary key, v integer not null)` を用意し、初期行 `(1,10), (2,20)` を確定します。親の書き手は同じトランザクションで、まず id 1 の値を 11、次に id 2 の値を 21 にします。表の組は、各接続で `SELECT v FROM accounts ORDER BY id` を実行したときの 2 行の値です。
+The [acceptance criteria](../.ael/fork_order.k) start with `accounts(id integer primary key, v integer not null)` on the parent and committed rows `(1,10), (2,20)`. In one transaction, the writer on the parent first sets the value for id 1 to 11, then the value for id 2 to 21. Each pair in the table gives the two values returned by `SELECT v FROM accounts ORDER BY id` on the indicated connection.
 
-| 子の作成が確定する時点 | 親の書き手 | 親の別接続 | 子の初期値 |
+| When the database commits the creation of the child | Parent writer | Another connection to the parent | Initial values on the child |
 | --- | --- | --- | --- |
-| BEGIN 後、更新前 | 10, 20 | 10, 20 | 10, 20 |
-| 1 行だけ更新済み | 11, 20 | 10, 20 | 10, 20 |
-| 2 行とも更新済み、未確定 | 11, 21 | 10, 20 | 10, 20 |
-| 親が 0、1、2 行のいずれかで ROLLBACK した後 | 10, 20 | 10, 20 | 10, 20 |
-| 親の変更は確定済み、応答を保留中 | 応答待ち | 11, 21 | 11, 21 |
-| 親が COMMIT の成功応答を受け取った後 | 11, 21 | 11, 21 | 11, 21 |
+| After BEGIN, before either update | 10, 20 | 10, 20 | 10, 20 |
+| After updating just one row | 11, 20 | 10, 20 | 10, 20 |
+| After updating both rows, before commit | 11, 21 | 10, 20 | 10, 20 |
+| After the parent issues ROLLBACK with zero, one, or two rows updated | 10, 20 | 10, 20 | 10, 20 |
+| After the parent commits, while the response is withheld | Awaiting response | 11, 21 | 11, 21 |
+| After the parent receives a successful COMMIT response | 11, 21 | 11, 21 | 11, 21 |
 
-各行を独立に試します。分岐の受け付けと確定の間に親が確定する順序も含めます。製品では各操作の進行を同期し、DB の確定順を記録して、親子それぞれの READ COMMITTED 接続で比較します。
+Test each row independently. Include the ordering in which the parent commits between acceptance of the fork request and commit of the fork. In product tests, synchronize the steps of each operation, record the database's commit order, and compare the results using READ COMMITTED connections to the parent and child.
 
-子ではどちらか 1 行だけを 99 に更新するか、削除します。例えば親が 1 行だけ更新した時点で分岐し、子で id 1 を削除してから親が 2 行目も更新して確定すると、親は `(1,11), (2,21)`、子は `(2,20)` だけです。親が取り消した場合は親だけが初期値に戻ります。親の確定・取消後に子を編集する順序でも、親と子の他方の行を変えないことを確認します。
+On the child, pick either row and set its value to 99 or delete it. For example, fork after the parent has updated only one row, delete id 1 on the child, then have the parent update the second row and commit. The parent now holds `(1,11), (2,21)`, and the child holds only `(2,20)`. If the parent rolls back, only the parent returns to its initial values. Also test editing the child after the parent commits or rolls back. Verify that the edit leaves the parent and the other row on the child unchanged.
 
-## モデルが検出する誤り
+## Errors the model detects
 
-[TLA+](../formal/ForkOrder.tla) と [TLC 設定](../formal/ForkOrder.cfg) は、親のトランザクション 1 件、分岐 1 回、子の確定済み編集 1 回までを扱います。削除はモデル内で値 0 を使って行の不在を表します。正しいモデルで TLC は 64 状態を探索しました。次は一時コピーで 1 箇所ずつ誤りを入れたときの最短の反例です。「受付」「分岐」は子の作成要求とその確定、「確定」は親の更新の確定です。
+The [TLA+ model](../formal/ForkOrder.tla) and [TLC configuration](../formal/ForkOrder.cfg) cover one parent transaction, one fork, and at most one committed edit on the child. The model uses 0 to represent a missing row after deletion. TLC explored 64 states in the correct model. The table lists the shortest counterexamples obtained by injecting one fault at a time into a temporary copy. “Request” and “fork” mark acceptance and commit of the child creation request. “Commit” refers to the parent's update.
 
-| 入れた誤り | 操作順 | 違反した条件 |
+| Injected fault | Order of operations | Violated invariant |
 | --- | --- | --- |
-| 分岐で未確定の値を読む（`cut' = pending`） | 1 行目を更新 → 受付 → 分岐 | `PublicationOrder` |
-| 受付時の値を使う（`cut' = requested`） | 2 行を順に更新 → 受付 → 確定 → 分岐 | `PublicationOrder` |
-| 応答まで旧値を使う | 2 行を順に更新 → 確定 → 受付 → 分岐 | `PublicationOrder` |
-| 親の現在値を毎回読む | 2 行を順に更新 → 受付 → 分岐 → 確定 | `ChildRows` |
-| 親の確定時に子の分岐時点も進める | 2 行を順に更新 → 受付 → 分岐 → 確定 | `FixedCut` |
-| 取消後も未確定値を残す | 1 行目を更新 → 取消 | `ParentRows` |
-| 子の削除を親にも反映する | 受付 → 分岐 → 子で id 1 を削除 | `ParentRows` |
-| 削除済みの行を親から読み直す | 受付 → 分岐 → 子で id 1 を削除 | `ChildRows` |
+| Read uncommitted values at the fork (`cut' = pending`) | Update row 1 → request → fork | `PublicationOrder` |
+| Use the values at request time (`cut' = requested`) | Update both rows in order → request → commit → fork | `PublicationOrder` |
+| Use the old values until the response arrives | Update both rows in order → commit → request → fork | `PublicationOrder` |
+| Always read the parent's current values | Update both rows in order → request → fork → commit | `ChildRows` |
+| Advance the child's fork point when the parent commits | Update both rows in order → request → fork → commit | `FixedCut` |
+| Keep uncommitted values after rollback | Update row 1 → roll back | `ParentRows` |
+| Apply a deletion on the child to the parent as well | Request → fork → delete id 1 on the child | `ParentRows` |
+| Read a deleted row from the parent again | Request → fork → delete id 1 on the child | `ChildRows` |
 
-リポジトリ直下で `nix develop -c bash formal/check.sh` を実行します。対象は有限の操作順と可視性です。分岐は Zerolith 独自の操作です。Blood の実接続、索引、スキーマ変更、障害復旧、進行保証はこのモデルでは検証できません。
+Run `nix develop -c bash formal/check.sh` from the repository root. The model covers visibility over a finite set of operation orderings. Forking is specific to Zerolith. The model cannot verify live Blood connections, indexes, schema changes, crash recovery, or progress guarantees.

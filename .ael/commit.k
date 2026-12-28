@@ -48,7 +48,7 @@ impl.Bind(ref.invariant("quorum_authority")) {
     verified_by = [
         impl.file("formal/PeerDecision.tla", purpose = "Fence a decision when the waiting member disappears even if its peer has not observed a newer epoch."),
         impl.file("formal/quorum_process.py", purpose = "Reject delayed requests on a lone member and fence old fresh reads across loss, restart and pair change."),
-        impl.file("formal/Quorum.tla", purpose = "現在の過半数を得たリーダーのみ応答する。")
+        impl.file("formal/Quorum.tla", purpose = "Allow only a leader with a current majority to respond.")
     ]
     unverified = [impl.Gap { reason = "Extend the local three-process authority test to independent hosts with real network partitions, crashes and delayed old-leader traffic." }]
 }
@@ -119,7 +119,7 @@ impl.Bind(ref.component("commit")) {
 
 impl.Bind(ref.invariant("durable_before_ack")) {
     verified_by = [
-        impl.file("formal/RecoveryOrder.tla", purpose = "成功応答済みの全更新を復元する。"),
+        impl.file("formal/RecoveryOrder.tla", purpose = "Recover every acknowledged update."),
         impl.symbol("simulate_commit_faults", file = "verification/rust/crates/verification/tests/commit.rs"),
         impl.symbol("reject_invalid_recovery", file = "verification/rust/crates/verification/tests/commit.rs")
     ]
@@ -129,7 +129,7 @@ impl.Bind(ref.invariant("durable_before_ack")) {
 impl.Bind(ref.invariant("register_order")) {
     verified_by = [
         impl.file("formal/replicas.py", purpose = "Calibrate real-time ordering on two synchronous PostgreSQL writes, standby restart, replay pause and promotion."),
-        impl.file("formal/register.py", purpose = "実時間順を満たす単一キー履歴だけを受理する。"),
+        impl.file("formal/register.py", purpose = "Accept only single-key histories consistent with real-time order."),
         impl.symbol("simulate_commit_faults", file = "verification/rust/crates/verification/tests/commit.rs"),
         impl.symbol("reject_invalid_histories", file = "verification/rust/crates/verification/tests/commit.rs"),
         impl.file("verification/rust/crates/verification/tests/commit.rs", purpose = "Pin the register transition oracle and fault scheduler together with the histories.")

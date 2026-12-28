@@ -16,6 +16,13 @@ Write == /\ ~discard /\ block # "failed"
          /\ staged' = ~staged /\ event' = "write"
          /\ UNCHANGED <<discard, committed>>
 
+\* A flushed command may be followed by a Simple Query in BEGIN.
+\* Neither its ReadyForQuery nor an empty Parse consumes the staged row.
+Preserve == /\ ~discard /\ block \in {"explicit", "implicit"}
+            /\ \/ event' \in {"flush", "emptyParse"}
+               \/ block = "explicit" /\ event' = "simpleSet"
+            /\ UNCHANGED <<block, discard, committed, staged>>
+
 Error == /\ ~discard
          /\ block' = IF block \in {"explicit", "failed"} THEN "failed" ELSE "implicit"
          /\ discard' = TRUE /\ event' = "error"
@@ -43,7 +50,7 @@ Finish == /\ ~discard /\ block \in {"explicit", "failed"}
           /\ staged' = committed' /\ block' = "idle"
           /\ UNCHANGED discard
 
-Next == Begin \/ Write \/ Error \/ Skip \/ Sync \/ DeferredFailure \/ Finish
+Next == Begin \/ Write \/ Preserve \/ Error \/ Skip \/ Sync \/ DeferredFailure \/ Finish
 Spec == Init /\ [][Next]_vars
 
 DiscardUntilSync == [][discard /\ event' # "sync" =>
@@ -58,5 +65,7 @@ SyncBoundary == [][event' = "sync" =>
                     /\ (block = "implicit" /\ ~discard => committed' = staged)]_vars
 FailedSync == [][event' = "sync_error" =>
                  block' = "idle" /\ ~discard' /\ committed' = committed]_vars
+PendingWrite == [][event' \in {"flush", "emptyParse", "simpleSet"} =>
+                     UNCHANGED <<block, discard, committed, staged>>]_vars
 IdleIsClean == block = "idle" => ~discard /\ committed = staged
 =========================================================================

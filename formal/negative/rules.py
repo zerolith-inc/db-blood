@@ -150,6 +150,17 @@ RULES = [
     ("Extended", "IF discard THEN committed ELSE staged", "staged", "PublishOnlyOnSuccess"),
     ("ForkOrder", "cut' = parent", "cut' = requested", "PublicationOrder"),
     ("Outcome", """row' = IF d = "committed" THEN 1 ELSE 0""", "row' = 0", "Evidence"),
+    ("Rebind", r"""event' = "idle" /\ portal' = 0""", r"""event' = "idle" /\ portal' = portal""", "NoStalePortal"),
+    ("Rebind", "UNCHANGED <<prepared, width>>", r"prepared' = 0 /\ UNCHANGED width", "Lifetime"),
+    ("Rebind", "IF prepared = width", "IF prepared # 0", "Revalidate"),
+    ("PortalError", 'IF tx = "T" /\\ portal = "end"', 'IF portal = "end"', "Recovery"),
+    ("PortalError", '''action' = "plan" -> "empty"''', '''action' = "plan" -> "command"''', "FailureStage"),
+    ("PortalError", '''IF action' = "simpleInsert" \\/ portal = "end"''', 'IF portal = "end"', "SimpleBoundary"),
+    ("PortalView", 'THEN pin ELSE', 'THEN <<head, pin[2]>> ELSE', "Snapshot"),
+    ("PortalView", 'THEN pin ELSE', 'THEN <<pin[1], edits>> ELSE', "Snapshot"),
+    ("PortalView", """state' = "drained" /""", """state' = "absent" /""", "Lifetime"),
+    ("PortalView", """state' = "drained" /\\ pin' = "none"\n""",
+     """state' = "drained" /\\ pin' = pin\n""", "Release"),
     ("Portals", 'IF capped THEN "suspended" ELSE "complete"', '"complete"', "Movement"),
     ("Quorum", "shown[e] # None /\\ Round(e)", "shown[e] # None", "Responses"),
     ("RecoveryOrder", "(1..Applied) \\ sent", "(1..Complete) \\ sent", "WholePrefix"),
@@ -272,7 +283,7 @@ def reject_other_rules():
 
 
 if __name__ == "__main__":
-    if len(RULES) != 151 or len({r[0] for r in RULES}) != 26:
+    if len(RULES) != 161 or len({r[0] for r in RULES}) != 29:
         raise AssertionError("missing TLC mutation")
     for rule in RULES:
         reject_tla(*rule)

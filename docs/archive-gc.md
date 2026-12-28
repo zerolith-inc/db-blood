@@ -1,66 +1,66 @@
-# アーカイブの公開と旧世代の回収
+# Publishing archives and reclaiming old generations
 
-**復元できる位置は、必要なファイルと連続した確定済み WAL を検証し、公開記録を切り替えたときだけ進みます。** 切り替え後も、子や読み取り中の処理が旧世代を参照する間は、その世代の WAL を含めて保持します。
+**The restore point advances only when the system verifies the required files and a contiguous sequence of committed WAL records, then switches the publication record.** After the switch, the system retains the old generation, including its WAL, as long as a child branch or an active reader still references it.
 
-[合格条件](../.ael/archive_gc.k)と[検査コード](../formal/archive_gc.py)は、[公開中断の試験](../.ael/records.k)と[容量の計算例](../.ael/workspaces.k)を組み合わせています。リポジトリ直下で `nix develop -c python3 -I formal/archive_gc.py` を実行します。
+The [acceptance criteria](../.ael/archive_gc.k) and [checker](../formal/archive_gc.py) combine the [interrupted publication tests](../.ael/records.k) with the [storage accounting example](../.ael/workspaces.k). Run `nix develop -c python3 -I formal/archive_gc.py` from the repository root.
 
-## 障害の直後に何が戻るか
+## What a restore returns immediately after a failure
 
-| 障害時の公開記録 | チェックポイント | 再生する WAL | 復元位置と行 |
+| Publication record at failure | Checkpoint | WAL to replay | Restored position and rows |
 | --- | --- | --- | --- |
-| 旧世代 G | 位置 1 に `(1, old)` | 2 で `(2, keep)` を追加 | 2 で `(1, old), (2, keep)` |
-| 新世代 A または B | 位置 2 の 2 行 | 3 でキー 1 を `new` に更新、4 でキー 2 を削除 | 4 で `(1, new)` |
-| 公開済み世代の必須データが欠落・破損 | — | — | 復元を拒否。旧世代が残っていても自動で戻さない |
+| Old generation G | `(1, old)` at position 1 | Insert `(2, keep)` at 2 | `(1, old), (2, keep)` at 2 |
+| New generation A or B | Both rows at position 2 | Update key 1 to `new` at 3 and delete key 2 at 4 | `(1, new)` at 4 |
+| Required data for the published generation is missing or corrupt | — | — | Refuse to restore. Never fall back automatically to an older generation, even if it is still available. |
 
-ローカルでは位置 5 の追加も確定済みです。位置 5 は外部復元に含めません。外部で未保護の WAL は G の公開中は 3〜5、切り替え後は 5 です。通常の再起動については[ローカル復旧](recovery-order.md)で扱います。
+An insert at position 5 has also committed locally. A restore from the external archive excludes position 5. While G is published, the archive leaves WAL positions 3–5 unprotected. After the switch, only position 5 remains unprotected. See [local recovery](recovery-order.md) for ordinary restarts.
 
-- 共有 run はすでに存在します。A のマニフェスト、ディレクトリ、カタログ、専有 run、WAL 2 件の計 6 個について、アップロード済みの組み合わせを全 64 通り調べます。同じ内容の再送を含め、公開前後でキャッシュなしの復元結果を比較します。
-- G を入力に作った A と B の両方が完成した状態から、どちらが先に公開される順も試します。応答を失って再試行しても、もう一方が遅れて完了しても、最初に公開された世代が残ります。
-- G の 5 個、A の 7 個の依存対象をそれぞれ一つずつ欠落または破損させます。書きかけのマニフェストも破損に含めます。WAL は先頭・末尾の欠落、重複、逆順、公開位置の超過、未確定を試します。参照先を確定できない場合は GC も削除を中止します。
-- アップロード内容とは別に保持したチェックポイントの位置と依存先、各確定記録を照合します。位置 2 までのチェックポイントを位置 3 までと申告して WAL 4 だけを適用すると、キー 1 が `old` のまま復元されてしまいます。この申告や、同じ世代名でディレクトリ・カタログ・run・WAL を差し替えた場合は、最終行が偶然一致しても公開・復元・GC を止めます。
+- The shared run already exists. The checker covers all 64 possible subsets of six uploads for A, comprising its manifest, directory, catalog, private run, and two WAL records. It compares restores with an empty cache before and after publication, including retries that upload identical content.
+- Both A and B are complete and built from G. The checker tries each publication order. The first generation published stays in place even if a lost response triggers a retry or the other operation completes late.
+- The checker removes or corrupts each of G's five dependencies and A's seven dependencies in turn. Corruption includes a partially written manifest. WAL cases include a missing first or last record, duplicates, reversed order, records beyond the published position, and uncommitted records. If the system cannot determine what the references point to, GC also stops deleting data.
+- The checker compares the uploads against an independent record of the checkpoint position, its dependencies, and each commit. If a checkpoint covering position 2 claims to cover position 3 and the restore applies only WAL record 4, key 1 incorrectly retains the value `old`. The system halts publication, restore, and GC if it detects this false claim or a replacement directory, catalog, run, or WAL under the same generation name, even if the final rows happen to match.
 
-## ディスク消失後に公開位置で止める検査
+## Checking that a restore stops at the published position after disk loss
 
-[Blood の復元試験](../formal/archive_restore.py)は、実際のチェックポイントと WAL を退避してから元のディレクトリを削除します。位置 10 でチェックポイントを作り、11 でブランチ 9 を更新、12 でスナップショット 5 を解放し、13 で同じ値をもう一度書きます。位置 13 までの完全な WAL が外部にあっても、公開位置に応じて次の結果を要求します。
+The [Blood restore test](../formal/archive_restore.py) saves a real checkpoint and WAL, then deletes the original directory. It takes a checkpoint at position 10, updates branch 9 at 11, releases snapshot 5 at 12, and writes the same value again at 13. Even with a complete external copy of the WAL through 13, the test requires the following results for each published position.
 
-| 公開位置 | スナップショット 5 の解放 | その後の書き込み位置 |
+| Published position | Attempt to release snapshot 5 | Position of the next write |
 | --- | --- | --- |
-| 11 | 成功して位置 12 に進む | 13 |
-| 12 | 解放済みのため拒否し、位置 12 を保つ | 13 |
+| 11 | Succeeds and advances to 12 | 13 |
+| 12 | Fails because the snapshot has already been released. The position stays at 12. | 13 |
 
-11 と 12 は全ブランチの行と差分が同じなので、解放の結果を調べると古い版に戻ったことが分かります。通常のローカル復旧では `head` は保証済みの下限です。12 の `head` と 13 までの完全な WAL を渡すと 13 まで復旧します。外部復元では、[host.restore](../pkg/host/restore.blood) が 13 までの WAL を受け取り、選択した位置までのバイト列だけを隔離先に書きます。
+Every branch has identical rows and diffs at 11 and 12, so the release result reveals whether the restore reverted to the older version. In ordinary local recovery, `head` is a guaranteed lower bound. With `head` at 12 and a complete WAL through 13, recovery reaches 13. For an external restore, [host.restore](../pkg/host/restore.blood) receives the WAL through 13 and writes only the bytes through the selected position to an isolated destination.
 
-[順序モデル](../formal/ArchiveRestore.tla)から各位置で中断なし、先頭の WAL 再生中、再生後の同期直後の 3 通りを生成します。中断時には別プロセスの同時オープンが失敗することを確かめてから復旧プロセスを強制終了します。各経路で 2 回開き直し、行と差分、上表の結果を照合します。位置 12 で必須 run または末尾の WAL が欠落・破損した場合は、入力を変えずに復旧を拒否します。
+For each position, the [ordering model](../formal/ArchiveRestore.tla) generates three cases. Recovery either runs uninterrupted, stops during replay of the first WAL record, or stops immediately after the post-replay sync. In the interrupted cases, the test verifies that a second process cannot open the database concurrently, then kills the recovery process. For each path, it reopens the database twice and checks the rows, diffs, and results in the table above. At position 12, if a required run or the WAL tail is missing or corrupt, recovery must refuse to proceed and leave the input unchanged.
 
-選択済みの公開記録には、世代、DB 全体の位置、WAL の終端、マニフェスト・head・WAL の公開範囲・各 run のキーと SHA-256 を渡します。移行前のBloodの復元処理はテナントと DB の ID、世代、依存先、head の終端を照合します。空の専用ディレクトリを排他ロックし、`.restore` で再生して DB 全体の位置が一致した後に `db` へ改名し、親ディレクトリを同期して位置を返します。強制終了の前後で `db` が存在しないことを確認し、新しい空のディレクトリで再試行します。
+The selected publication record supplies the generation, database-wide position, WAL end offset, and the keys and SHA-256 digests for the manifest, head, published WAL range, and each run. The pre-migration Blood restore procedure checks the tenant and database IDs, generation, dependencies, and end offset recorded in head. It takes an exclusive lock on a dedicated empty directory and replays the WAL in `.restore`. Once the database-wide position matches, it renames the directory to `db`, syncs the parent directory, and returns the position. The test verifies that `db` is absent both before and after the forced termination, then retries in a new empty directory.
 
-`nix develop -c tools/verify branches` で実行できます。公開記録の選択とオブジェクトの提供は試験側で行います。実際の S3 通信は別途検査します。
+Run `nix develop -c tools/verify branches`. The test selects the publication record and supplies the objects. Separate tests cover actual S3 communication.
 
-## 誰が解放すると回収できるか
+## Which references must be released before GC can reclaim space?
 
-子の分岐点から G へ、G からディレクトリを経て共有 run へと参照をたどります。子と読み取り中の処理のうちどちらを先に解放しても、もう一方が残る限り G と WAL 2 を保持します。両方の解放後には G 固有のデータを回収し、勝った世代の共有 run と WAL 3、4 を残します。削除候補の決定後に G を固定した場合も、削除直前に参照を確認し直します。
+The checker follows references from the child's fork point to G and from G through the directory to the shared run. Whether the child or the active reader releases its reference first, the system retains G and WAL record 2 while the other reference remains. Once both are released, GC reclaims data unique to G and retains the winning generation's shared run and WAL records 3 and 4. If G is pinned after GC selects deletion candidates, GC rechecks references immediately before deletion.
 
-容量は別の小さな例で run だけを数えます。所有者 1 は共有 10 バイトと専有 3 バイト、所有者 2 は共有 10 バイトを参照します。物理容量は合計 13 バイトです。
+A separate small example counts only runs. Owner 1 references 10 shared bytes and 3 private bytes. Owner 2 references the same 10 shared bytes. Total physical storage is 13 bytes.
 
-| 状態 | 所有者 1 だけを外すと回収可能 | 所有者 2 だけを外すと回収可能 |
+| State | Reclaimable by removing only owner 1 | Reclaimable by removing only owner 2 |
 | --- | ---: | ---: |
-| 読み取りなし | 3 バイト | 0 バイト |
-| 専有 run を読み取り中 | 0 バイト | 0 バイト |
-| 読み取り終了後 | 3 バイト | 0 バイト |
+| No active readers | 3 bytes | 0 bytes |
+| A reader is using the private run | 0 bytes | 0 bytes |
+| After the read finishes | 3 bytes | 0 bytes |
 
-読み取り中に所有者 1 を外した場合、読み取り終了時点ではまだ 13 バイトを占有します。GC が削除を終えると 10 バイトになります。
+If owner 1 is removed during the read, storage usage is still 13 bytes when the read finishes. It drops to 10 bytes once GC completes the deletion.
 
-## 検査が誤りを見つけられる条件
+## How the checks detect faults
 
-同じ検査に一つずつ誤りを入れ、想定した操作で不一致になることを確認します。
+The test injects one fault at a time into the same checks and verifies that the expected operation exposes the discrepancy.
 
-| 入れた誤り | 最初に失敗する操作 |
+| Injected fault | First operation to expose it |
 | --- | --- |
-| マニフェストだけで公開を許す | A のマニフェストだけを転送すると G が A に切り替わる |
-| WAL の末尾だけを確認する | 位置 2 の直後に 4 しかなくても公開できる |
-| マニフェストの申告した位置を信用する | 位置 3 の更新を飛ばしても公開できる |
-| 参照先の識別子を照合しない | A のディレクトリを G のものに差し替えても公開できる |
-| 入力世代を再確認しない | A の公開後に B が上書きする |
-| GC が削除直前の参照を無視する | 削除候補の決定後に固定した G を消す |
+| Allow publication with just the manifest | Uploading only A's manifest switches G to A |
+| Check only the WAL tail | Publication succeeds even when 4 immediately follows position 2 |
+| Trust the position claimed by the manifest | Publication succeeds despite skipping the update at position 3 |
+| Skip checks on the identifiers of referenced objects | Publication succeeds even after replacing A's directory with G's |
+| Skip the second check of the source generation | B overwrites A after A is published |
+| Ignore references immediately before GC deletes data | GC deletes G even though it was pinned after candidate selection |
 
-モデルは公開記録の原子的な切り替え、破損の検出、各 WAL の確定情報を前提にします。カタログは参照の有無だけを検査します。実際の S3 通信、確定情報の取得、バイト列の検証、容量制限、並行処理での排他、索引や管理操作を含む Blood の復元は別の試験に残ります。
+The model assumes an atomic switch of the publication record, corruption detection, and commit information for each WAL record. For the catalog, it checks only whether a reference exists. Separate tests still need to cover actual S3 communication, obtaining commit information, byte-level validation, storage limits, mutual exclusion under concurrency, and Blood restores involving indexes and administrative operations.

@@ -56,7 +56,7 @@ python3 -I wake.py
 python3 -I register.py
 
 # Keep TLC state, crash traces and generated modules out of the checkout.
-for model in ProtectedAdmission Visibility Transaction AllocationOrder CounterRead SavepointWaiters Retention Extended SimpleWait Portals ForkOrder RecoveryOrder MemberStart Quorum Handoff PeerDecision Admission Review Budget Outcome ForkRecovery AuthorityRetry RequestRecovery DropIndexOwner BranchExpiry ExpiryFloor HistoryClock BatchExpiry CommandReplay; do
+for model in ProtectedAdmission Visibility Transaction AllocationOrder CounterRead SavepointWaiters Retention Extended SimpleWait Portals PortalView PortalError Rebind ForkOrder RecoveryOrder MemberStart Quorum Handoff PeerDecision Admission Review Budget Outcome ForkRecovery AuthorityRetry RequestRecovery DropIndexOwner BranchExpiry ExpiryFloor HistoryClock BatchExpiry CommandReplay; do
     cp "$model.tla" "$model.cfg" "$work"
     (
         cd "$work"

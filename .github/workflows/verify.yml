@@ -15,35 +15,96 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  verify:
+  checks:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [engine, models, extended]
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
           fetch-depth: 0
-      - name: Verify the specification and fixture
+      - name: Run verification group
+        id: run
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          GROUP: ${{ matrix.group }}
         run: |
           set -o pipefail
+          rm -rf target/evidence
           mkdir -p target/evidence
-          # Expand BASE inside the Nix shell.
+          # Expand the revision and group inside the Nix shell.
           # shellcheck disable=SC2016
           nix --extra-experimental-features 'nix-command flakes' develop --no-update-lock-file -c bash -euo pipefail -c '
-            if [[ -n "$BASE" && ! "$BASE" =~ ^0+$ ]]; then
+            if [[ "$GROUP" == engine && -n "$BASE" && ! "$BASE" =~ ^0+$ ]]; then
               if git cat-file -e "$BASE:tools/evidence"; then
                 git show "$BASE:tools/evidence" | python3 -I - "$BASE"
               else
                 tools/evidence "$BASE"
               fi
             fi
-            tools/verify all
-          ' 2>&1 | tee target/evidence/verify.log
+            stages=("$GROUP")
+            if [[ "$GROUP" == extended ]]; then stages=(stress independent); fi
+            for stage in "${stages[@]}"; do
+              tools/verify "$stage" 2>&1 | tee "target/evidence/ci-$stage.log"
+              echo "$GITHUB_RUN_ID $(git rev-parse HEAD)" > "target/evidence/ci-$stage.revision"
+            done
+          ' 2>&1 | tee "target/evidence/ci-$GROUP-run.log"
+      - name: Publish evidence for this group
+        if: "!cancelled() && (steps.run.outcome == 'success' || steps.run.outcome == 'failure')"
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-input-${{ matrix.group }}
+          # A partial rerun replaces only the group that actually reran.
+          overwrite: true
+          path: |
+            target/evidence/ci-*.log
+            target/evidence/ci-*.revision
+            target/evidence/compat.json
+            target/evidence/native-replay.json
+            target/evidence/branch-stateful.json
+            target/evidence/blood-compound.json
+            target/evidence/first-write-wins.json
+          if-no-files-found: error
+          retention-days: 14
+      - name: Preserve failed verification inputs
+        if: failure() && (steps.run.outcome == 'success' || steps.run.outcome == 'failure')
+        uses: actions/upload-artifact@v4
+        with:
+          name: verification-${{ matrix.group }}-${{ github.run_attempt }}
+          path: |
+            target/evidence/
+            target/sqlancer/
+          retention-days: 14
+
+  verify:
+    needs: checks
+    if: "!cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)"
+    runs-on: [self-hosted, Linux, X64]
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: rm -rf target/evidence
+        id: clean
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ci-input-*
+          merge-multiple: true
+          path: target/evidence
+      - name: Validate observations and assemble the report
+        id: collect
+        if: "!cancelled() && steps.clean.outcome == 'success'"
+        env:
+          CHECKS_RESULT: ${{ needs.checks.result }}
+        run: nix --extra-experimental-features 'nix-command flakes' develop --no-update-lock-file -c tools/readiness collect
       - name: Preserve the current execution report
-        if: always()
+        if: "!cancelled() && (steps.collect.outcome == 'success' || steps.collect.outcome == 'failure')"
         uses: actions/upload-artifact@v4
         with:
           name: readiness-${{ github.run_attempt }}
@@ -59,15 +120,12 @@ jobs:
             target/evidence/quorum-process-failure.json
           if-no-files-found: error
           retention-days: 14
-      - name: Preserve failed verification inputs
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: verification-${{ github.run_attempt }}
-          path: |
-            target/evidence/
-            target/sqlancer/
-          retention-days: 14
+
+      - name: Require every group to succeed
+        if: "!cancelled()"
+        env:
+          RESULT: ${{ needs.checks.result }}
+        run: test "$RESULT" = success
 
   rust-reference:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository

@@ -60,7 +60,7 @@ impl.Bind(ref.invariant("replicated_prefix")) {
         impl.file("pkg/replication/peer_tests.blood", purpose = "Refuse a delayed same-epoch prefix without losing the longer WAL, distinguish a divergent prefix and reject an empty event before appending anything."),
         impl.file("pkg/replication/branch_tests.blood", purpose = "Recover the published journal through the branch database and check parent and child effects."),
         impl.file("formal/Handoff.tla", purpose = "Preserve A or AB across restart of the intersecting voter, then reconcile the old WAL to AC or ABC."),
-        impl.file("formal/Quorum.tla", purpose = "新リーダーと再参加後の履歴に確定済みの全記録を含める。")
+        impl.file("formal/Quorum.tla", purpose = "Include every committed record in the new leader's history and in the history after rejoining.")
     ]
     unverified = [impl.Gap { reason = "The synchronous rendezvous is local to one host. Verify distributed authority under network partitions, transport and sync failures beyond the scheduled cuts, repeated elections, branch effects and externally recorded SQL histories." }]
 }

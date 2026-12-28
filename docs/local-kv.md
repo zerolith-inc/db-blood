@@ -1,10 +1,10 @@
-# M2　ローカルの版付きKV
+# M2 — Local versioned key-value storage
 
-[Bloodの実装](../pkg/commit/store.blood)で、1つのDBの1ブランチにバイナリのキーと値を保存できます。書き込みは1プロセスが担当します。全ての版をメモリ上に保持し、再起動時はログの先頭から復元します。容量と起動時間は履歴とともに増えます。ブランチの分岐、不変ファイルへの書き出し、履歴回収はM3で扱います。
+The [Blood implementation](../pkg/commit/store.blood) stores binary keys and values on one branch in one database. A single process handles writes. The store keeps all versions in memory and recovers from the beginning of the log on restart. Storage requirements and startup time grow with the history. M3 covers branching, writing immutable files, and reclaiming history.
 
-## 別プロセスから読み直す
+## Read the data from another process
 
-リポジトリのルートで実行します。検証用の `kvcheck` は固定のデータとIDを使います。引数の末尾の `-` は障害注入用の停止点を設けない指定です。
+Run these commands from the repository root. The `kvcheck` verification program uses fixed data and IDs. The trailing `-` disables stop points for fault injection.
 
 ```sh
 nix develop -c tools/verify kv
@@ -15,7 +15,7 @@ target/kvcheck "$db" b -
 target/kvcheck "$db" inspect -
 ```
 
-最後の出力は各版の全件走査結果です。キーと値は16進数で表示します。
+The last command prints a full scan of each version, with keys and values in hexadecimal.
 
 ```text
 0
@@ -23,32 +23,32 @@ target/kvcheck "$db" inspect -
 2 02= 03=ff00
 ```
 
-版1で2キーに同じ値を設定します。版2でキー01を削除し、02に空の値を設定し、03に2バイトを書き込みます。版1は引き続き読み取れます。
+Version 1 sets two keys to the same value. Version 2 deletes key 01, sets 02 to an empty value, and writes two bytes to 03. Version 1 remains readable.
 
-## エンジンの使い方
+## Using the engine
 
-- [Store.open](../pkg/commit/recovery.blood) に専用ディレクトリ、モード、テナント・DB・ブランチの固定IDを渡します。`.Create` は既存の空ディレクトリにだけ作成します。`.Recover` は必要なファイルが欠けていれば拒否します。ディレクトリの排他ロックを `Store.close` まで保持します。
-- Linuxでは `/proc/self/fd` を使ってロックしたディレクトリ内でWALとheadを操作します。親のリンク先を切り替えても、開いたストアは元のディレクトリを使い続けます。procfsが利用できない環境では起動できません。
-- WALは専用の通常ファイルとし、オープン時、追記前、切り詰め前にハードリンク数が1であることを確認します。`cp -al` で複製したDBは開けません。稼働中に外部からDB内のファイルやリンクを変更しないでください。
-- `Store.write` は空でない [Change](../pkg/types/kv.blood) の列をまとめて1版として確定します。同じキーは最後の操作を採用します。値の `.None` は削除、`.Some([])` は空の値です。空のキーも使えます。
-- `Store.snapshot` で現在の版と対象IDを取得します。同じストアの版を `get` と `scan` に渡します。未来の版は拒否します。[索引](../pkg/storage/index.blood)はキーを符号なしバイトの辞書順に並べ、キーごとの版を二分探索します。`scan` は下限を含み上限を除きます。上限の `.None` は末尾までです。
-- 追記開始後のI/O失敗は `Unknown` として返し、そのハンドルでは読み書きを停止します。閉じて復旧し、結果を確かめます。自動再送はしません。
+- Pass a dedicated directory, a mode, and stable tenant, database, and branch IDs to [Store.open](../pkg/commit/recovery.blood). `.Create` requires an existing empty directory. `.Recover` fails if any required files are missing. The store holds an exclusive lock on the directory until `Store.close`.
+- On Linux, the store uses `/proc/self/fd` to access the WAL and head inside the locked directory. Even if a symlink in the parent path changes targets, the open store keeps using the original directory. Startup requires procfs.
+- The WAL must be a dedicated regular file. The store verifies that its hard link count is 1 at open time and before appending or truncating. A database copied with `cp -al` will not open. Avoid changing files or links in the database externally while the store is running.
+- `Store.write` commits a nonempty sequence of [Change](../pkg/types/kv.blood) entries as one version. For repeated keys, the last operation wins. A value of `.None` deletes the key, and `.Some([])` stores an empty value. Empty keys are valid too.
+- Use `Store.snapshot` to obtain the current version and target IDs. Pass a version from the same store to `get` and `scan`. The store rejects future versions. The [index](../pkg/storage/index.blood) orders keys lexicographically by unsigned byte and uses binary search over the versions of each key. A `scan` includes the lower bound and excludes the upper bound. An upper bound of `.None` scans to the end.
+- An I/O failure after an append begins returns `Unknown` and disables reads and writes on that handle. Close the handle, recover the store, and check the outcome. The store does not retry automatically.
 
-## 保存と復旧の境界
+## Persistence and recovery boundaries
 
-1. [wal](../pkg/wal/frame.blood) に1バッチを1フレームとして追記します。内部形式はリトルエンディアンです。ヘッダーと末尾を含むフレームの上限は、Blood が1回の書き込みで要求できる `std.os.IO_MAX`（現在は1 GiB）です。ヘッダーに形式、ローカル世代、対象ID、版、直前の検査値、長さ、ヘッダーのCRC32Cを記録します。末尾のコミット記録とCRC32Cでバッチ全体を確認します。
-2. WAL本体を同期します（`wal_synced`）。この直後にプロセスが停止しても、残った完全なフレームを復旧時に再同期して採用します。
-3. [head](../pkg/commit/head.blood) に対象ID、確定版、必要なWALの末尾位置と検査値を記録します。一時ファイルを同期し、原子的に置き換え、親ディレクトリを同期します（`head_synced`）。この位置まではログの欠落も検出できます。
-4. メモリに変更全体を公開してから成功を返します。復旧時も、必要な範囲の検証と再生が終わるまでストアを返しません。
+1. Append one batch as one frame to the [WAL](../pkg/wal/frame.blood). The internal format is little-endian. The maximum frame size, including the header and trailer, is `std.os.IO_MAX` (currently 1 GiB), the largest write Blood can request in one call. The header records the format, local generation, target IDs, version, previous checksum, length, and header CRC32C. The commit record and CRC32C in the trailer validate the entire batch.
+2. Sync the WAL itself (`wal_synced`). Even if the process stops immediately afterward, recovery syncs the surviving complete frames again and accepts them.
+3. Record the target IDs, committed version, required WAL end position, and checksum in [head](../pkg/commit/head.blood). Sync a temporary file, atomically replace the old file, and sync the parent directory (`head_synced`). This makes missing log data detectable up to the recorded position.
+4. Publish the entire change in memory before returning success. Likewise, recovery returns the store only after validating and replaying the required range.
 
-ブランチの変更は、空のキーを持つ1件の値としてWALに記録します。変更記録に使える長さは、上限からヘッダー、キーと値の長さ、末尾の計92バイトを引いた分です。復旧時は上限を超える長さを拒否し、上限内でも読み取り要求はファイルの残りバイト数までに制限します。
+The WAL records a branch change as a single value with an empty key. The maximum change record length is the frame limit minus 92 bytes for the header, key and value length fields, and trailer. Recovery rejects lengths above the limit. Even within the limit, it caps read requests at the number of bytes remaining in the file.
 
-`head` は復旧に必須な履歴の下限です。必要な範囲に欠落や破損があれば原本を変更せず起動を拒否します。それ以降の完全なフレームも順番に再生し、未完了と判定した末尾だけを切り詰めます。
+`head` sets the minimum amount of history required for recovery. Missing or corrupt data in the required range prevents startup and leaves the original files untouched. Recovery also replays complete frames beyond that range in order and truncates only a tail it identifies as incomplete.
 
-[同期済みの媒体が残る前提](../.ael/commit.k)があります。WAL本体の同期後、`head` の更新前に停止し、さらに媒体が末尾を失った場合、その欠落と同期前の書きかけを区別できません。この間は成功を返しません。単一ディスクの消失や物理的な電源断への耐性は今回の試験では保証しません。
+[Recovery assumes the storage medium retains synced data](../.ael/commit.k). If the process stops after syncing the WAL but before updating `head`, and the medium then loses the tail, recovery cannot distinguish that loss from a partial write before sync. The store does not return success during this interval. These tests provide no guarantee against the loss of a single disk or physical power failure.
 
-## 検証範囲
+## Verification scope
 
-[プロセス試験](../tools/kv-recovery)は14回の強制終了、未確定末尾の切断217通り、確定位置の保存後の欠損651通りを検査します。停止後の短い末尾は実際に出力されたログのコピーをバイト単位で切って作ります。復旧の途中でもプロセスを止め、繰り返し開いて同じ結果を確認します。
+The [process tests](../tools/kv-recovery) cover 14 forced terminations, 217 ways to truncate an uncommitted tail, and 651 cases of missing data after the commit position has been saved. To simulate short tails after a stop, the tests truncate copies of the actual log at individual byte boundaries. They also stop the process during recovery and reopen the store repeatedly to check for consistent results.
 
-`nix develop -c tools/verify blood` は上記に加え、[短い書き込み・容量不足・同期エラー](../pkg/commit/store_tests.blood)、[フレームの破損](../pkg/wal/frame_tests.blood)、[版別の点・範囲読み取り](../pkg/storage/index_tests.blood)を検査します。[16 MiBを超える単一の書き込み](../pkg/branches/large_batch_tests.blood)は、実ファイルでWALからの復旧後とチェックポイントからの再復旧後に版と全データを照合します。[SQL、まとめて同期する場合、複製の合格条件](recovery-order.md)は別途検証します。
+In addition, `nix develop -c tools/verify blood` checks [short writes, insufficient space, and sync errors](../pkg/commit/store_tests.blood), [frame corruption](../pkg/wal/frame_tests.blood), and [point and range reads by version](../pkg/storage/index_tests.blood). The test for [a single write larger than 16 MiB](../pkg/branches/large_batch_tests.blood) uses real files and compares the version and all data after WAL recovery and again after recovery from a checkpoint. [Acceptance criteria for SQL, group commit, and replication](recovery-order.md) require separate verification.

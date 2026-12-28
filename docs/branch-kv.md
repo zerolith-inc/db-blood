@@ -1,10 +1,10 @@
-# M3　ローカルのブランチ対応KV
+# M3 — Local key-value storage with branches
 
-[Blood の Database](../pkg/branches/database.blood)で、1つのDBに複数の書き込み可能なブランチを作れます。分岐は親の確定位置を記録するだけです。親の行数に応じたコピーやファイルの書き出しは発生しません。親の更新は子に伝わらず、子の削除も親に影響しません。
+The [Blood Database implementation](../pkg/branches/database.blood) supports multiple writable branches in a single database. Forking records only the parent's commit position. It writes no files and requires no copying proportional to the number of rows in the parent. Subsequent updates to the parent stay on the parent, and deletions in the child leave the parent untouched.
 
-## 試す
+## Try it
 
-リポジトリのルートで実行します。最初のコマンドで[全コピーとの照合](../formal/branch_process.py)と強制終了試験を行い、続けて同じ操作を1つずつ別プロセスで試せます。
+Run these commands from the repository root. The first command [compares the results with full copies](../formal/branch_process.py) and runs forced-termination tests. The remaining commands let you try the same operations one at a time in separate processes.
 
 ```sh
 nix develop -c tools/verify branches
@@ -15,7 +15,7 @@ done
 target/branchcheck "$db" inspect -
 ```
 
-[検証用の実行ファイル](../branchcheck.blood)は操作名ごとに固定の入力を使います。末尾の `-` で途中停止を無効にします。再起動後の先頭3行は次のとおりです。キーと値は16進数です。
+The [verification program](../branchcheck.blood) uses fixed inputs for each named operation. The trailing `-` disables injected stops. After a restart, the first three lines look like this, with keys and values in hexadecimal.
 
 ```text
 view 0 3 31=706172656e74 32=6b656570
@@ -23,38 +23,38 @@ view 6 6 32=6368696c64
 view 9 9 32=6368696c64
 ```
 
-`view` に続く数値はブランチIDとそのブランチの最終変更版です。main ではキー1が parent、キー2が keep です。孫の leaf と保存時点からの復元先ではキー1が消え、キー2が child です。続く `diff 6 9 4` は、両者の共通祖先が削除済みの trial の版4で、どちらにもそこからの差分がないことを示します。差分があるときは左側を L、右側を R としてキーごとに変更前と変更後を示します。空の値は空文字列、値の不在は `-` です。
+The numbers after `view` are the branch ID and the version of its last change. On main, key 1 holds parent and key 2 holds keep. Both the grandchild branch leaf and the branch restored from the snapshot lack key 1 and hold child at key 2. The next line, `diff 6 9 4`, means that their common ancestor is version 4 of the deleted branch trial and that neither branch differs from it. When there are differences, the output shows the before and after values for each key, with L for the left side and R for the right. An empty string represents an empty value, and `-` represents an absent value.
 
-## 読み書きと履歴
+## Reads, writes, and history
 
-- `Database.open` は専用の空ディレクトリに `.Create` で作成し、同じテナントIDとDB IDを渡して `.Recover` で再開します。書き込み元は1つです。DBを閉じるまでルートを排他ロックします。[M2の動作前提](local-kv.md)と同じく Linux の procfs と同期済み媒体の存続を前提とします。
-- `apply` は更新、分岐、名前付きスナップショットの作成と解放、復元、ブランチ削除、チェックポイントにDB共通の連番を返します。main のIDは0です。分岐・復元・スナップショットのIDには作成版を使います。名前は1〜255バイトで、再利用しても旧IDでは更新できません。`heads` と `pins` でそれぞれの一覧を取得できます。
-- 時刻は呼び出し側が渡す単調非減少の UTC 秒です。通常履歴は直近24時間で、下限を含みます。`acquire` で現在の状態、DBの版、時刻、またはスナップショットIDを指定します。同時刻なら最後の版を選び、他の枝だけが進んだ版では対象の枝の直前の状態を返します。取得した読み取りIDはそのハンドル内で `get` と `scan` に使い、`finish` で解放します。範囲は下限を含み上限を除きます。
-- `diff` は指定した2つの現行ブランチを最新の共通祖先と比較します。元の値に戻った変更は含みません。復元は新しい書き込み可能なブランチを作ります。元のブランチを削除しても名前付きスナップショットは残り、解放済みのスナップショットから取得していた読み取りも終了まで維持されます。
+- Use `Database.open` with `.Create` to create a database in a dedicated empty directory. To reopen it, use `.Recover` with the same tenant and database IDs. A single writer holds an exclusive lock on the root directory until the database closes. As in [M2](local-kv.md), this assumes Linux procfs is available and the storage medium retains synced data.
+- `apply` returns a database-wide sequence number for each update, fork, named snapshot creation or release, restore, branch deletion, and checkpoint. The ID of main is 0. Forks, restored branches, and snapshots use their creation version as their ID. Names are 1–255 bytes long. Reusing a name does not let an old ID update the new object. Use `heads` to list branches and `pins` to list snapshots.
+- The caller supplies nondecreasing timestamps in UTC seconds. Ordinary history covers the last 24 hours, including the lower bound. Use `acquire` to select the current state, a database version, a timestamp, or a snapshot ID. If several versions share a timestamp, the last one wins. If only other branches advanced at the selected version, the read returns the target branch's state just before that version. Use the resulting read ID with `get` and `scan` on the same handle, then release it with `finish`. Ranges include the lower bound and exclude the upper bound.
+- `diff` compares two live branches against their most recent common ancestor. It omits changes that reverted to the original value. Restoring a snapshot creates a new writable branch. Named snapshots survive deletion of the source branch, and reads acquired from a snapshot remain valid until they finish even if the snapshot is released.
 
-## 保存と復旧
+## Persistence and recovery
 
-通常の操作は[世代別のWAL](../pkg/commit/generation.blood)に1件ずつ同期します。各変更版は直前の版と、キー順の差分だけを持ちます。削除記録があれば古い値を探すのを止めます。追記や世代切り替えの途中で失敗したハンドルは閉じ、復旧して結果を確認します。
+The database syncs ordinary operations one at a time to a [WAL for the current generation](../pkg/commit/generation.blood). Each version with changes stores only a reference to the preceding version and a delta sorted by key. A tombstone stops the search for older values. If an append or generation switch fails partway through, close the handle, recover the database, and check the outcome.
 
-`.Checkpoint` では[保持対象](../pkg/branches/compact.blood)を確定し、不要な更新を取り除きます。変更のない不変ファイルは再利用します。新しいファイルと次のWALを同期してから、参照先を記録した `current` を原子的に置き換えてディレクトリを同期します。その後に古いWALと不要なファイルを回収します。復旧は選ばれた世代の全ファイルを検査し、後続のWALを再生します。世代番号が同じでも、参照ファイル一覧の検査値が異なるWALは拒否します。必要なファイルの欠落や破損があれば起動を拒否します。
+At `.Checkpoint`, the database determines [which history to retain](../pkg/branches/compact.blood) and removes unnecessary updates. It reuses unchanged immutable files. After syncing the new files and the next WAL, it atomically replaces `current`, which lists the files to use, and syncs the directory. Only then does it reclaim the old WAL and obsolete files. Recovery validates every file in the selected generation and replays the subsequent WAL. It rejects a WAL whose file-list checksum differs, even if its generation number matches. Missing or corrupt required files prevent startup.
 
-この段階では明示的なチェックポイントで回収します。保持データと全版の時刻はメモリ上に置き、チェックポイント中は他の操作を直列化します。自動回収、保持期間の動的変更、並行トランザクション、SQL、複製、物理的な電源断の検証はこの試験の対象外です。
+At this stage, reclamation runs at explicit checkpoints. Retained data and timestamps for all versions reside in memory, and checkpoints serialize other operations. These tests exclude automatic reclamation, dynamic retention changes, concurrent transactions, SQL, replication, and physical power loss.
 
-## 履歴回収の追加検証
+## Additional checks for history reclamation
 
-`nix develop -c tools/verify branches` で、固定の14段階に加えて次の2つを実行します。
+In addition to the 14 fixed steps, `nix develop -c tools/verify branches` runs two more checks.
 
-- [操作列の生成](../formal/branch_stateful.py)では、[Bloodの検証用プログラム](../stateful.blood)に操作を順に渡し、独立した全件コピーと照合します。Hypothesisのseedは1807です。64本の操作列を生成し、それぞれ1〜32操作を実行して、最後に開き直します。別に、親から引き継いだキーを削除し、元のブランチとスナップショットを解放した後も読み取り中の状態を保持する固定例を加えます。
+- The [sequence generator](../formal/branch_stateful.py) passes operations one at a time to the [Blood verification program](../stateful.blood) and compares the results with an independent full-copy model. Using seed 1807, Hypothesis generates 64 sequences of 1–32 operations each. The test reopens the database at the end of each sequence. A separate fixed case deletes an inherited key and verifies that an active read retains its view after the source branch is dropped and the snapshot released.
 
-  生成試験では3キー、最大4ブランチ、保存時点3個、継続中の読み取り1件を使います。操作ごとに全ブランチの点取得と走査、すべての組の共通祖先と左右の差分、保存時点と読み取り中の行を照合します。分岐と保存では最新版のほかに版番号を指定し、作成前や期限外の拒否も確かめます。時刻は同じ秒に留めるか86,401秒進めます。入力と観測は `target/evidence/branch-stateful.json` に記録します。
+  Generated tests use three keys, up to four branches, three snapshots, and one active read. After each operation, the test compares point lookups and scans on every branch, the common ancestor and both sides of the diff for every pair, and the rows visible to snapshots and the active read. Forks and snapshots use both the latest state and explicit version numbers. The test checks that versions before branch creation and outside the retention window are rejected. Time either stays in the same second or advances by 86,401 seconds. The test records inputs and observations in `target/evidence/branch-stateful.json`.
 
-- [複合障害試験](../pkg/branches/recovery_tests.blood)では、親のキー1を子で削除し、別のキー2に空の値を書き込みます。その時点を保存して子を削除し、通常履歴が失効した後にチェックポイントを作ります。以下の4通りをそれぞれ新しいSimDiskで3回実行します。
+- The [combined fault test](../pkg/branches/recovery_tests.blood) deletes key 1 inherited from the parent and writes an empty value to key 2. It takes a snapshot, drops the child, waits for ordinary history to expire, and creates a checkpoint. Each of the four combinations below runs three times, each time on a fresh SimDisk.
 
-| チェックポイント作成時の障害 | 次の復旧を止める位置 | 復元先のID |
+| Fault during checkpoint creation | Stop point during the next recovery | Restored branch ID |
 | --- | --- | --- |
-| 新しいファイルの書き込みで容量不足 | WAL同期の直前、直後 | 7 |
-| 新しい世代の公開直後に応答を喪失 | WAL同期の直前、直後 | 8 |
+| Out of space while writing a new file | Just before or just after WAL sync | 7 |
+| Response lost just after publishing the new generation | Just before or just after WAL sync | 8 |
 
-親子の行はどちらの世代から復旧しても同じです。公開済みの場合だけチェックポイントが版7を使うので、次に復元したブランチのIDで世代の取り違えを検出します。さらに復元先でキー2を更新してWAL同期直後に停止します。再起動後と次のチェックポイントを開き直した後に、保存時点では空の値、復元先では更新値が読めること、どちらにもキー1が復活しないこと、親との共通祖先と差分を確認します。これはシミュレータ上の障害試験です。
+The parent and child rows are the same regardless of which generation recovery selects. The checkpoint consumes version 7 only if published, so the ID of the next restored branch reveals whether recovery picked the wrong generation. The test then updates key 2 on the restored branch and stops immediately after syncing the WAL. It checks the results after a restart and again after reopening the next checkpoint. Key 2 must still be empty in the snapshot and hold the updated value on the restored branch. Key 1 must remain absent from both. The test also checks the common ancestor and the diff against the parent. The test simulates these faults.
 
-[Leanの証明](../formal/Compaction.lean)は `nix develop -c lean -DwarningAsError=true formal/Compaction.lean` で単独実行できます。通常のCIでも実行します。保護すべき版と共通祖先が正しく選ばれたと仮定し、各区間で新しい更新に隠れたキーを取り除き、空になった中間の版を飛ばしても、任意のキーの値と左右の純差分が保存されることを示します。削除記録まで捨てると親の空値が復活する例も含みます。保護対象の選択、Bloodコードとの対応、ディスクへの永続化はこの証明の範囲外です。
+Run the [Lean proof](../formal/Compaction.lean) separately with `nix develop -c lean -DwarningAsError=true formal/Compaction.lean`. It also runs in regular CI. Assuming the correct selection of protected versions and common ancestors, the proof shows that removing entries hidden by newer updates within each interval and skipping intermediate versions that become empty preserves the value of every key and the net diff on each side. It includes an example where dropping a tombstone as well brings back an empty value from the parent. The proof does not cover how to select protected versions, correspondence with the Blood code, or persistence to disk.

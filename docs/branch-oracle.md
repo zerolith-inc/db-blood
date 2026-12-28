@@ -1,43 +1,43 @@
-# ブランチの見え方を全コピーと照合する
+# Checking branch visibility against full copies
 
-**分岐元が更新・削除されても、分岐時点の行と列は子に残ります。** [合格条件 `branch_oracle_cases`](../.ael/branch_oracle.k) は、ブランチごとに全データをコピーした場合の結果を基準にします。[検証コード](../formal/branch_oracle.py)は同じ操作列を二つのモデルに渡し、各操作の直後に照合します。
+**A child retains the rows and columns it inherited at fork time even after the source branch changes or is deleted.** The [`branch_oracle_cases` acceptance criteria](../.ael/branch_oracle.k) use a full copy of all data on each branch as the reference. The [verifier](../formal/branch_oracle.py) runs the same sequence of operations on two models and compares them immediately after each operation.
 
-| 判定 | 全コピー側 | 履歴・差分側 |
+| Check | Full-copy model | History and delta model |
 | --- | --- | --- |
-| DB 内の版の指定 | 確定ごとに全ブランチの最新位置を記録し、指定版の表から対象の位置を引きます。 | 指定版が確定済みであることを確かめ、対象ブランチでその版以下の最新の変更を選びます。 |
-| 確定時点の読み取り | 確定ごとに辞書を複製し、削除したキーを取り除きます。 | 直前の確定時点と変更だけを保存します。新しい順にたどり、各キーの最初の値か削除記録を採用します。 |
-| 最新の共通祖先 | 根からの経路を並べ、先頭から一致する最後の時点を選びます。 | 片方の祖先集合に、もう片方からさかのぼって最初に入る時点を選びます。 |
-| 左右の差分 | 共通祖先と各側の全キーを直接比較します。 | 分岐後に触れたキーだけを調べ、元の値に戻った変更を除きます。 |
-| GC | 検査用にすべての版を残し、各参照元の経路の和集合を求めます。 | 参照元から親をたどり、到達できない履歴を回収します。残った版の集合も照合します。 |
+| Selecting a database version | At each commit, record the head of every branch. Look up the target branch's position in the table for the requested version. | Verify that the requested version has committed, then select the latest change on the target branch at or before that version. |
+| Reading at a commit | Copy the dictionary at each commit and remove deleted keys. | Store only the previous commit reference and the changes. Walk backward from the newest commit, taking the first value or tombstone for each key. |
+| Most recent common ancestor | Compare the paths from the root and take the last point in their common prefix. | Collect the ancestors of one side and walk back from the other until the first match. |
+| Diffs on both sides | Compare all keys in the common ancestor directly with those on each side. | Examine only keys touched since the fork and omit changes that reverted to the original value. |
+| GC | Keep every version for inspection and take the union of the paths from all reference sources. | Follow parent links from each reference source and reclaim unreachable history. Compare the sets of retained versions as well. |
 
-各時点はブランチ ID と DB 内の確定位置の組で識別します。分岐自体にも新しい時点を割り当てます。すべての生存ブランチを左右両順で、自分自身とも比較します。共通祖先の版、主キーごとの行と固定 ID ごとの列の変更前後が一致し、左右の差分をそれぞれ共通祖先に適用して各側を復元できれば合格です。
+A branch ID and a database commit position together identify a point in history. The fork itself gets a new point. The verifier compares every pair of live branches in both orders, including each branch with itself. The models must agree on the common ancestor's version and the before and after states of rows by primary key and columns by stable ID. Applying each side's diff to the common ancestor must reconstruct that side.
 
-## 確かめる操作列
+## Operation sequences
 
-- `main` の初期行は `(1,base), (2,keep)` です。分岐後に親で 1 番を更新し、子の `trial` で 1 番を削除して 2 番を更新します。親と子で別々の列を追加します。子の時点を保存し、孫の `leaf` を作り、子を再更新します。保存した版からの分岐も同じ内容になります。
-- 版 1 で `trial` を作り、版 2 で `main` だけに列を追加して行を更新します。`trial` の更新前後に版 2 を指定して `trial` から分岐すると、どちらも版 1 の行と列を引き継ぎます。同じ指定で保存したスナップショットは、版 2 の期限が切れた後も復元できます。拒否された操作の番号は確定版として使えません。
-- `main` だけがある場合と、子孫・スナップショット・読者がいる場合に `main` の削除を試みます。どちらも拒否し、操作前後で状態が変わらないことを確認します。
-- 子を削除し、同じ名前で新規作成します。旧 ID への書き込み、使用中の名前への復元、作成前・未来・期限外の版からの分岐は拒否され、状態が変わらないことを調べます。復元先を編集して削除した後も、孫には `(2,child)` と追加列 `child_only` が残ります。
-- 孫で行を一度変更して元に戻すと、その行は差分に出ません。同名の列を異なる ID で作り直すと、旧 ID の削除と新 ID の追加が両方出ます。
-- 他に子孫のいない分岐元を削除し、保存したスナップショットだけが残る状態で GC 後に復元します。読み取り中に保存を解除し、復元先も削除して、読者だけが参照する履歴を残します。読み終えた後の GC で元の分岐全体を回収します。
-- 親・子・孫を作ってから、同じ行をそれぞれ維持・更新・削除する全 27 通りを試します。子を削除して通常の履歴を期限切れにし、GC 後にも親と孫を比較します。
-- 100 回続けて分岐します。毎回、分岐後の親に書き込み、途中の親を削除して GC します。最初の子の削除と追加列を保ちつつ、最後の子の 2 番の値は `100` になります。
+- `main` starts with rows `(1,base), (2,keep)`. After the fork, update row 1 on the parent. On the child, `trial`, delete row 1 and update row 2. Add a different column on each branch. Take a snapshot of the child, create the grandchild `leaf`, and update the child again. A fork from the saved version has the same contents as the grandchild.
+- Create `trial` at version 1. At version 2, add a column and update a row on `main` only. Fork from `trial` at database version 2 both before and after updating `trial`. Both forks inherit the rows and columns from version 1. A snapshot taken with the same selector remains restorable after version 2 expires. The number of a rejected operation cannot serve as a committed version.
+- Try to delete `main` when it is the only branch. Try again when `main` has descendants, snapshots, and readers. Verify that both attempts fail and leave the state unchanged.
+- Delete a child and create a new branch with the same name. Try writing to the old ID, restoring to a name already in use, and forking from a version before branch creation, in the future, or outside the retention window. Each attempt must fail without changing state. After editing and deleting a restored branch, the grandchild still has `(2,child)` and the added column `child_only`.
+- Change a row on the grandchild and revert it. The row disappears from the diff. Recreating a column with the same name and a different ID shows both the removal of the old ID and the addition of the new one.
+- Delete a source branch with no remaining descendants, leaving only its snapshot. Run GC and restore from the snapshot. While a read is active, release the snapshot and delete the restored branch. Retain the history referenced only by the reader. Once the read finishes, GC reclaims the entire original branch.
+- Create a parent, child, and grandchild, then try all 27 combinations of keeping, updating, or deleting the same row on each. Delete the child, expire ordinary history, run GC, and compare the parent and grandchild again.
+- Fork 100 times in succession. After each fork, write to the parent, delete any intermediate parent, and run GC. The last child retains the deletion and extra column from the first child and has the value `100` in row 2.
 
-## 誤りを検出できるか
+## Can the verifier detect errors?
 
-通常の操作列に加えて、独立した短い操作列で差分側だけに誤りを一つずつ入れます。想定した箇所で不一致にならなければ試験は失敗です。
+In addition to the regular sequences, the verifier injects one error at a time into the delta model alone, using a separate short sequence for each error. The test fails unless the expected mismatch occurs at the expected step.
 
-| 操作と入れた誤り | 検出する不一致 |
+| Operations and injected error | Mismatch detected |
 | --- | --- |
-| 分岐 → 親を更新 → 子の参照先を親の最新版に変更 | 子の 1 番が `base` から `later` に変わる |
-| 分岐 → 子で 1 番を削除 → 削除記録を消す | 子で `(1,base)` が復活する |
-| 分岐 → 保存 → 読み取り開始 → 子を削除 → 保存を解除 → GC で読者の版まで回収 | 読者に必要な版が残存集合から消える |
-| 子と孫を順に作成 → 孫の参照先を祖父に変更 | 内容は同じでも、子と孫の共通祖先が子の作成時点から祖父の時点にずれる |
+| Fork → update parent → point child at the latest parent version | Row 1 on the child changes from `base` to `later` |
+| Fork → delete row 1 on child → remove tombstone | `(1,base)` reappears on the child |
+| Fork → take snapshot → start read → delete child → release snapshot → let GC reclaim the reader's version too | The version needed by the reader disappears from the retained set |
+| Create child and then grandchild → point grandchild at grandparent | Contents stay the same, but the common ancestor of the child and grandchild shifts from the child's creation point to a point on the grandparent |
 
-リポジトリ直下で `nix develop -c python3 -I formal/branch_oracle.py` を実行します。従来の 840 操作と 4 つの誤りの検出に加え、版指定と `main` の保護を 21 操作で確認します。失敗時は操作列の名前、手順番号、引数を確認できます。
+Run `nix develop -c python3 -I formal/branch_oracle.py` from the repository root. In addition to the original 840 operations and four injected errors, 21 operations check version selection and protection of `main`. Failures report the sequence name, step number, and arguments.
 
-## 検証範囲
+## Verification scope
 
-1 DB の確定済み操作を順に適用します。各操作の後に、生存ブランチと保持中の DB 内の確定版の全組み合わせで選択結果を照合します。期限切れ操作では、それまでの版番号をすべて指定対象から外します。現在の先頭と同じ番号でも明示指定は拒否します。版を指定しない現在の読み取りと、期限内の別の確定位置から先頭の内容を読む操作は許可します。保存先と既存の読者は別に保持します。差分側の GC は各版から前の版への参照を前提とします。実装で同じ版をすべて物理的に残すことは要求しません。
+The models apply committed operations sequentially within one database. After each operation, the verifier compares selection results for every combination of live branch and retained database commit version. Expiration makes all version numbers up to that point ineligible for explicit selection, even if a number matches the current head. A current read without a version and a read of the head's contents through another unexpired commit position are both allowed. Snapshots and existing readers retain their references separately. GC in the delta model assumes that each version links to its predecessor. The implementation need not physically retain all the same versions.
 
-対象は主キー付きの行と、列 ID に対応する列名です。SQL の NULL、主キーのない表、索引、任意の時刻の解決、同時実行、永続化、復旧、分岐コストは別の検証対象です。Blood での実動作は[入れ子のブランチの復旧試験](../.ael/phase1.k)で確認します。
+The models cover rows with primary keys and column names keyed by column ID. SQL NULL, tables without primary keys, indexes, arbitrary timestamp resolution, concurrency, persistence, recovery, and fork cost require separate verification. The [nested branch recovery test](../.ael/phase1.k) checks the behavior of the Blood implementation.

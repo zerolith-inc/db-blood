@@ -1,6 +1,6 @@
-# M3 の書き込みと障害の再現
+# Replaying M3 writes and failures
 
-`nix develop` 内で次のコマンドを実行します。
+Run these commands inside `nix develop`.
 
 ```sh
 mkdir -p target
@@ -8,25 +8,25 @@ blood build zerolith.nativeprobe.main --release -o target/nativeprobe
 python3 -I formal/native_probe.py target/nativeprobe
 ```
 
-[生成器](../formal/native_probe.py) は空の main から 12 シードで各 18 操作を実行します。
-最初の実行と 2 回の再実行で、操作順、乱数生成器の最終状態、呼び出し時刻、応答、障害位置と全読み取りを照合します。
-件数は各シードの初回分だけを数えます。
+The [generator](../formal/native_probe.py) starts with an empty main and runs 18 operations for each of 12 seeds.
+It compares the first run with two replays, checking operation order, final random generator state, invocation times, responses, fault locations and every read.
+Counts include only the first run for each seed.
 
-- 4 キーが単一の閉路を作るように接続先を一括更新します。各値の先頭 8 バイトは操作番号で、全辺の世代が揃い、同一 head の読み取りで後退しないことを検査します。
-- 分岐先で 5 番目のキーを同一バッチ内で更新して削除します。元の分岐を削除し、履歴の期限切れ後にチェックポイントを作り、同名でスナップショットを復元します。削除の維持、点取得と走査の一致、キーの順序と一意性を検査します。
-- [Blood プローブ](../nativeprobe.blood) は実際の `branches.Database` で実行します。親プロセスが応答を受け取るとパイプで通知し、別ハンドルでディスクを開き直します。head、各データベース位置、名前付きスナップショットを [完全コピー](../formal/branch_oracle.py) と照合します。未来や作成前、期限切れの位置は拒否を要求します。
+- Update the edges in one batch so that four keys form a single cycle. The first eight bytes of each value encode the operation number. Check that all edges have the same generation and that generations never go backward across reads of the same head.
+- On a fork, update and delete a fifth key in the same batch. Drop the original branch, checkpoint after history expires and restore a snapshot under the same name. Check that the deletion persists, point reads agree with scans and keys are ordered and unique.
+- The [Blood probe](../nativeprobe.blood) uses the actual `branches.Database`. The parent process signals receipt of the response through a pipe and the probe reopens the disk with a separate handle. Compare the head, each database position and named snapshots with [full copies](../formal/branch_oracle.py). Require rejection of future, pre-creation and expired positions.
 
-書き込みの障害箇所はシードごとに選び、対象バッチごとに発火を抽選します。SimDisk で実際に到達した位置と応答を検査し、未到達の障害種別があれば失敗します。
+Each seed selects a write fault location. A random draw determines whether to inject the fault for each eligible batch. Check the location reached in SimDisk and the response. The run fails if any fault type goes unexercised.
 
-| SimDisk の停止点 | 呼び出し結果 | 再オープン後 |
+| SimDisk stop point | Call result | After reopening |
 | --- | --- | --- |
-| 1 の直前（WAL 追記前） | Unknown | 旧版 |
-| 2 の直後（WAL 同期後） | Unknown | 新版 |
-| 7 の直後（head のディレクトリ同期後） | Unknown | 新版 |
+| Just before 1 (before WAL append) | Unknown | Old version |
+| Just after 2 (after WAL sync) | Unknown | New version |
+| Just after 7 (after syncing the head directory) | Unknown | New version |
 
-`target/evidence/native-replay.json` にリビジョン、生成器のハッシュ、入力と観測を保存します。
-照合違反があれば同じ違反を再現する最短の操作列の先頭部分を探します。
-一時コピーで同一キーの先勝ちに変えた実コードにも実行し、削除済みキーが復活する 3 操作を `target/evidence/first-write-wins.json` に保存します。ビルド失敗や別種のエラーは検出成功に含めません。
+The probe saves the revision, generator hash, inputs and observations in `target/evidence/native-replay.json`.
+If a comparison fails, it searches for the shortest prefix of operations that reproduces the same failure.
+It also runs against a temporary copy of the product code modified so the first write to a key wins. It saves the three operations that resurrect a deleted key in `target/evidence/first-write-wins.json`. Build failures and unrelated errors do not count as detections.
 
-検証範囲は単一プロセスで直列実行するローカル KV と SimDisk です。
-同時トランザクション、レプリカ間の可視性、実機の電源断は対象外です。
+Coverage is limited to serial execution in a single process using local KV and SimDisk.
+Concurrent transactions, visibility across replicas and physical power loss are outside this check.
