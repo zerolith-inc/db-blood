@@ -5,7 +5,7 @@ import ael.impl
 ael.Flow("branch_oracle_cases") {
     title = "Compare committed branch histories with complete copies"
     statement = "After each operation compare a parent-linked delta history with independent full copies at every accessible cut, named pin and open reader. Compare live endpoints and their latest shared cut by identity, even when the values agree."
-    description = "Use a single database, committed row and schema edits, database-wide version selectors and explicit expiry. This checks logical models before Blood integration. Physical indexes, wall-clock selectors, concurrency and recovery need separate checks."
+    description = "Use a single database, committed row and schema edits, database-wide version selectors and explicit expiry. Compare local Blood KV with eager copies across process restarts. SQL schema, physical indexes and concurrent sessions still need separate checks."
     mode = "pipeline"
     steps = [
         ael.Step(ref.component("branches").operation("changes")) { action = "Replace a column under its old name and edit a keyed row. Require distinct column identities and exact before and after row images." },
@@ -24,6 +24,9 @@ ael.Flow("branch_oracle_cases") {
         "For each ordered pair of live heads, compare the latest common cut and both sets of net changes by stable schema identity and primary key. Match old and new values, omit reversions and replay each side from the base. Exercise divergent edits and replacement of a schema object under the same name.",
         "Enumerate the 27 combinations in which parent, child and grandchild independently keep, update or delete the same inherited row. Drop the child and check the remaining comparison after collection.",
         "Expire ordinary history and collect unreachable deltas. Preserve transitive dependencies of live descendants, snapshots and readers until the last reference disappears. Require actual reclamation of unreachable history. Repeat through 100 successive forks with intermediate drops.",
+        "In the native local KV, commit two keys on main and fork from the WAL before flush. Require metadata-only fork, frozen inheritance, a child deletion and empty values. Check all live point and ordered range reads and both sides of every diff against independent copies.",
+        "Pin the child, fork a grandchild, modify and drop the child, restore the pin, expire ordinary history and checkpoint. Preserve the deletion, the exact latest common base and the unchanged parent run across a second checkpoint. Physically reclaim the retired private edit.",
+        "Interrupt fork after log sync and checkpoint before and after durable manifest publication. Recover twice, reject a concurrent opener and continue writing. Reject missing required runs or journal and damaged manifests without falling back to older state.",
         "Require distinguishing examples for a moving parent cut, a missing deletion, loss of a reader during collection and selection of an older common cut with identical contents."
     ]
     satisfies = [ref.requirement("fork_visibility"), ref.requirement("branch_history")]
@@ -32,6 +35,7 @@ ael.Flow("branch_oracle_cases") {
 
 impl.Bind(ref.flow("branch_oracle_cases")) {
     verified_by = [
-        impl.file("formal/branch_oracle.py", purpose = "Replay deterministic committed histories through complete copies and parent-linked deltas, compare all retained views and two-sided diffs, and detect injected errors.")
+        impl.file("formal/branch_oracle.py", purpose = "Replay deterministic committed histories through complete copies and parent-linked deltas, compare all retained views and two-sided diffs, and detect injected errors."),
+        impl.file("formal/branch_process.py", purpose = "Generate local KV expectations with eager copies, check resurrection and common-base counterexamples, and drive the native crash and storage checks.")
     ]
 }
