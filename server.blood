@@ -400,19 +400,36 @@ priv fn process_frame(mut c: Client, mut e: transactions.Engine)
     }
 }
 
+// Sync and protocol errors can release locks outside the SQL slot.
+// Wake peers only after consuming a frame or making progress on resume.
+priv fn service_frame(mut clients: Vec<Client>, i: u64, mut e: transactions.Engine) -> bool
+    needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, commit.Events, parser.PgQuery, executor.Pglz }
+    fails { branches.Error, pgwire.Error } {
+    let retry = clients[i].query is .Waiting
+    let before = clients[i].input.len()
+    process_frame(mut clients[i], mut e)?
+    if retry {
+        if clients[i].query is .Waiting && clients[i].output.len() == 0 {
+            clients[i].blocked = true
+            return false
+        }
+    } else if clients[i].input.len() == before { return false }
+    let branch = clients[i].branch
+    wake_waiters(mut clients, branch)
+    true
+}
+
 // Buffer one read per ready socket before awarding the single SQL slot.
 // An incomplete frame stays readable. A complete one must survive a FIN
 // even if a different branch wins this turn.
-priv fn prepare(mut c: Client, mut poll: std.sys.Poller, turn: u64, mut e: transactions.Engine)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.sys.Fs, commit.Events, parser.PgQuery, executor.Pglz }
-    fails { std.sys.IoError, branches.Error, pgwire.Error } {
+priv fn prepare(mut c: Client, turn: u64) -> bool needs { std.sys.Net } {
     if c.notified && !(c.watch is .Paused) {
         c.notified = false
         let writing = c.watch is .Write
         if !transfer(mut c, writing) {
             c.closing = true
             c.output.clear()
-            return
+            return false
         }
     }
     if !c.closing && c.login.ready() && c.output.len() == 0 && c.queued == 0 {
@@ -425,10 +442,10 @@ priv fn prepare(mut c: Client, mut poll: std.sys.Poller, turn: u64, mut e: trans
         } else if c.input.len() != 0 {
             // Partial frames, Terminate and protocol errors need no SQL
             // grant. A saturated branch must still be able to disconnect.
-            process_frame(mut c, mut e)?
+            return true
         }
     }
-    update_watch(mut c, mut poll)?
+    false
 }
 
 // Walk immutable creation IDs downward, then wrap. Newer roots cannot
@@ -450,10 +467,10 @@ priv fn next_client(clients: Vec<Client>, deferred: bool, last: u64, mut e: tran
         let branch = c.session.branch_id()
         if branch is .Some(id) {
             let priority = live.get_cloned(id)
-            // A suspended statement rechecks its original target before
-            // retrying the lock. Deliver refusal without waiting for spare
-            // capacity or advancing the protected rotation.
-            if priority.is_none() && c.query is .Waiting { return .Some((i, .None)) }
+            // Queued and suspended statements both recheck the original
+            // target at dispatch. Refusal needs no spare capacity and
+            // does not advance the protected rotation.
+            if priority.is_none() { return .Some((i, .None)) }
             if priority != .Some(true) { branch = .None }
         }
         if c.blocked { continue }
@@ -646,23 +663,19 @@ priv fn serve(path: str, port: u16, file: str, socket: Option<str>)
         // Query to cancellation, regardless of startup socket order.
         for i in 0..clients.len() {
             if !deferred && clients[i].query is .Complete { clients[i].query = .Idle }
-            prepare(mut clients[i], mut poll, turn, mut local.engine)?
+            if prepare(mut clients[i], turn) {
+                let _ = service_frame(mut clients, i, mut local.engine)?
+            }
+            update_watch(mut clients[i], mut poll)?
         }
         let next = next_client(clients, deferred, last, mut local.engine)?
         immediate = next.is_some()
         if next is .Some((j, branch)) {
             turn += 1
             clients[j].queued = 0
-            let retry = clients[j].query is .Waiting
-            process_frame(mut clients[j], mut local.engine)?
-            // A retry which is still blocked has not won a grant. Skip it
-            // until its branch makes progress or the next idle poll.
-            if retry && clients[j].query is .Waiting && clients[j].output.len() == 0 {
-                clients[j].blocked = true
-            } else {
+            // A retry which is still blocked has not won a grant.
+            if service_frame(mut clients, j, mut local.engine)? {
                 if branch is .Some(id) { last = id }
-                let target = clients[j].branch
-                wake_waiters(mut clients, target)
             }
             update_watch(mut clients[j], mut poll)?
         } else {
