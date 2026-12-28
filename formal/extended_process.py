@@ -237,9 +237,20 @@ def input_parameters(exchange, run, observer):
         (by_key.replace("$1", "$0"), (), [b"C42P02", b"P28"]),
         (by_key.replace("$1", "$2"), (), [b"C42P18"]),
         (insert.replace("$2", "$1"), (), [b"C42P08", b"P28"]),
+        (insert + ",($2,$1)", (), [b"C42804", b"P33"]),
+        (by_key.replace("$1", "$65536"), (), [b"C42P18"]),
+        (by_key.replace("$1", "$2147483647"), (), [b"C42P02", b"P28"]),
     ]:
         exchange(parse(sql, *types) + statement + sync, (b"E", error), idle)
         exchange(statement + sync, (b"E", [b"C26000"]), idle)
+
+    # All operands in one row are transformed before assignment. The
+    # following row already knows the first row's inferred parameter type.
+    execute(observer, "BEGIN", {"tag": "BEGIN"}, "INTRANS")
+    execute(observer, "INSERT INTO vals VALUES($1,NULL),(9,$1)", {"tag": "INSERT 0 2"},
+            "INTRANS", values=[b"+08"])
+    execute(observer, by_text, selected([["9", "8"]]), "INTRANS", values=[b"8"])
+    execute(observer, "ROLLBACK", {"tag": "ROLLBACK"})
 
     exchange(parse(insert, 0, 25) + statement + sync, parsed, params(20, 25), no_data, idle)
     for values, formats, error in [
