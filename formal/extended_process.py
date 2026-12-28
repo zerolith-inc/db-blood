@@ -1116,6 +1116,127 @@ def portal_ddl(exchange, run, observer):
             execute(observer, sql, dict(tag="SELECT 2", fields=FIELDS, rows=BASE))
 
 
+def bound_plans(exchange, run, observer, reference):
+    parse, bind, fetch, close = (wire[k] for k in ("parse", "bind", "execute", "close"))
+    parsed, bound, closed = wire["PARSED"], wire["BOUND"], wire["CLOSED"]
+    message, complete, row = wire["message"], wire["complete"], wire["row"]
+    sync, suspended = message(b"S"), wire["SUSPENDED"]
+    idle, active, failed = ((b"Z", code) for code in (b"I", b"T", b"E"))
+    busy = b"E", [b"C55006"]
+
+    def query(sql):
+        return message(b"Q", wire["string"](sql))
+
+    def begin(sql, portal="held", values=()):
+        exchange(query("BEGIN"), complete("BEGIN"), active)
+        exchange(parse("", sql) + bind(portal, "", values) + close(b"S", "") + sync, parsed, bound, closed, active)
+
+    def rollback():
+        exchange(query("ROLLBACK"), complete("ROLLBACK"), idle)
+
+    def uses_index(sql):
+        if reference:
+            plan = observer.exec_(("EXPLAIN " + sql).encode())
+            lines = [plan.get_value(i, 0) for i in range(plan.ntuples)]
+            check(sql, any(b"Index Scan" in line and b"plan_ix" in line for line in lines), True)
+
+    execute(observer, "CREATE TABLE planned(k bigint, v text)", {"tag": "CREATE TABLE"})
+    execute(observer, "CREATE INDEX plan_ix ON planned(k)", {"tag": "CREATE INDEX"})
+    execute(observer, "CREATE INDEX other_ix ON planned(v)", {"tag": "CREATE INDEX"})
+    execute(observer, "INSERT INTO planned VALUES(1,'a'),(1,'b')", {"tag": "INSERT 0 2"})
+    sql = "SELECT * FROM planned WHERE k=1 ORDER BY v"
+    drop = "DROP INDEX plan_ix"
+    original = dict(tag="SELECT 2", fields=FIELDS, rows=[["1", "a"], ["1", "b"]])
+    first, second = row(b"1", b"a"), row(b"1", b"b")
+    uses_index(sql)
+    for phase in ("bound", "paused", "exact", "drained"):
+        begin(sql)
+        if phase == "paused":
+            exchange(fetch("held", 1) + sync, first, suspended, active)
+        if phase == "exact":
+            exchange(fetch("held", 2) + sync, first, second, suspended, active)
+        if phase == "drained":
+            exchange(fetch("held") + sync, first, second, complete("SELECT 2"), active)
+        exchange(query("DROP INDEX other_ix"), complete("DROP INDEX"), active)
+        if phase in ("bound", "exact"):
+            exchange(run(drop) + sync, parsed, bound, wire["NO_DATA"], busy, failed)
+        else:
+            exchange(query(drop), busy, failed)
+        exchange(query("COMMIT"), complete("ROLLBACK"), idle)
+        execute(observer, sql, original)
+
+    begin(sql)
+    exchange(fetch("held", 1) + close(b"P", "held") + sync, first, suspended, closed, active)
+    exchange(query(drop), complete("DROP INDEX"), active)
+    rollback()
+    begin(sql, "")
+    exchange(fetch("", 1) + sync, first, suspended, active)
+    exchange(query(drop), complete("DROP INDEX"), active)
+    exchange(fetch("") + sync, (b"E", [b"C34000"]), failed)
+    rollback()
+    alter = "ALTER TABLE planned ADD w text"
+    create = "CREATE INDEX added_ix ON planned(k)"
+    uses_index("SELECT * FROM planned WHERE k=77")
+    for ddl in (drop, create, alter):
+        begin("SELECT * FROM planned WHERE k=$1", values=[b"77"])
+        exchange(fetch("held") + sync, complete("SELECT 0"), active)
+        exchange(query(ddl), busy, failed)
+        rollback()
+
+    # The same DDL has different outcomes when the access paths differ.
+    ordered = "SELECT * FROM planned ORDER BY k"
+    uses_index(ordered)
+    begin(ordered)
+    if reference:
+        exchange(query(drop), busy, failed)
+    else:
+        exchange(query(drop), complete("DROP INDEX"), active)
+    rollback()
+    for command, tag in [("UPDATE planned SET v='z'", "UPDATE 2"), ("DELETE FROM planned", "DELETE 2")]:
+        predicate = command + " WHERE k=1"
+        begin(predicate)
+        exchange(query(alter), complete("ALTER TABLE"), active)
+        exchange(fetch("held") + sync, complete(tag), active)
+        rollback()
+        uses_index(predicate)
+        begin(predicate)
+        exchange(query(drop), complete("DROP INDEX"), active)
+        if reference:
+            exchange(fetch("held") + sync, (b"E", [b"CXX000"]), failed)
+        else:
+            exchange(fetch("held") + sync, complete(tag), active)
+        rollback()
+    # Building an index can update planner statistics even across ROLLBACK.
+    # Run these controls after the cases that require a specific PG scan.
+    for operand, values in [("NULL", []), ("$1", [None])]:
+        begin("SELECT * FROM planned WHERE k=" + operand, values=values)
+        exchange(query(drop), complete("DROP INDEX"), active)
+        exchange(query(create), complete("CREATE INDEX"), active)
+        exchange(query(alter), complete("ALTER TABLE"), active)
+        exchange(fetch("held") + sync, complete("SELECT 0"), active)
+        rollback()
+    execute(observer, sql, original)
+    execute(observer, drop, {"tag": "DROP INDEX"})
+    execute(observer, "DROP INDEX other_ix", {"tag": "DROP INDEX"})
+
+    insert = "INSERT INTO planned VALUES(2)"
+    for statement in (insert, "INSERT INTO planned VALUES(2,'x'),(3,'y')"):
+        begin(statement)
+        exchange(query(alter), complete("ALTER TABLE"), active)
+        exchange(fetch("held") + run("COMMIT") + sync, (b"E", [b"C42804"]), failed)
+        exchange(query("COMMIT"), complete("ROLLBACK"), idle)
+        execute(observer, "SELECT * FROM planned ORDER BY v", original)
+
+    exchange(query("BEGIN"), complete("BEGIN"), active)
+    exchange(parse("append", insert) + bind("before", "append") + fetch("before") + sync,
+             parsed, bound, complete("INSERT 0 1"), active)
+    exchange(run(alter) + sync, parsed, bound, wire["NO_DATA"], complete("ALTER TABLE"), active)
+    exchange(bind("after", "append") + fetch("after") + sync, bound, complete("INSERT 0 1"), active)
+    exchange(query("COMMIT"), complete("COMMIT"), idle)
+    execute(observer, "SELECT * FROM planned WHERE k=2",
+            dict(tag="SELECT 2", fields=FIELDS + [["w", 25, -1]], rows=[["2", None, None]] * 2))
+
+
 def named_portals(exchange, observer, sock):
     parse, bind, describe, fetch, close = (wire[k] for k in ("parse", "bind", "describe", "execute", "close"))
     parsed, bound, closed = wire["PARSED"], wire["BOUND"], wire["CLOSED"]
@@ -1271,6 +1392,7 @@ def transcript(conn, observer, oid, reference):
         named_fetch(exchange, observer)
         named_portals(exchange, observer, sock)
         portal_ddl(exchange, run, observer)
+        bound_plans(exchange, run, observer, reference)
         print(f"{server}: named portals, mixed fetches and DDL matched.")
         portal_lifetime(exchange, observer)
         exchange(bind("left", "取得", [b"3"]) + bind("right", "取得", [b"4"]) + sync,

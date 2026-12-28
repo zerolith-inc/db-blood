@@ -39,7 +39,13 @@ Close(p) == /\ bound[p] # Vacant
 End == /\ bound' = Free /\ pin' = Empty
        /\ event' = <<"end", "-">>
        /\ UNCHANGED <<plan,head>>
+\* Each plan scans a distinct index. Probe only the local DDL check,
+\* leaving catalog changes and transaction failure to the wire tests.
+Probe(i) == /\ event' = <<"probe", "-", i, IF \E p \in Names: bound[p][1] = i
+                                              THEN "55006" ELSE "free">>
+            /\ UNCHANGED <<plan,head,bound,pin>>
 Next == \/ Source \/ CommitElsewhere \/ End
+        \/ \E i \in {1,2}: Probe(i)
         \/ \E p \in Names: (\E v \in {1,2}: Bind(p,v)) \/ Execute(p) \/ Close(p)
 Spec == Init /\ [][Next]_vars
 OwnCut == \A p \in Names: pin[p] # 0 => (bound[p] # Vacant /\ pin[p] = bound[p][3])
@@ -47,6 +53,8 @@ Independent == [][\A p \in Names:
                     (event'[1] # "end" /\ event'[2] # p) =>
                       UNCHANGED <<bound[p], pin[p]>>]_vars
 Released == event[1] = "end" => (bound = Free /\ pin = Empty)
+InUse == event[1] = "probe" =>
+    (event[4] = "free" <=> event[3] \notin {bound[p][1] : p \in Names})
 
 CanBind == \A p \in Names, v \in {1,2}:
     ENABLED Bind(p,v) <=> (plan # 0 /\ bound[p] = Vacant)
