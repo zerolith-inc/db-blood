@@ -17,9 +17,23 @@ priv fn unavailable(id: Option<str>) -> Reply {
     failure(503, "unavailable", id, if id.is_some() { "same_request_id" } else { "retry" })
 }
 
-priv fn get(path: str) -> Reply needs { Transport } fails { Reply } {
-    let r = Transport.send(.{ method: "GET", path: path.clone(), body: "" })
-    if r.status == 0 { fail unavailable(.None) }
+@derive(std.Json)
+priv struct Retry { request_id: str, retry: str }
+
+// A proxy or unavailable server may report a 503 before reading the ID.
+// Preserve complete API diagnostics, but never lose the local retry key.
+priv fn send(req: Request, id: Option<str>) -> Reply needs { Transport } {
+    let reply = Transport.send(req)
+    if reply.status == 0 { return unavailable(id) }
+    if reply.status == 503 && id is .Some(expected) {
+        let .Ok(info) = try std.json.decode<Retry>(reply.body) else { return unavailable(id) }
+        if info.request_id != expected || info.retry.is_empty() { return unavailable(id) }
+    }
+    reply
+}
+
+priv fn get(path: str, id: Option<str>) -> Reply needs { Transport } fails { Reply } {
+    let r = send(.{ method: "GET", path: path.clone(), body: "" }, id)
     if r.status != 200 { fail r }
     r
 }
@@ -41,11 +55,11 @@ priv struct SnapshotList { snapshots: Vec<Entry> }
 
 priv fn listing(base: str, snapshots: bool) -> Vec<Entry> needs { Transport } fails { Reply } {
     if snapshots {
-        let r = get("$base/snapshots")?
+        let r = get("$base/snapshots", .None)?
         let .Ok(list) = try std.json.decode<SnapshotList>(r.body) else { fail unavailable(.None) }
         return list.snapshots
     }
-    let r = get("$base/branches")?
+    let r = get("$base/branches", .None)?
     let .Ok(list) = try std.json.decode<BranchList>(r.body) else { fail unavailable(.None) }
     list.branches
 }
@@ -96,16 +110,18 @@ priv fn mutate(dir: str, context: Context, base: str, cmd: Command) -> Reply
     }
     let .Ready(saved) = state else { fail unavailable(cmd.request_id) }
     let wire = saved.request
-    let reply = Transport.send(.{ method: wire.method, path: "$base${wire.path}", body: wire.body })
-    if reply.status == 0 { fail unavailable(.Some(saved.request_id)) }
-    reply
+    send(.{ method: wire.method, path: "$base${wire.path}", body: wire.body }, .Some(saved.request_id))
 }
 
 priv fn dispatch(dir: str, cmd: Command) -> Reply needs { std.sys.Fs, std.sys.Random, Transport } fails { Reply } {
-    let scope = get("/v1/context")?
-    let .Ok(context) = try std.json.decode<Context>(scope.body) else { fail unavailable(cmd.request_id) }
+    let key: Option<str> = match cmd.operation {
+        .Show(id) => .Some(id.clone()),
+        _ => cmd.request_id.clone(),
+    }
+    let scope = get("/v1/context", key)?
+    let .Ok(context) = try std.json.decode<Context>(scope.body) else { fail unavailable(key) }
     if context.tenant.is_empty() || context.database.is_empty() || context.principal.is_empty() {
-        fail unavailable(cmd.request_id)
+        fail unavailable(key)
     }
     let base = "/v1/tenants/${segment(context.tenant)}/databases/${segment(context.database)}"
     let path = match cmd.operation {
@@ -128,7 +144,7 @@ priv fn dispatch(dir: str, cmd: Command) -> Reply needs { std.sys.Fs, std.sys.Ra
         },
         _ => return mutate(dir, context, base, cmd)?,
     }
-    get("$base$path")?
+    get("$base$path", key)?
 }
 
 pub fn run(dir: str, cmd: Command) -> Reply needs { std.sys.Fs, std.sys.Random, Transport } {
