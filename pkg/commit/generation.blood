@@ -6,6 +6,7 @@ pub linear struct Journal {
     priv lock: std.os.Fd,
     priv root: str,
     priv manifest: Manifest,
+    priv selector: std.bytes.Bytes,
     priv initial_blocks: Vec<Vec<u8>>,
     priv store: Store,
     priv ready: bool,
@@ -81,7 +82,9 @@ pub fn Journal.open(dir: str, mode: Mode, database: types.DatabaseId)
         let _ = check_root(root, manifest, manifest, store)?
         collect(root, manifest)?
     }
-    Journal { lock: move lock, root, manifest, initial_blocks: move initial_blocks, store: move store, ready: true }
+    let selector = sealed_manifest(manifest, database)
+    Journal { lock: move lock, root, manifest, selector: move selector, initial_blocks: move initial_blocks,
+        store: move store, ready: true }
 }
 
 priv fn Journal.check(journal: Journal) -> types.Snapshot fails { Error } {
@@ -114,26 +117,42 @@ pub const MAX_ENTRY_SIZE: u64 = wal.MAX_SINGLE_VALUE
 pub fn Journal.append(mut journal: Journal, data: Vec<u8>)
     needs { std.sys.Fs, Events } fails { std.sys.IoError, Error } {
     let _ = journal.check()?
+    // An in-place selector rewrite can keep the same inode and generation.
+    // Compare its exact bytes without decoding runs or replaying the WAL.
+    journal.ready = false
+    let current = std.sys.Fs.read_regular_bounded_nofollow("${journal.root}/current.v3", journal.selector.len())?
+    let dir = "${journal.root}/log2-${journal.manifest.generation}"
+    let head = journal.store.head
+    if !std.bytes.eq(current.view_of(), journal.selector.view_of()) ||
+        check_log_binding(dir, journal.store)? != head.end ||
+        load_head(journal.store.path, head.snapshot)? != head { fail Error.Corrupt }
+    journal.ready = true
     let _ = journal.store.write([.{ key: [], value: .Some(data.clone()) }])?
 }
 
-// A rename preserves the open descriptor and its link count. Collection
-// walks the names under the outer lock, so verify both path components.
-priv fn check_binding(path: str, fd: std.os.Fd)
+// A rename preserves the open descriptor and its link count. Both appends
+// and collection must still target the names selected under the outer lock.
+priv fn check_binding(path: str, fd: std.os.Fd) -> std.sys.Stat
     needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     let named = std.sys.Fs.lstat(path)?
     let opened = std.sys.Fs.stat_fd(fd)?
     if named.kind != opened.kind || named.dev != opened.dev || named.inode != opened.inode {
         fail Error.Corrupt
     }
+    opened
+}
+
+priv fn check_log_binding(dir: str, store: Store) -> u64
+    needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let _ = check_binding(dir, store.lock)?
+    check_binding("$dir/wal.v2", store.log)?.len
 }
 
 priv fn check_dependencies(root: str, manifest: Manifest, store: Store) -> [u8; 32]
     needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     let dir = "$root/log2-${manifest.generation}"
     let scope = store.snapshot()?
-    check_binding(dir, store.lock)?
-    check_binding("$dir/wal.v2", store.log)?
+    let _ = check_log_binding(dir, store)?
     let digest = checkpoint_wal_digest(store)?
     check_log_names(dir, scope.database, .Some(scope.branch), true)?
     for run in manifest.runs { let _ = read_run(run, root)? }
@@ -182,6 +201,7 @@ pub fn Journal.rotate(mut journal: Journal, blocks: Vec<Vec<u8>>)
     let previous = std.mem.replace(mut journal.store, move fresh)
     Store.close(move previous)
     journal.initial_blocks = []
+    journal.selector = sealed_manifest(next, scope.database)
     journal.manifest = move next
     journal.ready = true
 }
