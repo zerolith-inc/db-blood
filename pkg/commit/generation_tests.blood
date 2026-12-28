@@ -1,0 +1,190 @@
+namespace commit
+
+priv fn test_journal(mode: Mode) -> Journal needs { std.sys.Fs, Events } fails { Error, std.sys.IoError } {
+    Journal.open("data", mode, .{ bytes: [1; 16] }, .{ bytes: [2; 16] })?
+}
+
+priv fn block(id: u64, value: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u64_le(id)
+    out.push(value)
+    out
+}
+
+@tag("native")
+test "generation switch shares identical runs and replays only its own ordered tail" {
+    provide { std.sim.SimDisk, std.sys.SimFs, Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let first: Vec<Vec<u8>> = [block(1, 5), block(2, 1), block(3, 7)]
+        let next: Vec<Vec<u8>> = [block(2, 2), block(1, 5)]
+        {
+            let journal = test_journal(.Create)?
+            defer Journal.close(move journal)
+            journal.append([7])?
+            journal.rotate(first)?
+            assert journal.blocks()? == first
+            assert journal.tail()?.is_empty()
+            journal.append([8])?
+            journal.rotate(next)?
+            assert !std.sys.Fs.exists("data/log-1")?
+            assert !std.sys.Fs.exists("data/run-1-3")?
+            assert !std.sys.Fs.exists("data/run-1-2")?
+            assert !std.sys.Fs.exists("data/run-2-1")?
+            assert std.sys.Fs.read("data/run-1-1")? == block(1, 5)
+            journal.append([])?
+            journal.append([9, 0])?
+        }
+        for i in 0..2 {
+            std.sim.Disk.crash(i)
+            let journal = test_journal(.Recover)?
+            defer Journal.close(move journal)
+            assert journal.blocks()? == next
+            assert journal.tail()? == [[], [9, 0]]
+        }
+    }
+}
+
+priv layer StopSealed: Events {
+    fn reached(stage: str) fails { std.sys.IoError } {
+        if stage == "sealed" { fail std.sys.IoError { kind: .Invalid, path: stage.clone() } }
+    }
+}
+
+priv layer StopSwitched: Events {
+    fn reached(stage: str) fails { std.sys.IoError } {
+        if stage == "switched" { fail std.sys.IoError { kind: .Invalid, path: stage.clone() } }
+    }
+}
+
+priv fn stop_switch() needs { std.sys.Fs, Events, std.r#test.Asserts } fails { Error, std.sys.IoError } {
+    let journal = test_journal(.Create)?
+    defer Journal.close(move journal)
+    journal.append([42])?
+    let stopped = try { journal.rotate([block(1, 42)])?; false } catch { Error.Unknown => true, _ => ? }
+    assert stopped
+    assert (try journal.tail()) is .Err(Error.Unavailable)
+    let refused = try { journal.append([43])?; false } catch { Error.Unavailable => true, _ => ? }
+    assert refused
+}
+
+@tag("native")
+test "generation recovery respects the durable selector across interrupted publication and cleanup" {
+    for switched in [false, true] {
+        provide { std.sim.SimDisk, std.sys.SimFs, Silent } {
+            std.sys.Fs.make_dir_all("data")?
+            if switched {
+                provide { StopSwitched } { stop_switch()? }
+            } else {
+                provide { StopSealed } { stop_switch()? }
+            }
+            assert std.sys.Fs.exists("data/log-0/wal")?
+            assert std.sys.Fs.exists("data/log-1/wal")?
+            std.sim.Disk.crash(0)
+            let journal = test_journal(.Recover)?
+            defer Journal.close(move journal)
+            if switched {
+                assert journal.blocks()? == [block(1, 42)]
+                assert journal.tail()?.is_empty()
+                assert !std.sys.Fs.exists("data/log-0")?
+            } else {
+                assert journal.blocks()?.is_empty()
+                assert journal.tail()? == [[42]]
+                assert !std.sys.Fs.exists("data/run-1-1")?
+                journal.rotate([block(1, 42)])?
+            }
+        }
+    }
+}
+
+@tag("native")
+test "generation damage must not fall back to the obsolete log or collect repair inputs" {
+    for file in ["current", "run-1-1", "log-1/head"] {
+        provide { std.sim.SimDisk, std.sys.SimFs, StopSwitched } {
+            std.sys.Fs.make_dir_all("data")?
+            stop_switch()?
+            let path = "data/$file"
+            let damaged = std.sys.Fs.read(path)?
+            damaged[damaged.len() - 1] = damaged[damaged.len() - 1] ^ 1
+            std.sys.Fs.write(path, damaged)?
+            let corrupt = try {
+                let j = test_journal(.Recover)?
+                Journal.close(move j)
+                false
+            } catch { Error.Corrupt => true, _ => ? }
+            assert corrupt
+            assert std.sys.Fs.read(path)? == damaged
+            assert std.sys.Fs.exists("data/log-0/wal")?
+        }
+    }
+}
+
+@tag("native")
+test "generation switches recover whole roots before and after every simulated disk edge" {
+    let first: Vec<Vec<u8>> = [block(1, 7), block(2, 8)]
+    let next: Vec<Vec<u8>> = [block(1, 7), block(3, 9)]
+    // Cut 0 is the unbroken switch. Edge 16 renames current, edge 17 syncs
+    // its directory. Only the two cuts between them allow either selection.
+    for cut in 0..=38u64 {
+        provide { std.sim.SimDisk, std.sys.SimFs, Silent } {
+            std.sys.Fs.make_dir_all("data")?
+            let previous = {
+                let journal = test_journal(.Create)?
+                defer Journal.close(move journal)
+                journal.rotate(first)?
+                journal.append([9])?
+                let current = std.sys.Fs.read("data/current")?
+                let at = (cut + 1) / 2
+                let _ = std.sim.Disk.run(.Cut { at, before: cut % 2 == 1 })?
+                let stopped = try { journal.rotate(next)?; false } catch {
+                    Error.Unknown | std.sys.IoError { .. } => true,
+                    _ => ?
+                }
+                if cut == 0 {
+                    let .Cut { edges: observed, hit } = std.sim.Disk.run(.CutState)? else { fail Error.Invalid }
+                    assert !hit && !stopped && observed == 19
+                } else {
+                    assert stopped
+                    require_cut(at)?
+                }
+                current
+            }
+            assert (std.sys.Fs.read("data/current")? != previous) == (cut == 0 || cut >= 32)
+            let _ = std.sim.Disk.run(.CutCrash { seed: cut })?
+            let switched = std.sys.Fs.read("data/current")? != previous
+            if cut == 0 || cut >= 34 { assert switched }
+            if cut > 0 && cut < 32 { assert !switched }
+            for _ in 0..2 {
+                let journal = test_journal(.Recover)?
+                defer Journal.close(move journal)
+                if switched {
+                    assert journal.blocks()? == next
+                    assert journal.tail()?.is_empty()
+                } else {
+                    assert journal.blocks()? == first
+                    assert journal.tail()? == [[9]]
+                }
+            }
+        }
+    }
+}
+
+@tag("native")
+test "generation zero alone permits an empty checkpoint even when the selector checksum is valid" {
+    provide { std.sim.SimDisk, std.sys.SimFs, Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        {
+            let journal = test_journal(.Create)?
+            defer Journal.close(move journal)
+            journal.rotate([block(1, 1)])?
+        }
+        let empty = Manifest { generation: 1, runs: [] }
+        publish_manifest(empty, "data", .{ bytes: [1; 16] }, .{ bytes: [2; 16] })?
+        let corrupt = try {
+            let journal = test_journal(.Recover)?
+            Journal.close(move journal)
+            false
+        } catch { Error.Corrupt => true, _ => ? }
+        assert corrupt
+        assert std.sys.Fs.exists("data/run-1-1")?
+    }
+}

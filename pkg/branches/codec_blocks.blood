@@ -1,0 +1,130 @@
+namespace branches
+
+// Check the entire graph before recovery can publish any head. A fork can
+// capture any retained node. A write extends its own branch's previous head.
+priv fn valid_graph(c: Catalog) -> bool {
+    if c.times.is_empty() || c.times[0] != 0 || c.version != c.times.len() - 1 || c.floor > c.times.len() { return false }
+    for i in 1..c.times.len() {
+        if c.times[i] < c.times[i - 1] { return false }
+    }
+    let ids: Set<u64> = Set.new()
+    let heads: Map<u64, u64> = Map.new()
+    for i in 0..c.nodes.len() {
+        let node = c.nodes[i]
+        if i == 0 {
+            if node.id != 0 || node.prior != 0 || node.branch != 0 { return false }
+        } else if node.id <= c.nodes[i - 1].id || node.id > c.version || !ids.contains(node.prior) {
+            return false
+        }
+        let creation = node.id == node.branch
+        if creation != node.changes.is_empty() { return false }
+        if !creation && heads.get_cloned(node.branch) != .Some(node.prior) { return false }
+        ids.insert(node.id)
+        heads.insert(node.branch, node.id)
+    }
+    if !unique_roots(c.live) || !unique_roots(c.pins) { return false }
+    let main = false
+    for root in c.live {
+        if heads.get_cloned(root.id) != .Some(root.cut) { return false }
+        if root.id == 0 { main = std.bytes.eq(root.name, "main") }
+    }
+    if !main { return false }
+    for pin in c.pins {
+        if pin.cut >= pin.id || pin.id > c.version || !ids.contains(pin.cut) || ids.contains(pin.id) { return false }
+    }
+    true
+}
+
+priv fn unique_roots(roots: Vec<Root>) -> bool {
+    let names: Set<Vec<u8>> = Set.new()
+    let ids: Set<u64> = Set.new()
+    for root in roots {
+        if !names.insert(root.name.clone()) || !ids.insert(root.id) { return false }
+    }
+    true
+}
+
+priv fn put_roots(mut out: Vec<u8>, roots: Vec<Root>) fails { Error } {
+    if roots.len() > std.u32.MAX.to_u64() { fail .Invalid }
+    out.push_u32_le(roots.len().to_u32())
+    for root in roots {
+        out.push_u64_le(root.id)
+        out.push_u64_le(root.cut)
+        put_name(mut out, root.name)?
+    }
+}
+
+priv fn read_roots(mut r: std.bytes.Reader) -> Option<Vec<Root>> {
+    let roots: Vec<Root> = []
+    let count = r.u32_le()?.to_u64()
+    if count > r.remaining() / 18 { return .None }
+    for _ in 0..count {
+        let id = r.u64_le()?
+        let cut = r.u64_le()?
+        let name = read_name(mut r)?
+        roots.push(.{ id, name, cut })
+    }
+    .Some(roots)
+}
+
+// ZBC1 stores the id/prior directory so rewiring a retained path needn't
+// rewrite unchanged ZBR1 rows. Reader leases do not survive process exit.
+priv fn encode_blocks(c: Catalog) -> Vec<Vec<u8>> fails { Error } {
+    if !valid_graph(c) { fail .Invalid }
+    let blocks: Vec<Vec<u8>> = []
+    let meta = Vec.with_capacity_u8(28)
+    meta.push_u64_le(std.u64.MAX)
+    meta.push_str("ZBC1")
+    meta.push_u64_le(c.version)
+    meta.push_u64_le(c.floor)
+    for time in c.times { meta.push_u64_le(time) }
+    put_roots(mut meta, c.live)?
+    put_roots(mut meta, c.pins)?
+    for node in c.nodes {
+        meta.push_u64_le(node.id)
+        meta.push_u64_le(node.prior)
+    }
+    blocks.push(meta)
+    for node in c.nodes {
+        let run = Vec.with_capacity_u8(24)
+        run.push_u64_le(node.id)
+        run.push_str("ZBR1")
+        run.push_u64_le(node.branch)
+        put_changes(mut run, node.changes)?
+        blocks.push(run)
+    }
+    blocks
+}
+
+priv fn parse_blocks(blocks: Vec<Vec<u8>>) -> Option<Catalog> {
+    if blocks.is_empty() { return .None }
+    let r = std.bytes.Reader.new(blocks[0])
+    if r.u64_le()? != std.u64.MAX || !std.bytes.eq(r.take(4)?, "ZBC1") { return .None }
+    let version = r.u64_le()?
+    let floor = r.u64_le()?
+    if version >= r.remaining() / 8 { return .None }
+    let times: Vec<u64> = []
+    for _ in 0..=version { times.push(r.u64_le()?) }
+    let live = read_roots(mut r)?
+    let pins = read_roots(mut r)?
+    if r.remaining() != (blocks.len() - 1) * 16 { return .None }
+    let nodes: Vec<Node> = []
+    for i in 1..blocks.len() {
+        let id = r.u64_le()?
+        let prior = r.u64_le()?
+        if blocks[i].len() > MAX_EDIT { return .None }
+        let run = std.bytes.Reader.new(blocks[i])
+        if run.u64_le()? != id || !std.bytes.eq(run.take(4)?, "ZBR1") { return .None }
+        let branch = run.u64_le()?
+        let changes = read_changes(mut run)?
+        if !run.is_empty() { return .None }
+        nodes.push(.{ id, branch, prior, changes })
+    }
+    .Some(.{ version, floor, nodes, live, pins, readers: [], times })
+}
+
+priv fn decode_blocks(blocks: Vec<Vec<u8>>) -> Catalog fails { Error } {
+    let .Some(c) = parse_blocks(blocks) else { fail .Corrupt }
+    if !valid_graph(c) { fail .Corrupt }
+    c
+}
