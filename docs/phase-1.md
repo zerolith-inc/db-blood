@@ -125,6 +125,8 @@ Bind の結果形式は省略時がテキストです。テキスト（0）と�
 
 Parse では表名・列名、WHERE の演算子、代入先、文字列の型変換、VALUES の列数を調べます。たとえば INSERT の実行後、同じ Sync までに `SELECT * FROM t ORDER BY bad` を Parse だけすると、存在しない列を指す `42703` が位置 26 で返ります。別接続で直前の Sync までに確定した行だけが残ることと、元の接続で INSERT を再試行できることを確認します。
 
+履歴接続では、Bind 後に元の表を更新して列を追加しても、再 Bind を含め接続時の行と列を読みます。通常の DML と DDL は Execute、行ロック付き SELECT は Bind で `25006` を返します。分岐やスナップショットを同名で作り直しても、旧 ID での Execute は読み切った後も拒否され、失敗後に新たに Bind した ROLLBACK は実行できます。
+
 bigint 列に `9223372036854775808` を代入すると、引用符付きなら Parse で位置付きの `22003`、数値なら Parse 成功後の Bind で位置なしの `22003` が返ります。対象行のない UPDATE も同じです。失敗した文を Execute せずに Sync しても、直前の未確定の INSERT は別接続から見えません。bigint 列との等値比較は 0 件になり、text 列への代入では数字がそのまま保存されます。
 
 [pgJDBC 42.7.8 の接続試験](../.ael/startup.k)は JVM が UTC のときにローカルの `main` へ接続し、`DateStyle=ISO` と `TimeZone=UTC`、ドライバーが単独で実行する `SET application_name` の反映を確認します。拡張 Query を使うプールの操作は別に判定します。

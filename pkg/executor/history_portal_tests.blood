@@ -1,0 +1,137 @@
+namespace executor
+
+@tag("native")
+test "historical Bind borrows the session cut through rebind close and concurrent DDL" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let now = seconds(.None)
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let live = Session.new(0)
+        let _ = live.query_live(mut e, "CREATE TABLE t(k bigint); INSERT INTO t VALUES(7)")?
+        let s = Session.historical(mut e, now, .Branch { id: 0, at: .Head })?
+        let .Historical(access, _) = s.target else { fail NotFound {} }
+        let expected: Output = .Rows { tag: "", fields: [.{ name: "k", oid: 20 }], rows: [], path: .Heap }
+        assert s.query_live(mut e, "BEGIN")?.state == .InTrans
+        assert s.parse_live(mut e, r"SELECT * FROM t WHERE k=$1")?.results == [expected.clone()]
+        assert s.parameter_types() == [20]
+        let seven = BindInputs { count: 1, values: [.{ format: 0, bytes: .Some([55]) }] }
+        assert s.resolve_live(mut e, .Some(0), seven)?.results == [expected.clone()]
+        assert s.sync_live(mut e)? == .InTrans
+        assert live.query_live(mut e, "UPDATE t SET k=8; ALTER TABLE t ADD newcol text")?.results ==
+            [.Command("UPDATE 1"), .Command("ALTER TABLE")]
+        assert s.describe_portal(mut e)?.results == [expected.clone()]
+        assert s.execute_live(mut e)?.results == [fetched_seven()]
+        assert s.resolve_live(mut e, .None)?.results == [expected.clone()]
+        for _ in 0..2 { assert s.resolve_live(mut e, .Some(0), seven)?.results == [expected.clone()] }
+        assert s.close_live(mut e, true)?.results == [.Empty]
+        assert s.resolve_live(mut e, .Some(0), seven)?.results == [expected.clone()]
+        assert s.execute_live(mut e)?.results == [fetched_seven()]
+        assert s.query_live(mut e, "COMMIT")?.state == .Idle
+        e.check_history(access, now)?
+        s.disconnect(mut e)?
+        assert (try e.check_history(access, now)) is .Err(branches.Error.Invalid)
+    }
+}
+
+@tag("native")
+test "historical Execute checks retired IDs before fetching or reporting a failed block" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let now = seconds(.None)
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let live = Session.new(0)
+        let _ = live.query_live(mut e, "CREATE TABLE t(k bigint); INSERT INTO t VALUES(7)")?
+        for snapshot in [false, true] {
+            let view = if snapshot {
+                let id = e.manage(now, .Pin { branch: 0, at: .Head, name: [1] })?
+                branches.View.Snapshot(id)
+            } else {
+                let id = e.manage(now, .Fork { branch: 0, at: .Head, name: [1] })?
+                branches.View.Branch { id, at: .Head }
+            }
+            let sessions = [Session.historical(mut e, now, view)?, Session.historical(mut e, now, view)?]
+            for i in 0..2 {
+                assert sessions[i].query_live(mut e, "BEGIN")?.state == .InTrans
+                assert sessions[i].parse_live(mut e, "SELECT * FROM t")?.results[0] is .Rows { .. }
+                assert sessions[i].resolve_live(mut e, .Some(0))?.results[0] is .Rows { .. }
+            }
+            assert sessions[1].execute_live(mut e)?.results == [fetched_seven()]
+            match view {
+                .Snapshot(pin) => {
+                    let _ = e.manage(now, .Release(pin))?
+                    let _ = e.manage(now, .Pin { branch: 0, at: .Head, name: [1] })?
+                },
+                .Branch { id, .. } => {
+                    let _ = e.manage(now, .Drop(id))?
+                    let _ = e.manage(now, .Fork { branch: 0, at: .Head, name: [1] })?
+                },
+            }
+            for s in sessions {
+                assert (try { let _ = s.execute_live(mut e)?; false } catch { branches.Error.Invalid => true, _ => ? })
+                assert s.sync_live(mut e)? == .InError
+                assert (try { let _ = s.execute_live(mut e)?; false } catch { branches.Error.Invalid => true, _ => ? })
+                assert s.parse_live(mut e, "ROLLBACK")?.results == [.Empty]
+                assert s.resolve_live(mut e, .Some(0))?.results == [.Empty]
+                assert s.execute_live(mut e)?.results == [.Command("ROLLBACK")]
+                assert s.sync_live(mut e)? == .Idle
+                s.disconnect(mut e)?
+            }
+        }
+    }
+}
+
+// PostgreSQL 18.7, default_transaction_read_only=on, original schema.
+@tag("native")
+test "historical extended analysis precedes read-only rejection at Bind or Execute" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let live = Session.new(0)
+        let _ = live.query_live(mut e, "CREATE TABLE t(k bigint PRIMARY KEY); INSERT INTO t VALUES(7)")?
+        let s = Session.historical(mut e, seconds(.None), .Branch { id: 0, at: .Head })?
+        assert live.query_live(mut e, "ALTER TABLE t ADD newcol bigint")?.results == [.Command("ALTER TABLE")]
+        e.trace_scans()
+        for (sql, code, position) in [
+            ("UPDATE t SET newcol=1", "42703", 14i32),
+            ("UPDATE t SET k='bad'", "22P02", 16),
+            ("SELECT * FROM t FOR UPDATE OF bad", "42P01", 31),
+        ] {
+            assert s.parse_live(mut e, sql)?.results == [.Failure(.{ code: code.clone(), position })]
+            assert s.sync_live(mut e)? == .Idle
+        }
+        for sql in ["INSERT INTO t VALUES(9223372036854775808)", "UPDATE t SET k=9223372036854775808"] {
+            assert s.parse_live(mut e, sql)?.results == [.Empty]
+            assert s.resolve_live(mut e, .None)?.results == [.Empty]
+            assert s.resolve_live(mut e, .Some(0))?.results == [.Failure(.{ code: "22003" })]
+            assert s.sync_live(mut e)? == .Idle
+        }
+        let denied: Output = .Failure(.{ code: "25006" })
+        for sql in ["SELECT * FROM t FOR UPDATE", "SELECT * FROM t WHERE xmin=1 FOR SHARE"] {
+            assert s.parse_live(mut e, sql)?.results[0] is .Rows { .. }
+            assert s.resolve_live(mut e, .None)?.results[0] is .Rows { .. }
+            assert s.resolve_live(mut e, .Some(0))?.results == [denied.clone()]
+            assert s.sync_live(mut e)? == .Idle
+        }
+        for sql in ["INSERT INTO t VALUES(7)", "UPDATE t SET k=8", "DELETE FROM t", "DELETE FROM t WHERE xmin=1",
+            "ALTER TABLE t ADD z text"] {
+            assert s.query_live(mut e, "BEGIN")?.state == .InTrans
+            assert s.parse_live(mut e, sql)?.results == [.Empty]
+            assert s.resolve_live(mut e, .Some(0))?.results == [.Empty]
+            assert s.describe_portal(mut e)?.results == [.Empty]
+            assert s.execute_live(mut e)?.results == [denied.clone()]
+            assert s.sync_live(mut e)? == .InError
+            assert s.execute_live(mut e)?.results == [.Failure(.{ code: "25P02" })]
+            assert s.parse_live(mut e, "ROLLBACK")?.results == [.Empty]
+            assert s.resolve_live(mut e, .Some(0))?.results == [.Empty]
+            assert s.sync_live(mut e)? == .InError
+            assert s.execute_live(mut e)?.results == [.Command("ROLLBACK")]
+            assert s.sync_live(mut e)? == .Idle
+        }
+        assert e.take_scans().is_empty()
+        assert s.query_live(mut e, "SELECT * FROM t")?.results == [fetched_seven()]
+        s.disconnect(mut e)?
+    }
+}
