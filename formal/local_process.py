@@ -11,6 +11,7 @@ import secrets
 import select
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -278,6 +279,41 @@ def contention(dsn, holder, commit, *, half_close=False):
         waiter.finish()
 
 
+def reset_waiter(dsn, holder, observer):
+    # A FIN still allows reply delivery. A reset must abort the whole
+    # transaction and release its earlier row while the holder is active.
+    query(holder, "BEGIN; UPDATE items SET label='holder' WHERE id=2",
+          [{"tag": "BEGIN"}, {"tag": "UPDATE 1"}], "INTRANS")
+    waiter = psycopg.pq.PGconn.connect(dsn.encode())
+    try:
+        with socket.socket(fileno=os.dup(waiter.socket)) as sock:
+            sock.settimeout(5)
+            send = frames["message"]
+            sql = "BEGIN; UPDATE items SET label='waiter' WHERE id=1; UPDATE items SET label='blocked' WHERE id=2"
+            sock.sendall(send(b"Q", frames["string"](sql)))
+            with sock.makefile("rb") as reader:
+                for tag in ("BEGIN", "UPDATE 1"):
+                    if frames["receive"](reader) != frames["complete"](tag):
+                        raise AssertionError(("missing prefix before reset", tag))
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+    finally:
+        waiter.finish()
+    observer.pgconn.send_query(b"BEGIN; UPDATE items SET label='next' WHERE id=1")
+    deadline = time.monotonic() + 5
+    for tag in (b"BEGIN", b"UPDATE 1", None):
+        while observer.pgconn.is_busy():
+            remaining = max(0, deadline - time.monotonic())
+            if not select.select([observer.pgconn.socket], [], [], remaining)[0]:
+                raise AssertionError("reset waiter kept its previous lock")
+            observer.pgconn.consume_input()
+        result = observer.pgconn.get_result()
+        if (None if result is None else result.command_status) != tag:
+            raise AssertionError(("after reset", tag, result))
+    query(observer, "ROLLBACK", [{"tag": "ROLLBACK"}])
+    query(holder, "ROLLBACK", [{"tag": "ROLLBACK"}])
+    readback(observer, ITEMS)
+
+
 def sessions(port):
     dsn = client["local_dsn"](HOST, port)
     # Validate admission with the same authenticated role and another database.
@@ -298,6 +334,7 @@ def sessions(port):
         readback(second, ITEMS)
         query(first, "ROLLBACK", [{"tag": "ROLLBACK"}])
         readback(second, ITEMS)
+        reset_waiter(dsn, first, second)
         contention(dsn, first, True, half_close=True)
         readback(second, dict(ITEMS, tag="SELECT 3", rows=[*ITEMS["rows"], ["9", "marker"]]))
         query(second, "DELETE FROM items WHERE id=9", [{"tag": "DELETE 1"}])
