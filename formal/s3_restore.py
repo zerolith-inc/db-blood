@@ -1,6 +1,8 @@
 """Publish and restore a verified journal from a disposable path-style S3 endpoint."""
 from contextlib import contextmanager
 from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from threading import Event, Thread
 import hashlib
 import os
 from pathlib import Path
@@ -164,6 +166,142 @@ def paused(command, resume=False):
         compare(command[3], child.returncode, -signal.SIGKILL)
 
 
+def live_model(root):
+    shutil.copy(Path(__file__).with_name("LiveArchive.tla"), root)
+    for fault in ("none", "follow", "forget"):
+        (root / "LiveArchive.cfg").write_text(
+            f'INIT Init\nNEXT Next\nINVARIANT Boundary Cases\nCONSTANT Fault = "{fault}"\n')
+        run = subprocess.run(["tlc", "-workers", "1", "LiveArchive"], cwd=root,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60)
+        if fault == "none":
+            if run.returncode or "Model checking completed. No error has been found." not in run.stdout:
+                raise AssertionError(run.stdout)
+            compare("completed retries", sorted(re.findall(
+                r'^<<"retry", (TRUE|FALSE), 14>>$', run.stdout, re.M)), ["FALSE", "TRUE"])
+        elif not run.returncode or "Invariant Boundary is violated." not in run.stdout or (
+                'phase = "done"' if fault == "follow" else 'phase = "retried"') not in run.stdout:
+            raise AssertionError(run.stdout)
+
+
+@contextmanager
+def blocked_put(port, lose, wal):
+    # Forward to the real S3 endpoint. Withhold the response to the
+    # new WAL PUT until after the writer has synchronized and collected.
+    pending, resume = Event(), Event()
+
+    class Relay(BaseHTTPRequestHandler):
+        def forward(self):
+            conn = HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                data = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                conn.request(self.command, self.path, data, dict(self.headers))
+                reply = conn.getresponse()
+                body = reply.read()
+                if self.command == "PUT" and self.path == "/zdb/" + wal:
+                    if reply.status != 200:
+                        raise AssertionError((self.path, reply.status))
+                    pending.set()
+                    if not resume.wait(10) or lose:
+                        return
+                self.send_response_only(reply.status)
+                for header in ("Content-Length", "ETag"):
+                    if reply.getheader(header):
+                        self.send_header(header, reply.getheader(header))
+                self.end_headers()
+                self.wfile.write(body)
+            finally:
+                conn.close()
+
+        do_GET = do_PUT = forward
+
+    with HTTPServer(("127.0.0.1", 0), Relay) as relay:
+        worker = Thread(target=relay.serve_forever, args=(0.02,))
+        worker.start()
+        try:
+            yield relay.server_port, pending, resume
+        finally:
+            resume.set()
+            relay.shutdown()
+            worker.join()
+
+
+def live(root, lose):
+    (root / "store/zdb").mkdir(parents=True)
+    files, points = fixture["archive"](root / "fixture")
+    source = root / "writer"
+    fixture["stage"](source, files, points[11])
+    prefix = "01" * 16 + "/" + "02" * 16 + "/"
+    key = prefix + "selected"
+    receipts = {}
+    for position, point in points.items():
+        refs = fixture["publication"](root / str(position), files, point)
+        receipts[position] = fixture["restore_lineage"](refs, position, point[1])
+    old, pinned = (receipts[pos][-64:-32].hex() for pos in (11, 12))
+
+    def command(db, action, token="-", endpoint=None):
+        return [sys.argv[1], db, action, "-", str(endpoint or port), token]
+
+    def cold(label, position):
+        selected, _ = request(port, key)
+        compare(label, int.from_bytes(selected[44:52], "little"), position)
+        token = selected[-32:].hex()
+        target = root / label
+        target.mkdir(mode=0o700)
+        output = subprocess.check_output(command(target, "cold"), text=True, timeout=10)
+        compare(label, output, f"restored {position}\n")
+        db = target / "db"
+        if position in points:
+            head, end = points[position]
+            compare(label, fixture["contents"](db), files | {
+                HEAD: head, WAL: files[WAL][:end], Path("log-1/lineage"): receipts[position]})
+            fixture["restored"](db, position)
+        else:
+            for _ in range(2):
+                lines = subprocess.check_output([sys.argv[1], db, "inspect", "-"], text=True, timeout=10)
+                compare("live row", [s for s in lines.splitlines() if s.startswith("view 9 ")],
+                        ["view 9 13 32= ff=0d"])
+            fixture["invoke"](db, "release")
+        return token
+
+    with server(root, writable=True) as (port, _):
+        output = subprocess.check_output(command(source, "publish"), text=True, timeout=10)
+        compare("initial", output, f"published 11 {old}\n")
+        wal = prefix + hashlib.sha256(files[WAL][:points[12][1]]).hexdigest()
+        with blocked_put(port, lose, wal) as (proxy, pending, resume):
+            with subprocess.Popen(command(source, "live", old, proxy), stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, bufsize=0) as child:
+                def step(line):
+                    child.stdin.write(b"go\n")
+                    if not select.select([child.stdout], [], [], 3)[0]:
+                        raise AssertionError(("blocked writer", line))
+                    compare("writer", child.stdout.readline(), line)
+
+                try:
+                    if not pending.wait(3):
+                        raise AssertionError("missing live PUT")
+                    step(b"synced 13\n")
+                    compare("durable head", (source / HEAD).read_bytes()[52:68],
+                            (3).to_bytes(8, "little") + (source / WAL).stat().st_size.to_bytes(8, "little"))
+                    step(b"checkpoint 14\n")
+                    compare("collected", (source / "log-1").exists(), False)
+                    fixture["invoke"](source, "inspect")
+                    compare("during PUT", cold("before", 11), old)
+                    resume.set()
+                    output, _ = child.communicate(timeout=10)
+                    compare("live publication", (child.returncode, output),
+                            (1, b"refused\n") if lose else (0, f"published 12 {pinned}\n".encode()))
+                finally:
+                    child.kill()
+                    child.wait(timeout=10)
+        expected = old if lose else pinned
+        compare("after PUT", cold("after", 11 if lose else 12), expected)
+        output = subprocess.check_output(command(source, "advance-live", expected), text=True, timeout=10)
+        shutil.rmtree(source)
+        token = cold("retry", 14)
+        compare("post-GC publication", output, f"published 14 {token}\n")
+    print(f"Live S3: 11 -> {'lost PUT' if lose else '12'} -> 14, commit and GC during transfer.")
+
+
 def publish(root):
     (root / "store/zdb").mkdir(parents=True)
     files, points = fixture["archive"](root / "original")
@@ -250,4 +388,7 @@ def publish(root):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         scenario(Path(tmp))
+        live_model(Path(tmp))
+        live(Path(tmp) / "live", False)
+        live(Path(tmp) / "lost", True)
         publish(Path(tmp) / "publish")

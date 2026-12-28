@@ -107,6 +107,7 @@ ael.Flow("archive_interruption_cases") {
         "Pass the selected publication and unsliced WAL to the host. Require the reported database position and installed bytes to match the selection. Refuse a different tenant, database, generation, position, head extent or dependency identity, even when the object's own checksum is valid. Keep the archive and existing targets unchanged. During replay and after WAL sync, require the destination to remain unpublished and exclude another restore.",
         "On a loopback S3-compatible server fetch all selected dependencies twice into independent empty destinations. With WAL through 13 require exactly position 12, selected bytes, two restarts, the released pin and the next version. Observe each GET. Refuse a missing run (404), a successful response one byte short of the required WAL extent or an offline endpoint without publishing db, even with valid local files under the same keys.",
         "On anonymous loopback S3 check conditional create and replacement against a stale ETag. Use separate quiescent sources. Delay an initial publication and a replacement after lineage sync. Refuse both stale completions. Reject a different body under an immutable key without overwriting it. Kill before switching and after switching but before reply. Retry the exact publication, reject a divergent successor even with a fresh token, delete the sources and restore the selected position 12 twice. A missing WAL must prevent installation.",
+        "With 11 selected, pin 12 from the open engine. Withhold a real S3 PUT reply while the same owner commits and syncs 13, checkpoints 14 and collects the old log. Restore 11 during the stall. Deliver the reply and restore exactly 12, or drop it and retain 11. In both cases publish 14 from the reopened engine and restore after source loss.",
         "Track external coverage and WAL bytes independently. On archive unavailability or capacity exhaustion protect recovery and active views, stop unsafe new work and expose the limiting resource. Releasing the last root permits removal only after dependency revalidation."
     ]
     satisfies = [ref.requirement("recover_committed_prefix"), ref.requirement("shared_storage")]
@@ -115,6 +116,7 @@ ael.Flow("archive_interruption_cases") {
 
 impl.Bind(ref.flow("archive_interruption_cases")) {
     verified_by = [
+        impl.file("formal/LiveArchive.tla", purpose = "Interleave one pinned upload, one commit and one rotation. Check selector safety and retry after GC with and without a PUT reply."),
         impl.file("formal/s3_restore.py", purpose = "Check the selected dependency GETs and isolated installation against a disposable loopback S3 endpoint, including missing, short and offline reads."),
         impl.file("formal/ArchiveLineage.tla", purpose = "Check both outcomes of an interrupted selector switch followed by checkpoint and GC, including a competing restore of the previous point."),
         impl.file("formal/ArchiveRestore.tla", purpose = "Generate isolated recovery schedules on either side of external publication and reject admission before complete replay and sync."),

@@ -149,6 +149,74 @@ priv fn publication(args: Vec<str>)
     }
 }
 
+// The parent sends each command only after the proxy has observed a real
+// PUT. No worker owns a reference to the engine or its mutable log.
+priv fn proceed() needs { std.sys.Stdio } fails { std.sys.IoError, commit.Error } {
+    let input = std.bytes.Bytes.new()
+    if std.sys.Stdio.read_in(mut input)? != 3 || !std.bytes.eq(input.view_of(), "go\n") {
+        fail commit.Error.Invalid
+    }
+}
+
+priv fn during_transfer(mut engine: transactions.Engine)
+    needs { std.sys.Stdio, std.sys.Fs, commit.Events }
+    fails { std.sys.IoError, commit.Error, branches.Error, transactions.Error } {
+    proceed()?
+    let id = engine.begin(9, .ReadCommitted, false)?
+    engine.start(id, 100000)?
+    let _ = engine.lock(id, [255], .Wait)?
+    engine.stage(id, .{ key: [255], value: .Some([13]) })?
+    engine.end_statement(id)?
+    let .Published(version) = engine.commit_tx(id, 100000)? else { fail commit.Error.Invalid }
+    std.sys.Stdio.write_out("synced $version\n")?
+    proceed()?
+    let checkpoint = engine.manage(100000, .Checkpoint)?
+    std.sys.Stdio.write_out("checkpoint $checkpoint\n")?
+}
+
+priv fn live_publication(args: Vec<str>)
+    needs { std.sys.Fs, std.sys.Stdio, commit.Events, runtime.Objects, std.tasks.Tasks }
+    fails { std.sys.IoError, branches.Error, commit.Error, transactions.Error, std.Malformed } {
+    let tenant: types.TenantId = .{ bytes: [1; 16] }
+    let database: types.DatabaseId = .{ bytes: [2; 16] }
+    let prefix = "${std.enc.hex_str(tenant.bytes)}/${std.enc.hex_str(database.bytes)}"
+    let db = branches.Database.open(args[0], .Recover, tenant, database)?
+    let engine = transactions.Engine.new(move db)
+    defer transactions.Engine.close(move engine)
+    let expected = parse_digest(args[4])?
+    let concurrent = args[1] == "live"
+    if concurrent {
+        if engine.manage(100000, .Release(5))? != 12 { fail commit.Error.Invalid }
+    }
+    let pin = host.pin_archive(engine)?
+    defer host.Archive.close(move pin)
+    let second: Option<host.Archive> = try host.pin_archive(engine)
+    if second is .Some(duplicate) {
+        host.Archive.close(move duplicate)
+        fail commit.Error.Invalid
+    }
+    scope {
+        let work = fork {
+            let pending: Option<host.PreparedArchive> = try host.prepare_archive(pin, prefix, .Some(expected))
+            pending
+        }
+        let writer: Option<bool> = try {
+            if concurrent { during_transfer(mut engine)? }
+            true
+        }
+        let result = std.tasks.Task.join_ok(move work)
+        let .Some(true) = writer else { fail commit.Error.Invalid }
+        let .Some(prepared) = result else { fail commit.Error.Invalid }
+        let authorized = host.authorize_archive(engine, pin, prepared)?
+        let cas = fork {
+            let published: Option<host.Selection> = try host.finish_archive(pin, authorized)
+            published
+        }
+        let .Some(selection) = std.tasks.Task.join_ok(move cas) else { fail commit.Error.Invalid }
+        std.sys.Stdio.write_out("published ${selection.point.position} ${std.enc.hex_str(selection.token)}\n")?
+    }
+}
+
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
     let args = std.os.args()
     if args.len() < 3 { return 2 }
@@ -162,6 +230,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std
             } else if args.len() == 5 && (args[1] == "publish" || args[1] == "cold") {
                 let port = std.num.parse_u64(args[3])?
                 provide { runtime.Curl, runtime.LoopbackS3(port, "zdb", 67108864) } { publication(args)? }
+            } else if args.len() == 5 && (args[1] == "live" || args[1] == "advance-live") {
+                let port = std.num.parse_u64(args[3])?
+                provide { runtime.Curl, runtime.LoopbackS3(port, "zdb", 67108864), std.tasks.PoolTasks } {
+                    live_publication(args)?
+                }
             } else if args.len() == 3 { branch_run(args[0], args[1])? }
             else { return 2 }
             0
