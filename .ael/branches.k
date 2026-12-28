@@ -154,6 +154,7 @@ impl.Bind(ref.component("branches")) {
 
 impl.Bind(ref.invariant("historical_views")) {
     verified_by = [
+        impl.file("pkg/executor/select_attributes_tests.blood", purpose = "Resolve system attributes and a quoted column at the retained cut after live ALTER TABLE. Check the original rows against the relation OID."),
         impl.file("pkg/executor/history_error_tests.blood", purpose = "Resolve DML and locking SELECT against the acquired schema after live DDL. Reject before any scan or publication even while the live relation is locked."),
         impl.file("pkg/executor/history_tests.blood", purpose = "Read the original SQL schema, rows and index after live DDL, rollback, collection and restart. Deny writes and row locks and release the reader only at disconnect."),
         impl.file("formal/HistoryClock.tla", purpose = "Order explicit history selection, clock correction, restart and a new branch deadline installed after admission."),
@@ -201,6 +202,7 @@ impl.Bind(ref.invariant("reachable_history")) {
         impl.file("pkg/branches/recovery_tests.blood", purpose = "Combine checkpoint failure, interrupted recovery and a lost write reply on the same simulated disk."),
         impl.file("pkg/branches/compact_tests.blood", purpose = "Check live roots, independent readers and physical pruning of obsolete edits."),
         impl.file("pkg/commit/generation_tests.blood", purpose = "Check immutable run reuse, selector validation and repeated recovery across 38 simulated disk interruptions."),
+        impl.file("pkg/commit/checkpoint_history_tests.blood", purpose = "Bind an immutable generation to its predecessor, committed WAL and ordered blocks even for equivalent layouts."),
         impl.file("formal/Retention.cfg", purpose = "Check NoResurrection across all reachable retention states.")
     ]
     unverified = [impl.Gap { reason = "Local serialized KV retention is checked. Exercise concurrent statements, cursors, remote objects and replica recovery before release." }]

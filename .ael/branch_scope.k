@@ -82,6 +82,10 @@ impl.Bind(ref.invariant("protected_scope")) {
 impl.Bind(ref.flow("protected_branch_cases")) {
     verified_by = [
         impl.file("formal/branch_scope.py", purpose = "Check the two-customer, same-name reference cases and negative controls."),
+        impl.file("formal/negative/storage_format.py", purpose = "Start two standalone servers and refuse legacy, mixed and foreign inputs without repair or collection."),
+        impl.file("formal/vectors/legacy_stores.json", purpose = "Retain two acknowledged pre-release stores with different tenant IDs and the same database ID."),
+        impl.file("pkg/replication/format_tests.blood", purpose = "Refuse foreign and obsolete replica metadata and votes before accepting a ballot."),
+        impl.file("pkg/replication/vote_format_tests.blood", purpose = "Require strict standalone vote, request and decision schemas, including the nested leader vote."),
         impl.file("formal/ProtectedAdmission.tla", purpose = "Interleave grants to two protected branches, spare work, recovery and cancellation."),
         impl.file("formal/ProtectedAdmission.cfg", purpose = "Select the finite admission model and its checks."),
         impl.file("formal/negative/rules.py", purpose = "Reject session-biased service and blocked recovery or cancellation.")

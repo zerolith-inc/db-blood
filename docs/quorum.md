@@ -59,22 +59,22 @@ SH
 | C 公開後に旧リーダー 1 の再参加を禁止 | 2 と 3 が C を公開した後、1 と 2 の通信だけが安定しても 1 は追いつかず、過半数が回復しません。 |
 | `NewSync` を無効化 | 新リーダーと相手が通信できても C を公開できない実行が続きます。 |
 
-このモデルでは、1 台の停止を通信不能として表します。以下では [ローカル WAL の復旧](recovery-order.md) と組み合わせ、1 回の交代に絞ってプロセス再起動、実際の同期、票と応答の遅延や重複を検査します。
+The model above treats a stopped member as unreachable. The following tests combine [local WAL recovery](recovery-order.md) with one leadership change. They cover process restarts, durable writes and duplicate or delayed votes and replies.
 
-## 再起動をまたぐ票と応答の照合
+## Votes and replies across restart
 
-[Handoff](../formal/Handoff.tla) は、上のモデルで省略した通信の順序を 1 回の交代に絞って検査します。1 と 3 が A を同期し、1 が公開して成功を送信した時点から始めます。2 の WAL は空です。S3 への転送は止めます。A の成功は中継側で保持し、別の接続で B を実行します。
+[Handoff](../formal/Handoff.tla) models message ordering during one election. Members 1 and 3 have synchronized A. Leader 1 has published A and sent success. Member 2 has an empty WAL. Object uploads are paused. The relay holds the success reply for A while another connection submits B.
 
-1. 1 が B を同期したら、1 の票の再送と 3 の古い A の票を渡します。どちらでも B の成功を許可できません。3 に B を同期する場合も票を保留して、B を公開せずに 1 を隔離します。
-2. 2 と 3 が新世代を約束した直後に 3 を再起動します。3 は旧世代の B の追記を拒否します。隔離された 1 に 3 の保留票を渡しても、新たな成功や最新読み取りは許可できません。ここで中継側の A の応答を破棄するか、元の接続へ届けます。
-3. 2 と 3 が復旧したら 2 で最新の行を読み、C を同期して公開します。通信できる組を 1 と 2 に変えて、復帰した 1 の WAL を照合します。
+1. After 1 syncs B, replay its vote and an old vote for A from 3. Neither can authorize success for B. In the schedules where 3 also syncs B, hold its vote. Isolate 1 before publication.
+2. Restart 3 immediately after 2 and 3 promise the new epoch. Member 3 must refuse an append of B in the old epoch. Delivering its held vote to isolated leader 1 must allow neither a new success nor a fresh read. Drop the old success reply for A or deliver it to the original connection.
+3. Recover on 2 and 3, read from 2, then sync and publish C. Switch communication to 1 and 2 and check the rejoining WAL on 1.
 
-| B の同期先 | C の前に 2 が返す履歴 | 1 の追従後の履歴 |
+| Members that synced B | First fresh read on 2 before C | History on 1 after rejoin |
 | --- | --- | --- |
-| 1 のみ | A | A、C |
-| 1 と 3 | A、B | A、B、C |
+| 1 | A | AC |
+| 1 and 3 | AB | ABC |
 
-1 だけの B が消えるのは、今回の選挙に参加する 2 と 3 のどちらにも B がないためです。少数派の記録を常に捨てる規則ではありません。
+In the first case neither voter in the new election has B. Other elections can adopt a minority entry if a voter carries it.
 
 ```sh
 nix develop -c bash <<'SH'
@@ -87,67 +87,69 @@ python3 -I formal/negative/handoff.py "$work/Handoff.log"
 SH
 ```
 
-[照合器](../formal/negative/handoff.py)は 4 通りの各 16 観測を順に検査し、参照結果を `target/evidence/quorum-handoff.json` に保存します。[変異試験](../formal/negative/rules.py)では、同じ長さの A、B を A、C に置き換えない誤りを含め、9 種類の誤りを個別に注入します。
+The [checker](../formal/negative/handoff.py) compares all 16 observations in each of the four schedules in order and saves the reference histories in `target/evidence/quorum-handoff.json`. The [mutation tests](../formal/negative/rules.py) inject nine faults separately, including retaining AB when the new leader has the equally long AC.
 
-### Blood の 3 プロセスで同じ履歴を検査する
+### Replaying the handoff in three Blood processes
 
 ```sh
 nix develop -c tools/verify quorum
 ```
 
-[中継と障害制御](../formal/quorum_process.py)は、同一ホストで[専用エントリ](../quorumcheck.blood)を 3 本起動します。各プロセスは自分の WAL ディレクトリだけを開きます。中継側は標準入出力のパイプで Blood が返した票を渡し、隔離中の新しい確認要求には切断を通知するか、保存していた古い応答を返します。1 が送信済みの成功応答は、破棄するかローカルのソケットペアで受信側に渡します。3 の新世代の約束を観測した時点で `SIGKILL` を送り、終了を確認して同じディレクトリから起動します。
+The [relay](../formal/quorum_process.py) launches three [WAL members](../quorumcheck.blood) on one host. Each process opens its own WAL directory. The relay forwards votes over pipes. During isolation it reports a disconnection or replays an earlier reply to a new probe. It drops the success reply already sent by 1 or delivers it over a local socket pair. When 3 promises the new epoch, the relay sends `SIGKILL`, checks the exit status and restarts 3 in the same directory.
 
-B の同期先（`one` / `two`）と A の応答処理（`drop` / `deliver`）の指定から 4 つのキーを作り、16 観測ずつを `target/evidence/quorum-process.json` に保存します。参照結果と同じ `handoff.check` が順序と内容を照合します。拒否は Blood が明示的に `Unavailable` を返した時だけ認め、無応答やプロセスの異常終了は失敗にします。1 が隔離中に B を公開していないことと、C 公開後に 2 が単独で最新読み取りを拒否し、復帰した 1 が追いついてから読み取りを再開することも確認します。
+The two choices for B (`one` or `two` copies) and A (`drop` or `deliver`) give four keys in `target/evidence/quorum-process.json`. The same `handoff.check` compares 16 ordered observations for each key. Only an explicit `unavailable` counts as a refusal. A timeout or unexpected exit fails the test. Leader 1 must leave B unpublished while isolated. After publishing C, leader 2 must refuse fresh reads alone and resume once 1 catches up.
 
-### 今回の確認応答と、確定済みの結果を区別する
+### Probes and completed decisions
 
-[PeerDecision](../formal/PeerDecision.tla) では 1 と 3 が A を公開し、B を同期済みとします。公開と最新読み取りのそれぞれについて、確認応答、3 による決定、結果の配送のどこで 1 を隔離して 2 と 3 に交代するかを変えます。交代時に保存した応答と配送結果を照合します。交代に 3 が参加する場合と、3 が旧世代のまま 1 との通信を失う場合を含みます。別の順序では 3 が B を公開して応答を失い、1 が再起動の有無にかかわらず 2 と再公開します。モデルで扱う末尾は B の 1 件です。実機では交代後の C でも同じ失敗を起こします。
+[PeerDecision](../formal/PeerDecision.tla) starts with A published and B synchronized on 1 and 3. For both publication and fresh reads, the model varies when 1 loses contact relative to the probe, the decision on 3 and delivery. It checks the delivered result against the reply saved at failover. Member 3 may join the new majority or lose contact with 1 in the original epoch. Another schedule loses the reply after 3 publishes B. Leader 1 republishes with 2, with or without a restart. The model covers one additional entry B. The process test repeats the loss with C after failover.
 
-[変異試験](../formal/negative/rules.py)では、世代または通信の確認を省く 2 件を `NoLateDecision`、未公開の B を返す誤りを `PublishedBeforeReply` で検出します。再起動で未確定の記録を失う場合と未確定のまま A を読む場合は `NoRollback`、再公開後にも A を返す場合は `Recovered` で検出します。
+The [mutations](../formal/negative/rules.py) check six faults. `NoLateDecision` catches missing epoch and connectivity checks. `PublishedBeforeReply` catches a reply containing unpublished B. `NoRollback` catches losing the pending record at restart and reading A while publication is uncertain. `Recovered` catches returning A after republication.
 
-`tools/verify quorum` は上の 4 履歴に加え、別の WAL で次の 4 ケースを実行します。どの場合も、1 に保留パケットを届ける前に 2 と 3 が A、B、C を公開します。
+Four process tests use separate WALs. In each case 2 and 3 publish ABC before the relay delivers the held packet to 1.
 
-| 保留したパケット | B の公開要求 | 最新読み取り要求 |
+| Held packet from 3 | Publication of B on 1 | Fresh read on 1 |
 | --- | --- | --- |
-| 今回の確認要求に対する 3 の票 | 1 は公開位置 A のまま拒否 | 1 は拒否 |
-| 3 が公開位置と応答内容を確定した結果 | A、B を配送 | A を配送 |
+| Vote for the current probe | Refuse and keep A published | Refuse |
+| Completed decision | Deliver AB | Deliver A |
 
-後者では 3 の公開位置を決定の前後と再起動後に検査します。旧世代の決定要求を遅れて 3 に渡しても拒否され、2 と 3 が返す履歴は A、B、C のままです。同じ 2 と 3 の間でも、直前の読み取り結果を新しい要求に流用できません。
+The tests inspect the publication position on 3 before and after the decision and after restart. Member 3 refuses delayed old-epoch requests. Members 2 and 3 still return ABC and cannot reuse a completed read reply for the next request.
 
-### 決定要求の遅延と決定済み応答の消失
+### Delayed requests and lost replies
 
-さらに独立した WAL で以下の 8 通りを検査します。失敗した場合は従来の 4 履歴とともに、失敗したケース、起動・再起動、パイプの要求と応答を `target/evidence/quorum-process-failure.json` に残します。
+Eight more schedules use separate WALs. On failure, `target/evidence/quorum-process-failure.json` records the failing schedule, available histories, process starts and restarts, pipe requests and replies. Each exchange has one ten-second deadline from the first write through the reply newline. A partial reply stays in the failure trace alongside the entire attempted request. The [negative controls](../formal/negative/quorum_failure.py) exercise duplicate votes, split replies, premature EOF, silence and stalled or resumed writes.
 
-| 条件 | 検査する結果 |
+| Schedule | Required result |
 | --- | --- |
-| 1 が公開または最新読み取りを要求して停止。1 を再起動し 2 と ABC を公開してから、旧要求を 3 に配送 | 3 は世代 1 でも拒否し、公開位置は A のまま。2 と 1 は ABC を読めます。 |
-| 同じ 2 操作で 1 を停止せずに決定前に通信を遮断 | 応答を待つ 1 がいても 3 は拒否します。再接続後に新しい要求で AB を公開できます。 |
-| 1 と 3 で AB、または 2 と 3 で AC を公開。3 の応答を破棄するか、受信前にリーダーを強制終了 | 3 を停止し、残る 2 台を同期しても A の最新読み取りは拒否します。再起動や再試行の失敗を挟んでも拒否を続け、同じ末尾を再公開してから AB または AC を返します。再起動後も同じ履歴を確認します。 |
+| Stop 1 after it requests publication or a fresh read. Restart 1, publish ABC with 2 and deliver the old request to 3. | Member 3 refuses even in epoch 1 and keeps A published. Members 2 and 1 can read ABC. |
+| Cut communication before the decision for either operation while 1 remains alive. | Member 3 refuses even while 1 waits. A new request can publish AB after reconnection. |
+| Publish AB on 1 and 3 or AC on 2 and 3. Drop the reply from 3 or kill the leader before receipt. | Stop 3 and sync the remaining pair. Refuse fresh reads of A across restarts and failed retries. After republishing the same tail, return AB or AC and check it again after restart. |
 
-## Blood のディスク上の引き継ぎ
+Separate cases restart the target while the leader waits. Advancing only the promised epoch must prevent the decision. The relay also injects stale, mismatched and malformed replies. A bad probe or fresh read returns `unavailable`. A missing or invalid publication decision after dispatch returns `unknown`. An explicit refusal returns `unavailable`.
 
-[replication](../pkg/replication/quorum.blood) は、同じプロセスから同期的に相手のディスクを参照する経路と、別プロセスから票を受け取る経路で、同じ採用・同期・公開規則を使います。メンバー ID は 1〜3 で、運用側が同じテナント・DB・ID に常に同じ保存先を割り当てます。各ディレクトリは [commit.Journal](../pkg/commit/generation.blood) が排他し、再オープン時にテナント、DB とメンバー ID を照合します。各メンバーは要求を 1 件ずつ処理します。別プロセスの場合、通信中に相手の世代が変わることがあります。
+## Handoff on disk
 
-1. `promise` は世代と候補を同時に永続化します。古い世代と、同じ世代で別候補への投票を拒否します。約束を更新してもログを受理した世代は変わりません。
-2. 候補は自分と別の 1 台の約束を確認し、`recover` で[受理世代の新しい方](../formal/ReplicatedPrefix.lean)を選びます。同じ受理世代なら一方が他方の接頭辞であることを確認し、長い方を採用します。候補自身から順に新世代のログを保存し、再試行時も同じ世代で選び直しません。復帰した台には新しい約束を記録してから `follow` で同期します。
-3. `propose` が追加するのは 1 台の未公開の記録です。`follow` は同じ受理世代なら不足分を追記し、古い世代なら同じ長さでも新しい履歴を設置します。`publish` は 2 台の世代と内容が末尾まで一致することを確かめて公開位置を記録します。`fresh` はその都度、2 台で公開位置までの一致を確認します。次の提案が片方だけにあっても、直前の公開分を取得できます。
-4. [保存形式](../pkg/replication/disk.blood)は、世代切り替え時の先頭ブロックに投票情報を、残るブロックに順序番号とイベントを置きます。形式 `ZRP2` では空の WAL 記録を公開処理専用とします。リーダーは新しい末尾の公開を要求する前と、結果を確認した後に 1 件ずつ同期します。相手は決定時に 1 件を同期します。旧形式 `ZRP1` は開けません。イベントは DB 全体で 1 列で、空でない `commit.Journal` のペイロードを渡します。上限は既存の `commit.MAX_ENTRY_SIZE` です。全履歴をメモリに持ち、公開時に接頭辞全体を比較します。
+The [replication package](../pkg/replication/quorum.blood) uses the same selection, synchronization and publication rules for direct access to a peer in one process and for votes from another process. Assign each member ID from 1 through 3 a fixed directory for its database. [commit.Journal](../pkg/commit/generation.blood) holds an exclusive lock and checks database and member identity before recovery. Each member processes one request at a time. A remote peer can change epochs while a message is in transit.
+
+1. `promise` persists the epoch and candidate together. It refuses older epochs and a different candidate in the same epoch. A promise leaves the accepted epoch unchanged.
+2. The candidate checks promises from itself and one other member. `recover` selects the log with the [newer accepted epoch](../formal/ReplicatedPrefix.lean). For equal epochs, one log must be a prefix of the other and the longer one wins. The candidate saves its selection first and keeps it on retry in that epoch. A returning member promises the new epoch before calling `follow`.
+3. `propose` adds an unpublished entry on one member. In the same accepted epoch, `follow` appends missing entries. In an older epoch it replaces even an equal-length divergent history. Before recording the publication position, `publish` requires matching epochs and complete histories on two members. Each `fresh` checks both logs through the published position. A tentative proposal on one member still allows reading the previous publication.
+4. The [disk format](../pkg/replication/disk.blood) stores ballot metadata in the first block of a generation and numbered events in subsequent blocks. `ZRP3` binds the database and member IDs. Earlier formats are rejected. Empty WAL records mark publication. The leader syncs one before requesting publication of a new tail and another after confirming the result. The peer syncs one at decision time. Events form one ordered stream of nonempty database journal payloads bounded by `commit.MAX_ENTRY_SIZE`. The implementation holds the history in memory and compares the full prefix on publication.
 
 ```sh
 nix develop -c lean -DwarningAsError=true formal/ReplicatedPrefix.lean
 nix develop -c blood test --engine native -k replication
 ```
 
-[交代試験](../pkg/replication/handoff_tests.blood)は独立したディレクトリを閉じて開き直し、A・C と A・B・C の両方を調べます。等長なら古い末尾を残す変異は、TLC の `Complete` と Blood の追従後の読み取りで検出できます。[分岐試験](../pkg/replication/branch_tests.blood)は実際の親への書き込み、分岐、子への書き込みの記録を使い、公開列を別の Journal に再生して `branches.Database` で開き、親と子の値を比較します。
+The [handoff tests](../pkg/replication/handoff_tests.blood) reopen independent directories and check AC and ABC. TLC's `Complete` invariant and the Blood read after rejoin both detect retaining an old suffix of equal length. The [branch test](../pkg/replication/branch_tests.blood) records a parent write, a fork and a child write. It replays the published stream into another journal, opens it with `branches.Database` and compares parent and child values.
 
-[プロセス間の票](../pkg/replication/peer.blood)はメンバー ID、テナント、DB、約束した世代と候補、受理世代、履歴全体を含みます。公開と最新読み取りのたびに 16 バイトの乱数を生成し、確認応答の乱数、世代と履歴を照合します。この票だけでは応答を許可しません。専用パイプでは一度に一要求だけを受け付け、行末まで分割して読み取ります。履歴全体をメモリに保持するため、長期運用時の送信量とメモリ使用量の検証は残ります。
+A [peer vote](../pkg/replication/peer.blood) carries the format, member and database IDs, promised epoch and candidate, accepted epoch, history, publication information and a challenge. Each publication or fresh read uses a new 16-byte random challenge. A matching challenge, epoch and history are necessary but the vote alone cannot authorize a reply. Each pipe handles one request at a time and reads through the newline across multiple reads. Long-term bandwidth and memory costs remain unmeasured.
 
-リーダーは新しい公開の最初の同期を終えてから決定要求を送ります。公開の決定要求を送った後に通信が途絶えると、試験入口は `unknown` を返します。最新読み取りの通信断や明示的な拒否は `unavailable` です。結果を記録できるまで、新しい提案と最新読み取りを止めます。再起動時も同じ規則で WAL を読み、最初の記録だけがあれば停止を維持します。安定した相手に同じ末尾を同期し、再度公開して結果を記録すれば再開できます。未確定の間に同じ処理を繰り返しても最初の記録を重ねません。より新しい世代を約束した場合は、通常の選挙と公開が済むまで停止します。
+Before dispatching a new publication decision the leader persists uncertainty. It blocks further proposals and fresh reads until it records the outcome. Recovery replays the same rule when only the first marker exists. The leader can sync the same tail to a stable peer, retry publication and record the result. Retrying does not duplicate the first marker. A newer promise requires a new election and publication before service resumes.
 
-### 同一ホストでの決定点
+### Decision point on one host
 
-[決定処理](../pkg/replication/peer.blood)では、各 WAL ディレクトリを非公開の同じ親ディレクトリに置きます。リーダーは乱数、操作、宛先、世代、履歴を含む要求全体から専用ファイル名を作り、応答待ちの間だけ OS の排他ロックを持ちます。相手は約束した世代、受理した履歴と公開位置を照合した後、その要求のロックがリーダーに保持されていることを同期的に確認します。ファイル名を自分で削除できた場合に限り、このロック確認時点での決定が有効です。同じ要求を再度届けても使えません。リーダーの終了でロックは解け、両方のプロセスが稼働中でも中継側が名前を削除すれば通信を遮断できます。強制終了で残った名前だけでは決定できません。
+The [decision protocol](../pkg/replication/peer.blood) places sibling WAL directories under a private parent directory. The leader derives a file name from the entire request, including the challenge, operation, destination, epoch and history. It holds an exclusive OS lock while waiting. After checking its promise, history and publication position, the peer checks that the leader still holds the lock. That check authorizes the decision only if the peer also removes the name. This consumes the request once. Exiting releases the lock. The relay can disconnect live processes by unlinking the name. A file left after a crash cannot authorize a decision.
 
-公開の場合は決定した位置を相手の WAL に同期してから、確定した履歴を返します。リーダーは乱数、相手、世代、操作と結果の全件を照合し、公開なら同じ位置を記録してから配送します。確定済みの結果は切替後にも到着し得ます。別の読み取りに転用できません。
+For publication, the peer syncs the chosen position to its WAL before returning the decided history. The leader checks the database, challenge, member, epoch, operation and every entry. It records the same publication position before delivering the result. A completed reply can arrive after failover and cannot authorize another read.
 
-この境界は信頼できる同一ホスト上の IPC に限ります。非同期の要求だけを受け取る側からは、送信者が待機中か、送信後に停止したかを判別できません。独立したホスト間の分断で同じ決定条件を満たす仕組みは未検証です。同一ホストの保存先は物理障害を共有します。SQL の可視化・応答、通信相手の認証、S3、ディスク自体の障害、複数候補の競合、交代を繰り返した場合の安全性と進行性は別途検証します。
+This mechanism assumes trusted IPC on one host. An asynchronous request alone cannot tell the receiver whether the sender still waits or has stopped. Local directories share physical failure modes. Partitions across independent hosts, SQL visibility and responses, peer authentication, S3, physical disk faults, competing candidates and repeated elections require separate safety and progress checks.

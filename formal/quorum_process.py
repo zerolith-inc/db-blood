@@ -1,6 +1,8 @@
 """Relay local replica traffic for the four Handoff schedules."""
 from contextlib import ExitStack
+import fcntl
 import json
+import os
 from pathlib import Path
 import runpy
 import select
@@ -51,18 +53,31 @@ class Member:
     def send(self, command):
         exchange = dict(member=self.number, request=command, response=None)
         self.traffic.append(exchange)
-        self.process.stdin.write((command + "\n").encode())
-        self.process.stdin.flush()
-        out = self.process.stdout
-        deadline = time.monotonic() + 10
+        start = time.monotonic()
+        deadline = start + 10
         data = bytearray()
-        while True:
+
+        def wait(readers, writers):
             remaining = deadline - time.monotonic()
-            ready = remaining > 0 and select.select([out], [], [], remaining)[0]
+            ready = remaining > 0 and any(select.select(readers, writers, [], remaining))
             if not ready or time.monotonic() >= deadline:
+                exchange["elapsed"] = time.monotonic() - start
                 if data:
                     exchange["response"] = data.decode(errors="backslashreplace")
                 raise TimeoutError(command)
+
+        fd = self.process.stdin.fileno()
+        pending = memoryview((command + "\n").encode())
+        while pending:
+            wait([], [fd])
+            # A writable pipe guarantees room for PIPE_BUF bytes. Bypass the
+            # buffered stream so a later flush cannot block past the deadline.
+            written = os.write(fd, pending[:select.PIPE_BUF])
+            pending = pending[written:]
+
+        out = self.process.stdout
+        while True:
+            wait([out], [])
             # Readiness guarantees bytes or EOF, not a whole line. read1
             # performs at most one pipe read before we check the deadline again.
             chunk = out.read1(65536)
@@ -131,7 +146,7 @@ def failed_head(stack, root, traffic):
     vote = three.send("follow " + one.send("propose 1 B"))
     request = one.send(three.send(one.send("publish " + vote)))
     require(request.split()[0], "decide")
-    head, = (root / "3").glob("log-*/head")
+    head, = (root / "3").glob("log2-*/head.v2")
     saved = head.with_name("before")
     head.rename(saved)
     head.mkdir()
@@ -369,6 +384,117 @@ def schedule(stack, root, sync, reply, trace, traffic):
                     "probe" if reply == "drop" else "reply", traffic)
 
 
+def decision_epoch(stack, root, operation, epoch, traffic):
+    """Keep 1 waiting while 2 reopens with only its promised epoch varied."""
+    one, two, _ = start_at_a(stack, root, traffic)
+    two.send("promise 1 1")
+    vote = two.send("follow " + one.send("propose 1 B"))
+    require(wal(vote), ["A", "B"])
+    probe = one.send("publish " + vote if operation == "publish" else "fresh")
+    request = one.send(two.send(probe))
+    require(request.split()[0], "decide")
+    two.send(f"promise {epoch} 1")
+    two = restart(stack, root, two, traffic)
+    require(json.loads(two.send("inspect")), dict(json.loads(vote), epoch=epoch))
+    require(two.send("publication"), "null")
+    channel, = root.glob("decision-*")
+    with channel.open() as fd:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            traffic.append(dict(locked=channel.name))
+        else:
+            raise AssertionError("leader released its decision lock")
+    reply = two.send(request)
+    if epoch == 2:
+        denied(reply)
+        denied(one.send(reply))
+        require(two.send("publication"), "null")
+    else:
+        expected = ["A", "B"] if operation == "publish" else ["A"]
+        require(accepted(one.send(reply)), expected)
+        require(two.send("publication"), "2" if operation == "publish" else "null")
+
+
+def mismatched_decision(stack, root, field, traffic):
+    """Substitute an earlier read or change a single field after publication."""
+    one, _, three = start_at_a(stack, root, traffic)
+    vote = three.send("follow " + one.send("propose 1 B"))
+    # A stale probe cannot have dispatched a publication.
+    require(one.send("publish " + vote).split()[0], "probe")
+    denied(one.send(vote))
+    read = one.send(three.send(one.send("fresh")))
+    old = three.send(read)
+    require(accepted(one.send(old)), ["A"])
+    request = one.send(three.send(one.send("publish " + vote)))
+    require(request.split()[0], "decide")
+    reply = three.send(request)
+    require(wal(reply), ["A", "B"])
+    require(three.send("publication"), "2")
+    if field != "fresh":
+        wrong = dict(json.loads(old), id=2, epoch=2)
+        decision = json.loads(reply)
+        if decision[field] == wrong[field]:
+            raise AssertionError(("unchanged field", field))
+        decision[field] = wrong[field]
+        reply = json.dumps(decision, separators=(",", ":"))
+    else:
+        reply = old
+    require(one.send(reply), "unknown")
+    denied(one.serve("fresh", three)[0])
+    one = restart(stack, root, one, traffic)
+    denied(one.serve("fresh", three)[0])
+    require(accepted(one.serve("publish " + vote, three)[0]), ["A", "B"])
+    require(accepted(one.serve("fresh", three)[0]), ["A", "B"])
+
+
+def malformed_reply(stack, root, fault, traffic):
+    """Corrupt a complete line at each stage of the same publication."""
+    def corrupt(reply):
+        if fault == "invalid":
+            return "not-json"
+        if fault == "truncated":
+            return reply[:-1]
+        data = json.loads(reply)
+        if fault == "missing-id":
+            del data["id"]
+        elif fault == "id-type":
+            data["id"] = str(data["id"])
+        elif fault == "extra-field":
+            data["other"] = True
+        else:
+            raise AssertionError(fault)
+        return json.dumps(data, separators=(",", ":"))
+
+    one, _, three = start_at_a(stack, root, traffic)
+    vote = three.send("follow " + one.send("propose 1 B"))
+    publish = "publish " + vote
+
+    def decision(command):
+        proof = three.send(one.send(command))
+        request = one.send(proof)
+        require(request.split()[0], "decide")
+        return three.send(request)
+
+    probe = three.send(one.send(publish))
+    require(wal(probe), ["A", "B"])
+    denied(one.send(corrupt(probe)))
+    read = decision("fresh")
+    require(wal(read), ["A"])
+    denied(one.send(corrupt(read)))
+    require(accepted(one.serve("fresh", three)[0]), ["A"])
+
+    reply = decision(publish)
+    require(wal(reply), ["A", "B"])
+    require(three.send("publication"), "2")
+    require(one.send(corrupt(reply)), "unknown")
+    denied(one.serve("fresh", three)[0])
+    one = restart(stack, root, one, traffic)
+    denied(one.serve("fresh", three)[0])
+    require(accepted(one.serve(publish, three)[0]), ["A", "B"])
+    require(accepted(one.serve("fresh", three)[0]), ["A", "B"])
+
+
 if __name__ == "__main__":
     target = Path("target/evidence/quorum-process.json")
     failure = target.with_name("quorum-process-failure.json")
@@ -397,6 +523,25 @@ if __name__ == "__main__":
         traffic["failed-head"] = []
         with tempfile.TemporaryDirectory() as root, ExitStack() as stack:
             failed_head(stack, Path(root) / "fault", traffic["failed-head"])
+        for operation in ("publish", "fresh"):
+            for epoch in (1, 2):
+                key = f"decision-{operation}-epoch-{epoch}"
+                active = dict(schedule=key)
+                traffic[key] = []
+                with tempfile.TemporaryDirectory() as root, ExitStack() as stack:
+                    decision_epoch(stack, Path(root) / key, operation, epoch, traffic[key])
+        for field in ("fresh", "challenge", "id", "epoch", "publish", "entries"):
+            key = f"mismatch-{field}"
+            active = dict(schedule=key)
+            traffic[key] = []
+            with tempfile.TemporaryDirectory() as root, ExitStack() as stack:
+                mismatched_decision(stack, Path(root) / key, field, traffic[key])
+        for fault in ("invalid", "truncated", "missing-id", "id-type", "extra-field"):
+            key = f"malformed-{fault}"
+            active = dict(schedule=key)
+            traffic[key] = []
+            with tempfile.TemporaryDirectory() as root, ExitStack() as stack:
+                malformed_reply(stack, Path(root) / key, fault, traffic[key])
         active = dict(schedule="check")
         check(runs)
     except Exception as error:

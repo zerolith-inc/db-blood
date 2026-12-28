@@ -83,6 +83,7 @@ ael.Operation(ref.component("host"), "resume") {
 impl.Bind(ref.invariant("restorable_root")) {
     verified_by = [
         impl.file("formal/s3_restore.py", purpose = "Check anonymous S3 GETs, exact replay after source loss, reopening and refusal without local substitution."),
+        impl.file("formal/negative/restore_start.py", purpose = "After source loss, boot the published SQL store with the same database ID and retain a new write across restart."),
         impl.file("formal/archive_restore.py", purpose = "Check exact external replay bounds and rejection of incomplete checkpoint and WAL files using Blood local storage in isolation."),
         impl.file("formal/archive_gc.py", purpose = "必要な全依存と連続したログが揃った時点のみ復元する。")
     ]

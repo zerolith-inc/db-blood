@@ -19,9 +19,9 @@ pub fn Journal.close(move journal: Journal) needs { std.sys.Fs } {
 
 // The same generation number can occur on different restored histories.
 // Bind both the head and each frame to the exact predecessor directory.
-priv fn log_id(manifest: Manifest, tenant: types.TenantId, database: types.DatabaseId) -> types.BranchId {
+priv fn log_id(manifest: Manifest, database: types.DatabaseId) -> types.BranchId {
     let bytes: [u8; 16] = [0; 16]
-    let data = manifest_bytes(manifest, tenant, database)
+    let data = manifest_bytes(manifest, database)
     std.bytes.store_u64_le_slice(mut bytes, 0, manifest.generation)
     std.bytes.store_u32_le_slice(mut bytes, 8, wal.checksum(data.view_of()))
     types.BranchId { bytes }
@@ -39,37 +39,65 @@ priv fn collect(root: str, manifest: Manifest) needs { std.sys.Fs } fails { std.
     for run in manifest.runs { let _ = live.insert(run_name(run)) }
     for entry in std.sys.Fs.list(root)? {
         let parts = entry.name.split("-")
-        if parts.len() == 3 && parts[0] == "run" && entry.kind == .File &&
+        if parts.len() == 3 && parts[0] == "run2" && entry.kind == .File &&
             number(parts[1]) is .Some(_) && number(parts[2]) is .Some(_) &&
             !live.contains(entry.name) {
             std.sys.Fs.remove("$root/${entry.name}")?
         }
-        if parts.len() == 2 && parts[0] == "log" && entry.kind == .Dir &&
+        if parts.len() == 2 && parts[0] == "log2" && entry.kind == .Dir &&
             number(parts[1]) is .Some(g) && g != manifest.generation {
             std.sys.Fs.remove_tree("$root/${entry.name}")?
         }
     }
 }
 
-pub fn Journal.open(dir: str, mode: Mode, tenant: types.TenantId, database: types.DatabaseId)
+pub fn Journal.open(dir: str, mode: Mode, database: types.DatabaseId)
     -> Journal needs { std.sys.Fs, Events } fails { std.sys.IoError, Error } {
-    Journal.open_checked(dir, mode, tenant, database, []) { _ => true }?
+    Journal.open_checked(dir, mode, database, []) { _ => true }?
+}
+
+// Block zero with a ZRP header is reserved for member journals, including
+// earlier versions. A local callback can only narrow the accepted images.
+priv fn member_image(blocks: Vec<Vec<u8>>) -> bool {
+    if blocks.is_empty() || blocks[0].len() < 11 { return false }
+    let meta = blocks[0].view_of()
+    std.bytes.load_u64_le(meta, 0) == 0 && std.bytes.eq(meta[8..11], "ZRP")
+}
+
+pub fn Journal.open_checked(dir: str, mode: Mode, database: types.DatabaseId,
+                           genesis: Vec<Vec<u8>>, owns: Vec<Vec<u8>> -> bool)
+    -> Journal needs { std.sys.Fs, Events } fails { std.sys.IoError, Error } {
+    Journal.open_owned(dir, mode, database, genesis) { blocks =>
+        !member_image(blocks) && owns(blocks)
+    }?
+}
+
+pub fn Journal.open_member(dir: str, mode: Mode, database: types.DatabaseId, id: u8,
+                          genesis: Vec<Vec<u8>>)
+    -> Journal needs { std.sys.Fs, Events } fails { std.sys.IoError, Error } {
+    if id < 1 || id > 3 { fail Error.Invalid }
+    Journal.open_owned(dir, mode, database, genesis) { blocks =>
+        if !member_image(blocks) || blocks[0].len() != 46 { false } else {
+            let meta = blocks[0].view_of()
+            std.bytes.eq(meta[8..12], "ZRP3") && meta[12] == id && std.bytes.eq(meta[30..46], database.bytes)
+        }
+    }?
 }
 
 // On creation, publish only the image supplied by the owner. On restart,
 // check ownership of the selected image under the generation lock, before
 // Store recovery can repair the WAL or head and before collecting old files.
-pub fn Journal.open_checked(dir: str, mode: Mode, tenant: types.TenantId, database: types.DatabaseId,
-                           genesis: Vec<Vec<u8>>, owns: Vec<Vec<u8>> -> bool)
+priv fn Journal.open_owned(dir: str, mode: Mode, database: types.DatabaseId,
+                          genesis: Vec<Vec<u8>>, owns: Vec<Vec<u8>> -> bool)
     -> Journal needs { std.sys.Fs, Events } fails { std.sys.IoError, Error } {
     if mode == .Create && !owns(genesis) { fail Error.Invalid }
-    let journal = Journal.acquire(dir, mode, tenant, database, owns)?
+    let journal = Journal.acquire(dir, mode, database, owns)?
     errdefer Journal.close(move journal)
     if mode == .Create {
         // Generation zero is an unpublished predecessor for a nonempty
         // initial image. A crash must never select it as a local journal.
         if genesis.is_empty() {
-            publish_manifest(journal.manifest, journal.root, tenant, database)?
+            publish_manifest(journal.manifest, journal.root, database)?
         } else {
             journal.install(genesis, true)?
         }
@@ -77,7 +105,7 @@ pub fn Journal.open_checked(dir: str, mode: Mode, tenant: types.TenantId, databa
     move journal
 }
 
-priv fn Journal.acquire(dir: str, mode: Mode, tenant: types.TenantId, database: types.DatabaseId,
+priv fn Journal.acquire(dir: str, mode: Mode, database: types.DatabaseId,
                         owns: Vec<Vec<u8>> -> bool)
     -> Journal needs { std.sys.Fs, Events } fails { std.sys.IoError, Error } {
     let lock = std.sys.Fs.open(dir, .ReadNonBlockNoFollow)?
@@ -88,16 +116,18 @@ priv fn Journal.acquire(dir: str, mode: Mode, tenant: types.TenantId, database: 
     } else { dir.clone() }
     let initial_blocks: Vec<Vec<u8>> = []
     let manifest = if mode == .Create {
-        if !std.sys.Fs.list(root)?.is_empty() { fail Error.Invalid }
-        std.sys.Fs.create_dir("$root/log-0")?
+        let names = std.sys.Fs.list_lossless(root)?
+        if !names.entries.is_empty() || !names.invalid.is_empty() { fail Error.Invalid }
+        std.sys.Fs.create_dir("$root/log2-0")?
         Manifest { generation: 0, runs: [] }
     } else {
-        let current = load_manifest(root, tenant, database)?
+        let current = load_manifest(root, database)?
+        check_generation_names(root, database, current)?
         for run in current.runs { initial_blocks.push(read_run(run, root)?) }
         if !owns(initial_blocks) { fail Error.Corrupt }
         current
     }
-    let store = Store.open("$root/log-${manifest.generation}", mode, tenant, database, log_id(manifest, tenant, database))?
+    let store = Store.open("$root/log2-${manifest.generation}", mode, database, log_id(manifest, database))?
     errdefer Store.close(move store)
     if mode == .Recover {
         // A process may have died after rename but before directory sync.
@@ -153,18 +183,19 @@ priv fn Journal.install(mut journal: Journal, blocks: Vec<Vec<u8>>, first: bool)
     let scope = journal.check()?
     journal.ready = false
     let root = journal.root.clone()
-    let next = stage_manifest(journal.manifest, root, blocks)?
-    let path = "$root/log-${next.generation}"
+    let history = checkpoint_history(journal, blocks)?
+    let next = stage_manifest(journal.manifest, root, blocks, history)?
+    let path = "$root/log2-${next.generation}"
     std.sys.Fs.create_dir(path)?
-    let fresh = Store.open(path, .Create, scope.tenant, scope.database, log_id(next, scope.tenant, scope.database))?
+    let fresh = Store.open(path, .Create, scope.database, log_id(next, scope.database))?
     errdefer Store.close(move fresh)
     std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root))?
     if first {
-        if std.sys.Fs.exists("$root/current")? { fail Error.Corrupt }
-    } else if load_manifest(root, scope.tenant, scope.database)? != journal.manifest { fail Error.Corrupt }
+        if std.sys.Fs.exists("$root/current.v3")? { fail Error.Corrupt }
+    } else if load_manifest(root, scope.database)? != journal.manifest { fail Error.Corrupt }
     try {
         Events.reached("sealed")?
-        publish_manifest(next, root, scope.tenant, scope.database)?
+        publish_manifest(next, root, scope.database)?
         Events.reached("switched")?
         collect(root, next)?
     } catch { std.sys.IoError { .. } => fail Error.Unknown }

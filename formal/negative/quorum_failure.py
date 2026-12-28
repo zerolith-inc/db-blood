@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Exercise complete and interrupted pipe replies during a real handoff."""
+"""Exercise complete and interrupted pipe exchanges during a real handoff."""
 from concurrent.futures import ThreadPoolExecutor
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,8 @@ import time
 
 
 WRONG = "ok [[65],[66]]"
+LONG = "B" * 16384
+WRITE_FAULTS = ("blocked", "resumed")
 
 
 def relay(binary):
@@ -21,9 +24,16 @@ def relay(binary):
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE) as leader:
         try:
             for request in sys.stdin:
+                long_vote = fault in WRITE_FAULTS and request == "propose 1 B\n"
+                if long_vote:
+                    # The resulting duplicate vote must exceed the pipe capacity.
+                    fcntl.fcntl(sys.stdin, fcntl.F_SETPIPE_SZ, 4096)
+                    request = f"propose 1 {LONG}\n"
                 leader.stdin.write(request)
                 leader.stdin.flush()
                 response = leader.stdout.readline()
+                if long_vote:
+                    break
                 if request.startswith("publish ") and json.loads(request[8:])["id"] == 1:
                     assert response == "unavailable\n"
                     break
@@ -36,7 +46,20 @@ def relay(binary):
                 return
         finally:
             leader.kill()
-    if fault in ("wrong", "split"):
+    if fault in WRITE_FAULTS:
+        print(response, end="", flush=True)
+        prefix = sys.stdin.read(8)
+        assert prefix == "publish "
+        if fault == "blocked":
+            time.sleep(13)
+            return
+        time.sleep(5)
+        vote = sys.stdin.readline()
+        assert vote == response
+        print("unavail", end="", flush=True)
+        time.sleep(8)
+        print("able", flush=True)
+    elif fault in ("wrong", "split"):
         print(WRONG, flush=True)
     elif fault == "partial":
         # Finish after the original deadline but before a renewed one.
@@ -61,14 +84,14 @@ def challenge(root, fault):
         env=dict(os.environ, QUORUM_BINARY=str(Path(sys.argv[1]).resolve()), QUORUM_FAULT=fault),
         timeout=30,
     )
-    elapsed = time.monotonic() - start
     assert result.returncode == 1, result
     evidence = root / "target/evidence"
     assert not (evidence / "quorum-process.json").exists()
     failure = json.loads((evidence / "quorum-process-failure.json").read_text())
     assert (failure["schedule"], failure["sync"], failure["reply"]) == ("one-drop", "one", "drop")
-    assert failure["histories"] == {"one-drop": [["send1", ["A"]], ["sync1", ["A", "B"]]]}, (
-        fault, elapsed, failure["histories"], failure["error"])
+    event = LONG if fault in WRITE_FAULTS else "B"
+    assert failure["histories"] == {"one-drop": [["send1", ["A"]], ["sync1", ["A", event]]]}, (
+        fault, failure["histories"], failure["error"])
     proposal, duplicate = failure["traffic"]["one-drop"][-2:]
     assert proposal["request"] == "propose 1 B" and proposal["member"] == 1
     assert duplicate["request"] == "publish " + proposal["response"]
@@ -76,15 +99,18 @@ def challenge(root, fault):
     if fault in ("wrong", "split"):
         error = AssertionError((WRONG, "unavailable"))
         assert duplicate["response"] == WRONG
-    elif fault in ("partial", "silent"):
+    elif fault in ("partial", "silent", *WRITE_FAULTS):
         error = TimeoutError(duplicate["request"])
-        assert duplicate["response"] == ("unavail" if fault == "partial" else None)
-        assert 10 <= elapsed < 13, elapsed
+        assert duplicate["response"] == ("unavail" if fault in ("partial", "resumed") else None)
     else:
         error = AssertionError(("missing reply", duplicate["request"], ""))
         assert duplicate["response"] is None
     assert failure["error"] == repr(error), failure
     assert f"{type(error).__name__}: {error}" in result.stderr, result
+    if isinstance(error, TimeoutError):
+        # Exclude process startup and teardown from the upper bound.
+        assert 10 <= duplicate["elapsed"] < 13, duplicate["elapsed"]
+        assert duplicate["elapsed"] <= time.monotonic() - start
 
 
 if __name__ == "__main__":
@@ -93,8 +119,9 @@ if __name__ == "__main__":
     else:
         with tempfile.TemporaryDirectory() as root, ThreadPoolExecutor(max_workers=2) as pool:
             cases = [pool.submit(challenge, Path(root) / fault, fault)
-                     for fault in ("wrong", "split", "eof", "silent", "partial")]
+                     for fault in ("wrong", "split", "eof", "silent", "partial", *WRITE_FAULTS)]
             for case in cases:
                 case.result()
         print("Handoff: rejected duplicate vote success and retained the failing exchange.")
         print("Handoff: split reply, unanswered EOF, silent and partial reply timeouts checked.")
+        print("Handoff: stalled and resumed long votes shared one deadline with the reply.")
