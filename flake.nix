@@ -14,6 +14,14 @@
         ln -s ${pkgs.libpg_query}/lib/libpg_query.a $out/lib/
         ln -s ${pkgs.libpg_query.src}/{pg_query,postgres_deparse}.h $out/include/
       '';
+      # libpgcommon also defines symbols provided by libpg_query (including
+      # palloc). Link just the pinned compressor, built as LLVM bitcode.
+      pgPglz = pkgs.runCommand "postgres-pglz-static" { } ''
+        mkdir -p $out/lib
+        ln -s ${pkgs.postgresql_18.dev}/include $out/include
+        ${pkgs.llvmPackages.llvm}/bin/llvm-ar x ${pkgs.postgresql_18.dev}/lib/libpgcommon.a pg_lzcompress.o
+        ${pkgs.llvmPackages.llvm}/bin/llvm-ar rcs $out/lib/libpglz.a pg_lzcompress.o
+      '';
       # Blood links native tests with Clang, the LLVM linker and GNU startup objects.
       bloodCC = pkgs.clang.override { bintools = pkgs.llvmPackages.bintools; };
       ormModules = pkgs.importNpmLock.buildNodeModules {
@@ -41,7 +49,7 @@
           version = "0.1.0";
           src = ./.;
           nativeBuildInputs = [ blood bloodCC ];
-          buildInputs = [ pgQuery ];
+          buildInputs = [ pgQuery pgPglz ];
           BLOOD_CC = "${bloodCC}/bin/clang";
           buildPhase = ''
             export HOME=$TMPDIR
@@ -57,7 +65,7 @@
       devShells.${system} = {
         default = pkgs.mkShell {
           packages = with pkgs; [
-            ael blood bloodCC lean4 tlaplus alloy6 z3 postgresql_18 pgQuery
+            ael blood bloodCC lean4 tlaplus alloy6 z3 postgresql_18 pgQuery pgPglz
             (python3.withPackages (p: [ p.hypothesis p.psycopg p.sqlalchemy p.alembic p.django p.pytest ]))
             (ruby.withPackages (p: [ p.activerecord p.pg ]))
             nodejs prisma prisma-engines
