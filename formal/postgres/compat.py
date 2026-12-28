@@ -1,0 +1,168 @@
+"""Run identical workloads in two disposable clusters. Never connect to a user's DSN."""
+from contextlib import contextmanager
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import runpy
+import subprocess
+import sys
+import tempfile
+import time
+
+import psycopg
+from psycopg import pq
+
+HERE = Path(__file__).resolve().parent
+observe = runpy.run_path(str(HERE / "queries.py"))["observe"]
+REPORT = Path("target/evidence/compat.json")
+CORPORA = ("queries", "sessions", "boundaries", "migrations", "catalog")
+PG_ARGS = ["-h", "", "-p", "5432", "-c", "TimeZone=UTC", "-c", "DateStyle=ISO,YMD",
+           "-c", "IntervalStyle=postgres", "-c", "statement_timeout=30s"]
+
+
+@contextmanager
+def endpoint(directory, launcher=None):
+    directory.mkdir()
+    data = directory / "data"
+    if launcher:
+        cmd = [launcher, directory]
+    else:
+        subprocess.run(["initdb", "-D", data, "--no-locale", "-E", "UTF8", "-U", "postgres",
+                        "--auth-local=trust", "--auth-host=reject"], check=True, stdout=subprocess.DEVNULL)
+        cmd = ["postgres", "-D", data, "-k", directory, *PG_ARGS]
+    dsn = psycopg.conninfo.make_conninfo(host=str(directory), port=5432, user="postgres",
+                                        dbname="postgres", connect_timeout=3)
+    log = directory / "server.log"
+    with log.open("w") as stream:
+        proc = subprocess.Popen(cmd, stdout=stream, stderr=subprocess.STDOUT)
+        try:
+            deadline = time.monotonic() + 30
+            while proc.poll() is None and time.monotonic() < deadline:
+                if pq.PGconn.ping(dsn.encode()) == pq.Ping.OK:
+                    break
+                time.sleep(0.05)
+            else:
+                raise RuntimeError(f"{directory.name} startup failed: {log.read_text()[-2000:]}")
+            with psycopg.connect(dsn) as conn:
+                if not launcher and conn.info.server_version != 180007:
+                    raise RuntimeError("expected PostgreSQL 18.7")
+            yield dsn
+            if proc.poll() is not None:
+                raise RuntimeError(f"{directory.name} exited during verification")
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+
+
+def digest(value):
+    return sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def compare(key, expected, actual, known):
+    if expected == actual:
+        return "improved" if key in known else "matched"
+    return ("known" if known.get(key) == digest([expected, actual]) else "mismatch")
+
+
+def controls():
+    good = {"rows": [["x"], ["x"], [None]], "state": "IDLE"}
+    bad = dict(good, rows=[["x"], [None]])
+    known = {"a": digest([good, bad])}
+    if [compare("a", good, bad, {}), compare("a", good, bad, known),
+        compare("a", good, good, known), compare("b", good, bad, known),
+        compare("a", good, dict(bad, state="INERROR"), known)] != [
+            "mismatch", "known", "improved", "mismatch", "mismatch"]:
+        raise AssertionError("known difference control failed")
+
+
+def transcripts(left, right, record):
+    for name in CORPORA:
+        with psycopg.connect(left, autocommit=True) as source, psycopg.connect(right, autocommit=True) as peer:
+            lines = (HERE / f"{name}.jsonl").read_text().splitlines()
+            if not lines:
+                raise ValueError(f"empty corpus: {name}")
+            for line, raw in enumerate(lines, 1):
+                case = json.loads(raw)
+                key = f"{name}/{line}"
+                expected = observe(source.pgconn, case["sql"])
+                if expected != case:
+                    raise AssertionError(("reference drift", key, case, expected))
+                actual = observe(peer.pgconn, case["sql"])
+                record(key, expected, actual)
+    # Challenge the live comparison path with a real, incorrect peer state.
+    with psycopg.connect(left, autocommit=True) as source, psycopg.connect(right, autocommit=True) as peer:
+        for conn in (source, peer):
+            conn.execute("CREATE TEMP TABLE control(i int)")
+            conn.execute("INSERT INTO control VALUES (1)")
+        peer.execute("INSERT INTO control VALUES (1)")
+        sql = "SELECT i FROM control ORDER BY i"
+        a, b = (observe(c.pgconn, sql) for c in (source, peer))
+        if (a["results"][0]["rows"], b["results"][0]["rows"], compare("control", a, b, {})) != (
+                [["1"]], [["1"], ["1"]], "mismatch"):
+            raise AssertionError("missing duplicate not detected")
+
+
+def check(left, right, report):
+    approved = json.loads((HERE / "known.json").read_text())
+    known = approved if report["mode"] == "candidate" else {}
+    cases = report["cases"]
+
+    def record(key, expected, actual):
+        if key in cases:
+            raise ValueError(f"duplicate case {key}")
+        status = compare(key, expected, actual, known)
+        cases[key] = status
+        if status == "mismatch":
+            report["differences"][key] = {"expected": expected, "observed": actual}
+
+    controls()
+    transcripts(left, right, record)
+    upstream = runpy.run_path(str(HERE / "upstream.py"))
+    upstream["regressions"](left, right, record)
+    if missing := approved.keys() - cases.keys():
+        raise AssertionError(("unexecuted known cases", sorted(missing)))
+    if report["differences"]:
+        raise AssertionError(f"unexpected differences, see {REPORT}")
+    if "improved" in cases.values():
+        raise AssertionError("remove resolved exceptions to protect the newly matching cases")
+    for side, dsn in (("reference", left), ("peer", right)):
+        report["suites"][side] = upstream["clients"](dsn)
+    if report["suites"]["reference"] != report["suites"]["peer"]:
+        raise AssertionError("inconsistent client case counts")
+
+
+
+def main(launcher=None):
+    for key in list(os.environ):
+        if key.startswith("PG"):
+            del os.environ[key]
+    os.environ.update(PGUSER="postgres", PGPORT="5432", PGDATABASE="postgres", LC_ALL="C", TZ="UTC")
+    mode = "candidate" if launcher else "calibration"
+    report = dict(mode=mode, product="pending", revision=subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], text=True).strip(), reference="18.7", cases={},
+        differences={}, suites={}, status="running")
+    if launcher:
+        launcher = Path(launcher).resolve(strict=True)
+        report["launcher_sha256"] = sha256(Path(launcher).read_bytes()).hexdigest()
+    REPORT.parent.mkdir(parents=True, exist_ok=True)
+    REPORT.write_text(json.dumps(report))
+    try:
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="zdb-compare.") as tmp:
+            with endpoint(Path(tmp) / "left") as left, endpoint(Path(tmp) / "right", launcher) as right:
+                check(left, right, report)
+        report["status"] = "completed"
+    except Exception as exc:
+        report.update(status="failed", error=str(exc))
+        raise
+    finally:
+        REPORT.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
+    print(f"Compatibility {mode}: {len(report['cases'])} comparisons. Product acceptance pending.")
+
+
+if __name__ == "__main__":
+    main(*sys.argv[1:])

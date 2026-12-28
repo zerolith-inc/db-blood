@@ -70,6 +70,10 @@ ael.Operation(ref.component("postgres"), "execute") {
 
 impl.Bind(ref.invariant("sql_observations")) {
     verified_by = [
+        impl.file("formal/postgres/compat.py", purpose = "Calibrate per-message comparison on separate disposable clusters. Record product trials separately."),
+        impl.file("formal/postgres/known.json", purpose = "Require a reviewed signature for each tolerated pair of observations."),
+        impl.file("formal/postgres/upstream.py", purpose = "Check pinned pg_regress, isolation, wire protocol and external client cases."),
+        impl.file("formal/postgres/django_settings.py", purpose = "Bind upstream Django application tests to the private PostgreSQL endpoint."),
         impl.file("formal/postgres/negative.py", purpose = "Reject changed observations on the pinned reference."),
         impl.file("formal/postgres/queries.py", purpose = "同じ入力で結果・型・エラー・接続状態を照合する。")
     ]

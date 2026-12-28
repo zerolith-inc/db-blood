@@ -50,7 +50,7 @@
         default = pkgs.mkShell {
           packages = with pkgs; [
             ael blood bloodCC lean4 tlaplus alloy6 z3 postgresql_18
-            (python3.withPackages (p: [ p.hypothesis p.psycopg p.sqlalchemy p.alembic p.django ]))
+            (python3.withPackages (p: [ p.hypothesis p.psycopg p.sqlalchemy p.alembic p.django p.pytest ]))
             (ruby.withPackages (p: [ p.activerecord p.pg ]))
             nodejs prisma prisma-engines
             jq
@@ -60,6 +60,9 @@
             git curl cacert patchelf shellcheck actionlint
           ];
           BLOOD_CC = "${bloodCC}/bin/clang";
+          ZDB_DJANGO_TESTS = "${pkgs.python3Packages.django.src}/tests";
+          ZDB_PSYCOPG_TESTS = "${pkgs.python3Packages.psycopg.src}";
+          ZDB_PG_TEST_BIN = "${pkgs.postgresql_18.dev}/lib/pgxs/src/test";
           ZDB_PG_REGRESS = "${pkgs.postgresql_18.src}/src/test/regress";
           ZDB_ORM_MODULES = "${ormModules}/node_modules";
           AEL_NO_DAEMON = "1";
