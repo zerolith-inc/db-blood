@@ -9,6 +9,14 @@ import shutil
 ROOT = Path(__file__).resolve().parents[1]
 # Model, changed expression, replacement, required original detector.
 RULES = [
+    ("BranchExpiry", "UNCHANGED <<now, owner, deadline, receipt, replay, attempts, drops,\n                         reader, descendant, cut>>",
+     """deadline' = IF Live THEN now + 2 ELSE deadline
+          /\\ UNCHANGED <<now, owner, receipt, replay, attempts, drops, reader, descendant, cut>>""", "StableDeadline"),
+    ("BranchExpiry", 'Commit ==', r'Commit == /\ (deadline # 3 \/ ~Live)', "MustDecide"),
+    ("BranchExpiry", 'Fetch ==', r'Fetch == /\ (now # 2 \/ reader # "A")', "MustDecide"),
+    ("BranchExpiry", 'Retry ==', r'Retry ==' + '\n    ' + r'/\ owner = "A"', "MustDecide"),
+    ("BranchExpiry", 'Retry ==', r'Retry ==' + '\n    ' + r'/\ receipt # <<>> /\ receipt[3]', "MustDecide"),
+    ("BranchExpiry", 'Retire(cause) ==', r'Retire(cause) ==' + '\n    ' + r'/\ owner # "B"', "MustDecide"),
     ("BranchExpiry", "deadline' = IF Live", r"deadline' = IF Live \/ now = deadline", "PatchBoundary"),
     ("BranchExpiry", "THEN 0 ELSE now + 2", "THEN 0 ELSE deadline + 2", "PatchBoundary"),
     ("BranchExpiry", "deadline' = deadline\n",
@@ -163,7 +171,7 @@ def reject_other_rules():
 
 
 if __name__ == "__main__":
-    if len(RULES) != 48 or len({r[0] for r in RULES}) != 16:
+    if len(RULES) != 54 or len({r[0] for r in RULES}) != 16:
         raise AssertionError("missing TLC mutation")
     for rule in RULES:
         reject_tla(*rule)

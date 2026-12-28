@@ -70,6 +70,17 @@ Spec == Init /\ [][Next]_vars /\ WF_vars(Expire)
 \* Check accepted and refused operations against the pre-state, even
 \* when the name still resolves to A during delayed cleanup.
 Allowed == attempts = <<>> /\ ~(deadline > 0 /\ now >= deadline)
+\* PatchBoundary handles the first request, ReplayStable checks the retry.
+StableDeadline == [][receipt = receipt' /\ replay = replay' => deadline = deadline']_vars
+\* A decision must still be available at and after expiry, including
+\* the second retirement attempt targeting a name that has been reused.
+NotTried(cause) == \A i \in DOMAIN attempts : attempts[i][1] # cause
+MustDecide == /\ (write = "pending" => ENABLED (Next /\ Commit))
+              /\ (reader \in {"ready", "A"} => ENABLED (Next /\ Fetch))
+              /\ (receipt # <<>> /\ replay = <<>> => ENABLED (Next /\ Retry))
+              /\ (NotTried("delete") => ENABLED (Next /\ Retire("delete")))
+              /\ (NotTried("expiry") /\ deadline # 0 /\ now >= deadline => ENABLED (Next /\ Expire))
+              /\ (receipt = <<>> => \A op \in {"clear","extend"} : ENABLED (Next /\ Patch(op)))
 PatchBoundary == [][receipt # receipt' =>
     /\ receipt'[2] = now /\ receipt'[3] = Allowed /\ receipt'[4] = deadline'
     /\ deadline' = CASE ~Allowed -> deadline
