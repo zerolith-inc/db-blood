@@ -78,6 +78,7 @@ psql -X -W 'host=127.0.0.1 port=5432 user=postgres dbname=trial sslmode=disable 
   -c 'INSERT INTO example VALUES (2)'
 result/bin/zerolith branch diff main trial --json
 result/bin/zerolith branch drop trial --json
+result/bin/zerolith history --limit 10 --json
 ```
 
 The diff shows the added row on the trial side. The create response also
@@ -86,6 +87,14 @@ select a literal name that looks like an ID. Keep the CLI state directory
 across restarts. It records the resolved target before sending a change.
 Use `zerolith request show REQUEST_ID --json` to retrieve its outcome and
 `--request-id REQUEST_ID` on the original command to retry.
+
+The local administrator can inspect committed SQL and management activity
+with `history` or scoped `GET /history`. Use `--branch-id` with the immutable
+ID from the create response, even after deletion. Combine `--agent-id`,
+`--run-id`, `--from-version` and `--to-version` to restrict the result.
+Both bounds are inclusive. Local admin sessions carry no agent or run.
+Repeat the same options with `--cursor TOKEN` to continue at the original
+database cut. Start a fresh scan after a 410 response.
 
 Before changing behavior, [choose the counterexample and enable the local Git hook](docs/preflight.md#実装に入る前に).
 The [db-verification skill](.agents/skills/db-verification/SKILL.md) walks through the same process for agents.
@@ -138,7 +147,7 @@ See [検証手法の選び方と限界](docs/verification-tools.md) and the sepa
 | [Fork order](.ael/fork_order.k) | Distinguish fork request, publication and parent acknowledgement. | [Two-row interleavings](formal/ForkOrder.tla). |
 | [Local replay](.ael/recovery_order.k) | Distinguish surviving log records, sync, publication and acknowledgement. | [Two local batches and repeated restart](formal/RecoveryOrder.tla), [Blood process tests](tools/kv-recovery). |
 | [PostgreSQL](.ael/postgres.k) | Wire sessions, SQL, catalogs, privileges and nine client workflows. | [Direct SQL](pkg/executor/direct_tests.blood) on local branches and PostgreSQL reference checks. Wire clients pending. |
-| [Agent workspaces](.ael/control.k) | Tenant isolation, CLI, API, branch grants, TTL, request replay and activity. | [Dispatch and expiry](formal/Admission.tla) and [history window laws](formal/HistoryWindow.lean). Server checks pending. |
+| [Agent workspaces](.ael/control.k) | Tenant isolation, CLI, API, branch grants, TTL, request replay and activity. | [Local administrator API and CLI](formal/local_workspace.py), [dispatch and expiry](formal/Admission.tla) and [history window laws](formal/HistoryWindow.lean). Scoped grants pending. |
 | [Key order](.ael/key_order.k) | Ordered composite keys and null placement. | [Lean framing laws](formal/KeyOrder.lean) and [PostgreSQL ordering and COPY checks](formal/postgres/transfer.py). |
 | [Record validation](.ael/records.k) | Block boundaries, compaction and retention. | [Finite binary example](formal/records.py) with corrupted and truncated records. |
 | [Branch oracle](.ael/branch_oracle.k) | Forks, pins, collection and two-sided diffs. | [Full-copy and delta models](formal/branch_oracle.py) and [native recovery](formal/branch_process.py). |

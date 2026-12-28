@@ -114,13 +114,20 @@ priv fn expire_diffs(mut e: transactions.Engine, mut pages: Vec<DiffScan>, tick:
 
 priv fn gone() -> control.Response { control.failure(410, "unavailable_version", .None, "fix_request") }
 
-priv fn page_token(mut scan: DiffScan, next: u64) -> str needs { std.sys.Random } fails { std.os.Errno } {
-    for (token, offset) in scan.offsets {
+priv const PAGE_TTL: u64 = 300000000000
+priv const MAX_SCANS: u64 = 32
+
+priv fn same_caller(owner: command.Context, scope: command.Context) -> bool {
+    owner.principal == scope.principal && owner.database == scope.database && owner.tenant == scope.tenant
+}
+
+priv fn page_token(mut offsets: Vec<(str, u64)>, next: u64) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    for (token, offset) in offsets {
         if offset == next { return token.clone() }
     }
     let token = std.enc.hex_str(std.sys.Random.bytes(16)?)
-    if scan.offsets.len() == 64 { let _ = scan.offsets.try_remove(0) }
-    scan.offsets.push((token.clone(), next))
+    if offsets.len() == 64 { let _ = offsets.try_remove(0) }
+    offsets.push((token.clone(), next))
     token
 }
 
@@ -175,7 +182,7 @@ priv fn diff_page(e: transactions.Engine, mut scan: DiffScan, start: u64)
     out.end_object()
     if next < total {
         if next == start { return control.failure(413, "too_large", .None, "fix_request") }
-        let .Ok(token) = try page_token(mut scan, next) else {
+        let .Ok(token) = try page_token(mut scan.offsets, next) else {
             return control.failure(503, "unavailable", .None, "retry")
         }
         out.field_str("cursor", token)
@@ -194,14 +201,13 @@ priv fn diff_reply(mut e: transactions.Engine, mut pages: Vec<DiffScan>, now: u6
             _ => ?
         }
     }
-    let until = tick + 300000000000
+    let until = tick + PAGE_TTL
     if cursor is .Some(token) {
         for i in 0..pages.len() {
             let owner = pages[i].scope
             for (key, offset) in pages[i].offsets {
                 if token != key { continue }
-                if owner.principal != scope.principal || owner.database != scope.database ||
-                    owner.tenant != scope.tenant { return missing_resource() }
+                if !same_caller(owner, scope) { return missing_resource() }
                 if filters != pages[i].filters { return invalid_request() }
                 pages[i].until = until
                 return diff_page(e, mut pages[i], offset)?
@@ -224,7 +230,7 @@ priv fn diff_reply(mut e: transactions.Engine, mut pages: Vec<DiffScan>, now: u6
     let reply = diff_page(e, mut scan, 0)?
     if scan.offsets.is_empty() { e.finish_comparison(readers)? }
     else {
-        if pages.len() == 32 {
+        if pages.len() == MAX_SCANS {
             let .Some(oldest) = pages.try_remove(0) else { fail branches.Error.Corrupt }
             e.finish_comparison(oldest.readers)?
         }
@@ -233,8 +239,150 @@ priv fn diff_reply(mut e: transactions.Engine, mut pages: Vec<DiffScan>, now: u6
     reply
 }
 
+@derive(Eq)
+priv struct HistoryFilters {
+    branch: Option<u64> = .None, agent: Option<str> = .None, run: Option<str> = .None,
+    lower: Option<u64> = .None, upper: Option<u64> = .None, limit: Option<u64> = .None,
+}
+
+priv fn history_query(query: str) -> Option<(HistoryFilters, Option<str>)> {
+    let f = HistoryFilters {}
+    let cursor: Option<str> = .None
+    if query.is_empty() { return .Some((f, cursor)) }
+    for field in query.splitn("&", 8) {
+        let pair = field.splitn("=", 2)
+        if pair.len() != 2 || pair[1].is_empty() { return .None }
+        let key = pair[0]
+        if key == "cursor" && cursor.is_none() && command.valid_cursor(pair[1]) {
+            cursor = .Some(pair[1].clone())
+        } else if key == "agent_id" || key == "run_id" {
+            let id = ""
+            if (try std.url.decode_segment(pair[1], mut id)) is .Err(_) || id.contains("\0") { return .None }
+            if key == "agent_id" && f.agent.is_none() { f.agent = .Some(id) }
+            else if key == "run_id" && f.run.is_none() { f.run = .Some(id) }
+            else { return .None }
+        } else {
+            if pair[1].starts_with("+") { return .None }
+            let number: Option<u64> = try std.num.parse_u64(pair[1])
+            let .Some(n) = number else { return .None }
+            if key == "branch_id" && f.branch.is_none() { f.branch = number }
+            else if key == "from_version" && f.lower.is_none() { f.lower = number }
+            else if key == "to_version" && f.upper.is_none() { f.upper = number }
+            else if key == "limit" && f.limit.is_none() && n > 0 { f.limit = number }
+            else { return .None }
+        }
+    }
+    if (f.lower ?? 0) > (f.upper ?? std.u64.MAX) { return .None }
+    .Some((f, cursor))
+}
+
+priv struct HistoryScan {
+    scope: command.Context, filters: HistoryFilters, cut: u64, until: u64,
+    offsets: Vec<(str, u64)> = [],
+}
+
+@derive(std.Json)
+priv struct HistoryItem {
+    tenant: str, database: str, version: u64, time: u64, operation: str,
+    branch_id: Option<u64>, snapshot_id: Option<u64>, source_cut: Option<u64>,
+    principal: Option<str>, agent_id: Option<str>, run_id: Option<str>, request_id: Option<str>,
+}
+
+priv fn history_item(event: branches.Activity, f: HistoryFilters) -> Option<HistoryItem> {
+    let pin = event.operation is .Pin || event.operation is .Release
+    let branch: Option<u64> = if pin { .None } else { .Some(event.target) }
+    if (f.branch.is_some() && f.branch != branch) ||
+        (f.agent.is_some() && f.agent != event.actor.agent) ||
+        (f.run.is_some() && f.run != event.actor.run) { return .None }
+    let operation = match event.operation {
+        .Write => "write", .Fork => "fork", .Restore => "restore", .Pin => "pin",
+        .Drop => "drop", .Release => "release", .Lifetime => "lifetime", .Expire => "expire",
+    }
+    .Some(.{ tenant: std.enc.hex_str(event.tenant.bytes), database: std.enc.hex_str(event.database.bytes),
+        version: event.version, time: event.time, operation, branch_id: branch,
+        snapshot_id: if pin { .Some(event.target) } else { .None }, source_cut: event.source,
+        principal: if event.operation is .Expire { .None } else { .Some(event.actor.principal.clone()) },
+        agent_id: event.actor.agent.clone(), run_id: event.actor.run.clone(), request_id: event.request_id.clone() })
+}
+
+// Save only the next matching version. Its absence on resume means retention
+// crossed the page boundary. Never silently substitute a later event.
+priv fn history_page(mut e: transactions.Engine, mut scan: HistoryScan, now: u64, resume: Option<u64>)
+    -> control.Response needs { std.sys.Fs, std.sys.Random, commit.Events } fails { branches.Error } {
+    let out = std.json.Writer.new()
+    out.begin_object()
+    out.field_u64("cut", scan.cut)
+    out.key("activity")
+    out.begin_array()
+    let start = resume ?? (scan.filters.lower ?? 0)
+    let after = if start > 0 { start - 1 } else { 0 }
+    let end = scan.filters.upper ?? scan.cut
+    let count = 0u64
+    let next: Option<u64> = .None
+    while after < scan.cut && after < end && next.is_none() {
+        let batch = e.activity(now, after, 16)?
+        if resume is .Some(version) && count == 0 {
+            if batch.is_empty() || batch[0].version != version { return gone() }
+        }
+        if batch.is_empty() { break }
+        for event in batch {
+            after = event.version
+            if after > scan.cut || after > end { break }
+            let .Some(item) = history_item(event, scan.filters) else { continue }
+            // Reserve space for the comma, a 32-digit token and JSON framing.
+            let empty: Vec<u8> = []
+            let size = 0u64
+            item.to_json(mut empty, mut size)
+            if count == (scan.filters.limit ?? std.u64.MAX) || out.len() + size + 48 > httpwire.RESPONSE_LIMIT {
+                if count == 0 { return control.failure(413, "too_large", .None, "fix_request") }
+                next = .Some(after)
+                break
+            }
+            out.value(item)
+            count += 1
+        }
+    }
+    out.end_array()
+    if next is .Some(version) {
+        let .Ok(token) = try page_token(mut scan.offsets, version) else {
+            return control.failure(503, "unavailable", .None, "retry")
+        }
+        out.field_str("cursor", token)
+    }
+    out.end_object()
+    .{ status: 200, body: std.json.Writer.finish(move out) }
+}
+
+priv fn history_reply(mut e: transactions.Engine, mut pages: Vec<HistoryScan>, now: u64, tick: u64,
+    scope: command.Context, admin: bool, query: str)
+    -> control.Response needs { std.sys.Fs, std.sys.Random, commit.Events } fails { branches.Error } {
+    if !admin { return control.failure(403, "forbidden", .None, "fix_request") }
+    let .Some((filters, cursor)) = history_query(query) else { return invalid_request() }
+    pages.retain { page => tick < page.until }
+    let until = tick + PAGE_TTL
+    if cursor is .Some(token) {
+        for i in 0..pages.len() {
+            for (key, version) in pages[i].offsets {
+                if key != token { continue }
+                if !same_caller(pages[i].scope, scope) { return missing_resource() }
+                if filters != pages[i].filters { return invalid_request() }
+                pages[i].until = until
+                return history_page(mut e, mut pages[i], now, .Some(version))?
+            }
+        }
+        return gone()
+    }
+    let scan = HistoryScan { scope: scope.clone(), filters, cut: e.version()?, until }
+    let reply = history_page(mut e, mut scan, now, .None)?
+    if !scan.offsets.is_empty() {
+        if pages.len() == MAX_SCANS { let _ = pages.try_remove(0) }
+        pages.push(move scan)
+    }
+    reply
+}
+
 // Only the authenticated local database administrator can use this dispatcher.
-priv fn management(mut e: transactions.Engine, mut diffs: Vec<DiffScan>, now: u64, scope: command.Context, req: httpwire.Request)
+priv fn management(mut e: transactions.Engine, mut diffs: Vec<DiffScan>, mut history: Vec<HistoryScan>, now: u64, scope: command.Context, req: httpwire.Request)
     -> control.Response needs { std.sys.Fs, std.sys.Random, std.sys.Clock, commit.Events } fails { std.sys.IoError, commit.Error, branches.Error } {
     // Even context discovery and rejected routes can be the first deadline crossing.
     e.observe(now)?
@@ -253,6 +401,11 @@ priv fn management(mut e: transactions.Engine, mut diffs: Vec<DiffScan>, now: u6
     if target[0] == "/view" {
         if target.len() != 2 { return invalid_request() }
         return view_reply(mut e, now, target[1])?
+    }
+    if target[0] == "/history" {
+        let query = if target.len() == 2 { target[1].clone() } else { "" }
+        // One same-UID socket admission per request. No client-supplied identity.
+        return history_reply(mut e, mut history, now, std.sys.Clock.now(), scope, scope.principal == "postgres", query)?
     }
     if target[0] == "/diff" {
         if target.len() != 2 { return invalid_request() }
