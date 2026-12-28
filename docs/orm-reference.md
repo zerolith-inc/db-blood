@@ -1,43 +1,43 @@
-# 5種類のORMが実際に発行するSQL
+# SQL issued by five ORMs
 
-**同じ親子関係でも、親のIDを変更できるか、いつエラーになるかは、各マイグレーションが作った外部キーで変わります。** PostgreSQL 18.7で5種類のORMを動かし、作成した表の定義と、アプリから見える結果の両方を確認します。
+**For the same parent–child relationship, the foreign key created by each migration determines whether a parent ID can change and when a violation surfaces.** We run five ORMs against PostgreSQL 18.7 and check both the resulting table definitions and the behavior visible to the application.
 
-[合格条件のAEL](../.ael/orm_reference.k) ／ [実行と照合](../formal/postgres/orm.py) ／ [Phase 1のクライアント一覧](phase-1.md)
+[AEL acceptance criteria](../.ael/orm_reference.k) · [Test runner and comparison code](../formal/postgres/orm.py) · [Phase 1 clients](phase-1.md)
 
-## 外部キーの違い
+## Foreign key behavior
 
-各ORMが作成した表に、著者1と、その著者を参照する本10を用意します。別接続から著者のIDを1から2に変える場合と、著者を削除する場合を独立に試します。ORM自身による関連行の削除を避けるため、ここだけはデータベースに直接SQLを送ります。各試行は取り消します。
+For each ORM, we populate the tables it creates with author 1 and book 10, which references that author. From a separate connection, we try changing the author's ID from 1 to 2 and deleting the author in independent trials. For these operations only, we send SQL directly to the database so the ORM cannot delete related rows on its own. We roll back each trial.
 
-| 今回の移行で作られた外部キー | 親のIDを変更 | 親を削除 |
+| Foreign key created by the migration | Change the parent ID | Delete the parent |
 | --- | --- | --- |
-| SQLAlchemy、Active Record、Drizzleの即時NO ACTION | UPDATEで `23503` | DELETEで `23503` |
-| Djangoの遅延NO ACTION | UPDATEは1行成功 | DELETEは1行成功 |
-| Prismaの更新時CASCADE・削除時RESTRICT | 子の参照も2に変わる | DELETEで `23001` |
+| SQLAlchemy, Active Record, Drizzle — immediate NO ACTION | UPDATE fails with `23503` | DELETE fails with `23503` |
+| Django — deferred NO ACTION | UPDATE succeeds for one row | DELETE succeeds for one row |
+| Prisma — CASCADE on update, RESTRICT on delete | The child reference also changes to 2 | DELETE fails with `23001` |
 
-Djangoの2例は続く `SET CONSTRAINTS ALL IMMEDIATE` で `23503` になります。Djangoで指定した `on_delete=models.CASCADE` を、生成されるデータベースの外部キーの削除動作と同一視すると、この違いを取りこぼします。表と参照列の組、検証済みか、遅延可能か、初期状態、更新と削除の動作は `pg_constraint` でも照合します。
+In both Django trials, the subsequent `SET CONSTRAINTS ALL IMMEDIATE` fails with `23503`. Treating Django's `on_delete=models.CASCADE` as the delete action of the generated database foreign key would miss this distinction. We also check `pg_constraint` for the referencing and referenced tables and columns, validation status, deferrability, initial timing, and update and delete actions.
 
-## 共通の操作
+## Operations common to all five ORMs
 
-1. 空のDBに著者表と本の表を作ります。著者名は一意、本は著者IDを参照し、メモにはNULLを許します。
-2. 著者 `(1, ivy)` と本 `(10, 1, NULL)` を追加します。関連を読み込み、メモがNULLであることを確認します。
-3. メモを `O'Brien 日本` に変えて確定します。引用符と日本語を含む文字列が正確に戻ることを確認します。
-4. 新しいトランザクションでメモを `undo` に変更し、同じ接続で読み直します。別の著者IDで同じ名前を挿入し、ORM固有の例外とサーバーの `23505` の両方を確認します。
-5. ROLLBACK後に接続を閉じ、新しい接続で元の著者と本を読みます。メモは `O'Brien 日本` に戻ります。子、親の順に削除し、独立した接続で両表の残りが0行であることを確認します。
+1. Create the authors and books tables in an empty database. Author names must be unique. Each book references an author ID and allows a NULL note.
+2. Insert author `(1, ivy)` and book `(10, 1, NULL)`. Load the relationship and check that the note is NULL.
+3. Change the note to `O'Brien 日本` and commit. Check that the string, including the apostrophe and Japanese characters, round-trips exactly.
+4. In a new transaction, change the note to `undo` and read it back on the same connection. Insert the same author name with a different ID. Check both the ORM-specific exception and the server's `23505`.
+5. After ROLLBACK, close the connection and read the original author and book on a new connection. The note should be `O'Brien 日本` again. Delete the child, then the parent. Verify on an independent connection that both tables contain zero rows.
 
-## 何を固定したか
+## Pinned versions and reference data
 
-| バージョンと実行コード | 移行と読み取りの方法 | SQLとエラーの記録 |
+| Versions and test code | Migration and read operations | SQL and error logs |
 | --- | --- | --- |
-| [SQLAlchemy 2.0.54、Alembic 1.19.1](../formal/postgres/orm/sqlalchemy_case.py) | Alembic OperationsでDDL実行、制約の取得、joinedload | [40件](../formal/postgres/orm/sqlalchemy.jsonl) |
-| [Django 5.2.19](../formal/postgres/orm/django_case.py) | Migration.apply、制約の取得、select_related | [29件](../formal/postgres/orm/django.jsonl) |
-| [Active Record 7.2.3](../formal/postgres/orm/active_record.rb) | Migration、外部キー照会、eager_load | [49件](../formal/postgres/orm/active_record.jsonl) |
-| [Drizzle 0.45.4](../formal/postgres/orm/drizzle_case.cjs) | [固定した移行SQL](../formal/postgres/orm/drizzle/0000_library.sql)をmigratorで適用、innerJoin | [27件](../formal/postgres/orm/drizzle.jsonl) |
-| [Prisma 7.10.1](../formal/postgres/orm/prisma_case.cjs) | [モデル](../formal/postgres/orm/schema.prisma)からクライアントと差分DDLを生成、db executeで適用、includeで関連を取得 | [26件](../formal/postgres/orm/prisma.jsonl) |
+| [SQLAlchemy 2.0.54, Alembic 1.19.1](../formal/postgres/orm/sqlalchemy_case.py) | Run DDL with Alembic Operations, inspect constraints, use joinedload | [40 entries](../formal/postgres/orm/sqlalchemy.jsonl) |
+| [Django 5.2.19](../formal/postgres/orm/django_case.py) | Run Migration.apply, inspect constraints, use select_related | [29 entries](../formal/postgres/orm/django.jsonl) |
+| [Active Record 7.2.3](../formal/postgres/orm/active_record.rb) | Run Migration, query foreign keys, use eager_load | [49 entries](../formal/postgres/orm/active_record.jsonl) |
+| [Drizzle 0.45.4](../formal/postgres/orm/drizzle_case.cjs) | Apply the [pinned migration SQL](../formal/postgres/orm/drizzle/0000_library.sql) with the migrator, use innerJoin | [27 entries](../formal/postgres/orm/drizzle.jsonl) |
+| [Prisma 7.10.1](../formal/postgres/orm/prisma_case.cjs) | Generate the client and DDL diff from the [model](../formal/postgres/orm/schema.prisma), apply the DDL with db execute, load the relationship with include | [26 entries](../formal/postgres/orm/prisma.jsonl) |
 
-PythonはPsycopg 3.3.6、Rubyはpg 1.6.2、Node.jsはpg 8.23.1です。環境は[Nix](../flake.nix)と[Node依存関係](../formal/postgres/orm/package-lock.json)で固定します。`nix develop -c tools/postgres` で5つのDBと一時ディレクトリを作り、終了時に削除します。
+Python uses Psycopg 3.3.6, Ruby uses pg 1.6.2, and Node.js uses pg 8.23.1. [Nix](../flake.nix) and the [Node dependency lockfile](../formal/postgres/orm/package-lock.json) pin the environment. Running `nix develop -c tools/postgres` creates five databases and a temporary directory and removes them on exit.
 
-171件はクライアントの送信内容に対応するサーバーログの記録です。うち5件が意図した一意制約違反です。1件の送信に複数のDDLが含まれる場合があります。検証用の別接続で行う外部キー試験と残存行の確認は件数から除外します。
+The 171 entries correspond to client requests recorded in the server logs. Five capture intentional unique constraint violations. A single request can contain several DDL statements. The count excludes foreign key trials and checks for remaining rows on separate verification connections.
 
-- PostgreSQLが記録した文、実行順、バインド値が記録された場合の内容、SQLSTATEを比較します。Djangoではクライアント側で値が展開される例があり、ほかのドライバーではSQLと値が分かれて記録される例があります。
-- セッションIDは初出順に置き換えます。SQLAlchemyの制約照会で使う表OIDは、そのDBの `public.authors` のOIDと一致することを検査したうえで名前に置き換えます。これにより、別の表を調べる誤りも検出します。
-- 各ORMの標準的な移行・読み書きの一例を固定しました。移行履歴管理の全機能、全ドライバー設定、通信上の全フィールド、Bloodやその分岐先での動作は、この実行だけでは判定できません。
+- We compare the statements PostgreSQL logged, their execution order, bind values when logged, and SQLSTATEs. In some Django examples the client interpolates values. With other drivers, the logs sometimes record SQL and values separately.
+- We renumber session IDs in order of first appearance. For SQLAlchemy's constraint query, we replace the table OID with the table name only after verifying that it matches the OID of `public.authors` in that database. This catches queries against the wrong table.
+- The fixtures capture one typical migration, read, and write workflow per ORM. This run alone cannot establish coverage of all migration history features, driver settings, wire protocol fields, or behavior on Blood and its branches.

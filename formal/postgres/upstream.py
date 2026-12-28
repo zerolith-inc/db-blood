@@ -94,7 +94,7 @@ def clients(dsn):
         if not matched:
             raise AssertionError((label, output))
         counts[label] = int(matched[1])
-    if counts != {"extended": 5, "transfer": 7, "portals": 18, "psycopg": 84,
+    if counts != {"extended": 5, "transfer": 7, "portals": 19, "psycopg": 84,
                   "psycopg_skipped": [("test_context_inerror_rollback_no_clobber[asyncio-pipeline=on]",
                                         "not applicable")],
                   "orm": ["active_record", "django", "drizzle", "prisma", "sqlalchemy"],

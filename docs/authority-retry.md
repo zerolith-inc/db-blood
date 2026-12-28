@@ -1,41 +1,41 @@
-# 権限失効と管理操作の再試行
+# Permission revocation and retries of administrative operations
 
-管理操作を再試行するときは、まず現在の権限を確認します。再び許可された利用者が同じ作成要求を送ると、元のブランチ ID を返します。その ID は当時の結果を示すもので、古い SQL 接続の権限は復活しません。
+Each retry of an administrative operation first checks the caller's current permissions. If the caller regains permission and resubmits the same creation request, the system returns the original branch ID. That ID reports the original outcome. It does not restore permissions on old SQL connections.
 
-[受け入れ手順](../.ael/authority_retry.k)は、[管理 API と CLI の契約](../.ael/control.k)にある権限と要求 ID の規則を、[リーダー交代時の復旧](../.ael/quorum.k)と組み合わせます。
+The [acceptance procedure](../.ael/authority_retry.k) combines the permission and request ID rules in the [management API and CLI contract](../.ael/control.k) with [recovery after a leader change](../.ael/quorum.k).
 
-## 応答を失った後の例
+## Example after a lost response
 
-同じデータベースで、ある利用者が main から trial を作成します。作成は ID が A のブランチとして確定しますが、応答が届きません。別の要求 ID で trial を作成しようとすると名前の重複で失敗し、この結果も記録されます。
+A user creates trial from main in the same database. The creation commits with branch ID A, but the response never arrives. A second attempt to create trial with a different request ID fails because the name is already in use. The system records this outcome too.
 
-管理者は A の SQL 権限を別途付与します。利用者は A の同じポータルで 1 行ずつ取得する要求を 2 回送り、別の接続では書き込みを確定する直前まで進めます。管理者の CLI でも trial を A に解決して削除要求を準備します。こちらは最初の送信がサーバーに届きません。
+An administrator separately grants the user SQL permissions on A. The user submits two requests to fetch one row each from the same portal on A. On another connection, the user prepares a write and stops just before commit. The administrator's CLI also resolves trial to A and prepares a drop request. Its first transmission never reaches the server.
 
-| 操作順 | 期待する結果 |
+| Sequence of operations | Expected result |
 | --- | --- |
-| 最初の取得を開始し、利用者の管理権限と SQL 権限を取り消す。リーダーを交代し、作成要求を再送する | 復旧中はサービスを利用できません。復旧後も権限がない間は元の結果を開示しません。 |
-| A を廃止し、元の作成要求に必要な管理権限だけを再付与する。重複で失敗した要求を再送する | trial が空いていても、記録済みの名前重複を返します。 |
-| 管理者が trial を B として作り直し、以前の削除要求を再送する | 要求の対象は A のままです。B は残ります。 |
-| 最初の取得を終え、次の取得を開始する。別接続の書き込みを確定しようとする | 最初の 1 行だけは固定した A から返せます。待機済みの次の取得と書き込み確定は拒否します。 |
-| 最初の作成要求を同じ内容、異なる内容、同じ内容の順に同一の要求 ID で再送する | A、要求内容の競合、A の順に返します。B や権限、保存した結果は変化しません。 |
+| Start the first fetch and revoke the user's administrative and SQL permissions. Change leaders and retry the creation request. | The service is unavailable during recovery. After recovery, the original result remains private until the user regains permission. |
+| Retire A and restore only the administrative permission required for the original creation request. Retry the request that failed because of the duplicate name. | The system returns the recorded duplicate-name error even though trial is available again. |
+| The administrator recreates trial as B and retries the old drop request. | The request still targets A. B survives. |
+| Finish the first fetch and start the next one. Try to commit the write on the other connection. | Only the first row may be returned from the pinned branch A. The queued second fetch and the write commit are denied. |
+| Reuse the original request ID three times, first with the original payload, then a different payload, then the original payload again. | The responses are A, a request payload conflict, and A, in that order. B, the permissions, and the stored results remain unchanged. |
 
-## 検査の範囲
+## Scope of the checks
 
-[有限モデル](../formal/AuthorityRetry.tla)では、上記の初期状態から、権限取り消し・管理権限の再付与・廃止・名前の再利用・リーダー交代を各 1 回まで、再試行を繰り返せる条件で探索します。復旧中は合意済みの管理情報と応答用の情報を分けます。復旧後に両者が一致すること、各応答、取得開始時と書き込み確定時の判定、実行中の取得が完了可能であることと返す行を[設定した検査項目](../formal/AuthorityRetry.cfg)で確認します。
+Starting from the initial state above, the [finite model](../formal/AuthorityRetry.tla) allows repeated retries and at most one occurrence each of revocation, restoration of administrative permission, branch retirement, name reuse, and a leader change. During recovery, the model keeps the administrative state agreed on by consensus separate from the state used to answer requests. The [configured checks](../formal/AuthorityRetry.cfg) verify that the two states match after recovery. They also check each response, the decisions at fetch start and write commit, whether an in-flight fetch can finish, and which row it returns.
 
-管理権限の再付与は、A がまだ有効な場合も検査します。取得と書き込みの両方が同じ誤った権限を参照すると、それぞれの判定だけでは誤りを見逃します。そこで、権限を取り消した状態から回復できるのは管理権限だけだと、変更前後の権限を比較して確かめます。
+The model also checks what happens when administrative permission is restored while A is still active. If both fetches and writes consult the same incorrect permission, checking their decisions alone can miss the error. The model therefore compares permissions before and after the change to verify that only administrative permission can be restored from the revoked state.
 
-[到達確認と反例試験](../formal/negative/authority_retry.py)では、上記の 17 操作を元の遷移規則で最後まで実行できることを確かめます。さらに一時コピーの遷移を一か所ずつ変え、各例で TLC が該当する条件の違反と操作列を報告することを確認します。
+The [reachability and counterexample tests](../formal/negative/authority_retry.py) verify that the original transition rules allow all 17 operations in the example to run to completion. The tests then change one transition at a time in a temporary copy and check that TLC reports the corresponding violation and sequence of operations in each case.
 
-| 意図的に入れる誤り | 検出する条件 |
+| Injected fault | Check that detects it |
 | --- | --- |
-| 復旧時に取り消し前の権限を復活させる | `RecoveredRegistry` |
-| 新リーダーが権限のない利用者に元の結果を返す | `RetryAnswer` |
-| 元の作成結果を同名の B に差し替える | `RetryAnswer` |
-| 削除時に名前を引き直して B を廃止する | `DropTarget` |
-| 復旧後、1 行取得済みなら失効を無視して再開する | `FetchBoundary` |
-| 管理権限だけで書き込み確定を許す | `WriteBoundary` |
-| 管理権限を再付与したときに SQL 権限まで復活させる | `ManagementOnly` |
+| During recovery, restore the permissions that were revoked | `RecoveredRegistry` |
+| Let the new leader return the original result to an unauthorized user | `RetryAnswer` |
+| Replace the original creation result with B, which has the same name | `RetryAnswer` |
+| Resolve the name again at drop time and retire B | `DropTarget` |
+| Resume fetching after recovery despite revocation if one row has already been fetched | `FetchBoundary` |
+| Allow a write to commit with administrative permission alone | `WriteBoundary` |
+| Restore SQL permissions when restoring administrative permission | `ManagementOnly` |
 
-リポジトリのルートで `nix develop -c python3 -I formal/negative/authority_retry.py` を実行できます。通常モデルの全探索は `nix develop -c bash formal/check.sh` に含まれます。
+Run `nix develop -c python3 -I formal/negative/authority_retry.py` from the repository root. The exhaustive check of the original model is part of `nix develop -c bash formal/check.sh`.
 
-この例は合意済みの 2 件の結果から始め、SQL の実行側がリーダー交代をまたいで残る場合を扱います。合意と公開は 1 操作にまとめ、選挙と複製は [Quorum](../formal/Quorum.tla) で別に検査します。失効時刻の判定、別のDB・顧客ブランチ・利用者との分離、実際の WAL と応答消失、接続切断、CLI の要求保存、SQL の行データや通信は Blood 実装での確認が必要です。
+This example starts with two results already agreed on by consensus and covers the case where SQL execution survives the leader change. It combines consensus and publication into a single operation. [Quorum](../formal/Quorum.tla) checks elections and replication separately. Tests of the Blood implementation still need to cover expiration checks and isolation across databases, customer branches, and users. They also need to cover actual WAL handling and response loss, connection loss, CLI request persistence, SQL row data, and communication.

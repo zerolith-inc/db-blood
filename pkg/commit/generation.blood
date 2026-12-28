@@ -78,6 +78,7 @@ pub fn Journal.open(dir: str, mode: Mode, database: types.DatabaseId)
     } else {
         // Stabilize the selected name before deleting any predecessor.
         std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root))?
+        let _ = check_root(root, manifest, manifest, store)?
         collect(root, manifest)?
     }
     Journal { lock: move lock, root, manifest, initial_blocks: move initial_blocks, store: move store, ready: true }
@@ -116,6 +117,45 @@ pub fn Journal.append(mut journal: Journal, data: Vec<u8>)
     let _ = journal.store.write([.{ key: [], value: .Some(data.clone()) }])?
 }
 
+// A rename preserves the open descriptor and its link count. Collection
+// walks the names under the outer lock, so verify both path components.
+priv fn check_binding(path: str, fd: std.os.Fd)
+    needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let named = std.sys.Fs.lstat(path)?
+    let opened = std.sys.Fs.stat_fd(fd)?
+    if named.kind != opened.kind || named.dev != opened.dev || named.inode != opened.inode {
+        fail Error.Corrupt
+    }
+}
+
+priv fn check_dependencies(root: str, manifest: Manifest, store: Store) -> [u8; 32]
+    needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let dir = "$root/log2-${manifest.generation}"
+    let scope = store.snapshot()?
+    check_binding(dir, store.lock)?
+    check_binding("$dir/wal.v2", store.log)?
+    let digest = checkpoint_wal_digest(store)?
+    check_log_names(dir, scope.database, .Some(scope.branch), true)?
+    for run in manifest.runs { let _ = read_run(run, root)? }
+    digest
+}
+
+// The selector advances before the open writer changes. Exclude the
+// writer's log from the namespace scan because we verify it in full.
+priv fn check_root(root: str, selected: Manifest, writer: Manifest, store: Store) -> [u8; 32]
+    needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let database = store.head.snapshot.database
+    if load_manifest(root, database)? != selected { fail Error.Corrupt }
+    check_generation_names(root, database, writer)?
+    check_dependencies(root, writer, store)?
+}
+
+priv fn check_switch(journal: Journal, selected: Manifest, next: Manifest, fresh: Store, digest: [u8; 32])
+    needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    if check_root(journal.root, selected, journal.manifest, journal.store)? != digest { fail Error.Corrupt }
+    let _ = check_dependencies(journal.root, next, fresh)?
+}
+
 // The caller includes every retained dependency in blocks. A failed switch
 // fences this handle until open has resolved the durable selector.
 pub fn Journal.rotate(mut journal: Journal, blocks: Vec<Vec<u8>>)
@@ -123,20 +163,22 @@ pub fn Journal.rotate(mut journal: Journal, blocks: Vec<Vec<u8>>)
     let scope = journal.check()?
     journal.ready = false
     let root = journal.root.clone()
-    let history = checkpoint_history(journal, blocks)?
+    let digest = check_root(root, journal.manifest, journal.manifest, journal.store)?
+    let history = checkpoint_history(journal, digest, blocks)
     let next = stage_manifest(journal.manifest, root, blocks, history)?
     let path = "$root/log2-${next.generation}"
     std.sys.Fs.create_dir(path)?
     let fresh = Store.open(path, .Create, scope.database, log_id(next, scope.database))?
     errdefer Store.close(move fresh)
     std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root))?
-    if load_manifest(root, scope.database)? != journal.manifest { fail Error.Corrupt }
     try {
         Events.reached("sealed")?
+        check_switch(journal, journal.manifest, next, fresh, digest)?
         publish_manifest(next, root, scope.database)?
         Events.reached("switched")?
+        check_switch(journal, next, next, fresh, digest)?
         collect(root, next)?
-    } catch { std.sys.IoError { .. } => fail Error.Unknown }
+    } catch { _ => fail Error.Unknown }
     let previous = std.mem.replace(mut journal.store, move fresh)
     Store.close(move previous)
     journal.initial_blocks = []

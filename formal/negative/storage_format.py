@@ -2,6 +2,7 @@
 import json
 from pathlib import Path
 import runpy
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -63,18 +64,49 @@ def check(binary, kv, root):
     for path in keys.values():
         rejection(binary, root, a | {path: b[path]})
 
+    # Never collect another database that was placed under a stale log name.
+    misplaced = {"db.v2/log2-1/" + path.removeprefix("db.v2/"): data
+                 for path, data in b.items() if path.startswith("db.v2/")}
+    rejection(binary, root, a | misplaced)
+
     # Captured with 19640ef after CREATE TABLE t1 / t3 and verified by
     # reopening each database. Never synthesize old bytes from new output.
     fixtures = Path(__file__).resolve().parents[1] / "vectors" / "legacy_stores.json"
     one, three = [{k: bytes.fromhex(v) for k, v in f.items()} for f in json.loads(fixtures.read_text())]
+    for current, old, tmp in (
+        ("db/current", one["db/current"], "db.v2/.current.v3.blood-tmp-7-8"),
+        ("db/log-0/head", one["db/log-0/head"], "db.v2/log2-0/.head.v2.blood-tmp-7-8"),
+        ("db/log-0/head", one["db/log-0/head"], "db.v2/log2-77/.head.v2.blood-tmp-7-8"),
+    ):
+        new = keys[current]
+        for bad in (old, b[new], b[new][:20], bytes(20) + old):
+            rejection(binary, root, a | {tmp: bad})
+        rejection(binary, root, a | {tmp.split(".blood-tmp-")[0] + ".blood-tmp-bad": a[new]})
+        # An unsynced write can leave the full length with only zeroes.
+        for image in (b"", a[new][:3], a[new][:19], a[new], bytes(len(a[new]))):
+            scratch = root / "scratch"
+            shutil.copytree(root / "a", scratch)
+            file = scratch / tmp
+            file.parent.mkdir(exist_ok=True)
+            file.write_bytes(image)
+            with local["running"](binary, scratch, local["free_port"]()) as (_, conn):
+                if conn.execute("SELECT * FROM t").fetchall() != []:
+                    raise AssertionError("temporary file was promoted")
+            shutil.rmtree(scratch)
     for n, old in [(1, one), (3, three)]:
         if old["identity"][:37] != b"ZID1\0" + bytes([n]) * 16 + bytes([2]) * 16:
             raise AssertionError("legacy identity")
         rejection(binary, root, old)
         rejection(binary, root, a | old)
+        valid = (1).to_bytes(8, "little") + b"keep"
+        for name in ("run2-0-1", "run2-1-1"):
+            rejection(binary, root, a | {"db.v2/" + name: old["db/log-0/wal"]})
+        for name in ("run2-0-1", "run2-01-1", "run2-1-01", "run2-1-2"):
+            rejection(binary, root, a | {"db.v2/" + name: valid})
         for path, new in keys.items():
             rejection(binary, root, a | {new: old[path]})
         for path, value in {
+            "db.v2/.current.blood-tmp-7-8": old["db/current"],
             "identity": old["identity"], "db.v2/current": old["db/current"],
             "db.v2/log-77/wal": old["db/log-0/wal"], "db.v2/run-7-1": b"keep",
             "db.v2/log2-0/wal": old["db/log-0/wal"], "db.v2/log2-0/head": old["db/log-0/head"],
@@ -83,9 +115,14 @@ def check(binary, kv, root):
         }.items():
             # A torn new tail and an obsolete run make early repair or GC observable.
             wal = keys["db/log-0/wal"]
-            rejection(binary, root, a | {path: value, wal: a[wal] + b"ZW", "db.v2/run2-7-1": b"keep"})
+            for run in (b"keep", valid):
+                rejection(binary, root, a | {path: value, wal: a[wal] + b"ZW", "db.v2/run2-7-1": run})
         wal = keys["db/log-0/wal"]
         rejection(binary, root, a | {wal: a[wal] + old["db/log-0/wal"]})
+        # Collection must validate every frame of an abandoned generation,
+        # even if the first frame belongs to this database.
+        for suffix in (old["db/log-0/wal"], b[wal]):
+            rejection(binary, root, a | {"db.v2/log2-77/wal.v2": a[wal] + suffix})
     cuts = legacy_cuts(kv, root, one["db/log-0/wal"])
     print(f"Storage format: two legacy stores, mixed generations, four foreign files and {cuts} WAL cuts refused.")
 
