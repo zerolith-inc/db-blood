@@ -190,7 +190,10 @@ result columns avoid that error.
 
 **Visibility and recovery.** Flush exposes responses while writes stay private.
 A successful implicit Sync publishes them. After an error, the server discards
-requests through Sync. In a failed explicit transaction it reports `E` and
+requests through Sync. Direct Session calls also discard queued requests
+after an extended error. They return no results or parameter metadata
+until Sync, including for a queued Simple Query or ROLLBACK.
+In a failed explicit transaction Sync reports `E` and the session
 rejects further writes. A previously bound COMMIT or ROLLBACK cannot end the
 failed block. After a Parse error its Execute gives `25P02`. After numeric
 overflow during Bind, Execute gives EmptyQueryResponse. A SELECT result format
