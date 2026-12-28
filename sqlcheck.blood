@@ -5,7 +5,10 @@ priv fn commands(mut e: transactions.Engine, branch: u64, now: u64, sql: str, ex
     needs { std.sys.Fs, commit.Events, parser.PgQuery, executor.Pglz }
     fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
     let s = executor.Session.new(branch)
-    let reply = s.execute(mut e, now, sql, .Heap)?
+    let reply = try { s.execute(mut e, now, sql, .Heap)? } catch {
+        commit.Error.Unknown => { commit.Events.reached("unknown")?; fail commit.Error.Unknown },
+        _ => ?
+    }
     if reply.waiting || reply.state != .Idle || reply.results != expected { fail branches.Error.Invalid }
 }
 
@@ -50,6 +53,55 @@ priv fn survivor(db: branches.Database) -> u64 fails { branches.Error } {
     leaf
 }
 
+// SQL rechecks label predicates against the heap and never consults the
+// primary index for SELECT. Rebuild both expected indexes from the checked
+// heap, then compare the entire branch, including unqueried posting groups.
+priv fn indexes(mut e: transactions.Engine, branch: u64)
+    needs { std.sys.Stdio } fails { std.sys.IoError, transactions.Error, branches.Error, catalog.Error } {
+    let tx = e.begin(branch, .ReadCommitted, true)?
+    e.start(tx, 90001)?
+    let schema = catalog.table_key("items")?
+    let .Some(bytes) = e.get(tx, schema)? else { fail branches.Error.Invalid }
+    let table = catalog.decode(bytes)?
+    let expected: Vec<types.Change> = [.{ key: schema, value: .Some(bytes) }]
+    for key in [catalog.counter("items")?, catalog.primary_name("items")?, catalog.table_key("items_pkey")?,
+                catalog.table_key("items_label")?, catalog.definition("items", "items_label")?] {
+        let .Some(value) = e.get(tx, key)? else { fail branches.Error.Invalid }
+        expected.push(.{ key: key.clone(), value: .Some(value) })
+    }
+    let counter = catalog.oid_counter()
+    let .Some(high) = e.get(tx, counter)? else { fail branches.Error.Invalid }
+    expected.push(.{ key: counter, value: .Some(high) })
+    let seen: std.BTreeSet<u32> = std.BTreeSet.new()
+    for name in ["items", "items_pkey", "items_label"] {
+        let key = catalog.relation_oid(name)?
+        let .Some(value) = e.get(tx, key)? else { fail branches.Error.Invalid }
+        if value.len() != 4 || !seen.insert(std.bytes.load_u32_be(value, 0)) { fail branches.Error.Invalid }
+        expected.push(.{ key, value: .Some(value) })
+    }
+    let group = catalog.heap_group("items")?
+    for entry in e.scan(tx, group.lower, group.upper)? {
+        let .Some(data) = entry.value else { fail branches.Error.Invalid }
+        let row = catalog.decode_row(table, data)?
+        let primary = catalog.primary("items", .Bigint, row[0])?
+        let posting = catalog.index("items", "items_label", .TextC, row[1], catalog.locator(entry.key)?)?
+        expected.push(entry.clone())
+        for key in [primary, posting] {
+            expected.push(.{ key: key.clone(), value: .Some(entry.key.clone()) })
+            if e.get(tx, key)? != .Some(entry.key.clone()) {
+                std.sys.Stdio.write_out("missing or misdirected index key on branch $branch ${std.enc.hex_str(key)}\n")?
+                fail branches.Error.Invalid
+            }
+        }
+    }
+    expected.sort_by { a, b => a.key.cmp(b.key) }
+    if e.scan(tx, [], .None)? != expected {
+        std.sys.Stdio.write_out("unexpected keys on branch $branch\n")?
+        fail branches.Error.Invalid
+    }
+    e.abort(tx)?
+}
+
 priv fn inspect(mut e: transactions.Engine, branch: u64, extra: str, rows: Vec<Vec<Option<str>>>, wal: bool)
     needs { std.sys.Fs, std.sys.Stdio, commit.Events, parser.PgQuery, executor.Pglz }
     fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error, catalog.Error } {
@@ -87,6 +139,7 @@ priv fn inspect(mut e: transactions.Engine, branch: u64, extra: str, rows: Vec<V
             }
         }
     }
+    indexes(mut e, branch)?
 }
 
 priv fn run(dir: str, action: str)

@@ -27,18 +27,36 @@ priv fn append_column(mut table: catalog.Table, col: parser.Column) fails { Diag
         kind: if col.kind is .Text { .TextC } else { .Bigint } })
 }
 
+priv fn allocate_oids(mut e: transactions.Engine, tx: u64, count: u64) -> u32
+    fails { Diagnostic, transactions.Error, branches.Error } {
+    let .Some(start) = e.reserve_range(tx, catalog.oid_counter(), count)? else { fail Diagnostic { code: "54000" } }
+    if start + count > 4294967296u64 - 16384 { fail Diagnostic { code: "54000" } }
+    (start + 16384).to_u32()
+}
+
 // Tables and indexes share a relation namespace. An empty catalog entry
 // reserves an index name. Its definition belongs to the owning table.
-priv fn reserve(mut e: transactions.Engine, tx: u64, name: str)
+priv fn reserve(mut e: transactions.Engine, tx: u64, name: str, creating_table: bool, oid: u32)
     fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
     let key = catalog.table_key(name)?
-    if locked(mut e, tx, key)?.is_some() { fail Diagnostic { code: "42P07" } }
+    if e.get(tx, key)?.is_some() { fail Diagnostic { code: "42P07" } }
+    // A relation that became visible after the lookup conflicts on the
+    // catalog's unique index. Only two tables also compete for a row type.
+    if locked(mut e, tx, key)? is .Some(existing) {
+        if creating_table && !existing.is_empty() {
+            fail Diagnostic { code: "23505", schema: "pg_catalog", table: "pg_type", constraint: "pg_type_typname_nsp_index" }
+        }
+        fail Diagnostic { code: "23505", schema: "pg_catalog", table: "pg_class", constraint: "pg_class_relname_nsp_index" }
+    }
     e.stage(tx, .{ key, value: .Some([]) })?
+    let data: Vec<u8> = []
+    data.push_u32_be(oid)
+    put(mut e, tx, catalog.relation_oid(name)?, .Some(data))?
 }
 
 // PostgreSQL preserves the entire suffix, including the collision number.
 // Never split a UTF-8 character at the 63-byte identifier limit.
-priv fn reserve_primary(mut e: transactions.Engine, tx: u64, table: str)
+priv fn reserve_primary(mut e: transactions.Engine, tx: u64, table: str, oid: u32)
     fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
     let n = 0u64
     loop {
@@ -46,8 +64,8 @@ priv fn reserve_primary(mut e: transactions.Engine, tx: u64, table: str)
         let end = std.text.floor_char_boundary(table, 63u64 - suffix.len())
         let prefix = table[..end]
         let name = "$prefix$suffix"
-        if !e.relation_exists(tx, catalog.table_key(name)?)? {
-            reserve(mut e, tx, name)?
+        if !e.name_reserved(tx, catalog.table_key(name)?)? {
+            reserve(mut e, tx, name, false, oid)?
             put(mut e, tx, catalog.primary_name(table)?, .Some(std.bytes.of_str(name)))?
             return
         }
@@ -68,7 +86,7 @@ priv fn relation(stmt: parser.Statement) -> (str, locks.Mode) fails { Diagnostic
     }
 }
 
-priv fn execute_one(mut e: transactions.Engine, tx: u64, now: u64, stmt: parser.Statement, at: parser.Locations, path: Path)
+priv fn execute_one(mut e: transactions.Engine, tx: u64, now: u64, stmt: parser.Statement, at: parser.Locations, path: Option<Path>)
     -> Option<Output>
     needs { Pglz } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
     let (name, mode) = relation(stmt)?
@@ -86,13 +104,12 @@ priv fn execute_one(mut e: transactions.Engine, tx: u64, now: u64, stmt: parser.
     }
     let key = catalog.table_key(name)?
     if !e.resume_write(tx)? {
-        let exists = e.relation_exists(tx, key)?
-        if stmt is .Create { .. } {
-            if exists { fail Diagnostic { code: "42P07" } }
-        } else if !exists {
-            fail Diagnostic { code: "42P01", position: at.relation }
-        }
-        if !e.relation(tx, key, mode)? { return .None }
+        // New tables have no public relation to lock. Competing creators
+        // serialize on the namespace entry inside the statement instead.
+        if !(stmt is .Create { .. }) {
+            if !e.relation_exists(tx, key)? { fail Diagnostic { code: "42P01", position: at.relation } }
+            if !e.relation(tx, key, mode)? { return .None }
+        } else if e.relation_exists(tx, key)? { fail Diagnostic { code: "42P07" } }
         e.start(tx, now)?
     }
     let output = dispatch(mut e, tx, name, key, stmt, at, path)?
@@ -100,7 +117,7 @@ priv fn execute_one(mut e: transactions.Engine, tx: u64, now: u64, stmt: parser.
     .Some(output)
 }
 
-priv fn dispatch(mut e: transactions.Engine, tx: u64, name: str, key: Vec<u8>, stmt: parser.Statement, at: parser.Locations, path: Path)
+priv fn dispatch(mut e: transactions.Engine, tx: u64, name: str, key: Vec<u8>, stmt: parser.Statement, at: parser.Locations, path: Option<Path>)
     -> Output
     needs { Pglz } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
     if stmt is .Create { columns, .. } {
@@ -112,8 +129,9 @@ priv fn dispatch(mut e: transactions.Engine, tx: u64, name: str, key: Vec<u8>, s
             primary = true
         }
         for col in columns { append_column(mut definition, col)? }
-        reserve(mut e, tx, name)?
-        if primary { reserve_primary(mut e, tx, name)? }
+        let oid = allocate_oids(mut e, tx, if primary { 2 } else { 1 })?
+        reserve(mut e, tx, name, true, oid)?
+        if primary { reserve_primary(mut e, tx, name, oid + 1)? }
         put(mut e, tx, key, .Some(catalog.encode(definition)?))?
         return .Command("CREATE TABLE")
     }
@@ -121,27 +139,24 @@ priv fn dispatch(mut e: transactions.Engine, tx: u64, name: str, key: Vec<u8>, s
     if bytes.is_empty() { fail Diagnostic { code: "42809" } }
     let schema = catalog.decode(bytes)?
     if schema.name != name { fail catalog.Error.Corrupt }
-    if stmt is .Insert { .. } || stmt is .Update { .. } || stmt is .Delete { .. } {
-        let range = catalog.definitions(name)?
-        for entry in e.scan(tx, range.lower, range.upper)? {
-            let .Some(data) = entry.value else { fail catalog.Error.Corrupt }
-            let idx = catalog.read_index(schema, entry.key, data)?
-            schema.indexes.push(idx)
-        }
-    }
+    let plan = plan_statement(mut e, tx, schema, stmt, path)?
     match stmt {
         .Add { column: col, .. } => {
             append_column(mut schema, col)?
             if col.required && !records(mut e, tx, schema, .None, .Heap, at)?.is_empty() {
                 fail Diagnostic { code: "23502", schema: "public", table: name.clone(), column: col.name.clone() }
             }
-            if col.primary { reserve_primary(mut e, tx, name)? }
+            if col.primary {
+                let oid = allocate_oids(mut e, tx, 1)?
+                reserve_primary(mut e, tx, name, oid)?
+            }
             put(mut e, tx, key, .Some(catalog.encode(schema)?))?
             .Command("ALTER TABLE")
         },
         .Index { name: idx_name, column: field, .. } => {
             let idx = catalog.Index { name: idx_name.clone(), column: column(schema, field, 0)? }
-            reserve(mut e, tx, idx_name)?
+            let oid = allocate_oids(mut e, tx, 1)?
+            reserve(mut e, tx, idx_name, false, oid)?
             let data = records(mut e, tx, schema, .None, .Heap, at)?
             for row in data { post(mut e, tx, schema, idx, row, true)? }
             let data_key = catalog.definition(name, idx_name)?
@@ -150,11 +165,11 @@ priv fn dispatch(mut e: transactions.Engine, tx: u64, name: str, key: Vec<u8>, s
             put(mut e, tx, data_key, .Some(definition))?
             .Command("CREATE INDEX")
         },
-        .Select { predicate, order, .. } => select_rows(mut e, tx, schema, predicate, order, path, at)?,
-        .Insert { rows, .. } => insert_rows(mut e, tx, schema, rows, at)?,
+        .Select { predicate, order, .. } => select_rows(mut e, tx, schema, predicate, order, plan.path, at)?,
+        .Insert { rows, .. } => insert_rows(mut e, tx, schema, plan.writes, rows, at)?,
         .Update { column: field, value, predicate, .. } =>
-            modify(mut e, tx, schema, predicate, .Some(.{ column: field.clone(), value: value.clone() }), at)?,
-        .Delete { predicate, .. } => modify(mut e, tx, schema, predicate, .None, at)?,
+            modify(mut e, tx, schema, plan.writes, predicate, .Some(.{ column: field.clone(), value: value.clone() }), at)?,
+        .Delete { predicate, .. } => modify(mut e, tx, schema, plan.writes, predicate, .None, at)?,
         _ => fail Diagnostic { code: "0A000" },
     }
 }

@@ -94,6 +94,7 @@ ael.Operation(ref.component("transactions"), "interrupt") {
 
 impl.Bind(ref.invariant("lock_compatibility")) {
     verified_by = [
+        impl.file("pkg/transactions/allocation_tests.blood", purpose = "Exercise counter reservation waits, deadlock, cancellation and concurrent shared holders."),
         impl.file("formal/SavepointWaiters.tla", purpose = "Distinguish row queue priority from top-level XID waits through RELEASE and ROLLBACK TO."),
         impl.file("formal/SavepointWaiters.cfg", purpose = "Check queue order, surviving rows, wait lifetime and schedule reachability."),
         impl.file("pkg/transactions/conflict_tests.blood", purpose = "Keep both waiters ordered when a released write commits."),
