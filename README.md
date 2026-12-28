@@ -36,6 +36,7 @@ The test checks the specific startup errors for a second writer and a damaged st
 ```sh
 nix build
 nix develop -c python3 -I formal/local_process.py result/bin/zerolith
+nix develop -c python3 -I formal/local_workspace.py result/bin/zerolith
 ```
 
 For a persistent database, set `ZEROLITH_ADMIN_FILE` to a private file (mode
@@ -54,8 +55,37 @@ psql -X -W 'host=127.0.0.1 port=5432 user=postgres dbname=main sslmode=disable r
 This step of M6 serves the local administrator on IPv4 loopback and supports
 Simple Query for the demo SQL subset. A client can cancel its suspended
 Query during a lock wait. Uninterrupted computation still runs to completion
-on the event loop. TLS, extended query messages, branch
-credentials and the management CLI remain separate acceptance targets.
+on the event loop. TLS, extended query messages and branch
+credentials remain separate acceptance targets.
+
+### Branch a local database
+
+To enable the local administrator API, run this setup in the server shell
+and the CLI shell before starting the server above. Use directories outside
+the database. The server and CLI check the Unix peer's user ID.
+
+```sh
+install -d -m 700 "$HOME/.local/state/zerolith" "$HOME/.local/state/zerolith/requests"
+export ZEROLITH_ADMIN_SOCKET="$HOME/.local/state/zerolith/admin.sock"
+export ZEROLITH_STATE_DIR="$HOME/.local/state/zerolith/requests"
+```
+
+After creating the example table above, run these commands as the server user.
+
+```sh
+result/bin/zerolith branch create trial --from main --ttl 3600 --json
+psql -X -W 'host=127.0.0.1 port=5432 user=postgres dbname=trial sslmode=disable require_auth=scram-sha-256' \
+  -c 'INSERT INTO example VALUES (2)'
+result/bin/zerolith branch diff main trial --json
+result/bin/zerolith branch drop trial --json
+```
+
+The diff shows the added row on the trial side. The create response also
+provides an immutable `branch:<id>` database name. Use `name:<name>` to
+select a literal name that looks like an ID. Keep the CLI state directory
+across restarts. It records the resolved target before sending a change.
+Use `zerolith request show REQUEST_ID --json` to retrieve its outcome and
+`--request-id REQUEST_ID` on the original command to retry.
 
 Before changing behavior, [choose the counterexample and enable the local Git hook](docs/preflight.md#実装に入る前に).
 The [db-verification skill](.agents/skills/db-verification/SKILL.md) walks through the same process for agents.
