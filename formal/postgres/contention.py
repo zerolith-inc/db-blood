@@ -403,6 +403,28 @@ class Contention(unittest.TestCase):
             (conn.info.backend_pid,)).fetchall()
         self.assertEqual(waits, [(xid,)])
 
+    def test_row_xid_survives_rollback(self):
+        a, b, c = self.a, self.b, self.c
+        for statement, first in (("SELECT v FROM accounts WHERE id=2 FOR UPDATE", b),
+                                 ("LOCK TABLE accounts IN ROW SHARE MODE", a)):
+            b.execute("BEGIN")
+            b.execute("SAVEPOINT s")
+            b.execute(statement)
+            b.execute("ROLLBACK TO s")
+            b.execute("RELEASE s")
+            assigned = b.execute("SELECT pg_current_xact_id_if_assigned()::text").fetchone()[0]
+            self.assertEqual(assigned is not None, first is b)
+            a.execute("BEGIN")
+            for holder in (a, b):
+                holder.execute(ROW_LOCK + "SHARE")
+            waiter = self.waiting(c, ROW_LOCK + "UPDATE", first)
+            self.finish(first)
+            second = a if first is b else b
+            self.edge(c, second, waiter)
+            self.finish(second)
+            self.assertEqual(waiter.result(timeout=5), [(10,)])
+            self.final(INITIAL)
+
     def test_row_xid_order(self):
         # A locks row 1 first. B can already have an XID from another row.
         a, b, c = self.a, self.b, self.c

@@ -1,6 +1,6 @@
 # トランザクション競合の再現手順
 
-[既存の分離レベル・ロック行列](../formal/postgres/isolation.py)を補う、PostgreSQL 18.7 の固定スケジュール43本です。[AEL の合格条件](../.ael/contention.k)と[実行する SQL](../formal/postgres/contention.py)を対応させています。
+[既存の分離レベル・ロック行列](../formal/postgres/isolation.py)を補う、PostgreSQL 18.7 の固定スケジュール44本です。[AEL の合格条件](../.ael/contention.k)と[実行する SQL](../formal/postgres/contention.py)を対応させています。
 
 ## 読み方
 
@@ -26,6 +26,7 @@
 | `compatible_row_reader` | A の FOR KEY SHARE に対して B が FOR UPDATE を待っていても、C の FOR SHARE は NOWAIT、SKIP LOCKED、通常のいずれでも 10 を取得します。C が表の ACCESS SHARE を持ち D が ACCESS EXCLUSIVE を待つ場合も確認します。 |
 | `first_conflicting_xid` | A と B が行1を SHARE で持ち、B は行2で C を待ちます。C が行1を要求すると待ち先は A だけです。B を取り消すと循環は起きず、先に A を終了すると B と C の一方だけが `40P01` を受けます。 |
 | `row_xid_order` | 行1で共存できる A、B の6組と、片方以上に競合する C の要求を組み合わせた13通りを検査します。A が先に行1を取得する順に固定し、B が事前に行2をロックする場合も加えた計26通りで、C は競合する保持者のうち XID が先に割り当てられた側を待ちます。両方に競合すれば、その終了後にもう一方を待ちます。 |
+| `row_xid_survives_rollback` | B が別の行をロックして SAVEPOINT まで戻すと、行を解放しても最上位 XID は残ります。表の ROW SHARE だけを取得して戻す場合は XID が割り当てられず、後続の待ち先が逆になります。 |
 | `reversed_share_cycle` | B が行3をロックした後、行1を A、B の順に SHARE で取得します。B が行2で C を待つと、行1を更新する C は B を待ち、A が SHARE を保持したまま B、C の一方が `40P01` を受けます。B の中断時は C が改めて A を待ちます。 |
 | `released_row_relock` | 内側の行ロックを RELEASE して外側で再取得する16組に、競合するロック要求を組み合わせた50通りと非キー更新15通りを検査します。弱い6組と同等4組では B が最上位 XID を待ち、外側の ROLLBACK TO 後も待つ間に C の新規 FOR UPDATE NOWAIT は通ります。強い6組では B が外側のサブトランザクションを待ち、ROLLBACK TO で再開します。 |
 | `released_row_modes` | 行ロックの競合10組それぞれで、内側の RELEASE 後に待ち始めた B が外側の ROLLBACK TO を越えて A の最上位 XID を待つことを確認します。 |
