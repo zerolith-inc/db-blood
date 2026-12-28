@@ -132,6 +132,6 @@ nix develop -c tools/verify quick
 
 ## M5 の分岐と DDL を実装する前の検証
 
-`nix develop -c python3 -I formal/postgres/direct_sql.py` で、[デモ](phase-1.md)の親子に対する[66件の Query と期待値](../formal/postgres/direct_sql.jsonl)を PostgreSQL 18.7 で再現します。`fork` の行ではその文の直前に親を複製します。`index` を指定した26文では全件走査と指定索引の実行計画を確認し、結果・列情報を同じ期待値と比較します。デモの3文を1件の Query として送り、途中で失敗した場合の DDL の取り消しも検査します。主キー重複・NOT NULL 違反・失敗後の文について SQLSTATE と取引状態を確認します。
+`nix develop -c python3 -I formal/postgres/direct_sql.py` で、[デモ](phase-1.md)の親子に対する[73件の Query と期待値](../formal/postgres/direct_sql.jsonl)を PostgreSQL 18.7 で再現します。`fork` の行ではその文の直前に親を複製します。`index` を指定した29文では全件走査と指定索引の実行計画を確認し、結果・列情報を同じ期待値と比較します。同じラベルの2行が別々に読め、片方の削除と取り消しで見える行が変わることを確認します。デモの3文を1件の Query として送り、途中で失敗した場合の DDL の取り消しも検査します。主キー重複・NOT NULL 違反・失敗後の文について SQLSTATE と取引状態を確認します。
 
-[比較器](../formal/postgres/direct_sql.py)は親子の取り違え、削除した行の復活、片方の経路だけに残った古い行、取り消した列の残存、親子の列名の混同、ROLLBACK の差し替えなど16件の誤りを検出します。ここでは親の複製に PostgreSQL の TEMPLATE を使います。製品の分岐時の転送量や復旧の保証は、Blood で測る必要があります。
+[比較器](../formal/postgres/direct_sql.py)は親子の取り違え、削除した行の復活、片方の経路だけに残った古い行、取り消した列の残存、親子の列名の混同、ROLLBACK の差し替え、非一意索引の一意化など17件の誤りを検出します。ここでは親の複製に PostgreSQL の TEMPLATE を使います。製品の分岐時の転送量や復旧の保証は、Blood で測る必要があります。

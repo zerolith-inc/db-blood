@@ -23,7 +23,7 @@ def check_schedule(cases):
     # Pin only the reviewed inputs, including Query boundaries and fork points.
     # PostgreSQL independently checks every expected response below.
     inputs = [[c["branch"], c.get("fork"), c.get("index"), c["sql"]] for c in cases]
-    if compat["digest"](inputs) != "dd6e8845200ec122ace6a552a5fc6e01424189a484e73c39df015e1ff85c54da":
+    if compat["digest"](inputs) != "ce8a6c5e939725d922b770649da6bebf003239f9225d183fe02a030309c2cbb5":
         raise ValueError("changed M5 direct SQL schedule")
 
 
@@ -88,6 +88,16 @@ def controls(conns, cases):
 
     reject(parent, read(trial, parent), "aliased branches")
     main = conns["main"]
+    # A unique index can pass every lookup with at most one matching row.
+    update, = [c for c in cases if c["sql"] == "UPDATE items SET label = 'keep' WHERE id = 1"]
+    with main.transaction(force_rollback=True):
+        main.execute("DROP INDEX items_label")
+        main.execute("CREATE UNIQUE INDEX items_label ON items(label)")
+        conflict = read(main, update)
+        if conflict["results"][0].get("error") != "23505":
+            raise AssertionError(conflict)
+        reject(update, conflict, "unique secondary index")
+
     main.execute("UPDATE items SET label = 'draft' WHERE id = 2")
     reject(parent, read(main, parent), "child draft leaked to parent")
 
@@ -182,8 +192,8 @@ def replay(dsn):
             actual = read(conns[branch], case)
             check(case, actual, f"{CORPUS.name}:{line} {branch}")
             scans += sum(path in actual for path in ("Seq Scan", "Index Scan"))
-        if scans != 52:
-            raise AssertionError(f"expected 26 paired scans, observed {scans} scans")
+        if scans != 58:
+            raise AssertionError(f"expected 29 paired scans, observed {scans} scans")
         detected = controls(conns, cases)
     print(f"{CORPUS.name}: matched {len(cases)} simple Query messages, "
           f"{scans} scans and {detected} negative controls on PostgreSQL 18.7.")
