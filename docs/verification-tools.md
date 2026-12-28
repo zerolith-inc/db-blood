@@ -1,50 +1,50 @@
-# 何を、どの方法で確かめるか
+# Choosing verification methods
 
-同じ役割の候補は、①保存した誤実装を検出できるか、②実際に出荷するコードを直接検査できるか、③失敗を小さくして再現できるか、④固定と保守の手間、の順で選びます。新しい手法を足すときは、既存の手法が見逃す例か、その手法だけが保証する範囲を示します。[AELの選定基準](../.ael/evidence.k)に記載しています。
+When several tools serve the same purpose, evaluate them in this order. Can they detect the faulty implementations we keep as test cases? Can they check the code we ship directly? Can they minimize and reproduce failures? How much work do they take to pin and maintain? When adding a method, show a case the existing methods miss or a guarantee only the new method provides. See the [AEL selection criteria](../.ael/evidence.k).
 
-[実装を始める条件と複合ケース](preflight.md)に、各方法でどの誤りを検出するかと、今回の実行結果の見方をまとめています。
+The [preflight guide and combined cases](preflight.md) explain which errors each method detects and how to read the results of a run.
 
-## Bloodで直接確かめること
+## Direct checks in Blood
 
-[参照関数](../visibility.blood)の入力は分岐時点の値と子の変更です。値がない場合と明示削除を区別します。たとえば親の値が255で子が削除した場合、親の値を返す実装は失敗です。親を後から書き換えても子の値は変わりません。
+The [reference function](../visibility.blood) takes the value at the fork point and the child's change. It distinguishes an absent value from an explicit deletion. For example, if the parent's value is 255 and the child deletes it, an implementation that returns the parent's value fails. Later writes to the parent leave the child's value unchanged.
 
-- 通常の開発では `nix develop -c tools/verify blood` を実行します。VM、ネイティブ、全256バイトの試験に加え、リリースビルドが出す12件をLeanの正解と1行ずつ照合します。
-- `tools/verify kv` は[ローカルKV](local-kv.md)の書き込みと復旧を実プロセスで中断し、版ごとの全件走査と破損時の起動拒否を確認します。`tools/verify blood` にも含まれます。
-- `tools/verify stress` はVMの `std.Tape` で1件32操作の履歴を1万件生成し、操作ごとに全コピーした場合と比較します。生成試験はVM限定です。失敗時は `target/evidence/blood-fuzz.json` に出る再実行情報を使います。
-- ネイティブの固定試験はguard、ASan、TSan、UBSanでも実行します。UBSanは対象のCコードに限られます。現段階の試験にはサーバーの並行処理がなく、TSanが通っても競合の有無は判断できません。
+- For routine development, run `nix develop -c tools/verify blood`. It runs VM and native tests, covers all 256 byte values, and compares each of the 12 lines of release build output with Lean's expected results.
+- `tools/verify kv` interrupts writes and recovery in a real [local KV](local-kv.md) process, checks full scans at each version, and verifies that the store refuses to open corrupted data. It also runs as part of `tools/verify blood`.
+- `tools/verify stress` uses `std.Tape` in the VM to generate 10,000 histories of 32 operations each. After each operation it compares the result with a full copy. These generated tests run only in the VM. On failure, use the replay details in `target/evidence/blood-fuzz.json`.
+- The fixed native tests also run under guard, ASan, TSan, and UBSan. UBSan covers only the C code under test. The current tests do not exercise server concurrency, so a passing TSan run cannot rule out races.
 
-### ローカルKVの実装と仕様を照合する
+### Checking the local KV implementation against the specification
 
-`nix develop -c tools/verify kv` で次の3つを実行します。従来の破損・切断試験も同じコマンドに含みます。
+`nix develop -c tools/verify kv` runs three checks alongside the existing corruption and truncation tests.
 
-1. [KVTrace](../formal/KVTrace.tla) が、[2種類の更新](local-kv.md)と6か所の停止点または正常終了を2回組み合わせます。[試験用プロセス](../kvcheck.blood)を196通りすべてで実行し、各履歴の最後に2回開き直します。版ごとに辞書全体をコピーして作った期待値と走査結果を比較し、削除済みのキーを含め点読み取りも調べます。[記録したイベント](../target/evidence/kv-traces.json)をTLCに戻し、非公開の索引への再生、復旧同期、オープン完了、追記、同期、公開、書き込み関数の復帰を照合します。公開前の復帰、同期の欠落、再生の過不足、再起動の欠落、最後のオープン未完了の6例を拒否します。ここでの `ack` はローカル関数の復帰です。SIGKILL後もOSのページキャッシュは残ります。
-2. [SimDisk試験](../pkg/commit/simulation_tests.blood)はネイティブ版のStoreで、2回の書き込みそれぞれについて7か所のI/Oの前後を中断します。各回の復旧中にも同期を中断します。上の実プロセス試験とは別の196通りを初回と再生2回で比較します。同期完了前は書かれたバイトを維持し、完了後は模擬ディスクをクラッシュさせます。未追記、旧headのまま完全なWALが残る、新headまで残る、の3種類を2回分組み合わせた全9組への到達を要求します。障害解除後は新しい更新の成功と再起動後の全版も検査します。
-3. [Leanの証明](../formal/IndexLookup.lean)では、1キーの履歴が版の昇順で長さが64ビットに収まると仮定します。64ビットのマスク演算を含む二分探索が指定版以下の最後の変更を選ぶこと、削除後に古い値を返さないことを示します。[検査スクリプト](../tools/index-lookup)は手でLeanに移したBloodの2関数の定義変更を検出します。変更時には両者を再確認します。[リリース版の比較](../pkg/storage/lookup_tests.blood)は8種類の履歴と12時点です。翻訳の正しさ、コンパイラ、書き込み側が常に昇順を守ること、トランザクション分離は証明の範囲外です。
+1. [KVTrace](../formal/KVTrace.tla) generates two-step histories. Each step combines one of [two updates](local-kv.md) with one of six stop points or normal completion. The [test process](../kvcheck.blood) runs all 196 combinations and reopens the store twice at the end of each history. At every version, the test compares scans with expected results from a full copy of the dictionary and checks point reads, including deleted keys. It feeds the [recorded events](../target/evidence/kv-traces.json) back into TLC to check replay into an unpublished index, sync during recovery, completion of open, append, sync, publication, and return from the write function. TLC rejects six cases involving return before publication, a missing sync, too few or too many replay events, a missing restart, or an incomplete final open. Here `ack` means the local function returned. The OS page cache survives SIGKILL.
+2. The [SimDisk test](../pkg/commit/simulation_tests.blood) interrupts the native Store before and after each of seven I/O operations on each of two writes. It also interrupts sync during each recovery. These 196 combinations are distinct from the ones in the process test above. For each combination, the test compares the initial run with two replays. Before sync completes, the test preserves the bytes already written. Once sync completes, it crashes the simulated disk. Each write can leave three states — no append, a complete WAL with the old head, or a surviving new head. The test must reach all nine pairs of states across the two writes. Once the fault clears, it checks that a new update succeeds and verifies all versions after restart.
+3. The [Lean proof](../formal/IndexLookup.lean) assumes a single key's history is in ascending version order and its length fits in 64 bits. It shows that binary search, including its 64-bit mask operations, selects the last change at or before the requested version and never returns an old value after deletion. A [script](../tools/index-lookup) detects changes to the definitions of the two Blood functions manually translated into Lean. Review both versions whenever they change. The [release build comparison](../pkg/storage/lookup_tests.blood) covers eight histories and 12 points in time. The proof excludes the correctness of the translation and compiler, whether writers always preserve ascending order, and transaction isolation.
 
-### 3台で履歴の判定器を試す
+### Testing the history checker on three servers
 
-`nix develop -c python3 -I formal/replicas.py` は一時ディレクトリ内にPostgreSQL 18.7を3台起動し、専用のUnixソケットで接続します。待機系1台の停止中に値1を同期書き込みし、その復帰後にWAL再生を一時停止して値2を書きます。同期したもう1台を主系の停止後に昇格させます。[単一キーの実時間順検査](../formal/register.py)が読み取り列 `1, 2, 2` を受理し、再生を止めた待機系から観測した古い値を挟む `1, 2, 1, 2` を拒否することを確認します。待機系の遅延自体はPostgreSQLで許される挙動です。
+`nix develop -c python3 -I formal/replicas.py` starts three PostgreSQL 18.7 servers in a temporary directory and connects through dedicated Unix sockets. With one standby down, it synchronously writes 1. Once that standby returns, it pauses WAL replay there and writes 2. It then stops the primary and promotes the other, synchronized standby. The [single-key real-time ordering check](../formal/register.py) must accept the read sequence `1, 2, 2` and reject `1, 2, 1, 2`, which includes the stale value observed on the paused standby. PostgreSQL itself permits standby lag.
 
-M3ではブランチとGCの操作列を全件コピーと照合し、M4では未確定変更や文ごとの読み取り時点を検証します。M7ではBloodの実レプリカで分断、リーダー交代、応答喪失、復帰後の進行を検査します。これらの合否は[検証契約](../.ael/simulation.k)に従い別々に扱います。
+M3 compares sequences of branch and GC operations with full copies. M4 checks uncommitted changes and the snapshot each statement reads. M7 tests partitions, leader changes, lost responses, and progress after recovery on real Blood replicas. The [verification contract](../.ael/simulation.k) assigns separate verdicts to these checks.
 
-## 異なる失敗を狙う独立検証
+## Independent checks for different failure modes
 
-| 対象 | 方法と判定 | 残る境界 |
+| Area | Method and acceptance criteria | Limits |
 | --- | --- | --- |
-| 値の法則と容量上限 | Leanで純粋な法則を証明します。Z3で64ビットの加算が周回して誤許可する例を探し、残量から引く判定と整数上の判定の不一致がないことを確認します。 | Bloodの演算や変換の実装 |
-| 順序と権限 | TLCで有限状態を列挙し、[Apalache](apalache.md)で4モデルの同じ述語を記号的に探索します。各モデルの誤った遷移も検出させます。Alloyでマスクと祖先の関係を検査します。 | 探索範囲外の状態、実ノードの進行性 |
-| 分岐・履歴回収 | Hypothesisで最大200件の操作列を生成し、保持・削除・復元後の読み取りを全コピーと照合します。失敗した操作列を縮小します。 | Pythonの参照モデルが対象 |
-| 復旧 | [ファイル試験](../formal/replay.py)で書き込み、同期、公開、応答の13地点でプロセスを止めます。TLCで履歴を再生し、不正な履歴3種類も拒否します。 | OSキャッシュが残るプロセス停止。電源断と製品WALは別途試験します。 |
-| SQL | PostgreSQL 18.7の上流回帰試験10本の出力全体、固定したSQL・通信・ORMの結果、[SQLancer](sqlancer.md)の異なる評価方法で得た行数を調べます。生成64試行中32件を照合し、除外32件も保存します。 | Bloodサーバーとの比較は実装後 |
-| 分離レベル | [Elle](elle.md)で5件の履歴を判定します。スナップショット分離で許され、直列化可能性に反する履歴を区別します。 | 実レプリカへの障害注入と履歴採取 |
-| 長時間の整合性 | 週次CIは使い捨てのPostgreSQLに4接続、毎秒100件を目標に1時間負荷をかけます。再起動後に件数・口座ごとの残高・合計を履歴と照合します。 | 製品の性能や耐久性を評価するには製品での測定が必要です。 |
+| Value semantics and capacity limits | Lean proves pure laws. Z3 finds an example where 64-bit addition wraps and wrongly permits an operation, then checks that a subtraction-based test against remaining capacity agrees with integer arithmetic. | Blood's implementation of arithmetic and conversions needs separate checks. |
+| Ordering and permissions | TLC enumerates finite states. [Apalache](apalache.md) explores the same predicates symbolically in four models. The checks must detect a faulty transition in each model. Alloy checks the relationship between masks and ancestors. | States beyond the search bounds and liveness on real nodes are outside scope. |
+| Branching and history reclamation | Hypothesis generates up to 200 operation sequences, checks reads after retention, deletion, and restore against full copies, and shrinks failing sequences. | Covers the Python reference model. |
+| Recovery | The [file test](../formal/replay.py) stops the process at 13 points during writes, sync, publication, and acknowledgment. TLC replays the histories and must reject three kinds of invalid history. | The OS cache survives process termination. Power loss and the product WAL need separate tests. |
+| SQL | Check the full output of 10 upstream PostgreSQL 18.7 regression tests, fixed SQL, protocol, and ORM results, and row counts from different [SQLancer](sqlancer.md) evaluation methods. Compare 32 of 64 generated trials and save the 32 excluded trials as well. | Comparison with the Blood server follows implementation. |
+| Isolation levels | [Elle](elle.md) evaluates five histories and distinguishes a history allowed by snapshot isolation that violates serializability. | Fault injection and history collection on real replicas remain to be done. |
+| Long-running consistency | Weekly CI runs a one-hour workload against a disposable PostgreSQL instance using four connections and targeting 100 operations per second. After restart, it checks counts, per-account balances, and the total against the history. | Evaluating product performance and durability requires measurements on the product. |
 
-[別環境のRust試験](../verification/rust/README.md)は、参照関数の機械検証や並行スケジュールの探索など、Rustの実装に限定して使います。Bloodのリリース合否をこれだけで判断しません。
+The [Rust tests in a separate environment](../verification/rust/README.md) cover only Rust implementations, including machine verification of reference functions and exploration of concurrent schedules. A Blood release requires additional evidence.
 
-## 検証自体の変更
+## Changes to verification
 
-CIではベース版の `tools/evidence` でAELの結び付け、既存のSQL試験の呼び出し、固定入力、TLCの設定を照合します。現在版で実行件数の下限と、検証器が誤りを拒否できることも確かめます。
+CI uses the base revision's `tools/evidence` to check AEL bindings, calls to existing SQL tests, fixed inputs, and TLC settings. On the current revision it also checks minimum execution counts and the verifiers' ability to reject errors.
 
-Bloodの変更時は両方の版でテストを実行し、テスト名・宣言ハッシュ・実行件数を照合します。テストから呼ぶ関数の本体はテスト宣言のハッシュに含まれないため、`*_tests.blood` に定義した関数も `blood map` で列挙し、名前と `blood show` の宣言ハッシュを比較します。たとえば [`check_snapshot`](../pkg/storage/index_tests.blood) から上限付き範囲の検査を削除すると、AELのピンを更新しても失敗します。テスト用の関数はこの命名規則のファイルに置き、内部APIの変更に伴う検証内容の変更は別途レビューします。
+For Blood changes, CI runs the tests on both revisions and compares test names, declaration hashes, and execution counts. Test declaration hashes exclude the bodies of functions called by the tests. CI therefore also uses `blood map` to enumerate functions defined in `*_tests.blood` files and compares their names and the declaration hashes from `blood show`. For example, removing the bounded range check from [`check_snapshot`](../pkg/storage/index_tests.blood) fails CI even if the AEL pins are updated. Keep test helpers in files that follow this naming convention. Review changes to verification prompted by internal API changes separately.
 
-モデル自体の意味変更やCIの書き換えには別のレビューが必要です。製品の未検証項目は `ael vet` と[Phase 1の合格条件](../.ael/phase1.k)で確認できます。
+Changes to model semantics or rewrites of CI require separate review. Use `ael vet` and the [Phase 1 acceptance criteria](../.ael/phase1.k) to identify product behavior that still needs verification.

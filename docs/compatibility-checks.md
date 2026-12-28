@@ -1,39 +1,39 @@
-# PostgreSQLとの比較手順
+# Comparing results with PostgreSQL
 
-`nix develop -c tools/verify compat` は一時ディレクトリに独立したPostgreSQL 18.7を2台起動します。通常のCIにも含めます。どちらも外部ネットワークを待ち受けません。ロールを作成するケースがあるためクラスタを分けます。この実行は比較器の校正で、製品のSQL互換性は未判定です。
+`nix develop -c tools/verify compat` starts two independent PostgreSQL 18.7 servers in a temporary directory. The regular CI run includes this check. Neither server listens on an external network. Each has its own cluster because some cases create roles. This run calibrates the comparator. Product SQL compatibility remains to be assessed.
 
-## M3の実装で確認できること
+## What M3 verifies
 
-[ローカルKVの実プロセスとPostgreSQL](../formal/postgres/branch_rows.py)に14段階の操作を行い、毎回開き直した全ブランチのキーと値をバイト単位で比較します。PostgreSQL側では分岐と保存のたびに別表へ全件コピーします。確認できるのは論理行の一致です。SQLの解釈と通信はM6のサーバーで別に検査します。[障害時の繰り返し検証](native-probe.md)は `tools/verify branches` で実行します。
+A [14-step sequence on the local KV process and PostgreSQL](../formal/postgres/branch_rows.py) reopens every branch after each step and compares keys and values byte for byte. At each fork or snapshot, PostgreSQL copies all rows into a separate table. This establishes agreement on logical rows. M6 tests SQL semantics and the wire protocol separately against the server. Run `tools/verify branches` for [repeated fault tests](native-probe.md).
 
-## 比較するもの
+## What the checks compare
 
-- [既存の5ファイル](../formal/postgres/queries.py)を各ファイル1接続で順に再生します。761メッセージそれぞれについて、基準側が保存済みの応答と一致することを先に確認します。もう一方の応答を、列型・型修飾子、SQL NULL、タグ、SQLSTATE、診断、取引状態を含めて比較します。重複行を片側だけに入れて検出を確認します。
-- [本家の回帰15本と並行実行4本](../formal/postgres/upstream.py)を pg_regress と pg_isolation_regress で実行します。基準側は本家の期待値、比較側は同じ入力で得た実測出力と照合します。テスト用拡張に依存しない範囲を選び、通常の初期データは本家 test_setup.sql の該当区間を使います。
-- 両方で、拡張問い合わせ5件、ポータル18件、COPYなど7件、[5種類のORM](orm-reference.md)の移行・整合性・再接続を検査します。基準専用のSQLログ照合は従来どおり `tools/postgres` が実行します。
-- Nixで固定したPsycopgの test_transaction.py は84件を実行します。上流が適用対象外とするパイプライン1件は名前と理由を別に記録します。Django本家のAtomicTests 21件と、Flatpagesアプリのビュー11件も実行します。追加のスキップ、失敗、件数変化はレビューが必要です。
+- Replay the [five existing files](../formal/postgres/queries.py) in order, with one connection per file. For each of the 761 messages, first verify that the reference server matches the saved response. Compare the other server's response, including column types, type modifiers, SQL NULLs, command tags, SQLSTATE, diagnostics, and transaction status. Introduce a duplicate row on just one side to confirm the comparator detects it.
+- Run [15 upstream regression tests and four isolation tests](../formal/postgres/upstream.py) with pg_regress and pg_isolation_regress. Check the reference server against upstream expectations, then check the other server against the observed reference output for the same inputs. The selection avoids dependencies on test extensions and uses the relevant sections of upstream test_setup.sql for standard seed data.
+- On both servers, run five extended query cases, 18 portal cases, and seven cases covering COPY and related operations. Check migrations, integrity, and reconnection for [five ORMs](orm-reference.md). `tools/postgres` continues to compare SQL logs on the reference server alone.
+- Run 84 cases from test_transaction.py in the Nix-pinned version of Psycopg. Record the name and reason separately for one pipeline case that upstream marks as inapplicable. Also run 21 upstream Django AtomicTests and 11 view tests from the Flatpages app. Any additional skips, failures, or changes in case counts require review.
 
-## 結果の見方
+## Reading the results
 
-[比較器](../formal/postgres/compat.py)は `target/evidence/compat.json` にリビジョン、実行モード、個別の判定、差分とスイート別の結果を出します。失敗で中断した後続の検査は未実行です。入力を再現するときは対象ファイルの先頭からその行までを同じ接続で実行します。校正と候補試験の結果は実行ごとに置き換わります。CIでは実行ごとに保存します。
+The [comparator](../formal/postgres/compat.py) writes the revision, run mode, individual verdicts, differences, and suite results to `target/evidence/compat.json`. If a failure interrupts the run, later checks remain unexecuted. To reproduce an input, run the file from the start through the relevant line on one connection. Each calibration or candidate run replaces the previous results. CI saves the results of each run separately.
 
-候補試験は `nix develop -c tools/verify compat /絶対パス/起動プログラム` で実行します。プログラムは唯一の引数で渡された空の一時ディレクトリ内に新規DBとUnixソケット `.s.PGSQL.5432` を用意し、フォアグラウンドで動作してSIGTERMで終了します。postgresユーザー・同名DB、UTF-8、Cロケール、UTC、ISO YMD、IntervalStyle postgres、ローカル信頼接続を使用します。ロールとDBを作成するため、既存のDBに転送しないでください。実行時に起動プログラムのハッシュを記録します。任意のプログラムを渡せるため、この試験単独ではPhase 1の製品合格にしません。
+To test a candidate, run `nix develop -c tools/verify compat /absolute/path/to/launcher`. The launcher receives an empty temporary directory as its only argument. It must create a fresh database and a Unix socket named `.s.PGSQL.5432` there, run in the foreground, and exit on SIGTERM. Use the postgres user and a database of the same name, UTF-8, the C locale, UTC, ISO YMD, IntervalStyle postgres, and local trust authentication. The tests create roles and databases, so never forward connections to an existing database. The run records the launcher's hash. Because the launcher can be any program, this test alone cannot establish Phase 1 product acceptance.
 
-既知の差分は[承認リスト](../formal/postgres/known.json)で管理します。承認されたケースIDに限り、基準・候補の順に並べた応答ペアの `digest` が一致した場合に `known` と判定します。新規差分・差分内容の変化・ケース消失で失敗します。解消時は `improved` と記録し、例外を削除してから合格させます。実行中に基準も承認リストも更新しません。
+The [allowlist](../formal/postgres/known.json) records approved differences. The comparator reports `known` only for an approved case ID whose ordered pair of responses (reference first, candidate second) matches the recorded `digest`. A new difference, a change to an existing difference, or a missing case fails the run. A resolved difference is marked `improved` and the exception must be removed before the run can pass. The run never updates the reference or the allowlist.
 
-## 形式仕様と実行結果の照合
+## Comparing formal specifications with execution results
 
-[式の比較](../formal/postgres/expressions_probe.py)では、型の組み合わせから代入を除いた4,420件と境界例4件の応答を照合します。関数 `compare_components` はSQLを受け取り [observe](../formal/postgres/queries.py) と同じ形の応答を返す関数を2つ取ります。M5では片方をエンジンに接続できます。
+The [expression probe](../formal/postgres/expressions_probe.py) compares responses for 4,420 type combinations excluding assignments, plus four boundary cases. The `compare_components` function takes two functions that each accept SQL and return a response in the same format as [observe](../formal/postgres/queries.py). In M5, one of these functions can call the engine directly.
 
-さらにseed 1807で64個の述語を生成します。NULLと重複を含む7行で、TRUE・FALSE・UNKNOWNへの分割（TLP）、指定行を含む条件（PQS）、真の個数（NoREC）、SELECT・UPDATE・DELETEの対象行と最終状態（DQE）、部分式の定数化（CODDTest）、実行した全件走査と索引走査（DQP）を検査します。DQPの観測にはPostgreSQLの設定とJSON実行計画が必要です。[Leanの証明](../formal/Rewrite.lean)は有限リスト上の全域的な述語に対する分割と計数を扱います。評価順や副作用、実装コードの正当性は範囲外です。
+The probe also generates 64 predicates with seed 1807. On seven rows containing NULLs and duplicates, it checks partitioning into TRUE, FALSE, and UNKNOWN (TLP), predicates that include a chosen row (PQS), counts of true results (NoREC), affected rows and final state for SELECT, UPDATE, and DELETE (DQE), replacement of subexpressions with constants (CODDTest), and actual full scans and index scans (DQP). Observing DQP requires PostgreSQL settings and JSON execution plans. The [Lean proof](../formal/Rewrite.lean) covers partitioning and counting for total predicates over finite lists. Evaluation order, side effects, and correctness of the implementation are outside its scope.
 
-[TxProbe](../formal/TxProbe.tla)から4分離レベル・1キー・2取引の160通りを生成します。[実行器](../formal/postgres/tx_probe.py)はSAVEPOINTの解放と巻き戻し、確定と中止、更新とロック読み取りを実行します。64通りでは観測接続が実際の待ち先を確認してから処理を進めます。各文で見える値を独立に再構成し、TLCの履歴と両サーバーの応答に照らします。未確定読み取り、再評価や巻き戻しの誤り、逆向きの待機を含む8履歴を拒否します。複数キーの競合やデッドロックは既存の[別の試験](transaction-schedules.md)で扱います。
+[TxProbe](../formal/TxProbe.tla) generates 160 schedules across four isolation levels, one key, and two transactions. The [runner](../formal/postgres/tx_probe.py) releases and rolls back to savepoints, commits and aborts transactions, updates rows, and performs locking reads. In 64 schedules, an observer connection confirms which transaction is actually blocking progress before the next step runs. The runner independently reconstructs the values visible to each statement and checks them against the TLC history and both servers' responses. It rejects eight histories covering dirty reads, incorrect rechecks or rollbacks, and reversed wait dependencies. [Separate tests](transaction-schedules.md) cover multi-key contention and deadlocks.
 
-失敗後は次のコマンドで個別に再現できます。候補があれば `compat` の直後に起動プログラムを指定します。再現だけの実行は通常の校正の代わりになりません。
+Use these commands to reproduce individual failures. To include a candidate, insert its launcher immediately after `compat`. Run the regular calibration separately even if replay succeeds.
 
 ```sh
 nix develop -c tools/verify compat --replay expressions target/evidence/expressions-failure.json
 nix develop -c tools/verify compat --replay tx target/evidence/tx-probe.json
 ```
 
-生成した式はHypothesisで縮約します。再現を確認した `tree` と `pivot` は[固定回帰集](../formal/vectors/rewrite_regressions.jsonl)に追加し、次回以降は生成に先立って照合します。取引履歴は保存された分離レベルと手順を使い、TLCから期待値を作り直します。
+Hypothesis shrinks the generated expressions. Once a failure reproduces, add its `tree` and `pivot` to the [fixed regression suite](../formal/vectors/rewrite_regressions.jsonl). Future runs check these cases before generating new ones. For transaction histories, the runner uses the saved isolation level and steps to regenerate expected results from TLC.
