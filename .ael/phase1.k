@@ -1,5 +1,6 @@
 import ael
 import ael.ref
+import ael.impl
 
 ael.Requirement("phase_one") {
     title = "Phase 1 release scope"
@@ -145,4 +146,11 @@ ael.Flow("phase_one_acceptance") {
     ]
     satisfies = [ref.requirement("phase_one")]
     preserves = [ref.invariant("evidence_integrity")]
+}
+
+impl.Bind(ref.flow("retained_fork_recovery")) {
+    verified_by = [
+        impl.file("formal/postgres/direct_sql.jsonl", purpose = "Freeze SQL, rows, metadata, tags and transaction states for the initial fork, divergent edits and rolled back DDL."),
+        impl.file("formal/postgres/direct_sql.py", purpose = "Use a PostgreSQL template copy as the logical fork and compare actual index and sequential plans. This does not establish fork cost, retention or Blood recovery.")
+    ]
 }
