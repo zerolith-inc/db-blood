@@ -145,3 +145,11 @@ nix develop -c tools/verify quick
 `nix develop -c tools/verify branches` では[SQLを実行するプロセス](../sqlcheck.blood)を[7回強制終了](../formal/sql_process.py)します。チェックポイントの公開と回収、WALの一部書き込みと同期、応答、再生中に停止させます。復旧後の行、列、実際に走査したキー範囲に加え、主キーと二次索引の全エントリも照合します。チェックポイント後のWALだけにある変更を落とすと、DBを開けてもSQLの比較は失敗します。
 
 同じ行を再度書き込んで最終値だけが一致する場合も、親と子の確定版、WAL の確定件数と長さ、2回目の再起動後のヘッダーまで比較して二重公開を検出します。システム列を条件に使う検索と、システム索引に対する DDL の権限診断は、PostgreSQL との照合が残っています。
+
+## M6 のローカル接続
+
+`nix build` の後、`nix develop -c python3 -I formal/local_process.py result/bin/zerolith` で [Blood の実プロセス](../formal/local_process.py)を起動します。専用の一時ディレクトリと一時的な SCRAM 検証子を使います。管理者 `postgres` で IPv4 ループバックの `main` に接続し、[psql と Simple Query の期待値](../formal/postgres/local_server.py)および[分割・連続送信の応答](../formal/postgres/simple_frames.py)を照合します。
+
+別接続の未確定更新を読み取れないこと、行の待機後に確定・切断の結果を反映することを確認します。同じ保存先での二重起動は別ポートでも拒否します。通常停止と強制終了の両方で未確定行が消え、成功応答を受けた行は再起動後も残ります。停止後に保存先を破損させると再初期化を拒否します。
+
+この検査は管理API、ブランチ限定の資格情報、TLS、拡張問い合わせ、psql の表定義表示、9クライアントの全操作をカバーしません。PostgreSQL 同士で校正する互換性検査と製品での合否は区別します。

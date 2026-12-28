@@ -75,6 +75,31 @@ RULES = [
     ("BranchExpiry", 'cut /\\ reader # "running"', "cut", "Pinned"),
     ("BranchExpiry", 'reader # "running" /\\ ~descendant', 'reader # "running"', "Pinned"),
     ("BranchExpiry", 'IF cut THEN "A"', "IF cut THEN owner", "PinnedResult"),
+    ("SimpleWait", r"Terminate \/ NextProbe", "NextProbe", "DeferredOrder"),
+    ("SimpleWait", 'probe = "served" /\\ free > 1', 'probe = "served" /\\ free > 0', "Reserve"),
+    ("SimpleWait", r"~Pending /\ QueryStep", r"(~Pending \/ Full) /\ QueryStep", "DeferredOrder"),
+    ("SimpleWait", r"Observe \/ Reopen \/ Boundary", r"Reopen \/ Boundary", "DeferredOrder"),
+    ("SimpleWait", r"Observe \/ Reopen \/ Boundary", r"Observe \/ Boundary", "DeferredOrder"),
+    ("SimpleWait", "~Pending /\\ QueryStep", '(~Pending \\/ probe = "prior") /\\ QueryStep', "BoundaryOrder"),
+    ("SimpleWait", "Boundary \\/ Discard \\/ Accept", "Boundary \\/ Accept", "BoundaryOrder"),
+    ("SimpleWait", "~Pending /\\ QueryStep", '(~Pending \\/ probe = "recovered") /\\ QueryStep', "Priority"),
+    ("SimpleWait", "~Pending /\\ QueryStep", '(~Pending \\/ probe = "restored") /\\ QueryStep', "Priority"),
+    ("SimpleWait", "~Pending /\\ QueryStep", '(~Pending \\/ probe = "held") /\\ QueryStep', "Priority"),
+    ("SimpleWait", 'probe\' = "held" /\\ UNCHANGED free', 'probe\' = "held" /\\ free\' = 0', "Reserve"),
+    ("SimpleWait", "~Pending /\\ QueryStep", '(~Pending \\/ probe = "backlog") /\\ QueryStep', "Priority"),
+    ("SimpleWait", "~Pending /\\ QueryStep", '(~Pending \\/ probe = "behind") /\\ QueryStep', "Priority"),
+    ("SimpleWait", "~Pending /\\ QueryStep", '(~Pending \\/ probe = "ordinary") /\\ QueryStep', "Priority"),
+    ("SimpleWait", "IF free >= 2 THEN", "IF free >= 1 THEN", "Reserve"),
+    ("SimpleWait", "Classify == /\\ probe", "Classify == /\\ free > 1 /\\ probe", "Reserve"),
+    ("SimpleWait", "Classify \\/ Handoff", "Classify", "Service"),
+    ("SimpleWait", r"Pending /\ Cancel", r'Pending /\ (IF probe = "expired" THEN UNCHANGED query ELSE Cancel)', "Service"),
+    ("SimpleWait", 'Cancel == /\\ peer = "waiting"', 'Cancel == /\\ peer = "ready"', "Cancellable"),
+    ("SimpleWait", 'sent \\o <<"57014","failed">>', 'sent \\o <<"update","commit","idle">>', "Once"),
+    ("SimpleWait", "peer' = \"gone\"\n         /\\ locked' = FALSE",
+     "peer' = \"gone\"\n         /\\ UNCHANGED locked", "Once"),
+    ("SimpleWait", r"Leave == /\ ~half", r"Leave == /\ TRUE", "Once"),
+    ("SimpleWait", "sent' = sent /", "sent' = Append(sent, \"begin\") /", "Once"),
+    ("SimpleWait", "value' = value + 2", "value' = 2", "Once"),
     ("DropIndexOwner", r"held' = held \ {target}", "held' = held", "ReleaseOld"),
     ("DropIndexOwner", r'~(target = "u" /\ reader)', 'TRUE', "WaitForReader"),
     ("DropIndexOwner", "IF target = owner", "IF TRUE", "LockOwner"),
@@ -224,7 +249,7 @@ def reject_other_rules():
 
 
 if __name__ == "__main__":
-    if len(RULES) != 104 or len({r[0] for r in RULES}) != 21:
+    if len(RULES) != 128 or len({r[0] for r in RULES}) != 22:
         raise AssertionError("missing TLC mutation")
     for rule in RULES:
         reject_tla(*rule)
