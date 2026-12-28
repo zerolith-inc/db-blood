@@ -93,6 +93,58 @@ def parse_analysis(exchange, run, observer):
             dict(tag="SELECT 2", fields=FIELDS, rows=[["1", None], ["2", None]]))
 
 
+def rebind(exchange, observer):
+    execute(observer, "CREATE TABLE rebound(k bigint PRIMARY KEY, v text)", {"tag": "CREATE TABLE"})
+    execute(observer, "INSERT INTO rebound VALUES(1,NULL)", {"tag": "INSERT 0 1"})
+    sql = "SELECT * FROM rebound"
+    oid = execute(observer, sql, dict(tag="SELECT 1", fields=FIELDS, rows=[["1", None]])).ftable(0)
+    if not oid:
+        raise AssertionError("missing rebound origin")
+    parse, bind = wire["parse"]("", sql), wire["bind"]("", "")
+    statement, portal = (wire["describe"](kind, "") for kind in (b"S", b"P"))
+    run, sync = wire["execute"](""), wire["message"](b"S")
+    parsed, bound, params = wire["PARSED"], wire["BOUND"], wire["parameters"]()
+    idle, active = (b"Z", b"I"), (b"Z", b"T")
+    columns = frames["columns"](oid)
+    result = columns, wire["row"](b"1", None), wire["complete"]("SELECT 1")
+    missing = b"E", [b"C26000"]
+    stale = b"E", [b"C0A000"]
+
+    exchange(parse + sync, parsed, idle)
+    exchange(bind + portal + run + sync, bound, *result, idle)
+    exchange(portal + sync, (b"E", [b"C34000"]), idle)
+    for outputs in ([0], [0, 0]):
+        exchange(parse + wire["bind"]("", "", outputs=outputs) + portal + run + sync,
+                 parsed, bound, *result, idle)
+    exchange(wire["bind"]("", "", outputs=[0, 0, 0]) + run + sync, (b"E", [b"C08P01"]), idle)
+    exchange(statement + bind + portal + run + sync, params, columns, bound, *result, idle)
+
+    # An explicit Sync preserves the portal, even if a new Parse replaces its source.
+    exchange(wire["message"](b"Q", wire["string"]("BEGIN")), wire["complete"]("BEGIN"), active)
+    exchange(parse + statement + bind + sync, parsed, params, columns, bound, active)
+    exchange(wire["parse"]("", "DELETE FROM rebound") + statement + portal + run + sync,
+             parsed, params, wire["NO_DATA"], *result, active)
+    exchange(wire["bind"]("", "", outputs=[0, 0]) + portal + sync, bound, wire["NO_DATA"], active)
+    exchange(wire["message"](b"Q", wire["string"]("ROLLBACK")), wire["complete"]("ROLLBACK"), idle)
+    exchange(statement + sync, missing, idle)
+    exchange(parse + wire["parse"]("", "SELCT") + sync, parsed, (b"E", [b"C42601", b"P1"]), idle)
+    exchange(bind + sync, missing, idle)
+
+    exchange(parse + sync, parsed, idle)
+    execute(observer, "CREATE INDEX rebound_index ON rebound(k)", {"tag": "CREATE INDEX"})
+    exchange(bind + portal + run + sync, bound, *result, idle)
+    execute(observer, "ALTER TABLE rebound ADD COLUMN w text", {"tag": "ALTER TABLE"})
+    exchange(bind + portal + run + sync, stale, idle)
+    exchange(statement + sync, params, stale, idle)
+    exchange(bind + sync, stale, idle)
+    column = wire["column"]
+    current = wire["description"](column("k", 20, 8, table=oid, number=1),
+                                  column("v", 25, -1, table=oid, number=2),
+                                  column("w", 25, -1, table=oid, number=3))
+    exchange(parse + bind + portal + run + sync, parsed, bound, current,
+             wire["row"](b"1", None, None), wire["complete"]("SELECT 1"), idle)
+
+
 def transcript(conn, observer, oid):
     # Split Describe / Execute / Sync with Flush. Reading the next response
     # also detects a premature ReadyForQuery or duplicate RowDescription.
@@ -140,6 +192,7 @@ def transcript(conn, observer, oid):
         exchange(run(SELECT) + sync, parsed, bound, frames["columns"](oid),
                  row(b"1", None), row(b"2", b""), row(b"3", "猫".encode()), complete("SELECT 3"), idle)
         parse_analysis(exchange, run, observer)
+        rebind(exchange, observer)
         conn.finish()
         check("after Terminate", reader.read(1), b"")
 

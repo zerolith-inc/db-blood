@@ -61,6 +61,10 @@ ael.Flow("portal_cases") {
         "Execute an INSERT, then only Parse a SELECT with an unknown ORDER BY column. Require 42703 instead of ParseComplete, ReadyForQuery I at Sync, only the previously committed row on a second connection and successful reuse. Check invalid predicates, assignments and VALUES at Parse and repeat a failure inside BEGIN.",
         ael.Step(ref.component("postgres").operation("fetch_portal")) { action = "Fetch exactly the last row at the Execute limit. Require suspension and completion on the next Execute." },
         ael.Step(ref.component("postgres").operation("portal_lifetime")) { action = "Replace an unnamed statement with an empty simple query in a transaction. Check that its existing unnamed portal can resume." },
+        ael.Step(ref.component("postgres").operation("describe_binding")) { action = "After Parse and Sync, describe the unnamed statement and bind with zero, one or one text code per result. Compare a wrong count and retry, then CREATE INDEX and ADD COLUMN from another session. Check error timing and fresh fields after reparse." },
+        "For a SELECT with more than one result format code, require one per field or reject Bind with 08P01. Accept explicit text for every field. A command with NoData ignores the result count.",
+        "Revalidate the stored result type on Bind and on Describe statement for a row-producing query. If ADD COLUMN changes SELECT *, report 0A000 before BindComplete or after ParameterDescription and before RowDescription. Repeating Bind after Sync still fails until the result type is compatible or the statement is replaced.",
+        "Reuse the unnamed statement after implicit Sync, including after Bind failure. Keep a bound portal across explicit Sync and statement replacement. Clear the statement on Simple Query and failed replacement.",
         "Use libpq 18.7 exec_params with no parameters and unnamed text portals on the local SQL subset. Compare single-statement DDL, DML and SELECT with PostgreSQL. Flush before Execute and Sync separately. Check publication from a second connection and error recovery on the first.",
         "Describe the same statement and multiple portals with text, binary and mixed formats. Compare direct and computed columns, empty and NULL values, NoData and zero-field responses.",
         "Read rows 1,2,3 in batches 2+1 and 2+2, then with no limit. Read through Flush before sending another request. Check the final tag and absence of unsolicited descriptions or ReadyForQuery.",
@@ -75,6 +79,8 @@ impl.Bind(ref.flow("portal_cases")) {
     verified_by = [
         impl.file("formal/extended_process.py", purpose = "Compare libpq and exact unnamed portal frames through Flush and Sync on PostgreSQL and Blood."),
         impl.file("formal/postgres/portals.py", purpose = "Replay ordinary protocol 3.0 operations and compare ordered frames on the disposable PostgreSQL 18.7 socket."),
+        impl.file("formal/Rebind.tla", purpose = "Model an unnamed SELECT, implicit Sync and one committed column addition between cycles."),
+        impl.file("formal/Rebind.cfg", purpose = "Check statement retention, portal expiry and rejection of obsolete results at Bind."),
         impl.file("formal/Portals.tla", purpose = "Model two named SELECT portals, three rows, limits zero through four, explicit Sync and one savepoint level."),
         impl.file("formal/Portals.cfg", purpose = "Check row advancement, exact-limit suspension and portal lifetimes on successful operations.")
     ]
