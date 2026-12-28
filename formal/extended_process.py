@@ -654,6 +654,34 @@ def mixed_boundaries(exchange, observer, oid, reference):
             execute(observer, lookup, absent)
             exchange(run(lookup) + sync, parsed, bound, complete("SELECT 0"), idle)
 
+    # A complete Sync ends discard even when the body itself is invalid.
+    bad_sync = wire["message"](b"S", b"x")
+    invalid = (b"E", [b"C08P01"])
+    exchange(bad_sync + bad_sync, invalid, idle, invalid, idle)
+    exchange(run(insert) + flush, parsed, bound, complete("INSERT 0 1"))
+    exchange(bad_sync, invalid, idle)
+    execute(observer, lookup, absent)
+    exchange(bind + sync, bound, idle)
+    exchange(query("BEGIN"), complete("BEGIN"), active)
+    exchange(run(insert) + flush, parsed, bound, complete("INSERT 0 1"))
+    exchange(bad_sync, invalid, failed)
+    exchange(bind + flush, (b"E", [b"C25P02"]))
+    exchange(run("ROLLBACK") + bad_sync, invalid, failed)
+    exchange(run("ROLLBACK") + sync, parsed, bound, complete("ROLLBACK"), idle)
+    execute(observer, lookup, absent)
+
+    # Probe Bind first in a separate cycle. PostgreSQL's next Parse has
+    # its own failure mode, checked independently below.
+    exchange(run(insert) + flush, parsed, bound, complete("INSERT 0 1"))
+    switch = query("INSERT INTO cycles VALUES(5)") + sync
+    if reference:
+        exchange(switch, complete("INSERT 0 1"), active, idle)
+    else:
+        exchange(switch, (b"E", [b"C0A000"]), idle)
+    exchange(bind + sync, (b"E", [b"C26000"]), idle)
+    execute(observer, lookup, absent)
+    execute(observer, "SELECT * FROM cycles WHERE k=5", absent)
+
     # An implicit Execute needs Sync even after replacing its portal.
     for prefix, expected in [
         (run(insert), [parsed, bound, complete("INSERT 0 1")]),
