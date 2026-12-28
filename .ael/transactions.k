@@ -96,6 +96,7 @@ impl.Bind(ref.invariant("statement_view")) {
 
 impl.Bind(ref.invariant("atomic_batch")) {
     verified_by = [
+        impl.file("pkg/executor/origin_tests.blood", purpose = "Keep the OID allocator independent of transactional catalog changes across abort and restart."),
         impl.file("pkg/executor/publication_tests.blood", purpose = "Keep both parallel CREATE INDEX results after reopening, reject duplicate tables promptly and report branch retirement as rollback."),
         impl.file("pkg/transactions/allocation_tests.blood", purpose = "Keep private locator reservations disjoint from concurrent exclusive edits, including rollback and publication."),
         impl.file("pkg/executor/contention_tests.blood", purpose = "Compare SQL row waits, predicate rechecks, primary-key contention and reverse-order publication of distinct inserts through recovery."),
@@ -104,6 +105,8 @@ impl.Bind(ref.invariant("atomic_batch")) {
         impl.file("pkg/transactions/commit_tests.blood", purpose = "Cut a two-key transaction around WAL append and sync. Check fencing, refusal of a retry and two recoveries of the complete batch."),
         impl.file("formal/ForkRecovery.cfg", purpose = "Require atomic catalog, row and index publication in recovery."),
         impl.file("formal/ForkRecovery.tla", purpose = "行・DDL・索引をまとめて確定または破棄する。"),
+        impl.file("formal/AllocationOrder.tla", purpose = "Interleave two private locator or shared OID reservations with fixed row snapshots, statement retry, abort and reverse publication."),
+        impl.file("formal/AllocationOrder.cfg", purpose = "Check disjoint tickets, transactional locator publication, durable OIDs, stable retries and serializable locator dependencies."),
         impl.file("formal/Transaction.tla", purpose = "Check AtomicBatch across interleaved statement reads and writer steps."),
         impl.file("formal/Transaction.cfg", purpose = "Enable AtomicBatch during model checking.")
     ]
@@ -158,6 +161,8 @@ ael.Operation(ref.component("transactions"), "allocate") {
 
 impl.Bind(ref.invariant("serial_execution")) {
     verified_by = [
+        impl.file("formal/CounterRead.tla", purpose = "Compare serializable counter and range reads after independent publication, an intervening snapshot, external changes and compaction against complete history."),
+        impl.file("formal/CounterRead.cfg", purpose = "Reject cycles and lost conflicts without treating an isolated allocation as a concurrent change."),
         impl.file("pkg/transactions/allocation_tests.blood", purpose = "Prevent locator ordering from contradicting a serializable read of an absent row."),
         impl.file("pkg/transactions/conflict_tests.blood", purpose = "Keep dependencies from locking reads across rollback to savepoint."),
         impl.file("pkg/transactions/transactions_tests.blood", purpose = "Compare repeatable read with serializable writers after both scan an empty range."),

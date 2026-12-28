@@ -369,3 +369,343 @@ test "serializable existence checks include missing keys in the pinned view" {
         assert (try { let _ = e.commit_tx(b, 3)?; false } catch { Error.Serialization => true, _ => ? })
     }
 }
+
+@tag("native")
+test "shared allocation exhaustion cannot advance the sequence when its transaction commits" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+        let a = e.begin(0, .ReadCommitted, false)?
+        e.start(a, 1)?
+        assert e.reserve_shared(a, 1, [1], 3, 2)? == .None
+        e.end_statement(a)?
+        assert e.commit_tx(a, 2)? == .ReadOnly
+        let b = e.begin(0, .ReadCommitted, false)?
+        e.start(b, 3)?
+        assert e.reserve_shared(b, 3, [1], 2, 2)? == .Some(0)
+        e.abort(b)?
+        let c = e.begin(0, .ReadCommitted, true)?
+        e.start(c, 4)?
+        assert e.get(c, [1])? == .Some(counter_bytes(2))
+    }
+}
+
+@tag("native")
+test "serializable shared allocation does not conflict with its own row commit" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+        let a = e.begin(0, .Serializable, false)?
+        e.start(a, 1)?
+        assert e.reserve_shared(a, 1, [1], 1, 10)? == .Some(0)
+        put(mut e, a, 2, 20)?
+        e.end_statement(a)?
+        assert e.commit_tx(a, 2)? == .Published(2)
+        assert e.db.latest(0, [1])? == .Some(counter_bytes(1))
+        assert e.db.latest(0, [2])? == .Some([20])
+    }
+}
+
+@tag("native")
+test "repeatable read advances shared allocations across statements and preserves the fork cut on abort" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+        let a = e.begin(0, .RepeatableRead, false)?
+        e.start(a, 1)?
+        assert e.reserve_shared(a, 1, [1], 1, 10)? == .Some(0)
+        e.end_statement(a)?
+        let child = e.manage(2, .Fork { branch: 0, at: .Head, name: [1] })?
+        e.start(a, 3)?
+        assert e.reserve_shared(a, 3, [1], 1, 10)? == .Some(1)
+        e.abort(a)?
+        assert e.db.latest(0, [1])? == .Some(counter_bytes(2))
+        assert e.db.latest(child, [1])? == .Some(counter_bytes(1))
+    }
+}
+
+@tag("native")
+test "read-only allocations reject the statement before acquiring a counter lock" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+        let writer = e.begin(0, .ReadCommitted, false)?
+        e.start(writer, 1)?
+        assert e.lock(writer, [1], .Wait)? == .Locked(.None)
+        for shared in [true, false] {
+            let a = e.begin(0, .RepeatableRead, true)?
+            e.start(a, 1)?
+            let denied = try {
+                if shared { let _ = e.reserve_shared(a, 1, [1], 1, 10)? }
+                else { let _ = e.reserve_range(a, [1], 1)? }
+                false
+            } catch { Error.ReadOnly => true, _ => ? }
+            assert denied
+            assert (try { let _ = e.get(a, [2])?; false } catch { Error.Failed => true, _ => ? })
+            assert e.commit_tx(a, 2)? == .RolledBack
+        }
+        assert e.db.head(0)? == 0
+    }
+}
+
+@tag("native")
+test "a shared allocator waits for restart and reuses its range after a later row wait" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+        let writer = e.begin(0, .ReadCommitted, false)?
+        let a = e.begin(0, .Serializable, false)?
+        let b = e.begin(0, .RepeatableRead, false)?
+        e.start(writer, 1)?
+        assert e.lock(writer, [1], .Wait)? == .Locked(.None)
+        e.stage(writer, .{ key: [1], value: .Some(counter_bytes(5)) })?
+        e.end_statement(writer)?
+        e.start(a, 1)?
+        assert (try { let _ = e.reserve_shared(a, 1, [1], 2, 10)?; false } catch { Error.Waiting => true, _ => ? })
+        assert (try { let _ = e.resume_write(a)?; false } catch { Error.Waiting => true, _ => ? })
+        assert e.commit_tx(writer, 2)? == .Published(1)
+        assert e.resume_write(a)?
+        assert e.reserve_shared(a, 2, [1], 2, 10)? == .Some(5)
+        e.start(b, 2)?
+        assert e.lock(b, [2], .Wait)? == .Locked(.None)
+        assert e.lock(a, [2], .Wait)? == .Waiting
+        assert e.reserve_shared(b, 3, [1], 1, 10)? == .Some(7)
+        e.abort(b)?
+        assert e.resume_write(a)?
+        assert e.reserve_shared(a, 4, [1], 2, 10)? == .Some(5)
+        put(mut e, a, 2, 20)?
+        e.end_statement(a)?
+        assert e.commit_tx(a, 4)? == .Published(4)
+        assert e.db.latest(0, [1])? == .Some(counter_bytes(8))
+    }
+}
+
+@tag("native")
+test "a refused shared publication releases locks and leaves no range for commit" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+        let a = e.begin(0, .ReadCommitted, false)?
+        e.start(a, 2)?
+        put(mut e, a, 2, 20)?
+        let _ = e.manage(3, .Fork { branch: 0, at: .Head, name: [1] })?
+        // A stale publication time fails validation before journal I/O.
+        assert (try { let _ = e.reserve_shared(a, 2, [1], 1, 10)?; false } catch { branches.Error.Invalid => true, _ => ? })
+        let b = e.begin(0, .ReadCommitted, false)?
+        e.start(b, 3)?
+        assert e.lock(b, [1], .Skip)? == .Locked(.None)
+        assert e.lock(b, [2], .Skip)? == .Locked(.None)
+        assert e.commit_tx(a, 4)? == .RolledBack
+        assert e.db.latest(0, [1])? == .None
+    }
+}
+
+@tag("native")
+test "a statement retry cannot turn a private locator into a durable shared allocation" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+        let a = e.begin(0, .ReadCommitted, false)?
+        e.start(a, 1)?
+        assert e.reserve_range(a, [1], 1)? == .Some(0)
+        assert (try { let _ = e.reserve_shared(a, 1, [1], 1, 10)?; false } catch { Error.Invalid => true, _ => ? })
+        e.abort(a)?
+        assert e.db.latest(0, [1])? == .None
+    }
+}
+
+@tag("native")
+test "a malformed counter rejects the allocation and unwinds to the savepoint" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+        accounts(mut e)?
+        let a = e.begin(0, .Serializable, false)?
+        e.start(a, 2)?
+        put(mut e, a, 3, 30)?
+        e.end_statement(a)?
+        e.savepoint(a, "s")?
+        e.start(a, 2)?
+        assert (try { let _ = e.reserve_range(a, [1], 1)?; false } catch { branches.Error.Corrupt => true, _ => ? })
+        assert (try { e.end_statement(a)?; false } catch { Error.Failed => true, _ => ? })
+        e.rollback_to(a, "s")?
+        assert e.commit_tx(a, 3)? == .Published(2)
+        assert e.db.latest(0, [3])? == .Some([30])
+    }
+}
+
+@tag("native")
+test "serializable scan can include its own independent allocation on an absent or existing counter" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+        for n in 0..2 {
+            let a = e.begin(0, .Serializable, false)?
+            e.start(a, 1)?
+            assert e.scan(a, [1,8], .Some([1,9]))?.len() == n
+            e.end_statement(a)?
+            e.start(a, 1)?
+            assert e.reserve_shared(a, 1, [1,8], 1, 10)? == .Some(n)
+            put(mut e, a, 2, 20)?
+            e.end_statement(a)?
+            assert e.commit_tx(a, 1)? == .Published(2 * (n + 1))
+            assert e.db.latest(0, [1,8])? == .Some(counter_bytes(n + 1))
+            assert e.db.latest(0, [2])? == .Some([20])
+        }
+    }
+}
+
+@tag("native")
+test "independent allocations survive rollback to savepoint without moving the serializable reader" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+        let a = e.begin(0, .Serializable, false)?
+        e.savepoint(a, "s")?
+        e.start(a, 1)?
+        assert e.reserve_shared(a, 1, [1], 1, 10)? == .Some(0)
+        e.end_statement(a)?
+        e.rollback_to(a, "s")?
+        e.start(a, 1)?
+        assert e.get(a, [1])? == .None
+        assert e.reserve_shared(a, 1, [1], 1, 10)? == .Some(1)
+        assert e.reserve_shared(a, 1, [1], 1, 10)? == .Some(1)
+        put(mut e, a, 2, 20)?
+        e.end_statement(a)?
+        assert e.commit_tx(a, 2)? == .Published(3)
+        assert e.db.latest(0, [1])? == .Some(counter_bytes(2))
+    }
+}
+
+@tag("native")
+test "a serializable counter read detects an overwritten update or delete even after compaction" {
+    for deleted in [false, true] {
+        provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+            std.sys.Fs.make_dir_all("data")?
+            let e = open_store(.Create)?
+            defer Engine.close(move e)
+            let seed = e.begin(0, .ReadCommitted, false)?
+            e.start(seed, 1)?
+            assert e.reserve_shared(seed, 1, [1], 1, 10)? == .Some(0)
+            e.abort(seed)?
+            let a = e.begin(0, .Serializable, false)?
+            e.start(a, 1)?
+            assert e.get(a, [1])? == .Some(counter_bytes(1))
+            let b = e.begin(0, .Serializable, false)?
+            e.start(b, 1)?
+            assert e.lock(b, [1], .Wait)? == .Locked(.Some(counter_bytes(1)))
+            let value: Option<Vec<u8>> = if deleted { .None } else { .Some(counter_bytes(5)) }
+            e.stage(b, .{ key: [1], value })?
+            e.end_statement(b)?
+            assert e.commit_tx(b, 2)? == .Published(2)
+            let start = if deleted { 0u64 } else { 5u64 }
+            assert e.reserve_shared(a, 3, [1], 1, 10)? == .Some(start)
+            put(mut e, a, 2, 20)?
+            e.end_statement(a)?
+            let _ = e.manage(90000, .Checkpoint)?
+            assert (try { let _ = e.commit_tx(a, 90000)?; false } catch { Error.Serialization => true, _ => ? })
+            assert e.db.latest(0, [1])? == .Some(counter_bytes(start + 1))
+            assert e.db.latest(0, [2])? == .None
+        }
+    }
+}
+
+@tag("native")
+test "serializable scan still detects a concurrent allocation on the same key or an adjacent key" {
+    let keys: Vec<Vec<u8>> = [[1,8], [1,8,0], [1,9]]
+    for other in keys {
+        provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+            std.sys.Fs.make_dir_all("data")?
+            let e = open_store(.Create)?
+            defer Engine.close(move e)
+            let a = e.begin(0, .Serializable, false)?
+            e.start(a, 1)?
+            assert e.scan(a, [1,8], .Some([1,9]))?.is_empty()
+            assert e.reserve_shared(a, 1, [1,8], 1, 10)? == .Some(0)
+            put(mut e, a, 2, 20)?
+            e.end_statement(a)?
+            let b = e.begin(0, .Serializable, false)?
+            e.start(b, 2)?
+            let start = if other == [1,8] { 1u64 } else { 0u64 }
+            assert e.reserve_shared(b, 2, other, 1, 10)? == .Some(start)
+            e.abort(b)?
+            if other == [1,9] {
+                assert e.commit_tx(a, 3)? == .Published(3)
+            } else {
+                assert (try { let _ = e.commit_tx(a, 3)?; false } catch { Error.Serialization => true, _ => ? })
+                assert e.db.latest(0, [2])? == .None
+            }
+            assert e.db.latest(0, other)? == .Some(counter_bytes(start + 1))
+        }
+    }
+}
+
+@tag("native")
+test "a serializable observer cannot see the allocated counter and miss the allocating writer in a cycle" {
+    for finish_first in [true, false] {
+        provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+            std.sys.Fs.make_dir_all("data")?
+            let e = open_store(.Create)?
+            defer Engine.close(move e)
+            let a = e.begin(0, .Serializable, false)?
+            let b = e.begin(0, .Serializable, !finish_first)?
+            e.start(a, 1)?
+            assert e.get(a, [1])? == .None
+            assert e.reserve_shared(a, 1, [1], 1, 10)? == .Some(0)
+            put(mut e, a, 2, 20)?
+            e.end_statement(a)?
+            // B's cut includes the public counter and excludes A's private row.
+            // Both reads must be possible in the same serial order.
+            e.start(b, 1)?
+            if finish_first {
+                assert e.get(b, [1])? == .Some(counter_bytes(1))
+                assert e.get(b, [2])? == .None
+                put(mut e, b, 3, 30)?
+                e.end_statement(b)?
+                assert e.commit_tx(b, 2)? == .Published(2)
+            }
+            assert (try { let _ = e.commit_tx(a, 3)?; false } catch { Error.Serialization => true, _ => ? })
+            if !finish_first {
+                assert e.get(b, [1])? == .Some(counter_bytes(1))
+                assert e.get(b, [2])? == .None
+                e.end_statement(b)?
+                assert e.commit_tx(b, 3)? == .ReadOnly
+            }
+            assert e.db.latest(0, [1])? == .Some(counter_bytes(1))
+            assert e.db.latest(0, [2])? == .None
+        }
+    }
+}
+
+@tag("native")
+test "a serializable observer with an earlier cut does not see a later independent allocation" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+        let a = e.begin(0, .Serializable, false)?
+        let b = e.begin(0, .Serializable, true)?
+        e.start(a, 1)?
+        e.start(b, 1)?
+        e.end_statement(b)?
+        assert e.get(a, [1])? == .None
+        assert e.reserve_shared(a, 1, [1], 1, 10)? == .Some(0)
+        e.start(b, 1)?
+        assert e.scan(b, [1], .Some([3]))?.is_empty()
+        e.end_statement(b)?
+        put(mut e, a, 2, 20)?
+        e.end_statement(a)?
+        assert e.commit_tx(a, 2)? == .Published(2)
+        assert e.commit_tx(b, 2)? == .ReadOnly
+    }
+}
