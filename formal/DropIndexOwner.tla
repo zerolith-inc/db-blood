@@ -22,7 +22,7 @@ Grant == /\ phase = "retry" /\ ~(target = "u" /\ reader)
 
 Recheck == /\ phase = "lookup"
            /\ IF target = owner
-                 THEN /\ phase' = "dropped" /\ UNCHANGED <<target, held>>
+                 THEN /\ phase' = "confirmed" /\ UNCHANGED <<target, held>>
                  ELSE /\ phase' = "retry" /\ target' = owner
                       /\ held' = held \ {target}
            /\ UNCHANGED <<owner, reader>>
@@ -31,12 +31,19 @@ FinishC == /\ phase = "retry" /\ target = "u" /\ reader
            /\ reader' = FALSE
            /\ UNCHANGED <<owner, target, held, phase>>
 
-Next == FinishA \/ Grant \/ Recheck \/ FinishC \/ (phase = "dropped" /\ UNCHANGED vars)
+\* A direct SELECT on ix conflicts with the index grant, even if the
+\* dropping transaction will reuse the name for a table before commit.
+Drop == /\ phase = "confirmed" /\ phase' = "dropped"
+        /\ held' = held \cup {"ix"}
+        /\ UNCHANGED <<owner, target, reader>>
+
+Next == FinishA \/ Grant \/ Recheck \/ FinishC \/ Drop \/ (phase = "dropped" /\ UNCHANGED vars)
 Spec == Init /\ [][Next]_vars
 
 ReleaseOld == phase = "retry" => held = {}
 WaitForReader == reader => "u" \notin held
-LockOwner == phase = "dropped" => held = {owner}
+LockOwner == phase = "confirmed" => held = {owner}
+ProtectName == phase = "dropped" => held = {owner, "ix"}
 Cases == /\ (phase = "retry" /\ target = "u" /\ reader) => PrintT(<<"wait", target>>)
          /\ phase = "dropped" => PrintT(<<"drop", owner, reader>>)
 =========================================================================

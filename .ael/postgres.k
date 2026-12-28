@@ -59,6 +59,7 @@ ael.Operation(ref.component("postgres"), "execute") {
         "At READ COMMITTED, SELECT FOR UPDATE waits and rechecks the latest qualifying row. At REPEATABLE READ and SERIALIZABLE, conflicting changes since snapshot acquisition can require 40001. Retain transaction locks until commit or abort of the owning scope. A top-level error can release them before the client clears its failed block.",
         "Enforce constraints against concurrent changes. Publish transactional DDL with its catalog, index and row changes or roll back the entire batch.",
         "After a DROP INDEX wait, recheck the name under the requested table lock. If the owner changed, discard only the provisional lock acquired for this lookup before waiting on the new table. Retain earlier locks and hold the confirmed owner through transaction end.",
+        "Once the owner is confirmed, DROP INDEX also locks the index through transaction end. A SELECT naming that index waits, then resolves the surviving relation and reads the replacement table or reports the resulting missing or wrong relation kind.",
         "Explicit catalog reads use the SQL snapshot. Live name resolution follows PostgreSQL catalog invalidation and can see newer DDL. Retained views always resolve their own schema."
     ]
     errors = {
