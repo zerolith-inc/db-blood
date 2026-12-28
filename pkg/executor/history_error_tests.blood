@@ -72,3 +72,73 @@ test "historical DML and locking reads resolve the pinned catalog before read-on
         assert rows == [[.Some("7"), .None]]
     }
 }
+
+@tag("native")
+test "historical predicates and locking targets resolve system types in PostgreSQL order" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let live = Session.new(0)
+        assert live.query(mut e, 1, "CREATE TABLE t(k bigint PRIMARY KEY); INSERT INTO t VALUES(7)")?.results ==
+            [.Command("CREATE TABLE"), .Command("INSERT 0 1")]
+        assert live.query(mut e, 1, "CREATE TABLE ordinary(oid bigint, \"XMIN\" text)")?.results == [.Command("CREATE TABLE")]
+        let s = Session.historical(mut e, 1, .Branch { id: 0, at: .Head })?
+        assert s.query(mut e, 1, "SELECT * FROM t")?.results == [fetched_seven()]
+        let cut = e.roots(3, false)?[0].cut
+        assert live.query(mut e, 3, "BEGIN; ALTER TABLE t ADD pending text")?.results ==
+            [.Command("BEGIN"), .Command("ALTER TABLE")]
+        e.trace_scans()
+        for (sql, code, position) in [
+            ("SELECT * FROM t FOR UPDATE OF public.t", "42601", 31i32),
+            ("SELECT * FROM t FOR SHARE OF public.bad", "42601", 30),
+            ("DELETE FROM t WHERE xmin=1", "25006", 0),
+            ("DELETE FROM t WHERE tableoid=1", "25006", 0),
+            ("SELECT * FROM t WHERE ctid=1 FOR UPDATE", "42883", 27),
+            ("SELECT * FROM t ORDER BY ctid FOR UPDATE", "25006", 0),
+            ("SELECT * FROM t FOR UPDATE OF bad,public.t", "42P01", 31),
+            ("SELECT * FROM t FOR UPDATE OF test.public.t", "42601", 31),
+            ("SELECT * FROM t WHERE missing=1 FOR UPDATE OF public.t", "42703", 23),
+            ("SELECT * FROM t ORDER BY xmin FOR SHARE OF public.bad", "42883", 26),
+            ("SELECT * FROM t ORDER BY cmax FOR SHARE", "42883", 26),
+            ("SELECT * FROM t ORDER BY tableoid FOR NO KEY UPDATE", "25006", 0),
+            ("SELECT * FROM t WHERE ctid='(0,1)' FOR KEY SHARE", "25006", 0),
+            ("UPDATE t SET k=9 WHERE xmax=-2147483648", "25006", 0),
+            ("UPDATE t SET k=9 WHERE cmin=1", "42883", 28),
+            ("UPDATE t SET k=9 WHERE cmax='bad'", "22P02", 29),
+            ("DELETE FROM t WHERE ctid='(1,65536)'", "22P02", 26),
+            ("DELETE FROM t WHERE xmin='4294967296'", "22003", 26),
+            ("DELETE FROM t WHERE tableoid=-2147483649", "22003", 0),
+            ("DELETE FROM t WHERE tableoid=4294967295", "25006", 0),
+            ("DELETE FROM t WHERE tableoid=4294967296", "22003", 0),
+            ("DELETE FROM t WHERE xmin=2147483648", "42883", 25),
+            ("DELETE FROM t WHERE tableoid=9223372036854775808", "42883", 29),
+            ("DELETE FROM t WHERE xmin='08'", "22P02", 26),
+            ("SELECT * FROM t WHERE tableoid=4294967296 FOR UPDATE OF public.t", "42601", 57),
+            ("DELETE FROM t WHERE cmin=NULL", "25006", 0),
+            ("DELETE FROM t WHERE cmax='0xFFFFFFFF'", "25006", 0),
+            ("SELECT * FROM t WHERE xmin=1 FOR UPDATE OF bad", "42P01", 44),
+            ("UPDATE t SET bad=9 WHERE xmin=1", "42703", 14),
+            ("SELECT * FROM t WHERE ctid=1 FOR UPDATE OF public.t", "42883", 27),
+            ("DELETE FROM t WHERE oid=1", "42703", 21),
+            ("DELETE FROM ordinary WHERE oid='bad'", "22P02", 32),
+            ("DELETE FROM ordinary WHERE \"XMIN\"=1", "42883", 34),
+            ("DELETE FROM ordinary WHERE xmin=1", "25006", 0),
+            ("SELECT * FROM t FOR SHARE OF t, public.t", "42601", 33),
+        ] {
+            let reply = s.query(mut e, 3, sql)?
+            assert reply.state is .Idle && !reply.waiting
+            assert reply.results == [.Failure(.{ code: code.clone(), position })]
+        }
+        let failed = s.query(mut e, 3, "BEGIN; /* 日本 */ SELECT * FROM t FOR UPDATE OF public.t")?
+        assert failed.state is .InError && failed.results == [.Command("BEGIN"), .Failure(.{ code: "42601", position: 47 })]
+        assert s.query(mut e, 3, "DELETE FROM t WHERE xmin=1")?.results == [.Failure(.{ code: "25P02" })]
+        assert s.query(mut e, 3, "ROLLBACK")?.results == [.Command("ROLLBACK")]
+        assert e.take_scans().is_empty()
+        assert s.query(mut e, 3, "SELECT * FROM t")?.results == [fetched_seven()]
+        s.disconnect(mut e)?
+        assert live.query(mut e, 3, "ROLLBACK")?.results == [.Command("ROLLBACK")]
+        assert e.roots(3, false)?[0].cut == cut
+        assert live.query(mut e, 3, "SELECT * FROM t")?.results == [fetched_seven()]
+    }
+}
