@@ -1,6 +1,6 @@
 # トランザクション競合の再現手順
 
-[既存の分離レベル・ロック行列](../formal/postgres/isolation.py)を補う、PostgreSQL 18.7 の固定スケジュール31本です。[AEL の合格条件](../.ael/contention.k)と[実行する SQL](../formal/postgres/contention.py)を対応させています。
+[既存の分離レベル・ロック行列](../formal/postgres/isolation.py)を補う、PostgreSQL 18.7 の固定スケジュール32本です。[AEL の合格条件](../.ael/contention.k)と[実行する SQL](../formal/postgres/contention.py)を対応させています。
 
 ## 読み方
 
@@ -20,6 +20,7 @@
 | `released_write_queue` | A の更新と RELEASE の後、B→A と C→B を観測し、A の確定後も C→B を確認します。更新は 10→11→13→17 です。 |
 | `rolled_back_release_queue` | B→A と C→B の後で A が外側まで戻すと、新規 NOWAIT は 10 を取得できます。既存の待ち順は変わらず、A の終了後に B が 10→12、C が 12→16 に更新します。 |
 | `cancel_before_rewind`・`cancel_after_rewind` | B を取り消して C が A を待ち始めた後に A が外側まで戻すと、C は A の終了まで待ちます。A が先に戻してから B を取り消すと、C は直ちに 10→14 に更新します。 |
+| `wait_across_release` | 内側のロック取得または更新の時点から待機し、RELEASE で待ち先が最上位に切り替わることを確認します。 |
 | `release_ownership` | 外側・内側・RELEASE 後にロックだけの取得や更新を行う18通りで、待機対象の XID と外側への巻き戻し後の再開時点を照合します。 |
 | `tuple_lock_cycle` | B が A の最上位 XID を待ち、C が B のタプルロックを待ちます。A が外側まで戻して C の行を要求すると、3者のうち1者だけが `40P01` を受けます。 |
 | `replacement_cycle` | A が外側まで戻した行を C がロックし、B の行を待ちます。A の終了で B の待ち先が C になり、循環が成立します。どちらか一方だけが `40P01` を受け、他方の更新だけが残ります。 |

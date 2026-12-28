@@ -257,6 +257,32 @@ class Contention(unittest.TestCase):
     def test_cancel_after_rewind(self):
         self.cancel_first(False)
 
+    def test_wait_across_release(self):
+        a, b = self.a, self.b
+        for sql in (UPDATE, "SELECT v FROM accounts WHERE id=1 FOR UPDATE"):
+            a.execute("BEGIN")
+            xid = a.execute("SELECT pg_current_xact_id()::text").fetchone()[0]
+            a.execute("SAVEPOINT s")
+            a.execute("SAVEPOINT t")
+            a.execute(sql)
+            b.execute("BEGIN")
+            waiter = self.waiting(b, UPDATE, a)
+            query = "SELECT transactionid::text FROM pg_locks WHERE pid=%s AND NOT granted"
+            pid = (b.info.backend_pid,)
+            self.assertNotEqual(self.observer.execute(query, pid).fetchall(), [(xid,)])
+            a.execute("RELEASE t")
+            deadline = time.monotonic() + 5
+            while self.observer.execute(query, pid).fetchall() != [(xid,)]:
+                if waiter.done() or time.monotonic() > deadline:
+                    self.fail("wait did not transfer to the top-level XID")
+                time.sleep(0.005)
+            a.execute("ROLLBACK TO s")
+            self.edge(b, a, waiter)
+            self.finish(a)
+            self.assertEqual(waiter.result(timeout=5), [(10, 11)])
+            self.finish(b, "ROLLBACK")
+            self.final(INITIAL)
+
     def test_release_ownership(self):
         # Before inner SAVEPOINT, inside it, after RELEASE. Check the
         # complete 3 x 2 x 3 matrix against the observed top-level waits.
