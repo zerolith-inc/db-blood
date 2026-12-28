@@ -1,0 +1,145 @@
+namespace host
+
+priv fn refused(path: str) -> bool needs { std.sys.Fs, std.sys.Random, commit.Events }
+    fails { std.sys.IoError, std.os.Errno, commit.Error, branches.Error } {
+    try {
+        let local = Local.open(path)?
+        Local.close(move local)
+        false
+    } catch {
+        commit.Error.Invalid | commit.Error.Corrupt | std.sys.IoError { kind: .NotFound, .. } => true,
+        _ => ?
+    }
+}
+
+@tag("live")
+test "local host excludes a second opener and recovers the same commit and identity twice" {
+    provide { std.sys.Host, commit.Silent } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.path()
+        let (tenant, database) = {
+            let local = Local.open(path)?
+            defer Local.close(move local)
+            let tenant = local.tenant
+            let database = local.database
+            assert tenant.bytes != database.bytes
+            assert tenant.bytes != [0; 16] && database.bytes != [0; 16]
+            let root = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+            defer std.sys.Fs.close_quiet(move root)
+            assert (try std.sys.Fs.lock(root, .ExclusiveNonBlocking)) is .Err(std.sys.IoError { kind: .WouldBlock, .. })
+            let busy = try {
+                let second = Local.open(path)?
+                Local.close(move second)
+                false
+            } catch { std.sys.IoError { kind: .WouldBlock, .. } => true, _ => ? }
+            assert busy
+            let tx = local.engine.begin(0, .ReadCommitted, false)?
+            local.engine.start(tx, 1)?
+            assert local.engine.lock(tx, [7], .Wait)? == .Locked(.None)
+            local.engine.stage(tx, .{ key: [7], value: .Some([42]) })?
+            local.engine.end_statement(tx)?
+            assert local.engine.commit_tx(tx, 1)? == .Published(1)
+            (tenant, database)
+        }
+        for pass in 0..2 {
+            let opened = Local.open(path)?
+            defer Local.close(move opened)
+            assert opened.tenant == tenant && opened.database == database
+            let read = opened.engine.begin(0, .ReadCommitted, true)?
+            opened.engine.start(read, 2)?
+            assert opened.engine.get(read, [7])? == .Some([42])
+            opened.engine.abort(read)?
+            if pass == 0 { assert opened.engine.manage(2, .Checkpoint)? == 2 }
+        }
+    }
+}
+
+@tag("live")
+test "local host only initializes empty directories including names outside UTF-8" {
+    provide { std.sys.Host, commit.Silent } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.path()
+        let shared = tmp.join("shared")?
+        std.sys.Fs.create_dir(shared)?
+        if std.sys.Fs.stat(shared)?.mode & 0o077 != 0 {
+            assert refused(shared)?
+            assert std.sys.Fs.list(shared)?.is_empty()
+        }
+        std.sys.Fs.remove_tree(shared)?
+        std.sys.Fs.write("$path/unknown", [3])?
+        assert refused(path)?
+        assert std.sys.Fs.read("$path/unknown")? == [3]
+        std.sys.Fs.remove("$path/unknown")?
+        let name = std.path.OsPath.from_str(path).join([255])
+        std.sys.Fs.write_os(name, [4])?
+        assert refused(path)?
+        assert std.sys.Fs.list(path)?.is_empty()
+        assert std.sys.Fs.exists_os(name)?
+        std.sys.Fs.remove_os(name)?
+        let local = Local.open(path)?
+        Local.close(move local)
+        std.sys.Fs.write("$path/extra", [5])?
+        assert refused(path)?
+        assert std.sys.Fs.read("$path/extra")? == [5]
+    }
+}
+
+@tag("live")
+test "a local identity must match the format, profile, checksum and actual journal" {
+    provide { std.sys.Host, commit.Silent } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let other = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move other)
+        let path = tmp.path()
+        let first = Local.open(path)?
+        let tenant = first.tenant
+        let database = first.database
+        Local.close(move first)
+        let second = Local.open(other.path())?
+        assert tenant != second.tenant && database != second.database
+        Local.close(move second)
+        let file = tmp.join("identity")?
+        let clean = std.sys.Fs.read(file)?
+        let foreign = std.sys.Fs.read(other.join("identity")?)?
+        let current = std.sys.Fs.read("$path/db/current")?
+        // ZID1, profile 0, tenant and database (16 bytes each), CRC32C.
+        assert clean.len() == 41 && std.bytes.eq(clean[0..4], "ZID1") && clean[4] == 0
+        let broken = clean.clone()
+        broken[37] = broken[37] ^ 1
+        for invalid in [foreign, broken, [1, 2, 3]] {
+            std.sys.Fs.write(file, invalid)?
+            assert refused(path)?
+            assert std.sys.Fs.read(file)? == invalid
+        }
+        for pos in [3u64, 4u64] {
+            let changed = clean.clone()
+            changed[pos] += 1
+            let crc = std.hash.crc32c(changed[0..37])
+            std.bytes.store_u32_le_slice(mut changed, 37, crc)
+            std.sys.Fs.write(file, changed)?
+            assert refused(path)?
+            assert std.sys.Fs.read(file)? == changed
+        }
+        std.sys.Fs.remove(file)?
+        assert refused(path)?
+        assert !std.sys.Fs.exists(file)?
+        assert std.sys.Fs.read("$path/db/current")? == current
+        std.sys.Fs.write(file, clean)?
+        let restored = Local.open(path)?
+        Local.close(move restored)
+        std.sys.Fs.write("$path/db/current", [9])?
+        assert refused(path)?
+        assert std.sys.Fs.read("$path/db/current")? == [9]
+        std.sys.Fs.write("$path/db/current", current)?
+        std.sys.Fs.remove("$path/db/log-0/wal")?
+        assert refused(path)?
+        assert !std.sys.Fs.exists("$path/db/log-0/wal")?
+        std.sys.Fs.remove_tree("$path/db")?
+        assert refused(path)?
+        assert !std.sys.Fs.exists("$path/db")?
+        assert std.sys.Fs.read(file)? == clean
+    }
+}
