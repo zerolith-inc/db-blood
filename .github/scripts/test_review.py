@@ -1,16 +1,63 @@
-"""Run with python3 -I .github/scripts/test_review.py from the repo root."""
+"""Run with nix develop .#review -c python3 -I .github/scripts/test_review.py from the repo root."""
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import json
+import os
 import runpy
+from threading import Thread
 import unittest
+from unittest.mock import patch
 
 review = runpy.run_path(".github/scripts/review.py")
 
 
 class ReviewTest(unittest.TestCase):
+    def test_app_server_preserves_review_input(self):
+        # Capture the real App Server request before inference. The default tool
+        # output budget silently elides the middle of large ExternalMessages.
+        sent = []
+
+        class Capture(BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                sent.extend(i["output"] for i in body["input"] if i.get("name") == "review_input")
+                self.send_error(400, "End of transport test")
+
+        inputs = {"head": review["git"]("rev-parse", "HEAD"), "patch": "変更" * 83000}
+        assess = review["assess"]
+        with HTTPServer(("127.0.0.1", 0), Capture) as server:
+            url = f"http://127.0.0.1:{server.server_port}/v1"
+            Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                with patch.dict(assess.__globals__, GATEWAY=url), patch.dict(os.environ, REVIEW_KEY="local"):
+                    with self.assertRaises(RuntimeError):
+                        assess("Check transport", inputs)
+            finally:
+                server.shutdown()
+        self.assertEqual(sent, [json.dumps(inputs, ensure_ascii=False)])
+
     def test_verifier_contracts_are_included_by_binding(self):
         # A real change to tools/verify without any contract name in its path.
         contracts = review["context"]("f12c5d0^", "f12c5d0")
         for path in ("evidence", "recovery_order", "visibility"):
             self.assertIn(f".ael/{path}.k", contracts)
+
+    def test_lookup_is_bound_to_commit_and_path(self):
+        lookup = review["lookup"]
+        sha = review["git"]("rev-parse", "f12c5d0")
+        self.assertIn("blood_test", lookup(sha, "read_source", "tools/verify"))
+        self.assertIn("tools/verify:", lookup(sha, "search_source", "blood_test"))
+        self.assertNotIn("pr_review", lookup(sha, "read_source", ".ael/evidence.k"))
+        with self.assertRaises(ValueError):
+            lookup(sha, "read_source", "../.git/config")
+
+    def test_lookups_are_bounded_per_review(self):
+        handle = review["source_tools"](review["git"]("rev-parse", "f12c5d0"))
+        params = {"tool": "read_source", "arguments": {"query": "tools/verify"}}
+        with self.assertRaises(ValueError):
+            handle("item/commandExecution/requestApproval", {})
+        for _ in range(12):
+            self.assertTrue(handle("item/tool/call", params)["success"])
+        self.assertFalse(handle("item/tool/call", params)["success"])
 
     def test_result_requires_evidence(self):
         result = review["report"]
