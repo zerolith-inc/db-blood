@@ -1,40 +1,40 @@
-# PR の独立レビュー
+# Independent pull request reviews
 
-同じリポジトリ内で PR をレビュー可能にすると、通常の CI と並行して、欠陥とスコープの2つの結果が PR の Checks に届きます。修正をまとめて push し、待ち時間には別の作業を進められます。各結果は完了した役割から表示します。
+When a PR in this repository is ready for review, two checks run alongside CI. Each role reports under Checks as soon as it finishes. You can push fixes together and continue other work while the reviews run.
 
-- `review/defect` は障害、データ消失、並行操作、検証漏れを確認します。
-- `review/scope` は受け入れ条件、余分な実装、重複を確認します。
+- `review/defect` checks for failures, data loss, concurrency bugs and gaps in verification.
+- `review/scope` checks acceptance criteria, unnecessary code and duplication.
 
-main のワークフローが公式 Python SDK で役割ごとに `codex app-server` を起動します。独立した一時スレッドで1ターンずつ実行し、各プロセスは最長10分で終了します。
+The workflow on main uses the official Python SDK to start a separate `codex app-server` for each role. Each process runs one turn in a temporary thread with a ten-minute timeout.
 
-社内ゲートウェイに差分、分岐元のマイルストーンと関連する AEL、同じリポジトリの解決対象 Issue（最大5件）を送ります。PR の説明や実装者の会話は渡しません。Issue がない場合は仕様だけで判断するため、元依頼はマージ担当も確認してください。
+The internal gateway receives the diff, the milestones and relevant AEL from the base revision, and up to five issues in this repository that the PR closes. It receives neither the PR description nor the implementer's conversation. If there are no linked issues, the reviewers use the specifications alone. The person merging the PR should also check the original request.
 
-レビュー中は PR の対象コミットに固定して、必要なファイルの閲覧と文字列検索を合わせて各役割12回まで行えます。各結果は先頭16,000文字までで、省略時は明示します。シェル実行や外部検索は無効です。指摘の再現には通常の CI と別の作業環境を使います。
+Each role can read files and search text at the reviewed commit up to 12 times in total. Each result includes the first 16,000 characters and flags any truncation. Shell commands and external searches are disabled. Reproduce findings using regular CI and a separate workspace.
 
-## マージ前の判断
+## Before merging
 
-挙動や検証器の変更では、マージ担当が [実装前の反例と実装後の結果](preflight.md#実装に入る前に) を PR の記録と照合します。同じ入力で意図した誤りを検出でき、実装側に合わせて期待値や検証範囲を変えていないことを確認します。参照モデルの成功と製品での観測を分けます。
+For behavior or verifier changes, compare the [counterexample before implementation and the result afterward](preflight.md#before-implementation) with the PR record. Confirm that the same input detects the intended fault and that the expected result and verification scope stayed fixed. Distinguish reference model results from observations of the product.
 
-最新のコミットで、チェック名の PR 番号が対象と一致する両方の結果を確認します。ブランチ保護による強制はありません。軽微な指摘は成功扱いです。重大な指摘はマージを保留し、実際の入力や仕様で確認します。修正すれば次の push で再確認されます。誤指摘には根拠を付けて、別の推論で裁定を依頼できます。反証は失敗した役割だけに渡します。
+Check both results for the latest commit and match the PR number in each check name. Branch protection does not enforce this step. Minor findings pass. Pause the merge for blocking findings and check them against actual inputs or the specification. The next push triggers another review. For a false positive, request an independent assessment with counterevidence. Only the failed role receives it.
 
 ```sh
-gh workflow run review.yml --ref main -f pr=42 -f dispute_head="$(git rev-parse HEAD)" -f dispute='実測結果と根拠をここに記載'
+gh workflow run review.yml --ref main -f pr=42 -f dispute_head="$(git rev-parse HEAD)" -f dispute='Describe the observations and supporting evidence here'
 ```
 
-結果が欠けている場合や実行エラーの場合は、Actions の AI review を確認します。必要に応じて次のコマンドで PR 全体の確認を開始します。下書きの段階でも手動で試せます。
+For missing results or execution errors, inspect AI review in Actions. To start a full review manually, including on a draft, run the following command.
 
 ```sh
 gh workflow run review.yml --ref main -f pr=42
 ```
 
-マイルストーンの完了前に、着手前の祖先コミットを40桁で指定します。統合 PR はマージ後も振り返りのために再確認できます。`integration/defect` と `integration/scope` でコンポーネントをまたぐ変更を確認します。
+Before completing a milestone, supply the 40-character SHA of the ancestor from before work began. You can also rerun the review on a merged integration PR for a retrospective. Check `integration/defect` and `integration/scope` for changes that span components.
 
 ```sh
 gh workflow run review.yml --ref main -f pr=42 -f since="$(git rev-parse "$MILESTONE_BASE")"
 ```
 
-直前の結果を取得でき、比較元のツリー、依頼、レビューコードが一致する場合、同じツリーへの更新は結果を再利用します。追記の push では前回の指摘と修正の影響に絞ります。それ以外は全体を確認します。入力が500,000バイトを超える場合は省略せず未完了とします。分割できない統合範囲は独立レビューで補い、確認できた範囲を記録してください。
+If the previous result is available and the base tree, request and review code match, an identical tree reuses that result. A push that adds commits focuses the review on previous findings and the effects of the fixes. Other changes trigger a full review. Input over 500,000 bytes leaves the review incomplete without truncation. If the integration cannot be split, supplement it with independent review and record the scope covered.
 
-## 運用
+## Operations
 
-`db-review` 環境は main 限定です。社内ゲートウェイの `REVIEW_KEY` はこの環境の secret に置きます。フォークからの PR では実行しません。通常のビルドと検証にはキーは不要です。ローカルの検査は `nix develop .#review -c python3 -I .github/scripts/test_review.py` で実行できます。
+Restrict the `db-review` environment to main. Store the internal gateway's `REVIEW_KEY` as a secret in that environment. Reviews do not run on PRs from forks. Regular builds and verification require no key. Run local tests with `nix develop .#review -c python3 -I .github/scripts/test_review.py`.

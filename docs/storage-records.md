@@ -1,42 +1,42 @@
-# ストレージの読み取りと回収
+# Storage reads and reclamation
 
-**保存した時点を読み直せることを、ファイルの統合やキャッシュの有無にかかわらず保証します。** 参照先が壊れている場合は読み取りを失敗させます。古い世代や空の結果を返すと、削除した行が復活したり、あるはずの行が消えたりします。
+**A saved point in history must remain readable after file compaction, with or without a cache.** Reads must fail if the referenced data is corrupt. Returning an older generation or an empty result could bring back deleted rows or hide rows that should be present.
 
-[物理構造のAEL](../.ael/records.k) ／ [比較キーの法則](key-order.md) ／ [分岐の比較試験](branch-oracle.md) ／ [復旧とWAL](recovery-order.md)
+[Physical layout in AEL](../.ael/records.k) / [Comparison key properties](key-order.md) / [Branch comparison tests](branch-oracle.md) / [Recovery and WAL](recovery-order.md)
 
-## 1. ファイルを読む順序
+## 1. File read order
 
-1. 読み取り時点から、対象のブランチ、先祖ごとの分岐時点、必要なマニフェストとWAL区間を固定します。名前が再利用されても対象は変えません。
-2. マニフェストが示す不変ファイルの末尾から、ディレクトリの位置とファイル全長を読みます。ディレクトリには各ブロックの位置、格納長、伸長後の長さ、件数、先頭・末尾キーを記録します。
-3. 問い合わせ範囲を下端以上・上端未満とし、ブロックの最小値と最大値は両方を含めます。同じキーが複数のブロックにまたがるときは必要な版を取りこぼさないようにします。
-4. 読み込んだバイト数、対象DB、ファイルID、オフセット、版、長さ、整合性を検査します。検証済みのブロックだけをキャッシュします。壊れたキャッシュは捨てて同じファイルを再取得し、原本でも失敗すればエラーにします。
-5. 各キーの可視な版を確定し、索引の候補行も同じ時点で確かめます。削除、SQL NULL、長さゼロの値、該当する版がない場合を区別します。
+1. Use the read position to pin the target branch, the fork point for each ancestor, and the required manifest and WAL ranges. Reusing a name must not change the target.
+2. Read the directory offset and total file length from the end of the immutable file listed in the manifest. The directory records each block's offset, stored length, decompressed length, entry count, and first and last keys.
+3. Include the lower bound of the query range and exclude its upper bound. Treat both the minimum and maximum keys of a block as inclusive. If a key spans multiple blocks, make sure the scan finds the required version.
+4. Check the byte count read, target database, file ID, offset, version, length, and data integrity. Cache only verified blocks. Discard corrupt cache entries and fetch the same file again. If the original also fails validation, return an error.
+5. Determine the visible version of each key and check candidate rows from the index at the same read position. Distinguish a deletion, SQL NULL, a zero-length value, and the absence of a matching version.
 
-## 2. 実装前に照合できるバイト列
+## 2. Reference bytes for checks before implementation
 
-[固定バイト列](../formal/vectors/run.hex)と[検査コード](../formal/records.py)は、型と容量を絞った比較用の例です。本番の圧縮方式やブロックサイズはこの例から決めません。数値はすべて符号なし、上位バイトから格納します。テナント欄は旧形式の固定試験用です。[新しい保存形式](../.ael/branch_scope.k)ではDB IDを使い、旧形式の読み替えを拒否します。
+The [fixed byte sequence](../formal/vectors/run.hex) and [verifier](../formal/records.py) provide a reference example with a limited set of types and sizes. The example leaves production compression and block size open. All numbers are unsigned and stored most significant byte first. The tenant field belongs to a fixed test of the old format. The [new storage format](../.ael/branch_scope.k) uses the database ID and rejects attempts to interpret old data in the new format.
 
-| 部分 | 比較用の配置 |
+| Part | Reference layout |
 | --- | --- |
-| 共通ヘッダー | 48バイト。先頭4バイトは `ZR01`、版と種類は各1、フラグ2、テナント・DB・ファイル・開始位置は各8、格納長と復号長は各4バイト |
-| データ | 1件7バイト。キー1、版4、種別1、値1。種別0が削除、1がNULL、2が空、3が1バイトの値 |
-| ディレクトリ | 1件12バイト。位置4、全長4、最小・最大キー各1、件数2バイト |
-| フッター | ディレクトリの位置と全長、データ件数、ファイル全長を各4バイトで記録 |
-| 各レコードの末尾 | ヘッダーと内容のCRC32を4バイトで格納。偶発的な破損の検出用 |
+| Common header | 48 bytes. The first 4 bytes are `ZR01`. Version and kind take 1 byte each, flags take 2, tenant, database, file, and start offset take 8 each, and stored and decoded lengths take 4 each. |
+| Data | 7 bytes per entry. The key takes 1 byte, version 4, kind 1, and value 1. Kind 0 marks a deletion, 1 marks NULL, 2 marks an empty value, and 3 marks a one-byte value. |
+| Directory | 12 bytes per entry. The offset takes 4 bytes, total length 4, minimum and maximum keys 1 each, and entry count 2. |
+| Footer | Directory offset, total directory length, data entry count, and total file length take 4 bytes each. |
+| End of each record | A 4-byte CRC32 over the header and payload detects accidental corruption. |
 
-データ3ブロック、ディレクトリ、フッターで計361バイトです。末尾が欠けた全361通りと、1ビットずつ反転した2,888通りを拒否します。検査値を計算し直した不正な位置、種類、件数、順序も拒否します。参照例の内容長の上限は4,096バイトで、7バイトのデータは585件まで入ります。586件は拒否します。
+Three data blocks, the directory, and the footer total 361 bytes. The verifier rejects all 361 possible tail truncations and all 2,888 single-bit flips. It also rejects invalid offsets, kinds, counts, and ordering even with recomputed checksums. The reference payload limit of 4,096 bytes allows up to 585 seven-byte data entries. The verifier rejects 586 entries.
 
-## 3. 圧縮と削除記録
+## 3. Compaction and tombstones
 
-キー1の値が版1で値あり、版2で更新、版3でNULL、版4で削除、版5で再挿入と変化する例です。保護する時点を0、1、3、4、5とします。版2は除去できます。版4の削除記録を落とすと、版4の読み取りで版3のNULL行が復活します。
+In this example, key 1 has a value at version 1, receives an update at version 2, becomes NULL at version 3, is deleted at version 4, and is reinserted at version 5. The protected versions are 0, 1, 3, 4, and 5. Version 2 can be removed. Dropping the tombstone at version 4 would bring back the NULL row from version 3 when reading version 4.
 
-7件の全64通りの区切り方と、版2の除去後の6件の全32通りについて、5時点と空範囲を含む15区間を照合します。計7,200通りすべてで、独立に列挙した正解の行と一致することが条件です。削除記録を落とした場合に検査が失敗することも確認します。
+The verifier checks all 64 ways to split seven entries into blocks and all 32 ways to split the six entries left after removing version 2. For each layout it checks five read positions and 15 ranges, including empty ranges. All 7,200 cases must match the independently enumerated expected rows. The test also confirms that dropping the tombstone causes verification to fail.
 
-## 4. 公開と回収の競合
+## 4. Races between publication and reclamation
 
-- 同じ世代から同時に2つの統合処理が始まっても、公開直前に入力世代と保持対象を再確認します。先に公開された世代の依存先を、負けた側の後処理が消してはいけません。
-- GCの到達可能性調査後に新しい読み取りや分岐が始まった場合は、削除前に参照を再確認します。必要な依存先を確定できない場合は削除を止めます。
-- S3上に新しいファイルがすべてそろっても、公開記録が確定するまでは復元位置を進めません。明示された復元位置のデータが欠けていれば復元を拒否します。
-- WALでは同じ版に異なる内容がある場合、必要な履歴が欠けた場合、確定済み範囲を証明できない場合に、推測で末尾を切らず起動を停止します。
+- If two compactions start from the same generation at once, each must recheck the input generation and retention requirements immediately before publication. Cleanup by the losing operation must preserve the dependencies of the generation published first.
+- If a new read or fork starts after the GC reachability scan, recheck references before deletion. Stop deletion if the required dependencies cannot be determined.
+- Even when all new files are present in S3, advance the restore position only after the publication record commits. Reject a restore if data is missing at the explicitly requested position.
+- If the WAL contains conflicting data for a version, required history is missing, or the committed range cannot be established, halt startup. Never guess where to truncate the tail.
 
-この節は実装後の合格条件です。現時点でファイルの先頭からの切断を検査しているのは上の参照用runです。[ローカルKVの実機試験](local-kv.md)でWAL同期と末尾切断を検証します。S3と、読み取りとGCの同時実行は後続の試験に残ります。
+This section defines acceptance criteria for the implementation. At present, the reference run above checks truncation at every byte position starting at the beginning of the file. The [local key-value tests on real storage](local-kv.md) verify WAL sync and tail truncation. Later tests will cover S3 and reads that run concurrently with GC.

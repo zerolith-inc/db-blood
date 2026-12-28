@@ -1,64 +1,64 @@
-# エージェントの変更を審査して本番へ反映する
+# Review an agent's changes and apply them to production
 
-作業ブランチを作っても、エージェントが書き込んでも、本番は変わりません。管理者が本番で起きる変更を確認し、その審査結果を明示的に承認すると、指定した反映先に一度だけ反映されます。以下はPhase 1で `main` を反映先にする例です。
+Creating a work branch and letting an agent write to it leaves production unchanged. An administrator reviews the effects on production and explicitly approves the reviewed changes. The database then applies them exactly once to the specified target. The examples below illustrate the planned Phase 1 workflow with `main` as the target.
 
-[顧客別の本番](phase-1.md#顧客ごとに本番ブランチを持つ)では `zerolith review create A/staging --into A --checks checks.sql` を使えます。元・先・共通の基点を読める管理者は、同じ分離範囲内で権限のある別の作業先も指定できます。保護の有無は問いません。AからBや共有の `main` への反映、マスク済みの系譜を含む審査は管理者でも拒否します。
+For [per-customer production branches](phase-1.md#a-production-branch-for-each-customer), use `zerolith review create A/staging --into A --checks checks.sql`. Administrators may also choose another authorized work branch in the same isolation scope, whether protected or unprotected, if they can read the source, target and common base. Even administrators cannot apply changes from A to B or to the shared `main`, or review a proposal involving a branch with masked ancestry.
 
-## 1. 渡すデータを決める
+## 1. Choose what data to share
 
-**成果を本番に反映したい場合**は通常の分岐を使います。管理者が `zerolith branch create trial --from main --ttl 3600` で分岐し、エージェントには作業先の権限だけを与えます。
+**To bring the results back into production**, use a regular fork. As an administrator, run `zerolith branch create trial --from main --ttl 3600` and grant the agent access only to the work branch.
 
-**本番の値を渡せない場合**は管理者が `zerolith branch mask demo --from main --policy policy.json` を実行します。対象の表と列を識別子・型で固定し、列ごとにそのまま残す、指定値やNULLに置き換える、関連する列を同じ対応表で架空の値に変換する、のいずれかを明記します。未指定の列、型の変更、置換後の一意性や外部キーの違反があれば、ブランチを公開しません。
+**If you cannot share production values**, run `zerolith branch mask demo --from main --policy policy.json` as an administrator. Pin the tables and columns by identifier and type. For each column, explicitly choose whether to keep its values, replace them with a specified value or NULL, or use a shared mapping to assign consistent fictitious values across related columns. The database refuses to publish the branch if the policy omits a column, a type has changed, or the replacements violate a uniqueness or foreign key constraint.
 
-マスキングでは全件の変換が必要になる場合があります。変換後のデータだけで索引や統計情報を作り直し、そこから独立した履歴を始めます。元の履歴や置換対応表は渡しません。複製、チェックポイントからの復元を繰り返しても、元の本番との差分取得や本番への直接反映はできません。件数や残した列の組み合わせから個人が推測できる可能性は残ります。
+Masking may require transforming every row. The database rebuilds indexes and statistics from the transformed data alone and starts an independent history at that point. The agent receives neither the original history nor the replacement mapping. Even after repeated copies and restores from checkpoints, you cannot diff the result against the original production branch or apply it directly to production. Row counts or combinations of retained columns may still identify individuals.
 
-## 2. 作業に上限を設ける
+## 2. Set limits on the work
 
-管理者は `zerolith budget set agent-a --rows 1000 --write-bytes 1048576 --execution-ms 60000` のように設定します。未設定の項目にはこの制限をかけません。0は利用不可です。同じDBの同じ認証済み主体なら、複数の接続、ブランチ、実行IDで上限を共有します。
+An administrator can set a budget with a command such as `zerolith budget set agent-a --rows 1000 --write-bytes 1048576 --execution-ms 60000`. An unspecified limit leaves that resource unrestricted by this budget. Zero disallows all use of the resource. All connections, branches and run IDs for the same authenticated principal in the same database share the limits.
 
-- **行数**は実際の変更回数です。同じ行の再更新、同じ値への更新、COPYや外部キーによる連鎖変更も数えます。更新対象が0行なら0です。
-- **書き込み量**は圧縮前の論理的な変更記録のバイト数です。索引や複製の容量は別に計測します。正確に数えられない一括削除などは実行前に止めます。
-- **時間**は実行開始後の経過時間を接続ごとにミリ秒単位で合算します。2接続が同時に5秒ずつ動けば10秒分です。実行中のロック待ちは含み、実行前の待ち行列やアイドル時間は除きます。
+- **Row count** measures actual row changes. Repeated updates to one row, updates that leave the value unchanged, COPY and cascading foreign key actions all count. An update that matches no rows costs zero.
+- **Write volume** counts bytes in uncompressed logical change records. The database measures index and replica storage separately. It rejects operations such as bulk deletions before execution if it cannot measure them exactly.
+- **Execution time** sums elapsed milliseconds across connections from the start of execution. Two connections running concurrently for five seconds each use ten seconds. This includes lock waits during execution and excludes time spent idle or queued before execution.
 
-行数と書き込み量は変更前にまとめて予約します。たとえば残り1行を2接続が同時に要求した場合、片方だけが予約できます。上限超過は `53400` で文を失敗させます。ロールバックで該当範囲の予約は戻ります。実行済みの時間や独立して確定した採番分は戻りません。時間の使い切りや送信停止による中断は、権限の失効とは別に適用します。
+The database reserves rows and bytes together before making a change. If two connections request the last available row at the same time, only one can reserve it. Exceeding a limit fails the statement with `53400`. A rollback releases the reservations for the work it discards. It cannot refund elapsed execution time or independently committed sequence allocations. Exhausting the time budget or stalling while sending results can interrupt work independently of any loss of authorization.
 
-途中までの成果を残すには、権限のある利用者が名前付きスナップショットを作成します。再試行はそこから新しいブランチを作って行います。チェックポイントに未確定の変更は入らず、復元しても予算は復活しません。
+To save progress, an authorized user creates a named snapshot. To retry, create a new branch from that snapshot. A checkpoint excludes uncommitted changes, and restoring it does not replenish the budget.
 
-## 3. 本番で起きることを確認する
+## 3. Preview the effects on production
 
-管理者が `zerolith review create trial --into main --checks checks.sql` を実行します。ここでは本番に書き込みません。審査ID、共通祖先と双方のバージョン、変更前後の値と表定義、影響件数、連鎖変更、必要なロック、採番調整、検証結果を返します。審査自体は両ブランチの版を進めません。
+As an administrator, run `zerolith review create trial --into main --checks checks.sql`. This step leaves production untouched. The report includes the review ID, common ancestor, both branch versions, before and after values and table definitions, affected row counts, cascading changes, required locks, sequence adjustments and check results. The review itself advances neither branch version.
 
-| 分岐後に起きたこと | 審査結果 |
+| What happened after the fork | Review result |
 | --- | --- |
-| 本番は1番、作業側は2番を変更 | 本番の1番を残し、2番だけ変更 |
-| 同じ行を同じ結果に変更 | その行は変更不要 |
-| 同じ行を違う値に変更、一方で削除して他方で更新 | 競合を報告して反映を停止 |
-| 作業側で親行を削除し、本番で参照する子行が2件増えた | CASCADEなら親と子の計3件を明示して予算に算入。RESTRICTなら反映を停止 |
-| 作業側で新しいIDを採番 | 本番の次回採番と衝突しないか確認。必要な前進を明示し、安全を確認できなければ停止 |
-| 主キーがなく行の対応が定まらない、列の型変更が衝突した | 差分は確認可能。自動で対応を推定せず反映を停止 |
+| Production changed row 1 and the work branch changed row 2 | Keep row 1 as it is in production and change only row 2. |
+| Both sides changed the same row to the same final state | Skip that row. |
+| Both sides set different values on the same row, or one deleted a row the other updated | Report a conflict and block the change. |
+| The work branch deleted a parent row and production added two child rows referencing it | With CASCADE, list all three rows and charge them to the budget. With RESTRICT, block the change. |
+| The work branch generated a new ID | Check for collisions with future IDs in production. Show any required sequence advance and block the change if safety cannot be established. |
+| A table lacks a primary key and the rows cannot be matched unambiguously, or column type changes conflict | Allow inspection of the diff. Block the change without guessing how to match the objects. |
 
-検証SQLは本番に全変更を適用した仮の状態で実行します。たとえば「在庫が負の商品はない」を次のように検査できます。
+Validation SQL runs against a private view of production with all proposed changes applied. For example, this query checks that no product has negative inventory.
 
 ```sql
 SELECT NOT EXISTS (SELECT 1 FROM inventory WHERE quantity < 0);
 ```
 
-全ての検査が1行1列の真偽値 `TRUE` を返す必要があります。`NULL`、整数の1、空の結果、複数行、複数列、エラーは不合格です。書き込みを含むCTE、外部への作用、結果が実行ごとに変わる式は認めません。管理者が必須にした検査を省略することはできません。
+Every check must return the Boolean value `TRUE` in exactly one row and one column. The check fails on `NULL`, the integer 1, an empty result, multiple rows, multiple columns or an error. Checks cannot use data-modifying CTEs, produce external side effects or contain expressions whose results vary between executions. You cannot skip checks that an administrator has made mandatory.
 
-## 4. 承認する
+## 4. Approve the review
 
-`zerolith review show ID` で確認し、たとえば作業側が42版、本番が57版なら、管理者が `zerolith review approve ID --source-version 42 --target-version 57` を実行します。
+Inspect the report with `zerolith review show ID`. For example, if the work branch is at version 42 and production is at version 57, an administrator runs `zerolith review approve ID --source-version 42 --target-version 57`.
 
-- `ready` だけを承認できます。`empty` は反映不要、`blocked` は理由を直して再審査します。
-- **審査後にどちらかの版が進めば再審査**です。値を変更して元に戻した場合も同じです。本番で無関係な書き込みが続くと承認が成立しづらい点は、この初期方式の制約です。
-- 本番の自動採番を進める場合は、変更前後の値を確認して承認コマンドに `--allow-identity-advance` を付けます。省略した場合は何も反映しません。
-- 承認時に対象、権限、期限、検証条件と予算を再確認します。審査の有効期間は最長24時間で、元と先のどちらの期限も超えません。本番への変更は承認者の予算で別に計上します。
-- 本番の変更、承認記録、予算消費と要求の結果は一緒に確定します。二重承認はできません。応答を受け取れなければ審査の期限が過ぎても、照会権限があれば同じ管理要求IDで確定済みの結果を確認できます。作業ブランチは残ります。
+- Only a `ready` review can be approved. An `empty` review has nothing to apply. For a `blocked` review, fix the cause and create a new review.
+- **If either version advances after review, create a new review.** This applies even when someone changes a value and then restores it. In this initial design, frequent unrelated writes to production can make approval difficult.
+- If production needs to advance an identity sequence, check the before and after values and add `--allow-identity-advance` to the approval command. Omitting it leaves all changes unapplied.
+- At approval, the database rechecks the resources involved, permissions, deadlines, validation conditions and budget. A review lasts at most 24 hours and expires no later than either branch. Applying changes to production incurs a separate charge against the approver's budget.
+- The database commits the production changes, approval record, budget charge and request outcome together. A review can take effect only once. If the response is lost, anyone authorized to look up the outcome can use the same management request ID to retrieve the committed result even after the review expires. The work branch remains available.
 
-## 5. あとから調べる
+## 5. Investigate changes and resource use
 
-- `zerolith branch origin trial --table items --key '[2]'` で、主キーに対応する行を最後に変更した取引、認証済みの主体と実行、確定版を調べます。再編やロールバックは変更者を書き換えません。参照できない行の存在やマスキング前の由来は表示しません。
-- `zerolith status --retention` で、履歴を必要とするブランチ、読み取り、審査、スナップショット、復旧点を確認します。10GBを2つのブランチが共有しているとき、片方だけを削除して解放できる分は0GBです。解放可能量と実際に回収済みの量を分けます。
-- 通常SQLで確定応答の消失に備える場合は、明示的な `BEGIN` の直後に `SELECT zerolith.track_transaction()` で追跡IDを受け取り、書き込み前に手元に保存します。`zerolith transaction show ID` は処理中、確定とその版、取消済み、不明を区別します。古いバックアップからの復元や証拠の消失で不明になった取引を、自動的に再送することはありません。
+- Use `zerolith branch origin trial --table items --key '[2]'` to find the transaction that last changed the row identified by the primary key, the authenticated principal, the run and the committed version. Compaction and rollbacks preserve attribution. The result reveals neither the existence of inaccessible rows nor their origins before masking.
+- Use `zerolith status --retention` to see which branches, reads, reviews, snapshots and recovery points require history. If two branches share 10 GB, deleting just one frees 0 GB of that shared data. The report distinguishes reclaimable space from space already reclaimed.
+- To prepare for a lost commit response in regular SQL, run `SELECT zerolith.track_transaction()` immediately after an explicit `BEGIN` and save the tracking ID locally before writing. Use `zerolith transaction show ID` to distinguish an in-progress transaction, a commit with its version, a rollback and an unknown outcome. If restoring an old backup or losing evidence leaves the outcome unknown, the system never resubmits the transaction automatically.
 
-[変更と予算のAEL](../.ael/agent_work.k) ／ [マスキングと調査のAEL](../.ael/workspaces.k) ／ [障害と結果照会のAEL](../.ael/simulation.k)
+[AEL for changes and budgets](../.ael/agent_work.k) · [AEL for masking and investigation](../.ael/workspaces.k) · [AEL for failures and outcome lookups](../.ael/simulation.k)
