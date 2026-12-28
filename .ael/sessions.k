@@ -92,6 +92,7 @@ ael.Operation(ref.component("transactions"), "scope_exit") {
 
 impl.Bind(ref.invariant("sync_recovery")) {
     verified_by = [
+        impl.file("formal/extended_process.py", purpose = "Check visibility on a second connection, discarded writes and explicit rollback after Sync on both live servers."),
         impl.file("formal/postgres/extended.py", purpose = "Observe pipeline errors and implicit commit boundaries."),
         impl.file("formal/Extended.tla", purpose = "Model a single-session Boolean write, discard until Sync and explicit versus implicit transaction recovery."),
         impl.file("formal/Extended.cfg", purpose = "Check publication and recovery boundaries across the finite protocol model.")
