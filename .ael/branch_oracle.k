@@ -28,6 +28,9 @@ ael.Flow("branch_oracle_cases") {
         "Compare the live rows after each of the native branch actions with a PostgreSQL bytea table per branch, materializing a separate copy at every fork and pin. Require exact binary keys, empty values, tombstones and order after each reopen.",
         "Pin the child, fork a grandchild, modify and drop the child, restore the pin, expire ordinary history and checkpoint. Preserve the deletion, the exact latest common base and the unchanged parent run across a second checkpoint. Physically reclaim the retired private edit.",
         "Interrupt fork after log sync and checkpoint before and after durable manifest publication. Recover twice, reject a concurrent opener and continue writing. Reject a journal from a different checkpoint of the same database generation, missing required runs or journal and damaged manifests without falling back to older state.",
+        "Vary the order and targets of native KV operations from the live catalog. Compare the resulting views and two-sided diffs with eager copies across expiry, collection and reopen. Keep failing inputs for replay.",
+        "Prove that trimming shadowed edits between protected cuts preserves lookup and both net differences for a fixed common base, including deletion over a present ancestor.",
+        "Exhaust space staging a checkpoint or stop just after durable publication, then interrupt recovery on either side of WAL sync. Distinguish the selected generation by the next committed version. Restore the pinned deletion and recover a subsequent write with a lost response.",
         "Require distinguishing examples for a moving parent cut, a missing deletion, loss of a reader during collection and selection of an older common cut with identical contents."
     ]
     satisfies = [ref.requirement("fork_visibility"), ref.requirement("branch_history")]
@@ -38,6 +41,8 @@ impl.Bind(ref.flow("branch_oracle_cases")) {
     verified_by = [
         impl.file("formal/branch_oracle.py", purpose = "Replay deterministic committed histories through complete copies and parent-linked deltas, compare all retained views and two-sided diffs, and detect injected errors."),
         impl.file("formal/postgres/branch_rows.py", purpose = "Replay fourteen durable native actions against full PostgreSQL table copies."),
+        impl.file("formal/branch_stateful.py", purpose = "Generate state-dependent branch histories and compare the native observations against eager copies."),
+        impl.file("stateful.blood", purpose = "Run generated histories through the local Database and report observable views."),
         impl.file("branchcheck.blood", purpose = "Observe one durable branch action per process through the public local Blood database API."),
         impl.file("pkg/branches/database_tests.blood", purpose = "Hold a reader over release, expiry and reclamation, recover the restored branch and independent writes, and retain a deletion through 100 successive forks."),
         impl.file("tools/verify", purpose = "Run the release-mode branch process against the independent oracle in the KV suite."),
