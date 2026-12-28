@@ -78,6 +78,12 @@ SQL commits wait for the local WAL sync. A worker uploads one pinned image
 at a time and retries from the latest local cut on failure. Budget local
 space for the live store, a pinned copy and verification replay.
 
+The worker isolates its file descriptor table before SQL starts listening.
+This keeps transfer and replay descriptors separate from the WAL and
+cancellation slots under the same open-file limit. The single_s3 server
+requires Linux support for `close_range` with `CLOSE_RANGE_UNSHARE` and
+`CLOSE_RANGE_CLOEXEC` and access to `/proc/thread-self/fd`.
+
 After losing the writer disk, fence the old writer before restoring. Use
 the saved database ID as `DB_ID`. The first command returns
 `selected POSITION TOKEN` from the published selector. Supply that exact

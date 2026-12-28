@@ -47,10 +47,10 @@ def command(data, port, remote):
 
 
 @contextmanager
-def running(data, remote):
+def running(data, remote, *, stderr=None):
     port = free_port()
     dsn = local["client"]["local_dsn"](local["HOST"], port)
-    with subprocess.Popen(command(data, port, remote), env=local["server_env"]()) as proc:
+    with subprocess.Popen(command(data, port, remote), env=local["server_env"](), stderr=stderr) as proc:
         watchdog = Timer(25, proc.kill)
         watchdog.start()
         try:
@@ -87,7 +87,7 @@ def reject(args):
 
 def descriptor_pressure(root, port, free):
     data = root / f"pressure-{free}"
-    failed = Event()
+    first, fail = Event(), Event()
     # Pause the selector retry and the first GET installing the scratch replay.
     stops = [(Event(), Event()) for _ in range(2)]
 
@@ -95,26 +95,36 @@ def descriptor_pressure(root, port, free):
         if request.command != "GET" or request.path.endswith("/selected"):
             return True
         selector = request.path.endswith("/selected-v2")
-        if selector and not failed.is_set():
+        if selector and not first.is_set():
+            first.set()
+            if not fail.wait(10):
+                return False
             request.send_response_only(503)
             request.send_header("Content-Length", "0")
             request.end_headers()
-            failed.set()
             return False
         pending, resume = stops[0 if selector else 1]
         pending.set()
         return resume.wait(10)
 
-    with s3["forwarding"](port, respond) as relay, running(data, relay) as (proc, holder):
+    log = root / f"pressure-{free}.log"
+    with log.open("wb") as out, s3["forwarding"](port, respond) as relay, \
+            running(data, relay, stderr=out) as (proc, holder):
         with psycopg.connect(holder.info.dsn, autocommit=True) as waiter:
             holder.execute("CREATE TABLE items(id bigint PRIMARY KEY, label text)")
-            if not failed.wait(3):
+            if not first.wait(3):
                 raise AssertionError("missing initial selector GET")
-            scratch = data / "db.v2/.archive-v2"
-            deadline = time.monotonic() + 3
-            while scratch.exists() and time.monotonic() < deadline:
-                time.sleep(0.01)
-            compare("initial pin released", scratch.exists(), False)
+            # Observe failure before returning any capacity. The SQL owner
+            # may need to retry removing its pin after the limit is restored.
+            with local["free_descriptors"](proc, 0 if free == 2 else free):
+                fail.set()
+                deadline = time.monotonic() + 3
+                while b"archive degraded" not in log.read_bytes():
+                    if time.monotonic() >= deadline:
+                        raise AssertionError(("missing archive failure", log.read_text()))
+                    time.sleep(0.01)
+            if free != 2:
+                compare("initial pin released", (data / "db.v2/.archive-v2").exists(), False)
             ident = (data / "identity.v2").read_bytes()[5:21].hex()
             key = f"database-v2/{ident}/selected-v2"
             selected = root / "store/zdb" / key

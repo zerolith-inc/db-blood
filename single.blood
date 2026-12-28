@@ -29,7 +29,7 @@ priv fn archive_command(restore: bool, path: str, database: types.DatabaseId, to
 // worker returns, including shutdown during a transfer. Deliver the
 // preparation back to the owner before sending the conditional PUT.
 priv enum ArchiveWork { Prepare(host.Archive), Publish(host.Archive, host.AuthorizedArchive) }
-priv enum ArchiveReply { Prepared(host.PreparedArchive), Published, Failed }
+priv enum ArchiveReply { Ready, Prepared(host.PreparedArchive), Published, Failed }
 
 priv fn transfer_archive(job: ArchiveWork, db: types.DatabaseId) -> ArchiveReply
     needs { std.sys.Fs, runtime.Objects, commit.Events }
@@ -51,21 +51,33 @@ priv fn transfer_archive(job: ArchiveWork, db: types.DatabaseId) -> ArchiveReply
 }
 
 priv fn archive_worker(work: std.sync.Channel<ArchiveWork>, replies: std.sync.Channel<ArchiveReply>,
-    db: types.DatabaseId) needs { std.sys.Fs, runtime.Objects, commit.Events } {
+    db: types.DatabaseId) needs { std.sys.Fs, runtime.Objects, runtime.ArchiveWorker, commit.Events } {
+    // Both libcurl and scratch replay open descriptors between SQL turns.
+    // The private table keeps their entire lifetime outside SQL admission.
+    if runtime.ArchiveWorker.isolate() == 0 {
+        let _ = replies.send(.Failed)
+        return
+    }
+    let _ = replies.send(.Ready)
     while (try work.recv()) is .Ok(job) {
         let reply = transfer_archive(job, db) ?? ArchiveReply.Failed
         let _ = replies.send(move reply)
     }
 }
 
+priv enum ArchivePhase { Idle, Transferring(host.Archive), Cleaning(host.Archive) }
+
 priv struct ArchiveProgress {
-    pin: Option<host.Archive> = .None,
+    phase: ArchivePhase = .Idle,
     cursor: Option<(u64, u64)> = .None,
     retry: u64 = 0,
 }
 
 priv fn close_progress(move state: ArchiveProgress) needs { std.sys.Fs } {
-    if state.pin is .Some(pin) { let _ = host.Archive.close(move pin) }
+    match state.phase {
+        .Transferring(pin) | .Cleaning(pin) => { let _ = host.Archive.close(move pin) },
+        .Idle => (),
+    }
 }
 
 // A failure keeps the entire local prefix and retries from the latest
@@ -75,7 +87,8 @@ priv fn poll_archive(work: std.sync.Channel<ArchiveWork>, replies: std.sync.Chan
     needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { branches.Error } {
     let now = std.sys.Clock.now()
     if now < state.retry { return }
-    if state.pin is .Some(pin) {
+    let failed = false
+    if state.phase is .Transferring(pin) {
         let .Ok(reply) = replies.try_recv() else { return }
         if reply is .Prepared(prepared) {
             let result: Option<host.AuthorizedArchive> = try host.authorize_archive(engine, pin, prepared)
@@ -84,20 +97,27 @@ priv fn poll_archive(work: std.sync.Channel<ArchiveWork>, replies: std.sync.Chan
                 return
             }
         }
-        if std.mem.replace(mut state.pin, .None) is .Some(done) { let _ = host.Archive.close(move done) }
-        if !(reply is .Published) {
-            state.cursor = .None
-            state.retry = now + 1000000000
-            std.sys.Stdio.eprintln("zerolith: archive degraded, retrying")
-            return
-        }
+        failed = !(reply is .Published)
+        if failed { state.cursor = .None }
+        state.phase = .Cleaning(pin.clone())
+    }
+    // A limit reduction can prevent even opening the directory for removal.
+    // Keep ownership and retry cleanup without waiting for a second reply.
+    if state.phase is .Cleaning(pin) {
+        if host.Archive.close(pin.clone()) { state.phase = .Idle }
+        else { failed = true }
+    }
+    if failed {
+        state.retry = now + 1000000000
+        std.sys.Stdio.eprintln("zerolith: archive degraded, retrying")
+        return
     }
     let cursor = engine.archive_cursor()?
     if state.cursor == .Some(cursor) { return }
     let pinned: Option<host.Archive> = try host.pin_archive(engine)
     if pinned is .Some(next) {
         state.cursor = .Some(cursor)
-        state.pin = .Some(next.clone())
+        state.phase = .Transferring(next.clone())
         let _ = work.send(.Prepare(move next))
         return
     }
