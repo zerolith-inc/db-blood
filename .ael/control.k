@@ -76,6 +76,8 @@ ael.Operation(ref.component("control"), "inspect") {
 
 impl.Bind(ref.invariant("scope_binding")) {
     verified_by = [
+        impl.file("pkg/pgwire/startup_tests.blood", purpose = "Check PostgreSQL startup against the available database names, including rejection of trial when only main is available, and SCRAM-SHA-256 against the RFC 7677 exchange."),
+        impl.file("formal/local_process.py", purpose = "Require explicit SCRAM authentication even for the local administrator and isolate simultaneous transactions. Check the recovered WAL commit time after a clock tick during direct and resumed Simple Queries."),
         impl.file("formal/Listing.lean", purpose = "Prove selection of exactly the permitted live roots, preserving strict ID order independently of permission order and duplicates."),
         impl.file("pkg/control/list_tests.blood", purpose = "List branches and independent pins with supplied ID permissions. Check current heads, deadlines, name reuse, release, failed sync and clock rollback across file recovery."),
         impl.file("pkg/control/dispatch_tests.blood", purpose = "For an already authorized caller, observe expiry during outcome lookup and deny access after restart and clock rollback. Observe deadlines before rejecting an invalid payload, route or outcome ID. Propagate clock synchronization failures on submission and lookup. Covers branch deadlines only."),

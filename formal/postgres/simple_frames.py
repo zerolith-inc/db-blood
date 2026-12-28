@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 import runpy
 import socket
-from struct import unpack, unpack_from
+from struct import pack, unpack, unpack_from
 
 from psycopg import pq
 
@@ -33,10 +33,12 @@ QUERIES = {
 }
 
 
-def receive(reader):
+def receive(reader, *, fatal=False):
     tag = reader.read(1)
     if not tag:
         raise AssertionError("unexpected end of PostgreSQL responses")
+    if fatal and tag != b"E":
+        raise AssertionError(("expected fatal response", tag))
     length, = unpack("!I", reader.read(4))
     if not 4 <= length <= 65536:
         raise AssertionError(("unexpected frame size for this workload", tag, length))
@@ -47,8 +49,49 @@ def receive(reader):
         # Keep the diagnostic fields checked by queries.py, independent of locale and field order.
         if not body.endswith(b"\0\0"):
             raise AssertionError(("unterminated ErrorResponse", body))
+        if fatal and b"VFATAL" not in body[:-2].split(b"\0"):
+            raise AssertionError(("expected fatal severity", body))
         body = sorted(f for f in body[:-2].split(b"\0") if f[:1] in b"CPstcdn")
     return tag, body
+
+
+def check_negotiation(host, port, ceiling):
+    # Both local endpoints decline each method once. A repeat is parsed
+    # as an unsupported protocol version, even across the other method.
+    unix = host.startswith("/")
+    address = os.path.join(host, f".s.PGSQL.{port}") if unix else (host, port)
+    # PostgreSQL replies in the legacy wire format for nonzero versions below 3.0.
+    # Only newer ErrorResponse frames carry a SQLSTATE.
+    for major, minor in ((0, 0), (0, 1), (0, 65535), (1, 0), (2, 0), (4, 0), (65535, 0)):
+        with socket.socket(socket.AF_UNIX if unix else socket.AF_INET) as sock:
+            sock.settimeout(5)
+            sock.connect(address)
+            options = b"user\0postgres\0database\0main\0\0"
+            sock.sendall(pack("!IHH", len(options) + 8, major, minor) + options)
+            with sock.makefile("rb") as reader:
+                if (0, 0) < (major, minor) < (3, 0):
+                    expected = (f"EFATAL:  unsupported frontend protocol {major}.{minor}: "
+                                f"server supports 3.0 to {ceiling}\n\0").encode()
+                    if reader.read(len(expected)) != expected:
+                        raise AssertionError(("legacy fatal startup response", major))
+                elif receive(reader, fatal=True) != (b"E", [b"C0A000"]):
+                    raise AssertionError(("unsupported protocol major", major))
+                if reader.read(1):
+                    raise AssertionError(("data after unsupported startup", major))
+    ssl, gss = 80877103, 80877104
+    for first, other in ((ssl, gss), (gss, ssl)):
+        for offers in ((first,), (first, other)):
+            with socket.socket(socket.AF_UNIX if unix else socket.AF_INET) as sock:
+                sock.settimeout(5)
+                sock.connect(address)
+                with sock.makefile("rb") as reader:
+                    for method in offers:
+                        sock.sendall(pack("!II", 8, method))
+                        if reader.read(1) != b"N":
+                            raise AssertionError(("expected negotiation refusal", offers, method))
+                    sock.sendall(pack("!II", 8, first))
+                    if receive(reader, fatal=True) != (b"E", [b"C0A000"]) or reader.read(1):
+                        raise AssertionError(("expected fatal unsupported protocol", offers))
 
 
 def exchange(sock, reader):
