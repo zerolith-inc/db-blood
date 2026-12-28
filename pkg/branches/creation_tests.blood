@@ -1,0 +1,74 @@
+namespace branches
+
+@tag("native")
+test "branch checkpoint refuses a child redirected to another customer before recovery" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let a = Actor { principal: "admin" }
+        {
+            let db = open_db(.Create)?
+            defer Database.close(move db)
+            for name in ["A", "B"] {
+                assert db.request(1, a, name, .Template { branch: 0, version: 0, name: name.clone() })?.outcome is .Created { .. }
+            }
+            assert db.apply(2, .Write { branch: 2, changes: [.{ key: [1], value: .Some([7]) }] })? == 3
+            let fork = Action.Fork { branch: 1, at: .Head, name: "child", ttl: .None }
+            assert db.request(3, a, "child", fork, .Some(1))?.outcome == .Created { source: 1, expires_at: .None }
+            assert db.apply(4, .Checkpoint)? == 5
+            assert db.latest(4, [1])? == .None
+        }
+        {
+            let journal = commit.Journal.open("data", .Recover, .{ bytes: [2; 16] })?
+            defer commit.Journal.close(move journal)
+            let blocks = journal.blocks()?
+            assert restore_position(blocks, [])? == 5
+            assert std.bytes.load_u64_le(blocks[0], blocks[0].len() - 8) == 1
+            blocks[0].put_u64_le(blocks[0].len() - 8, 3)
+            assert (try restore_position(blocks, [])) is .Err(Error.Corrupt)
+            journal.rotate(blocks)?
+        }
+        std.sim.Disk.crash(0)
+        let rejected = try {
+            let db = open_db(.Recover)?
+            Database.close(move db)
+            false
+        } catch { Error.Corrupt => true, _ => ? }
+        assert rejected
+    }
+}
+
+test "branch checkpoint binds forks and templates to their retained source across collection" {
+    let actions: Vec<Action> = [
+        .Template { branch: 0, version: 3, name: "copy" },
+        .Fork { branch: 0, at: .Version(3), name: "copy", ttl: .None },
+    ]
+    for action in actions {
+        let c = initial()
+        let actor = Actor { principal: "admin" }
+        publish(mut c, 1, 1, .Fork { source: 0, name: [1] })?
+        publish(mut c, 2, 2, .Write { branch: 0, changes: run_rows() })?
+        publish(mut c, 3, 3, .Write { branch: 1, changes: run_rows() })?
+        // Database version 3 resolves to main's cut 2, not branch 1's cut 3.
+        publish(mut c, 4, 4, .Managed(.{ actor: actor.clone(), request_id: "create", version: 4,
+            action: action.clone(), outcome: .Created { source: 2, expires_at: .None } }))?
+        let saved = checkpoint(c, 90000)?
+        assert decode_blocks(encode_blocks(saved)?)? == saved
+        saved.nodes[4].prior = 3
+        assert (try encode_blocks(saved)) is .Err(Error.Invalid)
+        saved.receipts[0].outcome = .Created { source: 3, expires_at: .None }
+        assert (try encode_blocks(saved)) is .Err(Error.Invalid)
+
+        publish(mut c, 5, 5, .Managed(.{ actor, request_id: "unlock", version: 5,
+            action: .Protection { id: 4, protected: false }, outcome: .Protection(false) }))?
+        publish(mut c, 6, 6, .Drop(4))?
+        let retired = checkpoint(c, 90000)?
+        assert decode_blocks(encode_blocks(retired)?)? == retired
+        retired.receipts[0].outcome = .Created { source: 3, expires_at: .None }
+        assert (try encode_blocks(retired)) is .Err(Error.Invalid)
+
+        publish(mut c, 7, 7, .Write { branch: 0, changes: run_rows() })?
+        let collected = checkpoint(c, 90000)?
+        assert collected.nodes.len() == 4 && collected.nodes[2].id == 3
+        assert decode_blocks(encode_blocks(collected)?)? == collected
+    }
+}
