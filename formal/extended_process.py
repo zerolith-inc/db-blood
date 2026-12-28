@@ -657,6 +657,12 @@ def mixed_boundaries(exchange, observer, oid, reference):
     # A complete Sync ends discard even when the body itself is invalid.
     bad_sync = wire["message"](b"S", b"x")
     invalid = (b"E", [b"C08P01"])
+    # An Execute must contain one terminated portal name and exactly one
+    # int32 row limit. A malformed frame aborts even an earlier implicit write.
+    for body in (b"", b"p", bytes(4), bytes(6), b"p" + bytes(4), b"p" + bytes(6)):
+        exchange(run(insert) + wire["message"](b"E", body) + run(insert) + sync,
+                 parsed, bound, complete("INSERT 0 1"), invalid, idle)
+        execute(observer, lookup, absent)
     exchange(bad_sync + bad_sync, invalid, idle, invalid, idle)
     exchange(run(insert) + flush, parsed, bound, complete("INSERT 0 1"))
     exchange(bad_sync, invalid, idle)
