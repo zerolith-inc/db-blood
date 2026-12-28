@@ -101,7 +101,10 @@ Reserve == /\ IF Full THEN free = 0 ELSE free >= 1
            /\ (probe \notin {"startup","served"} /\ ~Pending => free >= 2)
            /\ (probe = "startup" => ENABLED (NextProbe /\ probe' = "closed"))
 QueryStep == Cancel \/ Release \/ Prefix \/ Retry \/ Resume \/ Read \/ Leave \/ HalfClose
-Next == NextProbe \/ (~Pending /\ QueryStep /\ UNCHANGED <<free, probe>>)
+\* The cancellation barrier applies to the next Query. A completed
+\* session can still terminate and release an open transaction.
+Terminate == Full /\ peer = "pending" /\ Leave /\ UNCHANGED <<free, probe>>
+Next == Terminate \/ NextProbe \/ (~Pending /\ QueryStep /\ UNCHANGED <<free, probe>>)
 Service == /\ (probe = "startup" /\ free = 1 /\ peer = "waiting" =>
                ENABLED (Next /\ probe' = "received"))
            /\ (Pending => ~ENABLED (Next /\ probe' = "closed" /\ peer' # "cancelled"))
@@ -112,6 +115,7 @@ BoundaryOrder == probe = "prior" => /\ ~ENABLED (Next /\ Prefix)
                                     /\ ENABLED (Next /\ Discard)
 DeferredOrder == Full => /\ ~ENABLED (Next /\ Prefix)
                          /\ ENABLED (Next /\ Reopen)
+                         /\ (peer = "pending" => ENABLED (Next /\ Terminate))
                          /\ (probe = "full" => ENABLED (Next /\ Observe))
 Drain == (probe = "startup" \/ Pending) ~> probe \in {"client","closed","served"}
 Spec == Init /\ WF_vars(Reopen) /\ WF_vars(Discard) /\ WF_vars(Classify) /\ WF_vars(Standby) /\ WF_vars(Deliver) /\ [][Next]_vars /\ WF_query(Release) /\ WF_query(Prefix)

@@ -92,6 +92,41 @@ def limited_descriptors(proc, conn, port):
     readback(conn, ITEMS)
 
 
+def terminate_deferred(proc, port, observer):
+    dsn = client["local_dsn"](HOST, port)
+    for split in (False, True):
+        with closing(psycopg.connect(dsn, autocommit=True)) as conn, socket.socket() as queued:
+            queued.settimeout(3)
+            query(conn, "BEGIN; UPDATE items SET label='private' WHERE id=2",
+                  [{"tag": "BEGIN"}, {"tag": "UPDATE 1"}], "INTRANS")
+            with free_descriptors(proc, 0), socket.socket(fileno=os.dup(conn.pgconn.socket)) as sock:
+                queued.connect((HOST, port))
+                queued.sendall(struct.pack("!II", 8, 80877103))
+                # Complete this session's first Query while admission is deferred.
+                query(conn, "UPDATE items SET label='pending' WHERE id=2", [{"tag": "UPDATE 1"}], "INTRANS")
+                if select.select([queued], [], [], 0.05)[0]:
+                    raise AssertionError("expected deferred startup")
+                terminate = frames["message"](b"X", b"")
+                sock.settimeout(3)
+                if split:
+                    sock.sendall(terminate[:1])
+                    if select.select([sock], [], [], 0.05)[0]:
+                        raise AssertionError("partial Terminate closed the connection")
+                    terminate = terminate[1:]
+                sock.sendall(terminate)
+                if split:
+                    sock.shutdown(socket.SHUT_WR)
+                if sock.recv(1):
+                    raise AssertionError("unexpected Terminate reply")
+                # Check lock release before restoring the listener. This
+                # transaction rolls back and requires no durable commit.
+                query(observer, "BEGIN; UPDATE items SET label='acquired' WHERE id=2; ROLLBACK",
+                      [{"tag": "BEGIN"}, {"tag": "UPDATE 1"}, {"tag": "ROLLBACK"}])
+            if queued.recv(1) != b"N":
+                raise AssertionError("admission did not recover")
+        readback(observer, ITEMS)
+
+
 def check_wal_slot(proc):
     limit, _ = resource.prlimit(proc.pid, resource.RLIMIT_NOFILE)
     used = {int(fd) for fd in os.listdir(f"/proc/{proc.pid}/fd")}
@@ -427,6 +462,8 @@ def cancel_after_sync(holder, waiter, observer, proc=None, *, deferred_reader=No
             if full:
                 expected.append({"tag": "ROLLBACK"})
         cancel = send_cancel(stack, waiter)
+        if proc is not None and select.select([waiter.pgconn.socket], [], [], 0)[0]:
+            raise AssertionError("synchronous INSERT already replied at cancellation send")
         completion(waiter, expected, "IDLE")
         waiter.pgconn.send_query(b"BEGIN; UPDATE items SET label='next' WHERE id=2; COMMIT")
         if full:
@@ -764,6 +801,7 @@ def lifecycle(executable, root):
         with closing(psycopg.connect(client["local_dsn"](HOST, port), autocommit=True)) as live:
             readback(live, ITEMS)
             limited_descriptors(proc, live, port)
+            terminate_deferred(proc, port, live)
             pending(live, client["PRIVATE"])
             stop(proc, live, signal.SIGTERM)
 
