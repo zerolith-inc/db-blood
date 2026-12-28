@@ -111,6 +111,8 @@ def heap_limits(db):
     for value in (SAMPLE, "a" * 3000, "a" * 24):
         check(db, f"INSERT INTO ext VALUES ({vals},'{value}','12345')", "INSERT 0 1")
         check(db, "UPDATE ext SET s='123456'", LIMIT)
+        # A failure on the first row can mask an undersized later value.
+        check(db, f"UPDATE ext SET s='123456' WHERE v='{value}'", LIMIT)
         values.append(["1"] * 1014 + [value, "12345"])
         rows(db, "ext ORDER BY v", fields[:1014] + TEXT + s_field, sorted(values))
     inline = "a" * 23
