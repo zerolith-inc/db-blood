@@ -36,6 +36,7 @@ The test checks the specific startup errors for a second writer and a damaged st
 ```sh
 nix build
 nix develop -c python3 -I formal/local_process.py result/bin/zerolith
+nix develop -c python3 -I formal/local_workspace.py result/bin/zerolith
 ```
 
 For a persistent database, set `ZEROLITH_ADMIN_FILE` to a private file (mode
@@ -54,8 +55,25 @@ psql -X -W 'host=127.0.0.1 port=5432 user=postgres dbname=main sslmode=disable r
 This step of M6 serves the local administrator on IPv4 loopback and supports
 Simple Query for the demo SQL subset. A client can cancel its suspended
 Query during a lock wait. Uninterrupted computation still runs to completion
-on the event loop. TLS, extended query messages, branch
-credentials and the management CLI remain separate acceptance targets.
+on the event loop. TLS, extended query messages and branch
+credentials remain separate acceptance targets.
+
+### Branch a local database
+
+Before startup, use the same Unix account in both shells. Keep the socket and CLI state outside the database.
+
+```sh
+install -d -m 700 "$HOME/.local/state/zerolith" "$HOME/.local/state/zerolith/requests"
+export ZEROLITH_ADMIN_SOCKET="$HOME/.local/state/zerolith/admin.sock"
+export ZEROLITH_STATE_DIR="$HOME/.local/state/zerolith/requests"
+```
+
+[Branch and compare](docs/phase-1.md#1-give-an-agent-a-work-branch)
+or [inspect history](docs/phase-1.md#inspect-committed-activity).
+Remove the example branch with `zerolith branch drop trial --json`.
+Keep CLI state across restarts to retry against the same ID.
+Check `zerolith request show REQUEST_ID --json` or retry the original command
+with `--request-id REQUEST_ID`.
 
 Before changing behavior, [choose the counterexample and enable the local Git hook](docs/preflight.md#before-implementation).
 The [db-verification skill](.agents/skills/db-verification/SKILL.md) walks through the same process for agents.
@@ -108,7 +126,7 @@ See [Choosing verification methods and understanding their limits](docs/verifica
 | [Fork order](.ael/fork_order.k) | Distinguish fork request, publication and parent acknowledgement. | [Two-row interleavings](formal/ForkOrder.tla). |
 | [Local replay](.ael/recovery_order.k) | Distinguish surviving log records, sync, publication and acknowledgement. | [Two local batches and repeated restart](formal/RecoveryOrder.tla), [Blood process tests](tools/kv-recovery). |
 | [PostgreSQL](.ael/postgres.k) | Wire sessions, SQL, catalogs, privileges and nine client workflows. | [Direct SQL](pkg/executor/direct_tests.blood) on local branches and PostgreSQL reference checks. Wire clients pending. |
-| [Agent workspaces](.ael/control.k) | Database and branch grants, CLI, API, TTL, request replay and activity. | [Dispatch and expiry](formal/Admission.tla) and [history window laws](formal/HistoryWindow.lean). Server checks pending. |
+| [Agent workspaces](.ael/control.k) | Grants, TTL, request replay and activity. | [Local API and CLI](formal/local_workspace.py), [dispatch and expiry](formal/Admission.tla) and [history window laws](formal/HistoryWindow.lean). Scoped grants pending. |
 | [Key order](.ael/key_order.k) | Ordered composite keys and null placement. | [Lean framing laws](formal/KeyOrder.lean) and [PostgreSQL ordering and COPY checks](formal/postgres/transfer.py). |
 | [Record validation](.ael/records.k) | Block boundaries, compaction and retention. | [Finite binary example](formal/records.py) with corrupted and truncated records. |
 | [Branch oracle](.ael/branch_oracle.k) | Forks, pins, collection and two-sided diffs. | [Full-copy and delta models](formal/branch_oracle.py) and [native recovery](formal/branch_process.py). |
