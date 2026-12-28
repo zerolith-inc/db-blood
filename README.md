@@ -5,6 +5,7 @@
 Zerolith DB is a self-hosted, branchable PostgreSQL-compatible database project in **Blood**.
 The [branchable KV engine](docs/branch-kv.md) supports atomic batches, historical reads,
 named snapshots, two-sided diffs and local recovery from shared immutable runs and WAL.
+The [transaction engine](pkg/transactions/engine.blood) adds statement snapshots, private changes, savepoints and lock waits.
 The default executable runs the fork visibility reference. SQL and the CLI are planned.
 
 ## Start here
@@ -35,6 +36,7 @@ The release build checks every field against the Lean output.
 | Run inside `nix develop` | Coverage |
 | --- | --- |
 | `tools/verify blood` | Workspace lint, VM replay, native I/O, 256 byte cases and release output |
+| `blood test --engine native -k transactions -k locks` | [Concurrent KV schedules](docs/transaction-schedules.md), lock matrix, branch isolation and restart |
 | `tools/verify branches` | [Branch KV](docs/branch-kv.md) against eager copies, process kills, checkpoint reuse and damage. Also runs in `kv`. |
 | `tools/verify kv` | [Local store](docs/verification-tools.md) — TLC-generated crash schedules, native trace validation, SimDisk replay, damaged logs and Lean revision lookup. Also runs in `blood`. |
 | `tools/verify inventory` | [実装開始の条件と検証一覧](docs/preflight.md) · Check all AEL assignments without running experiments |

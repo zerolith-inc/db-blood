@@ -45,6 +45,17 @@
 
 リポジトリ直下で `nix develop -c tools/postgres` を実行します。専用 Unix ソケットの一時クラスタを作り、終了時に破棄します。同じ一時クラスタの環境でこの試験だけを起動するコマンドは `python3 -I formal/postgres/contention.py -v` です。`ZDB_REFERENCE_SOCKET` はそのクラスタのソケットディレクトリを指します。
 
-この結果は参照機で指定順に実行した場合に限ります。Blood との比較、任意の実行順での直列化可能性、待ち時間の上限や公平性、障害復旧、ブランチ間の分離は別途検証が必要です。
+この結果は参照機で指定順に実行した場合に限ります。SQL 経由の Blood との比較、任意の実行順での直列化可能性、待ち時間の上限や公平性は別途検証が必要です。
 
 [待ち先の観測](https://www.postgresql.org/docs/18/functions-info.html) ／ [ロックの競合と寿命](https://www.postgresql.org/docs/18/explicit-locking.html) ／ [分離レベルと直列化](https://www.postgresql.org/docs/18/transaction-iso.html)
+
+## BloodのKVで確認する範囲
+
+`nix develop -c blood test --engine native -k transactions -k locks` で実行できます。[取引エンジン](../pkg/transactions/engine.blood)が1つのDBを所有し、呼び出し側は複数の取引IDを使って操作を交互に進めます。
+
+- READ COMMITTED と READ UNCOMMITTED は文ごとに読み取り時点を固定します。読み取り中に2キーがまとめて更新され、24時間を過ぎて回収処理が走っても、同じ文では古い2件が見えます。次の文では両方とも新しくなります。
+- REPEATABLE READ と SERIALIZABLE は最初の文で時点を固定します。SERIALIZABLE の書き手は確定時に、空の範囲も含めて読み取ったキーの更新を調べます。競合すると取引全体を取り消します。この判定は保守的で、PostgreSQL が許す直列化可能な履歴でも再試行が必要になる場合があります。
+- 書き手はキーのロックを要求し、待機時は同じ引数で再開します。取得した時点の値で更新式を計算できます。SAVEPOINT 後の取消、同名の再利用、内側の RELEASE 後に最上位取引を待つ例、待機の取消による先行書き込みの解放を検査します。
+- 実ディスク上で、親の書き込み中に子を分岐して同じキーに別の値を確定します。終了時の未確定更新が再起動後に見えず、親子の確定済みの行だけが残ることを確認します。
+
+ロック管理単体では行4モードと表8モードを検査し、取引からの書き込みには行の UPDATE モードを使います。SQL のロック選択、待機後の述語評価、制約、タイムアウト、接続の応答は後続の検証対象です。
