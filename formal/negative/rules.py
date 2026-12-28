@@ -30,6 +30,13 @@ RULES = [
      "main = 0 /\\ valid /\\ winner = 0", "Fresh"),
     ("Transaction", "result' = <<result[1], cut[2], own>>",
      "result' = <<result[1], committed[2], own>>", "StatementView"),
+    ("CounterRead", 'observer = "active" /\\ Visible', 'FALSE', "NoCycle"),
+    ("CounterRead", """observer' = "commit" /\\ Visible""", 'FALSE', "NoCycle"),
+    ("CounterRead", """observer' = "commit" /\\ Visible""", 'Visible', "SelfOnly"),
+    ("CounterRead", "Relevant(Counter) \\subseteq skip",
+     r'(Relevant(Counter) \ {i \in kept : log[i] = "delete"}) \subseteq skip', "NoLostConflict"),
+    ("CounterRead", "THEN skip \\cup {Len(log')}", 'THEN skip', "SelfOnly"),
+    ("CounterRead", "Relevant(Span) \\subseteq mask", "Relevant(Counter) \\subseteq mask", "NoLostConflict"),
     ("AllocationOrder", "Max(high, live) + 1", "high + 1", "Disjoint"),
     ("AllocationOrder", "Max(high, live) + 1", 'Max(IF mode = "RR" THEN Cut ELSE high, live) + 1', "Disjoint"),
     ("AllocationOrder", "Max(high, ticket[t])", "ticket[t]", "PrivateBatch"),
@@ -133,7 +140,7 @@ def reject_other_rules():
 
 
 if __name__ == "__main__":
-    if len(RULES) != 27 or len({r[0] for r in RULES}) != 14:
+    if len(RULES) != 33 or len({r[0] for r in RULES}) != 15:
         raise AssertionError("missing TLC mutation")
     for rule in RULES:
         reject_tla(*rule)

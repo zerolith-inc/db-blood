@@ -161,6 +161,8 @@ ael.Operation(ref.component("transactions"), "allocate") {
 
 impl.Bind(ref.invariant("serial_execution")) {
     verified_by = [
+        impl.file("formal/CounterRead.tla", purpose = "Compare serializable counter and range reads after independent publication, an intervening snapshot, external changes and compaction against complete history."),
+        impl.file("formal/CounterRead.cfg", purpose = "Reject cycles and lost conflicts without treating an isolated allocation as a concurrent change."),
         impl.file("pkg/transactions/allocation_tests.blood", purpose = "Prevent locator ordering from contradicting a serializable read of an absent row."),
         impl.file("pkg/transactions/conflict_tests.blood", purpose = "Keep dependencies from locking reads across rollback to savepoint."),
         impl.file("pkg/transactions/transactions_tests.blood", purpose = "Compare repeatable read with serializable writers after both scan an empty range."),
