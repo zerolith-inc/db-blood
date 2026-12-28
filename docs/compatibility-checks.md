@@ -16,3 +16,20 @@
 候補試験は `nix develop -c tools/verify compat /絶対パス/起動プログラム` で実行します。プログラムは唯一の引数で渡された空の一時ディレクトリ内に新規DBとUnixソケット `.s.PGSQL.5432` を用意し、フォアグラウンドで動作してSIGTERMで終了します。postgresユーザー・同名DB、UTF-8、Cロケール、UTC、ISO YMD、IntervalStyle postgres、ローカル信頼接続を使用します。ロールとDBを作成するため、既存のDBに転送しないでください。実行時に起動プログラムのハッシュを記録します。任意のプログラムを渡せるため、この試験単独ではPhase 1の製品合格にしません。
 
 既知の差分は[承認リスト](../formal/postgres/known.json)で管理します。承認されたケースIDに限り、基準・候補の順に並べた応答ペアの `digest` が一致した場合に `known` と判定します。新規差分・差分内容の変化・ケース消失で失敗します。解消時は `improved` と記録し、例外を削除してから合格させます。実行中に基準も承認リストも更新しません。
+
+## 形式仕様と実行結果の照合
+
+[式の比較](../formal/postgres/expressions_probe.py)では、型の組み合わせから代入を除いた4,420件と境界例4件の応答を照合します。関数 `compare_components` はSQLを受け取り [observe](../formal/postgres/queries.py) と同じ形の応答を返す関数を2つ取ります。M5では片方をエンジンに接続できます。
+
+さらにseed 1807で64個の述語を生成します。NULLと重複を含む7行で、TRUE・FALSE・UNKNOWNへの分割（TLP）、指定行を含む条件（PQS）、真の個数（NoREC）、SELECT・UPDATE・DELETEの対象行と最終状態（DQE）、部分式の定数化（CODDTest）、実行した全件走査と索引走査（DQP）を検査します。DQPの観測にはPostgreSQLの設定とJSON実行計画が必要です。[Leanの証明](../formal/Rewrite.lean)は有限リスト上の全域的な述語に対する分割と計数を扱います。評価順や副作用、実装コードの正当性は範囲外です。
+
+[TxProbe](../formal/TxProbe.tla)から4分離レベル・1キー・2取引の160通りを生成します。[実行器](../formal/postgres/tx_probe.py)はSAVEPOINTの解放と巻き戻し、確定と中止、更新とロック読み取りを実行します。64通りでは観測接続が実際の待ち先を確認してから処理を進めます。各文で見える値を独立に再構成し、TLCの履歴と両サーバーの応答に照らします。未確定読み取り、再評価や巻き戻しの誤り、逆向きの待機を含む8履歴を拒否します。複数キーの競合やデッドロックは既存の[別の試験](transaction-schedules.md)で扱います。
+
+失敗後は次のコマンドで個別に再現できます。候補があれば `compat` の直後に起動プログラムを指定します。再現だけの実行は通常の校正の代わりになりません。
+
+```sh
+nix develop -c tools/verify compat --replay expressions target/evidence/expressions-failure.json
+nix develop -c tools/verify compat --replay tx target/evidence/tx-probe.json
+```
+
+生成した式はHypothesisで縮約します。再現を確認した `tree` と `pivot` は[固定回帰集](../formal/vectors/rewrite_regressions.jsonl)に追加し、次回以降は生成に先立って照合します。取引履歴は保存された分離レベルと手順を使い、TLCから期待値を作り直します。

@@ -1,12 +1,12 @@
 """Run identical workloads in two disposable clusters. Never connect to a user's DSN."""
 from contextlib import contextmanager
 from hashlib import sha256
+import argparse
 import json
 import os
 from pathlib import Path
 import runpy
 import subprocess
-import sys
 import tempfile
 import time
 
@@ -107,6 +107,20 @@ def transcripts(left, right, record):
             raise AssertionError("missing duplicate not detected")
 
 
+def model_probes(left, right, report):
+    expressions = runpy.run_path(str(HERE / "expressions_probe.py"))
+    tx = runpy.run_path(str(HERE / "tx_probe.py"))
+    counts = expressions["run"](left, right)
+    counts.update(tx["run"](left, right))
+    report["suites"]["models"] = counts
+    if (counts["scalar_values"] != 1252 or counts["scalar_errors"] != 3172 or counts["replayed"] < 1
+            or any(counts[key] != 64 for key in ("tlp", "pqs", "norec", "dqe", "coddtest", "dqp"))
+            or (counts["tx_schedules"], counts["tx_waits"], counts["tx_statements"],
+                counts["tx_negative_controls"]) != (160, 64, 2400, 8)):
+        raise AssertionError(("model population changed", counts))
+    print("SQL models: 4424 typed expressions, 64 predicates, 160 schedules, 64 waits.")
+
+
 def check(left, right, report):
     approved = json.loads((HERE / "known.json").read_text())
     known = approved if report["mode"] == "candidate" else {}
@@ -130,19 +144,19 @@ def check(left, right, report):
         raise AssertionError(f"unexpected differences, see {REPORT}")
     if "improved" in cases.values():
         raise AssertionError("remove resolved exceptions to protect the newly matching cases")
+    model_probes(left, right, report)
     for side, dsn in (("reference", left), ("peer", right)):
         report["suites"][side] = upstream["clients"](dsn)
     if report["suites"]["reference"] != report["suites"]["peer"]:
         raise AssertionError("inconsistent client case counts")
 
 
-
-def main(launcher=None):
+def main(launcher=None, replay=None):
     for key in list(os.environ):
         if key.startswith("PG"):
             del os.environ[key]
     os.environ.update(PGUSER="postgres", PGPORT="5432", PGDATABASE="postgres", LC_ALL="C", TZ="UTC")
-    mode = "candidate" if launcher else "calibration"
+    mode = "replay" if replay else ("candidate" if launcher else "calibration")
     report = dict(mode=mode, product="pending", revision=subprocess.check_output(
         ["git", "rev-parse", "HEAD"], text=True).strip(), reference="18.7", cases={},
         differences={}, suites={}, status="running")
@@ -154,7 +168,14 @@ def main(launcher=None):
     try:
         with tempfile.TemporaryDirectory(dir="/tmp", prefix="zdb-compare.") as tmp:
             with endpoint(Path(tmp) / "left") as left, endpoint(Path(tmp) / "right", launcher) as right:
-                check(left, right, report)
+                if replay:
+                    probe, path = replay
+                    if probe not in ("expressions", "tx"):
+                        raise ValueError("expected expressions or tx")
+                    report["replay"] = [probe, path]
+                    runpy.run_path(str(HERE / f"{probe}_probe.py"))["replay"](left, right, path)
+                else:
+                    check(left, right, report)
         report["status"] = "completed"
     except Exception as exc:
         report.update(status="failed", error=str(exc))
@@ -165,4 +186,7 @@ def main(launcher=None):
 
 
 if __name__ == "__main__":
-    main(*sys.argv[1:])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("launcher", nargs="?")
+    parser.add_argument("--replay", nargs=2, metavar=("PROBE", "FILE"))
+    main(**vars(parser.parse_args()))

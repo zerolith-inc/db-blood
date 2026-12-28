@@ -19,6 +19,7 @@ lean -DwarningAsError=true --run Predicates.lean > "$work/predicates.tsv" || {
 diff -u vectors/predicates.tsv "$work/predicates.tsv"
 
 lean -DwarningAsError=true KeyOrder.lean | sed "s/^'KeyOrder/Lean checked KeyOrder: 'KeyOrder/"
+lean -DwarningAsError=true Rewrite.lean
 lean -DwarningAsError=true HistoryWindow.lean
 lean -DwarningAsError=true Changes.lean
 lean -DwarningAsError=true RetainedIndex.lean
