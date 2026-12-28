@@ -38,6 +38,7 @@ ael.Operation(ref.component("postgres"), "extended_cycle") {
     interface = ref.interface("pgwire")
     post = [
         "Parse creates one prepared statement. Describe statement returns parameter type OIDs and row metadata or NoData. Bind supplies parameter formats, values and result formats. A NULL parameter has no payload and differs from an empty value.",
+        "Before ParseComplete resolve SELECT and DML relation and column names, predicates, ORDER BY, assignment targets, unknown literals and VALUES widths. Report analysis errors immediately with PostgreSQL character positions, even without Bind or Execute. Leave row constraints and numeric-to-bigint casts for later phases.",
         "A named statement lives until close or session reset. Replacing the unnamed statement, including by Simple Query, does not destroy named statements. A portal already bound has its own lifetime.",
         "A positive Execute limit can suspend a portal. Continue from the next row on another Execute. Distinguish PortalSuspended from CommandComplete even when a batch exactly fills the limit. Execution does not itself imply commit.",
         "Flush delivers buffered responses without a transaction boundary. Sync returns a single ReadyForQuery, publishing a successful implicit unit or rolling back a failed implicit unit. Preserve T or E inside an explicit block.",

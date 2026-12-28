@@ -42,6 +42,57 @@ def readback(conn, rows):
     return oid
 
 
+def parse_analysis(exchange, run, observer):
+    parse, complete = wire["parse"], wire["complete"]
+    parsed, bound, no_data = wire["PARSED"], wire["BOUND"], wire["NO_DATA"]
+    sync, idle = wire["message"](b"S"), (b"Z", b"I")
+    inserted = (parsed, bound, no_data, complete("INSERT 0 1"))
+
+    def unchanged():
+        execute(observer, "SELECT * FROM t ORDER BY k", dict(tag="SELECT 1", fields=FIELDS, rows=[["1", None]]))
+
+    execute(observer, "CREATE TABLE t(k bigint PRIMARY KEY, v text)", {"tag": "CREATE TABLE"})
+    exchange(run("INSERT INTO t VALUES(1,NULL)") + sync, *inserted, idle)
+    unchanged()
+    # No Bind or Execute for the invalid statement. Its analysis alone
+    # aborts the preceding Execute, preserving the earlier successful Sync.
+    bad = parse("", "SELECT * FROM t ORDER BY bad")
+    exchange(run("INSERT INTO t VALUES(2,NULL)") + bad + sync,
+             *inserted, (b"E", [b"C42703", b"P26"]), idle)
+    unchanged()
+
+    for sql, code, pos in [
+        ("SELECT * FROM nowhere", "42P01", 15),
+        ("SELECT * FROM t WHERE bad=1", "42703", 23),
+        ("SELECT * FROM t WHERE k='bad'", "22P02", 25),
+        ("SELECT * FROM t WHERE v=2", "42883", 24),
+        ("UPDATE t SET bad=1", "42703", 14),
+        ("UPDATE t SET bad=1 WHERE missing=5", "42703", 26),
+        ("UPDATE t SET k='bad'", "22P02", 16),
+        ("DELETE FROM t WHERE bad=1", "42703", 21),
+        ("DELETE FROM t WHERE v=2", "42883", 22),
+        ("INSERT INTO t VALUES('bad','x')", "22P02", 22),
+        ("INSERT INTO t VALUES('9223372036854775808')", "22003", 22),
+        ("INSERT INTO t VALUES(3,'x',4)", "42601", 28),
+        ("INSERT INTO t VALUES(2,'x'),(3)", "42601", 30),
+        ("INSERT INTO t VALUES(2,'x'),('bad','y')", "22P02", 30),
+    ]:
+        exchange(parse("", sql) + sync, (b"E", [f"C{code}".encode(), f"P{pos}".encode()]), idle)
+
+    # An omitted trailing column is legal. Row constraints and casts from
+    # numeric constants (unlike unknown strings) do not run during Parse.
+    for sql in ["INSERT INTO t VALUES(2)", "INSERT INTO t VALUES(NULL)", "INSERT INTO t VALUES(1)",
+                "INSERT INTO t VALUES(9223372036854775808)", "UPDATE t SET k=9223372036854775808"]:
+        exchange(parse("", sql) + sync, parsed, idle)
+    unchanged()
+    exchange(run("BEGIN") + sync, parsed, bound, no_data, complete("BEGIN"), (b"Z", b"T"))
+    exchange(bad + run("ROLLBACK") + sync, (b"E", [b"C42703", b"P26"]), (b"Z", b"E"))
+    exchange(run("ROLLBACK") + sync, parsed, bound, no_data, complete("ROLLBACK"), idle)
+    exchange(run("INSERT INTO t VALUES(2,NULL)") + sync, *inserted, idle)
+    execute(observer, "SELECT * FROM t ORDER BY k",
+            dict(tag="SELECT 2", fields=FIELDS, rows=[["1", None], ["2", None]]))
+
+
 def transcript(conn, observer, oid):
     # Split Describe / Execute / Sync with Flush. Reading the next response
     # also detects a premature ReadyForQuery or duplicate RowDescription.
@@ -88,6 +139,7 @@ def transcript(conn, observer, oid):
         exchange(run("ROLLBACK") + sync, parsed, bound, no_data, complete("ROLLBACK"), idle)
         exchange(run(SELECT) + sync, parsed, bound, frames["columns"](oid),
                  row(b"1", None), row(b"2", b""), row(b"3", "猫".encode()), complete("SELECT 3"), idle)
+        parse_analysis(exchange, run, observer)
         conn.finish()
         check("after Terminate", reader.read(1), b"")
 
