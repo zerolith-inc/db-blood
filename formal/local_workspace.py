@@ -67,6 +67,44 @@ def long_request_ids(prefix):
         check(api("GET", prefix + "/requests/" + quote(key, safe=""), 200), receipt)
 
 
+def early_errors(executable, root):
+    env = dict(os.environ, ZEROLITH_STATE_DIR=str(root / "state"))
+    env.pop("ZEROLITH_ADMIN_SOCKET", None)
+    drop = ["branch", "drop", "trial"]
+    create = ["branch", "create", "trial", "--from", "main", "--ttl", "0"]
+
+    def run(args, status, expected):
+        result = subprocess.run([executable, *args], env=env, capture_output=True, timeout=10)
+        check(result.returncode, status)
+        if not result.stdout.strip():
+            raise AssertionError(("missing JSON result", args, result.stderr))
+        check(json.loads(result.stdout), expected)
+        return result.stderr
+
+    invalid = dict(code="invalid", retry="fix_request")
+    named = [*drop, "--request-id", "existing", "--json"]
+    diagnostic = run(named, 2, dict(invalid, request_id="existing"))
+    check(b"ZEROLITH_ADMIN_SOCKET" in diagnostic, True)
+    env["ZEROLITH_ADMIN_SOCKET"] = str(root / "absent.sock")
+    run(named, 1, dict(code="unavailable", request_id="existing", retry="same_request_id"))
+    run([*create, "--request-id", "job", "--json"], 2, dict(invalid, request_id="job"))
+    run([*named, "--unknown"], 2, dict(invalid, request_id="existing"))
+    for key in ["-job", "--json", '猫"=1']:
+        run([*create, f"--request-id={key}", "--json"], 2, dict(invalid, request_id=key))
+    for args in [
+        [*create, "--json"],
+        [*drop, "--request-id", "--json"],
+        [*drop, "--json", "--request-id"],
+        [*drop, "--request-id", "-job", "--json"],
+        [*drop, "--request-id=", "--json"],
+        [*named, "--request-id=existing"],
+        [*named, "--request-id", "other"],
+        [*named, "--request-id"],
+        [*create, "--json", "--", "--request-id=fake"],
+    ]:
+        run(args, 2, invalid)
+
+
 def dsn(port, name):
     return client["local_dsn"](local["HOST"], port, dbname=name)
 
@@ -241,5 +279,6 @@ def replay(executable, root):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
+        early_errors(sys.argv[1], Path(tmp))
         replay(sys.argv[1], Path(tmp))
     print("M6 local workspace: psql, HTTP, CLI, two pinned diffs, name reuse, expiry and two crash recoveries checked.")
