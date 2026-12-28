@@ -99,7 +99,10 @@ impl.Bind(ref.invariant("bounded_work")) {
         impl.file("formal/Changes.lean", purpose = "Prove conservation of a charged dimension on transfer and release."),
         impl.file("formal/Budget.tla", purpose = "Interleave two distinct reservations, release, expiry and publication with row limits 0..2 and byte limits 0..3."),
         impl.file("pkg/executor/logical_cost_tests.blood", purpose = "Match SQL DML costs to fixed v2 record vectors and retain only live changes at transaction boundaries."),
+        impl.file("formal/WorkReservation.tla", purpose = "Interleave two sessions, a retried suffix and uncertain publication with row limits 0..3 and byte limits 0..5."),
+        impl.file("formal/WorkReservation.cfg", purpose = "Check both counters against surviving prefixes and terminal outcomes."),
+        impl.file("pkg/executor/work_budget_tests.blood", purpose = "Verify atomic row and byte reservations on SQL DML for a shared engine-local principal."),
         impl.file("formal/Budget.cfg", purpose = "Reject overcommit, false refusal, lost charges and post-expiry commit.")
     ]
-    unverified = [impl.Gap { reason = "Verify real byte vectors, concurrent runtime metering, savepoints, durable reservations, bulk changes and independent sequence work against the product." }]
+    unverified = [impl.Gap { reason = "Verify server identity binding, policy renewal, elapsed execution, durable recovery of reservations and spent work, bulk and catalog changes and independent sequence work." }]
 }

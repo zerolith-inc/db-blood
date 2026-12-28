@@ -5,7 +5,7 @@ import ael.impl
 ael.Flow("logical_meter_cases") {
     title = "Count logical effects before reserving write capacity"
     statement = "Compare uncompressed logical records to fixed reference bytes before charging an effect. Reserve rows and bytes together. Preserve independently spent work across partial and complete rollback."
-    description = "Reference revision 1 covers text keys, small typed tuples and two metadata examples. Field widths, type tags and metadata row counts are fixture conventions. Revision 2 covers bigint and text SQL DML. Other types, shared runtime accounting and durable recovery require separate evidence."
+    description = "Reference revision 1 covers text keys, small typed tuples and two metadata examples. Field widths, type tags and metadata row counts are fixture conventions. Revision 2 covers bigint and text SQL DML. Engine-local reservations cover two dimensions for explicitly bound sessions. Other types, elapsed time and durable recovery require separate evidence."
     mode = "pipeline"
     steps = [
         ael.Step(ref.component("control").operation("budget")) { action = "Reserve the last row and request another. Refuse the excess, release on rollback and retain independent sequence costs. Attempt to set a principal's budget in another database without administrative rights there. Deny the call and preserve the prior limits." },
@@ -16,7 +16,11 @@ ael.Flow("logical_meter_cases") {
         "Under the same checks require distinct counterexamples for faulty encoding, admission and reservation lifetime.",
         "For an implicit extended INSERT, require zero cost after Parse, Describe and Bind. Count the bound UTF-8 tuple once at Execute and publish only on successful Sync. Reject a premature Simple Query and discard the pending cost.",
         "For supported SQL INSERT, UPDATE and DELETE, freeze logical record v2 in network byte order. Write version 2 and ASCII I/U/D as one byte each, the creating branch (u64) and relation OID (u32), then the primary key or u64 row locator with a u32 byte length. On update write a one-byte key change flag and frame the new key if changed. For non-deletes write the u16 column count, then each type (ASCII b/t), presence byte and, if present, a u32 length and the signed eight-byte bigint or UTF-8 text. Do not persist the measurement record.",
-        "Compare complete v2 records with fixed bytes and lengths. In real sessions count every applied row before staging, including transient and repeated updates, independent of indexes and command tags. Compare pending and committed DML totals across no matches, partial failures, lock retries, engine savepoints, rollback and publication. Session totals measure observed commits only and do not enforce a shared budget."
+        "Compare complete v2 records with fixed bytes and lengths. In real sessions count every applied row before staging, including transient and repeated updates, independent of indexes and command tags. Compare pending and committed DML totals across no matches, partial failures, lock retries, engine savepoints, rollback and publication. Session totals measure observed commits only and do not enforce a shared budget.",
+        "Bind two SQL sessions to the same engine-issued work identity, including on different branches. Isolate another principal and reject stale identities. Test the 44-byte v2 insert and two such inserts at one byte below, exactly and one above. Distinguish omitted and zero limits. Check 53400 and statement atomicity for either exhausted dimension. Preserve live reservations and charges on edits and reject reductions below their sum.",
+        "Before Sync let an implicit Execute hold all 44 bytes. Reject a competing Simple Query. On a second Execute exceeding the limit free the entire unit, ignore queued work through Sync and permit the competitor to reserve immediately. On success transfer the hold only once at Sync.",
+        "After a waiting UPDATE, distinguish a committed predicate change from the lock owner rolling back. In the latter case retain the preceding 49-byte INSERT and reapply two 52-byte updates once each. At 152 bytes reject the cycle with 53400 and discard all rows and charges. At 153 bytes publish all three on Sync.",
+        "Observe shared costs while waiting and across retry, cancellation, engine savepoint rollback and release, disconnect and commit. Convert the successful publication exactly once. A lost outcome must remain reserved in this engine even when the transaction handle has been consumed."
     ]
     satisfies = [ref.requirement("reviewed_work")]
     preserves = [ref.invariant("bounded_work"), ref.invariant("scope_binding")]
@@ -26,6 +30,7 @@ impl.Bind(ref.flow("logical_meter_cases")) {
     verified_by = [
         impl.file("formal/logical_meter.py", purpose = "Compare logical record bytes to fixed vectors, exercise row and byte admission, savepoints and independent sequence charges, and detect faulty rules."),
         impl.file("formal/vectors/logical_meter.tsv", purpose = "Freeze the expected rows, byte lengths and exact logical bytes of reference revision 1."),
-        impl.file("pkg/executor/logical_cost_tests.blood", purpose = "Check exact v2 DML bytes and counts through SQL, including equal writes, changed keys, rollback and retry.")
+        impl.file("pkg/executor/logical_cost_tests.blood", purpose = "Check exact v2 DML bytes and counts through SQL, including equal writes, changed keys, rollback and retry."),
+        impl.file("pkg/executor/work_budget_tests.blood", purpose = "Check shared admission and reservation lifetime in live SQL sessions, including interrupted publication.")
     ]
 }
