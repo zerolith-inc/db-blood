@@ -7,3 +7,7 @@
 - Review the expected outcome before implementing it. Demonstrate a failing example or counterexample first, then run the affected checks against the implementation. Preserve minimal regressions.
 - Run `ael contract <source-path>` for affected Rust code. Keep approved specs and verifiers fixed during implementation. For an intentional contract change, review the AEL diff and regenerate pins with `ael pin`. Never weaken the oracle or narrow the verification domain to pass a check.
 - The initial storage direction is shared immutable sorted runs with branch-local deltas. Keep the visibility contract independent of physical layout.
+
+## Independent PR review
+
+- Before merging, check both `review/defect` and `review/scope` on the current PR head. Follow [the review procedure](docs/review.md) for missing checks, counterevidence and milestone integration. Reproduce findings before editing. Never treat model output as a test result.
