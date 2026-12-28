@@ -98,7 +98,7 @@ SELECT n FROM (VALUES (1),(2),(3)) AS t(n) ORDER BY n
 
 [TLA+モデル](../formal/Portals.tla)では、明示的なトランザクション内で名前付きSELECTポータル2個、各3行、取得上限0〜4、SAVEPOINTを1段に限定します。Bind、Execute、Close、Sync、SAVEPOINT、ROLLBACK TO、RELEASE、トランザクション終了の成功する操作を組み合わせ、取得位置、中断の有無、破棄される範囲を検査します。例えば、残り3行を上限3件で取得して完了とする誤った規則は、Bind直後のExecuteで反例になります。読み飛ばしとエラー回復は[別のモデル](../formal/Extended.tla)に分けています。
 
-[The two-server test](../formal/extended_process.py) fetches an unnamed SELECT in batches while another connection updates and deletes rows. It checks the original Bind snapshot, per-column formats, repeated Describe, Flush, Sync, Close and reuse after errors. [The Blood executor tests](../pkg/executor/portal_tests.blood) check that resuming never rescans the table and that branch expiry prevents the next batch or completion tag. The first Execute loads the matching rows into memory and retains their order for ORDER BY. The limit controls how many rows each response returns.
+[The two-server test](../formal/extended_process.py) interleaves named and unnamed SELECT batches while another connection updates and deletes rows. Two portals bound on opposite sides of an update return different versions of the same key, even after the source statement is closed and replaced. It checks the original Bind snapshot, per-column formats, repeated Describe, Flush, Sync, Close and reuse after errors. [The Blood executor tests](../pkg/executor/portal_tests.blood) check that resuming never rescans the table and that branch expiry prevents the next batch or completion tag. The first Execute loads the matching rows into memory and retains their order for ORDER BY. The limit controls how many rows each response returns.
 
 ## 分割取得と権限の失効
 
