@@ -1,0 +1,114 @@
+namespace pgwire
+
+@derive(Copy, Eq, Show)
+pub enum Error { InvalidReply }
+
+// The length includes the length word itself but excludes the tag.
+priv fn begin_frame(mut out: Vec<u8>, tag: u8) -> u64 {
+    out.push(tag)
+    let at = out.len()
+    out.push_u32_be(0)
+    at
+}
+
+priv fn end_frame(mut out: Vec<u8>, at: u64) fails { Error } {
+    let size = out.len() - at
+    if size > std.i32.MAX.to_u64() { fail Error.InvalidReply }
+    out.put_u32_be(at, size.to_u32())
+}
+
+priv fn cstring(mut out: Vec<u8>, value: str) fails { Error } {
+    if value.contains("\0") { fail Error.InvalidReply }
+    out.push_str(value)
+    out.push(0)
+}
+
+priv fn complete(mut out: Vec<u8>, tag: str) fails { Error } {
+    let at = begin_frame(mut out, 'C')
+    cstring(mut out, tag)?
+    end_frame(mut out, at)?
+}
+
+priv fn describe(mut out: Vec<u8>, fields: Vec<executor.Field>) fails { Error } {
+    if fields.len() > std.i16.MAX.to_u64() { fail Error.InvalidReply }
+    let at = begin_frame(mut out, 'T')
+    out.push_u16_be(fields.len().to_u16())
+    for field in fields {
+        let width: i16 = match field.oid {
+            20 => 8,  // int8
+            25 => -1, // text
+            26 => 4,  // oid
+            _ => fail Error.InvalidReply,
+        }
+        if field.modifier < std.i32.MIN.to_i64() || field.modifier > std.i32.MAX.to_i64() {
+            fail Error.InvalidReply
+        }
+        cstring(mut out, field.name)?
+        out.push_u32_be(field.table_oid)
+        out.push_u16_be(field.number.to_u16())
+        out.push_u32_be(field.oid.to_u32())
+        out.push_u16_be(width.to_u16())
+        out.push_u32_be(field.modifier.to_u32())
+        out.push_u16_be(0) // Simple Query always returns text format.
+    }
+    end_frame(mut out, at)?
+}
+
+priv fn data_row(mut out: Vec<u8>, row: Vec<Option<str>>, columns: u64) fails { Error } {
+    if row.len() != columns { fail Error.InvalidReply }
+    let at = begin_frame(mut out, 'D')
+    out.push_u16_be(columns.to_u16())
+    for cell in row {
+        if cell is .Some(text) {
+            if text.len() > std.i32.MAX.to_u64() { fail Error.InvalidReply }
+            out.push_u32_be(text.len().to_u32())
+            out.push_str(text)
+        } else {
+            out.push_u32_be(0xffff_ffff)
+        }
+    }
+    end_frame(mut out, at)?
+}
+
+priv fn diagnostic(mut out: Vec<u8>, error: executor.Diagnostic) fails { Error } {
+    if error.code.len() != 5 || error.position < 0 { fail Error.InvalidReply }
+    let at = begin_frame(mut out, 'E')
+    out.push_str("SERROR\0VERROR\0C")
+    cstring(mut out, error.code)?
+    // The executor retains structured diagnostics only.
+    out.push_str("MSQLSTATE ")
+    cstring(mut out, error.code)?
+    if error.position > 0 {
+        out.push('P')
+        out.push_u64(error.position.to_u64())
+        out.push(0)
+    }
+    if error.schema != "" { out.push('s'); cstring(mut out, error.schema)? }
+    if error.table != "" { out.push('t'); cstring(mut out, error.table)? }
+    if error.column != "" { out.push('c'); cstring(mut out, error.column)? }
+    if error.constraint != "" { out.push('n'); cstring(mut out, error.constraint)? }
+    out.push(0)
+    end_frame(mut out, at)?
+}
+
+// Each execute/resume reply carries only newly completed statements.
+pub fn encode(reply: executor.Reply) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = []
+    for result in reply.results {
+        match result {
+            .Empty => out.push_bytes(['I', 0, 0, 0, 4]),
+            .Command(tag) => complete(mut out, tag)?,
+            .Rows { tag, fields, rows, .. } => {
+                describe(mut out, fields)?
+                for row in rows { data_row(mut out, row, fields.len())? }
+                complete(mut out, tag)?
+            },
+            .Failure(error) => diagnostic(mut out, error)?,
+        }
+    }
+    if !reply.waiting {
+        let state: u8 = match reply.state { .Idle => 'I', .InTrans => 'T', .InError => 'E' }
+        out.push_bytes(['Z', 0, 0, 0, 5, state])
+    }
+    out
+}
