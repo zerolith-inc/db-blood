@@ -14,85 +14,22 @@ import tempfile
 import psycopg
 from psycopg.sql import Identifier, SQL
 
-SEED = """CREATE TABLE items (id bigint PRIMARY KEY, label text NOT NULL);
-   CREATE INDEX items_label ON items(label);
-   INSERT INTO items VALUES (1, 'base'), (2, 'keep');"""
-TRIAL = """ALTER TABLE items ADD COLUMN child_only text;
-   DELETE FROM items WHERE id = 1;
-   UPDATE items SET label = 'child' WHERE id = 2;"""
 
-# Seed, left and right. Each string is a separate Simple Query on that side.
-CASES = {
-    "demo": (SEED, [], [TRIAL]),
-    "divergent": (SEED, ["UPDATE items SET label = 'parent' WHERE id = 1",
-                         "ALTER TABLE items ADD COLUMN parent_only text"], [TRIAL]),
-    "edits": (
-        SEED + " CREATE TABLE bag(v text); INSERT INTO bag VALUES (NULL),(NULL),('');",
-        ["BEGIN; ALTER TABLE items ADD COLUMN pending text; CREATE INDEX lost ON items(pending); ROLLBACK",
-         "CREATE INDEX side_idx ON items(id)",
-         "UPDATE items SET label = 'left' WHERE id = 1",
-         "UPDATE items SET id = 3 WHERE id = 2",
-         "INSERT INTO bag VALUES (NULL),(NULL)"],
-        ["UPDATE items SET label = 'draft' WHERE id = 2",
-         "UPDATE items SET label = 'keep' WHERE id = 2",
-         "ALTER TABLE items ADD COLUMN note text",
-         "CREATE INDEX side_idx ON items(note)",
-         "UPDATE items SET label = 'right' WHERE id = 1",
-         "UPDATE items SET note = 'new' WHERE id = 1",
-         "DELETE FROM bag; INSERT INTO bag VALUES (''),(''),(''),(NULL)"]),
-    "created": (
-        SEED,
-        ["CREATE TABLE events (id bigint PRIMARY KEY, label text)",
-         "INSERT INTO events VALUES (2, 'left'), (1, NULL)"],
-        ["CREATE TABLE events (id bigint PRIMARY KEY, label text)",
-         "INSERT INTO events VALUES (3, 'right'), (1, NULL)"]),
-    "replacement": (
-        SEED,
-        ["BEGIN; DROP INDEX items_label; CREATE INDEX items_label ON items(label); ROLLBACK"],
-        ["DROP INDEX items_label; CREATE INDEX items_label ON items(label)"]),
-}
+def fixtures():
+    # One transcript per line. Each SQL string is a separate Simple Query.
+    # Row images use their own cut's schema. Counts cover the entire row.
+    cases, expected = {}, {}
+    path = Path(__file__).resolve().parents[1] / "vectors" / "logical_diff.tsv"
+    for line in path.read_text().splitlines():
+        case, seed, left, right, changes = line.split("\t")
+        if case in cases:
+            raise ValueError(f"duplicate logical diff case: {case}")
+        cases[case] = (json.loads(seed), json.loads(left), json.loads(right))
+        expected[case] = json.loads(changes)
+    return cases, expected
 
-# Ordered JSON fixtures, not a wire format. Row images use the schema of
-# their own cut. Counts are before/after multiplicities of the entire row.
-# Each create introduces an object on that side. No physical IDs are exposed.
-CHILD = [
-    ["add_column", "items", "child_only", "text", "nullable"],
-    ["delete", "items", [1, "base"]],
-    ["update", "items", [2, "keep"], [2, "child", None]],
-]
-EXPECTED = {
-    "demo": {"left": [], "right": CHILD},
-    "divergent": {
-        "left": [["add_column", "items", "parent_only", "text", "nullable"],
-                 ["update", "items", [1, "base"], [1, "parent", None]]],
-        "right": CHILD,
-    },
-    "edits": {
-        "left": [["count", "bag", [None], 2, 4],
-                 ["create_index", "items", "side_idx", "id"],
-                 ["update", "items", [1, "base"], [1, "left"]],
-                 ["delete", "items", [2, "keep"]],
-                 ["insert", "items", [3, "keep"]]],
-        "right": [["count", "bag", [None], 2, 1],
-                  ["count", "bag", [""], 1, 3],
-                  ["add_column", "items", "note", "text", "nullable"],
-                  ["create_index", "items", "side_idx", "note"],
-                  ["update", "items", [1, "base"], [1, "right", "new"]]],
-    },
-    "created": {
-        "left": [["create_table", "events", [["id", "bigint", "primary_key"], ["label", "text", "nullable"]]],
-                 ["insert", "events", [1, None]],
-                 ["insert", "events", [2, "left"]]],
-        "right": [["create_table", "events", [["id", "bigint", "primary_key"], ["label", "text", "nullable"]]],
-                  ["insert", "events", [1, None]],
-                  ["insert", "events", [3, "right"]]],
-    },
-    "replacement": {
-        "left": [],
-        "right": [["drop_index", "items", "items_label", "label"],
-                  ["create_index", "items", "items_label", "label"]],
-    },
-}
+
+CASES, EXPECTED = fixtures()
 
 
 def verify(case, candidate):
@@ -143,19 +80,21 @@ def reconstruct(base, changes, side):
                 if removed != [tuple(old)]:
                     raise AssertionError(("old row", old, removed))
             elif op == "count":
-                row, before, after = args
-                removed = base.execute(SQL("DELETE FROM {} WHERE v IS NOT DISTINCT FROM %s").format(
-                    Identifier(table)), row).rowcount
+                row, before, _ = args
+                removed = 0
+                if table in inherited.values():
+                    removed = base.execute(SQL("DELETE FROM {} WHERE v IS NOT DISTINCT FROM %s").format(
+                        Identifier(table)), row).rowcount
                 if removed != before:
                     raise AssertionError(("old count", row, before, removed))
-                for _ in range(after):
-                    base.execute(SQL("INSERT INTO {} VALUES (%s)").format(Identifier(table)), row)
 
         for change in changes:
             match change:
                 case ["create_table", table, [["id", "bigint", "primary_key"], [name, "text", "nullable"]]]:
                     base.execute(SQL("CREATE TABLE {} (id bigint PRIMARY KEY, {} text)").format(
                         Identifier(table), Identifier(name)))
+                case ["create_table", table, [["v", "text", "nullable"]]]:
+                    base.execute(SQL("CREATE TABLE {} (v text)").format(Identifier(table)))
                 case ["add_column", table, name, "text", "nullable"]:
                     base.execute(SQL("ALTER TABLE {} ADD COLUMN {} text").format(
                         Identifier(table), Identifier(name)))
@@ -176,7 +115,10 @@ def reconstruct(base, changes, side):
                         Identifier(table), SQL(",").join(SQL("%s") for _ in row)), row).fetchone()
                     if inserted != tuple(row):
                         raise AssertionError(("new row", row, inserted))
-                case ["delete", _, _] | ["count", _, _, _, _]:
+                case ["count", table, row, _, after]:
+                    for _ in range(after):
+                        base.execute(SQL("INSERT INTO {} VALUES (%s)").format(Identifier(table)), row)
+                case ["delete", _, _]:
                     pass
                 case _:
                     raise AssertionError(("unexpected change", change))
@@ -204,7 +146,7 @@ def candidate_controls():
     # leave the reconstructed endpoint unchanged and require exact comparison.
     left, right = EXPECTED["edits"]["left"], EXPECTED["edits"]["right"]
     mutations = [
-        ("demo", "right", CHILD[1:]),
+        ("demo", "right", EXPECTED["demo"]["right"][1:]),
         ("divergent", "left", []),
         ("divergent", "left", [*EXPECTED["divergent"]["left"],
                                ["update", "items", [2, "keep"], [2, "keep", None]]]),
@@ -245,6 +187,14 @@ def replay_controls(case, base, views):
             ("left", "rows", left[:1]),
             ("right", "rows", [right[0], right[2]]),  # omitted the row common to both sides
             ("right", "rows", left),
+        ]
+    elif case == "created_bag":
+        bad_views = [
+            ("right", "rows", [right[0], ["count", "bag", [None], 0, 1], right[2]]),
+            ("right", "rows", right[:2]),  # omitted the empty strings
+        ]
+        bad_images = [
+            ("old count", [right[0], ["count", "bag", [None], 1, 2], right[2]]),
         ]
     elif case == "replacement":
         bad_views = [("right", "origins", []), ("left", "origins", right)]
