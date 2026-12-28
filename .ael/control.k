@@ -91,8 +91,14 @@ impl.Bind(ref.invariant("scope_binding")) {
     unverified = [impl.Gap { reason = "Exercise actual SQL and API access across tenants, revocation, credential expiry, name reuse and wake-up." }]
 }
 
+impl.Bind(ref.component("control")) {
+    owns = [impl.glob("pkg/control/**")]
+}
+
 impl.Bind(ref.invariant("request_identity")) {
     verified_by = [
+        impl.file("formal/Mutation.lean", purpose = "Recover the original selectors and TTL patch from every accepted typed source and lifetime change."),
+        impl.file("pkg/control/mutation_tests.blood", purpose = "Decode branch and snapshot JSON into the submitted request ID and exact action, rejecting malformed and ambiguous requests before admission."),
         impl.file("pkg/branches/managed_tests.blood", purpose = "Check committed decisions and conflicts across a lost WAL response, checkpoint, TTL changes, pinned reads and name reuse."),
         impl.file("formal/ExpiryFloor.tla", purpose = "Remember crossed deadlines across crashes and backwards clock adjustments without publishing an edit."),
         impl.file("formal/ExpiryFloor.cfg", purpose = "Require durable admission before reply, version preservation and untimed refusal."),
