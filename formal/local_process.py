@@ -795,12 +795,13 @@ def sessions(proc, port):
     frames["check_negotiation"](HOST, port, "3.0")
     dsn = client["local_dsn"](HOST, port)
     # Validate admission with the same authenticated role and another database.
-    other = psycopg.pq.PGconn.connect(client["local_dsn"](HOST, port, dbname="missing").encode())
-    try:
-        if other.status != psycopg.pq.ConnStatus.BAD or b"missing" not in other.error_message:
-            raise AssertionError("unresolved database must be refused explicitly")
-    finally:
-        other.finish()
+    for name in ("missing", "trial"):
+        other = psycopg.pq.PGconn.connect(client["local_dsn"](HOST, port, dbname=name).encode())
+        try:
+            if other.status != psycopg.pq.ConnStatus.BAD or name.encode() not in other.error_message:
+                raise AssertionError("unresolved database must be refused explicitly")
+        finally:
+            other.finish()
     protocol_errors(dsn)
     client["check_server"](HOST, port)
     frames["check_connection"](psycopg.pq.PGconn.connect(dsn.encode()))
