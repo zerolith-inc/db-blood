@@ -75,6 +75,8 @@ impl.Bind(ref.component("postgres")) {
 impl.Bind(ref.invariant("sql_observations")) {
     verified_by = [
         impl.file("formal/DataRow.lean", purpose = "Prove the four-byte length and field payload round trip, preserving NULL, empty data and arbitrary trailing bytes."),
+        impl.file("formal/SimpleWait.tla", purpose = "Distinguish a blocked peer from the holder that must commit or disconnect before resumption."),
+        impl.file("formal/SimpleWait.cfg", purpose = "Require one prefix, one completion, a consistent read and progress for a pair of pipelined queries."),
         impl.file("pkg/pgwire/frontend_tests.blood", purpose = "Consume one complete frontend frame and preserve later messages across partial reads and recoverable Query errors."),
         impl.file("pkg/pgwire/reply_tests.blood", purpose = "Compare Simple Query wire bytes, field origins, NULL lengths, error fields and prefix-only output during waits with one final ReadyForQuery."),
         impl.file("formal/local_process.py", purpose = "Replay the reference psql and Simple Query wire transcripts through the release server before and after process boundaries."),

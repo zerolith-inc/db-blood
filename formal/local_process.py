@@ -7,6 +7,7 @@ from hmac import digest
 import os
 import runpy
 import secrets
+import select
 import signal
 import socket
 import subprocess
@@ -144,6 +145,37 @@ def damaged_store(executable, data):
         raise AssertionError("rewrote damaged store on refusal")
 
 
+def contention(dsn, holder, commit):
+    query(holder, "BEGIN; UPDATE items SET label='busy' WHERE id=2",
+          [{"tag": "BEGIN"}, {"tag": "UPDATE 1"}], "INTRANS")
+    waiter = psycopg.pq.PGconn.connect(dsn.encode())
+    try:
+        with socket.socket(fileno=os.dup(waiter.socket)) as sock, sock.makefile("rb") as reader:
+            sock.settimeout(5)
+            sql = ["BEGIN; UPDATE items SET label='keep' WHERE label='keep'; COMMIT",
+                   "UPDATE items SET label='keep' WHERE id=2"]
+            sock.sendall(b"".join(frames["message"](b"Q", frames["string"](q)) for q in sql))
+            # The first Query is allowed to buffer its prefix. Its UPDATE
+            # must not finish while the holder is open.
+            prefix = []
+            if select.select([sock], [], [], 0.1)[0]:
+                prefix.append(frames["receive"](reader))
+                if prefix != [frames["complete"]("BEGIN")]:
+                    raise AssertionError(prefix)
+            if commit:
+                query(holder, "COMMIT", [{"tag": "COMMIT"}])
+            else:
+                holder.close()
+            tags = ["BEGIN", "UPDATE 0" if commit else "UPDATE 1", "COMMIT"]
+            expected = [frames["complete"](t) for t in tags]
+            expected += [(b"Z", b"I"), frames["complete"]("UPDATE 1"), (b"Z", b"I")]
+            actual = prefix + [frames["receive"](reader) for _ in expected[len(prefix):]]
+            if actual != expected:
+                raise AssertionError((expected, actual))
+    finally:
+        waiter.finish()
+
+
 def sessions(port):
     dsn = client["local_dsn"](HOST, port)
     # Validate admission with the same authenticated role and another database.
@@ -163,6 +195,9 @@ def sessions(port):
         readback(second, ITEMS)
         query(first, "ROLLBACK", [{"tag": "ROLLBACK"}])
         readback(second, ITEMS)
+        for commit in (True, False):
+            contention(dsn, first, commit)
+            readback(second, ITEMS)
 
 
 def lifecycle(executable, root):

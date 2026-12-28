@@ -9,6 +9,8 @@ import shutil
 ROOT = Path(__file__).resolve().parents[1]
 # Model, changed expression, replacement, required original detector.
 RULES = [
+    ("SimpleWait", "sent' = sent /", "sent' = Append(sent, \"begin\") /", "Once"),
+    ("SimpleWait", "value' = value + 2", "value' = 2", "Once"),
     ("Visibility", "UNCHANGED <<base, delta>>", "base' = parent' /\\ UNCHANGED delta", "ParentIsolation"),
     ("Quorum", "IF Len(wal[2]) >= Len(wal[i])", "IF Len(wal[2]) < Len(wal[i])", "Preserve"),
     ("Quorum", "THEN wal[2] ELSE wal[i]", r"THEN wal[2] \o wal[i] ELSE wal[i]", "ElectionSource"),
@@ -122,7 +124,7 @@ def reject_other_rules():
 
 
 if __name__ == "__main__":
-    if len(RULES) != 16 or len({r[0] for r in RULES}) != 12:
+    if len(RULES) != 18 or len({r[0] for r in RULES}) != 13:
         raise AssertionError("missing TLC mutation")
     for rule in RULES:
         reject_tla(*rule)
