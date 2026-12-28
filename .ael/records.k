@@ -71,7 +71,7 @@ ael.Component("storage_reference") {
 
 impl.Bind(ref.component("storage_reference")) {
     owns = [impl.glob("formal/records.py"), impl.glob("formal/branch_oracle.py"), impl.glob("formal/branch_process.py"), impl.glob("formal/branch_stateful.py"), impl.glob("formal/histories.py"), impl.glob("formal/replay.py"),
-        impl.glob("formal/single_server.py"), impl.glob("formal/SingleServer.tla"),
+        impl.glob("formal/restore_status.py"), impl.glob("formal/single_server.py"), impl.glob("formal/SingleServer.tla"),
         impl.glob("formal/archive_gc.py"), impl.glob("formal/archive_restore.py"), impl.glob("formal/s3_restore.py"), impl.glob("formal/retained_index.py")]
 }
 
@@ -114,6 +114,8 @@ ael.Flow("archive_interruption_cases") {
         "Repeat both interrupted quiescent publications with the last WAL checksum byte flipped beyond the receipt for 11. Reject the retry before changing any source, replay or destination file.",
         "With 11 selected, pin 12 from the open engine. Withhold a real S3 PUT reply while the same owner commits and syncs 13, checkpoints 14 and collects the old log. Restore 11 during the stall. Deliver the reply and restore exactly 12, or drop it and retain 11. In both cases publish 14 from the reopened engine and restore after source loss.",
         "In the resident single_s3 server, hold a WAL PUT while committing through SQL. Keep the selected cut unchanged. Kill and reopen offline, retry, commit through a second held PUT, then lose the source with a newer unarchived row. Require the exact selected token and original database identity for explicit restore. Refuse missing dependencies and incompatible profiles. Read only committed archived rows and retain a new write across restart.",
+        "For a private single-writer directory report the committed database position through the observed durable head, local WAL size, unconfirmed tail bytes and selected run bytes without recovering the source. In single_s3 report selector metadata separately. Require independent replay of the selected dependencies and a matching local history before reporting external coverage and position lag. Refuse inconsistent samples and distinguish unavailable coverage from zero lag.",
+        "Inspect local and single_s3 during SQL updates and an interrupted WAL PUT. Retain the old external position while the writer advances and verify catch-up after restart. Distinguish a checkpoint and two frames at position 12 from an unconfirmed local tail. Require unavailable coverage for an offline endpoint, a missing or changed selector, a foreign or divergent history, a false replay position and absent or corrupted dependencies. Preserve the source and all objects.",
         "Track external coverage and WAL bytes independently. On archive unavailability or capacity exhaustion protect recovery and active views, stop unsafe new work and expose the limiting resource. Releasing the last root permits removal only after dependency revalidation."
     ]
     satisfies = [ref.requirement("recover_committed_prefix"), ref.requirement("shared_storage")]
@@ -122,6 +124,7 @@ ael.Flow("archive_interruption_cases") {
 
 impl.Bind(ref.flow("archive_interruption_cases")) {
     verified_by = [
+        impl.file("formal/restore_status.py", purpose = "Compare live SQL and checkpoint cuts with verified S3 replay, missing objects, selector loss and interrupted uploads without changing either store."),
         impl.file("formal/SingleServer.tla", purpose = "Bound one SQL commit during a pinned transfer, crash or finish, retry and restore from the selected prefix."),
         impl.file("formal/single_server.py", purpose = "Hold a WAL PUT during SQL commits, recover offline, retry and restore only the explicit selected cut after source loss."),
         impl.file("formal/LiveArchive.tla", purpose = "Interleave one pinned upload, one commit and one rotation. Check selector safety and retry after GC with and without a PUT reply."),
