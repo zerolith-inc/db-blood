@@ -114,6 +114,8 @@ impl.Bind(ref.component("control")) {
 
 impl.Bind(ref.invariant("request_identity")) {
     verified_by = [
+        impl.file("pkg/http/outcome_tests.blood", purpose = "Check the full percent-encoded outcome ID separately from the ordinary header budget in both directions."),
+        impl.file("pkg/http/database_tests.blood", purpose = "Refuse the extended outcome lookup budget on obsolete tenant routes in both HTTP directions."),
         impl.file("pkg/executor/activity_tests.blood", purpose = "Count each effective management change once with the original actor, source, request and target. Exclude business rejections and preserve receipts beyond activity expiry."),
         impl.file("pkg/branches/activity_tests.blood", purpose = "Check the durable actor after a lost response and a retry from another run. Reject ambiguous SQL record framing and malformed activity at recovery."),
         impl.file("pkg/control/dispatch_tests.blood", purpose = "Dispatch six JSON mutations for an already authorized actor and database. On clock rollback, replay known results and return 503 for new decisions without reserving the ID. Check durable receipts, another run, principal isolation, invalid input, changed payloads and lost replies on a real file store. Confirm that observing expiry on rejected input leaves the request ID free and consumes no operation version."),
