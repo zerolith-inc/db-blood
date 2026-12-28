@@ -1,0 +1,124 @@
+namespace parser
+
+@tag("native")
+test "DDL and edits keep their table names and typed operands in source order" {
+    provide { PgQuery } {
+        let actual = batch("""
+            CREATE TABLE "Book" (id bigint PRIMARY KEY, name text NOT NULL);
+            CREATE INDEX by_name ON "Book"(name);
+            INSERT INTO "Book" VALUES (0,''),(-9223372036854775808, '猫;'),(9223372036854775807,'cat');
+            ALTER TABLE "Book" ADD COLUMN note text;
+            UPDATE "Book" SET note=NULL WHERE name='猫;';
+            DELETE FROM "Book" WHERE id=0;
+            SELECT * FROM "Book" WHERE name='' ORDER BY id;
+            """)?
+        let expected: Vec<Statement> = [
+            .Create { table: "Book", columns: [
+                .{ name: "id", kind: .Bigint, primary: true, required: true },
+                .{ name: "name", kind: .Text, required: true },
+            ] },
+            .Index { name: "by_name", table: "Book", column: "name" },
+            .Insert { table: "Book", rows: [
+                [.Integer(0), .String("")], [.Integer(std.i64.MIN), .String("猫;")],
+                [.Integer(std.i64.MAX), .String("cat")],
+            ] },
+            .Add { table: "Book", column: .{ name: "note", kind: .Text } },
+            .Update { table: "Book", column: "note", value: .Null,
+                predicate: .Some(.{ column: "name", value: .String("猫;") }) },
+            .Delete { table: "Book", predicate: .Some(.{ column: "id", value: .Integer(0) }) },
+            .Select { table: "Book", predicate: .Some(.{ column: "name", value: .String("") }), order: .Some("id") },
+        ]
+        assert actual == expected
+    }
+}
+
+@tag("native")
+test "whole-query syntax and unsupported statements have different failure boundaries" {
+    provide { PgQuery } {
+        assert (try batch("BEGIN; SELECT '猫'; SELCT 2; COMMIT")) is .Err(Error.Syntax { .. })
+        assert batch("; /* nothing */ ;")?.is_empty()
+        let commands: Vec<Statement> = [.Begin, .Commit, .Rollback]
+        assert batch("BEGIN; COMMIT; ROLLBACK")? == commands
+        let mixed = batch("BEGIN; DELETE FROM t WHERE k <> 0; ROLLBACK")?
+        assert mixed.len() == 3
+        assert mixed[0] is .Begin && mixed[2] is .Rollback
+        assert mixed[1] != batch("DELETE FROM t")?[0]
+        assert mixed[1] != batch("DELETE FROM t WHERE k = 0")?[0]
+    }
+}
+
+@tag("native")
+test "extra clauses never collapse into a simpler executable statement" {
+    provide { PgQuery } {
+        for pair in [
+            ["DELETE FROM t", "DELETE FROM t WHERE k IS NULL"],
+            ["DELETE FROM t", "DELETE FROM t RETURNING *"],
+            ["DELETE FROM t", "DELETE FROM tenant.t"],
+            ["UPDATE t SET v=1", "UPDATE t SET v=1, k=2"],
+            ["UPDATE t SET v=1", "UPDATE t SET v=1 FROM s"],
+            ["INSERT INTO t VALUES (1)", "INSERT INTO t VALUES (1) ON CONFLICT DO NOTHING"],
+            ["INSERT INTO t VALUES (1),(2)", "INSERT INTO t VALUES (1),(2) LIMIT 1"],
+            ["CREATE INDEX ix ON t(v)", "CREATE INDEX ix ON t(v) WHERE v=1"],
+            ["CREATE INDEX ix ON t(v)", "CREATE UNIQUE INDEX ix ON t(v)"],
+            ["CREATE INDEX ix ON t(v)", "CREATE INDEX ix ON t(v,k)"],
+            ["CREATE TABLE t (v text)", "CREATE TABLE t (v text DEFAULT 'keep')"],
+            ["ALTER TABLE t ADD v text", "ALTER TABLE t ADD v text, DROP COLUMN k"],
+            ["SELECT * FROM t", "SELECT * FROM t LIMIT 1"],
+            ["SELECT * FROM t", "SELECT * FROM t FOR UPDATE"],
+            ["SELECT * FROM t", "WITH gone AS (DELETE FROM t) SELECT * FROM t"],
+            ["SELECT * FROM t ORDER BY v", "SELECT * FROM t ORDER BY v DESC"],
+            ["BEGIN", "BEGIN ISOLATION LEVEL SERIALIZABLE"],
+            ["COMMIT", "COMMIT AND CHAIN"],
+            ["ROLLBACK", "ROLLBACK TO s"],
+        ] {
+            let plain = batch(pair[0])?
+            let extended = batch(pair[1])?
+            assert plain.len() == 1 && extended.len() == 1
+            assert !(plain[0] is .Unsupported)
+            assert plain != extended
+            assert extended[0] is .Unsupported
+        }
+    }
+}
+
+@tag("live")
+test "every direct SQL message has an executable statement for each command" {
+    provide { std.sys.Host, PgQuery } {
+        let input = std.text.from_utf8(std.sys.Fs.read("formal/postgres/direct_sql.jsonl")?)?
+        let commands = 0u64
+        let messages = 0u64
+        for line in input.split("\n") {
+            if line.is_empty() { continue }
+            let entry = std.json.Value.parse(line)?
+            let sql = entry.get("sql")?.as_str() ?? fail NotFound {}
+            let statements = batch(sql)?
+            let responses = entry.get("results")?
+            assert statements.len() >= responses.len()
+            for statement in statements { assert !(statement is .Unsupported) }
+            messages += 1
+            commands += statements.len()
+        }
+        assert messages >= 73
+        assert commands >= 82
+    }
+}
+
+@tag("native")
+test "standalone scan clauses and private writes preserve optional operands" {
+    provide { PgQuery } {
+        let statements = batch("""
+            INSERT INTO items VALUES (3,NULL);
+            UPDATE items SET label='child' WHERE id=2;
+            SELECT * FROM items WHERE label='child';
+            SELECT * FROM items ORDER BY id
+            """)?
+        let expected: Vec<Statement> = [
+            .Insert { table: "items", rows: [[.Integer(3), .Null]] },
+            .Update { table: "items", column: "label", value: .String("child"),
+                predicate: .Some(.{ column: "id", value: .Integer(2) }) },
+            .Select { table: "items", predicate: .Some(.{ column: "label", value: .String("child") }), order: .None },
+            .Select { table: "items", predicate: .None, order: .Some("id") },
+        ]
+        assert statements == expected
+    }
+}
