@@ -30,8 +30,11 @@ priv struct Pending {
     sql: str, statements: Vec<parser.Located>, path: Option<Path>, at: u64,
     drop_lock: Option<Vec<u8>> = .None,
 }
+@derive(Copy)
+priv enum Target { Live(u64), Historical(branches.Access, u64), Closed }
+
 pub struct Session {
-    priv branch: u64,
+    priv target: Target,
     priv origins: bool = false,
     priv owner: Option<u64>,
     priv tx: u64,
@@ -41,7 +44,29 @@ pub struct Session {
 }
 
 pub fn Session.new(branch: u64) -> Session {
-    .{ branch, owner: .None, tx: 0, state: .Idle, pending: .None }
+    .{ target: .Live(branch), owner: .None, tx: 0, state: .Idle, pending: .None }
+}
+
+// Resolve an authorized target once at startup. This pin belongs to the
+// connection, including between transactions. Disconnect releases it.
+pub fn Session.historical(mut e: transactions.Engine, now: u64, view: branches.View) -> Session
+    needs { std.sys.Fs, commit.Events } fails { branches.Error } {
+    let (access, version) = e.history(now, view)?
+    .{ target: .Historical(access, version), owner: .Some(e.instance_id()), tx: 0, state: .Idle, pending: .None }
+}
+
+pub fn Session.version(s: Session) -> Option<u64> {
+    if s.target is .Historical(_, version) { return .Some(version) }
+    .None
+}
+
+priv fn check_target(s: Session, mut e: transactions.Engine, now: u64)
+    needs { std.sys.Fs, commit.Events } fails { branches.Error } {
+    match s.target {
+        .Live(branch) => e.check_live(branch, now)?,
+        .Historical(access, _) => e.check_history(access, now)?,
+        .Closed => fail branches.Error.Invalid,
+    }
 }
 
 // Wire clients include source identities even for empty result sets.
@@ -54,6 +79,7 @@ pub fn Session.take_completed(mut s: Session) -> Vec<Output> {
 }
 
 priv fn bind(mut s: Session, e: transactions.Engine) fails { transactions.Error } {
+    if s.target is .Closed { fail transactions.Error.Invalid }
     s.completed = []
     let instance = e.instance_id()
     if s.owner is .Some(id) {
@@ -64,6 +90,14 @@ priv fn bind(mut s: Session, e: transactions.Engine) fails { transactions.Error 
 pub fn Session.disconnect(mut s: Session, mut e: transactions.Engine)
     fails { transactions.Error, branches.Error } {
     bind(mut s, e)?
+    abort_block(mut s, mut e)?
+    if s.target is .Historical(access, _) {
+        e.finish_history(access)?
+        s.target = .Closed
+    }
+}
+
+priv fn abort_block(mut s: Session, mut e: transactions.Engine) fails { transactions.Error, branches.Error } {
     if s.tx != 0 { e.abort(s.tx)? }
     s.tx = 0
     s.state = .Idle
@@ -71,7 +105,7 @@ pub fn Session.disconnect(mut s: Session, mut e: transactions.Engine)
 }
 
 priv fn reject(mut s: Session, mut e: transactions.Engine) fails { transactions.Error, branches.Error } {
-    if s.state is .Idle { s.disconnect(mut e)? }
+    if s.state is .Idle { abort_block(mut s, mut e)? }
     else if s.state is .InTrans {
         e.reject(s.tx)?
         s.state = .InError
@@ -113,7 +147,7 @@ pub fn Session.execute(mut s: Session, mut e: transactions.Engine, now: u64, sql
 priv fn observe_dispatch(mut s: Session, mut e: transactions.Engine, now: u64)
     needs { std.sys.Fs, commit.Events } fails { transactions.Error, branches.Error } {
     if (try e.observe(now)) is .Err(err) {
-        s.disconnect(mut e)?
+        abort_block(mut s, mut e)?
         fail err
     }
 }
@@ -197,10 +231,10 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
         let stmt = batch.statements[i].statement
         if stmt is .Rollback || stmt is .Commit {
             if stmt is .Rollback || s.state is .InError {
-                s.disconnect(mut e)?
+                abort_block(mut s, mut e)?
                 results.push(.Command("ROLLBACK"))
             } else {
-                if s.tx == 0 { e.check_live(s.branch, now)? }
+                if s.tx == 0 { check_target(s, mut e, now)? }
                 let outcome = finish(mut s, mut e, now)?
                 results.push(.Command(if outcome is .RolledBack { "ROLLBACK" } else { "COMMIT" }))
             }
@@ -212,17 +246,27 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
         }
         // Name resolution and a resumed row wait may precede Engine.start.
         // Recheck the original identity before either can return anything.
-        if s.tx != 0 && (try e.check_live(s.branch, now)) is .Err(err) {
+        if s.tx != 0 && (try check_target(s, mut e, now)) is .Err(err) {
             reject(mut s, mut e)?
             fail err
         }
-        if s.tx == 0 { s.tx = e.begin_at(s.branch, .ReadCommitted, false, now)? }
+        if s.tx == 0 {
+            s.tx = match s.target {
+                .Live(branch) => e.begin_at(branch, .ReadCommitted, false, now)?,
+                .Historical(access, _) => e.begin_history(access, now)?,
+                .Closed => fail transactions.Error.Invalid,
+            }
+        }
         if stmt is .Begin {
             s.state = .InTrans
             results.push(.Command("BEGIN"))
             continue
         }
         let answer: Option<Output> = try {
+            if s.target is .Historical(_, _) && (batch.statements[i].locking ||
+                !(stmt is .Select { .. } || stmt is .ObjectIds(_) || stmt is .Unsupported || stmt is .SetApplicationName(_))) {
+                fail Diagnostic { code: "25006" }
+            }
             if stmt is .SetApplicationName(value) {
                 // Publish only after implicit commit. Transactional settings
                 // would need restoration on rollback and savepoint abort.
@@ -254,7 +298,7 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
             let end = seconds(fixed)
             observe_dispatch(mut s, mut e, end)?
             if output is .Rows { .. } && !e.has_writes(s.tx)? {
-                s.disconnect(mut e)?
+                abort_block(mut s, mut e)?
             } else { let _ = finish(mut s, mut e, end)? }
         }
         results.push(output)
