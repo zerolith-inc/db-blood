@@ -9,7 +9,7 @@ The [transaction engine](pkg/transactions/engine.blood) adds statement snapshots
 The [SQL executor](pkg/executor/session.blood) runs the Phase 1 demo directly on local branches.
 Run `nix develop -c blood test --engine native -k executor` for SQL and
 `nix develop -c tools/verify branches` for process recovery.
-Run `zerolith start` for a local Simple Query server. With no arguments the
+Run `zerolith start` for a local PostgreSQL protocol server. With no arguments the
 executable prints the twelve fork visibility witnesses.
 
 ## Start here
@@ -36,6 +36,7 @@ The test checks the specific startup errors for a second writer and a damaged st
 ```sh
 nix build
 nix develop -c python3 -I formal/local_process.py result/bin/zerolith
+nix develop -c python3 -I formal/extended_process.py result/bin/zerolith
 ```
 
 For a persistent database, set `ZEROLITH_ADMIN_FILE` to a private file (mode
@@ -52,10 +53,26 @@ psql -X -W 'host=127.0.0.1 port=5432 user=postgres dbname=main sslmode=disable r
 ```
 
 This step of M6 serves the local administrator on IPv4 loopback and supports
-Simple Query for the demo SQL subset. A client can cancel its suspended
-Query during a lock wait. Uninterrupted computation still runs to completion
-on the event loop. TLS, extended query messages, branch
-credentials and the management CLI remain separate acceptance targets.
+Simple Query for the demo SQL subset. The [extended query check](formal/extended_process.py)
+also exercises libpq 18.7 `exec_params` with a single SELECT, DDL or DML
+statement and an unnamed portal without a row limit. INSERT VALUES and column
+equality accept bigint and text parameters in either format, including NULL. Bind
+selects text or binary results for bigint, text and oid. The raw protocol
+checks also mix formats by column.
+SELECT reads the snapshot held at Bind. A drained portal still supports Describe
+and returns SELECT 0 on another Execute until replacement, Close or transaction end.
+Flush makes responses available. Inside BEGIN, a Simple Query after Flush
+reports its own transaction status. Sync leaves the write private until COMMIT.
+An empty Simple Query drops the unnamed statement but keeps the portal.
+For an implicit transaction, send Sync to publish successful writes before
+switching to Simple Query. Blood rejects the unsynchronized switch with
+0A000. On PostgreSQL 18.7, INSERT, Flush, Simple Query SET and Sync reported
+T then I without publishing the row. The next INSERT failed with XX000,
+`StartTransactionCommand: unexpected state STARTED`.
+Named statements and suspended portals remain separate acceptance targets.
+A client can cancel a lock wait. Uninterrupted computation still runs to
+completion on the event loop. TLS, branch credentials and the management
+CLI remain separate acceptance targets.
 
 Before changing behavior, [choose the counterexample and enable the local Git hook](docs/preflight.md#before-implementation).
 The [db-verification skill](.agents/skills/db-verification/SKILL.md) walks through the same process for agents.

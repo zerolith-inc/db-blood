@@ -33,7 +33,7 @@ Before completing a milestone, supply the 40-character SHA of the ancestor from 
 gh workflow run review.yml --ref main -f pr=42 -f since="$(git rev-parse "$MILESTONE_BASE")"
 ```
 
-If the previous result is available and the base tree, request and review code match, an identical tree reuses that result. A push that adds commits focuses the review on previous findings and the effects of the fixes. Other changes trigger a full review. Input over 500,000 bytes leaves the review incomplete without truncation. If the integration cannot be split, supplement it with independent review and record the scope covered.
+If the previous result is available and the base tree, request and review code match, an identical tree reuses that result. A push that adds commits focuses the review on previous findings and the effects of the fixes. If adding the incremental diff would exceed 500,000 bytes, the reviewer examines the full current patch and rechecks the previous findings. Other changes trigger a full review. If the required input still exceeds the limit, the review remains incomplete. No input is truncated. If the integration cannot be split, supplement it with independent review and record the scope covered.
 
 ## Operations
 

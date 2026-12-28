@@ -57,3 +57,120 @@ test "journal admission rechecks the selected generation before tail repair and 
         }
     }
 }
+
+@tag("live")
+test "standalone admission checks names again before truncation and promotion" {
+    provide { std.sys.Host, Silent } {
+        for stage in ["replay", "recovery_synced"] {
+            let tmp = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let dir = tmp.path()
+            let db: types.DatabaseId = .{ bytes: [2; 16] }
+            let branch: types.BranchId = .{ bytes: [3; 16] }
+            let initial = {
+                let store = Store.open(dir, .Create, db, branch)?
+                defer Store.close(move store)
+                let old = std.sys.Fs.read("$dir/head.v2")?
+                assert store.write([.{ key: [1], value: .Some([2]) }])?.value == 1
+                old
+            }
+            let frame = std.sys.Fs.read("$dir/wal.v2")?
+            let before = frame.clone()
+            if stage == "replay" { before.push_str("ZW") }
+            std.sys.Fs.write("$dir/wal.v2", before)?
+            std.sys.Fs.write("$dir/head.v2", initial)?
+            provide { ReplaceFile(stage, "$dir/head", std.bytes.of_str("ZHD1")) } {
+                let refused = try {
+                    let store = Store.open(dir, .Recover, db, branch)?
+                    Store.close(move store)
+                    false
+                } catch { Error.Corrupt => true, _ => ? }
+                assert refused
+            }
+            assert std.sys.Fs.read("$dir/head.v2")? == initial
+            assert std.sys.Fs.read("$dir/wal.v2")? == before
+            assert std.bytes.eq(std.sys.Fs.read("$dir/head")?, "ZHD1")
+            std.sys.Fs.remove("$dir/head")?
+            let store = Store.open(dir, .Recover, db, branch)?
+            defer Store.close(move store)
+            assert store.get(store.snapshot()?.version, [1])? == .Some([2])
+            assert std.sys.Fs.read("$dir/wal.v2")? == frame
+        }
+    }
+}
+
+@tag("live")
+test "standalone admission checks the locked namespace before each append" {
+    provide { std.sys.Host, Silent } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let store = Store.open(dir, .Create, .{ bytes: [2; 16] }, .{ bytes: [3; 16] })?
+        defer Store.close(move store)
+        let edits: Vec<types.Change> = [.{ key: [1], value: .Some([2]) }]
+        assert store.write(edits)?.value == 1
+        let before = std.sys.Fs.read("$dir/wal.v2")?
+        let head = std.sys.Fs.read("$dir/head.v2")?
+        std.sys.Fs.write("$dir/wal", std.bytes.of_str("ZWL1"))?
+        let refused = try { let _ = store.write(edits)?; false } catch { Error.Corrupt => true, _ => ? }
+        assert refused
+        assert (try store.snapshot()) is .Err(Error.Unavailable)
+        assert std.sys.Fs.read("$dir/wal.v2")? == before
+        assert std.sys.Fs.read("$dir/head.v2")? == head
+        assert std.bytes.eq(std.sys.Fs.read("$dir/wal")?, "ZWL1")
+    }
+}
+
+// Captured from 7ac87c0, dropping branch 843335770 for tenant t,
+// database d, principal p and request r. Its ID spells ZHD2.
+priv fn misplaced_cli(selector: bool)
+    needs { std.sys.Fs, Events, std.r#test.Asserts, std.sys.Env }
+    fails { std.sys.IoError, std.Malformed, Error } {
+    let tmp = std.r#test.TempDir.new()?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let root = tmp.path()
+    let db: types.DatabaseId = .{ bytes: [0,0,0,0,90,67,74,49,1,0,0,0,0,0,0,0] }
+    {
+        let journal = Journal.open(root, .Create, db)?
+        defer Journal.close(move journal)
+        journal.append([42])?
+    }
+    let record = std.text.from_hex("5a484432000000005a434a31010000000000000074010000000000000064010000000000000070010000000000000072060000000000000044454c45544513000000000000002f6272616e636865732f38343333333537373012000000000000007b22726571756573745f6964223a2272227da6304224")?
+    if selector {
+        // A second valid binding for the numeric ID that spells ZJM3.
+        record.put_u64_le(0, 860703322)
+        for i in 0..9 { record[80 + i] = std.bytes.of_str("860703322")[i] }
+        let end = record.len() - 4
+        let crc = std.hash.crc32c(record[..end])
+        record.put_u32_le(end, crc)
+    }
+    let dir = "$root/log2-1"
+    std.sys.Fs.create_dir(dir)?
+    let path = if selector { "$root/.current.v3.blood-tmp-7-8" } else { "$dir/.head.v2.blood-tmp-7-8" }
+    let live = if selector { "$root/current.v3" } else { "$root/log2-0/head.v2" }
+    let clean = std.sys.Fs.read(live)?
+    assert std.bytes.eq(clean[..20], record[..20])
+    std.sys.Fs.write(path, record)?
+    let refused = try {
+        let journal = Journal.open(root, .Recover, db)?
+        Journal.close(move journal)
+        false
+    } catch { Error.Corrupt => true, _ => ? }
+    assert refused
+    assert std.sys.Fs.read(path)? == record && std.sys.Fs.read(live)? == clean
+    assert std.sys.Fs.exists(dir)?
+    std.sys.Fs.write(path, clean)?
+    let journal = Journal.open(root, .Recover, db)?
+    defer Journal.close(move journal)
+    assert journal.tail()? == [[42]]
+}
+
+@tag("live")
+test "staged metadata preserves a legacy journal with the same head prefix" {
+    provide { std.sys.Host, Silent } { misplaced_cli(false)? }
+}
+
+@tag("live")
+test "staged metadata refuses a legacy journal with the same selector prefix" {
+    provide { std.sys.Host, Silent } { misplaced_cli(true)? }
+}
