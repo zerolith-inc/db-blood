@@ -201,11 +201,11 @@ priv fn service_clients(mut clients: Vec<Client>, verifier: pgwire.Verifier,
 }
 
 priv fn accept_one(listener: std.os.Fd, mut poll: std.sys.Poller, mut clients: Vec<Client>,
-    mut slot: Option<Reserved>, pid: u32)
+    mut slot: Option<Reserved>, pid: u32, standby: bool)
     -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     // Durable head replacement opens one temporary file, then syncs
     // its directory after closing it. Reserve that slot during accept.
-    let cancel_only = false
+    let cancel_only = standby
     let socket = try {
         let spare = std.sys.Fs.open("/dev/null", .Read)?
         defer std.sys.Fs.close_quiet(move spare)
@@ -262,6 +262,13 @@ priv fn poll_clients(mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent
     incoming
 }
 
+priv fn release_standby(mut standby: i32) needs { std.sys.Fs } {
+    if standby >= 0 {
+        std.sys.Fs.close_quiet(move std.os.from_raw(standby))
+        standby = -1
+    }
+}
+
 priv fn serve(path: str, port: u16, file: str)
     needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Random,
         commit.Events, parser.PgQuery, executor.Pglz }
@@ -297,6 +304,12 @@ priv fn serve(path: str, port: u16, file: str)
     std.sys.Poll.register_fd(mut poll, listener.borrow(), .{ raw: 0 }, std.sys.Interest.of(.Readable))?
     let clients: Vec<Client> = []
     let slot: Option<Reserved> = .None
+    // The standby is held separately from the free descriptor required
+    // by the WAL. Exchange it only for a cancellation startup. The host
+    // can lower the soft limit while both SQL sessions remain connected.
+    let standby = std.os.into_raw(std.sys.Fs.open("/dev/null", .Read)?)
+    defer release_standby(mut standby)
+    let pressure = 0u64
     let pid = 1u32
     let deferred = false
     let events = Vec.with_capacity(std.sys.POLL_BATCH)
@@ -321,10 +334,18 @@ priv fn serve(path: str, port: u16, file: str)
             timeout = 0
             service_reserved(mut slot, incoming && budget > 0, verifier, mut clients, mut local.engine, mut poll)?
             if incoming && budget > 0 {
-                if accept_one(listener, mut poll, mut clients, mut slot, pid)? {
+                if accept_one(listener, mut poll, mut clients, mut slot, pid, standby < 0)? {
                     pid += 1
                     budget -= 1
                     continue
+                }
+                if standby >= 0 && clients.any({ c => c.waiting }) {
+                    let now = std.sys.Clock.now()
+                    if pressure == 0 { pressure = now + 250000000 }
+                    if local.engine.has_ready_wait() || now >= pressure {
+                        release_standby(mut standby)
+                        continue
+                    }
                 }
                 deferred = true
             }
@@ -333,6 +354,12 @@ priv fn serve(path: str, port: u16, file: str)
             // Closing a holder may free both the row and a descriptor.
             // Retry within the same intake budget before resuming the waiter.
             if !deferred || clients.len() == before { break }
+        }
+        if !deferred { pressure = 0 }
+        if standby < 0 && slot.is_none() {
+            if (try std.sys.Fs.open("/dev/null", .Read)) is .Ok(fd) {
+                standby = std.os.into_raw(move fd)
+            }
         }
         // Finish a finite round before including newcomers. A single
         // Query or resume can hold the loop while cancellations arrive.
@@ -354,6 +381,7 @@ priv fn serve(path: str, port: u16, file: str)
             }
             if clients[j].closing || !clients[j].login.ready() || clients[j].output.len() != 0 ||
                 (!clients[j].waiting && clients[j].input.len() == 0) { continue }
+            if clients[j].waiting && deferred { continue }
             try { dispatch(mut clients[j], mut local.engine)? } catch {
                 commit.Error.Unknown | branches.Error.Unavailable => fail branches.Error.Unavailable,
                 _ => {
