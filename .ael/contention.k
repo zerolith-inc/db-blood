@@ -62,6 +62,8 @@ ael.Flow("contention_cases") {
         ael.Step(ref.component("transactions").operation("scope_exit")) { action = "Release an inner savepoint then roll back its parent. Compare an existing wait and a fresh lock request separately." },
         ael.Step(ref.component("transactions").operation("table_locks")) { action = "Exercise every ordered pair of table modes in separate transactions. Require the PostgreSQL conflict matrix." },
         "Start each case with accounts (1,10), (2,20). Confirm each required wait against the blocker PID before advancing. Use safe snapshot blockers for the deferrable reader. Check final ordered rows through the observer after transaction resolution.",
+        "While B waits for A to create t, have C drop another table's t_pkey index. Roll A back and require B to create t with primary key t_pkey. Check the duplicate key diagnostic and surviving row.",
+        "Wait for SELECT on the index being dropped. Compare a committed replacement table, rollback, deletion and a replacement index with the final catalog and rows.",
         "Queue B behind A and C behind B on the table. Grant B, change 10 to 11, then commit and require C to see 11. Repeat with B cancelled while A remains active and require C to see 10.",
         "Roll back table and row lock upgrades and a write under a prior row lock. Release an inner savepoint containing a write, then roll back its enclosing scope. Check which competitors advance at each boundary.",
         "Queue increments of 1, 2 and 4 on row 1. Require 17 with all three commits and 15 after middle rollback. Race an update with a locking predicate, a conditional upsert and a fixed-snapshot writer.",

@@ -1,0 +1,70 @@
+namespace executor
+
+// Resolve the namespace reservation against the table-local definitions
+// in the same view. Primary names can have collision suffixes.
+priv fn index_owner(mut e: transactions.Engine, tx: u64, name: str, index_key: Vec<u8>) -> catalog.Table
+    fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    let .Some(marker) = e.get(tx, index_key)? else { fail Diagnostic { code: "42704" } }
+    if !marker.is_empty() { fail Diagnostic { code: "42809" } }
+    let range = catalog.tables()
+    for entry in e.scan(tx, range.lower, range.upper)? {
+        let .Some(data) = entry.value else { fail catalog.Error.Corrupt }
+        if data.is_empty() { continue }
+        let table = catalog.decode(data)?
+        if entry.key != catalog.table_key(table.name)? { fail catalog.Error.Corrupt }
+        if e.get(tx, catalog.definition(table.name, name)?)?.is_some() ||
+            e.get(tx, catalog.primary_name(table.name)?)? == .Some(std.bytes.of_str(name)) { return table }
+    }
+    fail catalog.Error.Corrupt
+}
+
+priv fn drop_index(mut e: transactions.Engine, tx: u64, now: u64, name: str, mut pending: Option<Vec<u8>>)
+    -> Option<Output> fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    if catalog.system_relation(name) is .Some(system) {
+        fail Diagnostic { code: if system is .Index { "42501" } else { "42809" } }
+    }
+    // A relation wait must resume on its original key. Once granted,
+    // lookup can name a different table or even a different object kind.
+    // Open the deletion snapshot only after acquiring the owner's lock.
+    let index_key = catalog.table_key(name)?
+    let retry = e.resume_write(tx)?
+    let table = loop {
+        if !retry {
+            if pending is .Some(key) {
+                if !e.start_relation_probe(tx, now, key)? { return .None }
+            } else { e.start(tx, now)? }
+        }
+        let owner = index_owner(mut e, tx, name, index_key)?
+        // A row retry or an index lock retry already holds the confirmed
+        // table. The two names are distinct in the relation namespace.
+        if retry || pending == .Some(index_key.clone()) { break owner }
+        let key = catalog.table_key(owner.name)?
+        if pending == .Some(key.clone()) {
+            // Lock the index after its table. Direct references to the
+            // name must wait before checking the replacement's kind.
+            e.end_statement(tx)?
+            if !e.relation(tx, index_key, .TableAccessExclusive)? {
+                pending = .Some(index_key.clone())
+                return .None
+            }
+            e.start(tx, now)?
+            break owner
+        }
+        if pending.is_some() { e.discard_relation_probe(tx)? }
+        else { e.end_statement(tx)? }
+        pending = .Some(key)
+    }
+    pending = .None
+    let definition = catalog.definition(table.name, name)?
+    let .Some(bytes) = e.get(tx, definition)? else { fail Diagnostic { code: "2BP01" } }
+    let idx = catalog.read_index(table, definition, bytes)?
+    let range = catalog.postings(table.name, name, table.columns[idx.column].kind)?
+    for entry in e.scan(tx, range.lower, range.upper)? {
+        put(mut e, tx, entry.key, .None)?
+    }
+    put(mut e, tx, definition, .None)?
+    put(mut e, tx, catalog.relation_oid(name)?, .None)?
+    put(mut e, tx, index_key, .None)?
+    e.end_statement(tx)?
+    .Some(.Command("DROP INDEX"))
+}

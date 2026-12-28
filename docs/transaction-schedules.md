@@ -1,12 +1,20 @@
 # トランザクション競合の再現手順
 
-[既存の分離レベル・ロック行列](../formal/postgres/isolation.py)を補う、PostgreSQL 18.7 の固定スケジュール44本です。[AEL の合格条件](../.ael/contention.k)と[実行する SQL](../formal/postgres/contention.py)を対応させています。
+[既存の分離レベル・ロック行列](../formal/postgres/isolation.py)を補う、PostgreSQL 18.7 の固定スケジュール47本です。[AEL の合格条件](../.ael/contention.k)と[実行する SQL](../formal/postgres/contention.py)を対応させています。
 
 ## 読み方
 
 - 各試験は独立したスキーマで、`accounts(id PRIMARY KEY, v)` の初期行は `(1,10), (2,20)` です。特記のない操作は READ COMMITTED で行い、表中の値は主に id=1 の v を示します。
 - A・B・C は別接続です。B→A は B が A を待つことを示します。観測専用の接続から `pg_blocking_pids` で待ち先を確認してから次へ進みます。安全なスナップショットの待機には `pg_safe_snapshot_blocking_pids` を使います。経過時間だけで待機を判定しません。
 - 全接続のトランザクション終了後、観測接続で主キー順に全行を照合します。明示的なブロック内で文が失敗した場合は、失敗状態、次の通常文の `25P02`、COMMIT の応答 `ROLLBACK`、待機状態への復帰も検査します。
+
+## DROP INDEX と名前の再利用
+
+| 試験名（`test_` を省略） | 操作と期待結果 |
+| --- | --- |
+| `primary_name_after_drop` | A が表 `t` を作成中に、B も主キー付きで同名の表を作成します。B→A を確認し、C が別表の索引 `t_pkey` を削除・確定した後も B→A が続きます。A がロールバックすると B は `t_pkey` を主キー名に使えます。重複挿入は同じ制約名で `23505` になり、行は 1 件です。 |
+| `select_during_drop_index` | A が索引 `ix` を削除し、B の `SELECT * FROM ix` が A を待ちます。同名の表を確定すると 1 行、ロールバックすると `42809`、削除だけを確定すると `42P01`、別表の索引として再作成すると `42809` です。エラー位置はすべて 15 です。 |
+| `drop_index_rechecks_owner` | A が `t` の索引 `ix` を削除し、同名の索引を `u` に作成します。B の `DROP INDEX ix` が `t` で A を待つ間に C が `u` を読みます。A の確定後、B は `u` で C を待ち、`pg_locks` に B の `t` のロックは残らず、C は `t` を読めます。C の確定で B の削除が成功し、C が再び `u` を読むと B の確定まで待ちます。確定後に `ix` が消えたことを確認します。 |
 
 ## 待ち行列と SAVEPOINT
 
