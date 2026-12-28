@@ -97,6 +97,7 @@ impl.Bind(ref.invariant("sql_observations")) {
         impl.file("pkg/parser/statements_tests.blood", purpose = "Check typed DDL and row operands and reject silent loss of SQL clauses when converting PostgreSQL parse trees."),
         impl.file("pkg/executor/direct_tests.blood", purpose = "Replay each direct Query with its transaction state, tags, errors, column metadata and rows on live Blood branches."),
         impl.file("pkg/executor/boundary_tests.blood", purpose = "Separate syntax, unsupported operations and execution failure across an explicit commit and a failed transaction."),
+        impl.file("pkg/executor/prefix_tests.blood", purpose = "Recover completed Simple Query results once on executor error. Exclude prior wait replies and clear unclaimed results before the next call."),
         impl.file("pkg/executor/write_tests.blood", purpose = "Check type conversion, arity, affected rows, key changes and constraint failures in direct statements."),
         impl.file("pkg/executor/ddl_tests.blood", purpose = "Reject invisible relations and system column collisions, and retain generated primary key names."),
         impl.file("pkg/executor/retention_tests.blood", purpose = "Recover a multi-statement transaction whose encoded UPDATE exceeds sixteen MiB."),

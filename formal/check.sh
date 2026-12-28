@@ -49,7 +49,7 @@ python3 -I wake.py
 python3 -I register.py
 
 # Keep TLC state, crash traces and generated modules out of the checkout.
-for model in Visibility Transaction AllocationOrder CounterRead SavepointWaiters Retention Extended SimpleWait Portals ForkOrder RecoveryOrder Quorum Admission Review Budget Outcome ForkRecovery AuthorityRetry RequestRecovery DropIndexOwner; do
+for model in Visibility Transaction AllocationOrder CounterRead SavepointWaiters Retention Extended SimpleWait Portals ForkOrder RecoveryOrder Quorum Admission Review Budget Outcome ForkRecovery AuthorityRetry RequestRecovery DropIndexOwner BranchExpiry ExpiryFloor HistoryClock BatchExpiry; do
     cp "$model.tla" "$model.cfg" "$work"
     (
         cd "$work"
@@ -57,6 +57,21 @@ for model in Visibility Transaction AllocationOrder CounterRead SavepointWaiters
         grep -Fxq 'Model checking completed. No error has been found.' "$model.log"
         echo "TLC checked $model"
     )
+done
+
+for witness in '"first denied"' '"pinned finish"' '"next denied"' '"resume denied"' '"resumed"' '"read after edit denied"' \
+    '<<"implicit", "committed">>' '<<"explicit", "committed">>' '<<"implicit", "denied">>' '<<"explicit", "denied">>'; do
+    grep -Fxq "$witness" "$work/BatchExpiry.log" || {
+        echo "Missing BatchExpiry witness: $witness" >&2
+        exit 1
+    }
+done
+
+for witness in 'late admission' 'before ttl' 'inclusive' 'retired history'; do
+    grep -Fxq "\"$witness\"" "$work/HistoryClock.log" || {
+        echo "Missing HistoryClock witness: $witness" >&2
+        exit 1
+    }
 done
 
 for witness in '<<"drop", "t", FALSE>>' '<<"drop", "t", TRUE>>' '<<"drop", "u", FALSE>>' '<<"wait", "u">>'; do
@@ -87,6 +102,51 @@ for witness in 'crash before sync' 'bound at admission' 'original after reuse' '
         exit 1
     }
 done
+
+while IFS= read -r witness; do
+    grep -Fxq "$witness" "$work/ExpiryFloor.log" || {
+        echo "Missing ExpiryFloor witness: $witness" >&2
+        exit 1
+    }
+done <<'EOF'
+"untimed refused"
+"before deadline"
+<<"synced", "read">>
+<<"synced", "extend">>
+<<"synced", "clear">>
+<<"synced", "commit">>
+<<"synced", "main">>
+"lost before sync"
+"lost reply"
+<<"rollback", "read">>
+<<"rollback", "extend">>
+<<"rollback", "clear">>
+<<"rollback", "commit">>
+"checkpoint and commit"
+EOF
+
+# Exercise both orders of retirement, retry, and both sides of the deadline.
+while IFS= read -r witness; do
+    grep -Fxq "$witness" "$work/BranchExpiry.log" || {
+        echo "Missing BranchExpiry witness: $witness" >&2
+        exit 1
+    }
+done <<'EOF'
+<<"clear", 1, TRUE, 0>>
+<<"extend", 1, TRUE, 3>>
+<<"clear", 2, FALSE, 2>>
+<<"extend", 2, FALSE, 2>>
+<<"clear", 3, FALSE, 2>>
+<<"extend", 3, FALSE, 2>>
+"pending cleanup"
+"extended"
+"retry at expiry"
+"cleared"
+"released cut"
+"next fetch refused"
+<<<<"delete", 2>>, <<"expiry", 2>>>>
+<<<<"expiry", 2>>, <<"delete", 2>>>>
+EOF
 
 # Require C's blocked retry before B resumes, plus every terminal observation
 # <<C request, A end, B end, old B, old C, final row, rolled back to outer savepoint>>.

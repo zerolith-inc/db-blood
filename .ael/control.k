@@ -78,6 +78,18 @@ impl.Bind(ref.invariant("scope_binding")) {
     verified_by = [
         impl.file("pkg/pgwire/startup_tests.blood", purpose = "Check PostgreSQL startup target selection and SCRAM-SHA-256 against the RFC 7677 exchange."),
         impl.file("formal/local_process.py", purpose = "Require explicit SCRAM authentication even for the local administrator and isolate simultaneous transactions."),
+        impl.file("formal/BatchExpiry.tla", purpose = "Check the clock at every dispatch, resume and commit within one Query, preserving an in-flight read."),
+        impl.file("formal/BatchExpiry.cfg", purpose = "Require publication only before the deadline in explicit and implicit transactions."),
+        impl.file("formal/HistoryClock.tla", purpose = "Order explicit history selection, clock correction, restart and a new branch deadline installed after admission."),
+        impl.file("formal/HistoryClock.cfg", purpose = "Check inclusive retention, durable expiry and stale dispatch against the new deadline."),
+        impl.file("pkg/transactions/expiry_tests.blood", purpose = "Reject a new statement and read-only commit on an expired branch at every isolation level, allowing the running read to finish. Persist expiry across a shared counter retry or exhausted allocation, crash and clock rollback. Reuse the retired name at the deadline without changing active reads or inherited cuts."),
+        impl.file("pkg/executor/expiry_tests.blood", purpose = "Reject COMMIT and further SQL at expiry before asynchronous cleanup. Advance the injected wall clock inside a Query and through a resumed write. Report failed deadline synchronization on submission and resume. Allow DROP INDEX catalog reads before expiry on main and a fork, and stop a waiting drop at the fork deadline."),
+        impl.file("pkg/executor/prefix_tests.blood", purpose = "Keep the admitted fetch and published COMMIT when expiry rejects a later dispatch or resumed suffix. Exclude the last command on failed implicit commit."),
+        impl.file("pkg/branches/managed_tests.blood", purpose = "Check committed decisions and conflicts across a lost WAL response, checkpoint, TTL changes, pinned reads and name reuse."),
+        impl.file("formal/ExpiryFloor.tla", purpose = "Remember crossed deadlines across crashes and backwards clock adjustments without publishing an edit."),
+        impl.file("formal/ExpiryFloor.cfg", purpose = "Require durable admission before reply, version preservation and untimed refusal."),
+        impl.file("formal/BranchExpiry.tla", purpose = "Order TTL changes, retries, pending work and retirement with a pinned reader and descendant."),
+        impl.file("formal/BranchExpiry.cfg", purpose = "Check deadline boundaries, single retirement and progress under fair cleanup."),
         impl.file("pkg/executor/owner_tests.blood", purpose = "Keep simultaneous and reopened engines distinct even when their local transaction numbers and branch IDs match."),
         impl.file("formal/AuthorityRetry.tla", purpose = "進行中の取得単位で止まり次回取得を拒否する。")
     ]
@@ -86,6 +98,13 @@ impl.Bind(ref.invariant("scope_binding")) {
 
 impl.Bind(ref.invariant("request_identity")) {
     verified_by = [
+        impl.file("pkg/transactions/expiry_tests.blood", purpose = "Check name reuse for a new request and preserve the original decision for both accepted and rejected requests across recovery."),
+        impl.file("pkg/branches/managed_tests.blood", purpose = "Check committed decisions and conflicts across a lost WAL response, checkpoint, TTL changes, pinned reads and name reuse."),
+        impl.file("formal/ExpiryFloor.tla", purpose = "Remember crossed deadlines across crashes and backwards clock adjustments without publishing an edit."),
+        impl.file("formal/ExpiryFloor.cfg", purpose = "Require durable admission before reply, version preservation and untimed refusal."),
+        impl.file("formal/BranchExpiry.tla", purpose = "Order TTL changes, retries, pending work and retirement with a pinned reader and descendant."),
+        impl.file("formal/BranchExpiry.cfg", purpose = "Check deadline boundaries, single retirement and progress under fair cleanup."),
+        impl.file("pkg/branches/receipt_tests.blood", purpose = "Preserve the caller, request ID, typed branch payload, version and terminal result in one record and reject malformed or truncated encodings."),
         impl.file("formal/RequestRecovery.tla", purpose = "Check a first decision and its stable retry against the submitted request through restart, retirement and name reuse."),
         impl.file("formal/RequestRecovery.cfg", purpose = "Require the original effect, response identity and durable acceptance or rejection."),
         impl.file("formal/AuthorityRetry.tla", purpose = "元の不変IDと記録済みの決定を一度だけ使う。")
@@ -228,6 +247,7 @@ ael.Flow("agent_pressure_cases") {
         "Track simultaneous sessions and runnable queries, memory grants, spill and private run bytes, pinned obsolete bytes, outstanding object requests and unsynced WAL separately. Attribute work to immutable tenant, database and branch IDs. Avoid counting the same shared run repeatedly as physical allocation.",
         "Fill available execution slots with scans on independent child branches. Submit another branch request, a main write, a cancellation and a recovery action. Verify recovery and cancellation remain runnable. At the next shared grant admit the eligible main write before the waiting branch. Once spare capacity returns, let eligible branch work proceed. Observe queue time and admission separately for each. Run again with one run distributed across many child branches and with the same name in another tenant.",
         "Bound waiting and in-flight reservations. At admission and dispatch recheck validity and deadline against the original identity. A cancelled or expired queued operation has no effects. On error or disconnect release its reservations exactly once. Never release a pin still owned by a reader or a descendant.",
+        "At a branch deadline, refuse a relation probe before it can queue or resume. If clock synchronization fails, release the failed statement's locks, wait and reader. Reject a mismatched statement timestamp after recording crossed deadlines for this database. Reject foreign access before touching the clock. After a durable refusal, restart with an earlier clock and deny the expired branch.",
         "Interrupt an admitted write before commit and revoke its grant. Deny commit if authority has been lost at the commit decision. If already committed, preserve it across response loss. No automatic SQL retry. Recheck each management page independently even when the original endpoint versions remain pinned.",
         "Run a read across expiry, resume a suspended result, request a new statement and reconnect using the retired identity after creating a branch of the same name. Finish only the executing fetch on its stable snapshot up to its requested limit (all remaining rows for Execute(0)). Deny the next Execute or SQL FETCH before advancing or returning rows, including requests sent before expiry but dispatched at or after it. Repeat for credential expiry, revocation and branch expiry. Never use buffered rows or a surviving portal to bypass this check.",
         "At the default accept exactly 24 hours ago, reject one tick earlier and reject future cuts. Verify a separately authorized named snapshot beyond the window. Set the history window to zero, a positive value and a shorter value while snapshots, children and active readers exist. Check the predecessor at the lower bound, exact-boundary ties and explicit pins. An expired ordinary selector must not silently resolve to a newer version."
