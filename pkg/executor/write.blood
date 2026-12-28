@@ -12,7 +12,7 @@ priv fn check_required(table: catalog.Table, values: Vec<keys.Value>) fails { Di
 // Each posting includes its heap locator, even for duplicate values and NULL.
 priv fn post(mut e: transactions.Engine, tx: u64, table: catalog.Table, idx: catalog.Index, row: Record, present: bool)
     needs { Pglz } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
-    if present { check_index_size(mut e, tx, table.name, .Some(idx.name.clone()), row.values[idx.column])? }
+    if present { check_index_size(table.name, idx.name, row.values[idx.column])? }
     let kind = table.columns[idx.column].kind
     let key = catalog.index(table.name, idx.name, kind, row.values[idx.column], row.id)?
     let value: Option<Vec<u8>> = if present { .Some(catalog.heap(table.name, row.id)?) } else { .None }
@@ -21,31 +21,31 @@ priv fn post(mut e: transactions.Engine, tx: u64, table: catalog.Table, idx: cat
 
 // INSERT and DELETE touch every index. UPDATE moves only entries on the
 // changed column. The heap locator stays stable across primary key moves.
-priv fn index_row(mut e: transactions.Engine, tx: u64, table: catalog.Table, row: Record, present: bool, changed: Option<u64>)
+priv fn index_row(mut e: transactions.Engine, tx: u64, table: catalog.Table, indexes: [WriteIndex], row: Record, present: bool, changed: Option<u64>)
     needs { Pglz } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
-    for i in 0..table.columns.len() {
+    for item in indexes {
+        let i = item.index.column
+        if changed.is_some() && changed != .Some(i) { continue }
+        if !item.primary {
+            post(mut e, tx, table, item.index, row, present)?
+            continue
+        }
         let field = table.columns[i]
-        if !field.primary || (changed.is_some() && changed != .Some(i)) { continue }
-        if present { check_index_size(mut e, tx, table.name, .None, row.values[i])? }
+        if present { check_index_size(table.name, item.index.name, row.values[i])? }
         let key = catalog.primary(table.name, field.kind, row.values[i])?
         let heap = catalog.heap(table.name, row.id)?
         // A snapshot read would miss a duplicate staged earlier in this statement.
         let previous = locked(mut e, tx, key)?
         if present && previous.is_some() {
-            let constraint = primary_constraint(mut e, tx, table.name)?
+            let constraint = item.index.name.clone()
             fail Diagnostic { code: "23505", schema: "public", table: table.name.clone(), constraint }
         }
         if !present && previous != .Some(heap.clone()) { fail catalog.Error.Corrupt }
         e.stage(tx, .{ key, value: if present { .Some(heap) } else { .None } })?
     }
-    for idx in table.indexes {
-        if changed.is_none() || changed == .Some(idx.column) {
-            post(mut e, tx, table, idx, row, present)?
-        }
-    }
 }
 
-priv fn insert_rows(mut e: transactions.Engine, tx: u64, table: catalog.Table, rows: Vec<Vec<parser.Literal>>, at: parser.Locations) -> Output
+priv fn insert_rows(mut e: transactions.Engine, tx: u64, table: catalog.Table, indexes: [WriteIndex], rows: Vec<Vec<parser.Literal>>, at: parser.Locations) -> Output
     needs { Pglz } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
     // Resolve every VALUES expression before enforcing row constraints.
     let batch: Vec<Vec<keys.Value>> = []
@@ -68,12 +68,12 @@ priv fn insert_rows(mut e: transactions.Engine, tx: u64, table: catalog.Table, r
         let key = catalog.heap(table.name, id)?
         if locked(mut e, tx, key)?.is_some() { fail catalog.Error.Corrupt }
         e.stage(tx, .{ key, value: .Some(catalog.encode_row(table, values)?) })?
-        index_row(mut e, tx, table, .{ id, values: values.clone() }, true, .None)?
+        index_row(mut e, tx, table, indexes, .{ id, values: values.clone() }, true, .None)?
     }
     .Command("INSERT 0 ${batch.len()}")
 }
 
-priv fn modify(mut e: transactions.Engine, tx: u64, table: catalog.Table, predicate: Option<parser.Equality>,
+priv fn modify(mut e: transactions.Engine, tx: u64, table: catalog.Table, indexes: [WriteIndex], predicate: Option<parser.Equality>,
     assignment: Option<parser.Equality>, at: parser.Locations) -> Output
     needs { Pglz } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
     let candidates = records(mut e, tx, table, predicate, .Heap, at)?
@@ -96,7 +96,7 @@ priv fn modify(mut e: transactions.Engine, tx: u64, table: catalog.Table, predic
         }
         if assignment.is_none() {
             e.stage(tx, .{ key, value: .None })?
-            index_row(mut e, tx, table, old, false, .None)?
+            index_row(mut e, tx, table, indexes, old, false, .None)?
         } else {
             let next = Record { id: old.id, values: old.values.clone() }
             next.values[pos] = value.clone()
@@ -112,8 +112,8 @@ priv fn modify(mut e: transactions.Engine, tx: u64, table: catalog.Table, predic
             }
             put(mut e, tx, key, .Some(catalog.encode_row(table, next.values)?))?
             if old.values[pos] != value {
-                index_row(mut e, tx, table, old, false, .Some(pos))?
-                index_row(mut e, tx, table, next, true, .Some(pos))?
+                index_row(mut e, tx, table, indexes, old, false, .Some(pos))?
+                index_row(mut e, tx, table, indexes, next, true, .Some(pos))?
             }
         }
         count += 1

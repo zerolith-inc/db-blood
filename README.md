@@ -6,7 +6,10 @@ Zerolith DB is a self-hosted, branchable PostgreSQL-compatible database project 
 The [branchable KV engine](docs/branch-kv.md) supports atomic batches, historical reads,
 named snapshots, two-sided diffs and local recovery from shared immutable runs and WAL.
 The [transaction engine](pkg/transactions/engine.blood) adds statement snapshots, private changes, savepoints and lock waits.
-The default executable runs the fork visibility reference. SQL and the CLI are planned.
+The [SQL executor](pkg/executor/session.blood) runs the Phase 1 demo directly on local branches.
+Run `nix develop -c blood test --engine native -k executor` for SQL and
+`nix develop -c tools/verify branches` for process recovery.
+The default executable runs the fork visibility reference. Server connections and the CLI follow in M6.
 
 ## Start here
 
@@ -73,7 +76,7 @@ See [検証手法の選び方と限界](docs/verification-tools.md) and the sepa
 | [ORM workloads](.ael/orm_reference.k) | Native migrations, relations, rollback and reconnect. | [Five PostgreSQL clients](docs/orm-reference.md) with captured SQL and an independent check of generated constraints. |
 | [Fork order](.ael/fork_order.k) | Distinguish fork request, publication and parent acknowledgement. | [Two-row interleavings](formal/ForkOrder.tla). |
 | [Local replay](.ael/recovery_order.k) | Distinguish surviving log records, sync, publication and acknowledgement. | [Two local batches and repeated restart](formal/RecoveryOrder.tla), [Blood process tests](tools/kv-recovery). |
-| [PostgreSQL](.ael/postgres.k) | Wire sessions, SQL, catalogs, privileges and nine client workflows. | Reference server only. |
+| [PostgreSQL](.ael/postgres.k) | Wire sessions, SQL, catalogs, privileges and nine client workflows. | [Direct SQL](pkg/executor/direct_tests.blood) on local branches and PostgreSQL reference checks. Wire clients pending. |
 | [Agent workspaces](.ael/control.k) | Tenant isolation, CLI, API, branch grants, TTL, request replay and activity. | [Dispatch and expiry](formal/Admission.tla) and [history window laws](formal/HistoryWindow.lean). Server checks pending. |
 | [Key order](.ael/key_order.k) | Ordered composite keys and null placement. | [Lean framing laws](formal/KeyOrder.lean) and [PostgreSQL ordering and COPY checks](formal/postgres/transfer.py). |
 | [Record validation](.ael/records.k) | Block boundaries, compaction and retention. | [Finite binary example](formal/records.py) with corrupted and truncated records. |
