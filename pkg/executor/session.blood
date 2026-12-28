@@ -97,7 +97,7 @@ pub fn Session.historical(mut e: transactions.Engine, now: u64, view: branches.V
 
 // Analysis can open a transaction before Execute. Once a command runs,
 // replacing or closing its portal cannot make the implicit unit safe to switch.
-pub fn Session.implicit_executed(s: Session) -> bool { s.state == .Idle && s.executed }
+priv fn Session.implicit_executed(s: Session) -> bool { s.state == .Idle && s.executed }
 
 pub fn Session.version(s: Session) -> Option<u64> {
     if s.target is .Historical(_, version) { return .Some(version) }
@@ -177,7 +177,10 @@ priv fn abort_unit(mut s: Session, mut e: transactions.Engine) fails { transacti
     s.portal = .None
 }
 
-priv fn reject(mut s: Session, mut e: transactions.Engine) fails { transactions.Error, branches.Error } {
+// Both SQL diagnostics and propagated errors reject the unit. Only an
+// admitted extended operation leaves the session discarding through Sync.
+priv fn reject(mut s: Session, mut e: transactions.Engine, extended: bool) fails { transactions.Error, branches.Error } {
+    s.discard = extended
     if s.state is .Idle { abort_unit(mut s, mut e)? }
     else if s.state is .InTrans {
         e.reject(s.tx)?
@@ -224,9 +227,10 @@ pub fn Session.execute(mut s: Session, mut e: transactions.Engine, now: u64, sql
 
 // Even rollback and malformed batches can cross a deadline. If recording
 // it fails, release local locks and pins before reporting the storage error.
-priv fn observe_dispatch(mut s: Session, mut e: transactions.Engine, now: u64)
+priv fn observe_dispatch(mut s: Session, mut e: transactions.Engine, now: u64, extended: bool = false)
     needs { std.sys.Fs, commit.Events } fails { transactions.Error, branches.Error } {
     if (try e.observe(now)) is .Err(err) {
+        s.discard = extended
         abort_unit(mut s, mut e)?
         fail err
     }
@@ -267,7 +271,7 @@ pub fn Session.resolve_live(mut s: Session, mut e: transactions.Engine, formats:
             return s.protocol_error(mut e, "25P02")?
         }
         // Value transfer, conversion and planning all follow replacement.
-        drop_portal(mut s, mut e)?
+        drop_portal(mut s, mut e, true)?
         s.portal = .Some(.{ execution: .Empty, description: .Empty })
         if (try decode_inputs(mut batch.params, inputs)) is .Err(err) { return s.protocol_error(mut e, err.code)? }
     }
@@ -279,15 +283,19 @@ pub fn Session.resolve_live(mut s: Session, mut e: transactions.Engine, formats:
     response
 }
 
-priv fn drop_portal(mut s: Session, mut e: transactions.Engine) fails { transactions.Error, branches.Error } {
-    if s.tx != 0 { e.close_portal(s.tx)? }
+priv fn drop_portal(mut s: Session, mut e: transactions.Engine, extended: bool = false) fails { transactions.Error, branches.Error } {
+    if s.tx != 0 {
+        try { e.close_portal(s.tx)? } catch {
+            err => { reject(mut s, mut e, extended)?; fail err },
+        }
+    }
     s.portal = .None
 }
 
 pub fn Session.close_live(mut s: Session, mut e: transactions.Engine, portal: bool) -> Reply
     fails { transactions.Error, branches.Error } {
     if discarding(mut s, e)? { return reply(s, []) }
-    if portal { drop_portal(mut s, mut e)? } else { s.prepared = .None }
+    if portal { drop_portal(mut s, mut e, true)? } else { s.prepared = .None }
     reply(s, [.Empty])
 }
 
@@ -295,8 +303,16 @@ pub fn Session.close_live(mut s: Session, mut e: transactions.Engine, portal: bo
 priv fn recheck_cached(mut s: Session, mut e: transactions.Engine)
     needs { std.sys.Clock, std.sys.Fs, commit.Events } fails { transactions.Error, branches.Error } {
     let now = seconds(.None)
-    observe_dispatch(mut s, mut e, now)?
-    recheck_target(mut s, mut e, now)?
+    observe_dispatch(mut s, mut e, now, true)?
+    recheck_target(mut s, mut e, now, true)?
+}
+
+priv fn recheck_target(mut s: Session, mut e: transactions.Engine, now: u64, extended: bool)
+    needs { std.sys.Fs, commit.Events } fails { transactions.Error, branches.Error } {
+    if (try check_target(s, mut e, now)) is .Err(err) {
+        reject(mut s, mut e, extended)?
+        fail err
+    }
 }
 
 pub fn Session.describe_portal(mut s: Session, mut e: transactions.Engine) -> Reply
@@ -355,17 +371,16 @@ priv fn submit(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, s
     // at entry, even when switching protocols would publish private work.
     s.prepared = .None
     let now = seconds(fixed)
-    observe_dispatch(mut s, mut e, now)?
+    observe_dispatch(mut s, mut e, now, phase != .Simple)?
     // Every Simple Query entry point can otherwise commit the open unit.
     if phase == .Simple && s.implicit_executed() {
-        recheck_target(mut s, mut e, now)?
-        return s.protocol_error(mut e, "0A000")?
+        recheck_target(mut s, mut e, now, false)?
+        return s.protocol_error(mut e, "0A000", .Query)?
     }
     let statements = match try parser.located(sql) {
         .Ok(batch) => batch,
         .Err(error) => {
-            reject(mut s, mut e)?
-            s.discard = phase == .Parse
+            reject(mut s, mut e, phase == .Parse)?
             let diag: Diagnostic = match error {
                 .Syntax { code, position, .. } => .{ code, position },
                 .InvalidInput => .{ code: "22021" },
@@ -408,7 +423,7 @@ priv fn resume_at(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>
     fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
     bind(mut s, e)?
     let .Some(batch) = std.mem.replace(mut s.pending, .None) else { fail transactions.Error.Invalid }
-    observe_dispatch(mut s, mut e, seconds(fixed))?
+    observe_dispatch(mut s, mut e, seconds(fixed), batch.phase != .Simple)?
     run(mut s, mut e, fixed, mut batch)?
 }
 
@@ -475,20 +490,16 @@ priv fn run(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, mut 
             }
         }
     } catch {
-        err => { s.completed = move results; fail err },
+        err => {
+            s.completed = move results
+            reject(mut s, mut e, batch.phase != .Simple)?
+            fail err
+        },
     }
-    if batch.phase != .Simple && !results.is_empty() && results[0] is .Failure(_) {
-        s.discard = true
+    if !results.is_empty() && results[results.len()-1] is .Failure(_) {
+        reject(mut s, mut e, batch.phase != .Simple)?
     }
     reply(s, move results)
-}
-
-priv fn recheck_target(mut s: Session, mut e: transactions.Engine, now: u64)
-    needs { std.sys.Fs, commit.Events } fails { transactions.Error, branches.Error } {
-    if (try check_target(s, mut e, now)) is .Err(err) {
-        reject(mut s, mut e)?
-        fail err
-    }
 }
 
 priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, mut batch: Pending,
@@ -504,7 +515,7 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
         let stmt = if locking { located.locking ?? located.statement } else { located.statement }
         // Check the original identity before analysis or a failed-block
         // diagnostic. A newly bound rollback remains available for cleanup.
-        if historical && !ends_block(stmt) { recheck_target(mut s, mut e, now)? }
+        if historical && !ends_block(stmt) { check_target(s, mut e, now)? }
         if analyzing(batch.phase) {
             if s.state == .InError && !ends_block(stmt) {
                 results.push(.Failure(.{ code: "25P02" }))
@@ -515,12 +526,11 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
             match stmt {
                 .Select { .. } | .ObjectIds(_) | .Insert { .. } | .Update { .. } | .Delete { .. } => {},
                 .SetApplicationName(_) | .Unsupported => {
-                    reject(mut s, mut e)?
                     results.push(.Failure(.{ code: "0A000" }))
                     return
                 },
                 _ => {
-                    if !historical && !ends_block(stmt) { recheck_target(mut s, mut e, now)? }
+                    if !historical && !ends_block(stmt) { check_target(s, mut e, now)? }
                     results.push(.Empty)
                     return
                 },
@@ -548,7 +558,7 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
         }
         // Name resolution and a resumed row wait may precede Engine.start.
         // Recheck the original identity before either can return anything.
-        if !historical && s.tx != 0 { recheck_target(mut s, mut e, now)? }
+        if !historical && s.tx != 0 { check_target(s, mut e, now)? }
         if s.tx == 0 {
             s.tx = match s.target {
                 .Live(branch) => e.begin_at(branch, .ReadCommitted, false, now)?,
@@ -583,10 +593,8 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
             transactions.Error.Waiting => .None,
             transactions.Error.Deadlock => .Some(.Failure(.{ code: "40P01" })),
             catalog.Error.Invalid => .Some(.Failure(.{ code: "XX000" })),
-            catalog.Error.Corrupt | branches.Error.Corrupt => { reject(mut s, mut e)?; fail branches.Error.Corrupt },
-            branches.Error.Invalid => { reject(mut s, mut e)?; fail branches.Error.Invalid },
-            branches.Error.Unavailable => { reject(mut s, mut e)?; fail branches.Error.Unavailable },
-            err => { reject(mut s, mut e)?; fail err },
+            catalog.Error.Corrupt => fail branches.Error.Corrupt,
+            _ => ?,
         }
         if s.state == .InTrans && (batch.phase == .Simple || batch.phase is .Bind(_)) {
             if answer is .Some(output) && !(output is .Failure(_)) {
@@ -603,10 +611,8 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
             s.pending = .Some(batch.clone())
             return
         }
-        let failed = output is .Failure(_)
-        if failed {
-            reject(mut s, mut e)?
-        } else if batch.phase == .Execute {
+        if output is .Failure(_) { results.push(output); break }
+        if batch.phase == .Execute {
             s.executed = true
         } else if batch.phase == .Simple && s.state is .Idle && i + 1 == batch.statements.len() {
             // The last statement is only complete after implicit commit.
@@ -616,7 +622,6 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
             let _ = finish(mut s, mut e, end, pinned_read)?
         }
         results.push(output)
-        if failed { break }
     }
 }
 
@@ -628,8 +633,7 @@ pub enum ErrorSource { Extended, Query, Sync }
 pub fn Session.protocol_error(mut s: Session, mut e: transactions.Engine, code: str, source: ErrorSource = .Extended) -> Reply
     fails { transactions.Error, branches.Error } {
     if discarding(mut s, e)? && !(source is .Sync) { return reply(s, []) }
-    reject(mut s, mut e)?
-    s.discard = source is .Extended
+    reject(mut s, mut e, source is .Extended)?
     reply(s, [.Failure(.{ code: code.clone() })])
 }
 
@@ -639,7 +643,6 @@ pub fn Session.cancel(mut s: Session, mut e: transactions.Engine) -> Reply
     fails { transactions.Error, branches.Error } {
     bind(mut s, e)?
     let .Some(batch) = std.mem.replace(mut s.pending, .None) else { fail transactions.Error.Invalid }
-    s.discard = batch.phase != .Simple
-    reject(mut s, mut e)?
+    reject(mut s, mut e, batch.phase != .Simple)?
     reply(s, [.Failure(.{ code: "57014" })])
 }
