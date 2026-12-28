@@ -97,13 +97,15 @@ def self_test():
         raise AssertionError("control passed: " + check.__name__)
 
 
-    def sample(namespace, label="read", body="original", cases=8, ran=8):
+    def sample(namespace, label="read", body="original", cases=8, ran=8, *,
+               first=0, skipped=0, qualified=False):
         name = namespace + "." + label
-        choice = {"name": name, "first": 0, "cases": cases,
+        choice = {"name": name, "first": first, "cases": cases,
                   "observation": {"stop": "Complete", "ran": ran}}
-        report = {"ok": True, "picked": 1, "executed": 1, "passed": 1, "skipped": 0,
+        report = {"ok": True, "picked": 1, "executed": 1, "passed": 1, "skipped": skipped,
                   "refused": 0, "omitted": 0, "choices": [choice]}
-        return blood_population(report, {name: {"text": f"namespace {namespace};", "hash": body}})
+        return blood_population(report, {name: {"text": f"namespace {namespace};", "hash": body}},
+                                qualified=qualified)
 
     steps = ["seed", {"kind": "flow", "id": "check"},
              {"target": {"kind": "operation", "id": "db::read"}, "action": "read both keys"}]
@@ -121,6 +123,9 @@ def self_test():
     rejected(preserve_tests, prior, sample("root", label="different"))
     rejected(preserve_tests, prior, sample("root", body="empty"))
     rejected(preserve_tests, prior, sample("root", cases=1, ran=1))
+    rejected(preserve_tests, prior, sample("root", first=1))
+    rejected(preserve_tests, sample("root", qualified=True), sample("pkg.storage", qualified=True))
+    rejected(lambda: sample("root", skipped=1))
     rejected(sample, "root", "read", "original", 8, 0)
     # Removing a bound in a helper leaves the calling test's hash unchanged.
     with tempfile.TemporaryDirectory() as tmp:
@@ -158,7 +163,7 @@ test "bounds" { check_snapshot(0, 1) }
     rejected(corpus, "preflight", expected, original)
 
 
-def blood_population(report, declarations):
+def blood_population(report, declarations, *, qualified=False):
     choices = report["choices"]
     if not (report["ok"] and report["picked"] == report["executed"] == report["passed"]
             == len(choices) > 0 and report["skipped"] == report["refused"] == report["omitted"] == 0):
@@ -173,25 +178,34 @@ def blood_population(report, declarations):
         # of the namespace and API spelling. It does not include the test name.
         declaration = declarations[name]
         namespace = declaration["text"].split(";", 1)[0].removeprefix("namespace ")
-        label = name.removeprefix(namespace + ".")
+        label = name if qualified else name.removeprefix(namespace + ".")
         population[label, declaration["hash"], choice["first"], choice["cases"]] += 1
     return population
 
 
-def blood_tests(root):
+def blood_run(root):
     report = json.loads(subprocess.check_output(
         ["blood", "test", "--json"], cwd=root, env=dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")))
-    names = [choice["name"] for choice in report["choices"]]
-    if not names:
+    if not report["choices"]:
         raise ValueError("no Blood tests")
     # Track helper bodies separately. The full dependency cone would also
     # freeze the implementation under test.
     functions = json.loads(subprocess.check_output(
         ["blood", "map", "--json", "--all", "--kind", "fn"], cwd=root))
     helpers = [fn["name"] for fn in functions if fn["file"].endswith("_tests.blood")]
-    shown = json.loads(subprocess.check_output(["blood", "show", "--json", *names, *helpers], cwd=root))
+    return report, helpers
+
+
+def blood_tests(root, *, qualified=False, run=None):
+    report, helpers = run or blood_run(root)
+    names = [choice["name"] for choice in report["choices"]]
+    result = subprocess.run(["blood", "show", "--json", *names, *helpers], cwd=root, stdout=subprocess.PIPE)
+    shown = json.loads(result.stdout)
+    if shown.get("missing"):
+        raise ValueError(f"missing Blood declarations: {shown['missing']}")
+    result.check_returncode()
     declarations = {item["name"]: item for item in shown.get("items", [shown])}
-    population = blood_population(report, declarations)
+    population = blood_population(report, declarations, qualified=qualified)
     population.update((name, declarations[name]["hash"]) for name in helpers)
     return population
 
@@ -219,6 +233,34 @@ def preserve_steps(before, after):
                 raise ValueError(f"{name} step {i} removed, replaced or reordered: {step}")
 
 
+def migrate_tests(revision, root, patch):
+    # Check Git's actual tree changes before writing into the temporary archive.
+    with tempfile.TemporaryDirectory() as tmp:
+        env = dict(os.environ, GIT_INDEX_FILE=tmp + "/index")
+
+        def index(*args, data=None):
+            return subprocess.check_output(["git", *args], env=env, input=data)
+
+        index("read-tree", revision)
+        index("apply", "--cached", "-", data=patch)
+        changes = index("diff", "--cached", "--no-renames", "--raw", revision).decode().splitlines()
+        if not changes:
+            raise ValueError("empty Blood test transition")
+        for change in changes:
+            meta, path = change.split("\t")
+            if not (meta.startswith(":100644 100644 ") and meta.endswith(" M")
+                    and path.endswith("_tests.blood")):
+                raise ValueError("transition may only modify existing Blood test files")
+            (root / path).write_bytes(index("cat-file", "blob", ":" + path))
+
+    # Keep even imports, comments and other declarations outside Blood's hashes
+    # exact. Put additional tests in new files during the transition.
+    for source in root.rglob("*_tests.blood"):
+        path = source.relative_to(root)
+        if path.is_symlink() or not path.is_file() or source.read_bytes() != path.read_bytes():
+            raise ValueError(f"changed Blood test file: {path}")
+
+
 def previous_checks(revision, blood_changed):
     # Run each workspace with its own declarations and APIs. Never copy old test
     # sources into a new package layout or accept declarations that did not run.
@@ -227,6 +269,21 @@ def previous_checks(revision, blood_changed):
         with tarfile.open(fileobj=io.BytesIO(archive)) as tree:
             tree.extractall(tmp, filter="data")
         preserve_steps(flow_steps(tmp), flow_steps("."))
+        path = Path("docs/blood-transition.patch")
+        reviewed = Path(tmp) / path
+        if reviewed.is_symlink() or path.is_symlink():
+            raise ValueError(f"expected a regular patch file: {path}")
+        if reviewed.is_file():
+            if not path.exists():
+                # Only removal activates the plan from the base. Freeze the real
+                # run before showing declarations that target the new API.
+                patch = reviewed.read_bytes()
+                run = blood_run(tmp)
+                migrate_tests(revision, Path(tmp), patch)
+                expected = blood_tests(tmp, qualified=True, run=run)
+                preserve_tests(expected, blood_tests(".", qualified=True))
+                return
+            exact(path, reviewed.read_bytes(), path.read_bytes())
         if blood_changed and Path(tmp, "package.blood").exists():
             preserve_tests(blood_tests(tmp), blood_tests("."))
 
