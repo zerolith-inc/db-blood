@@ -78,8 +78,13 @@ ael.Operation(ref.component("transactions"), "rollback") {
     preserves = [ref.invariant("atomic_batch")]
 }
 
+impl.Bind(ref.component("transactions")) {
+    owns = [impl.glob("pkg/transactions/**")]
+}
+
 impl.Bind(ref.invariant("statement_view")) {
     verified_by = [
+        impl.file("pkg/transactions/transactions_tests.blood", purpose = "Hold a statement reader through publication and reclamation, then refresh it. Check private changes and tombstones."),
         impl.file("formal/Transaction.tla", purpose = "Check FreshStart, StableCut and StatementView across interleaved statement reads and writer steps."),
         impl.file("formal/Transaction.cfg", purpose = "Enable FreshStart, StableCut and StatementView during model checking.")
     ]
@@ -88,6 +93,7 @@ impl.Bind(ref.invariant("statement_view")) {
 
 impl.Bind(ref.invariant("atomic_batch")) {
     verified_by = [
+        impl.file("pkg/transactions/transactions_tests.blood", purpose = "Check multi-key publication, savepoint rollback and lock lifetime on the branch KV engine."),
         impl.file("formal/ForkRecovery.cfg", purpose = "Require atomic catalog, row and index publication in recovery."),
         impl.file("formal/ForkRecovery.tla", purpose = "行・DDL・索引をまとめて確定または破棄する。"),
         impl.file("formal/Transaction.tla", purpose = "Check AtomicBatch across interleaved statement reads and writer steps."),
@@ -144,6 +150,7 @@ ael.Operation(ref.component("transactions"), "allocate") {
 
 impl.Bind(ref.invariant("serial_execution")) {
     verified_by = [
+        impl.file("pkg/transactions/transactions_tests.blood", purpose = "Compare repeatable read with serializable writers after both scan an empty range."),
         impl.file("formal/postgres/query_oracles.py", purpose = "依存に整合する直列順があるときだけ全件確定する。")
     ]
     unverified = [impl.Gap { reason = "Check write skew, predicate phantoms and concurrent unique insertion with a serial history oracle and a live server." }]
