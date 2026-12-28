@@ -13,7 +13,7 @@ priv enum StartupFailure { Busy, InvalidStore }
 
 priv struct Client {
     watch: Watch = .Read, notified: bool = false,
-    fd: i32, pid: u32, branch: u64 = 0, login: pgwire.Handshake, session: executor.Session,
+    fd: i32, pid: u32, branch: Option<u64> = .None, login: pgwire.Handshake, session: executor.Session,
     input: std.bytes.Bytes, output: std.bytes.Bytes, query: QueryState = .Idle, closing: bool = false,
 }
 
@@ -54,6 +54,40 @@ priv fn wall_seconds() -> u64 needs { std.sys.Clock } {
     (std.sys.Clock.wall().ns / 1000000000).to_u64()
 }
 
+priv fn open_session(mut e: transactions.Engine, now: u64, branch: Option<u64>, database: str)
+    -> executor.Session needs { std.sys.Fs, commit.Events } fails { branches.Error } {
+    if branch is .Some(id) {
+        e.check_live(id, now)?
+        return executor.Session.new(id)
+    }
+    let parts = database.splitn(":", 3)
+    if parts.len() != 3 { fail branches.Error.Invalid }
+    let id = std.num.parse_u64(parts[1]) ?? fail branches.Error.Invalid
+    let cut = std.num.parse_u64(parts[2]) ?? fail branches.Error.Invalid
+    let s = if database == "snapshot:$id:$cut" {
+        executor.Session.historical(mut e, now, .Snapshot(id))?
+    } else if database == "history:$id:$cut" {
+        try {
+            executor.Session.historical(mut e, now, .Branch { id, at: .Version(cut) })?
+        } catch {
+            branches.Error.Invalid => {
+                // A visible predecessor can be older than the window. If so,
+                // it must also be visible at the inclusive lower boundary.
+                let at = e.history_start(now)
+                executor.Session.historical(mut e, now, .Branch { id, at: .Time(at) })?
+            },
+            _ => ?
+        }
+    } else { fail branches.Error.Invalid }
+    // A database version can belong to another branch. Never round to
+    // a neighboring change or substitute another pin for the requested cut.
+    if s.version() != .Some(cut) {
+        s.disconnect(mut e) ?? fail branches.Error.Corrupt
+        fail branches.Error.Invalid
+    }
+    s
+}
+
 // Bind the selected name once, before sending the challenge. The final
 // proof can only open that identity, even if the name has since moved.
 priv fn admit(mut c: Client, verifier: pgwire.Verifier, cancel_only: bool, mut e: transactions.Engine)
@@ -70,7 +104,8 @@ priv fn admit(mut c: Client, verifier: pgwire.Verifier, cancel_only: bool, mut e
                 ids.push(root.id)
                 offered.push("name:$name")
                 ids.push(root.id)
-                if !name.starts_with("branch:") && !name.starts_with("name:") {
+                if !name.starts_with("branch:") && !name.starts_with("name:") &&
+                    !name.starts_with("history:") && !name.starts_with("snapshot:") {
                     offered.push(name)
                     ids.push(root.id)
                 }
@@ -78,7 +113,8 @@ priv fn admit(mut c: Client, verifier: pgwire.Verifier, cancel_only: bool, mut e
         }
     }
     if cancel_only { offered.push("main") }
-    let answer = try { c.login.receive(c.input.view_of(), verifier, c.pid, offered)? } catch {
+    let prefixes: Vec<str> = if cancel_only { [] } else { ["history:", "snapshot:"] }
+    let answer = try { c.login.receive(c.input.view_of(), verifier, c.pid, offered, prefixes)? } catch {
         pgwire.AdmissionError.Database(name) => { refuse(mut c, "3D000", "database \"$name\" does not exist")?; return },
         pgwire.AdmissionError.Unsupported(version) => {
             let major = version >> 16
@@ -107,15 +143,15 @@ priv fn admit(mut c: Client, verifier: pgwire.Verifier, cancel_only: bool, mut e
             if !ids.is_empty() {
                 let database = c.login.database()
                 for i in 0..offered.len() {
-                    if offered[i] == database { c.branch = ids[i]; break }
+                    if offered[i] == database { c.branch = .Some(ids[i]); break }
                 }
             }
             if c.login.ready() {
-                try { e.check_live(c.branch, wall_seconds())? } catch {
-                    branches.Error.Invalid => { refuse(mut c, "3D000", "database no longer available")?; return },
+                let database = c.login.database()
+                c.session = try { open_session(mut e, wall_seconds(), c.branch, database)? } catch {
+                    branches.Error.Invalid => { refuse(mut c, "3D000", "database \"$database\" does not exist")?; return },
                     _ => ?
                 }
-                c.session = executor.Session.new(c.branch)
                 c.session.describe_sources()
             }
             c.output.push_bytes(reply)
