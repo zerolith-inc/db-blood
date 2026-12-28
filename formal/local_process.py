@@ -75,11 +75,9 @@ def limited_descriptors(proc, conn, port):
     # The established transaction must outlive a deferred new admission.
     query(conn, "BEGIN; INSERT INTO items VALUES (8,'pending')",
           [{"tag": "BEGIN"}, {"tag": "INSERT 0 1"}], "INTRANS")
-    limit = resource.prlimit(proc.pid, resource.RLIMIT_NOFILE)
     with socket.socket() as peer:
         peer.settimeout(5)
-        try:
-            resource.prlimit(proc.pid, resource.RLIMIT_NOFILE, (3, limit[1]))
+        with free_descriptors(proc, 0):
             peer.connect((HOST, port))
             peer.sendall(bytes.fromhex("0000000804d2162f"))  # SSLRequest
             if select.select([peer], [], [], 0.1)[0] or proc.poll() is not None:
@@ -88,9 +86,6 @@ def limited_descriptors(proc, conn, port):
             query(conn, client["SELECT"], [visible], "INTRANS")
             if select.select([peer], [], [], 0.1)[0]:
                 raise AssertionError("listener did not defer admission")
-        finally:
-            if proc.poll() is None:
-                resource.prlimit(proc.pid, resource.RLIMIT_NOFILE, limit)
         if peer.recv(1) != b"N":
             raise AssertionError("listener did not resume")
     query(conn, "ROLLBACK", [{"tag": "ROLLBACK"}])
@@ -103,22 +98,15 @@ def reserve_for_commit(proc, conn, port):
     query(conn, "CREATE TABLE pressure(k bigint PRIMARY KEY)", [{"tag": "CREATE TABLE"}])
     query(conn, "BEGIN; INSERT INTO pressure VALUES(1)",
           [{"tag": "BEGIN"}, {"tag": "INSERT 0 1"}], "INTRANS")
-    used = {int(fd) for fd in os.listdir(f"/proc/{proc.pid}/fd")}
-    first_free = next(fd for fd in range(len(used) + 1) if fd not in used)
-    limit = resource.prlimit(proc.pid, resource.RLIMIT_NOFILE)
     with socket.socket() as peer:
         peer.settimeout(5)
-        try:
-            resource.prlimit(proc.pid, resource.RLIMIT_NOFILE, (first_free + 1, limit[1]))
+        with free_descriptors(proc, 1):
             peer.connect((HOST, port))
             peer.sendall(bytes.fromhex("0000000804d2162f"))
             early = bool(select.select([peer], [], [], 0.15)[0])
             query(conn, "COMMIT", [{"tag": "COMMIT"}])
             if early:
                 raise AssertionError("admitted a peer into the last descriptor")
-        finally:
-            if proc.poll() is None:
-                resource.prlimit(proc.pid, resource.RLIMIT_NOFILE, limit)
         if peer.recv(1) != b"N":
             raise AssertionError("listener failed to resume after commit")
     with closing(psycopg.connect(client["local_dsn"](HOST, port), autocommit=True)) as observer:
@@ -549,6 +537,7 @@ def cancel_under_pressure(proc, port, holder, waiter):
 
 
 def sessions(proc, port):
+    frames["check_negotiation"](HOST, port)
     dsn = client["local_dsn"](HOST, port)
     # Validate admission with the same authenticated role and another database.
     other = psycopg.pq.PGconn.connect(client["local_dsn"](HOST, port, dbname="missing").encode())
