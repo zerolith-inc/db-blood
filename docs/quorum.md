@@ -155,3 +155,19 @@ A peer that refuses before authorization leaves the name in place. The leader ca
 For publication, the peer syncs the chosen position to its WAL before returning the decided history. The leader checks the database, challenge, member, epoch, operation and every entry. It records the same publication position before delivering the result. A completed reply can arrive after failover and cannot authorize another read.
 
 This mechanism assumes trusted IPC on one host. An asynchronous request alone cannot tell the receiver whether the sender still waits or has stopped. Local directories share physical failure modes. Partitions across independent hosts, SQL visibility and responses, peer authentication, S3, physical disk faults, competing candidates and repeated elections require separate safety and progress checks.
+
+### SQL through a direct majority
+
+`branches.Database.replicated(move leader, move peer, epoch)` takes two open [Replica handles](../pkg/replication/disk.blood) from the same three-member database. Assign fixed IDs and directories before opening the handles. The first member is the candidate. Both must promise that candidate in the requested epoch. The [database](../pkg/branches/journal.blood) recovers and publishes the selected stream, then replays it with the same validation as local WAL. Pass the resulting database to `transactions.Engine.new` and use ordinary `executor.Session` calls.
+
+Both locks stay held during service. A fresh read checks the live pair against the published prefix. Catalog edits, transactions, forks and clock records all use the same ordered stream. After the leader proposes an edit, the peer follows it and the leader publishes before the catalog changes become visible. An interruption after proposing can leave an unknown outcome. Reopen and recover before serving again. `Engine.disconnect_peer()` releases the voter and fences the old engine, including its existing sessions. Close the engine to release its remaining member.
+
+```sh
+nix develop -c blood test --engine native --release -k "replicated SQL"
+```
+
+The [native tests](../replicated_sql_tests.blood) commit a table and row together, roll back another insert, fork, and interrupt a child commit after majority sync or publication. They check both WALs, read both branches after election on members 2 and 3, then restart with 2 and 1. A simulated disk crash discards unsynced data after agreement.
+
+A separate schedule closes the engine after a two-row COMMIT and a private third insert. Member 2 starts empty. After election with 3 and again after reopening the same pair, a new SQL session reads exactly the first two rows. Another schedule keeps the old engine open while 2 and 3 acknowledge a new value. The old reader must fail before the old writer tries to commit and again after the commit fails.
+
+These checks run in one process. The API holds full histories in memory and rejects replicated checkpoints. SQL over a process transport, host partitions, S3 integration and a deployable `ha_s3` configuration remain open.
