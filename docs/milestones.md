@@ -1,6 +1,6 @@
 # Phase 1 実装マイルストーン
 
-**M4のトランザクション対応KV**まで、分岐・並行更新・取り消し・再起動を試せます。M6で同じ操作を `psql` とCLIから試せるようにし、M8で[Phase 1の全受け入れ手順](../.ael/phase1.k)を通します。
+**M5のSQL直接実行**まで、親子のブランチで行と列を独立して変更し、索引を使った検索や再起動後の読み取りを試せます。M6で同じ操作を `psql` とCLIから試せるようにし、M8で[Phase 1の全受け入れ手順](../.ael/phase1.k)を通します。
 
 上から順に、最初の未完了項目が次の着手点です。各項目は、その段階のBlood実装で完了条件を再現できた時点でチェックし、確認手順と結果へのリンクを添えます。パッケージ名は主な実装先を示します。後の段階で必要な機能は順次追加します。
 
@@ -54,11 +54,13 @@
 
   **確認結果**　`nix develop -c blood test --engine native -k transactions -k locks` で[取引の可視性](../pkg/transactions/transactions_tests.blood)、[実ファイル再起動と待機解除](../pkg/transactions/recovery_tests.blood)、[行・表の競合80組](../pkg/locks/modes_tests.blood)、[待機順と取消・循環](../pkg/transactions/conflict_tests.blood)、[確定中断と2度の復旧](../pkg/transactions/commit_tests.blood)を含む53件を確認しました。[KVでの実行範囲](transaction-schedules.md#bloodのkvで確認する範囲)とSQL接続の合格判定を分けています。
 
-- [ ] **M5　エンジンにSQLを直接渡して実行**
+- [x] **M5　エンジンにSQLを直接渡して実行**
 
-  `parser`、`catalog`、`planner`、`executor` をつなぎ、テーブル・索引の作成、行の読み書き、列追加を扱います。
+  `parser`、`catalog` と、走査経路を選択する `executor` をつなぎ、テーブル・索引の作成、行の読み書き、列追加を扱います。
 
   **完了条件**　[最初のデモ](phase-1.md)のSQLを実行し、親子で行と列を独立して変更できる。全件走査と索引経由で結果が一致し、DDLのロールバックを含めて[PostgreSQL 18の観測結果](postgres-compatibility.md)と照合できる。
+
+  **確認結果**　`nix develop -c blood test --engine native -k executor` で21件を確認しました。[実ファイルでの直接実行](../pkg/executor/direct_tests.blood)では、PostgreSQL 18.7と同じ73件のQueryを送り、うち29件で全件走査と索引走査の両方を照合しました。[復元試験](../pkg/executor/retention_tests.blood)では、祖先の削除と履歴回収を経て2回開き直し、列、行、索引を確認しました。[検証範囲と残る制約](verification-map.md#m5-の分岐と-ddl)も参照してください。
 
 - [ ] **M6　ローカルで使えるSQLサーバーと管理CLI**
 
