@@ -198,6 +198,7 @@ impl.Bind(ref.invariant("reachable_history")) {
         impl.file("formal/archive_gc.py", purpose = "Recheck dependencies immediately before deletion."),
         impl.file("formal/Retention.tla", purpose = "Model a grandchild relying on a deletion during WAL trimming, checkpoint publication and recovery."),
         impl.file("pkg/branches/codec_tests.blood", purpose = "Validate retained links and strictly ordered immutable runs before publication."),
+        impl.file("pkg/branches/snapshot_scope_tests.blood", purpose = "Require the retained pin and restore decisions to agree with the recorded snapshot cut, including after release."),
         impl.file("formal/Compaction.lean", purpose = "Prove lookup and two-sided net change preservation between protected cuts."),
         impl.file("pkg/branches/recovery_tests.blood", purpose = "Combine checkpoint failure, interrupted recovery and a lost write reply on the same simulated disk."),
         impl.file("pkg/branches/compact_tests.blood", purpose = "Check live roots, independent readers and physical pruning of obsolete edits."),

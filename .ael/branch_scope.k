@@ -86,6 +86,7 @@ impl.Bind(ref.flow("protected_branch_cases")) {
         impl.file("formal/BranchProtection.tla", purpose = "Interleave protection, TTL, deadline crossing and retirement on one work identity."),
         impl.file("formal/BranchProtection.cfg", purpose = "Require every protected state to be live without a TTL."),
         impl.file("pkg/control/protection_tests.blood", purpose = "Exercise already authorized management on a local store, including separate parent and source IDs, protection, scope checks, name reuse, WAL and checkpoint replay."),
+        impl.file("pkg/branches/snapshot_scope_tests.blood", purpose = "Restore the last retired customer branch from its pin without transferring scope to main or another customer, including WAL and checkpoint recovery."),
         impl.file("pkg/executor/protected_write_tests.blood", purpose = "Execute authorized SQL on a protected customer root and retain the template head."),
         impl.file("formal/branch_scope.py", purpose = "Check the two-customer, same-name reference cases and negative controls."),
         impl.file("formal/negative/storage_format.py", purpose = "Start two standalone servers and refuse legacy, mixed and foreign inputs without repair or collection."),
