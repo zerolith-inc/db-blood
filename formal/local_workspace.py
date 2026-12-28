@@ -91,6 +91,10 @@ def early_errors(executable, root):
     run([*named, "--unknown"], 2, dict(invalid, request_id="existing"))
     for key in ["-job", "--json", '猫"=1']:
         run([*create, f"--request-id={key}", "--json"], 2, dict(invalid, request_id=key))
+    # An option missing its value must not swallow the end of options or
+    # hide a second request ID from the early diagnostic.
+    missing_source = ["branch", "create", "trial", "--json", "--from"]
+    run(["--request-id=job", *missing_source, "--", "--request-id=fake"], 2, dict(invalid, request_id="job"))
     for args in [
         [*create, "--json"],
         [*drop, "--request-id", "--json"],
@@ -101,6 +105,8 @@ def early_errors(executable, root):
         [*named, "--request-id", "other"],
         [*named, "--request-id"],
         [*create, "--json", "--", "--request-id=fake"],
+        [*missing_source, "--", "--request-id=fake"],
+        ["--request-id=job", *missing_source, "--request-id=other"],
     ]:
         run(args, 2, invalid)
 
