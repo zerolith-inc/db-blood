@@ -139,8 +139,14 @@ ael.Decision("immutable_runs") {
     motivated_by = [ref.invariant("reachable_history")]
 }
 
+impl.Bind(ref.component("branches")) {
+    owns = [impl.glob("pkg/branches/**")]
+}
+
 impl.Bind(ref.invariant("historical_views")) {
     verified_by = [
+        impl.file("pkg/branches/catalog_tests.blood", purpose = "Check database positions, stable identities and inclusive time bounds across collection."),
+        impl.file("pkg/branches/views_tests.blood", purpose = "Check ordered scans, tombstones, shared cuts and two-sided changes."),
         impl.file("formal/branch_oracle.py", purpose = "祖先削除後も差分から両端の行と定義を再現する。")
     ]
     unverified = [impl.Gap { reason = "Compare restored views and reconstructed diff endpoints with independently saved row and schema snapshots across source removal." }]
@@ -161,6 +167,8 @@ impl.Bind(ref.invariant("reachable_history")) {
         impl.file("formal/retained_index.py", purpose = "Compare indexed historical reads through release and compaction."),
         impl.file("formal/archive_gc.py", purpose = "削除直前に依存を再確認する。"),
         impl.file("formal/Retention.tla", purpose = "Model a grandchild relying on a deletion during WAL trimming, checkpoint publication and recovery."),
+        impl.file("pkg/branches/codec_tests.blood", purpose = "Validate retained links and strictly ordered immutable runs before publication."),
+        impl.file("pkg/branches/compact_tests.blood", purpose = "Check live roots, independent readers and physical pruning of obsolete edits."),
         impl.file("pkg/commit/generation_tests.blood", purpose = "Check immutable run reuse, selector validation and repeated recovery across 38 simulated disk interruptions."),
         impl.file("formal/Retention.cfg", purpose = "Check NoResurrection across all reachable retention states.")
     ]
