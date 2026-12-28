@@ -1,0 +1,110 @@
+namespace command
+
+pub struct Context { tenant: str, database: str, principal: str }
+pub struct Prepared { request: Request, id: u64, request_id: str }
+pub enum Preparation { Resolve(Resource), Ready(Prepared) }
+
+@derive(Copy, Eq, Show)
+pub enum ReplayError { Invalid, Missing, Conflict, Corrupt }
+
+priv fn field(mut data: std.bytes.Bytes, value: str) {
+    data.push_u64_le(value.len())
+    data.push_str(value)
+}
+
+// Never use caller text as a path. Compare the full scoped key on read,
+// including field boundaries, independently of the filename digest.
+priv fn journal_key(context: Context, request_id: str) -> std.bytes.Bytes {
+    let key = std.bytes.Bytes.new()
+    key.push_str("ZCJ1")
+    field(mut key, context.tenant)
+    field(mut key, context.database)
+    field(mut key, context.principal)
+    field(mut key, request_id)
+    key
+}
+
+priv fn binding(id: u64, key: std.bytes.Bytes, wire: Request) -> std.bytes.Bytes {
+    let data = std.bytes.Bytes.new()
+    data.push_u64_le(id)
+    data.push_bytes(key.view_of())
+    field(mut data, wire.method)
+    field(mut data, wire.path)
+    field(mut data, wire.body)
+    data
+}
+
+// The only variable suffix after the canonical binding is the original
+// selector name (empty for an explicit ID), followed by CRC32C. An ID retry
+// may omit that name, but a name retry must match it exactly.
+priv fn recover(data: [u8], key: std.bytes.Bytes, cmd: Command, name: str, request_id: str) -> Prepared
+    fails { ReplayError } {
+    if data.len() < 12 { fail .Corrupt }
+    let end = data.len() - 4
+    if std.hash.crc32c(data[..end]) != std.bytes.load_u32_le(data, end) { fail .Corrupt }
+    let id = std.bytes.load_u64_le(data, 0)
+    let .Ok(wire) = try request(cmd, id, request_id) else { fail .Conflict }
+    let expected = binding(id, key, wire)
+    let n = expected.len()
+    if end < n || !std.bytes.eq(data[..n], expected.view_of()) { fail .Conflict }
+    if !name.is_empty() && !std.bytes.eq(data[n..end], name) { fail .Conflict }
+    .{ id, request_id: request_id.clone(), request: wire }
+}
+
+// Call first with None. Only Resolve permits a name lookup. Call again with
+// that result for a fresh command. Only Ready may be sent, including retries.
+pub fn prepare(dir: str, context: Context, cmd: Command, resolved: Option<u64>) -> Preparation
+    needs { std.sys.Fs, std.sys.Random } fails { ReplayError, std.sys.IoError, std.os.Errno } {
+    if context.tenant.is_empty() || context.database.is_empty() || context.principal.is_empty() {
+        fail ReplayError.Invalid
+    }
+    let .Some(item) = resource(cmd.operation) else { fail ReplayError.Invalid }
+    let (name, target): (str, Option<u64>) = match item {
+        .Branch(.Id(id)) | .Snapshot(.Id(id)) => ("", .Some(id)),
+        .Branch(.Name(value)) | .Snapshot(.Name(value)) => {
+            if (try branches.check_segment(value)) is .Err(_) { fail ReplayError.Invalid }
+            if cmd.request_id.is_none() && resolved.is_none() { return .Resolve(item.clone()) }
+            (value.clone(), resolved)
+        },
+    }
+    let request_id = match cmd.request_id {
+        .Some(text) => text.clone(),
+        .None => std.enc.hex_str(std.sys.Random.bytes(16)?),
+    }
+    if !branches.valid_request_id(request_id) { fail ReplayError.Invalid }
+    let key = journal_key(context, request_id)
+    let lock = std.sys.Fs.open(dir, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let stat = std.sys.Fs.stat_fd(lock)?
+    if stat.kind != .Dir || stat.mode & 0o077 != 0 { fail ReplayError.Invalid }
+    std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+    let root = if std.sys.Fs.native_fd(lock).is_some() {
+        "/proc/self/fd/${lock.borrow().raw_fd()}/."
+    } else { dir.clone() }
+    let path = "$root/${std.enc.hex_str(std.hash.blake3(key.view_of()))}"
+    // At most six JSON bytes per request-ID byte. The fixed allowance covers
+    // two 255-byte segments (one JSON-escaped), route, numeric fields and framing.
+    let limit = key.len() + 6 * request_id.len() + 4096
+    let saved: Option<std.bytes.Bytes> = try {
+        .Some(std.sys.Fs.read_regular_bounded_nofollow(path, limit)?)
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None,
+        _ => ?
+    }
+    if saved is .Some(data) {
+        if cmd.request_id.is_none() { fail ReplayError.Conflict }
+        let prior = recover(data.view_of(), key, cmd, name, request_id)?
+        // A previous writer could have stopped between rename and parent sync.
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root))?
+        return .Ready(prior)
+    }
+    if cmd.request_id.is_some() && !name.is_empty() { fail ReplayError.Missing }
+    let .Some(id) = target else { fail ReplayError.Invalid }
+    let .Ok(wire) = try request(cmd, id, request_id) else { fail ReplayError.Invalid }
+    let data = binding(id, key, wire)
+    data.push_str(name)
+    let crc = std.hash.crc32c(data.view_of())
+    data.push_u32_le(crc)
+    std.sys.Fs.write_durable(path, data.view_of(), .Stable)?
+    .Ready(.{ request: wire, id, request_id })
+}
