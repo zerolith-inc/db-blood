@@ -1,8 +1,8 @@
-# 独立した比較試験
+# Independent reference tests
 
-製品はルートのBloodパッケージです。ここでは同じLeanの正解データを使い、Rustの参照関数と単一ログのモデルを独立に調べます。結果が保証する範囲はこのワークスペース内に限ります。
+The product lives in the root Blood package. This workspace independently checks Rust reference functions and a single-log model against the same Lean test vectors. The results apply only to this workspace.
 
-リポジトリのルートから専用環境に入ります。初回はRustupとKaniがツールチェーンを取得します。
+Enter the dedicated environment from the repository root. Rustup and Kani fetch their toolchains on first use.
 
 ```sh
 nix develop .#rust-reference
@@ -15,9 +15,9 @@ tools/verify fuzz
 tools/verify mutations
 ```
 
-- quick はClippy、書式、Leanの12件、proptest、Loom、コミット試験を実行します。コミット試験は通常64シードで障害と応答喪失を再現し、Porcupineで単一キーの線形化可能性を確認します。
-- proofs はVerusで可視性の事後条件、Kaniでバイト値の全組合せ、Miriで正解データの読み込みと照合を調べます。
-- fuzz は4ブランチ分の操作をlibFuzzerとAddressSanitizerで1万件実行します。失敗した入力は `cargo +nightly-2026-12-20 fuzz run visibility <artifact-path>` で再実行できます。
-- mutations は一時コピーで関数の戻り値を変え、試験が誤りを検出することを確認します。結果は `mutants.out/` に出ます。
+- `quick` runs Clippy, formatting checks, the 12 Lean cases, proptest, Loom and commit tests. By default the commit tests simulate failures and lost replies across 64 seeds and use Porcupine to check single-key linearizability.
+- `proofs` uses Verus for visibility postconditions, Kani for every combination of byte values, and Miri for loading and comparing test vectors.
+- `fuzz` runs 10,000 inputs with operations on four branches under libFuzzer and AddressSanitizer. Replay a failing input with `cargo +nightly-2026-12-20 fuzz run visibility <artifact-path>`.
+- `mutations` changes function return values in a temporary copy and checks that the tests detect each fault. See `mutants.out/` for results.
 
-専用のCIジョブではsetup後に `tools/verify all` を使います。
+The dedicated CI job runs `tools/verify all` after setup.

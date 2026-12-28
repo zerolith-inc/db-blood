@@ -1,87 +1,87 @@
-# Phase 1 実装マイルストーン
+# Phase 1 implementation milestones
 
-**M5のSQL直接実行**まで、親子のブランチで行と列を独立して変更し、索引を使った検索や再起動後の読み取りを試せます。M6で同じ操作を `psql` とCLIから試せるようにし、M8で[Phase 1の全受け入れ手順](../.ael/phase1.k)を通します。
+With **direct SQL execution in M5**, you can change rows and columns independently on parent and child branches, query through indexes and read data after a restart. M6 will make the same operations available through `psql` and the CLI. M8 requires passing [all Phase 1 acceptance procedures](../.ael/phase1.k).
 
-上から順に、最初の未完了項目が次の着手点です。各項目は、その段階のBlood実装で完了条件を再現できた時点でチェックし、確認手順と結果へのリンクを添えます。パッケージ名は主な実装先を示します。後の段階で必要な機能は順次追加します。
+Work through the list in order, starting with the first unchecked item. Check off a milestone once you can reproduce its acceptance criteria with the Blood implementation at that stage. Link to the procedure and results. The package names indicate where most of the implementation belongs. Add further functionality as later milestones require it.
 
-## 永続化とブランチ
+## Persistence and branching
 
-- [x] **M1　Bloodワークスペースと実行環境**
+- [x] **M1 Blood workspace and runtime**
 
-  ルートの実行パッケージと `pkg/*` をまとめ、`types` に共通のIDと版を置きます。時計・乱数・スケジューラ・I/Oを[実環境とシミュレーションで差し替える境界](../.ael/simulation.k)を作ります。
+  Group the root executable package and `pkg/*` in one workspace. Put shared IDs and versions in `types`. Define [an interface for switching between real and simulated environments](../.ael/simulation.k) for clocks, randomness, scheduling and I/O.
 
-  **完了条件**　Nixからワークスペース全体を検査・テストでき、リリース出力が[既存の12ケース](../formal/vectors/visibility.tsv)と一致する。パッケージ分割後も検証内容と実行件数が保たれ、同じ入力と障害順序で同じ結果を再現できる。
+  **Acceptance criteria** — Use Nix to check and test the entire workspace. Release output must match the [12 existing cases](../formal/vectors/visibility.tsv). Splitting packages must preserve what the tests verify and how many tests run. The same input and fault order must reproduce the same result.
 
-  **確認結果**　`nix develop -c tools/verify blood` でVM 5件・ネイティブ4件・全256バイト値とリリース出力を確認しました。[実行環境の試験](../runtime_tests.blood)では実ファイルとループバックTCPで1バイトを転送し、VMでは読み取りエラー、接続タイムアウト、復旧後の転送成功を記録して2回再現しました。乱数の記録が余る場合も検出しました。DBの障害復旧はM2以降で検証します。
+  **Results** — `nix develop -c tools/verify blood` verified 5 VM tests, 4 native tests, all 256 byte values and the release output. The [runtime tests](../runtime_tests.blood) transferred one byte using a real file and loopback TCP. On the VM, they recorded a read error, a connection timeout and a successful transfer after recovery, then replayed the trace twice. They also detected unused entries in the randomness trace. Database recovery testing starts in M2.
 
-  [検証ツール](../tools/evidence)は変更前後のテストをそれぞれのコードで実行して比較します。内部APIの旧版を残す必要はありません。テスト内の引数順などを変えてテスト宣言のハッシュが変わる場合は、検証内容の変更として別途レビューします。PostgreSQLは最新安定版とのアプリケーション互換を目指し、当面は18を基準にします。Zerolith DB独自のAPIと保存形式は正式リリースまで原則として後方互換性を保証しません。
+  The [verification tool](../tools/evidence) runs the tests from each revision against that revision's code and compares the results. This lets us remove obsolete internal APIs. If an edit such as reordering arguments in a test changes the hash of the test declaration, review it separately as a change to verification coverage. We aim for application compatibility with the latest stable PostgreSQL release and currently use version 18 as the baseline. Until the first stable release, Zerolith DB generally makes no backward compatibility guarantees for its own APIs or storage formats.
 
-- [x] **M2　ローカルで永続化できるバージョン付きKV**
+- [x] **M2 Locally persistent versioned KV store**
 
-  `storage` で版付きの点・範囲読み取り、`wal` でログの記録と同期、`commit` でDB単位の順序付け・一括公開・復旧を実装します。
+  Implement versioned point and range reads in `storage`, log writes and synchronization in `wal`, and per-database ordering, atomic batch publication and recovery in `commit`.
 
-  **完了条件**　複数キーの更新を[同期・公開・応答の前後](recovery-order.md)で中断しても、成功応答済みの更新が残り、部分更新が見えない。繰り返し復旧しても結果が変わらず、確定範囲の破損は検出できる。
+  **Acceptance criteria** — Interrupt a multi-key update [before and after sync, publication and acknowledgment](recovery-order.md). Acknowledged updates must survive, and partial updates must never become visible. Repeated recovery must produce the same result and detect corruption in the committed range.
 
-  **確認結果**　`nix develop -c tools/verify kv` で、実プロセスの強制終了14回、未確定末尾の切断217通り、確定位置の保存後の欠損651通りを確認しました。[操作手順と復旧の保証範囲](local-kv.md)に読み取り例と障害条件を記載しています。
+  **Results** — `nix develop -c tools/verify kv` covered 14 forced process terminations, 217 ways to truncate the uncommitted tail and 651 cases of missing data after persisting the commit position. See [operations and recovery guarantees](local-kv.md) for read examples and fault conditions.
 
-- [x] **M3　ブランチ対応KV**
+- [x] **M3 Branchable KV store**
 
-  `branches` で分岐時点・名前付きスナップショット・差分・履歴の保護を管理します。親の不変ファイルと確定済みのWALを共有し、子の変更分だけを保存します。
+  Manage fork points, named snapshots, diffs and history retention in `branches`. Share the parent's immutable files and committed WAL and store only the child's changes separately.
 
-  **完了条件**　全件コピーや外部転送を待たずに分岐できる。下の例で[全件コピーを使った参照モデル](branch-oracle.md)と読み取り・差分が一致し、再起動後も維持される。
+  **Acceptance criteria** — Create a branch without waiting for a full copy or an external transfer. Reads and diffs in the example below must match the [full-copy reference model](branch-oracle.md), including after a restart.
 
-  **確認結果**　`nix develop -c tools/verify branches` で[14段階の操作](branch-kv.md)を全コピーと照合しました。強制終了4回、親ファイルの再利用、不要な更新の回収、必須ファイル破損時の起動拒否を確認しました。
+  **Results** — `nix develop -c tools/verify branches` compared [14 steps](branch-kv.md) against full copies. The checks covered four forced terminations, reuse of parent files, reclamation of obsolete updates and startup refusal when a required file is corrupt.
 
-### M3で実際に試すこと
+### M3 walkthrough
 
-1. `main` に `1=base` と `2=keep` を確定し、不変ファイルへの書き出し前に `trial` を分岐する。
-2. `main` で `1=parent` に更新する。`trial` ではキー1を削除し、`2=child` に更新する。
-3. `trial` のスナップショットを保存し、孫の `leaf` を作る。`trial` を削除し、保存した時点から別のブランチを復元する。
-4. 履歴保持期間を過ぎてからファイルの再編と回収を行い、プロセスを強制終了する。再起動後、点読み取りと範囲走査の両方で以下を確認する。
+1. Commit `1=base` and `2=keep` on `main` and fork `trial` before flushing to an immutable file.
+2. Update `main` to `1=parent`. On `trial`, delete key 1 and update key 2 to `2=child`.
+3. Save a snapshot of `trial` and create a grandchild, `leaf`. Delete `trial` and restore the snapshot to a different branch.
+4. Once the history retention period has elapsed, compact files, reclaim space and kill the process. After restarting, verify the following results with both point reads and range scans.
 
-| ブランチ | キー1 | キー2 |
+| Branch | Key 1 | Key 2 |
 |---|---|---|
 | `main` | `parent` | `keep` |
-| `leaf` と復元先 | 存在しない | `child` |
+| `leaf` and the restored branch | absent | `child` |
 
-## SQLとアプリケーション接続
+## SQL and application connections
 
-- [x] **M4　トランザクション対応KV**
+- [x] **M4 Transactional KV store**
 
-  `transactions` に文ごとの読み取り時点、未確定の変更、ロック、SAVEPOINTを実装します。
+  Implement per-statement snapshots, uncommitted changes, locks and SAVEPOINT in `transactions`.
 
-  **完了条件**　[並行操作](transaction-schedules.md)で、他の取引の未確定変更が見えず、自分の変更は読める。READ COMMITTEDでは次の文で他の取引の確定を観測でき、SAVEPOINTまでの巻き戻しと全体の中止を区別できる。
+  **Acceptance criteria** — In [concurrent schedules](transaction-schedules.md), each transaction must see its own changes while other transactions' uncommitted changes remain invisible. Under READ COMMITTED, the next statement must be able to observe another transaction's commit. Rolling back to a SAVEPOINT must have a distinct effect from aborting the entire transaction.
 
-  **確認結果**　`nix develop -c blood test --engine native -k transactions -k locks` で[取引の可視性](../pkg/transactions/transactions_tests.blood)、[実ファイル再起動と待機解除](../pkg/transactions/recovery_tests.blood)、[行・表の競合80組](../pkg/locks/modes_tests.blood)、[待機順と取消・循環](../pkg/transactions/conflict_tests.blood)、[確定中断と2度の復旧](../pkg/transactions/commit_tests.blood)を含む53件を確認しました。[KVでの実行範囲](transaction-schedules.md#bloodのkvで確認する範囲)とSQL接続の合格判定を分けています。
+  **Results** — `nix develop -c blood test --engine native -k transactions -k locks` verified 53 cases covering [transaction visibility](../pkg/transactions/transactions_tests.blood), [restart with real files and waiter wakeup](../pkg/transactions/recovery_tests.blood), [80 pairs of row and table lock modes](../pkg/locks/modes_tests.blood), [wait order, cancellation and cycles](../pkg/transactions/conflict_tests.blood), and [interrupted commits and two rounds of recovery](../pkg/transactions/commit_tests.blood). We assess [coverage at the KV layer](transaction-schedules.md#coverage-in-bloods-key-value-layer) and acceptance over SQL connections separately.
 
-- [x] **M5　エンジンにSQLを直接渡して実行**
+- [x] **M5 Direct SQL execution in the engine**
 
-  `parser`、`catalog`、[planner](../pkg/executor/planner.blood)、`executor` をつなぎ、テーブル・索引の作成、行の読み書き、列追加を扱います。
+  Connect `parser`, `catalog`, the [planner](../pkg/executor/planner.blood) and `executor` to create tables and indexes, read and write rows and add columns.
 
-  **完了条件**　[最初のデモ](phase-1.md)のSQLを実行し、親子で行と列を独立して変更できる。全件走査と索引経由で結果が一致し、DDLのロールバックを含めて[PostgreSQL 18の観測結果](postgres-compatibility.md)と照合できる。
+  **Acceptance criteria** — Run the SQL from the [first demo](phase-1.md) and change rows and columns independently on parent and child branches. Full scans and index scans must agree. Compare results, including DDL rollback, with [observations from PostgreSQL 18](postgres-compatibility.md).
 
-  **確認結果**　`nix develop -c blood test --engine native -k executor` で53件を確認しました。[実ファイルでの直接実行](../pkg/executor/direct_tests.blood)では、PostgreSQL 18.7と同じ73件のQueryを送り、うち29件で全件走査と索引走査の両方を照合しました。[復元試験](../pkg/executor/retention_tests.blood)では、祖先の削除と履歴回収を経て2回開き直し、列、行、索引を確認しました。[検証範囲と残る制約](verification-map.md#m5-の分岐と-ddl)も参照してください。
+  **Results** — `nix develop -c blood test --engine native -k executor` verified 53 cases. The [direct execution tests with real files](../pkg/executor/direct_tests.blood) sent the same 73 Query messages to the engine and PostgreSQL 18.7 and compared both full scans and index scans for 29 of them. The [restore tests](../pkg/executor/retention_tests.blood) reopened the store twice after ancestor deletion and history reclamation and checked columns, rows and indexes. See [verification coverage and remaining limitations](verification-map.md#m5-branching-and-ddl).
 
-- [ ] **M6　ローカルで使えるSQLサーバーと管理CLI**
+- [ ] **M6 Local SQL server and management CLI**
 
-  `session`、`pgwire`、`control`、`cli`、`host` をつなぎます。
+  Connect `session`, `pgwire`, `control`, `cli` and `host`.
 
-  **完了条件**　クリーンなLinux環境で `zerolith start` から起動し、`psql` で初期データを投入できる。CLIと管理APIから分岐・差分確認ができ、作業ブランチ限定の資格情報では `main` に接続できない。再起動後も親子の行・列・索引がそれぞれ正しい。[顧客ごとの分離](../.ael/branch_scope.k)を同名の作業先、失効後の接続、保護変更と移出入で確認する。
+  **Acceptance criteria** — Start the server with `zerolith start` on a clean Linux system and load initial data with `psql`. Create branches and inspect diffs through the CLI and management API. Credentials restricted to a work branch must fail to connect to `main`. Both parent and child must retain the correct rows, columns and indexes after restart. Verify [customer isolation](../.ael/branch_scope.k) with identically named work branches, connections after access is revoked, changes to branch protection, exports and imports.
 
-  **途中結果**　[ローカル接続の検査](verification-map.md#m6-のローカル接続)で、管理者による `main` への接続、初期投入、待機と切断、停止後の読み戻しを確認しました。管理APIとCLIからの分岐・差分、作業ブランチ限定の接続、再起動後の親子比較は残っています。
+  **Progress** — The [local connection checks](verification-map.md#m6-local-connections) verified administrator access to `main`, initial data loading, waits, disconnects and reading data back after shutdown. Remaining work includes branching and diffs through the management API and CLI, connections restricted to a work branch and comparisons between parent and child after restart.
 
-## 障害対応とリリース
+## Failure handling and release
 
-- [ ] **M7　S3、複製、運用機能**
+- [ ] **M7 S3, replication and operations**
 
-  `host` と `storage` に非同期アーカイブと復元、`replication` と `commit` に3台構成での合意とリーダー交代を実装します。
+  Implement asynchronous archiving and restore in `host` and `storage`, and three-node consensus and leader changes in `replication` and `commit`.
 
-  **完了条件**　[3構成の障害試験](../.ael/phase1.k)を実プロセスで行う。S3転送中も分岐でき、ディスク消失時は[外部復元可能と報告した位置](archive-gc.md)まで戻せる。[多数決](quorum.md)を失うと書き込みと最新読み取りが止まり、復帰後も成功済みの更新が残る。再起動・リーダー交代時と、任意の休止機能からの再開時に復旧と権限の再確認が完了するまで要求を通さない。
+  **Acceptance criteria** — Run [failure tests for all three configurations](../.ael/phase1.k) with real processes. Branching must work during S3 transfers. After disk loss, restore to the [reported external recovery point](archive-gc.md). Losing [quorum](quorum.md) must stop writes and reads of the latest state. Acknowledged updates must survive recovery. After a restart, leader change or resume from optional suspension, hold requests until recovery and authorization checks finish.
 
-- [ ] **M8　PostgreSQL互換性とPhase 1の受け入れ**
+- [ ] **M8 PostgreSQL compatibility and Phase 1 acceptance**
 
-  [9クライアントの指定操作](phase-1.md)、SQL・分離レベル・通信の互換性、[エージェントの権限・予算・変更審査](agent-work.md)、障害と復旧を組み合わせて検証します。
+  Verify the [required operations for nine clients](phase-1.md), SQL, isolation levels and wire protocol compatibility, [agent permissions, budgets and change reviews](agent-work.md), failures and recovery together.
 
-  **完了条件**　[Phase 1の `phase_one_acceptance`](../.ael/phase1.k) から参照される全手順を通し、対象リビジョン・入力・環境・結果・制限を記録する。参照モデルだけの成功、製品未実装、未実行の項目は未合格として扱う。
+  **Acceptance criteria** — Pass every procedure referenced by [`phase_one_acceptance`](../.ael/phase1.k). Record the revision, inputs, environment, results and limitations. Do not count a case as passing if only the reference model succeeds, the product lacks the implementation or the test has yet to run.
 
-各段階で、動作を変える前に[検証対象と反例](preflight.md)を確認します。実行コマンドは[README](../README.md)を参照してください。
+At each milestone, review the [verification scope and counterexamples](preflight.md) before changing behavior. See the [README](../README.md) for commands.
