@@ -62,6 +62,7 @@ ael.Flow("protected_branch_cases") {
         ael.Step(ref.component("branches").operation("pin")) { action = "Pin both staging branches as saved in their own scopes. Reject a local duplicate. Revoke branch access and check the separate pin grants." },
         ael.Step(ref.component("branches").operation("restore")) { action = "Restore saved to a fresh A child after source retirement. Reject restoration into B even when the caller controls both scopes." },
         ael.Step(ref.component("branches").operation("diff")) { action = "Compare two authorized A views from their retained base. Refuse A versus B through the shared template and revoke base access between pages." },
+        "Commit budgeted SQL in a protected root before and after a checkpoint. After WAL recovery verify both rows, the charge and the two matching principal and scope records. Reject an over-budget write without an activity entry.",
         "Reject checkpoint edges from shared KV forks into customer data. Check each managed cut against the source timeline through its original selector, including intervening deletes. Reject activity or authority that uses a known write or snapshot as a branch ID even after collection.",
         "Open two comparisons on one database. Substitute one or all reader IDs. Refuse reads and cleanup through the altered handle without releasing either original set.",
         ael.Step(ref.component("branches").operation("drop")) { action = "Refuse retirement of protected A. On a separate unprotected root with a live child, retire and reuse the root name. Require the original child and pin bindings by immutable ID." },
@@ -78,7 +79,7 @@ ael.Flow("protected_branch_cases") {
 impl.Bind(ref.invariant("protected_scope")) {
     verified_by = [
         impl.file("pkg/branches/comparison_reader_tests.blood", purpose = "Reject substitution of any reader in an active comparison without releasing the original pins."),
-        impl.file("pkg/branches/retained_graph_tests.blood", purpose = "Reject shared forks of private cuts, stale selectors and write IDs used as branches."),
+        impl.file("pkg/branches/retained_graph_tests.blood", purpose = "Reject shared forks of private cuts, stale selectors, write IDs used as branches and protection changes inconsistent with TTL or retirement."),
         impl.file("formal/BranchScope.lean", purpose = "Prove scoped lookup, immutable target checks and same-scope approval laws."),
         impl.file("formal/branch_scope.py", purpose = "Compare scoped observations and portable logical images in a bounded reference model with targeted faults.")
     ]
@@ -91,7 +92,7 @@ impl.Bind(ref.flow("protected_branch_cases")) {
         impl.file("formal/BranchProtection.cfg", purpose = "Require every protected state to be live without a TTL."),
         impl.file("pkg/control/protection_tests.blood", purpose = "Exercise already authorized management on a local store, including separate parent and source IDs, protection, scope checks, name reuse, WAL and checkpoint replay."),
         impl.file("pkg/branches/snapshot_scope_tests.blood", purpose = "Restore the last retired customer branch from its pin without transferring scope to main or another customer, including WAL and checkpoint recovery."),
-        impl.file("pkg/executor/protected_write_tests.blood", purpose = "Execute authorized SQL on a protected customer root and retain the template head."),
+        impl.file("pkg/executor/protected_write_tests.blood", purpose = "Check protected writes, independent template state and recovery of work attribution and spend."),
         impl.file("formal/branch_scope.py", purpose = "Check the two-customer, same-name reference cases and negative controls."),
         impl.file("formal/negative/storage_format.py", purpose = "Start two standalone servers and refuse legacy, mixed and foreign inputs without repair or collection."),
         impl.file("formal/vectors/legacy_stores.json", purpose = "Retain two acknowledged pre-release stores with different tenant IDs and the same database ID."),

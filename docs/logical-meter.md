@@ -6,7 +6,7 @@ The [change budget contract](../.ael/agent_work.k) defines the requirements for 
 
 ## What counts
 
-For each change applied, count the logical record before compression or splitting into physical records. Exclude indexes, WAL headers, replication, and compaction. An update that changes a key records both the old and new keys and counts as one row. Applying an update twice counts as two rows even if the value stays the same.
+For each change applied, count the logical record before compression or splitting into physical records. Exclude derived index entries, WAL headers, replication, and compaction. An update that changes a key records both the old and new keys and counts as one row. Applying an update twice counts as two rows even if the value stays the same.
 
 Each line of the [fixed test vectors](../formal/vectors/logical_meter.tsv) contains the example name, row count, byte count, and full byte sequence in hexadecimal, separated by tabs. The checks never rewrite the expected values at runtime. For each example, they compare the byte sequence and its length and test limits one below, equal to, and one above the required amount. Row changes also get a test with a row limit of zero.
 
@@ -51,7 +51,7 @@ Set the limits to 2 rows and 85 bytes. Reserve `insert_null` in the parent trans
 
 The same checks detect each of the following errors individually. They catch conflating NULL with an empty string, omitting the new key, rejecting a reservation that exactly meets the limit, advancing a sequence without accounting for existing reservations, overlooking reserved rows or used bytes, refunding the sequence charge on ROLLBACK TO, and losing a reservation on RELEASE.
 
-The field widths, type tags, and convention of counting metadata-only changes as zero rows apply only to these reference examples. The examples cover only sequence advances that persist independently. The [budget model](../formal/Budget.tla) covers contention between transactions. Recovery of reservations after a crash and execution time measurement remain open.
+The field widths and type tags above apply only to these reference examples. The examples cover only sequence advances that persist independently. The [budget model](../formal/Budget.tla) covers contention between transactions. These reference examples omit recovery and execution time measurement.
 
 ## SQL DML encoding v2
 
@@ -59,4 +59,28 @@ The Blood executor measures each supported INSERT, UPDATE and DELETE before stag
 
 For a table with a text primary key, bigint and text, inserting `('a', -1, NULL)` costs 44 bytes. Empty text costs 48 bytes and `'雪'` costs 51 bytes. An update restoring NULL after a transient change still counts both changes.
 
-`Session.pending_cost` reports the current transaction's DML. Parse, Describe and Bind add nothing. Execute stages the cost until successful implicit Sync or explicit commit. A failed implicit cycle discards it. `Session.committed_cost` reports publications observed by that session, saturating each counter at the unsigned 64-bit maximum.
+`Session.pending_cost` reports the current transaction's DML and, for sessions bound to a budget, catalog changes. Parse, Describe and Bind add nothing. Execute stages the cost until successful implicit Sync or explicit commit. A failed implicit cycle discards it. `Session.committed_cost` reports publications observed by that session, saturating each counter at the unsigned 64-bit maximum.
+
+## Catalog and sequence encoding v2
+
+A session bound by `Session.for_work` reserves the complete logical table or index definition before staging it. Catalog and sequence changes use bytes and zero rows. An index definition counts once even if creating or dropping it rewrites many postings. A generated primary key index also has its own definition. Private heap locators add no separate charge.
+
+The [catalog vectors](../pkg/executor/catalog_budget_tests.blood) use the v2 relation identity and a framed UTF-8 name. A drop ends after the name. A table definition contains all columns in order, including the type, primary and required flags and name. An index definition identifies the owner by creating branch and OID, the column by ordinal and the primary status by one byte.
+
+The [shared sequence vectors](../pkg/transactions/sequence_budget_tests.blood) identify each counter by branch and framed key. One publication records the unsigned high-water mark once, even if the range holds several OIDs. A retry reuses the range. Independent spending appears in `Engine.work_usage` as soon as allocation commits, outside the transaction totals in `Session.pending_cost` and `Session.committed_cost`.
+
+For example, `CREATE TABLE t(k bigint)` spends 32 bytes for its OID and reserves 30 for the definition. At a limit of 61 bytes, allocation succeeds and the definition fails with `53400`. The table stays absent and 32 bytes remain spent. At 62 bytes, COMMIT spends all 62 and ROLLBACK leaves only the 32. At zero, even the OID stays available.
+
+## SQL reservations and recovery
+
+A trusted caller sets optional row and byte limits with `Engine.set_work_budget` and passes the returned identity to `Session.for_work`. At first use the session resolves its work handle in that engine. Committed SQL activity records the account principal. Independent sequence allocation consumes capacity without recording a SQL commit. The database shares spent counters across connections and branches for each principal. Limits and work handles belong to the open engine. On reopen the caller supplies the limits again and receives a new handle. The first assignment must cover all recovered spend. A limit of zero blocks positive use of that dimension. An omitted limit allows use up to the counter's range. Edits preserve both counters and fail below their combined value.
+
+`Engine.work_usage` includes every unfinished reservation, even while a session waits for a row lock. On retry the engine restores the statement prefix. A successful publication transfers its reservation to spent work. An unknown outcome fences the engine and keeps the reservation even after disconnect. Recovery resolves it from the same WAL frame as the write. A surviving commit spends the reserved amount once. An absent commit leaves both the rows and the counters unchanged.
+
+A charged write uses ZBE1 tag 7. After the branch ID it stores the length-prefixed UTF-8 principal, row and byte increments as little-endian u64 values, then the optional SQL actor and the ordinary sorted changes. This preserves the cost of intermediate edits even when only the final value remains. ZBC3 checkpoints store the ZBC2 receipt count and receipts, then a u64 count and one total in the same principal and counter format per charged account. ZBC4 also records the retained SQL activity before the receipt section. Branch collection cannot erase the spent totals. Unpublished work stays out of checkpoints. Older uncharged edits and ZBC1 or ZBC2 checkpoints have no recoverable charges.
+
+The [catalog recovery test](../pkg/executor/catalog_recovery_tests.blood) checkpoints the 62-byte table creation above. With a 94-byte limit, creating an index spends the last 32 bytes on its OID and fails with `53400` on the definition. Two successive reopens recover 94 spent bytes and no index.
+
+An implicit Execute holds capacity until Sync. A failed implicit cycle releases all its reservations immediately. For example, a waiting session inserts one row (49 bytes) and updates the first matching row (52 bytes). The lock owner holds 50 bytes on the second row. If the owner commits the predicate change, the waiter skips that row and the two sessions spend 151 bytes together. If the owner rolls back, the waiter must update both rows. It needs 153 bytes. At 152 bytes the entire implicit cycle fails with `53400`.
+
+Run `nix develop -c blood test --engine native -k 'logical cost' -k 'work budget'` to check the [v2 vectors](../pkg/executor/logical_cost_tests.blood), [SQL schedules](../pkg/executor/work_budget_tests.blood) and [disk and crash recovery](../pkg/executor/work_recovery_tests.blood). The [budget model](../formal/Budget.tla) covers contention and expiry. The [reservation model](../formal/WorkReservation.tla) checks a retried suffix and uncertain publication for two sessions. Its simultaneous reservation witness must disappear when only session 1 can reserve.
