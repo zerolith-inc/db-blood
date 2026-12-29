@@ -245,7 +245,7 @@ priv fn catalog_project(data: CatalogData, move input: CatalogRows, query: std.j
     }
     // An empty set-operation arm still needs its uncoerced literals and
     // source locations until the parent resolves the common output type.
-    if output.rows.is_empty() { output.bindings = move values }
+    output.bindings = move values
     if !order.is_empty() {
         order.sort_by { a, b => a.key.cmp(b.key) }
         let rows = std.mem.replace(mut output.rows, [])
@@ -376,46 +376,68 @@ priv fn catalog_sort_key(projected: [Option<str>], sort: [CatalogSort]) -> Vec<u
     bytes
 }
 
-// Resolve each empty UNION or constant UNION ALL separately so an
-// inner pair of unknowns becomes text.
-priv fn catalog_union(data: CatalogData, query: std.json.Value, move left: CatalogRows, move right: CatalogRows)
+priv fn set_input(arm: CatalogRows, index: u64) -> Scalar {
+    if index < arm.bindings.len() { return arm.bindings[index].clone() }
+    .{ field: arm.columns[index].field.clone(), op: .Input(index) }
+}
+
+// Resolve each pair separately so an inner pair of unknowns becomes text.
+priv fn catalog_set(data: CatalogData, query: std.json.Value, move left: CatalogRows, move right: CatalogRows)
     -> CatalogRows fails { NotFound, Diagnostic } {
-    if !left.rows.is_empty() || !right.rows.is_empty() {
-        let all = (try query.get("all")) is .Ok(flag) && flag.as_bool() == .Some(true)
-        if left.columns.len() != right.columns.len() { fail NotFound {} }
-        for i in 0..left.columns.len() {
-            if left.columns[i].field.oid != right.columns[i].field.oid { fail NotFound {} }
-            left.columns[i].field.table_oid = 0
-            left.columns[i].field.number = 0
-        }
-        for item in move right.rows { left.rows.push(move item) }
-        if !all { distinct_rows(mut left) }
-        order_set(data, query, mut left)?
-        return left
-    }
     if left.columns.len() != right.columns.len() {
-        fail Diagnostic { code: "42601", position: right.bindings[0].position }
+        let position = if right.bindings.is_empty() { 0 } else { right.bindings[0].position }
+        fail Diagnostic { code: "42601", position }
     }
     let output = CatalogRows {}
     for i in 0..left.columns.len() {
-        let a = left.bindings[i]
-        let b = right.bindings[i]
+        let a = set_input(left, i)
+        let b = set_input(right, i)
         let common = catalog_common(a.field.oid, b.field.oid) ?? fail Diagnostic { code: "42804", position: b.position }
         let oid = catalog_output_type(common)
         if a.field.oid == 705 { catalog_coerce(a.clone(), oid)? }
         if b.field.oid == 705 { catalog_coerce(b.clone(), oid)? }
+        if a.field.oid != oid {
+            for row in mut left.rows { row[i] = catalog_value(a.field.oid, row[i], oid, a.position)? }
+        }
+        if b.field.oid != oid {
+            for row in mut right.rows { row[i] = catalog_value(b.field.oid, row[i], oid, b.position)? }
+        }
         let field = Field { name: left.columns[i].field.name.clone(), oid }
         output.columns.push(.{ field: field.clone() })
         output.bindings.push(.{ field, position: a.position, op: .Input(i) })
+    }
+    if !left.rows.is_empty() || !right.rows.is_empty() {
+        let all = (try query.get("all")) is .Ok(flag) && flag.as_bool() == .Some(true)
+        output.rows = move left.rows
+        combine_set(mut output, move right, attribute(query, "op")?, all)
+        order_set(data, query, mut output)?
+        return output
     }
     if (try query.get("sortClause")) is .Ok(terms) {
         output.sort = catalog_sort(data, output.columns, output.columns, mut output.bindings, terms)?
         if output.bindings.len() > output.columns.len() { fail NotFound {} }
     }
-    // Both arms can refer to a containing query.
     for arg in move left.bindings { output.bindings.push(move arg) }
     for arg in move right.bindings { output.bindings.push(move arg) }
     output
+}
+
+priv fn catalog_page(move result: CatalogRows, query: std.json.Value) -> CatalogRows fails { NotFound, Diagnostic } {
+    let limit = result.rows.len()
+    let offset = 0u64
+    for clause in ["limitCount", "limitOffset"] {
+        let .Ok(bound) = try query.get(clause) else { continue }
+        if attribute(query, "limitOption")? == "LIMIT_OPTION_WITH_TIES" { fail NotFound {} }
+        let value = catalog_literal(bound.get("A_Const")?)?
+        let .Some(text) = value.value else { continue }
+        let n = std.num.parse_i64(text) ?? fail NotFound {}
+        if n < 0 { fail Diagnostic { code: if clause == "limitCount" { "2201W" } else { "2201X" } } }
+        if clause == "limitCount" { limit = n.to_u64() } else { offset = n.to_u64() }
+    }
+    if offset >= result.rows.len() { result.rows.clear() }
+    else if offset != 0 { result.rows = result.rows[offset..].to_vec() }
+    if result.rows.len() > limit { result.rows.truncate(limit) }
+    result
 }
 
 priv fn catalog_select(data: CatalogData, query: std.json.Value, outer: [CatalogColumn], row: [Option<str>], implicit: bool = false, scoped: bool = false)
@@ -424,32 +446,24 @@ priv fn catalog_select(data: CatalogData, query: std.json.Value, outer: [Catalog
         return with_query(data, query, clause, outer, row, implicit)?
     }
     if (try query.get("valuesLists")) is .Ok(lists) { return value_rows(data, query, lists)? }
-    if attribute(query, "op")? == "SETOP_UNION" {
+    let operation = attribute(query, "op")?
+    if operation == "SETOP_UNION" || operation == "SETOP_INTERSECT" || operation == "SETOP_EXCEPT" {
         parser.value_fields(query, ["op", "limitOption", "larg", "rarg", "sortClause", "all"])?
         let left = catalog_select(data, query.get("larg")?, outer, row)?
         let right = catalog_select(data, query.get("rarg")?, outer, row)?
-        return catalog_union(data, query, move left, move right)?
+        return catalog_set(data, query, move left, move right)?
     }
-    parser.value_fields(query, ["targetList", "fromClause", "whereClause", "sortClause", "groupClause", "havingClause", "distinctClause", "limitOption", "op", "withClause"])?
+    parser.value_fields(query, ["targetList", "fromClause", "whereClause", "sortClause", "groupClause", "havingClause", "distinctClause", "limitOption", "limitCount", "limitOffset", "op", "withClause"])?
     if attribute(query, "op")? != "SETOP_NONE" { fail NotFound {} }
     // A SELECT without FROM has one input row and no columns.
     if (try query.get("fromClause")) is .Err(_) {
-        parser.value_fields(query, ["targetList", "limitOption", "op"])?
-        let list = query.get("targetList")?
-        for i in 0..list.len() {
-            let value = list.at(i)?.get("ResTarget")?.get("val")?
-            if (try value.get("A_Const")) is .Ok(_) || (try value.get("SQLValueFunction")) is .Ok(_) { continue }
-            if (try value.get("SubLink")) is .Ok(_) || (try value.get("CoalesceExpr")) is .Ok(_) ||
-                (try value.get("MinMaxExpr")) is .Ok(_) || (try value.get("CaseExpr")) is .Ok(_) ||
-                (try value.get("A_Expr")) is .Ok(_) || (try value.get("BoolExpr")) is .Ok(_) { continue }
-            if (try value.get("TypeCast")) is .Ok(cast) { value = cast.get("arg")? }
-            let call = value.get("FuncCall")?
-            if catalog_name(call.get("funcname")?)? == "current_setting" {
-                let args = call.get("args")?
-                if args.len() != 1 || (try args.at(0)?.get("A_Const")) is .Err(_) { fail NotFound {} }
-            } else { parser.value_fields(call, ["funcname", "args", "funcformat", "location"])? }
+        let input = CatalogRows { rows: [[]] }
+        if !outer.is_empty() {
+            input.columns = outer.to_vec()
+            input.rows = if row.is_empty() { [] } else { [row.to_vec()] }
         }
-        return catalog_project(data, .{ rows: [[]] }, query, false)?
+        let result = catalog_project(data, move input, query, !outer.is_empty() && row.is_empty())?
+        return catalog_page(move result, query)?
     }
     let from = query.get("fromClause")?
     // Only the default and C collations can be used by the engine.
@@ -473,7 +487,8 @@ priv fn catalog_select(data: CatalogData, query: std.json.Value, outer: [Catalog
         if !row.is_empty() { scope.rows.push(row.to_vec()) }
         rest.push(move scope)
     }
-    catalog_project(data, move input, query, !outer.is_empty() && row.is_empty(), rest)?
+    let result = catalog_project(data, move input, query, !outer.is_empty() && row.is_empty(), rest)?
+    catalog_page(move result, query)?
 }
 
 // A startup scalar like version() needs no table scan. A subquery in
@@ -488,7 +503,7 @@ priv fn needs_catalog_snapshot(query: std.json.Value) -> bool {
         if (try value.get("TypeCast")) is .Ok(cast) { value = cast.get("arg") ?? std.json.Value.Null }
         if (try value.get("FuncCall")) is .Ok(call) &&
             (try { catalog_name(call.get("funcname")?)? }) is .Ok(name) &&
-            (name == "pg_get_indexdef" || name == "pg_get_constraintdef" || name == "pg_table_is_visible") { return true }
+            (name == "to_regclass" || name == "pg_get_indexdef" || name == "pg_get_constraintdef" || name == "pg_table_is_visible") { return true }
     }
     false
 }
@@ -506,7 +521,7 @@ priv fn query_result(mut e: transactions.Engine, s: Session, query: std.json.Val
     data.user_name = current_user(s)
     data.login = session_user(s)
     data.application_name = s.application_name() ?? ""
-    data.authorization = catalog.authorization(e.get(tx, catalog.authorization_key())?)?
+    if describe || !relations { data.authorization = catalog.authorization(e.get(tx, catalog.authorization_key())?)? }
     data.path = search_path(s)
     if setting(s, "search_path") is .Some(path) {
         data.path_setting = path

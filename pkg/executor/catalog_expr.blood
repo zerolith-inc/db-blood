@@ -134,6 +134,11 @@ priv fn catalog_expr(data: CatalogData, columns: [CatalogColumn], expr: std.json
     }
     if (try expr.get("CaseExpr")) is .Ok(node) { return catalog_case(data, columns, node)? }
     let result = scalar("?column?", 16)
+    if (try expr.get("BooleanTest")) is .Ok(node) {
+        result.op = .BooleanTest(attribute(node, "booltesttype")?)
+        result.args.push(catalog_truth(catalog_expr(data, columns, node.get("arg")?)?)?)
+        return result
+    }
     if (try expr.get("NullTest")) is .Ok(node) {
         result.op = .IsNull(attribute(node, "nulltesttype")? == "IS_NOT_NULL")
         result.args.push(catalog_expr(data, columns, node.get("arg")?)?)
@@ -226,14 +231,26 @@ priv fn catalog_expr(data: CatalogData, columns: [CatalogColumn], expr: std.json
     // Composite types have no allocated catalog identities yet. Do not
     // report a known table's row type as missing during name discovery.
     if name == "=" && (unavailable_type(data, lhs, rhs) || unavailable_type(data, rhs, lhs)) { fail NotFound {} }
+    if kind == "AEXPR_DISTINCT" || kind == "AEXPR_NOT_DISTINCT" {
+        let cmp = catalog_compare(move lhs, move rhs, "=", parser.value_location(op))?
+        cmp.op = .Distinct(kind == "AEXPR_NOT_DISTINCT")
+        return cmp
+    }
     if kind == "AEXPR_NULLIF" {
         let cmp = catalog_compare(move lhs, move rhs, "=", parser.value_location(op))?
         return .{ field: .{ name: "nullif", oid: cmp.args[0].field.oid }, op: .NullIf, args: move cmp.args }
     }
-    if kind == "AEXPR_OP" && (name == "+" || name == "-" || name == "*" || name == "/" || name == "%") &&
-        catalog_integer(lhs.field.oid) && catalog_integer(rhs.field.oid) {
-        let oid = catalog_common(lhs.field.oid, rhs.field.oid) ?? fail NotFound {}
-        return .{ field: .{ name: "?column?", oid }, op: .Math(name.clone()), args: [move lhs, move rhs] }
+    if kind == "AEXPR_OP" && (name == "+" || name == "-" || name == "*" || name == "/" || name == "%") {
+        let a = lhs.field.oid
+        let b = rhs.field.oid
+        if a == 705 && b == 705 { fail Diagnostic { code: "42725", position: parser.value_location(op) } }
+        if (a == 705 || catalog_integer(a)) && (b == 705 || catalog_integer(b)) {
+            let oid = catalog_common(a, b) ?? fail NotFound {}
+            return .{ field: .{ name: "?column?", oid }, op: .Math(name.clone()),
+                args: [catalog_coerce(move lhs, oid)?, catalog_coerce(move rhs, oid)?] }
+        }
+        if a == 25 || b == 25 { fail Diagnostic { code: "42883", position: parser.value_location(op) } }
+        fail NotFound {}
     }
     if kind == "AEXPR_OP" && name == "&" && (lhs.field.oid == 21 || lhs.field.oid == 23) &&
         (rhs.field.oid == 21 || rhs.field.oid == 23) {
@@ -241,9 +258,14 @@ priv fn catalog_expr(data: CatalogData, columns: [CatalogColumn], expr: std.json
         return .{ field: .{ name: "?column?", oid }, op: .BitAnd, args: [move lhs, move rhs] }
     }
     if kind == "AEXPR_OP" && name == "||" {
-        if (lhs.field.oid != 19 && lhs.field.oid != 25 && lhs.field.oid != 705) ||
-            (rhs.field.oid != 19 && rhs.field.oid != 25 && rhs.field.oid != 705) { fail NotFound {} }
-        return .{ field: .{ name: "?column?", oid: 25 }, op: .Concat, args: [move lhs, move rhs] }
+        let a = lhs.field.oid
+        let b = rhs.field.oid
+        let first = a == 19 || a == 25 || a == 705
+        let second = b == 19 || b == 25 || b == 705
+        if !(first && second) && !(a == 25 && (catalog_integer(b) || b == 16)) &&
+            !(b == 25 && (catalog_integer(a) || a == 16)) { fail NotFound {} }
+        return .{ field: .{ name: "?column?", oid: 25 }, op: .Concat,
+            args: [catalog_coerce(move lhs, 25)?, catalog_coerce(move rhs, 25)?] }
     }
     if kind == "AEXPR_OP_ANY" {
         let element = match rhs.field.oid { 1002 => 18u64, 1028 => 26u64, _ => fail NotFound {} }
@@ -271,7 +293,7 @@ priv fn catalog_nested(data: CatalogData, query: std.json.Value, columns: [Catal
     -> CatalogRows fails { NotFound, Diagnostic } {
     let outer: Vec<CatalogColumn> = []
     catalog_add_outer(mut outer, columns)
-    if (try query.get("fromClause")) is .Ok(_) || attribute(query, "op")? != "SETOP_NONE" {
+    if (try query.get("fromClause")) is .Ok(_) || (try query.get("valuesLists")) is .Ok(_) || attribute(query, "op")? != "SETOP_NONE" {
         return catalog_select(data, query, outer, row, true)?
     }
     parser.value_fields(query, ["targetList", "whereClause", "sortClause", "limitOption", "op"])?
@@ -449,7 +471,7 @@ priv fn catalog_call(data: CatalogData, columns: [CatalogColumn], call: std.json
         for schema in active_schemas(data, flag.value == .Some("t")) { items.push("v$schema") }
         return scalar(name, 1003, .Some(array_cells(items)))
     }
-    let oid = match name { "json_build_object" => 114u64, "pg_type_is_visible" => 16u64, "to_regtype" => 2206u64, "pg_relation_is_publishable" | "pg_table_is_visible" => 16u64, "pg_partition_ancestors" => 2205u64, _ => 25u64 }
+    let oid = match name { "json_build_object" => 114u64, "pg_type_is_visible" => 16u64, "to_regtype" => 2206u64, "pg_relation_is_publishable" | "pg_table_is_visible" => 16u64, "to_regclass" | "pg_partition_ancestors" => 2205u64, _ => 25u64 }
     let result = scalar(name, oid, .None, parser.value_location(call))
     result.op = .Call(name.clone())
     let .Ok(args) = try call.get("args") else { fail NotFound {} }
@@ -473,7 +495,7 @@ priv fn catalog_call(data: CatalogData, columns: [CatalogColumn], call: std.json
             if array != 1002 && array != 1003 && array != 1028 { fail Diagnostic { code: "42883", position: result.position } }
             if args.len() == 3 { [array, 25u64, 25u64] } else { [array, 25u64] }
         },
-        "to_regtype" | "current_setting" => [25],
+        "to_regtype" | "to_regclass" | "current_setting" => [25],
         "pg_table_is_visible" | "pg_type_is_visible" => [26],
         "obj_description" => if args.len() == 1 { [26] } else { [26, 19] },
         "replace" => [25, 25, 25],
