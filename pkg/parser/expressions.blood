@@ -15,6 +15,9 @@ priv fn literal(node: std.json.DocNode) -> Literal fails { NotFound } {
             .Err(.Range) => .WideInteger(wide_integer(decimal)?),
         }
     }
+    if value.get("boolval") is .Some(flag) {
+        return .Boolean(flag.get("boolval") is .Some(v) && v.as_bool() == .Some(true))
+    }
     if value.get("sval") is .Some(string) { return .String(text(string, "sval")?) }
     if child(value, "isnull")?.as_bool() == .Some(true) { return .Null }
     fail NotFound {}
@@ -29,7 +32,7 @@ priv fn operand(node: std.json.DocNode, mut at: Locations) -> (Literal, i32) fai
         fields(ty, ["names", "typemod", "location"])?
         let names = child(ty, "names")?
         if names.len() != 1 && !(names.len() == 2 && field_name(names, 0)? == "pg_catalog") { fail NotFound {} }
-        let oid = match field_name(names, names.len()-1)? { "int4" => 23u32, "varchar" => 1043u32, _ => fail NotFound {} }
+        let oid = match field_name(names, names.len()-1)? { "int4" => 23u32, "bool" => 16u32, "varchar" => 1043u32, _ => fail NotFound {} }
         let param = child(child(cast, "arg")?, "ParamRef")?
         let n = child(param, "number")?.as_u64() ?? fail NotFound {}
         at.casts.push((n, oid, location(param)))
@@ -65,6 +68,15 @@ priv fn reference(node: std.json.DocNode) -> ResultTarget fails { NotFound } {
 // one row comparison. Even an empty result must bind the row operand.
 priv fn conjunct(node: std.json.DocNode, mut at: Locations, allow_range: bool,
     mut filter: Option<Comparison>, mut excluded: bool) fails { NotFound } {
+    if node.get("NullTest") is .Some(null_check) {
+        if filter.is_some() { fail NotFound {} }
+        let .Column(field) = reference(child(null_check, "arg")?)? else { fail NotFound {} }
+        at.filter = field.position
+        at.comparison = location(null_check)
+        let op = if text(null_check, "nulltesttype")? == "IS_NULL" { Operator.IsNull } else { Operator.IsNotNull }
+        filter = .Some(.{ column: field.name, qualifier: field.qualifier, value: .Null, op })
+        return
+    }
     let expr = child(node, "A_Expr")?
     let kind = text(expr, "kind")?
     if kind != "AEXPR_OP" && kind != "AEXPR_IN" { fail NotFound {} }
@@ -75,7 +87,15 @@ priv fn conjunct(node: std.json.DocNode, mut at: Locations, allow_range: bool,
     }
     let left = child(expr, "lexpr")?
     let right = child(expr, "rexpr")?
-    if kind == "AEXPR_IN" { right = one(child(child(right, "List")?, "items")?)? }
+    let alternatives: Vec<(Literal, i32)> = []
+    if kind == "AEXPR_IN" {
+        let items = child(child(right, "List")?, "items")?
+        right = child(child(right, "List")?, "items")?.at(0) ?? fail NotFound {}
+        if items.len() > 1 {
+            op = .In
+            for i in 1..items.len() { alternatives.push(operand(items.at(i) ?? fail NotFound {}, mut at)?) }
+        }
+    }
     if left.get("A_Const").is_some() && op == .Equal {
         let .Integer(a) = literal(left)? else { fail NotFound {} }
         let .Integer(b) = literal(right)? else { fail NotFound {} }
@@ -88,7 +108,7 @@ priv fn conjunct(node: std.json.DocNode, mut at: Locations, allow_range: bool,
     at.comparison = location(expr)
     at.filter = field.position
     at.operand = offset
-    filter = .Some(.{ column: field.name, qualifier: field.qualifier, value, op })
+    filter = .Some(.{ column: field.name, qualifier: field.qualifier, value, op, alternatives })
 }
 
 priv fn predicate(node: std.json.DocNode, mut at: Locations, allow_range: bool = false) -> (Option<Comparison>, bool) fails { NotFound } {
@@ -139,13 +159,20 @@ priv fn object_refs(node: std.json.DocNode) -> Statement fails { NotFound } {
     .ObjectIds(refs)
 }
 
-priv fn result_targets(list: std.json.DocNode) -> Vec<ResultTarget> fails { NotFound } {
+priv fn result_targets(list: std.json.DocNode, aliases: bool = false) -> Vec<ResultTarget> fails { NotFound } {
     let targets: Vec<ResultTarget> = []
     let entries = list.elems()
     while entries.next(list) is .Some(entry) {
         let target = child(entry, "ResTarget")?
-        fields(target, ["val", "location"])?
-        targets.push(reference(child(target, "val")?)?)
+        fields(target, ["val", "location", "name"])?
+        let item = reference(child(target, "val")?)?
+        if target.get("name").is_some() {
+            if !aliases { fail NotFound {} }
+            let .Column(field) = item else { fail NotFound {} }
+            let named = field.clone()
+            named.alias = text(target, "name")?
+            targets.push(.Column(named))
+        } else { targets.push(item) }
     }
     targets
 }
@@ -183,19 +210,21 @@ priv fn select_rows(node: std.json.DocNode, mut at: Locations) -> Statement fail
         }
     } else { ordinary(node)? }
     let .Some(from) = node.get("fromClause") else { return object_refs(node)? }
-    if one(from)?.get("JoinExpr") is .Some(join) { return join_rows(node, join, page)? }
+    if one(from)?.get("JoinExpr") is .Some(join) { return join_rows(node, join, page, mut at)? }
     // PostgreSQL omits targetList for SELECT FROM t.
     let targets: Vec<ResultTarget> = []
     let count = false
     if node.get("targetList") is .Some(list) {
         if list.len() == 1 && child(child(one(list)?, "ResTarget")?, "val")?.get("FuncCall") is .Some(call) {
             fields(node, ["targetList", "fromClause", "whereClause", "limitCount", "limitOffset", "limitOption", "op"])?
-            fields(child(one(list)?, "ResTarget")?, ["val", "location"])?
+            let result = child(one(list)?, "ResTarget")?
+            fields(result, ["val", "name", "location"])?
+            if result.get("name").is_some() { at.count_name = text(result, "name")? }
             fields(call, ["funcname", "agg_star", "funcformat", "location"])?
             if text(child(one(child(call, "funcname")?)?, "String")?, "sval")? != "count" ||
                 child(call, "agg_star")?.as_bool() != .Some(true) { fail NotFound {} }
             count = true
-        } else { targets = result_targets(list)? }
+        } else { targets = result_targets(list, true)? }
     }
     let (schema, table) = relation(child(one(child(node, "fromClause")?)?, "RangeVar")?, mut at)?
     // The supported FROM clause has a single unaliased relation. Report

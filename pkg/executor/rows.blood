@@ -17,16 +17,22 @@ priv fn numeric_overflow(kind: keys.Kind, value: parser.Literal) -> bool {
 }
 
 priv fn coerce(kind: keys.Kind, value: parser.Literal) -> keys.Value fails { Diagnostic } {
-    if kind is .Bytea && (value is .Integer(_) || value is .WideInteger(_)) { fail Diagnostic { code: "42804" } }
+    if (kind is .Bytea || kind is .Boolean) && (value is .Integer(_) || value is .WideInteger(_)) { fail Diagnostic { code: "42804" } }
     if numeric_overflow(kind, value) { fail Diagnostic { code: "22003" } }
     match value {
         .Parameter(_) => fail Diagnostic { code: "42P02" },
         .Default | .Null => .Null,
+        .Boolean(b) => match kind {
+            .Boolean => .Text(pg_bool(b)),
+            .TextC | .Varchar(_) => .Text(if b { "true" } else { "false" }),
+            _ => fail Diagnostic { code: "42804" },
+        },
         .Integer(n) => match kind { .Int4 => .Int4(n.to_i32()), .Bigint => .Bigint(n), _ => .Text("${n}") },
         .WideInteger(text) => .Text(text.clone()),
         .String(text) => {
             if kind is .Bytea { return bytea_input(text)? }
-            if kind is .TextC { return .Text(text.clone()) }
+            if kind is .Boolean { return .Text(catalog_bool(text, 0)?) }
+            if kind is .TextC || kind is .Varchar(_) { return .Text(text.clone()) }
             let minimum = if kind is .Int4 { std.i32.MIN.to_i64() } else { std.i64.MIN }
             match try parser.parse_integer(text, minimum) {
                 .Ok(n) => if kind is .Int4 { .Int4(n.to_i32()) } else { .Bigint(n) },
@@ -53,7 +59,7 @@ priv fn convert(kind: keys.Kind, value: parser.Literal, position: i32) -> keys.V
     }
 }
 
-priv enum RowFilter { All, Never, Column(u64, keys.Value, parser.Operator) }
+priv enum RowFilter { All, Never, Any(u64, Vec<keys.Value>), NullTest(u64, bool), Column(u64, keys.Value, parser.Operator) }
 
 // A lower bound below the column minimum must still exclude NULL.
 priv fn outside_range(pos: u64, kind: keys.Kind, negative: bool, op: parser.Operator) -> RowFilter {
@@ -73,19 +79,40 @@ priv fn stored_filter(table: catalog.Table, predicate: Option<parser.Comparison>
     }
     let pos = column(table, filter.column, at.filter)?
     let kind = table.columns[pos].kind
-    if filter.value is .Parameter(n) {
-        let value = resolve_parameter(mut params, n, kind, at.operand, at.comparison)?
-        if kind is .Int4 && value is .Bigint(number) {
-            return literal_filter(pos, kind, .Integer(number), filter.op, at)?
-        }
-        return .Column(pos, value, filter.op)
-    }
-    literal_filter(pos, kind, filter.value, filter.op, at)?
+    column_filter(pos, kind, filter, at, mut params)?
 }
 
-priv fn literal_filter(pos: u64, kind: keys.Kind, operand: parser.Literal, op: parser.Operator, at: parser.Locations)
+priv fn column_filter(pos: u64, kind: keys.Kind, filter: parser.Comparison, at: parser.Locations, mut params: Parameters)
     -> RowFilter fails { Diagnostic } {
-    numeric_input(operand, at.operand)?
+    if filter.op is .IsNull || filter.op is .IsNotNull { return .NullTest(pos, filter.op is .IsNull) }
+    if filter.op is .In {
+        let values: Vec<keys.Value> = []
+        for i in 0..filter.alternatives.len()+1 {
+            let (item, location) = if i == 0 { (filter.value.clone(), at.operand) } else { filter.alternatives[i-1].clone() }
+            let bound = single_filter(pos, kind, item, .Equal, location, at, mut params)?
+            if bound is .Column(_, cell, _) && !(cell is .Null) { values.push(cell.clone()) }
+        }
+        return .Any(pos, values)
+    }
+    single_filter(pos, kind, filter.value, filter.op, at.operand, at, mut params)?
+}
+
+priv fn single_filter(pos: u64, kind: keys.Kind, operand: parser.Literal, op: parser.Operator,
+    location: i32, at: parser.Locations, mut params: Parameters) -> RowFilter fails { Diagnostic } {
+    if operand is .Parameter(n) {
+        let value = resolve_parameter(mut params, n, kind, location, at.comparison)?
+        if kind is .Int4 && value is .Bigint(number) {
+            return literal_filter(pos, kind, .Integer(number), op, at, location)?
+        }
+        return .Column(pos, value, op)
+    }
+    literal_filter(pos, kind, operand, op, at, location)?
+}
+
+priv fn literal_filter(pos: u64, kind: keys.Kind, operand: parser.Literal, op: parser.Operator, at: parser.Locations, location: i32)
+    -> RowFilter fails { Diagnostic } {
+    numeric_input(operand, location)?
+    if operand is .Boolean(_) && !(kind is .Boolean) { fail Diagnostic { code: "42883", position: at.comparison } }
     if !(kind is .Bigint || kind is .Int4) && (operand is .Integer(_) || operand is .WideInteger(_)) {
         fail Diagnostic { code: "42883", position: at.comparison }
     }
@@ -93,7 +120,7 @@ priv fn literal_filter(pos: u64, kind: keys.Kind, operand: parser.Literal, op: p
     if operand is .Integer(number) && numeric_overflow(kind, operand) {
         return outside_range(pos, kind, number < 0, op)
     }
-    .Column(pos, convert(kind, operand, at.operand)?, op)
+    .Column(pos, convert(kind, operand, location)?, op)
 }
 
 priv fn matches_bound(value: keys.Value, target: keys.Value, op: parser.Operator) -> bool {
@@ -105,6 +132,16 @@ priv fn matches_bound(value: keys.Value, target: keys.Value, op: parser.Operator
         (.Text(a), .Text(b)) => !(a.cmp(b) is .Less),
         (.Bytea(a), .Bytea(b)) => !(a.cmp(b) is .Less),
         _ => false,
+    }
+}
+
+priv fn accepts(filter: RowFilter, values: [keys.Value]) -> bool {
+    match filter {
+        .All => true,
+        .Never => false,
+        .Column(pos, target, op) => matches_bound(values[pos], target, op),
+        .Any(pos, items) => items.contains(values[pos]),
+        .NullTest(pos, is_null) => (values[pos] is .Null) == is_null,
     }
 }
 
@@ -140,7 +177,7 @@ priv fn records(mut e: transactions.Engine, tx: u64, table: catalog.Table, filte
         }
         let .Some(bytes) = data else { fail catalog.Error.Corrupt }
         let values = catalog.decode_row(table, bytes)?
-        if filter is .Column(pos, target, op) && !matches_bound(values[pos], target, op) { continue }
+        if !accepts(filter, values) { continue }
         out.push(.{ id, values: move values })
     }
     out
@@ -165,22 +202,44 @@ priv struct Fetch {
     path: Path = .Heap,
 }
 
-priv fn row_fields(table: catalog.Table, table_oid: u32, sources: [u64]) -> Vec<Field> {
+priv fn type_modifier(kind: keys.Kind) -> i64 {
+    if kind is .Varchar(n) && n != 0 { return n.to_i64() + 4 }
+    -1
+}
+
+priv fn row_fields(table: catalog.Table, table_oid: u32, sources: [u64], targets: [parser.ResultTarget] = []) -> Vec<Field> {
     let fields: Vec<Field> = []
     for pos in sources {
         let field = table.columns[pos]
         let number = if table_oid != 0 { (pos + 1).to_i16() } else { 0i16 }
-        fields.push(.{ name: field.name.clone(), table_oid, number, oid: type_oid(field.kind).to_u64() })
+        fields.push(.{ name: field.name.clone(), table_oid, number, modifier: type_modifier(field.kind), oid: type_oid(field.kind).to_u64() })
+    }
+    let i = 0u64
+    for target in targets {
+        if target is .Column(col) {
+            if !col.alias.is_empty() { fields[i].name = col.alias.clone() }
+            i += 1
+        } else { i += table.columns.len() }
     }
     fields
 }
 
-priv fn count_fields() -> Vec<Field> { [.{ name: "count", oid: 20 }] }
+priv fn output_order(fields: [Field], sources: [u64], name: str, position: i32) -> Option<u64> fails { Diagnostic } {
+    let found: Option<u64> = .None
+    for i in 0..fields.len() {
+        if fields[i].name != name { continue }
+        if found is .Some(pos) && pos != sources[i] { fail Diagnostic { code: "42702", position } }
+        found = .Some(sources[i])
+    }
+    found
+}
 
-priv fn count_rows(mut fetch: Fetch, size: u64, path: Path) -> Output fails { Diagnostic, catalog.Error } {
+priv fn count_fields(label: str) -> Vec<Field> { [.{ name: label.clone(), oid: 20 }] }
+
+priv fn count_rows(mut fetch: Fetch, size: u64, path: Path, label: str) -> Output fails { Diagnostic, catalog.Error } {
     fetch = .{ limit: fetch.limit, formats: std.mem.replace(mut fetch.formats, []),
         sources: [0], data: [.{ id: 0, values: [.Bigint(size.to_i64())] }], path: path.clone() }
-    take_rows(mut fetch, count_fields())?
+    take_rows(mut fetch, count_fields(label))?
 }
 
 priv fn select_rows(mut e: transactions.Engine, tx: u64, table: catalog.Table, targets: [parser.ResultTarget], predicate: Option<parser.Comparison>, excluded: bool,
@@ -195,16 +254,16 @@ priv fn select_rows(mut e: transactions.Engine, tx: u64, table: catalog.Table, t
         .TupleAttribute => fail Diagnostic { code: "0A000" },
     }
     let sources = move projection.sources
-    let fields = row_fields(table, if origins { oid } else { 0u32 }, sources)
+    let fields = row_fields(table, if origins { oid } else { 0u32 }, sources, targets)
     // SQL LIMIT bounds the entire result, independently of each Execute
     // message's row quota. Analyze names and expressions even at zero.
     let slice = resolve_page(page, at, mut params, true)?
     if slice.limit == 0 || (count && slice.offset > 0) {
-        return take_rows(mut fetch, if count { count_fields() } else { fields })?
+        return take_rows(mut fetch, if count { count_fields(at.count_name) } else { fields })?
     }
     if excluded { scan = .Never }
     let data = records(mut e, tx, table, scan, path, sort)?
-    if count { return count_rows(mut fetch, data.len(), path)? }
+    if count { return count_rows(mut fetch, data.len(), path, at.count_name)? }
     if sort is .Tid && !data.is_empty() { fail Diagnostic { code: "0A000" } }
     let first = 0u64
     let columns: Vec<keys.Column> = []
@@ -285,7 +344,15 @@ priv fn object_ids(mut e: transactions.Engine, tx: u64, refs: [parser.ObjectRef]
         let name = relation_name(schema, regclass_part(parts[parts.len()-1])?)
         let temporary = schema.is_empty() && e.temporary_visible(tx, catalog.table_key(name)?)?
         e.use_temporary(tx, temporary)?
-        if !temporary && schema.is_empty() && catalog.system_relation(name).is_some() { fail Diagnostic { code: "0A000" } }
+        if !temporary && (schema.is_empty() || schema == "pg_catalog") {
+            let relation = local_name(name)
+            if (try catalog_fields(relation)) is .Ok(columns) && columns[0].table_oid != 0 {
+                fields.push(.{ name: item.alias.clone(), oid: 26 })
+                if !describe { values.push(.Some("${columns[0].table_oid}")) }
+                continue
+            }
+            if catalog.system_relation(relation).is_some() { fail Diagnostic { code: "0A000" } }
+        }
         if e.get(tx, catalog.table_key(name)?)?.is_none() { fail Diagnostic { code: "42P01", position: item.position } }
         let oid = object_id(mut e, tx, name)?
         fields.push(.{ name: item.alias.clone(), oid: 26 })

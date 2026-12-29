@@ -57,6 +57,8 @@ The field widths and type tags above apply only to these reference examples. The
 
 The Blood executor measures each supported INSERT, UPDATE and DELETE before staging its heap change. The [v2 vectors](../pkg/executor/logical_cost_tests.blood) cover bigint and text. The [record contract](../.ael/logical_meter.k) identifies a table by its creating branch and OID. It frames the primary key or heap locator, any changed key and the complete resulting tuple in network byte order. Deletion ends after the original key. The executor discards the measurement record after counting it.
 
+Boolean fields use the ASCII tag `o` and a single `t` or `f` byte. Varchar uses the ASCII tag `v` and UTF-8 values. Its catalog definition includes a four-byte character limit after the tag, with zero for unlimited length.
+
 For a table with a text primary key, bigint and text, inserting `('a', -1, NULL)` costs 44 bytes. Empty text costs 48 bytes and `'雪'` costs 51 bytes. An update restoring NULL after a transient change still counts both changes.
 
 `Session.pending_cost` reports the current transaction's DML and, for sessions bound to a budget, catalog changes. Parse, Describe and Bind add nothing. Execute stages the cost until successful implicit Sync or explicit commit. A failed implicit cycle discards it. `Session.committed_cost` reports publications observed by that session, saturating each counter at the unsigned 64-bit maximum.

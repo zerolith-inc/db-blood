@@ -4,6 +4,7 @@ priv struct CatalogIndex { name: str, owner: str, field: str, unique: bool, patt
 
 // Expose permanent schemas and this session's temporary relations at one statement cut.
 priv struct CatalogData {
+    database: str = "main",
     describing: bool = false,
     counts: Map<str, u64> = Map.new(),
     qualified: Map<str, str> = Map.new(),
@@ -17,6 +18,9 @@ priv struct CatalogData {
         [.Some("11"), .Some("pg_catalog")], [.Some("99"), .Some("pg_toast")],
         [.Some("2200"), .Some("public")], [.Some("13330"), .Some("information_schema")],
     ],
+    row_types: Set<str> = Set.new(),
+    info_tables: Vec<Vec<Option<str>>> = [],
+    info_columns: Vec<Vec<Option<str>>> = [],
     defaults: Vec<Vec<Option<str>>> = [],
     classes: Vec<Vec<Option<str>>> = [],
     attributes: Vec<Vec<Option<str>>> = [],
@@ -75,11 +79,12 @@ priv fn identifier(name: str) -> str {
 }
 
 priv fn add_class(mut data: CatalogData, oid: str, name: str, index: bool, indexed: bool, namespace_id: str, space: str, temporary: bool) {
+    if !index { let _ = data.row_types.insert(name.clone()) }
     let label = identifier(name)
     if !temporary { data.qualified.insert("${identifier(space)}.$label", oid.clone()) }
-    if space != "public" && !temporary { label = "${identifier(space)}.$label" }
+    if space != "public" && space != "pg_catalog" && !temporary { label = "${identifier(space)}.$label" }
     // Temporary relations shadow unqualified public names.
-    if temporary || (space == "public" && catalog.system_relation(name).is_none()) {
+    if temporary || space == "pg_catalog" || (space == "public" && catalog.system_relation(name).is_none()) {
         data.visible.insert(label.clone(), oid.clone())
     }
     data.names.insert(oid.clone(), move label)
@@ -92,8 +97,8 @@ priv fn add_class(mut data: CatalogData, oid: str, name: str, index: bool, index
 priv fn add_attribute(mut data: CatalogData, oid: str, col: catalog.Field, number: u64, required: bool) {
     let type_id = type_oid(col.kind)
     data.attributes.push([.Some(oid.clone()), .Some(col.name.clone()), .Some("$type_id"),
-        .Some("$number"), .Some("-1"), .Some(pg_bool(required)), .Some(pg_bool(col.serial)), .Some(""), .Some(""),
-        .Some("f"), .Some(if col.kind is .TextC { "100" } else { "0" })])
+        .Some("$number"), .Some("${type_modifier(col.kind)}"), .Some(pg_bool(required)), .Some(pg_bool(col.serial)), .Some(""), .Some(""),
+        .Some("f"), .Some(if col.kind is .TextC || col.kind is .Varchar(_) { "100" } else { "0" })])
 }
 
 // PostgreSQL makeObjectName shortens the longer component first, taking
@@ -143,9 +148,10 @@ priv fn temporary_namespace(mut e: transactions.Engine, tx: u64) -> Option<u32>
     .Some(std.bytes.load_u32_be(bytes, 0))
 }
 
-priv fn catalog_snapshot(mut e: transactions.Engine, tx: u64, relations: bool) -> CatalogData
+priv fn catalog_snapshot(mut e: transactions.Engine, tx: u64, database: str) -> CatalogData
     fails { transactions.Error, branches.Error, catalog.Error } {
-    let data = CatalogData {}
+    let data = CatalogData { database: database.clone() }
+    add_system_relations(mut data)?
     let schemas = catalog.schemas()
     data.namespace_ids.insert("public", "2200")
     for entry in e.scan(tx, schemas.lower, schemas.upper)? {
@@ -154,12 +160,12 @@ priv fn catalog_snapshot(mut e: transactions.Engine, tx: u64, relations: bool) -
         data.namespace_ids.insert(name.clone(), "$oid")
         data.namespaces.push([.Some("$oid"), .Some(name)])
     }
-    if relations { append_relations(mut data, mut e, tx, .None)? }
+    append_relations(mut data, mut e, tx, .None)?
     if e.temporary_visible(tx, catalog.temporary_namespace())? {
         e.use_temporary(tx, true)?
         if temporary_namespace(mut e, tx)? is .Some(ns) {
             data.namespaces.push([.Some("$ns"), .Some("pg_temp_$ns")])
-            if relations { append_relations(mut data, mut e, tx, .Some("$ns"))? }
+            append_relations(mut data, mut e, tx, .Some("$ns"))?
         }
         e.use_temporary(tx, false)?
     }
@@ -180,6 +186,11 @@ priv fn append_relations(mut data: CatalogData, mut e: transactions.Engine, tx: 
         let (space, name) = relation_parts(table.name)
         let namespace_id = temp ?? data.namespace_ids.get_cloned(space) ?? fail catalog.Error.Corrupt
         add_class(mut data, id, name, false, !indexes.is_empty(), namespace_id, space, temp.is_some())
+        system_attributes(mut data, id)
+        let schema = if temp.is_some() { "pg_temp_$namespace_id" } else { space.clone() }
+        data.info_tables.push([.Some(data.database.clone()), .Some(schema.clone()), .Some(name.clone()),
+            .Some(if temp.is_some() { "LOCAL TEMPORARY" } else { "BASE TABLE" }), .None, .None, .None, .None, .None,
+            .Some("YES"), .Some("NO"), .None])
         let names: Set<str> = Set.new()
         for pos in 0..table.columns.len() {
             let col = table.columns[pos]
@@ -190,6 +201,8 @@ priv fn append_relations(mut data: CatalogData, mut e: transactions.Engine, tx: 
                 let escaped = std.text.replace(sequence, "'", "''")
                 data.defaults.push([.Some(id.clone()), .Some("${pos + 1}"), .Some("nextval('$escaped'::regclass)")])
             }
+            let default_value: Option<str> = if col.serial { data.defaults[data.defaults.len()-1][2].clone() } else { .None }
+            information_column(mut data, schema, name, col, pos + 1, default_value)?
             if !col.required { continue }
             if col.not_null_oid < 16384 { fail catalog.Error.Corrupt }
             let constraint = not_null_name(name, col.name, mut names)
@@ -215,7 +228,8 @@ priv fn append_relations(mut data: CatalogData, mut e: transactions.Engine, tx: 
             add_attribute(mut data, key, col, 1, false)
             let unique = idx.primary || idx.index.unique
             data.indexes.push([.Some(key.clone()), .Some(id.clone()), .Some(pg_bool(idx.primary)), .Some(pg_bool(unique)),
-                .Some("f"), .Some("t"), .Some("f"), .Some("${idx.index.column + 1}"), .Some("1"), .Some("f"), .Some("0"), .None, .None])
+                .Some("f"), .Some("t"), .Some("f"), .Some("${idx.index.column + 1}"), .Some("1"), .Some("f"), .Some("0"), .None, .None,
+                .Some(index_opclass(col.kind, idx.index.pattern)?)])
             let owner = identifier(name)
             let field = identifier(col.name)
             data.index_defs.insert(key.clone(), .{ name: identifier(index), owner, field: field.clone(), unique,
@@ -233,13 +247,24 @@ priv fn append_relations(mut data: CatalogData, mut e: transactions.Engine, tx: 
 
 priv fn catalog_rows(data: CatalogData, name: str) -> Vec<Vec<Option<str>>> {
     match name {
+        "tables" => data.info_tables.clone(),
+        "columns" => data.info_columns.clone(),
         "pg_attrdef" => data.defaults.clone(),
         "pg_class" => data.classes.clone(),
         "pg_attribute" => data.attributes.clone(),
         "pg_index" => data.indexes.clone(),
         "pg_constraint" => data.constraints.clone(),
         "pg_namespace" => data.namespaces.clone(),
-        "pg_am" => [[.Some("2"), .Some("heap")], [.Some("403"), .Some("btree")]],
+        "pg_am" => [
+            [.Some("2"), .Some("heap")], [.Some("403"), .Some("btree")], [.Some("405"), .Some("hash")],
+            [.Some("783"), .Some("gist")], [.Some("2742"), .Some("gin")], [.Some("3580"), .Some("brin")],
+            [.Some("4000"), .Some("spgist")],
+        ],
+        "pg_opclass" => [
+            [.Some("10003"), .Some("bool_ops"), .Some("t")], [.Some("10006"), .Some("bytea_ops"), .Some("t")],
+            [.Some("1978"), .Some("int4_ops"), .Some("t")], [.Some("3124"), .Some("int8_ops"), .Some("t")],
+            [.Some("3126"), .Some("text_ops"), .Some("t")], [.Some("4217"), .Some("text_pattern_ops"), .Some("f")],
+        ],
         "pg_range" => catalog_ranges(),
         "pg_type" => {
             let rows: Vec<Vec<Option<str>>> = []

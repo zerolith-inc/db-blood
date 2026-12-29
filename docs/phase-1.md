@@ -151,11 +151,31 @@ cover the local `main` endpoint. Routed workspaces require separate runs.
 
 The supported relation loads use two permanent tables and a single equality
 between like-typed columns, with aliases, INNER or LEFT JOIN, and optional
-single-column ordering. SQL LIMIT and OFFSET accept parameters and slice
-the ordered result before individual portal fetches. Qualified CRUD targets,
-single-value IN and RETURNING use the bound relation. The independent
-observer combines heap counts, EXISTS and nested catalog lookups at one
-statement snapshot.
+single-column ordering. WHERE filters the result after null extension.
+SQL LIMIT and OFFSET accept parameters and slice the ordered result before
+individual portal fetches. A stored-column predicate accepts equality,
+IN lists, IS NULL or IS NOT NULL. Reads also accept an inclusive lower bound.
+The independent observer combines heap counts, EXISTS and nested catalog
+lookups at one statement snapshot.
+
+The [client SQL comparison](../formal/client_sql.py) checks SQLAlchemy
+Session.get, lazy and joined relationship loads, post-commit refresh and
+index inspection. It compares multi-column UPDATE assignments of literals
+or parameters, boolean and varchar columns, and transactional DROP TABLE
+with an optional IF EXISTS clause. DROP TABLE accepts one relation, rejects
+dependent foreign keys and is unavailable in work-budget sessions.
+The check also exercises Psycopg's automatic preparation, rollback and
+connection reuse. DEALLOCATE removes a named statement or reports 26000
+for a missing name. DEALLOCATE ALL removes the session's prepared statements.
+
+Catalog discovery includes current_database(), built-in SQL type aliases,
+numeric OID ordering, the six negative pg_attribute positions on tables
+and pg_class identities for the exposed system relations. The
+information_schema.tables and columns views describe user tables and
+session-local temporary tables. Column metadata covers names, positions,
+defaults, nullability, SQL types, varchar bounds and underlying type names.
+Composite type discovery and full system catalog inventories remain outside
+this subset.
 
 Both psql checks connect to the `main` database over loopback TCP as
 `postgres` and require SCRAM-SHA-256 on both servers. The reference uses
@@ -251,8 +271,12 @@ In an explicit transaction, Describe still works after Execute. A SELECT sees
 committed rows and the session's own writes up to Bind. A second Execute on a
 drained SELECT returns `SELECT 0`. Repeating DML without RETURNING gives `55000`.
 
-**Column selection.** A single-table SELECT accepts unqualified stored column
-names and `*` in any order. Each star expands against the visible schema.
+**Column selection.** A single-table SELECT accepts stored column references
+and `*` in any order. Each star expands against the visible schema.
+An output alias changes the field label and preserves the source identity.
+For both single-table and joined projections an unqualified ORDER BY name
+first resolves against output columns. Distinct matches report 42702.
+A qualified name always resolves against the input relations.
 For example, `SELECT label, id, id FROM items ORDER BY id` returns both copies
 of `id` with the same source attribute number. Bind can request different
 formats for the copies. An empty target list returns one zero-field row per

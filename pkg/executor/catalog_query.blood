@@ -28,7 +28,8 @@ priv fn catalog_relation(node: std.json.Value, implicit: bool = false) -> (str, 
     parser.value_fields(var, ["schemaname", "relname", "alias", "inh", "relpersistence", "location"])?
     let name = attribute(var, "relname")?
     if (try attribute(var, "schemaname")) is .Ok(schema) {
-        if schema != "pg_catalog" { fail NotFound {} }
+        if schema != "pg_catalog" && !(schema == "information_schema" && (name == "tables" || name == "columns")) { fail NotFound {} }
+        if schema == "pg_catalog" && (name == "tables" || name == "columns") { fail NotFound {} }
     } else if !implicit || !implicit_catalogs().contains(name) { fail NotFound {} }
     let alias = name.clone()
     if (try var.get("alias")) is .Ok(spec) {
@@ -337,7 +338,7 @@ priv fn catalog_sort(data: CatalogData, input: [CatalogColumn], output: [Catalog
         let repeated = for key in sort { if key.slot == slot { break true } } else { false }
         if repeated { continue }
         let oid = values[slot].field.oid
-        let numeric = catalog_integer(oid) || oid == 26
+        let numeric = catalog_integer(oid) || oid == 26 || catalog_oid_alias(oid)
         sort.push(.{ slot, column: .{ kind: if numeric { .Bigint } else { .TextC }, desc: dir == "SORTBY_DESC" } })
     }
     sort
@@ -422,11 +423,15 @@ priv fn catalog_select(data: CatalogData, query: std.json.Value, outer: [Catalog
             if catalog_name(call.get("funcname")?)? == "current_setting" {
                 let args = call.get("args")?
                 if args.len() != 1 || (try args.at(0)?.get("A_Const")) is .Err(_) { fail NotFound {} }
-            } else { parser.value_fields(call, ["funcname", "funcformat", "location"])? }
+            } else { parser.value_fields(call, ["funcname", "args", "funcformat", "location"])? }
         }
         return catalog_project(data, .{ rows: [[]] }, query, false)?
     }
     let from = query.get("fromClause")?
+    // Only the default and C collations can be used by the engine.
+    // A direct listing would advertise an incomplete system catalog.
+    if outer.is_empty() && from.len() == 1 && (try catalog_relation(from.at(0)?, implicit)) is .Ok((source, _)) &&
+        source == "pg_collation" { fail NotFound {} }
     // JOIN children and comma-separated items share this SELECT namespace.
     let aliases: Set<str> = Set.new()
     let input = catalog_range(data, from.at(0)?, mut aliases, implicit, outer, row)?
@@ -457,12 +462,14 @@ priv fn has_sublink(query: std.json.Value) -> bool {
     false
 }
 
-priv fn catalog_query(mut e: transactions.Engine, tx: u64, query: std.json.Value, counts: [str], describe: bool, mut params: Parameters, mut fetch: Fetch) -> Output
+priv fn catalog_query(mut e: transactions.Engine, tx: u64, database: str, query: std.json.Value, counts: [str], describe: bool, mut params: Parameters, mut fetch: Fetch) -> Output
     fails { transactions.Error, branches.Error, catalog.Error, Diagnostic } {
     let relations = (try query.get("fromClause")) is .Ok(_) || (try query.get("larg")) is .Ok(_) || has_sublink(query)
     let data = if describe || !relations { CatalogData {} }
-        else { catalog_snapshot(mut e, tx, true)? }
+        else { catalog_snapshot(mut e, tx, database)? }
     data.describing = describe
+    data.database = database.clone()
+    if !describe && !relations { add_system_relations(mut data, false)? }
     for name in counts {
         let table = read_schema(mut e, tx, name, catalog.table_key(name)?, 0)?
         let size = if describe { 0u64 } else { records(mut e, tx, table, .All, .Heap)?.len() }
@@ -471,8 +478,8 @@ priv fn catalog_query(mut e: transactions.Engine, tx: u64, query: std.json.Value
     for name in implicit_catalogs() {
         if e.temporary_visible(tx, catalog.table_key(name)?)? { data.shadowed.insert(name.clone()) }
     }
+    data.types = catalog_types()
     if relations {
-        data.types = catalog_types()
         if !describe { add_domain_constraints(mut data) }
         for ty in data.types { data.procedures.insert(ty.procedure.clone(), ty.input.clone()) }
     }
@@ -486,7 +493,7 @@ priv fn catalog_query(mut e: transactions.Engine, tx: u64, query: std.json.Value
     let fields: Vec<Field> = []
     for col in output.columns {
         match col.field.oid {
-            16 | 18 | 19 | 20 | 21 | 23 | 24 | 25 | 26 | 22 | 114 | 1003 | 1005 | 1009 | 2205 => fields.push(col.field.clone()),
+            16 | 18 | 19 | 20 | 21 | 23 | 24 | 25 | 26 | 22 | 114 | 1003 | 1005 | 1009 | 1000 | 1043 | 2205 | 2206 => fields.push(col.field.clone()),
             _ => fail Diagnostic { code: "0A000" },
         }
     }
@@ -497,6 +504,11 @@ priv fn catalog_query(mut e: transactions.Engine, tx: u64, query: std.json.Value
         if fields[i].oid == 24 && result_format(fetch.formats, i) == 0 {
             for row in mut output.rows {
                 if row[i] is .Some(id) && data.procedures.get_cloned(id) is .Some(name) { row[i] = .Some(name) }
+            }
+        }
+        if fields[i].oid == 2206 && result_format(fetch.formats, i) == 0 {
+            for row in mut output.rows {
+                if row[i] is .Some(id) { row[i] = .Some(type_display(data.types, id) ?? id.clone()) }
             }
         }
         if fields[i].oid == 2205 {

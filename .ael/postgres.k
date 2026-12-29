@@ -69,7 +69,7 @@ ael.Operation(ref.component("postgres"), "execute") {
 }
 
 impl.Bind(ref.component("postgres")) {
-    owns = [impl.glob("pkg/parser/**"), impl.glob("pkg/executor/**"), impl.glob("pkg/catalog/**"), impl.glob("pkg/pgwire/**"), impl.glob("formal/sql_process.py"), impl.glob("formal/extended_process.py"), impl.glob("formal/savepoint_process.py"), impl.glob("formal/psql_dml.py"), impl.glob("formal/psql_process.py"), impl.glob("formal/catalog_joins.py"), impl.glob("formal/catalog_not_null.py"), impl.glob("formal/bytea_process.py"), impl.glob("formal/lower_bound_process.py"), impl.glob("formal/regclass_portal_process.py"), impl.glob("formal/orm_process.py"), impl.glob("formal/sqlalchemy_process.py"), impl.glob("formal/int4_process.py"), impl.glob("formal/alembic_process.py"), impl.glob("formal/django_process.py"), impl.glob("formal/reflection_process.py"), impl.glob("formal/constraint_keys_process.py"), impl.glob("formal/foreign_process.py"), impl.glob("formal/jdbc_process.py"), impl.glob("formal/field_metadata_process.py"), impl.glob("verification/rust/sqlx/**"), impl.glob("formal/session_process.py"), impl.glob("formal/schema_process.py"), impl.glob("formal/serial_process.py"), impl.glob("formal/active_record_process.py"), impl.glob("formal/prisma_process.py")]
+    owns = [impl.glob("pkg/parser/**"), impl.glob("pkg/executor/**"), impl.glob("pkg/catalog/**"), impl.glob("pkg/pgwire/**"), impl.glob("formal/sql_process.py"), impl.glob("formal/extended_process.py"), impl.glob("formal/savepoint_process.py"), impl.glob("formal/psql_dml.py"), impl.glob("formal/psql_process.py"), impl.glob("formal/catalog_joins.py"), impl.glob("formal/catalog_not_null.py"), impl.glob("formal/bytea_process.py"), impl.glob("formal/lower_bound_process.py"), impl.glob("formal/regclass_portal_process.py"), impl.glob("formal/client_sql.py"), impl.glob("formal/orm_process.py"), impl.glob("formal/sqlalchemy_process.py"), impl.glob("formal/int4_process.py"), impl.glob("formal/alembic_process.py"), impl.glob("formal/django_process.py"), impl.glob("formal/reflection_process.py"), impl.glob("formal/constraint_keys_process.py"), impl.glob("formal/foreign_process.py"), impl.glob("formal/jdbc_process.py"), impl.glob("formal/field_metadata_process.py"), impl.glob("verification/rust/sqlx/**"), impl.glob("formal/session_process.py"), impl.glob("formal/schema_process.py"), impl.glob("formal/serial_process.py"), impl.glob("formal/active_record_process.py"), impl.glob("formal/prisma_process.py")]
 }
 
 impl.Bind(ref.invariant("sql_observations")) {
@@ -223,6 +223,7 @@ ael.Flow("client_matrix") {
     statement = "Run each workflow on PostgreSQL 18 and the Blood server with the same client version, driver settings and initial schema."
     mode = "pipeline"
     steps = [
+        "Compare output alias precedence, nullable JOIN filters and IN lists, atomic multi-column updates, boolean and bounded varchar, catalog OID ordering, type aliases, system attributes, information schema, SQLAlchemy index inspection, DEALLOCATE and rollback reuse, and DROP TABLE with dependent keys.",
         "Record exact client, driver, ORM and server versions, SQL, protocol formats, configuration and normalized observations. Only the target and credentials may vary.",
         "With psql run a migration, parameterized CRUD, a duplicate key recovered through a savepoint and table description. With DBeaver browse schemas, columns, indexes and foreign keys and edit a row.",
         "Run both psql comparisons on loopback TCP as postgres against main. Require SCRAM-SHA-256 in libpq and verify password authentication on the actual connections.",
@@ -298,6 +299,7 @@ impl.Bind(ref.flow("client_matrix")) {
         impl.file("formal/alembic_process.py", purpose = "Compare the first Alembic CREATE, catalog and constraint diagnostics on PostgreSQL 18.7 and Blood through restart."),
         impl.file("pkg/executor/foreign_tests.blood", purpose = "Require fork-local foreign key definitions and maintain the child index after a DDL wait."),
         impl.file("pkg/executor/unique_tests.blood", purpose = "Check waiting writers, NULL postings, failed updates, forced index reads and unique schema changes."),
+        impl.file("formal/client_sql.py", purpose = "Compare client SQL, descriptors, SQLSTATEs and session reuse with PostgreSQL 18.7."),
         impl.file("formal/orm_process.py", purpose = "Run each ORM against PostgreSQL 18.7 and the release server, with a separate parent check on routed databases."),
         impl.file("formal/postgres/orm.py", purpose = "Share the native migrations, workloads and independent observer with the frozen reference."),
         impl.file("formal/local_process.py", purpose = "Configure the shared SCRAM verifier and disposable PostgreSQL 18.7 main database for the psql and SQLx comparisons."),

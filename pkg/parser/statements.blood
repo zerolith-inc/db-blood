@@ -1,7 +1,7 @@
 namespace parser
 
 @derive(Copy, Eq, Show)
-pub enum Kind { Serial, Int4, Bigint, Text, Bytea }
+pub enum Kind { Serial, Int4, Bigint, Text, Bytea, Boolean, Varchar(u32) }
 
 @derive(Eq, Show)
 pub struct Column { name: str, kind: Kind, primary: bool = false, required: bool = false }
@@ -16,19 +16,19 @@ pub struct Reference {
 }
 
 @derive(Eq, Show)
-pub enum Literal { Default, Parameter(u64), Null, Integer(i64), WideInteger(str), String(str) }
+pub enum Literal { Default, Parameter(u64), Null, Boolean(bool), Integer(i64), WideInteger(str), String(str) }
 
 @derive(Copy, Eq, Show)
-pub enum Operator { Equal, AtLeast }
+pub enum Operator { Equal, AtLeast, IsNull, IsNotNull, In }
 
 @derive(Eq, Show)
 pub struct Qualifier { schema: str = "", table: str = "" }
 
 @derive(Eq, Show)
-pub struct ColumnRef { qualifier: Qualifier = .{}, name: str, position: i32 }
+pub struct ColumnRef { alias: str = "", qualifier: Qualifier = .{}, name: str, position: i32 }
 
 @derive(Eq, Show)
-pub struct Comparison { column: str, value: Literal, op: Operator = .Equal, qualifier: Qualifier = .{} }
+pub struct Comparison { alternatives: Vec<(Literal, i32)> = [], column: str, value: Literal, op: Operator = .Equal, qualifier: Qualifier = .{} }
 
 @derive(Eq, Show)
 pub struct Page { limit: Option<Literal> = .None, offset: Option<Literal> = .None }
@@ -39,7 +39,7 @@ pub struct Range { schema: str, table: str, alias: str, position: i32 }
 @derive(Eq, Show)
 pub struct Join {
     left: Range, right: Range, outer: bool,
-    lhs: ColumnRef, rhs: ColumnRef, comparison: i32,
+    predicate: Option<Comparison>, excluded: bool, lhs: ColumnRef, rhs: ColumnRef, comparison: i32,
     targets: Vec<ResultTarget>, aliases: Vec<str>,
     order: Option<ColumnRef>, descending: bool, page: Page,
 }
@@ -58,9 +58,11 @@ pub enum Statement {
     CreateSchema { name: str, missing_ok: bool }
     Index { name: str, table: str, schema: str = "", column: str, pattern: bool = false, unique: bool = false }
     DropIndex(str)
+    DropTable { table: str, schema: str, missing_ok: bool }
+    Deallocate(Option<str>)
     Add { table: str, schema: str = "", column: Column }
     Insert { table: str, schema: str = "", targets: Vec<(str, i32)> = [], rows: Vec<Vec<Literal>>, returning: Vec<ResultTarget> = [] }
-    Update { table: str, schema: str = "", column: str, value: Literal, predicate: Option<Comparison>, excluded: bool = false, returning: Vec<ResultTarget> = [] }
+    Update { extra: Vec<(str, Literal, i32, i32)> = [], table: str, schema: str = "", column: str, value: Literal, predicate: Option<Comparison>, excluded: bool = false, returning: Vec<ResultTarget> = [] }
     Delete { table: str, schema: str = "", predicate: Option<Comparison>, excluded: bool = false, returning: Vec<ResultTarget> = [] }
     Select { table: str, schema: str = "", predicate: Option<Comparison>, excluded: bool = false, order: Option<str>, descending: bool = false, page: Page = .{}, targets: Vec<ResultTarget> = [.Star], count: bool = false }
     JoinRows(Join)
@@ -86,6 +88,7 @@ pub fn batch(sql: str) -> Vec<Statement> needs { PgQuery } fails { Error } {
 // offsets. Reserve zero for absent positions and convert to characters
 // once when emitting an error, including any preceding statements.
 pub struct Locations {
+    start_transaction: bool = false, count_name: str = "count",
     relation: i32 = 0, primary: i32 = 0,
     filter: i32 = 0, comparison: i32 = 0, operand: i32 = 0, ordering: i32 = 0,
     limit: i32 = 0, offset: i32 = 0, order_qualifier: Qualifier = .{},
@@ -199,6 +202,11 @@ priv fn savepoint(tx: std.json.DocNode) -> Savepoint fails { NotFound } {
 }
 
 priv fn statement(node: std.json.DocNode, mut at: Locations) -> Statement fails { NotFound } {
+    if node.get("DeallocateStmt") is .Some(cmd) {
+        fields(cmd, ["name", "isall", "location"])?
+        if cmd.get("name").is_some() { return .Deallocate(.Some(text(cmd, "name")?)) }
+        return .Deallocate(.None)
+    }
     if node.get("ConstraintsSetStmt") is .Some(set) {
         fields(set, ["deferred"])?
         return .Constraints(set.get("deferred") is .Some(flag) && flag.as_bool() == .Some(true))
@@ -240,7 +248,8 @@ priv fn statement(node: std.json.DocNode, mut at: Locations) -> Statement fails 
     if node.get("TransactionStmt") is .Some(tx) {
         fields(tx, ["kind", "location"])?
         let kind = text(tx, "kind")?
-        if kind == "TRANS_STMT_BEGIN" || kind == "TRANS_STMT_START" { return .Begin }
+        if kind == "TRANS_STMT_START" { at.start_transaction = true; return .Begin }
+        if kind == "TRANS_STMT_BEGIN" { return .Begin }
         if kind == "TRANS_STMT_COMMIT" { return .Commit }
         if kind == "TRANS_STMT_ROLLBACK" { return .Rollback }
         fail NotFound {}
@@ -259,14 +268,22 @@ priv fn statement(node: std.json.DocNode, mut at: Locations) -> Statement fails 
     }
     if node.get("UpdateStmt") is .Some(update) {
         fields(update, ["relation", "targetList", "whereClause", "returningClause"])?
-        let target = child(one(child(update, "targetList")?)?, "ResTarget")?
+        let list = child(update, "targetList")?
+        let target = child(list.at(0) ?? fail NotFound {}, "ResTarget")?
         fields(target, ["name", "val", "location"])?
         at.target = location(target)
         let (value, offset) = operand(child(target, "val")?, mut at)?
         at.assignment = offset
+        let extra: Vec<(str, Literal, i32, i32)> = []
+        for i in 1..list.len() {
+            let item = child(list.at(i) ?? fail NotFound {}, "ResTarget")?
+            fields(item, ["name", "val", "location"])?
+            let (operand_value, pos) = operand(child(item, "val")?, mut at)?
+            extra.push((text(item, "name")?, operand_value, location(item), pos))
+        }
         let (schema, table) = relation(child(update, "relation")?, mut at)?
         let (filter, excluded) = predicate(update, mut at)?
-        return .Update { table, schema, column: text(target, "name")?,
+        return .Update { extra, table, schema, column: text(target, "name")?,
             value, predicate: filter, excluded, returning: returning_targets(update)? }
     }
     ddl(node, mut at)?
@@ -279,7 +296,8 @@ priv fn catalog_source(query: std.json.DocNode, nested: bool = false) fails { No
     let .Some(from) = query.get("fromClause") else {
         let first = child(query, "targetList")?.at(0) ?? fail NotFound {}
         let value = child(child(first, "ResTarget")?, "val")?
-        if value.get("SubLink").is_some() { return }
+        if value.get("SubLink").is_some() || value.get("A_Const").is_some() { return }
+        if value.get("TypeCast") is .Some(cast) && child(cast, "arg")?.get("FuncCall").is_some() { return }
         if value.get("FuncCall").is_some() || value.get("SQLValueFunction").is_some() { return }
         fail NotFound {}
     }
@@ -298,7 +316,7 @@ priv fn catalog_source(query: std.json.DocNode, nested: bool = false) fails { No
             _ => fail NotFound {},
         }
     }
-    if text(variable, "schemaname")? != "pg_catalog" { fail NotFound {} }
+    if text(variable, "schemaname")? != "pg_catalog" && text(variable, "schemaname")? != "information_schema" { fail NotFound {} }
 }
 
 // Catalog expressions outlive the borrowed parser document.
