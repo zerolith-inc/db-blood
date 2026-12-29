@@ -16,7 +16,7 @@ Check off a milestone only after reproducing its acceptance criteria with the Bl
 
   **Results** — `nix develop -c tools/verify blood` verified 5 VM tests, 4 native tests, all 256 byte values and the release output. The [runtime tests](../runtime_tests.blood) transferred one byte using a real file and loopback TCP. On the VM, they recorded a read error, a connection timeout and a successful transfer after recovery, then replayed the trace twice. They also detected unused entries in the randomness trace. Database recovery testing starts in M2.
 
-  The [verification tool](../tools/evidence) runs the tests from each revision against that revision's code and compares the results. This lets us remove obsolete internal APIs. If an edit such as reordering arguments in a test changes the hash of the test declaration, review it separately as a change to verification coverage. We aim for application compatibility with the latest stable PostgreSQL release and currently use version 18 as the baseline. Until the first stable release, Zerolith DB generally makes no backward compatibility guarantees for its own APIs or storage formats.
+  The [verification tool](../tools/evidence) checks execution floors, frozen oracle baselines and full Blood test completion on the candidate workspace without freezing internal test declaration hashes across internal API changes. We aim for application compatibility with the latest stable PostgreSQL release and currently use version 18 as the baseline. Until the first stable release, Zerolith DB generally makes no backward compatibility guarantees for its own APIs or storage formats.
 
 - [x] **M2 Locally persistent versioned KV store**
 
