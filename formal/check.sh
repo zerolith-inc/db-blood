@@ -87,7 +87,8 @@ grep -Fxq '"failed inner scope with outer local setting"' "$work/SavepointScopes
 )
 
 for witness in '<<"A1", "B">>' '<<"A2", "B">>' '<<"B", "A1">>' '<<"B", "A2">>' \
-    '"spare work"' '"busy recovery"' '"busy cancellation"'; do
+    '<<"history:A", "B">>' '<<"B", "history:A">>' '"busy expiry"' \
+    '"busy Sync"' '"queued expiry"' '"spare work"' '"busy recovery"' '"busy cancellation"'; do
     grep -Fxq "$witness" "$work/ProtectedAdmission.log" || {
         echo "Missing ProtectedAdmission witness: $witness" >&2
         exit 1

@@ -33,6 +33,8 @@ out=$(nix build --no-link --print-out-paths)
 nix develop -c python3 -I formal/local_process.py "$out/bin/zerolith"
 nix develop -c python3 -I formal/extended_process.py "$out/bin/zerolith"
 nix develop -c python3 -I formal/savepoint_process.py "$out/bin/zerolith"
+nix develop -c python3 -I formal/local_workspace.py "$out/bin/zerolith"
+nix develop -c python3 -I formal/local_portable.py "$out/bin/zerolith"
 ```
 
 ## Start a persistent local server
@@ -74,7 +76,7 @@ nix develop -c env PGPASSFILE="$HOME/.zerolith-local/pgpass" psql -X -w \
 
 ## SQL and protocol coverage
 
-This step of M6 serves the local administrator on IPv4 loopback and supports
+The local server accepts administrator and scoped SQL connections on IPv4 loopback and supports
 Simple Query for the demo SQL subset. The [extended query check](../formal/extended_process.py)
 also exercises libpq 18.7 `exec_params`, `prepare` and `exec_prepared`
 with SELECT, DDL and DML statements. INSERT VALUES and column
@@ -110,8 +112,9 @@ SET LOCAL overrides. RELEASE keeps changes private until the outer COMMIT.
 See the [savepoint and portal checks](../formal/savepoint_process.py).
 
 A client can cancel a lock wait. Uninterrupted computation still runs to
-completion on the event loop. TLS, branch credentials and the management
-CLI remain separate acceptance targets.
+completion on the event loop. See [scoped credentials](phase-1.md#permissions-and-access)
+and the [local management CLI](../README.md#branch-a-local-database).
+Remote TLS remains a separate acceptance target.
 
 ## Working in the Blood workspace
 
@@ -166,7 +169,7 @@ See [Choosing verification methods and understanding their limits](verification-
 | [Fork order](../.ael/fork_order.k) | Distinguish fork request, publication and parent acknowledgement. | [Two-row interleavings](../formal/ForkOrder.tla). |
 | [Local replay](../.ael/recovery_order.k) | Distinguish surviving log records, sync, publication and acknowledgement. | [Two local batches and repeated restart](../formal/RecoveryOrder.tla), [Blood process tests](../tools/kv-recovery). |
 | [PostgreSQL](../.ael/postgres.k) | Wire sessions, SQL, catalogs, privileges and nine client workflows. | [Direct SQL](../pkg/executor/direct_tests.blood) on local branches and PostgreSQL reference checks. [Local psql and libpq checks](verification-map.md#m6-local-connections) cover a subset of the client matrix. |
-| [Agent workspaces](../.ael/control.k) | Database and branch grants, CLI, API, TTL, request replay and activity. | [Dispatch and expiry](../formal/Admission.tla) and [history window laws](../formal/HistoryWindow.lean). Server checks pending. |
+| [Agent workspaces](../.ael/control.k) | Database and branch grants, CLI, API, TTL, request replay and activity. | [Dispatch and expiry](../formal/Admission.tla) and [history window laws](../formal/HistoryWindow.lean). [Local CLI and API checks](../formal/local_workspace.py) use the administrator socket. |
 | [Key order](../.ael/key_order.k) | Ordered composite keys and null placement. | [Lean framing laws](../formal/KeyOrder.lean) and [PostgreSQL ordering and COPY checks](../formal/postgres/transfer.py). |
 | [Record validation](../.ael/records.k) | Block boundaries, compaction and retention. | [Finite binary example](../formal/records.py) with corrupted and truncated records. |
 | [Branch oracle](../.ael/branch_oracle.k) | Forks, pins, collection and two-sided diffs. | [Full-copy and delta models](../formal/branch_oracle.py) and [native recovery](../formal/branch_process.py). |

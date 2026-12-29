@@ -4,7 +4,7 @@
 
 The goal is to let you use your existing PostgreSQL applications and give an agent a writable database forked from a point in production history. The agent can add columns or delete rows without affecting production. When the work is done, you can inspect the diff and discard the entire branch. To bring changes from a regular fork into production, an administrator must review their effects on production and explicitly approve them.
 
-We are building the initial server, SQL engine, storage, replication, management API and CLI in **Blood**. The goal is a self-hosted database that runs as a single Linux binary. The source is available under the [Functional Source License (FSL-1.1-ALv2)](../LICENSE.md). Today, the [local branchable KV store](branch-kv.md) can run [multiple transactions](transaction-schedules.md#coverage-in-bloods-key-value-layer), and you can [test the demo SQL directly in Blood](verification-map.md#m5-branching-and-ddl). Administrators can connect to `main` with `psql` on the [local server](verification-map.md#m6-local-connections). The rest of this guide describes the Phase 1 specification, including the planned management API and CLI.
+The single Linux **Blood** binary supports [local storage](branch-kv.md), [transactions](transaction-schedules.md#coverage-in-bloods-key-value-layer) and [SQL](verification-map.md#m5-branching-and-ddl). The source is available under the [Functional Source License (FSL-1.1-ALv2)](../LICENSE.md). Local administrators can create branches, edit data, compare results and issue scoped SQL credentials.
 
 See the [implementation milestones](milestones.md) for the development sequence and acceptance criteria at each stage.
 
@@ -16,6 +16,7 @@ See the [implementation milestones](milestones.md) for the development sequence 
 | The local server lacks a free file descriptor to accept a cancellation that arrives during SQL execution | The server replies to the completed Query and handles the pending cancellation before starting the next Query on that connection. | Another connection can still run a read. If the listener is still blocked when that read finishes, that connection's next Query must also wait. If the client closes its sending side with an incomplete next Query, the server rolls back the transaction and releases locks. If the full Query has arrived, the server replies once the listener recovers. |
 | The clock moves backward just after a commit, preventing the next statement in the same Simple Query from starting | The server sends each completed response once, in order, and closes the connection with `FATAL 57P01`. | A transaction for which you received a `COMMIT` response has committed. The server closes without sending `ReadyForQuery`. |
 | You raise the local connection limit | If enough capacity remains for WAL and cancellation, ordinary authentication and SQL execution work from the first connection after capacity returns. | When only the cancellation slot remains, ordinary connections receive `53300`. |
+| All 32 operator slots are occupied | SQL continues without busy polling. | A disconnect lets the next request proceed. |
 | Credentials or the branch expire, or permissions are revoked, while fetching results in batches | The current fetch finishes. The server rejects the next `Execute` or `FETCH` before returning any rows. | The server rechecks queued requests at dispatch, even if the client has already sent them. See [how the requested row count affects the result](pgwire-portals.md#batched-reads-and-loss-of-authorization). |
 | You need an earlier state | By default, ordinary history covers the last 24 hours. Create a named snapshot to keep a point in time longer. | More updates require more storage. Other protections may prevent reclamation even after 24 hours. |
 
@@ -44,19 +45,19 @@ See [administrator commands, budget accounting, blocked approvals, row origins a
 
 ## 1. Give an agent a work branch
 
-This example illustrates the planned local workflow. The initial administrator can operate on every branch in the database. Start the server as the administrator, then run the remaining commands as the administrator in another terminal. The examples omit connection credentials.
+[Configure the socket and credentials](../README.md#branch-a-local-database). Use separate admin shells.
 
 ```sh
-zerolith start
+zerolith start --data-dir "$HOME/.zerolith-local/data"
 ```
 
 ```sh
-psql postgres://localhost:5432/main -c \
+psql -X -w -d main -c \
   "CREATE TABLE items (id bigint PRIMARY KEY, label text NOT NULL);
    CREATE INDEX items_label ON items(label);
    INSERT INTO items VALUES (1, 'base'), (2, 'keep');"
 zerolith branch create trial --from main --ttl 3600
-psql postgres://localhost:5432/trial -c \
+psql -X -w -d trial -c \
   "ALTER TABLE items ADD COLUMN child_only text;
    DELETE FROM items WHERE id = 1;
    UPDATE items SET label = 'child' WHERE id = 2;"
@@ -65,29 +66,89 @@ zerolith branch diff main trial --json
 
 At this point, `main` still contains the two original rows. Only `trial` has the extra column, and only row 2 remains there. The same results must hold after a server restart. This is the first demo we plan to show. **Completing Phase 1 also requires the failure and compatibility tests below.**
 
-### Pagination in the first local management server
-
-The following list, history and diff commands are planned for the first local management server. The current executable accepts only `start`.
-
-#### List branches and snapshots
+### List branches and snapshots
 
 `branch list` and `snapshot list` return one complete JSON result. Name lookups follow the same pages. The CLI discards partial results if any fetch fails.
 
+A successful branch or snapshot creation returns the new `id`, the selected `source_id` and the data version `source_cut`. For a restore, `source_id` identifies the snapshot. For a fork, template or pin, it identifies the branch. A nested branch also records its destination `parent_id` separately. Request lookup and replay preserve these IDs when names are reused.
+
 Scoped `GET /branches` and `GET /snapshots` return increasing IDs. Each page fits in 64 MiB after JSON encoding. Repeat the same optional positive `limit` with the returned `cursor` until the cursor is absent. Start again on 410, including after a database version change or branch expiry changes the list.
 
-#### Inspect committed activity
+### Inspect committed activity
 
 Run `zerolith history --branch-id 3 --limit 10 --json` or `GET /history?branch_id=3&limit=10`. IDs survive retirement and reuse. Omit the branch filter for snapshots. Filter by exact `--agent-id`, `--run-id` or inclusive `--from-version` and `--to-version`. HTTP uses underscores.
 
 `activity` records each committed SQL write transaction once in order. Local `postgres` has no agent or run even with `application_name`. Expiry logs `expire` with a null principal. Reads, rollback, allocations, rejections and retries add nothing. Legacy writes stay unattributed. Receipts outlive activity.
 
-#### Compare and page through changes
+### Compare and page through changes
 
 Run `zerolith branch diff main trial --limit 2 --json` or `GET /diff?left=0&right=3&limit=2`. Pages start on the left. Pin both heads or select versions or Unix seconds with `--left-version`, `--left-at` and their right equivalents. The server pins the base too. A change over the 64 MiB page limit returns 413.
 
 Repeat options with `--cursor TOKEN` or `&cursor=TOKEN`. Each API retains 32 scans of 64 cursors, checks access on every page and excludes later commits. Rescan on 410 after eviction, five idle minutes, restart or event expiry.
 
+### Connect to a historical view
+
+`zerolith branch view trial --at 42 --json`, `--at at:SECONDS`, `zerolith snapshot view save --json` and scoped `GET /view` return a cut and credential-free `target.dbname`. Connect as admin with `psql -d`.
+
+Login pins `history:BRANCH_ID:CUT` or `snapshot:SNAPSHOT_ID:CUT` read-only until disconnect. After retirement or release, Simple Query ends the session. Extended queries reject the old target and allow transaction recovery at Sync. Snapshots survive retirement. Prefix names starting with `branch:`, `history:`, `snapshot:` or `name:` with `name:`.
+
 ### Permissions and access
+
+The local administrator socket accepts `POST /v1/databases/{database}/grants`.
+For example, to grant read access to branch 1 for a single run, send
+
+```json
+{"request_id":"allow-trial","principal":"dev","scope":{"branch_id":1},"rights":["connect","read"],"sql_role":"reader","run_id":"job"}
+```
+
+Specify exactly one of `branch_id` and `snapshot_id`. A snapshot permits only
+`read`, `export` and `manage`. Both `run_id` and the absolute Unix deadline
+`expires_at` are optional. Revoke the returned grant ID with
+`DELETE /v1/databases/{database}/grants/{id}` and a new `request_id`.
+Replaying the original request returns its stored result, even after revocation.
+Use the administrator socket to issue a branch credential. In the example
+below, the administrator has already created `trial` and configured the
+[operator socket](../README.md#branch-a-local-database). Run the commands
+in Bash with `jq`, PostgreSQL 18 and the release binary on `PATH`.
+
+```sh
+grant=$(zerolith access grant --branch trial --principal dev --sql-role writer \
+  --rights connect,read,write --json | jq -r .id)
+private=$(mktemp -d)
+issued=$(zerolith access issue --grant "$grant" --ttl 600 --output "$private/password" --json)
+(
+  umask 077
+  export PGPASSFILE="$private/client.pgpass"
+  export PGUSER=$(jq -r .username <<<"$issued")
+  printf '127.0.0.1:*:*:%s:%s\n' "$PGUSER" "$(cat "$private/password")" > "$PGPASSFILE"
+  PGREQUIREAUTH=scram-sha-256 PGSSLMODE=disable psql -X -w -h 127.0.0.1 -p 5432 \
+    -d "$(jq -r .target.dbname <<<"$issued")" -c 'SELECT * FROM items'
+)
+zerolith access revoke --grant "$grant" --json
+rm "$private/client.pgpass" "$private/password"
+rmdir "$private"
+```
+
+For a customer workspace use `--branch A/staging`. The credential also
+accepts that exact path while it identifies the original branch. To grant
+an independent snapshot use `--snapshot ID --sql-role reader --rights read`.
+The local roles are `reader` for queries, `writer` for queries and DML, and
+`developer` for those operations plus DDL. Each operation also needs the
+corresponding grant right. To use a historical cut, grant `history` and
+`read` in addition to `connect`. Use `--run-id` to attribute a run and
+`--expires-at` for a grant deadline in Unix seconds.
+
+`POST /v1/databases/{database}/credentials` takes `request_id`, `grant_id`,
+`ttl_seconds` and optionally `run_id`. Only the initial response contains
+`password`. The CLI creates a new mode-0600 file and prints only the metadata.
+A retry or outcome lookup cannot recover a lost password. Revoke that
+credential with `zerolith access revoke --credential ID` or
+`DELETE /v1/databases/{database}/credentials/{id}` with a fresh request ID,
+then issue a replacement. Revoking the grant invalidates every derived
+credential. Keep the operator socket and data directory private to the
+administrator. Applications need only the SQL target, username and password.
+
+The broader Phase 1 requirements include the following behavior.
 
 - To hand off the work, an administrator grants the agent connect, read and write permissions on `trial` and the corresponding SQL role. The agent can then obtain time-limited credentials. The password is available only once, at issuance. These credentials cannot connect to `main`.
 - The database is the root of administration. Grant access to branches and named snapshots separately within it. Authorization uses the database ID, the resource kind and immutable ID, and the scope to which the resource belongs.
@@ -102,7 +163,7 @@ See [management API and CLI inputs, outputs and errors](../.ael/control.k).
 
 Under the [customer isolation acceptance criteria](../.ael/branch_scope.k), the application maps each customer ID to the database ID and the production branch's immutable ID. Branch IDs are unique only within a database. Running the database requires no customer registry, organizations, contracts, pricing plans or placement automation. The design trusts database administrators. All branches in a database share commit order, hardware and a recovery unit. The design does not prevent inference from timing or guarantee dedicated performance or fault isolation.
 
-For example, an administrator verifies that the schema and seed data at version 12 of `main` contain no customer information and approves that version for each new customer. The following commands are planned.
+Use the approved template at `main` version 12.
 
 ```sh
 zerolith branch create A --from-template main --at 12
@@ -125,13 +186,60 @@ parent and source IDs. The CLI refuses to resolve names again.
 - **Fork ancestry and authorization scope are independent.** A and B are separate protected production branches. Neither inherits the shared template's permissions or prior history. Later schema changes on `main` leave existing customer branches unchanged. Rolling changes out to all customers at once is outside Phase 1. Regular forks and restores stay within the same scope. You cannot initialize a customer from another customer or from masked data.
 - **Branch names resolve within a parent, and snapshot names resolve within an isolation scope.** For a user authorized only for A, the existence of B must have no effect on listings, counts, errors, statistics, diffs or retry results. Check this property when reusing pooled connections as well.
 - **Protected branches reject deletion and expiry settings while allowing authorized SQL.** The `main` branch is always protected. Administrators can toggle protection on other branches with `branch protect NAME` and `branch unprotect NAME`. Explicitly clear any deadline before enabling protection. Removing protection preserves scope membership and permissions.
-- **Exports and imports cover a single committed version.** Use `zerolith branch export A --at VERSION --output FILE` to export the schema, rows, index definitions, sequence state and masking provenance. The export excludes source permissions, credentials and history. Use `zerolith branch import NAME --input FILE` to validate a trusted export and publish it atomically as the protected `main` of a new database. Imports cannot overwrite an existing database or remove masking.
+- **Live and historical SQL on a protected branch share its turn.** The server checks protection by branch ID before each grant. A named snapshot has independent priority. A protected waiter rejoins the rotation as soon as its lock becomes available, including when a concurrent DROP INDEX switches tables. The server processes cancellation received during a committing Sync before resuming the waiter. A retry that remains blocked leaves the grant available to ready queries, even under continuous Sync traffic. Expired work fails even under sustained protected load, whether queued or waiting on a lock. Cancelling a queued Simple Query returns `57014` and leaves the next Query intact. Cancelling a queued Parse after Flush skips Bind and Execute until Sync. A cancelled, well-formed Simple Query or unnamed Parse still retires the prior unnamed statement.
+- **Exports and imports cover a single committed version.** A portable image excludes source permissions, credentials, other branches, history and WAL. It carries the visible SQL catalog and rows. A new database receives an independent ID and protected `main`.
+
+### Move one committed SQL view
+
+Use the local administrator socket and [private CLI state directory](../README.md#branch-a-local-database).
+Before starting the receiving server, set `ZEROLITH_DATABASES_DIR` to the absolute
+path of a dedicated private directory (mode 0700) outside the server data and
+CLI state directories. The receiving process owns this catalog. The following
+example assumes branch A has a retained head at version 42.
+
+```sh
+zerolith branch export A --at 42 --output view.zpv --json
+# On the receiving operator socket, supply the trusted source receipt's digest.
+zerolith branch import copy --input view.zpv --admin postgres \
+  --sha256 "$TRUSTED_SHA256" --request-id move-copy --json
+```
+
+Obtain the lowercase SHA-256 of the complete file from the authenticated
+export receipt through a trusted channel. Computing it from an untrusted
+file would only attest to those same bytes. The CLI publishes a complete
+0600 file without replacing an existing path. The server returns the
+artifact only on first success. A retry or `zerolith request show ID`
+recovers the export receipt alone. After a lost file delivery, start a
+new export with a fresh request ID.
+
+The import receipt gives the database ID and `data_dir`. Start that database
+with `zerolith start --data-dir "$DATA_DIR" --port 5433` and its own
+`ZEROLITH_ADMIN_FILE`. Use a separate socket path if both servers run at once.
+A single rename publishes the complete database with its receipt. An
+interrupted import may leave a private `.stage-*` directory outside the
+published catalog. Retry the same command and request ID. Reusing an ID
+with different arguments or occupying an existing database name conflicts.
+
+The JSON API accepts `request_id`, `branch_id` and `version` at
+`POST /v1/databases/{database}/exports`. The initial reply adds a
+hex-encoded `artifact` to the receipt. Send `request_id`, `name`,
+`admin`, `sha256` and `artifact` to `POST /v1/imports`. Query
+`GET /v1/requests/{id}` on the receiving operator for an import outcome.
+
+[Release checks](../formal/local_portable.py) exercise the same-UID operator
+and `postgres` administrator. The inline format supports up to 500,000 image
+bytes within the 1 MiB JSON request limit. The [engine checks](../pkg/executor/portable_tests.blood)
+cover rebuilt indexes, durable OID and heap allocation marks and a single
+bounded WAL edit. User-defined sequences, masking provenance and delegated
+management authorization remain open. Only transfer trusted, unmasked images.
 
 Management retries use the database, authenticated principal and request ID to identify the operation. Database creation and imports use the local store, operator and request ID. Database IDs could overlap across tenants in the old format, so the database rejects that format and preserves the original files. Start the new format in an empty storage location.
 
 Local branch checkpoints require a complete `ZBD1` directory log starting at version zero. Recovery rejects missing logs and nonzero origins before changing any files. It checks each decision against the directory at that version. A nested fork or restore can return `Missing` if its source or parent is unavailable or their scopes differ. Restoring a private snapshot at the top level also returns `Missing` while a live branch remains in that scope. A name stays occupied by the same ID until a replacement can be created. A collected fork that supplied a snapshot still needs its own retirement position.
 
 The same leaf name is available under distinct parents, such as `A/staging` and `B/staging`. A duplicate under the same parent conflicts. Customer isolation still requires [end-to-end verification](verification-map.md) of access decisions. Do not rely on it to separate customers until the implementation passes acceptance tests on a real system.
+
+[Admin tests](../formal/local_workspace.py) cover both paths, name reuse and cross-scope refusal. Restricted management access and masked transfer remain open.
 
 ## 2. Concurrent changes
 
@@ -415,6 +523,14 @@ Bind of a surviving SELECT checks the original identity before reporting
 A failed named Bind for SELECT FOR UPDATE leaves NoData on its own portal.
 The unnamed SELECT retains its row descriptor, so Describe in the failed
 transaction reports `25P02`.
+
+The local server has a Zerolith-specific rule for retired targets. PostgreSQL
+has no equivalent branch or named snapshot connection. If an extended Parse,
+Bind, Describe or Execute rejects the target, the server sends `ERROR 3D000`
+and discards requests through Sync. Sync reports `I` or `E`. In `E`, send a fresh
+Parse, Bind and Execute for ROLLBACK. This clears the transaction without
+granting access to a replacement target. Simple Query target rejection still
+ends the connection with `FATAL 57P01`.
 
 After Close on an idle connection or an extended COMMIT or ROLLBACK,
 a Simple Query before Sync returns its own idle ReadyForQuery. This includes

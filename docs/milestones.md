@@ -1,6 +1,6 @@
 # Phase 1 implementation milestones
 
-With **direct SQL execution in M5**, you can change rows and columns independently on parent and child branches, query through indexes and read data after a restart. M6 will make the same operations available through `psql` and the CLI. M8 requires passing [all Phase 1 acceptance procedures](../.ael/phase1.k).
+M5 supports direct SQL. M6 adds local `psql` and CLI access. M8 requires [all acceptance flows](../.ael/phase1.k).
 
 Complete the milestones in order. Independent implementation and verification for M6, M7 and M8 may proceed in parallel. Prioritize dependencies that block other changes and acceptance procedures that have yet to run against the product.
 
@@ -70,7 +70,7 @@ Check off a milestone only after reproducing its acceptance criteria with the Bl
 
   **Acceptance criteria** — Start the server with `zerolith start` on a clean Linux system and load initial data with `psql`. Create branches and inspect diffs through the CLI and management API. Credentials restricted to a work branch must fail to connect to `main`. Both parent and child must retain the correct rows, columns and indexes after restart. Verify [customer isolation](../.ael/branch_scope.k) with identically named work branches, connections after access is revoked, changes to branch protection, exports and imports.
 
-  **Progress** — The [local connection checks](verification-map.md#m6-local-connections) verified administrator access to `main`, initial data loading, waits, disconnects and reading data back after shutdown. Remaining work includes branching and diffs through the management API and CLI, connections restricted to a work branch and comparisons between parent and child after restart.
+  [Connection checks](verification-map.md#m6-local-connections) cover login, SQL waits and disconnects. [Workspace checks](../formal/local_workspace.py) cover local administrator operations, pinned diffs, retries, expiry and recovery of both branches. [Scoped SQL credentials](phase-1.md#permissions-and-access) cover same-name customer workspaces, independent snapshot access and revocation on open sessions. [Local portable views](../formal/local_portable.py) cover unmasked operator transfers, restart, lost replies and overwrite refusal. Masking and restricted management remain open.
 
 ## Failure handling and Phase 1 acceptance
 
