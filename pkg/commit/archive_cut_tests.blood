@@ -1,0 +1,93 @@
+namespace commit
+
+// Take the extent from the worker's copy, independent of the live journal.
+priv fn cut_proof(cut: ArchiveCut, log: u64, token: u8) -> Lineage
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read("${cut.path}/log2-$log/wal.v2")?
+    Lineage { base: [1; 32], candidate: [token; 32], pending: .Some([4; 32]),
+        origin: .Some((cut.manifest, bytes.len(), std.crypto.sha256(bytes))) }
+}
+
+@tag("native")
+test "archive cut accepts an outstanding worker and exact retry across writer advances" {
+    for advance in 0..3 {
+        provide { std.sim.SimDisk, std.sys.SimFs, Silent } {
+            std.sys.Fs.make_dir_all("data")?
+            let journal = test_journal(.Create)?
+            defer Journal.close(move journal)
+            journal.append([7])?
+            let cut = journal.pin_archive()?
+            let proof = cut_proof(cut, 0, 2)?
+            if advance > 0 { journal.append([8])? }
+            if advance == 2 { journal.rotate([block(1, 8)])? }
+            let path = if advance == 2 { "data/log2-1/lineage.v3" } else { "data/log2-0/lineage.v3" }
+            journal.record_archive(cut, proof)?
+            let saved = std.sys.Fs.read(path)?
+            journal.record_archive(cut, proof)?
+            assert std.sys.Fs.read(path)? == saved
+            assert ArchiveCut.close(move cut)
+            let retry = journal.pin_archive()?
+            let prior = retry.previous ?? fail Error.Corrupt
+            assert prior.base == proof.base && prior.candidate == proof.candidate && prior.pending == proof.pending
+            assert ArchiveCut.close(move retry)
+        }
+    }
+}
+
+@tag("native")
+test "archive cut close revokes every clone even when the same bytes are pinned again" {
+    provide { std.sim.SimDisk, std.sys.SimFs, Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let journal = test_journal(.Create)?
+        defer Journal.close(move journal)
+        journal.append([7])?
+        let cut = journal.pin_archive()?
+        let proof = cut_proof(cut, 0, 2)?
+        assert ArchiveCut.close(cut.clone())
+        assert (try { journal.record_archive(cut, proof)?; false } catch { Error.Invalid => true, _ => ? })
+        assert !std.sys.Fs.exists("data/log2-0/lineage.v3")?
+        let retry = journal.pin_archive()?
+        assert cut_proof(retry, 0, 2)? == proof
+        assert (try { journal.record_archive(cut, proof)?; false } catch { Error.Invalid => true, _ => ? })
+        assert !std.sys.Fs.exists("data/log2-0/lineage.v3")?
+        journal.record_archive(retry, proof)?
+        assert ArchiveCut.close(move retry)
+    }
+}
+
+priv fn superseded_cut(rotated: bool) needs { std.sys.Fs, Events } fails { std.sys.IoError, Error } {
+    std.sys.Fs.make_dir_all("data")?
+    let journal = test_journal(.Create)?
+    defer Journal.close(move journal)
+    journal.append([7])?
+    let old = journal.pin_archive()?
+    let delayed = cut_proof(old, 0, 2)?
+    assert ArchiveCut.close(old.clone())
+    journal.append([8])?
+    if rotated { journal.rotate([block(1, 8)])? }
+    let generation = if rotated { 1u64 } else { 0u64 }
+    let current = journal.pin_archive()?
+    let proof = cut_proof(current, generation, 3)?
+    journal.record_archive(current, proof)?
+    let path = "data/log2-$generation/lineage.v3"
+    let saved = std.sys.Fs.read(path)?
+    let refused = try { journal.record_archive(old, delayed)?; false } catch { Error.Invalid => true, _ => ? }
+    assert std.sys.Fs.read(path)? == saved
+    assert refused
+    assert ArchiveCut.close(move current)
+    assert (try { journal.record_archive(old, delayed)?; false } catch { Error.Invalid => true, _ => ? })
+    assert std.sys.Fs.read(path)? == saved
+    let retry = journal.pin_archive()?
+    assert retry.previous == .Some(proof)
+    assert ArchiveCut.close(move retry)
+}
+
+@tag("native")
+test "archive cut cannot replace a newer receipt on the same log" {
+    provide { std.sim.SimDisk, std.sys.SimFs, Silent } { superseded_cut(false)? }
+}
+
+@tag("native")
+test "archive cut cannot replace a newer receipt after rotation" {
+    provide { std.sim.SimDisk, std.sys.SimFs, Silent } { superseded_cut(true)? }
+}
