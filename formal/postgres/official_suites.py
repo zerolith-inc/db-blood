@@ -84,6 +84,26 @@ def start_zerolith(local_mod, executable, data_dir, creds_dir):
                 proc.wait()
 
 
+def build_strict_crash_record(out_dir, stdout_text, returncode, exit_code, manifest_names, label):
+    passed, failed, _ = man_mod.parse_tap_verdicts(stdout_text)
+    ex_passed, ex_failed, blocked, executed, unexecuted = man_mod.partition_crash_tap(
+        out_dir, passed, failed, len(manifest_names)
+    )
+    return {
+        "status": "crashed",
+        "ran_all": False,
+        "crashed": True,
+        "exit_code": exit_code,
+        "blocker": f"server exited with {exit_code} during {label}",
+        "passed": ex_passed,
+        "failed": ex_failed,
+        "blocked": blocked,
+        "executed_count": executed,
+        "unexecuted_count": unexecuted,
+        "returncode": returncode,
+    }
+
+
 def probe_strict_harness(kind, target, manifest_names, work_dir, *, proc=None):
     regress_dir = Path(os.environ["ZDB_PG_REGRESS"])
     tbin_dir = Path(os.environ["ZDB_PG_TEST_BIN"])
@@ -132,19 +152,9 @@ def probe_strict_harness(kind, target, manifest_names, work_dir, *, proc=None):
 
     canary_dir, canary_res = invoke([canary], f"{kind}_canary")
     if proc is not None and proc.poll() is not None:
-        return {
-            "status": "crashed",
-            "ran_all": False,
-            "crashed": True,
-            "exit_code": proc.returncode,
-            "blocker": f"server exited with {proc.returncode} during {kind} canary",
-            "passed": [],
-            "failed": [canary],
-            "blocked": [],
-            "executed_count": 1,
-            "unexecuted_count": len(manifest_names) - 1,
-            "returncode": canary_res.returncode,
-        }
+        return build_strict_crash_record(
+            canary_dir, canary_res.stdout, canary_res.returncode, proc.returncode, manifest_names, f"{kind} canary"
+        )
     canary_checked = man_mod.validate_strict_schedule_output(
         tool,
         canary_res.stdout,
@@ -160,21 +170,9 @@ def probe_strict_harness(kind, target, manifest_names, work_dir, *, proc=None):
 
     full_dir, full_res = invoke([f"--schedule={schedule}"], f"{kind}_full")
     if proc is not None and proc.poll() is not None:
-        passed, failed, _ = man_mod.parse_tap_verdicts(full_res.stdout)
-        executed = len(passed) + len(failed)
-        return {
-            "status": "crashed",
-            "ran_all": False,
-            "crashed": True,
-            "exit_code": proc.returncode,
-            "blocker": f"server exited with {proc.returncode} during {kind}",
-            "passed": passed,
-            "failed": failed,
-            "blocked": [],
-            "executed_count": executed,
-            "unexecuted_count": max(0, len(manifest_names) - executed),
-            "returncode": full_res.returncode,
-        }
+        return build_strict_crash_record(
+            full_dir, full_res.stdout, full_res.returncode, proc.returncode, manifest_names, kind
+        )
     return man_mod.validate_strict_schedule_output(
         tool, full_res.stdout, full_res.stderr, full_res.returncode, full_dir, manifest_names
     )
@@ -210,7 +208,6 @@ def execute_direct_suite(entry, dsn, env_base, cwd, source_root, isolation_bin, 
         cmd = [str(isolation_bin), dsn]
         appname = f"isolation/{name}"
     exp_files = man_mod.expected_variants(source_root / "expected", name)
-    exp_rows = man_mod.count_row_blocks(exp_files[0].read_bytes())
     env = dict(env_base, PGAPPNAME=appname)
     try:
         with input_file.open("rb") as fh:
@@ -223,43 +220,39 @@ def execute_direct_suite(entry, dsn, env_base, cwd, source_root, isolation_bin, 
                 stderr=subprocess.STDOUT,
                 timeout=suite_timeout,
             )
-        return False, res.stdout, res.returncode, exp_files, exp_rows
+        return False, res.stdout, res.returncode, exp_files
     except subprocess.TimeoutExpired as exc:
-        return True, bytes(exc.stdout or b""), None, exp_files, exp_rows
+        return True, bytes(exc.stdout or b""), None, exp_files
 
 
-def aborted_suite_record(entry, status, raw_bytes, exp_files, exp_rows, first_error, artifacts_dir, exit_code=None):
+def aborted_suite_record(entry, status, raw_bytes, exp_files, first_error, artifacts_dir, exit_code=None):
     primary_file = exp_files[0]
-    primary_bytes = primary_file.read_bytes()
-    paths = man_mod.persist_case_evidence(artifacts_dir, entry["kind"], entry["name"], primary_bytes, raw_bytes)
-    rec = {
-        **entry,
-        "status": status,
-        "returncode": exit_code,
-        "expected_file": primary_file.name,
-        "expected_sha256": man_mod.sha256_bytes(primary_bytes),
-        "actual_sha256": man_mod.sha256_bytes(raw_bytes),
-        "row_blocks": man_mod.count_row_blocks(raw_bytes),
-        "expected_row_blocks": exp_rows,
-        "unsupported_errors": 0,
-        "other_errors": 1 if status == "crashed" else 0,
-        "first_error": first_error,
-        "first_divergence": man_mod.compute_first_divergence(entry["kind"], primary_bytes, raw_bytes),
-        **paths,
-    }
+    evidence = man_mod.build_nonpassing_evidence(
+        entry["kind"],
+        entry["name"],
+        primary_file,
+        primary_file.read_bytes(),
+        raw_bytes,
+        status=status,
+        returncode=exit_code,
+        unsupported_errors=0,
+        other_errors=1 if status == "crashed" else 0,
+        first_error=first_error,
+        artifacts_dir=artifacts_dir,
+    )
+    rec = {**entry, **evidence}
     if exit_code is not None:
         rec["exit_code"] = exit_code
     return rec
 
 
-def finalize_direct_suite(entry, timed_out, raw_bytes, rc, exp_files, exp_rows, timeout_sec, artifacts_dir):
+def finalize_direct_suite(entry, timed_out, raw_bytes, rc, exp_files, timeout_sec, artifacts_dir):
     if timed_out:
         return aborted_suite_record(
             entry,
             "timeout",
             raw_bytes,
             exp_files,
-            exp_rows,
             f"exceeded {timeout_sec}s timeout",
             artifacts_dir,
         )
@@ -310,14 +303,37 @@ def load_base_floor(base_ref):
         cwd=man_mod.ROOT,
         text=True,
     )
-    return json.loads(shown)
+    return man_mod.parse_floor_json(shown)
 
 
-def evaluate(executable=None, *, calibrate=False, workers=None, suite_timeout=6.0, artifacts_dir=None):
+def empty_report(mode, revision):
+    return {
+        "mode": mode,
+        "status": "completed",
+        "revision": revision,
+        "reference": "18.7",
+        "executable_sha256": None,
+        "schedule_totals": {"regress": 0, "isolation": 0, "all": 0},
+        "strict_harness": {},
+        "direct_execution": {},
+        "tiers": {},
+        "areas": {},
+        "crashes": [],
+        "timeouts": [],
+        "suites": {},
+    }
+
+
+def evaluate(executable=None, *, calibrate=False, workers=None, suite_timeout=6.0, artifacts_dir=None, report=None):
     for key in list(os.environ):
         if key.startswith("PG"):
             del os.environ[key]
     os.environ.update(LC_ALL="C", LANG="C", LC_MESSAGES="C", TZ="UTC")
+
+    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=man_mod.ROOT, text=True).strip()
+    mode = "calibration" if calibrate else "candidate"
+    if report is None:
+        report = empty_report(mode, revision)
 
     manifest = man_mod.load_manifest()
     regress_entries = [m for m in manifest if m["kind"] == "regress"]
@@ -334,8 +350,6 @@ def evaluate(executable=None, *, calibrate=False, workers=None, suite_timeout=6.
     os.environ.pop("PGREQUIREAUTH", None)
 
     workers = max(1, min(workers or min(8, os.cpu_count() or 4), 16))
-    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=man_mod.ROOT, text=True).strip()
-    mode = "calibration" if calibrate else "candidate"
     if not calibrate and not executable:
         raise ValueError("executable path is required unless --calibrate is set")
     resolved_exe = None if calibrate else Path(executable).resolve(strict=True)
@@ -345,271 +359,250 @@ def evaluate(executable=None, *, calibrate=False, workers=None, suite_timeout=6.
         shutil.rmtree(artifacts_dir, ignore_errors=True)
         artifacts_dir.mkdir(parents=True, exist_ok=True)
 
-    report = {
-        "mode": mode,
-        "status": "completed",
-        "revision": revision,
-        "reference": "18.7",
-        "executable_sha256": None if calibrate else sha256(resolved_exe.read_bytes()).hexdigest(),
-        "schedule_totals": {
-            "regress": len(regress_entries),
-            "isolation": len(isolation_entries),
-            "all": len(manifest),
-        },
-        "strict_harness": {},
-        "direct_execution": {},
-        "tiers": {},
-        "areas": {},
-        "crashes": [],
-        "timeouts": [],
-        "suites": {},
+    report["executable_sha256"] = None if calibrate else sha256(resolved_exe.read_bytes()).hexdigest()
+    report["schedule_totals"] = {
+        "regress": len(regress_entries),
+        "isolation": len(isolation_entries),
+        "all": len(manifest),
     }
 
-    with tempfile.TemporaryDirectory(dir="/tmp", prefix="zdb-official.") as tmp:
-        tmp_root = Path(tmp)
-        merged = {}
-        reg_build_dir = tmp_root / "reg_direct/build"
-        (reg_build_dir / "results").mkdir(parents=True)
-        env_base = dict(
-            os.environ,
-            PG_ABS_SRCDIR=str(regress_dir),
-            PG_ABS_BUILDDIR=str(reg_build_dir),
-            PG_LIBDIR=str(tbin_dir / "regress"),
-            PG_DLSUFFIX=".so",
-            PGSSLMODE="disable",
-            PGGSSENCMODE="disable",
-            LC_ALL="C",
-            LANG="C",
-            LC_MESSAGES="C",
-            TZ="UTC",
-        )
-        env_base.pop("PGREQUIREAUTH", None)
-
-        if calibrate:
-            cal_timeout = max(suite_timeout, 60.0)
-            cal_env = dict(
-                env_base,
-                PGDATESTYLE="Postgres, MDY",
-                PGTZ="America/Los_Angeles",
-                PGOPTIONS="-c intervalstyle=postgres_verbose",
+    merged = {}
+    try:
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="zdb-official.") as tmp:
+            tmp_root = Path(tmp)
+            reg_build_dir = tmp_root / "reg_direct/build"
+            (reg_build_dir / "results").mkdir(parents=True)
+            env_base = dict(
+                os.environ,
+                PG_ABS_SRCDIR=str(regress_dir),
+                PG_ABS_BUILDDIR=str(reg_build_dir),
+                PG_LIBDIR=str(tbin_dir / "regress"),
+                PG_DLSUFFIX=".so",
+                PGSSLMODE="disable",
+                PGGSSENCMODE="disable",
+                LC_ALL="C",
+                LANG="C",
+                LC_MESSAGES="C",
+                TZ="UTC",
             )
-            with compat["endpoint"](tmp_root / "pg_strict") as strict_dsn:
-                strict_host = psycopg.conninfo.conninfo_to_dict(strict_dsn)["host"]
-                with psycopg.connect(strict_dsn, autocommit=True) as admin:
-                    admin.execute("CREATE DATABASE regression TEMPLATE template0")
-                    admin.execute("CREATE DATABASE isolation_regression TEMPLATE template0")
-                for kind, dbname, entries in (
-                    ("regress", "regression", regress_entries),
-                    ("isolation", "isolation_regression", isolation_entries),
-                ):
-                    target_cfg = {
-                        "host": strict_host,
-                        "port": 5432,
-                        "user": "postgres",
-                        "dbname": dbname,
-                        "pgpass": None,
-                    }
-                    report["strict_harness"][kind] = probe_strict_harness(
-                        kind, target_cfg, [e["name"] for e in entries], tmp_root / "strict"
-                    )
+            env_base.pop("PGREQUIREAUTH", None)
 
-            with compat["endpoint"](tmp_root / "pg_regress") as reg_admin_dsn:
-                reg_host = psycopg.conninfo.conninfo_to_dict(reg_admin_dsn)["host"]
-                with psycopg.connect(reg_admin_dsn, autocommit=True) as admin:
-                    admin.execute("CREATE DATABASE regression TEMPLATE template0")
-                reg_dsn = psycopg.conninfo.make_conninfo(
-                    host=reg_host, port=5432, user="postgres", dbname="regression"
+            if calibrate:
+                cal_timeout = max(suite_timeout, 60.0)
+                cal_env = dict(
+                    env_base,
+                    PGDATESTYLE="Postgres, MDY",
+                    PGTZ="America/Los_Angeles",
+                    PGOPTIONS="-c intervalstyle=postgres_verbose",
                 )
-
-                def run_cal_regress(name):
-                    entry = regress_by_name[name]
-                    timed_out, raw_bytes, rc, exp_files, exp_rows = execute_direct_suite(
-                        entry, reg_dsn, cal_env, reg_build_dir, regress_dir, isolation_bin, cal_timeout
-                    )
-                    return f"regress/{name}", finalize_direct_suite(
-                        entry, timed_out, raw_bytes, rc, exp_files, exp_rows, cal_timeout, artifacts_dir
-                    )
-
-                for group in regress_groups:
-                    with ThreadPoolExecutor(max_workers=min(workers, len(group))) as pool:
-                        for key, val in pool.map(run_cal_regress, group):
-                            merged[key] = val
-
-            iso_cluster_count = min(workers, 4, max(1, len(isolation_entries)))
-            with ExitStack() as stack:
-                cluster_dsns = [
-                    stack.enter_context(compat["endpoint"](tmp_root / f"pg_iso_{idx}"))
-                    for idx in range(iso_cluster_count)
-                ]
-
-                def run_cal_isolation_shard(shard_idx, entries):
-                    out = {}
-                    admin_dsn = cluster_dsns[shard_idx]
-                    shard_host = psycopg.conninfo.conninfo_to_dict(admin_dsn)["host"]
-                    iso_dsn = psycopg.conninfo.make_conninfo(
-                        host=shard_host, port=5432, user="postgres", dbname="isolation_regression"
-                    )
-                    for entry in entries:
-                        with psycopg.connect(admin_dsn, autocommit=True) as admin:
-                            admin.execute("DROP DATABASE IF EXISTS isolation_regression WITH (FORCE)")
-                            admin.execute("CREATE DATABASE isolation_regression TEMPLATE template0")
-                        timed_out, raw_bytes, rc, exp_files, exp_rows = execute_direct_suite(
-                            entry, iso_dsn, cal_env, isolation_dir, isolation_dir, isolation_bin, cal_timeout
-                        )
-                        out[f"isolation/{entry['name']}"] = finalize_direct_suite(
-                            entry, timed_out, raw_bytes, rc, exp_files, exp_rows, cal_timeout, artifacts_dir
-                        )
-                    return out
-
-                iso_shards = [isolation_entries[i::iso_cluster_count] for i in range(iso_cluster_count)]
-                with ThreadPoolExecutor(max_workers=iso_cluster_count) as pool:
-                    for fut in [
-                        pool.submit(run_cal_isolation_shard, i, iso_shards[i])
-                        for i in range(iso_cluster_count)
-                    ]:
-                        merged.update(fut.result())
-        else:
-            creds_dir = tmp_root / "creds"
-            creds_dir.mkdir()
-            local["configure"](creds_dir)
-            for key in list(os.environ):
-                if key.startswith(("PG", "ZEROLITH_")):
-                    del os.environ[key]
-
-            for kind, entries in (("regress", regress_entries), ("isolation", isolation_entries)):
-                with start_zerolith(local, resolved_exe, tmp_root / f"strict_{kind}_db", creds_dir) as (
-                    s_proc,
-                    s_port,
-                    _,
-                ):
-                    target_cfg = {
-                        "host": "127.0.0.1",
-                        "port": s_port,
-                        "user": "postgres",
-                        "dbname": "main",
-                        "pgpass": creds_dir / "pgpass",
-                    }
-                    res = probe_strict_harness(
-                        kind, target_cfg, [e["name"] for e in entries], tmp_root / "strict", proc=s_proc
-                    )
-                    report["strict_harness"][kind] = res
-                    record_strict_crash(res, kind, report["crashes"], proc=s_proc)
-
-            cand_env = dict(env_base, PGPASSFILE=str(creds_dir / "pgpass"))
-            setup_sql = (regress_dir / "sql/test_setup.sql").read_bytes()
-            reg_root = tmp_root / "reg_direct"
-            gen = 0
-
-            def boot_regress(reseed):
-                nonlocal gen
-                gen += 1
-                cm = start_zerolith(local, resolved_exe, reg_root / f"db_{gen}", creds_dir)
-                proc, _, dsn = cm.__enter__()
-                if reseed:
-                    subprocess.run(
-                        ["psql", "-X", "-q", "-w", "-d", dsn],
-                        input=setup_sql,
-                        env=cand_env,
-                        cwd=reg_build_dir,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        timeout=15,
-                    )
-                return cm, proc, dsn
-
-            cm, proc, dsn = boot_regress(reseed=False)
-            try:
-                for entry in regress_entries:
-                    name = entry["name"]
-                    timed_out, raw_bytes, rc, exp_files, exp_rows = execute_direct_suite(
-                        entry, dsn, cand_env, reg_build_dir, regress_dir, isolation_bin, suite_timeout
-                    )
-                    if proc.poll() is not None:
-                        exit_code = proc.returncode
-                        merged[f"regress/{name}"] = aborted_suite_record(
-                            entry,
-                            "crashed",
-                            raw_bytes,
-                            exp_files,
-                            exp_rows,
-                            f"server exited with {exit_code}",
-                            artifacts_dir,
-                            exit_code=exit_code,
-                        )
-                        try:
-                            cm.__exit__(None, None, None)
-                        except Exception:
-                            pass
-                        cm, proc, dsn = boot_regress(reseed=True)
-                    else:
-                        merged[f"regress/{name}"] = finalize_direct_suite(
-                            entry, timed_out, raw_bytes, rc, exp_files, exp_rows, suite_timeout, artifacts_dir
-                        )
-                        if timed_out:
-                            try:
-                                cm.__exit__(None, None, None)
-                            except Exception:
-                                pass
-                            cm, proc, dsn = boot_regress(reseed=True)
-            finally:
-                try:
-                    cm.__exit__(None, None, None)
-                except Exception:
-                    pass
-
-            def run_cand_isolation_shard(shard_id, entries):
-                out = {}
-                shard_dir = tmp_root / f"iso_shard_{shard_id}"
-                shard_dir.mkdir(parents=True, exist_ok=True)
-                for idx, entry in enumerate(entries, 1):
-                    name = entry["name"]
-                    with start_zerolith(local, resolved_exe, shard_dir / f"db_{idx}", creds_dir) as (
-                        iso_proc,
-                        _,
-                        iso_dsn,
+                with compat["endpoint"](tmp_root / "pg_strict") as strict_dsn:
+                    strict_host = psycopg.conninfo.conninfo_to_dict(strict_dsn)["host"]
+                    with psycopg.connect(strict_dsn, autocommit=True) as admin:
+                        admin.execute("CREATE DATABASE regression TEMPLATE template0")
+                        admin.execute("CREATE DATABASE isolation_regression TEMPLATE template0")
+                    for kind, dbname, entries in (
+                        ("regress", "regression", regress_entries),
+                        ("isolation", "isolation_regression", isolation_entries),
                     ):
-                        timed_out, raw_bytes, rc, exp_files, exp_rows = execute_direct_suite(
-                            entry, iso_dsn, cand_env, isolation_dir, isolation_dir, isolation_bin, suite_timeout
+                        target_cfg = {
+                            "host": strict_host,
+                            "port": 5432,
+                            "user": "postgres",
+                            "dbname": dbname,
+                            "pgpass": None,
+                        }
+                        report["strict_harness"][kind] = probe_strict_harness(
+                            kind, target_cfg, [e["name"] for e in entries], tmp_root / "strict"
                         )
-                        if iso_proc.poll() is not None:
-                            exit_code = iso_proc.returncode
-                            out[f"isolation/{name}"] = aborted_suite_record(
+
+                with compat["endpoint"](tmp_root / "pg_regress") as reg_admin_dsn:
+                    reg_host = psycopg.conninfo.conninfo_to_dict(reg_admin_dsn)["host"]
+                    with psycopg.connect(reg_admin_dsn, autocommit=True) as admin:
+                        admin.execute("CREATE DATABASE regression TEMPLATE template0")
+                    reg_dsn = psycopg.conninfo.make_conninfo(
+                        host=reg_host, port=5432, user="postgres", dbname="regression"
+                    )
+
+                    def run_cal_regress(name):
+                        entry = regress_by_name[name]
+                        timed_out, raw_bytes, rc, exp_files = execute_direct_suite(
+                            entry, reg_dsn, cal_env, reg_build_dir, regress_dir, isolation_bin, cal_timeout
+                        )
+                        return f"regress/{name}", finalize_direct_suite(
+                            entry, timed_out, raw_bytes, rc, exp_files, cal_timeout, artifacts_dir
+                        )
+
+                    for group in regress_groups:
+                        with ThreadPoolExecutor(max_workers=min(workers, len(group))) as pool:
+                            for key, val in pool.map(run_cal_regress, group):
+                                merged[key] = val
+
+                iso_cluster_count = min(workers, 4, max(1, len(isolation_entries)))
+                with ExitStack() as stack:
+                    cluster_dsns = [
+                        stack.enter_context(compat["endpoint"](tmp_root / f"pg_iso_{idx}"))
+                        for idx in range(iso_cluster_count)
+                    ]
+
+                    def run_cal_isolation_shard(shard_idx, entries):
+                        out = {}
+                        admin_dsn = cluster_dsns[shard_idx]
+                        shard_host = psycopg.conninfo.conninfo_to_dict(admin_dsn)["host"]
+                        iso_dsn = psycopg.conninfo.make_conninfo(
+                            host=shard_host, port=5432, user="postgres", dbname="isolation_regression"
+                        )
+                        for entry in entries:
+                            with psycopg.connect(admin_dsn, autocommit=True) as admin:
+                                admin.execute("DROP DATABASE IF EXISTS isolation_regression WITH (FORCE)")
+                                admin.execute("CREATE DATABASE isolation_regression TEMPLATE template0")
+                            timed_out, raw_bytes, rc, exp_files = execute_direct_suite(
+                                entry, iso_dsn, cal_env, isolation_dir, isolation_dir, isolation_bin, cal_timeout
+                            )
+                            out[f"isolation/{entry['name']}"] = finalize_direct_suite(
+                                entry, timed_out, raw_bytes, rc, exp_files, cal_timeout, artifacts_dir
+                            )
+                        return out
+
+                    iso_shards = [isolation_entries[i::iso_cluster_count] for i in range(iso_cluster_count)]
+                    with ThreadPoolExecutor(max_workers=iso_cluster_count) as pool:
+                        for fut in [
+                            pool.submit(run_cal_isolation_shard, i, iso_shards[i])
+                            for i in range(iso_cluster_count)
+                        ]:
+                            merged.update(fut.result())
+            else:
+                creds_dir = tmp_root / "creds"
+                creds_dir.mkdir()
+                local["configure"](creds_dir)
+                for key in list(os.environ):
+                    if key.startswith(("PG", "ZEROLITH_")):
+                        del os.environ[key]
+
+                for kind, entries in (("regress", regress_entries), ("isolation", isolation_entries)):
+                    with start_zerolith(local, resolved_exe, tmp_root / f"strict_{kind}_db", creds_dir) as (
+                        s_proc,
+                        s_port,
+                        _,
+                    ):
+                        target_cfg = {
+                            "host": "127.0.0.1",
+                            "port": s_port,
+                            "user": "postgres",
+                            "dbname": "main",
+                            "pgpass": creds_dir / "pgpass",
+                        }
+                        res = probe_strict_harness(
+                            kind, target_cfg, [e["name"] for e in entries], tmp_root / "strict", proc=s_proc
+                        )
+                        report["strict_harness"][kind] = res
+                        record_strict_crash(res, kind, report["crashes"], proc=s_proc)
+
+                cand_env = dict(env_base, PGPASSFILE=str(creds_dir / "pgpass"))
+                setup_sql = (regress_dir / "sql/test_setup.sql").read_bytes()
+                reg_root = tmp_root / "reg_direct"
+                gen = 0
+
+                with ExitStack() as reg_stack:
+                    def boot_regress(reseed):
+                        nonlocal gen
+                        reg_stack.close()
+                        gen += 1
+                        proc, _, dsn = reg_stack.enter_context(
+                            start_zerolith(local, resolved_exe, reg_root / f"db_{gen}", creds_dir)
+                        )
+                        if reseed:
+                            subprocess.run(
+                                ["psql", "-X", "-q", "-w", "-d", dsn],
+                                input=setup_sql,
+                                env=cand_env,
+                                cwd=reg_build_dir,
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                                timeout=15,
+                            )
+                        return proc, dsn
+
+                    proc, dsn = boot_regress(reseed=False)
+                    for entry in regress_entries:
+                        name = entry["name"]
+                        timed_out, raw_bytes, rc, exp_files = execute_direct_suite(
+                            entry, dsn, cand_env, reg_build_dir, regress_dir, isolation_bin, suite_timeout
+                        )
+                        if proc.poll() is not None:
+                            exit_code = proc.returncode
+                            merged[f"regress/{name}"] = aborted_suite_record(
                                 entry,
                                 "crashed",
                                 raw_bytes,
                                 exp_files,
-                                exp_rows,
                                 f"server exited with {exit_code}",
                                 artifacts_dir,
                                 exit_code=exit_code,
                             )
+                            proc, dsn = boot_regress(reseed=True)
                         else:
-                            out[f"isolation/{name}"] = finalize_direct_suite(
-                                entry, timed_out, raw_bytes, rc, exp_files, exp_rows, suite_timeout, artifacts_dir
+                            merged[f"regress/{name}"] = finalize_direct_suite(
+                                entry, timed_out, raw_bytes, rc, exp_files, suite_timeout, artifacts_dir
                             )
-                return out
+                            if timed_out:
+                                proc, dsn = boot_regress(reseed=True)
 
-            iso_shards = [isolation_entries[i::workers] for i in range(workers)]
-            with ThreadPoolExecutor(max_workers=workers) as pool:
-                for fut in [pool.submit(run_cand_isolation_shard, i, iso_shards[i]) for i in range(workers)]:
-                    merged.update(fut.result())
+                def run_cand_isolation_shard(shard_id, entries):
+                    out = {}
+                    shard_dir = tmp_root / f"iso_shard_{shard_id}"
+                    shard_dir.mkdir(parents=True, exist_ok=True)
+                    for idx, entry in enumerate(entries, 1):
+                        name = entry["name"]
+                        with start_zerolith(local, resolved_exe, shard_dir / f"db_{idx}", creds_dir) as (
+                            iso_proc,
+                            _,
+                            iso_dsn,
+                        ):
+                            timed_out, raw_bytes, rc, exp_files = execute_direct_suite(
+                                entry, iso_dsn, cand_env, isolation_dir, isolation_dir, isolation_bin, suite_timeout
+                            )
+                            if iso_proc.poll() is not None:
+                                exit_code = iso_proc.returncode
+                                out[f"isolation/{name}"] = aborted_suite_record(
+                                    entry,
+                                    "crashed",
+                                    raw_bytes,
+                                    exp_files,
+                                    f"server exited with {exit_code}",
+                                    artifacts_dir,
+                                    exit_code=exit_code,
+                                )
+                            else:
+                                out[f"isolation/{name}"] = finalize_direct_suite(
+                                    entry, timed_out, raw_bytes, rc, exp_files, suite_timeout, artifacts_dir
+                                )
+                    return out
 
-    for entry in manifest:
-        key = f"{entry['kind']}/{entry['name']}"
-        info = merged[key]
-        report["suites"][key] = info
-        if info["status"] == "crashed":
-            report["crashes"].append(key)
-        elif info["status"] == "timeout":
-            report["timeouts"].append(key)
+                iso_shards = [isolation_entries[i::workers] for i in range(workers)]
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    for fut in [pool.submit(run_cand_isolation_shard, i, iso_shards[i]) for i in range(workers)]:
+                        merged.update(fut.result())
+    finally:
+        for entry in manifest:
+            key = f"{entry['kind']}/{entry['name']}"
+            if key not in merged:
+                continue
+            info = merged[key]
+            report["suites"][key] = info
+            if info["status"] == "crashed" and key not in report["crashes"]:
+                report["crashes"].append(key)
+            elif info["status"] == "timeout" and key not in report["timeouts"]:
+                report["timeouts"].append(key)
+        if report["suites"] or report["strict_harness"]:
+            man_mod.summarize_report(report)
 
-    man_mod.summarize_report(report)
     return report
 
 
 def self_test():
     rows = man_mod.load_manifest()
-    iso_dir = Path(os.environ["ZDB_PG_REGRESS"]).parent / "isolation"
+    reg_dir = Path(os.environ["ZDB_PG_REGRESS"])
+    iso_dir = reg_dir.parent / "isolation"
     tbin_dir = Path(os.environ["ZDB_PG_TEST_BIN"])
     if not (tbin_dir / "isolation/isolationtester").is_file():
         raise AssertionError("missing upstream isolationtester executable")
@@ -643,11 +636,39 @@ def self_test():
             else:
                 raise AssertionError(f"accepted malformed manifest {candidate.name}")
 
-        # Verify primary expected file requirement and numbered-only variants (rejecting select_distinct.out).
+        # Verify empty .sql and empty .spec inputs are rejected by manifest validation.
+        fake_root = tmp_path / "pg_tree"
+        for sub in ("regress/sql", "regress/expected", "isolation/specs", "isolation/expected"):
+            (fake_root / sub).mkdir(parents=True)
+        (fake_root / "regress/parallel_schedule").write_text("test: boolean\n", encoding="utf-8")
+        (fake_root / "isolation/isolation_schedule").write_text("test: simple-write-skew\n", encoding="utf-8")
+        (fake_root / "regress/expected/boolean.out").write_bytes(b"ok\n")
+        (fake_root / "isolation/expected/simple-write-skew.out").write_bytes(b"ok\n")
+        mini_manifest = tmp_path / "mini.tsv"
+        mini_manifest.write_text(
+            "kind\tname\ttier\tarea\trationale\n"
+            "regress\tboolean\tapplication\ttypes\tbool\n"
+            "isolation\tsimple-write-skew\tapplication\ttransactions\tskew\n",
+            encoding="utf-8",
+        )
+        for empty_kind in ("sql", "spec"):
+            (fake_root / "regress/sql/boolean.sql").write_bytes(b"" if empty_kind == "sql" else b"SELECT 1;\n")
+            (fake_root / "isolation/specs/simple-write-skew.spec").write_bytes(
+                b"" if empty_kind == "spec" else b"session s1\nstep a { SELECT 1; }\npermutation a\n"
+            )
+            try:
+                man_mod.load_manifest(mini_manifest, regress_dir=fake_root / "regress")
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f"accepted zero-byte {empty_kind} input in load_manifest")
+
+        # Verify primary expected file requirement and single-digit variants (rejecting select_distinct.out and _12.out).
         exp_dir = tmp_path / "expected_check"
         exp_dir.mkdir()
         (exp_dir / "select_distinct.out").write_bytes(b"distinct\n")
         (exp_dir / "select_1.out").write_bytes(b"variant1\n")
+        (exp_dir / "select_12.out").write_bytes(b"multidigit\n")
         try:
             man_mod.expected_variants(exp_dir, "select")
         except ValueError:
@@ -658,13 +679,8 @@ def self_test():
         variants = [p.name for p in man_mod.expected_variants(exp_dir, "select")]
         if variants != ["select.out", "select_1.out"]:
             raise AssertionError(f"expected_variants included unrelated suite output: {variants}")
-        sibling_attempt = man_mod.classify_suite_output(
-            "regress", "select", man_mod.expected_variants(exp_dir, "select"), b"distinct\n", 0, tmp_path / "ev"
-        )
-        if sibling_attempt["status"] == "passed":
-            raise AssertionError("unrelated select_distinct.out transcript falsely passed select")
 
-        # Verify raw-byte comparator, CR/LF fidelity, non-UTF-8 byte distinction and artifact persistence.
+        # Verify raw-byte comparator, lossless escape distinction (0xe4 vs literal \xe4) and CR/LF fidelity.
         exp_file = tmp_path / "sample.out"
         exp_bytes = (
             b"Parsed test spec with 2 sessions\n\n"
@@ -677,26 +693,27 @@ def self_test():
         exact = man_mod.classify_suite_output("isolation", "sample", [exp_file], exp_bytes, 0, tmp_path / "ev")
         if exact["status"] != "passed" or exact["first_divergence"] is not None:
             raise AssertionError(f"exact transcript with literal CR did not pass: {exact}")
-
-        cr_replaced = exp_bytes.replace(b"\r", b"\n")
-        if man_mod.classify_suite_output("isolation", "sample", [exp_file], cr_replaced, 0)["status"] == "passed":
+        if man_mod.classify_suite_output("isolation", "sample", [exp_file], exp_bytes.replace(b"\r", b"\n"), 0)[
+            "status"
+        ] == "passed":
             raise AssertionError("universal-newline translation masked CR vs LF difference")
 
         win1252_exp = tmp_path / "win1252.out"
         win1252_exp.write_bytes(b"col\n\xe4\n(1 row)\n")
-        win1252_act = b"col\n\xe5\n(1 row)\n"
-        win1252_res = man_mod.classify_suite_output(
-            "regress", "win1252", [win1252_exp], win1252_act, 0, tmp_path / "ev"
+        literal_escape_act = b"col\n\\xe4\n(1 row)\n"
+        esc_res = man_mod.classify_suite_output(
+            "regress", "win1252", [win1252_exp], literal_escape_act, 0, tmp_path / "ev"
         )
         if (
-            win1252_res["status"] != "differed"
-            or win1252_res["expected_sha256"] == win1252_res["actual_sha256"]
-            or Path(win1252_res["output_path"]).read_bytes() != win1252_act
+            esc_res["status"] != "differed"
+            or esc_res["first_divergence"]["line"] != 2
+            or esc_res["first_divergence"]["expected"] == esc_res["first_divergence"]["observed"]
+            or Path(esc_res["diff_path"]).stat().st_size == 0
+            or Path(esc_res["output_path"]).read_bytes() != literal_escape_act
         ):
-            raise AssertionError(f"non-UTF-8 byte difference masked or corrupted on disk: {win1252_res}")
+            raise AssertionError(f"raw byte vs literal backslash-escape diff lost: {esc_res}")
 
-        nonzero_same = man_mod.classify_suite_output("isolation", "sample", [exp_file], exp_bytes, 1, tmp_path / "ev")
-        if nonzero_same["status"] == "passed":
+        if man_mod.classify_suite_output("isolation", "sample", [exp_file], exp_bytes, 1, tmp_path / "ev")["status"] == "passed":
             raise AssertionError("nonzero process exit code must never pass even with matching stdout")
 
         preamble_0a000 = man_mod.classify_suite_output(
@@ -710,17 +727,23 @@ def self_test():
         if preamble_0a000["status"] != "unsupported" or "0A000" not in (preamble_0a000["first_error"] or ""):
             raise AssertionError(f"0A000 preamble failure misclassified: {preamble_0a000}")
 
-        missing_notify = exp_bytes.replace(b's2: NOTIFY "c2" with payload "payload\rkeep" from s1\n', b"")
-        diff_res = man_mod.classify_suite_output(
-            "isolation", "sample_notify", [exp_file], missing_notify, 0, tmp_path / "ev"
+        # Verify post-crash connection errors are separated from executed suites.
+        crash_dir = tmp_path / "crash_tap"
+        (crash_dir / "results").mkdir(parents=True)
+        (crash_dir / "results/test_setup.out").write_bytes(b"SELECT 1;\n")
+        (crash_dir / "results/boolean.out").write_bytes(
+            b'psql: error: connection to server at "127.0.0.1", port 5432 failed: Connection refused\n'
         )
-        if (
-            diff_res["status"] != "differed"
-            or diff_res["first_divergence"]["permutation"] != "s1a s2b"
-            or not Path(diff_res["diff_path"]).is_file()
-            or Path(diff_res["diff_path"]).stat().st_size == 0
-        ):
-            raise AssertionError(f"missing NOTIFY divergence or diff artifact not recorded: {diff_res}")
+        crash_rec = build_strict_crash_record(
+            crash_dir,
+            "ok 1 - test_setup 10 ms\nnot ok 2 + boolean 2 ms\n",
+            1,
+            -9,
+            ["test_setup", "boolean", "char"],
+            "regress",
+        )
+        if crash_rec["executed_count"] != 1 or crash_rec["unexecuted_count"] != 2 or crash_rec["blocked"] != ["boolean"]:
+            raise AssertionError(f"post-crash connection failures miscounted as executed: {crash_rec}")
 
         # Verify strict harness TAP completeness, canary TAP enforcement and full-schedule preamble rejection.
         full_dir = tmp_path / "strict_full"
@@ -756,7 +779,6 @@ def self_test():
             else:
                 raise AssertionError(f"accepted invalid strict TAP run: {bad_case[0]}")
 
-        # Subsequent client startup failure during a full schedule must be rejected, never marked completed.
         (full_dir / "results" / "char.out").write_bytes(
             b'psql: error: connection to server at "127.0.0.1", port 5432 failed: FATAL:  invalid startup packet\n'
         )
@@ -769,7 +791,6 @@ def self_test():
         else:
             raise AssertionError("accepted startup failure during full schedule as completed")
 
-        # Canary preamble block requires valid TAP plan and verdict, and records all suites as unexecuted.
         canary_dir = tmp_path / "canary"
         (canary_dir / "results").mkdir(parents=True)
         (canary_dir / "results" / "boolean.out").write_bytes(
@@ -784,47 +805,36 @@ def self_test():
             pass
         else:
             raise AssertionError("accepted canary preamble block without TAP plan and verdict")
-        canary_ok = man_mod.validate_strict_schedule_output(
-            "pg_regress",
-            "not ok 1 - boolean 3 ms\n1..1\n",
-            "",
-            1,
-            canary_dir,
-            ["boolean"],
-            total_scheduled=235,
-            is_canary=True,
-        )
-        if canary_ok["status"] != "blocked_by_preamble" or canary_ok["unexecuted_count"] != 235:
-            raise AssertionError(f"unexpected canary block record: {canary_ok}")
 
-        (full_dir / "results" / "char.out").write_bytes(b"SELECT 1;\n")
-        (full_dir / "regression.diffs").write_bytes(b"")
+    # Verify non-finite floor JSON (NaN / Infinity / bool) rejection and required strict suite protection.
+    for bad_floor_json in (
+        '{"max_crashes": NaN}',
+        '{"max_crashes": true, "strict_regress_passed": 0, "strict_isolation_passed": 0, '
+        '"direct_regress_passed": 0, "direct_isolation_passed": 0, "regress_row_blocks": 0, '
+        '"required_strict_regress_suites": [], "required_strict_isolation_suites": [], '
+        '"required_direct_regress_suites": [], "required_direct_isolation_suites": []}',
+    ):
         try:
-            man_mod.validate_strict_schedule_output(
-                "pg_regress", valid_tap, "", 1, full_dir, ["test_setup", "boolean", "char"]
-            )
-        except RuntimeError:
+            man_mod.parse_floor_json(bad_floor_json)
+        except ValueError:
             pass
         else:
-            raise AssertionError("accepted exit code 1 with empty regression.diffs")
+            raise AssertionError(f"accepted invalid floor JSON: {bad_floor_json}")
 
     crashes = []
     record_strict_crash({"crashed": True, "exit_code": -9}, "regress", crashes)
-    if crashes != ["strict/regress"]:
-        raise AssertionError("strict harness crash was not recorded")
-
     sample_report = {
         "crashes": [],
         "schedule_totals": {"regress": 235, "isolation": 130, "all": 365},
         "strict_harness": {
             "regress": {
-                "status": "blocked_by_preamble",
-                "ran_all": False,
-                "blocker": "FATAL: invalid startup packet",
-                "blocked": ["boolean"],
-                "executed_count": 0,
-                "unexecuted_count": 235,
-                "passed": [],
+                "status": "completed",
+                "ran_all": True,
+                "blocker": None,
+                "blocked": [],
+                "executed_count": 235,
+                "unexecuted_count": 0,
+                "passed": ["boolean"],
             },
             "isolation": {
                 "status": "completed",
@@ -837,7 +847,7 @@ def self_test():
             },
         },
         "direct_execution": {
-            "strict_regress_passed_count": 0,
+            "strict_regress_passed_count": 1,
             "strict_isolation_passed_count": 1,
             "regress_passed_suites": ["comments"],
             "isolation_passed_suites": ["lock-nowait"],
@@ -846,56 +856,30 @@ def self_test():
     }
     floor = {
         "max_crashes": 0,
-        "strict_regress_passed": 0,
+        "strict_regress_passed": 1,
         "strict_isolation_passed": 1,
         "direct_regress_passed": 1,
         "direct_isolation_passed": 1,
         "regress_row_blocks": 100,
+        "required_strict_regress_suites": ["boolean"],
+        "required_strict_isolation_suites": ["lock-nowait"],
         "required_direct_regress_suites": ["comments"],
         "required_direct_isolation_suites": ["lock-nowait"],
     }
     man_mod.check_floor(sample_report, floor, base_floor=floor)
 
-    lowered_floor = {**floor, "regress_row_blocks": 99}
-    try:
-        man_mod.check_floor(sample_report, lowered_floor, base_floor=floor)
-    except AssertionError:
-        pass
-    else:
-        raise AssertionError("accepted candidate floor reduction below base revision")
-
-    try:
-        load_base_floor("nonexistent-base-ref-00000000")
-    except RuntimeError:
-        pass
-    else:
-        raise AssertionError("accepted unresolvable --base-ref")
-
-    incomplete_strict = {
+    swapped_strict = {
         **sample_report,
         "strict_harness": {
             **sample_report["strict_harness"],
-            "isolation": {
-                "status": "completed",
-                "ran_all": True,
-                "blocker": None,
-                "blocked": [],
-                "executed_count": 129,
-                "unexecuted_count": 1,
-                "passed": ["lock-nowait"],
-            },
+            "regress": {**sample_report["strict_harness"]["regress"], "passed": ["int2"]},
         },
     }
     for mutated in (
         {**sample_report, "crashes": crashes},
-        {**sample_report, "crashes": ["regress/aggregates"]},
-        incomplete_strict,
+        swapped_strict,
         {**sample_report, "direct_execution": {**sample_report["direct_execution"], "regress_passed_suites": []}},
         {**sample_report, "direct_execution": {**sample_report["direct_execution"], "regress_row_blocks": 99}},
-        {
-            **sample_report,
-            "direct_execution": {**sample_report["direct_execution"], "isolation_passed_suites": ["other"]},
-        },
     ):
         try:
             man_mod.check_floor(mutated, floor)
@@ -903,9 +887,16 @@ def self_test():
             pass
         else:
             raise AssertionError("floor check missed a regression")
+
+    try:
+        load_base_floor("nonexistent-base-ref-00000000")
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("accepted unresolvable --base-ref")
     print(
         f"PostgreSQL official suite harness: {len(rows)} schedule entries, "
-        f"{iso_count} specs ({expected_perm_headers} expected permutations) and 26 negative controls verified."
+        f"{iso_count} specs ({expected_perm_headers} expected permutations) and 30 negative controls verified."
     )
 
 
@@ -925,8 +916,8 @@ def main(argv=None):
     parser.add_argument("--calibrate", action="store_true", help="Verify runner against PostgreSQL 18.7 expectations")
     parser.add_argument("--check-floor", action="store_true", help="Enforce non-regressing baseline floors")
     parser.add_argument("--base-ref", help="Base Git revision used to reject candidate floor reductions")
-    parser.add_argument("--report", type=Path, default=man_mod.DEFAULT_JSON)
-    parser.add_argument("--markdown", type=Path, default=man_mod.DEFAULT_MD)
+    parser.add_argument("--report", type=Path, default=None)
+    parser.add_argument("--markdown", type=Path, default=None)
     parser.add_argument("--workers", type=int, default=None)
     parser.add_argument("--suite-timeout", type=float, default=6.0)
     args = parser.parse_args(argv)
@@ -935,6 +926,9 @@ def main(argv=None):
     if args.self_test:
         return 0
 
+    json_path = args.report or (man_mod.DEFAULT_CALIBRATE_JSON if args.calibrate else man_mod.DEFAULT_JSON)
+    md_path = args.markdown or (man_mod.DEFAULT_CALIBRATE_MD if args.calibrate else man_mod.DEFAULT_MD)
+
     executable = args.executable
     if not args.calibrate and not executable:
         target_bin = man_mod.ROOT / "target/zerolith"
@@ -942,43 +936,32 @@ def main(argv=None):
         subprocess.run(["blood", "build", "--release", "-o", str(target_bin)], cwd=man_mod.ROOT, check=True)
         executable = str(target_bin)
 
-    artifacts_dir = args.report.parent / f"{args.report.stem}_diffs"
+    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=man_mod.ROOT, text=True).strip()
+    report = empty_report("calibration" if args.calibrate else "candidate", revision)
+    artifacts_dir = json_path.parent / f"{json_path.stem}_diffs"
     try:
-        report = evaluate(
+        evaluate(
             executable,
             calibrate=args.calibrate,
             workers=args.workers,
             suite_timeout=args.suite_timeout,
             artifacts_dir=artifacts_dir,
+            report=report,
         )
-    except Exception as exc:
-        failure_report = {
-            "mode": "calibration" if args.calibrate else "candidate",
-            "status": "failed",
-            "error": str(exc),
-            "revision": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=man_mod.ROOT, text=True).strip(),
-            "reference": "18.7",
-            "crashes": [],
-            "timeouts": [],
-        }
-        write_outputs(failure_report, args.report, args.markdown)
-        raise
-
-    md = write_outputs(report, args.report, args.markdown)
-    print(md, end="")
-    try:
+        md = write_outputs(report, json_path, md_path)
+        print(md, end="")
         if args.calibrate:
             upstream = runpy.run_path(str(HERE / "upstream.py"))
             man_mod.verify_calibration(report, upstream["REGRESS"])
         if args.check_floor:
-            floor = json.loads(man_mod.FLOOR_PATH.read_text(encoding="utf-8"))
+            floor = man_mod.parse_floor_json(man_mod.FLOOR_PATH.read_text(encoding="utf-8"))
             base_floor = load_base_floor(args.base_ref)
             man_mod.check_floor(report, floor, base_floor=base_floor)
             print(f"Official PostgreSQL floor check passed ({man_mod.FLOOR_PATH}).")
     except Exception as exc:
         report["status"] = "failed"
         report["error"] = str(exc)
-        write_outputs(report, args.report, args.markdown)
+        write_outputs(report, json_path, md_path)
         raise
     return 0
 

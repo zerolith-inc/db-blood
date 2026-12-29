@@ -3,6 +3,7 @@ from collections import Counter
 import csv
 import difflib
 from hashlib import sha256
+import json
 import os
 from pathlib import Path
 import re
@@ -13,6 +14,8 @@ MANIFEST = ROOT / "formal/vectors/pg_official_suites.tsv"
 FLOOR_PATH = HERE / "official_floor.json"
 DEFAULT_JSON = ROOT / "target/evidence/pg-official.json"
 DEFAULT_MD = ROOT / "target/evidence/pg-official.md"
+DEFAULT_CALIBRATE_JSON = ROOT / "target/evidence/pg-official-calibration.json"
+DEFAULT_CALIBRATE_MD = ROOT / "target/evidence/pg-official-calibration.md"
 
 VALID_TIERS = ("application", "staged", "out_of_scope")
 VALID_AREAS = (
@@ -35,6 +38,12 @@ NUMERIC_FLOOR_KEYS = (
     "direct_isolation_passed",
     "regress_row_blocks",
 )
+SUITE_LIST_FLOOR_KEYS = (
+    "required_strict_regress_suites",
+    "required_strict_isolation_suites",
+    "required_direct_regress_suites",
+    "required_direct_isolation_suites",
+)
 DEFAULT_MIN_FLOOR = {
     "max_crashes": 0,
     "strict_regress_passed": 0,
@@ -42,6 +51,8 @@ DEFAULT_MIN_FLOOR = {
     "direct_regress_passed": 0,
     "direct_isolation_passed": 0,
     "regress_row_blocks": 0,
+    "required_strict_regress_suites": [],
+    "required_strict_isolation_suites": [],
     "required_direct_regress_suites": [],
     "required_direct_isolation_suites": [],
 }
@@ -69,6 +80,24 @@ def decode_display(data):
     return data.decode("utf-8", "backslashreplace")
 
 
+def encode_lossless_line(line_bytes):
+    escaped = line_bytes.replace(b"\\", b"\\\\")
+    return escaped.decode("utf-8", "backslashreplace").replace("\r", "\\r")
+
+
+def encode_lossless_lines(raw_bytes):
+    if not raw_bytes:
+        return []
+    parts = raw_bytes.split(b"\n")
+    has_trailing_nl = parts[-1] == b""
+    if has_trailing_nl:
+        parts = parts[:-1]
+    rendered = [encode_lossless_line(part) + "\n" for part in parts]
+    if not has_trailing_nl and rendered:
+        rendered[-1] = rendered[-1][:-1]
+    return rendered
+
+
 def count_row_blocks(data):
     return len(ROW_COUNT_RE.findall(decode_display(data)))
 
@@ -79,6 +108,32 @@ def rel_or_str(path):
         return str(p.resolve().relative_to(ROOT.resolve()))
     except ValueError:
         return str(p)
+
+
+def parse_floor_json(raw_text):
+    def reject_constant(token):
+        raise ValueError(f"non-finite JSON constant {token!r} is forbidden in floor specification")
+
+    parsed = json.loads(raw_text, parse_constant=reject_constant)
+    validate_floor_schema(parsed)
+    return parsed
+
+
+def validate_floor_schema(floor):
+    if not isinstance(floor, dict):
+        raise ValueError("floor specification must be a JSON object")
+    unknown = sorted(set(floor.keys()) - set(DEFAULT_MIN_FLOOR.keys()))
+    missing = sorted(set(DEFAULT_MIN_FLOOR.keys()) - set(floor.keys()))
+    if unknown or missing:
+        raise ValueError(f"invalid floor keys (missing={missing}, unknown={unknown})")
+    for key in ("max_crashes", *NUMERIC_FLOOR_KEYS):
+        val = floor[key]
+        if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+            raise ValueError(f"floor {key} must be a non-negative integer, got {val!r}")
+    for key in SUITE_LIST_FLOOR_KEYS:
+        val = floor[key]
+        if not isinstance(val, list) or any(not isinstance(x, str) or not x for x in val):
+            raise ValueError(f"floor {key} must be a list of non-empty suite names")
 
 
 def parse_schedule_groups(path):
@@ -103,14 +158,20 @@ def expected_variants(expected_dir, name):
     primary = expected_dir / f"{name}.out"
     if not primary.is_file():
         raise ValueError(f"missing primary expected output for {name} in {expected_dir}")
-    numbered_re = re.compile(rf"^{re.escape(name)}_[0-9]+\.out$")
-    extras = sorted(
-        p for p in expected_dir.glob(f"{name}_*.out") if p.is_file() and numbered_re.match(p.name)
-    )
+    extras = [
+        p
+        for digit in range(10)
+        if (p := expected_dir / f"{name}_{digit}.out").is_file()
+    ]
     variants = [primary, *extras]
     if any(p.stat().st_size == 0 for p in variants):
         raise ValueError(f"empty expected output for {name} in {expected_dir}")
     return variants
+
+
+def require_nonempty_input(path, label, name):
+    if not path.is_file() or path.stat().st_size == 0:
+        raise ValueError(f"missing or empty {label} for {name}: {path}")
 
 
 def load_manifest(manifest_path=MANIFEST, regress_dir=None):
@@ -143,12 +204,10 @@ def load_manifest(manifest_path=MANIFEST, regress_dir=None):
             raise ValueError(f"duplicate manifest entry: {kind}/{name}")
         seen.add((kind, name))
         if kind == "regress":
-            if not (regress_dir / "sql" / f"{name}.sql").is_file():
-                raise ValueError(f"missing regress SQL for {name}")
+            require_nonempty_input(regress_dir / "sql" / f"{name}.sql", "regress SQL", name)
             expected_variants(regress_dir / "expected", name)
         else:
-            if not (isolation_dir / "specs" / f"{name}.spec").is_file():
-                raise ValueError(f"missing isolation spec for {name}")
+            require_nonempty_input(isolation_dir / "specs" / f"{name}.spec", "isolation spec", name)
             expected_variants(isolation_dir / "expected", name)
         by_kind[kind].append(
             {"kind": kind, "name": name, "tier": tier, "area": area, "rationale": rationale}
@@ -178,21 +237,21 @@ def extract_diagnostics(actual_bytes, returncode):
 
 
 def compute_first_divergence(kind, expected_bytes, actual_bytes):
-    exp_lines = decode_display(expected_bytes).split("\n")
-    act_lines = decode_display(actual_bytes).split("\n")
-    limit = min(len(exp_lines), len(act_lines))
-    idx = next((i for i in range(limit) if exp_lines[i] != act_lines[i]), limit)
+    exp_raw = expected_bytes.split(b"\n")
+    act_raw = actual_bytes.split(b"\n")
+    limit = min(len(exp_raw), len(act_raw))
+    idx = next((i for i in range(limit) if exp_raw[i] != act_raw[i]), limit)
     divergence = {
         "line": idx + 1,
-        "expected": exp_lines[idx : idx + 5],
-        "observed": act_lines[idx : idx + 5],
+        "expected": [encode_lossless_line(b) for b in exp_raw[idx : idx + 5]],
+        "observed": [encode_lossless_line(b) for b in act_raw[idx : idx + 5]],
     }
     if kind == "isolation":
         perm = None
-        for source in (act_lines[: idx + 1], exp_lines[: idx + 1]):
-            for line in reversed(source):
-                if line.startswith("starting permutation:"):
-                    perm = line[len("starting permutation:") :].strip()
+        for source in (act_raw[: idx + 1], exp_raw[: idx + 1]):
+            for raw_line in reversed(source):
+                if raw_line.startswith(b"starting permutation:"):
+                    perm = decode_display(raw_line[len(b"starting permutation:") :]).strip()
                     break
             if perm is not None:
                 break
@@ -211,8 +270,8 @@ def persist_case_evidence(artifacts_dir, kind, name, primary_expected_bytes, act
     out_file.write_bytes(actual_bytes)
     diff_text = "".join(
         difflib.unified_diff(
-            decode_display(primary_expected_bytes).splitlines(True),
-            decode_display(actual_bytes).splitlines(True),
+            encode_lossless_lines(primary_expected_bytes),
+            encode_lossless_lines(actual_bytes),
             fromfile=f"expected/{name}.out",
             tofile=f"results/{kind}/{name}.out",
             n=3,
@@ -221,6 +280,37 @@ def persist_case_evidence(artifacts_dir, kind, name, primary_expected_bytes, act
     with diff_file.open("w", encoding="utf-8", newline="") as fh:
         fh.write(diff_text)
     return {"output_path": rel_or_str(out_file), "diff_path": rel_or_str(diff_file)}
+
+
+def build_nonpassing_evidence(
+    kind,
+    name,
+    primary_file,
+    primary_bytes,
+    actual_bytes,
+    *,
+    status,
+    returncode,
+    unsupported_errors,
+    other_errors,
+    first_error,
+    artifacts_dir=None,
+):
+    paths = persist_case_evidence(artifacts_dir, kind, name, primary_bytes, actual_bytes)
+    return {
+        "status": status,
+        "returncode": returncode,
+        "expected_file": primary_file.name,
+        "expected_sha256": sha256_bytes(primary_bytes),
+        "actual_sha256": sha256_bytes(actual_bytes),
+        "row_blocks": count_row_blocks(actual_bytes),
+        "expected_row_blocks": count_row_blocks(primary_bytes),
+        "unsupported_errors": unsupported_errors,
+        "other_errors": other_errors,
+        "first_error": first_error,
+        "first_divergence": compute_first_divergence(kind, primary_bytes, actual_bytes),
+        **paths,
+    }
 
 
 def classify_suite_output(kind, name, expected_files, actual_bytes, returncode=0, artifacts_dir=None):
@@ -249,8 +339,6 @@ def classify_suite_output(kind, name, expected_files, actual_bytes, returncode=0
             }
 
     primary_file, primary_bytes = expected_blobs[0]
-    expected_rows = count_row_blocks(primary_bytes)
-    observed_rows = count_row_blocks(actual_bytes)
     unsupported, other, first_error = extract_diagnostics(actual_bytes, returncode)
     if returncode != 0 and unsupported > 0 and other == 0 and all(
         blob != actual_bytes for _, blob in expected_blobs
@@ -260,21 +348,19 @@ def classify_suite_output(kind, name, expected_files, actual_bytes, returncode=0
         status = "unsupported"
     else:
         status = "differed"
-    paths = persist_case_evidence(artifacts_dir, kind, name, primary_bytes, actual_bytes)
-    return {
-        "status": status,
-        "returncode": returncode,
-        "expected_file": primary_file.name,
-        "expected_sha256": sha256_bytes(primary_bytes),
-        "actual_sha256": sha256_bytes(actual_bytes),
-        "row_blocks": observed_rows,
-        "expected_row_blocks": expected_rows,
-        "unsupported_errors": unsupported,
-        "other_errors": other,
-        "first_error": first_error,
-        "first_divergence": compute_first_divergence(kind, primary_bytes, actual_bytes),
-        **paths,
-    }
+    return build_nonpassing_evidence(
+        kind,
+        name,
+        primary_file,
+        primary_bytes,
+        actual_bytes,
+        status=status,
+        returncode=returncode,
+        unsupported_errors=unsupported,
+        other_errors=other,
+        first_error=first_error,
+        artifacts_dir=artifacts_dir,
+    )
 
 
 def parse_tap_verdicts(stdout_text):
@@ -303,6 +389,27 @@ def find_preamble_blocker(raw_bytes):
     if not match:
         return None
     return re.sub(r"\bport \d+\b", "port <ephemeral>", match.group(0).strip())
+
+
+def partition_crash_tap(out_dir, passed, failed, scheduled_total):
+    out_root = Path(out_dir)
+    executed_passed = [
+        name
+        for name in passed
+        if (p := out_root / "results" / f"{name}.out").is_file() and p.stat().st_size > 0
+    ]
+    executed_failed = []
+    blocked = []
+    for name in failed:
+        res_path = out_root / "results" / f"{name}.out"
+        if not res_path.is_file() or res_path.stat().st_size == 0:
+            continue
+        if find_preamble_blocker(res_path.read_bytes()) is not None:
+            blocked.append(name)
+        else:
+            executed_failed.append(name)
+    executed = len(executed_passed) + len(executed_failed)
+    return executed_passed, executed_failed, blocked, executed, max(0, scheduled_total - executed)
 
 
 def validate_strict_schedule_output(
@@ -445,6 +552,8 @@ def summarize_report(report):
 
 
 def check_floor_monotonic(base_floor, current_floor):
+    validate_floor_schema(base_floor)
+    validate_floor_schema(current_floor)
     if current_floor["max_crashes"] > base_floor["max_crashes"]:
         raise AssertionError(
             f"floor max_crashes loosened above base revision "
@@ -455,13 +564,14 @@ def check_floor_monotonic(base_floor, current_floor):
             raise AssertionError(
                 f"floor {key} reduced below base revision ({current_floor[key]} < {base_floor[key]})"
             )
-    for key in ("required_direct_regress_suites", "required_direct_isolation_suites"):
+    for key in SUITE_LIST_FLOOR_KEYS:
         removed = sorted(set(base_floor[key]) - set(current_floor[key]))
         if removed:
             raise AssertionError(f"floor {key} removed required suites from base revision: {removed}")
 
 
 def check_floor(report, floor, base_floor=None):
+    validate_floor_schema(floor)
     check_floor_monotonic(DEFAULT_MIN_FLOOR, floor)
     if base_floor is not None:
         check_floor_monotonic(base_floor, floor)
@@ -510,6 +620,16 @@ def check_floor(report, floor, base_floor=None):
     for label, actual, minimum in checks:
         if actual < minimum:
             raise AssertionError(f"{label} regressed below floor: {actual} < {minimum}")
+    missing_strict_reg = sorted(
+        set(floor["required_strict_regress_suites"]) - set(report["strict_harness"]["regress"].get("passed", []))
+    )
+    if missing_strict_reg:
+        raise AssertionError(f"previously passing strict regress suites regressed: {missing_strict_reg}")
+    missing_strict_iso = sorted(
+        set(floor["required_strict_isolation_suites"]) - set(report["strict_harness"]["isolation"].get("passed", []))
+    )
+    if missing_strict_iso:
+        raise AssertionError(f"previously passing strict isolation suites regressed: {missing_strict_iso}")
     missing_reg = sorted(set(floor["required_direct_regress_suites"]) - set(dx["regress_passed_suites"]))
     if missing_reg:
         raise AssertionError(f"previously passing regress suites regressed: {missing_reg}")
@@ -568,7 +688,7 @@ def render_markdown(report):
     ]
     if report.get("error"):
         lines.extend(["", f"- **Error**: `{report['error']}`"])
-    if not dx:
+    if not dx and not report.get("strict_harness"):
         return "\n".join(lines) + "\n"
     lines.extend(
         [
@@ -577,14 +697,20 @@ def render_markdown(report):
             "",
             "| Suite | Passed | Executed | Unexecuted | Total | Status | Blocker |",
             "| --- | ---: | ---: | ---: | ---: | --- | --- |",
-            f"| `pg_regress` | {dx['strict_regress_passed_count']} | "
+            f"| `pg_regress` | {dx.get('strict_regress_passed_count', len(s_reg.get('passed', [])))} | "
             f"{s_reg.get('executed_count', 0)} | {s_reg.get('unexecuted_count', 0)} | {totals['regress']} | "
             f"`{s_reg.get('status', 'unknown')}` | "
             f"{'`' + s_reg['blocker'] + '`' if s_reg.get('blocker') else 'none'} |",
-            f"| `pg_isolation_regress` | {dx['strict_isolation_passed_count']} | "
+            f"| `pg_isolation_regress` | {dx.get('strict_isolation_passed_count', len(s_iso.get('passed', [])))} | "
             f"{s_iso.get('executed_count', 0)} | {s_iso.get('unexecuted_count', 0)} | {totals['isolation']} | "
             f"`{s_iso.get('status', 'unknown')}` | "
-            f"{'`' + s_iso['blocker'] + '`' if s_iso.get('blocker') else 'none'} |",
+            f"{'`' + s_iso['blocker'] + '`' if s_reg and s_iso.get('blocker') else ('`' + s_iso['blocker'] + '`' if s_iso.get('blocker') else 'none')} |",
+        ]
+    )
+    if not dx:
+        return "\n".join(lines) + "\n"
+    lines.extend(
+        [
             "",
             "## 2. Direct Execution Across All Suites (`psql -Xaq` & `isolationtester`)",
             "",
