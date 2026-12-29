@@ -11,6 +11,7 @@ import sys
 import tempfile
 from threading import Event, Timer
 import time
+from urllib.parse import parse_qs, urlsplit
 
 import psycopg
 
@@ -87,6 +88,81 @@ def reject(args):
     compare(("refused", args), run.returncode, 1)
 
 
+def bootstrap(root, port):
+    data = root / "bootstrap"
+    data.mkdir(mode=0o700)
+    bucket = root / "store/zdb"
+
+    def refuse(remote, name="zdb"):
+        args = command(data, free_port(), remote)
+        args[-1] = name
+        with subprocess.Popen(args, env=local["server_env"](), stderr=subprocess.PIPE) as proc:
+            try:
+                wait_for(lambda: proc.poll() is not None or any(data.iterdir()), "startup hung")
+                compare(("empty on refusal", name), list(data.iterdir()), [])
+                compare("startup rejected", proc.returncode, 1)
+                compare("no writer announced", b"single_s3 database" in proc.stderr.read(), False)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+
+    refuse(port, "missing")
+    refuse(free_port())
+    denied = []
+    with s3["forwarding"](port, lambda req, reply: True,
+                          reject_put=lambda path: denied.append(path) or True) as relay:
+        refuse(relay)
+    compare("attempted immutable PUT", len(denied), 1)
+
+    # The database ID is generated under the writer lock. Occupy that exact
+    # prefix on the real endpoint before delivering the listing to the writer.
+    occupied = []
+
+    def collide(req, reply):
+        query = urlsplit(req.path).query
+        prefix, = parse_qs(query)["prefix"]
+        occupied.append(prefix + "selected-v2")
+        s3["request"](port, occupied[-1], "PUT", b"foreign")
+        listing, _ = s3["request"](port, "?" + query)
+        req.send_response_only(200)
+        req.send_header("Content-Length", str(len(listing)))
+        req.end_headers()
+        req.wfile.write(listing)
+        return False
+
+    with s3["forwarding"](port, collide) as relay:
+        refuse(relay)
+    foreign, = occupied
+    compare("occupied prefix preserved", s3["request"](port, foreign)[0], b"foreign")
+
+    for fault in ("PUT", "GET"):
+        lost = []
+
+        def interrupt(req, reply):
+            if req.command == fault and "/v2-" in req.path:
+                lost.append((req.path.removeprefix("/zdb/"), reply.status))
+                return False
+            return True
+
+        with s3["forwarding"](port, interrupt) as relay:
+            refuse(relay)
+        (key, status), = lost
+        compare("lost successful response", status, 200)
+        compare("empty WAL key", Path(key).name, "v2-" + sha256(b"").hexdigest())
+        compare("unselected WAL", s3["request"](port, key)[0], b"")
+        compare("no selector", list((bucket / key).parent.iterdir()), [bucket / key])
+
+    with running(data, port) as (_, conn):
+        ident = (data / "identity.v2").read_bytes()[5:21].hex()
+        compare("new prefix", ident != Path(key).parent.name, True)
+        conn.execute("CREATE TABLE items(id bigint PRIMARY KEY, label text)")
+        insert(conn, 1)
+    with running(data, free_port()) as (_, conn):
+        sql_rows(conn, 1)
+    compare("other database preserved", s3["request"](port, foreign)[0], b"foreign")
+    print("Resident single_s3: refused unavailable or occupied storage, retried and reopened offline.")
+
+
 def descriptor_pressure(root, port, free):
     data = root / f"pressure-{free}"
     first, fail = Event(), Event()
@@ -94,9 +170,11 @@ def descriptor_pressure(root, port, free):
     stops = [(Event(), Event()) for _ in range(2)]
 
     def respond(request, reply):
-        if request.command != "GET" or request.path.endswith("/selected"):
-            return True
         selector = request.path.endswith("/selected-v2")
+        # Only stall replay after failing the initial selector read. Bootstrap
+        # and namespace checks also issue GETs before this point.
+        if request.command != "GET" or not (selector or (first.is_set() and "/v2-" in request.path)):
+            return True
         if selector and not first.is_set():
             first.set()
             if not fail.wait(10):
@@ -310,6 +388,7 @@ def durable_space(root, port):
 def check(root, port):
     data = root / "source"
     local["configure"](root)
+    bootstrap(root, port)
     durable_space(root, port)
     for free in (3, 2, 4):
         descriptor_pressure(root, port, free)
