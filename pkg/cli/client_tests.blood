@@ -26,6 +26,7 @@ priv fn exchange(db: str, dir: str, stage: Stage, req: Request) -> Reply
             control.listing(mut e, 1, path == "/snapshots", .None)?
         }
     } else {
+        if stage == .LoseRequest && req.method == "POST" { return .{ status: 0, body: "" } }
         if stage != .Normal {
             let input = control.mutation(req.method, path, req.body)?
             assert input.action == .Drop(1)
@@ -284,5 +285,50 @@ test "command pairs a matching 503 diagnostic with the source ID before creation
         assert local.get("retry")?.as_str() == .Some("same_request_id")
         assert local.get("request_id")?.as_str() == .Some("other")
         assert local.get("target_id")?.as_u64() == .Some(9)
+    }
+}
+
+@tag("live")
+test "command replays a lost nested create by both returned IDs without a journal" {
+    provide { std.sys.Host, commit.Silent } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = tmp.join("db")?
+        let dir = tmp.join("journal")?
+        let clean = tmp.join("empty")?
+        std.sys.Fs.make_dir_all(db)?
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+        std.sys.Fs.create_dir_mode(clean, 0o700)?
+        let store = branches.Database.open(db, .Create, .{ bytes: [2; 16] })?
+        branches.Database.close(move store)
+        provide { Api(db, dir, .Normal) } {
+            for name in ["A", "source"] {
+                assert run(dir, parse(["branch", "create", name.clone(), "--from", "main"])?).status == 201
+            }
+        }
+        let lost = provide { Api(db, dir, .LoseRequest) } {
+            run(dir, parse(["branch", "create", "A/trial", "--from", "source"])?)
+        }
+        assert lost.status == 503
+        let body = std.json.Value.parse(lost.body)?
+        let .Some(key) = body.get("request_id")?.as_str() else { fail Error.Invalid }
+        let .Some(source) = body.get("target_id")?.as_u64() else { fail Error.Invalid }
+        let .Some(parent) = body.get("parent_id")?.as_u64() else { fail Error.Invalid }
+        assert source == 2 && parent == 1
+        provide { Api(db, clean, .Normal) } {
+            let show = parse(["request", "show", key.clone()])?
+            assert run(clean, show).status == 404
+            let named = parse(["branch", "create", "A/trial", "--from", "id:$source", "--request-id", key.clone()])?
+            assert run(clean, named).status == 409
+            let args: Vec<str> = ["branch", "create", "trial", "--parent-id", "$parent", "--from", "id:$source", "--request-id", key.clone()]
+            assert (try parse(args)) is .Ok(_)
+            let retry = parse(args)?
+            let receipt = run(clean, retry)
+            assert receipt.status == 201 && receipt.body == run(clean, show).body
+            assert run(clean, retry).body == receipt.body
+            assert run(dir, named).body == receipt.body
+            let changed = parse(["branch", "create", "trial", "--parent-id", "2", "--from", "id:$source", "--request-id", key])?
+            assert run(clean, changed).status == 409
+        }
     }
 }
