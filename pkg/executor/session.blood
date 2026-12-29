@@ -46,6 +46,7 @@ pub struct Reply {
     parameter_types: Option<Vec<u32>> = .None,
     // None selects the connection's startup value. An empty string overrides it.
     application_name: Option<str> = .None,
+    interval_style: str = "postgres",
 }
 
 @derive(Copy, Eq)
@@ -102,13 +103,6 @@ priv struct Portal {
 @derive(Copy)
 priv enum Target { Live(u64), Historical(branches.Access, u64), Closed }
 
-// An absent assignment inherits the previous value. Some(None) explicitly
-// restores the startup value. Only the session assignment survives COMMIT.
-priv struct Settings {
-    session: Option<Option<str>> = .None,
-    local: Option<Option<str>> = .None,
-}
-
 pub struct Session {
     priv target: Target,
     priv work: Option<transactions.WorkId> = .None,
@@ -124,7 +118,7 @@ pub struct Session {
     priv portals: Map<str, Portal> = Map.new(),
     priv completed: Vec<Output> = [],
     priv committed: transactions.LogicalCost = .{},
-    priv committed_name: Option<str> = .None,
+    priv committed_settings: Map<str, str> = Map.new(),
     priv temporary: transactions.Temporary = transactions.Temporary.new(),
     priv settings: Settings = .{},
     priv saved_settings: Vec<Settings> = [],
@@ -172,16 +166,8 @@ pub fn application_identifier(name: str) -> str {
     name[..std.text.floor_char_boundary(name, 63)].clone()
 }
 
-pub fn Session.application_name(s: Session) -> Option<str> {
-    if s.settings.local is .Some(value) { return value.clone() }
-    match s.settings.session {
-        .Some(value) => value.clone(),
-        .None => s.committed_name.clone(),
-    }
-}
-
 priv fn reply(s: Session, move results: Vec<Output>) -> Reply {
-    .{ results, state: s.state, waiting: s.pending.is_some(), application_name: s.application_name() }
+    .{ results, state: s.state, waiting: s.pending.is_some(), application_name: s.application_name(), interval_style: s.interval_style() }
 }
 
 // Wire clients include source identities even for empty result sets.
@@ -579,7 +565,7 @@ priv fn finish(mut s: Session, mut e: transactions.Engine, now: u64, pinned_read
     s.state = .Idle
     if tx == 0 { return .ReadOnly }
     s.saved_settings = []
-    let setting = std.mem.replace(mut s.settings, .{}).session
+    let settings = std.mem.replace(mut s.settings, .{}).session
     let cost = e.logical_cost(tx)?
     let temporary = e.temporary_result(tx)?
     // A read without private writes can finish on its pinned view.
@@ -594,8 +580,12 @@ priv fn finish(mut s: Session, mut e: transactions.Engine, now: u64, pinned_read
         s.committed.rows = session_total(s.committed.rows, cost.rows)
         s.committed.write_bytes = session_total(s.committed.write_bytes, cost.write_bytes)
     }
-    if !(outcome is .RolledBack) && setting is .Some(value) {
-        s.committed_name = value.clone()
+    if !(outcome is .RolledBack) {
+        for key in settings.keys() {
+            if settings.get_cloned(key) is .Some(.Some(value)) {
+                s.committed_settings.insert(key.clone(), move value)
+            } else { let _ = s.committed_settings.remove(key) }
+        }
     }
     outcome
 }
@@ -773,7 +763,7 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
                 let outcome = finish(mut s, mut e, now, false)?
                 if outcome is .RolledBack { "ROLLBACK" } else { "COMMIT" }
             }
-            if outside { results.push(.Warning(.NoTransaction)) }
+            if outside && message_level(s) != "error" { results.push(.Warning(.NoTransaction)) }
             results.push(.Command(tag))
             continue
         }
@@ -793,7 +783,7 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
         }
         if stmt is .Begin {
             if batch.phase == .Simple { drop_portal(mut s, mut e)? }
-            if s.state is .InTrans { results.push(.Warning(.AlreadyInTransaction)) }
+            if s.state is .InTrans && message_level(s) != "error" { results.push(.Warning(.AlreadyInTransaction)) }
             s.state = .InTrans
             results.push(.Command("BEGIN"))
             continue
@@ -809,31 +799,19 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
             if located.savepoint is .Some(command) {
                 .Some(savepoint_command(mut s, mut e, command)?)
             } else if stmt is .Show(name) {
-                let value = match name {
-                    "transaction_isolation" => if historical { "repeatable read" } else { "read committed" },
-                    "standard_conforming_strings" => "on",
-                    _ => fail Diagnostic { code: "0A000" },
-                }
+                let (label, value) = show_setting(s, name)?
                 let rows: Vec<Vec<Option<str>>> = []
                 if !analyzing(batch.phase) {
                     check_output_formats(batch.fetch.formats)?
                     rows.push([.Some(value)])
                 }
                 .Some(.Rows { tag: if analyzing(batch.phase) { "" } else { "SHOW" },
-                    fields: [.{ name: name.clone(), oid: 25 }], rows, path: .Heap })
-            } else if stmt is .SetApplicationName { value, local } {
-                let setting: Option<str> = match value {
-                    .Some(name) => .Some(application_identifier(name)),
-                    .None => .None,
+                    fields: [.{ name: label, oid: 25 }], rows, path: .Heap })
+            } else if stmt is .Set { name, value, local, reset } {
+                if local && s.state is .Idle && batch.statements.len() == 1 && message_level(s) != "error" {
+                    results.push(.Warning(.LocalOutside))
                 }
-                if local {
-                    if s.state is .Idle && batch.statements.len() == 1 { results.push(.Warning(.LocalOutside)) }
-                    s.settings.local = .Some(setting)
-                } else {
-                    s.settings.session = .Some(setting)
-                    s.settings.local = .None
-                }
-                .Some(Output.SetApplicationName(value.clone()))
+                .Some(assign_setting(mut s, name, value, local, reset)?)
             } else if historical && (locking || !(stmt is .Select { .. } || stmt is .ObjectIds(_) || stmt is .Catalog(_) || stmt is .Unsupported)) {
                 .Some(read_only_command(mut e, s.tx, now, stmt, located.at, s.origins, batch.phase, mut batch.params, mut command_started)?)
             } else if stmt is .DropIndex(name) {
