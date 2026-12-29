@@ -59,6 +59,8 @@ impl.Bind(ref.invariant("evidence_integrity")) {
 
 impl.Bind(ref.flow("evidence_cases")) {
     verified_by = [
+        impl.file("formal/quorum_process.py", purpose = "Enforce the original request deadline through the final read and retain incomplete exchanges."),
+        impl.file("formal/negative/quorum_failure.py", purpose = "Retain each interrupted handoff separately, including a response missing only its final newline."),
         impl.file("formal/Replay.tla", purpose = "Validate complete observed histories against the RecoveryOrder actions without accepting dead ends."),
         impl.file("formal/replay.py", purpose = "Stop a real writer at thirteen boundaries and reject three invalid traces on the reference format."),
         impl.file("formal/Budget.smt2", purpose = "Find a wrapping counterexample and check overflow-safe admission of unsigned 64-bit work."),

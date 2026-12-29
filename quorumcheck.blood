@@ -198,17 +198,22 @@ priv fn retained_check(mut db: branches.Database, pipe: replication.Peer) -> str
 
 // The first lookup on the old leader uses the actual completed dispatch.
 // A different reader of the same cut must neither authorize it nor be lost.
-priv fn completed_check(mut db: branches.Database, pipe: replication.Peer, advance: bool) -> str
+priv fn completed_check(mut db: branches.Database, pipe: replication.Peer, scenario: str) -> str
     needs { std.sys.Fs, commit.Events } fails { branches.Error, std.sys.IoError, commit.Error } {
     let _ = db.apply(1, .Write { branch: 0, changes: [.{ key: [1], value: .Some([7]) }] })?
     let live = db.admit(0, 1)?
-    let statement = db.readmit(live, 1)?
+    let other = db.acquire(1, .Branch { id: 0, at: .Head })?
+    let binding: Option<u64> = match scenario {
+        "zero" | "advance-zero" => .Some(0),
+        "held" | "advance-held" => .Some(other),
+        _ => .None,
+    }
+    let statement = db.readmit(live, 1, binding)?
     let reader = db.open_statement(statement, 1)?
     let saved = statement
     if db.get(reader, [1])? != .Some([7]) || db.read_admitted(statement, [1])? != .Some([7]) { return "bad statement" }
     db.finish(reader)?
-    let other = db.acquire(1, .Branch { id: 0, at: .Head })?
-    if advance {
+    if scenario.starts_with("advance") {
         let _ = db.apply(2, .Write { branch: 0, changes: [.{ key: [1], value: .Some([8]) }] })?
     }
     pipe.send("completed")?
@@ -263,6 +268,7 @@ priv fn recheck(move db: branches.Database, pipe: replication.Peer, allocate: bo
     e.start_at(b, 1)?
     if e.get(b, [1])? != .Some([10]) || e.lock(a, [1], .Wait)? != .Locked(.Some([10])) { return "bad candidate" }
     e.stage(a, .{ key: [1], value: .Some([11]) })?
+    if e.reserve_range(a, [3], 2)? != .Some(0) { return "bad reservation" }
     if allocate && e.reserve_shared(a, 1, [2], 1, 10)? != .Some(0) { return "bad allocation" }
     pipe.send("locked")?
     if pipe.receive(.Invalid)? != "contend" { fail commit.Error.Invalid }
@@ -278,6 +284,7 @@ priv fn recheck(move db: branches.Database, pipe: replication.Peer, allocate: bo
     if !e.resume_write(b)? { return "missing waiter" }
     if e.lock(b, [1], .Wait)? != .Locked(.Some([11])) { return "stale replacement" }
     if e.get(b, [1])? != .Some([10]) { return "moved reader" }
+    if e.reserve_range(b, [3], 1)? != .Some(2) { return "lost reservation" }
     "rechecked"
 }
 
@@ -345,8 +352,14 @@ priv fn row_decision(move db: branches.Database, pipe: replication.Peer, scenari
     "written"
 }
 
+priv layer PauseAgreement: commit.Events needs { std.sys.Stdio } {
+    fn reached(stage: str) fails { std.sys.IoError } {
+        if stage == "quorum_agreed" { pause(stage)? }
+    }
+}
+
 priv fn check(move db: branches.Database, pipe: replication.Peer) -> str
-    needs { std.sys.Fs, commit.Events }
+    needs { std.sys.Fs, std.sys.Stdio, commit.Events }
     fails { std.sys.IoError, commit.Error, branches.Error, transactions.Error } {
     let command = try {
         pipe.send("checking")?
@@ -363,7 +376,14 @@ priv fn check(move db: branches.Database, pipe: replication.Peer) -> str
     match command {
         "disconnect" => admission_check(mut db)?,
         "retain" => retained_check(mut db, pipe)?,
-        "advance" | "unchanged" => completed_check(mut db, pipe, command == "advance")?,
+        "advance" | "unchanged" | "advance-zero" | "zero" | "advance-held" | "held" =>
+            completed_check(mut db, pipe, command)?,
+        "agreement" => provide { PauseAgreement } {
+            try {
+                let _ = db.apply(1, .Write { branch: 0, changes: [.{ key: [1], value: .Some([7]) }] })?
+                "written"
+            } catch { commit.Error.Unknown => "unknown", _ => ? }
+        },
         "replace-value" | "write" => {
             let value: u8 = if command == "write" { 8 } else { 9 }
             let _ = db.apply(3, .Write { branch: 0, changes: [.{ key: [1], value: .Some([value]) }] })?
@@ -376,7 +396,7 @@ priv fn check(move db: branches.Database, pipe: replication.Peer) -> str
 }
 
 priv fn serve(move node: replication.Replica, pipe: replication.Peer, peer: replication.Peer, epoch: u64, admission: bool) -> u8
-    needs { std.sys.Fs, commit.Events, parser.PgQuery, executor.Pglz }
+    needs { std.sys.Fs, std.sys.Stdio, commit.Events, parser.PgQuery, executor.Pglz }
     fails { std.sys.IoError, commit.Error, branches.Error, transactions.Error } {
     let db = try { branches.Database.remote(move node, peer, epoch)? } catch {
         commit.Error.Unavailable => {
