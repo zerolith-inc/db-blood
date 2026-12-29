@@ -114,6 +114,22 @@ RULES = [
     ("DropIndexOwner", "IF target = owner", "IF TRUE", "LockOwner"),
     ("DropIndexOwner", r"""held' = held \cup {"ix"}""", "held' = held", "ProtectName"),
     ("Visibility", "UNCHANGED <<base, delta>>", "base' = parent' /\\ UNCHANGED delta", "ParentIsolation"),
+    ("MemberStart", "opened' = (request = current)", 'opened\' = (request = current \\/ request = "local")', "MemberOnly"),
+    ("PeerDecision", "current == epoch = 1", "current == TRUE", "NoLateDecision"),
+    ("PeerDecision", "THEN published' ELSE", "THEN AB ELSE", "PublishedBeforeReply"),
+    ("PeerDecision", r"epoch = 1 /\ live IN", "epoch = 1 IN", "NoLateDecision"),
+    ("PeerDecision", "pending' = pending", "pending' = FALSE", "NoRollback"),
+    ("PeerDecision", "IF pending THEN <<>> ELSE A", "A", "NoRollback"),
+    ("PeerDecision", "received' = AB", "received' = A", "Recovered"),
+    ("Handoff", "Distinct(votes')", "Len(votes')", "DistinctVotes"),
+    ("Handoff", r"epoch = leader /\ batch = wal[leader]", "epoch = leader", "DistinctVotes"),
+    ("Handoff", "term' = promise", "term' = 1", "DurableFence"),
+    ("Handoff", "AcceptOld == term = 1", "AcceptOld == TRUE", "RejectOld"),
+    ("Handoff", r" >= 2 /\ Live(leader)", " >= 2", "NoAuthority"),
+    ("Handoff", "IF Live(1) THEN", "IF TRUE THEN", "NoAuthority"),
+    ("Handoff", "{sent, <<>>}", "{wal[1], <<>>}", "SentOnly"),
+    ("Handoff", "![2] = wal[3]", "![2] = A", "Recovered"),
+    ("Handoff", "![1] = wal[2]", "![1] = IF Len(@) = Len(wal[2]) THEN @ ELSE wal[2]", "Complete"),
     ("Quorum", "IF Len(wal[2]) >= Len(wal[i])", "IF Len(wal[2]) < Len(wal[i])", "Preserve"),
     ("Quorum", "THEN wal[2] ELSE wal[i]", r"THEN wal[2] \o wal[i] ELSE wal[i]", "ElectionSource"),
     ("RequestRecovery", "Append(wal, Proposal)",
@@ -283,7 +299,7 @@ def reject_other_rules():
 
 
 if __name__ == "__main__":
-    if len(RULES) != 145 or len({r[0] for r in RULES}) != 26:
+    if len(RULES) != 161 or len({r[0] for r in RULES}) != 29:
         raise AssertionError("missing TLC mutation")
     reject_tla_rules()
     reject_other_rules()
