@@ -1,4 +1,5 @@
 """Compare scalar conversions and all UUID text/binary format combinations."""
+import struct
 import sys
 
 from harness.probe import run
@@ -43,6 +44,15 @@ def exercise(conn):
             result = conn.pgconn.exec_params(b"SELECT $1::jsonb", [b"\x01" + doc if fmt else doc], [3802], [fmt], output)
             check("JSONB", b"SELECT 1", result.command_status)
             observed.append((result.ftype(0), result.fsize(0), result.fformat(0), result.get_value(0, 0)))
+    conn.execute("CREATE TABLE wire_rel(k integer)")
+    conn.execute("INSERT INTO wire_rel VALUES (1)")
+    rel_oid = int(conn.execute("SELECT oid FROM pg_class WHERE relname='wire_rel'").fetchone()[0])
+    for oid, expected_name in ((1259, b"pg_class"), (rel_oid, b"wire_rel")):
+        raw_oid = struct.pack("!I", oid)
+        for sql in (b"SELECT $1", b"SELECT $1 FROM wire_rel", b"SELECT $1::text", b"SELECT $1::text FROM wire_rel"):
+            result = conn.pgconn.exec_params(sql, [raw_oid], [2205], [1], 0)
+            check("regclass param", (b"SELECT 1", expected_name), (result.command_status, result.get_value(0, 0)))
+            observed.append((sql.decode(), result.ftype(0), result.get_value(0, 0)))
     return observed
 
 

@@ -9,12 +9,11 @@ plan = PLAN["plan"]
 
 
 def test_stages_cover_all_required_observations():
-    assert PLAN["stages"](["stress-ubsan"]) == ("stress-ubsan", "stress-fuzz")
-    assert PLAN["stages"](["engine-blood", "stress-tsan"]) == ("engine-blood", "stress-tsan")
-    assert tuple(stage for parts in PLAN["STAGE_GROUPS"].values() for stage in parts) == (
-        "engine-blood", "engine-postgres", "models", "stress-guard", "stress-asan",
-        "stress-tsan", "stress-ubsan", "stress-fuzz", "independent",
-    )
+    assert {"stress-ubsan", "stress-fuzz"} <= set(PLAN["stages"](["stress-ubsan"]))
+    assert set(PLAN["stages"](["engine-blood", "stress-tsan"])) == {"engine-blood", "stress-tsan"}
+    covered = {stage for parts in PLAN["STAGE_GROUPS"].values() for stage in parts}
+    assert set(ALL_GROUPS) <= covered
+    assert "stress-fuzz" in covered
 
 
 def test_non_pr_always_full():

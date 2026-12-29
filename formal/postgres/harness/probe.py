@@ -23,7 +23,7 @@ def statements(commands):
 def run(executable, workload, recovered=None):
     """Compare each callback's return value. Assertion-only callbacks return None."""
     actions = [workload] if recovered is None else [workload, recovered]
-    with tempfile.TemporaryDirectory() as tmp, local.configured(Path(tmp)):
+    with tempfile.TemporaryDirectory(dir="/tmp") as tmp, local.configured(Path(tmp)):
         root = Path(tmp)
         port = local.free_port()
         expected = []

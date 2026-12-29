@@ -36,6 +36,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(HERE))
 from client_history import History, brief, incomplete
 from harness.checksum import crc32c
+from harness.local import postgres_reference
 
 EVIDENCE = Path("target/evidence")
 REPORT = EVIDENCE / "phase1-acceptance.json"
@@ -240,7 +241,7 @@ def load(name, binary, probe):
     elif name.startswith("single_s3/"):
         single = runpy.run_path(str(HERE / "single_server.py"), init_globals=dict(binary=binary))
     else:
-        from branch_process import compare
+        from harness.process import compare
         local = runpy.run_path(str(HERE / "local_process.py"))
         HOST, HISTORY = local["HOST"], History()
         return
@@ -825,7 +826,7 @@ def client_workflow(name, branch, root, stack, port):
         reference = local["free_port"]()
         (root / "reference").mkdir()
         shutil.copy(root / "operator", root / "reference/operator")
-        stack.enter_context(local["postgres_reference"](root / "reference", reference))
+        stack.enter_context(postgres_reference(root / "reference", reference))
     with local["running"](BINARY, root / "data", local["free_port"]()) as (_, conn):
         target, database = conn.info.port, "main"
         if branch:

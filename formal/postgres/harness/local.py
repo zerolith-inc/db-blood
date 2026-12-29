@@ -4,6 +4,7 @@ import secrets
 import signal
 import socket
 import subprocess
+import tempfile
 import time
 from base64 import b64encode
 from contextlib import closing, contextmanager
@@ -67,20 +68,21 @@ def postgres_reference(root, port):
         "local postgres postgres trust\nhostnossl main postgres 127.0.0.1/32 scram-sha-256\n"
     )
     ctl = ["pg_ctl", "-D", data, "-w", "-s"]
-    try:
-        options = f"-k {root} -h {HOST} -p {port}"
-        subprocess.run([*ctl, "-o", options, "-l", root / "log", "start"], check=True)
-        with psycopg.connect(host=str(root), port=port, user="postgres", dbname="postgres",
-                             require_auth="none", autocommit=True) as admin:
-            if admin.info.server_version != 180007:
-                raise AssertionError("expected PostgreSQL 18.7")
-            admin.execute("CREATE DATABASE main")
-            verifier = (root / "operator").read_text().strip()
-            admin.execute(psycopg.sql.SQL("ALTER ROLE postgres PASSWORD {}").format(verifier))
-        yield
-    finally:
-        if (data / "postmaster.pid").exists():
-            subprocess.run([*ctl, "-m", "immediate", "stop"], check=True)
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="zdb-pg.") as sock:
+        try:
+            options = f"-k {sock} -h {HOST} -p {port}"
+            subprocess.run([*ctl, "-o", options, "-l", root / "log", "start"], check=True)
+            with psycopg.connect(host=sock, port=port, user="postgres", dbname="postgres",
+                                 require_auth="none", autocommit=True) as admin:
+                if admin.info.server_version != 180007:
+                    raise AssertionError("expected PostgreSQL 18.7")
+                admin.execute("CREATE DATABASE main")
+                verifier = (root / "operator").read_text().strip()
+                admin.execute(psycopg.sql.SQL("ALTER ROLE postgres PASSWORD {}").format(verifier))
+            yield
+        finally:
+            if (data / "postmaster.pid").exists():
+                subprocess.run([*ctl, "-m", "immediate", "stop"], check=True)
 
 
 def server_env():

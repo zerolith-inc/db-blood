@@ -16,7 +16,6 @@ from pathlib import Path
 import psycopg
 
 from harness.local import HOST, command, configure, free_port, reference_wait, running, server_env, stop
-from harness.local import postgres_reference as postgres_reference
 from harness.reference import clear_pg_env, endpoint
 from harness.sql import completion, next_result, query, response
 
