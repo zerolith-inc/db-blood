@@ -194,7 +194,7 @@ def cancel_replacement(proc, main, work):
             else:
                 sock.sendall(bind + sync)
                 check(pair(), (wire["BOUND"], idle))
-            check(work.execute("SELECT * FROM items ORDER BY id").fetchall(), [(1, "base"), (2, "keep")])
+            check(work.execute("SELECT * FROM items ORDER BY id", prepare=False).fetchall(), [(1, "base"), (2, "keep")])
 
 
 def history_turns(proc, connect, rival, live, a):
