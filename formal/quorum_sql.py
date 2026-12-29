@@ -182,6 +182,31 @@ def row_decision(stack, root, traffic, one, two, three, scenario):
         require(exchange(one, three, "write", "written").count(True), 2)
 
 
+def agreement(stack, root, traffic, one, two, three, current):
+    require(exchange(one, three, "admission 1", "checking"), [True])
+    previous = three.send("inspect")
+    request = one.send("agreement")
+    while request.startswith(("probe ", "decide ")):
+        request = one.send(three.send(request))
+    require(request.partition(" ")[0], "follow")
+    if current:
+        require(one.send(three.send(request)), "quorum_agreed")
+        require(three.send("publication"), "0")
+        require(exchange(one, three, "", "written"), [True])
+    else:
+        require(one.send(previous), "unknown")
+        require(three.send("publication"), "0")
+
+
+def completed(stack, root, traffic, one, two, three, scenario):
+    require(exchange(one, three, "admission 1", "checking"), [True])
+    decisions = exchange(one, three, scenario, "completed")
+    require(decisions.count(True), 2 if scenario.startswith("advance") else 1)
+    require(exchange(two, three, "admission 2", "checking"), [True])
+    require(exchange(two, three, "replace-value", "updated").count(True), 1)
+    require(one.send("reuse"), "unavailable")
+
+
 def retained(stack, root, traffic, one, two, three, operation):
     require(exchange(one, three, "admission 1", "checking"), [True])
     if operation in ("resume", "retry"):
@@ -207,6 +232,8 @@ if __name__ == "__main__":
     for case, variants in ((handoff, (None, "before", "after")), (corrupt, (False, True)),
                            (recheck, ("recheck", "allocate")),
                            (row_decision, ROW_RESULTS),
+                           (completed, ("advance", "unchanged", "zero", "advance-zero", "held", "advance-held")),
+                           (agreement, (True, False)),
                            (retained, ("read", "head", "changed", "resume", "retry"))):
         for variant in variants:
             traffic = []

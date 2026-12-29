@@ -157,16 +157,19 @@ priv fn channel(node: Replica, request: Request) -> str {
     "${node.directory}/../decision-v3-${std.enc.hex_str(key)}"
 }
 
+priv fn held_by_sender(fd: std.os.Fd) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)) is .Err(std.sys.IoError { kind: .WouldBlock, .. })
+}
+
 priv fn claim(node: Replica, request: Request) needs { std.sys.Fs } fails { commit.Error } {
     let path = channel(node, request)
     let .Ok(fd) = try std.sys.Fs.open(path, .ReadNonBlockNoFollow) else { fail commit.Error.Unavailable }
     defer std.sys.Fs.close_quiet(move fd)
-    // Only the waiting leader holds this lock. Serialize with disconnect
-    // and consume the name exactly once. If unlink wins elsewhere, abort.
-    if (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)) is .Err(std.sys.IoError { kind: .WouldBlock, .. }) {
-        if (try std.sys.Fs.remove(path)) is .Ok(_) { return }
+    // The first observation leaves an unowned request alone. The second
+    // authorizes the decision after winning the race with withdrawal.
+    if !held_by_sender(fd) || !((try consume(path, fd)) is .Ok(true)) || !held_by_sender(fd) {
+        fail commit.Error.Unavailable
     }
-    fail commit.Error.Unavailable
 }
 
 // Losing a cleanup race cannot replace a completed decision.
@@ -174,10 +177,10 @@ priv fn cancel(path: str) needs { std.sys.Fs } {
     try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => return }
 }
 
-// Compete with claim's unlink by moving the request out of reach first.
-// Only the file still held by this leader can prove non-delivery. Checking
-// the name before removing it would leave a race with the peer.
-priv fn withdraw(path: str, locked: std.os.Fd) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+// Claim and withdrawal compete for a single rename. Compare identity
+// afterwards, while the original descriptor is still open. A replacement
+// at the request path proves neither delivery nor cancellation.
+priv fn consume(path: str, locked: std.os.Fd) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     let taken = "$path.withdrawn"
     let slot = std.sys.Fs.open(taken, .CreateNew)?
     defer std.sys.Fs.close_quiet(move slot)
@@ -207,7 +210,7 @@ priv fn pipe_decision(leader: Replica, pipe: Peer, request: Request) -> Decision
         commit.Error.Unavailable => {
             // A refusal may be for a duplicate after publication.
             if request.publish {
-                if !((try withdraw(path, fd)) is .Ok(true)) { fail commit.Error.Unknown }
+                if !((try consume(path, fd)) is .Ok(true)) { fail commit.Error.Unknown }
             } else { cancel(path) }
             fail commit.Error.Unavailable
         },
@@ -236,6 +239,7 @@ pub fn Replica.publish_remote(mut leader: Replica, pipe: Peer, vote: Vote) -> Ve
     needs { std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error } {
     let end = leader.state.entries.len()
     agreed(leader, vote, leader.id, end)?
+    commit.Events.reached("quorum_agreed")?
     let request = probe(leader, pipe, .Some(vote.id), end)?
     begin_publication(mut leader, end)?
     let result = remote(leader, pipe, request, end)?
