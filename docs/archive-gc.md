@@ -19,6 +19,22 @@ An insert at position 5 has also committed locally. A restore from the external 
 - The checker removes or corrupts each of G's five dependencies and A's seven dependencies in turn. Corruption includes a partially written manifest. WAL cases include a missing first or last record, duplicates, reversed order, records beyond the published position, and uncommitted records. If the system cannot determine what the references point to, GC also stops deleting data.
 - The checker compares the uploads against an independent record of the checkpoint position, its dependencies, and each commit. If a checkpoint covering position 2 claims to cover position 3 and the restore applies only WAL record 4, key 1 incorrectly retains the value `old`. The system halts publication, restore, and GC if it detects this false claim or a replacement directory, catalog, run, or WAL under the same generation name, even if the final rows happen to match.
 
+## Publishing across checkpoints
+
+A copy restored at position 2 writes 99 at positions 3 and 4 and checkpoints at 5. If the original database has already published 30 at position 3, even the latest publication token cannot authorize the copy to replace it. A restore still returns 30. The [disk tests](../pkg/host/archive_tests.blood) and [publication model](../formal/ArchiveLineage.tla) cover this case.
+
+Local publication requires a writable source and a dedicated destination. Before replacing `selected-v2`, the publisher syncs a 172-byte `ZAL3` receipt in `log2-<generation>/lineage.v3` on the source. It records both verified tokens, the manifest digest and the published WAL extent and digest. If the process stops on either side of the switch, a retry can compare both tokens with the actual selector. A checkpoint verifies the receipt and writes it into the next log before switching `current.v3`. Collection removes the old receipt with its log.
+
+Suppose publication stops after preparing 3 against 2. Copy the source to A and B. A checkpoints and prepares 4, then B publishes 3 first. The store rejects A's stale ETag. A can retry with the latest token once it verifies that its history includes 3. The [S3 test](../formal/s3_restore.py) repeats interrupted preparations through 6 with competing publications at 3 and 4.
+
+When a new preparation displaces an unresolved one, the publisher writes and reads back an immutable `ZLP2` object containing the old base and candidate tokens and the SHA-256 digest of any previous link. A 204-byte `ZAL4` receipt stores the newest link digest. A retry in a later generation follows these links from newest to oldest only if neither local token proves ancestry. Missing or damaged evidence required for the update stops publication. Confirming the latest candidate releases the local reference. Other copies may still need the remote objects, so the publisher leaves them in place. Restore needs only the selected dependencies.
+
+Two histories can diverge at position 3, writing 30 and 99, then both write 40 at 4 and checkpoint at 5 after the retention window. Even with identical remaining rows and timestamps, the second writer cannot reconfirm 5 or advance to 6 after the first publishes 3 and 5.
+
+Every `ZJM3` manifest includes 32 bytes of history, initially all zero. Each checkpoint hashes the previous sealed manifest, the committed WAL prefix (including an empty prefix) and each ordered new block separately with SHA-256. It hashes the concatenated digests again. The publication token covers the entire manifest, preserving the distinction after WAL collection. This digest cannot recover discarded updates or authenticate a writer with unrestricted access to the files.
+
+An exact retry can reconstruct a missing local receipt. Restore writes one for the selected position. If collection has removed the old logs and ancestry cannot be proven, publication fails. Recovery refuses older manifest formats.
+
 ## Checking that a restore stops at the published position after disk loss
 
 The [Blood restore test](../formal/archive_restore.py) saves a real checkpoint and WAL, then deletes the original directory. It takes a checkpoint at position 10, updates branch 9 at 11, releases snapshot 5 at 12, and writes the same value again at 13. Even with a complete external copy of the WAL through 13, the test requires the following results for each published position.
@@ -34,7 +50,15 @@ For each position, the [ordering model](../formal/ArchiveRestore.tla) generates 
 
 The selected publication record supplies the generation, database-wide position, WAL end offset, and the keys and SHA-256 digests for the manifest, head, published WAL range, and each run. The Blood restore procedure locks a private empty directory and checks the database ID, generation, head, published WAL range, runs and replay position before staging. It reopens the staged store in `.restore-v2`, writes the identity, publishes `db.v2` by rename and syncs the directory. The test verifies that `db.v2` is absent both before and after the forced termination, then retries in a new empty directory.
 
-Run `nix develop -c tools/verify branches`. The test selects the publication record and supplies the objects. Separate tests cover actual S3 communication.
+Run `nix develop -c tools/verify branches` for these cases. The local restore fixture supplies the selected publication and objects.
+
+## Conditional publication on S3
+
+The same command runs an [anonymous loopback test](../formal/s3_restore.py). It first verifies that the pinned `rclone serve s3` rejects duplicate creation and replacement with a stale ETag with HTTP 412.
+
+The publisher locks a quiescent database and stores its manifest, head, committed WAL prefix and runs under database-specific keys derived from SHA-256 digests. It never overwrites an existing immutable object. It reads every object back, verifies the bytes and replays the database in a private directory on the source. It then creates `selected-v2` with `If-None-Match: *` or replaces it with `If-Match` using the ETag from the selector read. Retrying the same publication resolves an uncertain outcome after a lost reply.
+
+Stopping just before the switch from 11 to 12 leaves 11 restorable. Losing the reply after the switch leaves 12 selected. A delayed writer with a divergent history through 13 cannot overwrite it even with the latest token. After deleting the sources, the test restores 12 into two empty directories and checks the installed bytes and reopened state. Removing the required WAL prevents restore.
 
 ## Which references must be released before GC can reclaim space?
 
@@ -63,4 +87,4 @@ The test injects one fault at a time into the same checks and verifies that the 
 | Skip the second check of the source generation | B overwrites A after A is published |
 | Ignore references immediately before GC deletes data | GC deletes G even though it was pinned after candidate selection |
 
-The model assumes an atomic switch of the publication record, corruption detection, and commit information for each WAL record. For the catalog, it checks only whether a reference exists. Separate tests still need to cover actual S3 communication, obtaining commit information, byte-level validation, storage limits, mutual exclusion under concurrency, and Blood restores involving indexes and administrative operations.
+The model assumes an atomic switch of the publication record, corruption detection, and commit information for each WAL record. For the catalog, it checks only whether a reference exists. Tests outside this model cover loopback S3 communication, commit evidence, byte-level validation and lock contention. Storage limits and Blood restores involving indexes and administrative operations still require separate checks.
