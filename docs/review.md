@@ -11,7 +11,7 @@ The workflow on main uses the official Python SDK to start a separate `codex app
 
 The internal gateway receives the diff, the milestones and relevant AEL from the base revision, and up to five issues in this repository that the PR closes. It receives neither the PR description nor the implementer's conversation. If there are no linked issues, the reviewers use the specifications alone. The person merging the PR should also check the original request.
 
-Each role can read files and search text at the reviewed commit up to 24 times in total. Each result includes the first 16,000 characters and flags any truncation. Shell commands and external searches are disabled. If a provider safety filter falsely interrupts the primary reviewer model on crash or fault-injection code, the runner retries with the configured fallback Codex review models. Reproduce findings using regular CI and a separate workspace.
+Each role can read files and search text at the reviewed head or base commit up to 24 times per model attempt. Each `read_source` call returns 16,000 characters from the requested `offset` and flags any remaining tail so long files can be paged in full. Shell commands and external searches are disabled. If a provider safety filter falsely interrupts the primary reviewer model on crash or fault-injection code, the runner retries with the configured fallback Codex review models. Reproduce findings using regular CI and a separate workspace.
 
 ## Maintainer checks before merging
 
@@ -37,7 +37,7 @@ Before completing a milestone, supply the 40-character SHA of the ancestor from 
 gh workflow run review.yml --ref main -f pr=42 -f since="$(git rev-parse "$MILESTONE_BASE")"
 ```
 
-If the previous result is available and the base tree, request and review code match, an identical tree reuses that result. A push that adds commits focuses the review on previous findings and the effects of the fixes. When needed to stay within the 1,200,000-byte payload limit, secondary AEL contracts are replaced with `read_source` pointers while keeping `docs/milestones.md` and `.ael/phase1.k` inline. If adding the incremental diff would exceed 1,200,000 bytes, the reviewer examines the full current patch and rechecks the previous findings. Other changes trigger a full review. If the required input still exceeds the limit, the review remains incomplete. No patch input is truncated. If the integration cannot be split, supplement it with independent review and record the scope covered.
+If the previous result is available and the base tree, request and review code match, an identical tree reuses that result. A push that adds commits focuses the review on previous findings and the effects of the fixes. When needed to stay within the 1,000,000-byte payload limit, unmodified secondary AEL contracts are replaced with `read_source(revision='base', offset=...)` pointers while keeping `docs/milestones.md`, `.ael/phase1.k` and any modified AEL contracts inline, and diff hunk context tightens from `-U3` to `-U1` without truncating changed lines. If adding the incremental diff would exceed 1,000,000 bytes, the reviewer examines the full current patch and rechecks the previous findings. Other changes trigger a full review. If the required input still exceeds the limit, the review remains incomplete. No patch input is truncated. If the integration cannot be split, supplement it with independent review and record the scope covered.
 
 ## Maintainer operations
 
