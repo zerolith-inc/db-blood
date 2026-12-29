@@ -69,7 +69,7 @@ ael.Operation(ref.component("postgres"), "execute") {
 }
 
 impl.Bind(ref.component("postgres")) {
-    owns = [impl.glob("pkg/parser/**"), impl.glob("pkg/executor/**"), impl.glob("pkg/catalog/**"), impl.glob("pkg/pgwire/**"), impl.glob("formal/sql_process.py"), impl.glob("formal/extended_process.py"), impl.glob("formal/savepoint_process.py"), impl.glob("formal/psql_dml.py")]
+    owns = [impl.glob("pkg/parser/**"), impl.glob("pkg/executor/**"), impl.glob("pkg/catalog/**"), impl.glob("pkg/pgwire/**"), impl.glob("formal/sql_process.py"), impl.glob("formal/extended_process.py"), impl.glob("formal/savepoint_process.py"), impl.glob("formal/psql_dml.py"), impl.glob("formal/psql_process.py")]
 }
 
 impl.Bind(ref.invariant("sql_observations")) {
@@ -225,6 +225,8 @@ ael.Flow("client_matrix") {
 impl.Bind(ref.flow("client_matrix")) {
     verified_by = [
         impl.file("formal/psql_dml.py", purpose = "Compare simple and extended UPDATE, bound parameter types, filtered DELETE RETURNING and count(*) on PostgreSQL 18.7 and the release process, including empty results and rollback after a constraint violation."),
+        impl.file("formal/psql_process.py", purpose = "Replay the identical psql workload and controls, reissue all 11 catalog queries, and check transactional changes on a second table."),
+        impl.file("formal/describe_results.jsonl", purpose = "Preserve PostgreSQL 18.7 command tags, field names, types, modifiers and rows behind the psql display. Only the relation OID varies."),
         impl.file("formal/postgres/JdbcPool.java", purpose = "Observe prepared writes, the fourth row and its byte 0x2a before failure, transaction states and binary results across two logical leases on one pgJDBC connection."),
         impl.file("nix/sqlancer.nix", purpose = "Run the JDBC probe with the pinned PostgreSQL driver and Unix socket transport."),
         impl.file("formal/postgres/compat.py", purpose = "Check the frozen JDBC transcript on PostgreSQL 18.7, reject mutations and compare the same workload on the peer."),
