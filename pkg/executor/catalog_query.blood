@@ -5,7 +5,6 @@ priv struct CatalogRows {
     columns: Vec<CatalogColumn> = [],
     rows: Vec<Vec<Option<str>>> = [],
 }
-priv struct Scalar { field: Field, value: Option<str> = .None }
 
 priv fn attribute(node: std.json.Value, key: str) -> str fails { NotFound } {
     node.get(key)?.as_str() ?? fail NotFound {}
@@ -46,8 +45,7 @@ priv fn catalog_join(data: CatalogData, left: CatalogRows, right: CatalogRows, o
     let result = CatalogRows { columns: left.columns.clone() }
     for col in right.columns { result.columns.push(col.clone()) }
     if on is .Some(expr) {
-        let condition = catalog_expr(data, result.columns, [], expr)?
-        if condition.field.oid != 16 { fail NotFound {} }
+        let _ = catalog_truth(catalog_expr(data, result.columns, [], expr)?)?
     }
     // Bound materialized intermediates before building a Cartesian product.
     if !left.rows.is_empty() && right.rows.len() > 100000 / left.rows.len() { fail Diagnostic { code: "54000" } }
@@ -56,7 +54,7 @@ priv fn catalog_join(data: CatalogData, left: CatalogRows, right: CatalogRows, o
         for b in right.rows {
             let row = a.clone()
             for x in b { row.push(x.clone()) }
-            if on is .Some(expr) && catalog_expr(data, result.columns, row, expr)?.value != .Some("t") { continue }
+            if on is .Some(expr) && catalog_truth(catalog_expr(data, result.columns, row, expr)?)? != .Some("t") { continue }
             result.rows.push(move row)
             matched = true
         }
@@ -80,16 +78,21 @@ priv fn catalog_project(data: CatalogData, input: CatalogRows, query: std.json.V
         parser.fields(item, ["val", "name", "location"])?
         let expr = item.get("val")?
         let field = catalog_expr(data, input.columns, [], expr)?.field
+        field.oid = catalog_output_type(field.oid)
         if (try item.get("name")) is .Ok(alias) { field.name = alias.as_str() ?? fail NotFound {} }
+        else if field.name == "?column?" && (try expr.get("TypeCast")) is .Ok(cast) {
+            field.name = catalog_name(cast.get("typeName")?.get("names")?)?
+        }
         output.columns.push(.{ field })
         values.push(expr)
     }
     let predicate: Option<std.json.Value> = try query.get("whereClause")
-    if predicate is .Some(expr) && catalog_expr(data, input.columns, [], expr)?.field.oid != 16 { fail NotFound {} }
+    if predicate is .Some(expr) { let _ = catalog_truth(catalog_expr(data, input.columns, [], expr)?)? }
     let sort: Option<std.json.Value> = try query.get("sortClause")
+    if sort is .Some(terms) { let _ = catalog_sort(data, input.columns, [], output.columns, [], terms)? }
     let order: Vec<Tuple> = []
     for row in input.rows {
-        if predicate is .Some(expr) && catalog_expr(data, input.columns, row, expr)?.value != .Some("t") { continue }
+        if predicate is .Some(expr) && catalog_truth(catalog_expr(data, input.columns, row, expr)?)? != .Some("t") { continue }
         let projected: Vec<Option<str>> = []
         for expr in values { projected.push(catalog_expr(data, input.columns, row, expr)?.value.clone()) }
         if sort is .Some(terms) {
@@ -106,6 +109,27 @@ priv fn catalog_project(data: CatalogData, input: CatalogRows, query: std.json.V
     output
 }
 
+// A bare ORDER BY name refers to the output list before the input
+// namespace. This lookup also runs when no row survives the predicate.
+priv fn catalog_sort_position(expr: std.json.Value, output: [CatalogColumn]) -> Option<u64> fails { NotFound } {
+    if (try expr.get("A_Const")) is .Ok(n) {
+        let pos = n.get("ival")?.get("ival")?.as_u64() ?? fail NotFound {}
+        if pos == 0 || pos > output.len { fail NotFound {} }
+        return .Some(pos-1)
+    }
+    let .Ok(col) = try expr.get("ColumnRef") else { return .None }
+    let names = col.get("fields")?
+    if names.len() != 1 { return .None }
+    let name = attribute(names.at(0)?.get("String")?, "sval")?
+    let found: Option<u64> = .None
+    for i in 0..output.len {
+        if output[i].field.name != name { continue }
+        if found.is_some() { fail NotFound {} }
+        found = .Some(i)
+    }
+    found
+}
+
 priv fn catalog_sort(data: CatalogData, input: [CatalogColumn], row: [Option<str>],
     output: [CatalogColumn], projected: [Option<str>], terms: std.json.Value) -> Vec<u8> fails { NotFound, Diagnostic } {
     let columns: Vec<keys.Column> = []
@@ -116,18 +140,18 @@ priv fn catalog_sort(data: CatalogData, input: [CatalogColumn], row: [Option<str
         let dir = attribute(term, "sortby_dir")?
         if dir != "SORTBY_ASC" && dir != "SORTBY_DESC" && dir != "SORTBY_DEFAULT" { fail NotFound {} }
         if attribute(term, "sortby_nulls")? != "SORTBY_NULLS_DEFAULT" { fail NotFound {} }
-        let value = if (try expr.get("A_Const")) is .Ok(n) {
-            let pos = n.get("ival")?.get("ival")?.as_u64() ?? fail NotFound {}
-            if pos == 0 || pos > projected.len() { fail NotFound {} }
-            Scalar { field: output[pos-1].field.clone(), value: projected[pos-1].clone() }
+        let value = if catalog_sort_position(expr, output)? is .Some(pos) {
+            Scalar { field: output[pos].field.clone(), value: if projected.is_empty() { .None } else { projected[pos].clone() } }
         } else { catalog_expr(data, input, row, expr)? }
-        let numeric = value.field.oid == 21 || value.field.oid == 23 || value.field.oid == 26
+        if row.is_empty() { continue }
+        let numeric = catalog_integer(value.field.oid) || value.field.oid == 26
         columns.push(.{ kind: if numeric { .Bigint } else { .TextC }, desc: dir == "SORTBY_DESC" })
         if value.value is .Some(text) {
             if numeric { parts.push(.Bigint(std.num.parse_i64(text) ?? fail NotFound {})) }
             else { parts.push(.Text(text.clone())) }
         } else { parts.push(.Null) }
     }
+    if row.is_empty() { return [] }
     let .Ok(bytes) = try keys.encode(columns, parts) else { fail NotFound {} }
     bytes
 }
