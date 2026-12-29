@@ -6,6 +6,8 @@ import runpy
 from struct import pack
 import sys
 
+import psycopg
+
 probe = runpy.run_path(str(Path(__file__).with_name("bytea_process.py")))
 check, command, values = probe["check"], probe["command"], probe["values"]
 
@@ -32,7 +34,47 @@ FIELDS = [(b"oid", 26, 4, 1259, 1), (b"attnum", 21, 2, 1249, 5),
           (b"nspname", 19, 64, 2615, 2), (b"?column?", 16, 1, 0, 0), (b"?column?", 16, 1, 0, 0)]
 
 
+def permanent_rows(conn):
+    command(conn, "SELECT k FROM initial", "SELECT 0")
+    row = command(conn, "SELECT k FROM shadow", "SELECT 1")
+    check("permanent target", b"1", row.get_value(0, 0))
+
+
+def prepared_targets(conn):
+    pg = conn.pgconn
+    # Only the first temporary namespace changes the search path.
+    for name in ("initial", "shadow"):
+        command(conn, f"CREATE TABLE {name}(k bigint)", "CREATE TABLE")
+        plan = pg.prepare(name.encode(), f"INSERT INTO {name} VALUES($1)".encode())
+        check("prepare", probe["pq"].ExecStatus.COMMAND_OK, plan.status)
+        command(conn, f"CREATE TEMP TABLE {name}(k bigint)", "CREATE TABLE")
+        check("insert", b"INSERT 0 1", pg.exec_prepared(name.encode(), [b"1"]).command_status)
+    check("first namespace", b"1", command(conn, "SELECT k FROM initial", "SELECT 1").get_value(0, 0))
+    command(conn, "SELECT k FROM shadow", "SELECT 0")
+    with psycopg.connect(conn.info.dsn, autocommit=True) as peer:
+        permanent_rows(peer)
+        # Invalidate the original relation. The new lookup finds the temporary table.
+        command(peer, "CREATE INDEX old_idx ON shadow(k)", "CREATE INDEX")
+        check("rebind", b"INSERT 0 1", pg.exec_prepared(b"shadow", [b"2"]).command_status)
+        check("temporary target", b"2", command(conn, "SELECT k FROM shadow", "SELECT 1").get_value(0, 0))
+        permanent_rows(peer)
+
+    command(conn, "CREATE INDEX new_idx ON shadow(k)", "CREATE INDEX")
+    names = command(conn, """SELECT c.oid::regclass, c.oid::regclass::text FROM pg_catalog.pg_class c
+        WHERE c.relname='shadow' ORDER BY c.relpersistence""", "SELECT 2")
+    check("visible names", [[b"public.shadow"] * 2, [b"shadow"] * 2],
+          [[names.get_value(i, j) for j in range(2)] for i in range(2)])
+    definitions = command(conn, """SELECT pg_catalog.pg_get_indexdef(c.oid),
+        pg_catalog.pg_get_indexdef(c.oid,0,true) FROM pg_catalog.pg_class c
+        WHERE c.relname IN ('old_idx','new_idx') ORDER BY c.relpersistence""", "SELECT 2")
+    public = b"CREATE INDEX old_idx ON public.shadow USING btree (k)"
+    check("index owners", [[public, public], [b"CREATE INDEX new_idx ON pg_temp.shadow USING btree (k)",
+          b"CREATE INDEX new_idx ON shadow USING btree (k)"]],
+          values(definitions, [(b"pg_get_indexdef", 25, -1, 0)] * 2))
+
+
 def exercise(conn):
+    prepared_targets(conn)
     display = probe["local"]["client"]["psql"](
         conn.info.dsn, "CREATE TABLE z(k bigint PRIMARY KEY,v bytea);\n\\d public.z\n", script=True)
     check("permanent bytea display", (0, b"CREATE TABLE\nk|bigint||not null|\nv|bytea|||\n", b""), display)
@@ -81,6 +123,7 @@ def exercise(conn):
 
 
 def readback(conn):
+    permanent_rows(conn)
     command(conn, "SELECT label FROM fields", "SELECT 0")
     command(conn, "SELECT body FROM fields", "42703")
 

@@ -49,6 +49,29 @@ def readback(conn, rows):
     return oid
 
 
+def catalog_cycles(exchange, run, observer):
+    message, row, complete = wire["message"], wire["row"], wire["complete"]
+    sync, idle = message(b"S"), (b"Z", b"I")
+    query = "SELECT oid FROM pg_catalog.pg_namespace WHERE oid=2200"
+    result = (wire["description"](wire["column"]("oid", 26, table=2615, number=1)),
+              row(b"2200"), complete("SELECT 1"))
+    exchange(message(b"Q", wire["string"](query + ";" + query)), *result, *result, idle)
+
+    # Sync commits the write even though executing the prepared SELECT
+    # in a later cycle will fail. Neither Describe may evaluate its rows.
+    execute(observer, "CREATE TABLE staged(k bigint)", {"tag": "CREATE TABLE"})
+    sql = ("SELECT (SELECT oid FROM pg_catalog.pg_type WHERE oid IN (17,20)) AS v "
+           "FROM pg_catalog.pg_namespace WHERE oid=2200")
+    desc = wire["description"](wire["column"]("v", 26))
+    exchange(run("INSERT INTO staged VALUES(1)") + wire["parse"]("scalar", sql)
+             + wire["describe"](b"S", "scalar") + sync,
+             wire["PARSED"], wire["BOUND"], wire["NO_DATA"], complete("INSERT 0 1"),
+             wire["PARSED"], wire["parameters"](), desc, idle)
+    exchange(wire["bind"]("", "scalar") + wire["describe"](b"P", "") + wire["execute"]("") + sync,
+             wire["BOUND"], desc, (b"E", [b"C21000"]), idle)
+    execute(observer, "SELECT k FROM staged", dict(tag="SELECT 1", fields=FIELDS[:1], rows=[["1"]]))
+
+
 def parse_analysis(exchange, run, observer):
     parse, complete = wire["parse"], wire["complete"]
     parsed, bound, no_data = wire["PARSED"], wire["BOUND"], wire["NO_DATA"]
@@ -1662,6 +1685,7 @@ def transcript(conn, observer, oid, reference):
         exchange(run("ROLLBACK") + sync, parsed, bound, no_data, complete("ROLLBACK"), idle)
         exchange(run(SELECT) + sync, parsed, bound, frames["columns"](oid),
                  row(b"1", None), row(b"2", b""), row(b"3", "猫".encode()), complete("SELECT 3"), idle)
+        catalog_cycles(exchange, run, observer)
         parse_analysis(exchange, run, observer)
         bind_casts(exchange, run, observer)
         rebound = rebind(exchange, observer)
