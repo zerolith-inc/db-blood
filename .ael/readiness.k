@@ -55,8 +55,9 @@ impl.Bind(ref.flow("preflight_cases")) {
     verified_by = [
         impl.file("tools/readiness", purpose = "Reconcile the complete evaluated specification with runtime observations, candidate obligations and gaps."),
         impl.file("formal/vectors/operations.tsv", purpose = "Require one primary schedule per qualified operation and preserve all additional operation-to-flow edges."),
-        impl.file("formal/vectors/preflight.tsv", purpose = "Freeze each distinguishing failure, reference source, expected detector and candidate condition."),
-        impl.file("formal/negative/rules.py", purpose = "Challenge TLC, Lean, Alloy, Z3 and native Blood in private copies."),
+        impl.file("formal/vectors/preflight.tsv", purpose = "Map each invariant to its distinguishing failure, reference source, expected detector and candidate condition."),
+        impl.file("formal/negative/rules.py", purpose = "Challenge TLC, Lean, Alloy and Z3 in private copies."),
+        impl.file("formal/negative/blood_rules.py", purpose = "Challenge native and VM Blood in private copies."),
         impl.file("formal/branch_scope.py", purpose = "Exercise the customer scope reference model independently from product behavior."),
         impl.file("formal/vectors/branch_scope.tsv", purpose = "Require every distinct branch scope fault and its expected detector."),
         impl.file("formal/BranchScope.lean", purpose = "Check the laws for scoped identity and review."),

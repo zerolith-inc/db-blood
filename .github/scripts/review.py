@@ -12,12 +12,12 @@ from pathlib import Path
 
 from openai_codex import CodexConfig, ExternalMessage, Thread
 from openai_codex.client import CodexClient
-from openai_codex.generated.v2_all import ReasoningEffort
+from openai_codex.generated.v2_all import ContextCompactionThreadItem, ReasoningEffort
 
 REPO = "zerolith-inc/db"
 API = f"https://api.github.com/repos/{REPO}"
 GATEWAY = "https://zerolith-ai-gateway.fly.dev/v1"
-MAX_INPUT_BYTES = 1_200_000
+MAX_INPUT_BYTES = 1_000_000
 MAX_LOOKUPS = 24
 ROLES = {
     "defect": "Check software correctness, crash recovery, durability, concurrency ordering and test coverage against the declared AEL specifications.",
@@ -59,13 +59,14 @@ def git(*args):
     return subprocess.check_output(["git", *args]).decode(errors="replace").rstrip("\n")
 
 
-def diff(base, head):
-    return git("diff", "--no-ext-diff", "--no-textconv", "--no-renames", "-U3", base, head)
+def diff(base, head, unified=3):
+    return git("diff", "--no-ext-diff", "--no-textconv", "--no-renames", f"-U{unified}", base, head)
 
 
-def context(base, head):
+def context(base, head, files=None):
     # Only read the base's contracts. Proposed changes to them are in the diff.
-    files = git("diff", "--no-renames", "--name-only", "-z", base, head).split("\0")
+    if files is None:
+        files = git("diff", "--no-renames", "--name-only", "-z", base, head).split("\0")
     contracts = {"docs/milestones.md": git("show", f"{base}:docs/milestones.md")}
     for path in git("ls-tree", "-r", "--name-only", base, ".ael").splitlines():
         if not path.endswith(".k"):
@@ -88,23 +89,56 @@ def linked_requests(number):
     return [r for r in refs if r["repository"]["nameWithOwner"] == REPO]
 
 
-TOOLS = {"read_source": "Read a repository-relative file at the reviewed revision.",
-         "search_source": "Search for a literal string in the reviewed revision."}
+TOOLS = {
+    "read_source": (
+        "Read a repository-relative file at the reviewed head (default) or base revision, with optional character offset.",
+        {
+            "type": "object",
+            "required": ["query"],
+            "properties": {
+                "query": {"type": "string"},
+                "revision": {"type": "string", "enum": ["head", "base"]},
+                "offset": {"type": "integer", "minimum": 0},
+            },
+            "additionalProperties": False,
+        },
+    ),
+    "search_source": (
+        "Search for a literal string in the reviewed head (default) or base revision.",
+        {
+            "type": "object",
+            "required": ["query"],
+            "properties": {
+                "query": {"type": "string"},
+                "revision": {"type": "string", "enum": ["head", "base"]},
+            },
+            "additionalProperties": False,
+        },
+    ),
+}
 
 
-def lookup(head, tool, query):
+def lookup(head, tool, query, *, base=None, revision="head", offset=0):
     if not isinstance(query, str) or not query or len(query) > 500 or "\0" in query:
         raise ValueError("Invalid query")
+    if revision not in ("head", "base") or not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
+        raise ValueError("Invalid revision or offset")
+    target = (base or head) if revision == "base" else head
     if tool == "read_source" and not Path(query).is_absolute() and ".." not in Path(query).parts:
-        text = git("cat-file", "blob", f"{head}:{query}")
-    elif tool == "search_source":
-        text = git("grep", "-nIF", "-e", query, head, "--").replace(head + ":", "")
+        text = git("cat-file", "blob", f"{target}:{query}")
+    elif tool == "search_source" and offset == 0:
+        text = git("grep", "-nIF", "-e", query, target, "--").replace(target + ":", "")
     else:
         raise ValueError("Unsupported lookup")
-    return text if len(text) <= 16000 else text[:16000] + "\n[truncated]"
+    chunk = text[offset:offset + 16000]
+    if offset + 16000 < len(text):
+        if tool == "read_source":
+            return f"{chunk}\n[truncated at {offset + 16000} of {len(text)}; pass offset={offset + 16000} to continue]"
+        return f"{chunk}\n[truncated at {offset + 16000} of {len(text)}]"
+    return chunk
 
 
-def source_tools(head):
+def source_tools(head, base=None):
     calls = 0
 
     def handle(method, params):
@@ -115,7 +149,15 @@ def source_tools(head):
             return {"success": False, "errorMessage": "Lookup budget spent. Finalize the review now."}
         calls += 1
         try:
-            text = lookup(head, params["tool"], params["arguments"]["query"])
+            args = params["arguments"]
+            text = lookup(
+                head,
+                params["tool"],
+                args["query"],
+                base=base,
+                revision=args.get("revision", "head"),
+                offset=args.get("offset", 0),
+            )
         except (KeyError, TypeError, ValueError, subprocess.CalledProcessError):
             return {"success": False, "errorMessage": "No match or invalid path"}
         print("Source lookup", calls, params["tool"], len(text), flush=True)
@@ -128,31 +170,50 @@ def review_payload(inputs):
     return json.dumps(inputs, ensure_ascii=False)
 
 
+def fits_limit(payload, limit):
+    return len(payload.encode()) <= limit and len(payload) <= limit
+
+
 def compact_contracts(inputs, limit):
     payload = review_payload(inputs)
-    if len(payload.encode()) <= limit or not isinstance(inputs.get("contracts"), dict):
+    if fits_limit(payload, limit):
         return inputs, payload
     compacted = dict(inputs)
-    contracts = {}
-    for path, body in inputs["contracts"].items():
-        if path in ("docs/milestones.md", ".ael/phase1.k"):
-            contracts[path] = body
-        else:
-            contracts[path] = "[Contract omitted for size; inspect with read_source if needed]"
-    compacted["contracts"] = contracts
-    return compacted, review_payload(compacted)
+    if isinstance(inputs.get("contracts"), dict):
+        keep_inline = {"docs/milestones.md", ".ael/phase1.k", *inputs.get("modified_contracts", ())}
+        contracts = {}
+        for path, body in inputs["contracts"].items():
+            if path in keep_inline:
+                contracts[path] = body
+            else:
+                contracts[path] = "[Unmodified base contract omitted for size; inspect with read_source(query, revision='base', offset=0) if needed]"
+        compacted["contracts"] = contracts
+        payload = review_payload(compacted)
+        if fits_limit(payload, limit):
+            return compacted, payload
+    if compacted.get("base") and compacted.get("head") and isinstance(compacted.get("patch"), str):
+        # Tighten hunk context from -U3 to -U1 without truncating any changed lines.
+        try:
+            compacted["patch"] = diff(compacted["base"], compacted["head"], unified=1)
+            payload = review_payload(compacted)
+        except subprocess.CalledProcessError:
+            pass
+    return compacted, payload
 
 
 def is_safety_block(exc):
-    msg = str(exc).lower()
-    return "cybersecurity" in msg or "flagged for possible" in msg
+    text = str(exc).lower()
+    return ("flagged for possible cybersecurity" in text
+            or "cybersecurity_policy_violation" in text)
 
 
-def run_model(model, effort, instructions, head, payload):
+def run_model(model, effort, instructions, head, payload, base=None):
     with tempfile.TemporaryDirectory() as home:
-        # ExternalMessage uses the tool output budget (four bytes per token).
+        # Use the models' 872k context window so 1 MB payloads plus 24 lookups
+        # never trigger App Server auto-compaction (~245k under the 272k default).
         Path(home, "config.toml").write_text(f"""
-tool_output_token_limit = {max(MAX_INPUT_BYTES // 4, 125_000)}
+model_context_window = 872000
+tool_output_token_limit = {max(MAX_INPUT_BYTES // 3, 260_000)}
 model_provider = "zerolith"
 web_search = "disabled"
 [model_providers.zerolith]
@@ -168,32 +229,35 @@ multi_agent = false
         config = CodexConfig(
             cwd=home, env={"HOME": home, "CODEX_HOME": home, "GH_TOKEN": "", "GITHUB_TOKEN": ""},
             launch_args_override=("timeout", "-k", "5s", "10m", "codex", "app-server", "--stdio"))
-        with CodexClient(config, approval_handler=source_tools(head)) as client:
+        with CodexClient(config, approval_handler=source_tools(head, base)) as client:
             client.initialize()
             started = client.thread_start({
                 "model": model, "ephemeral": True, "approvalPolicy": "never",
                 "sandbox": "read-only", "environments": [], "allowProviderModelFallback": False,
                 "developerInstructions": RULES + "\n" + instructions,
                 "dynamicTools": [{"type": "function", "name": name, "description": desc,
-                                  "inputSchema": {"type": "object", "required": ["query"],
-                                                  "properties": {"query": {"type": "string"}},
-                                                  "additionalProperties": False}}
-                                 for name, desc in TOOLS.items()]})
+                                  "inputSchema": schema}
+                                 for name, (desc, schema) in TOOLS.items()]})
             result = Thread(client, started.thread.id).run(
                 ExternalMessage("review_input", payload), effort=effort, output_schema=SCHEMA)
+            if any(isinstance(item.root, ContextCompactionThreadItem) for item in result.items):
+                raise ValueError("Review context compacted; split the change into smaller PRs.")
             if result.status.value != "completed" or not result.final_response:
                 raise ValueError("Incomplete review")
             return report(json.loads(result.final_response))
 
 
-def assess(instructions, inputs):
-    compacted, payload = compact_contracts(inputs, MAX_INPUT_BYTES)
-    if len(payload.encode()) > MAX_INPUT_BYTES:
+def assess(instructions, inputs, prebuilt_payload=None):
+    if prebuilt_payload is None:
+        compacted, payload = compact_contracts(inputs, MAX_INPUT_BYTES)
+    else:
+        compacted, payload = inputs, prebuilt_payload
+    if not fits_limit(payload, MAX_INPUT_BYTES):
         raise ValueError("Review input too large. Split the change into smaller PRs.")
     last_error = None
     for model, effort in REVIEW_MODELS:
         try:
-            return run_model(model, effort, instructions, compacted["head"], payload)
+            return run_model(model, effort, instructions, compacted["head"], payload, compacted.get("base"))
         except Exception as exc:
             last_error = exc
             if not is_safety_block(exc):
@@ -248,14 +312,16 @@ def evaluate(role, inputs, old, same, dispute, delta):
         else:
             inputs = dict(inputs, previous=previous)
             incremental = dict(inputs, incremental=delta)
-            _, inc_payload = compact_contracts(incremental, MAX_INPUT_BYTES)
-            if len(inc_payload.encode()) <= MAX_INPUT_BYTES:
+            compacted_inc, inc_payload = compact_contracts(incremental, MAX_INPUT_BYTES)
+            if fits_limit(inc_payload, MAX_INPUT_BYTES):
                 kind = "Incremental review"
                 instructions += ("\nRecheck previous findings, the incremental patch and its "
                                  "effects only.")
-                inputs = incremental
-            else:
-                instructions += "\nReview the entire current patch and recheck previous findings."
+                instructions += (" Keep unresolved blockers. Do not repeat refuted findings "
+                                 "without new evidence.")
+                conclusion, summary = assess(instructions, compacted_inc, inc_payload)
+                return conclusion, summary, kind
+            instructions += "\nReview the entire current patch and recheck previous findings."
             instructions += (" Keep unresolved blockers. Do not repeat refuted findings "
                              "without new evidence.")
     conclusion, summary = assess(instructions, inputs)
@@ -282,7 +348,15 @@ def main():
     if since and (base != since or since == head):
         raise ValueError("Integration base must precede the PR head")
     issues = linked_requests(number)
-    inputs = dict(head=head, contracts=context(base, head), requests=issues, patch=diff(base, head))
+    changed_files = git("diff", "--no-renames", "--name-only", "-z", base, head).split("\0")
+    modified_contracts = [
+        p for p in changed_files
+        if p.startswith(".ael/") and p.endswith(".k")
+    ]
+    inputs = dict(base=base, head=head, contracts=context(base, head, changed_files),
+                  requests=issues, patch=diff(base, head))
+    if modified_contracts:
+        inputs["modified_contracts"] = modified_contracts
     mode = "integration" if since else "review"
     inputs["integration"] = bool(since)
     policy = hashlib.sha256(Path(__file__).read_bytes() + json.dumps(
