@@ -287,6 +287,18 @@ def load_base_floor(base_ref):
         if not has_origin_main:
             return None
         ref = "origin/main"
+        head_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=man_mod.ROOT, text=True).strip()
+        ref_sha = subprocess.check_output(["git", "rev-parse", f"{ref}^{{commit}}"], cwd=man_mod.ROOT, text=True).strip()
+        if ref_sha == head_sha and (
+            subprocess.run(
+                ["git", "rev-parse", "--verify", "--quiet", "HEAD~1^{commit}"],
+                cwd=man_mod.ROOT,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            ).returncode
+            == 0
+        ):
+            ref = "HEAD~1"
     elif (
         subprocess.run(
             ["git", "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
@@ -544,14 +556,19 @@ def evaluate(executable=None, *, calibrate=False, workers=None, suite_timeout=6.
                         return proc, dsn
 
                     proc, dsn = boot_regress(reseed=False)
+                    last_regress_key = None
+                    last_regress_args = None
                     for entry in regress_entries:
                         name = entry["name"]
+                        key = f"regress/{name}"
                         timed_out, raw_bytes, rc, exp_files = execute_direct_suite(
                             entry, dsn, cand_env, reg_build_dir, regress_dir, isolation_bin, suite_timeout
                         )
+                        last_regress_key = key
+                        last_regress_args = (entry, raw_bytes, exp_files)
                         if proc.poll() is not None:
                             exit_code = proc.returncode
-                            merged[f"regress/{name}"] = aborted_suite_record(
+                            merged[key] = aborted_suite_record(
                                 entry,
                                 "crashed",
                                 raw_bytes,
@@ -561,12 +578,37 @@ def evaluate(executable=None, *, calibrate=False, workers=None, suite_timeout=6.
                                 exit_code=exit_code,
                             )
                             proc, dsn = boot_regress(reseed=True)
+                            last_regress_key = None
                         else:
-                            merged[f"regress/{name}"] = finalize_direct_suite(
+                            merged[key] = finalize_direct_suite(
                                 entry, timed_out, raw_bytes, rc, exp_files, suite_timeout, artifacts_dir
                             )
                             if timed_out:
+                                late_exit = stop_zerolith(proc)
+                                if late_exit is not None:
+                                    merged[key] = aborted_suite_record(
+                                        entry,
+                                        "crashed",
+                                        raw_bytes,
+                                        exp_files,
+                                        f"server exited with {late_exit}",
+                                        artifacts_dir,
+                                        exit_code=late_exit,
+                                    )
                                 proc, dsn = boot_regress(reseed=True)
+                                last_regress_key = None
+                    final_exit = stop_zerolith(proc)
+                    if final_exit is not None and last_regress_key is not None:
+                        l_entry, l_bytes, l_exp = last_regress_args
+                        merged[last_regress_key] = aborted_suite_record(
+                            l_entry,
+                            "crashed",
+                            l_bytes,
+                            l_exp,
+                            f"server exited with {final_exit}",
+                            artifacts_dir,
+                            exit_code=final_exit,
+                        )
 
                 def run_cand_isolation_shard(shard_id, entries):
                     out = {}
