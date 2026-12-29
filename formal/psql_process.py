@@ -91,9 +91,24 @@ def catalog_scalars(conn, longest):
     public = " FROM pg_catalog.pg_namespace WHERE nspname='public'"
     indexed = " FROM pg_catalog.pg_class WHERE relname='notes'"
     select("SELECT relhasindex" + indexed, [("relhasindex", 16)], [["t"]])
+    names = select("SELECT a.attname,a.atttypid::regtype::text,c.relnamespace::regnamespace::text "
+                   "FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON a.attrelid=c.oid "
+                   "WHERE c.relname='notes' AND a.attnum>0 ORDER BY a.attnum",
+                   [("attname", 19), ("atttypid", 25), ("relnamespace", 25)],
+                   [["id", "bigint", "public"], ["body", "text", "public"]])
+    changed = deepcopy(names)
+    changed["results"][0]["rows"][0][1:] = ["20", "2200"]
+    dml["reject_change"]("unrendered catalog OIDs", changed, names)
+    select("SELECT conname,pg_catalog.pg_get_constraintdef(oid) FROM pg_catalog.pg_constraint "
+           "WHERE conname IN ('notes_pkey','notes_body_not_null') ORDER BY conname",
+           [("conname", 19), ("pg_get_constraintdef", 25)],
+           [["notes_body_not_null", "NOT NULL body"], ["notes_pkey", "PRIMARY KEY (id)"]])
+    select("SELECT pg_catalog.pg_get_constraintdef(oid,false)" + indexed, [("pg_get_constraintdef", 25)], [[None]])
     select("SELECT relname" + indexed + " AND relhasindex='true'", [("relname", 19)], [["notes"]])
     select("SELECT nspname" + public + " AND NOT (nspname IN ('missing',NULL))", [("nspname", 19)], [])
     boolean = ("?column?", 16)
+    select(r"SELECT 'myXnotes'::text ~ '^(my\.notes)$', '猫$1'::text ~ '^(猫\$1)$'" + public,
+           [boolean] * 2, [["f", "t"]])
     truth = select("SELECT nspname IN ('missing',NULL), nspname IN (NULL,'public'), "
                    "nspname NOT IN ('missing',NULL), NULL IN ('x','y'), nspname IN ('x','y')" + public,
                    [boolean] * 5, [[None, "t", None, None, "f"]])
@@ -457,10 +472,11 @@ def exercise(dsn):
                 changed["results"][0]["fields"][0][1] = 0
                 dml["reject_change"](sql, changed, reference)
         longest = "a" * 63
-        script = f"CREATE TABLE {longest} (k bigint);\n\\t off\n\\d public.{longest}\n"
-        display = (f'CREATE TABLE\nTable "public.{longest}"\n'
-                   'Column|Type|Collation|Nullable|Default\nk|bigint|||\n')
-        check("maximum length name", client["psql"](dsn, script, script=True), (0, display.encode(), b""))
+        for name, title in [(longest, longest), ("hello$world", "hello$world"), ('"my.notes"', "my.notes")]:
+            script = f"CREATE TABLE {name} (k bigint);\n\\t off\n\\d public.{name}\n"
+            display = (f'CREATE TABLE\nTable "public.{title}"\n'
+                       'Column|Type|Collation|Nullable|Default\nk|bigint|||\n')
+            check(name, client["psql"](dsn, script, script=True), (0, display.encode(), b""))
         catalog_scalars(conn, longest)
         index_keywords(conn)
     finally:

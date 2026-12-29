@@ -184,7 +184,10 @@ collations. In scalar subqueries, equivalent sort expressions, output names
 and ordinals share a key. The first direction wins for repeated keys.
 Range names must be unique within a query level, even on empty input.
 A nested query can shadow an outer range name. A NULL argument to
-`pg_get_constraintdef` or `pg_get_indexdef` gives NULL.
+`pg_get_constraintdef` or `pg_get_indexdef` gives NULL. Both forms of
+`pg_get_constraintdef` return NULL for an unknown constraint OID.
+Casting attribute types through `regtype` and relation namespaces through
+`regnamespace` to text displays SQL type names and the public schema name.
 
 IN groups compatible expressions without references to columns at the
 current query level. This includes uncorrelated scalar subqueries.
@@ -197,6 +200,8 @@ failed queries roll back earlier writes in the same message. Calls to
 `pg_get_indexdef` resolve argument types even in unreachable CASE arms.
 Anchored literal patterns use
 text even when the table name occupies all 63 bytes of a name field.
+They recognize psql's escaped metacharacters in names such as `hello$world`
+and `"my.notes"`.
 Defaults, partitions, publications, policies and extended statistics have
 no rows in this DDL subset. General
 catalog SQL, including extended-protocol catalog queries, remains outside
