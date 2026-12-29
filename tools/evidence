@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check execution floors and reference baselines independently of AEL's current file hashes."""
 import csv
+import fnmatch
 import io
 import json
 import os
@@ -177,166 +178,710 @@ def parse_blood_call(name, min_tests, min_cases, tail):
     return (name, min_tests, min_cases, tuple(selector), modes)
 
 
-def shell_statements(body):
-    stmts = []
-    for line in body.splitlines():
-        lex = shlex.shlex(line, posix=False, punctuation_chars=";&|()")
-        lex.whitespace = " \t\r"
-        lex.wordchars += ".,-/$={}:+@*%[]!~"
-        lex.commenters = "#"
-        cur = []
-        for tok in lex:
-            if tok == ";":
-                if cur:
-                    stmts.append(cur)
-                    cur = []
-            else:
-                cur.append(tok)
-        if cur:
-            stmts.append(cur)
-    return stmts
-
-
-def is_unquoted(tok):
-    return not tok.startswith(("'", '"'))
-
-
 EXIT_KEYWORDS = frozenset({"return", "exit", "continue", "break"})
-DISALLOWED_BUILTINS = frozenset({"eval", "exec", "source", ".", "trap", "alias"})
+DISALLOWED_BUILTINS = frozenset({"eval", "exec", "source", ".", "alias", "set", "shopt", "enable"})
 WRAPPER_BUILTINS = frozenset({"command", "builtin", "time", "nohup", "nice", "env"})
-CMD_SEPARATORS = frozenset({"&&", "||", "|", "&", "(", ")", "{", "}", "!"})
+REDIR_RE = re.compile(r"(\d*)(<<-?|<<<|<>|<&|<|>>|>&|>\||>)")
+ASSIGN_RE = re.compile(r"^[A-Za-z_]\w*=")
 
 
-def command_words(stmt):
-    words = []
-    i = 0
-    n = len(stmt)
+def scan_balanced(src, i, open_ch, close_ch):
+    depth, n, subs = 0, len(src), []
     while i < n:
-        while i < n and is_unquoted(stmt[i]) and stmt[i] in CMD_SEPARATORS:
-            i += 1
-        while i < n and is_unquoted(stmt[i]) and re.match(r"^[A-Za-z_]\w*=", stmt[i]):
-            i += 1
-        while i < n and is_unquoted(stmt[i]) and stmt[i] in WRAPPER_BUILTINS:
-            words.append(stmt[i])
-            i += 1
-            while i < n and is_unquoted(stmt[i]) and (
-                stmt[i].startswith("-") or re.match(r"^[A-Za-z_]\w*=", stmt[i])
-            ):
+        ch = src[i]
+        if ch == "\\":
+            if i + 1 >= n:
+                raise ValueError("trailing backslash in shell expansion")
+            i += 2
+            continue
+        if ch == "'":
+            j = src.find("'", i + 1)
+            if j < 0:
+                raise ValueError("unclosed single quote")
+            i = j + 1
+            continue
+        if ch == '"':
+            i, dq_subs = scan_dquote(src, i)
+            subs.extend(dq_subs)
+            continue
+        if ch == "`":
+            i, bt_sub = scan_backtick(src, i)
+            subs.append(bt_sub)
+            continue
+        if open_ch == "(" and ch == "#" and (i == 0 or src[i - 1] in " \t\r\n;(&|"):
+            while i < n and src[i] != "\n":
                 i += 1
-        if i < n:
-            if is_unquoted(stmt[i]):
-                words.append(stmt[i])
-            while i < n and not (is_unquoted(stmt[i]) and stmt[i] in CMD_SEPARATORS):
-                i += 1
-    return words
+            continue
+        if src[i:i + 2] == "$(":
+            if src[i:i + 3] == "$((":
+                end, inner = scan_balanced(src, i + 2, "(", ")")
+                subs.extend(inner)
+                i = end
+                continue
+            end, inner = scan_balanced(src, i + 1, "(", ")")
+            subs.append(src[i + 2:end - 1])
+            subs.extend(inner)
+            i = end
+            continue
+        if src[i:i + 2] == "${":
+            end, inner = scan_balanced(src, i + 1, "{", "}")
+            subs.extend(inner)
+            i = end
+            continue
+        if ch == open_ch:
+            depth += 1
+        elif ch == close_ch:
+            depth -= 1
+            if depth == 0:
+                return i + 1, subs
+        i += 1
+    raise ValueError(f"unclosed {open_ch}...{close_ch} in shell script")
 
 
-def parse_suite_body(body, suite_names=frozenset()):
-    lanes = []
-    callees = []
-    stack = []
-    for raw_stmt in shell_statements(body):
-        stmt = list(raw_stmt)
-        while stmt and is_unquoted(stmt[0]) and stmt[0] in {"then", "do", "else"}:
-            kw = stmt.pop(0)
-            if kw in {"then", "else"} and (not stack or stack[-1][0] != "if"):
-                raise ValueError(f"unexpected {kw} in suite body")
-            if kw == "do" and (not stack or stack[-1][0] not in {"for_lit", "for_cond", "while", "until"}):
-                raise ValueError("unexpected do in suite body")
-        if not stmt:
+def scan_backtick(src, i):
+    n, j, buf = len(src), i + 1, []
+    while j < n:
+        if src[j] == "\\" and j + 1 < n and src[j + 1] in ("\\", "`", "$"):
+            buf.append(src[j + 1])
+            j += 2
             continue
-        head = stmt[0] if is_unquoted(stmt[0]) else ""
-        if head in {"fi", "done", "esac"}:
-            if len(stmt) != 1 or not stack:
-                raise ValueError(f"malformed {head} in suite body")
-            top = stack.pop()[0]
-            if ((head == "fi" and top != "if")
-                    or (head == "esac" and top != "case")
-                    or (head == "done" and top not in {"for_lit", "for_cond", "while", "until"})):
-                raise ValueError(f"mismatched {head} for {top}")
+        if src[j] == "`":
+            return j + 1, "".join(buf)
+        buf.append(src[j])
+        j += 1
+    raise ValueError("unclosed backtick substitution")
+
+
+def scan_dquote(src, i):
+    n, j, subs = len(src), i + 1, []
+    while j < n:
+        if src[j:j + 2] == "\\\n":
+            j += 2
             continue
-        if head == "elif":
-            if not stack or stack[-1][0] != "if":
-                raise ValueError("unexpected elif in suite body")
-            for cw in command_words(stmt[1:]):
-                if cw == "blood_test" or cw in suite_names or cw in EXIT_KEYWORDS or cw in DISALLOWED_BUILTINS:
-                    raise ValueError(f"disallowed {cw} in condition")
+        if src[j] == "\\":
+            if j + 1 >= n:
+                raise ValueError("trailing backslash in double quote")
+            j += 2
             continue
-        if head in {"if", "while", "until", "case"}:
-            for cw in command_words(stmt[1:]):
-                if cw == "blood_test" or cw in suite_names or cw in EXIT_KEYWORDS or cw in DISALLOWED_BUILTINS:
-                    raise ValueError(f"disallowed {cw} in condition")
-            stack.append((head, None))
+        if src[j] == '"':
+            return j + 1, subs
+        if src[j] == "`":
+            j, bt = scan_backtick(src, j)
+            subs.append(bt)
             continue
-        if head == "for":
-            if any(is_unquoted(t) and (t == "blood_test" or t in suite_names or t in EXIT_KEYWORDS)
-                   for t in stmt[1:]):
-                raise ValueError("suite or blood_test call not allowed in loop header")
-            if (not stack and len(stmt) >= 4 and is_unquoted(stmt[1])
-                    and re.fullmatch(r"[A-Za-z_]\w*", stmt[1])
-                    and is_unquoted(stmt[2]) and stmt[2] == "in"
-                    and all(is_unquoted(it) and re.fullmatch(r"[\w-]+", it) for it in stmt[3:])):
-                stack.append(("for_lit", (stmt[1], tuple(stmt[3:]))))
+        if src[j:j + 3] == "$((":
+            j, inner = scan_balanced(src, j + 2, "(", ")")
+            subs.extend(inner)
+            continue
+        if src[j:j + 2] == "$(":
+            end, inner = scan_balanced(src, j + 1, "(", ")")
+            subs.append(src[j + 2:end - 1])
+            subs.extend(inner)
+            j = end
+            continue
+        if src[j:j + 2] == "${":
+            j, inner = scan_balanced(src, j + 1, "{", "}")
+            subs.extend(inner)
+            continue
+        j += 1
+    raise ValueError("unclosed double quote")
+
+
+def tokenize_shell(src):
+    tokens = []
+    i, n = 0, len(src)
+    while i < n:
+        ch = src[i]
+        if ch in " \t\r":
+            i += 1
+            continue
+        if src[i:i + 2] == "\\\n":
+            i += 2
+            continue
+        if ch == "#":
+            while i < n and src[i] != "\n":
+                i += 1
+            continue
+        if ch == "\n":
+            tokens.append(("NL", "\n", ()))
+            i += 1
+            continue
+        if src[i:i + 2] in ("<(", ">("):
+            raise ValueError("process substitution is not allowed in verification script")
+        if src[i:i + 2] == "((":
+            end, subs = scan_balanced(src, i, "(", ")")
+            tokens.append(("ARITH", src[i:end], tuple(subs)))
+            i = end
+            continue
+        m = REDIR_RE.match(src, i)
+        if m:
+            if m.group(2) in ("<<", "<<-"):
+                raise ValueError("heredoc is not allowed in verification script")
+            tokens.append(("REDIR", m.group(0), ()))
+            i = m.end()
+            continue
+        matched_op = None
+        for op in (";;&", ";;", ";&", "&&", "||", "|&", "&>>", "&>", ";", "|", "&", "(", ")"):
+            if src.startswith(op, i):
+                matched_op = op
+                break
+        if matched_op:
+            kind = "REDIR" if matched_op in ("&>", "&>>") else "OP"
+            tokens.append((kind, matched_op, ()))
+            i += len(matched_op)
+            continue
+        buf, plain, subs = [], True, []
+        while i < n and src[i] not in " \t\r\n;&|()<>":
+            if src[i:i + 2] == "\\\n":
+                i += 2
+                continue
+            if src[i] == "\\":
+                if i + 1 >= n:
+                    raise ValueError("trailing backslash")
+                plain = False
+                buf.append(src[i:i + 2])
+                i += 2
+            elif src[i] == "'":
+                plain = False
+                j = src.find("'", i + 1)
+                if j < 0:
+                    raise ValueError("unclosed single quote")
+                buf.append(src[i:j + 1])
+                i = j + 1
+            elif src[i] == '"':
+                plain = False
+                end, dq_subs = scan_dquote(src, i)
+                subs.extend(dq_subs)
+                buf.append(src[i:end])
+                i = end
+            elif src[i] == "`":
+                plain = False
+                end, bt = scan_backtick(src, i)
+                subs.append(bt)
+                buf.append(src[i:end])
+                i = end
+            elif src[i] == "$":
+                plain = False
+                if src[i:i + 3] == "$((":
+                    end, inner = scan_balanced(src, i + 2, "(", ")")
+                    subs.extend(inner)
+                    buf.append(src[i:end])
+                    i = end
+                elif src[i:i + 2] == "$(":
+                    end, inner = scan_balanced(src, i + 1, "(", ")")
+                    subs.append(src[i + 2:end - 1])
+                    subs.extend(inner)
+                    buf.append(src[i:end])
+                    i = end
+                elif src[i:i + 2] == "${":
+                    end, inner = scan_balanced(src, i + 1, "{", "}")
+                    subs.extend(inner)
+                    buf.append(src[i:end])
+                    i = end
+                elif src[i:i + 2] == "$'":
+                    j = i + 2
+                    while j < n and src[j] != "'":
+                        j += 2 if src[j] == "\\" else 1
+                    if j >= n:
+                        raise ValueError("unclosed ANSI-C quote")
+                    buf.append(src[i:j + 1])
+                    i = j + 1
+                elif i + 1 < n and src[i + 1] in "#?!-$@*0123456789":
+                    buf.append(src[i:i + 2])
+                    i += 2
+                else:
+                    m2 = re.match(r"\$[A-Za-z_]\w*", src[i:])
+                    step = m2.end() if m2 else 1
+                    buf.append(src[i:i + step])
+                    i += step
             else:
-                stack.append(("for_cond", None))
-            continue
-        cmd_words = command_words(stmt)
-        for cw in cmd_words:
-            if cw in EXIT_KEYWORDS or cw in DISALLOWED_BUILTINS:
-                raise ValueError(f"disallowed {cw} in verification suite functions")
-        if head in suite_names:
-            if len(stmt) != 1 or stack:
-                raise ValueError(f"conditional or chained suite call: {head}")
-            callees.append(head)
-            continue
-        if head == "blood_test":
-            if any(is_unquoted(t) and t in CMD_SEPARATORS for t in stmt):
-                raise ValueError(f"chained blood_test execution is not allowed: {stmt}")
-            if len(stmt) < 4 or not stmt[2].isdigit() or not stmt[3].isdigit():
-                raise ValueError(f"unparsed blood_test arguments: {stmt}")
-            target, mt, mc, tail = stmt[1], int(stmt[2]), int(stmt[3]), " ".join(stmt[4:])
-            if not stack:
-                if not (is_unquoted(target) and re.fullmatch(r"[\w-]+", target)):
+                buf.append(src[i])
+                i += 1
+        if buf:
+            tokens.append(("WORD" if plain else "EXPR", "".join(buf), tuple(subs)))
+    return tokens
+
+
+class SuiteParser:
+    def __init__(self, tokens, suite_names, *, allow_func_decl=False):
+        self.toks = tokens
+        self.pos = 0
+        self.suite_names = suite_names
+        self.allow_func_decl = allow_func_decl
+        self.in_case = False
+        self.lanes = []
+        self.callees = []
+        self.funcs = {}
+        self.top_cmds = []
+        self.outside_blood_test = False
+
+    def peek(self, offset=0):
+        idx = self.pos + offset
+        return self.toks[idx] if idx < len(self.toks) else ("EOF", "", ())
+
+    def advance(self):
+        tok = self.peek()
+        self.pos += 1
+        return tok
+
+    def skip_nls(self):
+        while self.peek()[0] == "NL":
+            self.pos += 1
+
+    def check_subs(self, subs):
+        for sub in subs:
+            sub_p = SuiteParser(tokenize_shell(sub), self.suite_names)
+            sub_p.parse_list(stop_words=frozenset(), stop_ops=frozenset(),
+                             conditional=True, loop_ctx=None, in_subshell=True)
+
+    def consume_redirs(self):
+        had_redir = False
+        while self.peek()[0] == "REDIR":
+            had_redir = True
+            self.advance()
+            target = self.peek()
+            if target[0] not in ("WORD", "EXPR"):
+                raise ValueError(f"missing redirection target near {target[1]!r}")
+            self.advance()
+            self.check_subs(target[2])
+        return had_redir
+
+    def parse_list(self, *, stop_words, stop_ops, conditional, loop_ctx, in_subshell=False):
+        while True:
+            self.skip_nls()
+            k, v, _ = self.peek()
+            if k == "EOF" or (k == "WORD" and v in stop_words) or (k == "OP" and v in stop_ops):
+                return
+            if k == "OP" and v == ";":
+                self.advance()
+                continue
+            self.parse_and_or(conditional=conditional, loop_ctx=loop_ctx, in_subshell=in_subshell)
+            k, v, _ = self.peek()
+            if k == "OP" and v == "&":
+                raise ValueError("background execution (&) is not allowed in verification suite")
+            if k in ("NL", "OP") and v in ("\n", ";"):
+                self.advance()
+
+    def parse_and_or(self, *, conditional, loop_ctx, in_subshell):
+        lanes_before = len(self.lanes)
+        callees_before = len(self.callees)
+        top_before = len(self.top_cmds)
+        self.parse_pipeline(conditional=conditional, loop_ctx=loop_ctx, in_subshell=in_subshell)
+        while self.peek()[:2] in (("OP", "&&"), ("OP", "||")):
+            op = self.advance()[1]
+            if (len(self.lanes) != lanes_before or len(self.callees) != callees_before
+                    or (self.allow_func_decl and not self.in_case and len(self.top_cmds) != top_before)):
+                raise ValueError(f"chained command before {op} is not allowed")
+            self.skip_nls()
+            self.parse_pipeline(conditional=True, loop_ctx=None, in_subshell=in_subshell)
+
+    def parse_pipeline(self, *, conditional, loop_ctx, in_subshell):
+        negated = False
+        while self.peek()[:2] == ("WORD", "!"):
+            negated = True
+            self.advance()
+        lanes_before = len(self.lanes)
+        callees_before = len(self.callees)
+        top_before = len(self.top_cmds)
+        self.parse_command(conditional=conditional or negated,
+                           loop_ctx=None if negated else loop_ctx,
+                           in_subshell=in_subshell)
+        while self.peek()[0] == "OP" and self.peek()[1] in ("|", "|&"):
+            op = self.advance()[1]
+            if (len(self.lanes) != lanes_before or len(self.callees) != callees_before
+                    or (self.allow_func_decl and not self.in_case and len(self.top_cmds) != top_before)):
+                raise ValueError(f"piped command before {op} is not allowed")
+            self.skip_nls()
+            while self.peek()[:2] == ("WORD", "!"):
+                self.advance()
+            self.parse_command(conditional=True, loop_ctx=None, in_subshell=True)
+
+    def parse_command(self, *, conditional, loop_ctx, in_subshell):
+        k, v, subs = self.peek()
+        if k == "WORD" and v == "function":
+            raise ValueError("function keyword is not allowed in verification suite")
+        if (k == "WORD" and re.fullmatch(r"[A-Za-z_]\w*", v)
+                and self.peek(1)[:2] == ("OP", "(") and self.peek(2)[:2] == ("OP", ")")):
+            if not self.allow_func_decl or self.in_case or conditional or loop_ctx is not None or in_subshell:
+                raise ValueError(f"nested function declaration {v} is not allowed")
+            if v in self.funcs:
+                raise ValueError(f"duplicate function declaration: {v}")
+            self.advance()
+            self.advance()
+            self.advance()
+            self.skip_nls()
+            if self.peek()[:2] != ("WORD", "{"):
+                raise ValueError(f"expected '{{' for function {v}")
+            self.advance()
+            start, depth = self.pos, 1
+            while depth > 0:
+                tk, tv, _ = self.peek()
+                if tk == "EOF":
+                    raise ValueError(f"unclosed function {v}")
+                if tk == "WORD" and tv == "{":
+                    depth += 1
+                elif tk == "WORD" and tv == "}":
+                    depth -= 1
+                    if depth == 0:
+                        end = self.pos
+                        self.advance()
+                        break
+                self.advance()
+            if self.consume_redirs():
+                raise ValueError(f"redirection on function declaration {v} is not allowed")
+            self.funcs[v] = self.toks[start:end]
+            return
+        if k == "OP" and v == "(":
+            self.advance()
+            self.parse_list(stop_words=frozenset(), stop_ops=frozenset({")"}),
+                            conditional=True, loop_ctx=None, in_subshell=True)
+            if self.peek()[:2] != ("OP", ")"):
+                raise ValueError("unclosed subshell '('")
+            self.advance()
+            self.consume_redirs()
+            return
+        if k == "WORD" and v == "{":
+            self.advance()
+            self.parse_list(stop_words=frozenset({"}"}), stop_ops=frozenset(),
+                            conditional=True, loop_ctx=None, in_subshell=in_subshell)
+            if self.peek()[:2] != ("WORD", "}"):
+                raise ValueError("unclosed brace group '{'")
+            self.advance()
+            self.consume_redirs()
+            return
+        if k == "ARITH":
+            self.advance()
+            self.check_subs(subs)
+            self.consume_redirs()
+            return
+        if k == "WORD" and v == "[[":
+            self.advance()
+            while True:
+                tk, tv, tsubs = self.peek()
+                if tk == "EOF" or tk == "NL":
+                    raise ValueError("unclosed '[[' conditional")
+                self.advance()
+                self.check_subs(tsubs)
+                if tk == "WORD" and tv == "]]":
+                    break
+            self.consume_redirs()
+            return
+        if k == "WORD" and v == "if":
+            self.advance()
+            self.parse_list(stop_words=frozenset({"then"}), stop_ops=frozenset(),
+                            conditional=True, loop_ctx=None, in_subshell=in_subshell)
+            if self.peek()[:2] != ("WORD", "then"):
+                raise ValueError("missing 'then' in if statement")
+            self.advance()
+            self.parse_list(stop_words=frozenset({"elif", "else", "fi"}), stop_ops=frozenset(),
+                            conditional=True, loop_ctx=None, in_subshell=in_subshell)
+            while self.peek()[:2] == ("WORD", "elif"):
+                self.advance()
+                self.parse_list(stop_words=frozenset({"then"}), stop_ops=frozenset(),
+                                conditional=True, loop_ctx=None, in_subshell=in_subshell)
+                if self.peek()[:2] != ("WORD", "then"):
+                    raise ValueError("missing 'then' in elif clause")
+                self.advance()
+                self.parse_list(stop_words=frozenset({"elif", "else", "fi"}), stop_ops=frozenset(),
+                                conditional=True, loop_ctx=None, in_subshell=in_subshell)
+            if self.peek()[:2] == ("WORD", "else"):
+                self.advance()
+                self.parse_list(stop_words=frozenset({"fi"}), stop_ops=frozenset(),
+                                conditional=True, loop_ctx=None, in_subshell=in_subshell)
+            if self.peek()[:2] != ("WORD", "fi"):
+                raise ValueError("missing 'fi' in if statement")
+            self.advance()
+            self.consume_redirs()
+            return
+        if k == "WORD" and v in ("while", "until"):
+            self.advance()
+            self.parse_list(stop_words=frozenset({"do"}), stop_ops=frozenset(),
+                            conditional=True, loop_ctx=None, in_subshell=in_subshell)
+            if self.peek()[:2] != ("WORD", "do"):
+                raise ValueError(f"missing 'do' in {v} loop")
+            self.advance()
+            self.parse_list(stop_words=frozenset({"done"}), stop_ops=frozenset(),
+                            conditional=True, loop_ctx=None, in_subshell=in_subshell)
+            if self.peek()[:2] != ("WORD", "done"):
+                raise ValueError(f"missing 'done' in {v} loop")
+            self.advance()
+            self.consume_redirs()
+            return
+        if k == "WORD" and v == "for":
+            self.advance()
+            if self.peek()[0] == "ARITH":
+                _, _, asubs = self.advance()
+                self.check_subs(asubs)
+                if self.peek()[:2] == ("OP", ";"):
+                    self.advance()
+                self.skip_nls()
+                if self.peek()[:2] != ("WORD", "do"):
+                    raise ValueError("missing 'do' in arithmetic for loop")
+                self.advance()
+                self.parse_list(stop_words=frozenset({"done"}), stop_ops=frozenset(),
+                                conditional=True, loop_ctx=None, in_subshell=in_subshell)
+                if self.peek()[:2] != ("WORD", "done"):
+                    raise ValueError("missing 'done' in arithmetic for loop")
+                self.advance()
+                self.consume_redirs()
+                return
+            var_tok = self.advance()
+            if var_tok[0] != "WORD" or not re.fullmatch(r"[A-Za-z_]\w*", var_tok[1]):
+                raise ValueError(f"invalid loop variable {var_tok[1]!r}")
+            self.skip_nls()
+            items = None
+            if self.peek()[:2] == ("WORD", "in"):
+                self.advance()
+                raw_items = []
+                while self.peek()[0] in ("WORD", "EXPR"):
+                    it = self.advance()
+                    self.check_subs(it[2])
+                    raw_items.append(it)
+                if (not conditional and loop_ctx is None and not in_subshell and raw_items
+                        and all(it[0] == "WORD" and re.fullmatch(r"[\w-]+", it[1]) for it in raw_items)):
+                    items = tuple(it[1] for it in raw_items)
+            if self.peek()[:2] == ("OP", ";"):
+                self.advance()
+            self.skip_nls()
+            if self.peek()[:2] != ("WORD", "do"):
+                raise ValueError("missing 'do' in for loop")
+            self.advance()
+            next_loop = (var_tok[1], items) if items is not None else None
+            self.parse_list(stop_words=frozenset({"done"}), stop_ops=frozenset(),
+                            conditional=(items is None), loop_ctx=next_loop, in_subshell=in_subshell)
+            if self.peek()[:2] != ("WORD", "done"):
+                raise ValueError("missing 'done' in for loop")
+            self.advance()
+            if self.consume_redirs() and items is not None:
+                raise ValueError("redirection on suite for loop is not allowed")
+            return
+        if k == "WORD" and v == "case":
+            self.advance()
+            w = self.advance()
+            if w[0] not in ("WORD", "EXPR"):
+                raise ValueError("missing subject in case statement")
+            self.check_subs(w[2])
+            self.skip_nls()
+            if self.peek()[:2] != ("WORD", "in"):
+                raise ValueError("missing 'in' in case statement")
+            self.advance()
+            prev_case = self.in_case
+            self.in_case = True
+            arms = []
+            try:
+                while True:
+                    self.skip_nls()
+                    if self.peek()[:2] == ("WORD", "esac"):
+                        self.advance()
+                        break
+                    if self.peek()[:2] == ("OP", "("):
+                        self.advance()
+                    pats = []
+                    while True:
+                        pt = self.advance()
+                        if pt[0] not in ("WORD", "EXPR"):
+                            raise ValueError(f"invalid case pattern {pt!r}")
+                        self.check_subs(pt[2])
+                        pats.append(pt)
+                        if self.peek()[:2] == ("OP", "|"):
+                            self.advance()
+                        else:
+                            break
+                    if self.peek()[:2] != ("OP", ")"):
+                        raise ValueError("missing ')' after case pattern")
+                    self.advance()
+                    arm_start = self.pos
+                    self.parse_list(stop_words=frozenset({"esac"}),
+                                    stop_ops=frozenset({";;", ";&", ";;&"}),
+                                    conditional=True, loop_ctx=None, in_subshell=in_subshell)
+                    arm_end = self.pos
+                    term = "esac"
+                    if self.peek()[0] == "OP" and self.peek()[1] in (";;", ";&", ";;&"):
+                        term = self.advance()[1]
+                    arms.append((pats, self.toks[arm_start:arm_end], term))
+            finally:
+                self.in_case = prev_case
+            self.consume_redirs()
+            if not self.in_case:
+                self.top_cmds.append(("case", w, arms, conditional))
+            return
+        assigns, args, had_redir = [], [], False
+        while True:
+            tk, tv, tsubs = self.peek()
+            if tk == "REDIR":
+                had_redir = True
+                self.consume_redirs()
+                continue
+            if tk in ("WORD", "EXPR"):
+                self.advance()
+                self.check_subs(tsubs)
+                if not args and ASSIGN_RE.match(tv):
+                    assigns.append((tk, tv))
+                else:
+                    args.append((tk, tv))
+                continue
+            break
+        if not assigns and not args and not had_redir:
+            raise ValueError(f"unexpected token in verification script: {self.peek()!r}")
+        for _, av in assigns:
+            var_name = av.split("=", 1)[0]
+            if not self.allow_func_decl and var_name in ("PATH", "IFS"):
+                raise ValueError(f"modifying {var_name} is not allowed in verification suite")
+        if not args:
+            return
+        if self.allow_func_decl:
+            if any(av == "blood_test" for _, av in args):
+                self.outside_blood_test = True
+            if not self.in_case:
+                self.top_cmds.append(("cmd", assigns, args, had_redir, conditional))
+            return
+        idx, wrapped, query_only = 0, False, False
+        while idx < len(args) and args[idx][0] == "WORD" and args[idx][1] in WRAPPER_BUILTINS:
+            wname = args[idx][1]
+            wrapped = True
+            idx += 1
+            while idx < len(args) and (args[idx][1].startswith("-") or ASSIGN_RE.match(args[idx][1])):
+                flag = args[idx][1]
+                idx += 1
+                if wname == "command" and flag in ("-v", "-V", "-pv", "-pV", "-vp", "-Vp"):
+                    query_only = True
+                if flag == "--":
+                    break
+            if query_only:
+                break
+        if query_only or idx >= len(args):
+            return
+        head_kind, cmd_name = args[idx]
+        cmd_args = args[idx:]
+        if head_kind != "WORD":
+            raise ValueError(f"dynamic or quoted command {cmd_name!r} is not allowed in verification suite")
+        if cmd_name in EXIT_KEYWORDS or cmd_name in DISALLOWED_BUILTINS:
+            raise ValueError(f"disallowed {cmd_name} in verification suite functions")
+        if cmd_name in ("export", "declare", "typeset", "local", "readonly", "unset"):
+            for _, av in cmd_args[1:]:
+                base_var = av.split("=", 1)[0]
+                if av == "-f" or base_var in ("PATH", "IFS", "blood_test") or base_var in self.suite_names:
+                    raise ValueError(f"disallowed {cmd_name} {av} in verification suite functions")
+            return
+        if cmd_name == "trap":
+            rest = cmd_args[1:]
+            if not rest or rest[0] not in (("WORD", "-p"), ("WORD", "-l")):
+                raise ValueError("disallowed trap in verification suite functions")
+            if rest[0][1] == "-l" and len(rest) != 1:
+                raise ValueError("disallowed trap -l arguments in verification suite functions")
+            return
+        if cmd_name in self.suite_names:
+            if conditional or loop_ctx is not None or in_subshell or wrapped or assigns or had_redir or len(cmd_args) != 1:
+                raise ValueError(f"conditional, wrapped or redirected suite call: {cmd_name}")
+            self.callees.append(cmd_name)
+            return
+        if cmd_name == "blood_test":
+            if conditional or in_subshell or wrapped or assigns or had_redir:
+                raise ValueError("conditional, wrapped or redirected blood_test execution is not allowed")
+            if len(cmd_args) < 4 or cmd_args[2][0] != "WORD" or not cmd_args[2][1].isdigit() \
+                    or cmd_args[3][0] != "WORD" or not cmd_args[3][1].isdigit():
+                raise ValueError(f"unparsed blood_test arguments: {cmd_args}")
+            target_kind, target = cmd_args[1]
+            mt, mc = int(cmd_args[2][1]), int(cmd_args[3][1])
+            tail = " ".join(v for _, v in cmd_args[4:])
+            if loop_ctx is None:
+                if target_kind != "WORD" or not re.fullmatch(r"[\w-]+", target):
                     raise ValueError(f"non-literal blood_test lane name: {target}")
-                lanes.append(parse_blood_call(target, mt, mc, tail))
-            elif len(stack) == 1 and stack[0][0] == "for_lit":
-                var, items = stack[0][1]
+                self.lanes.append(parse_blood_call(target, mt, mc, tail))
+            else:
+                var, items = loop_ctx
                 if target in {f"${var}", f"${{{var}}}", f'"${var}"', f'"${{{var}}}"'}:
                     for item in items:
                         expanded = tail.replace(f"${{{var}}}", item).replace(f"${var}", item)
-                        lanes.append(parse_blood_call(item, mt, mc, expanded))
-                elif is_unquoted(target) and re.fullmatch(r"[\w-]+", target):
-                    lanes.append(parse_blood_call(target, mt, mc, tail))
+                        self.lanes.append(parse_blood_call(item, mt, mc, expanded))
+                elif target_kind == "WORD" and re.fullmatch(r"[\w-]+", target):
+                    self.lanes.append(parse_blood_call(target, mt, mc, tail))
                 else:
                     raise ValueError(f"non-literal loop blood_test lane: {target}")
-            else:
-                raise ValueError("conditional blood_test execution is not allowed")
-            continue
-        if any(cw == "blood_test" or cw in suite_names for cw in cmd_words):
-            raise ValueError(f"wrapped or chained suite/blood_test call: {stmt}")
-    if stack:
-        raise ValueError(f"unclosed shell control block in suite body: {stack}")
-    return lanes, callees
+            return
+
+
+def parse_suite_tokens(tokens, suite_names=frozenset()):
+    p = SuiteParser(tokens, suite_names)
+    p.parse_list(stop_words=frozenset(), stop_ops=frozenset(), conditional=False, loop_ctx=None)
+    if p.peek()[0] != "EOF":
+        raise ValueError(f"unexpected trailing token: {p.peek()!r}")
+    return p.lanes, p.callees
+
+
+def check_dispatch_arm(arm_tokens, target_fn):
+    p = SuiteParser(arm_tokens, frozenset({target_fn}))
+    p.parse_list(stop_words=frozenset(), stop_ops=frozenset(), conditional=False, loop_ctx=None)
+    if p.peek()[0] != "EOF" or target_fn not in p.callees:
+        raise ValueError(f"tools/verify case arm must unconditionally invoke {target_fn}")
+
+
+def validate_blood_test_helper(ftoks):
+    words = [v for _, v, _ in ftoks]
+    if "blood" not in words or "test" not in words or "--json" not in words or "jq" not in words:
+        raise ValueError("blood_test helper must execute 'blood test --json' and validate via jq")
+    for idx, (k, v, _) in enumerate(ftoks):
+        if k == "WORD" and v in ("return", "exit"):
+            nxt = ftoks[idx + 1] if idx + 1 < len(ftoks) else ("EOF", "", ())
+            if nxt[0] != "WORD" or not nxt[1].isdigit() or int(nxt[1]) == 0:
+                raise ValueError("blood_test helper must not exit or return zero early")
 
 
 def blood_lanes(verify_script):
-    funcs = {}
-    def strip_func(match):
-        funcs[match.group(1)] = match.group(2)
-        return ""
-
-    outside = re.sub(r"^(\w+)\(\)\s*\{\n(.*?)\n^\}", strip_func, verify_script, flags=re.M | re.S)
-    if not funcs:
-        return parse_suite_body(verify_script)[0]
-    outside_code = "\n".join(line.split("#", 1)[0] for line in outside.splitlines())
-    if re.search(r"\bblood_test\b", outside_code):
+    tokens = tokenize_shell(verify_script)
+    top = SuiteParser(tokens, frozenset(), allow_func_decl=True)
+    top.parse_list(stop_words=frozenset(), stop_ops=frozenset(), conditional=False, loop_ctx=None)
+    if top.peek()[0] != "EOF":
+        raise ValueError(f"unexpected top-level token: {top.peek()!r}")
+    if not top.funcs:
+        return parse_suite_tokens(tokens)[0]
+    if top.outside_blood_test:
         raise ValueError("blood_test must only be called from verification suite functions")
-    if "engine_checks" not in funcs or "stress" not in funcs:
-        raise ValueError("missing engine_checks or stress suite in tools/verify")
-    if (not re.search(r"(?:^|[;\s])engine\)\s+engine_checks\s*(?:;|$)", outside_code, re.M)
-            or not re.search(r"(?:^|[;\s])stress\)\s+stress\s*(?:;|$)", outside_code, re.M)):
-        raise ValueError("tools/verify must dispatch engine to engine_checks and stress to stress")
-    suite_names = frozenset(fn for fn in funcs if fn != "blood_test")
+    has_strict_set = False
+    case_subject = None
+    case_arms = None
+    for item in top.top_cmds:
+        if item[0] == "cmd":
+            _, _, args, _, cond = item
+            head_k, head_v = args[0]
+            if head_k != "WORD" or cond or case_arms is not None:
+                raise ValueError(f"disallowed top-level command {head_v!r} in tools/verify")
+            if head_v == "set":
+                flags = " ".join(v for _, v in args[1:])
+                if args[1:] == [("WORD", "-euo"), ("WORD", "pipefail")]:
+                    has_strict_set = True
+                else:
+                    raise ValueError(f"disallowed top-level set command: {flags}")
+            elif head_v in EXIT_KEYWORDS or head_v in DISALLOWED_BUILTINS or head_v == "trap":
+                raise ValueError(f"disallowed top-level {head_v} in tools/verify")
+        elif item[0] == "case":
+            if case_arms is not None or item[3]:
+                raise ValueError("invalid or duplicate top-level case block in tools/verify")
+            case_subject = item[1]
+            case_arms = item[2]
+    if not has_strict_set:
+        raise ValueError("tools/verify must begin with 'set -euo pipefail'")
+    if "engine_checks" not in top.funcs or "stress" not in top.funcs or "blood_test" not in top.funcs:
+        raise ValueError("missing blood_test, engine_checks or stress in tools/verify")
+    validate_blood_test_helper(top.funcs["blood_test"])
+    if not case_arms or case_subject[1] not in ('"${1:-all}"', '"$1"', '"${1:-}"'):
+        raise ValueError("missing or altered top-level case dispatch in tools/verify")
+    dispatched = {}
+    for pats, arm_toks, term in case_arms:
+        for pk, pv, _ in pats:
+            if pk == "WORD" and pv in ("engine", "stress"):
+                if pv in dispatched or term not in (";;", "esac"):
+                    raise ValueError(f"ambiguous or fallthrough {pv} arm in tools/verify")
+                dispatched[pv] = arm_toks
+            else:
+                for target in ("engine", "stress"):
+                    if target not in dispatched and (pk != "WORD" or fnmatch.fnmatchcase(target, pv)):
+                        raise ValueError(f"case pattern {pv!r} shadows {target} in tools/verify")
+    if set(dispatched) != {"engine", "stress"}:
+        raise ValueError("tools/verify must dispatch engine and stress explicitly")
+    check_dispatch_arm(dispatched["engine"], "engine_checks")
+    check_dispatch_arm(dispatched["stress"], "stress")
+    suite_names = frozenset(fn for fn in top.funcs if fn != "blood_test")
     parsed_funcs = {}
     reachable = set()
     work = ["engine_checks", "stress"]
@@ -345,14 +890,13 @@ def blood_lanes(verify_script):
         if fn in reachable or fn not in suite_names:
             continue
         reachable.add(fn)
-        fn_lanes, fn_callees = parse_suite_body(funcs[fn], suite_names)
+        fn_lanes, fn_callees = parse_suite_tokens(top.funcs[fn], suite_names)
         parsed_funcs[fn] = fn_lanes
         work.extend(fn_callees)
-    for fn, body in funcs.items():
+    for fn, ftoks in top.funcs.items():
         if fn == "blood_test" or fn in reachable:
             continue
-        body_code = "\n".join(line.split("#", 1)[0] for line in body.splitlines())
-        if re.search(r"\bblood_test\b", body_code):
+        if any(v == "blood_test" for _, v, _ in ftoks):
             raise ValueError(f"uncalled blood_test in {fn}")
     lanes = []
     for fn in sorted(reachable):
@@ -472,6 +1016,13 @@ def postgres_checks(before, after):
 
     if not calls(before) or (calls(before) - calls(after)):
         raise ValueError(f"missing PostgreSQL checks: {sorted(calls(before) - calls(after))}")
+    for suite in ("isolation.py", "extended.py", "contention.py", "portals.py", "transfer.py"):
+        esc = re.escape(suite)
+        if not re.search(
+            rf'^echo "PostgreSQL suite: {esc}"\npython3 -I formal/postgres/{esc}\necho "PostgreSQL suite ok: {esc}"$',
+            after, re.M,
+        ):
+            raise ValueError(f"missing marked PostgreSQL suite block: {suite}")
 
 
 def formal_checks(before, after):
@@ -538,18 +1089,49 @@ def self_test():
     rejected(blood_floor, "if [[ -n \"${FULL_FUZZ:-}\" ]]; then\n" + valid_verify + "fi\n")
     rejected(blood_floor, 'for m in ${FULL:-}; do\n  blood_test compound 1 1 --engine native --tag compound\ndone\n' + valid_verify)
     full_suite = (
+        "set -euo pipefail\n"
+        "blood_test() {\n  blood test --json \"$@\" | jq -e . >/dev/null || return 1\n}\n"
         "sub() {\n  blood_test compound 1 1 --engine native --tag compound\n}\n"
-        "engine_checks() {\n  sub # run sub\n  echo Starting stress verification\n"
+        "engine_checks() {\n  sub # don't skip\n  echo Starting stress verification\n"
+        "  trap -p EXIT\n  python3 -I -c '\nprint(1)\n'\n"
+        "  if ! (command -v clang >/dev/null); then echo missing; fi\n"
+        "  if [[ $# -gt 0 ]]; then echo args; fi\n"
         + "\n".join(valid_verify.splitlines()[:4]) + "\n}\n"
         "stress() {\n  blood --version # style\n" + "\n".join(valid_verify.splitlines()[4:]) + "\n}\n"
         'case "${1:-all}" in\n  engine) engine_checks; true ;;\n  stress) stress ;;\nesac\n'
     )
     blood_floor(full_suite)
-    rejected(blood_floor, full_suite.replace("  sub # run sub\n", "  if [[ -n \"${FULL:-}\" ]]; then sub; fi\n"))
-    rejected(blood_floor, full_suite.replace("  sub # run sub\n", "  return 0\n  sub\n"))
+    blood_floor(full_suite.replace("13 1 --engine vm", "13 1 \\\n  --engine vm"))
+    rejected(blood_floor, full_suite.replace("set -euo pipefail\n", ""))
+    rejected(blood_floor, full_suite.replace("return 1", "return 0"))
+    rejected(blood_floor, full_suite.replace("  sub # don't skip\n", "  if [[ -n \"${FULL:-}\" ]]; then sub; fi\n"))
+    rejected(blood_floor, full_suite.replace("  sub # don't skip\n", "  return 0\n  sub\n"))
+    rejected(blood_floor, full_suite.replace("  sub # don't skip\n", "  \"return\" 0\n  sub\n"))
+    rejected(blood_floor, full_suite.replace("  sub # don't skip\n", "  set +e\n  sub\n"))
+    rejected(blood_floor, full_suite.replace("  trap -p EXIT\n", "  trap 'echo bye' EXIT\n"))
     rejected(blood_floor, full_suite.replace(
-        "  sub # run sub\n",
+        "  sub # don't skip\n",
         "  if [[ -z \"${FULL:-}\" ]]; then\n    echo \"skipped\" # quick\n    return 0\n  fi\n  sub\n",
+    ))
+    rejected(blood_floor, full_suite.replace(
+        "  sub # don't skip\n",
+        "  if ! (command -v clang >/dev/null); then return 0; fi\n  sub\n",
+    ))
+    rejected(blood_floor, full_suite.replace(
+        "  sub # don't skip\n",
+        "  x=$(date); return 0\n  sub\n",
+    ))
+    rejected(blood_floor, full_suite.replace(
+        "blood_test vm 13 1 --engine vm --skip-tag live,native\n",
+        "[[ -n \"${FULL:-}\" ]] &&\n  blood_test vm 13 1 --engine vm --skip-tag live,native\n",
+    ))
+    rejected(blood_floor, full_suite.replace(
+        "blood_test vm 13 1 --engine vm --skip-tag live,native\n",
+        "[[ -n \"${FULL:-}\" ]] && {\n  blood_test vm 13 1 --engine vm --skip-tag live,native\n}\n",
+    ))
+    rejected(blood_floor, full_suite.replace(
+        "blood_test fuzz 1 10000 --tag generated --fuzz 10000\n",
+        'echo "Blood fuzz: skipped" ||\n  blood_test fuzz 1 10000 --tag generated --fuzz 10000\n',
     ))
     rejected(blood_floor, full_suite.replace(
         '  blood_test "$sanitizer" 13 1 --skip-tag generated,simulation "--$sanitizer"\n',
@@ -558,10 +1140,22 @@ def self_test():
     ))
     rejected(blood_floor, full_suite.replace(
         '  blood_test "$sanitizer" 13 1 --skip-tag generated,simulation "--$sanitizer"\n',
+        '  [[ ${#sanitizer} -gt 4 ]] || continue\n'
+        '  blood_test "$sanitizer" 13 1 --skip-tag generated,simulation "--$sanitizer"\n',
+    ))
+    rejected(blood_floor, full_suite.replace(
+        '  blood_test "$sanitizer" 13 1 --skip-tag generated,simulation "--$sanitizer"\n',
+        '  [[ $# -gt 0 ]] || continue\n'
+        '  blood_test "$sanitizer" 13 1 --skip-tag generated,simulation "--$sanitizer"\n',
+    ))
+    rejected(blood_floor, full_suite.replace(
+        '  blood_test "$sanitizer" 13 1 --skip-tag generated,simulation "--$sanitizer"\n',
         '  blood_test "$sanitizer" 13 1 --skip-tag generated,simulation "--$sanitizer"\n  break\n',
     ))
     rejected(blood_floor, full_suite.replace("engine) engine_checks; true ;;",
                                              "engine) engine_checks || true ;;"))
+    rejected(blood_floor, full_suite.replace("  engine) engine_checks; true ;;",
+                                             "  en*) true ;;\n  engine) engine_checks; true ;;"))
     std_cov = frozenset({("vm", "vm"), ("native", "native"), ("guard", "guard"),
                          ("asan", "asan"), ("tsan", "tsan"), ("ubsan", "ubsan")})
     bytes_cov = std_cov | frozenset({("bytes", "bytes"), ("bytes", "native")})
