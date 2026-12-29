@@ -67,8 +67,46 @@ priv fn catalog_join(data: CatalogData, left: CatalogRows, right: CatalogRows, o
     result
 }
 
-priv fn catalog_project(data: CatalogData, input: CatalogRows, query: std.json.Value, bind_only: bool) -> CatalogRows
+// Only move total operations on available slots. A later range can be
+// empty, so a cast, pattern or function must not fail on a partial row.
+// Scalar subqueries also need the complete outer scope.
+priv fn catalog_ready(expr: Scalar, width: u64) -> bool {
+    match expr.op {
+        .Input(pos) => return pos < width,
+        .Literal | .Subject => return true,
+        .Compare(name) => { if name != "=" && name != "<>" && name != ">" { return false } },
+        .IsNull(_) | .Not | .And | .In(_) | .Case(_) => {},
+        _ => return false,
+    }
+    for arg in expr.args { if !catalog_ready(arg, width) { return false } }
+    true
+}
+
+// Only split top-level WHERE conjunctions. Each range has already applied
+// its ON condition and extended unmatched LEFT JOIN rows with NULLs.
+priv fn catalog_prune(data: CatalogData, mut input: CatalogRows, mut pending: Scalar)
     fails { NotFound, Diagnostic } {
+    let ready = Scalar { field: pending.field.clone(), op: .And }
+    let terms = std.mem.replace(mut pending.args, [])
+    for term in move terms {
+        if catalog_ready(term, input.columns.len()) { ready.args.push(move term) }
+        else { pending.args.push(move term) }
+    }
+    if ready.args.is_empty() { return }
+    let rows = std.mem.replace(mut input.rows, [])
+    for row in move rows {
+        if catalog_eval(data, input.columns, row, ready)? == .Some("t") { input.rows.push(move row) }
+    }
+}
+
+priv fn catalog_project(data: CatalogData, move input: CatalogRows, query: std.json.Value,
+    bind_only: bool, rest: [CatalogRows] = []) -> CatalogRows
+    fails { NotFound, Diagnostic } {
+    // Bind against every source before filtering even an empty prefix.
+    let columns = input.columns.clone()
+    for source in rest {
+        for col in source.columns { columns.push(col.clone()) }
+    }
     let targets = query.get("targetList")?
     if targets.len() > 1664 { fail Diagnostic { code: "54011" } }
     let output = CatalogRows {}
@@ -77,7 +115,7 @@ priv fn catalog_project(data: CatalogData, input: CatalogRows, query: std.json.V
         let item = targets.at(i)?.get("ResTarget")?
         parser.fields(item, ["val", "name", "location"])?
         let expr = item.get("val")?
-        let bound = catalog_expr(data, input.columns, expr)?
+        let bound = catalog_expr(data, columns, expr)?
         let field = bound.field.clone()
         field.oid = catalog_output_type(field.oid)
         if (try item.get("name")) is .Ok(alias) { field.name = alias.as_str() ?? fail NotFound {} }
@@ -89,28 +127,34 @@ priv fn catalog_project(data: CatalogData, input: CatalogRows, query: std.json.V
         output.columns.push(.{ field })
         values.push(move bound)
     }
-    let predicate: Option<Scalar> = .None
+    let filters = Scalar { field: .{ name: "?column?", oid: 16 }, op: .And }
     if (try query.get("whereClause")) is .Ok(expr) {
-        predicate = .Some(catalog_truth(catalog_expr(data, input.columns, expr)?)?)
+        let predicate = catalog_truth(catalog_expr(data, columns, expr)?)?
+        if predicate.op is .And { filters = move predicate }
+        else { filters.args.push(move predicate) }
     }
     let sort: Vec<CatalogSort> = []
     if (try query.get("sortClause")) is .Ok(terms) {
-        sort = catalog_sort(data, input.columns, output.columns, values, terms)?
+        sort = catalog_sort(data, columns, output.columns, values, terms)?
     }
     // Scalar subqueries bind with an empty outer input. Retain all
     // expressions which can refer to outer variables, including sort keys
     // that are not already represented by the target list.
     if bind_only {
         output.bindings = move values
-        if predicate is .Some(expr) { output.bindings.push(expr.clone()) }
+        output.bindings.push(move filters)
         for term in sort {
             if term.source is .Expression(expr) { output.bindings.push(expr.clone()) }
         }
         return output
     }
+    for source in rest {
+        catalog_prune(data, mut input, mut filters)?
+        input = catalog_join(data, input, source, .None, false)?
+    }
     let order: Vec<Tuple> = []
     for row in input.rows {
-        if predicate is .Some(expr) && catalog_eval(data, input.columns, row, expr)? != .Some("t") { continue }
+        if !filters.args.is_empty() && catalog_eval(data, input.columns, row, filters)? != .Some("t") { continue }
         let projected: Vec<Option<str>> = []
         for expr in values { projected.push(catalog_eval(data, input.columns, row, expr)?) }
         if !sort.is_empty() {
@@ -253,15 +297,14 @@ priv fn catalog_select(data: CatalogData, query: std.json.Value, outer: [Catalog
     if attribute(query, "op")? != "SETOP_NONE" { fail NotFound {} }
     let from = query.get("fromClause")?
     let input = catalog_range(data, from.at(0)?)?
-    for i in 1..from.len() {
-        input = catalog_join(data, input, catalog_range(data, from.at(i)?)?, .None, false)?
-    }
+    let rest: Vec<CatalogRows> = []
+    for i in 1..from.len() { rest.push(catalog_range(data, from.at(i)?)?) }
     if !outer.is_empty() {
         let scope = CatalogRows { columns: outer.to_vec() }
         if !row.is_empty() { scope.rows.push(row.to_vec()) }
-        input = catalog_join(data, input, scope, .None, false)?
+        rest.push(move scope)
     }
-    catalog_project(data, input, query, !outer.is_empty() && row.is_empty())?
+    catalog_project(data, move input, query, !outer.is_empty() && row.is_empty(), rest)?
 }
 
 priv fn catalog_query(mut e: transactions.Engine, tx: u64, query: std.json.Value) -> Output
