@@ -2,7 +2,9 @@
 
 With **direct SQL execution in M5**, you can change rows and columns independently on parent and child branches, query through indexes and read data after a restart. M6 will make the same operations available through `psql` and the CLI. M8 requires passing [all Phase 1 acceptance procedures](../.ael/phase1.k).
 
-Work through the list in order, starting with the first unchecked item. Check off a milestone once you can reproduce its acceptance criteria with the Blood implementation at that stage. Link to the procedure and results. The package names indicate where most of the implementation belongs. Add further functionality as later milestones require it.
+Complete the milestones in order. Independent implementation and verification for M6, M7 and M8 may proceed in parallel. Prioritize dependencies that block other changes and acceptance procedures that have yet to run against the product.
+
+Check off a milestone only after reproducing its acceptance criteria with the Blood implementation. Link to the procedure and results. A passing check for one component does not establish acceptance of an integrated workflow. The package names indicate where most of the implementation belongs.
 
 ## Persistence and branching
 
