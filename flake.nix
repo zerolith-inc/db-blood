@@ -41,7 +41,31 @@
         buildInputs = [ pkgs.stdenv.cc.cc.lib ];
         installPhase = "install -Dm755 ael $out/bin/ael";
       };
+      reviewShell = pkgs: pkgs.mkShell {
+        packages = with pkgs; [
+          git cacert codex coreutils
+          (python3.withPackages (p: [
+            (p.buildPythonPackage rec {
+              pname = "openai-codex";
+              version = codex.version;
+              format = "wheel";
+              src = fetchPypi {
+                pname = "openai_codex";
+                inherit version format;
+                dist = "py3";
+                python = "py3";
+                hash = "sha256-tcIKWnHng+FUjDLjkfKEF5sieupcQsL7FJHdW85Gq7g=";
+              };
+              # Use the matching nixpkgs executable instead of a second bundled CLI.
+              pythonRemoveDeps = [ "openai-codex-cli-bin" ];
+              dependencies = [ p.pydantic p.packaging ];
+              pythonImportsCheck = [ "openai_codex" ];
+            })
+          ]))
+        ];
+      };
     in {
+      devShells.aarch64-darwin.review = reviewShell nixpkgs.legacyPackages.aarch64-darwin;
       packages.${system} = {
         inherit ael blood;
         default = pkgs.stdenv.mkDerivation {
@@ -83,29 +107,7 @@
           ZDB_ORM_MODULES = "${ormModules}/node_modules";
           AEL_NO_DAEMON = "1";
         };
-        review = pkgs.mkShell {
-          packages = with pkgs; [
-            git cacert codex
-            (python3.withPackages (p: [
-              (p.buildPythonPackage rec {
-                pname = "openai-codex";
-                version = codex.version;
-                format = "wheel";
-                src = fetchPypi {
-                  pname = "openai_codex";
-                  inherit version format;
-                  dist = "py3";
-                  python = "py3";
-                  hash = "sha256-tcIKWnHng+FUjDLjkfKEF5sieupcQsL7FJHdW85Gq7g=";
-                };
-                # Use the matching nixpkgs executable instead of a second bundled CLI.
-                pythonRemoveDeps = [ "openai-codex-cli-bin" ];
-                dependencies = [ p.pydantic p.packaging ];
-                pythonImportsCheck = [ "openai_codex" ];
-              })
-            ]))
-          ];
-        };
+        review = reviewShell pkgs;
         rust-reference = pkgs.mkShell {
           packages = with pkgs; [
             rustup cargo-mutants cargo-fuzz jq git shellcheck
