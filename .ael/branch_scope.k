@@ -97,14 +97,14 @@ impl.Bind(ref.invariant("protected_scope")) {
         impl.file("formal/BranchScope.lean", purpose = "Prove scoped lookup, immutable target checks and same-scope approval laws."),
         impl.file("formal/branch_scope.py", purpose = "Compare scoped observations and portable logical images in a bounded reference model with targeted faults.")
     ]
-    unverified = [impl.Gap { reason = "Check restricted management metadata filtering, portable artifacts and failover beyond the local operator and PostgreSQL clients." }]
+    unverified = [impl.Gap { reason = "Check masked portable artifacts, user-defined sequence state and failover beyond the local socket and PostgreSQL clients." }]
 }
 
 impl.Bind(ref.flow("protected_branch_cases")) {
     verified_by = [
-        impl.file("formal/local_portable.py", purpose = "Move a historical SQL view through the release CLI and local API. Check one-time delivery, independent psql access, request replay after a lost reply and overwrite refusal across restarts."),
+        impl.file("formal/local_portable.py", purpose = "Move a historical SQL view through the release CLI and local API. Check one-time delivery, independent psql access, request replay after a lost reply and overwrite refusal across restarts. Create independent empty databases in the same operator catalog."),
         impl.file("formal/portable_publish.c", purpose = "Kill the release process immediately before the staged import directory becomes visible."),
-        impl.file("formal/local_workspace.py", purpose = "Use local administrator grants and one-time credentials with two PostgreSQL clients on same-name forks. Check restricted writes and reads, protection changes, revocation before commit, expiry, restart, snapshots and name reuse."),
+        impl.file("formal/local_workspace.py", purpose = "Use local administrator grants and one-time credentials with two PostgreSQL clients and two restricted management principals on same-name forks. Check restricted writes and reads, protection changes, revocation before commit, expiry, restart, snapshots and name reuse."),
         impl.file("pkg/branches/directory_tests.blood", purpose = "Recover mixed directory edits and reuse after restart. Distinguish raw release, checkpoint and ordinary encoded catalog positions. Require zero-origin ZBD1 for ZBC1–4 and refuse incomplete histories before altering the journal. Recover a surviving snapshot after a drop, reverse-order releases, continuous occupancy, a collected fork supplying a pin and nested refusals."),
         impl.file("formal/BranchProtection.tla", purpose = "Interleave protection, TTL, deadline crossing and retirement on one work identity."),
         impl.file("formal/BranchProtection.cfg", purpose = "Require every protected state to be live without a TTL."),

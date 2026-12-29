@@ -131,6 +131,7 @@ test "command scopes view, diff and outcome reads without creating a journal" {
 
 priv layer ImportLookup(collision: bool, direct: bool): Transport {
     fn send(req: Request) -> Reply {
+        if req.path == "/v1/context" { return .{ status: 200, body: CONTEXT } }
         if req.method == "POST" {
             assert req.path == "/v1/imports" && control.supplied_id(req.body) == .Some("a/b")
             return .{ status: 0, body: "" }
@@ -140,7 +141,6 @@ priv layer ImportLookup(collision: bool, direct: bool): Transport {
             return .{ status: 200, body: r#"{"request_id":"a/b","operation":"import"}"# }
         }
         assert !direct
-        if req.path == "/v1/context" { return .{ status: 200, body: CONTEXT } }
         assert req.path == "$BASE/requests/a%2Fb"
         if collision { return .{ status: 201, body: r#"{"request_id":"a/b","operation":"fork"}"# } }
         failure(404, "not_found", .Some("a/b"), "same_request_id")
@@ -153,13 +153,15 @@ test "request show recovers a lost import without the file and disambiguates a d
         let tmp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = tmp.join("view")?
+        let dir = tmp.join("journal")?
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
         let bytes = std.bytes.of_str("view")
         std.sys.Fs.write(path, bytes)?
         let cmd = parse(["branch", "import", "copy", "--input", path.clone(), "--admin", "postgres",
                          "--sha256", std.enc.hex_str(std.crypto.sha256(bytes)), "--request-id", "a/b"])?
         let show = parse(["request", "show", "a/b"])?
         provide { ImportLookup(false, false) } {
-            let lost = run("", cmd)
+            let lost = run(dir, cmd)
             assert lost.status == 503 && control.supplied_id(lost.body) == .Some("a/b")
             std.sys.Fs.remove(path)?
             assert run("", show).body == r#"{"request_id":"a/b","operation":"import"}"#
@@ -446,5 +448,69 @@ test "command replays a committed nested create by the returned IDs with either 
             assert run(dir, named).body == original.body
             assert run(dir, show).body == original.body
         }
+    }
+}
+
+// Accept an operator request only after its complete binding is durable. The
+// journal keeps the digest but neither the image nor a resolvable name.
+priv layer OperatorLoss(dir: str, path: str, artifact: Option<str>): Transport needs { std.sys.Fs } {
+    fn send(req: Request) -> Reply {
+        if req.path == "/v1/context" { return .{ status: 200, body: CONTEXT } }
+        assert req.method == "POST" && req.path == path
+        let .Some(id) = control.supplied_id(req.body) else { return .{ status: 599, body: "missing ID" } }
+        let .Ok(files) = try std.sys.Fs.list(dir) else { return .{ status: 599, body: "missing journal" } }
+        assert files.len() == 1
+        let .Ok(saved) = try std.sys.Fs.read("$dir/${files[0].name}") else { return .{ status: 599, body: "missing binding" } }
+        assert std.bytes.find(saved, 0, saved.len(), std.bytes.of_str("\"request_id\":\"$id\"")) < saved.len()
+        if artifact is .Some(rows) {
+            assert req.body.contains(rows)
+            assert std.bytes.find(saved, 0, saved.len(), std.bytes.of_str(rows)) == saved.len()
+        }
+        .{ status: 0, body: "" }
+    }
+}
+
+@tag("live")
+test "operator requests save an automatic ID before delivery and retry the original arguments" {
+    provide { std.sys.Host } {
+        for importing in [true, false] {
+            let tmp = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let dir = tmp.join("journal")?
+            let input = tmp.join("view")?
+            std.sys.Fs.create_dir_mode(dir, 0o700)?
+            let rows = std.bytes.of_str("private rows")
+            std.sys.Fs.write(input, rows)?
+            let digest = std.enc.hex_str(std.crypto.sha256(rows))
+            let base: Vec<str> = if importing {
+                ["branch", "import", "copy", "--input", input, "--admin", "postgres", "--sha256", digest]
+            } else { ["database", "create", "copy"] }
+            let route = if importing { "/v1/imports" } else { "/v1/databases" }
+            let artifact: Option<str> = if importing { .Some(std.enc.hex_str(rows)) } else { .None }
+            provide { OperatorLoss(dir, route, artifact) } {
+                let lost = run(dir, parse(base)?)
+                assert lost.status == 503
+                let body = std.json.Value.parse(lost.body)?
+                assert body.get("retry")?.as_str() == .Some("same_request_id") && body.len() == 3
+                let .Some(id) = body.get("request_id")?.as_str() else { fail Error.Invalid }
+                let retry = base.clone()
+                retry.push("--request-id")
+                retry.push(id)
+                assert run(dir, parse(retry)?).body == lost.body
+                retry[2] = "changed"
+                assert run(dir, parse(retry)?).status == 409
+            }
+        }
+    }
+}
+
+@tag("native")
+test "operator requests never reach the server after a failed journal sync" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed, ContextOnly } {
+        std.sys.Fs.make_dir_all("data")?
+        let _ = std.sim.Disk.run(.Cut { at: 5, before: true })?
+        assert run("data", parse(["database", "create", "copy"])?).status == 503
+        let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail Error.Invalid }
+        assert hit
     }
 }

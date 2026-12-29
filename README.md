@@ -76,7 +76,7 @@ administrator access to the server's Unix account.
 | [Storage engine](docs/branch-kv.md) | Copy-on-write branches, historical reads, snapshots, two-sided diffs and local recovery. |
 | [Direct SQL](docs/verification-map.md#m5-branching-and-ddl) | Change rows, columns and indexes on separate branches. Compare query results with PostgreSQL 18. |
 | [Local server](docs/development.md#sql-and-protocol-coverage) | Connect on loopback as an administrator or with branch-scoped credentials. Try basic DDL and DML, transactions, savepoints and prepared statements. |
-| [Management CLI](docs/phase-1.md#1-give-an-agent-a-work-branch) | Create and compare branches, issue SQL credentials, inspect history and move a committed SQL view to a new database. |
+| [Management CLI](docs/phase-1.md#1-give-an-agent-a-work-branch) | Create databases, create and compare branches, issue scoped credentials, inspect history and move a committed SQL view to a new database. |
 
 [Phase 1](docs/phase-1.md) targets PostgreSQL application compatibility, S3-backed
 storage and isolated workspaces for agents. Reviewed changes and replicated

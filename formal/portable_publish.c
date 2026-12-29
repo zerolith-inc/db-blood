@@ -6,7 +6,7 @@
 #include <unistd.h>
 
 static void before_publish(const char *src, const char *dst) {
-    if (strstr(src, "/.stage-") && strstr(dst, "/import-"))
+    if (strstr(src, "/.stage-") && strstr(dst, "/database-"))
         raise(SIGKILL);
 }
 

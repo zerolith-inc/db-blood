@@ -59,9 +59,15 @@ priv fn view_selector(query: str) -> Option<branches.View> {
     .Some(.Branch { id, at })
 }
 
-priv fn view_reply(mut e: transactions.Engine, now: u64, query: str)
+priv fn view_reply(mut e: transactions.Engine, now: u64, query: str,
+    grants: Option<Vec<branches.Authority>> = .None)
     -> control.Response needs { std.sys.Fs, commit.Events } fails { branches.Error } {
     let .Some(view) = view_selector(query) else { return invalid_request() }
+    let refused = match view {
+        .Branch { id, .. } => denial(grants, .Branch(id), branches.READ | branches.HISTORY),
+        .Snapshot(id) => denial(grants, .Snapshot(id), branches.READ),
+    }
+    if refused is .Some(reply) { return reply }
     // Resolution is not a lease. Only an authenticated SQL session owns a
     // long-lived reader, and it will have to acquire this exact cut again.
     let (access, cut) = try { e.history(now, view)? } catch {
@@ -101,7 +107,7 @@ priv fn view_reply(mut e: transactions.Engine, now: u64, query: str)
 // retries, including the last page. Never keep row images in the cursor table.
 priv struct DiffScan {
     scope: command.Context, filters: DiffFilters, readers: branches.Comparison,
-    until: u64, offsets: Vec<(str, u64)> = [],
+    until: u64, offsets: Vec<(str, u64)> = [], required: Vec<(u64, u64)> = [],
 }
 
 priv fn expire_diffs(mut e: transactions.Engine, mut pages: Vec<DiffScan>, tick: u64) fails { branches.Error } {
@@ -203,10 +209,13 @@ priv fn diff_endpoints_live(mut e: transactions.Engine, now: u64, filters: DiffF
 }
 
 priv fn diff_reply(mut e: transactions.Engine, mut pages: Vec<DiffScan>, now: u64, tick: u64,
-    scope: command.Context, query: str) -> control.Response needs { std.sys.Fs, std.sys.Random, commit.Events } fails { branches.Error } {
+    scope: command.Context, query: str, grants: Option<Vec<branches.Authority>> = .None)
+    -> control.Response needs { std.sys.Fs, std.sys.Random, commit.Events } fails { branches.Error } {
     e.observe(now)?
     let .Some((filters, cursor)) = diff_query(query) else { return invalid_request() }
     expire_diffs(mut e, mut pages, tick)?
+    let endpoints: Vec<(u64, u64)> = [(filters.left, branches.READ), (filters.right, branches.READ)]
+    if comparison_denial(grants, endpoints) is .Some(reply) { return reply }
     let until = tick + PAGE_TTL
     if cursor is .Some(token) {
         if !diff_endpoints_live(mut e, now, filters)? { return missing_resource() }
@@ -216,6 +225,7 @@ priv fn diff_reply(mut e: transactions.Engine, mut pages: Vec<DiffScan>, now: u6
                 if token != key { continue }
                 if !same_caller(owner, scope) { return missing_resource() }
                 if filters != pages[i].filters { return invalid_request() }
+                if comparison_denial(grants, pages[i].required) is .Some(reply) { return reply }
                 pages[i].until = until
                 return diff_page(e, mut pages[i], offset)?
             }
@@ -238,6 +248,13 @@ priv fn diff_reply(mut e: transactions.Engine, mut pages: Vec<DiffScan>, now: u6
     }
     let scan = DiffScan { scope: scope.clone(), filters, readers, until }
     errdefer e.finish_comparison(readers) ?? ()
+    if grants.is_some() {
+        scan.required = comparison_needs(mut e, now, readers)?
+        if comparison_denial(grants, scan.required) is .Some(reply) {
+            e.finish_comparison(readers)?
+            return reply
+        }
+    }
     let reply = diff_page(e, mut scan, 0)?
     if scan.offsets.is_empty() { e.finish_comparison(readers)? }
     else {
@@ -325,7 +342,8 @@ priv fn history_item(event: branches.Activity, f: HistoryFilters) -> Option<Hist
 
 // Save only the next matching version. Its absence on resume means retention
 // crossed the page boundary. Never silently substitute a later event.
-priv fn history_page(mut e: transactions.Engine, mut scan: HistoryScan, now: u64, resume: Option<u64>)
+priv fn history_page(mut e: transactions.Engine, mut scan: HistoryScan, now: u64, resume: Option<u64>,
+    grants: Option<Vec<branches.Authority>>)
     -> control.Response needs { std.sys.Fs, std.sys.Random, commit.Events } fails { branches.Error } {
     let out = std.json.Writer.new()
     out.begin_object()
@@ -347,6 +365,7 @@ priv fn history_page(mut e: transactions.Engine, mut scan: HistoryScan, now: u64
             after = event.version
             if after > scan.cut || after > end { break }
             let .Some(item) = history_item(event, scan.filters) else { continue }
+            if !event_visible(grants, item) { continue }
             // Reserve space for the comma, a 32-digit token and JSON framing.
             let empty: Vec<u8> = []
             let size = 0u64
@@ -372,11 +391,14 @@ priv fn history_page(mut e: transactions.Engine, mut scan: HistoryScan, now: u64
 }
 
 priv fn history_reply(mut e: transactions.Engine, mut pages: Vec<HistoryScan>, now: u64, tick: u64,
-    scope: command.Context, admin: bool, query: str)
+    scope: command.Context, admin: bool, query: str, grants: Option<Vec<branches.Authority>> = .None)
     -> control.Response needs { std.sys.Fs, std.sys.Random, commit.Events } fails { branches.Error } {
-    if !admin { return control.failure(403, "forbidden", .None, "fix_request") }
+    if !admin && (grants.is_none() || !reads_history(grants)) { return forbidden() }
     e.observe(now)?
     let .Some((filters, cursor)) = history_query(query) else { return invalid_request() }
+    if filters.branch is .Some(id) {
+        if denial(grants, .Branch(id), branches.HISTORY) is .Some(reply) { return reply }
+    }
     pages.retain { page => tick < page.until }
     let until = tick + PAGE_TTL
     if cursor is .Some(token) {
@@ -386,13 +408,13 @@ priv fn history_reply(mut e: transactions.Engine, mut pages: Vec<HistoryScan>, n
                 if !same_caller(pages[i].scope, scope) { return missing_resource() }
                 if filters != pages[i].filters { return invalid_request() }
                 pages[i].until = until
-                return history_page(mut e, mut pages[i], now, .Some(version))?
+                return history_page(mut e, mut pages[i], now, .Some(version), grants)?
             }
         }
         return gone()
     }
     let scan = HistoryScan { scope: scope.clone(), filters, cut: e.activity_cut(now)?, until }
-    let reply = history_page(mut e, mut scan, now, .None)?
+    let reply = history_page(mut e, mut scan, now, .None, grants)?
     if !scan.offsets.is_empty() {
         if pages.len() == MAX_SCANS { let _ = pages.try_remove(0) }
         pages.push(move scan)
@@ -400,12 +422,13 @@ priv fn history_reply(mut e: transactions.Engine, mut pages: Vec<HistoryScan>, n
     reply
 }
 
-// At a fixed database version only deadline crossings can shrink the local
-// administrator's list. Recheck both before reusing an offset. No scan owns
-// copies of the names or of the potentially large JSON response.
+// At a fixed database version only deadline crossings can shrink a caller's
+// list. Recheck both before reusing an offset. A restricted scan also binds its
+// IDs, since another run can see a different list of the same length. No scan
+// owns copies of the names or of the potentially large JSON response.
 priv struct ListScan {
     scope: command.Context, snapshots: bool, limit: Option<u64>, cut: u64, count: u64,
-    until: u64, offsets: Vec<(str, u64)> = [],
+    until: u64, offsets: Vec<(str, u64)> = [], visible: Vec<u64> = [],
 }
 
 priv fn list_page(roots: Vec<branches.Root>, mut scan: ListScan, start: u64)
@@ -425,7 +448,7 @@ priv fn list_page(roots: Vec<branches.Root>, mut scan: ListScan, start: u64)
 }
 
 priv fn list_reply(mut e: transactions.Engine, mut pages: Vec<ListScan>, now: u64, tick: u64,
-    scope: command.Context, snapshots: bool, query: str)
+    scope: command.Context, snapshots: bool, query: str, grants: Option<Vec<branches.Authority>> = .None)
     -> control.Response needs { std.sys.Fs, std.sys.Random, commit.Events } fails { branches.Error } {
     e.observe(now)?
     let .Some((filters, cursor)) = history_query(query) else { return invalid_request() }
@@ -433,6 +456,9 @@ priv fn list_reply(mut e: transactions.Engine, mut pages: Vec<ListScan>, now: u6
         filters.lower.is_some() || filters.upper.is_some() { return invalid_request() }
     let until = tick + PAGE_TTL
     pages.retain { page => tick < page.until }
+    let roots = visible_roots(mut e, now, snapshots, grants)?
+    let visible: Vec<u64> = []
+    if grants.is_some() { for root in roots { visible.push(root.id) } }
     if cursor is .Some(token) {
         for i in 0..pages.len() {
             for (key, offset) in pages[i].offsets {
@@ -440,17 +466,15 @@ priv fn list_reply(mut e: transactions.Engine, mut pages: Vec<ListScan>, now: u6
                 if !same_caller(pages[i].scope, scope) { return missing_resource() }
                 if pages[i].snapshots != snapshots || pages[i].limit != filters.limit { return invalid_request() }
                 if pages[i].cut != e.version()? { return gone() }
-                let roots = e.roots(now, snapshots)?
-                if pages[i].count != roots.len() { return gone() }
+                if pages[i].count != roots.len() || pages[i].visible != visible { return gone() }
                 pages[i].until = until
                 return list_page(roots, mut pages[i], offset)?
             }
         }
         return gone()
     }
-    let roots = e.roots(now, snapshots)?
     let scan = ListScan { scope: scope.clone(), snapshots, limit: filters.limit,
-        cut: e.version()?, count: roots.len(), until }
+        cut: e.version()?, count: roots.len(), until, visible }
     let reply = list_page(roots, mut scan, 0)?
     if !scan.offsets.is_empty() {
         if pages.len() == MAX_SCANS { let _ = pages.try_remove(0) }
@@ -459,54 +483,65 @@ priv fn list_reply(mut e: transactions.Engine, mut pages: Vec<ListScan>, now: u6
     reply
 }
 
-// Only the authenticated local database administrator can use this dispatcher.
-priv fn management(mut e: transactions.Engine, mut diffs: Vec<DiffScan>, mut history: Vec<HistoryScan>, mut lists: Vec<ListScan>, now: u64, scope: command.Context, req: httpwire.Request)
+// The operator context describes the same-UID peer. A bearer credential can
+// only narrow it to one principal's current grants.
+priv fn management(mut e: transactions.Engine, mut diffs: Vec<DiffScan>, mut history: Vec<HistoryScan>, mut lists: Vec<ListScan>, now: u64, operator: command.Context, req: httpwire.Request)
     -> control.Response needs { std.sys.Env, executor.Pglz, std.sys.Fs, std.sys.Random, std.sys.Clock, commit.Events } fails { std.sys.IoError, commit.Error, branches.Error } {
     // Even context discovery and rejected routes can be the first deadline crossing.
     e.observe(now)?
+    let .Some(caller) = authenticate(mut e, now, operator, req.authorization)? else {
+        return unauthorized(control.supplied_id(req.body))
+    }
+    let scope = caller.scope
+    let grants = caller.grants
     if req.method == "GET" {
         if !req.body.is_empty() { return invalid_request() }
         if req.path == "/v1/context" { return .{ status: 200, body: std.json.encode(scope) } }
     }
-    if (req.method == "POST" && req.path == "/v1/imports") ||
+    if (req.method == "POST" && (req.path == "/v1/imports" || req.path == "/v1/databases")) ||
         (req.method == "GET" && req.path.starts_with("/v1/requests/")) {
-        return operator_import(req, now)
+        if grants.is_some() { return forbidden(control.supplied_id(req.body)) }
+        return operator_request(req, now)
     }
     let base = "/v1/databases/${scope.database}"
     let .Ok(path) = try req.path.strip_prefix(base) else { return missing_resource(control.supplied_id(req.body)) }
     if !path.starts_with("/") { return missing_resource(control.supplied_id(req.body)) }
     if req.method != "GET" {
-        let actor = branches.Actor { principal: scope.principal.clone() }
-        if req.method == "POST" && path == "/exports" { return export_reply(mut e, now, actor, req.body)? }
+        if req.method == "POST" && path == "/exports" { return export_reply(mut e, now, mut caller, req.body)? }
+        if (try control.mutation(req.method, path, req.body)) is .Ok(input) {
+            if authorize(mut e, now, caller, input.action, input.request_id)? is .Some(reply) { return reply }
+        }
         let minted: Option<(str, str)> = if req.method == "POST" && path == "/credentials" {
             let pair = pgwire.mint() ?? fail branches.Error.Unavailable
             .Some(pair)
         } else { .None }
-        return control.submit(mut e, now, actor, req.method, path, req.body, minted)?
+        return control.submit(mut e, now, caller.actor, req.method, path, req.body, minted)?
     }
     let target = path.splitn("?", 2)
     if target[0] == "/view" {
         if target.len() != 2 { return invalid_request() }
-        return view_reply(mut e, now, target[1])?
+        return view_reply(mut e, now, target[1], grants)?
     }
     if target[0] == "/history" {
         let query = if target.len() == 2 { target[1].clone() } else { "" }
-        // One same-UID socket admission per request. No client-supplied identity.
-        return history_reply(mut e, mut history, now, std.sys.Clock.now(), scope, scope.principal == "postgres", query)?
+        return history_reply(mut e, mut history, now, std.sys.Clock.now(), scope, grants.is_none(), query, grants)?
     }
     if target[0] == "/diff" {
         if target.len() != 2 { return invalid_request() }
-        return diff_reply(mut e, mut diffs, now, std.sys.Clock.now(), scope, target[1])?
+        return diff_reply(mut e, mut diffs, now, std.sys.Clock.now(), scope, target[1], grants)?
     }
     if target[0] == "/branches" || target[0] == "/snapshots" {
         if target.len() == 2 && target[1].is_empty() { return invalid_request() }
         let query = if target.len() == 2 { target[1].clone() } else { "" }
-        return list_reply(mut e, mut lists, now, std.sys.Clock.now(), scope, target[0] == "/snapshots", query)?
+        return list_reply(mut e, mut lists, now, std.sys.Clock.now(), scope, target[0] == "/snapshots", query, grants)?
     }
     if (try target[0].strip_prefix("/requests/")) is .Ok(segment) {
         if target.len() != 1 || segment.contains("/") { return invalid_request() }
         let id = ""
         if (try std.url.decode_segment(segment, mut id)) is .Err(_) { return invalid_request() }
+        if !outcome_visible(mut e, now, caller, id)? {
+            return control.failure(404, "not_found", .Some(id), "same_request_id")
+        }
         let reply = control.outcome(mut e, now, scope.principal, id)?
         if reply.status == 201 { reply.status = 200 }
         return reply
@@ -531,13 +566,16 @@ priv fn export_result(mut e: transactions.Engine, actor: branches.Actor, input: 
     reply
 }
 
-priv fn export_reply(mut e: transactions.Engine, now: u64, actor: branches.Actor, body: str)
+priv fn export_reply(mut e: transactions.Engine, now: u64, mut caller: Caller, body: str)
     -> control.Response needs { std.sys.Fs, std.sys.Clock, commit.Events, executor.Pglz }
     fails { branches.Error, std.sys.IoError, commit.Error } {
     let .Ok(input) = try std.json.decode<ExportRequest>(body) else {
         return control.failure(400, "invalid", control.supplied_id(body), "fix_request")
     }
     if !branches.valid_request_id(input.request_id) { return invalid_request() }
+    let actor = caller.actor.clone()
+    let intent = branches.Action.Export { branch: input.branch_id, version: input.version, digest: "" }
+    if authorize(mut e, now, caller, intent, input.request_id)? is .Some(reply) { return reply }
     if e.receipt(now, actor.principal, input.request_id)? is .Some(prior) {
         if prior.action is .Export { branch, version, .. } && branch == input.branch_id && version == input.version {
             return control.outcome(mut e, now, actor.principal, input.request_id)?
@@ -562,6 +600,8 @@ priv fn export_reply(mut e: transactions.Engine, now: u64, actor: branches.Actor
     // The operator still owns the exclusive engine borrow. A branch deadline
     // may have crossed while the image and its indexes were being verified.
     let release = (std.sys.Clock.wall().ns / 1000000000).to_u64()
+    if !reauthorize(mut e, release, mut caller)? { return unauthorized(.Some(input.request_id)) }
+    if authorize(mut e, release, caller, intent, input.request_id)? is .Some(reply) { return reply }
     let reply = export_result(mut e, actor, input, release, digest, .Some(artifact))?
     if reply.status == 201 {
         let .Some(saved) = e.receipt(release, actor.principal, input.request_id)? else { fail branches.Error.Corrupt }
@@ -574,27 +614,28 @@ priv fn export_reply(mut e: transactions.Engine, now: u64, actor: branches.Actor
     reply
 }
 
-priv fn import_reply(store: str, item: host.ImportDecision, status: u16) -> control.Response {
+priv fn database_reply(store: str, item: host.DatabaseDecision, status: u16) -> control.Response {
     let .Some(database) = item.database else {
         return control.failure(409, "conflict", .Some(item.request_id.clone()), "new_request_id")
     }
     let out = std.json.Writer.new()
     out.begin_object()
     out.field_str("request_id", item.request_id)
-    out.field_str("operation", "import")
+    out.field_str("operation", if item.intent.sha256.is_some() { "import" } else { "create" })
     out.field_str("database", database)
+    out.field_u64("main_id", 0)
     out.field_str("name", item.intent.name)
     out.field_str("admin", item.intent.admin)
-    out.field_str("sha256", item.intent.sha256)
+    if item.intent.sha256 is .Some(digest) { out.field_str("sha256", digest) }
     out.field_str("data_dir", item.path(store))
-    out.field_u64("version", 1)
+    out.field_u64("version", if item.intent.sha256.is_some() { 1 } else { 0 })
     out.end_object()
     .{ status, body: std.json.Writer.finish(move out) }
 }
 
 // This catalog is local to the operator, independent of the serving database.
 // A failed staging write cannot fence the serving engine.
-priv fn operator_import(req: httpwire.Request, now: u64) -> control.Response
+priv fn operator_request(req: httpwire.Request, now: u64) -> control.Response
     needs { std.sys.Env, std.sys.Fs, std.sys.Random, commit.Events, executor.Pglz } {
     let id = ""
     if req.method == "GET" {
@@ -608,36 +649,46 @@ priv fn operator_import(req: httpwire.Request, now: u64) -> control.Response
     let .Some(store) = std.sys.Env.var_non_empty("ZEROLITH_DATABASES_DIR") else {
         return control.failure(403, "forbidden", .Some(id), "fix_request")
     }
-    let reply: Option<control.Response> = try import_request(store, id, req, now)
+    let reply: Option<control.Response> = try database_request(store, id, req, now)
     reply ?? control.failure(503, "unavailable", .Some(id), "same_request_id")
 }
 
-priv fn import_request(store: str, id: str, req: httpwire.Request, now: u64) -> control.Response
+priv fn database_request(store: str, id: str, req: httpwire.Request, now: u64) -> control.Response
     needs { std.sys.Fs, std.sys.Random, commit.Events, executor.Pglz }
     fails { std.sys.IoError, std.os.Errno, commit.Error, branches.Error } {
     let invalid = control.failure(400, "invalid", .Some(id.clone()), "fix_request")
     if !store.starts_with("/") { return invalid }
     let conflict = control.failure(409, "conflict", .Some(id.clone()), "new_request_id")
-    let prior = host.import_decision(store, id, now, .None, [])?
+    let prior = host.database_decision(store, id, now, .None)?
     if req.method == "GET" {
         let .Some(item) = prior else { return control.failure(404, "not_found", .Some(id.clone()), "same_request_id") }
-        return import_reply(store, item, 200)
+        return database_reply(store, item, 200)
     }
-    let .Ok(input) = try std.json.decode<control.ImportRequest>(req.body) else { return invalid }
-    if input.request_id != id || (try branches.check_segment(input.name)) is .Err(_) { return invalid }
-    let .Some(bytes) = control.image_bytes(input.artifact) else { return invalid }
+    let (intent, bytes): (host.DatabaseIntent, Vec<u8>) = if req.path == "/v1/databases" {
+        let .Ok(input) = try std.json.decode<control.CreateDatabaseRequest>(req.body) else { return invalid }
+        (host.DatabaseIntent { name: input.name, admin: "postgres", sha256: .None }, [])
+    } else {
+        let .Ok(input) = try std.json.decode<control.ImportRequest>(req.body) else { return invalid }
+        let .Some(image) = control.image_bytes(input.artifact) else { return invalid }
+        (host.DatabaseIntent { name: input.name, admin: input.admin, sha256: .Some(input.sha256) }, image)
+    }
+    if (try branches.check_segment(intent.name)) is .Err(_) { return invalid }
     let digest = std.crypto.sha256(bytes)
-    let intent = host.ImportIntent { name: input.name, admin: input.admin, sha256: input.sha256 }
+    let trusted = intent.sha256.is_none() || intent.sha256 == .Some(std.enc.hex_str(digest))
     if prior is .Some(item) {
-        if intent != item.intent || std.enc.hex_str(digest) != intent.sha256 { return conflict }
-        return import_reply(store, item, 200)
+        if intent != item.intent || !trusted { return conflict }
+        return database_reply(store, item, 200)
     }
-    if intent.admin != "postgres" || std.enc.hex_str(digest) != intent.sha256 { return invalid }
-    let .Ok(changes) = try executor.trusted_changes(bytes, digest) else { return invalid }
-    let decision = try { host.import_decision(store, id, now, .Some(intent), changes)? } catch {
+    if intent.admin != "postgres" || !trusted { return invalid }
+    let changes: Vec<types.Change> = []
+    if intent.sha256.is_some() {
+        let .Ok(image) = try executor.trusted_changes(bytes, digest) else { return invalid }
+        changes = image
+    }
+    let decision = try { host.database_decision(store, id, now, .Some(intent), changes)? } catch {
         branches.Error.Conflict => return conflict,
         _ => ?
     }
     let .Some(item) = decision else { fail commit.Error.Invalid }
-    import_reply(store, item, 201)
+    database_reply(store, item, 201)
 }

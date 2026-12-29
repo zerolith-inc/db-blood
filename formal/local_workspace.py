@@ -39,13 +39,16 @@ def check_sequence(observed, expected):
         raise AssertionError("missing or transposed response accepted")
 
 
-def api(method, path, status, body=None):
+def api(method, path, status, body=None, token=None):
     with closing(http.client.HTTPConnection("localhost", timeout=5)) as conn:
         conn.sock = socket.socket(socket.AF_UNIX)
         conn.sock.settimeout(5)
         conn.sock.connect(os.environ["ZEROLITH_ADMIN_SOCKET"])
         payload = json.dumps(body).encode() if body is not None else None
-        conn.request(method, path, payload, {"Content-Type": "application/json"})
+        headers = {"Content-Type": "application/json"}
+        if token is not None:
+            headers["Authorization"] = f"Bearer {token}"
+        conn.request(method, path, payload, headers)
         # Keep the socket open locally. HTTPConnection.getresponse can detach
         # it on Connection: close, hiding trailing bytes and missing EOF.
         with conn.sock.makefile("rb") as stream:
@@ -58,8 +61,9 @@ def api(method, path, status, body=None):
         return json.loads(raw)
 
 
-def cli(*args, error=None):
-    result = subprocess.run([sys.argv[1], *args, "--json"], capture_output=True, timeout=10)
+def cli(*args, error=None, token=None):
+    env = os.environ if token is None else os.environ | {"ZEROLITH_TOKEN": token}
+    result = subprocess.run([sys.argv[1], *args, "--json"], env=env, capture_output=True, timeout=10)
     if (result.returncode == 0) != (error is None) or result.returncode < 0:
         raise AssertionError((args, result))
     body = json.loads(result.stdout)
@@ -827,6 +831,196 @@ def scoped_access(executable, root):
         denied(snapshot, "B/staging")
 
 
+def restricted_management(executable, root):
+    """Manage two customers through the release API and CLI as two principals."""
+    local["configure"](root)
+    data, state = root / "db", root / "state"
+    for directory in (data, state):
+        directory.mkdir(mode=0o700)
+    os.environ.update(ZEROLITH_ADMIN_SOCKET=str(root / "operator.sock"), ZEROLITH_STATE_DIR=str(state))
+    port = local["free_port"]()
+    secrets = []
+
+    def allow(principal, target, rights, *options):
+        return cli("access", "grant", *target, "--principal", principal, "--sql-role", "writer",
+                   "--rights", rights, *options)["id"]
+
+    def issue(grant, name, ttl=600):
+        output = root / name
+        receipt = cli("access", "issue", "--grant", str(grant), "--ttl", str(ttl), "--output", str(output))
+        secrets.append(output.read_text().strip())
+        return dict(id=receipt["id"], expires_at=receipt["expires_at"], token=f"{receipt['username']}.{secrets[-1]}")
+
+    def locked_out(token):
+        for path in ("/v1/context", base + "/branches", base + "/history", base + "/requests/own"):
+            check(api("GET", path, 401, token=token)["code"], "unauthorized")
+        api("DELETE", f"{base}/branches/{left['id']}", 401, dict(request_id="locked"), token=token)
+        cli("branch", "list", error="unauthorized", token=token)
+
+    with local["running"](executable, data, port) as (proc, admin):
+        base = "/v1/databases/" + api("GET", "/v1/context", 200)["database"]
+        sql(port, "main", diffs["CASES"]["demo"][0], "CREATE TABLE\nCREATE INDEX\nINSERT 0 2\n")
+        cut = str(catalog()["main"]["head"])
+        roots = [cli("branch", "create", name, "--from-template", "main", "--at", cut) for name in ("A", "B")]
+        left, right = [cli("branch", "create", f"{name}/staging", "--from", name) for name in ("A", "B")]
+        pins = [cli("snapshot", "create", "saved", "--from", f"{name}/staging") for name in ("A", "B")]
+        users = []
+        for name, branch, pin in zip(("A", "B"), (left, right), pins, strict=True):
+            sql(port, f"{name}/staging", f"UPDATE items SET label='{name}' WHERE id=1", "UPDATE 1\n")
+            grant = allow(name, ("--branch", f"id:{branch['id']}"), "connect,read,history,export,manage")
+            allow(name, ("--snapshot", str(pin["id"])), "read,manage")
+            users.append(dict(name=name, branch=branch, pin=pin, grant=grant, **issue(grant, name)))
+        everything = cli("history")["activity"]
+        for me, other in (users, users[::-1]):
+            token, own, hidden = me["token"], me["branch"]["id"], other["branch"]["id"]
+            check(cli("request", "show", me["branch"]["request_id"], error="not_found", token=token)["retry"], "same_request_id")
+            check(api("GET", "/v1/context", 200, token=token), dict(database=base.split("/")[-1], principal=me["name"]))
+            row = next(r for r in cli("branch", "list")["branches"] if r["id"] == own)
+            # The caller cannot see the authority parent, so staging is a root name.
+            check(api("GET", base + "/branches", 200, token=token), {"branches": [dict(row, parent_id=None)]})
+            check(cli("branch", "list", token=token), {"branches": [dict(row, parent_id=None)]})
+            check([r["id"] for r in cli("snapshot", "list", token=token)["snapshots"]], [me["pin"]["id"]])
+            visible = [r for r in everything if r["branch_id"] == own or r["snapshot_id"] == me["pin"]["id"]]
+            check(cli("history", token=token)["activity"], visible)
+            check({r["operation"] for r in visible}, {"fork", "write", "pin", "grant", "issue"})
+            check(cli("history", "--limit", "2", token=token)["activity"], visible[:2])
+            before = str(me["branch"]["head"])
+            changes = cli("branch", "diff", "staging", "staging", "--left-version", before, token=token)["changes"]
+            check(changes, dict(left=[], right=[["update", "items", [1, "base"], [1, me["name"]]]]))
+            cli("branch", "view", "staging", "--at", before, token=token)
+            cli("snapshot", "view", "saved", token=token)
+
+            # A hidden identity and one that never existed must look the same.
+            pin = other["pin"]["id"]
+            for known in (hidden, 0, roots[0]["id"], roots[1]["id"]):
+                for path in ("/history?branch_id={}", "/view?branch_id={}&version=1", f"/diff?left={own}&right={{}}",
+                             f"/diff?left={{}}&right={own}"):
+                    check(api("GET", base + path.format(known), 404, token=token),
+                          api("GET", base + path.format(999999), 404, token=token))
+                for method, options in (("DELETE", {}), ("PATCH", dict(ttl_seconds=60))):
+                    replies = [api(method, f"{base}/branches/{item}", 404, dict(request_id="hidden", **options), token=token)
+                               for item in (known, 999999)]
+                    check(*replies)
+                for path, options in (("/exports", dict(version=1)), ("/snapshots", dict(name="saved"))):
+                    check(*[api("POST", base + path, 404, dict(request_id="hidden", branch_id=item, **options), token=token)
+                            for item in (known, 999999)])
+            check(*[api("GET", f"{base}/view?snapshot_id={item}", 404, token=token) for item in (pin, 999999)])
+            check(*[api("DELETE", f"{base}/snapshots/{item}", 404, dict(request_id="hidden"), token=token)
+                    for item in (pin, 999999)])
+            cli("branch", "drop", f"id:{hidden}", error="not_found", token=token)
+            cli("branch", "diff", "staging", f"id:{hidden}", error="not_found", token=token)
+            cli("branch", "drop", f"{me['name']}/staging", error="not_found", token=token)
+
+            # Refuse administrator operations before a name or target can matter.
+            refused = dict(request_id="refused")
+            for path, body in [
+                ("/branches", dict(name="copy", source_branch_id=own)), ("/branches", dict(name="copy", snapshot_id=me["pin"]["id"])),
+                ("/branches", dict(name="copy", template_branch_id=0, version=int(cut))),
+                ("/credentials", dict(grant_id=me["grant"], ttl_seconds=5)), ("/snapshots", dict(name="saved", branch_id=own)),
+                ("/snapshots", dict(name="unused", branch_id=own)),
+                ("/grants", dict(scope=dict(branch_id=own), principal=me["name"], rights=["write"], sql_role="writer")),
+            ]:
+                check(api("POST", base + path, 403, refused | body, token=token)["code"], "forbidden")
+            api("PATCH", f"{base}/branches/{own}", 403, refused | dict(protected=True), token=token)
+            api("DELETE", f"{base}/grants/{other['grant']}", 403, refused, token=token)
+            api("DELETE", f"{base}/credentials/{other['id']}", 403, refused, token=token)
+            for path in ("/v1/databases", "/v1/imports"):
+                api("POST", path, 403, refused | dict(name="mine"), token=token)
+            api("GET", "/v1/requests/refused", 403, token=token)
+            cli("database", "create", "mine", error="forbidden", token=token)
+            api("GET", base + "/requests/refused", 404, token=token)
+            api("GET", base + "/requests/hidden", 404, token=token)
+        check(cli("history")["activity"], everything)
+
+        a, b = (user["token"] for user in users)
+        # Principals share neither request IDs, outcomes, journals nor cursors.
+        done = [cli("branch", "ttl", f"id:{user['branch']['id']}", "--seconds", "600", "--request-id", "own",
+                    token=user["token"]) for user in users]
+        check([r["id"] for r in done], [left["id"], right["id"]])
+        for receipt, user in zip(done, users, strict=True):
+            check(cli("request", "show", "own", token=user["token"]), receipt)
+        cli("request", "show", "own", error="not_found")
+        cli("branch", "ttl", "staging", "--clear", token=a)
+        path = base + "/history?limit=1"
+        cursor = api("GET", path, 200, token=a)["cursor"]
+        api("GET", f"{path}&cursor={cursor}", 404, token=b)
+        api("GET", f"{path}&cursor={cursor}", 404)
+        api("GET", f"{path}&cursor={cursor}", 200, token=a)
+        head = next(r["head"] for r in cli("branch", "list", token=a)["branches"])
+        exported = cli("branch", "export", "staging", "--at", str(head), "--output", str(root / "view"), token=a)
+        check((exported["operation"], exported["id"]), ("export", left["id"]))
+        last = cli("history", "--from-version", str(exported["version"]), token=a)["activity"]
+        check([(r["principal"], r["operation"]) for r in last], [("A", "export")])
+
+        # Reading both endpoints does not authorize their common base's past.
+        parent = ("--branch", f"id:{roots[0]['id']}")
+        reader = allow("A", parent, "read")
+        url = f"{base}/diff?left={roots[0]['id']}&right={left['id']}&limit=1"
+        api("GET", url, 200, token=a)
+        check(cli("branch", "diff", "A", "A/staging", token=a)["changes"]["left"], [])
+        sql(port, "A", "UPDATE items SET label='parent'", "UPDATE 2\n")
+        api("GET", url, 403, token=a)
+        allow("A", parent, "history")
+        api("GET", url, 403, token=a)
+        both = allow("A", parent, "read,history")
+        page = api("GET", url, 200, token=a)
+        follow = url + "&cursor=" + page["cursor"]
+        check(len(api("GET", follow, 200, token=a)["changes"]["left"]), 1)
+        cli("access", "revoke", "--grant", str(both))
+        api("GET", follow, 403, token=a)
+        cli("access", "revoke", "--grant", str(reader))
+        api("GET", follow, 403, token=a)
+
+        # An authorized scope manager can name a snapshot in that scope.
+        owner = allow("owner", parent, "connect,read,export,manage")
+        manager = issue(owner, "owner")["token"]
+        cli("snapshot", "create", "saved", "--from", f"id:{roots[0]['id']}", error="conflict", token=manager)
+        cli("snapshot", "create", "root", "--from", "A", token=manager)
+
+        check(cli("snapshot", "drop", "saved", token=a)["id"], pins[0]["id"])
+        check(cli("snapshot", "list", token=b)["snapshots"][0]["id"], pins[1]["id"])
+        for bad in ("", "x", a + "0", a.replace("zdb_", "zdb_0"), b.split(".")[0] + "." + a.split(".")[1], "zdb_1.x"):
+            locked = api("GET", "/v1/context", 401, token=bad)
+            check(locked, dict(code="unauthorized", retry="fix_request"))
+        for bad in ("", "a b"):
+            result = subprocess.run([executable, "branch", "list", "--json"], capture_output=True, timeout=10,
+                                    env=os.environ | {"ZEROLITH_TOKEN": bad})
+            check((result.returncode, json.loads(result.stdout)["code"]), (2, "invalid"))
+
+        short = issue(users[0]["grant"], "short", 2)
+        check(len(cli("branch", "list", token=short["token"])["branches"]), 2)
+        time.sleep(max(0, short["expires_at"] - time.time() + .05))
+        locked_out(short["token"])
+        spare = issue(users[0]["grant"], "spare")
+        cli("access", "revoke", "--credential", str(spare["id"]))
+        locked_out(spare["token"])
+        check(cli("request", "show", "own", token=a), done[0])
+        dropped = cli("branch", "drop", "staging", token=b)
+        gone = dropped["request_id"]
+        check(dropped["id"], right["id"])
+        # B's credential ended with its branch. A replacement cannot revive it.
+        locked_out(b)
+        cli("branch", "create", "B/staging", "--from", "B")
+        locked_out(b)
+        viewer = issue(allow("B", ("--snapshot", str(pins[1]["id"])), "read"), "viewer")["token"]
+        check(cli("branch", "list", token=viewer), {"branches": []})
+        check(cli("request", "show", gone, token=viewer), dropped)
+        check(api("DELETE", f"{base}/branches/{right['id']}", 200, dict(request_id=gone), token=viewer), dropped)
+        cli("access", "revoke", "--grant", str(users[1]["grant"]))
+        cli("request", "show", gone, error="not_found", token=viewer)
+        local["stop"](proc, admin, signal.SIGKILL)
+
+    with local["running"](executable, data, port):
+        for token in (b, spare["token"], short["token"]):
+            locked_out(token)
+        check(cli("request", "show", "own", token=a), done[0])
+        cli("access", "revoke", "--grant", str(users[0]["grant"]))
+        locked_out(a)
+        for secret in secrets:
+            check(all(secret.encode() not in path.read_bytes() for directory in (state, data)
+                      for path in directory.rglob("*") if path.is_file()), True)
+
+
 def protected_paths(executable, root):
     local["configure"](root)
     data, state = root / "db", root / "state"
@@ -1158,6 +1352,8 @@ if __name__ == "__main__":
         protected_paths(sys.argv[1], Path(tmp))
     with tempfile.TemporaryDirectory() as tmp:
         scoped_access(sys.argv[1], Path(tmp))
+    with tempfile.TemporaryDirectory() as tmp:
+        restricted_management(sys.argv[1], Path(tmp))
     for exercise in (diff_pages, large_diff):
         with tempfile.TemporaryDirectory() as tmp:
             diff_process(sys.argv[1], Path(tmp), exercise)
@@ -1169,5 +1365,6 @@ if __name__ == "__main__":
     for replacement in ("file", "socket"):
         with tempfile.TemporaryDirectory() as tmp:
             displaced_endpoint(sys.argv[1], Path(tmp), replacement)
+    print("M6 restricted management: two principals, hidden identities, base access, revocation and restart checked.")
     print("M6 historical views: typed psql targets, fixed rows, read-only transactions and retirement checked.")
     print("M6 local workspace: psql, HTTP, CLI, two pinned diffs, name reuse, expiry and two crash recoveries checked.")

@@ -1,0 +1,59 @@
+namespace zerolith
+
+priv const OPERATOR: str = "postgres"
+
+priv fn issue(mut e: transactions.Engine, now: u64, key: str, g: branches.Grant) -> str
+    needs { std.sys.Fs, std.sys.Random, commit.Events }
+    fails { std.sys.IoError, std.os.Errno, commit.Error, branches.Error, transactions.ClockBehind, pgwire.AdmissionError } {
+    let admin = branches.Actor { principal: OPERATOR }
+    let grant = e.request(now, admin, "grant-$key", .Grant(g.clone()))?.version
+    let (password, verifier) = pgwire.mint()?
+    let id = e.request(now, admin, "issue-$key", .Issue(.{ grant_id: grant, ttl: 100, run: .None, verifier }))?.version
+    "Bearer zdb_$id.$password"
+}
+
+@tag("live")
+test "management authenticates one live principal and never combines rights or runs" {
+    provide { std.sys.Host, commit.Silent } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("data")?
+        std.sys.Fs.make_dir_all(path)?
+        let db = branches.Database.open(path, .Create, .{ bytes: [2;16] })?
+        let e = transactions.Engine.new(move db)
+        defer transactions.Engine.close(move e)
+        let operator = command.Context { database: "d", principal: OPERATOR }
+        let admin = branches.Actor { principal: OPERATOR }
+        let _ = e.request(1, admin, "one", .Fork { branch: 0, name: "one", at: .Head, ttl: .None })?
+        let _ = e.request(1, admin, "two", .Fork { branch: 0, name: "two", at: .Head, ttl: .None })?
+        let base = branches.Grant { principal: "dev", role: "reader", target: .Branch(1), rights: branches.CONNECT | branches.READ }
+        let token = issue(mut e, 1, "dev", base)?
+        let manage = branches.Grant { principal: "dev", role: "reader", target: .Branch(1), rights: branches.MANAGE }
+        let _ = e.request(1, admin, "manage", .Grant(manage))?
+        let scoped = branches.Grant { principal: "dev", role: "reader", run: .Some("job"), target: .Branch(2), rights: branches.READ }
+        let _ = e.request(1, admin, "job", .Grant(scoped))?
+
+        let .Some(root) = authenticate(mut e, 1, operator, .None)? else { fail NotFound {} }
+        assert root.grants.is_none() && permits(root.grants, .Branch(99), branches.MANAGE)
+        let .Some(dev) = authenticate(mut e, 1, operator, .Some(token.clone()))? else { fail NotFound {} }
+        assert dev.scope.principal == "dev"
+        assert permits(dev.grants, .Branch(1), branches.READ) && permits(dev.grants, .Branch(1), branches.MANAGE)
+        assert !permits(dev.grants, .Branch(1), branches.READ | branches.MANAGE)
+        for hidden in [branches.GrantTarget.Branch(0), .Branch(2), .Branch(99), .Snapshot(1)] {
+            let .Some(reply) = denial(dev.grants, hidden, 0, .Some("r")) else { fail NotFound {} }
+            assert reply.status == 404 && reply.body == missing_resource(.Some("r")).body
+        }
+
+        for bad in ["", "Bearer", "Bearer ", "Basic x", "${token}0", "Bearer zdb_0.x", "Bearer zdb_99.x", "Bearer postgres.x"] {
+            assert authenticate(mut e, 1, operator, .Some(bad.clone()))?.is_none()
+        }
+        // The administrator's name in a grant is not administrator authority.
+        let named = branches.Grant { principal: OPERATOR, role: "reader", target: .Branch(1), rights: branches.CONNECT }
+        let forged = issue(mut e, 1, "forged", named)?
+        assert authenticate(mut e, 1, operator, .Some(forged))?.is_none()
+
+        assert reauthorize(mut e, 100, mut dev)?
+        assert !reauthorize(mut e, 101, mut dev)?
+        assert authenticate(mut e, 1, operator, .Some(token))?.is_none()
+    }
+}

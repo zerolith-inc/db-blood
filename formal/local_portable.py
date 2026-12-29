@@ -4,6 +4,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import signal
 import socket
@@ -91,6 +92,128 @@ def lost_reply(body, interrupted=False):
                 check(stream.readline().split()[:2], [b"HTTP/1.1", b"201"])
 
 
+def frame(stream):
+    head = b""
+    while not head.endswith(b"\r\n\r\n"):
+        head += stream.read(1) or b"\r\n\r\n"
+    return head + stream.read(int(re.search(rb"content-length: (\d+)", head, re.I)[1]))
+
+
+def killed_cli(exe, root, args, delivered):
+    """Kill the CLI at its first send, before or after the server's decision.
+
+    Return the automatic request ID and arguments saved in the private journal.
+    """
+    state, real = Path(os.environ["ZEROLITH_STATE_DIR"]), os.environ["ZEROLITH_ADMIN_SOCKET"]
+    before = set(state.iterdir())
+    relay = root / "relay.sock"
+    with socket.socket(socket.AF_UNIX) as listener:
+        listener.settimeout(10)
+        listener.bind(str(relay))
+        listener.listen()
+        with subprocess.Popen([exe, *args, "--json"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              env=os.environ | {"ZEROLITH_ADMIN_SOCKET": str(relay)}) as proc:
+            try:
+                for method in (b"GET", b"POST"):
+                    with closing(listener.accept()[0]) as peer, peer.makefile("rb") as stream:
+                        request = frame(stream)
+                        check(request.split()[0], method)
+                        reply = b""
+                        if method == b"GET" or delivered:
+                            with socket.socket(socket.AF_UNIX) as server:
+                                server.settimeout(10)
+                                server.connect(real)
+                                server.sendall(request)
+                                with server.makefile("rb") as answer:
+                                    reply = answer.read()
+                        if method == b"POST":
+                            proc.kill()
+                            check(proc.wait(timeout=10), -signal.SIGKILL)
+                            check((proc.stdout.read(), proc.stderr.read()), (b"", b""))
+                            check(reply.split(b" ", 2)[1:2], [b"201"] if delivered else [])
+                        else:
+                            peer.sendall(reply)
+            finally:
+                proc.kill()
+    relay.unlink()
+    record, = set(state.iterdir()) - before
+    check(state.stat().st_mode & 0o777, 0o700)
+    return json.loads(re.search(rb'\{"request_id".*?\}', record.read_bytes())[0])
+
+
+def recover(exe, root, args, saved, delivered):
+    intent = killed_cli(exe, root, args, delivered)
+    key = intent.pop("request_id")
+    check(intent, saved)
+    show = ("request", "show", key, "--operator")
+    if delivered:
+        receipt = cli(*show)
+    else:
+        check(cli(*show, error="not_found")["retry"], "same_request_id")
+        receipt = cli(*args, "--request-id", key)
+    for _ in range(2):
+        check(cli(*args, "--request-id", key), receipt)
+        check(cli(*show), receipt)
+        check(cli("request", "show", key), receipt)
+    changed = [*args[:2], "changed", *args[3:], "--request-id", key]
+    check(cli(*changed, error="conflict")["request_id"], key)
+    return receipt
+
+
+def create(exe, root, output, digest):
+    """Provision empty databases beside imports in one operator catalog."""
+    port = local["free_port"]()
+    store = Path(os.environ["ZEROLITH_DATABASES_DIR"])
+    install_args = ("branch", "import", "{}", "--input", str(output), "--admin", "postgres", "--sha256", digest)
+    with local["running"](exe, root / "operator-db", port) as (proc, admin):
+        made = {}
+        for delivered in (False, True):
+            name = f"app-{delivered}"
+            made[name] = recover(exe, root, ("database", "create", name), dict(name=name), delivered)
+            check((made[name]["operation"], made[name]["name"], made[name]["admin"], made[name]["version"], made[name]["main_id"]),
+                  ("create", name, "postgres", 0, 0))
+            name = f"view-{delivered}"
+            args = [name if word == "{}" else word for word in install_args]
+            made[name] = recover(exe, root, args, dict(name=name, admin="postgres", sha256=digest), delivered)
+            check(made[name]["operation"], "import")
+        check(len({row["database"] for row in made.values()}), 4)
+        published = {path.name for path in store.iterdir()}
+        # Names and request IDs are shared by both kinds of creation.
+        taken = [cli("database", "create", name, "--request-id", f"taken-{name}", error="conflict") for name in ("app-True", "copy")]
+        imported = [word if word != "{}" else "app-True" for word in install_args]
+        taken.append(cli(*imported, "--request-id", "taken-import", error="conflict"))
+        key = made["app-True"]["request_id"]
+        for path, body in [("/v1/databases", dict(name="app-False")),
+                           ("/v1/imports", dict(name="app-True", admin="postgres", sha256=digest, artifact=output.read_bytes().hex()))]:
+            check(api("POST", path, 409, dict(body, request_id=key))["code"], "conflict")
+        check(api("POST", "/v1/databases", 200, dict(name="app-True", request_id=key)), made["app-True"])
+        for body in (dict(name="a/b"), dict(name=""), dict(name="x", admin="other"), {}):
+            check(api("POST", "/v1/databases", 400, dict(body, request_id="bad"))["code"], "invalid")
+        api("GET", "/v1/requests/bad", 404)
+        check(len({path.name for path in store.iterdir()} - published), len(taken))
+        local["stop"](proc, admin, signal.SIGKILL)
+    with local["running"](exe, root / "operator-db", port) as (proc, admin):
+        for receipt in made.values():
+            check(cli("request", "show", receipt["request_id"], "--operator"), receipt)
+            check(api("GET", "/v1/requests/" + receipt["request_id"], 200), receipt)
+        for receipt in taken:
+            check(cli("request", "show", receipt["request_id"], "--operator", error="conflict"), receipt)
+        local["stop"](proc, admin, signal.SIGTERM)
+    fresh = made["app-False"]
+    for attempt in range(2):
+        with local["running"](exe, Path(fresh["data_dir"]), port) as (proc, admin):
+            check(api("GET", "/v1/context", 200)["database"], fresh["database"])
+            row, = cli("branch", "list")["branches"]
+            check((row["id"], row["name"], row["protected"]), (0, "main", True))
+            if not attempt:
+                check((row["head"], cli("history")["activity"]), (0, []))
+                sql(port, "main", "CREATE TABLE only_here(k bigint)", "CREATE TABLE\n")
+            sql(port, "main", "SELECT * FROM only_here", "")
+            local["stop"](proc, admin, signal.SIGKILL)
+    with local["running"](exe, Path(made["app-True"]["data_dir"]), port) as (proc, admin):
+        local["query"](admin, "SELECT * FROM only_here", [dict(error="42P01", statement_position="15")])
+
+
 def install(exe, root, output, digest, original, credential):
     local["configure"](root)
     store = root / "databases"
@@ -107,7 +230,7 @@ def install(exe, root, output, digest, original, credential):
         lost_reply(request, interrupted=True)
         check(proc.wait(timeout=10), -signal.SIGKILL)
         check(len(list(store.glob(".stage-*/decision"))), 1)
-        check(list(store.glob("import-*")), [])
+        check(list(store.glob("database-*")), [])
     with local["running"](exe, root / "operator-db", port) as (proc, admin):
         api("GET", lookup, 404)
         operator = api("GET", "/v1/context", 200)["database"]
@@ -192,4 +315,6 @@ if __name__ == "__main__":
             original, digest, credential = source(sys.argv[1], Path(src), output)
         check(Path(src).exists(), False)
         install(sys.argv[1], root, output, digest, original, credential)
+        create(sys.argv[1], root, output, digest)
+    print("Operator catalog: empty databases, interrupted CLI recovery, shared names and restart checked.")
     print("Portable SQL: historical export, independent import, lost reply, restart and overwrite refusal checked.")

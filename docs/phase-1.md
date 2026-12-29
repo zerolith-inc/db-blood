@@ -148,6 +148,47 @@ then issue a replacement. Revoking the grant invalidates every derived
 credential. Keep the operator socket and data directory private to the
 administrator. Applications need only the SQL target, username and password.
 
+### Manage a branch with restricted access
+
+An issued credential also authenticates management requests. Send
+`Authorization: Bearer USERNAME.PASSWORD` to the local socket, or set
+`ZEROLITH_TOKEN` for the CLI. Using `issued` and `private` from the example
+above before the cleanup, run
+
+```sh
+ZEROLITH_TOKEN="$(jq -r .username <<<"$issued").$(cat "$private/password")" \
+  zerolith branch list --json
+```
+
+The credential identifies a principal and run. Each request then checks that
+principal's current grants, including grants on other branches and snapshots.
+SQL with the same credential still opens only its own target.
+
+| Request | Required grant |
+| --- | --- |
+| List a branch or snapshot | Any right on it |
+| `branch view`, `history` | `read` and `history` for a view, `history` for activity |
+| `snapshot view`, snapshot activity | `read` for a view, `manage` for activity |
+| `branch diff` | `read` on both branches and their common base, plus `history` on each one compared at an earlier version than its head |
+| `branch ttl`, `branch drop`, `snapshot drop` | `manage` |
+| `branch export` | `read` and `export`, plus `history` for an earlier version |
+| `snapshot create` | `export` on the branch and `manage` on the root of its customer scope, plus `history` for an earlier version |
+
+One grant must contain all the rights required on a target. A hidden target
+returns the same 404 as an absent one. A visible target without the right
+returns 403. If the caller cannot see a parent, the list reports a null
+`parent_id` and the CLI resolves the child by its leaf name, such as `staging`
+for `A/staging`. Creating branches or databases, changing protection, and
+managing grants or credentials require the administrator.
+
+A missing, revoked or expired credential returns 401 on the next request. So
+does a credential whose branch was dropped. Another live credential of the
+same principal can look up the outcome while the original grant remains in force.
+
+The socket accepts only the server's Unix account, which has administrator
+access when it sends no credential. Do not expose the socket directly to an
+untrusted client. A trusted proxy must attach the client's credential.
+
 The broader Phase 1 requirements include the following behavior.
 
 - To hand off the work, an administrator grants the agent connect, read and write permissions on `trial` and the corresponding SQL role. The agent can then obtain time-limited credentials. The password is available only once, at issuance. These credentials cannot connect to `main`.
@@ -189,13 +230,34 @@ parent and source IDs. The CLI refuses to resolve names again.
 - **Live and historical SQL on a protected branch share its turn.** The server checks protection by branch ID before each grant. A named snapshot has independent priority. A protected waiter rejoins the rotation as soon as its lock becomes available, including when a concurrent DROP INDEX switches tables. The server processes cancellation received during a committing Sync before resuming the waiter. A retry that remains blocked leaves the grant available to ready queries, even under continuous Sync traffic. Expired work fails even under sustained protected load, whether queued or waiting on a lock. Cancelling a queued Simple Query returns `57014` and leaves the next Query intact. Cancelling a queued Parse after Flush skips Bind and Execute until Sync. A cancelled, well-formed Simple Query or unnamed Parse still retires the prior unnamed statement.
 - **Exports and imports cover a single committed version.** A portable image excludes source permissions, credentials, other branches, history and WAL. It carries the visible SQL catalog and rows. A new database receives an independent ID and protected `main`.
 
+### Create an empty database
+
+Before starting the server, set `ZEROLITH_DATABASES_DIR` to the absolute path of
+a dedicated private directory (mode 0700) outside the server data and CLI state
+directories. Then run
+
+```sh
+zerolith database create app --json
+```
+
+or send `request_id` and `name` to `POST /v1/databases`. The receipt gives the
+database ID, `main_id` and `data_dir`. The new database has an empty protected
+`main` and a local `postgres` administrator. Start it as described for an import
+below. Creations and imports share one set of names and request IDs. Look up
+either outcome, including a recorded name conflict, with
+`zerolith request show ID --operator`.
+
+The CLI saves the request ID and arguments in `ZEROLITH_STATE_DIR` before it
+sends a creation or import. If it stops before printing a result, read
+`request_id` from the newest `zcj2-*` file there, then look up the outcome or
+repeat the command with `--request-id`. The file records an import's digest, not
+its rows.
+
 ### Move one committed SQL view
 
 Use the local administrator socket and [private CLI state directory](../README.md#branch-a-local-database).
-Before starting the receiving server, set `ZEROLITH_DATABASES_DIR` to the absolute
-path of a dedicated private directory (mode 0700) outside the server data and
-CLI state directories. The receiving process owns this catalog. The following
-example assumes branch A has a retained head at version 42.
+Configure `ZEROLITH_DATABASES_DIR` on the receiving server as for an empty
+database. The receiving process owns this catalog. The following example assumes branch A has a retained head at version 42.
 
 ```sh
 zerolith branch export A --at 42 --output view.zpv --json
@@ -236,8 +298,8 @@ hex-encoded `artifact` to the receipt. Send `request_id`, `name`,
 and `postgres` administrator. The inline format supports up to 500,000 image
 bytes within the 1 MiB JSON request limit. The [engine checks](../pkg/executor/portable_tests.blood)
 cover rebuilt indexes, durable OID and heap allocation marks and a single
-bounded WAL edit. User-defined sequences, masking provenance and delegated
-management authorization remain open. Only transfer trusted, unmasked images.
+bounded WAL edit. Other SQL types, further constraints, user-defined sequences
+and masking provenance remain open. Only transfer trusted, unmasked images.
 
 Management retries use the database, authenticated principal and request ID to identify the operation. Database creation and imports use the local store, operator and request ID. Database IDs could overlap across tenants in the old format, so the database rejects that format and preserves the original files. Start the new format in an empty storage location.
 
@@ -245,7 +307,7 @@ Local branch checkpoints require a complete `ZBD1` directory log starting at ver
 
 The same leaf name is available under distinct parents, such as `A/staging` and `B/staging`. A duplicate under the same parent conflicts. Customer isolation still requires [end-to-end verification](verification-map.md) of access decisions. Do not rely on it to separate customers until the implementation passes acceptance tests on a real system.
 
-[Admin tests](../formal/local_workspace.py) cover both paths, name reuse and cross-scope refusal. Restricted management access and masked transfer remain open.
+[Admin tests](../formal/local_workspace.py) cover both paths, name reuse and cross-scope refusal. They also exercise two restricted management principals. Masked transfer remains open.
 
 ## 2. Concurrent changes
 
