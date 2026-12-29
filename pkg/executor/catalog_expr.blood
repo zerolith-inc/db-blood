@@ -48,11 +48,7 @@ priv fn catalog_literal(node: std.json.Value) -> Scalar fails { NotFound } {
 priv fn catalog_expr(data: CatalogData, columns: [CatalogColumn], expr: std.json.Value)
     -> Scalar fails { NotFound, Diagnostic } {
     if (try expr.get("A_ArrayExpr")) is .Ok(array) {
-        let items = array.get("elements")?
-        if items.len() != 1 { fail NotFound {} }
-        let item = catalog_expr(data, columns, items.at(0)?)?
-        if item.field.oid != 21 { fail NotFound {} }
-        return .{ field: .{ name: "array", oid: 1005 }, op: .KeyArray, args: [move item] }
+        return array_constructor(data, columns, array)?
     }
     if (try expr.get("ParamRef")) is .Ok(param) {
         let n = param.get("number")?.as_u64() ?? fail NotFound {}
@@ -73,8 +69,10 @@ priv fn catalog_expr(data: CatalogData, columns: [CatalogColumn], expr: std.json
         return result
     }
     if (try expr.get("TypeCast")) is .Ok(cast) {
-        let arg = catalog_expr(data, columns, cast.get("arg")?)?
         let ty = cast.get("typeName")?
+        if (try ty.get("arrayBounds")) is .Ok(_) { return array_cast(data, columns, cast, ty)? }
+        let arg = catalog_expr(data, columns, cast.get("arg")?)?
+        if scalar_element(arg.field.oid) != 0 { fail NotFound {} }
         // Array bounds and type modifiers cannot be erased by a scalar cast.
         parser.value_fields(ty, ["names", "typemod", "location"])?
         let kind = catalog_name(ty.get("names")?)?
@@ -102,6 +100,9 @@ priv fn catalog_expr(data: CatalogData, columns: [CatalogColumn], expr: std.json
             let ordinal = name == "n"
             return .{ field: .{ name, oid: if ordinal { 23 } else { 21 } }, op: .KeyPart(ordinal), args: [move vector] }
         }
+        if scalar_element(vector.field.oid) != 0 {
+            return array_subscript(data, columns, move vector, indexes.at(0)?.get("A_Indices")?)?
+        }
         if vector.field.oid != 22 && vector.field.oid != 1005 && vector.field.oid != 1003 { fail NotFound {} }
         let index = indexes.at(0)?.get("A_Indices")?
         parser.value_fields(index, ["uidx"])?
@@ -127,6 +128,20 @@ priv fn catalog_expr(data: CatalogData, columns: [CatalogColumn], expr: std.json
     if (try expr.get("FuncCall")) is .Ok(call) {
         let name = catalog_name(call.get("funcname")?)?
         if (try call.get("over")) is .Ok(_) { fail NotFound {} }
+        if name == "cardinality" || name == "array_position" || name == "array_length" {
+            let args = catalog_arguments(call, name, if name == "cardinality" { 1 } else { 2 })?
+            let arg = catalog_expr(data, columns, args.at(0)?)?
+            let element = scalar_element(arg.field.oid)
+            if element == 0 { fail NotFound {} }
+            let result = scalar(name, 23)
+            result.op = .ArrayOp(name.clone())
+            result.args.push(move arg)
+            if args.len() == 2 {
+                let key = catalog_expr(data, columns, args.at(1)?)?
+                result.args.push(catalog_coerce(move key, if name == "array_position" { element } else { 23 })?)
+            }
+            return result
+        }
         if name == "count" || name == "sum" || name == "min" || name == "max" || name == "avg" {
             return catalog_aggregate(data, columns, call, name)?
         }
@@ -228,6 +243,9 @@ priv fn catalog_expr(data: CatalogData, columns: [CatalogColumn], expr: std.json
         return result
     }
     let rhs = catalog_expr(data, columns, op.get("rexpr")?)?
+    if scalar_element(rhs.field.oid) != 0 || scalar_element(lhs.field.oid) != 0 {
+        return array_operator(move lhs, move rhs, name, kind, parser.value_location(op))?
+    }
     // Composite types have no allocated catalog identities yet. Do not
     // report a known table's row type as missing during name discovery.
     if name == "=" && (unavailable_type(data, lhs, rhs) || unavailable_type(data, rhs, lhs)) { fail NotFound {} }
