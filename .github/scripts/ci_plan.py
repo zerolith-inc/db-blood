@@ -61,7 +61,6 @@ MODELS_FORMAL_FILES = frozenset({
     "formal/Masked.als",
     "formal/approval.py",
     "formal/archive_gc.py",
-    "formal/branch_oracle.py",
     "formal/branch_scope.py",
     "formal/check.sh",
     "formal/histories.py",
@@ -122,7 +121,7 @@ def classify_path(path):
         run_rust = path == "formal/vectors/visibility.tsv"
         return {"engine-blood", "engine-postgres", "models"}, run_rust, False
 
-    if path == "formal/branch_process.py":
+    if path in {"formal/branch_process.py", "formal/branch_oracle.py"}:
         return {"engine-blood", "models"}, False, False
 
     if path in BOTH_ENGINE_FORMAL_FILES:
