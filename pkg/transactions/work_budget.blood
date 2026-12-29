@@ -1,0 +1,100 @@
+namespace transactions
+
+// Slots are append-only for the lifetime of this engine. A branch, run
+// label or credential change never participates in the principal lookup.
+@derive(Copy, Eq)
+pub struct WorkId { priv instance: u64, priv slot: u64 }
+
+@derive(Copy, Eq, Show)
+pub struct WorkLimits { rows: Option<u64> = .None, write_bytes: Option<u64> = .None }
+
+@derive(Copy, Eq, Show)
+pub struct WorkUsage { limits: WorkLimits, spent: LogicalCost = .{}, reserved: LogicalCost = .{} }
+
+priv struct Account { principal: str, usage: WorkUsage }
+
+// Admission also bounds the sums in an unlimited dimension to the
+// representable counter range. Never wrap or saturate budget counters.
+priv fn fits(limits: WorkLimits, usage: WorkUsage, extra: LogicalCost) -> bool {
+    let rows = usage.spent.rows + usage.reserved.rows
+    let bytes = usage.spent.write_bytes + usage.reserved.write_bytes
+    let max_rows = limits.rows ?? std.u64.MAX
+    let max_bytes = limits.write_bytes ?? std.u64.MAX
+    rows <= max_rows && bytes <= max_bytes && extra.rows <= max_rows - rows && extra.write_bytes <= max_bytes - bytes
+}
+
+// Trusted engine API. The caller authorizes the administrator and binds
+// the returned identity to the corresponding authenticated sessions.
+pub fn Engine.set_work_budget(mut e: Engine, principal: str, limits: WorkLimits) -> WorkId fails { Error } {
+    if principal.is_empty() || principal.contains("\0") { fail Error.Invalid }
+    for slot in 0..e.accounts.len() {
+        if e.accounts[slot].principal != principal { continue }
+        if !fits(limits, e.accounts[slot].usage, .{}) { fail Error.Invalid }
+        e.accounts[slot].usage.limits = limits
+        return .{ instance: e.instance, slot }
+    }
+    // Only the principal survives a reopen. Validate even the first limit
+    // supplied to this instance against the recovered durable total.
+    let (rows, write_bytes) = e.db.work_spent(principal)
+    let usage = WorkUsage { limits, spent: .{ rows, write_bytes } }
+    if !fits(limits, usage, .{}) { fail Error.Invalid }
+    let slot = e.accounts.len()
+    e.accounts.push(.{ principal: principal.clone(), usage })
+    .{ instance: e.instance, slot }
+}
+
+pub fn Engine.work_usage(e: Engine, work: WorkId) -> WorkUsage fails { Error } {
+    if work.instance != e.instance || work.slot >= e.accounts.len() { fail Error.Invalid }
+    e.accounts[work.slot].usage
+}
+
+pub fn Engine.begin_work_at(mut e: Engine, branch: u64, work: WorkId, now: u64) -> u64
+    needs { std.sys.Fs, commit.Events } fails { Error, branches.Error } {
+    let _ = e.work_usage(work)?
+    let id = e.begin_at(branch, .ReadCommitted, false, now)?
+    e.active[index(e, id)?].account = .Some(work.slot)
+    id
+}
+
+priv fn reserve_cost(mut usage: WorkUsage, cost: LogicalCost) fails { Error } {
+    if !fits(usage.limits, usage, cost) { fail Error.BudgetExceeded }
+    usage.reserved.rows += cost.rows
+    usage.reserved.write_bytes += cost.write_bytes
+}
+
+priv fn refund(mut usage: WorkUsage, cost: LogicalCost) {
+    usage.reserved.rows -= cost.rows
+    usage.reserved.write_bytes -= cost.write_bytes
+}
+
+// Statement retries, failed scopes and ROLLBACK TO restore the exact
+// saved prefix. RELEASE leaves the transaction's reservation intact.
+priv fn restore_cost(mut e: Engine, i: u64, prefix: LogicalCost) {
+    let cost = e.active[i].cost
+    if e.active[i].account is .Some(slot) {
+        refund(mut e.accounts[slot].usage, .{ rows: cost.rows - prefix.rows, write_bytes: cost.write_bytes - prefix.write_bytes })
+    }
+    e.active[i].cost = prefix
+}
+
+// The caller has reserved this cost. One WAL decision covers both the
+// logical charge and the sorted physical changes, even for repeated keys.
+priv fn publish_charged(mut e: Engine, account: Option<u64>, cost: LogicalCost, branch: u64,
+    move changes: Vec<types.Change>, now: u64) -> u64 needs { std.sys.Fs, commit.Events }
+    fails { branches.Error, commit.Error, std.sys.IoError } {
+    let .Some(slot) = account else { return e.db.apply(now, .Write { branch, changes: move changes })? }
+    if cost.rows == 0 && cost.write_bytes == 0 { return e.db.apply(now, .Write { branch, changes: move changes })? }
+    let charge = branches.WorkCharge {
+        principal: e.accounts[slot].principal.clone(), rows: cost.rows, write_bytes: cost.write_bytes,
+    }
+    let version = try { e.db.write_charged(now, branch, changes, charge)? } catch {
+        // Unknown fences the engine. Keep the hold until reopen resolves
+        // the journal, even if this session disconnects.
+        commit.Error.Unknown => fail commit.Error.Unknown,
+        err => { refund(mut e.accounts[slot].usage, cost); fail err },
+    }
+    refund(mut e.accounts[slot].usage, cost)
+    e.accounts[slot].usage.spent.rows += cost.rows
+    e.accounts[slot].usage.spent.write_bytes += cost.write_bytes
+    version
+}

@@ -1,0 +1,132 @@
+namespace executor
+
+@tag("live")
+test "work budget cannot spend the last row again after disk recovery" {
+    provide { std.sys.Host, commit.Silent, parser.PgQuery, Pglz } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("db")?
+        std.sys.Fs.make_dir_all(path)?
+        let limit = transactions.WorkLimits { rows: .Some(1) }
+        {
+            let e = open_engine(path, .Create)?
+            defer transactions.Engine.close(move e)
+            let setup = Session.new(0)
+            let _ = setup.query(mut e, 1, "CREATE TABLE t(k text PRIMARY KEY,n bigint,v text)")?
+            let work = e.set_work_budget("p", limit)?
+            let s = Session.for_work(0, work)
+            assert s.query(mut e, 2, "INSERT INTO t VALUES ('a',-1,NULL)")?.results == [.Command("INSERT 0 1")]
+            assert e.work_usage(work)?.spent == cost(1,44)
+        }
+        let e = open_engine(path, .Recover)?
+        defer transactions.Engine.close(move e)
+        let work = e.set_work_budget("p", limit)?
+        let s = Session.for_work(0, work)
+        assert s.query(mut e, 3, "INSERT INTO t VALUES ('b',-1,NULL)")?.results == [.Failure(.{ code: "53400" })]
+        assert e.work_usage(work)?.spent == cost(1,44)
+        let .Rows { rows, .. } = s.query(mut e, 4, "SELECT * FROM t")?.results[0] else { fail NotFound {} }
+        assert rows == [[.Some("a"),.Some("-1"),.None]]
+    }
+}
+
+@tag("live")
+test "work budget survives branch collection, checkpoint and WAL tail by principal" {
+    provide { std.sys.Host, commit.Silent, parser.PgQuery, Pglz } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("db")?
+        std.sys.Fs.make_dir_all(path)?
+        let insert = "INSERT INTO t VALUES ('a',-1,NULL)"
+        let actor = branches.Actor { principal: "admin" }
+        let fork = {
+            let e = open_engine(path, .Create)?
+            defer transactions.Engine.close(move e)
+            let setup = Session.new(0)
+            let _ = setup.query(mut e, 1, "CREATE TABLE t(k text PRIMARY KEY,n bigint,v text)")?
+            let fork = e.request(2, actor, "fork", .Fork { branch: 0, at: .Head, name: "trial", ttl: .None })?
+            let p = e.set_work_budget("雪", .{ rows: .Some(3) })?
+            let q = e.set_work_budget("q", .{})?
+            let child = Session.for_work(fork.version, p)
+            assert child.query(mut e, 3, insert)?.results == [.Command("INSERT 0 1")]
+            let _ = e.request(4, actor, "drop", .Drop(fork.version))?
+            let other = Session.for_work(0, q)
+            assert other.query(mut e, 5, "INSERT INTO t VALUES ('b',-1,'雪')")?.results == [.Command("INSERT 0 1")]
+            let pending = Session.for_work(0, p)
+            assert pending.query(mut e, 6, "BEGIN; INSERT INTO t VALUES ('c',-1,NULL)")?.state == .InTrans
+            assert e.work_usage(p)?.reserved == cost(1,44)
+            let _ = e.manage(90000, .Checkpoint)?
+            let main = Session.for_work(0, p)
+            assert main.query(mut e, 90001, insert)?.results == [.Command("INSERT 0 1")]
+            fork
+        }
+        for _ in 0..2 {
+            let e = open_engine(path, .Recover)?
+            defer transactions.Engine.close(move e)
+            assert e.receipt(90002, "admin", "fork")? == .Some(fork.clone())
+            let q = e.set_work_budget("q", .{})?
+            assert e.work_usage(q)?.spent == cost(1,51)
+            for bad in [transactions.WorkLimits { rows: .Some(1) }, .{ write_bytes: .Some(87) }] {
+                assert (try { let _ = e.set_work_budget("雪", bad)?; false } catch { transactions.Error.Invalid => true, _ => ? })
+            }
+            let p = e.set_work_budget("雪", .{ write_bytes: .Some(88) })?
+            assert e.work_usage(p)?.spent == cost(2,88) && e.work_usage(p)?.reserved == cost(0,0)
+            let s = Session.for_work(0, p)
+            let sql = "DELETE FROM t WHERE k='a'"
+            assert s.query(mut e, 90002, sql)?.results == [.Failure(.{ code: "53400" })]
+            let _ = e.set_work_budget("雪", .{ rows: .Some(2) })?
+            assert s.query(mut e, 90002, sql)?.results == [.Failure(.{ code: "53400" })]
+            assert e.work_usage(p)?.spent == cost(2,88)
+            let .Rows { rows, .. } = s.query(mut e, 90002, "SELECT * FROM t ORDER BY k")?.results[0] else { fail NotFound {} }
+            assert rows == [[.Some("a"),.Some("-1"),.None],[.Some("b"),.Some("-1"),.Some("雪")]]
+        }
+    }
+}
+
+@tag("native")
+@tag("faults")
+test "work budget resolves Unknown from the recovered publication exactly once" {
+    // Stop before append, after append with surviving bytes, or crash
+    // immediately after WAL sync. Only the first schedule lacks a frame.
+    for (at, before) in [(1u64,true),(2,true),(2,false)] {
+        provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+            std.sys.Fs.make_dir_all("budget")?
+            let limit = transactions.WorkLimits { rows: .Some(1), write_bytes: .Some(44) }
+            {
+                let e = open_engine("budget", .Create)?
+                defer transactions.Engine.close(move e)
+                let setup = Session.new(0)
+                let _ = setup.query(mut e, 1, "CREATE TABLE t(k text PRIMARY KEY,n bigint,v text)")?
+                let work = e.set_work_budget("p", limit)?
+                let s = Session.for_work(0, work)
+                assert s.query(mut e, 2, "BEGIN; INSERT INTO t VALUES ('a',-1,NULL)")?.state == .InTrans
+                let _ = std.sim.Disk.run(.Cut { at, before })?
+                assert (try { let _ = s.query(mut e, 3, "COMMIT")?; false } catch { commit.Error.Unknown => true, _ => ? })
+                let .Cut { hit, edges } = std.sim.Disk.run(.CutState)? else { fail NotFound {} }
+                assert hit && edges == at
+                s.disconnect(mut e)?
+                assert e.work_usage(work)?.reserved == cost(1,44) && e.work_usage(work)?.spent == cost(0,0)
+            }
+            if before { let _ = std.sim.Disk.run(.Cut { at: 0, before: false })? }
+            else { let _ = std.sim.Disk.run(.CutCrash { seed: 0 })? }
+            for pass in 0..2 {
+                let e = open_engine("budget", .Recover)?
+                defer transactions.Engine.close(move e)
+                let work = e.set_work_budget("p", limit)?
+                let s = Session.for_work(0, work)
+                let .Rows { rows, .. } = s.query(mut e, 4, "SELECT * FROM t")?.results[0] else { fail NotFound {} }
+                assert e.work_usage(work)?.reserved == cost(0,0)
+                if at == 1 {
+                    assert rows.is_empty() && e.work_usage(work)?.spent == cost(0,0)
+                } else {
+                    assert rows == [[.Some("a"),.Some("-1"),.None]] && e.work_usage(work)?.spent == cost(1,44)
+                }
+                if pass == 1 {
+                    let result = s.query(mut e, 5, "INSERT INTO t VALUES ('b',-1,NULL)")?
+                    if at == 1 { assert result.results == [.Command("INSERT 0 1")] }
+                    else { assert result.results == [.Failure(.{ code: "53400" })] }
+                    assert e.work_usage(work)?.spent == cost(1,44)
+                }
+            }
+        }
+    }
+}
