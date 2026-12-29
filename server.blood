@@ -348,7 +348,7 @@ priv fn release_standby(mut standby: i32) needs { std.sys.Fs } {
 
 priv fn serve(path: str, port: u16, file: str)
     needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Random,
-        commit.Events, parser.PgQuery, executor.Pglz }
+        commit.Events, parser.PgQuery, executor.Pglz, runtime.Objects, runtime.ArchiveWorker, std.tasks.Tasks }
     fails { std.sys.IoError, std.os.Errno, commit.Error, branches.Error, pgwire.Error, pgwire.AdmissionError, std.Malformed, StartupFailure } {
     let secret = std.sys.Fs.open(file, .ReadNonBlockNoFollow)?
     let verifier = {
@@ -363,7 +363,8 @@ priv fn serve(path: str, port: u16, file: str)
         },
         err => fail err,
     }
-    let local = try { host.Local.open(path)? } catch {
+    let profile: host.Profile = if runtime.Objects.local() { .Local } else { .SingleS3 }
+    let local = try { host.Local.open_profile(path, profile)? } catch {
         std.sys.IoError { kind: .WouldBlock, .. } => fail StartupFailure.Busy,
         commit.Error.Corrupt | commit.Error.Invalid | branches.Error.Corrupt => fail StartupFailure.InvalidStore,
         _ => ?,
@@ -372,6 +373,34 @@ priv fn serve(path: str, port: u16, file: str)
     let address = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(2130706433), port)
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer std.sys.Signals.close(move signals) ?? ()
+    let work: std.sync.Channel<ArchiveWork> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move work)
+    let replies: std.sync.Channel<ArchiveReply> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move replies)
+    let progress = ArchiveProgress {}
+    defer close_progress(move progress)
+    if profile == .Local {
+        serve_sql(mut local.engine, address, signals, verifier, work, replies, mut progress, false)?
+        return
+    }
+    std.sys.Stdio.eprintln("zerolith: single_s3 database ${std.enc.hex_str(local.database.bytes)}")
+    let db = local.database
+    scope {
+        let worker = fork { provide { commit.Silent } { archive_worker(work, replies, db) } }
+        defer std.tasks.Task.join_ok(move worker)
+        defer std.sync.Channel.close(work)
+        // Never copy the listener or client sockets into the archive worker.
+        let .Ok(.Ready) = try replies.recv() else { fail commit.Error.Unavailable }
+        serve_sql(mut local.engine, address, signals, verifier, work, replies, mut progress, true)?
+    }
+}
+
+priv fn serve_sql(mut engine: transactions.Engine, address: std.sys.SocketAddr, signals: std.sys.SignalWatcher,
+    verifier: pgwire.Verifier, work: std.sync.Channel<ArchiveWork>,
+    replies: std.sync.Channel<ArchiveReply>, mut progress: ArchiveProgress, archive: bool)
+    needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Random,
+        commit.Events, parser.PgQuery, executor.Pglz }
+    fails { std.sys.IoError, branches.Error, pgwire.Error } {
     let options = std.sys.ListenOptions {}
     let listener = std.sys.Net.listen(address, options)?
     defer std.sys.Net.close_quiet(move listener)
@@ -392,6 +421,7 @@ priv fn serve(path: str, port: u16, file: str)
     let events = Vec.with_capacity(std.sys.POLL_BATCH)
     let remaining = 0u64
     while std.sys.Signals.try_recv(signals)?.is_none() {
+        if archive { poll_archive(work, replies, mut progress, engine)? }
         // One Linux listen queue (including the extra entry at the
         // backlog boundary) per SQL turn, even under continuous intake.
         let budget = options.backlog.to_u64() + 1
@@ -409,7 +439,7 @@ priv fn serve(path: str, port: u16, file: str)
             deferred = false
             let incoming = poll_clients(mut poll, mut events, mut clients, timeout)?
             timeout = 0
-            service_reserved(mut slot, incoming && budget > 0, verifier, mut clients, mut local.engine, mut poll)?
+            service_reserved(mut slot, incoming && budget > 0, verifier, mut clients, mut engine, mut poll)?
             if incoming && budget > 0 {
                 if accept_one(listener, mut poll, mut clients, mut slot, pid)? {
                     pid += 1
@@ -426,7 +456,7 @@ priv fn serve(path: str, port: u16, file: str)
                 deferred = true
             }
             let before = clients.len()
-            service_clients(mut clients, verifier, deferred, mut local.engine, mut poll)?
+            service_clients(mut clients, verifier, deferred, mut engine, mut poll)?
             // Closing a holder may free both the row and a descriptor.
             // Retry within the same intake budget before resuming the waiter.
             if !deferred || clients.len() == before { break }
@@ -458,14 +488,14 @@ priv fn serve(path: str, port: u16, file: str)
             if clients[j].closing || !clients[j].login.ready() || clients[j].output.len() != 0 ||
                 (!(clients[j].query is .Waiting) && clients[j].input.len() == 0) { continue }
             if deferred && needs_admission(clients[j]) { continue }
-            try { dispatch(mut clients[j], mut local.engine)? } catch {
+            try { dispatch(mut clients[j], mut engine)? } catch {
                 commit.Error.Unknown | branches.Error.Unavailable => fail branches.Error.Unavailable,
                 branches.Error.Invalid => {
                     let results = clients[j].session.take_completed()
                     let bytes = clients[j].login.encode(.{ results, state: .Idle, waiting: true })?
                     clients[j].output.push_bytes(bytes)
                     refuse(mut clients[j], "57P01", "branch no longer available")?
-                    clients[j].session.disconnect(mut local.engine) ?? ()
+                    clients[j].session.disconnect(mut engine) ?? ()
                 },
                 _ => {
                     clients[j].closing = true
@@ -477,6 +507,6 @@ priv fn serve(path: str, port: u16, file: str)
             break
         }
     }
-    if slot is .Some(r) { close_client(mut r.client, mut local.engine, mut poll) }
-    for i in 0..clients.len() { close_client(mut clients[i], mut local.engine, mut poll) }
+    if slot is .Some(r) { close_client(mut r.client, mut engine, mut poll) }
+    for i in 0..clients.len() { close_client(mut clients[i], mut engine, mut poll) }
 }
