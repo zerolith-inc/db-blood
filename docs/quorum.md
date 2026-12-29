@@ -59,4 +59,101 @@ In the shortest counterexample, node 2 declares its candidacy, then nodes 1 and 
 | Prevent old leader 1 from rejoining after C is published | After nodes 2 and 3 publish C, only the link between nodes 1 and 2 stabilizes. Node 1 never catches up, so the majority never recovers. |
 | Disable `NewSync` | Execution can continue indefinitely without publishing C even though the new leader and its peer can communicate. |
 
-This check represents a stopped node as unreachable. Separate tests will use three Blood processes, each with independent storage, to verify process restarts combined with [local WAL recovery](recovery-order.md), actual syncing of votes and logs, corruption, competing candidates, repeated leader changes, delayed or duplicate responses in transit, and recovery of actual rows, indexes, and branches.
+The model above treats a stopped member as unreachable. The following tests combine [local WAL recovery](recovery-order.md) with one leadership change. They cover process restarts, durable writes and duplicate or delayed votes and replies.
+
+## Votes and replies across restart
+
+[Handoff](../formal/Handoff.tla) models message ordering during one election. Members 1 and 3 have synchronized A. Leader 1 has published A and sent success. Member 2 has an empty WAL. Object uploads are paused. The relay holds the success reply for A while another connection submits B.
+
+1. After 1 syncs B, replay its vote and an old vote for A from 3. Neither can authorize success for B. In the schedules where 3 also syncs B, hold its vote. Isolate 1 before publication.
+2. Restart 3 immediately after 2 and 3 promise the new epoch. Member 3 must refuse an append of B in the old epoch. Delivering its held vote to isolated leader 1 must allow neither a new success nor a fresh read. Drop the old success reply for A or deliver it to the original connection.
+3. Recover on 2 and 3, read from 2, then sync and publish C. Switch communication to 1 and 2 and check the rejoining WAL on 1.
+
+| Members that synced B | First fresh read on 2 before C | History on 1 after rejoin |
+| --- | --- | --- |
+| 1 | A | AC |
+| 1 and 3 | AB | ABC |
+
+In the first case neither voter in the new election has B. Other elections can adopt a minority entry if a voter carries it.
+
+```sh
+nix develop -c bash <<'SH'
+set -euo pipefail
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cp formal/Handoff.{tla,cfg} "$work"
+(cd "$work" && tlc -workers 1 Handoff) | tee "$work/Handoff.log"
+python3 -I formal/negative/handoff.py "$work/Handoff.log"
+SH
+```
+
+The [checker](../formal/negative/handoff.py) compares all 16 observations in each of the four schedules in order and saves the reference histories in `target/evidence/quorum-handoff.json`. The [mutation tests](../formal/negative/rules.py) inject nine faults separately, including retaining AB when the new leader has the equally long AC.
+
+### Replaying the handoff in three Blood processes
+
+```sh
+nix develop -c tools/verify quorum
+```
+
+The [relay](../formal/quorum_process.py) launches three [WAL members](../quorumcheck.blood) on one host. Each process opens its own WAL directory. The relay forwards votes over pipes. During isolation it reports a disconnection or replays an earlier reply to a new probe. It drops the success reply already sent by 1 or delivers it over a local socket pair. When 3 promises the new epoch, the relay sends `SIGKILL`, checks the exit status and restarts 3 in the same directory.
+
+The two choices for B (`one` or `two` copies) and A (`drop` or `deliver`) give four keys in `target/evidence/quorum-process.json`. The same `handoff.check` compares 16 ordered observations for each key. Only an explicit `unavailable` counts as a refusal. A timeout or unexpected exit fails the test. Leader 1 must leave B unpublished while isolated. After publishing C, leader 2 must refuse fresh reads alone and resume once 1 catches up.
+
+### Probes and completed decisions
+
+[PeerDecision](../formal/PeerDecision.tla) starts with A published and B synchronized on 1 and 3. For both publication and fresh reads, the model varies when 1 loses contact relative to the probe, the decision on 3 and delivery. It checks the delivered result against the reply saved at failover. Member 3 may join the new majority or lose contact with 1 in the original epoch. Another schedule loses the reply after 3 publishes B. Leader 1 republishes with 2, with or without a restart. The model covers one additional entry B. The process test repeats the loss with C after failover.
+
+The [mutations](../formal/negative/rules.py) check six faults. `NoLateDecision` catches missing epoch and connectivity checks. `PublishedBeforeReply` catches a reply containing unpublished B. `NoRollback` catches losing the pending record at restart and reading A while publication is uncertain. `Recovered` catches returning A after republication.
+
+Four process tests use separate WALs. In each case 2 and 3 publish ABC before the relay delivers the held packet to 1.
+
+| Held packet from 3 | Publication of B on 1 | Fresh read on 1 |
+| --- | --- | --- |
+| Vote for the current probe | Refuse and keep A published | Refuse |
+| Completed decision | Deliver AB | Deliver A |
+
+The tests inspect the publication position on 3 before and after the decision and after restart. Member 3 refuses delayed old-epoch requests. Members 2 and 3 still return ABC and cannot reuse a completed read reply for the next request.
+
+### Delayed requests and lost replies
+
+Eight more schedules use separate WALs. On failure, `target/evidence/quorum-process-failure.json` records the failing schedule, available histories, process starts and restarts, pipe requests and replies. Each exchange has one ten-second deadline from the first write through the reply newline. A partial reply stays in the failure trace alongside the entire attempted request. The [negative controls](../formal/negative/quorum_failure.py) exercise duplicate votes, split replies, premature EOF, silence and stalled or resumed writes.
+
+| Schedule | Required result |
+| --- | --- |
+| Stop 1 after it requests publication or a fresh read. Restart 1, publish ABC with 2 and deliver the old request to 3. | Member 3 refuses even in epoch 1 and keeps A published. Members 2 and 1 can read ABC. |
+| Cut communication before the decision for either operation while 1 remains alive. | Member 3 refuses even while 1 waits. A new request can publish AB after reconnection. |
+| Publish AB on 1 and 3 or AC on 2 and 3. Drop the reply from 3 or kill the leader before receipt. | Stop 3 and sync the remaining pair. Refuse fresh reads of A across restarts and failed retries. After republishing the same tail, return AB or AC and check it again after restart. |
+
+Separate cases restart the target while the leader waits. Advancing only the promised epoch must prevent the decision. The relay also injects stale, mismatched and malformed replies. A bad probe or fresh read returns `unavailable`. A missing or invalid publication decision after dispatch returns `unknown`. An explicit refusal returns `unavailable` if the leader can still cancel that exact request. If 3 already published AB and the relay delivers only the refusal of a duplicate, the result on 1 is `unknown`. The test verifies that the read fence survives restart until AB is republished.
+
+## Handoff on disk
+
+The [replication package](../pkg/replication/quorum.blood) uses the same selection, synchronization and publication rules for direct access to a peer in one process and for votes from another process. Assign each member ID from 1 through 3 exactly one fixed directory for its database. Directory locks do not enforce uniqueness across separate copies of the same member. [commit.Journal](../pkg/commit/generation.blood) holds an exclusive lock and checks database and member identity before recovery. Each member processes one request at a time. A remote peer can change epochs while a message is in transit.
+
+1. `promise` persists the epoch and candidate together. It refuses older epochs and a different candidate in the same epoch. A promise leaves the accepted epoch unchanged.
+2. The candidate checks promises from itself and one other member. `recover` selects the log with the [newer accepted epoch](../formal/ReplicatedPrefix.lean). For equal epochs, one log must be a prefix of the other and the longer one wins. The candidate saves its selection first and keeps it on retry in that epoch. A returning member promises the new epoch before calling `follow`.
+3. `propose` adds an unpublished entry on one member. In the same accepted epoch, `follow` appends missing entries. In an older epoch it replaces even an equal-length divergent history. Before recording the publication position, `publish` requires matching epochs and complete histories on two members. For both `fresh` and `publish`, the leader must contain the voter's entire accepted log as a prefix. For `fresh`, the voter must cover at least the published position. A tentative proposal on the leader alone or on both members still allows reading the previous publication.
+4. The [disk format](../pkg/replication/disk.blood) stores ballot metadata in the first block of a generation and numbered events in subsequent blocks. `ZRP3` binds the database and member IDs. Earlier formats are rejected. Empty WAL records mark publication. The leader syncs one before requesting publication of a new tail and another after confirming the result. The peer syncs one at decision time. Events form one ordered stream of nonempty database journal payloads bounded by `commit.MAX_ENTRY_SIZE`. The implementation holds the history in memory and compares the full prefix on publication.
+
+```sh
+nix develop -c lean -DwarningAsError=true formal/ReplicatedPrefix.lean
+nix develop -c blood test --engine native -k replication
+```
+
+The [raw rotation tests](../pkg/replication/rotation_tests.blood) compare a proposed checkpoint with the selected image including all WAL entries. A promise keeps the accepted epoch and history. A new acceptance can select a different history only at the promised epoch. Within an accepted ballot a checkpoint may extend the prefix, but the checkpoint format cannot encode pending or completed publication markers. Once either marker exists, rotation requires a newer promise. Rolling back even an empty voter's ballot could let a superseded leader acknowledge writes.
+
+The [handoff tests](../pkg/replication/handoff_tests.blood) reopen independent directories and check AC and ABC. TLC's `Complete` invariant and the Blood read after rejoin both detect retaining an old suffix of equal length. The [branch test](../pkg/replication/branch_tests.blood) records a parent write, a fork and a child write. It replays the published stream into another journal, opens it with `branches.Database` and compares parent and child values.
+
+A [peer vote](../pkg/replication/peer.blood) carries the format, member and database IDs, promised epoch and candidate, accepted epoch, history, publication information and a challenge. Each publication or fresh read uses a new 16-byte random challenge. A matching challenge, epoch and history are necessary but the vote alone cannot authorize a reply. Each pipe handles one request at a time and reads through the newline across multiple reads. Long-term bandwidth and memory costs remain unmeasured.
+
+Before dispatching a new publication decision the leader persists uncertainty. It blocks further proposals and fresh reads until it records the outcome. Recovery replays the same rule when only the first marker exists. The leader can sync the same tail to a stable peer, retry publication and record the result. Retrying does not duplicate the first marker. A newer promise requires a new election and publication before service resumes.
+
+### Decision point on one host
+
+The [decision protocol](../pkg/replication/peer.blood) places sibling WAL directories under a private parent directory. The leader derives a file name from the entire request, including the challenge, operation, destination, epoch and history. It holds an exclusive OS lock while waiting. After checking its promise, history and publication position, the peer checks that the leader still holds the lock. That check authorizes the decision only if the peer also removes the name. This consumes the request once. Exiting releases the lock. The relay can disconnect live processes by unlinking the name. A file left after a crash cannot authorize a decision.
+
+A peer that refuses before authorization leaves the name in place. The leader can remove it even after repeated refusals. If removal succeeds, the peer cannot have claimed the request. If the name is gone, a refusal could be for a duplicate of a completed publication. The leader preserves uncertainty in that case.
+
+For publication, the peer syncs the chosen position to its WAL before returning the decided history. The leader checks the database, challenge, member, epoch, operation and every entry. It records the same publication position before delivering the result. A completed reply can arrive after failover and cannot authorize another read. A mismatched reply leaves publication uncertain and a fresh read unavailable even if cleanup of the rendezvous name fails.
+
+This mechanism assumes trusted IPC on one host. An asynchronous request alone cannot tell the receiver whether the sender still waits or has stopped. Local directories share physical failure modes. Partitions across independent hosts, SQL visibility and responses, peer authentication, S3, physical disk faults, competing candidates and repeated elections require separate safety and progress checks.

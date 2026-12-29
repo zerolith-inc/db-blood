@@ -1,0 +1,179 @@
+namespace replication
+
+// Full images for a trusted, non-Byzantine channel. A detached image can
+// establish a durable vote but cannot alone authorize a client response.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Vote {
+    format: u8,
+    database: str,
+    id: u8,
+    epoch: u64,
+    leader: u8,
+    accepted: u64,
+    entries: Vec<Vec<u8>>,
+    published: Option<u64>,
+    challenge: str,
+}
+
+pub fn Replica.vote(node: Replica, challenge: str) -> Vote fails { commit.Error } {
+    if !node.ready { fail commit.Error.Unavailable }
+    Vote {
+        format: 3, database: std.enc.hex_str(node.database.bytes),
+        id: node.id, epoch: node.state.promised.epoch, leader: node.state.promised.leader,
+        accepted: node.state.accepted, entries: node.state.entries.clone(),
+        // Only the leader can advertise a published prefix for a new read.
+        published: if node.id == node.state.promised.leader { node.state.published } else { .None },
+        challenge: challenge.clone(),
+    }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Request {
+    leader: Vote,
+    target: u8,
+    publish: bool,
+}
+
+// A complete result, not a vote that the recipient can use for a later read.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Decision {
+    database: str,
+    challenge: str,
+    id: u8,
+    epoch: u64,
+    publish: bool,
+    entries: Vec<Vec<u8>>,
+}
+
+pub service Peer {
+    fn probe(challenge: str) -> Vote fails { std.sys.IoError, commit.Error }
+    fn decide(request: Request) -> Decision fails { std.sys.IoError, commit.Error }
+}
+
+pub fn Replica.publication(node: Replica) -> Option<u64> { node.state.published }
+
+// Serialized with promise and accept on the second member. A matching
+// probe can be in flight while this member changes ballots.
+pub fn Replica.decide(mut node: Replica, request: Request) -> Decision
+    needs { std.sys.Fs, commit.Events } fails { commit.Error } {
+    let leader = request.leader
+    if request.target != node.id || leader.challenge.is_empty() { fail commit.Error.Unavailable }
+    let end = if request.publish { leader.entries.len() }
+        else { leader.published ?? fail commit.Error.Unavailable }
+    agreed(node, leader, leader.id, end)?
+    if (node.state.published ?? 0) > end { fail commit.Error.Unavailable }
+    claim(node, request)?
+    if request.publish { mark_publication(mut node, end)? }
+    Decision {
+        database: std.enc.hex_str(node.database.bytes),
+        challenge: leader.challenge.clone(), id: node.id, epoch: node.state.promised.epoch,
+        publish: request.publish, entries: node.state.entries.slice(0, end),
+    }
+}
+
+priv fn probe(leader: Replica, target: Option<u8>, end: u64) -> Request
+    needs { Peer, std.sys.Random } fails { std.sys.IoError, commit.Error } {
+    let .Ok(bytes) = try std.sys.Random.bytes(16) else { fail commit.Error.Unknown }
+    let challenge = std.enc.hex_str(bytes)
+    let peer = Peer.probe(challenge)?
+    if peer.challenge != challenge || (target ?? peer.id) != peer.id { fail commit.Error.Unavailable }
+    // Probe votes are transient replies. Reject inconsistent histories
+    // before dispatch without treating them as a damaged local journal.
+    try { agreed(leader, peer, leader.id, end)? } catch {
+        commit.Error.Corrupt => fail commit.Error.Unavailable,
+        _ => ?,
+    }
+    Request { leader: leader.vote(challenge)?, target: peer.id, publish: target.is_some() }
+}
+
+// The local IPC transport uses sibling member directories under a private
+// cluster root. Bind a single ephemeral rendezvous to the entire request.
+// A delayed packet cannot keep the sender's OS lock alive across a crash.
+priv fn channel(node: Replica, request: Request) -> str {
+    let key = std.hash.blake3(std.bytes.of_str(std.json.encode(request)))
+    "${node.directory}/../decision-v3-${std.enc.hex_str(key)}"
+}
+
+priv fn claim(node: Replica, request: Request) needs { std.sys.Fs } fails { commit.Error } {
+    let path = channel(node, request)
+    let .Ok(fd) = try std.sys.Fs.open(path, .ReadNonBlockNoFollow) else { fail commit.Error.Unavailable }
+    defer std.sys.Fs.close_quiet(move fd)
+    // Only the waiting leader holds this lock. Serialize with disconnect
+    // and consume the name exactly once. If unlink wins elsewhere, abort.
+    if (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)) is .Err(std.sys.IoError { kind: .WouldBlock, .. }) {
+        if (try std.sys.Fs.remove(path)) is .Ok(_) { return }
+    }
+    fail commit.Error.Unavailable
+}
+
+priv fn disconnect(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { std.sys.Fs.remove(path)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return false,
+        _ => ?,
+    }
+    true
+}
+
+// Only a successful unlink proves cancellation. A cleanup error must
+// never replace the outcome of a failed decision.
+priv fn cancel(path: str) -> bool needs { std.sys.Fs } {
+    (try disconnect(path)) is .Ok(true)
+}
+
+priv fn remote(leader: Replica, request: Request, end: u64) -> Vec<Vec<u8>>
+    needs { Peer, std.sys.Fs } fails { std.sys.IoError, commit.Error } {
+    let path = channel(leader, request)
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let result = try {
+        std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+        try { Peer.decide(request)? } catch {
+            std.sys.IoError { .. } => {
+                // A transport failure can follow a durable decision.
+                if request.publish { fail commit.Error.Unknown }
+                fail commit.Error.Unavailable
+            },
+            _ => ?,
+        }
+    } catch {
+        commit.Error.Unavailable => {
+            // A refusal can be for a duplicate after the peer claimed this
+            // exact request. Only winning the unlink proves it never did.
+            let cancelled = cancel(path)
+            if request.publish && !cancelled { fail commit.Error.Unknown }
+            fail commit.Error.Unavailable
+        },
+        err => { let _ = cancel(path); fail err },
+    }
+    if result.database != request.leader.database || result.challenge != request.leader.challenge || result.id != request.target ||
+        result.epoch != leader.state.promised.epoch || result.publish != request.publish ||
+        result.entries != leader.state.entries.slice(0, end) {
+        // An unrelated reply cannot rule out publication on the peer.
+        let _ = cancel(path)
+        if request.publish { fail commit.Error.Unknown }
+        fail commit.Error.Unavailable
+    }
+    let _ = disconnect(path)?
+    result.entries
+}
+
+pub fn Replica.publish_remote(mut leader: Replica, vote: Vote) -> Vec<Vec<u8>>
+    needs { Peer, std.sys.Random, std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error } {
+    let end = leader.state.entries.len()
+    agreed(leader, vote, leader.id, end)?
+    let request = probe(leader, .Some(vote.id), end)?
+    begin_publication(mut leader, end)?
+    let result = remote(leader, request, end)?
+    // Mirror only the completed decision. No second publication on retry.
+    mark_publication(mut leader, end)?
+    result
+}
+
+pub fn Replica.fresh_remote(leader: Replica) -> Vec<Vec<u8>>
+    needs { Peer, std.sys.Random, std.sys.Fs } fails { std.sys.IoError, commit.Error } {
+    let end = readable(leader)?
+    remote(leader, probe(leader, .None, end)?, end)?
+}

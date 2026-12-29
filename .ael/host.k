@@ -105,6 +105,9 @@ impl.Bind(ref.invariant("safe_wake")) {
         impl.file("pkg/host/restore_parent_tests.blood", purpose = "Refuse restore before staging if the parent of the destination cannot be synchronized."),
         impl.file("pkg/host/single_restore_parent_tests.blood", purpose = "Fail single_s3 restore before fetching dependencies if syncing the destination parent fails."),
         impl.file("pkg/host/local_tests.blood", purpose = "Check exclusive local bootstrap, stable identities, directory shape and refusal of damaged, foreign or mismatched state on Linux. Fail before initializing state if the directory containing the new data root cannot be synced."),
+        impl.file("formal/MemberStart.tla", purpose = "Check one HA initialization and one recovery attempt across pre-rename, unsynced rename and durable selector cuts."),
+        impl.file("formal/MemberStart.cfg", purpose = "Require the first selector to admit only the original member and no recovery before selection."),
+        impl.file("pkg/replication/identity_tests.blood", purpose = "Stop initial member publication before and after selection. Refuse local or foreign authority without modifying either generation."),
         impl.file("formal/wake.py", purpose = "Resume exactly once with current permissions and the restored version.")
     ]
     unverified = [impl.Gap { reason = "Local bootstrap, exclusion and restart are checked on the Blood server. Check stable IDs through the management API and invalid memberships in replicated mode. Race optional suspension and mandatory recovery with active transactions, simultaneous connects, TTL expiry and leadership changes on the server." }]

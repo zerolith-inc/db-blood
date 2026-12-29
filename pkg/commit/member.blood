@@ -1,0 +1,90 @@
+namespace commit
+
+@derive(Copy, Eq)
+pub struct Ballot { epoch: u64, leader: u8 }
+
+// The selected checkpoint and its WAL form one image. Transfer the
+// validated result to the replica without replaying through the KV index.
+pub struct MemberImage {
+    promised: Ballot,
+    accepted: u64,
+    entries: Vec<Vec<u8>>,
+    published: Option<u64> = .None,
+    pending: bool = false,
+}
+
+// The owner has already checked block zero's size and identity.
+priv fn member_image(blocks: Vec<Vec<u8>>) -> MemberImage fails { Error } {
+    let meta = blocks[0].view_of()
+    let promised = Ballot { leader: meta[13], epoch: std.bytes.load_u64_le(meta, 14) }
+    let accepted = std.bytes.load_u64_le(meta, 22)
+    if accepted > promised.epoch || (promised.epoch == 0 && promised.leader != 0) ||
+        (promised.epoch != 0 && (promised.leader < 1 || promised.leader > 3)) ||
+        (accepted == 0 && blocks.len() != 1) { fail Error.Corrupt }
+    let entries: Vec<Vec<u8>> = []
+    for i in 1..blocks.len() {
+        let block = blocks[i].view_of()
+        if block.len() <= 12 || block.len() - 12 > MAX_ENTRY_SIZE ||
+            std.bytes.load_u64_le(block, 0) != i * 256 || !std.bytes.eq(block[8..12], "ZRE1") {
+            fail Error.Corrupt
+        }
+        entries.push(block[12..].to_vec())
+    }
+    MemberImage { promised, accepted, entries: move entries }
+}
+
+// A structurally valid checkpoint must also be reachable from this member.
+// Only a new acceptance can replace an earlier ballot's tentative suffix.
+priv fn can_rotate(current: MemberImage, next: MemberImage) -> bool {
+    if next.promised.epoch < current.promised.epoch ||
+        (next.promised.epoch == current.promised.epoch && next.promised != current.promised) ||
+        next.accepted < current.accepted { return false }
+    if next.accepted > current.accepted { return next.accepted == next.promised.epoch }
+
+    // A promise without acceptance freezes the entire previous history.
+    if next.accepted != next.promised.epoch { return next.entries == current.entries }
+    // The checkpoint has no publication fields. Losing a marker within
+    // the active ballot could lift a read fence or hide a decision.
+    if current.pending || current.published.is_some() || next.entries.len() < current.entries.len() {
+        return false
+    }
+    for i in 0..current.entries.len() {
+        if current.entries[i] != next.entries[i] { return false }
+    }
+    true
+}
+
+// The journal retains only the state needed to admit the next frame
+// after handing the recovered entries to the replica.
+@derive(Copy, Eq)
+priv enum MemberPhase { Inactive, Follower, Leader, Pending }
+
+priv fn phase(state: MemberImage, id: u8) -> MemberPhase {
+    if state.accepted == 0 || state.accepted != state.promised.epoch { return .Inactive }
+    if state.pending { return .Pending }
+    if id == state.promised.leader { .Leader } else { .Follower }
+}
+
+// An empty frame is a decision on a follower. A leader first records
+// uncertainty and must finish that decision before accepting more data.
+priv fn transition(current: MemberPhase, empty: bool) -> Option<MemberPhase> {
+    match current {
+        .Inactive => .None,
+        .Follower => .Some(.Follower),
+        .Leader => if empty { .Some(.Pending) } else { .Some(.Leader) },
+        .Pending => if empty { .Some(.Leader) } else { .None },
+    }
+}
+
+pub fn MemberImage.apply(mut state: MemberImage, id: u8, event: Vec<u8>) fails { Error } {
+    let next = transition(phase(state, id), event.is_empty()) ?? fail Error.Corrupt
+    state.pending = next == .Pending
+    if !event.is_empty() { state.entries.push(event.clone()) }
+    else if !state.pending { state.published = .Some(state.entries.len()) }
+}
+
+pub fn Journal.take_member(mut journal: Journal) -> MemberImage fails { Error } {
+    let state = std.mem.replace(mut journal.initial_member, .None) ?? fail Error.Invalid
+    journal.initial_blocks = []
+    move state
+}

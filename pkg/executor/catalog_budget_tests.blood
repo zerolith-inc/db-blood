@@ -1,0 +1,111 @@
+namespace executor
+
+@tag("native")
+test "work budget blocks CREATE TABLE at zero bytes before allocating an OID" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("metadata")?
+        let e = open_engine("metadata", .Create)?
+        defer transactions.Engine.close(move e)
+        let work = e.set_work_budget("p", .{ write_bytes: .Some(0) })?
+        let s = Session.for_work(0, work)
+        let sql = "CREATE TABLE t(k bigint)"
+        assert s.query(mut e, 1, sql)?.results == [.Failure(.{ code: "53400" })]
+        let other = Session.new(0)
+        other.describe_sources()
+        assert other.query(mut e, 2, sql)?.results == [.Command("CREATE TABLE")]
+        let .Rows { fields, .. } = other.query(mut e, 3, "SELECT * FROM t")?.results[0] else { fail NotFound {} }
+        assert fields[0].table_oid == 16384
+    }
+}
+
+@tag("native")
+test "work budget blocks DROP INDEX at zero bytes and preserves the definition" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("metadata")?
+        let e = open_engine("metadata", .Create)?
+        defer transactions.Engine.close(move e)
+        let setup = Session.new(0)
+        assert setup.query(mut e, 1, "CREATE TABLE t(k bigint); CREATE INDEX i ON t(k)")?.results ==
+            [.Command("CREATE TABLE"), .Command("CREATE INDEX")]
+        let work = e.set_work_budget("p", .{ write_bytes: .Some(0) })?
+        let s = Session.for_work(0, work)
+        let sql = "DROP INDEX i"
+        assert s.query(mut e, 2, sql)?.results == [.Failure(.{ code: "53400" })]
+        assert setup.query(mut e, 3, sql)?.results == [.Command("DROP INDEX")]
+    }
+}
+
+@tag("native")
+test "work budget distinguishes held catalog definitions from spent OID ranges" {
+    for (setup, sql, tag, held, spent) in [
+        ("", "CREATE TABLE t(k bigint)", "CREATE TABLE", 30u64, 32u64),
+        ("", "CREATE TABLE t(k bigint PRIMARY KEY)", "CREATE TABLE", 83, 32),
+        ("CREATE TABLE t(k bigint)", "ALTER TABLE t ADD 雪 text", "ALTER TABLE", 41, 0),
+        ("CREATE TABLE t(k bigint)", "ALTER TABLE t ADD j bigint PRIMARY KEY", "ALTER TABLE", 92, 32),
+        ("CREATE TABLE t(k bigint); INSERT INTO t VALUES (1),(2)", "CREATE INDEX i ON t(k)", "CREATE INDEX", 48, 32),
+        ("CREATE TABLE t(k bigint); CREATE INDEX i ON t(k); INSERT INTO t VALUES (1),(2)", "DROP INDEX i", "DROP INDEX", 19, 0),
+    ] {
+        for limit in [held + spent - 1, held + spent, held + spent + 1] {
+            provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+                std.sys.Fs.make_dir_all("metadata")?
+                let e = open_engine("metadata", .Create)?
+                defer transactions.Engine.close(move e)
+                let admin = Session.new(0)
+                if !setup.is_empty() { let _ = admin.query(mut e, 1, setup)? }
+                let work = e.set_work_budget("p", .{ rows: .Some(0), write_bytes: .Some(limit) })?
+                let s = Session.for_work(0, work)
+                let result = s.query(mut e, 2, "BEGIN; $sql")?
+                let usage = e.work_usage(work)?
+                assert usage.spent == cost(0,spent)
+                if limit < held + spent {
+                    assert result.results == [.Command("BEGIN"), .Failure(.{ code: "53400" })]
+                    assert result.state is .InError && usage.reserved == cost(0,0)
+                    assert s.query(mut e, 3, "COMMIT")?.results == [.Command("ROLLBACK")]
+                    assert admin.query(mut e, 4, sql)?.results == [.Command(tag.clone())]
+                } else {
+                    assert result.results == [.Command("BEGIN"), .Command(tag.clone())]
+                    assert usage.reserved == cost(0,held)
+                    let other = Session.for_work(0, work)
+                    assert other.query(mut e, 3, "CREATE TABLE u(k bigint)")?.results == [.Failure(.{ code: "53400" })]
+                    assert e.work_usage(work)? == usage
+                    if limit == held + spent {
+                        assert s.query(mut e, 4, "COMMIT")?.results == [.Command("COMMIT")]
+                        assert e.work_usage(work)?.spent == cost(0,limit)
+                    } else {
+                        assert s.query(mut e, 4, "ROLLBACK")?.results == [.Command("ROLLBACK")]
+                        assert e.work_usage(work)?.spent == cost(0,spent)
+                        assert admin.query(mut e, 5, sql)?.results == [.Command(tag.clone())]
+                    }
+                    assert e.work_usage(work)?.reserved == cost(0,0)
+                }
+            }
+        }
+    }
+}
+
+// Independent struct.pack vectors. Prefix >BcQI, framed name >I,
+// count >H and each present attribute >cBI followed by its payload.
+// Column payloads are >cB + UTF-8. Index references are >QIQ?.
+test "logical cost v2 catalog records retain the complete definition and omit deleted values" {
+    let table = catalog.Table { name: "t", columns: [.{ name: "k", kind: .Bigint }], indexes: [] }
+    let id = Identity { branch: 7, oid: 16384 }
+    let idx = Identity { branch: 7, oid: 16385 }
+    let plain = table_record(id, table)?
+    table.columns.push(.{ name: "雪", kind: .TextC })
+    let altered = table_record(id, table)?
+    let primary = catalog.Table { name: "t", columns: [
+        .{ name: "k", kind: .Bigint, required: true, primary: true },
+    ], indexes: [] }
+    let vectors: Vec<(Vec<u8>,u64,str)> = [
+        (plain, 30, "02430000000000000007000040000000000174000163010000000362006b"),
+        (altered, 41, "02430000000000000007000040000000000174000263010000000362006b6301000000057400e99baa"),
+        (table_record(id, primary)?, 30, "02430000000000000007000040000000000174000163010000000362036b"),
+        (index_record(idx, "t_pkey", id, 0, true), 53, "024300000000000000070000400100000006745f706b65790001780100000015000000000000000700004000000000000000000001"),
+        (index_record(idx, "i", id, 0, false), 48, "024300000000000000070000400100000001690001780100000015000000000000000700004000000000000000000000"),
+        (catalog_key(idx, "i"), 19, "02430000000000000007000040010000000169"),
+    ]
+    for (bytes, length, hex) in vectors {
+        assert bytes.len() == length
+        assert bytes == std.text.from_hex(hex)?
+    }
+}
