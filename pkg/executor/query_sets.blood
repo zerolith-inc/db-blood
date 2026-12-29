@@ -97,26 +97,126 @@ priv fn rename_columns(mut result: CatalogRows, names: std.json.Value) fails { N
     for i in 0..names.len() { result.columns[i].field.name = attribute(names.at(i)?.get("String")?, "sval")? }
 }
 
-priv fn recursive_rows(mut data: CatalogData, name: str, aliases: std.json.Value, query: std.json.Value)
+priv fn recursive_error(name: str, suffix: str) -> Diagnostic {
+    .{ code: "42P19", message: "recursive reference to query \"$name\" must not appear $suffix" }
+}
+
+priv fn check_recursive_refs(node: std.json.Value, name: str, mut count: u64, in_sublink: bool, in_outer: bool, in_except: bool)
+    fails { NotFound, Diagnostic } {
+    if node.is_array() {
+        for i in 0..node.len() { check_recursive_refs(node.at(i)?, name, mut count, in_sublink, in_outer, in_except)? }
+        return
+    }
+    let .Object { keys, .. } = node else { return }
+    if (try node.get("RangeVar")) is .Ok(var) {
+        if (try var.get("schemaname")) is .Err(_) && attribute(var, "relname")? == name {
+            if in_sublink { fail recursive_error(name, "within a subquery") }
+            if in_outer { fail recursive_error(name, "within an outer join") }
+            if in_except { fail recursive_error(name, "within EXCEPT") }
+            count += 1
+            if count > 1 { fail recursive_error(name, "more than once") }
+        }
+        return
+    }
+    if (try node.get("withClause")) is .Ok(clause) {
+        let list = clause.get("ctes")?
+        for i in 0..list.len() {
+            let cte = list.at(i)?.get("CommonTableExpr")?
+            if attribute(cte, "ctename")? == name { return }
+        }
+    }
+    if (try node.get("SubLink")) is .Ok(sub) {
+        check_recursive_refs(sub, name, mut count, true, in_outer, in_except)?
+        return
+    }
+    if (try node.get("JoinExpr")) is .Ok(join) {
+        let jtype = attribute(join, "jointype") ?? "JOIN_INNER"
+        let left_outer = in_outer || jtype == "JOIN_RIGHT" || jtype == "JOIN_FULL"
+        let right_outer = in_outer || jtype == "JOIN_LEFT" || jtype == "JOIN_FULL"
+        check_recursive_refs(join.get("larg")?, name, mut count, in_sublink, left_outer, in_except)?
+        check_recursive_refs(join.get("rarg")?, name, mut count, in_sublink, right_outer, in_except)?
+        if (try join.get("quals")) is .Ok(q) { check_recursive_refs(q, name, mut count, in_sublink, in_outer, in_except)? }
+        return
+    }
+    if (try node.get("op")) is .Ok(_) && (attribute(node, "op") ?? "") == "SETOP_EXCEPT" {
+        if (try node.get("larg")) is .Ok(l) { check_recursive_refs(l, name, mut count, in_sublink, in_outer, in_except)? }
+        if (try node.get("rarg")) is .Ok(r) { check_recursive_refs(r, name, mut count, in_sublink, in_outer, true)? }
+        return
+    }
+    for i in 0..keys.len() {
+        let k = keys.get(i)
+        if k == "SubLink" {
+            check_recursive_refs(node.get(k)?, name, mut count, true, in_outer, in_except)?
+        } else {
+            check_recursive_refs(node.get(k)?, name, mut count, in_sublink, in_outer, in_except)?
+        }
+    }
+}
+
+priv fn simple_cte_limit(query: std.json.Value, list: std.json.Value, index: u64, name: str) -> Option<u64> {
+    for j in (index + 1)..list.len() {
+        if (references_cte(list.at(j) ?? return .None, name, false) ?? true) { return .None }
+    }
+    if (attribute(query, "op") ?? "") != "SETOP_NONE" { return .None }
+    for forbidden in ["whereClause", "groupClause", "havingClause", "sortClause", "distinctClause", "windowClause"] {
+        if (try query.get(forbidden)) is .Ok(_) { return .None }
+    }
+    let .Ok(from) = try query.get("fromClause") else { return .None }
+    if from.len() != 1 { return .None }
+    let .Ok(var) = try { from.at(0)?.get("RangeVar")? } else { return .None }
+    if (try var.get("schemaname")) is .Ok(_) || (attribute(var, "relname") ?? "") != name { return .None }
+    let .Ok(targets) = try query.get("targetList") else { return .None }
+    for i in 0..targets.len() {
+        let .Ok(val) = try { targets.at(i)?.get("ResTarget")?.get("val")? } else { return .None }
+        let .Ok(col) = try val.get("ColumnRef") else { return .None }
+        let .Ok(fields) = try col.get("fields") else { return .None }
+        if fields.len() == 0 { return .None }
+    }
+    let .Ok(lim_const) = try { query.get("limitCount")?.get("A_Const")? } else { return .None }
+    let lim = if (try lim_const.get("ival")) is .Ok(iv) {
+        if iv.len() == 0 { 0i64 } else if (try iv.get("ival")) is .Ok(n) { n.as_i64() ?? return .None } else { return .None }
+    } else { return .None }
+    if lim < 0 { return .None }
+    let off = 0i64
+    if (try query.get("limitOffset")) is .Ok(off_node) {
+        let .Ok(off_const) = try off_node.get("A_Const") else { return .None }
+        let .Ok(iv) = try off_const.get("ival") else { return .None }
+        if iv.len() != 0 {
+            let .Ok(n) = try iv.get("ival") else { return .None }
+            off = n.as_i64() ?? return .None
+        }
+        if off < 0 { return .None }
+    }
+    .Some((lim + off).to_u64())
+}
+
+priv fn recursive_rows(mut data: CatalogData, name: str, aliases: std.json.Value, query: std.json.Value, cap: Option<u64>)
     -> CatalogRows fails { NotFound, Diagnostic } {
     parser.value_fields(query, ["op", "limitOption", "larg", "rarg", "all"])?
     if attribute(query, "op")? != "SETOP_UNION" { fail NotFound {} }
+    let larg = query.get("larg")?
+    let step = query.get("rarg")?
+    if references_cte(larg, name, false)? {
+        fail recursive_error(name, "within its non-recursive term")
+    }
+    let ref_count = 0u64
+    check_recursive_refs(step, name, mut ref_count, false, false, false)?
     let all = (try query.get("all")) is .Ok(flag) && flag.as_bool() == .Some(true)
     let seen: Set<Vec<u8>> = Set.new()
-    let seed = catalog_select(data, query.get("larg")?, [], [], true)?
+    let seed = catalog_select(data, larg, [], [], true)?
     rename_columns(mut seed, aliases)?
     let result = CatalogRows { columns: seed.columns.clone() }
-    let step = query.get("rarg")?
     while !seed.rows.is_empty() {
         if !all { filter_seen(mut seed, mut seen)? }
         if seed.rows.is_empty() { break }
         if seed.rows.len() > 100000 - result.rows.len() { fail Diagnostic { code: "54000" } }
         for row in seed.rows { result.rows.push(row.clone()) }
+        if cap is .Some(limit) && result.rows.len() >= limit { break }
         data.ctes.insert(name.clone(), move seed)
         seed = catalog_select(data, step, [], [], true)?
         if seed.columns.len() != result.columns.len() { fail Diagnostic { code: "42601" } }
         for i in 0..seed.columns.len() {
-            if seed.columns[i].field.oid != result.columns[i].field.oid { fail Diagnostic { code: "42804", position: parser.value_location(query.get("larg")?.get("targetList")?.at(i)?.get("ResTarget")?) } }
+            if seed.columns[i].field.oid != result.columns[i].field.oid { fail Diagnostic { code: "42804", position: parser.value_location(larg.get("targetList")?.at(i)?.get("ResTarget")?) } }
         }
         seed.columns = result.columns.clone()
     }
@@ -140,14 +240,16 @@ priv fn with_query(data: CatalogData, query: std.json.Value, clause: std.json.Va
             continue
         }
         let child = cte.get("ctequery")?.get("SelectStmt")?
+        let self_recursive = recursive && references_cte(child, name, false)?
         if !recursive && !references_cte(query,name,true)? {
             let used = for j in (i+1)..list.len() {
                 if references_cte(list.at(j)?,name,false)? { break true }
             } else { false }
             if !used { continue }
         }
-        let source = if recursive { recursive_rows(mut scoped, name, names, child)? }
-            else { catalog_select(scoped, child, [], [], true)? }
+        let source = if self_recursive {
+            recursive_rows(mut scoped, name, names, child, simple_cte_limit(query, list, i, name))?
+        } else { catalog_select(scoped, child, [], [], true)? }
         rename_columns(mut source, names)?
         scoped.ctes.insert(name, move source)
     }
