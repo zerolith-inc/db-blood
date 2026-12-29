@@ -224,10 +224,52 @@ zerolith member recover /var/lib/zerolith/wal3 "$DATABASE_ID" 3 10.0.0.3:7432
 
 Use a distinct address and directory for member 2. The `member ID PORT` line means the voter has opened its WAL and can receive requests. SQL readiness requires a separate majority election and replay. The listener accepts numeric IPv4 and bracketed IPv6 addresses. Port 0 requests an ephemeral listener for a test. Keep these ports isolated from clients. The protocol assumes trusted peers and provides no authentication or encryption.
 
-On the SQL host, supply `std.sys.Net`, `std.sys.Poll`, `std.sys.Clock`, `std.sys.Random` and `std.sys.Fs` at the entry point. Wire `replication.Tcp` over the commit event provider, for example `provide { commit.Silent, replication.Tcp }`. To elect member 1 with member 3, open member 1's local replica, construct `replication.Peer.tcp(address, 3)?` with member 3's socket address and call `branches.Database.remote(move leader, peer, epoch)?`. The peer owns no persistent descriptor. The existing SQL engine receives the recovered database only after both voters have published the selected history.
-
 Each exchange uses a new TCP connection with a three-second connect timeout and a five-second network deadline. A voter serializes calls, checking the destination ID before dispatch. Before a fresh read or publication it checks the ballot and history, sends a fresh random challenge and a digest of the exact request, then waits on the same connection for the leader to confirm both. The leader checks the digest against its outstanding request. The voter holds the validated ballot throughout the exchange. A delayed request or confirmation from a previous exchange cannot authorize a decision. A confirmation already sent can be in flight when the leader dies. Publication requires a durable voter marker before the reply. A missing reply leaves the leader uncertain and blocks fresh reads until recovery. No directory or lock is shared between processes.
 
 A leader uses one configured voter at a time. If that path fails, the leader refuses fresh work. To change the pair, reopen the candidate with a reachable voter. To promote 2 after losing 1, stop the voter process on 2 and open its original directory as candidate 2 with voter 3 and a higher epoch. A live 1 can no longer obtain a decision from 3. To rejoin 1, stop its old engine and run `member recover` on its original directory. Never start a second process for that ID against a different copy.
 
 Run `nix develop -c tools/verify quorum` for the [TCP schedules](../formal/quorum_tcp.py). The driver sends SQL to the executor and starts release voters on separate loopback addresses with unrelated directory roots. It kills both voters, checks refusal, restarts the intersecting voter, promotes an initially empty candidate, checks the old leader's refusal, and recovers the updated rows after switching pairs. Separate schedules withhold a completed COMMIT reply and deliver a publication request after its leader dies. These tests cover process loss on one machine. Full-history messages, operator-directed promotion, a single active voter connection per request and the absence of replicated checkpoints limit this deployment. Multi-host partitions and power loss require separate tests.
+
+### Replicated SQL server
+
+The release binary accepts PostgreSQL clients on a WAL leader. Run the two
+[WAL voters](#wal-voters-over-tcp) first. Set `ZEROLITH_ADMIN_FILE` on the
+SQL host to the private SCRAM verifier used by the [local server](../README.md#run-the-local-server-checks).
+Use the same database ID on all three hosts.
+
+```text
+zerolith leader create|recover DIR HEX32 ID EPOCH PEER_ID IP:PORT [--port SQL_PORT]
+```
+
+For example, start member 1 in epoch 1 with member 3 as its peer. The WAL
+directory must already exist and be empty on first creation. Use `recover`
+on subsequent starts, including after an interrupted election that created
+the member. SQL listens on IPv4 loopback, by default on port 5432, only
+after election, replay and publication on the pair.
+
+```sh
+mkdir -m 700 /var/lib/zerolith/wal1
+zerolith leader create /var/lib/zerolith/wal1 "$DATABASE_ID" 1 1 3 10.0.0.3:7432 --port 5432
+# In a second shell on the SQL host
+psql -X -W 'host=127.0.0.1 port=5432 user=postgres dbname=main sslmode=disable require_auth=scram-sha-256'
+```
+
+To promote 2, stop its voter process and run the following on that host
+with its existing directory and a higher epoch. Reconnect clients there.
+
+```sh
+zerolith leader recover /var/lib/zerolith/wal2 "$DATABASE_ID" 2 2 3 10.0.0.3:7432
+```
+
+The [psql handoff test](../formal/quorum_tcp.py) runs in `tools/verify quorum`.
+It checks a two-row commit and a rollback. With both voters stopped, a new
+read or write closes the session with `FATAL 57P03`. Member 1 can serve
+again when 3 returns at the same address in the original epoch. After 2
+wins the election, 1 refuses both requests even with 3 reachable. The
+test verifies an acknowledged update after restarting 2 with 3 and again
+with the rejoined 1. A leader cannot start alone.
+
+If publication becomes uncertain, the client receives `FATAL 08007` when
+the connection still works. Recover the majority and check the outcome
+before retrying. Replicated checkpoints and object storage integration
+remain open for `ha_s3`.
