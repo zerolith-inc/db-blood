@@ -56,8 +56,17 @@ def delete_portal(conn, simple):
     simple("SELECT count(*) FROM victim", count(0))
 
 
-def exercise(dsn):
+def connect(dsn):
     conn = pq.PGconn.connect(dsn.encode())
+    check("connected", conn.status, pq.ConnStatus.OK)
+    check("psql target", (conn.host, conn.user, conn.db), (b"127.0.0.1", b"postgres", b"main"))
+    check("SCRAM required", os.environ.get("PGREQUIREAUTH"), "scram-sha-256")
+    check("password authentication", conn.used_password, True)
+    return conn
+
+
+def exercise(dsn):
+    conn = connect(dsn)
     try:
         def simple(sql, result, state="IDLE"):
             check(sql, client["observe"](conn, sql), dict(sql=sql, results=[result], state=state))

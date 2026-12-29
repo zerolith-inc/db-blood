@@ -212,6 +212,7 @@ ael.Flow("client_matrix") {
     steps = [
         "Record exact client, driver, ORM and server versions, SQL, protocol formats, configuration and normalized observations. Only the target and credentials may vary.",
         "With psql run a migration, parameterized CRUD, a duplicate key recovered through a savepoint and table description. With DBeaver browse schemas, columns, indexes and foreign keys and edit a row.",
+        "Run both psql comparisons on loopback TCP as postgres against main. Require SCRAM-SHA-256 in libpq and verify password authentication on the actual connections.",
         "In BEGIN, Bind a named filtered DELETE RETURNING * and Sync. Add a column locally. Preserve the original portal descriptor and return only the bound fields at Execute. Repeat Execute for DELETE 0, commit and check the deletion.",
         "Render index identifiers as PostgreSQL 18.7 quote_ident does. Compare keyword categories against pg_get_keywords() and check psql table descriptions.",
         "With sqlx and PostgreSQL JDBC exercise pooling, prepared bindings, NULL and binary data, rollback and connection reuse after error.",

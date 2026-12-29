@@ -7,8 +7,6 @@ import runpy
 import subprocess
 import sys
 
-from psycopg import pq
-
 HERE = Path(__file__).resolve().parent
 dml = runpy.run_path(str(HERE / "psql_dml.py"))
 client = dml["client"]
@@ -99,7 +97,7 @@ def exercise(dsn):
     queries = re.findall(rb"/\*+ QUERY \*+/\n(.*?)/\*+/\n\n", read[1], re.S)
     expected = [json.loads(line) for line in (HERE / "describe_results.jsonl").read_text().splitlines()]
     check("catalog statement count", len(queries), 11)
-    conn = pq.PGconn.connect(dsn.encode())
+    conn = dml["connect"](dsn)
     try:
         for i, (query, result) in enumerate(zip(queries, expected, strict=True)):
             if i == 0:
