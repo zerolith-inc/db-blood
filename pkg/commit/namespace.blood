@@ -1,0 +1,302 @@
+namespace commit
+
+// A hosted journal must remain reopenable through the configured data
+// directory. Keep the identity opaque to the journal, including its profile.
+pub struct DataRoot {
+    path: str,
+    identity: std.bytes.Bytes,
+    locked: std.sys.Stat,
+}
+
+pub fn data_mode(root: str) -> Mode needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let names = std.sys.Fs.list_lossless(root)?
+    if !names.invalid.is_empty() { fail Error.Invalid }
+    if names.entries.is_empty() { return .Create }
+    if names.entries.len() != 2 { fail Error.Invalid }
+    for entry in names.entries {
+        if entry.name == "identity.v2" && entry.kind == .File { continue }
+        if entry.name == "db.v2" && entry.kind == .Dir { continue }
+        fail Error.Invalid
+    }
+    .Recover
+}
+
+priv fn check_caller(selection: Selection) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    check_directory(selection.caller, selection.locked)?
+    if selection.configured is .Some(root) {
+        let named = std.sys.Fs.lstat(root.path)?
+        check_identity(named, root.locked)?
+        if named.mode & 0o077 != 0 { fail Error.Corrupt }
+        let mode = try { data_mode(root.path)? } catch {
+            Error.Invalid => fail Error.Corrupt, _ => ?
+        }
+        if mode != .Recover { fail Error.Corrupt }
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow("${root.path}/identity.v2", root.identity.len())?
+        if !std.bytes.eq(bytes.view_of(), root.identity.view_of()) { fail Error.Corrupt }
+    }
+}
+
+// Directory enumeration is unordered. Retain the longest visible stream
+// prefix across the WAL, installed head and each interrupted head.
+priv fn observe_stream(mut known: Vec<u8>, visible: [u8]) fails { Error } {
+    let n = std.num.min(known.len(), visible.len())
+    if !std.bytes.eq(known[..n], visible[..n]) { fail Error.Corrupt }
+    if n < visible.len() { known.push_bytes(visible[n..]) }
+}
+
+// Retired logs have no manifest to supply the stream digest. Its first
+// eight bytes must still name the directory generation. Recover the digest
+// from the first frame, then use the same decoder as active recovery.
+priv fn check_retired(file: std.os.Fd, database: types.DatabaseId, generation: u64, mut known: Vec<u8>)
+    needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    check_wal(file)?
+    let length = std.sys.Fs.size(file)?
+    let stream = types.BranchId { bytes: [0; 16] }
+    std.bytes.store_u64_le_slice(mut stream.bytes, 0, generation)
+    if length > 24 {
+        let visible = std.sys.Fs.read_exact_at(file, 24, std.num.min(16, length - 24))?
+        observe_stream(mut known, visible)?
+        for i in 8..std.num.min(12, visible.len()) { stream.bytes[i] = visible[i] }
+    }
+    let current = Head {
+        snapshot: .{ database, branch: stream, version: .{ value: 0 } },
+        end: 0, checksum: 0,
+    }
+    while current.end < length {
+        let .Some((frame, _)) = read_frame(file, current, length - current.end)? else { return }
+        current = Head { snapshot: successor(current)?, end: current.end + frame.size, checksum: frame.checksum }
+    }
+}
+
+// The selected stream is known in full. A detached log may have
+// only a generation number. A new generation starts with no writes.
+@derive(Copy)
+priv enum LogScope { Active(types.BranchId), Retired(u64), Unpublished(u64) }
+
+priv fn check_head_name(file: std.os.Fd, dir: str, database: types.DatabaseId, stream: LogScope, staged: bool, mut known: Vec<u8>, selected: str)
+    needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let size = std.sys.Fs.size(file)?
+    if size > 60 || (!staged && size != 60) { fail Error.Corrupt }
+    let bytes = std.sys.Fs.read_exact_at(file, 0, size)?
+    if staged && std.bytes.eq(bytes, [0u8; 60][..size]) { return }
+    let expected = std.bytes.Bytes.new()
+    expected.push_str("ZHD2")
+    expected.push_bytes(database.bytes)
+    let detached: Option<u64> = match stream {
+        .Active(branch) => { expected.push_bytes(branch.bytes); .None },
+        .Retired(id) | .Unpublished(id) => {
+            if !staged || size < 60 { expected.push_u64_le(id) }
+            .Some(id)
+        },
+    }
+    let n = std.num.min(size, expected.len())
+    if !std.bytes.eq(bytes[..n], expected.view_of()[..n]) { fail Error.Corrupt }
+    if size > 20 && detached.is_some() {
+        observe_stream(mut known, bytes[20..std.num.min(size, 36)])?
+    }
+    check_seal(bytes, 56)?
+    // A selected installed head is checked against the replayed prefix.
+    if !staged && stream is .Active(_) { return }
+    if detached is .Some(id) {
+        let .Some(generation) = word_prefix(bytes, 20, 0, id)? else { return }
+        for i in 32..std.num.min(size, 36) {
+            if bytes[i] != 0 { fail Error.Corrupt }
+        }
+        // A complete temporary copy of the selected head has no authority
+        // here. A seal alone cannot identify it as part of this history.
+        if generation < id {
+            if selected.is_empty() || std.sys.Fs.read_regular_bounded_nofollow(selected, 60)? != bytes {
+                fail Error.Corrupt
+            }
+            return
+        }
+    }
+    if size <= 36 { return }
+    // The least version consistent with a partial little-endian word
+    // must already exist. Compare every available byte to that boundary.
+    let visible: [u8; 8] = [0; 8]
+    for i in 0..std.num.min(size - 36, 8) { visible[i] = bytes[36 + i] }
+    let version = std.bytes.load_u64_le(visible, 0)
+    let branch = types.BranchId { bytes: [0; 16] }
+    for i in 0..16 { branch.bytes[i] = bytes[20 + i] }
+    let boundary = Head {
+        snapshot: .{ database, branch, version: .{ value: 0 } },
+        end: 0, checksum: 0,
+    }
+    if version > 0 {
+        let path = "$dir/wal.v2"
+        if stream is .Unpublished(_) { fail Error.Corrupt }
+        if !std.sys.Fs.exists(path)? {
+            // After a stop during collection only a sealed installed head
+            // may survive the removal of its retired WAL.
+            if staged || version > std.bytes.load_u64_le(bytes, 44) / wal.HEADER_SIZE { fail Error.Corrupt }
+            return
+        }
+        let log = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move log)
+        check_wal(log)?
+        let length = std.sys.Fs.size(log)?
+        if version > length / wal.HEADER_SIZE { fail Error.Corrupt }
+        while boundary.snapshot.version.value < version {
+            let .Some((frame, _)) = read_frame(log, boundary, length - boundary.end)? else { fail Error.Corrupt }
+            boundary = Head { snapshot: successor(boundary)?, end: boundary.end + frame.size, checksum: frame.checksum }
+        }
+    }
+    let actual = head_bytes(boundary)
+    if !std.bytes.eq(bytes, actual.view_of()[..size]) { fail Error.Corrupt }
+}
+
+priv fn check_staged_selector(file: std.os.Fd, database: types.DatabaseId, active: u64)
+    needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let size = std.sys.Fs.size(file)?
+    let expected = std.bytes.Bytes.new()
+    expected.push_str("ZJM3")
+    expected.push_bytes(database.bytes)
+    let n = std.num.min(size, expected.len())
+    let header = std.sys.Fs.read_exact_at(file, 0, n)?
+    if !std.bytes.eq(header, expected.view_of()[..n]) {
+        if !types.zero_filled(file, size)? { fail Error.Corrupt }
+        return
+    }
+    if size <= n { return }
+    let bytes = std.sys.Fs.read_exact_at(file, 0, size)?
+    let newest = if active == std.u64.MAX { active } else { active + 1 }
+    let parsed = manifest_prefix(bytes, database, newest)?
+    // An intact legacy record can share its leading target and scope
+    // bytes with a selector. Never discard it as a torn write.
+    if parsed.is_none() && std.bytes.eq(bytes[8..12], "ZCJ1") &&
+        types.has_record(file, bytes, size)? { fail Error.Corrupt }
+}
+
+// A failed generation switch may leave incomplete files. Never treat a
+// legacy log or a renamed foreign stream as one of those disposable files.
+priv fn check_log_names(dir: str, database: types.DatabaseId, stream: LogScope, retire: bool = false, selected: str = "")
+    needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let checked: Vec<(str, std.sys.Stat)> = []
+    let known: Vec<u8> = []
+    let names = std.sys.Fs.list_lossless(dir)?
+    if !names.invalid.is_empty() { fail Error.Corrupt }
+    for entry in names.entries {
+        let name = entry.name
+        // A log has no subdirectories. Never collect a nested database or
+        // an unrecognized file just because its parent has an old number.
+        if entry.kind != .File { fail Error.Corrupt }
+        // Active WAL is decoded on its locked descriptor by recover or checkpoint_wal_digest.
+        if name == "wal.v2" && stream is .Active(_) { continue }
+        let file = std.sys.Fs.open("$dir/$name", .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move file)
+        if name == "wal.v2" {
+            match stream {
+                .Retired(id) | .Unpublished(id) => check_retired(file, database, id, mut known)?,
+                .Active(_) => {},
+            }
+        } else {
+            if name != "head.v2" && types.durable_target(name, std.sys.Fs.native_fd(file).is_none()) != .Some("head.v2") {
+                fail Error.Corrupt
+            }
+            check_head_name(file, dir, database, stream, name != "head.v2", mut known, selected)?
+            if retire && name != "head.v2" { checked.push((name.clone(), std.sys.Fs.stat_fd(file)?)) }
+        }
+    }
+    for (name, stat) in checked {
+        check_installed(dir, name, stat)?
+        std.sys.Fs.remove("$dir/$name")?
+    }
+}
+
+// An interrupted run can contain just a prefix of the logical ID.
+// Reject misplaced records before recovery can collect them as stale runs.
+priv fn check_run_name(root: str, name: str) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let parts = name.split("-")
+    if parts.len() != 3 { fail Error.Corrupt }
+    let generation = number(parts[1]) ?? fail Error.Corrupt
+    let id = number(parts[2]) ?? fail Error.Corrupt
+    if generation == 0 || name != "run2-$generation-$id" { fail Error.Corrupt }
+    let file = std.sys.Fs.open("$root/$name", .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move file)
+    let size = std.sys.Fs.size(file)?
+    let n = std.num.min(size, 8)
+    let expected: [u8; 8] = [0; 8]
+    std.bytes.store_u64_le_slice(mut expected, 0, id)
+    let header = std.sys.Fs.read_exact_at(file, 0, std.num.min(size, 12))?
+    if types.has_record(file, header, size)? { fail Error.Corrupt }
+    if !std.bytes.eq(header[..n], expected[..n]) && !types.zero_filled(file, size)? {
+        fail Error.Corrupt
+    }
+}
+
+// Only an empty next log can precede publication. Any write in a newer
+// generation means that the selected manifest cannot authorize collection.
+priv fn check_unpublished(dir: str, adjacent: bool) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let log = "$dir/wal.v2"
+    if std.sys.Fs.exists(log)? && std.sys.Fs.lstat(log)?.len != 0 { fail Error.Corrupt }
+    let head = "$dir/head.v2"
+    if std.sys.Fs.exists(head)? {
+        // Staging files have no publication authority. An installed head
+        // beyond the single next generation requires a later checkpoint,
+        // even when that checkpoint has already drained its WAL.
+        if !adjacent { fail Error.Corrupt }
+        let data = std.sys.Fs.read_regular_bounded_nofollow(head, 60)?
+        let bytes = data.view_of()
+        if bytes.len() != 60 || !std.bytes.eq(bytes[36..56], [0; 20]) ||
+            wal.checksum(bytes[..56]) != std.bytes.load_u32_le(bytes, 56) { fail Error.Corrupt }
+    }
+}
+
+priv fn check_generation_names(root: str, database: types.DatabaseId, manifest: Manifest)
+    needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    check_entries(root, database, manifest.generation, Map.new(), 0)?
+}
+
+priv fn check_installed(root: str, name: str, installed: std.sys.Stat)
+    needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let named = std.sys.Fs.lstat("$root/$name")?
+    check_identity(named, installed)?
+    if named.len != installed.len || named.changed.ns != installed.changed.ns ||
+        named.modified.ns != installed.modified.ns { fail Error.Corrupt }
+}
+
+priv fn check_entries(root: str, database: types.DatabaseId, active: u64,
+                      installed: Map<str, (Run, std.sys.Stat)>, wal_changed: i64)
+    needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let seen = 0u64
+    let names = std.sys.Fs.list_lossless(root)?
+    if !names.invalid.is_empty() { fail Error.Corrupt }
+    for entry in names.entries {
+        let name = entry.name
+        if name == "current.v3" && entry.kind == .File { continue }
+        if name.contains(".blood-tmp-") {
+            if entry.kind != .File { fail Error.Corrupt }
+            let file = std.sys.Fs.open("$root/$name", .ReadNonBlockNoFollow)?
+            defer std.sys.Fs.close_quiet(move file)
+            if types.durable_target(name, std.sys.Fs.native_fd(file).is_none()) != .Some("current.v3") {
+                fail Error.Corrupt
+            }
+            check_staged_selector(file, database, active)?
+        } else if name.starts_with("run2-") {
+            if entry.kind != .File { fail Error.Corrupt }
+            if installed.get_cloned_str(name) is .Some((run, stat)) {
+                check_installed(root, name, stat)?
+                // Until the WAL has a strictly newer timestamp, an in-place
+                // overwrite can still share the run's filesystem clock tick.
+                if stat.changed.ns >= wal_changed { let _ = read_run(run, root)? }
+                seen += 1
+            } else { check_run_name(root, name)? }
+        } else if name.starts_with("log2-") {
+            let generation = number(name[5..]) ?? fail Error.Corrupt
+            if name != "log2-$generation" || entry.kind != .Dir { fail Error.Corrupt }
+            // The active log is checked under its own lock by Store.open.
+            if generation > active {
+                check_unpublished("$root/$name", generation - active == 1)?
+                check_log_names("$root/$name", database, .Unpublished(generation), false, "$root/log2-$active/head.v2")?
+            } else if generation < active {
+                check_log_names("$root/$name", database, .Retired(generation))?
+            }
+        } else {
+            // This directory is dedicated to one journal. Refuse any
+            // unclaimed file or subtree before repairing the selected WAL.
+            fail Error.Corrupt
+        }
+    }
+    if seen != installed.len() { fail Error.Corrupt }
+}

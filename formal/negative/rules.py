@@ -53,7 +53,7 @@ RULES = [
     ("CommandReplay", 'IF matches THEN "ready" ELSE "refused"', 'IF matches THEN "ready" ELSE IF disk = Empty THEN "resolved" ELSE "refused"', "ByName"),
     ("CommandReplay", 'ELSE "unknown"\n    /\\ UNCHANGED', 'ELSE "resolved"\n    /\\ UNCHANGED', "Outcome"),
     ("CommandReplay", 'Send ==\n    /\\ phase = "ready"', 'Send ==\n    /\\ phase = "ready" /\\ owner = "A"', "CanSend"),
-    ("CommandReplay", "saved.tenant = cmd.tenant", "TRUE", "ByName"),
+    ("CommandReplay", 'cmd.format = "ZCJ2"', "TRUE", "ByName"),
     ("CommandReplay", "saved.principal = cmd.principal", "TRUE", "ByName"),
     ("CommandReplay", "saved.name = cmd.name", "TRUE", "ByName"),
     ("CommandReplay", "disk' = draft", "disk' = [draft EXCEPT !.cmd.args = \"drop\"]", "Journal"),
@@ -114,6 +114,22 @@ RULES = [
     ("DropIndexOwner", "IF target = owner", "IF TRUE", "LockOwner"),
     ("DropIndexOwner", r"""held' = held \cup {"ix"}""", "held' = held", "ProtectName"),
     ("Visibility", "UNCHANGED <<base, delta>>", "base' = parent' /\\ UNCHANGED delta", "ParentIsolation"),
+    ("MemberStart", "opened' = (request = current)", 'opened\' = (request = current \\/ request = "local")', "MemberOnly"),
+    ("PeerDecision", "current == epoch = 1", "current == TRUE", "NoLateDecision"),
+    ("PeerDecision", "THEN published' ELSE", "THEN AB ELSE", "PublishedBeforeReply"),
+    ("PeerDecision", r"epoch = 1 /\ live IN", "epoch = 1 IN", "NoLateDecision"),
+    ("PeerDecision", "pending' = pending", "pending' = FALSE", "NoRollback"),
+    ("PeerDecision", "IF pending THEN <<>> ELSE A", "A", "NoRollback"),
+    ("PeerDecision", "received' = AB", "received' = A", "Recovered"),
+    ("Handoff", "Distinct(votes')", "Len(votes')", "DistinctVotes"),
+    ("Handoff", r"epoch = leader /\ batch = wal[leader]", "epoch = leader", "DistinctVotes"),
+    ("Handoff", "term' = promise", "term' = 1", "DurableFence"),
+    ("Handoff", "AcceptOld == term = 1", "AcceptOld == TRUE", "RejectOld"),
+    ("Handoff", r" >= 2 /\ Live(leader)", " >= 2", "NoAuthority"),
+    ("Handoff", "IF Live(1) THEN", "IF TRUE THEN", "NoAuthority"),
+    ("Handoff", "{sent, <<>>}", "{wal[1], <<>>}", "SentOnly"),
+    ("Handoff", "![2] = wal[3]", "![2] = A", "Recovered"),
+    ("Handoff", "![1] = wal[2]", "![1] = IF Len(@) = Len(wal[2]) THEN @ ELSE wal[2]", "Complete"),
     ("Quorum", "IF Len(wal[2]) >= Len(wal[i])", "IF Len(wal[2]) < Len(wal[i])", "Preserve"),
     ("Quorum", "THEN wal[2] ELSE wal[i]", r"THEN wal[2] \o wal[i] ELSE wal[i]", "ElectionSource"),
     ("RequestRecovery", "Append(wal, Proposal)",
@@ -285,7 +301,7 @@ def reject_other_rules():
 
 
 if __name__ == "__main__":
-    if len(RULES) != 147 or len({r[0] for r in RULES}) != 27:
+    if len(RULES) != 163 or len({r[0] for r in RULES}) != 30:
         raise AssertionError("missing TLC mutation")
     reject_tla_rules()
     reject_other_rules()

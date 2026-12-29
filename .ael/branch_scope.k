@@ -54,6 +54,8 @@ ael.Flow("protected_branch_cases") {
     mode = "pipeline"
     steps = [
         ael.Step(ref.component("control").operation("provision")) { action = "Initialize two standalone databases without a tenant account. Repeat names, local IDs and request IDs. Reject swapped identity files, WAL, replica votes, manifests and cached results across the databases. Present two legacy stores with equal database IDs but different tenant IDs. Refuse both, including mixed old and new records, with original bytes and names untouched." },
+        "Refuse legacy and foreign metadata even in interrupted temporary writes before repair or collection. Permit partial new writes with matching identity without promoting them.",
+        "Reopen a valid database with an abandoned run. Reject generation zero, noncanonical names and mismatched run IDs including legacy WAL under a run name before collection. Preserve prior CLI retries across a zero-filled unpublished sibling without accepting mixed or published zero-filled records.",
         ael.Step(ref.component("branches").operation("fork")) { action = "From a reviewed customer-free template cut create protected A and B. Edit the template between creations. Both see only its selected schema and seed. Fork staging under each, then fork another staging under a different parent within A. Require all three names, refuse duplicates locally and grant no access through ancestry." },
         ael.Step(ref.component("control").operation("manage")) { action = "Allow ordinary SQL writes on protected roots. Reject drop and TTL. Protect and unprotect a work branch without changing scope or grants. Reject protecting a branch with a live TTL until explicitly cleared. Never unprotect main." },
         ael.Step(ref.component("control").operation("access")) { action = "Reuse pooled sessions, role changes, stale cursors and a lost management response after revocation and name reuse. Compare B present and absent from A across SQL, lists, history, catalog, provenance, statistics, diff, stored outcomes and snapshot restoration. Recheck admission and commit after failover." },
@@ -82,8 +84,19 @@ impl.Bind(ref.invariant("protected_scope")) {
 impl.Bind(ref.flow("protected_branch_cases")) {
     verified_by = [
         impl.file("formal/branch_scope.py", purpose = "Check the two-customer, same-name reference cases and negative controls."),
+        impl.file("formal/negative/storage_format.py", purpose = "Start two standalone servers and refuse legacy, mixed and foreign inputs without repair or collection."),
+        impl.file("formal/vectors/legacy_stores.json", purpose = "Retain two acknowledged pre-release stores with different tenant IDs and the same database ID."),
         impl.file("formal/ProtectedAdmission.tla", purpose = "Interleave grants to two protected branches, spare work, recovery and cancellation."),
         impl.file("formal/ProtectedAdmission.cfg", purpose = "Select the finite admission model and its checks."),
         impl.file("formal/negative/rules.py", purpose = "Reject session-biased service and blocked recovery or cancellation.")
+    ]
+}
+
+impl.Bind(ref.decision("standalone_identity")) {
+    verified_by = [
+        impl.file("pkg/host/admission_tests.blood", purpose = "Keep the local data directory and identity consistent with the opened database before acknowledging changes."),
+        impl.file("pkg/commit/recovery_admission_tests.blood", purpose = "Inject legacy names and changed selectors or runs during journal recovery. Preserve WAL and head before repair or promotion and recover the complete frame on retry."),
+        impl.file("append_selection_tests.blood", purpose = "Refuse detached generation and WAL names, changed selectors, stale heads and foreign heads before journal appends, including expiry writes during a checkpoint."),
+        impl.file("checkpoint_files_tests.blood", purpose = "On native disk, refuse replaced log directories, renamed WALs and mixed log files before staging or collecting a checkpoint.")
     ]
 }
