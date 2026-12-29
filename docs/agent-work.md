@@ -1,6 +1,8 @@
 # Review an agent's changes and apply them to production
 
-Creating a work branch and letting an agent write to it leaves production unchanged. An administrator reviews the effects on production and explicitly approves the reviewed changes. The database then applies them exactly once to the specified target. The examples below illustrate the planned Phase 1 workflow with `main` as the target.
+Creating a work branch and letting an agent write to it leaves production unchanged. An administrator reviews the effects on production and explicitly approves the reviewed changes. The database then applies them exactly once to the specified target. The examples below use `main` as the target.
+
+The local server exposes these commands on the same administrator socket as branch management. This build supports the bigint and text catalog with a single primary key and ordinary secondary indexes. It supports table creation, nullable column additions, and index creation and removal. The foreign key, secondary uniqueness and identity examples below describe Phase 1 requirements for the richer SQL catalog. An unsupported catalog blocks staging and masking.
 
 For [per-customer production branches](phase-1.md#a-production-branch-for-each-customer), use `zerolith review create A/staging --into A --checks checks.sql`. Administrators may also choose another authorized work branch in the same isolation scope, whether protected or unprotected, if they can read the source, target and common base. Even administrators cannot apply changes from A to B or to the shared `main`, or review a proposal involving a branch with masked ancestry.
 
@@ -9,6 +11,17 @@ For [per-customer production branches](phase-1.md#a-production-branch-for-each-c
 **To bring the results back into production**, use a regular fork. As an administrator, run `zerolith branch create trial --from main --ttl 3600` and grant the agent access only to the work branch.
 
 **If you cannot share production values**, run `zerolith branch mask demo --from main --policy policy.json` as an administrator. Pin the tables and columns by identifier and type. For each column, explicitly choose whether to keep its values, replace them with a specified value or NULL, or use a shared mapping to assign consistent fictitious values across related columns. The database refuses to publish the branch if the policy omits a column, a type has changed, or the replacements violate a uniqueness or foreign key constraint.
+
+For example, a table created on main with OID 16384, a bigint key and a text label can use this policy. The creating branch ID defaults to 0. Column IDs are one-based ordinals. Use `keep` or `null` without a value or group. Use the same group name and type for every column that needs the same replacement mapping.
+
+```json
+{
+  "columns": [
+    {"table_branch": 0, "table_id": 16384, "column_id": 1, "type": "bigint", "action": "synthetic", "group": "items"},
+    {"table_branch": 0, "table_id": 16384, "column_id": 2, "type": "text", "action": "constant", "value": "sample"}
+  ]
+}
+```
 
 Masking may require transforming every row. The database rebuilds indexes and statistics from the transformed data alone and starts an independent history at that point. The agent receives neither the original history nor the replacement mapping. Even after repeated copies and restores from checkpoints, you cannot diff the result against the original production branch or apply it directly to production. Row counts or combinations of retained columns may still identify individuals.
 
@@ -21,6 +34,8 @@ An administrator can set a budget with a command such as `zerolith budget set ag
 - **Execution time** sums elapsed milliseconds across connections from the start of execution. Two connections running concurrently for five seconds each use ten seconds. This includes lock waits during execution and excludes time spent idle or queued before execution.
 
 The database reserves rows and bytes together before making a change. If two connections request the last available row at the same time, only one can reserve it. Exceeding a limit fails the statement with `53400`. A rollback releases the reservations for the work it discards. It cannot refund elapsed execution time or independently committed sequence allocations. Exhausting the time budget or stalling while sending results can interrupt work independently of any loss of authorization.
+
+Use `zerolith budget show agent-a` to inspect limits, spent work and reservations. Each set replaces all limits and preserves consumption. The local server checks elapsed time at statement and row boundaries, during waits and during result delivery. A synchronous call such as parsing or sorting can run until the next check. An outstanding time grant counts as spent after a crash.
 
 To save progress, an authorized user creates a named snapshot. To retry, create a new branch from that snapshot. A checkpoint excludes uncommitted changes, and restoring it does not replenish the budget.
 
@@ -43,6 +58,8 @@ Validation SQL runs against a private view of production with all proposed chang
 SELECT NOT EXISTS (SELECT 1 FROM inventory WHERE quantity < 0);
 ```
 
+Supply one SELECT in the CLI file. HTTP accepts an ordered `checks` array of SQL strings. The server can prepend a mandatory check from `ZEROLITH_REQUIRED_CHECK` at startup. The local evaluator accepts boolean literals and EXISTS or NOT EXISTS over one table with an optional column-to-literal comparison. It rejects expressions outside this subset.
+
 Every check must return the Boolean value `TRUE` in exactly one row and one column. The check fails on `NULL`, the integer 1, an empty result, multiple rows, multiple columns or an error. Checks cannot use data-modifying CTEs, produce external side effects or contain expressions whose results vary between executions. You cannot skip checks that an administrator has made mandatory.
 
 ## 4. Approve the review
@@ -58,7 +75,7 @@ Inspect the report with `zerolith review show ID`. For example, if the work bran
 ## 5. Investigate changes and resource use
 
 - Use `zerolith branch origin trial --table items --key '[2]'` to find the transaction that last changed the row identified by the primary key, the authenticated principal, the run and the committed version. Compaction and rollbacks preserve attribution. The result reveals neither the existence of inaccessible rows nor their origins before masking.
-- Use `zerolith status --retention` to see which branches, reads, reviews, snapshots and recovery points require history. If two branches share 10 GB, deleting just one frees 0 GB of that shared data. The report distinguishes reclaimable space from space already reclaimed.
+- Use `zerolith status --retention` to see which branches, reads, reviews, snapshots and recovery points require history. If two branches share 10 GB, deleting just one frees 0 GB of that shared data. The local report counts encoded immutable runs, including their framing and retained attribution. Its totals exclude WAL, filesystem overhead and remote replicas.
 - To prepare for a lost commit response in regular SQL, run `SELECT zerolith.track_transaction()` immediately after an explicit `BEGIN` and save the tracking ID locally before writing. Use `zerolith transaction show ID` to distinguish an in-progress transaction, a commit with its version, a rollback and an unknown outcome. If restoring an old backup or losing evidence leaves the outcome unknown, the system never resubmits the transaction automatically.
 
 [AEL for changes and budgets](../.ael/agent_work.k) · [AEL for masking and investigation](../.ael/workspaces.k) · [AEL for failures and outcome lookups](../.ael/simulation.k)

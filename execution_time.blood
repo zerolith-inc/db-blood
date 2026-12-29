@@ -1,0 +1,72 @@
+namespace zerolith
+
+// The owner grants time before dispatch. The same clock continues across
+// lock waits and nonblocking result sends, but not across idle input gaps.
+@derive(Copy)
+priv struct TimeSlice { start: u64, granted: u64 }
+
+priv fn begin_meter(mut c: Client, mut e: transactions.Engine) -> bool
+    needs { std.sys.Fs, std.sys.Clock, commit.Events, parser.PgQuery }
+    fails { std.sys.IoError, commit.Error, branches.Error } {
+    if c.meter.is_some() { return true }
+    let input = c.input.view_of()
+    if input.is_empty() || !(input[0] == 'Q' || input[0] == 'E') || pgwire.buffered_query_size(input).is_none() { return true }
+    let .Some((_, policy)) = e.policy(c.principal) else { return true }
+    let .Some(limit) = policy.time_limit else { return true }
+    let total = e.elapsed(c.principal)
+    if total >= limit {
+        // A client must still be able to discard an explicit transaction.
+        if (try pgwire.decode(input)) is .Ok(.Some((.Query(sql), _))) &&
+            (try parser.located(sql)) is .Ok(batch) && batch.len() == 1 && batch[0].statement is .Rollback { return true }
+        return false
+    }
+    let grant = std.num.min(limit - total, 50)
+    e.time_total(wall_seconds(), c.principal, total + grant, 0, grant)?
+    let start = std.sys.Clock.now()
+    c.meter = .Some(.{ start, granted: grant })
+    c.session.deadline(start + std.num.min(limit - total, (std.u64.MAX - start) / 1000000) * 1000000)
+    true
+}
+
+priv fn tick_meter(mut c: Client, mut e: transactions.Engine, done: bool) -> bool
+    needs { std.sys.Fs, std.sys.Clock, commit.Events }
+    fails { std.sys.IoError, commit.Error, branches.Error } {
+    let .Some(slice) = c.meter else { return true }
+    let used = std.num.max(1u64, (std.sys.Clock.now() - slice.start + 999999) / 1000000)
+    let total = e.elapsed(c.principal)
+    let .Some((_, policy)) = e.policy(c.principal) else { fail branches.Error.Corrupt }
+    let available = (policy.time_limit ?? std.u64.MAX) - (total - slice.granted)
+    if done || used >= available {
+        let spent = std.num.min(used, available)
+        e.time_total(wall_seconds(), c.principal, total - slice.granted + spent, slice.granted, 0)?
+        c.meter = .None
+        c.session.deadline(0)
+        return done || used < available
+    }
+    if used + 25 > slice.granted && available > slice.granted {
+        let granted = std.num.min(available, used + 50)
+        e.time_total(wall_seconds(), c.principal, total - slice.granted + granted, slice.granted, granted)?
+        c.meter = .Some(.{ start: slice.start, granted })
+    }
+    true
+}
+
+priv fn interrupt_meter(mut c: Client, mut e: transactions.Engine) fails { pgwire.Error, transactions.Error, branches.Error } {
+    c.queued = 0
+    if c.output.len() != 0 {
+        // A partially sent frame cannot be replaced by an ErrorResponse.
+        c.output.clear()
+        c.closing = true
+        c.session.disconnect(mut e)?
+        return
+    }
+    if c.query is .Waiting {
+        let reply = c.session.cancel(mut e, "53400")?
+        send_reply(mut c, reply)?
+        return
+    }
+    let .Some((source, size)) = c.cycle.cancel_queued(c.input.view_of()) else { fail transactions.Error.Invalid }
+    c.input.consume(size)
+    let reply = c.session.protocol_error(mut e, "53400", source)?
+    send_reply(mut c, reply)?
+}

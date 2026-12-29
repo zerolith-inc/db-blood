@@ -101,6 +101,9 @@ priv struct Settings {
 
 pub struct Session {
     priv target: Target,
+    priv until: u64 = 0,
+    priv fresh: bool = false,
+    priv entropy: str = "",
     priv actor: Option<branches.Actor> = .None,
     priv credential: Option<u64> = .None,
     priv rights: u64 = 0,
@@ -240,7 +243,7 @@ priv fn bind(mut s: Session, e: transactions.Engine) fails { transactions.Error 
         if id != instance { fail transactions.Error.Invalid }
     } else {
         // The account principal is immutable for the lifetime of this engine.
-        if s.work is .Some(work) {
+        if s.actor.is_none() && s.work is .Some(work) {
             s.actor = .Some(.{ principal: e.work_principal(work)? })
         }
         s.owner = .Some(instance)
@@ -499,7 +502,7 @@ pub fn Session.execute_live(mut s: Session, mut e: transactions.Engine, limit: u
         return reply(s, [.Command(if plan.returning { "INSERT 0 0" } else { "SELECT 0" })])
     }
     fetch.limit = limit
-    let output = try { take_rows(mut fetch, fields)? } catch {
+    let output = try { take_rows(mut fetch, fields, s.until)? } catch {
         Diagnostic { code, .. } => {
             fail_portal(mut s, name)
             let failed = s.protocol_error(mut e, code)?
@@ -769,6 +772,7 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
         let now = seconds(fixed)
         observe_dispatch(mut s, mut e, now)?
         let located = batch.statements[i]
+        if timed_out(s) { results.push(.Failure(.{ code: "53400" })); return }
         let historical = s.target is .Historical(_, _)
         let locking = historical && located.locking.is_some()
         let stmt = if locking { located.locking ?? located.statement } else { located.statement }
@@ -786,6 +790,14 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
                 return
             }
         }
+        if located.tracking {
+            if !historical { check_target(s, mut e, now)? }
+            let result = if analyzing(batch.phase) { tracking_result([]) } else { track(mut s, mut e)? }
+            let failed = result is .Failure(_)
+            results.push(result)
+            if failed { return }
+            continue
+        }
         if analyzing(batch.phase) {
             // Utility statements have no row metadata. Transaction control
             // and DDL take effect at Execute, never at Parse or Describe.
@@ -802,11 +814,13 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
                 },
             }
         }
+        s.fresh = false
         if ends_block(stmt) {
             // A multi-statement Query can have a transaction ID even
             // though the client has not started an explicit block.
             let outside = s.state is .Idle
             let tag = if stmt is .Rollback || s.state is .InError {
+                if s.tx != 0 && s.actor is .Some(by) { e.aborting(now, s.tx, by)? }
                 abort_unit(mut s, mut e)?
                 "ROLLBACK"
             } else {
@@ -822,6 +836,7 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
         // Recheck the original identity before either can return anything.
         if !historical && s.tx != 0 { check_target(s, mut e, now)? }
         if s.tx == 0 {
+            if s.actor is .Some(by) && s.work.is_none() { s.work = e.account(by.principal)? }
             s.tx = match s.target {
                 .Live(branch) => match s.work {
                     .Some(work) => e.begin_work_at(branch, work, now)?,
@@ -830,10 +845,12 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
                 .Historical(access, _) => e.begin_history(access, now)?,
                 .Closed => fail transactions.Error.Invalid,
             }
+            if s.actor is .Some(by) { e.identify(s.tx, by.principal)? }
         }
         if stmt is .Begin {
             if batch.phase == .Simple { drop_portal(mut s, mut e)? }
             if s.state is .InTrans { results.push(.Warning(.AlreadyInTransaction)) }
+            s.fresh = s.state == .Idle && i == 0 && !s.executed
             s.state = .InTrans
             results.push(.Command("BEGIN"))
             continue
@@ -893,6 +910,7 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
             return
         }
         if output is .Failure(_) { results.push(output); break }
+        if timed_out(s) { results.push(.Failure(.{ code: "53400" })); return }
         if batch.phase == .Execute {
             s.executed = true
         } else if batch.phase == .Simple && s.state is .Idle && i + 1 == batch.statements.len() {
@@ -924,11 +942,11 @@ pub fn Session.protocol_error(mut s: Session, mut e: transactions.Engine, code: 
 
 // A suspended Query already emitted its completed prefix. Discard its
 // continuation before failing the transaction, leaving queued Queries alone.
-pub fn Session.cancel(mut s: Session, mut e: transactions.Engine) -> Reply
+pub fn Session.cancel(mut s: Session, mut e: transactions.Engine, code: str = "57014") -> Reply
     fails { transactions.Error, branches.Error } {
     bind(mut s, e)?
     let .Some(batch) = std.mem.replace(mut s.pending, .None) else { fail transactions.Error.Invalid }
     if batch.phase == .Execute { fail_portal(mut s, batch.portal) }
     reject(mut s, mut e, batch.phase != .Simple)?
-    reply(s, [.Failure(.{ code: "57014" })])
+    reply(s, [.Failure(.{ code: code.clone() })])
 }

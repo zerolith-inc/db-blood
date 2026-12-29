@@ -82,19 +82,28 @@ ael.Flow("review_cases") {
     preserves = [ref.invariant("exact_review"), ref.invariant("bounded_work"), ref.invariant("durable_before_ack"), ref.invariant("reachable_history"), ref.invariant("scope_binding")]
 }
 
+impl.Bind(ref.flow("review_cases")) {
+    verified_by = [
+        impl.file("formal/agent_work_process.py", purpose = "Race approvals and SQL reservations over the local server, check CLI reports and recover the recorded decisions.")
+    ]
+}
+
 impl.Bind(ref.invariant("exact_review")) {
     verified_by = [
+        impl.file("formal/agent_work_process.py", purpose = "Exercise local SQL and administrator operations against a release server across SIGKILL."),
+        impl.file("pkg/branches/decision_tests.blood", purpose = "Check approval, attribution and budget charges through checkpoint and repeated recovery."),
         impl.file("formal/approval.py", purpose = "Apply exactly once and only if both endpoints still match the reviewed versions."),
         impl.file("formal/Changes.lean", purpose = "Prove the per-key three-way comparison rules for comparable optional values."),
         impl.file("formal/Review.tla", purpose = "Race two approvals against head changes, invalidation and reply loss for one ready report."),
         impl.file("formal/Review.cfg", purpose = "Check freshness, at most one effect, replay and enabled approvals."),
         impl.file("formal/postgres/review.py", purpose = "Observe cascade, restriction, sequence collision and the shapes of SQL check results on PostgreSQL.")
     ]
-    unverified = [impl.Gap { reason = "Exercise full target staging, SQL check restrictions, locks, actual authority, durable replay and CLI on Blood." }]
+    unverified = [impl.Gap { reason = "Exercise cascades, secondary uniqueness, identity advances, general boolean SELECT expressions and distributed approval fencing beyond the local bigint/text catalog." }]
 }
 
 impl.Bind(ref.invariant("bounded_work")) {
     verified_by = [
+        impl.file("formal/agent_work_process.py", purpose = "Exercise local SQL and administrator operations against a release server across SIGKILL."),
         impl.file("formal/logical_meter.py", purpose = "Keep consumed plus reserved work within both limits."),
         impl.file("formal/Changes.lean", purpose = "Prove conservation of a charged dimension on transfer and release."),
         impl.file("formal/Budget.tla", purpose = "Interleave two distinct reservations, release, expiry and publication with row limits 0..2 and byte limits 0..3."),
@@ -109,5 +118,5 @@ impl.Bind(ref.invariant("bounded_work")) {
         impl.file("pkg/executor/catalog_recovery_tests.blood", purpose = "Recover the table definition and the OID cost of a refused index exactly once."),
         impl.file("formal/Budget.cfg", purpose = "Reject overcommit, false refusal, lost charges and post-expiry commit.")
     ]
-    unverified = [impl.Gap { reason = "Verify server identity binding, policy renewal, elapsed execution, failover of reservations and spent work, bulk changes and catalog operations beyond CREATE TABLE, ADD COLUMN, CREATE INDEX and DROP INDEX." }]
+    unverified = [impl.Gap { reason = "Verify mid-statement CPU preemption, policy renewal, failover of reservations and spent work, bulk changes and catalog operations beyond CREATE TABLE, ADD COLUMN, CREATE INDEX and DROP INDEX." }]
 }

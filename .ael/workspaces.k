@@ -50,7 +50,18 @@ ael.Flow("workspace_protection_cases") {
     preserves = [ref.invariant("masked_lineage"), ref.invariant("reachable_history"), ref.invariant("scope_binding"), ref.invariant("request_identity")]
 }
 
+impl.Bind(ref.flow("workspace_protection_cases")) {
+    verified_by = [
+        impl.file("formal/workspace_protection_process.py", purpose = "Reject invalid policies and cross-scope operations and inspect a restored, forked and imported masked root."),
+        impl.file("formal/agent_work_process.py", purpose = "Query SQL and approval provenance and local storage ownership over the management socket.")
+    ]
+}
+
 impl.Bind(ref.invariant("masked_lineage")) {
-    verified_by = [impl.file("formal/Masked.als", purpose = "Check bounded inheritance, raw reachability and exclusion from approval for fork and restore descendants.")]
-    unverified = [impl.Gap { reason = "Run the actual transformation, metadata, export, staging cleanup, cross-root and provenance trials on Blood." }]
+    verified_by = [
+        impl.file("pkg/branches/decision_tests.blood", purpose = "Preserve independent masked ancestry through pruning and repeated recovery."),
+        impl.file("formal/workspace_protection_process.py", purpose = "Exercise local SQL and administrator operations against a release server across SIGKILL."),
+        impl.file("formal/Masked.als", purpose = "Check bounded inheritance, raw reachability and exclusion from approval for fork and restore descendants.")
+    ]
+    unverified = [impl.Gap { reason = "Verify foreign key mappings, interrupted full rewrites, remote reclamation and failover on Blood." }]
 }
