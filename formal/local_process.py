@@ -500,7 +500,7 @@ def rollback_clock(executable, root):
     clock = root / "clock.so"
     source = Path(__file__).with_name("postgres") / "rollback_clock.c"
     subprocess.run([os.environ["BLOOD_CC"], "-shared", "-fPIC", source, "-o", clock], check=True)
-    wal = data / "db/log-0/wal"
+    wal = data / "db.v2/log2-0/wal.v2"
     with running(executable, data, free_port(), LD_PRELOAD=str(clock), TEST_UTC=str(int(time.time())),
                  TEST_WAL=str(wal), TEST_OFFSET=str(wal.stat().st_size)) as (proc, conn):
         fatal_after_commit(conn, b"SELECT * FROM t")
@@ -511,7 +511,7 @@ def rollback_clock(executable, root):
 
 def commit_clock(executable, root, resumed):
     data = root / f"clock-{resumed}"
-    wal = data / "db/log-0/wal"
+    wal = data / "db.v2/log2-0/wal.v2"
     port = free_port()
     with running(executable, data, port) as (proc, conn), ExitStack() as stack:
         query(conn, "CREATE TABLE work(i bigint PRIMARY KEY)", [{"tag": "CREATE TABLE"}])
@@ -545,12 +545,12 @@ def commit_clock(executable, root, resumed):
         count = 3501 if resumed else 3500
         query(conn, "SELECT * FROM work ORDER BY i", [
             {"tag": f"SELECT {count}", "fields": [["i", 20, -1]], "rows": [[str(i)] for i in range(count)]}])
-        # One journal append has a 76-byte ZWL1 header, two lengths,
+        # One journal append has a 60-byte ZWL2 header, two lengths,
         # an empty key and a ZBE1 value (version, UTC seconds, edit kind).
         frame = wal.read_bytes()[offset:]
-        if not frame.startswith(b"ZWL1") or struct.unpack_from("<I", frame, 68)[0] != len(frame):
+        if not frame.startswith(b"ZWL2") or struct.unpack_from("<I", frame, 52)[0] != len(frame):
             raise AssertionError("expected exactly one WAL frame")
-        magic, stamp, kind = struct.unpack_from("<4s8xQB", frame, 84)
+        magic, stamp, kind = struct.unpack_from("<4s8xQB", frame, 68)
         if (magic, kind) != (b"ZBE1", 1) or not earliest <= stamp <= latest:
             raise AssertionError(("WAL commit time", resumed, magic, kind, stamp, earliest, latest))
 
@@ -984,9 +984,9 @@ def lifecycle(executable, root):
     data.mkdir(mode=0o700)
     port = free_port()
     with running(executable, data, port) as (proc, conn):
-        identity = (data / "identity").read_bytes()
-        if len(identity) != 41 or identity[:5] != b"ZID1\x00" or identity[5:21] == identity[21:37]:
-            raise AssertionError("missing distinct local identities")
+        identity = (data / "identity.v2").read_bytes()
+        if len(identity) != 25 or identity[:5] != b"ZID2\x00" or identity[5:21] == bytes(16):
+            raise AssertionError("missing standalone database identity")
         startup["jdbc_startup"](port, root / "pgpass", local=True)
         print("M6 local: pgJDBC startup and standalone application_name changes matched.")
         reserve_for_commit(proc, conn, port)
@@ -1007,7 +1007,7 @@ def lifecycle(executable, root):
     # Reuse the contender's port after release. A previous clean shutdown
     # alone cannot account for the newly acknowledged row after SIGKILL.
     with running(executable, data, other) as (proc, conn):
-        if (data / "identity").read_bytes() != identity:
+        if (data / "identity.v2").read_bytes() != identity:
             raise AssertionError("local identity changed on restart")
         committed_under_pressure(conn)
         readback(conn, ITEMS)
@@ -1016,7 +1016,7 @@ def lifecycle(executable, root):
         stop(proc, conn, signal.SIGKILL)
 
     with running(executable, data, other) as (proc, conn):
-        if (data / "identity").read_bytes() != identity:
+        if (data / "identity.v2").read_bytes() != identity:
             raise AssertionError("local identity changed on restart")
         readback(conn, AFTER_CRASH)
         stop(proc, conn, signal.SIGTERM)
