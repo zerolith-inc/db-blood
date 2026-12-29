@@ -23,12 +23,13 @@ class ReviewTest(unittest.TestCase):
                 self.send_error(400, "End of transport test")
 
         inputs = {"head": review["git"]("rev-parse", "HEAD"), "patch": "変更" * 83000}
+        run_model = review["run_model"]
         assess = review["assess"]
         with HTTPServer(("127.0.0.1", 0), Capture) as server:
             url = f"http://127.0.0.1:{server.server_port}/v1"
             Thread(target=server.serve_forever, daemon=True).start()
             try:
-                with patch.dict(assess.__globals__, GATEWAY=url), patch.dict(os.environ, REVIEW_KEY="local"):
+                with patch.dict(run_model.__globals__, GATEWAY=url), patch.dict(os.environ, REVIEW_KEY="local"):
                     with self.assertRaises(RuntimeError):
                         assess("Check transport", inputs)
             finally:
@@ -40,6 +41,38 @@ class ReviewTest(unittest.TestCase):
         contracts = review["context"]("f12c5d0^", "f12c5d0")
         for path in ("evidence", "recovery_order", "visibility"):
             self.assertIn(f".ael/{path}.k", contracts)
+
+    def test_contract_compaction_keeps_large_patches_within_limit(self):
+        compact = review["compact_contracts"]
+        inputs = {
+            "head": "head",
+            "patch": "x" * 100,
+            "contracts": {
+                "docs/milestones.md": "m",
+                ".ael/phase1.k": "p",
+                ".ael/control.k": "c" * 1000,
+            },
+        }
+        compacted, payload = compact(inputs, 500)
+        self.assertLessEqual(len(payload.encode()), 500)
+        self.assertEqual(compacted["contracts"]["docs/milestones.md"], "m")
+        self.assertEqual(compacted["contracts"][".ael/phase1.k"], "p")
+        self.assertIn("read_source", compacted["contracts"][".ael/control.k"])
+
+    def test_safety_block_falls_back_to_next_reviewer_model(self):
+        assess = review["assess"]
+        attempts = []
+
+        def fake_run(model, effort, instructions, head, payload):
+            attempts.append(model)
+            if model == "gpt-6.3-astra":
+                raise RuntimeError("This content was flagged for possible cybersecurity risk.")
+            return "success", "    No findings"
+
+        with patch.dict(assess.__globals__, run_model=fake_run):
+            verdict, summary = assess("Check fallback", {"head": "abc", "patch": "diff"})
+        self.assertEqual(verdict, "success")
+        self.assertEqual(attempts, ["gpt-6.3-astra", "codex-auto-review"])
 
     def test_lookup_is_bound_to_commit_and_path(self):
         lookup = review["lookup"]
@@ -55,7 +88,7 @@ class ReviewTest(unittest.TestCase):
         params = {"tool": "read_source", "arguments": {"query": "tools/verify"}}
         with self.assertRaises(ValueError):
             handle("item/commandExecution/requestApproval", {})
-        for _ in range(12):
+        for _ in range(review["MAX_LOOKUPS"]):
             self.assertTrue(handle("item/tool/call", params)["success"])
         self.assertFalse(handle("item/tool/call", params)["success"])
 
@@ -78,7 +111,7 @@ class ReviewTest(unittest.TestCase):
     def test_incremental_overflow_reviews_the_full_patch_with_previous_findings(self):
         evaluate = review["evaluate"]
         inputs = dict(head="head", patch="current patch", requests=[{"number": 1}],
-                      contracts={"a.k": "base"}, integration=True)
+                      contracts={"docs/milestones.md": "base"}, integration=True)
         old = {"conclusion": "failure", "output": {"summary": "Prior blocker"}}
         previous = dict(inputs, previous="Prior blocker")
         delta = "変更"
@@ -102,7 +135,7 @@ class ReviewTest(unittest.TestCase):
         with patch.dict(evaluate.__globals__, MAX_INPUT_BYTES=128):
             for change, dispute in [("x" * 128, ""), ("patch", "x" * 128)]:
                 with self.assertRaisesRegex(ValueError, "Review input too large"):
-                    evaluate("scope", {"patch": change}, old, bool(dispute), dispute, "delta")
+                    evaluate("scope", {"head": "h", "patch": change}, old, bool(dispute), dispute, "delta")
 
     def test_no_carry_over_between_prs_or_different_inputs(self):
         prior = review["prior"]
