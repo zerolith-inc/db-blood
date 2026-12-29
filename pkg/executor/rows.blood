@@ -168,15 +168,15 @@ priv fn accepts(filter: RowFilter, values: [keys.Value]) -> bool fails { Diagnos
     }
 }
 
-priv fn records(mut e: transactions.Engine, tx: u64, table: catalog.Table, filter: RowFilter, path: Path, order: SortKey = .Constant, access: RowAccess = .{}, command: str = "select")
+priv fn records(mut e: transactions.Engine, tx: u64, table: catalog.Table, filter: RowFilter, path: Path, order: SortKey = .Constant, access: RowAccess = .{}, command: str = "select", forced_heap: bool = false)
     -> Vec<Record> needs { std.sys.Clock } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
-    let (rows, _) = read_records(mut e, tx, table, filter, path, order, access, command)?
+    let (rows, _) = read_records(mut e, tx, table, filter, path, order, access, command, .None, std.u64.MAX, false, false, forced_heap)?
     rows
 }
 
 priv fn read_records(mut e: transactions.Engine, tx: u64, table: catalog.Table, filter: RowFilter, path: Path,
     order: SortKey, access: RowAccess, command: str, move candidates: Option<Candidates> = .None,
-    limit: u64 = std.u64.MAX, counting: bool = false, reverse: bool = false)
+    limit: u64 = std.u64.MAX, counting: bool = false, reverse: bool = false, forced_heap: bool = false)
     -> (Vec<Record>, u64) needs { std.sys.Clock } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
     if filter is .Never { return ([],0) }
     if !table.view.is_empty() {
@@ -186,7 +186,7 @@ priv fn read_records(mut e: transactions.Engine, tx: u64, table: catalog.Table, 
         return (move rows,count)
     }
     let input = if candidates is .Some(rows) { move rows }
-        else { row_candidates(mut e, tx, table, filter, path, order)? }
+        else { row_candidates(mut e, tx, table, filter, path, order, forced_heap)? }
     if reverse { input.entries.reverse() }
     let out: Vec<Record> = []
     let count = 0u64
@@ -208,17 +208,19 @@ priv fn read_records(mut e: transactions.Engine, tx: u64, table: catalog.Table, 
 }
 
 priv fn row_candidates(mut e: transactions.Engine, tx: u64, table: catalog.Table, filter: RowFilter,
-    path: Path, order: SortKey) -> Candidates fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    path: Path, order: SortKey, forced_heap: bool = false) -> Candidates fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
     if path is .Heap {
-        let cache = SchemaCache {}
-        if filter is .Column(pos, _, value, op) && table.columns[pos].primary {
-            if value is .Null { return .{} }
-            let terms = [BoundTerm { slot: pos, op: if op is .Equal { "=" } else { ">=" }, values: [value.clone()] }]
-            return scan_candidates(mut e, tx, table, terms, mut cache)? ?? fail catalog.Error.Corrupt
-        }
-        if filter is .Any(pos, _, values) {
-            let terms = [BoundTerm { slot: pos, op: "=", values: values.clone() }]
-            if scan_candidates(mut e, tx, table, terms, mut cache)? is .Some(rows) { return rows }
+        if !forced_heap {
+            let cache = SchemaCache {}
+            if filter is .Column(pos, _, value, op) && table.columns[pos].primary {
+                if value is .Null { return .{} }
+                let terms = [BoundTerm { slot: pos, op: if op is .Equal { "=" } else { ">=" }, values: [value.clone()] }]
+                return scan_candidates(mut e, tx, table, terms, mut cache)? ?? fail catalog.Error.Corrupt
+            }
+            if filter is .Any(pos, _, values) {
+                let terms = [BoundTerm { slot: pos, op: "=", values: values.clone() }]
+                if scan_candidates(mut e, tx, table, terms, mut cache)? is .Some(rows) { return rows }
+            }
         }
         return heap_entries(mut e, tx, table)?
     }
@@ -312,7 +314,7 @@ priv fn count_rows(mut fetch: Fetch, size: u64, path: Path, label: str) -> Outpu
 }
 
 priv fn select_rows(mut e: transactions.Engine, tx: u64, table: catalog.Table, access: RowAccess, targets: [parser.ResultTarget], predicate: Option<parser.Comparison>, excluded: bool,
-    order: Option<str>, descending: bool, page: parser.Page, count: bool, path: Path, at: parser.Locations, origins: bool, mut params: Parameters, mut fetch: Fetch) -> Output needs { std.sys.Clock } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    order: Option<str>, descending: bool, page: parser.Page, count: bool, path: Path, at: parser.Locations, origins: bool, mut params: Parameters, mut fetch: Fetch, forced_heap: bool = false) -> Output needs { std.sys.Clock } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
     let (projection, filter, sort) = analyze_select(table, targets, predicate, order, at, mut params)?
     let oid = if origins || filter is .TableOid(_) { object_id(mut e, tx, table.name)? } else { 0u32 }
     let scan: RowFilter = match filter {
@@ -331,7 +333,7 @@ priv fn select_rows(mut e: transactions.Engine, tx: u64, table: catalog.Table, a
         return take_rows(mut fetch, if count { count_fields(at.count_name) } else { fields })?
     }
     if excluded { scan = .Never }
-    let primary_order = scan is .All && path is .Heap && sort is .Column(slot) && table.columns[slot].primary &&
+    let primary_order = !forced_heap && scan is .All && path is .Heap && sort is .Column(slot) && table.columns[slot].primary &&
         table.view.is_empty() && slice.limit != std.u64.MAX && at.update_lock.is_none()
     let input: Option<Candidates> = if primary_order {
         let group = catalog.primary_group(table.name)?
@@ -339,10 +341,10 @@ priv fn select_rows(mut e: transactions.Engine, tx: u64, table: catalog.Table, a
     } else { .None }
     let ordered = primary_order || (sort is .Column(slot) && ((scan is .All && path is .Index(_)) ||
         (scan is .Column(pos,_,_,_) && pos == slot &&
-            (path is .Index(_) || table.columns[pos].primary))))
+            (path is .Index(_) || (!forced_heap && table.columns[pos].primary)))))
     let early = !count && at.update_lock.is_none() && (ordered || sort is .Constant) && slice.limit != std.u64.MAX
     let stop = if early { slice.offset + slice.limit } else { std.u64.MAX }
-    let (data, total) = read_records(mut e, tx, table, scan, path, sort, access, "select", move input, stop, count, ordered && descending)?
+    let (data, total) = read_records(mut e, tx, table, scan, path, sort, access, "select", move input, stop, count, ordered && descending, forced_heap)?
     if count { return count_rows(mut fetch, total, path, at.count_name)? }
     if sort is .Tid && !data.is_empty() { fail Diagnostic { code: "0A000" } }
     let first = 0u64
