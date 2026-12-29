@@ -233,3 +233,104 @@ test "portable SQL refuses an index reservation with a missing definition" {
         assert try { let _ = export_view(mut e, 3, access)?; false } catch { catalog.Error.Corrupt => true, _ => ? }
     }
 }
+
+// PostgreSQL 18.7 reads the old 8160-byte tuple with a trailing NULL.
+// Writing the same logical values with a NULL bitmap needs 8288 bytes.
+@tag("native")
+test "portable SQL preserves a full width tuple across ADD COLUMN and reopen" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.create_dir("source")?
+        std.sys.Fs.create_dir("dest")?
+        let vals = "1${std.text.repeat(",1", 1016)}"
+        let bytes: Vec<u8> = []
+        {
+            let e = open_engine("source", .Create)?
+            defer transactions.Engine.close(move e)
+            let s = Session.new(0)
+            let cols = bigint_columns(1017)
+            diff_query(mut e, mut s, 1, "CREATE TABLE fit($cols PRIMARY KEY); INSERT INTO fit VALUES ($vals)")?
+            diff_query(mut e, mut s, 2, "ALTER TABLE fit ADD extra bigint; CREATE INDEX ix ON fit(extra)")?
+            let (access, _) = e.history(3, .Branch { id: 0, at: .Head })?
+            defer e.finish_history(access)?
+            bytes = export_view(mut e, 3, access)?
+        }
+        {
+            let db = branches.Database.open("dest", .Create, .{ bytes: [3; 16] })?
+            defer branches.Database.close(move db)
+            let _ = import_trusted(mut db, 4, bytes, std.crypto.sha256(bytes))?
+        }
+        let e = transactions.Engine.new(branches.Database.open("dest", .Recover, .{ bytes: [3; 16] })?)
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let tx = e.begin(0, .ReadCommitted, true)?
+        e.start(tx, 5)?
+        let posting = catalog.index("fit", "ix", .Bigint, .Null, 1)?
+        assert e.get(tx, posting)? == .Some(catalog.heap("fit", 1)?)
+        e.abort(tx)?
+        let before = s.query(mut e, 5, "SELECT * FROM fit")?
+        let .Rows { rows, .. } = before.results[0] else { fail NotFound {} }
+        assert rows.len() == 1 && rows[0].len() == 1018 && rows[0][1017].is_none()
+        for i in 0..1017 { assert rows[0][i] == .Some("1") }
+        for sql in ["INSERT INTO fit VALUES ($vals,NULL)", "UPDATE fit SET extra=1"] {
+            assert s.query(mut e, 6, sql)?.results == [.Failure(.{ code: "54000" })]
+        }
+        assert s.query(mut e, 7, "INSERT INTO fit VALUES (NULL)")?.results == [.Failure(.{ code: "23502", schema: "public", table: "fit", column: "k1016" })]
+        let nulls = std.text.repeat("NULL,", 1016)
+        assert s.query(mut e, 8, "INSERT INTO fit VALUES (${nulls}1)")?.results == [.Failure(.{ code: "23505", schema: "public", table: "fit", constraint: "fit_pkey" })]
+        assert s.query(mut e, 9, "SELECT * FROM fit")? == before
+    }
+}
+
+@tag("native")
+test "portable SQL verifies stored width and arity and rejects omitted required values" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, Pglz } {
+        std.sys.Fs.create_dir("dest")?
+        let db = branches.Database.open("dest", .Create, .{ bytes: [3; 16] })?
+        defer branches.Database.close(move db)
+        let table = catalog.Table { name: "fit", columns: [], indexes: [] }
+        let values: Vec<keys.Value> = []
+        for i in 0..1017 {
+            table.columns.push(.{ name: "k$i", kind: .Bigint })
+            values.push(.Bigint(1))
+        }
+        let stored = catalog.encode_row(table, values)?
+        let shorter = catalog.encode(.{ name: "fit", columns: table.columns[..1016].to_vec(), indexes: [] })?
+        table.columns.push(.{ name: "extra", kind: .Bigint })
+        values.push(.Null)
+        let expanded = catalog.encode_row(table, values)?
+        let schema = catalog.encode(table)?
+        table.columns[1017].required = true
+        for invalid in [
+            portable_tuple(schema, expanded), // The physical NULL bitmap exceeds the width limit.
+            portable_tuple(shorter, stored), // The stored arity exceeds the table's.
+            portable_tuple(catalog.encode(table)?, stored), // The missing column is required.
+        ] {
+            assert try {
+                let _ = import_trusted(mut db, 1, invalid, std.crypto.sha256(invalid))?
+                false
+            } catch { catalog.Error.Corrupt => true, _ => ? }
+            assert db.version()? == 0
+        }
+        let valid = portable_tuple(schema, stored)
+        let _ = import_trusted(mut db, 1, valid, std.crypto.sha256(valid))?
+        assert db.latest(0, catalog.heap("fit", 1)?)? == .Some(stored)
+    }
+}
+
+priv fn portable_tuple(schema: [u8], row: [u8]) -> Vec<u8> {
+    let out = std.bytes.of_str("ZPV1")
+    out.push_u64_be(1) // One allocated OID.
+    out.push_u64_be(1) // One table.
+    out.push_u64_be(schema.len())
+    out.push_bytes(schema)
+    out.push_u32_be(16384)
+    out.push_u64_be(0) // No indexes.
+    out.push_u64_be(1) // High locator.
+    out.push_u64_be(1) // Row count.
+    out.push_u64_be(1) // Locator.
+    out.push_u64_be(row.len())
+    out.push_bytes(row)
+    let checksum = std.crypto.sha256(out.view_of())
+    out.push_bytes(checksum)
+    out
+}
