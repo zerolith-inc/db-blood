@@ -147,7 +147,13 @@ def install(exe, root, output, digest, original, credential):
         with local["running"](exe, data, port) as (proc, admin):
             check(api("GET", "/v1/context", 200)["database"], saved["database"])
             check(api("GET", lookup, 200), saved)
-            check(cli("request", "show", "move"), saved)
+            if not attempt:
+                check(cli("request", "show", "move"), saved)
+                absent = cli("branch", "drop", "id:999999", "--request-id", "move", error="not_found")
+                check(cli("request", "show", "move", error="not_found"), absent)
+            else:
+                check(cli("request", "show", "move", error="not_found")["code"], "not_found")
+            check(cli("request", "show", "move", "--operator"), saved)
             check(cli("request", "show", "occupied", error="conflict"), denied)
             check(cli(*cmd, "--request-id", "occupied", error="conflict"), denied)
             check(list(catalog()), ["main"])
