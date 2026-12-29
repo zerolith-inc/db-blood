@@ -19,7 +19,7 @@ def test_non_pr_always_full():
 
 
 def test_docs_only():
-    res = plan("pull_request", ["README.md", "docs/development.md", "AGENTS.md"])
+    res = plan("pull_request", ["README.md", "CHANGELOG.md", "docs/development.md", "AGENTS.md"])
     assert res["full"] is False
     assert res["mode"] == "docs-only"
     assert res["groups"] == []
@@ -73,7 +73,7 @@ def test_models_only():
 
 
 def test_apalache_tla_runs_models_and_independent():
-    for path in ("formal/Visibility.tla", "formal/register.py"):
+    for path in ("formal/Visibility.tla", "formal/Visibility.cfg", "formal/register.py"):
         res = plan("pull_request", [path])
         assert res["full"] is False, path
         assert res["groups"] == ["models", "independent"], path
@@ -101,6 +101,11 @@ def test_unknown_or_infra_paths_fail_closed():
     for path in (
         "flake.nix",
         "flake.lock",
+        "pkg/executor/default.nix",
+        "pkg/unknown.txt",
+        "verification/rust/verus.nix",
+        "verification/rust/tools/verify",
+        "formal/check.sh",
         ".ael/phase1.k",
         ".github/workflows/verify.yml",
         "tools/verify",

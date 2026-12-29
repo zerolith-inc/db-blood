@@ -19,14 +19,6 @@ ALL_GROUPS = (
 
 STRESS_GROUPS = ("stress-guard", "stress-asan", "stress-tsan", "stress-ubsan")
 
-ROOT_DOCS = frozenset({
-    "AGENTS.md",
-    "CONTRIBUTING.md",
-    "LICENSE.md",
-    "README.md",
-    "SECURITY.md",
-})
-
 ENGINE_BLOOD_FORMAL_FILES = frozenset({
     "formal/ArchiveRestore.tla",
     "formal/IndexLookup.lean",
@@ -50,9 +42,13 @@ BOTH_ENGINE_FORMAL_FILES = frozenset({
 })
 
 INDEPENDENT_TLA_FILES = frozenset({
+    "formal/Extended.cfg",
     "formal/Extended.tla",
+    "formal/Outcome.cfg",
     "formal/Outcome.tla",
+    "formal/Retention.cfg",
     "formal/Retention.tla",
+    "formal/Visibility.cfg",
     "formal/Visibility.tla",
 })
 
@@ -62,7 +58,6 @@ MODELS_FORMAL_FILES = frozenset({
     "formal/approval.py",
     "formal/archive_gc.py",
     "formal/branch_scope.py",
-    "formal/check.sh",
     "formal/histories.py",
     "formal/logical_meter.py",
     "formal/negative/authority_retry.py",
@@ -78,28 +73,41 @@ MODELS_FORMAL_FILES = frozenset({
 
 
 def is_doc_only_path(path):
-    if path in ROOT_DOCS:
-        return True
     p = PurePosixPath(path)
-    return len(p.parts) >= 2 and p.parts[0] == "docs" and p.suffix == ".md"
+    if p.suffix != ".md":
+        return False
+    return len(p.parts) == 1 or (len(p.parts) >= 2 and p.parts[0] == "docs")
 
 
 def is_blood_source(path):
     p = PurePosixPath(path)
     if p.parts[0] == "pkg":
-        return True
+        return p.suffix in {".blood", ".c", ".h"}
     return len(p.parts) == 1 and p.suffix == ".blood"
+
+
+def is_rust_reference_source(path):
+    p = PurePosixPath(path)
+    if len(p.parts) < 3 or p.parts[:2] != ("verification", "rust"):
+        return False
+    if p.parts[2] == "tools":
+        return False
+    return p.suffix == ".rs" or p.name in {"Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "README.md"}
 
 
 def classify_path(path):
     """Return (groups_set, run_rust, force_full) for one repository-relative path."""
+    p = PurePosixPath(path)
+    if p.suffix == ".nix":
+        return set(ALL_GROUPS), True, True
+
     if is_doc_only_path(path):
         return set(), False, False
 
     if is_blood_source(path):
         return {"engine-blood", "engine-postgres", *STRESS_GROUPS}, False, False
 
-    if path.startswith("verification/rust/"):
+    if is_rust_reference_source(path):
         return set(), True, False
 
     if path == "tools/postgres" or path == "formal/TxProbe.tla":
