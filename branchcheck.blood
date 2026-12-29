@@ -156,7 +156,7 @@ priv fn proceed() needs { std.sys.Stdio } fails { std.sys.IoError, commit.Error 
     }
 }
 
-priv fn during_transfer(mut engine: transactions.Engine)
+priv fn during_transfer(mut engine: transactions.Engine, fork_child: bool)
     needs { std.sys.Stdio, std.sys.Fs, commit.Events }
     fails { std.sys.IoError, commit.Error, branches.Error, transactions.Error } {
     proceed()?
@@ -170,6 +170,11 @@ priv fn during_transfer(mut engine: transactions.Engine)
     proceed()?
     let checkpoint = engine.manage(100000, .Checkpoint)?
     std.sys.Stdio.write_out("checkpoint $checkpoint\n")?
+    if fork_child {
+        proceed()?
+        let child = engine.manage(100000, .Fork { branch: 9, at: .Head, name: std.bytes.of_str("during") })?
+        std.sys.Stdio.write_out("fork $child\n")?
+    }
 }
 
 priv fn live_publication(args: Vec<str>)
@@ -181,7 +186,7 @@ priv fn live_publication(args: Vec<str>)
     let engine = transactions.Engine.new(move db)
     defer transactions.Engine.close(move engine)
     let expected = parse_digest(args[4])?
-    let concurrent = args[1] == "live"
+    let concurrent = args[1] == "live" || args[1] == "live-fork"
     if concurrent {
         if engine.manage(100000, .Release(5))? != 12 { fail commit.Error.Invalid }
     }
@@ -198,7 +203,7 @@ priv fn live_publication(args: Vec<str>)
             pending
         }
         let writer: Option<bool> = try {
-            if concurrent { during_transfer(mut engine)? }
+            if concurrent { during_transfer(mut engine, args[1] == "live-fork")? }
             true
         }
         let result = std.tasks.Task.join_ok(move work)
@@ -218,7 +223,44 @@ priv fn live_publication(args: Vec<str>)
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+// The proxy releases the first PUT only after the same leader has
+// published a fork with its TCP voter. Export the child on the next cut.
+priv fn replicated_fork(args: Vec<str>)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, commit.Events, runtime.Objects, std.tasks.Tasks }
+    fails { std.sys.IoError, branches.Error, commit.Error } {
+    let database: types.DatabaseId = .{ bytes: [2; 16] }
+    let .Ok(address) = try std.sys.SocketAddr.parse(args[4]) else { fail commit.Error.Invalid }
+    let peer = replication.Peer.tcp(address, 3)?
+    let node = replication.Replica.open(args[0], .Create, database, 1)?
+    let db = branches.Database.remote(move node, peer, 1)?
+    let engine = {
+        errdefer branches.Database.close(move db)
+        let _ = db.apply(1, operation("seed")?)?
+        transactions.Engine.new(move db)
+    }
+    defer transactions.Engine.close(move engine)
+    let .Some(first) = engine.replica_archive(.None)? else { fail commit.Error.Invalid }
+    scope {
+        let work = fork {
+            provide { commit.Silent } {
+                let result: Option<()> = try host.publish_replica(database, first)
+                result
+            }
+        }
+        let written: Option<()> = try {
+            proceed()?
+            let child = engine.manage(1, operation("fork")?)?
+            std.sys.Stdio.write_out("fork $child\n")?
+        }
+        let published = std.tasks.Task.join_ok(move work)
+        if written.is_none() || published.is_none() { fail commit.Error.Invalid }
+    }
+    let .Some(next) = engine.replica_archive(.Some(first.cursor()))? else { fail commit.Error.Invalid }
+    host.publish_replica(database, next)?
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random,
+    std.sys.Clock, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     let args = std.os.args()
     if args.len() < 3 { return 2 }
     provide { zerolith.kvcheck.Gate } {
@@ -233,6 +275,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std
             } else if args.len() == 5 && (args[1] == "publish" || args[1] == "cold") {
                 let port = std.num.parse_u64(args[3])?
                 provide { runtime.Curl, runtime.LoopbackS3(port, "zdb", 67108864) } { publication(args)? }
+            } else if args.len() == 5 && args[1] == "ha-live" {
+                let port = std.num.parse_u64(args[3])?
+                provide { runtime.Curl, runtime.LoopbackS3(port, "zdb", 67108864), commit.Silent, replication.Tcp, std.tasks.PoolTasks } {
+                    replicated_fork(args)?
+                }
             } else if args.len() == 5 && args[1] == "closed-live" {
                 let port = std.num.parse_u64(args[3])?
                 let database: types.DatabaseId = .{ bytes: [2; 16] }
@@ -280,7 +327,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std
                     let result = host.finish_archive(pin, authorized)?
                     std.sys.Stdio.write_out("published ${result.point.position} ${std.enc.hex_str(result.token)}\n")?
                 }
-            } else if args.len() == 5 && (args[1] == "live" || args[1] == "advance-live" || args[1] == "retry-live") {
+            } else if args.len() == 5 && (args[1] == "live" || args[1] == "live-fork" || args[1] == "advance-live" || args[1] == "retry-live") {
                 let port = std.num.parse_u64(args[3])?
                 provide { runtime.Curl, runtime.LoopbackS3(port, "zdb", 67108864), commit.Silent, std.tasks.PoolTasks } {
                     live_publication(args)?

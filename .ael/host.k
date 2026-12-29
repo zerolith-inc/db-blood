@@ -87,7 +87,7 @@ impl.Bind(ref.invariant("restorable_root")) {
         impl.file("pkg/host/space_tests.blood", purpose = "Check capacity before checkpoint, clock frames and appends across rotation with a pinned replay."),
         impl.file("formal/restore_status.py", purpose = "Compare live SQL and checkpoint cuts with verified S3 replay, missing objects, selector loss and interrupted uploads. Kill status at the selector recheck and verify no replay writes or store changes."),
         impl.file("formal/SingleServer.tla", purpose = "Bound one SQL commit during a pinned transfer, crash or finish, retry and restore from the selected prefix."),
-        impl.file("formal/ha_server.py", purpose = "Exercise majority SQL during a paused object write, failover, credential checks, stale leader fencing, offline restart, loss of all three disks and exact verified restore."),
+        impl.file("formal/ha_server.py", purpose = "Exercise majority SQL and a branch fork during paused object writes, failover, credential checks, stale leader fencing, offline restart, loss of all three disks and exact verified restore."),
         impl.file("formal/single_server.py", purpose = "Hold a WAL PUT during SQL commits, recover offline, retry and restore only the explicit selected cut after source loss. Check read-only pin pressure and independent foreground admission failures."),
         impl.file("pkg/host/archive_scratch_tests.blood", purpose = "Reject a different database before reclaiming interrupted verification scratch."),
         impl.file("pkg/host/selector_tests.blood", purpose = "Require local publication exclusion and durable selector visibility before reporting the restore point."),
@@ -104,7 +104,7 @@ impl.Bind(ref.invariant("restorable_root")) {
 impl.Bind(ref.invariant("safe_wake")) {
     verified_by = [
         impl.file("formal/quorum_tcp.py", purpose = "Start the release WAL listener on distinct addresses and recover independent member directories after process failure."),
-        impl.file("formal/ha_server.py", purpose = "Exercise majority SQL during a paused object write, failover, credential checks, stale leader fencing, offline restart, loss of all three disks and exact verified restore."),
+        impl.file("formal/ha_server.py", purpose = "Exercise majority SQL and a branch fork during paused object writes, failover, credential checks, stale leader fencing, offline restart, loss of all three disks and exact verified restore."),
         impl.file("formal/single_server.py", purpose = "Hold a WAL PUT during SQL commits, recover offline, retry and restore only the explicit selected cut after source loss. Check read-only pin pressure and independent foreground admission failures."),
         impl.file("formal/local_process.py", purpose = "Check local startup, single-writer exclusion, durable commit with one free descriptor, cancellation under connection pressure, ordinary connections after limit restoration, shutdown, stable storage and database identities across restart and damaged-store refusal through the release executable."),
         impl.file("pkg/host/restore_parent_tests.blood", purpose = "Refuse restore before staging if the parent of the destination cannot be synchronized."),

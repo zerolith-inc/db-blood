@@ -28,13 +28,17 @@ priv fn archive_command(restore: bool, path: str, database: types.DatabaseId, to
 // Only one pinned cut can exist. The SQL owner keeps the pin until the
 // worker returns, including shutdown during a transfer. Deliver the
 // preparation back to the owner before sending the conditional PUT.
-priv enum ArchiveWork { Prepare(host.Archive), Publish(host.Archive, host.AuthorizedArchive), Clean(host.Archive) }
+priv enum ArchiveWork { Replicate(branches.ReplicatedCut), Prepare(host.Archive), Publish(host.Archive, host.AuthorizedArchive), Clean(host.Archive) }
 priv enum ArchiveReply { Ready, Prepared(host.PreparedArchive), Published, Cleaned, Failed }
 
 priv fn transfer_archive(job: ArchiveWork, db: types.DatabaseId) -> ArchiveReply
     needs { std.sys.Fs, runtime.Objects, commit.Events }
     fails { std.sys.IoError, branches.Error, commit.Error } {
     match job {
+        .Replicate(cut) => {
+            host.publish_replica(db, cut)?
+            .Published
+        },
         .Prepare(pin) => {
             let prefix = "database-v2/${std.enc.hex_str(db.bytes)}"
             let expected: Option<[u8; 32]> = match host.selected(prefix, db)? {
@@ -66,7 +70,7 @@ priv fn archive_worker(work: std.sync.Channel<ArchiveWork>, replies: std.sync.Ch
     }
 }
 
-priv enum ArchivePhase { Idle, Transferring(host.Archive), Cleaning(host.Archive) }
+priv enum ArchivePhase { Idle, Replicating, Transferring(host.Archive), Cleaning(host.Archive) }
 
 priv struct ArchiveProgress {
     phase: ArchivePhase = .Idle,
@@ -77,18 +81,24 @@ priv struct ArchiveProgress {
 priv fn close_progress(move state: ArchiveProgress) needs { std.sys.Fs } {
     match state.phase {
         .Transferring(pin) | .Cleaning(pin) => { let _ = host.Archive.close(move pin) },
-        .Idle => (),
+        .Idle | .Replicating => (),
     }
 }
 
 // A failure keeps the entire local prefix and retries from the latest
 // durable cut. Commits during either worker phase coalesce into one pin.
 priv fn poll_archive(work: std.sync.Channel<ArchiveWork>, replies: std.sync.Channel<ArchiveReply>,
-    mut state: ArchiveProgress, engine: transactions.Engine)
+    mut state: ArchiveProgress, engine: transactions.Engine, replicated: bool)
     needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, commit.Events } fails { branches.Error } {
     let now = std.sys.Clock.now()
     if now < state.retry { return }
     let failed = false
+    if state.phase is .Replicating {
+        let .Ok(reply) = replies.try_recv() else { return }
+        state.phase = .Idle
+        failed = !(reply is .Published)
+        if failed { state.cursor = .None } else { commit.Events.archive_degraded(false) }
+    }
     if state.phase is .Transferring(pin) {
         let .Ok(reply) = replies.try_recv() else { return }
         if reply is .Prepared(prepared) {
@@ -116,6 +126,22 @@ priv fn poll_archive(work: std.sync.Channel<ArchiveWork>, replies: std.sync.Chan
         commit.Events.archive_degraded(true)
         state.retry = now + 1000000000
         std.sys.Stdio.eprintln("zerolith: archive degraded, retrying")
+        return
+    }
+    if replicated {
+        let result: Option<Option<branches.ReplicatedCut>> = try engine.replica_archive(state.cursor)
+        match result {
+            .Some(.None) => return,
+            .Some(.Some(cut)) => {
+                state.cursor = .Some(cut.cursor())
+                state.phase = .Replicating
+                let _ = work.send(.Replicate(move cut))
+            },
+            .None => {
+                commit.Events.archive_degraded(true)
+                state.retry = now + 1000000000
+            },
+        }
         return
     }
     let cursor = engine.archive_cursor()?
@@ -156,5 +182,18 @@ priv fn status_command(path: str, profile: host.Profile) -> u8
         0
     } catch {
         _ => { std.sys.Stdio.eprintln("zerolith: local durability status unavailable"); 1 },
+    }
+}
+
+priv fn external_status(database: types.DatabaseId) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, runtime.Objects } {
+    try {
+        let point = host.verified_external(database)?
+        let id = std.enc.hex_str(database.bytes)
+        let token = std.enc.hex_str(point.token)
+        std.sys.Stdio.write_out("profile=ha_s3 database=$id external=${point.point.position} token=$token\n")?
+        0
+    } catch {
+        _ => { std.sys.Stdio.eprintln("zerolith: external recovery point unavailable"); 1 },
     }
 }
