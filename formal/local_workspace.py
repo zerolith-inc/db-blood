@@ -694,6 +694,11 @@ def scoped_access(executable, root):
                                password=credential["password"], sslmode="disable", connect_timeout=4,
                                dbname=name or credential["target"]["dbname"], autocommit=True)
 
+    def refused_command(conn, statement):
+        # PQexec drains through EOF and loses the structured FATAL fields.
+        conn.pgconn.send_query(statement)
+        revoked(local["next_result"](conn, time.monotonic() + 4, "revoked credential"))
+
     def denied(credential, *names):
         for name in names:
             try:
@@ -716,17 +721,28 @@ def scoped_access(executable, root):
         check(api("GET", base + "/requests/" + grant["request_id"], 200), grant)
         a = issue(grant, "first")
         check(a["target"]["dbname"], left["target"]["dbname"])
-        denied(a, "main", "A", "B/staging", right["target"]["dbname"], "absent")
-        with connect(a, "A/staging") as pool:
+        denied(a, "main", "A", "B/staging", right["target"]["dbname"], "absent",
+               f"history:{left['id']}:{left['head']}")
+        # Hidden and absent paths must fail at the same point in negotiation.
+        def startup(name):
+            params = f"user\0{a['username']}\0database\0{name}\0\0".encode()
+            with socket.create_connection((local["HOST"], port), timeout=4) as sock:
+                sock.sendall(struct.pack("!II", 8 + len(params), 3 << 16) + params)
+                kind, length = struct.unpack("!cI", sock.recv(5, socket.MSG_WAITALL))
+                return kind, sock.recv(length - 4, socket.MSG_WAITALL)
+        check(startup("B/staging"), startup("absent"))
+        with closing(connect(a, "A/staging")) as pool:
             check(pool.execute(query).fetchall(), [(1, "base"), (2, "keep")])
             cli("branch", "protect", "A/staging")
+            check(pool.info.parameter_status("session_authorization"), "writer")
             pool.execute("UPDATE items SET label='private' WHERE id=1")
             cli("branch", "unprotect", "A/staging")
             pool.execute("BEGIN")
             pool.execute("DELETE FROM items")
             cli("access", "revoke", "--grant", str(grant["id"]))
-            revoked(pool.pgconn.exec_(b"COMMIT"))
+            refused_command(pool, b"COMMIT")
         denied(a, "A/staging")
+        api("POST", base + "/credentials", 404, dict(request_id="stale", grant_id=grant["id"], ttl_seconds=10))
         sql(port, "A/staging", query, "1|private\n2|keep\n")
         sql(port, "B/staging", query, "1|base\n2|keep\n")
         check(bool(cli("branch", "diff", "A", "A/staging")["changes"]["right"]), True)
@@ -734,13 +750,18 @@ def scoped_access(executable, root):
         check([(r["principal"], r["branch_id"], r["scope"]) for r in writes],
               [("dev", left["id"], left["parent_id"])])
         body = dict(request_id="grant-b", scope=dict(branch_id=right["id"]), principal="reviewer",
-                    rights=["connect", "read"], sql_role="reader")
+                    rights=["connect", "read", "write"], sql_role="reader")
         other = api("POST", base + "/grants", 201, body)
         b = issue(other, "second")
-        with connect(b) as conn:
+        with closing(connect(b)) as conn:
             check(conn.execute(query).fetchall(), [(1, "base"), (2, "keep")])
             check(conn.pgconn.exec_(b"DELETE FROM items").error_field(psycopg.pq.DiagnosticField.SQLSTATE), b"42501")
         denied(b, "A/staging", "main")
+        limited = cli("access", "grant", "--branch", "B/staging", "--principal", "limited", "--sql-role", "developer",
+                      "--rights", "connect,read")
+        with closing(connect(issue(limited, "limited"))) as conn:
+            for stmt in (b"DELETE FROM items", b"ALTER TABLE items ADD COLUMN extra text"):
+                check(conn.pgconn.exec_(stmt).error_field(psycopg.pq.DiagnosticField.SQLSTATE), b"42501")
         pin = cli("snapshot", "create", "saved", "--from", "B/staging")
         saved = cli("access", "grant", "--snapshot", str(pin["id"]), "--principal", "viewer",
                     "--sql-role", "reader", "--rights", "read")
@@ -748,12 +769,13 @@ def scoped_access(executable, root):
         check(snapshot["target"]["dbname"], f"snapshot:{pin['id']}:{pin['source_cut']}")
         request = dict(request_id="http", grant_id=other["id"], ttl_seconds=600)
         direct = api("POST", base + "/credentials", 201, request)
-        with connect(direct) as conn:
+        with closing(connect(direct)) as conn:
             check(conn.execute(query).fetchall(), [(1, "base"), (2, "keep")])
             api("DELETE", base + f"/credentials/{direct['id']}", 200, dict(request_id="undo"))
-            revoked(conn.pgconn.exec_(query.encode()))
+            refused_command(conn, query.encode())
         password = direct.pop("password")
         check(api("POST", base + "/credentials", 201, request), direct)
+        api("POST", base + "/credentials", 409, dict(request, ttl_seconds=601))
         check(api("GET", base + "/requests/http", 200), direct)
         for secret in (password, a["password"], b["password"], snapshot["password"]):
             check(all(secret.encode() not in path.read_bytes() for directory in (state, data)
@@ -761,18 +783,20 @@ def scoped_access(executable, root):
 
     with local["running"](executable, data, port):
         denied(a, "A/staging")
-        with connect(b) as conn:
+        denied(dict(direct, password=password), "B/staging")
+        check(cli("request", "show", "http"), direct)
+        with closing(connect(b)) as conn:
             check(conn.execute(query).fetchall(), [(1, "base"), (2, "keep")])
         short = issue(other, "short", 2)
-        with connect(short) as conn:
+        with closing(connect(short)) as conn:
             time.sleep(max(0, short["expires_at"] - time.time() + .1))
-            revoked(conn.pgconn.exec_(query.encode()))
+            refused_command(conn, query.encode())
         denied(short, "B/staging")
         cli("access", "revoke", "--credential", str(short["id"]))
         cli("branch", "drop", "B/staging")
         cli("branch", "create", "B/staging", "--from", "B")
         denied(b, "B/staging", right["target"]["dbname"])
-        with connect(snapshot) as conn:
+        with closing(connect(snapshot)) as conn:
             check(conn.execute(query).fetchall(), [(1, "base"), (2, "keep")])
         denied(snapshot, "B/staging")
 

@@ -93,7 +93,7 @@ impl.Bind(ref.invariant("protected_scope")) {
         impl.file("formal/BranchScope.lean", purpose = "Prove scoped lookup, immutable target checks and same-scope approval laws."),
         impl.file("formal/branch_scope.py", purpose = "Compare scoped observations and portable logical images in a bounded reference model with targeted faults.")
     ]
-    unverified = [impl.Gap { reason = "Exercise production authorization, metadata filtering, portable artifacts, pooled reuse and recovery on Blood. Reference models alone do not establish isolation." }]
+    unverified = [impl.Gap { reason = "Check restricted management metadata filtering, portable artifacts and failover beyond the local operator and PostgreSQL clients." }]
 }
 
 impl.Bind(ref.flow("protected_branch_cases")) {

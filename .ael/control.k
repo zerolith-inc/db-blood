@@ -82,7 +82,7 @@ ael.Operation(ref.component("control"), "inspect") {
 
 impl.Bind(ref.invariant("scope_binding")) {
     verified_by = [
-        impl.file("pkg/branches/grant_tests.blood", purpose = "Check typed grants and current rights before and after revocation, resource reuse, checkpoint and clock rollback."),
+        impl.file("pkg/branches/grant_tests.blood", purpose = "Check grant and credential decisions before and after revocation, resource reuse, checkpoint and clock rollback. Verify the SQL role bounds the grant and the earliest deadline wins."),
         impl.file("formal/local_workspace.py", purpose = "Use the private local operator socket and SCRAM SQL sessions to check explicit database scope, branch name and ID admission, stale sessions, main protection, expiry before commit and exactly one automatic retirement before the next independent edit. Reject ordinary startup on the cancellation reserve with 53300 across target spellings. On shutdown preserve a replacement file or socket. After restart check the secondary index in both parent and child."),
         impl.file("pkg/cli/client_tests.blood", purpose = "Scope CLI reads to the current database, distinguish branches and snapshots and encode opaque outcome IDs as path segments."),
         impl.file("pkg/executor/activity_tests.blood", purpose = "Read authorized SQL and lifecycle effects in database order across WAL replay and checkpoint, including expiry, name reuse, tied times, rollback, retention and clock regression. Does not test permission enforcement."),
@@ -112,7 +112,7 @@ impl.Bind(ref.invariant("scope_binding")) {
         impl.file("pkg/executor/owner_tests.blood", purpose = "Keep simultaneous and reopened engines distinct even when their local transaction numbers and branch IDs match."),
         impl.file("formal/AuthorityRetry.tla", purpose = "Stop at the end of the current fetch and reject the next one.")
     ]
-    unverified = [impl.Gap { reason = "Exercise actual SQL and API access across customer scopes, revocation, credential expiry, name reuse and recovery." }]
+    unverified = [impl.Gap { reason = "Exercise restricted management clients, remote TLS, grantee self-service and failover beyond the local operator API and scoped SQL sessions." }]
 }
 
 impl.Bind(ref.component("control")) {
