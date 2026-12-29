@@ -154,8 +154,8 @@ priv fn buffer_returning(mut data: Vec<Record>, move record: Record, sources: [u
 // Publish no prefix on a wait or error. Resume only the output once every
 // heap and index write has been staged successfully.
 priv fn return_rows(mut fetch: Fetch, table: catalog.Table, oid: u32, move sources: Vec<u64>,
-    move data: Vec<Record>, move command: str) -> Output fails { Diagnostic, catalog.Error } {
-    let fields = row_fields(table, oid, sources)
+    move data: Vec<Record>, move command: str, joined: Option<WriteJoin> = .None) -> Output fails { Diagnostic, catalog.Error } {
+    let fields = if joined is .Some(source) { source.fields.clone() } else { row_fields(table, oid, sources) }
     fetch = .{ limit: fetch.limit, formats: std.mem.replace(mut fetch.formats, []),
         sources: move sources, command: move command, data: move data }
     take_rows(mut fetch, fields)?
@@ -285,7 +285,8 @@ priv fn modify(mut e: transactions.Engine, tx: u64, now: u64, table: catalog.Tab
     let filter = stored_filter(table, predicate, at, mut params)?
     let action = if assignment.is_some() { "update" } else { "delete" }
     let candidates = records(mut e, tx, table, if excluded { .Never } else { filter }, plan.path, .Constant, access, action)?
-    let projection = returning_projection(table, returning, fetch)?
+    let projection = if joined is .Some(source) { Projection { width: source.returning.len(), sources: source.returning.clone() } }
+        else { returning_projection(table, returning, fetch)? }
     if !params.update_casts.is_empty() && candidates.is_empty() {
         command_started = true
         if projection.width == 0 { return .Command("UPDATE 0") }
@@ -320,8 +321,10 @@ priv fn modify(mut e: transactions.Engine, tx: u64, now: u64, table: catalog.Tab
             changes[changes.len()-1] = (pos, .Int4(n))
             if primary == .Some(pos) { replacement = .Some(.Int4(n)) }
         }
+        let matched = 0u64
         if joined is .Some(source) {
-            let .Some(cell) = join_match(source, candidate.values, table.columns[pos])? else { continue }
+            let .Some((i, cell)) = join_match(source, candidate.values, table.columns[pos])? else { continue }
+            matched = i
             if assignment.is_some() { changes[changes.len()-1] = (pos, cell) }
         }
         // Validate the projected tuple before attempting the physical update.
@@ -331,26 +334,31 @@ priv fn modify(mut e: transactions.Engine, tx: u64, now: u64, table: catalog.Tab
         let old = Record { id: candidate.id, values: catalog.decode_row(table, bytes)? }
         // Recheck the predicate against the latest locked row.
         if !accepts(filter, old.values) || !permits_row(access, old.values, action)? { continue }
-        if joined is .Some(source) && assignment.is_some() {
+        if joined is .Some(source) {
             if old.values != candidate.values {
-                let .Some(cell) = join_match(source, old.values, table.columns[pos])? else { continue }
-                changes[changes.len()-1] = (pos, cell)
+                let .Some((i, cell)) = join_match(source, old.values, table.columns[pos])? else { continue }
+                matched = i
+                if assignment.is_some() { changes[changes.len()-1] = (pos, cell) }
             }
-            if primary == .Some(pos) { replacement = .Some(changes[changes.len()-1].1.clone()) }
-        } else if joined is .Some(source) && old.values != candidate.values &&
-            join_match(source, old.values, table.columns[pos])?.is_none() { continue }
+            if assignment.is_some() && primary == .Some(pos) { replacement = .Some(changes[changes.len()-1].1.clone()) }
+        }
         if primary is .Some(i) && replacement != .Some(old.values[i].clone()) {
             parent_keys.push((old.values[i].clone(), replacement.clone()))
         }
-        if assignment.is_none() {
+        let returned = if assignment.is_none() {
             e.record_row(tx, logical_record(object, table, old.id, .Delete, old.values, [])?.len())?
             e.stage(tx, .{ key, value: .None })?
             index_row(mut e, tx, table, plan.writes, old, false, .None)?
-            buffer_returning(mut data, move old, projection.sources)?
+            move old
         } else {
-            let updated = replace_row(mut e, tx, table, plan.writes, object, old, changes, mut refs, access)?
-            buffer_returning(mut data, move updated, projection.sources)?
+            replace_row(mut e, tx, table, plan.writes, object, old, changes, mut refs, access)?
         }
+        if joined is .Some(source) && projection.width != 0 {
+            for cell in source.rows[matched] {
+                returned.values.push(if cell is .Some(text) { .Text(text.clone()) } else { .Null })
+            }
+        }
+        buffer_returning(mut data, move returned, projection.sources)?
         count += 1
     }
     // Parent actions must also follow the last row's unique checks.
@@ -359,7 +367,7 @@ priv fn modify(mut e: transactions.Engine, tx: u64, now: u64, table: catalog.Tab
     }
     if projection.width != 0 {
         return return_rows(mut fetch, table, if origins { object.oid } else { 0u32 }, move projection.sources, move data,
-            if assignment.is_some() { "UPDATE" } else { "DELETE" })?
+            if assignment.is_some() { "UPDATE" } else { "DELETE" }, joined)?
     }
     if assignment.is_some() { .Command("UPDATE ${count}") } else { .Command("DELETE ${count}") }
 }

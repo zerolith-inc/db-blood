@@ -5,6 +5,7 @@ namespace executor
 priv struct WriteJoin {
     data: CatalogData, columns: Vec<CatalogColumn>, rows: Vec<Vec<Option<str>>>,
     predicate: Scalar, assignment: Option<Scalar>,
+    returning: Vec<u64> = [], fields: Vec<Field> = [],
 }
 
 priv fn write_join(mut e: transactions.Engine, s: Session, node: std.json.Value, table: catalog.Table,
@@ -48,20 +49,56 @@ priv fn write_join(mut e: transactions.Engine, s: Session, node: std.json.Value,
 }
 
 priv fn join_match(source: WriteJoin, target: [keys.Value], field: catalog.Field)
-    -> Option<keys.Value> fails { Diagnostic } {
+    -> Option<(u64, keys.Value)> fails { Diagnostic } {
     let row = scalar_row(target)
     try {
-        for other in source.rows {
+        for i in 0..source.rows.len() {
+            let other = source.rows[i]
             row.truncate(target.len())
             for cell in other { row.push(cell.clone()) }
             if catalog_eval(source.data, source.columns, row, source.predicate)? != .Some("t") { continue }
-            let .Some(expr) = source.assignment else { return .Some(.Null) }
-            let .Some(value) = catalog_eval(source.data, source.columns, row, expr)? else { return .Some(.Null) }
-            return .Some(bounded(field.kind, convert(field.kind, .String(value), expr.position)?)?)
+            let .Some(expr) = source.assignment else { return .Some((i, .Null)) }
+            let .Some(value) = catalog_eval(source.data, source.columns, row, expr)? else { return .Some((i, .Null)) }
+            return .Some((i, bounded(field.kind, convert(field.kind, .String(value), expr.position)?)?))
         }
         .None
     } catch {
         NotFound {} => fail Diagnostic { code: "0A000" },
         _ => ?,
+    }
+}
+
+// RETURNING * includes the selected source row. A qualified star expands
+// only that range. Bind against the same aliases as the join predicate.
+priv fn join_returning(mut join: WriteJoin, table: catalog.Table, oid: u32, targets: [parser.ResultTarget])
+    fails { Diagnostic } {
+    for target in targets {
+        let start = join.returning.len()
+        let pos = 0i32
+        for i in 0..join.columns.len() {
+            let column = join.columns[i]
+            match target {
+                .Star => {},
+                .AllOf(scope, position) => {
+                    pos = position
+                    if scope.table != column.alias { continue }
+                    if !scope.schema.is_empty() { check_scope(table.name, false, scope, position)? }
+                },
+                .Column(input) => {
+                    pos = input.position
+                    if column.field.name != input.name { continue }
+                    if !input.qualifier.table.is_empty() && input.qualifier.table != column.alias { continue }
+                    if !input.qualifier.schema.is_empty() { check_scope(table.name, false, input.qualifier, pos)? }
+                    if join.returning.len() != start { fail Diagnostic { code: "42702", position: pos } }
+                },
+            }
+            let field = if i < table.columns.len() { row_fields(table, oid, [i])[0].clone() } else { column.field.clone() }
+            join.fields.push(move field)
+            join.returning.push(i)
+            if join.returning.len() > 1664 { fail Diagnostic { code: "54011" } }
+        }
+        if start == join.returning.len() {
+            fail Diagnostic { code: if target is .Column(_) { "42703" } else { "42P01" }, position: pos }
+        }
     }
 }
