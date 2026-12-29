@@ -334,7 +334,7 @@ def reject_other_rules():
         shutil.copyfile(ROOT / "negative/returning_size.blood.in", executor / "returning_size_tests.blood")
         result = run("blood", "test", "--json", "--engine", "native", "-k", "scaled RETURNING")
         report = json.loads(result.stdout)
-        if result.returncode or report["picked"] != 3 or report["passed"] != 3:
+        if result.returncode or report["picked"] != 4 or report["passed"] != 4:
             raise AssertionError(result)
         print("Blood checked scaled RETURNING tuple and DataRow bounds")
 

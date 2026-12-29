@@ -153,20 +153,21 @@ priv fn wide_returning(table: catalog.Table, projection: Projection) -> Output {
     .WideReturning(.{ width: projection.width, fields: row_fields(table, 0, projection.sources) })
 }
 
-priv fn returning_sources(table: catalog.Table, targets: [parser.ResultTarget]) -> Projection fails { Diagnostic } {
+priv fn result_sources(table: catalog.Table, targets: [parser.ResultTarget], select: bool = false) -> Projection fails { Diagnostic } {
     let stars = 0u64
     for target in targets {
         if target is .Star { stars += 1 }
     }
     let width = targets.len() - stars + stars * table.columns.len()
     let result = Projection { width }
-    let wide = width > std.i16.MAX.to_u64()
+    let limit = if select { 1664u64 } else { std.i16.MAX.to_u64() }
+    let wide = width > limit
     let seen = Vec.filled(if wide && stars == 0 { table.columns.len() } else { 0u64 }, false)
     for target in targets {
         match target {
             .Star => {
-                // Empty sources select the whole row once in wide_returning.
-                if !wide {
+                // A wide projection needs just one copy of the ordered columns.
+                if !wide || result.sources.is_empty() {
                     for pos in 0..table.columns.len() { result.sources.push(pos) }
                 }
             },
@@ -184,6 +185,20 @@ priv fn returning_sources(table: catalog.Table, targets: [parser.ResultTarget]) 
     result
 }
 
+// Resolve the same source positions for Describe and execution. Even after
+// exceeding the width limit, finish name resolution before reporting 54011.
+priv fn analyze_select(table: catalog.Table, targets: [parser.ResultTarget], predicate: Option<parser.Equality>,
+    order: Option<str>, at: parser.Locations, mut params: Parameters) -> (Projection, Filter, SortKey) fails { Diagnostic } {
+    let projection = result_sources(table, targets, true)?
+    let filter = analyze_filter(table, predicate, at, mut params)?
+    let sort = analyze_order(table, order, at)?
+    if at.lock_error is .Some((code, position)) { fail Diagnostic { code: code.clone(), position } }
+    // PostgreSQL adds a hidden result entry for an omitted ORDER BY key.
+    let hidden = order.is_some() && !(sort is .Column(pos) && projection.sources.contains(pos))
+    if projection.width > 1664 || (projection.width == 1664 && hidden) { fail Diagnostic { code: "54011" } }
+    (projection, filter, sort)
+}
+
 priv fn resolve_operands(table: catalog.Table, stmt: parser.Statement, at: parser.Locations,
     phase: Phase, mut params: Parameters, read_only_command: bool = false) -> (Option<Filter>, Projection) fails { Diagnostic } {
     // Fold numeric assignments and int8-to-oid casts only after resolving
@@ -194,7 +209,7 @@ priv fn resolve_operands(table: catalog.Table, stmt: parser.Statement, at: parse
     match stmt {
         .Insert { rows, returning, .. } => {
             if resolve_values(table, rows, at, mut params)?.is_none() { overflow = true }
-            projection = returning_sources(table, returning)?
+            projection = result_sources(table, returning)?
         },
         .Update { column: field, value, predicate, .. } => {
             if read_only_command { overflow = analyze_filter(table, predicate, at, mut params)? is .OidOverflow }
@@ -206,11 +221,11 @@ priv fn resolve_operands(table: catalog.Table, stmt: parser.Statement, at: parse
             if read_only_command { overflow = analyze_filter(table, predicate, at, mut params)? is .OidOverflow }
             else { selected = .Some(.Rows(stored_filter(table, predicate, at, mut params)?)) }
         },
-        .Select { predicate, order, .. } => {
-            selected = .Some(analyze_filter(table, predicate, at, mut params)?)
-            overflow = selected is .Some(.OidOverflow)
-            let _ = analyze_order(table, order, at)?
-            if at.lock_error is .Some((code, position)) { fail Diagnostic { code: code.clone(), position } }
+        .Select { targets, predicate, order, .. } => {
+            let (positions, filter, _) = analyze_select(table, targets, predicate, order, at, mut params)?
+            projection = move positions
+            overflow = filter is .OidOverflow
+            selected = .Some(move filter)
         },
         _ => {},
     }
