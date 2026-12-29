@@ -46,6 +46,7 @@ ael.Operation(ref.component("commit"), "failover") {
 
 impl.Bind(ref.invariant("quorum_authority")) {
     verified_by = [
+        impl.file("formal/quorum_tcp.py", purpose = "Require psql to receive no successful result on the isolated or superseded SQL leader."),
         impl.file("formal/quorum_rejections.py", purpose = "Refuse foreign, obsolete and duplicate voters before promising and keep both existing majorities readable."),
         impl.file("quorumcheck.blood", purpose = "Use retained access for a fresh lookup before any other admission and contrast it with the original immutable reader. Exercise row lock retries."),
         impl.file("formal/quorum_sql.py", purpose = "Isolate the old leader before a direct live read, head, conflict lookup or wait retry. Deny fresh SQL and a staged COMMIT while the peer is unreachable after another pair has published a new value."),
