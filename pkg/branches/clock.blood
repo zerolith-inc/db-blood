@@ -59,7 +59,7 @@ priv fn Database.save_clock(mut db: Database, tag: str, now: u64)
 }
 
 @derive(Copy)
-priv enum AccessView { Unbound, Dispatch, History(u64, bool) }
+priv enum AccessView { Unbound, Dispatch(u64), History(u64, bool) }
 
 // A dispatch uses the same branch for its catalog lookups, lock checks
 // and validation. An admission cannot follow a database across reopen.
@@ -86,7 +86,7 @@ pub fn Access.reader(access: Access) -> Option<u64> {
 }
 pub fn Access.target(access: Access) -> u64 { access.target }
 
-pub fn Database.readmit(mut db: Database, access: Access, now: u64) -> Access
+pub fn Database.readmit(mut db: Database, access: Access, now: u64, reader: Option<u64> = .None) -> Access
     needs { std.sys.Fs, commit.Events } fails { Error } {
     if access.instance != db.instance { fail .Invalid }
     db.observe(now)?
@@ -94,8 +94,7 @@ pub fn Database.readmit(mut db: Database, access: Access, now: u64) -> Access
     next.at = .Some(now)
     next.live_generation = db.live_generation
     let _ = resolve_access(db, next)?
-    if next.reader().is_none() { next.view = .Dispatch }
-    next
+    dispatch(mut db, next, reader)?
 }
 
 pub fn Database.finish_history(mut db: Database, access: Access) fails { Error } {
@@ -126,7 +125,7 @@ pub fn Database.admit(mut db: Database, branch: u64, now: u64) -> Access
     // A standalone branch handle carries no statement cut. Only statement
     // dispatch or resumption may authorize a group of row operations.
     let access = db.readmit(.{ instance: db.instance, target: branch, at: .None }, now)?
-    access.suspend()
+    db.suspend(mut access)
     access
 }
 
@@ -157,19 +156,43 @@ pub fn Database.current(mut db: Database, access: Access) -> u64 needs { std.sys
 // fixes scan visibility separately, including across a lock wait.
 pub fn Database.admitted_cut(db: Database, access: Access) -> u64 fails { Error } {
     let cut = resolve_access(db, access)?
-    if db.journal is .Remote(_, _, _) && access.view is .Unbound { fail .Unavailable }
+    if db.journal is .Remote(_, _, _) && access.reader().is_none() {
+        let .Dispatch(id) = access.view else { fail .Unavailable }
+        for active in db.dispatches {
+            if active.id == id { return cut }
+        }
+        fail .Unavailable
+    }
     cut
 }
 
-pub fn Access.suspend(mut access: Access) {
-    if access.view is .Dispatch { access.view = .Unbound }
+// A statement can outlive a change of head, but its copies must stop
+// working when the reader closes or execution suspends. A fixed reader
+// gets a new dispatch on each use. Commit validation has no scan reader.
+priv struct Dispatch { id: u64, reader: u64 }
+
+priv fn dispatch(mut db: Database, access: Access, reader: Option<u64>) -> Access fails { Error } {
+    if access.reader().is_some() || !(db.journal is .Remote(_, _, _)) { return access }
+    let id = std.sync.next_unique_id()
+    if reader is .Some(r) {
+        if r != 0 { let _ = db.cut(r)? }
+        db.dispatches.push(.{ id, reader: r })
+    }
+    Access { view: .Dispatch(id), ..access }
 }
 
-pub fn Database.resume_access(mut db: Database, access: Access) -> Access needs { std.sys.Fs } fails { Error } {
-    let next = access
+pub fn Database.suspend(mut db: Database, mut access: Access) {
+    if access.view is .Dispatch(id) {
+        db.dispatches.retain { active => active.id != id }
+        access.view = .Unbound
+    }
+}
+
+pub fn Database.resume_access(mut db: Database, access: Access, reader: u64) -> Access needs { std.sys.Fs } fails { Error } {
     let _ = db.current(access)?
-    if next.reader().is_none() { next.view = .Dispatch }
-    next
+    let next = access
+    db.suspend(mut next)
+    dispatch(mut db, next, .Some(reader))?
 }
 
 pub fn Database.check_live(mut db: Database, branch: u64, now: u64) -> u64
