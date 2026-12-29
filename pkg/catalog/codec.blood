@@ -416,10 +416,17 @@ pub fn decode(data: Vec<u8>) -> Table fails { Error } {
 
 priv fn array_field(col: Field) -> bool { element_type(col.stored_oid.to_u64()) != 0 }
 
-// Packed array elements use NUL separators, which tuple keys exclude.
-priv fn tuple_cell(field: Field, value: keys.Value) -> keys.Value {
-    if array_field(field) && value is .Text(raw) { return .Text(std.json.encode(raw)) }
-    value.clone()
+// Int2 is a row-only kind. SQL smallint columns still use Int4 with
+// stored_oid 21, and the schema and index tag sets remain unchanged.
+priv fn row_tag(kind: keys.Kind) -> u8 fails { Error } {
+    if kind == .Int2 { return 7 }
+    kind_tag(kind)?
+}
+
+priv fn put_variable(mut out: Vec<u8>, data: [u8]) fails { Error } {
+    if data.len > std.u32.MAX.to_u64() { fail .Invalid }
+    out.push_u32_be(data.len.to_u32())
+    out.push_bytes(data)
 }
 
 // Store the arity and kinds at write time. A short payload is corruption,
@@ -432,16 +439,24 @@ priv fn encode_fields(fields: [Field], values: [keys.Value]) -> Vec<u8> fails { 
     let out: Vec<u8> = []
     out.push_str("ZCR1")
     out.push_u64_be(fields.len())
-    let columns: Vec<keys.Column> = []
-    for field in fields {
-        out.push(kind_tag(field.kind)?)
-        columns.push(.{ kind: field.kind })
-    }
     if values.len() != fields.len() { fail .Invalid }
-    let encoded: Vec<keys.Value> = []
-    for i in 0..values.len { encoded.push(tuple_cell(fields[i], values[i])) }
-    let .Ok(payload) = try keys.encode(columns, encoded) else { fail .Invalid }
-    out.push_bytes(payload)
+    for field in fields { out.push(row_tag(field.kind)?) }
+    for i in 0..values.len {
+        if values[i] is .Null { out.push(0); continue }
+        out.push(1)
+        let kind = fields[i].kind
+        match values[i] {
+            .Int2(n) if kind == .Int2 => out.push_u16_be(n.to_u16()),
+            .Int4(n) if kind == .Int4 => out.push_u32_be(n.to_u32()),
+            .Bigint(n) if kind == .Bigint => out.push_u64_be(n.to_u64()),
+            .Bytea(bytes) if kind == .Bytea => put_variable(mut out, bytes)?,
+            .Text(s) if kind == .TextC || kind is .Varchar(_) || kind == .Boolean => {
+                if !array_field(fields[i]) && s.contains("\0") { fail .Invalid }
+                put_variable(mut out, s)?
+            },
+            _ => fail .Invalid,
+        }
+    }
     out
 }
 
@@ -458,26 +473,37 @@ pub fn decode_canonical_row(table: Table, data: Vec<u8>) -> (Vec<keys.Value>, u6
     (values, count)
 }
 
+priv fn read_cell(mut r: std.bytes.Reader, field: Field) -> keys.Value fails { Error } {
+    let tag = r.u8() ?? fail Error.Corrupt
+    if tag == 0 { return .Null }
+    if tag != 1 { fail .Corrupt }
+    match field.kind {
+        .Int2 => .Int2((r.u16_be() ?? fail Error.Corrupt).to_i16()),
+        .Int4 => .Int4((r.u32_be() ?? fail Error.Corrupt).to_i32()),
+        .Bigint => .Bigint((r.u64_be() ?? fail Error.Corrupt).to_i64()),
+        .Bytea | .TextC | .Varchar(_) | .Boolean => {
+            let n = r.u32_be() ?? fail Error.Corrupt
+            let bytes = r.take(n.to_u64()) ?? fail Error.Corrupt
+            if field.kind == .Bytea { return .Bytea(bytes.to_vec()) }
+            let .Ok(s) = try std.text.from_utf8_slice(bytes) else { fail .Corrupt }
+            if !array_field(field) && s.contains("\0") { fail .Corrupt }
+            .Text(s)
+        },
+    }
+}
+
 priv fn decode_tuple(table: Table, data: Vec<u8>) -> (Vec<keys.Value>, u64) fails { Error } {
     let r = std.bytes.Reader.new(data)
     let .Some(magic) = r.take(4) else { fail .Corrupt }
     if !std.bytes.eq(magic, "ZCR1") { fail .Corrupt }
     let .Some(count) = r.u64_be() else { fail .Corrupt }
     if count > table.columns.len() { fail .Corrupt }
-    let columns: Vec<keys.Column> = []
     for i in 0..count {
-        let .Some(tag) = r.u8() else { fail .Corrupt }
-        let kind = read_kind(tag)?
-        if kind_tag(kind)? != kind_tag(table.columns[i].kind)? { fail .Corrupt }
-        columns.push(.{ kind })
+        if r.u8() != .Some(row_tag(table.columns[i].kind)?) { fail .Corrupt }
     }
-    let .Ok(row) = try keys.decode(columns, data[r.pos()..]) else { fail .Corrupt }
-    if row.size != r.remaining() { fail .Corrupt }
-    for i in 0..count {
-        if array_field(table.columns[i]) && row.values[i] is .Text(raw) {
-            row.values[i] = .Text(std.json.decode<str>(raw) ?? fail Error.Corrupt)
-        }
-    }
-    for _ in count..table.columns.len() { row.values.push(.Null) }
-    (row.values, count)
+    let values: Vec<keys.Value> = []
+    for i in 0..count { values.push(read_cell(mut r, table.columns[i])?) }
+    if !r.is_empty() { fail .Corrupt }
+    for _ in count..table.columns.len() { values.push(.Null) }
+    (values, count)
 }
