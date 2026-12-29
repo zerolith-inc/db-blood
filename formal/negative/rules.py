@@ -217,9 +217,9 @@ def reject_other_rules():
     with tempfile.TemporaryDirectory() as directory:
         tmp = Path(directory)
 
-        def run(*args):
+        def run(*args, timeout=60):
             return subprocess.run(args, cwd=tmp, text=True, stdout=subprocess.PIPE,
-                                  stderr=subprocess.STDOUT, timeout=60)
+                                  stderr=subprocess.STDOUT, timeout=timeout)
 
         # Retaining only positive entries loses the tombstone proof obligation.
         (tmp / "RetainedIndex.lean").write_text(mutate(
@@ -256,7 +256,9 @@ def reject_other_rules():
                 shutil.copyfile(src, target)
         (tmp / "visibility.blood").write_text(mutate(
             "../visibility.blood", ".Delete => .None", ".Delete => base"))
-        result = run("blood", "test", "--json", "--engine", "native", "--skip-tag", "generated,simulation")
+        # A clean native build plus the full suite can exceed one minute on shared runners.
+        result = run("blood", "test", "--json", "--engine", "native", "--skip-tag",
+                     "generated,simulation", timeout=180)
         report = json.loads(result.stdout)
         if result.returncode != 1 or report["failed"] != 1 or not any(
             c["name"].endswith(".a deletion masks the inherited row")
