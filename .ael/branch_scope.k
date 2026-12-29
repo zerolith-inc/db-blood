@@ -102,6 +102,7 @@ impl.Bind(ref.decision("standalone_identity")) {
     verified_by = [
         impl.file("pkg/host/admission_tests.blood", purpose = "Keep the local data directory and identity consistent with the opened database before acknowledging changes."),
         impl.file("pkg/commit/recovery_admission_tests.blood", purpose = "Inject legacy names and changed selectors or runs during journal recovery. Preserve WAL and head before repair or promotion and recover the complete frame on retry."),
+        impl.file("pkg/commit/receipt_admission_tests.blood", purpose = "Preserve a legacy command under a staged receipt name before collecting an unselected log. Permit a genuine interrupted receipt on retry."),
         impl.file("append_selection_tests.blood", purpose = "Refuse detached generation and WAL names, changed selectors, stale heads and foreign heads before journal appends, including expiry writes during a checkpoint."),
         impl.file("checkpoint_files_tests.blood", purpose = "On native disk, refuse replaced log directories, renamed WALs and mixed log files before staging or collecting a checkpoint.")
     ]
