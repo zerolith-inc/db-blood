@@ -312,9 +312,9 @@ priv fn check_namespace(selection: Selection, scope: types.Snapshot, wal_changed
     -> Option<Lineage> needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     let current = std.sys.Fs.read_regular_bounded_nofollow("${selection.root}/current.v3", selection.selector.len())?
     if !std.bytes.eq(current.view_of(), selection.selector.view_of()) { fail Error.Corrupt }
-    check_entries(selection.root, selection.owner, selection.generation, selection.runs, wal_changed)?
-    let receipt = check_log_names(selection.dir, scope.database, .Active(scope.branch),
-        .Some(std.crypto.sha256(selection.selector.view_of())))?
+    let identity = std.crypto.sha256(selection.selector.view_of())
+    check_entries(selection.root, selection.owner, selection.generation, identity, selection.runs, wal_changed)?
+    let receipt = check_log_names(selection.dir, scope.database, .Active(scope.branch), .Some(identity))?
     check_caller(selection)?
     receipt
 }
@@ -386,22 +386,20 @@ priv fn check_root(root: str, selected: Manifest, writer: Manifest, store: Store
 }
 
 priv fn check_switch(journal: Journal, selected: Manifest, next: Manifest, fresh: Store,
-                     digest: [u8; 32], carried: Option<(Lineage, [u8; 32])>, cut: Option<Cutover>, first: bool = false)
+                     digest: [u8; 32], prior: Option<Lineage>, cut: Option<Cutover>, first: bool = false)
     needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     if check_root(journal.root, selected, journal.manifest, journal.store, first)? != digest { fail Error.Corrupt }
     let _ = check_dependencies(journal.root, next, fresh)?
     let dir = "${journal.root}/log2-${next.generation}"
-    let identity = manifest_digest(next, fresh.head.snapshot.database)
     let database = fresh.head.snapshot.database
-    if load_cutover(journal.root, database, next)? != cut { fail Error.Corrupt }
-    let prior = load_lineage(journal.store.root, manifest_digest(journal.manifest, database),
-        journal.store.log, journal.store.head.end)?
-    let installed = load_lineage(dir, identity, fresh.log, 0)?
-    if carried is .Some((expected, original)) {
-        if installed != .Some(expected) || receipt_identity(prior ?? fail Error.Corrupt)? != original {
-            fail Error.Corrupt
-        }
-    } else if prior.is_some() || installed.is_some() { fail Error.Corrupt }
+    let identity = manifest_digest(next, database)
+    if load_cutover(journal.root, database, next)? != cut ||
+        load_lineage(journal.store.root, manifest_digest(journal.manifest, database),
+            journal.store.log, journal.store.head.end)? != prior { fail Error.Corrupt }
+    let expected: Option<Lineage> = if prior is .Some(data) {
+        .Some(Lineage { origin: .Some((identity, 0, std.crypto.sha256([]))), ..data })
+    } else { .None }
+    if load_lineage(dir, identity, fresh.log, 0)? != expected { fail Error.Corrupt }
 }
 
 // The caller includes every retained dependency in blocks. A failed switch
@@ -427,6 +425,15 @@ priv fn Journal.install(mut journal: Journal, input: Vec<Vec<u8>>, first: bool, 
     journal.initial_member = .None
     let root = journal.root.clone()
     let digest = check_root(root, journal.manifest, journal.manifest, journal.store, first)?
+    // Only the current WAL can validate a temporary receipt from an
+    // interrupted publication. Do not let it become a retired receipt.
+    let previous = manifest_digest(journal.manifest, scope.database)
+    let prior = check_log_names(journal.store.root, scope.database, .Active(scope.branch), .Some(previous), true)?
+    let held = journal.held_cut()?
+    if held.is_none() && std.sys.Fs.exists("$root/.archive-v2")? {
+        if !journal.retry_pin.load(.Acquire) { fail Error.Corrupt }
+        discard_archive(root, scope.database)?
+    }
     let history = checkpoint_history(journal, digest, blocks)
     let next = stage_manifest(journal.manifest, root, blocks, history)?
     let path = "$root/log2-${next.generation}"
@@ -434,26 +441,29 @@ priv fn Journal.install(mut journal: Journal, input: Vec<Vec<u8>>, first: bool, 
     let fresh = Store.open(path, .Create, scope.database, log_id(next, scope.database))?
     errdefer Store.close(move fresh)
     fresh.bind(selection.caller, selection.configured, selection.locked, root, next, owner)?
-    let carried = carry_lineage(journal, next, path)?
-    let held = journal.held_cut()?
-    let cut: Option<Cutover> = if carried.is_some() || held.is_some() {
+    let identity = manifest_digest(next, scope.database)
+    let cut: Option<Cutover> = if prior.is_some() || held.is_some() {
         let proof = Cutover {
-            prior: manifest_digest(journal.manifest, scope.database),
-            selected: manifest_digest(next, scope.database),
+            prior: previous, selected: identity,
             end: journal.store.head.end, wal: digest,
-            receipt: if carried is .Some((_, prior)) { prior } else { [0; 32] },
+            receipt: if prior is .Some(data) { receipt_identity(data)? } else { [0; 32] },
             pin: held ?? ([0; 32], [0; 32], [0; 32]),
         }
+        // Even a stopped carry has its manifest binding before the
+        // temporary selector exists. Neither file selects a generation.
         save_cutover(path, scope.database, next.generation, proof)?
+        if prior is .Some(data) {
+            save_lineage(path, identity, 0, std.crypto.sha256([]), data.base, data.candidate, data.pending)?
+        }
         .Some(proof)
     } else { .None }
     std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root))?
     try {
         Events.reached("sealed")?
-        check_switch(journal, journal.manifest, next, fresh, digest, carried, cut, first)?
+        check_switch(journal, journal.manifest, next, fresh, digest, prior, cut, first)?
         publish_manifest(next, root, scope.database)?
         Events.reached("switched")?
-        check_switch(journal, next, next, fresh, digest, carried, cut)?
+        check_switch(journal, next, next, fresh, digest, prior, cut)?
         collect(root, next)?
     } catch { _ => fail Error.Unknown }
     let previous = std.mem.replace(mut journal.store, move fresh)
@@ -598,7 +608,7 @@ pub fn Journal.pin_archive(journal: Journal) -> ArchiveCut
 
 // Only the same open owner can install the worker's verified receipt.
 // Rotation has already folded the pinned WAL into the new manifest history,
-// just as if carry_lineage had run after the worker prepared its proof.
+// just as if rotation had carried the worker's proof.
 pub fn Journal.record_archive(journal: Journal, cut: ArchiveCut, proof: Lineage)
     needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     let scope = journal.check()?
