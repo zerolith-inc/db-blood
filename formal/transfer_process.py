@@ -53,9 +53,8 @@ def methods(dsn):
     check("reference methods", [], sorted(set(METHODS) - set(discovered)))
     log = StringIO()
     result = unittest.TextTestRunner(stream=log, verbosity=2).run(suite)
-    check(log.getvalue(), (len(discovered), 0, 0, 0, True),
-          (result.testsRun, len(result.skipped), len(result.expectedFailures),
-           len(result.unexpectedSuccesses), result.wasSuccessful()))
+    check(log.getvalue(), (len(discovered), 0, 0, True),
+          (result.testsRun, len(result.skipped), len(result.expectedFailures), result.wasSuccessful()))
     return len(discovered)
 
 
