@@ -1,21 +1,29 @@
 namespace replication
 
-// Trusted lockstep pipe. The caller owns both descriptors for the entire
-// lifetime of the member. Only one request may be outstanding at a time.
+// The caller owns pipe descriptors for the lifetime of the peer. TCP
+// connections are scoped to a single exchange on the configured member.
 @derive(Copy)
-pub struct Peer { priv input: i32, priv output: i32 }
+priv enum Channel { Pipe(i32, i32), Tcp(std.sys.SocketAddr, u8) }
 
-// On Linux the live provider waits for kernel initialization. The device
-// used by subsequent journal probes can also be read during early boot.
+@derive(Copy)
+pub struct Peer { priv channel: Channel }
+
 pub fn Peer.new(input: i32, output: i32) -> Peer needs { std.sys.Random } fails { commit.Error } {
+    init_entropy()?
+    Peer { channel: .Pipe(input, output) }
+}
+
+// The live provider waits for kernel initialization. Subsequent journal
+// probes use descriptor I/O which is also available during early boot.
+priv fn init_entropy() needs { std.sys.Random } fails { commit.Error } {
     let .Ok(sample) = try std.sys.Random.bytes(1) else { fail commit.Error.Unavailable }
     if sample.len() != 1 { fail commit.Error.Unavailable }
-    Peer { input, output }
 }
 
 pub fn Peer.receive(pipe: Peer, invalid_utf8: commit.Error) -> str
     needs { std.sys.Fs } fails { std.sys.IoError, commit.Error } {
-    let input = std.os.from_raw(pipe.input)
+    let .Pipe(raw, _) = pipe.channel else { fail commit.Error.Invalid }
+    let input = std.os.from_raw(raw)
     defer { let _ = std.os.into_raw(move input) }
     let buf = std.bytes.Bytes.new()
     // A vote contains the full accepted prefix and may exceed PIPE_BUF.
@@ -29,16 +37,22 @@ pub fn Peer.receive(pipe: Peer, invalid_utf8: commit.Error) -> str
 }
 
 pub fn Peer.send(pipe: Peer, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let output = std.os.from_raw(pipe.output)
+    let .Pipe(_, raw) = pipe.channel else { fail offline() }
+    let output = std.os.from_raw(raw)
     defer { let _ = std.os.into_raw(move output) }
     std.sys.Fs.write_all(output, std.bytes.of_str("$line\n"))?
 }
 
 priv fn exchange<T: std.Json>(pipe: Peer, message: str, publishing: bool = false, decision: bool = false) -> T
-    needs { std.sys.Fs } fails { std.sys.IoError, commit.Error } {
-    pipe.send(message)?
+    needs { std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error } {
     let lost = if publishing { commit.Error.Unknown } else { commit.Error.Unavailable }
-    let line = pipe.receive(lost)?
+    let line = if pipe.channel is .Tcp(address, target) {
+        let .Ok(response) = try commit.Events.exchange(address, "$target $message", decision) else { fail lost }
+        response
+    } else {
+        pipe.send(message)?
+        pipe.receive(lost)?
+    }
     if decision && line == "io-loss" { fail std.sys.IoError { kind: .Invalid, path: "peer" } }
     if line == "unknown" { fail commit.Error.Unknown }
     if line == "unavailable" { fail commit.Error.Unavailable }
@@ -47,21 +61,25 @@ priv fn exchange<T: std.Json>(pipe: Peer, message: str, publishing: bool = false
     reply
 }
 
-pub fn Peer.probe(peer: Peer, challenge: str) -> Vote needs { std.sys.Fs } fails { std.sys.IoError, commit.Error } {
-    exchange<Vote>(peer, "probe $challenge")?
+pub fn Peer.probe(peer: Peer, challenge: str) -> Vote needs { std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error } {
+    let result = exchange<Vote>(peer, "probe $challenge")?
+    if peer.channel is .Tcp(_, target) {
+        if result.id != target { fail commit.Error.Unavailable }
+    }
+    move result
 }
 
-pub fn Peer.decide(peer: Peer, request: Request) -> Decision needs { std.sys.Fs } fails { std.sys.IoError, commit.Error } {
+pub fn Peer.decide(peer: Peer, request: Request) -> Decision needs { std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error } {
     exchange<Decision>(peer, "decide ${std.json.encode(request)}", request.publish, true)?
 }
 
 priv fn request_promise(pipe: Peer, request: PromiseRequest) -> Vote
-    needs { std.sys.Fs } fails { std.sys.IoError, commit.Error } {
+    needs { std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error } {
     exchange<Vote>(pipe, "promise ${std.json.encode(request)}")?
 }
 
 pub fn Peer.follow(pipe: Peer, leader: Replica) -> Vote
-    needs { std.sys.Fs } fails { std.sys.IoError, commit.Error } {
+    needs { std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error } {
     let vote = leader.vote("")?
     exchange<Vote>(pipe, "follow ${std.json.encode(vote)}")?
 }

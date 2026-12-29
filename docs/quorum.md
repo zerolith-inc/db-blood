@@ -204,3 +204,42 @@ Run `nix develop -c tools/verify quorum` for the [SQL relay](../formal/quorum_sq
 * Select a malformed tentative journal event from either the incumbent or its peer. Reject it before copying. Rejoin the losing member, disconnect during a live admission and distinguish the revoked access from a registered reader.
 
 These runs use the executor directly in local processes. They hold full histories in memory and reject replicated checkpoints. They do not exercise a resident PostgreSQL listener in HA mode, independent hosts or S3 integration.
+
+### WAL voters over TCP
+
+Use the release executable on a trusted private network. Each member owns an independent, pre-provisioned directory on durable storage. Give the database a single fresh 16-byte ID, represented by 32 hex digits. Keep one copy of each member ID (1, 2 and 3). Never clone a live voter or replace a lost directory with an empty one under the same ID.
+
+For example, to start member 3 on a private address, set `DATABASE_ID` to the database's ID and run the following on that host.
+
+```sh
+mkdir -m 700 /var/lib/zerolith/wal3
+zerolith member create /var/lib/zerolith/wal3 "$DATABASE_ID" 3 10.0.0.3:7432
+```
+
+After stopping the process, reopen it with the same identity.
+
+```sh
+zerolith member recover /var/lib/zerolith/wal3 "$DATABASE_ID" 3 10.0.0.3:7432
+```
+
+Use a distinct address and directory for member 2. The `member ID PORT` line means the voter has opened its WAL and can receive requests. SQL readiness requires a separate majority election and replay. The listener accepts numeric IPv4 and bracketed IPv6 addresses. Port 0 requests an ephemeral listener for a test. Keep these ports isolated from clients. The protocol assumes trusted peers and provides no authentication or encryption.
+
+On the SQL host, supply `std.sys.Net`, `std.sys.Poll`, `std.sys.Clock`, `std.sys.Random` and `std.sys.Fs` at the entry point. Wire `replication.Tcp` over the commit event provider, for example `provide { commit.Silent, replication.Tcp }`. To elect member 1 with member 3, open member 1's local replica, construct `replication.Peer.tcp(address, 3)?` with member 3's socket address and call `branches.Database.remote(move leader, peer, epoch)?`. The peer owns no persistent descriptor. The existing SQL engine receives the recovered database only after both voters have published the selected history.
+
+Each exchange uses a new TCP connection with a three-second connect timeout and a five-second network deadline. A voter serializes calls, checking the destination ID before dispatch. Before a fresh read or publication it checks the ballot and history, sends a fresh random challenge and a digest of the exact request, then waits on the same connection for the leader to confirm both. The leader checks the digest against its outstanding request. No directory or lock is shared between processes.
+
+[TcpDecision](../formal/TcpDecision.tla) starts with A published and AB synced on 1 and 3. It covers one request (read A or publish AB), at most one message fault and one election of 2 with a restarted member. The old exchange has three distinct ordering requirements.
+
+1. The waiting leader checks the challenge against its outstanding request while the voter still holds the validated ballot and history. This freezes the only result the exchange can complete. `NoLateDecision` keeps that authorization unchanged across the election. A delayed request alone cannot obtain it. Even a matching challenge delivered after the voter restarts can elicit an echo, but the original exchange is gone.
+2. Only the matching echo on that uninterrupted connection can complete the frozen result. The echo can arrive after the leader dies. For publication, the voter must persist the marker before replying. Losing the echo leaves the marker unchanged. The agreed WAL entries survive in either case.
+3. The original leader must validate the exact decision and durably mirror publication before returning COMMIT. A missing reply leaves the leader uncertain and blocks fresh reads through restart until recovery. A dead leader cannot turn the voter's later completion into client success.
+
+A leader uses one configured voter at a time. If that path fails, the leader refuses fresh work. To change the pair, reopen the candidate with a reachable voter. To promote 2 after losing 1, stop the voter process on 2 and open its original directory as candidate 2 with voter 3 and a higher epoch. A live 1 can no longer obtain a decision from 3. To rejoin 1, stop its old engine and run `member recover` on its original directory. Never start a second process for that ID against a different copy.
+
+Run `nix develop -c tools/verify quorum` for the [TCP schedules](../formal/quorum_tcp.py). The driver sends SQL to the executor and starts release voters on separate loopback addresses with unrelated directory roots. It kills both voters, checks refusal, restarts the intersecting voter, promotes an initially empty candidate, checks the old leader's refusal, and recovers the updated rows after switching pairs. The driver also delays an initial election request and replays an old echo on a new connection.
+
+For the two-row COMMIT, the driver records the agreed entries and inspects each recovered WAL before that store receives election traffic. After killing 1, it promotes 2 with restarted 1, reads both rows and updates one before releasing traffic to 3. A delayed request or dropped echo leaves the previous publication on 3. The original in-flight echo advances publication to the agreed boundary. Both a lost COMMIT reply and acknowledged success require the full voter marker. Another run kills 3, promotes 2 with restarted 3 and updates a row before delivering the old challenge to 1. COMMIT must report unknown and reads must remain fenced.
+
+The driver writes client exchanges, intercepted packets, fault order and recovered positions to `target/evidence/quorum-tcp.json`. On failure it retains prior schedules and the interrupted exchange in `quorum-tcp-failure.json` alongside the member directories in `quorum-tcp-wal/`. A single ten-second deadline covers each startup line or intercepted exchange through its last newline. Partial lines remain in the failure trace.
+
+These tests cover process loss on one machine. Full-history messages, operator-directed promotion, a single active voter connection per request and the absence of replicated checkpoints limit this deployment. Multi-host partitions and power loss require separate tests.

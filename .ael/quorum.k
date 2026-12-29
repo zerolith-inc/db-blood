@@ -36,6 +36,10 @@ ael.Flow("replicated_quorum_cases") {
         "Isolate 1. Delay old requests and duplicate votes across the election, including after process restart. A replica that persisted a higher epoch must reject older writes. A single reachable member must never authorize success or a fresh read. Do not count S3, cached votes or retransmissions as extra replicas.",
         "Before either remote SQL promise, verify a distinct voter of this database and format. Redirect the probe or the actual promise to a different database. Preserve both stores byte for byte, reopen and require the original majorities to keep serving.",
         "Send BEGIN, UPDATE and COMMIT in a single query. At either publication cut report the two completed commands and unknown, with no COMMIT tag. Fence reads and recover the agreed edit. With no cut return all three tags.",
+        "Run the SQL executor and two independently addressed TCP voters in separate processes with unrelated WAL roots. Reject a valid member at the wrong address. Commit two rows and roll back a third on 1 and 3. Stop both voters and refuse fresh reads and writes. Reopen 3, recover with 2, update one row and fence live 1. Stop 3, rejoin 1 and preserve both rows across another election. Deliver an old publication request after killing its leader, then repeat it with an earlier confirmation. Require refusal and no durable publication on the unchanged voter.",
+        "Withhold the TCP publication reply after the voter confirms COMMIT. Reconnect the voter and require unknown with no COMMIT tag and a fresh read fence on 1. Recover exactly the two agreed rows on 2 and 3.",
+        "After syncing the two-row COMMIT, freeze only the exact result conditionally authorized by the waiting TCP leader matching the outstanding voter challenge while the voter holds that ballot and history. Only its echo on that same uninterrupted exchange can complete this authorization. Require durable publication on the voter before its reply, and exact reply validation and durable leader publication before success. Do not treat receipt of a delayed challenge alone as authorization.",
+        "Kill 1, elect 2 with restarted 1 and update the recovered rows before releasing the delayed request or echo to 3. A request without the waiting leader and a dropped echo must leave the previous publication. The exact in-flight echo may complete the frozen result on 3 without a new decision or client success. Also restart 3 and elect it with 2 before delivering its old challenge to 1. Require unknown and a read fence. Inspect exact entries and publication on recovery before any new election reaches that store.",
         "Run the SQL executor on three separate local WAL processes over the trusted peer channel. After a two-row COMMIT and rollback, fork and edit only the child. Cut the publication request before delivery or lose its completed reply. Require unknown without a COMMIT result, a read fence through restart and recovery of the exact child change by 2 and 3. With no cut leave a private insert on 1. After promotion require fresh reads and its COMMIT to fail without results on isolated 1. Deny isolated SQL on 2, then recover the updated parent and unchanged child on each pair. Repeat corrupt selection in both directions before copying.",
         "After the child commit attempt restart voter 3. Before sending it any election traffic require the exact agreed entries. Require the previous publication boundary for an undelivered decision and the full boundary both for a lost reply and for acknowledged success.",
         "Publish key 1 with value 7 on 1 and 3. Keep live access and an immutable reader on 1. Elect 2 with 3 and publish value 8. As the first operation on isolated 1 try a live value, head or conflict lookup in separate runs. Require unavailable without a prior failed admission. Read 7 through the immutable reader and release it. Deny a new admission.",
@@ -76,11 +80,14 @@ ael.Flow("replicated_quorum_cases") {
 
 impl.Bind(ref.flow("replicated_quorum_cases")) {
     verified_by = [
+        impl.file("formal/quorum_tcp.py", purpose = "Check direct TCP decisions, handoff, restart, refusal with one member and delayed requests after leader death."),
         impl.file("formal/quorum_rejections.py", purpose = "Check SQL election scope on independent stores and distinguish an earlier command prefix from COMMIT success."),
         impl.file("formal/quorum_sql.py", purpose = "Require SQL responses, peer decisions and durable histories across a local three-process handoff, publication loss and corrupt adoption attempts."),
         impl.file("replicated_sql_tests.blood", purpose = "Exercise SQL commit, rollback, fork, publication cuts, rejection of invalid selected histories and promotion on independently persisted Blood members in one process."),
         impl.file("formal/Quorum.tla", purpose = "Interleave two old batches, durable promises, one election, prefix adoption, a new batch, rejoin, partitions, publication, success and live reads."),
         impl.file("formal/PeerDecision.tla", purpose = "Interleave the matching probe and decision with isolation of either voter, delivery, loss, restart and publication on the surviving pair."),
+        impl.file("formal/TcpDecision.tla", purpose = "Separate conditional TCP authorization from echo delivery, voter durability, reply validation and leader durability across a process death and election."),
+        impl.file("formal/TcpDecision.cfg", purpose = "Forbid late decisions, stale or unconfirmed success and replies before durable publication."),
         impl.file("formal/PeerDecision.cfg", purpose = "Require publication before success and forbid decisions or changed replies after the cut."),
         impl.file("quorumcheck.blood", purpose = "Run one WAL member and transport distinct probe, decision request and completed reply packets over lockstep pipes."),
         impl.file("formal/Quorum.cfg", purpose = "Check the source of the adopted history, durable prefix preservation, fencing, publication and client observations, plus progress after a stable majority can communicate."),
@@ -93,6 +100,7 @@ impl.Bind(ref.flow("replicated_quorum_cases")) {
 
 impl.Bind(ref.invariant("replicated_prefix")) {
     verified_by = [
+        impl.file("formal/quorum_tcp.py", purpose = "Check direct TCP decisions, handoff, restart, refusal with one member and delayed requests after leader death."),
         impl.file("formal/quorum_rejections.py", purpose = "After either publication cut recover the agreed UPDATE on a replacement pair."),
         impl.file("formal/quorum_sql.py", purpose = "Compare forked SQL rows and exact recovered journal entries and publication before promotion, then check rejoin. Refuse a selected opaque event before installation."),
         impl.file("replicated_sql_tests.blood", purpose = "Recover a child batch from the intersecting member before and after publication and recover an insert after a simulated disk crash. Reject a tentative non-journal event before it spreads to a second member."),
@@ -113,5 +121,5 @@ impl.Bind(ref.invariant("replicated_prefix")) {
         impl.file("formal/Handoff.tla", purpose = "Preserve A or AB across restart of the intersecting voter, then reconcile the old WAL to AC or ABC."),
         impl.file("formal/Quorum.tla", purpose = "Include every committed record in the new leader's history and in the history after rejoining.")
     ]
-    unverified = [impl.Gap { reason = "The synchronous rendezvous is local to one host. Verify distributed authority under network partitions, transport and sync failures beyond the scheduled cuts, repeated elections, branch effects and externally recorded SQL histories." }]
+    unverified = [impl.Gap { reason = "Verify distributed authority on separate hosts under network partitions, transport and sync failures beyond the scheduled cuts, repeated elections, branch effects and externally recorded SQL histories." }]
 }
