@@ -90,6 +90,8 @@ def run(executable, workload, recovered):
             with psycopg.connect(dsn, autocommit=True) as fresh:
                 recovered(fresh)
         print("PostgreSQL 18.7 matched", flush=True)
+        if executable is None:
+            return
         for action in (workload, recovered):
             with local["running"](executable, root / "db", local["free_port"]()) as (_, conn):
                 action(conn)

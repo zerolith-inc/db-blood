@@ -200,9 +200,12 @@ failed queries roll back earlier writes in the same message. Calls to
 Anchored literal patterns use
 text even when the table name occupies all 63 bytes of a name field.
 Defaults, partitions, publications, policies and extended statistics have
-no rows in this DDL subset. General
-catalog SQL, including extended-protocol catalog queries, remains outside
-this check.
+no rows in this DDL subset. The [field metadata probe](../formal/field_metadata_process.py)
+also checks extended queries in text and binary formats, source OIDs,
+attribute numbers, derived constant rows with UNION ALL and NULL results.
+The temporary namespace must agree with constraint diagnostics on the
+same connection. Other sessions' temporary tables and binary regclass
+results remain outside this subset.
 
 The [extended query process test](../formal/extended_process.py) uses libpq 18.7
 `exec_params` and raw frames to compare single DDL, DML and SELECT statements
@@ -353,8 +356,9 @@ use, so a suspended unnamed SELECT alone allows the change.
 The same lifetime applies to a SELECT's secondary index. Dropping that
 index fails with `55006` even when the lookup finds no rows. Dropping another
 index on the same table succeeds. A live bound SELECT uses the first matching
-secondary index in catalog key order for a stored column equality or, with no
-predicate, a single-column ORDER BY. An ordered traversal reads the entire
+secondary index in catalog key order for a stored column equality, an
+inclusive lower bound or a single-column ORDER BY without a predicate.
+A lower bound stops before the NULL group. An ordered traversal reads the entire
 posting range, including NULLs last.
 
 UPDATE and DELETE retain the chosen equality index's OID at Bind and open

@@ -39,6 +39,10 @@ nix develop -c python3 -I formal/local_process.py result/bin/zerolith
 nix develop -c python3 -I formal/extended_process.py result/bin/zerolith
 nix develop -c python3 -I formal/psql_dml.py result/bin/zerolith
 nix develop -c python3 -I formal/psql_process.py result/bin/zerolith
+nix develop -c python3 -I formal/bytea_process.py result/bin/zerolith
+nix develop -c python3 -I formal/lower_bound_process.py result/bin/zerolith
+nix develop -c python3 -I formal/jdbc_process.py result/bin/zerolith
+nix develop -c python3 -I formal/field_metadata_process.py result/bin/zerolith
 nix develop -c python3 -I formal/catalog_joins.py result/bin/zerolith
 nix develop -c python3 -I formal/catalog_not_null.py result/bin/zerolith
 ```
@@ -60,8 +64,11 @@ This step of M6 serves the local administrator on IPv4 loopback and supports
 Simple Query for the demo SQL subset. The [extended query check](formal/extended_process.py)
 also exercises libpq 18.7 `exec_params`, `prepare` and `exec_prepared`
 with SELECT, DDL and DML statements. INSERT VALUES and column
-equality accept bigint and text parameters in either format, including NULL. Bind
-selects text or binary results for bigint, text and oid. The raw protocol
+equality accept bigint, text and bytea parameters in either format, including NULL.
+SELECT also supports an inclusive lower bound on these columns. Bind selects
+text or binary results. The [pgJDBC pool check](formal/jdbc_process.py) tests
+prepared statements, temporary tables, binary results and physical connection
+reuse after rollback on PostgreSQL 18.7 and Blood. The raw protocol
 checks interleave named and unnamed SELECT portals with different batch
 sizes and per-column formats.
 The first Execute scans the Bind snapshot once. Later requests reuse the
@@ -145,7 +152,7 @@ See [Choosing verification methods and understanding their limits](docs/verifica
 | [ORM workloads](.ael/orm_reference.k) | Native migrations, relations, rollback and reconnect. | [Five PostgreSQL clients](docs/orm-reference.md) with captured SQL and an independent check of generated constraints. |
 | [Fork order](.ael/fork_order.k) | Distinguish fork request, publication and parent acknowledgement. | [Two-row interleavings](formal/ForkOrder.tla). |
 | [Local replay](.ael/recovery_order.k) | Distinguish surviving log records, sync, publication and acknowledgement. | [Two local batches and repeated restart](formal/RecoveryOrder.tla), [Blood process tests](tools/kv-recovery). |
-| [PostgreSQL](.ael/postgres.k) | Wire sessions, SQL, catalogs, privileges and nine client workflows. | [Direct SQL](pkg/executor/direct_tests.blood) on local branches and PostgreSQL reference checks. Wire clients pending. |
+| [PostgreSQL](.ael/postgres.k) | Wire sessions, SQL, catalogs, privileges and nine client workflows. | [Direct SQL](pkg/executor/direct_tests.blood) on local branches and PostgreSQL reference checks. The [client matrix](docs/phase-1.md) includes verified psql and pgJDBC workflows. Other clients remain pending. |
 | [Agent workspaces](.ael/control.k) | Database and branch grants, CLI, API, TTL, request replay and activity. | [Dispatch and expiry](formal/Admission.tla) and [history window laws](formal/HistoryWindow.lean). Server checks pending. |
 | [Key order](.ael/key_order.k) | Ordered composite keys and null placement. | [Lean framing laws](formal/KeyOrder.lean) and [PostgreSQL ordering and COPY checks](formal/postgres/transfer.py). |
 | [Record validation](.ael/records.k) | Block boundaries, compaction and retention. | [Finite binary example](formal/records.py) with corrupted and truncated records. |

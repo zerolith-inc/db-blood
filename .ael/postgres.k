@@ -69,7 +69,7 @@ ael.Operation(ref.component("postgres"), "execute") {
 }
 
 impl.Bind(ref.component("postgres")) {
-    owns = [impl.glob("pkg/parser/**"), impl.glob("pkg/executor/**"), impl.glob("pkg/catalog/**"), impl.glob("pkg/pgwire/**"), impl.glob("formal/sql_process.py"), impl.glob("formal/extended_process.py"), impl.glob("formal/savepoint_process.py"), impl.glob("formal/psql_dml.py"), impl.glob("formal/psql_process.py"), impl.glob("formal/catalog_joins.py"), impl.glob("formal/catalog_not_null.py"), impl.glob("formal/bytea_process.py"), impl.glob("formal/lower_bound_process.py"), impl.glob("formal/regclass_portal_process.py"), impl.glob("formal/jdbc_process.py")]
+    owns = [impl.glob("pkg/parser/**"), impl.glob("pkg/executor/**"), impl.glob("pkg/catalog/**"), impl.glob("pkg/pgwire/**"), impl.glob("formal/sql_process.py"), impl.glob("formal/extended_process.py"), impl.glob("formal/savepoint_process.py"), impl.glob("formal/psql_dml.py"), impl.glob("formal/psql_process.py"), impl.glob("formal/catalog_joins.py"), impl.glob("formal/catalog_not_null.py"), impl.glob("formal/bytea_process.py"), impl.glob("formal/lower_bound_process.py"), impl.glob("formal/regclass_portal_process.py"), impl.glob("formal/jdbc_process.py"), impl.glob("formal/field_metadata_process.py")]
 }
 
 impl.Bind(ref.invariant("sql_observations")) {
@@ -229,6 +229,7 @@ ael.Flow("client_matrix") {
         "Use bytea OID 17 with binary and text parameters and results. Distinguish all octets, NULL and empty, reject malformed escapes and mismatched types, check binary key order and uniqueness, roll back a change and recheck committed rows after restart.",
         "For an ordered SELECT with an inclusive lower bound, exclude NULL, retain duplicate matches, and require the same rows with and without a secondary index. Exercise binary parameters, signed boundaries and type errors.",
         "Run the frozen pool comparison on both servers via SCRAM on loopback as postgres against main. Require session-private temporary tables to shadow permanent names, preserve bound namespaces and snapshots, respect savepoints and mixed rollback and disappear at disconnect. Across a failed mixed commit recover only the surviving permanent writes. Exclude temporary data from forks and refuse temporary creation for budgeted sessions pending accounting.",
+        "Resolve user and temporary relation identities from the statement snapshot in extended catalog joins. Compare repeated attribute requests, origin metadata, text and binary values, required flags and nullable expressions. Require the temporary namespace in errors to agree with the same session catalog.",
         "With each of Drizzle, Prisma, SQLAlchemy with Alembic, Django ORM and Active Record use its PostgreSQL provider for schema migration, relation load, parameterized CRUD, uniqueness failure, rollback and reconnect.",
         "Compare actual pg_catalog and information_schema queries including namespaces, classes, attributes, types, indexes, constraints, defaults and object relationships. Normalize generated identifiers by consistent identity mapping.",
         "Repeat branch-local operations after a fork. Verify the parent separately. Record any unsupported operation or work-around as a failing case for that workflow."
@@ -248,6 +249,7 @@ impl.Bind(ref.flow("client_matrix")) {
         impl.file("formal/bytea_process.py", purpose = "Check binary values, committed data and bytea type and collation metadata on both authenticated loopback servers."),
         impl.file("formal/lower_bound_process.py", purpose = "Compare SELECT >= for bigint, C text and bytea with PostgreSQL 18.7, then repeat on recovered storage."),
         impl.file("formal/jdbc_process.py", purpose = "Compare the complete pinned JDBC transcript and two simultaneous temporary namespaces on PostgreSQL 18.7 and Blood, including rollback, portal cuts, session end and restart."),
+        impl.file("formal/field_metadata_process.py", purpose = "Compare independent field metadata joins with reordered aliases, duplicate derived rows and one missing attribute against PostgreSQL 18.7 and the release process."),
         impl.file("pkg/executor/temporary_tests.blood", purpose = "Check fork isolation, work limits, disconnect and mixed publication failure before append and after surviving append."),
         impl.file("formal/postgres/JdbcPool.java", purpose = "Observe prepared writes, the fourth row and its byte 0x2a before failure, transaction states and binary results across two logical leases on one pgJDBC connection."),
         impl.file("nix/sqlancer.nix", purpose = "Run the JDBC probe with the pinned PostgreSQL driver and Unix socket transport."),
