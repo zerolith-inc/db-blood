@@ -145,27 +145,24 @@ def classify_path(path):
     return set(ALL_GROUPS), True, True
 
 
+def full_plan():
+    return {
+        "full": True,
+        "mode": "full",
+        "groups": list(ALL_GROUPS),
+        "has_checks": True,
+        "run_rust": True,
+        "run_evidence_in_verify": False,
+    }
+
+
 def plan(event_name, changed_files):
     if event_name != "pull_request":
-        return {
-            "full": True,
-            "mode": "full",
-            "groups": list(ALL_GROUPS),
-            "has_checks": True,
-            "run_rust": True,
-            "run_evidence_in_verify": False,
-        }
+        return full_plan()
 
     files = [f.strip() for f in changed_files if f.strip()]
     if not files:
-        return {
-            "full": True,
-            "mode": "full",
-            "groups": list(ALL_GROUPS),
-            "has_checks": True,
-            "run_rust": True,
-            "run_evidence_in_verify": False,
-        }
+        return full_plan()
 
     selected = set()
     run_rust = False
@@ -179,14 +176,7 @@ def plan(event_name, changed_files):
         run_rust = run_rust or rust
 
     if force_full or (selected == set(ALL_GROUPS) and run_rust):
-        return {
-            "full": True,
-            "mode": "full",
-            "groups": list(ALL_GROUPS),
-            "has_checks": True,
-            "run_rust": True,
-            "run_evidence_in_verify": False,
-        }
+        return full_plan()
 
     ordered = [g for g in ALL_GROUPS if g in selected]
     if not ordered and not run_rust:
