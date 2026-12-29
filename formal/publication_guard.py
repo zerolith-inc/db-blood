@@ -68,6 +68,12 @@ def check(root, port=None):
         compare("unexpected selector", selector.read_bytes(), b"ZAP1")
         compare("no initial receipt", receipt.exists(), False)
         selector.unlink()
+        with s3["paused"](command(source, "publish", pause="archive_prepared"), resume=True):
+            prepared = receipt.read_bytes()
+            selector.write_bytes(b"")
+        compare("empty selector is present", selector.read_bytes(), b"")
+        compare("initial preparation", receipt.read_bytes(), prepared)
+        selector.unlink()
     prior = publish(11)
     old = prior[-32:].hex()
     if port:
