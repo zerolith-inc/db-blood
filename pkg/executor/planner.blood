@@ -17,43 +17,104 @@ priv fn relation_identity(mut e: transactions.Engine, tx: u64, name: str) -> Ide
     .{ branch, oid }
 }
 
-// Plan at the statement cut, after any wait for a relation lock. A
-// single-column equality can use the first matching secondary index.
-// Writes check all indexes in relation OID order, including the primary.
-priv fn plan_statement(mut e: transactions.Engine, tx: u64, schema: catalog.Table,
-    stmt: parser.Statement, forced: Option<Path>) -> Plan
+// Choose a single-column lookup or ordered traversal in definition order.
+// A write will open this index later, separately from index maintenance.
+priv fn read_path(mut e: transactions.Engine, tx: u64, schema: catalog.Table, field: str) -> Path
     fails { transactions.Error, branches.Error, catalog.Error } {
-    let plan = Plan { writes: [] }
-    let target: Option<str> = match stmt {
-        .Select { predicate, .. } => {
-            if forced is .Some(path) { return .{ path: path.clone(), writes: [] } }
-            let .Some(filter) = predicate else { return plan }
-            .Some(filter.column.clone())
-        },
-        .Insert { .. } | .Update { .. } | .Delete { .. } => .None,
-        _ => return plan,
-    }
     let range = catalog.definitions(schema.name)?
     for entry in e.scan(tx, range.lower, range.upper)? {
         let .Some(data) = entry.value else { fail catalog.Error.Corrupt }
         let idx = catalog.read_index(schema, entry.key, data)?
-        if target is .Some(field) {
-            if schema.columns[idx.column].name == field { return .{ path: .Index(idx.name.clone()), writes: [] } }
-        } else {
-            let oid = object_id(mut e, tx, idx.name)?
-            plan.writes.push(.{ oid, index: idx, primary: false })
-        }
+        if schema.columns[idx.column].name == field { return .Index(idx.name.clone()) }
     }
-    if target.is_none() {
-        for i in 0..schema.columns.len() {
-            if !schema.columns[i].primary { continue }
-            let name = primary_constraint(mut e, tx, schema.name)?
-            let oid = object_id(mut e, tx, name)?
-            plan.writes.push(.{ oid, index: .{ name, column: i }, primary: true })
-        }
-        plan.writes.sort_by { a, b => a.oid.cmp(b.oid) }
+    .Heap
+}
+
+// Writes maintain all current indexes in relation OID order, including the
+// primary. Resolve a bound search by identity before touching any rows.
+priv fn plan_statement(mut e: transactions.Engine, tx: u64, schema: catalog.Table,
+    stmt: parser.Statement, forced: Option<Path>, binding: Binding) -> Plan
+    fails { Diagnostic, transactions.Error, branches.Error, catalog.Error } {
+    let plan = Plan { writes: [] }
+    if stmt is .Select { predicate, .. } {
+        if forced is .Some(path) { plan.path = path.clone() }
+        else if predicate is .Some(eq) { plan.path = read_path(mut e, tx, schema, eq.column)? }
+        return plan
     }
+    if !(stmt is .Insert { .. } || stmt is .Update { .. } || stmt is .Delete { .. }) { return plan }
+    let range = catalog.definitions(schema.name)?
+    for entry in e.scan(tx, range.lower, range.upper)? {
+        let .Some(data) = entry.value else { fail catalog.Error.Corrupt }
+        let idx = catalog.read_index(schema, entry.key, data)?
+        let oid = object_id(mut e, tx, idx.name)?
+        if binding is .Modify(selected) && oid == selected { plan.path = .Index(idx.name.clone()) }
+        plan.writes.push(.{ oid, index: idx, primary: false })
+    }
+    if binding is .Modify(_) && plan.path is .Heap { fail Diagnostic { code: "XX000" } }
+    for i in 0..schema.columns.len() {
+        if !schema.columns[i].primary { continue }
+        let name = primary_constraint(mut e, tx, schema.name)?
+        let oid = object_id(mut e, tx, name)?
+        plan.writes.push(.{ oid, index: .{ name, column: i }, primary: true })
+    }
+    plan.writes.sort_by { a, b => a.oid.cmp(b.oid) }
     plan
+}
+
+// PostgreSQL's choose_custom_plan compares a reusable plan against average
+// custom cost, including planning. Approximate one unanalysed relation in
+// units of cpu_operator_cost. Charge ten sequential pages, one random page
+// for index access, and tuple + equality CPU for the estimated candidates.
+@derive(Copy)
+priv struct PlanHistory { samples: u64 = 0, total: u64 = 0 }
+
+priv fn generic_scan(mut history: PlanHistory, schema: catalog.Table, path: Path, null_value: bool) -> bool {
+    let width = 28u64
+    for col in schema.columns { width += if col.kind is .Bigint { 8 } else { 32 } }
+    let pages = 10u64
+    let tuples = pages * 8160 / width
+    let sequential = pages * 400
+    // Use the default 0.005 equality selectivity for an indexed probe.
+    let cost = if path is .Index(_) { sequential + 1600 + 5 * (tuples / 200) } else { sequential + 5 * tuples }
+    if history.samples >= 5 && cost * history.samples < history.total { return true }
+    history.samples += 1
+    // cached_plan_cost charges 1000 per relation plus 1000 for the query.
+    history.total += 2000
+    if !null_value { history.total += cost }
+    false
+}
+
+// Only live portals need to retain resources against same-session DDL.
+// Historical sessions plan on their fixed cut when execution begins.
+priv fn bind_plan(mut e: transactions.Engine, tx: u64, schema: catalog.Table,
+    stmt: parser.Statement, filter: Option<Filter>, mut history: PlanHistory) -> Binding
+    fails { transactions.Error, branches.Error, catalog.Error } {
+    if stmt is .Insert { .. } { return .Insert(schema.columns.len()) }
+    let predicate = match stmt {
+        .Select { predicate, .. } => predicate,
+        .Update { predicate, .. } => predicate,
+        .Delete { predicate, .. } => predicate,
+        _ => return .Deferred,
+    }
+    let path = Path.Heap
+    if predicate is .Some(eq) {
+        if eq.value is .Null { return .NoRows }
+        // An out-of-range numeric still requires the table, but cannot
+        // probe a bigint index. A generic parameter keeps its scan even
+        // when this particular execution receives NULL.
+        if filter is .Some(.Rows(.Column(pos, value))) {
+            path = read_path(mut e, tx, schema, schema.columns[pos].name)?
+            if eq.value is .Parameter(_) {
+                let generic = generic_scan(mut history, schema, path, value is .Null)
+                if !generic && value is .Null { return .NoRows }
+            }
+        }
+    } else if stmt is .Select { order: .Some(field), .. } {
+        path = read_path(mut e, tx, schema, field)?
+    }
+    if stmt is .Select { .. } { return .Scan { table: schema.name.clone(), path } }
+    if path is .Index(name) { return .Modify(object_id(mut e, tx, name)?) }
+    .Deferred
 }
 
 // A historical DML command never acquires a live relation lock. Parse
@@ -69,44 +130,105 @@ priv fn read_only_command(mut e: transactions.Engine, tx: u64, now: u64, stmt: p
     let (name, _) = resolve_relation(stmt, at)?
     e.start_at(tx, now)?
     let table = read_schema(mut e, tx, name, catalog.table_key(name)?, at.relation)?
-    resolve_operands(table, stmt, at, phase, mut params, true)?
+    let (_, projection) = resolve_operands(table, stmt, at, phase, mut params, true)?
     // Portal startup follows planning and precedes the read-only check.
     if phase == .Simple || (stmt is .Select { .. } && phase is .Bind(_)) {
         command_started = true
         fail Diagnostic { code: "25006" }
     }
-    let result = if stmt is .Select { .. } {
-        Output.Rows { fields: row_fields(table, if origins { object_id(mut e, tx, table.name)? } else { 0u32 }), rows: [], tag: "", path: .Heap }
+    let result = if projection.width > std.i16.MAX.to_u64() { wide_returning(table, projection) }
+    else if stmt is .Select { .. } || projection.width != 0 {
+        Output.Rows { fields: row_fields(table, if origins { object_id(mut e, tx, table.name)? } else { 0u32 }, projection.sources), rows: [], tag: "", path: .Heap }
     } else { Output.Empty }
     e.end_statement(tx)?
     result
 }
 
+priv struct Projection { width: u64 = 0, sources: Vec<u64> = [] }
+
+// The prepared target list is fixed. A star fixes the entire ordered row
+// type. Otherwise each distinct name need only be checked at its first use.
+// Omit relation and attribute identities, just as for ordinary revalidation.
+priv fn wide_returning(table: catalog.Table, projection: Projection) -> Output {
+    .WideReturning(.{ width: projection.width, fields: row_fields(table, 0, projection.sources) })
+}
+
+priv fn result_sources(table: catalog.Table, targets: [parser.ResultTarget], select: bool = false) -> Projection fails { Diagnostic } {
+    let stars = 0u64
+    for target in targets {
+        if target is .Star { stars += 1 }
+    }
+    let width = targets.len() - stars + stars * table.columns.len()
+    let result = Projection { width }
+    let limit = if select { 1664u64 } else { std.i16.MAX.to_u64() }
+    let wide = width > limit
+    let seen = Vec.filled(if wide && stars == 0 { table.columns.len() } else { 0u64 }, false)
+    for target in targets {
+        match target {
+            .Star => {
+                // A wide projection needs just one copy of the ordered columns.
+                if !wide || result.sources.is_empty() {
+                    for pos in 0..table.columns.len() { result.sources.push(pos) }
+                }
+            },
+            .Column(name, position) => {
+                if system_reference(table, name).is_some() { fail Diagnostic { code: "0A000" } }
+                let pos = column(table, name, position)?
+                if !wide { result.sources.push(pos) }
+                else if stars == 0 && !seen[pos] {
+                    seen[pos] = true
+                    result.sources.push(pos)
+                }
+            },
+        }
+    }
+    result
+}
+
+// Resolve the same source positions for Describe and execution. Even after
+// exceeding the width limit, finish name resolution before reporting 54011.
+priv fn analyze_select(table: catalog.Table, targets: [parser.ResultTarget], predicate: Option<parser.Equality>,
+    order: Option<str>, at: parser.Locations, mut params: Parameters) -> (Projection, Filter, SortKey) fails { Diagnostic } {
+    let projection = result_sources(table, targets, true)?
+    let filter = analyze_filter(table, predicate, at, mut params)?
+    let sort = analyze_order(table, order, at)?
+    if at.lock_error is .Some((code, position)) { fail Diagnostic { code: code.clone(), position } }
+    // PostgreSQL adds a hidden result entry for an omitted ORDER BY key.
+    let hidden = order.is_some() && !(sort is .Column(pos) && projection.sources.contains(pos))
+    if projection.width > 1664 || (projection.width == 1664 && hidden) { fail Diagnostic { code: "54011" } }
+    (projection, filter, sort)
+}
+
 priv fn resolve_operands(table: catalog.Table, stmt: parser.Statement, at: parser.Locations,
-    phase: Phase, mut params: Parameters, read_only_command: bool = false) fails { Diagnostic } {
+    phase: Phase, mut params: Parameters, read_only_command: bool = false) -> (Option<Filter>, Projection) fails { Diagnostic } {
     // Fold numeric assignments and int8-to-oid casts only after resolving
     // unknown strings, operators, ORDER BY and every locking target.
+    let selected: Option<Filter> = .None
+    let projection = Projection {}
     let overflow = false
     match stmt {
-        .Insert { rows, .. } => {
+        .Insert { rows, returning, .. } => {
             if resolve_values(table, rows, at, mut params)?.is_none() { overflow = true }
+            projection = result_sources(table, returning)?
         },
         .Update { column: field, value, predicate, .. } => {
             if read_only_command { overflow = analyze_filter(table, predicate, at, mut params)? is .OidOverflow }
-            else { let _ = stored_filter(table, predicate, at, mut params)? }
+            else { selected = .Some(.Rows(stored_filter(table, predicate, at, mut params)?)) }
             let set = parser.Equality { column: field.clone(), value: value.clone() }
             if resolve_assignment(table, .Some(set), at)?.is_none() { overflow = true }
         },
         .Delete { predicate, .. } => {
             if read_only_command { overflow = analyze_filter(table, predicate, at, mut params)? is .OidOverflow }
-            else { let _ = stored_filter(table, predicate, at, mut params)? }
+            else { selected = .Some(.Rows(stored_filter(table, predicate, at, mut params)?)) }
         },
-        .Select { predicate, order, .. } => {
-            overflow = analyze_filter(table, predicate, at, mut params)? is .OidOverflow
-            let _ = analyze_order(table, order, at)?
-            if at.lock_error is .Some((code, position)) { fail Diagnostic { code: code.clone(), position } }
+        .Select { targets, predicate, order, .. } => {
+            let (positions, filter, _) = analyze_select(table, targets, predicate, order, at, mut params)?
+            projection = move positions
+            overflow = filter is .OidOverflow
+            selected = .Some(move filter)
         },
         _ => {},
     }
     if (phase is .Bind(_) || phase == .Simple) && overflow { fail Diagnostic { code: "22003" } }
+    (selected, projection)
 }
