@@ -26,6 +26,8 @@ pub linear struct Database {
     priv observed: u64,
     priv instance: u64,
     priv live_generation: u64 = 0,
+    priv main_cut: u64 = 0,
+    priv main_rows: std.BTreeMap<Vec<u8>, (u64, Vec<u8>)> = std.BTreeMap.new(),
 }
 
 pub fn Database.close(move db: Database) needs { std.sys.Fs } {
@@ -44,8 +46,135 @@ pub fn Database.open(dir: str, mode: commit.Mode, database: types.DatabaseId, co
     restored(database, .Local(move journal), move catalog, observed)
 }
 
+priv fn rebuild_main_cache(mut db: Database) {
+    let rows: std.BTreeMap<Vec<u8>, (u64, Vec<u8>)> = std.BTreeMap.new()
+    let target = if db.catalog.live.is_empty() { 0u64 } else { db.catalog.live[0].cut }
+    let chain: Vec<u64> = []
+    let at = target
+    while at != 0 {
+        let i = node_index(db.catalog, at)
+        chain.push(i)
+        at = db.catalog.nodes[i].prior
+    }
+    let k = chain.len()
+    while k > 0 {
+        k -= 1
+        let idx = chain[k]
+        let branch = db.catalog.nodes[idx].branch
+        for change in db.catalog.nodes[idx].changes {
+            if change.value is .Some(val) {
+                rows.insert(change.key.clone(), (branch, val.clone()))
+            } else {
+                let _ = rows.remove(change.key)
+            }
+        }
+    }
+    db.main_cut = target
+    db.main_rows = move rows
+}
+
+priv fn advance_main_cache(mut db: Database) {
+    let target = if db.catalog.live.is_empty() { 0u64 } else { db.catalog.live[0].cut }
+    if target == db.main_cut { return }
+    let i = node_index(db.catalog, target)
+    if i < db.catalog.nodes.len() && db.catalog.nodes[i].id == target && db.catalog.nodes[i].prior == db.main_cut {
+        let branch = db.catalog.nodes[i].branch
+        for change in db.catalog.nodes[i].changes {
+            if change.value is .Some(val) {
+                db.main_rows.insert(change.key.clone(), (branch, val.clone()))
+            } else {
+                let _ = db.main_rows.remove(change.key)
+            }
+        }
+        db.main_cut = target
+        return
+    }
+    rebuild_main_cache(mut db)
+}
+
+priv fn cached_visible(db: Database, cut: u64, key: Vec<u8>) -> Option<(u64, Vec<u8>)> {
+    let c = db.catalog
+    let at = cut
+    while at != 0 {
+        if at == db.main_cut { return db.main_rows.get_cloned(key) }
+        let i = node_index(c, at)
+        let j = lower_bound(c.nodes[i].changes, key)
+        if j < c.nodes[i].changes.len() && c.nodes[i].changes[j].key == key {
+            let .Some(value) = c.nodes[i].changes[j].value else { return .None }
+            return .Some((c.nodes[i].branch, value.clone()))
+        }
+        at = c.nodes[i].prior
+    }
+    .None
+}
+
+priv fn cached_get(db: Database, cut: u64, key: Vec<u8>) -> Option<Vec<u8>> {
+    let .Some((_, value)) = cached_visible(db, cut, key) else { return .None }
+    .Some(value)
+}
+
+priv fn cached_merged(db: Database, cut: u64, lower: Vec<u8>, upper: Option<Vec<u8>>, edits: [types.Change])
+    -> Vec<types.Change> {
+    let hi: std.Bound<Vec<u8>> = match upper {
+        .Some(key) => .Excluded(key.clone()),
+        .None => .Unbounded,
+    }
+    if cut == db.main_cut && edits.is_empty() {
+        let direct: Vec<types.Change> = []
+        db.main_rows.for_each_range(.Included(lower.clone()), hi) { key, entry =>
+            let (_, val) = entry
+            direct.push(.{ key: key.clone(), value: .Some(val.clone()) })
+        }
+        return direct
+    }
+    let c = db.catalog
+    let latest: std.BTreeMap<Vec<u8>, Option<Vec<u8>>> = std.BTreeMap.new()
+    let at = cut
+    let hit_main = false
+    while at != 0 {
+        if at == db.main_cut {
+            hit_main = true
+            break
+        }
+        let i = node_index(c, at)
+        let start = lower_bound(c.nodes[i].changes, lower)
+        let end = match upper {
+            .Some(key) => lower_bound(c.nodes[i].changes, key),
+            .None => c.nodes[i].changes.len(),
+        }
+        for j in start..end {
+            if !latest.contains(c.nodes[i].changes[j].key) {
+                latest.insert(c.nodes[i].changes[j].key.clone(), c.nodes[i].changes[j].value.clone())
+            }
+        }
+        at = c.nodes[i].prior
+    }
+    if hit_main {
+        db.main_rows.for_each_range(.Included(lower.clone()), hi) { key, entry =>
+            let (_, val) = entry
+            if !latest.contains(key) {
+                latest.insert(key.clone(), .Some(val.clone()))
+            }
+        }
+    }
+    for edit in edits {
+        if edit.key.cmp(lower) is .Less { continue }
+        if upper is .Some(end_key) {
+            if !(edit.key.cmp(end_key) is .Less) { continue }
+        }
+        latest.insert(edit.key.clone(), edit.value.clone())
+    }
+    let rows: Vec<types.Change> = []
+    latest.for_each { key, value =>
+        if value.is_some() { rows.push(.{ key: key.clone(), value: value.clone() }) }
+    }
+    rows
+}
+
 priv fn restored(database: types.DatabaseId, move journal: Journal, move catalog: Catalog, observed: u64) -> Database {
-    Database { database, observed, instance: std.sync.next_unique_id(), journal: move journal, catalog: move catalog, ready: true, next_reader: 1 }
+    let db = Database { database, observed, instance: std.sync.next_unique_id(), journal: move journal, catalog: move catalog, ready: true, next_reader: 1 }
+    rebuild_main_cache(mut db)
+    db
 }
 
 // A clock or execution time frame advances the WAL without advancing the database.
@@ -183,6 +312,7 @@ pub fn Database.apply(mut db: Database, now: u64, command: Command, actor: Optio
         db.ready = false
         db.journal.rotate(blocks)?
         db.catalog = move next
+        rebuild_main_cache(mut db)
         db.observed = now
     } else {
         let edit = prepare(db.catalog, now, command, actor)?
@@ -210,6 +340,7 @@ priv fn append_edit(mut db: Database, now: u64, edit: Edit)
     db.ready = false
     db.journal.append(data)?
     publish_validated(mut db.catalog, version, now, edit)?
+    advance_main_cache(mut db)
     db.observed = now
     db.ready = true
 }
@@ -293,17 +424,17 @@ pub fn Database.cut(db: Database, reader: u64) -> u64 fails { Error } {
 }
 
 pub fn Database.get(db: Database, reader: u64, key: Vec<u8>) -> Option<Vec<u8>> fails { Error } {
-    get(db.catalog, db.cut(reader)?, key)
+    cached_get(db, db.cut(reader)?, key)
 }
 
 pub fn Database.scan(db: Database, reader: u64, lower: Vec<u8>, upper: Option<Vec<u8>>)
     -> Vec<types.Change> fails { Error } {
-    scan(db.catalog, db.cut(reader)?, lower, upper)
+    cached_merged(db, db.cut(reader)?, lower, upper, [])
 }
 
 pub fn Database.scan_with(db: Database, reader: u64, lower: Vec<u8>, upper: Option<Vec<u8>>,
     edits: [types.Change]) -> Vec<types.Change> fails { Error } {
-    merged(db.catalog, db.cut(reader)?, lower, upper, edits)
+    cached_merged(db, db.cut(reader)?, lower, upper, edits)
 }
 
 pub fn Database.diff(db: Database, left: u64, right: u64) -> Diff fails { Error } {
@@ -359,22 +490,22 @@ pub fn Database.head(db: Database, branch: u64) -> u64 fails { Error } {
 }
 
 pub fn Database.latest(db: Database, branch: u64, key: Vec<u8>) -> Option<Vec<u8>> fails { Error } {
-    get(db.catalog, db.head(branch)?, key)
+    cached_get(db, db.head(branch)?, key)
 }
 
 
 pub fn Database.read_live(mut db: Database, access: Access, key: Vec<u8>) -> Option<Vec<u8>>
     needs { std.sys.Fs, commit.Events } fails { Error } {
     let cut = db.current(access)?
-    get(db.catalog, cut, key)
+    cached_get(db, cut, key)
 }
 
 pub fn Database.read_admitted(db: Database, access: Access, key: Vec<u8>) -> Option<Vec<u8>> fails { Error } {
-    get(db.catalog, db.admitted_cut(access)?, key)
+    cached_get(db, db.admitted_cut(access)?, key)
 }
 
 // Referential checks run under the key lock, after any blocking writer.
 pub fn Database.scan_admitted_with(db: Database, access: Access, lower: Vec<u8>, upper: Option<Vec<u8>>,
     edits: [types.Change]) -> Vec<types.Change> fails { Error } {
-    merged(db.catalog, db.admitted_cut(access)?, lower, upper, edits)
+    cached_merged(db, db.admitted_cut(access)?, lower, upper, edits)
 }
