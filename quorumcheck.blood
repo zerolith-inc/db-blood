@@ -21,6 +21,11 @@ priv fn apply(mut node: replication.Replica, pipe: replication.Peer, line: str) 
     fails { std.sys.IoError, commit.Error } {
     let fields = line.split(" ")
     match fields[0] {
+        "promise" if fields.len() == 2 => {
+            let .Ok(request) = try std.json.decode<replication.PromiseRequest>(fields[1]) else { fail commit.Error.Invalid }
+            return std.json.encode(node.grant(request)?)
+        },
+        // Direct local ballot injection for the raw WAL schedules.
         "promise" | "propose" => {
             if fields.len() != 3 { fail commit.Error.Invalid }
             let value: Option<u64> = try std.num.parse_u64(fields[1])
@@ -84,6 +89,24 @@ priv fn voter(mut node: replication.Replica, pipe: replication.Peer) -> (u64, bo
 @derive(std.Json)
 priv struct Query { session: u64, branch: u64, sql: str }
 
+@derive(std.Json)
+priv struct Partial { completed: Vec<str>, error: str }
+
+// The executor retains only commands finished before the failed statement.
+priv fn failed(mut session: executor.Session, error: str) -> str fails { commit.Error } {
+    let completed: Vec<str> = []
+    for item in session.take_completed() {
+        match item {
+            .Command(tag) | .Rows { tag, .. } => completed.push(tag.clone()),
+            .SetApplicationName(_) => completed.push("SET"),
+            .Warning(_) | .Empty => {},
+            _ => fail commit.Error.Invalid,
+        }
+    }
+    if completed.is_empty() { return error.clone() }
+    std.json.encode(Partial { completed: move completed, error: error.clone() })
+}
+
 priv fn query(mut e: transactions.Engine, mut session: executor.Session, sql: str) -> str
     needs { std.sys.Fs, commit.Events, parser.PgQuery, executor.Pglz }
     fails { std.sys.IoError, commit.Error, branches.Error, transactions.Error } {
@@ -122,6 +145,11 @@ priv fn serve(move node: replication.Replica, pipe: replication.Peer, epoch: u64
     needs { std.sys.Fs, commit.Events, parser.PgQuery, executor.Pglz }
     fails { std.sys.IoError, commit.Error, branches.Error, transactions.Error } {
     let db = try { branches.Database.remote(move node, pipe, epoch)? } catch {
+        commit.Error.Unavailable => {
+            pipe.send("unavailable")?
+            let _ = pipe.receive(.Invalid)?
+            return 2
+        },
         branches.Error.Corrupt => {
             pipe.send("corrupt")?
             let _ = pipe.receive(.Invalid)?
@@ -149,8 +177,8 @@ priv fn serve(move node: replication.Replica, pipe: replication.Peer, epoch: u64
         let .Ok(request) = try std.json.decode<Query>(line) else { fail commit.Error.Invalid }
         let session = sessions.remove(request.session) ?? executor.Session.new(request.branch)
         let result = try { query(mut e, mut session, request.sql)? } catch {
-            commit.Error.Unknown => "unknown",
-            branches.Error.Unavailable => "unavailable",
+            commit.Error.Unknown => failed(mut session, "unknown")?,
+            branches.Error.Unavailable => failed(mut session, "unavailable")?,
             _ => ?,
         }
         if !session.take_completed().is_empty() { fail commit.Error.Invalid }
