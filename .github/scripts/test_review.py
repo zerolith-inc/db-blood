@@ -1,5 +1,5 @@
 """Run with nix develop .#review -c python3 -I .github/scripts/test_review.py from the repo root."""
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 import json
 import os
 import runpy
@@ -37,6 +37,66 @@ class ReviewTest(unittest.TestCase):
                 finally:
                     server.shutdown()
             self.assertEqual(sent, [json.dumps(inputs, ensure_ascii=False)])
+        with self.assertRaisesRegex(ValueError, "Review input too large"):
+            assess("Check char bound", {"head": "abc", "patch": "x" * 1_100_000})
+
+    def test_app_server_preserves_patch_across_lookup_and_rejects_compaction(self):
+        run_model = review["run_model"]
+        head = review["git"]("rev-parse", "HEAD")
+        model, effort = review["REVIEW_MODELS"][0]
+        payload = "x" * 900_000
+
+        def run_with_reported_tokens(input_tokens):
+            kept_per_request = []
+
+            class MockGateway(BaseHTTPRequestHandler):
+                def log_message(self, *args):
+                    pass
+
+                def do_POST(self):
+                    body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                    items = body.get("input", [])
+                    turn_no = len(kept_per_request)
+                    kept_per_request.append([
+                        len(i["output"]) for i in items
+                        if i.get("name") == "review_input" and isinstance(i.get("output"), str)
+                    ])
+                    if turn_no == 0:
+                        item = {"type": "function_call", "id": "fc1", "call_id": "c1",
+                                "name": "read_source", "arguments": json.dumps({"query": "README.md"})}
+                    else:
+                        item = {"type": "message", "id": f"m{turn_no}", "role": "assistant",
+                                "content": [{"type": "output_text", "text": json.dumps({"findings": []})}]}
+                    usage = {"input_tokens": input_tokens, "input_tokens_details": {"cached_tokens": 0},
+                             "output_tokens": 10, "output_tokens_details": {"reasoning_tokens": 0},
+                             "total_tokens": input_tokens + 10}
+                    events = [
+                        {"type": "response.created", "response": {"id": f"r{turn_no}"}},
+                        {"type": "response.output_item.done", "output_index": 0, "item": item},
+                        {"type": "response.completed", "response": {"id": f"r{turn_no}", "usage": usage}},
+                    ]
+                    stream = "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Content-Length", str(len(stream)))
+                    self.end_headers()
+                    self.wfile.write(stream)
+
+            with ThreadingHTTPServer(("127.0.0.1", 0), MockGateway) as server:
+                url = f"http://127.0.0.1:{server.server_port}/v1"
+                Thread(target=server.serve_forever, daemon=True).start()
+                try:
+                    with patch.dict(run_model.__globals__, GATEWAY=url), patch.dict(os.environ, REVIEW_KEY="local"):
+                        result = run_model(model, effort, "Check lookup retention", head, payload, head)
+                finally:
+                    server.shutdown()
+            return result, kept_per_request
+
+        verdict, kept = run_with_reported_tokens(270_000)
+        self.assertEqual(verdict[0], "success")
+        self.assertEqual(kept, [[len(payload)], [len(payload)]])
+        with self.assertRaisesRegex(ValueError, "Review context compacted"):
+            run_with_reported_tokens(860_000)
 
     def test_verifier_contracts_are_included_by_binding(self):
         # A real change to tools/verify without any contract name in its path.

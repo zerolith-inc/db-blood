@@ -12,7 +12,7 @@ from pathlib import Path
 
 from openai_codex import CodexConfig, ExternalMessage, Thread
 from openai_codex.client import CodexClient
-from openai_codex.generated.v2_all import ReasoningEffort
+from openai_codex.generated.v2_all import ContextCompactionThreadItem, ReasoningEffort
 
 REPO = "zerolith-inc/db"
 API = f"https://api.github.com/repos/{REPO}"
@@ -207,8 +207,10 @@ def is_safety_block(exc):
 
 def run_model(model, effort, instructions, head, payload, base=None):
     with tempfile.TemporaryDirectory() as home:
-        # ExternalMessage uses the tool output budget (four bytes per token).
+        # Use the models' 872k context window so 1 MB payloads plus 24 lookups
+        # never trigger App Server auto-compaction (~245k under the 272k default).
         Path(home, "config.toml").write_text(f"""
+model_context_window = 872000
 tool_output_token_limit = {max(MAX_INPUT_BYTES // 3, 260_000)}
 model_provider = "zerolith"
 web_search = "disabled"
@@ -236,6 +238,8 @@ multi_agent = false
                                  for name, (desc, schema) in TOOLS.items()]})
             result = Thread(client, started.thread.id).run(
                 ExternalMessage("review_input", payload), effort=effort, output_schema=SCHEMA)
+            if any(isinstance(item.root, ContextCompactionThreadItem) for item in result.items):
+                raise ValueError("Review context compacted; split the change into smaller PRs.")
             if result.status.value != "completed" or not result.final_response:
                 raise ValueError("Incomplete review")
             return report(json.loads(result.final_response))
