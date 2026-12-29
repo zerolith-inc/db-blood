@@ -145,14 +145,30 @@ def race(conn, deferred, child_first, commit, reference):
     conn.execute("DELETE FROM authors")
 
 
-def precedence(conn):
+def precedence(conn, reference):
     query(conn, "INSERT INTO books VALUES(1,9),(1,8)",
           [dict(error="23505", schema_name="public", table_name="books", constraint_name="books_pkey")])
     query(conn, "CREATE TABLE c(id integer PRIMARY KEY, k integer, "
                 "CONSTRAINT c_pkey FOREIGN KEY(k) REFERENCES authors(id))", [dict(error="42710")])
     query(conn, "INSERT INTO authors VALUES(1,'ivy')", [dict(tag="INSERT 0 1")])
+    # PostgreSQL treats changes to any ordinary unique key as key changes.
+    query(conn, "ALTER TABLE authors ADD COLUMN label text", [dict(tag="ALTER TABLE")])
     tx(conn, "BEGIN", "BEGIN")
     tx(conn, "UPDATE authors SET name='elm'", "UPDATE 1")
+    with psycopg.connect(conn.info.dsn, autocommit=True) as peer:
+        peer.pgconn.send_query(INSERT.encode())
+        if reference:
+            local["reference_wait"](conn, time.monotonic() + 4)
+        if select.select([peer.pgconn.socket], [], [], 0.08)[0]:
+            raise AssertionError("unique key UPDATE did not block a parent lookup")
+        query(conn, "ROLLBACK", [dict(tag="ROLLBACK")])
+        if not select.select([peer.pgconn.socket], [], [], 5)[0]:
+            raise AssertionError("parent lookup still blocked")
+        check("child insert", dict(tag="INSERT 0 1"), local["response"](peer.pgconn.get_result()))
+        check("child insert", None, peer.pgconn.get_result())
+    conn.execute("DELETE FROM books")
+    tx(conn, "BEGIN", "BEGIN")
+    tx(conn, "UPDATE authors SET label='elm'", "UPDATE 1")
     with psycopg.connect(conn.info.dsn, autocommit=True) as peer:
         peer.pgconn.send_query(INSERT.encode())
         if not select.select([peer.pgconn.socket], [], [], 5)[0]:
@@ -206,7 +222,7 @@ def exercise(conn, client, reference):
     if client == "prisma":
         index_wait(conn, reference)
     if client == "sqlalchemy":
-        precedence(conn)
+        precedence(conn, reference)
         for child_first in (False, True):
             for commit in (False, True):
                 race(conn, False, child_first, commit, reference)
