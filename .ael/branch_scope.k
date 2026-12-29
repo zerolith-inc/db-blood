@@ -69,6 +69,9 @@ ael.Flow("protected_branch_cases") {
         ael.Step(ref.component("control").operation("approve")) { action = "Approve A/staging into A exactly once. Also admit an authorized same-scope peer target and an unprotected A without changing the boundary. Refuse B and main as targets even with both grants. Change a reviewed target and restore its value. Refuse stale approval and masked descendants after restore. Leave rows, sequence and audit untouched on denial." },
         ael.Step(ref.component("control").operation("admit")) { action = "Keep A and B eligible while A opens more sessions. Check bounded turn-taking by protected branch at shared grants, separate recovery and cancellation progress, then work admission as protected demand clears." },
         "Block a protected writer behind an implicit transaction on its own branch. After a spare grant proves the retry blocked, release the lock with extended Sync during protected contention. Return the waiter to rotation before the next grant and commit its prefix and resumed statement exactly once.",
+        "Send cancellation for the waiting writer during the holder's committing Sync. Before resuming SQL, return 57014 and idle on the waiter, roll back its prefix, preserve the holder's commit and allow another query.",
+        "Move ix from t to u while DROP INDEX ix and then a reader wait on t. Keep u locked. When DROP INDEX releases t and waits on u without replying, give the reader its protected turn amid continuous main writes. Let main drain before unlocking u and completing the drop.",
+        "Reject a trace of two consecutive writes per branch repeated twice while both protected branches remain ready.",
         "After main wins a turn, keep a protected writer blocked on a row and pipeline eight Sync messages on the holder in an explicit transaction. Complete a ready main write before the pipeline drains. Keep the writer blocked and the holder in its transaction through every Sync.",
         "Share a protected branch turn between live and historical sessions on its immutable ID, including main. Recheck protection on existing connections. Neither an independent snapshot nor a work branch named after a history selector inherits that priority.",
         ael.Step(ref.component("control").operation("export_branch")) { action = "Pin A before a concurrent edit. Export that version alone. Repeat after masking. Revoke before release and require no artifact. Distinguish portable export from a snapshot or a disaster backup." },
@@ -99,8 +102,8 @@ impl.Bind(ref.flow("protected_branch_cases")) {
         impl.file("formal/vectors/legacy_stores.json", purpose = "Retain two acknowledged pre-release stores with different tenant IDs and the same database ID."),
         impl.file("formal/ProtectedAdmission.tla", purpose = "Interleave grants to two protected branches, spare work, recovery and cancellation."),
         impl.file("formal/ProtectedAdmission.cfg", purpose = "Select the finite admission model and its checks."),
-        impl.file("formal/admission_send.c", purpose = "Separate actual socket writes to observe which of two ready sessions received the first reply."),
-        impl.file("formal/protected_admission.py", purpose = "Compare durable SQL write order for one pipelined and four independently connected sessions on two protected branches. Exclude a lock waiter and check protection changes on existing sessions."),
+        impl.file("formal/admission_send.c", purpose = "Pause after socket writes and at a selected commit fsync to schedule branch contention and cancellation."),
+        impl.file("formal/protected_admission.py", purpose = "Compare durable SQL write order for one pipelined and four independently connected sessions on two protected branches. Check lock handoff after an index moves, cancellation during Sync and protection changes on existing sessions."),
         impl.file("formal/negative/rules.py", purpose = "Reject session-biased service and blocked recovery or cancellation.")
     ]
 }

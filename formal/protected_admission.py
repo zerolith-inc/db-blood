@@ -71,12 +71,16 @@ def during_burst(proc, cut, count):
                 raise AssertionError(("expected a cut during the burst", delta, count))
 
 
+def raw_socket(stack, conn):
+    sock = stack.enter_context(socket.socket(fileno=os.dup(conn.pgconn.socket)))
+    sock.settimeout(5)
+    return sock, stack.enter_context(sock.makefile("rb"))
+
+
 def burst(stack, conn, start, count):
     # Each complete Simple Query commits separately. All frames fit in one
     # socket read. Do not infer execution order from TCP response timing.
-    sock = stack.enter_context(socket.socket(fileno=os.dup(conn.pgconn.socket)))
-    sock.settimeout(5)
-    reader = stack.enter_context(sock.makefile("rb"))
+    sock, reader = raw_socket(stack, conn)
     sock.sendall(b"".join(frames["message"](b"Q", frames["string"](
         f"INSERT INTO items VALUES ({i},'ok')")) for i in range(start, start + count)))
 
@@ -102,9 +106,7 @@ def cancel_queued(proc, main, work):
     # Queue both sockets in one poll batch. The first protected response
     # witnesses a grant after intake, while the work Query still has none.
     with ExitStack() as stack:
-        sock = stack.enter_context(socket.socket(fileno=os.dup(work.pgconn.socket)))
-        sock.settimeout(5)
-        reader = stack.enter_context(sock.makefile("rb"))
+        sock, reader = raw_socket(stack, work)
         for explicit in (False, True):
             if explicit:
                 local["query"](work, "BEGIN; UPDATE items SET label='private' WHERE id=1",
@@ -134,9 +136,7 @@ def cancel_extended(proc, main, work):
     # Its cancellation must discard Bind and Execute through Sync.
     wire = frames["wire"]
     with ExitStack() as stack:
-        sock = stack.enter_context(socket.socket(fileno=os.dup(work.pgconn.socket)))
-        sock.settimeout(5)
-        reader = stack.enter_context(sock.makefile("rb"))
+        sock, reader = raw_socket(stack, work)
         with during_burst(proc, cli("history")["cut"], 60) as until:
             sock.sendall(wire["message"](b"H") + wire["parse"]("", "DELETE FROM items")
                          + wire["bind"]("", "") + wire["execute"]("") + wire["message"](b"S"))
@@ -169,9 +169,7 @@ def cancel_replacement(proc, main, work):
     ]
     for i, (request, replaces) in enumerate(cases):
         with ExitStack() as stack:
-            sock = stack.enter_context(socket.socket(fileno=os.dup(work.pgconn.socket)))
-            sock.settimeout(5)
-            reader = stack.enter_context(sock.makefile("rb"))
+            sock, reader = raw_socket(stack, work)
 
             def pair():
                 return frames["receive"](reader), frames["receive"](reader)
@@ -262,9 +260,7 @@ def sync_while_locked(proc, main, holder, waiter):
     # the lock, so even repeated wakeups cannot give the waiter a turn.
     check(main.execute("SELECT * FROM items ORDER BY id").fetchone(), (1, "base"))
     with ExitStack() as stack:
-        sock = stack.enter_context(socket.socket(fileno=os.dup(holder.pgconn.socket)))
-        sock.settimeout(5)
-        reader = stack.enter_context(sock.makefile("rb"))
+        sock, reader = raw_socket(stack, holder)
         remaining = 8
         with stepping(proc) as until:
             sock.sendall(frames["message"](b"S") * remaining)
@@ -280,12 +276,10 @@ def sync_while_locked(proc, main, holder, waiter):
         check(select.select([waiter.pgconn.socket], [], [], 0)[0], [])
 
 
-def sync_release(proc, stack, connect, main, spare, a, x):
+def sync_release(proc, stack, connect, main, spare, a, x, *, cancel=False):
     holder, waiter = connect("A"), connect("A")
     wire = frames["wire"]
-    sock = stack.enter_context(socket.socket(fileno=os.dup(holder.pgconn.socket)))
-    sock.settimeout(5)
-    reader = stack.enter_context(sock.makefile("rb"))
+    sock, reader = raw_socket(stack, holder)
     sock.sendall(wire["parse"]("", "UPDATE items SET label='held' WHERE id=2")
                  + wire["bind"]("", "") + wire["execute"]("") + wire["message"](b"H"))
     for frame in (wire["PARSED"], wire["BOUND"], frames["complete"]("UPDATE 1")):
@@ -298,19 +292,68 @@ def sync_release(proc, stack, connect, main, spare, a, x):
         until(waiter.pgconn.socket)
         prefix = local["next_result"](waiter, time.monotonic() + 5, "missing suspended prefix")
         check((prefix.command_status, waiter.pgconn.is_busy()), (b"UPDATE 1", True))
-        # Spare work proves the protected retry has blocked. Keep the
-        # second grant ready to prevent an idle poll before Sync and main.
-        drain_spare = burst(stack, spare, 400, 2)
+        # Spare work proves the protected retry has blocked. For the
+        # rotation check, leave another grant ready to prevent an idle poll.
+        drain_spare = burst(stack, spare, 399 if cancel else 400, 1 if cancel else 2)
         until(spare.pgconn.socket)
         sock.sendall(wire["message"](b"S"))
-        drain = burst(stack, main, 400, 12)
+        if cancel:
+            gate = Path(os.environ["ZEROLITH_STATE_DIR"]) / "commit"
+            gate.touch()
+            try:
+                proc.send_signal(signal.SIGCONT)
+                check(os.WIFSTOPPED(os.waitpid(proc.pid, os.WUNTRACED)[1]), True)
+                check(gate.exists(), False)
+                request = local["send_cancel"](stack, waiter)
+            finally:
+                gate.unlink(missing_ok=True)
+        else:
+            drain = burst(stack, main, 400, 12)
     check(frames["receive"](reader), (b"Z", b"I"))
+    if cancel:
+        local["cancel_eof"](request)
+        local["completion"](waiter, [{"error": "57014"}], "IDLE")
+        drain_spare()
+        check(waiter.execute("SELECT * FROM items ORDER BY id").fetchall()[:2],
+              [(1, "base"), (2, "held")])
+        check(writes(cut), [x, a])
+        return
     local["completion"](waiter, [{"tag": "UPDATE 1"}], "IDLE")
     drain_spare()
     drain()
     check(waiter.execute("SELECT * FROM items ORDER BY id").fetchall()[:2],
           [(1, "prefix"), (2, "resumed")])
     check(writes(cut), [x, x, a, 0, a] + [0] * 11)
+
+
+def moved_index(proc, stack, connect, main, spare, a, x):
+    # Open the reader before DROP for retry order, but enqueue DROP
+    # first at the lock. Both prefixes must arrive while the mover holds t.
+    mover, locker, reader, drop = [connect("A") for _ in range(4)]
+    mover.execute("CREATE TABLE t(v text); CREATE TABLE u(k bigint); CREATE INDEX ix ON t(v)")
+    mover.execute("BEGIN; DROP INDEX ix; CREATE INDEX ix ON u(k)")
+    locker.execute("BEGIN; SELECT * FROM u")
+    cut = cli("history")["cut"]
+    with stepping(proc) as until:
+        for conn, sql in [(drop, b"DROP INDEX ix"),
+                          (reader, b"SELECT * FROM t; INSERT INTO items VALUES (700,'read')")]:
+            conn.pgconn.send_query(b"SELECT * FROM items WHERE id=1; " + sql)
+            until(conn.pgconn.socket)
+            prefix = local["next_result"](conn, time.monotonic() + 5, "missing suspended prefix")
+            check((prefix.command_status, conn.pgconn.is_busy()), (b"SELECT 1", True))
+        drain_spare = burst(stack, spare, 700, 2)
+        until(spare.pgconn.socket)
+        mover.pgconn.send_query(b"COMMIT")
+        drain = burst(stack, main, 700, 12)
+    local["completion"](mover, [{"tag": "COMMIT"}], "IDLE")
+    drain_spare()
+    drain()
+    check(select.select([drop.pgconn.socket], [], [], 0)[0], [])
+    local["completion"](reader, [{"tag": "SELECT 0", "fields": [["v", 25, -1]], "rows": []},
+                                 {"tag": "INSERT 0 1"}], "IDLE")
+    locker.execute("COMMIT")
+    local["completion"](drop, [{"tag": "DROP INDEX"}], "IDLE")
+    check(writes(cut), [x, x, 0, a, 0, a] + [0] * 10 + [a])
 
 
 def expired_query(proc, stack, connect, main):
@@ -330,9 +373,7 @@ def expired_query(proc, stack, connect, main):
 
     # Empty Queries remain legal on the expired connection. They must
     # not monopolize dispatch while the protected branch is ready.
-    sock = stack.enter_context(socket.socket(fileno=os.dup(idle.pgconn.socket)))
-    sock.settimeout(5)
-    reader = stack.enter_context(sock.makefile("rb"))
+    sock, reader = raw_socket(stack, idle)
 
     def empty_reply():
         check(frames["receive"](reader), (b"I", b""))
@@ -363,7 +404,7 @@ def exercise(root):
     library = root / "admission_send.so"
     source = Path(__file__).with_name("admission_send.c")
     subprocess.run([os.environ["BLOOD_CC"], "-shared", "-fPIC", source, "-o", library], check=True)
-    env = dict(LD_PRELOAD=str(library), TEST_STEP=str(state / "step"))
+    env = dict(LD_PRELOAD=str(library), TEST_STEP=str(state / "step"), TEST_COMMIT=str(state / "commit"))
     with local["running"](sys.argv[1], data, port, **env) as (proc, main), ExitStack() as stack:
         def connect(name):
             return stack.enter_context(closing(psycopg.connect(workspace["dsn"](port, name), autocommit=True)))
@@ -400,6 +441,12 @@ def exercise(root):
         for drain in drains:
             drain()
         alternating(writes(cut), a, b)
+        try:
+            alternating([a, a, b, b] * 2, a, b)
+        except AssertionError:
+            pass
+        else:
+            raise AssertionError("consecutive protected grants accepted")
 
         cut = cli("history")["cut"]
         with local["free_descriptors"](proc, 1):
@@ -445,7 +492,9 @@ def exercise(root):
         cancel_extended(proc, main, connect("queued"))
         cancel_replacement(proc, main, connect("queued"))
         cancel_queued(proc, main, connect("queued"))
+        sync_release(proc, stack, connect, main, left, a, x, cancel=True)
         sync_release(proc, stack, connect, main, left, a, x)
+        moved_index(proc, stack, connect, main, left, a, x)
         expired_query(proc, stack, connect, main)
 
 

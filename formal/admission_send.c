@@ -12,3 +12,13 @@ ssize_t send(int fd, const void *data, size_t size, int flags) {
         raise(SIGSTOP);
     return n;
 }
+
+// The holder is the only writer during this step. Consume the gate
+// once so all remaining syncs in the same commit run normally.
+int fsync(int fd) {
+    int rc = syscall(SYS_fsync, fd);
+    const char *gate = getenv("TEST_COMMIT");
+    if (rc == 0 && gate && access(gate, F_OK) == 0 && unlink(gate) == 0)
+        raise(SIGSTOP);
+    return rc;
+}
