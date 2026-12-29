@@ -123,6 +123,26 @@ sed -i 's/lookup(0, /lookup(/g' store_tests.blood
 sed -i 's/scope: u64, //; s/scope + //' store.blood
 stage_plan store_tests.blood
 compare_tests
+# A second reviewed fixture patch is applied after the original plan.
+# Neither patch may change in a candidate or be retired on its own.
+single=$base
+history=docs/directory-history.patch
+echo '// reviewed fixture' >>other_tests.blood
+git diff -- other_tests.blood >"$history"
+git add "$history"
+base=$(git write-tree)
+reject_plan 'consume both Blood test patches together'
+git show "$base:$transition" >"$transition"
+echo '# unreviewed' >>"$history"
+reject_plan 'changed binary vector: docs/directory-history.patch'
+rm "$history"
+reject_plan 'consume both Blood test patches together'
+rm "$transition"
+compare_tests
+git restore other_tests.blood
+reject_plan 'changed Blood test file: other_tests.blood'
+git rm -q --cached "$history"
+base=$single
 echo '// unreviewed' >>other_tests.blood
 reject_plan 'changed Blood test file: other_tests.blood'
 rm other_tests.blood
