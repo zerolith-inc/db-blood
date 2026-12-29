@@ -496,6 +496,12 @@ before removing old files. A complete temporary archive receipt in the active
 log must match its checksum, the selected manifest and the digest of a WAL
 prefix ending at a frame boundary or zero. Recovery accepts interrupted
 writes and zero-filled staging without promoting a temporary receipt.
+Recovery and checkpoint staging retire validated temporary receipts while
+the source WAL still exists. A local checkpoint with a publication receipt
+or a held archive pin stores one fixed-size `cutover.v1` in the next log.
+It binds the two manifest digests, the previous WAL length and digest,
+the prior receipt and the held copy to that switch. It is never a restore
+dependency or a replacement for the selected manifest.
 Each journal frame must contain one put at the empty key. A member also
 checks the checkpoint, accepted ballot and publication markers against
 the complete WAL before replay, repair or collection. A failed decision
