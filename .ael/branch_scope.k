@@ -128,3 +128,25 @@ impl.Bind(ref.decision("standalone_identity")) {
         impl.file("checkpoint_files_tests.blood", purpose = "On native disk, refuse replaced log directories, renamed WALs and mixed log files before staging or collecting a checkpoint.")
     ]
 }
+
+ael.Flow("portable_sql_cases") {
+    title = "Move a committed SQL view to independent storage"
+    statement = "At the trusted engine boundary, exercise one pinned SQL view and an isolated new main. Keep authorization, masking, management publication and retries pending in protected_branch_cases."
+    mode = "pipeline"
+    steps = [
+        ael.Step(ref.component("control").operation("export_branch")) { action = "Fork the PostgreSQL items fixture. Delete the highest locator, roll back DDL after OID allocation and open a past cut after a later write. Hold it through collection and file release. Include only the cut's schema, constraints, definitions, rows and durable allocation marks. Exclude raw postings, private KV and source management data." },
+        ael.Step(ref.component("control").operation("import_branch")) { action = "Delete the source. Require an independently trusted digest. Refuse damage, unsupported versions, malformed dependencies, unsafe counters and invalid rows even with recomputed digests. Install a complete image once in an empty staging database. Reopen and replay PostgreSQL rows, both scan ranges and constraint errors. Check the next OID and heap locator, including gaps." }
+    ]
+    satisfies = [ref.requirement("branch_per_customer")]
+    preserves = [ref.invariant("protected_scope"), ref.invariant("historical_views"), ref.invariant("atomic_batch")]
+}
+
+impl.Bind(ref.flow("portable_sql_cases")) {
+    verified_by = [
+        impl.file("formal/BranchScope.lean", purpose = "Prove membership after index reconstruction, independence from private keys and fresh bounded tickets."),
+        impl.file("formal/postgres/direct_sql.jsonl", purpose = "Freeze the child SQL, fields, rows and diagnostics on PostgreSQL 18.7."),
+        impl.file("formal/postgres/direct_sql.py", purpose = "Compare real PostgreSQL sequential and index scans on the child."),
+        impl.file("pkg/executor/direct_tests.blood", purpose = "Observe the Blood SQL results and physical scan intervals against the same fixture."),
+        impl.file("pkg/executor/portable_tests.blood", purpose = "Exercise pinned export, independent installation, allocation gaps and semantic rejection on native files.")
+    ]
+}

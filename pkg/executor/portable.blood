@@ -1,0 +1,208 @@
+namespace executor
+
+// ZPV1 is a logical SQL image. Big-endian lengths and counts are u64,
+// OIDs are u32. Only the current SQL catalog and row codecs are accepted.
+// A trailing SHA-256 covers the header and body. Trust in the complete
+// file digest must come from outside the file.
+priv fn frame(mut out: Vec<u8>, bytes: Vec<u8>) {
+    out.push_u64_be(bytes.len())
+    out.push_bytes(bytes)
+}
+
+priv fn mark(db: branches.Database, reader: u64, key: Vec<u8>) -> u64 fails { branches.Error } {
+    let .Some(bytes) = db.get(reader, key)? else { return 0 }
+    if bytes.len() != 8 { fail .Corrupt }
+    std.bytes.load_u64_be(bytes, 0)
+}
+
+priv fn write_relation(mut out: Vec<u8>, db: branches.Database, reader: u64, name: str)
+    fails { branches.Error, catalog.Error } {
+    if db.get(reader, catalog.table_key(name)?)? != .Some([]) { fail catalog.Error.Corrupt }
+    frame(mut out, std.bytes.of_str(name))
+    out.push_u32_be(identity(db, reader, name)?.oid)
+}
+
+priv fn project_view(db: branches.Database, reader: u64) -> Vec<u8> fails { branches.Error, catalog.Error } {
+    let out = std.bytes.of_str("ZPV1")
+    out.push_u64_be(mark(db, reader, catalog.oid_counter())?)
+    let (tables, reserved) = schemas(db, reader)?
+    let defined = 0u64
+    out.push_u64_be(tables.len())
+    for image in tables {
+        let table = image.table
+        frame(mut out, catalog.encode(table)?)
+        out.push_u32_be(image.id.oid)
+        for field in table.columns {
+            if !field.primary { continue }
+            defined += 1
+            if image.primary is .Some(name) { write_relation(mut out, db, reader, name)? }
+            else { write_relation(mut out, db, reader, primary_candidate(table.name, 0))? }
+        }
+        defined += image.indexes.len()
+        out.push_u64_be(image.indexes.len())
+        for secondary in image.indexes {
+            write_relation(mut out, db, reader, secondary.index.name)?
+            out.push_u64_be(secondary.index.column)
+        }
+        out.push_u64_be(mark(db, reader, catalog.counter(table.name)?)?)
+        let heap = catalog.heap_group(table.name)?
+        let rows = db.scan(reader, heap.lower, heap.upper)?
+        out.push_u64_be(rows.len())
+        for item in rows {
+            let .Some(bytes) = item.value else { fail catalog.Error.Corrupt }
+            out.push_u64_be(catalog.locator(item.key)?)
+            // Preserve write-time arity. Rebuild validates every framed row.
+            frame(mut out, bytes)
+        }
+    }
+    // Each definition resolved its own namespace entry above. A leftover
+    // reservation would silently lose an index when rebuilding the image.
+    if defined != reserved { fail catalog.Error.Corrupt }
+    let checksum = std.crypto.sha256(out.view_of())
+    out.push_bytes(checksum)
+    out
+}
+
+// The trusted caller owns the full-view authorization and history pin
+// through the final release check. Returned bytes are still private.
+pub fn export_view(mut e: transactions.Engine, now: u64, access: branches.Access) -> Vec<u8>
+    needs { std.sys.Fs, commit.Events, Pglz } fails { branches.Error, catalog.Error } {
+    let bytes = e.read_history(now, access, project_view)?
+    let _ = rebuild(bytes)?
+    bytes
+}
+
+priv fn block(mut r: std.bytes.Reader) -> Vec<u8> fails { catalog.Error } {
+    let .Some(n) = r.u64_be() else { fail .Corrupt }
+    if n > r.remaining() { fail .Corrupt }
+    let .Some(data) = r.take(n) else { fail .Corrupt }
+    data.to_vec()
+}
+
+priv fn read_identifier(mut r: std.bytes.Reader) -> str fails { catalog.Error } {
+    let .Ok(name) = try std.text.from_utf8(block(mut r)?) else { fail .Corrupt }
+    if name.is_empty() || name.len() > 63 || name.contains("\0") { fail .Corrupt }
+    name
+}
+
+priv struct Installation {
+    high: u64,
+    oids: std.BTreeSet<u32>,
+    edits: Vec<types.Change>,
+    size: u64 = 33, // ZBE1 anonymous main write including the change count.
+}
+
+priv fn Installation.add(mut dest: Installation, move key: Vec<u8>, move data: Vec<u8>) fails { catalog.Error } {
+    dest.size += 8 + key.len() + data.len()
+    if dest.size > commit.MAX_ENTRY_SIZE { fail .Corrupt }
+    dest.edits.push(.{ key, value: .Some(data) })
+}
+
+priv fn Installation.number(mut dest: Installation, move key: Vec<u8>, n: u64) fails { catalog.Error } {
+    let data: Vec<u8> = []
+    data.push_u64_be(n)
+    dest.add(move key, move data)?
+}
+
+priv fn Installation.relation(mut dest: Installation, mut r: std.bytes.Reader, name: str, move schema: Vec<u8>) -> u32
+    fails { catalog.Error } {
+    let .Some(oid) = r.u32_be() else { fail .Corrupt }
+    if name.len() > 63 || oid < 16384 || oid.to_u64() - 16384 >= dest.high || !dest.oids.insert(oid) {
+        fail .Corrupt
+    }
+    let data: Vec<u8> = []
+    data.push_u32_be(oid)
+    dest.add(catalog.relation_oid(name)?, move data)?
+    dest.add(catalog.table_key(name)?, move schema)?
+    oid
+}
+
+priv fn Installation.table(mut dest: Installation, mut r: std.bytes.Reader)
+    needs { Pglz } fails { catalog.Error, Diagnostic } {
+    let schema = block(mut r)?
+    let table = catalog.decode(schema)?
+    if !table.indexes.is_empty() || table.columns.len() > 1600 { fail catalog.Error.Corrupt }
+    let _ = dest.relation(mut r, table.name, move schema)?
+    let indexes: Vec<WriteIndex> = []
+    for i in 0..table.columns.len() {
+        let field = table.columns[i]
+        if field.name.len() > 63 || system_column(field.name).is_some() { fail catalog.Error.Corrupt }
+        if !field.primary { continue }
+        if !field.required || !indexes.is_empty() { fail catalog.Error.Corrupt }
+        let name = read_identifier(mut r)?
+        let oid = dest.relation(mut r, name, [])?
+        dest.add(catalog.primary_name(table.name)?, std.bytes.of_str(name))?
+        indexes.push(.{ oid, index: .{ name, column: i }, primary: true })
+    }
+    let .Some(total) = r.u64_be() else { fail catalog.Error.Corrupt }
+    for _ in 0..total {
+        let name = read_identifier(mut r)?
+        let oid = dest.relation(mut r, name, [])?
+        let .Some(column) = r.u64_be() else { fail catalog.Error.Corrupt }
+        if column >= table.columns.len() { fail catalog.Error.Corrupt }
+        dest.number(catalog.definition(table.name, name)?, column)?
+        indexes.push(.{ oid, index: .{ name, column }, primary: false })
+    }
+    let .Some(high) = r.u64_be() else { fail catalog.Error.Corrupt }
+    if high > 0 { dest.number(catalog.counter(table.name)?, high)? }
+    let .Some(count) = r.u64_be() else { fail catalog.Error.Corrupt }
+    let prior = 0u64
+    for _ in 0..count {
+        let .Some(id) = r.u64_be() else { fail catalog.Error.Corrupt }
+        if id <= prior || id > high { fail catalog.Error.Corrupt }
+        prior = id
+        let data = block(mut r)?
+        let (values, stored) = catalog.decode_canonical_row(table, data)?
+        for i in 0..values.len() { check_required(table, i, values[i])? }
+        check_heap_width(values[..stored])?
+        let heap = catalog.heap(table.name, id)?
+        for item in indexes {
+            let i = item.index.column
+            let kind = table.columns[i].kind
+            check_index_size(table.name, item.index.name, values[i])?
+            let key = if item.primary { catalog.primary(table.name, kind, values[i])? }
+                else { catalog.index(table.name, item.index.name, kind, values[i], id)? }
+            dest.add(move key, heap.clone())?
+        }
+        dest.add(move heap, move data)?
+    }
+}
+
+priv fn decode_image(bytes: Vec<u8>) -> Vec<types.Change> needs { Pglz } fails { catalog.Error, Diagnostic } {
+    if bytes.len() < 52 || bytes.len() > commit.MAX_ENTRY_SIZE { fail catalog.Error.Corrupt }
+    let end = bytes.len() - 32
+    if !std.bytes.eq(bytes[end..], std.crypto.sha256(bytes[..end])) { fail catalog.Error.Corrupt }
+    let r = std.bytes.Reader.new(bytes[..end])
+    let .Some(tag) = r.take(4) else { fail catalog.Error.Corrupt }
+    if !std.bytes.eq(tag, "ZPV1") { fail catalog.Error.Corrupt }
+    let .Some(high) = r.u64_be() else { fail catalog.Error.Corrupt }
+    if high > 4294967296u64 - 16384 { fail catalog.Error.Corrupt }
+    let dest = Installation { high, oids: std.BTreeSet.new(), edits: [] }
+    // Even an empty image consumes version zero.
+    dest.number(catalog.oid_counter(), high)?
+    let .Some(count) = r.u64_be() else { fail catalog.Error.Corrupt }
+    for _ in 0..count { dest.table(mut r)? }
+    if !r.is_empty() { fail catalog.Error.Corrupt }
+    // Ordinary writes coalesce repeated keys. Reject duplicate primary
+    // keys and relation names before they can overwrite any earlier entry.
+    dest.edits.sort_by { a, b => a.key.cmp(b.key) }
+    for i in 1..dest.edits.len() {
+        if dest.edits[i - 1].key == dest.edits[i].key { fail catalog.Error.Corrupt }
+    }
+    dest.edits
+}
+
+priv fn rebuild(bytes: Vec<u8>) -> Vec<types.Change> needs { Pglz } fails { catalog.Error } {
+    try { decode_image(bytes)? } catch { _ => fail catalog.Error.Corrupt }
+}
+
+// Only for a new, unpublished database owned by a trusted operator.
+// Identity assignment, authority and atomic namespace publication belong
+// to that operator. Never treat the embedded checksum as authorization.
+pub fn import_trusted(mut db: branches.Database, now: u64, bytes: Vec<u8>, expected: [u8; 32]) -> u64
+    needs { std.sys.Fs, commit.Events, Pglz } fails { std.sys.IoError, commit.Error, branches.Error, catalog.Error } {
+    if db.version()? != 0 { fail branches.Error.Invalid }
+    if std.crypto.sha256(bytes) != expected { fail catalog.Error.Corrupt }
+    let edits = rebuild(bytes)?
+    db.apply(now, .Write { branch: 0, changes: edits })?
+}
