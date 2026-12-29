@@ -313,9 +313,50 @@ def host_cases(root, files, points, plans):
         compare("preserve archive", contents(work / "objects"), before)
 
 
+def local_surplus(root, files, point, stale):
+    # Keep the third frame outside the durable floor. Its genuine header
+    # and every visible byte of the journal lengths must admit a torn write.
+    _, end = point
+    wal = files[WAL]
+    for visible in (*range(60, 69), len(wal) - end):
+        db, dest = root / f"floor-{visible}", root / f"objects-{visible}"
+        stage(db, files, point)
+        dest.mkdir(mode=0o700)
+        (db / WAL).write_bytes(wal[:end + visible])
+        result = subprocess.check_output([sys.argv[1], db, "publish-local", "-", dest, "-"], timeout=10)
+        compare("only the durable prefix", result.split()[:2], [b"published", b"12"])
+        compare("surplus preserved", (db / WAL).read_bytes(), wal[:end + visible])
+
+    # Recompute the header CRC32C so only the inner lengths reveal the
+    # boundary between the genuine surplus frame and the legacy record.
+    db, dest = root / "mixed-floor", root / "mixed-objects"
+    stage(db, files, point)
+    dest.mkdir(mode=0o700)
+
+    def header_crc(data):
+        crc = 0xffffffff
+        for byte in data[end:end + 56]:
+            crc ^= byte
+            for _ in range(8):
+                crc = (crc >> 1) ^ (0x82f63b78 if crc & 1 else 0)
+        return struct.pack("<I", crc ^ 0xffffffff)
+
+    compare("genuine header CRC", header_crc(wal), wal[end + 56:end + 60])
+    mixed = bytearray(wal + stale)
+    for extra in (0, 1):
+        struct.pack_into("<I", mixed, end + 52, len(mixed) - end + extra)
+        mixed[end + 56:end + 60] = header_crc(mixed)
+        (db / WAL).write_bytes(mixed)
+        before = contents(db)
+        refused([sys.argv[1], db, "publish-local", "-", dest, "-"])
+        compare("mixed source unchanged", contents(db), before)
+        compare("no upload", list(dest.iterdir()), [])
+
+
 def legacy_staging(root, files, points):
     old = json.loads(Path(__file__).with_name("vectors").joinpath("legacy_stores.json").read_text())[0]
     stale = bytes.fromhex(old["db/log-0/wal"])
+    local_surplus(root, files, points[12], stale)
     db = root / "interrupted"
     db.mkdir()
     for action, expected in cases.items():
