@@ -501,16 +501,29 @@ Before staging a checkpoint, the writer verifies the selected manifest, runs,
 head and complete WAL. It rechecks both generations and the selected manifest
 before publication and cleanup. A mismatch stops the switch and leaves the
 previous WAL available for repair. Recovery rechecks the selected generation
-before removing old files. A complete temporary archive receipt in the active
+before removing old files. Every complete archive receipt in the active
 log must match its checksum, the selected manifest and the digest of a WAL
 prefix ending at a frame boundary or zero. Recovery accepts interrupted
 writes and zero-filled staging without promoting a temporary receipt.
 Recovery and checkpoint staging retire validated temporary receipts while
-the source WAL still exists. A local checkpoint with a publication receipt
+the source WAL still exists. A temporary receipt in a retired log therefore
+stops recovery. Numbered verification directories may contain unrelated
+files, but a nested journal stops recovery before repair or collection.
+A local checkpoint with a publication receipt
 or a held archive pin stores one fixed-size `cutover.v1` in the next log.
 It binds the two manifest digests, the previous WAL length and digest,
 the prior receipt and the held copy to that switch. It is never a restore
 dependency or a replacement for the selected manifest.
+
+An unpublished log needs independent evidence for each complete receipt,
+including a temporary one. The installed cutover and any fully staged next
+selector must agree. Earlier directories with just a complete staged selector
+can still prove the binding. Without either witness, even matching tokens
+cannot distinguish another checkpoint and recovery leaves the files intact.
+Cleanup syncs receipt removal before removing either witness. Publication
+also checks the active log's temporary receipts before retiring the preceding
+generation's receipt, even when its WAL has already been removed.
+
 Each journal frame must contain one put at the empty key. A member also
 checks the checkpoint, accepted ballot and publication markers against
 the complete WAL before replay, repair or collection. A failed decision
