@@ -78,6 +78,7 @@ priv fn allows_recovery(item: parser.Located) -> bool {
 priv enum Binding { Deferred, Reads(Vec<str>), Scan { table: str, path: Path }, NoRows, Insert(u64), Modify(u32) }
 
 priv struct Pending {
+    advisory: Vec<Option<str>> = [],
     binding: Binding = .Deferred,
     phase: Phase = .Simple,
     temporary: bool = false,
@@ -115,6 +116,9 @@ pub struct Session {
     priv origins: bool = false,
     priv owner: Option<u64>,
     priv tx: u64,
+    priv connection: u64 = 0,
+    priv isolation: str = "read committed",
+    priv read_only: bool = false,
     priv executed: bool = false,
     // A failed cycle can be idle or in a failed explicit transaction.
     priv discard: bool = false,
@@ -219,6 +223,8 @@ priv fn discarding(mut s: Session, e: transactions.Engine) -> bool fails { trans
 pub fn Session.disconnect(mut s: Session, mut e: transactions.Engine)
     fails { transactions.Error, branches.Error } {
     bind(mut s, e)?
+    let _ = e.advisory_unlock(s.connection, .None)
+    s.connection = 0
     s.prepared.clear()
     s.temporary = transactions.Temporary.new()
     s.discard = false
@@ -515,7 +521,10 @@ pub fn Session.sync_live(mut s: Session, mut e: transactions.Engine) -> State
             s.completed = move results
             return s.state
         }
-        let _ = finish(mut s, mut e, now, false)?
+        try { let _ = finish(mut s, mut e, now, false)? } catch {
+            transactions.Error.Serialization => s.completed.push(.Failure(.{ code: "40001" })),
+            _ => ?,
+        }
     }
     s.state
 }
@@ -723,6 +732,9 @@ priv fn run(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, mut 
             }
         }
     } catch {
+        transactions.Error.Serialization => {
+            results.push(.Failure(.{ code: "40001" }))
+        },
         err => {
             s.completed = move results
             reject(mut s, mut e, batch.phase != .Simple)?
@@ -807,7 +819,7 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
             // SHOW returns a row descriptor. Transaction control
             // and DDL take effect at Execute, never at Parse or Describe.
             match stmt {
-                .Show(_) | .JoinRows(_) | .Select { .. } | .ObjectIds(_) | .Catalog(_) | .Insert { .. } | .Update { .. } | .Delete { .. } => {},
+                .AdvisoryCalls(_) | .Show(_) | .JoinRows(_) | .Select { .. } | .ObjectIds(_) | .Catalog(_) | .Insert { .. } | .Update { .. } | .Delete { .. } => {},
                 .Unsupported if located.savepoint.is_none() => {
                     results.push(.Failure(.{ code: "0A000" }))
                     return
@@ -849,9 +861,23 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
                 .Historical(access, _) => e.begin_history(access, now)?,
                 .Closed => fail transactions.Error.Invalid,
             }
+            if s.connection == 0 { s.connection = s.tx }
+            e.advisory_session(s.tx, s.connection)?
             e.attach_temporary(s.tx, s.temporary)?
+            s.isolation = if historical { "repeatable read" } else { default_level(s) }
+            s.read_only = historical || setting(s, "default_transaction_read_only") == .Some("on")
+            if !historical {
+                let .Ok(level) = try isolation_level(s.isolation) else { fail transactions.Error.Invalid }
+                if !e.configure(s.tx, level, s.read_only)? { fail transactions.Error.Invalid }
+            }
         }
-        if stmt is .Begin {
+        if stmt is .Begin || stmt is .BeginWith(_) {
+            if stmt is .BeginWith(options) && s.state is .Idle {
+                try { set_transaction(mut s, mut e, options, false)? } catch {
+                    Diagnostic { code, .. } => { results.push(.Failure(.{ code })); return },
+                    _ => ?,
+                }
+            }
             if batch.phase == .Simple { drop_portal(mut s, mut e)? }
             if s.state is .InTrans && message_level(s) != "error" { results.push(.Warning(.AlreadyInTransaction)) }
             s.state = .InTrans
@@ -868,6 +894,26 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
         let answer: Option<Output> = try {
             if located.savepoint is .Some(command) {
                 .Some(savepoint_command(mut s, mut e, command)?)
+            } else if stmt is .SetTransaction(options, defaults) {
+                set_transaction(mut s, mut e, options, defaults)?
+                .Some(.Command("SET"))
+            } else if stmt is .Set { name, value, reset, .. } && name == "transaction_isolation" {
+                let level = std.text.ascii_lower_str(value ?? default_level(s))
+                set_transaction(mut s, mut e, .{ isolation: .Some(level) }, false)?
+                .Some(.Command(if reset { "RESET" } else { "SET" }))
+            } else if stmt is .ResetAll {
+                reset_all(mut s)
+                .Some(.Command("RESET"))
+            } else if stmt is .DiscardAll {
+                if s.state != .Idle || batch.statements.len() != 1 || s.executed { fail Diagnostic { code: "25001" } }
+                reset_all(mut s)
+                s.temporary = transactions.Temporary.new()
+                e.attach_temporary(s.tx, s.temporary)?
+                let _ = e.advisory_unlock(s.connection, .None)
+                s.prepared.clear()
+                .Some(.Command("DISCARD ALL"))
+            } else if stmt is .AdvisoryCalls(calls) {
+                .Some(advisory_select(mut e, s, now, calls, analyzing(batch.phase), mut batch.params, mut batch.advisory, batch.fetch.formats)?)
             } else if stmt is .Deallocate(name) {
                 if name is .Some(id) {
                     if s.prepared.remove(id).is_none() { fail Diagnostic { code: "26000" } }
@@ -917,6 +963,8 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
         } catch {
             Diagnostic { code, schema, table, column, constraint, position } =>
                 .Some(.Failure(.{ code, schema, table, column, constraint, position: parser.character_position(batch.sql, position) })),
+            transactions.Error.Serialization => .Some(.Failure(.{ code: "40001" })),
+            transactions.Error.ReadOnly => .Some(.Failure(.{ code: "25006" })),
             transactions.Error.MissingSavepoint => .Some(.Failure(.{ code: "3B001" })),
             transactions.Error.Waiting => .None,
             transactions.Error.BudgetExceeded => .Some(.Failure(.{ code: "53400" })),
