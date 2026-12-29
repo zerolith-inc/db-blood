@@ -6,10 +6,11 @@ import os
 from pathlib import Path
 import runpy
 import signal
+import subprocess
 import sys
 import tempfile
 import time
-from threading import Barrier
+from threading import Barrier, Thread
 
 import psycopg
 
@@ -143,7 +144,12 @@ def scenario(exe, root):
             check(approved["review_id"], report["review_id"])
             check(approved["original"]["branch_id"], trial)
             check(approved["original"]["version"], report["source_version"])
-            check(cli("status", "--retention")["physical_bytes"] > 0, True)
+            # This server has no checkpoint, so its runs exist only in the WAL.
+            retained = cli("status", "--retention")
+            check([retained[k] for k in ("physical_bytes", "reclaimable_bytes", "reclaimed_bytes")], [0, 0, 0])
+            check(retained["encoded_estimate"] > 0, True)
+            check(retained["recovery"], dict(wal_bytes=(data / "db.v2/log2-0/wal.v2").stat().st_size, checkpoint_bytes=0))
+            check({r["referenced_bytes"] for r in retained["roots"]}, {0})
             main.execute("BEGIN")
             main.execute("UPDATE t SET v='lost' WHERE k=1")
             proc.kill()
@@ -253,7 +259,213 @@ def more_cases(exe, root):
         check(cli(*invocation), accepted)
 
 
+def directories(root):
+    local["configure"](root)
+    data, state = root / "db", root / "state"
+    for directory in data, state:
+        directory.mkdir(mode=0o700)
+    os.environ.update(ZEROLITH_ADMIN_SOCKET=str(root / "operator.sock"), ZEROLITH_STATE_DIR=str(state))
+    return data, local["free_port"]()
+
+
+def extended(conn, sql):
+    result = conn.pgconn.exec_params(sql, [])
+    return (result.command_status or b"").decode() or result.error_field(67).decode()
+
+
+def time_limits(exe, root):
+    data, port = directories(root)
+    shim, offset = root / "clock.so", root / "offset"
+    source = Path(__file__).with_name("postgres") / "offset_clock.c"
+    subprocess.run([os.environ["BLOOD_CC"], "-shared", "-fPIC", source, "-o", shim], check=True)
+    offset.write_text("0")
+
+    def limit(*args):
+        return cli("budget", "set", "postgres", *map(str, args))
+
+    def spent():
+        return cli("budget", "show", "postgres")["spent"]["execution_ms"]
+
+    with local["running"](exe, data, port, LD_PRELOAD=str(shim), TEST_CLOCK_OFFSET=str(offset)) as (proc, main), \
+            closing(psycopg.connect(workspace["dsn"](port, "main"), autocommit=True)) as peer:
+        main.execute("CREATE TABLE t(k bigint PRIMARY KEY, v text)")
+        main.execute("INSERT INTO t VALUES (1,'a')")
+
+        def blocked_update(change):
+            replies = []
+
+            def update():
+                try:
+                    replies.append(peer.execute("UPDATE t SET v='waiter' WHERE k=1").statusmessage)
+                except psycopg.Error as error:
+                    replies.append(error.sqlstate)
+
+            main.execute("BEGIN")
+            main.execute("UPDATE t SET v='holder' WHERE k=1")
+            waiter = Thread(target=update)
+            waiter.start()
+            time.sleep(0.2)
+            change()
+            check((waiter.is_alive(), proc.poll()), (True, None))
+            main.execute("ROLLBACK")
+            waiter.join(10)
+            return replies
+
+        # The wall clock steps back during a metered lock wait. Monotonic
+        # accounting continues and neither session is disconnected.
+        limit("--execution-ms", 100000)
+
+        def step():
+            offset.write_text("-2")
+            time.sleep(0.4)
+            offset.write_text("0")
+            time.sleep(0.1)
+
+        before = spent()
+        check(blocked_update(step), ["UPDATE 1"])
+        check(600 <= spent() - before < 5000, True)
+
+        # Rolling back stays possible while the clock is behind.
+        main.execute("BEGIN")
+        tx = main.execute("SELECT zerolith.track_transaction()").fetchone()[0]
+        offset.write_text("-2")
+        main.execute("ROLLBACK")
+        check(cli("transaction", "show", tx)["status"], "aborted")
+        offset.write_text("0")
+
+        # Raising or removing a limit applies to the statement now waiting.
+        for edit in (["--execution-ms", 100000], []):
+            limit("--execution-ms", spent() + 400)
+            check(blocked_update(lambda: (limit(*edit), time.sleep(0.6))), ["UPDATE 1"])
+        limit("--execution-ms", spent() + 200)
+        try:
+            blocked_update(lambda: time.sleep(0.5))
+        except AssertionError as error:
+            check(error.args, (((False, None), (True, None)),))
+            main.execute("ROLLBACK")
+        else:
+            raise AssertionError("an exhausted waiter kept its statement")
+
+        # Exhaustion refuses work but not discarding it, in either protocol.
+        for run in (lambda c, s: extended(c, s), lambda c, s: (c.pgconn.exec_(s).command_status or b"").decode()):
+            limit()
+            with closing(psycopg.connect(workspace["dsn"](port, "main"), autocommit=True)) as conn:
+                for sql in (b"BEGIN", b"SAVEPOINT s", b"UPDATE t SET v='x' WHERE k=1"):
+                    run(conn, sql)
+                limit("--execution-ms", spent())
+                check(extended(conn, b"SELECT * FROM t"), "53400")
+                check(conn.info.transaction_status.name, "INERROR")
+                check(run(conn, b"ROLLBACK TO s"), "ROLLBACK")
+                check(conn.info.transaction_status.name, "INTRANS")
+                check(extended(conn, b"COMMIT"), "53400")
+                check(run(conn, b"ROLLBACK"), "ROLLBACK")
+                check(conn.info.transaction_status.name, "IDLE")
+
+        # Metered reads leave no version behind and share durable grants.
+        limit("--execution-ms", 1000000)
+        log = data / "db.v2/log2-0/wal.v2"
+        version, size, start = cli("status", "--retention")["version"], log.stat().st_size, spent()
+        for _ in range(500):
+            main.execute("SELECT * FROM t WHERE k=1")
+        total = spent()
+        check(total - start >= 500, True)
+        check(cli("status", "--retention")["version"], version)
+        check(log.stat().st_size - size < 500 * 40, True)
+        check(cli("budget", "show", "postgres")["reserved"]["execution_ms"], 0)
+        local["stop"](proc, main, signal.SIGTERM)
+    with local["running"](exe, data, port):
+        check((spent(), cli("status", "--retention")["version"]), (total, version))
+
+
+def review_reports(exe, root):
+    data, port = directories(root)
+
+    def review(source, status):
+        report = cli("review", "create", source, "--into", "main")
+        check(report["status"], status)
+        return report
+
+    def approve(report):
+        return cli("review", "approve", str(report["review_id"]), "--source-version", str(report["source_version"]),
+                   "--target-version", str(report["target_version"]))
+
+    def show(report):
+        return cli("review", "show", str(report["review_id"]))
+
+    with local["running"](exe, data, port) as (_, main):
+        main.execute("CREATE TABLE t(k bigint PRIMARY KEY, v text)")
+        main.execute("INSERT INTO t VALUES (1,'one'),(2,'two'),(3,'three')")
+        main.execute("CREATE INDEX old ON t(v)")
+        cli("branch", "create", "trial", "--from", "main", "--ttl", "6")
+        with closing(psycopg.connect(workspace["dsn"](port, "trial"), autocommit=True)) as trial:
+            for sql in ["CREATE TABLE fresh(k bigint PRIMARY KEY, n bigint)", "CREATE INDEX by_n ON fresh(n)",
+                        "INSERT INTO fresh VALUES (1,10)", "ALTER TABLE t ADD COLUMN w text", "CREATE INDEX by_v ON t(v)",
+                        "DROP INDEX old", "UPDATE t SET v='ONE' WHERE k=1"]:
+                trial.execute(sql)
+            first = review("trial", "ready")
+            key = dict(name="k", type="bigint", constraint="primary_key")
+            text = dict(name="v", type="text", constraint="nullable")
+            before = dict(primary_key="t_pkey", columns=[key, text], indexes=[dict(name="old", column="v")])
+            after = dict(primary_key="t_pkey", columns=[key, text, dict(text, name="w")], indexes=[dict(name="by_v", column="v")])
+            fresh = dict(primary_key="fresh_pkey", columns=[key, dict(name="n", type="bigint", constraint="nullable")],
+                         indexes=[dict(name="by_n", column="n")])
+            check(first["schema"], [dict(table="t", before=before, after=after), dict(table="fresh", before=None, after=fresh)])
+            check(first["locks"], [dict(table="t", mode="ACCESS EXCLUSIVE"), dict(table="t", mode="SHARE"),
+                                   dict(table="t", mode="ROW EXCLUSIVE"), dict(table="fresh", mode="ACCESS EXCLUSIVE"),
+                                   dict(table="fresh", mode="SHARE"), dict(table="fresh", mode="ROW EXCLUSIVE")])
+            check((first["conflicts"], first["state"], show(first)), ([], "open", first))
+            other = review("trial", "ready")
+            cli("review", "close", str(other["review_id"]))
+            check(show(other), dict(other, state="closed"))
+            approve(first)
+            check(show(first), dict(first, state="approved"))
+
+            # The approved definitions already match. Only later work remains.
+            check(review("trial", "empty")["effects"], [])
+            trial.execute("INSERT INTO fresh VALUES (2,20)")
+            trial.execute("INSERT INTO t VALUES (4,'four','w')")
+            main.execute("INSERT INTO fresh VALUES (9,90)")
+            second = review("trial", "ready")
+            check(second["effects"], [["insert", "t", [4, "four", "w"]], ["insert", "fresh", [2, 20]]])
+            check((second["schema"], second["locks"]), ([], [dict(table="t", mode="ROW EXCLUSIVE"), dict(table="fresh", mode="ROW EXCLUSIVE")]))
+            approve(second)
+            check(main.execute("SELECT k FROM fresh WHERE n=20").fetchall(), [(2,)])
+            check(main.execute("SELECT * FROM fresh ORDER BY k").fetchall(), [(1, 10), (2, 20), (9, 90)])
+
+            # Changed rows and a changed definition still conflict.
+            main.execute("UPDATE fresh SET n=21 WHERE k=2")
+            main.execute("UPDATE t SET v='main' WHERE k=2")
+            main.execute("DELETE FROM t WHERE k=3")
+            trial.execute("UPDATE t SET v='trial' WHERE k=2")
+            trial.execute("UPDATE t SET v='trial' WHERE k=3")
+            blocked = review("trial", "blocked")
+            check([(c["table"], c["kind"], c["key"]) for c in blocked["conflicts"]],
+                  [("t", "update_update", [2]), ("t", "update_delete", [3]), ("fresh", "insert_insert", [2])])
+            main.execute("ALTER TABLE fresh ADD COLUMN extra text")
+            changed = [c for c in review("trial", "blocked")["conflicts"] if c["kind"] == "definition"]
+            check([(c["reason"], c["relation"], len(c["source"]["columns"]), len(c["target"]["columns"])) for c in changed],
+                  [("relation_conflict", "fresh", 2, 3)])
+
+        # A name alone never joins two creations. Equal contents are final.
+        cli("branch", "create", "peer", "--from", "main")
+        with closing(psycopg.connect(workspace["dsn"](port, "peer"), autocommit=True)) as peer:
+            for conn in main, peer:
+                conn.execute("CREATE TABLE twin(k bigint PRIMARY KEY)")
+                conn.execute("INSERT INTO twin VALUES (1)")
+                conn.execute("CREATE INDEX twin_k ON twin(k)")
+            review("peer", "empty")
+            peer.execute("INSERT INTO twin VALUES (2)")
+            check([c["kind"] for c in review("peer", "blocked")["conflicts"]], ["definition"])
+        while time.time() < first["expires_at"] + 1:
+            time.sleep(0.1)
+        for report in first, other:
+            cli("review", "show", str(report["review_id"]), error="expired")
+
+
 if __name__ == "__main__":
+    for case in time_limits, review_reports:
+        with tempfile.TemporaryDirectory() as directory:
+            case(sys.argv[1], Path(directory))
     with tempfile.TemporaryDirectory() as directory:
         scenario(sys.argv[1], Path(directory))
     with tempfile.TemporaryDirectory() as directory:

@@ -23,6 +23,8 @@ For example, a table created on main with OID 16384, a bigint key and a text lab
 }
 ```
 
+The optional top-level `revision` string labels a policy. The receipt returns it as `policy_label` together with `policy_revision`, a SHA-256 over the canonical rules and label. Reordering the rules, changing the request ID or choosing another branch name keeps the same revision. The database stores it with the masked root.
+
 Masking may require transforming every row. The database rebuilds indexes and statistics from the transformed data alone and starts an independent history at that point. The agent receives neither the original history nor the replacement mapping. Even after repeated copies and restores from checkpoints, you cannot diff the result against the original production branch or apply it directly to production. Row counts or combinations of retained columns may still identify individuals.
 
 ## 2. Set limits on the work
@@ -35,13 +37,13 @@ An administrator can set a budget with a command such as `zerolith budget set ag
 
 The database reserves rows and bytes together before making a change. If two connections request the last available row at the same time, only one can reserve it. Exceeding a limit fails the statement with `53400`. A rollback releases the reservations for the work it discards. It cannot refund elapsed execution time or independently committed sequence allocations. Exhausting the time budget or stalling while sending results can interrupt work independently of any loss of authorization.
 
-Use `zerolith budget show agent-a` to inspect limits, spent work and reservations. Each set replaces all limits and preserves consumption. The local server checks elapsed time at statement and row boundaries, during waits and during result delivery. A synchronous call such as parsing or sorting can run until the next check. An outstanding time grant counts as spent after a crash.
+Use `zerolith budget show agent-a` to inspect limits, spent work and reservations. Each set replaces all limits and preserves consumption. The local server checks elapsed time at statement and row boundaries, during waits and during result delivery. Each check reads the current limit, so raising or removing it also applies to a statement already waiting. Wall clock corrections do not affect this accounting. After exhaustion a client can still run ROLLBACK or ROLLBACK TO SAVEPOINT in either protocol. A synchronous call such as parsing or sorting can run until the next check. Consecutive statements can share one durable grant of up to 50 milliseconds. An outstanding grant counts as spent after a crash.
 
 To save progress, an authorized user creates a named snapshot. To retry, create a new branch from that snapshot. A checkpoint excludes uncommitted changes, and restoring it does not replenish the budget.
 
 ## 3. Preview the effects on production
 
-As an administrator, run `zerolith review create trial --into main --checks checks.sql`. This step leaves production untouched. The report includes the review ID, common ancestor, both branch versions, before and after values and table definitions, affected row counts, cascading changes, required locks, sequence adjustments and check results. The review itself advances neither branch version.
+As an administrator, run `zerolith review create trial --into main --checks checks.sql`. This step leaves production untouched. The report includes the review ID, common ancestor, both branch versions, before and after values and table definitions, affected row counts, cascading changes, required locks, sequence adjustments and check results. `schema` shows each changed table before and after. `locks` lists the PostgreSQL mode per table. `conflicts` names the primary key of each conflicting row or shows both definitions of a conflicting relation. The review itself advances neither branch version.
 
 | What happened after the fork | Review result |
 | --- | --- |
@@ -50,6 +52,8 @@ As an administrator, run `zerolith review create trial --into main --checks chec
 | Both sides set different values on the same row, or one deleted a row the other updated | Report a conflict and block the change. |
 | The work branch deleted a parent row and production added two child rows referencing it | With CASCADE, list all three rows and charge them to the budget. With RESTRICT, block the change. |
 | The work branch generated a new ID | Check for collisions with future IDs in production. Show any required sequence advance and block the change if safety cannot be established. |
+| Production already received this table or index in an earlier approval | Skip the matching definition and compare only later rows. Report a conflict if the definitions now differ. |
+| Both sides independently created a table with the same name | Skip it if the definition and all rows match. Otherwise block the change without merging the two. |
 | A table lacks a primary key and the rows cannot be matched unambiguously, or column type changes conflict | Allow inspection of the diff. Block the change without guessing how to match the objects. |
 
 Validation SQL runs against a private view of production with all proposed changes applied. For example, this query checks that no product has negative inventory.
@@ -64,7 +68,7 @@ Every check must return the Boolean value `TRUE` in exactly one row and one colu
 
 ## 4. Approve the review
 
-Inspect the report with `zerolith review show ID`. For example, if the work branch is at version 42 and production is at version 57, an administrator runs `zerolith review approve ID --source-version 42 --target-version 57`.
+Inspect the report with `zerolith review show ID`. It stays readable until `expires_at`, even after approval or closing. Only its `state` changes from `open` to `approved` or `closed`. For example, if the work branch is at version 42 and production is at version 57, an administrator runs `zerolith review approve ID --source-version 42 --target-version 57`.
 
 - Only a `ready` review can be approved. An `empty` review has nothing to apply. For a `blocked` review, fix the cause and create a new review.
 - **If either version advances after review, create a new review.** This applies even when someone changes a value and then restores it. In this initial design, frequent unrelated writes to production can make approval difficult.
@@ -74,8 +78,8 @@ Inspect the report with `zerolith review show ID`. For example, if the work bran
 
 ## 5. Investigate changes and resource use
 
-- Use `zerolith branch origin trial --table items --key '[2]'` to find the transaction that last changed the row identified by the primary key, the authenticated principal, the run and the committed version. Compaction and rollbacks preserve attribution. The result reveals neither the existence of inaccessible rows nor their origins before masking.
-- Use `zerolith status --retention` to see which branches, reads, reviews, snapshots and recovery points require history. If two branches share 10 GB, deleting just one frees 0 GB of that shared data. The local report counts encoded immutable runs, including their framing and retained attribution. Its totals exclude WAL, filesystem overhead and remote replicas.
+- Use `zerolith branch origin trial --table items --key '[2]'` to find the transaction that last changed the row identified by the primary key, the authenticated principal, the run and the committed version. Compaction and rollbacks preserve attribution. The result reveals neither the existence of inaccessible rows nor their origins before masking. For a row you can read whose origin you cannot, such as one inherited from a customer template, the command returns `unavailable` without naming the origin. An absent key returns `not_found`.
+- Use `zerolith status --retention` to see which branches, reads, reviews, snapshots and recovery points require history. If two branches share 10 GB, deleting just one frees 0 GB of that shared data. `physical_bytes`, `reclaimable_bytes` and the bytes per root count only run files installed by a checkpoint. Runs still held by the WAL alone contribute zero. The `*_estimate` fields give the logical encoded size of every retained run. `recovery` lists the WAL and checkpoint directory bytes that recovery needs. `reclaimed_bytes` counts files removed since this server opened the store. Totals exclude filesystem overhead and remote replicas.
 - To prepare for a lost commit response in regular SQL, run `SELECT zerolith.track_transaction()` immediately after an explicit `BEGIN` and save the tracking ID locally before writing. Use `zerolith transaction show ID` to distinguish an in-progress transaction, a commit with its version, a rollback and an unknown outcome. If restoring an old backup or losing evidence leaves the outcome unknown, the system never resubmits the transaction automatically.
 
 [AEL for changes and budgets](../.ael/agent_work.k) · [AEL for masking and investigation](../.ael/workspaces.k) · [AEL for failures and outcome lookups](../.ael/simulation.k)

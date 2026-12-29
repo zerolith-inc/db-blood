@@ -44,8 +44,12 @@ priv fn origin_reply(mut e: transactions.Engine, now: u64, path: str) -> control
         catalog.Error.Invalid => return control.failure(400, "unsupported_key", .None, "fix_request"),
         catalog.Error.Corrupt => fail branches.Error.Corrupt, _ => ?
     }
-    let .Some(item) = origin else { return missing_resource() }
-    .{ status: 200, body: std.json.encode(item) }
+    match origin {
+        .Absent => missing_resource(),
+        // Say nothing about the origin itself. A retry cannot recover it.
+        .Unavailable => control.failure(410, "unavailable", .None, "fix_request"),
+        .Known(item) => .{ status: 200, body: std.json.encode(item) },
+    }
 }
 
 @derive(std.Json)
@@ -86,6 +90,9 @@ priv fn mask_reply(mut e: transactions.Engine, now: u64, actor: branches.Actor, 
     out.field_u64("id", version)
     out.field_u64("version", version)
     out.field("masked", true)
+    let revision = input.policy.digest()
+    out.field_str("policy_revision", revision)
+    out.field("policy_label", input.policy.revision)
     out.field_u64("source_cut", cut)
     out.key("target")
     out.begin_object()
@@ -94,7 +101,7 @@ priv fn mask_reply(mut e: transactions.Engine, now: u64, actor: branches.Actor, 
     out.end_object()
     out.end_object()
     let w = branches.WorkDecision { kind: "mask", source: input.source_branch_id, source_version: cut, name: input.name.clone(),
-        deadline, intent: intent.clone(), status: 201, response: std.json.Writer.finish(move out) }
+        deadline, policy_revision: revision, intent: intent.clone(), status: 201, response: std.json.Writer.finish(move out) }
     let publish = wall_seconds()
     let _ = try { e.record_work(publish, actor, input.request_id, w, edits, input.parent_id)? } catch {
         branches.Error.Invalid => return refused_work(mut e, publish, actor, input.request_id, intent, "conflict")?, _ => ?
@@ -116,14 +123,16 @@ priv fn agent_route(mut e: transactions.Engine, now: u64, principal: str, path: 
         if (try path.strip_prefix("/budgets/")) is .Ok(raw) {
             let .Some(name) = component(raw) else { return invalid_request() }
             let .Some((_, w)) = e.policy(name) else { return missing_resource() }
+            // Report as reserved only what a running request still holds.
+            e.settle_time(name)?
             return control.budget(mut e, w)?
         }
         if (try path.strip_prefix("/reviews/")) is .Ok(raw) {
             let .Some(id) = route_id(raw) else { return invalid_request() }
             let .Some(w) = e.decision(id) else { return missing_resource() }
             if w.kind != "preview" || w.status != 201 { return missing_resource() }
-            if !e.review_open(id, now) { return control.failure(410, "expired", .None, "fix_request") }
-            return .{ status: 200, body: w.response.clone() }
+            if e.reached(w.deadline, now) { return control.failure(410, "expired", .None, "fix_request") }
+            return .{ status: 200, body: report_at(w.response, e.review_state(id))? }
         }
         return missing_resource()
     }
@@ -138,6 +147,8 @@ priv fn agent_route(mut e: transactions.Engine, now: u64, principal: str, path: 
     if (try path.strip_prefix("/budgets/")) is .Ok(raw) && req.method == "PUT" {
         let .Some(name) = component(raw) else { return invalid_request() }
         let .Ok(w) = try control.budget_input(name, req.body) else { return invalid_request() }
+        // An idle grant must not make a limit equal to the spent time fail.
+        e.settle_time(name)?
         let result = if e.can_limit(w)? { control.budget(mut e, w, .Some(id.clone()))? }
             else { control.failure(409, "conflict", .Some(id.clone()), "new_request_id") }
         w.intent = intent

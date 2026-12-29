@@ -9,7 +9,25 @@ pub struct MaskRule {
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
-pub struct Policy { columns: Vec<MaskRule> }
+pub struct Policy { columns: Vec<MaskRule>, revision: Option<str> = .None }
+
+// Identify the policy by its meaning. Rule order, JSON spelling, request
+// and destination do not take part. The optional label does.
+pub fn Policy.digest(policy: Policy) -> str {
+    let rules = policy.columns.clone()
+    for i in 0..rules.len() {
+        // A number keeps its source spelling. Compare the integer instead.
+        if rules[i].value is .Some(raw) && raw.as_i64() is .Some(n) { rules[i].value = .Some(std.json.Value.from_i64(n)) }
+    }
+    rules.sort_by { a, b =>
+        if a.table_branch != b.table_branch { a.table_branch.cmp(b.table_branch) }
+        else if a.table_id != b.table_id { a.table_id.cmp(b.table_id) }
+        else { a.column_id.cmp(b.column_id) }
+    }
+    let bytes = std.bytes.of_str("ZMP1")
+    bytes.push_str(std.json.encode(Policy { columns: rules, revision: policy.revision.clone() }))
+    std.enc.hex_str(std.crypto.sha256(bytes))
+}
 
 priv fn typed(kind: keys.Kind, value: std.json.Value) -> keys.Value fails { catalog.Error } {
     match kind {
@@ -26,7 +44,7 @@ priv fn typed(kind: keys.Kind, value: std.json.Value) -> keys.Value fails { cata
 priv fn mask_column(mut image: Image, i: u64, rule: MaskRule, mut types_by_group: Map<str, str>,
     mut mapping: Map<str, u64>, mut counts: Map<str, u64>) fails { catalog.Error } {
     let kind = image.table.columns[i].kind
-    let label = match kind { .Bigint => "bigint", .TextC => "text", _ => fail catalog.Error.Invalid }
+    let label = kind_name(kind)?
     if label != rule.r#type || (rule.action == "constant") != rule.value.is_some() ||
         (rule.action == "synthetic") != rule.group.is_some() { fail catalog.Error.Invalid }
     match rule.action {
@@ -65,17 +83,14 @@ priv fn mask_column(mut image: Image, i: u64, rule: MaskRule, mut types_by_group
 // enforce heap widths, PK uniqueness and rebuilt secondary postings.
 pub fn mask_image(db: branches.Database, reader: u64, policy: Policy)
     -> Vec<u8> fails { branches.Error, catalog.Error } {
-    let tables = images(db, reader)?
+    let (tables, reserved) = images(db, reader)?
     let groups: Map<str, str> = Map.new()
     let mapping: Map<str, u64> = Map.new()
     let counts: Map<str, u64> = Map.new()
     let used = 0u64
-    let reserved = 0u64
     for t in 0..tables.len() {
-        if !supported_image(tables[t])? { fail catalog.Error.Invalid }
-        reserved += tables[t].indexes.len()
+        let _ = catalog.primary_column(tables[t].table)?
         for i in 0..tables[t].table.columns.len() {
-            if tables[t].table.columns[i].primary { reserved += 1 }
             let found = false
             for rule in policy.columns {
                 if rule.table_id != tables[t].id.oid || rule.table_branch != tables[t].id.branch || rule.column_id != i + 1 { continue }
@@ -95,21 +110,23 @@ pub fn masked_changes(bytes: Vec<u8>) -> Vec<types.Change> needs { Pglz } fails 
     rebuild(bytes)?
 }
 
+// A visible row can have provenance the caller must not learn about.
+pub enum RowOrigin { Absent, Unavailable, Known(branches.Attribution) }
+
 pub fn row_origin(db: branches.Database, reader: u64, name: str, key: std.json.Value)
-    -> Option<branches.Attribution> fails { branches.Error, catalog.Error } {
-    let .Some(data) = db.get(reader, catalog.table_key(name)?)? else { return .None }
+    -> RowOrigin fails { branches.Error, catalog.Error } {
+    let .Some(data) = db.get(reader, catalog.table_key(name)?)? else { return .Absent }
     let table = catalog.decode(data)?
-    for field in table.columns {
-        if !field.primary { continue }
-        let value = if key is .Object { keys: names, values } {
-            if names.len() != 1 || names[0] != field.name { fail catalog.Error.Invalid }
-            typed(field.kind, values[0])?
-        } else if key is .List { items } {
-            if items.len() != 1 { fail catalog.Error.Invalid }
-            typed(field.kind, items[0])?
-        } else { typed(field.kind, key)? }
-        let .Some(heap) = db.get(reader, catalog.primary(name, field.kind, value)?)? else { return .None }
-        return db.attribution(reader, heap)?
-    }
-    fail catalog.Error.Invalid
+    let .Some(pk) = catalog.primary_column(table)? else { fail catalog.Error.Invalid }
+    let field = table.columns[pk]
+    let value = if key is .Object { keys: names, values } {
+        if names.len() != 1 || names[0] != field.name { fail catalog.Error.Invalid }
+        typed(field.kind, values[0])?
+    } else if key is .List { items } {
+        if items.len() != 1 { fail catalog.Error.Invalid }
+        typed(field.kind, items[0])?
+    } else { typed(field.kind, key)? }
+    let .Some(heap) = db.get(reader, catalog.primary(name, field.kind, value)?)? else { return .Absent }
+    if db.attribution(reader, heap)? is .Some(by) { return .Known(by) }
+    .Unavailable
 }

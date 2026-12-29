@@ -11,7 +11,7 @@ pub struct WorkDecision {
     status: u16 = 200, response: str = "", checks: Vec<str> = [],
     row_limit: Option<u64> = .None, byte_limit: Option<u64> = .None, time_limit: Option<u64> = .None,
     origins: Vec<ApprovedRow> = [],
-    rows: u64 = 0, write_bytes: u64 = 0, elapsed: u64 = 0,
+    rows: u64 = 0, write_bytes: u64 = 0, policy_revision: str = "",
 }
 
 priv fn publishes(w: WorkDecision) -> bool {
@@ -50,6 +50,9 @@ priv fn decide_work(c: Catalog, w: WorkDecision, now: u64, parent: Option<u64>) 
     if w.status >= 400 { return .Recorded }
     if w.kind == "mask" {
         check_segment(w.name)?
+        // The marker is meaningless without the exact rules that produced it.
+        let digest: [u8; 32] = [0; 32]
+        if w.policy_revision.len() != 64 || (try std.enc.hex_decode(w.policy_revision, mut digest)) != .Ok(32) { fail .Invalid }
         let root = c.live[find_root(c.live, w.source)?]
         if expired(root, now) || destination(c, parent, now) != .Some(root.scope) { fail .Invalid }
         free_name(c.live, std.bytes.of_str(w.name), parent)?
@@ -80,12 +83,29 @@ priv fn decide_work(c: Catalog, w: WorkDecision, now: u64, parent: Option<u64>) 
 priv fn open_review(c: Catalog, id: u64, now: u64) -> bool {
     let .Some(i) = receipt_index(c.receipts, id) else { return false }
     let .Work(w) = c.receipts[i].action else { return false }
-    if w.kind != "preview" || w.status != 201 || now >= w.deadline { return false }
-    for j in i+1..c.receipts.len() {
-        if c.receipts[j].action is .Work(item) && item.review == id && item.status == 200 &&
-            (item.kind == "close" || item.kind == "approve") { return false }
+    w.kind == "preview" && w.status == 201 && now < w.deadline && terminal_state(c, i).is_none()
+}
+
+// The first terminal decision consumes a review. Its report stays frozen.
+priv fn terminal_state(c: Catalog, preview: u64) -> Option<str> {
+    let id = c.receipts[preview].version
+    for j in preview+1..c.receipts.len() {
+        if c.receipts[j].action is .Work(item) && item.review == id && item.status == 200 {
+            if item.kind == "close" { return .Some("closed") }
+            if item.kind == "approve" { return .Some("approved") }
+        }
     }
-    true
+    .None
+}
+
+pub fn Database.review_state(db: Database, id: u64) -> str {
+    let .Some(i) = receipt_index(db.catalog.receipts, id) else { return "open" }
+    terminal_state(db.catalog, i) ?? "open"
+}
+
+// A clock correction cannot make a report readable again after its deadline.
+pub fn Database.reached(db: Database, deadline: u64, now: u64) -> bool {
+    std.num.max(now, db.observed) >= deadline
 }
 
 pub fn Database.review_open(db: Database, id: u64, now: u64) -> bool {
@@ -132,11 +152,14 @@ pub fn Database.record_work(mut db: Database, now: u64, actor: Actor, id: str, w
     changes: Vec<types.Change>, parent: Option<u64> = .None) -> Receipt
     needs { std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error, Error } {
     db.observe(now)?
-    if db.clock_behind(now) { fail Error.Invalid }
+    // An abort depends on no deadline. Order it at the durable clock floor
+    // so a clock correction cannot prevent a client from rolling back.
+    let time = if w.kind == "aborted" { std.num.max(now, db.observed) } else { now }
+    if db.clock_behind(time) { fail Error.Invalid }
     let item = Receipt { actor: actor.clone(), request_id: id.clone(), action: .Work(w.clone()),
-        version: db.catalog.version + 1, parent_id: parent, outcome: decide_work(db.catalog, w, now, parent)? }
+        version: db.catalog.version + 1, parent_id: parent, outcome: decide_work(db.catalog, w, time, parent)? }
     if publishes(w) || item.outcome is .Created { .. } {
-        append_edit(mut db, now, .Materialized { receipt: item.clone(), changes: sorted(changes) })?
-    } else { append_edit(mut db, now, .Managed(item.clone()))? }
+        append_edit(mut db, time, .Materialized { receipt: item.clone(), changes: sorted(changes) })?
+    } else { append_edit(mut db, time, .Managed(item.clone()))? }
     item
 }

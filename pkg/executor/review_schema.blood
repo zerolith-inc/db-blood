@@ -1,27 +1,15 @@
 namespace executor
 
-// Only this catalog layout has the constraint and allocation semantics
-// supported below. Require an explicit adapter for richer SQL catalogs.
-priv fn supported_image(image: Image) -> bool fails { catalog.Error } {
-    let bytes = catalog.encode(image.table)?
-    if !std.bytes.starts_with(bytes, "ZCT1") { return false }
-    let primary = false
-    for field in image.table.columns {
-        if field.primary && primary { return false }
-        if field.primary { primary = true }
-    }
-    true
-}
-
 // All relation names share the target namespace. Allocate new OIDs from
 // its next position, including when the source allocated the same number
 // for a different object. Staging never advances the real counter.
 priv struct RelationPlan { branch: u64, high: u64, names: Set<str> }
 
-priv fn define(mut p: Proposal, mut plan: RelationPlan, name: str, bytes: Vec<u8>)
+priv fn define(mut p: Proposal, mut plan: RelationPlan, table: str, name: str, bytes: Vec<u8>)
     -> Identity fails { catalog.Error } {
     if !plan.names.insert(name.clone()) || plan.high >= 4294967296u64 - 16384 {
         block_review(mut p, "relation_conflict")
+        p.conflicts.push(.{ reason: "relation_conflict", kind: "name", table: table.clone(), relation: .Some(name.clone()) })
         return .{ branch: plan.branch, oid: 0 }
     }
     let id = Identity { branch: plan.branch, oid: (plan.high + 16384).to_u32() }
@@ -36,7 +24,7 @@ priv fn define(mut p: Proposal, mut plan: RelationPlan, name: str, bytes: Vec<u8
 priv fn add_secondary(mut p: Proposal, mut plan: RelationPlan, mut dest: Image, index: catalog.Index)
     fails { catalog.Error } {
     let name = dest.table.name
-    let id = define(mut p, mut plan, index.name, [])?
+    let id = define(mut p, mut plan, name, index.name, [])?
     let column = index.column
     let field = dest.table.columns[column]
     let data: Vec<u8> = []
@@ -49,6 +37,7 @@ priv fn add_secondary(mut p: Proposal, mut plan: RelationPlan, mut dest: Image, 
     }
     dest.indexes.push(.{ id, index: index.clone() })
     p.cost.write_bytes += index_record(id, index.name, dest.id, column, false).len()
+    require_lock(mut p, name, .TableShare)
     p.effects.push(array([string_value("create_index"), string_value(name), string_value(index.name), string_value(field.name)]))
 }
 
@@ -69,30 +58,31 @@ priv fn merge_indexes(mut p: Proposal, mut plan: RelationPlan, old: Image, sourc
         dest.indexes.retain { item => item.id != before.id }
         let _ = plan.names.remove(idx.name)
         p.cost.write_bytes += catalog_key(before.id, idx.name).len()
+        require_lock(mut p, name, .TableAccessExclusive)
         p.effects.push(array([string_value("drop_index"), string_value(name), string_value(idx.name), string_value(field.name)]))
     }
     for after in source.indexes {
-        if !old.indexes.contains(after) { add_secondary(mut p, mut plan, mut dest, after.index)? }
+        if old.indexes.contains(after) { continue }
+        // Postings derive from the definition and the merged rows alone.
+        let present = for item in dest.indexes { if item.index == after.index { break true } } else { false }
+        if !present { add_secondary(mut p, mut plan, mut dest, after.index)? }
     }
 }
 
 priv fn add_relation(mut p: Proposal, mut plan: RelationPlan, source: Image, mut target: Vec<Image>)
     fails { catalog.Error } {
     let table = source.table
-    let primary: Option<u64> = .None
     let columns: Vec<std.json.Value> = []
-    for i in 0..table.columns.len() {
-        if table.columns[i].primary { primary = .Some(i) }
-        columns.push(column_value(table.columns[i], .None, .None)?)
-    }
-    let .Some(pk) = primary else { block_review(mut p, "unsupported_key"); return }
-    let id = define(mut p, mut plan, table.name, catalog.encode(table)?)?
+    for field in table.columns { columns.push(column_value(field, .None, .None)?) }
+    let .Some(pk) = catalog.primary_column(table)? else { block_review(mut p, "unsupported_key"); return }
+    let id = define(mut p, mut plan, table.name, table.name, catalog.encode(table)?)?
     let name = source.primary ?? primary_candidate(table.name, 0)
-    let index = define(mut p, mut plan, name, [])?
+    let index = define(mut p, mut plan, table.name, name, [])?
     p.edits.push(.{ key: catalog.primary_name(table.name)?, value: .Some(std.bytes.of_str(name)) })
     p.cost.write_bytes += table_record(id, table)?.len() + index_record(index, name, id, pk, true).len()
     p.effects.push(array([string_value("create_table"), string_value(table.name), array(move columns), string_value(name)]))
-    p.locks.push(table.name.clone())
+    require_lock(mut p, table.name, .TableAccessExclusive)
+    p.relations.push(catalog.relation_oid(table.name)?)
     let dest = Image { table: table.clone(), id, primary: source.primary.clone(), rows: [], indexes: [] }
     for item in source.indexes { add_secondary(mut p, mut plan, mut dest, item.index)? }
     let high = 0u64
@@ -102,6 +92,7 @@ priv fn add_relation(mut p: Proposal, mut plan: RelationPlan, source: Image, mut
         data.push_u64_be(high)
         p.edits.push(.{ key: catalog.counter(table.name)?, value: .Some(data) })
     }
+    record_schema(mut p, .None, dest)?
     target.push(move dest)
 }
 
