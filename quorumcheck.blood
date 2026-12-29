@@ -1,48 +1,8 @@
 namespace zerolith.quorumcheck
 
-// Private lockstep pipe. Only one request may be outstanding, including
-// the nested probe and decision. Never treat a broken pipe or malformed vote as a denial.
-priv fn receive(invalid_utf8: commit.Error) -> str needs { std.sys.Stdio } fails { std.sys.IoError, commit.Error } {
-    let buf = std.bytes.Bytes.new()
-    // A vote includes the complete accepted prefix. PIPE_BUF bounds
-    // atomic writes, not the length of a message from this one writer.
-    loop {
-        if std.sys.Stdio.read_in(mut buf)? == 0 { fail commit.Error.Invalid }
-        if buf.view_of()[buf.len() - 1] == 10 {
-            let .Ok(line) = try buf.to_str() else { fail invalid_utf8 }
-            return line.trim()
-        }
-    }
-}
-
 priv fn packet(line: str) -> replication.Vote fails { commit.Error } {
     let vote: Option<replication.Vote> = try std.json.decode(line)
     vote ?? fail commit.Error.Invalid
-}
-
-// An unreadable reply, like a cut, can hide a publication only after dispatch.
-priv fn peer_reply<T: std.Json>(publishing: bool, decision: bool = false) -> T needs { std.sys.Stdio }
-    fails { std.sys.IoError, commit.Error } {
-    let lost = if publishing { commit.Error.Unknown } else { commit.Error.Unavailable }
-    let line = receive(lost)?
-    if decision && line == "io-loss" { fail std.sys.IoError { kind: .Invalid, path: "peer" } }
-    if line == "unknown" { fail commit.Error.Unknown }
-    if line == "unavailable" { fail commit.Error.Unavailable }
-    if line == "offline" { fail lost }
-    let .Ok(reply) = try std.json.decode<T>(line) else { fail lost }
-    reply
-}
-
-priv layer Pipe: replication.Peer needs { std.sys.Stdio } {
-    fn probe(challenge: str) -> replication.Vote fails { std.sys.IoError, commit.Error } {
-        std.sys.Stdio.write_out("probe $challenge\n")?
-        peer_reply<replication.Vote>(false)?
-    }
-
-    fn decide(request: replication.Request) -> replication.Decision fails { std.sys.IoError, commit.Error } {
-        std.sys.Stdio.write_out("decide ${std.json.encode(request)}\n")?
-        peer_reply<replication.Decision>(request.publish, true)?
-    }
 }
 
 // Pause only the requested peer decision. The relay replaces the head on
@@ -56,8 +16,8 @@ priv layer PauseAfterSync: commit.Events needs { std.sys.Stdio } {
     }
 }
 
-priv fn apply(mut node: replication.Replica, line: str) -> str
-    needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, commit.Events, replication.Peer }
+priv fn apply(mut node: replication.Replica, pipe: replication.Peer, line: str) -> str
+    needs { std.sys.Fs, std.sys.Stdio, commit.Events }
     fails { std.sys.IoError, commit.Error } {
     let fields = line.split(" ")
     match fields[0] {
@@ -78,7 +38,7 @@ priv fn apply(mut node: replication.Replica, line: str) -> str
             let vote = packet(fields[1])?
             if fields[0] == "adopt" { node.adopt(vote)? }
             else if fields[0] == "follow" { node.accept(vote)? }
-            else { return "ok ${std.json.encode(node.publish_remote(vote)?)}" }
+            else { return "ok ${std.json.encode(node.publish_remote(pipe, vote)?)}" }
         },
         "probe" => {
             if fields.len() != 2 { fail commit.Error.Invalid }
@@ -96,26 +56,27 @@ priv fn apply(mut node: replication.Replica, line: str) -> str
             return std.json.encode(node.decide(pending)?)
         },
         "publication" => return std.json.encode(node.publication()),
-        "fresh" => return "ok ${std.json.encode(node.fresh_remote()?)}",
+        "fresh" => return "ok ${std.json.encode(node.fresh_remote(pipe)?)}",
         "inspect" => {},
         _ => fail commit.Error.Invalid,
     }
     std.json.encode(node.vote("")?)
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random }
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio }
     fails { std.sys.IoError, commit.Error } {
     let args = std.os.args()
     if args.len() != 3 { return 2 }
     let member: Option<u8> = try std.num.parse_u8(args[1])
     let id = member ?? return 2
     let mode: commit.Mode = match args[2] { "create" => .Create, "recover" => .Recover, _ => return 2 }
-    provide { commit.Silent, Pipe } {
+    let pipe = replication.Peer { input: 0, output: 1 }
+    provide { commit.Silent } {
         let node = replication.Replica.open(args[0], mode, .{ bytes: [2; 16] }, id)?
         defer replication.Replica.close(move node)
         loop {
-            let line = receive(.Invalid)?
-            let result = try { apply(mut node, line)? } catch {
+            let line = pipe.receive(.Invalid)?
+            let result = try { apply(mut node, pipe, line)? } catch {
                 commit.Error.Unavailable => "unavailable",
                 commit.Error.Unknown => "unknown",
                 _ => ?,
