@@ -6,6 +6,8 @@ namespace commit
 // copies first, keeping each selector until its last file is gone.
 pub struct Scratch {
     priv admission: Option<Owner> = .None,
+    // Only a routine append may rely on the already admitted payloads.
+    priv appending: bool = false,
     // The log and head of a retired pin have no live source to compare.
     priv pinned: Option<([u8; 32], [u8; 32])> = .None,
     priv paths: Vec<(str, std.sys.Stat)> = [],
@@ -53,6 +55,10 @@ priv fn scratch_log(mut files: Scratch, dir: str, source: str, database: types.D
                     manifest: Manifest, kind: ScratchKind)
     needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     let branch = log_id(manifest, database)
+    let origin = types.Snapshot { database, branch, version: .{ value: 0 } }
+    let start = Head { snapshot: origin, end: 0, checksum: 0 }
+    let advertised: Option<Head> = .None
+    let copied: Option<Head> = .None
     let known: Vec<u8> = []
     observe_stream(mut known, branch.bytes)?
     let head: Option<std.sys.Stat> = .None
@@ -74,20 +80,21 @@ priv fn scratch_log(mut files: Scratch, dir: str, source: str, database: types.D
                 if stat.len != 60 || prefix_digest(file, stat.len)? != header { fail Error.Corrupt }
                 head = .Some(stat)
             } else if target == "wal.v2" {
-                if files.admission.is_some() { check_archive_layout(file, stat.len, database, branch)? }
-                else if prefix_digest(file, stat.len)? != log { fail Error.Corrupt }
+                if files.appending {
+                    if check_archive_layout(file, stat.len, start)?.end != stat.len { fail Error.Corrupt }
+                } else if prefix_digest(file, stat.len)? != log { fail Error.Corrupt }
                 wal_file = .Some(stat)
             } else { fail Error.Corrupt }
             continue
         }
         if target == "head.v2" {
+            if stat.len > 60 { fail Error.Corrupt }
+            if staged.is_none() { advertised = .Some(decode_head(std.sys.Fs.read_exact_at(file, 0, stat.len)?, origin)?) }
             if files.admission.is_some() {
-                if stat.len > 60 { fail Error.Corrupt }
+                if staged.is_none() { continue }
                 let bytes = std.sys.Fs.read_exact_at(file, 0, stat.len)?
-                let origin = types.Snapshot { database, branch, version: .{ value: 0 } }
-                if staged.is_none() { let _ = decode_head(bytes, origin)? }
-                else if !std.bytes.eq(bytes, [0u8; 60][..stat.len]) {
-                    let expected = head_bytes(.{ snapshot: origin, end: 0, checksum: 0 })
+                if !std.bytes.eq(bytes, [0u8; 60][..stat.len]) {
+                    let expected = head_bytes(start)
                     let n = std.num.min(36, stat.len)
                     if !std.bytes.eq(bytes[..n], expected.view_of()[..n]) { fail Error.Corrupt }
                     check_seal(bytes, 56)?
@@ -99,11 +106,19 @@ priv fn scratch_log(mut files: Scratch, dir: str, source: str, database: types.D
                 check_head_name(file, source, database, .Retired(manifest.generation), staged.is_some(), mut known, "")?
             }
         } else if target == "wal.v2" {
-            if files.admission.is_some() {
-                if staged.is_some() && types.zero_filled(file, stat.len)? { continue }
-                check_archive_layout(file, stat.len, database, branch)?
-                continue
+            if staged.is_none() {
+                if files.appending {
+                    let boundary = check_archive_layout(file, stat.len, start)?
+                    if boundary.end != stat.len { fail Error.Corrupt }
+                    copied = .Some(boundary)
+                } else {
+                    let (boundary, _) = decoded_wal_prefix(file, origin, stat.len, true)?
+                    copied = .Some(boundary)
+                }
+            } else if files.admission.is_some() && !types.zero_filled(file, stat.len)? {
+                let _ = check_archive_layout(file, stat.len, start)?
             }
+            if files.admission.is_some() { continue }
             let end: Option<u64> = if kind == .Replay {
                 let floor = load_head("$source/head.v2", .{ database, branch, version: .{ value: 0 } })?
                 .Some(floor.end)
@@ -114,6 +129,9 @@ priv fn scratch_log(mut files: Scratch, dir: str, source: str, database: types.D
         else if target == "head.v2" { head = .Some(stat) }
         else { wal_file = .Some(stat) }
     }
+    // Cleanup may already have unlinked one sibling. Any pair that
+    // survives must agree on the exact last complete journal frame.
+    if advertised is .Some(floor) && copied.is_some() && copied != .Some(floor) { fail Error.Corrupt }
     // Keep the WAL available for validating a partial head after a stop.
     if head is .Some(h) { files.paths.push(("$dir/head.v2", h)) }
     if wal_file is .Some(w) { files.paths.push(("$dir/wal.v2", w)) }
@@ -154,8 +172,17 @@ priv fn scratch_image(mut files: Scratch, dir: str, source: str, database: types
             let .Some(run) = runs.get_cloned_str(target) else { fail Error.Corrupt }
             if files.admission is .Some(owner) {
                 check_run_prefix(file, run.id, owner, staged.is_none())?
-            } else if kind != .Retired { compare_copy(file, "$source/$target", staged.is_some())? }
-            else { let _ = read_run(run, dir)? }
+            }
+            // A selector commits to the entire run. Only a temporary
+            // sibling may be short or still contain reserved zeroes.
+            if opened.len > run.length || (staged.is_none() && opened.len != run.length) { fail Error.Corrupt }
+            if !files.appending && opened.len == run.length &&
+                (staged.is_none() || !types.zero_filled(file, opened.len)?) {
+                check_run(run, std.sys.Fs.read_exact_at(file, 0, opened.len)?)?
+            }
+            if files.admission.is_none() && kind != .Retired {
+                compare_copy(file, "$source/$target", staged.is_some())?
+            }
         }
         files.paths.push((path, stat))
     }
@@ -192,12 +219,12 @@ pub fn archive_scratch(dir: str, root: str, database: types.DatabaseId)
 // An asynchronous worker can rename a staged copy or remove its replay
 // during enumeration. Restart on a vanished name so a surviving sibling
 // is never skipped. The writer lock keeps the source manifest present.
-priv fn check_archive_entries(dir: str, root: str, owner: Owner)
+priv fn check_archive_entries(dir: str, root: str, owner: Owner, appending: bool)
     needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     let database = owner.database
     let active = load_manifest(root, database)?
     while std.sys.Fs.exists(dir)? {
-        let files = Scratch { admission: .Some(owner) }
+        let files = Scratch { admission: .Some(owner), appending }
         try {
             walk_archive(mut files, dir, root, database, active)?
             return
@@ -226,9 +253,9 @@ priv fn walk_archive(mut files: Scratch, dir: str, root: str, database: types.Da
     }
     let kind: ScratchKind = if cut.generation < active.generation { .Retired } else { .Live }
     if kind == .Retired {
-        // Admission walks the frame boundaries without reading payloads.
-        // Before deletion, also verify the full checkpoint commitment.
-        let proof = if files.admission.is_some() {
+        // Appends only need the binding. Before publication or deletion,
+        // verify the full checkpoint commitment.
+        let proof = if files.appending {
             load_cutover(root, database, active)? ?? fail Error.Corrupt
         } else { verified_cutover(root, database, active)? }
         let (manifest, log, head) = proof.pin
