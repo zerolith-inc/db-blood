@@ -4,43 +4,131 @@
 
   outputs = { nixpkgs, ... }:
     let
-      system = "x86_64-linux";
-      pkgs = import nixpkgs { inherit system; };
-      blood = pkgs.callPackage ./nix/blood.nix { };
-      # nixpkgs omits the SONAME symlink and postgres_deparse.h. Use the
-      # static archive and its public headers from the same pinned source.
-      pgQuery = pkgs.runCommand "libpg_query-static" { } ''
-        mkdir -p $out/lib $out/include
-        ln -s ${pkgs.libpg_query}/lib/libpg_query.a $out/lib/
-        ln -s ${pkgs.libpg_query.src}/{pg_query,postgres_deparse}.h $out/include/
-      '';
-      # libpgcommon also defines symbols provided by libpg_query (including
-      # palloc). Link just the pinned compressor, built as LLVM bitcode.
-      pgPglz = pkgs.runCommand "postgres-pglz-static" { } ''
-        mkdir -p $out/lib
-        ln -s ${pkgs.postgresql_18.dev}/include $out/include
-        ${pkgs.llvmPackages.llvm}/bin/llvm-ar x ${pkgs.postgresql_18.dev}/lib/libpgcommon.a pg_lzcompress.o
-        ${pkgs.llvmPackages.llvm}/bin/llvm-ar rcs $out/lib/libpglz.a pg_lzcompress.o
-      '';
-      # Blood links native tests with Clang, the LLVM linker and GNU startup objects.
-      bloodCC = pkgs.clang.override { bintools = pkgs.llvmPackages.bintools; };
-      ormModules = pkgs.importNpmLock.buildNodeModules {
-        npmRoot = ./formal/postgres/orm;
-        inherit (pkgs) nodejs;
-        derivationArgs.npmFlags = [ "--ignore-scripts" ];
-      };
-      ael = pkgs.stdenv.mkDerivation rec {
-        pname = "ael";
-        version = "0.3.0";
-        src = pkgs.fetchurl {
-          url = "https://github.com/0xff-ai/ael/releases/download/v${version}/ael-x86_64-unknown-linux-gnu.tar.gz";
+      lib = nixpkgs.lib;
+      supportedSystems = [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" ];
+      forAllSystems = f: lib.genAttrs supportedSystems (system: f system nixpkgs.legacyPackages.${system});
+
+      aelSources = {
+        x86_64-linux = {
+          archive = "ael-x86_64-unknown-linux-gnu.tar.gz";
           hash = "sha256-d/tQN5+JHzrjkjzRbb2dZLXajfy8Oxn8WFg6ySQMS0w=";
         };
-        sourceRoot = ".";
-        nativeBuildInputs = [ pkgs.autoPatchelfHook ];
-        buildInputs = [ pkgs.stdenv.cc.cc.lib ];
-        installPhase = "install -Dm755 ael $out/bin/ael";
+        aarch64-linux = {
+          archive = "ael-aarch64-unknown-linux-gnu.tar.gz";
+          hash = "sha256-CUVt5fLeJWDNSWuFCQNEWAd+HbWrRY4Z7cZSpkPTjss=";
+        };
+        aarch64-darwin = {
+          archive = "ael-aarch64-apple-darwin.tar.gz";
+          hash = "sha256-KHBuXsQ3P6CaWLj/zYaDruWkriVDd5Mx7oQpWDcvoBY=";
+        };
       };
+
+      mkAel = system: pkgs:
+        let
+          version = "0.3.0";
+          source = aelSources.${system};
+        in
+        pkgs.stdenv.mkDerivation {
+          pname = "ael";
+          inherit version;
+          src = pkgs.fetchurl {
+            url = "https://github.com/0xff-ai/ael/releases/download/v${version}/${source.archive}";
+            inherit (source) hash;
+          };
+          sourceRoot = ".";
+          nativeBuildInputs = lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.autoPatchelfHook ];
+          buildInputs = lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.stdenv.cc.cc.lib ];
+          installPhase = "install -Dm755 ael $out/bin/ael";
+        };
+
+      mkCommon = system: pkgs:
+        let
+          blood = pkgs.callPackage ./nix/blood.nix { };
+          ael = mkAel system pkgs;
+          # nixpkgs omits the SONAME symlink and postgres_deparse.h. Use the
+          # static archive and its public headers from the same pinned source.
+          pgQuery = pkgs.runCommand "libpg_query-static" { } ''
+            mkdir -p $out/lib $out/include
+            ln -s ${pkgs.libpg_query}/lib/libpg_query.a $out/lib/
+            ln -s ${pkgs.libpg_query.src}/{pg_query,postgres_deparse}.h $out/include/
+          '';
+          # libpgcommon also defines symbols provided by libpg_query (including
+          # palloc). Link just the pinned compressor as a native object so both
+          # Nix and host toolchains can link libpglz.a.
+          pgPglz = pkgs.runCommand "postgres-pglz-static" { } ''
+            mkdir -p $out/lib $out/include
+            ln -s ${pkgs.postgresql_18.dev}/include/* $out/include/
+            ${pkgs.llvmPackages.llvm}/bin/llvm-ar x ${pkgs.postgresql_18.dev}/lib/libpgcommon.a pg_lzcompress.o
+            if ${pkgs.llvmPackages.llvm}/bin/llvm-bcanalyzer pg_lzcompress.o >/dev/null 2>&1; then
+              ${pkgs.llvmPackages.llvm}/bin/llc -filetype=obj -relocation-model=pic -O2 pg_lzcompress.o -o pg_lzcompress.native.o
+              mv pg_lzcompress.native.o pg_lzcompress.o
+            fi
+            ${pkgs.llvmPackages.llvm}/bin/llvm-ar rcs $out/lib/libpglz.a pg_lzcompress.o
+          '';
+          # Blood links native tests with Clang; Linux uses the LLVM linker.
+          bloodCC = if pkgs.stdenv.hostPlatform.isDarwin
+            then pkgs.clang
+            else pkgs.clang.override { bintools = pkgs.llvmPackages.bintools; };
+          zerolith = pkgs.stdenv.mkDerivation {
+            pname = "zerolith";
+            version = "0.1.0";
+            src = ./.;
+            nativeBuildInputs = [ blood bloodCC ];
+            buildInputs = [ pgQuery pgPglz pkgs.llhttp pkgs.curl ];
+            BLOOD_CC = "${bloodCC}/bin/clang";
+            buildPhase = ''
+              export HOME=$TMPDIR
+              blood check
+              blood build --release -o zerolith
+              ./zerolith > visibility.tsv
+              diff -u formal/vectors/visibility.tsv visibility.tsv
+            '';
+            installPhase = "install -Dm755 zerolith $out/bin/zerolith";
+            meta = {
+              mainProgram = "zerolith";
+              platforms = supportedSystems;
+            };
+          };
+          # Compiler and static C libraries for portable release binary builds
+          # linked against the host OS toolchain and system libcurl.
+          releaseDeps = pkgs.symlinkJoin {
+            name = "zerolith-release-deps";
+            paths = [ blood pgQuery pgPglz ];
+          };
+        in
+        {
+          inherit ael blood pgQuery pgPglz bloodCC zerolith releaseDeps;
+        };
+
+      mkContainer = pkgs: zerolith:
+        pkgs.dockerTools.buildLayeredImage {
+          name = "ghcr.io/zerolith-inc/db";
+          tag = "latest";
+          contents = [ zerolith pkgs.cacert pkgs.dockerTools.fakeNss ];
+          extraCommands = ''
+            mkdir -p var/lib/zerolith tmp
+            chmod 0700 var/lib/zerolith
+            chmod 1777 tmp
+          '';
+          config = {
+            # M6 serves the local administrator on IPv4 loopback only; omit ExposedPorts
+            # until TLS and bind-address configuration land.
+            Entrypoint = [ "${zerolith}/bin/zerolith" ];
+            Cmd = [ "start" "--data-dir" "/var/lib/zerolith" "--port" "5432" ];
+            Volumes = { "/var/lib/zerolith" = { }; };
+            Env = [
+              "SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
+            ];
+            Labels = {
+              "org.opencontainers.image.title" = "Zerolith DB";
+              "org.opencontainers.image.description" = "A self-hosted relational database written in Blood.";
+              "org.opencontainers.image.url" = "https://github.com/zerolith-inc/db";
+              "org.opencontainers.image.source" = "https://github.com/zerolith-inc/db";
+              "org.opencontainers.image.licenses" = "FSL-1.1-ALv2";
+            };
+          };
+        };
+
       reviewShell = pkgs: pkgs.mkShell {
         packages = with pkgs; [
           git cacert codex coreutils
@@ -65,65 +153,84 @@
         ];
       };
     in {
-      devShells.aarch64-darwin.review = reviewShell nixpkgs.legacyPackages.aarch64-darwin;
-      packages.${system} = {
-        inherit ael blood;
-        default = pkgs.stdenv.mkDerivation {
-          pname = "zerolith";
-          version = "0.1.0";
-          src = ./.;
-          nativeBuildInputs = [ blood bloodCC ];
-          buildInputs = [ pgQuery pgPglz pkgs.llhttp pkgs.curl ];
-          BLOOD_CC = "${bloodCC}/bin/clang";
-          buildPhase = ''
-            export HOME=$TMPDIR
-            blood check
-            blood build --release -o zerolith
-            ./zerolith > visibility.tsv
-            diff -u formal/vectors/visibility.tsv visibility.tsv
-          '';
-          installPhase = "install -Dm755 zerolith $out/bin/zerolith";
-          meta.mainProgram = "zerolith";
-        };
-      };
-      devShells.${system} = {
-        default = pkgs.mkShell {
-          packages = with pkgs; [
-            ael blood bloodCC lean4 tlaplus alloy6 z3 postgresql_18 pgQuery pgPglz llhttp
-            (python3.withPackages (p: [ p.hypothesis p.psycopg p.sqlalchemy p.alembic p.django p.pytest ]))
-            (ruby.withPackages (p: [ p.activerecord p.pg ]))
-            nodejs prisma prisma-engines
-            jq
-            (pkgs.callPackage ./nix/apalache.nix { })
-            (pkgs.callPackage ./nix/elle.nix { })
-            (pkgs.callPackage ./nix/sqlancer.nix { })
-            git curl rclone cacert patchelf shellcheck actionlint
-          ];
-          BLOOD_CC = "${bloodCC}/bin/clang";
-          ZDB_DJANGO_TESTS = "${pkgs.python3Packages.django.src}/tests";
-          ZDB_PSYCOPG_TESTS = "${pkgs.python3Packages.psycopg.src}";
-          ZDB_PG_TEST_BIN = "${pkgs.postgresql_18.dev}/lib/pgxs/src/test";
-          ZDB_PG_REGRESS = "${pkgs.postgresql_18.src}/src/test/regress";
-          ZDB_ORM_MODULES = "${ormModules}/node_modules";
-          AEL_NO_DAEMON = "1";
-        };
-        models = pkgs.mkShell {
-          packages = with pkgs; [
-            lean4 tlaplus alloy6 z3
-            (python3.withPackages (p: [ p.hypothesis ]))
-            jq git cacert coreutils
-          ];
-        };
-        review = reviewShell pkgs;
-        rust-reference = pkgs.mkShell {
-          packages = with pkgs; [
-            rustup cargo-mutants cargo-fuzz jq git shellcheck
-            (pkgs.callPackage ./verification/rust/verus.nix { })
-          ];
-          shellHook = ''
-            export PATH="$PATH:''${CARGO_HOME:-$HOME/.cargo}/bin"
-          '';
-        };
-      };
+      packages = forAllSystems (system: pkgs:
+        let
+          common = mkCommon system pkgs;
+        in
+        {
+          inherit (common) ael blood;
+          default = common.zerolith;
+          release-deps = common.releaseDeps;
+        }
+        // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          container = mkContainer pkgs common.zerolith;
+        }
+      );
+
+      devShells = forAllSystems (system: pkgs:
+        let
+          common = mkCommon system pkgs;
+          linuxX64Shells =
+            let
+              ormModules = pkgs.importNpmLock.buildNodeModules {
+                npmRoot = ./formal/postgres/orm;
+                inherit (pkgs) nodejs;
+                derivationArgs.npmFlags = [ "--ignore-scripts" ];
+              };
+            in {
+              default = pkgs.mkShell {
+                packages = with pkgs; [
+                  common.ael common.blood common.bloodCC lean4 tlaplus alloy6 z3 postgresql_18
+                  common.pgQuery common.pgPglz llhttp
+                  (python3.withPackages (p: [ p.hypothesis p.psycopg p.sqlalchemy p.alembic p.django p.pytest ]))
+                  (ruby.withPackages (p: [ p.activerecord p.pg ]))
+                  nodejs prisma prisma-engines
+                  jq
+                  (pkgs.callPackage ./nix/apalache.nix { })
+                  (pkgs.callPackage ./nix/elle.nix { })
+                  (pkgs.callPackage ./nix/sqlancer.nix { })
+                  git curl rclone cacert patchelf shellcheck actionlint
+                ];
+                BLOOD_CC = "${common.bloodCC}/bin/clang";
+                ZDB_DJANGO_TESTS = "${pkgs.python3Packages.django.src}/tests";
+                ZDB_PSYCOPG_TESTS = "${pkgs.python3Packages.psycopg.src}";
+                ZDB_PG_TEST_BIN = "${pkgs.postgresql_18.dev}/lib/pgxs/src/test";
+                ZDB_PG_REGRESS = "${pkgs.postgresql_18.src}/src/test/regress";
+                ZDB_ORM_MODULES = "${ormModules}/node_modules";
+                AEL_NO_DAEMON = "1";
+              };
+              models = pkgs.mkShell {
+                packages = with pkgs; [
+                  lean4 tlaplus alloy6 z3
+                  (python3.withPackages (p: [ p.hypothesis ]))
+                  jq git cacert coreutils
+                ];
+              };
+              review = reviewShell pkgs;
+              rust-reference = pkgs.mkShell {
+                packages = with pkgs; [
+                  rustup cargo-mutants cargo-fuzz jq git shellcheck
+                  (pkgs.callPackage ./verification/rust/verus.nix { })
+                ];
+                shellHook = ''
+                  export PATH="$PATH:''${CARGO_HOME:-$HOME/.cargo}/bin"
+                '';
+              };
+            };
+          portableShells = {
+            default = pkgs.mkShell {
+              packages = with pkgs; [
+                common.ael common.blood common.bloodCC postgresql_18
+                common.pgQuery common.pgPglz llhttp curl git jq
+                (python3.withPackages (p: [ p.psycopg ]))
+              ];
+              BLOOD_CC = "${common.bloodCC}/bin/clang";
+              AEL_NO_DAEMON = "1";
+            };
+            review = reviewShell pkgs;
+          };
+        in
+        if system == "x86_64-linux" then linuxX64Shells else portableShells
+      );
     };
 }
