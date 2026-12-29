@@ -1,13 +1,13 @@
 """Compare SERIAL defaults and INSERT target binding on PostgreSQL 18.7 and Blood."""
-from pathlib import Path
-import runpy
 import sys
 
 import psycopg
+from psycopg import pq
 
-schema = runpy.run_path(str(Path(__file__).with_name("schema_process.py")))
-check, command, values, pq = (schema[k] for k in ("check", "command", "values", "pq"))
-statement = schema["statement"]
+from harness.orm import statement
+from harness.probe import run
+from harness.sql import check, command, values
+
 TABLE = "drizzle.__drizzle_migrations"
 COLUMNS = [(b"id", 23, 4, 0), (b"hash", 25, -1, 0), (b"created_at", 20, 8, 0)]
 HASH = b"6bc14182c8e5f23549daa1b3c343f3f5dd12ec4b9d6693a6eb20abc8e1db4bea"
@@ -128,4 +128,4 @@ def recovered(conn):
 
 
 if __name__ == "__main__":
-    schema["probe"]["run"](sys.argv[1] if len(sys.argv) > 1 else None, exercise, recovered)
+    run(sys.argv[1] if len(sys.argv) > 1 else None, exercise, recovered)

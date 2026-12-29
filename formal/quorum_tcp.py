@@ -1,11 +1,6 @@
 """Use the release member listener and the ordinary replicated SQL engine over TCP."""
-from base64 import b64decode
-from concurrent.futures import ThreadPoolExecutor
-from hashlib import sha256
-from contextlib import ExitStack, contextmanager
 import json
 import os
-from pathlib import Path
 import runpy
 import select
 import shutil
@@ -16,8 +11,16 @@ import subprocess
 import sys
 import tempfile
 import time
+from base64 import b64decode
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
+from hashlib import sha256
+from pathlib import Path
 
 import psycopg
+
+from harness import local
+from harness.sql import local_dsn, psql
 
 observations = runpy.run_path(str(Path(__file__).with_name("register.py")))["observations"]
 sql = runpy.run_path(str(Path(__file__).with_name("quorum_sql.py")))
@@ -197,10 +200,8 @@ def refused_login(port):
 
 
 def sql_server(stack, roots, traffic):
-    local = runpy.run_path(str(Path(__file__).with_name("local_process.py")))
-    client = local["client"]
     one, two, three = roots
-    local["configure"](one)
+    local.configure(one)
     (one / "1").mkdir()
     standby, _ = voter(stack, two, 2, traffic)
     witness, port = voter(stack, three, 3, traffic)
@@ -208,23 +209,23 @@ def sql_server(stack, roots, traffic):
     def leader(member, epoch, peer, address, *, refused=False):
         event = dict(leader=member, epoch=epoch, peer=peer, ready=None)
         traffic.append(event)
-        sql_port = local["free_port"]()
+        sql_port = local.free_port()
         args = [sys.argv[2], "leader", "create" if epoch == 1 else "recover",
                 roots[member - 1] / str(member), DATABASE, str(member), str(epoch),
                 str(peer), f"127.0.0.1:{address}", "--port", str(sql_port)]
         if refused:
-            result = subprocess.run(args, env=local["server_env"](), capture_output=True, timeout=10)
+            result = subprocess.run(args, env=local.server_env(), capture_output=True, timeout=10)
             event.update(ready=False, status=result.returncode, error=result.stderr.decode())
             require((result.returncode, result.stderr), (1, b"zerolith: cannot establish WAL majority\n"))
             return
-        proc = stack.enter_context(subprocess.Popen(args, env=local["server_env"]()))
+        proc = stack.enter_context(subprocess.Popen(args, env=local.server_env()))
         stack.callback(stop, proc)
         deadline = time.monotonic() + 10
         while proc.poll() is None and time.monotonic() < deadline:
             try:
                 with socket.create_connection(("127.0.0.1", sql_port), timeout=1):
                     event.update(ready=True)
-                    return proc, client["local_dsn"]("127.0.0.1", sql_port)
+                    return proc, local_dsn("127.0.0.1", sql_port)
             except ConnectionRefusedError:
                 time.sleep(0.02)
         raise AssertionError(("SQL leader startup", member, proc.poll()))
@@ -235,7 +236,7 @@ def sql_server(stack, roots, traffic):
             event["write"] = write
         traffic.append(event)
         event["start"] = time.monotonic_ns()
-        code, out, err = client["psql"](dsn, statement)
+        code, out, err = psql(dsn, statement)
         event.update(stop=time.monotonic_ns(), status=code, rows=out.decode(), error=err.decode())
         return code, out, err
 

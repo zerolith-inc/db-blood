@@ -1,11 +1,8 @@
 """Compare scalar conversions and all UUID text/binary format combinations."""
-from pathlib import Path
-import runpy
 import sys
 
-probe = runpy.run_path(str(Path(__file__).parents[1] / "bytea_process.py"))
-response = runpy.run_path(str(Path(__file__).with_name("queries.py")))["response"]
-reference = []
+from harness.probe import run
+from harness.sql import check, response
 
 
 def exercise(conn):
@@ -40,17 +37,14 @@ def exercise(conn):
             data = bytes(range(16))
             value = data if fmt else data.hex().encode()
             result = conn.pgconn.exec_params(b"SELECT $1::uuid", [value], [2950], [fmt], output)
-            probe["check"]("UUID", b"SELECT 1", result.command_status)
+            check("UUID", b"SELECT 1", result.command_status)
             observed.append((result.ftype(0), result.fsize(0), result.fformat(0), result.get_value(0, 0)))
             doc = b'{"x":123456789012345678.0001,"a":false}'
             result = conn.pgconn.exec_params(b"SELECT $1::jsonb", [b"\x01" + doc if fmt else doc], [3802], [fmt], output)
-            probe["check"]("JSONB", b"SELECT 1", result.command_status)
+            check("JSONB", b"SELECT 1", result.command_status)
             observed.append((result.ftype(0), result.fsize(0), result.fformat(0), result.get_value(0, 0)))
-    if not reference:
-        reference.extend(observed)
-    else:
-        probe["check"]("scalar wire formats", reference, observed)
+    return observed
 
 
 if __name__ == "__main__":
-    probe["run"](sys.argv[1], exercise, lambda _: None)
+    run(sys.argv[1], exercise)

@@ -3,24 +3,24 @@
 Publication selection and transport are fixtures. Exercise host restore and
 ordinary local recovery independently on the same archived journal.
 """
-from itertools import product
-from pathlib import Path
 import fcntl
 import hashlib
 import json
 import os
 import re
-import select
-import signal
-import struct
 import runpy
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
+from itertools import product
+from pathlib import Path
+
+from harness.checksum import crc32c
+from harness.process import compare, interrupt, invoke, paused
 
 branch = runpy.run_path(str(Path(__file__).with_name("branch_process.py")))
-invoke, interrupt, compare = (branch[k] for k in ("invoke", "interrupt", "compare"))
 cases = dict(branch["scenario"]())
 WAL, HEAD = Path("log2-1/wal.v2"), Path("log2-1/head.v2")
 
@@ -279,25 +279,18 @@ def host_cases(root, files, points, plans):
         target.mkdir(mode=0o700)
         if stop != "-":
             command = request(target, refs, position, end, stop)
-            with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+            with paused(command):
+                compare("early publication", (target / "db.v2").exists(), False)
+                fd = os.open(target, os.O_RDONLY | os.O_DIRECTORY)
                 try:
-                    if not select.select([child.stdout], [], [], 10)[0] or child.stdout.read1() != b"paused\n":
-                        raise AssertionError(("archive", stop))
-                    compare("early publication", (target / "db.v2").exists(), False)
-                    fd = os.open(target, os.O_RDONLY | os.O_DIRECTORY)
-                    try:
-                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                        raise AssertionError("restore did not lock its target")
-                    except BlockingIOError:
-                        pass
-                    finally:
-                        os.close(fd)
-                    invoke(target / "db.v2", "inspect")
-                    refused(request(target, refs, position, end))
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    raise AssertionError("restore did not lock its target")
+                except BlockingIOError:
+                    pass
                 finally:
-                    child.kill()
-                    child.wait(timeout=10)
-                compare(stop, child.returncode, -signal.SIGKILL)
+                    os.close(fd)
+                invoke(target / "db.v2", "inspect")
+                refused(request(target, refs, position, end))
             compare("interrupted publication", (target / "db.v2").exists(), False)
             target = work / "retry"
             target.mkdir(mode=0o700)
@@ -334,12 +327,7 @@ def local_surplus(root, files, point, stale):
     dest.mkdir(mode=0o700)
 
     def header_crc(data):
-        crc = 0xffffffff
-        for byte in data[end:end + 56]:
-            crc ^= byte
-            for _ in range(8):
-                crc = (crc >> 1) ^ (0x82f63b78 if crc & 1 else 0)
-        return struct.pack("<I", crc ^ 0xffffffff)
+        return struct.pack("<I", crc32c(data[end:end + 56]))
 
     compare("genuine header CRC", header_crc(wal), wal[end + 56:end + 60])
     mixed = bytearray(wal + stale)

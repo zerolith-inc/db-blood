@@ -8,6 +8,15 @@ ALL_GROUPS = list(PLAN["ALL_GROUPS"])
 plan = PLAN["plan"]
 
 
+def test_stages_cover_all_required_observations():
+    assert PLAN["stages"](["stress-ubsan"]) == ("stress-ubsan", "stress-fuzz")
+    assert PLAN["stages"](["engine-blood", "stress-tsan"]) == ("engine-blood", "stress-tsan")
+    assert tuple(stage for parts in PLAN["STAGE_GROUPS"].values() for stage in parts) == (
+        "engine-blood", "engine-postgres", "models", "stress-guard", "stress-asan",
+        "stress-tsan", "stress-ubsan", "stress-fuzz", "independent",
+    )
+
+
 def test_non_pr_always_full():
     for event in ("push", "workflow_dispatch", "schedule"):
         res = plan(event, ["README.md"])

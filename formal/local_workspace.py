@@ -61,9 +61,9 @@ def api(method, path, status, body=None, token=None):
         return json.loads(raw)
 
 
-def cli(*args, error=None, token=None):
+def cli(*args, error=None, token=None, executable=None):
     env = os.environ if token is None else os.environ | {"ZEROLITH_TOKEN": token}
-    result = subprocess.run([sys.argv[1], *args, "--json"], env=env, capture_output=True, timeout=10)
+    result = subprocess.run([executable or sys.argv[1], *args, "--json"], env=env, capture_output=True, timeout=10)
     if (result.returncode == 0) != (error is None) or result.returncode < 0:
         raise AssertionError((args, result))
     body = json.loads(result.stdout)

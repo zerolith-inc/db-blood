@@ -1,76 +1,32 @@
 """Compare extended-query frames on the disposable PostgreSQL 18.7 Unix socket."""
 import os
-from socket import AF_UNIX, socket
-from struct import pack, unpack
 import time
 import unittest
+from socket import AF_UNIX, socket
+from struct import pack, unpack
 
 import psycopg
 
+from harness.wire import (
+    BOUND,
+    CLOSED,
+    NO_DATA,
+    PARSED,
+    SUSPENDED,
+    bind,
+    close,
+    column,
+    complete,
+    describe,
+    description,
+    execute,
+    message,
+    parameters,
+    parse,
+    row,
+    string,
+)
 
-def string(value):
-    return value.encode() + b"\0"
-
-
-def message(tag, body=b""):
-    return tag + pack("!I", len(body) + 4) + body
-
-
-def vector(code, values):
-    return pack(f"!H{len(values)}{code}", len(values), *values)
-
-
-def fields(values):
-    return pack("!H", len(values)) + b"".join(
-        pack("!i", -1) if v is None else pack("!i", len(v)) + v for v in values)
-
-
-def parse(name, sql):
-    return message(b"P", string(name) + string(sql) + vector("I", ()))
-
-
-def bind(portal, statement, values=(), inputs=(), outputs=()):
-    return message(b"B", string(portal) + string(statement) + vector("H", inputs)
-                   + fields(values) + vector("H", outputs))
-
-
-def describe(kind, name):
-    return message(b"D", kind + string(name))
-
-
-def execute(name, limit=0):
-    return message(b"E", string(name) + pack("!I", limit))
-
-
-def close(kind, name):
-    return message(b"C", kind + string(name))
-
-
-def column(name, oid=23, size=4, modifier=-1, fmt=0, table=0, number=0):
-    return string(name) + pack("!IhIhih", table, number, oid, size, modifier, fmt)
-
-
-def description(*columns):
-    return b"T", pack("!H", len(columns)) + b"".join(columns)
-
-
-def parameters(*oids):
-    return b"t", vector("I", oids)
-
-
-def row(*values):
-    return b"D", fields(values)
-
-
-def complete(tag):
-    return b"C", string(tag)
-
-
-PARSED = b"1", b""
-BOUND = b"2", b""
-CLOSED = b"3", b""
-SUSPENDED = b"s", b""
-NO_DATA = b"n", b""
 SERIES = "SELECT n FROM (VALUES (1),(2),(3)) AS t(n) ORDER BY n"
 
 

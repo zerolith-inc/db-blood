@@ -1,10 +1,9 @@
 """Exercise arbiter selection, RETURNING, duplicate targets and rollback."""
-from pathlib import Path
-import runpy
 import sys
 
-probe = runpy.run_path(str(Path(__file__).parents[1] / "bytea_process.py"))
-command, check, values = probe["command"], probe["check"], probe["values"]
+from harness.probe import run
+from harness.sql import check, command, values
+
 FIELDS = [(b"id", 23, 4, 0), (b"v", 25, -1, 0)]
 
 
@@ -32,4 +31,4 @@ def exercise(conn):
 
 
 if __name__ == "__main__":
-    probe["run"](sys.argv[1], exercise, readback)
+    run(sys.argv[1], exercise, readback)

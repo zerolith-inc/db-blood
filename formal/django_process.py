@@ -1,15 +1,16 @@
 """Check the native Django migration through commit and the resulting pattern index."""
 import os
-from pathlib import Path
 import runpy
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 
 import psycopg
 
-probe = runpy.run_path(str(Path(__file__).with_name("foreign_process.py")))
-local, check, query = probe["local"], probe["check"], probe["query"]
+from harness import local, orm
+from harness.sql import check, local_dsn, query
+
 INDEX = "authors_name_b87ae7ca_like"
 LOOKUP = """SELECT i.indisunique, pg_catalog.pg_get_indexdef(i.indexrelid),
     pg_catalog.pg_get_indexdef(i.indexrelid,0,true), pg_catalog.pg_get_indexdef(i.indexrelid,1,true)
@@ -18,7 +19,7 @@ LOOKUP = """SELECT i.indisunique, pg_catalog.pg_get_indexdef(i.indexrelid),
 
 
 def migrate():
-    case = runpy.run_path(str(probe["SOURCE"] / "django_case.py"))
+    case = runpy.run_path(str(orm.SOURCE / "django_case.py"))
     connection = case["connection"]
     statements = []
 
@@ -28,7 +29,7 @@ def migrate():
 
     with connection.execute_wrapper(capture):
         case["migrate"]()
-    check("generated DDL", [probe["emitted"]("django", n) for n in range(2, 8)], statements)
+    check("generated DDL", [orm.emitted("django", n) for n in range(2, 8)], statements)
     check("migration commit", "IDLE", connection.connection.info.transaction_status.name)
     connection.close()
 
@@ -37,7 +38,7 @@ def metadata(conn):
     ddl = f"CREATE INDEX {INDEX} ON authors USING btree (name text_pattern_ops)"
     expected = [(False, ddl.replace("ON authors", "ON public.authors"), ddl, "name")]
     check("pattern index", expected, conn.execute(LOOKUP).fetchall())
-    probe["metadata"](conn, "django")
+    orm.metadata(conn, "django")
 
 
 def read(conn):
@@ -52,9 +53,9 @@ def read(conn):
 
 
 def exercise(port, reference):
-    env = os.environ | dict(PGHOST=local["HOST"], PGPORT=str(port), PGDATABASE="main")
+    env = os.environ | dict(PGHOST=local.HOST, PGPORT=str(port), PGDATABASE="main")
     subprocess.run([sys.executable, "-I", __file__, "--migration"], env=env, check=True)
-    dsn = local["client"]["local_dsn"](local["HOST"], port)
+    dsn = local_dsn(local.HOST, port)
     with psycopg.connect(dsn, autocommit=True) as conn:
         if reference:
             check("database collation", [("C", "C")], conn.execute(
@@ -97,15 +98,15 @@ def exercise(port, reference):
 def main(executable=None):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        local["configure"](root)
-        port = local["free_port"]()
-        with local["postgres_reference"](root, port):
+        local.configure(root)
+        port = local.free_port()
+        with local.postgres_reference(root, port):
             exercise(port, True)
         print("PostgreSQL 18.7 matched the Django migration and rejected the mutation.", flush=True)
         if executable:
-            with local["running"](executable, root / "db", port):
+            with local.running(executable, root / "db", port):
                 exercise(port, False)
-            with local["running"](executable, root / "db", port) as (_, conn):
+            with local.running(executable, root / "db", port) as (_, conn):
                 read(conn)
             print("Blood matched through Django migration commit and index recovery.")
 

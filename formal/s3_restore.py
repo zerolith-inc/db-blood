@@ -1,22 +1,23 @@
 """Publish and restore a verified journal from a disposable path-style S3 endpoint."""
-from contextlib import contextmanager
-from http.client import HTTPConnection
-from http.server import BaseHTTPRequestHandler, HTTPServer
-from threading import Event, Thread
-from urllib.parse import parse_qs, urlsplit
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
 import runpy
 import select
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
 import time
+from contextlib import contextmanager
+from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from threading import Event, Thread
+from urllib.parse import parse_qs, urlsplit
+
+from harness.process import paused
 
 fixture = runpy.run_path(str(Path(__file__).with_name("archive_restore.py")))
 HEAD, WAL, compare = (fixture[name] for name in ("HEAD", "WAL", "compare"))
@@ -154,23 +155,6 @@ def conditions(port):
     request(port, "probe", "PUT", b"c", {"If-Match": tag})
     request(port, "probe", "PUT", b"d", {"If-Match": tag}, 412)
     compare("stale write", request(port, "probe")[0], b"c")
-
-
-@contextmanager
-def paused(command, resume=False):
-    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
-        try:
-            if not select.select([child.stdout], [], [], 10)[0] or child.stdout.read1() != b"paused\n":
-                raise AssertionError(("pause", command))
-            yield
-            if resume:
-                output, _ = child.communicate(b"go\n", timeout=10)
-                compare("stale completion", (child.returncode, output), (1, b"refused\n"))
-                return
-        finally:
-            child.kill()
-            child.wait(timeout=10)
-        compare(command[3], child.returncode, -signal.SIGKILL)
 
 
 def live_model(root):
@@ -886,6 +870,9 @@ def checkpoint_race(root, last):
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 4 and sys.argv[2] == "--live-fork":
+        live(Path(sys.argv[3]), False, fork=True)
+        raise SystemExit
     with tempfile.TemporaryDirectory() as tmp:
         scenario(Path(tmp))
         live_model(Path(tmp))

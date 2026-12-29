@@ -28,9 +28,15 @@ import sys
 import tempfile
 from threading import Event, Thread
 import time
+import tomllib
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(HERE))
+from client_history import History, brief, incomplete
+from harness.checksum import crc32c
+
 EVIDENCE = Path("target/evidence")
 REPORT = EVIDENCE / "phase1-acceptance.json"
 GAP = 3
@@ -82,33 +88,36 @@ def state_after(events):
     return cuts
 
 
-def audit(history, needs=()):
-    """Reject lost commits, wrong restore points and schedules without evidence."""
-    incomplete = runpy.run_path(str(HERE / "client_history.py"))["incomplete"]
-    schedules, events = history["schedules"], history["events"]
-    require(schedules and not incomplete(schedules, events), "incomplete history", incomplete(schedules, events))
+def audit(history, schedule, needs=()):
+    """Check a single job against the schedule requested by the parent."""
+    events = history["events"]
+    require(history["schedules"] == [schedule] and all(e["schedule"] == schedule for e in events),
+            "wrong schedule", schedule, history["schedules"])
+    missing = incomplete([schedule], events)
+    require(not missing, "incomplete history", missing)
     recovered = 0
-    for schedule in schedules:
-        selected = [e for e in events if e["schedule"] == schedule]
-        cuts, reported = state_after(selected), {}
-        for event in selected:
-            if event["kind"] == "recovered":
-                expected = sorted(map(list, cuts[event["cut"]].get(event["branch"], {}).items()))
-                require(event["rows"] == expected, "recovered rows", schedule, event["cut"], event["branch"])
-                recovered += 1
-            if event["kind"] != "position":
-                continue
-            database, position, token = event.get("database"), event["position"], event.get("token")
-            prior = reported.get(database)
-            if event["source"] == "restore":
-                require(prior and prior[0] == position and token == prior[1],
-                        "restore position", schedule, prior, (position, token))
-            else:
-                require(not prior or prior[0] <= position, "reported position went backwards", schedule, prior, position)
-                reported[database] = position, token
+    cuts, reported = state_after(events), {}
+    for event in events:
+        if event["kind"] == "recovered":
+            expected = sorted(map(list, cuts[event["cut"]].get(event["branch"], {}).items()))
+            require(event["rows"] == expected, "recovered rows", schedule, event["cut"], event["branch"])
+            recovered += 1
+        if event["kind"] != "position":
+            continue
+        database, position, token = event.get("database"), event["position"], event.get("token")
+        require(isinstance(event["source"], str) and event["source"].strip()
+                and type(position) is int and position >= 0, "invalid durable position", schedule, event)
+        prior = reported.get(database)
+        if event["source"] == "restore":
+            require(prior and prior[0] == position and token == prior[1],
+                    "restore position", schedule, prior, (position, token))
+        else:
+            require(not prior or prior[0] <= position, "reported position went backwards", schedule, prior, position)
+            reported[database] = position, token
     positions = [{k: e.get(k) for k in ("schedule", "source", "position", "database", "token")}
                  for e in events if e["kind"] == "position"]
-    missing = set(needs) - {p["source"] for p in positions} - ({"recovered"} if recovered else set())
+    require("recovered" not in needs or recovered, "missing recovered rows", schedule)
+    missing = set(needs) - {"recovered"} - {p["source"] for p in positions}
     require(not missing, "missing durable evidence", sorted(missing))
     return positions, recovered
 
@@ -128,15 +137,15 @@ def rejected(check, *args):
     return False
 
 
-def challenge(history, needs=()):
+def challenge(history, schedule, needs=()):
     """Damage one observation at a time in an accepted history."""
-    audit(history, needs)
+    positions, recovered = audit(history, schedule, needs)
     faults = {}
 
     def fault(name, change):
         damaged = deepcopy(history)
         change(damaged["events"])
-        require(rejected(audit, damaged, needs), "accepted fault", name)
+        require(rejected(audit, damaged, schedule, needs), "accepted fault", name)
         faults[name] = "rejected"
 
     def last(events, kind, **fields):
@@ -153,7 +162,7 @@ def challenge(history, needs=()):
         fault("restore token", lambda es: last(es, "position", source="restore").update(token="0" * 64))
     fault("no durable position", lambda es: es.__setitem__(slice(None), [e for e in es if e["kind"] != "position"]))
     fault("no client calls", lambda es: es.__setitem__(slice(None), [e for e in es if "returned" not in e]))
-    return faults
+    return positions, recovered, faults
 
 
 def challenge_verdict(required, workflows):
@@ -182,18 +191,30 @@ def self_test():
         dict(schedule="s", kind="recovered", cut="external", branch="main", rows=[["1", "a"], ["2", "b"]]),
     ]
     history = dict(schedules=["s"], events=events)
-    faults = challenge(history, ("external", "restore", "recovered"))
+    _, _, faults = challenge(history, "s", ("external", "restore", "recovered"))
     late = deepcopy(history)
     late["events"][-1]["rows"].append(["3", "unarchived"])
-    require(rejected(audit, late), "accepted a commit after the restored cut")
+    require(rejected(audit, late, "s"), "accepted a commit after the restored cut")
     leaked = deepcopy(history)
     leaked["events"][-1]["rows"][1][1] = "child"
-    require(rejected(audit, leaked), "accepted a child write on the parent")
-    require(rejected(audit, dict(schedules=["s", "skipped"], events=events)), "accepted an empty schedule")
-    require(rejected(audit, history, ("replicated",)), "accepted a missing position source")
+    require(rejected(audit, leaked, "s"), "accepted a child write on the parent")
+    require(rejected(audit, dict(schedules=["s", "skipped"], events=events), "s"), "accepted an empty schedule")
+    require(rejected(audit, history, "s", ("replicated",)), "accepted a missing position source")
+    # A single position cannot fail a monotonicity or restore check by accident.
+    sample = dict(schedules=["s"], events=[call, dict(events[4], position=0)])
+    audit(sample, "s", ("external",))
+    require(rejected(audit, sample, "other"), "accepted another job's schedule")
+    require(rejected(audit, dict(sample, events=sample["events"] + [dict(call, schedule="other")]), "s"),
+            "accepted an event from another job")
+    mislabeled = dict(sample, events=sample["events"] + [dict(events[4], source="recovered")])
+    require(rejected(audit, mislabeled, "s", ("external", "recovered")), "accepted a position as recovered rows")
+    invalid = [dict(position=-1), dict(position=False), dict(position=1.0), dict(source=" ")]
+    for fields in invalid:
+        damaged = dict(sample, events=[call, dict(events[4], **fields)])
+        require(rejected(audit, damaged, "s"), "accepted invalid position", fields)
     required = [*required_workflows("full")]
     challenge_verdict(required, {})
-    print(f"Acceptance controls: {len(faults) + 4} damaged histories and {4 * len(required) + 1} unmet verdicts rejected.")
+    print(f"Acceptance controls: {len(faults) + 7 + len(invalid)} damaged histories and {4 * len(required) + 1} unmet verdicts rejected.")
 
 
 # The remaining functions run in one workflow's own process.
@@ -208,17 +229,23 @@ def isolate():
         fcntl.ioctl(sock, 0x8914, struct.pack("16sH14x", b"lo", 1))  # SIOCSIFFLAGS, IFF_UP
 
 
-def load(binary, probe):
-    """Load the profile helpers. They read the two executables from sys.argv."""
-    for name in list(os.environ):
-        if name.startswith("PG") or name.startswith("ZEROLITH_"):
-            del os.environ[name]
-    sys.argv = [sys.argv[0], binary, probe]
-    ha = runpy.run_path(str(HERE / "ha_server.py"))
-    globals().update(
-        ha=ha, single=ha["single"], local=ha["local"], s3=ha["s3"], compare=ha["compare"],
-        HISTORY=ha["HISTORY"], BINARY=binary, PROBE=probe, HOST=ha["local"]["HOST"],
-        brief=runpy.run_path(str(HERE / "client_history.py"))["brief"])
+def load(name, binary, probe):
+    """Each job has a dedicated process. Only load the fixtures it uses."""
+    global BINARY, PROBE, HISTORY, HOST, ha, single, local, s3, compare
+    BINARY, PROBE = binary, probe
+    # Both branch scenarios use the HA harness's operator for offline edits.
+    if name.startswith("ha_s3/") or name in ("local/branches", "single_s3/recovery"):
+        ha = runpy.run_path(str(HERE / "ha_server.py"), init_globals=dict(binary=binary, probe=probe))
+        single = ha["single"]
+    elif name.startswith("single_s3/"):
+        single = runpy.run_path(str(HERE / "single_server.py"), init_globals=dict(binary=binary))
+    else:
+        from branch_process import compare
+        local = runpy.run_path(str(HERE / "local_process.py"))
+        HOST, HISTORY = local["HOST"], History()
+        return
+    local, s3, compare, HISTORY = (single[k] for k in ("local", "s3", "compare", "HISTORY"))
+    HOST = local["HOST"]
 
 
 def note(kind, **fields):
@@ -261,15 +288,6 @@ def local_position(data):
     info = fields(zerolith("status", "--data-dir", data))
     compare("local status", (info["profile"], info["external"]), ("local", "none"))
     HISTORY.position("local", int(info["committed"]), database=info["database"])
-
-
-def crc32c(data):
-    crc = 0xffffffff
-    for byte in data:
-        crc ^= byte
-        for _ in range(8):
-            crc = crc >> 1 ^ (0x82f63b78 if crc & 1 else 0)
-    return crc ^ 0xffffffff
 
 
 def prepared(data, profile):
@@ -465,11 +483,11 @@ def single_recovery(root, stack, port):
 
 def single_fork_in_flight(root, stack, port):
     # This helper starts its own endpoint and takes the probe as its executable.
-    sys.argv[1] = PROBE
     nested = root / "live"
     nested.mkdir()
     with HISTORY.call("live fork", database=DATABASE):
-        s3["live"](nested, False, fork=True)
+        subprocess.run([sys.executable, "-I", HERE / "s3_restore.py", PROBE, "--live-fork", nested],
+                       check=True)
     single["record_point"](nested / f"store/zdb/database-v2/{DATABASE}/selected-v2", 15)
 
 
@@ -805,10 +823,9 @@ def client_workflow(name, branch, root, stack, port):
     dsn = local["client"]["local_dsn"]
     if name != "psql":
         reference = local["free_port"]()
-        shared = runpy.run_path(str(HERE / "local_process.py"))
         (root / "reference").mkdir()
         shutil.copy(root / "operator", root / "reference/operator")
-        stack.enter_context(shared["postgres_reference"](root / "reference", reference))
+        stack.enter_context(local["postgres_reference"](root / "reference", reference))
     with local["running"](BINARY, root / "data", local["free_port"]()) as (_, conn):
         target, database = conn.info.port, "main"
         if branch:
@@ -825,13 +842,15 @@ def client_workflow(name, branch, root, stack, port):
             module["compare"](name, reference, target, database)
 
 
-def script_workflow(name, root, stack, port):
+def script_workflow(name, root, binary):
     """Run a dedicated verifier on the same executable. Its absence is a gap."""
     script = ROOT / SCRIPTS[name]
     if not script.is_file():
         detail = f"{SCRIPTS[name]} is not in this revision"
         if name.startswith("tls/"):
-            with local["running"](BINARY, root / "data", local["free_port"]()) as (_, conn), \
+            from local_process import HOST, configure, free_port, running
+            configure(root)
+            with running(binary, root / "data", free_port()) as (_, conn), \
                     socket.create_connection((HOST, conn.info.port), timeout=5) as peer:
                 peer.sendall(bytes.fromhex("0000000804d2162f"))
                 detail += f" and the server answered SSLRequest with {peer.recv(1)!r}"
@@ -839,13 +858,12 @@ def script_workflow(name, root, stack, port):
     surface = EVIDENCE / "sql-surface.json"
     if name == "sql_surface":
         surface.unlink(missing_ok=True)
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("PG", "ZEROLITH_"))}
-    run = subprocess.run([sys.executable, "-I", script, BINARY], env=env, stdout=subprocess.PIPE, text=True)
+    run = subprocess.run([sys.executable, "-I", script, binary], stdout=subprocess.PIPE, text=True)
     print(run.stdout, end="", flush=True)
     require(run.returncode == 0 and run.stdout.strip(), "verifier", name, run.returncode)
     if name == "sql_surface":
         report = json.loads(surface.read_text())
-        compare("surface candidate", report["executable_sha256"], sha256(Path(BINARY).read_bytes()).hexdigest())
+        require(report["executable_sha256"] == sha256(Path(binary).read_bytes()).hexdigest(), "wrong surface candidate")
         different = {group: counts for group, counts in report["summary"].items() if set(counts) - {"matched"}}
         require(report["cases"] and not different, "SQL differences", different)
 
@@ -895,15 +913,21 @@ def history_name(name):
 
 
 def job(name, binary, probe):
-    load(binary, probe)
+    for key in list(os.environ):
+        if key.startswith(("PG", "ZEROLITH_")):
+            del os.environ[key]
     function, needs, _ = WORKFLOWS[name]
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="zdb-phase1.") as tmp, ExitStack() as stack:
         root, port = Path(tmp), None
-        local["configure"](root)
-        if name.startswith(("single_s3/", "ha_s3/")):
-            (root / "store/zdb").mkdir(parents=True)
-            port, _ = stack.enter_context(s3["server"](root, writable=True))
         try:
+            if name in SCRIPTS:
+                function(root, binary)
+                return 0
+            load(name, binary, probe)
+            local["configure"](root)
+            if name.startswith(("single_s3/", "ha_s3/")) and name != "single_s3/fork_in_flight":
+                (root / "store/zdb").mkdir(parents=True)
+                port, _ = stack.enter_context(s3["server"](root, writable=True))
             if needs is None:
                 HISTORY.schedule = name
                 function(root, stack, port)
@@ -939,10 +963,11 @@ def execute(name, args, isolated):
         elif needs is None:
             item["status"] = "passed"
         else:
-            saved = json.loads(history.read_text())
-            positions, recovered_views = audit(saved, needs)
-            item.update(controls=challenge(saved, needs), history=str(history),
-                        history_sha256=sha256(history.read_bytes()).hexdigest(), positions=positions,
+            raw = history.read_bytes()
+            saved = json.loads(raw)
+            positions, recovered_views, controls = challenge(saved, name, needs)
+            item.update(controls=controls, history=str(history),
+                        history_sha256=sha256(raw).hexdigest(), positions=positions,
                         client_calls=sum("invoked" in e for e in saved["events"]), recovered_views=recovered_views,
                         status="passed")
     except Exception as error:
@@ -969,7 +994,11 @@ def environment():
     clients["activerecord"] = tool("ruby", "-e", 'require "active_record"; puts ActiveRecord.version')
     clients["pgjdbc"] = "42.7.8"
     lock = ROOT / "verification/rust/sqlx/Cargo.lock"
-    clients["sqlx"] = lock.read_text().split('name = "sqlx"\nversion = "')[1].split('"')[0] if lock.is_file() else "unavailable"
+    clients["sqlx"] = "unavailable"
+    if lock.is_file():
+        with lock.open("rb") as file:
+            packages = tomllib.load(file)["package"]
+        clients["sqlx"], = [p["version"] for p in packages if p["name"] == "sqlx"]
     return dict(kernel=platform.release(), machine=platform.machine(), cpus=os.cpu_count(), python=platform.python_version(),
                 blood=tool("blood", "--version"), postgresql=tool("postgres", "--version"), psql=tool("psql", "--version"),
                 rclone=tool("rclone", "version"), clients=clients)

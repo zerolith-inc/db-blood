@@ -1,12 +1,10 @@
 """Exercise snapshot, serialization and connection reuse on both local servers."""
-from pathlib import Path
-import runpy
 import sys
 
 import psycopg
 
-probe = runpy.run_path(str(Path(__file__).parents[1] / "bytea_process.py"))
-check, command = probe["check"], probe["command"]
+from harness.probe import run
+from harness.sql import check, command, completion
 
 
 def rows(c, sql, expected, state="IDLE"):
@@ -104,8 +102,12 @@ def exercise(a):
     with psycopg.connect(a.info.dsn, autocommit=True) as b:
         snapshots(a, b)
         pool(a, b)
+    # Closing the socket need not finish backend cleanup before the next
+    # request. A transaction lock waits for release, then expires at commit.
+    a.pgconn.send_query(b"SELECT pg_advisory_xact_lock(-3)")
+    completion(a, [dict(tag="SELECT 1", fields=[["pg_advisory_xact_lock", 2278, -1]], rows=[[""]])], "IDLE")
     rows(a, "SELECT pg_try_advisory_lock(-3)", [[b"t"]])
 
 
 if __name__ == "__main__":
-    probe["run"](sys.argv[1], exercise, defaults)
+    run(sys.argv[1], exercise, defaults)

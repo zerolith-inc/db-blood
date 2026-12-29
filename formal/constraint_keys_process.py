@@ -1,17 +1,15 @@
 """Compare constraint and index key ordinals with PostgreSQL 18.7."""
-from collections import Counter
-from pathlib import Path
-import runpy
 import sys
+from collections import Counter
 
 from psycopg import pq
 
-foreign = runpy.run_path(str(Path(__file__).with_name("foreign_process.py")))
-check = foreign["check"]
+from harness import orm, probe
+from harness.sql import check
 
 
 def emitted(client, line):
-    return foreign["emitted"](client, line).removeprefix("execute <unnamed>: ")
+    return orm.emitted(client, line).removeprefix("execute <unnamed>: ")
 
 
 RAILS = emitted("active_record", 15)
@@ -120,14 +118,14 @@ def run(client, ddl, executable):
         check("stable OIDs", identities[-1], ids)
         compare(client, reference, results)
 
-    foreign["probe"]["run"](executable, exercise, reopened)
+    probe.run(executable, exercise, reopened)
 
 
 if __name__ == "__main__":
     for name, statements in [
         ("active_record", [emitted("active_record", i) for i in range(10, 15)]),
         ("django", [emitted("django", i) for i in range(2, 8)]),
-        ("sqlalchemy", foreign["create"]("sqlalchemy")),
+        ("sqlalchemy", orm.create("sqlalchemy")),
         ("variant", VARIANT),
     ]:
         run(name, statements, sys.argv[1] if len(sys.argv) > 1 else None)

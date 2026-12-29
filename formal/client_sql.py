@@ -1,15 +1,14 @@
 """Compare client SQL, output labels, types, SQLSTATEs and session reuse on fresh databases."""
-from pathlib import Path
-import runpy
 import sys
 import tempfile
+from pathlib import Path
 
 import psycopg
-from psycopg.types import TypeInfo
 import sqlalchemy as sa
+from psycopg.types import TypeInfo
 from sqlalchemy.orm import DeclarativeBase, Session, joinedload, relationship
 
-local = runpy.run_path(str(Path(__file__).with_name("local_process.py")))
+from harness import local
 
 
 class Base(DeclarativeBase):
@@ -50,7 +49,7 @@ KNOWN_UNSUPPORTED = (
 
 
 def observe(port):
-    kw = dict(host=local["HOST"], port=port, user="postgres", dbname="main")
+    kw = dict(host=local.HOST, port=port, user="postgres", dbname="main")
     observations = {}
     with psycopg.connect(**kw, autocommit=True, prepare_threshold=None) as conn:
         def query(sql, *params):
@@ -218,19 +217,19 @@ def observe(port):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
         root = Path(tmp)
-        local["configure"](root)
-        ref = local["free_port"]()
-        with local["postgres_reference"](root, ref):
+        local.configure(root)
+        ref = local.free_port()
+        with local.postgres_reference(root, ref):
             expected = observe(ref)
             print(f"PostgreSQL 18.7 recorded {len(expected)} observations", flush=True)
-        port = local["free_port"]()
+        port = local.free_port()
         if sys.argv[1:] == ["--calibrate"]:
             candidate = root / "candidate"
             candidate.mkdir()
-            local["configure"](candidate)
-            server = local["postgres_reference"](candidate, port)
+            local.configure(candidate)
+            server = local.postgres_reference(candidate, port)
         else:
-            server = local["running"](sys.argv[1], root / "db", port)
+            server = local.running(sys.argv[1], root / "db", port)
         with server:
             actual = observe(port)
         assert actual.keys() == expected.keys()

@@ -4,20 +4,22 @@ Run with python3 -I formal/postgres/surface_report.py target/zerolith.
 The five pinned corpora share one store and retain all cascading failures.
 The separate policy schedule is a diagnostic, not part of the frozen totals.
 """
-from collections import Counter
-from hashlib import sha256
 import json
 import os
-from pathlib import Path
 import runpy
 import subprocess
 import sys
 import tempfile
+from collections import Counter
+from hashlib import sha256
+from pathlib import Path
 
 import psycopg
 
+from harness import local
+from harness.reference import clear_pg_env
+
 HERE = Path(__file__).resolve().parent
-local = runpy.run_path(str(HERE.parent / "local_process.py"))
 compat = runpy.run_path(str(HERE / "compat.py"))
 POLICY = [
     "CREATE TABLE guarded(id int PRIMARY KEY, tenant int)",
@@ -54,17 +56,15 @@ def measure(executable):
         counts[status] += 1
         cases[key] = dict(expected=expected, actual=actual, status=status)
 
-    for name in list(os.environ):
-        if name.startswith("PG"):
-            del os.environ[name]
+    clear_pg_env()
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="zdb-surface.") as tmp:
         root = Path(tmp)
         with compat["endpoint"](root / "pg") as reference:
-            local["configure"](root)
+            local.configure(root)
             # The reference uses its private socket. Blood still authenticates
             # through the verifier installed by the local process harness.
             os.environ.pop("PGREQUIREAUTH")
-            with local["running"](executable, root / "db", local["free_port"]()) as (_, conn):
+            with local.running(executable, root / "db", local.free_port()) as (_, conn):
                 compat["transcripts"](reference, conn.info.dsn, record)
                 with psycopg.connect(reference, autocommit=True) as pg:
                     for i, sql in enumerate(POLICY, 1):

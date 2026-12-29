@@ -1,11 +1,12 @@
 """PostgreSQL 18.7 NOT NULL catalog rows on the supported public table surface."""
-from pathlib import Path
-import runpy
 import subprocess
 import sys
+from functools import partial
 
-dml = runpy.run_path(str(Path(__file__).with_name("psql_dml.py")))
-client, check = dml["client"], dml["check"]
+from harness import dml
+from harness.extended import check
+from harness.sql import observe, psql
+
 JOIN = (" FROM pg_catalog.pg_constraint c JOIN pg_catalog.pg_class t"
         " ON c.conrelid=t.oid WHERE t.relname=")
 DISPLAY = b"""Table "public.nn"
@@ -21,20 +22,17 @@ Indexes:
 
 def exercise(dsn):
     check("psql version", subprocess.check_output(["psql", "--version"]).strip(), b"psql (PostgreSQL) 18.7")
-    conn = dml["connect"](dsn)
+    conn = dml.connect(dsn)
     try:
-        def expect(sql, result, state="IDLE"):
-            observed = client["observe"](conn, sql)
-            check(sql, observed, dict(sql=sql, results=[result], state=state))
-            return observed["results"][0]["rows"] if "rows" in result else None
+        expect = partial(dml.expect, conn)
 
         def select(sql, fields, rows, state="IDLE"):
-            return expect(sql, dict(tag=f"SELECT {len(rows)}", fields=fields, rows=rows), state)
+            return dml.select(conn, sql, fields, rows, state)["results"][0]["rows"]
 
         expect("CREATE TABLE t(v text NOT NULL)", dict(tag="CREATE TABLE"))
         sql = "SELECT c.contype" + JOIN + "'t'"
         observed = select(sql, [["contype", 18, -1]], [["n"]])
-        dml["reject_change"]("missing NOT NULL", observed[:-1], [["n"]])
+        dml.reject_change("missing NOT NULL", observed[:-1], [["n"]])
 
         # Named constraint syntax is outside the current Blood grammar.
         named = "CREATE TABLE named(v text CONSTRAINT present NOT NULL)"
@@ -50,7 +48,7 @@ def exercise(dsn):
                dict(tag="CREATE TABLE"))
         expect('CREATE INDEX nn_order ON nn("order")', dict(tag="CREATE INDEX"))
         expect("CREATE TABLE explicit(k bigint NOT NULL PRIMARY KEY)", dict(tag="CREATE TABLE"))
-        check("table description", client["psql"](dsn, "\\t off\n\\d public.nn\n", script=True), (0, DISPLAY, b""))
+        check("table description", psql(dsn, "\\t off\n\\d public.nn\n", script=True), (0, DISPLAY, b""))
         select("SELECT t.relname,a.attnum,a.attname,a.attnotnull FROM pg_catalog.pg_attribute a"
                " JOIN pg_catalog.pg_class t ON a.attrelid=t.oid"
                " WHERE t.relname IN ('nn','nn_pkey','nn_order') AND a.attnum>0 ORDER BY t.relname,a.attnum",
@@ -68,7 +66,7 @@ def exercise(dsn):
             sql = ("SELECT c.conname,c.contype,c.condeferrable,c.condeferred,c.conindid,c.conparentid,"
                    "c.confrelid,c.conperiod,pg_catalog.pg_get_constraintdef(c.oid,true),c.oid"
                    + JOIN + f"'{table}' ORDER BY c.conname")
-            observed = client["observe"](conn, sql)
+            observed = observe(conn, sql)
             rows = observed["results"][0]["rows"]
             check(sql, len(rows), len(expected))
             ids, wanted = [], []
@@ -85,7 +83,7 @@ def exercise(dsn):
 
         def primary(table):
             query = f"SELECT oid FROM pg_catalog.pg_class WHERE relname='{table}_pkey'"
-            index = client["observe"](conn, query)["results"][0]["rows"][0][0]
+            index = observe(conn, query)["results"][0]["rows"][0][0]
             check("primary index OID", 16384 <= int(index) <= 4294967295, True)
             select(query, [["oid", 26, -1]], [[index]])
             return (table + "_pkey", "p", index, "PRIMARY KEY (k)")
@@ -128,4 +126,4 @@ def exercise(dsn):
 
 
 if __name__ == "__main__":
-    dml["run"](exercise)
+    dml.run(exercise)

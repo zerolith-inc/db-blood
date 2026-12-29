@@ -1,5 +1,6 @@
 """Single-writer SQL, delayed S3 publication and explicit disaster restore."""
 from contextlib import contextmanager
+from functools import partial
 from hashlib import sha256
 from pathlib import Path
 import os
@@ -16,13 +17,21 @@ from urllib.parse import parse_qs, urlsplit
 import psycopg
 
 HERE = Path(__file__).resolve().parent
-local = runpy.run_path(str(HERE / "local_process.py"))
+sys.dont_write_bytecode = True
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+from client_history import History
+
+workspace = runpy.run_path(str(HERE / "local_workspace.py"))
+local = workspace["local"]
 s3 = runpy.run_path(str(HERE / "s3_restore.py"))
 compare = s3["compare"]
 free_port = local["free_port"]
-workspace = runpy.run_path(str(HERE / "local_workspace.py"))
-api, cli = workspace["api"], workspace["cli"]
-HISTORY = runpy.run_path(str(HERE / "client_history.py"))["History"]()
+if "binary" not in globals():
+    binary = sys.argv[1]
+api = workspace["api"]
+cli = partial(workspace["cli"], executable=binary)
+HISTORY = History()
 
 
 def point(selected):
@@ -70,7 +79,7 @@ def endpoint(port):
 
 
 def command(data, port, remote):
-    return local["command"](sys.argv[1], data, port) + ["--profile", "single_s3", *endpoint(remote)]
+    return local["command"](binary, data, port) + ["--profile", "single_s3", *endpoint(remote)]
 
 
 @contextmanager
@@ -359,7 +368,7 @@ def durable_space(root, port):
                 for p in data.rglob("*") if ".archive-v2" not in p.parts and p.is_file()}
 
     def probe(remote=port):
-        return subprocess.run([sys.argv[1], "status", "--data-dir", data, "--profile", "single_s3",
+        return subprocess.run([binary, "status", "--data-dir", data, "--profile", "single_s3",
                                *endpoint(remote)], text=True, capture_output=True, timeout=10)
 
     def limit(expected, remote=port):
@@ -576,7 +585,7 @@ def check(root, port):
     print("Resident single_s3: retry, replay, cancellation and commits with 2–4 free descriptors.", flush=True)
     HISTORY.schedule = "restore"
     plain = root / "local"
-    with local["running"](sys.argv[1], plain, free_port()) as (_, conn):
+    with local["running"](binary, plain, free_port()) as (_, conn):
         conn.execute("CREATE TABLE items(id bigint PRIMARY KEY, label text)")
         insert(conn, 1)
         sql_rows(conn, 1)
@@ -616,7 +625,7 @@ def check(root, port):
         prefix = f"database-v2/{database}/"
         key = prefix + "selected-v2"
         args = [*endpoint(port), "--database-id", database]
-        status = [sys.argv[1], "archive-status", *args]
+        status = [binary, "archive-status", *args]
         reject(command(plain, free_port(), port))
         reject(command(data, free_port(), port))
         local_id = (plain / "identity.v2").read_bytes()[5:21].hex()
@@ -625,7 +634,7 @@ def check(root, port):
         insert(conn, 1)
         first, stale = catch_up()
         prior = selected()
-    reject(local["command"](sys.argv[1], data, free_port()))
+    reject(local["command"](binary, data, free_port()))
     with running(data, free_port()) as (_, conn):
         sql_rows(conn, 1)
         insert(conn, 2)
@@ -665,7 +674,7 @@ def check(root, port):
     shutil.rmtree(data)
     target = root / "restored"
     target.mkdir(mode=0o700)
-    restore = [sys.argv[1], "restore", *args, "--data-dir", target, "--token", token]
+    restore = [binary, "restore", *args, "--data-dir", target, "--token", token]
     reject([*restore[:-1], stale])
     other = f"{int(database, 16) ^ 1:032x}"
     reject([other if x == database else x for x in restore])

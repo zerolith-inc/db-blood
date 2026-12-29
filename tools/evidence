@@ -1377,8 +1377,7 @@ def blood_catalog(root, lanes, *, report=None):
                     k = (lane_name, mode)
                     prev = cov_floors.get(k, (0, 0, 0))
                     cov_floors[k] = (max(prev[0], fl[0]), max(prev[1], fl[1]), max(prev[2], fl[2]))
-        covered = frozenset(cov_floors.items())
-        entries.append((label, covered, c["cases"]))
+        entries.append((label, cov_floors, c["cases"]))
     return entries
 
 
@@ -1395,26 +1394,13 @@ def validate_blood_execution(report):
             raise ValueError(f"incomplete Blood test: {choice['name']}")
 
 
-def normalize_coverage(cov):
-    out = {}
-    for item in cov:
-        if len(item) == 2 and isinstance(item[0], tuple):
-            key, raw_fl = item
-            fl = raw_fl if isinstance(raw_fl, tuple) else (raw_fl, 0, 0)
-        else:
-            key, fl = item, (1, 0, 0)
-        prev = out.get(key, (0, 0, 0))
-        out[key] = (max(prev[0], fl[0]), max(prev[1], fl[1]), max(prev[2], fl[2]))
-    return out
-
-
 def preserve_blood_catalog(base_entries, cand_entries):
     cand_by_label = {}
     for label, cc_modes, cc_cases in cand_entries:
-        cand_by_label.setdefault(label, []).append((normalize_coverage(cc_modes), cc_cases))
+        cand_by_label.setdefault(label, []).append((cc_modes, cc_cases))
     base_by_label = {}
     for label, bc_modes, bc_cases in base_entries:
-        base_by_label.setdefault(label, []).append((normalize_coverage(bc_modes), bc_cases))
+        base_by_label.setdefault(label, []).append((bc_modes, bc_cases))
     for label, bases in base_by_label.items():
         cands = cand_by_label.get(label, [])
         assigned = {}
@@ -1665,12 +1651,13 @@ def self_test():
                                              "engine) engine_checks || true ;;"))
     rejected(blood_floor, full_suite.replace("  engine) engine_checks; true ;;",
                                              "  en*) true ;;\n  engine) engine_checks; true ;;"))
-    std_cov = frozenset({("vm", "vm"), ("native", "native"), ("guard", "guard"),
-                         ("asan", "asan"), ("tsan", "tsan"), ("ubsan", "ubsan")})
-    bytes_cov = std_cov | frozenset({("bytes", "bytes"), ("bytes", "native")})
-    faults_cov = (std_cov - frozenset({("native", "native")})) | frozenset({("faults", "native")})
-    live_cov = std_cov - frozenset({("vm", "vm")})
-    gen_cov = frozenset({("vm", "vm"), ("fuzz", "fuzz")})
+    std_cov = {(mode, mode): (1, 0, 0) for mode in ("vm", "native", "guard", "asan", "tsan", "ubsan")}
+    bytes_cov = std_cov | {("bytes", mode): (1, 0, 0) for mode in ("bytes", "native")}
+    faults_cov = std_cov.copy()
+    faults_cov["faults", "native"] = faults_cov.pop(("native", "native"))
+    live_cov = std_cov.copy()
+    del live_cov["vm", "vm"]
+    gen_cov = {("vm", "vm"): (1, 0, 0), ("fuzz", "fuzz"): (1, 0, 10000)}
     base_cat = [("read.db.v2", bytes_cov, 8)]
     preserve_blood_catalog(base_cat, [("read.db.v2", bytes_cov, 8), ("extra", std_cov, 1)])
     preserve_blood_catalog([("unit", live_cov, 1)], [("unit", bytes_cov, 8)])
@@ -1686,11 +1673,13 @@ def self_test():
     rejected(preserve_blood_catalog, base_cat, [("read.db.v2", bytes_cov, 1)])
     rejected(preserve_blood_catalog, [("fault_case", faults_cov, 1)], [("fault_case", std_cov, 1)])
     rejected(preserve_blood_catalog, [("live_case", live_cov, 1)],
-             [("live_case", frozenset({("native", "native")}), 1)])
-    preserve_blood_catalog([("seeded", frozenset({(("extra", "native"), 128)}), 8)],
-                           [("seeded", frozenset({(("extra", "native"), 256)}), 8)])
-    rejected(preserve_blood_catalog, [("seeded", frozenset({(("extra", "native"), 128)}), 8)],
-             [("seeded", frozenset({(("extra", "native"), 8)}), 8)])
+             [("live_case", {("native", "native"): (1, 0, 0)}, 1)])
+    def extra(floors):
+        return [("seeded", {("extra", "native"): floors}, 8)]
+
+    preserve_blood_catalog(extra((128, 16, 20)), extra((256, 16, 20)))
+    for smaller in ((8, 16, 20), (128, 8, 20), (128, 16, 10)):
+        rejected(preserve_blood_catalog, extra((128, 16, 20)), extra(smaller))
     split_san = valid_verify.replace(
         "for sanitizer in guard asan tsan ubsan; do\n"
         '  blood_test "$sanitizer" 13 1 --skip-tag generated,simulation "--$sanitizer"\n'
@@ -1732,6 +1721,27 @@ def self_test():
     rejected(preserve, '{"entities":{"i":{"verifier_files":{"a":{}}}}}', '{"entities":{}}')
     rejected(corpus, "expected", ["a", "b"], ["a", "c"])
     rejected(corpus, "expected", ["a", "b"], ["a"])
+    call = "local\tformal/int4_process.py target/zerolith"
+    rejected(corpus, "formal/vectors/python_cases.tsv", [call], [call.replace("local", "clients")])
+
+
+def baseline_blobs(revision, paths):
+    # Read Git blobs directly. An archive can omit paths or substitute their contents.
+    requests = b"".join(os.fsencode(f"{revision}:{name}") + b"\0" for name in paths)
+    raw = subprocess.check_output(["git", "cat-file", "--batch", "-Z"], input=requests)
+    offset = 0
+    for name in paths:
+        start = raw.index(b"\0", offset)
+        fields = raw[offset:start].split()
+        if len(fields) != 3 or fields[1] != b"blob":
+            raise ValueError(f"missing baseline blob: {name}")
+        offset = start + 1 + int(fields[2])
+        if raw[offset:offset + 1] != b"\0":
+            raise ValueError(f"truncated baseline blob: {name}")
+        yield name, raw[start + 1:offset]
+        offset += 1
+    if offset != len(raw):
+        raise ValueError("unexpected data after baseline blobs")
 
 
 def baseline(base):
@@ -1766,27 +1776,33 @@ def baseline(base):
             else:
                 cand_cat = blood_catalog(".", cand_lanes)
             preserve_blood_catalog(base_cat, cand_cat)
-    for name in git("ls-tree", "-r", "--name-only", revision, "formal", "tools").splitlines():
+    inputs = {}
+    protected = {".jsonl", ".tsv", ".hex", ".cfg"}
+    for name in git("ls-tree", "-r", "-z", "--name-only", revision, "formal", "tools").split("\0")[:-1]:
         path = Path(moved.get(name, name))
         if not path.is_file():
             raise ValueError(f"missing previous verifier or input: {name}")
-        if str(path) == "formal/vectors/operations.tsv":
-            preserve_operations_tsv(git("show", revision + ":" + name).splitlines(),
-                                    path.read_text().splitlines())
-        elif str(path) == "formal/vectors/preflight.tsv":
-            preserve_preflight_tsv(git("show", revision + ":" + name).splitlines(),
-                                   path.read_text().splitlines())
-        elif path.suffix in {".jsonl", ".tsv"}:
-            corpus(name, git("show", revision + ":" + name).splitlines(),
-                   path.read_text().splitlines())
-        if path.suffix == ".hex":
-            exact(name, subprocess.check_output(["git", "show", revision + ":" + name]), path.read_bytes())
-        if path.suffix == ".cfg":
-            def clauses(text):
-                return {line.split(chr(92) + "*", 1)[0].strip() for line in text.splitlines()} - {""}
-            before = clauses(git("show", revision + ":" + name))
-            if missing := before - clauses(path.read_text()):
+        if Path(name).suffix in protected or path.suffix in protected:
+            inputs[name] = path
+    for name, previous in baseline_blobs(revision, inputs):
+        path = inputs[name]
+        original = Path(name)
+        if original.suffix == ".hex" or path.suffix == ".hex":
+            exact(name, previous, path.read_bytes())
+            continue
+        before = previous.decode().splitlines()
+        after = path.read_text().splitlines()
+        if name == "formal/vectors/operations.tsv":
+            preserve_operations_tsv(before, after)
+        elif name == "formal/vectors/preflight.tsv":
+            preserve_preflight_tsv(before, after)
+        elif original.suffix == ".cfg":
+            def clauses(lines):
+                return {line.split(chr(92) + "*", 1)[0].strip() for line in lines} - {""}
+            if missing := clauses(before) - clauses(after):
                 raise ValueError(f"{name}: removed TLC checks {sorted(missing)}")
+        else:
+            corpus(name, before, after)
     subprocess.run(["ael", "diff", "--base", revision, "--fail-on-breaking"], check=True)
 
 

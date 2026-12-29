@@ -1,12 +1,12 @@
 """M3: compare a native process with eager copies, including both sides of every diff."""
 import itertools
-from pathlib import Path
 import runpy
-import select
-import signal
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
+
+from harness.process import compare, interrupt, invoke
 
 Copies = runpy.run_path(str(Path(__file__).with_name("branch_oracle.py")))["Copies"]
 
@@ -60,11 +60,6 @@ def scenario():
     yield "collect-again", list(lines(c))
 
 
-def compare(action, actual, expected):
-    if actual != expected:
-        raise AssertionError((action, actual, expected))
-
-
 def controls(cases):
     final = cases["collect"]
     assert final[:3] == ["view 0 3 31=706172656e74 32=6b656570", "view 6 6 32=6368696c64",
@@ -76,25 +71,6 @@ def controls(cases):
         except AssertionError:
             continue
         raise AssertionError("accepted resurrection or a wrong base")
-
-
-def invoke(db, action, expected=None):
-    p = subprocess.run([sys.argv[1], db, action, "-"], capture_output=True, text=True, timeout=10)
-    compare(action, (p.returncode, p.stdout.splitlines()),
-            (1, ["refused"]) if expected is None else (0, expected))
-
-
-def interrupt(db, action, stop):
-    with subprocess.Popen([sys.argv[1], db, action, stop], stdin=subprocess.PIPE,
-                          stdout=subprocess.PIPE) as child:
-        try:
-            if not select.select([child.stdout], [], [], 10)[0] or child.stdout.read1() != b"paused\n":
-                raise AssertionError((action, stop))
-            invoke(db, "inspect")  # Exclusive even across a generation change.
-        finally:
-            child.kill()
-            child.wait(timeout=10)
-        compare(stop, child.returncode, -signal.SIGKILL)
 
 
 def lifecycle(db, cases):

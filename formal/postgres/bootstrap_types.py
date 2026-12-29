@@ -1,11 +1,12 @@
 """Generate the static type, relation, attribute and constraint metadata from initdb."""
 import json
-from pathlib import Path
-import runpy
 import sys
 import tempfile
+from pathlib import Path
 
 import psycopg
+
+from harness.reference import endpoint
 
 HERE = Path(__file__).resolve().parent
 TARGET = HERE.parents[1] / "pkg/executor/bootstrap_types.blood"
@@ -118,7 +119,7 @@ def generate(conn):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
-        with runpy.run_path(str(HERE / "compat.py"))["endpoint"](Path(tmp) / "pg") as dsn:
+        with endpoint(Path(tmp) / "pg") as dsn:
             with psycopg.connect(dsn) as conn:
                 source = generate(conn)
     if sys.argv[1:] == ["--generate"]:

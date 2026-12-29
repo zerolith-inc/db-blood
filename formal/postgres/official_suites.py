@@ -271,44 +271,26 @@ def finalize_direct_suite(entry, timed_out, raw_bytes, rc, exp_files, timeout_se
     return {**entry, **verdict}
 
 
+def resolve_commit(ref):
+    result = subprocess.run(
+        ["git", "rev-parse", "--verify", "--quiet", "--end-of-options", f"{ref}^{{commit}}"],
+        cwd=man_mod.ROOT, stdout=subprocess.PIPE, text=True,
+    )
+    if result.returncode == 1:
+        return None
+    result.check_returncode()
+    return result.stdout.strip()
+
+
 def load_base_floor(base_ref):
     explicit = bool(base_ref and base_ref != "0" * 40)
-    ref = base_ref if explicit else None
-    if ref is None:
-        has_origin_main = (
-            subprocess.run(
-                ["git", "rev-parse", "--verify", "--quiet", "origin/main^{commit}"],
-                cwd=man_mod.ROOT,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            ).returncode
-            == 0
-        )
-        if not has_origin_main:
-            return None
-        ref = "origin/main"
-        head_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=man_mod.ROOT, text=True).strip()
-        ref_sha = subprocess.check_output(["git", "rev-parse", f"{ref}^{{commit}}"], cwd=man_mod.ROOT, text=True).strip()
-        if ref_sha == head_sha and (
-            subprocess.run(
-                ["git", "rev-parse", "--verify", "--quiet", "HEAD~1^{commit}"],
-                cwd=man_mod.ROOT,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            ).returncode
-            == 0
-        ):
-            ref = "HEAD~1"
-    elif (
-        subprocess.run(
-            ["git", "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
-            cwd=man_mod.ROOT,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        ).returncode
-        != 0
-    ):
-        raise RuntimeError(f"cannot resolve --base-ref commit {ref!r}")
+    ref = resolve_commit(base_ref if explicit else "origin/main")
+    if not ref:
+        if explicit:
+            raise RuntimeError(f"cannot resolve --base-ref commit {base_ref!r}")
+        return None
+    if not explicit and ref == resolve_commit("HEAD"):
+        ref = resolve_commit("HEAD~1") or ref
 
     rel_floor = man_mod.FLOOR_PATH.relative_to(man_mod.ROOT)
     exists = subprocess.run(
