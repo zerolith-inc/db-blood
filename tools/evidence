@@ -185,21 +185,13 @@ def blood_lanes(verify_script):
     return lanes
 
 
-def lane_tags(lanes):
-    tags = set()
-    for _, _, _, pos_groups, skip_tags, _ in lanes:
-        for grp in pos_groups:
-            tags |= grp
-        tags |= skip_tags
-    return sorted(tags)
-
-
-def selected_modes(test_tags, lanes):
-    covered = set()
-    for _, _, _, pos_groups, skip_tags, modes in lanes:
-        if not (test_tags & skip_tags) and all(bool(test_tags & grp) for grp in pos_groups):
-            covered |= modes
-    return frozenset(covered)
+def selector_args(pos_groups, skip_tags):
+    args = []
+    for grp in pos_groups:
+        args += ["--tag", ",".join(sorted(grp))]
+    if skip_tags:
+        args += ["--skip-tag", ",".join(sorted(skip_tags))]
+    return tuple(args)
 
 
 def strip_namespace(qualified_name, namespace):
@@ -208,7 +200,7 @@ def strip_namespace(qualified_name, namespace):
     return qualified_name.split(".", 1)[1] if "." in qualified_name else qualified_name
 
 
-def blood_catalog(root, lane_tags, *, report=None):
+def blood_catalog(root, lanes, *, report=None):
     listing = report or json.loads(subprocess.check_output(["blood", "test", "--list", "--json"], cwd=root))
     choices = listing.get("choices") or []
     if not choices or listing.get("refused", 0) != 0 or listing.get("omitted", 0) != 0:
@@ -220,23 +212,32 @@ def blood_catalog(root, lane_tags, *, report=None):
         raise ValueError(f"missing Blood declarations: {shown['missing']}")
     shown_res.check_returncode()
     declarations = {item["name"]: item for item in shown.get("items", [shown])}
-    tags_by_name = {c["name"]: set() for c in choices}
-    for tag in lane_tags:
-        res = subprocess.run(["blood", "test", "--list", "--json", "--tag", tag],
-                             cwd=root, stdout=subprocess.PIPE, check=False)
-        if res.returncode not in (0, 2) or not res.stdout:
-            res.check_returncode()
-        tagged = json.loads(res.stdout)
-        for c in tagged.get("choices") or []:
-            if c["name"] in tags_by_name:
-                tags_by_name[c["name"]].add(tag)
+    all_names = frozenset(names)
+    matched_by_selector = {(): all_names}
+    for _, _, _, pos_groups, skip_tags, _ in lanes:
+        sel = selector_args(pos_groups, skip_tags)
+        if sel not in matched_by_selector:
+            res = subprocess.run(["blood", "test", "--list", "--json", *sel],
+                                 cwd=root, stdout=subprocess.PIPE, check=False)
+            if res.returncode not in (0, 2) or not res.stdout:
+                res.check_returncode()
+            tagged = json.loads(res.stdout)
+            matched_by_selector[sel] = frozenset(
+                c["name"] for c in (tagged.get("choices") or []) if c["name"] in all_names
+            )
     entries = []
     for c in choices:
         if c.get("first", 0) != 0 or c.get("cases", 0) < 1:
             raise ValueError(f"invalid Blood test bounds: {c['name']}")
         namespace = declarations[c["name"]]["text"].split(";", 1)[0].removeprefix("namespace ").strip()
         label = strip_namespace(c["name"], namespace)
-        entries.append((label, frozenset(tags_by_name[c["name"]]), c["cases"]))
+        covered = frozenset(
+            (lane_name, mode)
+            for lane_name, _, _, pos_groups, skip_tags, modes in lanes
+            if c["name"] in matched_by_selector[selector_args(pos_groups, skip_tags)]
+            for mode in modes
+        )
+        entries.append((label, covered, c["cases"]))
     return entries
 
 
@@ -253,21 +254,21 @@ def validate_blood_execution(report):
             raise ValueError(f"incomplete Blood test: {choice['name']}")
 
 
-def preserve_blood_catalog(base_entries, cand_entries, base_lanes, cand_lanes):
+def preserve_blood_catalog(base_entries, cand_entries):
     cand_by_label = {}
-    for label, ct, cc in cand_entries:
-        cand_by_label.setdefault(label, []).append((ct, cc))
+    for label, cc_modes, cc_cases in cand_entries:
+        cand_by_label.setdefault(label, []).append((cc_modes, cc_cases))
     base_by_label = {}
-    for label, bt, bc in base_entries:
-        base_by_label.setdefault(label, []).append((bt, bc))
+    for label, bc_modes, bc_cases in base_entries:
+        base_by_label.setdefault(label, []).append((bc_modes, bc_cases))
     for label, bases in base_by_label.items():
         cands = cand_by_label.get(label, [])
         assigned = {}
 
         def compatible(base_item, cand_item):
-            bt, bc = base_item
-            ct, cc = cand_item
-            return selected_modes(bt, base_lanes) <= selected_modes(ct, cand_lanes) and cc >= bc
+            bc_modes, bc_cases = base_item
+            cc_modes, cc_cases = cand_item
+            return bc_modes <= cc_modes and cc_cases >= bc_cases
 
         def augment(bi, seen):
             for ci, cand_item in enumerate(cands):
@@ -279,10 +280,10 @@ def preserve_blood_catalog(base_entries, cand_entries, base_lanes, cand_lanes):
                     return True
             return False
 
-        for bi, (bt, bc) in enumerate(bases):
+        for bi, (bc_modes, bc_cases) in enumerate(bases):
             if not augment(bi, set()):
                 raise ValueError(
-                    f"missing, retargeted or reduced Blood test: {(label, sorted(bt), bc)}"
+                    f"missing, retargeted or reduced Blood test: {(label, sorted(bc_modes), bc_cases)}"
                 )
 
 
@@ -359,8 +360,9 @@ def self_test():
     rejected(validate_blood_execution, sample_report(first=1))
     assert strip_namespace("pkg.storage.read.db.v2", "pkg.storage") == "read.db.v2"
     valid_verify = (
+        "blood_test faults 1 1 --engine native --tag faults\n"
         "blood_test vm 13 1 --engine vm --skip-tag live,native\n"
-        "blood_test native 15 1 --engine native --skip-tag generated,simulation\n"
+        "blood_test native 15 1 --engine native --skip-tag generated,simulation,faults\n"
         "blood_test bytes 1 256 --engine native --tag bytes --seeds 256\n"
         "for sanitizer in guard asan tsan ubsan; do\n"
         '  blood_test "$sanitizer" 13 1 --skip-tag generated,simulation "--$sanitizer"\n'
@@ -368,30 +370,32 @@ def self_test():
         "blood_test fuzz 1 10000 --tag generated --fuzz 10000\n"
     )
     lanes = blood_floor(valid_verify)
-    assert lane_tags(lanes) == ["bytes", "generated", "live", "native", "simulation"]
-    extra_native = valid_verify + "blood_test native 1 256 --engine native --tag extra --seeds 256\n"
-    extra_lanes = blood_floor(extra_native)
-    base_cat = [("read.db.v2", frozenset({"bytes"}), 8)]
-    preserve_blood_catalog(base_cat, [("read.db.v2", frozenset({"bytes"}), 8), ("extra", frozenset(), 1)], lanes, lanes)
-    preserve_blood_catalog(base_cat, [("read.db.v2", frozenset({"bytes"}), 8)], lanes, extra_lanes)
-    preserve_blood_catalog([("unit", frozenset({"live"}), 1)], [("unit", frozenset({"bytes"}), 8)], lanes, lanes)
-    dup_base = [("shared", frozenset(), 1), ("shared", frozenset({"live"}), 1)]
-    preserve_blood_catalog(dup_base, [("shared", frozenset(), 1), ("shared", frozenset({"live"}), 1)], lanes, lanes)
-    preserve_blood_catalog(dup_base, [("shared", frozenset({"live"}), 1), ("shared", frozenset(), 1)], lanes, lanes)
-    incomp_base = [("shared", frozenset({"bytes"}), 1), ("shared", frozenset(), 8)]
-    preserve_blood_catalog(incomp_base, [("shared", frozenset({"bytes"}), 8), ("shared", frozenset(), 8)], lanes, lanes)
-    rejected(preserve_blood_catalog, base_cat, [], lanes, lanes)
-    rejected(preserve_blood_catalog, base_cat, [("renamed.db.v2", frozenset({"bytes"}), 8)], lanes, lanes)
-    rejected(preserve_blood_catalog, base_cat, [("read.db.v2", frozenset(), 8)], lanes, lanes)
-    rejected(preserve_blood_catalog, base_cat, [("read.db.v2", frozenset({"bytes", "simulation"}), 8)], lanes, lanes)
-    rejected(preserve_blood_catalog, base_cat, [("read.db.v2", frozenset({"bytes", "generated"}), 8)], lanes, lanes)
-    rejected(preserve_blood_catalog, base_cat, [("read.db.v2", frozenset({"bytes"}), 1)], lanes, lanes)
-    weakened_san_skip = valid_verify.replace(
-        '--skip-tag generated,simulation "--$sanitizer"',
-        '--skip-tag generated,simulation,live "--$sanitizer"',
+    assert selector_args((frozenset({"bytes"}),), frozenset({"live", "native"})) == (
+        "--tag", "bytes", "--skip-tag", "live,native",
     )
-    rejected(preserve_blood_catalog, [("live_case", frozenset({"live"}), 1)],
-             [("live_case", frozenset({"live"}), 1)], lanes, blood_floor(weakened_san_skip))
+    blood_floor(valid_verify + "blood_test native 1 256 --engine native --tag extra --seeds 256\n")
+    std_cov = frozenset({("vm", "vm"), ("native", "native"), ("guard", "guard"),
+                         ("asan", "asan"), ("tsan", "tsan"), ("ubsan", "ubsan")})
+    bytes_cov = std_cov | frozenset({("bytes", "bytes"), ("bytes", "native")})
+    faults_cov = (std_cov - frozenset({("native", "native")})) | frozenset({("faults", "native")})
+    live_cov = std_cov - frozenset({("vm", "vm")})
+    gen_cov = frozenset({("vm", "vm"), ("fuzz", "fuzz")})
+    base_cat = [("read.db.v2", bytes_cov, 8)]
+    preserve_blood_catalog(base_cat, [("read.db.v2", bytes_cov, 8), ("extra", std_cov, 1)])
+    preserve_blood_catalog([("unit", live_cov, 1)], [("unit", bytes_cov, 8)])
+    dup_base = [("shared", std_cov, 1), ("shared", live_cov, 1)]
+    preserve_blood_catalog(dup_base, [("shared", std_cov, 1), ("shared", live_cov, 1)])
+    preserve_blood_catalog(dup_base, [("shared", live_cov, 1), ("shared", std_cov, 1)])
+    incomp_base = [("shared", bytes_cov, 1), ("shared", std_cov, 8)]
+    preserve_blood_catalog(incomp_base, [("shared", bytes_cov, 8), ("shared", std_cov, 8)])
+    rejected(preserve_blood_catalog, base_cat, [])
+    rejected(preserve_blood_catalog, base_cat, [("renamed.db.v2", bytes_cov, 8)])
+    rejected(preserve_blood_catalog, base_cat, [("read.db.v2", std_cov, 8)])
+    rejected(preserve_blood_catalog, base_cat, [("read.db.v2", gen_cov, 8)])
+    rejected(preserve_blood_catalog, base_cat, [("read.db.v2", bytes_cov, 1)])
+    rejected(preserve_blood_catalog, [("fault_case", faults_cov, 1)], [("fault_case", std_cov, 1)])
+    rejected(preserve_blood_catalog, [("live_case", live_cov, 1)],
+             [("live_case", frozenset({("native", "native")}), 1)])
     split_san = valid_verify.replace(
         "for sanitizer in guard asan tsan ubsan; do\n"
         '  blood_test "$sanitizer" 13 1 --skip-tag generated,simulation "--$sanitizer"\n'
@@ -441,8 +445,8 @@ def baseline(base):
     blood_changed = bool(git("diff", "--name-only", revision, "--", "*.blood"))
     base_lanes = blood_lanes(git("show", revision + ":tools/verify"))
     cand_lanes = blood_floor(Path("tools/verify").read_text())
-    lanes_changed = [(m, pg, sk) for _, _, _, pg, sk, m in base_lanes] != [
-        (m, pg, sk) for _, _, _, pg, sk, m in cand_lanes
+    lanes_changed = [(n, m, pg, sk) for n, _, _, pg, sk, m in base_lanes] != [
+        (n, m, pg, sk) for n, _, _, pg, sk, m in cand_lanes
     ]
     with tempfile.TemporaryDirectory() as tmp:
         archive = subprocess.check_output(["git", "archive", revision])
@@ -452,15 +456,15 @@ def baseline(base):
         if (blood_changed or lanes_changed) and Path(tmp, "package.blood").exists():
             if not Path("package.blood").is_file():
                 raise ValueError("missing root package.blood")
-            base_cat = blood_catalog(tmp, lane_tags(base_lanes))
+            base_cat = blood_catalog(tmp, base_lanes)
             if blood_changed:
                 report = json.loads(subprocess.check_output(
                     ["blood", "test", "--json"], env=dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")))
                 validate_blood_execution(report)
-                cand_cat = blood_catalog(".", lane_tags(cand_lanes), report=report)
+                cand_cat = blood_catalog(".", cand_lanes, report=report)
             else:
-                cand_cat = blood_catalog(".", lane_tags(cand_lanes))
-            preserve_blood_catalog(base_cat, cand_cat, base_lanes, cand_lanes)
+                cand_cat = blood_catalog(".", cand_lanes)
+            preserve_blood_catalog(base_cat, cand_cat)
     for name in git("ls-tree", "-r", "--name-only", revision, "formal", "tools").splitlines():
         path = Path(moved.get(name, name))
         if not path.is_file():
