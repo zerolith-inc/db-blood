@@ -1,0 +1,312 @@
+namespace executor
+
+// The v2 NULL tuple in logical_cost_tests costs 44 bytes. Substituting
+// another one-byte key preserves both the framed key and tuple lengths.
+@tag("native")
+test "work budget rejects partial inserts before either dimension overflows" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("budget")?
+        let e = open_engine("budget", .Create)?
+        defer transactions.Engine.close(move e)
+        let setup = Session.new(0)
+        let _ = setup.query(mut e, 1, "CREATE TABLE t(k text PRIMARY KEY,n bigint,v text)")?
+        let work = e.set_work_budget("p", .{ write_bytes: .Some(43) })?
+        let s = Session.for_work(0, work)
+        let one = "INSERT INTO t VALUES ('a',-1,NULL)"
+        let two = "INSERT INTO t VALUES ('a',-1,NULL),('b',-1,NULL)"
+        let refused = Output.Failure(.{ code: "53400" })
+        assert s.query(mut e, 2, one)?.results == [refused.clone()]
+        for limit in [0u64,43,44,45,87,88,89] {
+            let _ = e.set_work_budget("p", .{ write_bytes: .Some(limit) })?
+            for (sql, bytes, tag) in [(one.clone(),44u64,"INSERT 0 1"),(two.clone(),88,"INSERT 0 2")] {
+                let result = s.query(mut e, 3, "BEGIN; $sql")?
+                let usage = e.work_usage(work)?
+                if bytes > limit {
+                    assert result.state is .InError && result.results == [.Command("BEGIN"),refused.clone()]
+                    assert usage.reserved == cost(0,0)
+                } else {
+                    assert result.state is .InTrans && result.results == [.Command("BEGIN"),.Command(tag.clone())]
+                    assert usage.reserved == cost(bytes / 44,bytes)
+                }
+                assert s.query(mut e, 3, "ROLLBACK")?.results == [.Command("ROLLBACK")]
+                assert e.work_usage(work)?.reserved == cost(0,0)
+            }
+        }
+        let _ = e.set_work_budget("p", .{ rows: .Some(0) })?
+        assert s.query(mut e, 4, one)?.results == [refused.clone()]
+        let _ = e.set_work_budget("p", .{ rows: .Some(1) })?
+        assert s.query(mut e, 5, two)?.results == [refused.clone()]
+        let .Rows { rows, .. } = s.query(mut e, 6, "SELECT * FROM t")?.results[0] else { fail NotFound {} }
+        assert rows.is_empty() && e.work_usage(work)?.spent == cost(0,0)
+        assert s.query(mut e, 7, one)?.results == [.Command("INSERT 0 1")]
+        assert s.query(mut e, 8, "DELETE FROM t WHERE k='x'")?.results == [.Command("DELETE 0")]
+        assert s.query(mut e, 9, "DELETE FROM t")?.results == [refused.clone()]
+        let _ = e.set_work_budget("p", .{})?
+        assert s.query(mut e, 10, "DELETE FROM t")?.results == [.Command("DELETE 1")]
+        assert e.work_usage(work)?.spent == cost(2,63)
+    }
+}
+
+@tag("native")
+test "work budget binds the same principal across branches, edits and reconnects" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("budget")?
+        let e = open_engine("budget", .Create)?
+        defer transactions.Engine.close(move e)
+        let setup = Session.new(0)
+        let _ = setup.query(mut e, 1, "CREATE TABLE t(k text PRIMARY KEY,n bigint,v text)")?
+        let child = e.manage(2, .Fork { branch: 0, at: .Head, name: [1] })?
+        let work = e.set_work_budget("p", .{ rows: .Some(1) })?
+        let a = Session.for_work(0, work)
+        let b = Session.for_work(child, work)
+        let sql = "INSERT INTO t VALUES ('a',-1,NULL)"
+        let refused = Output.Failure(.{ code: "53400" })
+        assert a.query(mut e, 3, "BEGIN; $sql")?.results == [.Command("BEGIN"),.Command("INSERT 0 1")]
+        assert b.query(mut e, 4, sql)?.results == [refused.clone()]
+        let _ = e.set_work_budget("p", .{ write_bytes: .Some(87) })?
+        assert b.query(mut e, 5, sql)?.results == [refused.clone()]
+        assert e.work_usage(work)?.reserved == cost(1,44)
+        let other = e.set_work_budget("q", .{ write_bytes: .Some(44) })?
+        let c = Session.for_work(child, other)
+        assert c.query(mut e, 6, "INSERT INTO t VALUES ('b',-1,NULL)")?.results == [.Command("INSERT 0 1")]
+        assert e.work_usage(other)?.spent == cost(1,44)
+        let _ = e.set_work_budget("p", .{ write_bytes: .Some(88), rows: .Some(2) })?
+        assert b.query(mut e, 7, sql)?.results == [.Command("INSERT 0 1")]
+        let usage = e.work_usage(work)?
+        assert usage.spent == cost(1,44) && usage.reserved == cost(1,44)
+        assert b.query(mut e, 7, "DELETE FROM t WHERE k='a'")?.results == [refused.clone()]
+        assert e.work_usage(work)? == usage
+        for bad in [transactions.WorkLimits { rows: .Some(1) }, .{ write_bytes: .Some(87) }] {
+            assert (try { let _ = e.set_work_budget("p", bad)?; false } catch { transactions.Error.Invalid => true, _ => ? })
+            assert e.work_usage(work)? == usage
+        }
+        a.disconnect(mut e)?
+        assert e.work_usage(work)?.reserved == cost(0,0)
+        let again = e.set_work_budget("p", .{ write_bytes: .Some(88) })?
+        let fresh = Session.for_work(0, again)
+        assert fresh.query(mut e, 8, sql)?.results == [.Command("INSERT 0 1")]
+        assert fresh.query(mut e, 9, "COMMIT")?.results == [.Warning(.NoTransaction),.Command("COMMIT")]
+        assert e.work_usage(work)?.spent == cost(2,88)
+        assert b.query(mut e, 10, "UPDATE t SET v=NULL WHERE k='a'")?.results == [refused.clone()]
+        let _ = e.set_work_budget("p", .{ rows: .Some(3) })?
+        assert b.query(mut e, 11, "BEGIN; DELETE FROM t WHERE k='a'")?.results == [.Command("BEGIN"),.Command("DELETE 1")]
+        assert e.work_usage(work)?.reserved == cost(1,19)
+        let _ = e.manage(12, .Drop(child))?
+        assert (try { let _ = b.query(mut e, 13, "COMMIT")?; false } catch { branches.Error.Invalid => true, _ => ? })
+        assert e.work_usage(work)?.spent == cost(2,88)
+        assert e.work_usage(work)?.reserved == cost(0,0)
+    }
+}
+
+@tag("native")
+test "work budget releases just the rolled back suffix and charges released savepoints once" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("budget")?
+        let e = open_engine("budget", .Create)?
+        defer transactions.Engine.close(move e)
+        let setup = Session.new(0)
+        let _ = setup.query(mut e, 1, "CREATE TABLE t(k text PRIMARY KEY,n bigint,v text)")?
+        let work = e.set_work_budget("p", .{ rows: .Some(2), write_bytes: .Some(112) })?
+        let a = Session.for_work(0, work)
+        let b = Session.for_work(0, work)
+        let _ = a.query(mut e, 2, "BEGIN; INSERT INTO t VALUES ('a',-1,'雪')")?
+        e.savepoint(a.tx, "p")?
+        let change = "UPDATE t SET k='猫'"
+        assert a.query(mut e, 3, change)?.results == [.Command("UPDATE 1")]
+        assert e.work_usage(work)?.reserved == cost(2,112)
+        let sql = "BEGIN; INSERT INTO t VALUES ('b',-1,NULL)"
+        assert b.query(mut e, 4, sql)?.results == [.Command("BEGIN"),.Failure(.{ code: "53400" })]
+        let _ = b.query(mut e, 5, "ROLLBACK")?
+        e.rollback_to(a.tx, "p")?
+        assert e.work_usage(work)?.reserved == cost(1,51)
+        assert b.query(mut e, 6, sql)?.results == [.Command("BEGIN"),.Command("INSERT 0 1")]
+        assert e.work_usage(work)?.reserved == cost(2,95)
+        let _ = b.query(mut e, 7, "ROLLBACK")?
+        assert a.query(mut e, 8, change)?.results == [.Command("UPDATE 1")]
+        e.release(a.tx, "p")?
+        assert e.work_usage(work)?.reserved == cost(2,112)
+        assert a.query(mut e, 9, "COMMIT")?.results == [.Command("COMMIT")]
+        assert e.work_usage(work)?.spent == cost(2,112)
+        assert e.work_usage(work)?.reserved == cost(0,0)
+    }
+}
+
+@tag("native")
+test "work budget retains a waiting prefix, rewinds on retry and frees a cancelled batch" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("budget")?
+        let e = open_engine("budget", .Create)?
+        defer transactions.Engine.close(move e)
+        let setup = Session.new(0)
+        let _ = setup.query(mut e, 1, "CREATE TABLE t(k bigint PRIMARY KEY,v text); INSERT INTO t VALUES(1,'a'),(2,'a')")?
+        let work = e.set_work_budget("p", .{ rows: .Some(3), write_bytes: .Some(151) })?
+        let a = Session.for_work(0, work)
+        let b = Session.for_work(0, work)
+        let _ = a.query(mut e, 2, "BEGIN; UPDATE t SET v='b' WHERE k=2")?
+        let sql = "INSERT INTO t VALUES(3,'c'); UPDATE t SET v='雪' WHERE v='a'"
+        assert b.query(mut e, 3, sql)?.waiting
+        assert e.work_usage(work)?.reserved == cost(3,151)
+        assert b.resume(mut e, 4)?.waiting && e.work_usage(work)?.reserved == cost(3,151)
+        let _ = b.cancel(mut e)?
+        assert e.work_usage(work)?.reserved == cost(1,50)
+        assert b.query(mut e, 5, sql)?.waiting
+        let _ = a.query(mut e, 6, "COMMIT")?
+        assert e.work_usage(work)?.reserved == cost(2,101)
+        assert e.work_usage(work)?.spent == cost(1,50)
+        assert b.resume(mut e, 7)?.results == [.Command("UPDATE 1")]
+        assert e.work_usage(work)?.reserved == cost(0,0)
+        assert e.work_usage(work)?.spent == cost(3,151)
+    }
+}
+
+@tag("native")
+@tag("faults")
+test "work budget retains an unknown publication even after disconnect and rejects a stale identity" {
+    for (before, crash) in [(true,false),(true,true),(false,true)] {
+        provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+            std.sys.Fs.make_dir_all("budget")?
+            let work = {
+                let e = open_engine("budget", .Create)?
+                defer transactions.Engine.close(move e)
+                let setup = Session.new(0)
+                let _ = setup.query(mut e, 1, "CREATE TABLE t(k text PRIMARY KEY,n bigint,v text)")?
+                let work = e.set_work_budget("p", .{ rows: .Some(1) })?
+                let s = Session.for_work(0, work)
+                let _ = s.query(mut e, 2, "BEGIN; INSERT INTO t VALUES ('a',-1,NULL)")?
+                let _ = std.sim.Disk.run(.Cut { at: 2, before })?
+                assert (try { let _ = s.query(mut e, 3, "COMMIT")?; false } catch { commit.Error.Unknown => true, _ => ? })
+                let .Cut { hit, edges } = std.sim.Disk.run(.CutState)? else { fail NotFound {} }
+                assert hit && edges == 2
+                s.disconnect(mut e)?
+                let usage = e.work_usage(work)?
+                assert usage.spent == cost(0,0) && usage.reserved == cost(1,44)
+                assert s.committed_cost() == cost(0,0)
+                assert (try { let _ = e.set_work_budget("p", .{ rows: .Some(0) })?; false } catch { transactions.Error.Invalid => true, _ => ? })
+                work
+            }
+            if crash { let _ = std.sim.Disk.run(.CutCrash { seed: 0 })? }
+            else { let _ = std.sim.Disk.run(.Cut { at: 0, before: false })? }
+            // A crash before sync can tear the frame. Check isolation from
+            // a new database in that case, and from reopened engines after
+            // a process stop or a post-sync crash.
+            let e = if before && crash {
+                std.sys.Fs.make_dir_all("other")?
+                open_engine("other", .Create)?
+            } else { open_engine("budget", .Recover)? }
+            defer transactions.Engine.close(move e)
+            let _ = e.set_work_budget("q", .{})?
+            let stale = Session.for_work(0, work)
+            assert (try { let _ = stale.query(mut e, 4, "BEGIN")?; false } catch { transactions.Error.Invalid => true, _ => ? })
+        }
+    }
+}
+
+// Inspect both dimensions at the admission boundary, before SQL error
+// cleanup could mask a partial reservation. Also exercise checked sums.
+@tag("native")
+test "work budget refuses indivisibly even at the counter boundary" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("budget")?
+        let e = open_engine("budget", .Create)?
+        defer transactions.Engine.close(move e)
+        let work = e.set_work_budget("p", .{ rows: .Some(1) })?
+        let a = e.begin_work_at(0, work, 1)?
+        let b = e.begin_work_at(0, work, 1)?
+        e.start_at(a, 1)?
+        e.start_at(b, 1)?
+        e.record_row(a, std.u64.MAX - 43)?
+        let first = e.work_usage(work)?
+        assert (try e.record_row(b, 43)) is .Err(transactions.Error.BudgetExceeded)
+        assert e.work_usage(work)? == first && e.logical_cost(b)? == cost(0,0)
+        let _ = e.set_work_budget("p", .{ write_bytes: .Some(std.u64.MAX) })?
+        let second = e.work_usage(work)?
+        assert (try e.record_row(b, 44)) is .Err(transactions.Error.BudgetExceeded)
+        assert e.work_usage(work)? == second && e.logical_cost(b)? == cost(0,0)
+        e.record_row(b, 43)?
+        assert e.work_usage(work)?.reserved == cost(2,std.u64.MAX)
+        e.abort(a)?
+        assert e.work_usage(work)?.reserved == cost(1,43)
+        e.abort(b)?
+    }
+}
+
+@tag("native")
+test "work budget shares an implicit Execute hold with Simple Query until error or Sync" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("budget")?
+        let e = open_engine("budget", .Create)?
+        defer transactions.Engine.close(move e)
+        let setup = Session.new(0)
+        let _ = setup.query_live(mut e, "CREATE TABLE t(k text PRIMARY KEY,n bigint,v text)")?
+        let work = e.set_work_budget("p", .{ write_bytes: .Some(44) })?
+        let a = Session.for_work(0, work)
+        let b = Session.for_work(0, work)
+        let first = "INSERT INTO t VALUES ('a',-1,NULL)"
+        let other = "INSERT INTO t VALUES ('b',-1,NULL)"
+        let refused = Output.Failure(.{ code: "53400" })
+        for abort in [true,false] {
+            assert a.parse_live(mut e, first)?.results == [.Empty]
+            assert a.resolve_live(mut e, .Some(0))?.results == [.Empty]
+            assert e.work_usage(work)?.reserved == cost(0,0)
+            assert a.execute_live(mut e)?.results == [.Command("INSERT 0 1")]
+            assert b.query_live(mut e, other)?.results == [refused.clone()]
+            let hold = e.work_usage(work)?
+            assert hold.reserved == cost(1,44) && hold.spent == cost(0,0)
+            if abort {
+                assert a.parse_live(mut e, other)?.results == [.Empty]
+                assert a.resolve_live(mut e, .Some(0))?.results == [.Empty]
+                assert a.execute_live(mut e)?.results == [refused.clone()]
+                assert e.work_usage(work)?.reserved == cost(0,0)
+                assert a.query_live(mut e, other)?.results.is_empty()
+                assert b.query_live(mut e, "BEGIN; $other")?.state == .InTrans
+                assert e.work_usage(work)? == hold
+                assert b.query_live(mut e, "ROLLBACK")?.state == .Idle
+            }
+            assert a.sync_live(mut e)? == .Idle
+            assert e.work_usage(work)?.reserved == cost(0,0)
+        }
+        assert a.sync_live(mut e)? == .Idle
+        assert b.query_live(mut e, other)?.results == [refused.clone()]
+        assert e.work_usage(work)?.spent == cost(1,44)
+        let .Rows { rows, .. } = b.query_live(mut e, "SELECT * FROM t")?.results[0] else { fail NotFound {} }
+        assert rows == [[.Some("a"),.Some("-1"),.None]]
+    }
+}
+
+@tag("native")
+test "work budget rechecks both matching rows after lock owner rollback at the exact retry limit" {
+    for limit in [152u64,153] {
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, commit.Silent, parser.PgQuery, Pglz } {
+            std.sys.Fs.make_dir_all("budget")?
+            let e = open_engine("budget", .Create)?
+            defer transactions.Engine.close(move e)
+            let setup = Session.new(0)
+            let _ = setup.query_live(mut e, "CREATE TABLE t(k bigint PRIMARY KEY,v text); INSERT INTO t VALUES(1,'a'),(2,'a')")?
+            let work = e.set_work_budget("p", .{ rows: .Some(3), write_bytes: .Some(limit) })?
+            let a = Session.for_work(0, work)
+            let b = Session.for_work(0, work)
+            let _ = a.query_live(mut e, "BEGIN; UPDATE t SET v='b' WHERE k=2")?
+            assert b.parse_live(mut e, "INSERT INTO t VALUES(3,'c')")?.results == [.Empty]
+            assert b.resolve_live(mut e, .Some(0))?.results == [.Empty]
+            assert b.execute_live(mut e)?.results == [.Command("INSERT 0 1")]
+            assert b.parse_live(mut e, "UPDATE t SET v='雪' WHERE v='a'")?.results == [.Empty]
+            assert b.resolve_live(mut e, .Some(0))?.results == [.Empty]
+            assert b.execute_live(mut e)?.waiting
+            assert b.resume_live(mut e)?.waiting && e.work_usage(work)?.reserved == cost(3,151)
+            assert a.query_live(mut e, "ROLLBACK")?.state == .Idle
+            assert e.work_usage(work)?.reserved == cost(2,101)
+            let result = b.resume_live(mut e)?
+            let exact = limit == 153
+            let total = if exact { cost(3,153) } else { cost(0,0) }
+            if exact { assert result.results == [.Command("UPDATE 2")] }
+            else { assert result.results == [.Failure(.{ code: "53400" })] }
+            assert e.work_usage(work)?.reserved == total && e.work_usage(work)?.spent == cost(0,0)
+            assert b.sync_live(mut e)? == .Idle
+            assert e.work_usage(work)?.reserved == cost(0,0) && e.work_usage(work)?.spent == total
+            assert b.committed_cost() == total
+            let .Rows { rows, .. } = setup.query_live(mut e, "SELECT * FROM t ORDER BY k")?.results[0] else { fail NotFound {} }
+            if exact { assert rows == [[.Some("1"),.Some("雪")],[.Some("2"),.Some("雪")],[.Some("3"),.Some("c")]] }
+            else { assert rows == [[.Some("1"),.Some("a")],[.Some("2"),.Some("a")]] }
+        }
+    }
+}
