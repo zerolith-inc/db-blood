@@ -82,6 +82,7 @@ ael.Operation(ref.component("control"), "inspect") {
 
 impl.Bind(ref.invariant("scope_binding")) {
     verified_by = [
+        impl.file("pkg/branches/grant_tests.blood", purpose = "Check typed grants and current rights before and after revocation, resource reuse, checkpoint and clock rollback."),
         impl.file("formal/local_workspace.py", purpose = "Use the private local operator socket and SCRAM SQL sessions to check explicit database scope, branch name and ID admission, stale sessions, main protection, expiry before commit and exactly one automatic retirement before the next independent edit. Reject ordinary startup on the cancellation reserve with 53300 across target spellings. On shutdown preserve a replacement file or socket. After restart check the secondary index in both parent and child."),
         impl.file("pkg/cli/client_tests.blood", purpose = "Scope CLI reads to the current database, distinguish branches and snapshots and encode opaque outcome IDs as path segments."),
         impl.file("pkg/executor/activity_tests.blood", purpose = "Read authorized SQL and lifecycle effects in database order across WAL replay and checkpoint, including expiry, name reuse, tied times, rollback, retention and clock regression. Does not test permission enforcement."),
@@ -120,6 +121,7 @@ impl.Bind(ref.component("control")) {
 
 impl.Bind(ref.invariant("request_identity")) {
     verified_by = [
+        impl.file("pkg/control/grant_tests.blood", purpose = "Replay operator grant and revocation results on disk. Invalid scopes and rights consume no request ID."),
         impl.file("pkg/cli/legacy_context_tests.blood", purpose = "Reject a legacy context before saving or sending a database-scoped command."),
         impl.file("pkg/http/outcome_tests.blood", purpose = "Check the full percent-encoded outcome ID separately from the ordinary header budget in both directions."),
         impl.file("pkg/http/database_tests.blood", purpose = "Refuse the extended outcome lookup budget on obsolete tenant routes in both HTTP directions."),
