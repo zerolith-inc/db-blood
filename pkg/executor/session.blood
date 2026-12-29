@@ -102,6 +102,8 @@ priv struct Settings {
 pub struct Session {
     priv target: Target,
     priv actor: Option<branches.Actor> = .None,
+    priv credential: Option<u64> = .None,
+    priv rights: u64 = 0,
     priv work: Option<transactions.WorkId> = .None,
     priv origins: bool = false,
     priv owner: Option<u64>,
@@ -148,6 +150,19 @@ pub fn Session.version(s: Session) -> Option<u64> {
     .None
 }
 
+pub fn Session.lock_blocked(s: Session, e: transactions.Engine) -> bool {
+    s.tx != 0 && e.lock_blocked(s.tx)
+}
+
+// Live and historical connections share the same branch's foreground turns.
+pub fn Session.branch_id(s: Session) -> Option<u64> {
+    match s.target {
+        .Live(id) => .Some(id),
+        .Historical(access, _) => access.branch_id(),
+        .Closed => .None,
+    }
+}
+
 priv fn check_target(s: Session, mut e: transactions.Engine, now: u64)
     needs { std.sys.Fs, commit.Events } fails { branches.Error } {
     match s.target {
@@ -180,6 +195,25 @@ pub fn Session.authorized(branch: u64, actor: branches.Actor) -> Session {
     let s = Session.new(branch)
     s.actor = .Some(actor.clone())
     s
+}
+
+// Only the authenticated wire route attaches a credential. Its grant is
+// immutable, so later decisions can revoke it but cannot add privileges.
+pub fn Session.restrict(mut s: Session, login: branches.Login) {
+    s.credential = .Some(login.id)
+    s.actor = .Some(login.actor.clone())
+    s.rights = login.rights
+}
+
+priv fn statement_rights(stmt: parser.Statement, locking: bool) -> u64 {
+    match stmt {
+        .Select { .. } => if locking { branches.READ | branches.WRITE } else { branches.READ },
+        .ObjectIds(_) => branches.READ,
+        .Create { .. } | .Add { .. } | .Index { .. } | .DropIndex(_) => branches.SCHEMA,
+        .Insert { .. } => branches.WRITE,
+        .Update { .. } | .Delete { .. } => branches.WRITE | branches.READ,
+        .Begin | .Commit | .Rollback | .SetApplicationName { .. } | .Unsupported => 0,
+    }
 }
 
 // Wire clients include source identities even for empty result sets.
@@ -303,11 +337,15 @@ pub fn Session.execute(mut s: Session, mut e: transactions.Engine, now: u64, sql
 // it fails, release local locks and pins before reporting the storage error.
 priv fn observe_dispatch(mut s: Session, mut e: transactions.Engine, now: u64, extended: bool = false)
     needs { std.sys.Fs, commit.Events } fails { transactions.Error, branches.Error } {
-    if (try e.observe(now)) is .Err(err) {
+    try {
+        if s.credential is .Some(id) {
+            if e.login(now, id)?.is_none() { fail branches.Error.Invalid }
+        } else { e.observe(now)? }
+    } catch { err => {
         s.discard = extended
         abort_unit(mut s, mut e)?
         fail err
-    }
+    } }
 }
 
 // Parse may wait for a relation lock, but cannot stage a write.
@@ -734,6 +772,13 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
         let historical = s.target is .Historical(_, _)
         let locking = historical && located.locking.is_some()
         let stmt = if locking { located.locking ?? located.statement } else { located.statement }
+        if s.credential.is_some() {
+            let required = statement_rights(stmt, located.locking.is_some())
+            if (s.rights & required) != required {
+                results.push(.Failure(.{ code: "42501" }))
+                return
+            }
+        }
         // Check the original identity before analysis or a failed-block
         // diagnostic. A newly bound rollback remains available for cleanup.
         if historical && !ends_block(stmt) { check_target(s, mut e, now)? }
@@ -853,8 +898,9 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
         } else if batch.phase == .Simple && s.state is .Idle && i + 1 == batch.statements.len() {
             // The last statement is only complete after implicit commit.
             let end = seconds(fixed)
-            observe_dispatch(mut s, mut e, end)?
             let pinned_read = output is .Rows { .. } && !e.has_writes(s.tx)?
+            // A read can finish its admitted fetch through a deadline.
+            if pinned_read { e.observe(end)? } else { observe_dispatch(mut s, mut e, end)? }
             let _ = finish(mut s, mut e, end, pinned_read)?
         }
         results.push(output)
@@ -864,12 +910,15 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
 // A malformed Query or Sync owns an immediate ReadyForQuery. Even a
 // malformed Sync ends discard, without committing the failed unit.
 @derive(Copy)
-pub enum ErrorSource { Extended, Query, Sync }
+pub enum ErrorSource { Extended, Query, Sync, CancelledQuery, CancelledParse }
 
 pub fn Session.protocol_error(mut s: Session, mut e: transactions.Engine, code: str, source: ErrorSource = .Extended) -> Reply
     fails { transactions.Error, branches.Error } {
     if discarding(mut s, e)? && !(source is .Sync) { return reply(s, []) }
-    reject(mut s, mut e, source is .Extended)?
+    // Queued cancellation bypasses submit. Apply its statement lifetime
+    // rule before rejecting the unit, leaving unrelated frames alone.
+    if source is .CancelledQuery || source is .CancelledParse { let _ = s.prepared.remove("") }
+    reject(mut s, mut e, source is .Extended || source is .CancelledParse)?
     reply(s, [.Failure(.{ code: code.clone() })])
 }
 

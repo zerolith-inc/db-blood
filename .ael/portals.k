@@ -143,6 +143,8 @@ ael.Flow("portal_cases") {
         "For a SELECT with more than one result format code, require one per field or reject Bind with 08P01. Accept explicit text for every field. A command with NoData ignores the result count.",
         "Revalidate the stored result type on Bind and on Describe statement for a row-producing query. If ADD COLUMN changes SELECT *, report 0A000 before BindComplete or after ParameterDescription and before RowDescription. Repeating Bind after Sync still fails until the result type is compatible or the statement is replaced.",
         "Parse SELECT * after an uncommitted column addition, execute a previously bound ROLLBACK, then add a differently named column of the same type from another session. Require 0A000 on Bind and after ParameterDescription on Describe statement. Reparse to obtain the new field name.",
+        "Parse an unnamed DELETE and Sync. Cancel a queued replacement Parse or Simple Query before its grant. Require 57014 and idle, then 26000 and idle on Bind, Execute and Sync with both rows intact. Cancelling Bind, Describe, Execute or a malformed Parse or Query instead keeps the old statement bindable.",
+        "Replay both well-formed replacements on PostgreSQL with SELECT blocked by ACCESS EXCLUSIVE. Confirm the holder with pg_blocking_pids before sending CancelRequest. Check the same errors, idle states and surviving rows.",
         "Reuse the unnamed statement after implicit Sync, including after Bind failure. Keep a bound portal across explicit Sync and statement replacement. Clear the statement on Simple Query and failed replacement.",
         "In BEGIN insert a row, Bind a SELECT, Sync, Execute, Sync, Describe the portal, Sync and COMMIT. Require unchanged metadata, T until COMMIT, SELECT 0 on another Execute and the new row on a second connection. Probe a completed DELETE and an empty statement twice.",
         "Commit changes between Parse and Bind and between Bind and Execute. Check row contents and counts through explicit Sync and implicit Flush, repeated Describe, rebind, Close, failure and disconnect. On PostgreSQL also issue a later private write through another portal. Verify the private edit boundary separately at the transaction engine.",
@@ -172,6 +174,7 @@ impl.Bind(ref.flow("portal_cases")) {
     verified_by = [
         impl.file("formal/negative/rules.py", purpose = "Require TLC counterexamples for lost statement lifetime, stale bindings and incorrect portal recovery at each failure boundary."),
         impl.file("tools/readiness", purpose = "Require the portal schedule count, named counterexamples and complete extended checks on both servers."),
+        impl.file("formal/protected_admission.py", purpose = "Check unnamed statement lifetime after cancellation of queued frontend frames under protected load."),
         impl.file("formal/extended_process.py", purpose = "Compare libpq and exact named and unnamed portal frames through Flush and Sync on PostgreSQL and Blood."),
         impl.file("formal/savepoint_process.py", purpose = "Check rollback, failure and promotion of named SELECT and RETURNING portals on both servers."),
         impl.file("pkg/executor/savepoint_tests.blood", purpose = "Keep sibling scans in use while a failed Execute releases its own scan and retains the portal name."),

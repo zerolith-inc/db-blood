@@ -155,3 +155,14 @@ After `nix build`, run `nix develop -c python3 -I formal/local_process.py result
 The test verifies that one connection cannot read another's uncommitted updates and that a waiter on a row sees the effects of a commit or disconnect. A second process using the same storage directory must fail to start even on a different port. After either a normal shutdown or forced termination, uncommitted rows disappear and acknowledged rows survive restart. If the storage directory is corrupted after shutdown, the server refuses to reinitialize it.
 
 This check excludes the management API, branch-scoped credentials, TLS, extended queries, table descriptions in psql, and the full set of operations across all nine clients. Calibration between two PostgreSQL servers and product acceptance have separate verdicts.
+
+
+The [workspace process check](../formal/local_workspace.py) uses the local
+administrator CLI and HTTP API to issue credentials for independent branches
+and a snapshot. Two PostgreSQL clients use identical branch names under
+different customer roots. The test checks statement permissions, the startup
+reply for hidden and absent branches, protection changes, revocation before
+commit, time-based refusal, durable outcomes and access after name reuse.
+[Native grant tests](../pkg/branches/grant_tests.blood) cover checkpoint
+recovery and clock rollback. Restricted management access and remote TLS
+remain outside these local checks.

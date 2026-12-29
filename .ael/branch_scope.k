@@ -73,6 +73,13 @@ ael.Flow("protected_branch_cases") {
         ael.Step(ref.component("control").operation("preview")) { action = "Require current authority on both endpoints and their base. Preview a same-scope peer transfer. Reject either masked endpoint, B and shared main before exposing the comparison." },
         ael.Step(ref.component("control").operation("approve")) { action = "Approve A/staging into A exactly once. Also admit an authorized same-scope peer target and an unprotected A without changing the boundary. Refuse B and main as targets even with both grants. Change a reviewed target and restore its value. Refuse stale approval and masked descendants after restore. Leave rows, sequence and audit untouched on denial." },
         ael.Step(ref.component("control").operation("admit")) { action = "Keep A and B eligible while A opens more sessions. Check bounded turn-taking by protected branch at shared grants, separate recovery and cancellation progress, then work admission as protected demand clears." },
+        "Block a protected writer behind an implicit transaction on its own branch. After a spare grant proves the retry blocked, release the lock with extended Sync during protected contention. Return the waiter to rotation before the next grant and commit its prefix and resumed statement exactly once.",
+        "Send cancellation for the waiting writer during the holder's committing Sync. Before resuming SQL, return 57014 and idle on the waiter, roll back its prefix, preserve the holder's commit and allow another query. Repeat after a full intake of startup connections before Sync.",
+        "Move ix from t to u while DROP INDEX ix and then a reader wait on t. Keep u locked. When DROP INDEX releases t and waits on u without replying, give the reader its protected turn amid continuous main writes. Let main drain before unlocking u and completing the drop.",
+        "Repeat the index move and cancel the suspended reader during the DROP retry. Require 57014 and idle, no inserted row, a usable connection and completion of the drop only after u is released.",
+        "Reject a trace of two consecutive writes per branch repeated twice while both protected branches remain ready.",
+        "After main wins a turn, keep a protected writer blocked on a row and pipeline eight Sync messages on the holder in an explicit transaction. Complete a ready main write before the pipeline drains. Keep the writer blocked and the holder in its transaction through every Sync.",
+        "Share a protected branch turn between live and historical sessions on its immutable ID, including main. Recheck protection on existing connections. Neither an independent snapshot nor a work branch named after a history selector inherits that priority.",
         ael.Step(ref.component("control").operation("export_branch")) { action = "Pin A before a concurrent edit. Export that version alone. Repeat after masking. Revoke before release and require no artifact. Distinguish portable export from a snapshot or a disaster backup." },
         ael.Step(ref.component("control").operation("import_branch")) { action = "Remove source storage. Import into a new database, compare schema, rows, both scan plans and next sequence allocation, and refuse old credentials. Keep an imported masked view masked and reject its use in reviews. Reject altered bytes and overwrite. Crash before publication and after commit before reply, then reopen and retry twice." }
     ]
@@ -82,17 +89,19 @@ ael.Flow("protected_branch_cases") {
 
 impl.Bind(ref.invariant("protected_scope")) {
     verified_by = [
+        impl.file("formal/local_workspace.py", purpose = "Use local administrator grants and one-time credentials with two PostgreSQL clients on same-name forks. Check restricted writes and reads, protection changes, revocation before commit, expiry, restart, snapshots and name reuse."),
         impl.file("pkg/branches/directory_tests.blood", purpose = "Reject impossible occupancy and missing managed pins on encode and restore. Keep one directory event per version across raw and managed edits. Reject expired conflicts and raw sources unavailable at publication. Check nested Missing against recorded names and scope after collection."),
         impl.file("pkg/branches/comparison_reader_tests.blood", purpose = "Reject substitution of any reader in an active comparison without releasing the original pins."),
         impl.file("pkg/branches/retained_graph_tests.blood", purpose = "Reject shared forks of private cuts, stale selectors, write IDs used as branches and protection changes inconsistent with TTL or retirement. Bind recovered names and terminal decisions to the evidence at each version."),
         impl.file("formal/BranchScope.lean", purpose = "Prove scoped lookup, immutable target checks and same-scope approval laws."),
         impl.file("formal/branch_scope.py", purpose = "Compare scoped observations and portable logical images in a bounded reference model with targeted faults.")
     ]
-    unverified = [impl.Gap { reason = "Exercise production authorization, metadata filtering, portable artifacts, pooled reuse and recovery on Blood. Reference models alone do not establish isolation." }]
+    unverified = [impl.Gap { reason = "Check restricted management metadata filtering, portable artifacts and failover beyond the local operator and PostgreSQL clients." }]
 }
 
 impl.Bind(ref.flow("protected_branch_cases")) {
     verified_by = [
+        impl.file("formal/local_workspace.py", purpose = "Use local administrator grants and one-time credentials with two PostgreSQL clients on same-name forks. Check restricted writes and reads, protection changes, revocation before commit, expiry, restart, snapshots and name reuse."),
         impl.file("pkg/branches/directory_tests.blood", purpose = "Recover mixed directory edits and reuse after restart. Distinguish raw release, checkpoint and ordinary encoded catalog positions. Require zero-origin ZBD1 for ZBC1–4 and refuse incomplete histories before altering the journal. Recover a surviving snapshot after a drop, reverse-order releases, continuous occupancy, a collected fork supplying a pin and nested refusals."),
         impl.file("formal/BranchProtection.tla", purpose = "Interleave protection, TTL, deadline crossing and retirement on one work identity."),
         impl.file("formal/BranchProtection.cfg", purpose = "Require every protected state to be live without a TTL."),
@@ -104,6 +113,8 @@ impl.Bind(ref.flow("protected_branch_cases")) {
         impl.file("formal/vectors/legacy_stores.json", purpose = "Retain two acknowledged pre-release stores with different tenant IDs and the same database ID."),
         impl.file("formal/ProtectedAdmission.tla", purpose = "Interleave grants to two protected branches, spare work, recovery and cancellation."),
         impl.file("formal/ProtectedAdmission.cfg", purpose = "Select the finite admission model and its checks."),
+        impl.file("formal/admission_send.c", purpose = "Pause after socket writes and at a selected commit fsync to schedule branch contention and cancellation."),
+        impl.file("formal/protected_admission.py", purpose = "Compare durable SQL write order for one pipelined and four independently connected sessions on two protected branches. Check lock handoff after an index moves, cancellation during Sync and protection changes on existing sessions."),
         impl.file("formal/negative/rules.py", purpose = "Reject session-biased service and blocked recovery or cancellation.")
     ]
 }

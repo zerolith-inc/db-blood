@@ -2,7 +2,7 @@
 
 **Use your existing PostgreSQL applications and give an agent a writable database forked from a point in production history.** The agent can add columns or delete rows without affecting production. When the work is done, you can inspect the diff and discard the entire branch. To bring changes from a regular fork into production, an administrator must review their effects on production and explicitly approve them.
 
-The single Linux **Blood** binary supports [local storage](branch-kv.md), [transactions](transaction-schedules.md#coverage-in-bloods-key-value-layer) and [SQL](verification-map.md#m5-branching-and-ddl). The source is available under the [Functional Source License (FSL-1.1-ALv2)](../LICENSE.md). Administrators can create branches, edit data and compare results through the local server. Scoped credentials are planned.
+The single Linux **Blood** binary supports [local storage](branch-kv.md), [transactions](transaction-schedules.md#coverage-in-bloods-key-value-layer) and [SQL](verification-map.md#m5-branching-and-ddl). The source is available under the [Functional Source License (FSL-1.1-ALv2)](../LICENSE.md). Local administrators can create branches, edit data, compare results and issue scoped SQL credentials.
 
 See the [implementation milestones](milestones.md) for the development sequence and acceptance criteria at each stage.
 
@@ -90,6 +90,62 @@ Login pins `history:BRANCH_ID:CUT` or `snapshot:SNAPSHOT_ID:CUT` read-only until
 
 ### Permissions and access
 
+The local administrator socket accepts `POST /v1/databases/{database}/grants`.
+For example, to grant read access to branch 1 for a single run, send
+
+```json
+{"request_id":"allow-trial","principal":"dev","scope":{"branch_id":1},"rights":["connect","read"],"sql_role":"reader","run_id":"job"}
+```
+
+Specify exactly one of `branch_id` and `snapshot_id`. A snapshot permits only
+`read`, `export` and `manage`. Both `run_id` and the absolute Unix deadline
+`expires_at` are optional. Revoke the returned grant ID with
+`DELETE /v1/databases/{database}/grants/{id}` and a new `request_id`.
+Replaying the original request returns its stored result, even after revocation.
+Use the administrator socket to issue a branch credential. In the example
+below, the administrator has already created `trial` and configured the
+[operator socket](../README.md#branch-a-local-database). Run the commands
+in Bash with `jq`, PostgreSQL 18 and the release binary on `PATH`.
+
+```sh
+grant=$(zerolith access grant --branch trial --principal dev --sql-role writer \
+  --rights connect,read,write --json | jq -r .id)
+private=$(mktemp -d)
+issued=$(zerolith access issue --grant "$grant" --ttl 600 --output "$private/password" --json)
+(
+  umask 077
+  export PGPASSFILE="$private/client.pgpass"
+  export PGUSER=$(jq -r .username <<<"$issued")
+  printf '127.0.0.1:*:*:%s:%s\n' "$PGUSER" "$(cat "$private/password")" > "$PGPASSFILE"
+  PGREQUIREAUTH=scram-sha-256 PGSSLMODE=disable psql -X -w -h 127.0.0.1 -p 5432 \
+    -d "$(jq -r .target.dbname <<<"$issued")" -c 'SELECT * FROM items'
+)
+zerolith access revoke --grant "$grant" --json
+rm "$private/client.pgpass" "$private/password"
+rmdir "$private"
+```
+
+For a customer workspace use `--branch A/staging`. The credential also
+accepts that exact path while it identifies the original branch. To grant
+an independent snapshot use `--snapshot ID --sql-role reader --rights read`.
+The local roles are `reader` for queries, `writer` for queries and DML, and
+`developer` for those operations plus DDL. Each operation also needs the
+corresponding grant right. To use a historical cut, grant `history` and
+`read` in addition to `connect`. Use `--run-id` to attribute a run and
+`--expires-at` for a grant deadline in Unix seconds.
+
+`POST /v1/databases/{database}/credentials` takes `request_id`, `grant_id`,
+`ttl_seconds` and optionally `run_id`. Only the initial response contains
+`password`. The CLI creates a new mode-0600 file and prints only the metadata.
+A retry or outcome lookup cannot recover a lost password. Revoke that
+credential with `zerolith access revoke --credential ID` or
+`DELETE /v1/databases/{database}/credentials/{id}` with a fresh request ID,
+then issue a replacement. Revoking the grant invalidates every derived
+credential. Keep the operator socket and data directory private to the
+administrator. Applications need only the SQL target, username and password.
+
+The broader Phase 1 requirements include the following behavior.
+
 - To hand off the work, an administrator grants the agent connect, read and write permissions on `trial` and the corresponding SQL role. The agent can then obtain time-limited credentials. The password is available only once, at issuance. These credentials cannot connect to `main`.
 - The database is the root of administration. Grant access to branches and named snapshots separately within it. Authorization uses the database ID, the resource kind and immutable ID, and the scope to which the resource belongs.
 - A connection selects its target at startup. SQL cannot switch an open connection to another branch. Reusing a deleted name leaves existing connections, grants and operation history tied to the original ID. [Checkpoint recovery](branch-kv.md#persistence-and-recovery) checks that a name was occupied when a duplicate was refused and that each retirement has a separate version.
@@ -126,6 +182,7 @@ parent and source IDs. The CLI refuses to resolve names again.
 - **Fork ancestry and authorization scope are independent.** A and B are separate protected production branches. Neither inherits the shared template's permissions or prior history. Later schema changes on `main` leave existing customer branches unchanged. Rolling changes out to all customers at once is outside Phase 1. Regular forks and restores stay within the same scope. You cannot initialize a customer from another customer or from masked data.
 - **Branch names resolve within a parent, and snapshot names resolve within an isolation scope.** For a user authorized only for A, the existence of B must have no effect on listings, counts, errors, statistics, diffs or retry results. Check this property when reusing pooled connections as well.
 - **Protected branches reject deletion and expiry settings while allowing authorized SQL.** The `main` branch is always protected. Administrators can toggle protection on other branches with `branch protect NAME` and `branch unprotect NAME`. Explicitly clear any deadline before enabling protection. Removing protection preserves scope membership and permissions.
+- **Live and historical SQL on a protected branch share its turn.** The server checks protection by branch ID before each grant. A named snapshot has independent priority. A protected waiter rejoins the rotation as soon as its lock becomes available, including when a concurrent DROP INDEX switches tables. The server processes cancellation received during a committing Sync before resuming the waiter. A retry that remains blocked leaves the grant available to ready queries, even under continuous Sync traffic. Expired work fails even under sustained protected load, whether queued or waiting on a lock. Cancelling a queued Simple Query returns `57014` and leaves the next Query intact. Cancelling a queued Parse after Flush skips Bind and Execute until Sync. A cancelled, well-formed Simple Query or unnamed Parse still retires the prior unnamed statement.
 - **Exports and imports cover a single committed version.** Use `zerolith branch export A --at VERSION --output FILE` to export the schema, rows, index definitions, sequence state and masking provenance. The export excludes source permissions, credentials and history. Use `zerolith branch import NAME --input FILE` to validate a trusted export and publish it atomically as the protected `main` of a new database. Imports cannot overwrite an existing database or remove masking.
 
 Management retries use the database, authenticated principal and request ID to identify the operation. Database creation and imports use the local store, operator and request ID. Database IDs could overlap across tenants in the old format, so the database rejects that format and preserves the original files. Start the new format in an empty storage location.

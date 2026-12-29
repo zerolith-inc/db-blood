@@ -96,6 +96,7 @@ ael.Flow("workspace_cases") {
     steps = [
         ael.Step(ref.component("postgres").operation("session")) { action = "Retire a bound branch and reuse its name. Refuse to redirect existing prepared statements to the replacement." },
         ael.Step(ref.component("control").operation("access")) { action = "Grant trial only. Check trial admission, refuse main and revoke the grant before another request." },
+        "Persist the operator's principal, typed grant, SQL role, rights and optional run and expiry. Check all requested rights on the same live identity. Revoke by immutable grant ID. After clock rollback, restart or name reuse, retry the original request without reviving permission.",
         ael.Step(ref.component("control").operation("audit")) { action = "Commit one edit and roll another back. Require the committed record to identify the immutable target, principal and version without a committed edit for the rollback." },
         "As the local administrator read scoped GET /history and CLI history. Return committed activity in ascending database version through the initial cut. Intersect optional branch_id (branch targets only, including retired IDs), exact agent_id and run_id, and inclusive from_version and to_version. Distinguish system expiry from authenticated users.",
         "Append a write between pages. Bind each opaque cursor to the caller, database, cut, filters and positive limit. Recheck current permission on every page and retry. Refuse an expired cursor or a continuation whose next event has left retention with 410. After restart require a fresh scan, with committed records intact and no failed or disconnected transaction.",
@@ -193,6 +194,8 @@ impl.Bind(ref.flow("retained_fork_recovery")) {
 
 impl.Bind(ref.flow("workspace_cases")) {
     verified_by = [
+        impl.file("pkg/control/grant_tests.blood", purpose = "Submit operator requests to the management dispatcher and retry after reopening a file store."),
+        impl.file("pkg/branches/grant_tests.blood", purpose = "Exercise durable grant decisions, target retirement, independent pin rights and revocation at the database boundary. SQL credential delivery is separate."),
         impl.file("formal/local_workspace.py", purpose = "Resolve version, time and pin targets with the local administrator API and CLI. Use psql and libpq to check pinned SQL through DDL, branch deletion, expiry, snapshot release, name reuse and restart. Check authenticated activity across application_name changes, rollback, commit, failed SQL, disconnect, concurrent appends, request retries and crash recovery. Exercise protected paths, template cuts and parent reuse as the local administrator. Detect missing or transposed real diff pages and same-request replies from independent databases."),
         impl.file("activity_page_tests.blood", purpose = "Intersect actor, branch and version filters. Recheck admin permission, caller identity, retention and cursor lifetime with supplied actors and time."),
         impl.file("page_clock_tests.blood", purpose = "Recover branch expiry after early page refusals and activity expiry after an empty range. Distinguish pinned diff continuations and rejected history inputs from fresh history reads."),
