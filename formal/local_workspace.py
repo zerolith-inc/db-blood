@@ -763,6 +763,14 @@ def scoped_access(executable, root):
             for stmt in (b"DELETE FROM items", b"ALTER TABLE items ADD COLUMN extra text"):
                 check(conn.pgconn.exec_(stmt).error_field(psycopg.pq.DiagnosticField.SQLSTATE), b"42501")
         pin = cli("snapshot", "create", "saved", "--from", "B/staging")
+        writer = cli("access", "grant", "--branch", "A/staging", "--principal", "loader",
+                     "--sql-role", "writer", "--rights", "connect,write")
+        with closing(connect(issue(writer, "loader"))) as conn:
+            check(conn.execute("INSERT INTO items VALUES (3,'loaded')").statusmessage, "INSERT 0 1")
+            result = conn.pgconn.exec_(b"INSERT INTO items VALUES (4,'blocked') RETURNING id")
+            check(result.error_field(psycopg.pq.DiagnosticField.SQLSTATE), b"42501")
+            check(result.ntuples, 0)
+        sql(port, "A/staging", query, "1|private\n2|keep\n3|loaded\n")
         saved = cli("access", "grant", "--snapshot", str(pin["id"]), "--principal", "viewer",
                     "--sql-role", "reader", "--rights", "read")
         snapshot = issue(saved, "pin")
