@@ -1,0 +1,522 @@
+namespace executor
+
+// RENAME, DROP SCHEMA, TRUNCATE and CASCADE change several relations at
+// once. Storage keys contain the relation's name, so a rename moves its
+// rows and index entries within the same branch transaction.
+
+// Reads in this statement do not see its own edits. Plan every change from
+// one catalog image and write each definition once.
+priv struct RelationScope {
+    tables: Vec<catalog.Table> = [],
+    // Storage names to lock, and those of them whose rows change.
+    locks: Vec<str> = [],
+}
+
+priv fn all_tables(mut e: transactions.Engine, tx: u64) -> Vec<catalog.Table> fails { catalog.Error, transactions.Error, branches.Error } {
+    let result: Vec<catalog.Table> = []
+    let range = catalog.tables()
+    for entry in e.scan(tx, range.lower, range.upper)? {
+        let .Some(bytes) = entry.value else { fail catalog.Error.Corrupt }
+        if !bytes.is_empty() { result.push(catalog.decode(bytes)?) }
+    }
+    result
+}
+
+priv fn schema_of(name: str) -> str { let (space, _) = relation_parts(name); space }
+
+priv fn named_table(tables: [catalog.Table], name: str) -> Option<catalog.Table> {
+    for table in tables { if table.name == name { return .Some(table.clone()) } }
+    .None
+}
+
+priv fn add_name(mut names: Vec<str>, name: str) { if !names.contains(name) { names.push(name.clone()) } }
+
+// Relations that name one of these in their own definition.
+priv fn add_dependents(tables: [catalog.Table], mut names: Vec<str>, recurse: bool) {
+    let i = 0u64
+    let end = names.len()
+    while i < end {
+        for table in tables {
+            if table.view == names[i] || (table.reference is .Some(fk) && fk.parent == names[i]) { add_name(mut names, table.name) }
+        }
+        if recurse { end = names.len() }
+        i += 1
+    }
+}
+
+priv fn resolve_name(mut e: transactions.Engine, s: Session, schema: str, table: str, code: str = "42P01") -> str
+    needs { commit.Events, std.sys.Fs } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    let name = relation_name(schema, table)
+    if !schema.is_empty() && !schema_exists(mut e, s.tx, schema)? { fail Diagnostic { code: "3F000" } }
+    if schema.is_empty() && setting(s, "search_path").is_some() { return path_relation(mut e, s, name, false, 0)? }
+    if e.get(s.tx, catalog.table_key(name)?)?.is_none() {
+        if schema.is_empty() && catalog.system_relation(name).is_some() { fail Diagnostic { code: "42501" } }
+        fail Diagnostic { code: code.clone() }
+    }
+    name
+}
+
+// Find what the command changes at the current statement's view.
+priv fn relation_scope(mut e: transactions.Engine, s: Session, stmt: parser.Statement) -> RelationScope
+    needs { commit.Events, std.sys.Fs } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    let tx = s.tx
+    let scope = RelationScope { tables: all_tables(mut e, tx)? }
+    match stmt {
+        .Rename { table, schema, .. } => {
+            let name = resolve_name(mut e, s, schema, table)?
+            // Lock an index after its table, like DROP INDEX.
+            if named_table(scope.tables, name).is_none() {
+                if e.get(tx, catalog.sequence_key(name)?)?.is_some() { fail Diagnostic { code: "0A000" } }
+                scope.locks.push(index_owner(mut e, tx, name, catalog.table_key(name)?)?.name.clone())
+            }
+            scope.locks.push(name)
+            add_dependents(scope.tables, mut scope.locks, false)
+        },
+        .RenameSchema(old, _) => {
+            for table in scope.tables { if schema_of(table.name) == old { scope.locks.push(table.name.clone()) } }
+            add_dependents(scope.tables, mut scope.locks, false)
+        },
+        .DropSchema { names, .. } => {
+            for table in scope.tables { if names.contains(schema_of(table.name)) { scope.locks.push(table.name.clone()) } }
+            add_dependents(scope.tables, mut scope.locks, false)
+        },
+        .Truncate { tables, cascade } => {
+            for (schema, table) in tables {
+                let name = resolve_name(mut e, s, schema, table)?
+                let .Some(target) = named_table(scope.tables, name) else { fail Diagnostic { code: "42809" } }
+                if !target.view.is_empty() { fail Diagnostic { code: "42809" } }
+                let _ = row_access(mut e, s, target, "owner", false, false, 0)?
+                add_name(mut scope.locks, name)
+            }
+            let related = scope.locks.clone()
+            add_dependents(scope.tables, mut related, cascade)
+            for name in related {
+                let .Some(table) = named_table(scope.tables, name) else { continue }
+                if scope.locks.contains(name) || !table.view.is_empty() { continue }
+                if !cascade { fail Diagnostic { code: "0A000" } }
+                scope.locks.push(name.clone())
+            }
+        },
+        _ => fail catalog.Error.Invalid,
+    }
+    scope
+}
+
+// Acquire each lock before the statement's snapshot, as other DDL does. A
+// name can move while this waits, so look again under the final locks.
+priv fn change_relations(mut e: transactions.Engine, s: Session, now: u64, stmt: parser.Statement, mut results: Vec<Output>) -> Option<Output>
+    needs { Pglz, std.sys.Clock, commit.Events, std.sys.Fs }
+    fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    let tx = s.tx
+    let temporary = temporary_target(mut e, s, stmt)?
+    let missing: Option<str> = match stmt {
+        .Rename { missing_ok: true, .. } => .Some("42P01"), .DropSchema { missing_ok: true, .. } => .Some("3F000"), _ => .None,
+    }
+    let scope = if e.resume_write(tx)? { relation_scope(mut e, s, stmt)? } else {
+        if e.pending_relation(tx)? is .Some(key) && !e.relation(tx, key, .TableAccessExclusive)? { return .None }
+        let held: Vec<Vec<u8>> = []
+        // Nothing may enter a schema that is being dropped or renamed.
+        let schemas: Vec<str> = match stmt { .RenameSchema(old, _) => [old.clone()], .DropSchema { names, .. } => names.clone(), _ => [] }
+        for name in schemas {
+            let key = catalog.schema_key(name)?
+            if !e.relation(tx, key, .TableAccessExclusive)? { return .None }
+            held.push(key)
+        }
+        loop {
+            e.use_temporary(tx, temporary)?
+            e.start_at(tx, now)?
+            let found: Option<RelationScope> = try { .Some(relation_scope(mut e, s, stmt)?) } catch {
+                Diagnostic { code, .. } if missing.is_some() && (missing == .Some(code.clone()) || code == "3F000") => .None,
+                _ => ?,
+            }
+            let .Some(found) = move found else {
+                e.end_statement(tx)?
+                if permits_notice(s) { results.push(.Warning(.Skipped)) }
+                return .Some(.Command(change_tag(stmt)))
+            }
+            let waiting: Vec<Vec<u8>> = []
+            for name in found.locks {
+                let key = catalog.table_key(name)?
+                if !held.contains(key) { waiting.push(key) }
+            }
+            if waiting.is_empty() || temporary { break found }
+            e.end_statement(tx)?
+            for key in waiting {
+                if !e.relation(tx, key, .TableAccessExclusive)? { return .None }
+                held.push(key.clone())
+            }
+        }
+    }
+    if limited(e, s)? && !(stmt is .Truncate { .. }) { fail Diagnostic { code: "0A000" } }
+    for name in scope.locks {
+        if in_use(s, name, temporary) { fail Diagnostic { code: "55006" } }
+        for event in s.settings.refs.pending {
+            let owner = match event { .Child { table, .. } | .Unique { table, .. } => table.clone(), .Parent { parent, .. } => parent.clone() }
+            if owner == name { fail Diagnostic { code: "55006" } }
+        }
+    }
+    let skipped = false
+    match stmt {
+        .Rename { table: _, to, .. } => rename_relation(mut e, s, scope, to, temporary)?,
+        .RenameSchema(old, new) => rename_schema(mut e, s, scope, old, new)?,
+        .DropSchema { names, missing_ok, cascade } => skipped = drop_schemas(mut e, s, scope, names, missing_ok, cascade)?,
+        .Truncate { .. } => {
+            for name in scope.locks {
+                let table = named_table(scope.tables, name) ?? fail catalog.Error.Corrupt
+                let _ = row_access(mut e, s, table, "owner", false, false, 0)?
+                truncate_table(mut e, tx, table)?
+            }
+        },
+        _ => fail catalog.Error.Invalid,
+    }
+    e.end_statement(tx)?
+    if skipped && permits_notice(s) { results.push(.Warning(.Skipped)) }
+    .Some(.Command(change_tag(stmt)))
+}
+
+priv fn change_tag(stmt: parser.Statement) -> str {
+    match stmt {
+        .Rename { keyword, .. } => "ALTER $keyword", .RenameSchema(_, _) => "ALTER SCHEMA", .DropSchema { .. } => "DROP SCHEMA",
+        _ => "TRUNCATE TABLE",
+    }
+}
+
+// A private relation has no dependents and needs no shared lock.
+priv fn temporary_target(mut e: transactions.Engine, s: Session, stmt: parser.Statement) -> bool
+    fails { Diagnostic, catalog.Error, transactions.Error } {
+    let names: Vec<(str, str)> = match stmt {
+        .Rename { table, schema, .. } => [(schema.clone(), table.clone())],
+        .Truncate { tables, .. } => tables.clone(),
+        _ => [],
+    }
+    let found = 0u64
+    for (schema, table) in names { if schema.is_empty() && e.temporary_exists(s.tx, catalog.table_key(name_part(table))?)? { found += 1 } }
+    if found != 0 && found != names.len() { fail Diagnostic { code: "0A000" } }
+    found != 0
+}
+
+priv fn clear_index(mut e: transactions.Engine, tx: u64, table: catalog.Table, item: WriteIndex)
+    fails { catalog.Error, transactions.Error, branches.Error } {
+    let idx = item.index
+    if item.primary { clear_group(mut e, tx, catalog.primary_group(table.name)?)? }
+    else {
+        clear_group(mut e, tx, catalog.postings(table.name, idx.name, table.columns[idx.column].kind)?)?
+        if idx.unique { clear_group(mut e, tx, catalog.primary_group(idx.name)?)? }
+    }
+}
+
+priv fn remove_index(mut e: transactions.Engine, tx: u64, table: catalog.Table, item: WriteIndex)
+    fails { catalog.Error, transactions.Error, branches.Error } {
+    let name = item.index.name
+    clear_index(mut e, tx, table, item)?
+    put(mut e, tx, if item.primary { catalog.primary_name(table.name)? } else { catalog.definition(table.name, name)? }, .None)?
+    put(mut e, tx, catalog.table_key(name)?, .None)?
+    put(mut e, tx, catalog.relation_oid(name)?, .None)?
+}
+
+// The work meter charges a truncated row like a deleted one.
+priv fn truncate_table(mut e: transactions.Engine, tx: u64, table: catalog.Table)
+    needs { std.sys.Clock } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    let object = relation_identity(mut e, tx, table.name)?
+    for row in records(mut e, tx, table, .All, .Heap)? {
+        check_time(e.deadline())?
+        e.record_row(tx, logical_record(object, table, row.id, .Delete, row.values, [])?.len())?
+        put(mut e, tx, catalog.heap(table.name, row.id)?, .None)?
+    }
+    for item in table_indexes(mut e, tx, table)? { clear_index(mut e, tx, table, item)? }
+}
+
+// Views on a removed table go with it. Another table only loses its
+// foreign key.
+priv fn remove_tables(mut e: transactions.Engine, tx: u64, scope: RelationScope, targets: Vec<str>)
+    fails { catalog.Error, transactions.Error, branches.Error } {
+    for table in scope.tables {
+        if targets.contains(table.name) || (!table.view.is_empty() && targets.contains(table.view)) { remove_table(mut e, tx, table)? }
+        else if table.reference is .Some(fk) && targets.contains(fk.parent) {
+            let detached = table.clone()
+            detached.reference = .None
+            put(mut e, tx, catalog.table_key(table.name)?, .Some(catalog.encode(detached)?))?
+        }
+    }
+}
+
+priv fn drop_schemas(mut e: transactions.Engine, s: Session, scope: RelationScope, names: Vec<str>, missing_ok: bool, cascade: bool) -> bool
+    fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    let tx = s.tx
+    if current_user(s) != login_name(s) { fail Diagnostic { code: "42501" } }
+    let skipped = false
+    let present: Vec<str> = []
+    for name in names {
+        if name == "pg_catalog" || name == "public" || name == "information_schema" { fail Diagnostic { code: "2BP01" } }
+        if e.get(tx, catalog.schema_key(name)?)?.is_none() || locked(mut e, tx, catalog.schema_key(name)?)?.is_none() {
+            if !missing_ok { fail Diagnostic { code: "3F000" } }
+            skipped = true
+        } else { add_name(mut present, name) }
+    }
+    let targets: Vec<str> = []
+    for table in scope.tables { if present.contains(schema_of(table.name)) { targets.push(table.name.clone()) } }
+    let others: Vec<Vec<u8>> = []
+    for (name, _) in schema_sequences(mut e, tx)? {
+        if !present.contains(schema_of(name)) { continue }
+        for key in [catalog.sequence_key(name)?, catalog.table_key(name)?, catalog.relation_oid(name)?] { others.push(key.clone()) }
+    }
+    for (key, domain) in schema_domains(mut e, tx)? { if present.contains(domain.schema) { others.push(key.clone()) } }
+    if !cascade && (!targets.is_empty() || !others.is_empty()) { fail Diagnostic { code: "2BP01" } }
+    remove_tables(mut e, tx, scope, targets)?
+    for key in others { put(mut e, tx, key, .None)? }
+    if e.get(tx, catalog.authorization_key())?.is_some() {
+        let state = catalog.authorization(locked(mut e, tx, catalog.authorization_key())?)?
+        for item in std.mem.replace(mut state.grants, []) { if !item.schema || !present.contains(item.object) { state.grants.push(item.clone()) } }
+        store_authorization(mut e, tx, state)?
+    }
+    for name in present { put(mut e, tx, catalog.schema_key(name)?, .None)? }
+    skipped
+}
+
+priv fn schema_sequences(mut e: transactions.Engine, tx: u64) -> Vec<(str, Vec<u8>)> fails { catalog.Error, transactions.Error, branches.Error } {
+    let result: Vec<(str, Vec<u8>)> = []
+    let range = catalog.sequences()
+    for entry in e.scan(tx, range.lower, range.upper)? {
+        let .Some(bytes) = entry.value else { fail catalog.Error.Corrupt }
+        result.push((catalog.sequence_name(entry.key)?, bytes.clone()))
+    }
+    result
+}
+
+priv fn schema_domains(mut e: transactions.Engine, tx: u64) -> Vec<(Vec<u8>, Domain)> fails { catalog.Error, transactions.Error, branches.Error } {
+    let result: Vec<(Vec<u8>, Domain)> = []
+    let range = catalog.domains()
+    for entry in e.scan(tx, range.lower, range.upper)? {
+        let .Some(bytes) = entry.value else { fail catalog.Error.Corrupt }
+        result.push((entry.key.clone(), named_domain(bytes)?))
+    }
+    result
+}
+
+priv fn rename_relation(mut e: transactions.Engine, s: Session, scope: RelationScope, to: str, temporary: bool)
+    needs { Pglz, std.sys.Clock } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    let tx = s.tx
+    let tables: Map<str, str> = Map.new()
+    let indexes: Map<str, str> = Map.new()
+    // The first lock is the table itself or the owner of the index.
+    let owner = named_table(scope.tables, scope.locks[0]) ?? fail catalog.Error.Corrupt
+    let _ = row_access(mut e, s, owner, "owner", false, false, 0)?
+    let whole = scope.locks.len() == 1 || named_table(scope.tables, scope.locks[1]).is_some()
+    let old = if whole { owner.name.clone() } else { scope.locks[1].clone() }
+    let name = relation_name(schema_of(old), to)
+    let key = catalog.table_key(name)?
+    lock_name(mut e, tx, key, whole)?
+    if whole {
+        if !temporary && e.get(tx, catalog.domain_key(name)?)?.is_some() { fail Diagnostic { code: "42710" } }
+        tables.insert(old, name)
+    } else {
+        for item in table_indexes(mut e, tx, owner)? {
+            if item.index.name == old && (item.primary || item.index.constraint_oid != 0) && has_constraint(owner, to) { fail Diagnostic { code: "42710" } }
+        }
+        indexes.insert(old, name)
+    }
+    move_relations(mut e, tx, scope.tables, tables, indexes)?
+}
+
+// Constraints that share a table's namespace but own no relation.
+priv fn has_constraint(table: catalog.Table, name: str) -> bool {
+    for rule in table.checks { if rule.name == name { return true } }
+    (table.reference is .Some(fk) && fk.name == name) || not_null_names(table).contains(name)
+}
+
+// The effective name of each NOT NULL constraint, or an empty string.
+priv fn not_null_names(table: catalog.Table) -> Vec<str> {
+    let used: Set<str> = Set.new()
+    let result: Vec<str> = []
+    for field in table.columns {
+        result.push(if !field.required { "" } else if !field.not_null_name.is_empty() { field.not_null_name.clone() }
+            else { not_null_name(local_name(table.name), field.name, mut used) })
+    }
+    result
+}
+
+priv fn rename_schema(mut e: transactions.Engine, s: Session, scope: RelationScope, old: str, new: str)
+    needs { Pglz, std.sys.Clock } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    let tx = s.tx
+    if current_user(s) != login_name(s) { fail Diagnostic { code: "42501" } }
+    if old == "public" || old == "pg_catalog" || old == "information_schema" { fail Diagnostic { code: "0A000" } }
+    let prior = catalog.schema_key(old)?
+    let next = catalog.schema_key(new)?
+    if e.get(tx, prior)?.is_none() { fail Diagnostic { code: "3F000" } }
+    if new == "information_schema" || schema_exists(mut e, tx, new)? { fail Diagnostic { code: "42P06" } }
+    if new.starts_with("pg_") { fail Diagnostic { code: "42939" } }
+    let .Some(oid) = locked(mut e, tx, prior)? else { fail Diagnostic { code: "3F000" } }
+    if locked(mut e, tx, next)?.is_some() { fail Diagnostic { code: "23505", schema: "pg_catalog", table: "pg_namespace", constraint: "pg_namespace_nspname_index" } }
+    let tables: Map<str, str> = Map.new()
+    let indexes: Map<str, str> = Map.new()
+    for table in scope.tables {
+        if schema_of(table.name) != old { continue }
+        tables.insert(table.name.clone(), relation_name(new, local_name(table.name)))
+        for item in table_indexes(mut e, tx, table)? { indexes.insert(item.index.name.clone(), relation_name(new, local_name(item.index.name))) }
+    }
+    move_relations(mut e, tx, scope.tables, tables, indexes)?
+    for (name, bytes) in schema_sequences(mut e, tx)? {
+        if schema_of(name) != old { continue }
+        let moved = relation_name(new, local_name(name))
+        move_entry(mut e, tx, catalog.sequence_key(name)?, catalog.sequence_key(moved)?, bytes)?
+        move_name(mut e, tx, name, moved)?
+    }
+    for (key, domain) in schema_domains(mut e, tx)? {
+        if domain.schema != old { continue }
+        let moved = domain.clone()
+        moved.schema = new.clone()
+        move_entry(mut e, tx, key, catalog.domain_key(relation_name(new, domain.name))?, std.bytes.of_str(std.json.encode(moved)))?
+    }
+    let state = catalog.authorization(locked(mut e, tx, catalog.authorization_key())?)?
+    let changed = false
+    for item in mut state.grants { if item.schema && item.object == old { item.object = new.clone(); changed = true } }
+    if changed { store_authorization(mut e, tx, state)? }
+    move_entry(mut e, tx, prior, next, oid)?
+}
+
+priv fn move_entry(mut e: transactions.Engine, tx: u64, old: Vec<u8>, new: Vec<u8>, bytes: Vec<u8>) fails { transactions.Error, branches.Error } {
+    put(mut e, tx, old, .None)?
+    put(mut e, tx, new, .Some(bytes.clone()))?
+}
+
+// The namespace reservation and the OID of an index or sequence.
+priv fn move_name(mut e: transactions.Engine, tx: u64, old: str, new: str) fails { catalog.Error, transactions.Error, branches.Error } {
+    let .Some(oid) = e.get(tx, catalog.relation_oid(old)?)? else { fail catalog.Error.Corrupt }
+    move_entry(mut e, tx, catalog.relation_oid(old)?, catalog.relation_oid(new)?, oid)?
+    move_entry(mut e, tx, catalog.table_key(old)?, catalog.table_key(new)?, [])?
+}
+
+// Every rename is this one operation with a different pair of maps. Object
+// IDs, row locators and counters keep their identity.
+priv fn move_relations(mut e: transactions.Engine, tx: u64, all: [catalog.Table], tables: Map<str, str>, indexes: Map<str, str>)
+    needs { Pglz, std.sys.Clock } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    for table in all {
+        let next = table.clone()
+        next.name = tables.get_cloned(table.name) ?? table.name.clone()
+        if !table.view.is_empty() { next.view = tables.get_cloned(table.view) ?? table.view.clone() }
+        if table.reference is .Some(fk) {
+            let moved = fk.clone()
+            moved.parent = tables.get_cloned(fk.parent) ?? fk.parent.clone()
+            next.reference = .Some(move moved)
+        }
+        let renamed = next.name != table.name
+        if renamed { settle_names(mut next, local_name(table.name), local_name(next.name))? }
+        let old_indexes: Vec<WriteIndex> = []
+        let new_indexes: Vec<WriteIndex> = []
+        if table.view.is_empty() {
+            for item in table_indexes(mut e, tx, table)? {
+                let target = indexes.get_cloned(item.index.name)
+                if !renamed && target.is_none() { continue }
+                let copy = item.clone()
+                copy.index.name = target ?? item.index.name.clone()
+                copy.index.predicate = requalify(item.index.predicate, local_name(table.name), local_name(next.name))?
+                old_indexes.push(item.clone())
+                new_indexes.push(move copy)
+            }
+        }
+        if !renamed && old_indexes.is_empty() {
+            if next != table { put(mut e, tx, catalog.table_key(table.name)?, .Some(catalog.encode(next)?))? }
+            continue
+        }
+        // A view stores no rows. Reading it would return those of its source.
+        let rows: Vec<Record> = if table.view.is_empty() { records(mut e, tx, table, .All, .Heap)? } else { [] }
+        for row in rows {
+            check_time(e.deadline())?
+            index_row(mut e, tx, table, old_indexes, row, false, .None)?
+            if renamed { put(mut e, tx, catalog.heap(table.name, row.id)?, .None)? }
+        }
+        for i in 0..old_indexes.len() {
+            let before = old_indexes[i].index
+            let after = new_indexes[i].index
+            if before.name != after.name { move_name(mut e, tx, before.name, after.name)? }
+            if old_indexes[i].primary { move_entry(mut e, tx, catalog.primary_name(table.name)?, catalog.primary_name(next.name)?, std.bytes.of_str(after.name))? }
+            else {
+                put(mut e, tx, catalog.definition(table.name, before.name)?, .None)?
+                store_index(mut e, tx, next.name, after)?
+            }
+        }
+        if renamed {
+            let .Some(oid) = e.get(tx, catalog.relation_oid(table.name)?)? else { fail catalog.Error.Corrupt }
+            move_entry(mut e, tx, catalog.relation_oid(table.name)?, catalog.relation_oid(next.name)?, oid)?
+            put(mut e, tx, catalog.table_key(table.name)?, .None)?
+            if e.get(tx, catalog.referenced(table.name)?)? is .Some(mark) { move_entry(mut e, tx, catalog.referenced(table.name)?, catalog.referenced(next.name)?, mark)? }
+            move_authorization(mut e, tx, table, next)?
+        }
+        put(mut e, tx, catalog.table_key(next.name)?, .Some(catalog.encode(next)?))?
+        for row in rows {
+            if renamed { put(mut e, tx, catalog.heap(next.name, row.id)?, .Some(catalog.encode_row(next, row.values)?))? }
+            index_row(mut e, tx, next, new_indexes, row, true, .None)?
+        }
+    }
+}
+
+// PostgreSQL keeps generated constraint and sequence names after a rename,
+// and stored expressions follow the table.
+priv fn settle_names(mut table: catalog.Table, old: str, new: str) fails { Diagnostic } {
+    let prior = table.clone()
+    prior.name = name_part(old)
+    let names = not_null_names(prior)
+    for i in 0..table.columns.len() {
+        let field = table.columns[i].clone()
+        if field.required { field.not_null_name = names[i].clone() }
+        if field.serial || !field.identity.is_empty() { field.sequence = sequence_label(prior, i) }
+        field.generated = requalify(field.generated, old, new)?
+        table.columns[i] = move field
+    }
+    for i in 0..table.checks.len() { table.checks[i].raw = requalify(table.checks[i].raw, old, new)? }
+}
+
+// The name of the sequence that a serial or identity column owns.
+priv fn sequence_label(table: catalog.Table, pos: u64) -> str {
+    let field = table.columns[pos]
+    if field.sequence.is_empty() { constraint_name(local_name(table.name), field.name, "_seq") } else { field.sequence.clone() }
+}
+
+priv fn move_authorization(mut e: transactions.Engine, tx: u64, old: catalog.Table, new: catalog.Table)
+    fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    if e.get(tx, catalog.authorization_key())?.is_none() { return }
+    let state = catalog.authorization(locked(mut e, tx, catalog.authorization_key())?)?
+    for item in mut state.tables {
+        if item.table != old.name { continue }
+        item.table = new.name.clone()
+        for rule in mut item.policies {
+            rule.predicate = requalify(rule.predicate, local_name(old.name), local_name(new.name))?
+            rule.check = requalify(rule.check, local_name(old.name), local_name(new.name))?
+        }
+    }
+    for item in mut state.grants { if !item.schema && item.object == old.name { item.object = new.name.clone() } }
+    store_authorization(mut e, tx, state)?
+}
+
+// A stored expression can qualify its columns with the table's name.
+priv fn requalify(raw: str, old: str, new: str) -> str fails { Diagnostic } {
+    if raw.is_empty() || old == new { return raw.clone() }
+    let .Ok(node) = try std.json.Value.parse(raw) else { fail Diagnostic { code: "XX000" } }
+    std.json.encode(requalified(node, old, new))
+}
+
+priv fn requalified(node: std.json.Value, old: str, new: str) -> std.json.Value {
+    if node is .List { items } {
+        let result: Vec<std.json.Value> = []
+        for i in 0..items.len() { result.push(requalified(items.get(i), old, new)) }
+        return array(move result)
+    }
+    let .Object { keys, values } = node else { return node.clone() }
+    let names = keys.clone()
+    let cells = std.buf.new<std.json.Value>()
+    for i in 0..keys.len() {
+        let value = requalified(values.get(i), old, new)
+        // The table is the last component before the column.
+        if keys.get(i) == "ColumnRef" && (try value.get("fields")) is .Ok(parts) && parts.len() >= 2 {
+            let path: Vec<std.json.Value> = []
+            for j in 0..parts.len() {
+                let part = parts.at(j) ?? std.json.Value.Null
+                let named = j + 2 == parts.len() && (try { attribute(part.get("String")?, "sval")? }) == .Ok(old.clone())
+                path.push(if named { std.json.Value.parse("{\"String\":{\"sval\":${std.json.encode(new)}}}") ?? part.clone() } else { part.clone() })
+            }
+            value = json_replace(value, ["fields"], array(move path), true) ?? value
+        }
+        cells.push(move value)
+    }
+    .Object { keys: names, values: cells }
+}

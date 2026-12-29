@@ -17,7 +17,7 @@ pub struct Diagnostic {
 }
 
 @derive(Eq, Show)
-pub enum TransactionWarning { NoTransaction, AlreadyInTransaction, LocalOutside, SchemaExists(str), RelationExists(str) }
+pub enum TransactionWarning { NoTransaction, AlreadyInTransaction, LocalOutside, SchemaExists(str), RelationExists(str), Skipped }
 
 @derive(Eq, Show)
 pub enum Output {
@@ -26,6 +26,9 @@ pub enum Output {
     Command(str)
     SetApplicationName(Option<str>)
     Rows { tag: str, fields: Vec<Field>, rows: Vec<Vec<Option<str>>>, path: Path, settings: Vec<SettingChange> = [] }
+    // The statement waits for the client's stream, or already has its own.
+    CopyIn { binary: bool, width: u64 }
+    CopyOut { tag: str, binary: bool, width: u64, data: Vec<Vec<u8>> }
     // Parse and Bind can succeed even when no RowDescription can be formed.
     WideReturning(ReturningType)
     Failure(Diagnostic)
@@ -42,6 +45,8 @@ pub struct Reply {
     // Rows sent before the final ErrorResponse never carry a completion tag.
     prefix: Option<RowPrefix> = .None,
     results: Vec<Output>, state: State, waiting: bool = false, suspended: bool = false,
+    // A waiting reply whose session needs CopyData instead of a lock.
+    copying: bool = false,
     // Only admitted Describe portal and Execute row replies carry formats.
     formats: Vec<u16> = [],
     // A Describe statement prefix, including Some([]) for zero parameters.
@@ -92,6 +97,8 @@ priv struct Pending {
     // A final implicit statement can wait at commit after its writes.
     completing: Option<Output> = .None,
     syncing: bool = false,
+    // COPY FROM STDIN first collects its input without a statement open.
+    receiving: bool = false, input: Option<Vec<u8>> = .None,
 }
 
 priv struct Prepared { path: Vec<str> = [], dependencies: Vec<(str,Vec<u8>)> = [], batch: Pending, description: Output }
@@ -159,6 +166,13 @@ pub fn Session.for_work(branch: u64, work: transactions.WorkId) -> Session {
     s
 }
 
+// The administrator can change or clear the limits at any time, so every
+// statement asks again.
+priv fn limited(e: transactions.Engine, s: Session) -> bool fails { transactions.Error } {
+    let .Some(work) = s.work else { return false }
+    transactions.has_limit(e.work_usage(work)?.limits)
+}
+
 // Resolve an authorized target once at startup. This pin belongs to the
 // connection, including between transactions. Disconnect releases it.
 pub fn Session.historical(mut e: transactions.Engine, now: u64, view: branches.View) -> Session
@@ -204,8 +218,8 @@ pub fn application_identifier(name: str) -> str {
 }
 
 priv fn reply(s: Session, move results: Vec<Output>) -> Reply {
-    .{ results, state: s.state, waiting: s.pending.is_some(), application_name: s.application_name(), interval_style: s.interval_style(),
-        date_style: date_style(s), time_zone: session_zone(s) }
+    .{ results, state: s.state, waiting: s.pending.is_some(), copying: s.copying(), application_name: s.application_name(),
+        interval_style: s.interval_style(), date_style: date_style(s), time_zone: session_zone(s) }
 }
 
 // Only the admission layer supplies this identity. Keep it across transaction
@@ -243,7 +257,10 @@ priv fn statement_rights(stmt: parser.Statement, locking: bool) -> u64 {
         // A temporary table belongs to the session but still allocates OIDs.
         .Create { temporary: true, .. } => branches.WRITE,
         .Create { .. } | .Add { .. } | .Index { .. } | .Drop(_) | .AlterColumn { .. } |
-        .AddReference { .. } | .CreateSchema { .. } | .ChangeDomain(_, _) => branches.SCHEMA,
+        .AddReference { .. } | .CreateSchema { .. } | .ChangeDomain(_, _) | .Rename { .. } | .RenameSchema(_, _) | .DropSchema { .. } => branches.SCHEMA,
+        .Truncate { .. } | .Copy { from: true, .. } => branches.WRITE,
+        .Copy { query: .Some(query), .. } if parser.has_modifying_cte(query) => branches.WRITE | branches.READ,
+        .Copy { .. } => branches.READ,
         // Roles, privileges and policies govern other principals.
         .AuthorizationChange(_) => branches.SCHEMA | branches.MANAGE,
         .Insert { returning, conflict, source, .. } => {
@@ -254,6 +271,10 @@ priv fn statement_rights(stmt: parser.Statement, locking: bool) -> u64 {
         .Set { .. } | .Show(_) | .ResetAll | .DiscardAll | .Deallocate(_) | .CloseCursor(_) | .AdvisoryCalls(_) |
         .ConnectionValues(_) | .Unsupported => 0,
     }
+}
+
+priv fn changes_relations(stmt: parser.Statement) -> bool {
+    stmt is .Rename { .. } || stmt is .RenameSchema(_, _) || stmt is .DropSchema { .. } || stmt is .Truncate { .. }
 }
 
 // Wire clients include source identities even for empty result sets.
@@ -650,7 +671,7 @@ priv fn submit(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, s
     let catalog_inputs = !statements.is_empty() && statements[0].statement is .Catalog(_)
     if !statements.is_empty() {
         for oid in types {
-            if oid == 21 || oid == 1043 || oid == 16 || custom_wire(oid) || oid == 2950 || oid == 3802 || array_element(oid) != 0 || (catalog_inputs && (oid == 26 || oid == 2205)) { continue }
+            if oid == 21 || oid == 1043 || oid == 16 || custom_wire(oid) || oid == 2950 || oid == 3802 || catalog.element_type(oid.to_u64()) != 0 || (catalog_inputs && (oid == 26 || oid == 2205)) { continue }
             if oid != 0 && oid != 17 && oid != 19 && oid != 20 && oid != 23 && oid != 25 { return s.protocol_error(mut e, "0A000")? }
         }
     }
@@ -1038,7 +1059,8 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
         // Utility commands enter execution directly. DML still has to
         // resolve its operands before replacing the unnamed portal.
         let command_started = stmt is .CopyFile { .. } || stmt is .ChangeDomain(_,_) || stmt is .AuthorizationChange(_) || located.savepoint.is_some() || stmt is .CreateSchema { .. } || stmt is .Create { .. } || stmt is .Add { .. } || stmt is .AlterColumn { .. } ||
-            stmt is .Index { .. } || stmt is .Drop(_) || stmt is .Maintenance(_) || stmt is .Deallocate(_) || stmt is .AddReference { .. } || stmt is .Constraints(_)
+            stmt is .Index { .. } || stmt is .Drop(_) || stmt is .Maintenance(_) || stmt is .Deallocate(_) || stmt is .AddReference { .. } || stmt is .Constraints(_) ||
+            changes_relations(stmt)
         // Simple Query replaces the unnamed portal before a utility
         // command checks whether the relation is still in use.
         if batch.phase == .Simple && command_started { drop_portal(mut s, mut e)? }
@@ -1167,27 +1189,43 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
                 if !same_result(prepared.description, result) { fail Diagnostic { code: "0A000" } }
                 e.end_statement(s.tx)?
                 .Some(result)
-            } else if s.read_only && !(stmt is .CopyFile { input: false, .. }) && !private_dml(e, s, stmt, batch.phase, batch.temporary)? && (locking || !(stmt is .JoinRows(_) || stmt is .Select { .. } || stmt is .ObjectIds(_) || stmt is .Catalog(_) || stmt is .ConnectionValues(_) || stmt is .Unsupported)) {
+            } else if s.read_only && !(stmt is .CopyFile { input: false, .. }) && !private_dml(e, s, stmt, batch.phase, batch.temporary)? && (locking || !(stmt is .Copy { from: false, .. } || stmt is .JoinRows(_) || stmt is .Select { .. } || stmt is .ObjectIds(_) || stmt is .Catalog(_) || stmt is .ConnectionValues(_) || stmt is .Unsupported)) {
                 if !historical && batch.phase == .Simple { fail Diagnostic { code: "25006" } }
                 .Some(read_only_command(mut e, s.tx, now, stmt, located.at, s.origins, batch.phase, mut batch.params, mut command_started)?)
             } else if stmt is .AuthorizationChange(change) {
                 change_authorization(mut e, s, now, change)?
             } else if stmt is .ChangeDomain(create, node) {
                 if current_user(s) != "postgres" { fail Diagnostic { code: "42501" } }
-                .Some(change_domain(mut e,s,now,create,node)?)
+                change_domain(mut e,s,now,create,node)?
             } else if stmt is .CreateSchema { name, missing_ok } {
                 if current_user(s) != login_name(s) { fail Diagnostic { code: "42501" } }
                 .Some(create_schema(mut e, s, now, name, missing_ok, mut results)?)
             } else if stmt is .Drop(cmd) {
                 drop_objects(mut e, s, now, cmd, mut batch.dropping)?
+            } else if stmt is .Copy { query: .Some(query), options, .. } {
+                let format = copy_format(options, false)?
+                batch.fetch.limit = 0
+                batch.fetch.formats = if format.kind == .Binary { [1] } else { [] }
+                let refs = References { mode: s.settings.refs.mode }
+                let result = execute_one(mut e, s, now, .Catalog(query.clone()), located.at, .None, .Simple, "",
+                    mut batch.binding, mut batch.temporary, mut batch.params, mut batch.fetch, mut command_started, mut refs, mut results)?
+                for event in move refs.pending { s.settings.refs.pending.push(move event) }
+                if move result is .Some(rows) { .Some(copy_output(format, move rows)?) } else { .None }
+            } else if changes_relations(stmt) {
+                change_relations(mut e, s, now, stmt, mut results)?
             } else {
                 if located.shadow is .Some((name, _)) && batch.phase != .Execute {
                     batch.temporary = e.temporary_exists(s.tx, catalog.table_key(name)?)?
                 }
                 let resolved = if batch.temporary && located.shadow is .Some((_, ordinary)) { ordinary } else { stmt }
+                if stmt is .Copy { .. } {
+                    batch.fetch.limit = 0
+                    batch.fetch.formats = []
+                    batch.fetch.input = std.mem.replace(mut batch.input, .None)
+                }
                 // Append events only once the entire statement has succeeded.
                 let refs = References { mode: s.settings.refs.mode }
-                let result = execute_one(mut e, s, now, resolved, located.at, batch.path, batch.phase, batch.portal,
+                let result = execute_one(mut e, s, now, resolved, located.at, batch.path, if stmt is .Copy { .. } { .Simple } else { batch.phase }, batch.portal,
                     mut batch.binding, mut batch.temporary, mut batch.params, mut batch.fetch, mut command_started, mut refs, mut results)?
                 for event in move refs.pending { s.settings.refs.pending.push(move event) }
                 result
@@ -1224,10 +1262,20 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
         }
         let .Some(output) = answer else {
             batch.at = i
+            // A retry after a lock wait decodes the same input again.
+            batch.input = std.mem.replace(mut batch.fetch.input, .None)
             s.pending = .Some(batch.clone())
             return
         }
         if output is .Failure(_) { results.push(output); break }
+        if output is .CopyIn { .. } {
+            results.push(output)
+            batch.at = i
+            batch.receiving = true
+            s.pending = .Some(batch.clone())
+            return
+        }
+        batch.fetch.input = .None
         if !analyzing(batch.phase) && output is .Rows { .. } {
             output = match try format_page(s, move output, batch.fetch.formats) {
                 .Ok(page) => page,

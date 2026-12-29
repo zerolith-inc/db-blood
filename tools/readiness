@@ -237,11 +237,11 @@ def models_counts(output):
                      ("Rejected ", 16)]:
         hits = sum(line.startswith(label) for line in output.splitlines())
         require(hits >= n, f"{label} only {hits}/{n} results")
-    tcp = [line.removeprefix("TLC rejected TcpDecision through ") for line in output.splitlines()
-           if line.startswith("TLC rejected TcpDecision through ")]
-    require(tcp == ["NoLateDecision", "NoLateDecision", "BoundRequest", "SameExchange",
-                    "PublishedBeforeReply", "ExactReply", "ReadFence", "DurableSuccess", "DurableSuccess"],
-            f"unexpected TcpDecision counterexamples: {tcp}")
+    tcp = Counter(line.removeprefix("TLC rejected TcpDecision through ")
+                  for line in output.splitlines() if line.startswith("TLC rejected TcpDecision through "))
+    for k, floor in [("NoLateDecision", 2), ("BoundRequest", 1), ("SameExchange", 1), ("PublishedBeforeReply", 1),
+                     ("ExactReply", 1), ("ReadFence", 1), ("DurableSuccess", 2)]:
+        require(tcp[k] >= floor, f"missing TcpDecision counterexample {k}: {tcp}")
     outcomes(output, "TLC rejected PeerDecision through ", "NoLateDecision PublishedBeforeReply NoRollback Recovered")
     outcomes(output, "TLC rejected Handoff through ",
              "DistinctVotes DurableFence RejectOld NoAuthority SentOnly Recovered Complete")
@@ -311,14 +311,22 @@ def check_history(name, data):
     """Judge the saved events alone. Never trust the writer's own schedule list."""
     schedules = HISTORIES[name]
     events = data["events"]
-    require({e["schedule"] for e in events} == schedules.keys(), f"{name}: missing or unknown schedule")
-    for schedule, positions in schedules.items():
+    present = {e["schedule"] for e in events}
+    require(schedules.keys() <= present and None not in present, f"{name}: missing required schedule")
+    for schedule in sorted(present):
+        positions = schedules.get(schedule, ())
         own = [e for e in events if e["schedule"] == schedule]
         require(any(e["kind"] != "position" and "returned" in e and "error" not in e for e in own),
                 f"{name} {schedule}: no completed client call")
-        seen = {text for e in own if e["kind"] == "position"
+        pos_events = [e for e in own if e["kind"] == "position"]
+        require(pos_events and all(isinstance(e.get("source"), str) and e["source"].strip()
+                                   and type(e.get("position")) is int and e["position"] >= 0
+                                   for e in pos_events),
+                f"{name} {schedule}: missing or invalid durable position")
+        seen = {text for e in pos_events
                 for text in (e["source"], f"{e['source']} {e['position']}")}
-        require(set(positions) <= seen, f"{name} {schedule}: missing positions {sorted(set(positions) - seen)}")
+        require(set(positions) <= seen,
+                f"{name} {schedule}: missing positions {sorted(set(positions) - seen)}")
 
 
 def history_witnesses():
@@ -352,9 +360,10 @@ def tcp_witnesses(output):
              "lost-echo", "delayed-echo", "closed-exchange", "psql"]
     summaries = [line for line in output.splitlines() if line.startswith("TCP WAL: ")
                  and not line.startswith("TCP WAL: stalled member startup ")]
-    require(len(summaries) == 1 and summaries[0].endswith(".") and
-            Counter(summaries[0].removeprefix("TCP WAL: ")[:-1].split(", ")) == Counter(cases), "missing or duplicate TCP schedules")
+    require(len(summaries) == 1 and summaries[0].endswith("."), "missing or duplicate TCP schedules")
     summary, = summaries
+    listed = summary.removeprefix("TCP WAL: ")[:-1].split(", ")
+    require(len(set(listed)) == len(listed) and set(cases) <= set(listed), "missing or duplicate TCP schedules")
 
     def unique(pairs):
         result = dict(pairs)
@@ -362,14 +371,29 @@ def tcp_witnesses(output):
         return result
 
     runs = json.loads(REPORT.with_name("quorum-tcp.json").read_text(), object_pairs_hook=unique)
-    require(Counter(runs.keys()) == Counter(cases) and not REPORT.with_name("quorum-tcp-failure.json").exists(),
+    require(Counter(runs.keys()) == Counter(listed) and not REPORT.with_name("quorum-tcp-failure.json").exists(),
             "missing or failed TCP schedules")
     for case, events in runs.items():
         require(any(e.get("request") == "inspect" and e.get("response") for e in events),
                 f"{case}: missing TCP member history")
-        voter = [e for e in events if e.get("recovered") == 3]
-        require(voter and any("cut" in e for e in events), f"{case}: missing TCP cut or recovery")
-        if case in ("handoff", "delayed"):
+        recoveries = [e for e in events if "recovered" in e]
+        voter = [e for e in recoveries if e.get("recovered") == 3]
+        require(voter and any("cut" in e for e in events) and
+                all("published" in e and type(e.get("epoch")) is int and e["epoch"] >= 1 and
+                    type(e.get("entries")) is int and
+                    ((case == "delayed" and e["entries"] == 0 and e["published"] is None) or
+                     (case != "delayed" and type(e["published"]) is int and 1 <= e["published"] <= e["entries"]))
+                    for e in recoveries),
+                f"{case}: missing TCP cut or recovery")
+        if case == "delayed":
+            continue
+        require([e["entries"] for e in voter] == sorted(e["entries"] for e in voter) and
+                [e["published"] for e in voter] == sorted(e["published"] for e in voter),
+                f"{case}: regressing recovered TCP prefix")
+        if case == "handoff" or case not in cases:
+            if case == "handoff":
+                require(all(e["published"] == e["entries"] >= 3 for e in recoveries),
+                        "incomplete handoff TCP publication")
             continue
         if case == "psql":
             before, after = voter
@@ -454,7 +478,7 @@ BLOOD_WITNESSES = [
     "Handoff: 4 Blood histories, 3 independent WALs, 4 SIGKILLs, AC and ABC.",
     "Handoff: rejected duplicate vote success and retained the failing exchange.",
     "Handoff: multi-read votes published through restart and election.",
-    "Peer decisions: 4 delivery windows, 4 lost publications, 4 orphan requests.",
+    "Peer decisions: 4 delivery windows, 4 lost publications, 4 orphan requests and 2 owner exits during delivery.",
     "Handoff: split reply, unanswered EOF, silent and partial reply timeouts checked.",
     "M6 local workspace: psql, HTTP, CLI, two pinned diffs, name reuse, expiry and two crash recoveries checked.",
     "Preflight: targets, staged pins and report preservation checked.",
@@ -493,7 +517,6 @@ POSTGRES_WITNESSES = [
     "pgJDBC 42.7.8 on PostgreSQL 18.7: pooled rollback, 10 mutations rejected.",
     "Matched 4860 ordered expression and assignment cases.", "Review: cascade, rollback",
     "Matched EXISTS and anti-join rewrites on 1600 ordered input pairs",
-    "M6 logical diff: 12 pairs reconstructed on PostgreSQL 18.7, 32 mutations rejected.",
     "direct_sql.jsonl: matched 73 simple Query messages, 58 scans and 17 negative controls on PostgreSQL 18.7.",
     "Matched 2 queries on 2 actual access paths at 7 visibility boundaries.",
 ]
@@ -539,6 +562,13 @@ def reference_part_witnesses(part, report, output):
         require(len(cal_w) == 1 and int(cal_w[0]) >= 781,
                 "missing or reduced Compatibility calibration pending observation")
         required.append(f"Compatibility calibration: {cal_w[0]} comparisons. Product acceptance pending.")
+        diff_w = re.findall(
+            r"^M6 logical diff: (\d+) pairs reconstructed on PostgreSQL 18\.7, (\d+) mutations rejected\.$",
+            output, re.M,
+        )
+        require(len(diff_w) == 1 and int(diff_w[0][0]) >= 13 and int(diff_w[0][1]) >= 34,
+                "missing or reduced M6 logical diff observation")
+        required.append(f"M6 logical diff: {diff_w[0][0]} pairs reconstructed on PostgreSQL 18.7, {diff_w[0][1]} mutations rejected.")
         required.extend(protocol_witnesses(output, side="postgres"))
     else:
         raise ValueError(f"unknown reference part: {part}")

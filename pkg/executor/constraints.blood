@@ -42,7 +42,7 @@ priv fn evaluate_column(table: catalog.Table, values: [keys.Value], expr: Scalar
 
 priv fn generate_columns(table: catalog.Table, mut values: Vec<keys.Value>) fails { Diagnostic } {
     for i in 0..table.columns.len() {
-        if table.columns[i].numeric is .Some(modifier) && values[i] is .Text(text) {
+        if table.columns[i].stored_oid == 0 && table.columns[i].numeric is .Some(modifier) && values[i] is .Text(text) {
             values[i] = .Text(decimal_cast(text, modifier, 0)?)
         }
     }
@@ -93,7 +93,7 @@ priv fn change_constraint(mut e: transactions.Engine, tx: u64, now: u64, mut tab
     name: str, action: parser.ColumnChange)
     needs { std.sys.Fs, commit.Events, std.sys.Clock }
     fails { Diagnostic, catalog.Error, transactions.Error, branches.Error, commit.Error, std.sys.IoError } {
-    if e.work_branch(tx)?.is_some() { fail Diagnostic { code: "0A000" } }
+    if e.work_limited(tx)? { fail Diagnostic { code: "0A000" } }
     let target = name.clone()
     if action is .AddRule(rule) {
         let oid = allocate_oids(mut e, tx, now, 1)?
@@ -111,10 +111,11 @@ priv fn change_constraint(mut e: transactions.Engine, tx: u64, now: u64, mut tab
         }
         if !rule.valid { return }
     }
+    let names = not_null_names(table)
     for i in 0..table.columns.len() {
-        if table.columns[i].not_null_name != target { continue }
-        if action is .DropRule {
-            if table.columns[i].primary || !table.columns[i].identity.is_empty() { fail Diagnostic { code: "42P16" } }
+        if names[i] != target || target.is_empty() { continue }
+        if action is .DropRule { .. } {
+            if table.columns[i].primary || table.primary_tail.contains(i) || !table.columns[i].identity.is_empty() { fail Diagnostic { code: "42P16" } }
             table.columns[i].required = false
             table.columns[i].not_null_name = ""
             table.columns[i].not_null_oid = 0
@@ -126,7 +127,7 @@ priv fn change_constraint(mut e: transactions.Engine, tx: u64, now: u64, mut tab
     }
     for i in 0..table.checks.len() {
         if table.checks[i].name != target { continue }
-        if action is .DropRule {
+        if action is .DropRule { .. } {
             for item in std.mem.replace(mut table.checks, []) {
                 if item.name != target { table.checks.push(item.clone()) }
             }
@@ -136,14 +137,88 @@ priv fn change_constraint(mut e: transactions.Engine, tx: u64, now: u64, mut tab
         }
         return
     }
-    fail Diagnostic { code: "42704" }
+    let .DropRule { missing_ok, cascade } = action else { fail Diagnostic { code: "42704" } }
+    if table.reference is .Some(fk) && fk.name == target { table.reference = .None; return }
+    for item in table_indexes(mut e, tx, table)? {
+        if local_name(item.index.name) != target || (!item.primary && item.index.constraint_oid == 0) { continue }
+        if item.primary { release_primary(mut e, tx, mut table, cascade)? }
+        remove_index(mut e, tx, table, item)?
+        return
+    }
+    if !missing_ok { fail Diagnostic { code: "42704" } }
+}
+
+// The columns keep their NOT NULL constraints. Every foreign key uses the
+// primary index of its parent and cannot outlive it.
+priv fn release_primary(mut e: transactions.Engine, tx: u64, mut table: catalog.Table, cascade: bool)
+    fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    let children = referencing_tables(mut e, tx, table.name)?
+    if !children.is_empty() && !cascade { fail Diagnostic { code: "2BP01" } }
+    for child in children {
+        let key = catalog.table_key(child.name)?
+        e.reference_lock(tx, key, .TableAccessExclusive)?
+        let .Some(bytes) = e.reference_value(tx, key)? else { continue }
+        let latest = catalog.decode(bytes)?
+        latest.reference = .None
+        put(mut e, tx, key, .Some(catalog.encode(latest)?))?
+    }
+    if e.get(tx, catalog.referenced(table.name)?)?.is_some() { put(mut e, tx, catalog.referenced(table.name)?, .None)? }
+    for i in 0..table.columns.len() { table.columns[i].primary = false; table.columns[i].primary_oid = 0 }
+    table.primary_tail = []
+}
+
+// ADD UNIQUE and ADD PRIMARY KEY build their index from the current rows,
+// exactly as if the constraint had existed when each one was written.
+priv fn add_key(mut e: transactions.Engine, tx: u64, now: u64, mut table: catalog.Table, key: parser.TableKey)
+    needs { Pglz, std.sys.Fs, commit.Events, std.sys.Clock }
+    fails { Diagnostic, catalog.Error, transactions.Error, branches.Error, commit.Error, std.sys.IoError } {
+    if e.work_limited(tx)? { fail Diagnostic { code: "0A000" } }
+    let first = column(table, key.column, key.position)?
+    let tail = key_tail(table, first, key.tail)?
+    if !key.name.is_empty() && has_constraint(table, key.name) { fail Diagnostic { code: "42710" } }
+    let rows = records(mut e, tx, table, .All, .Heap)?
+    let added: Vec<u64> = []
+    if key.primary {
+        for field in table.columns { if field.primary { fail Diagnostic { code: "42P16" } } }
+        let positions: Vec<u64> = [first]
+        for pos in tail { positions.push(pos) }
+        for pos in positions {
+            if table.columns[pos].required { continue }
+            table.columns[pos].required = true
+            for row in rows { check_required(table, pos, row.values[pos])? }
+            added.push(pos)
+        }
+        table.columns[first].primary = true
+        table.primary_tail = tail.clone()
+    }
+    // A statement reserves all of its object IDs in one range.
+    let oid = allocate_oids(mut e, tx, now, 2 + added.len())?
+    for i in 0..added.len() { table.columns[added[i]].not_null_oid = oid + 2 + i.to_u32() }
+    let unique: Option<catalog.Index> = if key.primary { .None } else { .Some(.{ name: "", column: first, tail: tail.clone(), unique: true,
+        nulls_equal: key.nulls_equal, deferrable: key.deferrable, deferred: key.deferred }) }
+    let name = reserve_constraint(mut e, tx, table, oid, first, .None, oid + 1, key.name, unique)?
+    if key.primary { table.columns[first].primary_oid = oid + 1 }
+    let index = unique ?? catalog.Index { name: "", column: first, tail }
+    index.name = name.clone()
+    index.constraint_oid = if key.primary { 0 } else { oid + 1 }
+    let item = WriteIndex { oid, index, primary: key.primary }
+    let seen: Set<Vec<u8>> = Set.new()
+    for row in rows {
+        check_time(e.deadline())?
+        // Deferral only starts with the next statement that writes.
+        if uniqueness_key(table, item, row)? is .Some(entry) && !seen.insert(entry) {
+            fail Diagnostic { code: "23505", schema: "public", table: table.name.clone(), constraint: name }
+        }
+        index_row(mut e, tx, table, [item.clone()], row, true, .None)?
+    }
+    put(mut e, tx, catalog.table_key(table.name)?, .Some(catalog.encode(table)?))?
 }
 
 // Store the value at ADD COLUMN time so a later SET DEFAULT cannot
 // retroactively change existing rows.
 priv fn populate_default(mut e: transactions.Engine, tx: u64, table: catalog.Table, params: Parameters)
     needs { std.sys.Clock } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
-    if e.work_branch(tx)?.is_some() { fail Diagnostic { code: "0A000" } }
+    if e.work_limited(tx)? { fail Diagnostic { code: "0A000" } }
     let pos = table.columns.len()-1
     for row in records(mut e, tx, table, .All, .Heap)? {
         let runtime = params.runtime.clone()

@@ -6,27 +6,20 @@ priv fn clear_group(mut e: transactions.Engine, tx: u64, group: keys.Group)
 }
 
 // The access-exclusive table lock covers the heap and its index definitions.
-// Remove name-keyed storage in this transaction so recreation starts empty.
 priv fn drop_table(mut e: transactions.Engine, tx: u64, table: catalog.Table) -> Output
     fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    if e.work_limited(tx)? { fail Diagnostic { code: "0A000" } }
+    if e.get(tx, catalog.referenced(table.name)?)?.is_some() && is_referenced(mut e, tx, table.name)? { fail Diagnostic { code: "2BP01" } }
+    remove_table(mut e, tx, table)?
+    .Command("DROP TABLE")
+}
+
+// Remove name-keyed storage in this transaction so recreation starts empty.
+priv fn remove_table(mut e: transactions.Engine, tx: u64, table: catalog.Table)
+    fails { catalog.Error, transactions.Error, branches.Error } {
     let name = table.name
-    if e.work_branch(tx)?.is_some() { fail Diagnostic { code: "0A000" } }
-    if e.get(tx, catalog.referenced(name)?)?.is_some() {
-        put(mut e, tx, catalog.referenced(name)?, .None)?
-    }
-    for item in table_indexes(mut e, tx, table)? {
-        let idx = item.index
-        if item.primary {
-            clear_group(mut e, tx, catalog.primary_group(name)?)?
-            put(mut e, tx, catalog.primary_name(name)?, .None)?
-        } else {
-            clear_group(mut e, tx, catalog.postings(name, idx.name, table.columns[idx.column].kind)?)?
-            if idx.unique { clear_group(mut e, tx, catalog.primary_group(idx.name)?)? }
-            put(mut e, tx, catalog.definition(name, idx.name)?, .None)?
-        }
-        put(mut e, tx, catalog.table_key(idx.name)?, .None)?
-        put(mut e, tx, catalog.relation_oid(idx.name)?, .None)?
-    }
+    if e.get(tx, catalog.referenced(name)?)?.is_some() { put(mut e, tx, catalog.referenced(name)?, .None)? }
+    for item in table_indexes(mut e, tx, table)? { remove_index(mut e, tx, table, item)? }
     if e.get(tx, catalog.authorization_key())?.is_some() {
         let state = catalog.authorization(locked(mut e, tx, catalog.authorization_key())?)?
         for item in std.mem.replace(mut state.tables, []) {
@@ -40,7 +33,6 @@ priv fn drop_table(mut e: transactions.Engine, tx: u64, table: catalog.Table) ->
     clear_group(mut e, tx, catalog.heap_group(name)?)?
     put(mut e, tx, catalog.relation_oid(name)?, .None)?
     put(mut e, tx, catalog.table_key(name)?, .None)?
-    .Command("DROP TABLE")
 }
 
 // Stage private cleanup before installing the prospective session contents.
@@ -62,14 +54,7 @@ priv fn temporary_commit(mut e: transactions.Engine, tx: u64, now: u64)
                 put(mut e, tx, marker, .None)?
             } else {
                 clear_group(mut e, tx, catalog.heap_group(table.name)?)?
-                for item in table_indexes(mut e, tx, table)? {
-                    let idx = item.index
-                    if item.primary { clear_group(mut e, tx, catalog.primary_group(table.name)?)? }
-                    else {
-                        clear_group(mut e, tx, catalog.postings(table.name, idx.name, table.columns[idx.column].kind)?)?
-                        if idx.unique { clear_group(mut e, tx, catalog.primary_group(idx.name)?)? }
-                    }
-                }
+                for item in table_indexes(mut e, tx, table)? { clear_index(mut e, tx, table, item)? }
             }
         }
     } catch {
@@ -203,7 +188,7 @@ priv fn drop_dependents(mut e: transactions.Engine, s: Session, names: Vec<str>,
     }
 }
 
-priv fn remove_tables(mut e: transactions.Engine, s: Session, names: Vec<str>, temporary: bool, cascade: bool)
+priv fn remove_drop_tables(mut e: transactions.Engine, s: Session, names: Vec<str>, temporary: bool, cascade: bool)
     fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
     let tx = s.tx
     if !temporary { drop_dependents(mut e, s, names, cascade)? }
@@ -219,17 +204,16 @@ priv fn remove_tables(mut e: transactions.Engine, s: Session, names: Vec<str>, t
 priv fn drop_objects(mut e: transactions.Engine, s: Session, now: u64, cmd: parser.DropCommand, mut progress: DropProgress)
     -> Option<Output> needs { std.sys.Fs, commit.Events } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
     let tx = s.tx
-    let schema = cmd.tag == "DROP SCHEMA"
     let types = cmd.tag == "DROP TYPE" || cmd.tag == "DROP DOMAIN"
-    if (schema || types) && current_user(s) != "postgres" { fail Diagnostic { code: "42501" } }
-    if cmd.tag == "DROP SEQUENCE" && (current_user(s) != login_name(s) || s.work.is_some()) { fail Diagnostic { code: "42501" } }
+    if types && current_user(s) != "postgres" { fail Diagnostic { code: "42501" } }
+    if cmd.tag == "DROP SEQUENCE" && (current_user(s) != login_name(s) || limited(e, s)?) { fail Diagnostic { code: "42501" } }
     if !e.resume_write(tx)? {
-        if !schema && !types && !lock_drop_targets(mut e, s, now, cmd, mut progress)? { return .None }
+        if !types && !lock_drop_targets(mut e, s, now, cmd, mut progress)? { return .None }
         e.start_at(tx, now)?
     }
-    if schema || types {
-        if e.work_branch(tx)?.is_some() { fail Diagnostic { code: "0A000" } }
-        if schema { drop_schemas(mut e, s, cmd)? } else { drop_types(mut e, s, cmd)? }
+    if limited(e, s)? { fail Diagnostic { code: "0A000" } }
+    if types {
+        drop_types(mut e, s, cmd)?
     } else {
         // Shared writes can wait and replay. Private writes cannot wait.
         for temporary in [false, true] {
@@ -240,7 +224,7 @@ priv fn drop_objects(mut e: transactions.Engine, s: Session, now: u64, cmd: pars
                 for name in names { drop_index(mut e, s, name, temporary)? }
             } else if cmd.tag == "DROP SEQUENCE" {
                 for name in names { remove_sequence(mut e, tx, name)? }
-            } else { remove_tables(mut e, s, names, temporary, cmd.cascade)? }
+            } else { remove_drop_tables(mut e, s, names, temporary, cmd.cascade)? }
         }
     }
     e.end_statement(tx)?
@@ -274,61 +258,4 @@ priv fn drop_types(mut e: transactions.Engine, s: Session, cmd: parser.DropComma
         if !found && !cmd.missing_ok { fail Diagnostic { code: "42704" } }
     }
     for key in keys { put(mut e, tx, key, .None)? }
-}
-
-priv fn drop_schemas(mut e: transactions.Engine, s: Session, cmd: parser.DropCommand)
-    fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
-    let tx = s.tx
-    let spaces: Vec<str> = []
-    for (_, name) in cmd.targets {
-        if spaces.contains(name) { continue }
-        // The bootstrap namespaces have no removable catalog row.
-        if name == "public" || name == "information_schema" { fail Diagnostic { code: "0A000" } }
-        if name == "pg_catalog" { fail Diagnostic { code: "42501" } }
-        if locked(mut e, tx, catalog.schema_key(name)?)?.is_none() {
-            if cmd.missing_ok { continue }
-            fail Diagnostic { code: "3F000" }
-        }
-        spaces.push(name.clone())
-    }
-    if spaces.is_empty() { return }
-    let tables: Vec<str> = []
-    let relations = catalog.tables()
-    for entry in e.reference_rows(tx, relations.lower, relations.upper)? {
-        let bytes = entry.value ?? fail catalog.Error.Corrupt
-        if bytes.is_empty() { continue }
-        let table = catalog.decode(bytes)?
-        let (space, _) = relation_parts(table.name)
-        if !spaces.contains(space) { continue }
-        if !cmd.cascade { fail Diagnostic { code: "2BP01" } }
-        e.reference_lock(tx, entry.key, .TableAccessExclusive)?
-        tables.push(table.name.clone())
-    }
-    let sequences = catalog.sequences()
-    for entry in e.reference_rows(tx, sequences.lower, sequences.upper)? {
-        let name = catalog.sequence_name(entry.key)?
-        let (space, _) = relation_parts(name)
-        if !spaces.contains(space) { continue }
-        if !cmd.cascade { fail Diagnostic { code: "2BP01" } }
-        e.reference_lock(tx, catalog.table_key(name)?, .TableAccessExclusive)?
-        remove_sequence(mut e, tx, name)?
-    }
-    let domains = catalog.domains()
-    for entry in e.reference_rows(tx, domains.lower, domains.upper)? {
-        let bytes = entry.value ?? fail catalog.Error.Corrupt
-        let raw = std.text.from_utf8(bytes) ?? fail catalog.Error.Corrupt
-        let domain = std.json.decode<Domain>(raw) ?? fail catalog.Error.Corrupt
-        if !spaces.contains(domain.schema) { continue }
-        if !cmd.cascade { fail Diagnostic { code: "2BP01" } }
-        put(mut e, tx, entry.key, .None)?
-    }
-    remove_tables(mut e, s, tables, false, true)?
-    if e.get(tx, catalog.authorization_key())?.is_some() {
-        let state = catalog.authorization(locked(mut e, tx, catalog.authorization_key())?)?
-        for item in std.mem.replace(mut state.grants, []) {
-            if !item.schema || !spaces.contains(item.object) { state.grants.push(item.clone()) }
-        }
-        store_authorization(mut e, tx, state)?
-    }
-    for name in spaces { put(mut e, tx, catalog.schema_key(name)?, .None)? }
 }

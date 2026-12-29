@@ -477,15 +477,19 @@ def cancel_eof(cancel):
         raise AssertionError(("cancellation did not receive EOF", cancel.error_message))
 
 
+# Enough rows to observe a single INSERT while it runs.
+BATCH = 40000
+
+
 def synchronous_insert(proc, conn, suffix="", *, holder=None):
     # Wait for CPU time in the synchronous batch, not just wall time
     # since the send. A completed batch would not test this ordering.
-    sql = "INSERT INTO work VALUES " + ",".join(f"({i})" for i in range(3500)) + suffix
+    sql = "INSERT INTO work VALUES " + ",".join(f"({i})" for i in range(BATCH)) + suffix
     if holder is not None:
         # Force the long INSERT to run in the resumed suffix of one Query.
-        query(holder, "BEGIN; INSERT INTO work VALUES (3500)",
+        query(holder, f"BEGIN; INSERT INTO work VALUES ({BATCH})",
               [{"tag": "BEGIN"}, {"tag": "INSERT 0 1"}], "INTRANS")
-        sql = "BEGIN; INSERT INTO work VALUES (3500); " + sql + "; COMMIT"
+        sql = f"BEGIN; INSERT INTO work VALUES ({BATCH}); " + sql + "; COMMIT"
     stat = Path(f"/proc/{proc.pid}/stat")
     start = int(stat.read_text().split()[13])
     conn.pgconn.send_query(sql.encode())
@@ -542,7 +546,7 @@ def commit_clock(executable, root, resumed):
     with running(executable, data, port) as (proc, conn), ExitStack() as stack:
         query(conn, "CREATE TABLE work(i bigint PRIMARY KEY)", [{"tag": "CREATE TABLE"}])
         holder = None
-        tags = [{"tag": "INSERT 0 3500"}]
+        tags = [{"tag": f"INSERT 0 {BATCH}"}]
         if resumed:
             holder = stack.enter_context(closing(psycopg.connect(client["local_dsn"](HOST, port), autocommit=True)))
             tags = [{"tag": "INSERT 0 1"}, *tags, {"tag": "COMMIT"}]
@@ -568,7 +572,7 @@ def commit_clock(executable, root, resumed):
         stop(proc, conn, signal.SIGKILL)
 
     with running(executable, data, free_port()) as (_, conn):
-        count = 3501 if resumed else 3500
+        count = BATCH + 1 if resumed else BATCH
         query(conn, "SELECT * FROM work ORDER BY i", [
             {"tag": f"SELECT {count}", "fields": [["i", 20, -1]], "rows": [[str(i)] for i in range(count)]}])
         # One journal append has a 60-byte ZWL2 header, two lengths,
@@ -614,7 +618,7 @@ def cancel_after_sync(holder, waiter, observer, proc=None, *, deferred_reader=No
                 query(waiter, "BEGIN", [{"tag": "BEGIN"}], "INTRANS")
             limit.enter_context(free_descriptors(proc, 0 if full else 1))
             synchronous_insert(proc, waiter, "; ROLLBACK" if full else "")
-            expected = [{"tag": "INSERT 0 3500"}]
+            expected = [{"tag": f"INSERT 0 {BATCH}"}]
             if full:
                 expected.append({"tag": "ROLLBACK"})
         cancel = send_cancel(stack, waiter)
@@ -731,7 +735,7 @@ def cancel_at_release(executable, root, case, waiter_first):
         if case == "during":
             synchronous_insert(proc, holder, "; COMMIT")
             waiter.cancel_safe(timeout=5)
-            tags.insert(0, {"tag": "INSERT 0 3500"})
+            tags.insert(0, {"tag": f"INSERT 0 {BATCH}"})
         elif case in ("restore", "full"):
             # With one free descriptor the standby may already have
             # served the cancel. At zero the listener must actually defer.

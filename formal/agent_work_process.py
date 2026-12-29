@@ -658,9 +658,9 @@ def relational_reviews(exe, root):
             ["delete", "c", [11, 2], "c_parent_fkey"], ["delete", "c", [12, 2], "c_parent_fkey"],
             ["update", "g", [20, 11], [20, None], "g_child_fkey"], ["update", "d", [30, 2], [30, 1], "d_parent_fkey"]])))
         check(sorted(report["foreign_key_actions"], key=lambda a: a["table"]), [
-            dict(constraint="c_parent_fkey", table="c", action="CASCADE", rows=2),
-            dict(constraint="d_parent_fkey", table="d", action="SET DEFAULT", rows=1),
-            dict(constraint="g_child_fkey", table="g", action="SET NULL", rows=1)])
+            dict(constraint="c_parent_fkey", table="c", event="DELETE", action="CASCADE", rows=2),
+            dict(constraint="d_parent_fkey", table="d", event="DELETE", action="SET DEFAULT", rows=1),
+            dict(constraint="g_child_fkey", table="g", event="DELETE", action="SET NULL", rows=1)])
         check(sorted((c["table"], c["inserts"], c["updates"], c["deletes"]) for c in report["counts"]),
               [("c", 0, 0, 3), ("d", 0, 1, 0), ("g", 0, 1, 0), ("p", 0, 0, 1)])
         check(report["rows"], 6)
@@ -707,6 +707,35 @@ def relational_reviews(exe, root):
         for id, code in [(1, "three"), (3, "one")]:
             check(main.execute("SELECT id FROM p WHERE code=%s", (code,)).fetchall(), [(id,)])
             denied(main, f"INSERT INTO p VALUES (9,'{code}')", "23505")
+
+        # A moved key takes the target's rows along and never deletes them.
+        # Keys that change places move once, whatever order the edits had.
+        for statement in ["CREATE TABLE kp(id bigint PRIMARY KEY, v text)",
+                          "CREATE TABLE kc(id bigint PRIMARY KEY, p bigint REFERENCES kp(id) ON DELETE CASCADE ON UPDATE CASCADE)",
+                          "INSERT INTO kp VALUES (1,'a'),(2,'b'),(3,'c')", "INSERT INTO kc VALUES (10,1)"]:
+            main.execute(statement)
+        fork("moves")
+        on("moves", "UPDATE kp SET id=99 WHERE id=1", "UPDATE kp SET id=1 WHERE id=2", "UPDATE kp SET id=2 WHERE id=99",
+           "UPDATE kp SET id=5 WHERE id=3")
+        main.execute("INSERT INTO kc VALUES (11,1),(12,2),(13,3)")
+        report = review("moves", "ready")
+        check(report["foreign_key_actions"], [dict(constraint="kc_p_fkey", table="kc", event="UPDATE", action="CASCADE", rows=3)])
+        approve(report)
+        check(rows(main, "kp"), [(1, "b"), (2, "a"), (5, "c")])
+        check(rows(main, "kc"), [(10, 2), (11, 2), (12, 1), (13, 5)])
+        # The source still knows the row that it moved before the approval.
+        on("moves", "UPDATE kp SET id=6 WHERE id=5")
+        main.execute("INSERT INTO kc VALUES (14,5)")
+        approve(review("moves", "ready"))
+        check(main.execute("SELECT id FROM kc WHERE p=6 ORDER BY id").fetchall(), [(13,), (14,)])
+        # NO ACTION has nowhere to move the row.
+        main.execute("INSERT INTO n VALUES (41,3)")
+        fork("fixed")
+        on("fixed", "DELETE FROM n WHERE id=41", "DELETE FROM c WHERE parent=3", "DELETE FROM d WHERE parent=3", "UPDATE p SET id=33 WHERE id=3")
+        main.execute("INSERT INTO n VALUES (42,3)")
+        report = review("fixed", "blocked", [("foreign_key", "n", "n_parent_fkey")])
+        check([action["event"] for action in report["foreign_key_actions"]], ["UPDATE"])
+        main.execute("DELETE FROM n")
 
         # Definitions apply to rows the source never held.
         fork("rules")

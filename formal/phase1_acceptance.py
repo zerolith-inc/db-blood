@@ -48,6 +48,7 @@ SCRIPTS = {
     "agent_work/review_budget_origin_retention_tracking": "formal/agent_work_process.py",
     "agent_work/masking": "formal/workspace_protection_process.py",
     "tls/verify_full_scram": "formal/tls_process.py",
+    "transfer_cases": "formal/transfer_process.py",
     "sql_surface": "formal/postgres/surface_report.py",
 }
 

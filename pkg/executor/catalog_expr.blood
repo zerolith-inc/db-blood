@@ -66,9 +66,7 @@ priv fn catalog_expr(data: CatalogData, columns: [CatalogColumn], expr: std.json
     }
     if (try expr.get("ParamRef")) is .Ok(param) {
         let n = param.get("number")?.as_u64() ?? fail NotFound {}
-        let parameter = data.parameters.get_cloned(n) ?? fail NotFound {}
-        if parameter.field.oid != 1007 && array_element(parameter.field.oid.to_u32()) != 0 { fail NotFound {} }
-        return parameter
+        return data.parameters.get_cloned(n) ?? fail NotFound {}
     }
     if (try expr.get("ColumnRef")) is .Ok(col) { return catalog_column(columns, col)? }
     if (try expr.get("A_Const")) is .Ok(n) { return catalog_literal(n)? }
@@ -89,7 +87,11 @@ priv fn catalog_expr(data: CatalogData, columns: [CatalogColumn], expr: std.json
         let ty = cast.get("typeName")?
         if (try ty.get("arrayBounds")) is .Ok(_) { return array_cast(data, columns, cast, ty)? }
         let arg = catalog_expr(data, columns, cast.get("arg")?)?
-        if scalar_element(arg.field.oid) != 0 { fail NotFound {} }
+        if catalog.element_type(arg.field.oid) != 0 {
+            let kind = catalog_name(ty.get("names")?)?
+            if (kind != "text" && kind != "varchar") || (try ty.get("typmods")) is .Ok(_) { fail NotFound {} }
+            return catalog_coerce(move arg, if kind == "text" { 25 } else { 1043 })?
+        }
         // Array bounds and type modifiers cannot be erased by a scalar cast.
         if domain_lookup(data,ty.get("names")?)? is .Some(domain) {
             return domain_cast(move arg,domain)?
@@ -146,6 +148,7 @@ priv fn catalog_expr(data: CatalogData, columns: [CatalogColumn], expr: std.json
             }
             return vector
         }
+        if catalog.element_type(vector.field.oid) != 0 { return array_subscript(data, columns, move vector, indexes)? }
         if indexes.len() != 1 { fail NotFound {} }
         if vector.field.oid == 2249 {
             let name = attribute(indexes.at(0)?.get("String")?, "sval")?
@@ -154,15 +157,12 @@ priv fn catalog_expr(data: CatalogData, columns: [CatalogColumn], expr: std.json
             let ordinal = name == "n"
             return .{ field: .{ name, oid: if ordinal { 23 } else { 21 } }, op: .KeyPart(ordinal), args: [move vector] }
         }
-        if scalar_element(vector.field.oid) != 0 {
-            return array_subscript(data, columns, move vector, indexes.at(0)?.get("A_Indices")?)?
-        }
-        if vector.field.oid != 22 && vector.field.oid != 1005 && vector.field.oid != 1003 { fail NotFound {} }
+        if vector.field.oid != 22 { fail NotFound {} }
         let index = indexes.at(0)?.get("A_Indices")?
         parser.value_fields(index, ["uidx"])?
         let offset = catalog_expr(data, columns, index.get("uidx")?)?
         if offset.field.oid != 23 { fail NotFound {} }
-        return .{ field: .{ name: vector.field.name.clone(), oid: if vector.field.oid == 1003 { 19 } else { 21 } }, op: .Subscript, args: [move vector, move offset] }
+        return .{ field: .{ name: vector.field.name.clone(), oid: 21 }, op: .Subscript, args: [move vector, move offset] }
     }
     if (try expr.get("SQLValueFunction")) is .Ok(fncall) {
         return match attribute(fncall, "op")? {
@@ -200,30 +200,19 @@ priv fn catalog_expr(data: CatalogData, columns: [CatalogColumn], expr: std.json
         if name == "format" || name == "concat" || name == "concat_ws" || name == "quote_ident" || name == "quote_literal" || name == "quote_nullable" {
             return text_variadic(data, columns, call, name)?
         }
-        if name == "array_dims" {
-            let args = catalog_arguments(call,name,1)?
-            let arg = catalog_expr(data,columns,args.at(0)?)?
-            if scalar_element(arg.field.oid) == 0 { fail NotFound {} }
-            return .{ field: .{ name, oid: 25 }, op: .ArrayOp("array_dims"), args: [move arg] }
-        }
-        if name == "array_upper" {
-            let args = catalog_arguments(call, name, 2)?
+        if name == "array_dims" || name == "array_ndims" || name == "cardinality" || name == "array_upper" || name == "array_lower" ||
+            name == "array_length" || name == "array_position" {
+            let single = name == "array_dims" || name == "array_ndims" || name == "cardinality"
+            let args = catalog_arguments(call, name, if single { 1 } else { 2 })?
             let arg = catalog_expr(data, columns, args.at(0)?)?
-            if arg.field.oid != 1003 && scalar_element(arg.field.oid) == 0 { fail NotFound {} }
-            let dimension = catalog_coerce(catalog_expr(data, columns, args.at(1)?)?, 23)?
-            return .{ field: .{ name, oid: 23 }, op: .Call("array_upper"), args: [move arg, move dimension] }
-        }
-        if name == "cardinality" || name == "array_position" || name == "array_length" {
-            let args = catalog_arguments(call, name, if name == "cardinality" { 1 } else { 2 })?
-            let arg = catalog_expr(data, columns, args.at(0)?)?
-            let element = scalar_element(arg.field.oid)
+            let element = catalog.element_type(arg.field.oid)
             if element == 0 { fail NotFound {} }
-            let result = scalar(name, 23)
+            let result = scalar(name, if name == "array_dims" { 25 } else { 23 })
             result.op = .ArrayOp(name.clone())
             result.args.push(move arg)
-            if args.len() == 2 {
+            if !single {
                 let key = catalog_expr(data, columns, args.at(1)?)?
-                result.args.push(catalog_coerce(move key, if name == "array_position" { element } else { 23 })?)
+                result.args.push(catalog_coerce(move key, if name == "array_position" { element } else { 23 }, data.time_zone)?)
             }
             return result
         }
@@ -262,10 +251,14 @@ priv fn catalog_expr(data: CatalogData, columns: [CatalogColumn], expr: std.json
             if attribute(query,"op")? == "SETOP_UNION" { return partition_member(data, columns, query, move arg)? }
             let output = catalog_nested(data,query,columns,[])?
             if output.columns.len() != 1 { fail Diagnostic { code: "42601" } }
+            // Convert each candidate like the operand of an ordinary "=".
             let right = output.columns[0].field.oid
-            let _ = catalog_operator(arg.field.oid,right,"=",parser.value_location(link))?
+            let (a, b) = catalog_operator(arg.field.oid, right, "=", parser.value_location(link))?
+            let item = Scalar { field: .{ name: "", oid: right }, op: .Subject }
             let (cacheable, outer_slots) = sublink_outer_slots(output.bind_simple, output.bindings, output.inner_width)
-            return .{ field: .{ name: "?column?", oid: 16 }, op: .Membership(query.clone()), args: [move arg], sublink_id: std.sync.next_unique_id(), outer_slots, cacheable }
+            return .{ field: .{ name: "?column?", oid: 16 }, op: .Membership(query.clone()),
+                args: [catalog_coerce(move arg, a, data.time_zone)?, catalog_coerce(move item, b, data.time_zone)?],
+                sublink_id: std.sync.next_unique_id(), outer_slots, cacheable }
         }
         if kind == "ARRAY_SUBLINK" {
             let output = catalog_nested(data, query, columns, [])?
@@ -321,40 +314,6 @@ priv fn catalog_expr(data: CatalogData, columns: [CatalogColumn], expr: std.json
     if kind == "AEXPR_IN" && (name == "=" || name == "<>") {
         return catalog_in(data, columns, move lhs, op, name == "<>")?
     }
-    if kind == "AEXPR_OP_ANY" && name == "=" && (try op.get("rexpr")?.get("A_ArrayExpr")) is .Ok(array) {
-        let items = array.get("elements")?
-        if items.len() == 0 { fail NotFound {} }
-        // Evaluate the entire array before testing for a match, including
-        // NULLs. Reuse IN's scalar-array comparison and three-valued result.
-        result.op = .In(false, items.len())
-        result.args.push(move lhs)
-        for i in 0..items.len() {
-            let item = catalog_expr(data, columns, items.at(i)?)?
-            if item.field.oid != 1043 && item.field.oid != 705 && !catalog_integer(item.field.oid) { fail NotFound {} }
-            let subject = catalog_subject(result.args[0])
-            result.args.push(catalog_compare(move subject, move item, "=", parser.value_location(op), data.time_zone)?)
-        }
-        return result
-    }
-    if kind == "AEXPR_OP_ANY" && name == "=" && (try op.get("rexpr")?.get("ParamRef")) is .Ok(param) {
-        let n = param.get("number")?.as_u64() ?? fail NotFound {}
-        let array = data.parameters.get_cloned(n) ?? fail NotFound {}
-        let item = array_element(array.field.oid.to_u32())
-        if item == 0 { fail NotFound {} }
-        let (input, _) = catalog_operator(lhs.field.oid, item.to_u64(), "=", parser.value_location(op))?
-        result.op = .AnyEqual
-        result.args = [catalog_coerce(move lhs, input)?, move array]
-        return result
-    }
-    if kind == "AEXPR_OP_ANY" && name == "=" && (try op.get("rexpr")?.get("FuncCall")) is .Ok(call) {
-        let args = catalog_arguments(call, "current_schemas", 1)?
-        let implicit = catalog_literal(args.at(0)?.get("A_Const")?)?
-        if implicit.field.oid != 16 { fail NotFound {} }
-        let (input, _) = catalog_operator(lhs.field.oid, 19, "=", parser.value_location(op))?
-        result.op = .AnyEqual
-        result.args = [catalog_coerce(move lhs, input)?, catalog_call(data, columns, call)?]
-        return result
-    }
     let rhs = catalog_expr(data, columns, op.get("rexpr")?)?
     let comparison = name == "=" || name == "<>" || name == "<" || name == ">" || name == "<=" || name == ">="
     if kind == "AEXPR_OP" && (temporal_type(lhs.field.oid) || temporal_type(rhs.field.oid)) && (!comparison || lhs.field.oid == rhs.field.oid) {
@@ -363,16 +322,11 @@ priv fn catalog_expr(data: CatalogData, columns: [CatalogColumn], expr: std.json
         if rhs.field.oid == 705 && name != "+" || rhs.field.oid == 705 && unknown == 1186 { rhs = catalog_coerce(move rhs, unknown, data.time_zone)? }
         return temporal_operator(move lhs,move rhs,name)?
     }
-    if kind == "AEXPR_OP" && lhs.field.oid == 3802 { return json_operator(move lhs,move rhs,name)? }
-    if (kind == "AEXPR_OP_ALL" || kind == "AEXPR_OP_ANY") && rhs.field.oid == 705 && (lhs.field.oid == 25 || lhs.field.oid == 1043) {
-        let input = scalar("", 1009)
-        if rhs.value is .Some(raw) {
-            input.value = match try array_text(25, std.bytes.of_str(raw)) {
-                .Ok(value) => .Some(value),
-                .Err(error) => { error.position = rhs.position; fail error },
-            }
-        }
-        return array_operator(move lhs, move input, name, kind, parser.value_location(op))?
+    if kind == "AEXPR_OP" && lhs.field.oid == 3802 && !comparison { return json_operator(move lhs,move rhs,name)? }
+    if (kind == "AEXPR_OP_ALL" || kind == "AEXPR_OP_ANY") && rhs.field.oid == 705 {
+        // varchar compares through the text operators.
+        let element = if lhs.field.oid == 1043 || lhs.field.oid == 705 { 25u64 } else { lhs.field.oid }
+        if catalog.array_type(element) != 0 { rhs = catalog_coerce(move rhs, catalog.array_type(element), data.time_zone)? }
     }
     let collation = lhs.collation.clone()
     let collate_position = lhs.collate_position
@@ -387,7 +341,7 @@ priv fn catalog_expr(data: CatalogData, columns: [CatalogColumn], expr: std.json
             collate_position = rhs.position
         }
     }
-    if scalar_element(rhs.field.oid) != 0 || scalar_element(lhs.field.oid) != 0 {
+    if catalog.element_type(rhs.field.oid) != 0 || catalog.element_type(lhs.field.oid) != 0 {
         return array_operator(move lhs, move rhs, name, kind, parser.value_location(op))?
     }
     if kind == "AEXPR_DISTINCT" || kind == "AEXPR_NOT_DISTINCT" {
@@ -727,7 +681,7 @@ priv fn catalog_call(data: CatalogData, columns: [CatalogColumn], call: std.json
         if flag.field.oid != 16 { fail NotFound {} }
         let items: Vec<str> = []
         for schema in active_schemas(data, flag.value == .Some("t")) { items.push("v$schema") }
-        return scalar(name, 1003, .Some(array_cells(items)))
+        return scalar(name, 1003, .Some(array_pack(vector(move items))))
     }
     let oid = match name { "pg_blocking_pids" => 1007u64, "pg_isolation_test_session_is_blocked" => 16u64, "json_build_object" => 114u64, "pg_type_is_visible" => 16u64, "to_regtype" => 2206u64, "pg_relation_is_publishable" | "pg_table_is_visible" => 16u64, "to_regclass" | "pg_partition_ancestors" => 2205u64, _ => 25u64 }
     let result = scalar(name, oid, .None, parser.value_location(call))

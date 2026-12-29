@@ -7,10 +7,13 @@ pub enum Error { Invalid, Corrupt }
 pub struct Field {
     // An SQL type without its own key kind, and its fractional second digits.
     stored_oid: u32 = 0, precision: i64 = -1, collation: str = "",
+    // The type modifier of a numeric column or of an array's elements.
     numeric: Option<i64> = .None,
     name: str, kind: keys.Kind, primary: bool = false, required: bool = false,
     default_expr: str = "", generated: str = "", identity: str = "", not_null_name: str = "", validated: bool = true,
     not_null_oid: u32 = 0, primary_oid: u32 = 0, serial: bool = false, is_name: bool = false,
+    // Set once the name of an owned sequence no longer follows from its table.
+    sequence: str = "",
 }
 
 @derive(Eq, Show)
@@ -114,18 +117,37 @@ priv fn valid_index(table: Table, idx: Index) -> bool {
             (table.columns[idx.column].kind == .TextC || table.columns[idx.column].kind is .Varchar(_))))
 }
 
+// The element type of each array type that a column or parameter can have.
+pub fn element_type(oid: u64) -> u64 {
+    match oid {
+        1000 => 16, 1001 => 17, 1003 => 19, 1005 => 21, 1007 => 23, 1009 => 25, 1014 => 1042, 1015 => 1043, 1016 => 20,
+        1021 => 700, 1022 => 701, 1115 => 1114, 1182 => 1082, 1183 => 1083, 1185 => 1184, 1187 => 1186, 1231 => 1700,
+        2951 => 2950, 3807 => 3802, _ => 0,
+    }
+}
+
+pub fn array_type(element: u64) -> u64 {
+    match element {
+        16 => 1000, 17 => 1001, 19 => 1003, 21 => 1005, 23 => 1007, 25 => 1009, 1042 => 1014, 1043 => 1015, 20 => 1016,
+        700 => 1021, 701 => 1022, 1114 => 1115, 1082 => 1182, 1083 => 1183, 1184 => 1185, 1186 => 1187, 1700 => 1231,
+        2950 => 2951, 3802 => 3807, _ => 0,
+    }
+}
+
 // int2 shares the int4 representation and char(n) the varchar one. Every
 // other type is stored as text. Identities remain int4 or bigint.
 priv fn valid_type(field: Field) -> bool {
     let timed = field.stored_oid == 1083 || field.stored_oid == 1114 || field.stored_oid == 1184
     if field.precision != -1 && (!timed || field.precision < 0 || field.precision > 6) { return false }
     if field.stored_oid == 0 { return true }
-    if field.numeric.is_some() || field.is_name || (field.serial && field.stored_oid != 21) || !field.identity.is_empty() { return false }
+    if field.is_name || (field.serial && field.stored_oid != 21) || !field.identity.is_empty() { return false }
+    if array_field(field) { return field.stored_oid != 1003 && field.kind == .TextC && field.collation.is_empty() && field.numeric != .Some(-1) }
+    if field.numeric.is_some() { return false }
     if !field.collation.is_empty() && field.stored_oid != 1042 { return false }
     match field.stored_oid {
         21 => field.kind == .Int4,
         1042 => field.kind is .Varchar(_),
-        700 | 701 | 1082 | 1083 | 1114 | 1184 | 1186 | 2950 | 3802 | 1000 | 1007 | 1009 | 1016 => field.kind == .TextC,
+        700 | 701 | 1082 | 1083 | 1114 | 1184 | 1186 | 2950 | 3802 => field.kind == .TextC,
         _ => false,
     }
 }
@@ -144,7 +166,7 @@ priv fn valid_table(table: Table) -> bool {
     }
     let fields: std.BTreeSet<str> = std.BTreeSet.new()
     for field in table.columns {
-        if field.numeric is .Some(modifier) {
+        if !array_field(field) && field.numeric is .Some(modifier) {
             if field.kind != .TextC || field.is_name || (modifier != -1 && (modifier < 65540 || modifier > 65538051)) { return false }
         }
         if !valid_type(field) { return false }
@@ -152,6 +174,7 @@ priv fn valid_table(table: Table) -> bool {
         if field.is_name && field.kind != .TextC { return false }
         if !field.identity.is_empty() && ((field.kind != .Int4 && field.kind != .Bigint) || !field.required || (field.identity != "d" && field.identity != "a")) { return false }
         if field.serial && ((field.kind != .Int4 && field.kind != .Bigint) || !field.identity.is_empty() || !field.generated.is_empty()) { return false }
+        if !field.sequence.is_empty() && !field.serial && field.identity.is_empty() { return false }
         if !field.required && field.not_null_oid != 0 { return false }
         if !field.primary && field.primary_oid != 0 { return false }
         if !valid_name(field.name) || !fields.insert(field.name.clone()) { return false }
@@ -221,6 +244,7 @@ pub fn encode(table: Table) -> Vec<u8> fails { Error } {
     for pos in table.primary_tail { out.push_u64_be(pos) }
     for field in table.columns {
         put_name(mut out, field.name)
+        if !field.sequence.is_empty() { out.push(9); put_name(mut out, field.sequence) }
         if field.stored_oid != 0 || !field.collation.is_empty() {
             out.push(8)
             out.push_u32_be(field.stored_oid)
@@ -307,6 +331,11 @@ pub fn decode(data: Vec<u8>) -> Table fails { Error } {
     for _ in 0..count {
         let field = read_name(mut r)?
         let .Some(tag) = r.u8() else { fail .Corrupt }
+        let sequence = ""
+        if tag == 9 {
+            sequence = read_name(mut r)?
+            tag = r.u8() ?? fail Error.Corrupt
+        }
         let stored_oid = 0u32
         let collation = ""
         let precision = -1i64
@@ -337,7 +366,7 @@ pub fn decode(data: Vec<u8>) -> Table fails { Error } {
         let not_null_oid = if required { r.u32_be() ?? fail Error.Corrupt } else { 0u32 }
         let primary = (flags & 1) != 0
         let primary_oid = if primary { r.u32_be() ?? fail Error.Corrupt } else { 0u32 }
-        columns.push(.{ name: field, stored_oid, precision, collation, numeric, default_expr, generated, identity, not_null_name, validated, kind, primary, required, not_null_oid, primary_oid, serial: (flags & 4) != 0, is_name: (flags & 8) != 0 })
+        columns.push(.{ name: field, stored_oid, precision, collation, numeric, default_expr, generated, identity, not_null_name, validated, kind, primary, required, not_null_oid, primary_oid, serial: (flags & 4) != 0, is_name: (flags & 8) != 0, sequence })
     }
     let checks: Vec<Check> = []
     let rules = r.u64_be() ?? fail Error.Corrupt
@@ -385,9 +414,7 @@ pub fn decode(data: Vec<u8>) -> Table fails { Error } {
     table
 }
 
-priv fn array_field(col: Field) -> bool {
-    col.stored_oid == 1000 || col.stored_oid == 1007 || col.stored_oid == 1009 || col.stored_oid == 1016
-}
+priv fn array_field(col: Field) -> bool { element_type(col.stored_oid.to_u64()) != 0 }
 
 // Packed array elements use NUL separators, which tuple keys exclude.
 priv fn tuple_cell(field: Field, value: keys.Value) -> keys.Value {

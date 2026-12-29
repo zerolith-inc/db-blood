@@ -60,14 +60,15 @@ priv fn eval_target(mut changes: ScalarEffects, data: CatalogData, columns: [Cat
         .Membership(query) => {
             let left = eval_target(mut changes, data, columns, row, args[0])?
             let oid = args[0].field.oid
-            if expr.cacheable && orderable(oid) && sublink_cache_key(expr.sublink_id, expr.outer_slots, row) is .Some(ckey) {
+            if expr.cacheable && sublink_cache_key(expr.sublink_id, expr.outer_slots, row) is .Some(ckey) {
                 if changes.member_cache.get_view(ckey).is_none() {
                     let output = catalog_nested_with(mut changes, data, query, columns, row)?
                     let empty = output.rows.is_empty()
                     let has_null = false
                     let members: Set<str> = Set.new()
                     for item in output.rows {
-                        if ordered(oid, item[0])? is .Some(ord) { let _ = members.insert(move ord) }
+                        let right = eval_target(mut changes, data, columns, row, args[1], item[0])?
+                        if ordered(args[1].field.oid, right)? is .Some(ord) { let _ = members.insert(move ord) }
                         else { has_null = true }
                     }
                     changes.member_cache.insert(ckey.clone(), .{ empty, has_null, members })
@@ -82,7 +83,8 @@ priv fn eval_target(mut changes: ScalarEffects, data: CatalogData, columns: [Cat
             let output = catalog_nested_with(mut changes, data, query, columns, row)?
             let unknown = false
             for item in output.rows {
-                let equal = catalog_test(ordered(oid, left)?, ordered(oid, item[0])?, "=", catalog_integer(oid))?
+                let right = eval_target(mut changes, data, columns, row, args[1], item[0])?
+                let equal = if catalog_integer(oid) { catalog_test(left, right, "=")? } else { catalog_test(ordered(oid, left)?, ordered(args[1].field.oid, right)?, "=", false)? }
                 if equal == .Some("t") { return equal }
                 if equal.is_none() { unknown = true }
             }
@@ -129,7 +131,6 @@ priv fn eval_target(mut changes: ScalarEffects, data: CatalogData, columns: [Cat
             let .Some(b) = eval_target(mut changes, data, columns, row, args[1])? else { return .None }
             .Some("$a$b")
         },
-        .KeyArray => .Some(eval_target(mut changes, data, columns, row, args[0])? ?? "NULL"),
         .KeyPart(ordinal) => {
             let key = eval_target(mut changes, data, columns, row, args[0])?
             if ordinal && key.is_some() { .Some("1") } else { key }
@@ -137,14 +138,6 @@ priv fn eval_target(mut changes: ScalarEffects, data: CatalogData, columns: [Cat
         .Subscript => {
             let value = eval_target(mut changes, data, columns, row, args[0])?
             let offset = eval_target(mut changes, data, columns, row, args[1])?
-            if args[0].field.oid == 1003 {
-                let .Some(raw) = value else { return .None }
-                let .Some(index) = offset else { return .None }
-                let pos = std.num.parse_u64(index) ?? return .None
-                let items = raw.split("\0")
-                if pos == 0 || pos > items.len() || !items[pos-1].starts_with("v") { return .None }
-                return .Some(items[pos-1][1..].clone())
-            }
             let .Some(raw) = value else { return .None }
             let index = std.num.parse_u64(offset ?? return .None) ?? return .None
             let origin = if key_origin(args[0].field.oid) == "1" { 1u64 } else { 0u64 }
@@ -154,7 +147,10 @@ priv fn eval_target(mut changes: ScalarEffects, data: CatalogData, columns: [Cat
         },
         .KeySet(subscripts) => {
             let value = eval_target(mut changes, data, columns, row, args[0])?
-            if !subscripts || value.is_none() { return value }
+            let .Some(raw) = value else { return .None }
+            let items = vector_items(args[0].field.oid, raw)?
+            if items.len() > 1 { fail NotFound {} }
+            if !subscripts { return if items.is_empty() { .None } else { items[0].clone() } }
             if eval_target(mut changes, data, columns, row, args[1])? == .Some("1") { .Some(key_origin(args[0].field.oid)) }
             else { .None }
         },
@@ -164,6 +160,16 @@ priv fn eval_target(mut changes: ScalarEffects, data: CatalogData, columns: [Cat
             let .Some(raw) = value else { return .None }
             let source = args[0].field.oid
             let oid = expr.field.oid
+            let element = catalog.element_type(oid)
+            if element != 0 {
+                let text = catalog_value(source, value, oid, if source == 705 { expr.position } else { 0 }, data.time_zone)? ?? return .None
+                if expr.field.modifier == -1 { return .Some(text) }
+                let array = array_parts(text)?
+                for i in 0..array.cells.len() {
+                    if array.cells[i] != "n" { array.cells[i] = "v${cast_modifier(element, array.cells[i][1..].clone(), expr.field.modifier, data.time_zone)?}" }
+                }
+                return .Some(array_pack(move array))
+            }
             if oid == 1700 { return .Some(decimal_cast(raw, expr.field.modifier, expr.position)?) }
             if oid == 1042 || (oid == 1043 && expr.field.modifier != -1) {
                 let text = if source == 1042 && oid == 1043 { unpad(raw) } else { raw.clone() }
@@ -231,16 +237,12 @@ priv fn eval_target(mut changes: ScalarEffects, data: CatalogData, columns: [Cat
         .Compare(name) => {
             let left = eval_target(mut changes, data, columns, row, args[0], subject)?
             let right = eval_target(mut changes, data, columns, row, args[1], subject)?
-            if numeric_type(args[0].field.oid) && !catalog_integer(args[0].field.oid) && left is .Some(a) && right is .Some(b) {
-                let order = decimal_order(a,b)?
-                return catalog_test(.Some("$order"), .Some("0"), name)?
-            }
             let oid = args[0].field.oid
             if oid == 18 && left is .Some(a) && right is .Some(b) {
                 return catalog_test(.Some("${char_byte(a)}"), .Some("${char_byte(b)}"), name, true)?
             }
-            if temporal_type(oid) { return catalog_test(ordered(oid, left)?, ordered(oid, right)?, name, false)? }
-            catalog_test(left, right, name, catalog_integer(oid) || oid == 26)?
+            if catalog_integer(oid) || oid == 26 { return catalog_test(left, right, name)? }
+            catalog_test(ordered(oid, left)?, ordered(args[1].field.oid, right)?, name, false)?
         },
         .Distinct(negated) => {
             let a = eval_target(mut changes, data, columns, row, args[0], subject)?
@@ -276,26 +278,17 @@ priv fn eval_target(mut changes: ScalarEffects, data: CatalogData, columns: [Cat
         .Quantified(op, all) => {
             let left = eval_target(mut changes, data, columns, row, args[0])?
             let .Some(raw) = eval_target(mut changes, data, columns, row, args[1])? else { return .None }
-            let array = array_parts(raw)?
+            let oid = args[0].field.oid
+            let element = catalog.element_type(args[1].field.oid)
+            let integer = catalog_integer(oid)
+            let key = if integer { left } else { ordered(oid, left)? }
             let unknown = false
-            for item in array.cells {
-                if item == "n" || left.is_none() { unknown = true; continue }
-                let test_result = catalog_test(left, .Some(item[1..].clone()), op, catalog_integer(args[0].field.oid))?
+            for item in vector_items(args[1].field.oid, raw)? {
+                let test_result = catalog_test(key, if integer { item.clone() } else { ordered(element, item)? }, op, integer)?
                 if test_result == .Some(pg_bool(!all)) { return test_result }
+                if test_result.is_none() { unknown = true }
             }
             if unknown { .None } else { .Some(pg_bool(all)) }
-        },
-        .AnyEqual => {
-            let left = eval_target(mut changes, data, columns, row, args[0])?
-            let .Some(array) = eval_target(mut changes, data, columns, row, args[1])? else { return .None }
-            if array.is_empty() { return .Some("f") }
-            let .Some(value) = left else { return .None }
-            let unknown = false
-            for item in array.split("\0") {
-                if item == "n" { unknown = true }
-                else if item[1..] == value { return .Some("t") }
-            }
-            if unknown { .None } else { .Some("f") }
         },
         .In(negated, grouped) => {
             let left = eval_target(mut changes, data, columns, row, args[0])?
@@ -351,7 +344,7 @@ priv fn eval_target(mut changes: ScalarEffects, data: CatalogData, columns: [Cat
             if expr.field.oid == 1003 {
                 let items: Vec<str> = []
                 for item in output.rows { items.push(array_item(item[0])) }
-                return .Some(array_cells(items))
+                return .Some(array_pack(vector(move items)))
             }
             if output.rows.len() > 1 { fail Diagnostic { code: "21000" } }
             if output.rows.is_empty() { .None } else { output.rows[0][0].clone() }
@@ -434,16 +427,6 @@ priv fn eval_target(mut changes: ScalarEffects, data: CatalogData, columns: [Cat
                     let .Bytea(bytes) = bytea_input("\\x$id")? else { fail NotFound {} }
                     bytea_text(bytes)
                 },
-                "array_upper" => {
-                    let array = array_parts(id)?
-                    if array.cells.is_empty() { return .None }
-                    if inputs[1] == .Some("1") {
-                        let count = if array.width == 0 { array.cells.len() } else { array.cells.len() / array.width }
-                        return .Some("${array.lower + count.to_i64() - 1}")
-                    }
-                    if inputs[1] == .Some("2") && array.width != 0 { return .Some("${array.width}") }
-                    return .None
-                },
                 "btrim" => {
                     let chars = inputs[1].clone() ?? fail NotFound {}
                     if chars.len() != 1 { fail NotFound {} }
@@ -496,22 +479,26 @@ priv fn eval_target(mut changes: ScalarEffects, data: CatalogData, columns: [Cat
                 "pg_get_expr" => id.clone(),
                 "format_type" => {
                     if id == "0" { return .Some("-") }
+                    // The modifier of an array belongs to its elements.
+                    let suffix = ""
+                    let item = catalog.element_type(std.num.parse_u64(id) ?? 0)
+                    if item != 0 { id = "$item"; suffix = "[]" }
                     let label = type_display(data.types, id)?
                     if inputs[1] is .Some(modifier) && modifier != "-1" {
                         let n = std.num.parse_i64(modifier) ?? fail NotFound {}
-                        if id == "1043" && n >= 4 { return .Some("character varying(${n - 4})") }
-                        if id == "1042" && n >= 4 { return .Some("character(${n - 4})") }
-                        if id == "1184" { return .Some("timestamp($n) with time zone") }
-                        if id == "1114" { return .Some("timestamp($n) without time zone") }
-                        if id == "1083" { return .Some("time($n) without time zone") }
+                        if id == "1043" && n >= 4 { return .Some("character varying(${n - 4})$suffix") }
+                        if id == "1042" && n >= 4 { return .Some("character(${n - 4})$suffix") }
+                        if id == "1184" { return .Some("timestamp($n) with time zone$suffix") }
+                        if id == "1114" { return .Some("timestamp($n) without time zone$suffix") }
+                        if id == "1083" { return .Some("time($n) without time zone$suffix") }
                         if id == "1700" && n >= 4 {
                             let precision = ((n - 4) >> 16) & 65535
                             let scale = (((n - 4) & 2047) ^ 1024) - 1024
-                            return .Some("numeric($precision,$scale)")
+                            return .Some("numeric($precision,$scale)$suffix")
                         }
                         fail NotFound {}
                     }
-                    label
+                    "$label$suffix"
                 },
                 "pg_get_constraintdef" => return catalog_constraint_definition(data,id),
                 "pg_get_indexdef" => {
