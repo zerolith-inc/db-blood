@@ -167,7 +167,11 @@ before scanning, including in ORDER BY and unselected arms. The checks
 compare field types, origins, error positions and three-valued IN predicates.
 ORDER BY accepts a repeated output name when all matching targets bind
 to the same expression, including operator input types and explicit
-collations. IN groups compatible expressions without references to
+collations. In scalar subqueries, equivalent sort expressions, output names
+and ordinals share a key. The first direction wins for repeated keys.
+Range names must be unique within a query level, even on empty input.
+A nested query can shadow an outer range name. A NULL argument to
+`pg_get_constraintdef` or `pg_get_indexdef` gives NULL. IN groups compatible expressions without references to
 columns at the current query level. This includes uncorrelated scalar
 subqueries. Calls to `pg_get_indexdef` resolve argument types even
 in unreachable CASE arms. Anchored literal patterns use

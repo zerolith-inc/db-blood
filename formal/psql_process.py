@@ -169,6 +169,54 @@ def catalog_scalars(conn, longest):
     ]:
         sql = ordered(left, right)
         expect(sql, dict(error="42702", statement_position=str(len(sql))))
+    def sorted_pair(first, second):
+        return ordered(*(f"(SELECT n.nspname{local} ORDER BY {term})" for term in (first, second)))
+
+    for first, second in [
+        ("1", "n.nspname"), ("nspname", "n.nspname ASC"), ("1 DESC", "n.nspname DESC"),
+        ("n.nspname", "nspname,n.nspname DESC"), ("oid", "n.oid ASC,oid DESC"),
+    ]:
+        pair = select(sorted_pair(first, second), [("n", 19)] * 2, [["public", "public"]])
+        changed = deepcopy(pair)
+        changed["results"][0] = dict(error="42702", statement_position=str(len(pair["sql"])))
+        dml["reject_change"]("equivalent subquery ordering", changed, pair)
+    for first, second in [
+        ("1", "n.nspname DESC"), ("1", "oid"), ("1", "1,oid"),
+        ("oid,1", "1,oid"), ("oid", "pg_namespace.oid"),
+    ]:
+        sql = sorted_pair(first, second)
+        expect(sql, dict(error="42702", statement_position=str(len(sql))))
+
+    nullable = ("SELECT i.indisprimary FROM pg_catalog.pg_class t LEFT JOIN pg_catalog.pg_index i "
+                "ON t.oid=i.indrelid WHERE t.relname IN ('notes','notes_pkey') ORDER BY ")
+    select(nullable + "1", [("indisprimary", 16)], [["f"], ["t"], [None]])
+    select(nullable + "i.indisprimary DESC", [("indisprimary", 16)], [[None], ["t"], ["f"]])
+
+    strict = select("SELECT pg_get_constraintdef(oid,true), pg_get_constraintdef(oid,NULL), "
+                    "pg_get_constraintdef(NULL,false), format_type(20,NULL) "
+                    "FROM pg_catalog.pg_constraint WHERE conname='notes_pkey'",
+                    [("pg_get_constraintdef", 25)] * 3 + [("format_type", 25)],
+                    [["PRIMARY KEY (id)", None, None, "bigint"]])
+    changed = deepcopy(strict)
+    changed["results"][0]["rows"][0][1] = "PRIMARY KEY (id)"
+    dml["reject_change"]("ignored NULL argument", changed, strict)
+
+    for sql in [
+        "SELECT 1 FROM pg_catalog.pg_namespace a, pg_catalog.pg_namespace a WHERE false",
+        "SELECT a.nspname FROM pg_catalog.pg_namespace a, pg_catalog.pg_namespace a WHERE false",
+        "SELECT 1 FROM pg_catalog.pg_namespace, pg_catalog.pg_class pg_namespace WHERE false",
+        "SELECT 1 FROM pg_catalog.pg_namespace a JOIN pg_catalog.pg_class a ON a.oid=a.oid WHERE false",
+        "SELECT (SELECT 1 FROM pg_catalog.pg_namespace a, pg_catalog.pg_class a) FROM pg_catalog.pg_class a WHERE false",
+    ]:
+        duplicate = expect(sql, dict(error="42712"))
+        changed = deepcopy(duplicate)
+        changed["results"][0]["error"] = "42702"
+        dml["reject_change"]("duplicate range name", changed, duplicate)
+    select("SELECT (SELECT a.nspname FROM pg_catalog.pg_namespace a WHERE a.nspname='public') "
+           "FROM pg_catalog.pg_class a WHERE a.relname='notes'", [("nspname", 19)], [["public"]])
+    expect("SELECT (SELECT a.nspname FROM pg_catalog.pg_class a WHERE false) FROM pg_catalog.pg_namespace a WHERE false",
+           dict(error="42703", statement_position="16"))
+
     origin = conn.exec_(f"SELECT {collated}{public}".encode())
     check("COLLATE origin", (origin.ftable(0), origin.ftablecol(0)), (0, 0))
     definition = "CREATE INDEX notes_body ON public.notes USING btree (body)"

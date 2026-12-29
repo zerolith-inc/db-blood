@@ -216,6 +216,7 @@ ael.Flow("client_matrix") {
         "In BEGIN, Bind a named filtered DELETE RETURNING * and Sync. Add a column locally. Preserve the original portal descriptor and return only the bound fields at Execute. Repeat Execute for DELETE 0, commit and check the deletion.",
         "Render index identifiers as PostgreSQL 18.7 quote_ident does. Compare keyword categories against pg_get_keywords() and check psql table descriptions.",
         "Compare catalog IN grouping across nested query levels, resolve pg_get_indexdef arguments even in dead arms and distinguish duplicate ORDER BY targets by their bound operators, conversions and explicit collations.",
+        "Compare scalar subquery ordering by bound key, direction and default NULL placement. Check strict definition arguments, duplicate catalog range names before filtering and legal shadowing across query levels.",
         "Bind catalog CASE arms, comparisons and IN lists before scanning. Compare PostgreSQL 18.7 field types, origins, converted literals, NULL truth values and diagnostics even for unreachable branches and empty results.",
         "Describe a 63-byte public table with psql. Compare name and text operands in anchored patterns, equality and IN with constants and column references. Check duplicate ORDER BY targets by expression identity and integer input error precedence before scanning.",
         "Describe one of 30 primary-key tables with psql. Match selective multi-way catalog queries, duplicate rows, ordering, NULL extension and empty descriptors. Bind all expressions before filtering and retain the engine limit on unfiltered products.",
@@ -232,7 +233,7 @@ ael.Flow("client_matrix") {
 impl.Bind(ref.flow("client_matrix")) {
     verified_by = [
         impl.file("formal/psql_dml.py", purpose = "Compare simple and extended UPDATE, bound parameter types, filtered DELETE RETURNING and count(*) on PostgreSQL 18.7 and the release process, including empty results, rollback after a constraint violation and a bound DELETE across ADD COLUMN."),
-        impl.file("formal/psql_process.py", purpose = "Replay the identical psql workload and controls, reissue all 11 catalog queries, check transactional changes and compare index definitions for all PostgreSQL keywords."),
+        impl.file("formal/psql_process.py", purpose = "Replay the identical psql workload and controls, reissue all 11 catalog queries, check transactional changes and compare index definitions for all PostgreSQL keywords. Check catalog sort identity, strict NULL propagation and per-query alias scope."),
         impl.file("formal/catalog_joins.py", purpose = "Compare a 30-table psql description and selective catalog joins against PostgreSQL 18.7 and reject an oversized Cartesian product on the candidate."),
         impl.file("formal/postgres/keywords.tsv", purpose = "Freeze PostgreSQL 18.7 keyword categories for quote_ident and index definition comparisons."),
         impl.file("formal/describe_results.jsonl", purpose = "Preserve PostgreSQL 18.7 command tags, field names, types, modifiers and rows behind the psql display. Only the relation OID varies."),
