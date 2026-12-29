@@ -152,6 +152,15 @@ def corrupt(stack, root, traffic, one, two, three, incumbent):
     require(exchange(two, one, "disconnect", "fenced", "admission"), [False, False, False])
 
 
+def recheck(stack, root, traffic, one, two, three, command):
+    require(exchange(one, three, "admission 1", "checking"), [True])
+    decisions = exchange(one, three, command, "locked")
+    require(decisions.count(True), 2 if command == "allocate" else 1)
+    exchange(one, three, "contend", "waiting")
+    require(exchange(one, three, "commit", "committed").count(True), 1)
+    require(exchange(one, three, "resume", "rechecked"), [False])
+
+
 def retained(stack, root, traffic, one, two, three, operation):
     require(exchange(one, three, "admission 1", "checking"), [True])
     if operation in ("resume", "retry"):
@@ -175,6 +184,7 @@ if __name__ == "__main__":
     failure.parent.mkdir(parents=True, exist_ok=True)
     failure.unlink(missing_ok=True)
     for case, variants in ((handoff, (None, "before", "after")), (corrupt, (False, True)),
+                           (recheck, ("recheck", "allocate")),
                            (retained, ("read", "head", "changed", "resume", "retry"))):
         for variant in variants:
             traffic = []
@@ -186,4 +196,4 @@ if __name__ == "__main__":
             except Exception:
                 failure.write_text(json.dumps(dict(case=case.__name__, variant=variant, traffic=traffic)) + "\n")
                 raise
-    print("Replicated SQL: 3 handoffs, 2 corrupt selections, rollback, retained access, wait retries and rejoin.")
+    print("Replicated SQL: 3 handoffs, 2 corrupt selections, rollback, retained access, wait retries, shared allocation rechecks and rejoin.")

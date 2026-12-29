@@ -190,6 +190,40 @@ priv fn wait_check(move db: branches.Database, pipe: replication.Peer) -> str
     "resumed"
 }
 
+// A shared counter advances the branch independently of the row update.
+// Both statements were admitted before that publication.
+priv fn recheck(move db: branches.Database, pipe: replication.Peer, allocate: bool) -> str
+    needs { std.sys.Fs, commit.Events }
+    fails { std.sys.IoError, commit.Error, branches.Error, transactions.Error } {
+    try {
+        let _ = db.apply(1, .Write { branch: 0, changes: [.{ key: [1], value: .Some([10]) }] })?
+    } catch { err => { branches.Database.close(move db); fail err } }
+    let e = transactions.Engine.new(move db)
+    defer transactions.Engine.close(move e)
+    let a = e.begin_at(0, .ReadCommitted, false, 1)?
+    let b = e.begin_at(0, .ReadCommitted, false, 1)?
+    e.start_at(a, 1)?
+    e.start_at(b, 1)?
+    if e.get(b, [1])? != .Some([10]) || e.lock(a, [1], .Wait)? != .Locked(.Some([10])) { return "bad candidate" }
+    e.stage(a, .{ key: [1], value: .Some([11]) })?
+    if allocate && e.reserve_shared(a, 1, [2], 1, 10)? != .Some(0) { return "bad allocation" }
+    pipe.send("locked")?
+    if pipe.receive(.Invalid)? != "contend" { fail commit.Error.Invalid }
+    try {
+        if e.lock(b, [1], .Wait)? != .Waiting { return "did not wait" }
+    } catch { branches.Error.Unavailable => return "unavailable", _ => ? }
+    pipe.send("waiting")?
+    if pipe.receive(.Invalid)? != "commit" { fail commit.Error.Invalid }
+    e.end_statement(a)?
+    if !(e.commit_tx(a, 2)? is .Published(_)) { return "missing commit" }
+    pipe.send("committed")?
+    if pipe.receive(.Invalid)? != "resume" { fail commit.Error.Invalid }
+    if !e.resume_write(b)? { return "missing waiter" }
+    if e.lock(b, [1], .Wait)? != .Locked(.Some([11])) { return "stale replacement" }
+    if e.get(b, [1])? != .Some([10]) { return "moved reader" }
+    "rechecked"
+}
+
 priv fn check(move db: branches.Database, pipe: replication.Peer) -> str
     needs { std.sys.Fs, commit.Events }
     fails { std.sys.IoError, commit.Error, branches.Error, transactions.Error } {
@@ -198,6 +232,7 @@ priv fn check(move db: branches.Database, pipe: replication.Peer) -> str
         pipe.receive(.Invalid)?
     } catch { err => { branches.Database.close(move db); fail err } }
     if command == "wait" { return wait_check(move db, pipe)? }
+    if command == "recheck" || command == "allocate" { return recheck(move db, pipe, command == "allocate")? }
     defer branches.Database.close(move db)
     match command {
         "disconnect" => admission_check(mut db)?,
