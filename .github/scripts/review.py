@@ -63,9 +63,10 @@ def diff(base, head):
     return git("diff", "--no-ext-diff", "--no-textconv", "--no-renames", "-U3", base, head)
 
 
-def context(base, head):
+def context(base, head, files=None):
     # Only read the base's contracts. Proposed changes to them are in the diff.
-    files = git("diff", "--no-renames", "--name-only", "-z", base, head).split("\0")
+    if files is None:
+        files = git("diff", "--no-renames", "--name-only", "-z", base, head).split("\0")
     contracts = {"docs/milestones.md": git("show", f"{base}:docs/milestones.md")}
     for path in git("ls-tree", "-r", "--name-only", base, ".ael").splitlines():
         if not path.endswith(".k"):
@@ -186,8 +187,7 @@ def compact_contracts(inputs, limit):
 
 
 def is_safety_block(exc):
-    msg = str(exc).lower()
-    return "cybersecurity" in msg or "flagged for possible" in msg
+    return "cybersecurity" in str(exc).lower()
 
 
 def run_model(model, effort, instructions, head, payload, base=None):
@@ -327,11 +327,13 @@ def main():
     if since and (base != since or since == head):
         raise ValueError("Integration base must precede the PR head")
     issues = linked_requests(number)
+    changed_files = git("diff", "--no-renames", "--name-only", "-z", base, head).split("\0")
     modified_contracts = [
-        p for p in git("diff", "--no-renames", "--name-only", "-z", base, head).split("\0")
+        p for p in changed_files
         if p.startswith(".ael/") and p.endswith(".k")
     ]
-    inputs = dict(base=base, head=head, contracts=context(base, head), requests=issues, patch=diff(base, head))
+    inputs = dict(base=base, head=head, contracts=context(base, head, changed_files),
+                  requests=issues, patch=diff(base, head))
     if modified_contracts:
         inputs["modified_contracts"] = modified_contracts
     mode = "integration" if since else "review"
