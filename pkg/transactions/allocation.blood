@@ -5,7 +5,7 @@ namespace transactions
 // allocations are already durable when the owning statement finishes.
 @derive(Copy, Eq)
 priv enum Allocation { Locator, Private(u64), Shared }
-priv struct Reservation { key: Vec<u8>, start: u64, end: u64, kind: Allocation, slot: u64 }
+priv struct Reservation { key: Vec<u8>, start: u64, end: u64, kind: Allocation }
 
 priv fn high_water(db: branches.Database, access: branches.Access, key: Vec<u8>) -> u64 fails { branches.Error } {
     let .Some(bytes) = db.read_admitted(access, key)? else { return 0 }
@@ -19,11 +19,12 @@ pub fn Engine.reserve_range(mut e: Engine, id: u64, key: Vec<u8>, count: u64)
     -> Option<u64> fails { Error, branches.Error } {
     let i = require_state(e, id, true)?
     if e.active[i].temp.selected { return reserve_private(mut e.active[i].temp, key, count)? }
-    reserve_bounded(mut e, i, key, count, std.u64.MAX, .Locator)?
+    let .Some((start, _)) = reserve_bounded(mut e, i, key, count, std.u64.MAX, .Locator)? else { return .None }
+    .Some(start)
 }
 
 priv fn reserve_bounded(mut e: Engine, i: u64, key: Vec<u8>, count: u64, limit: u64, kind: Allocation, slot: u64 = 0)
-    -> Option<u64> fails { Error, branches.Error } {
+    -> Option<(u64, u64)> fails { Error, branches.Error } {
     let id = e.active[i].id
     if count == 0 { fail Error.Invalid }
     if e.active[i].read_only {
@@ -33,7 +34,7 @@ priv fn reserve_bounded(mut e: Engine, i: u64, key: Vec<u8>, count: u64, limit: 
     // A direct edit and a reservation cannot both determine the published
     // value. Other transactions may reserve concurrently, but an ordinary
     // writer must finish before we read the committed high-water mark.
-    if last_edit(e.active[i], key, e.active[i].edits.len()).is_some() { fail Error.Invalid }
+    if last_edit(e.active[i].edits, key, e.active[i].edits.entries.len()).is_some() { fail Error.Invalid }
     // A shared allocation follows the live counter even after a wait.
     // Share excludes direct writers without adding a snapshot dependency.
     if kind is .Locator && e.active[i].level is .Serializable {
@@ -42,34 +43,38 @@ priv fn reserve_bounded(mut e: Engine, i: u64, key: Vec<u8>, count: u64, limit: 
         e.active[i].locked = .None
     } else if acquire_row(mut e, i, key, .Share, .Wait)? is .Waiting { fail Error.Waiting }
     let branch = e.active[i].branch
-    let start = match try high_water(e.db, e.active[i].access, key) {
+    let baseline = match try high_water(e.db, e.active[i].access, key) {
         .Ok(n) => n,
         .Err(err) => { e.reject(id)?; fail err },
     }
-    for tx in e.active {
-        if tx.branch != branch { continue }
-        for j in 0..tx.ranges.len() {
-            let r = tx.ranges[j]
-            if r.key != key { continue }
-            if tx.id == id && j >= tx.prior_ranges {
-                if r.kind != kind { fail Error.Invalid }
-                if r.slot == slot {
-                    if r.end - r.start != count || r.end > limit { fail Error.Invalid }
-                    return .Some(r.start)
-                }
-            }
-            if r.end > start { start = r.end }
+    if e.active[i].retries.get_view(key) is .Some(retry) {
+        if retry.kind != kind { fail Error.Invalid }
+        if retry.slots.lookup(slot) is .Some(j) {
+            let r = e.active[i].ranges[j]
+            if r.end - r.start != count || r.end > limit { fail Error.Invalid }
+            return .Some((r.start, baseline))
         }
     }
+    let start = baseline
+    if e.ends.get_view((branch, key.clone())) is .Some(ends) {
+        if ends.last_cloned() is .Some(maximum) && maximum > start { start = maximum }
+    }
     if start > limit || count > limit - start { return .None }
-    e.active[i].ranges.push(.{ key: key.clone(), start, end: start + count, kind, slot })
-    .Some(start)
+    track_range(mut e, i, key, start, start + count, kind, slot)
+    .Some((start, baseline))
 }
 
 priv fn publish_ranges(db: branches.Database, tx: Transaction, mut changes: Vec<types.Change>)
     fails { branches.Error } {
-    for r in tx.ranges {
-        if r.kind is .Shared || r.end <= high_water(db, tx.access, r.key)? { continue }
+    // Publication sorts changes by key and keeps only the last value.
+    // Ends increase per counter, so the last private range is its maximum.
+    let seen: Set<Vec<u8>> = Set.new()
+    let j = tx.ranges.len()
+    while j != 0 {
+        j -= 1
+        let r = tx.ranges[j]
+        if r.kind is .Shared || !seen.insert(r.key.clone()) { continue }
+        if r.end <= high_water(db, tx.access, r.key)? { continue }
         let value: Vec<u8> = []
         value.push_u64_be(r.end)
         changes.push(.{ key: r.key.clone(), value: .Some(value) })
@@ -83,8 +88,9 @@ pub fn Engine.next_serial(mut e: Engine, id: u64, now: u64, owner: Vec<u8>, key:
     fails { Error, branches.Error, commit.Error, std.sys.IoError } {
     let i = require_state(e, id, true)?
     let limit = std.i32.MAX.to_u64()
-    let start = if last_edit(e.active[i], owner, e.active[i].visible_edits) is .Some(creation) {
-        reserve_bounded(mut e, i, key, 1, limit, .Private(creation), slot)?
+    let start: Option<u64> = if last_edit(e.active[i].edits, owner, e.active[i].visible_edits) is .Some(creation) {
+        let .Some((n, _)) = reserve_bounded(mut e, i, key, 1, limit, .Private(creation), slot)? else { return .None }
+        .Some(n)
     } else { e.reserve_shared(id, now, key, 1, limit, slot)? }
     let .Some(n) = start else { return .None }
     .Some((n + 1).to_i32())
@@ -103,9 +109,9 @@ pub fn Engine.reserve_shared(mut e: Engine, id: u64, now: u64, key: Vec<u8>, cou
         e.reject(id)?
         fail err
     }
-    let .Some(start) = reserve_bounded(mut e, i, key, count, limit, .Shared, slot)? else { return .None }
+    let .Some((start, baseline)) = reserve_bounded(mut e, i, key, count, limit, .Shared, slot)? else { return .None }
     let end = start + count
-    if end > high_water(e.db, e.active[i].access, key)? {
+    if end > baseline {
         // Compaction may retain only this single-key publication. If it
         // overwrites a foreign change since the snapshot, keep it visible
         // to validation, including for reads made after this allocation.
@@ -143,8 +149,8 @@ pub fn Engine.sequence_state(mut e: Engine, id: u64, key: Vec<u8>) -> Option<Vec
     let i = require_state(e,id,true)?
     if e.active[i].read_only { fail Error.ReadOnly }
     if acquire_row(mut e,i,key,.Share,.Wait)? is .Waiting { fail Error.Waiting }
-    if last_edit(e.active[i],key,e.active[i].edits.len()) is .Some(pos) {
-        return e.active[i].edits[pos].value.clone()
+    if last_edit(e.active[i].edits, key,e.active[i].edits.entries.len()) is .Some(pos) {
+        return e.active[i].edits.entries[pos].value.clone()
     }
     e.db.read_live(e.active[i].access,key)?
 }
@@ -154,7 +160,7 @@ pub fn Engine.advance_sequence(mut e: Engine, id: u64, now: u64, key: Vec<u8>, m
     let i = require_state(e,id,true)?
     if e.active[i].read_only || e.work_limited(id)? { fail Error.ReadOnly }
     let edit = types.Change { key: key.clone(), value: .Some(move bytes) }
-    if last_edit(e.active[i],key,e.active[i].edits.len()).is_some() {
+    if last_edit(e.active[i].edits, key,e.active[i].edits.entries.len()).is_some() {
         if e.lock(id,key,.Wait)? is .Waiting { fail Error.Waiting }
         e.stage(id,edit)?
     } else {

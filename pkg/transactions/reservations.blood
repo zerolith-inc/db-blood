@@ -1,0 +1,42 @@
+namespace transactions
+
+// Slots belong to one statement. They survive a wait and resume_write,
+// but the same slot in the next statement must allocate a fresh value.
+priv struct StatementRanges { kind: Allocation, slots: Map<u64, u64> = Map.new() }
+
+// Every nonempty reservation starts at or above the previous maximum.
+// Ends are unique within (branch, key), even across concurrent owners.
+priv fn track_range(mut e: Engine, i: u64, key: Vec<u8>, start: u64, end: u64, kind: Allocation, slot: u64) {
+    let counter = (e.active[i].branch, key.clone())
+    let at = e.ends.ensure(move counter, std.BTreeSet.new())
+    e.ends.with_value_mut(at) { mut ends => let _ = ends.insert(end) }
+    let pos = e.active[i].ranges.len()
+    let j = e.active[i].retries.ensure(key.clone(), .{ kind })
+    e.active[i].retries.with_value_mut(j) { mut retry => retry.slots.insert(slot, pos) }
+    let n = e.active[i].reserved.lookup(key) ?? 0
+    e.active[i].reserved.insert(key.clone(), n + 1)
+    e.active[i].ranges.push(.{ key: key.clone(), start, end, kind })
+}
+
+priv fn untrack_range(mut e: Engine, i: u64, j: u64) {
+    let r = e.active[i].ranges[j]
+    let counter = (e.active[i].branch, r.key.clone())
+    let _ = e.ends.modify(counter) { mut ends => let _ = ends.remove(r.end) }
+    if e.ends.get_view(counter) is .Some(ends) && ends.is_empty() { let _ = e.ends.remove(counter) }
+    let count = e.active[i].reserved.remove(r.key) ?? 0
+    if count > 1 { e.active[i].reserved.insert(r.key.clone(), count - 1) }
+}
+
+// ROLLBACK TO keeps nextval advances when CREATE predates the savepoint.
+// A rollback past CREATE discards the sequence itself.
+priv fn rewind_ranges(mut e: Engine, i: u64, prefix: u64, edits: u64) {
+    e.active[i].retries.clear()
+    let keep = prefix
+    for j in prefix..e.active[i].ranges.len() {
+        if e.active[i].ranges[j].kind is .Private(creation) && creation < edits {
+            if j != keep { e.active[i].ranges[keep] = e.active[i].ranges[j].clone() }
+            keep += 1
+        } else { untrack_range(mut e, i, j) }
+    }
+    e.active[i].ranges.truncate(keep)
+}

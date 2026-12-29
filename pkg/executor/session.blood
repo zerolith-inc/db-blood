@@ -316,9 +316,9 @@ pub fn Session.disconnect(mut s: Session, mut e: transactions.Engine)
     s.connection = 0
     s.current_values.clear()
     s.prepared.clear()
-    s.temporary = transactions.Temporary.new()
     s.discard = false
     abort_unit(mut s, mut e)?
+    s.temporary = transactions.Temporary.new()
     if s.target is .Historical(access, _) {
         e.finish_history(access)?
         s.target = .Closed
@@ -326,7 +326,10 @@ pub fn Session.disconnect(mut s: Session, mut e: transactions.Engine)
 }
 
 priv fn abort_unit(mut s: Session, mut e: transactions.Engine) fails { transactions.Error, branches.Error } {
-    if s.tx != 0 { e.abort(s.tx)? }
+    if s.tx != 0 {
+        e.swap_temporary(s.tx, mut s.temporary)?
+        e.abort(s.tx)?
+    }
     s.tx = 0
     s.executed = false
     s.state = .Idle
@@ -352,11 +355,9 @@ priv fn reject(mut s: Session, mut e: transactions.Engine, extended: bool) fails
         restore_settings(mut s)
         // Keep earlier bindings and their current positions through recovery.
         // A subsequent Bind in that block can prepare a real recovery command.
-        for name in s.portals.keys() {
-            if s.portals.remove(name) is .Some(portal) {
-                if portal.depth == s.saved_settings.len() && !(portal.execution is .Empty) { portal.fail_execution() }
-                s.portals.insert(name.clone(), move portal)
-            }
+        let depth = s.saved_settings.len()
+        s.portals.for_each_mut { _, mut portal =>
+            if portal.depth == depth && !(portal.execution is .Empty) { portal.fail_execution() }
         }
         s.state = .InError
     }
@@ -737,21 +738,21 @@ priv fn finish(mut s: Session, mut e: transactions.Engine, now: u64, pinned_read
     s.saved_settings = []
     let settings = std.mem.replace(mut s.settings, .{}).session
     let cost = e.logical_cost(tx)?
-    let temporary = e.temporary_result(tx)?
+    e.swap_temporary(tx, mut s.temporary)?
+    let updates = e.temporary_updates(tx)?
     // A read without private writes can finish on its pinned view.
     let outcome = if pinned_read {
         e.abort(tx)?
         transactions.Resolution.ReadOnly
     } else { e.commit_tx(tx, now, s.actor)? }
     end_cursors(mut s, !(outcome is .RolledBack))
-    if !(outcome is .RolledBack) && temporary is .Some(data) {
-        s.temporary = data.clone()
-    }
-    if outcome is .Published(_) || (outcome is .ReadOnly && temporary.is_some()) {
-        s.committed.rows = session_total(s.committed.rows, cost.rows)
-        s.committed.write_bytes = session_total(s.committed.write_bytes, cost.write_bytes)
+    if outcome is .Published(_) || (outcome is .ReadOnly && !updates.is_empty()) {
+        // Telemetry must never wrap or fail a published commit.
+        s.committed.rows = std.u64.saturating_add(s.committed.rows, cost.rows)
+        s.committed.write_bytes = std.u64.saturating_add(s.committed.write_bytes, cost.write_bytes)
     }
     if !(outcome is .RolledBack) {
+        s.temporary.install(move updates)
         for key in settings.keys() {
             if settings.get_cloned(key) is .Some(.Some(value)) {
                 s.committed_settings.insert(key.clone(), move value)
@@ -869,11 +870,7 @@ priv fn savepoint_command(mut s: Session, mut e: transactions.Engine, command: p
             s.saved_settings.truncate(depth)
             cursor_savepoint(mut s, depth, true)
             // Engine already discarded the matching SELECT readers.
-            for key in s.portals.keys() {
-                if s.portals.get_view(key) is .Some(portal) && portal.depth >= depth {
-                    let _ = s.portals.remove(key)
-                }
-            }
+            s.portals.retain { _, portal => portal.depth < depth }
             restore_settings(mut s)
             s.state = .InTrans
             .Command("ROLLBACK")
@@ -883,11 +880,8 @@ priv fn savepoint_command(mut s: Session, mut e: transactions.Engine, command: p
             let depth = e.savepoint_depth(s.tx)?
             s.saved_settings.truncate(depth)
             cursor_savepoint(mut s, depth, false)
-            for key in s.portals.keys() {
-                if s.portals.remove(key) is .Some(portal) {
-                    if portal.depth > depth { portal.depth = depth }
-                    s.portals.insert(key.clone(), move portal)
-                }
+            s.portals.for_each_mut { _, mut portal =>
+                if portal.depth > depth { portal.depth = depth }
             }
             .Command("RELEASE")
         },
@@ -906,10 +900,10 @@ priv fn start_unit(mut s: Session, mut e: transactions.Engine, now: u64, chain: 
         .Historical(access, _) => e.begin_history(access, now)?,
         .Closed => fail transactions.Error.Invalid,
     }
+    e.swap_temporary(s.tx, mut s.temporary)?
     if s.actor is .Some(by) { e.identify(s.tx, by.principal)? }
     if s.connection == 0 { s.connection = s.tx }
     e.advisory_session(s.tx, s.connection)?
-    e.attach_temporary(s.tx, s.temporary)?
     if !chain {
         s.isolation = if historical { "repeatable read" } else { default_level(s) }
         s.read_only = historical || setting(s, "default_transaction_read_only") == .Some("on")
@@ -1070,8 +1064,8 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
             } else if stmt is .DiscardAll {
                 if s.state != .Idle || batch.statements.len() != 1 || s.executed { fail Diagnostic { code: "25001" } }
                 reset_all(mut s, true)
+                e.swap_temporary(s.tx, mut s.temporary)?
                 s.temporary = transactions.Temporary.new()
-                e.attach_temporary(s.tx, s.temporary)?
                 let _ = e.advisory_unlock(s.connection, .None)
                 s.cursors.clear()
                 s.prepared.clear()
