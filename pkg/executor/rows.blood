@@ -68,26 +68,28 @@ priv fn stored_filter(table: catalog.Table, predicate: Option<parser.Equality>, 
     .Column(pos, convert(table.columns[pos].kind, filter.value, at.operand)?)
 }
 
-priv fn records(mut e: transactions.Engine, tx: u64, table: catalog.Table, filter: RowFilter, path: Path)
+priv fn records(mut e: transactions.Engine, tx: u64, table: catalog.Table, filter: RowFilter, path: Path, order: SortKey = .Constant)
     -> Vec<Record> fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
     if filter is .Never { return [] }
     let group = match path {
         .Heap => catalog.heap_group(table.name)?,
         .Index(name) => {
-            let .Column(pos, target) = filter else { fail Diagnostic { code: "0A000" } }
             let key = catalog.definition(table.name, name)?
             let .Some(bytes) = e.get(tx, key)? else { fail Diagnostic { code: "0A000" } }
             let idx = catalog.read_index(table, key, bytes)?
-            if pos != idx.column { fail Diagnostic { code: "0A000" } }
-            catalog.index_group(table.name, name, table.columns[pos].kind, target)?
+            if filter is .Column(pos, target) && pos == idx.column {
+                catalog.index_group(table.name, name, table.columns[pos].kind, target)?
+            } else if filter is .All && order is .Column(pos) && pos == idx.column {
+                catalog.postings(table.name, name, table.columns[pos].kind)?
+            } else { fail Diagnostic { code: "0A000" } }
         },
     }
     let entries = e.scan(tx, group.lower, group.upper)?
     let out: Vec<Record> = []
-    for entry in entries {
+    for entry in move entries {
         let id = catalog.locator(entry.key)?
         let data = match path {
-            .Heap => entry.value.clone(),
+            .Heap => std.mem.replace(mut entry.value, .None),
             .Index(_) => e.get(tx, catalog.heap(table.name, id)?)?,
         }
         let .Some(bytes) = data else { fail catalog.Error.Corrupt }
@@ -98,21 +100,36 @@ priv fn records(mut e: transactions.Engine, tx: u64, table: catalog.Table, filte
     out
 }
 
-priv struct Tuple { key: Vec<u8>, cells: Vec<Option<str>> }
+priv struct Tuple { key: Vec<u8>, index: u64 }
 
-priv fn row_fields(table: catalog.Table, table_oid: u32) -> Vec<Field> {
+// Engine.scan returns a vector at the Bind cut. Retain the decoded
+// records and only the sort permutation, never a second set of row values.
+priv struct Fetch {
+    limit: u64 = 0,
+    formats: Vec<u16> = [],
+    sources: Vec<u64> = [],
+    returning: bool = false,
+    data: Vec<Record> = [],
+    order: Vec<u64> = [],
+    next: u64 = 0,
+    // Uncompleted rows already fetched before a later DataRow failed.
+    prefix: Option<RowPrefix> = .None,
+    path: Path = .Heap,
+}
+
+priv fn row_fields(table: catalog.Table, table_oid: u32, sources: [u64]) -> Vec<Field> {
     let fields: Vec<Field> = []
-    for field in table.columns {
-        let number = if table_oid != 0 { (fields.len() + 1).to_i16() } else { 0i16 }
+    for pos in sources {
+        let field = table.columns[pos]
+        let number = if table_oid != 0 { (pos + 1).to_i16() } else { 0i16 }
         fields.push(.{ name: field.name.clone(), table_oid, number, oid: if field.kind is .Bigint { 20 } else { 25 } })
     }
     fields
 }
 
-priv fn select_rows(mut e: transactions.Engine, tx: u64, table: catalog.Table, predicate: Option<parser.Equality>,
-    order: Option<str>, path: Path, at: parser.Locations, origins: bool, mut params: Parameters) -> Output fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
-    let filter = analyze_filter(table, predicate, at, mut params)?
-    let sort = analyze_order(table, order, at)?
+priv fn select_rows(mut e: transactions.Engine, tx: u64, table: catalog.Table, targets: [parser.ResultTarget], predicate: Option<parser.Equality>,
+    order: Option<str>, path: Path, at: parser.Locations, origins: bool, mut params: Parameters, mut fetch: Fetch) -> Output fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    let (projection, filter, sort) = analyze_select(table, targets, predicate, order, at, mut params)?
     let oid = if origins || filter is .TableOid(_) { object_id(mut e, tx, table.name)? } else { 0u32 }
     let scan: RowFilter = match filter {
         .Rows(rows) => rows,
@@ -121,43 +138,72 @@ priv fn select_rows(mut e: transactions.Engine, tx: u64, table: catalog.Table, p
         // Storage locators and MVCC versions cannot supply PostgreSQL tid/xid/cid.
         .TupleAttribute => fail Diagnostic { code: "0A000" },
     }
-    let fields = row_fields(table, if origins { oid } else { 0u32 })
-    let data = records(mut e, tx, table, scan, path)?
+    let sources = move projection.sources
+    let fields = row_fields(table, if origins { oid } else { 0u32 }, sources)
+    let data = records(mut e, tx, table, scan, path, sort)?
     if sort is .Tid && !data.is_empty() { fail Diagnostic { code: "0A000" } }
     let first = 0u64
     let columns: Vec<keys.Column> = []
     if sort is .WholeRow {
         for field in table.columns { columns.push(.{ kind: field.kind }) }
-    } else if sort is .Column(pos) {
+    } else if sort is .Column(pos) && !(scan is .All && path is .Index(_)) {
         first = pos
         columns.push(.{ kind: table.columns[first].kind })
     }
-    let tuples: Vec<Tuple> = []
-    for row in data {
-        let key: Vec<u8> = []
-        if !columns.is_empty() {
-            let .Ok(encoded) = try keys.encode(columns.view_of(), row.values.view_of()[first..first + columns.len()])
+    fetch = .{ limit: fetch.limit, formats: std.mem.replace(mut fetch.formats, []),
+        sources: move sources, data: move data, path: path.clone() }
+    if !columns.is_empty() {
+        let tuples: Vec<Tuple> = []
+        for i in 0..fetch.data.len() {
+            let .Ok(key) = try keys.encode(columns.view_of(), fetch.data[i].values.view_of()[first..first + columns.len()])
                 else { fail catalog.Error.Corrupt }
-            key = encoded
+            tuples.push(.{ key, index: i })
         }
+        tuples.sort_by { a, b => a.key.cmp(b.key) }
+        for tuple in tuples { fetch.order.push(tuple.index) }
+    }
+    take_rows(mut fetch, fields)?
+}
+
+// Initialize output formats only when the first row has fields, including
+// NULLs. Report the diagnostic while Execute still owns the portal.
+priv fn check_output_formats(formats: [u16]) fails { Diagnostic } {
+    for code in formats {
+        if code > 1 { fail Diagnostic { code: "22023" } }
+    }
+}
+
+priv fn take_rows(mut fetch: Fetch, fields: Vec<Field>) -> Output fails { Diagnostic, catalog.Error } {
+    if !fields.is_empty() && fetch.next < fetch.data.len() { check_output_formats(fetch.formats)? }
+    let rows: Vec<Vec<Option<str>>> = []
+    while fetch.next < fetch.data.len() && (fetch.limit == 0 || rows.len() < fetch.limit) {
+        let i = if fetch.order.is_empty() { fetch.next } else { fetch.order[fetch.next] }
+        if !fetch.sources.is_empty() && !fits_data_row(fetch, i)? {
+            fetch.prefix = .Some(.{ fields: fields.clone(), rows: move rows })
+            fail Diagnostic { code: "54000" }
+        }
+        fetch.next += 1
+        let values = std.mem.replace(mut fetch.data[i].values, [])
         let cells: Vec<Option<str>> = []
-        for value in row.values {
-            match value {
+        for pos in fetch.sources {
+            match values[pos] {
                 .Null => cells.push(.None),
                 .Bigint(n) => cells.push(.Some("${n}")),
                 .Text(text) => cells.push(.Some(text.clone())),
                 _ => fail catalog.Error.Corrupt,
             }
         }
-        tuples.push(.{ key, cells })
+        rows.push(move cells)
     }
-    if !columns.is_empty() { tuples.sort_by { a, b => a.key.cmp(b.key) } }
-    let rows: Vec<Vec<Option<str>>> = []
-    for tuple in tuples { rows.push(tuple.cells.clone()) }
-    .Rows { tag: "SELECT ${rows.len()}", fields, rows, path: path.clone() }
+    if fetch.next == fetch.data.len() {
+        fetch.data = []
+        fetch.order = []
+    }
+    let tag = if fetch.returning { "INSERT 0 ${rows.len()}" } else { "SELECT ${rows.len()}" }
+    .Rows { tag, fields: fields.clone(), rows, path: fetch.path.clone() }
 }
 
-priv fn object_ids(mut e: transactions.Engine, tx: u64, refs: [parser.ObjectRef], describe: bool) -> Output
+priv fn object_ids(mut e: transactions.Engine, tx: u64, refs: [parser.ObjectRef], describe: bool, formats: [u16]) -> Output
     fails { Diagnostic, transactions.Error, branches.Error, catalog.Error } {
     let fields: Vec<Field> = []
     let values: Vec<Option<str>> = []
@@ -184,5 +230,6 @@ priv fn object_ids(mut e: transactions.Engine, tx: u64, refs: [parser.ObjectRef]
     // PostgreSQL transforms the complete target list before checking its width.
     if fields.len() > 1664 { fail Diagnostic { code: "54011" } }
     if describe { return .Rows { tag: "", fields, rows: [], path: .Heap } }
+    check_output_formats(formats)?
     .Rows { tag: "SELECT 1", fields, rows: [values], path: .Heap }
 }
