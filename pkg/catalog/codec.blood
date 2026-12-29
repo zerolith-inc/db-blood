@@ -12,7 +12,7 @@ pub struct Field {
 }
 
 @derive(Eq, Show)
-pub struct Index { tail: Vec<u64> = [], nulls_equal: bool = false, name: str, column: u64, unique: bool = false, pattern: str = "", constraint_oid: u32 = 0 }
+pub struct Index { lower: bool = false, include: Vec<u64> = [], predicate: str = "", tail: Vec<u64> = [], nulls_equal: bool = false, name: str, column: u64, unique: bool = false, pattern: str = "", constraint_oid: u32 = 0 }
 
 // Bits 0..15 store the ordinal (at most 1599), bits 16..47 the full
 // owning constraint OID (zero for standalone indexes). Flags grow down
@@ -26,6 +26,8 @@ priv const VARCHAR_PATTERN: u64 = 0x2000_0000_0000_0000
 pub fn index_word(idx: Index) -> u64 {
     let word = idx.column | (idx.constraint_oid.to_u64() << 16)
     word |= idx.tail.len() << 48
+    if idx.lower { word |= 1u64 << 53 }
+    if !idx.include.is_empty() || !idx.predicate.is_empty() { word |= 1u64 << 54 }
     if idx.nulls_equal { word |= 0x1000_0000_0000_0000 }
     if idx.unique { word | UNIQUE } else if idx.pattern == "varchar_pattern_ops" { word | VARCHAR_PATTERN } else if idx.pattern == "text_pattern_ops" { word | PATTERN } else { word }
 }
@@ -37,7 +39,15 @@ priv fn valid_word(idx: Index) -> bool {
 priv fn unpack_index(name: str, word: u64, mut r: std.bytes.Reader) -> Index fails { Error } {
     let tail: Vec<u64> = []
     for _ in 0..((word >> 48) & 31) { tail.push(r.u64_be() ?? fail Error.Corrupt) }
-    let idx = Index { tail, nulls_equal: (word & 0x1000_0000_0000_0000) != 0, name: name.clone(), column: word & 0xffff, unique: (word & UNIQUE) != 0,
+    let include: Vec<u64> = []
+    let predicate = ""
+    if (word & (1u64 << 54)) != 0 {
+        let count = r.u8() ?? fail Error.Corrupt
+        if count >= 32 { fail .Corrupt }
+        for _ in 0..count.to_u64() { include.push(r.u64_be() ?? fail Error.Corrupt) }
+        predicate = read_name(mut r)?
+    }
+    let idx = Index { include, predicate, lower: (word & (1u64 << 53)) != 0, tail, nulls_equal: (word & 0x1000_0000_0000_0000) != 0, name: name.clone(), column: word & 0xffff, unique: (word & UNIQUE) != 0,
         pattern: if (word & PATTERN) != 0 { "text_pattern_ops" } else if (word & VARCHAR_PATTERN) != 0 { "varchar_pattern_ops" } else { "" }, constraint_oid: ((word >> 16) & 0xffff_ffff).to_u32() }
     if !valid_word(idx) || index_word(idx) != word { fail .Corrupt }
     idx
@@ -93,7 +103,9 @@ priv fn valid_tail(table: Table, first: u64, tail: [u64]) -> bool {
 }
 
 priv fn valid_index(table: Table, idx: Index) -> bool {
-    valid_word(idx) && valid_tail(table, idx.column, idx.tail) && idx.column < table.columns.len() && (idx.pattern.is_empty() ||
+    if idx.include.len() + idx.tail.len() >= 32 { return false }
+    for pos in idx.include { if idx.tail.contains(pos) { return false } }
+    valid_word(idx) && valid_tail(table, idx.column, idx.include) && valid_tail(table, idx.column, idx.tail) && idx.column < table.columns.len() && (idx.pattern.is_empty() ||
         (!idx.unique && (idx.pattern == "text_pattern_ops" || idx.pattern == "varchar_pattern_ops") &&
             (table.columns[idx.column].kind == .TextC || table.columns[idx.column].kind is .Varchar(_))))
 }
@@ -155,6 +167,16 @@ priv fn read_name(mut r: std.bytes.Reader) -> str fails { Error } {
     name
 }
 
+pub fn put_index(mut out: Vec<u8>, idx: Index) {
+    out.push_u64_be(index_word(idx))
+    for pos in idx.tail { out.push_u64_be(pos) }
+    if !idx.include.is_empty() || !idx.predicate.is_empty() {
+        out.push(idx.include.len().to_u8())
+        for pos in idx.include { out.push_u64_be(pos) }
+        put_name(mut out, idx.predicate)
+    }
+}
+
 pub fn encode(table: Table) -> Vec<u8> fails { Error } {
     if !valid_table(table) { fail .Invalid }
     let out: Vec<u8> = []
@@ -200,8 +222,7 @@ pub fn encode(table: Table) -> Vec<u8> fails { Error } {
     out.push_u64_be(table.indexes.len())
     for idx in table.indexes {
         put_name(mut out, idx.name)
-        out.push_u64_be(index_word(idx))
-        for pos in idx.tail { out.push_u64_be(pos) }
+        put_index(mut out, idx)
     }
     if table.reference is .Some(fk) {
         out.push_u32_be(fk.oid)
