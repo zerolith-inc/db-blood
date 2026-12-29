@@ -532,8 +532,10 @@ def database_replay(executable, root):
             for prefix in (f"/v1/databases/{other}", f"/v1/tenants/{other}/databases/{db}"):
                 api("GET", prefix + "/requests/shared", 404)
                 api("GET", prefix + "/history", 404)
-                api("POST", prefix + "/branches", 404,
-                    dict(request_id="wrong", name="unexpected", source_branch_id=0))
+            for path in (f"/v1/databases/{db}/wrong", f"/v1/databases/{other}/branches",
+                         f"/v1/tenants/{other}/databases/{db}/branches"):
+                check(api("POST", path, 404, dict(request_id="wrong", name="unexpected", source_branch_id=0)),
+                      dict(code="not_found", request_id="wrong", retry="fix_request"))
             api("GET", f"/v1/databases/{db}/requests/wrong", 404)
             # Even current bytes under an old storage key block the whole set.
             old = state / ("0" * 64)
