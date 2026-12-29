@@ -19,12 +19,11 @@ priv fn read_sample(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.I
 // A successful restore alone could belong to another copy of this database.
 // Apply the publisher's prefix / checkpoint ancestry test without preparing
 // an upload, installing a receipt on the source or changing the selector.
-priv fn verify_coverage(stage: str, database: types.DatabaseId, prefix: str, remote: Selection,
+priv fn verify_coverage(database: types.DatabaseId, prefix: str, remote: Selection,
     local: Publication, frames: [u8], previous: Option<commit.Lineage>)
-    needs { std.sys.Fs, runtime.Objects, commit.Events }
+    needs { std.sys.Fs, runtime.Objects }
     fails { std.sys.IoError, commit.Error, branches.Error } {
-    std.sys.Fs.create_dir_mode(stage, 0o700)?
-    let _ = restore_profile(stage, database, remote.point, .SingleS3)?
+    let _ = replay_publication(database, remote.point, .Status)?
     let record = selection_bytes(local, database)
     let next = decode_selection(prefix, database, record.view_of())?
     let _ = check_base(prefix, previous, .Some(remote.clone()), .Some(remote.token), next, frames)?
@@ -33,12 +32,12 @@ priv fn verify_coverage(stage: str, database: types.DatabaseId, prefix: str, rem
 }
 
 // Recovery may promote a surviving tail and reclaim files. Replay only the
-// observed durable prefix, in a separate directory, even for a stopped writer.
-priv fn sample(root: str, stage: str, database: types.DatabaseId, profile: Profile) -> Status
-    needs { std.sys.Fs, runtime.Objects, commit.Events }
+// observed durable prefix in memory, even for a stopped writer.
+priv fn sample(root: str, database: types.DatabaseId, profile: Profile) -> Status
+    needs { std.sys.Fs, runtime.Objects }
     fails { std.sys.IoError, commit.Error, branches.Error } {
     let source = "$root/db.v2"
-    // Treat the unlocked extent as provisional. Bind the copied files to
+    // Treat the unlocked extent as provisional. Bind the sampled data to
     // the same header and manifest and recheck both after remote I/O.
     let (generation, end, names) = commit.archive_extent(source, database)?
     let log = "$source/log2-$generation"
@@ -53,13 +52,7 @@ priv fn sample(root: str, stage: str, database: types.DatabaseId, profile: Profi
         read_sample("$source/${names[i]}")?
     }?
     if image.names != names { fail commit.Error.Corrupt }
-    let copy = "$stage/local"
-    let target = "$copy/log2-$generation"
-    std.sys.Fs.create_dir_mode(copy, 0o700)?
-    std.sys.Fs.create_dir_mode(target, 0o700)?
-    std.sys.Fs.write("$copy/current.v3", manifest)?
-    std.sys.Fs.write("$target/head.v2", head)?
-    std.sys.Fs.write("$target/wal.v2", frames)?
+    let committed = branches.restore_position(image.blocks, image.tail)?
     let runs: Vec<ObjectRef> = []
     let run_bytes = 0u64
     for i in 0..names.len() {
@@ -67,11 +60,8 @@ priv fn sample(root: str, stage: str, database: types.DatabaseId, profile: Profi
         let data = image.blocks[i]
         run_bytes += data.len()
         runs.push(.{ key: name.clone(), digest: std.crypto.sha256(data) })
-        std.sys.Fs.write("$copy/$name", data)?
     }
-    let db = branches.Database.open(copy, .Recover, database)?
-    defer branches.Database.close(move db)
-    let result = Status { database, committed: db.version()?, wal_bytes: stat.len,
+    let result = Status { database, committed, wal_bytes: stat.len,
         unconfirmed_bytes: stat.len - end, run_bytes }
     if profile == .SingleS3 {
         let prefix = "database-v2/${std.enc.hex_str(database.bytes)}"
@@ -82,7 +72,7 @@ priv fn sample(root: str, stage: str, database: types.DatabaseId, profile: Profi
                 head: object_ref(prefix, std.crypto.sha256(head)),
                 wal: object_ref(prefix, std.crypto.sha256(frames)) }
             let previous = commit.load_lineage(log, point.manifest.digest, file, end)?
-            let verified: Option<()> = try verify_coverage("$stage/remote", database, prefix, remote, point, frames, previous)
+            let verified: Option<()> = try verify_coverage(database, prefix, remote, point, frames, previous)
             if verified.is_some() {
                 result.external = result.selected
             }
@@ -96,8 +86,8 @@ priv fn sample(root: str, stage: str, database: types.DatabaseId, profile: Profi
 }
 
 pub fn status(path: str, profile: Profile) -> Status
-    needs { std.sys.Fs, std.sys.Random, runtime.Objects, runtime.ArchiveWorker, commit.Events }
-    fails { std.sys.IoError, std.os.Errno, commit.Error, branches.Error } {
+    needs { std.sys.Fs, runtime.Objects, runtime.ArchiveWorker }
+    fails { std.sys.IoError, commit.Error, branches.Error } {
     let dir = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
     defer std.sys.Fs.close_quiet(move dir)
     let stat = std.sys.Fs.stat_fd(dir)?
@@ -108,11 +98,7 @@ pub fn status(path: str, profile: Profile) -> Status
     if commit.data_mode(root)? != .Recover { fail commit.Error.Invalid }
     let id = std.sys.Fs.read_regular_bounded_nofollow("$root/identity.v2", 25)?
     let database = identity(id.view_of(), profile)?
-    let stage = "/tmp/zerolith-status-${std.enc.hex_str(std.sys.Random.bytes(16)?)}"
-    std.sys.Fs.create_dir_mode(stage, 0o700)?
-    errdefer std.sys.Fs.remove_tree(stage) ?? ()
-    let result = sample(root, stage, database, profile)?
-    std.sys.Fs.remove_tree(stage)?
+    let result = sample(root, database, profile)?
     if profile == .SingleS3 {
         let (degraded, limit) = runtime.writer_health(dir.borrow().raw_fd())?
         result.degraded = degraded
