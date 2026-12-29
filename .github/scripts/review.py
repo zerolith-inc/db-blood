@@ -121,8 +121,12 @@ def source_tools(head):
     return handle
 
 
+def review_payload(inputs):
+    return json.dumps(inputs, ensure_ascii=False)
+
+
 def assess(instructions, inputs):
-    payload = json.dumps(inputs, ensure_ascii=False)
+    payload = review_payload(inputs)
     if len(payload.encode()) > MAX_INPUT_BYTES:
         raise ValueError("Review input too large. Split the change into smaller PRs.")
     with tempfile.TemporaryDirectory() as home:
@@ -194,22 +198,31 @@ def evaluate(role, inputs, old, same, dispute, delta):
     if inputs.get("integration"):
         instructions += ("\nReview the combined milestone across components, including "
                          "durability, isolation, recovery and gaps in test coverage.")
+    kind = "Full review"
     if old:
         previous = old["output"]["summary"]
         if dispute:
             instructions += ("\nIndependently arbitrate the previous blocking findings only. "
                              "Weigh counterevidence against actual code. Demote refuted or "
                              "unsubstantiated findings to notes. Keep other proven blockers.")
+            kind = "Counterevidence review"
             inputs = dict(inputs, previous=previous, counterevidence=dispute)
         elif same:
             return old["conclusion"], previous, "Reused identical review"
         else:
-            instructions += ("\nRecheck previous findings, the incremental patch and its "
-                             "effects only. Keep unresolved blockers. Do not repeat refuted "
-                             "findings without new evidence.")
-            inputs = dict(inputs, previous=previous, incremental=delta)
+            inputs = dict(inputs, previous=previous)
+            incremental = dict(inputs, incremental=delta)
+            if len(review_payload(incremental).encode()) <= MAX_INPUT_BYTES:
+                kind = "Incremental review"
+                instructions += ("\nRecheck previous findings, the incremental patch and its "
+                                 "effects only.")
+                inputs = incremental
+            else:
+                instructions += "\nReview the entire current patch and recheck previous findings."
+            instructions += (" Keep unresolved blockers. Do not repeat refuted findings "
+                             "without new evidence.")
     conclusion, summary = assess(instructions, inputs)
-    return conclusion, summary, "Counterevidence review" if dispute else "Incremental review" if old else "Full review"
+    return conclusion, summary, kind
 
 
 def main():
