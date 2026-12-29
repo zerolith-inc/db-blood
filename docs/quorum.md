@@ -285,5 +285,60 @@ with the rejoined 1. A leader cannot start alone.
 
 If publication becomes uncertain, the client receives `FATAL 08007` when
 the connection still works. Recover the majority and check the outcome
-before retrying. Replicated checkpoints and object storage integration
-remain open for `ha_s3`.
+before retrying. The low-level `Replica.recover` installs the adopted history. Its callers
+must still publish it on the pair. The SQL startup path completes both
+steps before binding the socket. A first SELECT needs no further write.
+
+### Running ha_s3
+
+Use the same three WAL directories and private TCP network as above. Give
+each SQL candidate access to the same bucket through a loopback endpoint
+supporting [conditional publication](archive-gc.md#conditional-publication-on-s3).
+Provision an empty prefix under a unique nonzero database ID. Start the voters,
+then run the first command on member 1. For a handoff, stop the voter on
+member 2 and run the second command there with the higher epoch.
+
+```sh
+zerolith leader create /var/lib/zerolith/wal1 "$DATABASE_ID" 1 1 3 10.0.0.3:7432 \
+  --profile ha_s3 --s3-port 9000 --bucket zdb
+zerolith leader recover /var/lib/zerolith/wal2 "$DATABASE_ID" 2 2 3 10.0.0.3:7432 \
+  --profile ha_s3 --s3-port 9000 --bucket zdb
+```
+
+Creation checks the bucket and claims the empty WAL object. On restart the
+leader recovers from a majority even while the endpoint is offline. Each
+archive job captures the published application entries under a fresh vote.
+The worker encodes them into the same generation-zero journal on every
+leader, omitting ballots and publication markers. It checks the selected
+prefix byte for byte, replays the uploaded dependencies and conditionally
+replaces the selector. A delayed PUT from a previous leader can lose that
+race safely. The SQL writer retains the full member history and coalesces
+new commits during the transfer. Replicated checkpoints remain unsupported.
+
+```sh
+zerolith status --profile ha_s3 --database-id "$DATABASE_ID" --s3-port 9000 --bucket zdb
+```
+
+This command replays the selected objects and rechecks the selector. Save
+the reported `external` position and `token` outside the members. They
+describe the external recovery point only. More recent acknowledged commits
+may still exist on the WAL majority. Recover from that majority whenever
+possible. After catastrophic loss, fence all original writers and voters
+before using the selected token in an isolated, empty directory.
+
+```sh
+mkdir -m 700 recovered
+zerolith restore --data-dir recovered --database-id "$DATABASE_ID" --token "$TOKEN" \
+  --s3-port 9000 --bucket zdb
+zerolith start --profile single_s3 --data-dir recovered --s3-port 9000 --bucket zdb
+```
+
+The restored database has a single writer. It retains the database identity
+and has no membership in the old quorum. Never run the recovered writer
+alongside the original cluster or reuse a surviving member as its data
+directory. Promotion remains operator-directed. The [HA process test](../formal/ha_server.py)
+uses three independent directories and processes, a disposable S3 server,
+and real PostgreSQL clients on one Linux host. It covers a rejected stale
+selector switch, authentication after rotation, loss of all member disks,
+and a concurrent fork on a live majority. It does not simulate loss of
+power or an independently hosted network.
