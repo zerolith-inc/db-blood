@@ -38,13 +38,12 @@ priv fn selected_cut(c: Catalog, next: Vec<u64>, version: u64, at: Selector, cut
 // can lack a creation receipt, and a pin outlives its source branch.
 priv struct Lifetimes {
     closed: Set<u64>,
+    guarded: Set<u64>,
     deadlines: Map<u64, Option<u64>>,
 }
 
 priv fn Lifetimes.active(life: Lifetimes, id: u64, now: u64) -> bool {
-    if life.closed.contains(id) { return false }
-    if life.deadlines.get_cloned(id) is .Some(.Some(end)) { return now < end }
-    true
+    !life.closed.contains(id) && !due(life.deadlines.get_cloned(id) ?? .None, now)
 }
 
 priv fn Lifetimes.accept(mut life: Lifetimes, r: Receipt, now: u64) -> bool {
@@ -54,24 +53,39 @@ priv fn Lifetimes.accept(mut life: Lifetimes, r: Receipt, now: u64) -> bool {
         .Drop(id) | .Release(id) | .Lifetime { id, .. } | .Protection { id, .. } => id,
     }
     match r.outcome {
-        .Retired | .Released => {
-            if r.actor.principal == EXPIRY_ACTOR && life.active(target, now) { return false }
-            return life.closed.insert(target)
+        .Released => return life.closed.insert(target),
+        .Retired | .Changed(_) | .Protection(_) => {
+            if life.closed.contains(target) { return false }
+            let end = life.deadlines.get_cloned(target) ?? .None
+            if r.actor.principal == EXPIRY_ACTOR && !due(end, now) { return false }
+            if (try lifecycle(r.action, life.guarded.contains(target), end, now)) != .Ok(r.outcome) { return false }
+            match r.outcome {
+                .Retired => return life.closed.insert(target),
+                .Changed(until) => { life.deadlines.insert(target, until) },
+                .Protection(true) => { life.guarded.insert(target) },
+                .Protection(false) => { life.guarded.remove(target) },
+                _ => return false,
+            }
+            return true
         },
         .Created { expires_at, .. } => {
             if r.parent_id is .Some(id) && !life.active(id, now) { return false }
+            if r.action is .Template { .. } { life.guarded.insert(r.version) }
             if expires_at.is_some() { life.deadlines.insert(r.version, expires_at) }
         },
-        .Changed(_) | .Protection(_) | .Pinned(_) => {},
+        .Pinned(_) => {},
         _ => return true,
     }
-    if !life.active(target, now) { return false }
-    if r.outcome is .Changed(end) { life.deadlines.insert(target, end) }
-    true
+    life.active(target, now)
 }
 
 priv fn valid_history(c: Catalog) -> bool {
-    if c.receipts.is_empty() && c.writes.is_empty() { return true }
+    if c.receipts.is_empty() && c.writes.is_empty() {
+        for root in c.live {
+            if root.protected != (root.id == 0) || root.expires_at.is_some() { return false }
+        }
+        return true
+    }
     let facts = Vec.filled(c.times.len(), Fact.Unknown)
     for node in c.nodes {
         facts[node.id] = .Cut(node.branch)
@@ -87,7 +101,8 @@ priv fn valid_history(c: Catalog) -> bool {
     // Include collected runs witnessed only by SQL attribution or a receipt.
     let next = Vec.filled(facts.len(), facts.len())
     let heads: Map<u64, u64> = Map.new()
-    let life = Lifetimes { closed: Set.new(), deadlines: Map.new() }
+    let life = Lifetimes { closed: Set.new(), guarded: Set.new(), deadlines: Map.new() }
+    life.guarded.insert(0)
     let j = 0u64
     for id in 0..facts.len() {
         if j < c.receipts.len() && c.receipts[j].version == id {
@@ -105,7 +120,8 @@ priv fn valid_history(c: Catalog) -> bool {
     // can survive in receipts alone. Recompute the boundary from the clock.
     let floor = window_floor(c.times, oldest(c.times[c.version]))
     for root in c.live {
-        if life.closed.contains(root.id) { return false }
+        if life.closed.contains(root.id) || life.guarded.remove(root.id) != root.protected ||
+            (life.deadlines.get_cloned(root.id) ?? .None) != root.expires_at { return false }
         let cut = root.cut
         let successor = next.len()
         loop {
@@ -115,6 +131,8 @@ priv fn valid_history(c: Catalog) -> bool {
             cut = c.nodes[node_index(c, cut)].prior
         }
     }
+    // An unrecorded raw drop can only explain a missing unprotected branch.
+    if !life.guarded.is_empty() { return false }
     for pin in c.pins { if life.closed.contains(pin.id) { return false } }
     for item in c.receipts {
         let cut = match item.outcome {
