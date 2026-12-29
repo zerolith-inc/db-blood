@@ -225,3 +225,9 @@ major versions. Until the first stable Zerolith DB release, our own APIs and dis
 formats can change without backward compatibility. Keep regression coverage
 throughout development. From stable release onward, track compatibility of
 published interfaces and persisted formats across upgrades.
+
+## License
+
+Zerolith DB is available under the [Functional Source License 1.1 (FSL-1.1-ALv2)](LICENSE.md).
+Two years after we first make each version available, you may also use that
+version under the [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0).

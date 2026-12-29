@@ -5,7 +5,7 @@ import ael.impl
 ael.Requirement("phase_one") {
     title = "Phase 1 release scope"
     statement = "Ship a standalone self-hosted relational database for PostgreSQL applications, protected customer branches and isolated agent workspaces."
-    description = "Publish the source of Zerolith DB under the Functional Source License (FSL). All acceptance flows are required. Automatic idle suspension is an optional capability. Test sleep-specific product transitions when offered and record capability absence explicitly otherwise. Always execute the reference schedules and the equivalent restart and failover checks. A successful local demo establishes only that scenario. Fleet-wide schema rollout, advanced merge, graph, hybrid search, typed SDK, managed hosting, distributed SQL and HTAP are later work."
+    description = "Publish the source of Zerolith DB under the Functional Source License (FSL-1.1-ALv2). All acceptance flows are required. Automatic idle suspension is an optional capability. Test sleep-specific product transitions when offered and record capability absence explicitly otherwise. Always execute the reference schedules and the equivalent restart and failover checks. A successful local demo establishes only that scenario. Fleet-wide schema rollout, advanced merge, graph, hybrid search, typed SDK, managed hosting, distributed SQL and HTAP are later work."
 }
 
 ael.Decision("verification_first") {
