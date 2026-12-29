@@ -250,6 +250,14 @@ restore access through the retired ID. Even a drained portal rejects Execute.
 Bind of a surviving SELECT checks the original identity before reporting
 `25P02`. A fresh ROLLBACK can still run after failure.
 
+The local server has a Zerolith-specific rule for retired targets. PostgreSQL
+has no equivalent branch or named snapshot connection. If an extended Parse,
+Bind, Describe or Execute rejects the target, the server sends `ERROR 3D000`
+and discards requests through Sync. Sync reports `I` or `E`. In `E`, send a fresh
+Parse, Bind and Execute for ROLLBACK. This clears the transaction without
+granting access to a replacement target. Simple Query target rejection still
+ends the connection with `FATAL 57P01`.
+
 After Close on an idle connection or an extended COMMIT or ROLLBACK,
 a Simple Query before Sync returns its own idle ReadyForQuery. This includes
 COMMIT completing as ROLLBACK in a failed block. A new Simple Query INSERT
