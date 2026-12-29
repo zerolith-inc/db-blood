@@ -104,7 +104,10 @@ impl.Bind(ref.invariant("bounded_work")) {
         impl.file("pkg/executor/work_budget_tests.blood", purpose = "Verify atomic row and byte reservations on SQL DML for a shared engine-local principal."),
         impl.file("pkg/executor/work_recovery_tests.blood", purpose = "Recover DML charges with their writes across restart, checkpoint and unknown outcomes."),
         impl.file("pkg/branches/work_recovery_tests.blood", purpose = "Reject truncated charged edits, duplicate checkpoint principals and counter overflow during replay."),
+        impl.file("pkg/executor/catalog_budget_tests.blood", purpose = "Verify zero-row byte charges for table and index definitions, rollback and publication."),
+        impl.file("pkg/transactions/sequence_budget_tests.blood", purpose = "Check independent shared counter charges across retries, rollback and refusal."),
+        impl.file("pkg/executor/catalog_recovery_tests.blood", purpose = "Recover the table definition and the OID cost of a refused index exactly once."),
         impl.file("formal/Budget.cfg", purpose = "Reject overcommit, false refusal, lost charges and post-expiry commit.")
     ]
-    unverified = [impl.Gap { reason = "Verify server identity binding, policy renewal, elapsed execution, failover of reservations and spent work, bulk and catalog changes and independent sequence work." }]
+    unverified = [impl.Gap { reason = "Verify server identity binding, policy renewal, elapsed execution, failover of reservations and spent work, bulk changes and catalog operations beyond CREATE TABLE, ADD COLUMN, CREATE INDEX and DROP INDEX." }]
 }
