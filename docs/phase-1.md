@@ -63,19 +63,23 @@ zerolith branch diff main trial --json
 
 At this point, `main` still contains the two original rows. Only `trial` has the extra column, and only row 2 remains there. The same results must hold after a server restart. This is the first demo we plan to show. **Completing Phase 1 also requires the failure and compatibility tests below.**
 
-### List branches and snapshots
+### Pagination in the first local management server
+
+The following list, history and diff commands are planned for the first local management server. The current executable accepts only `start`.
+
+#### List branches and snapshots
 
 `branch list` and `snapshot list` return one complete JSON result. Name lookups follow the same pages. The CLI discards partial results if any fetch fails.
 
 Scoped `GET /branches` and `GET /snapshots` return increasing IDs. Each page fits in 64 MiB after JSON encoding. Repeat the same optional positive `limit` with the returned `cursor` until the cursor is absent. Start again on 410, including after a database version change or branch expiry changes the list.
 
-### Inspect committed activity
+#### Inspect committed activity
 
 Run `zerolith history --branch-id 3 --limit 10 --json` or `GET /history?branch_id=3&limit=10`. IDs survive retirement and reuse. Omit the branch filter for snapshots. Filter by exact `--agent-id`, `--run-id` or inclusive `--from-version` and `--to-version`. HTTP uses underscores.
 
 `activity` records each committed SQL write transaction once in order. Local `postgres` has no agent or run even with `application_name`. Expiry logs `expire` with a null principal. Reads, rollback, allocations, rejections and retries add nothing. Legacy writes stay unattributed. Receipts outlive activity.
 
-### Compare and page through changes
+#### Compare and page through changes
 
 Run `zerolith branch diff main trial --limit 2 --json` or `GET /diff?left=0&right=3&limit=2`. Pages start on the left. Pin both heads or select versions or Unix seconds with `--left-version`, `--left-at` and their right equivalents. The server pins the base too. A change over the 64 MiB page limit returns 413.
 
