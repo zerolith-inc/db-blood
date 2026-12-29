@@ -98,6 +98,7 @@ impl.Bind(ref.invariant("bounded_work")) {
         impl.file("formal/logical_meter.py", purpose = "Keep consumed plus reserved work within both limits."),
         impl.file("formal/Changes.lean", purpose = "Prove conservation of a charged dimension on transfer and release."),
         impl.file("formal/Budget.tla", purpose = "Interleave two distinct reservations, release, expiry and publication with row limits 0..2 and byte limits 0..3."),
+        impl.file("pkg/executor/logical_cost_tests.blood", purpose = "Match SQL DML costs to fixed v2 record vectors and retain only live changes at transaction boundaries."),
         impl.file("formal/Budget.cfg", purpose = "Reject overcommit, false refusal, lost charges and post-expiry commit.")
     ]
     unverified = [impl.Gap { reason = "Verify real byte vectors, concurrent runtime metering, savepoints, durable reservations, bulk changes and independent sequence work against the product." }]

@@ -25,7 +25,7 @@ def verified(version, edits=0):
 
 def check_head(data, commits, size):
     # Each new WAL generation starts at zero. ZHD2 stores the local version
-    # and required prefix length after its magic and three 16-byte IDs.
+    # and required prefix length after its magic and two 16-byte IDs.
     assert len(data) == 60 and data.startswith(b"ZHD2")
     process["compare"]("WAL head", struct.unpack_from("<QQ", data, 36), (commits, size))
 

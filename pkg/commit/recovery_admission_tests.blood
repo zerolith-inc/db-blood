@@ -123,7 +123,9 @@ test "standalone admission checks the locked namespace before each append" {
 
 // Captured from 7ac87c0, dropping branch 843335770 for tenant t,
 // database d, principal p and request r. Its ID spells ZHD2.
-priv fn misplaced_cli(selector: bool, cut: Option<u64> = .None, generation: u64 = 0)
+priv const OLD_DROP: str = "5a484432000000005a434a31010000000000000074010000000000000064010000000000000070010000000000000072060000000000000044454c45544513000000000000002f6272616e636865732f38343333333537373012000000000000007b22726571756573745f6964223a2272227da6304224"
+
+priv fn misplaced_cli(selector: bool, cut: Option<u64> = .None, generation: u64 = 0, active: bool = false)
     needs { std.sys.Fs, Events, std.r#test.Asserts, std.sys.Env }
     fails { std.sys.IoError, std.Malformed, Error } {
     let tmp = std.r#test.TempDir.new()?
@@ -136,7 +138,7 @@ priv fn misplaced_cli(selector: bool, cut: Option<u64> = .None, generation: u64 
         for _ in 0..generation { journal.rotate([block(1, 1)])? }
         journal.append([42])?
     }
-    let record = std.text.from_hex("5a484432000000005a434a31010000000000000074010000000000000064010000000000000070010000000000000072060000000000000044454c45544513000000000000002f6272616e636865732f38343333333537373012000000000000007b22726571756573745f6964223a2272227da6304224")?
+    let record = std.text.from_hex(OLD_DROP)?
     if selector {
         // A second valid binding for the numeric ID that spells ZJM3.
         record.put_u64_le(0, 860703322)
@@ -146,8 +148,8 @@ priv fn misplaced_cli(selector: bool, cut: Option<u64> = .None, generation: u64 
         record.put_u32_le(end, crc)
     }
     if cut is .Some(n) { record = record[..n].to_vec() }
-    let dir = "$root/log2-${generation + 1}"
-    std.sys.Fs.create_dir(dir)?
+    let dir = if active { "$root/log2-$generation" } else { "$root/log2-${generation + 1}" }
+    if !active { std.sys.Fs.create_dir(dir)? }
     let path = if selector { "$root/.current.v3.blood-tmp-7-8" } else { "$dir/.head.v2.blood-tmp-7-8" }
     let live = if selector { "$root/current.v3" } else { "$root/log2-$generation/head.v2" }
     let clean = std.sys.Fs.read(live)?
@@ -318,11 +320,11 @@ test "publication checks the appended stream even when its timestamp was sampled
         assert std.sys.Fs.write_at(store.log, store.head.end, frame)? == frame.len()
         store.changed = std.sys.Fs.stat_fd(store.log)?.changed.ns
         std.sys.Fs.sync(store.log, .Stable)?
-        check_selected(store, end)?
+        check_selected(store, end, frame)?
         assert std.sys.Fs.write_at(other, store.head.end, foreign)? == frame.len()
         store.changed = std.sys.Fs.stat_fd(store.log)?.changed.ns
         std.sys.Fs.sync(store.log, .Stable)?
-        let refused = try { check_selected(store, end)?; false } catch { Error.Corrupt => true, _ => ? }
+        let refused = try { check_selected(store, end, frame)?; false } catch { Error.Corrupt => true, _ => ? }
         assert refused
     }
 }
@@ -351,5 +353,454 @@ test "every staged head and selector prefix preserves the live journal" {
                 assert std.sys.Fs.read("$dir/$name")? == record
             }
         }
+    }
+}
+
+@tag("live")
+test "unpublished head cannot contain the start of a nonzero WAL position" {
+    provide { std.sys.Host, Silent } { misplaced_cli(false, .Some(39), 371)? }
+}
+
+@tag("live")
+test "every prefix of a genuine unpublished head preserves the previous WAL" {
+    provide { std.sys.Host, Silent } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let db: types.DatabaseId = .{ bytes: [0,0,0,0,90,67,74,49,1,0,0,0,0,0,0,0] }
+        {
+            let journal = Journal.open(root, .Create, db)?
+            defer Journal.close(move journal)
+            for _ in 0..371 { journal.rotate([block(1, 1)])? }
+            journal.append([42])?
+            provide { StopSealed } {
+                let stopped = try { journal.rotate([block(1, 1)])?; false } catch { Error.Unknown => true, _ => ? }
+                assert stopped
+            }
+        }
+        let dir = "$root/log2-372"
+        let head = std.sys.Fs.read("$dir/head.v2")?
+        assert std.bytes.load_u64_le(head, 20) == 372
+        assert std.bytes.load_u64_le(head, 36) == 0
+        for i in 0..=head.len() {
+            if i > 0 { std.sys.Fs.create_dir(dir)? }
+            std.sys.Fs.write("$dir/.head.v2.blood-tmp-7-8", head[..i].to_vec())?
+            let journal = Journal.open(root, .Recover, db)?
+            defer Journal.close(move journal)
+            assert journal.tail()? == [[42]]
+        }
+    }
+}
+
+@tag("live")
+test "active head staging checks the stream even before its seal" {
+    provide { std.sys.Host, Silent } { misplaced_cli(false, .Some(56), 0, true)? }
+}
+
+@tag("live")
+test "publication rejects different data in the same stream at the sampled timestamp" {
+    provide { std.sys.Host, Silent } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = Store.open(tmp.path(), .Create, .{ bytes: [2; 16] }, .{ bytes: [3; 16] })?
+        defer Store.close(move store)
+        let edits: Vec<types.Change> = [.{ key: [1], value: .Some([2]) }]
+        assert store.write(edits)?.value == 1
+        let next = successor(store.head)?
+        let frame = wal.encode(next, store.head.checksum, edits)?
+        let changed = wal.encode(next, store.head.checksum, [.{ key: [1], value: .Some([3]) }])?
+        assert frame.len() == changed.len() && wal.frame_checksum(frame) != wal.frame_checksum(changed)
+        let end = store.head.end + frame.len()
+        assert std.sys.Fs.write_at(store.log, store.head.end, frame)? == frame.len()
+        assert std.sys.Fs.write_at(store.log, store.head.end, changed)? == frame.len()
+        store.changed = std.sys.Fs.stat_fd(store.log)?.changed.ns
+        std.sys.Fs.sync(store.log, .Stable)?
+        let refused = try { check_selected(store, end, frame)?; false } catch { Error.Corrupt => true, _ => ? }
+        assert refused
+    }
+}
+
+@tag("live")
+test "publication refuses a shared log even at the sampled timestamp" {
+    provide { std.sys.Host, Silent } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.join("db")?
+        std.sys.Fs.create_dir(dir)?
+        let store = Store.open(dir, .Create, .{ bytes: [2; 16] }, .{ bytes: [3; 16] })?
+        defer Store.close(move store)
+        assert store.write([.{ key: [1], value: .Some([2]) }])?.value == 1
+        std.sys.Fs.link_os(std.path.OsPath.from_str("$dir/wal.v2"), std.path.OsPath.from_str(tmp.join("copy")?))?
+        store.changed = std.sys.Fs.stat_fd(store.log)?.changed.ns
+        let refused = try { check_selected(store, store.head.end)?; false } catch { Error.Corrupt => true, _ => ? }
+        assert refused
+    }
+}
+
+priv fn detached_head(retired: bool) needs { std.sys.Fs, Events, std.r#test.Asserts, std.sys.Env }
+    fails { std.sys.IoError, std.Malformed, Error } {
+    let tmp = std.r#test.TempDir.new()?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let root = tmp.path()
+    let db: types.DatabaseId = .{ bytes: [0,0,0,0,90,67,74,49,1,0,0,0,0,0,0,0] }
+    {
+        let journal = Journal.open(root, .Create, db)?
+        defer Journal.close(move journal)
+        for _ in 0..371 { journal.rotate([block(1, 1)])? }
+        if retired { journal.rotate([block(1, 1)])? }
+        journal.append([42])?
+        let stopped = try {
+            if retired {
+                provide { StopSwitched } { journal.rotate([block(1, 1)])? }
+            } else {
+                provide { StopSealed } { journal.rotate([block(1, 1)])? }
+            }
+            false
+        } catch { Error.Unknown => true, _ => ? }
+        assert stopped
+    }
+    let dir = "$root/log2-372"
+    let head = std.sys.Fs.read("$dir/head.v2")?
+    let log = std.sys.Fs.read("$dir/wal.v2")?
+    let record = std.text.from_hex(OLD_DROP)?
+    assert std.bytes.eq(head[..28], record[..28])
+    if retired { assert std.bytes.eq(head[20..36], log[24..40]) } else { assert log.is_empty() }
+    assert !std.bytes.eq(head[20..36], record[20..36])
+    let path = "$dir/.head.v2.blood-tmp-7-8"
+    for n in [36u64, 56] {
+        std.sys.Fs.write(path, record[..n].to_vec())?
+        let refused = try {
+            let journal = Journal.open(root, .Recover, db)?
+            Journal.close(move journal)
+            false
+        } catch { Error.Corrupt => true, _ => ? }
+        assert refused && std.bytes.eq(std.sys.Fs.read(path)?, record[..n])
+        assert std.sys.Fs.read("$dir/wal.v2")? == log
+        if !retired || n == 36 { assert std.sys.Fs.read("$dir/head.v2")? == head }
+        if retired && n == 36 { std.sys.Fs.remove("$dir/head.v2")? }
+        if retired && n == 56 { std.sys.Fs.write("$dir/head.v2", head)? }
+    }
+    std.sys.Fs.write(path, head[..36].to_vec())?
+    let journal = Journal.open(root, .Recover, db)?
+    defer Journal.close(move journal)
+    assert !std.sys.Fs.exists(path)?
+}
+
+@tag("live")
+test "retired stream identity survives in the head and in the WAL alone" {
+    provide { std.sys.Host, Silent } { detached_head(true)? }
+}
+
+@tag("live")
+test "unpublished stream identity survives in its installed head" {
+    provide { std.sys.Host, Silent } { detached_head(false)? }
+}
+
+@tag("native")
+test "a replacement after head sync cannot be acknowledged" {
+    for stage in ["head_synced", "published"] {
+        provide { std.sim.SimDisk, std.sys.SimFs, Silent } {
+            std.sys.Fs.make_dir_all("data")?
+            let store = open_test(.Create)?
+            defer Store.close(move store)
+            assert store.write(pair(1))?.value == 1
+            let bytes = std.sys.Fs.read("data/wal.v2")?
+            bytes.append_copy(wal.encode(successor(store.head)?, store.head.checksum, pair(3))?)
+            provide { ReplaceFile(stage, "data/wal.v2", bytes) } {
+                failed_append(mut store, pair(2))?
+            }
+            assert std.sys.Fs.read("data/wal.v2")? == bytes
+        }
+    }
+}
+
+@tag("native")
+test "replay cannot promote different WAL bytes" {
+    for stage in ["replay", "recovery_synced"] {
+        provide { std.sim.SimDisk, std.sys.SimFs, Silent } {
+            std.sys.Fs.make_dir_all("data")?
+            let (old, changed) = {
+                let store = open_test(.Create)?
+                defer Store.close(move store)
+                let old = std.sys.Fs.read("data/head.v2")?
+                let changed = wal.encode(successor(store.head)?, store.head.checksum, pair(2))?
+                assert store.write(pair(1))?.value == 1
+                (old, changed)
+            }
+            std.sys.Fs.write("data/head.v2", old)?
+            provide { ReplaceFile(stage, "data/wal.v2", changed) } {
+                let refused = try {
+                    let store = open_test(.Recover)?
+                    Store.close(move store)
+                    false
+                } catch { Error.Corrupt => true, _ => ? }
+                assert refused
+            }
+            assert std.sys.Fs.read("data/head.v2")? == old
+            assert std.sys.Fs.read("data/wal.v2")? == changed
+        }
+    }
+}
+
+@tag("live")
+test "a detached directory without other evidence cannot authorize a torn foreign head" {
+    provide { std.sys.Host, Silent } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let db: types.DatabaseId = .{ bytes: [0,0,0,0,90,67,74,49,1,0,0,0,0,0,0,0] }
+        {
+            let journal = Journal.open(root, .Create, db)?
+            defer Journal.close(move journal)
+            for _ in 0..374 { journal.rotate([block(1, 1)])? }
+        }
+        let record = std.text.from_hex(OLD_DROP)?
+        for id in [373u64, 372] {
+            let dir = "$root/log2-$id"
+            std.sys.Fs.create_dir(dir)?
+            let path = "$dir/.head.v2.blood-tmp-7-8"
+            std.sys.Fs.write(path, record[..56].to_vec())?
+            let refused = try {
+                let journal = Journal.open(root, .Recover, db)?
+                Journal.close(move journal)
+                false
+            } catch { Error.Corrupt => true, _ => ? }
+            assert refused && std.bytes.eq(std.sys.Fs.read(path)?, record[..56])
+            std.sys.Fs.remove(path)?
+        }
+        let live = Journal.open(root, .Recover, db)?
+        defer Journal.close(move live)
+        assert live.blocks()? == [block(1, 1)]
+    }
+}
+
+// Model two writes in one filesystem timestamp tick by sampling the common
+// metadata after replacement. Keep the decoded head and expected frame.
+priv fn same_tick(replay: bool) needs { std.sys.Fs, Events, std.r#test.Asserts, std.sys.Env }
+    fails { Error, std.sys.IoError, wal.Error } {
+    let tmp = std.r#test.TempDir.new()?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let store = Store.open(tmp.path(), .Create, .{ bytes: [2; 16] }, .{ bytes: [3; 16] })?
+    defer Store.close(move store)
+    assert store.write(pair(1))?.value == 1
+    let prior = store.head
+    let next = successor(prior)?
+    let frame = wal.encode(next, prior.checksum, pair(2))?
+    let changed = wal.encode(next, prior.checksum, pair(3))?
+    assert frame.len() == changed.len()
+    assert store.write(pair(2))?.value == 2
+    let decoded = store.head
+    if replay { save_head(prior, store.path)? }
+    assert std.sys.Fs.write_at(store.log, prior.end, changed)? == frame.len()
+    let image = std.sys.Fs.stat_fd(store.log)?
+    store.changed = image.changed.ns
+    let refused = try {
+        if replay { check_repair(store, image, prior, decoded)? }
+        else { check_selected(store, decoded.end, frame)? }
+        false
+    } catch { Error.Corrupt => true, _ => ? }
+    assert refused
+}
+
+@tag("live")
+test "replay rechecks its decoded prefix on a coarse clock" {
+    provide { std.sys.Host, Silent } { same_tick(true)? }
+}
+
+@tag("live")
+test "publication rechecks the last frame on a coarse clock" {
+    provide { std.sys.Host, Silent } { same_tick(false)? }
+}
+
+@tag("live")
+test "staged heads survive a second stop during predecessor collection" {
+    provide { std.sys.Host, Silent } {
+        for cut in [44u64, 60] {
+            let tmp = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let root = tmp.path()
+            let db: types.DatabaseId = .{ bytes: [2; 16] }
+            let dir = "$root/log2-0"
+            {
+                let journal = Journal.open(root, .Create, db)?
+                defer Journal.close(move journal)
+                let empty = std.sys.Fs.read("$dir/head.v2")?
+                journal.append([42])?
+                let head = std.sys.Fs.read("$dir/head.v2")?
+                std.sys.Fs.write("$dir/.head.v2.blood-tmp-7-8", head[..cut].to_vec())?
+                std.sys.Fs.write("$dir/head.v2", empty)?
+            }
+            {
+                let journal = Journal.open(root, .Recover, db)?
+                defer Journal.close(move journal)
+                assert journal.tail()? == [[42]]
+                provide { StopSwitched } {
+                    let stopped = try { journal.rotate([block(1, 42)])?; false } catch { Error.Unknown => true, _ => ? }
+                    assert stopped
+                }
+            }
+            // A collector may lose both installed names before the directory.
+            std.sys.Fs.remove("$dir/head.v2")?
+            std.sys.Fs.remove("$dir/wal.v2")?
+            let journal = Journal.open(root, .Recover, db)?
+            defer Journal.close(move journal)
+            assert journal.blocks()? == [block(1, 42)]
+            assert journal.tail()?.is_empty()
+            assert !std.sys.Fs.exists(dir)?
+        }
+    }
+}
+
+@tag("live")
+test "staged heads require the actual frame before truncating a torn tail" {
+    provide { std.sys.Host, Silent } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let db: types.DatabaseId = .{ bytes: [2; 16] }
+        let branch: types.BranchId = .{ bytes: [3; 16] }
+        let (empty, short) = {
+            let store = Store.open(root, .Create, db, branch)?
+            defer Store.close(move store)
+            let old = std.sys.Fs.read(store.path)?
+            assert store.write([.{ key: [1], value: .Some([]) }])?.value == 1
+            (old, std.sys.Fs.read(store.path)?)
+        }
+        let stage = "$root/.head.v2.blood-tmp-7-8"
+        let next = types.Snapshot { database: db, branch, version: .{ value: 1 } }
+        let full = wal.encode(next, 0, [.{ key: [1], value: .Some([2]) }])?
+        assert full.len() == 78 && std.bytes.load_u64_le(short, 44) == 77
+        for cut in [44u64, 60] {
+            std.sys.Fs.write(stage, short[..cut].to_vec())?
+            std.sys.Fs.write("$root/head.v2", empty)?
+            let torn = full[..77].to_vec()
+            std.sys.Fs.write("$root/wal.v2", torn)?
+            let refused = try {
+                let store = Store.open(root, .Recover, db, branch)?
+                Store.close(move store)
+                false
+            } catch { Error.Corrupt => true, _ => ? }
+            assert refused
+            assert std.sys.Fs.read("$root/wal.v2")? == torn
+            assert std.sys.Fs.read("$root/head.v2")? == empty
+            assert std.bytes.eq(std.sys.Fs.read(stage)?, short[..cut])
+        }
+    }
+}
+
+@tag("live")
+test "repair rechecks the torn suffix on a coarse clock" {
+    provide { std.sys.Host, Silent } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = Store.open(tmp.path(), .Create, .{ bytes: [2; 16] }, .{ bytes: [3; 16] })?
+        defer Store.close(move store)
+        let frame = wal.encode(successor(store.head)?, 0, pair(1))?
+        assert store.write(pair(1))?.value == 1
+        check_selected(store, store.head.end, frame)?
+        for magic in ["ZWL2", "ZWL1"] {
+            assert std.sys.Fs.write_at(store.log, store.head.end, std.bytes.of_str(magic))? == 4
+            let sample = std.sys.Fs.stat_fd(store.log)?
+            let refused = try { check_repair(store, sample, store.head, store.head)?; false }
+                catch { Error.Corrupt => true, _ => ? }
+            assert refused == (magic == "ZWL1")
+        }
+    }
+}
+
+@tag("live")
+test "retired installed heads require the complete sealed record even after WAL collection" {
+    provide { std.sys.Host, Silent } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let db: types.DatabaseId = .{ bytes: [0,0,0,0,90,67,74,49,1,0,0,0,0,0,0,0] }
+        let dir = "$root/log2-372"
+        let path = "$dir/head.v2"
+        let valid = {
+            let journal = Journal.open(root, .Create, db)?
+            defer Journal.close(move journal)
+            for _ in 0..372 { journal.rotate([block(1, 1)])? }
+            journal.append([42])?
+            let head = std.sys.Fs.read(path)?
+            for _ in 0..2 { journal.rotate([block(1, 42)])? }
+            head
+        }
+        std.sys.Fs.create_dir(dir)?
+        let record = std.text.from_hex(OLD_DROP)?
+        assert std.bytes.eq(record[..28], valid[..28])
+        let damaged = valid.clone()
+        damaged[59] = damaged[59] ^ 1
+        for data in [record.slice(0, 56), record.slice(0, 60), valid.slice(0, 59), damaged] {
+            std.sys.Fs.write(path, data)?
+            let refused = try {
+                let journal = Journal.open(root, .Recover, db)?
+                Journal.close(move journal)
+                false
+            } catch { Error.Corrupt => true, _ => ? }
+            assert refused && std.sys.Fs.read(path)? == data
+        }
+        std.sys.Fs.write(path, valid)?
+        let journal = Journal.open(root, .Recover, db)?
+        defer Journal.close(move journal)
+        assert journal.blocks()? == [block(1, 42)]
+        assert !std.sys.Fs.exists(dir)?
+    }
+}
+
+@tag("live")
+test "a clean recovery rechecks its entire decoded prefix on a coarse clock" {
+    provide { std.sys.Host, Silent } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = Store.open(tmp.path(), .Create, .{ bytes: [2; 16] }, .{ bytes: [3; 16] })?
+        defer Store.close(move store)
+        let changed = wal.encode(successor(store.head)?, 0, pair(3))?
+        assert store.write(pair(1))?.value == 1
+        assert store.write(pair(2))?.value == 2
+        check_repair(store, std.sys.Fs.stat_fd(store.log)?, store.head, store.head)?
+        assert std.sys.Fs.write_at(store.log, 0, changed)? == changed.len()
+        let refused = try {
+            check_repair(store, std.sys.Fs.stat_fd(store.log)?, store.head, store.head)?
+            false
+        } catch { Error.Corrupt => true, _ => ? }
+        assert refused
+    }
+}
+
+@tag("live")
+test "a misplaced sealed head needs the selected copy before collection" {
+    provide { std.sys.Host, Silent } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db: types.DatabaseId = .{ bytes: [2; 16] }
+        let root = tmp.join("live")?
+        let other = tmp.join("other")?
+        for (path, value) in [(root.clone(), 42u8), (other.clone(), 43u8)] {
+            std.sys.Fs.create_dir(path)?
+            let journal = Journal.open(path, .Create, db)?
+            defer Journal.close(move journal)
+            journal.append([value])?
+        }
+        let selected = std.sys.Fs.read("$root/log2-0/head.v2")?
+        let different = std.sys.Fs.read("$other/log2-0/head.v2")?
+        assert selected != different && selected.len() == different.len()
+        let dir = "$root/log2-1"
+        std.sys.Fs.create_dir(dir)?
+        let staged = "$dir/.head.v2.blood-tmp-7-8"
+        std.sys.Fs.write(staged, different)?
+        let refused = try {
+            let journal = Journal.open(root, .Recover, db)?
+            Journal.close(move journal)
+            false
+        } catch { Error.Corrupt => true, _ => ? }
+        assert refused
+        assert std.sys.Fs.read(staged)? == different
+        assert std.sys.Fs.read("$root/log2-0/head.v2")? == selected
+        std.sys.Fs.write(staged, selected)?
+        let journal = Journal.open(root, .Recover, db)?
+        defer Journal.close(move journal)
+        assert journal.tail()? == [[42]]
+        assert !std.sys.Fs.exists(dir)?
     }
 }

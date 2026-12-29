@@ -1,0 +1,190 @@
+namespace executor
+
+// Frozen separately with big-endian struct.pack, UTF-8 strings and raw
+// two's-complement integers. Neither heap nor index bytes are an oracle.
+test "logical cost v2 preserves the full typed tuple, stable identity and both keys" {
+    let t = catalog.Table { name: "t", columns: [
+        .{ name: "k", kind: .TextC, primary: true }, .{ name: "n", kind: .Bigint }, .{ name: "v", kind: .TextC },
+    ], indexes: [] }
+    let id = Identity { branch: 7, oid: 16384 }
+    let a: Vec<keys.Value> = [.Text("a"), .Bigint(-1), .Null]
+    let empty: Vec<keys.Value> = [.Text("a"), .Bigint(-1), .Text("")]
+    let snow: Vec<keys.Value> = [.Text("a"), .Bigint(-1), .Text("雪")]
+    let moved: Vec<keys.Value> = [.Text("猫"), .Bigint(-1), .Text("雪")]
+    let vectors: Vec<(Vec<u8>,u64,str)> = [
+        (logical_record(id,t,1,.Insert,[],a)?, 44, "02490000000000000007000040000000000161000374010000000161620100000008ffffffffffffffff7400"),
+        (logical_record(id,t,1,.Insert,[],empty)?, 48, "02490000000000000007000040000000000161000374010000000161620100000008ffffffffffffffff740100000000"),
+        (logical_record(id,t,1,.Insert,[],snow)?, 51, "02490000000000000007000040000000000161000374010000000161620100000008ffffffffffffffff740100000003e99baa"),
+        (logical_record(id,t,1,.Update,snow,snow)?, 52, "0255000000000000000700004000000000016100000374010000000161620100000008ffffffffffffffff740100000003e99baa"),
+        (logical_record(id,t,1,.Update,snow,moved)?, 61, "025500000000000000070000400000000001610100000003e78cab0003740100000003e78cab620100000008ffffffffffffffff740100000003e99baa"),
+        (logical_record(id,t,1,.Delete,moved,[])?, 21, "024400000000000000070000400000000003e78cab"),
+        (logical_record(.{ branch: 8, oid: 16385 },t,1,.Delete,moved,[])?, 21, "024400000000000000080000400100000003e78cab"),
+    ]
+    for (bytes, length, hex) in vectors {
+        assert bytes.len() == length
+        assert bytes == std.text.from_hex(hex)?
+    }
+    let heap = catalog.Table { name: "u", columns: [.{ name: "n", kind: .Bigint }], indexes: [] }
+    assert logical_record(id,heap,2,.Insert,[],[.Null])? ==
+        std.text.from_hex("024900000000000000070000400000000008000000000000000200016200")?
+}
+
+priv fn cost(rows: u64, write_bytes: u64) -> transactions.LogicalCost { .{ rows, write_bytes } }
+
+@tag("native")
+test "logical cost counts transient and equal SQL writes even when replies and final rows coincide" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("meter")?
+        let e = open_engine("meter", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let setup = s.query(mut e, 1, "CREATE TABLE t(k text PRIMARY KEY, n bigint, v text); CREATE INDEX iv ON t(v); INSERT INTO t VALUES ('a',-1,NULL)")?
+        assert setup.results == [.Command("CREATE TABLE"), .Command("CREATE INDEX"), .Command("INSERT 0 1")]
+        assert s.committed_cost() == cost(1,44)
+        let a = s.query(mut e, 2, "UPDATE t SET v=''; UPDATE t SET v=NULL; SELECT * FROM t")?
+        assert s.committed_cost() == cost(3,138)
+        let b = s.query(mut e, 3, "UPDATE t SET v='雪'; UPDATE t SET v=NULL; SELECT * FROM t")?
+        assert a == b && b.results[0] == .Command("UPDATE 1") && b.results[1] == .Command("UPDATE 1")
+        let .Rows { rows, .. } = b.results[2] else { fail NotFound {} }
+        assert rows == [[.Some("a"),.Some("-1"),.None]]
+        assert s.committed_cost() == cost(5,235)
+        let changed = s.query(mut e, 4, "BEGIN; UPDATE t SET v='雪'; UPDATE t SET v='雪'; UPDATE t SET k='猫'; UPDATE t SET k='猫'")?
+        assert changed.results == [.Command("BEGIN"), .Command("UPDATE 1"), .Command("UPDATE 1"), .Command("UPDATE 1"), .Command("UPDATE 1")]
+        assert s.pending_cost(e)? == cost(4,221)
+        assert s.committed_cost() == cost(5,235)
+        let missed = s.query(mut e, 5, "DELETE FROM t WHERE k='a'; UPDATE t SET n=0 WHERE k='a'; COMMIT")?
+        assert missed.results == [.Command("DELETE 0"), .Command("UPDATE 0"), .Command("COMMIT")]
+        assert s.pending_cost(e)? == cost(0,0) && s.committed_cost() == cost(9,456)
+        let .Rows { rows: final_rows, .. } = s.query(mut e, 6, "SELECT * FROM t")?.results[0] else { fail NotFound {} }
+        assert final_rows == [[.Some("猫"),.Some("-1"),.Some("雪")]]
+        assert s.query(mut e, 7, "DELETE FROM t")?.results == [.Command("DELETE 1")]
+        assert s.committed_cost() == cost(10,477)
+    }
+}
+
+@tag("native")
+test "logical cost rewinds partial statements and uncommitted prefixes on duplicate keys and abort" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("meter")?
+        let e = open_engine("meter", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let _ = s.query(mut e, 1, "CREATE TABLE t(k text PRIMARY KEY, n bigint, v text); INSERT INTO t VALUES ('猫',-1,'雪')")?
+        let initial = s.query(mut e, 2, "SELECT * FROM t")?
+        assert s.committed_cost() == cost(1,55)
+        for explicit in [true,false] {
+            if explicit { assert s.query(mut e, 3, "BEGIN")?.state is .InTrans }
+            let failed = s.query(mut e, 4, "DELETE FROM t; INSERT INTO t VALUES ('a',-1,''),('a',-1,NULL)")?
+            assert failed.results == [.Command("DELETE 1"), .Failure(.{ code: "23505", schema: "public", table: "t", constraint: "t_pkey" })]
+            assert s.pending_cost(e)? == cost(0,0)
+            if explicit {
+                assert failed.state is .InError
+                assert s.query(mut e, 5, "COMMIT")?.results == [.Command("ROLLBACK")]
+            } else { assert failed.state is .Idle }
+            assert s.query(mut e, 6, "SELECT * FROM t")? == initial
+            assert s.committed_cost() == cost(1,55)
+        }
+        let _ = s.query(mut e, 7, "BEGIN; DELETE FROM t; ROLLBACK")?
+        assert s.query(mut e, 8, "SELECT * FROM t")? == initial
+        assert s.pending_cost(e)? == cost(0,0) && s.committed_cost() == cost(1,55)
+    }
+}
+
+@tag("native")
+test "logical cost restores the statement mark on retry and skips a changed predicate" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("meter")?
+        let e = open_engine("meter", .Create)?
+        defer transactions.Engine.close(move e)
+        let a = Session.new(0)
+        let b = Session.new(0)
+        let _ = a.query(mut e, 1, "CREATE TABLE t(k bigint PRIMARY KEY,v text); INSERT INTO t VALUES(1,'a'),(2,'a')")?
+        assert a.committed_cost() == cost(2,98)
+        let _ = a.query(mut e, 2, "BEGIN; UPDATE t SET v='b' WHERE k=2")?
+        let wait = b.query(mut e, 3, "BEGIN; INSERT INTO t VALUES(3,'c'); UPDATE t SET v='雪' WHERE v='a'; COMMIT")?
+        assert wait.waiting && wait.results == [.Command("BEGIN"),.Command("INSERT 0 1")]
+        assert b.pending_cost(e)? == cost(2,101)
+        assert b.resume(mut e, 4)?.waiting && b.pending_cost(e)? == cost(2,101)
+        let _ = a.query(mut e, 5, "COMMIT")?
+        assert b.resume(mut e, 6)?.results == [.Command("UPDATE 1"),.Command("COMMIT")]
+        assert b.pending_cost(e)? == cost(0,0) && b.committed_cost() == cost(2,101)
+        assert a.committed_cost() == cost(3,148)
+        let .Rows { rows, .. } = b.query(mut e, 7, "SELECT * FROM t ORDER BY k")?.results[0] else { fail NotFound {} }
+        assert rows == [[.Some("1"),.Some("雪")],[.Some("2"),.Some("b")],[.Some("3"),.Some("c")]]
+    }
+}
+
+@tag("native")
+test "logical cost follows engine savepoints for duplicate rows without a primary key" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("meter")?
+        let e = open_engine("meter", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let _ = s.query(mut e, 1, "CREATE TABLE t(n bigint); BEGIN; INSERT INTO t VALUES(NULL),(NULL)")?
+        assert s.pending_cost(e)? == cost(2,60)
+        e.savepoint(s.tx, "p")?
+        assert s.query(mut e, 2, "DELETE FROM t")?.results == [.Command("DELETE 2")]
+        assert s.pending_cost(e)? == cost(4,112)
+        e.rollback_to(s.tx, "p")?
+        assert s.pending_cost(e)? == cost(2,60)
+        assert s.query(mut e, 3, "UPDATE t SET n=-1")?.results == [.Command("UPDATE 2")]
+        e.release(s.tx, "p")?
+        assert s.pending_cost(e)? == cost(4,146)
+        let .Rows { rows, .. } = s.query(mut e, 4, "COMMIT; SELECT * FROM t")?.results[1] else { fail NotFound {} }
+        assert rows == [[.Some("-1")],[.Some("-1")]]
+        assert s.committed_cost() == cost(4,146)
+    }
+}
+
+@tag("native")
+test "logical cost resolves the creating branch for inherited and uncommitted relations" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("meter")?
+        let e = open_engine("meter", .Create)?
+        defer transactions.Engine.close(move e)
+        let parent = Session.new(0)
+        assert parent.query(mut e, 1, "CREATE TABLE t(n bigint)")?.results == [.Command("CREATE TABLE")]
+        let child = e.manage(2, .Fork { branch: 0, at: .Head, name: [1] })?
+        let s = Session.new(child)
+        assert s.query(mut e, 3, "BEGIN; CREATE TABLE u(n bigint)")?.results == [.Command("BEGIN"), .Command("CREATE TABLE")]
+        e.start_at(s.tx, 4)?
+        let inherited = relation_identity(mut e, s.tx, "t")?
+        let private_table = relation_identity(mut e, s.tx, "u")?
+        assert inherited.branch == 0 && inherited.oid == 16384
+        assert private_table.branch == child && private_table.oid == 16385
+        e.end_statement(s.tx)?
+        s.disconnect(mut e)?
+    }
+}
+
+@tag("native")
+test "logical cost counts bound values at Execute and publishes only on successful Sync" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("meter")?
+        let e = open_engine("meter", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let _ = s.query_live(mut e, "CREATE TABLE t(k text PRIMARY KEY,n bigint,v text)")?
+        let snow = BindInputs { count: 1, values: [.{ format: 0, bytes: .Some([0xe9,0x9b,0xaa]) }] }
+        for abort in [true,false] {
+            assert s.parse_live(mut e, r"INSERT INTO t VALUES ('a',-1,$1)")?.results == [.Empty]
+            assert s.resolve_live(mut e, .None)?.parameter_types == .Some([25])
+            assert s.resolve_live(mut e, .Some(0), snow)?.results == [.Empty]
+            assert s.pending_cost(e)? == cost(0,0)
+            assert s.execute_live(mut e)?.results == [.Command("INSERT 0 1")]
+            assert s.pending_cost(e)? == cost(1,51) && s.committed_cost() == cost(0,0)
+            if abort {
+                assert s.query_live(mut e, "DELETE FROM t")?.results == [.Failure(.{ code: "0A000" })]
+                assert s.pending_cost(e)? == cost(0,0)
+            }
+            assert s.sync_live(mut e)? == .Idle
+            assert s.pending_cost(e)? == cost(0,0)
+            if abort { assert s.committed_cost() == cost(0,0) }
+        }
+        assert s.sync_live(mut e)? == .Idle
+        assert s.committed_cost() == cost(1,51)
+        assert s.query_live(mut e, "DELETE FROM t")?.results == [.Command("DELETE 1")]
+        assert s.committed_cost() == cost(2,70)
+    }
+}
