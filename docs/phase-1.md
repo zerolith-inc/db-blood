@@ -476,6 +476,8 @@ See the [prerequisites for implementation](preflight.md) for each operation's ac
 
 For the local KV store, we generate operations with TLA+, run them in Blood and recheck the recorded order with TLC. We compare every recovered version against an independent full copy. We inject repeated faults with SimDisk and verify the binary search for versions in Lean. Shutdown and promotion tests on three PostgreSQL nodes validate the history checker. M7 separately requires the [quorum acceptance procedure](../.ael/quorum.k) on three Blood nodes, including network partitions and nodes rejoining.
 
+The [Blood handoff test](quorum.md#replaying-the-handoff-in-three-blood-processes) checks four WAL histories over local IPC. It covers isolation, restart after voting, rejoin, refusal of delayed decisions and fresh read fencing until uncertain publication is confirmed. Cross-host partitions and SQL replies remain open.
+
 The [default executable](../main.blood) checks the value of one key as seen from a forked child. A separate [KV test executable](../kvcheck.blood) exercises real persistence and recovery. The [local KV tests](local-kv.md) verify that the storage destination stays fixed even if the parent directory is swapped, the store rejects WAL shared through hard links and committed history survives another crash immediately after recovery. You can build and test the default package without Cargo. Independent Rust comparisons run in a dedicated environment. See [verification methods and coverage](verification-tools.md) for the guarantees each test provides. A test cannot count as passing until the relevant implementation exists and the test has run.
 
 ## Standalone storage identity
@@ -492,7 +494,9 @@ previous WAL available for repair. Recovery rechecks the selected generation
 before removing old files.
 Each journal frame must contain one put at the empty key. A member also
 checks the checkpoint, accepted ballot and publication markers against
-the complete WAL before replay, repair or collection.
+the complete WAL before replay, repair or collection. A failed decision
+read after publication leaves the outcome unknown and fresh reads blocked
+until the leader confirms publication.
 The CLI journal scopes its ZCJ2 key by database, principal and request ID.
 Each record starts with ZCR2 and four reserved zero bytes, followed by the
 key and numeric target ID. This keeps all target IDs distinct from the type
