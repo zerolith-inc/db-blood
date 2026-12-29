@@ -72,6 +72,16 @@ def prepared_targets(conn):
           b"CREATE INDEX new_idx ON shadow USING btree (k)"]],
           values(definitions, [(b"pg_get_indexdef", 25, -1, 0)] * 2))
 
+    # A prepared statement outlives the aborted creation of its first target.
+    command(conn, "BEGIN", "BEGIN", state="INTRANS")
+    command(conn, "CREATE TABLE repl(k bigint)", "CREATE TABLE", state="INTRANS")
+    plan = pg.prepare(b"retry", b"INSERT INTO repl VALUES(8)")
+    check("prepare before rollback", probe["pq"].ExecStatus.COMMAND_OK, plan.status)
+    command(conn, "ROLLBACK", "ROLLBACK")
+    command(conn, "CREATE TEMP TABLE repl(k bigint)", "CREATE TABLE")
+    check("rebind after rollback", b"INSERT 0 1", pg.exec_prepared(b"retry", []).command_status)
+    check("replacement", b"8", command(conn, "SELECT k FROM repl", "SELECT 1").get_value(0, 0))
+
 
 def exercise(conn):
     prepared_targets(conn)
@@ -124,6 +134,7 @@ def exercise(conn):
 
 def readback(conn):
     permanent_rows(conn)
+    command(conn, "SELECT k FROM repl", "42P01")
     command(conn, "SELECT label FROM fields", "SELECT 0")
     command(conn, "SELECT body FROM fields", "42703")
 
