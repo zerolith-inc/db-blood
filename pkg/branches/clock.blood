@@ -58,13 +58,15 @@ priv fn Database.save_clock(mut db: Database, tag: str, now: u64)
     db.observed = now
 }
 
+@derive(Copy)
+priv enum AccessView { Unbound, Dispatch(u64), History(u64, bool) }
+
 // A dispatch uses the same branch for its catalog lookups, lock checks
 // and validation. An admission cannot follow a database across reopen.
 @derive(Copy)
 pub struct Access {
     priv instance: u64, priv target: u64, priv at: Option<u64>,
-    priv live_generation: u64 = 0,
-    priv reader: Option<u64> = .None, priv snapshot: bool = false,
+    priv live_generation: u64 = 0, priv view: AccessView = .Unbound,
 }
 
 // A historical session owns one registered reader. Only its immutable
@@ -74,11 +76,14 @@ pub fn Database.history(mut db: Database, now: u64, view: View) -> (Access, u64)
     let reader = db.acquire(now, view)?
     let target = match view { .Branch { id, .. } => id, .Snapshot(id) => id }
     let access = Access { instance: db.instance, target, at: .Some(now),
-        reader: .Some(reader), snapshot: view is .Snapshot(_) }
+        view: .History(reader, view is .Snapshot(_)) }
     (access, db.cut(reader)?)
 }
 
-pub fn Access.reader(access: Access) -> Option<u64> { access.reader }
+pub fn Access.reader(access: Access) -> Option<u64> {
+    if access.view is .History(reader, _) { return .Some(reader) }
+    .None
+}
 pub fn Access.target(access: Access) -> u64 { access.target }
 
 pub fn Database.readmit(mut db: Database, access: Access, now: u64) -> Access
@@ -88,13 +93,14 @@ pub fn Database.readmit(mut db: Database, access: Access, now: u64) -> Access
     let next = access
     next.at = .Some(now)
     next.live_generation = db.live_generation
-    let _ = db.current(next)?
+    let cut = resolve_access(db, next)?
+    if next.reader().is_none() { next.view = .Dispatch(cut) }
     next
 }
 
 pub fn Database.finish_history(mut db: Database, access: Access) fails { Error } {
     if access.instance != db.instance { fail .Invalid }
-    let .Some(reader) = access.reader else { fail .Invalid }
+    let .Some(reader) = access.reader() else { fail .Invalid }
     db.finish(reader)?
 }
 
@@ -111,33 +117,67 @@ pub fn Database.untimed_statement(db: Database, branch: u64) -> Access fails { E
 pub fn Database.unbounded(db: Database, branch: u64) -> Access fails { Error } {
     if db.journal is .Remote(_, _, _) { fail .Unavailable }
     let access = Access { instance: db.instance, target: branch, at: .None }
-    let _ = db.current(access)?
+    let _ = resolve_access(db, access)?
     access
 }
 
 pub fn Database.admit(mut db: Database, branch: u64, now: u64) -> Access
     needs { std.sys.Fs, commit.Events } fails { Error } {
-    db.readmit(.{ instance: db.instance, target: branch, at: .None }, now)?
+    // A standalone branch handle carries no statement cut. Only statement
+    // dispatch or resumption may authorize a group of row operations.
+    let access = db.readmit(.{ instance: db.instance, target: branch, at: .None }, now)?
+    access.suspend()
+    access
 }
 
-pub fn Database.current(db: Database, access: Access) -> u64 fails { Error } {
+priv fn resolve_access(db: Database, access: Access) -> u64 fails { Error } {
     ready(db)?
     if access.instance != db.instance { fail .Invalid }
-    if access.reader.is_none() && access.live_generation != db.live_generation { fail .Unavailable }
-    let root = if access.snapshot { db.catalog.pins[find_root(db.catalog.pins, access.target)?] }
+    if access.reader().is_none() && access.live_generation != db.live_generation { fail .Unavailable }
+    let root = if access.view is .History(_, true) { db.catalog.pins[find_root(db.catalog.pins, access.target)?] }
         else { db.catalog.live[find_root(db.catalog.live, access.target)?] }
     if root.expires_at is .Some(deadline) {
         let .Some(at) = access.at else { fail .Invalid }
         if at >= deadline || db.observed >= deadline { fail .Invalid }
     }
-    if access.reader is .Some(reader) { return db.cut(reader)? }
+    if access.reader() is .Some(reader) { return db.cut(reader)? }
     root.cut
+}
+
+// A retained live handle identifies a branch, not permission to answer
+// another request. The exclusive borrow keeps the head stable during I/O.
+pub fn Database.current(mut db: Database, access: Access) -> u64 needs { std.sys.Fs } fails { Error } {
+    let cut = resolve_access(db, access)?
+    if access.reader().is_none() && db.journal is .Remote(_, _, _) { fresh(mut db)? }
+    cut
+}
+
+// Row locks and validation in a single admitted dispatch can reuse only
+// that decision's cut. Never follow a later remote head without a vote.
+pub fn Database.admitted_cut(db: Database, access: Access) -> u64 fails { Error } {
+    let cut = resolve_access(db, access)?
+    if db.journal is .Remote(_, _, _) && access.reader().is_none() {
+        let .Dispatch(admitted) = access.view else { fail .Unavailable }
+        if admitted != cut { fail .Unavailable }
+    }
+    cut
+}
+
+pub fn Access.suspend(mut access: Access) {
+    if access.view is .Dispatch(_) { access.view = .Unbound }
+}
+
+pub fn Database.resume_access(mut db: Database, access: Access) -> Access needs { std.sys.Fs } fails { Error } {
+    let next = access
+    let cut = db.current(access)?
+    if next.reader().is_none() { next.view = .Dispatch(cut) }
+    next
 }
 
 pub fn Database.check_live(mut db: Database, branch: u64, now: u64) -> u64
     needs { std.sys.Fs, commit.Events } fails { Error } {
     let access = db.admit(branch, now)?
-    db.current(access)?
+    resolve_access(db, access)?
 }
 
 pub fn Database.heads_at(mut db: Database, now: u64) -> Vec<Root>

@@ -22,7 +22,7 @@ def exchange(leader, peer, command, expected, cut=None):
         op = result.partition(" ")[0]
         if op not in ("promise", "follow", "probe", "decide"):
             break
-        if op == "probe" and cut == "admission" and decisions == [True, False, False] and not interrupted:
+        if op == "probe" and cut == "admission" and decisions == [False, False] and not interrupted:
             interrupted = True
             result = leader.send("offline")
             continue
@@ -101,6 +101,10 @@ def handoff(stack, root, traffic, one, two, three, cut):
     require(len(agreed), before + 1)
     require(json.loads(two.send("inspect"))["entries"], [])
     three = restart(stack, root, three, traffic)
+    # The next promise can clear the publication marker and adoption can
+    # republish even an unacknowledged tail. Inspect recovery in isolation.
+    require(json.loads(three.send("inspect"))["entries"], agreed)
+    require(json.loads(three.send("publication")), before + int(cut != "before"))
     promote(two, three, 2)
     query(two, three, SELECT, BASE)
     query(two, three, SELECT, CHILD, 2)
@@ -144,14 +148,34 @@ def corrupt(stack, root, traffic, one, two, three, incumbent):
     query(two, one, SELECT, BASE)
     require(json.loads(one.send("inspect"))["entries"], committed)
     two = restart(stack, root, two, traffic)
-    require(exchange(two, one, "admission 3", "fenced", "admission"), [True, False, False, False])
+    require(exchange(two, one, "admission 3", "checking"), [True])
+    require(exchange(two, one, "disconnect", "fenced", "admission"), [False, False, False])
+
+
+def retained(stack, root, traffic, one, two, three, operation):
+    require(exchange(one, three, "admission 1", "checking"), [True])
+    if operation in ("resume", "retry"):
+        exchange(one, three, "wait", "started")
+        require(one.send("lock"), "waiting")
+        if operation == "resume":
+            require(exchange(one, three, "resume", "resumed"), [False])
+            return
+    else:
+        require(True in exchange(one, three, "retain", "held"), True)
+    require(exchange(two, three, "admission 2", "checking"), [True])
+    require(True in exchange(two, three, "write", "updated"), True)
+    exchange(one, None, operation, "unavailable")
+    if operation != "retry":
+        require(one.send("snapshot"), "original")
+        exchange(one, None, "admit", "unavailable")
 
 
 if __name__ == "__main__":
     failure = Path("target/evidence/quorum-sql-failure.json")
     failure.parent.mkdir(parents=True, exist_ok=True)
     failure.unlink(missing_ok=True)
-    for case, variants in ((handoff, (None, "before", "after")), (corrupt, (False, True))):
+    for case, variants in ((handoff, (None, "before", "after")), (corrupt, (False, True)),
+                           (retained, ("read", "head", "changed", "resume", "retry"))):
         for variant in variants:
             traffic = []
             try:
@@ -162,4 +186,4 @@ if __name__ == "__main__":
             except Exception:
                 failure.write_text(json.dumps(dict(case=case.__name__, variant=variant, traffic=traffic)) + "\n")
                 raise
-    print("Replicated SQL: 3 handoffs, 2 corrupt selections, rollback, read fences and rejoin.")
+    print("Replicated SQL: 3 handoffs, 2 corrupt selections, rollback, retained access, wait retries and rejoin.")
