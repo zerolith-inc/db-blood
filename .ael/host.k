@@ -83,6 +83,7 @@ ael.Operation(ref.component("host"), "resume") {
 impl.Bind(ref.invariant("restorable_root")) {
     verified_by = [
         impl.file("formal/durable_space.c", purpose = "Supply bounded writer filesystem samples to the release server during an outage."),
+        impl.file("pkg/commit/cutover_space_tests.blood", purpose = "Require one additional file at rotation for an existing receipt or a held archive copy, independently of replay reservations."),
         impl.file("pkg/host/space_tests.blood", purpose = "Check capacity before checkpoint, clock frames and appends across rotation with a pinned replay."),
         impl.file("formal/restore_status.py", purpose = "Compare live SQL and checkpoint cuts with verified S3 replay, missing objects, selector loss and interrupted uploads. Kill status at the selector recheck and verify no replay writes or store changes."),
         impl.file("formal/SingleServer.tla", purpose = "Bound one SQL commit during a pinned transfer, crash or finish, retry and restore from the selected prefix."),
