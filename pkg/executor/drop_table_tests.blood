@@ -19,3 +19,63 @@ test "DROP TABLE IF EXISTS finishes the waiting lock request and permits reuse" 
         }
     }
 }
+
+@tag("native")
+test "DROP resolves every target before applying external dependencies" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let setup = "CREATE SCHEMA ns; CREATE TABLE a(id int PRIMARY KEY); CREATE TABLE ns.b(id int REFERENCES a(id)); CREATE TABLE c(id int)"
+        assert s.query(mut e, 1, setup)?.results == [.Command("CREATE SCHEMA"), .Command("CREATE TABLE"), .Command("CREATE TABLE"), .Command("CREATE TABLE")]
+        assert s.query(mut e, 2, "DROP TABLE a,missing")?.results == [.Failure(.{ code: "42P01" })]
+        assert s.query(mut e, 3, "DROP TABLE c,a RESTRICT")?.results == [.Failure(.{ code: "2BP01" })]
+        assert s.query(mut e, 4, "BEGIN; DROP TABLE a,ns.b,c; ROLLBACK")?.results == [.Command("BEGIN"),.Command("DROP TABLE"),.Command("ROLLBACK")]
+        assert s.query(mut e, 5, "CREATE VIEW av AS SELECT id FROM a; CREATE VIEW cv AS SELECT id FROM c")?.results == [.Command("CREATE VIEW"),.Command("CREATE VIEW")]
+        assert s.query(mut e, 6, "DROP VIEW IF EXISTS av,missing,cv CASCADE")?.results == [.Command("DROP VIEW")]
+        assert s.query(mut e, 7, "CREATE VIEW av AS SELECT id FROM a; DROP TABLE IF EXISTS a,ns.missing,c,a CASCADE")?.results == [.Command("CREATE VIEW"),.Command("DROP TABLE")]
+        assert s.query(mut e, 8, "INSERT INTO ns.b VALUES(11)")?.results == [.Command("INSERT 0 1")]
+        assert s.query(mut e, 9, "DROP VIEW av")?.results == [.Failure(.{ code: "42P01" })]
+    }
+}
+
+@tag("native")
+test "DROP waits in input order and retains earlier grants when a later name disappears" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let a = Session.new(0)
+        let b = Session.new(0)
+        let c = Session.new(0)
+        diff_query(mut e, mut a, 1, "CREATE TABLE x(id int); CREATE TABLE y(id int)")?
+        assert a.query(mut e, 2, "BEGIN; DROP TABLE x")?.state is .InTrans
+        assert b.query(mut e, 3, "DROP TABLE IF EXISTS y,x")?.waiting
+        assert c.query(mut e, 4, "SELECT * FROM y")?.waiting
+        assert b.resume(mut e, 5)?.waiting
+        assert a.query(mut e, 6, "COMMIT")?.state is .Idle
+        assert b.resume(mut e, 7)?.results == [.Command("DROP TABLE")]
+        assert c.resume(mut e, 8)?.results[0] is .Failure(err) && err.code == "42P01"
+    }
+}
+
+@tag("native")
+test "multi-object schema, domain, type and sequence drops share the catalog transaction" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        diff_query(mut e, mut s, 1, "CREATE SCHEMA p; CREATE SCHEMA q")?
+        for (kind, suffix, tag) in [("DOMAIN"," AS int","TYPE"),("DOMAIN"," AS int","DOMAIN"),("SEQUENCE","","SEQUENCE")] {
+            diff_query(mut e, mut s, 2, "CREATE $kind p.a$suffix; CREATE $kind q.b$suffix")?
+            assert s.query(mut e, 2, "DROP $tag IF EXISTS p.a, q.b, q.missing RESTRICT")?.results == [.Command("DROP $tag")]
+        }
+        diff_query(mut e, mut s, 4, "CREATE TABLE p.t(id int); CREATE VIEW v AS SELECT id FROM p.t; CREATE DOMAIN p.d AS text; CREATE SEQUENCE q.z")?
+        assert s.query(mut e, 5, "DROP SCHEMA q,p")?.results == [.Failure(.{ code: "2BP01" })]
+        assert s.query(mut e, 6, "DROP SCHEMA p,q CASCADE")?.results == [.Command("DROP SCHEMA")]
+        assert s.query(mut e, 7, "DROP VIEW v")?.results == [.Failure(.{ code: "42P01" })]
+        diff_query(mut e, mut s, 8, "CREATE SCHEMA p; CREATE SCHEMA q; CREATE TABLE p.t(id int); CREATE DOMAIN p.d AS text; CREATE SEQUENCE q.z")?
+    }
+}

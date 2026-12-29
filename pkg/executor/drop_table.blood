@@ -12,12 +12,6 @@ priv fn drop_table(mut e: transactions.Engine, tx: u64, table: catalog.Table) ->
     let name = table.name
     if e.work_branch(tx)?.is_some() { fail Diagnostic { code: "0A000" } }
     if e.get(tx, catalog.referenced(name)?)?.is_some() {
-        let group = catalog.tables()
-        for entry in e.scan(tx, group.lower, group.upper)? {
-            let .Some(data) = entry.value else { fail catalog.Error.Corrupt }
-            if data.is_empty() { continue }
-            if catalog.decode(data)?.reference is .Some(fk) && fk.parent == name { fail Diagnostic { code: "2BP01" } }
-        }
         put(mut e, tx, catalog.referenced(name)?, .None)?
     }
     for item in table_indexes(mut e, tx, table)? {
@@ -83,4 +77,258 @@ priv fn temporary_commit(mut e: transactions.Engine, tx: u64, now: u64)
         _ => ?,
     }
     e.end_statement(tx)?
+}
+
+// Preserve the input order and the exact outstanding lock across a wait.
+// Dependencies are checked against the complete set, never a list prefix.
+priv struct DropProgress {
+    at: u64 = 0, probe: Option<Vec<u8>> = .None, waiting: Option<str> = .None,
+    shared: Vec<str> = [], local: Vec<str> = [],
+}
+
+priv fn check_pending_references(s: Session, name: str) fails { Diagnostic } {
+    for event in s.settings.refs.pending {
+        let owner = match event { .Child { table, .. } | .Unique { table, .. } => table.clone(), .Parent { parent, .. } => parent.clone() }
+        if owner == name { fail Diagnostic { code: "55006" } }
+    }
+}
+
+priv fn utility_name(mut e: transactions.Engine, s: Session, space: str, input: str)
+    -> (str, bool) needs { std.sys.Fs, commit.Events } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    let name = relation_name(space, input)
+    if !space.is_empty() { return (name, false) }
+    if e.temporary_exists(s.tx, catalog.table_key(name)?)? { return (name, true) }
+    if catalog.system_relation(name).is_some() { return (name, false) }
+    for path in search_path(s) {
+        let label = relation_name(path, input)
+        if e.relation_exists(s.tx, catalog.table_key(label)?)? { return (label, false) }
+    }
+    fail Diagnostic { code: "42P01" }
+}
+
+priv fn lock_drop_targets(mut e: transactions.Engine, s: Session, now: u64, cmd: parser.DropCommand, mut progress: DropProgress)
+    -> bool needs { std.sys.Fs, commit.Events } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    let tx = s.tx
+    let index = cmd.tag == "DROP INDEX"
+    for i in progress.at..cmd.targets.len() {
+        progress.at = i + 1
+        e.use_temporary(tx, false)?
+        let (space, input) = cmd.targets[i]
+        let (name, temporary) = if progress.waiting is .Some(label) { (label.clone(), false) } else {
+            try { utility_name(mut e, s, space, input)? } catch {
+                Diagnostic { code: "42P01", .. } => {
+                    if cmd.missing_ok { continue }
+                    fail Diagnostic { code: if index { "42704" } else { "42P01" } }
+                },
+                _ => ?,
+            }
+        }
+        if !temporary && (space.is_empty() || space == "pg_catalog") && catalog.system_relation(input) is .Some(system) {
+            let same = if system is .Index { index } else if system is .ReadOnlyView { cmd.tag == "DROP VIEW" } else { cmd.tag == "DROP TABLE" }
+            fail Diagnostic { code: if same { "42501" } else { "42809" } }
+        }
+        let key = catalog.table_key(name)?
+        e.use_temporary(tx, temporary)?
+        progress.waiting = .None
+        if progress.probe.is_none() && !e.relation_exists(tx, key)? {
+            e.cancel_relation(tx, key, .TableAccessExclusive)?
+            if cmd.missing_ok { continue }
+            if !space.is_empty() && space != "public" && space != "pg_catalog" && space != "information_schema" &&
+                !e.relation_exists(tx, catalog.schema_key(space)?)? { fail Diagnostic { code: "3F000" } }
+            fail Diagnostic { code: if index { "42704" } else { "42P01" } }
+        }
+        let acquired = if index {
+            lock_drop_index(mut e, tx, now, name, mut progress.probe, temporary, cmd.missing_ok)?
+        } else { e.relation(tx, key, .TableAccessExclusive)? }
+        if !acquired {
+            progress.at = i
+            progress.waiting = .Some(name.clone())
+            return false
+        }
+        e.use_temporary(tx, temporary)?
+        if index && cmd.missing_ok && !e.relation_exists(tx, key)? { continue }
+        if !index {
+            e.start_at(tx, now)?
+            if cmd.tag == "DROP SEQUENCE" {
+                if e.get(tx, catalog.sequence_key(name)?)?.is_none() { fail Diagnostic { code: "42809" } }
+            } else {
+                let table = read_schema(mut e, tx, name, key, 0)?
+                if (cmd.tag == "DROP VIEW") == table.view.is_empty() { fail Diagnostic { code: "42809" } }
+                let _ = row_access(mut e, s, table, "owner", false, space.is_empty(), 0)?
+            }
+            e.end_statement(tx)?
+        }
+        if temporary {
+            if !progress.local.contains(name) { progress.local.push(name.clone()) }
+        } else if !progress.shared.contains(name) { progress.shared.push(name.clone()) }
+    }
+    e.use_temporary(tx, false)?
+    true
+}
+
+priv fn remove_sequence(mut e: transactions.Engine, tx: u64, name: str)
+    fails { catalog.Error, transactions.Error, branches.Error } {
+    put(mut e, tx, catalog.sequence_key(name)?, .None)?
+    put(mut e, tx, catalog.table_key(name)?, .None)?
+    put(mut e, tx, catalog.relation_oid(name)?, .None)?
+}
+
+// A dependent view disappears. A referencing table survives and loses
+// just its FK. Neither blocks RESTRICT if it is itself an explicit target.
+priv fn drop_dependents(mut e: transactions.Engine, s: Session, names: Vec<str>, cascade: bool)
+    fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    if names.is_empty() { return }
+    let tx = s.tx
+    let group = catalog.tables()
+    for entry in e.reference_rows(tx, group.lower, group.upper)? {
+        let bytes = entry.value ?? fail catalog.Error.Corrupt
+        if bytes.is_empty() { continue }
+        let child = catalog.decode(bytes)?
+        if names.contains(child.name) { continue }
+        if !names.contains(child.view) && !(child.reference is .Some(fk) && names.contains(fk.parent)) { continue }
+        e.reference_lock(tx, entry.key, .TableAccessExclusive)?
+        let .Some(current) = e.reference_value(tx, entry.key)? else { continue }
+        if current.is_empty() { continue }
+        let table = catalog.decode(current)?
+        let view = names.contains(table.view)
+        if !view && !(table.reference is .Some(fk) && names.contains(fk.parent)) { continue }
+        if !cascade { fail Diagnostic { code: "2BP01" } }
+        if in_use(s, table.name, false) { fail Diagnostic { code: "55006" } }
+        check_pending_references(s, table.name)?
+        if view { let _ = drop_table(mut e, tx, table)? }
+        else {
+            table.reference = .None
+            put(mut e, tx, entry.key, .Some(catalog.encode(table)?))?
+        }
+    }
+}
+
+priv fn remove_tables(mut e: transactions.Engine, s: Session, names: Vec<str>, temporary: bool, cascade: bool)
+    fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    let tx = s.tx
+    if !temporary { drop_dependents(mut e, s, names, cascade)? }
+    for name in names {
+        if in_use(s, name, temporary) { fail Diagnostic { code: "55006" } }
+        if temporary { put(mut e, tx, catalog.temporary_action(name)?, .None)? }
+        else { check_pending_references(s, name)? }
+        let table = read_schema(mut e, tx, name, catalog.table_key(name)?, 0)?
+        let _ = drop_table(mut e, tx, table)?
+    }
+}
+
+priv fn drop_objects(mut e: transactions.Engine, s: Session, now: u64, cmd: parser.DropCommand, mut progress: DropProgress)
+    -> Option<Output> needs { std.sys.Fs, commit.Events } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    let tx = s.tx
+    let schema = cmd.tag == "DROP SCHEMA"
+    let types = cmd.tag == "DROP TYPE" || cmd.tag == "DROP DOMAIN"
+    if (schema || types) && current_user(s) != "postgres" { fail Diagnostic { code: "42501" } }
+    if cmd.tag == "DROP SEQUENCE" && (current_user(s) != login_name(s) || s.work.is_some()) { fail Diagnostic { code: "42501" } }
+    if !e.resume_write(tx)? {
+        if !schema && !types && !lock_drop_targets(mut e, s, now, cmd, mut progress)? { return .None }
+        e.start_at(tx, now)?
+    }
+    if schema || types {
+        if e.work_branch(tx)?.is_some() { fail Diagnostic { code: "0A000" } }
+        if schema { drop_schemas(mut e, s, cmd)? } else { drop_types(mut e, s, cmd)? }
+    } else {
+        // Shared writes can wait and replay. Private writes cannot wait.
+        for temporary in [false, true] {
+            let names = if temporary { progress.local } else { progress.shared }
+            if names.is_empty() { continue }
+            e.use_temporary(tx, temporary)?
+            if cmd.tag == "DROP INDEX" {
+                for name in names { drop_index(mut e, s, name, temporary)? }
+            } else if cmd.tag == "DROP SEQUENCE" {
+                for name in names { remove_sequence(mut e, tx, name)? }
+            } else { remove_tables(mut e, s, names, temporary, cmd.cascade)? }
+        }
+    }
+    e.end_statement(tx)?
+    progress = .{}
+    .Some(.Command(cmd.tag.clone()))
+}
+
+// Domains are the user-defined types stored independently by this catalog.
+// A relation's row type is an internal dependency, even under CASCADE.
+priv fn drop_types(mut e: transactions.Engine, s: Session, cmd: parser.DropCommand)
+    fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    let tx = s.tx
+    let keys: Vec<Vec<u8>> = []
+    for (space, input) in cmd.targets {
+        let spaces: Vec<str> = if space.is_empty() { search_path(s) } else { [space.clone()] }
+        if !space.is_empty() && space != "pg_catalog" && !schema_exists(mut e, tx, space)? {
+            if cmd.missing_ok { continue }
+            fail Diagnostic { code: "3F000" }
+        }
+        let other = if cmd.tag == "DROP TYPE" { "2BP01" } else { "42809" }
+        if space.is_empty() || space == "pg_catalog" {
+            for kind in catalog_types() { if kind.name == input { fail Diagnostic { code: other } } }
+        }
+        let found = for schema in spaces {
+            let name = relation_name(schema, input)
+            let key = catalog.domain_key(name)?
+            if keys.contains(key) { break true }
+            if locked(mut e, tx, key)?.is_some() { keys.push(key); break true }
+            if e.get(tx, catalog.table_key(name)?)? is .Some(bytes) && !bytes.is_empty() { fail Diagnostic { code: other } }
+        } else { false }
+        if !found && !cmd.missing_ok { fail Diagnostic { code: "42704" } }
+    }
+    for key in keys { put(mut e, tx, key, .None)? }
+}
+
+priv fn drop_schemas(mut e: transactions.Engine, s: Session, cmd: parser.DropCommand)
+    fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    let tx = s.tx
+    let spaces: Vec<str> = []
+    for (_, name) in cmd.targets {
+        if spaces.contains(name) { continue }
+        // The bootstrap namespaces have no removable catalog row.
+        if name == "public" || name == "information_schema" { fail Diagnostic { code: "0A000" } }
+        if name == "pg_catalog" { fail Diagnostic { code: "42501" } }
+        if locked(mut e, tx, catalog.schema_key(name)?)?.is_none() {
+            if cmd.missing_ok { continue }
+            fail Diagnostic { code: "3F000" }
+        }
+        spaces.push(name.clone())
+    }
+    if spaces.is_empty() { return }
+    let tables: Vec<str> = []
+    let relations = catalog.tables()
+    for entry in e.reference_rows(tx, relations.lower, relations.upper)? {
+        let bytes = entry.value ?? fail catalog.Error.Corrupt
+        if bytes.is_empty() { continue }
+        let table = catalog.decode(bytes)?
+        let (space, _) = relation_parts(table.name)
+        if !spaces.contains(space) { continue }
+        if !cmd.cascade { fail Diagnostic { code: "2BP01" } }
+        e.reference_lock(tx, entry.key, .TableAccessExclusive)?
+        tables.push(table.name.clone())
+    }
+    let sequences = catalog.sequences()
+    for entry in e.reference_rows(tx, sequences.lower, sequences.upper)? {
+        let name = catalog.sequence_name(entry.key)?
+        let (space, _) = relation_parts(name)
+        if !spaces.contains(space) { continue }
+        if !cmd.cascade { fail Diagnostic { code: "2BP01" } }
+        e.reference_lock(tx, catalog.table_key(name)?, .TableAccessExclusive)?
+        remove_sequence(mut e, tx, name)?
+    }
+    let domains = catalog.domains()
+    for entry in e.reference_rows(tx, domains.lower, domains.upper)? {
+        let bytes = entry.value ?? fail catalog.Error.Corrupt
+        let raw = std.text.from_utf8(bytes) ?? fail catalog.Error.Corrupt
+        let domain = std.json.decode<Domain>(raw) ?? fail catalog.Error.Corrupt
+        if !spaces.contains(domain.schema) { continue }
+        if !cmd.cascade { fail Diagnostic { code: "2BP01" } }
+        put(mut e, tx, entry.key, .None)?
+    }
+    remove_tables(mut e, s, tables, false, true)?
+    if e.get(tx, catalog.authorization_key())?.is_some() {
+        let state = catalog.authorization(locked(mut e, tx, catalog.authorization_key())?)?
+        for item in std.mem.replace(mut state.grants, []) {
+            if !item.schema || !spaces.contains(item.object) { state.grants.push(item.clone()) }
+        }
+        store_authorization(mut e, tx, state)?
+    }
+    for name in spaces { put(mut e, tx, catalog.schema_key(name)?, .None)? }
 }
