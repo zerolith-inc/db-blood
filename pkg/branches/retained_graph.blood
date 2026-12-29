@@ -34,6 +34,42 @@ priv fn selected_cut(c: Catalog, next: Vec<u64>, version: u64, at: Selector, cut
     cut <= limit && limit < next[cut]
 }
 
+// Replay only the lifetime evidence that survives collection. Raw IDs
+// can lack a creation receipt, and a pin outlives its source branch.
+priv struct Lifetimes {
+    closed: Set<u64>,
+    deadlines: Map<u64, Option<u64>>,
+}
+
+priv fn Lifetimes.active(life: Lifetimes, id: u64, now: u64) -> bool {
+    if life.closed.contains(id) { return false }
+    if life.deadlines.get_cloned(id) is .Some(.Some(end)) { return now < end }
+    true
+}
+
+priv fn Lifetimes.accept(mut life: Lifetimes, r: Receipt, now: u64) -> bool {
+    let target = match r.action {
+        .Restore { pin, .. } => pin,
+        .Fork { branch, .. } | .Pin { branch, .. } | .Template { branch, .. } => branch,
+        .Drop(id) | .Release(id) | .Lifetime { id, .. } | .Protection { id, .. } => id,
+    }
+    match r.outcome {
+        .Retired | .Released => {
+            if r.actor.principal == EXPIRY_ACTOR && life.active(target, now) { return false }
+            return life.closed.insert(target)
+        },
+        .Created { expires_at, .. } => {
+            if r.parent_id is .Some(id) && !life.active(id, now) { return false }
+            if expires_at.is_some() { life.deadlines.insert(r.version, expires_at) }
+        },
+        .Changed(_) | .Protection(_) | .Pinned(_) => {},
+        _ => return true,
+    }
+    if !life.active(target, now) { return false }
+    if r.outcome is .Changed(end) { life.deadlines.insert(target, end) }
+    true
+}
+
 priv fn valid_history(c: Catalog) -> bool {
     if c.receipts.is_empty() && c.writes.is_empty() { return true }
     let facts = Vec.filled(c.times.len(), Fact.Unknown)
@@ -52,12 +88,21 @@ priv fn valid_history(c: Catalog) -> bool {
     // Include collected runs witnessed only by SQL attribution or a receipt.
     let next = Vec.filled(facts.len(), facts.len())
     let heads: Map<u64, u64> = Map.new()
+    let life = Lifetimes { closed: Set.new(), deadlines: Map.new() }
+    let j = 0u64
     for id in 0..facts.len() {
+        if j < c.receipts.len() && c.receipts[j].version == id {
+            if !life.accept(c.receipts[j], c.times[id]) { return false }
+            j += 1
+        }
         if facts[id] is .Cut(branch) {
+            if branch != id && !life.active(branch, c.times[id]) { return false }
             if heads.get_cloned(branch) is .Some(prior) { next[prior] = id }
             heads.insert(branch, id)
         }
     }
+    for root in c.live { if life.closed.contains(root.id) { return false } }
+    for pin in c.pins { if life.closed.contains(pin.id) { return false } }
     for item in c.receipts {
         let cut = match item.outcome {
             .Created { source, .. } => source,
