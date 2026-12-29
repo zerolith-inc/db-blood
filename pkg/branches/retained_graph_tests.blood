@@ -122,3 +122,90 @@ test "retained graph uses SQL attribution when source and pin runs are gone" {
     let later = checkpoint(c, 90000)?
     assert later.writes.is_empty() && decode_blocks(encode_blocks(later)?)? == later
 }
+
+@tag("native")
+test "checkpoint chronology binds collected SQL to the customer alive at commit" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let db = open_db(.Create)?
+        defer Database.close(move db)
+        let a = Actor { principal: "admin" }
+        let writer = Actor { principal: "writer" }
+        for name in ["A", "B"] {
+            assert db.request(1, a, name, .Template { branch: 0, version: 0, name: name.clone() })?.outcome is .Created { .. }
+        }
+        for id in [1u64, 2] {
+            assert db.request(1, a, "unlock$id", .Protection { id, protected: false })?.outcome == .Protection(false)
+        }
+        assert db.request(1, a, "dropA", .Drop(1))?.outcome == .Retired
+        assert db.apply(1, .Write { branch: 2, changes: run_rows() }, .Some(writer.clone()))? == 6
+        assert db.request(1, a, "dropB", .Drop(2))?.outcome == .Retired
+        assert db.apply(1, .Checkpoint)? == 8
+        let blocks = db.journal.blocks()?
+        let saved = decode_blocks(blocks)?
+        assert saved.nodes.len() == 1 && restore_position(blocks, [])? == 8
+        let event = db.activity(1, 5, 1)?[0]
+        assert event.actor == writer && event.target == 2 && event.scope == 2
+        let target = 28 + saved.times.len() * 8 + 16
+        assert std.bytes.load_u64_le(blocks[0], target) == 2
+        blocks[0].put_u64_le(target, 1)
+        saved.writes[0].branch = 1
+        assert (try restore_position(blocks, [])) is .Err(Error.Corrupt)
+        assert (try encode_blocks(saved)) is .Err(Error.Invalid)
+    }
+}
+
+@tag("native")
+test "checkpoint chronology requires a live pin even when the cuts agree" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let db = open_db(.Create)?
+        defer Database.close(move db)
+        let a = Actor { principal: "a" }
+        assert db.apply(1, .Fork { branch: 0, at: .Head, name: [1] })? == 1
+        for name in ["x", "y"] {
+            assert db.request(1, a, name, .Pin { branch: 1, at: .Head, name: name.clone() })?.outcome == .Pinned(1)
+        }
+        assert db.request(1, a, "d", .Drop(1))?.outcome == .Retired
+        assert db.request(1, a, "x-", .Release(2))?.outcome == .Released
+        assert db.request(1, a, "r", .Restore { pin: 3, name: "z", ttl: .None })?.outcome is .Created { source: 1, .. }
+        assert db.request(1, a, "y-", .Release(3))?.outcome == .Released
+        assert db.apply(90000, .Checkpoint)? == 8
+        let blocks = db.journal.blocks()?
+        let saved = decode_blocks(blocks)?
+        assert saved.pins.is_empty() && restore_position(blocks, [])? == 8
+        let prefix: Vec<u8> = []
+        for i in 0..4u64 { put_receipt(mut prefix, saved.receipts[i])? }
+        // ZBC2 header, times, count, preceding receipts, actor, request ID and tag.
+        let pin = 28 + saved.times.len() * 8 + 8 + prefix.len() + 7 + 5 + 1
+        assert std.bytes.load_u64_le(blocks[0], pin) == 3
+        blocks[0].put_u64_le(pin, 2)
+        saved.receipts[4].action = .Restore { pin: 2, name: "z", ttl: .None }
+        assert (try restore_position(blocks, [])) is .Err(Error.Corrupt)
+        assert (try encode_blocks(saved)) is .Err(Error.Invalid)
+    }
+}
+
+@tag("native")
+test "checkpoint chronology checks a raw branch deadline before delayed retirement" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let db = open_db(.Create)?
+        defer Database.close(move db)
+        let a = Actor { principal: "a" }
+        assert db.apply(1, .Fork { branch: 0, at: .Head, name: [1] })? == 1
+        assert db.request(1, a, "ttl", .Lifetime { id: 1, ttl: .Some(2) })?.outcome == .Changed(.Some(3))
+        assert db.apply(2, .Write { branch: 1, changes: run_rows() }, .Some(a.clone()))? == 3
+        assert db.expire(4)? == 1
+        assert db.apply(4, .Checkpoint)? == 5
+        let blocks = db.journal.blocks()?
+        let saved = decode_blocks(blocks)?
+        assert saved.nodes.len() == 1 && saved.times[3] == 2
+        assert db.apply(90000, .Checkpoint)? == 6
+        assert decode_blocks(db.journal.blocks()?)?.writes.is_empty()
+        blocks[0].put_u64_le(28 + 3 * 8, 3)
+        saved.times[3] = 3
+        assert (try restore_position(blocks, [])) is .Err(Error.Corrupt)
+        assert (try encode_blocks(saved)) is .Err(Error.Invalid)
+    }
+}
