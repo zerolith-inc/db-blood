@@ -143,13 +143,14 @@ priv fn read_only_command(mut e: transactions.Engine, tx: u64, now: u64, stmt: p
 // PostgreSQL's signed attribute-number range. Resolve even the trailing names.
 priv struct Projection { width: u64 = 0, sources: Vec<u64> = [] }
 
-priv fn returning_sources(table: catalog.Table, targets: [parser.ResultTarget]) -> Projection fails { Diagnostic } {
+priv fn result_sources(table: catalog.Table, targets: [parser.ResultTarget], select: bool = false) -> Projection fails { Diagnostic } {
+    let limit = if select { 1664u64 } else { std.i16.MAX.to_u64() }
     let result = Projection {}
     for target in targets {
         match target {
             .Star => {
                 result.width += table.columns.len()
-                if result.width <= std.i16.MAX.to_u64() {
+                if result.width <= limit {
                     for pos in 0..table.columns.len() { result.sources.push(pos) }
                 }
             },
@@ -157,11 +158,25 @@ priv fn returning_sources(table: catalog.Table, targets: [parser.ResultTarget]) 
                 if system_reference(table, name).is_some() { fail Diagnostic { code: "0A000" } }
                 let pos = column(table, name, position)?
                 result.width += 1
-                if result.width <= std.i16.MAX.to_u64() { result.sources.push(pos) }
+                if result.width <= limit { result.sources.push(pos) }
             },
         }
     }
     result
+}
+
+// Resolve the same source positions for Describe and execution. Even after
+// exceeding the width limit, finish name resolution before reporting 54011.
+priv fn analyze_select(table: catalog.Table, targets: [parser.ResultTarget], predicate: Option<parser.Equality>,
+    order: Option<str>, at: parser.Locations, mut params: Parameters) -> (Projection, Filter, SortKey) fails { Diagnostic } {
+    let projection = result_sources(table, targets, true)?
+    let filter = analyze_filter(table, predicate, at, mut params)?
+    let sort = analyze_order(table, order, at)?
+    if at.lock_error is .Some((code, position)) { fail Diagnostic { code: code.clone(), position } }
+    // PostgreSQL adds a hidden result entry for an omitted ORDER BY key.
+    let hidden = order.is_some() && !(sort is .Column(pos) && projection.sources.contains(pos))
+    if projection.width > 1664 || (projection.width == 1664 && hidden) { fail Diagnostic { code: "54011" } }
+    (projection, filter, sort)
 }
 
 priv fn resolve_operands(table: catalog.Table, stmt: parser.Statement, at: parser.Locations,
@@ -174,7 +189,7 @@ priv fn resolve_operands(table: catalog.Table, stmt: parser.Statement, at: parse
     match stmt {
         .Insert { rows, returning, .. } => {
             if resolve_values(table, rows, at, mut params)?.is_none() { overflow = true }
-            projection = returning_sources(table, returning)?
+            projection = result_sources(table, returning)?
         },
         .Update { column: field, value, predicate, .. } => {
             if read_only_command { overflow = analyze_filter(table, predicate, at, mut params)? is .OidOverflow }
@@ -186,11 +201,11 @@ priv fn resolve_operands(table: catalog.Table, stmt: parser.Statement, at: parse
             if read_only_command { overflow = analyze_filter(table, predicate, at, mut params)? is .OidOverflow }
             else { selected = .Some(.Rows(stored_filter(table, predicate, at, mut params)?)) }
         },
-        .Select { predicate, order, .. } => {
-            selected = .Some(analyze_filter(table, predicate, at, mut params)?)
-            overflow = selected is .Some(.OidOverflow)
-            let _ = analyze_order(table, order, at)?
-            if at.lock_error is .Some((code, position)) { fail Diagnostic { code: code.clone(), position } }
+        .Select { targets, predicate, order, .. } => {
+            let (positions, filter, _) = analyze_select(table, targets, predicate, order, at, mut params)?
+            projection = move positions
+            overflow = filter is .OidOverflow
+            selected = .Some(move filter)
         },
         _ => {},
     }

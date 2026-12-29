@@ -145,6 +145,18 @@ In an explicit transaction, Describe still works after Execute. A SELECT sees
 committed rows and the session's own writes up to Bind. A second Execute on a
 drained SELECT returns `SELECT 0`. Repeating DML without RETURNING gives `55000`.
 
+**Column selection.** A single-table SELECT accepts unqualified stored column
+names and `*` in any order. Each star expands against the visible schema.
+For example, `SELECT label, id, id FROM items ORDER BY id` returns both copies
+of `id` with the same source attribute number. Bind can request different
+formats for the copies. An empty target list returns one zero-field row per
+match. Filtering and sorting can use columns absent from the output. The
+1,664-entry limit includes any extra sort key. Adding an unrelated column
+leaves an explicit projection valid. A historical connection keeps the
+original names, star expansion and rows. A subsequent INSERT RETURNING
+starts at its own first row even in the same Simple Query. For an ordered
+SELECT, DataRow errors preserve the preceding rows in fetch order.
+
 **Analysis and revalidation.** Parse checks relation and column names, WHERE
 operators, assignment targets, string conversions and VALUES widths. After an
 INSERT, parsing `SELECT * FROM t ORDER BY bad` before Sync gives `42703` at

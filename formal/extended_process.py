@@ -830,6 +830,83 @@ def reject_mutations(exchange, observer, server):
     print(f"{server}: unnamed extended controls rejected wrong rows, DataRow and response order.")
 
 
+def projection(exchange, observer):
+    execute(observer, 'CREATE TABLE items(id bigint PRIMARY KEY, "Label" text)', {"tag": "CREATE TABLE"})
+    execute(observer, "INSERT INTO items VALUES(2,'猫'),(1,NULL)", {"tag": "INSERT 0 2"})
+    execute(observer, "CREATE INDEX by_id ON items(id)", {"tag": "CREATE INDEX"})
+    result = execute(observer, "SELECT * FROM items ORDER BY id",
+                     dict(tag="SELECT 2", fields=[["id", 20, -1], ["Label", 25, -1]], rows=[["1", None], ["2", "猫"]]))
+    oid = result.ftable(0)
+    if not oid:
+        raise AssertionError("missing items origin")
+    column, desc, row, complete = (wire[k] for k in ("column", "description", "row", "complete"))
+    key = column("id", 20, 8, table=oid, number=1)
+    label = column("Label", 25, -1, table=oid, number=2)
+    cat = "猫".encode()
+    idle, two = (b"Z", b"I"), complete("SELECT 2")
+
+    def query(sql):
+        return wire["message"](b"Q", wire["string"](sql))
+
+    execute(observer, "CREATE TABLE projected(k bigint PRIMARY KEY)", {"tag": "CREATE TABLE"})
+    execute(observer, "INSERT INTO projected VALUES(1)", {"tag": "INSERT 0 1"})
+    origin = execute(observer, "SELECT k FROM projected",
+                     dict(tag="SELECT 1", fields=[["k", 20, -1]], rows=[["1"]])).ftable(0)
+    field = desc(column("k", 20, 8, table=origin, number=1))
+    exchange(query("SELECT k FROM projected; INSERT INTO projected VALUES(2) RETURNING k"),
+             field, row(b"1"), complete("SELECT 1"), field, row(b"2"), complete("INSERT 0 1"), idle)
+
+    exchange(query("SELECT id FROM items ORDER BY id"), desc(key), row(b"1"), row(b"2"), two, idle)
+    exchange(query('SELECT "Label" FROM items ORDER BY id'), desc(label), row(None), row(cat), two, idle)
+    exchange(query('SELECT "Label", *, ID FROM items ORDER BY id'), desc(label, key, label, key),
+             row(None, b"1", None, b"1"), row(cat, b"2", cat, b"2"), two, idle)
+    exchange(query("SELECT FROM items ORDER BY id"), desc(), row(), row(), two, idle)
+    exchange(query('SELECT "Label" FROM items WHERE id=3'), desc(label), complete("SELECT 0"), idle)
+
+    parse, sync = wire["parse"], wire["message"](b"S")
+    statement, portal = (wire["describe"](kind, "") for kind in (b"S", b"P"))
+    for sql, code, pos in [
+        ("SELECT /*猫*/ id,bad FROM items WHERE nope=1 ORDER BY lost", b"C42703", b"P17"),
+        ("SELECT (label) FROM items", b"C42703", b"P9"),
+        ("SELECT bad FROM nowhere", b"C42P01", b"P17"),
+    ]:
+        error = b"E", [code, pos]
+        exchange(query(sql), error, idle)
+        exchange(parse("", sql) + statement + sync, error, idle)
+
+    # ORDER BY adds a hidden entry only when the source is absent from the target list.
+    wide = "SELECT " + "id," * 1663 + "id"
+    exchange(parse("", wide + " FROM items ORDER BY id") + sync, wire["PARSED"], idle)
+    for suffix in [",id FROM items", ' FROM items ORDER BY "Label"']:
+        exchange(parse("", wide + suffix) + sync, (b"E", [b"C54011"]), idle)
+
+    sql = 'SELECT "Label", id, id FROM items WHERE id=$1'
+    fields = desc(label, key, key)
+    exchange(parse("", sql) + statement + sync, wire["PARSED"], wire["parameters"](20), fields, idle)
+    execute(observer, "ALTER TABLE items ADD extra bigint", {"tag": "ALTER TABLE"})
+    exchange(statement + sync, wire["parameters"](20), fields, idle)
+    exchange(wire["bind"]("", "", values=[b"2"], outputs=[1, 0]) + sync, (b"E", [b"C08P01"]), idle)
+    bind = wire["bind"]("", "", values=[b"2"], outputs=[0, 1, 0])
+    binary = column("id", 20, 8, table=oid, number=1, fmt=1)
+    exchange(bind + portal + wire["execute"]("") + sync, wire["BOUND"], desc(label, binary, key),
+             row(cat, pack("!q", 2), b"2"), complete("SELECT 1"), idle)
+
+    # Reuse a bound projection after source Close and across a partial fetch.
+    plan = parse("project", 'SELECT "Label", id, id FROM items ORDER BY id')
+    start = wire["bind"]("out", "project", outputs=[0, 1, 0])
+    show = wire["describe"](b"P", "out")
+    exchange(plan + start + wire["close"](b"S", "project") + wire["execute"]("out", 1) +
+             show + wire["execute"]("out") + sync,
+             wire["PARSED"], wire["BOUND"], wire["CLOSED"], row(None, pack("!q", 1), b"1"), wire["SUSPENDED"],
+             desc(label, binary, key), row(cat, pack("!q", 2), b"2"), complete("SELECT 1"), idle)
+    for sql, expected, rows in [
+        ('SELECT "Label" FROM items WHERE id = NULL', desc(label), []),
+        ('SELECT FROM items ORDER BY id', desc(), [row(), row()]),
+    ]:
+        exchange(parse("", sql) + wire["bind"]("", "") + portal + wire["execute"]("") + sync,
+                 wire["PARSED"], wire["BOUND"], expected, *rows, complete(f"SELECT {len(rows)}"), idle)
+
+
 def metadata_rebind(exchange, observer):
     def parse(sql):
         return wire["parse"]("", sql)
@@ -1561,6 +1638,7 @@ def transcript(conn, observer, oid, reference):
         failed_portal(exchange, run, observer)
         mixed_boundaries(exchange, observer, oid, reference)
         mixed_settings(exchange, run, observer)
+        projection(exchange, observer)
         metadata_rebind(exchange, observer)
         fetch_portal(exchange, run, observer)
         insert_returning(exchange, run, observer)
