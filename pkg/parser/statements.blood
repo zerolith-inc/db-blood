@@ -92,9 +92,9 @@ pub enum Statement {
     Deallocate(Option<str>)
     AlterColumn { table: str, schema: str, field: str, action: ColumnChange }
     Add { table: str, schema: str = "", column: Column }
-    Insert { table: str, schema: str = "", targets: Vec<(str, i32)> = [], rows: Vec<Vec<Literal>>, conflict: Option<Conflict> = .None, source: Option<std.json.Value> = .None, returning: Vec<ResultTarget> = [] }
-    Update { source: Option<std.json.Value> = .None, extra: Vec<(str, Literal, i32, i32)> = [], table: str, schema: str = "", column: str, value: Literal, predicate: Option<Comparison>, excluded: bool = false, returning: Vec<ResultTarget> = [] }
-    Delete { source: Option<std.json.Value> = .None, table: str, schema: str = "", predicate: Option<Comparison>, excluded: bool = false, returning: Vec<ResultTarget> = [] }
+    Insert { alias: str = "", table: str, schema: str = "", targets: Vec<(str, i32)> = [], rows: Vec<Vec<Literal>>, conflict: Option<Conflict> = .None, source: Option<std.json.Value> = .None, returning: Vec<ResultTarget> = [] }
+    Update { alias: str = "", condition: str = "", source: Option<std.json.Value> = .None, extra: Vec<(str, Literal, i32, i32)> = [], table: str, schema: str = "", column: str, value: Literal, predicate: Option<Comparison>, excluded: bool = false, returning: Vec<ResultTarget> = [] }
+    Delete { alias: str = "", condition: str = "", source: Option<std.json.Value> = .None, table: str, schema: str = "", predicate: Option<Comparison>, excluded: bool = false, returning: Vec<ResultTarget> = [] }
     Select { table: str, schema: str = "", predicate: Option<Comparison>, excluded: bool = false, order: Option<str>, descending: bool = false, page: Page = .{}, targets: Vec<ResultTarget> = [.Star], count: bool = false }
     JoinRows(Join)
     ObjectIds(Vec<ObjectRef>)
@@ -119,10 +119,11 @@ pub enum Statement {
 pub fn batch(sql: str) -> Vec<Statement> needs { PgQuery } fails { Error } {
     let out: Vec<Statement> = []
     for item in located(sql)? {
-        // The plain projection must never discard a write predicate,
-        // subscript, or a transition expression. Only the session can
-        // execute a SELECT with side effects in a WITH clause.
-        if !item.at.condition.is_empty() || !item.at.subscripts.is_empty() || item.at.returning_exprs.is_some() ||
+        // Keep composite conflict inference on the session path. The
+        // plain projection also lacks subscripts, transition expressions
+        // and the execution context for data-modifying CTEs.
+        if (item.statement is .Insert { conflict: .Some(clause), .. } && clause.arbiter.len() > 1) ||
+            !item.at.subscripts.is_empty() || item.at.returning_exprs.is_some() ||
             (item.statement is .Catalog(query) && has_modifying_cte(query)) {
             out.push(.Unsupported)
         } else { out.push(item.statement.clone()) }
@@ -136,7 +137,7 @@ pub fn batch(sql: str) -> Vec<Statement> needs { PgQuery } fails { Error } {
 pub struct Locations {
     returning_exprs: Option<std.json.Value> = .None,
     subscripts: Vec<Literal> = [],
-    condition: str = "",
+    target_alias: str = "", condition: str = "",
     overriding: str = "", start_transaction: bool = false, count_name: str = "count",
     relation: i32 = 0, primary: i32 = 0,
     filter: i32 = 0, comparison: i32 = 0, operand: i32 = 0, ordering: i32 = 0,
@@ -239,8 +240,13 @@ priv fn one(nodes: std.json.DocNode) -> std.json.DocNode from { nodes } fails { 
     nodes.at(0) ?? fail NotFound {}
 }
 
-priv fn relation(node: std.json.DocNode, mut at: Locations, persistence: str = "p") -> (str, str) fails { NotFound } {
-    fields(node, ["schemaname", "relname", "inh", "relpersistence", "location"])?
+priv fn relation(node: std.json.DocNode, mut at: Locations, persistence: str = "p", target: bool = false) -> (str, str) fails { NotFound } {
+    fields(node, ["schemaname", "relname", "inh", "relpersistence", "location", "alias"])?
+    if node.get("alias") is .Some(alias) {
+        if !target { fail NotFound {} }
+        fields(alias, ["aliasname"])?
+        at.target_alias = text(alias, "aliasname")?
+    }
     if text(node, "relpersistence")? != persistence || child(node, "inh")?.as_bool() != .Some(true) { fail NotFound {} }
     at.relation = location(node)
     let schema = if node.get("schemaname").is_some() { text(node, "schemaname")? } else { "" }
@@ -257,7 +263,7 @@ priv fn savepoint(tx: std.json.DocNode) -> Savepoint fails { NotFound } {
     fail NotFound {}
 }
 
-priv fn statement(node: std.json.DocNode, mut at: Locations, cte: bool = false) -> Statement fails { NotFound } {
+priv fn statement(node: std.json.DocNode, mut at: Locations) -> Statement fails { NotFound } {
     if (try authorization(node, mut at)) is .Ok(change) { return .AuthorizationChange(change) }
     if node.get("DeclareCursorStmt") is .Some(command) {
         let options = child(command, "options")?.as_u64() ?? fail NotFound {}
@@ -430,13 +436,12 @@ priv fn statement(node: std.json.DocNode, mut at: Locations, cte: bool = false) 
         let (filter, excluded) = if source.is_some() { (Option<Comparison>.None, false) }
             else if (try predicate(del,mut at)) is .Ok(simple) { simple }
             else {
-                if !cte { fail NotFound {} }
                 at.condition = std.json.encode(child(del,"whereClause")?.to_value())
                 (Option<Comparison>.None,false)
             }
         let returning = returning_targets(del,mut at)?
-        let (schema, table) = relation(child(del, "relation")?, mut at)?
-        return .Delete { table, schema, predicate: filter, excluded, returning, source }
+        let (schema, table) = relation(child(del, "relation")?, mut at, "p", true)?
+        return .Delete { alias: at.target_alias.clone(), condition: at.condition.clone(), table, schema, predicate: filter, excluded, returning, source }
     }
     if node.get("UpdateStmt") is .Some(update) {
         fields(update, ["relation", "targetList", "whereClause", "returningClause", "fromClause"])?
@@ -455,40 +460,27 @@ priv fn statement(node: std.json.DocNode, mut at: Locations, cte: bool = false) 
         let arg = child(target, "val")?
         if update.get("fromClause").is_some() {
             if list.len() != 1 { fail NotFound {} }
-            let (schema, table) = relation(child(update, "relation")?, mut at)?
-            return .Update { table, schema, column: text(target, "name")?, source: .Some(update.to_value()),
+            let (schema, table) = relation(child(update, "relation")?, mut at, "p", true)?
+            return .Update { alias: at.target_alias.clone(), table, schema, column: text(target, "name")?, source: .Some(update.to_value()),
                 value: .Null, predicate: .None, returning: returning_targets(update,mut at)? }
         }
-        let (value, offset) = if arg.get("SQLValueFunction") is .Some(fncall) && text(fncall, "op")? == "SVFOP_CURRENT_USER" {
-            (Literal.CurrentUser, location(fncall))
-        } else if arg.get("A_ArrayExpr") is .Some(array) {
-            (Literal.Expression(std.json.encode(arg.to_value())), location(array))
-        } else if arg.get("A_Expr") is .Some(expr) {
-            (Literal.Expression(std.json.encode(arg.to_value())), location(expr))
-        } else if arg.get("ColumnRef") is .Some(source) {
-            (Literal.Expression(std.json.encode(arg.to_value())), location(source))
-        } else if constant_cast(arg) is .Some(start) {
-            (Literal.Expression(std.json.encode(arg.to_value())), start)
-        } else if arg.get("SetToDefault") is .Some(def) { (Literal.Default, location(def)) }
-        else { operand(arg, mut at)? }
+        let (value, offset) = assignment_value(arg,mut at)?
         at.assignment = offset
         let extra: Vec<(str, Literal, i32, i32)> = []
         for i in 1..list.len() {
             let item = child(list.at(i) ?? fail NotFound {}, "ResTarget")?
             fields(item, ["name", "val", "location"])?
             let raw = child(item, "val")?
-            let (operand_value, pos) = if raw.get("SetToDefault") is .Some(def) { (Literal.Default, location(def)) }
-                else { operand(raw, mut at)? }
+            let (operand_value, pos) = assignment_value(raw, mut at)?
             extra.push((text(item, "name")?, operand_value, location(item), pos))
         }
-        let (schema, table) = relation(child(update, "relation")?, mut at)?
+        let (schema, table) = relation(child(update, "relation")?, mut at, "p", true)?
         let (filter, excluded) = if (try predicate(update,mut at)) is .Ok(simple) { simple }
             else {
-                if !cte { fail NotFound {} }
                 at.condition = std.json.encode(child(update,"whereClause")?.to_value())
                 (Option<Comparison>.None,false)
             }
-        return .Update { extra, table, schema, column: text(target, "name")?,
+        return .Update { alias: at.target_alias.clone(), condition: at.condition.clone(), extra, table, schema, column: text(target, "name")?,
             value, predicate: filter, excluded, returning: returning_targets(update,mut at)? }
     }
     ddl(node, mut at)?
@@ -554,7 +546,7 @@ pub fn has_modifying_cte(query: std.json.Value) -> bool {
 pub fn modifying_statement(node: std.json.Value) -> Located fails { NotFound } {
     let doc = std.json.Doc.parse(std.json.encode(node)) ?? fail NotFound {}
     let at = Locations { values: [] }
-    let stmt = statement(doc.root(),mut at,true)?
+    let stmt = statement(doc.root(),mut at)?
     if !(stmt is .Insert { .. } || stmt is .Update { .. } || stmt is .Delete { .. }) { fail NotFound {} }
     .{ statement: stmt, at }
 }
