@@ -1,0 +1,109 @@
+namespace host
+
+priv fn divergent_cut(root: str, id: types.DatabaseId, value: u8)
+    needs { std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error, branches.Error } {
+    std.sys.Fs.create_dir_mode(root, 0o700)?
+    let db = branches.Database.open(root, .Create, id)?
+    defer branches.Database.close(move db)
+    let _ = db.apply(1, .Write { branch: 0, changes: [.{ key: [1], value: .Some([value]) }] })?
+}
+
+@tag("live")
+test "a verified publication receipt cannot cross divergent live cuts before collection" {
+    provide { std.sys.Host, runtime.LocalObjects, commit.Silent } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let a = tmp.join("a")?
+        let b = tmp.join("b")?
+        let objects = tmp.join("objects")?
+        std.sys.Fs.create_dir_mode(objects, 0o700)?
+        let id = types.DatabaseId { bytes: [2;16] }
+        divergent_cut(a, id, 30)?
+        divergent_cut(b, id, 99)?
+        let first = archive(a, objects, id, .None)?
+        let log = "$a/log2-0"
+        let proof = {
+            let wal = std.sys.Fs.open("$log/wal.v2", .ReadNonBlockNoFollow)?
+            defer std.sys.Fs.close_quiet(move wal)
+            commit.load_lineage(log, first.point.manifest.digest, wal, first.point.end)? ?? fail commit.Error.Corrupt
+        }
+        let refused = {
+            let db = branches.Database.open(b, .Recover, id)?
+            defer branches.Database.close(move db)
+            let (_, cut) = db.pin_archive()?
+            assert cut.manifest == first.point.manifest.digest && cut.wal != first.point.wal.digest
+            let rejected = try { db.record_archive(cut, proof)?; false } catch { commit.Error.Invalid => true, _ => ? }
+            assert commit.ArchiveCut.close(move cut)
+            assert db.apply(2, .Checkpoint)? == 2
+            rejected
+        }
+        let unchanged = try { let _ = archive(b, objects, id, .Some(first.token))?; false }
+            catch { commit.Error.Invalid => true, _ => ? }
+        assert unchanged && refused
+        assert !std.sys.Fs.exists("$b/log2-1/lineage.v3")?
+        assert (selected(objects, id)? ?? fail commit.Error.Corrupt).token == first.token
+    }
+}
+
+@tag("live")
+test "a verified publication receipt from another WAL blocks append before any writes" {
+    provide { std.sys.Host, runtime.LocalObjects, commit.Silent } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let a = tmp.join("a")?
+        let b = tmp.join("b")?
+        let objects = tmp.join("objects")?
+        std.sys.Fs.create_dir_mode(objects, 0o700)?
+        let id = types.DatabaseId { bytes: [2;16] }
+        divergent_cut(a, id, 30)?
+        divergent_cut(b, id, 99)?
+        let _ = archive(a, objects, id, .None)?
+        let db = branches.Database.open(b, .Recover, id)?
+        defer branches.Database.close(move db)
+        let log = "$b/log2-0"
+        let head = std.sys.Fs.read("$log/head.v2")?
+        let before = std.sys.Fs.read("$log/wal.v2")?
+        let receipt = std.sys.Fs.read("$a/log2-0/lineage.v3")?
+        std.sys.Fs.write("$log/lineage.v3", receipt)?
+        assert (try {
+            let _ = db.apply(2, .Write { branch: 0, changes: [.{ key: [2], value: .Some([4]) }] })?
+            false
+        } catch { commit.Error.Corrupt => true, _ => ? })
+        assert std.sys.Fs.read("$log/head.v2")? == head
+        assert std.sys.Fs.read("$log/wal.v2")? == before
+        assert std.sys.Fs.read("$log/lineage.v3")? == receipt
+    }
+}
+
+@tag("live")
+test "a verified publication receipt in an unpublished log needs a selected predecessor" {
+    provide { std.sys.Host, runtime.LocalObjects, commit.Silent } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let a = tmp.join("a")?
+        let b = tmp.join("b")?
+        let objects = tmp.join("objects")?
+        std.sys.Fs.create_dir_mode(objects, 0o700)?
+        let id = types.DatabaseId { bytes: [2;16] }
+        let other = types.DatabaseId { bytes: [3;16] }
+        divergent_cut(a, other, 30)?
+        divergent_cut(b, id, 99)?
+        let _ = archive(a, objects, other, .None)?
+        let receipt = std.sys.Fs.read("$a/log2-0/lineage.v3")?
+        let dir = "$b/log2-1"
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+        for name in ["lineage.v3", ".lineage.v3.blood-tmp-7-8"] {
+            std.sys.Fs.write("$dir/$name", receipt)?
+            assert (try {
+                let db = branches.Database.open(b, .Recover, id)?
+                branches.Database.close(move db)
+                false
+            } catch { commit.Error.Corrupt => true, _ => ? })
+            assert std.sys.Fs.read("$dir/$name")? == receipt
+            std.sys.Fs.remove("$dir/$name")?
+        }
+        let db = branches.Database.open(b, .Recover, id)?
+        defer branches.Database.close(move db)
+        assert db.version()? == 1 && !std.sys.Fs.exists(dir)?
+    }
+}

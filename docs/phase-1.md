@@ -458,8 +458,23 @@ Inside an explicit transaction, the server reports changes at the end of the Que
 - [Leader changes](quorum.md#handoff-on-disk) preserve the agreed prefix across promises and restarts, including entries synchronized on two members before publication. An empty voter cannot claim a later acceptance on its own. A rejoining member can replace its tentative suffix with the elected history.
 - The database first records committed changes in a write-ahead log (WAL) for recovery. Branches share sorted, read-only files and store only the child's changes separately. You can fork even when S3 transfers lag, as long as the required log is available.
 - A write may have succeeded even if you lost the response. Look up or retry a management operation with the same ID. The server also records final duplicate-name errors. Blindly retrying ordinary SQL may apply a change twice. For explicit transactions, you can look up the commit outcome using a tracking ID obtained before writing. If the evidence is lost, the outcome is unknown.
+- During local checkpoint cleanup, verify the prior receipt and its exact carry even if the old WAL has already been removed. A private archive copy can span several checkpoints. Validate its remaining files against the cut pinned by this writer before deleting them.
 - After disk loss, [external restore](archive-gc.md) stops at the reported position, even if complete WAL exists beyond it. If required data is missing, the restore fails without falling back to an earlier position.
-- The [S3 restore test](../formal/s3_restore.py) fetches data anonymously from a disposable local S3-compatible server. Repeatedly fetching the same data with WAL through position 13 still stops at the requested position 12. A 404 for a required run, a WAL file one byte short or a server outage prevents publication of the restored database even if local files with matching names exist. Creating and selecting publication records, authenticated transfers and database server integration require separate verification.
+- The [S3 test](../formal/s3_restore.py) publishes from a quiescent database to an anonymous loopback server. A stale writer loses the race. An exact retry succeeds after reply loss. Across checkpoints, a writer can retry with the latest token if it [proves ancestry](archive-gc.md). Restore uses the S3 selector after source loss.
+- [Publication guards](../formal/publication_guard.py) remove or damage the replacement WAL after preparation. Local and S3 restore must still return 11, then reach 13 after repair and retry. A different source history of the same length during the last S3 listing before receipt sync must leave the original receipt and selector intact.
+- A live completion requires the original writer and pin. Even an exact retry must verify every selected object. Local publication and restore refuse nested legacy keys. Local publication checks the selector or its absence after replay and again at the switch. A replacement directory or selector must survive refusal unchanged.
+- [S3 namespace checks](archive-gc.md#conditional-publication-on-s3) require prefix-scoped listing for publication and selector-based restore. Refuse obsolete keys even beside a valid selector or on a later page. Only an initial, untruncated page may be empty. Preserve unselected V2 uploads for retry and ignore other databases.
+- Publication rejects a zero database ID and validates the uploaded journal with the disaster restore decoder. Each journal frame must contain exactly one put at the empty key. The quiescent publisher checks the source manifest, head and WAL prefix again before recording its receipt. A live worker must finish against the same endpoint, bucket and selector key it prepared.
+- A legacy WAL suffix blocks a live archive pin. If the suffix appears during a live or quiescent upload, the publisher must refuse the local receipt and leave the external selector unchanged.
+- Quiescent publication to local storage or S3 holds the source lock and reuses one private replay directory under `.archive-v2/replay-<database hex>`. After repeated kills during verification of 12, position 11 stays restorable. A damaged WAL header, a bad final checksum or a missing manifest leaves the interrupted replay intact. A successful retry removes the replay and publishes 12. Both locations retain unrelated `.verify-*` files.
+- The running engine pins 12 while the test delays an S3 PUT reply. The same engine syncs commit 13, checkpoints at 14 and collects the old log. Restore returns 11 during the stall, 12 after a successful reply and 11 after reply loss. In both cases the reopened engine can publish 14.
+- Repeated downloads of a WAL through 13 stop at the selected position 12. A missing run, a WAL one byte short or an offline server prevents installation even with matching local files. Authenticated transport outside loopback remains unverified.
+- The [single_s3 SQL test](../formal/single_server.py) rejects a missing bucket, an offline endpoint, an occupied database prefix and failed writes or readback before local initialization. Retry uses a new ID and leaves other prefixes intact.
+- The same test holds a real WAL PUT reply twice. With two to four free SQL descriptors it also pauses selector retry and replay, cancels blocked updates, checks durable commits and verifies publication after an upload failure with no free SQL descriptors. The first writer commits another row before a crash. It reopens from disk with S3 offline. After retry, the selector catches up to a second concurrent commit. With the disk lost, [explicit restore](archive-gc.md#running-the-single_s3-sql-server) excludes rolled-back and unarchived rows, retains the database ID and accepts a new durable write.
+- The [space admission test](../formal/single_server.py) interrupts S3, reduces available blocks or inodes and checks that the writer refuses unsafe commits and independent OID allocations with `53100`. It checks reads, rollback, offline restart and catch-up after space returns. The [checkpoint test](../pkg/host/space_tests.blood) also checks the [recovery reserve](archive-gc.md#when-the-writer-runs-low-on-space) during compaction with an older pin. The same suite checks that a branch expiring at 3 stays inaccessible at 2 after restart even with zero reported blocks at expiry. A second case interrupts a deadline update after WAL sync and verifies recovery without a new database version.
+- The [durability status test](../formal/restore_status.py) checks [`zerolith status`](archive-gc.md#check-the-durability-of-a-surviving-writer) against live local and single_s3 writers, interrupted uploads, independent checkpoint replay and damaged archives. It rejects new PUTs while the old selection is readable, checks the degradation warning through retry and writer exit, and verifies that status leaves both writer locks intact. It kills status at the selector recheck and requires zero replay writes. The SQL pressure test distinguishes block, inode and sampling failures after `53100` and during read-only pin retries. Admitting a smaller pin preserves the foreground refusal. The status test also changes the selector during the last dependency GET and checks that restore leaves the target empty for retry. This covers single-writer durability. Retention and replica health require separate checks.
+- The [manifest history](archive-gc.md) distinguishes divergent writes after old WAL collection even when the remaining rows and timestamps match. The latest token cannot authorize a divergent copy to reconfirm or advance the selected position.
+- The [local selector test](../pkg/host/selector_tests.blood) requires an exclusive destination lock and a parent directory sync before reporting a restore point. Failure of either operation prevents a result even after an interrupted rename. A quiescent publisher also syncs the source directory before retiring a predecessor receipt. If that sync fails, both receipts and the restore point must survive.
 - `zerolith status` shows the committed position and the external recovery point separately. If transfer failures leave too little free space, the server limits new writes and preserves the history needed for recovery.
 - Automatic suspension is optional and disabled by default. Even when enabled, it leaves transactions uninterrupted and keeps accepting connections and replicating the log. After a restart, leader change or resume from suspension, the server admits requests only after recovery and authorization checks finish.
 
@@ -497,7 +512,29 @@ Before staging a checkpoint, the writer verifies the selected manifest, runs,
 head and complete WAL. It rechecks both generations and the selected manifest
 before publication and cleanup. A mismatch stops the switch and leaves the
 previous WAL available for repair. Recovery rechecks the selected generation
-before removing old files.
+before removing old files. Every complete archive receipt in the active
+log must match its checksum, the selected manifest and the digest of a WAL
+prefix ending at a frame boundary or zero. Recovery accepts interrupted
+writes and zero-filled staging without promoting a temporary receipt.
+Recovery and checkpoint staging retire validated temporary receipts while
+the source WAL still exists. A temporary receipt in a retired log therefore
+stops recovery. Numbered verification directories may contain unrelated
+files, but a nested journal stops recovery before repair or collection.
+A local checkpoint with a publication receipt
+or a held archive pin stores one fixed-size `cutover.v1` in the next log.
+It binds the two manifest digests, the previous WAL length and digest,
+the prior receipt and the held copy to that switch. It is never a restore
+dependency or a replacement for the selected manifest.
+
+An unpublished log needs independent evidence for each complete receipt,
+including a temporary one. The installed cutover and any fully staged next
+selector must agree. Earlier directories with just a complete staged selector
+can still prove the binding. Without either witness, even matching tokens
+cannot distinguish another checkpoint and recovery leaves the files intact.
+Cleanup syncs receipt removal before removing either witness. Publication
+also checks the active log's temporary receipts before retiring the preceding
+generation's receipt, even when its WAL has already been removed.
+
 Each journal frame must contain one put at the empty key. A member also
 checks the checkpoint, accepted ballot and publication markers against
 the complete WAL before replay, repair or collection. A failed decision

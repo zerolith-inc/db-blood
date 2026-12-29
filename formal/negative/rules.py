@@ -128,6 +128,7 @@ RULES = [
      'op, fault, phase, authorized, voter, reply>> /\\ leader\' = "A"', "ReadFence"),
     ("TcpDecision", 'THEN leader ELSE reply', 'THEN leader ELSE leader', "DurableSuccess"),
     ("TcpDecision", 'IF cut = "dead 1" THEN "done" ELSE "success"', '"success"', "DurableSuccess"),
+    ("ArchiveClose", "~Serialize \\/ ~pending", "TRUE", "Survives"),
     ("PeerDecision", "current == epoch = 1", "current == TRUE", "NoLateDecision"),
     ("PeerDecision", "THEN published' ELSE", "THEN AB ELSE", "PublishedBeforeReply"),
     ("PeerDecision", r"epoch = 1 /\ live IN", "epoch = 1 IN", "NoLateDecision"),
@@ -350,7 +351,7 @@ def reject_other_rules():
 
 
 if __name__ == "__main__":
-    if len(RULES) != 194 or len({r[0] for r in RULES}) != 35:
+    if len(RULES) != 195 or len({r[0] for r in RULES}) != 36:
         raise AssertionError("missing TLC mutation")
     reject_tla_rules()
     reject_other_rules()

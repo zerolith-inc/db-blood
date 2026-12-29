@@ -127,7 +127,14 @@ priv fn dispatch(mut c: Client, mut e: transactions.Engine)
                             continue
                         },
                         .Sync => {
-                            let state = c.session.sync_live(mut e)?
+                            let state = try { c.session.sync_live(mut e)? } catch {
+                                branches.Error.Capacity => {
+                                    let failure = c.session.protocol_error(mut e, "53100", .Sync)?
+                                    c.output.push_bytes(c.cycle.encode(failure)?)
+                                    failure.state
+                                },
+                                _ => ?,
+                            }
                             c.output.push_bytes(c.cycle.synced(mut c.login, state, c.session.application_name())?)
                             return
                         },
@@ -358,7 +365,7 @@ priv fn end_session(mut c: Client, mut engine: transactions.Engine, code: str, m
 
 priv fn serve(path: str, port: u16, file: str, leader: Option<Leader>)
     needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Random,
-        commit.Events, parser.PgQuery, executor.Pglz }
+        commit.Events, parser.PgQuery, executor.Pglz, runtime.Objects, runtime.ArchiveWorker, std.tasks.Tasks }
     fails { std.sys.IoError, std.os.Errno, commit.Error, branches.Error, pgwire.Error, pgwire.AdmissionError, std.Malformed, StartupFailure } {
     let secret = std.sys.Fs.open(file, .ReadNonBlockNoFollow)?
     let verifier = {
@@ -376,7 +383,7 @@ priv fn serve(path: str, port: u16, file: str, leader: Option<Leader>)
         }
         let engine = transactions.Engine.new(move db)
         defer transactions.Engine.close(move engine)
-        listen(mut engine, port, verifier, true)?
+        listen(mut engine, port, verifier, true, member.database)?
         return
     }
     try { std.sys.Fs.create_dir_mode(path, 0o700)? } catch {
@@ -385,23 +392,51 @@ priv fn serve(path: str, port: u16, file: str, leader: Option<Leader>)
         },
         err => fail err,
     }
-    let local = try { host.Local.open(path)? } catch {
+    let profile: host.Profile = if runtime.Objects.local() { .Local } else { .SingleS3 }
+    let local = try { host.Local.open_profile(path, profile)? } catch {
         std.sys.IoError { kind: .WouldBlock, .. } => fail StartupFailure.Busy,
         commit.Error.Corrupt | commit.Error.Invalid | branches.Error.Corrupt => fail StartupFailure.InvalidStore,
         _ => ?,
     }
     defer host.Local.close(move local)
-    listen(mut local.engine, port, verifier, false)?
+    listen(mut local.engine, port, verifier, false, local.database)?
 }
 
 // Both profiles own a recovered engine before binding the SQL socket.
-priv fn listen(mut engine: transactions.Engine, port: u16, verifier: pgwire.Verifier, replicated: bool)
+priv fn listen(mut engine: transactions.Engine, port: u16, verifier: pgwire.Verifier, replicated: bool, db: types.DatabaseId)
     needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Random,
-        commit.Events, parser.PgQuery, executor.Pglz }
-    fails { std.sys.IoError, branches.Error, pgwire.Error } {
+        commit.Events, parser.PgQuery, executor.Pglz, runtime.Objects, runtime.ArchiveWorker, std.tasks.Tasks }
+    fails { std.sys.IoError, commit.Error, branches.Error, pgwire.Error } {
     let address = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(2130706433), port)
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer std.sys.Signals.close(move signals) ?? ()
+    let work: std.sync.Channel<ArchiveWork> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move work)
+    let replies: std.sync.Channel<ArchiveReply> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move replies)
+    let progress = ArchiveProgress {}
+    defer close_progress(move progress)
+    if runtime.Objects.local() {
+        serve_sql(mut engine, replicated, address, signals, verifier, work, replies, mut progress, false)?
+        return
+    }
+    std.sys.Stdio.eprintln("zerolith: single_s3 database ${std.enc.hex_str(db.bytes)}")
+    scope {
+        let worker = fork { provide { commit.Silent } { archive_worker(work, replies, db) } }
+        defer std.tasks.Task.join_ok(move worker)
+        defer std.sync.Channel.close(work)
+        // Never copy the listener or client sockets into the archive worker.
+        let .Ok(.Ready) = try replies.recv() else { fail commit.Error.Unavailable }
+        serve_sql(mut engine, replicated, address, signals, verifier, work, replies, mut progress, true)?
+    }
+}
+
+priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, address: std.sys.SocketAddr, signals: std.sys.SignalWatcher,
+    verifier: pgwire.Verifier, work: std.sync.Channel<ArchiveWork>,
+    replies: std.sync.Channel<ArchiveReply>, mut progress: ArchiveProgress, archive: bool)
+    needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Random,
+        commit.Events, parser.PgQuery, executor.Pglz }
+    fails { std.sys.IoError, branches.Error, pgwire.Error } {
     let options = std.sys.ListenOptions {}
     let listener = std.sys.Net.listen(address, options)?
     defer std.sys.Net.close_quiet(move listener)
@@ -422,6 +457,7 @@ priv fn listen(mut engine: transactions.Engine, port: u16, verifier: pgwire.Veri
     let events = Vec.with_capacity(std.sys.POLL_BATCH)
     let remaining = 0u64
     while std.sys.Signals.try_recv(signals)?.is_none() {
+        if archive { poll_archive(work, replies, mut progress, engine)? }
         // One Linux listen queue (including the extra entry at the
         // backlog boundary) per SQL turn, even under continuous intake.
         let budget = options.backlog.to_u64() + 1

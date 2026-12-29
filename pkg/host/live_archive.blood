@@ -1,0 +1,58 @@
+namespace host
+
+// Keep this pin until both workers have joined. Only the two local
+// operations borrow the engine. All remote I/O runs without that borrow.
+pub struct Archive {
+    priv owner: u64,
+    priv id: u64,
+    priv version: u64,
+    priv cut: commit.ArchiveCut,
+}
+
+pub fn pin_archive(engine: transactions.Engine) -> Archive
+    needs { std.sys.Fs, commit.Events } fails { std.sys.IoError, branches.Error, commit.Error } {
+    let (version, cut) = engine.pin_archive()?
+    Archive { owner: engine.instance_id(), id: std.sync.next_unique_id(), version, cut: move cut }
+}
+
+pub fn Archive.close(move pin: Archive) -> bool needs { std.sys.Fs } {
+    let Archive { cut, .. } = move pin
+    commit.ArchiveCut.close(move cut)
+}
+
+pub fn prepare_archive(pin: Archive, objects: str, expected: Option<[u8; 32]>) -> PreparedArchive
+    needs { std.sys.Fs, runtime.Objects, commit.Events }
+    fails { std.sys.IoError, branches.Error, commit.Error } {
+    if runtime.Objects.local() { fail commit.Error.Invalid }
+    let prepared = prepare(pin.cut.path, pin.cut.database, objects, objects, expected,
+        .Pinned(pin.cut.previous.clone()))?
+    // Independent replay validates a database. Bind it to this exact cut
+    // as well, even if a different valid image has the same position.
+    let point = prepared.next.point
+    if point.position != pin.version || point.head.digest != pin.cut.head ||
+        point.manifest.digest != pin.cut.manifest || point.wal.digest != pin.cut.wal ||
+        point.runs.len() != pin.cut.runs.len() { fail commit.Error.Corrupt }
+    for i in 0..point.runs.len() {
+        if point.runs[i].digest != pin.cut.runs[i] { fail commit.Error.Corrupt }
+    }
+    prepared.pin = pin.id
+    move prepared
+}
+
+pub struct AuthorizedArchive { priv prepared: PreparedArchive }
+
+pub fn authorize_archive(engine: transactions.Engine, pin: Archive, prepared: PreparedArchive)
+    -> AuthorizedArchive needs { std.sys.Fs } fails { std.sys.IoError, branches.Error, commit.Error } {
+    if engine.instance_id() != pin.owner || prepared.pin != pin.id { fail commit.Error.Invalid }
+    engine.record_archive(pin.cut, prepared.proof)?
+    AuthorizedArchive { prepared: prepared.clone() }
+}
+
+pub fn finish_archive(pin: Archive, authorized: AuthorizedArchive) -> Selection
+    needs { std.sys.Fs, runtime.Objects, commit.Events } fails { std.sys.IoError, commit.Error } {
+    if runtime.Objects.local() || authorized.prepared.pin != pin.id { fail commit.Error.Invalid }
+    verify_selection(authorized.prepared, pin.cut.database)?
+    let guard = pin.cut.lock_copy()?
+    defer std.sys.Fs.close_quiet(move guard)
+    switch_selection(authorized.prepared)?
+}
