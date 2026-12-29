@@ -61,10 +61,10 @@ import runpy
 
 collect = runpy.run_path("tools/readiness")["stage_output"]
 root = Path("target/evidence")
-for part in ("engine", "models"):
+for part in ("engine-blood", "engine-postgres", "models"):
     (root / f"ci-{part}.log").write_text(part)
     (root / f"ci-{part}.revision").write_text("42 head")
-assert collect("reference", "head", True) == "engine\nmodels"
+assert collect("reference", "head", True) == "engine-blood\nengine-postgres\nmodels"
 marker = root / "ci-models.revision"
 for wrong in ("41 head", "42 other", None):
     if wrong is None:
@@ -79,7 +79,8 @@ for wrong in ("41 head", "42 other", None):
 PY
 
 # Retain a failed report even if a sibling job did not publish a result.
-echo "42 $(git rev-parse HEAD)" >target/evidence/ci-engine.revision
+echo "42 $(git rev-parse HEAD)" >target/evidence/ci-engine-blood.revision
+echo "42 $(git rev-parse HEAD)" >target/evidence/ci-engine-postgres.revision
 if GITHUB_RUN_ID=42 CHECKS_RESULT=failure tools/readiness collect >log 2>&1; then
     echo "accepted incomplete verification groups" >&2
     exit 1

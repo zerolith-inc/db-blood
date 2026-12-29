@@ -57,14 +57,33 @@ python3 -I wake.py
 python3 -I register.py
 
 # Keep TLC state, crash traces and generated modules out of the checkout.
+tlc_jobs=$(nproc 2>/dev/null || echo 2)
+if (( tlc_jobs > 6 )); then tlc_jobs=6; fi
+tlc_models=()
+tlc_pids=()
 for model in BranchProtection ProtectedAdmission Visibility Transaction AllocationOrder CounterRead SavepointWaiters SavepointScopes Retention Extended Returning SimpleWait Portals NamedBindings PortalView PortalError Rebind ForkOrder RecoveryOrder MemberStart Quorum Handoff PeerDecision Admission Review Budget WorkReservation Outcome ForkRecovery AuthorityRetry RequestRecovery DropIndexOwner BranchExpiry ExpiryFloor HistoryClock BatchExpiry CommandReplay; do
-    cp "$model.tla" "$model.cfg" "$work"
+    tlc_models+=("$model")
+    mkdir -p "$work/tlc-$model"
+    cp "$model.tla" "$model.cfg" "$work/tlc-$model/"
+    cp "$model.tla" "$model.cfg" "$work/"
     (
-        cd "$work"
-        tlc -workers 1 "$model.tla" | tee "$model.log"
-        grep -Fxq 'Model checking completed. No error has been found.' "$model.log"
-        echo "TLC checked $model"
-    )
+        cd "$work/tlc-$model"
+        tlc -workers 1 "$model.tla" > "$work/$model.log" 2>&1
+    ) &
+    tlc_pids+=("$!")
+    while (( $(jobs -pr | wc -l) >= tlc_jobs )); do
+        wait -n || true
+    done
+done
+for i in "${!tlc_models[@]}"; do
+    model=${tlc_models[$i]}
+    if ! wait "${tlc_pids[$i]}"; then
+        cat "$work/$model.log" >&2
+        exit 1
+    fi
+    cat "$work/$model.log"
+    grep -Fxq 'Model checking completed. No error has been found.' "$work/$model.log"
+    echo "TLC checked $model"
 done
 
 grep -Fxq '"failed inner scope with outer local setting"' "$work/SavepointScopes.log"
