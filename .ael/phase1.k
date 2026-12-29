@@ -96,6 +96,14 @@ ael.Flow("workspace_cases") {
         ael.Step(ref.component("postgres").operation("session")) { action = "Retire a bound branch and reuse its name. Refuse to redirect existing prepared statements to the replacement." },
         ael.Step(ref.component("control").operation("access")) { action = "Grant trial only. Check trial admission, refuse main and revoke the grant before another request." },
         ael.Step(ref.component("control").operation("audit")) { action = "Commit one edit and roll another back. Require the committed record to identify the immutable target, principal and version without a committed edit for the rollback." },
+        "As the local administrator read scoped GET /history and CLI history. Return committed activity in ascending database version through the initial cut. Intersect optional branch_id (branch targets only, including retired IDs), exact agent_id and run_id, and inclusive from_version and to_version. Distinguish system expiry from authenticated users.",
+        "Append a write between pages. Bind each opaque cursor to the caller, database, cut, filters and positive limit. Recheck current permission on every page and retry. Refuse an expired cursor or a continuation whose next event has left retention with 410. After restart require a fresh scan, with committed records intact and no failed or disconnected transaction.",
+        "In one authenticated session change application_name across rollback, a duplicate key error and commit. Restore the prior name on rollback and error, keep the committed name and record only the successful write under the authenticated principal. Never use the setting as principal, agent or run.",
+        "On one database, interleave a multi-statement SQL write with a managed fork. Check one attributed write at commit, the resolved source cut, and no activity for rollback, read-only work, rejected requests, internal allocation or checkpoint. Never infer a missing actor from surviving rows.",
+        "Lose a durable reply, recover, retry as another run of the same principal, expire the branch and reuse its name. Keep the original actor, immutable IDs and database order through checkpoint and repeated recovery. Page strictly after the last position. Include age 86400 seconds, exclude age 86401 and prevent clock rollback from reopening expired activity.",
+        "As the local database operator create A and B from the same explicitly approved main version across a later edit. Resolve sibling-local paths, including A/staging, B/staging and A/team/staging, independently of copy ancestry. Never attach children or retries to a reused parent path. Deny cross-scope forks, restores and diffs.",
+        "Check template and ordinary creation receipts before and after protection changes, retirement, name reuse and restart. Preserve the initial protected bit, immutable IDs and source cut. Require 409 on protected drop or TTL, protection with a live deadline, or unprotecting main. Check ordinary SQL, scoped snapshot names, protection events and stable history.",
+        "Return the immutable protection scope with each activity, including SQL and management activity for retired targets after path reuse.",
         ael.Step(ref.component("control").operation("command")) { action = "Lose the CLI drop response and reuse the branch name. Require retry to address the original immutable target." },
         ael.Step(ref.component("control").operation("credential")) { action = "Issue a trial credential and let it expire. Reject a new statement and refuse using it for another branch." },
         ael.Step(ref.component("control").operation("inspect")) { action = "List branches as a restricted principal. Omit unauthorized branches and refuse their history and diffs." },
@@ -161,5 +169,11 @@ impl.Bind(ref.flow("retained_fork_recovery")) {
         impl.file("formal/postgres/direct_sql.py", purpose = "Use a PostgreSQL template copy as the logical fork and compare actual index and sequential plans. This does not establish fork cost, retention or Blood recovery."),
         impl.file("sqlcheck.blood", purpose = "Run local SQL on divergent branches, retire the ancestor and restored copy, and compare recovered rows, column metadata and actual heap and index ranges on main and leaf."),
         impl.file("formal/sql_process.py", purpose = "Kill the local process around checkpoint collection, WAL sync, SQL completion and replay. Reopen twice per crash scenario and reject a stale checkpoint missing the surviving SQL transaction.")
+    ]
+}
+
+impl.Bind(ref.flow("workspace_cases")) {
+    verified_by = [
+        impl.file("formal/Listing.lean", purpose = "Prove that a filtered activity prefix is unaffected by appends beyond the pinned version."),
     ]
 }
