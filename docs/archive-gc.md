@@ -95,8 +95,10 @@ at a time and retries from the latest local cut on failure. Budget local
 space for the live store, a pinned copy and verification replay.
 
 The worker isolates its file descriptor table before SQL starts listening.
-This keeps transfer and replay descriptors separate from the WAL and
-cancellation slots under the same open-file limit. The single_s3 server
+This keeps transfer, replay and cleanup descriptors separate from the WAL
+and cancellation slots under the same open-file limit. Once the worker
+has returned its transfer result, the SQL owner waits for local cleanup
+before clearing the archive warning or pinning the next cut. The single_s3 server
 requires Linux support for `close_range` with `CLOSE_RANGE_UNSHARE` and
 `CLOSE_RANGE_CLOEXEC` and access to `/proc/thread-self/fd`.
 
