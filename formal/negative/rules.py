@@ -170,6 +170,8 @@ RULES = [
     ("PortalView", """state' = "drained" /""", """state' = "absent" /""", "Lifetime"),
     ("PortalView", """state' = "drained" /\\ pin' = "none"\n""",
      """state' = "drained" /\\ pin' = pin\n""", "Release"),
+    ("Portals", r"Names \ failed : owner[p]", "Names : owner[p]", "ScanUse"),
+    ("Portals", '0, 0, "55000">>', '0, 0, "complete">>', "FailedPortal"),
     ("Portals", 'IF capped THEN "suspended" ELSE "complete"', '"complete"', "Movement"),
     ("Quorum", "shown[e] # None /\\ Round(e)", "shown[e] # None", "Responses"),
     ("RecoveryOrder", "(1..Applied) \\ sent", "(1..Complete) \\ sent", "WholePrefix"),
@@ -335,7 +337,7 @@ def reject_other_rules():
 
 
 if __name__ == "__main__":
-    if len(RULES) != 180 or len({r[0] for r in RULES}) != 33:
+    if len(RULES) != 182 or len({r[0] for r in RULES}) != 33:
         raise AssertionError("missing TLC mutation")
     reject_tla_rules()
     reject_other_rules()
