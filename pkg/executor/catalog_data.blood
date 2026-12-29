@@ -69,11 +69,40 @@ priv fn add_class(mut data: CatalogData, oid: str, name: str, index: bool, index
         .Some("f"), .Some("f"), .Some(if index { "n" } else { "d" }), .Some("f"), .None])
 }
 
-priv fn add_attribute(mut data: CatalogData, oid: str, col: catalog.Field, number: u64) {
+priv fn add_attribute(mut data: CatalogData, oid: str, col: catalog.Field, number: u64, required: bool) {
     let bigint = col.kind is .Bigint
     data.attributes.push([.Some(oid.clone()), .Some(col.name.clone()), .Some(if bigint { "20" } else { "25" }),
-        .Some("$number"), .Some("-1"), .Some(pg_bool(col.required)), .Some("f"), .Some(""), .Some(""),
+        .Some("$number"), .Some("-1"), .Some(pg_bool(required)), .Some("f"), .Some(""), .Some(""),
         .Some("f"), .Some(if bigint { "0" } else { "100" })])
+}
+
+// PostgreSQL makeObjectName shortens the longer component first, taking
+// a byte from the column on ties. Clip both at UTF-8 boundaries only after
+// reserving the complete suffix, including any collision number.
+priv fn not_null_name(table: str, column: str, mut names: Set<str>) -> str {
+    let n = 0u64
+    loop {
+        let suffix = if n == 0 { "_not_null" } else { "_not_null$n" }
+        let a = table.len()
+        let b = column.len()
+        while a + b + 1 + suffix.len() > 63 {
+            if a > b { a -= 1 } else { b -= 1 }
+        }
+        let owner = table[..std.text.floor_char_boundary(table, a)]
+        let field = column[..std.text.floor_char_boundary(column, b)]
+        let name = "${owner}_$field$suffix"
+        if names.insert(name.clone()) { return name }
+        n += 1
+    }
+}
+
+priv struct CatalogConstraint { oid: str, name: str, kind: str, index: str = "0", definition: str }
+
+priv fn add_constraint(mut data: CatalogData, owner: str, move item: CatalogConstraint) fails { catalog.Error } {
+    if data.constraint_defs.contains(item.oid) { fail catalog.Error.Corrupt }
+    data.constraints.push([.Some(item.oid.clone()), .Some(item.name), .Some(item.kind),
+        .Some("f"), .Some("f"), .Some(owner.clone()), .Some(item.index), .Some("0"), .Some("0"), .Some("f")])
+    data.constraint_defs.insert(item.oid, item.definition)
 }
 
 priv fn catalog_snapshot(mut e: transactions.Engine, tx: u64) -> CatalogData
@@ -89,12 +118,21 @@ priv fn catalog_snapshot(mut e: transactions.Engine, tx: u64) -> CatalogData
         let id = "$oid"
         let indexes = table_indexes(mut e, tx, table)?
         add_class(mut data, id, table.name, false, !indexes.is_empty())
-        for pos in 0..table.columns.len() { add_attribute(mut data, id, table.columns[pos], pos + 1) }
+        let names: Set<str> = Set.new()
+        for pos in 0..table.columns.len() {
+            let col = table.columns[pos]
+            add_attribute(mut data, id, col, pos + 1, col.required)
+            if !col.required { continue }
+            if col.not_null_oid < 16384 { fail catalog.Error.Corrupt }
+            let name = not_null_name(table.name, col.name, mut names)
+            let field = identifier(col.name)
+            add_constraint(mut data, id, .{ oid: "${col.not_null_oid}", name, kind: "n", definition: "NOT NULL $field" })?
+        }
         for idx in indexes {
             let key = "${idx.oid}"
             let col = table.columns[idx.index.column]
             add_class(mut data, key, idx.index.name, true, false)
-            add_attribute(mut data, key, col, 1)
+            add_attribute(mut data, key, col, 1, false)
             let flag = pg_bool(idx.primary)
             data.indexes.push([.Some(key.clone()), .Some(id.clone()), .Some(flag.clone()), .Some(flag.clone()),
                 .Some("f"), .Some("t"), .Some("f")])
@@ -105,9 +143,8 @@ priv fn catalog_snapshot(mut e: transactions.Engine, tx: u64) -> CatalogData
             if idx.primary {
                 // Constraint identity is local to pg_constraint. Its backing
                 // index supplies a stable identifier in this catalog.
-                data.constraints.push([.Some(key.clone()), .Some(idx.index.name.clone()), .Some("p"),
-                    .Some("f"), .Some("f"), .Some(id.clone()), .Some(key.clone()), .Some("0"), .Some("0"), .Some("f")])
-                data.constraint_defs.insert(key.clone(), "PRIMARY KEY ($field)")
+                add_constraint(mut data, id, .{ oid: key.clone(), name: idx.index.name.clone(),
+                    kind: "p", index: key, definition: "PRIMARY KEY ($field)" })?
             }
         }
     }
