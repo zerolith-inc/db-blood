@@ -28,7 +28,7 @@ ael.Component("host") {
 }
 
 impl.Bind(ref.component("host")) {
-    owns = [impl.glob("pkg/host/**"), impl.glob("server.blood"), impl.glob("operator.blood"), impl.glob("management.blood"), impl.glob("access.blood"), impl.glob("transport.blood"), impl.glob("pkg/tls/**"), impl.glob("member.blood"), impl.glob("single.blood"), impl.glob("pkg/runtime/s3.c")]
+    owns = [impl.glob("pkg/host/**"), impl.glob("server.blood"), impl.glob("operator.blood"), impl.glob("management.blood"), impl.glob("access.blood"), impl.glob("transport.blood"), impl.glob("pkg/tls/**"), impl.glob("member.blood"), impl.glob("single.blood"), impl.glob("pkg/runtime/s3.c"), impl.glob("pkg/objectstore/**")]
 }
 
 ael.Invariant("restorable_root") {
@@ -89,6 +89,10 @@ impl.Bind(ref.invariant("restorable_root")) {
         impl.file("formal/SingleServer.tla", purpose = "Bound one SQL commit during a pinned transfer, crash or finish, retry and restore from the selected prefix."),
         impl.file("formal/ha_server.py", purpose = "Exercise majority SQL and a branch fork during paused object writes, multi-megabyte catch-up, concurrent current and stale operator logins during promotion and restart, stale leader fencing, offline restart, loss of all three disks and exact verified restore."),
         impl.file("formal/single_server.py", purpose = "Hold a WAL PUT during SQL commits, recover offline, retry and restore only the explicit selected cut after source loss. Check read-only pin pressure and independent foreground admission failures."),
+        impl.file("pkg/objectstore/objects_tests.blood", purpose = "Check exact local reads, extent probes and conditional writes independently of archive keys."),
+        impl.file("pkg/host/restore_tests.blood", purpose = "Require the full uploaded object extent even for a selected empty WAL prefix."),
+        impl.file("pkg/branches/restore_tests.blood", purpose = "Check incremental checkpoint validation and byte-preserving installation after WAL replay."),
+        impl.file("pkg/wal/frame_tests.blood", purpose = "Validate surplus frame and change boundaries without fetching their values."),
         impl.file("pkg/host/archive_scratch_tests.blood", purpose = "Reject a different database before reclaiming interrupted verification scratch."),
         impl.file("pkg/host/selector_tests.blood", purpose = "Require local publication exclusion and durable selector visibility before reporting the restore point."),
         impl.file("formal/LiveArchive.tla", purpose = "Interleave one pinned upload, one commit and one rotation. Check selector safety and retry after GC with and without a PUT reply."),

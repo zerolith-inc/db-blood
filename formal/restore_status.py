@@ -67,7 +67,7 @@ def switch_on_get(root, port, selector, digest, replacement=None):
 
     def respond(request, reply):
         nonlocal switched
-        if request.command == "GET" and request.path == path and reply.status == 200:
+        if request.command == "GET" and request.path == path and reply.status in (200, 206):
             replace(root, port, selector, replacement)
             switched = True
         return True

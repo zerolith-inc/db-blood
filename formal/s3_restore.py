@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -88,35 +88,66 @@ def scenario(root):
     # Leave valid local copies in the probe's working directory even for
     # failing keys. A filesystem fallback would incorrectly restore them.
     run, wal = refs[3][0], refs[2][0]
-    missing, short = run + "-missing", wal + "-short"
+    prefix_key = str(Path(run).parent) + "/run2-"
+    missing, short, excess = run + "-missing", wal + "-short", run + "-excess"
     objects = {key: (local / key).read_bytes() for key, _ in refs}
-    for key, original in [(missing, run), (short, wal)]:
+    for key, original in [(missing, run), (short, wal), (excess, run)]:
         (local / key).write_bytes(objects[original])
     objects[short] = files[WAL][:end - 1]
+    objects[excess] = objects[run] + b"!"
     for key, data in objects.items():
         path = root / "store/zdb" / key
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
 
-    def restore(label, replace=None):
+    def restore(label, replace=None, fault=None):
         target = root / label
         target.mkdir(mode=0o700)
         selected = [((replace or {}).get(key, key), digest) for key, digest in refs]
         command = fixture["request"](target, selected, 12, end)
         command[:4] = [Path(sys.argv[1]).resolve(), target, "s3", str(port)]
         start = len(gets(log))
-        reject = replace or label == "offline"
-        result = subprocess.run(command, cwd=local if reject else root,
-                                text=True, capture_output=True, timeout=10)
+        reject = replace or fault or label == "offline"
+        intervals, runs = [], []
+
+        def observe(request, reply):
+            key = request.path.removeprefix("/zdb/")
+            if key.startswith(prefix_key):
+                runs.append((key, request.headers.get("Range"), reply.status))
+            if key != wal:
+                return True
+            intervals.append((request.headers.get("Range"), reply.status))
+            # Keep the actual bytes intact so a digest check alone would pass.
+            if fault == "ignored":
+                reply.status = 200
+            elif fault == "shifted":
+                reply.headers.replace_header("Content-Range", f"bytes 1-{end}/{len(files[WAL])}")
+            elif fault == "extent":
+                reply.headers.replace_header("Content-Range", f"bytes 0-{end - 1}/{end - 1}")
+            elif fault == "changed" and len(intervals) > 1:
+                reply.headers.replace_header("ETag", '"other"')
+            return True
+
+        with (nullcontext(port) if label == "offline" else forwarding(port, observe)) as relay:
+            command[3] = str(relay)
+            result = subprocess.run(command, cwd=local if reject else root,
+                                    text=True, capture_output=True, timeout=10)
         observed = gets(log)[start:]
         if reject:
             compare(label, (result.returncode, result.stdout), (1, "refused\n"))
-            compare("unpublished", (target / "db.v2").exists(), False)
+            compare("untouched destination", list(target.iterdir()), [])
+            if fault:
+                compare("fault reached", len(intervals), 2 if fault == "changed" else 1)
             if replace:
                 compare(label, list(replace.values())[0] in observed, True)
             return
         compare(label, (result.returncode, result.stdout), (0, "restored 12\n"))
-        check_reads(observed, [key for key, _ in refs])
+        # This fixture has one surplus frame with one change. Its payload
+        # and footer must not be requested or installed.
+        compare("WAL reads", intervals,
+                [(f"bytes=0-{end - 1}", 206), (f"bytes={end}-{end + 67}", 206)])
+        compare("run reads", runs, [(key, f"bytes=0-{len(objects[key]) - 1}", 206) for key, _ in refs[3:]])
+        check_reads(observed, [key for key, _ in refs] + [wal])
         compare("installed", fixture["contents"](target / "db.v2"),
                 files | {HEAD: head, WAL: files[WAL][:end],
                          Path("log2-1/lineage.v3"): fixture["restore_lineage"](selected, 12, end)})
@@ -126,11 +157,14 @@ def scenario(root):
         restore("first")
         restore("404", {run: missing})
         restore("short", {wal: short})
+        restore("excess", {run: excess})
+        for fault in ("ignored", "shifted", "extent", "changed"):
+            restore(fault, fault=fault)
         restore("retry")
     restore("offline")
     for target in ("first", "retry"):
         fixture["restored"](root / target / "db.v2", 12)
-    print(f"S3 restore: {len(refs)} GETs twice, position 12 of 13, two reopens each, "
+    print("S3 restore: exact WAL ranges, position 12 of 13, two reopens each, "
           "404, short WAL and offline refused without publication.")
 
 
@@ -225,7 +259,11 @@ def forwarding(port, respond, *, reject_put=None, alter_list=None, list_page=Non
                 if not respond(self, reply):
                     return
                 self.send_response_only(reply.status)
-                self.send_header("Content-Length", str(len(body)))
+                length = reply.getheader("Content-Length") if self.command == "HEAD" else str(len(body))
+                if length is not None:
+                    self.send_header("Content-Length", length)
+                if reply.getheader("Content-Range"):
+                    self.send_header("Content-Range", reply.getheader("Content-Range"))
                 if reply.getheader("ETag"):
                     self.send_header("ETag", reply.getheader("ETag"))
                 self.end_headers()
@@ -233,7 +271,7 @@ def forwarding(port, respond, *, reject_put=None, alter_list=None, list_page=Non
             finally:
                 conn.close()
 
-        do_GET = do_PUT = forward
+        do_GET = do_HEAD = do_PUT = forward
 
     with HTTPServer(("127.0.0.1", 0), Relay) as relay:
         worker = Thread(target=relay.serve_forever, args=(0.02,))
