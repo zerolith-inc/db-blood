@@ -176,9 +176,11 @@ for a missing name. DEALLOCATE ALL removes the session's prepared statements.
 Run `python3 -I formal/client_sql.py --calibrate` in the development shell to
 compare two independent PostgreSQL 18.7 instances. The same observations
 run against Blood. A separate list records queries for which the local server
-can report `0A000`. Successful responses must match the reference. Session
-advisory locks remain a [pool reset requirement](../.ael/transfer.k) tested
-on PostgreSQL. Blood does not yet implement those calls.
+can report `0A000`. Successful responses must match the reference. The
+[isolation comparison](../formal/postgres/isolation_process.py) checks
+session and transaction advisory locks on both servers, including
+reentrant acquisition, rollback, DISCARD ALL and connection close. The
+[pool reset contract](../.ael/transfer.k) also covers connection reuse.
 
 Catalog discovery includes current_database(), built-in SQL type aliases,
 numeric OID ordering, the six negative pg_attribute positions on tables
@@ -188,8 +190,36 @@ session-local temporary tables. Column metadata covers names, positions,
 defaults, nullability, SQL types, varchar bounds and underlying type names.
 PostgreSQL 18.7 supplies the full column names for the exposed relations.
 An unknown column gives `42703`. An unimplemented column or a star that
-would omit columns gives `0A000`. Composite type discovery and full system
-catalog inventories remain outside this subset.
+would omit columns gives `0A000`. The [bootstrap generator](../formal/postgres/bootstrap_types.py)
+derives system types, attributes, constraints and column descriptors from
+a fresh PostgreSQL 18.7 cluster. Run it without arguments to compare the
+checked-in data, or with `--generate` to regenerate it. User relation rows
+and composite types are built from the current transaction snapshot.
+The [columns comparison](../formal/postgres/information_process.py) covers
+all 44 fields of information_schema.columns as postgres. Physical scan
+order can change after vacuum or DDL. Use ORDER BY for stable results.
+Full pg_class and pg_attribute star projections remain pending.
+
+Run `python3 -I formal/postgres/surface_report.py target/zerolith` in the
+development shell after building the release binary. The report records
+each observation, including failures following an earlier statement in
+the same session. Policy runs separately from the five frozen corpora.
+For focused comparisons, run the following scripts under
+`formal/postgres/` with `python3 -I` and the same executable argument.
+
+- `jdbc_metadata_process.py` compares eight DatabaseMetaData calls,
+  including all catalogs returned by the pinned server.
+- `scalar_wire_process.py` compares decimal arithmetic, row comparisons,
+  temporal literals, character operations and UUID and JSONB wire formats.
+  Scalar expression support exceeds the types available for stored columns.
+  Named zone conversion covers UTC, Tokyo from 1952 and New York from 2007.
+- `domain_process.py` covers scalar domain casts, named and generated CHECK
+  diagnostics, conditional evaluation, transactional DROP and restart.
+  Domain-typed table columns and their default application remain pending.
+- `column_rewrite_process.py`, `composite_process.py` and
+  `index_membership_process.py` check stable attribute numbers, dependent
+  views, integer widening, composite keys and partial index membership
+  across restart.
 
 Both psql checks connect to the `main` database over loopback TCP as
 `postgres` and require SCRAM-SHA-256 on both servers. The reference uses
@@ -686,9 +716,9 @@ diffs append `add_foreign_key` with the child table, constraint, column,
 parent table, target column and canonical definition after both tables.
 The Active Record input substitutes ordinary integers for serial columns, and the
 Prisma check isolates the generated ALTER TABLE. These checks do not count
-as complete ORM runs. Composite keys, other referential actions, temporary
-or budgeted FK creation, wider catalog reflection and routed runs remain
-separate obligations.
+as complete ORM runs. The separate composite comparison covers multi-column
+keys and MATCH FULL. Temporary or budgeted FK creation, wider catalog
+reflection and routed runs remain separate obligations.
 
 The [pool comparison](../formal/jdbc_process.py) uses pgJDBC 42.7.8, SCRAM on loopback, extended queries and forced binary transfers. Its `compare(reference_dsn, target_dsn)` entry point accepts an empty fork using the creation receipt’s `target.dbname` and checks the parent separately. The default run covers `main`. Temporary tables default to preserving rows across commits in one physical session. Names are local to that session. Forks and recovery exclude those rows. Work sessions with a budget reject temporary creation with `0A000` until temporary spend can be recorded.
 
