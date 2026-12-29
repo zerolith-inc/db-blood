@@ -67,7 +67,7 @@ At this point, `main` still contains the two original rows. Only `trial` has the
 
 - To hand off the work, an administrator grants the agent connect, read and write permissions on `trial` and the corresponding SQL role. The agent can then obtain time-limited credentials. The password is available only once, at issuance. These credentials cannot connect to `main`.
 - The database is the root of administration. Grant access to branches and named snapshots separately within it. Authorization uses the database ID, the resource kind and immutable ID, and the scope to which the resource belongs.
-- A connection selects its target at startup. SQL cannot switch an open connection to another branch. Reusing a deleted name leaves existing connections, grants and operation history tied to the original ID.
+- A connection selects its target at startup. SQL cannot switch an open connection to another branch. Reusing a deleted name leaves existing connections, grants and operation history tied to the original ID. [Checkpoint recovery](branch-kv.md#persistence-and-recovery) checks that a name was occupied when a duplicate was refused and that each retirement has a separate version.
 - Separate permissions govern reads, writes, schema changes, branching, history access and administration. SQL roles and row-level policies apply within the limits of branch permissions.
 - Credentials and branches can expire independently. After expiry or revocation, the server rejects new statements and commits. A read already in progress can finish the current fetch up to its requested limit.
 - The CLI and management API offer the same branch operations. Use `zerolith branch ttl trial --clear` to remove a deadline and `zerolith request show REQUEST_ID` to look up an operation whose response was lost. You can trace committed operations by agent ID or run ID. History excludes passwords, SQL arguments and row contents.
@@ -94,7 +94,7 @@ zerolith branch create B/staging --from B
 
 Management retries use the database, authenticated principal and request ID to identify the operation. Database creation and imports use the local store, operator and request ID. Database IDs could overlap across tenants in the old format, so the database rejects that format and preserves the original files. Start the new format in an empty storage location.
 
-The current Blood implementation rejects a second branch named `staging` even under a different parent. Customer isolation is still at the [reference model verification stage](verification-map.md). Do not rely on it to separate customers until the implementation passes acceptance tests on a real system.
+The same leaf name is available under distinct parents, such as `A/staging` and `B/staging`. A duplicate under the same parent conflicts. Customer isolation still requires [end-to-end verification](verification-map.md) of access decisions. Do not rely on it to separate customers until the implementation passes acceptance tests on a real system.
 
 ## 2. Concurrent changes
 
