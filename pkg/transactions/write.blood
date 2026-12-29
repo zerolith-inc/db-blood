@@ -24,7 +24,7 @@ priv fn acquire_row(mut e: Engine, i: u64, key: Vec<u8>, mode: locks.Mode, polic
         if key != target || mode != requested || !(policy is .Wait) { fail Error.Invalid }
     }
     let branch = live_branch(mut e, i)?
-    if mode is .Update { e.active[i].locked = .None }
+    if mode is .Update || mode is .NoKeyUpdate { e.active[i].locked = .None }
     let scope_id = current_scope(e.active[i])
     let outcome = e.manager.acquire_in(id, branch, key, mode, policy, scope_id)
     match outcome {
@@ -49,11 +49,12 @@ priv fn acquire_row(mut e: Engine, i: u64, key: Vec<u8>, mode: locks.Mode, polic
 // A waiter resumes with the same key. The executor evaluates the
 // predicate and update expression on the returned row, never on the
 // candidate read before a wait. Ordinary scans keep their original cut.
-pub fn Engine.lock(mut e: Engine, id: u64, key: Vec<u8>, policy: locks.Policy)
+pub fn Engine.lock(mut e: Engine, id: u64, key: Vec<u8>, policy: locks.Policy, mode: locks.Mode = .Update)
     -> Row fails { Error, branches.Error } {
     let i = index(e, id)?
     if e.active[i].failed { fail .Failed }
-    if !e.active[i].executing { fail Error.Invalid }
+    if !e.active[i].executing || !locks.row(mode) { fail Error.Invalid }
+    e.active[i].locked_mode = mode
     if e.active[i].read_only && !e.active[i].temp.selected {
         e.reject(id)?
         fail .ReadOnly
@@ -64,7 +65,7 @@ pub fn Engine.lock(mut e: Engine, id: u64, key: Vec<u8>, policy: locks.Policy)
         let view = e.active[i].temp
         return .Locked(temporary_value(view, key, view.edits.len()))
     }
-    match acquire_row(mut e, i, key, .Update, policy)? {
+    match acquire_row(mut e, i, key, mode, policy)? {
         .Waiting => return .Waiting,
         .Skipped => return .Skipped,
         _ => {},
@@ -88,7 +89,8 @@ pub fn Engine.lock(mut e: Engine, id: u64, key: Vec<u8>, policy: locks.Policy)
 pub fn Engine.stage(mut e: Engine, id: u64, change: types.Change) fails { Error, branches.Error } {
     let i = require_state(e, id, true)?
     let .Some(key) = e.active[i].locked else { fail Error.Invalid }
-    if key != change.key { fail Error.Invalid }
+    let mode = e.active[i].locked_mode
+    if key != change.key || !(mode is .Update || mode is .NoKeyUpdate) { fail Error.Invalid }
     if e.active[i].temp.selected {
         push_temp_edit(mut e.active[i].temp, change.clone())
         e.active[i].locked = .None
@@ -98,14 +100,14 @@ pub fn Engine.stage(mut e: Engine, id: u64, change: types.Change) fails { Error,
         if r.key == key { fail Error.Invalid }
     }
     if e.active[i].level is .Serializable { check_serial_write(mut e, i, change.key)? }
-    e.manager.written(id, e.active[i].branch, change.key, current_scope(e.active[i]))
+    e.manager.written(id, e.active[i].branch, change.key, current_scope(e.active[i]), mode)
     push_edit(mut e.active[i], change.clone())
     e.active[i].locked = .None
 }
 
 // Acquire the relation before opening the statement reader. A caller
 // blocked by DDL must bind to the schema that survives the wait.
-pub fn Engine.relation(mut e: Engine, id: u64, key: Vec<u8>, mode: locks.Mode) -> bool
+pub fn Engine.relation(mut e: Engine, id: u64, key: Vec<u8>, mode: locks.Mode, policy: locks.Policy = .Wait, defer_check: bool = false) -> bool
     needs { std.sys.Fs, commit.Events } fails { Error, branches.Error } {
     let i = relation_index(e, id, key, mode)?
     // An immutable schema neither waits for nor blocks concurrent DDL.
@@ -115,7 +117,7 @@ pub fn Engine.relation(mut e: Engine, id: u64, key: Vec<u8>, mode: locks.Mode) -
         fail err
     }
     if e.active[i].temp.selected { return true }
-    acquire_relation(mut e, i, key, mode)?
+    acquire_relation(mut e, i, key, mode, policy, defer_check)?
 }
 
 // A name can disappear between a failed lock attempt and its retry.
@@ -141,11 +143,12 @@ priv fn relation_index(e: Engine, id: u64, key: Vec<u8>, mode: locks.Mode) -> u6
     i
 }
 
-priv fn acquire_relation(mut e: Engine, i: u64, key: Vec<u8>, mode: locks.Mode) -> bool
+priv fn acquire_relation(mut e: Engine, i: u64, key: Vec<u8>, mode: locks.Mode, policy: locks.Policy = .Wait, defer_check: bool = false) -> bool
     fails { Error, branches.Error } {
     let id = e.active[i].id
     let branch = e.active[i].branch
-    match e.manager.acquire_in(id, branch, key, mode, .Wait, current_scope(e.active[i])) {
+    match e.manager.acquire_in(id, branch, key, mode, policy, current_scope(e.active[i]), defer_check) {
+        .Unavailable => fail Error.LockUnavailable,
         .Granted => { e.active[i].relation = .None; true },
         .Waiting => { e.active[i].relation = .Some((key.clone(), mode)); false },
         .Deadlock => { e.reject(id)?; fail Error.Deadlock },
@@ -190,6 +193,10 @@ priv fn resume_access(mut e: Engine, i: u64) needs { std.sys.Fs, commit.Events }
 // permits deterministic SQL commands to rebuild from the same candidates.
 pub fn Engine.resume_write(mut e: Engine, id: u64) -> bool needs { std.sys.Fs, commit.Events } fails { Error, branches.Error } {
     let i = index(e, id)?
+    if e.active[i].executing && e.active[i].blocked_by != 0 {
+        resume_access(mut e, i)?
+        return true
+    }
     let .Some((key, mode)) = e.active[i].waiting.clone() else { return false }
     resume_access(mut e, i)?
     if !(mode is .Update) {
@@ -267,4 +274,26 @@ pub fn Engine.read_relations(mut e: Engine, id: u64, keys: [Vec<u8>]) -> bool ne
     }
     if pending.is_some() { fail Error.Invalid }
     true
+}
+
+// LOCK TABLE checks privileges before joining the queue, without taking
+// the transaction's first MVCC snapshot. Include uncommitted GRANTs.
+pub fn Engine.lock_catalog(mut e: Engine, id: u64, key: Vec<u8>) -> Option<Vec<u8>>
+    needs { std.sys.Fs, commit.Events } fails { Error, branches.Error } {
+    let tx = e.active[index(e, id)?]
+    if last_edit(tx, key, tx.edits.len()) is .Some(pos) { return tx.edits[pos].value.clone() }
+    e.db.read_live(tx.access, key)?
+}
+
+// Only a cycle entirely between live relation waiters has a relation
+// diagnostic. Never expose the engine's internal transaction numbers.
+pub fn Engine.relation_cycle(mut e: Engine) -> Vec<(u32,locks.Mode,Vec<u8>)> {
+    let chain: Vec<(u32,locks.Mode,Vec<u8>)> = []
+    for (id, mode, key) in e.manager.take_cycle() {
+        let .Ok(i) = try index(e,id) else { return [] }
+        let .Some(pid) = e.backends.get_cloned(e.active[i].connection) else { return [] }
+        if locks.row(mode) { return [] }
+        chain.push((pid, mode, key.clone()))
+    }
+    chain
 }

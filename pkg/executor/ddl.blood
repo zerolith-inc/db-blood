@@ -224,10 +224,10 @@ priv fn execute_one(mut e: transactions.Engine, s: Session, now: u64, stmt: pars
     let tx = s.tx
     if stmt is .JoinRows(join) {
         let names: Vec<str> = []
-        if phase == .Execute {
+        if phase == .Execute || (at.update_lock.is_some() && binding is .Reads(_)) {
             let .Reads(bound) = binding else { fail Diagnostic { code: "0A000" } }
             names = bound.clone()
-            e.start_portal_at(tx, now, portal)?
+            if !e.resume_write(tx)? { e.start_portal_at(tx, now, portal)? }
         } else {
             let keys: Vec<Vec<u8>> = []
             for item in [join.left.clone(), join.right.clone()] {
@@ -242,8 +242,16 @@ priv fn execute_one(mut e: transactions.Engine, s: Session, now: u64, stmt: pars
                 names.push(name)
                 keys.push(key)
             }
-            if !e.read_relations(tx, keys)? { return .None }
-            if phase is .Bind(_) { binding = .Reads(names.clone()) }
+            let pending = e.pending_relation(tx)?
+            for i in 0..keys.len() {
+                if pending is .Some(target) && target != keys[i] { continue }
+                pending = .None
+                let item = if i == 0 { join.left } else { join.right }
+                let mode: locks.Mode = if lock_range(at, item) { .TableRowShare } else { .TableAccessShare }
+                if !e.relation(tx, keys[i], mode)? { return .None }
+            }
+            if pending.is_some() { fail Diagnostic { code: "42P01" } }
+            if phase is .Bind(_) || at.update_lock.is_some() { binding = .Reads(names.clone()) }
             e.start_at(tx, now)?
         }
         let result = join_rows(mut e, s, tx, join, names, at, s.origins, analyzing(phase), mut params, mut fetch)?
@@ -297,8 +305,8 @@ priv fn execute_one(mut e: transactions.Engine, s: Session, now: u64, stmt: pars
     } else if phase != .Execute || stmt is .CopyFile { .. } || stmt is .Copy { .. } || stmt is .AddReference { .. } || stmt is .Add { .. } || stmt is .AlterColumn { .. } || stmt is .Index { .. } {
         temporary = space.is_empty() && e.temporary_exists(tx, key)?
     }
-    // Shared locking scans currently require a predicate or a row limit.
-    if !temporary && at.update_lock.is_some() && stmt is .Select { predicate: .None, page, .. } && page.limit.is_none() {
+    // Keep unbounded row locking out of budgeted work sessions.
+    if !temporary && at.update_lock.is_some() && stmt is .Select { predicate: .None, page, .. } && page.limit.is_none() && e.work_limited(tx)? {
         fail Diagnostic { code: "0A000" }
     }
     if !temporary && space.is_empty() { check_system_relation(name, stmt, at)? }
@@ -365,6 +373,9 @@ priv fn execute_one(mut e: transactions.Engine, s: Session, now: u64, stmt: pars
             fail Diagnostic { code, message, detail, hint, schema, table, column, datatype, constraint, position }
         },
         _ => ?,
+    }
+    if at.lock_projection is .Some(query) {
+        output = project_locked(mut e, s, name, query, at, analyzing(phase), mut params, move output)?
     }
     // Like PostgreSQL AFTER ROW triggers, process references only after
     // the statement has checked all immediate uniqueness constraints.
@@ -584,6 +595,10 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
     }
     if analyzing(phase) {
         let (filter, projection) = resolve_operands(schema, stmt, at, phase, mut params)?
+        if at.update_lock.is_some() {
+            if at.lock_advisory is .Some(call) { let _ = advisory_key(call, mut params)? }
+            if !at.condition.is_empty() { let _ = bind_predicate(schema, at.condition, viewer(params))? }
+        }
         if phase is .Bind(_) && s.target is .Live(_) {
             binding = bind_plan(mut e, tx, schema, stmt, filter, mut params)?
             if projection.width != 0 && !(stmt is .Select { .. }) {

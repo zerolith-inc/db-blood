@@ -4,6 +4,10 @@ priv fn range_alias(item: parser.Range) -> str {
     if item.alias.is_empty() { item.table.clone() } else { item.alias.clone() }
 }
 
+priv fn lock_range(at: parser.Locations, item: parser.Range) -> bool {
+    at.update_lock.is_some() && (at.lock_targets.is_empty() || at.lock_targets.contains(range_alias(item)))
+}
+
 priv fn in_range(item: parser.Range, scope: parser.Qualifier) -> bool {
     if scope.table.is_empty() { return true }
     if scope.table != range_alias(item) { return false }
@@ -44,7 +48,7 @@ priv fn join_rows(mut e: transactions.Engine, s: Session, tx: u64, join: parser.
     for item in ranges {
         let name = names[tables.len()]
         let table = read_schema(mut e, tx, name, catalog.table_key(name)?, item.position)?
-        permissions.push(row_access(mut e, s, table, "select", false, item.schema.is_empty(), item.position)?)
+        permissions.push(row_access(mut e, s, table, "select", false, item.schema.is_empty(), item.position, lock_range(at, item))?)
         let oid = if origins { object_id(mut e, tx, name)? } else { 0u32 }
         for i in 0..table.columns.len() {
             let field = table.columns[i]
@@ -111,8 +115,15 @@ priv fn join_rows(mut e: transactions.Engine, s: Session, tx: u64, join: parser.
             filter = column_filter(pos, types[pos], term, at, mut params)?
         }
     }
+    if at.lock_error is .Some((code, position)) { fail Diagnostic { code: code.clone(), position } }
+    if join.outer && lock_range(at, join.right) {
+        let name = strength_name(at)
+        fail Diagnostic { code: "0A000", message: "FOR $name cannot be applied to the nullable side of an outer join" }
+    }
     let slice = resolve_page(join.page, at, mut params, !describe)?
     if describe { return .Rows { tag: "", fields, rows: [], path: .Heap } }
+    fetch.data.clear()
+    fetch.order.clear()
     fetch.sources = move sources
     if join.excluded || slice.limit == 0 { return take_rows(mut fetch, fields)? }
     let left = records(mut e, tx, tables[0], .All, .Heap, .Constant, permissions[0])?
@@ -129,6 +140,7 @@ priv fn join_rows(mut e: transactions.Engine, s: Session, tx: u64, join: parser.
         by_key.insert(key, move matches)
     }
     let tuples: Vec<Tuple> = []
+    let right_ids: Vec<u64> = []
     for row in left {
         let cell = reference_cast(key_cell(tables[0].columns[left_key], row.values[left_key])?,key_kind)?
         let .Ok(key) = try keys.encode(key_columns, [cell]) else { fail catalog.Error.Corrupt }
@@ -145,11 +157,41 @@ priv fn join_rows(mut e: transactions.Engine, s: Session, tx: u64, join: parser.
                     else { fail catalog.Error.Corrupt }
                 tuples.push(.{ key: sort, index: fetch.data.len() })
             }
+            if lock_range(at, join.right) { right_ids.push(right[i].id) }
             fetch.data.push(.{ id: row.id, values })
         }
     }
     tuples.sort_by { x, y => x.key.cmp(y.key) }
     for tuple in tuples { fetch.order.push(tuple.index) }
+    if at.update_lock is .Some(policy) {
+        let (mode, wait) = row_lock(at, policy)?
+        if fetch.limit != 0 { fail Diagnostic { code: "0A000" } }
+        // Keep both source identities through ordering. Lock only qualifying
+        // pairs, rechecking the join and predicate after a concurrent update.
+        let locked: Vec<Record> = []
+        for i in 0..fetch.data.len() {
+            if locked.len() >= slice.offset && locked.len()-slice.offset >= slice.limit { break }
+            let pos = if fetch.order.is_empty() { i } else { fetch.order[i] }
+            let row = fetch.data[pos].clone()
+            let matched = for j in 0..ranges.len() {
+                if !lock_range(at, ranges[j]) { continue }
+                let id = if j == 0 { row.id } else { right_ids[pos] }
+                let .Some(values) = lock_record(mut e, tx, tables[j], id, mode, wait)? else { break false }
+                if !permits_row(permissions[j], values, "select")? { break false }
+                let start = if j == 0 { 0u64 } else { width }
+                for k in 0..values.len() { row.values[start+k] = values[k].clone() }
+            } else { true }
+            if !matched || !accepts(filter, row.values)? { continue }
+            if !join.outer || !(fetch.data[pos].values[width + right_key] is .Null) {
+                let x = reference_cast(key_cell(tables[0].columns[left_key], row.values[left_key])?,key_kind)?
+                let y = reference_cast(key_cell(tables[1].columns[right_key], row.values[width + right_key])?,key_kind)?
+                if x is .Null || x != y { continue }
+            }
+            locked.push(move row)
+        }
+        fetch.data = move locked
+        fetch.order.clear()
+    }
     apply_page(mut fetch, slice)
     take_rows(mut fetch, fields)?
 }

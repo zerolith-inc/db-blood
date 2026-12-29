@@ -1,0 +1,112 @@
+namespace executor
+
+@tag("native")
+test "LOCK TABLE checks transaction scope, access, relation lists and NOWAIT on empty heaps" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let a = Session.new(0)
+        let b = Session.new(0)
+        assert a.query(mut e,1,"CREATE TABLE a(); CREATE TABLE b()")?.results == [.Command("CREATE TABLE"), .Command("CREATE TABLE")]
+        assert a.query(mut e,1,"LOCK a")?.results ==
+            [.Failure(.{ code: "25P01", message: "LOCK TABLE can only be used in transaction blocks" })]
+        assert a.query(mut e,1,"BEGIN; LOCK TABLE ONLY a, public.b IN EXCLUSIVE MODE")?.results ==
+            [.Command("BEGIN"), .Command("LOCK TABLE")]
+        assert b.query(mut e,1,"BEGIN; LOCK public.b IN ROW SHARE MODE NOWAIT")?.results == [.Command("BEGIN"),
+            .Failure(.{ code: "55P03", message: "could not obtain lock on relation \"public.b\"" })]
+        assert b.query(mut e,1,"ROLLBACK; BEGIN; LOCK a IN ACCESS SHARE MODE NOWAIT")?.results ==
+            [.Command("ROLLBACK"), .Command("BEGIN"), .Command("LOCK TABLE")]
+        assert b.query(mut e,1,"LOCK a, b")?.waiting
+        assert a.query(mut e,1,"COMMIT")?.state is .Idle
+        assert b.resume(mut e,1)?.results == [.Command("LOCK TABLE")]
+        assert b.query(mut e,1,"ROLLBACK")?.state is .Idle
+        assert a.query(mut e,2,"CREATE ROLE reader; GRANT SELECT ON a TO reader; SET ROLE reader")?.results[2] is .Command(_)
+        assert a.query(mut e,2,"BEGIN; LOCK a IN ACCESS SHARE MODE; LOCK a IN ROW SHARE MODE")?.results ==
+            [.Command("BEGIN"), .Command("LOCK TABLE"), .Failure(.{ code: "42501", message: "permission denied for table a" })]
+        assert a.query(mut e,2,"ROLLBACK")?.state is .Idle
+    }
+}
+
+@tag("native")
+test "locking predicates acquire advisory locks once and recheck after waiting" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let a = Session.new(0)
+        let b = Session.new(0)
+        let setup = a.query(mut e,1,"CREATE TABLE t(id int primary key); INSERT INTO t VALUES(1),(2)")?
+        assert setup.results == [.Command("CREATE TABLE"),.Command("INSERT 0 2")]
+        assert a.query(mut e,2,"SELECT * FROM t FOR KEY SHARE OF bad")?.results ==
+            [.Failure(.{ code: "42P01", message: "relation \"bad\" in FOR KEY SHARE clause not found in FROM clause", position: 34 })]
+        assert a.query(mut e,2,"BEGIN READ ONLY; SELECT * FROM t FOR NO KEY UPDATE")?.results ==
+            [.Command("BEGIN"),.Failure(.{ code: "25006", message: "cannot execute SELECT FOR NO KEY UPDATE in a read-only transaction" })]
+        assert a.query(mut e,2,"ROLLBACK")?.state is .Idle
+        let expression = a.query(mut e,2,"SELECT t.id+1 AS next FROM t WHERE id % 2 = 0 FOR KEY SHARE")?
+        assert expression.results[0] is .Rows { rows, .. } && rows == [[.Some("3")]]
+        assert a.query(mut e,2,"BEGIN; SELECT * FROM t WHERE id=2 FOR SHARE")?.state is .InTrans
+        assert b.query(mut e,2,"SELECT id FROM t WHERE pg_advisory_lock(9) IS NOT NULL ORDER BY id FOR UPDATE")?.waiting
+        assert a.query(mut e,2,"COMMIT")?.state is .Idle
+        assert b.resume(mut e,2)?.results[0] is .Rows { rows, .. } && rows == [[.Some("1")],[.Some("2")]]
+        for value in ["t","t","f"] {
+            assert b.query(mut e,2,"SELECT pg_advisory_unlock(9)")?.results[0] is .Rows { rows, .. } && rows == [[.Some(value.clone())]]
+        }
+        assert b.query(mut e,2,"PREPARE p AS SELECT id FROM t WHERE pg_advisory_lock(8) IS NOT NULL FOR UPDATE NOWAIT")?.results == [.Command("PREPARE")]
+        assert a.query(mut e,2,"SELECT pg_advisory_lock(8)")?.results[0] is .Rows { .. }
+        assert b.query(mut e,2,"BEGIN; EXECUTE p")?.waiting
+        assert a.query(mut e,2,"BEGIN; SELECT * FROM t WHERE id % 2 = 0 FOR SHARE; SELECT pg_advisory_unlock(8)")?.state is .InTrans
+        assert b.resume(mut e,2)?.results == [.Command("BEGIN"), .Failure(.{ code: "55P03", message: "could not obtain lock on row in relation \"t\"" })]
+        b.disconnect(mut e)?
+        a.disconnect(mut e)?
+    }
+}
+
+@tag("native")
+test "a locking join preserves both row identities and applies OF and SKIP LOCKED before LIMIT" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let a = Session.new(0)
+        let b = Session.new(0)
+        let setup = a.query(mut e,1,"CREATE TABLE x(k int); CREATE TABLE y(k int); INSERT INTO x VALUES(1),(2); INSERT INTO y VALUES(2),(1)")?
+        assert setup.results[3] == .Command("INSERT 0 2")
+        assert a.query(mut e,2,"BEGIN; SELECT * FROM y WHERE k=1 FOR UPDATE")?.state is .InTrans
+        let sql = "SELECT x.k FROM x JOIN y ON x.k=y.k ORDER BY x.k LIMIT 1 FOR SHARE OF y SKIP LOCKED"
+        let result = b.query(mut e,2,"BEGIN; $sql")?
+        assert result.results[1] is .Rows { rows, .. } && rows == [[.Some("2")]]
+        assert a.query(mut e,2,"SELECT * FROM x FOR UPDATE NOWAIT")?.results[0] is .Rows { .. }
+        assert a.query(mut e,2,"SELECT * FROM y WHERE k=2 FOR UPDATE NOWAIT")?.results[0] is .Failure(Diagnostic { code: "55P03", .. })
+        a.disconnect(mut e)?
+        b.disconnect(mut e)?
+    }
+}
+
+@tag("native")
+test "deferrable readers keep safe cuts and reacquire snapshots after conflicting writer commits" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let a = Session.new(0)
+        let b = Session.new(0)
+        let c = Session.new(0)
+        let begin = "BEGIN ISOLATION LEVEL SERIALIZABLE"
+        for unsafe_cut in [false,true] {
+            assert a.query(mut e,1,"CREATE TABLE t(k int PRIMARY KEY,v int); INSERT INTO t VALUES(1,0),(2,0)")?.results[1] == .Command("INSERT 0 2")
+            assert a.query(mut e,1,"$begin; SELECT v FROM t WHERE k=2")?.state is .InTrans
+            if unsafe_cut {
+                assert b.query(mut e,1,"$begin; UPDATE t SET v=20 WHERE k=2; COMMIT")?.results[2] == .Command("COMMIT")
+            }
+            assert c.query(mut e,1,"$begin READ ONLY DEFERRABLE")?.results == [.Command("BEGIN")]
+            assert c.query(mut e,1,"SELECT v FROM t WHERE k=1")?.waiting
+            assert a.query(mut e,1,"UPDATE t SET v=10 WHERE k=1; COMMIT")?.results == [.Command("UPDATE 1"), .Command("COMMIT")]
+            let expected = if unsafe_cut { "10" } else { "0" }
+            assert c.resume(mut e,1)?.results[0] is .Rows { rows, .. } && rows == [[.Some(expected.clone())]]
+            assert c.query(mut e,1,"SELECT v FROM t WHERE k=1")?.results[0] is .Rows { rows, .. } && rows == [[.Some(expected.clone())]]
+            assert c.query(mut e,1,"COMMIT")?.results == [.Command("COMMIT")]
+            assert a.query(mut e,1,"DROP TABLE t")?.state is .Idle
+        }
+    }
+}
