@@ -1166,6 +1166,40 @@ def insert_returning(exchange, run, observer):
     visible(rows + [[str(i), None] for i in (12, 13, 14)])
 
 
+def wide_returning(exchange, run, observer):
+    parse, bind, describe, send = (wire[k] for k in ("parse", "bind", "describe", "message"))
+    parsed, bound, complete = wire["PARSED"], wire["BOUND"], wire["complete"]
+    sync, idle, active = send(b"S"), (b"Z", b"I"), (b"Z", b"T")
+    execute(observer, "CREATE TABLE draft(k bigint PRIMARY KEY)", {"tag": "CREATE TABLE"})
+    exchange(send(b"Q", wire["string"]("BEGIN; ALTER TABLE draft ADD COLUMN a text")),
+             complete("BEGIN"), complete("ALTER TABLE"), active)
+    sql = "INSERT INTO draft VALUES(42) RETURNING " + ",".join(["*"] * 16384)
+    exchange(parse("wide", sql) + sync, parsed, active)
+    exchange(send(b"Q", wire["string"]("ROLLBACK")), complete("ROLLBACK"), idle)
+    execute(observer, "ALTER TABLE draft ADD COLUMN b bigint", {"tag": "ALTER TABLE"})
+    stale = (b"E", [b"C0A000"])
+    # Bind alone must abort the unit. An Execute could hide a missed check.
+    exchange(run("INSERT INTO draft VALUES(9)") + bind("p", "wide") + sync,
+             parsed, bound, wire["NO_DATA"], complete("INSERT 0 1"), stale, idle)
+    execute(observer, "SELECT * FROM draft", dict(tag="SELECT 0", fields=[["k", 20, -1], ["b", 20, -1]], rows=[]))
+    exchange(describe(b"S", "wide") + sync, wire["parameters"](), stale, idle)
+    exchange(bind("p", "wide") + sync, stale, idle)
+
+    execute(observer, "INSERT INTO draft VALUES(1)", {"tag": "INSERT 0 1"})
+    for values, error in [
+        ("(1)", [b"C23505", b"ndraft_pkey", b"spublic", b"tdraft"]),
+        ("(1),(2)", [b"C23505", b"ndraft_pkey", b"spublic", b"tdraft"]),
+        ("(NULL)", [b"C23502", b"ck", b"spublic", b"tdraft"]),
+        ("(2),(1)", [b"C54011"]),
+    ]:
+        sql = f"INSERT INTO draft VALUES{values} RETURNING " + ",".join(["k"] * 1665)
+        exchange(parse("", sql) + bind("p", "") + wire["execute"]("p") + sync,
+                 parsed, bound, (b"E", error), idle)
+        exchange(send(b"Q", wire["string"](sql)), (b"E", error), idle)
+    execute(observer, "SELECT * FROM draft", dict(tag="SELECT 1", fields=[["k", 20, -1], ["b", 20, -1]],
+                                                 rows=[["1", None]]))
+
+
 def named_fetch(exchange, observer):
     parse, bind, describe, fetch, close = (wire[k] for k in ("parse", "bind", "describe", "execute", "close"))
     parsed, bound, suspended, closed = (wire[k] for k in ("PARSED", "BOUND", "SUSPENDED", "CLOSED"))
@@ -1642,6 +1676,7 @@ def transcript(conn, observer, oid, reference):
         metadata_rebind(exchange, observer)
         fetch_portal(exchange, run, observer)
         insert_returning(exchange, run, observer)
+        wide_returning(exchange, run, observer)
         print(f"{server}: INSERT RETURNING batches, Close and rollback matched.")
         named_fetch(exchange, observer)
         named_portals(exchange, observer, sock)
