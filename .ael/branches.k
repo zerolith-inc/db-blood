@@ -163,6 +163,7 @@ impl.Bind(ref.invariant("historical_views")) {
         impl.file("formal/RowDiff.lean", purpose = "Prove reversible edits per stable key and per full-row count under append-only NULL extension."),
         impl.file("pkg/catalog/row_diff_tests.blood", purpose = "Replay ordered changes on both sides of the same base, including changed keys, duplicates and NULLs across added columns."),
         impl.file("pkg/executor/diff_tests.blood", purpose = "Replay both ordered SQL change lists through live forks, including same-name index replacement and independent equal OIDs after collection, generated constraint names and name reuse across tables."),
+        impl.file("pkg/executor/comparison_instance_tests.blood", purpose = "Reject reads and releases through another open database with matching reader IDs. Keep the original comparisons usable."),
         impl.file("pkg/branches/catalog_tests.blood", purpose = "Check database positions, stable identities and inclusive time bounds across collection."),
         impl.file("pkg/branches/views_tests.blood", purpose = "Check ordered scans, tombstones, shared cuts and two-sided changes."),
         impl.file("pkg/branches/comparison_tests.blood", purpose = "Pin the latest common base and both selected views across retirement and collection. Check independent readers and cleanup on failure."),
