@@ -1,0 +1,166 @@
+namespace branches
+
+@tag("native")
+test "directory replay rejects occupancy immediately followed by creation" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let db = open_db(.Create)?
+        defer Database.close(move db)
+        let a = Actor { principal: "a" }
+        assert db.apply(1, .Checkpoint)? == 1
+        let x = Action.Fork { branch: 0, at: .Head, name: "x", ttl: .None }
+        let y = Action.Fork { branch: 0, at: .Head, name: "y", ttl: .None }
+        assert db.request(1, a, "create", x)?.version == 2
+        assert db.request(1, a, "duplicate", x)?.outcome == .Occupied
+        assert db.request(1, a, "next", y)?.outcome is .Created { .. }
+        assert db.apply(1, .Checkpoint)? == 5
+        let blocks = db.journal.blocks()?
+        let c = decode_blocks(blocks)?
+        assert restore_position(blocks, [])? == 5
+        let prefix: Vec<u8> = []
+        for i in 0..2u64 { put_receipt(mut prefix, c.receipts[i])? }
+        let name = 28 + 8 * c.times.len() + 8 + prefix.len() - 11
+        assert blocks[0][name] == 120
+        blocks[0][name] = 121
+        c.receipts[1].action = y
+        assert (try restore_position(blocks, [])) is .Err(Error.Corrupt)
+        assert (try encode_blocks(c)) is .Err(Error.Invalid)
+    }
+}
+
+@tag("native")
+test "directory replay cannot retire two pins at one checkpoint" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let db = open_db(.Create)?
+        defer Database.close(move db)
+        let a = Actor { principal: "a" }
+        assert db.request(1, a, "save", .Pin { branch: 0, at: .Head, name: "x" })?.outcome == .Pinned(0)
+        assert db.request(1, a, "save2", .Pin { branch: 0, at: .Head, name: "y" })?.outcome == .Pinned(0)
+        assert db.apply(1, .Checkpoint)? == 3
+        let blocks = db.journal.blocks()?
+        let c = decode_blocks(blocks)?
+        assert restore_position(blocks, [])? == 3 && c.pins.len() == 2
+        let count = blocks[0].len() - 16 - 36 - 4
+        assert blocks[0][count] == 2
+        blocks[0].truncate(count)
+        blocks[0].push_u32_le(0)
+        blocks[0].push_u64_le(0)
+        blocks[0].push_u64_le(0)
+        c.pins.truncate(0)
+        assert (try restore_position(blocks, [])) is .Err(Error.Corrupt)
+        assert (try encode_blocks(c)) is .Err(Error.Invalid)
+    }
+}
+
+@tag("native")
+test "directory replay retains raw conflicts and distinct retirements after compaction" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let a = Actor { principal: "a" }
+        let x = Action.Fork { branch: 0, at: .Head, name: "x", ttl: .None }
+        let pin = Action.Pin { branch: 0, at: .Head, name: "x" }
+        {
+            let db = open_db(.Create)?
+            defer Database.close(move db)
+            assert db.request(1, a, "fork", x)?.version == 1
+            assert db.request(1, a, "pin", pin)?.version == 2
+            assert db.apply(1, .Drop(1))? == 3
+            assert db.apply(1, .Release(2))? == 4
+            assert db.apply(1, .Fork { branch: 0, at: .Head, name: [120] })? == 5
+            assert db.apply(1, .Pin { branch: 5, at: .Head, name: [120] })? == 6
+            assert db.apply(1, .Checkpoint)? == 7
+            assert db.request(1, a, "busy", x)?.outcome == .Occupied
+            assert db.request(1, a, "busy pin", pin)?.outcome == .Occupied
+            assert db.request(1, a, "drop", .Drop(5))?.outcome == .Retired
+            assert db.apply(1, .Release(6))? == 11
+        }
+        std.sim.Disk.crash(0)
+        let db = open_db(.Recover)?
+        defer Database.close(move db)
+        assert db.request(90000, a, "again", x)?.version == 12
+        assert db.request(90000, a, "again pin", pin)?.outcome == .Pinned(0)
+        assert db.apply(90000, .Checkpoint)? == 14
+        let blocks = db.journal.blocks()?
+        let c = decode_blocks(blocks)?
+        assert restore_position(blocks, [])? == 14 && c.nodes.len() == 2
+        assert c.live[1].id == 12 && c.pins[0].id == 13
+        // There were free versions, but the raw pin at position 6 was named x.
+        c.receipts[3].action = .Pin { branch: 0, at: .Head, name: "y" }
+        assert (try encode_blocks(c)) is .Err(Error.Invalid)
+    }
+}
+
+test "directory replay reserves the checkpoint position only on recovery" {
+    let c = initial()
+    publish(mut c, 1, 1, .Managed(.{ actor: .{ principal: "a" }, request_id: "save", version: 1,
+        action: .Pin { branch: 0, at: .Head, name: "x" }, outcome: .Pinned(0) }))?
+    publish(mut c, 2, 1, .Release(1))?
+    let ordinary = encode_blocks(c)?
+    assert decode_blocks(ordinary)? == c
+    let blocks = encode_blocks(checkpoint(c, 1)?)?
+    assert restore_position(blocks, [])? == 3
+    assert (try restore_position(ordinary, [])) is .Err(Error.Corrupt)
+}
+
+// Construct the original, unextended ZBC2 layout. Pin x at 1, raw release
+// at 2, reuse x at 3 and checkpoint at 4. Omit the last pin to model two
+// missing identities with only one possible raw release.
+priv fn prior_directory(keep: bool) -> Vec<Vec<u8>> fails { Error } {
+    let meta: Vec<u8> = []
+    meta.push_u64_le(std.u64.MAX)
+    meta.push_str("ZBC2")
+    meta.push_u64_le(4)
+    meta.push_u64_le(0)
+    for i in 0..5u64 { meta.push_u64_le(i) }
+    meta.push_u64_le(2)
+    for version in [1u64, 3] {
+        put_receipt(mut meta, .{ actor: .{ principal: "a" }, request_id: "$version", version,
+            action: .Pin { branch: 0, at: .Head, name: "x" }, outcome: .Pinned(0) })?
+    }
+    put_roots(mut meta, initial().live)?
+    if keep { put_roots(mut meta, [.{ id: 3, name: [120], cut: 0 }])? }
+    else { put_roots(mut meta, [])? }
+    meta.push_u64_le(0)
+    meta.push_u64_le(0)
+    let run: Vec<u8> = []
+    run.push_u64_le(0)
+    run.push_str("ZBR1")
+    run.push_u64_le(0)
+    run.push_u32_le(0)
+    [meta, run]
+}
+
+test "directory replay keeps a legacy raw release separate from newer decisions" {
+    let blocks = prior_directory(true)?
+    assert restore_position(blocks, [])? == 4
+    let tail: Vec<Vec<u8>> = [encode_edit(5, 5, .Release(3))?]
+    let (c, _) = replay(blocks, tail)?
+    assert c.pins.is_empty()
+    publish(mut c, 6, 6, .Managed(.{ actor: .{ principal: "a" }, request_id: "6", version: 6,
+        action: .Pin { branch: 0, at: .Head, name: "x" }, outcome: .Pinned(0) }))?
+    let saved = checkpoint(c, 7)?
+    assert decode_blocks(encode_blocks(saved)?)? == saved
+    assert (try restore_position(prior_directory(false)?, [])) is .Err(Error.Corrupt)
+    saved.pins.truncate(0)
+    assert (try encode_blocks(saved)) is .Err(Error.Invalid)
+}
+
+test "directory replay cannot assign two raw releases to the same position" {
+    let c = initial()
+    for id in [1u64, 2] {
+        publish(mut c, id, 1, .Managed(.{ actor: .{ principal: "a" }, request_id: "$id", version: id,
+            action: .Pin { branch: 0, at: .Head, name: "$id" }, outcome: .Pinned(0) }))?
+    }
+    publish(mut c, 3, 1, .Release(1))?
+    publish(mut c, 4, 1, .Release(2))?
+    let blocks = encode_blocks(checkpoint(c, 1)?)?
+    assert restore_position(blocks, [])? == 5
+    // The second release precedes the one main root, empty pins and one node pair.
+    let pos = blocks[0].len() - 16 - 4 - 25 - 17
+    assert std.bytes.load_u64_le(blocks[0], pos) == 4
+    for version in [2u64, 3, 5] {
+        blocks[0].put_u64_le(pos, version)
+        assert (try restore_position(blocks, [])) is .Err(Error.Corrupt)
+    }
+}
