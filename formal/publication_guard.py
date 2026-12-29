@@ -63,6 +63,11 @@ def check(root, port=None):
 
     if not port:
         reject_legacy(False)
+        with s3["paused"](command(source, "publish", pause="replay"), resume=True):
+            selector.write_bytes(b"ZAP1")
+        compare("unexpected selector", selector.read_bytes(), b"ZAP1")
+        compare("no initial receipt", receipt.exists(), False)
+        selector.unlink()
     prior = publish(11)
     old = prior[-32:].hex()
     if port:
@@ -122,6 +127,14 @@ def check(root, port=None):
         with s3["paused"](command(source, "closed-live", old, "authorized"), resume=True):
             compare("replacement pin", (source / ".archive-v2" / WAL).read_bytes(), data)
     else:
+        with s3["paused"](command(source, "publish", old, "archive_prepared"), resume=True):
+            prepared = receipt.read_bytes()
+            body = b"ZAP1" + bytes([1]) * 16 + prior[4:-32]
+            replacement = body + sha256(body).digest()
+            selector.write_bytes(replacement)
+        compare("installed replacement", selector.read_bytes(), replacement)
+        compare("durable preparation", receipt.read_bytes(), prepared)
+        selector.write_bytes(prior)
         moved = root / "moved"
         with s3["paused"](command(source, "publish", old, "archive_prepared"), resume=True):
             objects.rename(moved)
