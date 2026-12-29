@@ -608,6 +608,64 @@ def activity_settings(conn):
         check(conn.info.parameter_status("application_name"), "saved" if label == "saved" else "prior")
 
 
+def immutable_parent(executable, root):
+    local["configure"](root)
+    data, state, fresh = root / "db", root / "state", root / "fresh"
+    for directory in (data, state, fresh):
+        directory.mkdir(mode=0o700)
+    os.environ.update(ZEROLITH_ADMIN_SOCKET=str(root / "operator.sock"), ZEROLITH_STATE_DIR=str(state))
+    port = local["free_port"]()
+
+    def create(parent, source):
+        return ("branch", "create", "staging", "--parent-id", str(parent),
+                "--from", f"id:{source}", "--request-id", "r")
+
+    with local["running"](executable, data, port):
+        base = "/v1/databases/" + api("GET", "/v1/context", 200)["database"]
+        for name in ("A", "source"):
+            api("POST", base + "/branches", 201, dict(request_id=name, name=name, source_branch_id=0))
+        named = ("branch", "create", "A/staging", "--from", "id:1", "--request-id", "r")
+        check(cli(*named, error="conflict")["retry"], "lookup_request")
+        check(list(state.iterdir()), [])
+        api("GET", base + "/requests/r", 404)
+        for line in ("branch create A/staging --from id:2", "branch create staging --from source",
+                     "branch create staging --from-template id:0 --at 0", "branch list",
+                     "snapshot create pin --from id:2", "branch create staging --from id:2 --parent-id 2"):
+            cli(*line.split(), "--parent-id", "1", error="invalid")
+        for value in ("-1", "A", "18446744073709551616"):
+            cli("branch", "create", "staging", "--from", "id:2", "--parent-id", value, error="invalid")
+        check(list(state.iterdir()), [])
+        first = cli(*create(1, 2))
+        check((first["parent_id"], first["name"], first["request_id"]), (1, "staging", "r"))
+        check(len(list(state.iterdir())), 1)
+        check(api("POST", base + "/branches", 201,
+                  dict(request_id="r", name="staging", parent_id=1, source_branch_id=2)), first)
+        pin = cli("snapshot", "create", "pin", "--from", "id:2")
+        restore = ("branch", "create", "saved", "--parent-id", "1", "--snapshot", str(pin["id"]),
+                   "--request-id", "s")
+        saved = cli(*restore)
+        check(saved["parent_id"], 1)
+        check(api("POST", base + "/branches", 201,
+                  dict(request_id="s", name="saved", parent_id=1, snapshot_id=pin["id"])), saved)
+        for name in ("A", "source"):
+            cli("branch", "drop", name)
+            cli("branch", "create", name, "--from", "id:0")
+
+    with local["running"](executable, data, port):
+        entries = catalog()
+        parent, source = entries["A"]["id"], entries["source"]["id"]
+        check(parent != 1 and source != 2, True)
+        for journal in (state, fresh):
+            os.environ.update(ZEROLITH_STATE_DIR=str(journal))
+            cli(*named, error="conflict")
+            check(cli(*create(1, 2)), first)
+            check(cli(*restore), saved)
+            cli(*create(parent, 2), error="conflict")
+            cli(*create(1, source), error="conflict")
+        check(catalog(), entries)
+        check([r["request_id"] for r in cli("history")["activity"] if r["request_id"] in ("r", "s")], ["r", "s"])
+
+
 def protected_paths(executable, root):
     local["configure"](root)
     data, state = root / "db", root / "state"
@@ -932,6 +990,8 @@ if __name__ == "__main__":
         database_replay(sys.argv[1], Path(tmp))
     with tempfile.TemporaryDirectory() as tmp:
         activity(sys.argv[1], Path(tmp))
+    with tempfile.TemporaryDirectory() as tmp:
+        immutable_parent(sys.argv[1], Path(tmp))
     with tempfile.TemporaryDirectory() as tmp:
         protected_paths(sys.argv[1], Path(tmp))
     for exercise in (diff_pages, large_diff):
