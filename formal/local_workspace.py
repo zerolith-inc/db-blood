@@ -675,6 +675,18 @@ def immutable_parent(executable, root):
         check([r["request_id"] for r in cli("history")["activity"] if r["request_id"] in ("r", "s")], ["r", "s"])
 
 
+def refuse(conn, *statements):
+    """Every statement fails before it can reveal or change anything."""
+    for statement in statements:
+        for prepare in (False, True):
+            try:
+                conn.execute(statement, prepare=prepare)
+            except psycopg.Error as error:
+                check((statement, error.sqlstate), (statement, "42501"))
+            else:
+                raise AssertionError(("unexpected success", statement))
+
+
 def scoped_access(executable, root):
     """Use only the release process to provision both the clients and their data."""
     local["configure"](root)
@@ -765,12 +777,32 @@ def scoped_access(executable, root):
         with closing(connect(b)) as conn:
             check(conn.execute(query).fetchall(), [(1, "base"), (2, "keep")])
             check(conn.pgconn.exec_(b"DELETE FROM items").error_field(psycopg.pq.DiagnosticField.SQLSTATE), b"42501")
+            refuse(conn, "INSERT INTO items VALUES (9,'no')", "UPDATE items SET label='no'", "SELECT * FROM items WHERE id=1 FOR UPDATE",
+                   "CREATE TEMP TABLE scratch(k bigint)", "CREATE VIEW v AS SELECT id FROM items", "DROP TABLE items",
+                   "CREATE SCHEMA app", "CREATE DOMAIN d AS int", "ALTER TABLE items ADD CONSTRAINT c CHECK (id > 0)",
+                   "CREATE ROLE r", "GRANT SELECT ON items TO public", "CREATE POLICY p ON items USING (true)",
+                   "ALTER TABLE items ENABLE ROW LEVEL SECURITY")
+            # A reader still has every read-only form and its own session.
+            with conn.transaction():
+                conn.execute("DECLARE c CURSOR FOR SELECT id FROM items ORDER BY id")
+                check(conn.execute("FETCH ALL FROM c").fetchall(), [(1,), (2,)])
+            check(conn.execute("SELECT table_name FROM information_schema.tables WHERE table_schema='public'").fetchall(), [("items",)])
+            conn.execute("SET search_path TO public")
+            check(conn.execute("SELECT current_user, 1").fetchall(), [("reader", 1)])
+            conn.execute("DISCARD ALL")
         denied(b, "A/staging", "main")
         limited = cli("access", "grant", "--branch", "B/staging", "--principal", "limited", "--sql-role", "developer",
                       "--rights", "connect,read")
         with closing(connect(issue(limited, "limited"))) as conn:
             for stmt in (b"DELETE FROM items", b"ALTER TABLE items ADD COLUMN extra text"):
                 check(conn.pgconn.exec_(stmt).error_field(psycopg.pq.DiagnosticField.SQLSTATE), b"42501")
+        # A developer changes definitions but never other principals' access.
+        builder = cli("access", "grant", "--branch", "B/staging", "--principal", "postgres", "--sql-role", "developer",
+                      "--rights", "connect,read,write,schema")
+        with closing(connect(issue(builder, "builder"))) as conn:
+            conn.execute("CREATE VIEW v AS SELECT id FROM items")
+            conn.execute("DROP VIEW v")
+            refuse(conn, "CREATE ROLE r", "GRANT SELECT ON items TO public", "CREATE POLICY p ON items USING (true)")
         pin = cli("snapshot", "create", "saved", "--from", "B/staging")
         writer = cli("access", "grant", "--branch", "A/staging", "--principal", "loader",
                      "--sql-role", "writer", "--rights", "connect,write")
@@ -786,6 +818,9 @@ def scoped_access(executable, root):
                     pass
                 else:
                     raise AssertionError("prepared INSERT returned a restricted column")
+            refuse(conn, "INSERT INTO items SELECT id FROM items", "INSERT INTO items VALUES (3,'x') ON CONFLICT DO NOTHING",
+                   "DECLARE c CURSOR WITH HOLD FOR SELECT * FROM items", "PREPARE q AS SELECT * FROM items",
+                   "SELECT relname FROM pg_class", "WITH x AS (SELECT * FROM items) SELECT * FROM x", "DROP INDEX items_label", "SELECT count(*) FROM items")
             conn.execute("BEGIN")
             conn.execute("SAVEPOINT sp")
             for code in (b"42501", b"25P02"):

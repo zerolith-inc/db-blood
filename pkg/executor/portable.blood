@@ -1,10 +1,13 @@
 namespace executor
 
-// ZPV1 is a logical SQL image. ZPM1 is the same image preceded by the
+// ZPV2 is a logical SQL image. ZPM2 is the same image preceded by the
 // framed policy of its masked lineage. Big-endian lengths and counts are u64,
 // OIDs are u32. Only the current SQL catalog and row codecs are accepted.
-// A trailing SHA-256 covers the header and body. Trust in the complete
-// file digest must come from outside the file.
+// Schemas, domains and row security precede the tables. Definitions,
+// constraints and views use their catalog encodings. Postings, uniqueness
+// entries and planner estimates are rebuilt. A trailing SHA-256 covers the
+// header and body. Trust in the complete file digest must come from outside
+// the file.
 priv fn frame(mut out: Vec<u8>, bytes: Vec<u8>) {
     out.push_u64_be(bytes.len())
     out.push_bytes(bytes)
@@ -28,32 +31,85 @@ priv fn project_view(db: branches.Database, reader: u64) -> Vec<u8> fails { bran
     serialize_view(db, reader, tables, reserved, .None)?
 }
 
+priv fn write_metadata(mut out: Vec<u8>, db: branches.Database, reader: u64) fails { branches.Error, catalog.Error } {
+    let spaces = catalog.schemas()
+    let names = db.scan(reader, spaces.lower, spaces.upper)?
+    out.push_u64_be(names.len())
+    for entry in names {
+        let .Some(value) = entry.value else { fail catalog.Error.Corrupt }
+        let (name, oid) = catalog.schema_entry(entry.key, value)?
+        frame(mut out, std.bytes.of_str(name))
+        out.push_u32_be(oid)
+    }
+    let range = catalog.domains()
+    let domains = db.scan(reader, range.lower, range.upper)?
+    out.push_u64_be(domains.len())
+    for entry in domains {
+        let .Some(value) = entry.value else { fail catalog.Error.Corrupt }
+        frame(mut out, value)
+    }
+    frame(mut out, row_security(catalog.authorization(db.get(reader, catalog.authorization_key())?)?))
+}
+
+// Roles, memberships, privileges and owners stay behind. Policies belong to
+// the schema: without them an imported table would show hidden rows.
+priv fn row_security(state: catalog.Authorization) -> Vec<u8> {
+    let kept = catalog.Authorization {}
+    for item in state.tables {
+        if !item.enabled && !item.forced && item.policies.is_empty() { continue }
+        kept.tables.push(.{ table: item.table.clone(), enabled: item.enabled, forced: item.forced, policies: item.policies.clone() })
+    }
+    if kept.tables.is_empty() { [] } else { std.bytes.of_str(std.json.encode(kept)) }
+}
+
+priv fn sequence_column(table: catalog.Table) -> Option<u64> {
+    for i in 0..table.columns.len() {
+        if table.columns[i].serial || !table.columns[i].identity.is_empty() { return .Some(i) }
+    }
+    .None
+}
+
+// The smallest position at which a later generated value cannot collide.
+priv fn sequence_floor(table: catalog.Table, rows: [Vec<keys.Value>]) -> u64 {
+    let .Some(pos) = sequence_column(table) else { return 0 }
+    let high = 0i64
+    for row in rows {
+        let value = match row[pos] { .Int4(n) => n.to_i64(), .Bigint(n) => n, _ => continue }
+        if value > high { high = value }
+    }
+    // Sequences end at the int4 maximum, even for a bigint column.
+    std.num.min(high, std.i32.MAX.to_i64()).to_u64()
+}
+
 priv fn serialize_view(db: branches.Database, reader: u64, tables: Vec<Image>, reserved: u64, sanitized: Option<branches.MaskPolicy>)
     -> Vec<u8> fails { branches.Error, catalog.Error } {
     let policy = if sanitized.is_some() { sanitized.clone() } else { db.mask_policy(reader)? }
-    let out = std.bytes.of_str(if policy.is_some() { "ZPM1" } else { "ZPV1" })
+    let out = std.bytes.of_str(if policy.is_some() { "ZPM2" } else { "ZPV2" })
     if policy is .Some(item) { frame(mut out, item.encode()?) }
     out.push_u64_be(mark(db, reader, catalog.oid_counter())?)
+    write_metadata(mut out, db, reader)?
     let defined = 0u64
     out.push_u64_be(tables.len())
     for image in tables {
         let table = image.table
         frame(mut out, catalog.encode(table)?)
         out.push_u32_be(image.id.oid)
-        for field in table.columns {
-            if !field.primary { continue }
+        if catalog.primary_column(table)?.is_some() {
             defined += 1
-            if image.primary is .Some(name) { write_relation(mut out, db, reader, name)? }
-            else { write_relation(mut out, db, reader, primary_candidate(table.name, 0))? }
+            write_relation(mut out, db, reader, primary_index(image))?
         }
         defined += image.indexes.len()
         out.push_u64_be(image.indexes.len())
         for secondary in image.indexes {
             write_relation(mut out, db, reader, secondary.index.name)?
-            out.push_u64_be(secondary.index.column)
+            let definition: Vec<u8> = []
+            catalog.put_index(mut definition, secondary.index)
+            frame(mut out, definition)
         }
         if sanitized.is_some() {
             out.push_u64_be(image.rows.len())
+            // The source position would disclose how many values it issued.
+            out.push_u64_be(sequence_floor(table, image.rows))
             out.push_u64_be(image.rows.len())
             for j in 0..image.rows.len() {
                 out.push_u64_be(j + 1)
@@ -62,6 +118,7 @@ priv fn serialize_view(db: branches.Database, reader: u64, tables: Vec<Image>, r
             continue
         }
         out.push_u64_be(mark(db, reader, catalog.counter(image.id.oid))?)
+        out.push_u64_be(mark(db, reader, catalog.serial_counter(image.id.oid))?)
         let heap = catalog.heap_group(table.name)?
         let rows = db.scan(reader, heap.lower, heap.upper)?
         out.push_u64_be(rows.len())
@@ -96,17 +153,29 @@ priv fn block(mut r: std.bytes.Reader) -> Vec<u8> fails { catalog.Error } {
     data.to_vec()
 }
 
+// Storage names escape their delimiter, so check the original components.
 priv fn read_identifier(mut r: std.bytes.Reader) -> str fails { catalog.Error } {
     let .Ok(name) = try std.text.from_utf8(block(mut r)?) else { fail .Corrupt }
-    if name.is_empty() || name.len() > 63 || name.contains("\0") { fail .Corrupt }
+    check_storage_name(name)?
     name
 }
+
+priv fn check_storage_name(name: str) fails { catalog.Error } {
+    let (space, local) = relation_parts(name)
+    if local.is_empty() || local.len() > 63 || space.is_empty() || space.len() > 63 || name.contains("\0") ||
+        relation_name(space, local) != name { fail .Corrupt }
+}
+
+priv fn number(mut r: std.bytes.Reader) -> u64 fails { catalog.Error } { r.u64_be() ?? fail catalog.Error.Corrupt }
 
 priv struct Installation {
     high: u64,
     oids: std.BTreeSet<u32>,
     edits: Vec<types.Change>,
     size: u64 = 33, // ZBE1 anonymous main write including the change count.
+    spaces: Set<str> = Set.new(),
+    images: Vec<Image> = [],
+    security: catalog.Authorization = .{},
 }
 
 priv fn Installation.add(mut dest: Installation, move key: Vec<u8>, move data: Vec<u8>) fails { catalog.Error } {
@@ -121,17 +190,60 @@ priv fn Installation.number(mut dest: Installation, move key: Vec<u8>, n: u64) f
     dest.add(move key, move data)?
 }
 
+// Relations, constraints, schemas and domains share one OID allocator.
+priv fn Installation.claim(mut dest: Installation, oid: u32) fails { catalog.Error } {
+    if oid < 16384 || oid.to_u64() - 16384 >= dest.high || !dest.oids.insert(oid) { fail .Corrupt }
+}
+
 priv fn Installation.relation(mut dest: Installation, mut r: std.bytes.Reader, name: str, move schema: Vec<u8>) -> u32
     fails { catalog.Error } {
     let .Some(oid) = r.u32_be() else { fail .Corrupt }
-    if name.len() > 63 || oid < 16384 || oid.to_u64() - 16384 >= dest.high || !dest.oids.insert(oid) {
-        fail .Corrupt
-    }
+    check_storage_name(name)?
+    let (space, _) = relation_parts(name)
+    if space != "public" && !dest.spaces.contains(space) { fail .Corrupt }
+    dest.claim(oid)?
     let data: Vec<u8> = []
     data.push_u32_be(oid)
     dest.add(catalog.relation_oid(name)?, move data)?
     dest.add(catalog.table_key(name)?, move schema)?
     oid
+}
+
+priv fn Installation.metadata(mut dest: Installation, mut r: std.bytes.Reader) fails { catalog.Error } {
+    for _ in 0..number(mut r)? {
+        let .Ok(name) = try std.text.from_utf8(block(mut r)?) else { fail .Corrupt }
+        let .Some(oid) = r.u32_be() else { fail .Corrupt }
+        if name.is_empty() || name.len() > 63 || name == "public" || name == "information_schema" || name.starts_with("pg_") ||
+            !dest.spaces.insert(name.clone()) { fail .Corrupt }
+        dest.claim(oid)?
+        let data: Vec<u8> = []
+        data.push_u32_be(oid)
+        let key = catalog.schema_key(name)?
+        if catalog.schema_entry(key, data)? != (name.clone(), oid) { fail .Corrupt }
+        dest.add(move key, move data)?
+    }
+    for _ in 0..number(mut r)? {
+        let data = block(mut r)?
+        let domain = named_domain(data)?
+        if domain.oid == 0 || (domain.schema != "public" && !dest.spaces.contains(domain.schema)) { fail .Corrupt }
+        // The array type precedes the domain. Its rules follow.
+        dest.claim(domain.oid - 1)?
+        dest.claim(domain.oid)?
+        for i in 0..domain.rules.len() {
+            dest.claim(domain.oid + 1 + i.to_u32())?
+            let .Ok(expr) = try std.json.Value.parse(domain.rules[i].expression) else { fail .Corrupt }
+            let predicate: Option<Scalar> = try domain_predicate(domain.base, expr)
+            if predicate.is_none() { fail .Corrupt }
+        }
+        dest.add(catalog.domain_key(relation_name(domain.schema, domain.name))?, move data)?
+    }
+    let state = block(mut r)?
+    if !state.is_empty() {
+        dest.security = catalog.authorization(.Some(state.clone()))?
+        // Reject transferred privileges and any second spelling.
+        if row_security(dest.security) != state { fail .Corrupt }
+        dest.add(catalog.authorization_key(), move state)?
+    }
 }
 
 priv fn Installation.table(mut dest: Installation, mut r: std.bytes.Reader)
@@ -140,49 +252,60 @@ priv fn Installation.table(mut dest: Installation, mut r: std.bytes.Reader)
     let table = catalog.decode(schema)?
     if !table.indexes.is_empty() || table.columns.len() > 1600 { fail catalog.Error.Corrupt }
     let owner = dest.relation(mut r, table.name, move schema)?
-    let indexes: Vec<WriteIndex> = []
-    for i in 0..table.columns.len() {
-        let field = table.columns[i]
+    for field in table.columns {
         if field.name.len() > 63 || system_column(field.name).is_some() { fail catalog.Error.Corrupt }
-        if !field.primary { continue }
-        if !field.required || !indexes.is_empty() { fail catalog.Error.Corrupt }
+        for oid in [field.not_null_oid, field.primary_oid] { if oid != 0 { dest.claim(oid)? } }
+    }
+    for rule in table.checks { dest.claim(rule.oid)? }
+    if table.reference is .Some(fk) { dest.claim(fk.oid)? }
+    let created = branches.Position { branch: 0, cut: 0 }
+    let image = Image { id: .{ branch: 0, oid: owner }, created, storage: table.name.clone(), table: table.clone(), primary: .None, indexes: [], rows: [] }
+    if catalog.primary_column(table)? is .Some(pos) {
+        if !table.columns[pos].required { fail catalog.Error.Corrupt }
         let name = read_identifier(mut r)?
-        let oid = dest.relation(mut r, name, [])?
+        let (space, local) = relation_parts(name)
+        let (home, _) = relation_parts(table.name)
+        if space != home { fail catalog.Error.Corrupt }
+        let _ = dest.relation(mut r, name, [])?
         dest.add(catalog.primary_name(table.name)?, std.bytes.of_str(name))?
-        indexes.push(.{ oid, index: .{ name, column: i }, primary: true })
+        image.primary = .Some(local)
     }
-    let .Some(total) = r.u64_be() else { fail catalog.Error.Corrupt }
-    for _ in 0..total {
+    for _ in 0..number(mut r)? {
         let name = read_identifier(mut r)?
         let oid = dest.relation(mut r, name, [])?
-        let .Some(column) = r.u64_be() else { fail catalog.Error.Corrupt }
-        if column >= table.columns.len() { fail catalog.Error.Corrupt }
-        dest.number(catalog.definition(table.name, name)?, column)?
-        indexes.push(.{ oid, index: .{ name, column }, primary: false })
+        let data = block(mut r)?
+        let key = catalog.definition(table.name, name)?
+        let index = catalog.read_index(table, key, data)?
+        if index.constraint_oid != 0 { dest.claim(index.constraint_oid)? }
+        if !index.predicate.is_empty() { let _ = bind_predicate(table, "", "", index.predicate)? }
+        dest.add(move key, move data)?
+        image.indexes.push(.{ id: .{ branch: 0, oid }, created, index })
     }
-    let .Some(high) = r.u64_be() else { fail catalog.Error.Corrupt }
+    let high = number(mut r)?
     if high > 0 { dest.number(catalog.counter(owner), high)? }
-    let .Some(count) = r.u64_be() else { fail catalog.Error.Corrupt }
+    let position = number(mut r)?
+    if position > 0 {
+        if sequence_column(table).is_none() || position > std.i32.MAX.to_u64() { fail catalog.Error.Corrupt }
+        dest.number(catalog.serial_counter(owner), position)?
+    }
+    let count = number(mut r)?
+    if count > 0 && !table.view.is_empty() { fail catalog.Error.Corrupt }
+    let indexes = image_indexes(image)
     let prior = 0u64
     for _ in 0..count {
-        let .Some(id) = r.u64_be() else { fail catalog.Error.Corrupt }
+        let id = number(mut r)?
         if id <= prior || id > high { fail catalog.Error.Corrupt }
         prior = id
         let data = block(mut r)?
         let (values, stored) = catalog.decode_canonical_row(table, data)?
-        for i in 0..values.len() { check_required(table, i, values[i])? }
         check_heap_width(values[..stored])?
         let heap = catalog.heap(table.name, id)?
-        for item in indexes {
-            let i = item.index.column
-            let kind = table.columns[i].kind
-            check_index_size(table.name, item.index.name, values[i])?
-            let key = if item.primary { catalog.primary(table.name, kind, values[i])? }
-                else { catalog.index(table.name, item.index.name, kind, values[i], id)? }
-            dest.add(move key, heap.clone())?
-        }
+        for key in row_entries(table, indexes, .{ id, values: values.clone() })? { dest.add(key.clone(), heap.clone())? }
         dest.add(move heap, move data)?
+        image.locators.push(id)
+        image.rows.push(move values)
     }
+    dest.images.push(move image)
 }
 
 priv fn decode_image(bytes: Vec<u8>) -> Vec<types.Change> needs { Pglz } fails { catalog.Error, Diagnostic } {
@@ -191,10 +314,10 @@ priv fn decode_image(bytes: Vec<u8>) -> Vec<types.Change> needs { Pglz } fails {
     if !std.bytes.eq(bytes[end..], std.crypto.sha256(bytes[..end])) { fail catalog.Error.Corrupt }
     let r = std.bytes.Reader.new(bytes[..end])
     let .Some(tag) = r.take(4) else { fail catalog.Error.Corrupt }
-    let masked = std.bytes.eq(tag, "ZPM1")
-    if !masked && !std.bytes.eq(tag, "ZPV1") { fail catalog.Error.Corrupt }
+    let masked = std.bytes.eq(tag, "ZPM2")
+    if !masked && !std.bytes.eq(tag, "ZPV2") { fail catalog.Error.Corrupt }
     let policy: Option<Vec<u8>> = if masked { .Some(block(mut r)?) } else { .None }
-    let .Some(high) = r.u64_be() else { fail catalog.Error.Corrupt }
+    let high = number(mut r)?
     if high > 4294967296u64 - 16384 { fail catalog.Error.Corrupt }
     let dest = Installation { high, oids: std.BTreeSet.new(), edits: [] }
     // Even an empty image consumes version zero.
@@ -203,9 +326,24 @@ priv fn decode_image(bytes: Vec<u8>) -> Vec<types.Change> needs { Pglz } fails {
         dest.add(branches.mask_key(), mark.clone())?
     }
     dest.number(catalog.oid_counter(), high)?
-    let .Some(count) = r.u64_be() else { fail catalog.Error.Corrupt }
-    for _ in 0..count { dest.table(mut r)? }
+    dest.metadata(mut r)?
+    for _ in 0..number(mut r)? { dest.table(mut r)? }
     if !r.is_empty() { fail catalog.Error.Corrupt }
+    // Constraints can span tables, so evaluate them on the whole image.
+    let parents: Set<str> = Set.new()
+    let untouched: Set<u64> = Set.new()
+    for image in dest.images {
+        validate_definition(dest.images, image)?
+        validate_rows(dest.images, image, untouched)?
+        if image.table.reference is .Some(fk) && parents.insert(fk.parent.clone()) { dest.add(catalog.referenced(fk.parent)?, [])? }
+    }
+    for item in dest.security.tables {
+        let table = for image in dest.images { if image.storage == item.table { break image.table } } else { fail catalog.Error.Corrupt }
+        for rule in item.policies {
+            let _ = bind_predicate(table, "", "", rule.predicate)?
+            let _ = bind_predicate(table, "", "", rule.check)?
+        }
+    }
     // Ordinary writes coalesce repeated keys. Reject duplicate primary
     // keys and relation names before they can overwrite any earlier entry.
     dest.edits.sort_by { a, b => a.key.cmp(b.key) }

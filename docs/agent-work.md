@@ -2,7 +2,7 @@
 
 Creating a work branch and letting an agent write to it leaves production unchanged. An administrator reviews the effects on production and explicitly approves the reviewed changes. The database then applies them exactly once to the specified target. The examples below use `main` as the target.
 
-The local server exposes these commands on the same administrator socket as branch management. This build supports the bigint and text catalog with a single primary key and ordinary secondary indexes. It supports table creation, nullable column additions, and index creation and removal. The foreign key, secondary uniqueness and identity examples below describe Phase 1 requirements for the richer SQL catalog. An unsupported catalog blocks staging and masking.
+The local server exposes these commands on the same administrator socket as branch management. Reviews and masking cover every column type and constraint the SQL catalog stores: composite and unique keys, foreign keys with their actions, CHECK, NOT NULL, defaults, generated columns, identity, and partial, expression and covering indexes. A review can add schemas, domains, tables, views, columns, constraints and indexes and can remove indexes and constraints. It blocks column removal, column type changes, table removal, and changes to roles, privileges or policies.
 
 For [per-customer production branches](phase-1.md#a-production-branch-for-each-customer), use `zerolith review create A/staging --into A --checks checks.sql`. Administrators may also choose another authorized work branch in the same isolation scope, whether protected or unprotected, if they can read the source, target and common base. Even administrators cannot apply changes from A to B or to the shared `main`, or review a proposal involving a branch with masked ancestry.
 
@@ -12,7 +12,9 @@ For [per-customer production branches](phase-1.md#a-production-branch-for-each-c
 
 **If you cannot share production values**, run `zerolith branch mask demo --from main --policy policy.json` as an administrator. Pin the tables and columns by identifier and type. For each column, explicitly choose whether to keep its values, replace them with a specified value or NULL, or use a shared mapping to assign consistent fictitious values across related columns. The database refuses to publish the branch if the policy omits a column, a type has changed, or the replacements violate a uniqueness or foreign key constraint.
 
-For example, a table created on main with OID 16384, a bigint key and a text label can use this policy. The creating branch ID defaults to 0. Column IDs are one-based ordinals. Use `keep` or `null` without a value or group. Use the same group name and type for every column that needs the same replacement mapping.
+For example, a table created on main with OID 16384, a bigint key and a text label can use this policy. The creating branch ID defaults to 0. Column IDs are PostgreSQL attribute numbers. Types use the spelling of `format_type`, such as `integer`, `character varying(4)` or `numeric(6,2)`. Use `keep` or `null` without a value or group. Give numeric values as strings and bytea values as `\\x` hexadecimal strings.
+
+Use the same group name for a primary key and every foreign key column that references it. Equal originals then get equal replacements, and `integer` columns can share a group with `bigint`. Masking only one side normally leaves a dangling reference, and the database refuses the policy. A generated column accepts only `keep` and is recomputed from the masked inputs. A view needs no rule because it reads the masked table. Definitions are copied unchanged, including literals in defaults, CHECK constraints, index predicates and row policies. Identity positions restart after the largest masked value instead of revealing how many values production issued.
 
 ```json
 {
@@ -43,15 +45,16 @@ To save progress, an authorized user creates a named snapshot. To retry, create 
 
 ## 3. Preview the effects on production
 
-As an administrator, run `zerolith review create trial --into main --checks checks.sql`. This step leaves production untouched. The report includes the review ID, common ancestor, both branch versions, before and after values and table definitions, affected row counts, cascading changes, required locks, sequence adjustments and check results. `schema` shows each changed table before and after. `locks` lists the PostgreSQL mode per table. `conflicts` names the primary key of each conflicting row or shows both definitions of a conflicting relation. The review itself advances neither branch version.
+As an administrator, run `zerolith review create trial --into main --checks checks.sql`. This step leaves production untouched. The report includes the review ID, common ancestor, both branch versions, before and after values and table definitions, affected row counts, cascading changes, required locks, sequence adjustments and check results. `schema` shows each changed table before and after. `locks` lists the PostgreSQL mode per table. `constraints` lists added and removed keys, references, CHECK constraints, defaults and index definitions. `conflicts` names the primary key of each conflicting row, shows both definitions of a conflicting relation, or names the violated constraint. `foreign_key_actions` counts the production rows that each foreign key action reaches. In `effects`, a change caused by such an action ends with the constraint name. `identity_advances` lists each production sequence that must move forward. The review itself advances neither branch version.
 
 | What happened after the fork | Review result |
 | --- | --- |
 | Production changed row 1 and the work branch changed row 2 | Keep row 1 as it is in production and change only row 2. |
 | Both sides changed the same row to the same final state | Skip that row. |
 | Both sides set different values on the same row, or one deleted a row the other updated | Report a conflict and block the change. |
-| The work branch deleted a parent row and production added two child rows referencing it | With CASCADE, list all three rows and charge them to the budget. With RESTRICT, block the change. |
-| The work branch generated a new ID | Check for collisions with future IDs in production. Show any required sequence advance and block the change if safety cannot be established. |
+| The work branch deleted a parent row and production added two child rows referencing it | With CASCADE, list all three rows and charge them to the budget. With SET NULL or SET DEFAULT, list the updated child rows. With RESTRICT or NO ACTION, block the change. |
+| The combined result violates a unique, foreign key, CHECK or NOT NULL constraint | Name the constraint and block the change. |
+| The work branch generated a new ID | Check for collisions with future IDs in production. Show the required sequence advance. Approval then needs `--allow-identity-advance`. The branch's own position is never copied, and production's never moves back. |
 | Production already received work from this branch in an earlier approval | Start from the approved source version. Compare only later changes to rows, columns, tables and indexes. Keep what production has since changed or removed. Report a conflict if both sides changed the same row or table definition since then. |
 | Both sides independently created a table with the same name | Skip it if the definition and all rows match. Otherwise block the change without merging the two. |
 | A table lacks a primary key and the rows cannot be matched unambiguously, or column type changes conflict | Allow inspection of the diff. Block the change without guessing how to match the objects. |

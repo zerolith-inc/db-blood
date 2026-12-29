@@ -1,6 +1,7 @@
 """Exercise the agent controls through the release socket and SQL server."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from decimal import Decimal
 import json
 import os
 from pathlib import Path
@@ -608,8 +609,200 @@ def repeated_reviews(exe, root):
               [(1, 12, None, None), (7, 70, None, None), (8, 80, None, None)])
 
 
+def relational_reviews(exe, root):
+    """Reviews over constraints whose effects or violations exist only on the target."""
+    data, port = directories(root)
+
+    def review(source, status, reasons=()):
+        report = cli("review", "create", source, "--into", "main")
+        check((report["status"], sorted({(c["kind"], c["table"], c["relation"]) for c in report["conflicts"]})), (status, sorted(reasons)))
+        return report
+
+    def approve(report, *flags, **expected):
+        return cli("review", "approve", str(report["review_id"]), "--source-version", str(report["source_version"]),
+                   "--target-version", str(report["target_version"]), *flags, **expected)
+
+    def on(name, *statements):
+        with closing(psycopg.connect(workspace["dsn"](port, name), autocommit=True)) as conn:
+            for statement in statements:
+                conn.execute(statement)
+
+    def fork(name):
+        cli("branch", "create", name, "--from", "main")
+
+    def rows(conn, table, order="id"):
+        return conn.execute(f"SELECT * FROM {table} ORDER BY {order}").fetchall()
+
+    with local["running"](exe, data, port) as (_, main):
+        for statement in [
+            "CREATE TABLE p(id bigint PRIMARY KEY, code text UNIQUE)",
+            "CREATE TABLE c(id bigint PRIMARY KEY, parent bigint REFERENCES p(id) ON DELETE CASCADE)",
+            "CREATE TABLE g(id bigint PRIMARY KEY, child bigint REFERENCES c(id) ON DELETE SET NULL)",
+            "CREATE TABLE d(id bigint PRIMARY KEY, parent bigint DEFAULT 1 REFERENCES p(id) ON DELETE SET DEFAULT)",
+            "CREATE TABLE r(id bigint PRIMARY KEY, parent bigint REFERENCES p(id) ON DELETE RESTRICT)",
+            "CREATE TABLE n(id bigint PRIMARY KEY, parent bigint REFERENCES p(id))",
+            "INSERT INTO p VALUES (1,'one'),(2,'two'),(3,'three'),(4,'four'),(5,'five')",
+            "INSERT INTO c VALUES (10,2)"]:
+            main.execute(statement)
+
+        # The source deletes a parent without seeing references that only
+        # main contains. A review follows actions through several tables.
+        fork("cascade")
+        on("cascade", "DELETE FROM c WHERE id=10", "DELETE FROM p WHERE id=2")
+        for statement in ["INSERT INTO c VALUES (11,2),(12,2),(13,3)", "INSERT INTO g VALUES (20,11),(21,13)", "INSERT INTO d VALUES (30,2),(31,3)"]:
+            main.execute(statement)
+        before = [rows(main, table) for table in "pcgd"]
+        report = review("cascade", "ready")
+        check(sorted(map(json.dumps, report["effects"])), sorted(map(json.dumps, [
+            ["delete", "c", [10, 2]], ["delete", "p", [2, "two"]],
+            ["delete", "c", [11, 2], "c_parent_fkey"], ["delete", "c", [12, 2], "c_parent_fkey"],
+            ["update", "g", [20, 11], [20, None], "g_child_fkey"], ["update", "d", [30, 2], [30, 1], "d_parent_fkey"]])))
+        check(sorted(report["foreign_key_actions"], key=lambda a: a["table"]), [
+            dict(constraint="c_parent_fkey", table="c", action="CASCADE", rows=2),
+            dict(constraint="d_parent_fkey", table="d", action="SET DEFAULT", rows=1),
+            dict(constraint="g_child_fkey", table="g", action="SET NULL", rows=1)])
+        check(sorted((c["table"], c["inserts"], c["updates"], c["deletes"]) for c in report["counts"]),
+              [("c", 0, 0, 3), ("d", 0, 1, 0), ("g", 0, 1, 0), ("p", 0, 0, 1)])
+        check(report["rows"], 6)
+        check({lock["mode"] for lock in report["locks"] if lock["table"] in "cgd"}, {"ROW EXCLUSIVE", "ROW SHARE"} & {lock["mode"] for lock in report["locks"]})
+        check([rows(main, table) for table in "pcgd"], before)
+        check(cli("review", "show", str(report["review_id"])), report)
+        # A target row that arrives after the review makes it stale.
+        main.execute("INSERT INTO c VALUES (14,2)")
+        approve(report, error="stale_review")
+        report = review("cascade", "ready")
+        check(report["rows"], 7)
+        approve(report)
+        check([rows(main, table) for table in "pcgd"], [
+            [(1, "one"), (3, "three"), (4, "four"), (5, "five")], [(13, 3)], [(20, None), (21, 13)], [(30, 1), (31, 3)]])
+        check(main.execute("SELECT id FROM p WHERE code='two'").fetchall(), [])
+        check(review("cascade", "empty")["effects"], [])
+
+        # RESTRICT and NO ACTION keep the target row and block instead.
+        for table, kind in [("r", "restrict"), ("n", "foreign_key")]:
+            name = f"block-{table}"
+            fork(name)
+            on(name, "DELETE FROM p WHERE id=4")
+            main.execute(f"INSERT INTO {table} VALUES (40,4)")
+            report = review(name, "blocked", [(kind, table, f"{table}_parent_fkey")])
+            approve(report, error="conflict")
+            main.execute(f"DELETE FROM {table}")
+            review(name, "ready")
+
+        # Uniqueness and references can break only on the target.
+        fork("keys")
+        on("keys", "INSERT INTO p VALUES (6,'six')", "INSERT INTO c VALUES (15,5)")
+        main.execute("INSERT INTO p VALUES (7,'six')")
+        review("keys", "blocked", [("unique", "p", "p_code_key")])
+        main.execute("DELETE FROM p WHERE id IN (5,7)")
+        review("keys", "blocked", [("foreign_key", "c", "c_parent_fkey")])
+        on("keys", "DELETE FROM c WHERE id=15")
+        approve(review("keys", "ready"))
+        denied(main, "INSERT INTO p VALUES (8,'six')", "23505")
+
+        # Exchange two unique values. Every index entry must survive.
+        fork("swap")
+        on("swap", "UPDATE p SET code='tmp' WHERE id=1", "UPDATE p SET code='one' WHERE id=3", "UPDATE p SET code='three' WHERE id=1")
+        approve(review("swap", "ready"))
+        for id, code in [(1, "three"), (3, "one")]:
+            check(main.execute("SELECT id FROM p WHERE code=%s", (code,)).fetchall(), [(id,)])
+            denied(main, f"INSERT INTO p VALUES (9,'{code}')", "23505")
+
+        # Definitions apply to rows the source never held.
+        fork("rules")
+        on("rules", "ALTER TABLE p ADD CONSTRAINT short CHECK (code <> 'overlong')", "ALTER TABLE p ADD COLUMN size bigint DEFAULT 5 NOT NULL")
+        main.execute("INSERT INTO p VALUES (8,'overlong')")
+        review("rules", "blocked", [("check", "p", "short")])
+        main.execute("UPDATE p SET code='eight' WHERE id=8")
+        report = review("rules", "ready")
+        check([c["table"] for c in report["constraints"]], ["p"])
+        check(any("short CHECK" in text for text in report["constraints"][0]["added"]), True)
+        approve(report)
+        check(main.execute("SELECT id, code, size FROM p WHERE id=8").fetchall(), [(8, "eight", 5)])
+        denied(main, "INSERT INTO p(id,code) VALUES (9,'overlong')", "23514")
+        check(main.execute("INSERT INTO p(id,code) VALUES (9,'nine') RETURNING size").fetchall(), [(5,)])
+        check(review("rules", "empty")["effects"], [])
+
+        # A new relation with every kind of definition.
+        fork("schema")
+        on("schema", "CREATE SCHEMA app", "CREATE DOMAIN positive AS int CHECK (VALUE > 0)",
+           "CREATE TABLE app.line(a bigint, b int, parent bigint REFERENCES p(id) ON DELETE CASCADE, live boolean, amount numeric(6,2) CHECK (amount > 0), PRIMARY KEY (a,b))",
+           "CREATE UNIQUE INDEX one_live ON app.line(parent) WHERE live", "CREATE VIEW codes AS SELECT code FROM p",
+           "INSERT INTO app.line VALUES (1,1,1,true,2.5),(1,2,1,false,NULL)")
+        report = review("schema", "ready")
+        check([e[0] for e in report["effects"] if e[0].startswith("create")],
+              ["create_schema", "create_domain", "create_table", "create_unique_index", "create_view"])
+        approve(report)
+        check(rows(main, "app.line", "b"), [(1, 1, 1, True, Decimal("2.50")), (1, 2, 1, False, None)])
+        check(main.execute("SELECT 3::positive").fetchall(), [(3,)])
+        check(main.execute("SELECT code FROM codes ORDER BY code").fetchall()[0], ("eight",))
+        for statement, state in [("INSERT INTO app.line VALUES (1,2,NULL,NULL,1)", "23505"), ("INSERT INTO app.line VALUES (2,1,1,true,1)", "23505"),
+                                 ("INSERT INTO app.line VALUES (2,1,77,false,1)", "23503"), ("INSERT INTO app.line VALUES (2,1,1,false,0)", "23514")]:
+            denied(main, statement, state)
+        check(review("schema", "empty")["effects"], [])
+        # Later work on the approved relation still compares by its origin.
+        on("schema", "UPDATE app.line SET amount=9 WHERE b=2", "DELETE FROM app.line WHERE b=1")
+        main.execute("INSERT INTO app.line VALUES (1,3,3,NULL,7)")
+        report = review("schema", "ready")
+        check(report["effects"], [["delete", "app.line", [1, 1, 1, "t", "2.50"]], ["update", "app.line", [1, 2, 1, "f", None], [1, 2, 1, "f", "9.00"]]])
+        approve(report)
+        main.execute("UPDATE app.line SET amount=3 WHERE b=2")
+        on("schema", "UPDATE app.line SET amount=4 WHERE b=2")
+        report = cli("review", "create", "schema", "--into", "main")
+        check([(c["table"], c["kind"], c["key"]) for c in report["conflicts"]], [("app.line", "update_update", [1, 2])])
+
+        # Branch positions stay independent. Only consent moves main's.
+        main.execute("CREATE TABLE seq(id int GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, v text)")
+        main.execute("INSERT INTO seq(v) VALUES ('a')")
+        fork("ids")
+        on("ids", "INSERT INTO seq(v) VALUES ('b'),('c')", "INSERT INTO seq(v) VALUES ('gone')", "DELETE FROM seq WHERE v='gone'")
+        report = review("ids", "ready")
+        check(report["identity_advances"], [{"table": "seq", "column": "id", "from": 1, "to": 3}])
+        approve(report, error="identity_consent_required")
+        check(rows(main, "seq"), [(1, "a")])
+        report = review("ids", "ready")
+        approve(report, "--allow-identity-advance")
+        check(main.execute("INSERT INTO seq(v) VALUES ('d') RETURNING id").fetchall(), [(4,)])
+        # A later source value below main's position never moves it back.
+        on("ids", "INSERT INTO seq(id,v) VALUES (-5,'low')")
+        report = review("ids", "ready")
+        check(report["identity_advances"], [])
+        approve(report)
+        check(main.execute("INSERT INTO seq(v) VALUES ('e') RETURNING id").fetchall(), [(5,)])
+        on("ids", "INSERT INTO seq(id,v) VALUES (5,'clash')")
+        check([c["kind"] for c in cli("review", "create", "ids", "--into", "main")["conflicts"]], ["insert_insert"])
+
+        # Privileges and policies never change through a data review.
+        fork("roles")
+        on("roles", "CREATE ROLE helper", "GRANT SELECT ON p TO helper")
+        check(review("roles", "blocked")["warnings"], ["unsupported_authorization"])
+        # A table that only main removed is not the source's business.
+        fork("dropped")
+        on("dropped", "INSERT INTO n VALUES (50,1)")
+        main.execute("DROP TABLE d")
+        approve(review("dropped", "ready"))
+        # Rows that only the target contains count against the approver.
+        main.execute("INSERT INTO p VALUES (60,'sixty')")
+        fork("charged")
+        on("charged", "DELETE FROM p WHERE id=60")
+        main.execute("INSERT INTO c VALUES (61,60),(62,60)")
+        cli("budget", "set", "postgres", "--rows", "2")
+        approve(review("charged", "ready"), error="conflict")
+        cli("budget", "set", "postgres", "--rows", "3")
+        approve(review("charged", "ready"))
+        check(cli("budget", "show", "postgres")["spent"]["rows"], 3)
+        cli("budget", "set", "postgres", "--rows", "1000")
+        final = {table: rows(main, table) for table in ("p", "c", "g", "n", "seq")}
+    with local["running"](exe, data, port) as (_, main):
+        check({table: rows(main, table) for table in final}, final)
+        denied(main, "DELETE FROM p WHERE id=1", "23503")
+        main.execute("DELETE FROM c WHERE parent=3")
+        main.execute("DELETE FROM p WHERE id=3")
+        check(rows(main, "app.line", "b"), [(1, 2, 1, False, Decimal("3.00"))])
+
+
 if __name__ == "__main__":
-    for case in time_limits, review_reports, repeated_reviews:
+    for case in time_limits, review_reports, repeated_reviews, relational_reviews:
         with tempfile.TemporaryDirectory() as directory:
             case(sys.argv[1], Path(directory))
     with tempfile.TemporaryDirectory() as directory:

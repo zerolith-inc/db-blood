@@ -799,7 +799,7 @@ def client_workflow(name, branch, root, stack, port):
     if branch:
         operator_socket(root)
     if name == "sqlx" and not (driver := ROOT / "verification/rust/target/debug/sqlx-pool").is_file():
-        raise Gap("build the SQLx client first: nix develop ./verification/rust -c verification/rust/tools/verify sqlx")
+        raise Gap("build the SQLx client first: nix develop .#rust-reference -c verification/rust/tools/verify sqlx")
     module = runpy.run_path(str(verifier)) if name != "psql" else {}
     dsn = local["client"]["local_dsn"]
     if name != "psql":

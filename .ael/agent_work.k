@@ -88,7 +88,7 @@ ael.Flow("review_cases") {
 
 impl.Bind(ref.flow("review_cases")) {
     verified_by = [
-        impl.file("formal/agent_work_process.py", purpose = "Race approvals and SQL reservations over the local server, check CLI reports, repeated and chained reviews after approval and terminal states, and recover the recorded decisions.")
+        impl.file("formal/agent_work_process.py", purpose = "Race approvals and SQL reservations over the local server, check CLI reports, repeated and chained reviews after approval and terminal states, and recover the recorded decisions. Follow CASCADE, SET NULL and SET DEFAULT into rows that only the target contains, charge them, and block RESTRICT, NO ACTION, unique, foreign key and CHECK violations. Require consent for an identity advance and never move a position back.")
     ]
 }
 
@@ -103,7 +103,7 @@ impl.Bind(ref.invariant("exact_review")) {
         impl.file("formal/Review.cfg", purpose = "Check freshness, at most one effect, replay and enabled approvals."),
         impl.file("formal/postgres/review.py", purpose = "Observe cascade, restriction, sequence collision and the shapes of SQL check results on PostgreSQL.")
     ]
-    unverified = [impl.Gap { reason = "Exercise cascades, secondary uniqueness, identity advances, general boolean SELECT expressions and distributed approval fencing beyond the local bigint/text catalog." }]
+    unverified = [impl.Gap { reason = "Exercise general boolean SELECT expressions as checks, table and column removal, column type changes, privilege and policy changes and distributed approval fencing." }]
 }
 
 impl.Bind(ref.invariant("bounded_work")) {

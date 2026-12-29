@@ -65,7 +65,8 @@ impl.Bind(ref.invariant("masked_lineage")) {
         impl.file("pkg/executor/portable_tests.blood", purpose = "Keep the mask policy through import, fork, checkpoint and another export, even from the empty version before the import."),
         impl.file("pkg/branches/decision_tests.blood", purpose = "Preserve independent masked ancestry through pruning and repeated recovery."),
         impl.file("formal/workspace_protection_process.py", purpose = "Exercise local SQL and administrator operations against a release server across SIGKILL."),
+        impl.file("formal/local_portable.py", purpose = "Map a parent key and its foreign key through one synthetic group, refuse dangling references, unique collisions, CHECK violations and rules on generated columns, and keep the policy through export and import."),
         impl.file("formal/Masked.als", purpose = "Check bounded inheritance, raw reachability and exclusion from approval for fork and restore descendants.")
     ]
-    unverified = [impl.Gap { reason = "Verify foreign key mappings, interrupted full rewrites and remote reclamation on Blood." }]
+    unverified = [impl.Gap { reason = "Verify interrupted full rewrites and remote reclamation on Blood." }]
 }

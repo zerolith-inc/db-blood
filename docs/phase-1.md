@@ -133,8 +133,10 @@ For a customer workspace use `--branch A/staging`. The credential also
 accepts that exact path while it identifies the original branch. To grant
 an independent snapshot use `--snapshot ID --sql-role reader --rights read`.
 The local roles are `reader` for queries, `writer` for queries and DML, and
-`developer` for those operations plus DDL. Each operation also needs the
-corresponding grant right. To use a historical cut, grant `history` and
+`developer` for those operations plus DDL. A temporary table needs write
+access. Only the local administrator can change SQL roles, privileges and row
+policies. Each operation also needs the corresponding grant right. The
+[statement matrix](../pkg/executor/rights_tests.blood) lists every form. To use a historical cut, grant `history` and
 `read` in addition to `connect`. Use `--run-id` to attribute a run and
 `--expires-at` for a grant deadline in Unix seconds.
 
@@ -299,8 +301,14 @@ hex-encoded `artifact` to the receipt. Send `request_id`, `name`,
 and `postgres` administrator. The inline format supports up to 500,000 image
 bytes within the 1 MiB JSON request limit. The [engine checks](../pkg/executor/portable_tests.blood)
 cover rebuilt indexes, durable OID and heap allocation marks and a single
-bounded WAL edit. Other SQL types, further constraints and user-defined
-sequences remain open. Only import images from a source you trust.
+bounded WAL edit. An image carries schemas, domains, every stored column type,
+keys, references, CHECK constraints, defaults, generated and identity columns,
+views, index definitions, sequence positions and row policies. The import
+evaluates all constraints on the complete image before publication. SQL roles,
+memberships, privileges and owners stay behind. A table with row security
+therefore admits only the administrator until you create its roles and grant
+access. This format starts with `ZPV2`, or `ZPM2` for a masked branch. Images
+from earlier builds are refused. Only import images from a source you trust.
 
 An export of a masked branch carries the policy revision and label of its
 latest masking. The import receipt returns them as `policy_revision` and

@@ -212,11 +212,12 @@
               rust-reference = pkgs.mkShell {
                 packages = with pkgs; [
                   rustup cargo-mutants cargo-fuzz jq git shellcheck cacert
-                  common.blood common.bloodCC common.pgQuery common.pgPglz llhttp curl postgresql_18
+                  common.blood common.bloodCC common.pgQuery common.pgPglz llhttp curl openssl libxml2 postgresql_18
                   (python3.withPackages (p: [ p.psycopg ]))
                   (pkgs.callPackage ./verification/rust/verus.nix { })
                 ];
                 BLOOD_CC = "${common.bloodCC}/bin/clang";
+                NIX_CFLAGS_COMPILE = "-isystem ${pkgs.libxml2.dev}/include/libxml2";
                 shellHook = ''
                   export PATH="$PATH:''${CARGO_HOME:-$HOME/.cargo}/bin"
                 '';

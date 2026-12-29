@@ -92,6 +92,7 @@ ael.Flow("protected_branch_cases") {
 impl.Bind(ref.invariant("protected_scope")) {
     verified_by = [
         impl.file("formal/local_workspace.py", purpose = "Use local administrator grants and one-time credentials with two PostgreSQL clients on same-name forks. Check restricted writes and reads, protection changes, revocation before commit, expiry, restart, snapshots and name reuse."),
+        impl.file("pkg/executor/rights_tests.blood", purpose = "Pair every parsed statement form with the read, write, schema or administrator right that a scoped credential needs before name resolution."),
         impl.file("pkg/branches/directory_tests.blood", purpose = "Reject impossible occupancy and missing managed pins on encode and restore. Keep one directory event per version across raw and managed edits. Reject expired conflicts and raw sources unavailable at publication. Check nested Missing against recorded names and scope after collection."),
         impl.file("pkg/branches/comparison_reader_tests.blood", purpose = "Reject substitution of any reader in an active comparison without releasing the original pins."),
         impl.file("pkg/branches/retained_graph_tests.blood", purpose = "Reject shared forks of private cuts, stale selectors, write IDs used as branches and protection changes inconsistent with TTL or retirement. Bind recovered names and terminal decisions to the evidence at each version."),
@@ -152,14 +153,14 @@ ael.Flow("portable_sql_cases") {
 
 impl.Bind(ref.flow("portable_sql_cases")) {
     verified_by = [
-        impl.file("formal/local_portable.py", purpose = "Move a historical SQL view through the release CLI and local API. Check one-time delivery, independent psql access, request replay after a lost reply and overwrite refusal across restarts."),
+        impl.file("formal/local_portable.py", purpose = "Move a historical SQL view through the release CLI and local API. Check one-time delivery, independent psql access, request replay after a lost reply and overwrite refusal across restarts. Compare every catalog definition, row, constraint error, row policy and next identity on the import, and require roles and privileges to stay behind."),
         impl.file("formal/portable_publish.c", purpose = "Kill the release process immediately before the staged import directory becomes visible."),
         impl.file("pkg/branches/export_tests.blood", purpose = "Retain a receipt for a cut earlier than the database selector through branch retirement, checkpoint and recovery."),
         impl.file("formal/BranchScope.lean", purpose = "Prove membership after index reconstruction, independence from private keys and fresh bounded tickets."),
         impl.file("formal/postgres/direct_sql.jsonl", purpose = "Freeze the child SQL, fields, rows and diagnostics on PostgreSQL 18.7."),
         impl.file("formal/postgres/direct_sql.py", purpose = "Compare real PostgreSQL sequential and index scans on the child."),
         impl.file("pkg/executor/direct_tests.blood", purpose = "Observe the Blood SQL results and physical scan intervals against the same fixture."),
-        impl.file("pkg/executor/portable_tests.blood", purpose = "Exercise pinned export, independent installation, allocation gaps and semantic rejection on native files. Preserve the mask policy byte for byte across two independent imports, forks and checkpoints, and reject a malformed policy."),
+        impl.file("pkg/executor/portable_tests.blood", purpose = "Exercise pinned export, independent installation, allocation gaps and semantic rejection on native files. Reexport the complete relational schema byte for byte. Preserve the mask policy byte for byte across two independent imports, forks and checkpoints, and reject a malformed policy."),
         impl.file("formal/workspace_protection_process.py", purpose = "Import two masked images and one raw image into independent databases. Return the policy revision and label in the receipt, refuse reviews and templates before and after SIGKILL and export the same bytes again.")
     ]
 }

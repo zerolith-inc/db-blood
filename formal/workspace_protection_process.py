@@ -74,7 +74,7 @@ def scenario(exe, root):
         check(cli(*mask, "--request-id", masked["request_id"]), masked)
         export = root / "safe.zpv"
         cli("branch", "export", "demo", "--at", str(masked["version"]), "--output", export)
-        check(export.read_bytes()[:4], b"ZPM1")
+        check(export.read_bytes()[:4], b"ZPM2")
         check(any(word in export.read_bytes() for word in (b"private", b"secret")), False)
         cli("branch", "create", "customer", "--from-template", "demo", "--at", str(masked["id"]), error="conflict")
         cli("branch", "diff", "main", "demo", error="not_found")
@@ -99,7 +99,7 @@ def scenario(exe, root):
         cli("branch", "export", "leaf", "--at", str(leaf["version"]), "--output", output)
         unmasked = root / "raw.zpv"
         cli("branch", "export", "main", "--at", cut, "--output", unmasked)
-        check(unmasked.read_bytes()[:4], b"ZPV1")
+        check(unmasked.read_bytes()[:4], b"ZPV2")
 
         def bring(name, image, policy):
             data = image.read_bytes()
@@ -112,7 +112,7 @@ def scenario(exe, root):
 
         # Relabelling a masked image as raw cannot keep the trusted digest.
         forged = root / "forged.zpv"
-        forged.write_bytes(b"ZPV1" + output.read_bytes()[4:])
+        forged.write_bytes(b"ZPV2" + output.read_bytes()[4:])
         cli("branch", "import", "forged", "--input", forged, "--admin", "postgres",
             "--sha256", sha256(output.read_bytes()).hexdigest(), error="invalid")
         bring("raw", unmasked, None)
