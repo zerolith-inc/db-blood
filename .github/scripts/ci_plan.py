@@ -160,7 +160,7 @@ def plan(event_name, changed_files):
     if event_name != "pull_request":
         return full_plan()
 
-    files = [f.strip() for f in changed_files if f.strip()]
+    files = [f for f in changed_files if f]
     if not files:
         return full_plan()
 
@@ -195,12 +195,12 @@ def plan(event_name, changed_files):
 
 
 def git_changed_files(base):
-    # Disable rename detection so both removed and added paths are classified.
+    # Disable rename detection and NUL-delimit paths so exact filenames are preserved.
     output = subprocess.check_output(
-        ["git", "diff", "--no-renames", "--name-only", f"{base}...HEAD"],
+        ["git", "diff", "--no-renames", "--name-only", "-z", f"{base}...HEAD"],
         text=True,
     )
-    return output.splitlines()
+    return [p for p in output.split("\0") if p]
 
 
 def main(argv=None):
