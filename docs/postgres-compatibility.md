@@ -2,7 +2,7 @@
 
 **By default, we aim to match PostgreSQL 18 behavior for SQL and transactions in existing applications.** When interpretations differ, first reproduce the behavior on PostgreSQL with the same data and steps. If compatibility conflicts materially with durability, branch isolation, operating costs, or similar concerns, present a concrete example, the options, and their impact for a decision. Implementation convenience alone is no reason to reduce the compatibility target.
 
-The examples below establish **the reference behavior on PostgreSQL 18.7**. The Blood server has yet to be implemented, so we cannot use these results to claim that the product has passed compatibility tests.
+The examples below establish **the reference behavior on PostgreSQL 18.7**. For the subset tested on Zerolith DB, see [direct SQL execution](verification-map.md#m5-branching-and-ddl) and [local connections](verification-map.md#m6-local-connections).
 
 [Pre-implementation verification scope and boundary cases](verification-map.md) · [Concurrent transaction schedules](transaction-schedules.md) · [Portal response sequences](pgwire-portals.md)
 
