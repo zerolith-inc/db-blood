@@ -182,6 +182,15 @@ def row_decision(stack, root, traffic, one, two, three, scenario):
         require(exchange(one, three, "write", "written").count(True), 2)
 
 
+def completed(stack, root, traffic, one, two, three, scenario):
+    require(exchange(one, three, "admission 1", "checking"), [True])
+    decisions = exchange(one, three, scenario, "completed")
+    require(decisions.count(True), 2 if scenario == "advance" else 1)
+    require(exchange(two, three, "admission 2", "checking"), [True])
+    require(exchange(two, three, "replace-value", "updated").count(True), 1)
+    require(one.send("reuse"), "unavailable")
+
+
 def retained(stack, root, traffic, one, two, three, operation):
     require(exchange(one, three, "admission 1", "checking"), [True])
     if operation in ("resume", "retry"):
@@ -207,6 +216,7 @@ if __name__ == "__main__":
     for case, variants in ((handoff, (None, "before", "after")), (corrupt, (False, True)),
                            (recheck, ("recheck", "allocate")),
                            (row_decision, ROW_RESULTS),
+                           (completed, ("advance", "unchanged")),
                            (retained, ("read", "head", "changed", "resume", "retry"))):
         for variant in variants:
             traffic = []
