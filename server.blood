@@ -9,7 +9,7 @@ priv enum Watch { Read, Write, Paused }
 priv enum QueryState { Idle, Waiting, Complete }
 
 @derive(Copy)
-priv enum StartupFailure { Busy, InvalidStore }
+priv enum StartupFailure { Busy, InvalidStore, NoMajority }
 
 priv struct Client {
     principal: str = "postgres", meter: Option<TimeSlice> = .None,
@@ -207,16 +207,13 @@ priv fn send_reply(mut c: Client, reply: executor.Reply) fails { pgwire.Error } 
     c.output.push_bytes(bytes)
 }
 
-priv fn reject_target(mut c: Client, mut e: transactions.Engine) fails { pgwire.Error } {
+priv fn reject_target(mut c: Client, mut e: transactions.Engine)
+    needs { std.sys.Clock, std.sys.Fs, commit.Events } fails { pgwire.Error } {
     if c.session.target_rejection() is .Some(reply) {
         send_reply(mut c, reply)?
         return
     }
-    // Simple Query may already have committed part of its batch.
-    let results = c.session.take_completed()
-    c.output.push_bytes(c.login.encode(.{ results, state: .Idle, waiting: true })?)
-    refuse(mut c, "57P01", "branch no longer available")?
-    c.session.disconnect(mut e) ?? ()
+    end_session(mut c, mut e, "57P01", "branch no longer available")?
 }
 
 priv fn dispatch(mut c: Client, mut e: transactions.Engine)
@@ -245,7 +242,14 @@ priv fn dispatch(mut c: Client, mut e: transactions.Engine)
                         // Admission already skips complete empty Flush frames.
                         .Flush => return,
                         .Sync => {
-                            let state = c.session.sync_live(mut e)?
+                            let state = try { c.session.sync_live(mut e)? } catch {
+                                branches.Error.Capacity => {
+                                    let failure = c.session.protocol_error(mut e, "53100", .Sync)?
+                                    c.output.push_bytes(c.cycle.encode(failure)?)
+                                    failure.state
+                                },
+                                _ => ?,
+                            }
                             c.output.push_bytes(c.cycle.synced(mut c.login, state, c.session.application_name())?)
                             return
                         },
@@ -347,6 +351,9 @@ priv fn startup(mut c: Client, verifier: pgwire.Verifier, reserved: bool, mut e:
     let alive = c.output.len() != 0 || transfer(mut c, false)
     if alive && c.output.len() == 0 {
         try { admit(mut c, verifier, reserved, mut e)? } catch {
+            // Names and credentials need the majority's latest history.
+            branches.Error.Unavailable if e.majority_log() =>
+                refuse(mut c, "57P03", "WAL majority unavailable") ?? fail branches.Error.Corrupt,
             branches.Error.Unavailable | branches.Error.Corrupt => fail branches.Error.Unavailable,
             _ => {
                 std.sys.Stdio.eprintln("zerolith: startup closed on processing error")
@@ -397,29 +404,40 @@ priv fn service_clients(mut clients: Vec<Client>, verifier: pgwire.Verifier,
             update_watch(mut clients[i], mut poll)?
         }
         if clients[i].closing && clients[i].output.len() == 0 {
-            if clients[i].meter.is_some() {
-                let _ = tick_meter(mut clients[i], mut e, true) ?? fail branches.Error.Unavailable
-            }
+            refresh_meter(mut clients[i], mut e, true)?
             close_client(mut clients[i], mut e, mut poll)
             let _ = clients.swap_remove(i) ?? fail std.sys.io(.Invalid, "client")
         }
     }
 }
 
+// Losing the majority ends one session and leaves the leader available
+// for cleanup and election. A failed local writer must stop entirely.
 priv fn process_frame(mut c: Client, mut e: transactions.Engine)
     needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, commit.Events, parser.PgQuery, executor.Pglz }
     fails { branches.Error, pgwire.Error } {
-    if c.login.credential() is .Some(id) && e.login(wall_seconds(), id)?.is_none() {
-        c.session.disconnect(mut e) ?? ()
-        refuse(mut c, "57P01", "access no longer available")?
-        return
+    if c.login.credential() is .Some(id) {
+        let login = try { e.login(wall_seconds(), id)? } catch {
+            branches.Error.Unavailable if e.majority_log() => {
+                end_session(mut c, mut e, "57P03", "WAL majority unavailable")?
+                return
+            },
+            _ => ?,
+        }
+        if login.is_none() {
+            c.session.disconnect(mut e) ?? ()
+            refuse(mut c, "57P01", "access no longer available")?
+            return
+        }
     }
     try {
-        if begin_meter(mut c, mut e)? { dispatch(mut c, mut e)? }
-        else { interrupt_meter(mut c, mut e)?; return }
-        if c.query is .Waiting && !begin_meter(mut c, mut e)? { stop_work(mut c, mut e)? }
+        if start_meter(mut c, mut e)? is .Some(code) { interrupt_meter(mut c, mut e, code)?; return }
+        dispatch(mut c, mut e)?
+        if c.query is .Waiting && start_meter(mut c, mut e)? is .Some(code) { stop_work(mut c, mut e, code)? }
     } catch {
-        commit.Error.Unknown | branches.Error.Unavailable => fail branches.Error.Unavailable,
+        commit.Error.Unknown | branches.Error.Unavailable if !e.majority_log() => fail branches.Error.Unavailable,
+        commit.Error.Unknown => end_session(mut c, mut e, "08007", "transaction outcome unknown")?,
+        branches.Error.Unavailable => end_session(mut c, mut e, "57P03", "WAL majority unavailable")?,
         branches.Error.Invalid => reject_target(mut c, mut e)?,
         _ => {
             c.closing = true
@@ -527,6 +545,19 @@ priv fn next_client(clients: Vec<Client>, deferred: bool, last: u64, mut served_
     best
 }
 
+// Without a majority no branch can take priority. Dispatch the oldest
+// request so that its session learns why it cannot continue.
+priv fn oldest_client(clients: Vec<Client>, deferred: bool) -> Option<(u64, Option<u64>)> {
+    let best: Option<u64> = .None
+    for i in 0..clients.len() {
+        let c = clients[i]
+        if c.closing || c.queued == 0 || c.output.len() != 0 || (deferred && needs_admission(c)) { continue }
+        if best is .Some(j) && c.queued >= clients[j].queued { continue }
+        best = .Some(i)
+    }
+    .Some((best?, .None))
+}
+
 // Probe the remaining capacity after acquiring a descriptor. A socket
 // that just closed may be above the current soft limit.
 priv fn has_spare() -> bool needs { std.sys.Fs } {
@@ -600,9 +631,26 @@ priv fn release_standby(mut standby: i32) needs { std.sys.Fs } {
     }
 }
 
-priv fn serve(path: str, port: u16, file: str, socket: Option<str>)
+// The session cannot continue. Return its remaining time first, since a
+// failed charge must not hold the principal's allowance for good.
+priv fn end_session(mut c: Client, mut engine: transactions.Engine, code: str, message: str)
+    needs { std.sys.Clock, std.sys.Fs, commit.Events } fails { pgwire.Error } {
+    let _ = tick_meter(mut c, mut engine, true) ?? false
+    c.meter = .None
+    c.queued = 0
+    // Preserve earlier Simple Query results without a ReadyForQuery or
+    // a completion for the statement that lost authority.
+    let results = c.session.take_completed()
+    let bytes = c.login.encode(.{ results, state: .Idle, waiting: true })?
+    c.output.push_bytes(bytes)
+    refuse(mut c, code, message)?
+    c.session.disconnect(mut engine) ?? ()
+}
+
+priv fn serve(path: str, port: u16, file: str, socket: Option<str>, leader: Option<Leader>)
     needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Random,
-        std.sys.Unix, httpwire.Http, commit.Events, parser.PgQuery, executor.Pglz }
+        std.sys.Unix, httpwire.Http,
+        commit.Events, parser.PgQuery, executor.Pglz, runtime.Objects, runtime.ArchiveWorker, std.tasks.Tasks }
     fails { std.sys.IoError, std.os.Errno, commit.Error, branches.Error, pgwire.Error, pgwire.AdmissionError, std.Malformed, StartupFailure } {
     let secret = std.sys.Fs.open(file, .ReadNonBlockNoFollow)?
     let verifier = {
@@ -611,21 +659,92 @@ priv fn serve(path: str, port: u16, file: str, socket: Option<str>)
         let raw = std.sys.Fs.read_regular_bounded_fd(secret, 4096)?
         pgwire.Verifier.parse(std.text.from_utf8_slice(raw.view_of())?)?
     }
+    if leader is .Some(config) {
+        let member = config.member
+        let cluster: [u8; 16] = [0; 16]
+        if member.mode == .Create && !runtime.Objects.local() {
+            let fresh = std.sys.Random.bytes(16)?
+            for i in 0..16 { cluster[i] = fresh[i] }
+        }
+        let node = replication.Replica.open(path, member.mode, member.database, member.id, cluster)?
+        let db = try { branches.Database.remote(move node, config.peer, config.epoch)? } catch {
+            commit.Error.Unavailable => fail StartupFailure.NoMajority,
+            _ => ?,
+        }
+        let engine = transactions.Engine.new(move db)
+        defer transactions.Engine.close(move engine)
+        listen(mut engine, port, verifier, socket, true, member.database)?
+        return
+    }
     try { std.sys.Fs.create_dir_mode(path, 0o700)? } catch {
         std.sys.IoError { kind: .Exists, .. } => {
             if std.sys.Fs.stat(path)?.kind != .Dir { fail commit.Error.Invalid }
         },
         err => fail err,
     }
-    let local = try { host.Local.open(path)? } catch {
+    let profile: host.Profile = if runtime.Objects.local() { .Local } else { .SingleS3 }
+    let local = try { host.Local.open_profile(path, profile)? } catch {
         std.sys.IoError { kind: .WouldBlock, .. } => fail StartupFailure.Busy,
         commit.Error.Corrupt | commit.Error.Invalid | branches.Error.Corrupt => fail StartupFailure.InvalidStore,
         _ => ?,
     }
     defer host.Local.close(move local)
+    listen(mut local.engine, port, verifier, socket, false, local.database)?
+}
+
+// Both profiles own a recovered engine before binding the SQL socket.
+priv fn listen(mut engine: transactions.Engine, port: u16, verifier: pgwire.Verifier, socket: Option<str>, replicated: bool, db: types.DatabaseId)
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Random,
+        std.sys.Unix, httpwire.Http, commit.Events, parser.PgQuery, executor.Pglz, runtime.Objects, runtime.ArchiveWorker, std.tasks.Tasks }
+    fails { std.sys.IoError, commit.Error, branches.Error, pgwire.Error } {
     let address = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(2130706433), port)
+    let operator = command.Context { database: std.enc.hex_str(db.bytes), principal: "postgres" }
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer std.sys.Signals.close(move signals) ?? ()
+    let work: std.sync.Channel<ArchiveWork> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move work)
+    let replies: std.sync.Channel<ArchiveReply> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move replies)
+    let progress = ArchiveProgress {}
+    defer close_progress(move progress)
+    if runtime.Objects.local() {
+        serve_sql(mut engine, replicated, address, signals, verifier, operator, socket, work, replies, mut progress, false)?
+        return
+    }
+    let mode = if replicated { "ha_s3" } else { "single_s3" }
+    std.sys.Stdio.eprintln("zerolith: $mode database ${std.enc.hex_str(db.bytes)}")
+    scope {
+        let worker = fork { provide { commit.Silent } { archive_worker(work, replies, db) } }
+        defer std.tasks.Task.join_ok(move worker)
+        defer std.sync.Channel.close(work)
+        defer runtime.ArchiveWorker.cancel()
+        // Never copy the listener or client sockets into the archive worker.
+        let .Ok(.Ready) = try replies.recv() else { fail commit.Error.Unavailable }
+        serve_sql(mut engine, replicated, address, signals, verifier, operator, socket, work, replies, mut progress, true)?
+    }
+}
+
+// Cleanup can wait for free space or the return of a majority. Expired
+// branches stay closed and unused time stays charged until it succeeds.
+priv fn maintain(mut e: transactions.Engine, now: u64) -> bool
+    needs { std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error, branches.Error } {
+    try {
+        e.retire_due(now)?
+        e.settle_idle()?
+        true
+    } catch {
+        branches.Error.Capacity => false,
+        branches.Error.Unavailable | commit.Error.Unavailable | commit.Error.Unknown if e.majority_log() => false,
+        _ => ?,
+    }
+}
+
+priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, address: std.sys.SocketAddr, signals: std.sys.SignalWatcher,
+    verifier: pgwire.Verifier, operator: command.Context, socket: Option<str>, work: std.sync.Channel<ArchiveWork>,
+    replies: std.sync.Channel<ArchiveReply>, mut progress: ArchiveProgress, archive: bool)
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Random,
+        std.sys.Unix, httpwire.Http, commit.Events, parser.PgQuery, executor.Pglz }
+    fails { std.sys.IoError, commit.Error, branches.Error, pgwire.Error } {
     let options = std.sys.ListenOptions {}
     let listener = std.sys.Net.listen(address, options)?
     defer std.sys.Net.close_quiet(move listener)
@@ -633,8 +752,7 @@ priv fn serve(path: str, port: u16, file: str, socket: Option<str>)
     let poll = std.sys.Poll.open()?
     defer std.sys.Poll.close(mut poll) ?? ()
     std.sys.Poll.register_fd(mut poll, listener.borrow(), .{ raw: 0 }, std.sys.Interest.of(.Readable))?
-    let admin = open_operator(socket, mut poll, .{
-        database: std.enc.hex_str(local.database.bytes), principal: "postgres" })?
+    let admin = open_operator(socket, mut poll, operator)?
     defer close_operator(mut admin)
     let clients: Vec<Client> = []
     let slot: Option<Reserved> = .None
@@ -653,6 +771,7 @@ priv fn serve(path: str, port: u16, file: str, socket: Option<str>)
     let immediate = false
     let last_tick = 0u64
     while std.sys.Signals.try_recv(signals)?.is_none() {
+        if archive { poll_archive(work, replies, mut progress, engine, replicated)? }
         // Each intake covers one Linux listen queue, including the
         // extra entry at the backlog boundary. At most two per SQL turn.
         let capacity = options.backlog.to_u64() + 1
@@ -672,7 +791,7 @@ priv fn serve(path: str, port: u16, file: str, socket: Option<str>)
             deferred = false
             let incoming = poll_clients(mut poll, mut events, mut clients, timeout)?
             timeout = 0
-            service_reserved(mut slot, incoming && budget > 0, verifier, mut clients, mut local.engine, mut poll)?
+            service_reserved(mut slot, incoming && budget > 0, verifier, mut clients, mut engine, mut poll)?
             if incoming && budget > 0 {
                 if accept_one(listener, mut poll, mut clients, mut slot, pid)? {
                     pid += 1
@@ -689,7 +808,7 @@ priv fn serve(path: str, port: u16, file: str, socket: Option<str>)
                 deferred = true
             }
             let before = clients.len()
-            service_clients(mut clients, verifier, mut local.engine, mut poll)?
+            service_clients(mut clients, verifier, mut engine, mut poll)?
             // Closing a holder may free both the row and a descriptor.
             // Retry within the same intake budget before resuming the waiter.
             if deferred && clients.len() != before { continue }
@@ -699,16 +818,12 @@ priv fn serve(path: str, port: u16, file: str, socket: Option<str>)
             if prepared { break }
             for i in 0..clients.len() {
                 if !deferred && clients[i].query is .Complete { clients[i].query = .Idle }
-                if clients[i].meter.is_some() {
-                    let done = !(clients[i].query is .Waiting) && clients[i].output.len() == 0
-                    if !tick_meter(mut clients[i], mut local.engine, done)? {
-                        interrupt_meter(mut clients[i], mut local.engine) ?? fail branches.Error.Corrupt
-                    }
-                }
+                let done = !(clients[i].query is .Waiting) && clients[i].output.len() == 0
+                refresh_meter(mut clients[i], mut engine, done)?
                 if prepare(mut clients[i], turn) {
-                    if service_frame(mut clients[i], mut local.engine)? { prepared = true }
-                } else if clients[i].meter.is_some() && !(clients[i].query is .Waiting) && clients[i].output.len() == 0 {
-                    let _ = tick_meter(mut clients[i], mut local.engine, true)?
+                    if service_frame(mut clients[i], mut engine)? { prepared = true }
+                } else if !(clients[i].query is .Waiting) && clients[i].output.len() == 0 {
+                    refresh_meter(mut clients[i], mut engine, true)?
                 }
                 update_watch(mut clients[i], mut poll)?
             }
@@ -725,11 +840,14 @@ priv fn serve(path: str, port: u16, file: str, socket: Option<str>)
         // reply. Take cancellation traffic before the next SQL dispatch
         // even then, and only charge a turn for a grant.
         let expired = served_expired
-        let next = next_client(clients, deferred, last, mut expired, mut local.engine)?
+        let next = try { next_client(clients, deferred, last, mut expired, mut engine)? } catch {
+            branches.Error.Unavailable if replicated => oldest_client(clients, deferred),
+            _ => ?,
+        }
         immediate = next.is_some()
         if next is .Some((j, branch)) {
             clients[j].queued = 0
-            let granted = service_frame(mut clients[j], mut local.engine)?
+            let granted = service_frame(mut clients[j], mut engine)?
             update_watch(mut clients[j], mut poll)?
             if granted {
                 turn += 1
@@ -737,19 +855,18 @@ priv fn serve(path: str, port: u16, file: str, socket: Option<str>)
                 if branch is .Some(id) { last = id }
             }
         }
-        service_operator(mut admin, mut poll, mut local.engine)?
+        service_operator(mut admin, mut poll, mut engine)?
         let now = wall_seconds()
         if now != last_tick {
-            local.engine.retire_due(now)?
-            local.engine.settle_idle()?
             last_tick = now
+            let _ = maintain(mut engine, now)?
         }
     }
-    if slot is .Some(r) { close_client(mut r.client, mut local.engine, mut poll) }
+    if slot is .Some(r) { close_client(mut r.client, mut engine, mut poll) }
     for i in 0..clients.len() {
-        let _ = tick_meter(mut clients[i], mut local.engine, true) ?? false
-        close_client(mut clients[i], mut local.engine, mut poll)
+        let _ = tick_meter(mut clients[i], mut engine, true) ?? false
+        close_client(mut clients[i], mut engine, mut poll)
     }
     // A clean stop has no outstanding work to charge on the next start.
-    local.engine.settle_idle() ?? ()
+    engine.settle_idle() ?? ()
 }

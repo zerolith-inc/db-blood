@@ -82,6 +82,7 @@ ael.Operation(ref.component("control"), "inspect") {
 
 impl.Bind(ref.invariant("scope_binding")) {
     verified_by = [
+        impl.file("formal/ha_server.py", purpose = "Admit one branch credential to its branch over SQL and restricted management before and after promotion and after S3 restore. Refuse main, every administrator agent route, a revoked credential and the reused name of a retired branch. Refuse logins and management without a majority."),
         impl.file("pkg/branches/grant_tests.blood", purpose = "Check grant and credential decisions before and after revocation, resource reuse, checkpoint and clock rollback. Verify the SQL role bounds the grant and the earliest deadline wins."),
         impl.file("formal/local_workspace.py", purpose = "Use the private local operator socket and SCRAM SQL sessions to check explicit database scope, branch name and ID admission, stale sessions, main protection, expiry before commit and exactly one automatic retirement before the next independent edit. Reject ordinary startup on the cancellation reserve with 53300 across target spellings. On shutdown preserve a replacement file or socket. After restart check the secondary index in both parent and child. As two restricted management principals compare hidden with absent identities across lists, history, views, diffs, outcomes and mutations, then revoke or expire their credentials."),
         impl.file("access_tests.blood", purpose = "Authenticate a bearer credential against its durable verifier. Reject malformed, wrong, expired and administrator-named credentials without operator fallback. Never combine rights from two grants or use another run's grant."),
@@ -114,7 +115,7 @@ impl.Bind(ref.invariant("scope_binding")) {
         impl.file("pkg/executor/owner_tests.blood", purpose = "Keep simultaneous and reopened engines distinct even when their local transaction numbers and branch IDs match."),
         impl.file("formal/AuthorityRetry.tla", purpose = "Stop at the end of the current fetch and reject the next one.")
     ]
-    unverified = [impl.Gap { reason = "Exercise remote TLS, grantee self-service, delegated branch creation and failover beyond the local socket and scoped SQL sessions." }]
+    unverified = [impl.Gap { reason = "Exercise remote TLS, grantee self-service, delegated branch creation and failover between separate hosts." }]
 }
 
 impl.Bind(ref.component("control")) {
@@ -158,7 +159,7 @@ impl.Bind(ref.invariant("request_identity")) {
         impl.file("formal/RequestRecovery.cfg", purpose = "Require the original effect, response identity and durable acceptance or rejection."),
         impl.file("formal/AuthorityRetry.tla", purpose = "Use the original immutable ID and recorded decision exactly once.")
     ]
-    unverified = [impl.Gap { reason = "Replay concurrent management requests and lost responses through real recovery and failover." }]
+    unverified = [impl.Gap { reason = "Sequential management requests, branch grants and credential revocations replay across HA promotion and S3 restore. Replay concurrent requests and lost responses across a failover." }]
 }
 
 ael.Interface("cli") {

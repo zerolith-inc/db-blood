@@ -29,18 +29,52 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Rand
     std.sys.Clock, std.sys.Signals, std.sys.Net, std.sys.Unix, std.sys.Poll } fails { std.sys.IoError } {
     let args = std.os.args()
     if args.is_empty() { visibility_witnesses()?; return 0 }
+    if args[0] == "member" { return run_member(args)? }
+    let restore = args[0] == "restore"
+    let start = args[0] == "start" || args[0] == "leader"
+    // Durability reads the files of a stopped or running writer. Retention
+    // belongs to the live server and takes the operator's socket.
+    let status = args[0] == "status" && !args.contains("--retention")
     let socket = std.sys.Env.var_non_empty("ZEROLITH_ADMIN_SOCKET")
-    if args[0] != "start" {
+    if !start && !status && !restore && args[0] != "archive-status" {
         provide { httpwire.Http } { return operator_command(args, socket)? }
     }
+    let database: types.DatabaseId = .{ bytes: [0; 16] }
+    let token: [u8; 32] = [0; 32]
     let path = "zerolith-data"
     let port = 5432u16
+    let profile = "local"
+    let s3 = S3Endpoint {}
+    let flags: Set<str> = Set.new()
     let i = 1u64
+    let leader: Option<Leader> = if args[0] == "leader" {
+        if args.len() < 8 { return 2 }
+        let .Some(member) = wal_member(args) else { return 2 }
+        let epoch: Option<u64> = try std.num.parse_u64(args[5])
+        let target: Option<u8> = try std.num.parse_u8(args[6])
+        let .Some(term) = epoch else { return 2 }
+        let .Some(id) = target else { return 2 }
+        if term == 0 || member.database.bytes == [0; 16] || member.id < 1 || member.id > 3 || id == member.id { return 2 }
+        let .Ok(address) = try std.sys.SocketAddr.parse(args[7]) else { return 2 }
+        let .Ok(peer) = try replication.Peer.tcp(address, id) else { return 2 }
+        path = args[2].clone()
+        i = 8
+        .Some(.{ member, epoch: term, peer })
+    } else { .None }
     while i < args.len() {
-        if i + 1 >= args.len() { return 2 }
+        if i + 1 >= args.len() || !flags.insert(args[i].clone()) { return 2 }
         match args[i] {
-            "--data-dir" => path = args[i+1].clone(),
-            "--port" => {
+            "--profile" if start || status => profile = args[i+1].clone(),
+            "--s3-port" => s3.port = std.num.parse_u16(args[i+1]) ?? 0,
+            "--bucket" => s3.bucket = args[i+1].clone(),
+            "--data-dir" if leader.is_none() && (start || status || restore) => path = args[i+1].clone(),
+            "--database-id" if !start => {
+                if args[i+1].len() != 32 || (try std.enc.hex_decode(args[i+1], mut database.bytes)) is .Err(_) { return 2 }
+            },
+            "--token" if restore => {
+                if args[i+1].len() != 64 || (try std.enc.hex_decode(args[i+1], mut token)) is .Err(_) { return 2 }
+            },
+            "--port" if start => {
                 let number: Option<u16> = try std.num.parse_u16(args[i+1])
                 let .Some(n) = number else { return 2 }
                 if n == 0 { return 2 }
@@ -50,18 +84,57 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Rand
         }
         i += 2
     }
+    if !start && !status {
+        if !valid_endpoint(s3) || database.bytes == [0; 16] ||
+            (restore && (path.is_empty() || !flags.contains("--data-dir") || !flags.contains("--token"))) { return 2 }
+        provide { runtime.Curl, runtime.LoopbackS3(s3.port.to_u64(), s3.bucket, std.sys.MAX_FILE_LEN), commit.Silent } {
+            return archive_command(restore, path, database, token)
+        }
+    }
+    if status && flags.contains("--database-id") && profile != "ha_s3" { return 2 }
+    let archive_status = status && database.bytes != [0; 16] && !flags.contains("--data-dir")
+    match profile {
+        "local" if (leader.is_none() || !flags.contains("--profile")) && !flags.contains("--s3-port") && !flags.contains("--bucket") => (),
+        "ha_s3" if valid_endpoint(s3) && ((leader.is_some() && s3.port != port) || archive_status) => (),
+        "single_s3" if leader.is_none() && valid_endpoint(s3) && (status || s3.port != port) => (),
+        _ => return 2,
+    }
+    if status {
+        provide { commit.Silent, runtime.ArchiveWorker } {
+            if profile == "local" {
+                provide { runtime.LocalObjects } { return status_command(path, .Local) }
+            }
+            provide { runtime.Curl, runtime.LoopbackS3(s3.port.to_u64(), s3.bucket, std.sys.MAX_FILE_LEN) } {
+                if profile == "ha_s3" { return external_status(database) }
+                return status_command(path, .SingleS3)
+            }
+        }
+    }
     let .Some(file) = std.sys.Env.var_non_empty("ZEROLITH_ADMIN_FILE") else {
         std.sys.Stdio.eprintln("Set ZEROLITH_ADMIN_FILE to a private PostgreSQL SCRAM verifier file.")
         return 2
     }
-    provide { httpwire.Http, commit.Silent, parser.PgQuery, executor.Pglz } {
+    provide { httpwire.Http, commit.Silent, replication.Tcp, parser.PgQuery, executor.Pglz, runtime.ArchiveWorker, std.tasks.PoolTasks } {
         try {
-            serve(path, port, file, socket)?
+            if profile == "local" {
+                provide { runtime.LocalObjects } { serve(path, port, file, socket, leader)? }
+            } else {
+                provide { runtime.Curl, runtime.LoopbackS3(s3.port.to_u64(), s3.bucket, std.sys.MAX_FILE_LEN) } {
+                    provide { runtime.ResidentArchive(std.sync.Atomic.new(-1i32)), replication.Tcp } {
+                        serve(path, port, file, socket, leader)?
+                    }
+                }
+            }
             0
         } catch {
             StartupFailure.Busy => { std.sys.Stdio.eprintln("zerolith: data directory in use"); 1 },
             StartupFailure.InvalidStore => { std.sys.Stdio.eprintln("zerolith: invalid local store"); 1 },
-            _ => { std.sys.Stdio.eprintln("zerolith: local server could not start or continue"); 1 },
+            StartupFailure.NoMajority => { std.sys.Stdio.eprintln("zerolith: cannot establish WAL majority"); 1 },
+            _ => {
+                let server = if leader.is_some() { "replicated" } else { "local" }
+                std.sys.Stdio.eprintln("zerolith: $server server could not start or continue")
+                1
+            },
         }
     }
 }

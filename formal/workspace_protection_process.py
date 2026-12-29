@@ -91,13 +91,52 @@ def scenario(exe, root):
         cli("review", "create", "child", "--into", "main", error="conflict")
         cli("review", "create", "main", "--into", "child", error="conflict")
         cli("branch", "diff", "main", "child", error="not_found")
-        digest = sha256(export.read_bytes()).hexdigest()
-        imported = cli("branch", "import", "copy", "--input", export, "--admin", "postgres", "--sha256", digest)
-    with local["running"](exe, Path(imported["data_dir"]), port) as (_, main):
-        check(main.execute("SELECT * FROM t ORDER BY k").fetchall(), [(1, "fixed"), (2, "fixed")])
-        cli("branch", "create", "trial", "--from", "main")
-        cli("review", "create", "trial", "--into", "main", error="conflict")
-        cli("branch", "create", "customer", "--from-template", "main", "--at", "1", error="conflict")
+        # A descendant keeps the label and revision that produced its data.
+        policy.write_text(json.dumps(dict(columns=rules, revision="v2")))
+        labelled = cli("branch", "mask", "labelled", "--from", "main", "--policy", policy)
+        leaf = cli("branch", "create", "leaf", "--from", "labelled")
+        output = root / "leaf.zpv"
+        cli("branch", "export", "leaf", "--at", str(leaf["version"]), "--output", output)
+        unmasked = root / "raw.zpv"
+        cli("branch", "export", "main", "--at", cut, "--output", unmasked)
+        check(unmasked.read_bytes()[:4], b"ZPV1")
+
+        def bring(name, image, policy):
+            data = image.read_bytes()
+            args = ("branch", "import", name, "--input", image, "--admin", "postgres", "--sha256", sha256(data).hexdigest())
+            receipt = cli(*args)
+            fields = ("masked", "policy_revision", "policy_label")
+            check({k: receipt[k] for k in fields if k in receipt}, {k: policy[k] for k in fields} if policy else {})
+            check(cli(*args, "--request-id", receipt["request_id"]), receipt)
+            return receipt
+
+        # Relabelling a masked image as raw cannot keep the trusted digest.
+        forged = root / "forged.zpv"
+        forged.write_bytes(b"ZPV1" + output.read_bytes()[4:])
+        cli("branch", "import", "forged", "--input", forged, "--admin", "postgres",
+            "--sha256", sha256(output.read_bytes()).hexdigest(), error="invalid")
+        bring("raw", unmasked, None)
+        copies = [(bring("copy", export, masked), masked), (bring("second", output, labelled), labelled)]
+    for (imported, policy_of), image in zip(copies, (export, output), strict=True):
+        for restart in range(2):
+            with local["running"](exe, Path(imported["data_dir"]), port) as (proc, main):
+                check(main.execute("SELECT * FROM t ORDER BY k").fetchall(), [(1, "fixed"), (2, "fixed")])
+                if not restart:
+                    trial = cli("branch", "create", "trial", "--from", "main")
+                    with closing(psycopg.connect(workspace["dsn"](port, "trial"), autocommit=True)) as conn:
+                        conn.execute("UPDATE t SET v='edited' WHERE k=1")
+                # Neither the import, its forks nor a restart clears the mark.
+                cli("review", "create", "trial", "--into", "main", error="conflict")
+                cli("review", "create", "main", "--into", "trial", error="conflict")
+                cli("branch", "create", "customer", "--from-template", "main", "--at", "1", error="conflict")
+                again = root / f"again-{image.stem}-{restart}.zpv"
+                cli("branch", "export", "trial", "--at", str(trial["version"]), "--output", again)
+                check(again.read_bytes(), image.read_bytes())
+                proc.kill()
+                proc.wait()
+    # The exported policy also marks the next independent database.
+    with local["running"](exe, data, port):
+        check(bring("third", again, labelled)["policy_label"], "v2")
 
 
 if __name__ == "__main__":

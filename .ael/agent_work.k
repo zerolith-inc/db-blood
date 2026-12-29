@@ -108,6 +108,8 @@ impl.Bind(ref.invariant("exact_review")) {
 
 impl.Bind(ref.invariant("bounded_work")) {
     verified_by = [
+        impl.file("formal/ha_server.py", purpose = "Charge one restricted row change once across promotion and S3 restore."),
+        impl.file("formal/single_server.py", purpose = "On a full disk refuse new execution time with 53100, allow ROLLBACK and keep the server available for the retry."),
         impl.file("formal/agent_work_process.py", purpose = "Exercise local SQL and administrator operations against a release server across SIGKILL."),
         impl.file("formal/logical_meter.py", purpose = "Keep consumed plus reserved work within both limits."),
         impl.file("formal/Changes.lean", purpose = "Prove conservation of a charged dimension on transfer and release."),
@@ -119,12 +121,12 @@ impl.Bind(ref.invariant("bounded_work")) {
         impl.file("pkg/executor/work_recovery_tests.blood", purpose = "Recover DML charges with their writes across restart, checkpoint and unknown outcomes."),
         impl.file("pkg/branches/work_recovery_tests.blood", purpose = "Reject truncated charged edits, duplicate checkpoint principals and counter overflow during replay."),
         impl.file("pkg/executor/catalog_budget_tests.blood", purpose = "Verify zero-row byte charges for table and index definitions, rollback and publication."),
-        impl.file("pkg/transactions/time_budget_tests.blood", purpose = "Share durable time grants across requests, observe live limits, settle idle grants and recover outstanding ones once without consuming versions."),
+        impl.file("pkg/transactions/time_budget_tests.blood", purpose = "Share durable time grants across requests, observe live limits, settle idle grants and recover outstanding ones once without consuming versions. On a full disk refuse a new grant but charge an overrun."),
         impl.file("pkg/branches/work_time_tests.blood", purpose = "Recover execution totals from WAL and checkpoint without versions or clock changes and reject damaged records."),
         impl.file("formal/postgres/offset_clock.c", purpose = "Shift only the tested server's wall clock during metered waits, leaving monotonic time and the host clock alone."),
         impl.file("pkg/transactions/sequence_budget_tests.blood", purpose = "Check independent shared counter charges across retries, rollback and refusal."),
         impl.file("pkg/executor/catalog_recovery_tests.blood", purpose = "Recover the table definition and the OID cost of a refused index exactly once."),
         impl.file("formal/Budget.cfg", purpose = "Reject overcommit, false refusal, lost charges and post-expiry commit.")
     ]
-    unverified = [impl.Gap { reason = "Verify mid-statement CPU preemption, policy renewal, failover of reservations and spent work, bulk changes and catalog operations beyond CREATE TABLE, ADD COLUMN, CREATE INDEX and DROP INDEX." }]
+    unverified = [impl.Gap { reason = "Verify mid-statement CPU preemption, policy renewal, failover of reservations and elapsed time, bulk changes and catalog operations beyond CREATE TABLE, ADD COLUMN, CREATE INDEX and DROP INDEX." }]
 }

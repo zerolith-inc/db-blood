@@ -1,0 +1,93 @@
+namespace replication
+
+// One exclusive Journal per fixed member. Its manifest binds the database.
+// Block zero binds the same database, member and ballot to this generation.
+// Event blocks precede any journal-derived minimum prefix record.
+pub linear struct Replica {
+    priv journal: commit.Journal,
+    priv directory: str,
+    priv database: types.DatabaseId,
+    priv id: u8,
+    priv state: commit.MemberImage,
+    priv hashes: Vec<u8>,
+    priv ready: bool,
+}
+
+pub fn Replica.database_id(node: Replica) -> types.DatabaseId { node.database }
+
+pub fn Replica.close(move node: Replica) needs { std.sys.Fs } {
+    let Replica { journal, .. } = move node
+    commit.Journal.close(move journal)
+}
+
+priv fn valid(id: u8) -> bool { id >= 1 && id <= 3 }
+
+priv fn image(database: types.DatabaseId, id: u8, ballot: commit.Ballot, accepted: u64, entries: Vec<Vec<u8>>,
+              cluster: [u8; 16] = [0; 16]) -> Vec<Vec<u8>> {
+    let meta = Vec.with_capacity_u8(62)
+    meta.push_u64_le(0)
+    meta.push_str("ZRP4")
+    meta.push(id)
+    meta.push(ballot.leader)
+    meta.push_u64_le(ballot.epoch)
+    meta.push_u64_le(accepted)
+    meta.push_bytes(database.bytes)
+    meta.push_bytes(cluster)
+    let blocks = [move meta]
+    for i in 0..entries.len() {
+        // A zero low byte keeps the run ID out of every record magic and
+        // distinguishes the framing from the old bare position. Tag the
+        // payload so no event can supply a CLI record tag at offset eight.
+        let block = Vec.with_capacity_u8(12 + entries[i].len())
+        block.push_u64_le((i + 1) * 256)
+        block.push_str("ZRE1")
+        block.push_bytes(entries[i])
+        blocks.push(move block)
+    }
+    blocks
+}
+
+// Only the leader creating an archived cluster supplies its identity. The
+// other members learn it from the election and keep it with their ballot.
+pub fn Replica.open(dir: str, mode: commit.Mode, database: types.DatabaseId, id: u8, cluster: [u8; 16] = [0; 16])
+    -> Replica needs { std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error } {
+    let initial = commit.Ballot { epoch: 0, leader: 0 }
+    let genesis = if mode == .Create { image(database, id, initial, 0, [], cluster) } else { [] }
+    let journal = commit.Journal.open_member(dir, mode, database, id, genesis)?
+    errdefer commit.Journal.close(move journal)
+    let state = journal.take_member()?
+    let hashes = entry_hashes(state.entries)
+    Replica { journal: move journal, directory: dir.clone(), database, id, state: move state, hashes: move hashes, ready: true }
+}
+
+// Promising a new ballot or installing its selected prefix invalidates
+// local publication. A failed switch may already be durable. Reopen first.
+priv fn install(mut node: Replica, ballot: commit.Ballot, accepted: u64,
+                move entries: Vec<Vec<u8>>, source: Option<commit.Adoption> = .None, joined: Option<[u8; 16]> = .None)
+    needs { std.sys.Fs, commit.Events } fails { commit.Error } {
+    if !node.state.retains(entries) { fail commit.Error.Corrupt }
+    let cluster = joined ?? node.state.cluster
+    node.ready = false
+    try { node.journal.rotate(image(node.database, node.id, ballot, accepted, entries, cluster), source)? }
+    catch { std.sys.IoError { .. } => fail commit.Error.Unknown, _ => ? }
+    node.state = node.journal.take_member()?
+    node.hashes = entry_hashes(node.state.entries)
+    node.ready = true
+}
+
+priv fn append(mut node: Replica, event: Vec<u8>)
+    needs { std.sys.Fs, commit.Events } fails { commit.Error } {
+    node.ready = false
+    try { node.journal.append(event)? }
+    catch { std.sys.IoError { .. } => fail commit.Error.Unknown, _ => ? }
+    node.state.apply(node.id, event)?
+    if !event.is_empty() { node.hashes.push_bytes(std.crypto.sha256(event)) }
+    node.ready = true
+}
+
+pub fn Replica.usage(node: Replica) -> commit.Usage fails { commit.Error } { node.journal.usage()? }
+
+pub fn Replica.can_append(node: Replica, length: u64, reserved_wal: u64) -> bool
+    needs { std.sys.Fs, commit.Events } {
+    node.journal.can_append(length, reserved_wal)
+}
