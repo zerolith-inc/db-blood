@@ -110,11 +110,17 @@ def catalog_scalars(conn):
         ("SELECT CASE WHEN true THEN 1 ELSE nspname END" + empty, "42804", 28),
         ("SELECT CASE WHEN false THEN 0 ELSE '42'::text END" + empty, "42804", 29),
         ("SELECT CASE WHEN 1 THEN 1 END" + empty, "42804", 18),
+        ("SELECT CASE WHEN true THEN 1 WHEN missing THEN 1 END" + empty, "42703", 35),
+        ("SELECT CASE WHEN true THEN relkind ELSE 'z'::text END" + indexed, "42804", 28),
+        ("SELECT nspname" + empty + " ORDER BY CASE WHEN false THEN 'oops' ELSE 1 END", "22P02", 87),
         ("SELECT relname FROM pg_catalog.pg_class WHERE false AND relhasindex='bogus'", "22P02", 69),
         ("SELECT relname FROM pg_catalog.pg_class WHERE false AND relhasindex IN (true, 'bogus')", "22P02", 79),
         ("SELECT relname FROM pg_catalog.pg_class WHERE false AND relhasindex='true'::text", "42883", 68),
     ]:
-        expect(sql, dict(error=code, statement_position=str(position)))
+        error = expect(sql, dict(error=code, statement_position=str(position)))
+        changed = deepcopy(error)
+        changed["results"][0]["statement_position"] = "0"
+        dml["reject_change"]("catalog error position", changed, error)
 
 
 def index_keywords(conn):
