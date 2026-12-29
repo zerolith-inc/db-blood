@@ -1,0 +1,132 @@
+namespace executor
+
+// A flat array uses the same tagged cells as bind inputs and array_agg.
+// Prefix a dimension record only for non-default bounds or matrices.
+pub struct ArrayValue { lower: i64 = 1, width: u64 = 0, cells: Vec<str> = [] }
+
+pub fn array_parts(raw: str) -> ArrayValue fails { NotFound } {
+    let result = ArrayValue {}
+    if raw.is_empty() { return result }
+    let parts = raw.split("\0")
+    if parts[0].starts_with("d") || parts[0].starts_with("b") {
+        if parts[0].starts_with("d") {
+            result.width = std.num.parse_u64(parts[0][1..]) ?? fail NotFound {}
+            if result.width == 0 || (parts.len()-1)%result.width != 0 { fail NotFound {} }
+        } else { result.lower = std.num.parse_i64(parts[0][1..]) ?? fail NotFound {} }
+        result.cells = parts[1..].to_vec()
+    } else { result.cells = move parts }
+    result
+}
+
+priv fn array_pack(move value: ArrayValue) -> str {
+    let raw = array_cells(value.cells)
+    if value.cells.is_empty() { return "" }
+    if value.width != 0 { return "d${value.width}\0$raw" }
+    if value.lower != 1 { return "b${value.lower}\0$raw" }
+    raw
+}
+
+priv fn scalar_element(oid: u64) -> u64 {
+    match oid { 3807 => 3802, 1231 => 1700, 1000 => 16, 1007 => 23, 1009 => 25, 1016 => 20, _ => 0 }
+}
+
+priv fn array_constructor(data: CatalogData, columns: [CatalogColumn], node: std.json.Value, element: u64 = 705)
+    -> Scalar fails { NotFound, Diagnostic } {
+    let items = node.get("elements") ?? std.json.Value.Null
+    let values: Vec<Scalar> = []
+    let common = element
+    for i in 0..items.len() {
+        let item = catalog_expr(data, columns, items.at(i)?)?
+        if element == 705 {
+            common = catalog_common(common, item.field.oid) ?? fail Diagnostic { code: "42804", position: item.position }
+        }
+        values.push(move item)
+    }
+    if common == 21 && values.len() == 1 {
+        return .{ field: .{ name: "array", oid: 1005 }, op: .KeyArray, args: move values }
+    }
+    if common == 705 && values.is_empty() { fail Diagnostic { code: "42P18", position: parser.value_location(node) } }
+    common = catalog_output_type(common)
+    let oid = match common {
+        3802 => 3807u64, 1700 => 1231u64, 16 => 1000u64, 23 => 1007u64, 20 => 1016u64, 25 => 1009u64,
+        _ if scalar_element(common) != 0 => common, _ => fail NotFound {},
+    }
+    let result = scalar("array", oid, .None, parser.value_location(node))
+    result.op = .ArrayOp("build")
+    for value in move values { result.args.push(catalog_coerce(move value, common)?) }
+    result
+}
+
+priv fn array_cast(data: CatalogData, columns: [CatalogColumn], cast: std.json.Value, ty: std.json.Value)
+    -> Scalar fails { NotFound, Diagnostic } {
+    parser.value_fields(ty, ["names", "arrayBounds", "typemod", "location"])?
+    let name = catalog_name(ty.get("names")?)?
+    let oid = match name { "int4" => 1007u64, "int8" => 1016u64, "text" => 1009u64, "bool" => 1000u64, _ => fail NotFound {} }
+    let arg = cast.get("arg")?
+    if (try arg.get("A_ArrayExpr")) is .Ok(node) { return array_constructor(data, columns, node, scalar_element(oid))? }
+    let literal = catalog_literal(arg.get("A_Const")?)?
+    if literal.field.oid != 705 { fail NotFound {} }
+    let .Some(raw) = literal.value else { return scalar(name, oid) }
+    let value = ArrayValue {}
+    let text = raw.clone()
+    let count: Option<i64> = .None
+    if text.starts_with("[") {
+        let parts = text.split("]=")
+        if parts.len() != 2 { fail NotFound {} }
+        let bounds = parts[0][1..].clone().split(":")
+        if bounds.len() != 2 { fail NotFound {} }
+        let lo = std.num.parse_i64(bounds[0]) ?? fail NotFound {}
+        let hi = std.num.parse_i64(bounds[1]) ?? fail NotFound {}
+        if lo < std.i32.MIN.to_i64() || hi > std.i32.MAX.to_i64() || hi < lo { fail Diagnostic { code: "2202E" } }
+        value.lower = lo
+        count = .Some(hi-lo+1)
+        text = parts[1].clone()
+    }
+    let cells = match try array_text(scalar_element(oid).to_u32(), std.bytes.of_str(text)) {
+        .Ok(parts) => parts,
+        .Err(error) => fail Diagnostic { code: error.code, position: literal.position },
+    }
+    if !cells.is_empty() { value.cells = cells.split("\0") }
+    if count is .Some(n) && n != value.cells.len().to_i64() { fail Diagnostic { code: "22P02", position: literal.position } }
+    scalar(name, oid, .Some(array_pack(move value)), literal.position)
+}
+
+priv fn array_subscript(data: CatalogData, columns: [CatalogColumn], move vector: Scalar, index: std.json.Value)
+    -> Scalar fails { NotFound, Diagnostic } {
+    let slice = (try index.get("is_slice")) is .Ok(flag) && flag.as_bool() == .Some(true)
+    let oid = if slice { vector.field.oid } else { scalar_element(vector.field.oid) }
+    let result = scalar(vector.field.name, oid)
+    result.op = .ArrayOp(if slice { "slice" } else { "subscript" })
+    result.args.push(move vector)
+    for key in ["lidx", "uidx"] {
+        if !slice && key == "lidx" { continue }
+        if (try index.get(key)) is .Ok(node) {
+            let arg = catalog_expr(data, columns, node)?
+            result.args.push(catalog_coerce(move arg, 23)?)
+        } else { result.args.push(scalar("", 0)) }
+    }
+    result
+}
+
+priv fn array_operator(move left: Scalar, move right: Scalar, name: str, kind: str, position: i32)
+    -> Scalar fails { NotFound, Diagnostic } {
+    let a = left.field.oid
+    let b = right.field.oid
+    let result = scalar("?column?", 16, .None, position)
+    if kind == "AEXPR_OP_ANY" || kind == "AEXPR_OP_ALL" {
+        let element = scalar_element(b)
+        if element == 0 { fail NotFound {} }
+        let (input, _) = catalog_operator(a, element, name, position)?
+        result.op = .Quantified(name.clone(), kind == "AEXPR_OP_ALL")
+        result.args = [catalog_coerce(move left, input)?, move right]
+        return result
+    }
+    if kind != "AEXPR_OP" { fail NotFound {} }
+    if name == "||" {
+        if a != b && a != scalar_element(b) && b != scalar_element(a) { fail NotFound {} }
+        result.field.oid = if scalar_element(a) != 0 { a } else { b }
+    } else if a != b || !(name == "=" || name == "<>" || name == "@>" || name == "<@" || name == "&&") { fail NotFound {} }
+    result.op = .ArrayOp(name.clone())
+    result.args = [move left, move right]
+    result
+}

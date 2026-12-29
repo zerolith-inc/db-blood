@@ -1,0 +1,86 @@
+namespace executor
+
+priv fn clear_group(mut e: transactions.Engine, tx: u64, group: keys.Group)
+    fails { transactions.Error, branches.Error } {
+    for entry in e.scan(tx, group.lower, group.upper)? { put(mut e, tx, entry.key, .None)? }
+}
+
+// The access-exclusive table lock covers the heap and its index definitions.
+// Remove name-keyed storage in this transaction so recreation starts empty.
+priv fn drop_table(mut e: transactions.Engine, tx: u64, table: catalog.Table) -> Output
+    fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    let name = table.name
+    if e.work_branch(tx)?.is_some() { fail Diagnostic { code: "0A000" } }
+    if e.get(tx, catalog.referenced(name)?)?.is_some() {
+        let group = catalog.tables()
+        for entry in e.scan(tx, group.lower, group.upper)? {
+            let .Some(data) = entry.value else { fail catalog.Error.Corrupt }
+            if data.is_empty() { continue }
+            if catalog.decode(data)?.reference is .Some(fk) && fk.parent == name { fail Diagnostic { code: "2BP01" } }
+        }
+        put(mut e, tx, catalog.referenced(name)?, .None)?
+    }
+    for item in table_indexes(mut e, tx, table)? {
+        let idx = item.index
+        if item.primary {
+            clear_group(mut e, tx, catalog.primary_group(name)?)?
+            put(mut e, tx, catalog.primary_name(name)?, .None)?
+        } else {
+            clear_group(mut e, tx, catalog.postings(name, idx.name, table.columns[idx.column].kind)?)?
+            if idx.unique { clear_group(mut e, tx, catalog.primary_group(idx.name)?)? }
+            put(mut e, tx, catalog.definition(name, idx.name)?, .None)?
+        }
+        put(mut e, tx, catalog.table_key(idx.name)?, .None)?
+        put(mut e, tx, catalog.relation_oid(idx.name)?, .None)?
+    }
+    if e.get(tx, catalog.authorization_key())?.is_some() {
+        let state = catalog.authorization(locked(mut e, tx, catalog.authorization_key())?)?
+        for item in std.mem.replace(mut state.tables, []) {
+            if item.table != name { state.tables.push(item.clone()) }
+        }
+        for item in std.mem.replace(mut state.grants, []) {
+            if item.schema || item.object != name { state.grants.push(item.clone()) }
+        }
+        store_authorization(mut e, tx, state)?
+    }
+    clear_group(mut e, tx, catalog.heap_group(name)?)?
+    put(mut e, tx, catalog.relation_oid(name)?, .None)?
+    put(mut e, tx, catalog.table_key(name)?, .None)?
+    .Command("DROP TABLE")
+}
+
+// Stage private cleanup before installing the prospective session contents.
+// An aborted unit discards both the edits and its ON COMMIT actions.
+priv fn temporary_commit(mut e: transactions.Engine, tx: u64, now: u64)
+    needs { std.sys.Fs, commit.Events } fails { transactions.Error, branches.Error } {
+    e.start_at(tx, now)?
+    e.use_temporary(tx, true)?
+    let tables = catalog.tables()
+    try {
+        for entry in e.scan(tx, tables.lower, tables.upper)? {
+            let .Some(bytes) = entry.value else { fail catalog.Error.Corrupt }
+            if bytes.is_empty() { continue }
+            let table = catalog.decode(bytes)?
+            let marker = catalog.temporary_action(table.name)?
+            let .Some(action) = e.get(tx, marker)? else { continue }
+            if action == [1] {
+                let _ = drop_table(mut e, tx, table)?
+                put(mut e, tx, marker, .None)?
+            } else {
+                clear_group(mut e, tx, catalog.heap_group(table.name)?)?
+                for item in table_indexes(mut e, tx, table)? {
+                    let idx = item.index
+                    if item.primary { clear_group(mut e, tx, catalog.primary_group(table.name)?)? }
+                    else {
+                        clear_group(mut e, tx, catalog.postings(table.name, idx.name, table.columns[idx.column].kind)?)?
+                        if idx.unique { clear_group(mut e, tx, catalog.primary_group(idx.name)?)? }
+                    }
+                }
+            }
+        }
+    } catch {
+        catalog.Error.Invalid | catalog.Error.Corrupt | Diagnostic { .. } => fail branches.Error.Corrupt,
+        _ => ?,
+    }
+    e.end_statement(tx)?
+}

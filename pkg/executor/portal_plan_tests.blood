@@ -55,3 +55,41 @@ test "ordered portals read all postings and bound writes read just the selected 
         assert s.query_live(mut e, "ROLLBACK")?.state == .Idle
     }
 }
+
+@tag("native")
+test "a joined portal slices the ordered Bind cut once and preserves unmatched rows across Execute" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let setup = s.query_live(mut e, """
+            CREATE TABLE lhs(k int, ref int);
+            CREATE TABLE rhs(k int, label text);
+            INSERT INTO lhs VALUES(1,2),(2,3),(3,NULL),(4,1);
+            INSERT INTO rhs VALUES(2,'a'),(2,'b'),(1,'c'),(NULL,'d');
+            BEGIN
+            """)?
+        assert setup.state is .InTrans
+        let inner = "SELECT l.k AS item,r.label FROM lhs l INNER JOIN rhs r ON r.k=l.ref ORDER BY r.label"
+        let .Rows { fields, rows, .. } = s.query_live(mut e, inner)?.results[0] else { fail NotFound {} }
+        assert fields == [.{ name: "item", oid: 23 }, .{ name: "label", oid: 25 }]
+        assert rows == [[.Some("1"), .Some("a")], [.Some("1"), .Some("b")], [.Some("4"), .Some("c")]]
+        let sql = r"SELECT l.k AS item,r.label FROM lhs l LEFT JOIN rhs r ON r.k=l.ref ORDER BY l.k DESC LIMIT $1 OFFSET $2"
+        let _ = s.parse_live(mut e, sql, [], "joined")?
+        let inputs = BindInputs { count: 2, values: [.{ format: 0, bytes: .Some([50]) }, .{ format: 0, bytes: .Some([49]) }] }
+        let _ = s.resolve_live(mut e, .Some(0), inputs, "joined", "batch")?
+        assert s.query_live(mut e, "INSERT INTO rhs VALUES(3,'late')")?.results == [.Command("INSERT 0 1")]
+        for key in ["3", "2"] {
+            let part = s.execute_live(mut e, 1, "batch")?
+            assert part.suspended
+            assert part.results == [.Rows { fields: fields.clone(), rows: [[.Some(key.clone()), .None]], tag: "SELECT 1", path: .Heap }]
+        }
+        assert s.execute_live(mut e, 1, "batch")?.results == [.Command("SELECT 0")]
+        let excluded = "DELETE FROM lhs WHERE public.lhs.k=1 AND 1=0 RETURNING public.lhs.k"
+        assert s.query_live(mut e, excluded)?.results[0] is .Rows { tag: "DELETE 0", rows: none, .. } && none.is_empty()
+        let removed = "DELETE FROM lhs WHERE public.lhs.k IN (1) RETURNING public.lhs.k"
+        assert s.query_live(mut e, removed)?.results[0] is .Rows { tag: "DELETE 1", rows: keys, .. } && keys == [[.Some("1")]]
+        assert s.query_live(mut e, "ROLLBACK")?.state == .Idle
+    }
+}

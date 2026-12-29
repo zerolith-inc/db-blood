@@ -1,0 +1,61 @@
+namespace executor
+
+@tag("native")
+test "temporary tables are absent from forks and explicit work limits cannot be bypassed" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let sql = "CREATE TEMP TABLE t(k bigint PRIMARY KEY)"
+        let work = e.set_work_budget("agent", .{ rows: .Some(0), write_bytes: .Some(0) })?
+        let limited = Session.for_work(0, work)
+        // TEMP is unsupported for work sessions until durable spend accounting is available.
+        assert limited.query(mut e, 1, sql)?.results == [.Failure(.{ code: "0A000" })]
+        assert e.work_usage(work)?.reserved == cost(0,0) && e.work_usage(work)?.spent == cost(0,0)
+        assert s.query(mut e, 2, sql)?.results == [.Command("CREATE TABLE")]
+        let cut = e.roots(2, false)?[0].cut
+        assert s.query(mut e, 3, "INSERT INTO t VALUES(1)")?.results == [.Command("INSERT 0 1")]
+        assert e.roots(3, false)?[0].cut == cut
+        let fork = e.request(4, .{ principal: "admin" }, "fork", .Fork { branch: 0, at: .Head, name: "copy", ttl: .None })?
+        let peer = Session.new(fork.version)
+        let query = "SELECT * FROM t"
+        assert peer.query(mut e, 5, query)?.results[0] is .Failure(Diagnostic { code: "42P01", .. })
+        let .Rows { rows, .. } = s.query(mut e, 6, query)?.results[0] else { fail NotFound {} }
+        assert rows == [[.Some("1")]]
+        s.disconnect(mut e)?
+        assert s.query(mut e, 7, query)?.results[0] is .Failure(Diagnostic { code: "42P01", .. })
+    }
+}
+
+@tag("native")
+@tag("faults")
+test "a failed mixed commit never recovers temporary definitions or data" {
+    for at in [1u64, 2] {
+        provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+            std.sys.Fs.make_dir_all("data")?
+            {
+                let e = open_engine("data", .Create)?
+                defer transactions.Engine.close(move e)
+                let s = Session.new(0)
+                assert s.query(mut e, 1, "CREATE TABLE saved(k bigint); CREATE TEMP TABLE t(k bigint)")?.results ==
+                    [.Command("CREATE TABLE"), .Command("CREATE TABLE")]
+                assert s.query(mut e, 2, "BEGIN; INSERT INTO t VALUES(7); INSERT INTO saved VALUES(9)")?.results ==
+                    [.Command("BEGIN"), .Command("INSERT 0 1"), .Command("INSERT 0 1")]
+                let _ = std.sim.Disk.run(.Cut { at, before: true })?
+                assert (try { let _ = s.query(mut e, 3, "COMMIT")?; false } catch { commit.Error.Unknown => true, _ => ? })
+                let .Cut { hit, edges } = std.sim.Disk.run(.CutState)? else { fail NotFound {} }
+                assert hit && edges == at
+                assert s.committed_cost() == cost(0,0)
+                s.disconnect(mut e)?
+            }
+            let _ = std.sim.Disk.run(.Cut { at: 0, before: false })?
+            let e = open_engine("data", .Recover)?
+            defer transactions.Engine.close(move e)
+            let s = Session.new(0)
+            assert s.query(mut e, 4, "SELECT * FROM t")?.results[0] is .Failure(Diagnostic { code: "42P01", .. })
+            let .Rows { rows, .. } = s.query(mut e, 5, "SELECT * FROM saved")?.results[0] else { fail NotFound {} }
+            if at == 1 { assert rows.is_empty() } else { assert rows == [[.Some("9")]] }
+        }
+    }
+}

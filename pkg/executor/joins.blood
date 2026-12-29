@@ -1,0 +1,150 @@
+namespace executor
+
+priv fn range_alias(item: parser.Range) -> str {
+    if item.alias.is_empty() { item.table.clone() } else { item.alias.clone() }
+}
+
+priv fn in_range(item: parser.Range, scope: parser.Qualifier) -> bool {
+    if scope.table.is_empty() { return true }
+    if scope.table != range_alias(item) { return false }
+    if scope.schema.is_empty() { return true }
+    item.alias.is_empty() && scope.schema == (if item.schema.is_empty() { "public" } else { item.schema })
+}
+
+priv fn join_column(ranges: [parser.Range], tables: [catalog.Table], field: parser.ColumnRef)
+    -> u64 fails { Diagnostic } {
+    let slot: Option<u64> = .None
+    let visible = false
+    let offset = 0u64
+    for i in 0..ranges.len() {
+        if in_range(ranges[i], field.qualifier) {
+            visible = true
+            for col in 0..tables[i].columns.len() {
+                if tables[i].columns[col].name != field.name { continue }
+                if slot.is_some() { fail Diagnostic { code: "42702", position: field.position } }
+                slot = .Some(offset + col)
+            }
+        }
+        offset += tables[i].columns.len()
+    }
+    slot ?? fail Diagnostic { code: if visible { "42703" } else { "42P01" }, position: field.position }
+}
+
+// Both heaps are read at the same statement (or bound portal) cut. Keep
+// source attribute numbers through aliases and the null-extended right side.
+priv fn join_rows(mut e: transactions.Engine, s: Session, tx: u64, join: parser.Join, names: [str], at: parser.Locations,
+    origins: bool, describe: bool, mut params: Parameters, mut fetch: Fetch) -> Output
+    needs { std.sys.Clock } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    let ranges = [join.left.clone(), join.right.clone()]
+    let permissions: Vec<RowAccess> = []
+    let tables: Vec<catalog.Table> = []
+    let columns: Vec<Field> = []
+    let kinds: Vec<keys.Kind> = []
+    for item in ranges {
+        let name = names[tables.len()]
+        let table = read_schema(mut e, tx, name, catalog.table_key(name)?, item.position)?
+        permissions.push(row_access(mut e, s, table, "select", false, item.schema.is_empty(), item.position)?)
+        let oid = if origins { object_id(mut e, tx, name)? } else { 0u32 }
+        for i in 0..table.columns.len() {
+            let field = table.columns[i]
+            columns.push(.{ name: field.name.clone(), modifier: field_modifier(field), oid: field_oid(field), table_oid: oid,
+                number: if origins { attribute_number(table,i).to_i16() } else { 0 } })
+            kinds.push(field.kind)
+        }
+        tables.push(move table)
+    }
+    if range_alias(join.left) == range_alias(join.right) { fail Diagnostic { code: "42712" } }
+    let a = join_column(ranges, tables, join.lhs)?
+    let b = join_column(ranges, tables, join.rhs)?
+    let width = tables[0].columns.len()
+    if (a < width) == (b < width) { fail Diagnostic { code: "0A000" } }
+    let key_kind = if kinds[a] == kinds[b] { kinds[a] }
+        else if (kinds[a] == .Bigint || kinds[a] == .Int4) && (kinds[b] == .Bigint || kinds[b] == .Int4) { keys.Kind.Bigint }
+        else { fail Diagnostic { code: "0A000", position: join.comparison } }
+    let left_key = std.num.min(a, b)
+    let right_key = std.num.max(a, b) - width
+    let fields: Vec<Field> = []
+    let sources: Vec<u64> = []
+    for i in 0..join.targets.len() {
+        if join.targets[i] is .Column(field) {
+            let pos = join_column(ranges, tables, field)?
+            let result = columns[pos].clone()
+            if !join.aliases[i].is_empty() { result.name = join.aliases[i].clone() }
+            fields.push(move result)
+            sources.push(pos)
+        } else {
+            let first = fields.len()
+            for pos in 0..columns.len() {
+                if join.targets[i] is .AllOf(scope, _) && !in_range(ranges[if pos < width { 0u64 } else { 1u64 }], scope) { continue }
+                fields.push(columns[pos].clone())
+                sources.push(pos)
+            }
+            if first == fields.len() { fail Diagnostic { code: "42P01" } }
+        }
+    }
+    if fields.len() > 1664 { fail Diagnostic { code: "54011" } }
+    let order: Option<u64> = .None
+    if join.order is .Some(field) {
+        if field.qualifier.table.is_empty() { order = output_order(fields, sources, field.name, field.position)? }
+        if order.is_none() { order = .Some(join_column(ranges, tables, field)?) }
+    }
+    let filter = RowFilter.All
+    let system_null: Option<(u64, bool)> = .None
+    if join.predicate is .Some(term) {
+        if system_column(term.column).is_some() && (term.op is .IsNull || term.op is .IsNotNull) {
+            if term.qualifier.table.is_empty() { fail Diagnostic { code: "42703", position: at.filter } }
+            // System attributes are non-null on both heaps. Only null
+            // extension of an unmatched right row can make one null.
+            for i in 0..ranges.len() {
+                if !in_range(ranges[i], term.qualifier) { continue }
+                if system_null.is_some() { fail Diagnostic { code: "42702", position: at.filter } }
+                system_null = .Some((i, term.op is .IsNull))
+            }
+            if system_null.is_none() { fail Diagnostic { code: "42P01", position: at.filter } }
+        } else {
+            let pos = join_column(ranges, tables, .{ qualifier: term.qualifier.clone(), name: term.column.clone(), position: at.filter })?
+            filter = column_filter(pos, kinds[pos], term, at, mut params)?
+        }
+    }
+    let slice = resolve_page(join.page, at, mut params, !describe)?
+    if describe { return .Rows { tag: "", fields, rows: [], path: .Heap } }
+    fetch.sources = move sources
+    if join.excluded || slice.limit == 0 { return take_rows(mut fetch, fields)? }
+    let left = records(mut e, tx, tables[0], .All, .Heap, .Constant, permissions[0])?
+    let right = records(mut e, tx, tables[1], .All, .Heap, .Constant, permissions[1])?
+    let by_key: Map<Vec<u8>, Vec<u64>> = Map.new()
+    let key_columns: Vec<keys.Column> = [.{ kind: key_kind, desc: false }]
+    for i in 0..right.len() {
+        let values = right[i].values
+        if values[right_key] is .Null { continue }
+        let cell = reference_cast(values[right_key],key_kind)?
+        let .Ok(key) = try keys.encode(key_columns, [cell]) else { fail catalog.Error.Corrupt }
+        let matches = by_key.remove(key) ?? []
+        matches.push(i)
+        by_key.insert(key, move matches)
+    }
+    let tuples: Vec<Tuple> = []
+    for row in left {
+        let cell = reference_cast(row.values[left_key],key_kind)?
+        let .Ok(key) = try keys.encode(key_columns, [cell]) else { fail catalog.Error.Corrupt }
+        let matches = by_key.get_cloned(key) ?? []
+        if matches.is_empty() && join.outer { matches.push(right.len()) }
+        for i in matches {
+            if system_null is .Some((side, want_null)) && (side == 1 && i == right.len()) != want_null { continue }
+            let values = row.values.clone()
+            if i == right.len() { for _ in tables[1].columns { values.push(.Null) } }
+            else { for value in right[i].values { values.push(value.clone()) } }
+            if !accepts(filter, values) { continue }
+            if order is .Some(pos) {
+                let .Ok(sort) = try keys.encode([.{ kind: kinds[pos], desc: join.descending }], values.view_of()[pos..pos + 1])
+                    else { fail catalog.Error.Corrupt }
+                tuples.push(.{ key: sort, index: fetch.data.len() })
+            }
+            fetch.data.push(.{ id: row.id, values })
+        }
+    }
+    tuples.sort_by { x, y => x.key.cmp(y.key) }
+    for tuple in tuples { fetch.order.push(tuple.index) }
+    apply_page(mut fetch, slice)
+    take_rows(mut fetch, fields)?
+}

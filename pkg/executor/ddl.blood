@@ -20,9 +20,11 @@ priv fn append_column(mut table: catalog.Table, col: parser.Column) fails { Diag
         if field.primary { primary = true }
     }
     if primary && col.primary { fail Diagnostic { code: "42P16" } }
-    if table.columns.len() >= 1600 { fail Diagnostic { code: "54011" } }
-    table.columns.push(.{ name: col.name.clone(), primary: col.primary, required: col.required,
-        kind: if col.kind is .Text { .TextC } else { .Bigint } })
+    if table.columns.len()+table.dropped.len() >= 1600 { fail Diagnostic { code: "54011" } }
+    table.columns.push(.{ name: col.name.clone(), numeric: col.numeric, primary: col.primary, required: col.required,
+        default_expr: col.default_expr.clone(), generated: col.generated.clone(), identity: col.identity.clone(),
+        serial: col.kind is .Serial, is_name: col.kind is .Name,
+        kind: match col.kind { .Serial | .Int4 => .Int4, .Name | .Text => .TextC, .Boolean => .Boolean, .Varchar(n) => .Varchar(n), .Bytea => .Bytea, .Bigint => .Bigint } })
 }
 
 priv fn allocate_oids(mut e: transactions.Engine, tx: u64, now: u64, count: u64) -> u32
@@ -65,6 +67,26 @@ priv fn primary_candidate(table: str, n: u64) -> str {
     "$prefix$suffix"
 }
 
+// PostgreSQL shortens the longer component first, breaking ties by
+// shortening the column. Clip both byte budgets at character boundaries.
+priv fn constraint_name(table: str, field: str, suffix: str) -> str {
+    let a = table.len()
+    let b = field.len()
+    while a + b + 1 + suffix.len() > 63 {
+        if a > b { a -= 1 } else { b -= 1 }
+    }
+    let left = table[..std.text.floor_char_boundary(table, a)]
+    let right = field[..std.text.floor_char_boundary(field, b)]
+    "${left}_$right$suffix"
+}
+
+priv fn store_index(mut e: transactions.Engine, tx: u64, table: str, index: catalog.Index)
+    fails { catalog.Error, transactions.Error, branches.Error } {
+    let definition: Vec<u8> = []
+    catalog.put_index(mut definition, index)
+    put(mut e, tx, catalog.definition(table, index.name)?, .Some(definition))?
+}
+
 // A new primary index belongs to this branch even when ALTER changes
 // a table inherited from another branch.
 priv fn reserve_table_definition(mut e: transactions.Engine, tx: u64, table: catalog.Table, created: Option<u32>)
@@ -78,46 +100,92 @@ priv fn reserve_table_definition(mut e: transactions.Engine, tx: u64, table: cat
     .Some((branch, owner))
 }
 
-priv fn reserve_primary(mut e: transactions.Engine, tx: u64, table: str, oid: u32, column: u64, owner: Option<(u64, Identity)>)
-    needs { std.sys.Fs, commit.Events } fails { catalog.Error, transactions.Error, branches.Error } {
+priv fn key_tail(table: catalog.Table, first: u64, names: [str]) -> Vec<u64> fails { Diagnostic } {
+    let tail: Vec<u64> = []
+    for name in names {
+        let pos = column(table, name, 0)?
+        if pos == first || tail.contains(pos) { fail Diagnostic { code: "42701" } }
+        tail.push(pos)
+    }
+    tail
+}
+
+priv fn key_label(table: catalog.Table, first: u64, tail: [u64]) -> str {
+    let label = table.columns[first].name.clone()
+    for pos in tail { label = "${label}_${table.columns[pos].name}" }
+    label
+}
+
+priv fn reserve_constraint(mut e: transactions.Engine, tx: u64, table: catalog.Table, oid: u32, column: u64,
+    owner: Option<(u64, Identity)>, constraint_oid: u32, explicit: str = "", unique: Option<catalog.Index> = .None)
+    needs { commit.Events, std.sys.Fs } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    let field = table.columns[column]
+    let primary = unique.is_none()
+    let label = if unique is .Some(idx) { key_label(table, column, idx.tail) } else { field.name.clone() }
+    let (space, owner_name) = relation_parts(table.name)
     let n = 0u64
-    loop {
-        let name = primary_candidate(table, n)
-        // Skip busy names without inspecting another transaction's edits.
-        let key = catalog.table_key(name)?
-        if !e.relation_exists(tx, key)? && e.lock(tx, key, .Skip)? is .Locked(.None) {
-            if owner is .Some((branch, id)) {
-                e.record_catalog(tx, index_record(.{ branch, oid }, name, id, column, true).len())?
+    let name = loop {
+        if !explicit.is_empty() {
+            // A supplied name must either win the exact reservation or fail.
+            let index = relation_name(space, explicit)
+            lock_name(mut e, tx, catalog.table_key(index)?, false)?
+            let used: Set<str> = Set.new()
+            for col in table.columns {
+                if col.required && not_null_name(owner_name, col.name, mut used) == explicit { fail Diagnostic { code: "42710" } }
             }
-            stage_reservation(mut e, tx, move key, name, oid)?
-            put(mut e, tx, catalog.primary_name(table)?, .Some(std.bytes.of_str(name)))?
-            return
+            break index
         }
+        let local = if primary { primary_candidate(owner_name, n) }
+            else { constraint_name(owner_name, label, if n == 0 { "_key" } else { "_key$n" }) }
+        let candidate = relation_name(space, local)
+        // Skip busy generated names without inspecting another transaction's edits.
+        let key = catalog.table_key(candidate)?
+        if !e.relation_exists(tx, key)? && e.lock(tx, key, .Skip)? is .Locked(.None) { break candidate }
         n += 1
+    }
+    if table.reference is .Some(fk) && fk.name == local_name(name) { fail Diagnostic { code: "42710" } }
+    if owner is .Some((branch, id)) {
+        e.record_catalog(tx, index_record(.{ branch, oid }, name, id, column, primary, !primary).len())?
+    }
+    stage_reservation(mut e, tx, catalog.table_key(name)?, name, oid)?
+    if primary {
+        put(mut e, tx, catalog.primary_name(table.name)?, .Some(std.bytes.of_str(name)))?
+    } else {
+        let .Some(idx) = unique.clone() else { fail catalog.Error.Invalid }
+        idx.name = name
+        idx.constraint_oid = constraint_oid
+        store_index(mut e, tx, table.name, idx)?
     }
 }
 
 // PostgreSQL's DDL relation lookup has no parser cursor position.
 priv fn relation_position(stmt: parser.Statement, at: parser.Locations) -> i32 {
-    if stmt is .Index { .. } || stmt is .Add { .. } { 0 } else { at.relation }
+    if stmt is .Index { .. } || stmt is .Add { .. } || stmt is .AlterColumn { .. } || stmt is .AddReference { .. } { 0 } else { at.relation }
 }
 
-priv fn resolve_relation(stmt: parser.Statement, at: parser.Locations) -> (str, locks.Mode) fails { Diagnostic } {
-    let (name, mode): (str, locks.Mode) = match stmt {
-        .Select { table, .. } => (table.clone(), .TableAccessShare),
-        .Create { table, .. } => (table.clone(), .TableAccessExclusive),
-        .Add { table, .. } => (table.clone(), .TableAccessExclusive),
-        .Index { table, .. } => (table.clone(), .TableShare),
-        .Insert { table, .. } => (table.clone(), .TableRowExclusive),
-        .Update { table, .. } => (table.clone(), .TableRowExclusive),
-        .Delete { table, .. } => (table.clone(), .TableRowExclusive),
+priv fn resolve_relation(stmt: parser.Statement) -> (str, str, locks.Mode) fails { Diagnostic } {
+    let (schema, name, mode): (str, str, locks.Mode) = match stmt {
+        .Select { table, schema, .. } => (schema.clone(), table.clone(), .TableAccessShare),
+        .Create { table, schema, .. } => (schema.clone(), table.clone(), .TableAccessExclusive),
+        .AddReference { table, schema, .. } => (schema.clone(), table.clone(), .TableShareRowExclusive),
+        .Add { table, schema, .. } | .AlterColumn { table, schema, .. } | .DropTable { table, schema, .. } => (schema.clone(), table.clone(), .TableAccessExclusive),
+        .Index { table, schema, .. } => (schema.clone(), table.clone(), .TableShare),
+        .Insert { table, schema, .. } => (schema.clone(), table.clone(), .TableRowExclusive),
+        .Update { table, schema, .. } => (schema.clone(), table.clone(), .TableRowExclusive),
+        .Delete { table, schema, .. } => (schema.clone(), table.clone(), .TableRowExclusive),
         _ => fail Diagnostic { code: "0A000" },
     }
-    // CREATE targets the default creation schema (public). Unqualified
-    // references search pg_catalog first. Never bind an unsupported
-    // system object to a same-named user table.
+    (schema.clone(), relation_name(schema, name), mode)
+}
+
+// After the temporary namespace, pg_catalog precedes public.
+priv fn check_system_relation(name: str, stmt: parser.Statement, at: parser.Locations) fails { Diagnostic } {
     if !(stmt is .Create { .. }) {
         if catalog.system_relation(name) is .Some(system) {
+            if stmt is .DropTable { .. } {
+                if system is .Index || system is .ReadOnlyView { fail Diagnostic { code: "42809" } }
+                fail Diagnostic { code: "42501" }
+            }
             if system is .Index { fail Diagnostic { code: "42809", position: at.relation } }
             if system is .ReadOnlyView && (stmt is .Delete { .. } || stmt is .Insert { .. }) {
                 fail Diagnostic { code: "55000" }
@@ -125,7 +193,6 @@ priv fn resolve_relation(stmt: parser.Statement, at: parser.Locations) -> (str, 
             fail Diagnostic { code: "0A000" }
         }
     }
-    (name, mode)
 }
 
 priv fn read_schema(mut e: transactions.Engine, tx: u64, name: str, key: Vec<u8>, position: i32)
@@ -139,8 +206,10 @@ priv fn read_schema(mut e: transactions.Engine, tx: u64, name: str, key: Vec<u8>
 
 // Tables and indexes share a namespace. Check only the relations
 // actually opened by this session, after acquiring the DDL lock.
-priv fn in_use(s: Session, name: str) -> bool {
+priv fn in_use(s: Session, name: str, temporary: bool) -> bool {
     for portal in s.portals.values_view() {
+        if portal.temporary != temporary { continue }
+        if portal.binding is .Reads(names) && names.contains(name) { return true }
         if portal.binding is .Scan { table, path } {
             if table == name || (path is .Index(index) && index == name) { return true }
         }
@@ -148,136 +217,454 @@ priv fn in_use(s: Session, name: str) -> bool {
     false
 }
 
-priv fn execute_one(mut e: transactions.Engine, s: Session, now: u64, stmt: parser.Statement, at: parser.Locations, path: Option<Path>, phase: Phase, portal: str, mut binding: Binding, mut params: Parameters, mut fetch: Fetch, mut command_started: bool)
+priv fn execute_one(mut e: transactions.Engine, s: Session, now: u64, stmt: parser.Statement, at: parser.Locations, path: Option<Path>, phase: Phase, portal: str, mut binding: Binding, mut temporary: bool, mut params: Parameters, mut fetch: Fetch, mut command_started: bool, mut refs: References, mut results: Vec<Output>)
     -> Option<Output>
     needs { Pglz, std.sys.Fs, std.sys.Clock, commit.Events }
     fails { Diagnostic, catalog.Error, transactions.Error, branches.Error, commit.Error, std.sys.IoError } {
     let tx = s.tx
+    if stmt is .JoinRows(join) {
+        let names: Vec<str> = []
+        if phase == .Execute {
+            let .Reads(bound) = binding else { fail Diagnostic { code: "0A000" } }
+            names = bound.clone()
+            e.start_portal_at(tx, now, portal)?
+        } else {
+            let keys: Vec<Vec<u8>> = []
+            for item in [join.left.clone(), join.right.clone()] {
+                let name = relation_name(item.schema, item.table)
+                if item.schema.is_empty() && setting(s, "search_path").is_some() {
+                    name = path_relation(mut e, s, name, false, item.position)?
+                }
+                let key = catalog.table_key(name)?
+                if item.schema.is_empty() && (e.temporary_exists(tx, key)? || catalog.system_relation(name).is_some()) {
+                    fail Diagnostic { code: "0A000" }
+                }
+                names.push(name)
+                keys.push(key)
+            }
+            if !e.read_relations(tx, keys)? { return .None }
+            if phase is .Bind(_) { binding = .Reads(names.clone()) }
+            e.start_at(tx, now)?
+        }
+        let result = join_rows(mut e, s, tx, join, names, at, s.origins, analyzing(phase), mut params, mut fetch)?
+        if phase is .Bind(_) { e.hold_portal(tx, portal)? } else { e.end_statement(tx)? }
+        return .Some(result)
+    }
+    if stmt is .Catalog(query) {
+        let .Some(sources) = read_sources(mut e, s, query, phase, mut binding)? else { return .None }
+        if phase == .Execute { e.start_portal_at(tx, now, portal)? } else { e.start_at(tx, now)? }
+        let result = catalog_query(mut e, s, query, sources, analyzing(phase), mut params, mut fetch)?
+        if phase is .Bind(_) { e.hold_portal(tx, portal)? } else { e.end_statement(tx)? }
+        return .Some(result)
+    }
     if stmt is .ObjectIds(_) || stmt is .ConnectionValues(_) {
         if phase == .Execute { e.start_portal_at(tx, now, portal)? } else { e.start_at(tx, now)? }
         let result = match stmt {
-            .ObjectIds(refs) => object_ids(mut e, tx, refs, analyzing(phase), fetch.formats)?,
+            .ObjectIds(objects) => object_ids(mut e, tx, objects, analyzing(phase), fetch.formats)?,
             .ConnectionValues(targets) => connection_row(s, targets, analyzing(phase), fetch.formats)?,
             _ => fail catalog.Error.Corrupt,
         }
         if phase is .Bind(_) { e.hold_portal(tx, portal)? } else { e.end_statement(tx)? }
         return .Some(result)
     }
-    let (name, mode) = resolve_relation(stmt, at)?
+    let (space, name, mode) = resolve_relation(stmt)?
+    if at.update_lock.is_some() { mode = .TableRowShare }
+    if space.is_empty() && setting(s, "search_path").is_some() && !(stmt is .Create { temporary: true, .. }) {
+        if phase == .Execute && binding is .Scan { table, .. } { name = table.clone() }
+        else { name = path_relation(mut e, s, name, stmt is .Create { .. }, at.relation)? }
+        if name.contains(".") { let (schema, _) = relation_parts(name); space = schema }
+    }
     let key = catalog.table_key(name)?
+    // Executing a portal keeps the namespace chosen at Bind even if a
+    // later statement has created a temporary table with the same name.
+    if stmt is .Create { temporary: local, .. } {
+        if local && !space.is_empty() { fail Diagnostic { code: "42P16" } }
+        temporary = local
+        if local && s.work.is_some() { fail Diagnostic { code: "0A000" } }
+    } else if phase != .Execute || stmt is .AddReference { .. } || stmt is .Add { .. } || stmt is .AlterColumn { .. } || stmt is .DropTable { .. } || stmt is .Index { .. } {
+        temporary = space.is_empty() && e.temporary_exists(tx, key)?
+    }
+    // Shared locking scans currently require a predicate or a row limit.
+    if !temporary && at.update_lock.is_some() && stmt is .Select { predicate: .None, page, .. } && page.limit.is_none() {
+        fail Diagnostic { code: "0A000" }
+    }
+    if !temporary && space.is_empty() { check_system_relation(name, stmt, at)? }
+    if space == "pg_catalog" && stmt is .DropTable { table, .. } { check_system_relation(table, stmt, at)? }
+    e.use_temporary(tx, temporary)?
     // Bind already acquired the SELECT relation lock. Avoid a live
     // catalog lookup or a new snapshot while executing that same plan.
     if phase == .Execute && stmt is .Select { .. } {
-        e.start_portal_at(tx, now, portal)?
+        if at.update_lock.is_none() || !e.resume_write(tx)? { e.start_portal_at(tx, now, portal)? }
     } else if !e.resume_write(tx)? {
         // New tables have no public relation to lock. Competing creators
         // serialize on the namespace entry inside the statement instead.
-        if !(stmt is .Create { .. }) {
-            if !e.relation_exists(tx, key)? { fail Diagnostic { code: "42P01", position: relation_position(stmt, at) } }
+        let reference: Option<parser.Reference> = match stmt {
+            .Create { reference, .. } => reference.clone(),
+            .AddReference { rule, .. } => .Some(rule.clone()),
+            _ => .None,
+        }
+        if stmt is .Create { view: .Some(view), .. } {
+            let source = view_source(mut e,s,view)?
+            if !e.relation(tx,catalog.table_key(source)?,.TableAccessShare)? { return .None }
+        } else if reference is .Some(rule) {
+            let parent = catalog.table_key(reference_owner(mut e, s, rule)?)?
+            if temporary || s.work.is_some() || (rule.parent_schema.is_empty() && e.temporary_exists(tx, parent)?) {
+                fail Diagnostic { code: "0A000" }
+            }
+            let child: Option<Vec<u8>> = if stmt is .Create { .. } { .None } else { .Some(key.clone()) }
+            if !e.reference_relations(tx, child, parent)? { return .None }
+        } else if !(stmt is .Create { .. }) {
+            if !e.relation_exists(tx, key)? {
+                if stmt is .DropTable { missing_ok, .. } {
+                    e.cancel_relation(tx, key, mode)?
+                    if missing_ok { return .Some(.Command(if stmt is .DropTable { view: true, .. } { "DROP VIEW" } else { "DROP TABLE" })) }
+                    if space != "" && space != "public" && space != "pg_catalog" && space != "information_schema" &&
+                        !e.relation_exists(tx, catalog.schema_key(space)?)? { fail Diagnostic { code: "3F000" } }
+                }
+                fail Diagnostic { code: "42P01", position: relation_position(stmt, at) }
+            }
             if !e.relation(tx, key, mode)? { return .None }
         }
         e.start_at(tx, now)?
     }
-    if (stmt is .Add { .. } || stmt is .Index { .. }) && in_use(s, name) { fail Diagnostic { code: "55006" } }
-    let output = dispatch(mut e, s, now, name, key, stmt, at, path, phase, mut binding, mut params, mut fetch, mut command_started)?
+    if stmt is .Create { missing_ok, .. } {
+        if !schema_exists(mut e, tx, space)? { fail Diagnostic { code: "3F000", position: at.relation } }
+        if missing_ok && e.get(tx, key)?.is_some() {
+            e.end_statement(tx)?
+            if permits_notice(s) { results.push(.Warning(.RelationExists)) }
+            return .Some(.Command("CREATE TABLE"))
+        }
+    }
+    if (stmt is .Add { .. } || stmt is .AlterColumn { .. } || stmt is .AddReference { .. } || stmt is .Index { .. } || stmt is .DropTable { .. }) && in_use(s, name, temporary) { fail Diagnostic { code: "55006" } }
+    let output = try {
+        dispatch(mut e, s, now, name, key, stmt, at, temporary, path, phase, mut binding, mut params, mut fetch, mut command_started, mut refs)?
+    } catch {
+        Diagnostic { code, schema, table, column, datatype, constraint, position } => {
+            if schema == "public" && code != "23503" && code != "23001" {
+                let (owner, relation) = relation_parts(table)
+                table = relation
+                schema = owner
+                if !constraint.is_empty() { constraint = local_name(constraint) }
+            }
+            if temporary && schema == "public" {
+                let .Some(ns) = temporary_namespace(mut e, tx)? else { fail catalog.Error.Corrupt }
+                schema = "pg_temp_$ns"
+            }
+            fail Diagnostic { code, schema, table, column, datatype, constraint, position }
+        },
+        _ => ?,
+    }
+    // Like PostgreSQL AFTER ROW triggers, process references only after
+    // the statement has checked all immediate uniqueness constraints.
+    for (owner, index) in refs.unique { check_unique(mut e,tx,owner,index)? }
+    for check in refs.immediate { require_parent(mut e, tx, check.child, check.fk, check.value)? }
     if phase is .Bind(_) && stmt is .Select { .. } { e.hold_portal(tx, portal)? }
     else { e.end_statement(tx)? }
     .Some(output)
 }
 
-priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, key: Vec<u8>, stmt: parser.Statement, at: parser.Locations, path: Option<Path>, phase: Phase, mut binding: Binding, mut params: Parameters, mut fetch: Fetch, mut command_started: bool)
+priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, key: Vec<u8>, stmt: parser.Statement, at: parser.Locations, temporary: bool, path: Option<Path>, phase: Phase, mut binding: Binding, mut params: Parameters, mut fetch: Fetch, mut command_started: bool, mut refs: References)
     -> Output
     needs { Pglz, std.sys.Fs, std.sys.Clock, commit.Events }
     fails { Diagnostic, catalog.Error, transactions.Error, branches.Error, commit.Error, std.sys.IoError } {
     let tx = s.tx
     let origins = s.origins
-    if stmt is .Create { columns, .. } {
+    params.role = current_user(s)
+    if stmt is .Create { columns, constraints, reference, rules, on_commit, .. } {
+        if !temporary && on_commit != "ONCOMMIT_NOOP" { fail Diagnostic { code: "42P16" } }
+        if on_commit == "ONCOMMIT_DROP" || on_commit == "ONCOMMIT_DELETE_ROWS" {
+            put(mut e, tx, catalog.temporary_action(name)?, .Some([if on_commit == "ONCOMMIT_DROP" { 1 } else { 0 }]))?
+        }
+        if !temporary && current_user(s) != login_name(s) {
+            let state = catalog.authorization(locked(mut e, tx, catalog.authorization_key())?)?
+            let (space, _) = relation_parts(name)
+            if !catalog.allowed(state, current_user(s), true, space, "create") { fail Diagnostic { code: "42501" } }
+            state.tables.push(.{ table: name.clone(), owner: current_user(s) })
+            store_authorization(mut e, tx, state)?
+        }
         let definition = catalog.Table { name: name.clone(), columns: [], indexes: [] }
+        if stmt is .Create { view: .Some(view), .. } {
+            define_view(mut e,s,mut definition,view)?
+        }
         let primary: Option<u64> = .None
         for i in 0..columns.len() {
             if !columns[i].primary { continue }
             if primary.is_some() { fail Diagnostic { code: "42P16", position: at.primary } }
             primary = .Some(i)
         }
+        let table_primary: Option<parser.TableKey> = .None
+        for rule in constraints {
+            if !rule.primary { continue }
+            if primary.is_some() || table_primary.is_some() { fail Diagnostic { code: "42P16", position: at.primary } }
+            table_primary = .Some(rule.clone())
+        }
         for col in columns { append_column(mut definition, col)? }
+        // Resolve after all columns, including forward references. A primary
+        // key subsumes UNIQUE on the same column regardless of source order.
+        if table_primary is .Some(rule) {
+            let i = column(definition, rule.column, rule.position)?
+            definition.primary_tail = key_tail(definition, i, rule.tail)?
+            for pos in definition.primary_tail { definition.columns[pos].required = true }
+            definition.columns[i].primary = true
+            definition.columns[i].required = true
+            primary = .Some(i)
+        }
+        for field in definition.columns {
+            if field.serial && (temporary || !field.primary) { fail Diagnostic { code: "0A000" } }
+        }
+        let uniques: Vec<catalog.Index> = []
+        for rule in constraints {
+            if rule.primary { continue }
+            let i = column(definition, rule.column, rule.position)?
+            let tail = key_tail(definition, i, rule.tail)?
+            if rule.deferrable && temporary { fail Diagnostic { code: "0A000" } }
+            let idx = catalog.Index { name: rule.name.clone(), column: i, tail, unique: true, nulls_equal: rule.nulls_equal,
+                deferrable: rule.deferrable, deferred: rule.deferred }
+            if (primary != .Some(i) || definition.primary_tail != idx.tail) && !uniques.contains(idx) { uniques.push(idx) }
+        }
+        if e.work_branch(tx)?.is_some() {
+            if !definition.primary_tail.is_empty() { fail Diagnostic { code: "0A000" } }
+            for idx in uniques { if !idx.tail.is_empty() || idx.nulls_equal || idx.deferrable { fail Diagnostic { code: "0A000" } } }
+        }
         if e.get(tx, key)?.is_some() { fail Diagnostic { code: "42P07" } }
-        let oid = allocate_oids(mut e, tx, now, if primary.is_some() { 2 } else { 1 })?
+        // Reserve one durable range, with relation IDs before the constraints.
+        let new_namespace = temporary && temporary_namespace(mut e, tx)?.is_none()
+        let relations = uniques.len() + if primary.is_some() { 2u64 } else { 1u64 }
+        let count = relations + (relations - 1) + rules.len()
+        if reference.is_some() { count += 1 }
+        for col in definition.columns { if col.required { count += 1 } }
+        if new_namespace { count += 1 }
+        let oid = allocate_oids(mut e, tx, now, count)?
+        if new_namespace {
+            let data: Vec<u8> = []
+            data.push_u32_be(oid)
+            put(mut e, tx, catalog.temporary_namespace(), .Some(data))?
+            oid += 1
+        }
+        let offset = relations.to_u32()
+        for i in 0..definition.columns.len() {
+            if definition.columns[i].required {
+                definition.columns[i].not_null_oid = oid + offset
+                offset += 1
+            }
+        }
+        for rule in rules {
+            add_check(mut definition, rule, oid + offset)?
+            offset += 1
+        }
+        validate_expressions(definition)?
+        if reference is .Some(rule) {
+            add_reference(mut e, s, oid + offset, mut definition, rule, false)?
+            offset += 1
+        }
+        if primary is .Some(i) {
+            definition.columns[i].primary_oid = oid + offset
+            offset += 1
+        }
         lock_name(mut e, tx, key, true)?
+        if !temporary && e.get(tx,catalog.domain_key(name)?)?.is_some() { fail Diagnostic { code: "42710" } }
         let owner = reserve_table_definition(mut e, tx, definition, .Some(oid))?
         stage_reservation(mut e, tx, key.clone(), name, oid)?
-        if primary is .Some(i) { reserve_primary(mut e, tx, name, oid + 1, i, owner)? }
+        let index_oid = oid
+        if primary is .Some(i) {
+            index_oid += 1
+            let explicit = if table_primary is .Some(rule) { rule.name.clone() } else { columns[i].primary_name.clone() }
+            reserve_constraint(mut e, tx, definition, index_oid, i, owner, definition.columns[i].primary_oid, explicit)?
+        }
+        for idx in uniques {
+            index_oid += 1
+            reserve_constraint(mut e, tx, definition, index_oid, idx.column, owner, oid + offset, idx.name, .Some(idx.clone()))?
+            offset += 1
+        }
         put(mut e, tx, key, .Some(catalog.encode(definition)?))?
-        return .Command("CREATE TABLE")
+        return .Command(if definition.view.is_empty() { "CREATE TABLE" } else { "CREATE VIEW" })
     }
     let schema = read_schema(mut e, tx, name, key, relation_position(stmt, at))?
+    if stmt is .DropTable { view, .. } {
+        if view == schema.view.is_empty() { fail Diagnostic { code: "42809" } }
+    } else if !schema.view.is_empty() && (!(stmt is .Select { .. }) || at.update_lock.is_some()) { fail Diagnostic { code: "0A000" } }
+    let (action, select, unqualified, update) = match stmt {
+        .Select { schema: space, .. } => ("select", false, space.is_empty(), at.update_lock.is_some()),
+        .Insert { schema: space, returning, conflict, .. } => ("insert", !returning.is_empty() || conflict.is_some(), space.is_empty(),
+            conflict is .Some(clause) && !clause.assignments.is_empty()),
+        .Update { schema: space, returning, predicate, source, .. } => ("update", source.is_some() || !returning.is_empty() || predicate.is_some(), space.is_empty(), false),
+        .Delete { schema: space, returning, predicate, source, .. } => ("delete", source.is_some() || !returning.is_empty() || predicate.is_some(), space.is_empty(), false),
+        _ => ("owner", false, false, false),
+    }
+    let access = row_access(mut e, s, schema, action, select, unqualified, at.relation, update)?
+    if stmt is .DropTable { .. } || stmt is .AlterColumn { .. } {
+        if !temporary {
+            for event in s.settings.refs.pending {
+                let owner = match event { .Child { table, .. } | .Unique { table, .. } => table.clone(), .Parent { parent, .. } => parent.clone() }
+                if owner == schema.name { fail Diagnostic { code: "55006" } }
+            }
+        }
+        if stmt is .AlterColumn { field, action, .. } {
+            if !temporary && (action is .Drop(_) || action is .Type(_, _)) {
+                let slot = attribute_number(schema, column(schema,field,0)?)
+                check_views(mut e,tx,schema,.Some(slot),action is .Drop(true),action is .Type(_,_))?
+            }
+            alter_column(mut e, tx, now, mut schema, field, action)?
+            return .Command("ALTER TABLE")
+        }
+        if temporary { put(mut e, tx, catalog.temporary_action(name)?, .None)? }
+        if !temporary && schema.view.is_empty() { check_views(mut e, tx, schema, .None, false, false)? }
+        let result = drop_table(mut e, tx, schema)?
+        if !schema.view.is_empty() { return .Command("DROP VIEW") }
+        return result
+    }
+    let joined: Option<WriteJoin> = .None
+    let from: Option<std.json.Value> = match stmt {
+        .Update { source, .. } | .Delete { source, .. } => source,
+        _ => .None,
+    }
+    if from is .Some(node) {
+        if temporary { fail Diagnostic { code: "0A000" } }
+        let source = write_join(mut e, s, node, schema, analyzing(phase), mut params)?
+        let targets = match stmt {
+            .Update { returning, .. } | .Delete { returning, .. } => returning,
+            _ => fail Diagnostic { code: "XX000" },
+        }
+        let oid = if origins { object_id(mut e, tx, schema.name)? } else { 0u32 }
+        join_returning(mut source, schema, oid, targets)?
+        if analyzing(phase) {
+            if stmt is .Update { column: field, value, .. } {
+                let _ = resolve_assignment(schema, .Some(.{ column: field.clone(), value: value.clone() }), at, mut params)?
+            }
+            if source.fields.is_empty() { return .Empty }
+            return .Rows { fields: move source.fields, rows: [], tag: "", path: .Heap }
+        }
+        joined = .Some(move source)
+    } else { check_qualifiers(schema, stmt, at, temporary)? }
+    let selected: Option<(Vec<Vec<parser.Literal>>, parser.Locations)> = .None
+    if stmt is .Insert { source: .Some(query), targets, .. } {
+        if temporary { fail Diagnostic { code: "0A000" } }
+        let positions = at.clone()
+        let rows = insert_select(mut e, s, query, schema, targets, analyzing(phase), mut params, mut positions)?
+        selected = .Some((move rows, move positions))
+    }
     if analyzing(phase) {
         let (filter, projection) = resolve_operands(schema, stmt, at, phase, mut params)?
         if phase is .Bind(_) && s.target is .Live(_) {
-            binding = bind_plan(mut e, tx, schema, stmt, filter, mut params.history)?
+            binding = bind_plan(mut e, tx, schema, stmt, filter, mut params)?
+            if projection.width != 0 && !(stmt is .Select { .. }) {
+                fetch.bound_returning = .Some(projection.clone())
+            }
         }
         if projection.width > std.i16.MAX.to_u64() { return wide_returning(schema, projection) }
+        if stmt is .Select { count: true, .. } { return .Rows { fields: count_fields(at.count_name), rows: [], tag: "", path: .Heap } }
         if stmt is .Select { .. } || projection.width != 0 {
-            return .Rows { fields: row_fields(schema, if origins { object_id(mut e, tx, schema.name)? } else { 0u32 }, projection.sources), rows: [], tag: "", path: .Heap }
+            let targets = if stmt is .Select { targets, .. } { targets.clone() } else { [] }
+            return .Rows { fields: row_fields(schema, if origins { object_id(mut e, tx, schema.name)? } else { 0u32 }, projection.sources, targets), rows: [], tag: "", path: .Heap }
         }
         return .Empty
     }
-    // ADD COLUMN is the only supported change to an existing row type.
+    // ADD COLUMN can change the width of a bound row type.
     // Writes still maintain the indexes visible at execution.
     if binding is .Insert(width) && width != schema.columns.len() { fail Diagnostic { code: "42804" } }
     let plan: Plan = match binding {
         .Scan { path: selected, .. } => .{ path: selected.clone(), writes: [] },
         .NoRows => {
-            if stmt is .Update { .. } { return .Command("UPDATE 0") }
-            if stmt is .Delete { .. } { return .Command("DELETE 0") }
-            let .Select { targets, .. } = stmt else { fail catalog.Error.Corrupt }
-            let projection = result_sources(schema, targets, true)?
+            if stmt is .Select { targets, predicate, order, descending, page, count, .. } {
+                return select_rows(mut e, tx, schema, access, targets, predicate, true, order, descending, page, count,
+                    .Heap, at, origins, mut params, mut fetch)?
+            }
+            let command = if stmt is .Update { .. } { "UPDATE" } else { "DELETE" }
+            let .Some(projection) = fetch.bound_returning else { return .Command("$command 0") }
+            if projection.width > std.i16.MAX.to_u64() { fail Diagnostic { code: "XX000" } }
+            fetch.command = command
             return take_rows(mut fetch, row_fields(schema, if origins { object_id(mut e, tx, name)? } else { 0u32 }, projection.sources))?
         },
         _ => plan_statement(mut e, tx, schema, stmt, path, binding)?,
     }
     match stmt {
+        .AddReference { rule, .. } => {
+            let oid = allocate_oids(mut e, tx, now, 1)?
+            add_reference(mut e, s, oid, mut schema, rule, true)?
+            put(mut e, tx, key, .Some(catalog.encode(schema)?))?
+            .Command("ALTER TABLE")
+        },
         .Add { column: col, .. } => {
             append_column(mut schema, col)?
-            if col.required && !records(mut e, tx, schema, .All, .Heap, .Constant, s.until)?.is_empty() {
+            validate_expressions(schema)?
+            if !col.default_expr.is_empty() { populate_default(mut e, tx, schema)? }
+            if col.required && col.default_expr.is_empty() && !records(mut e, tx, schema, .All, .Heap)?.is_empty() {
                 fail Diagnostic { code: "23502", schema: "public", table: name.clone(), column: col.name.clone() }
             }
             let owner = reserve_table_definition(mut e, tx, schema, .None)?
-            if col.primary {
-                let oid = allocate_oids(mut e, tx, now, 1)?
-                reserve_primary(mut e, tx, name, oid, schema.columns.len() - 1, owner)?
+            if col.required {
+                let pos = schema.columns.len() - 1
+                let oid = allocate_oids(mut e, tx, now, if col.primary { 3 } else { 1 })?
+                schema.columns[pos].not_null_oid = if col.primary { oid + 1 } else { oid }
+                if col.primary {
+                    schema.columns[pos].primary_oid = oid + 2
+                    reserve_constraint(mut e, tx, schema, oid, pos, owner, oid + 2)?
+                }
             }
             put(mut e, tx, key, .Some(catalog.encode(schema)?))?
             .Command("ALTER TABLE")
         },
-        .Index { name: idx_name, column: field, .. } => {
+        .Index { name: index, lower, tail, include, predicate, column: field, pattern, unique, .. } => {
+            let (space, _) = relation_parts(schema.name)
+            let idx_name = relation_name(space, index)
             if system_column(field) is .Some(kind) {
                 // xid and cid lack a default B-tree operator class.
                 fail Diagnostic { code: if system_sortable(kind) { "0A000" } else { "42704" } }
             }
-            let idx = catalog.Index { name: idx_name.clone(), column: column(schema, field, 0)? }
+            let first = column(schema, field, 0)?
+            let idx = catalog.Index { name: idx_name.clone(), column: first, unique, pattern: pattern.clone(),
+                lower, tail: key_tail(schema,first,tail)?, include: key_tail(schema,first,include)?, predicate: predicate.clone() }
+            if lower && field_oid(schema.columns[first]) != 25 && field_oid(schema.columns[first]) != 1043 { fail Diagnostic { code: "42883" } }
+            for pos in idx.include { if idx.tail.contains(pos) { fail Diagnostic { code: "42P17" } } }
+            if !predicate.is_empty() {
+                let expr = bind_predicate(schema, "", "", predicate)?
+                let _ = deparse_value(schema,expr) ?? fail Diagnostic { code: "0A000" }
+            }
+            if e.work_branch(tx)?.is_some() && (lower || !tail.is_empty() || !include.is_empty() || !predicate.is_empty()) {
+                fail Diagnostic { code: "0A000" }
+            }
+            if !pattern.is_empty() && schema.columns[idx.column].kind != .TextC && !(schema.columns[idx.column].kind is .Varchar(_)) { fail Diagnostic { code: "42804" } }
             let oid = allocate_oids(mut e, tx, now, 1)?
             let index_key = catalog.table_key(idx_name)?
             lock_name(mut e, tx, index_key, false)?
             if e.work_branch(tx)? is .Some(branch) {
                 let owner = relation_identity(mut e, tx, name)?
-                e.record_catalog(tx, index_record(.{ branch, oid }, idx_name, owner, idx.column, false).len())?
+                e.record_catalog(tx, index_record(.{ branch, oid }, idx_name, owner, idx.column, false, unique, pattern).len())?
             }
             stage_reservation(mut e, tx, move index_key, idx_name, oid)?
-            let data = records(mut e, tx, schema, .All, .Heap, .Constant, s.until)?
-            for row in data { check_time(s.until)?; post(mut e, tx, schema, idx, row, true)? }
-            let data_key = catalog.definition(name, idx_name)?
-            let definition: Vec<u8> = []
-            definition.push_u64_be(idx.column)
-            put(mut e, tx, data_key, .Some(definition))?
+            let data = records(mut e, tx, schema, .All, .Heap)?
+            let size = RelationSize {}
+            let leaves = RelationSize {}
+            let indexes: Vec<WriteIndex> = [.{ oid, index: idx.clone(), primary: false }]
+            for row in data {
+                check_time(e.deadline())?
+                index_row(mut e, tx, schema, indexes, row, true, .None)?
+                add_heap_tuple(mut size, row.values)?
+                if index_member(schema,idx,row)? {
+                    let values = key_values(row.values,idx.column,idx.tail)
+                    values[0] = index_value(idx,row)
+                    for pos in idx.include { values.push(row.values[pos].clone()) }
+                    pack_tuple(mut leaves, values, true)?
+                }
+            }
+            save_index_size(mut e, tx, oid, leaves)?
+            store_index(mut e, tx, name, idx)?
+            if size.tuples != 0 { record_size(mut e, s, now, schema, key, size)? }
             .Command("CREATE INDEX")
         },
-        .Select { targets, predicate, order, .. } =>
-            select_rows(mut e, tx, schema, targets, predicate, order, plan.path, at, origins, mut params, mut fetch, s.until)?,
-        .Insert { rows, returning, .. } => insert_rows(mut e, tx, schema, plan.writes, rows, returning,
-            at, origins, mut params, mut fetch, mut command_started, s.until)?,
-        .Update { column: field, value, predicate, .. } =>
-            modify(mut e, tx, schema, plan, predicate, .Some(.{ column: field.clone(), value: value.clone() }), at, mut params, mut command_started, s.until)?,
-        .Delete { predicate, .. } => modify(mut e, tx, schema, plan, predicate, .None, at, mut params, mut command_started, s.until)?,
+        .Select { targets, predicate, excluded, order, descending, page, count, .. } =>
+            select_rows(mut e, tx, schema, access, targets, predicate, excluded, order, descending, page, count, plan.path, at, origins, mut params, mut fetch)?,
+        .Insert { targets, rows, returning, conflict, .. } => {
+            if selected is .Some((input, positions)) {
+                return insert_rows(mut e, tx, now, schema, access, plan.writes, targets, input, conflict, returning,
+                    positions, origins, mut params, mut fetch, mut command_started, mut refs)?
+            }
+            insert_rows(mut e, tx, now, schema, access, plan.writes, targets, rows, conflict, returning,
+                at, origins, mut params, mut fetch, mut command_started, mut refs)?
+        },
+        .Update { column: field, value, predicate, excluded, returning, extra, .. } =>
+            modify(mut e, tx, now, schema, access, joined, plan, predicate, excluded, .Some(.{ column: field.clone(), value: value.clone() }), extra, returning, at, origins, mut params, mut fetch, mut command_started, mut refs)?,
+        .Delete { predicate, excluded, returning, .. } => modify(mut e, tx, now, schema, access, joined, plan, predicate, excluded, .None, [], returning, at, origins, mut params, mut fetch, mut command_started, mut refs)?,
         _ => fail Diagnostic { code: "0A000" },
     }
 }

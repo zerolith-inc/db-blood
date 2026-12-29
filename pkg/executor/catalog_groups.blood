@@ -1,0 +1,262 @@
+namespace executor
+
+// Aggregate arguments and their local ORDER BY keys bind against the
+// input columns. The SELECT's ORDER BY applies to the completed groups.
+priv fn catalog_aggregate(data: CatalogData, columns: [CatalogColumn], call: std.json.Value, name: str)
+    -> Scalar fails { NotFound, Diagnostic } {
+    if name == "count" && (try call.get("agg_star")) is .Ok(star) && star.as_bool() == .Some(true) {
+        parser.value_fields(call, ["funcname", "agg_star", "over", "funcformat", "location"])?
+        return .{ field: .{ name: "count", oid: 20 }, op: .Aggregate("count", []), args: [scalar("", 23, .Some("1"))] }
+    }
+    parser.value_fields(call, ["funcname", "args", "funcformat", "location", "over", "agg_order", "agg_distinct", "agg_filter"])?
+    let args = call.get("args")?
+    if name == "string_agg" {
+        if args.len() != 2 || (try call.get("agg_order")) is .Ok(_) || (try call.get("agg_distinct")) is .Ok(_) ||
+            (try call.get("agg_filter")) is .Ok(_) { fail NotFound {} }
+        let bound = scalar(name, 25)
+        bound.op = .Aggregate(name.clone(), [])
+        for i in 0..2 {
+            let arg = catalog_expr(data, columns, args.at(i)?)?
+            if arg.field.oid != 25 && arg.field.oid != 705 && arg.field.oid != 1043 { fail NotFound {} }
+            bound.args.push(catalog_coerce(move arg, 25)?)
+        }
+        return bound
+    }
+    if args.len() != 1 { fail NotFound {} }
+    let value = catalog_expr(data, columns, args.at(0)?)?
+    let source = value.field.oid
+    let oid = match name {
+        "array_agg" if source == 23 => 1007u64,
+        "array_agg" if source == 20 => 1016u64,
+        "array_agg" if source == 16 => 1000u64,
+        "array_agg" if source == 19 => 1003u64,
+        "array_agg" if source == 25 => 1009u64,
+        "bool_and" if source == 16 => 16u64,
+        "count" => 20u64,
+        "sum" if source == 21 || source == 23 => 20u64,
+        "sum" if source == 20 => 1700u64,
+        "avg" if source == 21 || source == 23 => 1700u64,
+        "min" | "max" if catalog_integer(source) || source == 25 || source == 26 => source,
+        _ => fail NotFound {},
+    }
+    let result = scalar(name, oid, .None, parser.value_location(call))
+    result.args.push(move value)
+    let sort: Vec<CatalogSort> = []
+    if (try call.get("agg_order")) is .Ok(terms) {
+        sort = catalog_sort(data, columns, [], mut result.args, terms)?
+    }
+    result.distinct = (try call.get("agg_distinct")) is .Ok(flag) && flag.as_bool() == .Some(true)
+    if result.distinct && (!sort.is_empty() || name == "array_agg") { fail NotFound {} }
+    if (try call.get("agg_filter")) is .Ok(predicate) {
+        result.filtered = true
+        result.args.push(catalog_truth(catalog_expr(data, columns, predicate)?)?)
+    }
+    result.op = .Aggregate(name.clone(), move sort)
+    result
+}
+
+// A NUL cannot occur in PostgreSQL text. Tag each internal element so
+// empty strings, NULL elements and a zero-dimensional array stay distinct.
+priv fn array_item(cell: Option<str>) -> str {
+    if cell is .Some(value) { "v$value" } else { "n" }
+}
+
+priv fn aggregate_group(data: CatalogData, input: CatalogRows, members: [u64], expr: Scalar)
+    -> Option<str> fails { NotFound, Diagnostic } {
+    let .Aggregate(name, sort) = expr.op else {
+        if members.is_empty() { return catalog_eval(data, input.columns, [], expr)? }
+        return catalog_eval(data, input.columns, input.rows[members[0]], expr)?
+    }
+    if name == "string_agg" {
+        let bytes: Vec<u8> = []
+        let present = false
+        for i in members {
+            let value = catalog_eval(data, input.columns, input.rows[i], expr.args[0])?
+            let delimiter = catalog_eval(data, input.columns, input.rows[i], expr.args[1])?
+            if value is .Some(text) {
+                if present && delimiter is .Some(separator) { bytes.push_str(separator) }
+                bytes.push_str(text)
+                present = true
+            }
+        }
+        if !present { return .None }
+        return .Some(std.text.from_utf8(bytes) ?? fail NotFound {})
+    }
+    let total = 0i64
+    let count = 0i64
+    let result: Option<str> = .None
+    let items: Vec<str> = []
+    let order: Vec<Tuple> = []
+    let seen: Set<str> = Set.new()
+    let end = if expr.filtered { expr.args.len()-1 } else { expr.args.len() }
+    for i in members {
+        let row = input.rows[i]
+        if expr.filtered && catalog_eval(data, input.columns, row, expr.args[end])? != .Some("t") { continue }
+        let value = catalog_eval(data, input.columns, row, expr.args[0])?
+        if expr.distinct && value is .Some(item) && !seen.insert(item.clone()) { continue }
+        if name == "array_agg" {
+            let projected: Vec<Option<str>> = [value.clone()]
+            for j in 1..end { projected.push(catalog_eval(data, input.columns, row, expr.args[j])?) }
+            let key: Vec<u8> = if sort.is_empty() { [] } else { catalog_sort_key(projected, sort)? }
+            order.push(.{ key, index: items.len() })
+            items.push(array_item(value))
+        } else if value is .Some(current) {
+            count += 1
+            if name == "count" { continue }
+            if name == "sum" || name == "avg" {
+                total = checked_sum(total, std.num.parse_i64(current) ?? fail NotFound {})?
+                continue
+            }
+            if result is .Some(prior) {
+                if name == "bool_and" && prior == "f" { continue }
+                if name == "min" || name == "max" {
+                    let comparison = if name == "min" { ">" } else { "<" }
+                    if catalog_test(result, value, comparison, expr.field.oid != 25)? != .Some("t") { continue }
+                }
+            }
+            result = value.clone()
+        }
+    }
+    if name == "count" { return .Some("$count") }
+    if count > 0 && name == "sum" { return .Some("$total") }
+    if count > 0 && name == "avg" { return .Some(integer_average(total, count)) }
+    if items.is_empty() { return result }
+    if !sort.is_empty() { order.sort_by { a, b => a.key.cmp(b.key) } }
+    let parts: Vec<str> = []
+    for pair in order { parts.push(std.mem.replace(mut items[pair.index], "")) }
+    .Some(array_cells(parts))
+}
+
+priv fn contains_aggregate(expr: Scalar) -> bool {
+    if expr.op is .Aggregate(_, _) { return true }
+    if expr.op is .Subquery(_, _) || expr.op is .Exists(_) || expr.op is .Window(_) { return false }
+    for arg in expr.args { if contains_aggregate(arg) { return true } }
+    false
+}
+
+// Check input references before scanning, including empty groups. A
+// constant, or an expression built from grouped inputs, is legal too.
+priv fn validate_group(keys: [Scalar], expr: Scalar) fails { NotFound, Diagnostic } {
+    if expr.op is .Aggregate(_, _) { return }
+    for key in keys { if catalog_same(key, expr) { return } }
+    if expr.op is .Input(_) { fail Diagnostic { code: "42803", position: expr.position } }
+    // A subquery owns a different input layout. Resolving its aggregate
+    // arguments here would treat its outer slots as local group columns.
+    if expr.op is .Subquery(_, _) || expr.op is .Exists(_) { fail NotFound {} }
+    for arg in expr.args { validate_group(keys, arg)? }
+}
+
+priv fn catalog_groups(data: CatalogData, input: CatalogRows, values: [Scalar], filters: Scalar,
+    terms: std.json.Value, having: Option<Scalar>, targets: [CatalogColumn]) -> Vec<Vec<Option<str>>> fails { NotFound, Diagnostic } {
+    let keys: Vec<Scalar> = []
+    for i in 0..terms.len() {
+        let term = terms.at(i)?
+        if (try term.get("GroupingSet")) is .Ok(group) {
+            if terms.len() != 1 || attribute(group, "kind")? != "GROUPING_SET_EMPTY" { fail NotFound {} }
+        } else {
+            // GROUP BY prefers a local column over an output alias.
+            if (try term.get("ColumnRef")) is .Ok(column) && column.get("fields")?.len() == 1 {
+                let name = attribute(column.get("fields")?.at(0)?.get("String")?, "sval")?
+                if for col in input.columns { if col.field.name == name || col.missing.contains(name) { break true } } else { false } {
+                    keys.push(catalog_expr(data, input.columns, term)?)
+                    continue
+                }
+                if catalog_sort_position(term, targets, values)? is .Some(slot) {
+                    if contains_aggregate(values[slot]) { fail Diagnostic { code: "42803", position: parser.value_location(column) } }
+                    keys.push(values[slot].clone())
+                    continue
+                }
+            }
+            keys.push(catalog_expr(data, input.columns, term)?)
+        }
+    }
+    for expr in values { validate_group(keys, expr)? }
+    if having is .Some(condition) { validate_group(keys, condition)? }
+    let slots: Map<Vec<u8>, u64> = Map.new()
+    let groups: Vec<Vec<u64>> = []
+    for i in 0..input.rows.len() {
+        let row = input.rows[i]
+        if !filters.args.is_empty() && catalog_eval(data, input.columns, row, filters)? != .Some("t") { continue }
+        let key: Vec<u8> = []
+        for term in keys {
+            if catalog_eval(data, input.columns, row, term)? is .Some(value) {
+                key.push_u64_be(value.len())
+                key.push_str(value)
+            } else { key.push_u64_be(std.u64.MAX) }
+        }
+        let slot = slots.get_cloned(key) ?? groups.len()
+        if slot == groups.len() {
+            slots.insert(key, slot)
+            groups.push([])
+        }
+        groups[slot].push(i)
+    }
+    if keys.is_empty() && groups.is_empty() { groups.push([]) }
+    let rows: Vec<Vec<Option<str>>> = []
+    for group in groups {
+        if having is .Some(condition_expr) {
+            let condition = group_expression(data, input, group, keys, condition_expr)?
+            if catalog_eval(data, [], [], condition)? != .Some("t") { continue }
+        }
+        let row: Vec<Option<str>> = []
+        for expr in values {
+            let bound = group_expression(data, input, group, keys, expr)?
+            row.push(catalog_eval(data, [], [], bound)?)
+        }
+        rows.push(move row)
+    }
+    rows
+}
+
+priv fn array_cells(parts: [str]) -> str {
+    let bytes: Vec<u8> = []
+    for value in parts {
+        if !bytes.is_empty() { bytes.push(0) }
+        bytes.push_str(value)
+    }
+    std.text.from_utf8_slice(bytes) ?? ""
+}
+
+// Resolve grouping expressions and aggregates to one scalar per group.
+// The ordinary Boolean evaluator then applies SQL three-valued logic.
+priv fn group_expression(data: CatalogData, input: CatalogRows, members: [u64], keys: [Scalar], expr: Scalar)
+    -> Scalar fails { Diagnostic, NotFound } {
+    let grouped = for key in keys { if catalog_same(key, expr) { break true } } else { false }
+    if grouped || expr.op is .Aggregate(_, _) {
+        return scalar("", expr.field.oid, aggregate_group(data, input, members, expr)?)
+    }
+    if expr.op is .Input(_) { fail Diagnostic { code: "42803", position: expr.position } }
+    let bound = expr.clone()
+    for i in 0..expr.args.len() {
+        bound.args[i] = group_expression(data, input, members, keys, expr.args[i])?
+    }
+    bound
+}
+
+// numeric division chooses its display scale in base-10000 digit groups.
+// The input consists only of int2/int4 values, with a positive row count.
+priv fn integer_average(sum: i64, count: i64) -> str {
+    let numerator = if sum < 0 { -sum } else { sum }
+    let whole = numerator/count
+    let rest = numerator%count
+    let scale = 16u64
+    let a = numerator
+    let b = count
+    while a >= 10000 { a /= 10000; scale -= 4 }
+    while b >= 10000 { b /= 10000; scale += 4 }
+    if a <= b { scale += 4 }
+    let digits: Vec<u8> = []
+    for _ in 0..scale {
+        rest *= 10
+        digits.push((rest/count).to_u8() + '0')
+        rest %= count
+    }
+    if rest * 2 >= count {
+        let i = digits.len()
+        while i > 0 && digits[i-1] == '9' { digits[i-1] = '0'; i -= 1 }
+        if i == 0 { whole += 1 } else { digits[i-1] += 1 }
+    }
+    let fraction = std.text.from_utf8(digits) ?? ""
+    let sign = if sum < 0 { "-" } else { "" }
+    "$sign$whole.$fraction"
+}

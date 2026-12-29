@@ -34,11 +34,14 @@ def response(result):
     return out
 
 
-def observe(conn, sql):
+def observe(conn, sql, *, origins=False):
     conn.send_query(sql.encode())
     results = []
     while (result := conn.get_result()) is not None:
-        results.append(response(result))
+        item = response(result)
+        if origins and "fields" in item:
+            item["origins"] = [[result.ftable(i), result.ftablecol(i)] for i in range(result.nfields)]
+        results.append(item)
     return {"sql": sql, "results": results, "state": pq.TransactionStatus(conn.transaction_status).name}
 
 

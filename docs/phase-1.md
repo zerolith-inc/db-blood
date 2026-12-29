@@ -358,8 +358,175 @@ Setting retention to zero seconds disables ordinary historical reads. The databa
 | --- | --- |
 | psql | Create tables, run parameterized reads and writes, recover from duplicate key errors and display table definitions. |
 | DBeaver | Inspect schemas, columns, indexes and foreign keys, and edit rows. |
-| sqlx, PostgreSQL JDBC | Use connection pools, prepared statements, NULL and binary values, rollbacks and connection reuse after errors. |
+| SQLx, PostgreSQL JDBC | Use connection pools, prepared statements, NULL and binary values, rollbacks and connection reuse after errors. |
 | Drizzle, Prisma, SQLAlchemy with Alembic, Django ORM, Active Record | With standard PostgreSQL connection settings, run migrations, fetch related data, create, read, update and delete records, handle unique constraint violations, roll back and reconnect. |
+
+The [native ORM comparison](../formal/orm_process.py) runs each of the five
+migrations and applications on fresh PostgreSQL 18.7 and Blood databases.
+It verifies committed and rolled-back writes, reconnects, and checks the
+stored constraints and foreign key actions independently. These checks
+cover the local `main` endpoint. Routed workspaces require separate runs.
+
+The supported relation loads use two permanent tables and a single equality
+between like-typed columns, with aliases, INNER or LEFT JOIN, and optional
+single-column ordering. WHERE filters the result after null extension.
+SQL LIMIT and OFFSET accept parameters and slice the ordered result before
+individual portal fetches. A stored-column predicate accepts equality,
+IN lists, IS NULL or IS NOT NULL. Reads also accept an inclusive lower bound.
+The independent observer combines heap counts, EXISTS and nested catalog
+lookups at one statement snapshot.
+
+The [client SQL comparison](../formal/client_sql.py) checks SQLAlchemy
+Session.get, lazy and joined relationship loads, post-commit refresh and
+index inspection. It compares multi-column UPDATE assignments of literals
+or parameters, boolean and varchar columns, and transactional DROP TABLE
+with an optional IF EXISTS clause. DROP TABLE accepts one relation, rejects
+dependent foreign keys and is unavailable in work-budget sessions.
+Recreating a table allocates a fresh OID, row counter and SERIAL namespace,
+including within a transaction. Logical branch diffs emit the old row
+deletions or multiplicity changes before `drop_table`. Reusing the name
+then emits `create_table` and the new rows. A waiting DROP TABLE IF EXISTS
+succeeds when the first drop commits.
+The check also exercises Psycopg's automatic preparation, rollback and
+connection reuse. DEALLOCATE removes a named statement or reports 26000
+for a missing name. DEALLOCATE ALL removes the session's prepared statements.
+
+Run `python3 -I formal/client_sql.py --calibrate` in the development shell to
+compare two independent PostgreSQL 18.7 instances. The same observations
+run against Blood. A separate list records queries for which the local server
+can report `0A000`. Successful responses must match the reference. The
+[isolation comparison](../formal/postgres/isolation_process.py) checks
+session and transaction advisory locks on both servers, including
+reentrant acquisition, rollback, DISCARD ALL and connection close. The
+[pool reset contract](../.ael/transfer.k) also covers connection reuse.
+
+Catalog discovery includes current_database(), built-in SQL type aliases,
+numeric OID ordering, the six negative pg_attribute positions on tables
+and pg_class identities for the exposed system relations. The
+information_schema.tables and columns views describe user tables and
+session-local temporary tables. Column metadata covers names, positions,
+defaults, nullability, SQL types, varchar bounds and underlying type names.
+PostgreSQL 18.7 supplies the full column names for the exposed relations.
+An unknown column gives `42703`. An unimplemented column or a star that
+would omit columns gives `0A000`. The [bootstrap generator](../formal/postgres/bootstrap_types.py)
+derives system types, attributes, constraints and column descriptors from
+a fresh PostgreSQL 18.7 cluster. Run it without arguments to compare the
+checked-in data, or with `--generate` to regenerate it. User relation rows
+and composite types are built from the current transaction snapshot.
+The [columns comparison](../formal/postgres/information_process.py) covers
+all 44 fields of information_schema.columns as postgres. Physical scan
+order can change after vacuum or DDL. Use ORDER BY for stable results.
+Full pg_class and pg_attribute star projections remain pending.
+
+Run `python3 -I formal/postgres/surface_report.py target/zerolith` in the
+development shell after building the release binary. The report records
+each observation, including failures following an earlier statement in
+the same session. Policy runs separately from the five frozen corpora.
+For focused comparisons, run the following scripts under
+`formal/postgres/` with `python3 -I` and the same executable argument.
+
+- `jdbc_metadata_process.py` compares eight DatabaseMetaData calls,
+  including all catalogs returned by the pinned server.
+- `scalar_wire_process.py` compares decimal arithmetic, row comparisons,
+  temporal literals, character operations and UUID and JSONB wire formats.
+  Scalar expression support exceeds the types available for stored columns.
+  Named zone conversion covers UTC, Tokyo from 1952 and New York from 2007.
+- `domain_process.py` covers scalar domain casts, named and generated CHECK
+  diagnostics, conditional evaluation, transactional DROP and restart.
+  Domain-typed table columns and their default application remain pending.
+- `column_rewrite_process.py`, `composite_process.py` and
+  `index_membership_process.py` check stable attribute numbers, dependent
+  views, integer widening, composite keys and partial index membership
+  across restart.
+
+Both psql checks connect to the `main` database over loopback TCP as
+`postgres` and require SCRAM-SHA-256 on both servers. The reference uses
+a private Unix socket only to create the database and install the verifier.
+
+The [SQLx 0.9.1 comparison](../verification/rust/README.md) uses one pool slot
+and the same SCRAM login on loopback without TLS on PostgreSQL 18.7 and Blood.
+It keeps the driver's UTF8, `DateStyle=ISO, MDY`, UTC and `extra_float_digits=2`
+startup settings. The local server accepts the three positive values of
+`extra_float_digits` that select PostgreSQL's shortest output mode. This check
+covers bigint and bytea, with no float queries or precision changes.
+After a duplicate key error and a failed follow-up insert, the client rolls
+back and reads back binary rows on the same physical connection and again
+after reconnecting. This covers `main`. Repeating the workflow on a fork
+and checking the parent independently remain pending.
+
+The [psql DML check](../formal/psql_dml.py) covers a single bound UPDATE
+assignment, DELETE with an equality predicate and RETURNING columns or
+`*`, and a single `count(*)` target with an optional equality predicate.
+A bound DELETE keeps its original RETURNING columns across ADD COLUMN.
+Executing the drained portal again returns `DELETE 0`.
+Unfiltered DELETE with RETURNING remains unsupported.
+
+The [psql process check](../formal/psql_process.py) runs psql 18.7 against
+the local server, including `\bind`, duplicate recovery through a savepoint,
+reconnect and `\d public.notes`. It checks each of the eleven underlying
+catalog results, including the source relation and column number even when
+no rows match. It also checks the display. A second table exercises DDL inside
+a transaction, rollback and index removal. Index definitions quote keywords
+according to PostgreSQL 18.7's `pg_get_keywords()` and `quote_ident`.
+The [catalog join check](../formal/catalog_joins.py) describes one of 30
+primary-key tables and compares selective joins, duplicate rows, NULL
+extension and empty descriptors. Equality joins look up matching rows by
+key and apply eligible single-relation filters before expanding pairs.
+The client SQL check also inspects columns and foreign keys with over
+100 indexed tables. An unfiltered product still has a 100,000-pair limit.
+The [NOT NULL check](../formal/catalog_not_null.py) compares one
+`pg_constraint` row of type `n` per required column, including primary
+keys. It checks generated names and definitions, table and index
+`attnotnull` flags, psql output and constraint identities across repeated
+reads, ADD COLUMN and rollback. Explicitly named NOT NULL constraints
+remain outside the grammar. The pre-release `ZCT5` schema uses OID-scoped heap counters.
+A table created with name-scoped counters requires a fresh store. The schema stores a
+four-byte OID for each required column, a separate four-byte primary
+constraint OID on a primary key and a four-byte reference OID followed
+by its definition when present. Each secondary definition reserves bits
+16 through 47 of its index word for the owning unique constraint OID.
+Zero identifies an independent index.
+The decoder rejects earlier table formats. CREATE and ADD
+reserve all object IDs in one range per statement. Adding a required
+column consumes a durable OID even on rollback. The logical catalog
+record still charges the required flag and each sequence publication
+is charged once.
+This covers Simple Query on the
+qualified `pg_catalog` subset for ordinary public tables and their indexes.
+Catalog comparisons and CASE results resolve untyped strings and NULLs
+before scanning, including in ORDER BY and unselected arms. The checks
+compare field types, origins, error positions and three-valued IN predicates.
+ORDER BY accepts a repeated output name when all matching targets bind
+to the same expression, including operator input types and explicit
+collations. In scalar subqueries, equivalent sort expressions, output names
+and ordinals share a key. The first direction wins for repeated keys.
+Range names must be unique within a query level, even on empty input.
+A nested query can shadow an outer range name. A NULL argument to
+`pg_get_constraintdef` or `pg_get_indexdef` gives NULL. Both forms of
+`pg_get_constraintdef` return NULL for an unknown constraint OID.
+Casting attribute types through `regtype` and relation namespaces through
+`regnamespace` to text displays SQL type names and the public schema name.
+
+IN groups compatible expressions without references to columns at the
+current query level. This includes uncorrelated scalar subqueries.
+A grouped list evaluates every element before comparison.
+The empty catalog UNION used by psql resolves common output types and
+checks untyped literals. Function arguments are bound even for empty
+catalogs. Array casts in scalar projections are unsupported (`0A000`).
+The check records PostgreSQL's array results separately and verifies that
+failed queries roll back earlier writes in the same message. Calls to
+`pg_get_indexdef` resolve argument types even in unreachable CASE arms.
+Anchored literal patterns use
+text even when the table name occupies all 63 bytes of a name field.
+They recognize psql's escaped metacharacters in names such as `hello$world`
+and `"my.notes"`.
+Defaults, partitions, publications, policies and extended statistics have
+no rows in this DDL subset. The [field metadata probe](../formal/field_metadata_process.py)
+also checks extended queries in text and binary formats, source OIDs,
+attribute numbers, derived constant rows with UNION ALL and NULL results.
+The temporary namespace must agree with constraint diagnostics on the
+same connection. Other sessions' temporary tables and binary regclass
+results remain outside this subset.
 
 The [extended query process test](../formal/extended_process.py) uses libpq 18.7
 `exec_params` and raw frames to compare single DDL, DML and SELECT statements
@@ -369,8 +536,12 @@ In an explicit transaction, Describe still works after Execute. A SELECT sees
 committed rows and the session's own writes up to Bind. A second Execute on a
 drained SELECT returns `SELECT 0`. Repeating DML without RETURNING gives `55000`.
 
-**Column selection.** A single-table SELECT accepts unqualified stored column
-names and `*` in any order. Each star expands against the visible schema.
+**Column selection.** A single-table SELECT accepts stored column references
+and `*` in any order. Each star expands against the visible schema.
+An output alias changes the field label and preserves the source identity.
+For both single-table and joined projections an unqualified ORDER BY name
+first resolves against output columns. Distinct matches report 42702.
+A qualified name always resolves against the input relations.
 For example, `SELECT label, id, id FROM items ORDER BY id` returns both copies
 of `id` with the same source attribute number. Bind can request different
 formats for the copies. An empty target list returns one zero-field row per
@@ -488,6 +659,11 @@ The failed portal keeps its name and rejects Execute with `55000`, but its
 scan no longer prevents ADD COLUMN. The process checks cover a table scan,
 a regclass OID lookup and INSERT RETURNING.
 
+A [bound regclass lookup](../formal/regclass_portal_process.py) keeps the OID
+of each name across explicit Sync. If a temporary table later shadows a
+public one, a fresh lookup sees the temporary OID while the earlier portal
+still returns the public OID.
+
 RELEASE promotes open portals and preserves each portal's original view of
 private writes. Retrying it after a row lock wait preserves later completed
 writes for subsequently bound portals and for commit.
@@ -505,8 +681,9 @@ use, so a suspended unnamed SELECT alone allows the change.
 The same lifetime applies to a SELECT's secondary index. Dropping that
 index fails with `55006` even when the lookup finds no rows. Dropping another
 index on the same table succeeds. A live bound SELECT uses the first matching
-secondary index in catalog key order for a stored column equality or, with no
-predicate, a single-column ORDER BY. An ordered traversal reads the entire
+secondary index in catalog key order for a stored column equality, an
+inclusive lower bound or a single-column ORDER BY without a predicate.
+A lower bound stops before the NULL group. An ordered traversal reads the entire
 posting range, including NULLs last.
 
 UPDATE and DELETE retain the chosen equality index's OID at Bind and open
@@ -525,8 +702,39 @@ custom cost including planning. For a fresh indexed bigint and text table,
 the sixth NULL Bind holds the scan after zero or one NULL in the first five.
 It skips the scan after two or five. Closing and parsing the statement again
 resets this history. The estimate assumes one relation with default page and
-tuple costs. PostgreSQL statistics, competing paths and other query shapes
-can produce different plans and therefore different DDL outcomes.
+tuple costs. PostgreSQL column statistics, competing paths and other query
+shapes can produce different plans and therefore different DDL outcomes.
+
+For a prepared UPDATE assigning a bigint parameter to an integer column,
+Bind always checks the bigint input. A custom plan also folds the assignment
+cast at Bind, even for a miss. A generic plan charges for the cast per
+projected row and evaluates it at Execute only if a row matches. On a fresh
+`(i integer, b bigint)` heap, five non-NULL equality probes allow a generic
+plan. One NULL among those five keeps the next plan custom. An unfiltered
+UPDATE on this schema stays custom because casting every estimated row costs
+more than replanning. A bound portal keeps its choice through statement Close.
+An out-of-range bigint equality on an indexed integer column still contributes
+an index scan to the plan estimate. With the same parameter in SET and WHERE,
+five ordinary probes on an empty indexed table allow either overflow to
+return UPDATE 0 and commit. Explicit int4 input still fails at Bind.
+ADD COLUMN retains the source's cost history, including a rejected generic
+estimate even if custom planning then failed. Failed plans add no sample.
+
+An index build over live rows records the tuple count and estimated number
+of 8 KiB heap pages for the relation. Bind compares the heap and index costs.
+After five NULL probes a fresh UPDATE on a one-row table can therefore use
+a generic plan and return UPDATE 0 on a miss. The [integer probe](../formal/int4_process.py)
+checks this before and after ADD COLUMN and restart. Run it with
+`--index-statistics` before the executable path for the two-page boundary.
+With 239 integer/bigint pairs the generic plan wins. With 240 it loses.
+
+The estimate belongs to the table OID on the current branch. Like an in-place
+PostgreSQL statistics update, it can outlive DROP INDEX or a rolled-back
+CREATE INDEX. The index and its postings remain transactional. A private
+table definition (CREATE or ADD COLUMN in this transaction) carries its
+estimate through the same commit or rollback. Temporary estimates stay in
+the session's transactional overlay. The model packs live rows at build time.
+It does not track later heap growth, dead tuples or TOAST compression.
 
 INSERT captures the target row width at Bind. ADD COLUMN can run before
 Execute, but the old INSERT then fails with `42804` and the transaction
@@ -540,11 +748,12 @@ parameter types and fails with `0A000`. After rollback, the same statement can
 bind again.
 
 **Parameters.** For INSERT VALUES and column equality, Parse infers parameter
-types from columns when OIDs are omitted or zero. Explicit OIDs 20 and 25 mean
-bigint and text. Describe statement lists types in parameter order. Bind accepts
+types from columns when OIDs are omitted or zero. Explicit OIDs 17, 20, 23 and 25 mean
+bytea, bigint, integer and text. Describe statement lists types in parameter order. Bind accepts
 text or binary per parameter and distinguishes NULL from an empty string.
-A binary bigint uses eight signed bytes in network order. Short input gives
-`08P01` and long input gives `22P03`. Conversion failure skips BindComplete
+Binary integer and bigint use four and eight signed bytes in network order.
+Short input gives `08P01` and long input gives `22P03`. Conversion failure
+skips BindComplete
 and discards requests through Sync. Rebinding uses fresh values. Replacing the
 statement leaves an existing portal's values intact.
 
@@ -555,8 +764,8 @@ another connection cannot see the preceding uncommitted INSERT. A bigint
 equality comparison matches no rows and assignment to text preserves the digits.
 
 **Result formats.** Bind defaults to text and accepts one code for all columns
-or one per column. Text uses 0 and binary uses 1. Binary bigint and oid use
-eight and four bytes respectively in network order. Text retains its UTF-8
+or one per column. Text uses 0 and binary uses 1. Binary bigint uses eight bytes in network
+order. Integer and oid each use four bytes. Text retains its UTF-8
 bytes. Lengths −1 and 0 distinguish NULL and empty text. Portal Describe and
 Execute keep the selected formats across explicit Sync and statement replacement
 until the next Bind. Statement Describe and Simple Query always use text.
@@ -653,6 +862,91 @@ an explicit transaction error at Parse, Bind or Execute, the server reports
 the restored value once, immediately before ReadyForQuery at Sync. Flush sends
 no notification. Committing the setting or completing COMMIT as ROLLBACK after
 failure sends no duplicate. Extended SET remains a separate target.
+
+The [bytea probe](../formal/bytea_process.py) checks inferred and explicit OID 17, arbitrary binary data, hex and escape input, NULL, empty values, primary and secondary indexes, rollback and committed rows after a release server restart. Text output uses PostgreSQL's default lowercase hex form.
+
+The [integer probe](../formal/int4_process.py) covers ordinary `integer`, `int` and `int4` columns, primary and secondary indexes, inferred and explicit parameters, signed bounds, binary results, metadata and rollback across restart. Psycopg resolves both `int4` and `integer` to OID 23, array OID 1007 and display name `integer`. The native ORM comparison exercises these columns in the SQLAlchemy migration.
+
+The [SELECT lower bound probe](../formal/lower_bound_process.py) checks `>=` on stored bigint, text and bytea columns with literals and parameters. It covers signed extremes, NULL, ties, type errors and index creation.
+
+The [Active Record settings probe](../formal/session_process.py) replays startup SET and SHOW requests. It checks session and transaction scope for `client_min_messages` and `IntervalStyle`, including ParameterStatus after rollback. The supported configuration keeps `TimeZone` at UTC and `standard_conforming_strings` on. The local server rejects startup packets that specify a time zone other than the literal `UTC`. pgJDBC sends the JVM time zone at startup. Launch Java with `-Duser.timezone=UTC` before connecting.
+
+The [SERIAL probe](../formal/serial_process.py) replays the Drizzle migration table and its prepared INSERT on a clean database. It checks permanent SERIAL primary keys, omitted and explicit DEFAULT values, column lists, parameter inference, failure timing, rollback, and durable progress on reopen. PostgreSQL reconnects to the live reference server and Blood restarts after process termination. Crash recovery may leave sequence gaps on PostgreSQL. This probe does not establish support for sequence functions, sequence catalog relations, temporary SERIAL, ALTER ADD SERIAL or a complete Drizzle migration.
+
+The same probe checks the frozen latest-migration query, single-key descending order with NULLs first, and literal integer LIMIT on a table scan. Apply the SQL limit once before portal batching. A negative limit fails at execution with 2201W. OFFSET, parameterized limits and explicit NULL ordering remain outside this check.
+
+The [schema probe](../formal/schema_process.py) compares Drizzle and Prisma schema creation and the Prisma namespace query with PostgreSQL. Named schemas and their qualified tables use transactional catalog records and retain OIDs across restart. Unqualified user tables use the default public path with temporary shadowing. Explicit schema names bypass that shadowing.
+
+The [Active Record type check](../formal/active_record_process.py) compares the first four type queries and starts the pinned adapter twice. Rebuild the static catalog with `nix develop -c python3 -I formal/active_record_process.py --generate > pkg/executor/builtin_types.blood`. The snapshot includes non-composite types in `pg_catalog` and `information_schema`, excluding arrays of composite types, plus range subtype OIDs. Catalog visibility does not imply support for storing every listed type. User types and extensions are outside this snapshot.
+
+The [SQLAlchemy first connection](../formal/sqlalchemy_process.py) compares PostgreSQL 18.7 and Blood on an empty `main` with SCRAM. It checks the first nine SQL and bind entries from the [full ORM reference](orm-reference.md), initializes Alembic Operations and uses a Session on the same connection. The libpq trace includes field metadata even for absent types, savepoint handling, rollback and commit. Type lookups compare `oid` and `regtype` in both directions with bound names, literals and explicit text. Only the build suffix of `version()` differs. The [first migration check](../formal/alembic_process.py) starts from a fresh database and compares Alembic's first `CREATE TABLE authors` with the frozen SQL. It checks the resulting primary and unique keys through catalog queries, direct writes, rollback and restart.
+
+`CREATE TABLE` accepts single-column table constraints `PRIMARY KEY (column)`
+with an optional constraint name and unnamed `UNIQUE (column)`. The probe
+also replays Django's first CREATE TABLE with an inline UNIQUE declaration
+inside a rolled-back transaction. Primary keys require a value. A unique
+constraint and a standalone `CREATE UNIQUE INDEX` both allow multiple NULLs
+and report the index name on duplicates. Only a constraint owns a row in
+`pg_constraint`, with its own OID and a link to the backing index. Dropping
+that index directly fails with `2BP01`. Schema diffs use `add_unique` for a
+constraint and `create_unique_index` for a standalone index, followed by
+the table, index name and column. Schema diffs list `create_schema` with the
+schema name before dependent tables, even for empty schemas.
+
+The [Prisma key comparison](../formal/prisma_process.py) replays the two
+table creations, unique index and foreign key as emitted after the public
+schema bootstrap. It checks rollback, constraint identities, duplicate
+backfill, updates, independent index removal and reuse, and RESTRICT and
+CASCADE through restart. This focused check excludes Prisma CLI connection
+setup and schema creation. The native comparison also runs Prisma CLI and the generated client.
+Composite keys remain outside this subset.
+
+The [SQLAlchemy reflection comparison](../formal/reflection_process.py)
+runs get_foreign_keys and get_multi_foreign_keys against the Alembic tables.
+It compares the original query's overlapping table aliases, field identities,
+parameter inference, repeated Bind, NULL inputs and temporary table shadowing.
+The supported objects have no comments. The typed pg_description relation
+contributes no rows for them. The constraint key comparison below exercises
+unique constraints and column reflection.
+
+The [constraint key comparison](../formal/constraint_keys_process.py) replays
+Active Record foreign key discovery and Django's constraint query with their
+original SQL. It checks field origins, text and binary arrays, NULLs, non-first
+referenced columns, rollback and restart. Single-column constraint arrays
+start at one. The index vector starts at zero. The same test runs the full SQLAlchemy
+ordered aggregate, column, domain and enum queries, Django index discovery
+and Active Record column discovery. It compares a second ordering on
+multi-element name and text arrays, field origins, SERIAL defaults and
+built-in domain checks against PostgreSQL 18.7.
+
+The [Django migration comparison](../formal/django_process.py) applies the
+native migration through commit on main. For the default C collation,
+`text_pattern_ops` and `varchar_pattern_ops` on a single text or varchar
+column support equality and duplicate keys. The separate UNIQUE constraint
+enforces uniqueness. Ordinary range
+comparisons and ORDER BY use their own operators. Schema diffs append
+the operator class to the index entry. Logical index records use tag 3 for
+`text_pattern_ops` and tag 4 for `varchar_pattern_ops`.
+The native comparison calls Django introspection after migration. Explicit
+COLLATE clauses and other operator classes remain outside this check.
+
+The [foreign key comparison](../formal/foreign_process.py) exercises one
+same-type reference per permanent child to a distinct table's single primary
+key. It checks inline REFERENCES, table constraints and ALTER TABLE, including
+validation of existing rows. NO ACTION can be immediate or deferred. Changing
+a referenced key under ON UPDATE CASCADE updates the child and its indexes.
+ON DELETE RESTRICT fails immediately. The comparison checks lock waits,
+constraint names, rollback, implicit Sync and restart on main. A cascade
+reserves the parent and child row charges in the same transaction. Schema
+diffs append `add_foreign_key` with the child table, constraint, column,
+parent table, target column and canonical definition after both tables.
+The Active Record input substitutes ordinary integers for serial columns, and the
+Prisma check isolates the generated ALTER TABLE. These checks do not count
+as complete ORM runs. The separate composite comparison covers multi-column
+keys and MATCH FULL. Temporary or budgeted FK creation, wider catalog
+reflection and routed runs remain separate obligations.
+
+The [pool comparison](../formal/jdbc_process.py) uses pgJDBC 42.7.8, SCRAM on loopback, extended queries and forced binary transfers. Its `compare(reference_dsn, target_dsn)` entry point accepts an empty fork using the creation receipt’s `target.dbname` and checks the parent separately. The default run covers `main`. Temporary tables default to preserving rows across commits in one physical session. Names are local to that session. Forks and recovery exclude those rows. Work sessions with a budget reject temporary creation with `0A000` until temporary spend can be recorded.
 
 The [pgJDBC 42.7.8 connection test](../.ael/startup.k) connects to the local `main` with the JVM set to UTC. It checks `DateStyle=ISO`, `TimeZone=UTC` and the effect of the driver's standalone `SET application_name`. Connection pool operations that use the extended query protocol have separate acceptance criteria.
 

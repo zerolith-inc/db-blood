@@ -1,0 +1,156 @@
+namespace executor
+
+@tag("native")
+test "table unique constraints wait for non-key writes and retry with the committed mapping" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        for finish in ["COMMIT", "ROLLBACK", "DELETE FROM t; COMMIT"] {
+            std.sys.Fs.make_dir_all(finish)?
+            let e = open_engine(finish, .Create)?
+            defer transactions.Engine.close(move e)
+            let a = Session.new(0)
+            let b = Session.new(0)
+            let ddl = "CREATE TABLE t(id integer,v text,UNIQUE(v)); INSERT INTO t VALUES(1,'a')"
+            assert a.query(mut e, 1, ddl)?.results == [.Command("CREATE TABLE"), .Command("INSERT 0 1")]
+            assert a.query(mut e, 2, "BEGIN; UPDATE t SET id=2")?.state is .InTrans
+            assert b.query(mut e, 3, "INSERT INTO t VALUES(3,'a')")?.waiting
+            assert b.resume(mut e, 4)?.waiting
+            assert a.query(mut e, 5, finish)?.state is .Idle
+            let reply = b.resume(mut e, 6)?
+            if finish == "DELETE FROM t; COMMIT" { assert reply.results == [.Command("INSERT 0 1")] }
+            else { assert reply.results == [.Failure(.{ code: "23505", schema: "public", table: "t", constraint: "t_v_key" })] }
+            let id = if finish == "COMMIT" { "2" } else if finish == "ROLLBACK" { "1" } else { "3" }
+            let .Rows { rows, .. } = b.execute(mut e, 7, "SELECT * FROM t WHERE v='a'", .Index("t_v_key"))?.results[0] else { fail NotFound {} }
+            assert rows == [[.Some(id.clone()), .Some("a")]]
+        }
+    }
+}
+
+@tag("native")
+test "table unique constraints retain NULL postings and restore both indexes on failed UPDATE" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let ddl = "CREATE TABLE t(k bigint, v text, UNIQUE(v), PRIMARY KEY(k)); CREATE INDEX other ON t(v)"
+        assert s.query(mut e, 1, ddl)?.results == [.Command("CREATE TABLE"), .Command("CREATE INDEX")]
+        assert s.query(mut e, 2, "INSERT INTO t VALUES(1,NULL),(2,NULL),(3,'a')")?.results == [.Command("INSERT 0 3")]
+        let sql = "SELECT * FROM t ORDER BY v"
+        let .Rows { rows: initial, .. } = s.execute(mut e, 3, sql, .Heap)?.results[0] else { fail NotFound {} }
+        assert s.query(mut e, 4, "UPDATE t SET v='b'")?.results == [
+            .Failure(.{ code: "23505", schema: "public", table: "t", constraint: "t_v_key" })]
+        for name in ["t_v_key", "other"] {
+            let .Rows { rows, .. } = s.execute(mut e, 5, sql, .Index(name.clone()))?.results[0] else { fail NotFound {} }
+            assert rows == initial
+        }
+        assert s.query(mut e, 6, "UPDATE t SET v='b' WHERE k=3; INSERT INTO t VALUES(4,'a')")?.results ==
+            [.Command("UPDATE 1"), .Command("INSERT 0 1")]
+        let .Rows { rows: heap, .. } = s.execute(mut e, 7, sql, .Heap)?.results[0] else { fail NotFound {} }
+        for name in ["t_v_key", "other"] {
+            let .Rows { rows, .. } = s.execute(mut e, 7, sql, .Index(name.clone()))?.results[0] else { fail NotFound {} }
+            assert rows == heap
+        }
+    }
+}
+
+@tag("native")
+test "table unique constraints distinguish schema changes from an ordinary index of the same name" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let child = e.manage(1, .Fork { branch: 0, at: .Head, name: [1] })?
+        let a = Session.new(0)
+        let b = Session.new(child)
+        assert a.query(mut e, 2, "CREATE TABLE t(v text, UNIQUE(v))")?.results == [.Command("CREATE TABLE")]
+        assert b.query(mut e, 3, "CREATE TABLE t(v text); CREATE INDEX t_v_key ON t(v)")?.results ==
+            [.Command("CREATE TABLE"), .Command("CREATE INDEX")]
+        let diff = changes(mut e, 4, .Branch { id: 0, at: .Head }, .Branch { id: child, at: .Head })?
+        assert diff.lhs == std.json.Value.parse("""
+            [["create_table","t",[["v","text","nullable"]]],["add_unique","t","t_v_key","v"]]
+            """)?
+        assert diff.rhs == std.json.Value.parse("""
+            [["create_table","t",[["v","text","nullable"]]],["create_index","t","t_v_key","v"]]
+            """)?
+    }
+}
+
+@tag("native")
+test "table unique constraints charge a separate v2 definition and share the table OID range" {
+    // Independent struct.pack('>BcQII7sHcBIQIQB', 2, b'C', 7, 16385, 7,
+    // b't_k_key', 1, b'x', 1, 21, 7, 16384, 0, 2).
+    let bytes = index_record(.{ branch: 7, oid: 16385 }, "t_k_key", .{ branch: 7, oid: 16384 }, 0, false, true)
+    assert bytes.len() == 54
+    assert bytes == std.text.from_hex("024300000000000000070000400100000007745f6b5f6b65790001780100000015000000000000000700004000000000000000000002")?
+    // Table 30 + constraint 54 held together, OID range 32 spent independently.
+    for limit in [115u64, 116, 117] {
+        provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+            std.sys.Fs.make_dir_all("metadata")?
+            let e = open_engine("metadata", .Create)?
+            defer transactions.Engine.close(move e)
+            let work = e.set_work_budget("p", .{ rows: .Some(0), write_bytes: .Some(limit) })?
+            let s = Session.for_work(0, work)
+            let sql = "CREATE TABLE t(k bigint, UNIQUE(k))"
+            let result = s.query(mut e, 2, "BEGIN; $sql")?
+            let usage = e.work_usage(work)?
+            assert usage.spent == cost(0,32)
+            if limit == 115 {
+                assert result.results == [.Command("BEGIN"), .Failure(.{ code: "53400" })]
+                assert result.state is .InError && usage.reserved == cost(0,0)
+                assert s.query(mut e, 3, "COMMIT")?.results == [.Command("ROLLBACK")]
+            } else {
+                assert result.results == [.Command("BEGIN"), .Command("CREATE TABLE")]
+                assert usage.reserved == cost(0,84)
+                let other = Session.for_work(0, work)
+                assert other.query(mut e, 3, "CREATE TABLE u(k bigint)")?.results == [.Failure(.{ code: "53400" })]
+                assert e.work_usage(work)? == usage
+                if limit == 116 {
+                    assert s.query(mut e, 4, "COMMIT")?.results == [.Command("COMMIT")]
+                    assert e.work_usage(work)?.spent == cost(0,116)
+                } else {
+                    assert s.query(mut e, 4, "ROLLBACK")?.results == [.Command("ROLLBACK")]
+                    assert e.work_usage(work)?.spent == cost(0,32)
+                }
+                assert e.work_usage(work)?.reserved == cost(0,0)
+            }
+            if limit != 116 {
+                let admin = Session.new(0)
+                assert admin.query(mut e, 5, sql)?.results == [.Command("CREATE TABLE")]
+            }
+        }
+    }
+}
+
+@tag("native")
+test "standalone unique backfill retains NULL entries and permits an independent fork drop" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let a = Session.new(0)
+        let ddl = "CREATE TABLE t(v text); INSERT INTO t VALUES('x'),(NULL),(NULL)"
+        assert a.query(mut e, 1, ddl)?.results == [.Command("CREATE TABLE"), .Command("INSERT 0 3")]
+        let child = e.manage(2, .Fork { branch: 0, at: .Head, name: [1] })?
+        let b = Session.new(child)
+        assert a.query(mut e, 3, "CREATE UNIQUE INDEX ix ON t(v)")?.results == [.Command("CREATE INDEX")]
+        let sql = "SELECT * FROM t ORDER BY v"
+        let .Rows { rows: heap, .. } = a.execute(mut e, 4, sql, .Heap)?.results[0] else { fail NotFound {} }
+        let .Rows { rows, .. } = a.execute(mut e, 4, sql, .Index("ix"))?.results[0] else { fail NotFound {} }
+        assert rows == heap && rows.len() == 3
+        let diff = changes(mut e, 5, .Branch { id: 0, at: .Head }, .Branch { id: child, at: .Head })?
+        assert diff.lhs == std.json.Value.parse("""
+            [["create_unique_index","t","ix","v"]]
+            """)?
+        let fork = e.manage(6, .Fork { branch: 0, at: .Head, name: [2] })?
+        let c = Session.new(fork)
+        assert c.query(mut e, 7, "DROP INDEX ix")?.results == [.Command("DROP INDEX")]
+        let dropped = changes(mut e, 8, .Branch { id: 0, at: .Head }, .Branch { id: fork, at: .Head })?
+        assert dropped.rhs == std.json.Value.parse("""
+            [["drop_index","t","ix","v"]]
+            """)?
+        let insert = "INSERT INTO t VALUES('x')"
+        assert c.query(mut e, 9, insert)?.results == [.Command("INSERT 0 1")]
+        assert b.query(mut e, 9, insert)?.results == [.Command("INSERT 0 1")]
+        assert a.query(mut e, 9, insert)?.results == [.Failure(.{ code: "23505", schema: "public", table: "t", constraint: "ix" })]
+    }
+}

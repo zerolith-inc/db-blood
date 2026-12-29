@@ -1,0 +1,104 @@
+namespace executor
+
+// Materialize the source once at the statement snapshot. Each target
+// tuple is modified at most once, even if several source rows match.
+priv struct WriteJoin {
+    data: CatalogData, columns: Vec<CatalogColumn>, rows: Vec<Vec<Option<str>>>,
+    predicate: Scalar, assignment: Option<Scalar>,
+    returning: Vec<u64> = [], fields: Vec<Field> = [],
+}
+
+priv fn write_join(mut e: transactions.Engine, s: Session, node: std.json.Value, table: catalog.Table,
+    describe: bool, mut params: Parameters) -> WriteJoin needs { commit.Events, std.sys.Fs, std.sys.Clock } fails { Diagnostic, transactions.Error, branches.Error, catalog.Error } {
+    let sources = write_sources(mut e, s, node)?
+    let data = query_data(mut e, s, node, sources, describe)?
+    try {
+        catalog_parameters(node, mut params, mut data)?
+        let ranges = node.get("fromClause") ?? node.get("usingClause")?
+        if ranges.len() != 1 { fail NotFound {} }
+        let aliases: Set<str> = Set.new()
+        let name = local_name(table.name)
+        let _ = aliases.insert(name.clone())
+        let source = catalog_range(data, ranges.at(0)?, mut aliases, true, [], [], .Null)?
+        let columns: Vec<CatalogColumn> = []
+        for field in table.columns {
+            columns.push(.{ alias: name.clone(), field: .{ name: field.name.clone(),
+                oid: field_oid(field) } })
+        }
+        for col in move source.columns { columns.push(move col) }
+        let predicate = scalar("", 16, .Some("t"))
+        if (try node.get("whereClause")) is .Ok(expr) {
+            predicate = catalog_truth(catalog_expr(data, columns, expr)?)?
+        }
+        let assignment: Option<Scalar> = .None
+        if (try node.get("targetList")) is .Ok(list) {
+            let target = list.at(0)?.get("ResTarget")?
+            let index = column(table, attribute(target, "name")?, parser.value_location(target))?
+            let value = catalog_expr(data, columns, target.get("val")?)?
+            let oid = columns[index].field.oid
+            let input = value.field.oid
+            if input != 705 && input != oid && !(catalog_integer(oid) && catalog_integer(input)) &&
+                oid != 25 && oid != 1043 { fail Diagnostic { code: "42804", position: value.position } }
+            assignment = .Some(catalog_coerce(move value, oid)?)
+        }
+        WriteJoin { data: move data, columns, rows: move source.rows, predicate, assignment }
+    } catch {
+        NotFound {} => fail Diagnostic { code: "0A000" },
+        _ => ?,
+    }
+}
+
+priv fn join_match(source: WriteJoin, target: [keys.Value], field: catalog.Field)
+    -> Option<(u64, keys.Value)> fails { Diagnostic } {
+    let row = scalar_row(target)
+    try {
+        for i in 0..source.rows.len() {
+            let other = source.rows[i]
+            row.truncate(target.len())
+            for cell in other { row.push(cell.clone()) }
+            if catalog_eval(source.data, source.columns, row, source.predicate)? != .Some("t") { continue }
+            let .Some(expr) = source.assignment else { return .Some((i, .Null)) }
+            let .Some(value) = catalog_eval(source.data, source.columns, row, expr)? else { return .Some((i, .Null)) }
+            return .Some((i, bounded(field.kind, convert(field.kind, .String(value), expr.position)?)?))
+        }
+        .None
+    } catch {
+        NotFound {} => fail Diagnostic { code: "0A000" },
+        _ => ?,
+    }
+}
+
+// RETURNING * includes the selected source row. A qualified star expands
+// only that range. Bind against the same aliases as the join predicate.
+priv fn join_returning(mut join: WriteJoin, table: catalog.Table, oid: u32, targets: [parser.ResultTarget])
+    fails { Diagnostic } {
+    for target in targets {
+        let start = join.returning.len()
+        let pos = 0i32
+        for i in 0..join.columns.len() {
+            let column = join.columns[i]
+            match target {
+                .Star => {},
+                .AllOf(scope, position) => {
+                    pos = position
+                    if scope.table != column.alias { continue }
+                    if !scope.schema.is_empty() { check_scope(table.name, false, scope, position)? }
+                },
+                .Column(input) => {
+                    pos = input.position
+                    if column.field.name != input.name { continue }
+                    if !input.qualifier.table.is_empty() && input.qualifier.table != column.alias { continue }
+                    if !input.qualifier.schema.is_empty() { check_scope(table.name, false, input.qualifier, pos)? }
+                    if join.returning.len() != start { fail Diagnostic { code: "42702", position: pos } }
+                },
+            }
+            let field = if i < table.columns.len() { row_fields(table, oid, [i])[0].clone() } else { column.field.clone() }
+            join.fields.push(move field)
+            join.returning.push(i)
+            if join.returning.len() > 1664 { fail Diagnostic { code: "54011" } }
+        }
+        if start == join.returning.len() {
+            fail Diagnostic { code: if target is .Column(_) { "42703" } else { "42P01" }, position: pos }
+        }
+    }
+}

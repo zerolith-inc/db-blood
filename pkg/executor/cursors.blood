@@ -1,0 +1,82 @@
+namespace executor
+
+// The declaration materializes its statement snapshot. Positions are one-based,
+// with zero before the first row and len + 1 after the last row.
+priv struct SqlCursor {
+    fields: Vec<Field>, rows: Vec<Vec<Option<str>>>, position: i64 = 0,
+    depth: u64, hold: bool, binary: bool, scroll: bool, committed: bool = false,
+    error: Option<Diagnostic>, failed: bool = false,
+}
+
+priv fn end_cursors(mut s: Session, commit: bool) {
+    for name in s.cursors.keys() {
+        let .Some(cursor) = s.cursors.remove(name) else { continue }
+        if cursor.committed || (commit && cursor.hold && !cursor.failed) {
+            cursor.committed = true
+            s.cursors.insert(name.clone(), move cursor)
+        }
+    }
+}
+
+// Only ownership is transactional. An older cursor keeps its position and
+// execution status, and CLOSE is never undone by ROLLBACK TO.
+priv fn cursor_savepoint(mut s: Session, depth: u64, rollback: bool) {
+    for name in s.cursors.keys() {
+        let .Some(cursor) = s.cursors.remove(name) else { continue }
+        if !cursor.committed {
+            if rollback && cursor.depth >= depth { continue }
+            if cursor.depth > depth { cursor.depth = depth }
+        }
+        s.cursors.insert(name.clone(), move cursor)
+    }
+}
+
+priv fn cursor_fetch(mut s: Session, name: str, direction: str, count: i64, moving: bool, phase: Phase)
+    -> Output fails { Diagnostic } {
+    let .Some(cursor) = s.cursors.remove(name) else { fail Diagnostic { code: "34000" } }
+    let result = cursor_rows(mut cursor, direction, count, moving, phase)
+    s.cursors.insert(name.clone(), move cursor)
+    result
+}
+
+priv fn cursor_rows(mut cursor: SqlCursor, direction: str, count: i64, moving: bool, phase: Phase) -> Output {
+    let fields = cursor.fields.clone()
+    if analyzing(phase) {
+        if moving { return .Empty }
+        return .Rows { tag: "", rows: [], fields, path: .Heap }
+    }
+    if cursor.failed { return .Failure(.{ code: "55000" }) }
+    let end = cursor.rows.len().to_i64() + 1
+    let start = cursor.position
+    let absolute = direction == "FETCH_ABSOLUTE"
+    let relative = direction == "FETCH_RELATIVE"
+    let single = absolute || relative || count == 0
+    let backward = (direction == "FETCH_BACKWARD") != (count < 0)
+    let target = if absolute {
+        if count < 0 { end + count } else { count }
+    } else if relative {
+        if count > end - start { end } else { start + count }
+    } else { start }
+    if !cursor.scroll && (if single { target < start || (absolute && count < 0) } else { backward }) {
+        return .Failure(.{ code: "55000" })
+    }
+    let remaining = if single { 1i64 } else if count == std.i64.MIN { std.i64.MAX } else if count < 0 { -count } else { count }
+    let rows: Vec<Vec<Option<str>>> = []
+    let fetched = 0u64
+    while remaining > 0 {
+        let next = if single { target } else if backward { cursor.position - 1 } else { cursor.position + 1 }
+        if next <= 0 { cursor.position = 0; break }
+        if next >= end {
+            if cursor.error is .Some(error) { cursor.failed = true; return .Failure(error.clone()) }
+            cursor.position = end
+            break
+        }
+        cursor.position = next
+        if !moving { rows.push(cursor.rows[next.to_u64()-1].clone()) }
+        fetched += 1
+        remaining -= 1
+    }
+    if moving { return .Command("MOVE $fetched") }
+    if cursor.binary && phase == .Simple { for field in mut fields { field.binary = true } }
+    .Rows { tag: "FETCH $fetched", fields, rows, path: .Heap }
+}

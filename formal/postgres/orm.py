@@ -61,9 +61,19 @@ def run_client(name, admin, socket, project, *, capture=True):
     admin.execute(sql.SQL("CREATE DATABASE {}").format(ident))
     if capture:
         admin.execute(sql.SQL("ALTER DATABASE {} SET log_statement='all'").format(ident))
-    env = dict(os.environ, PGDATABASE=database, CHECKPOINT_DISABLE="1",
-               PRISMA_GENERATE_SKIP_AUTOINSTALL="1", HOME=str(project),
-               DATABASE_URL=f"postgresql://postgres@localhost:5432/{database}?host={socket}")
+    url = f"postgresql://postgres@localhost:5432/{database}?host={socket}"
+    workload(name, project, str(socket), 5432, database, url)
+    # Verify stored metadata independently. Keep observer statements out of client traces.
+    if capture:
+        admin.execute(sql.SQL("ALTER DATABASE {} RESET log_statement").format(ident))
+    with psycopg.connect(host=str(socket), dbname=database, application_name="zdb_orm_observer") as observer:
+        return inspect_tables(name, observer)
+
+
+def workload(name, project, host, port, database, url):
+    env = dict(os.environ, PGHOST=host, PGPORT=str(port), PGUSER="postgres",
+               PGDATABASE=database, CHECKPOINT_DISABLE="1", HOME=str(project),
+               PRISMA_GENERATE_SKIP_AUTOINSTALL="1", DATABASE_URL=url)
 
     def run(args, **kwargs):
         subprocess.run(args, check=True, env=env, cwd=project, timeout=45, **kwargs)
@@ -75,29 +85,28 @@ def run_client(name, admin, socket, project, *, capture=True):
                  "schema.prisma", "--script"], stdout=script)
         run(["prisma", "db", "execute", "--file", "migration.sql"])
     run(CLIENTS[name])
-    # Verify stored metadata independently. Keep observer statements out of client traces.
-    if capture:
-        admin.execute(sql.SQL("ALTER DATABASE {} RESET log_statement").format(ident))
-    with psycopg.connect(host=str(socket), dbname=database, application_name="zdb_orm_observer") as observer:
-        row = observer.execute("""
-            SELECT (SELECT count(*) FROM authors), (SELECT count(*) FROM books),
-                   EXISTS (SELECT FROM pg_index WHERE indrelid = 'authors'::regclass
-                           AND indisunique AND indisvalid AND indpred IS NULL
-                           AND indnkeyatts = 1 AND indkey[0] = (SELECT attnum FROM pg_attribute
-                           WHERE attrelid = 'authors'::regclass AND attname = 'name')),
-                   EXISTS (SELECT FROM pg_constraint WHERE conrelid = 'books'::regclass
-                           AND contype='f' AND confrelid='authors'::regclass AND convalidated
-                           AND conkey = ARRAY[(SELECT attnum FROM pg_attribute
-                               WHERE attrelid='books'::regclass AND attname='author_id')]
-                           AND confkey = ARRAY[(SELECT attnum FROM pg_attribute
-                               WHERE attrelid='authors'::regclass AND attname='id')]),
-                   (SELECT NOT attnotnull FROM pg_attribute
-                    WHERE attrelid='books'::regclass AND attname='note')
-        """).fetchone()
-        if row != (0, 0, True, True, True):
-            raise AssertionError((database, row))
-        check_reference_actions(name, observer)
-        return observer.execute("SELECT 'public.authors'::regclass::oid").fetchone()[0]
+
+
+def inspect_tables(name, observer):
+    row = observer.execute("""
+        SELECT (SELECT count(*) FROM authors), (SELECT count(*) FROM books),
+               EXISTS (SELECT FROM pg_index WHERE indrelid = 'authors'::regclass
+                       AND indisunique AND indisvalid AND indpred IS NULL
+                       AND indnkeyatts = 1 AND indkey[0] = (SELECT attnum FROM pg_attribute
+                       WHERE attrelid = 'authors'::regclass AND attname = 'name')),
+               EXISTS (SELECT FROM pg_constraint WHERE conrelid = 'books'::regclass
+                       AND contype='f' AND confrelid='authors'::regclass AND convalidated
+                       AND conkey = ARRAY[(SELECT attnum FROM pg_attribute
+                           WHERE attrelid='books'::regclass AND attname='author_id')]
+                       AND confkey = ARRAY[(SELECT attnum FROM pg_attribute
+                           WHERE attrelid='authors'::regclass AND attname='id')]),
+               (SELECT NOT attnotnull FROM pg_attribute
+                WHERE attrelid='books'::regclass AND attname='note')
+    """).fetchone()
+    if row != (0, 0, True, True, True):
+        raise AssertionError((observer.info.dbname, row))
+    check_reference_actions(name, observer)
+    return observer.execute("SELECT 'public.authors'::regclass::oid").fetchone()[0]
 
 
 def records(admin, socket):
@@ -125,11 +134,15 @@ def records(admin, socket):
     raise AssertionError("missing PostgreSQL log sentinel")
 
 
+def prepare(project):
+    shutil.copytree(SOURCE, project)
+    (project / "node_modules").symlink_to(os.environ["ZDB_ORM_MODULES"])
+
+
 def observe(*, capture=True):
     socket = Path(os.environ["ZDB_REFERENCE_SOCKET"])
     project = socket / "clients"
-    shutil.copytree(SOURCE, project)
-    (project / "node_modules").symlink_to(os.environ["ZDB_ORM_MODULES"])
+    prepare(project)
     clients = {name: {} for name in CLIENTS}
     traces = {name: [] for name in CLIENTS}
     with psycopg.connect(host=str(socket), dbname="postgres", autocommit=True) as admin:

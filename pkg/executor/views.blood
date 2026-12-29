@@ -1,0 +1,75 @@
+namespace executor
+
+// Store a projection by its source attribute numbers. The view descriptor
+// owns the original output names, even when a source column is renamed.
+priv fn view_source(mut e: transactions.Engine, s: Session, view: parser.View) -> str
+    needs { commit.Events, std.sys.Fs } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    let name = relation_name(view.schema, view.table)
+    if view.schema.is_empty() && setting(s,"search_path").is_some() {
+        name = path_relation(mut e,s,name,false,view.position)?
+    }
+    if s.work.is_some() || current_user(s) != "postgres" ||
+        (view.schema.is_empty() && e.temporary_exists(s.tx,catalog.table_key(name)?)?) { fail Diagnostic { code: "0A000" } }
+    if !e.relation_exists(s.tx,catalog.table_key(name)?)? { fail Diagnostic { code: "42P01", position: view.position } }
+    name
+}
+
+priv fn define_view(mut e: transactions.Engine, s: Session, mut table: catalog.Table, view: parser.View)
+    needs { commit.Events, std.sys.Fs } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    let name = view_source(mut e,s,view)?
+    let base = read_schema(mut e,s.tx,name,catalog.table_key(name)?,view.position)?
+    if !base.view.is_empty() { fail Diagnostic { code: "0A000" } }
+    table.view = name.clone()
+    for target in view.targets {
+        let positions: Vec<u64> = []
+        let alias = ""
+        if target is .Column(field) {
+            if !field.qualifier.table.is_empty() && field.qualifier.table != view.table { fail Diagnostic { code: "42P01", position: field.position } }
+            positions.push(column(base,field.name,field.position)?)
+            alias = field.alias.clone()
+        } else {
+            if target is .AllOf(scope,position) && scope.table != view.table { fail Diagnostic { code: "42P01", position } }
+            for i in 0..base.columns.len() { positions.push(i) }
+        }
+        for pos in positions {
+            let col = base.columns[pos]
+            let label = if alias.is_empty() { col.name.clone() } else { alias.clone() }
+            for existing in table.columns { if existing.name == label { fail Diagnostic { code: "42701" } } }
+            table.columns.push(.{ name: label, kind: col.kind, is_name: col.is_name, numeric: col.numeric })
+            table.slots.push(attribute_number(base,pos))
+        }
+    }
+}
+
+priv fn view_rows(mut e: transactions.Engine, tx: u64, table: catalog.Table, filter: RowFilter, access: RowAccess)
+    -> Vec<Record> needs { std.sys.Clock } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    let base = read_schema(mut e,tx,table.view,catalog.table_key(table.view)?,0)?
+    if !base.view.is_empty() { fail catalog.Error.Corrupt }
+    let positions: Vec<u64> = []
+    for slot in table.slots {
+        let pos = for i in 0..base.columns.len() { if attribute_number(base,i) == slot { break i } } else { fail catalog.Error.Corrupt }
+        positions.push(pos)
+    }
+    let rows: Vec<Record> = []
+    for record in records(mut e,tx,base,.All,.Heap)? {
+        let values: Vec<keys.Value> = []
+        for pos in positions { values.push(record.values[pos].clone()) }
+        if accepts(filter,values) && permits_row(access,values,"select")? { rows.push(.{ id: record.id, values }) }
+    }
+    rows
+}
+
+priv fn check_views(mut e: transactions.Engine, tx: u64, table: catalog.Table, slot: Option<u64>, cascade: bool, rewrite: bool)
+    fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    let range = catalog.tables()
+    for entry in e.scan(tx,range.lower,range.upper)? {
+        let .Some(data) = entry.value else { fail catalog.Error.Corrupt }
+        if data.is_empty() { continue }
+        let view = catalog.decode(data)?
+        if view.view != table.name || (slot is .Some(n) && !view.slots.contains(n)) { continue }
+        if rewrite { fail Diagnostic { code: "0A000" } }
+        if !cascade { fail Diagnostic { code: "2BP01" } }
+        e.reference_lock(tx,entry.key,.TableAccessExclusive)?
+        let _ = drop_table(mut e,tx,view)?
+    }
+}

@@ -211,9 +211,12 @@
               review = reviewShell pkgs;
               rust-reference = pkgs.mkShell {
                 packages = with pkgs; [
-                  rustup cargo-mutants cargo-fuzz jq git shellcheck
+                  rustup cargo-mutants cargo-fuzz jq git shellcheck cacert
+                  common.blood common.bloodCC common.pgQuery common.pgPglz llhttp curl postgresql_18
+                  (python3.withPackages (p: [ p.psycopg ]))
                   (pkgs.callPackage ./verification/rust/verus.nix { })
                 ];
+                BLOOD_CC = "${common.bloodCC}/bin/clang";
                 shellHook = ''
                   export PATH="$PATH:''${CARGO_HOME:-$HOME/.cargo}/bin"
                 '';

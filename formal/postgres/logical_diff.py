@@ -28,7 +28,7 @@ def fixtures():
         cases[case] = (json.loads(seed), json.loads(left), json.loads(right))
         expected[case] = json.loads(changes)
     required = {"demo", "divergent", "edits", "created", "replacement", "created_bag",
-                "primary_name", "moved_index", "added_primary", "index_to_bag", "added_primary_row", "same_first"}
+                "primary_name", "moved_index", "added_primary", "index_to_bag", "added_primary_row", "same_first", "dropped"}
     if missing := required - cases.keys():
         raise ValueError(f"missing logical diff cases: {missing}")
     return cases, expected
@@ -146,6 +146,10 @@ def reconstruct(base, changes, case, side):
                 case ["add_column", table, name, "text", "nullable"]:
                     base.execute(SQL("ALTER TABLE {} ADD COLUMN {} text").format(
                         Identifier(table), Identifier(name)))
+                case ["drop_table", table]:
+                    if base.execute(SQL("SELECT 1 FROM {} LIMIT 1").format(Identifier(table))).fetchone():
+                        raise AssertionError(("missing before-image", table))
+                    base.execute(SQL("DROP TABLE {}").format(Identifier(table)))
                 case ["drop_index", table, name, column]:
                     old = base.execute("""
                         SELECT pg_get_indexdef(indexrelid, 1, false) FROM pg_index
@@ -248,6 +252,9 @@ def replay_controls(case, base, views):
     elif case == "added_primary_row":
         bad_views = [("right", "rows", [right[0], ["count", "t", ["ok", 2], 0, 1]])]
         bad_images = [("old count", [right[0], ["count", "t", ["ok", 1], 1, 1]])]
+    elif case == "dropped":
+        bad_views = [("right", "rows", right[:-1])]
+        bad_images = [("missing before-image", right[1:])]
     elif case == "replacement":
         bad_views = [("right", "origins", []), ("left", "origins", right)]
         bad_images = [("old index", [["drop_index", "items", "items_label", "id"], right[1]])]
@@ -303,9 +310,13 @@ def replay(dsn):
                         for query in queries:
                             conn.execute(query)
                     with connect(side) as conn:
-                        # Same inherited relation OID, different committed definitions.
-                        if not tables.items() <= relations(conn, tables_only=True).items():
-                            raise AssertionError(("changed inherited OID", case, side))
+                        # Exactly the dropped tables must lose their original OIDs.
+                        dropped = {name for op, name, *_ in EXPECTED[case][side] if op == "drop_table"}
+                        remaining = relations(conn, tables_only=True)
+                        expected = {oid: table for oid, table in tables.items() if table not in dropped}
+                        actual = {oid: table for oid, table in remaining.items() if oid in tables}
+                        if actual != expected:
+                            raise AssertionError(("unexpected inherited OIDs", case, side, expected, actual))
                         views[side] = snapshot(conn, inherited, case, side)
 
                 with connect("base") as base:

@@ -1,0 +1,90 @@
+namespace executor
+
+// Collect physical range variables before opening a statement. The same
+// relation locks protect nested subqueries and both arms of a set operation.
+priv struct HeapSource { name: str, position: i32, unqualified: bool }
+
+priv fn query_sources(node: std.json.Value, mut sources: Vec<HeapSource>, ctes: Vec<str> = []) fails { NotFound } {
+    if node.is_array() {
+        for i in 0..node.len() { query_sources(node.at(i)?, mut sources, ctes)? }
+    } else if node is .Object { keys, .. } {
+        if (try node.get("RangeVar")) is .Ok(var) {
+            let schema = attribute(var, "schemaname") ?? ""
+            let name = attribute(var, "relname")?
+            if schema == "pg_catalog" || schema == "information_schema" ||
+                (schema.is_empty() && (ctes.contains(name) || catalog.system_relation(name).is_some())) { return }
+            parser.value_fields(var, ["relname", "alias", "schemaname", "inh", "relpersistence", "location"])?
+            if var.get("inh")?.as_bool() != .Some(true) { fail NotFound {} }
+            sources.push(.{ name: relation_name(schema, name), position: parser.value_location(var), unqualified: schema.is_empty() })
+            return
+        }
+        let names = ctes.clone()
+        if (try node.get("withClause")) is .Ok(clause) {
+            let list = clause.get("ctes")?
+            for i in 0..list.len() { names.push(attribute(list.at(i)?.get("CommonTableExpr")?, "ctename")?) }
+        }
+        for i in 0..keys.len() { query_sources(node.get(keys.get(i))?, mut sources, names)? }
+    }
+}
+
+priv fn read_sources(mut e: transactions.Engine, s: Session, query: std.json.Value, phase: Phase, mut binding: Binding)
+    -> Option<Vec<HeapSource>> needs { commit.Events, std.sys.Fs } fails { Diagnostic, transactions.Error, branches.Error, catalog.Error } {
+    let sources: Vec<HeapSource> = []
+    if (try query_sources(query, mut sources)) is .Err(_) { fail Diagnostic { code: "0A000" } }
+    if sources.is_empty() { return .Some([]) }
+    let names: Vec<str> = []
+    let keys: Vec<Vec<u8>> = []
+    for i in 0..sources.len() {
+        let source = sources[i]
+        let name = source.name.clone()
+        if phase == .Execute && binding is .Reads(bound) { name = bound[i].clone() }
+        else if source.unqualified && setting(s, "search_path").is_some() {
+            name = path_relation(mut e, s, name, false, source.position)?
+        }
+        let key = catalog.table_key(name)?
+        if source.unqualified && e.temporary_exists(s.tx, key)? { fail Diagnostic { code: "0A000" } }
+        names.push(name.clone())
+        keys.push(key)
+        sources[i].name = move name
+    }
+    if phase != .Execute && !e.read_relations(s.tx, keys)? { return .None }
+    if phase is .Bind(_) { binding = .Reads(names) }
+    .Some(move sources)
+}
+
+priv fn heap_rows(mut e: transactions.Engine, s: Session, source: HeapSource, describe: bool)
+    -> CatalogRows needs { std.sys.Clock } fails { Diagnostic, transactions.Error, branches.Error, catalog.Error } {
+    let name = source.name
+    let table = read_schema(mut e, s.tx, name, catalog.table_key(name)?, source.position)?
+    let access = row_access(mut e, s, table, "select", false, source.unqualified, source.position)?
+    let oid = if s.origins { object_id(mut e, s.tx, name)? } else { 0u32 }
+    let output = CatalogRows {}
+    for i in 0..table.columns.len() {
+        let field = table.columns[i]
+        output.columns.push(.{ field: .{ name: field.name.clone(), oid: field_oid(field),
+            modifier: field_modifier(field), table_oid: oid, number: if oid == 0 { 0 } else { attribute_number(table,i).to_i16() } } })
+    }
+    if !output.columns.is_empty() {
+        // Bind names even for unsupported physical values. A reference
+        // shared by two independent ranges is ambiguous before evaluation.
+        output.columns[0].missing = ["ctid", "xmin", "xmax", "cmin", "cmax", "tableoid"]
+    }
+    if !describe {
+        for record in records(mut e, s.tx, table, .All, .Heap, .Constant, access)? {
+            output.rows.push(scalar_row(record.values))
+        }
+    }
+    output
+}
+
+priv fn named_source(move source: CatalogRows, var: std.json.Value, mut aliases: Set<str>)
+    -> CatalogRows fails { NotFound, Diagnostic } {
+    let alias = attribute(var, "relname")?
+    if (try var.get("alias")) is .Ok(spec) {
+        parser.value_fields(spec, ["aliasname"])?
+        alias = attribute(spec, "aliasname")?
+    }
+    if !aliases.insert(alias.clone()) { fail Diagnostic { code: "42712" } }
+    for col in mut source.columns { col.alias = alias.clone() }
+    source
+}
