@@ -489,6 +489,8 @@ the restored value once, immediately before ReadyForQuery at Sync. Flush sends
 no notification. Committing the setting or completing COMMIT as ROLLBACK after
 failure sends no duplicate. Extended SET remains a separate target.
 
+The [bytea probe](../formal/bytea_process.py) checks inferred and explicit OID 17, arbitrary binary data, hex and escape input, NULL, empty values, primary and secondary indexes, rollback and committed rows after a release server restart. Text output uses PostgreSQL's default lowercase hex form.
+
 The [pgJDBC 42.7.8 connection test](../.ael/startup.k) connects to the local `main` with the JVM set to UTC. It checks `DateStyle=ISO`, `TimeZone=UTC` and the effect of the driver's standalone `SET application_name`. Connection pool operations that use the extended query protocol have separate acceptance criteria.
 
 In the Simple Query protocol, `COMMIT` and `ROLLBACK` outside an explicit transaction each produce warning `25P01`. A repeated `BEGIN` inside a transaction produces warning `25001`. Each warning appears once, immediately before its command completion. Moving from an implicit transaction into the first `BEGIN` produces no warning. In a failed transaction, the server rejects `BEGIN` with `25P02` and completes `COMMIT` as `ROLLBACK` without a warning.

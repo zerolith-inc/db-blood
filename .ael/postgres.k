@@ -69,11 +69,12 @@ ael.Operation(ref.component("postgres"), "execute") {
 }
 
 impl.Bind(ref.component("postgres")) {
-    owns = [impl.glob("pkg/parser/**"), impl.glob("pkg/executor/**"), impl.glob("pkg/catalog/**"), impl.glob("pkg/pgwire/**"), impl.glob("formal/sql_process.py"), impl.glob("formal/extended_process.py"), impl.glob("formal/savepoint_process.py"), impl.glob("formal/psql_dml.py"), impl.glob("formal/psql_process.py"), impl.glob("formal/catalog_joins.py"), impl.glob("formal/catalog_not_null.py")]
+    owns = [impl.glob("pkg/parser/**"), impl.glob("pkg/executor/**"), impl.glob("pkg/catalog/**"), impl.glob("pkg/pgwire/**"), impl.glob("formal/sql_process.py"), impl.glob("formal/extended_process.py"), impl.glob("formal/savepoint_process.py"), impl.glob("formal/psql_dml.py"), impl.glob("formal/psql_process.py"), impl.glob("formal/catalog_joins.py"), impl.glob("formal/catalog_not_null.py"), impl.glob("formal/bytea_process.py")]
 }
 
 impl.Bind(ref.invariant("sql_observations")) {
     verified_by = [
+        impl.file("formal/bytea_process.py", purpose = "Replay bytea format, inference, escape, index and rollback checks against PostgreSQL 18.7 and the release server, including restart."),
         impl.file("pkg/executor/projection_tests.blood", purpose = "Resolve projected names, source attributes, star expansion and portal rows at the historical cut after a live update and ADD COLUMN."),
         impl.file("pkg/executor/select_attributes_tests.blood", purpose = "Compare ordinary SELECT system attribute diagnostics, error precedence, NULL predicates and tableoid matches with PostgreSQL 18.7."),
         impl.file("pkg/executor/history_error_tests.blood", purpose = "Compare PostgreSQL 18.7 read-only diagnostics, character positions and failed transaction recovery for DML, locking SELECT and DDL."),
@@ -225,6 +226,7 @@ ael.Flow("client_matrix") {
         "Compare explicit and primary-key-implied NOT NULL constraints with PostgreSQL 18.7. Check one row per required table column, generated names and definitions, stable distinct identities, table and index nullability, psql descriptions and fresh identities on retry after ADD COLUMN rollback.",
         "With sqlx and PostgreSQL JDBC exercise pooling, prepared bindings, NULL and binary data, rollback and connection reuse after error.",
         ael.Step(ref.component("postgres").operation("protocol")) { action = "Use pgJDBC 42.7.8 in extended mode with prepareThreshold=-1. Commit bytea 00ff, NULL and empty bytes, then insert a fourth row in an explicit transaction. Require 23505 on a duplicate, 25P02 on the next insert and idle after rollback. Borrow the same physical connection again and require autocommit, binary int8 and bytea fields and exactly the three committed rows in key order." },
+        "Use bytea OID 17 with binary and text parameters and results. Distinguish all octets, NULL and empty, reject malformed escapes and mismatched types, check binary key order and uniqueness, roll back a change and recheck committed rows after restart.",
         "With each of Drizzle, Prisma, SQLAlchemy with Alembic, Django ORM and Active Record use its PostgreSQL provider for schema migration, relation load, parameterized CRUD, uniqueness failure, rollback and reconnect.",
         "Compare actual pg_catalog and information_schema queries including namespaces, classes, attributes, types, indexes, constraints, defaults and object relationships. Normalize generated identifiers by consistent identity mapping.",
         "Repeat branch-local operations after a fork. Verify the parent separately. Record any unsupported operation or work-around as a failing case for that workflow."
@@ -241,6 +243,7 @@ impl.Bind(ref.flow("client_matrix")) {
         impl.file("formal/catalog_not_null.py", purpose = "Compare pg_constraint, pg_get_constraintdef, pg_attribute and psql descriptions for required columns including a primary key, UTF-8 name collisions and transactional DDL."),
         impl.file("formal/postgres/keywords.tsv", purpose = "Freeze PostgreSQL 18.7 keyword categories for quote_ident and index definition comparisons."),
         impl.file("formal/describe_results.jsonl", purpose = "Preserve PostgreSQL 18.7 command tags, field names, types, modifiers and rows behind the psql display. Only the relation OID varies."),
+        impl.file("formal/bytea_process.py", purpose = "Check binary values, committed data and bytea type and collation metadata on both authenticated loopback servers."),
         impl.file("formal/postgres/JdbcPool.java", purpose = "Observe prepared writes, the fourth row and its byte 0x2a before failure, transaction states and binary results across two logical leases on one pgJDBC connection."),
         impl.file("nix/sqlancer.nix", purpose = "Run the JDBC probe with the pinned PostgreSQL driver and Unix socket transport."),
         impl.file("formal/postgres/compat.py", purpose = "Check the frozen JDBC transcript on PostgreSQL 18.7, reject mutations and compare the same workload on the peer."),
