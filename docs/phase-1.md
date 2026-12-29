@@ -86,7 +86,7 @@ Repeat options with `--cursor TOKEN` or `&cursor=TOKEN`. Each API retains 32 sca
 
 `zerolith branch view trial --at 42 --json`, `--at at:SECONDS`, `zerolith snapshot view save --json` and scoped `GET /view` return a cut and credential-free `target.dbname`. Connect as admin with `psql -d`.
 
-Login pins `history:BRANCH_ID:CUT` or `snapshot:SNAPSHOT_ID:CUT` read-only until disconnect. Retirement or release ends that session on its next statement. Snapshots survive retirement. Prefix names starting with `branch:`, `history:`, `snapshot:` or `name:` with `name:`.
+Login pins `history:BRANCH_ID:CUT` or `snapshot:SNAPSHOT_ID:CUT` read-only until disconnect. After retirement or release, Simple Query ends the session. Extended queries reject the old target and allow transaction recovery at Sync. Snapshots survive retirement. Prefix names starting with `branch:`, `history:`, `snapshot:` or `name:` with `name:`.
 
 ### Permissions and access
 
@@ -111,6 +111,17 @@ zerolith branch create B --from-template main --at 12
 zerolith branch create A/staging --from A
 zerolith branch create B/staging --from B
 ```
+
+To assign a request ID on the first call, supply both immutable IDs.
+For example, if A has ID 1, run
+`zerolith branch create staging --parent-id 1 --from id:1 --request-id r`.
+Use a single name with `--parent-id`. The source may be a different branch
+ID in the same scope or a snapshot selected with `--snapshot ID`.
+
+For a named path such as `A/staging`, let the CLI generate the request ID.
+Retry with that ID and the original arguments. If the journal is missing,
+use `zerolith request show r` with your request ID or supply the original
+parent and source IDs. The CLI refuses to resolve names again.
 
 - **Fork ancestry and authorization scope are independent.** A and B are separate protected production branches. Neither inherits the shared template's permissions or prior history. Later schema changes on `main` leave existing customer branches unchanged. Rolling changes out to all customers at once is outside Phase 1. Regular forks and restores stay within the same scope. You cannot initialize a customer from another customer or from masked data.
 - **Branch names resolve within a parent, and snapshot names resolve within an isolation scope.** For a user authorized only for A, the existence of B must have no effect on listings, counts, errors, statistics, diffs or retry results. Check this property when reusing pooled connections as well.
