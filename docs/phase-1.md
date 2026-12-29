@@ -212,6 +212,12 @@ artifact only on first success. A retry or `zerolith request show ID`
 recovers the export receipt alone. After a lost file delivery, start a
 new export with a fresh request ID.
 
+If the import reply is lost, run `zerolith request show move-copy --operator`
+on the receiving socket. This retrieves the recorded success or conflict
+without the export file. By default, `request show` checks the current
+database first and looks up the operator result only when the database has
+no decision for that ID. Use `--operator` to disambiguate a shared ID.
+
 The import receipt gives the database ID and `data_dir`. Start that database
 with `zerolith start --data-dir "$DATA_DIR" --port 5433` and its own
 `ZEROLITH_ADMIN_FILE`. Use a separate socket path if both servers run at once.

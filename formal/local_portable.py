@@ -30,18 +30,25 @@ def source(exe, root, output):
     with local["running"](exe, root / "db", port) as (proc, admin):
         db = api("GET", "/v1/context", 200)["database"]
         sql(port, "main", seed, "CREATE TABLE\nCREATE INDEX\nINSERT 0 2\n")
-        child = cli("branch", "create", "trial", "--from", "main")["id"]
-        sql(port, "trial", edits[0], "ALTER TABLE\nDELETE 1\nUPDATE 1\n")
-        grant = cli("access", "grant", "--branch", "trial", "--principal", "dev", "--sql-role", "reader",
+        template = str(catalog()["main"]["head"])
+        for customer in ("A", "B"):
+            cli("branch", "create", customer, "--from-template", "main", "--at", template)
+        child = cli("branch", "create", "A/staging", "--from", "A")["id"]
+        cli("branch", "create", "B/staging", "--from", "B")
+        sql(port, "B/staging", "UPDATE items SET label='other' WHERE id=2", "UPDATE 1\n")
+        sql(port, "A/staging", edits[0], "ALTER TABLE\nDELETE 1\nUPDATE 1\n")
+        grant = cli("access", "grant", "--branch", "A/staging", "--principal", "dev", "--sql-role", "reader",
                     "--rights", "connect,read")
         credential = api("POST", f"/v1/databases/{db}/credentials", 201,
                          dict(request_id="old-login", grant_id=grant["id"], ttl_seconds=600))
-        with closing(login(port, "trial", credential)) as reader:
+        with closing(login(port, "A/staging", credential)) as reader:
             check(reader.execute("SELECT id FROM items").fetchall(), [(2,)])
-        cut = catalog()["trial"]["head"]
-        sql(port, "trial", "UPDATE items SET label='later'; CREATE TABLE later_table(k bigint)",
+        cut = next(row["head"] for row in cli("branch", "list")["branches"] if row["id"] == child)
+        sql(port, "A/staging", "SELECT * FROM items ORDER BY id", "2|child|\n")
+        sql(port, "B/staging", "SELECT * FROM items ORDER BY id", "1|base\n2|other\n")
+        sql(port, "A/staging", "UPDATE items SET label='later'; CREATE TABLE later_table(k bigint)",
             "UPDATE 1\nCREATE TABLE\n")
-        cmd = ("branch", "export", "trial", "--at", str(cut), "--output")
+        cmd = ("branch", "export", "A/staging", "--at", str(cut), "--output")
         result = cli(*cmd, output)
         key = result["request_id"]
         check((result["operation"], result["id"], result["source_cut"]), ("export", child, cut))
@@ -56,10 +63,12 @@ def source(exe, root, output):
         blocked.write_bytes(b"untouched")
         cli(*cmd, blocked, error="delivery_failed")
         check(blocked.read_bytes(), b"untouched")
-        cli("branch", "drop", "trial")
-        cli("branch", "create", "trial", "--from", "main")
+        cli("branch", "drop", "A/staging")
+        cli("branch", "create", "A/staging", "--from", "A")
         local["stop"](proc, admin, signal.SIGKILL)
     with local["running"](exe, root / "db", port) as (proc, admin):
+        sql(port, "A/staging", "SELECT * FROM items ORDER BY id", "1|base\n2|keep\n")
+        sql(port, "B/staging", "SELECT * FROM items ORDER BY id", "1|base\n2|other\n")
         check(cli("request", "show", key), result)
         check(cli(*cmd, root / "retry", "--request-id", key), result)
         check((root / "retry").exists(), False)
@@ -114,12 +123,20 @@ def install(exe, root, output, digest, original, credential):
         check((saved["operation"], saved["name"], saved["admin"], saved["version"], saved["sha256"]),
               ("import", "copy", "postgres", 1, digest))
         check(saved["database"] in (original, operator), False)
+        moved = output.rename(root / "moved")
+        check(cli("request", "show", "move"), saved)
+        fork = cli("branch", "create", "trial", "--from", "id:0", "--request-id", "move")
+        check(cli("request", "show", "move"), fork)
+        check(cli("request", "show", "move", "--operator"), saved)
+        moved.rename(output)
         for _ in range(2):
             check(cli(*cmd, "--request-id", "move"), saved)
         api("POST", "/v1/imports", 409, request | dict(name="changed"))
         api("POST", "/v1/imports", 409, request | dict(artifact=damaged.hex(), sha256=sha256(damaged).hexdigest()))
         denied = cli(*cmd, "--request-id", "occupied", error="conflict")
         check(api("GET", "/v1/requests/occupied", 409), denied)
+        check(cli("request", "show", "occupied", error="conflict"), denied)
+        check(cli("request", "show", "occupied", "--operator", error="conflict"), denied)
         long_id = "x"*17000
         check(api("POST", "/v1/imports", 409, request | dict(request_id=long_id)),
               api("GET", "/v1/requests/" + long_id, 409))
@@ -130,6 +147,8 @@ def install(exe, root, output, digest, original, credential):
         with local["running"](exe, data, port) as (proc, admin):
             check(api("GET", "/v1/context", 200)["database"], saved["database"])
             check(api("GET", lookup, 200), saved)
+            check(cli("request", "show", "move"), saved)
+            check(cli("request", "show", "occupied", error="conflict"), denied)
             check(cli(*cmd, "--request-id", "occupied", error="conflict"), denied)
             check(list(catalog()), ["main"])
             cli("request", "show", "old-login", error="not_found")
