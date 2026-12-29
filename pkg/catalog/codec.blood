@@ -5,6 +5,7 @@ pub enum Error { Invalid, Corrupt }
 
 @derive(Eq, Show)
 pub struct Field {
+    numeric: Option<i64> = .None,
     name: str, kind: keys.Kind, primary: bool = false, required: bool = false,
     default_expr: str = "", generated: str = "", identity: str = "", not_null_name: str = "", validated: bool = true,
     not_null_oid: u32 = 0, primary_oid: u32 = 0, serial: bool = false, is_name: bool = false,
@@ -53,7 +54,7 @@ pub struct ForeignKey {
 pub struct Check { name: str, raw: str, validated: bool, oid: u32, column: u64 }
 
 @derive(Eq, Show)
-pub struct Table { primary_tail: Vec<u64> = [], checks: Vec<Check> = [], name: str, columns: Vec<Field>, indexes: Vec<Index>, reference: Option<ForeignKey> = .None }
+pub struct Table { dropped: Vec<u64> = [], primary_tail: Vec<u64> = [], checks: Vec<Check> = [], name: str, columns: Vec<Field>, indexes: Vec<Index>, reference: Option<ForeignKey> = .None }
 
 // Never persist the compiler's enum discriminants. These tags also separate
 // index definitions whose comparison bytes could coincide (including NULL).
@@ -99,10 +100,19 @@ priv fn valid_index(table: Table, idx: Index) -> bool {
 
 priv fn valid_table(table: Table) -> bool {
     if !valid_name(table.name) { return false }
+    let last = 0u64
+    if table.columns.len()+table.dropped.len() > 1600 { return false }
+    for slot in table.dropped {
+        if slot <= last || slot > table.columns.len()+table.dropped.len() { return false }
+        last = slot
+    }
     let fields: std.BTreeSet<str> = std.BTreeSet.new()
     for field in table.columns {
+        if field.numeric is .Some(modifier) {
+            if field.kind != .TextC || field.is_name || (modifier != -1 && (modifier < 65540 || modifier > 65538051)) { return false }
+        }
         if field.is_name && field.kind != .TextC { return false }
-        if !field.identity.is_empty() && (field.kind != .Int4 || !field.required || (field.identity != "d" && field.identity != "a")) { return false }
+        if !field.identity.is_empty() && ((field.kind != .Int4 && field.kind != .Bigint) || !field.required || (field.identity != "d" && field.identity != "a")) { return false }
         if field.serial && (!(field.kind is .Int4) || !field.required || !field.primary) { return false }
         if !field.required && field.not_null_oid != 0 { return false }
         if !field.primary && field.primary_oid != 0 { return false }
@@ -150,11 +160,15 @@ pub fn encode(table: Table) -> Vec<u8> fails { Error } {
     let out: Vec<u8> = []
     out.push_str("ZCT7")
     put_name(mut out, table.name)
-    out.push_u64_be(table.columns.len() | (table.primary_tail.len() << 56))
+    // Relation metadata stores physical column slots separately from
+    // the compact row payload. Dropped attribute numbers never get reused.
+    out.push_u64_be(table.columns.len() | (table.dropped.len() << 32) | (table.primary_tail.len() << 56))
+    for slot in table.dropped { out.push_u64_be(slot) }
     for pos in table.primary_tail { out.push_u64_be(pos) }
     for field in table.columns {
         put_name(mut out, field.name)
-        out.push(kind_tag(field.kind)?)
+        if field.numeric is .Some(modifier) { out.push(7); out.push_u32_be(modifier.to_u32()) }
+        else { out.push(kind_tag(field.kind)?) }
         if field.kind is .Varchar(n) { out.push_u32_be(n) }
         let flags: u8 = if field.primary { 1 } else { 0 }
         if field.required { flags += 2 }
@@ -216,7 +230,11 @@ pub fn decode(data: Vec<u8>) -> Table fails { Error } {
     if !std.bytes.eq(magic, "ZCT7") { fail .Corrupt }
     let name = read_name(mut r)?
     let .Some(header) = r.u64_be() else { fail .Corrupt }
-    let count = header & 0x00ff_ffff_ffff_ffff
+    let count = header & 0xffff_ffff
+    let holes = (header >> 32) & 0xff_ffff
+    if count + holes > 1600 { fail .Corrupt }
+    let dropped: Vec<u64> = []
+    for _ in 0..holes { dropped.push(r.u64_be() ?? fail Error.Corrupt) }
     let primary_tail: Vec<u64> = []
     for _ in 0..(header >> 56) { primary_tail.push(r.u64_be() ?? fail Error.Corrupt) }
     if count > r.remaining() / 11 { fail .Corrupt }
@@ -224,7 +242,12 @@ pub fn decode(data: Vec<u8>) -> Table fails { Error } {
     for _ in 0..count {
         let field = read_name(mut r)?
         let .Some(tag) = r.u8() else { fail .Corrupt }
-        let kind = read_kind(tag)?
+        let numeric: Option<i64> = .None
+        let kind = if tag == 7 {
+            let modifier = r.u32_be() ?? fail Error.Corrupt
+            numeric = .Some(modifier.to_i32().to_i64())
+            keys.Kind.TextC
+        } else { read_kind(tag)? }
         if kind is .Varchar(_) {
             let n = r.u32_be() ?? fail Error.Corrupt
             if n > 10485760 { fail Error.Corrupt }
@@ -240,7 +263,7 @@ pub fn decode(data: Vec<u8>) -> Table fails { Error } {
         let not_null_oid = if required { r.u32_be() ?? fail Error.Corrupt } else { 0u32 }
         let primary = (flags & 1) != 0
         let primary_oid = if primary { r.u32_be() ?? fail Error.Corrupt } else { 0u32 }
-        columns.push(.{ name: field, default_expr, generated, identity, not_null_name, validated, kind, primary, required, not_null_oid, primary_oid, serial: (flags & 4) != 0, is_name: (flags & 8) != 0 })
+        columns.push(.{ name: field, numeric, default_expr, generated, identity, not_null_name, validated, kind, primary, required, not_null_oid, primary_oid, serial: (flags & 4) != 0, is_name: (flags & 8) != 0 })
     }
     let checks: Vec<Check> = []
     let rules = r.u64_be() ?? fail Error.Corrupt
@@ -283,7 +306,7 @@ pub fn decode(data: Vec<u8>) -> Table fails { Error } {
         reference = .Some(.{ oid, name: constraint, column, tail, targets, full: (flags & 4) != 0, parent, target, deferrable: (flags & 1) != 0,
             deferred: (flags & 2) != 0, update: actions[..1].clone(), delete: actions[1..].clone() })
     }
-    let table = Table { name, checks, primary_tail, columns, indexes, reference }
+    let table = Table { name, checks, dropped, primary_tail, columns, indexes, reference }
     if !r.is_empty() || !valid_table(table) { fail .Corrupt }
     table
 }
