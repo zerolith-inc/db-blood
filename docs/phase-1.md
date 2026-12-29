@@ -2,7 +2,7 @@
 
 **Use your existing PostgreSQL applications and give an agent a writable database forked from a point in production history.** The agent can add columns or delete rows without affecting production. When the work is done, you can inspect the diff and discard the entire branch. To bring changes from a regular fork into production, an administrator must review their effects on production and explicitly approve them.
 
-We are building the initial server, SQL engine, storage, replication, management API and CLI in **Blood**. The goal is a self-hosted, open-source database that runs as a single Linux binary. Today, the [local branchable KV store](branch-kv.md) can run [multiple transactions](transaction-schedules.md#coverage-in-bloods-key-value-layer), and you can [test the demo SQL directly in Blood](verification-map.md#m5-branching-and-ddl). Administrators can connect to `main` with `psql` on the [local server](verification-map.md#m6-local-connections). The rest of this guide describes the Phase 1 specification, including the planned management API and CLI.
+We are building the initial server, SQL engine, storage, replication, management API and CLI in **Blood**. The goal is a self-hosted database that runs as a single Linux binary. The source is available under the [Functional Source License (FSL-1.1-ALv2)](../LICENSE.md). Today, the [local branchable KV store](branch-kv.md) can run [multiple transactions](transaction-schedules.md#coverage-in-bloods-key-value-layer), and you can [test the demo SQL directly in Blood](verification-map.md#m5-branching-and-ddl). Administrators can connect to `main` with `psql` on the [local server](verification-map.md#m6-local-connections). The rest of this guide describes the Phase 1 specification, including the planned management API and CLI.
 
 See the [implementation milestones](milestones.md) for the development sequence and acceptance criteria at each stage.
 
@@ -76,7 +76,7 @@ See [management API and CLI inputs, outputs and errors](../.ael/control.k).
 
 ### A production branch for each customer
 
-Under the [customer isolation acceptance criteria](../.ael/branch_scope.k), the application maps each customer ID to the database ID and the production branch's immutable ID. Branch IDs are unique only within a database. Running the open-source database requires no customer registry, organizations, contracts, pricing plans or placement automation. The design trusts database administrators. All branches in a database share commit order, hardware and a recovery unit. The design does not prevent inference from timing or guarantee dedicated performance or fault isolation.
+Under the [customer isolation acceptance criteria](../.ael/branch_scope.k), the application maps each customer ID to the database ID and the production branch's immutable ID. Branch IDs are unique only within a database. Running the database requires no customer registry, organizations, contracts, pricing plans or placement automation. The design trusts database administrators. All branches in a database share commit order, hardware and a recovery unit. The design does not prevent inference from timing or guarantee dedicated performance or fault isolation.
 
 For example, an administrator verifies that the schema and seed data at version 12 of `main` contain no customer information and approves that version for each new customer. The following commands are planned.
 
@@ -93,6 +93,8 @@ zerolith branch create B/staging --from B
 - **Exports and imports cover a single committed version.** Use `zerolith branch export A --at VERSION --output FILE` to export the schema, rows, index definitions, sequence state and masking provenance. The export excludes source permissions, credentials and history. Use `zerolith branch import NAME --input FILE` to validate a trusted export and publish it atomically as the protected `main` of a new database. Imports cannot overwrite an existing database or remove masking.
 
 Management retries use the database, authenticated principal and request ID to identify the operation. Database creation and imports use the local store, operator and request ID. Database IDs could overlap across tenants in the old format, so the database rejects that format and preserves the original files. Start the new format in an empty storage location.
+
+Local branch checkpoints require a complete `ZBD1` directory log starting at version zero. Recovery rejects missing logs and nonzero origins before changing any files. It checks each decision against the directory at that version. A nested fork or restore can return `Missing` if its source or parent is unavailable or their scopes differ. Restoring a private snapshot at the top level also returns `Missing` while a live branch remains in that scope. A name stays occupied by the same ID until a replacement can be created. A collected fork that supplied a snapshot still needs its own retirement position.
 
 The same leaf name is available under distinct parents, such as `A/staging` and `B/staging`. A duplicate under the same parent conflicts. Customer isolation still requires [end-to-end verification](verification-map.md) of access decisions. Do not rely on it to separate customers until the implementation passes acceptance tests on a real system.
 

@@ -66,8 +66,8 @@ pub struct Located {
     savepoint: Option<Savepoint> = .None,
 }
 
-priv fn location(node: std.json.Value) -> i32 {
-    let .Ok(value) = try node.get("location") else { return 0 }
+priv fn location(node: std.json.DocNode) -> i32 {
+    let .Some(value) = node.get("location") else { return 0 }
     let .Some(n) = value.as_u64() else { return 0 }
     if n >= 2147483647 { return 0 }
     n.to_i32() + 1
@@ -82,22 +82,24 @@ pub fn character_position(sql: str, byte: i32) -> i32 {
 
 pub fn located(sql: str) -> Vec<Located> needs { PgQuery } fails { Error } {
     let json = parse(sql)?
-    let .Ok(root) = try std.json.Value.parse(json) else { fail .InvalidResult }
-    let .Ok(nodes) = try root.get("stmts") else { fail .InvalidResult }
+    // Borrow nodes from one validated document. Only the decoded statements
+    // outlive the JSON, even for large batches and projections.
+    let .Ok(doc) = try std.json.Doc.parse(json) else { fail .InvalidResult }
+    let .Some(nodes) = doc.root().get("stmts") else { fail .InvalidResult }
     if !nodes.is_array() { fail .InvalidResult }
     let out: Vec<Located> = []
-    for i in 0..nodes.len() {
-        let .Ok(item) = try nodes.at(i) else { fail .InvalidResult }
-        let .Ok(stmt) = try item.get("stmt") else { fail .InvalidResult }
+    let statements = nodes.elems()
+    while statements.next(nodes) is .Some(item) {
+        let .Some(stmt) = item.get("stmt") else { fail .InvalidResult }
         let at = Locations { values: [] }
-        if (try stmt.get("TransactionStmt")) is .Ok(tx) && (try savepoint(tx)) is .Ok(command) {
+        if stmt.get("TransactionStmt") is .Some(tx) && (try savepoint(tx)) is .Ok(command) {
             out.push(.{ statement: .Unsupported, at, savepoint: .Some(command) })
             continue
         }
         let decoded: Option<Statement> = try statement(stmt, mut at)
         // A locking read remains unsupported for execution. Keep its
         // operands separately for analysis on read-only connections.
-        if (try stmt.get("SelectStmt")) is .Ok(query) && (try query.get("lockingClause")) is .Ok(_) {
+        if stmt.get("SelectStmt") is .Some(query) && query.get("lockingClause") is .Some(_) {
             out.push(.{ statement: .Unsupported, at, locking: .Some(decoded ?? Statement.Unsupported) })
         } else { out.push(.{ statement: decoded ?? Statement.Unsupported, at }) }
     }
@@ -106,33 +108,38 @@ pub fn located(sql: str) -> Vec<Located> needs { PgQuery } fails { Error } {
 
 // The AST comes only from the pinned grammar. For each supported node
 // require all fields to be understood, including nested clauses.
-priv fn fields(node: std.json.Value, allowed: [str]) fails { NotFound } {
-    let .Object { keys, .. } = node else { fail NotFound {} }
-    for i in 0..keys.len() {
+priv fn fields(node: std.json.DocNode, allowed: [str]) fails { NotFound } {
+    if !node.is_object() { fail NotFound {} }
+    let members = node.fields()
+    while members.next(node) is .Some(member) {
         let known = for key in allowed {
-            if key == keys.get(i) { break true }
+            if member.key_eq(key) { break true }
         } else { false }
         if !known { fail NotFound {} }
     }
 }
 
-priv fn text(node: std.json.Value, key: str) -> str fails { NotFound } {
-    node.get(key)?.as_str() ?? fail NotFound {}
+priv fn child(node: std.json.DocNode, key: str) -> std.json.DocNode from { node } fails { NotFound } {
+    node.get(key) ?? fail NotFound {}
 }
 
-priv fn one(nodes: std.json.Value) -> std.json.Value fails { NotFound } {
+priv fn text(node: std.json.DocNode, key: str) -> str fails { NotFound } {
+    child(node, key)?.as_str() ?? fail NotFound {}
+}
+
+priv fn one(nodes: std.json.DocNode) -> std.json.DocNode from { nodes } fails { NotFound } {
     if nodes.len() != 1 { fail NotFound {} }
-    nodes.at(0)?
+    nodes.at(0) ?? fail NotFound {}
 }
 
-priv fn relation(node: std.json.Value, mut at: Locations) -> str fails { NotFound } {
+priv fn relation(node: std.json.DocNode, mut at: Locations) -> str fails { NotFound } {
     fields(node, ["relname", "inh", "relpersistence", "location"])?
-    if text(node, "relpersistence")? != "p" || node.get("inh")?.as_bool() != .Some(true) { fail NotFound {} }
+    if text(node, "relpersistence")? != "p" || child(node, "inh")?.as_bool() != .Some(true) { fail NotFound {} }
     at.relation = location(node)
     text(node, "relname")?
 }
 
-priv fn savepoint(tx: std.json.Value) -> Savepoint fails { NotFound } {
+priv fn savepoint(tx: std.json.DocNode) -> Savepoint fails { NotFound } {
     fields(tx, ["kind", "location", "savepoint_name"])?
     let kind = text(tx, "kind")?
     let name = text(tx, "savepoint_name")?
@@ -142,17 +149,17 @@ priv fn savepoint(tx: std.json.Value) -> Savepoint fails { NotFound } {
     fail NotFound {}
 }
 
-priv fn statement(node: std.json.Value, mut at: Locations) -> Statement fails { NotFound } {
-    if (try node.get("VariableSetStmt")) is .Ok(setting) {
+priv fn statement(node: std.json.DocNode, mut at: Locations) -> Statement fails { NotFound } {
+    if node.get("VariableSetStmt") is .Some(setting) {
         fields(setting, ["kind", "name", "args", "location", "is_local"])?
-        let local = (try setting.get("is_local")) is .Ok(flag) && flag.as_bool() == .Some(true)
+        let local = setting.get("is_local") is .Some(flag) && flag.as_bool() == .Some(true)
         if !std.text.eq_ignore_ascii_case(text(setting, "name")?, "application_name") { fail NotFound {} }
         let kind = text(setting, "kind")?
         if kind == "VAR_SET_DEFAULT" { return .SetApplicationName { value: .None, local } }
         if kind != "VAR_SET_VALUE" { fail NotFound {} }
-        let arg = one(setting.get("args")?)?
+        let arg = one(child(setting, "args")?)?
         // SET preserves the grammar's float spelling, including trailing zeros.
-        if (try arg.get("A_Const")?.get("fval")) is .Ok(number) {
+        if child(arg, "A_Const")?.get("fval") is .Some(number) {
             return .SetApplicationName { value: .Some(text(number, "fval")?), local }
         }
         let name = match literal(arg)? {
@@ -162,7 +169,7 @@ priv fn statement(node: std.json.Value, mut at: Locations) -> Statement fails { 
         }
         return .SetApplicationName { value: .Some(name), local }
     }
-    if (try node.get("TransactionStmt")) is .Ok(tx) {
+    if node.get("TransactionStmt") is .Some(tx) {
         fields(tx, ["kind", "location"])?
         let kind = text(tx, "kind")?
         if kind == "TRANS_STMT_BEGIN" || kind == "TRANS_STMT_START" { return .Begin }
@@ -170,20 +177,20 @@ priv fn statement(node: std.json.Value, mut at: Locations) -> Statement fails { 
         if kind == "TRANS_STMT_ROLLBACK" { return .Rollback }
         fail NotFound {}
     }
-    if (try node.get("SelectStmt")) is .Ok(query) { return select_rows(query, mut at)? }
-    if (try node.get("InsertStmt")) is .Ok(insert) { return insert_rows(insert, mut at)? }
-    if (try node.get("DeleteStmt")) is .Ok(del) {
+    if node.get("SelectStmt") is .Some(query) { return select_rows(query, mut at)? }
+    if node.get("InsertStmt") is .Some(insert) { return insert_rows(insert, mut at)? }
+    if node.get("DeleteStmt") is .Some(del) {
         fields(del, ["relation", "whereClause"])?
-        return .Delete { table: relation(del.get("relation")?, mut at)?, predicate: predicate(del, mut at)? }
+        return .Delete { table: relation(child(del, "relation")?, mut at)?, predicate: predicate(del, mut at)? }
     }
-    if (try node.get("UpdateStmt")) is .Ok(update) {
+    if node.get("UpdateStmt") is .Some(update) {
         fields(update, ["relation", "targetList", "whereClause"])?
-        let target = one(update.get("targetList")?)?.get("ResTarget")?
+        let target = child(one(child(update, "targetList")?)?, "ResTarget")?
         fields(target, ["name", "val", "location"])?
         at.target = location(target)
-        at.assignment = location(target.get("val")?.get("A_Const")?)
-        return .Update { table: relation(update.get("relation")?, mut at)?, column: text(target, "name")?,
-            value: literal(target.get("val")?)?, predicate: predicate(update, mut at)? }
+        at.assignment = location(child(child(target, "val")?, "A_Const")?)
+        return .Update { table: relation(child(update, "relation")?, mut at)?, column: text(target, "name")?,
+            value: literal(child(target, "val")?)?, predicate: predicate(update, mut at)? }
     }
     ddl(node, mut at)?
 }
