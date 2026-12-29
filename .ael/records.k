@@ -71,7 +71,7 @@ ael.Component("storage_reference") {
 
 impl.Bind(ref.component("storage_reference")) {
     owns = [impl.glob("formal/records.py"), impl.glob("formal/branch_oracle.py"), impl.glob("formal/branch_process.py"), impl.glob("formal/branch_stateful.py"), impl.glob("formal/histories.py"), impl.glob("formal/replay.py"),
-        impl.glob("formal/archive_gc.py"), impl.glob("formal/archive_restore.py"), impl.glob("formal/s3_restore.py"), impl.glob("formal/retained_index.py")]
+        impl.glob("formal/archive_gc.py"), impl.glob("formal/archive_restore.py"), impl.glob("formal/publication_guard.py"), impl.glob("formal/s3_restore.py"), impl.glob("formal/retained_index.py")]
 }
 
 ael.Operation(ref.component("storage"), "journal_replay") {
@@ -116,6 +116,8 @@ ael.Flow("archive_interruption_cases") {
         "Pass the selected publication and unsliced WAL to the host. Require the reported database position and installed bytes to match the selection. Refuse a legacy tenant-bearing record or a different database, generation, position, head extent or dependency identity, even when the object's own checksum is valid. Keep the archive and existing targets unchanged. During replay and after WAL sync, require the destination to remain unpublished and exclude another restore.",
         "On a loopback S3-compatible server fetch all selected dependencies twice into independent empty destinations. With WAL through 13 require exactly position 12, selected bytes, two restarts, the released pin and the next version. Observe each GET. Refuse a missing run (404), a successful response one byte short of the required WAL extent or an offline endpoint without publishing db, even with valid local files under the same keys.",
         "At the database prefix on loopback S3, reject legacy storage names without a selector and alongside a valid publication. Check every page before upload or selected restore. Preserve the source and all objects. Permit interrupted V2 objects, an exact retry and unrelated databases.",
+        "Refuse a nested legacy WAL at the database prefix. Restore the selected position through 65,536 ordered one-key pages and again after adding an unselected object. Reject empty continuation pages and non-advancing keys.",
+        "After preparation, remove or damage a replacement WAL locally and on S3. Refuse selector replacement, restore 11 and retry to 13 after repair. During the last remote listing before a quiescent receipt, substitute an equal-length valid source history. Refuse without replacing that receipt or the selector.",
         "Insert an obsolete S3 WAL key after upload, during replay or after receipt sync. On resumption refuse the selector switch and keep all existing objects. Preserve the original source or the already durable receipt. Remove the key and retry.",
         "On anonymous loopback S3 check conditional create and replacement against a stale ETag. Use separate quiescent sources. Delay an initial publication and a replacement after lineage sync. Refuse both stale completions. Reject a different body under an immutable key without overwriting it. Kill before switching and after switching but before reply. Retry the exact publication, reject a divergent successor even with a fresh token, delete the sources and restore the selected position 12 twice. A missing WAL must prevent installation.",
         "With 11 selected locally and on loopback S3, kill the quiescent publisher twice during verification of 12. Bound scratch to one replay under .archive-v2/replay-<database hex>, exclude competing source owners and preserve unrelated .verify-* files. Flip the first WAL byte or remove the manifest and require refusal without changing scratch, the source or the destination. Restore 11 before retry, then publish and restore 12 with no scratch left.",
@@ -134,6 +136,7 @@ ael.Flow("archive_interruption_cases") {
 impl.Bind(ref.flow("archive_interruption_cases")) {
     verified_by = [
         impl.file("formal/LiveArchive.tla", purpose = "Interleave one pinned upload, one commit and one rotation. Check selector safety and retry after GC with and without a PUT reply."),
+        impl.file("formal/publication_guard.py", purpose = "Preserve a recoverable selection across loss of a prepared dependency and changes to a quiescent writer during publication."),
         impl.file("formal/s3_restore.py", purpose = "Check the selected dependency GETs and isolated installation against a disposable loopback S3 endpoint, including missing, short and offline reads."),
         impl.file("formal/ArchiveLineage.tla", purpose = "Check both outcomes of an interrupted selector switch followed by checkpoint and GC, including a competing restore of the previous point."),
         impl.file("formal/ArchiveRestore.tla", purpose = "Generate isolated recovery schedules on either side of external publication and reject admission before complete replay and sync."),

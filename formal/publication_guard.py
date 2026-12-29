@@ -1,0 +1,116 @@
+"""Faults after archive replay, before receipt sync and selector replacement."""
+from hashlib import sha256
+from pathlib import Path
+import runpy
+import shutil
+import subprocess
+import sys
+import tempfile
+
+s3 = runpy.run_path(str(Path(__file__).with_name("s3_restore.py")))
+fixture, compare, WAL, HEAD = (s3[k] for k in ("fixture", "compare", "WAL", "HEAD"))
+
+
+def check(root, port=None):
+    root.mkdir(exist_ok=True)
+    files, points = fixture["archive"](root / "fixture")
+    source = root / "source"
+    fixture["stage"](source, files, points[11])
+    objects = root / "store/zdb/database-v2" / ("02" * 16) if port else root / "objects"
+    if not port:
+        objects.mkdir(mode=0o700, parents=True)
+    selector = objects / "selected-v2"
+    receipt = source / "log2-1/lineage.v3"
+
+    def command(db, action, expected="-", pause="-", endpoint=port):
+        return [sys.argv[1], db, action if port else action + "-local", pause,
+                str(endpoint or objects), expected]
+
+    def publish(position, expected="-"):
+        out = subprocess.check_output(command(source, "publish", expected), timeout=10, text=True)
+        record = selector.read_bytes()
+        compare("publication", out, f"published {position} {record[-32:].hex()}\n")
+        return record
+
+    def cold(position):
+        target = root / "restore"
+        target.mkdir(mode=0o700)
+        out = subprocess.check_output(command(target, "cold"), timeout=10, text=True)
+        compare("cold restore", out, f"restored {position}\n")
+        db = target / "db.v2"
+        if position == 11:
+            fixture["restored"](db, 11)
+        else:
+            compare("restored history", (db / WAL).read_bytes(), (source / WAL).read_bytes())
+            fixture["at13"](db, "inspect")
+        shutil.rmtree(target)
+
+    prior = publish(11)
+    old = prior[-32:].hex()
+    cold(11)
+    fixture["invoke"](source, "release", fixture["cases"]["release"])
+    fixture["at13"](source, "edit")
+    data = (source / WAL).read_bytes()
+    candidate = objects / ("v2-" + sha256(data).hexdigest())
+
+    if port:
+        # Reversing edit and release gives another valid history through
+        # 13 with the same WAL extent and a different head and digest.
+        other = root / "other"
+        fixture["stage"](other, files, points[11])
+        for action in ("edit", "release", "inspect"):
+            subprocess.run([sys.argv[1], other, action, "-"], check=True,
+                           stdout=subprocess.DEVNULL, timeout=10)
+        before = receipt.read_bytes()
+        original = {name: (source / name).read_bytes() for name in (WAL, HEAD)}
+        for name, content in original.items():
+            replacement = (other / name).read_bytes()
+            compare(name, (len(replacement), replacement == content), (len(content), False))
+        listings = 0
+
+        def replace(body):
+            nonlocal listings
+            listings += 1
+            # One page each at admission, after upload and after replay.
+            if listings == 3:
+                for name in original:
+                    shutil.copyfile(other / name, source / name)
+            return body
+
+        with s3["blocked_put"](port, False, None, replace) as (relay, _, _):
+            fixture["refused"](command(source, "publish", old, endpoint=relay))
+        compare("post-replay listing", listings, 3)
+        compare("previous receipt", receipt.read_bytes(), before)
+        compare("previous selector", selector.read_bytes(), prior)
+        compare("replacement", (source / WAL).read_bytes(), (other / WAL).read_bytes())
+        subprocess.run([sys.argv[1], source, "inspect", "-"], check=True,
+                       stdout=subprocess.DEVNULL, timeout=10)
+        cold(11)
+        for name, content in original.items():
+            (source / name).write_bytes(content)
+
+    for fault in ("missing", "corrupt"):
+        with s3["paused"](command(source, "publish", old, "archive_prepared"), resume=True):
+            compare("uploaded WAL", candidate.read_bytes(), data)
+            prepared = receipt.read_bytes()
+            if fault == "missing":
+                candidate.unlink()
+            else:
+                candidate.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+        compare(fault, selector.read_bytes(), prior)
+        compare("durable preparation", receipt.read_bytes(), prepared)
+        cold(11)
+        if fault == "corrupt":
+            candidate.unlink()
+    publish(13, old)
+    cold(13)
+    print(f"Publication guards ({'S3' if port else 'local'}): retained 11, retried and restored 13.")
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as directory:
+        check(Path(directory) / "local")
+        remote = Path(directory) / "remote"
+        (remote / "store/zdb").mkdir(parents=True)
+        with s3["server"](remote, writable=True) as (port, _):
+            check(remote, port)
