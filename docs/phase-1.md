@@ -502,6 +502,16 @@ or a held archive pin stores one fixed-size `cutover.v1` in the next log.
 It binds the two manifest digests, the previous WAL length and digest,
 the prior receipt and the held copy to that switch. It is never a restore
 dependency or a replacement for the selected manifest.
+
+An unpublished log needs independent evidence for each complete receipt,
+including a temporary one. The installed cutover and any fully staged next
+selector must agree. Earlier directories with just a complete staged selector
+can still prove the binding. Without either witness, even matching tokens
+cannot distinguish another checkpoint and recovery leaves the files intact.
+Cleanup syncs receipt removal before removing either witness. Publication
+also checks the active log's temporary receipts before retiring the preceding
+generation's receipt, even when its WAL has already been removed.
+
 Each journal frame must contain one put at the empty key. A member also
 checks the checkpoint, accepted ballot and publication markers against
 the complete WAL before replay, repair or collection. A failed decision
