@@ -72,14 +72,16 @@ class Member:
                     raise
                 return None
 
-        def wait(readers, writers):
-            remaining = deadline - time.monotonic()
-            ready = remaining > 0 and any(select.select(readers, writers, [], remaining))
+        def check_deadline(ready=True):
             if not ready or time.monotonic() >= deadline:
                 exchange["elapsed"] = time.monotonic() - start
                 if data and (prefix := received(on_timeout=True)) is not None:
                     exchange["response"] = prefix
                 raise TimeoutError(command)
+
+        def wait(readers, writers):
+            remaining = deadline - time.monotonic()
+            check_deadline(remaining > 0 and any(select.select(readers, writers, [], remaining)))
 
         fd = self.process.stdin.fileno()
         payload = command if isinstance(command, bytes) else command.encode()
@@ -98,6 +100,7 @@ class Member:
             # performs at most one pipe read before we check the deadline again.
             chunk = out.read1(65536)
             data.extend(chunk)
+            check_deadline()
             if not chunk or b"\n" in chunk:
                 break
         line = received()
@@ -265,13 +268,15 @@ def large_history(stack, root, traffic):
     require(accepted(two.serve("fresh", three)[0]), events)
 
 
-def orphan_request(stack, root, operation, crash, traffic):
+def orphan_request(stack, root, operation, crash, traffic, *, paused=False):
     """3 never hears of a higher ballot. Send the actual request after the cut."""
     one, two, three = start_at_a(stack, root, traffic)
     b = three.send("follow " + one.send("propose 1 B"))
     probe = one.send("publish " + b if operation == "publish" else "fresh")
     request = one.send(three.send(probe))
     require(request.split()[0], "decide")
+    if paused:
+        require(three.send(request.replace("decide ", "pause-claim ", 1)), "contended")
     if crash:
         one = restart(stack, root, one, traffic)
         require(establish(two, one, 2), ["A", "B"])
@@ -282,9 +287,12 @@ def orphan_request(stack, root, operation, crash, traffic):
         channel, = root.glob("decision-*")
         traffic.append(dict(cut=channel.name))
         channel.unlink()
+    denied(three.send("" if paused else request))
     require(json.loads(three.send("inspect"))["epoch"], 1)
-    denied(three.send(request))
     require(three.send("publication"), "1")
+    if paused:
+        three = restart(stack, root, three, traffic)
+        require(three.send("publication"), "1")
     if crash:
         require(accepted(two.serve("fresh", one)[0]), ["A", "B", "C"])
     else:
@@ -692,6 +700,12 @@ if __name__ == "__main__":
                     active["case"] = "orphan-request"
                     orphan_request(stack, Path(root) / "orphan", "fresh" if sync == "one" else "publish",
                                    reply == "drop", traffic[key])
+        for operation in ("fresh", "publish"):
+            key = f"owner-exit-{operation}"
+            active = dict(schedule=key)
+            traffic[key] = []
+            with tempfile.TemporaryDirectory() as root, ExitStack() as stack:
+                orphan_request(stack, Path(root) / key, operation, True, traffic[key], paused=True)
         active = dict(schedule="inconsistent-probe")
         traffic["inconsistent-probe"] = []
         with tempfile.TemporaryDirectory() as root, ExitStack() as stack:
@@ -770,6 +784,6 @@ if __name__ == "__main__":
         raise
     target.write_text(json.dumps(runs, indent=2, sort_keys=True) + "\n")
     print("Handoff: 4 Blood histories, 3 independent WALs, 4 SIGKILLs, AC and ABC.")
-    print("Peer decisions: 4 delivery windows, 4 lost publications, 4 orphan requests.")
+    print("Peer decisions: 4 delivery windows, 4 lost publications, 4 orphan requests and 2 owner exits during delivery.")
     print("Handoff: multi-read votes published through restart and election.")
     print("Peer head faults: recovered A after preflight rejection and AB after WAL sync.")
