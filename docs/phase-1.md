@@ -2,7 +2,7 @@
 
 **Use your existing PostgreSQL applications and give an agent a writable database forked from a point in production history.** The agent can add columns or delete rows without affecting production. When the work is done, you can inspect the diff and discard the entire branch. To bring changes from a regular fork into production, an administrator must review their effects on production and explicitly approve them.
 
-We are building the initial server, SQL engine, storage, replication, management API and CLI in **Blood**. The goal is a self-hosted, open-source database that runs as a single Linux binary. Today, the [local branchable KV store](branch-kv.md) can run [multiple transactions](transaction-schedules.md#coverage-in-bloods-key-value-layer), and you can [test the demo SQL directly in Blood](verification-map.md#m5-branching-and-ddl). Administrators can connect to `main` with `psql` on the [local server](verification-map.md#m6-local-connections). The rest of this guide describes the Phase 1 specification, including the planned management API and CLI.
+We are building the initial server, SQL engine, storage, replication, management API and CLI in **Blood**. The goal is a self-hosted database that runs as a single Linux binary. We plan to publish the source under the [Functional Source License (FSL)](https://fsl.software/). Today, the [local branchable KV store](branch-kv.md) can run [multiple transactions](transaction-schedules.md#coverage-in-bloods-key-value-layer), and you can [test the demo SQL directly in Blood](verification-map.md#m5-branching-and-ddl). Administrators can connect to `main` with `psql` on the [local server](verification-map.md#m6-local-connections). The rest of this guide describes the Phase 1 specification, including the planned management API and CLI.
 
 See the [implementation milestones](milestones.md) for the development sequence and acceptance criteria at each stage.
 
@@ -76,7 +76,7 @@ See [management API and CLI inputs, outputs and errors](../.ael/control.k).
 
 ### A production branch for each customer
 
-Under the [customer isolation acceptance criteria](../.ael/branch_scope.k), the application maps each customer ID to the database ID and the production branch's immutable ID. Branch IDs are unique only within a database. Running the open-source database requires no customer registry, organizations, contracts, pricing plans or placement automation. The design trusts database administrators. All branches in a database share commit order, hardware and a recovery unit. The design does not prevent inference from timing or guarantee dedicated performance or fault isolation.
+Under the [customer isolation acceptance criteria](../.ael/branch_scope.k), the application maps each customer ID to the database ID and the production branch's immutable ID. Branch IDs are unique only within a database. Running the database requires no customer registry, organizations, contracts, pricing plans or placement automation. The design trusts database administrators. All branches in a database share commit order, hardware and a recovery unit. The design does not prevent inference from timing or guarantee dedicated performance or fault isolation.
 
 For example, an administrator verifies that the schema and seed data at version 12 of `main` contain no customer information and approves that version for each new customer. The following commands are planned.
 
