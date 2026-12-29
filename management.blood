@@ -119,9 +119,11 @@ priv fn view_reply(mut e: transactions.Engine, now: u64, query: str,
 }
 
 // An offset is meaningful only inside one comparison. Share its pins across
-// retries, including the last page. Never keep row images in the cursor table.
+// retries, including the last page. Keep a bounded window of encoded edits
+// per scan, never the decoded database images or a copy per cursor.
 priv struct DiffScan {
     scope: command.Context, filters: DiffFilters, readers: branches.Comparison,
+    window: DiffWindow = .{},
     until: u64, offsets: Vec<(str, u64)> = [], required: Vec<(u64, u64)> = [],
 }
 
@@ -165,17 +167,59 @@ priv fn finish_page(move out: std.json.Writer, mut offsets: Vec<(str, u64)>, wri
     .{ status: 200, body: std.json.Writer.finish(move out) }
 }
 
+priv struct DiffWindow {
+    first: u64 = 0, left: u64 = 0, total: u64 = 0, edits: Vec<str> = [],
+}
+
+priv fn diff_item(diff: executor.Changes, offset: u64) -> Option<view std.json.Value> {
+    if offset < diff.lhs.len() { diff.lhs.at_view(offset) } else { diff.rhs.at_view(offset - diff.lhs.len()) }
+}
+
+// Across all scans, budget one response for encoded data and string slots.
+// Oversized edits and older replay tokens can always use the original pins.
+priv fn diff_window(diff: executor.Changes, first: u64) -> DiffWindow fails { branches.Error } {
+    let window = DiffWindow { first, left: diff.lhs.len(), total: diff.lhs.len() + diff.rhs.len() }
+    let remaining = httpwire.RESPONSE_LIMIT / MAX_SCANS
+    let empty: Vec<u8> = []
+    for i in first..window.total {
+        let .Some(value) = diff_item(diff, i) else { fail .Corrupt }
+        let size = 0u64
+        value.to_json(mut empty, mut size)
+        if size + 32 > remaining { break }
+        remaining -= size + 32
+        window.edits.push(std.json.encode(value))
+    }
+    window
+}
+
 priv fn diff_page(e: transactions.Engine, mut scan: DiffScan, start: u64)
     -> control.Response needs { std.sys.Random } fails { branches.Error } {
-    let diff = try {
-        e.read_comparison(scan.readers, executor.pinned_changes)?
-    } catch {
-        catalog.Error.Corrupt | catalog.Error.Invalid => fail branches.Error.Corrupt,
-        _ => ?
+    let limit = scan.filters.limit ?? std.u64.MAX
+    let left_count = scan.window.left
+    let total = scan.window.total
+    let fresh: Option<executor.Changes> = .None
+    let (base, a, b) = if start >= scan.window.first && start < total &&
+        start + std.num.min(limit, total - start) <= scan.window.first + scan.window.edits.len() {
+        // A cached response still requires the same live database and pins.
+        e.read_comparison(scan.readers) { db, readers =>
+            (db.position(readers.base)?, db.position(readers.left)?, db.position(readers.right)?)
+        }?
+    } else {
+        let diff = try {
+            e.read_comparison(scan.readers, executor.pinned_changes)?
+        } catch {
+            catalog.Error.Corrupt | catalog.Error.Invalid => fail branches.Error.Corrupt,
+            _ => ?
+        }
+        left_count = diff.lhs.len()
+        total = left_count + diff.rhs.len()
+        let positions = (diff.base, diff.left, diff.right)
+        fresh = .Some(move diff)
+        positions
     }
     let out = std.json.Writer.new()
     out.begin_object()
-    for (key, pos) in [("base", diff.base), ("left", diff.left), ("right", diff.right)] {
+    for (key, pos) in [("base", base), ("left", a), ("right", b)] {
         out.key(key)
         out.begin_object()
         out.field_u64("branch_id", pos.branch)
@@ -185,17 +229,20 @@ priv fn diff_page(e: transactions.Engine, mut scan: DiffScan, start: u64)
     out.key("changes")
     out.begin_object()
     let next = start
-    let total = diff.lhs.len() + diff.rhs.len()
-    let limit = scan.filters.limit ?? std.u64.MAX
     for side in ["left", "right"] {
         out.key(side)
         out.begin_array()
         let first = next
         let left = side == "left"
-        let end = if left { diff.lhs.len() } else { total }
-        while next < end && (left || next >= diff.lhs.len()) && next - start < limit {
-            let item = if left { diff.lhs.at_view(next) } else { diff.rhs.at_view(next - diff.lhs.len()) }
-            let .Some(value) = item else { fail branches.Error.Corrupt }
+        let end = if left { left_count } else { total }
+        while next < end && (left || next >= left_count) && next - start < limit {
+            let .Some(diff) = fresh else {
+                // A window is smaller than one response even with framing.
+                try { out.raw(scan.window.edits[next - scan.window.first])? } catch { _ => fail branches.Error.Corrupt }
+                next += 1
+                continue
+            }
+            let .Some(value) = diff_item(diff, next) else { fail branches.Error.Corrupt }
             // Charge the exact UTF-8 JSON size, delimiters, and (only on a
             // non-final change) the fixed-size continuation field.
             // A zero-length destination invokes Json's sizing pass without
@@ -214,6 +261,9 @@ priv fn diff_page(e: transactions.Engine, mut scan: DiffScan, start: u64)
         out.end_array()
     }
     out.end_object()
+    if next > start && next < total && fresh is .Some(diff) {
+        scan.window = diff_window(diff, next)?
+    }
     finish_page(move out, mut scan.offsets, next - start, if next < total { .Some(next) } else { .None })
 }
 

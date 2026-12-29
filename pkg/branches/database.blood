@@ -20,10 +20,12 @@ pub linear struct Database {
     priv journal: Journal,
     priv database: types.DatabaseId,
     priv catalog: Catalog,
+    priv history_index: HistoryIndex,
     priv ready: bool,
     priv next_reader: u64,
     priv dispatches: Vec<Dispatch> = [],
     priv observed: u64,
+    priv deadlines: Deadlines,
     priv instance: u64,
     priv live_generation: u64 = 0,
 }
@@ -45,7 +47,8 @@ pub fn Database.open(dir: str, mode: commit.Mode, database: types.DatabaseId, co
 }
 
 priv fn restored(database: types.DatabaseId, move journal: Journal, move catalog: Catalog, observed: u64) -> Database {
-    Database { database, observed, instance: std.sync.next_unique_id(), journal: move journal, catalog: move catalog, ready: true, next_reader: 1 }
+    let history_index = build_history_index(catalog)
+    Database { database, observed, history_index, deadlines: deadlines(catalog, observed), instance: std.sync.next_unique_id(), journal: move journal, catalog: move catalog, ready: true, next_reader: 1 }
 }
 
 // A clock or execution time frame advances the WAL without advancing the database.
@@ -107,9 +110,7 @@ priv fn fresh(mut db: Database) needs { std.sys.Fs, commit.Events } fails { Erro
 
 pub fn Database.heads(db: Database) -> Vec<Root> fails { Error } {
     untimed(db)?
-    let live = db.catalog.live.clone()
-    live.retain { root => root.expires_at.is_none() }
-    live
+    db.catalog.live.filter { root => root.expires_at.is_none() }
 }
 
 pub fn Database.pins(db: Database) -> Vec<Root> fails { Error } {
@@ -179,9 +180,10 @@ pub fn Database.apply(mut db: Database, now: u64, command: Command, actor: Optio
     if command is .Checkpoint {
         let next = checkpoint(db.catalog, now)?
         let blocks = encode_blocks(next)?
-        if !admit_rotation(db.journal, blocks, deadline_wal(next, now)) { fail Error.Capacity }
+        if !admit_rotation(db.journal, blocks, deadline_wal(db.deadlines)) { fail Error.Capacity }
         db.ready = false
         db.journal.rotate(blocks)?
+        db.history_index = build_history_index(next)
         db.catalog = move next
         db.observed = now
     } else {
@@ -206,10 +208,13 @@ priv fn append_edit(mut db: Database, now: u64, edit: Edit)
         .Some(.Created { expires_at: .Some(_), .. }) | .Some(.Changed(.Some(_))) => 1u64,
         _ => 0u64,
     }
-    if !admit_append(db.journal, data.len(), deadline_wal(db.catalog, now, extra)) { fail Error.Capacity }
+    if !admit_append(db.journal, data.len(), deadline_wal(db.deadlines, extra)) { fail Error.Capacity }
     db.ready = false
     db.journal.append(data)?
+    let slot = db.catalog.nodes.len()
     publish_validated(mut db.catalog, version, now, edit)?
+    track_edit(mut db.deadlines, db.catalog, now, edit)
+    if slot < db.catalog.nodes.len() { index_node(mut db.history_index, db.catalog.nodes[slot], slot) }
     db.observed = now
     db.ready = true
 }
@@ -293,7 +298,7 @@ pub fn Database.cut(db: Database, reader: u64) -> u64 fails { Error } {
 }
 
 pub fn Database.get(db: Database, reader: u64, key: Vec<u8>) -> Option<Vec<u8>> fails { Error } {
-    get(db.catalog, db.cut(reader)?, key)
+    value_at(db, db.cut(reader)?, key)
 }
 
 pub fn Database.scan(db: Database, reader: u64, lower: Vec<u8>, upper: Option<Vec<u8>>)
@@ -359,18 +364,18 @@ pub fn Database.head(db: Database, branch: u64) -> u64 fails { Error } {
 }
 
 pub fn Database.latest(db: Database, branch: u64, key: Vec<u8>) -> Option<Vec<u8>> fails { Error } {
-    get(db.catalog, db.head(branch)?, key)
+    value_at(db, db.head(branch)?, key)
 }
 
 
 pub fn Database.read_live(mut db: Database, access: Access, key: Vec<u8>) -> Option<Vec<u8>>
     needs { std.sys.Fs, commit.Events } fails { Error } {
     let cut = db.current(access)?
-    get(db.catalog, cut, key)
+    value_at(db, cut, key)
 }
 
 pub fn Database.read_admitted(db: Database, access: Access, key: Vec<u8>) -> Option<Vec<u8>> fails { Error } {
-    get(db.catalog, db.admitted_cut(access)?, key)
+    value_at(db, db.admitted_cut(access)?, key)
 }
 
 // Referential checks run under the key lock, after any blocking writer.

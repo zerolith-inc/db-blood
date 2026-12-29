@@ -183,9 +183,11 @@ priv fn Edits.emit(mut edits: Edits, move value: std.json.Value, allocates: bool
 }
 
 priv fn index_edits(mut out: Edits, tag: str, source: Image, other: [Secondary]) {
+    // An OID names one object on the whole path from the base.
+    let present: Set<u32> = Set.new()
+    for item in other { present.insert(item.id.oid) }
     for idx in source.indexes {
-        // An OID names one object on the whole path from the base.
-        if for item in other { if item.id.oid == idx.id.oid { break true } } else { false } { continue }
+        if present.contains(idx.id.oid) { continue }
         let owned = idx.index.constraint_oid != 0
         let action = if tag == "drop_index" { if owned { "drop_unique" } else { tag } }
             else if owned { "add_unique" }
@@ -226,15 +228,15 @@ priv fn adopt_names(base: [Image], target: [Image], schemas: Map<str, str>, mut 
         taken.insert(copy.storage.clone())
         result.push(move copy)
     }
+    let by_oid: Map<u32, u64> = Map.new()
+    for i in 0..target.len() { by_oid.insert(target[i].id.oid, i) }
     let renamed: Map<str, str> = Map.new()
     for i in 0..result.len() {
-        let kept = for image in target { if image.storage == result[i].storage && image.id.oid == result[i].id.oid { break true } } else { false }
-        if kept { continue }
-        for image in target {
-            if image.id.oid != result[i].id.oid || taken.contains(image.storage) || image.table.view.is_empty() != result[i].table.view.is_empty() { continue }
-            rename_edit(mut out, if image.table.view.is_empty() { "table" } else { "view" }, [display_name(result[i].storage), display_name(image.storage)])
-            result[i].storage = image.storage.clone()
-        }
+        let .Some(at) = by_oid.get_cloned(result[i].id.oid) else { continue }
+        let image = target[at]
+        if taken.contains(image.storage) || image.table.view.is_empty() != result[i].table.view.is_empty() { continue }
+        rename_edit(mut out, if image.table.view.is_empty() { "table" } else { "view" }, [display_name(result[i].storage), display_name(image.storage)])
+        result[i].storage = image.storage.clone()
     }
     for i in 0..result.len() { renamed.insert(base[i].storage.clone(), result[i].storage.clone()) }
     for i in 0..result.len() {
@@ -247,16 +249,19 @@ priv fn adopt_names(base: [Image], target: [Image], schemas: Map<str, str>, mut 
             moved.parent = renamed.get_cloned(fk.parent) ?? fk.parent.clone()
             result[i].table.reference = .Some(move moved)
         }
-        let .Some(at) = (for j in 0..target.len() { if target[j].storage == result[i].storage && target[j].id.oid == result[i].id.oid { break Option<u64>.Some(j) } } else { Option<u64>.None }) else { continue }
+        let .Some(at) = by_oid.get_cloned(result[i].id.oid) else { continue }
+        if target[at].storage != result[i].storage { continue }
         let label = result[i].table.name.clone()
         let current = stored_primary(target[at])
         if primary is .Some(before) && current is .Some(after) && before != after { rename_edit(mut out, "index", [label.clone(), before.clone(), after.clone()]) }
+        let indexes: Map<u32, u64> = Map.new()
+        for j in 0..target[at].indexes.len() { indexes.insert(target[at].indexes[j].id.oid, j) }
         for item in mut result[i].indexes {
-            for other in target[at].indexes {
-                if other.id.oid != item.id.oid || local_name(other.index.name) == local_name(item.index.name) { continue }
-                rename_edit(mut out, "index", [label.clone(), local_name(item.index.name), local_name(other.index.name)])
-                item.index.name = other.index.name.clone()
-            }
+            let .Some(j) = indexes.get_cloned(item.id.oid) else { continue }
+            let other = target[at].indexes[j]
+            if local_name(other.index.name) == local_name(item.index.name) { continue }
+            rename_edit(mut out, "index", [label.clone(), local_name(item.index.name), local_name(other.index.name)])
+            item.index.name = other.index.name.clone()
         }
     }
     result
@@ -320,31 +325,44 @@ priv fn side_edits(db: branches.Database, original: u64, reader: u64, common: Ve
     let references: Vec<std.json.Value> = []
     let schemas = schema_names(db, original)?
     let current = schema_names(db, reader)?
+    // Use indexes for membership only. The original name-ordered scans
+    // determine the order of renames, drops and same-name replacements.
+    let names: Set<str> = Set.new()
+    for (name, _) in schemas { names.insert(name.clone()) }
+    let by_oid: Map<u32, str> = Map.new()
+    for (name, oid) in current { by_oid.insert(oid, name.clone()) }
+    let kept: Set<u32> = Set.new()
     let moved: Map<str, str> = Map.new()
     let gone: Vec<str> = []
     for (name, oid) in schemas {
-        let next = for (label, id) in current { if id == oid { break label.clone() } } else { "" }
-        if next == name { continue }
-        if next.is_empty() || for (label, _) in schemas { if label == next { break true } } else { false } { gone.push(name.clone()); continue }
+        let next = by_oid.get_cloned(oid) ?? ""
+        if next == name { kept.insert(oid); continue }
+        if next.is_empty() || names.contains(next) { gone.push(name.clone()); continue }
         rename_edit(mut items, "schema", [name.clone(), next.clone()])
         moved.insert(name.clone(), next)
+        kept.insert(oid)
     }
     let created: Vec<str> = []
     for (name, oid) in current {
-        if for (label, id) in schemas { if id == oid && (label == name || moved.get_cloned(label) == .Some(name.clone())) { break true } } else { false } { continue }
-        if gone.contains(name) { created.push(name.clone()) } else { items.prefix.push(array([string_value("create_schema"), string_value(name)])) }
+        if kept.contains(oid) { continue }
+        if names.contains(name) && !moved.contains(name) { created.push(name.clone()) }
+        else { items.prefix.push(array([string_value("create_schema"), string_value(name)])) }
     }
     let before = view_sequences(db, original)?
     let after = view_sequences(db, reader)?
+    let sequence_oids: Set<u32> = Set.new()
+    let sequences: Map<str, Sequence> = Map.new()
+    for (name, seq) in after { sequences.insert(name.clone(), seq) }
     for (label, seq) in before {
+        sequence_oids.insert(seq.oid)
         let (space, local) = relation_parts(label)
         let name = relation_name(moved.get_cloned(space) ?? space, local)
-        if find_sequence(after, name) is .Some(next) && next.oid == seq.oid {
+        if sequences.get_cloned(name) is .Some(next) && next.oid == seq.oid {
             if next != seq { items.prefix.push(array([string_value("alter_sequence"), string_value(display_name(name))])) }
         } else { items.prefix.push(array([string_value("drop_sequence"), string_value(display_name(name))])) }
     }
     for (name, seq) in after {
-        if for (_, prior) in before { if prior.oid == seq.oid { break true } } else { false } { continue }
+        if sequence_oids.contains(seq.oid) { continue }
         items.prefix.push(array([string_value("create_sequence"), string_value(display_name(name))]))
     }
     let target = displayed(move images(db, reader)?.0)
