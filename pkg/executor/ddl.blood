@@ -299,7 +299,10 @@ priv fn execute_one(mut e: transactions.Engine, s: Session, now: u64, stmt: pars
             .AddReference { rule, .. } => .Some(rule.clone()),
             _ => .None,
         }
-        if reference is .Some(rule) {
+        if stmt is .Create { view: .Some(view), .. } {
+            let source = view_source(mut e,s,view)?
+            if !e.relation(tx,catalog.table_key(source)?,.TableAccessShare)? { return .None }
+        } else if reference is .Some(rule) {
             let parent = catalog.table_key(reference_owner(mut e, s, rule)?)?
             if temporary || s.work.is_some() || (rule.parent_schema.is_empty() && e.temporary_exists(tx, parent)?) {
                 fail Diagnostic { code: "0A000" }
@@ -310,7 +313,7 @@ priv fn execute_one(mut e: transactions.Engine, s: Session, now: u64, stmt: pars
             if !e.relation_exists(tx, key)? {
                 if stmt is .DropTable { missing_ok, .. } {
                     e.cancel_relation(tx, key, mode)?
-                    if missing_ok { return .Some(.Command("DROP TABLE")) }
+                    if missing_ok { return .Some(.Command(if stmt is .DropTable { view: true, .. } { "DROP VIEW" } else { "DROP TABLE" })) }
                     if space != "" && space != "public" && space != "pg_catalog" && space != "information_schema" &&
                         !e.relation_exists(tx, catalog.schema_key(space)?)? { fail Diagnostic { code: "3F000" } }
                 }
@@ -349,7 +352,7 @@ priv fn execute_one(mut e: transactions.Engine, s: Session, now: u64, stmt: pars
     }
     // Like PostgreSQL AFTER ROW triggers, process references only after
     // the statement has checked all immediate uniqueness constraints.
-    for check in refs.immediate { require_parent(mut e, tx, check.child, check.fk, check.kinds, check.value)? }
+    for check in refs.immediate { require_parent(mut e, tx, check.child, check.fk, check.value)? }
     if phase is .Bind(_) && stmt is .Select { .. } { e.hold_portal(tx, portal)? }
     else { e.end_statement(tx)? }
     .Some(output)
@@ -375,6 +378,9 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
             store_authorization(mut e, tx, state)?
         }
         let definition = catalog.Table { name: name.clone(), columns: [], indexes: [] }
+        if stmt is .Create { view: .Some(view), .. } {
+            define_view(mut e,s,mut definition,view)?
+        }
         let primary: Option<u64> = .None
         for i in 0..columns.len() {
             if !columns[i].primary { continue }
@@ -463,9 +469,12 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
             offset += 1
         }
         put(mut e, tx, key, .Some(catalog.encode(definition)?))?
-        return .Command("CREATE TABLE")
+        return .Command(if definition.view.is_empty() { "CREATE TABLE" } else { "CREATE VIEW" })
     }
     let schema = read_schema(mut e, tx, name, key, relation_position(stmt, at))?
+    if stmt is .DropTable { view, .. } {
+        if view == schema.view.is_empty() { fail Diagnostic { code: "42809" } }
+    } else if !schema.view.is_empty() && (!(stmt is .Select { .. }) || at.update_lock.is_some()) { fail Diagnostic { code: "0A000" } }
     let (action, select, unqualified, update) = match stmt {
         .Select { schema: space, .. } => ("select", false, space.is_empty(), at.update_lock.is_some()),
         .Insert { schema: space, returning, conflict, .. } => ("insert", !returning.is_empty() || conflict.is_some(), space.is_empty(),
@@ -483,11 +492,18 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
             }
         }
         if stmt is .AlterColumn { field, action, .. } {
+            if !temporary && (action is .Drop(_) || action is .Type(_, _)) {
+                let slot = attribute_number(schema, column(schema,field,0)?)
+                check_views(mut e,tx,schema,.Some(slot),action is .Drop(true),action is .Type(_,_))?
+            }
             alter_column(mut e, tx, now, mut schema, field, action)?
             return .Command("ALTER TABLE")
         }
         if temporary { put(mut e, tx, catalog.temporary_action(name)?, .None)? }
-        return drop_table(mut e, tx, schema)?
+        if !temporary && schema.view.is_empty() { check_views(mut e, tx, schema, .None, false, false)? }
+        let result = drop_table(mut e, tx, schema)?
+        if !schema.view.is_empty() { return .Command("DROP VIEW") }
+        return result
     }
     let joined: Option<WriteJoin> = .None
     let from: Option<std.json.Value> = match stmt {

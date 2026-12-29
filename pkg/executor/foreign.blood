@@ -7,7 +7,7 @@ priv enum ReferenceEvent {
     Parent { parent: str, table: str, oid: u32, value: Vec<keys.Value> }
 }
 
-priv struct ParentCheck { child: str, fk: catalog.ForeignKey, kinds: Vec<keys.Kind>, value: Vec<keys.Value> }
+priv struct ParentCheck { child: str, fk: catalog.ForeignKey, value: Vec<keys.Value> }
 
 priv struct References {
     immediate: Vec<ParentCheck> = [],
@@ -20,14 +20,47 @@ priv fn foreign_error(table: str, fk: catalog.ForeignKey, code: str = "23503") -
     .{ code: code.clone(), schema, table: name, constraint: fk.name.clone() }
 }
 
-priv fn require_parent(mut e: transactions.Engine, tx: u64, child: str, fk: catalog.ForeignKey, kinds: Vec<keys.Kind>, value: Vec<keys.Value>)
+// Widening an integer primary key preserves the child column's type.
+// Probe the parent's actual index encoding, and compare rows by value.
+priv fn reference_equal(left: [keys.Value], right: [keys.Value]) -> bool {
+    if left.len() != right.len() { return false }
+    for i in 0..left.len() {
+        if left[i] == right[i] { continue }
+        if left[i] is .Int4(a) && right[i] is .Bigint(b) && a.to_i64() == b { continue }
+        if left[i] is .Bigint(a) && right[i] is .Int4(b) && a == b.to_i64() { continue }
+        return false
+    }
+    true
+}
+
+priv fn reference_cast(value: keys.Value, kind: keys.Kind) -> keys.Value fails { Diagnostic } {
+    if value is .Int4(n) && kind is .Bigint { return .Bigint(n.to_i64()) }
+    if value is .Bigint(n) && kind is .Int4 {
+        if n.to_i32().to_i64() != n { fail Diagnostic { code: "22003" } }
+        return .Int4(n.to_i32())
+    }
+    value.clone()
+}
+
+priv fn reference_key(mut e: transactions.Engine, tx: u64, fk: catalog.ForeignKey, value: [keys.Value])
+    -> Vec<u8> fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    let parent = read_schema(mut e,tx,fk.parent,catalog.table_key(fk.parent)?,0)?
+    let pos = column(parent,fk.target,0)?
+    let kinds = key_kinds(parent,pos,parent.primary_tail)
+    if value.len() != kinds.len() { fail catalog.Error.Corrupt }
+    let cast: Vec<keys.Value> = []
+    for i in 0..kinds.len() { cast.push(reference_cast(value[i],kinds[i])?) }
+    catalog.composite(fk.parent,kinds,cast)?
+}
+
+priv fn require_parent(mut e: transactions.Engine, tx: u64, child: str, fk: catalog.ForeignKey, value: Vec<keys.Value>)
     fails { Diagnostic, transactions.Error, branches.Error, catalog.Error } {
     if value.contains(.Null) {
         if fk.full { for part in value { if !(part is .Null) { fail foreign_error(child, fk) } } }
         return
     }
     e.reference_lock(tx, catalog.table_key(fk.parent)?, .TableRowShare)?
-    let key = catalog.composite(fk.parent, kinds, value)?
+    let key = reference_key(mut e,tx,fk,value)?
     if !e.relation_exists(tx, key)? || e.key_share(tx, key)?.is_none() {
         fail foreign_error(child, fk)
     }
@@ -57,7 +90,13 @@ priv fn add_reference(mut e: transactions.Engine, s: Session, oid: u32, mut chil
         if !rule.target.is_empty() && rule.targets[i] != name { fail Diagnostic { code: "42830" } }
         targets.push(name.clone())
     }
-    if key_kinds(parent, target, parent.primary_tail) != key_kinds(child, pos, tail) { fail Diagnostic { code: "42804" } }
+    let parent_types = key_kinds(parent,target,parent.primary_tail)
+    let child_types = key_kinds(child,pos,tail)
+    for i in 0..parent_types.len() {
+        if parent_types[i] != child_types[i] && !(parent_types[i] == .Bigint && child_types[i] == .Int4) {
+            fail Diagnostic { code: "42804" }
+        }
+    }
     if rule.update == "c" || rule.delete == "c" {
         if child.columns[pos].primary || child.primary_tail.contains(pos) { fail Diagnostic { code: "0A000" } }
         for i in tail { if child.columns[i].primary || child.primary_tail.contains(i) { fail Diagnostic { code: "0A000" } } }
@@ -77,7 +116,7 @@ priv fn add_reference(mut e: transactions.Engine, s: Session, oid: u32, mut chil
         update: rule.update.clone(), delete: rule.delete.clone() }
     if existing {
         for row in records(mut e, tx, child, .All, .Heap)? {
-            require_parent(mut e, tx, child.name, fk, key_kinds(child, pos, fk.tail), key_values(row.values, pos, fk.tail))?
+            require_parent(mut e, tx, child.name, fk, key_values(row.values, pos, fk.tail))?
         }
     }
     put(mut e, tx, catalog.referenced(fk.parent)?, .Some([]))?
@@ -90,7 +129,7 @@ priv fn referencing_rows(e: transactions.Engine, tx: u64, child: catalog.Table, 
     let rows: Vec<u64> = []
     for entry in e.reference_rows(tx, group.lower, group.upper)? {
         let .Some(bytes) = entry.value else { fail catalog.Error.Corrupt }
-        if key_values(catalog.decode_row(child, bytes)?, fk.column, fk.tail) == value { rows.push(catalog.locator(entry.key)?) }
+        if reference_equal(key_values(catalog.decode_row(child, bytes)?, fk.column, fk.tail),value) { rows.push(catalog.locator(entry.key)?) }
     }
     rows
 }
@@ -101,10 +140,13 @@ priv fn require_unreferenced(mut e: transactions.Engine, tx: u64, child: catalog
     e.reference_lock(tx, key, .TableRowShare)?
     let .Some(latest) = e.reference_value(tx, key)? else { fail catalog.Error.Corrupt }
     let current = catalog.decode(latest)?
-    if !restrict && e.relation_exists(tx, catalog.composite(fk.parent, key_kinds(child, fk.column, fk.tail), value)?)? { return }
+    if !restrict {
+        let mapping = reference_key(mut e,tx,fk,value)?
+        if e.relation_exists(tx,mapping)? { return }
+    }
     for row in referencing_rows(e, tx, current, fk, value)? {
         if e.key_share(tx, catalog.heap(child.name, row)?)? is .Some(bytes) &&
-            key_values(catalog.decode_row(current, bytes)?, fk.column, fk.tail) == value {
+            reference_equal(key_values(catalog.decode_row(current, bytes)?, fk.column, fk.tail),value) {
             fail foreign_error(child.name, fk, if restrict { "23001" } else { "23503" })
         }
     }
@@ -117,7 +159,7 @@ priv fn child_change(table: catalog.Table, row: Record, mut refs: References) {
     if fk.deferrable && (refs.mode ?? fk.deferred) {
         refs.pending.push(.Child { table: table.name.clone(), row: row.id, value: value.clone() })
     } else {
-        refs.immediate.push(.{ child: table.name.clone(), fk: fk.clone(), kinds: key_kinds(table, fk.column, fk.tail), value: value.clone() })
+        refs.immediate.push(.{ child: table.name.clone(), fk: fk.clone(), value: value.clone() })
     }
 }
 
@@ -142,7 +184,7 @@ priv fn parent_change(mut e: transactions.Engine, tx: u64, parent: catalog.Table
                 let key = catalog.heap(current.name, id)?
                 let .Some(data) = locked(mut e, tx, key)? else { continue }
                 let prior = Record { id, values: catalog.decode_row(current, data)? }
-                if key_values(prior.values, fk.column, fk.tail) == value {
+                if reference_equal(key_values(prior.values, fk.column, fk.tail),value) {
                     if action == "c" && next.is_none() {
                         if e.get(tx, catalog.referenced(current.name)?)?.is_some() { fail Diagnostic { code: "0A000" } }
                         e.record_row(tx, logical_record(object, current, id, .Delete, prior.values, [])?.len())?
@@ -153,7 +195,7 @@ priv fn parent_change(mut e: transactions.Engine, tx: u64, parent: catalog.Table
                         let same = true
                         for i in 0..value.len() {
                             let pos = if i == 0 { fk.column } else { fk.tail[i-1] }
-                            let cell = if action == "c" && next is .Some(after) { after[i].clone() }
+                            let cell = if action == "c" && next is .Some(after) { reference_cast(after[i],current.columns[pos].kind)? }
                                 else if action == "d" { default_value(current.columns[pos])? } else { keys.Value.Null }
                             if value[i] != cell { same = false }
                             changes.push((pos, cell))
@@ -191,7 +233,7 @@ priv fn check_references(mut e: transactions.Engine, tx: u64, now: u64, mut refs
         match event {
             .Child { row, value, .. } => {
                 if e.get(tx, catalog.heap(name, row)?)? is .Some(bytes) && key_values(catalog.decode_row(child, bytes)?, fk.column, fk.tail) == value {
-                    require_parent(mut e, tx, child.name, fk, key_kinds(child, fk.column, fk.tail), value)?
+                    require_parent(mut e, tx, child.name, fk, value)?
                 }
             },
             .Parent { value, .. } => require_unreferenced(mut e, tx, child, fk, value, false)?,

@@ -4,7 +4,7 @@ namespace executor
 // Hold AccessExclusive throughout validation, including the metadata write.
 priv fn alter_column(mut e: transactions.Engine, tx: u64, now: u64, mut table: catalog.Table,
     field: str, action: parser.ColumnChange)
-    needs { std.sys.Fs, commit.Events }
+    needs { Pglz, std.sys.Fs, commit.Events }
     fails { Diagnostic, catalog.Error, transactions.Error, branches.Error, commit.Error, std.sys.IoError } {
     if action is .AddRule(_) || action is .Validate || action is .DropRule {
         change_constraint(mut e, tx, now, mut table, field, action)?
@@ -69,7 +69,7 @@ priv fn alter_column(mut e: transactions.Engine, tx: u64, now: u64, mut table: c
 // the new descriptor. Other branches keep their old descriptor and rows.
 priv fn rewrite_column(mut e: transactions.Engine, tx: u64, mut table: catalog.Table,
     pos: u64, kind: parser.Kind, explicit: bool)
-    fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    needs { Pglz } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
     let target: keys.Kind = match kind {
         .Int4 => .Int4, .Bigint => .Bigint, .Text => .TextC, .Boolean => .Boolean,
         _ => fail Diagnostic { code: "0A000" },
@@ -77,20 +77,28 @@ priv fn rewrite_column(mut e: transactions.Engine, tx: u64, mut table: catalog.T
     let field = table.columns[pos].clone()
     if field.numeric.is_some() || field.serial || field.is_name || !field.identity.is_empty() || !field.generated.is_empty() ||
         field.kind is .Bytea || !field.default_expr.is_empty() { fail Diagnostic { code: "0A000" } }
+    let indexes: Vec<WriteIndex> = []
     for idx in table_indexes(mut e, tx, table)? {
-        if idx.index.column == pos || idx.index.tail.contains(pos) { fail Diagnostic { code: "0A000" } }
+        if !idx.index.predicate.is_empty() || idx.index.lower { fail Diagnostic { code: "0A000" } }
+        if idx.index.column == pos || idx.index.tail.contains(pos) { indexes.push(idx.clone()) }
     }
     if table.reference is .Some(fk) && (fk.column == pos || fk.tail.contains(pos)) { fail Diagnostic { code: "0A000" } }
     let numeric = (field.kind is .Int4 || field.kind is .Bigint) && (target is .Int4 || target is .Bigint)
     let string = field.kind is .TextC || field.kind is .Varchar(_)
     if !numeric && field.kind != target && target != .TextC && !(explicit && string) { fail Diagnostic { code: "42804" } }
-    for col in table.columns { if !col.generated.is_empty() { fail Diagnostic { code: "0A000" } } }
+    if (field.primary || table.primary_tail.contains(pos)) && !numeric && field.kind != target &&
+        e.get(tx,catalog.referenced(table.name)?)?.is_some() { fail Diagnostic { code: "42804" } }
+    if !indexes.is_empty() && !numeric { fail Diagnostic { code: "0A000" } }
+    for col in table.columns {
+        if !col.generated.is_empty() && depends_on(bind_expression(table,"","",col.generated)?,pos) { fail Diagnostic { code: "0A000" } }
+    }
     let auth = catalog.authorization(e.get(tx, catalog.authorization_key())?)?
     for item in auth.tables {
         if item.table == table.name && !item.policies.is_empty() { fail Diagnostic { code: "0A000" } }
     }
     let input = records(mut e, tx, table, .All, .Heap)?
     let object = relation_identity(mut e, tx, table.name)?
+    for record in input { index_row(mut e,tx,table,indexes,record,false,.None)? }
     table.columns[pos].kind = target
     for check in table.checks { let _ = bind_predicate(table, "", "", check.raw)? }
     for record in move input {
@@ -102,6 +110,7 @@ priv fn rewrite_column(mut e: transactions.Engine, tx: u64, mut table: catalog.T
             record.values[pos] = convert(target, .String(value), 0)?
         }
         check_constraints(table, record.values)?
+        index_row(mut e,tx,table,indexes,record,true,.None)?
         e.record_row(tx, logical_record(object, table, record.id, .Update, prior, record.values)?.len())?
         put(mut e, tx, catalog.heap(table.name, record.id)?, .Some(catalog.encode_row(table, record.values)?))?
     }
@@ -111,7 +120,7 @@ priv fn rewrite_column(mut e: transactions.Engine, tx: u64, mut table: catalog.T
 // and old payloads together on earlier cuts. Attribute numbers remain stable.
 priv fn drop_column(mut e: transactions.Engine, tx: u64, mut table: catalog.Table, pos: u64)
     fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
-    if e.work_branch(tx)?.is_some() || table.reference.is_some() || !table.checks.is_empty() ||
+    if e.work_branch(tx)?.is_some() || table.reference.is_some() ||
         table.columns[pos].primary || table.primary_tail.contains(pos) { fail Diagnostic { code: "0A000" } }
     let auth = catalog.authorization(e.get(tx, catalog.authorization_key())?)?
     for item in auth.tables {
@@ -127,6 +136,14 @@ priv fn drop_column(mut e: transactions.Engine, tx: u64, mut table: catalog.Tabl
         store_index(mut e, tx, table.name, index)?
     }
     let input = records(mut e, tx, table, .All, .Heap)?
+    let keep: Vec<catalog.Check> = []
+    for check in table.checks {
+        if depends_on(bind_predicate(table,"","",check.raw)?,pos) { continue }
+        let retained = check.clone()
+        if retained.column > pos+1 { retained.column -= 1 }
+        keep.push(move retained)
+    }
+    table.checks = keep
     let slot = attribute_number(table,pos)
     table.dropped.push(slot)
     table.dropped.sort()
@@ -140,4 +157,10 @@ priv fn drop_column(mut e: transactions.Engine, tx: u64, mut table: catalog.Tabl
         for i in 0..row.values.len() { if i != pos { values.push(row.values[i].clone()) } }
         put(mut e, tx, catalog.heap(table.name, row.id)?, .Some(catalog.encode_row(table, values)?))?
     }
+}
+
+priv fn depends_on(expr: Scalar, pos: u64) -> bool {
+    if expr.op is .Input(i) && i == pos { return true }
+    for arg in expr.args { if depends_on(arg,pos) { return true } }
+    false
 }
