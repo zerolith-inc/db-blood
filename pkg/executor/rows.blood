@@ -47,9 +47,9 @@ priv fn convert(kind: keys.Kind, value: parser.Literal, position: i32) -> keys.V
     }
 }
 
-priv enum RowFilter { All, Never, Column(u64, keys.Value) }
+priv enum RowFilter { All, Never, Column(u64, keys.Value, parser.Operator) }
 
-priv fn stored_filter(table: catalog.Table, predicate: Option<parser.Equality>, at: parser.Locations, mut params: Parameters)
+priv fn stored_filter(table: catalog.Table, predicate: Option<parser.Comparison>, at: parser.Locations, mut params: Parameters)
     -> RowFilter fails { Diagnostic } {
     let .Some(filter) = predicate else { return .All }
     if filter.column == table.name && system_reference(table, filter.column) is .Some(.WholeRow) {
@@ -60,14 +60,31 @@ priv fn stored_filter(table: catalog.Table, predicate: Option<parser.Equality>, 
     }
     let pos = column(table, filter.column, at.filter)?
     if filter.value is .Parameter(n) {
-        return .Column(pos, resolve_parameter(mut params, n, table.columns[pos].kind, at.operand, at.comparison)?)
+        return .Column(pos, resolve_parameter(mut params, n, table.columns[pos].kind, at.operand, at.comparison)?, filter.op)
     }
     numeric_input(filter.value, at.operand)?
     if !(table.columns[pos].kind is .Bigint) && (filter.value is .Integer(_) || filter.value is .WideInteger(_)) {
         fail Diagnostic { code: "42883", position: at.comparison }
     }
-    if filter.value is .WideInteger(_) { return .Never }
-    .Column(pos, convert(table.columns[pos].kind, filter.value, at.operand)?)
+    if filter.value is .WideInteger(number) {
+        // A lower bound below int8 still excludes NULL rows.
+        if filter.op is .AtLeast && number.starts_with("-") {
+            return .Column(pos, .Bigint(std.i64.MIN), .AtLeast)
+        }
+        return .Never
+    }
+    .Column(pos, convert(table.columns[pos].kind, filter.value, at.operand)?, filter.op)
+}
+
+priv fn matches_bound(value: keys.Value, target: keys.Value, op: parser.Operator) -> bool {
+    if value is .Null || target is .Null { return false }
+    if op is .Equal { return value == target }
+    match (value, target) {
+        (.Bigint(a), .Bigint(b)) => a >= b,
+        (.Text(a), .Text(b)) => !(a.cmp(b) is .Less),
+        (.Bytea(a), .Bytea(b)) => !(a.cmp(b) is .Less),
+        _ => false,
+    }
 }
 
 priv fn records(mut e: transactions.Engine, tx: u64, table: catalog.Table, filter: RowFilter, path: Path, order: SortKey = .Constant)
@@ -79,8 +96,14 @@ priv fn records(mut e: transactions.Engine, tx: u64, table: catalog.Table, filte
             let key = catalog.definition(table.name, name)?
             let .Some(bytes) = e.get(tx, key)? else { fail Diagnostic { code: "0A000" } }
             let idx = catalog.read_index(table, key, bytes)?
-            if filter is .Column(pos, target) && pos == idx.column {
-                catalog.index_group(table.name, name, table.columns[pos].kind, target)?
+            if filter is .Column(pos, target, op) && pos == idx.column {
+                let kind = table.columns[pos].kind
+                let group = catalog.index_group(table.name, name, kind, target)?
+                if op is .AtLeast {
+                    // NULL sorts last. Stop before the first NULL posting.
+                    group.upper = .Some(catalog.index_group(table.name, name, kind, .Null)?.lower)
+                }
+                group
             } else if filter is .All && order is .Column(pos) && pos == idx.column {
                 catalog.postings(table.name, name, table.columns[pos].kind)?
             } else { fail Diagnostic { code: "0A000" } }
@@ -96,7 +119,7 @@ priv fn records(mut e: transactions.Engine, tx: u64, table: catalog.Table, filte
         }
         let .Some(bytes) = data else { fail catalog.Error.Corrupt }
         let values = catalog.decode_row(table, bytes)?
-        if filter is .Column(pos, target) && (target is .Null || values[pos] != target) { continue }
+        if filter is .Column(pos, target, op) && !matches_bound(values[pos], target, op) { continue }
         out.push(.{ id, values: move values })
     }
     out
@@ -139,7 +162,7 @@ priv fn count_rows(mut fetch: Fetch, size: u64, path: Path) -> Output fails { Di
     take_rows(mut fetch, count_fields())?
 }
 
-priv fn select_rows(mut e: transactions.Engine, tx: u64, table: catalog.Table, targets: [parser.ResultTarget], predicate: Option<parser.Equality>,
+priv fn select_rows(mut e: transactions.Engine, tx: u64, table: catalog.Table, targets: [parser.ResultTarget], predicate: Option<parser.Comparison>,
     order: Option<str>, count: bool, path: Path, at: parser.Locations, origins: bool, mut params: Parameters, mut fetch: Fetch) -> Output fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
     let (projection, filter, sort) = analyze_select(table, targets, predicate, order, at, mut params)?
     let oid = if origins || filter is .TableOid(_) { object_id(mut e, tx, table.name)? } else { 0u32 }
