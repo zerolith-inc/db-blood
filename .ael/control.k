@@ -85,6 +85,9 @@ impl.Bind(ref.invariant("scope_binding")) {
         impl.file("formal/ha_server.py", purpose = "Admit one branch credential to its branch over SQL and restricted management before and after promotion and after S3 restore. Refuse main, every administrator agent route, a revoked credential and the reused name of a retired branch. Refuse logins and management without a majority."),
         impl.file("pkg/branches/grant_tests.blood", purpose = "Check grant and credential decisions before and after revocation, resource reuse, checkpoint and clock rollback. Verify the SQL role bounds the grant and the earliest deadline wins."),
         impl.file("formal/local_workspace.py", purpose = "Use the private local operator socket and SCRAM SQL sessions to check explicit database scope, branch name and ID admission, stale sessions, main protection, expiry before commit and exactly one automatic retirement before the next independent edit. Reject ordinary startup on the cancellation reserve with 53300 across target spellings. On shutdown preserve a replacement file or socket. After restart check the secondary index in both parent and child. As two restricted management principals compare hidden with absent identities across lists, history, views, diffs, outcomes and mutations, then revoke or expire their credentials."),
+        impl.file("formal/tls_process.py", purpose = "Manage one branch over HTTPS as a restricted principal through an independent client and the release CLI. Require a bearer credential on every remote request, even for operator routes. Reject an untrusted CA, a mismatched host and plaintext HTTP. Compare a retried mutation with its first receipt and search the server log, CLI output, journal and database for the issued secrets and private key."),
+        impl.file("pkg/http/remote_tests.blood", purpose = "Accept one nonempty Host from a remote client and only localhost on the local socket."),
+        impl.file("pkg/cli/endpoint_tests.blood", purpose = "Require an HTTPS origin with a port and a CA file. Refuse credentials, paths and other schemes in the URL."),
         impl.file("access_tests.blood", purpose = "Authenticate a bearer credential against its durable verifier. Reject malformed, wrong, expired and administrator-named credentials without operator fallback. Never combine rights from two grants or use another run's grant."),
         impl.file("pkg/http/authorization_tests.blood", purpose = "Distinguish an empty authorization field from an absent one, reject a repeated field and prevent header injection from the CLI token."),
         impl.file("pkg/cli/client_tests.blood", purpose = "Scope CLI reads to the current database, distinguish branches and snapshots and encode opaque outcome IDs as path segments."),
@@ -115,7 +118,7 @@ impl.Bind(ref.invariant("scope_binding")) {
         impl.file("pkg/executor/owner_tests.blood", purpose = "Keep simultaneous and reopened engines distinct even when their local transaction numbers and branch IDs match."),
         impl.file("formal/AuthorityRetry.tla", purpose = "Stop at the end of the current fetch and reject the next one.")
     ]
-    unverified = [impl.Gap { reason = "Exercise remote TLS, grantee self-service, delegated branch creation and failover between separate hosts." }]
+    unverified = [impl.Gap { reason = "Exercise grantee self-service, delegated branch creation and failover between separate hosts." }]
 }
 
 impl.Bind(ref.component("control")) {

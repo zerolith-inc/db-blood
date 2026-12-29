@@ -17,7 +17,7 @@ pub fn credential_id(user: str) -> Option<u64> {
     .Some(id)
 }
 
-priv fn startup(input: [u8], names: [str], prefixes: [str] = [], scoped: bool = false) -> Option<(Startup, u64)> fails { AdmissionError } {
+priv fn startup(input: [u8], names: [str], prefixes: [str] = [], scoped: bool = false, refuse_plaintext: bool = false) -> Option<(Startup, u64)> fails { AdmissionError } {
     if input.len() < 4 { return .None }
     let size = std.bytes.load_u32_be(input, 0).to_u64()
     if size < 8 || size > 10004 { fail AdmissionError.Protocol }
@@ -28,6 +28,9 @@ priv fn startup(input: [u8], names: [str], prefixes: [str] = [], scoped: bool = 
     }
     if size == 8 && (version == 80877103 || version == 80877104) { return .Some((.Negotiate(version), size)) }
     if (version & 0xffff_0000) != PROTOCOL_3_0 { fail AdmissionError.Unsupported(version) }
+    // Refuse before looking at the user or database, so that a plaintext
+    // client cannot learn which names exist.
+    if refuse_plaintext { fail AdmissionError.Unencrypted }
     if size < 9 || input[size-1] != 0 { fail AdmissionError.Protocol }
     let .Ok(text) = try std.text.from_utf8_slice(input[8..size-1]) else { fail AdmissionError.Protocol }
     let parts = std.text.split(text, "\0")
@@ -79,16 +82,29 @@ priv fn startup(input: [u8], names: [str], prefixes: [str] = [], scoped: bool = 
 @derive(Copy, Eq)
 pub struct Cancellation { priv pid: u32, priv key: u32 }
 priv enum Stage { Startup, Initial, Proof(Exchange), Ready(Cancellation), Cancel(Cancellation) }
+// Require also refuses a session without TLS. As in PostgreSQL, a plaintext
+// cancellation remains valid because it opens no session.
+@derive(Copy, Eq)
+pub enum Encryption { Refuse, Offer, Require }
+
 pub struct Handshake {
     priv database: str = "", priv credential: Option<u64> = .None, priv role: str = "postgres",
     priv stage: Stage, priv refused_ssl: bool = false, priv refused_gss: bool = false,
+    priv policy: Encryption = .Refuse, priv encrypted: bool = false,
     priv application_names: Vec<str> = [],
     priv startup_name: Vec<u8> = [], priv reported_name: Vec<u8> = [],
 }
 
 pub fn Handshake.credential(h: Handshake) -> Option<u64> { h.credential }
 pub fn Handshake.database(h: Handshake) -> str { h.database.clone() }
-pub fn Handshake.new() -> Handshake { .{ stage: .Startup } }
+pub fn Handshake.new(policy: Encryption = .Refuse) -> Handshake { .{ stage: .Startup, policy } }
+// The accepted SSLRequest is the last plaintext message in either direction.
+pub fn Handshake.encrypted(h: Handshake) -> bool { h.encrypted }
+// The authenticated login, which SET ROLE and the granted role never change.
+pub fn Handshake.user(h: Handshake) -> str {
+    if h.credential is .Some(id) { "zdb_$id" } else { "postgres" }
+}
+pub fn Handshake.role(h: Handshake) -> str { h.role.clone() }
 pub fn Handshake.accepting_startup(h: Handshake) -> bool { h.stage is .Startup }
 pub fn Handshake.ready(h: Handshake) -> bool { h.stage is .Ready(_) }
 
@@ -177,7 +193,7 @@ pub fn Handshake.receive(mut h: Handshake, input: [u8], v: Verifier, pid: u32, n
     -> Option<(Vec<u8>, u64)> needs { std.sys.Random } fails { AdmissionError, Error, std.os.Errno } {
     let out: Vec<u8> = []
     if h.stage is .Startup {
-        let .Some(pair) = startup(input, names, prefixes, scoped)? else { return .None }
+        let .Some(pair) = startup(input, names, prefixes, scoped, h.policy == .Require && !h.encrypted)? else { return .None }
         let (request, size) = pair
         if request is .Cancel(target, key) {
             h.stage = .Cancel(.{ pid: target, key })
@@ -185,10 +201,17 @@ pub fn Handshake.receive(mut h: Handshake, input: [u8], v: Verifier, pid: u32, n
         }
         if request is .Negotiate(method) {
             if method == 80877103 {
-                if h.refused_ssl { fail AdmissionError.Unsupported(method) }
+                if h.refused_ssl || h.encrypted { fail AdmissionError.Unsupported(method) }
+                if h.policy != .Refuse {
+                    // Bytes sent before the handshake could be injected into
+                    // the encrypted session by an intermediary.
+                    if input.len() != size { fail AdmissionError.Protocol }
+                    h.encrypted = true
+                    return .Some((['S'], size))
+                }
                 h.refused_ssl = true
             } else {
-                if h.refused_gss { fail AdmissionError.Unsupported(method) }
+                if h.refused_gss || h.encrypted { fail AdmissionError.Unsupported(method) }
                 h.refused_gss = true
             }
             return .Some((['N'], size))

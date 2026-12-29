@@ -155,7 +155,7 @@ Follow the [local server checks](development.md#run-the-local-server-checks) to 
 
 The test verifies that one connection cannot read another's uncommitted updates and that a waiter on a row sees the effects of a commit or disconnect. A second process using the same storage directory must fail to start even on a different port. After either a normal shutdown or forced termination, uncommitted rows disappear and acknowledged rows survive restart. If the storage directory is corrupted after shutdown, the server refuses to reinitialize it.
 
-This check excludes the management API, branch-scoped credentials, TLS, extended queries, table descriptions in psql, and the full set of operations across all nine clients. Calibration between two PostgreSQL servers and product acceptance have separate verdicts.
+This check excludes the management API, branch-scoped credentials, extended queries, table descriptions in psql, and the full set of operations across all nine clients. Calibration between two PostgreSQL servers and product acceptance have separate verdicts.
 
 
 The [workspace process check](../formal/local_workspace.py) uses the local
@@ -171,5 +171,13 @@ The same check drives the management API and CLI as two restricted principals.
 It compares replies for hidden and absent identities, revokes access to a diff
 base between pages and rejects revoked, expired and retired credentials before
 and after a forced restart. All clients share the server's Unix account and
-socket. Remote TLS, credential issuance by a grantee and branch creation by a
+socket. Credential issuance by a grantee and branch creation by a
 restricted principal remain outside these local checks.
+
+The [TLS process check](../formal/tls_process.py) runs the
+[startup contract](../formal/postgres/startup.py) with libpq `verify-full` on
+PostgreSQL 18.7 and Blood. It refuses unsafe key files and unencrypted remote
+listeners before the server creates state. Stalled handshakes must not delay
+other clients. An independent HTTPS client and the CLI manage a branch as a
+restricted principal and never gain operator access without a token.
+Certificate reload, revocation and client certificates are not covered.
