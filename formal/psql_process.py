@@ -2,7 +2,6 @@
 from copy import deepcopy
 import json
 from pathlib import Path
-import re
 import runpy
 import subprocess
 import sys
@@ -11,6 +10,24 @@ HERE = Path(__file__).resolve().parent
 dml = runpy.run_path(str(HERE / "psql_dml.py"))
 client = dml["client"]
 check = dml["check"]
+
+# PostgreSQL 18.7 PQftable and PQftablecol pairs in describe_results.jsonl order.
+# Computed outputs have no origin. Built-in catalog identifiers are fixed.
+ORIGINS = [
+    [[1259, 1], [2615, 2], [1259, 2]],
+    [[1259, 20], [1259, 18], [1259, 15], [1259, 21], [1259, 22], [1259, 24], [1259, 25], [0, 0],
+     [1259, 28], [0, 0], [1259, 9], [0, 0], [1259, 17], [1259, 27], [2601, 2]],
+    [[1249, 2], [0, 0], [0, 0], [1249, 12], [0, 0], [1249, 15], [1249, 16]],
+    [[1259, 2], [2610, 7], [2610, 5], [2610, 10], [2610, 11], [0, 0], [0, 0],
+     [2606, 4], [2606, 5], [2606, 6], [2610, 15], [1259, 9], [2606, 20]],
+    [[0, 0], [2606, 2], [0, 0], [0, 0]],
+    [[2606, 2], [0, 0], [0, 0]],
+    [[3256, 2], [3256, 5], [0, 0], [0, 0], [0, 0], [0, 0]],
+    [[3381, 1], [0, 0], [0, 0], [3381, 3], [0, 0], [0, 0], [0, 0], [0, 0], [3381, 7]],
+    [[0, 0], [0, 0], [0, 0]],
+    [[0, 0]],
+    [[0, 0], [1259, 18], [2611, 4], [0, 0]],
+]
 
 VARIANT = r"""CREATE TABLE library (label text, code bigint NOT NULL);
 CREATE INDEX by_label ON library(label);
@@ -390,6 +407,9 @@ def index_keywords(conn):
         oracle = conn.exec_(b"SELECT word, catcode, quote_ident(word) FROM pg_get_keywords()")
         actual = [tuple(oracle.get_value(i, j).decode() for j in range(3)) for i in range(oracle.ntuples)]
         check("PostgreSQL keyword categories and quoting", sorted(actual), sorted(rendered))
+        changed = actual.copy()
+        changed[changed.index(("order", "R", '"order"'))] = ("order", "U", '"order"')
+        dml["reject_change"]("wrong keyword category", sorted(changed), sorted(rendered))
 
     # Keep each catalog small and reuse the same index names after rollback.
     query = b"""SELECT pg_catalog.pg_get_indexdef(i.indexrelid, 0, true)
@@ -405,29 +425,33 @@ def index_keywords(conn):
         result = conn.exec_(query)
         expected = [f"CREATE INDEX idx{i} ON keyword_probe USING btree ({name})"
                     for i, (_, _, name) in enumerate(batch)]
-        check("keyword index definitions", sorted(result.get_value(i, 0).decode() for i in range(result.ntuples)),
-              sorted(expected))
+        actual = sorted(result.get_value(i, 0).decode() for i in range(result.ntuples))
+        check("keyword index definitions", actual, sorted(expected))
+        if any(word == "order" for word, _, _ in batch):
+            changed = [definition.replace('"order"', 'order') for definition in actual]
+            dml["reject_change"]("unquoted reserved identifier", sorted(changed), sorted(expected))
         check("rollback", conn.exec_(b"ROLLBACK").command_status, b"ROLLBACK")
 
 
 def exercise(dsn):
     check("psql version", subprocess.check_output(["psql", "--version"]).strip(), b"psql (PostgreSQL) 18.7")
-    write, read = client["check_client"](dsn)
-    client["client_controls"](write, read)
+    queries, oid = client["check_client"](dsn)
     # Reissue the verified hidden queries, including the one with no semicolon.
-    # Compare names and type OIDs even on the seven empty result sets.
-    queries = re.findall(rb"/\*+ QUERY \*+/\n(.*?)/\*+/\n\n", read[1], re.S)
     expected = [json.loads(line) for line in (HERE / "describe_results.jsonl").read_text().splitlines()]
     check("catalog statement count", len(queries), 11)
     conn = dml["connect"](dsn)
     try:
-        for i, (query, result) in enumerate(zip(queries, expected, strict=True)):
+        for i, (query, result, origins) in enumerate(zip(queries, expected, ORIGINS, strict=True)):
             if i == 0:
-                result["rows"][0][0] = re.search(rb"'([0-9]+)'", queries[1])[1].decode()
+                result["rows"][0][0] = oid
+            result["origins"] = origins
             sql = query.decode()
-            observed = client["observe"](conn, sql)
+            observed = client["observe"](conn, sql, origins=True)
             reference = dict(sql=sql, results=[result], state="IDLE")
             check(sql, observed, reference)
+            changed = deepcopy(observed)
+            changed["results"][0]["origins"][0][1] += 1
+            dml["reject_change"]("incorrect source attribute", changed, reference)
             if not result["rows"]:
                 changed = deepcopy(observed)
                 changed["results"][0]["fields"][0][1] = 0

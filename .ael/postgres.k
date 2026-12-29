@@ -215,6 +215,7 @@ ael.Flow("client_matrix") {
         "Run both psql comparisons on loopback TCP as postgres against main. Require SCRAM-SHA-256 in libpq and verify password authentication on the actual connections.",
         "In BEGIN, Bind a named filtered DELETE RETURNING * and Sync. Add a column locally. Preserve the original portal descriptor and return only the bound fields at Execute. Repeat Execute for DELETE 0, commit and check the deletion.",
         "Render index identifiers as PostgreSQL 18.7 quote_ident does. Compare keyword categories against pg_get_keywords() and check psql table descriptions.",
+        "Check the source relation OID and attribute number of every column in the eleven psql description results, including empty results. Reject a changed origin and missing identifier quotes.",
         "Compare catalog IN grouping across nested query levels, resolve pg_get_indexdef arguments even in dead arms and distinguish duplicate ORDER BY targets by their bound operators, conversions and explicit collations.",
         "Compare scalar subquery ordering by bound key, direction and default NULL placement. Check strict definition arguments, duplicate catalog range names before filtering and legal shadowing across query levels.",
         "Bind function arguments and empty UNION arms in psql catalog queries. Materialize grouped IN inputs before comparison. Reject unsupported array casts on the candidate, record PostgreSQL outcomes separately and verify implicit batch rollback on errors.",

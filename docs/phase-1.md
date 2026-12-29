@@ -153,7 +153,8 @@ Unfiltered DELETE with RETURNING remains unsupported.
 The [psql process check](../formal/psql_process.py) runs psql 18.7 against
 the local server, including `\bind`, duplicate recovery through a savepoint,
 reconnect and `\d public.notes`. It checks each of the eleven underlying
-catalog results as well as the display. A second table exercises DDL inside
+catalog results, including the source relation and column number even when
+no rows match. It also checks the display. A second table exercises DDL inside
 a transaction, rollback and index removal. Index definitions quote keywords
 according to PostgreSQL 18.7's `pg_get_keywords()` and `quote_ident`.
 The [catalog join check](../formal/catalog_joins.py) describes one of 30
