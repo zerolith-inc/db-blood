@@ -235,7 +235,9 @@ savepoint and fetch one result inside it. Rolling back the insert still
 leaves the remaining results available. An Execute rejected with `25P02`
 preserves an earlier binding. Retrying the portal that caused a duplicate key
 error or exceeded the DataRow limit during a later fetch returns `55000`
-after recovery.
+after recovery. The same rule applies when a lock wait during Execute is
+cancelled with `57014`. Cancelling Parse or Bind leaves an unrelated
+parent portal usable after recovery.
 
 RELEASE promotes open portals and preserves each portal's original view of
 private writes. Retrying it after a row lock wait preserves later completed

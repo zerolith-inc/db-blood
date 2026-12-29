@@ -190,6 +190,56 @@ def named_scopes(exchange, observer):
     visible([1, 2, 7, 8])
 
 
+def cancelled_portals(exchange, waiter, sock, holder, reference):
+    parse, bind, fetch = (wire[k] for k in ("parse", "bind", "execute"))
+    row, done, send = wire["row"], wire["complete"], wire["message"]
+    parsed, bound = wire["PARSED"], wire["BOUND"]
+    sync, idle, active, failed = send(b"S"), (b"Z", b"I"), (b"Z", b"T"), (b"Z", b"E")
+    query = local["query"]
+
+    def simple(sql):
+        return send(b"Q", wire["string"](sql))
+
+    def plan(name, sql):
+        return parse("", sql) + bind(name, "")
+
+    query(holder, "CREATE TABLE busy(k bigint PRIMARY KEY, v text)", [{"tag": "CREATE TABLE"}])
+    exchange(parse("read_busy", "SELECT * FROM busy") + sync, parsed, idle)
+    for stage in ("release", "parse", "bind", "execute"):
+        writing = stage in ("release", "execute")
+        lock = "INSERT INTO busy VALUES(2)" if writing else "ALTER TABLE busy ADD extra text"
+        query(holder, "BEGIN; " + lock, [{"tag": "BEGIN"}, {"tag": "INSERT 0 1" if writing else "ALTER TABLE"}], "INTRANS")
+        exchange(simple("BEGIN"), done("BEGIN"), active)
+        # Preserve an unnamed parent through named SAVEPOINT and ROLLBACK TO.
+        # Cancelling Parse must not consume it via a default empty portal name.
+        exchange(plan("", "SELECT * FROM cycles WHERE k=1") + plan("recover", "ROLLBACK TO s") +
+                 plan("save", "SAVEPOINT s") + sync, *([parsed, bound] * 3), active)
+        if writing:
+            exchange(plan("p", "INSERT INTO busy VALUES(3),(2) RETURNING *") + sync, parsed, bound, active)
+        exchange(fetch("save") + sync, done("SAVEPOINT"), active)
+        request = {"release": fetch("p", 1), "execute": fetch("p"),
+                   "parse": parse("locked", "SELECT * FROM busy"), "bind": bind("locked", "read_busy")}
+        exchange(request[stage] + sync)
+        if reference:
+            local["reference_wait"](holder, time.monotonic() + 5)
+        else:
+            check(stage, multiplex.select([sock], [], [], 0.1)[0], [])
+        if stage != "release":
+            waiter.cancel_safe(timeout=3)
+            exchange(b"", (b"E", [b"C57014"]), failed)
+        query(holder, "ROLLBACK", [{"tag": "ROLLBACK"}])
+        if stage == "release":
+            exchange(b"", row(b"3", None), wire["SUSPENDED"], active)
+        exchange(fetch("recover") + sync, done("ROLLBACK"), active)
+        exchange(fetch("") + sync, row(b"1", None), done("SELECT 1"), active)
+        if stage == "release":
+            exchange(fetch("p") + sync, row(b"2", None), done("INSERT 0 1"), active)
+        if stage == "execute":
+            exchange(fetch("p") + sync, (b"E", [b"C55000"]), failed)
+        exchange(simple("ROLLBACK"), done("ROLLBACK"), idle)
+        query(holder, "SELECT * FROM busy", [dict(tag="SELECT 0", fields=FIELDS, rows=[])])
+
+
 def scenario(dsn, reference):
     check("libpq", pq.version(), 180007)
     with closing(psycopg.connect(dsn, autocommit=True)) as other, closing(psycopg.connect(dsn, autocommit=True)) as owner:
@@ -211,6 +261,7 @@ def scenario(dsn, reference):
 
             savepoint_frames(exchange, run)
             named_scopes(exchange, observer)
+            cancelled_portals(exchange, owner, sock, other, reference)
         savepoint_sessions(dsn, other, reference)
     print(("PostgreSQL 18.7" if reference else "Blood") + ": savepoint recovery, portals, settings and locks matched.")
 
