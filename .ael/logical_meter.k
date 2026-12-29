@@ -46,6 +46,7 @@ impl.Bind(ref.flow("logical_meter_cases")) {
         impl.file("pkg/executor/work_budget_tests.blood", purpose = "Check shared admission and reservation lifetime in live SQL sessions, including interrupted publication."),
         impl.file("pkg/executor/work_recovery_tests.blood", purpose = "Check durable DML spend, rebinding and admission after disk recovery and fault injection."),
         impl.file("pkg/executor/catalog_budget_tests.blood", purpose = "Compare catalog records to independent vectors and check SQL DDL admission, rollback and publication against shared budgets."),
+        impl.file("pkg/executor/foreign_tests.blood", purpose = "Charge both sides of a cascade and release all row and byte reservations on failure and rollback."),
         impl.file("pkg/executor/unique_tests.blood", purpose = "Check the exact v2 unique constraint bytes, OID charge, budget edges and rollback."),
         impl.file("pkg/transactions/sequence_budget_tests.blood", purpose = "Check the shared sequence record and preserve independent spending across retry, rollback and refusal."),
         impl.file("pkg/executor/catalog_recovery_tests.blood", purpose = "Recover committed catalog and independent OID charges once across a checkpoint and a refused index definition.")

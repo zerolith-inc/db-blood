@@ -1,7 +1,7 @@
 """Compare single-column ORM references and row-lock schedules on clean main endpoints."""
-import select
 import json
 import os
+import select
 from pathlib import Path
 import runpy
 import socket
@@ -145,6 +145,46 @@ def race(conn, deferred, child_first, commit, reference):
     conn.execute("DELETE FROM authors")
 
 
+def precedence(conn):
+    query(conn, "INSERT INTO books VALUES(1,9),(1,8)",
+          [dict(error="23505", schema_name="public", table_name="books", constraint_name="books_pkey")])
+    query(conn, "CREATE TABLE c(id integer PRIMARY KEY, k integer, "
+                "CONSTRAINT c_pkey FOREIGN KEY(k) REFERENCES authors(id))", [dict(error="42710")])
+    query(conn, "INSERT INTO authors VALUES(1,'ivy')", [dict(tag="INSERT 0 1")])
+    tx(conn, "BEGIN", "BEGIN")
+    tx(conn, "UPDATE authors SET name='elm'", "UPDATE 1")
+    with psycopg.connect(conn.info.dsn, autocommit=True) as peer:
+        peer.pgconn.send_query(INSERT.encode())
+        if not select.select([peer.pgconn.socket], [], [], 5)[0]:
+            raise AssertionError("non-key UPDATE blocked a parent lookup")
+        check("child insert", dict(tag="INSERT 0 1"), local["response"](peer.pgconn.get_result()))
+        check("child insert", None, peer.pgconn.get_result())
+    query(conn, "ROLLBACK", [dict(tag="ROLLBACK")])
+    conn.execute("DELETE FROM books")
+    conn.execute("DELETE FROM authors")
+
+
+def index_wait(conn, reference):
+    query(conn, "INSERT INTO authors VALUES(1,'ivy')", [dict(tag="INSERT 0 1")])
+    query(conn, INSERT, [dict(tag="INSERT 0 1")])
+    tx(conn, "BEGIN", "BEGIN")
+    tx(conn, "CREATE INDEX fk_idx ON books(author_id)", "CREATE INDEX")
+    with psycopg.connect(conn.info.dsn, autocommit=True) as peer:
+        peer.pgconn.send_query(UPDATE.encode())
+        if reference:
+            local["reference_wait"](conn, time.monotonic() + 4)
+        if select.select([peer.pgconn.socket], [], [], 0.08)[0]:
+            raise AssertionError("cascade did not wait for index DDL")
+        query(conn, "COMMIT", [dict(tag="COMMIT")])
+        if not select.select([peer.pgconn.socket], [], [], 5)[0]:
+            raise AssertionError("cascade still blocked")
+        check("cascade", dict(tag="UPDATE 1"), local["response"](peer.pgconn.get_result()))
+        check("cascade", None, peer.pgconn.get_result())
+    check("new index", [(10,)], conn.execute("SELECT id FROM books WHERE author_id=2").fetchall())
+    conn.execute("DELETE FROM books")
+    conn.execute("DELETE FROM authors")
+
+
 def exercise(conn, client, reference):
     if client == "django":
         # Validate existing rows even for an initially deferred constraint.
@@ -163,7 +203,10 @@ def exercise(conn, client, reference):
     for sql in create(client):
         conn.execute(sql)
     trials(conn, client)
+    if client == "prisma":
+        index_wait(conn, reference)
     if client == "sqlalchemy":
+        precedence(conn)
         for child_first in (False, True):
             for commit in (False, True):
                 race(conn, False, child_first, commit, reference)
