@@ -196,7 +196,7 @@ pub fn archive(source: str, objects: str, database: types.DatabaseId,
         let lock = locked_dir(objects)?
         defer std.sys.Fs.close_quiet(move lock)
         let dest = pinned_dir(lock, objects)
-        return publish_archive(root, database, objects, dest, expected)?
+        return publish_archive(root, database, objects, dest, expected, .Some(std.sys.Fs.stat_fd(lock)?))?
     }
     publish_archive(root, database, objects, objects, expected)?
 }
@@ -204,7 +204,7 @@ pub fn archive(source: str, objects: str, database: types.DatabaseId,
 // Keep the caller's keys in the returned selection. The descriptor-backed
 // local destination is valid only for the duration of the lock.
 priv fn publish_archive(root: str, database: types.DatabaseId,
-    objects: str, dest: str, expected: Option<[u8; 32]>)
+    objects: str, dest: str, expected: Option<[u8; 32]>, local: Option<std.sys.Stat> = .None)
     -> Selection needs { std.sys.Fs, runtime.Objects, commit.Events }
     fails { std.sys.IoError, commit.Error, branches.Error } {
     let prepared = prepare(root, database, objects, dest, expected, .Quiescent)?
@@ -231,6 +231,13 @@ priv fn publish_archive(root: str, database: types.DatabaseId,
     commit.retire_carry(root, database, generation)?
     commit.save_lineage(log, point.manifest.digest, point.end, point.wal.digest,
         proof.base, proof.candidate, proof.pending)?
+    verify_selection(prepared, database)?
+    if local is .Some(locked) {
+        commit.check_directory(objects, locked)?
+        let result = switch_selection(prepared)?
+        commit.check_directory(objects, locked)?
+        return result
+    }
     switch_selection(prepared)?
 }
 
@@ -301,23 +308,28 @@ priv fn prepare(root: str, database: types.DatabaseId,
     PreparedArchive { next, proof, selector, location, publish, tag, record: move record }
 }
 
-priv fn switch_selection(prepared: PreparedArchive) -> Selection
-    needs { runtime.Objects, commit.Events } fails { std.sys.IoError, commit.Error } {
+// Reconfirm the complete cut even when the original PUT succeeded and
+// only its reply was lost. Replaying the upload preceded authorization.
+priv fn verify_selection(prepared: PreparedArchive, database: types.DatabaseId)
+    needs { std.sys.Fs, runtime.Objects, commit.Events } fails { std.sys.IoError, commit.Error } {
     if runtime.Objects.location(prepared.selector)? != prepared.location { fail commit.Error.Invalid }
+    if prepared.publish { commit.Events.reached("archive_prepared")? }
+    let dest = std.path.parent(prepared.selector) ?? fail commit.Error.Invalid
+    check_archive_keys(dest, database)?
+    let point = prepared.next.point
+    for run in point.runs { let _ = fetch(object_ref(dest, run.digest), .None)? }
+    let _ = fetch(object_ref(dest, point.manifest.digest), .None)?
+    let _ = fetch(object_ref(dest, point.head.digest), .None)?
+    let _ = fetch(object_ref(dest, point.wal.digest), .None)?
+    if !prepared.publish {
+        let (record, _) = runtime.Objects.selector(prepared.selector)?
+        if !std.bytes.eq(record, prepared.record.view_of()) { fail commit.Error.Invalid }
+    }
+}
+
+priv fn switch_selection(prepared: PreparedArchive) -> Selection
+    needs { runtime.Objects, commit.Events } fails { commit.Error } {
     if prepared.publish {
-        commit.Events.reached("archive_prepared")?
-        // A remote prefix has no directory lock. Preserve the durable
-        // preparation if an obsolete key appeared before the selector CAS.
-        let dest = std.path.parent(prepared.selector) ?? fail commit.Error.Invalid
-        if !runtime.Objects.local() { check_remote_keys(dest)? }
-        // Replay established that these exact bytes are a recoverable image.
-        // Recheck them after the durable preparation, under the destination
-        // lock for local publication. Do not retain a second copy of the image.
-        let point = prepared.next.point
-        for run in point.runs { let _ = fetch(object_ref(dest, run.digest), .None)? }
-        let _ = fetch(object_ref(dest, point.manifest.digest), .None)?
-        let _ = fetch(object_ref(dest, point.head.digest), .None)?
-        let _ = fetch(object_ref(dest, point.wal.digest), .None)?
         try {
             if !runtime.Objects.publish(prepared.selector, prepared.record.view_of(), prepared.tag)? {
                 fail commit.Error.Invalid

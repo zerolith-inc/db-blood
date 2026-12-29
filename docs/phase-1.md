@@ -458,6 +458,7 @@ Inside an explicit transaction, the server reports changes at the end of the Que
 - After disk loss, [external restore](archive-gc.md) stops at the reported position, even if complete WAL exists beyond it. If required data is missing, the restore fails without falling back to an earlier position.
 - The [S3 test](../formal/s3_restore.py) publishes from a quiescent database to an anonymous loopback server. A stale writer loses the race. An exact retry succeeds after reply loss. Across checkpoints, a writer can retry with the latest token if it [proves ancestry](archive-gc.md). Restore uses the S3 selector after source loss.
 - [Publication guards](../formal/publication_guard.py) remove or damage the replacement WAL after preparation. Local and S3 restore must still return 11, then reach 13 after repair and retry. A different source history of the same length during the last S3 listing before receipt sync must leave the original receipt and selector intact.
+- A live completion requires the original writer and pin. Even an exact retry must verify every selected object. Local publication and restore refuse nested legacy keys. Replacing the directory after preparation must leave the previous selector intact.
 - [S3 namespace checks](archive-gc.md#conditional-publication-on-s3) require prefix-scoped listing for publication and selector-based restore. Refuse obsolete keys even beside a valid selector or on a later page. Preserve unselected V2 uploads for retry and ignore other databases.
 - Publication rejects a zero database ID and validates the uploaded journal with the disaster restore decoder. Each journal frame must contain exactly one put at the empty key. The quiescent publisher checks the source manifest, head and WAL prefix again before recording its receipt. A live worker must finish against the same endpoint, bucket and selector key it prepared.
 - A legacy WAL suffix blocks a live archive pin. If the suffix appears during a live or quiescent upload, the publisher must refuse the local receipt and leave the external selector unchanged.
@@ -505,16 +506,29 @@ Before staging a checkpoint, the writer verifies the selected manifest, runs,
 head and complete WAL. It rechecks both generations and the selected manifest
 before publication and cleanup. A mismatch stops the switch and leaves the
 previous WAL available for repair. Recovery rechecks the selected generation
-before removing old files. A complete temporary archive receipt in the active
+before removing old files. Every complete archive receipt in the active
 log must match its checksum, the selected manifest and the digest of a WAL
 prefix ending at a frame boundary or zero. Recovery accepts interrupted
 writes and zero-filled staging without promoting a temporary receipt.
 Recovery and checkpoint staging retire validated temporary receipts while
-the source WAL still exists. A local checkpoint with a publication receipt
+the source WAL still exists. A temporary receipt in a retired log therefore
+stops recovery. Numbered verification directories may contain unrelated
+files, but a nested journal stops recovery before repair or collection.
+A local checkpoint with a publication receipt
 or a held archive pin stores one fixed-size `cutover.v1` in the next log.
 It binds the two manifest digests, the previous WAL length and digest,
 the prior receipt and the held copy to that switch. It is never a restore
 dependency or a replacement for the selected manifest.
+
+An unpublished log needs independent evidence for each complete receipt,
+including a temporary one. The installed cutover and any fully staged next
+selector must agree. Earlier directories with just a complete staged selector
+can still prove the binding. Without either witness, even matching tokens
+cannot distinguish another checkpoint and recovery leaves the files intact.
+Cleanup syncs receipt removal before removing either witness. Publication
+also checks the active log's temporary receipts before retiring the preceding
+generation's receipt, even when its WAL has already been removed.
+
 Each journal frame must contain one put at the empty key. A member also
 checks the checkpoint, accepted ballot and publication markers against
 the complete WAL before replay, repair or collection. A failed decision

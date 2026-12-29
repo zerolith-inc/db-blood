@@ -483,15 +483,16 @@ def interrupted_carry(root, case):
         fixture["interrupt"](db, "collect", "switched")
         previous = db / "log2-0"
         if case in ("foreign-temp", "valid-temp"):
-            # Both receipts are complete. Only one belongs to the old WAL.
+            # The switch already synced removal of every temporary receipt.
+            # Even an exact copy of the retired receipt is now misplaced.
             owner = db / "log2-1" if case == "foreign-temp" else previous
             staged = previous / ".lineage.v3.blood-tmp-7-8"
             staged.write_bytes((owner / "lineage.v3").read_bytes())
-            if case == "foreign-temp":
-                before = fixture["contents"](db)
-                invoke(db, "inspect")
-                compare("preserve foreign temporary receipt", fixture["contents"](db), before)
-                return
+            before = fixture["contents"](root)
+            fixture["refused"](publish(token))
+            invoke(db, "inspect")
+            compare("preserve retired staging", fixture["contents"](root), before)
+            staged.unlink()
         if case in ("partial", "republish"):
             (previous / "wal.v2").unlink()
         if case != "partial":

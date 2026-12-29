@@ -1,6 +1,7 @@
 """Faults after archive replay, before receipt sync and selector replacement."""
 from hashlib import sha256
 from pathlib import Path
+import json
 import runpy
 import shutil
 import subprocess
@@ -45,8 +46,34 @@ def check(root, port=None):
             fixture["at13"](db, "inspect")
         shutil.rmtree(target)
 
+    def reject_legacy(mixed):
+        key = "db/log-0/wal"
+        legacy = json.loads(Path(__file__).with_name("vectors").joinpath("legacy_stores.json").read_text())[0]
+        (objects / key).parent.mkdir(parents=True)
+        (objects / key).write_bytes(bytes.fromhex(legacy[key]))
+        before = fixture["contents"](root)
+        fixture["refused"](command(source, "publish"))
+        if mixed:
+            target = root / "refused"
+            target.mkdir(mode=0o700)
+            fixture["refused"](command(target, "cold"))
+            target.rmdir()
+        compare("nested legacy WAL", fixture["contents"](root), before)
+        shutil.rmtree(objects / "db")
+
+    if not port:
+        reject_legacy(False)
     prior = publish(11)
     old = prior[-32:].hex()
+    if port:
+        key = "database-v2/" + "02" * 16 + "/v2-" + prior[108:140].hex()
+        with s3["paused"](command(source, "retry-live", old, "authorized"), resume=True):
+            s3["request"](port, key, "DELETE", status=204)
+        compare("retry selector", selector.read_bytes(), prior)
+        s3["request"](port, key, status=404)
+        compare("repaired retry", publish(11, old), prior)
+    else:
+        reject_legacy(True)
     cold(11)
     fixture["invoke"](source, "release", fixture["cases"]["release"])
     fixture["at13"](source, "edit")
@@ -88,6 +115,21 @@ def check(root, port=None):
         cold(11)
         for name, content in original.items():
             (source / name).write_bytes(content)
+
+    if port:
+        # Reopen the writer and pin an identical copy before the old
+        # worker can finish. Both the old worker and selector are genuine.
+        with s3["paused"](command(source, "closed-live", old, "authorized"), resume=True):
+            compare("replacement pin", (source / ".archive-v2" / WAL).read_bytes(), data)
+    else:
+        moved = root / "moved"
+        with s3["paused"](command(source, "publish", old, "archive_prepared"), resume=True):
+            objects.rename(moved)
+            objects.mkdir(mode=0o700)
+        objects.rmdir()
+        moved.rename(objects)
+    compare("retained selection", selector.read_bytes(), prior)
+    cold(11)
 
     # Mutate the server through its API so the conditional retry also sees
     # the deletion in rclone's directory cache.
