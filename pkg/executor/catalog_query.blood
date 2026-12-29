@@ -41,6 +41,16 @@ priv fn catalog_range(data: CatalogData, node: std.json.Value, mut aliases: Set<
         let right = catalog_range(data, join.get("rarg")?, mut aliases)?
         return catalog_join(data, left, right, .Some(join.get("quals")?), kind == "JOIN_LEFT")?
     }
+    if (try node.get("RangeSubselect")) is .Ok(derived) {
+        parser.value_fields(derived, ["subquery", "alias"])?
+        let alias = derived.get("alias")?
+        parser.value_fields(alias, ["aliasname"])?
+        let name = attribute(alias, "aliasname")?
+        if !aliases.insert(name.clone()) { fail Diagnostic { code: "42712" } }
+        let output = catalog_select(data, derived.get("subquery")?.get("SelectStmt")?, [], [])?
+        for i in 0..output.columns.len() { output.columns[i].alias = name.clone() }
+        return output
+    }
     let (name, alias) = catalog_relation(node)?
     if !aliases.insert(alias.clone()) { fail Diagnostic { code: "42712" } }
     let output = CatalogRows { rows: catalog_rows(data, name) }
@@ -299,11 +309,22 @@ priv fn catalog_sort_key(projected: [Option<str>], sort: [CatalogSort]) -> Vec<u
     bytes
 }
 
-// Only empty UNION is executable in the catalog subset. Resolve each
-// binary node separately, so an inner pair of unknowns becomes text.
+// Resolve each empty UNION or constant UNION ALL separately so an
+// inner pair of unknowns becomes text.
 priv fn catalog_union(data: CatalogData, query: std.json.Value, move left: CatalogRows, move right: CatalogRows)
     -> CatalogRows fails { NotFound, Diagnostic } {
-    if !left.rows.is_empty() || !right.rows.is_empty() { fail NotFound {} }
+    if !left.rows.is_empty() || !right.rows.is_empty() {
+        let all = query.get("all")?
+        if all.as_bool() != .Some(true) || (try query.get("sortClause")) is .Ok(_) { fail NotFound {} }
+        if left.columns.len() != right.columns.len() { fail NotFound {} }
+        for i in 0..left.columns.len() {
+            if left.columns[i].field.oid != right.columns[i].field.oid { fail NotFound {} }
+            left.columns[i].field.table_oid = 0
+            left.columns[i].field.number = 0
+        }
+        for item in move right.rows { left.rows.push(move item) }
+        return left
+    }
     if left.columns.len() != right.columns.len() {
         fail Diagnostic { code: "42601", position: right.bindings[0].position }
     }
@@ -332,13 +353,20 @@ priv fn catalog_union(data: CatalogData, query: std.json.Value, move left: Catal
 priv fn catalog_select(data: CatalogData, query: std.json.Value, outer: [CatalogColumn], row: [Option<str>])
     -> CatalogRows fails { NotFound, Diagnostic } {
     if attribute(query, "op")? == "SETOP_UNION" {
-        parser.value_fields(query, ["op", "limitOption", "larg", "rarg", "sortClause"])?
+        parser.value_fields(query, ["op", "limitOption", "larg", "rarg", "sortClause", "all"])?
         let left = catalog_select(data, query.get("larg")?, outer, row)?
         let right = catalog_select(data, query.get("rarg")?, outer, row)?
         return catalog_union(data, query, move left, move right)?
     }
     parser.value_fields(query, ["targetList", "fromClause", "whereClause", "sortClause", "limitOption", "op"])?
     if attribute(query, "op")? != "SETOP_NONE" { fail NotFound {} }
+    // A derived SELECT of constants has one input row and no columns.
+    if (try query.get("fromClause")) is .Err(_) {
+        parser.value_fields(query, ["targetList", "limitOption", "op"])?
+        let list = query.get("targetList")?
+        for i in 0..list.len() { let _ = list.at(i)?.get("ResTarget")?.get("val")?.get("A_Const")? }
+        return catalog_project(data, .{ rows: [[]] }, query, false)?
+    }
     let from = query.get("fromClause")?
     // JOIN children and comma-separated items share this SELECT namespace.
     let aliases: Set<str> = Set.new()
@@ -353,9 +381,9 @@ priv fn catalog_select(data: CatalogData, query: std.json.Value, outer: [Catalog
     catalog_project(data, move input, query, !outer.is_empty() && row.is_empty(), rest)?
 }
 
-priv fn catalog_query(mut e: transactions.Engine, tx: u64, query: std.json.Value) -> Output
+priv fn catalog_query(mut e: transactions.Engine, tx: u64, query: std.json.Value, describe: bool, mut fetch: Fetch) -> Output
     fails { transactions.Error, branches.Error, catalog.Error, Diagnostic } {
-    let data = catalog_snapshot(mut e, tx)?
+    let data = if describe { CatalogData {} } else { catalog_snapshot(mut e, tx)? }
     let output = try { catalog_select(data, query, [], [])? } catch {
         NotFound {} => fail Diagnostic { code: "0A000" },
         _ => ?,
@@ -367,11 +395,24 @@ priv fn catalog_query(mut e: transactions.Engine, tx: u64, query: std.json.Value
             _ => fail Diagnostic { code: "0A000" },
         }
     }
+    if describe { return .Rows { tag: "", fields, rows: [], path: .Heap } }
+    // Catalog cells already have their text output representation. Reuse
+    // the ordinary portal batch cursor, result formats and suspension rules.
     for i in 0..fields.len() {
-        if fields[i].oid != 2205 { continue }
-        for row in mut output.rows {
-            if row[i] is .Some(id) && data.names.get_cloned(id) is .Some(name) { row[i] = .Some(name) }
+        if fields[i].oid == 2205 {
+            if result_format(fetch.formats, i) == 1 { fail Diagnostic { code: "0A000" } }
+            for row in mut output.rows {
+                if row[i] is .Some(id) && data.names.get_cloned(id) is .Some(name) { row[i] = .Some(name) }
+            }
         }
+        fetch.sources.push(i)
     }
-    .Rows { tag: "SELECT ${output.rows.len()}", fields, rows: move output.rows, path: .Heap }
+    for row in move output.rows {
+        let cells: Vec<keys.Value> = []
+        for cell in move row {
+            cells.push(match move cell { .Some(text) => .Text(move text), .None => .Null })
+        }
+        fetch.data.push(.{ id: 0, values: move cells })
+    }
+    take_rows(mut fetch, fields)?
 }

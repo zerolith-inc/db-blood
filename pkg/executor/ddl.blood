@@ -156,9 +156,9 @@ priv fn execute_one(mut e: transactions.Engine, s: Session, now: u64, stmt: pars
     fails { Diagnostic, catalog.Error, transactions.Error, branches.Error, commit.Error, std.sys.IoError } {
     let tx = s.tx
     if stmt is .Catalog(query) {
-        e.start_at(tx, now)?
-        let result = catalog_query(mut e, tx, query)?
-        e.end_statement(tx)?
+        if phase == .Execute { e.start_portal_at(tx, now, portal)? } else { e.start_at(tx, now)? }
+        let result = catalog_query(mut e, tx, query, analyzing(phase), mut fetch)?
+        if phase is .Bind(_) { e.hold_portal(tx, portal)? } else { e.end_statement(tx)? }
         return .Some(result)
     }
     if stmt is .ObjectIds(refs) {
@@ -193,7 +193,18 @@ priv fn execute_one(mut e: transactions.Engine, s: Session, now: u64, stmt: pars
         e.start_at(tx, now)?
     }
     if (stmt is .Add { .. } || stmt is .Index { .. }) && in_use(s, name, temporary) { fail Diagnostic { code: "55006" } }
-    let output = dispatch(mut e, s, now, name, key, stmt, at, path, phase, mut binding, mut params, mut fetch, mut command_started)?
+    let output = try {
+        dispatch(mut e, s, now, name, key, stmt, at, path, phase, mut binding, mut params, mut fetch, mut command_started)?
+    } catch {
+        Diagnostic { code, schema, table, column, constraint, position } => {
+            if temporary && schema == "public" {
+                let .Some(ns) = temporary_namespace(mut e, tx)? else { fail catalog.Error.Corrupt }
+                schema = "pg_temp_$ns"
+            }
+            fail Diagnostic { code, schema, table, column, constraint, position }
+        },
+        _ => ?,
+    }
     if phase is .Bind(_) && stmt is .Select { .. } { e.hold_portal(tx, portal)? }
     else { e.end_statement(tx)? }
     .Some(output)
@@ -205,7 +216,7 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
     fails { Diagnostic, catalog.Error, transactions.Error, branches.Error, commit.Error, std.sys.IoError } {
     let tx = s.tx
     let origins = s.origins
-    if stmt is .Create { columns, .. } {
+    if stmt is .Create { columns, temporary, .. } {
         let definition = catalog.Table { name: name.clone(), columns: [], indexes: [] }
         let primary: Option<u64> = .None
         for i in 0..columns.len() {
@@ -221,7 +232,15 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
         }
         if e.get(tx, key)?.is_some() { fail Diagnostic { code: "42P07" } }
         // Reserve one durable range, with relation IDs before the constraints.
+        let new_namespace = temporary && temporary_namespace(mut e, tx)?.is_none()
+        if new_namespace { count += 1 }
         let oid = allocate_oids(mut e, tx, now, count)?
+        if new_namespace {
+            let data: Vec<u8> = []
+            data.push_u32_be(oid)
+            put(mut e, tx, catalog.temporary_namespace(), .Some(data))?
+            oid += 1
+        }
         let offset = relations.to_u32()
         for i in 0..definition.columns.len() {
             if definition.columns[i].required {
