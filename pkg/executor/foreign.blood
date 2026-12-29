@@ -3,6 +3,7 @@ namespace executor
 // The child row may be updated or removed before a deferred trigger fires.
 // Keep the heap identity and key, never a borrowed statement snapshot.
 priv enum ReferenceEvent {
+    Unique { table: str, index: catalog.Index }
     Child { table: str, row: u64, value: Vec<keys.Value> }
     Parent { parent: str, table: str, oid: u32, value: Vec<keys.Value> }
 }
@@ -10,6 +11,7 @@ priv enum ReferenceEvent {
 priv struct ParentCheck { child: str, fk: catalog.ForeignKey, value: Vec<keys.Value> }
 
 priv struct References {
+    unique: Vec<(str, catalog.Index)> = [],
     immediate: Vec<ParentCheck> = [],
     mode: Option<bool> = .None,
     pending: Vec<ReferenceEvent> = [],
@@ -79,7 +81,13 @@ priv fn add_reference(mut e: transactions.Engine, s: Session, oid: u32, mut chil
     let target = if rule.target.is_empty() {
         for i in 0..parent.columns.len() { if parent.columns[i].primary { break i } } else { fail Diagnostic { code: "42830" } }
     } else { column(parent, rule.target, 0)? }
-    if !parent.columns[target].primary { fail Diagnostic { code: "42830" } }
+    if !parent.columns[target].primary {
+        let other = key_tail(parent,target,rule.targets)?
+        for item in table_indexes(mut e,tx,parent)? {
+            if item.index.deferrable && item.index.column == target && item.index.tail == other { fail Diagnostic { code: "55000" } }
+        }
+        fail Diagnostic { code: "42830" }
+    }
     let tail = key_tail(child, pos, rule.tail)?
     if parent.primary_tail.len() != tail.len() || (!rule.target.is_empty() && rule.targets.len() != tail.len()) {
         fail Diagnostic { code: "42830" }
@@ -219,7 +227,10 @@ priv fn check_references(mut e: transactions.Engine, tx: u64, now: u64, mut refs
     if refs.pending.is_empty() { return }
     if !e.resume_write(tx)? { e.start_at(tx, now)? }
     for event in refs.pending {
-        let name = match event { .Child { table, .. } | .Parent { table, .. } => table.clone() }
+        let name = match event {
+            .Unique { table, index } => { check_unique(mut e,tx,table,index)?; continue },
+            .Child { table, .. } | .Parent { table, .. } => table.clone(),
+        }
         // A parent event pins the parent. Dropping the child removes
         // its trigger, even if a new constraint later reuses both names.
         if event is .Parent { oid, .. } {
@@ -231,6 +242,7 @@ priv fn check_references(mut e: transactions.Engine, tx: u64, now: u64, mut refs
         let child = read_schema(mut e, tx, name, catalog.table_key(name)?, 0)?
         let .Some(fk) = child.reference else { fail catalog.Error.Corrupt }
         match event {
+            .Unique { .. } => continue,
             .Child { row, value, .. } => {
                 if e.get(tx, catalog.heap(name, row)?)? is .Some(bytes) && key_values(catalog.decode_row(child, bytes)?, fk.column, fk.tail) == value {
                     require_parent(mut e, tx, child.name, fk, value)?
@@ -241,4 +253,38 @@ priv fn check_references(mut e: transactions.Engine, tx: u64, now: u64, mut refs
     }
     e.end_statement(tx)?
     refs.pending = []
+}
+
+// Deferrable unique mappings cannot use an immediate key-to-heap pointer:
+// a multi-row UPDATE can temporarily assign the same key to two tuples.
+// Lock the key at write time and recheck all live entries at trigger time.
+priv fn queue_unique(table: catalog.Table, indexes: [WriteIndex], mut refs: References) {
+    for item in indexes {
+        if !item.index.deferrable { continue }
+        if refs.mode ?? item.index.deferred {
+            let exists = for event in refs.pending {
+                if event is .Unique { index, .. } && index.name == item.index.name { break true }
+            } else { false }
+            if !exists { refs.pending.push(.Unique { table: table.name.clone(), index: item.index.clone() }) }
+        } else {
+            let check = (table.name.clone(),item.index.clone())
+            if !refs.unique.contains(check) { refs.unique.push(check) }
+        }
+    }
+}
+
+priv fn check_unique(mut e: transactions.Engine, tx: u64, owner: str, index: catalog.Index)
+    fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    let table = read_schema(mut e,tx,owner,catalog.table_key(owner)?,0)?
+    let group = catalog.heap_group(owner)?
+    let seen: Set<Vec<u8>> = Set.new()
+    let item = WriteIndex { oid: 0, primary: false, index: index.clone() }
+    for entry in e.reference_rows(tx,group.lower,group.upper)? {
+        let .Some(bytes) = entry.value else { continue }
+        let row = Record { id: catalog.locator(entry.key)?, values: catalog.decode_row(table,bytes)? }
+        if uniqueness_key(table,item,row)? is .Some(key) && !seen.insert(key) {
+            let (schema, name) = relation_parts(owner)
+            fail Diagnostic { code: "23505", schema, table: name, constraint: local_name(index.name) }
+        }
+    }
 }

@@ -86,6 +86,7 @@ priv fn index_row(mut e: transactions.Engine, tx: u64, table: catalog.Table, ind
         let heap = catalog.heap(table.name, row.id)?
         // A snapshot read would miss a duplicate staged earlier in this statement.
         let previous = locked(mut e, tx, key)?
+        if item.index.deferrable { continue }
         if present && previous.is_some() {
             let constraint = item.index.name.clone()
             fail Diagnostic { code: "23505", schema: "public", table: table.name.clone(), constraint }
@@ -260,6 +261,7 @@ priv fn insert_rows(mut e: transactions.Engine, tx: u64, now: u64, table: catalo
         e.record_row(tx, logical_record(object, table, id, .Insert, [], record.values)?.len())?
         e.stage(tx, .{ key, value: .Some(catalog.encode_row(table, record.values)?) })?
         index_row(mut e, tx, table, indexes, record, true, .None)?
+        queue_unique(table,indexes,mut refs)
         child_change(table, record, mut refs)
         buffer_returning(mut data, move record, sources)?
     }
@@ -277,6 +279,13 @@ priv fn resolve_assignment(table: catalog.Table, assignment: Option<parser.Compa
         let field = table.columns[pos]
         if set.value is .Default { return .Some((pos, default_value(field)?)) }
         if field.identity == "a" || !field.generated.is_empty() { fail Diagnostic { code: "428C9" } }
+        if set.value is .Expression(raw) {
+            let expr = bind_expression(table,params.role,params.role,raw)?
+            if field_oid(field) != expr.field.oid && !(numeric_type(field_oid(field)) && numeric_type(expr.field.oid)) {
+                fail Diagnostic { code: "42804", position: at.assignment }
+            }
+            return .Some((pos,.Null))
+        }
         if set.value is .CurrentUser { return .Some((pos, convert(field.kind, .String(params.role.clone()), at.assignment)?)) }
         numeric_input(set.value, at.assignment)?
         let kind = table.columns[pos].kind
@@ -338,6 +347,9 @@ priv fn modify(mut e: transactions.Engine, tx: u64, now: u64, table: catalog.Tab
     for index in plan.writes {
         if index.primary && e.get(tx, catalog.referenced(table.name)?)?.is_some() { primary = .Some(index.index.column) }
     }
+    let expression: Option<Scalar> = if assignment is .Some(set) && set.value is .Expression(raw) {
+        .Some(bind_expression(table,params.role,params.role,raw)?)
+    } else { .None }
     for candidate in candidates {
         if assignment is .Some(set) && set.value is .Default && (table.columns[pos].serial || !table.columns[pos].identity.is_empty()) {
             let .Some(n) = e.next_serial(tx, now, catalog.relation_oid(table.name)?, catalog.serial_counter(object.oid), candidate.id)?
@@ -351,7 +363,7 @@ priv fn modify(mut e: transactions.Engine, tx: u64, now: u64, table: catalog.Tab
             if assignment.is_some() { changes[changes.len()-1] = (pos, cell) }
         }
         // Validate the projected tuple before attempting the physical update.
-        for (field, cell) in changes { check_required(table, field, cell)? }
+        if expression.is_none() { for (field, cell) in changes { check_required(table, field, cell)? } }
         let key = catalog.heap(table.name, candidate.id)?
         let .Some(bytes) = locked(mut e, tx, key)? else { continue }
         let old = Record { id: candidate.id, values: catalog.decode_row(table, bytes)? }
@@ -363,6 +375,13 @@ priv fn modify(mut e: transactions.Engine, tx: u64, now: u64, table: catalog.Tab
                 matched = i
                 if assignment.is_some() { changes[changes.len()-1] = (pos, cell) }
             }
+        }
+        if expression is .Some(expr) {
+            let result = evaluate_column(table,old.values,expr)?
+            let field = table.columns[pos]
+            let converted = catalog_value(expr.field.oid,result,field_oid(field),0) ?? fail Diagnostic { code: "22003" }
+            let cell = if converted is .Some(text) { bounded(field.kind,convert(field.kind,.String(text.clone()),0)?)? } else { keys.Value.Null }
+            changes[changes.len()-1] = (pos,cell)
         }
         let previous: Option<Vec<keys.Value>> = if primary is .Some(i) { .Some(key_values(old.values, i, table.primary_tail)) } else { .None }
         let returned = if assignment.is_none() {
@@ -414,6 +433,7 @@ priv fn replace_row(mut e: transactions.Engine, tx: u64, table: catalog.Table, i
         if uniqueness_key(table, item, old)? != uniqueness_key(table, item, next)? { break false }
     } else { true }
     for item in indexes {
+        if item.index.deferrable { continue }
         let .Some(mapping) = uniqueness_key(table, item, old)? else { continue }
         let current = if non_key && item.primary && e.get(tx, catalog.referenced(table.name)?)?.is_some() {
             e.reference_lock(tx, mapping, .NoKeyUpdate)?
@@ -431,6 +451,7 @@ priv fn replace_row(mut e: transactions.Engine, tx: u64, table: catalog.Table, i
         index_row(mut e, tx, table, changed, old, false, .None)?
         index_row(mut e, tx, table, changed, next, true, .None)?
     }
+    queue_unique(table,indexes,mut refs)
     if table.reference is .Some(fk) && key_values(old.values, fk.column, fk.tail) != key_values(next.values, fk.column, fk.tail) {
         child_change(table, next, mut refs)
     }

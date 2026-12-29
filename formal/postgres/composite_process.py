@@ -12,6 +12,8 @@ def compare(conn, phase, sql):
     results = [response(conn.pgconn.exec_(query.encode())) for query in sql]
     for query, result in zip(sql, results):
         expected = "23505" if query in ("INSERT INTO pair VALUES (7,3)", "INSERT INTO pair VALUES (7,2)") else None
+        if query == "SET CONSTRAINTS ALL IMMEDIATE":
+            expected = "23505"
         assert result.get("error") == expected, (query, result)
     probe["check"](phase, reference.setdefault(phase, results), results)
 
@@ -24,6 +26,13 @@ def exercise(conn):
         "INSERT INTO edge VALUES (2,7),(3,7),(2,8)",
         "INSERT INTO pair VALUES (7,3)",
         "UPDATE pair SET a=9,b=10 WHERE b=3",
+        "CREATE TABLE slots(n integer UNIQUE DEFERRABLE INITIALLY DEFERRED)",
+        "INSERT INTO slots VALUES (1),(2)",
+        "BEGIN",
+        "INSERT INTO slots VALUES (2)",
+        "SET CONSTRAINTS ALL IMMEDIATE",
+        "ROLLBACK",
+        "UPDATE slots SET n=3-n",
     ])
 
 
