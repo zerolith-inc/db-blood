@@ -68,6 +68,8 @@ At this point, `main` still contains the two original rows. Only `trial` has the
 
 `branch list` and `snapshot list` return one complete JSON result. Name lookups follow the same pages. The CLI discards partial results if any fetch fails.
 
+A successful branch or snapshot creation returns the new `id`, the selected `source_id` and the data version `source_cut`. For a restore, `source_id` identifies the snapshot. For a fork, template or pin, it identifies the branch. A nested branch also records its destination `parent_id` separately. Request lookup and replay preserve these IDs when names are reused.
+
 Scoped `GET /branches` and `GET /snapshots` return increasing IDs. Each page fits in 64 MiB after JSON encoding. Repeat the same optional positive `limit` with the returned `cursor` until the cursor is absent. Start again on 410, including after a database version change or branch expiry changes the list.
 
 ### Inspect committed activity
