@@ -20,14 +20,14 @@ priv fn scalar(name: str, oid: u64, value: Option<str> = .None, position: i32 = 
 }
 
 priv fn catalog_bool(text: str, position: i32) -> str fails { Diagnostic } {
-    let .Ok(trimmed) = try std.text.from_utf8_slice(std.bytes.trim_ascii(text)) else { fail Diagnostic { code: "22P02", position } }
+    let .Ok(trimmed) = try std.text.from_utf8_slice(std.bytes.trim_ascii(text)) else { fail invalid_input("boolean", text, position) }
     let word = std.text.ascii_lower_str(trimmed)
     // PostgreSQL accepts unambiguous prefixes. "o" could be on or off.
     if !word.is_empty() && word != "o" {
         if "true".starts_with(word) || "yes".starts_with(word) || "on".starts_with(word) || word == "1" { return "t" }
         if "false".starts_with(word) || "no".starts_with(word) || "off".starts_with(word) || word == "0" { return "f" }
     }
-    fail Diagnostic { code: "22P02", position }
+    fail invalid_input("boolean", text, position)
 }
 
 priv fn catalog_oid_alias(oid: u64) -> bool {
@@ -78,6 +78,16 @@ priv fn explicit_scalar_cast(source: u64, oid: u64, position: i32) -> bool fails
     false
 }
 
+priv fn integer_value(text: str, oid: u64, position: i32, numeric: bool) -> Option<str> fails { Diagnostic } {
+    let minimum = match oid { 21 => -32768i64, 23 => std.i32.MIN.to_i64(), _ => std.i64.MIN }
+    match try parser.parse_integer(text, minimum) {
+        .Ok(n) => .Some("$n"),
+        .Err(.Syntax) => fail invalid_input(integer_name(oid), text, position),
+        .Err(.Range) if numeric => fail Diagnostic { code: "22003", message: "${integer_name(oid)} out of range" },
+        .Err(.Range) => fail input_diagnostic(integer_issue("22003", integer_name(oid), text), position),
+    }
+}
+
 priv fn catalog_value(source: u64, value: Option<str>, oid: u64, position: i32, zone: str = "UTC") -> Option<str> fails { NotFound, Diagnostic } {
     let .Some(text) = value else { return .None }
     if temporal_type(oid) && (source == 705 || source == 25 || source == 1043 || temporal_type(source)) {
@@ -95,17 +105,27 @@ priv fn catalog_value(source: u64, value: Option<str>, oid: u64, position: i32, 
     if source == 700 && oid == 701 { return .Some(widen_real(text)?) }
     if source == 1042 && (oid == 25 || oid == 1043) { return .Some(unpad(text)) }
     if oid == 1700 { return .Some(decimal_cast(text, -1, position)?) }
-    if oid == 700 || oid == 701 { return .Some(float_value(text, oid, position)?) }
+    if oid == 700 || oid == 701 {
+        let name = if oid == 700 { "real" } else { "double precision" }
+        return match try float_value(text, oid, position) {
+            .Ok(number) => .Some(number.clone()),
+            .Err(error) if error.code == "22P02" => fail invalid_input(name, text, position),
+            .Err(error) if error.code == "22003" => fail Diagnostic {
+                code: error.code, message: "\"${text.trim()}\" is out of range for type $name", position,
+            },
+            .Err(error) => fail error,
+        }
+    }
     if catalog_integer(oid) && (source == 1700 || source == 700 || source == 701) {
         let n = decimal_input(text)?
-        if n.special != 0 { fail Diagnostic { code: "22003" } }
+        if n.special != 0 { fail Diagnostic { code: "22003", message: "${integer_name(oid)} out of range" } }
         decimal_round(mut n, 0, false, source != 1700)
-        return catalog_value(705, .Some(decimal_output(n)?), oid, 0)?
+        return integer_value(decimal_output(n)?, oid, 0, true)?
     }
     if oid == 3802 && (source == 705 || source == 25) { return .Some(json_render(json_input(text,position)?)?) }
     if oid == 2950 { return .Some(uuid_text(text, position)?) }
     if oid == 17 && source == 705 {
-        let .Bytea(bytes) = bytea_input(text)? else { fail NotFound {} }
+        let .Bytea(bytes) = bytea_input(text, position)? else { fail NotFound {} }
         return .Some(bytea_text(bytes))
     }
     if source == oid || oid == 25 || oid == 1043 { return value.clone() }
@@ -116,19 +136,14 @@ priv fn catalog_value(source: u64, value: Option<str>, oid: u64, position: i32, 
             let n = std.num.parse_i64(text) ?? fail NotFound {}
             return .Some("${n.to_u32()}")
         }
-        let n = unsigned_input(std.bytes.trim_ascii(text), true, position)?
-        if !fits_system_id(n) { fail Diagnostic { code: "22003", position } }
+        let n = match try unsigned_input(std.bytes.trim_ascii(text), true, position) {
+            .Ok(value) => value,
+            .Err(error) => fail input_diagnostic(integer_issue(error.code, "oid", text), position),
+        }
+        if !fits_system_id(n) { fail input_diagnostic(integer_issue("22003", "oid", text), position) }
         return .Some("${n.to_u32()}")
     }
-    if catalog_integer(oid) {
-        let minimum = match oid { 21 => -32768i64, 23 => std.i32.MIN.to_i64(), _ => std.i64.MIN }
-        let n = match try parser.parse_integer(text, minimum) {
-            .Ok(v) => v,
-            .Err(.Syntax) => fail Diagnostic { code: "22P02", position },
-            .Err(.Range) => fail Diagnostic { code: "22003", position },
-        }
-        return .Some("$n")
-    }
+    if catalog_integer(oid) { return integer_value(text, oid, position, numeric_type(source))? }
     if oid == 16 { return .Some(catalog_bool(text, position)?) }
     if oid == 19 { return .Some(text[..std.text.floor_char_boundary(text, 63)].clone()) }
     if oid == 18 { return .Some(internal_char(source, text)?) }

@@ -60,6 +60,15 @@ priv fn clock_value(text: str, position: i32, interval: bool) -> i64 fails { Dia
     n
 }
 
+priv fn temporal_error(code: str, raw: str, oid: u64, position: i32, ambiguous: bool = false) -> Diagnostic {
+    let name = match oid {
+        1082 => "date", 1083 => "time", 1114 => "timestamp", 1184 => "timestamp with time zone", _ => "interval",
+    }
+    if code == "22007" { return .{ code: "22007", position, message: "invalid input syntax for type $name: \"$raw\"" } }
+    let hint = if ambiguous { "Perhaps you need a different \"DateStyle\" setting." } else { "" }
+    .{ code: "22008", position, message: "date/time field value out of range: \"$raw\"", hint }
+}
+
 priv fn span_value(text: str, position: i32) -> Span fails { Diagnostic } {
     let parts = std.text.ascii_lower_str(text.trim()).split(" ")
     let at = 0u64
@@ -75,7 +84,7 @@ priv fn span_value(text: str, position: i32) -> Span fails { Diagnostic } {
             span.micros += if neg { -us } else { us }
             continue
         }
-        let n = std.num.parse_i64(part) ?? fail Diagnostic { code: "22007", position }
+        let n = std.num.parse_i64(part) ?? fail temporal_error("22007", text, 1186, position)
         if n < -1000000 || n > 1000000 { fail Diagnostic { code: "22015", position } }
         if at == parts.len() { span.micros += n*1000000; break }
         match parts[at] {
@@ -86,7 +95,7 @@ priv fn span_value(text: str, position: i32) -> Span fails { Diagnostic } {
             "hour" | "hours" => span.micros += n*HOUR_US,
             "minute" | "minutes" | "min" | "mins" => span.micros += n*MINUTE_US,
             "second" | "seconds" | "sec" | "secs" => span.micros += n*1000000,
-            _ => fail Diagnostic { code: "22007", position },
+            _ => fail temporal_error("22007", text, 1186, position),
         }
         at += 1
     }
@@ -170,18 +179,18 @@ priv fn stamp_value(raw: str, oid: u64, zone: str, position: i32) -> i64 fails {
     let stamp = 0i64
     let rest = text.clone()
     if oid != 1083 {
-        if text.len() < 10 { fail Diagnostic { code: "22007", position } }
+        if text.len() < 10 { fail temporal_error("22007", raw, oid, position) }
         for i in 0..10 {
             let ch = text.byte(i)
             if i == 4 || i == 7 {
-                if ch != '-' { fail Diagnostic { code: "22007", position } }
-            } else if ch < '0' || ch > '9' { fail Diagnostic { code: "22007", position } }
+                if ch != '-' { fail temporal_error("22007", raw, oid, position) }
+            } else if ch < '0' || ch > '9' { fail temporal_error("22007", raw, oid, position) }
         }
-        let d = std.time.parse_date(text[..10]) ?? fail Diagnostic { code: "22008", position }
-        if d.year == 0 { fail Diagnostic { code: "22008", position } }
+        let d = std.time.parse_date(text[..10]) ?? fail temporal_error("22008", raw, oid, position)
+        if d.year == 0 { fail temporal_error("22008", raw, oid, position) }
         stamp = std.time.days_from_civil(d)*DAY_US
         if oid == 1082 && text.len() == 10 { return stamp }
-        if text.len() > 10 && text.byte(10) != ' ' && text.byte(10) != 'T' { fail Diagnostic { code: "22007", position } }
+        if text.len() > 10 && text.byte(10) != ' ' && text.byte(10) != 'T' { fail temporal_error("22007", raw, oid, position) }
         rest = if text.len() > 10 { text[11..].clone() } else { "" }
     }
     let end = 0u64
@@ -190,8 +199,14 @@ priv fn stamp_value(raw: str, oid: u64, zone: str, position: i32) -> i64 fails {
         if ch != ':' && ch != '.' && (ch < '0' || ch > '9') { break }
         end += 1
     }
-    if end > 0 { stamp += clock_value(rest[..end],position,false)? }
-    else if oid == 1083 { fail Diagnostic { code: "22007", position } }
+    if end > 0 {
+        stamp += match try clock_value(rest[..end],position,false) {
+            .Ok(us) => us,
+            .Err(error) if error.code == "22007" || error.code == "22008" => fail temporal_error(error.code, raw, oid, position),
+            .Err(error) => fail error,
+        }
+    }
+    else if oid == 1083 { fail temporal_error("22007", raw, oid, position) }
     if oid == 1184 {
         let source = if end == rest.len() { zone.clone() } else { rest[end..].clone().trim() }
         stamp -= zone_offset(source,stamp,true,end != rest.len())?
@@ -371,7 +386,7 @@ priv fn temporal_operation(data: CatalogData, op: str, expr: Scalar, inputs: [Op
 // Numeric GUCs are hours east of UTC. PostgreSQL reports a POSIX zone
 // specification with the opposite sign and the eastward abbreviation.
 priv fn numeric_zone(value: str) -> str fails { Diagnostic } {
-    let invalid = Diagnostic { code: "22023" }
+    let invalid = invalid_setting("TimeZone", value)
     let sign = if value.starts_with("-") { -1i64 } else { 1i64 }
     let at = if value.starts_with("-") || value.starts_with("+") { 1u64 } else { 0u64 }
     if value.contains(":") {
@@ -424,12 +439,13 @@ priv fn temporal_input(data: CatalogData, raw: str, oid: u64, position: i32) -> 
     let y = if first { 0u64 } else { 2u64 }
     let m = if first || dmy { 1u64 } else { 0u64 }
     let d = if first { 2u64 } else if dmy { 0u64 } else { 1u64 }
-    let invalid = Diagnostic { code: "22007", position }
+    let invalid = temporal_error("22007", raw, oid, position)
     let year = std.num.parse_u64(fields[y]) ?? fail invalid
     let month = std.num.parse_u64(fields[m]) ?? fail invalid
     let day = std.num.parse_u64(fields[d]) ?? fail invalid
     if fields[y].len() <= 2 { year += if year < 70 { 2000 } else { 1900 } }
-    if year > 9999 || year == 0 || month > 12 || day > 31 { fail Diagnostic { code: "22008", position } }
+    let ambiguous = month == 0 || day == 0 || month > 12 || day > 31
+    if year > 9999 || year == 0 || ambiguous { fail temporal_error("22008", raw, oid, position, ambiguous) }
     let digits = "${10000+year}"
     "${digits[1..]}-${two_digits(month.to_i64())}-${two_digits(day.to_i64())}${text[end..]}"
 }
