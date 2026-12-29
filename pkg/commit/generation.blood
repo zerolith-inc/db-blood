@@ -9,6 +9,7 @@ pub linear struct Journal {
     priv initial_blocks: Vec<Vec<u8>>,
     priv store: Store,
     priv ready: bool,
+    priv retry_pin: std.sync.Atomic<bool> = std.sync.Atomic.new(false),
 }
 
 pub fn Journal.close(move journal: Journal) needs { std.sys.Fs } {
@@ -89,8 +90,6 @@ pub fn Journal.open(dir: str, mode: Mode, database: types.DatabaseId, configured
         std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root))?
         let _ = check_root(root, manifest, manifest, store)?
         collect(root, manifest)?
-        // The writer lock excludes any surviving upload owner.
-        if std.sys.Fs.exists("$root/.archive-v2")? { std.sys.Fs.remove_tree("$root/.archive-v2")? }
     }
     check_directory(caller, locked)?
     Journal { lock: move lock, root, manifest, initial_blocks: move initial_blocks,
@@ -313,6 +312,8 @@ pub fn Journal.rotate(mut journal: Journal, blocks: Vec<Vec<u8>>)
 // A single private copy belongs to the current writer. It has no recovery
 // authority. Discard it on close or after a crash.
 pub struct ArchiveCut {
+    priv root: str,
+    priv locked: std.sys.Stat,
     path: str,
     database: types.DatabaseId,
     priv generation: u64,
@@ -325,8 +326,15 @@ pub struct ArchiveCut {
 }
 
 pub fn ArchiveCut.close(move cut: ArchiveCut) -> bool needs { std.sys.Fs } {
-    // A failed cleanup still excludes another transfer until recovery.
-    try { std.sys.Fs.remove_tree(cut.path)?; true } catch { std.sys.IoError { .. } => false }
+    try {
+        if std.sys.Fs.exists(cut.path)? {
+            check_directory(cut.path, cut.locked)?
+            discard_archive(cut.root, cut.database)?
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } | Error.Corrupt | Error.Invalid | Error.Unavailable | Error.Unknown => false
+    }
 }
 
 pub fn Journal.pin_archive(journal: Journal) -> ArchiveCut
@@ -340,8 +348,22 @@ pub fn Journal.pin_archive(journal: Journal) -> ArchiveCut
     // a legacy suffix or follow an unlinked WAL descriptor.
     let digest = check_root(root, journal.manifest, journal.manifest, journal.store)?
     let path = "$root/.archive-v2"
-    std.sys.Fs.create_dir_mode(path, 0o700)?
+    // A failed copy has no ArchiveCut to retry cleanup. Only the caller
+    // that claims this failure can reclaim it. Successful pins remain
+    // exclusive until close, even across rotation.
+    if journal.retry_pin.swap(false, .AcqRel) {
+        errdefer journal.retry_pin.store(true, .Release)
+        discard_archive(root, database)?
+    }
+    if std.sys.Fs.exists(path)? { fail Error.Unavailable }
+    try { std.sys.Fs.create_dir_mode(path, 0o700)? } catch {
+        std.sys.IoError { kind: .Exists, .. } => fail Error.Unavailable,
+        err => { journal.retry_pin.store(true, .Release); fail err }
+    }
     try {
+        let locked = std.sys.Fs.lstat(path)?
+        let manifest = sealed_manifest(journal.manifest, database).into_vec()
+        std.sys.Fs.write("$path/current.v3", manifest)?
         let log = "$path/log2-$generation"
         std.sys.Fs.create_dir_mode(log, 0o700)?
         let runs: Vec<[u8; 32]> = []
@@ -354,15 +376,18 @@ pub fn Journal.pin_archive(journal: Journal) -> ArchiveCut
         if std.crypto.sha256(prefix) != digest { fail Error.Corrupt }
         std.sys.Fs.write("$log/wal.v2", prefix)?
         let header = head_bytes(head).into_vec()
-        let manifest = sealed_manifest(journal.manifest, database).into_vec()
         std.sys.Fs.write("$log/head.v2", header)?
-        std.sys.Fs.write("$path/current.v3", manifest)?
         let identity = std.crypto.sha256(manifest)
         let previous = load_lineage("$root/log2-$generation", identity, journal.store.log, head.end)?
-        ArchiveCut { path, database, generation, end: head.end, runs: move runs,
+        ArchiveCut { path, root, locked, database, generation, end: head.end, runs: move runs,
             wal: digest, head: std.crypto.sha256(header), manifest: identity, previous }
     } catch {
-        err => { std.sys.Fs.remove_tree(path)?; fail err },
+        err => {
+            try { discard_archive(root, database)? } catch {
+                cleanup => { journal.retry_pin.store(true, .Release); fail cleanup }
+            }
+            fail err
+        },
     }
 }
 

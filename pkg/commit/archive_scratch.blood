@@ -1,0 +1,172 @@
+namespace commit
+
+// A live cut can outlast several checkpoints. Its replay copies the cut,
+// whereas a stopped quiescent replay always copies the locked writer.
+// Validate the entire tree before unlinking anything. Remove dependent
+// copies first, keeping each selector until its last file is gone.
+priv struct Scratch {
+    paths: Vec<(str, std.sys.Stat)> = [],
+}
+
+priv fn Scratch.remove(files: Scratch) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    for (path, stat) in files.paths {
+        let named = std.sys.Fs.lstat(path)?
+        check_identity(named, stat)?
+        if stat.kind == .File && (stat.len != named.len || stat.changed.ns != named.changed.ns ||
+            stat.modified.ns != named.modified.ns) { fail Error.Corrupt }
+        // remove fails on a nonempty directory, including a late arrival.
+        std.sys.Fs.remove(path)?
+    }
+}
+
+priv fn scratch_names(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    if std.sys.Fs.lstat(dir)?.kind != .Dir { fail Error.Corrupt }
+    let names = std.sys.Fs.list_lossless(dir)?
+    if !names.invalid.is_empty() { fail Error.Corrupt }
+    names.entries
+}
+
+// Both Fs.write and write_durable install by atomic replacement. Only
+// their temporary siblings can be short or reserved but still zeroed.
+priv fn compare_copy(file: std.os.Fd, original: str, staged: bool, extent: Option<u64> = .None)
+    needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let source = std.sys.Fs.open(original, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move source)
+    let stat = std.sys.Fs.stat_fd(source)?
+    let size = std.sys.Fs.size(file)?
+    let end = extent ?? stat.len
+    if stat.kind != .File || end > stat.len || size > end || (!staged && size != end) { fail Error.Corrupt }
+    if prefix_digest(file, size)? != prefix_digest(source, size)? &&
+        !(staged && types.zero_filled(file, size)?) { fail Error.Corrupt }
+}
+
+@derive(Copy, Eq)
+priv enum ScratchKind { Replay, Live, Retired }
+
+// A replay copies exactly the advertised WAL. A live cut can precede
+// further appends. Once its generation is retired, only the sealed
+// manifest and the cut's own stream survive to identify it.
+priv fn scratch_log(mut files: Scratch, dir: str, source: str, database: types.DatabaseId,
+                    manifest: Manifest, kind: ScratchKind)
+    needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let branch = log_id(manifest, database)
+    let known: Vec<u8> = []
+    observe_stream(mut known, branch.bytes)?
+    let owner = if kind == .Retired { dir.clone() } else { source.clone() }
+    let head: Option<std.sys.Stat> = .None
+    let wal_file: Option<std.sys.Stat> = .None
+    for child in scratch_names(dir)? {
+        if child.kind != .File { fail Error.Corrupt }
+        let name = child.name
+        let file = std.sys.Fs.open("$dir/$name", .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move file)
+        check_wal(file)?
+        let staged = types.durable_target(name, std.sys.Fs.native_fd(file).is_none())
+        let target = staged ?? name.clone()
+        let stat = std.sys.Fs.stat_fd(file)?
+        if target == "head.v2" {
+            if kind == .Replay { compare_copy(file, "$source/$target", staged.is_some())? }
+            else {
+                check_head_name(file, owner, database, .Retired(manifest.generation), staged.is_some(), mut known, "")?
+            }
+        } else if target == "wal.v2" {
+            match kind {
+                .Replay => {
+                    let floor = load_head("$source/head.v2", .{ database, branch, version: .{ value: 0 } })?
+                    compare_copy(file, "$source/$target", staged.is_some(), .Some(floor.end))?
+                },
+                .Live => {
+                    let end: Option<u64> = if staged.is_some() { .None } else { .Some(stat.len) }
+                    compare_copy(file, "$source/$target", staged.is_some(), end)?
+                },
+                .Retired => {
+                    if staged.is_none() || !types.zero_filled(file, stat.len)? {
+                        check_retired(file, database, manifest.generation, mut known)?
+                    }
+                },
+            }
+        } else { fail Error.Corrupt }
+        if staged.is_some() { files.paths.push(("$dir/$name", stat)) }
+        else if target == "head.v2" { head = .Some(stat) }
+        else { wal_file = .Some(stat) }
+    }
+    // Keep the WAL available for validating a partial head after a stop.
+    if head is .Some(h) { files.paths.push(("$dir/head.v2", h)) }
+    if wal_file is .Some(w) { files.paths.push(("$dir/wal.v2", w)) }
+}
+
+priv fn scratch_image(mut files: Scratch, dir: str, source: str, database: types.DatabaseId,
+                      manifest: Manifest, kind: ScratchKind)
+    needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let log = "log2-${manifest.generation}"
+    let runs: Map<str, Run> = Map.new()
+    for run in manifest.runs { runs.insert(run_name(run), run) }
+    let selector: Option<std.sys.Stat> = .None
+    let entries = scratch_names(dir)?
+    for entry in entries {
+        if entry.kind == .Dir && kind != .Replay && entry.name != log { continue }
+        let path = "$dir/${entry.name}"
+        let stat = std.sys.Fs.lstat(path)?
+        if entry.name == log && entry.kind == .Dir {
+            scratch_log(mut files, path, "$source/$log", database, manifest, kind)?
+            files.paths.push((path, stat))
+            continue
+        }
+        if entry.kind != .File { fail Error.Corrupt }
+        let file = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move file)
+        check_wal(file)?
+        let staged = types.durable_target(entry.name, std.sys.Fs.native_fd(file).is_none())
+        let target = staged ?? entry.name.clone()
+        if target == "current.v3" {
+            if staged.is_some() && kind != .Replay {
+                check_staged_selector(file, database, manifest.generation)?
+            } else if kind != .Retired { compare_copy(file, "$source/$target", staged.is_some())? }
+            if staged.is_none() { selector = .Some(stat); continue }
+        } else {
+            let .Some(run) = runs.get_cloned_str(target) else { fail Error.Corrupt }
+            if kind != .Retired { compare_copy(file, "$source/$target", staged.is_some())? }
+            else if staged.is_none() { let _ = read_run(run, dir)? }
+            else {
+                if stat.len > run.length { fail Error.Corrupt }
+                check_run_prefix(file, run.id)?
+            }
+        }
+        files.paths.push((path, stat))
+    }
+    if selector is .Some(stat) { files.paths.push(("$dir/current.v3", stat)) }
+    files.paths.push((dir.clone(), std.sys.Fs.lstat(dir)?))
+}
+
+// Quiescent publication checks the exact installed files against its point
+// as well. This walk also covers unexpected entries and interrupted writes.
+pub fn archive_replay(stage: str, source: str, database: types.DatabaseId, remove: bool)
+    needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let files = Scratch {}
+    scratch_image(mut files, stage, source, database, load_manifest(source, database)?, .Replay)?
+    if remove { files.remove()? }
+}
+
+priv fn discard_archive(root: str, database: types.DatabaseId) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let dir = "$root/.archive-v2"
+    if !std.sys.Fs.exists(dir)? { return }
+    let names = scratch_names(dir)?
+    let active = load_manifest(root, database)?
+    let cut = if std.sys.Fs.exists("$dir/current.v3")? { load_manifest(dir, database)? } else { active.clone() }
+    if cut.generation > active.generation { fail Error.Corrupt }
+    let files = Scratch {}
+    for entry in names {
+        if entry.kind != .Dir || entry.name == "log2-${cut.generation}" { continue }
+        let stage = "$dir/${entry.name}"
+        if entry.name == "replay-${std.enc.hex_str(database.bytes)}" {
+            scratch_image(mut files, stage, root, database, active, .Replay)?
+        } else if entry.name.starts_with(".verify-") {
+            let slot = number(entry.name[8..]) ?? fail Error.Corrupt
+            if entry.name != ".verify-$slot" { fail Error.Corrupt }
+            scratch_image(mut files, stage, dir, database, cut, .Replay)?
+        } else { fail Error.Corrupt }
+    }
+    let kind: ScratchKind = if cut.generation < active.generation { .Retired } else { .Live }
+    scratch_image(mut files, dir, root, database, cut, kind)?
+    files.remove()?
+}
