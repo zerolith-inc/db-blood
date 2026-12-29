@@ -1,0 +1,364 @@
+namespace executor
+
+// A point lookup returns a heap key. Range entries can instead be
+// postings (locator suffix) or primary mappings (heap key as value).
+@derive(Copy)
+priv enum EntryKind { Heap, Posting, Mapping }
+priv struct Candidates { kind: EntryKind = .Heap, entries: Vec<types.Change> = [] }
+priv struct BoundTerm { slot: u64, op: str, values: Vec<keys.Value> }
+
+priv fn point_rows(mut e: transactions.Engine, tx: u64, table: catalog.Table, owner: str,
+    slots: [u64], terms: [BoundTerm]) -> Option<Candidates> fails { catalog.Error, transactions.Error, branches.Error } {
+    if slots.is_empty() { return .None }
+    let kinds: Vec<keys.Kind> = []
+    let values: Vec<keys.Value> = []
+    let choices: Vec<keys.Value> = []
+    let variable = 0u64
+    for slot in slots {
+        let term = for term in terms {
+            if term.slot == slot && term.op == "=" { break term.clone() }
+        } else { return .None }
+        if term.values.is_empty() { return .Some(.{}) }
+        if term.values.len() > 1 {
+            if !choices.is_empty() { return .None }
+            variable = values.len()
+            choices = term.values.clone()
+        }
+        values.push(term.values[0].clone())
+        kinds.push(table.columns[slot].kind)
+    }
+    if choices.is_empty() { choices.push(values[0].clone()) }
+    let result = Candidates {}
+    let seen: Set<Vec<u8>> = Set.new()
+    for choice in move choices {
+        values[variable] = move choice
+        let key = catalog.composite(owner, kinds, values)?
+        if !seen.insert(key.clone()) { continue }
+        let .Some(heap) = e.get(tx, key)? else { continue }
+        let .Some(bytes) = e.get(tx, heap)? else { fail catalog.Error.Corrupt }
+        result.entries.push(.{ key: heap, value: .Some(bytes) })
+    }
+    // Preserve heap order for duplicate IN terms and for DML lock order.
+    if result.entries.len() > 1 { result.entries.sort_by { a,b => a.key.cmp(b.key) } }
+    .Some(move result)
+}
+
+priv fn heap_entries(mut e: transactions.Engine, tx: u64, table: catalog.Table)
+    -> Candidates fails { catalog.Error, transactions.Error, branches.Error } {
+    let group = catalog.heap_group(table.name)?
+    .{ entries: e.scan(tx, group.lower, group.upper)? }
+}
+
+// Strict bounds skip the entire posting group, never just one locator.
+// NULL sorts last and cannot satisfy an ordinary comparison.
+priv fn bounded_entries(mut e: transactions.Engine, tx: u64, table: catalog.Table, slot: u64,
+    index: Option<str>, terms: [BoundTerm]) -> Candidates fails { catalog.Error, transactions.Error, branches.Error } {
+    let kind = table.columns[slot].kind
+    let result = Candidates { kind: if index.is_some() { .Posting } else { .Mapping } }
+    if index is .Some(name) {
+        for term in terms {
+            if term.slot != slot || term.op != "=" { continue }
+            let seen: Set<Vec<u8>> = Set.new()
+            for value in term.values {
+                let group = catalog.index_group(table.name, name, kind, value)?
+                if !seen.insert(group.lower.clone()) { continue }
+                for entry in move e.scan(tx, group.lower, group.upper)? { result.entries.push(move entry) }
+            }
+            return result
+        }
+    }
+    let lower = if index is .Some(name) { catalog.postings(table.name, name, kind)?.lower }
+        else { catalog.primary_group(table.name)?.lower }
+    let upper = if index is .Some(name) { catalog.index_group(table.name, name, kind, .Null)?.lower }
+        else { catalog.primary(table.name, kind, .Null)? }
+    for term in terms {
+        if term.slot != slot { continue }
+        if term.values.is_empty() { return result }
+        let value = term.values[0]
+        let above = term.op == ">" || term.op == ">="
+        let exclusive = term.op == ">" || term.op == "<="
+        let bound = if index is .Some(name) {
+            let group = catalog.index_group(table.name, name, kind, value)?
+            if exclusive { group.upper ?? fail catalog.Error.Corrupt } else { group.lower }
+        } else {
+            let key = catalog.primary(table.name, kind, value)?
+            if exclusive { key.push(0) }
+            key
+        }
+        if above && bound.cmp(lower) is .Greater { lower = move bound }
+        else if !above && bound.cmp(upper) is .Less { upper = move bound }
+    }
+    if lower.cmp(upper) is .Less { result.entries = e.scan(tx, lower, .Some(upper))? }
+    result
+}
+
+priv fn scan_candidates(mut e: transactions.Engine, tx: u64, table: catalog.Table, terms: [BoundTerm], mut cache: SchemaCache)
+    -> Option<Candidates> fails { catalog.Error, transactions.Error, branches.Error } {
+    let primary = catalog.primary_columns(table)?
+    if point_rows(mut e, tx, table, table.name, primary, terms)? is .Some(rows) { return .Some(move rows) }
+    if primary.len() == 1 {
+        for term in terms {
+            if term.slot == primary[0] { return .Some(bounded_entries(mut e, tx, table, term.slot, .None, terms)?) }
+        }
+    }
+    if primary.len() > 1 {
+        if primary_prefix(mut e,tx,table,primary,terms)? is .Some(rows) { return .Some(move rows) }
+    }
+    let selected: Option<catalog.Index> = .None
+    for idx in read_indexes(mut e, tx, table, mut cache)? {
+        if idx.lower || !idx.predicate.is_empty() { continue }
+        for term in terms {
+            if term.slot != idx.column { continue }
+            if term.op == "=" {
+                if idx.unique && !idx.deferrable {
+                    let slots: Vec<u64> = [idx.column]
+                    for pos in idx.tail { slots.push(pos) }
+                    if point_rows(mut e, tx, table, idx.name, slots, terms)? is .Some(rows) { return .Some(move rows) }
+                }
+                return .Some(bounded_entries(mut e, tx, table, term.slot, .Some(idx.name.clone()), terms)?)
+            }
+            if selected.is_none() && idx.pattern.is_empty() { selected = .Some(idx.clone()) }
+        }
+    }
+    if selected is .Some(idx) { return .Some(bounded_entries(mut e, tx, table, idx.column, .Some(idx.name.clone()), terms)?) }
+    .None
+}
+
+// Only use comparisons whose bound column has retained its original
+// representation. A cast on the column can change equality or ordering.
+priv fn probe_value(field: catalog.Field, arg: Scalar) -> keys.Value fails { NotFound, Diagnostic } {
+    if arg.op is .Convert && catalog_integer(arg.field.oid) && catalog_integer(arg.args[0].field.oid) {
+        return probe_value(field, arg.args[0])?
+    }
+    if !(arg.op is .Literal || arg.op is .Parameter(_)) { fail NotFound {} }
+    let .Some(raw) = arg.value else { return .Null }
+    let oid = field_oid(field)
+    if catalog_integer(oid) && catalog_integer(arg.field.oid) {
+        let n = std.num.parse_i64(raw) ?? fail NotFound {}
+        if field.kind is .Bigint { return .Bigint(n) }
+        if n.to_i32().to_i64() != n { fail NotFound {} }
+        return .Int4(n.to_i32())
+    }
+    if oid != arg.field.oid { fail NotFound {} }
+    if field.kind is .Bytea { return bytea_input(raw)? }
+    key_cell(field, .Text(raw.clone()))?
+}
+
+priv fn probe_term(table: catalog.Table, expr: Scalar) -> BoundTerm fails { NotFound, Diagnostic } {
+    if expr.op is .Compare(op) {
+        if op != "=" && op != "<" && op != ">" && op != "<=" && op != ">=" { fail NotFound {} }
+        let .Input(slot) = expr.args[0].op else { fail NotFound {} }
+        let cell = probe_value(table.columns[slot], expr.args[1])?
+        return .{ slot, op: op.clone(), values: if cell is .Null { [] } else { [cell] } }
+    }
+    let .In(false, _) = expr.op else { fail NotFound {} }
+    let .Input(slot) = expr.args[0].op else { fail NotFound {} }
+    let values: Vec<keys.Value> = []
+    for i in 1..expr.args.len() {
+        let comparison = expr.args[i]
+        if !(comparison.op is .Compare(_)) || !(comparison.args[0].op is .Subject) { fail NotFound {} }
+        let cell = probe_value(table.columns[slot], comparison.args[1])?
+        if !(cell is .Null) { values.push(move cell) }
+    }
+    .{ slot, op: "=", values }
+}
+
+// Only descend through AND. The complete predicate is still resolved and
+// checked by catalog_project, even when a probe produces no candidates.
+priv fn probe_terms(data: CatalogData, table: catalog.Table, columns: [CatalogColumn], node: std.json.Value,
+    qualified: bool, mut terms: Vec<BoundTerm>) fails { NotFound } {
+    if (try node.get("BoolExpr")) is .Ok(group) {
+        if attribute(group, "boolop")? != "AND_EXPR" { return }
+        let args = group.get("args")?
+        for i in 0..args.len() { probe_terms(data, table, columns, args.at(i)?, qualified, mut terms)? }
+        return
+    }
+    if !qualified && (try node.get("SubLink")) is .Ok(link) {
+        let probe: Option<BoundTerm> = try semijoin_term(data, table, columns, link)
+        if probe is .Some(term) { terms.push(move term) }
+        return
+    }
+    let .Ok(op) = try node.get("A_Expr") else { return }
+    let .Ok(col) = try op.get("lexpr")?.get("ColumnRef") else { return }
+    if qualified && col.get("fields")?.len() != 2 { return }
+    let rhs = op.get("rexpr")?
+    if (try rhs.get("A_Const")) is .Err(_) && (try rhs.get("List")) is .Err(_) &&
+        (try rhs.get("ParamRef")) is .Err(_) { return }
+    let bound: Option<Scalar> = try catalog_expr(data, columns, node)
+    if bound is .Some(expr) {
+        let candidate: Option<BoundTerm> = try probe_term(table, expr)
+        if candidate is .Some(term) { terms.push(move term) }
+    }
+}
+
+// A WHERE condition cannot be pushed through the nullable side of an
+// outer join. Resolve aliases by AST location, never by table name.
+priv fn probe_range(range: std.json.Value, position: i32) -> std.json.Value fails { NotFound } {
+    if (try range.get("RangeVar")) is .Ok(var) && parser.value_location(var) == position { return var }
+    let join = range.get("JoinExpr")?
+    let kind = attribute(join, "jointype")?
+    if kind == "JOIN_INNER" || kind == "JOIN_LEFT" {
+        if (try probe_range(join.get("larg")?, position)) is .Ok(var) { return var }
+    }
+    if kind == "JOIN_INNER" || kind == "JOIN_RIGHT" { return probe_range(join.get("rarg")?, position)? }
+    fail NotFound {}
+}
+
+priv fn query_terms(data: CatalogData, query: std.json.Value, table: catalog.Table, position: i32,
+    columns: [CatalogColumn]) -> Vec<BoundTerm> fails { NotFound, Diagnostic } {
+    if !table.view.is_empty() || attribute(query, "op")? != "SETOP_NONE" { fail NotFound {} }
+    let clause = query.get("whereClause")?
+    let from = query.get("fromClause")?
+    for i in 0..from.len() {
+        let range = from.at(i)?
+        let .Ok(var) = try probe_range(range, position) else { continue }
+        let aliases: Set<str> = Set.new()
+        let input = named_source(.{ columns: columns.to_vec() }, var, mut aliases)?
+        let qualified = from.len() != 1 || (try range.get("JoinExpr")) is .Ok(_)
+        let terms: Vec<BoundTerm> = []
+        probe_terms(data, table, input.columns, clause, qualified, mut terms)?
+        return terms
+    }
+    []
+}
+
+// A single bounded comparison is exact, so a matching index can stop
+// after OFFSET + LIMIT visible rows. Keep the general sort for expressions,
+// aliases, multiple keys, WITH TIES, and any residual predicates.
+priv fn ordered_prefix(query: std.json.Value, table: catalog.Table, terms: [BoundTerm])
+    -> (u64,bool) fails { NotFound, Diagnostic } {
+    if terms.len != 1 || terms[0].op == "=" { fail NotFound {} }
+    parser.value_fields(query, ["op","targetList","fromClause","whereClause","sortClause","limitOption","limitCount","limitOffset"])?
+    if attribute(query,"limitOption")? == "LIMIT_OPTION_WITH_TIES" { fail NotFound {} }
+    let from = query.get("fromClause")?
+    if from.len() != 1 || (try from.at(0)?.get("RangeVar")) is .Err(_) { fail NotFound {} }
+    let _ = query.get("whereClause")?.get("A_Expr")?
+    let targets = query.get("targetList")?
+    for i in 0..targets.len() {
+        let target = targets.at(i)?.get("ResTarget")?
+        if (try target.get("name")) is .Ok(_) { fail NotFound {} }
+        let _ = target.get("val")?.get("ColumnRef")?
+    }
+    let sort = query.get("sortClause")?
+    if sort.len() != 1 { fail NotFound {} }
+    let term = sort.at(0)?.get("SortBy")?
+    let fields = term.get("node")?.get("ColumnRef")?.get("fields")?
+    if fields.len() == 0 || attribute(fields.at(fields.len()-1)?.get("String")?, "sval")? != table.columns[terms[0].slot].name {
+        fail NotFound {}
+    }
+    let count = catalog_literal(query.get("limitCount")?.get("A_Const")?)?
+    let limit = std.num.parse_i64(count.value ?? fail NotFound {}) ?? fail NotFound {}
+    let offset = 0i64
+    if (try query.get("limitOffset")) is .Ok(node) {
+        let value = catalog_literal(node.get("A_Const")?)?
+        offset = std.num.parse_i64(value.value ?? fail NotFound {}) ?? fail NotFound {}
+    }
+    if limit < 1 || offset < 0 { fail NotFound {} }
+    (limit.to_u64()+offset.to_u64(), attribute(term,"sortby_dir")? == "SORTBY_DESC")
+}
+
+// Composite primary keys put all type tags before the comparison tuple.
+// Derive that prefix through the catalog codec, then bound the longest
+// equality prefix and the first range column with the normal tuple codec.
+priv fn primary_prefix(mut e: transactions.Engine, tx: u64, table: catalog.Table,
+    primary: [u64], terms: [BoundTerm]) -> Option<Candidates> fails { catalog.Error, transactions.Error, branches.Error } {
+    let columns: Vec<keys.Column> = []
+    let kinds: Vec<keys.Kind> = []
+    let empty: Vec<keys.Value> = []
+    let leading: Vec<keys.Value> = []
+    for slot in primary {
+        let kind = table.columns[slot].kind
+        columns.push(.{ kind })
+        kinds.push(kind)
+        empty.push(.Null)
+    }
+    for slot in primary {
+        let value = for term in terms {
+            if term.slot == slot && term.op == "=" && term.values.len() == 1 { break term.values[0].clone() }
+        } else { break }
+        leading.push(move value)
+    }
+    if leading.len() == primary.len { return .None }
+    let next = primary[leading.len()]
+    if leading.is_empty() && !(for term in terms { if term.slot == next && term.op != "=" { break true } } else { false }) {
+        return .None
+    }
+    let prefix = catalog.composite(table.name, kinds, empty)?
+    let .Ok(suffix) = try keys.encode(columns,empty) else { fail catalog.Error.Corrupt }
+    prefix.truncate(prefix.len()-suffix.len())
+    let .Ok(range) = try keys.group(columns, leading) else { fail catalog.Error.Corrupt }
+    let lo = range.lower
+    let hi = range.upper
+    for term in terms {
+        if term.slot != next || term.op == "=" { continue }
+        if term.values.is_empty() { return .Some(.{}) }
+        let parts = leading.clone()
+        parts.push(term.values[0].clone())
+        let .Ok(group) = try keys.group(columns, parts) else { fail catalog.Error.Corrupt }
+        let bound = if term.op == ">" || term.op == "<=" { group.upper ?? fail catalog.Error.Corrupt } else { group.lower }
+        if term.op == ">" || term.op == ">=" {
+            if bound.cmp(lo) is .Greater { lo = move bound }
+        } else if !(hi is .Some(end) && !(bound.cmp(end) is .Less)) { hi = .Some(move bound) }
+    }
+    let lower = prefix.clone()
+    lower.push_bytes(lo)
+    let upper = if hi is .Some(end) {
+        let key = prefix.clone()
+        key.push_bytes(end)
+        key
+    } else { catalog.primary_group(table.name)?.upper ?? fail catalog.Error.Corrupt }
+    if !(lower.cmp(upper) is .Less) { return .Some(.{}) }
+    .Some(.{ kind: .Mapping, entries: e.scan(tx, lower, .Some(upper))? })
+}
+
+// For a positive semijoin the inner column supplies a superset of the
+// possible outer keys. Keep the subplan as a residual for duplicates,
+// additional filters, and SQL NULL semantics. Never invert this for NOT IN.
+priv fn semijoin_term(data: CatalogData, table: catalog.Table, columns: [CatalogColumn], link: std.json.Value)
+    -> BoundTerm fails { NotFound,Diagnostic } {
+    let query = link.get("subselect")?.get("SelectStmt")?
+    parser.value_fields(query, ["op","targetList","fromClause","whereClause","limitOption"])?
+    let from = query.get("fromClause")?
+    if from.len() != 1 { fail NotFound {} }
+    let var = from.at(0)?.get("RangeVar")?
+    let .Some(heap) = data.heaps.get_view(parser.value_location(var)) else { fail NotFound {} }
+    let aliases: Set<str> = Set.new()
+    let inner = named_source(.{ columns: heap.columns.clone() },var,mut aliases)?
+    let (source,slot) = match attribute(link,"subLinkType")? {
+        "ANY_SUBLINK" => {
+            // An empty key intersection must not suppress errors or
+            // volatile calls in the inner WHERE clause.
+            if (try query.get("whereClause")) is .Ok(predicate) {
+                let scope = inner.columns.clone()
+                catalog_add_outer(mut scope, columns)
+                if !catalog_ready(catalog_expr(data,scope,predicate)?,scope.len()) { fail NotFound {} }
+            }
+            let target = query.get("targetList")?.at(0)?.get("ResTarget")?.get("val")?
+            let .Input(a) = catalog_column(inner.columns, target.get("ColumnRef")?)?.op else { fail NotFound {} }
+            let .Input(b) = catalog_column(columns, link.get("testexpr")?.get("ColumnRef")?)?.op else { fail NotFound {} }
+            (a,b)
+        },
+        "EXISTS_SUBLINK" => {
+            let width = inner.columns.len()
+            catalog_add_outer(mut inner.columns, columns)
+            let predicate = catalog_expr(data, inner.columns, query.get("whereClause")?)?
+            if !catalog_ready(predicate,inner.columns.len()) { fail NotFound {} }
+            let pairs: Vec<(u64,u64)> = []
+            join_equalities(predicate,width,inner.columns.len(),mut pairs)
+            if pairs.is_empty() { fail NotFound {} }
+            pairs[0]
+        },
+        _ => fail NotFound {},
+    }
+    let field = table.columns[slot]
+    let oid = heap.columns[source].field.oid
+    if !field.primary || !table.primary_tail.is_empty() || !catalog_integer(oid) || !catalog_integer(field_oid(field)) {
+        fail NotFound {}
+    }
+    let values: Vec<keys.Value> = []
+    for row in heap.rows {
+        if row[source].is_none() { continue }
+        values.push(probe_value(field, scalar("",oid,row[source]))?)
+    }
+    .{ slot, op: "=", values }
+}

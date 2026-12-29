@@ -1,0 +1,114 @@
+namespace executor
+
+// Each bucket represents the result for one outer equality key. An empty
+// bucket differs from a bucket containing NULL, even for a NULL probe.
+priv struct MembershipSet { items: Set<str> = Set.new(), unknown: bool = false }
+priv struct Subplan {
+    pairs: Vec<(u64,u64)> = [],
+    buckets: Map<Vec<u8>,MembershipSet> = Map.new(),
+    constant: Option<str> = .None,
+}
+
+priv fn probe_subplan(data: CatalogData, columns: [CatalogColumn], row: [Option<str>], expr: Scalar, plan: Subplan)
+    -> Option<str> fails { NotFound, Diagnostic } {
+    if expr.op is .Subquery(_,_) { return plan.constant.clone() }
+    let member = expr.op is .Membership(_)
+    let left: Option<str> = if member { catalog_eval(data, columns, row, expr.args[0])? } else { .None }
+    let .Some(key) = join_key(row, columns, plan.pairs, true)? else { return .Some("f") }
+    let .Some(bucket) = plan.buckets.get_view(key) else { return .Some("f") }
+    if !member { return .Some("t") }
+    let .Some(value) = ordered(expr.args[0].field.oid, left)? else { return .None }
+    if bucket.items.contains(value) { return .Some("t") }
+    if bucket.unknown { .None } else { .Some("f") }
+}
+
+priv fn local_expression(expr: Scalar) -> bool {
+    match expr.op {
+        .Input(_) => return expr.level == 0,
+        .Exists(_) | .Membership(_) | .Subquery(_,_) | .OuterAggregate(_) | .Window(_) => return false,
+        .Call(name) => {
+            if name == "nextval" || name == "setval" || name == "random" || name == "uuidv7" || name == "clock_timestamp" { return false }
+        },
+        _ => {},
+    }
+    for arg in expr.args { if !local_expression(arg) { return false } }
+    true
+}
+
+priv fn add_member(data: CatalogData, expr: Scalar, value: Option<str>, mut bucket: MembershipSet)
+    fails { NotFound, Diagnostic } {
+    let right = catalog_eval(data, [], [], expr.args[1], value)?
+    if ordered(expr.args[1].field.oid, right)? is .Some(text) { let _ = bucket.items.insert(text) }
+    else { bucket.unknown = true }
+}
+
+// The binder retains the target and predicate with scope levels. Use
+// these slots instead of guessing correlation from names or aliases.
+priv fn make_subplan(data: CatalogData, columns: [CatalogColumn], expr: Scalar, query: std.json.Value)
+    -> Subplan fails { NotFound, Diagnostic } {
+    parser.value_fields(query, ["op","targetList","fromClause","whereClause","sortClause","limitOption","limitCount","limitOffset","distinctClause"])?
+    if attribute(query,"op")? != "SETOP_NONE" { fail NotFound {} }
+    let input: Option<i32> = .None
+    if (try query.get("fromClause")) is .Ok(from) {
+        if from.len() != 1 { fail NotFound {} }
+        input = .Some(parser.value_location(from.at(0)?.get("RangeVar")?))
+    }
+    let bound = catalog_nested(data,query,columns,[])?
+    if bound.bindings.is_empty() { fail NotFound {} }
+    let last = bound.bindings.len()-1
+    for i in 0..last { if !local_expression(bound.bindings[i]) { fail NotFound {} } }
+    let filters = bound.bindings[last]
+    let plan = Subplan {}
+    if local_expression(filters) {
+        let output = catalog_select(data,query,[],[],true)?
+        if expr.op is .Subquery(_,_) {
+            if expr.field.oid == 1003 || output.rows.len() > 1 { fail NotFound {} }
+            if !output.rows.is_empty() { plan.constant = output.rows[0][0].clone() }
+        } else if !output.rows.is_empty() {
+            let bucket = MembershipSet {}
+            if expr.op is .Membership(_) {
+                for row in output.rows { add_member(data, expr, row[0], mut bucket)? }
+            }
+            plan.buckets.insert([],move bucket)
+        }
+        return plan
+    }
+    if expr.op is .Subquery(_,_) || !(filters.op is .And) { fail NotFound {} }
+    parser.value_fields(query, ["op","targetList","fromClause","whereClause","limitOption"])?
+    let .Some(position) = input else { fail NotFound {} }
+    let .Some(heap) = data.heaps.get_view(position) else { fail NotFound {} }
+    let width = heap.columns.len()
+    let tests = Scalar { field: filters.field.clone(), op: .And }
+    for term in filters.args {
+        if local_expression(term) { tests.args.push(term.clone()); continue }
+        let prior = plan.pairs.len()
+        if !(term.op is .Compare(_)) { fail NotFound {} }
+        join_equalities(term, width, width + columns.len(), mut plan.pairs)
+        if prior == plan.pairs.len() { fail NotFound {} }
+    }
+    let member = expr.op is .Membership(_)
+    if member && (last != 1 || !catalog_ready(bound.bindings[0],width)) { fail NotFound {} }
+    for row in heap.rows {
+        let .Some(key) = join_key(row, heap.columns, plan.pairs, false)? else { continue }
+        if !tests.args.is_empty() && catalog_eval(data,heap.columns,row,tests)? != .Some("t") { continue }
+        let bucket = plan.buckets.remove(key) ?? MembershipSet {}
+        if member {
+            let value = catalog_eval(data, heap.columns, row, bound.bindings[0])?
+            add_member(data, expr, value, mut bucket)?
+        }
+        plan.buckets.insert(key, move bucket)
+    }
+    plan
+}
+
+// Speculation cannot raise a diagnostic. Leave a fallible plan in place
+// so an empty outer relation or a short-circuited branch stays silent.
+priv fn plan_sublinks(data: CatalogData, columns: [CatalogColumn], mut expr: Scalar) {
+    match expr.op {
+        .Exists(query) | .Membership(query) | .Subquery(query,_) => {
+            let plan: Option<Subplan> = try make_subplan(data, columns, expr, query)
+            expr.subplan = move plan
+        },
+        _ => for arg in mut expr.args { plan_sublinks(data,columns,mut arg) },
+    }
+}

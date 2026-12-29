@@ -21,14 +21,32 @@ priv fn decode_oid(data: Vec<u8>) -> u32 fails { catalog.Error } {
     oid
 }
 
+priv fn read_indexes(mut e: transactions.Engine, tx: u64, schema: catalog.Table, mut cache: SchemaCache)
+    -> Vec<catalog.Index> fails { transactions.Error, branches.Error, catalog.Error } {
+    let range = catalog.definitions(schema.name)?
+    let entries = e.scan(tx, range.lower, range.upper)?
+    if cache.owner == schema.name && cache.definitions == entries { return cache.indexes.clone() }
+    let indexes: Vec<catalog.Index> = []
+    for entry in entries {
+        let .Some(data) = entry.value else { fail catalog.Error.Corrupt }
+        indexes.push(catalog.read_index(schema, entry.key, data)?)
+    }
+    cache.owner = schema.name.clone()
+    cache.definitions = move entries
+    cache.indexes = indexes.clone()
+    indexes
+}
+
 // Choose a single-column lookup or ordered traversal in definition order.
 // A write will open this index later, separately from index maintenance.
-priv fn read_path(mut e: transactions.Engine, tx: u64, schema: catalog.Table, field: str, equality: bool) -> Path
+priv fn read_path(mut e: transactions.Engine, tx: u64, schema: catalog.Table, field: str, equality: bool, mut cache: SchemaCache) -> Path
     fails { transactions.Error, branches.Error, catalog.Error } {
-    let range = catalog.definitions(schema.name)?
-    for entry in e.scan(tx, range.lower, range.upper)? {
-        let .Some(data) = entry.value else { fail catalog.Error.Corrupt }
-        let idx = catalog.read_index(schema, entry.key, data)?
+    // Primary mappings are part of the table definition. No secondary
+    // definition scan is needed for a single-column primary equality.
+    if equality && schema.primary_tail.is_empty() {
+        for col in schema.columns { if col.primary && col.name == field { return .Heap } }
+    }
+    for idx in read_indexes(mut e, tx, schema, mut cache)? {
         // text_pattern_ops supplies equality, but its ordering operators
         // are distinct even when C collation happens to compare bytewise.
         if idx.lower || !idx.predicate.is_empty() { continue }
@@ -41,12 +59,16 @@ priv fn read_path(mut e: transactions.Engine, tx: u64, schema: catalog.Table, fi
 // Writes maintain all current indexes in relation OID order, including the
 // primary. Resolve a bound search by identity before touching any rows.
 priv fn plan_statement(mut e: transactions.Engine, tx: u64, schema: catalog.Table,
-    stmt: parser.Statement, forced: Option<Path>, binding: Binding) -> Plan
+    stmt: parser.Statement, forced: Option<Path>, binding: Binding, mut cache: SchemaCache) -> Plan
     fails { Diagnostic, transactions.Error, branches.Error, catalog.Error } {
     let plan = Plan { writes: [] }
-    if stmt is .Select { predicate, .. } {
+    if stmt is .Select { predicate, order, targets, page, .. } {
         if forced is .Some(path) { plan.path = path.clone() }
-        else if predicate is .Some(eq) && (eq.op is .Equal || eq.op is .AtLeast) { plan.path = read_path(mut e, tx, schema, eq.column, eq.op is .Equal)? }
+        else if predicate is .Some(eq) && (eq.op is .Equal || eq.op is .AtLeast) { plan.path = read_path(mut e, tx, schema, eq.column, eq.op is .Equal, mut cache)? }
+        else if predicate.is_none() && page.limit.is_some() && order is .Some(field) {
+            let alias = for item in targets { if item is .Column(col) && col.alias == field { break true } } else { false }
+            if !alias { plan.path = read_path(mut e, tx, schema, field, false, mut cache)? }
+        }
         return plan
     }
     if !(stmt is .Insert { .. } || stmt is .Update { .. } || stmt is .Delete { .. }) { return plan }
@@ -167,11 +189,11 @@ priv fn bind_plan(mut e: transactions.Engine, tx: u64, schema: catalog.Table,
             null_value = params.values[n-1] is .Null
         }
         if parameter || (comparable && !(eq.value is .Null) && filter is .Some(.Rows(.Column(_, _, _, _)))) {
-            path = read_path(mut e, tx, schema, eq.column, eq.op is .Equal)?
+            path = read_path(mut e, tx, schema, eq.column, eq.op is .Equal, mut params.decoded)?
         }
     } else if stmt is .Select { order: .Some(field), targets, .. } {
         let alias = for item in targets { if item is .Column(col) && col.alias == field { break true } } else { false }
-        if !alias { path = read_path(mut e, tx, schema, field, false)? }
+        if !alias { path = read_path(mut e, tx, schema, field, false, mut params.decoded)? }
     }
     let narrow = !params.update_casts.is_empty()
     if parameter || narrow {
