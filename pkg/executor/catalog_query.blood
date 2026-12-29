@@ -1,9 +1,10 @@
 namespace executor
 
-priv struct CatalogColumn { alias: str = "", field: Field }
+priv struct CatalogColumn { alias: str = "", field: Field, level: u64 = 0 }
 priv struct CatalogRows {
     columns: Vec<CatalogColumn> = [],
     rows: Vec<Vec<Option<str>>> = [],
+    bindings: Vec<Scalar> = [],
 }
 
 priv fn attribute(node: std.json.Value, key: str) -> str fails { NotFound } {
@@ -66,7 +67,7 @@ priv fn catalog_join(data: CatalogData, left: CatalogRows, right: CatalogRows, o
     result
 }
 
-priv fn catalog_project(data: CatalogData, input: CatalogRows, query: std.json.Value) -> CatalogRows
+priv fn catalog_project(data: CatalogData, input: CatalogRows, query: std.json.Value, bind_only: bool) -> CatalogRows
     fails { NotFound, Diagnostic } {
     let targets = query.get("targetList")?
     if targets.len() > 1664 { fail Diagnostic { code: "54011" } }
@@ -80,8 +81,10 @@ priv fn catalog_project(data: CatalogData, input: CatalogRows, query: std.json.V
         let field = bound.field.clone()
         field.oid = catalog_output_type(field.oid)
         if (try item.get("name")) is .Ok(alias) { field.name = alias.as_str() ?? fail NotFound {} }
-        else if field.name == "?column?" && (try expr.get("TypeCast")) is .Ok(cast) {
-            field.name = catalog_name(cast.get("typeName")?.get("names")?)?
+        else if field.name == "?column?" {
+            let source = expr
+            while (try source.get("CollateClause")) is .Ok(node) { source = node.get("arg")? }
+            if (try source.get("TypeCast")) is .Ok(cast) { field.name = catalog_name(cast.get("typeName")?.get("names")?)? }
         }
         output.columns.push(.{ field })
         values.push(move bound)
@@ -93,6 +96,17 @@ priv fn catalog_project(data: CatalogData, input: CatalogRows, query: std.json.V
     let sort: Vec<CatalogSort> = []
     if (try query.get("sortClause")) is .Ok(terms) {
         sort = catalog_sort(data, input.columns, output.columns, values, terms)?
+    }
+    // Scalar subqueries bind with an empty outer input. Retain all
+    // expressions which can refer to outer variables, including sort keys
+    // that are not already represented by the target list.
+    if bind_only {
+        output.bindings = move values
+        if predicate is .Some(expr) { output.bindings.push(expr.clone()) }
+        for term in sort {
+            if term.source is .Expression(expr) { output.bindings.push(expr.clone()) }
+        }
+        return output
     }
     let order: Vec<Tuple> = []
     for row in input.rows {
@@ -113,10 +127,50 @@ priv fn catalog_project(data: CatalogData, input: CatalogRows, query: std.json.V
     output
 }
 
+// Range identity includes aliases and join structure but excludes parser
+// offsets. Targets and predicates are compared as bound expressions.
+priv fn catalog_same_syntax(a: std.json.Value, b: std.json.Value) -> bool {
+    if a == b { return true }
+    if a.len() != b.len() { return false }
+    if a is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            let key = keys.get(i)
+            if key == "location" { continue }
+            let .Ok(left) = try a.get(key) else { return false }
+            let .Ok(right) = try b.get(key) else { return false }
+            if !catalog_same_syntax(left, right) { return false }
+        }
+        return true
+    }
+    if a.len() == 0 { return false }
+    for i in 0..a.len() {
+        let .Ok(left) = try a.at(i) else { return false }
+        let .Ok(right) = try b.at(i) else { return false }
+        if !catalog_same_syntax(left, right) { return false }
+    }
+    true
+}
+
+priv fn catalog_same_subquery(a: std.json.Value, b: std.json.Value) -> bool {
+    for key in ["fromClause", "sortClause", "larg", "rarg"] {
+        let left = try a.get(key)
+        let right = try b.get(key)
+        if left is .Ok(x) {
+            let .Ok(y) = right else { return false }
+            if !catalog_same_syntax(x, y) { return false }
+        } else if right is .Ok(_) { return false }
+    }
+    true
+}
+
 // Compare bound expressions, ignoring source positions and output labels.
 // Input slots distinguish aliases of the same relation in a self join.
 priv fn catalog_same(a: Scalar, b: Scalar) -> bool {
-    if a.field.oid != b.field.oid || a.op != b.op || a.value != b.value || a.args.len() != b.args.len() { return false }
+    if a.field.oid != b.field.oid || a.level != b.level || a.value != b.value || a.args.len() != b.args.len() { return false }
+    if a.op is .Subquery(left) {
+        let .Subquery(right) = b.op else { return false }
+        if a.field.name != b.field.name || !catalog_same_subquery(left, right) { return false }
+    } else if a.op != b.op { return false }
     for i in 0..a.args.len() { if !catalog_same(a.args[i], b.args[i]) { return false } }
     true
 }
@@ -207,7 +261,7 @@ priv fn catalog_select(data: CatalogData, query: std.json.Value, outer: [Catalog
         if !row.is_empty() { scope.rows.push(row.to_vec()) }
         input = catalog_join(data, input, scope, .None, false)?
     }
-    catalog_project(data, input, query)?
+    catalog_project(data, input, query, !outer.is_empty() && row.is_empty())?
 }
 
 priv fn catalog_query(mut e: transactions.Engine, tx: u64, query: std.json.Value) -> Output
@@ -222,6 +276,12 @@ priv fn catalog_query(mut e: transactions.Engine, tx: u64, query: std.json.Value
         match col.field.oid {
             16 | 18 | 19 | 20 | 21 | 23 | 25 | 26 | 2205 => fields.push(col.field.clone()),
             _ => fail Diagnostic { code: "0A000" },
+        }
+    }
+    for i in 0..fields.len() {
+        if fields[i].oid != 2205 { continue }
+        for row in mut output.rows {
+            if row[i] is .Some(id) && data.names.get_cloned(id) is .Some(name) { row[i] = .Some(name) }
         }
     }
     .Rows { tag: "SELECT ${output.rows.len()}", fields, rows: move output.rows, path: .Heap }
