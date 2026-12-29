@@ -142,6 +142,13 @@ def catalog_scalars(conn, longest):
         ("nspname<>'x'", "nspname NOT IN ('x')", 16, "t"),
         ("'public' IN (nspname)", "'public'=nspname", 16, "t"),
         ("'public' IN ('public','x')", "'public'::text IN ('public','x')", 16, "t"),
+        ("'public' IN ('public',nspname::text)", "'public'::text IN ('public',nspname::text)", 16, "t"),
+        ("'public' IN ('public','x',nspname::text)", "'public'::text IN (nspname::text,'public','x')", 16, "t"),
+        ("oid", "oid::oid", 26, "2200"),
+        ("nspname", "nspname::name", 19, "public"),
+        ("true", "true::bool", 16, "t"),
+        ("oid='2200'", "oid='2200'::oid", 16, "t"),
+        ("oid=2200", "oid=2200::oid", 16, "t"),
         ("oid='2200'", "oid='0x898'", 16, "t"),
         ("oid=2200", "oid IN (2200)", 16, "t"),
         ("nspname IN ('x','y',nspname)", "nspname IN (nspname,'x','y')", 16, "t"),
@@ -154,6 +161,8 @@ def catalog_scalars(conn, longest):
         ("nspname", collated), ("nspname", 'nspname COLLATE "default"'),
         ("'x'", "'x'::text"), ("true::text", "'true'::text"),
         ("nspname='public'", "nspname='public'::text"),
+        ("'public' IN (nspname,nspname)", "'public'::text IN (nspname,nspname)"),
+        ("oid=2200", "oid='2200'::oid"),
         ("oid=2200", "oid='2200'"), ("oid IN ('2200',1)", "oid IN (2200,1)"),
         ("nspname IN ('public','h')", "nspname IN ('public'::text,'h')"),
         (sub, f"(SELECT n.nspname{local} AND false)"),
@@ -167,6 +176,9 @@ def catalog_scalars(conn, longest):
            "pg_get_indexdef(oid,'00','yes'), pg_get_indexdef(oid,1,false), pg_get_indexdef(oid,2,true) "
            "FROM pg_catalog.pg_class WHERE relname='notes_body'", [("pg_get_indexdef", 25)] * 6,
            [[definition, definition, None, "CREATE INDEX notes_body ON notes USING btree (body)", "body", ""]])
+    select("SELECT pg_get_indexdef(oid::regclass,'0'::integer,true::boolean) "
+           "FROM pg_catalog.pg_class WHERE relname='notes_body'", [("pg_get_indexdef", 25)],
+           [["CREATE INDEX notes_body ON notes USING btree (body)"]])
     repeated = select("SELECT nspname,nspname" + public + " ORDER BY nspname",
                       [("nspname", 19)] * 2, [["public", "public"]])
     changed = deepcopy(repeated)
@@ -191,6 +203,7 @@ def catalog_scalars(conn, longest):
     for sql, code, position in [
         ("SELECT CASE WHEN false THEN pg_catalog.pg_get_indexdef(oid,0,'bogus') ELSE 'ok' END" + public, "22P02", 62),
         ("SELECT pg_catalog.pg_get_indexdef(oid,'bogus',true)" + empty, "22P02", 39),
+        ("SELECT pg_get_indexdef(oid,'0'::integer,'bad'::bool)" + empty, "22P02", 41),
         ("SELECT pg_catalog.pg_get_indexdef('bogus',0,true)" + empty, "22P02", 35),
         ("SELECT pg_catalog.pg_get_indexdef(oid,'2147483648',true)" + empty, "22003", 39),
         ("SELECT pg_catalog.pg_get_indexdef('bogus',0,1)" + empty, "42883", 8),
