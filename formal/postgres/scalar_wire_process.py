@@ -16,6 +16,11 @@ def exercise(conn):
         "SELECT 12345678901234567890.123456789*0.0001, 10::numeric(2,-1), ARRAY[1,2.5]",
         "SELECT 'Infinity'::float8 < 'NaN'::float8, 'NaN'::numeric = 'NaN'::numeric",
         "SELECT (1,NULL) = (1,NULL), (1,NULL) <> (2,NULL), (1,3) >= (1,4), 1=ALL('{}'::int[])",
+        """SELECT '{"zz":1,"a":1.2300,"zz":[null,2]}'::jsonb, '[0,null]'::jsonb->>1,
+                  '{"a":[1,2]}'::jsonb @> '{"a":1}'::jsonb, '[1,2]'::jsonb @> '2'::jsonb""",
+        """SELECT jsonb_set('{"x":[1]}'::jsonb,'{x,-1}','true'), '["a",1]'::jsonb ? '1',
+                  '{"k":[null]}'::jsonb #> '{k,0}', '{"k":[null]}'::jsonb #>> '{k,0}'""",
+        """SELECT * FROM jsonb_array_elements('[1,2,null,{"a":"b"}]'::jsonb)""",
         "SELECT 'bad'::uuid",
         "SELECT length('🐈'), octet_length('🐈'), 'あ'::char(4), 'あ '::char(5)::text",
         "SELECT 'あいう' LIKE '_い_', 'あいう' LIKE '%い%', 'Ay' ILIKE 'a_'",
@@ -30,6 +35,10 @@ def exercise(conn):
             value = data if fmt else data.hex().encode()
             result = conn.pgconn.exec_params(b"SELECT $1::uuid", [value], [2950], [fmt], output)
             probe["check"]("UUID", b"SELECT 1", result.command_status)
+            observed.append((result.ftype(0), result.fsize(0), result.fformat(0), result.get_value(0, 0)))
+            doc = b'{"x":123456789012345678.0001,"a":false}'
+            result = conn.pgconn.exec_params(b"SELECT $1::jsonb", [b"\x01" + doc if fmt else doc], [3802], [fmt], output)
+            probe["check"]("JSONB", b"SELECT 1", result.command_status)
             observed.append((result.ftype(0), result.fsize(0), result.fformat(0), result.get_value(0, 0)))
     if not reference:
         reference.extend(observed)
