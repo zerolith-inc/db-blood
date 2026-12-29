@@ -1,0 +1,142 @@
+namespace executor
+
+priv fn copy_error(error: std.sys.IoError) -> Diagnostic {
+    let code = match error.kind {
+        .NotFound => "58P01",
+        .Denied | .NotPermitted => "42501",
+        .IsDir | .NotDir => "42809",
+        _ => "58030",
+    }
+    .{ code }
+}
+
+// A backslash quotes the next byte, including a literal tab or newline.
+// Test for the NULL marker before decoding so a quoted backslash survives.
+priv fn copy_field(raw: [u8]) -> parser.Literal fails { Diagnostic } {
+    if raw.len == 2 && raw[0] == '\\' && raw[1] == 'N' { return .Null }
+    let bytes: Vec<u8> = []
+    let i = 0u64
+    while i < raw.len {
+        let b = raw[i]
+        i += 1
+        if b == '\\' && i < raw.len {
+            b = raw[i]
+            i += 1
+            if b == 'x' || (b >= '0' && b <= '7') {
+                let hex = b == 'x'
+                if !hex { i -= 1 }
+                let start = i
+                let n = 0u64
+                let radix = if hex { 16u64 } else { 8u64 }
+                while i < raw.len && i-start < (if hex { 2u64 } else { 3u64 }) {
+                    let .Some(digit) = std.enc.hex_nibble(raw[i]) else { break }
+                    if digit.to_u64() >= radix { break }
+                    n = n*radix + digit.to_u64()
+                    i += 1
+                }
+                if i > start { b = (n & 255).to_u8() }
+            } else {
+                b = match b { 'b' => 8, 'f' => 12, 'n' => 10, 'r' => 13, 't' => 9, 'v' => 11, _ => b }
+            }
+        }
+        if b == 0 { fail Diagnostic { code: "22021" } }
+        bytes.push(b)
+    }
+    .String(std.text.from_utf8(bytes) ?? fail Diagnostic { code: "22021" })
+}
+
+priv fn copy_rows(bytes: [u8], width: u64, mut at: parser.Locations, at_deadline: u64)
+    -> Vec<Vec<parser.Literal>> needs { std.sys.Clock } fails { Diagnostic } {
+    let rows: Vec<Vec<parser.Literal>> = []
+    let row: Vec<parser.Literal> = []
+    let start = 0u64
+    let i = 0u64
+    let ending = 0u8
+    while i <= bytes.len {
+        let end = i == bytes.len
+        if end && start == i && row.is_empty() { break }
+        let ch = if end { '\n' } else { bytes[i] }
+        if ch == '\\' && i+1 < bytes.len { i += 2; continue }
+        if ch != '\t' && ch != '\n' && ch != '\r' { i += 1; continue }
+        if row.is_empty() && i-start == 2 && bytes[start] == '\\' && bytes[start+1] == '.' && ch != '\t' { break }
+        row.push(copy_field(bytes[start..i])?)
+        i += 1
+        if ch != '\t' {
+            check_time(at_deadline)?
+            let line = ch
+            if ch == '\r' && i < bytes.len && bytes[i] == '\n' { line = 1; i += 1 }
+            if !end && ending != 0 && line != ending { fail Diagnostic { code: "22P04" } }
+            ending = line
+            if row.len() != width { fail Diagnostic { code: "22P04" } }
+            rows.push(std.mem.replace(mut row, []))
+            at.values.push(Vec.filled(width,0i32))
+        }
+        start = i
+    }
+    rows
+}
+
+priv fn copy_escape(mut bytes: Vec<u8>, text: str) {
+    for b in std.bytes.of_str(text) {
+        let escaped = match b {
+            8 => 'b', 12 => 'f', '\n' => 'n', '\r' => 'r', '\t' => 't', 11 => 'v', '\\' => '\\',
+            _ => { bytes.push(b); continue },
+        }
+        bytes.push('\\')
+        bytes.push(escaped)
+    }
+}
+
+priv fn copy_file(mut e: transactions.Engine, s: Session, now: u64, table: catalog.Table, columns: [str],
+    file: str, input: bool, mut params: Parameters, mut fetch: Fetch, mut refs: References)
+    -> Output needs { std.sys.Fs, std.sys.Clock, commit.Events, Pglz }
+    fails { Diagnostic, catalog.Error, transactions.Error, branches.Error, commit.Error, std.sys.IoError } {
+    let positions: Vec<u64> = []
+    if columns.len == 0 {
+        for i in 0..table.columns.len() {
+            if table.columns[i].generated.is_empty() { positions.push(i) }
+        }
+    }
+    for name in columns {
+        let pos = column(table,name,0)?
+        if positions.contains(pos) { fail Diagnostic { code: "42701" } }
+        if input && !table.columns[pos].generated.is_empty() { fail Diagnostic { code: "42P10" } }
+        positions.push(pos)
+    }
+    if input {
+        let bytes = match try std.sys.Fs.read_regular_bounded(file,std.sys.MAX_FILE_LEN) {
+            .Ok(data) => data.into_vec(),
+            .Err(error) => fail copy_error(error),
+        }
+        let targets: Vec<(str,i32)> = []
+        for pos in positions { targets.push((table.columns[pos].name.clone(),0)) }
+        let at = parser.Locations { values: [], overriding: "OVERRIDING_SYSTEM_VALUE" }
+        let rows = copy_rows(bytes,positions.len(),mut at,e.deadline())?
+        let indexes = table_indexes(mut e,s.tx,table)?
+        let started = true
+        let _ = insert_rows(mut e,s.tx,now,table,.{},indexes,targets,rows,.None,[],at,false,
+            mut params,mut fetch,mut started,mut refs)?
+        return .Command("COPY ${rows.len()}")
+    }
+    if !file.starts_with("/") { fail Diagnostic { code: "42602" } }
+    let rows = records(mut e,s.tx,table,.All,.Heap)?
+    let bytes: Vec<u8> = []
+    for row in rows {
+        check_time(e.deadline())?
+        let cells = scalar_row(row.values)
+        for i in 0..positions.len() {
+            if i > 0 { bytes.push('\t') }
+            let pos = positions[i]
+            if cells[pos] is .Some(text) {
+                let oid = field_oid(table.columns[pos])
+                let value = if temporal_type(oid) {
+                    formatted_time(text,oid,params.time_zone,date_style(s),s.interval_style())?
+                } else { text.clone() }
+                copy_escape(mut bytes,value)
+            } else { bytes.push_bytes(std.bytes.of_str("\\N")) }
+        }
+        bytes.push('\n')
+    }
+    if (try std.sys.Fs.write(file,bytes)) is .Err(error) { fail copy_error(error) }
+    .Command("COPY ${rows.len()}")
+}

@@ -23,8 +23,8 @@ priv fn append_column(mut table: catalog.Table, col: parser.Column) fails { Diag
     if table.columns.len()+table.dropped.len() >= 1600 { fail Diagnostic { code: "54011" } }
     table.columns.push(.{ name: col.name.clone(), stored_oid: col.stored_oid, precision: col.precision, collation: col.collation.clone(), numeric: col.numeric, primary: col.primary, required: col.required,
         default_expr: col.default_expr.clone(), generated: col.generated.clone(), identity: col.identity.clone(),
-        serial: col.kind is .Serial, is_name: col.kind is .Name,
-        kind: match col.kind { .Serial | .Int4 => .Int4, .Name | .Text => .TextC, .Boolean => .Boolean, .Varchar(n) => .Varchar(n), .Bytea => .Bytea, .Bigint => .Bigint } })
+        serial: col.serial, is_name: col.kind is .Name,
+        kind: match col.kind { .Int4 => .Int4, .Name | .Text => .TextC, .Boolean => .Boolean, .Varchar(n) => .Varchar(n), .Bytea => .Bytea, .Bigint => .Bigint } })
 }
 
 priv fn allocate_oids(mut e: transactions.Engine, tx: u64, now: u64, count: u64) -> u32
@@ -165,6 +165,8 @@ priv fn relation_position(stmt: parser.Statement, at: parser.Locations) -> i32 {
 
 priv fn resolve_relation(stmt: parser.Statement) -> (str, str, locks.Mode) fails { Diagnostic } {
     let (schema, name, mode): (str, str, locks.Mode) = match stmt {
+        .CopyFile { table, schema, input, .. } =>
+            (schema.clone(), table.clone(), if input { .TableRowExclusive } else { .TableAccessShare }),
         .Select { table, schema, .. } => (schema.clone(), table.clone(), .TableAccessShare),
         .Create { table, schema, .. } => (schema.clone(), table.clone(), .TableAccessExclusive),
         .AddReference { table, schema, .. } => (schema.clone(), table.clone(), .TableShareRowExclusive),
@@ -270,6 +272,12 @@ priv fn execute_one(mut e: transactions.Engine, s: Session, now: u64, stmt: pars
         if phase is .Bind(_) { e.hold_portal(tx, portal)? } else { e.end_statement(tx)? }
         return .Some(result)
     }
+    // File access requires the operator login as well as the effective
+    // superuser. Neither SET ROLE nor a restricted grant can confer it.
+    if stmt is .CopyFile { .. } && (s.credential.is_some() || s.work.is_some() ||
+        s.actor.is_none() || login_name(s) != "postgres" || current_user(s) != "postgres") {
+        fail Diagnostic { code: "42501" }
+    }
     let (space, name, mode) = resolve_relation(stmt)?
     if at.update_lock.is_some() { mode = .TableRowShare }
     if space.is_empty() && setting(s, "search_path").is_some() && !(stmt is .Create { temporary: true, .. }) {
@@ -284,7 +292,7 @@ priv fn execute_one(mut e: transactions.Engine, s: Session, now: u64, stmt: pars
         if local && !space.is_empty() { fail Diagnostic { code: "42P16" } }
         temporary = local
         if local && s.work.is_some() { fail Diagnostic { code: "0A000" } }
-    } else if phase != .Execute || stmt is .AddReference { .. } || stmt is .Add { .. } || stmt is .AlterColumn { .. } || stmt is .Index { .. } {
+    } else if phase != .Execute || stmt is .CopyFile { .. } || stmt is .AddReference { .. } || stmt is .Add { .. } || stmt is .AlterColumn { .. } || stmt is .Index { .. } {
         temporary = space.is_empty() && e.temporary_exists(tx, key)?
     }
     // Shared locking scans currently require a predicate or a row limit.
@@ -365,6 +373,7 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
     fails { Diagnostic, catalog.Error, transactions.Error, branches.Error, commit.Error, std.sys.IoError } {
     let tx = s.tx
     let origins = s.origins
+    params.runtime = s.runtime.clone()
     params.role = current_user(s)
     params.time_zone = session_zone(s)
     if stmt is .Create { columns, constraints, reference, rules, on_commit, .. } {
@@ -380,8 +389,14 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
             store_authorization(mut e, tx, state)?
         }
         let definition = catalog.Table { name: name.clone(), columns: [], indexes: [] }
+        let materialized: Option<Vec<Record>> = .None
         if stmt is .Create { view: .Some(view), .. } {
             define_view(mut e,s,mut definition,view)?
+            if view.materialize {
+                materialized = .Some(view_rows(mut e,tx,definition,.All,.{})?)
+                definition.view = ""
+                definition.slots = []
+            }
         }
         let primary: Option<u64> = .None
         for i in 0..columns.len() {
@@ -408,9 +423,6 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
             definition.columns[i].primary = true
             definition.columns[i].required = true
             primary = .Some(i)
-        }
-        for field in definition.columns {
-            if field.serial && (temporary || !field.primary) { fail Diagnostic { code: "0A000" } }
         }
         if primary is .Some(i) { check_key(definition, i, definition.primary_tail)? }
         let uniques: Vec<catalog.Index> = []
@@ -481,10 +493,25 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
             offset += 1
         }
         put(mut e, tx, key, .Some(catalog.encode(definition)?))?
+        if materialized is .Some(data) {
+            if !data.is_empty() {
+                let id = e.reserve_range(tx,catalog.counter(oid),data.len())? ?? fail Diagnostic { code: "54000" }
+                let object = Identity { branch: s.branch_id() ?? fail Diagnostic { code: "XX000" }, oid }
+                for row in data {
+                    check_time(e.deadline())?
+                    id += 1
+                    stage_insert(mut e,tx,definition,object,[],.{ id, values: row.values.clone() },mut refs)?
+                }
+            }
+            return .Command("SELECT ${data.len()}")
+        }
         return .Command(if definition.view.is_empty() { "CREATE TABLE" } else { "CREATE VIEW" })
     }
     let schema = read_schema(mut e, tx, name, key, relation_position(stmt, at))?
     if !schema.view.is_empty() && (!(stmt is .Select { .. }) || at.update_lock.is_some()) { fail Diagnostic { code: "0A000" } }
+    if stmt is .CopyFile { input, columns, path: file, .. } {
+        return copy_file(mut e,s,now,schema,columns,file,input,mut params,mut fetch,mut refs)?
+    }
     if stmt is .Merge(space,_,node) {
         command_started = !analyzing(phase)
         return merge_rows(mut e,s,now,schema,node,space.is_empty(),at,analyzing(phase),mut params,mut fetch,mut refs)?
@@ -586,7 +613,7 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
             settle_default(mut schema.columns[schema.columns.len()-1], params.time_zone)?
             if col.primary { check_key(schema, schema.columns.len()-1, [])? }
             validate_expressions(schema)?
-            if !col.default_expr.is_empty() { populate_default(mut e, tx, schema)? }
+            if !col.default_expr.is_empty() { populate_default(mut e, tx, schema, params)? }
             if col.required && col.default_expr.is_empty() && !records(mut e, tx, schema, .All, .Heap)?.is_empty() {
                 fail Diagnostic { code: "23502", schema: "public", table: name.clone(), column: col.name.clone() }
             }

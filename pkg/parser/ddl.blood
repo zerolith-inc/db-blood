@@ -16,7 +16,6 @@ priv fn data_type(node: std.json.DocNode) -> Kind fails { NotFound } {
     if name == "varchar" { return .Varchar(0) }
     if name == "name" { return .Name }
     if name == "bool" { return .Boolean }
-    if names.len() == 1 && (name == "serial" || name == "serial4") { return .Serial }
     if name == "int4" { return .Int4 }
     if name == "int8" { return .Bigint }
     if name == "bytea" { return .Bytea }
@@ -33,9 +32,27 @@ priv fn stored_type(name: str) -> Option<u32> {
     }
 }
 
-// A default is one constant, possibly with a cast that names its type.
-priv fn default_constant(expr: std.json.DocNode) -> str fails { NotFound } {
-    let _ = literal(if expr.get("TypeCast") is .Some(cast) { child(cast, "arg")? } else { expr })?
+// Preserve runtime defaults as expression trees until the row is written.
+priv fn runtime_value(expr: std.json.DocNode) -> Option<i32> {
+    if expr.get("SQLValueFunction") is .Some(node) {
+        match text(node,"op") ?? "" {
+            "SVFOP_CURRENT_DATE" | "SVFOP_CURRENT_TIMESTAMP" | "SVFOP_LOCALTIMESTAMP" => return .Some(location(node)),
+            _ => return .None,
+        }
+    }
+    let .Some(call) = expr.get("FuncCall") else { return .None }
+    let .Some(names) = call.get("funcname") else { return .None }
+    if names.len() == 0 { return .None }
+    match field_name(names,names.len()-1) ?? "" {
+        "now" | "clock_timestamp" | "gen_random_uuid" | "uuidv4" | "uuidv7" => .Some(location(call)),
+        _ => .None,
+    }
+}
+
+priv fn column_default(expr: std.json.DocNode) -> str fails { NotFound } {
+    if runtime_value(expr).is_none() {
+        let _ = literal(if expr.get("TypeCast") is .Some(cast) { child(cast, "arg")? } else { expr })?
+    }
     std.json.encode(expr.to_value())
 }
 
@@ -116,7 +133,7 @@ priv fn column(node: std.json.DocNode, mut checks: Vec<Rule>, mut at: Locations,
             if kind == "CONSTR_DEFAULT" && default_expr.is_empty() {
                 fields(rule, ["contype", "raw_expr", "location"])?
                 let expr = child(rule, "raw_expr")?
-                default_expr = default_constant(expr)?
+                default_expr = column_default(expr)?
                 continue
             }
             if kind == "CONSTR_GENERATED" && generated.is_empty() {
@@ -182,7 +199,15 @@ priv fn column(node: std.json.DocNode, mut checks: Vec<Rule>, mut at: Locations,
     let stored_oid = 0u32
     let precision = -1i64
     let typename = field_name(names,names.len()-1)?
-    let kind = if ty.get("arrayBounds").is_some() || typename == "jsonb" {
+    let serial = names.len() == 1 && (typename == "serial" || typename == "serial4" ||
+        typename == "smallserial" || typename == "serial2" || typename == "bigserial" || typename == "serial8")
+    let kind = if serial {
+        fields(ty, ["names", "typemod", "location"])?
+        if nullable || !identity.is_empty() || !generated.is_empty() || !default_expr.is_empty() { fail NotFound {} }
+        required = true
+        if typename == "smallserial" || typename == "serial2" { stored_oid = 21 }
+        if typename == "bigserial" || typename == "serial8" { Kind.Bigint } else { Kind.Int4 }
+    } else if ty.get("arrayBounds").is_some() || typename == "jsonb" {
         fields(ty,["names","typemod","location","arrayBounds"])?
         if names.len() > 2 || (names.len() == 2 && field_name(names,0)? != "pg_catalog") { fail NotFound {} }
         stored_oid = match typename {
@@ -227,7 +252,7 @@ priv fn column(node: std.json.DocNode, mut checks: Vec<Rule>, mut at: Locations,
             if oid == 21 { Kind.Int4 } else { Kind.Text }
         }
     } else { data_type(ty)? }
-    .{ stored_oid, precision, collation, primary_name, generated, default_expr, identity, name: text(col, "colname")?, kind, numeric, primary, required: required || primary }
+    .{ serial, stored_oid, precision, collation, primary_name, generated, default_expr, identity, name: text(col, "colname")?, kind, numeric, primary, required: required || primary }
 }
 
 @derive(Eq, Show)
@@ -348,16 +373,35 @@ priv fn ddl(node: std.json.DocNode, mut at: Locations) -> Statement fails { NotF
         let missing_ok = create.get("if_not_exists") is .Some(flag) && flag.as_bool() == .Some(true)
         return .Create { on_commit, rules: checks, table, schema, missing_ok, columns, temporary: persistence == "t", constraints, reference }
     }
-    if node.get("ViewStmt") is .Some(view) {
-        fields(view, ["view", "query", "withCheckOption"])?
-        if text(view, "withCheckOption")? != "NO_CHECK_OPTION" { fail NotFound {} }
+    if node.get("CopyStmt") is .Some(copy) {
+        fields(copy, ["relation", "filename", "attlist", "is_from"])?
+        let (schema, table) = relation(child(copy,"relation")?,mut at)?
+        let columns: Vec<str> = []
+        if copy.get("attlist") is .Some(list) {
+            for i in 0..list.len() { columns.push(field_name(list,i)?) }
+        }
+        return .CopyFile { table, schema, columns, path: text(copy,"filename")?, input: copy.get("is_from").is_some() }
+    }
+    if node.get("ViewStmt").is_some() || node.get("CreateTableAsStmt").is_some() {
+        let materialize = node.get("CreateTableAsStmt").is_some()
+        let view = child(node, if materialize { "CreateTableAsStmt" } else { "ViewStmt" })?
+        let (schema, table) = if materialize {
+            fields(view,["query","into","objtype"])?
+            let into = child(view,"into")?
+            fields(into,["rel","onCommit"])?
+            if text(view,"objtype")? != "OBJECT_TABLE" || text(into,"onCommit")? != "ONCOMMIT_NOOP" { fail NotFound {} }
+            relation(child(into,"rel")?,mut at)?
+        } else {
+            fields(view, ["view", "query", "withCheckOption"])?
+            if text(view, "withCheckOption")? != "NO_CHECK_OPTION" { fail NotFound {} }
+            relation(child(view,"view")?,mut at)?
+        }
         let select = child(child(view, "query")?, "SelectStmt")?
         fields(select, ["targetList", "fromClause", "op", "limitOption"])?
         if text(select, "op")? != "SETOP_NONE" { fail NotFound {} }
         let (base, source) = relation(child(one(child(select, "fromClause")?)?, "RangeVar")?, mut at)?
         let targets = result_targets(child(select,"targetList")?, true)?
-        let definition = View { schema: base, table: source, targets, position: at.relation }
-        let (schema, table) = relation(child(view, "view")?, mut at)?
+        let definition = View { materialize, schema: base, table: source, targets, position: at.relation }
         return .Create { table, schema, columns: [], view: .Some(definition) }
     }
     if node.get("IndexStmt") is .Some(index) {
@@ -452,7 +496,7 @@ priv fn ddl(node: std.json.DocNode, mut at: Locations) -> Statement fails { NotF
         let (schema, table) = relation(child(alter, "relation")?, mut at)?
         let action = if subtype == "AT_ColumnDefault" {
             let raw = ""
-            if cmd.get("def") is .Some(expr) { raw = default_constant(expr)? }
+            if cmd.get("def") is .Some(expr) { raw = column_default(expr)? }
             ColumnChange.Default(raw)
         } else if subtype == "AT_ValidateConstraint" { ColumnChange.Validate } else { ColumnChange.DropRule }
         return .AlterColumn { table, schema, field: text(cmd, "name")?, action }
@@ -478,7 +522,7 @@ priv fn ddl(node: std.json.DocNode, mut at: Locations) -> Statement fails { NotF
     let constraints: Vec<TableKey> = []
     let reference: Option<Reference> = .None
     let added = column(child(cmd, "def")?, mut checks, mut at, mut constraints, mut reference)?
-    if !checks.is_empty() || !added.identity.is_empty() || !added.generated.is_empty() || added.kind is .Serial || !constraints.is_empty() || reference.is_some() { fail NotFound {} }
+    if !checks.is_empty() || !added.identity.is_empty() || !added.generated.is_empty() || added.serial || !constraints.is_empty() || reference.is_some() { fail NotFound {} }
     let (schema, table) = relation(child(alter, "relation")?, mut at)?
     .Add { table, schema, column: added }
 }

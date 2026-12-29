@@ -116,6 +116,7 @@ pub struct Session {
     priv until: u64 = 0,
     priv fresh: bool = false,
     priv entropy: str = "",
+    priv runtime: SqlRuntime = .{},
     priv actor: Option<branches.Actor> = .None,
     priv credential: Option<u64> = .None,
     priv rights: u64 = 0,
@@ -232,6 +233,8 @@ priv fn statement_rights(stmt: parser.Statement, locking: bool) -> u64 {
         .Catalog(query) if parser.has_modifying_cte(query) => branches.WRITE | branches.READ,
         .Merge(_, _, _) => branches.WRITE | branches.READ,
         .Maintenance(_) => branches.READ,
+        .CopyFile { input, .. } => if input { branches.WRITE } else { branches.READ },
+        .Create { view: .Some(view), .. } if view.materialize => branches.SCHEMA | branches.READ | branches.WRITE,
         .SequenceDdl(_, _, _, _) => branches.SCHEMA,
         // currval only repeats a value this session already generated.
         .SequenceCall(op, _, _, _, _) => if op == "currval" { branches.READ } else { branches.WRITE },
@@ -301,9 +304,9 @@ pub fn Session.disconnect(mut s: Session, mut e: transactions.Engine)
     s.connection = 0
     s.current_values.clear()
     s.prepared.clear()
-    s.temporary = transactions.Temporary.new()
     s.discard = false
     abort_unit(mut s, mut e)?
+    s.temporary = transactions.Temporary.new()
     if s.target is .Historical(access, _) {
         e.finish_history(access)?
         s.target = .Closed
@@ -311,7 +314,10 @@ pub fn Session.disconnect(mut s: Session, mut e: transactions.Engine)
 }
 
 priv fn abort_unit(mut s: Session, mut e: transactions.Engine) fails { transactions.Error, branches.Error } {
-    if s.tx != 0 { e.abort(s.tx)? }
+    if s.tx != 0 {
+        if e.temporary_advances(s.tx)? is .Some(data) { s.temporary = move data }
+        e.abort(s.tx)?
+    }
     s.tx = 0
     s.executed = false
     s.state = .Idle
@@ -882,7 +888,8 @@ priv fn savepoint_command(mut s: Session, mut e: transactions.Engine, command: p
 }
 
 priv fn start_unit(mut s: Session, mut e: transactions.Engine, now: u64, chain: bool)
-    needs { std.sys.Fs, commit.Events } fails { transactions.Error, branches.Error } {
+    needs { std.sys.Fs, commit.Events, std.sys.Clock } fails { transactions.Error, branches.Error } {
+    s.runtime.started_us = s.runtime.wall_ns / 1000
     let historical = s.target is .Historical(_, _)
     if s.actor is .Some(by) && s.work.is_none() { s.work = e.account(by.principal)? }
     s.tx = match s.target {
@@ -915,7 +922,10 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
     needs { std.sys.Clock, std.sys.Fs, commit.Events, Pglz }
     fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
     for i in batch.at..batch.statements.len() {
-        let now = seconds(fixed)
+        // Reuse the admission sample. Taking an extra wall-clock reading
+        // would advance deterministic schedules and change expiry decisions.
+        s.runtime.wall_ns = if fixed.is_some() { 0i64 } else { std.sys.Clock.wall().ns }
+        let now = fixed ?? (s.runtime.wall_ns / 1000000000).to_u64()
         observe_dispatch(mut s, mut e, now)?
         if batch.completing is .Some(output) {
             if !validate_commit(mut s, mut e, now, batch, mut results)? { return }
@@ -1027,12 +1037,16 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
         }
         // Utility commands enter execution directly. DML still has to
         // resolve its operands before replacing the unnamed portal.
-        let command_started = stmt is .ChangeDomain(_,_) || stmt is .AuthorizationChange(_) || located.savepoint.is_some() || stmt is .CreateSchema { .. } || stmt is .Create { .. } || stmt is .Add { .. } || stmt is .AlterColumn { .. } ||
+        let command_started = stmt is .CopyFile { .. } || stmt is .ChangeDomain(_,_) || stmt is .AuthorizationChange(_) || located.savepoint.is_some() || stmt is .CreateSchema { .. } || stmt is .Create { .. } || stmt is .Add { .. } || stmt is .AlterColumn { .. } ||
             stmt is .Index { .. } || stmt is .Drop(_) || stmt is .Maintenance(_) || stmt is .Deallocate(_) || stmt is .AddReference { .. } || stmt is .Constraints(_)
         // Simple Query replaces the unnamed portal before a utility
         // command checks whether the relation is still in use.
         if batch.phase == .Simple && command_started { drop_portal(mut s, mut e)? }
         let answer: Option<Output> = try {
+            // The wire server attaches random session entropy at admission.
+            // Keep the statement counter outside transactional settings.
+            s.runtime.statement += 1
+            s.runtime.key = std.bytes.of_str(s.entropy)
             if located.savepoint is .Some(command) {
                 .Some(savepoint_command(mut s, mut e, command)?)
             } else if stmt is .SequenceCall(op, name, label, value, called) {
@@ -1153,7 +1167,7 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
                 if !same_result(prepared.description, result) { fail Diagnostic { code: "0A000" } }
                 e.end_statement(s.tx)?
                 .Some(result)
-            } else if s.read_only && !private_dml(e, s, stmt, batch.phase, batch.temporary)? && (locking || !(stmt is .JoinRows(_) || stmt is .Select { .. } || stmt is .ObjectIds(_) || stmt is .Catalog(_) || stmt is .ConnectionValues(_) || stmt is .Unsupported)) {
+            } else if s.read_only && !(stmt is .CopyFile { input: false, .. }) && !private_dml(e, s, stmt, batch.phase, batch.temporary)? && (locking || !(stmt is .JoinRows(_) || stmt is .Select { .. } || stmt is .ObjectIds(_) || stmt is .Catalog(_) || stmt is .ConnectionValues(_) || stmt is .Unsupported)) {
                 if !historical && batch.phase == .Simple { fail Diagnostic { code: "25006" } }
                 .Some(read_only_command(mut e, s.tx, now, stmt, located.at, s.origins, batch.phase, mut batch.params, mut command_started)?)
             } else if stmt is .AuthorizationChange(change) {

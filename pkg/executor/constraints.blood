@@ -1,20 +1,26 @@
 namespace executor
 
-priv fn default_value(field: catalog.Field, zone: str = "UTC") -> keys.Value fails { Diagnostic } {
+priv fn default_value(field: catalog.Field, zone: str = "UTC", runtime: SqlRuntime = .{}, validate: bool = false) -> keys.Value fails { Diagnostic } {
     if field.default_expr.is_empty() { return .Null }
     let table = catalog.Table { name: "", columns: [], indexes: [] }
     let expr = bind_expression(table, field.default_expr, .{ zone: zone.clone() })?
-    assign_cell(field, expr.field.oid, evaluate_column(table, [], expr, zone)?, zone, expr.position)?
+    // DDL checks assignment types without drawing a UUID or reading a
+    // timestamp. Literal defaults still need their input conversion here.
+    if validate && expr.op is .Call(_) {
+        if !assignable(expr.field.oid,field_oid(field)) { fail Diagnostic { code: "42804" } }
+        return .Null
+    }
+    assign_cell(field, expr.field.oid, evaluate_column(table, [], expr, zone, runtime)?, zone, expr.position)?
 }
 
 priv fn validate_expressions(table: catalog.Table) fails { Diagnostic } {
-    let sequences = 0u64
+    let identity = false
     for field in table.columns {
-        if field.serial || !field.identity.is_empty() {
-            sequences += 1
-            if sequences > 1 || (field.kind != .Int4 && field.kind != .Bigint) || field.stored_oid != 0 { fail Diagnostic { code: "0A000" } }
+        if !field.identity.is_empty() {
+            if identity || (field.kind != .Int4 && field.kind != .Bigint) || field.stored_oid != 0 { fail Diagnostic { code: "0A000" } }
+            identity = true
         }
-        let _ = default_value(field)?
+        let _ = default_value(field,"UTC",.{},true)?
         if field.generated.is_empty() { continue }
         let expr = bind_expression(table, field.generated)?
         if !assignable(expr.field.oid, field_oid(field)) { fail Diagnostic { code: "42804" } }
@@ -27,8 +33,8 @@ priv fn validate_generated(table: catalog.Table, expr: Scalar) fails { Diagnosti
     for arg in expr.args { validate_generated(table, arg)? }
 }
 
-priv fn evaluate_column(table: catalog.Table, values: [keys.Value], expr: Scalar, zone: str = "UTC") -> Option<str> fails { Diagnostic } {
-    try { catalog_eval(.{ time_zone: zone.clone() }, [], scalar_row(values), expr)? } catch {
+priv fn evaluate_column(table: catalog.Table, values: [keys.Value], expr: Scalar, zone: str = "UTC", runtime: SqlRuntime = .{}) -> Option<str> fails { Diagnostic } {
+    try { catalog_eval(.{ time_zone: zone.clone(), runtime: runtime.clone() }, [], scalar_row(values), expr)? } catch {
         NotFound {} => fail Diagnostic { code: "0A000", table: table.name.clone() },
         _ => ?,
     }
@@ -135,12 +141,15 @@ priv fn change_constraint(mut e: transactions.Engine, tx: u64, now: u64, mut tab
 
 // Store the value at ADD COLUMN time so a later SET DEFAULT cannot
 // retroactively change existing rows.
-priv fn populate_default(mut e: transactions.Engine, tx: u64, table: catalog.Table)
+priv fn populate_default(mut e: transactions.Engine, tx: u64, table: catalog.Table, params: Parameters)
     needs { std.sys.Clock } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
     if e.work_branch(tx)?.is_some() { fail Diagnostic { code: "0A000" } }
     let pos = table.columns.len()-1
-    let value = default_value(table.columns[pos])?
     for row in records(mut e, tx, table, .All, .Heap)? {
+        let runtime = params.runtime.clone()
+        runtime.wall_ns = std.sys.Clock.wall().ns
+        runtime.locator = row.id
+        let value = default_value(table.columns[pos],params.time_zone,runtime)?
         check_required(table, pos, value)?
         let values = row.values.clone()
         values[pos] = value.clone()
