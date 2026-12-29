@@ -18,18 +18,15 @@ def readback(conn):
         [*cmd, str(Path(__file__).with_name("Metadata.java")), str(conn.info.port)], text=True)
     result = dict(line.split(" ", 1) for line in output.splitlines())
     probe["check"]("metadata methods", 8, len(result))
-    catalogs = result.pop("catalogs")
-    # The pinned cluster creates postgres and template1 as well as main.
-    # Require the complete list on each server and report the difference.
-    expected = "[[main], [postgres], [template1]]" if not reference else "[[main]]"
-    probe["check"]("getCatalogs", expected, catalogs)
+    # Keep getCatalogs in the same whole-result comparison as the other calls.
+    probe["check"]("getCatalogs", "[[main], [postgres], [template1]]", result["catalogs"])
     if not reference:
         if any(value == "[]" for value in result.values()):
             raise AssertionError(result)
         reference.update(result)
     else:
         probe["check"]("pgJDBC metadata", reference, result)
-        print("7/8 driver calls identical, getCatalogs returned main only")
+        print("8/8 driver calls identical")
 
 
 def exercise(conn):
