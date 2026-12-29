@@ -1,0 +1,79 @@
+namespace branches
+
+@tag("native")
+test "coalesced revisions preserve each writer and cut through replay and another checkpoint" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        {
+            let db = open_db(.Create)?
+            defer Database.close(move db)
+            for key in [3u8, 1, 2, 4] {
+                let actor = Actor { principal: "writer$key" }
+                let _ = db.apply(1, .Write { branch: 0, changes: [.{ key: [key], value: .Some([key]) }] }, .Some(actor))?
+            }
+            assert db.apply(90000, .Checkpoint)? == 5
+            assert db.catalog.nodes.len() == 3
+        }
+        let db = open_db(.Recover)?
+        defer Database.close(move db)
+        for now in [90001u64, 180000] {
+            let reader = db.acquire(now, .Branch { id: 0, at: .Head })?
+            let rows = db.scan(reader, [], .None)?
+            assert rows.len() == 4
+            for i in 0..4u64 {
+                let key = [3u8, 1, 2, 4][i]
+                assert rows[key.to_u64() - 1].key == [key]
+                assert db.creation(reader, [key])? == .Some(.{ branch: 0, cut: i + 1 })
+                let .Some(by) = db.attribution(reader, [key])? else { fail Error.Invalid }
+                assert by.version == i + 1 && by.principal == "writer$key"
+            }
+            db.finish(reader)?
+            let _ = db.apply(now, .Checkpoint)?
+        }
+    }
+}
+
+@tag("native")
+test "range conflicts inspect earlier nonexcluded puts and the original IDs of compacted rows" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let db = open_db(.Create)?
+        defer Database.close(move db)
+        let first = db.acquire(1, .Branch { id: 0, at: .Head })?
+        for k in [1u8, 1, 2, 3] {
+            let _ = db.apply(1, .Write { branch: 0, changes: [.{ key: [k], value: .Some([k]) }] })?
+        }
+        let access = db.unbounded(0)?
+        let excluded: std.BTreeSet<u64> = std.BTreeSet.new()
+        let _ = excluded.insert(2)
+        assert db.changed_admitted(access, first, [1], .Some([2]), excluded)?
+        let _ = excluded.insert(1)
+        assert !db.changed_admitted(access, first, [1], .Some([2]), excluded)?
+        let _ = db.apply(90000, .Checkpoint)?
+        assert !db.changed_admitted(access, first, [1], .Some([2]), excluded)?
+        assert db.changed_admitted(access, first, [2], .Some([3]), excluded)?
+        let second = db.acquire(90000, .Branch { id: 0, at: .Head })?
+        db.finish(first)?
+        assert db.get(second, [1])? == .Some([1])
+        assert (try db.cut(first)) is .Err(Error.Invalid)
+        db.finish(second)?
+    }
+}
+
+test "consolidated runs reject row versions outside their span and misplaced writers" {
+    let c = initial()
+    for id in 1..=3u64 {
+        publish(mut c, id, 1, .Write { branch: 0, changes: [.{ key: [id.to_u8()], value: .Some([]) }] })?
+    }
+    let saved = checkpoint(c, 90000)?
+    let blocks = encode_blocks(saved)?
+    assert decode_blocks(blocks, true)? == saved
+    for id in [0u64, 2, 3] {
+        let bad = blocks.clone()
+        // Run ID, ZBR3, branch, author count and row count precede the versions.
+        bad[2].put_u64_le(36, id)
+        assert (try decode_blocks(bad, true)) is .Err(Error.Corrupt)
+    }
+    saved.nodes[1].authors.push(.{ version: 3, branch: 0, actor: .{ principal: "other" } })
+    assert (try encode_blocks(saved)) is .Err(Error.Invalid)
+}

@@ -47,35 +47,51 @@ priv fn protected(c: Catalog, floor: u64, now: u64) -> Vec<bool> {
 priv fn compact(c: Catalog, floor: u64, now: Option<u64> = .None) -> Catalog {
     let keep = protected(c, floor, now ?? c.times[c.version])
     let nodes: Vec<Node> = []
-    // These spans are disjoint. Trim shadowed keys in their original runs
-    // and bypass empty, unprotected nodes without copying inherited rows.
+    // Fork sources and births are protected, so each intervening span
+    // belongs to one timeline. Never copy an inherited row into a child.
     for i in 0..c.nodes.len() {
         if !keep[i] { continue }
-        nodes.push(c.nodes[i].clone())
-        let j = node_index(c, c.nodes[i].prior)
-        if keep[j] { continue }
-        let seen: std.BTreeSet<Vec<u8>> = std.BTreeSet.new()
-        for row in c.nodes[i].changes { seen.insert(row.key.clone()) }
-        while !keep[j] {
-            let changes: Vec<types.Change> = []
-            for row in c.nodes[j].changes {
-                if seen.insert(row.key.clone()) { changes.push(row.clone()) }
+        let head = c.nodes[i].clone()
+        let j = node_index(c, head.prior)
+        if !keep[j] {
+            let rows: std.BTreeMap<Vec<u8>, Revision> = std.BTreeMap.new()
+            let seen: std.BTreeSet<Vec<u8>> = std.BTreeSet.new()
+            for row in head.changes { seen.insert(row.key.clone()) }
+            while !keep[j] {
+                for k in 0..c.nodes[j].changes.len() {
+                    let key = c.nodes[j].changes[k].key
+                    if seen.insert(key.clone()) { rows.insert(key.clone(), .{ node: j, row: k }) }
+                }
+                j = node_index(c, c.nodes[j].prior)
             }
-            if changes.is_empty() {
-                let last = nodes.len() - 1
-                nodes[last].prior = c.nodes[j].prior
-            } else {
-                nodes.push(.{ id: c.nodes[j].id, branch: c.nodes[j].branch, prior: c.nodes[j].prior, changes, origin: c.nodes[j].origin.clone() })
+            head.prior = c.nodes[j].id
+            if !rows.is_empty() {
+                let run = Node { id: 0, branch: head.branch, prior: head.prior, changes: [] }
+                let authors: std.BTreeMap<u64, SqlWrite> = std.BTreeMap.new()
+                rows.for_each { _, hit =>
+                    let node = c.nodes[hit.node]
+                    let version = row_version(node, hit.row)
+                    run.id = std.num.max(run.id, version)
+                    run.changes.push(node.changes[hit.row].clone())
+                    run.versions.push(version)
+                    if !authors.contains(version) && writer(node.authors, version) is .Some(by) {
+                        authors.insert(version, by)
+                    }
+                }
+                authors.for_each { _, by => run.authors.push(by.clone()) }
+                if (for v in run.versions { if v != run.id { break false } } else { true }) { run.versions = [] }
+                head.prior = run.id
+                nodes.push(move run)
             }
-            j = node_index(c, c.nodes[j].prior)
         }
+        nodes.push(move head)
     }
     nodes.sort_by { a, b => a.id.cmp(b.id) }
-    Catalog {
+    indexed(Catalog {
         version: c.version, floor, nodes, live: c.live.clone(), pins: c.pins.clone(),
         readers: c.readers.clone(), times: c.times.clone(), receipts: c.receipts.clone(), spent: c.spent.clone(),
         writes: c.writes.clone(), directory: c.directory.clone(), elapsed: c.elapsed.clone(),
-    }
+    })
 }
 
 // If no commit occurred exactly at the boundary, its predecessor still
@@ -92,10 +108,15 @@ priv fn checkpoint(c: Catalog, now: u64) -> Catalog fails { Error } {
     let next = compact(c, floor, .Some(now))
     // Activity expires on schedule. Keep the original attribution only
     // with surviving runs, including inherited values older than the window.
+    let retained: Map<u64, u64> = Map.new()
+    for i in 0..next.nodes.len() {
+        for v in next.nodes[i].versions { retained.insert(v, i) }
+    }
     for w in c.writes {
         if c.times[w.version] >= start { break }
-        let i = node_index(next, w.version)
-        if i < next.nodes.len() && next.nodes[i].id == w.version { next.nodes[i].origin = .Some(w.actor.clone()) }
+        let i = retained.get_cloned(w.version) ?? (next.index.nodes.get_cloned(w.version) ?? next.nodes.len())
+        if i == next.nodes.len() { continue }
+        next.nodes[i].authors.push(w.clone())
     }
     next.writes.retain { w => c.times[w.version] >= start }
     next.version += 1
