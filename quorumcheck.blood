@@ -105,9 +105,7 @@ priv fn query(mut e: transactions.Engine, mut session: executor.Session, sql: st
 priv fn admission_check(mut db: branches.Database) -> str
     needs { std.sys.Fs, commit.Events } fails { branches.Error } {
     let prior = db.admit(0, 1)?
-    let head = db.current(prior)?
-    let (snapshot, cut) = db.history(1, .Branch { id: 0, at: .Head })?
-    if cut != head { return "wrong snapshot" }
+    let (snapshot, head) = db.history(1, .Branch { id: 0, at: .Head })?
     if !((try db.head(0)) is .Err(branches.Error.Unavailable)) { return "ungated" }
     if !((try db.admit(0, 1)) is .Err(branches.Error.Unavailable)) { return "admitted" }
     if !((try db.current(prior)) is .Err(branches.Error.Unavailable)) { return "stale" }
@@ -116,6 +114,79 @@ priv fn admission_check(mut db: branches.Database) -> str
     if db.check_live(0, 1)? != head { return "changed" }
     if !((try db.current(prior)) is .Err(branches.Error.Unavailable)) { return "revived" }
     "fenced"
+}
+
+// Keep the reader and the live access on this stack while the relay
+// elects a different pair. No dispatch on this member intervenes.
+priv fn retained_check(mut db: branches.Database, pipe: replication.Peer) -> str
+    needs { std.sys.Fs, commit.Events } fails { branches.Error, std.sys.IoError, commit.Error } {
+    let _ = db.apply(1, .Write { branch: 0, changes: [.{ key: [1], value: .Some([7]) }] })?
+    let live = db.admit(0, 1)?
+    let (snapshot, cut) = db.history(1, .Branch { id: 0, at: .Head })?
+    let .Some(reader) = snapshot.reader() else { return "missing reader" }
+    if cut != 1 || db.current(live)? != cut || db.read_live(live, [1])? != .Some([7]) { return "missing value" }
+    if db.changed_except(live, reader, [1], .None, std.BTreeSet.new())? { return "unexpected change" }
+    pipe.send("held")?
+    let refused = match pipe.receive(.Invalid)? {
+        "read" => (try db.read_live(live, [1])) is .Err(branches.Error.Unavailable),
+        "head" => (try db.current(live)) is .Err(branches.Error.Unavailable),
+        "changed" => (try db.changed_except(live, reader, [1], .None, std.BTreeSet.new())) is .Err(branches.Error.Unavailable),
+        _ => fail commit.Error.Invalid,
+    }
+    if !refused { return "stale" }
+    pipe.send("unavailable")?
+    if pipe.receive(.Invalid)? != "snapshot" { fail commit.Error.Invalid }
+    if db.current(snapshot)? != cut || db.read_live(snapshot, [1])? != .Some([7]) { return "lost snapshot" }
+    db.finish_history(snapshot)?
+    pipe.send("original")?
+    if pipe.receive(.Invalid)? != "admit" { fail commit.Error.Invalid }
+    if (try db.admit(0, 1)) is .Err(branches.Error.Unavailable) { return "unavailable" }
+    "admitted"
+}
+
+priv fn wait_check(move db: branches.Database, pipe: replication.Peer) -> str
+    needs { std.sys.Fs, commit.Events }
+    fails { std.sys.IoError, commit.Error, branches.Error, transactions.Error } {
+    let e = transactions.Engine.new(move db)
+    defer transactions.Engine.close(move e)
+    let blocker = e.begin_at(0, .ReadCommitted, false, 1)?
+    let waiter = e.begin_at(0, .ReadCommitted, false, 1)?
+    e.start_at(blocker, 1)?
+    e.start_at(waiter, 1)?
+    pipe.send("started")?
+    if pipe.receive(.Invalid)? != "lock" { fail commit.Error.Invalid }
+    if e.lock(blocker, [1], .Wait)? != .Locked(.None) || e.lock(blocker, [2], .Wait)? != .Locked(.None) ||
+        e.lock(waiter, [1], .Wait)? != .Waiting { return "bad lock" }
+    e.abort(blocker)?
+    pipe.send("waiting")?
+    let command = pipe.receive(.Invalid)?
+    if command != "resume" && command != "retry" { fail commit.Error.Invalid }
+    try {
+        if !e.resume_write(waiter)? { return "missing waiter" }
+    } catch { branches.Error.Unavailable => return "unavailable", _ => ? }
+    "resumed"
+}
+
+priv fn check(move db: branches.Database, pipe: replication.Peer) -> str
+    needs { std.sys.Fs, commit.Events }
+    fails { std.sys.IoError, commit.Error, branches.Error, transactions.Error } {
+    let command = try {
+        pipe.send("checking")?
+        pipe.receive(.Invalid)?
+    } catch { err => { branches.Database.close(move db); fail err } }
+    if command == "wait" { return wait_check(move db, pipe)? }
+    defer branches.Database.close(move db)
+    match command {
+        "disconnect" => admission_check(mut db)?,
+        "retain" => retained_check(mut db, pipe)?,
+        "write" => {
+            let _ = db.apply(1, .Write { branch: 0, changes: [.{ key: [1], value: .Some([8]) }] })?
+            let live = db.admit(0, 1)?
+            if db.read_live(live, [1])? != .Some([8]) { return "wrong value" }
+            "updated"
+        },
+        _ => fail commit.Error.Invalid,
+    }
 }
 
 priv fn serve(move node: replication.Replica, pipe: replication.Peer, epoch: u64, admission: bool) -> u8
@@ -130,8 +201,7 @@ priv fn serve(move node: replication.Replica, pipe: replication.Peer, epoch: u64
         _ => ?,
     }
     if admission {
-        defer branches.Database.close(move db)
-        pipe.send(admission_check(mut db)?)?
+        pipe.send(check(move db, pipe)?)?
         let _ = pipe.receive(.Invalid)?
         return 2
     }
