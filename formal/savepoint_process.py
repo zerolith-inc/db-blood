@@ -134,6 +134,50 @@ def savepoint_sessions(dsn, observer, reference):
     query(observer, select, [kept])
 
 
+def failed_output(exchange, observer):
+    parse, bind, fetch, describe = (wire[k] for k in ("parse", "bind", "execute", "describe"))
+    done, column, row, send = (wire[k] for k in ("complete", "column", "row", "message"))
+    sync, idle, active, failed = send(b"S"), (b"Z", b"I"), (b"Z", b"T"), (b"Z", b"E")
+    select = "SELECT * FROM cycles ORDER BY k"
+    alter = "ALTER TABLE cycles ADD x text"
+    initial = [["1", None], ["2", None]]
+    oid = extended["readback"](observer, initial)
+
+    def query(sql):
+        return send(b"Q", wire["string"](sql))
+
+    def start(sql, formats):
+        exchange(query("BEGIN"), done("BEGIN"), active)
+        exchange(parse("", sql) + bind("p", "", outputs=formats) + sync, wire["PARSED"], wire["BOUND"], active)
+        exchange(query("SAVEPOINT s"), done("SAVEPOINT"), active)
+
+    # Draining a scan retains its relation even after savepoint recovery.
+    start(select, [])
+    exchange(fetch("p") + sync, row(b"1", None), row(b"2", None), done("SELECT 2"), active)
+    exchange(query("ROLLBACK TO s"), done("ROLLBACK"), active)
+    exchange(fetch("p") + sync, done("SELECT 0"), active)
+    exchange(query(alter), (b"E", [b"C55006"]), failed)
+    exchange(query("ROLLBACK"), done("ROLLBACK"), idle)
+
+    key = column("k", 20, 8, fmt=2, table=oid, number=1)
+    value = column("v", 25, -1, fmt=2, table=oid, number=2)
+    for sql, columns in [
+        (select, [key, value]),
+        ("SELECT 'cycles'::regclass::oid AS t", [column("t", 26, fmt=2)]),
+        ("INSERT INTO cycles VALUES(3) RETURNING k", [key]),
+    ]:
+        start(sql, [2])
+        exchange(fetch("p") + sync, (b"E", [b"C22023"]), failed)
+        exchange(query("ROLLBACK TO s"), done("ROLLBACK"), active)
+        exchange(describe(b"P", "p") + sync, wire["description"](*columns), active)
+        exchange(query(alter), done("ALTER TABLE"), active)
+        exchange(fetch("p") + sync, (b"E", [b"C55000"]), failed)
+        exchange(query("ROLLBACK TO s"), done("ROLLBACK"), active)
+        exchange(wire["close"](b"P", "p") + sync, wire["CLOSED"], active)
+        exchange(query("COMMIT"), done("COMMIT"), idle)
+        extended["readback"](observer, initial)
+
+
 def named_scopes(exchange, observer):
     parse, bind, fetch, describe = (wire[k] for k in ("parse", "bind", "execute", "describe"))
     parsed, bound, suspended = (wire[k] for k in ("PARSED", "BOUND", "SUSPENDED"))
@@ -260,6 +304,7 @@ def scenario(dsn, reference):
                 return wire["parse"]("", sql) + wire["bind"]("", "") + wire["describe"](b"P", "") + wire["execute"]("")
 
             savepoint_frames(exchange, run)
+            failed_output(exchange, observer)
             named_scopes(exchange, observer)
             cancelled_portals(exchange, owner, sock, other, reference)
         savepoint_sessions(dsn, other, reference)

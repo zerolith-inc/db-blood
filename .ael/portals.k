@@ -106,6 +106,8 @@ ael.Flow("portal_cases") {
         "Return named portal formats only with admitted Describe portal and Execute rows. After snapshot release deny both operations, including a suspended fetch. Return no formats for discarded requests.",
         "Bind named and unnamed portals concurrently with different values and formats. Update between Binds, delete before Execute and close and reuse the source name. Each Execute(0) reads its own committed and private prefix. Require 42P03 even after completion, ignore queued Close through Sync, and retain statements but remove portals at transaction end.",
         "Bind SELECT and INSERT RETURNING before SAVEPOINT. Partially fetch both in the child, fail and reject queued work until Sync. ROLLBACK TO preserves movement and unread rows but undoes child writes. Require 34000 for child portals, 55000 for an earlier portal whose Execute failed, and continued execution of an earlier portal blocked by 25P02.",
+        "An earlier portal whose Execute fails retains its name and descriptor across ROLLBACK TO. Release its scan on failure. After recovery reject Execute with 55000. A pre-execution 25P02 does not fail the portal.",
+        "Bind a named table SELECT, regclass OID lookup or INSERT RETURNING with result format 2 before SAVEPOINT. Require 22023 at Execute and E at Sync. After ROLLBACK TO keep the original RowDescription, allow ADD COLUMN and reject Execute with 55000. A successfully drained scan still blocks ADD COLUMN with 55006 and returns SELECT 0 on retry.",
         "Bind a parent INSERT RETURNING and start it after SAVEPOINT. On lock release, fetch one row, roll back to the savepoint and drain the rest. On cancellation require 57014, E at Sync and 55000 on reuse after recovery. Preserve a sibling binding across cancellation of Parse, Bind or Execute and check no rows remain.",
         "In the reduced allocation check bind a named INSERT RETURNING before SAVEPOINT, suspend after a short first row and exceed the DataRow limit on the second Execute. Require 54000, E at Sync and 55000 on reuse after ROLLBACK TO.",
         "Promote a named portal at RELEASE, write another row and bind a second portal. Retry the first after a row wait. Only the second sees the later private row. Require that row to survive commit and be visible to a new transaction.",
@@ -167,6 +169,7 @@ impl.Bind(ref.flow("portal_cases")) {
         impl.file("tools/readiness", purpose = "Require the portal schedule count, named counterexamples and complete extended checks on both servers."),
         impl.file("formal/extended_process.py", purpose = "Compare libpq and exact named and unnamed portal frames through Flush and Sync on PostgreSQL and Blood."),
         impl.file("formal/savepoint_process.py", purpose = "Check rollback, failure and promotion of named SELECT and RETURNING portals on both servers."),
+        impl.file("pkg/executor/savepoint_tests.blood", purpose = "Keep sibling scans in use while a failed Execute releases its own scan and retains the portal name."),
         impl.file("formal/postgres/portals.py", purpose = "Replay ordinary protocol 3.0 operations and compare ordered frames on the disposable PostgreSQL 18.7 socket."),
         impl.file("formal/DataRow.lean", purpose = "Check that the PostgreSQL body limit implies a representable frame and that a legal input can overflow both limits."),
         impl.file("formal/negative/returning_size.blood.in", purpose = "Check repeated projections in a private Blood copy with a reduced allocation limit through Simple Query, Execute, Close and Sync."),
@@ -199,6 +202,6 @@ impl.Bind(ref.flow("portal_cases")) {
         impl.file("formal/Rebind.tla", purpose = "Model an unnamed SELECT, implicit Sync and one committed column addition between cycles."),
         impl.file("formal/Rebind.cfg", purpose = "Check statement retention, portal expiry and rejection of obsolete results at Bind."),
         impl.file("formal/Portals.tla", purpose = "Model two named SELECT portals, three rows, limits zero through four, explicit Sync and one savepoint level."),
-        impl.file("formal/Portals.cfg", purpose = "Check row advancement, exact-limit suspension and portal lifetimes on successful operations.")
+        impl.file("formal/Portals.cfg", purpose = "Check row advancement, exact-limit suspension, scan release and failed portal lifetimes after recovery.")
     ]
 }
