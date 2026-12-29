@@ -1,24 +1,24 @@
 namespace executor
 
-// PostgreSQL 18.7, 8 KiB pages and default EXTENDED text storage. TOAST
+// PostgreSQL 18.7, 8 KiB pages and default EXTENDED varlena storage. TOAST
 // stops well below MaxHeapTupleSize or exhausts all candidates. For the
 // overflow decision alone we can therefore size the fully toasted row
 // without simulating the order in which attributes are chosen.
-priv fn heap_text_end(offset: u64, text: str) -> u64 needs { Pglz } fails { Diagnostic } {
+priv fn heap_varlena_end(offset: u64, bytes: [u8]) -> u64 needs { Pglz } fails { Diagnostic } {
     // Packed text at or below MAXALIGN(TOAST_POINTER_SIZE) stays inline.
-    if text.len() + 1 <= 24 { return offset + 1 + text.len() }
-    let compressed = Pglz.size(std.bytes.of_str(text))
+    if bytes.len + 1 <= 24 { return offset + 1 + bytes.len }
+    let compressed = Pglz.size(bytes)
     if compressed == -2 { fail Diagnostic { code: "53200" } }
     if compressed >= 0 {
         let size = compressed.to_u64() + 8
         // toast_compress_datum requires savings beyond possible padding.
-        if size < text.len() - 2 && size <= 24 { return (offset + 3) / 4 * 4 + size }
+        if size < bytes.len - 2 && size <= 24 { return (offset + 3) / 4 * 4 + size }
     }
     // External pointers have a one-byte header and need no alignment.
     offset + 18
 }
 
-priv fn check_heap_width(values: Vec<keys.Value>) needs { Pglz } fails { Diagnostic, catalog.Error } {
+priv fn check_heap_width(values: [keys.Value]) needs { Pglz } fails { Diagnostic, catalog.Error } {
     let limit = 8160u64
     let with_bitmap = (23 + (values.len() + 7) / 8 + 7) / 8 * 8
     // A remaining inline datum takes at most 24 bytes plus 3 padding.
@@ -29,12 +29,18 @@ priv fn check_heap_width(values: Vec<keys.Value>) needs { Pglz } fails { Diagnos
     for value in values {
         match value {
             .Null => header = with_bitmap,
+            .Int4(_) => data = (data + 3) / 4 * 4 + 4,
             .Bigint(_) => data = (data + 7) / 8 * 8 + 8,
-            .Text(text) => data = heap_text_end(data, text)?,
+            .Text(text) => data = heap_varlena_end(data, std.bytes.of_str(text))?,
+            .Bytea(bytes) => data = heap_varlena_end(data, bytes)?,
             _ => fail catalog.Error.Invalid,
         }
     }
     if header + data > limit { fail Diagnostic { code: "54000" } }
+}
+
+priv fn tuple_varlena_end(offset: u64, size: u64) -> u64 {
+    if size <= 126 { offset + 1 + size } else { (offset + 3) / 4 * 4 + 4 + size }
 }
 
 priv const RETURNING_MAX_ALLOC: u64 = 0x3fff_ffff
@@ -47,11 +53,10 @@ priv fn check_returning_tuple(values: [keys.Value], sources: [u64]) fails { Diag
     for pos in sources {
         match values[pos] {
             .Null => bitmap = (sources.len() + 7) / 8,
+            .Int4(_) => data = (data + 3) / 4 * 4 + 4,
             .Bigint(_) => data = (data + 7) / 8 * 8 + 8,
-            .Text(text) => {
-                if text.len() <= 126 { data += 1 + text.len() }
-                else { data = (data + 3) / 4 * 4 + 4 + text.len() }
-            },
+            .Text(text) => data = tuple_varlena_end(data, text.len()),
+            .Bytea(bytes) => data = tuple_varlena_end(data, bytes.len()),
             _ => fail catalog.Error.Invalid,
         }
         if data > RETURNING_MAX_ALLOC { fail Diagnostic { code: "54000" } }
@@ -69,7 +74,9 @@ priv fn fits_data_row(fetch: Fetch, index: u64) -> bool fails { catalog.Error } 
     for i in 0..fetch.sources.len() {
         match fetch.data[index].values[fetch.sources[i]] {
             .Null => {},
+            .Bytea(bytes) => body += if result_format(fetch.formats, i) == 1 { bytes.len() } else { 2 + 2 * bytes.len() },
             .Text(text) => body += text.len(),
+            .Int4(n) => body += if result_format(fetch.formats, i) == 1 { 4 } else { std.text.i64_len(n.to_i64()) },
             .Bigint(n) => body += if result_format(fetch.formats, i) == 1 { 8 } else { std.text.i64_len(n) },
             _ => fail catalog.Error.Invalid,
         }

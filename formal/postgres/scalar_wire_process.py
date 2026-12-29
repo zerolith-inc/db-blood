@@ -1,0 +1,56 @@
+"""Compare scalar conversions and all UUID text/binary format combinations."""
+from pathlib import Path
+import runpy
+import sys
+
+probe = runpy.run_path(str(Path(__file__).parents[1] / "bytea_process.py"))
+response = runpy.run_path(str(Path(__file__).with_name("queries.py")))["response"]
+reference = []
+
+
+def exercise(conn):
+    observed = []
+    for sql in [
+        "SELECT -1.25::numeric(3,1), 1.25::numeric(3,1), round(-2.5::numeric), round(2.5::float8)",
+        "SELECT 0.1+0.2, 0.5-0.75, 2.0*1.25, 1.0/3, 10.0/2, 1.25%0.30, 1.500=1.5",
+        "SELECT 12345678901234567890.123456789*0.0001, 10::numeric(2,-1), ARRAY[1,2.5]",
+        "SELECT 'Infinity'::float8 < 'NaN'::float8, 'NaN'::numeric = 'NaN'::numeric",
+        "SELECT (1,NULL) = (1,NULL), (1,NULL) <> (2,NULL), (1,3) >= (1,4), 1=ALL('{}'::int[])",
+        """SELECT '{"zz":1,"a":1.2300,"zz":[null,2]}'::jsonb, '[0,null]'::jsonb->>1,
+                  '{"a":[1,2]}'::jsonb @> '{"a":1}'::jsonb, '[1,2]'::jsonb @> '2'::jsonb""",
+        """SELECT jsonb_set('{"x":[1]}'::jsonb,'{x,-1}','true'), '["a",1]'::jsonb ? '1',
+                  '{"k":[null]}'::jsonb #> '{k,0}', '{"k":[null]}'::jsonb #>> '{k,0}'""",
+        """SELECT * FROM jsonb_array_elements('[1,2,null,{"a":"b"}]'::jsonb)""",
+        "SELECT timestamp(0) '1999-12-31 23:59:59.5', time '24:00' - time '00:00'",
+        "SELECT date '2000-02-29'+1, timestamp '2024-01-31' + interval '2 months', "
+        "extract(epoch FROM timestamp '2024-03-01')",
+        "SELECT timestamp '2025-03-09 02:30' AT TIME ZONE 'America/New_York', "
+        "timestamp '2025-11-02 01:30' AT TIME ZONE 'America/New_York'",
+        "SELECT timestamptz '2024-01-01 00:00+00' AT TIME ZONE 'Asia/Tokyo'",
+        "SELECT 'bad'::uuid",
+        "SELECT length('🐈'), octet_length('🐈'), 'あ'::char(4), 'あ '::char(5)::text",
+        "SELECT 'あいう' LIKE '_い_', 'あいう' LIKE '%い%', 'Ay' ILIKE 'a_'",
+        "SELECT decode('0A 2B','hex'), encode('hello'::bytea,'hex')",
+    ]:
+        result = response(conn.pgconn.exec_(sql.encode()))
+        assert result.get("error") == ("22P02" if "bad" in sql else None)
+        observed.append(result)
+    for fmt in (0, 1):
+        for output in (0, 1):
+            data = bytes(range(16))
+            value = data if fmt else data.hex().encode()
+            result = conn.pgconn.exec_params(b"SELECT $1::uuid", [value], [2950], [fmt], output)
+            probe["check"]("UUID", b"SELECT 1", result.command_status)
+            observed.append((result.ftype(0), result.fsize(0), result.fformat(0), result.get_value(0, 0)))
+            doc = b'{"x":123456789012345678.0001,"a":false}'
+            result = conn.pgconn.exec_params(b"SELECT $1::jsonb", [b"\x01" + doc if fmt else doc], [3802], [fmt], output)
+            probe["check"]("JSONB", b"SELECT 1", result.command_status)
+            observed.append((result.ftype(0), result.fsize(0), result.fformat(0), result.get_value(0, 0)))
+    if not reference:
+        reference.extend(observed)
+    else:
+        probe["check"]("scalar wire formats", reference, observed)
+
+
+if __name__ == "__main__":
+    probe["run"](sys.argv[1], exercise, lambda _: None)

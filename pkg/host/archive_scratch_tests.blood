@@ -1,0 +1,102 @@
+namespace host
+
+@tag("live")
+test "quiescent archive rejects a mismatched database before reclaiming scratch" {
+    provide { std.sys.Host, runtime.LocalObjects, commit.Silent } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let source = tmp.join("source")?
+        let objects = tmp.join("objects")?
+        for dir in [source.clone(), objects.clone()] { std.sys.Fs.create_dir_mode(dir, 0o700)? }
+        let db = branches.Database.open(source, .Create, .{ bytes: [2; 16] })?
+        branches.Database.close(move db)
+        std.sys.Fs.create_dir_mode("$source/.archive-v2", 0o700)?
+        std.sys.Fs.write("$source/.archive-v2/current.v3", [42])?
+        assert (try { let _ = archive(source, objects, .{ bytes: [3; 16] }, .None)?; false } catch {
+            commit.Error.Corrupt => true, _ => ?
+        })
+        assert std.sys.Fs.read("$source/.archive-v2/current.v3")? == [42]
+        assert std.sys.Fs.list(objects)?.is_empty()
+    }
+}
+
+@tag("live")
+test "archive scratch checks every interrupted replay entry before upload and after transfer" {
+    provide { std.sys.Host, runtime.LocalObjects, commit.Silent } {
+        for late in [false, true] {
+            let tmp = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let source = tmp.join("source")?
+            let objects = tmp.join("objects")?
+            let database: types.DatabaseId = .{ bytes: [2; 16] }
+            for dir in [source.clone(), objects.clone()] { std.sys.Fs.create_dir_mode(dir, 0o700)? }
+            branches.Database.close(branches.Database.open(source, .Create, database)?)
+            let slot = "$source/.archive-v2"
+            let replay = "$slot/replay-${std.enc.hex_str(database.bytes)}"
+            for dir in [slot.clone(), replay.clone()] { std.sys.Fs.create_dir_mode(dir, 0o700)? }
+            let old = "$replay/wal"
+            let refused = if late {
+                provide { InsertLegacy(old) } {
+                    try { let _ = archive(source, objects, database, .None)?; false } catch {
+                        commit.Error.Corrupt => true, _ => ?
+                    }
+                }
+            } else {
+                std.sys.Fs.write(old, std.bytes.of_str("ZWL1"))?
+                try { let _ = archive(source, objects, database, .None)?; false } catch {
+                    commit.Error.Corrupt => true, _ => ?
+                }
+            }
+            assert refused
+            assert std.bytes.eq(std.sys.Fs.read(old)?, "ZWL1")
+            if !late { assert std.sys.Fs.list(objects)?.is_empty() }
+            assert selected(objects, database)?.is_none()
+            std.sys.Fs.remove(old)?
+            std.sys.Fs.write("$replay/.current.v3.blood-tmp-7-8", std.bytes.of_str("ZJM3"))?
+            assert archive(source, objects, database, .None)?.point.position == 0
+            assert !std.sys.Fs.exists(slot)?
+        }
+    }
+}
+
+priv layer InsertLegacy(path: str): commit.Events needs { std.sys.Fs } {
+    fn reached(stage: str) fails { std.sys.IoError } {
+        if stage == "uploaded" { std.sys.Fs.write(path, std.bytes.of_str("ZWL1"))? }
+    }
+}
+
+@tag("live")
+test "quiescent publication validates the live cut even without a replay directory" {
+    provide { std.sys.Host, runtime.LocalObjects, commit.Silent } {
+        for late in [false, true] {
+            let source = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move source)
+            let dest = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move dest)
+            let database: types.DatabaseId = .{ bytes: [2; 16] }
+            {
+                let db = branches.Database.open(source.path(), .Create, database)?
+                defer branches.Database.close(move db)
+                assert db.apply(1, .Write { branch: 0, changes: [.{ key: [1], value: .Some([2]) }] })? == 1
+            }
+            let slot = source.join(".archive-v2")?
+            let path = "$slot/log2-0/wal.v2"
+            for dir in [slot.clone(), "$slot/log2-0"] { std.sys.Fs.create_dir_mode(dir, 0o700)? }
+            let wal = std.sys.Fs.read(source.join("log2-0/wal.v2")?)?
+            std.sys.Fs.write(path, if late { wal.clone() } else { std.bytes.of_str("ZWL1") })?
+            let refused = provide { InsertLegacy(path) } {
+                try { let _ = archive(source.path(), dest.path(), database, .None)?; false } catch {
+                    commit.Error.Corrupt => true, _ => ?
+                }
+            }
+            assert refused
+            assert std.bytes.eq(std.sys.Fs.read(path)?, "ZWL1")
+            if !late { assert std.sys.Fs.list(dest.path())?.is_empty() }
+            assert selected(dest.path(), database)?.is_none()
+            assert !std.sys.Fs.exists(source.join("log2-0/lineage.v3")?)?
+            std.sys.Fs.write(path, wal)?
+            assert archive(source.path(), dest.path(), database, .None)?.point.position == 1
+            assert std.sys.Fs.read(path)? == wal
+        }
+    }
+}

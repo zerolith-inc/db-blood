@@ -8,7 +8,9 @@ priv fn check_wal(log: std.os.Fd) needs { std.sys.Fs } fails { Error, std.sys.Io
 
 // Validate lengths before allocating. Never search past an invalid frame.
 // Return the actual decoded bytes so checkpoint hashing needs no second read.
-priv fn read_frame(log: std.os.Fd, head: Head, remaining: u64) -> Option<(wal.Frame, Vec<u8>)>
+// Checkpoints and retired generations are always journals. Only a
+// standalone Store can recover general KV batches.
+priv fn read_frame(log: std.os.Fd, head: Head, remaining: u64, journal: bool = true) -> Option<(wal.Frame, Vec<u8>)>
     needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     let target = successor(head)?
     try {
@@ -18,6 +20,10 @@ priv fn read_frame(log: std.os.Fd, head: Head, remaining: u64) -> Option<(wal.Fr
             std.num.min(size, remaining) - wal.HEADER_SIZE)?
         bytes.append_copy(rest)
         let .Some(frame) = wal.decode(target, head.checksum, bytes)? else { return .None }
+        // A KV lookup can return the previous value when a frame lacks
+        // the journal key. Check the decoded changes themselves.
+        if journal && (frame.changes.len() != 1 || !frame.changes[0].key.is_empty() ||
+            frame.changes[0].value.is_none()) { fail Error.Corrupt }
         .Some((frame, bytes))
     } catch {
         wal.Error.Corrupt | wal.Error.InvalidBatch => fail Error.Corrupt,
@@ -28,7 +34,9 @@ priv fn read_frame(log: std.os.Fd, head: Head, remaining: u64) -> Option<(wal.Fr
 priv fn check_repair(store: Store, image: std.sys.Stat, required: Head, decoded: Head)
     needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     if store.selection is .Some(selection) {
-        check_namespace(selection, required.snapshot, image.changed.ns)?
+        if check_namespace(selection, required.snapshot, .None)? is .Some(proof) {
+            check_receipt_frames(proof, store.log, decoded.snapshot, decoded.end)?
+        }
     } else {
         check_log_names(store.root, required.snapshot.database, .Active(required.snapshot.branch))?
     }
@@ -36,16 +44,16 @@ priv fn check_repair(store: Store, image: std.sys.Stat, required: Head, decoded:
     if current.nlink != 1 || current.len != image.len || current.changed.ns != image.changed.ns ||
         load_head(store.path, required.snapshot)? != required { fail Error.Corrupt }
     if image.len > decoded.end &&
-        read_frame(store.log, decoded, image.len - decoded.end)?.is_some() { fail Error.Corrupt }
+        read_frame(store.log, decoded, image.len - decoded.end, store.selection.is_some())?.is_some() { fail Error.Corrupt }
     // A matching timestamp alone cannot authorize a destructive repair.
     if store.selection.is_none() || decoded != required || image.len != decoded.end {
-        let _ = verified_wal_digest(store.log, decoded)?
+        let _ = verified_wal_digest(store, decoded)?
     }
 }
 
 // The durable head is a floor. A complete frame can survive a crash
 // between writing the commit record and replacing the head.
-priv fn recover(mut store: Store)
+priv fn recover(mut store: Store, blocks: Vec<Vec<u8>>) -> Option<MemberImage>
     needs { std.sys.Fs, Events } fails { std.sys.IoError, Error } {
     let required = load_head(store.path, store.head.snapshot)?
     let image = std.sys.Fs.stat_fd(store.log)?
@@ -57,13 +65,24 @@ priv fn recover(mut store: Store)
     let pending: Vec<Vec<types.Change>> = []
     let matched = required == current
     while current.end < length {
-        let .Some((frame, _)) = read_frame(store.log, current, length - current.end)? else { break }
+        let .Some((frame, _)) = read_frame(store.log, current, length - current.end, store.selection.is_some())? else { break }
         current = Head { snapshot: successor(current)?, end: current.end + frame.size, checksum: frame.checksum }
         if required == current { matched = true }
         if !matched && current.end >= required.end { fail Error.Corrupt }
         pending.push(move frame.changes)
     }
     if !matched { fail Error.Corrupt }
+    let member: Option<MemberImage> = .None
+    if store.selection is .Some(selection) {
+        if selection.owner.member is .Some(id) {
+            let state = member_image(blocks, true)?
+            for changes in pending {
+                let .Some(event) = changes[0].value else { fail Error.Corrupt }
+                state.apply(id, event)?
+            }
+            member = .Some(move state)
+        }
+    }
     for i in 0..pending.len() {
         let changes = std.mem.replace(mut pending[i], [])
         store.index.apply(.{ value: i + 1 }, changes)
@@ -72,6 +91,9 @@ priv fn recover(mut store: Store)
     // Replay and synchronization may suspend. Neither tail repair nor head
     // advancement may overwrite a different image when recovery resumes.
     check_repair(store, image, required, current)?
+    // Only a fully checked recovery under the writer lock can reclaim
+    // stopped uploads. Free their space before syncing a replacement head.
+    if store.selection is .Some(selection) { discard_archive(selection.root, required.snapshot.database)? }
     if current.end != length {
         std.sys.Fs.truncate(store.log, current.end)?
     }
@@ -79,11 +101,16 @@ priv fn recover(mut store: Store)
     std.sys.Fs.sync(store.log, .Stable)?
     Events.reached("recovery_synced")?
     check_repair(store, repaired, required, current)?
+    if store.selection is .Some(selection) { discard_archive(selection.root, required.snapshot.database)? }
     if current != required { save_head(current, store.path)? }
     // Check the exact names we retire after any durable head replacement.
-    check_log_names(store.root, current.snapshot.database, .Active(current.snapshot.branch), true)?
+    let manifest: Option<[u8; 32]> = if store.selection is .Some(selection) {
+        .Some(std.crypto.sha256(selection.selector.view_of()))
+    } else { .None }
+    check_log_names(store.root, current.snapshot.database, .Active(current.snapshot.branch), manifest, true)?
     store.head = current
     store.changed = repaired.changed.ns
+    move member
 }
 
 @derive(Copy, Eq, Show)
@@ -95,13 +122,40 @@ pub fn Store.open(dir: str, mode: Mode, database: types.DatabaseId, branch: type
     -> Store needs { std.sys.Fs, Events } fails { std.sys.IoError, Error } {
     let store = open_log(dir, mode, database, branch)?
     errdefer Store.close(move store)
-    if mode == .Recover { recover(mut store)? }
+    if mode == .Recover {
+        check_standalone(store)?
+        let _ = recover(mut store, [])?
+    }
     move store
+}
+
+// A stopped member still owns its log. Resolve sibling names from the
+// locked directory so a caller alias cannot bypass the outer selector.
+priv fn check_standalone(store: Store) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let scope = store.head.snapshot
+    let parent = "${store.root}/.."
+    let generation = std.bytes.load_u64_le(scope.branch.bytes, 0)
+    let named = "$parent/log2-$generation"
+    if !std.sys.Fs.exists(named)? { return }
+    let dir = std.sys.Fs.lstat(named)?
+    let locked = std.sys.Fs.stat_fd(store.lock)?
+    if (try check_identity(dir, locked)) is .Err(_) { return }
+    let owner = Owner { database: scope.database, member: .None }
+    // Block zero can precede the first selector during creation.
+    let zero = "run2-$generation-0"
+    if std.sys.Fs.exists("$parent/$zero")? { check_run_name(parent, zero, owner, false)? }
+    if !std.sys.Fs.exists("$parent/current.v3")? { return }
+    let manifest = load_manifest(parent, scope.database)?
+    if manifest.generation != generation { fail Error.Corrupt }
+    for run in manifest.runs {
+        if run.id == 0 { check_run_name(parent, run_name(run), owner, true)? }
+    }
 }
 
 // Keep the log locked while the journal binds its selected generation
 // before recovery. A standalone store has no outer selection.
-priv fn open_log(dir: str, mode: Mode, database: types.DatabaseId, branch: types.BranchId)
+priv fn open_log(dir: str, mode: Mode, database: types.DatabaseId, branch: types.BranchId,
+                 manifest: Option<[u8; 32]> = .None)
     -> Store needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     let lock = std.sys.Fs.open(dir, .ReadNonBlockNoFollow)?
     errdefer std.sys.Fs.close_quiet(move lock)
@@ -110,14 +164,14 @@ priv fn open_log(dir: str, mode: Mode, database: types.DatabaseId, branch: types
     // sibling temp, rename and parent sync, relative to the still-open lock.
     // Virtual filesystems own their paths and have no kernel descriptors.
     let root = if std.sys.Fs.native_fd(lock).is_some() {
-        "/proc/self/fd/${lock.borrow().raw_fd()}/."
+        "/proc/thread-self/fd/${lock.borrow().raw_fd()}/."
     } else { dir.clone() }
     let fresh = mode == .Create
     if fresh {
         let names = std.sys.Fs.list_lossless(root)?
         if !names.entries.is_empty() || !names.invalid.is_empty() { fail Error.Invalid }
     } else {
-        check_log_names(root, database, .Active(branch))?
+        check_log_names(root, database, .Active(branch), manifest)?
     }
     let log = std.sys.Fs.open("$root/wal.v2", if fresh { .ReadWriteCreateNew } else { .ReadWriteNoFollow })?
     errdefer std.sys.Fs.close_quiet(move log)

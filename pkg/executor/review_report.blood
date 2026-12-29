@@ -1,0 +1,181 @@
+namespace executor
+
+// Values are the PostgreSQL mode names that the equivalent SQL acquires.
+@derive(Eq, std.Json)
+pub struct RequiredLock { table: str, mode: str }
+
+@derive(Eq, std.Json)
+pub struct ReviewColumn { name: str, r#type: str, constraint: str }
+
+@derive(Eq, std.Json)
+pub struct ReviewIndex { name: str, column: str }
+
+@derive(Eq, std.Json)
+pub struct ReviewSchema { primary_key: Option<str>, columns: Vec<ReviewColumn>, indexes: Vec<ReviewIndex> }
+
+// Before is the reviewed target. After is its private candidate.
+@derive(std.Json)
+pub struct SchemaChange { table: str, before: Option<ReviewSchema>, after: Option<ReviewSchema> }
+
+// Definitions beyond the column list, in the spelling of pg_get_constraintdef
+// and pg_get_indexdef where the local deparser supports the expression.
+@derive(std.Json)
+pub struct ConstraintChange { table: str, added: Vec<str>, removed: Vec<str> }
+
+// Rows on the target that the source never saw but that its deleted or
+// updated keys reach. The event selects ON DELETE or ON UPDATE.
+@derive(std.Json)
+pub struct ReferenceAction { constraint: str, table: str, event: str, action: str, rows: u64 }
+
+// Approval needs separate consent to move an existing sequence forward.
+@derive(std.Json)
+pub struct IdentityAdvance { table: str, column: str, from: u64, to: u64 }
+
+// A row conflict names its primary key. A relation conflict instead names
+// the colliding relation and shows the definitions that disagree. A
+// constraint violation names the constraint and its kind.
+@derive(Eq, std.Json)
+pub struct ReviewConflict {
+    reason: str, kind: str, table: str, key: Option<std.json.Value> = .None, relation: Option<str> = .None,
+    source: Option<ReviewSchema> = .None, target: Option<ReviewSchema> = .None,
+}
+
+priv fn describe(image: Image) -> ReviewSchema fails { catalog.Error } {
+    let out = ReviewSchema { primary_key: .None, columns: [], indexes: [] }
+    for field in image.table.columns {
+        if field.primary { out.primary_key = .Some(local_name(primary_index(image))) }
+        out.columns.push(.{ name: field.name.clone(), r#type: type_label(field)?, constraint: constraint_label(field) })
+    }
+    for item in image.indexes {
+        out.indexes.push(.{ name: local_name(item.index.name), column: image.table.columns[item.index.column].name.clone() })
+    }
+    out
+}
+
+priv fn column_list(table: catalog.Table, positions: [u64]) -> str {
+    let list = ""
+    for pos in positions { list = if list.is_empty() { identifier(table.columns[pos].name) } else { "$list, ${identifier(table.columns[pos].name)}" } }
+    list
+}
+
+// Unsupported deparsing keeps the parsed expression instead of hiding it.
+priv fn expression_text(table: catalog.Table, raw: str) -> str {
+    let bound: Option<Scalar> = try bind_expression(table, raw)
+    if bound is .Some(expr) && (try deparse_value(table, expr)) is .Ok(text) { return text }
+    raw.clone()
+}
+
+priv fn index_text(table: catalog.Table, idx: catalog.Index) -> str {
+    let positions: Vec<u64> = [idx.column]
+    for pos in idx.tail { positions.push(pos) }
+    let fields = column_list(table, positions)
+    if idx.lower { fields = "lower($fields)" }
+    if !idx.pattern.is_empty() { fields = "$fields ${idx.pattern}" }
+    let text = if idx.constraint_oid != 0 { "UNIQUE" } else if idx.unique { "UNIQUE INDEX" } else { "INDEX" }
+    if idx.nulls_equal { text = "$text NULLS NOT DISTINCT" }
+    text = "$text ($fields)"
+    if !idx.include.is_empty() { text = "$text INCLUDE (${column_list(table, idx.include)})" }
+    if !idx.predicate.is_empty() { text = "$text WHERE ${expression_text(table, idx.predicate)}" }
+    if idx.deferrable { text = "$text DEFERRABLE" }
+    if idx.deferred { text = "$text INITIALLY DEFERRED" }
+    "${identifier(local_name(idx.name))} $text"
+}
+
+priv fn plain_index(idx: catalog.Index) -> bool {
+    !idx.unique && !idx.lower && idx.tail.is_empty() && idx.include.is_empty() && idx.predicate.is_empty() && idx.pattern.is_empty()
+}
+
+priv fn definitions(image: Image) -> Vec<str> fails { catalog.Error } {
+    let table = image.table
+    let result: Vec<str> = []
+    if !table.view.is_empty() { result.push("VIEW OF ${display_name(table.view)}") }
+    if !table.primary_tail.is_empty() {
+        result.push("${identifier(local_name(primary_index(image)))} PRIMARY KEY (${column_list(table, catalog.primary_columns(table)?)})")
+    }
+    for field in table.columns {
+        let name = identifier(field.name)
+        if !field.default_expr.is_empty() { result.push("$name DEFAULT ${expression_text(table, field.default_expr)}") }
+        if !field.generated.is_empty() { result.push("$name GENERATED ALWAYS AS (${expression_text(table, field.generated)}) STORED") }
+        if !field.identity.is_empty() { result.push("$name GENERATED ${if field.identity == "a" { "ALWAYS" } else { "BY DEFAULT" }} AS IDENTITY") }
+        if !field.validated { result.push("$name NOT NULL NOT VALID") }
+    }
+    for rule in table.checks {
+        result.push("${identifier(rule.name)} CHECK (${expression_text(table, rule.raw)})${if rule.validated { "" } else { " NOT VALID" }}")
+    }
+    if table.reference is .Some(fk) { result.push("${identifier(fk.name)} ${reference_definition(table, fk)}") }
+    for item in image.indexes { if !plain_index(item.index) { result.push(index_text(table, item.index)) } }
+    result
+}
+
+priv fn record_constraints(mut p: Proposal, before: Vec<str>, image: Image) fails { catalog.Error } {
+    let after = definitions(image)?
+    let change = ConstraintChange { table: display_name(image.table.name), added: [], removed: [] }
+    for text in after { if !before.contains(text) { change.added.push(text.clone()) } }
+    for text in before { if !after.contains(text) { change.removed.push(text.clone()) } }
+    if !change.added.is_empty() || !change.removed.is_empty() { p.constraints.push(move change) }
+}
+
+priv fn block_review(mut p: Proposal, reason: str) {
+    p.status = "blocked"
+    p.warnings.push(reason.clone())
+}
+
+priv fn block_row(mut p: Proposal, table: catalog.Table, key: Vec<keys.Value>, kind: str) fails { catalog.Error } {
+    let fields: Vec<catalog.Field> = []
+    for pos in catalog.primary_columns(table)? { fields.push(table.columns[pos].clone()) }
+    block_review(mut p, "row_conflict")
+    p.clashes.push((table.name.clone(), key.clone()))
+    p.conflicts.push(.{ reason: "row_conflict", kind: kind.clone(), table: display_name(table.name), key: .Some(row_value(key, fields)?) })
+}
+
+// The source may have moved this key, or deleted it and created another.
+// Production rows still use it, and the two cases need different actions.
+priv fn block_move(mut p: Proposal, parent: catalog.Table, key: Vec<keys.Value>, child: str, fk: catalog.ForeignKey) fails { catalog.Error } {
+    let fields: Vec<catalog.Field> = []
+    for pos in catalog.primary_columns(parent)? { fields.push(parent.columns[pos].clone()) }
+    let conflict = ReviewConflict { reason: "ambiguous_key_change", kind: "key_update", table: display_name(child),
+        key: .Some(row_value(key, fields)?), relation: .Some(fk.name.clone()) }
+    if p.conflicts.contains(conflict) { return }
+    block_review(mut p, conflict.reason)
+    p.conflicts.push(move conflict)
+}
+
+priv fn block_constraint(mut p: Proposal, error: Diagnostic) {
+    let kind = match error.code {
+        "23001" => "restrict", "23503" => "foreign_key", "23505" => "unique", "23514" => "check", "23502" => "not_null", _ => "definition",
+    }
+    let relation = if error.constraint.is_empty() { error.column.clone() } else { local_name(error.constraint) }
+    // Reference errors already split the schema from the relation name.
+    let owner = if kind == "restrict" || kind == "foreign_key" { relation_name(error.schema, error.table) } else { error.table.clone() }
+    let label = display_name(owner)
+    let named: Option<str> = if relation.is_empty() { .None } else { .Some(relation) }
+    // The final validation meets the same dangling row again.
+    for item in p.conflicts { if item.reason == "constraint_violation" && item.table == label && item.relation == named { return } }
+    block_review(mut p, "constraint_violation")
+    p.conflicts.push(.{ reason: "constraint_violation", kind, table: label, relation: named })
+}
+
+priv fn block_relation(mut p: Proposal, reason: str, table: str,
+    move source: Option<ReviewSchema>, move target: Option<ReviewSchema>) {
+    block_review(mut p, reason)
+    p.conflicts.push(.{ reason: reason.clone(), kind: "definition", table: display_name(table), relation: .Some(display_name(table)), source, target })
+}
+
+priv fn require_lock(mut p: Proposal, table: str, mode: locks.Mode) {
+    let name = match mode {
+        .TableRowShare => "ROW SHARE",
+        .TableRowExclusive => "ROW EXCLUSIVE",
+        .TableShareRowExclusive => "SHARE ROW EXCLUSIVE",
+        .TableShare => "SHARE",
+        _ => "ACCESS EXCLUSIVE",
+    }
+    let label = display_name(table)
+    for item in p.locks { if item.table == label && item.mode == name { return } }
+    p.locks.push(.{ table: label, mode: name })
+}
+
+priv fn record_schema(mut p: Proposal, before: Option<ReviewSchema>, image: Image) fails { catalog.Error } {
+    let after = describe(image)?
+    if before == .Some(after.clone()) { return }
+    p.schema.push(.{ table: display_name(image.table.name), before: before.clone(), after: .Some(move after) })
+}

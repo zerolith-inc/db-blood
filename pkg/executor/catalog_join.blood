@@ -1,0 +1,236 @@
+namespace executor
+
+// Use a qualified local filter before forming a join. The complete WHERE
+// is still bound and evaluated in its original scope, including errors.
+// Never split OR, bind subqueries speculatively or move throwing casts.
+priv fn scan_terms(data: CatalogData, columns: [CatalogColumn], node: std.json.Value, mut tests: Scalar) {
+    if (try node.get("BoolExpr")) is .Ok(group) {
+        if (attribute(group, "boolop") ?? "") != "AND_EXPR" { return }
+        let .Ok(args) = try group.get("args") else { return }
+        for i in 0..args.len() {
+            if (try args.at(i)) is .Ok(arg) { scan_terms(data, columns, arg, mut tests) }
+        }
+        return
+    }
+    let .Ok(op) = try node.get("A_Expr") else { return }
+    let .Ok(names) = try { op.get("lexpr")?.get("ColumnRef")?.get("fields")? } else { return }
+    if names.len() < 2 { return }
+    let .Ok(rhs) = try op.get("rexpr") else { return }
+    if (try rhs.get("A_Const")) is .Err(_) && (try rhs.get("ParamRef")) is .Err(_) &&
+        (try rhs.get("TypeCast")) is .Err(_) && (try rhs.get("List")) is .Err(_) { return }
+    let bound: Option<Scalar> = try catalog_expr(data, columns, node)
+    if bound is .Some(term) && term.field.oid == 16 && catalog_ready(term, columns.len()) {
+        tests.args.push(move term)
+    }
+}
+
+// Only a top-level conjunct can be used to skip pairs. The bound slot
+// numbers identify the two inputs even in a self join or a nested join.
+priv fn join_equalities(expr: Scalar, split: u64, width: u64, mut pairs: Vec<(u64, u64)>) {
+    if expr.op is .And {
+        for arg in expr.args { join_equalities(arg, split, width, mut pairs) }
+    } else if expr.op is .Compare(op) && op == "=" &&
+        expr.args[0].op is .Input(a) && expr.args[1].op is .Input(b) {
+        let x = std.num.min(a, b)
+        let y = std.num.max(a, b)
+        if x < split && y >= split && y < width { pairs.push((x, y - split)) }
+    }
+}
+
+// Length framing makes the composite key unambiguous for text and
+// binary cells. A NULL in any component cannot satisfy the conjunction.
+// Equal values can have different texts, such as numerics of any scale.
+priv fn join_key(row: [Option<str>], columns: [CatalogColumn], pairs: [(u64, u64)], right: bool) -> Option<Vec<u8>> fails { Diagnostic } {
+    let key: Vec<u8> = []
+    for (a, b) in pairs {
+        let pos = if right { b } else { a }
+        let .Some(value) = ordered(columns[pos].field.oid, row[pos])? else { return .None }
+        key.push_u64_be(value.len())
+        key.push_str(value)
+    }
+    .Some(move key)
+}
+
+// Rebase a total expression only if all of its inputs belong to this
+// range. An ON condition must never filter the preserved side of a LEFT JOIN.
+priv fn local_slots(mut expr: Scalar, start: u64) -> bool {
+    if expr.op is .Input(pos) {
+        if pos < start { return false }
+        expr.op = .Input(pos - start)
+    }
+    for arg in mut expr.args { if !local_slots(mut arg, start) { return false } }
+    true
+}
+
+priv fn right_filter(expr: Scalar, split: u64, width: u64, mut tests: Scalar) {
+    if expr.op is .And {
+        for arg in expr.args { right_filter(arg, split, width, mut tests) }
+    } else if catalog_ready(expr, width) {
+        let local = expr.clone()
+        if local_slots(mut local, split) { tests.args.push(move local) }
+    }
+}
+
+priv fn catalog_join(data: CatalogData, left: CatalogRows, right: CatalogRows, on: Option<std.json.Value>,
+    outer: bool, where_terms: Option<Scalar> = .None, preserve_right: bool = false, using_pairs: Vec<(u64, u64)> = []) -> CatalogRows fails { NotFound, Diagnostic } {
+    let result = CatalogRows { columns: left.columns.clone() }
+    for col in right.columns { result.columns.push(col.clone()) }
+    let predicate: Option<Scalar> = .None
+    if on is .Some(expr) { predicate = .Some(catalog_truth(catalog_expr(data, result.columns, expr)?)?) }
+    // Explicit JOIN (including CROSS JOIN) exposes a joined row type.
+    // A comma list instead keeps each range's implicit system columns.
+    if where_terms.is_none() {
+        for col in mut result.columns { col.joined = true }
+    }
+    let split = left.columns.len()
+    let width = result.columns.len()
+    let tests = Scalar { field: .{ name: "?column?", oid: 16 }, op: .And }
+    let pairs = using_pairs.clone()
+    let terms = if predicate.is_some() { predicate.clone() } else { where_terms.clone() }
+    if terms is .Some(expr) {
+        join_equalities(expr, split, width, mut pairs)
+        right_filter(expr, split, width, mut tests)
+    }
+    // Equality uses the same canonical cell representation as catalog_test.
+    // Preserve duplicate matches and input order, and never index NULLs.
+    let matched_right: Set<u64> = Set.new()
+    let by_key: Map<Vec<u8>, Vec<u64>> = Map.new()
+    let all: Vec<u64> = []
+    for i in 0..right.rows.len() {
+        let row = right.rows[i]
+        if !tests.args.is_empty() && catalog_eval(data, right.columns, row, tests)? != .Some("t") { continue }
+        if !pairs.is_empty() {
+            let .Some(value) = join_key(row, right.columns, pairs, true)? else { continue }
+            let matches = by_key.remove(value) ?? []
+            matches.push(i)
+            by_key.insert(value.clone(), move matches)
+        } else { all.push(i) }
+    }
+    if pairs.is_empty() && !all.is_empty() && left.rows.len() > 100000 / all.len() { fail Diagnostic { code: "54000" } }
+    let remaining = 100000u64
+    for a in left.rows {
+        let matched = false
+        let matches = if !pairs.is_empty() {
+            if join_key(a, left.columns, pairs, false)? is .Some(value) { by_key.get_cloned(value) ?? [] } else { [] }
+        } else { all.clone() }
+        if matches.len() > remaining { fail Diagnostic { code: "54000" } }
+        remaining -= matches.len()
+        for i in matches {
+            let row = a.clone()
+            for x in right.rows[i] { row.push(x.clone()) }
+            if predicate is .Some(expr) && catalog_eval(data, result.columns, row, expr)? != .Some("t") { continue }
+            result.rows.push(move row)
+            if preserve_right { let _ = matched_right.insert(i) }
+            matched = true
+        }
+        if outer && !matched {
+            let row = a.clone()
+            for _ in right.columns { row.push(.None) }
+            result.rows.push(move row)
+        }
+    }
+    if preserve_right {
+        for i in 0..right.rows.len() {
+            if matched_right.contains(i) { continue }
+            let row: Vec<Option<str>> = []
+            for _ in left.columns { row.push(.None) }
+            for cell in right.rows[i] { row.push(cell.clone()) }
+            result.rows.push(move row)
+        }
+    }
+    result
+}
+
+priv fn using_column(columns: [CatalogColumn], name: str) -> u64 fails { Diagnostic } {
+    let slot: Option<u64> = .None
+    for i in 0..columns.len {
+        if columns[i].qualified_only || columns[i].field.name != name { continue }
+        if slot.is_some() { fail Diagnostic { code: "42702" } }
+        slot = .Some(i)
+    }
+    slot ?? fail Diagnostic { code: "42703" }
+}
+
+// USING exposes merged keys first, while each original qualified key
+// remains accessible and retains its own null extension.
+priv fn using_join(data: CatalogData, left: CatalogRows, right: CatalogRows, names: std.json.Value,
+    keep_left: bool, keep_right: bool) -> CatalogRows fails { NotFound, Diagnostic } {
+    let pairs: Vec<(u64, u64)> = []
+    let result = CatalogRows {}
+    for i in 0..names.len() {
+        let name = attribute(names.at(i)?.get("String")?, "sval")?
+        let a = using_column(left.columns, name)?
+        let b = using_column(right.columns, name)?
+        if left.columns[a].field.oid != right.columns[b].field.oid { fail NotFound {} }
+        for (prior, _) in pairs { if prior == a { fail Diagnostic { code: "42701" } } }
+        pairs.push((a, b))
+        let field = if keep_right { right.columns[b].field.clone() } else { left.columns[a].field.clone() }
+        if keep_left && keep_right { field.table_oid = 0; field.number = 0 }
+        result.columns.push(.{ field })
+    }
+    let joined = catalog_join(data, left, right, .None, keep_left, .None, keep_right, pairs)?
+    for (a, b) in pairs {
+        joined.columns[a].qualified_only = true
+        joined.columns[left.columns.len()+b].qualified_only = true
+    }
+    for col in move joined.columns { result.columns.push(move col) }
+    for row in move joined.rows {
+        let values: Vec<Option<str>> = []
+        for (a, b) in pairs {
+            values.push(if row[a].is_some() { row[a].clone() } else { row[left.columns.len()+b].clone() })
+        }
+        for value in move row { values.push(move value) }
+        result.rows.push(move values)
+    }
+    result
+}
+
+// Bind the correlated result even for an empty left input. RIGHT and FULL
+// joins may use LATERAL syntax, but cannot reference the left input.
+priv fn lateral_select(data: CatalogData, move left: CatalogRows, derived: std.json.Value, condition: Option<std.json.Value>,
+    keep_left: bool, keep_right: bool, mut aliases: Set<str>) -> CatalogRows fails { NotFound, Diagnostic } {
+    parser.value_fields(derived, ["subquery", "alias", "lateral"])?
+    let spec = derived.get("alias")?
+    let alias = attribute(spec, "aliasname")?
+    if !aliases.insert(alias.clone()) { fail Diagnostic { code: "42712" } }
+    let query = derived.get("subquery")?.get("SelectStmt")?
+    let bound = catalog_nested(data, query, left.columns, [])?
+    if (try spec.get("colnames")) is .Ok(names) { rename_columns(mut bound, names)? }
+    for col in mut bound.columns { col.alias = alias.clone() }
+    if keep_right {
+        for expr in bound.bindings {
+            if lateral_reference(expr) is .Some(position) { fail Diagnostic { code: "42P10", position } }
+        }
+        let right = catalog_select(data, query, [], [], true)?
+        right.columns = bound.columns.clone()
+        return catalog_join(data, left, right, condition, keep_left, .None, true)?
+    }
+    let result = CatalogRows { columns: left.columns.clone() }
+    for col in bound.columns { result.columns.push(col.clone()) }
+    let filter: Option<Scalar> = .None
+    if condition is .Some(qualifier) { filter = .Some(catalog_truth(catalog_expr(data, result.columns, qualifier)?)?) }
+    for row in left.rows {
+        let output = catalog_nested(data, query, left.columns, row)?
+        let found = false
+        for suffix in output.rows {
+            let tuple = row.clone()
+            for value in suffix { tuple.push(value.clone()) }
+            if filter is .Some(qualifier) && catalog_eval(data, result.columns, tuple, qualifier)? != .Some("t") { continue }
+            found = true
+            result.rows.push(move tuple)
+            if result.rows.len() > 100000 { fail Diagnostic { code: "54000" } }
+        }
+        if !found && keep_left {
+            let tuple = row.clone()
+            for _ in bound.columns { tuple.push(.None) }
+            result.rows.push(move tuple)
+        }
+    }
+    result
+}
+
+priv fn lateral_reference(expr: Scalar) -> Option<i32> {
+    if expr.op is .Input(_) && expr.level > 0 { return .Some(expr.position) }
+    for arg in expr.args { if lateral_reference(arg) is .Some(pos) { return .Some(pos) } }
+    .None
+}

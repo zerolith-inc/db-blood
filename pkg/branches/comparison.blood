@@ -2,7 +2,7 @@ namespace branches
 
 // Reader IDs on the same open database, even when all three cuts coincide.
 @derive(Copy, Eq, Show)
-pub struct Comparison { priv instance: u64, priv first: u64, base: u64, left: u64, right: u64 }
+pub struct Comparison { priv instance: u64, priv first: u64, base: u64, left: u64, right: u64, priv extra: u64 = 0 }
 
 priv fn view_scope(c: Catalog, view: View) -> u64 fails { Error } {
     match view {
@@ -11,23 +11,41 @@ priv fn view_scope(c: Catalog, view: View) -> u64 fails { Error } {
     }
 }
 
-pub fn Database.compare(mut db: Database, now: u64, left: View, right: View) -> Comparison
+// A diff starts at the fork. A review also counts approved source versions as
+// common history. Its base is then the newest of the latest common views.
+pub fn Database.compare(mut db: Database, now: u64, left: View, right: View, reviewed: bool = false) -> Comparison
     needs { std.sys.Fs, commit.Events } fails { Error } {
-    db.observe(now)?
+    observe_views(mut db, now, [left, right])?
+    if view_lineage(db.catalog, left) != view_lineage(db.catalog, right) { fail Error.Conflict }
     if view_scope(db.catalog, left)? != view_scope(db.catalog, right)? { fail Error.Conflict }
-    let a = selected(mut db, now, left)?
-    let b = selected(mut db, now, right)?
+    let a = selected(db, now, left)?
+    let b = selected(db, now, right)?
     let base = common_base(db.catalog, a, b)
+    let extra: Vec<u64> = []
+    if reviewed {
+        let c = db.catalog
+        let ends = [Position { branch: c.nodes[node_index(c, a)].branch, cut: a }, .{ branch: c.nodes[node_index(c, b)].branch, cut: b }]
+        let joins = merges(c)
+        let common = latest_common(c, joins, known(c, joins, [ends[0]]), known(c, joins, [ends[1]]))
+        if common.is_empty() { fail Error.Conflict }
+        base = common[common.len() - 1].cut
+        for item in close_common(c, joins, common) {
+            let i = node_index(c, item.at.cut)
+            if i == c.nodes.len() || c.nodes[i].id != item.at.cut { fail Error.Conflict }
+            if item.at.cut != base { extra.push(item.at.cut) }
+        }
+    }
 
-    // Reserve all three IDs before publishing any pin. A retired ancestor
+    // Reserve all IDs before publishing any pin. A retired ancestor
     // is reachable through the endpoints, even when it cannot be opened by name.
     let id = db.next_reader
-    if id > std.u64.MAX - 3 { fail .Unavailable }
-    let readers = Comparison { instance: db.instance, first: id, base: id, left: id + 1, right: id + 2 }
-    db.next_reader += 3
+    if id > std.u64.MAX - 3 - extra.len() { fail .Unavailable }
+    let readers = Comparison { instance: db.instance, first: id, base: id, left: id + 1, right: id + 2, extra: extra.len() }
+    db.next_reader += 3 + extra.len()
     db.catalog.readers.push(.{ id: readers.base, name: [], cut: base })
     db.catalog.readers.push(.{ id: readers.left, name: [], cut: a })
     db.catalog.readers.push(.{ id: readers.right, name: [], cut: b })
+    for i in 0..extra.len() { db.catalog.readers.push(.{ id: id + 3 + i, name: [], cut: extra[i] }) }
     readers
 }
 
@@ -43,8 +61,26 @@ pub fn Database.finish_comparison(mut db: Database, readers: Comparison) fails {
     // As with finish, allow cleanup after a journal failure. Release every
     // remaining reader before reporting that one was already closed.
     let before = db.catalog.readers.len()
-    db.catalog.readers.retain { root =>
-        root.id != readers.base && root.id != readers.left && root.id != readers.right
+    let count = 3 + readers.extra
+    db.catalog.readers.retain { root => root.id < readers.first || root.id - readers.first >= count }
+    if before - db.catalog.readers.len() != count { fail .Invalid }
+}
+
+// Latest common views of two sets of readers from one review, oldest first.
+pub fn Database.common_views(db: Database, readers: Comparison, left: Vec<u64>, right: Vec<u64>) -> Vec<u64> fails { Error } {
+    db.check_comparison(readers)?
+    let joins = merges(db.catalog)
+    let sides: Vec<Map<u64, u64>> = []
+    for side in [left.clone(), right.clone()] {
+        let views: Vec<Position> = []
+        for reader in side { views.push(db.position(reader)?) }
+        sides.push(known(db.catalog, joins, views))
     }
-    if before - db.catalog.readers.len() != 3 { fail .Invalid }
+    let result: Vec<u64> = []
+    for at in latest_common(db.catalog, joins, sides[0], sides[1]) {
+        // The endpoints can coincide with a base. Any of the pins will do.
+        let id = for i in 0..3 + readers.extra { if db.cut(readers.first + i)? == at.cut { break readers.first + i } } else { fail .Invalid }
+        result.push(id)
+    }
+    result
 }

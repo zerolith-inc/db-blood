@@ -1,0 +1,498 @@
+namespace executor
+
+// Replay the same fork and visible SQL observations as PostgreSQL 18.7.
+// Extra reservations leave both allocation marks above the visible maxima.
+@tag("live")
+test "portable SQL view survives release and removal of all source files" {
+    provide { std.sys.Host, commit.Silent, parser.PgQuery, Pglz } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("portable")?
+        let input = std.text.from_utf8(std.sys.Fs.read("formal/postgres/direct_sql.jsonl")?)?
+        let cases = input.split("\n")
+        let source = ""
+        let digest: [u8; 32] = [0; 32]
+        {
+            let src = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move src)
+            source = src.join("source")?
+            std.sys.Fs.create_dir(source)?
+            {
+                let db = branches.Database.open(source, .Create, .{ bytes: [2; 16] })?
+                defer branches.Database.close(move db)
+                let _ = db.apply(1, .Write { branch: 0, changes: [
+                    .{ key: [99], value: .Some(std.bytes.of_str("private marker")) },
+                ] })?
+            }
+            let e = open_engine(source, .Recover)?
+            defer transactions.Engine.close(move e)
+            let parent = Session.new(0)
+            for i in 0..5 { let _ = replay(mut e, mut parent, 2, std.json.Value.parse(cases[i])?)? }
+            let a = branches.Actor { principal: "source operator" }
+            let seed = e.version()?
+            let child = e.request(3, a, "source request", .Template { branch: 0, version: seed, name: "customer" })?
+            let trial = Session.authorized(child.version, a)
+            for i in 5..11 { let _ = replay(mut e, mut trial, 4, std.json.Value.parse(cases[i])?)? }
+            for i in 11..14 { let _ = replay(mut e, mut parent, 5, std.json.Value.parse(cases[i])?)? }
+            diff_query(mut e, mut trial, 6, "INSERT INTO items VALUES (3,'removed'); DELETE FROM items WHERE id=3")?
+            diff_query(mut e, mut trial, 7, "BEGIN; CREATE TABLE discarded(k bigint); ROLLBACK")?
+            let version = e.version()?
+            diff_query(mut e, mut trial, 8, "UPDATE items SET label='later'; CREATE TABLE later_table(k bigint)")?
+            let view = branches.View.Branch { id: child.version, at: .Version(version) }
+            let (access, cut) = e.history(9, view)?
+            assert cut == version
+            defer e.finish_history(access)?
+            diff_query(mut e, mut trial, 10, "DROP INDEX items_label; DELETE FROM items")?
+            let _ = e.manage(90000, .Checkpoint)?
+            assert (try e.history(90000, view)) is .Err(branches.Error.Invalid)
+            let tx = e.begin_history(access, 90000)?
+            e.start_at(tx, 90000)?
+            assert e.get(tx, [99])? == .Some(std.bytes.of_str("private marker"))
+            let .Some(owner) = e.get(tx, catalog.relation_oid("items")?)? else { fail NotFound {} }
+            let .Some(heap) = e.get(tx, catalog.counter(std.bytes.load_u32_be(owner, 0)))? else { fail NotFound {} }
+            let .Some(oids) = e.get(tx, catalog.oid_counter())? else { fail NotFound {} }
+            assert std.bytes.load_u64_be(heap, 0) == 3 && std.bytes.load_u64_be(oids, 0) == 7
+            assert e.get(tx, catalog.heap("items", 3)?)?.is_none()
+            e.abort(tx)?
+
+            let bytes = export_view(mut e, 90000, access)?
+            assert bytes == portable_fixture("valid")?
+            digest = std.crypto.sha256(bytes)
+            e.check_history(access, 90000)?
+            std.sys.Fs.write(path, bytes)?
+        }
+        assert !std.sys.Fs.exists(source)?
+        let dest = tmp.join("dest")?
+        std.sys.Fs.create_dir(dest)?
+        let artifact = std.sys.Fs.read(path)?
+        {
+            let db = branches.Database.open(dest, .Create, .{ bytes: [3; 16] })?
+            defer branches.Database.close(move db)
+            let damaged = artifact.clone()
+            damaged[7] ^= 1
+            assert try { let _ = import_trusted(mut db, 1, artifact, [0; 32])?; false } catch { catalog.Error.Corrupt => true, _ => ? }
+            assert try {
+                let _ = import_trusted(mut db, 1, damaged, std.crypto.sha256(damaged))?
+                false
+            } catch { catalog.Error.Corrupt => true, _ => ? }
+            for fault in ["version", "oid", "overflow", "alias", "constraint", "sequence", "column", "heap", "duplicate", "null", "trailing", "missing"] {
+                let invalid = portable_fixture(fault)?
+                assert try {
+                    let _ = import_trusted(mut db, 1, invalid, std.crypto.sha256(invalid))?
+                    false
+                } catch { catalog.Error.Corrupt => true, _ => ? }
+                assert db.version()? == 0
+            }
+            let _ = import_trusted(mut db, 1, artifact, digest)?
+            assert db.version()? == 1
+            assert try { let _ = import_trusted(mut db, 2, artifact, digest)?; false } catch { branches.Error.Invalid => true, _ => ? }
+        }
+        {
+            let db = branches.Database.open(dest, .Recover, .{ bytes: [3; 16] })?
+            defer branches.Database.close(move db)
+            assert db.heads()?.len() == 1 && db.heads()?[0].protected && db.pins()?.is_empty()
+            assert db.receipt("source operator", "source request")?.is_none()
+            assert db.latest(0, [99])?.is_none()
+            assert db.latest(0, catalog.table_key("later_table")?)?.is_none()
+        }
+        let e = transactions.Engine.new(branches.Database.open(dest, .Recover, .{ bytes: [3; 16] })?)
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        // Visible and absent postings, then duplicate-key and NULL errors
+        // in transactions, including failed reads and rollback.
+        for i in 19..24 { let _ = replay(mut e, mut s, 3, std.json.Value.parse(cases[i])?)? }
+        for i in 39..53 { let _ = replay(mut e, mut s, 4, std.json.Value.parse(cases[i])?)? }
+        diff_query(mut e, mut s, 5, "INSERT INTO items VALUES (4,'safe'); CREATE TABLE fresh(k bigint)")?
+        let tx = e.begin(0, .ReadCommitted, true)?
+        e.start(tx, 6)?
+        let .Some(oid) = e.get(tx, catalog.relation_oid("fresh")?)? else { fail NotFound {} }
+        assert std.bytes.load_u32_be(oid, 0) == 16391
+        assert e.get(tx, catalog.primary("items", .Bigint, .Bigint(4))?)? == .Some(catalog.heap("items", 4)?)
+        e.abort(tx)?
+    }
+}
+
+// Independent ZPV2 fixture. Exact bytes also exclude non-SQL keys, private
+// history, other branches, raw postings, actor identities and receipts.
+priv fn push_empty_metadata(mut out: Vec<u8>) {
+    for _ in 0..4 { out.push_u64_be(0) } // No schemas, domains, row policies or sequences.
+}
+
+priv fn portable_fixture(fault: str) -> Vec<u8> fails { catalog.Error } {
+    let table = catalog.Table { name: "items", indexes: [], columns: [
+        .{ name: "id", kind: .Bigint, primary: true, required: true, not_null_oid: 16386, primary_oid: 16388 },
+        .{ name: "label", kind: .TextC, required: true, not_null_oid: if fault == "constraint" { 16385 } else { 16387 } },
+        .{ name: "child_only", kind: .TextC },
+    ] }
+    let out = std.bytes.of_str(if fault == "version" { "ZPV1" } else { "ZPV2" })
+    out.push_u64_be(if fault == "oid" { 2 } else if fault == "overflow" { 4294967296u64 } else { 7 })
+    push_empty_metadata(mut out)
+    out.push_u64_be(1)
+    let schema = catalog.encode(table)?
+    out.push_u64_be(schema.len())
+    out.push_bytes(schema)
+    out.push_u32_be(16384)
+    out.push_u64_be(10)
+    out.push_str("items_pkey")
+    out.push_u32_be(if fault == "alias" { 16384 } else { 16385 })
+    out.push_u64_be(1)
+    out.push_u64_be(11)
+    out.push_str("items_label")
+    out.push_u32_be(16389)
+    out.push_u64_be(8)
+    out.push_u64_be(if fault == "column" { 3 } else { 1 })
+    out.push_u64_be(if fault == "heap" { 1 } else { 3 })
+    out.push_u64_be(if fault == "sequence" { 1 } else { 0 })
+    out.push_u64_be(if fault == "duplicate" { 2 } else { 1 })
+    let label = keys.Value.Text("child")
+    if fault == "null" { label = .Null }
+    let row = catalog.encode_row(table, [.Bigint(2), label, .Null])?
+    if fault != "missing" {
+        for id in 2u64..(if fault == "duplicate" { 4u64 } else { 3u64 }) {
+            out.push_u64_be(id)
+            out.push_u64_be(row.len())
+            out.push_bytes(row)
+        }
+    }
+    if fault == "trailing" { out.push(0) }
+    let checksum = std.crypto.sha256(out.view_of())
+    out.push_bytes(checksum)
+    out
+}
+
+@tag("live")
+test "portable SQL empty image consumes the staging database exactly once" {
+    provide { std.sys.Host, commit.Silent, Pglz } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let source = tmp.join("empty")?
+        let dest = tmp.join("dest")?
+        std.sys.Fs.create_dir(source)?
+        std.sys.Fs.create_dir(dest)?
+        let e = open_engine(source, .Create)?
+        defer transactions.Engine.close(move e)
+        let (access, _) = e.history(1, .Branch { id: 0, at: .Head })?
+        let bytes = export_view(mut e, 1, access)?
+        e.finish_history(access)?
+        assert try { let _ = export_view(mut e, 1, access)?; false } catch { branches.Error.Invalid => true, _ => ? }
+        let db = branches.Database.open(dest, .Create, .{ bytes: [3; 16] })?
+        defer branches.Database.close(move db)
+        let _ = import_trusted(mut db, 1, bytes, std.crypto.sha256(bytes))?
+        assert try { let _ = import_trusted(mut db, 2, bytes, std.crypto.sha256(bytes))?; false } catch { branches.Error.Invalid => true, _ => ? }
+    }
+}
+
+@tag("native")
+test "portable SQL rebuilds duplicate and NULL postings and preserves a generated primary name" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.create_dir("source")?
+        std.sys.Fs.create_dir("dest")?
+        let e = open_engine("source", .Create)?
+        defer transactions.Engine.close(move e)
+        let session = Session.new(0)
+        diff_query(mut e, mut session, 1, """
+            CREATE TABLE t_pkey(k text);
+            INSERT INTO t_pkey VALUES ('a'),('a'),(NULL);
+            ALTER TABLE t_pkey ADD v bigint;
+            CREATE INDEX ix ON t_pkey(k);
+            CREATE TABLE t(k text PRIMARY KEY);
+            INSERT INTO t VALUES ('saved')
+            """)?
+        let (access, _) = e.history(2, .Branch { id: 0, at: .Head })?
+        defer e.finish_history(access)?
+        let bytes = export_view(mut e, 2, access)?
+        let db = branches.Database.open("dest", .Create, .{ bytes: [3; 16] })?
+        defer branches.Database.close(move db)
+        let _ = import_trusted(mut db, 3, bytes, std.crypto.sha256(bytes))?
+        assert db.latest(0, catalog.primary_name("t")?)? == .Some(std.bytes.of_str("t_pkey1"))
+        let reader = db.acquire(4, .Branch { id: 0, at: .Head })?
+        defer db.finish(reader)?
+        let all = catalog.postings("t_pkey", "ix", .TextC)?
+        assert db.scan(reader, all.lower, all.upper)?.len() == 3
+        for i in 1u64..4 {
+            let value = if i == 3 { keys.Value.Null } else { keys.Value.Text("a") }
+            let heap = catalog.heap("t_pkey", i)?
+            assert db.get(reader, catalog.index("t_pkey", "ix", .TextC, value, i)?)? == .Some(heap.clone())
+        }
+    }
+}
+
+@tag("native")
+test "portable SQL refuses an index reservation with a missing definition" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.create_dir("source")?
+        {
+            let e = open_engine("source", .Create)?
+            defer transactions.Engine.close(move e)
+            let s = Session.new(0)
+            diff_query(mut e, mut s, 1, "CREATE TABLE t(k bigint); CREATE INDEX ix ON t(k)")?
+        }
+        {
+            let db = branches.Database.open("source", .Recover, .{ bytes: [2; 16] })?
+            defer branches.Database.close(move db)
+            let _ = db.apply(2, .Write { branch: 0, changes: [
+                .{ key: catalog.definition("t", "ix")?, value: .None },
+            ] })?
+        }
+        let e = open_engine("source", .Recover)?
+        defer transactions.Engine.close(move e)
+        let (access, _) = e.history(3, .Branch { id: 0, at: .Head })?
+        defer e.finish_history(access)?
+        assert try { let _ = export_view(mut e, 3, access)?; false } catch { catalog.Error.Corrupt => true, _ => ? }
+        // Masking replaces the rows but must not vouch for its own index count.
+        let rules = Policy { columns: [.{ table_id: 16384, column_id: 1, r#type: "bigint", action: "keep" }] }
+        let masked = try {
+            let _ = e.read_history(3, access) { db, reader => mask_image(db, reader, rules)? }?
+            true
+        } catch { catalog.Error.Corrupt => false, _ => ? }
+        assert !masked
+    }
+}
+
+// PostgreSQL 18.7 reads the old 8160-byte tuple with a trailing NULL.
+// Writing the same logical values with a NULL bitmap needs 8288 bytes.
+@tag("native")
+test "portable SQL preserves a full width tuple across ADD COLUMN and reopen" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.create_dir("source")?
+        std.sys.Fs.create_dir("dest")?
+        let vals = "1${std.text.repeat(",1", 1016)}"
+        let bytes: Vec<u8> = []
+        {
+            let e = open_engine("source", .Create)?
+            defer transactions.Engine.close(move e)
+            let s = Session.new(0)
+            let cols = bigint_columns(1017)
+            diff_query(mut e, mut s, 1, "CREATE TABLE fit($cols PRIMARY KEY); INSERT INTO fit VALUES ($vals)")?
+            diff_query(mut e, mut s, 2, "ALTER TABLE fit ADD extra bigint; CREATE INDEX ix ON fit(extra)")?
+            let (access, _) = e.history(3, .Branch { id: 0, at: .Head })?
+            defer e.finish_history(access)?
+            bytes = export_view(mut e, 3, access)?
+        }
+        {
+            let db = branches.Database.open("dest", .Create, .{ bytes: [3; 16] })?
+            defer branches.Database.close(move db)
+            let _ = import_trusted(mut db, 4, bytes, std.crypto.sha256(bytes))?
+        }
+        let e = transactions.Engine.new(branches.Database.open("dest", .Recover, .{ bytes: [3; 16] })?)
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let tx = e.begin(0, .ReadCommitted, true)?
+        e.start(tx, 5)?
+        let posting = catalog.index("fit", "ix", .Bigint, .Null, 1)?
+        assert e.get(tx, posting)? == .Some(catalog.heap("fit", 1)?)
+        e.abort(tx)?
+        let before = s.query(mut e, 5, "SELECT * FROM fit")?
+        let .Rows { rows, .. } = before.results[0] else { fail NotFound {} }
+        assert rows.len() == 1 && rows[0].len() == 1018 && rows[0][1017].is_none()
+        for i in 0..1017 { assert rows[0][i] == .Some("1") }
+        for sql in ["INSERT INTO fit VALUES ($vals,NULL)", "UPDATE fit SET extra=1"] {
+            assert s.query(mut e, 6, sql)?.results == [.Failure(.{ code: "54000" })]
+        }
+        assert s.query(mut e, 7, "INSERT INTO fit VALUES (NULL)")?.results == [.Failure(.{ code: "23502", schema: "public", table: "fit", column: "k1016" })]
+        let nulls = std.text.repeat("NULL,", 1016)
+        assert s.query(mut e, 8, "INSERT INTO fit VALUES (${nulls}1)")?.results == [.Failure(.{ code: "23505", schema: "public", table: "fit", constraint: "fit_pkey" })]
+        assert s.query(mut e, 9, "SELECT * FROM fit")? == before
+    }
+}
+
+@tag("native")
+test "portable SQL verifies stored width and arity and rejects omitted required values" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, Pglz } {
+        std.sys.Fs.create_dir("dest")?
+        let db = branches.Database.open("dest", .Create, .{ bytes: [3; 16] })?
+        defer branches.Database.close(move db)
+        let table = catalog.Table { name: "fit", columns: [], indexes: [] }
+        let values: Vec<keys.Value> = []
+        for i in 0..1017 {
+            table.columns.push(.{ name: "k$i", kind: .Bigint })
+            values.push(.Bigint(1))
+        }
+        let stored = catalog.encode_row(table, values)?
+        let shorter = catalog.encode(.{ name: "fit", columns: table.columns[..1016].to_vec(), indexes: [] })?
+        table.columns.push(.{ name: "extra", kind: .Bigint })
+        values.push(.Null)
+        let expanded = catalog.encode_row(table, values)?
+        let schema = catalog.encode(table)?
+        table.columns[1017].required = true
+        for invalid in [
+            portable_tuple(schema, expanded), // The physical NULL bitmap exceeds the width limit.
+            portable_tuple(shorter, stored), // The stored arity exceeds the table's.
+            portable_tuple(catalog.encode(table)?, stored), // The missing column is required.
+        ] {
+            assert try {
+                let _ = import_trusted(mut db, 1, invalid, std.crypto.sha256(invalid))?
+                false
+            } catch { catalog.Error.Corrupt => true, _ => ? }
+            assert db.version()? == 0
+        }
+        let valid = portable_tuple(schema, stored)
+        let _ = import_trusted(mut db, 1, valid, std.crypto.sha256(valid))?
+        assert db.latest(0, catalog.heap("fit", 1)?)? == .Some(stored)
+    }
+}
+
+priv fn portable_tuple(schema: [u8], row: [u8]) -> Vec<u8> {
+    let out = std.bytes.of_str("ZPV2")
+    out.push_u64_be(1) // One allocated OID.
+    push_empty_metadata(mut out)
+    out.push_u64_be(1) // One table.
+    out.push_u64_be(schema.len())
+    out.push_bytes(schema)
+    out.push_u32_be(16384)
+    out.push_u64_be(0) // No indexes.
+    out.push_u64_be(1) // High locator.
+    out.push_u64_be(0) // No sequence.
+    out.push_u64_be(1) // Row count.
+    out.push_u64_be(1) // Locator.
+    out.push_u64_be(row.len())
+    out.push_bytes(row)
+    let checksum = std.crypto.sha256(out.view_of())
+    out.push_bytes(checksum)
+    out
+}
+
+priv fn masked_fixture(policy: Vec<u8>) -> Vec<u8> fails { catalog.Error } {
+    let plain = portable_fixture("valid")?
+    let out = std.bytes.of_str("ZPM2")
+    out.push_u64_be(policy.len())
+    out.push_bytes(policy)
+    out.push_bytes(plain[4..plain.len() - 32])
+    let checksum = std.crypto.sha256(out.view_of())
+    out.push_bytes(checksum)
+    out
+}
+
+// Install, fork, checkpoint and export again. The policy must survive each
+// step byte for byte, even from the empty version before the import.
+@tag("live")
+test "portable SQL keeps the mask policy across independent imports" {
+    provide { std.sys.Host, commit.Silent, parser.PgQuery, Pglz } {
+        for label in [Option<str>.None, .Some(""), .Some("顧客 v2")] {
+            let tmp = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let policy = branches.MaskPolicy { revision: std.enc.hex_str(std.crypto.sha256(std.bytes.of_str("rules"))), label: label.clone() }
+            let encoded = policy.encode()?
+            assert branches.MaskPolicy.decode(encoded) == .Some(policy.clone())
+            let image = masked_fixture(encoded)?
+            for i in 0..2u64 {
+                let path = tmp.join("db$i")?
+                std.sys.Fs.create_dir(path)?
+                let id = types.DatabaseId { bytes: [3; 16] }
+                {
+                    let db = branches.Database.open(path, .Create, id)?
+                    defer branches.Database.close(move db)
+                    for damaged in [encoded[..32].to_vec(), std.bytes.of_str(policy.revision)] {
+                        let invalid = masked_fixture(damaged)?
+                        assert try { let _ = import_trusted(mut db, 1, invalid, std.crypto.sha256(invalid))?; false } catch { catalog.Error.Corrupt => true, _ => ? }
+                    }
+                    assert import_trusted(mut db, 1, image, std.crypto.sha256(image))? == 1
+                    assert db.apply(2, .Fork { branch: 0, at: .Head, name: std.bytes.of_str("child") })? == 2
+                    let _ = db.apply(3, .Checkpoint)?
+                }
+                let e = transactions.Engine.new(branches.Database.open(path, .Recover, id)?)
+                defer transactions.Engine.close(move e)
+                let _ = e.manage(4, .Checkpoint)?
+                for branch in [0u64, 2] {
+                    assert e.masked(branch)
+                    let (access, _) = e.history(4, .Branch { id: branch, at: .Head })?
+                    defer e.finish_history(access)?
+                    assert export_view(mut e, 4, access)? == image
+                }
+                let (origin, _) = e.history(4, .Branch { id: 0, at: .Version(0) })?
+                defer e.finish_history(origin)?
+                let empty = export_view(mut e, 4, origin)?
+                assert std.bytes.eq(empty[..4], "ZPM2") && std.bytes.eq(empty[12..12 + encoded.len()], encoded)
+            }
+        }
+    }
+}
+
+// Every definition the SQL catalog can store crosses into an unrelated
+// database, keeps rejecting the same writes and exports the same bytes.
+@tag("native")
+test "portable SQL preserves the complete relational schema and its positions" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.create_dir("source")?
+        std.sys.Fs.create_dir("dest")?
+        let bytes: Vec<u8> = []
+        {
+            let e = open_engine("source", .Create)?
+            defer transactions.Engine.close(move e)
+            let s = Session.new(0)
+            relational_schema(mut e, mut s)?
+            bytes = export_all(mut e, 3)?
+        }
+        {
+            let db = branches.Database.open("dest", .Create, .{ bytes: [3; 16] })?
+            defer branches.Database.close(move db)
+            let _ = import_trusted(mut db, 4, bytes, std.crypto.sha256(bytes))?
+        }
+        let e = transactions.Engine.new(branches.Database.open("dest", .Recover, .{ bytes: [3; 16] })?)
+        defer transactions.Engine.close(move e)
+        assert export_all(mut e, 5)? == bytes
+        let s = Session.new(0)
+        assert only_row(mut e, mut s, "SELECT label FROM labels")? == [.Some("first")]
+        // The next identity follows 8, the last value the source issued.
+        assert only_row(mut e, mut s, "INSERT INTO parent(code,label) VALUES ('z','n') RETURNING id")? == [.Some("9")]
+        for (sql, code) in relational_faults() {
+            let result = s.query(mut e, 7, sql)?.results[0]
+            assert result is .Failure(d) && d.code == code
+        }
+        assert only_row(mut e, mut s, "SELECT total FROM child WHERE id=1")? == [.Some("20")]
+        assert only_row(mut e, mut s, "SELECT v FROM app.item WHERE a=1 AND b=2")? == [.Some("\\x00ff")]
+        // Neither the role nor its privilege crosses. The policy does.
+        diff_query(mut e, mut s, 7, "CREATE ROLE limited; SET ROLE limited")?
+        assert s.query(mut e, 7, "SELECT code FROM parent")?.results == [.Failure(.{ code: "42501" })]
+        diff_query(mut e, mut s, 7, "RESET ROLE; GRANT SELECT ON parent TO limited; SET ROLE limited")?
+        assert only_row(mut e, mut s, "SELECT code FROM parent")? == [.Some("z")]
+        diff_query(mut e, mut s, 7, "RESET ROLE; DELETE FROM parent WHERE id=1")?
+        let left = s.query(mut e, 7, "SELECT id FROM child")?.results[0]
+        assert left is .Rows { rows, .. } && rows.is_empty()
+        diff_query(mut e, mut s, 7, "CREATE TABLE app.later(k bigint PRIMARY KEY); INSERT INTO app.later VALUES (1)")?
+    }
+}
+
+priv fn relational_schema(mut e: transactions.Engine, mut s: Session)
+    needs { std.sys.Fs, commit.Events, parser.PgQuery, Pglz }
+    fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error, NotFound } {
+    for sql in ["CREATE SCHEMA app", "CREATE DOMAIN positive AS int CHECK (VALUE > 0)", "CREATE ROLE limited",
+        "CREATE TABLE parent(id int GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, code varchar(4) UNIQUE, label text DEFAULT 'none' NOT NULL)",
+        "INSERT INTO parent(code,label) VALUES ('a','first')",
+        "INSERT INTO parent(code,label) VALUES ('q','x'),('r','x'),('s','x'),('t','x'),('u','x'),('v','x'),('w','x')",
+        "DELETE FROM parent WHERE label='x'",
+        "CREATE TABLE child(id bigint PRIMARY KEY, parent int REFERENCES parent(id) ON DELETE CASCADE, qty int CHECK (qty > 0), total int GENERATED ALWAYS AS (qty * 10) STORED, flag boolean, price numeric(6,2))",
+        "INSERT INTO child(id,parent,qty,flag,price) VALUES (1,1,2,true,3.5)",
+        "CREATE TABLE app.item(a bigint, b bigint, v bytea, PRIMARY KEY (a,b))",
+        "INSERT INTO app.item VALUES (1,1,NULL),(1,2,'\\x00ff')",
+        "CREATE UNIQUE INDEX child_live ON child(qty) WHERE flag", "CREATE INDEX child_price ON child(parent) INCLUDE (qty)",
+        "CREATE INDEX parent_lower ON parent(lower(label))",
+        "CREATE VIEW labels AS SELECT label FROM parent", "GRANT SELECT ON parent TO limited",
+        "ALTER TABLE parent ENABLE ROW LEVEL SECURITY", "CREATE POLICY only_z ON parent TO limited USING (code = 'z')"] {
+        let result = s.query(mut e, 2, sql)?.results
+        for item in result { if item is .Failure(_) { fail NotFound {} } }
+    }
+}
+
+priv fn relational_faults() -> Vec<(str, str)> {
+    [("INSERT INTO parent(code) VALUES ('a')", "23505"), ("INSERT INTO parent(code) VALUES ('toolong')", "22001"),
+     ("INSERT INTO child(id,parent) VALUES (2,99)", "23503"), ("INSERT INTO child(id,qty) VALUES (2,0)", "23514"),
+     ("INSERT INTO child(id,qty,flag) VALUES (2,2,true)", "23505"), ("INSERT INTO app.item VALUES (1,2,NULL)", "23505"),
+     ("UPDATE parent SET label=NULL", "23502"), ("CREATE SCHEMA app", "42P06"), ("SET ROLE limited", "22023"),
+     ("CREATE DOMAIN positive AS int", "42710")]
+}
+
+priv fn export_all(mut e: transactions.Engine, now: u64) -> Vec<u8>
+    needs { std.sys.Fs, commit.Events, Pglz } fails { branches.Error, catalog.Error } {
+    let (access, _) = e.history(now, .Branch { id: 0, at: .Head })?
+    let bytes = export_view(mut e, now, access)?
+    e.finish_history(access)?
+    bytes
+}
+
+priv fn only_row(mut e: transactions.Engine, mut s: Session, sql: str) -> Vec<Option<str>>
+    needs { std.sys.Fs, commit.Events, parser.PgQuery, Pglz } fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error, NotFound } {
+    let .Rows { rows, .. } = s.query(mut e, 7, sql)?.results[0] else { fail NotFound {} }
+    if rows.len() != 1 { fail NotFound {} }
+    rows[0].clone()
+}

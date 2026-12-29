@@ -1,0 +1,70 @@
+namespace zerolith
+
+@tag("live")
+test "listing pages include JSON escaping and the cursor in the HTTP response limit" {
+    provide { std.sys.Host } {
+        let roots: Vec<branches.Root> = []
+        for id in 1..=44000 {
+            let name: Vec<u8> = []
+            for _ in 0..250 { name.push(1) }
+            name.push_str("$id")
+            branches.check_segment(std.text.from_utf8(name)?)?
+            roots.push(.{ id, name, cut: id })
+        }
+        let owner = command.Context { database: "d", principal: "p" }
+        for snapshots in [false, true] {
+            if snapshots {
+                for i in 0..roots.len() { roots[i].cut = 0 }
+            }
+            let scan = ListScan { scope: owner.clone(), snapshots, limit: .None, cut: 44000, count: roots.len(), until: 1 }
+            let first = list_page(roots, mut scan, 0)?
+            assert first.status == 200 && scan.offsets.len() == 1
+            // Independent compact JSON lengths, including the 32-byte token.
+            let next = scan.offsets[0].1
+            assert next == (if snapshots { 43226 } else { 40533 })
+            assert first.body.len() == (if snapshots { 67107825 } else { 67107709 })
+            let key = if snapshots { "snapshots" } else { "branches" }
+            let prefix = std.json.Value.parse(first.body)?.get(key)?
+            assert prefix.len() == next
+            for i in 0..next {
+                assert prefix.at(i)?.get("id")?.as_u64() == .Some(i + 1)
+            }
+            let _ = httpwire.encode_response(.{ status: first.status, body: first.body })?
+            let last = list_page(roots, mut scan, next)?
+            let body = std.json.Value.parse(last.body)?
+            let items = body.get(key)?
+            assert body.len() == 1 && items.len() == roots.len() - next
+            for i in 0..items.len() {
+                assert items.at(i)?.get("id")?.as_u64() == .Some(next + i + 1)
+            }
+            let _ = httpwire.encode_response(.{ status: last.status, body: last.body })?
+        }
+    }
+}
+
+@tag("live")
+test "listing pages reject a changed caller and expiry without a version change" {
+    provide { std.sys.Host, commit.Silent } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("data")?
+        std.sys.Fs.make_dir_all(path)?
+        let db = branches.Database.open(path, .Create, .{ bytes: [2;16] })?
+        let e = transactions.Engine.new(move db)
+        defer transactions.Engine.close(move e)
+        let owner = command.Context { database: "d", principal: "p" }
+        let _ = e.request(1, .{ principal: "p" }, "fork",
+            .Fork { branch: 0, name: "trial", at: .Head, ttl: .Some(1) })?
+        let pages: Vec<ListScan> = []
+        let first = list_reply(mut e, mut pages, 1, 0, owner, false, "limit=1")?
+        let token = std.json.Value.parse(first.body)?.get("cursor")?.as_str() ?? fail NotFound {}
+        let query = "limit=1&cursor=$token"
+        for other in [command.Context { database: "e", principal: "p" }, command.Context { database: "d", principal: "q" }] {
+            assert list_reply(mut e, mut pages, 1, 1, other, false, query)?.status == 404
+        }
+        assert list_reply(mut e, mut pages, 1, 1, owner, false, query)?.status == 200
+        assert list_reply(mut e, mut pages, 2, 2, owner, false, query)?.status == 410
+        assert e.version()? == 1
+        assert list_reply(mut e, mut pages, 1, 3, owner, false, query)?.status == 410
+    }
+}

@@ -28,7 +28,7 @@ ael.Component("host") {
 }
 
 impl.Bind(ref.component("host")) {
-    owns = [impl.glob("pkg/host/**"), impl.glob("server.blood"), impl.glob("pkg/runtime/s3.c")]
+    owns = [impl.glob("pkg/host/**"), impl.glob("server.blood"), impl.glob("operator.blood"), impl.glob("management.blood"), impl.glob("access.blood"), impl.glob("transport.blood"), impl.glob("pkg/tls/**"), impl.glob("member.blood"), impl.glob("single.blood"), impl.glob("pkg/runtime/s3.c")]
 }
 
 ael.Invariant("restorable_root") {
@@ -82,24 +82,40 @@ ael.Operation(ref.component("host"), "resume") {
 
 impl.Bind(ref.invariant("restorable_root")) {
     verified_by = [
-        impl.file("formal/s3_restore.py", purpose = "Check anonymous S3 GETs, exact replay after source loss, reopening and refusal without local substitution."),
+        impl.file("formal/durable_space.c", purpose = "Supply bounded writer filesystem samples to the release server during an outage."),
+        impl.file("pkg/commit/cutover_space_tests.blood", purpose = "Require one additional file at rotation for an existing receipt or a held archive copy, independently of replay reservations."),
+        impl.file("pkg/host/space_tests.blood", purpose = "Check capacity before checkpoint, clock frames and appends across rotation with a pinned replay."),
+        impl.file("formal/restore_status.py", purpose = "Compare live SQL and checkpoint cuts with verified S3 replay, missing objects, selector loss and interrupted uploads. Kill status at the selector recheck and verify no replay writes or store changes."),
+        impl.file("formal/SingleServer.tla", purpose = "Bound one SQL commit during a pinned transfer, crash or finish, retry and restore from the selected prefix."),
+        impl.file("formal/ha_server.py", purpose = "Exercise majority SQL and a branch fork during paused object writes, multi-megabyte catch-up, concurrent current and stale operator logins during promotion and restart, stale leader fencing, offline restart, loss of all three disks and exact verified restore."),
+        impl.file("formal/single_server.py", purpose = "Hold a WAL PUT during SQL commits, recover offline, retry and restore only the explicit selected cut after source loss. Check read-only pin pressure and independent foreground admission failures."),
+        impl.file("pkg/host/archive_scratch_tests.blood", purpose = "Reject a different database before reclaiming interrupted verification scratch."),
+        impl.file("pkg/host/selector_tests.blood", purpose = "Require local publication exclusion and durable selector visibility before reporting the restore point."),
+        impl.file("formal/LiveArchive.tla", purpose = "Interleave one pinned upload, one commit and one rotation. Check selector safety and retry after GC with and without a PUT reply."),
+        impl.file("formal/publication_guard.py", purpose = "Preserve a recoverable selection across loss of a prepared dependency and changes to a quiescent writer during publication."),
+        impl.file("formal/s3_restore.py", purpose = "Check anonymous S3 GETs, conditional publication, delayed writers, exact replay after source loss, reopening and refusal without local substitution."),
         impl.file("formal/negative/restore_start.py", purpose = "After source loss, boot the published SQL store with the same database ID and retain a new write across restart."),
         impl.file("formal/archive_restore.py", purpose = "Check exact external replay bounds and rejection of incomplete checkpoint and WAL files using Blood local storage in isolation."),
         impl.file("formal/archive_gc.py", purpose = "Restore only cuts with all dependencies and a contiguous log.")
     ]
-    unverified = [impl.Gap { reason = "Exercise real uploads, interrupted publication, missing dependencies, cold caches and fresh-host restore against an S3-compatible endpoint." }]
+    unverified = [impl.Gap { reason = "Exercise authenticated remote storage, physical storage failure during transfer and fresh-host restore outside loopback." }]
 }
 
 impl.Bind(ref.invariant("safe_wake")) {
     verified_by = [
+        impl.file("formal/quorum_tcp.py", purpose = "Start the release WAL listener on distinct addresses and recover independent member directories after process failure."),
+        impl.file("formal/ha_server.py", purpose = "Exercise majority SQL and a branch fork during paused object writes, multi-megabyte catch-up, concurrent current and stale operator logins during promotion and restart, stale leader fencing, offline restart, loss of all three disks and exact verified restore."),
+        impl.file("formal/single_server.py", purpose = "Hold a WAL PUT during SQL commits, recover offline, retry and restore only the explicit selected cut after source loss. Check read-only pin pressure and independent foreground admission failures."),
         impl.file("formal/local_process.py", purpose = "Check local startup, single-writer exclusion, durable commit with one free descriptor, cancellation under connection pressure, ordinary connections after limit restoration, shutdown, stable storage and database identities across restart and damaged-store refusal through the release executable."),
         impl.file("pkg/host/restore_parent_tests.blood", purpose = "Refuse restore before staging if the parent of the destination cannot be synchronized."),
+        impl.file("pkg/host/single_restore_parent_tests.blood", purpose = "Fail single_s3 restore before fetching dependencies if syncing the destination parent fails."),
         impl.file("pkg/host/local_tests.blood", purpose = "Check exclusive local bootstrap, stable identities, directory shape and refusal of damaged, foreign or mismatched state on Linux. Fail before initializing state if the directory containing the new data root cannot be synced."),
-        impl.file("formal/MemberStart.tla", purpose = "Check one HA initialization and one recovery attempt across pre-rename, unsynced rename and durable selector cuts."),
-        impl.file("formal/MemberStart.cfg", purpose = "Require the first selector to admit only the original member and no recovery before selection."),
+        impl.file("formal/MemberStart.tla", purpose = "Check HA initialization and retry across the archive check, local allocation, a concurrent claim, unsynced rename and durable selector cuts, followed by one recovery attempt."),
+        impl.file("formal/MemberStart.cfg", purpose = "Require the first selector to admit only the original member after its archive claim, no local file before the archive check, and no claim after a refusal."),
+        impl.file("pkg/replication/identity_tests.blood", purpose = "Stop initial member publication before and after selection. Refuse local or foreign authority without modifying either generation."),
         impl.file("formal/wake.py", purpose = "Resume exactly once with current permissions and the restored version.")
     ]
-    unverified = [impl.Gap { reason = "Local bootstrap, exclusion and restart are checked on the Blood server. Check stable IDs through the management API and invalid memberships in replicated mode. Race optional suspension and mandatory recovery with active transactions, simultaneous connects, TTL expiry and leadership changes on the server." }]
+    unverified = [impl.Gap { reason = "Local bootstrap, exclusion and restart are checked on the Blood server. Check stable IDs through the management API and invalid memberships in replicated mode. Extend the operator connection races to branch grants, TTL expiry and name reuse. Race active transactions with optional suspension when supported." }]
 }
 
 ael.Config(ref.component("host"), "deployment") {

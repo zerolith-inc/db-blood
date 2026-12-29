@@ -1,0 +1,115 @@
+namespace branches
+
+@derive(std.Json)
+pub struct Owner {
+    kind: str, id: u64, cut: u64, removable: bool,
+    referenced_bytes: u64 = 0, releasable_bytes: u64 = 0,
+    referenced_estimate: u64 = 0, releasable_estimate: u64 = 0,
+}
+
+// Recovery needs the complete log and the checkpoint directory. Neither is
+// attributable to one root, even if that root owns bytes recorded in them.
+@derive(Copy, std.Json)
+pub struct RecoveryFiles { wal_bytes: u64, checkpoint_bytes: u64 }
+
+@derive(std.Json)
+pub struct Retention {
+    version: u64, tier: str, window_floor: u64,
+    physical_bytes: u64, reclaimable_bytes: u64, reclaimed_bytes: u64,
+    encoded_estimate: u64, reclaimable_estimate: u64,
+    recovery: RecoveryFiles, roots: Vec<Owner>,
+}
+
+@derive(Copy)
+priv struct RunSize { disk: u64, estimate: u64 }
+
+// ZBR1 is the unit of sharing. A run that only the WAL holds has no file
+// yet, so its size after the next checkpoint is just an estimate.
+priv fn encoded_size(node: Node) -> u64 fails { Error } {
+    let size = 24u64
+    if node.origin is .Some(by) {
+        let bytes: Vec<u8> = []
+        put_actor(mut bytes, by)?
+        size += bytes.len()
+    }
+    for change in node.changes {
+        size += 8 + change.key.len()
+        if change.value is .Some(data) { size += data.len() }
+    }
+    size
+}
+
+// Owner totals overlap. Marginal release counts exclusive runs only.
+pub fn Database.retention(db: Database, now: u64) -> Retention fails { Error } {
+    ready(db)?
+    let c = db.catalog
+    let roots: Vec<Owner> = []
+    for r in c.live { roots.push(.{ kind: "branch", id: r.id, cut: r.cut, removable: !r.protected }) }
+    for r in c.pins { roots.push(.{ kind: "snapshot", id: r.id, cut: r.cut, removable: true }) }
+    for r in c.readers { roots.push(.{ kind: "reader", id: r.id, cut: r.cut, removable: false }) }
+    let instant = std.num.max(now, db.observed)
+    for r in c.receipts {
+        if r.action is .Work(w) && open_review(c, r.version, instant) {
+            for cut in [w.base, w.source_version, w.target_version] {
+                roots.push(.{ kind: "review", id: r.version, cut, removable: false })
+            }
+        }
+    }
+    // Two branches can share an approved version of a third. Dropping that
+    // third branch does not release it, so count it as a root of its own.
+    let floor = window_floor(c.times, oldest(instant))
+    let joins = merges(c)
+    for item in review_history(c, floor) {
+        let source = for m in joins { if m.source == item.at { break true } } else { false }
+        if item.foreign && source { roots.push(.{ kind: "base", id: item.at.branch, cut: item.at.cut, removable: false }) }
+    }
+    let .Ok(files) = try db.journal.usage() else { fail .Unavailable }
+    let installed: Map<u64, u64> = Map.new()
+    let checkpoint = 0u64
+    for (id, length) in files.blocks {
+        // The reserved ID names the catalog directory, not a run.
+        if id == std.u64.MAX { checkpoint += length } else { installed.insert(id, length) }
+    }
+    let result = Retention { version: c.version, tier: "local_runs", window_floor: floor,
+        physical_bytes: 0, reclaimable_bytes: 0, reclaimed_bytes: files.reclaimed_bytes,
+        encoded_estimate: 0, reclaimable_estimate: 0,
+        recovery: .{ wal_bytes: files.wal_bytes, checkpoint_bytes: checkpoint }, roots: [] }
+    let counts = Vec.filled(c.nodes.len(), 0u64)
+    let sizes: Vec<RunSize> = []
+    for node in c.nodes {
+        let size = RunSize { disk: installed.get_cloned(node.id) ?? 0, estimate: encoded_size(node)? }
+        result.physical_bytes += size.disk
+        result.encoded_estimate += size.estimate
+        sizes.push(size)
+    }
+    for r in roots {
+        let cut = r.cut
+        loop {
+            let i = node_index(c, cut)
+            counts[i] += 1
+            if cut == 0 { break }
+            cut = c.nodes[i].prior
+        }
+    }
+    for i in 0..sizes.len() {
+        if counts[i] != 0 { continue }
+        result.reclaimable_bytes += sizes[i].disk
+        result.reclaimable_estimate += sizes[i].estimate
+    }
+    for j in 0..roots.len() {
+        let cut = roots[j].cut
+        loop {
+            let i = node_index(c, cut)
+            roots[j].referenced_bytes += sizes[i].disk
+            roots[j].referenced_estimate += sizes[i].estimate
+            if counts[i] == 1 && roots[j].removable {
+                roots[j].releasable_bytes += sizes[i].disk
+                roots[j].releasable_estimate += sizes[i].estimate
+            }
+            if cut == 0 { break }
+            cut = c.nodes[i].prior
+        }
+    }
+    result.roots = move roots
+    result
+}

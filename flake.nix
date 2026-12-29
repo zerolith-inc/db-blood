@@ -74,8 +74,9 @@
             version = "0.1.0";
             src = ./.;
             nativeBuildInputs = [ blood bloodCC ];
-            buildInputs = [ pgQuery pgPglz pkgs.llhttp pkgs.curl ];
+            buildInputs = [ pgQuery pgPglz pkgs.llhttp pkgs.curl pkgs.openssl pkgs.libxml2 ];
             BLOOD_CC = "${bloodCC}/bin/clang";
+            NIX_CFLAGS_COMPILE = "-isystem ${pkgs.libxml2.dev}/include/libxml2";
             buildPhase = ''
               export HOME=$TMPDIR
               blood check
@@ -89,11 +90,17 @@
               platforms = supportedSystems;
             };
           };
+          # Ubuntu 24.04 packages no llhttp library, so release binaries link it
+          # statically instead of depending on a runtime host package.
+          llhttpStatic = pkgs.llhttp.overrideAttrs (old: {
+            outputs = [ "out" ];
+            cmakeFlags = (old.cmakeFlags or [ ]) ++ [ "-DLLHTTP_BUILD_STATIC_LIBS=ON" "-DLLHTTP_BUILD_SHARED_LIBS=OFF" ];
+          });
           # Compiler and static C libraries for portable release binary builds
-          # linked against the host OS toolchain and system libcurl.
+          # linked against the host OS toolchain, libcurl, OpenSSL and libxml2.
           releaseDeps = pkgs.symlinkJoin {
             name = "zerolith-release-deps";
-            paths = [ blood pgQuery pgPglz ];
+            paths = [ blood pgQuery pgPglz llhttpStatic ];
           };
         in
         {
@@ -189,9 +196,10 @@
                   (pkgs.callPackage ./nix/apalache.nix { })
                   (pkgs.callPackage ./nix/elle.nix { })
                   (pkgs.callPackage ./nix/sqlancer.nix { })
-                  git curl rclone cacert patchelf shellcheck actionlint
+                  git curl openssl libxml2 rclone cacert patchelf shellcheck actionlint
                 ];
                 BLOOD_CC = "${common.bloodCC}/bin/clang";
+                NIX_CFLAGS_COMPILE = "-isystem ${pkgs.libxml2.dev}/include/libxml2";
                 ZDB_DJANGO_TESTS = "${pkgs.python3Packages.django.src}/tests";
                 ZDB_PSYCOPG_TESTS = "${pkgs.python3Packages.psycopg.src}";
                 ZDB_PG_TEST_BIN = "${pkgs.postgresql_18.dev}/lib/pgxs/src/test";
@@ -209,9 +217,13 @@
               review = reviewShell pkgs;
               rust-reference = pkgs.mkShell {
                 packages = with pkgs; [
-                  rustup cargo-mutants cargo-fuzz jq git shellcheck
+                  rustup cargo-mutants cargo-fuzz jq git shellcheck cacert
+                  common.blood common.bloodCC common.pgQuery common.pgPglz llhttp curl openssl libxml2 postgresql_18
+                  (python3.withPackages (p: [ p.psycopg ]))
                   (pkgs.callPackage ./verification/rust/verus.nix { })
                 ];
+                BLOOD_CC = "${common.bloodCC}/bin/clang";
+                NIX_CFLAGS_COMPILE = "-isystem ${pkgs.libxml2.dev}/include/libxml2";
                 shellHook = ''
                   export PATH="$PATH:''${CARGO_HOME:-$HOME/.cargo}/bin"
                 '';
@@ -221,10 +233,11 @@
             default = pkgs.mkShell {
               packages = with pkgs; [
                 common.ael common.blood common.bloodCC postgresql_18
-                common.pgQuery common.pgPglz llhttp curl git jq
+                common.pgQuery common.pgPglz llhttp curl openssl libxml2 git jq
                 (python3.withPackages (p: [ p.psycopg ]))
               ];
               BLOOD_CC = "${common.bloodCC}/bin/clang";
+              NIX_CFLAGS_COMPILE = "-isystem ${pkgs.libxml2.dev}/include/libxml2";
               AEL_NO_DAEMON = "1";
             };
             review = reviewShell pkgs;

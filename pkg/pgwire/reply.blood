@@ -36,9 +36,16 @@ priv fn describe(mut out: Vec<u8>, fields: Vec<executor.Field>, formats: [u16]) 
     for i in 0..fields.len() {
         let field = fields[i]
         let width: i16 = match field.oid {
-            20 => 8,  // int8
-            25 => -1, // text
-            26 => 4,  // oid
+            oid if executor.is_array(oid) => -1,
+            16 | 18 => 1, // bool, "char"
+            2950 | 1186 => 16,
+            19 => 64, // name
+            21 => 2,  // int2
+            2278 => 4, // void
+            23 | 24 | 1082 | 700 | 2205 | 2206 => 4, // int4, regproc, regclass
+            20 | 701 | 1083 | 1114 | 1184 => 8,  // int8, float8
+            2211 | 2277 | 17 | 22 | 25 | 1042 | 3802 | 114 | 194 | 1034 | 1700 | 1043 => -1, // varlena
+            26 | 28 => 4,  // oid, xid
             _ => fail Error.InvalidReply,
         }
         if field.modifier < std.i32.MIN.to_i64() || field.modifier > std.i32.MAX.to_i64() {
@@ -55,6 +62,12 @@ priv fn describe(mut out: Vec<u8>, fields: Vec<executor.Field>, formats: [u16]) 
     end_frame(mut out, at)?
 }
 
+priv fn put_cell(mut out: Vec<u8>, bytes: [u8]) fails { Error } {
+    if bytes.len() > std.i32.MAX.to_u64() { fail Error.InvalidReply }
+    out.push_u32_be(bytes.len().to_u32())
+    out.push_bytes(bytes)
+}
+
 priv fn data_row(mut out: Vec<u8>, row: Vec<Option<str>>, fields: Vec<executor.Field>, formats: [u16]) fails { Error } {
     if row.len() != fields.len() { fail Error.InvalidReply }
     let at = begin_frame(mut out, 'D')
@@ -63,27 +76,25 @@ priv fn data_row(mut out: Vec<u8>, row: Vec<Option<str>>, fields: Vec<executor.F
         let code = executor.result_format(formats, i)
         if code > 1 { fail Error.InvalidReply }
         let .Some(text) = row[i] else { out.push_u32_be(0xffff_ffff); continue }
-        if code == 0 || fields[i].oid == 25 {
-            if text.len() > std.i32.MAX.to_u64() { fail Error.InvalidReply }
-            out.push_u32_be(text.len().to_u32())
-            out.push_str(text)
-        } else if fields[i].oid == 20 {
-            let n = std.num.parse_i64(text) ?? fail Error.InvalidReply
-            out.push_u32_be(8)
-            out.push_u64_be(n.to_u64())
-        } else if fields[i].oid == 26 {
-            let oid = std.num.parse_u32(text) ?? fail Error.InvalidReply
-            out.push_u32_be(4)
-            out.push_u32_be(oid)
-        } else { fail Error.InvalidReply }
+        if code == 0 {
+            let .Ok(cell) = try executor.output_text(fields[i].oid, text) else { fail Error.InvalidReply }
+            put_cell(mut out, std.bytes.of_str(cell))?
+        } else {
+            let .Ok(cell) = try executor.output_binary(fields[i].oid, text) else { fail Error.InvalidReply }
+            put_cell(mut out, cell)?
+        }
     }
     end_frame(mut out, at)?
 }
 
 priv fn notice(mut out: Vec<u8>, warning: executor.TransactionWarning) fails { Error } {
     let at = begin_frame(mut out, 'N')
-    out.push_str("SWARNING\0VWARNING\0")
+    if warning is .SchemaExists || warning is .RelationExists || warning is .Skipped { out.push_str("SNOTICE\0VNOTICE\0") }
+    else { out.push_str("SWARNING\0VWARNING\0") }
     match warning {
+        .SchemaExists => out.push_str("C42P06\0Mschema already exists, skipping\0"),
+        .RelationExists => out.push_str("C42P07\0Mrelation already exists, skipping\0"),
+        .Skipped => out.push_str("C00000\0Mobject does not exist, skipping\0"),
         .LocalOutside => out.push_str("C25P01\0MSET LOCAL can only be used in transaction blocks\0"),
         .NoTransaction => out.push_str("C25P01\0Mthere is no transaction in progress\0"),
         .AlreadyInTransaction => out.push_str("C25001\0Mthere is already a transaction in progress\0"),
@@ -108,6 +119,7 @@ priv fn diagnostic(mut out: Vec<u8>, error: executor.Diagnostic) fails { Error }
     if error.schema != "" { out.push('s'); cstring(mut out, error.schema)? }
     if error.table != "" { out.push('t'); cstring(mut out, error.table)? }
     if error.column != "" { out.push('c'); cstring(mut out, error.column)? }
+    if error.datatype != "" { out.push('d'); cstring(mut out, error.datatype)? }
     if error.constraint != "" { out.push('n'); cstring(mut out, error.constraint)? }
     out.push(0)
     end_frame(mut out, at)?
@@ -115,7 +127,7 @@ priv fn diagnostic(mut out: Vec<u8>, error: executor.Diagnostic) fails { Error }
 
 // Simple Query and extended Sync share the last value reported on this connection.
 // Flush and suspended replies never publish a setting.
-priv fn ready(mut out: Vec<u8>, mut h: Handshake, state: executor.State, name: Option<str>) fails { Error } {
+priv fn ready(mut out: Vec<u8>, mut h: Handshake, state: executor.State, name: Option<str>, interval: str) fails { Error } {
     let value = match name {
         .Some(text) => clean_application_name(text),
         .None => h.startup_name.clone(),
@@ -124,6 +136,13 @@ priv fn ready(mut out: Vec<u8>, mut h: Handshake, state: executor.State, name: O
         application_status(mut out, value)?
         h.reported_name = value
     }
+    if interval != h.reported_interval {
+        let at = begin_frame(mut out, 'S')
+        out.push_str("IntervalStyle\0")
+        cstring(mut out, interval)?
+        end_frame(mut out, at)?
+        h.reported_interval = interval.clone()
+    }
     let status: u8 = match state { .Idle => 'I', .InTrans => 'T', .InError => 'E' }
     out.push_bytes(['Z', 0, 0, 0, 5, status])
 }
@@ -131,8 +150,19 @@ priv fn ready(mut out: Vec<u8>, mut h: Handshake, state: executor.State, name: O
 // Each execute/resume reply carries only newly completed statements.
 pub fn Handshake.encode(mut h: Handshake, reply: executor.Reply) -> Vec<u8> fails { Error } {
     let out = encode_results(reply, true, [])?
-    if !reply.waiting { ready(mut out, mut h, reply.state, reply.application_name)? }
+    if !reply.waiting { ready(mut out, mut h, reply.state, reply.application_name, reply.interval_style)? }
     out
+}
+
+// Every column of a COPY stream has the same format.
+priv fn copy_response(mut out: Vec<u8>, tag: u8, binary: bool, width: u64) fails { Error } {
+    if width > std.i16.MAX.to_u64() { fail Error.InvalidReply }
+    let code: u8 = if binary { 1 } else { 0 }
+    let at = begin_frame(mut out, tag)
+    out.push(code)
+    out.push_u16_be(width.to_u16())
+    for _ in 0..width { out.push_u16_be(code.to_u16()) }
+    end_frame(mut out, at)?
 }
 
 priv fn failed_rows(mut out: Vec<u8>, reply: executor.Reply, simple: bool) fails { Error } {
@@ -154,10 +184,23 @@ priv fn encode_results(reply: executor.Reply, simple: bool, formats: [u16]) -> V
                 complete(mut out, "SET")?
             },
             .Rows { tag, fields, rows, .. } => {
-                if simple { describe(mut out, fields, formats)? }
-                for row in rows { data_row(mut out, row, fields, formats)? }
+                let binary = [1u16]
+                let output_formats = if simple && !fields.is_empty() && fields[0].binary { binary[..] } else { formats }
+                if simple { describe(mut out, fields, output_formats)? }
+                for row in rows { data_row(mut out, row, fields, output_formats)? }
                 if reply.suspended { out.push_bytes(['s', 0, 0, 0, 4]) }
                 else { complete(mut out, tag)? }
+            },
+            .CopyIn { binary, width } => copy_response(mut out, 'G', binary, width)?,
+            .CopyOut { tag, binary, width, data } => {
+                copy_response(mut out, 'H', binary, width)?
+                for chunk in data {
+                    let at = begin_frame(mut out, 'd')
+                    out.push_bytes(chunk)
+                    end_frame(mut out, at)?
+                }
+                out.push_bytes(['c', 0, 0, 0, 4])
+                complete(mut out, tag)?
             },
             .WideReturning(_) => fail Error.InvalidReply,
             .Failure(error) => {

@@ -10,7 +10,7 @@ priv fn successor(key: Vec<u8>) -> Option<Vec<u8>> {
 
 priv fn changed(db: branches.Database, tx: Transaction) -> bool fails { branches.Error } {
     for span in tx.reads {
-        if db.changed_except(tx.access, tx.reader, span.lower, span.upper, tx.own_allocations)? { return true }
+        if db.changed_admitted(tx.access, tx.reader, span.lower, span.upper, tx.own_allocations)? { return true }
     }
     false
 }
@@ -18,20 +18,47 @@ priv fn changed(db: branches.Database, tx: Transaction) -> bool fails { branches
 // No entry means consult the pinned reader. A private tombstone is an
 // entry and terminates lookup just like a private empty byte string.
 priv fn last_edit(tx: Transaction, key: Vec<u8>, before: u64) -> Option<u64> {
-    let j = before
+    let .Some(positions) = tx.places.get_view(key) else { return .None }
+    let j = positions.len()
     while j > 0 {
         j -= 1
-        if tx.edits[j].key == key { return .Some(j) }
+        if positions[j] < before { return .Some(positions[j]) }
     }
     .None
 }
 
+priv fn push_edit(mut tx: Transaction, change: types.Change) {
+    let positions = tx.places.remove(change.key) ?? []
+    positions.push(tx.edits.len())
+    tx.places.insert(change.key.clone(), move positions)
+    tx.edits.push(change.clone())
+}
+
+// Rollback and retry discard a suffix of the log and of its index.
+priv fn truncate_edits(mut tx: Transaction, size: u64) {
+    for i in size..tx.edits.len() {
+        let key = tx.edits[i].key.clone()
+        let positions = tx.places.remove(key) ?? []
+        positions.retain { at => at < size }
+        if !positions.is_empty() { tx.places.insert(key, move positions) }
+    }
+    tx.edits.truncate(size)
+}
+
+// A private definition and its derived metadata must share the same fate.
+// Session-private relations never publish metadata to the branch.
+pub fn Engine.private_definition(e: Engine, id: u64, key: Vec<u8>) -> bool fails { Error } {
+    let tx = e.active[require_state(e, id, true)?]
+    tx.temp.selected || last_edit(tx, key, tx.visible_edits).is_some()
+}
+
 // Live relation lookup precedes lock acquisition and must also see names
 // reserved by this transaction, including in the current DDL statement.
-pub fn Engine.relation_exists(mut e: Engine, id: u64, key: Vec<u8>) -> bool fails { Error, branches.Error } {
+pub fn Engine.relation_exists(mut e: Engine, id: u64, key: Vec<u8>) -> bool needs { std.sys.Fs, commit.Events } fails { Error, branches.Error } {
     let i = index(e, id)?
     let tx = e.active[i]
     if tx.failed { fail .Failed }
+    if tx.temp.selected { return e.temporary_exists(id, key)? }
     if tx.access.reader().is_some() { return e.db.read_live(tx.access, key)?.is_some() }
     if last_edit(tx, key, tx.edits.len()) is .Some(pos) {
         // Pre-lock lookups can run before a statement reader exists.
@@ -40,7 +67,11 @@ pub fn Engine.relation_exists(mut e: Engine, id: u64, key: Vec<u8>) -> bool fail
     }
     // Only READ COMMITTED can look up a live name before opening a reader.
     // Fixed snapshots must use the same cut and read set as a point lookup.
-    if fixed(tx.level) { return e.get(id, key)?.is_some() }
+    if fixed(tx.level) && tx.executing { return e.get(id, key)?.is_some() }
+    // Before the first statement the eventual reader is opened only
+    // after the relation lock. Later probes can use the retained cut.
+    if fixed(tx.level) && tx.reader != 0 { return e.db.origin(tx.reader, key)?.is_some() }
+    if tx.executing { return e.db.read_admitted(tx.access, key)?.is_some() }
     e.db.read_live(tx.access, key)?.is_some()
 }
 
@@ -52,6 +83,12 @@ pub fn Engine.get(mut e: Engine, id: u64, key: Vec<u8>) -> Option<Vec<u8>> fails
 // Include the branch that wrote this value, also for private DDL.
 pub fn Engine.origin(mut e: Engine, id: u64, key: Vec<u8>) -> Option<(u64,Vec<u8>)> fails { Error, branches.Error } {
     let i = require_state(e, id, true)?
+    if e.active[i].temp.selected {
+        let _ = e.db.cut(e.active[i].reader)?
+        let view = e.active[i].temp
+        let .Some(value) = temporary_value(view, key, view.visible) else { return .None }
+        return .Some((e.active[i].branch, value))
+    }
     if last_edit(e.active[i], key, e.active[i].visible_edits) is .Some(pos) {
         // Private overlays use the same availability fence as base reads.
         let _ = e.db.cut(e.active[i].reader)?
@@ -67,6 +104,10 @@ pub fn Engine.origin(mut e: Engine, id: u64, key: Vec<u8>) -> Option<(u64,Vec<u8
 pub fn Engine.scan(mut e: Engine, id: u64, lower: Vec<u8>, upper: Option<Vec<u8>>)
     -> Vec<types.Change> fails { Error, branches.Error } {
     let i = require_state(e, id, true)?
+    if e.active[i].temp.selected {
+        let _ = e.db.cut(e.active[i].reader)?
+        return temporary_scan(e.active[i].temp, lower, upper)
+    }
     if e.active[i].level is .Serializable {
         e.active[i].reads.push(.{ lower: lower.clone(), upper: upper.clone() })
     }
@@ -84,4 +125,14 @@ pub fn Engine.trace_scans(mut e: Engine) { e.trace = .Some([]) }
 
 pub fn Engine.take_scans(mut e: Engine) -> Vec<Span> {
     std.mem.replace(mut e.trace, .None) ?? []
+}
+
+// Read the caller's original pin. In particular, never resolve the selector
+// again after a concurrent write or the expiration of the history window.
+pub fn Engine.read_history<T>(mut e: Engine, now: u64, access: branches.Access,
+    read: |branches.Database, u64| -> T fails E) -> T
+    needs { std.sys.Fs, commit.Events } fails { branches.Error, E } {
+    e.check_history(access, now)?
+    let .Some(reader) = access.reader() else { fail branches.Error.Invalid }
+    read(e.db, reader)?
 }

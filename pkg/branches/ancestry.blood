@@ -1,0 +1,140 @@
+namespace branches
+
+// An approval makes the reviewed source version part of the target. Follow it
+// like a second parent, so the next review starts where the last one ended.
+@derive(Copy)
+priv struct Merge { target: u64, version: u64, source: Position }
+
+// Receipts outlive the runs they describe. Ancestry never depends on which
+// runs a checkpoint has kept.
+priv fn merges(c: Catalog) -> Vec<Merge> {
+    let result: Vec<Merge> = []
+    for r in c.receipts {
+        if r.action is .Work(w) && w.kind == "approve" && publishes(w) {
+            result.push(.{ target: w.target, version: r.version, source: .{ branch: w.source, cut: w.source_version } })
+        }
+    }
+    result.sort_by { a, b => if a.target == b.target { a.version.cmp(b.version) } else { a.target.cmp(b.target) } }
+    result
+}
+
+priv fn raw_edit(c: Catalog, id: u64) -> Option<DirectoryEdit> {
+    let i = c.directory.view_of().partition_point { row => row.version < id }
+    if i == c.directory.len() || c.directory[i].version != id { return .None }
+    .Some(c.directory[i].clone())
+}
+
+// The view a branch started from. Main and masked roots have none.
+priv fn birth(c: Catalog, id: u64) -> Option<Position> {
+    if id == 0 { return .None }
+    let .Some(i) = receipt_index(c.receipts, id) else {
+        let row = raw_edit(c, id)?
+        let .Fork { source, .. } = row.edit else { return .None }
+        return .Some(.{ branch: row.branch, cut: source })
+    }
+    let .Created { source, .. } = c.receipts[i].outcome else { return .None }
+    let branch = match c.receipts[i].action {
+        .Fork { branch, .. } | .Template { branch, .. } => branch,
+        .Restore { pin, .. } => {
+            if receipt_index(c.receipts, pin) is .Some(j) {
+                let .Pin { branch, .. } = c.receipts[j].action else { return .None }
+                branch
+            } else { raw_edit(c, pin)?.branch }
+        },
+        _ => return .None,
+    }
+    .Some(.{ branch, cut: source })
+}
+
+// Timelines are linear, so the newest known cut of each branch describes
+// everything that a set of views contains.
+priv fn known(c: Catalog, joins: Vec<Merge>, views: Vec<Position>) -> Map<u64, u64> {
+    let seen: Map<u64, u64> = Map.new()
+    let work = views.clone()
+    while (try work.pop()) is .Ok(at) {
+        let prior = seen.get_cloned(at.branch)
+        if prior is .Some(cut) && cut >= at.cut { continue }
+        seen.insert(at.branch, at.cut)
+        if prior.is_none() && birth(c, at.branch) is .Some(parent) { work.push(parent) }
+        let from = prior ?? 0
+        let i = joins.view_of().partition_point { m => m.target < at.branch || (m.target == at.branch && m.version <= from) }
+        while i < joins.len() && joins[i].target == at.branch && joins[i].version <= at.cut {
+            work.push(joins[i].source)
+            i += 1
+        }
+    }
+    seen
+}
+
+// Latest common views, oldest first. Branches that approve each other's work
+// through different routes can have several, none containing another.
+priv fn latest_common(c: Catalog, joins: Vec<Merge>, a: Map<u64, u64>, b: Map<u64, u64>) -> Vec<Position> {
+    let shared: Vec<Position> = []
+    for branch in a.keys() {
+        if b.get_cloned(branch) is .Some(right) && a.get_cloned(branch) is .Some(left) {
+            shared.push(.{ branch, cut: std.num.min(left, right) })
+        }
+    }
+    shared.sort_by { x, y => y.cut.cmp(x.cut) }
+    let result: Vec<Position> = []
+    let covered: Map<u64, u64> = Map.new()
+    for at in shared {
+        if covered.get_cloned(at.branch) is .Some(cut) && cut >= at.cut { continue }
+        result.push(at)
+        covered = known(c, joins, result)
+    }
+    result.reverse()
+    result
+}
+
+@derive(Copy)
+priv struct SharedCut { at: Position, foreign: bool }
+
+// Add the common views of every pair until none is missing. Later reviews
+// can then combine several common views without needing collected history.
+// Foreign cuts belong to neither branch of a pair that needs them.
+priv fn close_common(c: Catalog, joins: Vec<Merge>, roots: Vec<Position>) -> Vec<SharedCut> {
+    let result: Vec<SharedCut> = []
+    let facts: Vec<Map<u64, u64>> = []
+    for at in roots {
+        if (for item in result { if item.at == at { break true } } else { false }) { continue }
+        result.push(.{ at, foreign: false })
+        facts.push(known(c, joins, [at]))
+    }
+    let i = 1u64
+    while i < result.len() {
+        for j in 0..i {
+            let left = result[i].at
+            let right = result[j].at
+            // One view containing the other adds nothing to keep.
+            if (facts[j].get_cloned(left.branch) ?? 0) >= left.cut || (facts[i].get_cloned(right.branch) ?? 0) >= right.cut { continue }
+            for at in latest_common(c, joins, facts[i], facts[j]) {
+                let foreign = at.branch != left.branch && at.branch != right.branch
+                let found = for k in 0..result.len() { if result[k].at == at { break k } } else { result.len() }
+                if found == result.len() {
+                    result.push(.{ at, foreign })
+                    facts.push(known(c, joins, [at]))
+                } else if foreign { result[found].foreign = true }
+            }
+        }
+        i += 1
+    }
+    result
+}
+
+// Every view that a present or later fork, snapshot or live branch can start
+// a review from. Inside the window, only approvals add ancestry to a branch.
+priv fn review_history(c: Catalog, floor: u64) -> Vec<SharedCut> {
+    let joins = merges(c)
+    if joins.is_empty() { return [] }
+    let roots: Vec<Position> = []
+    for root in c.live {
+        roots.push(.{ branch: root.id, cut: root.cut })
+        let at = root.cut
+        while at > floor && at != root.id { at = c.nodes[node_index(c, at)].prior }
+        roots.push(.{ branch: root.id, cut: at })
+        for m in joins { if m.target == root.id && m.version > at { roots.push(m.source) } }
+    }
+    for pin in c.pins { roots.push(.{ branch: c.nodes[node_index(c, pin.cut)].branch, cut: pin.cut }) }
+    close_common(c, joins, roots)
+}

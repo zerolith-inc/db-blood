@@ -1,13 +1,14 @@
 namespace transactions
 
-// Each statement keeps its ranges for retries. Only locators await
-// publication with the rows. Shared allocations are already durable.
+// A statement retains one reservation per counter and input row across
+// waits. Private counters publish with their creating relation. Shared
+// allocations are already durable when the owning statement finishes.
 @derive(Copy, Eq)
-priv enum Allocation { Locator, Shared }
-priv struct Reservation { key: Vec<u8>, start: u64, end: u64, kind: Allocation }
+priv enum Allocation { Locator, Private(u64), Shared }
+priv struct Reservation { key: Vec<u8>, start: u64, end: u64, kind: Allocation, slot: u64 }
 
 priv fn high_water(db: branches.Database, access: branches.Access, key: Vec<u8>) -> u64 fails { branches.Error } {
-    let .Some(bytes) = db.read_live(access, key)? else { return 0 }
+    let .Some(bytes) = db.read_admitted(access, key)? else { return 0 }
     let reader = std.bytes.Reader.new(bytes)
     let .Some(value) = reader.u64_be() else { fail branches.Error.Corrupt }
     if !reader.is_empty() { fail branches.Error.Corrupt }
@@ -17,10 +18,11 @@ priv fn high_water(db: branches.Database, access: branches.Access, key: Vec<u8>)
 pub fn Engine.reserve_range(mut e: Engine, id: u64, key: Vec<u8>, count: u64)
     -> Option<u64> fails { Error, branches.Error } {
     let i = require_state(e, id, true)?
+    if e.active[i].temp.selected { return reserve_private(mut e.active[i].temp, key, count)? }
     reserve_bounded(mut e, i, key, count, std.u64.MAX, .Locator)?
 }
 
-priv fn reserve_bounded(mut e: Engine, i: u64, key: Vec<u8>, count: u64, limit: u64, kind: Allocation)
+priv fn reserve_bounded(mut e: Engine, i: u64, key: Vec<u8>, count: u64, limit: u64, kind: Allocation, slot: u64 = 0)
     -> Option<u64> fails { Error, branches.Error } {
     let id = e.active[i].id
     if count == 0 { fail Error.Invalid }
@@ -50,14 +52,17 @@ priv fn reserve_bounded(mut e: Engine, i: u64, key: Vec<u8>, count: u64, limit: 
             let r = tx.ranges[j]
             if r.key != key { continue }
             if tx.id == id && j >= tx.prior_ranges {
-                if r.kind != kind || r.end - r.start != count || r.end > limit { fail Error.Invalid }
-                return .Some(r.start)
+                if r.kind != kind { fail Error.Invalid }
+                if r.slot == slot {
+                    if r.end - r.start != count || r.end > limit { fail Error.Invalid }
+                    return .Some(r.start)
+                }
             }
             if r.end > start { start = r.end }
         }
     }
     if start > limit || count > limit - start { return .None }
-    e.active[i].ranges.push(.{ key: key.clone(), start, end: start + count, kind })
+    e.active[i].ranges.push(.{ key: key.clone(), start, end: start + count, kind, slot })
     .Some(start)
 }
 
@@ -71,10 +76,24 @@ priv fn publish_ranges(db: branches.Database, tx: Transaction, mut changes: Vec<
     }
 }
 
+// The immutable relation identity is written only by CREATE. A private
+// ALTER of an existing table must still advance its public sequence.
+pub fn Engine.next_serial(mut e: Engine, id: u64, now: u64, owner: Vec<u8>, key: Vec<u8>, slot: u64)
+    -> Option<i32> needs { std.sys.Fs, commit.Events }
+    fails { Error, branches.Error, commit.Error, std.sys.IoError } {
+    let i = require_state(e, id, true)?
+    let limit = std.i32.MAX.to_u64()
+    let start = if last_edit(e.active[i], owner, e.active[i].visible_edits) is .Some(creation) {
+        reserve_bounded(mut e, i, key, 1, limit, .Private(creation), slot)?
+    } else { e.reserve_shared(id, now, key, 1, limit, slot)? }
+    let .Some(n) = start else { return .None }
+    .Some((n + 1).to_i32())
+}
+
 // A shared sequence is independent of the caller's transactional changes.
 // Sync its high-water mark before exposing a value, even if the caller later
 // aborts. A statement retry keeps the original range without writing it twice.
-pub fn Engine.reserve_shared(mut e: Engine, id: u64, now: u64, key: Vec<u8>, count: u64, limit: u64)
+pub fn Engine.reserve_shared(mut e: Engine, id: u64, now: u64, key: Vec<u8>, count: u64, limit: u64, slot: u64 = 0)
     -> Option<u64> needs { std.sys.Fs, commit.Events }
     fails { Error, branches.Error, commit.Error, std.sys.IoError } {
     let i = require_state(e, id, true)?
@@ -84,14 +103,14 @@ pub fn Engine.reserve_shared(mut e: Engine, id: u64, now: u64, key: Vec<u8>, cou
         e.reject(id)?
         fail err
     }
-    let .Some(start) = reserve_bounded(mut e, i, key, count, limit, .Shared)? else { return .None }
+    let .Some(start) = reserve_bounded(mut e, i, key, count, limit, .Shared, slot)? else { return .None }
     let end = start + count
     if end > high_water(e.db, e.active[i].access, key)? {
         // Compaction may retain only this single-key publication. If it
         // overwrites a foreign change since the snapshot, keep it visible
         // to validation, including for reads made after this allocation.
         let exempt = e.active[i].level is .Serializable &&
-            !e.db.changed_except(e.active[i].access, e.active[i].reader, key, successor(key), e.active[i].own_allocations)?
+            !e.db.changed_admitted(e.active[i].access, e.active[i].reader, key, successor(key), e.active[i].own_allocations)?
         let value: Vec<u8> = []
         value.push_u64_be(end)
         let changes: Vec<types.Change> = [.{ key: key.clone(), value: .Some(value) }]
@@ -100,15 +119,47 @@ pub fn Engine.reserve_shared(mut e: Engine, id: u64, now: u64, key: Vec<u8>, cou
         let account = e.active[i].account
         let version = try {
             let cost = LogicalCost {}
-            if account is .Some(slot) {
+            if account is .Some(account_id) {
                 cost.write_bytes = sequence_record(branch, key, end)?.len()
-                reserve_cost(mut e.accounts[slot].usage, cost)?
+                reserve_cost(mut e.accounts[account_id].usage, cost)?
             }
             publish_charged(mut e, account, cost, branch, move changes, now)?
         } catch {
             err => { e.reject(id)?; fail err },
         }
         if exempt { e.active[i].own_allocations.insert(version) }
+        // The independent publication moved this statement's live head.
+        resume_access(mut e, i)?
     }
     .Some(start)
+}
+
+// A sequence definition and a RESTART are transactional. While their
+// exclusive lock is held, all following increments use the private copy.
+// Otherwise share the definition lock and read the live value, even under
+// repeatable read. The synchronous publication is atomic in this engine.
+pub fn Engine.sequence_state(mut e: Engine, id: u64, key: Vec<u8>) -> Option<Vec<u8>>
+    needs { commit.Events, std.sys.Fs } fails { Error, branches.Error } {
+    let i = require_state(e,id,true)?
+    if e.active[i].read_only { fail Error.ReadOnly }
+    if acquire_row(mut e,i,key,.Share,.Wait)? is .Waiting { fail Error.Waiting }
+    if last_edit(e.active[i],key,e.active[i].edits.len()) is .Some(pos) {
+        return e.active[i].edits[pos].value.clone()
+    }
+    e.db.read_live(e.active[i].access,key)?
+}
+
+pub fn Engine.advance_sequence(mut e: Engine, id: u64, now: u64, key: Vec<u8>, move bytes: Vec<u8>)
+    needs { std.sys.Fs, commit.Events } fails { Error, branches.Error, commit.Error, std.sys.IoError } {
+    let i = require_state(e,id,true)?
+    if e.active[i].read_only || e.work_limited(id)? { fail Error.ReadOnly }
+    let edit = types.Change { key: key.clone(), value: .Some(move bytes) }
+    if last_edit(e.active[i],key,e.active[i].edits.len()).is_some() {
+        if e.lock(id,key,.Wait)? is .Waiting { fail Error.Waiting }
+        e.stage(id,edit)?
+    } else {
+        let branch = e.active[i].branch
+        let version = publish_charged(mut e,.None,.{},branch,[move edit],now)?
+        let _ = e.active[i].own_allocations.insert(version)
+    }
 }

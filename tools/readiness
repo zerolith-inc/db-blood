@@ -13,6 +13,21 @@ import sys
 REPORT = Path("target/evidence/readiness.json")
 INVENTORY = Path("formal/vectors/preflight.tsv")
 ROOT = "phase_one_acceptance"
+# Each process schedule with the durable positions its history must contain.
+HISTORIES = {
+    "single-server": {
+        "bootstrap": ["local"], "transfer_progress": ["selector 3", "selector 4"], "durable_space": ["selector"],
+        "managed_space": ["selector"],
+        "descriptor_pressure 3": ["selector"], "descriptor_pressure 2": ["selector"],
+        "descriptor_pressure 4": ["selector"], "restore": ["selector", "restore"],
+    },
+    "ha-server": {
+        "failover": ["external 2", "external 3", "external 6", "restore 6"],
+        "slow upload": ["external 2", "external 3", "external 4", "external 5"],
+        "live fork": ["replicated 2", "restore 2"], "initialization": ["selector 2"],
+        "committed state": ["external", "restore"],
+    },
+}
 
 
 def require(ok, reason):
@@ -171,6 +186,7 @@ def inventory(*, stream=sys.stdout):
                 f"unexpected mapping error: {exc}")
     else:
         raise AssertionError("accepted an unrelated journal replay schedule")
+    history_controls()
     for stage in ("reference", "stress", "independent"):
         try:
             witnesses(stage, result, "")
@@ -202,10 +218,12 @@ def outcomes(output, label, names):
 
 def models_counts(output):
     # Drop-in counterexamples may share an invariant, so check their multiplicity too.
-    for label, n in [("TLC rejected ", 185), ("TLC rejected BranchProtection through Exclusive", 3),
-                     ("TLC rejected WorkReservation through Conservation", 2), ("TLC rejected MemberStart through MemberOnly", 1), ("TLC rejected PeerDecision through ", 6),
+    for label, n in [("TLC rejected ", 198), ("TLC rejected BranchProtection through Exclusive", 3),
+                     ("TLC rejected WorkReservation through Conservation", 2), ("TLC rejected MemberStart through MemberOnly", 1),
+                     ("TLC rejected MemberStart through ClaimFirst", 1), ("TLC rejected MemberStart through RetryFree", 1), ("TLC rejected MemberStart through CheckFirst", 1), ("TLC rejected PeerDecision through ", 6),
                      ("TLC rejected PeerDecision through NoLateDecision", 2), ("TLC rejected PeerDecision through NoRollback", 2), ("TLC rejected Handoff through ", 9),
                      ("TLC rejected Handoff through DistinctVotes", 2), ("TLC rejected Handoff through NoAuthority", 2),
+                     ("TLC rejected ArchiveClose through Survives", 1),
                      ("TLC rejected SavepointScopes through Boundaries", 2),
                      ("TLC rejected ProtectedAdmission through FairShare", 1),
                      ("TLC rejected ProtectedAdmission through Priority", 1),
@@ -219,6 +237,11 @@ def models_counts(output):
                      ("Rejected ", 16)]:
         hits = sum(line.startswith(label) for line in output.splitlines())
         require(hits >= n, f"{label} only {hits}/{n} results")
+    tcp = Counter(line.removeprefix("TLC rejected TcpDecision through ")
+                  for line in output.splitlines() if line.startswith("TLC rejected TcpDecision through "))
+    for k, floor in [("NoLateDecision", 2), ("BoundRequest", 1), ("SameExchange", 1), ("PublishedBeforeReply", 1),
+                     ("ExactReply", 1), ("ReadFence", 1), ("DurableSuccess", 2)]:
+        require(tcp[k] >= floor, f"missing TcpDecision counterexample {k}: {tcp}")
     outcomes(output, "TLC rejected PeerDecision through ", "NoLateDecision PublishedBeforeReply NoRollback Recovered")
     outcomes(output, "TLC rejected Handoff through ",
              "DistinctVotes DurableFence RejectOld NoAuthority SentOnly Recovered Complete")
@@ -284,6 +307,117 @@ def postgres_counts(output):
                 f"missing or reduced PostgreSQL schedule {suite} (need >= {floor})")
 
 
+def check_history(name, data):
+    """Judge the saved events alone. Never trust the writer's own schedule list."""
+    schedules = HISTORIES[name]
+    events = data["events"]
+    present = {e["schedule"] for e in events}
+    require(schedules.keys() <= present and None not in present, f"{name}: missing required schedule")
+    for schedule in sorted(present):
+        positions = schedules.get(schedule, ())
+        own = [e for e in events if e["schedule"] == schedule]
+        require(any(e["kind"] != "position" and "returned" in e and "error" not in e for e in own),
+                f"{name} {schedule}: no completed client call")
+        pos_events = [e for e in own if e["kind"] == "position"]
+        require(pos_events and all(isinstance(e.get("source"), str) and e["source"].strip()
+                                   and type(e.get("position")) is int and e["position"] >= 0
+                                   for e in pos_events),
+                f"{name} {schedule}: missing or invalid durable position")
+        seen = {text for e in pos_events
+                for text in (e["source"], f"{e['source']} {e['position']}")}
+        require(set(positions) <= seen,
+                f"{name} {schedule}: missing positions {sorted(set(positions) - seen)}")
+
+
+def history_witnesses():
+    for name in HISTORIES:
+        require(not REPORT.with_name(f"{name}-failure.json").exists(), f"failed {name} schedule")
+        check_history(name, json.loads(REPORT.with_name(f"{name}.json").read_text()))
+
+
+def history_controls():
+    def event(schedule, text):
+        source, _, position = text.partition(" ")
+        return dict(schedule=schedule, kind="position", source=source, position=int(position or 1))
+
+    for name, schedules in HISTORIES.items():
+        events = [dict(schedule=s, kind="sql", returned=1) for s in schedules]
+        events += [event(s, text) for s, positions in schedules.items() for text in positions]
+        check_history(name, dict(events=events))
+        # Drop one schedule, one call or one position at a time.
+        broken = [[e for e in events if e["schedule"] != s] for s in schedules]
+        broken += [events[:i] + events[i + 1:] for i in range(len(events))]
+        for case in broken:
+            try:
+                check_history(name, dict(events=case))
+            except ValueError:
+                continue
+            raise AssertionError(f"accepted incomplete {name} history")
+
+
+def tcp_witnesses(output):
+    cases = ["handoff", "delayed", "lost-reply", "acknowledged", "delayed-request",
+             "lost-echo", "delayed-echo", "closed-exchange", "psql"]
+    summaries = [line for line in output.splitlines() if line.startswith("TCP WAL: ")
+                 and not line.startswith("TCP WAL: stalled member startup ")]
+    require(len(summaries) == 1 and summaries[0].endswith("."), "missing or duplicate TCP schedules")
+    summary, = summaries
+    listed = summary.removeprefix("TCP WAL: ")[:-1].split(", ")
+    require(len(set(listed)) == len(listed) and set(cases) <= set(listed), "missing or duplicate TCP schedules")
+
+    def unique(pairs):
+        result = dict(pairs)
+        require(len(result) == len(pairs), "duplicate TCP evidence key")
+        return result
+
+    runs = json.loads(REPORT.with_name("quorum-tcp.json").read_text(), object_pairs_hook=unique)
+    require(Counter(runs.keys()) == Counter(listed) and not REPORT.with_name("quorum-tcp-failure.json").exists(),
+            "missing or failed TCP schedules")
+    for case, events in runs.items():
+        require(any(e.get("request") == "inspect" and e.get("response") for e in events),
+                f"{case}: missing TCP member history")
+        recoveries = [e for e in events if "recovered" in e]
+        voter = [e for e in recoveries if e.get("recovered") == 3]
+        require(voter and any("cut" in e for e in events) and
+                all("published" in e and type(e.get("epoch")) is int and e["epoch"] >= 1 and
+                    type(e.get("entries")) is int and
+                    ((case == "delayed" and e["entries"] == 0 and e["published"] is None) or
+                     (case != "delayed" and type(e["published"]) is int and 1 <= e["published"] <= e["entries"]))
+                    for e in recoveries),
+                f"{case}: missing TCP cut or recovery")
+        if case == "delayed":
+            continue
+        require([e["entries"] for e in voter] == sorted(e["entries"] for e in voter) and
+                [e["published"] for e in voter] == sorted(e["published"] for e in voter),
+                f"{case}: regressing recovered TCP prefix")
+        if case == "handoff" or case not in cases:
+            if case == "handoff":
+                require(all(e["published"] == e["entries"] >= 3 for e in recoveries),
+                        "incomplete handoff TCP publication")
+            continue
+        if case == "psql":
+            before, after = voter
+            require(before["published"] == before["entries"] and
+                    after["published"] == after["entries"] == before["entries"] + 1,
+                    "missing psql publication before or after promotion")
+            starts = [(e["leader"], e["epoch"], e["peer"], e["ready"]) for e in events if "leader" in e]
+            require(starts == [(1, 1, 3, True), (2, 2, 3, True), (2, 2, 3, False),
+                               (2, 2, 3, True), (2, 3, 1, True)], "wrong psql election or restart")
+            clients = [e for e in events if "psql" in e]
+            require([e["status"] for e in clients] == [0, 0, 0, 0, 2, 2, 2, 0, 0, 0, 2, 2, 2, 0, 0] and
+                    all(e["member"] == 1 and not e["rows"] for e in clients if e["status"] == 2) and
+                    [e["error"] for e in clients if e["status"] == 2] == ["57P03"] * 6 and
+                    all(e["member"] == 2 and e["rows"] == "1|second\n2|keep\n" for e in clients[-2:]),
+                    "missing psql refusal or incorrect recovery")
+            continue
+        before, after = voter
+        full = case in ("lost-reply", "acknowledged", "delayed-echo")
+        require(after["entries"] == before["published"] + 1 and
+                after["published"] == before["published"] + int(full),
+                f"{case}: wrong recovered TCP publication")
+    return summary
+
+
 def protocol_witnesses(output, *, side="all"):
     raw_lines = output.splitlines()
     required = []
@@ -341,6 +475,12 @@ MODELS_WITNESSES = [
 ]
 
 BLOOD_WITNESSES = [
+    "Handoff: 4 Blood histories, 3 independent WALs, 4 SIGKILLs, AC and ABC.",
+    "Handoff: rejected duplicate vote success and retained the failing exchange.",
+    "Handoff: multi-read votes published through restart and election.",
+    "Peer decisions: 4 delivery windows, 4 lost publications, 4 orphan requests and 2 owner exits during delivery.",
+    "Handoff: split reply, unanswered EOF, silent and partial reply timeouts checked.",
+    "M6 local workspace: psql, HTTP, CLI, two pinned diffs, name reuse, expiry and two crash recoveries checked.",
     "Preflight: targets, staged pins and report preservation checked.",
     "Blood vm:", "Blood native:", "Blood bytes:", "Blood KV: 14 process kills",
     "KVTrace: 196 TLC schedules, two reopens each, 6 invalid traces rejected.",
@@ -350,6 +490,11 @@ BLOOD_WITNESSES = [
     "M6 WAL reserve: commit after lower descriptor limit during cancellation recovered in both orders.",
     "M6 deferred cancellation: zero free descriptors, independent read and next commit in both orders.",
     "M6 admission: ordinary logins after recovery and rollback on truncated Query at FIN checked.",
+    "Blood startup: TLS, SCRAM-SHA-256, SELECT and session state matched.",
+    "TLS configuration: 13 unsafe starts refused before creating state.",
+    "TLS leader: encrypted SQL, bearer-only management and refusal of an exposed plaintext listener checked.",
+    "TLS SQL: verification, plaintext and injection refusals, cancellation, large replies and stalled handshakes checked.",
+    "TLS management: bearer-only access, CA and host verification, retries and secret redaction checked.",
     "M6 local process: startup, exclusion, cancel, descriptor recovery, disconnect, SIGTERM, SIGKILL and damaged store checked.",
     "M3 native: copies, diffs, shared parent, GC, corruption and 4 process kills checked",
     "Blood release passed storage.historical lookup", "Blood faults:", "'IndexLookup.visible_eq' depends on axioms",
@@ -372,7 +517,6 @@ POSTGRES_WITNESSES = [
     "pgJDBC 42.7.8 on PostgreSQL 18.7: pooled rollback, 10 mutations rejected.",
     "Matched 4860 ordered expression and assignment cases.", "Review: cascade, rollback",
     "Matched EXISTS and anti-join rewrites on 1600 ordered input pairs",
-    "M6 logical diff: 12 pairs reconstructed on PostgreSQL 18.7, 32 mutations rejected.",
     "direct_sql.jsonl: matched 73 simple Query messages, 58 scans and 17 negative controls on PostgreSQL 18.7.",
     "Matched 2 queries on 2 actual access paths at 7 visibility boundaries.",
 ]
@@ -394,6 +538,19 @@ def reference_part_witnesses(part, report, output):
         required += MODELS_WITNESSES
     elif part == "engine-blood":
         required += BLOOD_WITNESSES
+        required.append(tcp_witnesses(output))
+        history_witnesses()
+        required.append("Client history: complete schedules saved, 4 empty or partial schedules rejected.")
+        required.append("Live ha_s3: fork on a TCP majority during PUT, both branches recovered after disk loss.")
+        required.append("Resident ha_s3: 3 members, paused PUT, fenced leader, immediate reads, restart, disk loss, restore 6.")
+        required.append("Resident ha_s3: WAL PUT answered 7 seconds after its body advanced the verified position from 3 to 4.")
+        required.append("Resident ha_s3: full disk, lost claim reply, missing bucket and rebuilt cluster refused or retried cleanly.")
+        required.append("Resident ha_s3: 9 request outcomes, protection, spent work and index lookups matched the committed trace after promotion and disk loss.")
+        required.append("Resident ha_s3: branch credentials, restricted management, revocation, an approval, a masked root and a "
+                        "tracked commit survived promotion and disk loss.")
+        required.append("Resident single_s3: management, execution time, rollback and expiry on a full disk.")
+        required.append("Live S3: forked 15 during PUT and recovered the child after disk loss.")
+        required.append("TCP WAL: stalled member startup rejected with partial line, prior exchanges and WAL retained.")
         required.extend(protocol_witnesses(output, side="blood"))
     elif part == "engine-postgres":
         postgres_counts(output)
@@ -405,6 +562,13 @@ def reference_part_witnesses(part, report, output):
         require(len(cal_w) == 1 and int(cal_w[0]) >= 781,
                 "missing or reduced Compatibility calibration pending observation")
         required.append(f"Compatibility calibration: {cal_w[0]} comparisons. Product acceptance pending.")
+        diff_w = re.findall(
+            r"^M6 logical diff: (\d+) pairs reconstructed on PostgreSQL 18\.7, (\d+) mutations rejected\.$",
+            output, re.M,
+        )
+        require(len(diff_w) == 1 and int(diff_w[0][0]) >= 13 and int(diff_w[0][1]) >= 34,
+                "missing or reduced M6 logical diff observation")
+        required.append(f"M6 logical diff: {diff_w[0][0]} pairs reconstructed on PostgreSQL 18.7, {diff_w[0][1]} mutations rejected.")
         required.extend(protocol_witnesses(output, side="postgres"))
     else:
         raise ValueError(f"unknown reference part: {part}")

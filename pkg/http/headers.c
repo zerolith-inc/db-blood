@@ -8,12 +8,14 @@
 typedef struct {
     int64_t end;
     uint64_t length, method_end, target, target_len, status;
+    uint64_t authorization;
+    uint32_t authorization_len, authorizations;
 } Headers;
 
 typedef struct {
     Headers headers;
     const char *input;
-    bool http, host_field, has_host, invalid_host;
+    bool http, any_host, host_field, authorization_field, has_host, invalid_host;
 } Capture;
 
 // llhttp also accepts RTSP with the same major and minor numbers.
@@ -40,16 +42,26 @@ static int target(llhttp_t *p, const char *at, size_t len) {
 static int field(llhttp_t *p, const char *at, size_t len) {
     Capture *c = p->data;
     c->host_field = len == 4 && strncasecmp(at, "Host", 4) == 0;
+    c->authorization_field = len == 13 && strncasecmp(at, "Authorization", 13) == 0;
+    // Count the field itself. An empty value must never look like an absent one.
+    c->headers.authorizations += c->authorization_field;
     return 0;
 }
 
 static int value(llhttp_t *p, const char *at, size_t len) {
     Capture *c = p->data;
-    if (!c->host_field) return 0;
+    if (!c->host_field && !c->authorization_field) return 0;
     while (len && (at[len - 1] == ' ' || at[len - 1] == '\t')) len--;
+    if (c->authorization_field) {
+        c->headers.authorization = at - c->input;
+        c->headers.authorization_len = len;
+        return 0;
+    }
     // A callback can also be a prefix at the end of the input. Only
     // interpret this result once on_headers_complete has paused the parser.
-    c->invalid_host = c->has_host || len != 9 || strncasecmp(at, "localhost", 9);
+    // A remote client names the address it dialed. TLS and the bearer token
+    // authenticate that request, so only require a single nonempty value.
+    c->invalid_host = c->has_host || (c->any_host ? !len : len != 9 || strncasecmp(at, "localhost", 9));
     c->has_host = true;
     return 0;
 }
@@ -59,13 +71,15 @@ static int complete(llhttp_t *p) {
     if (!c->http || p->http_major != 1 || p->http_minor != 1 ||
         (p->flags & (F_TRANSFER_ENCODING | F_UPGRADE | F_CONNECTION_UPGRADE)))
         return -1;
-    if (p->type == HTTP_REQUEST && (!c->has_host || c->invalid_host)) return -1;
+    if (p->type == HTTP_REQUEST && (!c->has_host || c->invalid_host || c->headers.authorizations > 1)) return -1;
     if (p->type == HTTP_RESPONSE && !(p->flags & F_CONTENT_LENGTH)) return -1;
     return HPE_PAUSED;
 }
 
-Headers zdb_http_headers(const char *input, size_t len, int32_t response) {
-    Capture c = {.input = input};
+// Mode 0 is a local request, 1 a response and 2 a remote request.
+Headers zdb_http_headers(const char *input, size_t len, int32_t mode) {
+    bool response = mode == 1;
+    Capture c = {.input = input, .any_host = mode == 2};
     llhttp_settings_t settings;
     llhttp_settings_init(&settings);
     if (!response) {

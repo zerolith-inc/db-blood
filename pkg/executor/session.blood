@@ -4,18 +4,18 @@ namespace executor
 pub enum Path { Heap, Index(str) }
 
 @derive(Eq, Show)
-pub struct Field { name: str, oid: u64, modifier: i64 = -1, table_oid: u32 = 0, number: i16 = 0 }
+pub struct Field { binary: bool = false, name: str, oid: u64, modifier: i64 = -1, table_oid: u32 = 0, number: i16 = 0 }
 
 @derive(Eq, Show)
 pub struct ReturningType { width: u64, fields: Vec<Field> }
 
 @derive(Eq, Show)
 pub struct Diagnostic {
-    code: str, schema: str = "", table: str = "", column: str = "", constraint: str = "", position: i32 = 0,
+    code: str, schema: str = "", datatype: str = "", table: str = "", column: str = "", constraint: str = "", position: i32 = 0,
 }
 
 @derive(Copy, Eq, Show)
-pub enum TransactionWarning { NoTransaction, AlreadyInTransaction, LocalOutside }
+pub enum TransactionWarning { NoTransaction, AlreadyInTransaction, LocalOutside, SchemaExists, RelationExists, Skipped }
 
 @derive(Eq, Show)
 pub enum Output {
@@ -24,6 +24,9 @@ pub enum Output {
     Command(str)
     SetApplicationName(Option<str>)
     Rows { tag: str, fields: Vec<Field>, rows: Vec<Vec<Option<str>>>, path: Path }
+    // The statement waits for the client's stream, or already has its own.
+    CopyIn { binary: bool, width: u64 }
+    CopyOut { tag: str, binary: bool, width: u64, data: Vec<Vec<u8>> }
     // Parse and Bind can succeed even when no RowDescription can be formed.
     WideReturning(ReturningType)
     Failure(Diagnostic)
@@ -40,12 +43,15 @@ pub struct Reply {
     // Rows sent before the final ErrorResponse never carry a completion tag.
     prefix: Option<RowPrefix> = .None,
     results: Vec<Output>, state: State, waiting: bool = false, suspended: bool = false,
+    // A waiting reply whose session needs CopyData instead of a lock.
+    copying: bool = false,
     // Only admitted Describe portal and Execute row replies carry formats.
     formats: Vec<u16> = [],
     // A Describe statement prefix, including Some([]) for zero parameters.
     parameter_types: Option<Vec<u32>> = .None,
     // None selects the connection's startup value. An empty string overrides it.
     application_name: Option<str> = .None,
+    interval_style: str = "postgres",
 }
 
 @derive(Copy, Eq)
@@ -55,8 +61,17 @@ priv fn analyzing(phase: Phase) -> bool {
     phase is .Parse || phase is .Describe || phase is .Bind(_)
 }
 
+priv fn drained_tag(stmt: parser.Statement) -> Option<str> {
+    match stmt {
+        .Insert { returning, .. } if !returning.is_empty() => .Some("INSERT 0 0"),
+        .Update { returning, .. } if !returning.is_empty() => .Some("UPDATE 0"),
+        .Delete { returning, .. } if !returning.is_empty() => .Some("DELETE 0"),
+        _ => .None,
+    }
+}
+
 priv fn ends_block(stmt: parser.Statement) -> bool {
-    stmt is .Rollback || stmt is .Commit
+    stmt is .Rollback || stmt is .Commit || stmt is .Chain(_)
 }
 
 priv fn allows_recovery(item: parser.Located) -> bool {
@@ -65,59 +80,75 @@ priv fn allows_recovery(item: parser.Located) -> bool {
 
 // A live plan owns its scan independently of the statement reader.
 // Only INSERT requires a complete row of the original target width.
-priv enum Binding { Deferred, Scan { table: str, path: Path }, NoRows, Insert(u64), Modify(u32) }
+priv enum Binding { Deferred, Reads(Vec<str>), Scan { table: str, path: Path }, NoRows, Insert(u64), Modify(u32) }
 
 priv struct Pending {
+    advisory: Vec<Option<str>> = [],
     binding: Binding = .Deferred,
     phase: Phase = .Simple,
+    temporary: bool = false,
     statement: str = "", portal: str = "",
     params: Parameters = .{},
     fetch: Fetch = .{},
     sql: str, statements: Vec<parser.Located>, path: Option<Path>, at: u64,
     drop_lock: Option<Vec<u8>> = .None,
+    // A final implicit statement can wait at commit after its writes.
+    completing: Option<Output> = .None,
+    syncing: bool = false,
+    // COPY FROM STDIN first collects its input without a statement open.
+    receiving: bool = false, input: Option<Vec<u8>> = .None,
 }
 
-priv struct Prepared { batch: Pending, description: Output }
+priv struct Prepared { path: Vec<str> = [], dependencies: Vec<(str,Vec<u8>)> = [], batch: Pending, description: Output }
 
 // An empty query (also a Bind that failed before setting the command tag)
 // can return EmptyQueryResponse repeatedly. Execution and transaction abort
 // consume a nonempty batch but leave its descriptor for Describe.
 priv enum Execution { Empty, Ready(Pending), Suspended(Fetch), Finished, Failed }
 priv struct Portal {
+    temporary: bool = false,
     depth: u64, execution: Execution, description: Output, formats: Vec<u16>,
     binding: Binding = .Deferred,
-    returning: bool = false,
+    returning: Option<str> = .None,
 }
 
 @derive(Copy)
 priv enum Target { Live(u64), Historical(branches.Access, u64), Closed }
 
-// An absent assignment inherits the previous value. Some(None) explicitly
-// restores the startup value. Only the session assignment survives COMMIT.
-priv struct Settings {
-    session: Option<Option<str>> = .None,
-    local: Option<Option<str>> = .None,
-}
-
 pub struct Session {
     priv target: Target,
+    database: str = "main",
+    priv until: u64 = 0,
+    priv fresh: bool = false,
+    priv entropy: str = "",
     priv actor: Option<branches.Actor> = .None,
+    priv credential: Option<u64> = .None,
+    priv rights: u64 = 0,
     priv work: Option<transactions.WorkId> = .None,
     priv origins: bool = false,
     priv owner: Option<u64>,
     priv tx: u64,
+    priv connection: u64 = 0,
+    priv initial_modes: Option<(str,bool,bool)> = .None,
+    priv isolation: str = "read committed",
+    priv read_only: bool = false,
+    priv deferrable: bool = false,
     priv executed: bool = false,
     // A failed cycle can be idle or in a failed explicit transaction.
     priv discard: bool = false,
     priv state: State,
     priv pending: Option<Pending>,
+    priv current_values: Map<u32,i64> = Map.new(),
     priv prepared: Map<str, Prepared> = Map.new(),
+    priv cursors: Map<str, SqlCursor> = Map.new(),
     priv portals: Map<str, Portal> = Map.new(),
     priv completed: Vec<Output> = [],
     priv committed: transactions.LogicalCost = .{},
-    priv committed_name: Option<str> = .None,
+    priv committed_settings: Map<str, str> = Map.new(),
+    priv temporary: transactions.Temporary = transactions.Temporary.new(),
     priv settings: Settings = .{},
     priv saved_settings: Vec<Settings> = [],
+    priv peer: Option<Connection> = .None,
 }
 
 pub fn Session.new(branch: u64) -> Session {
@@ -129,6 +160,13 @@ pub fn Session.for_work(branch: u64, work: transactions.WorkId) -> Session {
     let s = Session.new(branch)
     s.work = .Some(work)
     s
+}
+
+// The administrator can change or clear the limits at any time, so every
+// statement asks again.
+priv fn limited(e: transactions.Engine, s: Session) -> bool fails { transactions.Error } {
+    let .Some(work) = s.work else { return false }
+    transactions.has_limit(e.work_usage(work)?.limits)
 }
 
 // Resolve an authorized target once at startup. This pin belongs to the
@@ -148,6 +186,19 @@ pub fn Session.version(s: Session) -> Option<u64> {
     .None
 }
 
+pub fn Session.lock_blocked(s: Session, e: transactions.Engine) -> bool {
+    s.tx != 0 && e.lock_blocked(s.tx)
+}
+
+// Live and historical connections share the same branch's foreground turns.
+pub fn Session.branch_id(s: Session) -> Option<u64> {
+    match s.target {
+        .Live(id) => .Some(id),
+        .Historical(access, _) => access.branch_id(),
+        .Closed => .None,
+    }
+}
+
 priv fn check_target(s: Session, mut e: transactions.Engine, now: u64)
     needs { std.sys.Fs, commit.Events } fails { branches.Error } {
     match s.target {
@@ -162,16 +213,8 @@ pub fn application_identifier(name: str) -> str {
     name[..std.text.floor_char_boundary(name, 63)].clone()
 }
 
-pub fn Session.application_name(s: Session) -> Option<str> {
-    if s.settings.local is .Some(value) { return value.clone() }
-    match s.settings.session {
-        .Some(value) => value.clone(),
-        .None => s.committed_name.clone(),
-    }
-}
-
 priv fn reply(s: Session, move results: Vec<Output>) -> Reply {
-    .{ results, state: s.state, waiting: s.pending.is_some(), application_name: s.application_name() }
+    .{ results, state: s.state, waiting: s.pending.is_some(), copying: s.copying(), application_name: s.application_name(), interval_style: s.interval_style() }
 }
 
 // Only the admission layer supplies this identity. Keep it across transaction
@@ -182,8 +225,59 @@ pub fn Session.authorized(branch: u64, actor: branches.Actor) -> Session {
     s
 }
 
+// Only the authenticated wire route attaches a credential. Its grant is
+// immutable, so later decisions can revoke it but cannot add privileges.
+pub fn Session.restrict(mut s: Session, login: branches.Login) {
+    s.credential = .Some(login.id)
+    s.actor = .Some(login.actor.clone())
+    s.rights = login.rights
+}
+
+// Classify every statement before it can resolve a name. Session commands
+// need no more than the connection itself, because SET ROLE and advisory
+// locks never widen what the grant already permits.
+priv fn statement_rights(stmt: parser.Statement, locking: bool) -> u64 {
+    match stmt {
+        // WITH can carry INSERT, UPDATE or DELETE inside an outer SELECT.
+        .Catalog(query) if parser.has_modifying_cte(query) => branches.WRITE | branches.READ,
+        .Merge(_, _, _) => branches.WRITE | branches.READ,
+        .SequenceDdl(_, _, _, _) => branches.SCHEMA,
+        // currval only repeats a value this session already generated.
+        .SequenceCall(op, _, _, _, _) => if op == "currval" { branches.READ } else { branches.WRITE },
+        .Select { .. } | .JoinRows(_) | .Catalog(_) => if locking { branches.READ | branches.WRITE } else { branches.READ },
+        .ObjectIds(_) | .DeclareCursor(_, _, _) | .FetchCursor(_, _, _, _) | .Prepare(_, _, _) | .Execute(_, _) => branches.READ,
+        // A temporary table belongs to the session but still allocates OIDs.
+        .Create { temporary: true, .. } => branches.WRITE,
+        .Create { .. } | .Add { .. } | .Index { .. } | .DropIndex(_) | .DropTable { .. } | .AlterColumn { .. } |
+        .AddReference { .. } | .CreateSchema { .. } | .ChangeDomain(_, _) | .Rename { .. } | .RenameSchema(_, _) | .DropSchema { .. } => branches.SCHEMA,
+        .Truncate { .. } | .Copy { from: true, .. } => branches.WRITE,
+        .Copy { query: .Some(query), .. } if parser.has_modifying_cte(query) => branches.WRITE | branches.READ,
+        .Copy { .. } => branches.READ,
+        // Roles, privileges and policies govern other principals.
+        .AuthorizationChange(_) => branches.SCHEMA | branches.MANAGE,
+        .Insert { returning, conflict, source, .. } => {
+            if returning.is_empty() && conflict.is_none() && source.is_none() { branches.WRITE } else { branches.WRITE | branches.READ }
+        },
+        .Update { .. } | .Delete { .. } => branches.WRITE | branches.READ,
+        .Begin | .BeginWith(_) | .SetTransaction(_, _) | .Chain(_) | .Commit | .Rollback | .Constraints(_) |
+        .Set { .. } | .Show(_) | .ResetAll | .DiscardAll | .Deallocate(_) | .CloseCursor(_) | .AdvisoryCalls(_) |
+        .ConnectionValues(_) | .Unsupported => 0,
+    }
+}
+
+priv fn changes_relations(stmt: parser.Statement) -> bool {
+    stmt is .Rename { .. } || stmt is .RenameSchema(_, _) || stmt is .DropSchema { .. } || stmt is .Truncate { .. } || stmt is .DropTable { cascade: true, .. }
+}
+
 // Wire clients include source identities even for empty result sets.
 pub fn Session.describe_sources(mut s: Session) { s.origins = true }
+
+// A propagated target error already rejected the unit. Only an extended
+// request entered discard, so only that request can recover at Sync.
+pub fn Session.target_rejection(s: Session) -> Option<Reply> {
+    if !s.discard { return .None }
+    .Some(reply(s, [.Failure(.{ code: "3D000" })]))
+}
 
 // After a failed submission or resume, take only the results completed by
 // that call. A normal reply (including a wait) already owns its results.
@@ -199,7 +293,7 @@ priv fn bind(mut s: Session, e: transactions.Engine) fails { transactions.Error 
         if id != instance { fail transactions.Error.Invalid }
     } else {
         // The account principal is immutable for the lifetime of this engine.
-        if s.work is .Some(work) {
+        if s.actor.is_none() && s.work is .Some(work) {
             s.actor = .Some(.{ principal: e.work_principal(work)? })
         }
         s.owner = .Some(instance)
@@ -217,7 +311,12 @@ priv fn discarding(mut s: Session, e: transactions.Engine) -> bool fails { trans
 pub fn Session.disconnect(mut s: Session, mut e: transactions.Engine)
     fails { transactions.Error, branches.Error } {
     bind(mut s, e)?
+    let _ = e.advisory_unlock(s.connection, .None)
+    s.cursors.clear()
+    s.connection = 0
+    s.current_values.clear()
     s.prepared.clear()
+    s.temporary = transactions.Temporary.new()
     s.discard = false
     abort_unit(mut s, mut e)?
     if s.target is .Historical(access, _) {
@@ -234,6 +333,7 @@ priv fn abort_unit(mut s: Session, mut e: transactions.Engine) fails { transacti
     s.pending = .None
     s.settings = .{}
     s.saved_settings = []
+    end_cursors(mut s, false)
     s.portals.clear()
 }
 
@@ -296,11 +396,15 @@ pub fn Session.execute(mut s: Session, mut e: transactions.Engine, now: u64, sql
 // it fails, release local locks and pins before reporting the storage error.
 priv fn observe_dispatch(mut s: Session, mut e: transactions.Engine, now: u64, extended: bool = false)
     needs { std.sys.Fs, commit.Events } fails { transactions.Error, branches.Error } {
-    if (try e.observe(now)) is .Err(err) {
+    try {
+        if s.credential is .Some(id) {
+            if e.login(now, id)?.is_none() { fail branches.Error.Invalid }
+        } else { e.observe(now)? }
+    } catch { err => {
         s.discard = extended
         abort_unit(mut s, mut e)?
         fail err
-    }
+    } }
 }
 
 // Parse may wait for a relation lock, but cannot stage a write.
@@ -344,10 +448,11 @@ pub fn Session.resolve_live(mut s: Session, mut e: transactions.Engine, input_co
             return s.protocol_error(mut e, "25P02")?
         }
         // Value transfer, conversion and planning all follow replacement.
-        if portal != "" && s.portals.contains(portal) { return s.protocol_error(mut e, "42P03")? }
+        if portal != "" && (s.portals.contains(portal) || s.cursors.contains(portal)) { return s.protocol_error(mut e, "42P03")? }
         drop_portal(mut s, mut e, portal, true)?
         batch.portal = portal.clone()
         s.portals.insert(portal.clone(), .{ depth: s.saved_settings.len(), execution: .Empty, description: .Empty, formats: inputs.formats.clone() })
+        batch.params.time_zone = session_zone(s)
         if (try decode_inputs(mut batch.params, inputs)) is .Err(err) { return s.protocol_error(mut e, err.code)? }
     }
     // Describe reports types after admission but before row revalidation.
@@ -396,7 +501,7 @@ pub fn Session.describe_portal(mut s: Session, mut e: transactions.Engine, name:
     if !s.portals.contains(name) { return s.protocol_error(mut e, "34000")? }
     recheck_cached(mut s, mut e)?
     let .Some(plan) = s.portals.get_view(name) else { fail transactions.Error.Invalid }
-    if s.state == .InError && (plan.returning || plan.description is .Rows { .. }) {
+    if s.state == .InError && (plan.returning.is_some() || plan.description is .Rows { .. }) {
         return s.protocol_error(mut e, "25P02")?
     }
     if plan.description is .WideReturning(_) { return s.protocol_error(mut e, "XX000")? }
@@ -451,9 +556,11 @@ pub fn Session.execute_live(mut s: Session, mut e: transactions.Engine, limit: u
     if plan.execution is .Empty { return reply(s, [.Empty]) }
     let .Rows { fields, .. } = plan.description else { return s.protocol_error(mut e, "55000")? }
     let .Some(fetch) = move remaining else {
-        return reply(s, [.Command(if plan.returning { "INSERT 0 0" } else { "SELECT 0" })])
+        return reply(s, [.Command(plan.returning.clone() ?? "SELECT 0")])
     }
     fetch.limit = limit
+    fetch.until = s.until
+    fetch.time_zone = session_zone(s)
     let output = try { take_rows(mut fetch, fields)? } catch {
         Diagnostic { code, .. } => {
             fail_portal(mut s, name)
@@ -505,7 +612,18 @@ pub fn Session.sync_live(mut s: Session, mut e: transactions.Engine) -> State
     if s.state == .Idle { s.portals.clear() }
     let now = seconds(.None)
     observe_dispatch(mut s, mut e, now)?
-    if s.state == .Idle && s.tx != 0 { let _ = finish(mut s, mut e, now, false)? }
+    if s.state == .Idle && s.tx != 0 {
+        let batch = Pending { sql: "", statements: [], path: .None, at: 0, syncing: true }
+        let results: Vec<Output> = []
+        if !validate_commit(mut s, mut e, now, batch, mut results)? {
+            s.completed = move results
+            return s.state
+        }
+        try { let _ = finish(mut s, mut e, now, false)? } catch {
+            transactions.Error.Serialization => s.completed.push(.Failure(.{ code: "40001" })),
+            _ => ?,
+        }
+    }
     s.state
 }
 
@@ -538,14 +656,26 @@ priv fn submit(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, s
     if phase == .Parse && statements.len() > 1 { return s.protocol_error(mut e, "42601")? }
     // An empty Parse has no expressions to type-check. Describe echoes
     // the supplied OIDs even when Bind cannot decode those types.
+    let catalog_inputs = !statements.is_empty() && statements[0].statement is .Catalog(_)
     if !statements.is_empty() {
         for oid in types {
-            if oid != 0 && oid != 20 && oid != 25 { return s.protocol_error(mut e, "0A000")? }
+            if oid == 21 || oid == 1043 || oid == 16 || custom_wire(oid) || oid == 2950 || oid == 3802 || catalog.element_type(oid.to_u64()) != 0 || (catalog_inputs && (oid == 26 || oid == 2205)) { continue }
+            if oid != 0 && oid != 17 && oid != 19 && oid != 20 && oid != 23 && oid != 25 { return s.protocol_error(mut e, "0A000")? }
         }
     }
     let params = Parameters { enabled: phase == .Parse, types: types.to_vec() }
+    if phase == .Parse && !statements.is_empty() { params.casts = statements[0].at.casts.clone() }
     let batch = Pending { sql: sql.clone(), statements, path: path.clone(), at: 0, phase, params, statement: name.clone() }
     run(mut s, mut e, fixed, mut batch)?
+}
+
+// A deferred check can block or produce ErrorResponse before ReadyForQuery.
+pub fn Session.sync_reply(mut s: Session, mut e: transactions.Engine) -> Reply
+    needs { std.sys.Clock, std.sys.Fs, commit.Events }
+    fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
+    let _ = s.sync_live(mut e)?
+    let results = s.take_completed()
+    reply(s, move results)
 }
 
 // Prefix results are delivered only once. Resume the exact statement
@@ -569,32 +699,64 @@ priv fn resume_at(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>
     fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
     bind(mut s, e)?
     let .Some(batch) = std.mem.replace(mut s.pending, .None) else { fail transactions.Error.Invalid }
+    if batch.syncing { return s.sync_reply(mut e)? }
     observe_dispatch(mut s, mut e, seconds(fixed), batch.phase != .Simple)?
     run(mut s, mut e, fixed, mut batch)?
+}
+
+priv fn validate_commit(mut s: Session, mut e: transactions.Engine, now: u64, batch: Pending, mut results: Vec<Output>)
+    -> bool needs { std.sys.Fs, commit.Events } fails { transactions.Error, branches.Error } {
+    if s.settings.refs.pending.is_empty() { return true }
+    let error: Diagnostic = try {
+        check_references(mut e, s.tx, now, mut s.settings.refs)?
+        return true
+    } catch {
+        transactions.Error.Waiting => {
+            s.pending = .Some(batch.clone())
+            return false
+        },
+        transactions.Error.Deadlock => .{ code: "40P01" },
+        Diagnostic { code, schema, table, column, datatype, constraint, position } => .{ code, schema, table, column, datatype, constraint, position },
+        catalog.Error.Invalid | catalog.Error.Corrupt => fail branches.Error.Corrupt,
+        _ => ?,
+    }
+    abort_unit(mut s, mut e)?
+    results.push(.Failure(move error))
+    false
 }
 
 priv fn finish(mut s: Session, mut e: transactions.Engine, now: u64, pinned_read: bool) -> transactions.Resolution
     needs { std.sys.Fs, commit.Events }
     fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
     s.portals.clear()
+    if s.tx != 0 && e.temporary_changed(s.tx)? { temporary_commit(mut e, s.tx, now)? }
     let tx = std.mem.replace(mut s.tx, 0)
     s.executed = false
     s.state = .Idle
     if tx == 0 { return .ReadOnly }
     s.saved_settings = []
-    let setting = std.mem.replace(mut s.settings, .{}).session
+    let settings = std.mem.replace(mut s.settings, .{}).session
     let cost = e.logical_cost(tx)?
+    let temporary = e.temporary_result(tx)?
     // A read without private writes can finish on its pinned view.
     let outcome = if pinned_read {
         e.abort(tx)?
         transactions.Resolution.ReadOnly
     } else { e.commit_tx(tx, now, s.actor)? }
-    if outcome is .Published(_) {
+    end_cursors(mut s, !(outcome is .RolledBack))
+    if !(outcome is .RolledBack) && temporary is .Some(data) {
+        s.temporary = data.clone()
+    }
+    if outcome is .Published(_) || (outcome is .ReadOnly && temporary.is_some()) {
         s.committed.rows = session_total(s.committed.rows, cost.rows)
         s.committed.write_bytes = session_total(s.committed.write_bytes, cost.write_bytes)
     }
-    if !(outcome is .RolledBack) && setting is .Some(value) {
-        s.committed_name = value.clone()
+    if !(outcome is .RolledBack) {
+        for key in settings.keys() {
+            if settings.get_cloned(key) is .Some(.Some(value)) {
+                s.committed_settings.insert(key.clone(), move value)
+            } else { let _ = s.committed_settings.remove(key) }
+        }
     }
     outcome
 }
@@ -609,6 +771,18 @@ priv fn same_result(previous: Output, current: Output) -> bool {
         if old[i].name != fields[i].name || old[i].oid != fields[i].oid || old[i].modifier != fields[i].modifier { return false }
     }
     true
+}
+
+// A failed custom plan is not a sample. An earlier generic estimate
+// survives even if folding the custom plan's assignment subsequently fails.
+priv fn remember_plan(mut s: Session, batch: Pending, failed: bool) fails { transactions.Error } {
+    let .Some(plan) = s.prepared.get_view(batch.statement) else { fail transactions.Error.Invalid }
+    let history = if failed { plan.batch.params.history } else { batch.params.history }
+    history.generic = batch.params.history.generic
+    if history == plan.batch.params.history { return }
+    let .Some(source) = s.prepared.remove(batch.statement) else { fail transactions.Error.Invalid }
+    source.batch.params.history = history
+    s.prepared.insert(batch.statement.clone(), move source)
 }
 
 priv fn run(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, mut batch: Pending) -> Reply
@@ -634,16 +808,13 @@ priv fn run(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, mut 
                 if !same_result(plan.description, results[0]) { return s.protocol_error(mut e, "0A000")? }
                 if batch.phase == .Describe && results[0] is .WideReturning(_) { return s.protocol_error(mut e, "XX000")? }
                 if batch.phase is .Bind(count) {
-                    if batch.params.history.samples != plan.batch.params.history.samples {
-                        let .Some(source) = s.prepared.remove(batch.statement) else { fail transactions.Error.Invalid }
-                        source.batch.params.history = batch.params.history
-                        s.prepared.insert(batch.statement.clone(), move source)
-                    }
+                    remember_plan(mut s, batch, false)?
                     // A wrong result count fails after installing the descriptor.
                     if !batch.statements.is_empty() {
                         let .Some(portal) = s.portals.remove(batch.portal) else { fail transactions.Error.Invalid }
                         portal.binding = batch.binding.clone()
-                        portal.returning = batch.statements[0].statement is .Insert { returning, .. } && !returning.is_empty()
+                        portal.returning = drained_tag(batch.statements[0].statement)
+                        portal.temporary = batch.temporary
                         batch.fetch.formats = portal.formats.clone()
                         portal.execution = .Ready(batch.clone())
                         portal.description = results[0].clone()
@@ -661,6 +832,10 @@ priv fn run(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, mut 
             }
         }
     } catch {
+        branches.Error.Capacity => results.push(.Failure(.{ code: "53100" })),
+        transactions.Error.Serialization => {
+            results.push(.Failure(.{ code: "40001" }))
+        },
         err => {
             s.completed = move results
             reject(mut s, mut e, batch.phase != .Simple)?
@@ -668,6 +843,7 @@ priv fn run(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, mut 
         },
     }
     if !results.is_empty() && results[results.len()-1] is .Failure(_) {
+        if batch.phase is .Bind(_) { remember_plan(mut s, batch, true)? }
         if batch.phase == .Execute { fail_portal(mut s, batch.portal) }
         reject(mut s, mut e, batch.phase != .Simple)?
     }
@@ -691,6 +867,7 @@ priv fn savepoint_command(mut s: Session, mut e: transactions.Engine, command: p
             e.rollback_to(s.tx, name)?
             let depth = e.savepoint_depth(s.tx)?
             s.saved_settings.truncate(depth)
+            cursor_savepoint(mut s, depth, true)
             // Engine already discarded the matching SELECT readers.
             for key in s.portals.keys() {
                 if s.portals.get_view(key) is .Some(portal) && portal.depth >= depth {
@@ -705,6 +882,7 @@ priv fn savepoint_command(mut s: Session, mut e: transactions.Engine, command: p
             e.release(s.tx, name)?
             let depth = e.savepoint_depth(s.tx)?
             s.saved_settings.truncate(depth)
+            cursor_savepoint(mut s, depth, false)
             for key in s.portals.keys() {
                 if s.portals.remove(key) is .Some(portal) {
                     if portal.depth > depth { portal.depth = depth }
@@ -716,6 +894,34 @@ priv fn savepoint_command(mut s: Session, mut e: transactions.Engine, command: p
     }
 }
 
+priv fn start_unit(mut s: Session, mut e: transactions.Engine, now: u64, chain: bool)
+    needs { std.sys.Fs, commit.Events } fails { transactions.Error, branches.Error } {
+    let historical = s.target is .Historical(_, _)
+    if s.actor is .Some(by) && s.work.is_none() { s.work = e.account(by.principal)? }
+    s.tx = match s.target {
+        .Live(branch) => match s.work {
+            .Some(work) => e.begin_work_at(branch, work, now)?,
+            .None => e.begin_at(branch, .ReadCommitted, false, now)?,
+        },
+        .Historical(access, _) => e.begin_history(access, now)?,
+        .Closed => fail transactions.Error.Invalid,
+    }
+    if s.actor is .Some(by) { e.identify(s.tx, by.principal)? }
+    if s.connection == 0 { s.connection = s.tx }
+    e.advisory_session(s.tx, s.connection)?
+    e.attach_temporary(s.tx, s.temporary)?
+    if !chain {
+        s.isolation = if historical { "repeatable read" } else { default_level(s) }
+        s.read_only = historical || setting(s, "default_transaction_read_only") == .Some("on")
+        s.deferrable = setting(s, "default_transaction_deferrable") == .Some("on")
+    }
+    s.initial_modes = .Some((s.isolation.clone(),s.read_only,s.deferrable))
+    if !historical {
+        let .Ok(level) = try isolation_level(s.isolation) else { fail transactions.Error.Invalid }
+        if !e.configure(s.tx, level, s.read_only)? { fail transactions.Error.Invalid }
+    }
+}
+
 priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, mut batch: Pending,
     mut results: Vec<Output>)
     needs { std.sys.Clock, std.sys.Fs, commit.Events, Pglz }
@@ -723,9 +929,21 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
     for i in batch.at..batch.statements.len() {
         let now = seconds(fixed)
         observe_dispatch(mut s, mut e, now)?
+        if batch.completing is .Some(output) {
+            if !validate_commit(mut s, mut e, now, batch, mut results)? { return }
+            let _ = finish(mut s, mut e, now, false)?
+            results.push(output.clone())
+            return
+        }
+        if batch.phase == .Simple && i > 0 { batch.fetch = .{}; batch.binding = .Deferred; batch.temporary = false }
+        batch.fetch.until = s.until
+        batch.fetch.time_zone = session_zone(s)
+        batch.params.time_zone = session_zone(s)
+        e.limit_time(s.until)
         let located = batch.statements[i]
+        if timed_out(s) { results.push(.Failure(.{ code: "53400" })); return }
         let historical = s.target is .Historical(_, _)
-        let locking = historical && located.locking.is_some()
+        let locking = located.locking.is_some() && (historical || located.at.update_lock.is_some())
         let stmt = if locking { located.locking ?? located.statement } else { located.statement }
         // Check the original identity before analysis or a failed-block
         // diagnostic. A newly bound rollback remains available for cleanup.
@@ -734,11 +952,26 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
             results.push(.Failure(.{ code: "25P02" }))
             return
         }
+        if s.credential.is_some() {
+            let required = statement_rights(stmt, located.locking.is_some())
+            if (s.rights & required) != required {
+                results.push(.Failure(.{ code: "42501" }))
+                return
+            }
+        }
+        if located.tracking {
+            if !historical { check_target(s, mut e, now)? }
+            let result = if analyzing(batch.phase) { tracking_result([]) } else { track(mut s, mut e)? }
+            let failed = result is .Failure(_)
+            results.push(result)
+            if failed { return }
+            continue
+        }
         if analyzing(batch.phase) {
-            // Utility statements have no row metadata. Transaction control
+            // SHOW returns a row descriptor. Transaction control
             // and DDL take effect at Execute, never at Parse or Describe.
             match stmt {
-                .Select { .. } | .ObjectIds(_) | .Insert { .. } | .Update { .. } | .Delete { .. } => {},
+                .Merge(_,_,_) | .SequenceCall(_,_,_,_,_) | .FetchCursor(_, _, _, _) | .AdvisoryCalls(_) | .Show(_) | .JoinRows(_) | .Select { .. } | .ObjectIds(_) | .ConnectionValues(_) | .Catalog(_) | .Insert { .. } | .Update { .. } | .Delete { .. } => {},
                 .Unsupported if located.savepoint.is_none() => {
                     results.push(.Failure(.{ code: "0A000" }))
                     return
@@ -750,19 +983,37 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
                 },
             }
         }
+        s.fresh = false
         if ends_block(stmt) {
             // A multi-statement Query can have a transaction ID even
             // though the client has not started an explicit block.
+            if s.state == .InError && s.saved_settings.is_empty() {
+                let .Some((level, read_only, deferrable)) = s.initial_modes.clone() else { fail transactions.Error.Invalid }
+                s.isolation = level
+                s.read_only = read_only
+                s.deferrable = deferrable
+            }
             let outside = s.state is .Idle
-            let tag = if stmt is .Rollback || s.state is .InError {
+            if outside && stmt is .Chain(_) { results.push(.Failure(.{ code: "25P01" })); return }
+            let tag = if stmt is .Rollback || stmt is .Chain(false) || s.state is .InError {
+                // Rolling back must work on a full disk. Its outcome then stays unknown.
+                if s.tx != 0 && s.actor is .Some(by) {
+                    let _ = try { e.aborting(now, s.tx, by)?; true } catch { branches.Error.Capacity => false, _ => ? }
+                }
                 abort_unit(mut s, mut e)?
                 "ROLLBACK"
             } else {
                 if s.tx == 0 { check_target(s, mut e, now)? }
+                batch.at = i
+                if !validate_commit(mut s, mut e, now, batch, mut results)? { return }
                 let outcome = finish(mut s, mut e, now, false)?
                 if outcome is .RolledBack { "ROLLBACK" } else { "COMMIT" }
             }
-            if outside { results.push(.Warning(.NoTransaction)) }
+            if outside && message_level(s) != "error" { results.push(.Warning(.NoTransaction)) }
+            if stmt is .Chain(_) {
+                start_unit(mut s, mut e, now, true)?
+                s.state = .InTrans
+            }
             results.push(.Command(tag))
             continue
         }
@@ -770,52 +1021,199 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
         // Recheck the original identity before either can return anything.
         if !historical && s.tx != 0 { check_target(s, mut e, now)? }
         if s.tx == 0 {
-            s.tx = match s.target {
-                .Live(branch) => match s.work {
-                    .Some(work) => e.begin_work_at(branch, work, now)?,
-                    .None => e.begin_at(branch, .ReadCommitted, false, now)?,
-                },
-                .Historical(access, _) => e.begin_history(access, now)?,
-                .Closed => fail transactions.Error.Invalid,
-            }
+            start_unit(mut s, mut e, now, false)?
         }
-        if stmt is .Begin {
+        if stmt is .Begin || stmt is .BeginWith(_) {
+            if stmt is .BeginWith(options) && s.state is .Idle {
+                try { set_transaction(mut s, mut e, options, false)? } catch {
+                    Diagnostic { code, .. } => { results.push(.Failure(.{ code })); return },
+                    _ => ?,
+                }
+            }
             if batch.phase == .Simple { drop_portal(mut s, mut e)? }
-            if s.state is .InTrans { results.push(.Warning(.AlreadyInTransaction)) }
+            if s.state is .InTrans && message_level(s) != "error" { results.push(.Warning(.AlreadyInTransaction)) }
+            s.fresh = s.state == .Idle && i == 0 && !s.executed
             s.state = .InTrans
-            results.push(.Command("BEGIN"))
+            results.push(.Command(if located.at.start_transaction { "START TRANSACTION" } else { "BEGIN" }))
             continue
         }
         // Utility commands enter execution directly. DML still has to
         // resolve its operands before replacing the unnamed portal.
-        let command_started = located.savepoint.is_some() || stmt is .Create { .. } || stmt is .Add { .. } ||
-            stmt is .Index { .. } || stmt is .DropIndex(_)
+        let command_started = stmt is .ChangeDomain(_,_) || stmt is .AuthorizationChange(_) || located.savepoint.is_some() || stmt is .CreateSchema { .. } || stmt is .Create { .. } || stmt is .Add { .. } || stmt is .AlterColumn { .. } ||
+            stmt is .Index { .. } || stmt is .DropIndex(_) || stmt is .DropTable { .. } || stmt is .Deallocate(_) || stmt is .AddReference { .. } || stmt is .Constraints(_) ||
+            changes_relations(stmt)
         // Simple Query replaces the unnamed portal before a utility
         // command checks whether the relation is still in use.
         if batch.phase == .Simple && command_started { drop_portal(mut s, mut e)? }
         let answer: Option<Output> = try {
             if located.savepoint is .Some(command) {
                 .Some(savepoint_command(mut s, mut e, command)?)
-            } else if stmt is .SetApplicationName { value, local } {
-                let setting: Option<str> = match value {
-                    .Some(name) => .Some(application_identifier(name)),
-                    .None => .None,
+            } else if stmt is .SequenceCall(op, name, label, value, called) {
+                let fields: Vec<Field> = [.{ name: label.clone(), oid: 20 }]
+                if analyzing(batch.phase) { .Some(.Rows { fields, tag: "", rows: [], path: .Heap }) }
+                else {
+                    let n = sequence_value(mut e,mut s,now,op,name,value,called)?
+                    .Some(.Rows { fields, tag: "SELECT 1", rows: [[.Some("$n")]], path: .Heap })
                 }
-                if local {
-                    if s.state is .Idle && batch.statements.len() == 1 { results.push(.Warning(.LocalOutside)) }
-                    s.settings.local = .Some(setting)
+            } else if stmt is .SequenceDdl(tag,schema,name,node) {
+                .Some(sequence_ddl(mut e,s,now,tag,schema,name,node)?)
+            } else if stmt is .SetTransaction(options, defaults) {
+                set_transaction(mut s, mut e, options, defaults)?
+                .Some(.Command("SET"))
+            } else if stmt is .Set { name, value, reset, .. } && name == "transaction_isolation" {
+                let level = std.text.ascii_lower_str(value ?? default_level(s))
+                set_transaction(mut s, mut e, .{ isolation: .Some(level) }, false)?
+                .Some(.Command(if reset { "RESET" } else { "SET" }))
+            } else if stmt is .ResetAll {
+                reset_all(mut s)
+                .Some(.Command("RESET"))
+            } else if stmt is .DiscardAll {
+                if s.state != .Idle || batch.statements.len() != 1 || s.executed { fail Diagnostic { code: "25001" } }
+                reset_all(mut s, true)
+                s.temporary = transactions.Temporary.new()
+                e.attach_temporary(s.tx, s.temporary)?
+                let _ = e.advisory_unlock(s.connection, .None)
+                s.cursors.clear()
+                s.prepared.clear()
+                s.current_values.clear()
+                .Some(.Command("DISCARD ALL"))
+            } else if stmt is .AdvisoryCalls(calls) {
+                .Some(advisory_select(mut e, s, now, calls, analyzing(batch.phase), mut batch.params, mut batch.advisory, batch.fetch.formats)?)
+            } else if stmt is .Deallocate(name) {
+                if name is .Some(id) {
+                    if s.prepared.remove(id).is_none() { fail Diagnostic { code: "26000" } }
+                    .Some(.Command("DEALLOCATE"))
                 } else {
-                    s.settings.session = .Some(setting)
-                    s.settings.local = .None
+                    s.prepared.clear()
+                    .Some(.Command("DEALLOCATE ALL"))
                 }
-                .Some(Output.SetApplicationName(value.clone()))
-            } else if historical && (locking || !(stmt is .Select { .. } || stmt is .ObjectIds(_) || stmt is .Unsupported)) {
+            } else if stmt is .Constraints(defer_all) {
+                if !defer_all { check_references(mut e, s.tx, now, mut s.settings.refs)? }
+                s.settings.refs.mode = .Some(defer_all)
+                .Some(.Command("SET CONSTRAINTS"))
+            } else if stmt is .Show(name) {
+                let (label, value) = show_setting(s, name)?
+                let rows: Vec<Vec<Option<str>>> = []
+                if !analyzing(batch.phase) {
+                    check_output_formats(batch.fetch.formats)?
+                    rows.push([.Some(value)])
+                }
+                .Some(.Rows { tag: if analyzing(batch.phase) { "" } else { "SHOW" },
+                    fields: [.{ name: label, oid: 25 }], rows, path: .Heap })
+            } else if stmt is .Set { name, value, local, reset } {
+                if local && s.state is .Idle && batch.statements.len() == 1 && message_level(s) != "error" {
+                    results.push(.Warning(.LocalOutside))
+                }
+                if name == "role" || name == "session_authorization" {
+                    .Some(set_role(mut e, mut s, now, name, value, local, reset)?)
+                } else { .Some(assign_setting(mut s, name, value, local, reset)?) }
+            } else if stmt is .DeclareCursor(name, options, query) {
+                let hold = (options & 32) != 0
+                if !hold && s.state == .Idle && batch.statements.len() == 1 { fail Diagnostic { code: "25P01" } }
+                if s.cursors.contains(name) || s.portals.contains(name) { fail Diagnostic { code: "42P03" } }
+                let .Some(sources) = read_sources(mut e, s, query, .Simple, mut batch.binding)? else { fail transactions.Error.Waiting }
+                e.start_at(s.tx, now)?
+                let fetch = Fetch { until: s.until, time_zone: session_zone(s), defer_errors: !hold }
+                let result = catalog_query(mut e, s, query, sources, false, mut batch.params, mut fetch)?
+                e.end_statement(s.tx)?
+                let .Rows { fields, rows, .. } = move result else { fail Diagnostic { code: "0A000" } }
+                s.cursors.insert(name.clone(), .{ fields, rows, depth: s.saved_settings.len(), hold, binary: (options & 1) != 0,
+                    scroll: (options & 4) == 0, error: move fetch.late_error })
+                .Some(.Command("DECLARE CURSOR"))
+            } else if stmt is .FetchCursor(name, direction, count, moving) {
+                .Some(cursor_fetch(mut s, name, direction, count, moving, batch.phase)?)
+            } else if stmt is .CloseCursor(name) {
+                if name is .Some(id) {
+                    if s.cursors.remove(id).is_none() { fail Diagnostic { code: "34000" } }
+                } else { s.cursors.clear() }
+                .Some(.Command("CLOSE CURSOR"))
+            } else if stmt is .Prepare(id, kinds, query) {
+                if s.prepared.contains(id) { fail Diagnostic { code: "42P05" } }
+                let plan = parser.Located { statement: .Catalog(query.clone()), at: located.at.clone() }
+                let binding = Binding.Deferred
+                let .Some(sources) = read_sources(mut e, s, query, .Parse, mut binding)? else { fail transactions.Error.Waiting }
+                e.start_at(s.tx, now)?
+                let params = sql_parameters(kinds)?
+                let description = catalog_query(mut e, s, query, sources, true, mut params, mut batch.fetch)?
+                if params.types.contains(0) { fail Diagnostic { code: "42P18" } }
+                let dependencies: Vec<(str,Vec<u8>)> = []
+                for source in sources {
+                    let definition = e.get(s.tx,catalog.table_key(source.name)?)? ?? fail Diagnostic { code: "42P01" }
+                    dependencies.push((source.name.clone(),definition))
+                }
+                e.end_statement(s.tx)?
+                let prepared = Pending { statement: id.clone(), params, statements: [plan], sql: batch.sql.clone(), at: 0, path: .None, phase: .Parse }
+                s.prepared.insert(id.clone(), .{ batch: prepared, description, path: search_path(s), dependencies })
+                .Some(.Command("PREPARE"))
+            } else if stmt is .Execute(id, args) {
+                let .Some(prepared) = s.prepared.get_view(id) else { fail Diagnostic { code: "26000" } }
+                if prepared.batch.statements.len() != 1 { fail Diagnostic { code: "0A000" } }
+                let .Catalog(query) = prepared.batch.statements[0].statement else { fail Diagnostic { code: "0A000" } }
+                let .Some(sources) = read_sources(mut e,s,query,.Simple,mut batch.binding,prepared.dependencies)? else { fail transactions.Error.Waiting }
+                e.start_at(s.tx, now)?
+                if prepared.path == search_path(s) && sources.len() == prepared.dependencies.len() {
+                    let valid = for (name,bytes) in prepared.dependencies {
+                        if e.get(s.tx,catalog.table_key(name)?)? != .Some(bytes.clone()) { break false }
+                    } else { true }
+                    if valid {
+                        for j in 0..sources.len() { sources[j].name = prepared.dependencies[j].0.clone() }
+                    }
+                }
+                let params = sql_arguments(prepared.batch.params, args)?
+                let result = catalog_query(mut e, s, query, sources, false, mut params, mut batch.fetch)?
+                if !same_result(prepared.description, result) { fail Diagnostic { code: "0A000" } }
+                e.end_statement(s.tx)?
+                .Some(result)
+            } else if s.read_only && !private_dml(e, s, stmt, batch.phase, batch.temporary)? && (locking || !(stmt is .Copy { from: false, .. } || stmt is .JoinRows(_) || stmt is .Select { .. } || stmt is .ObjectIds(_) || stmt is .Catalog(_) || stmt is .ConnectionValues(_) || stmt is .Unsupported)) {
+                if !historical && batch.phase == .Simple { fail Diagnostic { code: "25006" } }
                 .Some(read_only_command(mut e, s.tx, now, stmt, located.at, s.origins, batch.phase, mut batch.params, mut command_started)?)
-            } else if stmt is .DropIndex(name) { drop_index(mut e, s.tx, now, name, mut batch.drop_lock, in_use(s, name))? }
-            else { execute_one(mut e, s, now, stmt, located.at, batch.path, batch.phase, batch.portal, mut batch.binding, mut batch.params, mut batch.fetch, mut command_started)? }
+            } else if stmt is .AuthorizationChange(change) {
+                change_authorization(mut e, s, now, change)?
+            } else if stmt is .ChangeDomain(create, node) {
+                if current_user(s) != "postgres" { fail Diagnostic { code: "42501" } }
+                change_domain(mut e,s,now,create,node)?
+            } else if stmt is .CreateSchema { name, missing_ok } {
+                if current_user(s) != login_name(s) { fail Diagnostic { code: "42501" } }
+                .Some(create_schema(mut e, s, now, name, missing_ok, mut results)?)
+            } else if stmt is .Copy { query: .Some(query), options, .. } {
+                let format = copy_format(options, false)?
+                batch.fetch.limit = 0
+                batch.fetch.formats = if format.kind == .Binary { [1] } else { [] }
+                let refs = References { mode: s.settings.refs.mode }
+                let result = execute_one(mut e, s, now, .Catalog(query.clone()), located.at, .None, .Simple, "",
+                    mut batch.binding, mut batch.temporary, mut batch.params, mut batch.fetch, mut command_started, mut refs, mut results)?
+                for event in move refs.pending { s.settings.refs.pending.push(move event) }
+                if move result is .Some(rows) { .Some(copy_output(format, move rows)?) } else { .None }
+            } else if changes_relations(stmt) {
+                change_relations(mut e, s, now, stmt, mut results)?
+            } else if stmt is .DropIndex(input) {
+                if current_user(s) != login_name(s) { fail Diagnostic { code: "42501" } }
+                let name = relation_name("", input)
+                let temporary = e.temporary_exists(s.tx, catalog.table_key(name)?)?
+                drop_index(mut e, s.tx, now, name, mut batch.drop_lock, in_use(s, name, temporary), temporary)?
+            } else {
+                if located.shadow is .Some((name, _)) && batch.phase != .Execute {
+                    batch.temporary = e.temporary_exists(s.tx, catalog.table_key(name)?)?
+                }
+                let resolved = if batch.temporary && located.shadow is .Some((_, ordinary)) { ordinary } else { stmt }
+                if stmt is .Copy { .. } {
+                    batch.fetch.limit = 0
+                    batch.fetch.formats = []
+                    batch.fetch.input = std.mem.replace(mut batch.input, .None)
+                }
+                // Append events only once the entire statement has succeeded.
+                let refs = References { mode: s.settings.refs.mode }
+                let result = execute_one(mut e, s, now, resolved, located.at, batch.path, if stmt is .Copy { .. } { .Simple } else { batch.phase }, batch.portal,
+                    mut batch.binding, mut batch.temporary, mut batch.params, mut batch.fetch, mut command_started, mut refs, mut results)?
+                for event in move refs.pending { s.settings.refs.pending.push(move event) }
+                result
+            }
         } catch {
-            Diagnostic { code, schema, table, column, constraint, position } =>
-                .Some(.Failure(.{ code, schema, table, column, constraint, position: parser.character_position(batch.sql, position) })),
+            Diagnostic { code, schema, table, column, datatype, constraint, position } =>
+                .Some(.Failure(.{ code, schema, table, column, datatype, constraint, position: if stmt is .Execute(id, _) && s.prepared.get_view(id) is .Some(plan) { parser.character_position(plan.batch.sql, position) } else { parser.character_position(batch.sql, position) } })),
+            transactions.Error.Serialization => .Some(.Failure(.{ code: "40001" })),
+            transactions.Error.LockUnavailable => .Some(.Failure(.{ code: "55P03" })),
+            transactions.Error.ReadOnly => .Some(.Failure(.{ code: "25006" })),
             transactions.Error.MissingSavepoint => .Some(.Failure(.{ code: "3B001" })),
             transactions.Error.Waiting => .None,
             transactions.Error.BudgetExceeded => .Some(.Failure(.{ code: "53400" })),
@@ -830,24 +1228,42 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
             } else if command_started {
                 // A failed Simple Query with RETURNING still has a row
                 // descriptor. Describe must reject it in the failed block.
-                let returning = stmt is .Insert { returning: targets, .. } && !targets.is_empty()
+                let returning = drained_tag(stmt)
                 drop_portal(mut s, mut e, batch.portal, batch.phase != .Simple)?
                 s.portals.insert(batch.portal.clone(), .{ depth: s.saved_settings.len(), execution: .Finished, description: .Empty, formats: [], returning })
             }
         }
         let .Some(output) = answer else {
             batch.at = i
+            // A retry after a lock wait decodes the same input again.
+            batch.input = std.mem.replace(mut batch.fetch.input, .None)
             s.pending = .Some(batch.clone())
             return
         }
         if output is .Failure(_) { results.push(output); break }
+        if output is .CopyIn { .. } {
+            results.push(output)
+            batch.at = i
+            batch.receiving = true
+            s.pending = .Some(batch.clone())
+            return
+        }
+        batch.fetch.input = .None
+        if timed_out(s) { results.push(.Failure(.{ code: "53400" })); return }
         if batch.phase == .Execute {
             s.executed = true
         } else if batch.phase == .Simple && s.state is .Idle && i + 1 == batch.statements.len() {
             // The last statement is only complete after implicit commit.
             let end = seconds(fixed)
-            observe_dispatch(mut s, mut e, end)?
+            if !s.settings.refs.pending.is_empty() {
+                observe_dispatch(mut s, mut e, end)?
+                batch.at = i
+                batch.completing = .Some(output.clone())
+                if !validate_commit(mut s, mut e, end, batch, mut results)? { return }
+            }
             let pinned_read = output is .Rows { .. } && !e.has_writes(s.tx)?
+            // A read can finish its admitted fetch through a deadline.
+            if pinned_read { e.observe(end)? } else { observe_dispatch(mut s, mut e, end)? }
             let _ = finish(mut s, mut e, end, pinned_read)?
         }
         results.push(output)
@@ -857,22 +1273,25 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
 // A malformed Query or Sync owns an immediate ReadyForQuery. Even a
 // malformed Sync ends discard, without committing the failed unit.
 @derive(Copy)
-pub enum ErrorSource { Extended, Query, Sync }
+pub enum ErrorSource { Extended, Query, Sync, CancelledQuery, CancelledParse }
 
 pub fn Session.protocol_error(mut s: Session, mut e: transactions.Engine, code: str, source: ErrorSource = .Extended) -> Reply
     fails { transactions.Error, branches.Error } {
     if discarding(mut s, e)? && !(source is .Sync) { return reply(s, []) }
-    reject(mut s, mut e, source is .Extended)?
+    // Queued cancellation bypasses submit. Apply its statement lifetime
+    // rule before rejecting the unit, leaving unrelated frames alone.
+    if source is .CancelledQuery || source is .CancelledParse { let _ = s.prepared.remove("") }
+    reject(mut s, mut e, source is .Extended || source is .CancelledParse)?
     reply(s, [.Failure(.{ code: code.clone() })])
 }
 
 // A suspended Query already emitted its completed prefix. Discard its
 // continuation before failing the transaction, leaving queued Queries alone.
-pub fn Session.cancel(mut s: Session, mut e: transactions.Engine) -> Reply
+pub fn Session.cancel(mut s: Session, mut e: transactions.Engine, code: str = "57014") -> Reply
     fails { transactions.Error, branches.Error } {
     bind(mut s, e)?
     let .Some(batch) = std.mem.replace(mut s.pending, .None) else { fail transactions.Error.Invalid }
     if batch.phase == .Execute { fail_portal(mut s, batch.portal) }
     reject(mut s, mut e, batch.phase != .Simple)?
-    reply(s, [.Failure(.{ code: "57014" })])
+    reply(s, [.Failure(.{ code: code.clone() })])
 }

@@ -1,0 +1,437 @@
+namespace executor
+
+// A SQL type without its own key kind is stored as PostgreSQL's canonical
+// output text, timestamptz in UTC. int2 shares the int4 representation.
+// Assign, compare, index and sort such a column only through this file.
+priv fn custom_field(field: catalog.Field) -> bool { field.numeric.is_some() || field.stored_oid != 0 }
+
+priv fn session_zone(s: Session) -> str { setting(s, "timezone") ?? "UTC" }
+
+// A column of this type with the given atttypmod, as an array element is.
+priv fn typed_field(oid: u64, modifier: i64) -> catalog.Field {
+    let length = if modifier >= 4 { (modifier - 4).to_u32() } else { 0u32 }
+    match oid {
+        1700 => .{ name: "", kind: .TextC, numeric: .Some(modifier) },
+        1043 => .{ name: "", kind: .Varchar(length) },
+        1042 => .{ name: "", kind: .Varchar(length), stored_oid: 1042 },
+        16 => .{ name: "", kind: .Boolean }, 17 => .{ name: "", kind: .Bytea }, 20 => .{ name: "", kind: .Bigint },
+        21 => .{ name: "", kind: .Int4, stored_oid: 21 }, 23 => .{ name: "", kind: .Int4 }, 25 => .{ name: "", kind: .TextC },
+        _ => .{ name: "", kind: .TextC, stored_oid: oid.to_u32(), precision: modifier },
+    }
+}
+
+// None unless every value of this column is itself an array.
+priv fn element_field(field: catalog.Field) -> Option<catalog.Field> {
+    let element = catalog.element_type(field.stored_oid.to_u64())
+    if element == 0 { .None } else { .Some(typed_field(element, field.numeric ?? -1)) }
+}
+
+// The definition of a parsed column type.
+priv fn column_field(col: parser.Column) -> catalog.Field {
+    let field = catalog.Field { name: col.name.clone(), stored_oid: col.stored_oid, precision: col.precision, collation: col.collation.clone(),
+        numeric: col.numeric, serial: col.kind is .Serial, is_name: col.kind is .Name,
+        kind: match col.kind { .Serial | .Int4 => .Int4, .Name | .Text => .TextC, .Boolean => .Boolean, .Varchar(n) => .Varchar(n), .Bytea => .Bytea, .Bigint => .Bigint } }
+    if !col.array { return field }
+    let modifier = field_modifier(field)
+    .{ name: col.name.clone(), kind: .TextC, stored_oid: catalog.array_type(field_oid(field)).to_u32(),
+        numeric: if modifier == -1 { .None } else { .Some(modifier) } }
+}
+
+// Bias a signed integer so that equal-width digits sort numerically.
+priv fn biased(n: i64) -> str {
+    let digits = "${n.to_u64() ^ 0x8000_0000_0000_0000}"
+    "${std.text.repeat("0", 20 - digits.len())}$digits"
+}
+
+// Class, decimal exponent and significant digits. Complement a negative
+// magnitude and end it above every digit, so that -1.5 sorts below -1.
+priv fn numeric_order(raw: str) -> str fails { Diagnostic } {
+    let n = decimal_input(raw)?
+    if n.special != 0 { return if n.special < 0 { "0" } else if n.special == 1 { "4" } else { "5" } }
+    if n.digits.is_empty() { return "2" }
+    let first = 0u64
+    while n.digits[first] == 0 { first += 1 }
+    let out: Vec<u8> = [if n.negative { '1' } else { '3' }]
+    for byte in std.bytes.of_str("${500000 + n.digits.len().to_i64() - n.scale}") {
+        out.push(if n.negative { '0' + ('9' - byte) } else { byte })
+    }
+    let pos = n.digits.len()
+    while pos > first {
+        pos -= 1
+        out.push('0' + if n.negative { 9 - n.digits[pos] } else { n.digits[pos] })
+    }
+    if n.negative { out.push('~') }
+    std.text.from_utf8(out) ?? fail Diagnostic { code: "XX000" }
+}
+
+// real compares with other numbers as double precision.
+priv fn widen_real(text: str) -> str fails { Diagnostic } {
+    let n = std.num.parse_f64(text) ?? fail Diagnostic { code: "22P02" }
+    float_output(n.to_f32().to_f64(), 701)?
+}
+
+// End a component of an ordered key. The end sorts below every byte of a
+// longer component, and 2 escapes a literal 1 or 2.
+priv fn order_part(mut out: Vec<u8>, text: str) {
+    for byte in std.bytes.of_str(text) {
+        if byte == 1 || byte == 2 { out.push(2); out.push(byte + 1) } else { out.push(byte) }
+    }
+    out.push(1)
+}
+
+priv fn order_count(mut out: Vec<u8>, n: u64) { out.push_str("${10000000000 + n}"[1..]) }
+
+// PostgreSQL's jsonb order: null, strings, numbers, booleans, arrays by
+// length, then objects by size. An empty top-level array sorts first.
+priv fn order_json(mut out: Vec<u8>, node: std.json.Value, root: bool = false) fails { Diagnostic } {
+    if root { out.push(match node { .List { items } => if items.len() == 0 { '0' } else { '2' }, .Object { .. } => '3', _ => '1' }) }
+    match node {
+        .Null => out.push('0'),
+        .Str { value } => { out.push('1'); order_part(mut out, value) },
+        .Number { value } => { out.push('2'); order_part(mut out, numeric_order(value.text)?) },
+        .Bool { value } => out.push_str(if value { "3t" } else { "3f" }),
+        .List { items } => {
+            out.push('4')
+            order_count(mut out, items.len())
+            for i in 0..items.len() { order_json(mut out, items.get(i))? }
+        },
+        .Object { .. } => {
+            let names = json_keys(node)
+            out.push('5')
+            order_count(mut out, names.len())
+            for name in names {
+                order_part(mut out, name)
+                order_json(mut out, node.get(name) ?? fail Diagnostic { code: "XX000" })?
+            }
+        },
+    }
+}
+
+// Compare elements first, with NULL above every value and a prefix below
+// the longer array, and only then the number of dimensions and the bounds.
+priv fn order_array(element: u64, raw: str) -> str fails { Diagnostic } {
+    let array = stored_array(raw)?
+    let out: Vec<u8> = []
+    for item in array.cells {
+        if item == "n" { out.push('2') } else { out.push('1'); order_part(mut out, order_text(element, item[1..].clone())?) }
+    }
+    out.push('0')
+    order_count(mut out, array.bounds.len())
+    for (_, length) in array.bounds { order_count(mut out, length) }
+    for (lower, _) in array.bounds { out.push_str(biased(lower)) }
+    std.text.from_utf8(out) ?? fail Diagnostic { code: "XX000" }
+}
+
+// Equal SQL values have equal results and bytewise order is SQL order.
+priv fn order_text(oid: u64, text: str) -> str fails { Diagnostic } {
+    let element = catalog.element_type(oid)
+    if element != 0 { return order_array(element, text)? }
+    match oid {
+        3802 => {
+            let out: Vec<u8> = []
+            order_json(mut out, json_input(text)?, true)?
+            std.text.from_utf8(out) ?? fail Diagnostic { code: "XX000" }
+        },
+        1700 | 701 => numeric_order(text)?,
+        700 => numeric_order(widen_real(text)?)?,
+        1042 => unpad(text),
+        1184 if !text.ends_with("infinity") => stamp_text(stamp_value(text, 1184, "UTC", 0)?, 1184, "UTC")?,
+        1186 if !text.ends_with("infinity") => {
+            let span = span_value(text, 0)?
+            biased((span.months*30 + span.days)*DAY_US + span.micros)
+        },
+        _ => text.clone(),
+    }
+}
+
+priv fn filter_cell(oid: u64, value: keys.Value) -> keys.Value fails { Diagnostic } {
+    if value is .Text(text) { return .Text(order_text(oid, text)?) }
+    value.clone()
+}
+
+// The form of a stored value inside every primary, unique and ordered key.
+priv fn key_cell(field: catalog.Field, value: keys.Value) -> keys.Value fails { Diagnostic } {
+    if !custom_field(field) { return value.clone() }
+    filter_cell(field_oid(field), value)?
+}
+
+priv fn key_cells(table: catalog.Table, values: [keys.Value], first: u64, tail: [u64]) -> Vec<keys.Value> fails { Diagnostic } {
+    let result = [key_cell(table.columns[first], values[first])?]
+    for pos in tail { result.push(key_cell(table.columns[pos], values[pos])?) }
+    result
+}
+
+// PostgreSQL's implicit and assignment casts between the supported types.
+// Assignment to a string type uses the source's output function.
+priv fn assignable(source: u64, oid: u64) -> bool {
+    if source == oid || source == 705 { return true }
+    let element = catalog.element_type(oid)
+    if element != 0 {
+        // Each element follows the same rule as a value of its own.
+        let from = catalog.element_type(source)
+        return from != 0 && assignable(from, element)
+    }
+    if oid == 19 || oid == 25 || oid == 1042 || oid == 1043 { return true }
+    if numeric_type(source) && numeric_type(oid) { return true }
+    match (source, oid) {
+        (1082, 1114) | (1082, 1184) | (1114, 1082) | (1114, 1083) | (1114, 1184) | (1184, 1082) | (1184, 1083) |
+        (1184, 1114) | (1083, 1186) | (1186, 1083) => true,
+        _ => false,
+    }
+}
+
+// Convert to the wall clock of the source, then to the target. Only a zoned
+// endpoint consults the time zone.
+priv fn temporal_text(source: u64, raw: str, oid: u64, zone: str, position: i32) -> str fails { Diagnostic } {
+    if source == oid { return raw.clone() }
+    let typed = temporal_type(source)
+    let word = std.text.ascii_lower_str(raw.trim())
+    if word == "infinity" || word == "-infinity" {
+        if oid == 1083 { fail Diagnostic { code: if typed { "22008" } else { "22007" }, position } }
+        return word
+    }
+    if !typed {
+        if oid == 1186 { return span_text(span_value(raw, position)?) }
+        return stamp_text(stamp_value(raw, oid, zone, position)?, oid, zone)?
+    }
+    if source == 1083 { return span_text(.{ micros: stamp_value(raw, 1083, zone, 0)? }) }
+    if source == 1186 { return clock_text((span_value(raw, 0)?.micros % DAY_US + DAY_US) % DAY_US) }
+    let stamp = stamp_value(raw, source, zone, 0)?
+    if source == 1184 { stamp += zone_offset(zone, stamp, false)? }
+    match oid {
+        1184 => stamp_text(stamp - zone_offset(zone, stamp, true)?, 1184, zone)?,
+        1083 => clock_text(stamp - civil_day(stamp)*DAY_US),
+        1082 => stamp_text(civil_day(stamp)*DAY_US, 1082, zone)?,
+        _ => stamp_text(stamp, oid, zone)?,
+    }
+}
+
+// Timestamp typmods round away from the PostgreSQL epoch, 2000-01-01.
+priv fn round_stamp(stamp: i64, oid: u64, places: i64) -> i64 {
+    let unit = 1i64
+    for _ in places.to_u64()..6 { unit *= 10 }
+    if unit == 1 { return stamp }
+    let epoch = if oid == 1083 { 0i64 } else { 946684800000000i64 }
+    let delta = stamp - epoch
+    epoch + (delta + (if delta < 0 { -unit/2 } else { unit/2 })) / unit * unit
+}
+
+// Convert without a type modifier. Only an unknown literal has a position.
+priv fn typed_text(source: u64, raw: str, oid: u64, zone: str, position: i32) -> str fails { Diagnostic } {
+    let at = if source == 705 { position } else { 0 }
+    if temporal_type(oid) { return temporal_text(source, raw, oid, zone, at)? }
+    let element = catalog.element_type(oid)
+    let from = catalog.element_type(source)
+    if element != 0 {
+        if source == oid { return raw.clone() }
+        if source != 705 {
+            let array = stored_array(raw)?
+            for i in 0..array.cells.len() {
+                if array.cells[i] != "n" { array.cells[i] = "v${typed_text(from, array.cells[i][1..].clone(), element, zone, 0)?}" }
+            }
+            return array_pack(move array)
+        }
+        return array_literal(element, raw, zone, at)?
+    }
+    if from != 0 { return array_output(raw)? }
+    if oid == 1042 { return if source == 16 { if raw == "t" { "true" } else { "false" } } else { raw.clone() } }
+    if source == 16 && oid != 16 { return if raw == "t" { "true" } else { "false" } }
+    let value: Option<str> = try { catalog_value(source, .Some(raw.clone()), oid, at)? } catch {
+        NotFound {} => fail Diagnostic { code: "0A000", position: at }, _ => ?,
+    }
+    value ?? fail Diagnostic { code: "XX000" }
+}
+
+// Apply PostgreSQL's assignment cast and the column's type modifier.
+priv fn assign_cell(field: catalog.Field, source: u64, value: Option<str>, zone: str, position: i32) -> keys.Value fails { Diagnostic } {
+    let .Some(raw) = value else { return .Null }
+    let oid = field_oid(field)
+    if !assignable(source, oid) { fail Diagnostic { code: "42804", position } }
+    let text = typed_text(source, raw, oid, zone, position)?
+    if element_field(field) is .Some(item) {
+        let element = field_oid(item)
+        let array = stored_array(text)?
+        for i in 0..array.cells.len() {
+            if array.cells[i] == "n" { continue }
+            array.cells[i] = array_item(scalar_row([assign_cell(item, element, .Some(array.cells[i][1..].clone()), zone, 0)?])[0])
+        }
+        return .Text(array_pack(move array))
+    }
+    if field.numeric is .Some(modifier) { return .Text(decimal_cast(text, modifier, 0)?) }
+    if !custom_field(field) || oid == 21 { return bounded(field.kind, convert(field.kind, .String(text), position)?)? }
+    if field.kind is .Varchar(n) && n > 0 {
+        let .Text(fitted) = bounded(field.kind, .Text(text))? else { fail Diagnostic { code: "XX000" } }
+        return .Text(character_cast(fitted, n.to_i64() + 4, true))
+    }
+    if oid == 1184 { text = order_text(oid, text)? }
+    .Text(if field.precision >= 0 { round_text(text, oid, field.precision, "UTC")? } else { text })
+}
+
+// A value read from outside the executor must already have the stored form.
+priv fn stored_form(field: catalog.Field, value: keys.Value) -> bool {
+    if !custom_field(field) || value is .Null { return true }
+    if field.stored_oid == 21 { return value is .Int4(n) && n.to_i16().to_i32() == n }
+    let .Text(text) = value else { return false }
+    let .Some(item) = element_field(field) else { return (try assign_cell(field, 705, .Some(text.clone()), "UTC", 0)) == .Ok(value.clone()) }
+    let .Ok(array) = try array_parts(text) else { return false }
+    for cell in array.cells {
+        if cell == "n" { continue }
+        if !cell.starts_with("v") { return false }
+        let .Ok(result) = try assign_cell(item, 705, .Some(cell[1..].clone()), "UTC", 0) else { return false }
+        if scalar_row([result])[0] != .Some(cell[1..].clone()) { return false }
+    }
+    array_pack(move array) == text
+}
+
+// Resolve an operand to its own type first. The caller then selects the
+// assignment cast or comparison operator.
+priv fn typed_operand(value: parser.Literal, mut params: Parameters, oid: u64, position: i32, comparison: i32)
+    -> (u64, Option<str>) fails { Diagnostic } {
+    match value {
+        .Default | .Null => (705, .None),
+        .String(text) => (705, .Some(text.clone())),
+        .Integer(n) => (if n.to_i32().to_i64() == n { 23 } else { 20 }, .Some("$n")),
+        .WideInteger(text) | .Decimal(text) => (1700, .Some(decimal_cast(text, -1, 0)?)),
+        .Boolean(flag) => (16, .Some(pg_bool(flag))),
+        .CurrentUser => (19, .Some(params.role.clone())),
+        .Parameter(n) => typed_parameter(mut params, n, oid, position, comparison)?,
+        .Expression(raw) => {
+            let table = catalog.Table { name: "", columns: [], indexes: [] }
+            let expr = bind_expression(table, raw, viewer(params))?
+            (expr.field.oid, evaluate_column(table, [], expr, params.time_zone)?)
+        },
+    }
+}
+
+priv fn typed_parameter(mut params: Parameters, n: u64, oid: u64, position: i32, comparison: i32) -> (u64, Option<str>) fails { Diagnostic } {
+    let expected = oid.to_u32()
+    for (index, cast, pos) in params.casts { if index == n && pos == position { expected = cast } }
+    let prior = infer_parameter(mut params, n, expected, position)?
+    if prior == 0 {
+        if comparison == 0 { params.inferred_in_row.push(n) }
+    } else if prior != expected && params.inferred_in_row.contains(n) { fail Diagnostic { code: "42P08", position } }
+    let source = if prior == 0 { expected.to_u64() } else { prior.to_u64() }
+    (source, if params.values.is_empty() { .None } else { scalar_row([params.values[n-1].clone()])[0].clone() })
+}
+
+// Parameters and constants that an ordinary key kind cannot represent also
+// need the general cast, even when the column itself is a native type.
+priv fn custom_operand(value: parser.Literal, params: Parameters) -> bool {
+    if value is .Expression(_) { return true }
+    let .Parameter(n) = value else { return false }
+    if n == 0 || n > params.types.len() { return false }
+    let oid = params.types[n-1].to_u64()
+    temporal_type(oid) || oid == 700 || oid == 701 || oid == 1700 || oid == 1042
+}
+
+priv fn assign_operand(field: catalog.Field, value: parser.Literal, mut params: Parameters, position: i32) -> keys.Value fails { Diagnostic } {
+    let (source, text) = typed_operand(value, mut params, field_oid(field), position, 0)?
+    if !assignable(source, field_oid(field)) { fail Diagnostic { code: "42804", position } }
+    assign_cell(field, source, text, params.time_zone, position)?
+}
+
+// PostgreSQL resolves an unknown operand to the column's type. A known type
+// needs a comparison operator, which the general expression path provides
+// for the remaining pairs.
+priv fn typed_filter(pos: u64, field: catalog.Field, operand: parser.Literal, op: parser.Operator, location: i32,
+    comparison: i32, mut params: Parameters) -> RowFilter fails { Diagnostic } {
+    let oid = field_oid(field)
+    let (source, value) = typed_operand(operand, mut params, oid, location, comparison)?
+    let numbers = numeric_type(source) && numeric_type(oid)
+    let strings = oid == 1042 && (source == 25 || source == 1043)
+    let instants = (oid == 1114 || oid == 1184) && (source == 1082 || source == 1114 || source == 1184)
+    if source != 705 && source != oid && !numbers && !strings && !instants {
+        if temporal_type(source) && temporal_type(oid) { fail Diagnostic { code: "0A000" } }
+        fail Diagnostic { code: "42883", position: comparison }
+    }
+    let .Some(raw) = value else { return .Column(pos, oid, .Null, op) }
+    if strings { return .Column(pos, oid, .Text(raw), op) }
+    if numbers && source != oid {
+        // A double precision operand would also convert a numeric column.
+        if oid == 1700 && !catalog_integer(source) { fail Diagnostic { code: "0A000" } }
+        let text = if oid == 1700 { raw } else if source == 700 { widen_real(raw)? } else { float_value(raw, 701, location)? }
+        return .Column(pos, oid, .Text(numeric_order(text)?), op)
+    }
+    .Column(pos, oid, .Text(order_text(oid, typed_text(source, raw, oid, params.time_zone, location)?)?), op)
+}
+
+// PostgreSQL folds a timestamptz literal in the session that defines it.
+// Stored expressions evaluate in UTC, so refuse one that would change.
+priv fn check_stored(table: catalog.Table, raw: str, zone: str) fails { Diagnostic } {
+    if raw.is_empty() { return }
+    if zone_dependent(bind_expression(table, raw)?, zone != "UTC") { fail Diagnostic { code: "0A000" } }
+}
+
+priv fn zone_dependent(expr: Scalar, literals: bool) -> bool {
+    if literals && expr.op is .Literal && (expr.field.oid == 1184 || expr.field.oid == 1185) && expr.value.is_some() { return true }
+    if expr.op is .Convert && (expr.field.oid == 1184 || expr.args[0].field.oid == 1184) && expr.field.oid != expr.args[0].field.oid { return true }
+    for arg in expr.args { if zone_dependent(arg, literals) { return true } }
+    false
+}
+
+// Store a timestamptz default as the instant that its session wrote.
+priv fn settle_default(mut field: catalog.Field, zone: str) fails { Diagnostic } {
+    if (field.stored_oid != 1184 && field.stored_oid != 1185) || field.default_expr.is_empty() || zone == "UTC" { return }
+    if default_value(field, zone)? is .Text(text) {
+        field.default_expr = "{\"A_Const\":{\"sval\":{\"sval\":${std.json.encode(if field.stored_oid == 1185 { array_output(text)? } else { text })}}}}"
+    }
+}
+
+// timestamptz is stored in UTC and shown in the session's time zone.
+priv fn session_text(oid: u64, text: str, zone: str) -> str fails { Diagnostic } {
+    if zone == "UTC" { return text.clone() }
+    if oid == 1184 { return temporal_text(705, text, 1184, zone, 0)? }
+    if catalog.element_type(oid) != 1184 { return text.clone() }
+    let array = stored_array(text)?
+    for i in 0..array.cells.len() {
+        if array.cells[i] != "n" { array.cells[i] = "v${temporal_text(705, array.cells[i][1..].clone(), 1184, zone, 0)?}" }
+    }
+    array_pack(move array)
+}
+
+// The information_schema name, pg_type name and cast suffix of each type.
+priv fn type_names(oid: u64) -> (str, str) fails { catalog.Error } {
+    let element = catalog.element_type(oid)
+    if element != 0 {
+        let (name, label) = type_names(element)?
+        return ("$name[]", "_$label")
+    }
+    match oid {
+        16 => ("boolean", "bool"), 17 => ("bytea", "bytea"), 19 => ("name", "name"), 20 => ("bigint", "int8"),
+        21 => ("smallint", "int2"), 23 => ("integer", "int4"), 25 => ("text", "text"), 700 => ("real", "float4"),
+        701 => ("double precision", "float8"), 1042 => ("character", "bpchar"), 1043 => ("character varying", "varchar"),
+        1082 => ("date", "date"), 1083 => ("time without time zone", "time"), 1114 => ("timestamp without time zone", "timestamp"),
+        1184 => ("timestamp with time zone", "timestamptz"), 1186 => ("interval", "interval"), 1700 => ("numeric", "numeric"),
+        2950 => ("uuid", "uuid"), 3802 => ("jsonb", "jsonb"), _ => fail .Corrupt,
+    }
+}
+
+// Column definition as format_type prints it.
+priv fn type_label(field: catalog.Field) -> str fails { catalog.Error } {
+    if element_field(field) is .Some(item) { return "${type_label(item)?}[]" }
+    let oid = field_oid(field)
+    let (name, _) = type_names(oid)?
+    if field.numeric is .Some(modifier) && modifier >= 4 { return "numeric(${(modifier - 4) >> 16},${numeric_scale(modifier)})" }
+    if field.kind is .Varchar(n) && n > 0 { return "$name($n)" }
+    if field.precision >= 0 {
+        let (base, zone) = if oid == 1083 { ("time", "without") } else { ("timestamp", if oid == 1184 { "with" } else { "without" }) }
+        return "$base(${field.precision}) $zone time zone"
+    }
+    if field.serial { "serial" } else { name }
+}
+
+priv fn numeric_scale(modifier: i64) -> i64 { (((modifier - 4) & 2047) ^ 1024) - 1024 }
+
+priv fn custom_type(oid: u64) -> bool {
+    match oid { 700 | 701 | 1042 | 1700 | 2950 | 3802 => true, _ => temporal_type(oid) || catalog.element_type(oid) != 0 }
+}
+
+// pg_get_expr prints the folded constant with its type.
+priv fn default_text(oid: u64, raw: str) -> str fails { catalog.Error, Diagnostic } {
+    let text = typed_text(705, raw, oid, "UTC", 0)?
+    if catalog.element_type(oid) != 0 { text = array_output(text)? }
+    if oid == 1700 { return text }
+    let (name, label) = type_names(oid)?
+    let escaped = std.text.replace(text, "'", "''")
+    "'$escaped'::${if oid == 1042 { label } else { name }}"
+}

@@ -1,0 +1,178 @@
+namespace executor
+
+priv fn key_origin(oid: u64) -> str { if oid == 22 || oid == 30 { "0" } else { "1" } }
+
+priv fn catalog_target(data: CatalogData, columns: [CatalogColumn], expr: std.json.Value, query: std.json.Value)
+    -> Scalar fails { NotFound, Diagnostic } {
+    let .Ok(call) = try expr.get("FuncCall") else { return catalog_expr(data, columns, expr)? }
+    let name = catalog_name(call.get("funcname")?)?
+    if (try call.get("over")) is .Ok(over) {
+        if (try attribute(over, "name")) is .Ok(label) {
+            let definitions = query.get("windowClause") ?? std.json.Value.Null
+            for i in 0..definitions.len() {
+                let definition = definitions.at(i)?.get("WindowDef")?
+                if attribute(definition, "name")? == label { return bind_window(data, columns, call, name, definition)? }
+            }
+            fail Diagnostic { code: "42704", position: parser.value_location(over) }
+        }
+        return bind_window(data, columns, call, name, over)?
+    }
+    if name == "array_agg" || name == "min" || name == "bool_and" {
+        return catalog_aggregate(data, columns, call, name)?
+    }
+    let subscripts = name == "generate_subscripts"
+    if !subscripts && name != "unnest" { return catalog_expr(data, columns, expr)? }
+    let args = catalog_arguments(call, name, if subscripts { 2 } else { 1 })?
+    let key = catalog_expr(data, columns, args.at(0)?)?
+    if key.field.oid != 22 && key.field.oid != 30 && key.field.oid != 1005 { fail NotFound {} }
+    let result = scalar(name, if subscripts { 23 } else if key.field.oid == 30 { 26 } else { 21 })
+    result.op = .KeySet(subscripts)
+    result.args.push(move key)
+    if subscripts {
+        let dimension = catalog_expr(data, columns, args.at(1)?)?
+        if dimension.field.oid != 23 { fail NotFound {} }
+        result.args.push(move dimension)
+    }
+    result
+}
+
+priv fn catalog_ordinality(data: CatalogData, series: std.json.Value, outer: [CatalogColumn],
+    row: [Option<str>], mut aliases: Set<str>) -> CatalogRows fails { NotFound, Diagnostic } {
+    parser.value_fields(series, ["functions", "alias", "ordinality"])?
+    let funcs = series.get("functions")?
+    if funcs.len() != 1 || series.get("ordinality")?.as_bool() != .Some(true) { fail NotFound {} }
+    let items = funcs.at(0)?.get("List")?.get("items")?
+    if items.len() != 2 || items.at(1)?.len() != 0 { fail NotFound {} }
+    let args = catalog_arguments(items.at(0)?.get("FuncCall")?, "unnest", 1)?
+    let key = catalog_expr(data, outer, args.at(0)?)?
+    if key.field.oid != 1005 && key.field.oid != 22 { fail NotFound {} }
+    let spec = series.get("alias")?
+    parser.value_fields(spec, ["aliasname", "colnames"])?
+    let alias = attribute(spec, "aliasname")?
+    if !aliases.insert(alias.clone()) { fail Diagnostic { code: "42712" } }
+    let names = spec.get("colnames")?
+    if names.len() != 2 { fail NotFound {} }
+    let result = CatalogRows {}
+    for i in 0..2 {
+        let name = attribute(names.at(i)?.get("String")?, "sval")?
+        result.columns.push(.{ alias: alias.clone(), field: .{ name, oid: if i == 0 { 21 } else { 20 } } })
+    }
+    if !row.is_empty() && catalog_eval(data, outer, row, key)? is .Some(value) {
+        let parts = vector_items(key.field.oid, value)?
+        for i in 0..parts.len() { result.rows.push([parts[i].clone(), .Some("${i+1}")]) }
+    }
+    result
+}
+
+// FROM unnest(vector, ...) WITH ORDINALITY is implicitly lateral. Each
+// vector may have a different length. Zip them with NULL padding.
+priv fn catalog_expand_keys(data: CatalogData, mut input: CatalogRows, series: std.json.Value, mut aliases: Set<str>, preserve: bool = false)
+    fails { NotFound, Diagnostic } {
+    parser.value_fields(series, ["functions", "alias", "ordinality", "lateral"])?
+    let funcs = series.get("functions")?
+    if funcs.len() != 1 || series.get("ordinality")?.as_bool() != .Some(true) { fail NotFound {} }
+    let items = funcs.at(0)?.get("List")?.get("items")?
+    if items.len() != 2 || items.at(1)?.len() != 0 { fail NotFound {} }
+    let call = items.at(0)?.get("FuncCall")?
+    let args = catalog_arguments(call, "unnest", call.get("args")?.len())?
+    let spec = series.get("alias")?
+    parser.value_fields(spec, ["aliasname", "colnames"])?
+    let alias = attribute(spec, "aliasname")?
+    if !aliases.insert(alias.clone()) { fail Diagnostic { code: "42712" } }
+    let names = spec.get("colnames")?
+    if names.len() != args.len() + 1 { fail NotFound {} }
+    let expressions: Vec<Scalar> = []
+    for i in 0..args.len() {
+        let arg = catalog_expr(data, input.columns, args.at(i)?)?
+        if arg.field.oid != 22 && catalog.element_type(arg.field.oid) == 0 { fail NotFound {} }
+        expressions.push(move arg)
+    }
+    let rows = std.mem.replace(mut input.rows, [])
+    for row in move rows {
+        let vectors: Vec<Vec<Option<str>>> = []
+        let width = 0u64
+        for expr in expressions {
+            let parts: Vec<Option<str>> = []
+            if catalog_eval(data, input.columns, row, expr)? is .Some(raw) { parts = vector_items(expr.field.oid, raw)? }
+            if parts.len() > width { width = parts.len() }
+            vectors.push(parts)
+        }
+        if width == 0 && preserve {
+            for _ in 0..names.len() { row.push(.None) }
+            input.rows.push(row.clone())
+        }
+        if width + input.rows.len() > 100000 { fail Diagnostic { code: "54000" } }
+        for pos in 0..width {
+            let tuple = row.clone()
+            for parts in vectors { tuple.push(if pos < parts.len() { parts[pos].clone() } else { .None }) }
+            tuple.push(.Some("${pos+1}"))
+            input.rows.push(move tuple)
+        }
+    }
+    for i in 0..names.len() {
+        let name = attribute(names.at(i)?.get("String")?, "sval")?
+        input.columns.push(.{ alias: alias.clone(), field: .{ name, oid: if i == args.len() { 20 } else if expressions[i].field.oid == 22 { 21 } else { catalog.element_type(expressions[i].field.oid) } } })
+    }
+}
+
+// A non-lateral integer series can participate in ordinary joins. Enforce
+// the same materialization limit as a bounded cross join before allocating.
+priv fn integer_series(data: CatalogData, series: std.json.Value, mut aliases: Set<str>) -> CatalogRows fails { NotFound, Diagnostic } {
+    parser.value_fields(series, ["functions", "alias"])?
+    let funcs = series.get("functions")?
+    if funcs.len() != 1 { fail NotFound {} }
+    let items = funcs.at(0)?.get("List")?.get("items")?
+    if items.len() != 2 || items.at(1)?.len() != 0 { fail NotFound {} }
+    let call = items.at(0)?.get("FuncCall")?
+    if catalog_name(call.get("funcname")?)? == "pg_get_keywords" {
+        parser.value_fields(call, ["funcname", "funcformat", "location"])?
+        return keyword_rows(series, mut aliases)?
+    }
+    if catalog_name(call.get("funcname")?)? == "jsonb_array_elements" {
+        let args = catalog_arguments(call,"jsonb_array_elements",1)?
+        let arg = catalog_coerce(catalog_expr(data,[],args.at(0)?)?,3802)?
+        let alias = "jsonb_array_elements"
+        let name = "value"
+        if (try series.get("alias")) is .Ok(spec) {
+            parser.value_fields(spec, ["aliasname", "colnames"])?
+            alias = attribute(spec, "aliasname")?
+            if (try spec.get("colnames")) is .Ok(names) {
+                if names.len() != 1 { fail NotFound {} }
+                name = attribute(names.at(0)?.get("String")?, "sval")?
+            }
+        }
+        if !aliases.insert(alias.clone()) { fail Diagnostic { code: "42712" } }
+        let output = CatalogRows { columns: [.{ alias, field: .{ name, oid: 3802 } }] }
+        if data.describing { return output }
+        let .Some(raw) = catalog_eval(data,[],[],arg)? else { return output }
+        let .List { items } = json_input(raw)? else { fail Diagnostic { code: "22023" } }
+        if items.len() > 100000 { fail Diagnostic { code: "54000" } }
+        for i in 0..items.len() { output.rows.push([.Some(json_render(items.get(i))?)]) }
+        return output
+    }
+    let args = catalog_arguments(call, "generate_series", 2)?
+    let bounds: Vec<i64> = []
+    for i in 0..2 {
+        let bound = catalog_expr(data, [], args.at(i)?)?
+        if bound.field.oid != 23 { fail NotFound {} }
+        let .Some(value) = catalog_eval(data, [], [], bound)? else { bounds = [1, 0]; break }
+        bounds.push(std.num.parse_i64(value) ?? fail NotFound {})
+    }
+    let alias = "generate_series"
+    let name = alias.clone()
+    if (try series.get("alias")) is .Ok(spec) {
+        parser.value_fields(spec, ["aliasname", "colnames"])?
+        alias = attribute(spec, "aliasname")?
+        name = alias.clone()
+        if (try spec.get("colnames")) is .Ok(names) {
+            if names.len() != 1 { fail NotFound {} }
+            name = attribute(names.at(0)?.get("String")?, "sval")?
+        }
+    }
+    if !aliases.insert(alias.clone()) { fail Diagnostic { code: "42712" } }
+    let output = CatalogRows { columns: [.{ alias, field: .{ name, oid: 23 } }] }
+    if bounds[1] - bounds[0] >= 100000 { fail Diagnostic { code: "54000" } }
+    let n = bounds[0]
+    while n <= bounds[1] { output.rows.push([.Some("$n")]); n += 1 }
+    output
+}

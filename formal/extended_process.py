@@ -1292,6 +1292,13 @@ def portal_ddl(exchange, run, observer):
         return message(b"Q", wire["string"](sql))
 
     execute(observer, "CREATE TABLE indexed_portal(k bigint)", {"tag": "CREATE TABLE"})
+    # Even an empty heap scan pins the table until its named portal closes.
+    for predicate in ("k IN (1,2)", "k IS NULL", "k IS NOT NULL"):
+        exchange(query("BEGIN"), complete("BEGIN"), active)
+        exchange(parse("", f"SELECT * FROM indexed_portal WHERE {predicate}") + bind("held", "") + sync,
+                 parsed, bound, active)
+        exchange(query("DROP TABLE indexed_portal"), (b"E", [b"C55006"]), failed)
+        exchange(query("ROLLBACK"), complete("ROLLBACK"), idle)
     index = "CREATE INDEX held_ix ON indexed_portal(k)"
     exchange(parse("scan", "SELECT * FROM indexed_portal") + sync, parsed, idle)
     for phase in ("bound", "drained", "closed"):
