@@ -22,7 +22,7 @@ class ReviewTest(unittest.TestCase):
                 sent.extend(i["output"] for i in body["input"] if i.get("name") == "review_input")
                 self.send_error(400, "End of transport test")
 
-        inputs = {"head": review["git"]("rev-parse", "HEAD"), "patch": "変更" * 83000}
+        inputs = {"head": review["git"]("rev-parse", "HEAD"), "patch": "変更" * 180000}
         run_model = review["run_model"]
         assess = review["assess"]
         with HTTPServer(("127.0.0.1", 0), Capture) as server:
@@ -62,20 +62,31 @@ class ReviewTest(unittest.TestCase):
         self.assertEqual(compacted["contracts"][".ael/evidence.k"], "base_evidence")
         self.assertIn("read_source", compacted["contracts"][".ael/control.k"])
 
-    def test_safety_block_falls_back_to_next_reviewer_model(self):
+    def test_safety_block_falls_back_through_configured_models_only_on_safety_errors(self):
         assess = review["assess"]
         attempts = []
 
         def fake_run(model, effort, instructions, head, payload, base=None):
             attempts.append(model)
-            if model == "gpt-6.3-astra":
+            if model in ("gpt-6.3-astra", "codex-auto-review"):
                 raise RuntimeError("This content was flagged for possible cybersecurity risk.")
             return "success", "    No findings"
 
         with patch.dict(assess.__globals__, run_model=fake_run):
             verdict, summary = assess("Check fallback", {"head": "abc", "patch": "diff"})
         self.assertEqual(verdict, "success")
-        self.assertEqual(attempts, ["gpt-6.3-astra", "codex-auto-review"])
+        self.assertEqual(attempts, ["gpt-6.3-astra", "codex-auto-review", "gpt-6.2-sol"])
+
+        other_attempts = []
+
+        def non_safety_error(model, effort, instructions, head, payload, base=None):
+            other_attempts.append(model)
+            raise RuntimeError("Upstream 502 Bad Gateway")
+
+        with patch.dict(assess.__globals__, run_model=non_safety_error):
+            with self.assertRaisesRegex(RuntimeError, "502 Bad Gateway"):
+                assess("Check non-safety failure", {"head": "abc", "patch": "diff"})
+        self.assertEqual(other_attempts, ["gpt-6.3-astra"])
 
     def test_lookup_is_bound_to_commit_and_path(self):
         lookup = review["lookup"]

@@ -131,7 +131,9 @@ def lookup(head, tool, query, *, base=None, revision="head", offset=0):
         raise ValueError("Unsupported lookup")
     chunk = text[offset:offset + 16000]
     if offset + 16000 < len(text):
-        return f"{chunk}\n[truncated at {offset + 16000} of {len(text)}; pass offset={offset + 16000} to continue]"
+        if tool == "read_source":
+            return f"{chunk}\n[truncated at {offset + 16000} of {len(text)}; pass offset={offset + 16000} to continue]"
+        return f"{chunk}\n[truncated at {offset + 16000} of {len(text)}]"
     return chunk
 
 
