@@ -1,0 +1,175 @@
+namespace executor
+
+priv struct CatalogColumn { alias: str = "", field: Field }
+priv struct CatalogRows {
+    columns: Vec<CatalogColumn> = [],
+    rows: Vec<Vec<Option<str>>> = [],
+}
+priv struct Scalar { field: Field, value: Option<str> = .None }
+
+priv fn attribute(node: std.json.Value, key: str) -> str fails { NotFound } {
+    node.get(key)?.as_str() ?? fail NotFound {}
+}
+
+priv fn catalog_name(names: std.json.Value) -> str fails { NotFound } {
+    if names.len() == 2 {
+        if attribute(names.at(0)?.get("String")?, "sval")? != "pg_catalog" { fail NotFound {} }
+    } else if names.len() != 1 { fail NotFound {} }
+    attribute(names.at(names.len()-1)?.get("String")?, "sval")?
+}
+
+priv fn catalog_range(data: CatalogData, node: std.json.Value) -> CatalogRows fails { NotFound, Diagnostic } {
+    if (try node.get("JoinExpr")) is .Ok(join) {
+        parser.fields(join, ["jointype", "larg", "rarg", "quals"])?
+        let kind = attribute(join, "jointype")?
+        if kind != "JOIN_LEFT" && kind != "JOIN_INNER" { fail NotFound {} }
+        let left = catalog_range(data, join.get("larg")?)?
+        let right = catalog_range(data, join.get("rarg")?)?
+        return catalog_join(data, left, right, .Some(join.get("quals")?), kind == "JOIN_LEFT")?
+    }
+    let var = node.get("RangeVar")?
+    parser.fields(var, ["schemaname", "relname", "alias", "inh", "relpersistence", "location"])?
+    if attribute(var, "schemaname")? != "pg_catalog" { fail NotFound {} }
+    let name = attribute(var, "relname")?
+    let alias = name.clone()
+    if (try var.get("alias")) is .Ok(spec) {
+        parser.fields(spec, ["aliasname"])?
+        alias = attribute(spec, "aliasname")?
+    }
+    let output = CatalogRows { rows: catalog_rows(data, name) }
+    for field in catalog_fields(name)? { output.columns.push(.{ alias: alias.clone(), field: field.clone() }) }
+    output
+}
+
+priv fn catalog_join(data: CatalogData, left: CatalogRows, right: CatalogRows, on: Option<std.json.Value>,
+    outer: bool) -> CatalogRows fails { NotFound, Diagnostic } {
+    let result = CatalogRows { columns: left.columns.clone() }
+    for col in right.columns { result.columns.push(col.clone()) }
+    if on is .Some(expr) {
+        let condition = catalog_expr(data, result.columns, [], expr)?
+        if condition.field.oid != 16 { fail NotFound {} }
+    }
+    // Bound materialized intermediates before building a Cartesian product.
+    if !left.rows.is_empty() && right.rows.len() > 100000 / left.rows.len() { fail Diagnostic { code: "54000" } }
+    for a in left.rows {
+        let matched = false
+        for b in right.rows {
+            let row = a.clone()
+            for x in b { row.push(x.clone()) }
+            if on is .Some(expr) && catalog_expr(data, result.columns, row, expr)?.value != .Some("t") { continue }
+            result.rows.push(move row)
+            matched = true
+        }
+        if outer && !matched {
+            let row = a.clone()
+            for _ in right.columns { row.push(.None) }
+            result.rows.push(move row)
+        }
+    }
+    result
+}
+
+priv fn catalog_project(data: CatalogData, input: CatalogRows, query: std.json.Value) -> CatalogRows
+    fails { NotFound, Diagnostic } {
+    let targets = query.get("targetList")?
+    if targets.len() > 1664 { fail Diagnostic { code: "54011" } }
+    let output = CatalogRows {}
+    let values: Vec<std.json.Value> = []
+    for i in 0..targets.len() {
+        let item = targets.at(i)?.get("ResTarget")?
+        parser.fields(item, ["val", "name", "location"])?
+        let expr = item.get("val")?
+        let field = catalog_expr(data, input.columns, [], expr)?.field
+        if (try item.get("name")) is .Ok(alias) { field.name = alias.as_str() ?? fail NotFound {} }
+        output.columns.push(.{ field })
+        values.push(expr)
+    }
+    let predicate: Option<std.json.Value> = try query.get("whereClause")
+    if predicate is .Some(expr) && catalog_expr(data, input.columns, [], expr)?.field.oid != 16 { fail NotFound {} }
+    let sort: Option<std.json.Value> = try query.get("sortClause")
+    let order: Vec<Tuple> = []
+    for row in input.rows {
+        if predicate is .Some(expr) && catalog_expr(data, input.columns, row, expr)?.value != .Some("t") { continue }
+        let projected: Vec<Option<str>> = []
+        for expr in values { projected.push(catalog_expr(data, input.columns, row, expr)?.value.clone()) }
+        if sort is .Some(terms) {
+            let key = catalog_sort(data, input.columns, row, output.columns, projected, terms)?
+            order.push(.{ key, index: output.rows.len() })
+        }
+        output.rows.push(move projected)
+    }
+    if !order.is_empty() {
+        order.sort_by { a, b => a.key.cmp(b.key) }
+        let rows = std.mem.replace(mut output.rows, [])
+        for pair in order { output.rows.push(std.mem.replace(mut rows[pair.index], [])) }
+    }
+    output
+}
+
+priv fn catalog_sort(data: CatalogData, input: [CatalogColumn], row: [Option<str>],
+    output: [CatalogColumn], projected: [Option<str>], terms: std.json.Value) -> Vec<u8> fails { NotFound, Diagnostic } {
+    let columns: Vec<keys.Column> = []
+    let parts: Vec<keys.Value> = []
+    for i in 0..terms.len() {
+        let term = terms.at(i)?.get("SortBy")?
+        let expr = term.get("node")?
+        let dir = attribute(term, "sortby_dir")?
+        if dir != "SORTBY_ASC" && dir != "SORTBY_DESC" && dir != "SORTBY_DEFAULT" { fail NotFound {} }
+        if attribute(term, "sortby_nulls")? != "SORTBY_NULLS_DEFAULT" { fail NotFound {} }
+        let value = if (try expr.get("A_Const")) is .Ok(n) {
+            let pos = n.get("ival")?.get("ival")?.as_u64() ?? fail NotFound {}
+            if pos == 0 || pos > projected.len() { fail NotFound {} }
+            Scalar { field: output[pos-1].field.clone(), value: projected[pos-1].clone() }
+        } else { catalog_expr(data, input, row, expr)? }
+        let numeric = value.field.oid == 21 || value.field.oid == 23 || value.field.oid == 26
+        columns.push(.{ kind: if numeric { .Bigint } else { .TextC }, desc: dir == "SORTBY_DESC" })
+        if value.value is .Some(text) {
+            if numeric { parts.push(.Bigint(std.num.parse_i64(text) ?? fail NotFound {})) }
+            else { parts.push(.Text(text.clone())) }
+        } else { parts.push(.Null) }
+    }
+    let .Ok(bytes) = try keys.encode(columns, parts) else { fail NotFound {} }
+    bytes
+}
+
+priv fn catalog_select(data: CatalogData, query: std.json.Value, outer: [CatalogColumn], row: [Option<str>])
+    -> CatalogRows fails { NotFound, Diagnostic } {
+    if attribute(query, "op")? == "SETOP_UNION" {
+        parser.fields(query, ["op", "limitOption", "larg", "rarg", "sortClause"])?
+        let left = catalog_select(data, query.get("larg")?, outer, row)?
+        let right = catalog_select(data, query.get("rarg")?, outer, row)?
+        // UNION of empty relations needs no distinct or sort step.
+        if !left.rows.is_empty() || !right.rows.is_empty() || left.columns.len() != right.columns.len() { fail NotFound {} }
+        return left
+    }
+    parser.fields(query, ["targetList", "fromClause", "whereClause", "sortClause", "limitOption", "op"])?
+    if attribute(query, "op")? != "SETOP_NONE" { fail NotFound {} }
+    let from = query.get("fromClause")?
+    let input = catalog_range(data, from.at(0)?)?
+    for i in 1..from.len() {
+        input = catalog_join(data, input, catalog_range(data, from.at(i)?)?, .None, false)?
+    }
+    if !outer.is_empty() {
+        let scope = CatalogRows { columns: outer.to_vec() }
+        if !row.is_empty() { scope.rows.push(row.to_vec()) }
+        input = catalog_join(data, input, scope, .None, false)?
+    }
+    catalog_project(data, input, query)?
+}
+
+priv fn catalog_query(mut e: transactions.Engine, tx: u64, query: std.json.Value) -> Output
+    fails { transactions.Error, branches.Error, catalog.Error, Diagnostic } {
+    let data = catalog_snapshot(mut e, tx)?
+    let output = try { catalog_select(data, query, [], [])? } catch {
+        NotFound {} => fail Diagnostic { code: "0A000" },
+        _ => ?,
+    }
+    let fields: Vec<Field> = []
+    for col in output.columns {
+        match col.field.oid {
+            16 | 18 | 19 | 20 | 21 | 23 | 25 | 26 | 2205 => fields.push(col.field.clone()),
+            _ => fail Diagnostic { code: "0A000" },
+        }
+    }
+    .Rows { tag: "SELECT ${output.rows.len()}", fields, rows: move output.rows, path: .Heap }
+}

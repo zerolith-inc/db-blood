@@ -144,6 +144,17 @@ assignment, DELETE with an equality predicate and RETURNING columns or
 `*`, and a single `count(*)` target with an optional equality predicate.
 Unfiltered DELETE with RETURNING remains unsupported.
 
+The [psql process check](../formal/psql_process.py) runs psql 18.7 against
+the local server, including `\bind`, duplicate recovery through a savepoint,
+reconnect and `\d public.notes`. It checks each of the eleven underlying
+catalog results as well as the display. A second table exercises DDL inside
+a transaction, rollback and index removal. This covers Simple Query on the
+qualified `pg_catalog` subset for ordinary public tables and their indexes.
+Name patterns are anchored literals. Defaults, partitions, publications,
+policies and extended statistics have no rows in this DDL subset. General
+catalog SQL, including extended-protocol catalog queries, remains outside
+this check.
+
 The [extended query process test](../formal/extended_process.py) uses libpq 18.7
 `exec_params` and raw frames to compare single DDL, DML and SELECT statements
 with named and unnamed portals, including limited SELECT batches.
