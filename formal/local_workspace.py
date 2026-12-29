@@ -425,6 +425,7 @@ def replay(executable, root):
         key, original = created["request_id"], created["id"]
         check(created["target"], {"branch_id": original, "dbname": f"branch:{original}"})
         check(created["source_cut"], base["head"])
+        check(created["source_id"], base["id"])
         check(created["expires_at"] > time.time(), True)
         check(api("GET", prefix + "/requests/" + key, 200), created)
         check(cli("request", "show", key), created)
@@ -458,6 +459,7 @@ def replay(executable, root):
             sql(port, "main", statement, tag)
         pin = cli("snapshot", "create", "save", "--from", "trial")
         check(pin["source_cut"], heads["trial"]["head"])
+        check(pin["source_id"], original)
         check(cli("snapshot", "list")["snapshots"],
               [dict(id=pin["id"], name="save", scope=0, source_cut=pin["source_cut"])])
         leaf = cli("branch", "create", "leaf", "--from", "trial")
@@ -484,6 +486,7 @@ def replay(executable, root):
             bound.finish()
         restored = cli("branch", "create", "restored", "--snapshot", str(pin["id"]))
         check(restored["source_cut"], pin["source_cut"])
+        check(restored["source_id"], pin["id"])
         check(cli("snapshot", "drop", "save")["id"], pin["id"])
         check(cli("snapshot", "list"), {"snapshots": []})
         sql(port, "restored", table, trial)
@@ -637,6 +640,7 @@ def immutable_parent(executable, root):
         check(list(state.iterdir()), [])
         first = cli(*create(1, 2))
         check((first["parent_id"], first["name"], first["request_id"]), (1, "staging", "r"))
+        check(first["source_id"], 2)
         check(len(list(state.iterdir())), 1)
         check(api("POST", base + "/branches", 201,
                   dict(request_id="r", name="staging", parent_id=1, source_branch_id=2)), first)
@@ -645,6 +649,7 @@ def immutable_parent(executable, root):
                    "--request-id", "s")
         saved = cli(*restore)
         check(saved["parent_id"], 1)
+        check(saved["source_id"], pin["id"])
         check(api("POST", base + "/branches", 201,
                   dict(request_id="s", name="saved", parent_id=1, snapshot_id=pin["id"])), saved)
         for name in ("A", "source"):
@@ -858,6 +863,7 @@ def protected_paths(executable, root):
         b = cli("branch", "create", "B", *template)
         for item in (a, b):
             check((item["protected"], item["parent_id"], item["source_cut"]), (True, None, int(cut)))
+            check(item["source_id"], 0)
             sql(port, item["name"], query, "1|base\n2|keep\n")
         conflict("DELETE", a["id"], "drop-a")
         conflict("PATCH", a["id"], "expire-a", ttl_seconds=60)
