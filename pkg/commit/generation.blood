@@ -477,6 +477,7 @@ pub struct ArchiveCut {
     priv pin: u64,
     priv root: str,
     priv locked: std.sys.Stat,
+    priv selector: std.sys.Stat,
     path: str,
     database: types.DatabaseId,
     priv generation: u64,
@@ -511,7 +512,15 @@ priv fn Journal.held_cut(journal: Journal, pin: Option<u64> = .None)
 
 pub fn ArchiveCut.close(move cut: ArchiveCut) -> bool needs { std.sys.Fs } {
     try {
-        if archive_present(cut.path, cut.locked)? { discard_archive(cut.root, cut.database)? }
+        if archive_present(cut.path, cut.locked)? {
+            // A duplicate close can see a reused directory inode. The copy's
+            // selector stays immutable until the last file is unlinked.
+            try { check_installed(cut.path, "current.v3", cut.selector)? } catch {
+                std.sys.IoError { kind: .NotFound, .. } => (),
+                _ => ?
+            }
+            discard_archive(cut.root, cut.database)?
+        }
         true
     } catch {
         std.sys.IoError { .. } | Error.Corrupt | Error.Invalid | Error.Unavailable | Error.Unknown => false
@@ -539,8 +548,15 @@ pub fn Journal.pin_archive(journal: Journal) -> ArchiveCut
     if std.sys.Fs.exists(path)? { fail Error.Unavailable }
     try { std.sys.Fs.create_dir_mode(path, 0o700)? } catch {
         std.sys.IoError { kind: .Exists, .. } => fail Error.Unavailable,
-        err => { journal.retry_pin.store(true, .Release); fail err }
+        err => {
+            journal.archive_pin.with { mut entry => entry = .None }
+            journal.retry_pin.store(true, .Release)
+            fail err
+        }
     }
+    // Only the creator can retire a previous registration. An interrupted
+    // copy has no worker, even if cleanup leaves the directory in place.
+    journal.archive_pin.with { mut entry => entry = .None }
     try {
         let locked = std.sys.Fs.lstat(path)?
         let manifest = sealed_manifest(journal.manifest, database).into_vec()
@@ -562,12 +578,13 @@ pub fn Journal.pin_archive(journal: Journal) -> ArchiveCut
         let previous = load_lineage("$root/log2-$generation", identity, journal.store.log, head.end)?
         // A new pin can reuse the same path, inode and WAL prefix. Assign
         // its own identity only after a successful copy, across all owners.
+        let selector = std.sys.Fs.lstat("$path/current.v3")?
         let pin = std.sync.next_unique_id()
         let header_digest = std.crypto.sha256(header)
         journal.archive_pin.with { mut entry =>
             entry = .Some(HeldCut { pin, locked, digests: (identity, digest, header_digest) })
         }
-        ArchiveCut { pin, path, root, locked, database, generation, end: head.end, runs: move runs,
+        ArchiveCut { pin, path, root, locked, selector, database, generation, end: head.end, runs: move runs,
             wal: digest, head: header_digest, manifest: identity, previous }
     } catch {
         err => {
