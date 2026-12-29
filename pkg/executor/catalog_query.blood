@@ -5,6 +5,7 @@ priv struct CatalogRows {
     columns: Vec<CatalogColumn> = [],
     rows: Vec<Vec<Option<str>>> = [],
     bindings: Vec<Scalar> = [],
+    sort: Vec<CatalogSort> = [],
 }
 
 priv fn attribute(node: std.json.Value, key: str) -> str fails { NotFound } {
@@ -18,13 +19,13 @@ priv fn catalog_name(names: std.json.Value) -> str fails { NotFound } {
     attribute(names.at(names.len()-1)?.get("String")?, "sval")?
 }
 
-priv fn catalog_range(data: CatalogData, node: std.json.Value) -> CatalogRows fails { NotFound, Diagnostic } {
+priv fn catalog_range(data: CatalogData, node: std.json.Value, mut aliases: Set<str>) -> CatalogRows fails { NotFound, Diagnostic } {
     if (try node.get("JoinExpr")) is .Ok(join) {
         parser.value_fields(join, ["jointype", "larg", "rarg", "quals"])?
         let kind = attribute(join, "jointype")?
         if kind != "JOIN_LEFT" && kind != "JOIN_INNER" { fail NotFound {} }
-        let left = catalog_range(data, join.get("larg")?)?
-        let right = catalog_range(data, join.get("rarg")?)?
+        let left = catalog_range(data, join.get("larg")?, mut aliases)?
+        let right = catalog_range(data, join.get("rarg")?, mut aliases)?
         return catalog_join(data, left, right, .Some(join.get("quals")?), kind == "JOIN_LEFT")?
     }
     let var = node.get("RangeVar")?
@@ -36,6 +37,7 @@ priv fn catalog_range(data: CatalogData, node: std.json.Value) -> CatalogRows fa
         parser.value_fields(spec, ["aliasname"])?
         alias = attribute(spec, "aliasname")?
     }
+    if !aliases.insert(alias.clone()) { fail Diagnostic { code: "42712" } }
     let output = CatalogRows { rows: catalog_rows(data, name) }
     for field in catalog_fields(name)? { output.columns.push(.{ alias: alias.clone(), field: field.clone() }) }
     output
@@ -135,7 +137,7 @@ priv fn catalog_project(data: CatalogData, move input: CatalogRows, query: std.j
     }
     let sort: Vec<CatalogSort> = []
     if (try query.get("sortClause")) is .Ok(terms) {
-        sort = catalog_sort(data, columns, output.columns, values, terms)?
+        sort = catalog_sort(data, columns, output.columns, mut values, terms)?
     }
     // Scalar subqueries bind with an empty outer input. Retain all
     // expressions which can refer to outer variables, including sort keys
@@ -143,9 +145,7 @@ priv fn catalog_project(data: CatalogData, move input: CatalogRows, query: std.j
     if bind_only {
         output.bindings = move values
         output.bindings.push(move filters)
-        for term in sort {
-            if term.source is .Expression(expr) { output.bindings.push(expr.clone()) }
-        }
+        output.sort = move sort
         return output
     }
     for source in rest {
@@ -158,7 +158,8 @@ priv fn catalog_project(data: CatalogData, move input: CatalogRows, query: std.j
         let projected: Vec<Option<str>> = []
         for expr in values { projected.push(catalog_eval(data, input.columns, row, expr)?) }
         if !sort.is_empty() {
-            let key = catalog_sort_key(data, input.columns, row, projected, sort)?
+            let key = catalog_sort_key(projected, sort)?
+            projected.truncate(output.columns.len())
             order.push(.{ key, index: output.rows.len() })
         }
         output.rows.push(move projected)
@@ -196,7 +197,7 @@ priv fn catalog_same_syntax(a: std.json.Value, b: std.json.Value) -> bool {
 }
 
 priv fn catalog_same_subquery(a: std.json.Value, b: std.json.Value) -> bool {
-    for key in ["fromClause", "sortClause", "larg", "rarg"] {
+    for key in ["fromClause", "larg", "rarg"] {
         let left = try a.get(key)
         let right = try b.get(key)
         if left is .Ok(x) {
@@ -211,9 +212,9 @@ priv fn catalog_same_subquery(a: std.json.Value, b: std.json.Value) -> bool {
 // Input slots distinguish aliases of the same relation in a self join.
 priv fn catalog_same(a: Scalar, b: Scalar) -> bool {
     if a.field.oid != b.field.oid || a.level != b.level || a.value != b.value || a.args.len() != b.args.len() { return false }
-    if a.op is .Subquery(left) {
-        let .Subquery(right) = b.op else { return false }
-        if a.field.name != b.field.name || !catalog_same_subquery(left, right) { return false }
+    if a.op is .Subquery(left, left_sort) {
+        let .Subquery(right, right_sort) = b.op else { return false }
+        if left_sort != right_sort || a.field.name != b.field.name || !catalog_same_subquery(left, right) { return false }
     } else if a.op != b.op { return false }
     for i in 0..a.args.len() { if !catalog_same(a.args[i], b.args[i]) { return false } }
     true
@@ -242,10 +243,21 @@ priv fn catalog_sort_position(expr: std.json.Value, output: [CatalogColumn], val
     found
 }
 
-priv enum CatalogOrder { Target(u64), Expression(Scalar) }
-priv struct CatalogSort { source: CatalogOrder, column: keys.Column }
+// The same target slots and key descriptors drive execution and subquery
+// equality. Append hidden expressions after the visible output slots.
+@derive(Eq)
+priv struct CatalogSort { slot: u64, column: keys.Column }
 
-priv fn catalog_sort(data: CatalogData, input: [CatalogColumn], output: [CatalogColumn], values: [Scalar],
+priv fn catalog_sort_slot(data: CatalogData, input: [CatalogColumn], output: [CatalogColumn],
+    mut values: Vec<Scalar>, expr: std.json.Value) -> u64 fails { NotFound, Diagnostic } {
+    if catalog_sort_position(expr, output, values)? is .Some(pos) { return pos }
+    let bound = catalog_expr(data, input, expr)?
+    for i in 0..values.len() { if catalog_same(values[i], bound) { return i } }
+    values.push(move bound)
+    values.len() - 1
+}
+
+priv fn catalog_sort(data: CatalogData, input: [CatalogColumn], output: [CatalogColumn], mut values: Vec<Scalar>,
     terms: std.json.Value) -> Vec<CatalogSort> fails { NotFound, Diagnostic } {
     let sort: Vec<CatalogSort> = []
     for i in 0..terms.len() {
@@ -254,25 +266,21 @@ priv fn catalog_sort(data: CatalogData, input: [CatalogColumn], output: [Catalog
         let dir = attribute(term, "sortby_dir")?
         if dir != "SORTBY_ASC" && dir != "SORTBY_DESC" && dir != "SORTBY_DEFAULT" { fail NotFound {} }
         if attribute(term, "sortby_nulls")? != "SORTBY_NULLS_DEFAULT" { fail NotFound {} }
-        let source: CatalogOrder = if catalog_sort_position(expr, output, values)? is .Some(pos) {
-            .Target(pos)
-        } else { .Expression(catalog_expr(data, input, expr)?) }
-        let oid = match source { .Target(pos) => output[pos].field.oid, .Expression(arg) => arg.field.oid }
+        let slot = catalog_sort_slot(data, input, output, mut values, expr)?
+        let repeated = for key in sort { if key.slot == slot { break true } } else { false }
+        if repeated { continue }
+        let oid = values[slot].field.oid
         let numeric = catalog_integer(oid) || oid == 26
-        sort.push(.{ source, column: .{ kind: if numeric { .Bigint } else { .TextC }, desc: dir == "SORTBY_DESC" } })
+        sort.push(.{ slot, column: .{ kind: if numeric { .Bigint } else { .TextC }, desc: dir == "SORTBY_DESC" } })
     }
     sort
 }
 
-priv fn catalog_sort_key(data: CatalogData, input: [CatalogColumn], row: [Option<str>],
-    projected: [Option<str>], sort: [CatalogSort]) -> Vec<u8> fails { NotFound, Diagnostic } {
+priv fn catalog_sort_key(projected: [Option<str>], sort: [CatalogSort]) -> Vec<u8> fails { NotFound } {
     let columns: Vec<keys.Column> = []
     let parts: Vec<keys.Value> = []
     for term in sort {
-        let value = match term.source {
-            .Target(pos) => projected[pos].clone(),
-            .Expression(arg) => catalog_eval(data, input, row, arg)?,
-        }
+        let value = projected[term.slot]
         columns.push(term.column)
         if value is .Some(text) {
             if term.column.kind is .Bigint { parts.push(.Bigint(std.num.parse_i64(text) ?? fail NotFound {})) }
@@ -296,9 +304,11 @@ priv fn catalog_select(data: CatalogData, query: std.json.Value, outer: [Catalog
     parser.value_fields(query, ["targetList", "fromClause", "whereClause", "sortClause", "limitOption", "op"])?
     if attribute(query, "op")? != "SETOP_NONE" { fail NotFound {} }
     let from = query.get("fromClause")?
-    let input = catalog_range(data, from.at(0)?)?
+    // JOIN children and comma-separated items share this SELECT namespace.
+    let aliases: Set<str> = Set.new()
+    let input = catalog_range(data, from.at(0)?, mut aliases)?
     let rest: Vec<CatalogRows> = []
-    for i in 1..from.len() { rest.push(catalog_range(data, from.at(i)?)?) }
+    for i in 1..from.len() { rest.push(catalog_range(data, from.at(i)?, mut aliases)?) }
     if !outer.is_empty() {
         let scope = CatalogRows { columns: outer.to_vec() }
         if !row.is_empty() { scope.rows.push(row.to_vec()) }
