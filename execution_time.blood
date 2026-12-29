@@ -13,21 +13,29 @@ priv fn deadline(start: u64, available: u64) -> u64 {
 // A client must still be able to discard work after exhausting its time.
 priv fn discards_work(c: Client) -> bool needs { parser.PgQuery } {
     let input = c.input.view_of()
-    if pgwire.execute_target(input) is .Some(portal) { return c.session.discards_work(portal) }
-    (try pgwire.decode(input)) is .Ok(.Some((.Query(sql), _))) &&
-        (try parser.located(sql)) is .Ok(batch) && batch.len() == 1 && batch[0].discards_work()
+    if pgwire.execute_target(input) is .Some(portal) { return c.session.portal_discards_work(portal) }
+    let sql = if pgwire.parse_target(input) is .Some(text) { text }
+        else if (try pgwire.decode(input)) is .Ok(.Some((.Query(text), _))) { text } else { return false }
+    (try parser.located(sql)) is .Ok(batch) && c.session.discards_work(batch)
+}
+
+// Simple Query, Parse and Execute run SQL work from their first moment. Bind
+// and Describe only revalidate a plan, so their time counts from a lock wait.
+priv fn metered(c: Client) -> bool {
+    if c.query is .Waiting { return true }
+    let input = c.input.view_of()
+    !input.is_empty() && (input[0] == 'Q' || input[0] == 'P' || input[0] == 'E') && pgwire.buffered_query_size(input).is_some()
 }
 
 priv fn begin_meter(mut c: Client, mut e: transactions.Engine) -> bool
     needs { std.sys.Fs, std.sys.Clock, commit.Events, parser.PgQuery }
     fails { branches.Error } {
     if c.meter.is_some() { return true }
-    let input = c.input.view_of()
-    if input.is_empty() || !(input[0] == 'Q' || input[0] == 'E') || pgwire.buffered_query_size(input).is_none() { return true }
+    if !metered(c) { return true }
     let .Some((_, policy)) = e.policy(c.principal) else { return true }
     if policy.time_limit.is_none() { return true }
     let hold = e.hold_time(c.principal, 0, 0)?
-    if hold.available == 0 { return discards_work(c) }
+    if hold.available == 0 { return !(c.query is .Waiting) && discards_work(c) }
     let start = std.sys.Clock.now()
     c.meter = .Some(.{ start, held: hold.held })
     c.session.deadline(deadline(start, hold.available))
@@ -55,14 +63,21 @@ priv fn tick_meter(mut c: Client, mut e: transactions.Engine, done: bool) -> boo
 }
 
 priv fn interrupt_meter(mut c: Client, mut e: transactions.Engine) fails { pgwire.Error, transactions.Error, branches.Error } {
-    c.queued = 0
     if c.output.len() != 0 {
+        c.queued = 0
         // A partially sent frame cannot be replaced by an ErrorResponse.
         c.output.clear()
         c.closing = true
         c.session.disconnect(mut e)?
         return
     }
+    stop_work(mut c, mut e)?
+}
+
+// Complete replies can still precede the diagnostic, such as the parameter
+// types that a waiting Describe has already reported.
+priv fn stop_work(mut c: Client, mut e: transactions.Engine) fails { pgwire.Error, transactions.Error, branches.Error } {
+    c.queued = 0
     if c.query is .Waiting {
         let reply = c.session.cancel(mut e, "53400")?
         send_reply(mut c, reply)?

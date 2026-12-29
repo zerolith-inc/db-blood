@@ -273,6 +273,11 @@ def extended(conn, sql):
     return (result.command_status or b"").decode() or result.error_field(67).decode()
 
 
+def simple(conn, sql):
+    result = conn.pgconn.exec_(sql)
+    return (result.command_status or b"").decode() or result.error_field(67).decode()
+
+
 def time_limits(exe, root):
     data, port = directories(root)
     shim, offset = root / "clock.so", root / "offset"
@@ -347,7 +352,7 @@ def time_limits(exe, root):
             raise AssertionError("an exhausted waiter kept its statement")
 
         # Exhaustion refuses work but not discarding it, in either protocol.
-        for run in (lambda c, s: extended(c, s), lambda c, s: (c.pgconn.exec_(s).command_status or b"").decode()):
+        for run in extended, simple:
             limit()
             with closing(psycopg.connect(workspace["dsn"](port, "main"), autocommit=True)) as conn:
                 for sql in (b"BEGIN", b"SAVEPOINT s", b"UPDATE t SET v='x' WHERE k=1"):
@@ -357,9 +362,46 @@ def time_limits(exe, root):
                 check(conn.info.transaction_status.name, "INERROR")
                 check(run(conn, b"ROLLBACK TO s"), "ROLLBACK")
                 check(conn.info.transaction_status.name, "INTRANS")
-                check(extended(conn, b"COMMIT"), "53400")
-                check(run(conn, b"ROLLBACK"), "ROLLBACK")
+                # COMMIT publishes work, so exhaustion refuses it. That fails
+                # the transaction, and the next COMMIT can only roll it back.
+                check(run(conn, b"COMMIT"), "53400")
+                check(conn.info.transaction_status.name, "INERROR")
+                check(run(conn, b"COMMIT"), "ROLLBACK")
                 check(conn.info.transaction_status.name, "IDLE")
+                check(run(conn, b"COMMIT"), "53400")
+        limit()
+        check(main.execute("SELECT * FROM t").fetchall(), [(1, "waiter")])
+
+        # Parse, Bind and Describe can also wait for a table lock.
+        describe = lambda pg: pg.send_describe_prepared(b"x")
+        for send in lambda pg: pg.send_prepare(b"y", b"SELECT * FROM t"), lambda pg: pg.send_query_prepared(b"x", []), describe:
+            limit()
+            # psycopg follows DDL on a session with cached plans by DEALLOCATE,
+            # which this build does not support. Take the lock elsewhere.
+            with closing(psycopg.connect(workspace["dsn"](port, "main"), autocommit=True)) as holder, \
+                    closing(psycopg.connect(workspace["dsn"](port, "main"), autocommit=True)) as conn:
+                conn.pgconn.prepare(b"x", b"SELECT * FROM t")
+                holder.execute("BEGIN")
+                holder.execute("ALTER TABLE t ADD COLUMN w text")
+                before = spent()
+                limit("--execution-ms", before + 200)
+                send(conn.pgconn)
+                conn.pgconn.flush()
+                deadline = time.monotonic() + 5
+                while conn.pgconn.is_busy():
+                    if time.monotonic() > deadline:
+                        raise TimeoutError("unmetered extended lock wait")
+                    time.sleep(0.01)
+                    conn.pgconn.consume_input()
+                check(conn.pgconn.get_result().error_field(67), b"53400")
+                check(spent(), before + 200)
+                # With nothing left, a wait ends at once on a live connection.
+                while conn.pgconn.get_result():
+                    pass
+                result = conn.pgconn.describe_prepared(b"x") if send is describe else conn.pgconn.exec_prepared(b"x", [])
+                check(result.error_field(67), b"53400")
+                check(conn.info.transaction_status.name, "IDLE")
+                holder.execute("ROLLBACK")
 
         # Metered reads leave no version behind and share durable grants.
         limit("--execution-ms", 1000000)
@@ -426,25 +468,28 @@ def review_reports(exe, root):
             trial.execute("INSERT INTO t VALUES (4,'four','w')")
             main.execute("INSERT INTO fresh VALUES (9,90)")
             second = review("trial", "ready")
-            check(second["effects"], [["insert", "t", [4, "four", "w"]], ["insert", "fresh", [2, 20]]])
-            check((second["schema"], second["locks"]), ([], [dict(table="t", mode="ROW EXCLUSIVE"), dict(table="fresh", mode="ROW EXCLUSIVE")]))
+            check(second["effects"], [["insert", "fresh", [2, 20]], ["insert", "t", [4, "four", "w"]]])
+            check((second["schema"], second["locks"]), ([], [dict(table="fresh", mode="ROW EXCLUSIVE"), dict(table="t", mode="ROW EXCLUSIVE")]))
             approve(second)
             check(main.execute("SELECT k FROM fresh WHERE n=20").fetchall(), [(2,)])
             check(main.execute("SELECT * FROM fresh ORDER BY k").fetchall(), [(1, 10), (2, 20), (9, 90)])
 
-            # Changed rows and a changed definition still conflict.
+            # Edits on both sides since the approval still conflict.
             main.execute("UPDATE fresh SET n=21 WHERE k=2")
             main.execute("UPDATE t SET v='main' WHERE k=2")
             main.execute("DELETE FROM t WHERE k=3")
             trial.execute("UPDATE t SET v='trial' WHERE k=2")
             trial.execute("UPDATE t SET v='trial' WHERE k=3")
+            trial.execute("UPDATE fresh SET n=22 WHERE k=2")
             blocked = review("trial", "blocked")
             check([(c["table"], c["kind"], c["key"]) for c in blocked["conflicts"]],
-                  [("t", "update_update", [2]), ("t", "update_delete", [3]), ("fresh", "insert_insert", [2])])
+                  [("fresh", "update_update", [2]), ("t", "update_update", [2]), ("t", "update_delete", [3])])
             main.execute("ALTER TABLE fresh ADD COLUMN extra text")
+            check([c for c in review("trial", "blocked")["conflicts"] if c["kind"] == "definition"], [])
+            trial.execute("ALTER TABLE fresh ADD COLUMN other bigint")
             changed = [c for c in review("trial", "blocked")["conflicts"] if c["kind"] == "definition"]
             check([(c["reason"], c["relation"], len(c["source"]["columns"]), len(c["target"]["columns"])) for c in changed],
-                  [("relation_conflict", "fresh", 2, 3)])
+                  [("schema_conflict", "fresh", 3, 3)])
 
         # A name alone never joins two creations. Equal contents are final.
         cli("branch", "create", "peer", "--from", "main")
@@ -462,8 +507,109 @@ def review_reports(exe, root):
             cli("review", "show", str(report["review_id"]), error="expired")
 
 
+def repeated_reviews(exe, root):
+    data, port = directories(root)
+
+    def review(source, target, effects, conflicts=()):
+        report = cli("review", "create", source, "--into", target)
+        check(report["effects"], effects)
+        check([(c["table"], c["kind"], c["key"]) for c in report["conflicts"]], list(conflicts))
+        check(report["status"], "blocked" if conflicts else "ready" if effects else "empty")
+        return report
+
+    def publish(source, target):
+        report = cli("review", "create", source, "--into", target)
+        check(report["status"], "ready")
+        cli("review", "approve", str(report["review_id"]), "--source-version", str(report["source_version"]),
+            "--target-version", str(report["target_version"]))
+
+    def creator(branch):
+        return cli("branch", "origin", branch, "--table", "fresh", "--key", "1")["original"]
+
+    def connect(name):
+        return psycopg.connect(workspace["dsn"](port, name), autocommit=True)
+
+    with local["running"](exe, data, port) as (_, main):
+        main.execute("CREATE TABLE t(k bigint PRIMARY KEY, v text)")
+        main.execute("INSERT INTO t VALUES (1,'one'),(2,'two')")
+        cli("branch", "create", "staging", "--from", "main")
+        trial_id = cli("branch", "create", "trial", "--from", "staging")["id"]
+        with closing(connect("trial")) as trial, closing(connect("staging")) as staging:
+            for sql in ["CREATE TABLE fresh(k bigint PRIMARY KEY, n bigint)", "CREATE INDEX by_n ON fresh(n)",
+                        "INSERT INTO fresh VALUES (1,10),(2,20),(3,30)", "CREATE INDEX by_v ON t(v)", "UPDATE t SET v='ONE' WHERE k=1"]:
+                trial.execute(sql)
+            publish("trial", "staging")
+            publish("staging", "main")
+            # Both hops name the first creation, so any route matches it.
+            check(creator("main"), creator("staging"))
+            check(creator("main")["branch_id"], trial_id)
+            for source, target in ("trial", "staging"), ("staging", "main"), ("trial", "main"), ("main", "trial"):
+                review(source, target, [])
+
+            # A second edit or deletion of approved rows is an ordinary change.
+            trial.execute("UPDATE fresh SET n=11 WHERE k=1")
+            trial.execute("DELETE FROM fresh WHERE k=2")
+            trial.execute("UPDATE t SET v='uno' WHERE k=1")
+            edits = [["update", "fresh", [1, 10], [1, 11]], ["delete", "fresh", [2, 20]], ["update", "t", [1, "ONE"], [1, "uno"]]]
+            review("trial", "main", edits)
+            review("trial", "staging", edits)
+
+            # What the target removed or changed after approval stays that way.
+            main.execute("DELETE FROM fresh WHERE k=3")
+            main.execute("DROP INDEX by_n")
+            main.execute("DROP INDEX by_v")
+            review("trial", "main", edits)
+            main.execute("UPDATE t SET v='main' WHERE k=1")
+            review("trial", "main", edits[:2], [("t", "update_update", [1])])
+            main.execute("UPDATE t SET v='ONE' WHERE k=1")
+
+            # Columns can follow each other on old and new tables.
+            for name in "w", "z":
+                trial.execute(f"ALTER TABLE t ADD COLUMN {name} text")
+                trial.execute(f"ALTER TABLE fresh ADD COLUMN {name} text")
+                publish("trial", "main")
+            check(main.execute("SELECT * FROM t ORDER BY k").fetchall(), [(1, "uno", None, None), (2, "two", None, None)])
+            check(main.execute("SELECT * FROM fresh").fetchall(), [(1, 11, None, None)])
+
+            # Trial reaches staging directly and staging reaches main. The two
+            # latest common versions of staging and main then cross.
+            staging.execute("INSERT INTO fresh VALUES (5,50)")
+            publish("staging", "main")
+            trial.execute("INSERT INTO fresh VALUES (6,60,'w','z')")
+            publish("trial", "main")
+            publish("trial", "staging")
+            main.execute("DELETE FROM fresh WHERE k=5")
+            main.execute("DELETE FROM fresh WHERE k=6")
+            review("staging", "main", [])
+            staging.execute("INSERT INTO fresh VALUES (7,70,NULL,NULL)")
+            review("staging", "main", [["insert", "fresh", [7, 70, None, None]]])
+            # The crossed versions disagree on a row that both sides settled.
+            # Neither is a safe base, so a remaining difference needs a person.
+            staging.execute("UPDATE t SET v='staging' WHERE k=2")
+            publish("staging", "main")
+            trial.execute("UPDATE t SET v='trial' WHERE k=2")
+            trial.execute("UPDATE fresh SET n=12 WHERE k=1")
+            for conn, name in (staging, "staging"), (main, "main"):
+                conn.execute("UPDATE t SET v='trial' WHERE k=2")
+                publish("trial", name)
+            review("staging", "main", [])
+            main.execute("UPDATE t SET v='main' WHERE k=2")
+            review("staging", "main", [], [("t", "update_update", [2])])
+            main.execute("UPDATE t SET v='trial' WHERE k=2")
+            staging.execute("INSERT INTO fresh VALUES (8,80,NULL,NULL)")
+            last = [["insert", "fresh", [8, 80, None, None]]]
+            review("staging", "main", last)
+        cli("branch", "drop", "trial")
+        review("staging", "main", last)
+    with local["running"](exe, data, port) as (_, main):
+        review("staging", "main", last)
+        publish("staging", "main")
+        check(main.execute("SELECT * FROM fresh ORDER BY k").fetchall(),
+              [(1, 12, None, None), (7, 70, None, None), (8, 80, None, None)])
+
+
 if __name__ == "__main__":
-    for case in time_limits, review_reports:
+    for case in time_limits, review_reports, repeated_reviews:
         with tempfile.TemporaryDirectory() as directory:
             case(sys.argv[1], Path(directory))
     with tempfile.TemporaryDirectory() as directory:

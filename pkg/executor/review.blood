@@ -9,6 +9,7 @@ pub struct Proposal {
     priv candidate: Vec<Image> = [],
     priv lookup: Vec<(Vec<u8>, Vec<u8>)> = [],
     priv relations: Vec<Vec<u8>> = [],
+    priv clashes: Vec<(str, keys.Value)> = [],
     origins: Vec<branches.ApprovedRow> = [],
     base: u64, status: str = "ready", edits: Vec<types.Change> = [],
     cost: transactions.LogicalCost = .{}, effects: Vec<std.json.Value> = [],
@@ -23,8 +24,9 @@ priv fn supported(images: Vec<Image>) -> bool {
     true
 }
 
-priv fn table_index(tables: Vec<Image>, id: Identity) -> Option<u64> {
-    for i in 0..tables.len() { if tables[i].id == id { return .Some(i) } }
+// Tables cannot be renamed. A shared name still needs a creation check.
+priv fn find_table(tables: Vec<Image>, name: str) -> Option<u64> {
+    for i in 0..tables.len() { if tables[i].table.name == name { return .Some(i) } }
     .None
 }
 
@@ -117,10 +119,41 @@ priv fn merge_row(mut p: Proposal, mut image: Image, pk: u64, change: catalog.Ro
     p.cost.write_bytes += logical_record(image.id, image.table, id, op, before, after)?.len()
 }
 
+priv fn change_key(table: catalog.Table, change: catalog.RowChange) -> Option<keys.Value> fails { catalog.Error } {
+    let .Some(pk) = catalog.primary_column(table)? else { return .None }
+    match change {
+        .Insert(row) | .Delete(row) | .Update { before: row, .. } => .Some(row[pk].clone()),
+        .Count { .. } => .None,
+    }
+}
+
+priv fn row_at(image: Image, pk: u64, key: keys.Value, width: u64) -> Vec<keys.Value> {
+    for row in image.rows { if row[pk] == key { return extend(row, width) } }
+    []
+}
+
+// Common views disagree on this row, so neither endpoint's value is known to
+// be older. Equal values need no change. Different ones need a person.
+priv fn settle_row(mut p: Proposal, source: Image, dest: Image, key: keys.Value) fails { catalog.Error } {
+    let .Some(pk) = catalog.primary_column(source.table)? else { return }
+    let width = std.num.max(source.table.columns.len(), dest.table.columns.len())
+    let after = row_at(source, pk, key, width)
+    let current = row_at(dest, pk, key, width)
+    if after == current { return }
+    let kind = if after.is_empty() { "delete_update" } else if current.is_empty() { "update_delete" } else { "update_update" }
+    block_row(mut p, dest.table.name, key, kind)?
+}
+
 priv fn merge_table(mut p: Proposal, mut plan: RelationPlan, db: branches.Database, target: u64, old: Image, source: Image, mut dest: Image)
     fails { branches.Error, catalog.Error } {
-    let changes = catalog.row_diff(old.table, old.rows, source.table, source.rows)?
-    if old.table == source.table && old.indexes == source.indexes && changes.is_empty() { return }
+    let changes: Vec<catalog.RowChange> = []
+    for change in catalog.row_diff(old.table, old.rows, source.table, source.rows)? {
+        if change_key(old.table, change)? is .Some(key) && old.clashes.contains(key) { continue }
+        changes.push(change.clone())
+    }
+    for key in old.clashes { settle_row(mut p, source, dest, key)? }
+    let same = for item in source.indexes { if !defines(old, item.index) { break false } } else { old.indexes.len() == source.indexes.len() }
+    if old.table == source.table && same && changes.is_empty() { return }
     let .Some(column) = catalog.primary_column(old.table)? else { block_review(mut p, "unsupported_key"); return }
     let shown = describe(dest)?
     if old.table != source.table && dest.table != source.table {
@@ -158,41 +191,17 @@ priv fn merge_table(mut p: Proposal, mut plan: RelationPlan, db: branches.Databa
     record_schema(mut p, .Some(shown), dest)?
 }
 
-// Approval records the original creation of every published relation. Its
-// new identity on the target can only be matched through that evidence.
-priv fn same_creation(db: branches.Database, readers: branches.Comparison, name: str) -> bool
+// Independent creations never merge. Equal contents need no change.
+priv fn same_relation(source: Image, dest: Image) -> bool fails { catalog.Error } {
+    source.table == dest.table && source.primary == dest.primary && describe(source)? == describe(dest)? &&
+        catalog.row_diff(dest.table, dest.rows, source.table, source.rows)?.is_empty()
+}
+
+// Apply what changed on the source since the base to the target images.
+priv fn merge_images(mut p: Proposal, db: branches.Database, reader: u64, base: Vec<Image>, source: Vec<Image>, mut target: Vec<Image>)
     fails { branches.Error, catalog.Error } {
-    let key = catalog.relation_oid(name)?
-    let .Some(a) = db.attribution(readers.left, key)? else { return false }
-    let .Some(b) = db.attribution(readers.right, key)? else { return false }
-    a.created() == b.created()
-}
-
-// The common base predates both relations. Reuse the three-way merge with
-// an empty base for one creation. Never merge two unrelated creations.
-priv fn merge_created(mut p: Proposal, mut plan: RelationPlan, db: branches.Database, readers: branches.Comparison,
-    source: Image, mut dest: Image) fails { branches.Error, catalog.Error } {
-    if source.table == dest.table && source.primary == dest.primary {
-        if same_creation(db, readers, source.table.name)? {
-            let empty = Image { id: source.id, table: source.table.clone(), primary: source.primary.clone(), indexes: [], rows: [] }
-            merge_table(mut p, mut plan, db, readers.right, empty, source, mut dest)?
-            return
-        }
-        if describe(source)? == describe(dest)? && catalog.row_diff(dest.table, dest.rows, source.table, source.rows)?.is_empty() { return }
-    }
-    block_relation(mut p, "relation_conflict", source.table.name, .Some(describe(source)?), .Some(describe(dest)?))
-}
-
-pub fn stage_review(db: branches.Database, readers: branches.Comparison, checks: Vec<Option<parser.Check>>)
-    -> Proposal fails { branches.Error, catalog.Error } {
-    db.check_comparison(readers)?
-    let base = images(db, readers.base)?.0
-    let source = images(db, readers.left)?.0
-    let target = images(db, readers.right)?.0
-    let p = Proposal { base: db.cut(readers.base)? }
-    if !supported(base) || !supported(source) || !supported(target) { block_review(mut p, "unsupported_schema"); return p }
-    let high = mark(db, readers.right, catalog.oid_counter())?
-    let plan = RelationPlan { branch: db.position(readers.right)?.branch, high, names: Set.new() }
+    let high = mark(db, reader, catalog.oid_counter())?
+    let plan = RelationPlan { branch: db.position(reader)?.branch, high, names: Set.new() }
     for image in target {
         plan.names.insert(image.table.name.clone())
         for field in image.table.columns {
@@ -201,22 +210,27 @@ pub fn stage_review(db: branches.Database, readers: branches.Comparison, checks:
         for item in image.indexes { plan.names.insert(item.index.name.clone()) }
     }
     for old in base {
-        let .Some(i) = table_index(source, old.id) else {
+        let .Some(i) = find_table(source, old.table.name) else {
             block_relation(mut p, "schema_conflict", old.table.name, .None, .Some(describe(old)?))
             continue
         }
-        let .Some(j) = table_index(target, old.id) else {
+        let .Some(j) = find_table(target, old.table.name) else {
             block_relation(mut p, "schema_conflict", old.table.name, .Some(describe(source[i])?), .None)
             continue
         }
-        merge_table(mut p, mut plan, db, readers.right, old, source[i], mut target[j])?
+        if !old.unsettled && source[i].created == old.created && target[j].created == old.created {
+            merge_table(mut p, mut plan, db, reader, old, source[i], mut target[j])?
+        } else if !same_relation(source[i], target[j])? {
+            block_relation(mut p, "relation_conflict", old.table.name, .Some(describe(source[i])?), .Some(describe(target[j])?))
+        }
     }
     for table in source {
-        if table_index(base, table.id).is_some() { continue }
-        let peer: Option<u64> = .None
-        for j in 0..target.len() { if target[j].table.name == table.table.name { peer = .Some(j) } }
-        if peer is .Some(j) { merge_created(mut p, mut plan, db, readers, table, mut target[j])? }
-        else { add_relation(mut p, mut plan, table, mut target)? }
+        if find_table(base, table.table.name).is_some() { continue }
+        if find_table(target, table.table.name) is .Some(j) {
+            if !same_relation(table, target[j])? {
+                block_relation(mut p, "relation_conflict", table.table.name, .Some(describe(table)?), .Some(describe(target[j])?))
+            }
+        } else { add_relation(mut p, mut plan, table, mut target)? }
     }
     if plan.high != high {
         let data: Vec<u8> = []
@@ -226,6 +240,45 @@ pub fn stage_review(db: branches.Database, readers: branches.Comparison, checks:
         p.cost.write_bytes += record.len()
         p.edits.push(.{ key, value: .Some(data) })
     }
+}
+
+// Several latest common views merge into one, from their own common history
+// upwards. Remember where the views clash. The endpoints may have settled
+// such a clash differently, and no view is then a safe base for it.
+priv fn common_images(db: branches.Database, readers: branches.Comparison, views: Vec<u64>) -> Vec<Image>
+    fails { branches.Error, catalog.Error } {
+    let last = views[views.len()-1]
+    let result = images(db, last)?.0
+    if views.len() == 1 { return result }
+    let rest = views[0..views.len()-1].to_vec()
+    let source = common_images(db, readers, rest)?
+    let base = common_images(db, readers, db.common_views(readers, rest, [last])?)?
+    let scratch = Proposal { base: 0 }
+    merge_images(mut scratch, db, last, base, source, mut result)?
+    for i in 0..result.len() {
+        let name = result[i].table.name.clone()
+        let rows: Vec<keys.Value> = []
+        for (table, key) in scratch.clashes { if table == name { rows.push(key.clone()) } }
+        for item in scratch.conflicts { if item.table == name && item.key.is_none() { result[i].unsettled = true } }
+        if find_table(source, name) is .Some(j) {
+            for key in source[j].clashes { rows.push(key.clone()) }
+            if source[j].unsettled { result[i].unsettled = true }
+        }
+        for key in rows { if !result[i].clashes.contains(key) { result[i].clashes.push(key.clone()) } }
+    }
+    result
+}
+
+pub fn stage_review(db: branches.Database, readers: branches.Comparison, checks: Vec<Option<parser.Check>>)
+    -> Proposal fails { branches.Error, catalog.Error } {
+    db.check_comparison(readers)?
+    let source = images(db, readers.left)?.0
+    let target = images(db, readers.right)?.0
+    let p = Proposal { base: db.cut(readers.base)? }
+    // Neither key nor table can be dropped, so this also covers the base.
+    if !supported(source) || !supported(target) { block_review(mut p, "unsupported_schema"); return p }
+    let base = common_images(db, readers, db.common_views(readers, [readers.left], [readers.right])?)?
+    merge_images(mut p, db, readers.right, base, source, mut target)?
     for check in checks {
         let ok = passes(target, check)
         p.checks.push(ok)
@@ -235,10 +288,10 @@ pub fn stage_review(db: branches.Database, readers: branches.Comparison, checks:
     // its primary index while the exact source cut is still pinned.
     for (primary, heap) in p.lookup {
         let .Some(key) = db.get(readers.left, primary)? else { continue }
-        if db.attribution(readers.left, key)? is .Some(by) { p.origins.push(.{ key: heap.clone(), original: by.source() }) }
+        if db.attribution(readers.left, key)? is .Some(by) { p.origins.push(.{ key: heap.clone(), original: by.first() }) }
     }
     for key in p.relations {
-        if db.attribution(readers.left, key)? is .Some(by) { p.origins.push(.{ key: key.clone(), original: by.source() }) }
+        if db.attribution(readers.left, key)? is .Some(by) { p.origins.push(.{ key: key.clone(), original: by.first() }) }
     }
     p.lookup = []
     p.candidate = move target
