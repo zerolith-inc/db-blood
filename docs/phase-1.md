@@ -552,6 +552,14 @@ The [SQLAlchemy first connection](../formal/sqlalchemy_process.py) compares Post
 
 `CREATE TABLE` accepts unnamed single-column table constraints `PRIMARY KEY (column)` and `UNIQUE (column)`. The probe also replays Django's first CREATE TABLE with an inline UNIQUE declaration inside a rolled-back transaction. Primary keys require a value. Unique constraints allow multiple NULLs and report the generated index name on duplicates. Schema diffs use `add_unique` with the table, index name and column. Standalone `CREATE UNIQUE INDEX`, composite keys, full ORM reflection, relationship writes and the complete branch workflow remain pending.
 
+The [SQLAlchemy reflection comparison](../formal/reflection_process.py)
+runs get_foreign_keys and get_multi_foreign_keys against the Alembic tables.
+It compares the original query's overlapping table aliases, field identities,
+parameter inference, repeated Bind, NULL inputs and temporary table shadowing.
+The supported objects have no comments. The typed pg_description relation
+contributes no rows for them. Unique constraint aggregation and complete
+column reflection remain separate checks.
+
 The [Django migration comparison](../formal/django_process.py) applies the
 native migration through commit on main. For the default C collation,
 `text_pattern_ops` on a single text column supports equality and duplicate
