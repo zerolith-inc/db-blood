@@ -362,7 +362,24 @@ def catalog_scalars(conn, longest):
             expect(sql, dict(error="0A000"))
         else:
             select(sql, [field], [[value]])
-    expect("DROP TABLE probe", dict(tag="DROP TABLE"))
+    select("SELECT k FROM probe", [("k", 20)], [])
+
+    partition = ("SELECT confrelid FROM pg_catalog.pg_constraint WHERE confrelid IN (SELECT "
+                 "pg_catalog.pg_partition_ancestors({}) UNION ALL VALUES ('1'::pg_catalog.regclass)) AND false")
+    select(partition.format("'1'"), [("confrelid", 26)], [])
+    expect(partition.format("absent"), dict(error="42703", statement_position="109"))
+    expect(partition.format("true"), dict(error="42883", statement_position="75"))
+
+    publication = ("SELECT (SELECT string_agg(attname, ', ') FROM pg_catalog.generate_series(0,"
+                   "pg_catalog.array_upper(pr.prattrs::pg_catalog.int2[], 1)) s, pg_catalog.pg_attribute "
+                   "WHERE attrelid = pr.prrelid AND attnum = prattrs[s]) FROM pg_catalog.pg_publication_rel pr WHERE false")
+    valid = select(publication, [("string_agg", 25)], [])
+    for source in ("attname", "', '", "0", "1", "attrelid", "pr.prrelid", "[s]"):
+        sql = publication.replace(source, "[absent]" if source == "[s]" else "absent")
+        error = expect(sql, dict(error="42703", statement_position=str(sql.index("absent") + 1)))
+        changed = deepcopy(error)
+        changed["results"] = valid["results"]
+        dml["reject_change"]("unchecked publication reference", changed, error)
 
 
 def index_keywords(conn):
