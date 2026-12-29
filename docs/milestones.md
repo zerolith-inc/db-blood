@@ -64,13 +64,13 @@ Check off a milestone only after reproducing its acceptance criteria with the Bl
 
   **Results** — `nix develop -c blood test --engine native -k executor` verified 53 cases. The [direct execution tests with real files](../pkg/executor/direct_tests.blood) sent the same 73 Query messages to the engine and PostgreSQL 18.7 and compared both full scans and index scans for 29 of them. The [restore tests](../pkg/executor/retention_tests.blood) reopened the store twice after ancestor deletion and history reclamation and checked columns, rows and indexes. See [verification coverage and remaining limitations](verification-map.md#m5-branching-and-ddl).
 
-- [x] **M6 Local SQL server and management CLI**
+- [ ] **M6 Local SQL server and management CLI**
 
   Connect `session`, `pgwire`, `control`, `cli` and `host`.
 
   **Acceptance criteria** — Start the server with `zerolith start` on a clean Linux system and load initial data with `psql`. Create branches and inspect diffs through the CLI and management API. Credentials restricted to a work branch must fail to connect to `main`. Both parent and child must retain the correct rows, columns and indexes after restart. Verify [customer isolation](../.ael/branch_scope.k) with identically named work branches, connections after access is revoked, changes to branch protection, exports and imports.
 
-  **Results** — `nix develop -c tools/verify blood` ran the [release server](../formal/local_process.py) on fresh Linux data directories. [Workspace checks](../formal/local_workspace.py) loaded rows with `psql`, compared CLI and HTTP diffs, and verified parent and child rows, columns and indexes across two forced restarts. Credentials for `A/staging` could not open `main` or `B/staging`. Protection changes and revocation on live connections passed. [Portable SQL checks](../formal/local_portable.py) imported a historical view after source removal, rejected old credentials and recovered a lost reply without overwriting data. Management used the local administrator socket and transfers used unmasked data.
+  **Progress** — `nix develop -c tools/verify blood` ran the [release server](../formal/local_process.py) on fresh Linux data directories. [Workspace checks](../formal/local_workspace.py) loaded rows with `psql`, compared CLI and HTTP diffs, and verified parent and child rows, columns and indexes across two forced restarts. Credentials for `A/staging` could not open `main` or `B/staging`. Protection changes and revocation on live connections passed. [Portable SQL checks](../formal/local_portable.py) imported historical views for `A/staging` and `B/staging` after source removal, rejected old credentials and recovered a lost reply without overwriting data. [Agent work and workspace protection checks](../formal/agent_work_process.py) verified staged reviews, approvals, masked roots, shared budgets, provenance, retention and tracked SQL outcomes across SIGKILL. Restricted management credentials and richer SQL catalog transfers remain open prior to milestone checkoff.
 
 ## Failure handling and Phase 1 acceptance
 
