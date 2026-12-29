@@ -2,7 +2,7 @@
 
 **Use your existing PostgreSQL applications and give an agent a writable database forked from a point in production history.** The agent can add columns or delete rows without affecting production. When the work is done, you can inspect the diff and discard the entire branch. To bring changes from a regular fork into production, an administrator must review their effects on production and explicitly approve them.
 
-The single Linux **Blood** binary supports [local storage](branch-kv.md), [transactions](transaction-schedules.md#coverage-in-bloods-key-value-layer) and [SQL](verification-map.md#m5-branching-and-ddl). Admins can branch, edit and compare. Scoped credentials are planned.
+The single Linux **Blood** binary supports [local storage](branch-kv.md), [transactions](transaction-schedules.md#coverage-in-bloods-key-value-layer) and [SQL](verification-map.md#m5-branching-and-ddl). Local administrators can branch, edit, compare and issue scoped SQL credentials.
 
 See the [implementation milestones](milestones.md) for the development sequence and acceptance criteria at each stage.
 
@@ -102,10 +102,49 @@ Specify exactly one of `branch_id` and `snapshot_id`. A snapshot permits only
 `expires_at` are optional. Revoke the returned grant ID with
 `DELETE /v1/databases/{database}/grants/{id}` and a new `request_id`.
 Replaying the original request returns its stored result, even after revocation.
-The grant registry checks current rights in the owning database. Issuing SQL
-credentials and using grants at SQL dispatch are separate acceptance steps.
+Use the administrator socket to issue a branch credential. In the example
+below, the administrator has already created `trial` and configured the
+[operator socket](../README.md#branch-a-local-database). Run the commands
+in Bash with `jq`, PostgreSQL 18 and the release binary on `PATH`.
 
-The full access workflow requires the following behavior.
+```sh
+grant=$(zerolith access grant --branch trial --principal dev --sql-role writer \
+  --rights connect,read,write --json | jq -r .id)
+private=$(mktemp -d)
+issued=$(zerolith access issue --grant "$grant" --ttl 600 --output "$private/password" --json)
+(
+  umask 077
+  export PGPASSFILE="$private/client.pgpass"
+  export PGUSER=$(jq -r .username <<<"$issued")
+  printf '127.0.0.1:*:*:%s:%s\n' "$PGUSER" "$(cat "$private/password")" > "$PGPASSFILE"
+  PGREQUIREAUTH=scram-sha-256 PGSSLMODE=disable psql -X -w -h 127.0.0.1 -p 5432 \
+    -d "$(jq -r .target.dbname <<<"$issued")" -c 'SELECT * FROM items'
+)
+zerolith access revoke --grant "$grant" --json
+rm "$private/client.pgpass" "$private/password"
+rmdir "$private"
+```
+
+For a customer workspace use `--branch A/staging`. The credential also
+accepts that exact path while it identifies the original branch. To grant
+an independent snapshot use `--snapshot ID --sql-role reader --rights read`.
+The local roles are `reader` for queries, `writer` for queries and DML, and
+`developer` for those operations plus DDL. Each operation also needs the
+corresponding grant right. To use a historical cut, grant `history` and
+`read` in addition to `connect`. Use `--run-id` to attribute a run and
+`--expires-at` for a grant deadline in Unix seconds.
+
+`POST /v1/databases/{database}/credentials` takes `request_id`, `grant_id`,
+`ttl_seconds` and optionally `run_id`. Only the initial response contains
+`password`. The CLI creates a new mode-0600 file and prints only the metadata.
+A retry or outcome lookup cannot recover a lost password. Revoke that
+credential with `zerolith access revoke --credential ID` or
+`DELETE /v1/databases/{database}/credentials/{id}` with a fresh request ID,
+then issue a replacement. Revoking the grant invalidates every derived
+credential. Keep the operator socket and data directory private to the
+administrator. Applications need only the SQL target, username and password.
+
+The broader Phase 1 requirements include the following behavior.
 
 - To hand off the work, an administrator grants the agent connect, read and write permissions on `trial` and the corresponding SQL role. The agent can then obtain time-limited credentials. The password is available only once, at issuance. These credentials cannot connect to `main`.
 - The database is the root of administration. Grant access to branches and named snapshots separately within it. Authorization uses the database ID, the resource kind and immutable ID, and the scope to which the resource belongs.

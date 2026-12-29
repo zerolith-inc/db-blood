@@ -53,7 +53,7 @@ psql -X -W 'host=127.0.0.1 port=5432 user=postgres dbname=main sslmode=disable r
   -c 'CREATE TABLE example(k bigint PRIMARY KEY); INSERT INTO example VALUES (1); SELECT * FROM example'
 ```
 
-This step of M6 serves the local administrator on IPv4 loopback and supports
+This step of M6 serves the administrator and scoped SQL clients on IPv4 loopback and supports
 Simple Query for the demo SQL subset. The [extended query check](formal/extended_process.py)
 also exercises libpq 18.7 `exec_params` with a single SELECT, DDL or DML
 statement and an unnamed portal without a row limit. INSERT VALUES and column
@@ -72,7 +72,7 @@ T then I without publishing the row. The next INSERT failed with XX000,
 `StartTransactionCommand: unexpected state STARTED`.
 Named statements and suspended portals remain separate acceptance targets.
 A client can cancel a lock wait. Uninterrupted computation still runs to
-completion on the event loop. TLS and branch credentials remain separate acceptance targets.
+completion on the event loop. See [scoped SQL credentials](docs/phase-1.md#permissions-and-access) for branch and snapshot access. Remote TLS remains a separate acceptance target.
 
 ### Branch a local database
 
@@ -140,7 +140,7 @@ See [Choosing verification methods and understanding their limits](docs/verifica
 | [Fork order](.ael/fork_order.k) | Distinguish fork request, publication and parent acknowledgement. | [Two-row interleavings](formal/ForkOrder.tla). |
 | [Local replay](.ael/recovery_order.k) | Distinguish surviving log records, sync, publication and acknowledgement. | [Two local batches and repeated restart](formal/RecoveryOrder.tla), [Blood process tests](tools/kv-recovery). |
 | [PostgreSQL](.ael/postgres.k) | Wire sessions, SQL, catalogs, privileges and nine client workflows. | [Direct SQL](pkg/executor/direct_tests.blood) on local branches and PostgreSQL reference checks. Wire clients pending. |
-| [Agent workspaces](.ael/control.k) | Grants, TTL, request replay and activity. | [Local API and CLI](formal/local_workspace.py), [dispatch and expiry](formal/Admission.tla) and [history window laws](formal/HistoryWindow.lean). Scoped grants pending. |
+| [Agent workspaces](.ael/control.k) | Grants, TTL, request replay and activity. | [Local API and CLI](formal/local_workspace.py), [dispatch and expiry](formal/Admission.tla) and [history window laws](formal/HistoryWindow.lean). The management socket is administrator-only. |
 | [Key order](.ael/key_order.k) | Ordered composite keys and null placement. | [Lean framing laws](formal/KeyOrder.lean) and [PostgreSQL ordering and COPY checks](formal/postgres/transfer.py). |
 | [Record validation](.ael/records.k) | Block boundaries, compaction and retention. | [Finite binary example](formal/records.py) with corrupted and truncated records. |
 | [Branch oracle](.ael/branch_oracle.k) | Forks, pins, collection and two-sided diffs. | [Full-copy and delta models](formal/branch_oracle.py) and [native recovery](formal/branch_process.py). |
