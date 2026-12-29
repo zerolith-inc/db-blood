@@ -263,21 +263,9 @@ priv fn retire_due(mut db: Database, now: u64, through: u64) -> u64
     due.len()
 }
 
-// Compaction keeps the original predecessor of every retained fork.
-// A managed pin's decision also survives release, unlike a raw KV pin.
-priv fn valid_restore(c: Catalog, version: u64, pin: u64, source: u64) -> bool {
-    if source >= pin || pin >= version { return false }
-    if receipt_index(c.receipts, pin) is .Some(i) && c.receipts[i].outcome != .Pinned(source) { return false }
-    let i = node_index(c, version)
-    if i == c.nodes.len() || c.nodes[i].id != version { return true }
-    if c.nodes[i].branch != version || c.nodes[i].prior != source { return false }
-    let .Ok(scope) = try scope_of(c.receipts, pin) else { return false }
-    (try scope_of(c.receipts, c.nodes[node_index(c, source)].branch)) == .Ok(scope)
-}
-
 // A checkpoint can outlive both the source and its name. Check what is
 // independent of that discarded history without resolving the request again.
-priv fn valid_receipts(c: Catalog) -> bool {
+priv fn valid_receipts(c: Catalog, mut facts: Vec<Fact>) -> bool {
     let last = 0u64
     let seen: Set<str> = Set.new()
     for item in c.receipts {
@@ -286,23 +274,35 @@ priv fn valid_receipts(c: Catalog) -> bool {
         let time = c.times[last]
         if (try check_request(item.actor, item.request_id, item.action, time, item.parent_id)) is .Err(_) { return false }
         if !seen.insert("${item.actor.principal}\0${item.request_id}") { return false }
+        let role: Fact = match item.outcome {
+            .Created { .. } => .Cut(last),
+            .Pinned(cut) => .Pin(cut),
+            _ => .Decision,
+        }
+        if !claim(mut facts, last, role) { return false }
         match item.outcome {
             .Created { source, expires_at } => {
                 if source >= last || (item.parent_id ?? 0) >= last { return false }
+                if item.parent_id is .Some(id) && !claim(mut facts, id, .Cut(id)) { return false }
+                let i = node_index(c, last)
+                if i < c.nodes.len() && c.nodes[i].id == last && c.nodes[i].prior != source { return false }
                 let (origin, parent) = match item.action {
                     .Restore { pin, .. } => {
-                        if !valid_restore(c, last, pin, source) { return false }
+                        if source >= pin || !claim(mut facts, pin, .Pin(source)) { return false }
                         (pin, item.parent_id ?? pin)
                     },
-                    .Fork { branch, .. } | .Template { branch, .. } => (branch, item.parent_id ?? 0),
+                    .Fork { branch, .. } | .Template { branch, .. } => {
+                        if !claim_cut(mut facts, source, branch) { return false }
+                        (branch, item.parent_id ?? 0)
+                    },
                     _ => return false,
                 }
                 if origin >= last { return false }
                 let .Ok(scope) = try scope_of(c.receipts, origin) else { return false }
                 if (try scope_of(c.receipts, parent)) != .Ok(scope) { return false }
                 match item.action {
-                    .Template { branch, version, .. } => {
-                        if source < branch || source > version || version >= last || expires_at.is_some() { return false }
+                    .Template { version, .. } => {
+                        if source > version || version >= last || expires_at.is_some() { return false }
                     },
                     .Fork { ttl, .. } | .Restore { ttl, .. } => {
                         if (try deadline(time, ttl)) != .Ok(expires_at) { return false }
@@ -313,19 +313,26 @@ priv fn valid_receipts(c: Catalog) -> bool {
             .Changed(until) => {
                 let .Lifetime { id, ttl } = item.action else { return false }
                 if id == 0 || id >= last || (try deadline(time, ttl)) != .Ok(until) { return false }
+                if !claim(mut facts, id, .Cut(id)) { return false }
             },
-            .Pinned(cut) => if cut >= last || !(item.action is .Pin { .. }) { return false },
+            .Pinned(cut) => {
+                let .Pin { branch, .. } = item.action else { return false }
+                if cut >= last || !claim_cut(mut facts, cut, branch) { return false }
+            },
             .Retired => {
                 let .Drop(id) = item.action else { return false }
-                if id == 0 || id >= last { return false }
+                if id == 0 || id >= last || !claim(mut facts, id, .Cut(id)) { return false }
             },
             .Released => {
                 let .Release(id) = item.action else { return false }
                 if id == 0 || id >= last { return false }
+                if facts[id] == .Unknown { facts[id] = .ReleasedPin }
+                else if !(facts[id] is .Pin(_)) { return false }
             },
             .Protection(value) => {
                 let .Protection { id, protected } = item.action else { return false }
                 if id >= last || value != protected || (!value && id == 0) { return false }
+                if !claim(mut facts, id, .Cut(id)) { return false }
             },
             .Protected => match item.action {
                 .Drop(id) | .Lifetime { id, .. } | .Protection { id, .. } => if id >= last { return false },

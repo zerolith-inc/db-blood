@@ -1,0 +1,124 @@
+namespace branches
+
+test "retained graph refuses a raw shared fork redirected to private data" {
+    let c = initial()
+    publish(mut c, 1, 1, .Managed(.{ actor: .{ principal: "a" }, request_id: "A", version: 1,
+        action: .Template { branch: 0, version: 0, name: "A" },
+        outcome: .Created { source: 0, expires_at: .None } }))?
+    publish(mut c, 2, 2, .Write { branch: 1, changes: [.{ key: [1], value: .Some([7]) }] })?
+    publish(mut c, 3, 3, .Fork { source: 0, name: [3] })?
+    let saved = checkpoint(c, 4)?
+    let blocks = encode_blocks(saved)?
+    assert get(decode_blocks(blocks)?, 3, [1]) == .None
+    blocks[0].put_u64_le(blocks[0].len() - 8, 2)
+    saved.nodes[3].prior = 2
+    assert get(saved, 3, [1]) == .Some([7])
+    assert (try restore_position(blocks, [])) is .Err(Error.Corrupt)
+    assert (try encode_blocks(saved)) is .Err(Error.Invalid)
+}
+
+test "retained graph checks the original selector even when both creation records agree" {
+    let actions: Vec<Action> = [
+        .Template { branch: 0, version: 2, name: "A" },
+        .Fork { branch: 0, at: .Version(2), name: "A", ttl: .None },
+        .Fork { branch: 0, at: .Time(1), name: "A", ttl: .None },
+        .Fork { branch: 0, at: .Head, name: "A", ttl: .None },
+    ]
+    for action in actions {
+        let c = initial()
+        publish(mut c, 1, 1, .Write { branch: 0, changes: [.{ key: [1], value: .Some([7]) }] })?
+        publish(mut c, 2, 1, .Write { branch: 0, changes: [.{ key: [1], value: .None }] })?
+        publish(mut c, 3, 1, .Managed(.{ actor: .{ principal: "a" }, request_id: "A", version: 3,
+            action: action.clone(), outcome: .Created { source: 2, expires_at: .None } }))?
+        publish(mut c, 4, 1, .Write { branch: 0, changes: run_rows() })?
+        let saved = checkpoint(c, 4)?
+        let blocks = encode_blocks(saved)?
+        assert get(decode_blocks(blocks)?, 3, [1]) == .None
+        let receipt: Vec<u8> = []
+        put_receipt(mut receipt, saved.receipts[0])?
+        // ZBC2 header, times and count, then the receipt ends in source and absent deadline.
+        let source = 28 + saved.times.len() * 8 + 8 + receipt.len() - 9
+        assert std.bytes.load_u64_le(blocks[0], source) == 2
+        blocks[0].put_u64_le(source, 1)
+        blocks[0].put_u64_le(blocks[0].len() - 24, 1)
+        saved.receipts[0].outcome = .Created { source: 1, expires_at: .None }
+        saved.nodes[3].prior = 1
+        assert get(saved, 3, [1]) == .Some([7])
+        assert (try restore_position(blocks, [])) is .Err(Error.Corrupt)
+        assert (try encode_blocks(saved)) is .Err(Error.Invalid)
+    }
+}
+
+test "retained graph distinguishes collected raw branches from SQL write positions" {
+    let c = initial()
+    let a = Actor { principal: "a" }
+    publish(mut c, 1, 1, .Sql { branch: 0, changes: run_rows(), actor: a.clone() })?
+    publish(mut c, 2, 2, .Fork { source: 1, name: [2] })?
+    publish(mut c, 3, 3, .Sql { branch: 2, changes: run_rows(), actor: a.clone() })?
+    publish(mut c, 4, 4, .Drop(2))?
+    publish(mut c, 5, 5, .Managed(.{ actor: a, request_id: "child", version: 5,
+        action: .Fork { branch: 0, at: .Head, name: "child", ttl: .None }, parent_id: .Some(0),
+        outcome: .Created { source: 1, expires_at: .None } }))?
+    let saved = checkpoint(c, 6)?
+    let blocks = encode_blocks(saved)?
+    assert decode_blocks(blocks)? == saved && saved.nodes.len() == 3
+    saved.receipts[0].parent_id = .Some(3)
+    let parent = try encode_blocks(saved)
+    saved.receipts[0].parent_id = .Some(0)
+    // Skip the first SQL attribution with a one-byte principal, then the second version.
+    let target = 28 + saved.times.len() * 8 + 8 + 23 + 8
+    assert std.bytes.load_u64_le(blocks[0], target) == 2
+    blocks[0].put_u64_le(target, 1)
+    saved.writes[1].branch = 1
+    assert (try restore_position(blocks, [])) is .Err(Error.Corrupt)
+    assert (try encode_blocks(saved)) is .Err(Error.Invalid)
+    assert parent is .Err(Error.Invalid)
+}
+
+@tag("native")
+test "retained graph binds each comparison to its three original readers" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let db = open_db(.Create)?
+        defer Database.close(move db)
+        let main = View.Branch { id: 0, at: .Head }
+        let a = db.compare(0, main, main)?
+        let b = db.compare(0, main, main)?
+        db.check_comparison(a)?
+        db.check_comparison(b)?
+        for mask in 1..8u64 {
+            let changed = a
+            if mask & 1 != 0 { changed.base = b.base }
+            if mask & 2 != 0 { changed.left = b.left }
+            if mask & 4 != 0 { changed.right = b.right }
+            let read = try db.check_comparison(changed)
+            let finish = try db.finish_comparison(changed)
+            assert read is .Err(Error.Invalid) && finish is .Err(Error.Invalid)
+            for id in [a.base, a.left, a.right, b.base, b.left, b.right] { assert db.cut(id)? == 0 }
+        }
+        db.finish_comparison(a)?
+        db.finish_comparison(b)?
+    }
+}
+
+test "retained graph uses SQL attribution when source and pin runs are gone" {
+    let c = initial()
+    let a = Actor { principal: "a" }
+    publish(mut c, 1, 1, .Fork { source: 0, name: [1] })?
+    for v in 2..4u64 {
+        publish(mut c, v, v, .Sql { branch: 1, changes: run_rows(), actor: a.clone() })?
+    }
+    publish(mut c, 4, 4, .Managed(.{ actor: a, request_id: "pin", version: 4,
+        action: .Pin { branch: 1, at: .Time(3), name: "saved" }, outcome: .Pinned(3) }))?
+    publish(mut c, 5, 5, .Release(4))?
+    publish(mut c, 6, 6, .Drop(1))?
+    let saved = checkpoint(c, 7)?
+    assert saved.nodes.len() == 1 && decode_blocks(encode_blocks(saved)?)? == saved
+    saved.receipts[0].outcome = .Pinned(2)
+    assert (try encode_blocks(saved)) is .Err(Error.Invalid)
+    saved.receipts[0].outcome = .Pinned(3)
+    saved.writes[1].branch = 2
+    assert (try encode_blocks(saved)) is .Err(Error.Invalid)
+    let later = checkpoint(c, 90000)?
+    assert later.writes.is_empty() && decode_blocks(encode_blocks(later)?)? == later
+}

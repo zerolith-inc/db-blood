@@ -1,0 +1,83 @@
+namespace branches
+
+// A version has one role across the run directory, activity and receipts.
+// A collected raw branch may only be known from references to its ID.
+@derive(Copy, Eq)
+priv enum Fact { Unknown, Cut(u64), Pin(u64), ReleasedPin, Decision }
+
+priv fn claim(mut facts: Vec<Fact>, id: u64, fact: Fact) -> bool {
+    if id >= facts.len() || (facts[id] != .Unknown && facts[id] != fact) { return false }
+    facts[id] = fact
+    true
+}
+
+priv fn claim_cut(mut facts: Vec<Fact>, id: u64, branch: u64) -> bool {
+    branch <= id && claim(mut facts, branch, .Cut(branch)) && claim(mut facts, id, .Cut(branch))
+}
+
+// Verify against the prefix visible at the original decision. Later writes
+// may have the same timestamp. The current retention floor is irrelevant.
+priv fn selected_cut(c: Catalog, next: Vec<u64>, version: u64, at: Selector, cut: u64) -> bool {
+    let now = c.times[version]
+    let limit = match at {
+        .Head => version - 1,
+        .Version(v) => {
+            if v >= version || c.times[v] < oldest(now) { return false }
+            v
+        },
+        .Time(t) => {
+            if t > now || t < oldest(now) { return false }
+            let end = c.times.view_of().partition_point { stamp => stamp <= t }
+            if end < version { end - 1 } else { version - 1 }
+        },
+    }
+    cut <= limit && limit < next[cut]
+}
+
+priv fn valid_history(c: Catalog) -> bool {
+    if c.receipts.is_empty() && c.writes.is_empty() { return true }
+    let facts = Vec.filled(c.times.len(), Fact.Unknown)
+    for node in c.nodes {
+        facts[node.id] = .Cut(node.branch)
+        if node.id == node.branch && receipt_index(c.receipts, node.id).is_none() &&
+            (try require_cut(c, node.prior)) is .Err(_) { return false }
+    }
+    for pin in c.pins {
+        if !claim(mut facts, pin.id, .Pin(pin.cut)) { return false }
+    }
+    if !valid_writes(c, mut facts) || !valid_receipts(c, mut facts) { return false }
+    if c.receipts.is_empty() { return true }
+
+    // Each surviving cut rules out any older selection through its position.
+    // Include collected runs witnessed only by SQL attribution or a receipt.
+    let next = Vec.filled(facts.len(), facts.len())
+    let heads: Map<u64, u64> = Map.new()
+    for id in 0..facts.len() {
+        if facts[id] is .Cut(branch) {
+            if heads.get_cloned(branch) is .Some(prior) { next[prior] = id }
+            heads.insert(branch, id)
+        }
+    }
+    for item in c.receipts {
+        let cut = match item.outcome {
+            .Created { source, .. } => source,
+            .Pinned(source) => source,
+            _ => continue,
+        }
+        match item.action {
+            .Fork { at, .. } | .Pin { at, .. } =>
+                if !selected_cut(c, next, item.version, at, cut) { return false },
+            .Template { version, .. } =>
+                if !selected_cut(c, next, item.version, .Version(version), cut) { return false },
+            .Restore { pin, .. } => {
+                // Even a released raw pin must have selected a shared cut.
+                if facts[cut] is .Cut(branch) {
+                    let .Ok(scope) = try scope_of(c.receipts, pin) else { return false }
+                    if (try scope_of(c.receipts, branch)) != .Ok(scope) { return false }
+                } else if facts[cut] != .Unknown { return false }
+            },
+            _ => return false,
+        }
+    }
+    true
+}

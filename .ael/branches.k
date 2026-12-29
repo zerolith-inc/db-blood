@@ -177,6 +177,8 @@ impl.Bind(ref.invariant("historical_views")) {
 
 impl.Bind(ref.invariant("branch_cut")) {
     verified_by = [
+        impl.file("pkg/branches/retained_graph_tests.blood", purpose = "Bind shared forks to shared data and recover the last source cut through each selector, including tombstones and tied times."),
+        impl.file("pkg/branches/creation_tests.blood", purpose = "Reject redirected fork and template predecessors and mismatched retained source branches while permitting collection after retirement."),
         impl.file("pkg/branches/managed_tests.blood", purpose = "Check committed decisions and conflicts across a lost WAL response, checkpoint, TTL changes, pinned reads and name reuse."),
         impl.file("pkg/executor/retention_tests.blood", purpose = "Fork during private parent DDL and keep the child schema, rows and index separate through restore."),
         impl.file("formal/ForkOrder.tla", purpose = "Inherit the version immediately preceding the fork in commit order."),
