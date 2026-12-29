@@ -187,10 +187,17 @@ bound descriptor intact but invalidates the insert at Execute with `42804`.
 
 Each statement in a Simple Query starts at its own first row. PostgreSQL
 18.7 accepts 1,665 through 32,767 RETURNING fields at Parse and Bind, then
-fails with `54011` at Execute. At 32,768 fields (including expanded stars)
+fails with `54011` when Execute forms the first output tuple. A duplicate
+or null primary key in that row fails first with `23505` or `23502`.
+A later duplicate cannot mask the first tuple error.
+
+At 32,768 fields (including expanded stars)
 Describe and Execute report `XX000`. Describe statement first sends the
 parameter types. A wrong result format count still fails at Bind with
 `08P01`. A Parse alone leaves earlier writes eligible to commit at Sync.
+Bind and Describe statement still check the prepared field names and types.
+A changed result of the same width fails with `0A000` before BindComplete
+or after ParameterDescription, rolling back earlier implicit writes.
 
 [Repeated projections](pgwire-portals.md#repeated-columns-and-row-size)
 must fit the portal tuple before any rows are sent. A row that fits the tuple
