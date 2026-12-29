@@ -285,7 +285,9 @@ read or write closes the session with `FATAL 57P03`. Member 1 can serve
 again when 3 returns at the same address in the original epoch. After 2
 wins the election, 1 refuses both requests even with 3 reachable. The
 test verifies an acknowledged update after restarting 2 with 3 and again
-with the rejoined 1. A leader cannot start alone.
+with the rejoined 1. For key 1, the [register oracle](../formal/register.py)
+checks the five successful reads against the invocation and response times
+of both acknowledged writes. A leader cannot start alone.
 
 If publication becomes uncertain, the client receives `FATAL 08007` when
 the connection still works. Recover the majority and check the outcome
@@ -309,8 +311,17 @@ zerolith leader recover /var/lib/zerolith/wal2 "$DATABASE_ID" 2 2 3 10.0.0.3:743
   --profile ha_s3 --s3-port 9000 --bucket zdb
 ```
 
-Creation opens the local member before claiming the empty WAL object. If the directory is missing, create it and retry. After local initialization use `recover` to reopen the member. On restart the
-leader recovers from a majority even while the endpoint is offline. Each
+Creation locks an existing empty, writable member directory. While holding
+that lock, it checks the bucket and prefix, claims the empty WAL object
+and verifies it before writing any member files. If the directory is
+missing, create it and retry. If the bucket is unreachable, restore access
+and retry `create` with the directory still empty. An occupied prefix is
+refused. Never delete an existing archive to make room for a new cluster.
+If the first PUT succeeded but its reply was lost, inspect the prefix
+before retrying. An unselected object still occupies the prefix.
+
+Use `recover` only for an initialized member. On restart the leader
+recovers from a majority even while the endpoint is offline. Each
 archive job captures the published application entries under a fresh vote.
 The worker encodes them into the same generation-zero journal on every
 leader, omitting ballots and publication markers. It checks the selected

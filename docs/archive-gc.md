@@ -60,7 +60,13 @@ Run `nix develop -c tools/verify branches` for these cases. The local restore fi
 
 The same command runs an [anonymous loopback test](../formal/s3_restore.py). It first verifies that the pinned `rclone serve s3` rejects duplicate creation and replacement with a stale ETag with HTTP 412.
 
-Both S3 profiles use a five-second connection timeout. Transfers can run longer while making progress. The client aborts a transfer if its speed stays below 1 KiB/s for five seconds. The archive worker retries after failure while SQL uses the durable local or replicated WAL.
+Both S3 profiles allow five seconds to connect and five seconds without
+body progress during a transfer. A gateway may buffer an entire PUT before
+forwarding it. Once the body is sent, the client allows five seconds plus
+one second per 256 KiB uploaded for the response to start. The archive
+worker retries after failure while SQL uses the durable local or replicated
+WAL. Shutdown cancels active requests, including buffered uploads. Check
+the verified external position after restart if a PUT reply was lost.
 
 Dedicate `database-v2/<32 lowercase hex digits>/` to the database. Publication and selector-based restore require `s3:ListBucket` restricted by `s3:prefix` to that exact prefix, plus object reads and conditional writes for publishers. Direct restore from supplied references uses object reads alone. Only listing can find arbitrary pre-release run names and bare digests. ListObjectsV2 scans retain one ordered page at a time, with at most 64 keys, 256 KiB of XML and a 4 KiB continuation token. Each continuation page must contain a key beyond the previous page, including on the final response. An empty first page is valid only for an untruncated listing. An unselected upload cannot exhaust a page-count limit. An incomplete, malformed or non-advancing listing stops the operation.
 

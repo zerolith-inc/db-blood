@@ -226,6 +226,8 @@ def forwarding(port, respond, *, reject_put=None, alter_list=None, list_page=Non
             try:
                 length = int(self.headers.get("Content-Length", "0"))
                 data = read_body(self.rfile, length) if read_body else self.rfile.read(length)
+                if len(data) != length:
+                    return  # The writer cancelled before the relay received the body.
                 if self.command == "PUT" and reject_put is not None and reject_put(self.path):
                     self.send_response_only(503)
                     self.send_header("Content-Length", "0")

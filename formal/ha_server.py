@@ -25,7 +25,7 @@ binary = sys.argv[1]
 voter = partial(voter, executable=binary)
 
 
-def run(root, port, stack):
+def run(root, port, stack, *, slow=False):
     local["configure"](root)
     dirs = [root / str(n) for n in range(1, 4)]
     for path in dirs:
@@ -56,7 +56,28 @@ def run(root, port, stack):
         if epoch == 1:
             single["reject"](command)
             compare("no claim before local validation", list((root / "store/zdb").rglob("*")), [])
-            (one / "1").mkdir(mode=0o700)
+            directory = one / "1"
+            directory.mkdir(mode=0o700)
+            marker = directory / "existing"
+            marker.touch()
+            single["reject"](command)
+            marker.unlink()
+            directory.chmod(0o500)
+            try:
+                single["reject"](command)
+            finally:
+                directory.chmod(0o700)
+            compare("no claim on invalid directory", list((root / "store/zdb").rglob("*")), [])
+            key = f"database-v2/{database}/selected-v2"
+            s3["request"](port, key, "PUT", b"foreign")
+            single["reject"](command)
+            compare("occupied prefix", selector.read_bytes(), b"foreign")
+            compare("no local bootstrap on collision", list(directory.iterdir()), [])
+            single["reject"]([binary, "leader", "recover", *command[3:]])
+            s3["request"](port, key, "DELETE", status=204)
+            single["reject"]([*command[:-1], "missing"])
+            single["reject"]([*command[:-4], *single["endpoint"](local["free_port"]())])
+            compare("no local bootstrap while offline", list(directory.iterdir()), [])
         dsn = local["client"]["local_dsn"](local["HOST"], sql_port)
         if recovered is not None:
             # Freeze election with the candidate waiting on the real voter.
@@ -117,14 +138,35 @@ def run(root, port, stack):
             code, out, err = local["client"]["psql"](dsn, sql)
             compare("no majority", (code, out, err.splitlines()[:1]), (2, b"", [b"FATAL:  57P03"]))
 
-    def published(position):
+    def published(position, timeout=6):
         single["wait_for"](lambda: selector.exists() and
                            int.from_bytes(selector.read_bytes()[28:36], "little") == position,
-                           f"missing external position {position}")
+                           f"missing external position {position}", timeout)
         token = selector.read_bytes()[-32:].hex()
         compare("verified external point", subprocess.check_output(status, text=True, timeout=10),
                 f"profile=ha_s3 database={database} external={position} token={token}\n")
         return token
+
+    if slow:
+        uploads, started = [], Event()
+        throttle = single["throttle"](uploads, started)
+        with s3["forwarding"](port, lambda *_: True, read_body=throttle) as relay:
+            proc, dsn = leader(1, 1, relay)
+            with psycopg.connect(dsn, autocommit=True) as conn:
+                conn.execute("CREATE TABLE items(id bigint PRIMARY KEY, label text)")
+                published(2)
+                conn.execute(f"INSERT INTO items VALUES (1,'{'x' * (4 * 1024 * 1024)}')")
+                published(3, timeout=18)
+                compare("one slow HA WAL PUT", len(uploads) == 1 and uploads[0] > 5, True)
+                started.clear()
+                single["insert"](conn, 2)
+                if not started.wait(5):
+                    raise AssertionError("no second slow HA WAL PUT")
+                proc.terminate()
+                compare("shutdown during active HA upload", proc.wait(timeout=1), 0)
+            voter(stack, one, 1, log, recover=True)
+        print("Resident ha_s3: slow WAL PUT advanced the verified external position from 2 to 3.")
+        return
 
     pending, resume, pause, stale_cas = Event(), Event(), Event(), Event()
 
@@ -269,4 +311,5 @@ def scenario(check):
 
 if __name__ == "__main__":
     scenario(run)
+    scenario(partial(run, slow=True))
     scenario(live_fork)

@@ -7,6 +7,8 @@
 #include <curl/mprintf.h>
 #include <libxml/parser.h>
 #include <stdint.h>
+#include <stdatomic.h>
+#include <time.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -62,14 +64,78 @@ int32_t zdb_s3_isolate_worker(void) {
         close_range(3, UINT_MAX, CLOSE_RANGE_UNSHARE | CLOSE_RANGE_CLOEXEC) == 0;
 }
 
-static int setup(CURL *curl, const char *url, uint64_t limit) {
+int32_t zdb_s3_writable(int32_t fd) {
+    return faccessat(fd, ".", W_OK | X_OK, AT_EACCESS) == 0;
+}
+
+// A resident process runs one SQL server. Cancel the current transfer and
+// any further requests in its job before joining the worker on shutdown.
+static atomic_bool stopping;
+
+void zdb_s3_cancel(void) {
+    atomic_store(&stopping, 1);
+}
+
+struct progress {
+    curl_off_t sent, received;
+    int64_t changed;
+};
+
+static int64_t now_ms(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+static int progress(void *data, curl_off_t total_in, curl_off_t received,
+                    curl_off_t total_out, curl_off_t sent) {
+    (void)total_in;
+    if (atomic_load(&stopping)) return 1;
+    struct progress *p = data;
+    int64_t now = now_ms();
+    if (sent != p->sent || received != p->received)
+        *p = (struct progress){sent, received, now};
+    // A gateway may buffer the whole PUT before forwarding it. Allow
+    // 256 KiB/s upstream only until the first response body byte.
+    int64_t timeout = 5000;
+    if (total_out > 0 && sent >= total_out && !received)
+        timeout += total_out * 1000 / (256 * 1024);
+    return now - p->changed >= timeout;
+}
+
+static int setup(CURL *curl, const char *url, uint64_t limit, struct progress *p) {
+    *p = (struct progress){.changed = now_ms()};
     return curl_easy_setopt(curl, CURLOPT_URL, url) == CURLE_OK &&
         curl_easy_setopt(curl, CURLOPT_PROXY, "") == CURLE_OK &&
         curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L) == CURLE_OK &&
         curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, 5000L) == CURLE_OK &&
-        curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1024L) == CURLE_OK &&
-        curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 5L) == CURLE_OK &&
+        curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, progress) == CURLE_OK &&
+        curl_easy_setopt(curl, CURLOPT_XFERINFODATA, p) == CURLE_OK &&
+        curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L) == CURLE_OK &&
         curl_easy_setopt(curl, CURLOPT_MAXFILESIZE_LARGE, (curl_off_t)limit) == CURLE_OK;
+}
+
+// easy_perform can sleep a full second between progress callbacks on
+// an idle socket. Bound that sleep even while a gateway buffers a PUT.
+static int perform(CURL *curl) {
+    CURLM *multi = curl_multi_init();
+    if (!multi) return 0;
+    int ok = 0;
+    if (curl_multi_add_handle(multi, curl) == CURLM_OK) {
+        int running, pending;
+        while (!atomic_load(&stopping) &&
+               curl_multi_perform(multi, &running) == CURLM_OK) {
+            if (!running) {
+                CURLMsg *msg = curl_multi_info_read(multi, &pending);
+                ok = msg && msg->msg == CURLMSG_DONE && msg->data.result == CURLE_OK;
+                break;
+            }
+            if (curl_multi_poll(multi, NULL, 0, 200, NULL) != CURLM_OK) break;
+        }
+        curl_multi_remove_handle(multi, curl);
+    }
+    curl_multi_cleanup(multi);
+    return ok;
 }
 
 // Capture the strong ETag from the same GET as the selector. Never use a
@@ -96,10 +162,11 @@ char *zdb_s3_get(const char *url, uint64_t limit, uint64_t *size, int32_t *statu
     char *bytes = NULL;
     size_t length = 0;
     FILE *stream = open_memstream(&bytes, &length);
+    struct progress p;
     long code = 0;
-    int ok = stream && setup(curl, url, limit) &&
+    int ok = stream && setup(curl, url, limit, &p) &&
         curl_easy_setopt(curl, CURLOPT_WRITEDATA, stream) == CURLE_OK &&
-        curl_easy_perform(curl) == CURLE_OK &&
+        perform(curl) &&
         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code) == CURLE_OK;
     if (ok && code == 200 && capacity) ok = read_tag(curl, tag, capacity, tag_size);
     curl_easy_cleanup(curl);
@@ -128,14 +195,15 @@ int32_t zdb_s3_put(const char *url, const unsigned char *data, size_t size, cons
     CURL *curl = curl_easy_init();
     if (!curl) return 0;
     struct curl_slist *headers = curl_slist_append(NULL, condition);
+    struct progress p;
     long code = 0;
-    int ok = headers && setup(curl, url, 65536) &&
+    int ok = headers && setup(curl, url, 65536, &p) &&
         curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, "PUT") == CURLE_OK &&
         curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers) == CURLE_OK &&
         curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)size) == CURLE_OK &&
         curl_easy_setopt(curl, CURLOPT_POSTFIELDS, size ? (const char *)data : "") == CURLE_OK &&
         curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, discard) == CURLE_OK &&
-        curl_easy_perform(curl) == CURLE_OK &&
+        perform(curl) &&
         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code) == CURLE_OK;
     curl_easy_cleanup(curl);
     curl_slist_free_all(headers);

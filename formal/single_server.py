@@ -237,8 +237,8 @@ def descriptor_pressure(root, port, free):
         local["query"](conn, local["client"]["SELECT"], [local["ITEMS"]])
 
 
-def wait_for(check, failure):
-    deadline = time.monotonic() + 6
+def wait_for(check, failure, timeout=6):
+    deadline = time.monotonic() + timeout
     while not check():
         if time.monotonic() >= deadline:
             raise AssertionError(failure)
@@ -385,11 +385,8 @@ def durable_space(root, port):
     print("Resident single_s3: durable space, offline reads, rollback, restart and catch-up.", flush=True)
 
 
-def transfer_progress(root, port):
-    data, log = root / "slow", root / "slow.log"
-    uploads = []
-
-    def throttle(source, length):
+def throttle(uploads, started=None):
+    def read_body(source, length):
         if length < 8 * 1024 * 1024:
             return source.read(length)
         start = time.monotonic()
@@ -399,12 +396,19 @@ def transfer_progress(root, port):
             if not chunk:
                 return b""
             body.extend(chunk)
+            if started is not None and len(body) == len(chunk):
+                started.set()
             time.sleep(0.1)
         uploads.append(time.monotonic() - start)
         return body
+    return read_body
 
-    with log.open("wb") as out, s3["forwarding"](port, lambda *_: True, read_body=throttle) as relay, \
-            running(data, relay, stderr=out) as (_, conn):
+
+def transfer_progress(root, port):
+    data, log = root / "slow", root / "slow.log"
+    uploads, started = [], Event()
+    with log.open("wb") as out, s3["forwarding"](port, lambda *_: True, read_body=throttle(uploads, started)) as relay, \
+            running(data, relay, stderr=out) as (proc, conn):
         conn.execute("CREATE TABLE items(id bigint PRIMARY KEY, label text)")
         conn.execute(f"INSERT INTO items VALUES (1,'{'x' * (4 * 1024 * 1024)}')")
         database = (data / "identity.v2").read_bytes()[5:21].hex()
@@ -415,6 +419,29 @@ def transfer_progress(root, port):
                 raise AssertionError(("active upload did not progress", log.read_text()))
             time.sleep(0.05)
         compare("one slow WAL PUT", len(uploads) == 1 and uploads[0] > 5, True)
+        started.clear()
+        insert(conn, 2)
+        if not started.wait(4):
+            raise AssertionError("no second slow WAL PUT")
+        proc.terminate()
+        compare("shutdown during active upload", proc.wait(timeout=1), 0)
+
+    # A buffering gateway can have the whole request before the upstream
+    # store starts receiving it. Delay the reply beyond the stall timeout.
+    buffered = []
+
+    def forward(request, reply):
+        if int(request.headers.get("Content-Length", 0)) >= 8 * 1024 * 1024:
+            buffered.append(request.path)
+            time.sleep(7)
+        return True
+
+    with s3["forwarding"](port, forward) as relay, running(data, relay) as (_, conn):
+        compare("restart after cancellation", conn.execute("SELECT id FROM items ORDER BY id").fetchall(),
+                [(1,), (2,)])
+        wait_for(lambda: int.from_bytes(selected.read_bytes()[28:36], "little") == 4,
+                 "buffered upload did not publish", timeout=15)
+        compare("one buffered WAL PUT", len(buffered), 1)
 
     stalled, release = Event(), Event()
 
@@ -427,9 +454,9 @@ def transfer_progress(root, port):
         try:
             if not stalled.wait(3):
                 raise AssertionError("no archive request to stall")
-            insert(conn, 2)
+            insert(conn, 3)
             proc.terminate()
-            compare("shutdown during stalled S3", proc.wait(timeout=9), 0)
+            compare("shutdown during stalled S3", proc.wait(timeout=1), 0)
         finally:
             release.set()
     print("Resident single_s3: slow WAL PUT completed and stalled S3 did not block shutdown.")

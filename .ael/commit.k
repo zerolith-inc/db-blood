@@ -139,11 +139,12 @@ impl.Bind(ref.invariant("register_order")) {
     verified_by = [
         impl.file("formal/replicas.py", purpose = "Calibrate real-time ordering on two synchronous PostgreSQL writes, standby restart, replay pause and promotion."),
         impl.file("formal/register.py", purpose = "Accept only single-key histories consistent with real-time order."),
+        impl.file("formal/quorum_tcp.py", purpose = "Check the observed psql register across leader replacement and restart against real-time order."),
         impl.symbol("simulate_commit_faults", file = "verification/rust/crates/verification/tests/commit.rs"),
         impl.symbol("reject_invalid_histories", file = "verification/rust/crates/verification/tests/commit.rs"),
         impl.file("verification/rust/crates/verification/tests/commit.rs", purpose = "Pin the register transition oracle and fault scheduler together with the histories.")
     ]
-    unverified = [impl.Gap { reason = "A deployed replicated server could return stale reads during elections. Real cluster histories are pending." }]
+    unverified = [impl.Gap { reason = "Extend the loopback psql register history to concurrent clients and elections on separate hosts." }]
 }
 
 ael.Config(ref.component("commit"), "durability") {

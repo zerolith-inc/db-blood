@@ -16,6 +16,7 @@ import sys
 import tempfile
 import time
 
+observations = runpy.run_path(str(Path(__file__).with_name("register.py")))["observations"]
 sql = runpy.run_path(str(Path(__file__).with_name("quorum_sql.py")))
 Member, require, SELECT, BASE, PARENT = (sql[k] for k in ("Member", "require", "SELECT", "BASE", "PARENT"))
 DATABASE = "02" * 16
@@ -167,6 +168,21 @@ def handoff(stack, roots, traffic):
     query(replacement, SELECT, PARENT)
 
 
+def check_register(traffic):
+    # Project the two committed writes and all successful reads onto id 1.
+    # Fenced calls have no result and the rolled-back insert targets id 3.
+    completed = [e for e in traffic if "psql" in e and e["status"] == 0]
+    writes = [e for e in completed if "write" in e]
+    reads = [e for e in completed if e["psql"] == SELECT]
+    labels = [e["write"] for e in writes]
+    require(labels, ["first", "second"])
+    require(len(reads), 5)
+    intervals = [(e["start"], e["stop"]) for e in writes + reads]
+    values = tuple(labels.index(dict(row.split("|") for row in e["rows"].splitlines())["1"]) + 1
+                   for e in reads)
+    require(values in observations(intervals, ("ack", "ack")), True)
+
+
 def sql_server(stack, roots, traffic):
     local = runpy.run_path(str(Path(__file__).with_name("local_process.py")))
     client = local["client"]
@@ -200,15 +216,18 @@ def sql_server(stack, roots, traffic):
                 time.sleep(0.02)
         raise AssertionError(("SQL leader startup", member, proc.poll()))
 
-    def execute(dsn, statement):
+    def execute(dsn, statement, write=None):
         event = dict(psql=statement, member=1 if dsn == old else 2)
+        if write is not None:
+            event["write"] = write
         traffic.append(event)
+        event["start"] = time.monotonic_ns()
         code, out, err = client["psql"](dsn, statement)
-        event.update(status=code, rows=out.decode(), error=err.decode())
+        event.update(stop=time.monotonic_ns(), status=code, rows=out.decode(), error=err.decode())
         return code, out, err
 
-    def check(dsn, statement, expected):
-        require(execute(dsn, statement), (0, expected, b""))
+    def check(dsn, statement, expected, write=None):
+        require(execute(dsn, statement, write), (0, expected, b""))
 
     def fenced(dsn):
         for statement in (SELECT, "INSERT INTO items VALUES (4,'lost')"):
@@ -217,7 +236,7 @@ def sql_server(stack, roots, traffic):
 
     original, old = leader(1, 1, 3, port)
     check(old, "CREATE TABLE items (id bigint PRIMARY KEY, label text)", b"CREATE TABLE\n")
-    check(old, "BEGIN; INSERT INTO items VALUES (1,'first'),(2,'keep'); COMMIT", b"BEGIN\nINSERT 0 2\nCOMMIT\n")
+    check(old, "BEGIN; INSERT INTO items VALUES (1,'first'),(2,'keep'); COMMIT", b"BEGIN\nINSERT 0 2\nCOMMIT\n", write="first")
     check(old, "BEGIN; INSERT INTO items VALUES (3,'private'); ROLLBACK", b"BEGIN\nINSERT 0 1\nROLLBACK\n")
     committed = b"1|first\n2|keep\n"
     updated = b"1|second\n2|keep\n"
@@ -232,7 +251,7 @@ def sql_server(stack, roots, traffic):
     check(old, SELECT, committed)
     replacement, new = leader(2, 2, 3, port)
     check(new, SELECT, committed)
-    check(new, "UPDATE items SET label='second' WHERE id=1", b"UPDATE 1\n")
+    check(new, "UPDATE items SET label='second' WHERE id=1", b"UPDATE 1\n", write="second")
     fenced(old)
     require(original.poll(), None)
     stop(replacement)
@@ -254,6 +273,7 @@ def sql_server(stack, roots, traffic):
     replacement.terminate()
     require(replacement.wait(timeout=10), 0)
     recovered(stack, roots, 2, traffic, updated_entries, len(updated_entries))
+    check_register(traffic)
     print("psql: isolated and superseded leaders returned FATAL 57P03. Recovered 1|second and 2|keep twice.")
 
 
