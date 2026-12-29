@@ -102,7 +102,9 @@ impl.Bind(ref.invariant("bounded_work")) {
         impl.file("formal/WorkReservation.tla", purpose = "Interleave two sessions, a retried suffix and uncertain publication with row limits 0..3 and byte limits 0..5."),
         impl.file("formal/WorkReservation.cfg", purpose = "Check both counters against surviving prefixes and terminal outcomes."),
         impl.file("pkg/executor/work_budget_tests.blood", purpose = "Verify atomic row and byte reservations on SQL DML for a shared engine-local principal."),
+        impl.file("pkg/executor/work_recovery_tests.blood", purpose = "Recover DML charges with their writes across restart, checkpoint and unknown outcomes."),
+        impl.file("pkg/branches/work_recovery_tests.blood", purpose = "Reject truncated charged edits, duplicate checkpoint principals and counter overflow during replay."),
         impl.file("formal/Budget.cfg", purpose = "Reject overcommit, false refusal, lost charges and post-expiry commit.")
     ]
-    unverified = [impl.Gap { reason = "Verify server identity binding, policy renewal, elapsed execution, durable recovery of reservations and spent work, bulk and catalog changes and independent sequence work." }]
+    unverified = [impl.Gap { reason = "Verify server identity binding, policy renewal, elapsed execution, failover of reservations and spent work, bulk and catalog changes and independent sequence work." }]
 }

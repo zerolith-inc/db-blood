@@ -1,5 +1,5 @@
 ------------------------ MODULE WorkReservation ------------------------
-EXTENDS Naturals
+EXTENDS Naturals, TLC
 \* Two sessions on one account. Session 1 can pause after a second
 \* mutation, then retry or roll back to its first. Unknown is terminal
 \* for this engine instance. Recovery is outside this model.
@@ -46,4 +46,7 @@ Total(p) ==
 Conservation == /\ reserved = Total({"open","unknown"})
                 /\ spent = Total({"commit"})
                 /\ Fits(Total({"open","unknown","commit"}))
+BothReserved ==
+    (phase = <<"open","open">> /\ count = <<2,1>> /\ reserved = limit /\ limit = <<3,5>>)
+        => PrintT("both sessions at capacity")
 =========================================================================

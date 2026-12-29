@@ -5,7 +5,7 @@ import ael.impl
 ael.Flow("logical_meter_cases") {
     title = "Count logical effects before reserving write capacity"
     statement = "Compare uncompressed logical records to fixed reference bytes before charging an effect. Reserve rows and bytes together. Preserve independently spent work across partial and complete rollback."
-    description = "Reference revision 1 covers text keys, small typed tuples and two metadata examples. Field widths, type tags and metadata row counts are fixture conventions. Revision 2 covers bigint and text SQL DML. Engine-local reservations cover two dimensions for explicitly bound sessions. Other types, elapsed time and durable recovery require separate evidence."
+    description = "Reference revision 1 covers text keys, small typed tuples and two metadata examples. Field widths, type tags and metadata row counts are fixture conventions. Revision 2 covers bigint and text SQL DML. Engine-local reservations cover two dimensions for explicitly bound sessions. Local recovery resolves DML charges from durable publications. Other types, elapsed time and failover require separate evidence."
     mode = "pipeline"
     steps = [
         ael.Step(ref.component("control").operation("budget")) { action = "Reserve the last row and request another. Refuse the excess, release on rollback and retain independent sequence costs. Attempt to set a principal's budget in another database without administrative rights there. Deny the call and preserve the prior limits." },
@@ -20,7 +20,10 @@ ael.Flow("logical_meter_cases") {
         "Bind two SQL sessions to the same engine-issued work identity, including on different branches. Isolate another principal and reject stale identities. Test the 44-byte v2 insert and two such inserts at one byte below, exactly and one above. Distinguish omitted and zero limits. Check 53400 and statement atomicity for either exhausted dimension. Preserve live reservations and charges on edits and reject reductions below their sum.",
         "Before Sync let an implicit Execute hold all 44 bytes. Reject a competing Simple Query. On a second Execute exceeding the limit free the entire unit, ignore queued work through Sync and permit the competitor to reserve immediately. On success transfer the hold only once at Sync.",
         "After a waiting UPDATE, distinguish a committed predicate change from the lock owner rolling back. In the latter case retain the preceding 49-byte INSERT and reapply two 52-byte updates once each. At 152 bytes reject the cycle with 53400 and discard all rows and charges. At 153 bytes publish all three on Sync.",
-        "Observe shared costs while waiting and across retry, cancellation, engine savepoint rollback and release, disconnect and commit. Convert the successful publication exactly once. A lost outcome must remain reserved in this engine even when the transaction handle has been consumed."
+        "Observe shared costs while waiting and across retry, cancellation, engine savepoint rollback and release, disconnect and commit. Convert the successful publication exactly once. A lost outcome must remain reserved in this engine even when the transaction handle has been consumed.",
+        "Reach simultaneous reservations by both sessions at the exact limit of three rows and five bytes in WorkReservation. Disable the second participant in a private copy and require the witness to disappear while conservation still holds.",
+        "On disk spend one row and 44 bytes. Reopen the database, reapply the same one-row limit and require 53400 on the next insert. Recover per-principal charges across branch deletion, checkpoint and a WAL suffix. Exclude unpublished reservations. Rebind in reverse order, reject reductions below either spent dimension and preserve usage on edits.",
+        "Stop before appending a DML commit, after append with surviving bytes, and after sync with a crash. Require Unknown to hold the reservation until recovery. Reopen twice. Only the first stop leaves neither row nor charge. Both other stops recover the row and its exact charge once."
     ]
     satisfies = [ref.requirement("reviewed_work")]
     preserves = [ref.invariant("bounded_work"), ref.invariant("scope_binding")]
@@ -31,6 +34,7 @@ impl.Bind(ref.flow("logical_meter_cases")) {
         impl.file("formal/logical_meter.py", purpose = "Compare logical record bytes to fixed vectors, exercise row and byte admission, savepoints and independent sequence charges, and detect faulty rules."),
         impl.file("formal/vectors/logical_meter.tsv", purpose = "Freeze the expected rows, byte lengths and exact logical bytes of reference revision 1."),
         impl.file("pkg/executor/logical_cost_tests.blood", purpose = "Check exact v2 DML bytes and counts through SQL, including equal writes, changed keys, rollback and retry."),
-        impl.file("pkg/executor/work_budget_tests.blood", purpose = "Check shared admission and reservation lifetime in live SQL sessions, including interrupted publication.")
+        impl.file("pkg/executor/work_budget_tests.blood", purpose = "Check shared admission and reservation lifetime in live SQL sessions, including interrupted publication."),
+        impl.file("pkg/executor/work_recovery_tests.blood", purpose = "Check durable DML spend, rebinding and admission after disk recovery and fault injection.")
     ]
 }

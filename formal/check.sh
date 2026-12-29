@@ -65,6 +65,23 @@ for model in ProtectedAdmission Visibility Transaction AllocationOrder CounterRe
     )
 done
 
+# Conservation alone also holds if only session 1 can reserve.
+(
+    cd "$work"
+    witness='"both sessions at capacity"'
+    grep -Fxq "$witness" WorkReservation.log || {
+        echo "Missing WorkReservation witness: $witness" >&2
+        exit 1
+    }
+    sed -i 's/phase\[i\] = "open" .*count\[i\] < 3-i/& \/\\ i = 1/' WorkReservation.tla
+    tlc -workers 1 WorkReservation.tla > single.log
+    grep -Fxq 'Model checking completed. No error has been found.' single.log
+    if grep -Fxq "$witness" single.log; then
+        echo 'WorkReservation witness survived disabling session 2' >&2
+        exit 1
+    fi
+)
+
 for witness in '<<"A1", "B">>' '<<"A2", "B">>' '<<"B", "A1">>' '<<"B", "A2">>' \
     '"spare work"' '"busy recovery"' '"busy cancellation"'; do
     grep -Fxq "$witness" "$work/ProtectedAdmission.log" || {
