@@ -9,7 +9,7 @@ priv fn initial() -> Catalog {
     Catalog {
         version: 0, floor: 0, times: [0],
         nodes: [.{ id: 0, branch: 0, prior: 0, changes: [] }],
-        live: [.{ id: 0, name: std.bytes.of_str("main"), cut: 0 }],
+        live: [.{ id: 0, name: std.bytes.of_str("main"), cut: 0, protected: true }],
         pins: [], readers: [],
     }
 }
@@ -21,10 +21,11 @@ priv fn find_root(roots: Vec<Root>, id: u64) -> u64 fails { Error } {
     fail .Invalid
 }
 
-priv fn free_name(roots: Vec<Root>, name: Vec<u8>) fails { Error } {
+priv fn free_name(roots: Vec<Root>, name: Vec<u8>, parent_id: Option<u64> = .None, pin_scope: Option<u64> = .None) fails { Error } {
     if name.is_empty() || name.len() > 255 { fail .Invalid }
     for root in roots {
-        if root.name == name { fail .Invalid }
+        let same = if pin_scope is .Some(scope) { root.scope == scope } else { root.parent_id == parent_id }
+        if same && root.name == name { fail .Invalid }
     }
 }
 
@@ -32,13 +33,18 @@ priv fn oldest(now: u64) -> u64 {
     if now < HISTORY_SECONDS { 0 } else { now - HISTORY_SECONDS }
 }
 
+// Checkpoint replay knows the interval of a recorded cut even after
+// compaction. A refusal depends only on selector availability.
+@derive(Copy)
+priv enum Selection { Resolve, Recorded(u64, u64), Availability }
+
 // The selector is a database coordinate. A position on another branch
 // still resolves to this branch's last state through that position.
-priv fn resolve(c: Catalog, branch: u64, selector: Selector, now: u64) -> u64 fails { Error } {
+priv fn resolve(c: Catalog, branch: u64, selector: Selector, now: u64, selection: Selection = .Resolve) -> u64 fails { Error } {
     let i = find_root(c.live, branch)?
     if expired(c.live[i], now) || now < c.times[c.version] { fail .Invalid }
     let limit = match selector {
-        .Head => return c.live[i].cut,
+        .Head => c.version,
         .Version(v) => {
             if v < c.floor || v > c.version || c.times[v] < oldest(now) { fail .Invalid }
             v
@@ -49,6 +55,11 @@ priv fn resolve(c: Catalog, branch: u64, selector: Selector, now: u64) -> u64 fa
         },
     }
     if limit < branch { fail .Invalid }
+    if selection is .Recorded(cut, end) {
+        if cut > limit || limit >= end { fail .Invalid }
+        return cut
+    }
+    if selection is .Availability { return c.live[i].cut }
     let cut = c.live[i].cut
     while cut > limit { cut = c.nodes[node_index(c, cut)].prior }
     cut
@@ -58,32 +69,64 @@ priv fn resolve(c: Catalog, branch: u64, selector: Selector, now: u64) -> u64 fa
 // preconditions on the recorded source cut, never a new wall clock.
 priv fn validate(c: Catalog, version: u64, time: u64, edit: Edit) fails { Error } {
     if version != c.times.len() || time < c.times[c.version] { fail .Invalid }
+    if sql_actor(edit) is .Some(actor) && !valid_actor(actor) { fail .Invalid }
     match edit {
         .Managed(item) => check_decision(c, version, time, item)?,
-        .Write { branch, changes } | .ChargedWrite { branch, changes, .. } => {
+        .Write { branch, changes } | .Sql { branch, changes, .. } | .ChargedWrite { branch, changes, .. } => {
             let i = find_root(c.live, branch)?
             if expired(c.live[i], time) || changes.is_empty() { fail .Invalid }
             if edit is .ChargedWrite { charge, .. } { validate_charge(c, charge)? }
         },
         .Drop(id) => {
-            if id == 0 { fail .Invalid }
-            let _ = find_root(c.live, id)?
+            if c.live[find_root(c.live, id)?].protected { fail .Invalid }
         },
         .Release(id) => { let _ = find_root(c.pins, id)? },
-        .Fork { name, source } => {
-            free_name(c.live, name)?
+        .Fork { name, source } | .Pin { name, source } => {
             require_cut(c, source)?
+            check_raw(c, c.nodes[node_index(c, source)].branch, source, name, time, edit is .Fork { .. })?
         },
-        .Pin { name, source } => {
-            free_name(c.pins, name)?
-            require_cut(c, source)?
-        },
+    }
+}
+
+// Both command paths retire every due name before allocating a branch.
+// Recovery must see those retirements at earlier journal positions.
+priv fn check_allocation(c: Catalog, now: u64) fails { Error } {
+    for root in c.live { if expired(root, now) { fail .Invalid } }
+}
+
+// A raw create records a cut without its selector. A live branch can
+// supply any cut from the window predecessor through its current head.
+// Only a restore (encoded as a fork) can instead use a surviving pin.
+priv fn check_raw(c: Catalog, branch: u64, source: u64, name: Vec<u8>, now: u64,
+    fork: bool, successor: Option<u64> = .None) fails { Error } {
+    if fork {
+        check_allocation(c, now)?
+        free_name(c.live, name)?
+        for pin in c.pins { if pin.scope == 0 && pin.cut == source { return } }
+    } else { free_name(c.pins, name, .None, .Some(0))? }
+    check_source(c, branch, source, now, successor)?
+}
+
+priv fn check_source(c: Catalog, branch: u64, source: u64, now: u64, successor: Option<u64>) fails { Error } {
+    let i = find_root(c.live, branch)?
+    if expired(c.live[i], now) { fail .Invalid }
+    let floor = window_floor(c.times, oldest(now))
+    if source >= floor || c.live[i].cut == source { return }
+    if successor is .Some(end) {
+        // Checkpoint replay can witness a compacted cut by its interval.
+        if end <= floor { fail .Invalid }
+    } else {
+        let cut = c.live[i].cut
+        while cut > floor && cut > branch { cut = c.nodes[node_index(c, cut)].prior }
+        if cut != source { fail .Invalid }
     }
 }
 
 priv fn require_cut(c: Catalog, source: u64) fails { Error } {
     let i = node_index(c, source)
     if i == c.nodes.len() || c.nodes[i].id != source { fail .Invalid }
+    // Unmanaged KV commands can only create shared, top-level names.
+    if scope_of(c.receipts, c.nodes[i].branch)? != 0 { fail .Invalid }
 }
 
 priv fn publish(mut c: Catalog, version: u64, time: u64, edit: Edit) fails { Error } {
@@ -94,18 +137,36 @@ priv fn publish(mut c: Catalog, version: u64, time: u64, edit: Edit) fails { Err
 priv fn publish_validated(mut c: Catalog, version: u64, time: u64, edit: Edit) fails { Error } {
     if edit is .Managed(item) {
         if effect(item)? is .Some(mutation) { apply_effect(mut c, version, mutation)? }
-        project_deadline(mut c.live, item)?
         c.receipts.push(item.clone())
-    } else { apply_effect(mut c, version, edit)? }
+        if item.outcome is .Pinned(_) { project(mut c.pins, c.receipts, item)? }
+        else { project(mut c.live, c.receipts, item)? }
+    } else {
+        match edit {
+            .Fork { source, .. } | .Pin { source, .. } =>
+                c.directory.push(.{ version, edit: edit.clone(), branch: c.nodes[node_index(c, source)].branch }),
+            .Drop(_) | .Release(_) => c.directory.push(.{ version, edit: edit.clone() }),
+            _ => {},
+        }
+        apply_effect(mut c, version, edit)?
+    }
     c.times.push(time)
     c.version = version
+}
+
+priv fn sql_actor(edit: Edit) -> Option<Actor> {
+    match edit {
+        .Sql { actor, .. } => .Some(actor.clone()),
+        .ChargedWrite { actor, .. } => actor.clone(),
+        _ => .None,
+    }
 }
 
 priv fn apply_effect(mut c: Catalog, version: u64, edit: Edit) fails { Error } {
     match edit {
         .Managed(_) => fail .Invalid,
-        .Write { branch, changes } | .ChargedWrite { branch, changes, .. } => {
+        .Write { branch, changes } | .Sql { branch, changes, .. } | .ChargedWrite { branch, changes, .. } => {
             let i = find_root(c.live, branch)?
+            if sql_actor(edit) is .Some(actor) { c.writes.push(.{ version, branch, actor }) }
             let prior = c.live[i].cut
             c.nodes.push(.{ id: version, branch, prior, changes: changes.clone() })
             c.live[i].cut = version
