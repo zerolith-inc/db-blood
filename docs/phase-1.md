@@ -179,9 +179,10 @@ The [NOT NULL check](../formal/catalog_not_null.py) compares one
 keys. It checks generated names and definitions, table and index
 `attnotnull` flags, psql output and constraint identities across repeated
 reads, ADD COLUMN and rollback. Explicitly named NOT NULL constraints
-remain outside the grammar. The pre-release `ZCT2` schema stores a
+remain outside the grammar. The pre-release `ZCT3` schema stores a
 four-byte OID for each required column (at most 6,400 extra bytes per
-table). Earlier `ZCT1` schemas cannot be opened by this build. CREATE and ADD
+table) and a four-byte reference OID followed by its definition when present.
+The decoder rejects earlier table formats. CREATE and ADD
 reserve all object IDs in one range per statement. Adding a required
 column consumes a durable OID even on rollback. The logical catalog
 record still charges the required flag and each sequence publication
@@ -557,8 +558,11 @@ key. It checks inline REFERENCES, table constraints and ALTER TABLE, including
 validation of existing rows. NO ACTION can be immediate or deferred. Changing
 a referenced key under ON UPDATE CASCADE updates the child and its indexes.
 ON DELETE RESTRICT fails immediately. The comparison checks lock waits,
-constraint names, rollback, implicit Sync and restart on main. The Active
-Record input substitutes ordinary integers for serial columns, and the
+constraint names, rollback, implicit Sync and restart on main. A cascade
+reserves the parent and child row charges in the same transaction. Schema
+diffs append `add_foreign_key` with the child table, constraint, column,
+parent table, target column and canonical definition after both tables.
+The Active Record input substitutes ordinary integers for serial columns, and the
 Prisma check isolates the generated ALTER TABLE. These checks do not count
 as complete ORM runs. Composite keys, other referential actions, temporary
 or budgeted FK creation, wider catalog reflection and routed runs remain

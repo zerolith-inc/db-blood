@@ -84,6 +84,9 @@ priv struct Pending {
     fetch: Fetch = .{},
     sql: str, statements: Vec<parser.Located>, path: Option<Path>, at: u64,
     drop_lock: Option<Vec<u8>> = .None,
+    // A final implicit statement can wait at commit after its writes.
+    completing: Option<Output> = .None,
+    syncing: bool = false,
 }
 
 priv struct Prepared { batch: Pending, description: Output }
@@ -105,6 +108,7 @@ priv enum Target { Live(u64), Historical(branches.Access, u64), Closed }
 // An absent assignment inherits the previous value. Some(None) explicitly
 // restores the startup value. Only the session assignment survives COMMIT.
 priv struct Settings {
+    refs: References = .{},
     session: Option<Option<str>> = .None,
     local: Option<Option<str>> = .None,
 }
@@ -502,7 +506,15 @@ pub fn Session.sync_live(mut s: Session, mut e: transactions.Engine) -> State
     if s.state == .Idle { s.portals.clear() }
     let now = seconds(.None)
     observe_dispatch(mut s, mut e, now)?
-    if s.state == .Idle && s.tx != 0 { let _ = finish(mut s, mut e, now, false)? }
+    if s.state == .Idle && s.tx != 0 {
+        let batch = Pending { sql: "", statements: [], path: .None, at: 0, syncing: true }
+        let results: Vec<Output> = []
+        if !validate_commit(mut s, mut e, now, batch, mut results)? {
+            s.completed = move results
+            return s.state
+        }
+        let _ = finish(mut s, mut e, now, false)?
+    }
     s.state
 }
 
@@ -545,6 +557,15 @@ priv fn submit(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, s
     run(mut s, mut e, fixed, mut batch)?
 }
 
+// A deferred check can block or produce ErrorResponse before ReadyForQuery.
+pub fn Session.sync_reply(mut s: Session, mut e: transactions.Engine) -> Reply
+    needs { std.sys.Clock, std.sys.Fs, commit.Events }
+    fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
+    let _ = s.sync_live(mut e)?
+    let results = s.take_completed()
+    reply(s, move results)
+}
+
 // Prefix results are delivered only once. Resume the exact statement
 // that blocked, without repeating any preceding writes or COMMIT.
 pub fn Session.resume(mut s: Session, mut e: transactions.Engine, now: u64) -> Reply
@@ -566,8 +587,30 @@ priv fn resume_at(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>
     fails { std.sys.IoError, commit.Error, transactions.Error, branches.Error } {
     bind(mut s, e)?
     let .Some(batch) = std.mem.replace(mut s.pending, .None) else { fail transactions.Error.Invalid }
+    if batch.syncing { return s.sync_reply(mut e)? }
     observe_dispatch(mut s, mut e, seconds(fixed), batch.phase != .Simple)?
     run(mut s, mut e, fixed, mut batch)?
+}
+
+priv fn validate_commit(mut s: Session, mut e: transactions.Engine, now: u64, batch: Pending, mut results: Vec<Output>)
+    -> bool needs { std.sys.Fs, commit.Events } fails { transactions.Error, branches.Error } {
+    if s.settings.refs.pending.is_empty() { return true }
+    let error: Diagnostic = try {
+        check_references(mut e, s.tx, now, mut s.settings.refs)?
+        return true
+    } catch {
+        transactions.Error.Waiting => {
+            s.pending = .Some(batch.clone())
+            return false
+        },
+        transactions.Error.Deadlock => .{ code: "40P01" },
+        Diagnostic { code, schema, table, column, constraint, position } => .{ code, schema, table, column, constraint, position },
+        catalog.Error.Invalid | catalog.Error.Corrupt => fail branches.Error.Corrupt,
+        _ => ?,
+    }
+    abort_unit(mut s, mut e)?
+    results.push(.Failure(move error))
+    false
 }
 
 priv fn finish(mut s: Session, mut e: transactions.Engine, now: u64, pinned_read: bool) -> transactions.Resolution
@@ -734,6 +777,12 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
     for i in batch.at..batch.statements.len() {
         let now = seconds(fixed)
         observe_dispatch(mut s, mut e, now)?
+        if batch.completing is .Some(output) {
+            if !validate_commit(mut s, mut e, now, batch, mut results)? { return }
+            let _ = finish(mut s, mut e, now, false)?
+            results.push(output.clone())
+            return
+        }
         let located = batch.statements[i]
         let historical = s.target is .Historical(_, _)
         let locking = historical && located.locking.is_some()
@@ -770,6 +819,8 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
                 "ROLLBACK"
             } else {
                 if s.tx == 0 { check_target(s, mut e, now)? }
+                batch.at = i
+                if !validate_commit(mut s, mut e, now, batch, mut results)? { return }
                 let outcome = finish(mut s, mut e, now, false)?
                 if outcome is .RolledBack { "ROLLBACK" } else { "COMMIT" }
             }
@@ -801,13 +852,17 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
         // Utility commands enter execution directly. DML still has to
         // resolve its operands before replacing the unnamed portal.
         let command_started = located.savepoint.is_some() || stmt is .Create { .. } || stmt is .Add { .. } ||
-            stmt is .Index { .. } || stmt is .DropIndex(_)
+            stmt is .Index { .. } || stmt is .DropIndex(_) || stmt is .AddReference { .. } || stmt is .Constraints(_)
         // Simple Query replaces the unnamed portal before a utility
         // command checks whether the relation is still in use.
         if batch.phase == .Simple && command_started { drop_portal(mut s, mut e)? }
         let answer: Option<Output> = try {
             if located.savepoint is .Some(command) {
                 .Some(savepoint_command(mut s, mut e, command)?)
+            } else if stmt is .Constraints(defer_all) {
+                if !defer_all { check_references(mut e, s.tx, now, mut s.settings.refs)? }
+                s.settings.refs.mode = .Some(defer_all)
+                .Some(.Command("SET CONSTRAINTS"))
             } else if stmt is .Show(name) {
                 let value = match name {
                     "transaction_isolation" => if historical { "repeatable read" } else { "read committed" },
@@ -844,8 +899,12 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
                     batch.temporary = e.temporary_exists(s.tx, catalog.table_key(name)?)?
                 }
                 let resolved = if batch.temporary && located.shadow is .Some((_, ordinary)) { ordinary } else { stmt }
-                execute_one(mut e, s, now, resolved, located.at, batch.path, batch.phase, batch.portal,
-                    mut batch.binding, mut batch.temporary, mut batch.params, mut batch.fetch, mut command_started)?
+                // Append events only once the entire statement has succeeded.
+                let refs = References { mode: s.settings.refs.mode }
+                let result = execute_one(mut e, s, now, resolved, located.at, batch.path, batch.phase, batch.portal,
+                    mut batch.binding, mut batch.temporary, mut batch.params, mut batch.fetch, mut command_started, mut refs)?
+                for event in move refs.pending { s.settings.refs.pending.push(move event) }
+                result
             }
         } catch {
             Diagnostic { code, schema, table, column, constraint, position } =>
@@ -881,6 +940,11 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
             // The last statement is only complete after implicit commit.
             let end = seconds(fixed)
             observe_dispatch(mut s, mut e, end)?
+            if !s.settings.refs.pending.is_empty() {
+                batch.at = i
+                batch.completing = .Some(output.clone())
+                if !validate_commit(mut s, mut e, end, batch, mut results)? { return }
+            }
             let pinned_read = output is .Rows { .. } && !e.has_writes(s.tx)?
             let _ = finish(mut s, mut e, end, pinned_read)?
         }

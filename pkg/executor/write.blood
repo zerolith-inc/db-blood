@@ -118,7 +118,7 @@ priv fn return_rows(mut fetch: Fetch, table: catalog.Table, oid: u32, move sourc
 
 priv fn insert_rows(mut e: transactions.Engine, tx: u64, table: catalog.Table, indexes: [WriteIndex], rows: Vec<Vec<parser.Literal>>,
     returning: [parser.ResultTarget], at: parser.Locations, origins: bool, mut params: Parameters,
-    mut fetch: Fetch, mut command_started: bool) -> Output
+    mut fetch: Fetch, mut command_started: bool, mut refs: References) -> Output
     needs { Pglz } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
     let values = resolve_values(table, rows, at, mut params)?
     let projection = returning_projection(table, returning, fetch)?
@@ -140,6 +140,7 @@ priv fn insert_rows(mut e: transactions.Engine, tx: u64, table: catalog.Table, i
         e.stage(tx, .{ key, value: .Some(catalog.encode_row(table, values)?) })?
         let record = Record { id, values: move values }
         index_row(mut e, tx, table, indexes, record, true, .None)?
+        child_change(table, record, mut refs)
         buffer_returning(mut data, move record, sources)?
     }
     if sources.is_empty() { return .Command("INSERT 0 ${count}") }
@@ -164,7 +165,7 @@ priv fn resolve_assignment(table: catalog.Table, assignment: Option<parser.Compa
 
 priv fn modify(mut e: transactions.Engine, tx: u64, table: catalog.Table, plan: Plan, predicate: Option<parser.Comparison>,
     assignment: Option<parser.Comparison>, returning: [parser.ResultTarget], at: parser.Locations, origins: bool,
-    mut params: Parameters, mut fetch: Fetch, mut command_started: bool) -> Output
+    mut params: Parameters, mut fetch: Fetch, mut command_started: bool, mut refs: References) -> Output
     needs { Pglz } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
     let candidates = records(mut e, tx, table, stored_filter(table, predicate, at, mut params)?, plan.path)?
     if params.update_cast.is_some() && candidates.is_empty() { return .Command("UPDATE 0") }
@@ -175,6 +176,12 @@ priv fn modify(mut e: transactions.Engine, tx: u64, table: catalog.Table, plan: 
     let data: Vec<Record> = []
     let object = relation_identity(mut e, tx, table.name)?
     let count = 0u64
+    let parent_keys: Vec<keys.Value> = []
+    let primary: Option<u64> = .None
+    for index in plan.writes {
+        if index.primary && (assignment.is_none() || index.index.column == pos) &&
+            e.get(tx, catalog.referenced(table.name)?)?.is_some() { primary = .Some(index.index.column) }
+    }
     for candidate in candidates {
         // Validate the projected tuple before attempting the physical update.
         // Only the assigned column can introduce a NULL here.
@@ -188,31 +195,58 @@ priv fn modify(mut e: transactions.Engine, tx: u64, table: catalog.Table, plan: 
             let field = column(table, filter.column, at.filter)?
             if old.values[field] != candidate.values[field] { continue }
         }
+        if primary is .Some(i) && (assignment.is_none() || old.values[i] != value) {
+            parent_keys.push(old.values[i].clone())
+        }
         if assignment.is_none() {
             e.record_row(tx, logical_record(object, table, old.id, .Delete, old.values, [])?.len())?
             e.stage(tx, .{ key, value: .None })?
             index_row(mut e, tx, table, plan.writes, old, false, .None)?
             buffer_returning(mut data, move old, projection.sources)?
         } else {
-            let next = Record { id: old.id, values: old.values.clone() }
-            next.values[pos] = value.clone()
-            check_heap_width(next.values)?
-            // A competing insert must wait even on an unchanged unique value.
-            for item in plan.writes {
-                let .Some(mapping) = uniqueness_key(table, item, old)? else { continue }
-                if locked(mut e, tx, mapping)? != .Some(key.clone()) { fail catalog.Error.Corrupt }
-            }
-            e.record_row(tx, logical_record(object, table, old.id, .Update, old.values, next.values)?.len())?
-            put(mut e, tx, key, .Some(catalog.encode_row(table, next.values)?))?
-            if old.values[pos] != value {
-                index_row(mut e, tx, table, plan.writes, old, false, .Some(pos))?
-                index_row(mut e, tx, table, plan.writes, next, true, .Some(pos))?
-            }
+            replace_row(mut e, tx, table, plan.writes, object, old, pos, value, mut refs)?
         }
         count += 1
+    }
+    // Parent actions must also follow the last row's unique checks.
+    for key in parent_keys {
+        let next: Option<keys.Value> = if assignment.is_some() { .Some(value.clone()) } else { .None }
+        parent_change(mut e, tx, table, key, next, mut refs)?
     }
     if projection.width != 0 {
         return return_rows(mut fetch, table, if origins { object.oid } else { 0u32 }, move projection.sources, move data, "DELETE")?
     }
     if assignment.is_some() { .Command("UPDATE ${count}") } else { .Command("DELETE ${count}") }
+}
+
+// Cascades use the same heap, logical meter and index maintenance as UPDATE.
+priv fn replace_row(mut e: transactions.Engine, tx: u64, table: catalog.Table, indexes: [WriteIndex], object: Identity,
+    old: Record, pos: u64, value: keys.Value, mut refs: References)
+    needs { Pglz } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    let key = catalog.heap(table.name, old.id)?
+    let next = Record { id: old.id, values: old.values.clone() }
+    next.values[pos] = value.clone()
+    check_heap_width(next.values)?
+    // A competing insert waits on unchanged mappings. Parent lookups can
+    // proceed unless the UPDATE changes a primary or unique key.
+    let non_key = for item in indexes {
+        if (item.primary || item.index.unique) && item.index.column == pos && old.values[pos] != value { break false }
+    } else { true }
+    for item in indexes {
+        let .Some(mapping) = uniqueness_key(table, item, old)? else { continue }
+        let current = if non_key && item.primary && e.get(tx, catalog.referenced(table.name)?)?.is_some() {
+            e.reference_lock(tx, mapping, .NoKeyUpdate)?
+            e.reference_value(tx, mapping)?
+        } else { locked(mut e, tx, mapping)? }
+        if current != .Some(key.clone()) { fail catalog.Error.Corrupt }
+    }
+    e.record_row(tx, logical_record(object, table, old.id, .Update, old.values, next.values)?.len())?
+    put(mut e, tx, key, .Some(catalog.encode_row(table, next.values)?))?
+    if old.values[pos] != value {
+        index_row(mut e, tx, table, indexes, old, false, .Some(pos))?
+        index_row(mut e, tx, table, indexes, next, true, .Some(pos))?
+    }
+    if table.reference is .Some(fk) && fk.column == pos && old.values[pos] != value {
+        child_change(table, next, mut refs)
+    }
 }
