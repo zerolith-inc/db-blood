@@ -55,3 +55,104 @@ test "checkpoint and clock admission protect a pinned generation and keep the wr
         }
     }
 }
+
+@tag("live")
+test "deadline under archive pressure" {
+    provide { std.sys.Host, LimitedSpace(65536) } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.path()
+        let id = types.DatabaseId { bytes: [2; 16] }
+        {
+            let db = branches.Database.open(path, .Create, id)?
+            defer branches.Database.close(move db)
+            assert db.request(1, .{ principal: "a" }, "trial",
+                .Fork { branch: 0, at: .Head, name: "trial", ttl: .Some(2) })?.version == 1
+            assert db.check_live(1, 2)? == 1
+            provide { LimitedSpace(0) } {
+                assert (try db.admit(1, 3)) is .Err(branches.Error.Invalid)
+                assert (try db.admit(1, 2)) is .Err(branches.Error.Invalid)
+                assert db.archive_cursor()? == (1, 3)
+                assert (try { let _ = db.apply(3, .Checkpoint)?; false } catch { branches.Error.Capacity => true, _ => ? })
+            }
+        }
+        let db = branches.Database.open(path, .Recover, id)?
+        defer branches.Database.close(move db)
+        assert (try db.admit(1, 2)) is .Err(branches.Error.Invalid)
+        assert db.archive_cursor()? == (1, 3)
+    }
+}
+
+priv layer DeadlineSpace(files: u64): commit.Events {
+    fn reached(_stage: str) {}
+    fn capacity(_fd: i32) -> Option<(u64, u64, u64)> { .Some((65536, files, 4096)) }
+}
+
+priv layer StopDeadline: commit.Events {
+    fn reached(stage: str) fails { std.sys.IoError } {
+        if stage == "wal_synced" { fail std.sys.IoError { kind: .Invalid, path: stage.clone() } }
+    }
+    fn capacity(_fd: i32) -> Option<(u64, u64, u64)> { .Some((0, 0, 4096)) }
+}
+
+@tag("live")
+test "deadline reserve survives checkpoint and an interrupted second crossing" {
+    provide { std.sys.Host, LimitedSpace(65536) } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.path()
+        let id = types.DatabaseId { bytes: [2; 16] }
+        let actor = branches.Actor { principal: "a" }
+        let fork = branches.Action.Fork { branch: 0, at: .Head, name: "trial", ttl: .Some(2) }
+        {
+            let db = branches.Database.open(path, .Create, id)?
+            defer branches.Database.close(move db)
+            // One small edit needs 2048 + 13 blocks and 28 inodes. Also
+            // charge the deadline WAL extension, both copies and one head.
+            provide { LimitedSpace(2048 + 16) } {
+                assert (try { let _ = db.request(1, actor, "a", fork)?; false } catch { branches.Error.Capacity => true, _ => ? })
+            }
+            provide { DeadlineSpace(28) } {
+                assert (try { let _ = db.request(1, actor, "a", fork)?; false } catch { branches.Error.Capacity => true, _ => ? })
+            }
+            assert db.version()? == 0
+            provide { LimitedSpace(2048 + 17) } {
+                assert db.request(1, actor, "a", fork)?.version == 1
+            }
+            provide { LimitedSpace(2048 + 11) } {
+                assert (try { let _ = db.pin_archive()?; false } catch { commit.Error.Unavailable => true, _ => ? })
+            }
+            provide { LimitedSpace(2048 + 13) } {
+                let edit = branches.Command.Write { branch: 0, changes: [.{ key: [1], value: .Some([1]) }] }
+                assert (try { let _ = db.apply(1, edit)?; false } catch { branches.Error.Capacity => true, _ => ? })
+            }
+            provide { DeadlineSpace(29) } {
+                assert db.request(1, actor, "b",
+                    .Fork { branch: 0, at: .Head, name: "later", ttl: .Some(3) })?.version == 2
+            }
+            // Three copies of four runs, selector, head and directories
+            // plus the receipt fit, but the future deadline WAL would not.
+            provide { LimitedSpace(2048 + 25) } {
+                assert (try { let _ = db.apply(2, .Checkpoint)?; false } catch { branches.Error.Capacity => true, _ => ? })
+            }
+            assert db.apply(2, .Checkpoint)? == 3
+        }
+        {
+            let db = branches.Database.open(path, .Recover, id)?
+            defer branches.Database.close(move db)
+            provide { DeadlineSpace(0) } {
+                assert (try db.admit(1, 3)) is .Err(branches.Error.Invalid)
+                assert db.check_live(2, 3)? == 2
+            }
+            provide { StopDeadline } {
+                assert (try db.admit(2, 4)) is .Err(branches.Error.Unavailable)
+            }
+            assert (try db.admit(2, 3)) is .Err(branches.Error.Unavailable)
+        }
+        let db = branches.Database.open(path, .Recover, id)?
+        defer branches.Database.close(move db)
+        assert db.archive_cursor()? == (3, 4)
+        assert (try db.admit(1, 2)) is .Err(branches.Error.Invalid)
+        assert (try db.admit(2, 3)) is .Err(branches.Error.Invalid)
+    }
+}

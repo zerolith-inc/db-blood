@@ -87,10 +87,10 @@ requires Linux support for `close_range` with `CLOSE_RANGE_UNSHARE` and
 ### When the writer runs low on space
 
 The resident single_s3 writer checks available blocks and inodes on the
-locked journal directory before each WAL append, checkpoint and archive
-pin. It uses the filesystem's unprivileged counts, including while the
-first upload is still pending. An unknown or unusable sample stops new
-durable work. The default local profile has no archive reserve.
+locked journal directory before admitting a new WAL append, checkpoint
+or archive pin. It uses the filesystem's unprivileged counts even while
+the first upload is pending. An unknown or unusable sample stops new
+admissions. The default local profile has no archive reserve.
 
 The check rounds each file up to a filesystem fragment. It budgets for
 the new WAL frame and replacement head, or a complete staged checkpoint
@@ -100,17 +100,28 @@ verification replay. Each copy includes the manifest, runs, head, WAL
 and two directories. Until the previous pin is removed, its replay stays
 in the budget even if compaction has made the live store smaller.
 
+The writer budgets for each branch deadline when it accepts the deadline.
+It allows 96 bytes per pending deadline in the WAL and both future copies,
+rounding each extension up to a fragment. Crossings share one temporary
+60-byte head and one inode because the writer processes them in order.
+A crossing spends that allowance even if a later sample reports zero.
+It syncs the clock in the ordinary WAL without consuming a database
+version. Clock rollback cannot reopen the branch after a restart.
+
 An additional 8 MiB and 16 inodes remain for recovery and filesystem
 metadata. This operating margin allows 128 allocations of 64 KiB, well
 above the 60-byte head replacement needed to promote a surviving frame.
 It is a policy floor. Filesystem metadata costs vary, quotas can impose
 tighter limits, and other writers can consume space after a sample.
-Use a dedicated filesystem and monitor both free blocks and free inodes.
+This budget does not preallocate disk space. A physical write or sync
+failure during expiry fences the handle until recovery. Recovery can
+only preserve frames that survived the interruption. Use a dedicated
+filesystem and monitor both free blocks and free inodes.
 
 SQL reports `53100` (`disk_full`) at the refused durable operation.
 This can occur at independent OID allocation during DDL, at COMMIT or
 at Sync. Reads that require no durable changes and rollback can continue.
-A read that must persist a deadline or history boundary also needs space.
+A read that advances the ordinary history boundary needs fresh admission.
 Free space outside the database directory or expand the volume. Retry
 the transaction after capacity returns. The archive worker retries
 automatically. Never remove WAL, runs or archive scratch by hand.
