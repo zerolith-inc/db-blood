@@ -25,7 +25,11 @@ ael.Flow("startup_cases") {
         "For Simple Query, require a WARNING NoticeResponse immediately before each COMMIT or ROLLBACK completion outside an explicit block (25P01), and before a repeated BEGIN completion in a live explicit block (25001). Check both severities, SQLSTATE and primary text against PostgreSQL, excluding PostgreSQL source locations. Check psql output and libpq notices, command results, cached name and state.",
         "Exercise standalone and batched controls with SET. An implicit COMMIT retains the setting across a later failure and an implicit ROLLBACK discards it. BEGIN may promote an implicit transaction without warning. A repeated BEGIN preserves the transaction. On subsequent error restore the committed name before failed ReadyForQuery. Failed BEGIN returns only 25P02 and failed COMMIT completes as ROLLBACK without warning.",
         "Repeat BEGIN after SET before a blocked UPDATE. Require exactly one 25001 before that BEGIN completion across wait and resume, then one status before idle. Reject missing, repeated, late or spurious notices.",
-        "Replay private mutations of the measured startup parameters, driver state, each SET response, completion and status order, redundant notifications, session interference, transaction states and rollback through the same verifier. Require rejection at the modified observation."
+        "Replay private mutations of the measured startup parameters, driver state, each SET response, completion and status order, redundant notifications, session interference, transaction states and rollback through the same verifier. Require rejection at the modified observation.",
+        "On the release Blood server repeat the libpq steps with sslmode=verify-full as a branch credential whose SQL role is writer. Require pg_stat_ssl and SYSTEM_USER to report TLS and scram-sha-256 with the credential username. current_user reports the role. Compare field types, widths, origins and text and binary values with PostgreSQL. Without TLS on loopback require ssl false.",
+        "On both servers require 28000 for a plaintext startup where TLS is mandatory, independently of whether the database exists. Require 0A000 for SSLRequest or GSSENCRequest inside TLS, refuse plaintext sent ahead of the handshake and accept TLS 1.2 and 1.3 but not 1.1.",
+        "On Blood reject an untrusted CA and a mismatched host name in the client. Before creating any state refuse a private key file accessible to group or others, a mismatched or unreadable key, and a non-loopback host, required TLS or a remote management listener without a certificate and key.",
+        "Leave SQL and management handshakes incomplete at several points and require concurrent encrypted sessions and the local operator to proceed. Split the login at every byte, exchange values larger than a TLS record and socket buffer, cancel over encrypted and plaintext connections and commit a Query sent in the same write as close_notify."
     ]
     satisfies = [ref.requirement("sql_surface"), ref.requirement("postgres_clients")]
     preserves = [ref.invariant("sql_observations")]
@@ -42,6 +46,9 @@ impl.Bind(ref.flow("startup_cases")) {
         impl.file("formal/postgres/queries.py", purpose = "Read libpq result tags, diagnostics and transaction state for the warning cases."),
         impl.file("formal/postgres/simple_frames.py", purpose = "Frame and read the companion session's Simple Queries."),
         impl.file("formal/postgres/startup.py", purpose = "Use a private PostgreSQL 18.7 cluster to verify libpq TLS, SCRAM authentication, startup parameters and transaction state. Check pgJDBC and raw SET transcripts on both servers and reject mutations."),
+        impl.file("formal/tls_process.py", purpose = "Run the verified TLS startup on the release Blood server with the same checks as PostgreSQL. Refuse unsafe configurations, plaintext and injected startups, then hold incomplete handshakes open while other clients proceed."),
+        impl.file("pkg/pgwire/encryption_tests.blood", purpose = "Accept one SSLRequest, refuse either negotiation inside TLS and any plaintext behind the request, and keep plaintext cancellation when TLS is required."),
+        impl.file("pkg/executor/connection_tests.blood", purpose = "Return the authenticated client's connection values inside a transaction and reject other backends, functions and query shapes."),
         impl.file("tools/readiness", purpose = "Require the PostgreSQL and Blood startup runs, SET boundary observations and negative controls.")
     ]
 }

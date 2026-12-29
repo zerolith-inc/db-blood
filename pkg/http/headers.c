@@ -15,7 +15,7 @@ typedef struct {
 typedef struct {
     Headers headers;
     const char *input;
-    bool http, host_field, authorization_field, has_host, invalid_host;
+    bool http, any_host, host_field, authorization_field, has_host, invalid_host;
 } Capture;
 
 // llhttp also accepts RTSP with the same major and minor numbers.
@@ -59,7 +59,9 @@ static int value(llhttp_t *p, const char *at, size_t len) {
     }
     // A callback can also be a prefix at the end of the input. Only
     // interpret this result once on_headers_complete has paused the parser.
-    c->invalid_host = c->has_host || len != 9 || strncasecmp(at, "localhost", 9);
+    // A remote client names the address it dialed. TLS and the bearer token
+    // authenticate that request, so only require a single nonempty value.
+    c->invalid_host = c->has_host || (c->any_host ? !len : len != 9 || strncasecmp(at, "localhost", 9));
     c->has_host = true;
     return 0;
 }
@@ -74,8 +76,10 @@ static int complete(llhttp_t *p) {
     return HPE_PAUSED;
 }
 
-Headers zdb_http_headers(const char *input, size_t len, int32_t response) {
-    Capture c = {.input = input};
+// Mode 0 is a local request, 1 a response and 2 a remote request.
+Headers zdb_http_headers(const char *input, size_t len, int32_t mode) {
+    bool response = mode == 1;
+    Capture c = {.input = input, .any_host = mode == 2};
     llhttp_settings_t settings;
     llhttp_settings_init(&settings);
     if (!response) {

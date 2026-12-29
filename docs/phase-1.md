@@ -152,7 +152,8 @@ administrator. Applications need only the SQL target, username and password.
 
 An issued credential also authenticates management requests. Send
 `Authorization: Bearer USERNAME.PASSWORD` to the local socket, or set
-`ZEROLITH_TOKEN` for the CLI. Using `issued` and `private` from the example
+`ZEROLITH_TOKEN` for the CLI. From another machine use the
+[HTTPS management listener](development.md#accept-remote-clients-over-tls). Using `issued` and `private` from the example
 above before the cleanup, run
 
 ```sh

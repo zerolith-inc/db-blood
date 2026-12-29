@@ -25,41 +25,86 @@ priv fn visibility_witnesses() needs { std.sys.Stdio } fails { std.sys.IoError }
     }
 }
 
+priv struct ServerOptions {
+    path: str = "zerolith-data", host: std.sys.IpAddr, port: u16 = 5432,
+    management: Option<std.sys.SocketAddr> = .None,
+    // Certificate chain and private key files.
+    identity: Option<(str, str)> = .None,
+    require_tls: bool = false,
+}
+
+priv fn loopback(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(v4) => v4.octets()[0] == 127,
+        .V6(v6) => v6 == std.sys.Ipv6Addr.LOCALHOST,
+    }
+}
+
+priv fn server_options(args: Vec<str>) -> ServerOptions needs { std.sys.Stdio } fails { std.Malformed } {
+    let malformed = std.Malformed { at: 0 }
+    let o = ServerOptions { host: .V4(std.sys.Ipv4Addr.LOCALHOST) }
+    let cert: Option<str> = .None
+    let key: Option<str> = .None
+    let i = 1u64
+    while i < args.len() {
+        if args[i] == "--require-tls" { o.require_tls = true; i += 1; continue }
+        if i + 1 >= args.len() { fail malformed }
+        let value = args[i+1]
+        match args[i] {
+            "--data-dir" => o.path = value.clone(),
+            "--port" => {
+                let number: Option<u16> = try std.num.parse_u16(value)
+                let .Some(n) = number else { fail malformed }
+                if n == 0 { fail malformed }
+                o.port = n
+            },
+            "--host" => o.host = std.sys.IpAddr.parse(value)?,
+            "--tls-cert" => cert = .Some(value.clone()),
+            "--tls-key" => key = .Some(value.clone()),
+            "--management-listen" => {
+                let address = std.sys.SocketAddr.parse(value)?
+                if address.port() == 0 { fail malformed }
+                o.management = .Some(address)
+            },
+            _ => fail malformed,
+        }
+        i += 2
+    }
+    if cert is .Some(chain) && key is .Some(secret) { o.identity = .Some((chain.clone(), secret.clone())) }
+    else if cert.is_some() || key.is_some() {
+        std.sys.Stdio.eprintln("zerolith: --tls-cert and --tls-key must be used together")
+        fail malformed
+    }
+    // Never serve SQL without TLS beyond this machine.
+    if !loopback(o.host) { o.require_tls = true }
+    if (o.require_tls || o.management.is_some()) && o.identity.is_none() {
+        std.sys.Stdio.eprintln("zerolith: a non-loopback --host, --require-tls and --management-listen need --tls-cert and --tls-key")
+        fail malformed
+    }
+    o
+}
+
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random,
     std.sys.Clock, std.sys.Signals, std.sys.Net, std.sys.Unix, std.sys.Poll } fails { std.sys.IoError } {
     let args = std.os.args()
     if args.is_empty() { visibility_witnesses()?; return 0 }
     let socket = std.sys.Env.var_non_empty("ZEROLITH_ADMIN_SOCKET")
     if args[0] != "start" {
-        provide { httpwire.Http } { return operator_command(args, socket)? }
+        provide { httpwire.Http, httpwire.Https } { return operator_command(args, socket)? }
     }
-    let path = "zerolith-data"
-    let port = 5432u16
-    let i = 1u64
-    while i < args.len() {
-        if i + 1 >= args.len() { return 2 }
-        match args[i] {
-            "--data-dir" => path = args[i+1].clone(),
-            "--port" => {
-                let number: Option<u16> = try std.num.parse_u16(args[i+1])
-                let .Some(n) = number else { return 2 }
-                if n == 0 { return 2 }
-                port = n
-            },
-            _ => return 2,
-        }
-        i += 2
-    }
+    let .Ok(options) = try server_options(args) else { return 2 }
     let .Some(file) = std.sys.Env.var_non_empty("ZEROLITH_ADMIN_FILE") else {
         std.sys.Stdio.eprintln("Set ZEROLITH_ADMIN_FILE to a private PostgreSQL SCRAM verifier file.")
         return 2
     }
-    provide { httpwire.Http, commit.Silent, parser.PgQuery, executor.Pglz } {
+    provide { httpwire.Http, tls.OpenSsl, commit.Silent, parser.PgQuery, executor.Pglz } {
         try {
-            serve(path, port, file, socket)?
+            serve(options, file, socket)?
             0
         } catch {
             StartupFailure.Busy => { std.sys.Stdio.eprintln("zerolith: data directory in use"); 1 },
+            StartupFailure.PublicKeyFile => { std.sys.Stdio.eprintln("zerolith: the TLS private key file must not be accessible to group or others"); 1 },
+            StartupFailure.InvalidTls => { std.sys.Stdio.eprintln("zerolith: invalid TLS certificate or private key"); 1 },
             StartupFailure.InvalidStore => { std.sys.Stdio.eprintln("zerolith: invalid local store"); 1 },
             _ => { std.sys.Stdio.eprintln("zerolith: local server could not start or continue"); 1 },
         }

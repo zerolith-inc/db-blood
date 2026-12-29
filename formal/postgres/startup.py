@@ -5,8 +5,11 @@ from pathlib import Path
 import runpy
 import secrets
 import socket
+import ssl
+from struct import pack
 import subprocess
 import tempfile
+import warnings
 
 import psycopg
 from psycopg.pq import TransactionStatus
@@ -278,22 +281,21 @@ def jdbc_startup(port, passfile, *, local=False):
     print(f"{server}: SET transaction, rollback and batch checked, {count} startup mutations rejected.")
 
 
-def session(work, port):
-    password = secrets.token_hex(32)
-    with psycopg.connect(host=str(work), port=port, dbname="postgres", user="postgres",
-                         autocommit=True) as admin:
-        admin.execute("CREATE ROLE startup LOGIN")
-        admin.pgconn.change_password(b"startup", password.encode())
-        admin.execute("CREATE DATABASE main")
-        jdbc_password = secrets.token_hex(32)
-        admin.pgconn.change_password(b"postgres", jdbc_password.encode())
-        passfile = work / "pgpass"
-        passfile.touch(mode=0o600)
-        passfile.write_text(f"127.0.0.1:{port}:main:postgres:{jdbc_password}\n")
+def certificate(directory, name="server"):
+    """Create a self-signed P-256 certificate that is valid for 127.0.0.1 only."""
+    cert, key = directory / f"{name}.crt", directory / f"{name}.key"
+    subprocess.run(["openssl", "req", "-quiet", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+                    "-noenc", "-days", "1", "-subj", "/CN=localhost", "-addext", "subjectAltName=IP:127.0.0.1",
+                    "-keyout", key, "-out", cert], check=True)
+    return cert, key
 
+
+def verified_session(port, cert, user, password, *, role=None, database="postgres"):
+    """Run the startup contract. Blood logs in as a credential for the SQL role."""
+    role = role or user
     with psycopg.connect(
-        host="127.0.0.1", port=port, dbname="postgres", user="startup", password=password,
-        sslmode="verify-full", sslrootcert=str(work / "server.crt"), sslcertmode="disable",
+        host="127.0.0.1", port=port, dbname=database, user=user, password=password,
+        sslmode="verify-full", sslrootcert=str(cert), sslcertmode="disable",
         gssencmode="disable", require_auth="scram-sha-256", max_protocol_version="3.0",
         channel_binding="disable", connect_timeout=5, autocommit=True,
     ) as db:
@@ -308,18 +310,114 @@ def session(work, port):
         pid = info.backend_pid
         if pid <= 0:
             raise AssertionError("missing backend PID")
-        check("authenticated backend", db.execute(
-            "SELECT ssl, SYSTEM_USER FROM pg_stat_ssl WHERE pid = pg_backend_pid()"
-        ).fetchall(), [(True, "scram-sha-256:startup")])
+
+        def query(sql, fields, rows, binary):
+            result = db.execute(sql)
+            described = [(result.pgresult.fname(i), result.pgresult.ftype(i), result.pgresult.fsize(i),
+                          result.pgresult.fmod(i), result.pgresult.ftable(i), result.pgresult.ftablecol(i))
+                         for i in range(result.pgresult.nfields)]
+            check(sql, (result.fetchall(), result.statusmessage, described), (rows, "SELECT 1", fields))
+            # The extended protocol describes the same row in binary format.
+            result = db.execute(sql, binary=True).pgresult
+            check(sql, [result.get_value(0, i) for i in range(result.nfields)], binary)
+
+        query("SELECT ssl, SYSTEM_USER FROM pg_stat_ssl WHERE pid = pg_backend_pid()",
+              [(b"ssl", 16, 1, -1, 12253, 2), (b"system_user", 25, -1, -1, 0, 0)],
+              [(True, f"scram-sha-256:{user}")], [b"\1", f"scram-sha-256:{user}".encode()])
         db.execute("BEGIN")
         check("BEGIN", info.transaction_status, TransactionStatus.INTRANS)
-        check("SELECT", db.execute(
-            "SELECT 42::int4, current_user, current_database(), pg_backend_pid()"
-        ).fetchall(), [(42, "startup", "postgres", pid)])
+        query("SELECT 42::int4, current_user, current_database(), pg_backend_pid()",
+              [(b"int4", 23, 4, -1, 0, 0), (b"current_user", 19, 64, -1, 0, 0),
+               (b"current_database", 19, 64, -1, 0, 0), (b"pg_backend_pid", 23, 4, -1, 0, 0)],
+              [(42, role, database, pid)], [pack("!i", 42), role.encode(), database.encode(), pack("!i", pid)])
         check("after SELECT", info.transaction_status, TransactionStatus.INTRANS)
         db.execute("COMMIT")
         check("COMMIT", info.transaction_status, TransactionStatus.IDLE)
 
+
+SSL_REQUEST, GSS_REQUEST = (pack("!II", 8, code) for code in (80877103, 80877104))
+
+
+def packet(user, database):
+    body = pack("!I", 196608) + b"".join(map(string, ("user", user, "database", database))) + b"\0"
+    return pack("!I", len(body) + 4) + body
+
+
+def encrypted(port, cert, **options):
+    """Negotiate TLS without libpq. The caller closes the socket."""
+    context = ssl.create_default_context(cafile=str(cert))
+    for name, value in options.items():
+        setattr(context, name, value)
+    sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+    try:
+        sock.sendall(SSL_REQUEST)
+        check("SSLRequest", sock.recv(1), b"S")
+        return context.wrap_socket(sock, server_hostname="127.0.0.1")
+    except BaseException:
+        sock.close()
+        raise
+
+
+def rejected_startups(port, cert, user, database):
+    """Check refusals on a server that requires TLS for this login."""
+    def fatal(sock, code):
+        with sock, sock.makefile("rb") as reader:
+            check(code, frames["receive"](reader, fatal=True), (b"E", [b"C" + code.encode()]))
+            check("closed", reader.read(1), b"")
+
+    # An unknown database gives the same reply, before any challenge.
+    for name in (database, "absent"):
+        sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+        sock.sendall(packet(user, name))
+        fatal(sock, "28000")
+    for request in (SSL_REQUEST, GSS_REQUEST):
+        sock = encrypted(port, cert)
+        sock.sendall(request)
+        fatal(sock, "0A000")
+    # Never process bytes received before the handshake as part of it.
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+        sock.sendall(SSL_REQUEST + packet(user, database))
+        received = b""
+        try:
+            while part := sock.recv(4096):
+                received += part
+        except ConnectionResetError:
+            pass
+        check("injected startup", received.removeprefix(b"S")[:1] in (b"", b"E"), True)
+    for version in (ssl.TLSVersion.TLSv1_2, ssl.TLSVersion.TLSv1_3):
+        with encrypted(port, cert, minimum_version=version, maximum_version=version) as sock:
+            check("TLS version", sock.version(), version.name.replace("_", "."))
+    # Let the client offer TLS 1.1, so that only the server can refuse it.
+    context = ssl.create_default_context(cafile=str(cert))
+    context.set_ciphers("DEFAULT@SECLEVEL=0")
+    with warnings.catch_warnings(), socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+        warnings.simplefilter("ignore", DeprecationWarning)
+        context.minimum_version = context.maximum_version = ssl.TLSVersion.TLSv1_1
+        sock.sendall(SSL_REQUEST)
+        check("SSLRequest", sock.recv(1), b"S")
+        try:
+            context.wrap_socket(sock, server_hostname="127.0.0.1")
+        except ssl.SSLError as error:
+            check("TLS 1.1 alert", error.reason, "TLSV1_ALERT_PROTOCOL_VERSION")
+        else:
+            raise AssertionError("accepted TLS 1.1")
+
+
+def session(work, port):
+    password = secrets.token_hex(32)
+    with psycopg.connect(host=str(work), port=port, dbname="postgres", user="postgres",
+                         autocommit=True) as admin:
+        admin.execute("CREATE ROLE startup LOGIN")
+        admin.pgconn.change_password(b"startup", password.encode())
+        admin.execute("CREATE DATABASE main")
+        jdbc_password = secrets.token_hex(32)
+        admin.pgconn.change_password(b"postgres", jdbc_password.encode())
+        passfile = work / "pgpass"
+        passfile.touch(mode=0o600)
+        passfile.write_text(f"127.0.0.1:{port}:main:postgres:{jdbc_password}\n")
+
+    verified_session(port, work / "server.crt", "startup", password)
+    rejected_startups(port, work / "server.crt", "startup", "postgres")
     jdbc_startup(port, passfile)
 
 
@@ -336,14 +434,12 @@ def run(work):
         "hostnossl main postgres 127.0.0.1/32 scram-sha-256\n"
         "hostssl postgres startup 127.0.0.1/32 scram-sha-256\n"
     )
-    subprocess.run(["openssl", "req", "-quiet", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
-                    "-noenc", "-days", "1", "-subj", "/CN=localhost", "-addext", "subjectAltName=IP:127.0.0.1",
-                    "-keyout", data / "server.key", "-out", work / "server.crt"], check=True)
+    _, key = certificate(work)
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
     options = (f"-k {work} -h 127.0.0.1 -p {port} -c TimeZone=UTC -c statement_timeout=10s "
-               f"-c ssl=on -c ssl_cert_file={work}/server.crt")
+               f"-c ssl=on -c ssl_cert_file={work}/server.crt -c ssl_key_file={key}")
     ctl = ["pg_ctl", "-D", data, "-w", "-s"]
     try:
         subprocess.run([*ctl, "-o", options, "-l", work / "log", "start"], check=True)

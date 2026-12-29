@@ -31,6 +31,16 @@ priv layer LocalTransport(path: str, token: Option<str>): command.Transport need
     }
 }
 
+priv layer RemoteTransport(endpoint: command.Endpoint, token: str): command.Transport needs { httpwire.Https } {
+    fn send(req: command.Request) -> command.Reply {
+        let wire = httpwire.Request { method: req.method.clone(), path: req.path.clone(), body: req.body.clone(),
+            authorization: .Some("Bearer $token") }
+        let reply: Option<Option<httpwire.Response>> = try httpwire.send_https(endpoint.url, endpoint.ca, wire)
+        if reply is .Some(.Some(r)) { return .{ status: r.status, body: r.body.clone() } }
+        .{ status: 0, body: "" }
+    }
+}
+
 priv fn invalid_command(id: Option<str>) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let msg = control.failure(400, "invalid", id, "fix_request")
     std.sys.Stdio.write_out("${msg.body}\n")?
@@ -48,13 +58,13 @@ priv fn environment_token() -> Option<str> needs { std.sys.Env } fails { std.Mal
 }
 
 priv fn operator_command(args: Vec<str>, socket: Option<str>) -> u8
-    needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Random, httpwire.Http }
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Random, httpwire.Http, httpwire.Https }
     fails { std.sys.IoError } {
     let .Ok(cmd) = try command.parse(args) else {
         return invalid_command(command.supplied_id(args))?
     }
     let key: Option<str> = if cmd.operation is .Show { id, .. } { .Some(id.clone()) } else { cmd.request_id.clone() }
-    let .Some(path) = socket else {
+    if cmd.remote.is_none() && socket.is_none() {
         std.sys.Stdio.eprintln("Set ZEROLITH_ADMIN_SOCKET to the local operator socket.")
         if !cmd.json { return 2 }
         return invalid_command(key)?
@@ -64,7 +74,14 @@ priv fn operator_command(args: Vec<str>, socket: Option<str>) -> u8
         return invalid_command(key)?
     }
     let dir = std.sys.Env.var_non_empty("ZEROLITH_STATE_DIR") ?? ""
-    let reply = provide { LocalTransport(path, token) } { command.run(dir, cmd) }
+    let reply = if cmd.remote is .Some(endpoint) {
+        // Only the local socket identifies an operator without a token.
+        let .Some(secret) = token else {
+            std.sys.Stdio.eprintln("Set ZEROLITH_TOKEN to use --api-url.")
+            return invalid_command(key)?
+        }
+        provide { RemoteTransport(endpoint, secret) } { command.run(dir, cmd) }
+    } else { provide { LocalTransport(socket ?? "", token) } { command.run(dir, cmd) } }
     std.sys.Stdio.write_out("${reply.body}\n")?
     if reply.status >= 200 && reply.status < 300 { 0 } else { 1 }
 }
@@ -72,13 +89,19 @@ priv fn operator_command(args: Vec<str>, socket: Option<str>) -> u8
 priv const MAX_OPERATOR_PEERS: u64 = 32
 priv const OPERATOR_LISTENER: u64 = 4294967296
 
+// Each listener has its own peer limit. Stalled remote clients cannot take
+// the local operator's connections.
+@derive(Copy)
+priv struct OperatorListener { fd: i32 = -1, security: Option<tls.Context> = .None }
+
 priv struct OperatorPeer {
-    decoder: httpwire.RequestDecoder = httpwire.RequestDecoder.new(),
+    decoder: httpwire.RequestDecoder,
     fd: i32, input: std.bytes.Bytes, output: std.bytes.Bytes, until: u64,
+    stream: Option<tls.Stream> = .None, writing: bool = false,
 }
 
 priv struct Operator {
-    fd: i32 = -1, path: str = "", device: u64 = 0, inode: u64 = 0,
+    local: OperatorListener = .{}, remote: OperatorListener = .{}, path: str = "", device: u64 = 0, inode: u64 = 0,
     peers: Vec<OperatorPeer> = [], scope: command.Context,
     diffs: Vec<DiffScan> = [], history: Vec<HistoryScan> = [], lists: Vec<ListScan> = [],
 }
@@ -120,7 +143,7 @@ priv fn listen_operator(path: str) -> (std.os.Fd, std.sys.Stat)
     (move listener, entry)
 }
 
-priv fn open_operator(path: Option<str>, mut poll: std.sys.Poller, scope: command.Context) -> Operator
+priv fn open_operator(path: Option<str>, remote: Option<std.sys.SocketAddr>, security: Option<tls.Context>, mut poll: std.sys.Poller, scope: command.Context) -> Operator
     needs { std.sys.Fs, std.sys.Poll, std.sys.Net, std.sys.Unix } fails { std.sys.IoError } {
     let svc = Operator { scope: scope.clone() }
     if path is .Some(name) {
@@ -128,17 +151,26 @@ priv fn open_operator(path: Option<str>, mut poll: std.sys.Poller, scope: comman
         errdefer std.sys.Net.close_quiet(move listener)
         std.sys.Net.set_nonblocking(listener, true)?
         std.sys.Poll.register_fd(mut poll, listener.borrow(), .{ raw: OPERATOR_LISTENER }, std.sys.Interest.of(.Readable))?
-        svc.fd = std.os.into_raw(move listener)
+        svc.local.fd = std.os.into_raw(move listener)
         svc.path = name.clone()
         svc.device = entry.dev
         svc.inode = entry.inode
     }
+    if remote is .Some(address) {
+        if security.is_none() { fail std.sys.io(.Invalid, "management listener") }
+        let listener = std.sys.Net.listen(address, .{})?
+        errdefer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        std.sys.Poll.register_fd(mut poll, listener.borrow(), .{ raw: OPERATOR_LISTENER }, std.sys.Interest.of(.Readable))?
+        svc.remote = .{ fd: std.os.into_raw(move listener), security }
+    }
     svc
 }
 
-priv fn close_operator(mut svc: Operator) needs { std.sys.Fs, std.sys.Net } {
-    if svc.fd < 0 { return }
-    for peer in svc.peers { std.sys.Net.close_quiet(move std.os.from_raw(peer.fd)) }
+priv fn close_operator(mut svc: Operator) needs { std.sys.Fs, std.sys.Net, tls.OpenSsl } {
+    for i in 0..svc.peers.len() { close_socket(svc.peers[i].fd, mut svc.peers[i].stream) }
+    if svc.remote.fd >= 0 { std.sys.Net.close_quiet(move std.os.from_raw(svc.remote.fd)) }
+    if svc.local.fd < 0 { return }
     // If cleanup cannot establish ownership, leave a stale socket for
     // the next start rather than unlinking a different instance's path.
     if (try lock_socket_dir(svc.path)) is .Ok(dir) {
@@ -149,15 +181,15 @@ priv fn close_operator(mut svc: Operator) needs { std.sys.Fs, std.sys.Net } {
             }
         }
     }
-    std.sys.Net.close_quiet(move std.os.from_raw(svc.fd))
+    std.sys.Net.close_quiet(move std.os.from_raw(svc.local.fd))
 }
 
 // A single bounded accept per iteration gives the SQL listener priority.
 // Keep the WAL descriptor and an additional cancellation slot available.
-priv fn accept_operator(mut svc: Operator, mut poll: std.sys.Poller)
-    needs { std.sys.Fs, std.sys.Poll, std.sys.Net, std.sys.Unix, std.sys.Clock }
+priv fn accept_operator(at: OperatorListener, mut peers: Vec<OperatorPeer>, mut poll: std.sys.Poller)
+    needs { std.sys.Fs, std.sys.Poll, std.sys.Net, std.sys.Unix, std.sys.Clock, tls.OpenSsl }
     fails { std.sys.IoError } {
-    let listener = std.os.from_raw(svc.fd)
+    let listener = std.os.from_raw(at.fd)
     let next = try std.sys.Net.accept_nonblocking(listener)
     let _ = std.os.into_raw(move listener)
     let .Ok(fd) = next else { return }
@@ -166,61 +198,82 @@ priv fn accept_operator(mut svc: Operator, mut poll: std.sys.Poller)
         defer std.sys.Fs.close_quiet(move reserved)
         has_spare()
     } else { false }
-    if !room || !(same_user(fd) ?? false) { std.sys.Net.close_quiet(move fd); return }
+    if !room || (at.security.is_none() && !(same_user(fd) ?? false)) { std.sys.Net.close_quiet(move fd); return }
+    let stream: Option<tls.Stream> = .None
+    if at.security is .Some(ctx) {
+        let .Ok(s) = try tls.Stream.accept(ctx) else { std.sys.Net.close_quiet(move fd); return }
+        stream = .Some(s)
+    }
     std.sys.Poll.register_fd(mut poll, fd.borrow(), .{ raw: 4294967297 }, std.sys.Interest.of(.Readable))?
-    svc.peers.push(.{ fd: std.os.into_raw(move fd), input: std.bytes.Bytes.new(),
-        output: std.bytes.Bytes.new(), until: std.sys.Clock.now() + 30000000000 })
+    peers.push(.{ decoder: httpwire.RequestDecoder.new(at.security.is_some()), fd: std.os.into_raw(move fd),
+        input: std.bytes.Bytes.new(), output: std.bytes.Bytes.new(), until: std.sys.Clock.now() + 30000000000, stream })
+}
+
+// A handshake alternates directions before the request arrives. Watching
+// for the wrong one would either spin or sleep through the next message.
+priv fn watch_peer(mut peer: OperatorPeer, mut poll: std.sys.Poller) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let writing = sending(peer.output, peer.stream)
+    if writing == peer.writing { return }
+    std.sys.Poll.modify(mut poll, peer.fd, .{ raw: 4294967297 }, std.sys.Interest.of(if writing { .Writable } else { .Readable }))?
+    peer.writing = writing
 }
 
 priv fn service_peer(mut peer: OperatorPeer, mut diffs: Vec<DiffScan>, mut history: Vec<HistoryScan>, mut lists: Vec<ListScan>, scope: command.Context, mut e: transactions.Engine,
-    mut poll: std.sys.Poller) -> bool needs { std.sys.Env, executor.Pglz, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Fs, commit.Events, httpwire.Http, std.sys.Random }
+    mut poll: std.sys.Poller) -> bool needs { std.sys.Env, executor.Pglz, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Fs, commit.Events, httpwire.Http, std.sys.Random, tls.OpenSsl }
     fails { branches.Error, commit.Error, std.sys.IoError } {
     if std.sys.Clock.now() >= peer.until { return false }
-    let writing = peer.output.len() != 0
-    let fd = std.os.from_raw(peer.fd)
-    let n = try {
-        if writing { std.sys.Net.send_from(fd, peer.output, 0)? }
-        else { std.sys.Net.recv_upto(fd, mut peer.input, 65536)? }
-    } catch { err => { let _ = std.os.into_raw(move fd); return transient(err) } }
-    let _ = std.os.into_raw(move fd)
-    if n == 0 { return false }
-    if writing { peer.output.consume(n); return peer.output.len() != 0 }
+    let replying = peer.output.len() != 0
+    let writing = sending(peer.output, peer.stream)
+    if !transfer_bytes(peer.fd, mut peer.stream, mut peer.input, mut peer.output, writing) { return false }
+    if writing {
+        watch_peer(mut peer, mut poll)?
+        return !replying || peer.output.len() != 0
+    }
     let now = (std.sys.Clock.wall().ns / 1000000000).to_u64()
     let result = match try peer.decoder.receive(peer.input.view_of()) {
-        .Ok(.None) => return true,
+        .Ok(.None) => { watch_peer(mut peer, mut poll)?; return true },
+        // Only the local socket identifies an operator without a token.
+        .Ok(.Some(req)) if peer.stream.is_some() && req.authorization.is_none() => unauthorized(control.supplied_id(req.body)),
         .Ok(.Some(req)) => management(mut e, mut diffs, mut history, mut lists, now, scope, req)?,
         .Err(.Invalid) => control.failure(400, "invalid", .None, "fix_request"),
         .Err(.TooLarge) => control.failure(413, "too_large", .None, "fix_request"),
     }
     let .Ok(output) = try httpwire.encode_response(.{ status: result.status, body: result.body }) else { return false }
     peer.output = output
-    std.sys.Poll.modify(mut poll, peer.fd, .{ raw: 4294967297 }, std.sys.Interest.of(.Writable))?
+    watch_peer(mut peer, mut poll)?
     true
 }
 
+priv fn peer_count(peers: Vec<OperatorPeer>, remote: bool) -> u64 {
+    let n = 0u64
+    for peer in peers { if peer.stream.is_some() == remote { n += 1 } }
+    n
+}
+
 priv fn service_operator(mut svc: Operator, mut poll: std.sys.Poller, mut e: transactions.Engine)
-    needs { std.sys.Env, executor.Pglz, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Unix, httpwire.Http, commit.Events, std.sys.Random }
+    needs { std.sys.Env, executor.Pglz, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Unix, httpwire.Http, commit.Events, std.sys.Random, tls.OpenSsl }
     fails { branches.Error, commit.Error, std.sys.IoError } {
-    if svc.fd < 0 { return }
+    if svc.local.fd < 0 && svc.remote.fd < 0 { return }
     expire_diffs(mut e, mut svc.diffs, std.sys.Clock.now())?
-    let was_full = svc.peers.len() >= MAX_OPERATOR_PEERS
-    if !was_full { accept_operator(mut svc, mut poll)? }
+    let before = [peer_count(svc.peers, false), peer_count(svc.peers, true)]
+    if svc.local.fd >= 0 && before[0] < MAX_OPERATOR_PEERS { accept_operator(svc.local, mut svc.peers, mut poll)? }
+    if svc.remote.fd >= 0 && before[1] < MAX_OPERATOR_PEERS { accept_operator(svc.remote, mut svc.peers, mut poll)? }
     let i = svc.peers.len()
     while i != 0 {
         i -= 1
         if service_peer(mut svc.peers[i], mut svc.diffs, mut svc.history, mut svc.lists, svc.scope, mut e, mut poll)? { continue }
-        let fd = svc.peers[i].fd
-        std.sys.Poll.deregister(mut poll, fd) ?? ()
-        std.sys.Net.close_quiet(move std.os.from_raw(fd))
+        std.sys.Poll.deregister(mut poll, svc.peers[i].fd) ?? ()
+        close_socket(svc.peers[i].fd, mut svc.peers[i].stream)
         let _ = svc.peers.swap_remove(i) ?? fail std.sys.io(.Invalid, "operator peer")
     }
-    // A queued connection keeps the listener readable until accepted.
-    // Only change the watch if capacity changed across the whole turn.
-    let full = svc.peers.len() >= MAX_OPERATOR_PEERS
-    if full == was_full { return }
-    if full {
-        std.sys.Poll.deregister(mut poll, svc.fd)?
-    } else {
-        std.sys.Poll.register(mut poll, svc.fd, .{ raw: OPERATOR_LISTENER }, std.sys.Interest.of(.Readable))?
+    // A queued connection keeps its listener readable until accepted.
+    // Only change a watch if capacity changed across the whole turn.
+    for remote in [false, true] {
+        let fd = if remote { svc.remote.fd } else { svc.local.fd }
+        let was_full = before[if remote { 1 } else { 0 }] >= MAX_OPERATOR_PEERS
+        let full = peer_count(svc.peers, remote) >= MAX_OPERATOR_PEERS
+        if fd < 0 || full == was_full { continue }
+        if full { std.sys.Poll.deregister(mut poll, fd)? }
+        else { std.sys.Poll.register(mut poll, fd, .{ raw: OPERATOR_LISTENER }, std.sys.Interest.of(.Readable))? }
     }
 }
