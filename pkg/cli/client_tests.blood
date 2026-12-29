@@ -332,3 +332,71 @@ test "command replays a lost nested create by both returned IDs without a journa
         }
     }
 }
+
+priv layer LoseCreationReply: Transport needs { Transport } {
+    fn send(req: Request) -> Reply {
+        let reply = Transport.send(req)
+        if req.method != "POST" { return reply }
+        assert req.path == "$BASE/branches" && reply.status == 201
+        .{ status: 0, body: "" }
+    }
+}
+
+@tag("live")
+test "command replays a committed nested create by the returned IDs with either journal after name reuse" {
+    provide { std.sys.Host, commit.Silent } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = tmp.join("db")?
+        let dir = tmp.join("journal")?
+        let clean = tmp.join("empty")?
+        std.sys.Fs.make_dir_all(db)?
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+        std.sys.Fs.create_dir_mode(clean, 0o700)?
+        let store = branches.Database.open(db, .Create, .{ bytes: [2; 16] })?
+        branches.Database.close(move store)
+        provide { Api(db, dir, .Normal) } {
+            for name in ["A", "source"] {
+                assert run(dir, parse(["branch", "create", name.clone(), "--from", "main"])?).status == 201
+            }
+        }
+        let lost = provide { Api(db, dir, .Normal), LoseCreationReply } {
+            run(dir, parse(["branch", "create", "A/trial", "--from", "source"])?)
+        }
+        assert lost.status == 503
+        let body = std.json.Value.parse(lost.body)?
+        let .Some(key) = body.get("request_id")?.as_str() else { fail Error.Invalid }
+        let .Some(source) = body.get("target_id")?.as_u64() else { fail Error.Invalid }
+        let .Some(parent) = body.get("parent_id")?.as_u64() else { fail Error.Invalid }
+        assert source == 2 && parent == 1
+        provide { Api(db, dir, .Normal) } {
+            let show = parse(["request", "show", key.clone()])?
+            let original = run(dir, show)
+            assert original.status == 201 && std.json.Value.parse(original.body)?.get("id")?.as_u64() == .Some(3)
+            for name in ["A", "source"] {
+                assert run(dir, parse(["branch", "drop", name.clone()])?).status == 200
+                assert run(dir, parse(["branch", "create", name.clone(), "--from", "main"])?).status == 201
+            }
+            let named = parse(["branch", "create", "A/trial", "--from", "source", "--request-id", key.clone()])?
+            let retry = parse(["branch", "create", "trial", "--parent-id", "$parent", "--from", "id:$source", "--request-id", key.clone()])?
+            assert run(dir, named).body == original.body
+            assert run(clean, named).status == 409
+            assert run(clean, retry).body == original.body
+            assert run(clean, named).status == 409
+            for changed in [
+                parse(["branch", "create", "B/trial", "--from", "source", "--request-id", key.clone()])?,
+                parse(["branch", "create", "A/trial", "--from", "other", "--request-id", key.clone()])?,
+                parse(["branch", "create", "trial", "--parent-id", "2", "--from", "id:2", "--request-id", key.clone()])?,
+                parse(["branch", "create", "trial", "--parent-id", "1", "--from", "id:1", "--request-id", key.clone()])?,
+                parse(["branch", "create", "other", "--parent-id", "1", "--from", "id:2", "--request-id", key.clone()])?,
+                parse(["branch", "create", "trial", "--parent-id", "1", "--from", "id:2", "--ttl", "10", "--request-id", key.clone()])?,
+            ] {
+                assert refusal(dir, owner(), changed, .None)? == .Some(.Conflict)
+            }
+            let replay = run(dir, retry)
+            assert replay.status == 201 && replay.body == original.body
+            assert run(dir, named).body == original.body
+            assert run(dir, show).body == original.body
+        }
+    }
+}
