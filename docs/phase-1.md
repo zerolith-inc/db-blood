@@ -306,6 +306,28 @@ For the local KV store, we generate operations with TLA+, run them in Blood and 
 
 The [default executable](../main.blood) checks the value of one key as seen from a forked child. A separate [KV test executable](../kvcheck.blood) exercises real persistence and recovery. The [local KV tests](local-kv.md) verify that the storage destination stays fixed even if the parent directory is swapped, the store rejects WAL shared through hard links and committed history survives another crash immediately after recovery. You can build and test the default package without Cargo. Independent Rust comparisons run in a dedicated environment. See [verification methods and coverage](verification-tools.md) for the guarantees each test provides. A test cannot count as passing until the relevant implementation exists and the test has run.
 
+## Standalone storage identity
+
+Start with a private, empty store. A local server records one 128-bit database
+ID in `identity.v2` (ZID2) and opens `db.v2`. Checkpoint manifests (ZJM3),
+durable heads (ZHD2) and WAL frames (ZWL2) bind replay to this database.
+A checkpoint also records a digest of its predecessor, committed WAL prefix
+and ordered blocks so converging data cannot erase a difference in history.
+Before staging a checkpoint, the writer verifies the selected manifest, runs,
+head and complete WAL. It rechecks both generations and the selected manifest
+before publication and cleanup. A mismatch stops the switch and leaves the
+previous WAL available for repair. Recovery rechecks the selected generation
+before removing old files.
+The CLI journal scopes its ZCJ2 key by database, principal and request ID.
+Each record starts with ZCR2 and four reserved zero bytes, followed by the
+key and numeric target ID. This keeps all target IDs distinct from the type
+tags used by WAL and checkpoint files.
+
+Stores and journals from the tenant-based pre-release must remain separate.
+Opening an old or mixed store fails. There is no in-place upgrade. Keep the
+original files and names intact. A fresh installation needs a new empty
+directory. The same rule applies to the destination of a cold restore.
+
 **Later work** includes automatic merges, schema conflict resolution, graphs, combined vector and full-text search, typed SDKs, a managed service and horizontal sharding of a single database. Phase 1 also makes no compatibility guarantees for PostgreSQL physical files, the WAL binary format or C extensions.
 
 [Phase 1 acceptance criteria and test procedures](../.ael/phase1.k) · [Verification environment](../README.md)

@@ -84,7 +84,7 @@ ael.Operation(ref.component("storage"), "rewrite") {
 }
 
 impl.Bind(ref.component("storage")) {
-    owns = [impl.glob("pkg/storage/**"), impl.glob("pkg/keys/**"), impl.glob("pkg/wal/**"), impl.glob("pkg/types/kv.blood")]
+    owns = [impl.glob("pkg/storage/**"), impl.glob("pkg/keys/**"), impl.glob("pkg/wal/**"), impl.glob("pkg/types/kv.blood"), impl.glob("pkg/types/durable.blood")]
 }
 
 impl.Bind(ref.invariant("layout_independence")) {

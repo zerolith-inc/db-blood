@@ -102,22 +102,22 @@ def lifecycle(db, cases):
     for action, expected in cases.items():
         if action == "fork":
             # The unflushed parent shares its log. Neither a copy nor a checkpoint.
-            size = (db / "log-0/wal").stat().st_size
+            size = (db / "log2-0/wal.v2").stat().st_size
         if action == "collect":
-            assert b"obsolete" in (db / "log-0/wal").read_bytes()
+            assert b"obsolete" in (db / "log2-0/wal.v2").read_bytes()
         invoke(db, action, expected)
         invoke(db, "inspect", expected)
         if action == "fork":
-            tail = (db / "log-0/wal").read_bytes()[size:]
-            assert tail and b"base" not in tail and b"keep" not in tail and not list(db.glob("run-*"))
+            tail = (db / "log2-0/wal.v2").read_bytes()[size:]
+            assert tail and b"base" not in tail and b"keep" not in tail and not list(db.glob("run2-*"))
         if action == "collect":
-            parent = db / "run-1-1"
+            parent = db / "run2-1-1"
             assert b"base" in parent.read_bytes()
             stat = parent.stat()
             assert not any(b"obsolete" in p.read_bytes() for p in db.rglob("*") if p.is_file())
     assert parent.stat().st_ino == stat.st_ino and parent.stat().st_mtime_ns == stat.st_mtime_ns
     invoke(db, "inspect", cases["collect-again"])
-    for file in (db / "current", parent, db / "log-2/head", db / "log-2/wal"):
+    for file in (db / "current.v3", parent, db / "log2-2/head.v2", db / "log2-2/wal.v2"):
         data = file.read_bytes()
         file.unlink()
         invoke(db, "inspect")
@@ -145,8 +145,8 @@ def mixed_history(root, cases):
                            stdout=subprocess.DEVNULL, timeout=10)
     invoke(a, "edit", cases["edit"])
     subprocess.run([sys.argv[1], b, "release", "-"], check=True, stdout=subprocess.DEVNULL, timeout=10)
-    assert (a / "current").read_bytes() != (b / "current").read_bytes()
-    for name in ("log-1/head", "log-1/wal"):
+    assert (a / "current.v3").read_bytes() != (b / "current.v3").read_bytes()
+    for name in ("log2-1/head.v2", "log2-1/wal.v2"):
         (a / name).write_bytes((b / name).read_bytes())
     before = {p: p.read_bytes() for p in a.rglob("*") if p.is_file()}
     invoke(a, "inspect")
@@ -157,9 +157,9 @@ def crashes(db, cases, stop):
     db.mkdir()
     for action, expected in cases.items():
         if action == "collect":
-            before = (db / "current").read_bytes()
+            before = (db / "current.v3").read_bytes()
             interrupt(db, action, stop)
-            compare(stop, (db / "current").read_bytes() == before, stop == "sealed")
+            compare(stop, (db / "current.v3").read_bytes() == before, stop == "sealed")
             for _ in range(2):
                 invoke(db, "inspect", expected)
             if stop == "sealed":

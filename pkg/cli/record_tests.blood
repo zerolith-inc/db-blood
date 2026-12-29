@@ -1,0 +1,224 @@
+namespace command
+
+@tag("live")
+test "an old WAL with a journal tag in its tenant blocks replay and publication under either name" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let cmd = parse(["branch", "drop", "id:7", "--request-id", "r"])?
+        let fresh = parse(["branch", "drop", "id:7", "--request-id", "new"])?
+        assert prepare(root, owner(), cmd, .None)? is .Ready(_)
+        let file = tmp.join(std.sys.Fs.list(root)?[0].name)?
+        let clean = std.sys.Fs.read(file)?
+
+        // First complete frame of legacy_stores.json. Vary the tenant
+        // prefix and reseal both the header and the commit marker.
+        let frame = std.text.from_hex("5a574c310100000001010101010101010101010101010101020202020202020202020202020202020000000000000000ed431854000000000100000000000000000000008f00000000ca089700000000330000005a424531010000000000000099c3326b0000000001000000000000000001000000020000000800000001080000000000000002434d4954eee01ce6")?
+        for i in 0..4 { frame[8 + i] = std.bytes.of_str("ZCJ2")[i] }
+        // The next eight tenant bytes also fit a partially written database field.
+        frame.put_u64_le(12, 512)
+        let header = std.hash.crc32c(frame[..72])
+        frame.put_u32_le(72, header)
+        let end = frame.len() - 4
+        let crc = std.hash.crc32c_from(header, frame[76..end])
+        frame.put_u32_le(end, crc)
+
+        // A real command may use the same eight bytes as its numeric ID.
+        let other = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move other)
+        let id = std.bytes.load_u64_le(frame, 0)
+        let second = parse(["branch", "drop", "id:$id", "--request-id", "other"])?
+        assert prepare(other.path(), owner(), second, .None)? is .Ready(_)
+        let name = std.sys.Fs.list(other.path())?[0].name
+        let data = std.sys.Fs.read(other.join(name)?)?
+        for leaf in [name.clone(), ".$name.blood-tmp-7-8"] {
+            let path = tmp.join(leaf)?
+            std.sys.Fs.write(path, data)?
+            assert prepare(root, owner(), cmd, .None)? is .Ready(_)
+            std.sys.Fs.write(path, frame)?
+            for request in [fresh.clone(), cmd.clone()] {
+                assert refusal(root, owner(), request, .None)? == .Some(.Corrupt)
+                assert std.sys.Fs.list(root)?.len() == 2
+                assert std.sys.Fs.read(file)? == clean && std.sys.Fs.read(path)? == frame
+            }
+            std.sys.Fs.remove(path)?
+        }
+    }
+}
+
+@tag("live")
+test "only staged journal keys may be incomplete and complete keys must name their own file" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let cmd = parse(["branch", "drop", "id:7", "--request-id", "r"])?
+        assert prepare(root, owner(), cmd, .None)? is .Ready(_)
+        let other = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move other)
+        let who = Context { database: "db", principal: "worker" }
+        assert prepare(other.path(), who, cmd, .None)? is .Ready(_)
+        let name = std.sys.Fs.list(other.path())?[0].name
+        let data = std.sys.Fs.read(other.join(name)?)?
+        let path = tmp.join(name)?
+        let staged = tmp.join(".$name.blood-tmp-7-8")?
+        for end in 0..=data.len() {
+            std.sys.Fs.write(staged, data.slice(0, end))?
+            assert prepare(root, owner(), cmd, .None)? is .Ready(_)
+        }
+        std.sys.Fs.remove(staged)?
+        for end in [12u64, 21, 29, 45, 46] {
+            std.sys.Fs.write(path, data.slice(0, end))?
+            assert refusal(root, owner(), cmd, .None)? == .Some(.Corrupt)
+        }
+        std.sys.Fs.remove(path)?
+        let digest = std.text.repeat("a", 64)
+        let moved = tmp.join("zcj2-$digest")?
+        std.sys.Fs.write(moved, data)?
+        assert refusal(root, owner(), cmd, .None)? == .Some(.Corrupt)
+        assert std.sys.Fs.read(moved)? == data
+        std.sys.Fs.remove(moved)?
+        // The public API accepts context strings spanning multiple read buffers.
+        let long = Context { database: std.text.repeat("a", 8193), principal: "worker" }
+        assert prepare(root, long, cmd, .None)? is .Ready(_)
+        assert prepare(root, owner(), cmd, .None)? is .Ready(_)
+    }
+}
+
+@tag("live")
+test "journal admission rejects a legacy frame even with a complete matching CLI key" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let cmd = parse(["branch", "drop", "id:7", "--request-id", "r"])?
+        assert prepare(root, owner(), cmd, .None)? is .Ready(_)
+        let other = Context { database: "d", principal: "p" }
+        let key = journal_key(other, "r")
+        let frame = std.text.from_hex("5a574c310100000001010101010101010101010101010101020202020202020202020202020202020000000000000000ed431854000000000100000000000000000000008f00000000ca089700000000330000005a424531010000000000000099c3326b0000000001000000000000000001000000020000000800000001080000000000000002434d4954eee01ce6")?
+        assert key.len() == 31
+        for i in 0..key.len() { frame[8 + i] = key.view_of()[i] }
+        let header = std.hash.crc32c(frame[..72])
+        frame.put_u32_le(72, header)
+        let end = frame.len() - 4
+        let crc = std.hash.crc32c_from(header, frame[76..end])
+        frame.put_u32_le(end, crc)
+        let name = "zcj2-${std.enc.hex_str(std.hash.blake3(key.view_of()))}"
+        for leaf in [name.clone(), ".$name.blood-tmp-7-8"] {
+            let path = tmp.join(leaf)?
+            std.sys.Fs.write(path, frame)?
+            assert refusal(root, owner(), cmd, .None)? == .Some(.Corrupt)
+            let fresh = parse(["branch", "drop", "id:7", "--request-id", "new"])?
+            assert refusal(root, owner(), fresh, .None)? == .Some(.Corrupt)
+            assert std.sys.Fs.list(root)?.len() == 2 && std.sys.Fs.read(path)? == frame
+            std.sys.Fs.remove(path)?
+        }
+    }
+}
+
+@tag("live")
+test "journal admission distinguishes a sealed one-run manifest from a scoped key" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let cmd = parse(["branch", "drop", "id:7", "--request-id", "r"])?
+        assert prepare(root, owner(), cmd, .None)? is .Ready(_)
+        let key = journal_key(.{ database: "d", principal: "p" }, "r")
+        // The last three bytes of the key overlap the low generation bytes.
+        let data = std.bytes.Bytes.new()
+        data.push_str("ZJM2")
+        data.push_u32_le(1)
+        data.push_bytes(key.view_of())
+        assert data.len() == 39
+        data.push_bytes([0; 5])
+        data.push_u64_le(1)
+        data.push_bytes([1; 32])
+        data.push_u64_le(1)
+        data.push_u64_le(7)
+        data.push_u64_le(8)
+        data.push_u32_le(std.hash.crc32c([7, 0, 0, 0, 0, 0, 0, 0]))
+        let checksum = std.hash.crc32c(data.view_of())
+        data.push_u32_le(checksum)
+        assert data.len() == 116
+        let manifest = data.into_vec()
+        let name = "zcj2-${std.enc.hex_str(std.hash.blake3(key.view_of()))}"
+        for leaf in [name.clone(), ".$name.blood-tmp-7-8"] {
+            let path = tmp.join(leaf)?
+            if leaf != name {
+                let torn = manifest.slice(0, manifest.len() - 1)
+                std.sys.Fs.write(path, torn)?
+                assert refusal(root, owner(), cmd, .None)? == .Some(.Corrupt)
+                assert std.sys.Fs.read(path)? == torn
+            }
+            std.sys.Fs.write(path, manifest)?
+            assert refusal(root, owner(), cmd, .None)? == .Some(.Corrupt)
+            let fresh = parse(["branch", "drop", "id:7", "--request-id", "new"])?
+            assert refusal(root, owner(), fresh, .None)? == .Some(.Corrupt)
+            assert std.sys.Fs.list(root)?.len() == 2 && std.sys.Fs.read(path)? == manifest
+            std.sys.Fs.remove(path)?
+        }
+    }
+}
+
+@tag("live")
+test "a numeric target with manifest magic and matching file length remains replayable" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let id = std.bytes.load_u32_le(std.bytes.of_str("ZJM2"), 0)
+        let cmd = parse(["branch", "drop", "id:$id", "--request-id", "r"])?
+        for n in 1..=28 {
+            let context = Context { database: "d", principal: std.text.repeat("a", n) }
+            assert prepare(root, context, cmd, .None)? is .Ready(_)
+            let file = tmp.join(std.sys.Fs.list(root)?[0].name)?
+            let len = std.sys.Fs.lstat(file)?.len
+            if len >= 88 && (len - 88) % 28 == 0 {
+                assert prepare(root, context, cmd, .None)? is .Ready(_)
+                return
+            }
+            std.sys.Fs.remove(file)?
+        }
+        assert false
+    }
+}
+
+@tag("live")
+test "journal admission never treats a numeric target as a current manifest with two runs" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let context = Context { database: "postgres", principal: "me" }
+        let cmd = parse(["branch", "drop", "id:860703322", "--request-id", "abc123"])?
+        let fresh = parse(["branch", "drop", "id:7", "--request-id", "fresh"])?
+        let .Ready(first) = prepare(root, context, cmd, .None)? else { fail Error.Invalid }
+        let saved = tmp.join(std.sys.Fs.list(root)?[0].name)?
+        let data = std.sys.Fs.read(saved)?
+        let .Ready(again) = prepare(root, context, cmd, .None)? else { fail Error.Invalid }
+        assert again.id == 860703322 && again.request.body == first.request.body
+        assert prepare(root, context, fresh, .None)? is .Ready(_)
+        assert std.sys.Fs.read(saved)? == data
+    }
+}
+
+@tag("live")
+test "replay detects a changed resolved ID with the original record header and key" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let cmd = parse(["branch", "drop", "id:7", "--request-id", "r"])?
+        assert prepare(root, owner(), cmd, .None)? is .Ready(_)
+        let path = tmp.join(std.sys.Fs.list(root)?[0].name)?
+        let bytes = std.sys.Fs.read(path)?
+        let at = 12u64 + 8 + "d".len() + 8 + "agent".len() + 8 + "r".len()
+        assert std.bytes.load_u64_le(bytes, at) == 7
+        bytes[at] = 6
+        std.sys.Fs.write(path, bytes)?
+        assert refusal(root, owner(), cmd, .None)? == .Some(.Corrupt)
+        assert std.sys.Fs.read(path)? == bytes
+    }
+}

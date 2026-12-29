@@ -53,7 +53,7 @@ RULES = [
     ("CommandReplay", 'IF matches THEN "ready" ELSE "refused"', 'IF matches THEN "ready" ELSE IF disk = Empty THEN "resolved" ELSE "refused"', "ByName"),
     ("CommandReplay", 'ELSE "unknown"\n    /\\ UNCHANGED', 'ELSE "resolved"\n    /\\ UNCHANGED', "Outcome"),
     ("CommandReplay", 'Send ==\n    /\\ phase = "ready"', 'Send ==\n    /\\ phase = "ready" /\\ owner = "A"', "CanSend"),
-    ("CommandReplay", "saved.tenant = cmd.tenant", "TRUE", "ByName"),
+    ("CommandReplay", 'cmd.format = "ZCJ2"', "TRUE", "ByName"),
     ("CommandReplay", "saved.principal = cmd.principal", "TRUE", "ByName"),
     ("CommandReplay", "saved.name = cmd.name", "TRUE", "ByName"),
     ("CommandReplay", "disk' = draft", "disk' = [draft EXCEPT !.cmd.args = \"drop\"]", "Journal"),
