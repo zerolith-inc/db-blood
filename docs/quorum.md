@@ -164,7 +164,7 @@ For publication, the peer syncs the chosen position to its WAL before returning 
 
 Once the reply matches, the peer has already consumed the rendezvous. Failure to remove a replacement at that path leaves the result intact. With A published and B synchronized, the process test requires AB for publication and A for a fresh read, both with and without the cleanup fault. Replaying that reply on a new challenge fails. The confirmed prefix remains readable across restart.
 
-This mechanism assumes trusted IPC on one host. An asynchronous request alone cannot tell the receiver whether the sender still waits or has stopped. Local directories share physical failure modes. Partitions across independent hosts, SQL visibility and responses, peer authentication, S3, physical disk faults, competing candidates and repeated elections require separate safety and progress checks.
+This mechanism assumes trusted IPC on one host. An asynchronous request alone cannot tell the receiver whether the sender still waits or has stopped. Local directories share physical failure modes. Partitions across independent hosts, peer authentication, S3, physical disk faults, competing candidates and repeated elections require separate safety and progress checks.
 
 ### SQL through a direct majority
 
@@ -182,4 +182,18 @@ The [native tests](../replicated_sql_tests.blood) commit a table and row togethe
 
 A separate schedule closes the engine after a two-row COMMIT and a private third insert. Member 2 starts empty. After election with 3 and again after reopening the same pair, a new SQL session reads exactly the first two rows. Another schedule keeps the old engine open while 2 and 3 acknowledge a new value. The old reader must fail before the old writer tries to commit and again after the commit fails.
 
-These checks run in one process. The API holds full histories in memory and rejects replicated checkpoints. SQL over a process transport, host partitions, S3 integration and a deployable `ha_s3` configuration remain open.
+### SQL across three local WAL processes
+
+`branches.Database.remote(move leader, peer, epoch)` owns one replica. The caller keeps the two descriptors of the [trusted peer pipe](../pkg/replication/pipe.blood) open and serializes requests through the entire operation. The same serialized probe and decision protocol serves both SQL and raw WAL operations. Each probe reads 16 fresh bytes from the Linux random device. No other process writes a member's directory.
+
+The candidate promises its ballot and asks its peer to do the same. It replays the selected history inside `adopt_checked` before installation, synchronization or publication. A new `transactions.Engine` can serve sessions only after the pair publishes that history. Each journal edit requires a local proposal, a follower vote and a completed publication. Any failure after the proposal can leave an entry eligible for recovery. The SQL caller receives an unknown outcome and the engine fences further reads and edits until reopen.
+
+A timed live admission requires a fresh peer decision. Untimed head lookups cannot perform that exchange and fail. A failed exchange invalidates previously issued live accesses, including after reconnection. An existing reader keeps its immutable cut and can release it. Request a new live admission before starting another operation. Each SQL session retains its transaction state across messages.
+
+Run `nix develop -c tools/verify quorum` for the [SQL relay](../formal/quorum_sql.py) and the raw WAL schedules. The relay sends SQL to the leader and forwards protocol messages to a separate voter. It checks the actual command tags, rows and publication positions. On failure it saves the schedule and pipe traffic in `target/evidence/quorum-sql-failure.json`.
+
+* Commit two rows on 1 and 3, roll back another insert and fork. Submit the child edit and either deliver the reply, cut the request after synchronization or lose the deciding member's completed reply. The last two cases require an unknown outcome with no completion and a read fence across restart.
+* In the successful case, leave a private insert on 1. Reopen 3, promote empty 2 with 3, then change the parent. Refuse fresh SQL and the staged commit on isolated 1. Isolate 2 and refuse both SQL reads and edits. Reopen 2 with each voter and compare both branches and the recovered WAL.
+* Select a malformed tentative journal event from either the incumbent or its peer. Reject it before copying. Rejoin the losing member, disconnect during a live admission and distinguish the revoked access from a registered reader.
+
+These runs use the executor directly in local processes. They hold full histories in memory and reject replicated checkpoints. They do not exercise a resident PostgreSQL listener in HA mode, independent hosts or S3 integration.
