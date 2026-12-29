@@ -226,7 +226,11 @@ Use a distinct address and directory for member 2. The `member ID PORT` line mea
 
 On the SQL host, supply `std.sys.Net`, `std.sys.Poll`, `std.sys.Clock`, `std.sys.Random` and `std.sys.Fs` at the entry point. Wire `replication.Tcp` over the commit event provider, for example `provide { commit.Silent, replication.Tcp }`. To elect member 1 with member 3, open member 1's local replica, construct `replication.Peer.tcp(address, 3)?` with member 3's socket address and call `branches.Database.remote(move leader, peer, epoch)?`. The peer owns no persistent descriptor. The existing SQL engine receives the recovered database only after both voters have published the selected history.
 
-Each exchange uses a new TCP connection with a three-second connect timeout and a five-second network deadline. A voter serializes calls, checking the destination ID before dispatch. Before a fresh read or publication it checks the ballot and history, sends a fresh random challenge and a digest of the exact request, then waits on the same connection for the leader to confirm both. The leader checks the digest against its outstanding request. No directory or lock is shared between processes.
+Each exchange uses a new TCP connection with a three-second connect timeout and a five-second window for control messages. A bulk transfer gets a fresh five-second window for every 256 KiB transferred. Waiting for the voter to verify and sync large appends or rotate a member image during election allows an extra second per 8 MB, up to 60 extra seconds.
+
+Members compare the entry count and SHA-256 of the ordered entry digests. They rebuild these digests from the verified WAL on open and image replacement. Reads exchange only summaries. A normal append sends the suffix after the published boundary as base64 entries. During election the voter returns its missing suffix when the candidate proves a matching prefix, or its full history when that comparison fails. The candidate checks the selected history and sends the voter only the entries after their common prefix. All TCP peers must use the same protocol version.
+
+A voter serializes calls, checking the destination ID before dispatch. Before a fresh read or publication it checks the ballot and history, sends a fresh random challenge and a digest of the exact request, then waits on the same connection for the leader to confirm both. The leader checks the digest against its outstanding request. No directory or lock is shared between processes.
 
 [TcpDecision](../formal/TcpDecision.tla) starts with A published and AB synced on 1 and 3. It covers one request (read A or publish AB), at most one message fault and one election of 2 with a restarted member. The old exchange has three distinct ordering requirements.
 
@@ -242,7 +246,7 @@ For the two-row COMMIT, the driver records the agreed entries and inspects each 
 
 The driver writes client exchanges, intercepted packets, fault order and recovered positions to `target/evidence/quorum-tcp.json`. On failure it retains prior schedules and the interrupted exchange in `quorum-tcp-failure.json` alongside the member directories in `quorum-tcp-wal/`. A single ten-second deadline covers each startup line or intercepted exchange through its last newline. Partial lines remain in the failure trace.
 
-These tests cover process loss on one machine. Full-history messages, operator-directed promotion, a single active voter connection per request and the absence of replicated checkpoints limit this deployment. Multi-host partitions and power loss require separate tests.
+These tests cover process loss on one machine. Operator-directed promotion, in-memory catch-up, one request at a time on each voter and the absence of replicated checkpoints limit this deployment. Multi-host partitions and power loss require separate tests.
 
 ### Replicated SQL server
 
@@ -305,7 +309,7 @@ zerolith leader recover /var/lib/zerolith/wal2 "$DATABASE_ID" 2 2 3 10.0.0.3:743
   --profile ha_s3 --s3-port 9000 --bucket zdb
 ```
 
-Creation checks the bucket and claims the empty WAL object. On restart the
+Creation opens the local member before claiming the empty WAL object. If the directory is missing, create it and retry. After local initialization use `recover` to reopen the member. On restart the
 leader recovers from a majority even while the endpoint is offline. Each
 archive job captures the published application entries under a fresh vote.
 The worker encodes them into the same generation-zero journal on every

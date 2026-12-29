@@ -10,6 +10,9 @@ pub fn Peer.tcp(address: std.sys.SocketAddr, target: u8) -> Peer
 }
 
 priv const WINDOW_NS: u64 = 5000000000
+// A bulk transfer earns another window per 256 KiB of progress. A
+// trickle cannot extend the deadline for a control message or an echo.
+priv const PROGRESS: u64 = 262144
 priv fn offline() -> std.sys.IoError { .{ kind: .Invalid, path: "peer" } }
 
 priv fn wait_socket(fd: std.os.Fd, interest: std.sys.Interest, until: u64)
@@ -31,12 +34,16 @@ priv fn send_line(fd: std.os.Fd, text: str, until: u64)
     bytes.push_str(text)
     bytes.push_str("\n")
     let offset = 0u64
+    let deadline = until
     while offset < bytes.len() {
-        if std.sys.Clock.now() >= until { fail offline() }
+        if std.sys.Clock.now() >= deadline { fail offline() }
         match try std.sys.Net.send_from(fd, bytes, offset) {
             .Ok(0) => fail offline(),
-            .Ok(n) => offset += n,
-            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => wait_socket(fd, std.sys.Interest.of(.Writable), until)?,
+            .Ok(n) => {
+                if (offset + n) / PROGRESS > offset / PROGRESS { deadline = std.sys.Clock.now() + WINDOW_NS }
+                offset += n
+            },
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => wait_socket(fd, std.sys.Interest.of(.Writable), deadline)?,
             .Err(err) => fail err,
         }
     }
@@ -45,17 +52,19 @@ priv fn send_line(fd: std.os.Fd, text: str, until: u64)
 priv fn receive_line(fd: std.os.Fd, until: u64) -> str
     needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     let bytes = std.bytes.Bytes.new()
+    let deadline = until
     loop {
-        if std.sys.Clock.now() >= until { fail offline() }
+        if std.sys.Clock.now() >= deadline { fail offline() }
         match try std.sys.Net.recv_upto(fd, mut bytes, 65536) {
             .Ok(0) => fail offline(),
-            .Ok(_) => {
+            .Ok(n) => {
+                if bytes.len() / PROGRESS > (bytes.len() - n) / PROGRESS { deadline = std.sys.Clock.now() + WINDOW_NS }
                 if bytes.view_of()[bytes.len() - 1] == 10 {
                     let .Ok(line) = try bytes.to_str() else { fail offline() }
                     return line.trim()
                 }
             },
-            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => wait_socket(fd, std.sys.Interest.of(.Readable), until)?,
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => wait_socket(fd, std.sys.Interest.of(.Readable), deadline)?,
             .Err(err) => fail err,
         }
     }
@@ -70,12 +79,16 @@ priv fn fingerprint(line: str) -> str {
 pub layer Tcp: commit.Events needs { commit.Events, std.sys.Clock, std.sys.Net, std.sys.Poll } {
     fn reached(stage: str) fails { std.sys.IoError } { commit.Events.reached(stage)? }
 
-    fn exchange(address: std.sys.SocketAddr, message: str, decision: bool) -> str fails { std.sys.IoError } {
+    fn exchange(address: std.sys.SocketAddr, message: str, decision: bool, sync_bytes: u64) -> str fails { std.sys.IoError } {
         let until = std.sys.Clock.now() + WINDOW_NS
         let fd = std.sys.Net.connect(address, .Some(.{ sec: 3, nsec: 0 }))?
         defer std.sys.Net.close_quiet(move fd)
         std.sys.Net.set_nonblocking(fd, true)?
         send_line(fd, message, until)?
+        // Elections rotate the whole image even if the wire suffix is empty.
+        // Budget one extra second per 8 MB of work, capped at one minute.
+        let work = std.num.max(message.len(), sync_bytes)
+        if work >= PROGRESS { until = std.sys.Clock.now() + WINDOW_NS + std.num.min(work, 480000000) * 125 }
         let response = receive_line(fd, until)?
         if !decision || response == "unavailable" { return response }
         let fields = response.split(" ")
@@ -98,26 +111,35 @@ priv fn handle(mut node: Replica, fd: std.os.Fd, message: str, until: u64) -> st
     if fields.len() != 3 || fields[0] != "${node.id}" { fail commit.Error.Unavailable }
     let data = fields[2]
     match fields[1] {
-        "probe" => std.json.encode(node.vote(data)?),
+        "probe" => {
+            let vote = summary(node, header(node, data)?, node.state.entries.len())
+            std.json.encode(WireProbe { vote: move vote, bytes: history_size(node) })
+        },
         "promise" => {
-            let .Ok(request) = try std.json.decode<PromiseRequest>(data) else { fail commit.Error.Invalid }
-            std.json.encode(node.grant(request)?)
+            let .Ok(wire) = try std.json.decode<WirePromise>(data) else { fail commit.Error.Invalid }
+            promise_member(mut node, wire.request)?
+            let start = if has_prefix(wire.known, node) { wire.known.count } else { 0 }
+            std.json.encode(transfer(node, wire.request.challenge, start)?)
         },
         "follow" => {
-            let .Ok(leader) = try std.json.decode<Vote>(data) else { fail commit.Error.Invalid }
+            let .Ok(wire) = try std.json.decode<WireVote>(data) else { fail commit.Error.Invalid }
+            let leader = resolve_vote(wire, node, true)?
             node.accept(leader)?
-            std.json.encode(node.vote("")?)
+            std.json.encode(summary(node, header(node, "")?, node.state.entries.len()))
         },
         "decide" => {
-            let .Ok(request) = try std.json.decode<Request>(data) else { fail commit.Error.Invalid }
-            let end = decision_boundary(node, request)?
+            let .Ok(wire) = try std.json.decode<WireRequest>(data) else { fail commit.Error.Invalid }
+            verify_summary(wire.leader, node)?
+            let request = Request { leader: wire.leader.header, target: wire.target, publish: wire.publish }
+            let end = decision_boundary(node, request, .Some(wire.leader.log.count))?
             // The ballot and history cannot change while this voter waits.
             // A delayed request alone never authorizes publication.
             let confirmation = "confirm ${challenge()?} ${fingerprint(message)}"
             send_line(fd, confirmation, until)?
             let .Ok(answer) = try receive_line(fd, until) else { fail commit.Error.Unavailable }
             if answer != confirmation { fail commit.Error.Unavailable }
-            std.json.encode(complete(mut node, request, end)?)
+            let result = complete(mut node, request, end, false)?
+            std.json.encode(WireDecision { header: move result, log: prefix(node.hashes, end) })
         },
         _ => fail commit.Error.Invalid,
     }
@@ -132,5 +154,5 @@ pub fn Replica.respond(mut node: Replica, fd: std.os.Fd)
         commit.Error.Invalid | commit.Error.Unavailable | commit.Error.Corrupt => "unavailable",
         _ => ?,
     }
-    send_line(fd, reply, until)?
+    send_line(fd, reply, std.sys.Clock.now() + WINDOW_NS)?
 }

@@ -1,5 +1,7 @@
 """Use the release member listener and the ordinary replicated SQL engine over TCP."""
+from base64 import b64decode
 from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
 from contextlib import ExitStack, contextmanager
 import json
 import os
@@ -287,6 +289,13 @@ def delayed(stack, roots, traffic):
                 with socket.create_connection((HOST, port), timeout=wire.remaining()) as peer:
                     wire.send(peer, "voter", packet)
                     wire.send(client, "leader", wire.read(peer, "voter"))
+    # Keep the ballot, count and nonce intact but change the history digest.
+    digest = sha256(b"").hexdigest().encode()
+    require(packet.count(digest), 1)
+    with socket.create_connection((HOST, port), timeout=10) as peer:
+        wire = Exchange(traffic)
+        wire.send(peer, "voter", packet.replace(digest, b"0" * len(digest)))
+        require(wire.read(peer, "voter"), b"unavailable\n")
     previous = b""
     for _ in range(2):
         with socket.create_connection((HOST, port), timeout=10) as peer:
@@ -308,6 +317,7 @@ def delayed(stack, roots, traffic):
 def publication(proxy, upstream, traffic):
     # Forward ordinary COMMIT traffic, including fresh admissions. Stop
     # before delivering the actual publication request to the voter.
+    suffix = []
     for _ in range(32):
         with proxy.accept()[0] as client:
             wire = Exchange(traffic)
@@ -315,11 +325,22 @@ def publication(proxy, upstream, traffic):
             member, op, payload = packet.split(b" ", 2)
             require(member, b"3")
             with socket.create_connection((HOST, upstream), timeout=wire.remaining()) as peer:
-                if op == b"decide" and json.loads(payload)["publish"]:
-                    yield wire, client, peer, packet
-                    return
+                if op == b"follow":
+                    suffix.extend(list(b64decode(entry, validate=True)) for entry in json.loads(payload)["suffix"])
+                if op == b"decide":
+                    decision = json.loads(payload)
+                    vote = decision["leader"]
+                    require((vote["header"]["entries"], vote["suffix"]), ([], []))
+                    if decision["publish"]:
+                        yield wire, client, peer, packet, suffix
+                        return
                 wire.send(peer, "voter", packet)
                 response = wire.read(peer, "voter")
+                if op in (b"probe", b"follow"):
+                    vote = json.loads(response)
+                    if op == b"probe":
+                        vote = vote["vote"]
+                    require((vote["header"]["entries"], vote["suffix"]), ([], []))
                 wire.send(client, "leader", response)
                 if op == b"decide":
                     require(response.startswith(b"confirm "), True)
@@ -352,10 +373,14 @@ def commit(stack, roots, traffic, cut):
         witness, upstream = voter(stack, roots[2], 3, traffic, recover=True)
         request = command("COMMIT")
         result = pool.submit(leader.send, request)
-        with publication(proxy, upstream, traffic) as (wire, client, peer, packet):
-            vote = json.loads(packet.split(b" ", 2)[2])["leader"]
-            agreed = vote["entries"]
-            require(agreed[:-1], before)
+        with publication(proxy, upstream, traffic) as (wire, client, peer, packet, suffix):
+            require(len(suffix), 1)
+            agreed = before + suffix
+            digest = sha256(b"".join(sha256(bytes(entry)).digest() for entry in agreed)).hexdigest()
+            prefix = dict(count=len(agreed), digest=digest)
+            leader_vote = json.loads(packet.split(b" ", 2)[2])["leader"]
+            vote = leader_vote["header"]
+            require((leader_vote["log"], leader_vote["suffix"], vote["entries"]), (prefix, [], []))
             traffic.append(dict(cut=cut, before=len(before), agreed=len(agreed)))
             if cut != "delayed-request":
                 wire.send(peer, "voter", packet)
@@ -386,8 +411,9 @@ def commit(stack, roots, traffic, cut):
             elif cut != "closed-exchange":
                 wire.send(peer, "voter", answer)
                 reply = wire.read(peer, "voter")
-                require(json.loads(reply), dict(database=DATABASE, challenge=vote["challenge"], id=3,
-                                                epoch=1, publish=True, entries=agreed))
+                header = dict(database=DATABASE, challenge=vote["challenge"], id=3,
+                              epoch=1, publish=True, entries=[])
+                require(json.loads(reply), dict(header=header, log=prefix))
                 if cut == "acknowledged":
                     wire.send(client, "leader", reply)
         if not kill_leader:

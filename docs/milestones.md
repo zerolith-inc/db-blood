@@ -74,13 +74,13 @@ Check off a milestone only after reproducing its acceptance criteria with the Bl
 
 ## Failure handling and Phase 1 acceptance
 
-- [ ] **M7 S3, replication and operations**
+- [x] **M7 S3, replication and operations**
 
   Implement asynchronous archiving and restore in `host` and `storage`, and three-node consensus and leader changes in `replication` and `commit`.
 
   **Acceptance criteria** — Run [failure tests for all three configurations](../.ael/phase1.k) with real processes. Branching must work during S3 transfers. After disk loss, restore to the [reported external recovery point](archive-gc.md). Losing [quorum](quorum.md) must stop writes and reads of the latest state. Acknowledged updates must survive recovery. After a restart, leader change or resume from optional suspension, hold requests until recovery and authorization checks finish.
 
-  **Process results** — Run `nix develop -c tools/verify blood` on Linux. The [local server](../formal/local_process.py) reopens after SIGKILL and refuses damaged storage. The [single writer](../formal/single_server.py) commits during an interrupted PUT and restores only the verified external cut. The [live branch test](../formal/s3_restore.py) recovers a fork created while that transfer is held. The [three-member test](../formal/ha_server.py) rejects reads and writes without a majority, rejects previous credentials, reads the recovered rows before any new write and fences a delayed selector update. After losing all three disks it restores position 6, excluding one later commit. A second HA run recovers both branches after a fork during upload. These tests use independent processes on one host, operator-directed promotion and an isolated single writer for [disaster recovery](quorum.md#running-ha_s3). Automatic suspension is unavailable.
+  **Results** — `nix develop -c tools/verify blood` exercised independent processes on one Linux host. The [local server](../formal/local_process.py) reopened after SIGKILL. The [single writer](../formal/single_server.py) completed a slow WAL upload and shut down during a stalled request. Both [single](../formal/s3_restore.py) and [replicated](../formal/ha_server.py) writers recovered a branch created during upload. The HA checks fenced reads and writes without a majority, raced stale and current operator logins across promotion and restart, and caught up a lagging member with 4 MiB of new row data. After loss of all three disks, an isolated writer restored exactly position 6. These checks used loopback S3, operator-directed promotion and no automatic suspension.
 
 - [ ] **M8 PostgreSQL compatibility and Phase 1 acceptance**
 

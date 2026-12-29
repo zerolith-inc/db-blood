@@ -1,14 +1,17 @@
 """Fence a live SQL leader during S3 transfer and lose all three member disks."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from functools import partial
 from pathlib import Path
+import os
 import runpy
 import select
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
-from threading import Event
+from threading import Barrier, Event
 import time
 
 import psycopg
@@ -28,7 +31,6 @@ def run(root, port, stack):
     for path in dirs:
         path.mkdir(mode=0o700)
     one, two, three = dirs
-    (one / "1").mkdir(mode=0o700)
     log = []
     standby, _ = voter(stack, two, 2, log)
     witness, address = voter(stack, three, 3, log)
@@ -36,9 +38,8 @@ def run(root, port, stack):
     status = [binary, "status", "--profile", "ha_s3", *args]
     selector = root / f"store/zdb/database-v2/{database}/selected-v2"
 
-    def leader(member, epoch, remote, refuse=False):
-        # Reissue the verifier on each promotion and restart. Try the prior
-        # operator credential before allowing the first SQL on this listener.
+    def leader(member, epoch, remote, refuse=False, recovered=None):
+        # Rotate the verifier and race the previous operator against the current one.
         previous = (root / "pgpass").read_text().strip().rsplit(":", 1)[1]
         if not refuse:
             local["configure"](root)
@@ -52,20 +53,60 @@ def run(root, port, stack):
             compare("leader cannot restart alone", (result.returncode, result.stderr),
                     (1, b"zerolith: cannot establish WAL majority\n"))
             return
-        proc = stack.enter_context(subprocess.Popen(command, env=local["server_env"]()))
-        stack.callback(stop, proc)
+        if epoch == 1:
+            single["reject"](command)
+            compare("no claim before local validation", list((root / "store/zdb").rglob("*")), [])
+            (one / "1").mkdir(mode=0o700)
         dsn = local["client"]["local_dsn"](local["HOST"], sql_port)
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline and proc.poll() is None:
-            try:
-                psycopg.connect(dsn, password=previous, connect_timeout=2)
-            except psycopg.OperationalError as err:
-                if "authentication failed" in str(err):
-                    return proc, dsn
-                time.sleep(0.02)
-                continue
-            raise AssertionError("admitted a stale credential")
-        raise AssertionError(("ha_s3 SQL startup", proc.poll()))
+        if recovered is not None:
+            # Freeze election with the candidate waiting on the real voter.
+            witness.send_signal(signal.SIGSTOP)
+            os.waitpid(witness.pid, os.WUNTRACED)
+        try:
+            proc = stack.enter_context(subprocess.Popen(command, env=local["server_env"]()))
+            stack.callback(stop, proc)
+            deadline = time.monotonic() + 15
+            arrivals = Barrier(3, timeout=3)
+
+            def connect(stale):
+                waiting = recovered is not None
+                while proc.poll() is None and time.monotonic() < deadline:
+                    try:
+                        conn = psycopg.connect(dsn, autocommit=True, connect_timeout=2,
+                                               **({"password": previous} if stale else {}))
+                    except psycopg.OperationalError as err:
+                        if "Connection refused" in str(err):
+                            if waiting:
+                                arrivals.wait()
+                                waiting = False
+                            time.sleep(0.01)
+                            continue
+                        if stale and not waiting and "authentication failed" in str(err):
+                            return
+                        raise
+                    with conn:
+                        if waiting or stale:
+                            raise AssertionError("premature or stale admission")
+                        single["sql_rows"](conn, recovered)
+                        single["insert"](conn, recovered + 1)
+                        return
+                raise AssertionError(("ha_s3 SQL startup", proc.poll()))
+
+            if recovered is None:
+                connect(True)
+            else:
+                single["wait_for"](lambda: any(p.is_socket() for p in Path(f"/proc/{proc.pid}/fd").iterdir()),
+                                   "candidate never connected to voter")
+                with ThreadPoolExecutor(2) as pool:
+                    clients = [pool.submit(connect, stale) for stale in (True, False)]
+                    arrivals.wait()
+                    witness.send_signal(signal.SIGCONT)
+                    for client in clients:
+                        client.result()
+            return proc, dsn
+        finally:
+            if recovered is not None:
+                witness.send_signal(signal.SIGCONT)
 
     def rows(dsn, count):
         with psycopg.connect(dsn, autocommit=True) as conn:
@@ -119,11 +160,9 @@ def run(root, port, stack):
             fenced(old)
             leader(2, 2, port, refuse=True)
             witness, address = voter(stack, three, 3, log, recover=True, port=address)
-            replacement, new = leader(2, 2, port)
-            rows(new, 3)  # First SQL after election, before any additional write.
+            replacement, new = leader(2, 2, port, recovered=3)
+            rows(new, 4)
             fenced(old)
-            with psycopg.connect(new, autocommit=True) as conn:
-                single["insert"](conn, 4)
             token = published(6)
         finally:
             resume.set()
@@ -134,12 +173,24 @@ def run(root, port, stack):
     stop(replacement)
     stop(witness)
     witness, address = voter(stack, three, 3, log, recover=True, port=address)
-    restarted, new = leader(2, 3, local["free_port"]())
-    rows(new, 4)
-    with psycopg.connect(new, autocommit=True) as conn:
-        single["insert"](conn, 5)
+    restarted, new = leader(2, 3, local["free_port"](), recovered=4)
     rows(new, 5)
+    payload = "x" * (2 * 1024 * 1024)
+    with psycopg.connect(new, autocommit=True) as conn:
+        for n in (6, 7):
+            conn.execute(f"INSERT INTO items VALUES ({n},'{payload}')")
+        compare("live read", conn.execute("SELECT id FROM items ORDER BY id").fetchall(),
+                [(n,) for n in range(1, 8)])
     stop(restarted)
+    # Member 1 trails the witness. It must catch up in a single election.
+    caught_up, new = leader(1, 4, local["free_port"]())
+    with psycopg.connect(new, autocommit=True) as conn:
+        expected = [(n, "saved") for n in range(1, 6)] + [(6, payload), (7, payload)]
+        if conn.execute("SELECT * FROM items ORDER BY id").fetchall() != expected:
+            raise AssertionError("wrong recovered multi-megabyte history")
+        single["insert"](conn, 8)
+        compare("post-recovery write", conn.execute("SELECT id FROM items WHERE id=8").fetchall(), [(8,)])
+    stop(caught_up)
     stop(witness)
     for path in dirs:
         shutil.rmtree(path)
@@ -159,6 +210,7 @@ def run(root, port, stack):
     with single["running"](target, port) as (_, conn):
         single["sql_rows"](conn, 4)
     print("Resident ha_s3: 3 members, paused PUT, fenced leader, immediate reads, restart, disk loss, restore 6.")
+    print("Resident ha_s3: bootstrap retry, concurrent logins on promotion and restart, 4 MiB catch-up.")
 
 
 def live_fork(root, port, stack):

@@ -16,16 +16,20 @@ pub struct Vote {
     challenge: str,
 }
 
-pub fn Replica.vote(node: Replica, challenge: str) -> Vote fails { commit.Error } {
+priv fn header(node: Replica, challenge: str) -> Vote fails { commit.Error } {
     if !node.ready { fail commit.Error.Unavailable }
     Vote {
         format: VOTE_FORMAT, database: std.enc.hex_str(node.database.bytes),
         id: node.id, epoch: node.state.promised.epoch, leader: node.state.promised.leader,
-        accepted: node.state.accepted, entries: node.state.entries.clone(),
+        accepted: node.state.accepted, entries: [],
         // Only the leader can advertise a published prefix for a new read.
         published: if node.id == node.state.promised.leader { node.state.published } else { .None },
         challenge: challenge.clone(),
     }
+}
+
+pub fn Replica.vote(node: Replica, challenge: str) -> Vote fails { commit.Error } {
+    Vote { entries: node.state.entries.clone(), ..header(node, challenge)? }
 }
 
 @derive(std.Json)
@@ -59,24 +63,24 @@ pub fn Replica.decide(mut node: Replica, request: Request) -> Decision
     complete(mut node, request, end)?
 }
 
-priv fn decision_boundary(node: Replica, request: Request) -> u64 fails { commit.Error } {
+priv fn decision_boundary(node: Replica, request: Request, verified: Option<u64> = .None) -> u64 fails { commit.Error } {
     let leader = request.leader
     if request.target != node.id || leader.challenge.is_empty() { fail commit.Error.Unavailable }
-    let end = if request.publish { leader.entries.len() }
+    let end = if request.publish { verified ?? leader.entries.len() }
         else { leader.published ?? fail commit.Error.Unavailable }
-    agreed(node, leader, leader.id, end)?
+    agreed(node, leader, leader.id, end, verified)?
     if (node.state.published ?? 0) > end { fail commit.Error.Unavailable }
     end
 }
 
-priv fn complete(mut node: Replica, request: Request, end: u64) -> Decision
+priv fn complete(mut node: Replica, request: Request, end: u64, include_entries: bool = true) -> Decision
     needs { std.sys.Fs, commit.Events } fails { commit.Error } {
     let leader = request.leader
     if request.publish { mark_publication(mut node, end)? }
     Decision {
         database: std.enc.hex_str(node.database.bytes),
         challenge: leader.challenge.clone(), id: node.id, epoch: node.state.promised.epoch,
-        publish: request.publish, entries: node.state.entries.slice(0, end),
+        publish: request.publish, entries: if include_entries { node.state.entries.slice(0, end) } else { [] },
     }
 }
 
@@ -92,13 +96,6 @@ priv fn challenge() -> str needs { std.sys.Fs } fails { std.sys.IoError, commit.
     std.enc.hex_str(buf.view_of())
 }
 
-priv fn probe_vote(pipe: Peer) -> Vote needs { std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error } {
-    let nonce = try { challenge()? } catch { _ => fail commit.Error.Unavailable }
-    let peer = pipe.probe(nonce)?
-    if peer.challenge != nonce { fail commit.Error.Unavailable }
-    move peer
-}
-
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
 pub struct PromiseRequest {
@@ -110,11 +107,16 @@ pub struct PromiseRequest {
     challenge: str,
 }
 
-pub fn Replica.grant(mut node: Replica, request: PromiseRequest) -> Vote
+priv fn promise_member(mut node: Replica, request: PromiseRequest)
     needs { std.sys.Fs, commit.Events } fails { commit.Error } {
     check_member(node, request.format, request.database, request.candidate)?
     if request.target != node.id || request.challenge.is_empty() { fail commit.Error.Unavailable }
     node.promise(request.epoch, request.candidate)?
+}
+
+pub fn Replica.grant(mut node: Replica, request: PromiseRequest) -> Vote
+    needs { std.sys.Fs, commit.Events } fails { commit.Error } {
+    promise_member(mut node, request)?
     node.vote(request.challenge)?
 }
 
@@ -124,10 +126,10 @@ pub fn Replica.promise_remote(mut leader: Replica, pipe: Peer, epoch: u64) -> Vo
     needs { std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error } {
     let id = leader.id
     check_promise(leader, epoch, id)?
-    let peer = probe_vote(pipe)?
+    let (peer, count, bytes) = probe_vote(pipe, leader, true)?
     check_member(leader, peer.format, peer.database, peer.id)?
     let reply = request_promise(pipe, PromiseRequest { format: peer.format, database: peer.database.clone(),
-        candidate: id, target: peer.id, epoch, challenge: peer.challenge.clone() })?
+        candidate: id, target: peer.id, epoch, challenge: peer.challenge.clone() }, leader, count, bytes)?
     check_member(leader, reply.format, reply.database, reply.id)?
     if reply.id != peer.id || reply.challenge != peer.challenge || reply.epoch != epoch || reply.leader != id {
         fail commit.Error.Unavailable
@@ -136,17 +138,18 @@ pub fn Replica.promise_remote(mut leader: Replica, pipe: Peer, epoch: u64) -> Vo
     move reply
 }
 
-priv fn probe(leader: Replica, pipe: Peer, target: Option<u8>, end: u64) -> Request
+priv fn probe(leader: Replica, pipe: Peer, target: Option<u8>, end: u64) -> (Request, Option<u64>)
     needs { std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error } {
-    let peer = probe_vote(pipe)?
+    let (peer, verified, _) = probe_vote(pipe, leader, false)?
     if (target ?? peer.id) != peer.id { fail commit.Error.Unavailable }
     // Probe votes are transient replies. Reject inconsistent histories
     // before dispatch without treating them as a damaged local journal.
-    try { agreed(leader, peer, leader.id, end)? } catch {
+    try { agreed(leader, peer, leader.id, end, verified)? } catch {
         commit.Error.Corrupt => fail commit.Error.Unavailable,
         _ => ?,
     }
-    Request { leader: leader.vote(peer.challenge)?, target: peer.id, publish: target.is_some() }
+    let vote = if verified.is_some() { header(leader, peer.challenge)? } else { leader.vote(peer.challenge)? }
+    (Request { leader: move vote, target: peer.id, publish: target.is_some() }, verified)
 }
 
 // The local IPC transport uses sibling member directories under a private
@@ -198,7 +201,7 @@ priv fn pipe_decision(leader: Replica, pipe: Peer, request: Request) -> Decision
     defer std.sys.Fs.close_quiet(move fd)
     let result = try {
         std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
-        try { pipe.decide(request)? } catch {
+        try { send_decision(pipe, request)? } catch {
             std.sys.IoError { .. } => {
                 // A transport failure can follow a durable decision.
                 if request.publish { fail commit.Error.Unknown }
@@ -221,18 +224,18 @@ priv fn pipe_decision(leader: Replica, pipe: Peer, request: Request) -> Decision
     move result
 }
 
-priv fn remote(leader: Replica, pipe: Peer, request: Request, end: u64) -> Vec<Vec<u8>>
+priv fn remote(leader: Replica, pipe: Peer, probe: (Request, Option<u64>), end: u64)
     needs { std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error } {
-    let result = if pipe.channel is .Tcp(_, _) { pipe.decide(request)? }
+    let (request, verified) = probe
+    let result = if verified is .Some(count) { tcp_decision(leader, pipe, request, count, end)? }
         else { pipe_decision(leader, pipe, request)? }
     if result.database != request.leader.database || result.challenge != request.leader.challenge || result.id != request.target ||
         result.epoch != leader.state.promised.epoch || result.publish != request.publish ||
-        result.entries != leader.state.entries.slice(0, end) {
+        (verified.is_none() && result.entries != leader.state.entries.slice(0, end)) {
         // An unrelated reply cannot rule out publication on the peer.
         if request.publish { fail commit.Error.Unknown }
         fail commit.Error.Unavailable
     }
-    result.entries
 }
 
 pub fn Replica.publish_remote(mut leader: Replica, pipe: Peer, vote: Vote) -> Vec<Vec<u8>>
@@ -242,14 +245,22 @@ pub fn Replica.publish_remote(mut leader: Replica, pipe: Peer, vote: Vote) -> Ve
     commit.Events.reached("quorum_agreed")?
     let request = probe(leader, pipe, .Some(vote.id), end)?
     begin_publication(mut leader, end)?
-    let result = remote(leader, pipe, request, end)?
+    remote(leader, pipe, request, end)?
     // Mirror only the completed decision. No second publication on retry.
     mark_publication(mut leader, end)?
-    result
+    leader.state.entries.slice(0, end)
 }
 
 pub fn Replica.fresh_remote(leader: Replica, pipe: Peer) -> Vec<Vec<u8>>
     needs { std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error } {
+    let end = leader.admit_remote(pipe)?
+    leader.state.entries.slice(0, end)
+}
+
+// SQL admission needs the authorized cut, without a copy of the WAL.
+pub fn Replica.admit_remote(leader: Replica, pipe: Peer) -> u64
+    needs { std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error } {
     let end = readable(leader)?
     remote(leader, pipe, probe(leader, pipe, .None, end)?, end)?
+    end
 }

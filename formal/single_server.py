@@ -385,10 +385,61 @@ def durable_space(root, port):
     print("Resident single_s3: durable space, offline reads, rollback, restart and catch-up.", flush=True)
 
 
+def transfer_progress(root, port):
+    data, log = root / "slow", root / "slow.log"
+    uploads = []
+
+    def throttle(source, length):
+        if length < 8 * 1024 * 1024:
+            return source.read(length)
+        start = time.monotonic()
+        body = bytearray()
+        while len(body) < length:
+            chunk = source.read(min(131072, length - len(body)))
+            if not chunk:
+                return b""
+            body.extend(chunk)
+            time.sleep(0.1)
+        uploads.append(time.monotonic() - start)
+        return body
+
+    with log.open("wb") as out, s3["forwarding"](port, lambda *_: True, read_body=throttle) as relay, \
+            running(data, relay, stderr=out) as (_, conn):
+        conn.execute("CREATE TABLE items(id bigint PRIMARY KEY, label text)")
+        conn.execute(f"INSERT INTO items VALUES (1,'{'x' * (4 * 1024 * 1024)}')")
+        database = (data / "identity.v2").read_bytes()[5:21].hex()
+        selected = root / f"store/zdb/database-v2/{database}/selected-v2"
+        deadline = time.monotonic() + 15
+        while not selected.exists() or int.from_bytes(selected.read_bytes()[28:36], "little") != 3:
+            if b"archive degraded" in log.read_bytes() or time.monotonic() >= deadline:
+                raise AssertionError(("active upload did not progress", log.read_text()))
+            time.sleep(0.05)
+        compare("one slow WAL PUT", len(uploads) == 1 and uploads[0] > 5, True)
+
+    stalled, release = Event(), Event()
+
+    def stall(request, reply):
+        stalled.set()
+        release.wait(12)
+        return False
+
+    with s3["forwarding"](port, stall) as relay, running(data, relay) as (proc, conn):
+        try:
+            if not stalled.wait(3):
+                raise AssertionError("no archive request to stall")
+            insert(conn, 2)
+            proc.terminate()
+            compare("shutdown during stalled S3", proc.wait(timeout=9), 0)
+        finally:
+            release.set()
+    print("Resident single_s3: slow WAL PUT completed and stalled S3 did not block shutdown.")
+
+
 def check(root, port):
     data = root / "source"
     local["configure"](root)
     bootstrap(root, port)
+    transfer_progress(root, port)
     durable_space(root, port)
     for free in (3, 2, 4):
         descriptor_pressure(root, port, free)
