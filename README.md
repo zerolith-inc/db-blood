@@ -9,10 +9,23 @@ Use disposable data while storage formats are subject to change.
 
 [Documentation](docs/README.md) · [Roadmap](docs/milestones.md) · [Contributing](CONTRIBUTING.md) · [Fair Source license](LICENSE.md)
 
+## Install
+
+Prebuilt Linux binaries, Nix packages and multi-architecture OCI container images
+are available for Linux (`x86_64`, `arm64`). Apple Silicon macOS (`arm64`) can
+build the Nix package or run the Linux container image; native macOS local storage
+is pending removal of Linux `/proc/self/fd` path pinning.
+
+- **Nix**: `nix build github:zerolith-inc/db --no-link` or `nix run github:zerolith-inc/db`
+- **Container (GHCR)**: `docker pull ghcr.io/zerolith-inc/db:edge` (tagged releases also publish `:<version>` and `:latest` for `linux/amd64` and `linux/arm64`; note that the current M6 local server listens on IPv4 loopback only, so use `--network host` on Linux or connect from inside the container)
+- **GitHub Releases**: download `zerolith-<version>-<target>.tar.gz` and `SHA256SUMS.txt` from [Releases](https://github.com/zerolith-inc/db/releases)
+
+See [Development and distribution](docs/development.md#start-a-persistent-local-server) for credentials and startup flags.
+
 ## Try a branch
 
-On x86-64 Linux, install Git and Nix with `flakes` and `nix-command` enabled.
-Clone this repository and run one command from its root as a regular user.
+On Linux (`x86_64`, `arm64`), install Git and Nix with `flakes` and `nix-command`
+enabled. Clone this repository and run one command from its root as a regular user.
 Nix fetches the pinned compiler and development tools on the first run.
 
 ```sh
