@@ -209,3 +209,79 @@ test "checkpoint chronology checks a raw branch deadline before delayed retireme
         assert (try encode_blocks(saved)) is .Err(Error.Invalid)
     }
 }
+
+@tag("native")
+test "checkpoint projection preserves the SQL head without any management receipts" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let db = open_db(.Create)?
+        defer Database.close(move db)
+        assert db.apply(1, .Write { branch: 0, changes: run_rows() }, .Some(.{ principal: "a" }))? == 1
+        assert db.apply(2, .Checkpoint)? == 2
+        let blocks = db.journal.blocks()?
+        let saved = decode_blocks(blocks)?
+        assert restore_position(blocks, [])? == 2 && get(saved, saved.live[0].cut, [0]) == .Some([])
+        // Remove the last run and directory pair, rewind main past the attributed write.
+        let cut = blocks[0].len() - 32 - 4 - 5 - 8
+        assert std.bytes.load_u64_le(blocks[0], cut) == 1
+        blocks[0].put_u64_le(cut, 0)
+        blocks[0].truncate(blocks[0].len() - 16)
+        blocks.truncate(2)
+        saved.live[0].cut = 0
+        saved.nodes.truncate(1)
+        assert get(saved, saved.live[0].cut, [0]) == .None
+        assert (try restore_position(blocks, [])) is .Err(Error.Corrupt)
+        assert (try encode_blocks(saved)) is .Err(Error.Invalid)
+    }
+}
+
+@tag("native")
+test "checkpoint projection refuses a successful drop of a live protected template" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let db = open_db(.Create)?
+        defer Database.close(move db)
+        let a = Actor { principal: "a" }
+        assert db.request(1, a, "A", .Template { branch: 0, version: 0, name: "A" })?.version == 1
+        assert db.request(2, a, "d", .Drop(1))?.outcome == .Protected
+        assert db.apply(2, .Checkpoint)? == 3
+        let blocks = db.journal.blocks()?
+        let saved = decode_blocks(blocks)?
+        assert restore_position(blocks, [])? == 3 && saved.live[1].protected
+        let receipts: Vec<u8> = []
+        for item in saved.receipts { put_receipt(mut receipts, item)? }
+        let outcome = 28 + saved.times.len() * 8 + 8 + receipts.len() - 1
+        assert blocks[0][outcome] == 9
+        blocks[0][outcome] = 3
+        saved.receipts[1].outcome = .Retired
+        assert (try restore_position(blocks, [])) is .Err(Error.Corrupt)
+        assert (try encode_blocks(saved)) is .Err(Error.Invalid)
+    }
+}
+
+test "checkpoint projection preserves witnessed cuts through the inclusive window predecessor" {
+    let c = initial()
+    let a = Actor { principal: "a" }
+    publish(mut c, 1, 1, .Fork { source: 0, name: [1] })?
+    publish(mut c, 2, 1, .Sql { branch: 1, changes: run_rows(), actor: a.clone() })?
+    publish(mut c, 3, 1, .Managed(.{ actor: a, request_id: "pin", version: 3,
+        action: .Pin { branch: 1, at: .Head, name: "p" }, outcome: .Pinned(2) }))?
+    publish(mut c, 4, 1, .Release(3))?
+    publish(mut c, 5, 3, .Write { branch: 1, changes: run_rows() })?
+    // Once cut 5 is the boundary, the released pin no longer requires run 2.
+    let pruned = checkpoint(c, 86403)?
+    assert pruned.nodes.len() == 3 && pruned.nodes[2].prior == 1
+    assert decode_blocks(encode_blocks(pruned)?)? == pruned
+    for start in [1u64, 2] {
+        let saved = checkpoint(c, 86400 + start)?
+        assert decode_blocks(encode_blocks(saved)?)? == saved
+        // Tied positions are selectable by version. After attribution expires,
+        // the receipt still witnesses the predecessor needed by time reads.
+        assert saved.writes.is_empty() == (start == 2)
+        assert resolve(saved, 1, .Time(start), 86400 + start)? == 2
+        saved.nodes[3].prior = 1
+        saved.nodes.retain { node => node.id != 2 }
+        assert resolve(saved, 1, .Time(start), 86400 + start)? == 1
+        assert (try encode_blocks(saved)) is .Err(Error.Invalid)
+    }
+}
