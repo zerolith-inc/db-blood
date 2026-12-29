@@ -839,6 +839,9 @@ def scenario(name, check):
         root = Path(tmp)
         (root / "store/zdb").mkdir(parents=True)
         port, _ = stack.enter_context(s3["server"](root, writable=True))
+        # A socket path in a removed directory would stop the next leader.
+        for name in ("ZEROLITH_ADMIN_SOCKET", "ZEROLITH_STATE_DIR"):
+            stack.callback(os.environ.pop, name, None)
         check(root, port, stack)
 
 
