@@ -33,8 +33,13 @@ pub fn Engine.set_work_budget(mut e: Engine, principal: str, limits: WorkLimits)
         e.accounts[slot].usage.limits = limits
         return .{ instance: e.instance, slot }
     }
+    // Only the principal survives a reopen. Validate even the first limit
+    // supplied to this instance against the recovered durable total.
+    let (rows, write_bytes) = e.db.work_spent(principal)
+    let usage = WorkUsage { limits, spent: .{ rows, write_bytes } }
+    if !fits(limits, usage, .{}) { fail Error.Invalid }
     let slot = e.accounts.len()
-    e.accounts.push(.{ principal: principal.clone(), usage: .{ limits } })
+    e.accounts.push(.{ principal: principal.clone(), usage })
     .{ instance: e.instance, slot }
 }
 
@@ -51,10 +56,10 @@ pub fn Engine.begin_work_at(mut e: Engine, branch: u64, work: WorkId, now: u64) 
     id
 }
 
-priv fn reserve_row(mut usage: WorkUsage, bytes: u64) fails { Error } {
-    if !fits(usage.limits, usage, .{ rows: 1, write_bytes: bytes }) { fail Error.BudgetExceeded }
-    usage.reserved.rows += 1
-    usage.reserved.write_bytes += bytes
+priv fn reserve_cost(mut usage: WorkUsage, cost: LogicalCost) fails { Error } {
+    if !fits(usage.limits, usage, cost) { fail Error.BudgetExceeded }
+    usage.reserved.rows += cost.rows
+    usage.reserved.write_bytes += cost.write_bytes
 }
 
 priv fn refund(mut usage: WorkUsage, cost: LogicalCost) {
@@ -70,4 +75,26 @@ priv fn restore_cost(mut e: Engine, i: u64, prefix: LogicalCost) {
         refund(mut e.accounts[slot].usage, .{ rows: cost.rows - prefix.rows, write_bytes: cost.write_bytes - prefix.write_bytes })
     }
     e.active[i].cost = prefix
+}
+
+// The caller has reserved this cost. One WAL decision covers both the
+// logical charge and the sorted physical changes, even for repeated keys.
+priv fn publish_charged(mut e: Engine, account: Option<u64>, cost: LogicalCost, branch: u64,
+    move changes: Vec<types.Change>, now: u64) -> u64 needs { std.sys.Fs, commit.Events }
+    fails { branches.Error, commit.Error, std.sys.IoError } {
+    let .Some(slot) = account else { return e.db.apply(now, .Write { branch, changes: move changes })? }
+    if cost.rows == 0 && cost.write_bytes == 0 { return e.db.apply(now, .Write { branch, changes: move changes })? }
+    let charge = branches.WorkCharge {
+        principal: e.accounts[slot].principal.clone(), rows: cost.rows, write_bytes: cost.write_bytes,
+    }
+    let version = try { e.db.write_charged(now, branch, changes, charge)? } catch {
+        // Unknown fences the engine. Keep the hold until reopen resolves
+        // the journal, even if this session disconnects.
+        commit.Error.Unknown => fail commit.Error.Unknown,
+        err => { refund(mut e.accounts[slot].usage, cost); fail err },
+    }
+    refund(mut e.accounts[slot].usage, cost)
+    e.accounts[slot].usage.spent.rows += cost.rows
+    e.accounts[slot].usage.spent.write_bytes += cost.write_bytes
+    version
 }

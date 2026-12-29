@@ -28,7 +28,7 @@ See the [acceptance criteria](../.ael/control.k) and [verification coverage](ver
 
 See [administrator commands, budget accounting, blocked approvals, row origins and storage usage](agent-work.md).
 
-[SQL DML v2](logical-meter.md#sql-dml-encoding-v2) measures supported row changes through Simple Query and extended execution, including retries and rollback. [Engine-local budgets](logical-meter.md#engine-local-sql-reservations) enforce row and byte limits on INSERT, UPDATE and DELETE for explicitly bound sessions. Server authentication and policy management, renewal, durable accounting and outcome resolution, elapsed time, catalog writes, independent allocations and reviewed publication remain open.
+[SQL DML v2](logical-meter.md#sql-dml-encoding-v2) measures supported row changes through Simple Query and extended execution, including retries and rollback. [SQL budgets](logical-meter.md#sql-reservations-and-recovery) enforce row and byte limits on INSERT, UPDATE and DELETE for explicitly bound sessions. Local recovery restores each principal’s spent counters with the committed changes, including after a lost reply. The caller rebinds limits on reopen. Server authentication and policy management, renewal, failover, elapsed time, catalog writes, independent allocations and reviewed publication remain open.
 
 ## Core design decisions
 
