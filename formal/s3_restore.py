@@ -439,6 +439,75 @@ def quiescent_retry(root, port=None):
     print(f"Quiescent {'S3' if port else 'local'}: repeated SIGKILL, one replay, restore 11 then 12.")
 
 
+def interrupted_carry(root, case):
+    db, objects = root / "db", root / "objects"
+    db.mkdir(mode=0o700, parents=True)
+    objects.mkdir(mode=0o700)
+    invoke, cases = fixture["invoke"], fixture["cases"]
+    invoke(db, "init", cases["init"])
+
+    def publish(token="-", stop="-"):
+        return [sys.argv[1], db, "publish-local", stop, objects, token]
+
+    selector = objects / "selected-v2"
+    if case in ("scratch", "selector"):
+        subprocess.check_call(publish(), stdout=subprocess.DEVNULL, timeout=10)
+        invoke(db, "seed", cases["seed"])
+        prior = (db / "log2-0/lineage.v3").read_bytes(), selector.read_bytes()
+        if case == "scratch":
+            path, data = db / ".archive-v2/log2-0/wal.v2", b"ZWL1"
+        else:
+            path, data = objects / ".selected-v2.blood-tmp-7-8", b"ZAP1"
+        with paused(publish(prior[1][-32:].hex(), "replay"), resume=True):
+            path.parent.mkdir(mode=0o700, exist_ok=True)
+            path.write_bytes(data)
+        compare(case, ((db / "log2-0/lineage.v3").read_bytes(), selector.read_bytes()), prior)
+        compare("mixed bytes preserved", path.read_bytes(), data)
+        return
+
+    invoke(db, "seed", cases["seed"])
+    subprocess.check_call(publish(), stdout=subprocess.DEVNULL, timeout=10)
+    token = selector.read_bytes()[-32:].hex()
+    other = root / "other"
+    shutil.copytree(db, other)
+    invoke(db, "fork", cases["fork"])
+    fixture["interrupt"](db, "collect", "sealed")
+    if case == "retry":
+        output = subprocess.check_output(publish(token), text=True, timeout=10)
+        compare("published after stop", output, f"published 2 {selector.read_bytes()[-32:].hex()}\n")
+        invoke(db, "inspect", cases["fork"])
+        return
+
+    receipt = Path("log2-1/lineage.v3")
+    original = (db / receipt).read_bytes()
+    if case in ("manifest", "repeat"):
+        # Complete the identical checkpoint elsewhere to obtain its selector.
+        peer = root / "peer"
+        shutil.copytree(db, peer)
+        invoke(peer, "collect", cases["fork"])
+        staged = (peer / "current.v3").read_bytes()
+        compare("staged identity", hashlib.sha256(staged).digest(), original[4:36])
+        (db / ".current.v3.blood-tmp-7-8").write_bytes(staged)
+        if case == "repeat":
+            # Recovery can abandon this switch. The next checkpoint may
+            # reuse the generation number after an additional edit.
+            invoke(db, "parent", cases["parent"])
+            invoke(db, "collect", cases["parent"])
+            invoke(db, "inspect", cases["parent"])
+            return
+        invoke(other, "collect", cases["seed"])
+        foreign = (other / receipt).read_bytes()
+        assert foreign[76:-32] == original[76:-32] and foreign[4:36] != original[4:36]
+        (db / receipt).write_bytes(foreign)
+    else:
+        altered = bytearray(original[:-32])
+        altered[108] ^= 1
+        (db / receipt).write_bytes(altered + hashlib.sha256(altered).digest())
+    before = fixture["contents"](db)
+    invoke(db, "inspect")
+    compare("refused carry", fixture["contents"](db), before)
+
+
 def publish(root):
     (root / "store/zdb").mkdir(parents=True)
     files, points = fixture["archive"](root / "original")
@@ -603,6 +672,8 @@ if __name__ == "__main__":
         (remote / "store/zdb").mkdir(parents=True)
         with server(remote, writable=True) as (port, _):
             quiescent_retry(remote, port)
+        for case in ("retry", "manifest", "tokens", "scratch", "selector", "repeat"):
+            interrupted_carry(Path(tmp) / "carry" / case, case)
         publish(Path(tmp) / "publish")
         for last in (4, 6):
             checkpoint_race(Path(tmp) / f"race-{last}", last)
