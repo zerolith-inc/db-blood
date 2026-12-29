@@ -311,16 +311,18 @@ zerolith leader recover /var/lib/zerolith/wal2 "$DATABASE_ID" 2 2 3 10.0.0.3:743
   --profile ha_s3 --s3-port 9000 --bucket zdb
 ```
 
-Creation locks an existing empty member directory, then writes and syncs
-every initial file. Only then does it claim the empty prefix with a
-`cluster-v1` object containing the database ID and a new random cluster
-identity. After reading that object back it publishes the member's first
-selector. If the disk fills or the claim is refused, creation removes its
-own files. Fix the cause and retry `create` on the same directory. An
-occupied prefix is refused. Never delete an existing archive to make room
-for a new cluster. If creation dies after the claim, or cannot read back a
-claim that did arrive, the object still occupies the prefix. Inspect it
-before retrying with another database ID.
+Creation locks an existing empty, writable member directory and checks
+that the bucket is reachable and the prefix empty. A refusal at this
+point creates no file. It then writes and syncs every initial file and
+claims the prefix with a `cluster-v1` object containing the database ID
+and a new random cluster identity. After reading that object back it
+publishes the member's first selector. If the disk fills or another
+cluster claims the prefix in the meantime, creation removes its own
+files. Fix the cause and retry `create` on the same directory. An
+occupied prefix is refused. Never delete an existing archive to make
+room for a new cluster. If creation dies after the claim, or cannot read
+back a claim that did arrive, the object still occupies the prefix.
+Inspect it before retrying with another database ID.
 
 The election stores the cluster identity on both members with their
 ballots. A member keeps the first identity it joins and must join before
@@ -378,5 +380,6 @@ by seven seconds, fills the disk during creation and rebuilds a cluster
 over an existing archive. Another schedule replays management requests and
 compares forced index and heap reads after promotion and after S3 restore.
 Client calls and verified positions stay in `target/evidence/ha-server.json`.
+A run fails if any schedule lacks a completed call or a durable position.
 The test does not cover access grants, which the product does not store
 yet, loss of power or an independently hosted network.

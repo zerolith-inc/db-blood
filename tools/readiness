@@ -13,6 +13,20 @@ import sys
 REPORT = Path("target/evidence/readiness.json")
 INVENTORY = Path("formal/vectors/preflight.tsv")
 ROOT = "phase_one_acceptance"
+# Each process schedule with the durable positions its history must contain.
+HISTORIES = {
+    "single-server": {
+        "bootstrap": ["local"], "transfer_progress": ["selector 3", "selector 4"], "durable_space": ["selector"],
+        "descriptor_pressure 3": ["selector"], "descriptor_pressure 2": ["selector"],
+        "descriptor_pressure 4": ["selector"], "restore": ["selector", "restore"],
+    },
+    "ha-server": {
+        "failover": ["external 2", "external 3", "external 6", "restore 6"],
+        "slow upload": ["external 2", "external 3", "external 4", "external 5"],
+        "live fork": ["replicated 2", "restore 2"], "initialization": ["selector 2"],
+        "committed state": ["external", "restore"],
+    },
+}
 
 
 def require(ok, reason):
@@ -171,6 +185,7 @@ def inventory(*, stream=sys.stdout):
                 f"unexpected mapping error: {exc}")
     else:
         raise AssertionError("accepted an unrelated journal replay schedule")
+    history_controls()
     for stage in ("reference", "stress", "independent"):
         try:
             witnesses(stage, result, "")
@@ -202,9 +217,9 @@ def outcomes(output, label, names):
 
 def reference_counts(output):
     # Drop-in counterexamples may share an invariant, so check their multiplicity too.
-    for label, n in [("TLC rejected ", 197), ("TLC rejected BranchProtection through Exclusive", 3),
+    for label, n in [("TLC rejected ", 198), ("TLC rejected BranchProtection through Exclusive", 3),
                      ("TLC rejected WorkReservation through Conservation", 2), ("TLC rejected MemberStart through MemberOnly", 1),
-                     ("TLC rejected MemberStart through ClaimFirst", 1), ("TLC rejected MemberStart through RetryFree", 1), ("TLC rejected PeerDecision through ", 6),
+                     ("TLC rejected MemberStart through ClaimFirst", 1), ("TLC rejected MemberStart through RetryFree", 1), ("TLC rejected MemberStart through CheckFirst", 1), ("TLC rejected PeerDecision through ", 6),
                      ("TLC rejected PeerDecision through NoLateDecision", 2), ("TLC rejected PeerDecision through NoRollback", 2), ("TLC rejected Handoff through ", 9),
                      ("TLC rejected Handoff through DistinctVotes", 2), ("TLC rejected Handoff through NoAuthority", 2),
                      ("TLC rejected ArchiveClose through Survives", 1),
@@ -286,6 +301,46 @@ def reference_counts(output):
             suite_max = max(suite_max, max(block_ok))
         require(suite_max >= floor,
                 f"missing or reduced PostgreSQL schedule {suite} (need >= {floor})")
+
+
+def check_history(name, data):
+    """Judge the saved events alone. Never trust the writer's own schedule list."""
+    schedules = HISTORIES[name]
+    events = data["events"]
+    require({e["schedule"] for e in events} == schedules.keys(), f"{name}: missing or unknown schedule")
+    for schedule, positions in schedules.items():
+        own = [e for e in events if e["schedule"] == schedule]
+        require(any(e["kind"] != "position" and "returned" in e and "error" not in e for e in own),
+                f"{name} {schedule}: no completed client call")
+        seen = {text for e in own if e["kind"] == "position"
+                for text in (e["source"], f"{e['source']} {e['position']}")}
+        require(set(positions) <= seen, f"{name} {schedule}: missing positions {sorted(set(positions) - seen)}")
+
+
+def history_witnesses():
+    for name in HISTORIES:
+        require(not REPORT.with_name(f"{name}-failure.json").exists(), f"failed {name} schedule")
+        check_history(name, json.loads(REPORT.with_name(f"{name}.json").read_text()))
+
+
+def history_controls():
+    def event(schedule, text):
+        source, _, position = text.partition(" ")
+        return dict(schedule=schedule, kind="position", source=source, position=int(position or 1))
+
+    for name, schedules in HISTORIES.items():
+        events = [dict(schedule=s, kind="sql", returned=1) for s in schedules]
+        events += [event(s, text) for s, positions in schedules.items() for text in positions]
+        check_history(name, dict(events=events))
+        # Drop one schedule, one call or one position at a time.
+        broken = [[e for e in events if e["schedule"] != s] for s in schedules]
+        broken += [events[:i] + events[i + 1:] for i in range(len(events))]
+        for case in broken:
+            try:
+                check_history(name, dict(events=case))
+            except ValueError:
+                continue
+            raise AssertionError(f"accepted incomplete {name} history")
 
 
 def tcp_witnesses(output):
@@ -432,6 +487,8 @@ def witnesses(stage, report, output):
                 "missing or reduced Compatibility calibration pending observation")
         required.append(f"Compatibility calibration: {cal_w[0]} comparisons. Product acceptance pending.")
         required.append(tcp_witnesses(output))
+        history_witnesses()
+        required.append("Client history: complete schedules saved, 4 empty or partial schedules rejected.")
         required.append("Live ha_s3: fork on a TCP majority during PUT, both branches recovered after disk loss.")
         required.append("Resident ha_s3: 3 members, paused PUT, fenced leader, immediate reads, restart, disk loss, restore 6.")
         required.append("Resident ha_s3: WAL PUT answered 7 seconds after its body advanced the verified position from 3 to 4.")

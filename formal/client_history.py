@@ -2,7 +2,9 @@
 from contextlib import contextmanager
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
+import tempfile
 import time
 
 import psycopg
@@ -21,11 +23,29 @@ def brief(value):
     return value
 
 
+def incomplete(schedules, events):
+    """Name each schedule without a completed client call or a durable position."""
+    calls = {e["schedule"] for e in events if e["kind"] != "position" and "returned" in e and "error" not in e}
+    positions = {e["schedule"] for e in events if e["kind"] == "position"}
+    return [name for name in schedules if name not in calls & positions]
+
+
 class History:
     def __init__(self):
-        self.schedule = None
+        self.schedules = []
         self.events = []
         self.sessions = 0
+
+    @property
+    def schedule(self):
+        return self.schedules[-1] if self.schedules else None
+
+    @schedule.setter
+    def schedule(self, name):
+        # Remember a schedule on entry, even if it never records an event.
+        if name in self.schedules:
+            raise AssertionError(("repeated schedule", name))
+        self.schedules.append(name)
 
     @contextmanager
     def call(self, kind, **fields):
@@ -59,12 +79,13 @@ class History:
         try:
             yield
         except BaseException as error:
-            failure.write_text(json.dumps(dict(error=repr(error)[:4096], events=self.events)) + "\n")
+            failure.write_text(json.dumps(dict(
+                error=repr(error)[:4096], schedules=self.schedules, events=self.events)) + "\n")
             raise
-        kinds = {event["kind"] for event in self.events}
-        if not {"sql", "position"} <= kinds:
-            raise AssertionError(("empty client history", name, kinds))
-        target.write_text(json.dumps(dict(events=self.events)) + "\n")
+        missing = incomplete(self.schedules, self.events)
+        if missing or not self.schedules:
+            raise AssertionError(("empty client history", name, missing))
+        target.write_text(json.dumps(dict(schedules=self.schedules, events=self.events)) + "\n")
 
 
 def brief_fields(fields):
@@ -83,3 +104,43 @@ class Recorded(psycopg.Connection):
                 if event["rows"]:
                     cursor.scroll(0, "absolute")
             return cursor
+
+
+def self_test():
+    """An empty or partial schedule must fail even beside a complete one."""
+    def record(history, *kinds):
+        if "call" in kinds:
+            with history.call("sql", sql="SELECT 1"):
+                pass
+        if "refused" in kinds:
+            try:
+                with history.call("sql", sql="SELECT 1"):
+                    raise ValueError("refused")
+            except ValueError:
+                pass
+        if "position" in kinds:
+            history.position("external", 2)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        os.chdir(tmp)
+        for second in (("call", "position"), (), ("call",), ("position",), ("refused", "position")):
+            history = History()
+            try:
+                with history.saved("control"):
+                    history.schedule = "complete"
+                    record(history, "call", "position")
+                    history.schedule = "second"
+                    record(history, *second)
+            except AssertionError as error:
+                if error.args != (("empty client history", "control", ["second"]),):
+                    raise
+                accepted = False
+            else:
+                accepted = True
+            if accepted != (second == ("call", "position")) or (EVIDENCE / "control.json").exists() != accepted:
+                raise AssertionError(("client history control", second, accepted))
+    print("Client history: complete schedules saved, 4 empty or partial schedules rejected.")
+
+
+if __name__ == "__main__":
+    self_test()

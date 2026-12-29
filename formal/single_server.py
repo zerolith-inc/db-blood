@@ -23,6 +23,22 @@ free_port = local["free_port"]
 HISTORY = runpy.run_path(str(HERE / "client_history.py"))["History"]()
 
 
+def point(selected):
+    """Read a complete selector. The disposable server replaces it in place."""
+    record = selected.read_bytes() if selected.exists() else b""
+    if len(record) < 140 or sha256(record[:-32]).digest() != record[-32:]:
+        return None, None
+    return int.from_bytes(record[28:36], "little"), record[-32:].hex()
+
+
+def record_point(selected, expected=None):
+    wait_for(lambda: point(selected)[0] is not None, "no complete selector")
+    position, token = point(selected)
+    if expected is not None:
+        compare("verified selector position", position, expected)
+    HISTORY.position("selector", position, database=selected.parent.name, token=token)
+
+
 def query(conn, sql, results, state="IDLE"):
     with HISTORY.call("sql", session=conn.session, port=conn.info.port, sql=sql, expected=results):
         local["query"](conn, sql, results, state)
@@ -163,6 +179,9 @@ def bootstrap(root, port):
         compare("new prefix", ident != Path(key).parent.name, True)
         conn.execute("CREATE TABLE items(id bigint PRIMARY KEY, label text)")
         insert(conn, 1)
+    # The writer has exited. Record its durable local head, archived or not.
+    head = (data / "db.v2/log2-0/head.v2").read_bytes()
+    HISTORY.position("local", int.from_bytes(head[36:44], "little"), database=ident)
     with running(data, free_port()) as (_, conn):
         sql_rows(conn, 1)
     compare("other database preserved", s3["request"](port, foreign)[0], b"foreign")
@@ -238,6 +257,7 @@ def descriptor_pressure(root, port, free):
                         time.sleep(0.03)
                     else:
                         raise AssertionError(("missing publication after retry", free))
+                    record_point(selected)
             finally:
                 for _, resume in stops:
                     resume.set()
@@ -290,6 +310,7 @@ def durable_space(root, port):
         ident = (data / "identity.v2").read_bytes()[5:21].hex()
         selector = root / "store/zdb/database-v2" / ident / "selected-v2"
         wait_for(caught_up, "initial archive")
+        record_point(selector)
         previous = selector.read_bytes()
 
     failures = 0
@@ -387,6 +408,7 @@ def durable_space(root, port):
                     (1, ["lag=2", "archive=degraded"]))
             online.set()
             wait_for(caught_up, "archive did not catch up after pressure")
+            record_point(selector)
     with running(data, free_port()) as (_, conn):
         sql_rows(conn, 3)
     print("Resident single_s3: durable space, offline reads, rollback, restart and catch-up.", flush=True)
@@ -421,10 +443,11 @@ def transfer_progress(root, port):
         database = (data / "identity.v2").read_bytes()[5:21].hex()
         selected = root / f"store/zdb/database-v2/{database}/selected-v2"
         deadline = time.monotonic() + 15
-        while not selected.exists() or int.from_bytes(selected.read_bytes()[28:36], "little") != 3:
+        while point(selected)[0] != 3:
             if b"archive degraded" in log.read_bytes() or time.monotonic() >= deadline:
                 raise AssertionError(("active upload did not progress", log.read_text()))
             time.sleep(0.05)
+        record_point(selected, 3)
         compare("one slow WAL PUT", len(uploads) == 1 and uploads[0] > 5, True)
         started.clear()
         insert(conn, 2)
@@ -446,9 +469,8 @@ def transfer_progress(root, port):
     with s3["forwarding"](port, forward) as relay, running(data, relay) as (_, conn):
         compare("restart after cancellation", conn.execute("SELECT id FROM items ORDER BY id").fetchall(),
                 [(1,), (2,)])
-        wait_for(lambda: int.from_bytes(selected.read_bytes()[28:36], "little") == 4,
-                 "buffered upload did not publish", timeout=15)
-        HISTORY.position("selector", 4, database=database, token=selected.read_bytes()[-32:].hex())
+        wait_for(lambda: point(selected)[0] == 4, "buffered upload did not publish", timeout=15)
+        record_point(selected, 4)
         compare("one buffered WAL PUT", len(buffered), 1)
 
     stalled, release = Event(), Event()

@@ -1,6 +1,6 @@
 """Fence a live SQL leader during S3 transfer and lose all three member disks."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager, nullcontext
 from functools import partial
 from http.client import HTTPConnection
 import json
@@ -28,6 +28,15 @@ binary = sys.argv[1]
 voter = partial(voter, executable=binary)
 HISTORY = single["HISTORY"]
 NO_CLAIM = b"no claim on the S3 archive"
+
+
+@contextmanager
+def untouched(directory):
+    """Rollback can hide a file that existed briefly. Creating one resets this timestamp."""
+    os.utime(directory, ns=(0, 0))
+    yield
+    compare("no directory entry before the archive check",
+            (directory.stat().st_mtime_ns, list(directory.iterdir())), (0, []))
 
 
 def run(root, port, stack, *, slow=False):
@@ -69,20 +78,21 @@ def run(root, port, stack, *, slow=False):
             marker.unlink()
             directory.chmod(0o500)
             try:
-                single["reject"](command)
+                with untouched(directory):
+                    single["reject"](command)
             finally:
                 directory.chmod(0o700)
             compare("no claim on invalid directory", list((root / "store/zdb").rglob("*")), [])
             key = f"database-v2/{database}/selected-v2"
             s3["request"](port, key, "PUT", b"foreign")
-            single["reject"](command)
+            with untouched(directory):
+                single["reject"](command)
             compare("occupied prefix", selector.read_bytes(), b"foreign")
-            compare("no local bootstrap on collision", list(directory.iterdir()), [])
             single["reject"]([binary, "leader", "recover", *command[3:]])
             s3["request"](port, key, "DELETE", status=204)
-            single["reject"]([*command[:-1], "missing"])
-            single["reject"]([*command[:-4], *single["endpoint"](local["free_port"]())])
-            compare("no local bootstrap while offline", list(directory.iterdir()), [])
+            for unavailable in ([*command[:-1], "missing"], [*command[:-4], *single["endpoint"](local["free_port"]())]):
+                with untouched(directory):
+                    single["reject"](unavailable)
         dsn = local["client"]["local_dsn"](local["HOST"], sql_port)
         if recovered is not None:
             # Freeze election with the candidate waiting on the real voter.
@@ -307,7 +317,8 @@ def live_fork(root, port, stack):
 
     with s3["forwarding"](port, hold) as relay:
         args = [probe, leader, "ha-live", "-", str(relay), f"127.0.0.1:{address}"]
-        with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as process:
+        with HISTORY.call("fork", database=database, epoch=1, member=1) as event, \
+                subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as process:
             try:
                 if not pending.wait(5):
                     raise AssertionError(("missing majority PUT", process.poll()))
@@ -315,7 +326,9 @@ def live_fork(root, port, stack):
                 process.stdin.flush()
                 if not select.select([process.stdout], [], [], 3)[0]:
                     raise AssertionError("fork blocked on S3")
-                compare("replicated fork", process.stdout.readline(), b"fork 2\n")
+                event["reply"] = process.stdout.readline().decode()
+                compare("replicated fork", event["reply"], "fork 2\n")
+                HISTORY.position("replicated", 2, database=database)
                 resume.set()
                 compare("published child", process.wait(timeout=10), 0)
             finally:
@@ -328,16 +341,27 @@ def live_fork(root, port, stack):
         shutil.rmtree(path)
     target = root / "recovered"
     target.mkdir(mode=0o700)
-    compare("restored child", subprocess.check_output([probe, target, "cold", "-", str(port), "-"],
-                                                      timeout=10), b"restored 2\n")
-    output = subprocess.check_output([probe, target / "db.v2", "inspect", "-"], timeout=10, text=True)
-    compare("replicated branch contents", [line for line in output.splitlines() if line.startswith("view ")],
+    with HISTORY.call("restore", database=database) as event:
+        event["reply"] = subprocess.check_output([probe, target, "cold", "-", str(port), "-"], timeout=10, text=True)
+    compare("restored child", event["reply"], "restored 2\n")
+    HISTORY.position("restore", 2, database=database)
+    with HISTORY.call("inspect", database=database) as event:
+        output = subprocess.check_output([probe, target / "db.v2", "inspect", "-"], timeout=10, text=True)
+        event["views"] = [line for line in output.splitlines() if line.startswith("view ")]
+    compare("replicated branch contents", event["views"],
             ["view 0 1 31=62617365 32=6b656570", "view 2 2 31=62617365 32=6b656570"])
     print("Live ha_s3: fork on a TCP majority during PUT, both branches recovered after disk loss.")
 
 
 def attempt(stack, root, member, epoch, address, remote, *, create=False, bucket="zdb", profile=True, **popen):
     """Start a leader. Return its process and DSN, or its diagnostics if it refuses."""
+    with HISTORY.call("leader", member=member, epoch=epoch, create=create, bucket=bucket if profile else None) as event:
+        proc, dsn, errors = start_leader(stack, root, member, epoch, address, remote, create, bucket, profile, popen)
+        event.update(ready=dsn is not None, diagnostic=errors.decode())
+    return proc, dsn, errors
+
+
+def start_leader(stack, root, member, epoch, address, remote, create, bucket, profile, popen):
     sql_port = local["free_port"]()
     args = [*single["endpoint"](remote)[:-1], bucket] if profile else []
     command = [binary, "leader", "create" if create else "recover", root / str(member), database, str(member),
@@ -387,8 +411,10 @@ def initialization(root, port, stack):
         compare("no service without an archive claim", (dsn, diagnostic in errors), (None, True))
         compare("no promise without an archive claim", {n: files(base / n) for n in "23"}, before)
 
-    def refuse_creation(base, address, remote=port, **options):
-        _, dsn, _ = attempt(stack, base, 1, 1, address, remote, create=True, **options)
+    def refuse_creation(base, address, remote=port, *, checked=False, **options):
+        """Refuse after the archive check passed (checked) or before any local write."""
+        with nullcontext() if checked else untouched(base / "1"):
+            _, dsn, _ = attempt(stack, base, 1, 1, address, remote, create=True, **options)
         compare("creation refused with an empty directory", (dsn, list((base / "1").iterdir())), (None, []))
 
     def create_bucket(name):
@@ -431,8 +457,30 @@ def initialization(root, port, stack):
         resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))
 
     for limit in (0, 60, 61, 99):
-        refuse_creation(base, address, preexec_fn=partial(full, limit))
+        refuse_creation(base, address, checked=True, preexec_fn=partial(full, limit))
         compare(("no claim on a full disk", limit), list((store / "zdb").rglob("*")), [])
+
+    # Another cluster takes the prefix right after the check before local
+    # files, or after the second check that precedes the conditional claim.
+    claim = f"database-v2/{database}/cluster-v1"
+    for last in (1, 2):
+        seen = []
+
+        def overtake(request, reply):
+            if "list-type=2" in request.path:
+                seen.append(sorted(p.name.split("-")[0] for p in (base / "1").iterdir()))
+                if len(seen) == last:
+                    s3["request"](port, claim, "PUT", b"foreign")
+            elif request.command == "PUT":
+                seen.append(reply.status)
+            return True
+
+        with s3["forwarding"](port, overtake) as relay:
+            refuse_creation(base, address, relay, checked=True)
+        synced = [".current.v3.blood", "log2", "log2", "run2"]
+        compare(("check before files and claim after sync", last), seen, [[], synced] + [412] * (last == 2))
+        compare("other claim preserved", files(store / "zdb"), {Path(claim): b"foreign"})
+        s3["request"](port, claim, "DELETE", status=204)
     # The reply to the claim is lost. Its unique contents still prove ownership.
     lost = []
 
@@ -457,7 +505,9 @@ def initialization(root, port, stack):
             proc, dsn, _ = attempt(stack, base, 1, 1, address, port, create=True, bucket=bucket)
             with HISTORY.connect(dsn, autocommit=True) as conn:
                 conn.execute("CREATE TABLE items(id bigint PRIMARY KEY, label text)")
-            single["wait_for"]((prefix / "selected-v2").exists, "no recovery point")
+            # The first selector is empty. Wait for the schema and its OID reservation.
+            single["wait_for"](lambda: single["point"](prefix / "selected-v2")[0] == 2, "no recovery point")
+            single["record_point"](prefix / "selected-v2", 2)
             stop(proc)
         stop(two)
         stop(three)

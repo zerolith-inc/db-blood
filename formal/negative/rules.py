@@ -119,6 +119,7 @@ RULES = [
     ("MemberStart", "opened' = (request = current)", 'opened\' = (request = current \\/ request = "local")', "MemberOnly"),
     ("MemberStart", "claim' = claim /", """claim' = (IF claim = "free" THEN "own" ELSE claim) /""", "RetryFree"),
     ("MemberStart", 'phase = "claimed" /\\ phase\'', 'phase \\in {"sealed", "claimed"} /\\ phase\'', "ClaimFirst"),
+    ("MemberStart", '/\\ phase = "checked" /', '/\\ phase \\in {"empty", "checked"} /', "CheckFirst"),
     ("TcpDecision", 'echo == cut # "dead 1"', 'echo == TRUE', "NoLateDecision"),
     ("TcpDecision", r'IF echo /\ cut # "dead 3"', 'IF echo', "NoLateDecision"),
     ("TcpDecision", r'/\ fault # "wrong request" IN', 'IN', "BoundRequest"),
@@ -301,7 +302,7 @@ def reject_other_rules():
 
 
 if __name__ == "__main__":
-    if len(RULES) != 197 or len({r[0] for r in RULES}) != 36:
+    if len(RULES) != 198 or len({r[0] for r in RULES}) != 36:
         raise AssertionError("missing TLC mutation")
     reject_tla_rules()
     reject_other_rules()
