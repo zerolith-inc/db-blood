@@ -183,9 +183,18 @@ Fetching exactly three then draining gives `INSERT 0 0`. Further fetches return
 the same zero count. A local ADD COLUMN between Bind and Execute leaves the
 bound descriptor intact but invalidates the insert at Execute with `42804`.
 
+Each statement in a Simple Query starts at its own first row. PostgreSQL
+18.7 accepts 1,665 through 32,767 RETURNING fields at Parse and Bind, then
+fails with `54011` at Execute. At 32,768 fields (including expanded stars)
+Describe and Execute report `XX000`. Describe statement first sends the
+parameter types. A wrong result format count still fails at Bind with
+`08P01`. A Parse alone leaves earlier writes eligible to commit at Sync.
+
 [Repeated projections](pgwire-portals.md#repeated-columns-and-row-size)
 must fit the portal tuple before any rows are sent. A row that fits the tuple
 but exceeds the DataRow buffer in its bound formats fails only when fetched.
+On a later DataRow error the client receives the preceding rows in that
+fetch, followed by ErrorResponse without a completion tag or suspension.
 Both failures roll back implicit writes. Close can discard unread output.
 
 **Named portals.** The [portal checks](../.ael/portals.k) also compare named

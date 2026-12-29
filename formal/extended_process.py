@@ -1057,6 +1057,36 @@ def insert_returning(exchange, run, observer):
     exchange(send(b"Q", wire["string"](query)), frames["columns"](oid), row(b"10", b"retry"),
              complete("INSERT 0 1"), idle)
     visible(rows + [["10", "retry"]])
+    rows.append(["10", "retry"])
+
+    # A descriptor too wide for Describe is still a valid Parse and Bind.
+    # Sync commits the earlier write even though the new statement cannot run.
+    prefix = "INSERT INTO gifts VALUES(12) RETURNING "
+    almost = prefix + ",".join(["k"] * 32767)
+    exchange(parse("", almost) + bind("p", "") + drain + sync, parsed, bound, (b"E", [b"C54011"]), idle)
+    huge = prefix + ",".join(["*"] * 16384)
+    exchange(run("INSERT INTO gifts VALUES(11)") + parse("huge", huge) + sync,
+             parsed, bound, wire["NO_DATA"], complete("INSERT 0 1"), parsed, idle)
+    rows.append(["11", None])
+    visible(rows)
+    oversized = (b"E", [b"CXX000"])
+    exchange(describe(b"S", "huge") + sync, wire["parameters"](), oversized, idle)
+    exchange(bind("p", "huge", outputs=[1, 0]) + sync, (b"E", [b"C08P01"]), idle)
+    exchange(bind("p", "huge", outputs=[1]) + portal + sync, bound, oversized, idle)
+    exchange(bind("p", "huge", outputs=[0] * 32768) + drain + sync, bound, oversized, idle)
+    exchange(send(b"Q", wire["string"](huge)), oversized, idle)
+    missing = huge + ",missing"
+    exchange(parse("", missing) + sync, (b"E", [b"C42703", f"P{missing.index('missing') + 1}".encode()]), idle)
+    visible(rows)
+
+    # Each statement starts at row zero even after a SELECT or another INSERT.
+    desc = wire["description"](column("k", 20, 8, table=oid, number=1))
+    inserted = complete("INSERT 0 1")
+    batch = ("INSERT INTO gifts VALUES(12) RETURNING k; INSERT INTO gifts VALUES(13) RETURNING k;"
+             "SELECT * FROM gifts WHERE k=12; INSERT INTO gifts VALUES(14) RETURNING k")
+    exchange(send(b"Q", wire["string"](batch)), desc, row(b"12"), inserted, desc, row(b"13"), inserted,
+             frames["columns"](oid), row(b"12", None), complete("SELECT 1"), desc, row(b"14"), inserted, idle)
+    visible(rows + [[str(i), None] for i in (12, 13, 14)])
 
 
 def named_fetch(exchange, observer):
