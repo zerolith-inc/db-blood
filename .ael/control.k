@@ -209,7 +209,7 @@ ael.Operation(ref.component("control"), "request") {
     statement = "Expose versioned JSON operations under /v1 with explicit database scope and stable results for automation."
     interface = ref.interface("branch_api")
     pre = [
-        "Use POST /v1/databases for creation, POST /v1/imports for independent import and GET /v1/requests/{id} for the operator's database creation and import outcomes. Database-relative paths use /v1/databases/{database} with DatabaseId and immutable resource IDs.",
+        "Use POST /v1/databases for creation, POST /v1/imports for independent import and GET /v1/requests/{id} for the operator's database creation outcomes. Database-relative paths use /v1/databases/{database} with DatabaseId and immutable resource IDs.",
         "A mutation carries request_id and its typed payload. Resolve CLI names including destination parents to IDs once before submission. Require authority to see occupied names in the destination namespace before testing availability. Deny creation independently of occupancy otherwise."
     ]
     post = [
@@ -243,8 +243,7 @@ ael.Operation(ref.component("control"), "command") {
     statement = "Map CLI operations to the management API with named targets or IDs, an explicit context and reusable request IDs."
     interface = ref.interface("cli")
     post = [
-        "Support start for local bootstrap, database create NAME, branch ttl NAME --seconds SECONDS or --clear, and branch view NAME --at CUT for a read-only target.",
-        "Use request show REQUEST_ID to query the current database first. On a missing outcome (404), look up the operator outcome at GET /v1/requests/{id}. Keep recorded database decisions, including terminal rejections. Accept --operator only on request show to query the operator directly, even when both scopes have the same ID.",
+        "Support start for local bootstrap, database create NAME, request show REQUEST_ID, branch ttl NAME --seconds SECONDS or --clear, and branch view NAME --at CUT for a read-only target.",
         "Support branch create NAME --from-template SOURCE --at VERSION for explicit template approval and creation, branch protect NAME and branch unprotect NAME.",
         "Support branch create NAME --from SOURCE [--at CUT] [--ttl SECONDS], list, drop, diff LEFT RIGHT, and branch create NAME --snapshot ID.",
         "Support snapshot create NAME --from SOURCE [--at CUT], list, drop and read-only connection details. Support access grant, access issue --grant ID --ttl SECONDS --output FILE, access revoke --grant ID or --credential ID and history filtered by agent and run.",
