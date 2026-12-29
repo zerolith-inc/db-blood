@@ -11,6 +11,9 @@ import shutil
 ROOT = Path(__file__).resolve().parents[1]
 # Model, changed expression, replacement, required original detector.
 RULES = [
+    ("BranchProtection", 'Active /\\ ttl = "none"', "Active", "Exclusive"),
+    ("BranchProtection", r"Active /\ ~guarded /\ ttl'", r"Active /\ ttl'", "Exclusive"),
+    ("BranchProtection", r"live /\ ~guarded /\ live' = FALSE", r"live /\ live' = FALSE", "Exclusive"),
     ("ProtectedAdmission", "Branch(s) # Branch(last)", "s # last", "FairShare"),
     ("ProtectedAdmission", r"StartWork == /\ queued = {}", r"StartWork == /\ TRUE", "Priority"),
     ("ProtectedAdmission", r"Recover == /\ recovery", r'Recover == /\ active = "" /\ recovery', "Reserve"),
@@ -301,7 +304,7 @@ def reject_other_rules():
 
 
 if __name__ == "__main__":
-    if len(RULES) != 163 or len({r[0] for r in RULES}) != 30:
+    if len(RULES) != 166 or len({r[0] for r in RULES}) != 31:
         raise AssertionError("missing TLC mutation")
     reject_tla_rules()
     reject_other_rules()
