@@ -463,7 +463,7 @@ def interrupted_carry(root, case):
 
     receipt = Path("log2-1/lineage.v3")
     original = (db / receipt).read_bytes()
-    if case == "manifest":
+    if case in ("manifest", "repeat"):
         # Complete the identical checkpoint elsewhere to obtain its selector.
         peer = root / "peer"
         shutil.copytree(db, peer)
@@ -471,6 +471,13 @@ def interrupted_carry(root, case):
         staged = (peer / "current.v3").read_bytes()
         compare("staged identity", hashlib.sha256(staged).digest(), original[4:36])
         (db / ".current.v3.blood-tmp-7-8").write_bytes(staged)
+        if case == "repeat":
+            # Recovery can abandon this switch. The next checkpoint may
+            # reuse the generation number after an additional edit.
+            invoke(db, "parent", cases["parent"])
+            invoke(db, "collect", cases["parent"])
+            invoke(db, "inspect", cases["parent"])
+            return
         invoke(other, "collect", cases["seed"])
         foreign = (other / receipt).read_bytes()
         assert foreign[76:-32] == original[76:-32] and foreign[4:36] != original[4:36]
@@ -648,7 +655,7 @@ if __name__ == "__main__":
         (remote / "store/zdb").mkdir(parents=True)
         with server(remote, writable=True) as (port, _):
             quiescent_retry(remote, port)
-        for case in ("retry", "manifest", "tokens", "scratch", "selector"):
+        for case in ("retry", "manifest", "tokens", "scratch", "selector", "repeat"):
             interrupted_carry(Path(tmp) / case, case)
         publish(Path(tmp) / "publish")
         for last in (4, 6):
