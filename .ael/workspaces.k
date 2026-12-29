@@ -12,6 +12,7 @@ ael.Operation(ref.component("control"), "masked_copy") {
     title = "Provision a masked workspace"
     interface = ref.interface("branch_api")
     statement = "POST /masked-branches or zerolith branch mask NAME --from SOURCE --policy FILE [--ttl SECONDS] creates an isolated sanitized root under the management request contract."
+    description = "Derive the policy revision from the canonical rules and optional revision label, independent of rule order, request ID and destination name. Return the revision in the receipt."
     pre = ["Require a database administrator with complete source export, fork and destination creation rights within the same database and protection scope. Resolve one retained cut, schema and explicit policy revision. Do not grant the recipient access to the source."]
     post = [
         "For every included table require explicit column rules keyed by stable identity and type. Support explicit keep, typed constant, NULL and consistent synthetic replacement per equivalence group. No implicit keep. Reject missing rules, changed types, extra columns, unsupported dependencies, invalid defaults or inconsistent foreign key mappings. Do not expose the mapping.",
@@ -26,6 +27,7 @@ ael.Operation(ref.component("control"), "explain_work") {
     title = "Explain changes and storage ownership"
     interface = ref.interface("branch_api")
     statement = "Expose scoped row provenance and retained bytes, and use named snapshots as agent checkpoints."
+    description = "Return unavailable for a visible row with pruned or inaccessible attribution without identifying its origin. In retention accounting count only installed run files as physical. Report the logical encoded size of all retained runs as an estimate, and the WAL and checkpoint directory as recovery dependencies."
     post = [
         "GET /branches/{id}/origin or zerolith branch origin NAME --table TABLE --key JSON [--at CUT] resolves a stable primary key at a permitted cut. Return latest committed logical mutation, version, transaction, authenticated principal and optional authenticated agent and run. Distinguish caller labels. For approved changes include the approval and original change where authorized. Omit writes rolled back, retries, compaction and re-encoding. A masked root starts new provenance.",
         "Require history and current row access. Return the same absent result for invisible and absent keys. Return unsupported_key without an unambiguous primary key. Return unavailable for pruned or inaccessible attribution, never guess from current ownership. Do not expose raw SQL or prior values. An inherited row keeps its permitted attribution across fork and restore. Suppress inaccessible template and out-of-scope provenance.",
@@ -50,7 +52,18 @@ ael.Flow("workspace_protection_cases") {
     preserves = [ref.invariant("masked_lineage"), ref.invariant("reachable_history"), ref.invariant("scope_binding"), ref.invariant("request_identity")]
 }
 
+impl.Bind(ref.flow("workspace_protection_cases")) {
+    verified_by = [
+        impl.file("formal/workspace_protection_process.py", purpose = "Reject invalid policies and cross-scope operations and inspect a restored, forked and imported masked root."),
+        impl.file("formal/agent_work_process.py", purpose = "Query SQL and approval provenance and local storage ownership over the management socket.")
+    ]
+}
+
 impl.Bind(ref.invariant("masked_lineage")) {
-    verified_by = [impl.file("formal/Masked.als", purpose = "Check bounded inheritance, raw reachability and exclusion from approval for fork and restore descendants.")]
-    unverified = [impl.Gap { reason = "Run the actual transformation, metadata, export, staging cleanup, cross-root and provenance trials on Blood." }]
+    verified_by = [
+        impl.file("pkg/branches/decision_tests.blood", purpose = "Preserve independent masked ancestry through pruning and repeated recovery."),
+        impl.file("formal/workspace_protection_process.py", purpose = "Exercise local SQL and administrator operations against a release server across SIGKILL."),
+        impl.file("formal/Masked.als", purpose = "Check bounded inheritance, raw reachability and exclusion from approval for fork and restore descendants.")
+    ]
+    unverified = [impl.Gap { reason = "Verify foreign key mappings, interrupted full rewrites, remote reclamation and failover on Blood." }]
 }

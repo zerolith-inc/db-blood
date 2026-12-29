@@ -1,0 +1,89 @@
+namespace transactions
+
+// One durable grant covers consecutive short requests. A request holds
+// part of it while running and returns the rest without another write.
+// After a crash the whole outstanding grant counts as spent.
+priv const GRANT_MS: u64 = 50
+priv const LOW_MS: u64 = 25
+
+// What one request can still use, including its own hold.
+@derive(Copy, Eq, Show)
+pub struct TimeHold { held: u64, available: u64 }
+
+// Includes every outstanding grant.
+pub fn Engine.elapsed(e: Engine, principal: str) -> u64 { e.db.work_elapsed(principal) }
+
+pub fn Engine.granted(e: Engine, principal: str) -> u64 {
+    for account in e.accounts { if account.principal == principal { return account.granted_ms } }
+    0
+}
+
+priv fn time_limit(e: Engine, principal: str) -> u64 {
+    let .Some((_, policy)) = e.policy(principal) else { return std.u64.MAX }
+    policy.time_limit ?? std.u64.MAX
+}
+
+priv fn time_slot(mut e: Engine, principal: str) -> u64 fails { branches.Error } {
+    let .Some(work) = e.account(principal)? else { fail branches.Error.Corrupt }
+    work.slot
+}
+
+// Move the durable total before the ledger. On failure the handle is fenced.
+priv fn regrant(mut e: Engine, slot: u64, total: u64, granted: u64)
+    needs { std.sys.Fs, commit.Events } fails { branches.Error } {
+    e.db.save_elapsed(e.accounts[slot].principal.clone(), total)?
+    e.accounts[slot].granted_ms = granted
+}
+
+// Called before dispatch with no hold and then at every check while the
+// request runs. Read the live policy so that edits apply to waiters too.
+// A request may continue only while used stays below available.
+pub fn Engine.hold_time(mut e: Engine, principal: str, held: u64, used: u64) -> TimeHold
+    needs { std.sys.Fs, commit.Events } fails { branches.Error } {
+    let slot = time_slot(mut e, principal)?
+    let total = e.elapsed(principal)
+    let granted = e.accounts[slot].granted_ms
+    let spare = granted - e.accounts[slot].held_ms
+    let room = time_limit(e, principal) - total
+    let available = std.num.min(room, std.u64.MAX - spare - held) + spare + held
+    if used >= available { return .{ held, available } }
+    let low = std.num.min(available - used, LOW_MS) + used
+    if held >= low { return .{ held, available } }
+    let next = std.num.min(available - used, GRANT_MS) + used
+    if spare + held >= low { next = std.num.min(next, spare + held) }
+    else { let extra = next - held - spare; regrant(mut e, slot, total + extra, granted + extra)? }
+    e.accounts[slot].held_ms = e.accounts[slot].held_ms - held + next
+    .{ held: next, available }
+}
+
+// A synchronous call can overrun its hold before the next check. Charge
+// the overrun up to the limit, never more than the principal had left.
+pub fn Engine.finish_time(mut e: Engine, principal: str, held: u64, used: u64)
+    needs { std.sys.Fs, commit.Events } fails { branches.Error } {
+    let slot = time_slot(mut e, principal)?
+    let total = e.elapsed(principal)
+    let granted = e.accounts[slot].granted_ms
+    let cover = granted - e.accounts[slot].held_ms + held
+    let lack = if used > cover { std.num.min(used - cover, time_limit(e, principal) - total) } else { 0u64 }
+    if lack != 0 { regrant(mut e, slot, total + lack, granted + lack)? }
+    e.accounts[slot].held_ms -= held
+    e.accounts[slot].granted_ms -= std.num.min(used, cover + lack)
+}
+
+// Return the part of a grant that no running request holds.
+pub fn Engine.settle_time(mut e: Engine, principal: str)
+    needs { std.sys.Fs, commit.Events } fails { branches.Error } {
+    for slot in 0..e.accounts.len() {
+        if e.accounts[slot].principal != principal { continue }
+        let held = e.accounts[slot].held_ms
+        let spare = e.accounts[slot].granted_ms - held
+        if spare != 0 { regrant(mut e, slot, e.elapsed(principal) - spare, held)? }
+        return
+    }
+}
+
+pub fn Engine.settle_idle(mut e: Engine) needs { std.sys.Fs, commit.Events } fails { branches.Error } {
+    for slot in 0..e.accounts.len() {
+        if e.accounts[slot].held_ms == 0 { e.settle_time(e.accounts[slot].principal.clone())? }
+    }
+}

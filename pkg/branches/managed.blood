@@ -40,10 +40,14 @@ priv fn valid_actor(actor: Actor) -> bool {
 }
 
 priv fn check_request(actor: Actor, request_id: str, action: Action, now: u64, parent_id: Option<u64>) fails { Error } {
-    if parent_id.is_some() && !(action is .Fork { .. }) && !(action is .Restore { .. }) { fail .Invalid }
+    if parent_id.is_some() && !(action is .Work(_)) && !(action is .Fork { .. }) && !(action is .Restore { .. }) { fail .Invalid }
     if actor.principal == EXPIRY_ACTOR {
         let .Drop(id) = action else { fail .Invalid }
         if request_id != "$id" || actor.agent.is_some() || actor.run.is_some() { fail .Invalid }
+        return
+    }
+    if action is .Work(w) && (w.kind == "commit" || w.kind == "aborted" || w.kind == "readonly") {
+        if !request_id.starts_with("\0work:") || !valid_actor(actor) { fail .Invalid }
         return
     }
     if !valid_actor(actor) || !valid_request_id(request_id) { fail .Invalid }
@@ -93,6 +97,7 @@ priv fn lifecycle(action: Action, guarded: bool, end: Option<u64>, now: u64) -> 
 priv fn decide(c: Catalog, action: Action, now: u64, parent_id: Option<u64>,
     selection: Selection = .Resolve) -> Outcome fails { Error } {
     match action {
+        .Work(w) => decide_work(c, w, now, parent_id)?,
         .Issue(req) => issue_decision(c, req, now)?,
         .RevokeCredential(id) => {
             if credential(c.receipts, id).is_none() || withdrawn(c.receipts, id) { return .Missing }
@@ -112,7 +117,7 @@ priv fn decide(c: Catalog, action: Action, now: u64, parent_id: Option<u64>,
         },
         .Template { branch, version, name } => {
             let .Ok(i) = try find_root(c.live, branch) else { return .Missing }
-            if c.live[i].scope != 0 { return .Missing }
+            if c.live[i].scope != 0 || lineage(c, branch) != 0 { return .Missing }
             let .Ok(source) = try resolve(c, branch, .Version(version), now, selection) else { return .Expired }
             if (try free_name(c.live, std.bytes.of_str(name))) is .Err(_) { return .Occupied }
             .Created { source, expires_at: .None }
@@ -175,6 +180,7 @@ priv fn recorded_decision(c: Catalog, time: u64, item: Receipt,
 priv fn effect(item: Receipt) -> Option<Edit> fails { Error } {
     match item.outcome {
         .Created { source, .. } => match item.action {
+            .Work(w) => .Some(.Fork { source, name: std.bytes.of_str(w.name) }),
             .Template { name, .. } | .Fork { name, .. } | .Restore { name, .. } => .Some(.Fork { source, name: std.bytes.of_str(name) }),
             _ => fail .Invalid,
         },
@@ -210,7 +216,7 @@ priv fn scope_of(receipts: Vec<Receipt>, target: u64) -> u64 fails { Error } {
         let row = receipts[i]
         let next = match row.action {
             .Template { .. } => return id,
-            .Fork { .. } => row.parent_id ?? 0,
+            .Work(_) | .Fork { .. } => row.parent_id ?? 0,
             .Restore { pin, .. } => row.parent_id ?? pin,
             .Pin { branch, .. } => branch,
             _ => fail .Invalid,
@@ -267,6 +273,7 @@ pub fn Database.request(mut db: Database, now: u64, actor: Actor, request_id: st
         if prior.action != action || prior.parent_id != parent_id { fail Error.Conflict }
         return prior
     }
+    if action is .Template { branch, .. } && db.masked(branch) { fail Error.Conflict }
     if db.clock_behind(now) { fail Error.Invalid }
     check_request(actor, request_id, action, now, parent_id)?
     // A fresh allocation can reclaim a due name even before the next
@@ -318,6 +325,7 @@ priv fn valid_receipts(c: Catalog, mut facts: Vec<Fact>) -> bool {
                 let i = node_index(c, last)
                 if i < c.nodes.len() && c.nodes[i].id == last && c.nodes[i].prior != source { return false }
                 match item.action {
+                    .Work(w) => if w.kind != "mask" || source != 0 { return false },
                     .Restore { pin, .. } => {
                         if source >= pin || pin >= last { return false }
                         if !claim(mut facts, pin, .Pin(source)) { return false }
@@ -327,6 +335,20 @@ priv fn valid_receipts(c: Catalog, mut facts: Vec<Fact>) -> bool {
                     _ => return false,
                 }
                 .Cut(last)
+            },
+            .Recorded => {
+                let .Work(w) = item.action else { return false }
+                if w.kind == "preview" {
+                    if w.source_version >= last || w.target_version >= last || w.base >= last ||
+                        !claim_cut(mut facts, w.source_version, w.source) || !claim_cut(mut facts, w.target_version, w.target) { return false }
+                    if open_review(c, last, c.times[c.version]) {
+                        for cut in [w.base, w.source_version, w.target_version] {
+                            let i = node_index(c, cut)
+                            if i >= c.nodes.len() || c.nodes[i].id != cut { return false }
+                        }
+                    }
+                }
+                if publishes(w) { .Cut(w.target) } else { .Decision }
             },
             .Exported(cut) => {
                 let .Export { branch, .. } = item.action else { return false }
