@@ -1,6 +1,6 @@
 # Zerolith DB documentation
 
-Start with the [Developer Preview](../README.md) to run the branch demo and local SQL server.
+Start with the [branch demo](../README.md#try-a-branch) or [run the local SQL server](../README.md#try-sql).
 The [milestones](milestones.md) track which acceptance criteria have passed on the engine.
 The [Phase 1 specification](phase-1.md) also describes planned features.
 

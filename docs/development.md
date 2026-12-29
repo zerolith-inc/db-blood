@@ -47,7 +47,7 @@ nix develop -c python3 -I - <<'PYTHON'
 from pathlib import Path
 from runpy import run_path
 
-directory = Path.home() / ".zerolith-preview"
+directory = Path.home() / ".zerolith-local"
 directory.mkdir(mode=0o700)
 run_path("formal/local_process.py")["configure"](directory)
 PYTHON
@@ -59,7 +59,7 @@ must be private (0700) and either empty or a valid local store.
 
 ```sh
 out=$(nix build --no-link --print-out-paths)
-ZEROLITH_ADMIN_FILE="$HOME/.zerolith-preview/operator" "$out/bin/zerolith" start --data-dir "$HOME/.zerolith-preview/data" --port 5432
+ZEROLITH_ADMIN_FILE="$HOME/.zerolith-local/operator" "$out/bin/zerolith" start --data-dir "$HOME/.zerolith-local/data" --port 5432
 ```
 
 In another shell at the repository root, connect with PostgreSQL 18's
@@ -67,7 +67,7 @@ In another shell at the repository root, connect with PostgreSQL 18's
 the server, run just the `SELECT` statement.
 
 ```sh
-nix develop -c env PGPASSFILE="$HOME/.zerolith-preview/pgpass" psql -X -w \
+nix develop -c env PGPASSFILE="$HOME/.zerolith-local/pgpass" psql -X -w \
   'host=127.0.0.1 port=5432 user=postgres dbname=main sslmode=disable require_auth=scram-sha-256' \
   -c 'CREATE TABLE example(k bigint PRIMARY KEY); INSERT INTO example VALUES (1); SELECT * FROM example'
 ```

@@ -4,8 +4,8 @@ A self-hosted relational database written in [Blood](https://github.com/anomalyc
 Fork a database at a commit, change rows and columns on the new branch, and keep
 working on the original. The branches share their history and store their own changes.
 
-**Developer Preview** · Use disposable data. The local server speaks a subset of the
-PostgreSQL 18 protocol. SQL support is partial, and storage formats can change between builds.
+The local server supports a subset of PostgreSQL 18 SQL and wire protocol features.
+Use disposable data while storage formats are subject to change.
 
 [Documentation](docs/README.md) · [Roadmap](docs/milestones.md) · [Contributing](CONTRIBUTING.md) · [Fair Source license](LICENSE.md)
 

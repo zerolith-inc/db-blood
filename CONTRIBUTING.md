@@ -1,4 +1,4 @@
-# Contributing to the Zerolith DB Developer Preview
+# Contributing to Zerolith DB
 
 For a bug report, include your revision, platform, a minimal reproduction and what you expected and observed. Report security issues privately using [SECURITY.md](SECURITY.md).
 

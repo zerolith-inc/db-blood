@@ -1,6 +1,6 @@
 # Zerolith DB Phase 1 review guide
 
-> **Phase 1 specification.** For working commands and current limitations, see the [Developer Preview](../README.md).
+> Phase 1 is a development milestone. See the [README](../README.md) for working commands and current limitations.
 
 The goal is to let you use your existing PostgreSQL applications and give an agent a writable database forked from a point in production history. The agent can add columns or delete rows without affecting production. When the work is done, you can inspect the diff and discard the entire branch. To bring changes from a regular fork into production, an administrator must review their effects on production and explicitly approve them.
 

@@ -70,7 +70,7 @@ Work through the list in order, starting with the first unchecked item. Check of
 
   **Progress** — The [local connection checks](verification-map.md#m6-local-connections) verified administrator access to `main`, initial data loading, waits, disconnects and reading data back after shutdown. Remaining work includes branching and diffs through the management API and CLI, connections restricted to a work branch and comparisons between parent and child after restart.
 
-## Failure handling and release
+## Failure handling and Phase 1 acceptance
 
 - [ ] **M7 S3, replication and operations**
 

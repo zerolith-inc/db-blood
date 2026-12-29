@@ -7,6 +7,6 @@ Include the revision, operating system, affected configuration, expected and obs
 behavior, and a minimal example using synthetic data. Remove passwords, access keys,
 connection strings and customer data from logs before sharing them.
 
-The Developer Preview is for local evaluation with disposable data. The SQL server
+Use disposable data for local evaluation. The SQL server
 listens on IPv4 loopback and accepts administrator connections without TLS.
 Keep it on a trusted machine and do not expose it through a proxy or port forward.
