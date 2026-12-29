@@ -54,6 +54,8 @@ ael.Flow("decision_recovery_cases") {
 impl.Bind(ref.flow("preflight_cases")) {
     verified_by = [
         impl.file("tools/readiness", purpose = "Reconcile the complete evaluated specification with runtime observations, candidate obligations and gaps."),
+        impl.file(".github/scripts/ci_plan.py", purpose = "Select affected verification groups for pull requests while failing closed to full verification."),
+        impl.file(".github/scripts/test_ci_plan.py", purpose = "Verify pull-request path classification and fail-closed controls."),
         impl.file("formal/vectors/operations.tsv", purpose = "Require one primary schedule per qualified operation and preserve all additional operation-to-flow edges."),
         impl.file("formal/vectors/preflight.tsv", purpose = "Map each invariant to its distinguishing failure, reference source, expected detector and candidate condition."),
         impl.file("formal/negative/rules.py", purpose = "Challenge TLC, Lean, Alloy and Z3 in private copies."),

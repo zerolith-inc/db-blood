@@ -88,3 +88,36 @@ fi
 jq -e '.suites.reference == "failed" and .suites.stress == "failed" and
        .suites.independent == "not_run" and .product == "pending" and
        (.failure | contains("ci-models.revision"))' target/evidence/readiness.json >/dev/null
+
+# Exercise incremental PR collection and reject missing observations or unknown groups.
+rm -rf target/evidence
+mkdir -p target/evidence
+echo "Blood asan: 545 tests, 552 cases" >target/evidence/ci-stress-asan.log
+echo "42 $(git rev-parse HEAD)" >target/evidence/ci-stress-asan.revision
+GITHUB_RUN_ID=42 CHECKS_RESULT=success tools/readiness collect --groups stress-asan >/dev/null
+jq -e '.mode == "incremental" and .selected_groups == ["stress-asan"] and
+       .suites.stress == "passed_partial" and .suites.reference == "skipped_unchanged" and
+       .suites.independent == "skipped_unchanged"' target/evidence/readiness.json >/dev/null
+if GITHUB_RUN_ID=42 CHECKS_RESULT=failure tools/readiness collect --groups stress-asan >log 2>&1; then
+    echo "accepted failed incremental group" >&2
+    exit 1
+fi
+grep -Fq 'verification group failed or skipped' log || { cat log; exit 1; }
+echo "no witness here" >target/evidence/ci-stress-asan.log
+if GITHUB_RUN_ID=42 CHECKS_RESULT=success tools/readiness collect --groups stress-asan >log 2>&1; then
+    echo "accepted missing incremental stress witness" >&2
+    exit 1
+fi
+grep -Fq 'stress-asan: missing observation Blood asan:' log || { cat log; exit 1; }
+echo "nonempty but missing model witnesses" >target/evidence/ci-models.log
+echo "42 $(git rev-parse HEAD)" >target/evidence/ci-models.revision
+if GITHUB_RUN_ID=42 CHECKS_RESULT=success tools/readiness collect --groups models >log 2>&1; then
+    echo "accepted missing incremental model witnesses" >&2
+    exit 1
+fi
+grep -Fq 'TLC rejected  only 0/198 results' log || { cat log; exit 1; }
+if GITHUB_RUN_ID=42 CHECKS_RESULT=success tools/readiness collect --groups unknown >log 2>&1; then
+    echo "accepted unknown incremental group" >&2
+    exit 1
+fi
+grep -Fq "invalid incremental verification groups: 'unknown'" log || { cat log; exit 1; }

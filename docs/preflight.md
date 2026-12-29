@@ -29,7 +29,7 @@ In a new clone, inspect existing settings and hooks with `git config --get core.
 git config --local core.hooksPath .githooks
 ```
 
-For product or verification changes, the hook exports the staged files to a temporary directory and runs `ael check --strict` and `tools/verify before`. A verifier that differs from its pin or an incomplete operation or invariant mapping blocks the commit. On failure, inspect the staged changes with `git diff --cached`. Review intentional changes before recording them with `ael pin`. The hook cannot assess the order of experiments or the validity of expected results. CI also runs the verifier from the base revision and the full test suite.
+For product or verification changes, the hook exports the staged files to a temporary directory and runs `ael check --strict` and `tools/verify before`. A verifier that differs from its pin or an incomplete operation or invariant mapping blocks the commit. On failure, inspect the staged changes with `git diff --cached`. Review intentional changes before recording them with `ael pin`. The hook cannot assess the order of experiments or the validity of expected results. CI also runs the verifier from the base revision. On pull requests, CI runs the verification groups affected by the changed paths (skipping unchanged independent groups and heavy suites on documentation-only changes, while failing closed to the full suite on CI, Nix, AEL, or unrecognized paths). Pushes to `main`, manual dispatches, and scheduled runs always execute the full test suite.
 
 ## Evidence requirements
 

@@ -255,7 +255,9 @@ def sql_server(stack, roots, traffic):
         # A new login cannot resolve its database without the latest history.
         code, out, err = execute(dsn, SELECT)
         require((code, out, err.endswith(b"FATAL:  WAL majority unavailable\n")), (2, b"", True))
-        require(refused_login(psycopg.conninfo.conninfo_to_dict(dsn)["port"]), b"57P03")
+        code = refused_login(psycopg.conninfo.conninfo_to_dict(dsn)["port"]).decode()
+        traffic[-1]["error"] = code
+        require(code, "57P03")
 
     original, old = leader(1, 1, 3, port)
     check(old, "CREATE TABLE items (id bigint PRIMARY KEY, label text)", b"CREATE TABLE\n")
