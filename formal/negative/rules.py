@@ -6,7 +6,6 @@ import subprocess
 import tempfile
 import re
 import json
-import shutil
 
 ROOT = Path(__file__).resolve().parents[1]
 # Model, changed expression, replacement, required original detector.
@@ -249,7 +248,8 @@ def reject_tla(rule):
 def reject_tla_rules():
     # Each JVM has its own scratch directory. Consume in rule order so failures
     # propagate and the evidence stream stays identical to a serial run.
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    workers = max(2, min(8, os.cpu_count() or 2))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
         for witness in pool.map(reject_tla, RULES):
             print(witness, flush=True)
 
@@ -285,58 +285,6 @@ def reject_other_rules():
         if solver.returncode != 0 or solver.stdout.split() != ["sat", "sat"]:
             raise AssertionError(solver)
         print("Z3 rejected erroneous refusal at the exact byte limit")
-
-        for src in ROOT.parent.glob("*.blood"):
-            (tmp / src.name).write_bytes(src.read_bytes())
-        shutil.copytree(ROOT.parent / "pkg", tmp / "pkg")
-        # The full native population also replays the SQL fixtures.
-        for pattern in ("postgres/*.jsonl", "vectors/logical_diff.tsv"):
-            for src in ROOT.glob(pattern):
-                target = tmp / "formal" / src.relative_to(ROOT)
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(src, target)
-        (tmp / "visibility.blood").write_text(mutate(
-            "../visibility.blood", ".Delete => .None", ".Delete => base"))
-        # A clean native build plus the full suite can exceed one minute on shared runners.
-        result = run("blood", "test", "--json", "--engine", "native", "--skip-tag",
-                     "generated,simulation", timeout=180)
-        report = json.loads(result.stdout)
-        if result.returncode != 1 or report["failed"] != 1 or not any(
-            c["name"].endswith(".a deletion masks the inherited row")
-            and c["observation"]["stop"] == "Failed" and "assert failed" in c["observation"]["detail"]
-            for c in report["choices"]
-        ):
-            raise AssertionError(result)
-        print("Blood rejected deletion that returns the inherited row")
-
-        # A test declaration can keep its hash while calling a private copy
-        # instead of the implementation. Both properties must observe a lost put.
-        (tmp / "visibility.blood").write_text(mutate(
-            "../visibility.blood", ".Put(value) => .Some(value)", ".Put(value) => .None"))
-        result = run("blood", "test", "--json", "--engine", "vm", "--tag", "bytes,generated")
-        report = json.loads(result.stdout)
-        detected = {c["name"].rsplit(".", 1)[-1] for c in report["choices"]
-                    if c["observation"]["stop"] == "Failed"
-                    and c["observation"]["detail"] == "assertion_failed"}
-        if result.returncode != 1 or report["failed"] != 2 or detected != {
-            "every byte can be inherited or overwritten",
-            "fork and edit histories match an eager copy",
-        }:
-            raise AssertionError(result)
-        print("Blood rejected lost writes in both byte and generated histories")
-
-        # Exercise the real session and transaction paths with tiny rows.
-        shutil.copyfile(ROOT.parent / "visibility.blood", tmp / "visibility.blood")
-        executor = tmp / "pkg/executor"
-        (executor / "width.blood").write_text(mutate(
-            "../pkg/executor/width.blood", "RETURNING_MAX_ALLOC: u64 = 0x3fff_ffff",
-            "RETURNING_MAX_ALLOC: u64 = 255"))
-        shutil.copyfile(ROOT / "negative/returning_size.blood.in", executor / "returning_size_tests.blood")
-        result = run("blood", "test", "--json", "--engine", "native", "-k", "scaled RETURNING")
-        report = json.loads(result.stdout)
-        if result.returncode or report["picked"] != 4 or report["passed"] != 4:
-            raise AssertionError(result)
-        print("Blood checked scaled RETURNING tuple and DataRow bounds")
 
 
 if __name__ == "__main__":

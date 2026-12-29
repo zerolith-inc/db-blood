@@ -107,6 +107,13 @@
           ZDB_ORM_MODULES = "${ormModules}/node_modules";
           AEL_NO_DAEMON = "1";
         };
+        models = pkgs.mkShell {
+          packages = with pkgs; [
+            lean4 tlaplus alloy6 z3
+            (python3.withPackages (p: [ p.hypothesis ]))
+            jq git cacert coreutils
+          ];
+        };
         review = reviewShell pkgs;
         rust-reference = pkgs.mkShell {
           packages = with pkgs; [
