@@ -559,6 +559,34 @@ def decision_io(stack, root, traffic, publish, cleanup=False):
     require(accepted(one.serve("fresh", three)[0]), ["A", "B"] if publish else ["A"])
 
 
+def completed_cleanup(stack, root, traffic, publish, blocked):
+    """Only the final cleanup differs between the control and the fault."""
+    one, _, three = start_at_a(stack, root, traffic)
+    vote = three.send("follow " + one.send("propose 1 B"))
+    command = "publish " + vote if publish else "fresh"
+    expected = ["A", "B"] if publish else ["A"]
+    request = one.send(three.send(one.send(command)))
+    require(request.split()[0], "decide")
+    channel, = root.glob("decision-*")
+    reply = three.send(request)
+    require(wal(reply), expected)
+    require(three.send("publication"), str(len(expected)))
+    if blocked:
+        channel.mkdir()
+        (channel / "busy").touch()
+    require(accepted(one.send(reply)), expected)
+    require(accepted(one.serve("fresh", three)[0]), expected)
+
+    # Replay the exact result for the same history but a different challenge.
+    again = one.send(three.send(one.send(command)))
+    require(again.split()[0], "decide")
+    require(json.loads(again.split()[1])["leader"]["challenge"] != json.loads(reply)["challenge"], True)
+    require(one.send(reply), "unknown" if publish else "unavailable")
+    require(accepted(one.serve("fresh", three)[0]), expected)
+    one = restart(stack, root, one, traffic)
+    require(accepted(one.serve("fresh", three)[0]), expected)
+
+
 def malformed_reply(stack, root, fault, traffic):
     """Corrupt a complete line at each stage of the same publication."""
     def corrupt(reply):
@@ -679,6 +707,12 @@ if __name__ == "__main__":
             traffic[key] = []
             with tempfile.TemporaryDirectory() as root, ExitStack() as stack:
                 decision_io(stack, Path(root) / key, traffic[key], publish, cleanup=True)
+            for blocked in (False, True):
+                key = ("publish" if publish else "fresh") + ("-cleanup-blocked" if blocked else "-cleanup-control")
+                active = dict(schedule=key)
+                traffic[key] = []
+                with tempfile.TemporaryDirectory() as root, ExitStack() as stack:
+                    completed_cleanup(stack, Path(root) / key, traffic[key], publish, blocked)
         active = dict(schedule="check")
         check(runs)
     except Exception as error:
