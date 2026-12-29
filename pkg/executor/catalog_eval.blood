@@ -5,15 +5,48 @@ priv fn ordered(oid: u64, value: Option<str>) -> Option<str> fails { Diagnostic 
     .Some(order_text(oid, text)?)
 }
 
-priv struct ScalarEffects { settings: Vec<SettingChange> = [], row: u64 = 0, calls: u64 = 0 }
+priv struct MemberSet { empty: bool = false, has_null: bool = false, members: Set<str> = Set.new() }
+
+priv struct ScalarEffects {
+    settings: Vec<SettingChange> = [],
+    row: u64 = 0,
+    calls: u64 = 0,
+    exists_cache: Map<Vec<u8>, bool> = Map.new(),
+    scalar_cache: Map<Vec<u8>, Option<str>> = Map.new(),
+    member_cache: Map<Vec<u8>, MemberSet> = Map.new(),
+}
+
+priv fn sublink_cache_key(id: u64, slots: [u64], row: [Option<str>]) -> Option<Vec<u8>> {
+    if id == 0 { return .None }
+    let key: Vec<u8> = []
+    key.push_u64_be(id)
+    for slot in slots {
+        if slot >= row.len() { return .None }
+        match row[slot] {
+            .None => key.push(0),
+            .Some(val) => {
+                key.push(1)
+                key.push_u64_be(val.len())
+                key.push_str(val)
+            },
+        }
+    }
+    .Some(move key)
+}
 
 // Bound catalog scalars contain input slots and converted literals. CASE
 // and IN pass the value of their shared operand to the comparison nodes.
 priv fn catalog_eval(data: CatalogData, columns: [CatalogColumn], row: [Option<str>], expr: Scalar,
     subject: Option<str> = .None) -> Option<str> fails { NotFound, Diagnostic } {
     let changes = ScalarEffects {}
+    catalog_eval_with(mut changes, data, columns, row, expr, subject)?
+}
+
+priv fn catalog_eval_with(mut changes: ScalarEffects, data: CatalogData, columns: [CatalogColumn], row: [Option<str>], expr: Scalar,
+    subject: Option<str> = .None) -> Option<str> fails { NotFound, Diagnostic } {
+    let prior_settings = changes.settings.len()
     let result = eval_target(mut changes, data, columns, row, expr, subject)?
-    if !changes.settings.is_empty() { fail NotFound {} }
+    if changes.settings.len() != prior_settings { fail NotFound {} }
     result
 }
 
@@ -25,11 +58,31 @@ priv fn eval_target(mut changes: ScalarEffects, data: CatalogData, columns: [Cat
         .Input(pos) => if pos < row.len() { row[pos].clone() } else { fail NotFound {} },
         .Subject => subject.clone(),
         .Membership(query) => {
-            let left = eval_target(mut changes, data,columns,row,args[0])?
-            let output = catalog_nested(data,query,columns,row)?
+            let left = eval_target(mut changes, data, columns, row, args[0])?
+            let oid = args[0].field.oid
+            if expr.cacheable && orderable(oid) && sublink_cache_key(expr.sublink_id, expr.outer_slots, row) is .Some(ckey) {
+                if changes.member_cache.get_view(ckey).is_none() {
+                    let output = catalog_nested_with(mut changes, data, query, columns, row)?
+                    let empty = output.rows.is_empty()
+                    let has_null = false
+                    let members: Set<str> = Set.new()
+                    for item in output.rows {
+                        if ordered(oid, item[0])? is .Some(ord) { let _ = members.insert(move ord) }
+                        else { has_null = true }
+                    }
+                    changes.member_cache.insert(ckey.clone(), .{ empty, has_null, members })
+                }
+                if changes.member_cache.get_view(ckey) is .Some(entry) {
+                    if entry.empty { return .Some("f") }
+                    let .Some(l_ord) = ordered(oid, left)? else { return .None }
+                    if entry.members.contains(l_ord) { return .Some("t") }
+                    return if entry.has_null { .None } else { .Some("f") }
+                }
+            }
+            let output = catalog_nested_with(mut changes, data, query, columns, row)?
             let unknown = false
             for item in output.rows {
-                let equal = catalog_test(ordered(args[0].field.oid,left)?,ordered(args[0].field.oid,item[0])?,"=",catalog_integer(args[0].field.oid))?
+                let equal = catalog_test(ordered(oid, left)?, ordered(oid, item[0])?, "=", catalog_integer(oid))?
                 if equal == .Some("t") { return equal }
                 if equal.is_none() { unknown = true }
             }
@@ -42,7 +95,15 @@ priv fn eval_target(mut changes: ScalarEffects, data: CatalogData, columns: [Cat
             let b = eval_target(mut changes, data, columns, row, args[1])?
             if ordered(args[0].field.oid, a)? == ordered(args[1].field.oid, b)? { .None } else { a }
         },
-        .Exists(query) => .Some(pg_bool(!catalog_nested(data, query, columns, row)?.rows.is_empty())),
+        .Exists(query) => {
+            if expr.cacheable && sublink_cache_key(expr.sublink_id, expr.outer_slots, row) is .Some(ckey) {
+                if changes.exists_cache.get_cloned(ckey) is .Some(hit) { return .Some(pg_bool(hit)) }
+                let hit = !catalog_nested_with(mut changes, data, query, columns, row)?.rows.is_empty()
+                changes.exists_cache.insert(move ckey, hit)
+                return .Some(pg_bool(hit))
+            }
+            .Some(pg_bool(!catalog_nested_with(mut changes, data, query, columns, row)?.rows.is_empty()))
+        },
         .BitAnd | .Math(_) => {
             let .Some(a) = eval_target(mut changes, data, columns, row, args[0])? else { return .None }
             let .Some(b) = eval_target(mut changes, data, columns, row, args[1])? else { return .None }
@@ -272,7 +333,21 @@ priv fn eval_target(mut changes: ScalarEffects, data: CatalogData, columns: [Cat
             eval_target(mut changes, data, columns, row, args[i])?
         },
         .Subquery(query, _) => {
-            let output = catalog_nested(data, query, columns, row)?
+            if expr.cacheable && sublink_cache_key(expr.sublink_id, expr.outer_slots, row) is .Some(ckey) {
+                if changes.scalar_cache.get_cloned(ckey) is .Some(hit) { return hit }
+                let output = catalog_nested_with(mut changes, data, query, columns, row)?
+                let computed = if expr.field.oid == 1003 {
+                    let items: Vec<str> = []
+                    for item in output.rows { items.push(array_item(item[0])) }
+                    Option<str>.Some(array_cells(items))
+                } else {
+                    if output.rows.len() > 1 { fail Diagnostic { code: "21000" } }
+                    if output.rows.is_empty() { Option<str>.None } else { output.rows[0][0].clone() }
+                }
+                changes.scalar_cache.insert(move ckey, computed.clone())
+                return computed
+            }
+            let output = catalog_nested_with(mut changes, data, query, columns, row)?
             if expr.field.oid == 1003 {
                 let items: Vec<str> = []
                 for item in output.rows { items.push(array_item(item[0])) }

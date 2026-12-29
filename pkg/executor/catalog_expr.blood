@@ -254,7 +254,8 @@ priv fn catalog_expr(data: CatalogData, columns: [CatalogColumn], expr: std.json
                 for i in 0..targets.len() { let _ = targets.at(i)?.get("ResTarget")?.get("val")?.get("A_Const")? }
             }
             let output = catalog_nested(data, query, columns, [])?
-            return .{ field: .{ name: "exists", oid: 16 }, op: .Exists(query.clone()), args: move output.bindings }
+            let (cacheable, outer_slots) = sublink_outer_slots(output.bind_simple, output.bindings, output.inner_width)
+            return .{ field: .{ name: "exists", oid: 16 }, op: .Exists(query.clone()), args: move output.bindings, sublink_id: std.sync.next_unique_id(), outer_slots, cacheable }
         }
         if kind == "ANY_SUBLINK" {
             let arg = catalog_expr(data, columns, link.get("testexpr")?)?
@@ -263,12 +264,14 @@ priv fn catalog_expr(data: CatalogData, columns: [CatalogColumn], expr: std.json
             if output.columns.len() != 1 { fail Diagnostic { code: "42601" } }
             let right = output.columns[0].field.oid
             let _ = catalog_operator(arg.field.oid,right,"=",parser.value_location(link))?
-            return .{ field: .{ name: "?column?", oid: 16 }, op: .Membership(query.clone()), args: [move arg] }
+            let (cacheable, outer_slots) = sublink_outer_slots(output.bind_simple, output.bindings, output.inner_width)
+            return .{ field: .{ name: "?column?", oid: 16 }, op: .Membership(query.clone()), args: [move arg], sublink_id: std.sync.next_unique_id(), outer_slots, cacheable }
         }
         if kind == "ARRAY_SUBLINK" {
             let output = catalog_nested(data, query, columns, [])?
             if output.columns.len() != 1 || output.columns[0].field.oid != 19 { fail NotFound {} }
-            return .{ field: .{ name: "array", oid: 1003 }, op: .Subquery(query.clone(), move output.sort), args: move output.bindings }
+            let (cacheable, outer_slots) = sublink_outer_slots(output.bind_simple, output.bindings, output.inner_width)
+            return .{ field: .{ name: "array", oid: 1003 }, op: .Subquery(query.clone(), move output.sort), args: move output.bindings, sublink_id: std.sync.next_unique_id(), outer_slots, cacheable }
         }
         if kind != "EXPR_SUBLINK" { fail NotFound {} }
         if (try query.get("fromClause")) is .Ok(from) && (try from.at(0)?.get("RangeFunction")) is .Ok(series) {
@@ -284,8 +287,12 @@ priv fn catalog_expr(data: CatalogData, columns: [CatalogColumn], expr: std.json
             result.args = [catalog_expr(data,columns,raw)?]
             return result
         }
+        let (cacheable, outer_slots) = sublink_outer_slots(output.bind_simple, output.bindings, output.inner_width)
         result.op = .Subquery(query.clone(), move output.sort)
         result.args = move output.bindings
+        result.sublink_id = std.sync.next_unique_id()
+        result.outer_slots = move outer_slots
+        result.cacheable = cacheable
         return result
     }
     if (try expr.get("BoolExpr")) is .Ok(node) {
@@ -439,19 +446,71 @@ priv fn catalog_add_outer(mut scope: Vec<CatalogColumn>, columns: [CatalogColumn
     }
 }
 
+priv fn collect_outer_refs(expr: Scalar, inner_width: u64, mut slots: Vec<u64>) -> bool {
+    if expr.op is .Call(name) {
+        if name == "uuidv7" || name == "uuidv4" || name == "gen_random_uuid" || name == "set_config" {
+            return false
+        }
+    }
+    if expr.op is .OuterAggregate(_) || expr.op is .Unavailable {
+        return false
+    }
+    if expr.op is .Exists(_) || expr.op is .Subquery(_, _) {
+        if !expr.cacheable { return false }
+        for s in expr.outer_slots {
+            if s >= inner_width && !slots.contains(s - inner_width) { slots.push(s - inner_width) }
+        }
+        return true
+    }
+    if expr.op is .Membership(_) {
+        if !expr.cacheable { return false }
+        if !collect_outer_refs(expr.args[0], inner_width, mut slots) { return false }
+        for s in expr.outer_slots {
+            if s >= inner_width && !slots.contains(s - inner_width) { slots.push(s - inner_width) }
+        }
+        return true
+    }
+    if expr.op is .Input(pos) {
+        if pos >= inner_width && !slots.contains(pos - inner_width) { slots.push(pos - inner_width) }
+        return true
+    }
+    for arg in expr.args {
+        if !collect_outer_refs(arg, inner_width, mut slots) { return false }
+    }
+    true
+}
+
+priv fn sublink_outer_slots(enabled: bool, bindings: [Scalar], inner_width: u64) -> (bool, Vec<u64>) {
+    let slots: Vec<u64> = []
+    if !enabled { return (false, move slots) }
+    for expr in bindings {
+        if !collect_outer_refs(expr, inner_width, mut slots) {
+            let empty: Vec<u64> = []
+            return (false, move empty)
+        }
+    }
+    (true, move slots)
+}
+
 // A nested SELECT sees the current scope one level farther out. Bind
 // without an outer row, then evaluate against the same slot layout.
 priv fn catalog_nested(data: CatalogData, query: std.json.Value, columns: [CatalogColumn], row: [Option<str>])
     -> CatalogRows fails { NotFound, Diagnostic } {
+    let changes = ScalarEffects {}
+    catalog_nested_with(mut changes, data, query, columns, row)?
+}
+
+priv fn catalog_nested_with(mut changes: ScalarEffects, data: CatalogData, query: std.json.Value, columns: [CatalogColumn], row: [Option<str>])
+    -> CatalogRows fails { NotFound, Diagnostic } {
     let outer: Vec<CatalogColumn> = []
     catalog_add_outer(mut outer, columns)
     if (try query.get("fromClause")) is .Ok(_) || (try query.get("valuesLists")) is .Ok(_) || attribute(query, "op")? != "SETOP_NONE" {
-        return catalog_select(data, query, outer, row, true)?
+        return catalog_select_with(mut changes, data, query, outer, row, true)?
     }
     parser.value_fields(query, ["targetList", "whereClause", "sortClause", "limitOption", "op"])?
     let input = CatalogRows { columns: move outer }
     if !row.is_empty() { input.rows.push(row.to_vec()) }
-    catalog_project(data, move input, query, row.is_empty())?
+    catalog_project_with(mut changes, data, move input, query, row.is_empty())?
 }
 
 // Only the empty publication catalog uses a series over an int2vector.
