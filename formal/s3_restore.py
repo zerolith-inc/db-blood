@@ -210,12 +210,17 @@ def blocked_put(port, lose, wal):
 
 
 @contextmanager
-def forwarding(port, respond):
+def forwarding(port, respond, *, reject_put=None):
     class Relay(BaseHTTPRequestHandler):
         def forward(self):
             conn = HTTPConnection("127.0.0.1", port, timeout=5)
             try:
                 data = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                if self.command == "PUT" and reject_put is not None and reject_put(self.path):
+                    self.send_response_only(503)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
                 conn.request(self.command, self.path, data, dict(self.headers))
                 reply = conn.getresponse()
                 body = reply.read()

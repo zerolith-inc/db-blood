@@ -1,6 +1,8 @@
 """Observe committed cuts without opening the live writer or repairing either store."""
 from contextlib import contextmanager
+import fcntl
 from hashlib import sha256
+import os
 from pathlib import Path
 import runpy
 import shutil
@@ -8,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from threading import Event
 
 server = runpy.run_path(str(Path(__file__).with_name("single_server.py")))
 local, s3, compare = (server[k] for k in ("local", "s3", "compare"))
@@ -19,7 +22,7 @@ def snapshot(root):
             for p in root.rglob("*") if p != root / "server.log"}
 
 
-def report(data, committed, port=None, selected="none", external="none", tail=0, stable=True):
+def report(data, committed, port=None, selected="none", external="none", tail=0, stable=True, degraded=False):
     profile = "local" if port is None else "single_s3"
     args = [sys.argv[1], "status", "--data-dir", data]
     if port is not None:
@@ -37,10 +40,11 @@ def report(data, committed, port=None, selected="none", external="none", tail=0,
     wal = next(db.glob("log2-*/wal.v2")).stat().st_size
     runs = sum(p.stat().st_size for p in db.glob("run2-*"))
     lag = committed - external if isinstance(external, int) else ("none" if port is None else "unknown")
+    health = " archive=degraded" if degraded else ""
     expected = (f"profile={profile} database={database} committed={committed} "
                 f"wal_bytes={wal} unconfirmed_bytes={tail} run_bytes={runs} "
-                f"selected={selected} external={external} lag={lag}\n")
-    compare("status", (run.returncode, run.stdout), (int(external == "unavailable"), expected))
+                f"selected={selected} external={external} lag={lag}{health}\n")
+    compare("status", (run.returncode, run.stdout), (int(external == "unavailable" or degraded), expected))
 
 
 def replace(root, port, path, data=None):
@@ -83,6 +87,60 @@ def interrupted_restore(root, port, selector, record, digest, target, replacemen
     compare("selector changed during GET", selector.read_bytes() if selector.exists() else None, replacement)
     compare("stale restore", (run.returncode, run.stdout), (1, b""))
     compare("untouched target", (target.stat().st_mtime_ns, list(target.iterdir())), (before, []))
+
+
+def upload_health(root, port):
+    data, error = root / "health", root / "health.log"
+    blocked = Event()
+    rejected = []
+    wait = server["wait_for"]
+
+    def reject(path):
+        if blocked.is_set():
+            rejected.append(path)
+            return True
+        return False
+
+    with s3["forwarding"](port, lambda request, reply: True, reject_put=reject) as relay, \
+            error.open("wb") as out, server["running"](data, relay, stderr=out) as (_, conn):
+        conn.execute("CREATE TABLE items(id bigint PRIMARY KEY, label text)")
+        server["insert"](conn, 1)
+        ident = (data / "identity.v2").read_bytes()[5:21].hex()
+        selector = root / "store/zdb/database-v2" / ident / "selected-v2"
+        scratch = data / "db.v2/.archive-v2"
+
+        def published(n):
+            return (selector.exists() and int.from_bytes(selector.read_bytes()[28:36], "little") == n
+                    and not scratch.exists())
+
+        wait(lambda: published(3), "initial archive")
+        report(data, 3, relay, 3, 3)
+        for n in (4, 5):
+            failures = error.read_bytes().count(b"archive degraded")
+            blocked.set()
+            server["insert"](conn, n - 2)
+            wait(lambda: error.read_bytes().count(b"archive degraded") > failures and rejected,
+                 "no failed PUT")
+            compare("preserved selection", int.from_bytes(selector.read_bytes()[28:36], "little"), n - 1)
+            report(data, n, relay, n - 1, n - 1, stable=False, degraded=True)
+            local["refused"](sys.argv[1], data, free_port(), "second writer")
+            # The Linux status probe must leave both exclusive flocks intact.
+            for directory in (data, data / "db.v2"):
+                fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    pass
+                else:
+                    raise AssertionError(("lost writer lock", directory))
+                finally:
+                    os.close(fd)
+            if n == 4:
+                blocked.clear()
+                wait(lambda: published(4), "no retry")
+                report(data, 4, relay, 4, 4)
+                rejected.clear()
+    report(data, 5, port, 4, 4)
 
 
 def sql(root, port):
@@ -138,9 +196,11 @@ def sql(root, port):
     divergent = root / "divergent"
     shutil.copytree(data, divergent)
     offline = free_port()
-    with server["running"](data, offline) as (_, conn):
+    error = root / "offline.log"
+    with error.open("wb") as out, server["running"](data, offline, stderr=out) as (_, conn):
         conn.execute("UPDATE items SET label='changed' WHERE id=1")
-        report(data, 4, offline, "unknown", "unavailable", stable=False)
+        server["wait_for"](lambda: b"archive degraded" in error.read_bytes(), "no offline failure")
+        report(data, 4, offline, "unknown", "unavailable", stable=False, degraded=True)
     held = prefix + "v2-" + sha256(wal.read_bytes()).hexdigest()
     with s3["blocked_put"](port, True, held) as (relay, pending, resume):
         with server["running"](data, relay) as (proc, conn):
@@ -261,6 +321,7 @@ if __name__ == "__main__":
         root = base / "case"
         (root / "store/zdb").mkdir(parents=True)
         with s3["server"](root, writable=True) as (port, _):
+            upload_health(root, port)
             sql(root, port)
             checkpoint(root, port)
     print("Status: live SQL, unconfirmed WAL, interrupted PUT, lag, retry, divergence and missing dependencies.")

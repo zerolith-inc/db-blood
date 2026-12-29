@@ -159,6 +159,14 @@ def descriptor_pressure(root, port, free):
         local["query"](conn, local["client"]["SELECT"], [local["ITEMS"]])
 
 
+def wait_for(check, failure):
+    deadline = time.monotonic() + 6
+    while not check():
+        if time.monotonic() >= deadline:
+            raise AssertionError(failure)
+        time.sleep(0.02)
+
+
 def durable_space(root, port):
     data, sample, shim = root / "space", root / "free", root / "space.so"
     journal = data / "db.v2"
@@ -177,12 +185,11 @@ def durable_space(root, port):
         return {p: (p.stat().st_ino, p.stat().st_mtime_ns, p.read_bytes())
                 for p in data.rglob("*") if ".archive-v2" not in p.parts and p.is_file()}
 
-    def wait_for(check, failure):
-        deadline = time.monotonic() + 6
-        while not check():
-            if time.monotonic() >= deadline:
-                raise AssertionError(failure)
-            time.sleep(0.02)
+    def limit(expected, remote=port):
+        status = subprocess.run([sys.argv[1], "status", "--data-dir", data, "--profile", "single_s3",
+                                 *endpoint(remote)], text=True, capture_output=True, timeout=10)
+        fields = [f for f in status.stdout.split() if f.startswith("limit=")]
+        compare("limiting resource", (status.returncode, fields), (1, ["limit=" + expected]))
 
     def caught_up():
         return selector.exists() and selector.read_bytes()[108:140] == sha256(wal.read_bytes()).digest()
@@ -222,14 +229,17 @@ def durable_space(root, port):
             insert(conn, 3)
             capacity(0)
             query(conn, "COMMIT", refused)
+            limit("blocks")
             sql_rows(conn, 2)
             # 8 MiB recovery floor, two five-block images (two directories,
             # selector, head and one WAL block each), receipt, append and head.
             compare("single WAL block", 0 < wal.stat().st_size < 2048, True)
             capacity(2048 + 10 + 1 + 1)
             query(conn, write, refused)
+            limit("blocks")
             capacity(files=0)
             query(conn, "BEGIN; CREATE TABLE denied(id bigint)", [{"tag": "BEGIN"}, *refused], "INERROR")
+            limit("inodes")
             query(conn, "ROLLBACK", [{"tag": "ROLLBACK"}])
             # The extended protocol commits an implicit transaction at Sync.
             result = conn.pgconn.exec_params(write.encode(), [])
@@ -238,6 +248,7 @@ def durable_space(root, port):
                                         (2**64 - 1, 65536, 4096), (65536, 2**64 - 1, 4096)]:
                 capacity(blocks, files, unit)
                 query(conn, write, refused)
+                limit("sample", relay)
             sql_rows(conn, 2)
             compare("no WAL, head, OID or selector change", durable(), before)
             compare("preserved external cut", selector.read_bytes(), previous)
@@ -250,6 +261,7 @@ def durable_space(root, port):
             sql_rows(conn, 2)
             query(conn, write, refused)
             wait_for(lambda: error.read_bytes().count(b"archive degraded") >= 2, "no pin retry")
+            limit("blocks")
             compare("no transfer under pressure", failures, stopped)
             compare("no scratch", (journal / ".archive-v2").exists(), False)
             compare("offline restart", durable(), before)
@@ -257,6 +269,10 @@ def durable_space(root, port):
             insert(conn, 3)
             sql_rows(conn, 3)
             compare("still offline", selector.read_bytes(), previous)
+            status = subprocess.run([sys.argv[1], "status", "--data-dir", data, "--profile", "single_s3",
+                                     *endpoint(port)], text=True, capture_output=True, timeout=10)
+            compare("admitted with archive still offline", (status.returncode, status.stdout.split()[-2:]),
+                    (1, ["lag=2", "archive=degraded"]))
             online.set()
             wait_for(caught_up, "archive did not catch up after pressure")
     with running(data, free_port()) as (_, conn):
