@@ -65,10 +65,10 @@ for model in BranchProtection ProtectedAdmission Visibility Transaction Allocati
     tlc_models+=("$model")
     mkdir -p "$work/tlc-$model"
     cp "$model.tla" "$model.cfg" "$work/tlc-$model/"
-    cp "$model.tla" "$model.cfg" "$work/"
     (
         cd "$work/tlc-$model"
-        tlc -workers 1 "$model.tla" > "$work/$model.log" 2>&1
+        JAVA_TOOL_OPTIONS="${JAVA_TOOL_OPTIONS:-} -Djava.io.tmpdir=$work/tlc-$model" \
+            tlc -workers 1 "$model.tla" > "$work/$model.log" 2>&1
     ) &
     tlc_pids+=("$!")
     while (( $(jobs -pr | wc -l) >= tlc_jobs )); do
@@ -89,6 +89,8 @@ done
 grep -Fxq '"failed inner scope with outer local setting"' "$work/SavepointScopes.log"
 
 # Conservation alone also holds if only session 1 can reserve.
+cp WorkReservation.tla WorkReservation.cfg "$work/"
+cp SavepointWaiters.cfg "$work/"
 (
     cd "$work"
     witness='"both sessions at capacity"'

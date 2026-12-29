@@ -26,10 +26,17 @@ def reject_blood_rules():
         for src in ROOT.parent.glob("*.blood"):
             (tmp / src.name).write_bytes(src.read_bytes())
         shutil.copytree(ROOT.parent / "pkg", tmp / "pkg")
+        # The full native population also replays the SQL fixtures.
+        for pattern in ("postgres/*.jsonl", "vectors/logical_diff.tsv"):
+            for src in ROOT.glob(pattern):
+                target = tmp / "formal" / src.relative_to(ROOT)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(src, target)
         (tmp / "visibility.blood").write_text(mutate(
             "../visibility.blood", ".Delete => .None", ".Delete => base"))
-        result = run("blood", "test", "--json", "--engine", "native", "-k",
-                     "a deletion masks the inherited row", timeout=120)
+        # A clean native build plus the full suite can exceed one minute on shared runners.
+        result = run("blood", "test", "--json", "--engine", "native", "--skip-tag",
+                     "generated,simulation", timeout=180)
         report = json.loads(result.stdout)
         if result.returncode != 1 or report["failed"] != 1 or not any(
             c["name"].endswith(".a deletion masks the inherited row")
