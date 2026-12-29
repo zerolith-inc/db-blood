@@ -259,3 +259,167 @@ test "checkpoint projection preserves witnessed cuts through the inclusive windo
         assert (try encode_blocks(saved)) is .Err(Error.Invalid)
     }
 }
+
+@tag("native")
+test "checkpoint protection binds an unlock to the retired customer" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let db = open_db(.Create)?
+        defer Database.close(move db)
+        let a = Actor { principal: "a" }
+        for name in ["A", "B"] {
+            assert db.request(1, a, name, .Template { branch: 0, version: 0, name: name.clone() })?.outcome is .Created { .. }
+        }
+        assert db.request(1, a, "u", .Protection { id: 1, protected: false })?.outcome == .Protection(false)
+        assert db.request(1, a, "d", .Drop(1))?.outcome == .Retired
+        assert db.apply(1, .Checkpoint)? == 5
+        let blocks = db.journal.blocks()?
+        let saved = decode_blocks(blocks)?
+        assert saved.live[1].id == 2 && saved.live[1].protected && restore_position(blocks, [])? == 5
+        let prefix: Vec<u8> = []
+        for i in 0..3u64 { put_receipt(mut prefix, saved.receipts[i])? }
+        // The unlock ends with the target, version and outcome.
+        let target = 28 + saved.times.len() * 8 + 8 + prefix.len() - 17
+        assert std.bytes.load_u64_le(blocks[0], target) == 1
+        blocks[0].put_u64_le(target, 2)
+        assert (try restore_position(blocks, [])) is .Err(Error.Corrupt)
+        saved.live[1].protected = false
+        assert (try encode_blocks(saved)) is .Err(Error.Invalid)
+        saved.receipts[2].action = .Protection { id: 2, protected: false }
+        assert (try encode_blocks(saved)) is .Err(Error.Invalid)
+    }
+}
+
+@tag("native")
+test "checkpoint protection checks each change before raw retirement" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let db = open_db(.Create)?
+        defer Database.close(move db)
+        let a = Actor { principal: "a" }
+        assert db.apply(1, .Fork { branch: 0, at: .Head, name: [1] })? == 1
+        for i in 0..3u64 {
+            assert db.request(1, a, "u$i", .Protection { id: 1, protected: false })?.outcome == .Protection(false)
+            if i == 0 { assert db.request(1, a, "set", .Lifetime { id: 1, ttl: .Some(1) })?.outcome == .Changed(.Some(2)) }
+            if i == 1 { assert db.request(1, a, "clear", .Lifetime { id: 1, ttl: .None })?.outcome == .Changed(.None) }
+        }
+        assert db.apply(1, .Drop(1))? == 7
+        assert db.apply(1, .Checkpoint)? == 8
+        let blocks = db.journal.blocks()?
+        assert restore_position(blocks, [])? == 8
+        // Protection would forbid setting the TTL, conflict with it, or forbid the raw drop.
+        for i in [0u64, 2, 4] {
+            let saved = decode_blocks(blocks)?
+            saved.receipts[i].action = .Protection { id: 1, protected: true }
+            saved.receipts[i].outcome = .Protection(true)
+            assert (try encode_blocks(saved)) is .Err(Error.Invalid)
+        }
+    }
+}
+
+@tag("native")
+test "checkpoint decision cannot turn protection without a TTL into a refusal" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let db = open_db(.Create)?
+        defer Database.close(move db)
+        let a = Actor { principal: "a" }
+        assert db.request(1, a, "new", .Fork { branch: 0, at: .Head, name: "work", ttl: .None })?.version == 1
+        assert db.request(1, a, "lock", .Protection { id: 1, protected: true })?.outcome == .Protection(true)
+        assert db.apply(1, .Checkpoint)? == 3
+        let blocks = db.journal.blocks()?
+        let saved = decode_blocks(blocks)?
+        assert restore_position(blocks, [])? == 3 && saved.live[1].protected
+        let bytes: Vec<u8> = []
+        for item in saved.receipts { put_receipt(mut bytes, item)? }
+        let tag = 28 + saved.times.len() * 8 + 8 + bytes.len() - 1
+        assert blocks[0][tag] == 10
+        blocks[0][tag] = 9
+        saved.receipts[1].outcome = .Protected
+        saved.live[1].protected = false
+        assert (try restore_position(blocks, [])) is .Err(Error.Corrupt)
+        assert (try encode_blocks(saved)) is .Err(Error.Invalid)
+    }
+}
+
+@tag("native")
+test "checkpoint decision binds managed root and snapshot names to creation IDs" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let db = open_db(.Create)?
+        defer Database.close(move db)
+        let a = Actor { principal: "a" }
+        for name in ["A", "B"] {
+            assert db.request(1, a, name, .Template { branch: 0, version: 0, name: name.clone() })?.outcome is .Created { .. }
+        }
+        for pins in [false, true] {
+            if pins {
+                for name in ["A", "B"] {
+                    assert db.request(1, a, "pin$name", .Pin { branch: 0, at: .Head, name: name.clone() })?.outcome == .Pinned(0)
+                }
+            }
+            let version = db.apply(1, .Checkpoint)?
+            let blocks = db.journal.blocks()?
+            let saved = decode_blocks(blocks)?
+            assert restore_position(blocks, [])? == version
+            // The last two directory entries have one-byte names. Only the
+            // branch directory is followed by an empty pin count.
+            let last = blocks[0].len() - 16 * saved.nodes.len() - (if pins { 1u64 } else { 5 })
+            assert blocks[0][last - 18] == 65 && blocks[0][last] == 66
+            blocks[0][last - 18] = 66
+            blocks[0][last] = 65
+            if pins {
+                saved.pins[0].name = [66]
+                saved.pins[1].name = [65]
+            } else {
+                saved.live[1].name = [66]
+                saved.live[2].name = [65]
+            }
+            assert (try restore_position(blocks, [])) is .Err(Error.Corrupt)
+            assert (try encode_blocks(saved)) is .Err(Error.Invalid)
+        }
+    }
+}
+
+@tag("native")
+test "checkpoint decision checks refusals at their own version and preserves raw conflicts" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let db = open_db(.Create)?
+        defer Database.close(move db)
+        let a = Actor { principal: "a" }
+        let fork = Action.Fork { branch: 0, at: .Head, name: "x", ttl: .Some(1) }
+        assert db.request(1, a, "new", fork)?.version == 1
+        assert db.request(1, a, "duplicate", fork)?.outcome == .Occupied
+        let lock = Action.Protection { id: 1, protected: true }
+        assert db.request(1, a, "ttl", lock)?.outcome == .Protected
+        assert db.request(2, a, "late", lock)?.outcome == .Expired
+        assert db.expire(2)? == 1
+        assert db.request(2, a, "gone", lock)?.outcome == .Missing
+        assert db.apply(2, .Fork { branch: 0, at: .Head, name: [120] })? == 7
+        assert db.request(2, a, "raw", fork)?.outcome == .Occupied
+        assert db.apply(2, .Pin { branch: 0, at: .Head, name: [120] })? == 9
+        let pin = Action.Pin { branch: 0, at: .Head, name: "x" }
+        assert db.request(2, a, "raw pin", pin)?.outcome == .Occupied
+        assert db.apply(2, .Drop(7))? == 11
+        assert db.apply(2, .Release(9))? == 12
+        assert db.request(2, a, "reuse", fork)?.version == 13
+        assert db.request(2, a, "reuse pin", pin)?.outcome == .Pinned(0)
+        assert db.apply(2, .Checkpoint)? == 15
+        let blocks = db.journal.blocks()?
+        assert restore_position(blocks, [])? == 15
+        let saved = decode_blocks(blocks)?
+        assert saved.live[1].id == 13 && saved.pins[0].id == 14
+        saved.receipts[1].outcome = .Expired
+        assert (try encode_blocks(saved)) is .Err(Error.Invalid)
+        saved.receipts[1].outcome = .Occupied
+        saved.receipts[1].action = .Fork { branch: 0, at: .Head, name: "free", ttl: .Some(1) }
+        assert (try encode_blocks(saved)) is .Err(Error.Invalid)
+        saved.receipts[1].action = fork
+        saved.receipts[2].outcome = .Missing
+        assert (try encode_blocks(saved)) is .Err(Error.Invalid)
+        saved.receipts[2].outcome = .Protected
+        saved.receipts[3].outcome = .Protected
+        assert (try encode_blocks(saved)) is .Err(Error.Invalid)
+    }
+}

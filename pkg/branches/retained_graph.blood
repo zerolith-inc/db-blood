@@ -3,7 +3,7 @@ namespace branches
 // A version has one role across the run directory, activity and receipts.
 // A collected raw branch may only be known from references to its ID.
 @derive(Copy, Eq)
-priv enum Fact { Unknown, Cut(u64), Pin(u64), ReleasedPin, Decision }
+priv enum Fact { Unknown, Cut(u64), Pin(u64), UnknownPin, Decision }
 
 priv fn claim(mut facts: Vec<Fact>, id: u64, fact: Fact) -> bool {
     if id >= facts.len() || (facts[id] != .Unknown && facts[id] != fact) { return false }
@@ -15,63 +15,217 @@ priv fn claim_cut(mut facts: Vec<Fact>, id: u64, branch: u64) -> bool {
     branch <= id && claim(mut facts, branch, .Cut(branch)) && claim(mut facts, id, .Cut(branch))
 }
 
-// Verify against the prefix visible at the original decision. Later writes
-// may have the same timestamp. The current retention floor is irrelevant.
-priv fn selected_cut(c: Catalog, next: Vec<u64>, version: u64, at: Selector, cut: u64) -> bool {
-    let now = c.times[version]
-    let limit = match at {
-        .Head => version - 1,
-        .Version(v) => {
-            if v >= version || c.times[v] < oldest(now) { return false }
-            v
-        },
-        .Time(t) => {
-            if t > now || t < oldest(now) { return false }
-            let end = c.times.view_of().partition_point { stamp => stamp <= t }
-            if end < version { end - 1 } else { version - 1 }
-        },
-    }
-    cut <= limit && limit < next[cut]
-}
-
-// Replay only the lifetime evidence that survives collection. Raw IDs
-// can lack a creation receipt, and a pin outlives its source branch.
-priv struct Lifetimes {
-    closed: Set<u64>,
-    deadlines: Map<u64, Option<u64>>,
-}
-
-priv fn Lifetimes.active(life: Lifetimes, id: u64, now: u64) -> bool {
-    if life.closed.contains(id) { return false }
-    if life.deadlines.get_cloned(id) is .Some(.Some(end)) { return now < end }
-    true
-}
-
-priv fn Lifetimes.accept(mut life: Lifetimes, r: Receipt, now: u64) -> bool {
-    let target = match r.action {
+priv fn target_id(action: Action) -> u64 {
+    match action {
         .Restore { pin, .. } => pin,
         .Fork { branch, .. } | .Pin { branch, .. } | .Template { branch, .. } => branch,
         .Drop(id) | .Release(id) | .Lifetime { id, .. } | .Protection { id, .. } => id,
     }
-    match r.outcome {
-        .Retired | .Released => {
-            if r.actor.principal == EXPIRY_ACTOR && life.active(target, now) { return false }
-            return life.closed.insert(target)
-        },
-        .Created { expires_at, .. } => {
-            if r.parent_id is .Some(id) && !life.active(id, now) { return false }
-            if expires_at.is_some() { life.deadlines.insert(r.version, expires_at) }
-        },
-        .Changed(_) | .Protection(_) | .Pinned(_) => {},
-        _ => return true,
+}
+
+// Before ZBD1, an unwitnessed version after the last required use
+// could have removed an unprotected identity.
+priv fn optional_root(root: Root, needed: Vec<u64>, gap: u64) -> bool {
+    !root.protected && root.id < gap && needed[root.id] < gap
+}
+
+// Compare with the writer on the witnessed prefix. A missing raw name
+// could have occupied only the shared pin or top-level branch namespace.
+// Keep known names until a decision requires their retirement.
+priv fn reconcile(mut p: Catalog, r: Receipt, now: u64, needed: Vec<u64>, gap: u64, next: Vec<u64>, legacy: bool) -> bool {
+    let selection: Selection = match r.outcome {
+        .Created { source, .. } | .Pinned(source) => .Recorded(source, next[source]),
+        _ => .Availability,
     }
-    if !life.active(target, now) { return false }
-    if r.outcome is .Changed(end) { life.deadlines.insert(target, end) }
+    let .Ok(actual) = try recorded_decision(p, now, r, selection) else { return false }
+    if actual == r.outcome { return true }
+    if !legacy { return false }
+    let target = target_id(r.action)
+    if r.outcome == .Missing {
+        if r.parent_id is .Some(id) && (try find_root(p.live, id)) is .Ok(i) &&
+            optional_root(p.live[i], needed, gap) { return true }
+        if r.action is .Restore { .. } || r.action is .Release(_) {
+            let .Ok(i) = try find_root(p.pins, target) else { return false }
+            return optional_root(p.pins[i], needed, gap)
+        }
+        let .Ok(i) = try find_root(p.live, target) else { return false }
+        return optional_root(p.live[i], needed, gap)
+    }
+    // A customer pin can supply a root only after its last live parent
+    // disappears. A raw drop may account for that absence.
+    if actual == .Missing && r.action is .Restore { pin, .. } && r.parent_id.is_none() {
+        let .Ok(i) = try find_root(p.pins, pin) else { return false }
+        let scope = p.pins[i].scope
+        if scope == 0 { return false }
+        p.live.retain { root => root.scope != scope || !optional_root(root, needed, gap) }
+        let .Ok(retry) = try recorded_decision(p, now, r, selection) else { return false }
+        actual = retry
+        if actual == r.outcome { return true }
+    }
+    if r.outcome == .Occupied {
+        if actual is .Created { .. } && r.parent_id.is_none() {
+            for root in p.live { if root.name.is_empty() { return true } }
+            return gap != 0
+        }
+        if actual is .Pinned(_) {
+            let .Ok(i) = try find_root(p.live, target) else { return false }
+            if p.live[i].scope != 0 { return false }
+            for pin in p.pins { if pin.name.is_empty() { return true } }
+            return gap != 0
+        }
+        return false
+    }
+    if actual != .Occupied { return false }
+    let .Ok(.Some(edit)) = try effect(r) else { return false }
+    match edit {
+        .Fork { name, .. } => p.live.retain { root =>
+            root.name != name || root.parent_id != r.parent_id || !optional_root(root, needed, gap)
+        },
+        .Pin { name, .. } => {
+            let .Ok(i) = try find_root(p.live, target) else { return false }
+            let scope = p.live[i].scope
+            p.pins.retain { pin => pin.name != name || pin.scope != scope || !optional_root(pin, needed, gap) }
+        },
+        _ => return false,
+    }
+    (try recorded_decision(p, now, r, selection)) == .Ok(r.outcome)
+}
+
+priv fn raw_name(roots: Vec<Root>, id: u64) -> Vec<u8> {
+    let .Ok(i) = try find_root(roots, id) else { return [] }
+    roots[i].name.clone()
+}
+
+priv fn matches_directory(roots: Vec<Root>, saved: Vec<Root>, needed: Vec<u64>, gap: u64) -> bool {
+    let count = 0u64
+    for root in roots {
+        if (try find_root(saved, root.id)) is .Ok(i) {
+            if root != saved[i] { return false }
+            count += 1
+        } else if !optional_root(root, needed, gap) { return false }
+    }
+    count == saved.len()
+}
+
+// A raw directory record and a receipt cannot both own a position.
+// Creation evidence agrees with any surviving run and occupies one cut
+// or pin. A retirement cannot also be a cut, write or snapshot.
+priv fn claim_directory(c: Catalog, base: u64, mut facts: Vec<Fact>) -> bool {
+    let last = base
+    for row in c.directory {
+        let id = row.version
+        if id <= last || id > c.version || receipt_index(c.receipts, id).is_some() { return false }
+        last = id
+        match row.edit {
+            .Fork { source, .. } | .Pin { source, .. } => {
+                if source >= id || !claim_cut(mut facts, source, row.branch) ||
+                    (try scope_of(c.receipts, row.branch)) != .Ok(0) { return false }
+                if row.edit is .Pin { .. } {
+                    if !claim(mut facts, id, .Pin(source)) { return false }
+                } else {
+                    if !claim(mut facts, id, .Cut(id)) { return false }
+                    let i = node_index(c, id)
+                    if i < c.nodes.len() && c.nodes[i].id == id && c.nodes[i].prior != source { return false }
+                }
+            },
+            .Drop(target) | .Release(target) => {
+                if target >= id || row.branch != 0 || !claim(mut facts, id, .Decision) { return false }
+            },
+            _ => return false,
+        }
+    }
     true
 }
 
-priv fn valid_history(c: Catalog) -> bool {
-    if c.receipts.is_empty() && c.writes.is_empty() { return true }
+priv fn replay_directory(mut p: Catalog, row: DirectoryEdit, now: u64) fails { Error } {
+    // A source may already be compacted. Its branch and position were
+    // checked against the retained graph before replay.
+    match row.edit {
+        .Fork { name, .. } => free_name(p.live, name)?,
+        .Pin { name, .. } => free_name(p.pins, name, .None, .Some(0))?,
+        _ => validate(p, row.version, now, row.edit)?,
+    }
+    apply_effect(mut p, row.version, row.edit)?
+}
+
+// Before ZBD1 the last checkpoint is the only available directory.
+// Every known, missing identity without a managed retirement needs a
+// separate unused position after its last required use.
+priv fn legacy_slots(base: Directory, facts: Vec<Fact>, needed: Vec<u64>, receipts: Vec<Receipt>, checkpoint: bool) -> bool {
+    let retired: Set<u64> = Set.new()
+    for r in receipts {
+        if r.version > base.version { break }
+        if r.outcome == .Retired || r.outcome == .Released { retired.insert(target_id(r.action)) }
+    }
+    let demand = Vec.filled(base.version + 1, 0u64)
+    for id in 1..=base.version {
+        if facts[id] != .Cut(id) && !(facts[id] is .Pin(_)) && facts[id] != .UnknownPin { continue }
+        if retired.contains(id) || (try find_root(base.live, id)) is .Ok(_) ||
+            (try find_root(base.pins, id)) is .Ok(_) { continue }
+        let after = if needed[id] > id { needed[id] } else { id }
+        if after >= base.version { return false }
+        demand[after] += 1
+    }
+    // Independently count lifetimes by name, including occupants with no
+    // surviving identity. Going backwards, an occupied name must survive
+    // or spend one later retirement. Creation makes it vacant again.
+    let names: Map<Vec<u8>, bool> = Map.new()
+    for root in base.live {
+        if root.parent_id.is_none() { names.insert(root.name.clone(), true) }
+    }
+    let pins: Map<Vec<u8>, bool> = Map.new()
+    for pin in base.pins {
+        if pin.scope == 0 { pins.insert(pin.name.clone(), true) }
+    }
+    let releases = 0u64
+    let free = 0u64
+    let id = base.version
+    while id > 0 {
+        if demand[id] > free { return false }
+        free -= demand[id]
+        if facts[id] == .Unknown && (!checkpoint || id < base.version) {
+            free += 1
+            releases += 1
+        } else if receipt_index(receipts, id) is .Some(i) {
+            let r = receipts[i]
+            if r.outcome == .Retired || r.outcome == .Released { releases += 1 }
+            if r.outcome == .Occupied || r.outcome is .Created { .. } || r.outcome is .Pinned(_) {
+                let held = r.outcome == .Occupied
+                let present = true
+                match r.action {
+                    .Pin { branch, name, .. } => if (try scope_of(receipts, branch)) == .Ok(0) {
+                        let key = std.bytes.of_str(name)
+                        present = pins.get_cloned(key) == .Some(true)
+                        pins.insert(move key, held)
+                    },
+                    .Fork { name, .. } | .Restore { name, .. } | .Template { name, .. } => if r.parent_id.is_none() {
+                        let key = std.bytes.of_str(name)
+                        present = names.get_cloned(key) == .Some(true)
+                        names.insert(move key, held)
+                    },
+                    _ => return false,
+                }
+                if !present {
+                    if releases == 0 { return false }
+                    releases -= 1
+                }
+            }
+        } else if facts[id] == .Cut(id) && (try find_root(base.live, id)) is .Ok(i) {
+            names.insert(base.live[i].name.clone(), false)
+        } else if facts[id] is .Pin(_) && (try find_root(base.pins, id)) is .Ok(i) {
+            pins.insert(base.pins[i].name.clone(), false)
+        }
+        id -= 1
+    }
+    true
+}
+
+priv fn valid_history(c: Catalog, recovery: bool) -> bool {
+    let base = c.anchor ?? Directory { version: c.version, live: c.live.clone(), pins: c.pins.clone() }
+    let checkpoint = recovery || c.anchor.is_some()
+    if base.version > c.version || (recovery && c.version == 0) { return false }
+    if recovery && c.anchor.is_some() && base.version == c.version { return false }
+    if base.version > 0 && (!unique_roots(base.live, false) || !unique_roots(base.pins, true)) { return false }
     let facts = Vec.filled(c.times.len(), Fact.Unknown)
     for node in c.nodes {
         facts[node.id] = .Cut(node.branch)
@@ -81,31 +235,93 @@ priv fn valid_history(c: Catalog) -> bool {
     for pin in c.pins {
         if !claim(mut facts, pin.id, .Pin(pin.cut)) { return false }
     }
-    if !valid_writes(c, mut facts) || !valid_receipts(c, mut facts) { return false }
-
-    // Each surviving cut rules out any older selection through its position.
-    // Include collected runs witnessed only by SQL attribution or a receipt.
-    let next = Vec.filled(facts.len(), facts.len())
-    let heads: Map<u64, u64> = Map.new()
-    let life = Lifetimes { closed: Set.new(), deadlines: Map.new() }
-    let j = 0u64
-    for id in 0..facts.len() {
-        if j < c.receipts.len() && c.receipts[j].version == id {
-            if !life.accept(c.receipts[j], c.times[id]) { return false }
-            j += 1
+    if base.version > 0 {
+        for root in base.live {
+            if root.cut > base.version || !claim_cut(mut facts, root.cut, root.id) { return false }
         }
-        if facts[id] is .Cut(branch) {
-            if branch != id && !life.active(branch, c.times[id]) { return false }
-            if heads.get_cloned(branch) is .Some(prior) { next[prior] = id }
-            heads.insert(branch, id)
+        for pin in base.pins {
+            if pin.id > base.version || pin.cut >= pin.id || !claim(mut facts, pin.id, .Pin(pin.cut)) { return false }
         }
     }
+    if !claim_directory(c, base.version, mut facts) { return false }
+    let needed = Vec.filled(facts.len(), 0u64)
+    if !valid_writes(c, mut facts) || !valid_receipts(c, mut facts, mut needed) { return false }
+    for id in 0..facts.len() {
+        if facts[id] is .Cut(branch) && needed[branch] < id { needed[branch] = id }
+    }
+    if recovery && facts[c.version] != .Unknown { return false }
+    if base.version > 0 {
+        if checkpoint && facts[base.version] != .Unknown { return false }
+        if !legacy_slots(base, facts, needed, c.receipts, checkpoint) { return false }
+        for root in base.live { needed[root.id] = base.version }
+        for pin in base.pins { needed[pin.id] = base.version }
+    }
+
+    // Replay metadata only. The writer resolves selectors against exactly
+    // this prefix, including equal timestamps and cuts known only from SQL
+    // or receipts. The checkpoint's later retention floor does not apply.
+    let next = Vec.filled(facts.len(), facts.len())
+    let p = initial()
+    let gap = 0u64
+    let j = 0u64
+    let k = 0u64
+    for id in 1..facts.len() {
+        let now = c.times[id]
+        if j < c.receipts.len() && c.receipts[j].version == id {
+            let r = c.receipts[j]
+            if !reconcile(mut p, r, now, needed, gap, next, id <= base.version) { return false }
+            if (try publish_validated(mut p, id, now, .Managed(r.clone()))) is .Err(_) { return false }
+            j += 1
+            continue
+        }
+        if k < c.directory.len() && c.directory[k].version == id {
+            if (try replay_directory(mut p, c.directory[k], now)) is .Err(_) { return false }
+            k += 1
+        } else {
+            match facts[id] {
+                .Unknown => if id < base.version || (id == base.version && !checkpoint) { gap = id },
+                .Cut(branch) => {
+                    if id == branch {
+                        if id > base.version { return false }
+                        p.live.push(.{ id, name: raw_name(base.live, id), cut: id })
+                    } else {
+                        let .Ok(i) = try find_root(p.live, branch) else { return false }
+                        if expired(p.live[i], now) { return false }
+                        let prior = p.live[i].cut
+                        next[prior] = id
+                        p.live[i].cut = id
+                    }
+                },
+                .Pin(cut) => {
+                    if id > base.version { return false }
+                    // A raw pin can survive solely as a restore source.
+                    if facts[cut] is .Cut(branch) {
+                        if (try scope_of(c.receipts, branch)) != .Ok(0) { return false }
+                    } else if facts[cut] != .Unknown { return false }
+                    p.pins.push(.{ id, name: raw_name(base.pins, id), cut })
+                },
+                .UnknownPin => {
+                    if id > base.version { return false }
+                    p.pins.push(.{ id, name: [], cut: 0 })
+                },
+                .Decision => return false,
+            }
+        }
+        if id == base.version {
+            if !matches_directory(p.live, base.live, needed, gap) ||
+                !matches_directory(p.pins, base.pins, needed, gap) { return false }
+            p.live = base.live.clone()
+            p.pins = base.pins.clone()
+        }
+        p.times.push(now)
+        p.version = id
+    }
+    if p.live != c.live || p.pins != c.pins { return false }
     // Each live path must match the witnessed timeline from the head back
     // through the window predecessor. Earlier cuts and retired timelines
     // can survive in receipts alone. Recompute the boundary from the clock.
     let floor = window_floor(c.times, oldest(c.times[c.version]))
     for root in c.live {
-        if life.closed.contains(root.id) { return false }
         let cut = root.cut
         let successor = next.len()
         loop {
@@ -113,28 +329,6 @@ priv fn valid_history(c: Catalog) -> bool {
             if cut <= floor || cut == root.id { break }
             successor = cut
             cut = c.nodes[node_index(c, cut)].prior
-        }
-    }
-    for pin in c.pins { if life.closed.contains(pin.id) { return false } }
-    for item in c.receipts {
-        let cut = match item.outcome {
-            .Created { source, .. } => source,
-            .Pinned(source) => source,
-            _ => continue,
-        }
-        match item.action {
-            .Fork { at, .. } | .Pin { at, .. } =>
-                if !selected_cut(c, next, item.version, at, cut) { return false },
-            .Template { version, .. } =>
-                if !selected_cut(c, next, item.version, .Version(version), cut) { return false },
-            .Restore { pin, .. } => {
-                // Even a released raw pin must have selected a shared cut.
-                if facts[cut] is .Cut(branch) {
-                    let .Ok(scope) = try scope_of(c.receipts, pin) else { return false }
-                    if (try scope_of(c.receipts, branch)) != .Ok(scope) { return false }
-                } else if facts[cut] != .Unknown { return false }
-            },
-            _ => return false,
         }
     }
     true

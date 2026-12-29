@@ -10,7 +10,7 @@ priv fn initial() -> Catalog {
         version: 0, floor: 0, times: [0],
         nodes: [.{ id: 0, branch: 0, prior: 0, changes: [] }],
         live: [.{ id: 0, name: std.bytes.of_str("main"), cut: 0, protected: true }],
-        pins: [], readers: [],
+        pins: [], readers: [], anchor: .Some(.{ version: 0, live: [], pins: [] }),
     }
 }
 
@@ -33,13 +33,18 @@ priv fn oldest(now: u64) -> u64 {
     if now < HISTORY_SECONDS { 0 } else { now - HISTORY_SECONDS }
 }
 
+// Checkpoint replay knows the interval of a recorded cut even after
+// compaction. A refusal depends only on selector availability.
+@derive(Copy)
+priv enum Selection { Resolve, Recorded(u64, u64), Availability }
+
 // The selector is a database coordinate. A position on another branch
 // still resolves to this branch's last state through that position.
-priv fn resolve(c: Catalog, branch: u64, selector: Selector, now: u64) -> u64 fails { Error } {
+priv fn resolve(c: Catalog, branch: u64, selector: Selector, now: u64, selection: Selection = .Resolve) -> u64 fails { Error } {
     let i = find_root(c.live, branch)?
     if expired(c.live[i], now) || now < c.times[c.version] { fail .Invalid }
     let limit = match selector {
-        .Head => return c.live[i].cut,
+        .Head => c.version,
         .Version(v) => {
             if v < c.floor || v > c.version || c.times[v] < oldest(now) { fail .Invalid }
             v
@@ -50,6 +55,11 @@ priv fn resolve(c: Catalog, branch: u64, selector: Selector, now: u64) -> u64 fa
         },
     }
     if limit < branch { fail .Invalid }
+    if selection is .Recorded(cut, end) {
+        if cut > limit || limit >= end { fail .Invalid }
+        return cut
+    }
+    if selection is .Availability { return c.live[i].cut }
     let cut = c.live[i].cut
     while cut > limit { cut = c.nodes[node_index(c, cut)].prior }
     cut
@@ -59,12 +69,13 @@ priv fn resolve(c: Catalog, branch: u64, selector: Selector, now: u64) -> u64 fa
 // preconditions on the recorded source cut, never a new wall clock.
 priv fn validate(c: Catalog, version: u64, time: u64, edit: Edit) fails { Error } {
     if version != c.times.len() || time < c.times[c.version] { fail .Invalid }
-    if edit is .Sql { actor, .. } && !valid_actor(actor) { fail .Invalid }
+    if sql_actor(edit) is .Some(actor) && !valid_actor(actor) { fail .Invalid }
     match edit {
         .Managed(item) => check_decision(c, version, time, item)?,
-        .Write { branch, changes } | .Sql { branch, changes, .. } => {
+        .Write { branch, changes } | .Sql { branch, changes, .. } | .ChargedWrite { branch, changes, .. } => {
             let i = find_root(c.live, branch)?
             if expired(c.live[i], time) || changes.is_empty() { fail .Invalid }
+            if edit is .ChargedWrite { charge, .. } { validate_charge(c, charge)? }
         },
         .Drop(id) => {
             if c.live[find_root(c.live, id)?].protected { fail .Invalid }
@@ -99,20 +110,37 @@ priv fn publish_validated(mut c: Catalog, version: u64, time: u64, edit: Edit) f
         c.receipts.push(item.clone())
         if item.outcome is .Pinned(_) { project(mut c.pins, c.receipts, item)? }
         else { project(mut c.live, c.receipts, item)? }
-    } else { apply_effect(mut c, version, edit)? }
+    } else {
+        match edit {
+            .Fork { source, .. } | .Pin { source, .. } =>
+                c.directory.push(.{ version, edit: edit.clone(), branch: c.nodes[node_index(c, source)].branch }),
+            .Drop(_) | .Release(_) => c.directory.push(.{ version, edit: edit.clone() }),
+            _ => {},
+        }
+        apply_effect(mut c, version, edit)?
+    }
     c.times.push(time)
     c.version = version
+}
+
+priv fn sql_actor(edit: Edit) -> Option<Actor> {
+    match edit {
+        .Sql { actor, .. } => .Some(actor.clone()),
+        .ChargedWrite { actor, .. } => actor.clone(),
+        _ => .None,
+    }
 }
 
 priv fn apply_effect(mut c: Catalog, version: u64, edit: Edit) fails { Error } {
     match edit {
         .Managed(_) => fail .Invalid,
-        .Write { branch, changes } | .Sql { branch, changes, .. } => {
+        .Write { branch, changes } | .Sql { branch, changes, .. } | .ChargedWrite { branch, changes, .. } => {
             let i = find_root(c.live, branch)?
-            if edit is .Sql { actor, .. } { c.writes.push(.{ version, branch, actor: actor.clone() }) }
+            if sql_actor(edit) is .Some(actor) { c.writes.push(.{ version, branch, actor }) }
             let prior = c.live[i].cut
             c.nodes.push(.{ id: version, branch, prior, changes: changes.clone() })
             c.live[i].cut = version
+            if edit is .ChargedWrite { charge, .. } { apply_charge(mut c, charge) }
         },
         .Fork { name, source } => {
             c.nodes.push(.{ id: version, branch: version, prior: source, changes: [] })

@@ -29,7 +29,7 @@ See the [acceptance criteria](../.ael/control.k) and [verification coverage](ver
 
 See [administrator commands, budget accounting, blocked approvals, row origins and storage usage](agent-work.md).
 
-[SQL DML v2](logical-meter.md#sql-dml-encoding-v2) measures supported row changes through Simple Query and extended execution, including retries and rollback.
+[SQL DML v2](logical-meter.md#sql-dml-encoding-v2) measures supported row changes through Simple Query and extended execution, including retries and rollback. [SQL budgets](logical-meter.md#sql-reservations-and-recovery) enforce row and byte limits on INSERT, UPDATE and DELETE for explicitly bound sessions. [Catalog and sequence charges](logical-meter.md#catalog-and-sequence-encoding-v2) cover CREATE TABLE, ADD COLUMN, CREATE INDEX, DROP INDEX and independent shared counter advances, including OID ranges. Local recovery restores each principal’s spent counters with the committed changes, including after a lost reply. The caller rebinds limits on reopen. Server authentication and policy management, renewal, failover, elapsed time and reviewed publication remain open.
 
 ## Core design decisions
 
@@ -92,7 +92,7 @@ Login pins `history:BRANCH_ID:CUT` or `snapshot:SNAPSHOT_ID:CUT` read-only until
 
 - To hand off the work, an administrator grants the agent connect, read and write permissions on `trial` and the corresponding SQL role. The agent can then obtain time-limited credentials. The password is available only once, at issuance. These credentials cannot connect to `main`.
 - The database is the root of administration. Grant access to branches and named snapshots separately within it. Authorization uses the database ID, the resource kind and immutable ID, and the scope to which the resource belongs.
-- A connection selects its target at startup. SQL cannot switch an open connection to another branch. Reusing a deleted name leaves existing connections, grants and operation history tied to the original ID.
+- A connection selects its target at startup. SQL cannot switch an open connection to another branch. Reusing a deleted name leaves existing connections, grants and operation history tied to the original ID. [Checkpoint recovery](branch-kv.md#persistence-and-recovery) checks that a name was occupied when a duplicate was refused and that each retirement has a separate version.
 - Separate permissions govern reads, writes, schema changes, branching, history access and administration. SQL roles and row-level policies apply within the limits of branch permissions.
 - Credentials and branches can expire independently. After expiry or revocation, the server rejects new statements and commits. A read already in progress can finish the current fetch up to its requested limit.
 - The CLI and management API offer the same branch operations. Use `zerolith branch ttl trial --clear` to remove a deadline and `zerolith request show REQUEST_ID` to look up an operation whose response was lost. You can trace committed operations by agent ID or run ID. History excludes passwords, SQL arguments and row contents.
@@ -119,6 +119,8 @@ zerolith branch create B/staging --from B
 - **Exports and imports cover a single committed version.** Use `zerolith branch export A --at VERSION --output FILE` to export the schema, rows, index definitions, sequence state and masking provenance. The export excludes source permissions, credentials and history. Use `zerolith branch import NAME --input FILE` to validate a trusted export and publish it atomically as the protected `main` of a new database. Imports cannot overwrite an existing database or remove masking.
 
 Management retries use the database, authenticated principal and request ID to identify the operation. Database creation and imports use the local store, operator and request ID. Database IDs could overlap across tenants in the old format, so the database rejects that format and preserves the original files. Start the new format in an empty storage location.
+
+The same leaf name is available under distinct parents, such as `A/staging` and `B/staging`. A duplicate under the same parent conflicts. Customer isolation still requires [end-to-end verification](verification-map.md) of access decisions. Do not rely on it to separate customers until the implementation passes acceptance tests on a real system.
 
 [Admin tests](../formal/local_workspace.py) cover both paths, name reuse and cross-scope refusal. Restricted credentials and export/import remain open.
 
@@ -308,6 +310,7 @@ Inside an explicit transaction, the server reports changes at the end of the Que
 - Each database has one leader that orders writes across all branches. A former leader cannot resume writes on its own when it rejoins.
 - The database first records committed changes in a write-ahead log (WAL) for recovery. Branches share sorted, read-only files and store only the child's changes separately. You can fork even when S3 transfers lag, as long as the required log is available.
 - A write may have succeeded even if you lost the response. Look up or retry a management operation with the same ID. The server also records final duplicate-name errors. Blindly retrying ordinary SQL may apply a change twice. For explicit transactions, you can look up the commit outcome using a tracking ID obtained before writing. If the evidence is lost, the outcome is unknown.
+- A gateway timeout can hide a committed branch or snapshot change. When the outcome is uncertain, the CLI reports the saved `request_id`, the selected source or target as `target_id`, and the destination `parent_id` if present. Use `zerolith request show REQUEST_ID` to check the result. If you lose the local journal, replay only with the original IDs and arguments. A reused name can select a different resource.
 - After disk loss, [external restore](archive-gc.md) stops at the reported position, even if complete WAL exists beyond it. If required data is missing, the restore fails without falling back to an earlier position.
 - The [S3 restore test](../formal/s3_restore.py) fetches data anonymously from a disposable local S3-compatible server. Repeatedly fetching the same data with WAL through position 13 still stops at the requested position 12. A 404 for a required run, a WAL file one byte short or a server outage prevents publication of the restored database even if local files with matching names exist. Creating and selecting publication records, authenticated transfers and database server integration require separate verification.
 - `zerolith status` shows the committed position and the external recovery point separately. If transfer failures leave too little free space, the server limits new writes and preserves the history needed for recovery.
