@@ -3,7 +3,9 @@ from contextlib import contextmanager
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from threading import Event, Thread
+from urllib.parse import parse_qs, urlsplit
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -189,7 +191,7 @@ def live_model(root):
 
 
 @contextmanager
-def blocked_put(port, lose, wal, alter_list=None):
+def blocked_put(port, lose, wal, alter_list=None, list_page=None):
     # Forward to the real S3 endpoint. Withhold the response to the
     # new WAL PUT until after the writer has synchronized and collected.
     pending, resume = Event(), Event()
@@ -202,7 +204,7 @@ def blocked_put(port, lose, wal, alter_list=None):
             return resume.wait(10) and not lose
         return True
 
-    with forwarding(port, respond, alter_list=alter_list) as proxy:
+    with forwarding(port, respond, alter_list=alter_list, list_page=list_page) as proxy:
         try:
             yield proxy, pending, resume
         finally:
@@ -210,9 +212,16 @@ def blocked_put(port, lose, wal, alter_list=None):
 
 
 @contextmanager
-def forwarding(port, respond, *, reject_put=None, alter_list=None):
+def forwarding(port, respond, *, reject_put=None, alter_list=None, list_page=None):
     class Relay(BaseHTTPRequestHandler):
         def forward(self):
+            if list_page and self.command == "GET" and "list-type=2" in self.path:
+                body = list_page(parse_qs(urlsplit(self.path).query))
+                self.send_response_only(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             conn = HTTPConnection("127.0.0.1", port, timeout=5)
             try:
                 data = self.rfile.read(int(self.headers.get("Content-Length", "0")))
@@ -547,8 +556,8 @@ def legacy_namespace(root):
     def snapshot():
         return fixture["contents"](source), fixture["contents"](bucket), list(target.iterdir())
 
-    def reject(name, mixed=False):
-        request(port, prefix + name, "PUT", b"legacy")
+    def reject(name, mixed=False, data=b"legacy"):
+        request(port, prefix + name, "PUT", data)
         prior = snapshot()
         fixture["refused"](command("publish"))
         if mixed:
@@ -557,6 +566,9 @@ def legacy_namespace(root):
         request(port, prefix + name, "DELETE", status=204)
 
     with server(root, writable=True) as (port, _):
+        old = json.loads(Path(__file__).with_name("vectors").joinpath("legacy_stores.json").read_text())[0]
+        wal = "db/log-0/wal"
+        reject(wal, data=bytes.fromhex(old[wal]))
         for name in ("lineage", "wal", "head", "current", "identity", "selected",
                      "run-1-0", hashlib.sha256(b"legacy").hexdigest()):
             reject(name)
@@ -565,13 +577,15 @@ def legacy_namespace(root):
         # objects. Only the last page contains the obsolete WAL key.
         other = "database-v2/" + "03" * 16 + "/wal"
         request(port, other, "PUT", b"other")
+        nested = prefix + "db.v2/log2-0/wal.v2"
+        request(port, nested, "PUT", files[WAL])
         for i in range(65):
             data = bytes([i])
             request(port, prefix + "v2-" + hashlib.sha256(data).hexdigest(), "PUT", data)
         reject("wal")
         # Replace listing responses only. An ignored parser error would let
         # the clean archive publish. The real endpoint serves all object I/O.
-        for fault in ("prefix", "repeat", "missing-token", "doctype"):
+        for fault in ("prefix", "repeat", "no-progress", "empty", "missing-token", "doctype"):
             pages = []
 
             def damage(body):
@@ -580,6 +594,14 @@ def legacy_namespace(root):
                     return body.replace(prefix.encode(), b"elsewhere/")
                 if fault == "repeat":
                     return pages[0]
+                if fault == "no-progress":
+                    if len(pages) == 1:
+                        return body
+                    return re.sub(b"<NextContinuationToken>.*?</NextContinuationToken>",
+                                  b"<NextContinuationToken>fresh</NextContinuationToken>", pages[0])
+                if fault == "empty":
+                    body = re.sub(b"<Contents>.*?</Contents>", b"", body)
+                    return body.replace(b"<KeyCount>64</KeyCount>", b"<KeyCount>0</KeyCount>")
                 if fault == "missing-token":
                     return re.sub(b"<NextContinuationToken>.*?</NextContinuationToken>", b"", body)
                 return body.replace(b"<ListBucketResult ", b'<!DOCTYPE ListBucketResult><ListBucketResult ')
@@ -589,7 +611,7 @@ def legacy_namespace(root):
                 cmd = command("publish")
                 cmd[4] = str(relay)
                 fixture["refused"](cmd)
-            compare(fault, len(pages), 2 if fault == "repeat" else 1)
+            compare(fault, len(pages), 2 if fault in ("repeat", "no-progress") else 1)
             compare(fault, snapshot(), prior)
 
         # Between checks an external writer can still add an obsolete key.
@@ -612,10 +634,64 @@ def legacy_namespace(root):
         compare("reuse V2 prefix", result, f"published 11 {token}\n")
         reject("lineage", mixed=True)
         reject("wal", mixed=True)
+        reject(wal, mixed=True, data=bytes.fromhex(old[wal]))
         compare("exact retry", subprocess.check_output(command("publish"), text=True, timeout=10), result)
         compare("clean restore", subprocess.check_output(command("cold"), text=True, timeout=10), "restored 11\n")
         compare("other database", request(port, other)[0], b"other")
+        compare("nested V2", request(port, nested)[0], files[WAL])
     print("S3 namespace: old keys alone and mixed, paged V2 retry, separate database and cold restore.")
+
+
+def listing_boundary(root, limit=65536):
+    prefix = "database-v2/" + "02" * 16 + "/"
+    objects = root / "store/zdb" / prefix
+    (root / "store/zdb").mkdir(parents=True)
+    files, points = fixture["archive"](root / "fixture")
+    source = root / "writer"
+    fixture["stage"](source, files, points[11])
+    with server(root, writable=True) as (port, _):
+        output = subprocess.check_output([sys.argv[1], source, "publish", "-", str(port), "-"],
+                                         text=True, timeout=10)
+        selection = (objects / "selected-v2").read_bytes()
+        compare("first selection", output, f"published 11 {selection[-32:].hex()}\n")
+        # Supply sorted, one-key pages of unselected V2 objects before the
+        # real keys. All object reads and writes still go through rclone.
+        padding = limit - len(list(objects.iterdir()))
+
+        def cold(expected):
+            names = sorted(p.name for p in objects.iterdir())
+            page = 0
+            token = ""
+
+            def listing(query):
+                nonlocal page, token
+                compare("prefix", query["prefix"], [prefix])
+                compare("opaque cursor", query.get("continuation-token", [""]), [token])
+                name = f"orphan/v2-{page:064x}" if page < padding else names[page - padding]
+                page += 1
+                more = page < padding + len(names)
+                token = f"+/{limit + 1 - page}="
+                cursor = f"<NextContinuationToken>{token}</NextContinuationToken>" if more else ""
+                return (f"<ListBucketResult><Name>zdb</Name><Prefix>{prefix}</Prefix>"
+                        f"<MaxKeys>64</MaxKeys><KeyCount>1</KeyCount>"
+                        f"<Contents><Key>{prefix}{name}</Key></Contents>"
+                        f"<IsTruncated>{str(more).lower()}</IsTruncated>{cursor}</ListBucketResult>").encode()
+
+            target = root / str(expected)
+            target.mkdir(mode=0o700)
+            with blocked_put(port, False, None, list_page=listing) as (relay, _, _):
+                result = subprocess.run([sys.argv[1], target, "cold", "-", str(relay), "-"],
+                                        capture_output=True, text=True, timeout=90)
+            compare("selected across upload", (page, result.returncode, result.stdout),
+                    (expected, 0, "restored 11\n"))
+            compare("unchanged selector", (objects / "selected-v2").read_bytes(), selection)
+            fixture["restored"](target / "db.v2", 11)
+
+        cold(limit)
+        wal = files[WAL][:points[12][1]]
+        request(port, prefix + "v2-" + hashlib.sha256(wal).hexdigest(), "PUT", wal, {"If-None-Match": "*"})
+        cold(limit + 1)
+    print(f"S3 listing: restored 11 on {limit} and {limit + 1} one-key pages across an unselected PUT.")
 
 
 def publish(root):
@@ -786,6 +862,7 @@ if __name__ == "__main__":
                      "retired", "partial", "republish", "foreign-temp", "valid-temp"):
             interrupted_carry(Path(tmp) / "carry" / case, case)
         legacy_namespace(Path(tmp) / "namespace")
+        listing_boundary(Path(tmp) / "listing")
         publish(Path(tmp) / "publish")
         for last in (4, 6):
             checkpoint_race(Path(tmp) / f"race-{last}", last)

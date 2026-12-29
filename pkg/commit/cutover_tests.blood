@@ -1,0 +1,125 @@
+namespace commit
+
+priv fn interrupted_carry(fault: str, unlink: bool)
+    needs { std.sys.Fs, Events, std.r#test.Asserts } fails { Error, std.sys.IoError } {
+    let db = types.DatabaseId { bytes: [2; 16] }
+    let old = "data/log2-0"
+    let next = "data/log2-1"
+    std.sys.Fs.make_dir_all("data")?
+    let genesis = {
+        let journal = test_journal(.Create)?
+        defer Journal.close(move journal)
+        let genesis = std.crypto.sha256(std.sys.Fs.read("data/current.v3")?)
+        journal.append([7])?
+        let prefix = std.sys.Fs.read("$old/wal.v2")?
+        save_lineage(old, genesis, prefix.len(),
+            std.crypto.sha256(prefix), [1; 32], [2; 32], .Some([3; 32]))?
+        journal.append([8])?
+        provide { StopSwitched } {
+            assert (try { journal.rotate([block(1, 8)])?; false } catch { Error.Unknown => true, _ => ? })
+        }
+        genesis
+    }
+    if unlink { std.sys.Fs.remove("$old/wal.v2")? }
+    let prior = std.sys.Fs.read("$old/lineage.v3")?
+    let carried = std.sys.Fs.read("$next/lineage.v3")?
+    let manifest = std.crypto.sha256(std.sys.Fs.read("data/current.v3")?)
+    if fault == "republish" {
+        retire_carry("data", db, 1)?
+        assert !std.sys.Fs.exists("$old/lineage.v3")?
+        save_lineage(next, manifest, 0, std.crypto.sha256([]), [2; 32], [4; 32], .None)?
+    } else if fault != "intact" {
+        if fault == "missing" { std.sys.Fs.remove("$next/lineage.v3")? }
+        if fault == "pending" {
+            save_lineage(next, manifest, 0, std.crypto.sha256([]), [1; 32], [2; 32], .Some([9; 32]))?
+        }
+        if fault == "earlier" {
+            save_lineage(old, genesis, 0, std.crypto.sha256([]), [1; 32], [2; 32], .Some([3; 32]))?
+        }
+        if fault == "origin" { std.sys.Fs.write("$old/lineage.v3", carried)? }
+        if fault == "staged" { std.sys.Fs.write("$old/.lineage.v3.blood-tmp-7-8", carried)? }
+        std.sys.Fs.write("$next/wal.v2", std.bytes.of_str("ZW"))?
+        let evidence = std.sys.Fs.read("$old/lineage.v3")?
+        assert (try { retire_carry("data", db, 1)?; false } catch { Error.Corrupt => true, _ => ? })
+        assert (try { Journal.close(test_journal(.Recover)?); false } catch { Error.Corrupt => true, _ => ? })
+        assert std.sys.Fs.read("$old/lineage.v3")? == evidence
+        assert std.bytes.eq(std.sys.Fs.read("$next/wal.v2")?, "ZW")
+        if fault == "staged" { std.sys.Fs.remove("$old/.lineage.v3.blood-tmp-7-8")? }
+        std.sys.Fs.write("$old/lineage.v3", prior)?
+        std.sys.Fs.write("$next/lineage.v3", carried)?
+    }
+    let expected = std.sys.Fs.read("$next/lineage.v3")?
+    let journal = test_journal(.Recover)?
+    defer Journal.close(move journal)
+    assert journal.blocks()? == [block(1, 8)] && !std.sys.Fs.exists(old)?
+    assert std.sys.Fs.read("$next/lineage.v3")? == expected
+}
+
+@tag("native")
+test "cutover checks the exact carry until retirement with or without the prior WAL" {
+    for fault in ["intact", "republish", "missing", "pending", "earlier", "origin", "staged"] {
+        for unlink in [false, true] {
+            provide { std.sim.SimDisk, std.sys.SimFs, Silent } { interrupted_carry(fault, unlink)? }
+        }
+    }
+}
+
+@tag("native")
+test "cutover preserves a divergent older database in the archive slot" {
+    provide { std.sim.SimDisk, std.sys.SimFs, Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        {
+            let journal = test_journal(.Create)?
+            defer Journal.close(move journal)
+            journal.append([7])?
+            journal.rotate([block(1, 7)])?
+        }
+        let slot = "data/.archive-v2"
+        std.sys.Fs.create_dir(slot)?
+        {
+            let other = Journal.open(slot, .Create, .{ bytes: [2; 16] })?
+            defer Journal.close(move other)
+            other.append([9])?
+        }
+        let bytes = std.sys.Fs.read("$slot/log2-0/wal.v2")?
+        assert (try { Journal.close(test_journal(.Recover)?); false } catch { Error.Corrupt => true, _ => ? })
+        assert std.sys.Fs.read("$slot/log2-0/wal.v2")? == bytes
+    }
+}
+
+@tag("native")
+test "cutover validates surviving files from the actual pin over two rotations" {
+    for fault in ["intact", "partial", "extension", "head"] {
+        provide { std.sim.SimDisk, std.sys.SimFs, Silent } {
+            std.sys.Fs.make_dir_all("data")?
+            let slot = "data/.archive-v2"
+            let dir = "$slot/log2-0"
+            let (wal_bytes, header) = {
+                let journal = test_journal(.Create)?
+                defer Journal.close(move journal)
+                journal.append([7])?
+                let _ = journal.pin_archive()?
+                journal.append([8])?
+                let later = std.sys.Fs.read("data/log2-0/wal.v2")?
+                let head = std.sys.Fs.read("data/log2-0/head.v2")?
+                journal.rotate([block(1, 8)])?
+                journal.rotate([block(2, 9)])?
+                (later, head)
+            }
+            if fault == "partial" || fault == "extension" { std.sys.Fs.remove("$dir/head.v2")? }
+            if fault == "head" { std.sys.Fs.remove("$dir/wal.v2")? }
+            if fault == "extension" || fault == "head" {
+                let name = if fault == "extension" { "$dir/wal.v2" } else { "$dir/head.v2" }
+                let valid = std.sys.Fs.read(name)?
+                let wrong = if fault == "extension" { wal_bytes } else { header }
+                std.sys.Fs.write(name, wrong)?
+                assert (try { Journal.close(test_journal(.Recover)?); false } catch { Error.Corrupt => true, _ => ? })
+                assert std.sys.Fs.read(name)? == wrong
+                std.sys.Fs.write(name, valid)?
+            }
+            let journal = test_journal(.Recover)?
+            defer Journal.close(move journal)
+            assert journal.blocks()? == [block(2, 9)] && !std.sys.Fs.exists(slot)?
+        }
+    }
+}

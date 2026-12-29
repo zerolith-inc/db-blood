@@ -454,8 +454,10 @@ Inside an explicit transaction, the server reports changes at the end of the Que
 - [Leader changes](quorum.md#handoff-on-disk) preserve the agreed prefix across promises and restarts, including entries synchronized on two members before publication. An empty voter cannot claim a later acceptance on its own. A rejoining member can replace its tentative suffix with the elected history.
 - The database first records committed changes in a write-ahead log (WAL) for recovery. Branches share sorted, read-only files and store only the child's changes separately. You can fork even when S3 transfers lag, as long as the required log is available.
 - A write may have succeeded even if you lost the response. Look up or retry a management operation with the same ID. The server also records final duplicate-name errors. Blindly retrying ordinary SQL may apply a change twice. For explicit transactions, you can look up the commit outcome using a tracking ID obtained before writing. If the evidence is lost, the outcome is unknown.
+- During local checkpoint cleanup, verify the prior receipt and its exact carry even if the old WAL has already been removed. A private archive copy can span several checkpoints. Validate its remaining files against the cut pinned by this writer before deleting them.
 - After disk loss, [external restore](archive-gc.md) stops at the reported position, even if complete WAL exists beyond it. If required data is missing, the restore fails without falling back to an earlier position.
 - The [S3 test](../formal/s3_restore.py) publishes from a quiescent database to an anonymous loopback server. A stale writer loses the race. An exact retry succeeds after reply loss. Across checkpoints, a writer can retry with the latest token if it [proves ancestry](archive-gc.md). Restore uses the S3 selector after source loss.
+- [Publication guards](../formal/publication_guard.py) remove or damage the replacement WAL after preparation. Local and S3 restore must still return 11, then reach 13 after repair and retry. A different source history of the same length during the last S3 listing before receipt sync must leave the original receipt and selector intact.
 - [S3 namespace checks](archive-gc.md#conditional-publication-on-s3) require prefix-scoped listing for publication and selector-based restore. Refuse obsolete keys even beside a valid selector or on a later page. Preserve unselected V2 uploads for retry and ignore other databases.
 - Publication rejects a zero database ID and validates the uploaded journal with the disaster restore decoder. Each journal frame must contain exactly one put at the empty key. The quiescent publisher checks the source manifest, head and WAL prefix again before recording its receipt. A live worker must finish against the same endpoint, bucket and selector key it prepared.
 - A legacy WAL suffix blocks a live archive pin. If the suffix appears during a live or quiescent upload, the publisher must refuse the local receipt and leave the external selector unchanged.
@@ -503,7 +505,16 @@ Before staging a checkpoint, the writer verifies the selected manifest, runs,
 head and complete WAL. It rechecks both generations and the selected manifest
 before publication and cleanup. A mismatch stops the switch and leaves the
 previous WAL available for repair. Recovery rechecks the selected generation
-before removing old files.
+before removing old files. A complete temporary archive receipt in the active
+log must match its checksum, the selected manifest and the digest of a WAL
+prefix ending at a frame boundary or zero. Recovery accepts interrupted
+writes and zero-filled staging without promoting a temporary receipt.
+Recovery and checkpoint staging retire validated temporary receipts while
+the source WAL still exists. A local checkpoint with a publication receipt
+or a held archive pin stores one fixed-size `cutover.v1` in the next log.
+It binds the two manifest digests, the previous WAL length and digest,
+the prior receipt and the held copy to that switch. It is never a restore
+dependency or a replacement for the selected manifest.
 Each journal frame must contain one put at the empty key. A member also
 checks the checkpoint, accepted ballot and publication markers against
 the complete WAL before replay, repair or collection. A failed decision

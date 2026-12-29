@@ -3,7 +3,7 @@ namespace commit
 // The outer lock spans all generations. The inner Store's branch field
 // identifies the generation, independent of logical branch ids in events.
 pub linear struct Journal {
-    priv instance: u64,
+    priv archive_pin: std.sync.Mutex<Option<HeldCut>>,
     priv lock: std.os.Fd,
     priv root: str,
     priv manifest: Manifest,
@@ -19,7 +19,8 @@ pub linear struct Journal {
 }
 
 pub fn Journal.close(move journal: Journal) needs { std.sys.Fs } {
-    let Journal { lock, store, .. } = move journal
+    let Journal { lock, store, archive_pin, .. } = move journal
+    let _ = std.sync.Mutex.into_inner(move archive_pin)
     Store.close(move store)
     std.sys.Fs.close_quiet(move lock)
 }
@@ -196,7 +197,7 @@ priv fn Journal.acquire(dir: str, mode: Mode, owner: Owner, configured: Option<D
         collect(root, manifest)?
     }
     check_directory(caller, locked)?
-    Journal { instance: std.sync.next_unique_id(), lock: move lock, root, manifest, initial_blocks: move initial_blocks, initial_member: move initial_member,
+    Journal { archive_pin: std.sync.Mutex.new(.None), lock: move lock, root, manifest, initial_blocks: move initial_blocks, initial_member: move initial_member,
         store: move store, ready: true }
 }
 
@@ -313,9 +314,9 @@ priv fn check_namespace(selection: Selection, scope: types.Snapshot, wal_changed
     -> Option<Lineage> needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     let current = std.sys.Fs.read_regular_bounded_nofollow("${selection.root}/current.v3", selection.selector.len())?
     if !std.bytes.eq(current.view_of(), selection.selector.view_of()) { fail Error.Corrupt }
-    check_entries(selection.root, selection.owner, selection.generation, selection.runs, wal_changed)?
-    let receipt = check_log_names(selection.dir, scope.database, .Active(scope.branch),
-        .Some(std.crypto.sha256(selection.selector.view_of())))?
+    let identity = std.crypto.sha256(selection.selector.view_of())
+    check_entries(selection.root, selection.owner, selection.generation, identity, selection.runs, wal_changed)?
+    let receipt = check_log_names(selection.dir, scope.database, .Active(scope.branch), .Some(identity))?
     check_caller(selection)?
     receipt
 }
@@ -387,13 +388,20 @@ priv fn check_root(root: str, selected: Manifest, writer: Manifest, store: Store
 }
 
 priv fn check_switch(journal: Journal, selected: Manifest, next: Manifest, fresh: Store,
-                     digest: [u8; 32], carried: Option<Lineage>, first: bool = false)
+                     digest: [u8; 32], prior: Option<Lineage>, cut: Option<Cutover>, first: bool = false)
     needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     if check_root(journal.root, selected, journal.manifest, journal.store, first)? != digest { fail Error.Corrupt }
     let _ = check_dependencies(journal.root, next, fresh)?
     let dir = "${journal.root}/log2-${next.generation}"
-    let identity = manifest_digest(next, fresh.head.snapshot.database)
-    if load_lineage(dir, identity, fresh.log, 0)? != carried { fail Error.Corrupt }
+    let database = fresh.head.snapshot.database
+    let identity = manifest_digest(next, database)
+    if load_cutover(journal.root, database, next)? != cut ||
+        load_lineage(journal.store.root, manifest_digest(journal.manifest, database),
+            journal.store.log, journal.store.head.end)? != prior { fail Error.Corrupt }
+    let expected: Option<Lineage> = if prior is .Some(data) {
+        .Some(Lineage { origin: .Some((identity, 0, std.crypto.sha256([]))), ..data })
+    } else { .None }
+    if load_lineage(dir, identity, fresh.log, 0)? != expected { fail Error.Corrupt }
 }
 
 // The caller includes every retained dependency in blocks. A failed switch
@@ -419,6 +427,15 @@ priv fn Journal.install(mut journal: Journal, input: Vec<Vec<u8>>, first: bool, 
     journal.initial_member = .None
     let root = journal.root.clone()
     let digest = check_root(root, journal.manifest, journal.manifest, journal.store, first)?
+    // Only the current WAL can validate a temporary receipt from an
+    // interrupted publication. Do not let it become a retired receipt.
+    let previous = manifest_digest(journal.manifest, scope.database)
+    let prior = check_log_names(journal.store.root, scope.database, .Active(scope.branch), .Some(previous), true)?
+    let held = journal.held_cut()?
+    if held.is_none() && std.sys.Fs.exists("$root/.archive-v2")? {
+        if !journal.retry_pin.load(.Acquire) { fail Error.Corrupt }
+        discard_archive(root, scope.database)?
+    }
     let history = checkpoint_history(journal, digest, blocks)
     let next = stage_manifest(journal.manifest, root, blocks, history)?
     let path = "$root/log2-${next.generation}"
@@ -426,14 +443,29 @@ priv fn Journal.install(mut journal: Journal, input: Vec<Vec<u8>>, first: bool, 
     let fresh = Store.open(path, .Create, scope.database, log_id(next, scope.database))?
     errdefer Store.close(move fresh)
     fresh.bind(selection.caller, selection.configured, selection.locked, root, next, owner)?
-    let carried = carry_lineage(journal, next, path)?
+    let identity = manifest_digest(next, scope.database)
+    let cut: Option<Cutover> = if prior.is_some() || held.is_some() {
+        let proof = Cutover {
+            prior: previous, selected: identity,
+            end: journal.store.head.end, wal: digest,
+            receipt: if prior is .Some(data) { receipt_identity(data)? } else { [0; 32] },
+            pin: held ?? ([0; 32], [0; 32], [0; 32]),
+        }
+        // Even a stopped carry has its manifest binding before the
+        // temporary selector exists. Neither file selects a generation.
+        save_cutover(path, scope.database, next.generation, proof)?
+        if prior is .Some(data) {
+            save_lineage(path, identity, 0, std.crypto.sha256([]), data.base, data.candidate, data.pending)?
+        }
+        .Some(proof)
+    } else { .None }
     std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root))?
     try {
         Events.reached("sealed")?
-        check_switch(journal, journal.manifest, next, fresh, digest, carried, first)?
+        check_switch(journal, journal.manifest, next, fresh, digest, prior, cut, first)?
         publish_manifest(next, root, scope.database)?
         Events.reached("switched")?
-        check_switch(journal, next, next, fresh, digest, carried)?
+        check_switch(journal, next, next, fresh, digest, prior, cut)?
         collect(root, next)?
     } catch { _ => fail Error.Unknown }
     let previous = std.mem.replace(mut journal.store, move fresh)
@@ -444,12 +476,19 @@ priv fn Journal.install(mut journal: Journal, input: Vec<Vec<u8>>, first: bool, 
     journal.ready = true
 }
 
+priv struct HeldCut {
+    pin: u64,
+    locked: std.sys.Stat,
+    digests: ([u8; 32], [u8; 32], [u8; 32]),
+}
+
 // A single private copy belongs to the current writer. It has no recovery
 // authority. Discard it on close or after a crash.
 pub struct ArchiveCut {
-    priv instance: u64,
+    priv pin: u64,
     priv root: str,
     priv locked: std.sys.Stat,
+    priv selector: std.sys.Stat,
     path: str,
     database: types.DatabaseId,
     priv generation: u64,
@@ -461,10 +500,35 @@ pub struct ArchiveCut {
     previous: Option<Lineage>,
 }
 
+// A successful close removes the private directory for all copies of the
+// handle. Cleanup may be retried if the previous unlink lost its reply.
+priv fn archive_present(path: str, locked: std.sys.Stat) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    try { check_directory(path, locked)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return false,
+        _ => ?
+    }
+    true
+}
+
+// Read the pinned manifest, WAL and head even after the live writer advances.
+priv fn Journal.held_cut(journal: Journal, pin: Option<u64> = .None)
+    -> Option<([u8; 32], [u8; 32], [u8; 32])>
+    needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let held = journal.archive_pin.with { mut entry => entry.clone() }
+    let .Some(cut) = held else { return .None }
+    if pin is .Some(id) && id != cut.pin { return .None }
+    if !archive_present("${journal.root}/.archive-v2", cut.locked)? { return .None }
+    .Some(cut.digests)
+}
+
 pub fn ArchiveCut.close(move cut: ArchiveCut) -> bool needs { std.sys.Fs } {
     try {
-        if std.sys.Fs.exists(cut.path)? {
-            check_directory(cut.path, cut.locked)?
+        if archive_present(cut.path, cut.locked)? {
+            // A duplicate close can see a reused directory inode. The copy's
+            // selector stays immutable until the last file is unlinked.
+            if std.sys.Fs.exists("${cut.path}/current.v3")? {
+                check_installed(cut.path, "current.v3", cut.selector)?
+            }
             discard_archive(cut.root, cut.database)?
         }
         true
@@ -495,8 +559,15 @@ pub fn Journal.pin_archive(journal: Journal, reserved_wal: u64 = 0) -> ArchiveCu
     if !fits(journal, 0, [], true, reserved_wal) { fail Error.Unavailable }
     try { std.sys.Fs.create_dir_mode(path, 0o700)? } catch {
         std.sys.IoError { kind: .Exists, .. } => fail Error.Unavailable,
-        err => { journal.retry_pin.store(true, .Release); fail err }
+        err => {
+            journal.archive_pin.with { mut entry => entry = .None }
+            journal.retry_pin.store(true, .Release)
+            fail err
+        }
     }
+    // Only the creator can retire a previous registration. An interrupted
+    // copy has no worker, even if cleanup leaves the directory in place.
+    journal.archive_pin.with { mut entry => entry = .None }
     try {
         let locked = std.sys.Fs.lstat(path)?
         let manifest = sealed_manifest(journal.manifest, database).into_vec()
@@ -516,8 +587,16 @@ pub fn Journal.pin_archive(journal: Journal, reserved_wal: u64 = 0) -> ArchiveCu
         std.sys.Fs.write("$log/head.v2", header)?
         let identity = std.crypto.sha256(manifest)
         let previous = load_lineage("$root/log2-$generation", identity, journal.store.log, head.end)?
-        ArchiveCut { instance: journal.instance, path, root, locked, database, generation, end: head.end, runs: move runs,
-            wal: digest, head: std.crypto.sha256(header), manifest: identity, previous }
+        // A new pin can reuse the same path, inode and WAL prefix. Assign
+        // its own identity only after a successful copy, across all owners.
+        let selector = std.sys.Fs.lstat("$path/current.v3")?
+        let pin = std.sync.next_unique_id()
+        let header_digest = std.crypto.sha256(header)
+        journal.archive_pin.with { mut entry =>
+            entry = .Some(HeldCut { pin, locked, digests: (identity, digest, header_digest) })
+        }
+        ArchiveCut { pin, path, root, locked, selector, database, generation, end: head.end, runs: move runs,
+            wal: digest, head: header_digest, manifest: identity, previous }
     } catch {
         err => {
             try { discard_archive(root, database)? } catch {
@@ -530,13 +609,14 @@ pub fn Journal.pin_archive(journal: Journal, reserved_wal: u64 = 0) -> ArchiveCu
 
 // Only the same open owner can install the worker's verified receipt.
 // Rotation has already folded the pinned WAL into the new manifest history,
-// just as if carry_lineage had run after the worker prepared its proof.
+// just as if rotation had carried the worker's proof.
 pub fn Journal.record_archive(journal: Journal, cut: ArchiveCut, proof: Lineage)
     needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     let scope = journal.check()?
     let generation = journal.manifest.generation
-    if cut.instance != journal.instance || cut.path != "${journal.root}/.archive-v2" ||
-        cut.database != scope.database || generation < cut.generation { fail Error.Invalid }
+    if cut.path != "${journal.root}/.archive-v2" || cut.database != scope.database ||
+        generation < cut.generation ||
+        journal.held_cut(.Some(cut.pin))? != .Some((cut.manifest, cut.wal, cut.head)) { fail Error.Invalid }
     // Commits and rotation can advance the writer during transfer. Validate
     // its current generation before installing evidence for the pinned cut.
     let _ = check_root(journal.root, journal.manifest, journal.manifest, journal.store)?

@@ -90,6 +90,7 @@ impl.Bind(ref.invariant("restorable_root")) {
         impl.file("pkg/host/archive_scratch_tests.blood", purpose = "Reject a different database before reclaiming interrupted verification scratch."),
         impl.file("pkg/host/selector_tests.blood", purpose = "Require local publication exclusion and durable selector visibility before reporting the restore point."),
         impl.file("formal/LiveArchive.tla", purpose = "Interleave one pinned upload, one commit and one rotation. Check selector safety and retry after GC with and without a PUT reply."),
+        impl.file("formal/publication_guard.py", purpose = "Preserve a recoverable selection across loss of a prepared dependency and changes to a quiescent writer during publication."),
         impl.file("formal/s3_restore.py", purpose = "Check anonymous S3 GETs, conditional publication, delayed writers, exact replay after source loss, reopening and refusal without local substitution."),
         impl.file("formal/negative/restore_start.py", purpose = "After source loss, boot the published SQL store with the same database ID and retain a new write across restart."),
         impl.file("formal/archive_restore.py", purpose = "Check exact external replay bounds and rejection of incomplete checkpoint and WAL files using Blood local storage in isolation."),

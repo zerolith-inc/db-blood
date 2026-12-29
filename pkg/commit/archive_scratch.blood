@@ -6,6 +6,8 @@ namespace commit
 // copies first, keeping each selector until its last file is gone.
 pub struct Scratch {
     priv admission: bool = false,
+    // The log and head of a retired pin have no live source to compare.
+    priv pinned: Option<([u8; 32], [u8; 32])> = .None,
     priv paths: Vec<(str, std.sys.Stat)> = [],
 }
 
@@ -45,15 +47,14 @@ priv fn compare_copy(file: std.os.Fd, original: str, staged: bool, extent: Optio
 priv enum ScratchKind { Replay, Live, Retired }
 
 // A replay copies exactly the advertised WAL. A live cut can precede
-// further appends. Once its generation is retired, only the sealed
-// manifest and the cut's own stream survive to identify it.
+// further appends. A retired pin finished copying before its first
+// rotation. Check each surviving file independently during cleanup.
 priv fn scratch_log(mut files: Scratch, dir: str, source: str, database: types.DatabaseId,
                     manifest: Manifest, kind: ScratchKind)
     needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     let branch = log_id(manifest, database)
     let known: Vec<u8> = []
     observe_stream(mut known, branch.bytes)?
-    let owner = if kind == .Retired { dir.clone() } else { source.clone() }
     let head: Option<std.sys.Stat> = .None
     let wal_file: Option<std.sys.Stat> = .None
     for child in scratch_names(dir)? {
@@ -66,6 +67,19 @@ priv fn scratch_log(mut files: Scratch, dir: str, source: str, database: types.D
         if stat.kind != .File || stat.nlink != 1 { fail Error.Corrupt }
         let staged = types.durable_target(name, std.sys.Fs.native_fd(file).is_none())
         let target = staged ?? name.clone()
+        if kind == .Retired {
+            let .Some((log, header)) = files.pinned else { fail Error.Corrupt }
+            if staged.is_some() { fail Error.Corrupt }
+            if target == "head.v2" {
+                if stat.len != 60 || prefix_digest(file, stat.len)? != header { fail Error.Corrupt }
+                head = .Some(stat)
+            } else if target == "wal.v2" {
+                if files.admission { check_archive_layout(file, stat.len, database, branch)? }
+                else if prefix_digest(file, stat.len)? != log { fail Error.Corrupt }
+                wal_file = .Some(stat)
+            } else { fail Error.Corrupt }
+            continue
+        }
         if target == "head.v2" {
             if files.admission {
                 if stat.len > 60 { fail Error.Corrupt }
@@ -82,7 +96,7 @@ priv fn scratch_log(mut files: Scratch, dir: str, source: str, database: types.D
             }
             if kind == .Replay { compare_copy(file, "$source/$target", staged.is_some())? }
             else {
-                check_head_name(file, owner, database, .Retired(manifest.generation), staged.is_some(), mut known, "")?
+                check_head_name(file, source, database, .Retired(manifest.generation), staged.is_some(), mut known, "")?
             }
         } else if target == "wal.v2" {
             if files.admission {
@@ -90,21 +104,11 @@ priv fn scratch_log(mut files: Scratch, dir: str, source: str, database: types.D
                 check_archive_layout(file, stat.len, database, branch)?
                 continue
             }
-            match kind {
-                .Replay => {
-                    let floor = load_head("$source/head.v2", .{ database, branch, version: .{ value: 0 } })?
-                    compare_copy(file, "$source/$target", staged.is_some(), .Some(floor.end))?
-                },
-                .Live => {
-                    let end: Option<u64> = if staged.is_some() { .None } else { .Some(stat.len) }
-                    compare_copy(file, "$source/$target", staged.is_some(), end)?
-                },
-                .Retired => {
-                    if staged.is_none() || !types.zero_filled(file, stat.len)? {
-                        check_retired(file, database, manifest.generation, mut known)?
-                    }
-                },
-            }
+            let end: Option<u64> = if kind == .Replay {
+                let floor = load_head("$source/head.v2", .{ database, branch, version: .{ value: 0 } })?
+                .Some(floor.end)
+            } else if staged.is_some() { .None } else { .Some(stat.len) }
+            compare_copy(file, "$source/$target", staged.is_some(), end)?
         } else { fail Error.Corrupt }
         if staged.is_some() { files.paths.push(("$dir/$name", stat)) }
         else if target == "head.v2" { head = .Some(stat) }
@@ -140,6 +144,7 @@ priv fn scratch_image(mut files: Scratch, dir: str, source: str, database: types
         if opened.kind != .File || opened.nlink != 1 { fail Error.Corrupt }
         let staged = types.durable_target(entry.name, std.sys.Fs.native_fd(file).is_none())
         let target = staged ?? entry.name.clone()
+        if kind == .Retired && staged.is_some() { fail Error.Corrupt }
         if target == "current.v3" {
             if files.admission || (staged.is_some() && kind != .Replay) {
                 check_staged_selector(file, database, manifest.generation)?
@@ -150,11 +155,7 @@ priv fn scratch_image(mut files: Scratch, dir: str, source: str, database: types
             if files.admission {
                 check_run_prefix(file, run.id, .{ database, member: .None }, staged.is_none())?
             } else if kind != .Retired { compare_copy(file, "$source/$target", staged.is_some())? }
-            else if staged.is_none() { let _ = read_run(run, dir)? }
-            else {
-                if stat.len > run.length { fail Error.Corrupt }
-                check_run_prefix(file, run.id, .{ database, member: .None }, false)?
-            }
+            else { let _ = read_run(run, dir)? }
         }
         files.paths.push((path, stat))
     }
@@ -221,5 +222,15 @@ priv fn walk_archive(mut files: Scratch, dir: str, root: str, database: types.Da
         } else { fail Error.Corrupt }
     }
     let kind: ScratchKind = if cut.generation < active.generation { .Retired } else { .Live }
+    if kind == .Retired {
+        // Admission walks the frame boundaries without reading payloads.
+        // Before deletion, also verify the full checkpoint commitment.
+        let proof = if files.admission {
+            load_cutover(root, database, active)? ?? fail Error.Corrupt
+        } else { verified_cutover(root, database, active)? }
+        let (manifest, log, head) = proof.pin
+        if manifest != manifest_digest(cut, database) { fail Error.Corrupt }
+        files.pinned = .Some((log, head))
+    }
     scratch_image(mut files, dir, root, database, cut, kind)?
 }
