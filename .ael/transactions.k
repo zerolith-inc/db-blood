@@ -97,6 +97,13 @@ impl.Bind(ref.invariant("statement_view")) {
 
 impl.Bind(ref.invariant("atomic_batch")) {
     verified_by = [
+        impl.file("formal/Savepoint.lean", purpose = "Prove nearest-name lookup and repeatable rollback for an arbitrary stack of private states."),
+        impl.file("formal/SavepointScopes.tla", purpose = "Compare restore, release and failure to private workspaces with two same-name boundaries, a row and local and session settings."),
+        impl.file("formal/SavepointScopes.cfg", purpose = "Require stack agreement and reach a failed inner scope under a local override."),
+        impl.file("formal/negative/rules.py", purpose = "Reject restoring the oldest same-name savepoint on error and on ROLLBACK TO after an error."),
+        impl.file("formal/savepoint_process.py", purpose = "Compare savepoint tags, diagnostics, failed-block recovery, settings, lock waits, DDL, rows and disconnect on PostgreSQL 18.7 and Blood."),
+        impl.file("pkg/executor/savepoint_tests.blood", purpose = "Check parent waits, fresh writers, disconnect and recovery under a pinned read-only view."),
+        impl.file("pkg/parser/savepoint_tests.blood", purpose = "Keep named savepoint commands distinct from plain ROLLBACK in the session parser and statement projection."),
         impl.file("pkg/transactions/portal_retry_tests.blood", purpose = "Publish all completed writes across a portal retry and discard only the unfinished attempt."),
         impl.file("pkg/executor/expiry_tests.blood", purpose = "Abort private writes and release the session transaction even if deadline synchronization fails during rollback or resume."),
         impl.file("pkg/executor/origin_tests.blood", purpose = "Keep the OID allocator independent of transactional catalog changes across abort and restart."),

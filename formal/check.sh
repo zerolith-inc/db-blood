@@ -31,6 +31,7 @@ lean -DwarningAsError=true Changes.lean
 lean -DwarningAsError=true RowDiff.lean
 lean -DwarningAsError=true RetainedIndex.lean
 lean -DwarningAsError=true DataRow.lean
+lean -DwarningAsError=true Savepoint.lean
 lean -DwarningAsError=true ReplicatedPrefix.lean
 alloy6 exec -q -t none -o "$work/masking" -c '*' Masked.als
 jq -e '.commands |
@@ -56,7 +57,7 @@ python3 -I wake.py
 python3 -I register.py
 
 # Keep TLC state, crash traces and generated modules out of the checkout.
-for model in BranchProtection ProtectedAdmission Visibility Transaction AllocationOrder CounterRead SavepointWaiters Retention Extended Returning SimpleWait Portals NamedBindings PortalView PortalError Rebind ForkOrder RecoveryOrder MemberStart Quorum Handoff PeerDecision Admission Review Budget WorkReservation Outcome ForkRecovery AuthorityRetry RequestRecovery DropIndexOwner BranchExpiry ExpiryFloor HistoryClock BatchExpiry CommandReplay; do
+for model in BranchProtection ProtectedAdmission Visibility Transaction AllocationOrder CounterRead SavepointWaiters SavepointScopes Retention Extended Returning SimpleWait Portals NamedBindings PortalView PortalError Rebind ForkOrder RecoveryOrder MemberStart Quorum Handoff PeerDecision Admission Review Budget WorkReservation Outcome ForkRecovery AuthorityRetry RequestRecovery DropIndexOwner BranchExpiry ExpiryFloor HistoryClock BatchExpiry CommandReplay; do
     cp "$model.tla" "$model.cfg" "$work"
     (
         cd "$work"
@@ -65,6 +66,8 @@ for model in BranchProtection ProtectedAdmission Visibility Transaction Allocati
         echo "TLC checked $model"
     )
 done
+
+grep -Fxq '"failed inner scope with outer local setting"' "$work/SavepointScopes.log"
 
 # Conservation alone also holds if only session 1 can reserve.
 (

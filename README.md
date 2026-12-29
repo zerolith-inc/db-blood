@@ -80,6 +80,13 @@ name preserves each portal's values, snapshot, formats and next row.
 The first Execute stages all rows. Closing a suspended portal discards unread
 results and leaves the writes in the transaction. The `INSERT 0 n` tag counts
 only the rows sent by the completing Execute.
+
+Simple and extended queries support SAVEPOINT, ROLLBACK TO and RELEASE in
+an explicit transaction. The most recent matching name wins. ROLLBACK TO
+restores private changes and the previous application_name, including
+SET LOCAL overrides. RELEASE keeps changes private until the outer COMMIT.
+See the [savepoint and portal checks](formal/savepoint_process.py).
+
 A client can cancel a lock wait. Uninterrupted computation still runs to
 completion on the event loop. TLS, branch credentials and the management
 CLI remain separate acceptance targets.

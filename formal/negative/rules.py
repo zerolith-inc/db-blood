@@ -173,6 +173,8 @@ RULES = [
     ("PortalView", """state' = "drained" /""", """state' = "absent" /""", "Lifetime"),
     ("PortalView", """state' = "drained" /\\ pin' = "none"\n""",
      """state' = "drained" /\\ pin' = pin\n""", "Release"),
+    ("Portals", r"Names \ failed : owner[p]", "Names : owner[p]", "ScanUse"),
+    ("Portals", '0, 0, "55000">>', '0, 0, "complete">>', "FailedPortal"),
     ("Portals", 'IF capped THEN "suspended" ELSE "complete"', '"complete"', "Movement"),
     ("Quorum", "shown[e] # None /\\ Round(e)", "shown[e] # None", "Responses"),
     ("RecoveryOrder", "(1..Applied) \\ sent", "(1..Complete) \\ sent", "WholePrefix"),
@@ -183,6 +185,11 @@ RULES = [
      "main = 0 /\\ valid /\\ winner = 0", "Fresh"),
     ("Transaction", "result' = <<result[1], cut[2], own>>",
      "result' = <<result[1], committed[2], own>>", "StatementView"),
+    ("SavepointScopes", "current' = IF saved = <<>> THEN Initial ELSE saved[Len(saved)]",
+     "current' = IF saved = <<>> THEN Initial ELSE saved[1]", "Boundaries"),
+    # Keep Error correct so the wrong same-name target first appears on ROLLBACK TO.
+    ("SavepointScopes", "current' = IF saved = <<>> THEN Initial ELSE saved[Len(saved)]",
+     "current' = IF saved = <<>> THEN Initial ELSE IF failed THEN saved[1] ELSE saved[Len(saved)]", "Boundaries"),
     ("CounterRead", 'observer = "active" /\\ Visible', 'FALSE', "NoCycle"),
     ("CounterRead", """observer' = "commit" /\\ Visible""", 'FALSE', "NoCycle"),
     ("CounterRead", """observer' = "commit" /\\ Visible""", 'Visible', "SelfOnly"),
@@ -327,13 +334,13 @@ def reject_other_rules():
         shutil.copyfile(ROOT / "negative/returning_size.blood.in", executor / "returning_size_tests.blood")
         result = run("blood", "test", "--json", "--engine", "native", "-k", "scaled RETURNING")
         report = json.loads(result.stdout)
-        if result.returncode or report["picked"] != 2 or report["passed"] != 2:
+        if result.returncode or report["picked"] != 3 or report["passed"] != 3:
             raise AssertionError(result)
         print("Blood checked scaled RETURNING tuple and DataRow bounds")
 
 
 if __name__ == "__main__":
-    if len(RULES) != 181 or len({r[0] for r in RULES}) != 33:
+    if len(RULES) != 185 or len({r[0] for r in RULES}) != 34:
         raise AssertionError("missing TLC mutation")
     reject_tla_rules()
     reject_other_rules()
