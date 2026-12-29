@@ -1,0 +1,102 @@
+namespace branches
+
+// A direct majority owns both exclusive member locks for its lifetime.
+// There is no local copy of a replicated catalog or independent replay log.
+pub linear enum Journal {
+    Local(commit.Journal)
+    Pair(replication.Replica, replication.Replica, u64)
+    Isolated(replication.Replica)
+}
+
+pub fn Journal.close(move journal: Journal) needs { std.sys.Fs } {
+    match move journal {
+        .Local(log) => commit.Journal.close(move log),
+        .Pair(leader, peer, _) => {
+            replication.Replica.close(move peer)
+            replication.Replica.close(move leader)
+        },
+        .Isolated(leader) => replication.Replica.close(move leader),
+    }
+}
+
+pub fn Database.replicated(move leader: replication.Replica, move peer: replication.Replica, epoch: u64)
+    -> Database needs { std.sys.Fs, commit.Events } fails { commit.Error, Error } {
+    try {
+        let candidate = leader.vote("")?
+        let voter = peer.vote("")?
+        if candidate.database != voter.database || candidate.id == voter.id { fail commit.Error.Invalid }
+        leader.promise(epoch, candidate.id)?
+        peer.promise(epoch, candidate.id)?
+        leader.recover(mut peer)?
+        let _ = leader.publish(peer)?
+    } catch {
+        err => {
+            replication.Replica.close(move peer)
+            replication.Replica.close(move leader)
+            fail err
+        },
+    }
+    restore(.Pair(move leader, move peer, epoch), [])?
+}
+
+// Release the voter for another election. Sessions on this instance may
+// clean up, but must never resume from their cached branch heads.
+pub fn Database.disconnect_peer(mut db: Database) needs { std.sys.Fs } fails { Error } {
+    isolate(mut db.journal)?
+    db.ready = false
+}
+
+priv fn isolate(mut journal: Journal) needs { std.sys.Fs } fails { Error } {
+    match move journal {
+        .Pair(leader, peer, _) => {
+            journal = .Isolated(move leader)
+            replication.Replica.close(move peer)
+        },
+        other => { journal = move other; fail .Invalid },
+    }
+}
+
+pub fn Journal.tail(journal: Journal) -> Vec<Vec<u8>> fails { commit.Error } {
+    match journal {
+        .Local(log) => log.tail()?,
+        .Pair(leader, peer, _) => leader.fresh(peer)?,
+        .Isolated(_) => fail commit.Error.Unavailable,
+    }
+}
+
+pub fn Journal.append(mut journal: Journal, data: Vec<u8>)
+    needs { std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error } {
+    match move journal {
+        .Local(log) => {
+            defer { journal = .Local(move log) }
+            log.append(data)?
+        },
+        .Pair(leader, peer, epoch) => {
+            defer { journal = .Pair(move leader, move peer, epoch) }
+            leader.propose(epoch, data)?
+            // Even the first copy can be selected by the next election.
+            // After proposing, a failure is never a definitive rejection.
+            try {
+                peer.follow(leader)?
+                commit.Events.reached("quorum_agreed")?
+                let _ = leader.publish(peer)?
+                commit.Events.reached("quorum_published")?
+            } catch { _ => fail commit.Error.Unknown }
+        },
+        .Isolated(leader) => {
+            journal = .Isolated(move leader)
+            fail commit.Error.Unavailable
+        },
+    }
+}
+
+pub fn Journal.rotate(mut journal: Journal, blocks: Vec<Vec<u8>>)
+    needs { std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error } {
+    match move journal {
+        .Local(log) => {
+            defer { journal = .Local(move log) }
+            log.rotate(blocks)?
+        },
+        other => { journal = move other; fail commit.Error.Invalid },
+    }
+}

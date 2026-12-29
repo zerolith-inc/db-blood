@@ -307,6 +307,8 @@ For the local KV store, we generate operations with TLA+, run them in Blood and 
 
 The [Blood handoff test](quorum.md#replaying-the-handoff-in-three-blood-processes) checks four WAL histories over local IPC. It covers isolation, restart after voting, rejoin, refusal of delayed decisions and fresh read fencing until uncertain publication is confirmed. Cross-host partitions and SQL replies remain open.
 
+[Direct SQL replication](quorum.md#sql-through-a-direct-majority) exercises the Blood engine with two independently persisted voting members at a time in one process. It checks DDL, rollback, fork isolation, recovery of an agreed child transaction and refusal of fresh reads and commits after losing a peer. The server still needs replicated checkpoints, SQL transport across processes and S3 integration for `ha_s3`.
+
 The [default executable](../main.blood) checks the value of one key as seen from a forked child. A separate [KV test executable](../kvcheck.blood) exercises real persistence and recovery. The [local KV tests](local-kv.md) verify that the storage destination stays fixed even if the parent directory is swapped, the store rejects WAL shared through hard links and committed history survives another crash immediately after recovery. You can build and test the default package without Cargo. Independent Rust comparisons run in a dedicated environment. See [verification methods and coverage](verification-tools.md) for the guarantees each test provides. A test cannot count as passing until the relevant implementation exists and the test has run.
 
 ## Standalone storage identity
