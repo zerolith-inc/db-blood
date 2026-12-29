@@ -59,11 +59,14 @@ priv fn catalog_expr(data: CatalogData, columns: [CatalogColumn], expr: std.json
     if (try expr.get("ColumnRef")) is .Ok(col) { return catalog_column(columns, col)? }
     if (try expr.get("A_Const")) is .Ok(n) { return catalog_literal(n)? }
     if (try expr.get("CollateClause")) is .Ok(node) {
-        if catalog_name(node.get("collname")?)? != "default" { fail NotFound {} }
+        let collation = catalog_name(node.get("collname")?)?
+        if collation != "default" && collation != "C" && collation != "POSIX" { fail NotFound {} }
         let arg = catalog_expr(data, columns, node.get("arg")?)?
         let oid = arg.field.oid
         if oid != 19 && oid != 25 && oid != 705 { fail Diagnostic { code: "42804", position: parser.value_location(node) } }
         let result = scalar(arg.field.name, oid, .None, arg.position)
+        result.collation = collation
+        result.collate_position = parser.value_location(node)
         result.op = .Collate
         result.args.push(move arg)
         return result
@@ -74,10 +77,18 @@ priv fn catalog_expr(data: CatalogData, columns: [CatalogColumn], expr: std.json
         let arg = catalog_expr(data, columns, cast.get("arg")?)?
         if scalar_element(arg.field.oid) != 0 { fail NotFound {} }
         // Array bounds and type modifiers cannot be erased by a scalar cast.
-        parser.value_fields(ty, ["names", "typemod", "location"])?
         let kind = catalog_name(ty.get("names")?)?
+        if kind == "bpchar" || (kind == "varchar" && (try ty.get("typmods")) is .Ok(_)) {
+            parser.value_fields(ty, ["names", "typemod", "location", "typmods"])?
+            let result = scalar(arg.field.name, if kind == "bpchar" { 1042 } else { 1043 }, .None, arg.position)
+            result.op = .Convert
+            result.field.modifier = char_modifier(ty)?
+            result.args.push(move arg)
+            return result
+        }
+        parser.value_fields(ty, ["names", "typemod", "location"])?
         let oid = match kind {
-            "regproc" => 24u64, "regclass" => 2205u64, "regtype" => 2206u64, "regnamespace" => 4089u64,
+            "uuid" => 2950u64, "bytea" => 17u64, "regproc" => 24u64, "regclass" => 2205u64, "regtype" => 2206u64, "regnamespace" => 4089u64,
             "text" => 25u64, "varchar" => 1043u64, "name" => 19u64, "bool" => 16u64,
             "oid" => 26u64, "int8" => 20u64, "int2" => 21u64, "int4" => 23u64, _ => fail NotFound {},
         }
@@ -128,6 +139,9 @@ priv fn catalog_expr(data: CatalogData, columns: [CatalogColumn], expr: std.json
     if (try expr.get("FuncCall")) is .Ok(call) {
         let name = catalog_name(call.get("funcname")?)?
         if (try call.get("over")) is .Ok(_) { fail NotFound {} }
+        if name == "length" || name == "octet_length" || name == "encode" || name == "decode" {
+            return text_function(data, columns, call, name)?
+        }
         if name == "array_upper" {
             let args = catalog_arguments(call, name, 2)?
             let arg = catalog_expr(data, columns, args.at(0)?)?
@@ -211,6 +225,9 @@ priv fn catalog_expr(data: CatalogData, columns: [CatalogColumn], expr: std.json
     let op = expr.get("A_Expr")?
     let kind = attribute(op, "kind")?
     let name = catalog_name(op.get("name")?)?
+    if kind == "AEXPR_OP" && (try op.get("lexpr")?.get("RowExpr")) is .Ok(left) && (try op.get("rexpr")?.get("RowExpr")) is .Ok(right) {
+        return row_comparison(data, columns, left, right, name, parser.value_location(op))?
+    }
     let lhs = catalog_expr(data, columns, op.get("lexpr")?)?
     if kind == "AEXPR_IN" && (name == "=" || name == "<>") {
         return catalog_in(data, columns, move lhs, op, name == "<>")?
@@ -260,6 +277,9 @@ priv fn catalog_expr(data: CatalogData, columns: [CatalogColumn], expr: std.json
         }
         return array_operator(move lhs, move input, name, kind, parser.value_location(op))?
     }
+    if !lhs.collation.is_empty() && !rhs.collation.is_empty() && lhs.collation != rhs.collation {
+        fail Diagnostic { code: "42P21", position: rhs.collate_position }
+    }
     if scalar_element(rhs.field.oid) != 0 || scalar_element(lhs.field.oid) != 0 {
         return array_operator(move lhs, move rhs, name, kind, parser.value_location(op))?
     }
@@ -307,7 +327,7 @@ priv fn catalog_expr(data: CatalogData, columns: [CatalogColumn], expr: std.json
         result.args.push(move rhs)
         return result
     }
-    if kind != "AEXPR_OP" && !(kind == "AEXPR_LIKE" && (name == "~~" || name == "!~~")) { fail NotFound {} }
+    if kind != "AEXPR_OP" && kind != "AEXPR_ILIKE" && !(kind == "AEXPR_LIKE" && (name == "~~" || name == "!~~")) { fail NotFound {} }
     catalog_compare(move lhs, move rhs, name, parser.value_location(op))?
 }
 
@@ -384,19 +404,36 @@ priv fn catalog_arguments(call: std.json.Value, name: str, arity: u64) -> std.js
     args
 }
 
-// Literal patterns with optional leading and trailing percent signs.
+// LIKE '_' consumes one UTF-8 character. Backtracking revisits only the
+// latest '%' and never starts a match in the middle of a character.
+priv fn next_character(text: str, at: u64) -> u64 {
+    let end = at + 1
+    while end < text.len() && (text.byte(end) & 192) == 128 { end += 1 }
+    end
+}
+
 priv fn like_literal(value: str, pattern: str) -> bool fails { NotFound } {
-    if pattern == "%" { return true }
-    let start = if pattern.starts_with("%") { 1u64 } else { 0u64 }
-    let end = if pattern.ends_with("%") { pattern.len() - 1 } else { pattern.len() }
-    let part = pattern[start..end]
-    if part.contains("_") || part.contains("%") || part.contains("\\") { fail NotFound {} }
-    if start != 0 {
-        if end != pattern.len() { return value.contains(part) }
-        return value.ends_with(part)
+    let i = 0u64
+    let j = 0u64
+    let retry: Option<u64> = .None
+    let start = 0u64
+    while i < value.len() {
+        if j < pattern.len() {
+            let c = pattern.byte(j)
+            if c == '%' { j += 1; retry = .Some(j); start = i; continue }
+            let end = next_character(value, i)
+            if c == '_' { i = end; j += 1; continue }
+            if c == '\\' { j += 1; if j == pattern.len() { fail NotFound {} } }
+            let next = next_character(pattern, j)
+            if value[i..end] == pattern[j..next] { i = end; j = next; continue }
+        }
+        let .Some(pos) = retry else { return false }
+        start = next_character(value, start)
+        i = start
+        j = pos
     }
-    if end != pattern.len() { return value.starts_with(part) }
-    value == part
+    while j < pattern.len() && pattern.byte(j) == '%' { j += 1 }
+    j == pattern.len()
 }
 
 // Anchored literal regular expressions only. Do not treat regex syntax
@@ -609,6 +646,20 @@ priv fn catalog_case(data: CatalogData, columns: [CatalogColumn], node: std.json
         let arm = std.mem.replace(mut result.args[pos], scalar("", 705))
         result.args[pos] = catalog_coerce(move arm, oid)?
     }
+    let modifier = result.args[result.args.len()-1].field.modifier
+    for i in 0..choices.len() {
+        let arm = result.args[start+2*i+1]
+        if arm.field.modifier != modifier { modifier = -1 }
+    }
+    if start == 0 {
+        for i in 0..choices.len() {
+            let condition = result.args[2*i]
+            if !(condition.op is .Literal) { break }
+            if condition.value == .Some("t") { modifier = result.args[2*i+1].field.modifier; break }
+            if i+1 == choices.len() { modifier = result.args[result.args.len()-1].field.modifier }
+        }
+    }
+    result.field.modifier = modifier
     result
 }
 
