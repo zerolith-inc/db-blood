@@ -632,6 +632,7 @@ def typed(exe, root):
               [[b"hidden", None, b"2020-02-02", b"1 day", b'{"masked": true}', b"{hidden}", None]])
         check(observed(main, "SELECT id, small, instant FROM kinds ORDER BY id")[1],
               [[row[0], row[2], row[15]] for row in expected[0][1]])
+        check(observed(main, "SELECT * FROM all_arrays ORDER BY id"), expected[-1])
         # A masked image must not disclose how many values were issued.
         check([observed(main, f"SELECT nextval('{name}')")[1] for name in ("ticket", "spare")], [[[b"100"]], [[b"2"]]])
         local["stop"](proc, main, signal.SIGTERM)

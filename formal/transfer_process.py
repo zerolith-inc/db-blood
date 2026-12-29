@@ -53,7 +53,10 @@ def methods(dsn):
     check("reference methods", [], sorted(set(METHODS) - set(discovered)))
     log = StringIO()
     result = unittest.TextTestRunner(stream=log, verbosity=2).run(suite)
-    check(log.getvalue(), (len(discovered), 0, True), (result.testsRun, len(result.skipped), result.wasSuccessful()))
+    check(log.getvalue(), (len(discovered), 0, 0, 0, True),
+          (result.testsRun, len(result.skipped), len(result.expectedFailures),
+           len(result.unexpectedSuccesses), result.wasSuccessful()))
+    return len(discovered)
 
 
 def outcome(pg):
@@ -211,26 +214,26 @@ def main(executable=None):
         port = local["free_port"]()
         with local["postgres_reference"](root, port):
             dsn = local["client"]["local_dsn"](local["HOST"], port)
-            methods(dsn)
+            count = methods(dsn)
             with psycopg.connect(dsn, autocommit=True) as conn:
                 first = load(conn, dsn)
             with psycopg.connect(dsn, autocommit=True) as conn:
                 second = recovered(conn, first)
         controls(first)
-        print(f"PostgreSQL 18.7: {len(METHODS)} reference methods and {len(first) + len(second)} stream observations.", flush=True)
+        print(f"PostgreSQL 18.7: {count} reference methods and {len(first) + len(second)} stream observations.", flush=True)
         if executable is None:
             return
         for stage in ("before", "after"):
             port = local["free_port"]()
             dsn = local["client"]["local_dsn"](local["HOST"], port)
             with local["running"](executable, root / "db", port) as (proc, conn):
-                methods(dsn)
+                check("method count", count, methods(dsn))
                 actual = load(conn, dsn) if stage == "before" else recovered(conn, first)
                 expected = first if stage == "before" else second
                 for i, (want, got) in enumerate(zip(expected, actual, strict=True)):
                     check((stage, i), want, got)
                 proc.kill()
-        print(f"Blood: {len(METHODS)} reference methods before and after SIGKILL, "
+        print(f"Blood: {count} reference methods before and after SIGKILL, "
               f"{len(first) + len(second)} stream observations matched ({time.monotonic() - started:.1f}s).")
 
 
