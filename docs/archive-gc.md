@@ -66,6 +66,154 @@ The publisher locks a quiescent database and stores its manifest, head, committe
 
 Stopping just before the switch from 11 to 12 leaves 11 restorable. Losing the reply after the switch leaves 12 selected. A delayed writer with a divergent history through 13 cannot overwrite it even with the latest token. After deleting the sources, the test restores 12 into two empty directories and checks the installed bytes and reopened state. Removing the required WAL prevents restore.
 
+## Running the single_s3 SQL server
+
+Use a trusted, anonymous S3 service on 127.0.0.1 with an existing bucket.
+This example assumes the [local SCRAM setup](../README.md#run-the-local-server-checks)
+and a service on port 9000 that enforces conditional PUTs. The default profile
+is still `local`. Each profile requires its own private data directory.
+
+```sh
+zerolith start --profile single_s3 --data-dir writer --s3-port 9000 --bucket zdb
+```
+
+Save the 32-digit hexadecimal database ID printed to stderr outside the
+writer disk. The server uses `database-v2/<id>/` in the bucket. Restart a
+surviving writer with the same arguments, including during an S3 outage.
+SQL commits wait for the local WAL sync. A worker uploads one pinned image
+at a time and retries from the latest local cut on failure. Budget local
+space for the live store, a pinned copy and verification replay.
+
+The worker isolates its file descriptor table before SQL starts listening.
+This keeps transfer and replay descriptors separate from the WAL and
+cancellation slots under the same open-file limit. The single_s3 server
+requires Linux support for `close_range` with `CLOSE_RANGE_UNSHARE` and
+`CLOSE_RANGE_CLOEXEC` and access to `/proc/thread-self/fd`.
+
+### When the writer runs low on space
+
+The resident single_s3 writer checks available blocks and inodes on the
+locked journal directory before admitting a new WAL append, checkpoint
+or archive pin. It uses the filesystem's unprivileged counts even while
+the first upload is pending. An unknown or unusable sample stops new
+admissions. The default local profile has no archive reserve.
+
+The check rounds each file up to a filesystem fragment. It budgets for
+the new WAL frame and replacement head, or a complete staged checkpoint
+even when some runs can be shared. It also includes a 204-byte publication
+receipt and two copies of the resulting image for the next pin and its
+verification replay. Each copy includes the manifest, runs, head, WAL
+and two directories. Until the previous pin is removed, its replay stays
+in the budget even if compaction has made the live store smaller.
+
+The writer budgets for each branch deadline when it accepts the deadline.
+It allows 96 bytes per pending deadline in the WAL and both future copies,
+rounding each extension up to a fragment. Crossings share one temporary
+60-byte head and one inode because the writer processes them in order.
+A crossing spends that allowance even if a later sample reports zero.
+It syncs the clock in the ordinary WAL without consuming a database
+version. Clock rollback cannot reopen the branch after a restart.
+
+An additional 8 MiB and 16 inodes remain for recovery and filesystem
+metadata. This operating margin allows 128 allocations of 64 KiB, well
+above the 60-byte head replacement needed to promote a surviving frame.
+It is a policy floor. Filesystem metadata costs vary, quotas can impose
+tighter limits, and other writers can consume space after a sample.
+This budget does not preallocate disk space. A physical write or sync
+failure during expiry fences the handle until recovery. Recovery can
+only preserve frames that survived the interruption. Use a dedicated
+filesystem and monitor both free blocks and free inodes.
+
+SQL reports `53100` (`disk_full`) at the refused durable operation.
+This can occur at independent OID allocation during DDL, at COMMIT or
+at Sync. Reads that require no durable changes and rollback can continue.
+A read that advances the ordinary history boundary needs fresh admission.
+Free space outside the database directory or expand the volume. Retry
+the transaction after capacity returns. The archive worker retries
+automatically. Never remove WAL, runs or archive scratch by hand.
+
+### Check the durability of a surviving writer
+
+Run as the operator with access to the private data directory. Match the
+profile and endpoint of the writer. The server may be running or stopped.
+
+```sh
+zerolith status --data-dir local-data
+zerolith status --profile single_s3 --data-dir writer --s3-port 9000 --bucket zdb
+```
+
+`committed` is the database position replayed through the local durable head.
+`wal_bytes` counts the current WAL file, including any `unconfirmed_bytes`
+beyond that head. Normal recovery may advance through a valid surviving tail.
+`run_bytes` counts the runs referenced by the current manifest. The command
+leaves the writer and archive unchanged. It replays both cuts in memory.
+Killing a probe during a remote read leaves no replay files.
+
+| Sample | Meaning |
+| --- | --- |
+| `selected=none external=none lag=none` | Local mode has no external coverage. |
+| `committed=5` with `selected=3 external=3 lag=2` | The selected archive replayed through position 3 on this history. Two later positions depend on the writer disk. |
+| `selected=3 external=unavailable lag=unknown` | Metadata was readable, but independent recovery or ancestry could not be verified. |
+| `selected=unknown external=unavailable lag=unknown` | The selector was missing, invalid or unreachable. |
+
+A running `single_s3` writer can add the following diagnostics to the same
+line. They describe the writer for this data directory. The external cut
+still comes from independent replay against the endpoint supplied to
+`status`.
+
+| Diagnostic | Operator action |
+| --- | --- |
+| `archive=degraded` | Check the archive endpoint, write access and local scratch space. The writer retries automatically. A readable older selection can still provide a verified restore point. |
+| `limit=blocks` | Free blocks or expand the writer volume. Allow for the recovery margin and replay copies. |
+| `limit=inodes` | Free inodes outside the data directory or increase the inode budget. |
+| `limit=sample` | Check that the filesystem can report valid free space and inode counts. The writer refuses unsafe writes when sampling fails. |
+
+The archive warning clears after successful publication and cleanup. The writer
+tracks foreground and archive pin space checks independently. Each
+refusal clears when that kind of check succeeds. A foreground refusal
+takes precedence. Otherwise the limit reports any pin refusal, even if
+the server has only served reads since restart. Live diagnostics use Linux
+open file description locks on the data directory
+and disappear when the writer exits. A pending transfer or lag alone
+does not imply failure.
+
+Exit 0 means a verified sample with no reported writer failure, including
+positive lag. Exit 1 means degraded publication, a capacity refusal,
+unavailable coverage or a failed local inspection. Retry if a concurrent
+commit, checkpoint or publication changed the sample. Exit 2 indicates
+invalid arguments. The check reads all selected dependencies and rechecks
+the selector. Keep the database ID separately for disaster recovery.
+
+### Restore after disk loss
+
+After losing the writer disk, fence the old writer before restoring. Use
+the saved database ID as `DB_ID`. The first command returns
+`selected POSITION TOKEN` from the published selector. This metadata lookup
+can succeed even if a required object has disappeared. Supply that exact
+`TOKEN` to restore into a new empty directory.
+
+```sh
+zerolith archive-status --database-id "$DB_ID" --s3-port 9000 --bucket zdb
+# Set TOKEN to the selected token before continuing.
+mkdir -m 700 recovered &&
+  zerolith restore --database-id "$DB_ID" --token "$TOKEN" --data-dir recovered --s3-port 9000 --bucket zdb &&
+  zerolith start --profile single_s3 --data-dir recovered --s3-port 9000 --bucket zdb
+```
+
+Only start the recovered server after `restore` reports `restored POSITION`.
+After fetching and replaying all dependencies, restore reads the selector
+again before writing to the target. A missing or changed selector, a missing
+dependency or a corrupt replay leaves the target empty. If publication
+advanced, check the new token with `archive-status` and retry. Keep the old
+writer fenced through startup. Use a fresh empty directory after an interrupted restore.
+Later local commits can be lost. The selector reports the last publication.
+Restore rechecks all referenced data. This loopback implementation does
+not authenticate storage clients or provide distributed writer fencing.
+
+Run `nix develop -c python3 -I formal/single_server.py result/bin/zerolith`
+after `nix build` to exercise a disposable rclone service, the SQL server
+and [bounded crash schedules](../formal/SingleServer.tla).
+
 ## Which references must be released before GC can reclaim space?
 
 The checker follows references from the child's fork point to G and from G through the directory to the shared run. Whether the child or the active reader releases its reference first, the system retains G and WAL record 2 while the other reference remains. Once both are released, GC reclaims data unique to G and retains the winning generation's shared run and WAL records 3 and 4. If G is pinned after GC selects deletion candidates, GC rechecks references immediately before deletion.

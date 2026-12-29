@@ -194,22 +194,40 @@ def blocked_put(port, lose, wal, alter_list=None):
     # new WAL PUT until after the writer has synchronized and collected.
     pending, resume = Event(), Event()
 
+    def respond(request, reply):
+        if wal and request.command == "PUT" and request.path == "/zdb/" + wal:
+            if reply.status != 200:
+                raise AssertionError((request.path, reply.status))
+            pending.set()
+            return resume.wait(10) and not lose
+        return True
+
+    with forwarding(port, respond, alter_list=alter_list) as proxy:
+        try:
+            yield proxy, pending, resume
+        finally:
+            resume.set()
+
+
+@contextmanager
+def forwarding(port, respond, *, reject_put=None, alter_list=None):
     class Relay(BaseHTTPRequestHandler):
         def forward(self):
             conn = HTTPConnection("127.0.0.1", port, timeout=5)
             try:
                 data = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                if self.command == "PUT" and reject_put is not None and reject_put(self.path):
+                    self.send_response_only(503)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
                 conn.request(self.command, self.path, data, dict(self.headers))
                 reply = conn.getresponse()
                 body = reply.read()
                 if alter_list and self.command == "GET" and "list-type=2" in self.path:
                     body = alter_list(body)
-                if wal and self.command == "PUT" and self.path == "/zdb/" + wal:
-                    if reply.status != 200:
-                        raise AssertionError((self.path, reply.status))
-                    pending.set()
-                    if not resume.wait(10) or lose:
-                        return
+                if not respond(self, reply):
+                    return
                 self.send_response_only(reply.status)
                 self.send_header("Content-Length", str(len(body)))
                 if reply.getheader("ETag"):
@@ -225,9 +243,8 @@ def blocked_put(port, lose, wal, alter_list=None):
         worker = Thread(target=relay.serve_forever, args=(0.02,))
         worker.start()
         try:
-            yield relay.server_port, pending, resume
+            yield relay.server_port
         finally:
-            resume.set()
             relay.shutdown()
             worker.join()
 
