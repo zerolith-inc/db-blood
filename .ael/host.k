@@ -151,7 +151,6 @@ ael.Operation(ref.component("host"), "status") {
     statement = "zerolith status exposes scoped readiness, profile, authority, replica health, committed position, local persistence, archive coverage and effective retention."
     post = [
         "Restrict database-wide status and capacity to database administrators. Report branch and database IDs, compute state, WAL bytes, run bytes, cache usage, active pins, pending uploads and the oldest accessible position. Distinguish unknown from zero.",
-        "Replay local and selected status samples without staging files. Report a refused archive pin even without foreground writes. Keep foreground and pin capacity failures independent and show the foreground reason first.",
         "During upload failure report degraded archive health, retain uncovered WAL and bound pending work. Apply backpressure or refuse work before exhausting safe durable space. Never delete protected history to admit writes.",
         "On local disk loss only explicitly archived history is externally recoverable. Report a missing archive as unavailable. Do not claim zero data loss after destruction of the sole disk or a replicated majority."
     ]
