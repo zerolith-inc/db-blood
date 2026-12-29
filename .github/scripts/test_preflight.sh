@@ -102,12 +102,22 @@ if GITHUB_RUN_ID=42 CHECKS_RESULT=failure tools/readiness collect --groups stres
     echo "accepted failed incremental group" >&2
     exit 1
 fi
+grep -Fq 'verification group failed or skipped' log || { cat log; exit 1; }
 echo "no witness here" >target/evidence/ci-stress-asan.log
 if GITHUB_RUN_ID=42 CHECKS_RESULT=success tools/readiness collect --groups stress-asan >log 2>&1; then
     echo "accepted missing incremental stress witness" >&2
     exit 1
 fi
+grep -Fq 'stress-asan: missing observation Blood asan:' log || { cat log; exit 1; }
+echo "nonempty but missing model witnesses" >target/evidence/ci-models.log
+echo "42 $(git rev-parse HEAD)" >target/evidence/ci-models.revision
+if GITHUB_RUN_ID=42 CHECKS_RESULT=success tools/readiness collect --groups models >log 2>&1; then
+    echo "accepted missing incremental model witnesses" >&2
+    exit 1
+fi
+grep -Fq 'TLC rejected  only 0/185 results' log || { cat log; exit 1; }
 if GITHUB_RUN_ID=42 CHECKS_RESULT=success tools/readiness collect --groups unknown >log 2>&1; then
     echo "accepted unknown incremental group" >&2
     exit 1
 fi
+grep -Fq "invalid incremental verification groups: 'unknown'" log || { cat log; exit 1; }

@@ -73,11 +73,12 @@ def test_models_only():
 
 
 def test_apalache_tla_runs_models_and_independent():
-    res = plan("pull_request", ["formal/Visibility.tla"])
-    assert res["full"] is False
-    assert res["groups"] == ["models", "independent"]
-    assert res["run_rust"] is False
-    assert res["run_evidence_in_verify"] is True
+    for path in ("formal/Visibility.tla", "formal/register.py"):
+        res = plan("pull_request", [path])
+        assert res["full"] is False, path
+        assert res["groups"] == ["models", "independent"], path
+        assert res["run_rust"] is False, path
+        assert res["run_evidence_in_verify"] is True, path
 
 
 def test_visibility_vector_includes_rust():

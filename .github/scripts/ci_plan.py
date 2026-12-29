@@ -71,7 +71,6 @@ MODELS_FORMAL_FILES = frozenset({
     "formal/negative/handoff.py",
     "formal/negative/rules.py",
     "formal/records.py",
-    "formal/register.py",
     "formal/replay.py",
     "formal/retained_index.py",
     "formal/store_open.py",
@@ -132,7 +131,7 @@ def classify_path(path):
     if path in ENGINE_BLOOD_FORMAL_FILES:
         return {"engine-blood"}, False, False
 
-    if path in INDEPENDENT_TLA_FILES:
+    if path in INDEPENDENT_TLA_FILES or path == "formal/register.py":
         return {"models", "independent"}, False, False
 
     if path in MODELS_FORMAL_FILES:
@@ -206,8 +205,9 @@ def plan(event_name, changed_files):
 
 
 def git_changed_files(base):
+    # Disable rename detection so both removed and added paths are classified.
     output = subprocess.check_output(
-        ["git", "diff", "--name-only", f"{base}...HEAD"],
+        ["git", "diff", "--no-renames", "--name-only", f"{base}...HEAD"],
         text=True,
     )
     return output.splitlines()
