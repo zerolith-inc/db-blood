@@ -100,6 +100,25 @@ priv fn aggregate_group(data: CatalogData, input: CatalogRows, members: [u64], e
     .Some(array_cells(parts))
 }
 
+priv fn contains_aggregate(expr: Scalar) -> bool {
+    if expr.op is .Aggregate(_, _) { return true }
+    if expr.op is .Subquery(_, _) || expr.op is .Exists(_) || expr.op is .Window(_) { return false }
+    for arg in expr.args { if contains_aggregate(arg) { return true } }
+    false
+}
+
+// Check input references before scanning, including empty groups. A
+// constant, or an expression built from grouped inputs, is legal too.
+priv fn validate_group(keys: [Scalar], expr: Scalar) fails { NotFound, Diagnostic } {
+    if expr.op is .Aggregate(_, _) { return }
+    for key in keys { if catalog_same(key, expr) { return } }
+    if expr.op is .Input(_) { fail Diagnostic { code: "42803", position: expr.position } }
+    // A subquery owns a different input layout. Resolving its aggregate
+    // arguments here would treat its outer slots as local group columns.
+    if expr.op is .Subquery(_, _) || expr.op is .Exists(_) { fail NotFound {} }
+    for arg in expr.args { validate_group(keys, arg)? }
+}
+
 priv fn catalog_groups(data: CatalogData, input: CatalogRows, values: [Scalar], filters: Scalar,
     terms: std.json.Value, having: Option<Scalar>) -> Vec<Vec<Option<str>>> fails { NotFound, Diagnostic } {
     let keys: Vec<Scalar> = []
@@ -109,11 +128,8 @@ priv fn catalog_groups(data: CatalogData, input: CatalogRows, values: [Scalar], 
             if terms.len() != 1 || attribute(group, "kind")? != "GROUPING_SET_EMPTY" { fail NotFound {} }
         } else { keys.push(catalog_expr(data, input.columns, term)?) }
     }
-    for expr in values {
-        if expr.op is .Aggregate(_, _) || expr.op is .Literal { continue }
-        let grouped = for key in keys { if catalog_same(expr, key) { break true } } else { false }
-        if !grouped { fail Diagnostic { code: "42803", position: expr.position } }
-    }
+    for expr in values { validate_group(keys, expr)? }
+    if having is .Some(condition) { validate_group(keys, condition)? }
     let slots: Map<Vec<u8>, u64> = Map.new()
     let groups: Vec<Vec<u64>> = []
     for i in 0..input.rows.len() {
@@ -141,7 +157,10 @@ priv fn catalog_groups(data: CatalogData, input: CatalogRows, values: [Scalar], 
             if catalog_eval(data, [], [], condition)? != .Some("t") { continue }
         }
         let row: Vec<Option<str>> = []
-        for expr in values { row.push(aggregate_group(data, input, group, expr)?) }
+        for expr in values {
+            let bound = group_expression(data, input, group, keys, expr)?
+            row.push(catalog_eval(data, [], [], bound)?)
+        }
         rows.push(move row)
     }
     rows
