@@ -1,4 +1,4 @@
-"""Generate the static portion of pg_type and its pg_class links from initdb."""
+"""Generate the static type, relation, attribute and constraint metadata from initdb."""
 import json
 from pathlib import Path
 import runpy
@@ -50,7 +50,42 @@ def generate(conn):
         values = ["t" if v is True else "f" if v is False else format(v, "g") if isinstance(v, float) else str(v) for v in row]
         assert all(" " not in v for v in values)
         lines.append('        ' + literal(' '.join(values)) + ',')
-    return "\n".join(lines + ["    ]", "}", ""])
+    lines += ["    ]", "}", ""]
+    for name, sql in [
+        ("attributes", b"""
+            SELECT attrelid,attname,atttypid,attnum,atttypmod,attnotnull,atthasdef,attidentity,
+                   attgenerated,attisdropped,attcollation,attlen,attstorage
+            FROM pg_attribute WHERE attrelid < 16384 ORDER BY ctid
+        """),
+        ("constraints", b"""
+            SELECT oid,conname,contype,condeferrable,condeferred,conrelid,conindid,conparentid,
+                   confrelid,conperiod,convalidated,confupdtype,confdeltype,connamespace,
+                   array_to_string(conkey,' '),array_to_string(confkey,' '),contypid,confmatchtype,
+                   connoinherit,pg_get_constraintdef(oid,true)
+            FROM pg_constraint WHERE oid < 16384 AND contypid = 0 ORDER BY ctid
+        """),
+    ]:
+        result = conn.pgconn.exec_(sql)
+        assert result.status == psycopg.pq.ExecStatus.TUPLES_OK
+        lines += [f"priv fn bootstrap_{name}() -> Vec<str> {{", "    ["]
+        for i in range(result.ntuples):
+            fields = [(result.get_value(i, j) or b"").decode() for j in range(result.nfields)]
+            assert all("\t" not in field and "\n" not in field for field in fields)
+            lines.append("        " + literal("\t".join(fields)) + ",")
+        lines += ["    ]", "}", ""]
+    # Measure free tuple positions left by initdb for a fresh database. Use
+    # ordinary single-column DDL and retain no object names or user data.
+    with conn.transaction(force_rollback=True):
+        for i in range(64):
+            conn.execute(f"CREATE TABLE placement_{i} (value integer)")
+        for table, key in [("pg_attribute", "attrelid"), ("pg_class", "oid")]:
+            positions = conn.execute(f"""
+                SELECT {key} >= 16384 FROM {table} ORDER BY ctid
+            """).fetchall()
+            last = max(i for i, (user,) in enumerate(positions) if not user)
+            slots = [i for i, (user,) in enumerate(positions[:last]) if user]
+            lines += [f"priv fn {table}_slots() -> Vec<u64> {{", f"    {slots}", "}", ""]
+    return "\n".join(lines)
 
 
 if __name__ == "__main__":

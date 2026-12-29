@@ -29,6 +29,8 @@ def exercise(conn):
 def restart(conn):
     run(conn, [
         ("SELECT * FROM members ORDER BY id", None),
+        ("SELECT relname,relpages,reltuples FROM pg_class "
+         "WHERE relname IN ('members','live_label','members_pkey') ORDER BY relname", None),
         ("INSERT INTO members VALUES (3,'A',true)", "23505"),
         ("SELECT pg_get_indexdef('live_label'::regclass)", None),
     ])
