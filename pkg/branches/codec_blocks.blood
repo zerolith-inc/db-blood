@@ -2,7 +2,7 @@ namespace branches
 
 // Check the entire graph before recovery can publish any head. A fork can
 // capture any retained node. A write extends its own branch's previous head.
-priv fn valid_graph(c: Catalog) -> bool {
+priv fn valid_graph(c: Catalog, recovery: bool = false) -> bool {
     if c.times.is_empty() || c.times[0] != 0 || c.version != c.times.len() - 1 || c.floor > c.times.len() { return false }
     for i in 1..c.times.len() {
         if c.times[i] < c.times[i - 1] { return false }
@@ -22,28 +22,34 @@ priv fn valid_graph(c: Catalog) -> bool {
         ids.insert(node.id)
         heads.insert(node.branch, node.id)
     }
-    if !unique_roots(c.live) || !unique_roots(c.pins) { return false }
+    if !unique_roots(c.live, false) || !unique_roots(c.pins, true) { return false }
     let main = false
     for root in c.live {
         if heads.get_cloned(root.id) != .Some(root.cut) { return false }
-        if root.id == 0 { main = std.bytes.eq(root.name, "main") }
+        if root.protected && root.expires_at.is_some() { return false }
+        if root.id == 0 { main = root.protected && std.bytes.eq(root.name, "main") }
     }
-    if !main || !valid_receipts(c) || c.spent.len() > c.version { return false }
+    if !main || c.spent.len() > c.version { return false }
     let principals: Set<str> = Set.new()
     for charge in c.spent {
         if !valid_charge(charge) || !principals.insert(charge.principal.clone()) { return false }
     }
     for pin in c.pins {
         if pin.cut >= pin.id || pin.id > c.version || !ids.contains(pin.cut) || ids.contains(pin.id) { return false }
+        if receipt_index(c.receipts, pin.id).is_none() && (try require_cut(c, pin.cut)) is .Err(_) { return false }
     }
-    true
+    valid_history(c, recovery)
 }
 
-priv fn unique_roots(roots: Vec<Root>) -> bool {
+priv fn unique_roots(roots: Vec<Root>, pins: bool) -> bool {
     let names: Set<Vec<u8>> = Set.new()
     let ids: Set<u64> = Set.new()
     for root in roots {
-        if !names.insert(root.name.clone()) || !ids.insert(root.id) { return false }
+        let key: Vec<u8> = []
+        if pins { key.push_u64_le(root.scope) }
+        else { put_optional_time(mut key, root.parent_id) }
+        key.push_bytes(root.name)
+        if !names.insert(move key) || !ids.insert(root.id) { return false }
     }
     true
 }
@@ -71,6 +77,7 @@ priv fn read_roots(mut r: std.bytes.Reader) -> Option<Vec<Root>> {
     .Some(roots)
 }
 
+// ZBC4 prefixes the ZBC3 receipt section with retained SQL attribution.
 // ZBC2 adds the durable decision history before the ZBC1 root directory.
 // ZBC3 includes the receipt count even if zero, then the spent accounts.
 // All store the id/prior directory so rewiring a retained path needn't
@@ -80,17 +87,35 @@ priv fn encode_blocks(c: Catalog) -> Vec<Vec<u8>> fails { Error } {
     let blocks: Vec<Vec<u8>> = []
     let meta = Vec.with_capacity_u8(28)
     meta.push_u64_le(std.u64.MAX)
-    meta.push_str(if !c.spent.is_empty() { "ZBC3" } else if c.receipts.is_empty() { "ZBC1" } else { "ZBC2" })
+    meta.push_str(if !c.writes.is_empty() { "ZBC4" } else if !c.spent.is_empty() { "ZBC3" } else if c.receipts.is_empty() { "ZBC1" } else { "ZBC2" })
     meta.push_u64_le(c.version)
     meta.push_u64_le(c.floor)
     for time in c.times { meta.push_u64_le(time) }
-    if !c.receipts.is_empty() || !c.spent.is_empty() {
+    if !c.writes.is_empty() {
+        meta.push_u64_le(c.writes.len())
+        for w in c.writes {
+            meta.push_u64_le(w.version)
+            meta.push_u64_le(w.branch)
+            put_actor(mut meta, w.actor)?
+        }
+    }
+    if !c.receipts.is_empty() || !c.writes.is_empty() || !c.spent.is_empty() {
         meta.push_u64_le(c.receipts.len())
         for item in c.receipts { put_receipt(mut meta, item)? }
     }
-    if !c.spent.is_empty() {
+    if !c.spent.is_empty() || !c.writes.is_empty() {
         meta.push_u64_le(c.spent.len())
         for charge in c.spent { put_charge(mut meta, charge)? }
+    }
+    // A zero marker, ZBD1 and origin zero identify a complete history.
+    meta.push_u32_le(0)
+    meta.push_str("ZBD1")
+    meta.push_u64_le(0)
+    meta.push_u64_le(c.directory.len())
+    for row in c.directory {
+        meta.push_u64_le(row.version)
+        put_directory_edit(mut meta, row.edit)?
+        if row.edit is .Fork { .. } || row.edit is .Pin { .. } { meta.push_u64_le(row.branch) }
     }
     put_roots(mut meta, c.live)?
     put_roots(mut meta, c.pins)?
@@ -110,42 +135,67 @@ priv fn encode_blocks(c: Catalog) -> Vec<Vec<u8>> fails { Error } {
     blocks
 }
 
-// Only branch checkpoints carry this header. Return the receipt and spending flags.
-priv fn read_catalog_header(mut r: std.bytes.Reader) -> Option<(bool, bool)> {
-    if r.u64_le()? != std.u64.MAX { return .None }
-    let format = r.take(4)?
-    let charged = std.bytes.eq(format, "ZBC3")
-    let managed = charged || std.bytes.eq(format, "ZBC2")
-    if !managed && !std.bytes.eq(format, "ZBC1") { return .None }
-    .Some((managed, charged))
+priv fn project_directory(mut live: Vec<Root>, mut pins: Vec<Root>, receipts: Vec<Receipt>) -> bool {
+    let .Ok(main) = try find_root(live, 0) else { return false }
+    live[main].protected = true
+    for item in receipts {
+        if item.outcome is .Pinned(_) {
+            if (try project(mut pins, receipts, item)) is .Err(_) { return false }
+        } else if (try project(mut live, receipts, item)) is .Err(_) { return false }
+    }
+    true
 }
 
 priv fn parse_blocks(blocks: Vec<Vec<u8>>) -> Option<Catalog> {
     if blocks.is_empty() { return .None }
     let r = std.bytes.Reader.new(blocks[0])
-    let (managed, charged) = read_catalog_header(mut r)?
+    if r.u64_le()? != std.u64.MAX { return .None }
+    let format = r.take(4)?
+    let attributed = std.bytes.eq(format, "ZBC4")
+    let charged = attributed || std.bytes.eq(format, "ZBC3")
+    let managed = charged || std.bytes.eq(format, "ZBC2")
+    if !managed && !std.bytes.eq(format, "ZBC1") { return .None }
     let version = r.u64_le()?
     let floor = r.u64_le()?
     if version >= r.remaining() / 8 { return .None }
     let times: Vec<u64> = []
     for _ in 0..=version { times.push(r.u64_le()?) }
+    let writes: Vec<SqlWrite> = []
+    if attributed {
+        let count = r.u64_le()?
+        if count == 0 || count > version { return .None }
+        for _ in 0..count {
+            writes.push(.{ version: r.u64_le()?, branch: r.u64_le()?, actor: read_actor(mut r)? })
+        }
+    }
     let receipts: Vec<Receipt> = []
     if managed {
         let count = r.u64_le()?
-        if (!charged && count == 0) || count > version { return .None }
+        if (!charged && count == 0) || count > version - writes.len() { return .None }
         for _ in 0..count { receipts.push(read_receipt(mut r)?) }
     }
     let spent: Vec<WorkCharge> = []
     if charged {
         let count = r.u64_le()?
-        if count == 0 || count > version { return .None }
+        if (!attributed && count == 0) || count > version { return .None }
         for _ in 0..count { spent.push(read_charge(mut r)?) }
     }
-    let live = read_roots(mut r)?
-    for item in receipts {
-        if (try project_deadline(mut live, item)) is .Err(_) { return .None }
+    if r.u32_le()? != 0 || !std.bytes.eq(r.take(4)?, "ZBD1") || r.u64_le()? != 0 { return .None }
+    let directory: Vec<DirectoryEdit> = []
+    let count = r.u64_le()?
+    if count > version || count > r.remaining() / 17 { return .None }
+    for _ in 0..count {
+        let at = r.u64_le()?
+        let tag = r.u8()?
+        let target = r.u64_le()?
+        if target >= at { return .None }
+        let edit = read_directory_edit(mut r, tag, target)?
+        let branch = if edit is .Fork { .. } || edit is .Pin { .. } { r.u64_le()? } else { 0 }
+        directory.push(.{ version: at, edit, branch })
     }
+    let live = read_roots(mut r)?
     let pins = read_roots(mut r)?
+    if !project_directory(mut live, mut pins, receipts) { return .None }
     if r.remaining() != (blocks.len() - 1) * 16 { return .None }
     let nodes: Vec<Node> = []
     for i in 1..blocks.len() {
@@ -155,15 +205,16 @@ priv fn parse_blocks(blocks: Vec<Vec<u8>>) -> Option<Catalog> {
         let run = std.bytes.Reader.new(blocks[i])
         if run.u64_le()? != id || !std.bytes.eq(run.take(4)?, "ZBR1") { return .None }
         let branch = run.u64_le()?
-        let changes = read_changes(mut run)?
+        let count = run.u32_le()?.to_u64()
+        let changes = read_changes(mut run, count)?
         if !run.is_empty() { return .None }
         nodes.push(.{ id, branch, prior, changes })
     }
-    .Some(.{ version, floor, nodes, live, pins, readers: [], times, receipts, spent })
+    .Some(.{ version, floor, nodes, live, pins, readers: [], times, receipts, spent, writes, directory })
 }
 
-priv fn decode_blocks(blocks: Vec<Vec<u8>>) -> Catalog fails { Error } {
+priv fn decode_blocks(blocks: Vec<Vec<u8>>, recovery: bool = false) -> Catalog fails { Error } {
     let .Some(c) = parse_blocks(blocks) else { fail .Corrupt }
-    if !valid_graph(c) { fail .Corrupt }
+    if !valid_graph(c, recovery) { fail .Corrupt }
     c
 }

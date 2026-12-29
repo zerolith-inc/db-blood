@@ -1,0 +1,128 @@
+namespace branches
+
+// A version has one role across the run directory, activity and receipts.
+// Directory events survive collection of the runs they refer to.
+@derive(Copy, Eq)
+priv enum Fact { Unknown, Cut(u64), Pin(u64), Decision }
+
+priv fn claim(mut facts: Vec<Fact>, id: u64, fact: Fact) -> bool {
+    if id >= facts.len() || (facts[id] != .Unknown && facts[id] != fact) { return false }
+    facts[id] = fact
+    true
+}
+
+priv fn claim_cut(mut facts: Vec<Fact>, id: u64, branch: u64) -> bool {
+    branch <= id && claim(mut facts, branch, .Cut(branch)) && claim(mut facts, id, .Cut(branch))
+}
+
+// A raw directory record and a receipt cannot both own a position.
+// Creation evidence agrees with any surviving run and occupies one cut
+// or pin. A retirement cannot also be a cut, write or snapshot.
+priv fn claim_directory(c: Catalog, mut facts: Vec<Fact>) -> bool {
+    let last = 0u64
+    for row in c.directory {
+        let id = row.version
+        if id <= last || id > c.version || receipt_index(c.receipts, id).is_some() { return false }
+        last = id
+        match row.edit {
+            .Fork { source, .. } | .Pin { source, .. } => {
+                if source >= id || !claim_cut(mut facts, source, row.branch) ||
+                    (try scope_of(c.receipts, row.branch)) != .Ok(0) { return false }
+                if row.edit is .Pin { .. } {
+                    if !claim(mut facts, id, .Pin(source)) { return false }
+                } else {
+                    if !claim(mut facts, id, .Cut(id)) { return false }
+                    let i = node_index(c, id)
+                    if i < c.nodes.len() && c.nodes[i].id == id && c.nodes[i].prior != source { return false }
+                }
+            },
+            .Drop(target) | .Release(target) => {
+                if target >= id || row.branch != 0 || !claim(mut facts, id, .Decision) { return false }
+            },
+            _ => return false,
+        }
+    }
+    true
+}
+
+priv fn replay_directory(mut p: Catalog, row: DirectoryEdit, now: u64, next: Vec<u64>) fails { Error } {
+    match row.edit {
+        .Fork { source, name } | .Pin { source, name } =>
+            check_raw(p, row.branch, source, name, now, row.edit is .Fork { .. }, .Some(next[source]))?,
+        _ => validate(p, row.version, now, row.edit)?,
+    }
+    apply_effect(mut p, row.version, row.edit)?
+}
+
+priv fn valid_history(c: Catalog, recovery: bool) -> bool {
+    if recovery && c.version == 0 { return false }
+    let facts = Vec.filled(c.times.len(), Fact.Unknown)
+    for node in c.nodes {
+        facts[node.id] = .Cut(node.branch)
+        if node.id == node.branch && receipt_index(c.receipts, node.id).is_none() &&
+            (try require_cut(c, node.prior)) is .Err(_) { return false }
+    }
+    for pin in c.pins {
+        if !claim(mut facts, pin.id, .Pin(pin.cut)) { return false }
+    }
+    if !claim_directory(c, mut facts) || !valid_writes(c, mut facts) || !valid_receipts(c, mut facts) { return false }
+    if recovery && facts[c.version] != .Unknown { return false }
+
+    // Replay metadata only. The writer resolves selectors against exactly
+    // this prefix, including equal timestamps and cuts known only from SQL
+    // or receipts. The checkpoint's later retention floor does not apply.
+    let next = Vec.filled(facts.len(), facts.len())
+    let p = initial()
+    let j = 0u64
+    let k = 0u64
+    for id in 1..facts.len() {
+        let now = c.times[id]
+        if j < c.receipts.len() && c.receipts[j].version == id {
+            let r = c.receipts[j]
+            let selection: Selection = match r.outcome {
+                .Created { source, .. } | .Pinned(source) => .Recorded(source, next[source]),
+                _ => .Availability,
+            }
+            if (try recorded_decision(p, now, r, selection)) != .Ok(r.outcome) { return false }
+            if (try publish_validated(mut p, id, now, .Managed(r.clone()))) is .Err(_) { return false }
+            j += 1
+        } else if k < c.directory.len() && c.directory[k].version == id {
+            if (try replay_directory(mut p, c.directory[k], now, next)) is .Err(_) { return false }
+            k += 1
+        } else {
+            match facts[id] {
+                .Unknown => {},
+                .Cut(branch) => {
+                    // A birth must have a raw edit or a managed receipt.
+                    if id == branch { return false }
+                    let .Ok(i) = try find_root(p.live, branch) else { return false }
+                    if expired(p.live[i], now) { return false }
+                    next[p.live[i].cut] = id
+                    p.live[i].cut = id
+                },
+                .Pin(_) | .Decision => return false,
+            }
+        }
+        if p.version != id {
+            p.times.push(now)
+            p.version = id
+        }
+    }
+    if p.live != c.live || p.pins != c.pins { return false }
+    // Each live path must match the witnessed timeline from the head back
+    // through the window predecessor. Earlier cuts and retired timelines
+    // can survive in receipts alone. Recompute the boundary from the clock.
+    let floor = window_floor(c.times, oldest(c.times[c.version]))
+    if recovery && c.floor != floor { return false }
+    for root in c.live {
+        let cut = root.cut
+        let successor = next.len()
+        loop {
+            if next[cut] != successor { return false }
+            if cut <= floor || cut == root.id { break }
+            successor = cut
+            cut = c.nodes[node_index(c, cut)].prior
+        }
+    }
+    true
+}

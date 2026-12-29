@@ -180,3 +180,102 @@ test "cutover refuses later live files during close and allows the original pin 
         assert journal.tail()? == [[7], [8]]
     }
 }
+
+@tag("live")
+test "cutover protects each surviving pinned run before staging, switching and collection" {
+    provide { std.sys.Host, Silent } {
+        for stage in ["before", "sealed", "switched", "retired", "partial"] {
+            let tmp = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let root = tmp.path()
+            let db = types.DatabaseId { bytes: [2; 16] }
+            let journal = Journal.open(root, .Create, db)?
+            defer Journal.close(move journal)
+            journal.rotate([block(1, 7), block(2, 8)])?
+            let pin = journal.pin_archive()?
+            journal.append([9])?
+            let copy = "${pin.path}/run2-1-2"
+            let original = std.sys.Fs.read(copy)?
+            let damaged = block(2, 99)
+            if stage == "retired" || stage == "partial" {
+                journal.rotate([block(2, 9)])?
+                std.sys.Fs.remove("${pin.path}/run2-1-1")?
+            }
+            if stage == "partial" {
+                journal.rotate([block(2, 10)])?
+                assert ArchiveCut.close(move pin)
+                continue
+            }
+            let selector = std.sys.Fs.read("$root/current.v3")?
+            let early = stage == "before" || stage == "retired"
+            if early { std.sys.Fs.write(copy, damaged)? }
+            provide { ReplaceFile(stage, copy, damaged) } {
+                assert (try { journal.rotate([block(2, 10)])?; false } catch {
+                    Error.Corrupt => early, Error.Unknown => !early, _ => ?
+                })
+            }
+            assert std.sys.Fs.read(copy)? == damaged
+            assert (std.sys.Fs.read("$root/current.v3")? == selector) == (stage != "switched")
+            if stage == "retired" { assert !std.sys.Fs.exists("$root/log2-3")? }
+            else {
+                assert std.sys.Fs.read("$root/run2-1-2")? == original
+                assert std.sys.Fs.exists("$root/log2-2")? == !early
+            }
+            std.sys.Fs.write(copy, original)?
+            assert ArchiveCut.close(move pin)
+        }
+    }
+}
+
+// Bound the distinguishing schedule even if admission retries the missing
+// active generation as though a background archive copy had moved.
+priv struct RunLookup { seen: std.sync.Atomic<bool> = std.sync.Atomic.new(false) }
+priv fn release_lookup(move seen: std.sync.Shared<RunLookup>) { std.sync.Shared.release(move seen) }
+
+priv layer BoundRunLookup(move seen: std.sync.Shared<RunLookup>): std.sys.Fs needs { std.sys.Fs } {
+    defer release_lookup(move seen)
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if path.ends_with("/run2-1-1") && (seen.with { flag => flag.seen.swap(true, .AcqRel) }) {
+            fail std.sys.io(.TimedOut, path)
+        }
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+@tag("live")
+test "cutover refuses a missing selected run with a retired pin without retry" {
+    provide { std.sys.Host, Silent } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let db = types.DatabaseId { bytes: [2; 16] }
+        {
+            let journal = Journal.open(root, .Create, db)?
+            defer Journal.close(move journal)
+            journal.append([7])?
+            let _ = journal.pin_archive()?
+            journal.rotate([block(1, 7)])?
+        }
+        let run = "$root/run2-1-1"
+        let bytes = std.sys.Fs.read(run)?
+        let pin = "$root/.archive-v2/current.v3"
+        let image = std.sys.Fs.read(pin)?
+        std.sys.Fs.remove(run)?
+        for recover in [true, false] {
+            let seen = std.sync.Shared.new(RunLookup {})
+            provide { BoundRunLookup(move seen) } {
+                assert (try {
+                    if recover { Journal.close(Journal.open(root, .Recover, db)?) }
+                    else { let _ = archive_extent(root, db)? }
+                    false
+                } catch { Error.Corrupt => true, std.sys.IoError { kind: .TimedOut, .. } => false, _ => ? })
+            }
+            assert std.sys.Fs.read(pin)? == image
+        }
+        std.sys.Fs.write(run, bytes)?
+        let journal = Journal.open(root, .Recover, db)?
+        defer Journal.close(move journal)
+        assert journal.blocks()? == [block(1, 7)]
+    }
+}

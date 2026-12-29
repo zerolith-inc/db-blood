@@ -1,10 +1,9 @@
 # Zerolith DB
 
 - Use English for documentation, specifications, code comments, diagnostics, commit messages, pull requests and automated reviews. Preserve multilingual test inputs and expected results.
-
-- Build the Phase 1 product in the root Blood package. Keep Cargo and Rust-only comparison fixtures under verification/rust in their own Nix shell and CI job. Do not add a Rust dependency to the default build or tests. Follow the AEL acceptance flows in .ael/phase1.k and keep the English review guide in docs/phase-1.md aligned with the contracts.
-- Preserve PostgreSQL 18 application behavior by default. Resolve ambiguity on the pinned server, keep a minimal regression and consult Itsuki before accepting a material compatibility tradeoff.
-- Use the Nix environment and verification commands in README.md. Keep the repository runnable without a managed service.
+- Build the Phase 1 product in the root Blood package. Keep Cargo and Rust-only comparison fixtures under `verification/rust` in their own Nix shell and CI job. Do not add a Rust dependency to the default build or tests. Follow the AEL acceptance flows in [.ael/phase1.k](.ael/phase1.k) and keep the [Phase 1 guide](docs/phase-1.md) aligned with the contracts.
+- Preserve PostgreSQL 18 application behavior by default. Resolve ambiguity on the pinned server, keep a minimal regression and obtain maintainer agreement on material compatibility tradeoffs before changing the contract.
+- Use the Nix environment and verification commands in the [development guide](docs/development.md). Keep the repository runnable without a managed service.
 - The initial storage direction is shared immutable sorted runs with branch-local deltas. Keep the visibility contract independent of physical layout.
 
 ## Verification before implementation
@@ -16,4 +15,5 @@
 
 ## Independent PR review
 
-- Before merging, check both `review/defect` and `review/scope` on the current PR head. Follow [the review procedure](docs/review.md) for missing checks, counterevidence and milestone integration. Reproduce findings before editing. Never treat model output as a test result.
+- Follow [CONTRIBUTING.md](CONTRIBUTING.md) for local evidence and fork PRs. Reproduce findings before editing. Never treat model output as a test result.
+- Maintainers must check both `review/defect` and `review/scope` on the current PR head before merging. Follow [the review procedure](docs/review.md) for fork contributions, missing checks, counterevidence and milestone integration.

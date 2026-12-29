@@ -341,7 +341,7 @@ def reject_other_rules():
 
 
 if __name__ == "__main__":
-    if len(RULES) != 185 or len({r[0] for r in RULES}) != 34:
+    if len(RULES) != 186 or len({r[0] for r in RULES}) != 35:
         raise AssertionError("missing TLC mutation")
     reject_tla_rules()
     reject_other_rules()

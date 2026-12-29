@@ -6,17 +6,7 @@ namespace commit
 pub fn archive_extent(root: str, database: types.DatabaseId)
     -> (u64, u64, Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     let manifest = load_manifest(root, database)?
-    check_generation_names(root, .{ database, member: .None }, manifest)?
-    let dir = "$root/log2-${manifest.generation}"
-    let branch = log_id(manifest, database)
-    let file = std.sys.Fs.open("$dir/wal.v2", .ReadNonBlockNoFollow)?
-    defer std.sys.Fs.close_quiet(move file)
-    let length = std.sys.Fs.size(file)?
-    check_archive_layout(file, length, database, branch)?
-    let head = load_head("$dir/head.v2", .{
-        database, branch, version: .{ value: 0 },
-    })?
-    if head.end > length || head.end > std.sys.MAX_FILE_LEN { fail Error.Corrupt }
+    let (head, _) = check_archive_source(root, database, manifest)?
     let names: Vec<str> = []
     for run in manifest.runs { names.push(run_name(run)) }
     (manifest.generation, head.end, names)
@@ -28,7 +18,7 @@ pub fn retire_carry(root: str, database: types.DatabaseId, generation: u64)
     needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     let manifest = load_manifest(root, database)?
     if manifest.generation != generation { fail Error.Corrupt }
-    let binding = check_generation_names(root, .{ database, member: .None }, manifest)?
+    let (_, binding) = check_archive_source(root, database, manifest)?
     // A stopped checkpoint can leave current.v3 renamed but not durable.
     // Stabilize its generation before retiring proof on either side.
     std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root))?
@@ -44,23 +34,45 @@ pub fn retire_carry(root: str, database: types.DatabaseId, generation: u64)
     std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
 }
 
-// Check every journal boundary, including a torn frame beyond the durable
-// floor. Skip values during writer admission. Replay checks their contents.
-priv fn check_archive_layout(file: std.os.Fd, length: u64, database: types.DatabaseId, branch: types.BranchId)
-    needs { std.sys.Fs } fails { std.sys.IoError, Error } {
-    let at = 0u64
-    let previous = 0u32
-    let version = 1u64
-    while at < length {
-        let prefix = std.sys.Fs.read_exact_at(file, at, std.num.min(wal.JOURNAL_PREFIX, length - at))?
-        let target = types.Snapshot { database, branch, version: .{ value: version } }
-        let frame = try { wal.journal_frame_size(target, previous, prefix)? } catch {
+// Neither an archive extent nor permission to retire receipts follows
+// from filenames alone. Verify the selected runs and the decoded chain
+// ending at the durable head. Later frames never extend the archive.
+priv fn check_archive_source(root: str, database: types.DatabaseId, manifest: Manifest)
+    -> (Head, Option<[u8; 32]>) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let binding = check_generation_names(root, .{ database, member: .None }, manifest)?
+    for run in manifest.runs { let _ = read_run(run, root)? }
+    let dir = "$root/log2-${manifest.generation}"
+    let file = std.sys.Fs.open("$dir/wal.v2", .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move file)
+    check_wal(file)?
+    let length = std.sys.Fs.size(file)?
+    let head = load_head("$dir/head.v2", .{
+        database, branch: log_id(manifest, database), version: .{ value: 0 },
+    })?
+    if head.end > length || head.end > std.sys.MAX_FILE_LEN { fail Error.Corrupt }
+    let (decoded, _) = decoded_wal_prefix(file, head.snapshot, head.end, true)?
+    if decoded != head { fail Error.Corrupt }
+    let _ = check_archive_layout(file, length, head)?
+    (head, binding)
+}
+
+// Follow frame boundaries without reading values during routine appends.
+// A temporary copy or a suffix beyond the durable floor may end mid-frame.
+priv fn check_archive_layout(file: std.os.Fd, length: u64, start: Head)
+    -> Head needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let current = start
+    while current.end < length {
+        let remaining = length - current.end
+        let prefix = std.sys.Fs.read_exact_at(file, current.end, std.num.min(wal.JOURNAL_PREFIX, remaining))?
+        let target = successor(current)?
+        let frame = try { wal.journal_frame_size(target, current.checksum, prefix)? } catch {
             wal.Error.Corrupt | wal.Error.InvalidBatch => fail Error.Corrupt
         }
-        let .Some(size) = frame else { return }
-        if size >= length - at { return }
-        at += size
-        previous = std.bytes.load_u32_le(std.sys.Fs.read_exact_at(file, at - 4, 4)?, 0)
-        version += 1
+        let .Some(size) = frame else { break }
+        if size > remaining { break }
+        let end = current.end + size
+        let checksum = std.bytes.load_u32_le(std.sys.Fs.read_exact_at(file, end - 4, 4)?, 0)
+        current = Head { snapshot: target, end, checksum }
     }
+    current
 }
