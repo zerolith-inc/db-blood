@@ -1,0 +1,110 @@
+namespace commit
+
+priv fn seed_receipt(path: str, database: types.DatabaseId, value: u8) -> Vec<u8>
+    needs { std.sys.Fs, Events } fails { std.sys.IoError, Error } {
+    let journal = Journal.open(path, .Create, database)?
+    defer Journal.close(move journal)
+    let log = "$path/log2-0"
+    let floor = std.sys.Fs.read("$log/head.v2")?
+    journal.append([value])?
+    let frames = std.sys.Fs.read("$log/wal.v2")?
+    save_lineage(log, std.crypto.sha256(std.sys.Fs.read("$path/current.v3")?), frames.len(),
+        std.crypto.sha256(frames), [1; 32], [2; 32], .None)?
+    floor
+}
+
+@tag("live")
+test "receipt replay validates the installed WAL proof before promotion or truncation" {
+    provide { std.sys.Host, Silent } {
+        for stage in ["replay", "recovery_synced"] {
+            let db = types.DatabaseId { bytes: [2; 16] }
+            let other = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move other)
+            let _ = seed_receipt(other.path(), db, 7)?
+            let foreign = std.sys.Fs.read(other.join("log2-0/lineage.v3")?)?
+            let tmp = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let log = tmp.join("log2-0")?
+            let old = seed_receipt(tmp.path(), db, 8)?
+            let receipt = std.sys.Fs.read("$log/lineage.v3")?
+            let wal_bytes = std.sys.Fs.read("$log/wal.v2")?
+            if stage == "replay" { wal_bytes.push_str("ZW") }
+            std.sys.Fs.write("$log/wal.v2", wal_bytes)?
+            std.sys.Fs.write("$log/head.v2", old)?
+            provide { ReplaceFile(stage, "$log/lineage.v3", foreign) } {
+                let refused = try {
+                    let journal = Journal.open(tmp.path(), .Recover, db)?
+                    Journal.close(move journal)
+                    false
+                } catch { Error.Corrupt => true, _ => ? }
+                assert refused
+            }
+            assert std.sys.Fs.read("$log/wal.v2")? == wal_bytes
+            assert std.sys.Fs.read("$log/head.v2")? == old
+            assert std.sys.Fs.read("$log/lineage.v3")? == foreign
+            std.sys.Fs.write("$log/lineage.v3", receipt)?
+            let journal = Journal.open(tmp.path(), .Recover, db)?
+            defer Journal.close(move journal)
+            assert journal.tail()? == [[8]]
+        }
+    }
+}
+
+@tag("live")
+test "receipt replay binds a retired receipt to the actual predecessor before collection" {
+    provide { std.sys.Host, Silent } {
+        let db = types.DatabaseId { bytes: [2; 16] }
+        let other = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move other)
+        // Keep the same tokens, generation and event. Only the database differs.
+        let _ = seed_receipt(other.path(), .{ bytes: [3; 16] }, 7)?
+        let foreign = std.sys.Fs.read(other.join("log2-0/lineage.v3")?)?
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let _ = seed_receipt(tmp.path(), db, 7)?
+        let path = tmp.join("log2-0/lineage.v3")?
+        let prior = std.sys.Fs.read(path)?
+        {
+            let journal = Journal.open(tmp.path(), .Recover, db)?
+            defer Journal.close(move journal)
+            provide { StopSwitched } {
+                assert (try { journal.rotate([block(1, 7)])?; false } catch { Error.Unknown => true, _ => ? })
+            }
+        }
+        std.sys.Fs.write(path, foreign)?
+        let refused = try {
+            let journal = Journal.open(tmp.path(), .Recover, db)?
+            Journal.close(move journal)
+            false
+        } catch { Error.Corrupt => true, _ => ? }
+        assert refused
+        assert std.sys.Fs.read(path)? == foreign
+        std.sys.Fs.write(path, prior)?
+        let journal = Journal.open(tmp.path(), .Recover, db)?
+        defer Journal.close(move journal)
+        assert journal.blocks()? == [block(1, 7)] && !std.sys.Fs.exists(path)?
+    }
+}
+
+@tag("native")
+test "receipt replay cannot authorize a new owner of the same path after rotation" {
+    provide { std.sim.SimDisk, std.sys.SimFs, Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let _ = seed_receipt("data", .{ bytes: [2; 16] }, 7)?
+        let cut = {
+            let journal = test_journal(.Recover)?
+            defer Journal.close(move journal)
+            journal.pin_archive()?
+        }
+        let proof = cut.previous ?? fail Error.Corrupt
+        std.sys.Fs.remove_tree("data")?
+        std.sys.Fs.make_dir_all("data")?
+        let journal = test_journal(.Create)?
+        defer Journal.close(move journal)
+        journal.append([8])?
+        journal.rotate([block(1, 8)])?
+        assert (try { journal.record_archive(cut, proof)?; false } catch { Error.Invalid => true, _ => ? })
+        assert !std.sys.Fs.exists("data/log2-1/lineage.v3")?
+        assert ArchiveCut.close(move cut)
+    }
+}
