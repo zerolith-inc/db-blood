@@ -63,13 +63,14 @@ priv fn apply(mut node: replication.Replica, pipe: replication.Peer, line: str) 
     std.json.encode(node.vote("")?)
 }
 
-priv fn voter(mut node: replication.Replica, pipe: replication.Peer) -> u64
+priv fn voter(mut node: replication.Replica, pipe: replication.Peer) -> (u64, bool)
     needs { std.sys.Fs, std.sys.Stdio, commit.Events } fails { std.sys.IoError, commit.Error } {
     loop {
         let line = pipe.receive(.Invalid)?
-        if (try line.strip_prefix("sql ")) is .Ok(text) {
+        let admission = line.starts_with("admission ")
+        if (try line.strip_prefix(if admission { "admission " } else { "sql " })) is .Ok(text) {
             let epoch: Option<u64> = try std.num.parse_u64(text)
-            return epoch ?? fail commit.Error.Invalid
+            return (epoch ?? fail commit.Error.Invalid, admission)
         }
         let result = try { apply(mut node, pipe, line)? } catch {
             commit.Error.Unavailable => "unavailable",
@@ -99,7 +100,20 @@ priv fn query(mut e: transactions.Engine, mut session: executor.Session, sql: st
     std.json.encode(tags)
 }
 
-priv fn serve(move node: replication.Replica, pipe: replication.Peer, epoch: u64) -> u8
+// A previously admitted live lookup must stop working as soon as a
+// new admission fails. Snapshot readers have a different contract.
+priv fn admission_check(mut db: branches.Database) -> str
+    needs { std.sys.Fs, commit.Events } fails { branches.Error } {
+    let prior = db.admit(0, 1)?
+    let head = db.current(prior)?
+    if !((try db.head(0)) is .Err(branches.Error.Unavailable)) { return "ungated" }
+    if !((try db.admit(0, 1)) is .Err(branches.Error.Unavailable)) { return "admitted" }
+    if !((try db.current(prior)) is .Err(branches.Error.Unavailable)) { return "stale" }
+    if db.check_live(0, 1)? != head { return "changed" }
+    "fenced"
+}
+
+priv fn serve(move node: replication.Replica, pipe: replication.Peer, epoch: u64, admission: bool) -> u8
     needs { std.sys.Fs, commit.Events, parser.PgQuery, executor.Pglz }
     fails { std.sys.IoError, commit.Error, branches.Error, transactions.Error } {
     let db = try { branches.Database.remote(move node, pipe, epoch)? } catch {
@@ -109,6 +123,12 @@ priv fn serve(move node: replication.Replica, pipe: replication.Peer, epoch: u64
             return 2
         },
         _ => ?,
+    }
+    if admission {
+        defer branches.Database.close(move db)
+        pipe.send(admission_check(mut db)?)?
+        let _ = pipe.receive(.Invalid)?
+        return 2
     }
     let e = transactions.Engine.new(move db)
     defer transactions.Engine.close(move e)
@@ -144,11 +164,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio }
     let pipe = replication.Peer { input: 0, output: 1 }
     provide { commit.Silent } {
         let node = replication.Replica.open(args[0], mode, .{ bytes: [2; 16] }, id)?
-        let epoch = try { voter(mut node, pipe)? } catch {
+        let (epoch, admission) = try { voter(mut node, pipe)? } catch {
             err => { replication.Replica.close(move node); fail err },
         }
         provide { parser.PgQuery, executor.Pglz } {
-            serve(move node, pipe, epoch)?
+            serve(move node, pipe, epoch, admission)?
         }
     }
 }

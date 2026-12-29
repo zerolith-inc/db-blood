@@ -22,6 +22,10 @@ def exchange(leader, peer, command, expected, cut=None):
         op = result.partition(" ")[0]
         if op not in ("promise", "follow", "probe", "decide"):
             break
+        if op == "probe" and cut == "admission" and decisions == [True, False] and not interrupted:
+            interrupted = True
+            result = leader.send("offline")
+            continue
         if peer is None:
             require(op, "probe")
             result = leader.send("offline")
@@ -139,6 +143,8 @@ def corrupt(stack, root, traffic, one, two, three, incumbent):
     promote(two, one, 3)
     query(two, one, SELECT, BASE)
     require(json.loads(one.send("inspect"))["entries"], committed)
+    two = restart(stack, root, two, traffic)
+    require(exchange(two, one, "admission 3", "fenced", "admission"), [True, False, False])
 
 
 if __name__ == "__main__":
