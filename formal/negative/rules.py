@@ -118,6 +118,16 @@ RULES = [
     ("DropIndexOwner", r"""held' = held \cup {"ix"}""", "held' = held", "ProtectName"),
     ("Visibility", "UNCHANGED <<base, delta>>", "base' = parent' /\\ UNCHANGED delta", "ParentIsolation"),
     ("MemberStart", "opened' = (request = current)", 'opened\' = (request = current \\/ request = "local")', "MemberOnly"),
+    ("TcpDecision", 'echo == cut # "dead 1"', 'echo == TRUE', "NoLateDecision"),
+    ("TcpDecision", r'IF echo /\ cut # "dead 3"', 'IF echo', "NoLateDecision"),
+    ("TcpDecision", r'/\ fault # "wrong request" IN', 'IN', "BoundRequest"),
+    ("TcpDecision", r'IF cut # "dead 3" /\ fault \notin {"old echo", "lost echo"}', 'IF cut # "dead 3"', "SameExchange"),
+    ("TcpDecision", "THEN voter ELSE authorized", "THEN voter ELSE voter", "PublishedBeforeReply"),
+    ("TcpDecision", r'IF cut # "dead 1" /\ fault \notin {"lost reply", "wrong reply"}', 'IF cut # "dead 1"', "ExactReply"),
+    ("TcpDecision", "op, fault, phase, authorized, voter, reply, leader>>",
+     'op, fault, phase, authorized, voter, reply>> /\\ leader\' = "A"', "ReadFence"),
+    ("TcpDecision", 'THEN leader ELSE reply', 'THEN leader ELSE leader', "DurableSuccess"),
+    ("TcpDecision", 'IF cut = "dead 1" THEN "done" ELSE "success"', '"success"', "DurableSuccess"),
     ("PeerDecision", "current == epoch = 1", "current == TRUE", "NoLateDecision"),
     ("PeerDecision", "THEN published' ELSE", "THEN AB ELSE", "PublishedBeforeReply"),
     ("PeerDecision", r"epoch = 1 /\ live IN", "epoch = 1 IN", "NoLateDecision"),
@@ -340,7 +350,7 @@ def reject_other_rules():
 
 
 if __name__ == "__main__":
-    if len(RULES) != 185 or len({r[0] for r in RULES}) != 34:
+    if len(RULES) != 194 or len({r[0] for r in RULES}) != 35:
         raise AssertionError("missing TLC mutation")
     reject_tla_rules()
     reject_other_rules()
