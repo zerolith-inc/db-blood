@@ -25,7 +25,7 @@ priv fn catalog_relation(node: std.json.Value, implicit: bool = false) -> (str, 
     let name = attribute(var, "relname")?
     if (try attribute(var, "schemaname")) is .Ok(schema) {
         if schema != "pg_catalog" { fail NotFound {} }
-    } else if !implicit || (name != "pg_type" && name != "pg_namespace") { fail NotFound {} }
+    } else if !implicit || (name != "pg_type" && name != "pg_range" && name != "pg_namespace") { fail NotFound {} }
     let alias = name.clone()
     if (try var.get("alias")) is .Ok(spec) {
         parser.value_fields(spec, ["aliasname"])?
@@ -39,8 +39,8 @@ priv fn catalog_range(data: CatalogData, node: std.json.Value, mut aliases: Set<
         parser.value_fields(join, ["jointype", "larg", "rarg", "quals"])?
         let kind = attribute(join, "jointype")?
         if kind != "JOIN_LEFT" && kind != "JOIN_INNER" { fail NotFound {} }
-        let left = catalog_range(data, join.get("larg")?, mut aliases)?
-        let right = catalog_range(data, join.get("rarg")?, mut aliases)?
+        let left = catalog_range(data, join.get("larg")?, mut aliases, implicit)?
+        let right = catalog_range(data, join.get("rarg")?, mut aliases, implicit)?
         return catalog_join(data, left, right, .Some(join.get("quals")?), kind == "JOIN_LEFT")?
     }
     if (try node.get("RangeSubselect")) is .Ok(derived) {
@@ -54,6 +54,11 @@ priv fn catalog_range(data: CatalogData, node: std.json.Value, mut aliases: Set<
         return output
     }
     let (name, alias) = catalog_relation(node, implicit)?
+    // A temporary relation may hide an implicit catalog in a join or
+    // subquery. Never silently read the system relation in its place.
+    if implicit && data.shadowed.contains(name) && (try node.get("RangeVar")?.get("schemaname")) is .Err(_) {
+        fail NotFound {}
+    }
     if !aliases.insert(alias.clone()) { fail Diagnostic { code: "42712" } }
     let output = CatalogRows { rows: catalog_rows(data, name) }
     for field in catalog_fields(name)? { output.columns.push(.{ alias: alias.clone(), field: field.clone() }) }
@@ -411,10 +416,15 @@ priv fn catalog_query(mut e: transactions.Engine, tx: u64, query: std.json.Value
     let relations = (try query.get("fromClause")) is .Ok(_) || (try query.get("larg")) is .Ok(_)
     let data = if describe || (!relations && !has_namespace_probe(query)) { CatalogData {} }
         else { catalog_snapshot(mut e, tx, relations)? }
-    data.shadow_namespace = e.temporary_visible(tx, catalog.table_key("pg_namespace")?)?
+    for name in ["pg_namespace", "pg_type", "pg_range"] {
+        if e.temporary_visible(tx, catalog.table_key(name)?)? { data.shadowed.insert(name.clone()) }
+    }
+    if relations {
+        data.types = catalog_types()
+        for ty in data.types { data.procedures.insert(ty.procedure.clone(), ty.input.clone()) }
+    }
     let output = try {
         catalog_parameters(query, mut params, mut data)?
-        // Only the single top-level source was checked for temporary shadowing.
         catalog_select(data, query, [], [], true)?
     } catch {
         NotFound {} => fail Diagnostic { code: "0A000" },
@@ -423,7 +433,7 @@ priv fn catalog_query(mut e: transactions.Engine, tx: u64, query: std.json.Value
     let fields: Vec<Field> = []
     for col in output.columns {
         match col.field.oid {
-            16 | 18 | 19 | 20 | 21 | 23 | 25 | 26 | 2205 => fields.push(col.field.clone()),
+            16 | 18 | 19 | 20 | 21 | 23 | 24 | 25 | 26 | 2205 => fields.push(col.field.clone()),
             _ => fail Diagnostic { code: "0A000" },
         }
     }
@@ -431,6 +441,11 @@ priv fn catalog_query(mut e: transactions.Engine, tx: u64, query: std.json.Value
     // Catalog cells already have their text output representation. Reuse
     // the ordinary portal batch cursor, result formats and suspension rules.
     for i in 0..fields.len() {
+        if fields[i].oid == 24 && result_format(fetch.formats, i) == 0 {
+            for row in mut output.rows {
+                if row[i] is .Some(id) && data.procedures.get_cloned(id) is .Some(name) { row[i] = .Some(name) }
+            }
+        }
         if fields[i].oid == 2205 {
             if result_format(fetch.formats, i) == 1 { fail Diagnostic { code: "0A000" } }
             for row in mut output.rows {
