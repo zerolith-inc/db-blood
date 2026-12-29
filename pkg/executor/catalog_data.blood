@@ -25,7 +25,6 @@ priv struct CatalogData {
     visible: Map<str, str> = Map.new(),
     shadowed: Set<str> = Set.new(),
     types: Vec<CatalogType> = [],
-    procedures: Map<str, str> = Map.new(),
     parameters: Map<u64, Scalar> = Map.new(),
     unresolved: Option<(u64, i32)> = .None,
     namespace_ids: Map<str, str> = Map.new(),
@@ -204,10 +203,10 @@ priv fn temporary_namespace(mut e: transactions.Engine, tx: u64) -> Option<u32>
     .Some(std.bytes.load_u32_be(bytes, 0))
 }
 
-priv fn catalog_snapshot(mut e: transactions.Engine, tx: u64, database: str, path: Vec<str>) -> CatalogData
+priv fn catalog_snapshot(mut e: transactions.Engine, tx: u64, database: str, path: Vec<str>, need: CatalogNeeds) -> CatalogData
     fails { transactions.Error, branches.Error, catalog.Error } {
     let data = CatalogData { path: path.clone(), database: database.clone(), authorization: catalog.authorization(e.get(tx, catalog.authorization_key())?)? }
-    add_system_relations(mut data)?
+    if need.names { add_system_relations(mut data)? }
     let schemas = catalog.schemas()
     data.namespace_ids.insert("public", "2200")
     for entry in e.scan(tx, schemas.lower, schemas.upper)? {
@@ -216,21 +215,21 @@ priv fn catalog_snapshot(mut e: transactions.Engine, tx: u64, database: str, pat
         data.namespace_ids.insert(name.clone(), "$oid")
         data.namespaces.push([.Some("$oid"), .Some(name), .Some("10"), .None])
     }
-    append_relations(mut data, mut e, tx, .None)?
+    if needs_relations(need) { append_relations(mut data, mut e, tx, .None, need)? }
     if e.temporary_visible(tx, catalog.temporary_namespace())? {
         e.use_temporary(tx, true)?
         if temporary_namespace(mut e, tx)? is .Some(ns) {
             data.namespaces.push([.Some("$ns"), .Some("pg_temp_$ns"), .Some("10"), .None])
-            append_relations(mut data, mut e, tx, .Some("$ns"))?
+            if needs_relations(need) { append_relations(mut data, mut e, tx, .Some("$ns"), need)? }
         }
         e.use_temporary(tx, false)?
     }
     data
 }
 
-priv fn append_relations(mut data: CatalogData, mut e: transactions.Engine, tx: u64, temp: Option<str>)
+priv fn append_relations(mut data: CatalogData, mut e: transactions.Engine, tx: u64, temp: Option<str>, need: CatalogNeeds)
     fails { transactions.Error, branches.Error, catalog.Error } {
-    if temp.is_none() {
+    if temp.is_none() && need.sequences {
         let sequences = catalog.sequences()
         for entry in e.scan(tx, sequences.lower, sequences.upper)? {
             let .Some(bytes) = entry.value else { fail catalog.Error.Corrupt }
@@ -239,6 +238,10 @@ priv fn append_relations(mut data: CatalogData, mut e: transactions.Engine, tx: 
             data.sequences.push([.Some(space), .Some(name), if seq.called { .Some("${seq.last}") } else { .None }])
         }
     }
+    // pg_class counts attributes. information_schema.columns also needs
+    // their physical order and deparsed defaults.
+    let attrs = need.attributes || need.classes || need.columns
+    let classes = attrs || need.names || need.types
     let range = catalog.tables()
     for entry in e.scan(tx, range.lower, range.upper)? {
         let .Some(bytes) = entry.value else { fail catalog.Error.Corrupt }
@@ -247,41 +250,49 @@ priv fn append_relations(mut data: CatalogData, mut e: transactions.Engine, tx: 
         if entry.key != catalog.table_key(table.name)? { fail catalog.Error.Corrupt }
         let oid = object_id(mut e, tx, table.name)?
         let id = "$oid"
-        let indexes = table_indexes(mut e, tx, table)?
+        let indexes = if attrs || need.names || need.indexes || need.constraints {
+            table_indexes(mut e, tx, table)?
+        } else { [] }
         let (space, name) = relation_parts(table.name)
         let namespace_id = temp ?? data.namespace_ids.get_cloned(space) ?? fail catalog.Error.Corrupt
-        let enabled = false
-        let forced = false
-        if temp.is_none() {
-            for item in data.authorization.tables {
-                if item.table == table.name { enabled = item.enabled; forced = item.forced; break }
+        if classes {
+            let enabled = false
+            let forced = false
+            if temp.is_none() {
+                for item in data.authorization.tables {
+                    if item.table == table.name { enabled = item.enabled; forced = item.forced; break }
+                }
+            }
+            add_class(mut data, id, name, false, !indexes.is_empty(), namespace_id, space, temp.is_some(), table.checks.len(), enabled, forced)
+            if need.classes { class_estimate(mut data,mut e,tx,oid)? }
+            if table.view.is_empty() {
+                if attrs { system_attributes(mut data, id) }
+                if (attrs || need.names) && needs_toast(table) { add_toast(mut data,oid.to_u64()) }
+            } else {
+                let pos = data.classes.len()-1
+                data.classes[pos][4] = .Some("0")
+                data.classes[pos][9] = .Some("v")
+                data.classes[pos][11] = .Some("t")
             }
         }
-        add_class(mut data, id, name, false, !indexes.is_empty(), namespace_id, space, temp.is_some(), table.checks.len(), enabled, forced)
-        class_estimate(mut data,mut e,tx,oid)?
-        if table.view.is_empty() {
-            system_attributes(mut data, id)
-            if needs_toast(table) { add_toast(mut data,oid.to_u64()) }
-        } else {
-            let pos = data.classes.len()-1
-            data.classes[pos][4] = .Some("0")
-            data.classes[pos][9] = .Some("v")
-            data.classes[pos][11] = .Some("t")
-        }
         let schema = if temp.is_some() { "pg_temp_$namespace_id" } else { space.clone() }
-        data.info_tables.push([.Some(data.database.clone()), .Some(schema.clone()), .Some(name.clone()),
-            .Some(if !table.view.is_empty() { "VIEW" } else if temp.is_some() { "LOCAL TEMPORARY" } else { "BASE TABLE" }), .None, .None, .None, .None, .None,
-            .Some("YES"), .Some("NO"), .None])
-        let names = not_null_names(table)
-        for slot in table.dropped {
-            data.attributes.push([.Some(id.clone()), .Some("........pg.dropped.${slot}........"), .Some("0"), .Some("$slot"),
-                .Some("-1"), .Some("f"), .Some("f"), .Some(""), .Some(""), .Some("t"), .Some("0")])
+        if need.tables {
+            data.info_tables.push([.Some(data.database.clone()), .Some(schema.clone()), .Some(name.clone()),
+                .Some(if !table.view.is_empty() { "VIEW" } else if temp.is_some() { "LOCAL TEMPORARY" } else { "BASE TABLE" }), .None, .None, .None, .None, .None,
+                .Some("YES"), .Some("NO"), .None])
+        }
+        let names = if need.constraints { not_null_names(table) } else { [] }
+        if attrs {
+            for slot in table.dropped {
+                data.attributes.push([.Some(id.clone()), .Some("........pg.dropped.${slot}........"), .Some("0"), .Some("$slot"),
+                    .Some("-1"), .Some("f"), .Some("f"), .Some(""), .Some(""), .Some("t"), .Some("0")])
+            }
         }
         for pos in 0..table.columns.len() {
             let col = table.columns[pos]
             let number = attribute_number(table, pos)
-            add_attribute(mut data, id, col, number, col.required)
-            if col.serial || !col.identity.is_empty() {
+            if attrs { add_attribute(mut data, id, col, number, col.required) }
+            if need.sequences && (col.serial || !col.identity.is_empty()) {
                 let sequence = sequence_label(table, pos)
                 let last: Option<str> = .None
                 if e.get(tx, catalog.serial_counter(oid))? is .Some(bytes) {
@@ -290,66 +301,75 @@ priv fn append_relations(mut data: CatalogData, mut e: transactions.Engine, tx: 
                 }
                 data.sequences.push([.Some(schema.clone()), .Some(sequence), last])
             }
-            if col.serial {
-                let sequence = identifier(sequence_label(table, pos))
-                if space != "public" { sequence = "${identifier(space)}.$sequence" }
-                let escaped = std.text.replace(sequence, "'", "''")
-                data.defaults.push([.Some(id.clone()), .Some("$number"), .Some("nextval('$escaped'::regclass)")])
-            }
-            let default_value: Option<str> = if col.serial { data.defaults[data.defaults.len()-1][2].clone() } else { .None }
-            let generated: Option<str> = .None
-            if !col.default_expr.is_empty() || !col.generated.is_empty() {
-                let raw = if col.generated.is_empty() { col.default_expr } else { col.generated }
-                if (try bind_expression(table, raw)) is .Ok(expr) && (try deparse_value(table, expr)) is .Ok(text) {
-                    if expr.op is .Literal && expr.value is .Some(constant) && (expr.field.oid == 705 || custom_type(expr.field.oid)) {
-                        if custom_field(col) && expr.field.oid == 705 { text = default_text(field_oid(col), constant) ?? text }
-                        else if custom_type(expr.field.oid) { text = default_text(expr.field.oid, constant) ?? text }
-                        else if field_oid(col) == 25 { text = "${text}::text" }
-                        else if field_oid(col) == 1043 { text = "${text}::character varying" }
-                    }
-                    data.defaults.push([.Some(id.clone()), .Some("$number"), .Some(text.clone())])
-                    if col.generated.is_empty() { default_value = .Some(text) } else { generated = .Some(text) }
+            if need.defaults || need.columns {
+                if col.serial {
+                    let sequence = identifier(sequence_label(table, pos))
+                    if space != "public" { sequence = "${identifier(space)}.$sequence" }
+                    let escaped = std.text.replace(sequence, "'", "''")
+                    data.defaults.push([.Some(id.clone()), .Some("$number"), .Some("nextval('$escaped'::regclass)")])
                 }
+                let default_value: Option<str> = if col.serial { data.defaults[data.defaults.len()-1][2].clone() } else { .None }
+                let generated: Option<str> = .None
+                if !col.default_expr.is_empty() || !col.generated.is_empty() {
+                    let raw = if col.generated.is_empty() { col.default_expr } else { col.generated }
+                    if (try bind_expression(table, raw)) is .Ok(expr) && (try deparse_value(table, expr)) is .Ok(text) {
+                        if expr.op is .Literal && expr.value is .Some(constant) && (expr.field.oid == 705 || custom_type(expr.field.oid)) {
+                            if custom_field(col) && expr.field.oid == 705 { text = default_text(field_oid(col), constant) ?? text }
+                            else if custom_type(expr.field.oid) { text = default_text(expr.field.oid, constant) ?? text }
+                            else if field_oid(col) == 25 { text = "${text}::text" }
+                            else if field_oid(col) == 1043 { text = "${text}::character varying" }
+                        }
+                        data.defaults.push([.Some(id.clone()), .Some("$number"), .Some(text.clone())])
+                        if col.generated.is_empty() { default_value = .Some(text) } else { generated = .Some(text) }
+                    }
+                }
+                if need.columns { information_column(mut data, id, schema, name, col, number, default_value, generated)? }
             }
-            information_column(mut data, id, schema, name, col, number, default_value, generated)?
-            if !col.required { continue }
+            if !need.constraints || !col.required { continue }
             if col.not_null_oid < 16384 { fail catalog.Error.Corrupt }
             let constraint = names[pos].clone()
             let field = identifier(col.name)
             add_constraint(mut data, id, namespace_id, .{ oid: "${col.not_null_oid}", name: constraint, kind: "n", validated: col.validated, number, definition: "NOT NULL $field" })?
         }
-        for rule in table.checks {
-            add_constraint(mut data, id, namespace_id, .{ oid: "${rule.oid}", name: rule.name.clone(), kind: "c", number: if rule.column == 0 { 0 } else { attribute_number(table,rule.column-1) },
-                validated: rule.validated, definition: "" })?
+        if need.constraints {
+            for rule in table.checks {
+                add_constraint(mut data, id, namespace_id, .{ oid: "${rule.oid}", name: rule.name.clone(), kind: "c", number: if rule.column == 0 { 0 } else { attribute_number(table,rule.column-1) },
+                    validated: rule.validated, definition: "" })?
+            }
         }
-        if table.reference is .Some(fk) {
-            let definition = reference_definition(table, fk, data.path)
+        if (need.classes || need.constraints) && table.reference is .Some(fk) {
             let parent_oid = object_id(mut e, tx, fk.parent)?
             let order = fk.oid.to_u64()*4
             data.trigger_order.insert("$parent_oid",order)
             data.trigger_order.insert(id.clone(),order+1)
-            let parent = read_schema(mut e, tx, fk.parent, catalog.table_key(fk.parent)?, 0) ?? fail catalog.Error.Corrupt
-            let target = column(parent, fk.target, 0) ?? fail catalog.Error.Corrupt
-            let targets = "${attribute_number(parent,target)}"
-            for other in fk.targets {
-                let pos = column(parent, other, 0) ?? fail catalog.Error.Corrupt
-                targets = "$targets ${attribute_number(parent,pos)}"
+            if need.constraints {
+                let definition = reference_definition(table, fk, data.path)
+                let parent = read_schema(mut e, tx, fk.parent, catalog.table_key(fk.parent)?, 0) ?? fail catalog.Error.Corrupt
+                let target = column(parent, fk.target, 0) ?? fail catalog.Error.Corrupt
+                let targets = "${attribute_number(parent,target)}"
+                for other in fk.targets {
+                    let pos = column(parent, other, 0) ?? fail catalog.Error.Corrupt
+                    targets = "$targets ${attribute_number(parent,pos)}"
+                }
+                let primary = primary_constraint(mut e, tx, fk.parent)?
+                let index = object_id(mut e, tx, primary)?
+                add_constraint(mut data, id, namespace_id, .{ oid: "${fk.oid}", name: fk.name.clone(), kind: "f", index: "$index",
+                    number: attribute_number(table,fk.column), tail: attribute_tail(table,fk.tail), full: fk.full, target: .Some(targets), definition, parent: "$parent_oid", deferrable: fk.deferrable, deferred: fk.deferred,
+                    update: fk.update.clone(), delete: fk.delete.clone() })?
             }
-            let primary = primary_constraint(mut e, tx, fk.parent)?
-            let index = object_id(mut e, tx, primary)?
-            add_constraint(mut data, id, namespace_id, .{ oid: "${fk.oid}", name: fk.name.clone(), kind: "f", index: "$index",
-                number: attribute_number(table,fk.column), tail: attribute_tail(table,fk.tail), full: fk.full, target: .Some(targets), definition, parent: "$parent_oid", deferrable: fk.deferrable, deferred: fk.deferred,
-                update: fk.update.clone(), delete: fk.delete.clone() })?
         }
         for idx in indexes {
             let key = "${idx.oid}"
             let col = table.columns[idx.index.column]
             let index = local_name(idx.index.name)
-            add_class(mut data, key, index, true, false, namespace_id, space, temp.is_some())
-            class_estimate(mut data,mut e,tx,idx.oid)?
-            if idx.index.lower {
-                add_attribute(mut data, key, .{ name: "lower", kind: .TextC }, 1, false)
-            } else { add_attribute(mut data, key, col, 1, false) }
+            if classes { add_class(mut data, key, index, true, false, namespace_id, space, temp.is_some()) }
+            if need.classes { class_estimate(mut data,mut e,tx,idx.oid)? }
+            if attrs {
+                if idx.index.lower {
+                    add_attribute(mut data, key, .{ name: "lower", kind: .TextC }, 1, false)
+                } else { add_attribute(mut data, key, col, 1, false) }
+            }
+            if !attrs && !need.indexes && !need.constraints { continue }
             let unique = idx.primary || idx.index.unique
             let width = "${idx.index.tail.len()+1}"
             let collation = type_collation(field_oid(col))
@@ -367,7 +387,7 @@ priv fn append_relations(mut data: CatalogData, mut e: transactions.Engine, tx: 
             let fields: Vec<str> = [field.clone()]
             for pos in idx.index.tail {
                 let other = table.columns[pos]
-                add_attribute(mut data, key, other, fields.len()+1, false)
+                if attrs { add_attribute(mut data, key, other, fields.len()+1, false) }
                 let part = identifier(other.name)
                 field = "$field, $part"
                 fields.push(part)
@@ -380,26 +400,28 @@ priv fn append_relations(mut data: CatalogData, mut e: transactions.Engine, tx: 
             let included: Vec<str> = []
             for pos in idx.index.include {
                 let other = table.columns[pos]
-                add_attribute(mut data, key, other, fields.len()+1, false)
+                if attrs { add_attribute(mut data, key, other, fields.len()+1, false) }
                 included.push(identifier(other.name))
                 fields.push(identifier(other.name))
                 keys = "$keys ${attribute_number(table,pos)}"
             }
-            let include = if included.is_empty() { "" } else { " INCLUDE (${std.text.join(included, ", ")})" }
-            let predicate: Option<str> = .None
-            if !idx.index.predicate.is_empty() {
-                let expr = bind_predicate(table, idx.index.predicate) ?? fail catalog.Error.Corrupt
-                predicate = .Some(deparse_value(table,expr) ?? fail catalog.Error.Corrupt)
+            if need.indexes {
+                let include = if included.is_empty() { "" } else { " INCLUDE (${std.text.join(included, ", ")})" }
+                let predicate: Option<str> = .None
+                if !idx.index.predicate.is_empty() {
+                    let expr = bind_predicate(table, idx.index.predicate) ?? fail catalog.Error.Corrupt
+                    predicate = .Some(deparse_value(table,expr) ?? fail catalog.Error.Corrupt)
+                }
+                let clause = if predicate is .Some(raw) { " WHERE $raw" } else { "" }
+                data.indexes.push([.Some(key.clone()), .Some(id.clone()), .Some("${fields.len()}"), .Some(width), .Some(pg_bool(unique)),
+                    .Some(pg_bool(idx.index.nulls_equal)), .Some(pg_bool(idx.primary)), .Some("f"), .Some(pg_bool(!idx.index.deferrable)), .Some("f"),
+                    .Some("t"), .Some("f"), .Some("t"), .Some("t"), .Some("f"),
+                    .Some(keys), .Some(collation), .Some(classes), .Some(options), expression, predicate])
+                let owner = identifier(name)
+                data.index_defs.insert(key.clone(), .{ name: identifier(index), owner, fields, field: field.clone(), unique, include, predicate: clause,
+                    nulls_equal: idx.index.nulls_equal, pattern: idx.index.pattern.clone(), schema: identifier(space) })
             }
-            let clause = if predicate is .Some(raw) { " WHERE $raw" } else { "" }
-            data.indexes.push([.Some(key.clone()), .Some(id.clone()), .Some("${fields.len()}"), .Some(width), .Some(pg_bool(unique)),
-                .Some(pg_bool(idx.index.nulls_equal)), .Some(pg_bool(idx.primary)), .Some("f"), .Some(pg_bool(!idx.index.deferrable)), .Some("f"),
-                .Some("t"), .Some("f"), .Some("t"), .Some("t"), .Some("f"),
-                .Some(keys), .Some(collation), .Some(classes), .Some(options), expression, predicate])
-            let owner = identifier(name)
-            data.index_defs.insert(key.clone(), .{ name: identifier(index), owner, fields, field: field.clone(), unique, include, predicate: clause,
-                nulls_equal: idx.index.nulls_equal, pattern: idx.index.pattern.clone(), schema: identifier(space) })
-            if idx.primary || idx.index.constraint_oid != 0 {
+            if need.constraints && (idx.primary || idx.index.constraint_oid != 0) {
                 let constraint_oid = if idx.primary { col.primary_oid } else { idx.index.constraint_oid }
                 if constraint_oid < 16384 || constraint_oid == idx.oid { fail catalog.Error.Corrupt }
                 add_constraint(mut data, id, namespace_id, .{ oid: "$constraint_oid", name: index, number: attribute_number(table,idx.index.column), tail: attribute_tail(table,idx.index.tail),

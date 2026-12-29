@@ -24,9 +24,9 @@ priv fn check_required(table: catalog.Table, i: u64, value: keys.Value) fails { 
 }
 
 // Each posting includes its heap locator, even for duplicate values and NULL.
-priv fn index_member(table: catalog.Table, index: catalog.Index, row: Record) -> bool fails { Diagnostic } {
+priv fn index_member(table: catalog.Table, index: catalog.Index, row: Record, mut bound: StoredExpressions) -> bool fails { Diagnostic } {
     if index.predicate.is_empty() { return true }
-    let expr = bind_predicate(table, index.predicate)?
+    let expr = stored_predicate(mut bound, table, index.predicate)?
     evaluate_column(table, row.values, expr)? == .Some("t")
 }
 
@@ -60,10 +60,10 @@ priv fn key_kinds(table: catalog.Table, first: u64, tail: [u64]) -> Vec<keys.Kin
     result
 }
 
-priv fn uniqueness_key(table: catalog.Table, item: WriteIndex, row: Record) -> Option<Vec<u8>> fails { catalog.Error, Diagnostic } {
+priv fn uniqueness_key(table: catalog.Table, item: WriteIndex, row: Record, mut bound: StoredExpressions) -> Option<Vec<u8>> fails { catalog.Error, Diagnostic } {
     let i = item.index.column
     if !item.primary && !item.index.unique { return .None }
-    if !index_member(table,item.index,row)? { return .None }
+    if !index_member(table,item.index,row, mut bound)? { return .None }
     let values = key_cells(table, row.values, i, item.index.tail)?
     if item.index.lower { values[0] = index_value(table,item.index,row)? }
     if !item.primary && !item.index.nulls_equal && values.contains(.Null) { return .None }
@@ -73,16 +73,15 @@ priv fn uniqueness_key(table: catalog.Table, item: WriteIndex, row: Record) -> O
 
 // INSERT and DELETE touch every index. UPDATE moves only entries on the
 // changed column. The heap locator stays stable across primary key moves.
-priv fn index_row(mut e: transactions.Engine, tx: u64, table: catalog.Table, indexes: [WriteIndex], row: Record, present: bool, changed: Option<u64>)
+priv fn index_row(mut e: transactions.Engine, tx: u64, table: catalog.Table, indexes: [WriteIndex], row: Record, present: bool, mut bound: StoredExpressions)
     needs { Pglz } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
     for item in indexes {
         let i = item.index.column
-        if changed is .Some(pos) && pos != i && !item.index.tail.contains(pos) { continue }
         if !item.primary {
-            if !index_member(table,item.index,row)? { continue }
+            if !index_member(table,item.index,row, mut bound)? { continue }
             post(mut e, tx, table, item.index, row, present)?
         } else if present { check_index_size(table.name, item.index.name, row.values[i])? }
-        let .Some(key) = uniqueness_key(table, item, row)? else { continue }
+        let .Some(key) = uniqueness_key(table, item, row, mut bound)? else { continue }
         let heap = catalog.heap(table.name, row.id)?
         // A snapshot read would miss a duplicate staged earlier in this statement.
         let previous = locked(mut e, tx, key)?
@@ -208,10 +207,11 @@ priv fn insert_rows(mut e: transactions.Engine, tx: u64, now: u64, table: catalo
     if projection.width > std.i16.MAX.to_u64() { fail Diagnostic { code: "XX000" } }
     let sources = move projection.sources
     let object = relation_identity(mut e, tx, table.name)?
+    let bound = StoredExpressions {}
     let arbiter: Option<Arbiter> = .None
     if conflict is .Some(clause) {
         let target = bind_conflict(table, clause)?
-        check_arbiter(table,indexes, target)?
+        check_arbiter(table,indexes, target, mut bound)?
         arbiter = .Some(move target)
     }
     if batch.is_empty() {
@@ -234,14 +234,14 @@ priv fn insert_rows(mut e: transactions.Engine, tx: u64, now: u64, table: catalo
                 else { fail Diagnostic { code: "2200H" } }
             values[pos] = if table.columns[pos].kind == .Bigint { .Bigint(n.to_i64()) } else { .Int4(n) }
         }
-        generate_columns(table, mut values)?
+        generate_stored(table, mut values, mut bound)?
         if !permits_row(access, values, "insert", true)? { fail Diagnostic { code: "42501" } }
         for i in 0..values.len() { check_required(table, i, values[i])? }
-        check_constraints(table, values)?
+        check_constraints(table, values, mut bound)?
         check_heap_width(values)?
         let record = Record { id, values: move values }
         if arbiter is .Some(target) {
-            if conflict_row(mut e, tx, table, indexes, target, record)? is .Some(heap) {
+            if conflict_row(mut e, tx, table, indexes, target, record, mut bound)? is .Some(heap) {
                 if target.assignments.is_empty() { continue }
                 let locator = catalog.locator(heap)?
                 if !affected.insert(locator) { fail Diagnostic { code: "21000" } }
@@ -254,7 +254,7 @@ priv fn insert_rows(mut e: transactions.Engine, tx: u64, now: u64, table: catalo
                     check_required(table, dest, record.values[src])?
                     changes.push((dest, record.values[src].clone()))
                 }
-                let updated = replace_row(mut e, tx, table, indexes, object, old, changes, mut refs, access)?
+                let updated = replace_row(mut e, tx, table, indexes, object, old, changes, mut refs, mut bound, access)?
                 if list is .Some(output) { buffer_returning(mut data,transition_row(output,updated.values,old.values,"UPDATE")?,output.sources)? }
                 else { buffer_returning(mut data, move updated, sources)? }
                 count += 1
@@ -263,7 +263,7 @@ priv fn insert_rows(mut e: transactions.Engine, tx: u64, now: u64, table: catalo
             if !target.assignments.is_empty() { let _ = affected.insert(id) }
         }
         count += 1
-        stage_insert(mut e,tx,table,object,indexes,record,mut refs)?
+        stage_insert(mut e,tx,table,object,indexes,record,mut refs,mut bound)?
         if list is .Some(output) { buffer_returning(mut data,transition_row(output,record.values,[],"INSERT")?,output.sources)? }
         else { buffer_returning(mut data, move record, sources)? }
     }
@@ -347,6 +347,7 @@ priv fn modify(mut e: transactions.Engine, tx: u64, now: u64, table: catalog.Tab
     let data: Vec<Record> = []
     let object = relation_identity(mut e, tx, table.name)?
     let count = 0u64
+    let bound = StoredExpressions {}
     let parent_keys: Vec<(Vec<keys.Value>, Option<Vec<keys.Value>>)> = []
     let changes = additional_assignments(table, pos, extra, mut params)?
     if assignment.is_some() { changes.push((pos, value)) }
@@ -367,7 +368,7 @@ priv fn modify(mut e: transactions.Engine, tx: u64, now: u64, table: catalog.Tab
         }
         let matched = 0u64
         if joined is .Some(source) {
-            let .Some((i, cell)) = join_match(source, candidate.values, table.columns[pos])? else { continue }
+            let .Some((i, cell)) = join_match(source, candidate.values, table.columns[pos], e.deadline())? else { continue }
             matched = i
             if assignment.is_some() { changes[changes.len()-1] = (pos, cell) }
         }
@@ -381,7 +382,7 @@ priv fn modify(mut e: transactions.Engine, tx: u64, now: u64, table: catalog.Tab
         if !accepts(filter, old.values)? || !permits_row(access, old.values, action)? { continue }
         if joined is .Some(source) {
             if old.values != candidate.values {
-                let .Some((i, cell)) = join_match(source, old.values, table.columns[pos])? else { continue }
+                let .Some((i, cell)) = join_match(source, old.values, table.columns[pos], e.deadline(), candidate.values)? else { continue }
                 matched = i
                 if assignment.is_some() { changes[changes.len()-1] = (pos, cell) }
             }
@@ -398,10 +399,10 @@ priv fn modify(mut e: transactions.Engine, tx: u64, now: u64, table: catalog.Tab
         let returned = if assignment.is_none() {
             e.record_row(tx, logical_record(object, table, old.id, .Delete, old.values, [])?.len())?
             e.stage(tx, .{ key, value: .None })?
-            index_row(mut e, tx, table, plan.writes, old, false, .None)?
+            index_row(mut e, tx, table, plan.writes, old, false, mut bound)?
             move old
         } else {
-            replace_row(mut e, tx, table, plan.writes, object, old, changes, mut refs, access)?
+            replace_row(mut e, tx, table, plan.writes, object, old, changes, mut refs, mut bound, access)?
         }
         if primary is .Some(i) && previous is .Some(before) {
             let after: Option<Vec<keys.Value>> = if assignment.is_some() { .Some(key_values(returned.values, i, table.primary_tail)) } else { .None }
@@ -419,8 +420,9 @@ priv fn modify(mut e: transactions.Engine, tx: u64, now: u64, table: catalog.Tab
         count += 1
     }
     // Parent actions must also follow the last row's unique checks.
+    let parents = ParentActions {}
     for (key, next) in parent_keys {
-        parent_change(mut e, tx, table, key, next, mut refs)?
+        parent_change(mut e, tx, table, key, next, mut refs, mut parents)?
     }
     if list is .Some(output) {
         return transition_output(mut fetch,output,move data,if assignment.is_some() { "UPDATE" } else { "DELETE" })?
@@ -434,24 +436,24 @@ priv fn modify(mut e: transactions.Engine, tx: u64, now: u64, table: catalog.Tab
 
 // Cascades use the same heap, logical meter and index maintenance as UPDATE.
 priv fn replace_row(mut e: transactions.Engine, tx: u64, table: catalog.Table, indexes: [WriteIndex], object: Identity,
-    old: Record, changes: [(u64, keys.Value)], mut refs: References, access: RowAccess = .{}) -> Record
+    old: Record, changes: [(u64, keys.Value)], mut refs: References, mut bound: StoredExpressions, access: RowAccess = .{}) -> Record
     needs { Pglz } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
     let key = catalog.heap(table.name, old.id)?
     let next = Record { id: old.id, values: old.values.clone() }
     for (pos, value) in changes { next.values[pos] = value.clone() }
-    generate_columns(table, mut next.values)?
+    generate_stored(table, mut next.values, mut bound)?
     if !permits_row(access, next.values, "update", true)? { fail Diagnostic { code: "42501" } }
     for i in 0..next.values.len() { check_required(table, i, next.values[i])? }
-    check_constraints(table, next.values)?
+    check_constraints(table, next.values, mut bound)?
     check_heap_width(next.values)?
     // A competing insert waits on unchanged mappings. Parent lookups can
     // proceed unless the UPDATE changes a primary or unique key.
     let non_key = for item in indexes {
-        if uniqueness_key(table, item, old)? != uniqueness_key(table, item, next)? { break false }
+        if uniqueness_key(table, item, old, mut bound)? != uniqueness_key(table, item, next, mut bound)? { break false }
     } else { true }
     for item in indexes {
         if item.index.deferrable { continue }
-        let .Some(mapping) = uniqueness_key(table, item, old)? else { continue }
+        let .Some(mapping) = uniqueness_key(table, item, old, mut bound)? else { continue }
         let current = if non_key && item.primary && e.get(tx, catalog.referenced(table.name)?)?.is_some() {
             e.reference_lock(tx, mapping, .NoKeyUpdate)?
             e.reference_value(tx, mapping)?
@@ -463,10 +465,10 @@ priv fn replace_row(mut e: transactions.Engine, tx: u64, table: catalog.Table, i
     for item in indexes {
         let idx = item.index
         if key_values(old.values, idx.column, idx.tail) == key_values(next.values, idx.column, idx.tail) &&
-            index_member(table,idx,old)? == index_member(table,idx,next)? { continue }
+            index_member(table,idx,old, mut bound)? == index_member(table,idx,next, mut bound)? { continue }
         let changed = [item.clone()]
-        index_row(mut e, tx, table, changed, old, false, .None)?
-        index_row(mut e, tx, table, changed, next, true, .None)?
+        index_row(mut e, tx, table, changed, old, false, mut bound)?
+        index_row(mut e, tx, table, changed, next, true, mut bound)?
     }
     queue_unique(table,indexes,mut refs)
     if table.reference is .Some(fk) && key_values(old.values, fk.column, fk.tail) != key_values(next.values, fk.column, fk.tail) {
@@ -476,13 +478,13 @@ priv fn replace_row(mut e: transactions.Engine, tx: u64, table: catalog.Table, i
 }
 
 priv fn stage_insert(mut e: transactions.Engine, tx: u64, table: catalog.Table, object: Identity,
-    indexes: [WriteIndex], record: Record, mut refs: References)
+    indexes: [WriteIndex], record: Record, mut refs: References, mut bound: StoredExpressions)
     needs { Pglz } fails { Diagnostic,catalog.Error,transactions.Error,branches.Error } {
     let key = catalog.heap(table.name, record.id)?
     if locked(mut e, tx, key)?.is_some() { fail catalog.Error.Corrupt }
     e.record_row(tx, logical_record(object, table, record.id, .Insert, [], record.values)?.len())?
     e.stage(tx, .{ key, value: .Some(catalog.encode_row(table, record.values)?) })?
-    index_row(mut e, tx, table, indexes, record, true, .None)?
+    index_row(mut e, tx, table, indexes, record, true, mut bound)?
     queue_unique(table,indexes,mut refs)
     child_change(table, record, mut refs)
 }

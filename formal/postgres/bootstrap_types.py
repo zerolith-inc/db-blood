@@ -38,10 +38,10 @@ def generate(conn):
                 cell = str(oid)
             row.append(cell)
         lines.append('        ' + literal('\t'.join(row)) + ',')
-    lines += ["    ]", "}", "", "priv fn bootstrap_procedures(mut data: CatalogData) {"]
+    lines += ["    ]", "}", "", "priv fn bootstrap_procedure(id: str) -> Option<str> {", "    match std.num.parse_u64(id) ?? return .None {"]
     for oid, name in sorted(procedures.items()):
-        lines.append(f'    data.procedures.insert("{oid}", {literal(name)})')
-    lines += ["}", "", "priv fn bootstrap_relations() -> Vec<str> {", "    ["]
+        lines.append(f'        {oid} => .Some({literal(name)}),')
+    lines += ["        _ => .None,", "    }", "}", "", "priv fn bootstrap_relations() -> Vec<str> {", "    ["]
     for row in conn.execute("""
         SELECT oid, relname, relnamespace, reltype, relkind, relam, relpages, reltuples,
                relhasindex, reltoastrelid, relhasrules, relhastriggers, relreplident

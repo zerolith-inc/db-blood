@@ -34,7 +34,27 @@ priv fn evaluate_column(table: catalog.Table, values: [keys.Value], expr: Scalar
     }
 }
 
+// A binding belongs to one table descriptor and one execution attempt.
+// Generated values and predicates use the fixed constraint viewer. Neither
+// the result of an evaluation nor a session-dependent policy is cached.
+priv struct StoredExpressions {
+    generated: Map<u64, Scalar> = Map.new(),
+    predicates: Map<str, Scalar> = Map.new(),
+}
+
+priv fn stored_predicate(mut bound: StoredExpressions, table: catalog.Table, raw: str)
+    -> view Scalar from { bound } fails { Diagnostic } {
+    if !bound.predicates.contains(raw) { bound.predicates.insert(raw.clone(), bind_predicate(table, raw)?) }
+    bound.predicates.get_view(raw) ?? fail Diagnostic { code: "XX000" }
+}
+
+// A review or masking operation can supply a different descriptor per row.
 priv fn generate_columns(table: catalog.Table, mut values: Vec<keys.Value>) fails { Diagnostic } {
+    let bound = StoredExpressions {}
+    generate_stored(table, mut values, mut bound)?
+}
+
+priv fn generate_stored(table: catalog.Table, mut values: Vec<keys.Value>, mut bound: StoredExpressions) fails { Diagnostic } {
     for i in 0..table.columns.len() {
         if table.columns[i].stored_oid == 0 && table.columns[i].numeric is .Some(modifier) && values[i] is .Text(text) {
             values[i] = .Text(decimal_cast(text, modifier, 0)?)
@@ -46,7 +66,8 @@ priv fn generate_columns(table: catalog.Table, mut values: Vec<keys.Value>) fail
             values[i] = .Text(text[..std.text.floor_char_boundary(text, 63)].clone())
         }
         if field.generated.is_empty() { continue }
-        let expr = bind_expression(table, field.generated)?
+        if !bound.generated.contains(i) { bound.generated.insert(i, bind_expression(table, field.generated)?) }
+        let .Some(expr) = bound.generated.get_view(i) else { fail Diagnostic { code: "XX000" } }
         let value = evaluate_column(table, values, expr)?
         values[i] = assign_cell(field, expr.field.oid, value, "UTC", 0)?
     }
@@ -54,10 +75,10 @@ priv fn generate_columns(table: catalog.Table, mut values: Vec<keys.Value>) fail
 
 // PostgreSQL CHECK accepts UNKNOWN. This is distinct from a policy
 // predicate, where a row must qualify with TRUE.
-priv fn check_constraints(table: catalog.Table, values: [keys.Value], name: str = "") fails { Diagnostic } {
+priv fn check_constraints(table: catalog.Table, values: [keys.Value], mut bound: StoredExpressions, name: str = "") fails { Diagnostic } {
     for rule in table.checks {
         if !name.is_empty() && name != rule.name { continue }
-        let expr = bind_predicate(table, rule.raw)?
+        let expr = stored_predicate(mut bound, table, rule.raw)?
         if evaluate_column(table, values, expr)? == .Some("f") {
             fail Diagnostic { code: "23514", schema: "public", table: table.name.clone(), constraint: rule.name.clone() }
         }
@@ -126,7 +147,8 @@ priv fn change_constraint(mut e: transactions.Engine, tx: u64, now: u64, mut tab
                 if item.name != target { table.checks.push(item.clone()) }
             }
         } else {
-            for row in records(mut e, tx, table, .All, .Heap)? { check_constraints(table, row.values, target)? }
+            let bound = StoredExpressions {}
+            for row in records(mut e, tx, table, .All, .Heap)? { check_constraints(table, row.values, mut bound, target)? }
             table.checks[i].validated = true
         }
         return
@@ -196,14 +218,15 @@ priv fn add_key(mut e: transactions.Engine, tx: u64, now: u64, mut table: catalo
     index.name = name.clone()
     index.constraint_oid = if key.primary { 0 } else { oid + 1 }
     let item = WriteIndex { oid, index, primary: key.primary }
+    let bound = StoredExpressions {}
     let seen: Set<Vec<u8>> = Set.new()
     for row in rows {
         check_time(e.deadline())?
         // Deferral only starts with the next statement that writes.
-        if uniqueness_key(table, item, row)? is .Some(entry) && !seen.insert(entry) {
+        if uniqueness_key(table, item, row, mut bound)? is .Some(entry) && !seen.insert(entry) {
             fail Diagnostic { code: "23505", schema: "public", table: table.name.clone(), constraint: name }
         }
-        index_row(mut e, tx, table, [item.clone()], row, true, .None)?
+        index_row(mut e, tx, table, [item.clone()], row, true, mut bound)?
     }
     put(mut e, tx, catalog.table_key(table.name)?, .Some(catalog.encode(table)?))?
 }

@@ -564,34 +564,18 @@ priv fn catalog_select(data: CatalogData, query: std.json.Value, outer: [Catalog
     catalog_page(move result, query)?
 }
 
-// A startup scalar like version() needs no table scan. A subquery in
-// the target list can require a snapshot even without an outer FROM.
-priv fn needs_catalog_snapshot(query: std.json.Value) -> bool {
-    let .Ok(list) = try query.get("targetList") else { return false }
-    for i in 0..list.len() {
-        let .Ok(item) = try list.at(i) else { return false }
-        let .Ok(target) = try item.get("ResTarget") else { return false }
-        let .Ok(value) = try target.get("val") else { return false }
-        if (try value.get("SubLink")) is .Ok(_) { return true }
-        if (try value.get("TypeCast")) is .Ok(cast) { value = cast.get("arg") ?? std.json.Value.Null }
-        if (try value.get("FuncCall")) is .Ok(call) &&
-            (try { catalog_name(call.get("funcname")?)? }) is .Ok(name) &&
-            (name == "to_regclass" || name == "pg_get_indexdef" || name == "pg_get_constraintdef" || name == "pg_table_is_visible") { return true }
-    }
-    false
-}
-
 priv fn query_data(mut e: transactions.Engine, s: Session, query: std.json.Value, sources: [HeapSource], describe: bool) -> CatalogData
     needs { std.sys.Clock } fails { transactions.Error, branches.Error, catalog.Error, Diagnostic } {
     let tx = s.tx
     let database = s.database
-    let relations = setting(s, "search_path").is_some() || (try query.get("fromClause")) is .Ok(_) || (try query.get("larg")) is .Ok(_) || needs_catalog_snapshot(query)
+    let need = CatalogNeeds {}
+    if (try catalog_dependencies(query, mut need)) is .Err(_) { fail Diagnostic { code: "0A000" } }
+    let relations = needs_relations(need) || need.schemas
     let data = if describe || !relations { CatalogData {} }
-        else { catalog_snapshot(mut e, tx, database, search_path(s))? }
+        else { catalog_snapshot(mut e, tx, database, search_path(s), need)? }
     data.describing = describe
     data.database = database.clone()
     data.time_zone = session_zone(s)
-    if !describe && !relations { add_system_relations(mut data)? }
     data.user_name = current_user(s)
     data.login = session_user(s)
     data.user_label = shown_user(s)
@@ -616,27 +600,26 @@ priv fn query_data(mut e: transactions.Engine, s: Session, query: std.json.Value
         }
     }
     for source in sources { data.heaps.insert(source.position, heap_rows(mut e, s, source, describe)?) }
-    for name in implicit_catalogs() {
+    for name in need.implicit.items_view() {
         if e.temporary_visible(tx, catalog.table_key(name)?)? { data.shadowed.insert(name.clone()) }
     }
-    data.types = catalog_types()
-    for name in s.prepared.keys() {
-        if name.is_empty() { continue }
-        let .Some(plan) = s.prepared.get_view(name) else { continue }
-        let list = ""
-        for oid in plan.batch.params.types {
-            let label = type_display(data.types, "$oid") ?? "$oid"
-            if !list.is_empty() { list = "$list," }
-            list = "$list$label"
+    if need.types || need.prepared { data.types = catalog_types() }
+    if need.prepared {
+        for name in s.prepared.keys() {
+            if name.is_empty() { continue }
+            let .Some(plan) = s.prepared.get_view(name) else { continue }
+            let list = ""
+            for oid in plan.batch.params.types {
+                let label = type_display(data.types, "$oid") ?? "$oid"
+                if !list.is_empty() { list = "$list," }
+                list = "$list$label"
+            }
+            data.prepared.push([.Some(name.clone()), .Some("{$list}")])
         }
-        data.prepared.push([.Some(name.clone()), .Some("{$list}")])
     }
-    load_domains(mut data,mut e,tx)?
-    if relations {
-        if !describe { add_domain_constraints(mut data) }
-        for ty in data.row_types { data.types.push(ty.clone()) }
-        bootstrap_procedures(mut data)
-    }
+    if need.domains || need.types || need.constraints { load_domains(mut data,mut e,tx)? }
+    if !describe && need.constraints { add_domain_constraints(mut data) }
+    if need.types { for ty in data.row_types { data.types.push(ty.clone()) } }
     data
 }
 
@@ -679,7 +662,7 @@ priv fn catalog_query(mut e: transactions.Engine, s: Session, query: std.json.Va
         if (fields[i].oid == 194 || fields[i].oid == 1034) && result_format(fetch.formats, i) == 1 { fail Diagnostic { code: "0A000" } }
         if fields[i].oid == 24 && result_format(fetch.formats, i) == 0 {
             for row in mut output.rows {
-                if row[i] is .Some(id) && data.procedures.get_cloned(id) is .Some(name) { row[i] = .Some(name) }
+                if row[i] is .Some(id) && bootstrap_procedure(id) is .Some(name) { row[i] = .Some(name) }
             }
         }
         if fields[i].oid == 2206 && result_format(fetch.formats, i) == 0 {

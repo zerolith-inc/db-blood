@@ -4,7 +4,7 @@ namespace executor
 // tuple is modified at most once, even if several source rows match.
 priv struct WriteJoin {
     data: CatalogData, columns: Vec<CatalogColumn>, rows: Vec<Vec<Option<str>>>,
-    predicate: Scalar, assignment: Option<Scalar>,
+    index: JoinCandidates, predicate: Scalar, assignment: Option<Scalar>,
     returning: Vec<u64> = [], fields: Vec<Field> = [],
 }
 
@@ -39,19 +39,38 @@ priv fn write_join(mut e: transactions.Engine, s: Session, node: std.json.Value,
             if !assignable(value.field.oid, oid) { fail Diagnostic { code: "42804", position: value.position } }
             assignment = .Some(if value.field.oid == 705 { catalog_coerce(move value, oid, data.time_zone)? } else { value })
         }
-        WriteJoin { data: move data, columns, rows: move source.rows, predicate, assignment }
+        let split = table.columns.len()
+        let index = write_candidates(predicate, split, columns.len())
+        if !describe {
+            for i in 0..source.rows.len() {
+                check_time(e.deadline())?
+                add_candidate(mut index, i, source.rows[i], columns[split..], true)?
+            }
+        }
+        WriteJoin { index, data: move data, columns, rows: move source.rows, predicate, assignment }
     } catch {
         NotFound {} => fail Diagnostic { code: "0A000" },
         _ => ?,
     }
 }
 
-priv fn join_match(source: WriteJoin, target: [keys.Value], field: catalog.Field)
-    -> Option<(u64, keys.Value)> fails { Diagnostic } {
+priv fn join_match(source: WriteJoin, target: [keys.Value], field: catalog.Field, until: u64, original: [keys.Value] = [])
+    -> Option<(u64, keys.Value)> needs { std.sys.Clock } fails { Diagnostic } {
     let row = scalar_row(target)
+    let prior = scalar_row(original)
     try {
-        for i in 0..source.rows.len() {
+        // A lock wait can invalidate an original joined pair. Recheck
+        // those pairs only, even when the successor has a new join key.
+        let matches = if original.is_empty() { candidates_for(source.index, row, source.columns, false)? }
+            else { candidates_for(source.index, prior, source.columns, false)? }
+        for i in matches {
+            check_time(until)?
             let other = source.rows[i]
+            if !original.is_empty() {
+                prior.truncate(original.len())
+                for cell in other { prior.push(cell.clone()) }
+                if catalog_eval(source.data, source.columns, prior, source.predicate)? != .Some("t") { continue }
+            }
             row.truncate(target.len())
             for cell in other { row.push(cell.clone()) }
             if catalog_eval(source.data, source.columns, row, source.predicate)? != .Some("t") { continue }
