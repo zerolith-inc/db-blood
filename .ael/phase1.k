@@ -184,6 +184,6 @@ impl.Bind(ref.flow("workspace_cases")) {
     verified_by = [
         impl.file("activity_page_tests.blood", purpose = "Intersect actor, branch and version filters. Recheck admin permission, caller identity, retention and cursor lifetime with supplied actors and time."),
         impl.file("formal/Listing.lean", purpose = "Prove that a filtered activity prefix is unaffected by appends beyond the pinned version."),
-        impl.file("diff_page_tests.blood", purpose = "Keep a retained time predecessor across updates, deny foreign contexts, bound scans and release readers on eviction and timeout."),
+        impl.file("diff_page_tests.blood", purpose = "Keep a retained time predecessor across updates, deny foreign contexts, bound scans and release readers on eviction and timeout. Initial comparisons persist explicit expiry across a missing endpoint, restart and clock rollback."),
     ]
 }
