@@ -87,7 +87,7 @@ ael.Component("evidence") {
 impl.Bind(ref.component("evidence")) {
     owns = [impl.glob("formal/apalache/check.py"), impl.glob("formal/native_probe.py"), impl.glob("formal/kv_trace.py"), impl.glob("formal/replicas.py"),
         impl.glob("formal/local_activity.py"), impl.glob("formal/protected_admission.py"), impl.glob("formal/admission_send.c"),
-        impl.glob("formal/local_process.py"), impl.glob("formal/local_workspace.py"), impl.glob("formal/store_open.py"), impl.glob("formal/approval.py"), impl.glob("formal/branch_scope.py"), impl.glob("formal/wake.py"), impl.glob("formal/register.py"), impl.glob("formal/logical_meter.py"), impl.glob("formal/negative/**")]
+        impl.glob("formal/local_process.py"), impl.glob("formal/local_workspace.py"), impl.glob("formal/local_portable.py"), impl.glob("formal/portable_publish.c"), impl.glob("formal/store_open.py"), impl.glob("formal/approval.py"), impl.glob("formal/branch_scope.py"), impl.glob("formal/wake.py"), impl.glob("formal/register.py"), impl.glob("formal/logical_meter.py"), impl.glob("formal/negative/**")]
 }
 
 ael.Component("pr_review") {
