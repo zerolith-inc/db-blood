@@ -1,0 +1,108 @@
+namespace executor
+
+@tag("native")
+test "range aliases and grouping bind visible names before evaluation" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        assert s.query(mut e, 1, "CREATE TABLE pairs(k int,v char(4)); INSERT INTO pairs VALUES (0,'A'),(2,'a'),(3,'B')")?.results ==
+            [.Command("CREATE TABLE"), .Command("INSERT 0 3")]
+        let group = s.query(mut e, 2, "SELECT lower(y),count(*) FROM pairs f(x,y) GROUP BY 1 HAVING lower(f.y) <> 'b' ORDER BY lower(y)")?
+        assert group.results[0] is .Rows { rows, .. } && rows == [[.Some("a"), .Some("2")]]
+        let first = s.query(mut e, 3, "SELECT DISTINCT ON (lower(y)) x FROM pairs f(x,y) ORDER BY lower(y) USING <, x USING >")?
+        assert first.results[0] is .Rows { rows, .. } && rows == [[.Some("2")], [.Some("3")]]
+        let ties = s.query(mut e, 3, "SELECT DISTINCT ON (a,b) a,b FROM (VALUES (1,1),(1,2)) t(a,b) ORDER BY a FETCH FIRST 1 ROWS WITH TIES")?
+        assert ties.results[0] is .Rows { rows, .. } && rows == [[.Some("1"), .Some("1")], [.Some("1"), .Some("2")]]
+        let join = s.query(mut e, 4, "SELECT j.* FROM (pairs l JOIN pairs r USING(k)) AS j(a,b,c) ORDER BY a")?
+        assert join.results[0] is .Rows { rows, fields, .. } && fields.len() == 3 && fields[2].name == "c" && rows[1] == [.Some("2"), .Some("a   "), .Some("a   ")]
+        let single = s.query(mut e, 5, "SELECT 1 FROM pairs WHERE 1/k=1 HAVING true; SELECT 1 FROM pairs WHERE 1/k=1 HAVING false")?
+        assert single.results[0] is .Rows { rows, .. } && rows == [[.Some("1")]]
+        assert single.results[1] is .Rows { rows, .. } && rows.is_empty()
+        for (sql, code, message) in [
+            ("SELECT * FROM pairs f(a,b,c)", "42P10", "table \"f\" has 2 columns available but 3 columns specified"),
+            ("SELECT * FROM (TABLE pairs) f(a,b,c)", "42P10", "table \"f\" has 2 columns available but 3 columns specified"),
+            ("SELECT * FROM (pairs l JOIN pairs r USING(k)) AS j(a,b,c,d)", "42P10", "join expression \"j\" has 3 columns available but 4 columns specified"),
+            ("SELECT x FROM pairs f(x) GROUP BY -1", "42P10", "GROUP BY position -1 is not in select list"),
+            ("SELECT 1 GROUP BY count(*)", "42803", "aggregate functions are not allowed in GROUP BY"),
+            ("SELECT DISTINCT ON (2) 1", "42P10", "DISTINCT ON position 2 is not in select list"),
+            ("SELECT x FROM pairs f(x), pairs g(x)", "42702", "column reference \"x\" is ambiguous"),
+            ("SELECT DISTINCT ON (x) x,y FROM pairs f(x,y) ORDER BY y", "42P10", "SELECT DISTINCT ON expressions must match initial ORDER BY expressions"),
+        ] {
+            let reply = s.query(mut e, 6, sql)?
+            assert reply.results[0] is .Failure(err) && err.code == code && err.message == message
+        }
+    }
+}
+
+@tag("native")
+test "integer operators preserve widths and number functions handle minimum values" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let bits = s.query(mut e, 1, "SELECT 2::smallint<<14,(-4)::smallint>>1,~(1::bigint),6&3,6|3,6#3,1::bigint<<63,1::int2<<32")?
+        assert bits.results[0] is .Rows { fields, rows, .. } && fields[0].oid == 21 && fields[2].oid == 20 && fields[4].oid == 23 &&
+            rows == [[.Some("-32768"), .Some("-2"), .Some("-2"), .Some("2"), .Some("7"), .Some("5"), .Some("-9223372036854775808"), .Some("1")]]
+        let numbers = s.query(mut e, 2, "SELECT abs(-5::int2),sign(-5),mod(-5,3),div(-5,3),gcd('-9223372036854775808'::int8,2),lcm(0,'-2147483648'::int),gcd(1.50,2.1),lcm(1.50,2.1)")?
+        assert numbers.results[0] is .Rows { fields, rows, .. } && fields[0].oid == 21 && fields[1].oid == 701 && fields[3].oid == 1700 &&
+            rows == [[.Some("5"), .Some("-1"), .Some("-2"), .Some("-1"), .Some("2"), .Some("0"), .Some("0.30"), .Some("10.50")]]
+        for (sql, code) in [
+            ("SELECT abs('-32768'::smallint)", "22003"), ("SELECT gcd('-2147483648'::int,0)", "22003"),
+            ("SELECT lcm('-9223372036854775808'::bigint,1)", "22003"), ("SELECT lcm(2147483647,2147483646)", "22003"),
+            ("SELECT mod(3,0)", "22012"), ("SELECT div(3,0)", "22012"), ("SELECT gcd(1::int2,2::int2)", "42725"),
+            ("SELECT mod('Infinity'::numeric,0)", "22012"),
+            ("SELECT to_char(3,'9V999999999')", "22003"),
+        ] {
+            let reply = s.query(mut e, 3, sql)?
+            assert reply.results[0] is .Failure(err) && err.code == code
+        }
+    }
+}
+
+@tag("native")
+test "text operations count characters separately from bytes and preserve SQL slicing rules" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let slices = s.query(mut e, 1, "SELECT char_length('猫a'),character_length('猫a'),length('猫a'),octet_length('猫a'),repeat('x',-1),reverse('a猫'),substring('猫xyz' FROM 0 FOR 3),substr('猫xyz',2),left('猫xyz',-2),right('猫xyz',-1)")?
+        assert slices.results[0] is .Rows { rows, .. } &&
+            rows == [[.Some("2"), .Some("2"), .Some("2"), .Some("4"), .Some(""), .Some("猫a"), .Some("猫x"), .Some("xyz"), .Some("猫x"), .Some("xyz")]]
+        let words = s.query(mut e, 2, "SELECT trim(BOTH '猫a' FROM 'a猫xy猫'),ltrim(' a '),rtrim(' a '),split_part('a:b:',':',-2),starts_with('abc','ab'),replace('あaあ','あ','猫'),position('a' IN '猫a'),strpos('猫a','a'),lower('Ab'),upper('Ab')")?
+        assert words.results[0] is .Rows { rows, .. } &&
+            rows == [[.Some("xy"), .Some("a "), .Some(" a"), .Some("b"), .Some("t"), .Some("猫a猫"), .Some("2"), .Some("2"), .Some("ab"), .Some("AB")]]
+        for (sql, code, message) in [
+            ("SELECT substring('abc' FROM 0 FOR -1)", "22011", "negative substring length not allowed"),
+            ("SELECT repeat('ab',2147483647)", "54000", "requested length too large"),
+            ("SELECT split_part('a',':',0)", "22023", "field position must not be zero"),
+        ] {
+            assert s.query(mut e, 3, sql)?.results == [.Failure(.{ code: code.clone(), message: message.clone() })]
+        }
+    }
+}
+
+@tag("native")
+test "SELECT INTO publishes a typed relation atomically and respects read-only transactions" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let created = s.query(mut e, 1, "SELECT k,lower(v) AS label INTO TEMP picked FROM (VALUES (2,'A'),(3,'B')) f(k,v)")?
+        assert created.results == [.Command("SELECT 2")]
+        let saved = s.query(mut e, 2, "SELECT * FROM picked ORDER BY k")?
+        assert saved.results[0] is .Rows { fields, rows, .. } && fields[0].oid == 23 && fields[1].name == "label" &&
+            rows == [[.Some("2"), .Some("a")], [.Some("3"), .Some("b")]]
+        assert s.query(mut e, 3, "SELECT 1 AS n INTO TEMPORARY picked")?.results ==
+            [.Failure(.{ code: "42P07", message: "relation \"picked\" already exists" })]
+        assert s.query(mut e, 4, "BEGIN; SELECT k, count(*) AS c INTO copied FROM picked GROUP BY k; ROLLBACK")?.results ==
+            [.Command("BEGIN"), .Command("SELECT 2"), .Command("ROLLBACK")]
+        assert s.query(mut e, 5, "SELECT * FROM copied")?.results[0] is .Failure(err) && err.code == "42P01"
+        assert s.query(mut e, 6, "BEGIN READ ONLY; SELECT 1 AS n INTO TEMP not_allowed")?.results ==
+            [.Command("BEGIN"), .Failure(.{ code: "25006", message: "cannot execute SELECT INTO in a read-only transaction" })]
+    }
+}

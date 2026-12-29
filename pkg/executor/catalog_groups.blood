@@ -9,7 +9,7 @@ priv fn catalog_aggregate(data: CatalogData, columns: [CatalogColumn], call: std
         let filter: Option<std.json.Value> = try call.get("agg_filter")
         let args: Vec<Scalar> = [scalar("", 23, .Some("1"))]
         if filter is .Some(predicate) { args.push(catalog_truth(catalog_expr(data, columns, predicate)?)?) }
-        return .{ field: .{ name: "count", oid: 20 }, filtered: filter.is_some(), op: .Aggregate("count", []), args }
+        return .{ field: .{ name: "count", oid: 20 }, filtered: filter.is_some(), op: .Aggregate("count", []), position: parser.value_location(call), args }
     }
     parser.value_fields(call, ["funcname", "args", "funcformat", "location", "over", "agg_order", "agg_distinct", "agg_filter"])?
     let args = call.get("args")?
@@ -18,6 +18,7 @@ priv fn catalog_aggregate(data: CatalogData, columns: [CatalogColumn], call: std
             (try call.get("agg_filter")) is .Ok(_) { fail NotFound {} }
         let bound = scalar(name, 25)
         bound.op = .Aggregate(name.clone(), [])
+        bound.position = parser.value_location(call)
         for i in 0..2 {
             let arg = catalog_expr(data, columns, args.at(i)?)?
             if arg.field.oid != 25 && arg.field.oid != 705 && arg.field.oid != 1043 { fail NotFound {} }
@@ -143,29 +144,46 @@ priv fn contains_aggregate(expr: Scalar) -> bool {
 
 // Check input references before scanning, including empty groups. A
 // constant, or an expression built from grouped inputs, is legal too.
-priv fn validate_group(keys: [Scalar], expr: Scalar) fails { NotFound, Diagnostic } {
+priv fn validate_group(columns: [CatalogColumn], keys: [Scalar], expr: Scalar) fails { NotFound, Diagnostic } {
     if expr.op is .Aggregate(_, _) { return }
     for key in keys { if catalog_same(key, expr) { return } }
-    if expr.op is .Input(_) { fail Diagnostic { code: "42803", position: expr.position } }
+    if expr.op is .Input(slot) {
+        let col = columns[slot]
+        let name = if col.alias.is_empty() { col.field.name.clone() } else { "${col.alias}.${col.field.name}" }
+        fail Diagnostic { code: "42803", position: expr.position,
+            message: "column \"$name\" must appear in the GROUP BY clause or be used in an aggregate function" }
+    }
     // A subquery owns a different input layout. Resolving its aggregate
     // arguments here would treat its outer slots as local group columns.
     if expr.op is .Subquery(_, _) || expr.op is .Exists(_) { fail NotFound {} }
-    for arg in expr.args { validate_group(keys, arg)? }
+    for arg in expr.args { validate_group(columns, keys, arg)? }
 }
 
 // GROUP BY prefers a local column over an output alias. An integer
 // constant names an output position.
 priv fn group_key(data: CatalogData, columns: [CatalogColumn], term: std.json.Value, targets: [CatalogColumn], values: [Scalar])
     -> Scalar fails { NotFound, Diagnostic } {
-    let position = if (try term.get("A_Const")) is .Ok(constant) { parser.value_location(constant) }
-        else if (try term.get("ColumnRef")) is .Ok(column) && column.get("fields")?.len() == 1 {
-            let name = attribute(column.get("fields")?.at(0)?.get("String")?, "sval")?
-            for col in columns { if col.field.name == name || col.missing.contains(name) { return catalog_expr(data, columns, term)? } }
-            parser.value_location(column)
-        } else { return catalog_expr(data, columns, term)? }
-    let .Some(slot) = catalog_sort_position(term, targets, values)? else { return catalog_expr(data, columns, term)? }
-    if contains_aggregate(values[slot]) { fail Diagnostic { code: "42803", position } }
-    values[slot].clone()
+    if (try term.get("ColumnRef")) is .Ok(column) && column.get("fields")?.len() == 1 {
+        let name = attribute(column.get("fields")?.at(0)?.get("String")?, "sval")?
+        for col in columns {
+            if !col.qualified_only && (col.field.name == name || col.missing.contains(name)) {
+                return catalog_expr(data, columns, term)?
+            }
+        }
+    }
+    let key = if catalog_sort_position(term, targets, values, "GROUP BY")? is .Some(slot) {
+        values[slot].clone()
+    } else { catalog_expr(data, columns, term)? }
+    check_group_key(key)?
+    key
+}
+
+priv fn check_group_key(key: Scalar) fails { Diagnostic } {
+    if key.op is .Aggregate(_, _) {
+        fail Diagnostic { code: "42803", position: key.position, message: "aggregate functions are not allowed in GROUP BY" }
+    }
+    if key.op is .Subquery(_, _) || key.op is .Exists(_) { return }
+    for arg in key.args { check_group_key(arg)? }
 }
 
 priv fn catalog_groups(data: CatalogData, input: CatalogRows, values: [Scalar], filters: Scalar,
@@ -200,8 +218,8 @@ priv fn catalog_groups(data: CatalogData, input: CatalogRows, values: [Scalar], 
             keys.push(group_key(data, input.columns, term, targets, values)?)
         }
     }
-    for expr in values { validate_group(keys, expr)? }
-    if having is .Some(condition) { validate_group(keys, condition)? }
+    for expr in values { validate_group(input.columns, keys, expr)? }
+    if having is .Some(condition) { validate_group(input.columns, keys, condition)? }
     if sets.is_empty() { sets.push(keys.clone()) }
     let rows: Vec<Vec<Option<str>>> = []
     for active in sets { emit_groups(data,input,values,filters,keys,active,having,mut rows)? }
@@ -358,4 +376,21 @@ priv fn inner_cardinality(data: CatalogData, query: std.json.Value) -> u64 fails
         return count
     }
     input.rows.len()
+}
+
+// Before loading heap rows, prove a simple HAVING query has no consumer
+// of input rows. Keep derived sources and functions on the full bind path.
+priv fn needs_group_input(node: std.json.Value) -> bool {
+    if node.is_array() {
+        for i in 0..node.len() {
+            if (try node.at(i)) is .Ok(item) && needs_group_input(item) { return true }
+        }
+    } else if node is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            let key = keys.get(i)
+            if key == "FuncCall" || key == "SubLink" || key == "SelectStmt" || key == "withClause" { return true }
+            if (try node.get(key)) is .Ok(child) && needs_group_input(child) { return true }
+        }
+    }
+    false
 }

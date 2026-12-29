@@ -6,7 +6,7 @@ namespace executor
 @derive(Eq)
 priv enum CatalogOp {
     Membership(std.json.Value), Grouping, OuterAggregate(std.json.Value), Literal, Parameter(u64), Input(u64), Subject, Convert, Collate, RowOrder(str), Compare(str), Distinct(bool), BooleanTest(str), IsNull(bool), Not, And, Or, ArrayOp(str), Quantified(str, bool), In(bool, u64), Case(bool),
-    Window(std.json.Value), Aggregate(str, Vec<CatalogSort>), BitAnd, Math(str), Choose(str), NullIf, Exists(std.json.Value), KeySet(bool), KeyPart(bool), Subscript, Concat, Call(str), Subquery(std.json.Value, Vec<CatalogSort>), Partition, Unavailable,
+    Window(std.json.Value), Aggregate(str, Vec<CatalogSort>), Bitwise(str), Math(str), Choose(str), NullIf, Exists(std.json.Value), KeySet(bool), KeyPart(bool), Subscript, Concat, Call(str), Subquery(std.json.Value, Vec<CatalogSort>), Partition, Unavailable,
 }
 
 priv struct Scalar {
@@ -134,7 +134,7 @@ priv fn catalog_value(source: u64, value: Option<str>, oid: u64, position: i32, 
         }
     }
     if catalog_integer(oid) && (source == 1700 || source == 700 || source == 701) {
-        let n = decimal_input(text)?
+        let n = decimal_input(if source == 700 { widen_real(text)? } else { text.clone() })?
         if n.special != 0 { fail Diagnostic { code: "22003", message: "${integer_name(oid)} out of range" } }
         decimal_round(mut n, 0, false, source != 1700)
         return integer_value(decimal_output(n)?, oid, 0, true)?
@@ -149,6 +149,11 @@ priv fn catalog_value(source: u64, value: Option<str>, oid: u64, position: i32, 
     // regtype keeps its OID until explicitly cast to text.
     if (source == 2206 && oid == 26) || (source == 26 && oid == 2206) { return value.clone() }
     if oid == 26 {
+        if source == 20 {
+            let n = std.num.parse_i64(text) ?? fail NotFound {}
+            if n < 0 || n > 4294967295 { fail Diagnostic { code: "22003", message: "OID out of range" } }
+            return value.clone()
+        }
         if source == 23 || source == 21 {
             let n = std.num.parse_i64(text) ?? fail NotFound {}
             return .Some("${n.to_u32()}")
@@ -276,4 +281,117 @@ priv fn catalog_test(left: Option<str>, right: Option<str>, name: str, numeric: 
         _ => fail NotFound {},
     }
     .Some(pg_bool(ok))
+}
+
+// PostgreSQL promotes smallint to int for shifts, then narrows the result.
+// The pinned server masks shift counts to the width of the promoted operand.
+priv fn bitwise(a: i64, b: i64, op: str, oid: u64) -> i64 fails { NotFound } {
+    let bits = if oid == 20 { b & 63 } else { b & 31 }
+    let value = match op {
+        "&" => a & b, "|" => a | b, "#" => a ^ b,
+        "<<" => (a.to_u64() << bits.to_u64()).to_i64(),
+        ">>" => a >> bits,
+        _ => fail NotFound {},
+    }
+    match oid { 21 => value.to_i16().to_i64(), 23 => value.to_i32().to_i64(), _ => value }
+}
+
+priv fn number_result(name: str, oid: u64, left: str, right: str) -> str fails { Diagnostic, NotFound } {
+    if catalog_integer(oid) {
+        let a = std.num.parse_i64(left) ?? fail NotFound {}
+        let b = if right.is_empty() { 0i64 } else { std.num.parse_i64(right) ?? fail NotFound {} }
+        let answer = try { integer_function(name, a, b, oid)? } catch {
+            Diagnostic { code: "22003", .. } => fail Diagnostic { code: "22003", message: "${integer_name(oid)} out of range" },
+            _ => ?,
+        }
+        return "$answer"
+    }
+    let x = decimal_input(left)?
+    if name == "abs" { return if left.starts_with("-") { left[1..].clone() } else { left.clone() } }
+    if name == "sign" {
+        if x.special == 2 { return if oid == 1700 { "NaN" } else { "0" } }
+        if x.special == 0 && x.digits.is_empty() { return "0" }
+        return if x.negative || x.special < 0 { "-1" } else { "1" }
+    }
+    if name == "floor" {
+        let negative = x.negative
+        decimal_round(mut x, 0, true)
+        let whole = decimal_output(x)?
+        if negative && decimal_order(whole, left)? != 0 { return decimal_math(whole, "1", "-")? }
+        return whole
+    }
+    if name == "mod" {
+        if (x.special == -1 || x.special == 1) && decimal_order(right, "0")? == 0 { fail Diagnostic { code: "22012" } }
+        return decimal_math(left, right, "%")?
+    }
+    if name == "div" {
+        // Remove the remainder before division to avoid rounding a quotient
+        // just below an integer up to the next integer.
+        let rest = decimal_math(left, right, "%")?
+        let exact = if x.special != 0 { left.clone() } else { decimal_math(left, rest, "-")? }
+        let q = decimal_input(decimal_math(exact, right, "/")?)?
+        decimal_round(mut q, 0, true)
+        return decimal_output(q)?
+    }
+    let y = decimal_input(right)?
+    if x.special != 0 || y.special != 0 { return "NaN" }
+    x.negative = false
+    y.negative = false
+    decimal_align(mut x, mut y)
+    let scale = x.scale
+    let a = x.clone()
+    let b = y.clone()
+    while !b.digits.is_empty() {
+        let remainder = decimal_divide(move a, b.clone(), true)?
+        a = move b
+        b = move remainder
+    }
+    if name == "gcd" || a.digits.is_empty() { return decimal_output(a)? }
+    let quotient = decimal_divide(move x, move a, false)?
+    decimal_round(mut quotient, 0, true)
+    let product = decimal_input(decimal_math(decimal_output(quotient)?, decimal_output(y)?, "*")?)?
+    decimal_round(mut product, scale)
+    decimal_output(product)?
+}
+
+// Euclid's algorithm works with signed remainders. Delay the absolute
+// value until the end so gcd(INT_MIN, 1) stays representable.
+priv fn integer_function(name: str, a: i64, b: i64, oid: u64) -> i64 fails { Diagnostic, NotFound } {
+    if name == "mod" { return integer_math(a, b, "%", oid)? }
+    if name == "lcm" && (a == 0 || b == 0) { return 0 }
+    let x = a
+    let y = b
+    while y != 0 {
+        let rest = integer_math(x, y, "%", oid)?
+        x = y
+        y = rest
+    }
+    if name == "lcm" { x = integer_math(integer_math(a, x, "/", oid)?, b, "*", oid)? }
+    if x < 0 { integer_math(0, x, "-", oid)? } else { x }
+}
+
+// In a 9/V integer picture V scales the input before it is rendered.
+// Both the scale factor and the product must fit the selected overload.
+priv fn integer_picture(raw: str, source: u64, picture: str) -> str fails { NotFound, Diagnostic } {
+    let oid = if source == 20 { 20u64 } else { 23u64 }
+    let width = 0u64
+    let scaling = false
+    let factor = 1i64
+    let overflow = Diagnostic { code: "22003", message: "${integer_name(oid)} out of range" }
+    for c in std.bytes.of_str(picture) {
+        if c == 'V' || c == 'v' { scaling = true; continue }
+        if c != '9' { fail NotFound {} }
+        width += 1
+        if scaling { factor = integer_math(factor, 10, "*", oid) ?? fail overflow }
+    }
+    if width == 0 { fail NotFound {} }
+    let number = std.num.parse_i64(raw) ?? fail NotFound {}
+    let scaled = integer_math(number, factor, "*", oid) ?? fail overflow
+    let digits = "$scaled"
+    let length = if scaled < 0 { digits.len()-1 } else { digits.len() }
+    if length > width {
+        let sign = if scaled < 0 { "-" } else { " " }
+        return "$sign${std.text.repeat("#", width)}"
+    }
+    "${std.text.repeat(" ", width+1-digits.len())}$digits"
 }
