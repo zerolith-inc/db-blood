@@ -1,0 +1,128 @@
+namespace executor
+
+// A window produces one value for each filtered row. Partition and order
+// keys are local to this OVER clause, independent of the final ORDER BY.
+priv fn bind_window(data: CatalogData, columns: [CatalogColumn], call: std.json.Value, name: str,
+    over: std.json.Value) -> Scalar fails { NotFound, Diagnostic } {
+    parser.value_fields(over, ["partitionClause", "orderClause", "frameOptions", "startOffset", "location"])?
+    let flags = over.get("frameOptions")?.as_u64() ?? fail NotFound {}
+    // PostgreSQL parsenodes.h FRAMEOPTION_*: no exclusion, start at
+    // unbounded preceding, current row or N preceding, end at current or last.
+    if flags >= 0x8000 || (flags & 0xa20) == 0 || (flags & 0x500) == 0 { fail NotFound {} }
+    let function = if name == "rank" || name == "row_number" || name == "dense_rank" {
+        parser.value_fields(call, ["funcname", "funcformat", "location", "over"])?
+        scalar(name, 20)
+    } else {
+        parser.value_fields(call, ["funcname", "args", "agg_star", "funcformat", "location", "over"])?
+        catalog_aggregate(data, columns, call, name)?
+    }
+    .{ field: function.field.clone(), op: .Window(over.clone()), args: [move function] }
+}
+
+priv fn window_column(data: CatalogData, input: CatalogRows, expr: Scalar, over: std.json.Value,
+    mut output: CatalogRows) fails { NotFound, Diagnostic } {
+    let function = expr.args[0]
+    let partition: Vec<Scalar> = []
+    if (try over.get("partitionClause")) is .Ok(list) {
+        for i in 0..list.len() { partition.push(catalog_expr(data, input.columns, list.at(i)?)?) }
+    }
+    let keys: Vec<Scalar> = []
+    let order: Vec<CatalogSort> = []
+    if (try over.get("orderClause")) is .Ok(list) { order = catalog_sort(data, input.columns, [], mut keys, list)? }
+    let flags = over.get("frameOptions")?.as_u64() ?? fail NotFound {}
+    let offset = 0u64
+    if (flags & 0x800) != 0 {
+        let n = catalog_literal(over.get("startOffset")?.get("A_Const")?)?
+        if n.field.oid != 23 { fail NotFound {} }
+        offset = std.num.parse_u64(n.value ?? fail NotFound {}) ?? fail Diagnostic { code: "22013" }
+        if (flags & 2) != 0 && (order.len() != 1 || !(order[0].column.kind is .Bigint)) { fail NotFound {} }
+    }
+    let slots: Map<Vec<u8>,u64> = Map.new()
+    let groups: Vec<Vec<Tuple>> = []
+    let numbers: Vec<Option<i64>> = []
+    for i in 0..input.rows.len() {
+        let row = input.rows[i]
+        let key: Vec<u8> = []
+        for term in partition {
+            if catalog_eval(data, input.columns, row, term)? is .Some(value) {
+                key.push_u64_be(value.len())
+                key.push_str(value)
+            } else { key.push_u64_be(std.u64.MAX) }
+        }
+        let slot = slots.get_cloned(key) ?? groups.len()
+        if slot == groups.len() { slots.insert(key, slot); groups.push([]) }
+        let cells: Vec<Option<str>> = []
+        for term in keys { cells.push(catalog_eval(data, input.columns, row, term)?) }
+        let sort_key: Vec<u8> = if order.is_empty() { [] } else { catalog_sort_key(cells, order)? }
+        groups[slot].push(.{ key: sort_key, index: i })
+        if !cells.is_empty() && cells[0] is .Some(number) { numbers.push(try std.num.parse_i64(number)) }
+        else { numbers.push(.None) }
+        output.rows[i].push(.None)
+    }
+    let work = 1000000u64
+    for group in move groups {
+        group.sort_by { a, b => a.key.cmp(b.key) }
+        let starts: Vec<u64> = []
+        let end = 0u64
+        for i in 0..group.len() {
+            let current = group[i].clone()
+            if i == end {
+                starts.push(i)
+                end += 1
+                while end < group.len() && group[end].key == current.key { end += 1 }
+            }
+            let rank = starts[starts.len()-1]
+            let value: Option<str> = match function.field.name {
+                "row_number" => .Some("${i+1}"),
+                "rank" => .Some("${rank+1}"),
+                "dense_rank" => .Some("${starts.len()}"),
+                _ => {
+                    let stop = if (flags & 0x100) != 0 { group.len() } else if (flags & 4) != 0 { i+1 } else { end }
+                    let start = 0u64
+                    if (flags & 0x20) == 0 {
+                        if (flags & 4) != 0 { start = i - std.num.min(i, offset) }
+                        else if (flags & 8) != 0 {
+                            let pos = starts.len()-1
+                            start = starts[pos - std.num.min(pos, offset)]
+                        } else {
+                            start = rank
+                            if offset > 0 && numbers[current.index] is .Some(n) {
+                                let desc = order[0].column.desc
+                                let bound = checked_sum(n, if desc { offset.to_i64() } else { -offset.to_i64() })?
+                                while start > 0 {
+                                    let .Some(prior) = numbers[group[start-1].index] else { break }
+                                    if (desc && prior > bound) || (!desc && prior < bound) { break }
+                                    start -= 1
+                                }
+                            }
+                        }
+                    }
+                    if stop-start > work { fail Diagnostic { code: "54000" } }
+                    work -= stop-start
+                    let members: Vec<u64> = []
+                    for j in start..stop { members.push(group[j].index) }
+                    aggregate_group(data, input, members, function)?
+                },
+            }
+            let slot = output.rows[current.index].len()-1
+            output.rows[current.index][slot] = move value
+        }
+    }
+}
+
+priv fn window_rows(data: CatalogData, move input: CatalogRows, filters: Scalar, values: [Scalar],
+    mut output: CatalogRows) fails { NotFound, Diagnostic } {
+    let rows = std.mem.replace(mut input.rows, [])
+    for row in move rows {
+        if catalog_eval(data, input.columns, row, filters)? == .Some("t") {
+            input.rows.push(move row)
+            output.rows.push([])
+        }
+    }
+    for expr in values {
+        if expr.op is .Window(over) { window_column(data, input, expr, over, mut output)? }
+        else {
+            for i in 0..input.rows.len() { output.rows[i].push(catalog_eval(data, input.columns, input.rows[i], expr)?) }
+        }
+    }
+}

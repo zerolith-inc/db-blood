@@ -1,0 +1,107 @@
+namespace executor
+
+priv fn distinct_rows(mut output: CatalogRows) {
+    let seen: Set<Vec<u8>> = Set.new()
+    let rows = std.mem.replace(mut output.rows, [])
+    for row in move rows {
+        let key: Vec<u8> = []
+        for value in row {
+            if value is .Some(text) { key.push_u64_be(text.len()); key.push_str(text) }
+            else { key.push_u64_be(std.u64.MAX) }
+        }
+        if seen.insert(key) { output.rows.push(move row) }
+    }
+}
+
+priv fn order_set(data: CatalogData, query: std.json.Value, mut output: CatalogRows) fails { NotFound, Diagnostic } {
+    let .Ok(terms) = try query.get("sortClause") else { return }
+    let values: Vec<Scalar> = []
+    for i in 0..output.columns.len() { values.push(.{ field: output.columns[i].field.clone(), op: .Input(i) }) }
+    let sort = catalog_sort(data, output.columns, output.columns, mut values, terms)?
+    if values.len() > output.columns.len() { fail NotFound {} }
+    let order: Vec<Tuple> = []
+    for i in 0..output.rows.len() { order.push(.{ key: catalog_sort_key(output.rows[i], sort)?, index: i }) }
+    order.sort_by { a, b => a.key.cmp(b.key) }
+    let rows = std.mem.replace(mut output.rows, [])
+    for item in order { output.rows.push(std.mem.replace(mut rows[item.index], [])) }
+}
+
+priv fn value_rows(data: CatalogData, query: std.json.Value, lists: std.json.Value)
+    -> CatalogRows fails { NotFound, Diagnostic } {
+    parser.value_fields(query, ["valuesLists", "limitOption", "op", "sortClause"])?
+    let result = CatalogRows {}
+    let rows: Vec<Vec<Scalar>> = []
+    for i in 0..lists.len() {
+        let cells = lists.at(i)?.get("List")?.get("items")?
+        if i != 0 && cells.len() != result.columns.len() { fail Diagnostic { code: "42601" } }
+        let values: Vec<Scalar> = []
+        for j in 0..cells.len() {
+            let expr = catalog_expr(data, [], cells.at(j)?)?
+            if i == 0 { result.columns.push(.{ field: .{ name: "column${j+1}", oid: expr.field.oid } }) }
+            else {
+                result.columns[j].field.oid = catalog_common(result.columns[j].field.oid, expr.field.oid) ??
+                    fail Diagnostic { code: "42804", position: expr.position }
+            }
+            values.push(move expr)
+        }
+        rows.push(move values)
+    }
+    for col in mut result.columns { col.field.oid = catalog_output_type(col.field.oid) }
+    for row in move rows {
+        let values: Vec<Option<str>> = []
+        for cell in move row {
+            let expr = catalog_coerce(move cell, result.columns[values.len()].field.oid)?
+            values.push(catalog_eval(data, [], [], expr)?)
+        }
+        result.rows.push(move values)
+    }
+    order_set(data, query, mut result)?
+    result
+}
+
+priv fn rename_columns(mut result: CatalogRows, names: std.json.Value) fails { NotFound, Diagnostic } {
+    if names.len() > result.columns.len() { fail Diagnostic { code: "42P10" } }
+    for i in 0..names.len() { result.columns[i].field.name = attribute(names.at(i)?.get("String")?, "sval")? }
+}
+
+priv fn recursive_rows(mut data: CatalogData, name: str, aliases: std.json.Value, query: std.json.Value)
+    -> CatalogRows fails { NotFound, Diagnostic } {
+    parser.value_fields(query, ["op", "limitOption", "larg", "rarg", "all"])?
+    if attribute(query, "op")? != "SETOP_UNION" || query.get("all")?.as_bool() != .Some(true) { fail NotFound {} }
+    let seed = catalog_select(data, query.get("larg")?, [], [], true)?
+    rename_columns(mut seed, aliases)?
+    let result = CatalogRows { columns: seed.columns.clone() }
+    let step = query.get("rarg")?
+    while !seed.rows.is_empty() {
+        if seed.rows.len() > 100000 - result.rows.len() { fail Diagnostic { code: "54000" } }
+        for row in seed.rows { result.rows.push(row.clone()) }
+        data.ctes.insert(name.clone(), move seed)
+        seed = catalog_select(data, step, [], [], true)?
+        if seed.columns.len() != result.columns.len() { fail Diagnostic { code: "42601" } }
+        for i in 0..seed.columns.len() {
+            if seed.columns[i].field.oid != result.columns[i].field.oid { fail Diagnostic { code: "42804" } }
+        }
+        seed.columns = result.columns.clone()
+    }
+    result
+}
+
+priv fn with_query(data: CatalogData, query: std.json.Value, clause: std.json.Value, outer: [CatalogColumn],
+    row: [Option<str>], implicit: bool) -> CatalogRows fails { NotFound, Diagnostic } {
+    let scoped = data.clone()
+    let recursive = (try clause.get("recursive")) is .Ok(flag) && flag.as_bool() == .Some(true)
+    let list = clause.get("ctes")?
+    for i in 0..list.len() {
+        let cte = list.at(i)?.get("CommonTableExpr")?
+        parser.value_fields(cte, ["ctename", "aliascolnames", "ctequery", "ctematerialized", "location"])?
+        let name = attribute(cte, "ctename")?
+        if scoped.ctes.contains(name) { fail Diagnostic { code: "42712" } }
+        let child = cte.get("ctequery")?.get("SelectStmt")?
+        let names = cte.get("aliascolnames") ?? std.json.Value.Null
+        let source = if recursive { recursive_rows(mut scoped, name, names, child)? }
+            else { catalog_select(scoped, child, [], [], true)? }
+        rename_columns(mut source, names)?
+        scoped.ctes.insert(name, move source)
+    }
+    catalog_select(scoped, query, outer, row, implicit, true)?
+}

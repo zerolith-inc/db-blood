@@ -9,16 +9,22 @@ priv fn catalog_eval(data: CatalogData, columns: [CatalogColumn], row: [Option<s
         .Literal | .Parameter(_) => expr.value.clone(),
         .Input(pos) => row[pos].clone(),
         .Subject => subject.clone(),
-        .Unavailable | .Aggregate(_, _) => fail NotFound {},
-        .BitAnd | .Add => {
+        .Unavailable | .Window(_) | .Aggregate(_, _) => fail NotFound {},
+        .Choose(name) => evaluate_choice(data, columns, row, expr, name)?,
+        .NullIf => {
+            let a = catalog_eval(data, columns, row, args[0])?
+            let b = catalog_eval(data, columns, row, args[1])?
+            if a == b { .None } else { a }
+        },
+        .Exists(query) => .Some(pg_bool(!catalog_nested(data, query, columns, row)?.rows.is_empty())),
+        .BitAnd | .Math(_) => {
             let .Some(a) = catalog_eval(data, columns, row, args[0])? else { return .None }
             let .Some(b) = catalog_eval(data, columns, row, args[1])? else { return .None }
             let left = std.num.parse_i64(a) ?? fail NotFound {}
             let right = std.num.parse_i64(b) ?? fail NotFound {}
-            if expr.op is .Add {
-                let sum = left + right
-                if sum.to_i32().to_i64() != sum { fail Diagnostic { code: "22003" } }
-                return .Some("$sum")
+            if expr.op is .Math(op) {
+                let number = integer_math(left, right, op, expr.field.oid)?
+                return .Some("$number")
             }
             .Some("${left & right}")
         },
@@ -28,9 +34,21 @@ priv fn catalog_eval(data: CatalogData, columns: [CatalogColumn], row: [Option<s
             .Some("$a$b")
         },
         .KeyArray => .Some(catalog_eval(data, columns, row, args[0])? ?? "NULL"),
+        .KeyPart(ordinal) => {
+            let key = catalog_eval(data, columns, row, args[0])?
+            if ordinal && key.is_some() { .Some("1") } else { key }
+        },
         .Subscript => {
             let value = catalog_eval(data, columns, row, args[0])?
             let offset = catalog_eval(data, columns, row, args[1])?
+            if args[0].field.oid == 1003 {
+                let .Some(raw) = value else { return .None }
+                let .Some(index) = offset else { return .None }
+                let pos = std.num.parse_u64(index) ?? return .None
+                let items = raw.split("\0")
+                if pos == 0 || pos > items.len() || !items[pos-1].starts_with("v") { return .None }
+                return .Some(items[pos-1][1..].clone())
+            }
             if offset == .Some(key_origin(args[0].field.oid)) { value } else { .None }
         },
         .KeySet(subscripts) => {
@@ -83,7 +101,7 @@ priv fn catalog_eval(data: CatalogData, columns: [CatalogColumn], row: [Option<s
         .Compare(name) => {
             let left = catalog_eval(data, columns, row, args[0], subject)?
             let right = catalog_eval(data, columns, row, args[1], subject)?
-            catalog_test(left, right, name)?
+            catalog_test(left, right, name, catalog_integer(args[0].field.oid) || args[0].field.oid == 26)?
         },
         .IsNull(negated) => .Some(pg_bool(catalog_eval(data, columns, row, args[0])?.is_none() != negated)),
         .Not => {
@@ -99,6 +117,18 @@ priv fn catalog_eval(data: CatalogData, columns: [CatalogColumn], row: [Option<s
                 if current.is_none() { value = .None }
             }
             value
+        },
+        .AnyEqual => {
+            let left = catalog_eval(data, columns, row, args[0])?
+            let .Some(array) = catalog_eval(data, columns, row, args[1])? else { return .None }
+            if array.is_empty() { return .Some("f") }
+            let .Some(value) = left else { return .None }
+            let unknown = false
+            for item in array.split("\0") {
+                if item == "n" { unknown = true }
+                else if item[1..] == value { return .Some("t") }
+            }
+            if unknown { .None } else { .Some("f") }
         },
         .In(negated, grouped) => {
             let left = catalog_eval(data, columns, row, args[0])?
@@ -164,7 +194,23 @@ priv fn catalog_eval(data: CatalogData, columns: [CatalogColumn], row: [Option<s
             }
             let .Some(id) = inputs[0] else { return .None }
             let output = match name {
-                "col_description" => return .None,
+                "btrim" => {
+                    let chars = inputs[1].clone() ?? fail NotFound {}
+                    if chars.len() != 1 { fail NotFound {} }
+                    let start = 0u64
+                    let end = id.len()
+                    let bytes = std.bytes.of_str(id)
+                    let mark = std.bytes.of_str(chars)[0]
+                    while start < end && bytes[start] == mark { start += 1 }
+                    while end > start && bytes[end-1] == mark { end -= 1 }
+                    id[start..end].clone()
+                },
+                "replace" => {
+                    let needle = inputs[1].clone() ?? fail NotFound {}
+                    if needle.is_empty() { return .Some(id.clone()) }
+                    std.text.replace(id, needle, inputs[2].clone() ?? fail NotFound {})
+                },
+                "col_description" | "obj_description" => return .None,
                 "pg_type_is_visible" => {
                     for ty in data.types { if ty.id == id { return .Some(pg_bool(ty.namespace_id == "11")) } }
                     return .None

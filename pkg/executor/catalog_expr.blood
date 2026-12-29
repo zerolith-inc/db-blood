@@ -19,6 +19,8 @@ priv fn catalog_column(columns: [CatalogColumn], node: std.json.Value)
             if alias != columns[i].alias || (qualified && !columns[i].qualified) { continue }
             scope = .Some(columns[i].level)
         }
+        if alias.is_empty() && columns[i].qualified_only { continue }
+        if alias.is_empty() && columns[i].joined && system_column(name).is_some() { continue }
         let missing = columns[i].missing.contains(name)
         if !missing && columns[i].field.name != name { continue }
         scope = .Some(columns[i].level)
@@ -54,7 +56,9 @@ priv fn catalog_expr(data: CatalogData, columns: [CatalogColumn], expr: std.json
     }
     if (try expr.get("ParamRef")) is .Ok(param) {
         let n = param.get("number")?.as_u64() ?? fail NotFound {}
-        return data.parameters.get_cloned(n) ?? fail NotFound {}
+        let parameter = data.parameters.get_cloned(n) ?? fail NotFound {}
+        if array_element(parameter.field.oid.to_u32()) != 0 { fail NotFound {} }
+        return parameter
     }
     if (try expr.get("ColumnRef")) is .Ok(col) { return catalog_column(columns, col)? }
     if (try expr.get("A_Const")) is .Ok(n) { return catalog_literal(n)? }
@@ -77,7 +81,7 @@ priv fn catalog_expr(data: CatalogData, columns: [CatalogColumn], expr: std.json
         let oid = match kind {
             "regclass" => 2205u64, "regtype" => 2206u64, "regnamespace" => 4089u64,
             "text" => 25u64, "varchar" => 1043u64, "name" => 19u64, "bool" => 16u64,
-            "oid" => 26u64, "int2" => 21u64, "int4" => 23u64, _ => fail NotFound {},
+            "oid" => 26u64, "int8" => 20u64, "int2" => 21u64, "int4" => 23u64, _ => fail NotFound {},
         }
         let source = arg.field.oid
         if source != 705 && source != oid && oid != 25 && source != 25 {
@@ -91,18 +95,43 @@ priv fn catalog_expr(data: CatalogData, columns: [CatalogColumn], expr: std.json
     if (try expr.get("A_Indirection")) is .Ok(node) {
         let vector = catalog_expr(data, columns, node.get("arg")?)?
         let indexes = node.get("indirection")?
-        if (vector.field.oid != 22 && vector.field.oid != 1005) || indexes.len() != 1 { fail NotFound {} }
+        if indexes.len() != 1 { fail NotFound {} }
+        if vector.field.oid == 2249 {
+            let name = attribute(indexes.at(0)?.get("String")?, "sval")?
+            if name != "n" && name != "x" { fail NotFound {} }
+            let ordinal = name == "n"
+            return .{ field: .{ name, oid: if ordinal { 23 } else { 21 } }, op: .KeyPart(ordinal), args: [move vector] }
+        }
+        if vector.field.oid != 22 && vector.field.oid != 1005 && vector.field.oid != 1003 { fail NotFound {} }
         let index = indexes.at(0)?.get("A_Indices")?
         parser.value_fields(index, ["uidx"])?
         let offset = catalog_expr(data, columns, index.get("uidx")?)?
         if offset.field.oid != 23 { fail NotFound {} }
-        return .{ field: .{ name: vector.field.name.clone(), oid: 21 }, op: .Subscript, args: [move vector, move offset] }
+        return .{ field: .{ name: vector.field.name.clone(), oid: if vector.field.oid == 1003 { 19 } else { 21 } }, op: .Subscript, args: [move vector, move offset] }
     }
     if (try expr.get("SQLValueFunction")) is .Ok(fncall) {
-        if attribute(fncall, "op")? != "SVFOP_CURRENT_SCHEMA" { fail NotFound {} }
-        return scalar("current_schema", 19, .Some("public"))
+        return match attribute(fncall, "op")? {
+            "SVFOP_CURRENT_CATALOG" => scalar("current_catalog", 19, .Some(data.database.clone())),
+            "SVFOP_CURRENT_SCHEMA" => current_schema(data),
+            "SVFOP_CURRENT_USER" => scalar("current_user", 19, .Some(data.user_name.clone())),
+            "SVFOP_SESSION_USER" => scalar("session_user", 19, .Some(data.user_name.clone())),
+            "SVFOP_CURRENT_ROLE" => scalar("current_role", 19, .Some(data.user_name.clone())),
+            "SVFOP_USER" => scalar("user", 19, .Some(data.user_name.clone())),
+            _ => fail NotFound {},
+        }
     }
-    if (try expr.get("FuncCall")) is .Ok(call) { return catalog_call(data, columns, call)? }
+    if (try expr.get("CoalesceExpr")) is .Ok(node) { return common_call(data, columns, node, "coalesce")? }
+    if (try expr.get("MinMaxExpr")) is .Ok(node) {
+        return common_call(data, columns, node, if attribute(node, "op")? == "IS_GREATEST" { "greatest" } else { "least" })?
+    }
+    if (try expr.get("FuncCall")) is .Ok(call) {
+        let name = catalog_name(call.get("funcname")?)?
+        if (try call.get("over")) is .Ok(_) { fail NotFound {} }
+        if name == "count" || name == "sum" || name == "min" || name == "max" || name == "avg" {
+            return catalog_aggregate(data, columns, call, name)?
+        }
+        return catalog_call(data, columns, call)?
+    }
     if (try expr.get("CaseExpr")) is .Ok(node) { return catalog_case(data, columns, node)? }
     let result = scalar("?column?", 16)
     if (try expr.get("NullTest")) is .Ok(node) {
@@ -114,18 +143,13 @@ priv fn catalog_expr(data: CatalogData, columns: [CatalogColumn], expr: std.json
         let kind = attribute(link, "subLinkType")?
         let query = link.get("subselect")?.get("SelectStmt")?
         if kind == "EXISTS_SUBLINK" {
-            // Uncorrelated catalog existence checks with constant targets.
-            // Do not evaluate arbitrary projections which EXISTS can discard.
-            if !columns.is_empty() { fail NotFound {} }
+            // Bind every range and predicate but never evaluate arbitrary
+            // target expressions just to establish existence.
             if (try query.get("targetList")) is .Ok(targets) {
                 for i in 0..targets.len() { let _ = targets.at(i)?.get("ResTarget")?.get("val")?.get("A_Const")? }
             }
-            let from = query.get("fromClause")?
-            if from.len() != 1 { fail NotFound {} }
-            let (source, _) = catalog_relation(from.at(0)?, true)?
-            if !implicit_catalogs().contains(source) { fail NotFound {} }
-            let output = catalog_select(data, query, [], [], true)?
-            return scalar("exists", 16, .Some(pg_bool(!output.rows.is_empty())))
+            let output = catalog_nested(data, query, columns, [])?
+            return .{ field: .{ name: "exists", oid: 16 }, op: .Exists(query.clone()), args: move output.bindings }
         }
         if kind == "ANY_SUBLINK" {
             let arg = catalog_expr(data, columns, link.get("testexpr")?)?
@@ -139,10 +163,6 @@ priv fn catalog_expr(data: CatalogData, columns: [CatalogColumn], expr: std.json
         if kind != "EXPR_SUBLINK" { fail NotFound {} }
         if (try query.get("fromClause")) is .Ok(from) && (try from.at(0)?.get("RangeFunction")) is .Ok(series) {
             return publication_aggregate(data, columns, query, series)?
-        }
-        if columns.is_empty() && (try count_source(query)) is .Ok(name) {
-            let count = data.counts.get_cloned(name) ?? fail NotFound {}
-            return scalar("count", 20, .Some("$count"))
         }
         let output = catalog_nested(data, query, columns, [])?
         if output.columns.len() != 1 { fail NotFound {} }
@@ -177,28 +197,48 @@ priv fn catalog_expr(data: CatalogData, columns: [CatalogColumn], expr: std.json
         result.args.push(move lhs)
         for i in 0..items.len() {
             let item = catalog_expr(data, columns, items.at(i)?)?
-            if item.field.oid != 1043 { fail NotFound {} }
+            if item.field.oid != 1043 && item.field.oid != 705 && !catalog_integer(item.field.oid) { fail NotFound {} }
             let subject = catalog_subject(result.args[0])
             result.args.push(catalog_compare(move subject, move item, "=", parser.value_location(op))?)
         }
         return result
     }
+    if kind == "AEXPR_OP_ANY" && name == "=" && (try op.get("rexpr")?.get("ParamRef")) is .Ok(param) {
+        let n = param.get("number")?.as_u64() ?? fail NotFound {}
+        let array = data.parameters.get_cloned(n) ?? fail NotFound {}
+        let item = array_element(array.field.oid.to_u32())
+        if item == 0 { fail NotFound {} }
+        let (input, _) = catalog_operator(lhs.field.oid, item.to_u64(), "=", parser.value_location(op))?
+        result.op = .AnyEqual
+        result.args = [catalog_coerce(move lhs, input)?, move array]
+        return result
+    }
     if kind == "AEXPR_OP_ANY" && name == "=" && (try op.get("rexpr")?.get("FuncCall")) is .Ok(call) {
         let args = catalog_arguments(call, "current_schemas", 1)?
         let implicit = catalog_literal(args.at(0)?.get("A_Const")?)?
-        // The default explicit search path contains only public.
-        if implicit.field.oid != 16 || implicit.value != .Some("f") { fail NotFound {} }
-        return catalog_compare(move lhs, scalar("nspname", 19, .Some("public")), "=", parser.value_location(op))?
+        if implicit.field.oid != 16 { fail NotFound {} }
+        let (input, _) = catalog_operator(lhs.field.oid, 19, "=", parser.value_location(op))?
+        result.op = .AnyEqual
+        result.args = [catalog_coerce(move lhs, input)?, catalog_call(data, columns, call)?]
+        return result
     }
     let rhs = catalog_expr(data, columns, op.get("rexpr")?)?
     // Composite types have no allocated catalog identities yet. Do not
     // report a known table's row type as missing during name discovery.
     if name == "=" && (unavailable_type(data, lhs, rhs) || unavailable_type(data, rhs, lhs)) { fail NotFound {} }
-    if kind == "AEXPR_OP" && name == "+" && lhs.field.oid == 23 && rhs.field.oid == 23 {
-        return .{ field: .{ name: "?column?", oid: 23 }, op: .Add, args: [move lhs, move rhs] }
+    if kind == "AEXPR_NULLIF" {
+        let cmp = catalog_compare(move lhs, move rhs, "=", parser.value_location(op))?
+        return .{ field: .{ name: "nullif", oid: cmp.args[0].field.oid }, op: .NullIf, args: move cmp.args }
     }
-    if kind == "AEXPR_OP" && name == "&" && (lhs.field.oid == 21 || lhs.field.oid == 23) && rhs.field.oid == 23 {
-        return .{ field: .{ name: "?column?", oid: 23 }, op: .BitAnd, args: [move lhs, move rhs] }
+    if kind == "AEXPR_OP" && (name == "+" || name == "-" || name == "*" || name == "/" || name == "%") &&
+        catalog_integer(lhs.field.oid) && catalog_integer(rhs.field.oid) {
+        let oid = catalog_common(lhs.field.oid, rhs.field.oid) ?? fail NotFound {}
+        return .{ field: .{ name: "?column?", oid }, op: .Math(name.clone()), args: [move lhs, move rhs] }
+    }
+    if kind == "AEXPR_OP" && name == "&" && (lhs.field.oid == 21 || lhs.field.oid == 23) &&
+        (rhs.field.oid == 21 || rhs.field.oid == 23) {
+        let oid = catalog_common(lhs.field.oid, rhs.field.oid) ?? fail NotFound {}
+        return .{ field: .{ name: "?column?", oid }, op: .BitAnd, args: [move lhs, move rhs] }
     }
     if kind == "AEXPR_OP" && name == "||" {
         if (lhs.field.oid != 19 && lhs.field.oid != 25 && lhs.field.oid != 705) ||
@@ -213,7 +253,7 @@ priv fn catalog_expr(data: CatalogData, columns: [CatalogColumn], expr: std.json
         result.args.push(move rhs)
         return result
     }
-    if kind != "AEXPR_OP" && !(kind == "AEXPR_LIKE" && name == "~~") { fail NotFound {} }
+    if kind != "AEXPR_OP" && !(kind == "AEXPR_LIKE" && (name == "~~" || name == "!~~")) { fail NotFound {} }
     catalog_compare(move lhs, move rhs, name, parser.value_location(op))?
 }
 
@@ -308,12 +348,13 @@ priv fn like_literal(value: str, pattern: str) -> bool fails { NotFound } {
 // Anchored literal regular expressions only. Do not treat regex syntax
 // as an identifier or quietly widen an unsupported pattern.
 priv fn literal_pattern(value: str, pattern: str) -> bool fails { NotFound } {
-    if !pattern.starts_with("^") || !pattern.ends_with("$") || pattern.len() < 2 { fail NotFound {} }
+    if !pattern.starts_with("^") { fail NotFound {} }
     let start = if pattern.starts_with("^(") && pattern.ends_with(")$") { 2u64 } else { 1u64 }
-    if pattern.len() < start * 2 { fail NotFound {} }
+    let end = if pattern.ends_with("$") { start } else { 0u64 }
+    if pattern.len() < start + end { fail NotFound {} }
     let escaped = false
     let literal: Vec<u8> = []
-    for b in std.bytes.of_str(pattern[start..pattern.len()-start]) {
+    for b in std.bytes.of_str(pattern[start..pattern.len()-end]) {
         if !escaped && b == '\\' { escaped = true; continue }
         // psql quotes metacharacters in literal names. Escapes such as
         // \d have regex semantics and cannot be reduced to one byte.
@@ -326,6 +367,7 @@ priv fn literal_pattern(value: str, pattern: str) -> bool fails { NotFound } {
         escaped = false
     }
     if escaped { fail NotFound {} }
+    if end == 0 { return value.starts_with(std.text.from_utf8_slice(literal) ?? fail NotFound {}) }
     literal == std.bytes.of_str(value)
 }
 
@@ -382,7 +424,22 @@ priv fn catalog_call(data: CatalogData, columns: [CatalogColumn], call: std.json
     if (try call.get("args")) is .Err(_) {
         if name == "version" { return scalar(name, 25, .Some("PostgreSQL 18.7 (Zerolith DB)")) }
         if name == "current_database" { return scalar(name, 19, .Some(data.database.clone())) }
-        if name == "current_schema" { return scalar(name, 19, .Some("public")) }
+        if name == "current_schema" { return current_schema(data) }
+    }
+    // The current int2vector catalog stores a single key per index.
+    if name == "information_schema._pg_expandarray" {
+        let args = catalog_arguments(call, name, 1)?
+        let key = catalog_expr(data, columns, args.at(0)?)?
+        if key.field.oid != 22 { fail NotFound {} }
+        return .{ field: .{ name: "_pg_expandarray", oid: 2249 }, op: .KeySet(false), args: [move key] }
+    }
+    if name == "current_schemas" {
+        let args = catalog_arguments(call, name, 1)?
+        let flag = catalog_literal(args.at(0)?.get("A_Const")?)?
+        if flag.field.oid != 16 { fail NotFound {} }
+        let items: Vec<str> = []
+        for schema in active_schemas(data, flag.value == .Some("t")) { items.push("v$schema") }
+        return scalar(name, 1003, .Some(array_cells(items)))
     }
     let oid = match name { "json_build_object" => 114u64, "pg_type_is_visible" => 16u64, "to_regtype" => 2206u64, "pg_relation_is_publishable" | "pg_table_is_visible" => 16u64, "pg_partition_ancestors" => 2205u64, _ => 25u64 }
     let result = scalar(name, oid, .None, parser.value_location(call))
@@ -410,6 +467,9 @@ priv fn catalog_call(data: CatalogData, columns: [CatalogColumn], call: std.json
         },
         "to_regtype" | "current_setting" => [25],
         "pg_table_is_visible" | "pg_type_is_visible" => [26],
+        "obj_description" => if args.len() == 1 { [26] } else { [26, 19] },
+        "replace" => [25, 25, 25],
+        "btrim" => [25, 25],
         "col_description" => [26, 23],
         "pg_get_serial_sequence" => [25, 25],
         "json_build_object" => {

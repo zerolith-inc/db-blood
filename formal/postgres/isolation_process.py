@@ -24,8 +24,15 @@ def defaults(c):
 def snapshots(a, b):
     command(a, "CREATE TABLE accounts(id int PRIMARY KEY,v int NOT NULL)", "CREATE TABLE")
     command(a, "INSERT INTO accounts VALUES(1,10),(2,20)", "INSERT 0 2")
+    command(a, "CREATE TABLE charges(id integer PRIMARY KEY, aid integer REFERENCES accounts(id))", "CREATE TABLE")
+    command(a, "BEGIN READ ONLY", "BEGIN", state="INTRANS")
+    command(a, "UPDATE accounts SET v=0 WHERE id=99", "25006", state="INERROR")
+    command(a, "ROLLBACK", "ROLLBACK")
     for level in ("read uncommitted", "read committed", "repeatable read", "serializable"):
         fixed = level in ("repeatable read", "serializable")
+        command(a, "BEGIN ISOLATION LEVEL " + level, "BEGIN", state="INTRANS")
+        command(a, "INSERT INTO charges VALUES(1,1)", "INSERT 0 1", state="INTRANS")
+        command(a, "ROLLBACK", "ROLLBACK")
         command(a, "UPDATE accounts SET v=0 WHERE id=1", "UPDATE 1")
         command(b, "BEGIN ISOLATION LEVEL " + level, "BEGIN", state="INTRANS")
         rows(b, "SHOW transaction_isolation", [[level.encode()]], "INTRANS")
