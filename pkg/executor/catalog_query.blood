@@ -19,11 +19,13 @@ priv fn catalog_name(names: std.json.Value) -> str fails { NotFound } {
     attribute(names.at(names.len()-1)?.get("String")?, "sval")?
 }
 
-priv fn catalog_relation(node: std.json.Value) -> (str, str) fails { NotFound } {
+priv fn catalog_relation(node: std.json.Value, implicit: bool = false) -> (str, str) fails { NotFound } {
     let var = node.get("RangeVar")?
     parser.value_fields(var, ["schemaname", "relname", "alias", "inh", "relpersistence", "location"])?
-    if attribute(var, "schemaname")? != "pg_catalog" { fail NotFound {} }
     let name = attribute(var, "relname")?
+    if (try attribute(var, "schemaname")) is .Ok(schema) {
+        if schema != "pg_catalog" { fail NotFound {} }
+    } else if !implicit || name != "pg_type" { fail NotFound {} }
     let alias = name.clone()
     if (try var.get("alias")) is .Ok(spec) {
         parser.value_fields(spec, ["aliasname"])?
@@ -32,7 +34,7 @@ priv fn catalog_relation(node: std.json.Value) -> (str, str) fails { NotFound } 
     (name, alias)
 }
 
-priv fn catalog_range(data: CatalogData, node: std.json.Value, mut aliases: Set<str>) -> CatalogRows fails { NotFound, Diagnostic } {
+priv fn catalog_range(data: CatalogData, node: std.json.Value, mut aliases: Set<str>, implicit: bool = false) -> CatalogRows fails { NotFound, Diagnostic } {
     if (try node.get("JoinExpr")) is .Ok(join) {
         parser.value_fields(join, ["jointype", "larg", "rarg", "quals"])?
         let kind = attribute(join, "jointype")?
@@ -51,7 +53,7 @@ priv fn catalog_range(data: CatalogData, node: std.json.Value, mut aliases: Set<
         for i in 0..output.columns.len() { output.columns[i].alias = name.clone() }
         return output
     }
-    let (name, alias) = catalog_relation(node)?
+    let (name, alias) = catalog_relation(node, implicit)?
     if !aliases.insert(alias.clone()) { fail Diagnostic { code: "42712" } }
     let output = CatalogRows { rows: catalog_rows(data, name) }
     for field in catalog_fields(name)? { output.columns.push(.{ alias: alias.clone(), field: field.clone() }) }
@@ -350,7 +352,7 @@ priv fn catalog_union(data: CatalogData, query: std.json.Value, move left: Catal
     output
 }
 
-priv fn catalog_select(data: CatalogData, query: std.json.Value, outer: [CatalogColumn], row: [Option<str>])
+priv fn catalog_select(data: CatalogData, query: std.json.Value, outer: [CatalogColumn], row: [Option<str>], implicit: bool = false)
     -> CatalogRows fails { NotFound, Diagnostic } {
     if attribute(query, "op")? == "SETOP_UNION" {
         parser.value_fields(query, ["op", "limitOption", "larg", "rarg", "sortClause", "all"])?
@@ -360,17 +362,22 @@ priv fn catalog_select(data: CatalogData, query: std.json.Value, outer: [Catalog
     }
     parser.value_fields(query, ["targetList", "fromClause", "whereClause", "sortClause", "limitOption", "op"])?
     if attribute(query, "op")? != "SETOP_NONE" { fail NotFound {} }
-    // A derived SELECT of constants has one input row and no columns.
+    // A SELECT without FROM has one input row and no columns.
     if (try query.get("fromClause")) is .Err(_) {
         parser.value_fields(query, ["targetList", "limitOption", "op"])?
         let list = query.get("targetList")?
-        for i in 0..list.len() { let _ = list.at(i)?.get("ResTarget")?.get("val")?.get("A_Const")? }
+        for i in 0..list.len() {
+            let value = list.at(i)?.get("ResTarget")?.get("val")?
+            if (try value.get("A_Const")) is .Ok(_) || (try value.get("SQLValueFunction")) is .Ok(_) { continue }
+            let call = value.get("FuncCall")?
+            parser.value_fields(call, ["funcname", "funcformat", "location"])?
+        }
         return catalog_project(data, .{ rows: [[]] }, query, false)?
     }
     let from = query.get("fromClause")?
     // JOIN children and comma-separated items share this SELECT namespace.
     let aliases: Set<str> = Set.new()
-    let input = catalog_range(data, from.at(0)?, mut aliases)?
+    let input = catalog_range(data, from.at(0)?, mut aliases, implicit)?
     let rest: Vec<CatalogRows> = []
     for i in 1..from.len() { rest.push(catalog_range(data, from.at(i)?, mut aliases)?) }
     if !outer.is_empty() {
@@ -381,10 +388,16 @@ priv fn catalog_select(data: CatalogData, query: std.json.Value, outer: [Catalog
     catalog_project(data, move input, query, !outer.is_empty() && row.is_empty(), rest)?
 }
 
-priv fn catalog_query(mut e: transactions.Engine, tx: u64, query: std.json.Value, describe: bool, mut fetch: Fetch) -> Output
+priv fn catalog_query(mut e: transactions.Engine, tx: u64, query: std.json.Value, describe: bool, mut params: Parameters, mut fetch: Fetch) -> Output
     fails { transactions.Error, branches.Error, catalog.Error, Diagnostic } {
-    let data = if describe { CatalogData {} } else { catalog_snapshot(mut e, tx)? }
-    let output = try { catalog_select(data, query, [], [])? } catch {
+    let data = if describe || ((try query.get("fromClause")) is .Err(_) && (try query.get("larg")) is .Err(_)) {
+        CatalogData {}
+    } else { catalog_snapshot(mut e, tx)? }
+    let output = try {
+        catalog_parameters(query, mut params, mut data)?
+        // Only the single top-level source was checked for temporary shadowing.
+        catalog_select(data, query, [], [], true)?
+    } catch {
         NotFound {} => fail Diagnostic { code: "0A000" },
         _ => ?,
     }

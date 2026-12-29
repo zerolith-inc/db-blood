@@ -33,6 +33,7 @@ pub enum Statement {
     Select { table: str, predicate: Option<Comparison>, order: Option<str>, targets: Vec<ResultTarget> = [.Star], count: bool = false }
     ObjectIds(Vec<ObjectRef>)
     Catalog(std.json.Value)
+    Show(str)
     SetApplicationName { value: Option<str>, local: bool }
     Begin
     Commit
@@ -66,6 +67,7 @@ pub enum Savepoint { Create(str), Release(str), RollbackTo(str) }
 
 pub struct Located {
     statement: Statement, at: Locations,
+    shadow: Option<(str, Statement)> = .None,
     locking: Option<Statement> = .None,
     savepoint: Option<Savepoint> = .None,
 }
@@ -105,6 +107,12 @@ pub fn located(sql: str) -> Vec<Located> needs { PgQuery } fails { Error } {
         // operands separately for analysis on read-only connections.
         if stmt.get("SelectStmt") is .Some(query) && query.get("lockingClause") is .Some(_) {
             out.push(.{ statement: .Unsupported, at, locking: .Some(decoded ?? Statement.Unsupported) })
+        } else if stmt.get("SelectStmt") is .Some(query) && query.get("fromClause") is .Some(from) &&
+            from.len() == 1 && from.at(0) is .Some(item) && item.get("RangeVar") is .Some(source) &&
+            source.get("schemaname") is .None && (try text(source, "relname")) is .Ok("pg_type") {
+            // Preserve the ordinary table plan if a temporary relation
+            // shadows the implicit catalog at Bind.
+            out.push(.{ statement: .Catalog(query.to_value()), at, shadow: .Some(("pg_type", decoded ?? Statement.Unsupported)) })
         } else { out.push(.{ statement: decoded ?? Statement.Unsupported, at }) }
     }
     out
@@ -154,6 +162,10 @@ priv fn savepoint(tx: std.json.DocNode) -> Savepoint fails { NotFound } {
 }
 
 priv fn statement(node: std.json.DocNode, mut at: Locations) -> Statement fails { NotFound } {
+    if node.get("VariableShowStmt") is .Some(show) {
+        fields(show, ["name"])?
+        return .Show(std.text.ascii_lower_str(text(show, "name")?.clone()))
+    }
     if node.get("VariableSetStmt") is .Some(setting) {
         fields(setting, ["kind", "name", "args", "location", "is_local"])?
         let local = setting.get("is_local") is .Some(flag) && flag.as_bool() == .Some(true)
@@ -210,7 +222,13 @@ priv fn statement(node: std.json.DocNode, mut at: Locations) -> Statement fails 
 // binds every range variable against its virtual relation schemas.
 priv fn catalog_source(query: std.json.DocNode) fails { NotFound } {
     if query.get("larg") is .Some(left) { return catalog_source(left)? }
-    let source = child(query, "fromClause")?.at(0) ?? fail NotFound {}
+    let .Some(from) = query.get("fromClause") else {
+        let first = child(query, "targetList")?.at(0) ?? fail NotFound {}
+        let value = child(child(first, "ResTarget")?, "val")?
+        if value.get("FuncCall").is_some() || value.get("SQLValueFunction").is_some() { return }
+        fail NotFound {}
+    }
+    let source = from.at(0) ?? fail NotFound {}
     while source.get("JoinExpr") is .Some(join) { source = child(join, "larg")? }
     if text(child(source, "RangeVar")?, "schemaname")? != "pg_catalog" { fail NotFound {} }
 }
