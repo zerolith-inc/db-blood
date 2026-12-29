@@ -138,16 +138,20 @@ priv fn read_only_command(mut e: transactions.Engine, tx: u64, now: u64, stmt: p
     result
 }
 
-priv fn returning_sources(table: catalog.Table, targets: [parser.ResultTarget]) -> Vec<u64> fails { Diagnostic } {
+priv fn result_sources(table: catalog.Table, targets: [parser.ResultTarget], select: bool = false) -> Vec<u64> fails { Diagnostic } {
     let sources: Vec<u64> = []
     for target in targets {
         match target {
             .Star => {
-                for pos in 0..table.columns.len() { sources.push(pos) }
+                for pos in 0..table.columns.len() {
+                    if select && sources.len() > 1664 { break }
+                    sources.push(pos)
+                }
             },
             .Column(name, position) => {
                 if system_reference(table, name).is_some() { fail Diagnostic { code: "0A000" } }
-                sources.push(column(table, name, position)?)
+                let pos = column(table, name, position)?
+                if !select || sources.len() <= 1664 { sources.push(pos) }
             },
         }
         // Bound the descriptor to the protocol field count. The executor
@@ -155,6 +159,20 @@ priv fn returning_sources(table: catalog.Table, targets: [parser.ResultTarget]) 
         if sources.len() > std.i16.MAX.to_u64() { fail Diagnostic { code: "54011" } }
     }
     sources
+}
+
+// Resolve the same source positions for Describe and execution. Even after
+// exceeding the width limit, finish name resolution before reporting 54011.
+priv fn analyze_select(table: catalog.Table, targets: [parser.ResultTarget], predicate: Option<parser.Equality>,
+    order: Option<str>, at: parser.Locations, mut params: Parameters) -> (Vec<u64>, Filter, SortKey) fails { Diagnostic } {
+    let sources = result_sources(table, targets, true)?
+    let filter = analyze_filter(table, predicate, at, mut params)?
+    let sort = analyze_order(table, order, at)?
+    if at.lock_error is .Some((code, position)) { fail Diagnostic { code: code.clone(), position } }
+    // PostgreSQL adds a hidden result entry for an omitted ORDER BY key.
+    let hidden = order.is_some() && !(sort is .Column(pos) && sources.contains(pos))
+    if sources.len() > 1664 || (sources.len() == 1664 && hidden) { fail Diagnostic { code: "54011" } }
+    (sources, filter, sort)
 }
 
 priv fn resolve_operands(table: catalog.Table, stmt: parser.Statement, at: parser.Locations,
@@ -167,7 +185,7 @@ priv fn resolve_operands(table: catalog.Table, stmt: parser.Statement, at: parse
     match stmt {
         .Insert { rows, returning, .. } => {
             if resolve_values(table, rows, at, mut params)?.is_none() { overflow = true }
-            sources = returning_sources(table, returning)?
+            sources = result_sources(table, returning)?
         },
         .Update { column: field, value, predicate, .. } => {
             if read_only_command { overflow = analyze_filter(table, predicate, at, mut params)? is .OidOverflow }
@@ -179,11 +197,11 @@ priv fn resolve_operands(table: catalog.Table, stmt: parser.Statement, at: parse
             if read_only_command { overflow = analyze_filter(table, predicate, at, mut params)? is .OidOverflow }
             else { selected = .Some(.Rows(stored_filter(table, predicate, at, mut params)?)) }
         },
-        .Select { predicate, order, .. } => {
-            selected = .Some(analyze_filter(table, predicate, at, mut params)?)
-            overflow = selected is .Some(.OidOverflow)
-            let _ = analyze_order(table, order, at)?
-            if at.lock_error is .Some((code, position)) { fail Diagnostic { code: code.clone(), position } }
+        .Select { targets, predicate, order, .. } => {
+            let (positions, filter, _) = analyze_select(table, targets, predicate, order, at, mut params)?
+            sources = move positions
+            overflow = filter is .OidOverflow
+            selected = .Some(move filter)
         },
         _ => {},
     }
