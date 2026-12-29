@@ -1,6 +1,6 @@
 # Assessing PostgreSQL compatibility before implementation
 
-**For the same SQL, define what becomes visible, when it becomes visible, and what remains after a failure.** The PostgreSQL 18.7 reference results and formal models are reproducible today. For Blood, we distinguish inputs verified through [direct execution in M5](#m5-branching-and-ddl) from those that still need verification over a connection.
+**For the same SQL, define what becomes visible, when it becomes visible, and what remains after a failure.** The PostgreSQL 18.7 reference results and formal models are reproducible today. The [Phase 1 acceptance run](#phase-1-acceptance) checks the Blood release server over real connections. [Direct execution in M5](#m5-branching-and-ddl) checks the engine below them. Rows about a model state only what that model covers.
 
 [Phase 1 overview](phase-1.md) / [Isolation levels and basic SQL](postgres-compatibility.md) / [44 cases of contention across connections](transaction-schedules.md) / [Portals and message ordering](pgwire-portals.md)
 
@@ -21,7 +21,8 @@ Follow the [AEL pre-implementation workflow](../.ael/phase1.k) for each feature.
 | [Change budgets](../formal/Budget.tla) | Check reservations, releases, expiration, and commits for two transactions across every combination of row limits from 0 to 2 and byte limits from 0 to 3. Lean proves that transfers preserve the total. | Real time, counting record bytes, and partial rollback remain unverified. |
 | [Masking](../formal/Masked.als) | Alloy checks read targets and approval eligibility for up to seven views. It must also produce examples of branching again after restore and the error of checking only the immediate parent. | Transforming original values, physical files, and enforcement of permissions need separate checks. |
 | [Transaction outcome lookup](../formal/Outcome.tla) | For one tracked transaction, check lost responses, expired evidence, and an old restore point. Detect the error of reporting an abort when evidence is missing. | SQL functions and lookups on a real server after recovery remain unverified. |
-| [Per-customer permissions](../formal/BranchScope.lean) and [reference model](../formal/branch_scope.py) | Prove that adding entries outside the scope leaves name resolution unchanged, and that stale connections and cross-scope approvals are rejected. Check all 512 permission sets over nine targets, identical IDs in separate databases, mixed legacy formats, children and snapshots with identical names, revocation, export, and import. | Exports and imports use one trusted table with one row. CRC covers accidental corruption. Authentication, the actual byte format, and isolation through SQL and APIs need checks on a real system. |
+| [Per-customer permissions](../formal/BranchScope.lean) and [reference model](../formal/branch_scope.py) | Prove that adding entries outside the scope leaves name resolution unchanged, and that stale connections and cross-scope approvals are rejected. Check all 512 permission sets over nine targets, identical IDs in separate databases, mixed legacy formats, children and snapshots with identical names, revocation, export, and import. | The reference model uses one trusted table with one row. CRC covers accidental corruption. |
+| [Portable SQL views](../formal/local_portable.py) | Export a retained cut via the release CLI. Remove the source. Force interruption before publication and lose the successful reply. Reopen the imported database with psql, test constraints and reject old credentials. Move [every column type](phase-1.md#column-types), standalone sequences, constraints, a view, a row policy and masked provenance, and compare them with PostgreSQL 18.7. Native cases check [file corruption and rebuilt index ranges](../pkg/executor/portable_tests.blood) and [noncanonical values and altered sequences](../pkg/executor/stored_types_tests.blood). | Same-UID administrator, trusted full-file digest and an image of up to 500,000 bytes. [Protection checks](../formal/workspace_protection_process.py) cover the policy revision and label of masked images. |
 | [Scheduling protected branches](../formal/ProtectedAdmission.tla) | With one foreground slot, A has two connections and B has one. Check that protected branches take turns, work can use a spare slot, and recovery and cancellation proceed under load. | Assumes service makes progress. Multiple slots, arbitrary branch counts, wait times, and physical resource isolation are outside scope. |
 | [Concurrent requests and expiration](../formal/Admission.tla) | Explore all interleavings of one request on main, two single-row fetches from the same portal, expiration, and recovery with one foreground slot. Check that an active fetch finishes, a valid next fetch is accepted, resumption after expiration is denied, spare capacity is used, priority holds under contention, and recovery remains possible. | Assumes weak fairness, so continuously enabled service eventually runs. Real resource capacity, wait times, multiple customers, cancellation, authentication, and protocol behavior need separate checks. |
 | [History retention boundaries](../formal/HistoryWindow.lean) | Prove the 24-hour lower bound and the rules for future times and disabled retention for arbitrary timestamps in seconds. Prove that keeping the last committed state at the lower bound preserves state selection at every point in the window, including version order for equal timestamps. | Assumes one existing branch with complete history. Clock precision, physical reclamation and its dependencies, and changes to the retention period need tests on a real system. |
@@ -32,7 +33,7 @@ Follow the [AEL pre-implementation workflow](../.ael/phase1.k) for each feature.
 | [Concurrency](transaction-schedules.md) | The suite adds 47 schedules to the existing 27. Observe blockers, execution order, SQLSTATE, and committed rows. Cases cover lock release and name resolution when the indexed table changes while DROP INDEX waits, XID order among multiple holders, and lock reacquisition after RELEASE. | Reproduces specified conflicts. Serializability over arbitrary histories needs separate verification. |
 | [Extended query protocol](pgwire-portals.md) | Run five libpq cases and 20 frame-level cases. TLA+ checks error recovery and portals separately. | Raw protocol tests use version 3.0 locally. Network disconnects and the full range of clients remain unverified. |
 | [Indexes and visibility](../formal/postgres/plans.py) | Check expected rows and column metadata for two queries, each using two access paths at seven points in time. | Uses the same PostgreSQL table throughout. Product indexes after branching, compaction, and restart need separate checks. |
-| [ORMs](orm-reference.md) | Run five ORM families in separate databases. Record 171 SQL statements and errors in total and check the foreign keys the ORMs actually create. | Covers fixed workflows on the reference database. Connections to Blood and to child branches remain unverified. |
+| [ORMs](orm-reference.md) | Run five ORM families in separate databases. Record 171 SQL statements and errors in total and check the foreign keys the ORMs actually create. | The [native comparison](../formal/orm_process.py) runs the same workflows on PostgreSQL 18.7 and the Blood release server on main. The [acceptance run](#phase-1-acceptance) repeats them on a work branch. |
 | [Parent updates and branching](fork-order.md) | Explore 64 TLA+ states, including a parent commit between accepting and finalizing a fork, and edits and deletions in the child. | Limited to a two-row parent update, one fork, and one child edit. |
 | [Local recovery](recovery-order.md) | Explore 111 TLA+ states, including survival of an unsynced tail, publication after sync, lost responses, and a second stop during replay. | Covers two batches and a contiguous log. Physical disk failures and quorum recovery need separate checks. |
 
@@ -154,4 +155,56 @@ Follow the [local server checks](development.md#run-the-local-server-checks) to 
 
 The test verifies that one connection cannot read another's uncommitted updates and that a waiter on a row sees the effects of a commit or disconnect. A second process using the same storage directory must fail to start even on a different port. After either a normal shutdown or forced termination, uncommitted rows disappear and acknowledged rows survive restart. If the storage directory is corrupted after shutdown, the server refuses to reinitialize it.
 
-This check excludes the management API, branch-scoped credentials, TLS, extended queries, table descriptions in psql, and the full set of operations across all nine clients. Calibration between two PostgreSQL servers and product acceptance have separate verdicts.
+This check covers `main` alone. The checks below cover branch credentials, management and TLS. The [acceptance run](#phase-1-acceptance) covers psql table descriptions and all nine clients. Calibration between two PostgreSQL servers and product acceptance have separate verdicts.
+
+The [workspace process check](../formal/local_workspace.py) uses the local
+administrator CLI and HTTP API to issue credentials for independent branches
+and a snapshot. Two PostgreSQL clients use identical branch names under
+different customer roots. The test checks statement permissions, the startup
+reply for hidden and absent branches, protection changes, revocation before
+commit, time-based refusal, durable outcomes and access after name reuse.
+[Native grant tests](../pkg/branches/grant_tests.blood) cover checkpoint
+recovery and clock rollback.
+
+The same check drives the management API and CLI as two restricted principals.
+It compares replies for hidden and absent identities, revokes access to a diff
+base between pages and rejects revoked, expired and retired credentials before
+and after a forced restart. All clients share the server's Unix account and
+socket. Credential issuance by a grantee and branch creation by a
+restricted principal remain outside these local checks.
+
+The [TLS process check](../formal/tls_process.py) runs the
+[startup contract](../formal/postgres/startup.py) with libpq `verify-full` on
+PostgreSQL 18.7 and Blood. It refuses unsafe key files and unencrypted remote
+listeners before the server creates state. Stalled handshakes must not delay
+other clients. An independent HTTPS client and the CLI manage a branch as a
+restricted principal and never gain operator access without a token.
+Certificate reload, revocation and client certificates are not covered.
+
+## Phase 1 acceptance
+
+`nix develop -c tools/verify acceptance full` builds the release executables and
+runs [40 workflows](../formal/phase1_acceptance.py) in separate processes and
+private networks. A missing, skipped or failed workflow fails the run, and so
+do uncommitted changes.
+
+| Workflows | Count |
+| --- | --- |
+| Durability, branching and management in `local`, `single_s3` and `ha_s3` | 15 |
+| Customer isolation, portable SQL, agent work and masking | 4 |
+| TLS with `verify-full` and SCRAM | 1 |
+| [COPY, connection reset and key order](../formal/transfer_process.py) on PostgreSQL and Blood across SIGKILL | 1 |
+| SQL report with 761 messages and 12 row policy cases | 1 |
+| psql, SQLAlchemy, Django, Active Record, Drizzle, Prisma, pgJDBC, SQLx and DBeaver on `main` and a work branch | 18 |
+
+The run does not establish the following.
+
+- Behavior on separate hosts, authenticated remote S3 or automatic failover. All
+  processes share one Linux host, S3 is a loopback server and an operator
+  directs promotion.
+- SQL beyond the fixed transcripts and client workloads. The server refuses
+  unsupported SQL with `0A000`.
+- Foreign key actions that continue into a second level of referencing tables.
+  The server refuses such a cascade with `0A000`.
+- SCRAM channel binding, certificate reload and client certificates.
+- Automatic compute suspension, which is unavailable.

@@ -1,4 +1,4 @@
-"""Run an Alembic migration and SQLAlchemy ORM operations on the reference socket."""
+"""Run an Alembic migration and SQLAlchemy ORM operations on the configured endpoint."""
 import os
 
 import alembic
@@ -10,7 +10,7 @@ from sqlalchemy.orm import DeclarativeBase, Session, relationship, joinedload
 
 print(f"SQLAlchemy {sa.__version__}, Alembic {alembic.__version__}, Psycopg {psycopg.__version__}")
 engine = sa.create_engine("postgresql+psycopg://", connect_args={
-    "host": os.environ["ZDB_REFERENCE_SOCKET"], "dbname": os.environ["PGDATABASE"],
+    "host": os.environ["PGHOST"], "dbname": os.environ["PGDATABASE"],
 })
 with engine.begin() as conn:
     op = Operations(MigrationContext.configure(conn))

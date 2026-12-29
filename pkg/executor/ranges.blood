@@ -1,0 +1,65 @@
+namespace executor
+
+// Bind against the actual relation selected for this portal. In particular,
+// public.t cannot name a temporary t that shadows it in the search path.
+priv fn check_scope(name: str, temporary: bool, qualifier: parser.Qualifier, position: i32) fails { Diagnostic } {
+    if qualifier.table.is_empty() { return }
+    let (schema, table) = relation_parts(name)
+    if qualifier.table != table || (!qualifier.schema.is_empty() && (temporary || qualifier.schema != schema)) {
+        fail Diagnostic { code: "42P01", position }
+    }
+}
+
+priv fn check_qualifiers(table: catalog.Table, stmt: parser.Statement, at: parser.Locations, temporary: bool) fails { Diagnostic } {
+    let targets = match stmt {
+        .Select { targets, .. } => targets,
+        .Update { returning, .. } => returning,
+        .Insert { returning, .. } => returning,
+        .Delete { returning, .. } => returning,
+        _ => return,
+    }
+    for target in targets {
+        match target {
+            .Star => {},
+            .AllOf(scope, pos) => check_scope(table.name, temporary, scope, pos)?,
+            .Column(field) => check_scope(table.name, temporary, field.qualifier, field.position)?,
+        }
+    }
+    let predicate = match stmt {
+        .Select { predicate, .. } => predicate,
+        .Update { predicate, .. } => predicate,
+        .Delete { predicate, .. } => predicate,
+        _ => return,
+    }
+    if predicate is .Some(filter) { check_scope(table.name, temporary, filter.qualifier, at.filter)? }
+    check_scope(table.name, temporary, at.order_qualifier, at.ordering)?
+}
+
+@derive(Copy)
+priv struct Slice { offset: u64, limit: u64 }
+
+priv fn page_value(expr: Option<parser.Literal>, position: i32, mut params: Parameters) -> Option<i64> fails { Diagnostic } {
+    let .Some(operand) = expr else { return .None }
+    let value = if operand is .Parameter(n) { resolve_parameter(mut params, n, .Bigint, position, 0)? }
+        else { convert(.Bigint, operand, position)? }
+    if value is .Bigint(n) { return .Some(n) }
+    .None
+}
+
+priv fn resolve_page(page: parser.Page, at: parser.Locations, mut params: Parameters, execute: bool) -> Slice fails { Diagnostic } {
+    let offset = page_value(page.offset, at.offset, mut params)? ?? 0
+    let limit = page_value(page.limit, at.limit, mut params)?
+    if execute && offset < 0 { fail Diagnostic { code: "2201X" } }
+    if execute && limit is .Some(n) && n < 0 { fail Diagnostic { code: "2201W" } }
+    .{ offset: offset.to_u64(), limit: if limit is .Some(n) { n.to_u64() } else { std.u64.MAX } }
+}
+
+// SQL pagination is applied to the sorted result once. Subsequent portal
+// fetches resume inside this slice, using their own independent row quotas.
+priv fn apply_page(mut fetch: Fetch, slice: Slice) {
+    let rows = if fetch.order.is_empty() { fetch.data.len() } else { fetch.order.len() }
+    fetch.next = std.num.min(rows, slice.offset)
+    let end = fetch.next + std.num.min(rows - fetch.next, slice.limit)
+    if fetch.order.is_empty() { fetch.data.truncate(end) }
+    else { fetch.order.truncate(end) }
+}

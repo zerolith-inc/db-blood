@@ -1,0 +1,111 @@
+namespace executor
+
+// Bind policy expressions once per execution, using the same typed
+// expressions and three-valued boolean evaluation as SELECT.
+priv struct Rule { command: str, permissive: bool, predicate: Scalar, check: Scalar }
+priv struct RowAccess { enabled: bool = false, select: bool = false, rules: Vec<Rule> = [] }
+
+// The identity and time zone that an expression can observe. Table
+// constraints observe neither, and row policies only the identity.
+priv struct Viewer { user: str = "", login: str = "", zone: str = "UTC" }
+
+priv fn viewer(params: Parameters) -> Viewer {
+    .{ user: params.role.clone(), login: params.role.clone(), zone: params.time_zone.clone() }
+}
+
+priv fn bind_expression(table: catalog.Table, raw: str, viewer: Viewer = .{}) -> Scalar fails { Diagnostic } {
+    if raw.is_empty() { return scalar("", 16, .Some("t")) }
+    let .Ok(expr) = try std.json.Value.parse(raw) else { fail Diagnostic { code: "XX000" } }
+    let columns: Vec<CatalogColumn> = []
+    for field in table.columns {
+        columns.push(.{ alias: local_name(table.name), field: .{ name: field.name.clone(), oid: field_oid(field) } })
+    }
+    let data = CatalogData { user_name: viewer.user.clone(), login: viewer.login.clone(), time_zone: viewer.zone.clone() }
+    try { catalog_expr(data, columns, expr)? } catch {
+        NotFound {} => fail Diagnostic { code: "0A000" },
+        _ => ?,
+    }
+}
+
+priv fn bind_predicate(table: catalog.Table, raw: str, viewer: Viewer = .{}) -> Scalar fails { Diagnostic } {
+    let expression = bind_expression(table, raw, viewer)?
+    try { catalog_truth(move expression)? } catch {
+        NotFound {} => fail Diagnostic { code: "0A000" },
+        _ => ?,
+    }
+}
+
+priv fn row_access(mut e: transactions.Engine, s: Session, table: catalog.Table, command: str, select: bool,
+    unqualified: bool, position: i32, update: bool = false) -> RowAccess
+    fails { Diagnostic, transactions.Error, branches.Error, catalog.Error } {
+    let user = current_user(s)
+    if user == "postgres" { return .{} }
+    let state = catalog.authorization(e.get(s.tx, catalog.authorization_key())?)?
+    // Existing work-account principals without a SQL identity keep their
+    // branch grant only on objects without SQL access restrictions.
+    if !state.roles.contains(user) && user == login_name(s) {
+        for item in state.tables { if item.table == table.name { fail Diagnostic { code: "42501" } } }
+        return .{}
+    }
+    let (space, _) = relation_parts(table.name)
+    if !catalog.allowed(state, user, true, space, "usage") {
+        if unqualified { fail Diagnostic { code: "42P01", position } }
+        fail Diagnostic { code: "42501", position }
+    }
+    if command == "owner" {
+        if !catalog.owns(state, user, table.name) { fail Diagnostic { code: "42501" } }
+        return .{}
+    }
+    if !catalog.allowed(state, user, false, table.name, command) ||
+        (select && !catalog.allowed(state, user, false, table.name, "select")) ||
+        (update && !catalog.allowed(state, user, false, table.name, "update")) { fail Diagnostic { code: "42501" } }
+    for item in state.tables {
+        if item.table != table.name || !item.enabled || (!item.forced && catalog.owns(state, user, table.name)) { continue }
+        let result = RowAccess { enabled: true, select }
+        for rule in item.policies {
+            let applies = for role in rule.roles {
+                if catalog.member(state, user, role, "USAGE") { break true }
+            } else { false }
+            if !applies { continue }
+            let predicate = bind_predicate(table, rule.predicate, .{ user: user.clone(), login: session_user(s) })?
+            let check = if rule.check.is_empty() { predicate.clone() } else { bind_predicate(table, rule.check, .{ user: user.clone(), login: session_user(s) })? }
+            result.rules.push(.{ command: rule.command.clone(), permissive: rule.permissive, predicate, check })
+        }
+        return result
+    }
+    .{}
+}
+
+priv fn scalar_row(values: [keys.Value]) -> Vec<Option<str>> {
+    let row: Vec<Option<str>> = []
+    for value in values {
+        row.push(match value {
+            .Null => .None, .Int2(n) => .Some("$n"), .Int4(n) => .Some("$n"), .Bigint(n) => .Some("$n"),
+            .Text(text) => .Some(text.clone()), .Bytea(bytes) => .Some(bytea_text(bytes)),
+        })
+    }
+    row
+}
+
+priv fn permits_row(access: RowAccess, values: [keys.Value], command: str, proposed: bool = false) -> bool fails { Diagnostic } {
+    if !access.enabled { return true }
+    let row = scalar_row(values)
+    let data = CatalogData {}
+    let commands: Vec<str> = [command.clone()]
+    if access.select && command != "select" { commands.push("select") }
+    for action in commands {
+        let accepted = false
+        for rule in access.rules {
+            if rule.command != "all" && rule.command != action { continue }
+            let expr = if proposed && action != "select" { rule.check } else { rule.predicate }
+            let value = try { catalog_eval(data, [], row, expr)? } catch {
+                NotFound {} => fail Diagnostic { code: "0A000" },
+                _ => ?,
+            }
+            if rule.permissive { if value == .Some("t") { accepted = true } }
+            else if value != .Some("t") { return false }
+        }
+        if !accepted { return false }
+    }
+    true
+}

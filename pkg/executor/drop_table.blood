@@ -1,0 +1,65 @@
+namespace executor
+
+priv fn clear_group(mut e: transactions.Engine, tx: u64, group: keys.Group)
+    fails { transactions.Error, branches.Error } {
+    for entry in e.scan(tx, group.lower, group.upper)? { put(mut e, tx, entry.key, .None)? }
+}
+
+// The access-exclusive table lock covers the heap and its index definitions.
+priv fn drop_table(mut e: transactions.Engine, tx: u64, table: catalog.Table) -> Output
+    fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    if e.work_limited(tx)? { fail Diagnostic { code: "0A000" } }
+    if e.get(tx, catalog.referenced(table.name)?)?.is_some() && is_referenced(mut e, tx, table.name)? { fail Diagnostic { code: "2BP01" } }
+    remove_table(mut e, tx, table)?
+    .Command("DROP TABLE")
+}
+
+// Remove name-keyed storage in this transaction so recreation starts empty.
+priv fn remove_table(mut e: transactions.Engine, tx: u64, table: catalog.Table)
+    fails { catalog.Error, transactions.Error, branches.Error } {
+    let name = table.name
+    if e.get(tx, catalog.referenced(name)?)?.is_some() { put(mut e, tx, catalog.referenced(name)?, .None)? }
+    for item in table_indexes(mut e, tx, table)? { remove_index(mut e, tx, table, item)? }
+    if e.get(tx, catalog.authorization_key())?.is_some() {
+        let state = catalog.authorization(locked(mut e, tx, catalog.authorization_key())?)?
+        for item in std.mem.replace(mut state.tables, []) {
+            if item.table != name { state.tables.push(item.clone()) }
+        }
+        for item in std.mem.replace(mut state.grants, []) {
+            if item.schema || item.object != name { state.grants.push(item.clone()) }
+        }
+        store_authorization(mut e, tx, state)?
+    }
+    clear_group(mut e, tx, catalog.heap_group(name)?)?
+    put(mut e, tx, catalog.relation_oid(name)?, .None)?
+    put(mut e, tx, catalog.table_key(name)?, .None)?
+}
+
+// Stage private cleanup before installing the prospective session contents.
+// An aborted unit discards both the edits and its ON COMMIT actions.
+priv fn temporary_commit(mut e: transactions.Engine, tx: u64, now: u64)
+    needs { std.sys.Fs, commit.Events } fails { transactions.Error, branches.Error } {
+    e.start_at(tx, now)?
+    e.use_temporary(tx, true)?
+    let tables = catalog.tables()
+    try {
+        for entry in e.scan(tx, tables.lower, tables.upper)? {
+            let .Some(bytes) = entry.value else { fail catalog.Error.Corrupt }
+            if bytes.is_empty() { continue }
+            let table = catalog.decode(bytes)?
+            let marker = catalog.temporary_action(table.name)?
+            let .Some(action) = e.get(tx, marker)? else { continue }
+            if action == [1] {
+                let _ = drop_table(mut e, tx, table)?
+                put(mut e, tx, marker, .None)?
+            } else {
+                clear_group(mut e, tx, catalog.heap_group(table.name)?)?
+                for item in table_indexes(mut e, tx, table)? { clear_index(mut e, tx, table, item)? }
+            }
+        }
+    } catch {
+        catalog.Error.Invalid | catalog.Error.Corrupt | Diagnostic { .. } => fail branches.Error.Corrupt,
+        _ => ?,
+    }
+    e.end_statement(tx)?
+}

@@ -1,0 +1,94 @@
+namespace executor
+
+priv fn uuid_text(raw: str, position: i32) -> str fails { Diagnostic } {
+    let start = if raw.starts_with("{") { 1u64 } else { 0u64 }
+    if start == 1 && !raw.ends_with("}") { fail Diagnostic { code: "22P02", position } }
+    let at = start
+    let digits: Vec<u8> = []
+    for i in 0..32 {
+        if i == 8 || i == 12 || i == 16 || i == 20 { digits.push('-') }
+        if i > 0 && i%4 == 0 && at < raw.len() && raw.byte(at) == '-' { at += 1 }
+        if at >= raw.len() || std.enc.hex_nibble(raw.byte(at)).is_none() { fail Diagnostic { code: "22P02", position } }
+        digits.push(raw.byte(at))
+        at += 1
+    }
+    if at + start != raw.len() { fail Diagnostic { code: "22P02", position } }
+    std.text.ascii_lower_str(std.text.from_utf8(digits) ?? fail Diagnostic { code: "22P02", position })
+}
+
+priv fn unpad(text: str) -> str {
+    let n = text.len()
+    while n > 0 && text.byte(n-1) == ' ' { n -= 1 }
+    text[..n].clone()
+}
+
+// Explicit casts truncate by characters. Assignment to a column has
+// separate overflow rules and is checked in bounded().
+priv fn character_cast(text: str, modifier: i64, pad: bool) -> str {
+    if modifier < 4 { return text.clone() }
+    let n = (modifier - 4).to_u64()
+    let count = 0u64
+    let bytes: Vec<u8> = []
+    for byte in std.bytes.of_str(text) {
+        if (byte & 192) != 128 {
+            if count == n { break }
+            count += 1
+        }
+        bytes.push(byte)
+    }
+    while pad && count < n { bytes.push(' '); count += 1 }
+    std.text.from_utf8(bytes) ?? ""
+}
+
+// Apply the type modifier of an explicit cast to one array element.
+priv fn cast_modifier(oid: u64, text: str, modifier: i64, zone: str) -> str fails { Diagnostic } {
+    if oid == 1700 { return decimal_cast(text, modifier, 0)? }
+    if temporal_type(oid) { return round_text(text, oid, modifier, zone)? }
+    character_cast(text, modifier, oid == 1042)
+}
+
+priv fn char_modifier(ty: std.json.Value) -> i64 fails { NotFound, Diagnostic } {
+    let .Ok(items) = try ty.get("typmods") else { return -1 }
+    if items.len() != 1 { fail NotFound {} }
+    let n = catalog_literal(items.at(0)?.get("A_Const")?)?
+    if n.field.oid != 23 { fail NotFound {} }
+    let size = std.num.parse_i64(n.value ?? fail NotFound {}) ?? fail NotFound {}
+    if size < 1 || size > 10485760 { fail Diagnostic { code: "22023", position: parser.value_location(ty) } }
+    size + 4
+}
+
+priv fn text_function(data: CatalogData, columns: [CatalogColumn], call: std.json.Value, name: str)
+    -> Scalar fails { NotFound, Diagnostic } {
+    let hex = name == "encode" || name == "decode"
+    let args = catalog_arguments(call, name, if hex { 2 } else { 1 })?
+    let arg = catalog_expr(data, columns, args.at(0)?)?
+    let input = arg.field.oid
+    if name == "encode" {
+        if input != 17 && input != 705 { fail NotFound {} }
+        arg = catalog_coerce(move arg, 17)?
+    } else if input != 25 && input != 1042 && input != 1043 && input != 705 && (input != 17 || hex) { fail NotFound {} }
+    let result = scalar(name, if name == "encode" { 25 } else if name == "decode" { 17 } else { 23 })
+    result.op = .Call(name.clone())
+    result.args.push(move arg)
+    if hex { result.args.push(catalog_coerce(catalog_expr(data, columns, args.at(1)?)?, 25)?) }
+    result
+}
+
+// Bind all field comparisons first. Equality combines fields using AND;
+// ordering stops at the first unequal pair, including a NULL comparison.
+priv fn row_comparison(data: CatalogData, columns: [CatalogColumn], left: std.json.Value, right: std.json.Value,
+    name: str, position: i32) -> Scalar fails { NotFound, Diagnostic } {
+    let a = left.get("args")?
+    let b = right.get("args")?
+    if a.len() != b.len() { fail Diagnostic { code: "42601", position } }
+    let result = scalar("?column?", 16)
+    result.op = match name {
+        "=" => .And, "<>" => .Or, "<" | ">" | "<=" | ">=" => .RowOrder(name.clone()), _ => fail NotFound {},
+    }
+    for i in 0..a.len() {
+        let x = catalog_expr(data, columns, a.at(i)?)?
+        let y = catalog_expr(data, columns, b.at(i)?)?
+        result.args.push(catalog_compare(move x, move y, name, position, data.time_zone)?)
+    }
+    result
+}

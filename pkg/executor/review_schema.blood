@@ -1,0 +1,305 @@
+namespace executor
+
+// All relation names share the target namespace. Allocate new OIDs from
+// its next position, including when the source allocated the same number
+// for a different object. Staging never advances the real counter.
+priv struct RelationPlan { branch: u64, high: u64, names: Set<str> }
+
+priv fn oid_bytes(oid: u32) -> Vec<u8> {
+    let data: Vec<u8> = []
+    data.push_u32_be(oid)
+    data
+}
+
+priv fn next_oid(mut p: Proposal, mut plan: RelationPlan) -> u32 {
+    if plan.high >= 4294967296u64 - 16384 { block_review(mut p, "identifier_exhausted"); return 16384 }
+    plan.high += 1
+    (plan.high - 1 + 16384).to_u32()
+}
+
+priv fn define(mut p: Proposal, mut plan: RelationPlan, table: str, name: str, bytes: Vec<u8>)
+    -> Identity fails { catalog.Error } {
+    if !plan.names.insert(name.clone()) {
+        block_review(mut p, "relation_conflict")
+        p.conflicts.push(.{ reason: "relation_conflict", kind: "name", table: display_name(table), relation: .Some(display_name(name)) })
+        return .{ branch: plan.branch, oid: 0 }
+    }
+    let id = Identity { branch: plan.branch, oid: next_oid(mut p, mut plan) }
+    p.edits.push(.{ key: catalog.relation_oid(name)?, value: .Some(oid_bytes(id.oid)) })
+    p.edits.push(.{ key: catalog.table_key(name)?, value: .Some(bytes.clone()) })
+    id
+}
+
+// Constraint OIDs belong to one branch. Compare definitions without them.
+priv fn plain_table(table: catalog.Table) -> catalog.Table {
+    let result = table.clone()
+    for i in 0..result.columns.len() {
+        result.columns[i].not_null_oid = 0
+        result.columns[i].primary_oid = 0
+    }
+    for i in 0..result.checks.len() { result.checks[i].oid = 0 }
+    if table.reference is .Some(fk) {
+        let copy = fk.clone()
+        copy.oid = 0
+        result.reference = .Some(move copy)
+    }
+    result
+}
+
+priv fn same_table(a: catalog.Table, b: catalog.Table) -> bool { plain_table(a) == plain_table(b) }
+
+priv fn same_index(a: catalog.Index, b: catalog.Index) -> bool {
+    let left = a.clone()
+    let right = b.clone()
+    // Keep the distinction between a constraint and a standalone index.
+    if (left.constraint_oid == 0) != (right.constraint_oid == 0) { return false }
+    left.constraint_oid = 0
+    right.constraint_oid = 0
+    left == right
+}
+
+// Keep the target's OID for a constraint it already has.
+priv fn adopt_table(mut p: Proposal, mut plan: RelationPlan, source: catalog.Table, dest: Option<catalog.Table>) -> catalog.Table {
+    let result = source.clone()
+    let current = dest.clone() ?? catalog.Table { name: source.name.clone(), columns: [], indexes: [] }
+    for i in 0..result.columns.len() {
+        let known = i < current.columns.len()
+        if result.columns[i].required && result.columns[i].not_null_oid != 0 {
+            result.columns[i].not_null_oid = if known && current.columns[i].required { current.columns[i].not_null_oid } else { next_oid(mut p, mut plan) }
+        }
+        if result.columns[i].primary && result.columns[i].primary_oid != 0 {
+            result.columns[i].primary_oid = if known && current.columns[i].primary { current.columns[i].primary_oid } else { next_oid(mut p, mut plan) }
+        }
+    }
+    for i in 0..result.checks.len() {
+        result.checks[i].oid = for item in current.checks { if item.name == result.checks[i].name { break item.oid } }
+            else { next_oid(mut p, mut plan) }
+    }
+    if source.reference is .Some(fk) {
+        let copy = fk.clone()
+        let known: Option<u32> = if current.reference is .Some(old) { .Some(old.oid) } else { .None }
+        copy.oid = if known is .Some(oid) { oid } else { next_oid(mut p, mut plan) }
+        result.reference = .Some(move copy)
+    }
+    result
+}
+
+// Existing columns must keep their stored form and an appended one must
+// have a value for every row that only the target contains.
+priv fn incompatible(old: catalog.Table, source: catalog.Table) -> Option<str> {
+    let unsupported: Option<str> = .Some("unsupported_schema")
+    if old.name != source.name || old.view != source.view || old.slots != source.slots || old.dropped != source.dropped ||
+        old.primary_tail != source.primary_tail || source.columns.len() < old.columns.len() { return unsupported }
+    for i in 0..old.columns.len() {
+        let a = old.columns[i]
+        let b = source.columns[i]
+        if a.name != b.name || a.kind != b.kind || a.numeric != b.numeric || a.stored_oid != b.stored_oid || a.precision != b.precision || a.collation != b.collation || a.primary != b.primary || a.serial != b.serial ||
+            a.is_name != b.is_name || a.generated != b.generated || a.identity != b.identity { return unsupported }
+    }
+    if old.reference.is_some() && plain_table(old).reference != plain_table(source).reference { return unsupported }
+    for i in old.columns.len()..source.columns.len() {
+        let field = source.columns[i]
+        if field.primary || (field.required && field.default_expr.is_empty()) { return .Some("schema_dependency") }
+        if field.serial || !field.identity.is_empty() || !field.generated.is_empty() { return unsupported }
+    }
+    .None
+}
+
+priv fn column_default(field: catalog.Field) -> keys.Value fails { catalog.Error } {
+    let .Ok(value) = try default_value(field) else { fail catalog.Error.Invalid }
+    value
+}
+
+// ADD COLUMN stores the default in every existing row.
+priv fn conform(rows: Vec<Vec<keys.Value>>, table: catalog.Table) -> Vec<Vec<keys.Value>> fails { catalog.Error } {
+    let result: Vec<Vec<keys.Value>> = []
+    for row in rows { result.push(widen(row, table)?) }
+    result
+}
+
+priv fn widen(row: Vec<keys.Value>, table: catalog.Table) -> Vec<keys.Value> fails { catalog.Error } {
+    let values = row.clone()
+    if values.is_empty() { return values }
+    for i in row.len()..table.columns.len() { values.push(column_default(table.columns[i])?) }
+    values
+}
+
+priv fn link_parent(mut p: Proposal, table: catalog.Table) fails { catalog.Error } {
+    let .Some(fk) = table.reference else { return }
+    p.edits.push(.{ key: catalog.referenced(fk.parent)?, value: .Some([]) })
+    require_lock(mut p, table.name, .TableShareRowExclusive)
+    require_lock(mut p, fk.parent, .TableShareRowExclusive)
+}
+
+priv fn defines(image: Image, index: catalog.Index) -> bool {
+    for item in image.indexes { if same_index(item.index, index) { return true } }
+    false
+}
+
+priv fn index_tag(index: catalog.Index) -> str {
+    if index.constraint_oid != 0 { "add_unique" } else if index.unique { "create_unique_index" } else { "create_index" }
+}
+
+priv fn add_secondary(mut p: Proposal, mut plan: RelationPlan, mut dest: Image, source: Secondary)
+    fails { catalog.Error } {
+    let name = dest.table.name.clone()
+    let index = source.index.clone()
+    let id = define(mut p, mut plan, name, index.name, [])?
+    if index.constraint_oid != 0 { index.constraint_oid = next_oid(mut p, mut plan) }
+    p.relations.push(catalog.relation_oid(index.name)?)
+    let data: Vec<u8> = []
+    catalog.put_index(mut data, index)
+    p.edits.push(.{ key: catalog.definition(name, index.name)?, value: .Some(data) })
+    p.cost.write_bytes += index_record(id, index.name, dest.id, index.column, false, index.unique, index.pattern).len()
+    require_lock(mut p, name, .TableShare)
+    p.effects.push(array([string_value(index_tag(index)), string_value(display_name(name)), string_value(local_name(index.name)),
+        string_value(dest.table.columns[index.column].name)]))
+    dest.indexes.push(.{ id, created: source.created, index })
+}
+
+priv fn merge_indexes(mut p: Proposal, mut plan: RelationPlan, old: Image, source: Image, mut dest: Image)
+    fails { catalog.Error } {
+    for before in old.indexes {
+        if defines(source, before.index) { continue }
+        // Never drop an index that the target created on its own.
+        let at = for i in 0..dest.indexes.len() {
+            if dest.indexes[i].created == before.created && same_index(dest.indexes[i].index, before.index) { break i }
+        } else { continue }
+        let idx = before.index
+        let name = dest.table.name.clone()
+        for key in [catalog.definition(name, idx.name)?, catalog.table_key(idx.name)?, catalog.relation_oid(idx.name)?] {
+            p.edits.push(.{ key: key.clone(), value: .None })
+        }
+        p.cost.write_bytes += catalog_key(dest.indexes[at].id, idx.name).len()
+        let _ = dest.indexes.try_remove(at)
+        let _ = plan.names.remove(idx.name)
+        require_lock(mut p, name, .TableAccessExclusive)
+        p.effects.push(array([string_value("drop_index"), string_value(display_name(name)), string_value(local_name(idx.name)),
+            string_value(dest.table.columns[idx.column].name)]))
+    }
+    for after in source.indexes {
+        if defines(old, after.index) { continue }
+        // Postings derive from the definition and the merged rows alone.
+        if !defines(dest, after.index) { add_secondary(mut p, mut plan, mut dest, after)? }
+    }
+}
+
+priv fn add_relation(mut p: Proposal, mut plan: RelationPlan, source: Image, mut target: Vec<Image>)
+    fails { catalog.Error } {
+    let table = adopt_table(mut p, mut plan, source.table, .None)
+    let label = string_value(display_name(table.name))
+    let positions = catalog.primary_columns(table)?
+    if !table.view.is_empty() {
+        let id = define(mut p, mut plan, table.name, table.name, catalog.encode(table)?)?
+        p.relations.push(catalog.relation_oid(table.name)?)
+        p.cost.write_bytes += table_record(id, table)?.len()
+        p.effects.push(array([string_value("create_view"), move label, string_value(display_name(table.view))]))
+        require_lock(mut p, table.name, .TableAccessExclusive)
+        let view = Image { storage: table.name.clone(), table, id, created: source.created, primary: .None, rows: [], indexes: [] }
+        record_schema(mut p, .None, view)?
+        record_constraints(mut p, [], view)?
+        target.push(move view)
+        return
+    }
+    if positions.is_empty() { block_review(mut p, "unsupported_key"); return }
+    let columns: Vec<std.json.Value> = []
+    for field in table.columns { columns.push(column_value(field, .None, .None)?) }
+    let id = define(mut p, mut plan, table.name, table.name, catalog.encode(table)?)?
+    let name = primary_index(source)
+    let index = define(mut p, mut plan, table.name, name, [])?
+    p.edits.push(.{ key: catalog.primary_name(table.name)?, value: .Some(std.bytes.of_str(name)) })
+    p.cost.write_bytes += table_record(id, table)?.len() + index_record(index, name, id, positions[0], true).len()
+    p.effects.push(array([string_value("create_table"), move label, array(move columns), string_value(local_name(name))]))
+    require_lock(mut p, table.name, .TableAccessExclusive)
+    link_parent(mut p, table)?
+    p.relations.push(catalog.relation_oid(table.name)?)
+    let dest = Image { storage: table.name.clone(), table: table.clone(), id, created: source.created, primary: source.primary.clone(), rows: [], indexes: [] }
+    for item in source.indexes { add_secondary(mut p, mut plan, mut dest, item)? }
+    for row in source.rows { merge_row(mut p, mut dest, table, .Insert(row.clone()))? }
+    record_schema(mut p, .None, dest)?
+    record_constraints(mut p, [], dest)?
+    target.push(move dest)
+}
+
+priv fn catalog_group(db: branches.Database, reader: u64, group: keys.Group) -> Vec<types.Change> fails { branches.Error } {
+    db.scan(reader, group.lower, group.upper)?
+}
+
+priv fn named_domain(bytes: Vec<u8>) -> Domain fails { catalog.Error } {
+    let .Ok(raw) = try std.text.from_utf8(bytes) else { fail .Corrupt }
+    let .Ok(domain) = try std.json.decode<Domain>(raw) else { fail .Corrupt }
+    domain
+}
+
+priv fn domain_text(domain: Domain) -> str {
+    let copy = domain.clone()
+    copy.oid = 0
+    std.json.encode(copy)
+}
+
+priv fn authorization_text(db: branches.Database, reader: u64) -> str fails { branches.Error, catalog.Error } {
+    std.json.encode(catalog.authorization(db.get(reader, catalog.authorization_key())?)?)
+}
+
+// Schemas are append-only. A changed domain, role, privilege or policy has
+// no target-side merge rule, so it blocks instead of being left out.
+priv fn merge_catalog(mut p: Proposal, mut plan: RelationPlan, db: branches.Database, base: u64, source: u64, target: u64, tables: [Image])
+    fails { branches.Error, catalog.Error } {
+    for entry in catalog_group(db, source, catalog.schemas())? {
+        if db.get(target, entry.key)?.is_some() { continue }
+        let .Some(value) = entry.value else { fail catalog.Error.Corrupt }
+        let (name, _) = catalog.schema_entry(entry.key, value)?
+        // Never restore a schema that only the target removed or renamed.
+        if db.get(base, entry.key)? == .Some(value.clone()) {
+            for item in catalog_group(db, source, catalog.tables())? {
+                let .Some(data) = item.value else { fail catalog.Error.Corrupt }
+                if !data.is_empty() && db.get(base, item.key)?.is_none() && schema_of(catalog.decode(data)?.name) == name { block_review(mut p, "unsupported_schema") }
+            }
+            continue
+        }
+        let oid = next_oid(mut p, mut plan)
+        p.edits.push(.{ key: entry.key.clone(), value: .Some(oid_bytes(oid)) })
+        p.cost.write_bytes += catalog_key(.{ branch: plan.branch, oid }, name).len()
+        p.effects.push(array([string_value("create_schema"), string_value(name)]))
+    }
+    for entry in catalog_group(db, base, catalog.schemas())? {
+        if db.get(source, entry.key)? != entry.value && db.get(target, entry.key)? == entry.value { block_review(mut p, "unsupported_schema") }
+    }
+    for entry in catalog_group(db, source, catalog.domains())? {
+        let .Some(value) = entry.value else { fail catalog.Error.Corrupt }
+        let domain = named_domain(value)?
+        let wanted = domain_text(domain)
+        if db.get(base, entry.key)? is .Some(old) && domain_text(named_domain(old)?) == wanted { continue }
+        let label = relation_name(domain.schema, domain.name)
+        if db.get(target, entry.key)? is .Some(current) {
+            if domain_text(named_domain(current)?) != wanted { block_relation(mut p, "relation_conflict", label, .None, .None) }
+            continue
+        }
+        if find_table(tables, label).is_some() { block_relation(mut p, "relation_conflict", label, .None, .None); continue }
+        // Keep the array type, domain and rule OIDs consecutive.
+        let _ = next_oid(mut p, mut plan)
+        domain.oid = next_oid(mut p, mut plan)
+        for _ in domain.rules { let _ = next_oid(mut p, mut plan) }
+        let data = std.bytes.of_str(std.json.encode(domain))
+        p.cost.write_bytes += catalog_key(.{ branch: plan.branch, oid: domain.oid }, label).len() + data.len()
+        p.edits.push(.{ key: entry.key.clone(), value: .Some(data) })
+        p.effects.push(array([string_value("create_domain"), string_value(display_name(label))]))
+    }
+    for entry in catalog_group(db, base, catalog.domains())? {
+        if db.get(source, entry.key)?.is_none() && db.get(target, entry.key)?.is_some() { block_review(mut p, "unsupported_schema") }
+    }
+    // No column owns these sequences, so their values cannot be traced to
+    // rows. Never copy a position or guess which production values it avoids.
+    let common = view_sequences(db, base)?
+    let proposed = view_sequences(db, source)?
+    let current = view_sequences(db, target)?
+    for (name, _) in current { plan.names.insert(name.clone()) }
+    for (name, seq) in proposed {
+        if find_sequence(common, name) != .Some(seq) && find_sequence(current, name) != .Some(seq) { block_relation(mut p, "unsupported_sequence", name, .None, .None) }
+    }
+    for (name, _) in common {
+        if find_sequence(proposed, name).is_none() && find_sequence(current, name).is_some() { block_relation(mut p, "unsupported_sequence", name, .None, .None) }
+    }
+    let wanted = authorization_text(db, source)?
+    if wanted != authorization_text(db, base)? && wanted != authorization_text(db, target)? { block_review(mut p, "unsupported_authorization") }
+}

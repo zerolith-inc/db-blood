@@ -1,0 +1,167 @@
+namespace executor
+
+// Both decoders keep every dimension and lower bound, so that a stored
+// array reads back exactly as PostgreSQL would return it.
+priv fn array_input_item(element: u64, bytes: [u8], format: u16, zone: str) -> str fails { Diagnostic } {
+    let value = decode_input(element.to_u32(), .{ bytes: .Some(bytes.to_vec()), format }, zone)?
+    array_item(scalar_row([value])[0])
+}
+
+priv fn array_binary(element: u64, bytes: [u8], zone: str) -> str fails { Diagnostic } {
+    let r = std.bytes.Reader.new(bytes)
+    let short = Diagnostic { code: "08P01" }
+    let dimensions = (r.u32_be() ?? fail short).to_i32()
+    let flags = r.u32_be() ?? fail short
+    let oid = r.u32_be() ?? fail short
+    if dimensions < 0 { fail Diagnostic { code: "22P03" } }
+    if dimensions > 6 { fail Diagnostic { code: "54000" } }
+    if flags > 1 { fail Diagnostic { code: "22P03" } }
+    if oid.to_u64() != element { fail Diagnostic { code: "42804" } }
+    let array = ArrayValue {}
+    let count = if dimensions == 0 { 0u64 } else { 1u64 }
+    for _ in 0..dimensions {
+        let length = (r.u32_be() ?? fail short).to_u64()
+        let lower = (r.u32_be() ?? fail short).to_i32().to_i64()
+        if length > 0 && (count > MAX_CELLS / length || !valid_bound(lower, length)) { fail Diagnostic { code: "54000" } }
+        count *= length
+        array.bounds.push((lower, length))
+    }
+    for _ in 0..count {
+        let length = r.u32_be() ?? fail short
+        if length == 0xffff_ffff { array.cells.push("n"); continue }
+        let cell = r.take(length.to_u64()) ?? fail short
+        array.cells.push(array_input_item(element, cell, 1, zone)?)
+    }
+    if !r.is_empty() { fail Diagnostic { code: "22P03" } }
+    array_pack(move array)
+}
+
+// An explicit bound is "[upper]" or "[lower:upper]", once per dimension.
+priv fn array_bounds(body: [u8], mut at: u64) -> Vec<(i64, u64)> fails { Diagnostic } {
+    let result: Vec<(i64, u64)> = []
+    let malformed = Diagnostic { code: "22P02" }
+    loop {
+        while at < body.len() && std.bytes.is_space(body[at]) { at += 1 }
+        if at == body.len() || body[at] != '[' { break }
+        if result.len() == 6 { fail Diagnostic { code: "54000" } }
+        let numbers: Vec<i64> = []
+        while body[at] != ']' {
+            at += 1
+            let start = at
+            while at < body.len() && body[at] != ':' && body[at] != ']' { at += 1 }
+            if at == body.len() || numbers.len() == 2 || (body[at] == ':' && !numbers.is_empty()) { fail malformed }
+            let text = std.text.from_utf8_slice(body[start..at]) ?? fail malformed
+            numbers.push(match try parser.parse_integer(text, std.i32.MIN.to_i64()) {
+                .Ok(n) => n, .Err(.Range) => fail Diagnostic { code: "54000" }, _ => fail malformed,
+            })
+        }
+        at += 1
+        let lower = if numbers.len() == 2 { numbers[0] } else { 1i64 }
+        let upper = numbers[numbers.len()-1]
+        if upper < lower { fail Diagnostic { code: "2202E" } }
+        let length = (upper - lower + 1).to_u64()
+        if !valid_bound(lower, length) { fail Diagnostic { code: "54000" } }
+        result.push((lower, length))
+    }
+    if !result.is_empty() {
+        if at == body.len() || body[at] != '=' { fail malformed }
+        at += 1
+        while at < body.len() && std.bytes.is_space(body[at]) { at += 1 }
+    }
+    result
+}
+
+priv fn array_literal(element: u64, raw: str, zone: str, position: i32) -> str fails { Diagnostic } {
+    match try array_text(element, std.bytes.of_str(raw), zone) {
+        .Ok(text) => text,
+        .Err(error) => fail Diagnostic { code: error.code, position },
+    }
+}
+
+// PostgreSQL array_in. The first element fixes the number of dimensions,
+// and every sub-array of one dimension has the same length.
+priv fn array_text(element: u64, body: [u8], zone: str = "UTC") -> str fails { Diagnostic } {
+    let malformed = Diagnostic { code: "22P02" }
+    let at = 0u64
+    let array = ArrayValue { bounds: array_bounds(body, mut at)? }
+    let explicit = !array.bounds.is_empty()
+    let lengths: Vec<Option<u64>> = []
+    for (_, length) in array.bounds { lengths.push(.Some(length)) }
+    let counts = Vec.filled(6, 0u64)
+    let depth = 0u64
+    let frozen = explicit
+    let separated = true
+    if at == body.len() || body[at] != '{' { fail malformed }
+    loop {
+        while at < body.len() && std.bytes.is_space(body[at]) { at += 1 }
+        if at == body.len() { fail malformed }
+        let byte = body[at]
+        if byte == '{' {
+            if !separated { fail malformed }
+            if depth == 6 { fail Diagnostic { code: "54000" } }
+            counts[depth] = 0
+            depth += 1
+            if depth > lengths.len() {
+                if frozen { fail malformed }
+                lengths.push(.None)
+            }
+            at += 1
+            continue
+        }
+        if byte == '}' {
+            if counts[depth-1] > 0 && separated { fail malformed }
+            depth -= 1
+            if (lengths[depth] ?? counts[depth]) != counts[depth] { fail malformed }
+            lengths[depth] = .Some(counts[depth])
+            at += 1
+            separated = false
+            if depth == 0 { break }
+            counts[depth-1] += 1
+            continue
+        }
+        if byte == ',' {
+            if separated { fail malformed }
+            separated = true
+            at += 1
+            continue
+        }
+        if !separated || depth != lengths.len() { fail malformed }
+        frozen = true
+        separated = false
+        counts[depth-1] += 1
+        array.cells.push(array_element_text(element, body, mut at, zone)?)
+        if array.cells.len() > MAX_CELLS { fail Diagnostic { code: "54000" } }
+    }
+    while at < body.len() && std.bytes.is_space(body[at]) { at += 1 }
+    if at != body.len() { fail malformed }
+    if !explicit { for length in lengths { array.bounds.push((1, length ?? 0)) } }
+    array_pack(move array)
+}
+
+priv fn array_element_text(element: u64, body: [u8], mut at: u64, zone: str) -> str fails { Diagnostic } {
+    let malformed = Diagnostic { code: "22P02" }
+    let quoted = body[at] == '"'
+    let escaped = false
+    if quoted { at += 1 }
+    let part: Vec<u8> = []
+    // Trailing spaces of an unquoted element do not count unless escaped.
+    let keep = 0u64
+    loop {
+        if at == body.len() { fail malformed }
+        let byte = body[at]
+        if quoted && byte == '"' { at += 1; break }
+        if !quoted && (byte == ',' || byte == '}') { break }
+        if !quoted && (byte == '{' || byte == '"') { fail malformed }
+        if byte == '\\' {
+            at += 1
+            escaped = true
+            if at == body.len() { fail malformed }
+        }
+        part.push(body[at])
+        if quoted || byte == '\\' || !std.bytes.is_space(byte) { keep = part.len() }
+        at += 1
+    }
+    let item = part[..keep]
+    if !quoted && !escaped && std.text.eq_ignore_ascii_case(std.text.from_utf8_slice(item) ?? fail Diagnostic { code: "22021" }, "NULL") { return "n" }
+    array_input_item(element, item, 0, zone)?
+}

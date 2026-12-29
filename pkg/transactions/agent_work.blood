@@ -1,0 +1,106 @@
+namespace transactions
+
+pub fn Engine.decision(e: Engine, id: u64) -> Option<branches.WorkDecision> { e.db.decision(id) }
+
+pub fn Engine.policy(e: Engine, principal: str) -> Option<(u64, branches.WorkDecision)> {
+    e.db.latest_decision("budget", principal)
+}
+
+pub fn Engine.masked(e: Engine, branch: u64) -> bool { e.db.masked(branch) }
+
+pub fn Engine.review_open(e: Engine, id: u64, now: u64) -> bool { e.db.review_open(id, now) }
+
+pub fn Engine.review_state(e: Engine, id: u64) -> str { e.db.review_state(id) }
+
+pub fn Engine.reached(e: Engine, deadline: u64, now: u64) -> bool { e.db.reached(deadline, now) }
+
+pub fn Engine.account(mut e: Engine, principal: str) -> Option<WorkId> fails { branches.Error } {
+    for i in 0..e.accounts.len() {
+        if e.accounts[i].principal == principal { return .Some(.{ instance: e.instance, slot: i }) }
+    }
+    let .Some((_, w)) = e.policy(principal) else { return .None }
+    let .Ok(id) = try e.set_work_budget(principal, .{ rows: w.row_limit, write_bytes: w.byte_limit }) else { fail .Corrupt }
+    .Some(id)
+}
+
+pub fn Engine.usage(mut e: Engine, principal: str) -> WorkUsage fails { branches.Error } {
+    if e.account(principal)? is .Some(id) { return e.accounts[id.slot].usage }
+    .{ limits: .{} }
+}
+
+pub fn Engine.identify(mut e: Engine, tx: u64, principal: str) fails { Error } {
+    let i = index(e, tx)?
+    e.active[i].principal = .Some(principal.clone())
+}
+
+pub fn Engine.can_limit(mut e: Engine, w: branches.WorkDecision) -> bool fails { branches.Error } {
+    for tx in e.active {
+        if tx.principal == .Some(w.name.clone()) && tx.account.is_none() &&
+            (tx.executing || !tx.edits.is_empty() || !tx.ranges.is_empty()) { return false }
+    }
+    fits(.{ rows: w.row_limit, write_bytes: w.byte_limit }, e.usage(w.name)?, .{}) &&
+        e.elapsed(w.name) <= (w.time_limit ?? std.u64.MAX)
+}
+
+// Management runs synchronously on the database owner. Reject a busy
+// destination rather than bypassing SQL row locks or outstanding ranges.
+pub fn Engine.can_publish(mut e: Engine, principal: str, w: branches.WorkDecision) -> bool fails { branches.Error } {
+    for tx in e.active {
+        if tx.branch == w.target && (!tx.edits.is_empty() || !tx.ranges.is_empty() || tx.executing) { return false }
+    }
+    let usage = e.usage(principal)?
+    fits(usage.limits, usage, .{ rows: w.rows, write_bytes: w.write_bytes })
+}
+
+pub fn Engine.record_work(mut e: Engine, now: u64, actor: branches.Actor, id: str, w: branches.WorkDecision,
+    changes: Vec<types.Change> = [], parent: Option<u64> = .None) -> branches.Receipt
+    needs { std.sys.Fs, commit.Events } fails { branches.Error, commit.Error, std.sys.IoError } {
+    let account = e.account(actor.principal)?
+    let recorded = e.db.record_work(now, actor, id, w, changes, parent)?
+    if w.status < 400 && w.kind == "budget" {
+        let .Ok(bound) = try e.set_work_budget(w.name, .{ rows: w.row_limit, write_bytes: w.byte_limit }) else { fail branches.Error.Corrupt }
+        for i in 0..e.active.len() {
+            if e.active[i].principal == .Some(w.name.clone()) { e.active[i].account = .Some(bound.slot) }
+        }
+    }
+    if w.kind == "approve" && w.status == 200 && account is .Some(work) {
+        e.accounts[work.slot].usage.spent.rows += w.rows
+        e.accounts[work.slot].usage.spent.write_bytes += w.write_bytes
+    }
+    recorded
+}
+
+pub fn Engine.track(mut e: Engine, tx: u64, key: str) fails { Error } {
+    let i = require_state(e, tx, false)?
+    if e.active[i].tracking.is_some() { fail Error.Invalid }
+    e.active[i].tracking = .Some(key.clone())
+}
+
+pub fn Engine.aborting(mut e: Engine, now: u64, tx: u64, actor: branches.Actor)
+    needs { std.sys.Fs, commit.Events } fails { branches.Error, commit.Error, std.sys.IoError, Error } {
+    let i = index(e, tx)?
+    let .Some(key) = e.active[i].tracking else { return }
+    let w = branches.WorkDecision { kind: "aborted", target: e.active[i].branch, name: key.clone() }
+    let _ = e.db.record_work(now, actor, "\0work:$key", w, [])?
+}
+
+pub fn Engine.sql_outcome(mut e: Engine, now: u64, key: str) -> (str, Option<u64>)
+    needs { std.sys.Fs, commit.Events } fails { branches.Error } {
+    let _ = e.version_at(now)?
+    for tx in e.active {
+        if tx.tracking == .Some(key.clone()) { return ("pending", .None) }
+    }
+    for kind in ["commit", "readonly", "aborted"] {
+        if e.db.latest_decision(kind, key) is .Some((version, _)) {
+            if kind == "aborted" { return ("aborted", .None) }
+            return ("committed", .Some(version))
+        }
+    }
+    ("unknown", .None)
+}
+
+pub fn Engine.retention(mut e: Engine, now: u64) -> branches.Retention
+    needs { std.sys.Fs, commit.Events } fails { branches.Error } {
+    e.db.observe(now)?
+    e.db.retention(now)?
+}

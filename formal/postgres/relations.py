@@ -1,8 +1,18 @@
-"""Freeze implicit pg_catalog precedence from the pinned default catalog."""
+"""Freeze implicit pg_catalog precedence and exposed column names on PostgreSQL 18.7."""
 from pathlib import Path
 import sys
 
 import psycopg
+
+
+# Names exposed by the local virtual catalog. Preserve PostgreSQL order for
+# star expansion checks, even when a relation has no rows.
+SYSTEM = """pg_class pg_attribute pg_type pg_index pg_namespace pg_am pg_attrdef
+pg_constraint pg_opclass pg_collation pg_range pg_description pg_inherits pg_sequence
+pg_enum pg_policy pg_statistic_ext pg_publication pg_publication_namespace pg_publication_rel""".split()
+VIEWS = ["tables", "columns"]
+# Relations with column lists that the catalog snapshot does not enumerate.
+DESCRIBED = ["pg_database", "pg_extension"]
 
 
 def generate():
@@ -14,6 +24,15 @@ def generate():
             FROM pg_class WHERE relnamespace = 'pg_catalog'::regnamespace
             ORDER BY relname COLLATE "C"
         """).fetchall()
+        columns = dict(conn.execute("""
+            SELECT c.relname, array_agg(a.attname ORDER BY a.attnum)
+            FROM pg_class c JOIN pg_attribute a ON a.attrelid=c.oid
+            WHERE a.attnum > 0 AND NOT a.attisdropped AND
+              ((c.relnamespace='pg_catalog'::regnamespace AND c.relname=ANY(%s)) OR
+               (c.relnamespace='information_schema'::regnamespace AND c.relname=ANY(%s)))
+            GROUP BY c.relname
+        """, (SYSTEM + DESCRIBED, VIEWS)))
+        assert columns.keys() == set(SYSTEM + VIEWS + DESCRIBED)
     if len(rows) != 268 or any(not name.startswith("pg_") for name, *_ in rows):
         raise AssertionError("unexpected PostgreSQL system relation set")
     groups = {"Index": [], "ReadOnlyView": [], "Other": []}
@@ -35,6 +54,21 @@ pub fn system_relation(name: str) -> Option<SystemRelation> {
         yield f"    ] {{ if item == name {{ return .Some(.{category}) }} }}"
     yield "    .None\n}"
 
+    yield "\npub fn system_tables() -> Vec<str> {"
+    yield "    ["
+    for i in range(0, len(SYSTEM), 4):
+        yield "        " + ", ".join(f'"{n}"' for n in SYSTEM[i:i+4]) + ","
+    yield "    ]\n}"
+    yield "\npub fn system_columns(name: str) -> Vec<str> {"
+    yield "    match name {"
+    for name in SYSTEM + DESCRIBED + VIEWS:
+        yield f'        "{name}" => ['
+        fields = columns[name]
+        for i in range(0, len(fields), 5):
+            yield "            " + ", ".join(f'"{n}"' for n in fields[i:i+5]) + ","
+        yield "        ],"
+    yield "        _ => [],\n    }\n}"
+
 
 if __name__ == "__main__":
     target = Path("pkg/catalog/system.blood")
@@ -44,4 +78,4 @@ if __name__ == "__main__":
     elif target.read_text() != expected:
         raise AssertionError(f"{target} differs from pg_catalog")
     else:
-        print("PostgreSQL 18.7: matched all 268 implicit catalog relation names.")
+        print(f"PostgreSQL 18.7: matched 268 implicit names and {len(SYSTEM + DESCRIBED + VIEWS)} column lists.")

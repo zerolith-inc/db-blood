@@ -82,10 +82,23 @@ ael.Operation(ref.component("control"), "inspect") {
 
 impl.Bind(ref.invariant("scope_binding")) {
     verified_by = [
+        impl.file("formal/ha_server.py", purpose = "Admit one branch credential to its branch over SQL and restricted management before and after promotion and after S3 restore. Refuse main, every administrator agent route, a revoked credential and the reused name of a retired branch. Refuse logins and management without a majority."),
+        impl.file("pkg/branches/grant_tests.blood", purpose = "Check grant and credential decisions before and after revocation, resource reuse, checkpoint and clock rollback. Verify the SQL role bounds the grant and the earliest deadline wins."),
+        impl.file("formal/local_workspace.py", purpose = "Use the private local operator socket and SCRAM SQL sessions to check explicit database scope, branch name and ID admission, stale sessions, main protection, expiry before commit and exactly one automatic retirement before the next independent edit. Reject ordinary startup on the cancellation reserve with 53300 across target spellings. On shutdown preserve a replacement file or socket. After restart check the secondary index in both parent and child. As two restricted management principals compare hidden with absent identities across lists, history, views, diffs, outcomes and mutations, then revoke or expire their credentials."),
+        impl.file("formal/tls_process.py", purpose = "Manage one branch over HTTPS as a restricted principal through an independent client and the release CLI. Require a bearer credential on every remote request, even for operator routes. Reject an untrusted CA, a mismatched host and plaintext HTTP. Compare a retried mutation with its first receipt and search the server log, CLI output, journal and database for the issued secrets and private key."),
+        impl.file("pkg/http/remote_tests.blood", purpose = "Accept one nonempty Host from a remote client and only localhost on the local socket."),
+        impl.file("pkg/cli/endpoint_tests.blood", purpose = "Require an HTTPS origin with a port and a CA file. Refuse credentials, paths and other schemes in the URL."),
+        impl.file("access_tests.blood", purpose = "Authenticate a bearer credential against its durable verifier. Reject malformed, wrong, expired and administrator-named credentials without operator fallback. Never combine rights from two grants or use another run's grant."),
+        impl.file("pkg/http/authorization_tests.blood", purpose = "Distinguish an empty authorization field from an absent one, reject a repeated field and prevent header injection from the CLI token."),
+        impl.file("pkg/cli/client_tests.blood", purpose = "Scope CLI reads to the current database, distinguish branches and snapshots and encode opaque outcome IDs as path segments."),
         impl.file("pkg/executor/activity_tests.blood", purpose = "Read authorized SQL and lifecycle effects in database order across WAL replay and checkpoint, including expiry, name reuse, tied times, rollback, retention and clock regression. Does not test permission enforcement."),
         impl.file("pkg/pgwire/startup_tests.blood", purpose = "Check PostgreSQL startup against the available database names, including rejection of trial when only main is available, and SCRAM-SHA-256 against the RFC 7677 exchange."),
         impl.file("formal/local_process.py", purpose = "Require explicit SCRAM authentication even for the local administrator and isolate simultaneous transactions. Check the recovered WAL commit time after a clock tick during direct and resumed Simple Queries."),
+        impl.file("formal/local_activity.py", purpose = "Commit and roll back inserts through authenticated psql on main and check the recovered activity after server shutdown."),
+        impl.file("activitycheck.blood", purpose = "Reopen the local store and require exactly the CREATE and INSERT writes in order, with the database, main ID, scope, postgres principal and final branch cut."),
         impl.file("pkg/executor/history_tests.blood", purpose = "Bind historical SQL to the original branch or named pin. Check TTL within a batch, independent source retirement and name reuse after release. Authorization is external."),
+        impl.file("list_page_tests.blood", purpose = "Frame listings of 44,000 escaped names through the HTTP encoder. Bind continuations to the authenticated caller and reject an expired branch even without a version change."),
+        impl.file("pkg/cli/list_page_tests.blood", purpose = "Traverse both lists for complete JSON output and named reads. Refuse partial results when the next page fails."),
         impl.file("formal/Listing.lean", purpose = "Prove selection of exactly the permitted live roots, preserving strict ID order independently of permission order and duplicates."),
         impl.file("pkg/control/list_tests.blood", purpose = "List branches and independent pins with supplied ID permissions. Check current heads, deadlines, name reuse, release, failed sync and clock rollback across file recovery."),
         impl.file("pkg/control/dispatch_tests.blood", purpose = "For an already authorized caller, observe expiry during outcome lookup and deny access after restart and clock rollback. Observe deadlines before rejecting an invalid payload, route or outcome ID. Propagate clock synchronization failures on submission and lookup. Covers branch deadlines only."),
@@ -105,7 +118,7 @@ impl.Bind(ref.invariant("scope_binding")) {
         impl.file("pkg/executor/owner_tests.blood", purpose = "Keep simultaneous and reopened engines distinct even when their local transaction numbers and branch IDs match."),
         impl.file("formal/AuthorityRetry.tla", purpose = "Stop at the end of the current fetch and reject the next one.")
     ]
-    unverified = [impl.Gap { reason = "Exercise actual SQL and API access across customer scopes, revocation, credential expiry, name reuse and recovery." }]
+    unverified = [impl.Gap { reason = "Exercise grantee self-service, delegated branch creation and failover between separate hosts." }]
 }
 
 impl.Bind(ref.component("control")) {
@@ -114,6 +127,14 @@ impl.Bind(ref.component("control")) {
 
 impl.Bind(ref.invariant("request_identity")) {
     verified_by = [
+        impl.file("pkg/control/grant_tests.blood", purpose = "Replay operator grant and revocation results on disk. Invalid scopes and rights consume no request ID."),
+        impl.file("formal/local_portable.py", purpose = "Recover an import receipt without the file after response loss and restart. Distinguish a database receipt under the same ID and retrieve a recorded import conflict. Kill the CLI around its first import or database creation send, then recover the automatic request ID and arguments from its private journal."),
+        impl.file("pkg/cli/legacy_context_tests.blood", purpose = "Reject a legacy context before saving or sending a database-scoped command."),
+        impl.file("pkg/http/outcome_tests.blood", purpose = "Check the full percent-encoded outcome ID separately from the ordinary header budget in both directions."),
+        impl.file("pkg/http/database_tests.blood", purpose = "Refuse the extended outcome lookup budget on obsolete tenant routes in both HTTP directions."),
+        impl.file("formal/local_workspace.py", purpose = "Drive the release CLI and an independent HTTP client against the same store. Retain the fork and a recorded conflict through restart, then retry a named drop after name reuse. Compare fork receipts with retries and both lookup clients for long ASCII and escaped UTF-8 IDs. Keep an unambiguous request ID on early CLI errors, including a missing option value and an invalid show option."),
+        impl.file("pkg/cli/client_tests.blood", purpose = "Require a saved binding before sending a named drop, inject request and response loss against real control dispatch, reuse the name and replay without listing. Reject named retries without a journal and interrupted sync before submission. On transport loss or 503 return request_id and target_id separately from terminal results. After journal loss, query the outcome and replay by the returned ID despite name reuse. Before an import or database creation send, require the automatic ID and digest in the journal without the image."),
+        impl.file("pkg/cli/diagnostic_tests.blood", purpose = "Replace a committed drop reply with HTTP 504 and recover after journal loss and name reuse. Keep the submitted request, source or target and destination parent on uncertain replies, including empty HTTP 200 responses to creation and retry. Preserve the supplied key and server guidance on context, outcome and submission failures."),
         impl.file("pkg/executor/activity_tests.blood", purpose = "Count each effective management change once with the original actor, source, request and target. Exclude business rejections and preserve receipts beyond activity expiry."),
         impl.file("pkg/branches/activity_tests.blood", purpose = "Check the durable actor after a lost response and a retry from another run. Reject ambiguous SQL record framing and malformed activity at recovery."),
         impl.file("pkg/control/dispatch_tests.blood", purpose = "Dispatch six JSON mutations for an already authorized actor and database. On clock rollback, replay known results and return 503 for new decisions without reserving the ID. Check durable receipts, another run, principal isolation, invalid input, changed payloads and lost replies on a real file store. Confirm that observing expiry on rejected input leaves the request ID free and consumes no operation version."),
@@ -141,7 +162,7 @@ impl.Bind(ref.invariant("request_identity")) {
         impl.file("formal/RequestRecovery.cfg", purpose = "Require the original effect, response identity and durable acceptance or rejection."),
         impl.file("formal/AuthorityRetry.tla", purpose = "Use the original immutable ID and recorded decision exactly once.")
     ]
-    unverified = [impl.Gap { reason = "Replay concurrent management requests and lost responses through real recovery and failover." }]
+    unverified = [impl.Gap { reason = "Sequential management requests, branch grants and credential revocations replay across HA promotion and S3 restore. Replay concurrent requests and lost responses across a failover." }]
 }
 
 ael.Interface("cli") {
@@ -192,6 +213,7 @@ ael.Operation(ref.component("control"), "access") {
 ael.Operation(ref.component("control"), "request") {
     title = "Management request and response"
     statement = "Expose versioned JSON operations under /v1 with explicit database scope and stable results for automation."
+    description = "GET /v1/requests/{id} returns the operator's import outcomes as well as database creation outcomes."
     interface = ref.interface("branch_api")
     pre = [
         "Use POST /v1/databases for creation, POST /v1/imports for independent import and GET /v1/requests/{id} for the operator's database creation outcomes. Database-relative paths use /v1/databases/{database} with DatabaseId and immutable resource IDs.",
@@ -226,6 +248,7 @@ ael.Operation(ref.component("control"), "request") {
 ael.Operation(ref.component("control"), "command") {
     title = "Operate from the CLI"
     statement = "Map CLI operations to the management API with named targets or IDs, an explicit context and reusable request IDs."
+    description = "Use request show REQUEST_ID to query the current database first. On a missing outcome (404), look up the operator outcome at GET /v1/requests/{id}. Keep recorded database decisions, including terminal rejections. Accept --operator only on request show to query the operator directly, even when both scopes have the same ID."
     interface = ref.interface("cli")
     post = [
         "Support start for local bootstrap, database create NAME, request show REQUEST_ID, branch ttl NAME --seconds SECONDS or --clear, and branch view NAME --at CUT for a read-only target.",
@@ -278,6 +301,11 @@ ael.Flow("agent_pressure_cases") {
     mode = "pipeline"
     steps = [
         ael.Step(ref.component("control").operation("admit")) { action = "Exhaust work capacity and enqueue main and recovery work. Preserve both reserves and deny an expired waiter on recheck." },
+        "Queue a complete Simple Query on a live work branch before its deadline. Keep main writes ready across expiry. Refuse the queued write with fatal 57P01 before the backlog drains and retain only the main writes.",
+        "Pipeline empty Queries on another connection to the expired branch. Preserve each empty response and allow a ready main write to finish before that pipeline drains.",
+        "Keep unrelated protected writes queued while a work branch expires during a lock wait. Deny the suspended statement before the backlog drains, without committing its prefix. Under the same pressure complete cancellation of a queued Query before granting its successor.",
+        "With protected work ready, send Flush and an extended Parse on a work branch. Keep Parse queued, cancel it with 57014 and skip Bind and Execute through Sync. Report idle exactly once and preserve the rows.",
+        "Hold 32 idle local operator connections and queue a GET /v1/context on the next connection. Keep serving SQL and wait without busy polling while full. When one peer disconnects, serve the queued request with HTTP 200 and the original administrator context.",
         "Track simultaneous sessions and runnable queries, memory grants, spill and private run bytes, pinned obsolete bytes, outstanding object requests and unsynced WAL separately. Attribute work to immutable database and branch IDs within their protection scopes. Avoid counting the same shared run repeatedly as physical allocation.",
         "Fill available execution slots with scans on independent child branches. Submit another branch request, a main write, a cancellation and a recovery action. Verify recovery and cancellation remain runnable. At the next shared grant admit the eligible main write before the waiting branch. Once spare capacity returns, let eligible branch work proceed. Observe queue time and admission separately for each. Run again with one run distributed across many child branches and with the same name in another customer scope and another database.",
         "Bound waiting and in-flight reservations. At admission and dispatch recheck validity and deadline against the original identity. A cancelled or expired queued operation has no effects. On error or disconnect release its reservations exactly once. Never release a pin still owned by a reader or a descendant.",
@@ -292,8 +320,13 @@ ael.Flow("agent_pressure_cases") {
 
 impl.Bind(ref.flow("agent_pressure_cases")) {
     verified_by = [
+        impl.file("formal/local_workspace.py", purpose = "With 32 idle operator peers and one queued request, check SQL progress, observe the release process sleeping while the request waits and verify its HTTP response after one disconnect."),
         impl.file("formal/Admission.tla", purpose = "Interleave two fetches, loss of authority, a main request and independent recovery."),
         impl.file("formal/Admission.cfg", purpose = "Check dispatch order, expiry safety, completion and progress under weak fairness."),
+        impl.file("formal/ProtectedAdmission.tla", purpose = "Check that expiry denial stays enabled for queued and lock-blocked requests under recurring protected grants."),
+        impl.file("formal/ProtectedAdmission.cfg", purpose = "Require independent progress for denial, cancellation and recovery."),
+        impl.file("formal/admission_send.c", purpose = "Pause the release process after selected socket writes to observe cancellation and expiry during a protected burst."),
+        impl.file("formal/protected_admission.py", purpose = "Under local socket pressure check main before work, spare grants during lock waits, cancellation with one spare descriptor and a queued write across expiry. Cancel a queued Simple Query and a Parse following Flush."),
         impl.file("formal/HistoryWindow.lean", purpose = "Prove the inclusive elapsed-time boundary and preservation of the latest eligible state across trimming.")
     ]
 }

@@ -1,0 +1,264 @@
+namespace executor
+
+// Keep the spelling of JSON numbers until numeric conversion. json.Value
+// preserves duplicate keys and resolves lookups from the last member.
+priv fn json_input(raw: str, position: i32 = 0) -> std.json.Value fails { Diagnostic } {
+    std.json.Value.parse(raw) ?? fail Diagnostic { code: "22P02", position }
+}
+
+priv fn json_keys(node: std.json.Value) -> Vec<str> {
+    let names: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    if node is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            let key = keys.get(i)
+            if seen.insert(key.clone()) { names.push(key.clone()) }
+        }
+    }
+    names.sort_by { a,b => if a.len() == b.len() { a.cmp(b) } else { a.len().cmp(b.len()) } }
+    names
+}
+
+priv fn json_kind(node: std.json.Value) -> str {
+    match node {
+        .Object { .. } => "object", .List { .. } => "array", .Number { .. } => "number",
+        .Str { .. } => "string", .Bool { .. } => "boolean", .Null => "null",
+    }
+}
+
+priv fn json_render(node: std.json.Value) -> str fails { Diagnostic } {
+    let parts: Vec<str> = []
+    match node {
+        .Object { .. } => {
+            for key in json_keys(node) {
+                let value = node.get(key) ?? fail Diagnostic { code: "XX000" }
+                if key.contains("\0") { fail Diagnostic { code: "22P05" } }
+                parts.push("${std.json.encode(key)}: ${json_render(value)?}")
+            }
+            "{${std.text.join(parts,", ")}}"
+        },
+        .List { items } => {
+            for i in 0..items.len() { parts.push(json_render(items.get(i))?) }
+            "[${std.text.join(parts,", ")}]"
+        },
+        .Number { value } => decimal_cast(value.text,-1,0)?,
+        .Str { value } => {
+            if value.contains("\0") { fail Diagnostic { code: "22P05" } }
+            std.json.encode(value)
+        },
+        _ => std.json.encode(node),
+    }
+}
+
+priv fn json_contains(a: std.json.Value, b: std.json.Value, root: bool = true) -> bool fails { Diagnostic } {
+    if a is .List { items } {
+        if b is .List { items: subset } {
+            for j in 0..subset.len() {
+                for i in 0..items.len() {
+                    if json_contains(items.get(i),subset.get(j),false)? { break }
+                } else { return false }
+            }
+            return true
+        }
+        if !root || b is .Object { .. } { return false }
+        for i in 0..items.len() { if json_contains(items.get(i),b,false)? { return true } }
+        return false
+    }
+    if a is .Object { .. } && b is .Object { .. } {
+        for key in json_keys(b) {
+            let .Ok(left) = try a.get(key) else { return false }
+            let .Ok(right) = try b.get(key) else { return false }
+            if !json_contains(left,right,false)? { return false }
+        }
+        return true
+    }
+    if a is .Number { value: x } && b is .Number { value: y } { return decimal_order(x.text,y.text)? == 0 }
+    a == b
+}
+
+priv fn json_exists(a: std.json.Value, key: str) -> bool {
+    if a is .Object { .. } { return (try a.get(key)) is .Ok(_) }
+    let value = string_value(key)
+    if a is .List { items } {
+        for i in 0..items.len() { if items.get(i) == value { return true } }
+    }
+    a == value
+}
+
+priv fn json_index(key: str, count: u64) -> Option<i64> {
+    let pos = std.num.parse_i64(key) ?? return .None
+    .Some(if pos < 0 { pos + count.to_i64() } else { pos })
+}
+
+priv fn json_read(node: std.json.Value, key: str, kind: u64) -> Option<std.json.Value> {
+    if node is .Object { .. } && kind != 23 { return try node.get(key) }
+    if node is .List { items } && kind != 25 {
+        let pos = json_index(key,items.len()) ?? return .None
+        if pos >= 0 && pos.to_u64() < items.len() { return .Some(items.get(pos.to_u64()).clone()) }
+    }
+    .None
+}
+
+priv fn json_concat(a: std.json.Value, b: std.json.Value) -> std.json.Value {
+    if a is .Object { keys, values } && b is .Object { keys: tail, values: more } {
+        let names = keys.clone()
+        let result = values.clone()
+        for i in 0..tail.len() { names.push(tail.get(i).clone()); result.push(more.get(i).clone()) }
+        return .Object { keys: names, values: result }
+    }
+    let children: Vec<std.json.Value> = []
+    for cell in [a.clone(),b.clone()] {
+        if cell is .List { items } {
+            for i in 0..items.len() { children.push(items.get(i).clone()) }
+        } else { children.push(cell.clone()) }
+    }
+    array(move children)
+}
+
+priv fn json_delete(a: std.json.Value, key: str, numeric: bool) -> std.json.Value fails { Diagnostic } {
+    if a is .Object { keys,values } && !numeric {
+        let names = std.buf.new<str>()
+        let result = std.buf.new<std.json.Value>()
+        for i in 0..keys.len() {
+            if keys.get(i) == key { continue }
+            names.push(keys.get(i).clone())
+            result.push(values.get(i).clone())
+        }
+        return .Object { keys: names, values: result }
+    }
+    if a is .List { items } {
+        let children: Vec<std.json.Value> = []
+        let pos = json_index(key,items.len())
+        for i in 0..items.len() {
+            if numeric && pos == .Some(i.to_i64()) || !numeric && items.get(i) == string_value(key) { continue }
+            children.push(items.get(i).clone())
+        }
+        return array(move children)
+    }
+    fail Diagnostic { code: "22023" }
+}
+
+priv fn json_replace(node: std.json.Value, path: [str], value: std.json.Value, create: bool) -> std.json.Value fails { Diagnostic } {
+    if path.len == 0 { return value.clone() }
+    let key = path[0]
+    if node is .Object { keys,values } {
+        let old: Option<std.json.Value> = try node.get(key)
+        if old.is_none() && (path.len > 1 || !create) { return node.clone() }
+        let child = json_replace(old ?? std.json.Value.Null,path[1..],value,create)?
+        let names = keys.clone()
+        let result = values.clone()
+        names.push(key.clone())
+        result.push(move child)
+        return .Object { keys: names, values: result }
+    }
+    if node is .List { items } {
+        let pos = json_index(key,items.len()) ?? fail Diagnostic { code: "22P02" }
+        let children: Vec<std.json.Value> = []
+        if create && path.len == 1 && pos < 0 { children.push(value.clone()) }
+        for i in 0..items.len() {
+            if i.to_i64() == pos { children.push(json_replace(items.get(i),path[1..],value,create)?) }
+            else { children.push(items.get(i).clone()) }
+        }
+        if create && path.len == 1 && pos >= items.len().to_i64() { children.push(value.clone()) }
+        return array(move children)
+    }
+    node.clone()
+}
+
+priv fn json_path(raw: str, oid: u64, skip: bool) -> Option<Vec<str>> fails { Diagnostic, NotFound } {
+    let cells = if oid == 1009 { raw.clone() } else { array_text(25, std.bytes.of_str(raw))? }
+    let path: Vec<str> = []
+    for item in array_parts(cells)?.cells {
+        if item == "n" {
+            if skip { continue }
+            return .None
+        }
+        path.push(item[1..].clone())
+    }
+    .Some(move path)
+}
+
+priv fn json_operation(op: str, args: [Scalar], inputs: [Option<str>]) -> Option<str> fails { NotFound, Diagnostic } {
+    let a = json_input(inputs[0].clone() ?? return .None)?
+    if op == "jsonb_typeof" { return .Some(json_kind(a)) }
+    let key = inputs[1].clone() ?? return .None
+    let kind = args[1].field.oid
+    if op == "?" { return .Some(pg_bool(json_exists(a,key))) }
+    if op == "?|" || op == "?&" {
+        let all = op == "?&"
+        for item in (json_path(key,kind,true)? ?? fail NotFound {}) {
+            if json_exists(a,item) != all { return .Some(pg_bool(!all)) }
+        }
+        return .Some(pg_bool(all))
+    }
+    if op == "jsonb_set" || op == "jsonb_set_lax" {
+        let path = json_path(key,kind,false)? ?? fail Diagnostic { code: "22004" }
+        let create = inputs.len == 3 || inputs[3] == .Some("t")
+        let child = json_input(inputs[2].clone() ?? "null")?
+        if !(a is .Object { .. } || a is .List { .. }) { fail Diagnostic { code: "22023" } }
+        if path.is_empty() { return inputs[0].clone() }
+        return .Some(json_render(json_replace(a,path,child,create)?)?)
+    }
+    if op == "-" {
+        if kind == 1009 {
+            let current = a.clone()
+            for name in (json_path(key,kind,true)? ?? fail NotFound {}) { current = json_delete(current,name,false)? }
+            return .Some(json_render(current)?)
+        }
+        return .Some(json_render(json_delete(a,key,kind == 23)?)?)
+    }
+    if op == "->" || op == "->>" || op == "#>" || op == "#>>" || op == "subscript" {
+        let result = a.clone()
+        if op == "#>" || op == "#>>" {
+            for name in (json_path(key,kind,false)? ?? return .None) {
+                result = json_read(result,name,0) ?? return .None
+            }
+        } else { result = json_read(a,key,if op == "subscript" { 0u64 } else { catalog_output_type(kind) }) ?? return .None }
+        if op == "->>" || op == "#>>" {
+            if result is .Null { return .None }
+            if result is .Str { value } { return .Some(value.clone()) }
+        }
+        return .Some(json_render(result)?)
+    }
+    let b = json_input(key)?
+    if op == "||" { return .Some(json_render(json_concat(a,b))?) }
+    if op == "@>" { return .Some(pg_bool(json_contains(a,b)?)) }
+    if op == "<@" { return .Some(pg_bool(json_contains(b,a)?)) }
+    fail NotFound {}
+}
+
+priv fn json_operator(move lhs: Scalar, move rhs: Scalar, name: str) -> Scalar fails { NotFound, Diagnostic } {
+    let kind = rhs.field.oid
+    let oid = match name {
+        "?" | "?&" | "?|" | "@>" | "<@" => 16u64,
+        "->>" | "#>>" => 25u64,
+        "||" | "->" | "#>" | "-" | "subscript" => 3802u64,
+        _ => fail NotFound {},
+    }
+    if name == "||" || name == "@>" || name == "<@" {
+        if kind != 705 && kind != 3802 { fail NotFound {} }
+        rhs = catalog_coerce(move rhs,3802)?
+    } else if name == "#>" || name == "#>>" || name == "?|" || name == "?&" {
+        if kind != 1009 && kind != 705 { fail NotFound {} }
+    } else if kind != 705 && kind != 25 && kind != 23 && !(kind == 1009 && name == "-") { fail NotFound {} }
+    .{ field: .{ name: if name == "subscript" { lhs.field.name.clone() } else { "?column?" }, oid },
+        op: .Call("json:$name"), args: [move lhs,move rhs] }
+}
+
+priv fn json_function(data: CatalogData, columns: [CatalogColumn], call: std.json.Value, name: str)
+    -> Scalar fails { NotFound, Diagnostic } {
+    let count = call.get("args")?.len()
+    if name == "jsonb_typeof" {
+        if count != 1 { fail NotFound {} }
+    } else if count < 3 || count > 4 { fail NotFound {} }
+    let nodes = catalog_arguments(call,name,count)?
+    let args: Vec<Scalar> = []
+    for i in 0..count {
+        let arg = catalog_expr(data,columns,nodes.at(i)?)?
+        if i == 1 {
+            if arg.field.oid != 705 && arg.field.oid != 1009 { fail NotFound {} }
+            args.push(move arg)
+        } else { args.push(catalog_coerce(move arg, if i == 3 { 16u64 } else { 3802u64 })?) }
+    }
+    .{ field: .{ name: name.clone(), oid: if count == 1 { 25 } else { 3802 } }, op: .Call("json:$name"), args }
+}

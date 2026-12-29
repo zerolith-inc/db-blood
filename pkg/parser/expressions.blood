@@ -9,11 +9,14 @@ priv fn literal(node: std.json.DocNode) -> Literal fails { NotFound } {
     }
     if value.get("fval") is .Some(number) {
         let decimal = text(number, "fval")?
-        return match try parse_bigint(decimal) {
+        return match try parse_integer(decimal, std.i64.MIN) {
             .Ok(n) => .Integer(n),
-            .Err(.Syntax) => fail NotFound {},
+            .Err(.Syntax) => .Decimal(decimal),
             .Err(.Range) => .WideInteger(wide_integer(decimal)?),
         }
+    }
+    if value.get("boolval") is .Some(flag) {
+        return .Boolean(flag.get("boolval") is .Some(v) && v.as_bool() == .Some(true))
     }
     if value.get("sval") is .Some(string) { return .String(text(string, "sval")?) }
     if child(value, "isnull")?.as_bool() == .Some(true) { return .Null }
@@ -22,7 +25,29 @@ priv fn literal(node: std.json.DocNode) -> Literal fails { NotFound } {
 
 // Only accept parameter references where a scalar operand is supported.
 // PostgreSQL omits the protobuf number for $0. Keep it for analysis.
-priv fn operand(node: std.json.DocNode) -> (Literal, i32) fails { NotFound } {
+// The position of a cast constant is that of its literal.
+priv fn constant_cast(node: std.json.DocNode) -> Option<i32> {
+    let .Some(cast) = node.get("TypeCast") else { return .None }
+    let .Ok(value) = try { child(child(cast, "arg")?, "A_Const")? } else { return .None }
+    .Some(location(value))
+}
+
+priv fn operand(node: std.json.DocNode, mut at: Locations) -> (Literal, i32) fails { NotFound } {
+    if node.get("TypeCast") is .Some(cast) {
+        fields(cast, ["arg", "typeName", "location"])?
+        let ty = child(cast, "typeName")?
+        fields(ty, ["names", "typemod", "location"])?
+        let names = child(ty, "names")?
+        if names.len() != 1 && !(names.len() == 2 && field_name(names, 0)? == "pg_catalog") { fail NotFound {} }
+        let oid = match field_name(names, names.len()-1)? {
+            "int4" => 23u32, "bool" => 16u32, "varchar" => 1043u32, "numeric" => 1700u32, "jsonb" => 3802u32,
+            name => stored_type(name) ?? fail NotFound {},
+        }
+        let param = child(child(cast, "arg")?, "ParamRef")?
+        let n = child(param, "number")?.as_u64() ?? fail NotFound {}
+        at.casts.push((n, oid, location(param)))
+        return (.Parameter(n), location(param))
+    }
     if node.get("ParamRef") is .Some(param) {
         let n = if param.get("number") is .Some(value) { value.as_u64() ?? fail NotFound {} } else { 0u64 }
         return (.Parameter(n), location(param))
@@ -30,24 +55,83 @@ priv fn operand(node: std.json.DocNode) -> (Literal, i32) fails { NotFound } {
     (literal(node)?, location(child(node, "A_Const")?))
 }
 
-priv fn reference(node: std.json.DocNode) -> ResultTarget fails { NotFound } {
-    let column = child(node, "ColumnRef")?
-    let field = one(child(column, "fields")?)?
-    if field.get("A_Star").is_some() { return .Star }
-    .Column(text(child(field, "String")?, "sval")?, location(column))
+priv fn field_name(items: std.json.DocNode, pos: u64) -> str fails { NotFound } {
+    text(child(items.at(pos) ?? fail NotFound {}, "String")?, "sval")?
 }
 
-priv fn predicate(node: std.json.DocNode, mut at: Locations) -> Option<Equality> fails { NotFound } {
-    let .Some(clause) = node.get("whereClause") else { return .None }
-    let expr = child(clause, "A_Expr")?
-    if text(expr, "kind")? != "AEXPR_OP" ||
-        text(child(one(child(expr, "name")?)?, "String")?, "sval")? != "=" { fail NotFound {} }
+priv fn reference(node: std.json.DocNode) -> ResultTarget fails { NotFound } {
+    let column = child(node, "ColumnRef")?
+    let parts = child(column, "fields")?
+    if parts.len() == 0 || parts.len() > 3 { fail NotFound {} }
+    let last = parts.len() - 1
+    let qualifier = Qualifier {}
+    if last > 0 { qualifier.table = field_name(parts, last-1)? }
+    if last > 1 { qualifier.schema = field_name(parts, 0)? }
+    if (parts.at(last) ?? fail NotFound {}).get("A_Star").is_some() {
+        if last == 0 { return .Star }
+        return .AllOf(qualifier, location(column))
+    }
+    .Column(.{ qualifier, name: field_name(parts, last)?, position: location(column) })
+}
+
+// Reduce literal integer equalities in a conjunction, retaining at most
+// one row comparison. Even an empty result must bind the row operand.
+priv fn conjunct(node: std.json.DocNode, mut at: Locations, allow_range: bool,
+    mut filter: Option<Comparison>, mut excluded: bool) fails { NotFound } {
+    if node.get("NullTest") is .Some(null_check) {
+        if filter.is_some() { fail NotFound {} }
+        let .Column(field) = reference(child(null_check, "arg")?)? else { fail NotFound {} }
+        at.filter = field.position
+        at.comparison = location(null_check)
+        let op = if text(null_check, "nulltesttype")? == "IS_NULL" { Operator.IsNull } else { Operator.IsNotNull }
+        filter = .Some(.{ column: field.name, qualifier: field.qualifier, value: .Null, op })
+        return
+    }
+    let expr = child(node, "A_Expr")?
+    let kind = text(expr, "kind")?
+    if kind != "AEXPR_OP" && kind != "AEXPR_IN" { fail NotFound {} }
+    let op = match text(child(one(child(expr, "name")?)?, "String")?, "sval")? {
+        "=" => Operator.Equal,
+        ">=" if allow_range && kind == "AEXPR_OP" => Operator.AtLeast,
+        _ => fail NotFound {},
+    }
+    let left = child(expr, "lexpr")?
+    let right = child(expr, "rexpr")?
+    let alternatives: Vec<(Literal, i32)> = []
+    if kind == "AEXPR_IN" {
+        let items = child(child(right, "List")?, "items")?
+        right = child(child(right, "List")?, "items")?.at(0) ?? fail NotFound {}
+        if items.len() > 1 {
+            op = .In
+            for i in 1..items.len() { alternatives.push(operand(items.at(i) ?? fail NotFound {}, mut at)?) }
+        }
+    }
+    if left.get("A_Const").is_some() && op == .Equal {
+        let .Integer(a) = literal(left)? else { fail NotFound {} }
+        let .Integer(b) = literal(right)? else { fail NotFound {} }
+        if a != b { excluded = true }
+        return
+    }
+    if filter.is_some() { fail NotFound {} }
+    let .Column(field) = reference(left)? else { fail NotFound {} }
+    let (value, offset) = operand(right, mut at)?
     at.comparison = location(expr)
-    let .Column(name, position) = reference(child(expr, "lexpr")?)? else { fail NotFound {} }
-    at.filter = position
-    let (value, offset) = operand(child(expr, "rexpr")?)?
+    at.filter = field.position
     at.operand = offset
-    .Some(.{ column: name, value })
+    filter = .Some(.{ column: field.name, qualifier: field.qualifier, value, op, alternatives })
+}
+
+priv fn predicate(node: std.json.DocNode, mut at: Locations, allow_range: bool = false) -> (Option<Comparison>, bool) fails { NotFound } {
+    let .Some(clause) = node.get("whereClause") else { return (.None, false) }
+    let filter: Option<Comparison> = .None
+    let excluded = false
+    if clause.get("BoolExpr") is .Some(expr) {
+        if text(expr, "boolop")? != "AND_EXPR" { fail NotFound {} }
+        let args = child(expr, "args")?
+        let terms = args.elems()
+        while terms.next(args) is .Some(term) { conjunct(term, mut at, allow_range, mut filter, mut excluded)? }
+    } else { conjunct(clause, mut at, allow_range, mut filter, mut excluded)? }
+    (filter, excluded)
 }
 
 priv fn ordinary(node: std.json.DocNode) fails { NotFound } {
@@ -79,37 +163,89 @@ priv fn object_refs(node: std.json.DocNode) -> Statement fails { NotFound } {
         check_cast(inner, "regclass")?
         let arg = child(inner, "arg")?
         let .String(name) = literal(arg)? else { fail NotFound {} }
-        refs.push(.{ name, alias: text(target, "name")?, position: location(child(arg, "A_Const")?) })
+        refs.push(.{ name, alias: if target.get("name").is_some() { text(target, "name")? } else { "oid" }, position: location(child(arg, "A_Const")?) })
     }
     if refs.is_empty() { fail NotFound {} }
     .ObjectIds(refs)
 }
 
-priv fn result_targets(list: std.json.DocNode) -> Vec<ResultTarget> fails { NotFound } {
+priv fn result_targets(list: std.json.DocNode, aliases: bool = false) -> Vec<ResultTarget> fails { NotFound } {
     let targets: Vec<ResultTarget> = []
     let entries = list.elems()
     while entries.next(list) is .Some(entry) {
         let target = child(entry, "ResTarget")?
-        fields(target, ["val", "location"])?
-        targets.push(reference(child(target, "val")?)?)
+        fields(target, ["val", "location", "name"])?
+        let item = reference(child(target, "val")?)?
+        if target.get("name").is_some() {
+            if !aliases { fail NotFound {} }
+            let .Column(field) = item else { fail NotFound {} }
+            let named = field.clone()
+            named.alias = text(target, "name")?
+            targets.push(.Column(named))
+        } else { targets.push(item) }
     }
     targets
 }
 
+priv fn ordering(node: std.json.DocNode) -> (Option<ColumnRef>, bool) fails { NotFound } {
+    let order: Option<ColumnRef> = .None
+    let descending = false
+    if node.get("sortClause") is .Some(sort) {
+        let term = child(one(sort)?, "SortBy")?
+        fields(term, ["node", "sortby_dir", "sortby_nulls", "location"])?
+        let dir = text(term, "sortby_dir")?
+        descending = dir == "SORTBY_DESC"
+        if (dir != "SORTBY_DEFAULT" && dir != "SORTBY_ASC" && !descending) ||
+            text(term, "sortby_nulls")? != "SORTBY_NULLS_DEFAULT" { fail NotFound {} }
+        let .Column(field) = reference(child(term, "node")?)? else { fail NotFound {} }
+        order = .Some(field)
+    }
+    (order, descending)
+}
+
 priv fn select_rows(node: std.json.DocNode, mut at: Locations) -> Statement fails { NotFound } {
-    fields(node, ["targetList", "fromClause", "whereClause", "sortClause", "lockingClause", "limitOption", "op"])?
-    ordinary(node)?
-    if node.get("fromClause") is .None { return object_refs(node)? }
+    fields(node, ["targetList", "fromClause", "whereClause", "sortClause", "lockingClause", "limitCount", "limitOffset", "limitOption", "op"])?
+    let page = Page {}
+    if node.get("limitCount").is_some() || node.get("limitOffset").is_some() {
+        if text(node, "op")? != "SETOP_NONE" || text(node, "limitOption")? != "LIMIT_OPTION_COUNT" { fail NotFound {} }
+        if node.get("limitCount") is .Some(expr) {
+            let (value, offset) = operand(expr, mut at)?
+            at.limit = offset
+            page.limit = .Some(value)
+        }
+        if node.get("limitOffset") is .Some(expr) {
+            let (value, offset) = operand(expr, mut at)?
+            at.offset = offset
+            page.offset = .Some(value)
+        }
+    } else { ordinary(node)? }
+    let .Some(from) = node.get("fromClause") else { return object_refs(node)? }
+    if one(from)?.get("JoinExpr") is .Some(join) { return join_rows(node, join, page, mut at)? }
     // PostgreSQL omits targetList for SELECT FROM t.
     let targets: Vec<ResultTarget> = []
-    if node.get("targetList") is .Some(list) { targets = result_targets(list)? }
-    let table = relation(child(one(child(node, "fromClause")?)?, "RangeVar")?, mut at)?
+    let count = false
+    if node.get("targetList") is .Some(list) {
+        if list.len() == 1 && child(child(one(list)?, "ResTarget")?, "val")?.get("FuncCall") is .Some(call) {
+            fields(node, ["targetList", "fromClause", "whereClause", "limitCount", "limitOffset", "limitOption", "op"])?
+            let result = child(one(list)?, "ResTarget")?
+            fields(result, ["val", "name", "location"])?
+            if result.get("name").is_some() { at.count_name = text(result, "name")? }
+            fields(call, ["funcname", "agg_star", "funcformat", "location"])?
+            if text(child(one(child(call, "funcname")?)?, "String")?, "sval")? != "count" ||
+                child(call, "agg_star")?.as_bool() != .Some(true) { fail NotFound {} }
+            count = true
+        } else { targets = result_targets(list, true)? }
+    }
+    let (schema, table) = relation(child(one(child(node, "fromClause")?)?, "RangeVar")?, mut at)?
     // The supported FROM clause has a single unaliased relation. Report
     // the first invalid OF name only after resolving the SELECT expressions.
     if node.get("lockingClause") is .Some(clauses) {
         let locks = clauses.elems()
         while locks.next(clauses) is .Some(entry) {
             let lock = child(entry, "LockingClause")?
+            if clauses.len() == 1 && text(lock, "strength")? == "LCS_FORUPDATE" {
+                at.update_lock = .Some(text(lock, "waitPolicy")?)
+            }
             let .Some(names) = lock.get("lockedRels") else { continue }
             let relations = names.elems()
             while relations.next(names) is .Some(ref) {
@@ -123,24 +259,41 @@ priv fn select_rows(node: std.json.DocNode, mut at: Locations) -> Statement fail
             }
         }
     }
+    let (key, descending) = ordering(node)?
     let order: Option<str> = .None
-    if node.get("sortClause") is .Some(sort) {
-        let term = child(one(sort)?, "SortBy")?
-        fields(term, ["node", "sortby_dir", "sortby_nulls", "location"])?
-        let dir = text(term, "sortby_dir")?
-        if (dir != "SORTBY_DEFAULT" && dir != "SORTBY_ASC") ||
-            text(term, "sortby_nulls")? != "SORTBY_NULLS_DEFAULT" { fail NotFound {} }
-        let .Column(name, position) = reference(child(term, "node")?)? else { fail NotFound {} }
-        at.ordering = position
-        order = .Some(name)
+    if key is .Some(field) {
+        at.ordering = field.position
+        at.order_qualifier = field.qualifier
+        order = .Some(field.name)
     }
-    .Select { table, targets, predicate: predicate(node, mut at)?, order }
+    let (filter, excluded) = predicate(node, mut at, true)?
+    .Select { table, schema, targets, count, predicate: filter, excluded, order, descending, page }
 }
 
 priv fn insert_rows(node: std.json.DocNode, mut at: Locations) -> Statement fails { NotFound } {
-    fields(node, ["relation", "selectStmt", "override", "returningClause"])?
-    if text(node, "override")? != "OVERRIDING_NOT_SET" { fail NotFound {} }
+    fields(node, ["relation", "cols", "selectStmt", "override", "returningClause", "onConflictClause"])?
+    let conflict = conflict_clause(node)?
+    at.overriding = text(node, "override")?
+    let targets: Vec<(str, i32)> = []
+    if node.get("cols") is .Some(cols) {
+        let entries = cols.elems()
+        while entries.next(cols) is .Some(entry) {
+            let target = child(entry, "ResTarget")?
+            fields(target, ["name", "location"])?
+            targets.push((text(target, "name")?, location(target)))
+        }
+    }
+    let (schema, table) = relation(child(node, "relation")?, mut at)?
+    let returning = returning_targets(node,mut at)?
+    // DEFAULT VALUES has no SelectStmt in the PostgreSQL grammar.
+    if node.get("selectStmt").is_none() {
+        at.values.push([])
+        return .Insert { table, schema, targets, conflict, rows: [[]], returning }
+    }
     let select = child(child(node, "selectStmt")?, "SelectStmt")?
+    if select.get("valuesLists").is_none() {
+        return .Insert { table, schema, targets, conflict, rows: [], source: .Some(select.to_value()), returning }
+    }
     fields(select, ["valuesLists", "limitOption", "op"])?
     ordinary(select)?
     let lists = child(select, "valuesLists")?
@@ -152,19 +305,47 @@ priv fn insert_rows(node: std.json.DocNode, mut at: Locations) -> Statement fail
         let offsets: Vec<i32> = []
         let operands = items.elems()
         while operands.next(items) is .Some(item) {
-            let (value, offset) = operand(item)?
+            if item.get("SetToDefault") is .Some(value) {
+                offsets.push(location(value))
+                row.push(.Default)
+                continue
+            }
+            if item.get("A_ArrayExpr") is .Some(array) {
+                offsets.push(location(array))
+                row.push(.Expression(std.json.encode(item.to_value())))
+                continue
+            }
+            if constant_cast(item) is .Some(offset) {
+                offsets.push(offset)
+                row.push(.Expression(std.json.encode(item.to_value())))
+                continue
+            }
+            let (value, offset) = operand(item, mut at)?
             offsets.push(offset)
             row.push(value)
         }
         at.values.push(move offsets)
         rows.push(move row)
     }
+    .Insert { table, schema, targets, conflict, rows, returning }
+}
+
+priv fn returning_targets(node: std.json.DocNode, mut at: Locations) -> Vec<ResultTarget> fails { NotFound } {
     let returning: Vec<ResultTarget> = []
     if node.get("returningClause") is .Some(clause) {
-        fields(clause, ["exprs"])?
+        fields(clause, ["exprs","options"])?
         let list = child(clause, "exprs")?
-        returning = result_targets(list)?
+        let simple: Option<Vec<ResultTarget>> = try result_targets(list)
+        if clause.get("options").is_none() && simple is .Some(targets) && !(for target in targets {
+            if target is .Column(col) && (col.qualifier.table == "old" || col.qualifier.table == "new") { break true }
+            if target is .AllOf(q,_) && (q.table == "old" || q.table == "new") { break true }
+        } else { false }) { returning = targets.clone() }
+        else {
+            if node.get("usingClause").is_some() || node.get("fromClause").is_some() { fail NotFound {} }
+            at.returning_exprs = .Some(clause.to_value())
+            returning = [.Star]
+        }
         if returning.is_empty() { fail NotFound {} }
     }
-    .Insert { table: relation(child(node, "relation")?, mut at)?, rows, returning }
+    returning
 }

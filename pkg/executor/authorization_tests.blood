@@ -1,0 +1,69 @@
+namespace executor
+
+@tag("live")
+test "row policies survive a checkpoint and diverge after a fork" {
+    provide { std.sys.Host, commit.Silent, parser.PgQuery, Pglz } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("db")?
+        std.sys.Fs.make_dir_all(path)?
+        let branch = 0u64
+        {
+            let e = open_engine(path, .Create)?
+            defer transactions.Engine.close(move e)
+            let s = Session.new(0)
+            let sql = "CREATE TABLE inbox(id int PRIMARY KEY, recipient name); INSERT INTO inbox VALUES (1,'alice'),(2,'bob'); CREATE ROLE alice; GRANT SELECT,INSERT,UPDATE,DELETE ON inbox TO alice; ALTER TABLE inbox ENABLE ROW LEVEL SECURITY; CREATE POLICY mine ON inbox USING(recipient=current_user)"
+            assert s.query(mut e, 1, sql)?.results == [.Command("CREATE TABLE"), .Command("INSERT 0 2"),
+                .Command("CREATE ROLE"), .Command("GRANT"), .Command("ALTER TABLE"), .Command("CREATE POLICY")]
+            branch = e.manage(2, .Fork { branch: 0, at: .Head, name: [1] })?
+            let child = Session.new(branch)
+            assert child.query(mut e, 3, "ALTER POLICY mine ON inbox USING(id=2)")?.results == [.Command("ALTER POLICY")]
+            let _ = e.manage(4, .Checkpoint)?
+        }
+        let e = open_engine(path, .Recover)?
+        defer transactions.Engine.close(move e)
+        for id in [0u64, branch] {
+            let s = Session.new(id)
+            let reply = s.query(mut e, 5, "PREPARE visible AS SELECT id FROM inbox; SET ROLE alice; EXECUTE visible")?
+            let .Rows { rows, .. } = reply.results[2] else { fail NotFound {} }
+            assert rows == [[.Some(if id == 0 { "1" } else { "2" })]]
+            if id == 0 {
+                assert s.query(mut e, 6, "UPDATE inbox SET recipient='bob' WHERE id=1")?.results == [.Failure(.{ code: "42501" })]
+                assert s.query(mut e, 7, "DELETE FROM inbox WHERE id=2")?.results == [.Command("DELETE 0")]
+                assert s.query(mut e, 8, "INSERT INTO inbox VALUES (2,'alice') ON CONFLICT(id) DO UPDATE SET recipient=excluded.recipient")?.results == [.Failure(.{ code: "42501" })]
+            }
+        }
+    }
+}
+
+@tag("live")
+test "prepared readers recheck table and public schema grants on pooled connections" {
+    provide { std.sys.Host, commit.Silent, parser.PgQuery, Pglz } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("db")?
+        std.sys.Fs.make_dir_all(path)?
+        let e = open_engine(path, .Create)?
+        defer transactions.Engine.close(move e)
+        let a = Session.new(0)
+        let b = Session.new(0)
+        let _ = a.query(mut e, 1, "CREATE ROLE north; CREATE ROLE south; CREATE TABLE region_data(id int PRIMARY KEY, region name); INSERT INTO region_data VALUES(1,'north'),(2,'south'); GRANT SELECT,INSERT,UPDATE,DELETE ON region_data TO north,south; ALTER TABLE region_data ENABLE ROW LEVEL SECURITY; CREATE POLICY visible ON region_data USING(region=current_user) WITH CHECK(region=current_user)")?
+        let start = b.query(mut e, 2, "PREPARE cached(integer) AS SELECT id FROM region_data WHERE id>=$1 ORDER BY id; SET ROLE north; EXECUTE cached(1)")?
+        let .Rows { rows, .. } = start.results[2] else { fail NotFound {} }
+        assert rows == [[.Some("1")]]
+        assert a.query(mut e, 3, "REVOKE SELECT ON region_data FROM north")?.results == [.Command("REVOKE")]
+        assert b.query(mut e, 4, "EXECUTE cached(1)")?.results == [.Failure(.{ code: "42501" })]
+        let _ = a.query(mut e, 5, "GRANT SELECT ON region_data TO north; REVOKE USAGE ON SCHEMA public FROM PUBLIC")?
+        assert b.query(mut e, 6, "SELECT * FROM region_data")?.results == [.Failure(.{ code: "42P01", position: 15 })]
+        assert b.query(mut e, 7, "SELECT * FROM public.region_data")?.results == [.Failure(.{ code: "42501", position: 15 })]
+        assert a.query(mut e, 8, "GRANT USAGE ON SCHEMA public TO PUBLIC")?.results == [.Command("GRANT")]
+        let changed = b.query(mut e, 9, "RESET ROLE; SET ROLE south; EXECUTE cached(1)")?
+        let .Rows { rows: other, .. } = changed.results[2] else { fail NotFound {} }
+        assert other == [[.Some("2")]]
+        assert b.query(mut e, 10, "DISCARD ALL")?.results == [.Command("DISCARD ALL")]
+        assert b.query(mut e, 11, "EXECUTE cached(1)")?.results == [.Failure(.{ code: "26000" })]
+        let reset = b.query(mut e, 12, "SELECT id FROM region_data ORDER BY id")?
+        let .Rows { rows: all, .. } = reset.results[0] else { fail NotFound {} }
+        assert all == [[.Some("1")], [.Some("2")]]
+    }
+}

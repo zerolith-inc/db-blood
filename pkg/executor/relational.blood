@@ -1,0 +1,131 @@
+namespace executor
+
+// Evaluate the constraints of a complete relational image without an
+// Engine. Import, masking and review share these rules with ordinary DML.
+
+// The generated or explicit primary index name in the table's namespace.
+priv fn primary_index(image: Image) -> str {
+    let (space, owner) = relation_parts(image.table.name)
+    relation_name(space, image.primary.clone() ?? primary_candidate(owner, 0))
+}
+
+priv fn image_indexes(image: Image) -> Vec<WriteIndex> {
+    let result: Vec<WriteIndex> = []
+    for i in 0..image.table.columns.len() {
+        if !image.table.columns[i].primary { continue }
+        result.push(.{ oid: 0, primary: true, index: .{ name: primary_index(image), column: i, tail: image.table.primary_tail.clone() } })
+    }
+    for item in image.indexes { result.push(.{ oid: item.id.oid, primary: false, index: item.index.clone() }) }
+    result
+}
+
+// The lookup keys that index_row would maintain. Each one stores the heap key.
+priv fn row_entries(table: catalog.Table, indexes: [WriteIndex], row: Record) -> Vec<Vec<u8>>
+    fails { catalog.Error, Diagnostic } {
+    let result: Vec<Vec<u8>> = []
+    for item in indexes {
+        let idx = item.index
+        if !item.primary {
+            if !index_member(table, idx, row)? { continue }
+            result.push(catalog.index(table.name, idx.name, table.columns[idx.column].kind, index_value(table, idx, row)?, row.id)?)
+        }
+        if idx.deferrable { continue }
+        if uniqueness_key(table, item, row)? is .Some(key) { result.push(key) }
+    }
+    result
+}
+
+priv fn parent_position(images: [Image], fk: catalog.ForeignKey) -> Option<u64> {
+    for i in 0..images.len() { if images[i].storage == fk.parent && images[i].table.view.is_empty() { return .Some(i) } }
+    .None
+}
+
+// The parent's encoded primary key, or None when MATCH SIMPLE or an
+// all-NULL MATCH FULL key references nothing.
+priv fn reference_target(parent: Image, child: catalog.Table, fk: catalog.ForeignKey, row: [keys.Value]) -> Option<Vec<u8>>
+    fails { Diagnostic, catalog.Error } {
+    let value = key_values(row, fk.column, fk.tail)
+    if value.contains(.Null) {
+        if fk.full { for part in value { if !(part is .Null) { fail foreign_error(child.name, fk) } } }
+        return .None
+    }
+    let positions = catalog.primary_columns(parent.table)?
+    if positions.len() != value.len() { fail foreign_error(child.name, fk) }
+    let kinds: Vec<keys.Kind> = []
+    let cast: Vec<keys.Value> = []
+    for i in 0..positions.len() {
+        let field = parent.table.columns[positions[i]]
+        let target = if i == 0 { fk.target } else { fk.targets[i-1] }
+        if field.name != target { fail foreign_error(child.name, fk) }
+        kinds.push(field.kind)
+        // A child wider than its parent can hold a value no parent has.
+        let .Ok(cell) = try reference_cast(key_cell(field, value[i])?, field.kind) else { fail foreign_error(child.name, fk) }
+        cast.push(cell)
+    }
+    .Some(catalog.composite(fk.parent, kinds, cast)?)
+}
+
+priv fn primary_entries(parent: Image) -> Set<Vec<u8>> fails { catalog.Error, Diagnostic } {
+    let positions = catalog.primary_columns(parent.table)?
+    let kinds: Vec<keys.Kind> = []
+    for pos in positions { kinds.push(parent.table.columns[pos].kind) }
+    let result: Set<Vec<u8>> = Set.new()
+    for row in parent.rows {
+        let values: Vec<keys.Value> = []
+        for pos in positions { values.push(key_cell(parent.table.columns[pos], row[pos])?) }
+        result.insert(catalog.composite(parent.table.name, kinds, values)?)
+    }
+    result
+}
+
+priv fn validate_definition(images: [Image], image: Image) fails { Diagnostic, catalog.Error } {
+    let table = image.table
+    if !table.view.is_empty() {
+        let base = for item in images { if item.storage == table.view { break item } } else { fail catalog.Error.Invalid }
+        if !base.table.view.is_empty() || !image.rows.is_empty() || !image.indexes.is_empty() { fail catalog.Error.Invalid }
+        for slot in table.slots {
+            let _ = for i in 0..base.table.columns.len() { if attribute_number(base.table, i) == slot { break i } }
+                else { fail catalog.Error.Invalid }
+        }
+        return
+    }
+    validate_expressions(table)?
+    if table.reference is .Some(fk) && parent_position(images, fk).is_none() { fail foreign_error(table.name, fk) }
+}
+
+// NOT VALID constraints bind only rows written since. "changed" names those
+// locators. PostgreSQL likewise checks each new row version.
+priv fn validate_rows(images: [Image], image: Image, changed: Set<u64>) needs { Pglz } fails { Diagnostic, catalog.Error } {
+    let table = image.table
+    let indexes = image_indexes(image)
+    let rules: Vec<(catalog.Check, Scalar)> = []
+    for rule in table.checks { rules.push((rule.clone(), bind_predicate(table, rule.raw)?)) }
+    let seen: Set<Vec<u8>> = Set.new()
+    for i in 0..image.rows.len() {
+        let row = Record { id: image.locators[i], values: image.rows[i].clone() }
+        let fresh = changed.contains(row.id)
+        for j in 0..row.values.len() {
+            if fresh || table.columns[j].validated || table.columns[j].primary { check_required(table, j, row.values[j])? }
+        }
+        for (rule, expr) in rules {
+            if !fresh && !rule.validated { continue }
+            if evaluate_column(table, row.values, expr)? == .Some("f") {
+                fail Diagnostic { code: "23514", schema: "public", table: table.name.clone(), constraint: rule.name.clone() }
+            }
+        }
+        for item in indexes {
+            if !item.primary && !index_member(table, item.index, row)? { continue }
+            check_index_size(table.name, item.index.name, index_value(table, item.index, row)?)?
+            let .Some(key) = uniqueness_key(table, item, row)? else { continue }
+            if !seen.insert(key) {
+                fail Diagnostic { code: "23505", schema: "public", table: table.name.clone(), constraint: item.index.name.clone() }
+            }
+        }
+    }
+    let .Some(fk) = table.reference else { return }
+    let .Some(at) = parent_position(images, fk) else { fail foreign_error(table.name, fk) }
+    let parents = primary_entries(images[at])?
+    for row in image.rows {
+        if reference_target(images[at], table, fk, row)? is .Some(key) && !parents.contains(key) { fail foreign_error(table.name, fk) }
+    }
+}

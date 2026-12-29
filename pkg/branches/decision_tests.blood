@@ -1,0 +1,184 @@
+namespace branches
+
+@tag("native")
+test "approval and sanitized roots survive checkpoint, pruning and a second recovery" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let actor = Actor { principal: "reviewer" }
+        let preview = WorkDecision { kind: "preview", source: 2, source_version: 3,
+            target: 0, target_version: 1, base: 1, deadline: 70000, status: 201 }
+        {
+            let db = open_db(.Create)?
+            defer Database.close(move db)
+            assert db.apply(1, .Write { branch: 0, changes: run_rows() }, .Some(actor.clone()))? == 1
+            assert db.request(2, actor, "fork", trial(100000))?.version == 2
+            let edits: Vec<types.Change> = [.{ key: [1], value: .Some([9]) }]
+            assert db.apply(3, .Write { branch: 2, changes: edits.clone() }, .Some(actor.clone()))? == 3
+            // Four framed runs (24 bytes each), 18 bytes on main, 10 on
+            // the fork. The private birth and write depend on one owner.
+            // Only the WAL holds them, so every size is still an estimate.
+            let initial = db.retention(3)?
+            assert initial.encoded_estimate == 124 && initial.roots.len() == 2
+            assert initial.physical_bytes == 0 && initial.reclaimable_bytes == 0 && initial.recovery.checkpoint_bytes == 0
+            assert initial.recovery.wal_bytes > 124
+            assert initial.roots[0].referenced_estimate == 66 && initial.roots[0].referenced_bytes == 0
+            assert initial.roots[1].referenced_estimate == 124 && initial.roots[1].releasable_estimate == 58
+            let lease = db.acquire(3, .Branch { id: 2, at: .Head })?
+            assert db.retention(3)?.roots[1].releasable_estimate == 0
+            db.finish(lease)?
+            assert db.record_work(4, actor, "proposal", preview, [])?.version == 4
+            assert db.retention(4)?.roots[1].releasable_estimate == 0
+            let wal = db.retention(4)?.recovery.wal_bytes
+            assert db.apply(5, .Checkpoint)? == 5
+            // The checkpoint installs each run once and retires the old log.
+            let saved = db.retention(5)?
+            assert saved.physical_bytes == 124 && saved.encoded_estimate == 124
+            assert saved.recovery.wal_bytes == 0 && saved.recovery.checkpoint_bytes > 0 && saved.reclaimed_bytes == wal
+            let decision = preview.clone()
+            decision.kind = "approve"
+            decision.review = 4
+            decision.rows = 1
+            decision.status = 200
+            assert db.record_work(6, actor, "accept", decision, edits)?.version == 6
+            assert !db.review_open(4, 7)
+            assert db.retention(7)?.roots[1].releasable_bytes == 58
+            let mask = WorkDecision { kind: "mask", name: "sanitized", status: 201 }
+            let unbound = try { let _ = db.record_work(7, actor, "safe", mask, edits)?; false } catch { Error.Invalid => true, _ => ? }
+            assert unbound
+            mask.policy_revision = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str("rules")))
+            assert db.record_work(7, actor, "safe", mask, edits)?.version == 7
+            assert db.apply(90000, .Checkpoint)? == 8
+        }
+        for i in 0..2u64 {
+            let db = open_db(.Recover)?
+            defer Database.close(move db)
+            assert db.work_spent("reviewer") == (1,0) && db.masked(7) && !db.masked(0)
+            let .Some(bound) = db.decision(7) else { fail Error.Invalid }
+            assert bound.policy_revision == std.enc.hex_str(std.crypto.sha256(std.bytes.of_str("rules")))
+            assert db.review_state(4) == "approved"
+            assert db.latest(7,[0])?.is_none() && db.latest(7,[1])? == .Some([9])
+            let reader = db.acquire(90000+i, .Branch { id: 0, at: .Head })?
+            let .Some(old) = db.attribution(reader, [0])? else { fail Error.Invalid }
+            let .Some(new) = db.attribution(reader, [1])? else { fail Error.Invalid }
+            assert old.version == 1 && old.principal == "reviewer"
+            assert new.version == 6 && new.review_id == .Some(4)
+            db.finish(reader)?
+            let _ = db.apply(90000+i, .Checkpoint)?
+        }
+    }
+}
+
+priv fn accept(mut db: Database, now: u64, actor: Actor) -> Receipt
+    needs { std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error, Error } {
+    let w = WorkDecision { kind: "approve", source: 2, source_version: 3, target: 0, target_version: 1,
+        review: 4, deadline: 70000, rows: 2, write_bytes: 17 }
+    db.record_work(now, actor, "accept", w, [.{ key: [1], value: .Some([9]) }, .{ key: [2], value: .Some([8]) }])?
+}
+
+// The target, receipt, charge and consumed review share one decision.
+priv fn published(db: Database, now: u64) -> bool needs { std.r#test.Asserts } fails { Error } {
+    let done = db.receipt("reviewer", "accept")?.is_some()
+    let expected: (Option<Vec<u8>>, Option<Vec<u8>>) = if done { (.Some([9]), .Some([8])) } else { (.Some([1]), .None) }
+    assert db.latest(0, [1])? == expected.0 && db.latest(0, [2])? == expected.1
+    assert db.work_spent("reviewer") == (if done { (2u64, 17u64) } else { (0, 0) })
+    assert db.review_open(4, now) != done && db.review_state(4) == (if done { "approved" } else { "open" })
+    assert db.head(0)? == (if done { 5u64 } else { 1 }) && db.head(2)? == 3
+    assert db.latest(2, [1])? == .Some([9])
+    done
+}
+
+@derive(Copy, Eq)
+priv enum Cut { Beyond, Lost, Kept, Refused }
+
+priv fn cut_approval(at: u64, before: bool, seed: u64) -> Cut
+    needs { std.sys.Fs, std.sim.Disk, commit.Events, std.r#test.Asserts }
+    fails { std.sys.IoError, commit.Error, Error } {
+    std.sys.Fs.make_dir_all("data")?
+    let actor = Actor { principal: "reviewer" }
+    let log = "data/log2-0/wal.v2"
+    let size = 0u64
+    {
+        let db = open_db(.Create)?
+        defer Database.close(move db)
+        assert db.apply(1, .Write { branch: 0, changes: [.{ key: [1], value: .Some([1]) }] })? == 1
+        assert db.request(2, actor, "fork", .Fork { branch: 0, at: .Head, name: "work", ttl: .None })?.version == 2
+        assert db.apply(3, .Write { branch: 2, changes: [.{ key: [1], value: .Some([9]) }] })? == 3
+        let preview = WorkDecision { kind: "preview", source: 2, source_version: 3,
+            target: 0, target_version: 1, base: 1, deadline: 70000, status: 201 }
+        assert db.record_work(4, actor, "proposal", preview, [])?.version == 4
+        size = std.sys.Fs.stat(log)?.len
+        let _ = std.sim.Disk.run(.Cut { at, before })?
+        let stopped = try {
+            // Edge 1 writes the WAL frame and edge 2 syncs it. The guard
+            // rejects an engine that reports the sync without an edge.
+            if at <= 2 { provide { GuardSync } { let _ = accept(mut db, 5, actor)? } } else { let _ = accept(mut db, 5, actor)? }
+            false
+        } catch { commit.Error.Unknown => true, _ => ? }
+        let .Cut { edges, hit } = std.sim.Disk.run(.CutState)? else { fail Error.Invalid }
+        assert stopped == hit
+        if !hit { return .Beyond }
+        assert edges == at && (try db.heads()) is .Err(Error.Unavailable)
+    }
+    let _ = std.sim.Disk.run(.CutCrash { seed })?
+    let raw = std.sys.Fs.read(log)?
+    let blank = for b in raw[size..] { if b != 0 { break false } } else { raw.len() > size }
+    if blank {
+        // The length can reach disk without the bytes. The WAL reader
+        // refuses such a tail for every kind of write. It never guesses.
+        for _ in 0..2 {
+            let refused = try { let db = open_db(.Recover)?; Database.close(move db); false } catch { commit.Error.Corrupt => true, _ => ? }
+            assert refused && std.sys.Fs.read(log)? == raw
+        }
+        return .Refused
+    }
+    let first: Option<bool> = .None
+    for pass in 0..3u64 {
+        let db = open_db(.Recover)?
+        defer Database.close(move db)
+        let done = published(db, 6 + pass)?
+        // A second recovery and a checkpoint cannot change the outcome.
+        assert first == .None || first == .Some(done)
+        first = .Some(done)
+        if pass == 1 { let _ = db.apply(7, .Checkpoint)? }
+        if pass < 2 { continue }
+        // The caller resolves the unknown reply under the original key.
+        if done {
+            let again = try { let _ = accept(mut db, 9, actor)?; true } catch { Error.Invalid => false, _ => ? }
+            assert !again && published(db, 9)?
+        }
+        else { assert accept(mut db, 9, actor)?.version == 6 && db.work_spent("reviewer") == (2, 17) && !db.review_open(4, 9) }
+    }
+    if first == .Some(true) { .Kept } else { .Lost }
+}
+
+@tag("native")
+@tag("compound")
+test "approval cut at every disk edge publishes all of its effects or none" {
+    let lost = 0u64
+    let kept = 0u64
+    let edges = 0u64
+    for at in 1..32u64 {
+        let beyond = false
+        for before in [true, false] {
+            for seed in 1..17u64 {
+                provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+                    let result = cut_approval(at, before, seed)?
+                    if result == .Beyond { beyond = true; break }
+                    // Before the write nothing can survive. Once the sync
+                    // returns, recovery owes the decision. Between them the
+                    // seed picks a complete frame, none or a refused tail.
+                    if at == 1 && before { assert result == .Lost }
+                    if at > 2 || (at == 2 && !before) { assert result == .Kept }
+                    if at == 2 && before {
+                        if result == .Kept { kept += 1 }
+                        if result == .Lost { lost += 1 }
+                    }
+                }
+            }
+        }
+        if beyond { break }
+        edges = at
+    }
+    // Seven edges run from the WAL write to the head's directory sync.
+    assert edges == 7 && lost > 0 && kept > 0
+}

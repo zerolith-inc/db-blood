@@ -1,0 +1,133 @@
+namespace zerolith
+
+@tag("live")
+test "page clock preserves activity expiry even when the requested range misses the cut" {
+    provide { std.sys.Host, commit.Silent } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("data")?
+        std.sys.Fs.make_dir_all(path)?
+        let id = types.DatabaseId { bytes: [2;16] }
+        let owner = command.Context { database: "d", principal: "p" }
+        {
+            let db = branches.Database.open(path, .Create, id)?
+            let e = transactions.Engine.new(move db)
+            defer transactions.Engine.close(move e)
+            let _ = e.request(1, .{ principal: "p" }, "fork",
+                .Fork { branch: 0, name: "trial", at: .Head, ttl: .None })?
+            let pages: Vec<HistoryScan> = []
+            assert history_reply(mut e, mut pages, 86402, 0, owner, false, "")?.status == 403
+            assert history_reply(mut e, mut pages, 86402, 1, owner, true, "limit=0")?.status == 400
+            let last = history_reply(mut e, mut pages, 86401, 2, owner, true, "")?
+            assert std.json.Value.parse(last.body)?.get("activity")?.at(0)?.get("version")?.as_u64() == .Some(1)
+            let empty = history_reply(mut e, mut pages, 86402, 3, owner, true, "from_version=2")?
+            assert empty.status == 200 && pages.is_empty()
+            assert std.json.Value.parse(empty.body)?.get("activity")?.len() == 0
+        }
+        let db = branches.Database.open(path, .Recover, id)?
+        let e = transactions.Engine.new(move db)
+        defer transactions.Engine.close(move e)
+        let pages: Vec<HistoryScan> = []
+        let retry = history_reply(mut e, mut pages, 86401, 0, owner, true, "")?
+        assert retry.status == 200 && e.version()? == 1
+        assert std.json.Value.parse(retry.body)?.get("activity")?.len() == 0
+    }
+}
+
+@tag("live")
+test "page clock preserves branch expiry when a newer version invalidates the list cursor" {
+    provide { std.sys.Host, commit.Silent } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("data")?
+        std.sys.Fs.make_dir_all(path)?
+        let id = types.DatabaseId { bytes: [2;16] }
+        let owner = command.Context { database: "d", principal: "p" }
+        {
+            let db = branches.Database.open(path, .Create, id)?
+            let e = transactions.Engine.new(move db)
+            defer transactions.Engine.close(move e)
+            let _ = e.request(1, .{ principal: "p" }, "fork",
+                .Fork { branch: 0, name: "trial", at: .Head, ttl: .Some(1) })?
+            let pages: Vec<ListScan> = []
+            let first = list_reply(mut e, mut pages, 1, 0, owner, false, "limit=1")?
+            let token = std.json.Value.parse(first.body)?.get("cursor")?.as_str() ?? fail NotFound {}
+            let _ = e.request(1, .{ principal: "p" }, "pin", .Pin { branch: 0, name: "save", at: .Head })?
+            assert e.version()? == 2
+            assert list_reply(mut e, mut pages, 2, 1, owner, false, "limit=1&cursor=$token")?.status == 410
+        }
+        let db = branches.Database.open(path, .Recover, id)?
+        let e = transactions.Engine.new(move db)
+        defer transactions.Engine.close(move e)
+        let pages: Vec<ListScan> = []
+        let retry = list_reply(mut e, mut pages, 1, 0, owner, false, "")?
+        assert retry.status == 200 && e.version()? == 2
+        let roots = std.json.Value.parse(retry.body)?.get("branches")?
+        assert roots.len() == 1 && roots.at(0)?.get("id")?.as_u64() == .Some(0)
+    }
+}
+
+@tag("live")
+test "page clock records branch deadlines before query errors and cursor refusals" {
+    provide { std.sys.Host, commit.Silent } {
+        for input in ["list", "diff", "activity", "expired", "unknown", "changed"] {
+            let tmp = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let path = tmp.join("data")?
+            std.sys.Fs.make_dir_all(path)?
+            let db = branches.Database.open(path, .Create, .{ bytes: [2;16] })?
+            let e = transactions.Engine.new(move db)
+            defer transactions.Engine.close(move e)
+            let owner = command.Context { database: "d", principal: "p" }
+            let _ = e.request(1, .{ principal: "p" }, "fork",
+                .Fork { branch: 0, name: "trial", at: .Head, ttl: .Some(1) })?
+            let pages: Vec<ListScan> = []
+            if input == "diff" {
+                let diffs: Vec<DiffScan> = []
+                assert diff_reply(mut e, mut diffs, 2, 0, owner, "left=0")?.status == 400
+            } else if input == "activity" || input == "unknown" {
+                let history: Vec<HistoryScan> = []
+                if input == "activity" {
+                    assert history_reply(mut e, mut history, 2, 0, owner, true, "limit=0")?.status == 400
+                } else {
+                    assert history_reply(mut e, mut history, 2, 0, owner, true, "cursor=00000000000000000000000000000000")?.status == 410
+                }
+            } else if input == "list" {
+                assert list_reply(mut e, mut pages, 2, 0, owner, true, "limit=0")?.status == 400
+            } else {
+                let first = list_reply(mut e, mut pages, 1, 0, owner, false, "limit=1")?
+                let token = std.json.Value.parse(first.body)?.get("cursor")?.as_str() ?? fail NotFound {}
+                if input == "expired" {
+                    assert list_reply(mut e, mut pages, 2, PAGE_TTL, owner, false, "limit=1&cursor=$token")?.status == 410
+                    assert pages.is_empty()
+                } else {
+                    assert list_reply(mut e, mut pages, 2, 1, owner, false, "limit=2&cursor=$token")?.status == 400
+                }
+            }
+            assert e.roots(1, false)?.len() == 1 && e.version()? == 1
+        }
+    }
+}
+
+@tag("live")
+test "page clock leaves ordinary retention unchanged when resuming a pinned diff" {
+    provide { std.sys.Host, commit.Silent, parser.PgQuery, executor.Pglz } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("data")?
+        std.sys.Fs.make_dir_all(path)?
+        let db = branches.Database.open(path, .Create, .{ bytes: [2;16] })?
+        let e = transactions.Engine.new(move db)
+        defer transactions.Engine.close(move e)
+        let s = executor.Session.new(0)
+        let _ = s.query(mut e, 1, "CREATE TABLE t(k bigint PRIMARY KEY); INSERT INTO t VALUES (1)")?
+        let pages: Vec<DiffScan> = []
+        let owner = command.Context { database: "d", principal: "p" }
+        let query = "left=0&left_version=0&right=0&limit=1"
+        let first = diff_reply(mut e, mut pages, 1, 0, owner, query)?
+        let token = std.json.Value.parse(first.body)?.get("cursor")?.as_str() ?? fail NotFound {}
+        assert diff_reply(mut e, mut pages, 86402, 1, owner, "$query&cursor=$token")?.status == 200
+        assert e.history_start(1) == 0
+        expire_diffs(mut e, mut pages, PAGE_TTL + 1)?
+    }
+}

@@ -94,12 +94,16 @@ priv fn branch_run(dir: str, action: str)
 
 // The probe only decodes a fixture's already selected publication. It gives
 // the host object keys, including a WAL which may extend past the selection.
-priv fn object_ref(args: Vec<str>, i: u64) -> host.ObjectRef fails { std.Malformed, commit.Error } {
+priv fn parse_digest(text: str) -> [u8; 32] fails { std.Malformed, commit.Error } {
     let digest: [u8; 32] = [0; 32]
-    if args[i + 1].len() != 64 || std.enc.hex_decode(args[i + 1], mut digest)? != 32 {
+    if text.len() != 64 || std.enc.hex_decode(text, mut digest)? != 32 {
         fail commit.Error.Invalid
     }
-    host.ObjectRef { key: args[i].clone(), digest }
+    digest
+}
+
+priv fn object_ref(args: Vec<str>, i: u64) -> host.ObjectRef fails { std.Malformed, commit.Error } {
+    host.ObjectRef { key: args[i].clone(), digest: parse_digest(args[i + 1])? }
 }
 
 priv fn archive(args: Vec<str>)
@@ -123,9 +127,255 @@ priv fn archive(args: Vec<str>)
     std.sys.Stdio.write_out("restored $position\n")?
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+// One paused publisher holds only its own source lock. Independent writers
+// must arbitrate at the object store, even for the first publication.
+priv fn publication(args: Vec<str>)
+    needs { std.sys.Fs, std.sys.Stdio, commit.Events, runtime.Objects }
+    fails { std.sys.IoError, branches.Error, commit.Error, std.Malformed } {
+    let database: types.DatabaseId = .{ bytes: [2; 16] }
+    let prefix = if runtime.Objects.local() { args[3].clone() }
+        else { "database-v2/${std.enc.hex_str(database.bytes)}" }
+    if args[1] == "cold" || args[1] == "cold-local" {
+        let .Some(found) = host.selected(prefix, database)? else { fail commit.Error.Invalid }
+        let position = host.restore(args[0], database, found.point)?
+        std.sys.Stdio.write_out("restored $position\n")?
+    } else {
+        let expected: Option<[u8; 32]> = .None
+        if args[4] != "-" { expected = .Some(parse_digest(args[4])?) }
+        let result = host.archive(args[0], prefix, database, expected)?
+        std.sys.Stdio.write_out("published ${result.point.position} ${std.enc.hex_str(result.token)}\n")?
+    }
+}
+
+// The parent sends each command only after the proxy has observed a real
+// PUT. No worker owns a reference to the engine or its mutable log.
+priv fn proceed() needs { std.sys.Stdio } fails { std.sys.IoError, commit.Error } {
+    let input = std.bytes.Bytes.new()
+    if std.sys.Stdio.read_in(mut input)? != 3 || !std.bytes.eq(input.view_of(), "go\n") {
+        fail commit.Error.Invalid
+    }
+}
+
+priv fn during_transfer(mut engine: transactions.Engine, fork_child: bool)
+    needs { std.sys.Stdio, std.sys.Fs, commit.Events }
+    fails { std.sys.IoError, commit.Error, branches.Error, transactions.Error } {
+    proceed()?
+    let id = engine.begin(9, .ReadCommitted, false)?
+    engine.start(id, 100000)?
+    let _ = engine.lock(id, [255], .Wait)?
+    engine.stage(id, .{ key: [255], value: .Some([13]) })?
+    engine.end_statement(id)?
+    let .Published(version) = engine.commit_tx(id, 100000)? else { fail commit.Error.Invalid }
+    std.sys.Stdio.write_out("synced $version\n")?
+    proceed()?
+    let checkpoint = engine.manage(100000, .Checkpoint)?
+    std.sys.Stdio.write_out("checkpoint $checkpoint\n")?
+    if fork_child {
+        proceed()?
+        let child = engine.manage(100000, .Fork { branch: 9, at: .Head, name: std.bytes.of_str("during") })?
+        std.sys.Stdio.write_out("fork $child\n")?
+    }
+}
+
+priv fn live_publication(args: Vec<str>)
+    needs { std.sys.Fs, std.sys.Stdio, commit.Events, runtime.Objects, std.tasks.Tasks }
+    fails { std.sys.IoError, branches.Error, commit.Error, transactions.Error, std.Malformed } {
+    let database: types.DatabaseId = .{ bytes: [2; 16] }
+    let prefix = "database-v2/${std.enc.hex_str(database.bytes)}"
+    let db = branches.Database.open(args[0], .Recover, database)?
+    let engine = transactions.Engine.new(move db)
+    defer transactions.Engine.close(move engine)
+    let expected = parse_digest(args[4])?
+    let concurrent = args[1] == "live" || args[1] == "live-fork"
+    if concurrent {
+        if engine.manage(100000, .Release(5))? != 12 { fail commit.Error.Invalid }
+    }
+    let pin = host.pin_archive(engine)?
+    defer host.Archive.close(move pin)
+    let second: Option<host.Archive> = try host.pin_archive(engine)
+    if second is .Some(duplicate) {
+        host.Archive.close(move duplicate)
+        fail commit.Error.Invalid
+    }
+    scope {
+        let work = fork {
+            let pending: Option<host.PreparedArchive> = try host.prepare_archive(pin, prefix, .Some(expected))
+            pending
+        }
+        let writer: Option<bool> = try {
+            if concurrent { during_transfer(mut engine, args[1] == "live-fork")? }
+            true
+        }
+        let result = std.tasks.Task.join_ok(move work)
+        let .Some(true) = writer else { fail commit.Error.Invalid }
+        let .Some(prepared) = result else { fail commit.Error.Invalid }
+        let authorized = host.authorize_archive(engine, pin, prepared)?
+        if args[1] == "retry-live" {
+            std.sys.Stdio.write_out("paused\n")?
+            proceed()?
+        }
+        let cas = fork {
+            let published: Option<host.Selection> = try host.finish_archive(pin, authorized)
+            published
+        }
+        let .Some(selection) = std.tasks.Task.join_ok(move cas) else { fail commit.Error.Invalid }
+        std.sys.Stdio.write_out("published ${selection.point.position} ${std.enc.hex_str(selection.token)}\n")?
+    }
+}
+
+// The proxy releases the first PUT only after the same leader has
+// published a fork with its TCP voter. Export the child on the next cut.
+priv fn replicated_fork(args: Vec<str>)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, commit.Events, runtime.Objects, std.tasks.Tasks }
+    fails { std.sys.IoError, branches.Error, commit.Error } {
+    let database: types.DatabaseId = .{ bytes: [2; 16] }
+    let .Ok(address) = try std.sys.SocketAddr.parse(args[4]) else { fail commit.Error.Invalid }
+    let peer = replication.Peer.tcp(address, 3)?
+    let cluster: [u8; 16] = [9; 16]
+    runtime.claim_cluster(database.bytes, cluster)?
+    let node = replication.Replica.open(args[0], .Create, database, 1, cluster)?
+    let db = branches.Database.remote(move node, peer, 1)?
+    let engine = {
+        errdefer branches.Database.close(move db)
+        let _ = db.apply(1, operation("seed")?)?
+        transactions.Engine.new(move db)
+    }
+    defer transactions.Engine.close(move engine)
+    let .Some(first) = engine.replica_archive(.None)? else { fail commit.Error.Invalid }
+    scope {
+        let work = fork {
+            provide { commit.Silent } {
+                let result: Option<()> = try host.publish_replica(database, first)
+                result
+            }
+        }
+        let written: Option<()> = try {
+            proceed()?
+            let child = engine.manage(1, operation("fork")?)?
+            std.sys.Stdio.write_out("fork $child\n")?
+        }
+        let published = std.tasks.Task.join_ok(move work)
+        if written.is_none() || published.is_none() { fail commit.Error.Invalid }
+    }
+    let .Some(next) = engine.replica_archive(.Some(first.cursor()))? else { fail commit.Error.Invalid }
+    host.publish_replica(database, next)?
+}
+
+// One operation from the driver's trace. The driver owns every expected
+// result and replays the same requests after promotion and restore.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Step {
+    op: str, now: u64, branch: u64, principal: str, run: str, limit: u64,
+    method: str, path: str, text: str,
+}
+
+priv fn failure_code(reply: executor.Reply) -> Option<str> {
+    for item in reply.results { if item is .Failure(detail) { return .Some(detail.code.clone()) } }
+    .None
+}
+
+// Return tags, or the rows of a single SELECT from the requested path.
+priv fn sql_reply(reply: executor.Reply) -> str fails { commit.Error } {
+    if failure_code(reply) is .Some(code) { return "error $code" }
+    let tags: Vec<str> = []
+    for item in reply.results {
+        match item {
+            .Command(tag) => tags.push(tag.clone()),
+            .Rows { rows, .. } if reply.results.len() == 1 => return std.json.encode(rows),
+            _ => fail commit.Error.Invalid,
+        }
+    }
+    std.json.encode(tags)
+}
+
+priv fn perform(mut e: transactions.Engine, step: Step, replicated: bool) -> str
+    needs { std.sys.Fs, commit.Events, runtime.Objects, parser.PgQuery, executor.Pglz }
+    fails { std.sys.IoError, commit.Error, branches.Error, transactions.Error } {
+    let actor = branches.Actor { principal: step.principal.clone(), run: .Some(step.run.clone()) }
+    match step.op {
+        "manage" => {
+            let reply = control.submit(mut e, step.now, actor, step.method, step.path, step.text)?
+            "${reply.status} ${reply.body}"
+        },
+        "outcome" => {
+            let reply = control.outcome(mut e, step.now, step.principal, step.text)?
+            "${reply.status} ${reply.body}"
+        },
+        "branches" => control.listing(mut e, step.now, false, .None)?.body,
+        "version" => {
+            // A replicated position needs a fresh majority decision.
+            if !replicated { return "${e.version()?}" }
+            let .Some(cut) = e.replica_archive(.None)? else { fail commit.Error.Invalid }
+            let (position, _) = cut.cursor()
+            "$position"
+        },
+        // The administrator's allowance is configuration. Only the amount
+        // already spent by the principal comes from the committed history.
+        "work" | "spent" => {
+            let work = e.set_work_budget(step.principal, .{ rows: .Some(step.limit) })?
+            if step.op == "spent" {
+                let spent = e.work_usage(work)?.spent
+                return "${spent.rows} ${spent.write_bytes}"
+            }
+            let session = executor.Session.for_work(step.branch, work)
+            sql_reply(session.query(mut e, step.now, step.text)?)?
+        },
+        "sql" => {
+            let session = executor.Session.new(step.branch)
+            sql_reply(session.query(mut e, step.now, step.text)?)?
+        },
+        "heap" | "index" => {
+            let session = executor.Session.new(step.branch)
+            let path: executor.Path = if step.op == "heap" { .Heap } else { .Index(step.path.clone()) }
+            let reply = session.execute(mut e, step.now, step.text, path)?
+            // Reject a fallback to the other access path.
+            if reply.results.len() == 1 && reply.results[0] is .Rows { path: used, .. } && used != path { fail commit.Error.Invalid }
+            sql_reply(reply)?
+        },
+        "publish" if replicated => {
+            let .Some(cut) = e.replica_archive(.None)? else { fail commit.Error.Invalid }
+            host.publish_replica(.{ bytes: [2; 16] }, cut)?
+            let (position, _) = cut.cursor()
+            "published $position"
+        },
+        _ => fail commit.Error.Invalid,
+    }
+}
+
+// Reopen the same history as a founding leader, a promoted member or the
+// restored single writer. This drives the engine without its SQL server.
+priv fn operate(args: Vec<str>)
+    needs { std.sys.Fs, std.sys.Random, commit.Events, runtime.Objects, parser.PgQuery, executor.Pglz }
+    fails { std.sys.IoError, branches.Error, commit.Error, transactions.Error } {
+    let database: types.DatabaseId = .{ bytes: [2; 16] }
+    let replicated = args[1] != "operate-local"
+    let db = if !replicated { branches.Database.open(args[0], .Recover, database)? } else {
+        let .Ok(address) = try std.sys.SocketAddr.parse(args[4]) else { fail commit.Error.Invalid }
+        let first = args[2] == "1"
+        let member: u8 = if first { 1 } else { 2 }
+        let epoch: Option<u64> = try std.num.parse_u64(args[2])
+        let cluster: [u8; 16] = [0; 16]
+        if first { cluster = [9; 16]; runtime.claim_cluster(database.bytes, cluster)? }
+        let node = replication.Replica.open(args[0], if first { .Create } else { .Recover }, database, member, cluster)?
+        branches.Database.remote(move node, replication.Peer.tcp(address, 3)?, epoch ?? fail commit.Error.Invalid)?
+    }
+    let engine = transactions.Engine.new(move db)
+    defer transactions.Engine.close(move engine)
+    let pipe = replication.Peer.new(0, 1)?
+    pipe.send("ready")?
+    loop {
+        let line = pipe.receive(.Invalid)?
+        if line == "close" { return }
+        let .Ok(step) = try std.json.decode<Step>(line) else { fail commit.Error.Invalid }
+        pipe.send(perform(mut engine, step, replicated)?)?
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random,
+    std.sys.Clock, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     let args = std.os.args()
-    if args.len() != 3 && (args.len() < 3 || (args[1] != "archive" && args[1] != "s3")) { return 2 }
+    if args.len() < 3 { return 2 }
     provide { zerolith.kvcheck.Gate } {
         try {
             if args[1] == "archive" {
@@ -133,7 +383,75 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std
             } else if args[1] == "s3" {
                 let port = std.num.parse_u64(args[2])?
                 provide { runtime.Curl, runtime.LoopbackS3(port, "zdb", 67108864) } { archive(args)? }
-            } else { branch_run(args[0], args[1])? }
+            } else if args.len() == 5 && (args[1] == "publish-local" || args[1] == "cold-local") {
+                provide { runtime.LocalObjects } { publication(args)? }
+            } else if args.len() == 5 && (args[1] == "publish" || args[1] == "cold") {
+                let port = std.num.parse_u64(args[3])?
+                provide { runtime.Curl, runtime.LoopbackS3(port, "zdb", 67108864) } { publication(args)? }
+            } else if args.len() == 5 && args[1] == "ha-live" {
+                let port = std.num.parse_u64(args[3])?
+                provide { runtime.Curl, runtime.LoopbackS3(port, "zdb", 67108864), commit.Silent, replication.Tcp, std.tasks.PoolTasks } {
+                    replicated_fork(args)?
+                }
+            } else if args.len() == 5 && (args[1] == "operate" || args[1] == "operate-local") {
+                let port = std.num.parse_u64(args[3])?
+                provide { runtime.Curl, runtime.LoopbackS3(port, "zdb", 67108864), commit.Silent, replication.Tcp, parser.PgQuery, executor.Pglz } {
+                    operate(args)?
+                }
+            } else if args.len() == 5 && args[1] == "closed-live" {
+                let port = std.num.parse_u64(args[3])?
+                let database: types.DatabaseId = .{ bytes: [2; 16] }
+                let prefix = "database-v2/${std.enc.hex_str(database.bytes)}"
+                provide { runtime.Curl, runtime.LoopbackS3(port, "zdb", 67108864) } {
+                    let (pin, authorized) = {
+                        let engine = transactions.Engine.new(branches.Database.open(args[0], .Recover, database)?)
+                        defer transactions.Engine.close(move engine)
+                        let pin = host.pin_archive(engine)?
+                        let prepared = host.prepare_archive(pin, prefix, .Some(parse_digest(args[4])?))?
+                        let authorized = host.authorize_archive(engine, pin, prepared)?
+                        (move pin, move authorized)
+                    }
+                    let replacement = transactions.Engine.new(branches.Database.open(args[0], .Recover, database)?)
+                    defer transactions.Engine.close(move replacement)
+                    let fresh = host.pin_archive(replacement)?
+                    defer host.Archive.close(move fresh)
+                    commit.Events.reached("authorized")?
+                    let _ = host.finish_archive(pin, authorized)?
+                }
+            } else if args.len() == 5 && args[1] == "redirect-live" {
+                let port = std.num.parse_u64(args[3])?
+                let other = std.num.parse_u64(args[4])?
+                let database: types.DatabaseId = .{ bytes: [2; 16] }
+                let prefix = "database-v2/${std.enc.hex_str(database.bytes)}"
+                let db = branches.Database.open(args[0], .Recover, database)?
+                let engine = transactions.Engine.new(move db)
+                defer transactions.Engine.close(move engine)
+                let pin = host.pin_archive(engine)?
+                defer host.Archive.close(move pin)
+                let prepared = provide { runtime.Curl, runtime.LoopbackS3(port, "zdb", 67108864) } {
+                    host.prepare_archive(pin, prefix, .None)?
+                }
+                let authorized = host.authorize_archive(engine, pin, prepared)?
+                for (endpoint, bucket) in [(port, "other"), (other, "zdb")] {
+                    provide { runtime.Curl, runtime.LoopbackS3(endpoint, bucket, 67108864) } {
+                        let refused = try {
+                            let _ = host.finish_archive(pin, authorized)?
+                            false
+                        } catch { commit.Error.Invalid => true, _ => ? }
+                        if !refused { fail commit.Error.Corrupt }
+                    }
+                }
+                provide { runtime.Curl, runtime.LoopbackS3(port, "zdb", 67108864) } {
+                    let result = host.finish_archive(pin, authorized)?
+                    std.sys.Stdio.write_out("published ${result.point.position} ${std.enc.hex_str(result.token)}\n")?
+                }
+            } else if args.len() == 5 && (args[1] == "live" || args[1] == "live-fork" || args[1] == "advance-live" || args[1] == "retry-live") {
+                let port = std.num.parse_u64(args[3])?
+                provide { runtime.Curl, runtime.LoopbackS3(port, "zdb", 67108864), commit.Silent, std.tasks.PoolTasks } {
+                    live_publication(args)?
+                }
+            } else if args.len() == 3 { branch_run(args[0], args[1])? }
+            else { return 2 }
             0
         } catch {
             _ => {

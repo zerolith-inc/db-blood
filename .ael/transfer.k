@@ -40,5 +40,8 @@ ael.Flow("transfer_cases") {
 }
 
 impl.Bind(ref.flow("transfer_cases")) {
-    verified_by = [impl.file("formal/postgres/transfer.py", purpose = "Run real CSV and binary COPY, session cleanup, advisory lock and key comparator regressions on PostgreSQL.")]
+    verified_by = [
+        impl.file("formal/postgres/transfer.py", purpose = "Run real CSV and binary COPY, session cleanup, advisory lock and key comparator regressions on PostgreSQL."),
+        impl.file("formal/transfer_process.py", purpose = "Run the same reference methods on PostgreSQL and the release server before and after SIGKILL. Compare streams, late errors, lost connections, savepoints, TRUNCATE and exported bytes on permanent tables.")
+    ]
 }

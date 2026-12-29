@@ -1,0 +1,207 @@
+namespace executor
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct MaskRule {
+    table_id: u32, table_branch: u64 = 0, column_id: u64, r#type: str, action: str,
+    group: Option<str> = .None, value: Option<std.json.Value> = .None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Policy { columns: Vec<MaskRule>, revision: Option<str> = .None }
+
+// Identify the policy by its meaning. Rule order, JSON spelling, request
+// and destination do not take part. The optional label does.
+pub fn Policy.digest(policy: Policy) -> str {
+    let rules = policy.columns.clone()
+    for i in 0..rules.len() {
+        // A number keeps its source spelling. Compare the integer instead.
+        if rules[i].value is .Some(raw) && raw.as_i64() is .Some(n) { rules[i].value = .Some(std.json.Value.from_i64(n)) }
+    }
+    rules.sort_by { a, b =>
+        if a.table_branch != b.table_branch { a.table_branch.cmp(b.table_branch) }
+        else if a.table_id != b.table_id { a.table_id.cmp(b.table_id) }
+        else { a.column_id.cmp(b.column_id) }
+    }
+    let bytes = std.bytes.of_str("ZMP1")
+    bytes.push_str(std.json.encode(Policy { columns: rules, revision: policy.revision.clone() }))
+    std.enc.hex_str(std.crypto.sha256(bytes))
+}
+
+priv fn typed(field: catalog.Field, value: std.json.Value) -> keys.Value fails { catalog.Error } {
+    let text = value.as_str()
+    if custom_field(field) {
+        // A JSON number would already have lost its scale or precision.
+        let (source, raw) = if field.stored_oid == 21 { (20u64, "${value.as_i64() ?? fail catalog.Error.Invalid}") }
+            else { (705u64, text ?? fail catalog.Error.Invalid) }
+        if raw.contains("\0") { fail catalog.Error.Invalid }
+        let .Ok(cell) = try assign_cell(field, source, .Some(raw), "UTC", 0) else { fail catalog.Error.Invalid }
+        return cell
+    }
+    match field.kind {
+        .Bigint => .Bigint(value.as_i64() ?? fail catalog.Error.Invalid),
+        .Int4 => {
+            let n = value.as_i64() ?? fail catalog.Error.Invalid
+            if n.to_i32().to_i64() != n { fail catalog.Error.Invalid }
+            .Int4(n.to_i32())
+        },
+        .Boolean => boolean_cell(value.as_bool() ?? fail catalog.Error.Invalid)?,
+        .TextC | .Varchar(_) => {
+            let cell = text ?? fail catalog.Error.Invalid
+            if cell.contains("\0") || (field.is_name && cell.len() > 63) { fail catalog.Error.Invalid }
+            let .Ok(stored) = try bounded(field.kind, .Text(cell.clone())) else { fail catalog.Error.Invalid }
+            stored
+        },
+        .Bytea => {
+            let hex = text ?? fail catalog.Error.Invalid
+            if !hex.starts_with("\\x") { fail catalog.Error.Invalid }
+            let .Ok(bytes) = try std.text.from_hex(hex[2..]) else { fail catalog.Error.Invalid }
+            .Bytea(bytes)
+        },
+        _ => fail catalog.Error.Invalid,
+    }
+}
+
+priv fn boolean_cell(value: bool) -> keys.Value fails { catalog.Error } {
+    let .Ok(cell) = try convert(.Boolean, .Boolean(value), 0) else { fail catalog.Error.Invalid }
+    cell
+}
+
+// One group maps equal originals to equal replacements. PostgreSQL lets an
+// integer column reference a bigint key, so both draw from one family.
+priv fn mask_family(field: catalog.Field) -> str fails { catalog.Error } {
+    if field_oid(field) == 1700 { return "numeric" }
+    if field.stored_oid != 0 && field.stored_oid != 21 && field.stored_oid != 1042 { fail catalog.Error.Invalid }
+    match field.kind {
+        .Int4 | .Bigint => "integer", .TextC | .Varchar(_) => "text", .Bytea => "bytea",
+        // Two values cannot represent an arbitrary number of originals.
+        _ => fail catalog.Error.Invalid,
+    }
+}
+
+priv fn mask_column(mut image: Image, i: u64, rule: MaskRule, mut types_by_group: Map<str, str>,
+    mut mapping: Map<str, u64>, mut counts: Map<str, u64>) fails { catalog.Error } {
+    let field = image.table.columns[i].clone()
+    let label = type_label(field)?
+    if (label != rule.r#type && !(field.serial && rule.r#type == "integer")) || (rule.action == "constant") != rule.value.is_some() ||
+        (rule.action == "synthetic") != rule.group.is_some() { fail catalog.Error.Invalid }
+    // A generated value follows its masked inputs and accepts no other rule.
+    if !field.generated.is_empty() && rule.action != "keep" { fail catalog.Error.Invalid }
+    match rule.action {
+        "keep" => {},
+        "null" | "constant" => {
+            let value = if rule.value is .Some(raw) { typed(field, raw)? } else { keys.Value.Null }
+            for j in 0..image.rows.len() { image.rows[j][i] = value.clone() }
+        },
+        "synthetic" => {
+            let group = rule.group ?? fail catalog.Error.Invalid
+            if group.is_empty() || group.contains("\0") { fail catalog.Error.Invalid }
+            let family = mask_family(field)?
+            if types_by_group.get_view(group) is .Some(existing) && existing != family { fail catalog.Error.Invalid }
+            types_by_group.insert(group.clone(), family.clone())
+            for j in 0..image.rows.len() {
+                let original = scalar_row([image.rows[j][i].clone()])[0] ?? continue
+                // Equal values can differ in scale or in padding.
+                let .Ok(value) = try order_text(field_oid(field), original) else { fail catalog.Error.Invalid }
+                let key = "$group\0$value"
+                let id = if mapping.get_cloned(key) is .Some(n) { n } else {
+                    let n = (counts.get_cloned(group) ?? 0) + 1
+                    counts.insert(group.clone(), n)
+                    mapping.insert(key, n)
+                    n
+                }
+                image.rows[j][i] = if family == "integer" { typed(field, std.json.Value.from_u64(id))? }
+                    else if family == "numeric" { typed(field, string_value("$id"))? }
+                    else if family == "bytea" { .Bytea(std.bytes.of_str("synthetic-$id")) }
+                    else { typed(field, string_value("synthetic-$id"))? }
+            }
+        },
+        _ => fail catalog.Error.Invalid,
+    }
+}
+
+// The mapping exists only in this call. Reuse the portable validator to
+// enforce heap widths, every key and CHECK, references and rebuilt postings.
+// Definitions are copied as they are, including literals in them.
+pub fn mask_image(db: branches.Database, reader: u64, policy: Policy)
+    -> Vec<u8> fails { branches.Error, catalog.Error } {
+    let (tables, reserved) = images(db, reader)?
+    let groups: Map<str, str> = Map.new()
+    let mapping: Map<str, u64> = Map.new()
+    let counts: Map<str, u64> = Map.new()
+    let used = 0u64
+    for t in 0..tables.len() {
+        // A view stores no rows. It reads the masked base table.
+        if !tables[t].table.view.is_empty() { continue }
+        let _ = catalog.primary_column(tables[t].table)?
+        for i in 0..tables[t].table.columns.len() {
+            let number = attribute_number(tables[t].table, i)
+            let found = false
+            for rule in policy.columns {
+                if rule.table_id != tables[t].id.oid || rule.table_branch != tables[t].id.branch || rule.column_id != number { continue }
+                if found { fail catalog.Error.Invalid }
+                mask_column(mut tables[t], i, rule, mut groups, mut mapping, mut counts)?
+                found = true
+                used += 1
+            }
+            if !found { fail catalog.Error.Invalid }
+        }
+        let derived = for field in tables[t].table.columns { if !field.generated.is_empty() { break true } } else { false }
+        if !derived { continue }
+        for j in 0..tables[t].rows.len() {
+            let row = tables[t].rows[j].clone()
+            if (try generate_columns(tables[t].table, mut row)) is .Err(_) { fail catalog.Error.Invalid }
+            tables[t].rows[j] = move row
+        }
+    }
+    if used != policy.columns.len() { fail catalog.Error.Invalid }
+    serialize_view(db, reader, tables, reserved, .Some(.{ revision: policy.digest(), label: policy.revision.clone() }))?
+}
+
+pub fn masked_changes(bytes: Vec<u8>) -> Vec<types.Change> needs { Pglz } fails { catalog.Error } {
+    rebuild(bytes)?
+}
+
+// A visible row can have provenance the caller must not learn about.
+pub enum RowOrigin { Absent, Unavailable, Known(branches.Attribution) }
+
+pub fn row_origin(db: branches.Database, reader: u64, name: str, key: std.json.Value)
+    -> RowOrigin fails { branches.Error, catalog.Error } {
+    // Accept schema.table when no public table has that complete name.
+    let owner = relation_name("", name)
+    if db.get(reader, catalog.table_key(owner)?)?.is_none() {
+        let parts = name.split(".")
+        if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() { return .Absent }
+        owner = relation_name(parts[0], parts[1])
+    }
+    let .Some(data) = db.get(reader, catalog.table_key(owner)?)? else { return .Absent }
+    if data.is_empty() { return .Absent }
+    let table = catalog.decode(data)?
+    let positions = catalog.primary_columns(table)?
+    if positions.is_empty() { fail catalog.Error.Invalid }
+    let kinds: Vec<keys.Kind> = []
+    let values: Vec<keys.Value> = []
+    for i in 0..positions.len() {
+        let field = table.columns[positions[i]]
+        kinds.push(field.kind)
+        values.push(if key is .Object { keys: names, values: cells } {
+            if names.len() != positions.len() { fail catalog.Error.Invalid }
+            let at = for j in 0..names.len() { if names[j] == field.name { break j } } else { fail catalog.Error.Invalid }
+            typed(field, cells[at])?
+        } else if key is .List { items } {
+            if items.len() != positions.len() { fail catalog.Error.Invalid }
+            typed(field, items[i])?
+        } else {
+            if positions.len() != 1 { fail catalog.Error.Invalid }
+            typed(field, key)?
+        })
+    }
+    for i in 0..positions.len() {
+        let .Ok(cell) = try key_cell(table.columns[positions[i]], values[i]) else { fail catalog.Error.Invalid }
+        values[i] = cell
+    }
+    let .Some(heap) = db.get(reader, catalog.composite(owner, kinds, values)?)? else { return .Absent }
+    if db.attribution(reader, heap)? is .Some(by) { return .Known(by) }
+    .Unavailable
+}

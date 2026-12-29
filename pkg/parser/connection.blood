@@ -1,0 +1,83 @@
+namespace parser
+
+// Values fixed when a client authenticates, plus the int4 constant that
+// drivers select beside them to check a new connection.
+@derive(Copy, Eq, Show)
+pub enum ConnectionValue { Int4(i64), CurrentUser, SystemUser, CurrentDatabase, BackendPid, Encrypted }
+
+@derive(Eq, Show)
+pub struct ConnectionTarget { value: ConnectionValue, name: str }
+
+priv fn function_name(call: std.json.DocNode) -> str fails { NotFound } {
+    fields(call, ["funcname", "funcformat", "location"])?
+    let names = child(call, "funcname")?
+    // SYSTEM_USER is grammar for a qualified call. A quoted "system_user"()
+    // names an ordinary function that does not exist.
+    let grammar = text(call, "funcformat")? == "COERCE_SQL_SYNTAX"
+    let last = if grammar { 1u64 } else { 0u64 }
+    if names.len() != last + 1 { fail NotFound {} }
+    let name = text(child(names.at(last) ?? fail NotFound {}, "String")?, "sval")?
+    if grammar != (name == "system_user") { fail NotFound {} }
+    name
+}
+
+priv fn plain_column(node: std.json.DocNode, name: str) -> bool fails { NotFound } {
+    let .Column(field) = reference(node)? else { return false }
+    field.name == name && field.qualifier == Qualifier {}
+}
+
+priv fn connection_value(node: std.json.DocNode, own_row: bool) -> (ConnectionValue, str) fails { NotFound } {
+    if node.get("TypeCast") is .Some(cast) {
+        check_cast(cast, "int4")?
+        let .Integer(n) = literal(child(cast, "arg")?)? else { fail NotFound {} }
+        if n < std.i32.MIN.to_i64() || n > std.i32.MAX.to_i64() { fail NotFound {} }
+        return (.Int4(n), "int4")
+    }
+    if node.get("SQLValueFunction") is .Some(value) {
+        if text(value, "op")? != "SVFOP_CURRENT_USER" { fail NotFound {} }
+        return (.CurrentUser, "current_user")
+    }
+    if node.get("ColumnRef").is_some() {
+        if !own_row || !plain_column(node, "ssl")? { fail NotFound {} }
+        return (.Encrypted, "ssl")
+    }
+    let name = function_name(child(node, "FuncCall")?)?
+    let value: ConnectionValue = match name {
+        "current_database" => .CurrentDatabase,
+        "pg_backend_pid" => .BackendPid,
+        "system_user" => .SystemUser,
+        _ => fail NotFound {},
+    }
+    (value, name)
+}
+
+// pg_stat_ssl is supported only for the caller's own backend.
+priv fn own_backend(node: std.json.DocNode) fails { NotFound } {
+    let range = child(one(child(node, "fromClause")?)?, "RangeVar")?
+    fields(range, ["relname", "inh", "relpersistence", "location"])?
+    if text(range, "relname")? != "pg_stat_ssl" { fail NotFound {} }
+    let expr = child(child(node, "whereClause")?, "A_Expr")?
+    fields(expr, ["kind", "name", "lexpr", "rexpr", "location"])?
+    if text(expr, "kind")? != "AEXPR_OP" ||
+        text(child(one(child(expr, "name")?)?, "String")?, "sval")? != "=" ||
+        !plain_column(child(expr, "lexpr")?, "pid")? ||
+        function_name(child(child(expr, "rexpr")?, "FuncCall")?)? != "pg_backend_pid" { fail NotFound {} }
+}
+
+priv fn connection_values(node: std.json.DocNode) -> Statement fails { NotFound } {
+    fields(node, ["targetList", "fromClause", "whereClause", "limitOption", "op"])?
+    ordinary(node)?
+    let own_row = node.get("fromClause").is_some()
+    if own_row { own_backend(node)? } else if node.get("whereClause").is_some() { fail NotFound {} }
+    let list = child(node, "targetList")?
+    let targets: Vec<ConnectionTarget> = []
+    let entries = list.elems()
+    while entries.next(list) is .Some(entry) {
+        let target = child(entry, "ResTarget")?
+        fields(target, ["name", "val", "location"])?
+        let (value, name) = connection_value(child(target, "val")?, own_row)?
+        if target.get("name").is_some() { name = text(target, "name")? }
+        targets.push(.{ value, name })
+    }
+    .ConnectionValues(targets)
+}

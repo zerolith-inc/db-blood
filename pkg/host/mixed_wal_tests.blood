@@ -1,0 +1,231 @@
+namespace host
+
+@tag("live")
+test "refuse mixed WAL before uploading or reclaiming a stopped verification" {
+    provide { std.sys.Host, runtime.LocalObjects, commit.Silent } {
+        let source = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move source)
+        let dest = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dest)
+        let database: types.DatabaseId = .{ bytes: [2; 16] }
+        {
+            let db = branches.Database.open(source.path(), .Create, database)?
+            defer branches.Database.close(move db)
+            assert db.apply(1, .Write { branch: 0, changes: [.{ key: [1], value: .Some([2]) }] })? == 1
+        }
+        let log = source.join("log2-0/wal.v2")?
+        let clean = std.sys.Fs.read(log)?
+        let bad = clean.clone()
+        bad[0] = bad[0] ^ 1
+        let mixed = clean.clone()
+        mixed.push_str("ZWL1")
+        let slot = source.join(".archive-v2")?
+        let replay = "$slot/replay-${std.enc.hex_str(database.bytes)}"
+        std.sys.Fs.create_dir_mode(slot, 0o700)?
+        std.sys.Fs.create_dir_mode(replay, 0o700)?
+        std.sys.Fs.write("$replay/prior", [9])?
+        for damaged in [bad, mixed] {
+            std.sys.Fs.write(log, damaged)?
+            assert (try { let _ = archive(source.path(), dest.path(), database, .None)?; false } catch {
+                commit.Error.Corrupt => true, _ => ?
+            })
+            assert std.sys.Fs.list(dest.path())?.is_empty()
+            assert std.sys.Fs.read(log)? == damaged
+            assert std.sys.Fs.read("$replay/prior")? == [9]
+            assert !std.sys.Fs.exists(source.join("log2-0/lineage.v3")?)?
+        }
+    }
+}
+
+@tag("live")
+test "live archive rejects a legacy WAL suffix before pin and before receipt" {
+    provide { std.sys.Host, commit.Silent } {
+        let source = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move source)
+        let db = branches.Database.open(source.path(), .Create, .{ bytes: [2; 16] })?
+        defer branches.Database.close(move db)
+        assert db.apply(1, .Write { branch: 0, changes: [.{ key: [1], value: .Some([2]) }] })? == 1
+        let log = source.join("log2-0/wal.v2")?
+        let mixed = std.sys.Fs.read(log)?
+        mixed.push_str("ZWL1")
+        let (version, cut) = db.pin_archive()?
+        assert version == 1
+        std.sys.Fs.write(log, mixed)?
+        let refused = try {
+            db.record_archive(cut, .{ base: [1; 32], candidate: [2; 32], pending: .None })?
+            false
+        } catch { commit.Error.Corrupt => true, _ => ? }
+        assert commit.ArchiveCut.close(move cut)
+        assert refused
+        assert !std.sys.Fs.exists(source.join("log2-0/lineage.v3")?)?
+        assert (try { let _ = db.pin_archive()?; false } catch { commit.Error.Corrupt => true, _ => ? })
+        assert !std.sys.Fs.exists(source.join(".archive-v2")?)?
+        assert std.sys.Fs.read(log)? == mixed
+    }
+}
+
+priv layer MixAfterUpload(path: str): commit.Events needs { std.sys.Fs } {
+    fn reached(stage: str) fails { std.sys.IoError } {
+        if stage == "uploaded" { std.sys.Fs.write(path, std.bytes.of_str("ZWL1"))? }
+    }
+}
+
+@tag("live")
+test "quiescent archive rejects a legacy WAL suffix introduced during upload" {
+    provide { std.sys.Host, runtime.LocalObjects, commit.Silent } {
+        let source = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move source)
+        let dest = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dest)
+        let database: types.DatabaseId = .{ bytes: [2; 16] }
+        let db = branches.Database.open(source.path(), .Create, database)?
+        branches.Database.close(move db)
+        let log = source.join("log2-0/wal.v2")?
+        provide { MixAfterUpload(log) } {
+            assert (try { let _ = archive(source.path(), dest.path(), database, .None)?; false } catch {
+                commit.Error.Corrupt => true, _ => ?
+            })
+        }
+        assert std.sys.Fs.read(log)? == std.bytes.of_str("ZWL1")
+        assert !std.sys.Fs.exists(source.join("log2-0/lineage.v3")?)?
+        assert selected(dest.path(), database)?.is_none()
+    }
+}
+
+@tag("live")
+test "a torn V2 suffix permits recovery, a new write and archive retry" {
+    provide { std.sys.Host, runtime.LocalObjects, commit.Silent } {
+        let source = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move source)
+        let dest = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dest)
+        let database: types.DatabaseId = .{ bytes: [2; 16] }
+        let db = branches.Database.open(source.path(), .Create, database)?
+        branches.Database.close(move db)
+        let log = source.join("log2-0/wal.v2")?
+        std.sys.Fs.write(log, std.bytes.of_str("ZWL2"))?
+        let old = archive(source.path(), dest.path(), database, .None)?
+        assert old.point.end == 0
+        assert std.sys.Fs.read(log)? == std.bytes.of_str("ZWL2")
+        {
+            let writer = branches.Database.open(source.path(), .Recover, database)?
+            defer branches.Database.close(move writer)
+            assert writer.apply(1, .Write { branch: 0, changes: [.{ key: [1], value: .Some([2]) }] })? == 1
+        }
+        let next = archive(source.path(), dest.path(), database, .Some(old.token))?
+        assert next.point.position == 1
+        assert next.point.end == std.sys.Fs.read(log)?.len()
+    }
+}
+
+@tag("live")
+test "legacy archive scratch fences ordinary writes and checkpoints on an open writer" {
+    provide { std.sys.Host, commit.Silent } {
+        for checkpoint in [false, true] {
+            let source = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move source)
+            let db = branches.Database.open(source.path(), .Create, .{ bytes: [2; 16] })?
+            defer branches.Database.close(move db)
+            let write = branches.Command.Write { branch: 0, changes: [.{ key: [1], value: .Some([2]) }] }
+            assert db.apply(1, write)? == 1
+            let log = source.join("log2-0")?
+            let wal = std.sys.Fs.read("$log/wal.v2")?
+            let head = std.sys.Fs.read("$log/head.v2")?
+            let manifest = std.sys.Fs.read(source.join("current.v3")?)?
+            let slot = source.join(".archive-v2")?
+            for dir in [slot.clone(), "$slot/log2-0"] { std.sys.Fs.create_dir_mode(dir, 0o700)? }
+            let path = "$slot/log2-0/wal.v2"
+            std.sys.Fs.write(path, std.bytes.of_str("ZWL1"))?
+            let rejected = try {
+                let _ = db.apply(2, if checkpoint { .Checkpoint } else { write })?
+                false
+            } catch { commit.Error.Corrupt => true, _ => ? }
+            assert rejected
+            assert std.sys.Fs.read("$log/wal.v2")? == wal
+            assert std.sys.Fs.read("$log/head.v2")? == head
+            assert std.sys.Fs.read(source.join("current.v3")?)? == manifest
+            assert std.sys.Fs.list(source.path())?.len() == 3
+            assert std.bytes.eq(std.sys.Fs.read(path)?, "ZWL1")
+        }
+    }
+}
+
+@tag("live")
+test "a live archive pin admits writes across checkpoint and replay cleanup" {
+    provide { std.sys.Host, commit.Silent } {
+        let source = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move source)
+        let db = branches.Database.open(source.path(), .Create, .{ bytes: [2; 16] })?
+        defer branches.Database.close(move db)
+        let write = branches.Command.Write { branch: 0, changes: [.{ key: [1], value: .Some([2]) }] }
+        assert db.apply(1, write)? == 1
+        let (_, pin) = db.pin_archive()?
+        let replay = "${pin.path}/.verify-0"
+        std.sys.Fs.make_dir_all("$replay/log2-0")?
+        for name in ["current.v3", "log2-0/head.v2", "log2-0/wal.v2"] {
+            std.sys.Fs.write("$replay/$name", std.sys.Fs.read("${pin.path}/$name")?)?
+        }
+        assert db.apply(2, write)? == 2
+        assert db.apply(3, .Checkpoint)? == 3
+        assert db.apply(4, write)? == 4
+        assert commit.ArchiveCut.close(move pin)
+        assert db.apply(5, write)? == 5
+    }
+}
+
+@tag("live")
+test "a legacy second frame in a live pin fences append and rotation" {
+    provide { std.sys.Host, commit.Silent } {
+        for checkpoint in [false, true] {
+            let source = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move source)
+            let db = branches.Database.open(source.path(), .Create, .{ bytes: [2; 16] })?
+            defer branches.Database.close(move db)
+            let write = branches.Command.Write { branch: 0, changes: [.{ key: [1], value: .Some([2]) }] }
+            assert db.apply(1, write)? == 1
+            let (_, pin) = db.pin_archive()?
+            let log = source.join("log2-0")?
+            let wal = std.sys.Fs.read("$log/wal.v2")?
+            let head = std.sys.Fs.read("$log/head.v2")?
+            let manifest = std.sys.Fs.read(source.join("current.v3")?)?
+            let path = "${pin.path}/log2-0/wal.v2"
+            let mixed = wal.clone()
+            mixed.push_str("ZWL1")
+            std.sys.Fs.write(path, mixed)?
+            let rejected = try {
+                let _ = db.apply(2, if checkpoint { .Checkpoint } else { write })?
+                false
+            } catch { commit.Error.Corrupt => true, _ => ? }
+            assert !commit.ArchiveCut.close(move pin)
+            assert rejected
+            assert std.sys.Fs.read("$log/wal.v2")? == wal
+            assert std.sys.Fs.read("$log/head.v2")? == head
+            assert std.sys.Fs.read(source.join("current.v3")?)? == manifest
+            assert std.sys.Fs.read(path)? == mixed
+        }
+    }
+}
+
+@tag("live")
+test "a replay can stage a reserved WAL and a partial second frame during writes" {
+    provide { std.sys.Host, commit.Silent } {
+        let source = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move source)
+        let db = branches.Database.open(source.path(), .Create, .{ bytes: [2; 16] })?
+        defer branches.Database.close(move db)
+        let write = branches.Command.Write { branch: 0, changes: [.{ key: [1], value: .Some([2]) }] }
+        assert db.apply(1, write)? == 1
+        let first = std.sys.Fs.stat(source.join("log2-0/wal.v2")?)?.len
+        assert db.apply(2, write)? == 2
+        let (_, pin) = db.pin_archive()?
+        let replay = "${pin.path}/.verify-0/log2-0"
+        std.sys.Fs.make_dir_all(replay)?
+        let path = "$replay/.wal.v2.blood-tmp-7-8"
+        let wal = std.sys.Fs.read("${pin.path}/log2-0/wal.v2")?
+        std.sys.Fs.write(path, Vec.zeroed_u8(wal.len()))?
+        assert db.apply(3, write)? == 3
+        std.sys.Fs.write(path, wal[..first + 65].to_vec())?
+        assert db.apply(4, .Checkpoint)? == 4
+        assert commit.ArchiveCut.close(move pin)
+    }
+}

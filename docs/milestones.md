@@ -1,6 +1,6 @@
 # Phase 1 implementation milestones
 
-With **direct SQL execution in M5**, you can change rows and columns independently on parent and child branches, query through indexes and read data after a restart. M6 will make the same operations available through `psql` and the CLI. M8 requires passing [all Phase 1 acceptance procedures](../.ael/phase1.k).
+M5 supports direct SQL. M6 adds local `psql` and CLI access. M8 passes [all acceptance flows](../.ael/phase1.k) for Phase 1.
 
 Complete the milestones in order. Independent implementation and verification for M6, M7 and M8 may proceed in parallel. Prioritize dependencies that block other changes and acceptance procedures that have yet to run against the product.
 
@@ -64,26 +64,36 @@ Check off a milestone only after reproducing its acceptance criteria with the Bl
 
   **Results** — `nix develop -c blood test --engine native -k executor` verified 53 cases. The [direct execution tests with real files](../pkg/executor/direct_tests.blood) sent the same 73 Query messages to the engine and PostgreSQL 18.7 and compared both full scans and index scans for 29 of them. The [restore tests](../pkg/executor/retention_tests.blood) reopened the store twice after ancestor deletion and history reclamation and checked columns, rows and indexes. See [verification coverage and remaining limitations](verification-map.md#m5-branching-and-ddl).
 
-- [ ] **M6 Local SQL server and management CLI**
+- [x] **M6 Local SQL server and management CLI**
 
   Connect `session`, `pgwire`, `control`, `cli` and `host`.
 
   **Acceptance criteria** — Start the server with `zerolith start` on a clean Linux system and load initial data with `psql`. Create branches and inspect diffs through the CLI and management API. Credentials restricted to a work branch must fail to connect to `main`. Both parent and child must retain the correct rows, columns and indexes after restart. Verify [customer isolation](../.ael/branch_scope.k) with identically named work branches, connections after access is revoked, changes to branch protection, exports and imports.
 
-  **Progress** — The [local connection checks](verification-map.md#m6-local-connections) verified administrator access to `main`, initial data loading, waits, disconnects and reading data back after shutdown. Remaining work includes branching and diffs through the management API and CLI, connections restricted to a work branch and comparisons between parent and child after restart.
+  **Results** — `nix develop -c tools/verify blood` ran the [release server](../formal/local_process.py) on fresh Linux data directories. [Workspace checks](../formal/local_workspace.py) loaded rows with `psql`, compared CLI and HTTP diffs, and verified parent and child rows, columns and indexes across two forced restarts. SQL credentials for `A/staging` could not open `main` or `B/staging`. Protection changes and revocation on live connections passed. Two restricted management principals saw only their own branches, snapshots, history and diffs, and lost access on revocation, expiry and branch retirement. [Operator checks](../formal/local_portable.py) created empty databases, moved a historical view after source removal and recovered both operations after a killed CLI or a lost reply. They also moved a work branch with 20 column types, standalone sequences, constraints, a view and a row policy through restart, export and import. Rows, types, ordering, errors and the next sequence values matched PostgreSQL 18.7. A masked copy kept its policy revision and label and restarted its sequences. The [TLS check](../formal/tls_process.py) used `sslmode=verify-full` with SCRAM and HTTPS management. [Agent work](../formal/agent_work_process.py) and [workspace protection](../formal/workspace_protection_process.py) checks covered staged reviews, approvals, masked roots, shared budgets, provenance, retention and tracked SQL outcomes across SIGKILL.
+
+  SCRAM has no channel binding. All local clients share one Unix account. A review blocks any change to a standalone sequence. A session with a row or byte budget cannot use sequences and supports only the DDL listed in [catalog charges](logical-meter.md#catalog-and-sequence-encoding-v2).
 
 ## Failure handling and Phase 1 acceptance
 
-- [ ] **M7 S3, replication and operations**
+- [x] **M7 S3, replication and operations**
 
   Implement asynchronous archiving and restore in `host` and `storage`, and three-node consensus and leader changes in `replication` and `commit`.
 
   **Acceptance criteria** — Run [failure tests for all three configurations](../.ael/phase1.k) with real processes. Branching must work during S3 transfers. After disk loss, restore to the [reported external recovery point](archive-gc.md). Losing [quorum](quorum.md) must stop writes and reads of the latest state. Acknowledged updates must survive recovery. After a restart, leader change or resume from optional suspension, hold requests until recovery and authorization checks finish.
 
-- [ ] **M8 PostgreSQL compatibility and Phase 1 acceptance**
+  **Results** — `nix develop -c tools/verify acceptance three-profiles` runs release processes in `local`, `single_s3` and `ha_s3` and audits the saved client histories against acknowledged commits. The [local server](../formal/local_process.py) reopened after SIGKILL. The [single writer](../formal/single_server.py) completed a slow WAL upload and shut down during a stalled request. Both [single](../formal/s3_restore.py) and [replicated](../formal/ha_server.py) writers recovered a branch created during upload. The HA checks fenced reads and writes without a majority, raced stale and current operator logins across promotion and restart, and caught up a lagging member with 4 MiB of new row data. After loss of all three disks, an isolated writer restored exactly position 6. An occupied or unreachable archive was refused before any file reached the member directory. Nine management outcomes, branch grants, a revocation, an approval, a masked root, a tracked commit, spent work and index lookups matched the committed trace after promotion and restore.
+
+  All processes shared one Linux host with a loopback S3 server. An operator directs promotion. Automatic suspension is unavailable, so resume from suspension is untested. Separate hosts, authenticated remote storage and replicated checkpoints remain outside these results.
+
+- [x] **M8 PostgreSQL compatibility and Phase 1 acceptance**
 
   Verify the [required operations for nine clients](phase-1.md), SQL, isolation levels and wire protocol compatibility, [agent permissions, budgets and change reviews](agent-work.md), failures and recovery together.
 
   **Acceptance criteria** — Pass every procedure referenced by [`phase_one_acceptance`](../.ael/phase1.k). Record the revision, inputs, environment, results and limitations. Do not count a case as passing if only the reference model succeeds, the product lacks the implementation or the test has yet to run.
+
+  **Results** — `nix develop -c tools/verify acceptance full` passed 40 of 40 workflows with no gaps. They cover the three profiles, customer isolation, portable SQL, agent work, masking, TLS, [COPY and connection reset](../formal/transfer_process.py) and all nine clients on both `main` and a work branch. The [SQL report](../formal/postgres/surface_report.py) matched 761 of 761 Simple Query messages and 12 of 12 row policy cases on PostgreSQL 18.7. The run writes the revision, executable digests, inputs, environment, client versions and limitations to `target/evidence/phase1-acceptance.json` and refuses uncommitted changes. Repeat it on the revision you intend to use.
+
+  **These counts describe fixed inputs and client workloads, not general SQL coverage.** The server refuses other SQL with `0A000`. Examples are `BETWEEN`, `now()`, `lower()`, `CREATE TABLE AS` and stored functions. [COPY and TRUNCATE](phase-1.md#copy-truncate-and-changes-to-relation-names) and `sum`, `avg`, `min` and `max` over `numeric` match PostgreSQL. See [column types](phase-1.md#column-types) and the [verification map](verification-map.md#phase-1-acceptance) for the remaining limits.
 
 At each milestone, review the [verification scope and counterexamples](preflight.md) before changing behavior. See the [development guide](development.md) for commands.

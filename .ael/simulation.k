@@ -67,6 +67,7 @@ ael.Flow("independent_checks") {
 
 impl.Bind(ref.flow("simulation_cases")) {
     verified_by = [
+        impl.file("formal/agent_work_process.py", purpose = "Discard the SQL commit reply and recover its decision from the local release process."),
         impl.file("nativeprobe.blood", purpose = "Observe the M3 database on SimDisk with an external reply barrier and fresh reader."),
         impl.file("formal/native_probe.py", purpose = "Compare generated cycles, replay determinism, coverage and a real seeded implementation mutation."),
         impl.file("pkg/commit/simulation_tests.blood", purpose = "Reach repeated write and recovery faults using the native Blood store on SimDisk."),
@@ -78,8 +79,9 @@ impl.Bind(ref.flow("simulation_cases")) {
 
 impl.Bind(ref.invariant("observable_decision")) {
     verified_by = [
+        impl.file("formal/agent_work_process.py", purpose = "Exercise local SQL and administrator operations against a release server across SIGKILL."),
         impl.file("formal/Outcome.tla", purpose = "Model tracked decision, reply loss, earlier restore, evidence expiry and query."),
         impl.file("formal/Outcome.cfg", purpose = "Check reports against retained decision evidence for one transaction.")
     ]
-    unverified = [impl.Gap { reason = "Verify the actual tracking function, authorization and replay log under simulated and physical process, transport and storage failures." }]
+    unverified = [impl.Gap { reason = "Verify leader replacement, evidence pruning, earlier archive restore and simulated storage faults for tracked SQL." }]
 }

@@ -7,10 +7,22 @@ pub enum Error { Invalid }
 pub enum Target { Id(u64), Name(str) }
 
 @derive(Eq, Show)
-pub enum Resource { Branch(Target), Snapshot(Target) }
+pub enum Resource { Branch(Target), Snapshot(Target), Grant(u64), Credential(u64) }
 
 @derive(Eq, Show)
 pub enum Operation {
+    Read(str), Origin { target: Target, query: str },
+    Budget { principal: str, rows: Option<u64>, bytes: Option<u64>, ms: Option<u64> },
+    Preview { source: Target, checks: Option<str> },
+    CloseReview(u64),
+    Approve { review: u64, source: u64, target: u64, advance: bool },
+    Mask { source: Target, name: str, at: branches.Selector, policy: str, ttl: Option<u64> },
+    Grant { target: Resource, principal: str, role: str, rights: Vec<str>, run: Option<str>, expires: Option<u64> },
+    Export { source: Target, version: u64, output: str },
+    Import { name: str, input: str, admin: str, digest: str },
+    Provision(str),
+    Issue { grant: u64, ttl: u64, run: Option<str>, output: str },
+    Revoke(Resource),
     Fork { source: Target, at: branches.Selector, name: str, ttl: Option<u64> },
     Template { source: Target, version: u64, name: str },
     Protection { target: Target, protected: bool },
@@ -25,10 +37,17 @@ pub enum Operation {
     SnapshotView(Target),
     Diff { left: Target, right: Target },
     History,
-    Show(str),
+    Show { id: str, operator: bool },
 }
 
-pub struct Command { json: bool, request_id: Option<str>, operation: Operation, page_options: str = "", parent: Option<str> = .None }
+pub struct Command {
+    json: bool, request_id: Option<str>, operation: Operation, page_options: str = "", parent: Option<Target> = .None,
+    remote: Option<Endpoint> = .None,
+}
+
+// An HTTPS origin and the file of CA certificates that authenticates it.
+@derive(Eq, Show)
+pub struct Endpoint { url: str, ca: str }
 pub struct Request { method: str, path: str, body: str }
 
 @derive(cli.Command)
@@ -37,14 +56,37 @@ priv struct Args {
     words: Vec<str>,
     @cli.Command(count: true)
     json: u64,
+    api_url: Option<str>,
+    ca_cert: Option<str>,
+    @cli.Command(count: true)
+    operator: u64,
     @cli.Command(prescan: true)
     request_id: Option<str>,
+    branch: Option<str>,
+    principal: Option<str>,
+    sql_role: Option<str>,
+    rights: Option<str>,
+    expires_at: Option<str>,
+    grant: Option<str>,
+    credential: Option<str>,
+    output: Option<str>,
+    input: Option<str>,
+    admin: Option<str>,
+    sha256: Option<str>,
     from: Option<str>,
     from_template: Option<str>,
+    parent_id: Option<str>,
     snapshot: Option<str>,
     at: Option<str>,
     ttl: Option<str>,
     seconds: Option<str>,
+    into: Option<str>, checks: Option<str>, source_version: Option<str>, target_version: Option<str>,
+    rows: Option<str>, write_bytes: Option<str>, execution_ms: Option<str>,
+    policy: Option<str>, table: Option<str>, key: Option<str>,
+    @cli.Command(count: true)
+    allow_identity_advance: u64,
+    @cli.Command(count: true)
+    retention: u64,
     left_version: Option<str>,
     left_at: Option<str>,
     right_version: Option<str>,
@@ -130,8 +172,55 @@ priv fn create(a: Args, branch: bool) -> Operation fails { Error } {
     else { .Pin { source, at, name: dest } }
 }
 
+priv fn access(a: Args) -> Operation fails { Error } {
+    if a.words.len() != 2 || a.from.is_some() || a.at.is_some() || a.seconds.is_some() ||
+        a.clear != 0 || a.from_template.is_some() { fail .Invalid }
+    if a.words[1] == "grant" {
+        if a.grant.is_some() || a.credential.is_some() || a.output.is_some() || a.ttl.is_some() { fail .Invalid }
+        let scope: Resource = match (a.branch, a.snapshot) {
+            (.Some(name), .None) => .Branch(target(name)?),
+            (.None, .Some(id)) => .Snapshot(.Id(number(id)?)),
+            _ => fail .Invalid,
+        }
+        let .Some(principal) = a.principal else { fail .Invalid }
+        let .Some(role) = a.sql_role else { fail .Invalid }
+        let .Some(rights) = a.rights else { fail .Invalid }
+        return .Grant { target: scope, principal: principal.clone(), role: role.clone(),
+            rights: rights.split(","), run: a.run_id.clone(), expires: lifetime(a.expires_at)? }
+    }
+    if a.branch.is_some() || a.snapshot.is_some() || a.principal.is_some() || a.sql_role.is_some() ||
+        a.rights.is_some() || a.expires_at.is_some() { fail .Invalid }
+    if a.words[1] == "issue" {
+        if a.credential.is_some() { fail .Invalid }
+        let .Some(grant) = lifetime(a.grant)? else { fail .Invalid }
+        let .Some(ttl) = lifetime(a.ttl)? else { fail .Invalid }
+        let .Some(output) = a.output else { fail .Invalid }
+        if output.is_empty() || output.starts_with("-") { fail .Invalid }
+        return .Issue { grant, ttl, run: a.run_id.clone(), output: output.clone() }
+    }
+    if a.words[1] != "revoke" || a.ttl.is_some() || a.output.is_some() || a.run_id.is_some() { fail .Invalid }
+    match (lifetime(a.grant)?, lifetime(a.credential)?) {
+        (.Some(id), .None) => .Revoke(.Grant(id)),
+        (.None, .Some(id)) => .Revoke(.Credential(id)),
+        _ => fail .Invalid,
+    }
+}
+
 priv fn operation(a: Args) -> Operation fails { Error } {
+    if agent_command(a)? is .Some(op) { return op }
+    let importing = a.words.len() == 3 && a.words[0] == "branch" && a.words[1] == "import"
+    if !importing && (a.input.is_some() || a.admin.is_some() || a.sha256.is_some()) { fail .Invalid }
+    if !a.words.is_empty() && a.words[0] == "access" { return access(a)? }
+    if a.branch.is_some() || a.principal.is_some() || a.sql_role.is_some() || a.rights.is_some() ||
+        a.expires_at.is_some() || a.grant.is_some() || a.credential.is_some() { fail .Invalid }
     let words = a.words
+    if a.output is .Some(path) {
+        if words.len() != 3 || words[0] != "branch" || words[1] != "export" || path.is_empty() ||
+            path.starts_with("-") || a.from_template.is_some() || a.from.is_some() || a.snapshot.is_some() ||
+            a.ttl.is_some() || a.clear != 0 || a.seconds.is_some() { fail .Invalid }
+        let .Version(version) = cut(a.at)? else { fail .Invalid }
+        return .Export { source: target(words[2])?, version, output: path.clone() }
+    }
     if a.from_template.is_some() && (words.len() != 3 || words[0] != "branch" || words[1] != "create") { fail .Invalid }
     if words.len() == 1 && words[0] == "history" {
         if a.request_id.is_some() || a.from.is_some() || a.snapshot.is_some() || a.at.is_some() ||
@@ -149,6 +238,13 @@ priv fn operation(a: Args) -> Operation fails { Error } {
     if a.clear != 0 || a.seconds.is_some() { fail .Invalid }
     if (branch || snapshot) && words[1] == "create" { return create(a, branch)? }
     if a.from.is_some() || a.snapshot.is_some() || a.ttl.is_some() { fail .Invalid }
+    if importing {
+        let .Some(path) = a.input else { fail .Invalid }
+        let .Some(admin) = a.admin else { fail .Invalid }
+        let .Some(digest) = a.sha256 else { fail .Invalid }
+        if a.at.is_some() || path.is_empty() || path.starts_with("-") || admin.is_empty() || admin.starts_with("-") { fail .Invalid }
+        return .Import { name: name(words[2])?, input: path.clone(), admin: admin.clone(), digest: digest.clone() }
+    }
     if branch && words[1] == "view" && words.len() == 3 {
         if a.request_id.is_some() || a.at.is_none() { fail .Invalid }
         return .BranchView { target: target(words[2])?, at: cut(a.at)? }
@@ -161,6 +257,7 @@ priv fn operation(a: Args) -> Operation fails { Error } {
     if branch && words.len() == 3 && (words[1] == "protect" || words[1] == "unprotect") {
         return .Protection { target: target(words[2])?, protected: words[1] == "protect" }
     }
+    if words[0] == "database" && words[1] == "create" && words.len() == 3 { return .Provision(name(words[2])?) }
     if a.request_id.is_some() { fail .Invalid }
     if snapshot && words[1] == "view" && words.len() == 3 {
         return .SnapshotView(target(words[2], false)?)
@@ -173,7 +270,7 @@ priv fn operation(a: Args) -> Operation fails { Error } {
     }
     if words[0] == "request" && words[1] == "show" && words.len() == 3 {
         check_request_id(words[2])?
-        return .Show(words[2].clone())
+        return .Show { id: words[2].clone(), operator: a.operator == 1 }
     }
     fail .Invalid
 }
@@ -290,21 +387,50 @@ priv fn page_options(a: Args, op: Operation) -> str fails { Error } {
     out
 }
 
+// Accept only https://HOST:PORT. Credentials belong in ZEROLITH_TOKEN and
+// paths belong to the API, so refuse a URL that carries either.
+priv fn endpoint(url: Option<str>, ca: Option<str>) -> Option<Endpoint> fails { Error } {
+    if url.is_none() && ca.is_none() { return .None }
+    let .Some(text) = url else { fail .Invalid }
+    let .Some(file) = ca else { fail .Invalid }
+    let .Ok(authority) = try text.strip_prefix("https://") else { fail .Invalid }
+    for b in std.bytes.of_str(authority) {
+        let host = std.text.is_ascii_alpha(b) || std.text.is_ascii_digit(b) || b == '.' || b == '-' || b == ':' || b == '[' || b == ']'
+        if !host { fail .Invalid }
+    }
+    let parts = authority.split(":")
+    let port: Option<u16> = try std.num.parse_u16(parts[parts.len() - 1])
+    if parts.len() < 2 || parts[0].is_empty() || port.is_none() || port == .Some(0) { fail .Invalid }
+    if file.is_empty() || file.starts_with("-") { fail .Invalid }
+    .Some(.{ url: text.clone(), ca: file.clone() })
+}
+
 pub fn parse(args: Vec<str>) -> Command fails { Error } {
     let .Ok(a) = try cli.parse<Args>(args) else { fail .Invalid }
     if a.json > 1 { fail .Invalid }
     if a.request_id is .Some(id) { check_id_option(args, id)? }
-    let parent: Option<str> = .None
-    if a.words.len() == 3 && a.words[0] == "branch" && a.words[1] == "create" && a.words[2].contains("/") {
+    let parent: Option<Target> = .None
+    if a.words.len() == 3 && a.words[0] == "branch" && (a.words[1] == "create" || a.words[1] == "mask") && a.words[2].contains("/") {
         if a.from_template.is_some() { fail .Invalid }
         check_path(a.words[2])?
         let parts = a.words[2].split("/")
         let leaf = parts[parts.len() - 1].clone()
         let .Ok(path) = try a.words[2].strip_suffix("/$leaf") else { fail .Invalid }
-        parent = .Some(path)
+        parent = .Some(.Name(path))
         a.words[2] = leaf
     }
     let op = operation(a)?
+    if op is .Preview { .. } && a.into is .Some(dest) { parent = .Some(target(dest)?) }
+    if a.operator > 1 || (a.operator == 1 && !(op is .Show { .. })) { fail .Invalid }
+    if a.parent_id is .Some(value) {
+        if parent.is_some() { fail .Invalid }
+        match op {
+            .Fork { source: .Id(_), .. } | .Restore { .. } => parent = .Some(.Id(number(value)?)),
+            _ => fail .Invalid,
+        }
+    }
+    if op is .Grant { .. } || op is .Issue { .. } { a.run_id = .None }
     let options = page_options(a, op)?
-    .{ json: a.json == 1, request_id: a.request_id.clone(), operation: op, page_options: options, parent }
+    .{ json: a.json == 1, request_id: a.request_id.clone(), operation: op, page_options: options, parent,
+        remote: endpoint(a.api_url, a.ca_cert)? }
 }
