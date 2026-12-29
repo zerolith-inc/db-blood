@@ -156,6 +156,10 @@ reconnect and `\d public.notes`. It checks each of the eleven underlying
 catalog results as well as the display. A second table exercises DDL inside
 a transaction, rollback and index removal. Index definitions quote keywords
 according to PostgreSQL 18.7's `pg_get_keywords()` and `quote_ident`.
+The [catalog join check](../formal/catalog_joins.py) describes one of 30
+primary-key tables and compares selective joins, duplicate rows, NULL
+extension and empty descriptors. An unfiltered 108,000-row product still
+exceeds the engine's 100,000-pair limit.
 This covers Simple Query on the
 qualified `pg_catalog` subset for ordinary public tables and their indexes.
 Catalog comparisons and CASE results resolve untyped strings and NULLs
