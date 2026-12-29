@@ -45,7 +45,7 @@ Use a [representative counterexample for each invariant](../formal/vectors/prefl
 
 The check fails if an `ael.Step` points to a different operation or the flows collectively omit a required invariant. WAL replay, for example, requires file checks, local recovery and replication consensus. Substituting an index check fails even if some invariants overlap.
 
-The `operations` section of the [readiness report](../target/evidence/readiness.json) lists each operation's `actions`, preconditions, postconditions and errors. Checking the mappings cannot establish that prose is correct or that all execution paths ran. Each product operation remains `pending`.
+The `operations` section of the generated report at `target/evidence/readiness.json` lists each operation's `actions`, preconditions, postconditions and errors. Checking the mappings cannot establish that prose is correct or that all execution paths ran. Each product operation remains `pending`.
 
 ## Faults across features
 

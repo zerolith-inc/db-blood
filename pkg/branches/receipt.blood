@@ -5,6 +5,8 @@ pub struct Actor { principal: str, agent: Option<str> = .None, run: Option<str> 
 
 @derive(Eq, Show)
 pub enum Action {
+    Template { branch: u64, version: u64, name: str },
+    Protection { id: u64, protected: bool },
     Fork { branch: u64, at: Selector, name: str, ttl: Option<u64> },
     Restore { pin: u64, name: str, ttl: Option<u64> },
     Pin { branch: u64, at: Selector, name: str },
@@ -24,10 +26,14 @@ pub enum Outcome {
     Missing,
     Expired,
     Protected,
+    Protection(bool),
 }
 
 @derive(Eq, Show)
-pub struct Receipt { actor: Actor, request_id: str, action: Action, version: u64, outcome: Outcome }
+pub struct Receipt {
+    actor: Actor, request_id: str, action: Action, version: u64, outcome: Outcome,
+    parent_id: Option<u64> = .None,
+}
 
 // The enclosing WAL or checkpoint owns framing. Each receipt stores the
 // submitted selector and TTL separately from the resolved cut and deadline.
@@ -86,6 +92,16 @@ priv fn read_optional_time(mut r: std.bytes.Reader) -> Option<Option<u64>> {
 
 priv fn put_action(mut out: Vec<u8>, action: Action) fails { Error } {
     match action {
+        .Template { branch, version, name } => {
+            out.push(7)
+            out.push_u64_le(branch)
+            out.push_u64_le(version)
+            put_name(mut out, std.bytes.of_str(name))?
+        },
+        .Protection { id, protected } => {
+            out.push(if protected { 8 } else { 9 })
+            out.push_u64_le(id)
+        },
         .Fork { branch, at, name, .. } | .Pin { branch, at, name } => {
             out.push(if action is .Fork { .. } { 1 } else { 3 })
             out.push_u64_le(branch)
@@ -121,8 +137,7 @@ priv fn put_action(mut out: Vec<u8>, action: Action) fails { Error } {
     }
 }
 
-priv fn read_action(mut r: std.bytes.Reader) -> Option<Action> {
-    let tag = r.u8()?
+priv fn read_action(mut r: std.bytes.Reader, tag: u8) -> Option<Action> {
     let id = r.u64_le()?
     let action: Action = match tag {
         1 | 3 => {
@@ -142,6 +157,8 @@ priv fn read_action(mut r: std.bytes.Reader) -> Option<Action> {
         2 => .Restore { pin: id, name: read_utf8(read_name(mut r)?)?, ttl: read_optional_time(mut r)? },
         4 => .Drop(id),
         5 => .Release(id),
+        7 => .Template { branch: id, version: r.u64_le()?, name: read_utf8(read_name(mut r)?)? },
+        8 | 9 => .Protection { id, protected: tag == 8 },
         6 => .Lifetime { id, ttl: read_optional_time(mut r)? },
         _ => return .None,
     }
@@ -149,10 +166,14 @@ priv fn read_action(mut r: std.bytes.Reader) -> Option<Action> {
 }
 
 priv fn put_receipt(mut out: Vec<u8>, item: Receipt) fails { Error } {
-    put_text(mut out, item.actor.principal)?
-    put_optional_text(mut out, item.actor.agent)?
-    put_optional_text(mut out, item.actor.run)?
+    put_actor(mut out, item.actor)?
     put_text(mut out, item.request_id)?
+    // A nested destination prefixes the typed source. A top-level name
+    // and a child of branch zero are distinct namespaces.
+    if item.parent_id is .Some(parent) {
+        out.push(10)
+        out.push_u64_le(parent)
+    }
     put_action(mut out, item.action)?
     out.push_u64_le(item.version)
     match item.outcome {
@@ -175,17 +196,31 @@ priv fn put_receipt(mut out: Vec<u8>, item: Receipt) fails { Error } {
         .Missing => out.push(7),
         .Expired => out.push(8),
         .Protected => out.push(9),
+        .Protection(value) => out.push(if value { 10 } else { 11 }),
     }
 }
 
-priv fn read_receipt(mut r: std.bytes.Reader) -> Option<Receipt> {
-    let actor = Actor {
+priv fn put_actor(mut out: Vec<u8>, actor: Actor) fails { Error } {
+    put_text(mut out, actor.principal)?
+    put_optional_text(mut out, actor.agent)?
+    put_optional_text(mut out, actor.run)?
+}
+
+priv fn read_actor(mut r: std.bytes.Reader) -> Option<Actor> {
+    .Some(Actor {
         principal: read_text(mut r)?,
         agent: read_optional_text(mut r)?,
         run: read_optional_text(mut r)?,
-    }
+    })
+}
+
+priv fn read_receipt(mut r: std.bytes.Reader) -> Option<Receipt> {
+    let actor = read_actor(mut r)?
     let request_id = read_text(mut r)?
-    let action = read_action(mut r)?
+    let tag = r.u8()?
+    let parent_id: Option<u64> = if tag == 10 { .Some(r.u64_le()?) } else { .None }
+    let kind = if tag == 10 { r.u8()? } else { tag }
+    let action = read_action(mut r, kind)?
     let version = r.u64_le()?
     let outcome: Outcome = match r.u8()? {
         1 => .Created { source: r.u64_le()?, expires_at: read_optional_time(mut r)? },
@@ -197,7 +232,9 @@ priv fn read_receipt(mut r: std.bytes.Reader) -> Option<Receipt> {
         7 => .Missing,
         8 => .Expired,
         9 => .Protected,
+        10 => .Protection(true),
+        11 => .Protection(false),
         _ => return .None,
     }
-    .Some(.{ actor, request_id, action, version, outcome })
+    .Some(.{ actor, request_id, action, version, outcome, parent_id })
 }

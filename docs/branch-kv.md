@@ -1,8 +1,10 @@
 # M3 — Local key-value storage with branches
 
-The [Blood Database implementation](../pkg/branches/database.blood) supports multiple writable branches in a single database. Forking records only the parent's commit position. It writes no files and requires no copying proportional to the number of rows in the parent. Subsequent updates to the parent stay on the parent, and deletions in the child leave the parent untouched.
+The [Blood Database implementation](../pkg/branches/database.blood) supports multiple writable branches in a single database. A fork records the parent’s commit position in the write-ahead log (WAL). It shares the existing data without copying the parent’s rows. Subsequent updates to the parent stay on the parent, and deletions in the child leave the parent untouched.
 
 ## Try it
+
+For a short walkthrough with decoded values, [run the branch demo](../README.md#try-a-branch).
 
 Run these commands from the repository root. The first command [compares the results with full copies](../formal/branch_process.py) and runs forced-termination tests. The remaining commands let you try the same operations one at a time in separate processes.
 
@@ -37,6 +39,12 @@ The numbers after `view` are the branch ID and the version of its last change. O
 The database syncs ordinary operations one at a time to a [WAL for the current generation](../pkg/commit/generation.blood). Each version with changes stores only a reference to the preceding version and a delta sorted by key. A tombstone stops the search for older values. If an append or generation switch fails partway through, close the handle, recover the database, and check the outcome.
 
 At `.Checkpoint`, the database determines [which history to retain](../pkg/branches/compact.blood) and removes unnecessary updates. It reuses unchanged immutable files. After syncing the new files and the next WAL, it atomically replaces `current.v3`, which lists the files to use, and syncs the directory. Only then does it reclaim the old WAL and obsolete files. Recovery validates every file in the selected generation and replays the subsequent WAL. It rejects a WAL whose file-list checksum differs, even if its generation number matches. Missing or corrupt required files prevent startup.
+
+Each checkpoint reserves its own version. A branch drop or snapshot release needs a separate version. Recovery [replays names and IDs](../pkg/branches/retained_graph.blood) in version order, verifies each management result against the directory at that point, and compares both final directories before admitting the WAL. An occupied result requires an existing name under the same parent or in the same snapshot scope.
+
+The [checkpoint codec](../pkg/branches/codec_blocks.blood) writes a mandatory directory log after the ZBC1–4 metadata sections. It starts with a zero u32 marker, `ZBD1`, a zero u64 origin and a u64 count of raw directory edits. Even checkpoints with no raw edits include this header. Each edit records the version and the ZBE1 fork, pin, drop or release fields. Forks and pins also retain the source branch ID so the selected cut can be checked after collection. No row values are copied into this history. Directory metadata grows with the number and length of names and the number of retirements.
+
+Recovery starts at version zero and replays the recorded edits and management decisions in order. It rejects a checkpoint with no directory log, a nonzero origin or a retention floor inconsistent with its recorded times before replaying or repairing the WAL or collecting files. The original store remains untouched. Before the first checkpoint, a database can still recover from its WAL alone.
 
 The writer checks its selected files before append, after WAL sync and before acknowledging a commit. Metadata checks grow with the number of retained runs. When timestamps cannot distinguish a run change from the previous WAL write, the writer also reads that run. Recovery and checkpointing validate the complete required WAL. Like the [local store](local-kv.md), this requires one writer and stable synced bytes. The directory lock cannot serialize an external process overwriting the WAL during a system call.
 
