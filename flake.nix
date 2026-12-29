@@ -49,8 +49,9 @@
           version = "0.1.0";
           src = ./.;
           nativeBuildInputs = [ blood bloodCC ];
-          buildInputs = [ pgQuery pgPglz pkgs.llhttp pkgs.curl ];
+          buildInputs = [ pgQuery pgPglz pkgs.llhttp pkgs.curl pkgs.libxml2 ];
           BLOOD_CC = "${bloodCC}/bin/clang";
+          NIX_CFLAGS_COMPILE = "-isystem ${pkgs.libxml2.dev}/include/libxml2";
           buildPhase = ''
             export HOME=$TMPDIR
             blood check
@@ -73,9 +74,10 @@
             (pkgs.callPackage ./nix/apalache.nix { })
             (pkgs.callPackage ./nix/elle.nix { })
             (pkgs.callPackage ./nix/sqlancer.nix { })
-            git curl rclone cacert patchelf shellcheck actionlint
+            git curl libxml2 rclone cacert patchelf shellcheck actionlint
           ];
           BLOOD_CC = "${bloodCC}/bin/clang";
+          NIX_CFLAGS_COMPILE = "-isystem ${pkgs.libxml2.dev}/include/libxml2";
           ZDB_DJANGO_TESTS = "${pkgs.python3Packages.django.src}/tests";
           ZDB_PSYCOPG_TESTS = "${pkgs.python3Packages.psycopg.src}";
           ZDB_PG_TEST_BIN = "${pkgs.postgresql_18.dev}/lib/pgxs/src/test";
