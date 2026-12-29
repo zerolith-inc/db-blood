@@ -151,6 +151,52 @@ def cancel_extended(proc, main, work):
         check(work.execute("SELECT * FROM items ORDER BY id").fetchall(), [(1, "base"), (2, "keep")])
 
 
+def cancel_replacement(proc, main, work):
+    # PostgreSQL 18.7: block SELECT behind ACCESS EXCLUSIVE, cancel at
+    # its ungranted relation lock, then try the old DELETE after recovery.
+    wire = frames["wire"]
+    sync, idle = wire["message"](b"S"), (b"Z", b"I")
+    bind = wire["bind"]("", "")
+    select_sql = "SELECT * FROM items"
+    cases = [
+        (bind + sync, False),
+        (wire["describe"](b"S", "") + sync, False),
+        (wire["execute"]("") + sync, False),
+        (wire["message"](b"P", b"\0bad") + sync, False),
+        (wire["message"](b"Q", b"bad"), False),
+        (wire["parse"]("", select_sql) + sync, True),
+        (wire["message"](b"Q", frames["string"](select_sql)), True),
+    ]
+    for i, (request, replaces) in enumerate(cases):
+        with ExitStack() as stack:
+            sock = stack.enter_context(socket.socket(fileno=os.dup(work.pgconn.socket)))
+            sock.settimeout(5)
+            reader = stack.enter_context(sock.makefile("rb"))
+
+            def pair():
+                return frames["receive"](reader), frames["receive"](reader)
+
+            sock.sendall(wire["parse"]("", "DELETE FROM items") + sync)
+            check(pair(), (wire["PARSED"], idle))
+            with during_burst(proc, cli("history")["cut"], 12) as until:
+                sock.sendall(request)
+                drain = burst(stack, main, 600 + i * 12, 12)
+                check(until(main.pgconn.socket, sock), [main.pgconn.socket])
+                cancel = local["send_cancel"](stack, work)
+                until(sock)
+                local["cancel_eof"](cancel)
+                check(frames["receive"](reader), (b"E", [b"C57014"]))
+            check(frames["receive"](reader), idle)
+            drain()
+            if replaces:
+                sock.sendall(bind + wire["execute"]("") + sync)
+                check(pair(), ((b"E", [b"C26000"]), idle))
+            else:
+                sock.sendall(bind + sync)
+                check(pair(), (wire["BOUND"], idle))
+            check(work.execute("SELECT * FROM items ORDER BY id").fetchall(), [(1, "base"), (2, "keep")])
+
+
 def history_turns(proc, connect, rival, live, a):
     cut = workspace["catalog"]()["main"]["head"]
     history = f"history:0:{cut}"
@@ -397,6 +443,7 @@ def exercise(root):
         check(sorted(observed[8:]), [x] * 3 + [y] * 3)
 
         cancel_extended(proc, main, connect("queued"))
+        cancel_replacement(proc, main, connect("queued"))
         cancel_queued(proc, main, connect("queued"))
         sync_release(proc, stack, connect, main, left, a, x)
         expired_query(proc, stack, connect, main)
