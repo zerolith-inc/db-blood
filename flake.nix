@@ -59,7 +59,7 @@
             mkdir -p $out/lib $out/include
             ln -s ${pkgs.postgresql_18.dev}/include/* $out/include/
             ${pkgs.llvmPackages.llvm}/bin/llvm-ar x ${pkgs.postgresql_18.dev}/lib/libpgcommon.a pg_lzcompress.o
-            if [ "$(head -c 2 pg_lzcompress.o)" = "BC" ]; then
+            if ${pkgs.llvmPackages.llvm}/bin/llvm-bcanalyzer pg_lzcompress.o >/dev/null 2>&1; then
               ${pkgs.llvmPackages.llvm}/bin/llc -filetype=obj -relocation-model=pic -O2 pg_lzcompress.o -o pg_lzcompress.native.o
               mv pg_lzcompress.native.o pg_lzcompress.o
             fi
@@ -111,9 +111,10 @@
             chmod 1777 tmp
           '';
           config = {
+            # M6 serves the local administrator on IPv4 loopback only; omit ExposedPorts
+            # until TLS and bind-address configuration land.
             Entrypoint = [ "${zerolith}/bin/zerolith" ];
             Cmd = [ "start" "--data-dir" "/var/lib/zerolith" "--port" "5432" ];
-            ExposedPorts = { "5432/tcp" = { }; };
             Volumes = { "/var/lib/zerolith" = { }; };
             Env = [
               "SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
@@ -220,7 +221,8 @@
             default = pkgs.mkShell {
               packages = with pkgs; [
                 common.ael common.blood common.bloodCC postgresql_18
-                common.pgQuery common.pgPglz llhttp curl git jq python3
+                common.pgQuery common.pgPglz llhttp curl git jq
+                (python3.withPackages (p: [ p.psycopg ]))
               ];
               BLOOD_CC = "${common.bloodCC}/bin/clang";
               AEL_NO_DAEMON = "1";

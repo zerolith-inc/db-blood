@@ -4,10 +4,11 @@ Run the commands below from the repository root. For a first look, [try the bran
 
 ## Start here
 
-Use an unprivileged Linux (`x86_64`, `arm64`) or Apple Silicon macOS (`arm64`)
-account with Git and Nix (flakes and nix-command).
-Nix fetches Blood 0.0.25, Clang and the package dependencies on first use; the full
-verification shell (`devShells.x86_64-linux.default`) targets x86-64 Linux.
+Use an unprivileged Linux (`x86_64`, `arm64`) account with Git and Nix (flakes and
+nix-command) to build and run the local server. Apple Silicon macOS (`arm64`) can
+build the Nix package and open `nix develop`, though persistent local storage still
+relies on Linux `/proc/self/fd` path pinning. The full verification shell
+(`devShells.x86_64-linux.default`) targets x86-64 Linux.
 The root package builds and runs without Cargo or Rustup.
 
 ```sh
@@ -27,8 +28,10 @@ docker load < "$img"
 ```
 
 Multi-architecture container images (`linux/amd64`, `linux/arm64`) are published
-to `ghcr.io/zerolith-inc/db`, and portable release archives (`linux-x86_64`,
-`linux-arm64`, `macos-arm64`) are attached to tagged GitHub Releases.
+to `ghcr.io/zerolith-inc/db` (the current M6 local server binds IPv4 loopback
+only, so use `--network host` on Linux or connect from inside the container), and
+portable Linux release archives (`linux-x86_64`, `linux-arm64`) are attached to
+tagged GitHub Releases.
 
 Use `--no-link` when building with Nix. A plain `nix build` creates a
 `result` symlink in the package root. Blood 0.0.25 refuses to load a package
