@@ -33,12 +33,19 @@ priv fn catalog_column(columns: [CatalogColumn], node: std.json.Value)
     .{ field: columns[pos].field.clone(), position: parser.value_location(node), level: columns[pos].level, op: .Input(pos) }
 }
 
-priv fn catalog_literal(node: std.json.Value) -> Scalar fails { NotFound } {
+priv fn catalog_literal(node: std.json.Value) -> Scalar fails { NotFound, Diagnostic } {
     if (try node.get("boolval")) is .Ok(b) { return scalar("?column?", 16, .Some(pg_bool(b.len() != 0)), parser.value_location(node)) }
     if (try node.get("sval")) is .Ok(s) { return scalar("?column?", 705, .Some(attribute(s, "sval")?), parser.value_location(node)) }
     if (try node.get("ival")) is .Ok(n) {
         let value = if n.len() == 0 { 0i64 } else { n.get("ival")?.as_i64() ?? fail NotFound {} }
         return scalar("?column?", 23, .Some("$value"), parser.value_location(node))
+    }
+    if (try node.get("fval")) is .Ok(n) {
+        let raw = attribute(n, "fval")?
+        let position = parser.value_location(node)
+        let integer: Option<i64> = try std.num.parse_i64(raw)
+        if integer is .Some(value) { return scalar("?column?", 20, .Some("$value"), position) }
+        return scalar("?column?", 1700, .Some(decimal_cast(raw, -1, position)?), position)
     }
     if node.get("isnull")?.as_bool() == .Some(true) { return scalar("?column?", 705, .None, parser.value_location(node)) }
     fail NotFound {}
@@ -78,6 +85,13 @@ priv fn catalog_expr(data: CatalogData, columns: [CatalogColumn], expr: std.json
         if scalar_element(arg.field.oid) != 0 { fail NotFound {} }
         // Array bounds and type modifiers cannot be erased by a scalar cast.
         let kind = catalog_name(ty.get("names")?)?
+        if kind == "numeric" {
+            parser.value_fields(ty, ["names", "typemod", "location", "typmods"])?
+            let result = catalog_coerce(move arg, 1700)?
+            let modifier = decimal_modifier(ty)?
+            if modifier == -1 { return result }
+            return .{ field: .{ name: result.field.name.clone(), oid: 1700, modifier }, op: .Convert, args: [move result] }
+        }
         if kind == "bpchar" || (kind == "varchar" && (try ty.get("typmods")) is .Ok(_)) {
             parser.value_fields(ty, ["names", "typemod", "location", "typmods"])?
             let result = scalar(arg.field.name, if kind == "bpchar" { 1042 } else { 1043 }, .None, arg.position)
@@ -88,13 +102,13 @@ priv fn catalog_expr(data: CatalogData, columns: [CatalogColumn], expr: std.json
         }
         parser.value_fields(ty, ["names", "typemod", "location"])?
         let oid = match kind {
-            "uuid" => 2950u64, "bytea" => 17u64, "regproc" => 24u64, "regclass" => 2205u64, "regtype" => 2206u64, "regnamespace" => 4089u64,
+            "float4" => 700u64, "float8" => 701u64, "uuid" => 2950u64, "bytea" => 17u64, "regproc" => 24u64, "regclass" => 2205u64, "regtype" => 2206u64, "regnamespace" => 4089u64,
             "text" => 25u64, "varchar" => 1043u64, "name" => 19u64, "bool" => 16u64,
             "oid" => 26u64, "int8" => 20u64, "int2" => 21u64, "int4" => 23u64, _ => fail NotFound {},
         }
         let source = arg.field.oid
         if source != 705 && source != oid && oid != 25 && source != 25 {
-            let numeric = catalog_integer(source) || source == 26 || catalog_oid_alias(source)
+            let numeric = numeric_type(source) || source == 26 || catalog_oid_alias(source)
             if (oid == 26 || catalog_integer(oid) || catalog_oid_alias(oid)) && !numeric { fail NotFound {} }
             if oid == 16 || oid == 19 { fail NotFound {} }
         }
@@ -225,6 +239,13 @@ priv fn catalog_expr(data: CatalogData, columns: [CatalogColumn], expr: std.json
     let op = expr.get("A_Expr")?
     let kind = attribute(op, "kind")?
     let name = catalog_name(op.get("name")?)?
+    if kind == "AEXPR_OP" && (name == "-" || name == "+") && (try op.get("lexpr")) is .Err(_) {
+        let rhs = catalog_expr(data, columns, op.get("rexpr")?)?
+        let oid = rhs.field.oid
+        if !numeric_type(oid) { fail NotFound {} }
+        if name == "+" { return rhs }
+        return .{ field: .{ name: "?column?", oid }, op: .Math("-"), args: [scalar("", oid, .Some("0")), move rhs] }
+    }
     if kind == "AEXPR_OP" && (try op.get("lexpr")?.get("RowExpr")) is .Ok(left) && (try op.get("rexpr")?.get("RowExpr")) is .Ok(right) {
         return row_comparison(data, columns, left, right, name, parser.value_location(op))?
     }
@@ -296,7 +317,7 @@ priv fn catalog_expr(data: CatalogData, columns: [CatalogColumn], expr: std.json
         let a = lhs.field.oid
         let b = rhs.field.oid
         if a == 705 && b == 705 { fail Diagnostic { code: "42725", position: parser.value_location(op) } }
-        if (a == 705 || catalog_integer(a)) && (b == 705 || catalog_integer(b)) {
+        if (a == 705 || numeric_type(a)) && (b == 705 || numeric_type(b)) {
             let oid = catalog_common(a, b) ?? fail NotFound {}
             return .{ field: .{ name: "?column?", oid }, op: .Math(name.clone()),
                 args: [catalog_coerce(move lhs, oid)?, catalog_coerce(move rhs, oid)?] }
@@ -512,6 +533,17 @@ priv fn catalog_call(data: CatalogData, columns: [CatalogColumn], call: std.json
     parser.value_fields(call, ["funcname", "args", "funcformat", "location"])?
     let name = catalog_name(call.get("funcname")?)?
     if !special.is_empty() && name != special { fail NotFound {} }
+    if name == "round" || name == "trunc" {
+        let args = call.get("args")?
+        if args.len() < 1 || args.len() > 2 { fail NotFound {} }
+        let value = catalog_expr(data, columns, args.at(0)?)?
+        let oid = if args.len() == 2 || value.field.oid == 1700 { 1700u64 } else { 701u64 }
+        let result = scalar(name, oid)
+        result.op = .Call(name.clone())
+        result.args.push(catalog_coerce(move value, oid)?)
+        if args.len() == 2 { result.args.push(catalog_coerce(catalog_expr(data, columns, args.at(1)?)?, 23)?) }
+        return result
+    }
     if (try call.get("args")) is .Err(_) {
         if name == "version" { return scalar(name, 25, .Some("PostgreSQL 18.7 (Zerolith DB)")) }
         if name == "current_database" { return scalar(name, 19, .Some(data.database.clone())) }

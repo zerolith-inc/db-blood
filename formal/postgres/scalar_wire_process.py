@@ -11,6 +11,10 @@ reference = []
 def exercise(conn):
     observed = []
     for sql in [
+        "SELECT -1.25::numeric(3,1), 1.25::numeric(3,1), round(-2.5::numeric), round(2.5::float8)",
+        "SELECT 0.1+0.2, 0.5-0.75, 2.0*1.25, 1.0/3, 10.0/2, 1.25%0.30, 1.500=1.5",
+        "SELECT 12345678901234567890.123456789*0.0001, 10::numeric(2,-1), ARRAY[1,2.5]",
+        "SELECT 'Infinity'::float8 < 'NaN'::float8, 'NaN'::numeric = 'NaN'::numeric",
         "SELECT (1,NULL) = (1,NULL), (1,NULL) <> (2,NULL), (1,3) >= (1,4), 1=ALL('{}'::int[])",
         "SELECT 'bad'::uuid",
         "SELECT length('🐈'), octet_length('🐈'), 'あ'::char(4), 'あ '::char(5)::text",
