@@ -11,7 +11,7 @@ The workflow on main uses the official Python SDK to start a separate `codex app
 
 The internal gateway receives the diff, the milestones and relevant AEL from the base revision, and up to five issues in this repository that the PR closes. It receives neither the PR description nor the implementer's conversation. If there are no linked issues, the reviewers use the specifications alone. The person merging the PR should also check the original request.
 
-Each role can read files and search text at the reviewed head or base commit up to 24 times in total. Each `read_source` call returns 16,000 characters from the requested `offset` and flags any remaining tail so long files can be paged in full. Shell commands and external searches are disabled. If a provider safety filter falsely interrupts the primary reviewer model on crash or fault-injection code, the runner retries with the configured fallback Codex review models. Reproduce findings using regular CI and a separate workspace.
+Each role can read files and search text at the reviewed head or base commit up to 24 times per model attempt. Each `read_source` call returns 16,000 characters from the requested `offset` and flags any remaining tail so long files can be paged in full. Shell commands and external searches are disabled. If a provider safety filter falsely interrupts the primary reviewer model on crash or fault-injection code, the runner retries with the configured fallback Codex review models. Reproduce findings using regular CI and a separate workspace.
 
 ## Maintainer checks before merging
 
