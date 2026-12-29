@@ -107,6 +107,66 @@ def catalog_scalars(conn, longest):
            f"relname IN ({longer}::text,CASE WHEN true THEN relkind::text ELSE 'z' END) "
            f"FROM pg_catalog.pg_class WHERE relname='{longest}'",
            [boolean] * 6, [["t", "f", "t", "t", "f", "f"]])
+    # Only references to c at the IN expression's own level inhibit
+    # grouping. A nested reference to n is local to the subquery.
+    local = " FROM pg_catalog.pg_namespace n WHERE n.nspname='public'"
+    nested = " FROM pg_catalog.pg_namespace t WHERE t.nspname='public'"
+    for subquery, value in [
+        ("SELECT 'z'::text" + local, "t"),
+        ("SELECT n.nspname::text" + local, "t"),
+        ("SELECT nspname::text FROM pg_catalog.pg_namespace WHERE oid=2200", "t"),
+        ("SELECT 'z'::text", "t"),
+        ("SELECT n.nspname::text FROM pg_catalog.pg_namespace n WHERE n.oid=c.relnamespace", "f"),
+        ("SELECT c.relkind::text" + local, "f"),
+        ("SELECT n.nspname::text" + local + " ORDER BY c.oid", "f"),
+        (f"SELECT (SELECT n.nspname::text{nested}){local}", "t"),
+        (f"SELECT (SELECT c.relkind::text{nested}){local}", "f"),
+    ]:
+        sql = f"SELECT relname IN ({longer}::text,({subquery})) FROM pg_catalog.pg_class c WHERE relname='{longest}'"
+        grouped = select(sql, [boolean], [[value]])
+        changed = deepcopy(grouped)
+        changed["results"][0]["rows"] = [["f" if value == "t" else "t"]]
+        dml["reject_change"]("IN query level", changed, grouped)
+
+    def ordered(left, right):
+        return f"SELECT {left} AS n,{right} AS n{public} ORDER BY n"
+
+    collated = 'nspname COLLATE pg_catalog."default"'
+    sub = f"(SELECT n.nspname{local})"
+    for left, right, oid, value in [
+        (collated, 'nspname COLLATE "default"', 19, "public"),
+        ("nspname::text", "nspname::text::text", 25, "public"),
+        ("'x'::text", "'x'::text::text", 25, "x"),
+        ("true::text", "true::text::text", 25, "true"),
+        ("nspname='public'", "nspname IN ('public')", 16, "t"),
+        ("nspname<>'x'", "nspname NOT IN ('x')", 16, "t"),
+        ("'public' IN (nspname)", "'public'=nspname", 16, "t"),
+        ("'public' IN ('public','x')", "'public'::text IN ('public','x')", 16, "t"),
+        ("oid='2200'", "oid='0x898'", 16, "t"),
+        ("oid=2200", "oid IN (2200)", 16, "t"),
+        ("nspname IN ('x','y',nspname)", "nspname IN (nspname,'x','y')", 16, "t"),
+        ("CASE WHEN true THEN 'x' ELSE 'y' END", "CASE WHEN true THEN 'x'::text ELSE 'y'::text END", 25, "x"),
+        ("pg_get_indexdef(oid,0,true)", "pg_get_indexdef(oid,'00','yes')::text", 25, None),
+        (sub, sub, 19, "public"),
+    ]:
+        select(ordered(left, right), [("n", oid)] * 2, [[value, value]])
+    for left, right in [
+        ("nspname", collated), ("nspname", 'nspname COLLATE "default"'),
+        ("'x'", "'x'::text"), ("true::text", "'true'::text"),
+        ("nspname='public'", "nspname='public'::text"),
+        ("oid=2200", "oid='2200'"), ("oid IN ('2200',1)", "oid IN (2200,1)"),
+        ("nspname IN ('public','h')", "nspname IN ('public'::text,'h')"),
+        (sub, f"(SELECT n.nspname{local} AND false)"),
+    ]:
+        sql = ordered(left, right)
+        expect(sql, dict(error="42702", statement_position=str(len(sql))))
+    origin = conn.exec_(f"SELECT {collated}{public}".encode())
+    check("COLLATE origin", (origin.ftable(0), origin.ftablecol(0)), (0, 0))
+    definition = "CREATE INDEX notes_body ON public.notes USING btree (body)"
+    select("SELECT pg_get_indexdef(oid), pg_get_indexdef(oid,0,false), pg_get_indexdef(oid,0,NULL), "
+           "pg_get_indexdef(oid,'00','yes'), pg_get_indexdef(oid,1,false), pg_get_indexdef(oid,2,true) "
+           "FROM pg_catalog.pg_class WHERE relname='notes_body'", [("pg_get_indexdef", 25)] * 6,
+           [[definition, definition, None, "CREATE INDEX notes_body ON notes USING btree (body)", "body", ""]])
     repeated = select("SELECT nspname,nspname" + public + " ORDER BY nspname",
                       [("nspname", 19)] * 2, [["public", "public"]])
     changed = deepcopy(repeated)
@@ -129,6 +189,16 @@ def catalog_scalars(conn, longest):
 
     empty = " FROM pg_catalog.pg_namespace WHERE false"
     for sql, code, position in [
+        ("SELECT CASE WHEN false THEN pg_catalog.pg_get_indexdef(oid,0,'bogus') ELSE 'ok' END" + public, "22P02", 62),
+        ("SELECT pg_catalog.pg_get_indexdef(oid,'bogus',true)" + empty, "22P02", 39),
+        ("SELECT pg_catalog.pg_get_indexdef('bogus',0,true)" + empty, "22P02", 35),
+        ("SELECT pg_catalog.pg_get_indexdef(oid,'2147483648',true)" + empty, "22003", 39),
+        ("SELECT pg_catalog.pg_get_indexdef('bogus',0,1)" + empty, "42883", 8),
+        ("SELECT pg_catalog.pg_get_indexdef(oid,0,'true'::text)" + empty, "42883", 8),
+        ("SELECT pg_catalog.pg_get_indexdef(nspname,0,true)" + empty, "42883", 8),
+        ("SELECT pg_catalog.pg_get_indexdef(oid,oid,true)" + empty, "42883", 8),
+        ("SELECT pg_catalog.pg_get_indexdef(oid,0)" + empty, "42883", 8),
+        ('SELECT true COLLATE "default"' + empty, "42804", 13),
         ("SELECT relhasindex IN ('bogus','abc'::text) FROM pg_catalog.pg_class WHERE false", "22P02", 24),
         ("SELECT relhasindex IN ('abc'::text,'bogus') FROM pg_catalog.pg_class WHERE false", "42883", 20),
         ("SELECT relchecks='32770x' FROM pg_catalog.pg_class WHERE false", "22003", 18),

@@ -162,8 +162,11 @@ Catalog comparisons and CASE results resolve untyped strings and NULLs
 before scanning, including in ORDER BY and unselected arms. The checks
 compare field types, origins, error positions and three-valued IN predicates.
 ORDER BY accepts a repeated output name when all matching targets bind
-to the same expression. IN groups compatible constants and
-compares column expressions separately. Anchored literal patterns use
+to the same expression, including operator input types and explicit
+collations. IN groups compatible expressions without references to
+columns at the current query level. This includes uncorrelated scalar
+subqueries. Calls to `pg_get_indexdef` resolve argument types even
+in unreachable CASE arms. Anchored literal patterns use
 text even when the table name occupies all 63 bytes of a name field.
 Defaults, partitions, publications, policies and extended statistics have
 no rows in this DDL subset. General
