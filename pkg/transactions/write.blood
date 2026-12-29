@@ -5,7 +5,7 @@ pub enum Row { Locked(Option<Vec<u8>>), Waiting, Skipped }
 
 priv fn live_branch(mut e: Engine, i: u64) -> u64 fails { Error, branches.Error } {
     let branch = e.active[i].branch
-    if (try e.db.current(e.active[i].access)) is .Err(err) {
+    if (try e.db.admitted_cut(e.active[i].access)) is .Err(err) {
         e.reject(e.active[i].id)?
         fail err
     }
@@ -28,7 +28,10 @@ priv fn acquire_row(mut e: Engine, i: u64, key: Vec<u8>, mode: locks.Mode, polic
     let scope_id = current_scope(e.active[i])
     let outcome = e.manager.acquire_in(id, branch, key, mode, policy, scope_id)
     match outcome {
-        .Waiting => e.active[i].waiting = .Some((key.clone(), mode)),
+        .Waiting => {
+            e.db.suspend(mut e.active[i].access)
+            e.active[i].waiting = .Some((key.clone(), mode))
+        },
         .Skipped => {},
         .Unavailable => {
             e.reject(id)?
@@ -61,7 +64,7 @@ pub fn Engine.lock(mut e: Engine, id: u64, key: Vec<u8>, policy: locks.Policy)
         _ => {},
     }
     let access = e.active[i].access
-    if fixed(e.active[i].level) && e.db.changed_except(access, e.active[i].reader, key, successor(key), std.BTreeSet.new())? {
+    if fixed(e.active[i].level) && e.db.changed_admitted(access, e.active[i].reader, key, successor(key), std.BTreeSet.new())? {
         e.reject(id)?
         fail .Serialization
     }
@@ -73,7 +76,7 @@ pub fn Engine.lock(mut e: Engine, id: u64, key: Vec<u8>, policy: locks.Policy)
     if e.active[i].level is .Serializable {
         e.active[i].reads.push(.{ lower: key.clone(), upper: successor(key) })
     }
-    .Locked(e.db.read_live(access, key)?)
+    .Locked(e.db.read_admitted(access, key)?)
 }
 
 pub fn Engine.stage(mut e: Engine, id: u64, change: types.Change) fails { Error } {
@@ -91,11 +94,14 @@ pub fn Engine.stage(mut e: Engine, id: u64, change: types.Change) fails { Error 
 // Acquire the relation before opening the statement reader. A caller
 // blocked by DDL must bind to the schema that survives the wait.
 pub fn Engine.relation(mut e: Engine, id: u64, key: Vec<u8>, mode: locks.Mode) -> bool
-    fails { Error, branches.Error } {
+    needs { std.sys.Fs } fails { Error, branches.Error } {
     let i = relation_index(e, id, key, mode)?
     // An immutable schema neither waits for nor blocks concurrent DDL.
     if e.active[i].access.reader().is_some() { return true }
-    let _ = live_branch(mut e, i)?
+    if (try e.db.current(e.active[i].access)) is .Err(err) {
+        e.reject(id)?
+        fail err
+    }
     acquire_relation(mut e, i, key, mode)?
 }
 
@@ -132,7 +138,10 @@ pub fn Engine.start_relation_probe(mut e: Engine, id: u64, now: u64, key: Vec<u8
     let i = relation_index(e, id, key, .TableAccessExclusive)?
     let access = admit_statement(mut e, i, now)?
     let mark = e.manager.mark(id)
-    if !acquire_relation(mut e, i, key, .TableAccessExclusive)? { return false }
+    let acquired = try { acquire_relation(mut e, i, key, .TableAccessExclusive)? } catch {
+        err => { e.db.suspend(mut access); fail err },
+    }
+    if !acquired { e.db.suspend(mut access); return false }
     start_admitted(mut e, i, access, now)?
     e.active[i].probe_mark = .Some(mark)
     true
@@ -145,12 +154,21 @@ pub fn Engine.discard_relation_probe(mut e: Engine, id: u64) fails { Error, bran
     e.manager.rollback(id, mark)
 }
 
+// Renew the suspended dispatch on retry. The scan reader stays pinned.
+priv fn resume_access(mut e: Engine, i: u64) needs { std.sys.Fs } fails { Error, branches.Error } {
+    match try e.db.resume_access(e.active[i].access, e.active[i].reader) {
+        .Ok(access) => e.active[i].access = access,
+        .Err(err) => { e.reject(e.active[i].id)?; fail err },
+    }
+}
+
 // Retry the contested key first. Keep the reader and acquired locks,
 // discarding only staged changes from this unfinished statement. This
 // permits deterministic SQL commands to rebuild from the same candidates.
-pub fn Engine.resume_write(mut e: Engine, id: u64) -> bool fails { Error, branches.Error } {
+pub fn Engine.resume_write(mut e: Engine, id: u64) -> bool needs { std.sys.Fs } fails { Error, branches.Error } {
     let i = index(e, id)?
     let .Some((key, mode)) = e.active[i].waiting.clone() else { return false }
+    resume_access(mut e, i)?
     if mode is .Share {
         if acquire_row(mut e, i, key, mode, .Wait)? is .Waiting { fail Error.Waiting }
     } else if e.lock(id, key, .Wait)? is .Waiting { fail Error.Waiting }

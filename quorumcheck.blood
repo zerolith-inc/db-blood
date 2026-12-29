@@ -1,48 +1,8 @@
 namespace zerolith.quorumcheck
 
-// Private lockstep pipe. Only one request may be outstanding, including
-// the nested probe and decision. Never treat a broken pipe or malformed vote as a denial.
-priv fn receive(invalid_utf8: commit.Error) -> str needs { std.sys.Stdio } fails { std.sys.IoError, commit.Error } {
-    let buf = std.bytes.Bytes.new()
-    // A vote includes the complete accepted prefix. PIPE_BUF bounds
-    // atomic writes, not the length of a message from this one writer.
-    loop {
-        if std.sys.Stdio.read_in(mut buf)? == 0 { fail commit.Error.Invalid }
-        if buf.view_of()[buf.len() - 1] == 10 {
-            let .Ok(line) = try buf.to_str() else { fail invalid_utf8 }
-            return line.trim()
-        }
-    }
-}
-
 priv fn packet(line: str) -> replication.Vote fails { commit.Error } {
     let vote: Option<replication.Vote> = try std.json.decode(line)
     vote ?? fail commit.Error.Invalid
-}
-
-// An unreadable reply, like a cut, can hide a publication only after dispatch.
-priv fn peer_reply<T: std.Json>(publishing: bool, decision: bool = false) -> T needs { std.sys.Stdio }
-    fails { std.sys.IoError, commit.Error } {
-    let lost = if publishing { commit.Error.Unknown } else { commit.Error.Unavailable }
-    let line = receive(lost)?
-    if decision && line == "io-loss" { fail std.sys.IoError { kind: .Invalid, path: "peer" } }
-    if line == "unknown" { fail commit.Error.Unknown }
-    if line == "unavailable" { fail commit.Error.Unavailable }
-    if line == "offline" { fail lost }
-    let .Ok(reply) = try std.json.decode<T>(line) else { fail lost }
-    reply
-}
-
-priv layer Pipe: replication.Peer needs { std.sys.Stdio } {
-    fn probe(challenge: str) -> replication.Vote fails { std.sys.IoError, commit.Error } {
-        std.sys.Stdio.write_out("probe $challenge\n")?
-        peer_reply<replication.Vote>(false)?
-    }
-
-    fn decide(request: replication.Request) -> replication.Decision fails { std.sys.IoError, commit.Error } {
-        std.sys.Stdio.write_out("decide ${std.json.encode(request)}\n")?
-        peer_reply<replication.Decision>(request.publish, true)?
-    }
 }
 
 priv fn pause(stage: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
@@ -72,11 +32,16 @@ priv layer PauseAfterSync: commit.Events needs { std.sys.Stdio } {
     }
 }
 
-priv fn apply(mut node: replication.Replica, line: str) -> str
-    needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, commit.Events, replication.Peer }
+priv fn apply(mut node: replication.Replica, pipe: replication.Peer, line: str) -> str
+    needs { std.sys.Fs, std.sys.Stdio, commit.Events }
     fails { std.sys.IoError, commit.Error } {
     let fields = line.split(" ")
     match fields[0] {
+        "promise" if fields.len() == 2 => {
+            let .Ok(request) = try std.json.decode<replication.PromiseRequest>(fields[1]) else { fail commit.Error.Invalid }
+            return std.json.encode(node.grant(request)?)
+        },
+        // Direct local ballot injection for the raw WAL schedules.
         "promise" | "propose" => {
             if fields.len() != 3 { fail commit.Error.Invalid }
             let value: Option<u64> = try std.num.parse_u64(fields[1])
@@ -94,7 +59,7 @@ priv fn apply(mut node: replication.Replica, line: str) -> str
             let vote = packet(fields[1])?
             if fields[0] == "adopt" { node.adopt(vote)? }
             else if fields[0] == "follow" { node.accept(vote)? }
-            else { return "ok ${std.json.encode(node.publish_remote(vote)?)}" }
+            else { return "ok ${std.json.encode(node.publish_remote(pipe, vote)?)}" }
         },
         "probe" => {
             if fields.len() != 2 { fail commit.Error.Invalid }
@@ -117,31 +82,373 @@ priv fn apply(mut node: replication.Replica, line: str) -> str
             return std.json.encode(node.decide(pending)?)
         },
         "publication" => return std.json.encode(node.publication()),
-        "fresh" => return "ok ${std.json.encode(node.fresh_remote()?)}",
+        "fresh" => return "ok ${std.json.encode(node.fresh_remote(pipe)?)}",
         "inspect" => {},
         _ => fail commit.Error.Invalid,
     }
     std.json.encode(node.vote("")?)
 }
 
+priv fn voter(mut node: replication.Replica, pipe: replication.Peer) -> (u64, bool)
+    needs { std.sys.Fs, std.sys.Stdio, commit.Events } fails { std.sys.IoError, commit.Error } {
+    loop {
+        let line = pipe.receive(.Invalid)?
+        let admission = line.starts_with("admission ")
+        if (try line.strip_prefix(if admission { "admission " } else { "sql " })) is .Ok(text) {
+            let epoch: Option<u64> = try std.num.parse_u64(text)
+            return (epoch ?? fail commit.Error.Invalid, admission)
+        }
+        let result = try { apply(mut node, pipe, line)? } catch {
+            commit.Error.Unavailable => "unavailable",
+            commit.Error.Unknown => "unknown",
+            _ => ?,
+        }
+        pipe.send(result)?
+    }
+}
+
+@derive(std.Json)
+priv struct Query { session: u64, branch: u64, sql: str }
+
+@derive(std.Json)
+priv struct Partial { completed: Vec<str>, error: str }
+
+// The executor retains only commands finished before the failed statement.
+priv fn failed(mut session: executor.Session, error: str) -> str fails { commit.Error } {
+    let completed: Vec<str> = []
+    for item in session.take_completed() {
+        match item {
+            .Command(tag) | .Rows { tag, .. } => completed.push(tag.clone()),
+            .SetApplicationName(_) => completed.push("SET"),
+            .Warning(_) | .Empty => {},
+            _ => fail commit.Error.Invalid,
+        }
+    }
+    if completed.is_empty() { return error.clone() }
+    std.json.encode(Partial { completed: move completed, error: error.clone() })
+}
+
+priv fn query(mut e: transactions.Engine, mut session: executor.Session, sql: str) -> str
+    needs { std.sys.Fs, commit.Events, parser.PgQuery, executor.Pglz }
+    fails { std.sys.IoError, commit.Error, branches.Error, transactions.Error } {
+    let reply = session.query(mut e, 1, sql)?
+    if reply.waiting || reply.prefix.is_some() || reply.results.is_empty() { fail commit.Error.Invalid }
+    let tags: Vec<str> = []
+    for item in reply.results {
+        match item {
+            .Command(tag) => tags.push(tag.clone()),
+            .Rows { rows, .. } if reply.results.len() == 1 => return std.json.encode(rows),
+            _ => fail commit.Error.Invalid,
+        }
+    }
+    std.json.encode(tags)
+}
+
+// A previously admitted live lookup must stop working as soon as a
+// new admission fails. Snapshot readers have a different contract.
+priv fn admission_check(mut db: branches.Database) -> str
+    needs { std.sys.Fs, commit.Events } fails { branches.Error } {
+    let prior = db.admit(0, 1)?
+    let (snapshot, head) = db.history(1, .Branch { id: 0, at: .Head })?
+    if !((try db.head(0)) is .Err(branches.Error.Unavailable)) { return "ungated" }
+    if !((try db.admit(0, 1)) is .Err(branches.Error.Unavailable)) { return "admitted" }
+    if !((try db.current(prior)) is .Err(branches.Error.Unavailable)) { return "stale" }
+    if db.current(snapshot)? != head { return "lost snapshot" }
+    db.finish_history(snapshot)?
+    if db.check_live(0, 1)? != head { return "changed" }
+    if !((try db.current(prior)) is .Err(branches.Error.Unavailable)) { return "revived" }
+    "fenced"
+}
+
+// Keep the reader and the live access on this stack while the relay
+// elects a different pair. No dispatch on this member intervenes.
+priv fn retained_check(mut db: branches.Database, pipe: replication.Peer) -> str
+    needs { std.sys.Fs, commit.Events } fails { branches.Error, std.sys.IoError, commit.Error } {
+    let _ = db.apply(1, .Write { branch: 0, changes: [.{ key: [1], value: .Some([7]) }] })?
+    let live = db.admit(0, 1)?
+    let (snapshot, cut) = db.history(1, .Branch { id: 0, at: .Head })?
+    let .Some(reader) = snapshot.reader() else { return "missing reader" }
+    if cut != 1 || db.current(live)? != cut || db.read_live(live, [1])? != .Some([7]) { return "missing value" }
+    if db.changed_except(live, reader, [1], .None, std.BTreeSet.new())? { return "unexpected change" }
+    pipe.send("held")?
+    let refused = match pipe.receive(.Invalid)? {
+        "read" => (try db.read_live(live, [1])) is .Err(branches.Error.Unavailable),
+        "head" => (try db.current(live)) is .Err(branches.Error.Unavailable),
+        "changed" => (try db.changed_except(live, reader, [1], .None, std.BTreeSet.new())) is .Err(branches.Error.Unavailable),
+        _ => fail commit.Error.Invalid,
+    }
+    if !refused { return "stale" }
+    pipe.send("unavailable")?
+    if pipe.receive(.Invalid)? != "snapshot" { fail commit.Error.Invalid }
+    if db.current(snapshot)? != cut || db.read_live(snapshot, [1])? != .Some([7]) { return "lost snapshot" }
+    db.finish_history(snapshot)?
+    pipe.send("original")?
+    if pipe.receive(.Invalid)? != "admit" { fail commit.Error.Invalid }
+    if (try db.admit(0, 1)) is .Err(branches.Error.Unavailable) { return "unavailable" }
+    "admitted"
+}
+
+// The first lookup on the old leader uses the actual completed dispatch.
+// A different reader of the same cut must neither authorize it nor be lost.
+priv fn completed_check(mut db: branches.Database, pipe: replication.Peer, scenario: str) -> str
+    needs { std.sys.Fs, commit.Events } fails { branches.Error, std.sys.IoError, commit.Error } {
+    let _ = db.apply(1, .Write { branch: 0, changes: [.{ key: [1], value: .Some([7]) }] })?
+    let live = db.admit(0, 1)?
+    let other = db.acquire(1, .Branch { id: 0, at: .Head })?
+    let binding: Option<u64> = match scenario {
+        "zero" | "advance-zero" => .Some(0),
+        "held" | "advance-held" => .Some(other),
+        _ => .None,
+    }
+    let statement = db.readmit(live, 1, binding)?
+    let reader = db.open_statement(statement, 1)?
+    let saved = statement
+    if db.get(reader, [1])? != .Some([7]) || db.read_admitted(statement, [1])? != .Some([7]) { return "bad statement" }
+    db.finish(reader)?
+    if scenario.starts_with("advance") {
+        let _ = db.apply(2, .Write { branch: 0, changes: [.{ key: [1], value: .Some([8]) }] })?
+    }
+    pipe.send("completed")?
+    if pipe.receive(.Invalid)? != "reuse" { fail commit.Error.Invalid }
+    let stale = try { db.read_admitted(saved, [1])? } catch {
+        branches.Error.Unavailable => {
+            if db.get(other, [1])? != .Some([7]) { return "lost reader" }
+            db.finish(other)?
+            return "unavailable"
+        },
+        _ => ?,
+    }
+    "stale ${std.json.encode(stale)}"
+}
+
+priv fn wait_check(move db: branches.Database, pipe: replication.Peer) -> str
+    needs { std.sys.Fs, commit.Events }
+    fails { std.sys.IoError, commit.Error, branches.Error, transactions.Error } {
+    let e = transactions.Engine.new(move db)
+    defer transactions.Engine.close(move e)
+    let blocker = e.begin_at(0, .ReadCommitted, false, 1)?
+    let waiter = e.begin_at(0, .ReadCommitted, false, 1)?
+    e.start_at(blocker, 1)?
+    e.start_at(waiter, 1)?
+    pipe.send("started")?
+    if pipe.receive(.Invalid)? != "lock" { fail commit.Error.Invalid }
+    if e.lock(blocker, [1], .Wait)? != .Locked(.None) || e.lock(blocker, [2], .Wait)? != .Locked(.None) ||
+        e.lock(waiter, [1], .Wait)? != .Waiting { return "bad lock" }
+    e.abort(blocker)?
+    pipe.send("waiting")?
+    let command = pipe.receive(.Invalid)?
+    if command != "resume" && command != "retry" { fail commit.Error.Invalid }
+    try {
+        if !e.resume_write(waiter)? { return "missing waiter" }
+    } catch { branches.Error.Unavailable => return "unavailable", _ => ? }
+    "resumed"
+}
+
+// A shared counter advances the branch independently of the row update.
+// Both statements were admitted before that publication.
+priv fn recheck(move db: branches.Database, pipe: replication.Peer, allocate: bool) -> str
+    needs { std.sys.Fs, commit.Events }
+    fails { std.sys.IoError, commit.Error, branches.Error, transactions.Error } {
+    try {
+        let _ = db.apply(1, .Write { branch: 0, changes: [.{ key: [1], value: .Some([10]) }] })?
+    } catch { err => { branches.Database.close(move db); fail err } }
+    let e = transactions.Engine.new(move db)
+    defer transactions.Engine.close(move e)
+    let a = e.begin_at(0, .ReadCommitted, false, 1)?
+    let b = e.begin_at(0, .ReadCommitted, false, 1)?
+    e.start_at(a, 1)?
+    e.start_at(b, 1)?
+    if e.get(b, [1])? != .Some([10]) || e.lock(a, [1], .Wait)? != .Locked(.Some([10])) { return "bad candidate" }
+    e.stage(a, .{ key: [1], value: .Some([11]) })?
+    if e.reserve_range(a, [3], 2)? != .Some(0) { return "bad reservation" }
+    if allocate && e.reserve_shared(a, 1, [2], 1, 10)? != .Some(0) { return "bad allocation" }
+    pipe.send("locked")?
+    if pipe.receive(.Invalid)? != "contend" { fail commit.Error.Invalid }
+    try {
+        if e.lock(b, [1], .Wait)? != .Waiting { return "did not wait" }
+    } catch { branches.Error.Unavailable => return "unavailable", _ => ? }
+    pipe.send("waiting")?
+    if pipe.receive(.Invalid)? != "commit" { fail commit.Error.Invalid }
+    e.end_statement(a)?
+    if !(e.commit_tx(a, 2)? is .Published(_)) { return "missing commit" }
+    pipe.send("committed")?
+    if pipe.receive(.Invalid)? != "resume" { fail commit.Error.Invalid }
+    if !e.resume_write(b)? { return "missing waiter" }
+    if e.lock(b, [1], .Wait)? != .Locked(.Some([11])) { return "stale replacement" }
+    if e.get(b, [1])? != .Some([10]) { return "moved reader" }
+    if e.reserve_range(b, [3], 1)? != .Some(2) { return "lost reservation" }
+    "rechecked"
+}
+
+// Give B its scan before A's independent publication. The relay separates
+// all quorum traffic from the final synchronous row decision.
+priv fn row_decision(move db: branches.Database, pipe: replication.Peer, scenario: str) -> str
+    needs { std.sys.Fs, commit.Events }
+    fails { std.sys.IoError, commit.Error, branches.Error, transactions.Error } {
+    try {
+        let _ = db.apply(1, .Write { branch: 0, changes: [.{ key: [1], value: .Some([10]) }] })?
+    } catch { err => { branches.Database.close(move db); fail err } }
+    let e = transactions.Engine.new(move db)
+    defer transactions.Engine.close(move e)
+    let level = match scenario {
+        "repeatable" => transactions.Isolation.RepeatableRead,
+        "serial" => transactions.Isolation.Serializable,
+        _ => transactions.Isolation.ReadCommitted,
+    }
+    let a = e.begin_at(0, .ReadCommitted, false, 1)?
+    let b = e.begin_at(0, level, false, 1)?
+    e.start_at(a, 1)?
+    e.start_at(b, 1)?
+    if e.get(b, [1])? != .Some([10]) || e.lock(a, [1], .Wait)? != .Locked(.Some([10])) { return "bad candidate" }
+    e.stage(a, .{ key: [1], value: .Some([11]) })?
+    if scenario == "deadlock" && e.lock(b, [3], .Wait)? != .Locked(.None) { return "missing lock" }
+    if scenario == "suspended" && e.lock(b, [1], .Wait)? != .Waiting { return "missing wait" }
+    if e.reserve_shared(a, 1, [2], 1, 10)? != .Some(0) { return "bad allocation" }
+    match scenario {
+        "deadlock" => if e.lock(a, [3], .Wait)? != .Waiting { return "no cycle" },
+        "skip" | "nowait" => {},
+        "replace" | "repeatable" | "serial" => {
+            e.end_statement(a)?
+            if !(e.commit_tx(a, 2)? is .Published(_)) { return "missing commit" }
+        },
+        _ => e.abort(a)?,
+    }
+    pipe.send("published")?
+    if pipe.receive(.Invalid)? != "decide-row" { fail commit.Error.Invalid }
+    if scenario == "revoked" {
+        if !((try e.check_live(0, 2)) is .Err(branches.Error.Unavailable)) { return "connected" }
+        e.check_live(0, 2)?
+    }
+    let policy = match scenario { "skip" => locks.Policy.Skip, "nowait" => locks.Policy.Nowait, _ => locks.Policy.Wait }
+    let row = try { e.lock(b, [1], policy)? } catch {
+        branches.Error.Unavailable => return "unavailable",
+        transactions.Error.Deadlock => return "deadlock",
+        transactions.Error.LockUnavailable => return "nowait",
+        transactions.Error.Serialization => return "serialization",
+        _ => ?,
+    }
+    if row is .Skipped { return "skip" }
+    if e.get(b, [1])? != .Some([10]) { return "moved reader" }
+    let expected: u8 = if scenario == "replace" { 11 } else { 10 }
+    if row != .Locked(.Some([expected])) { return "wrong grant" }
+    e.stage(b, .{ key: [1], value: .Some([expected + 1]) })?
+    pipe.send("granted")?
+    if pipe.receive(.Invalid)? != "write" { fail commit.Error.Invalid }
+    if e.reserve_shared(b, 2, [2], 1, 10)? != .Some(1) { return "counter reused" }
+    if e.lock(b, [3], .Wait)? != .Locked(.None) { return "missing later lock" }
+    e.end_statement(b)?
+    if !(e.commit_tx(b, 2)? is .Published(_)) { return "missing write" }
+    let c = e.begin_at(0, .ReadCommitted, true, 2)?
+    e.start_at(c, 2)?
+    if e.get(c, [1])? != .Some([expected + 1]) { return "wrong write" }
+    "written"
+}
+
+priv layer PauseAgreement: commit.Events needs { std.sys.Stdio } {
+    fn reached(stage: str) fails { std.sys.IoError } {
+        if stage == "quorum_agreed" { pause(stage)? }
+    }
+}
+
+priv fn check(move db: branches.Database, pipe: replication.Peer) -> str
+    needs { std.sys.Fs, std.sys.Stdio, commit.Events }
+    fails { std.sys.IoError, commit.Error, branches.Error, transactions.Error } {
+    let command = try {
+        pipe.send("checking")?
+        pipe.receive(.Invalid)?
+    } catch { err => { branches.Database.close(move db); fail err } }
+    if command == "wait" { return wait_check(move db, pipe)? }
+    if command == "recheck" || command == "allocate" { return recheck(move db, pipe, command == "allocate")? }
+    match command {
+        "abort" | "deadlock" | "skip" | "nowait" | "replace" | "repeatable" | "serial" | "suspended" | "revoked" =>
+            return row_decision(move db, pipe, command)?,
+        _ => {},
+    }
+    defer branches.Database.close(move db)
+    match command {
+        "disconnect" => admission_check(mut db)?,
+        "retain" => retained_check(mut db, pipe)?,
+        "advance" | "unchanged" | "advance-zero" | "zero" | "advance-held" | "held" =>
+            completed_check(mut db, pipe, command)?,
+        "agreement" => provide { PauseAgreement } {
+            try {
+                let _ = db.apply(1, .Write { branch: 0, changes: [.{ key: [1], value: .Some([7]) }] })?
+                "written"
+            } catch { commit.Error.Unknown => "unknown", _ => ? }
+        },
+        "replace-value" | "write" => {
+            let value: u8 = if command == "write" { 8 } else { 9 }
+            let _ = db.apply(3, .Write { branch: 0, changes: [.{ key: [1], value: .Some([value]) }] })?
+            let live = db.admit(0, 3)?
+            if db.read_live(live, [1])? != .Some([value]) { return "wrong value" }
+            "updated"
+        },
+        _ => fail commit.Error.Invalid,
+    }
+}
+
+priv fn serve(move node: replication.Replica, pipe: replication.Peer, epoch: u64, admission: bool) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, commit.Events, parser.PgQuery, executor.Pglz }
+    fails { std.sys.IoError, commit.Error, branches.Error, transactions.Error } {
+    let db = try { branches.Database.remote(move node, pipe, epoch)? } catch {
+        commit.Error.Unavailable => {
+            pipe.send("unavailable")?
+            let _ = pipe.receive(.Invalid)?
+            return 2
+        },
+        branches.Error.Corrupt => {
+            pipe.send("corrupt")?
+            let _ = pipe.receive(.Invalid)?
+            return 2
+        },
+        _ => ?,
+    }
+    if admission {
+        pipe.send(check(move db, pipe)?)?
+        let _ = pipe.receive(.Invalid)?
+        return 2
+    }
+    let e = transactions.Engine.new(move db)
+    defer transactions.Engine.close(move e)
+    let sessions: Map<u64, executor.Session> = Map.new()
+    pipe.send("ready")?
+    loop {
+        let line = pipe.receive(.Invalid)?
+        if line == "fork" {
+            let id = e.manage(1, .Fork { branch: 0, at: .Head, name: std.bytes.of_str("child") })?
+            pipe.send("fork $id")?
+            continue
+        }
+        let .Ok(request) = try std.json.decode<Query>(line) else { fail commit.Error.Invalid }
+        let session = sessions.remove(request.session) ?? executor.Session.new(request.branch)
+        let result = try { query(mut e, mut session, request.sql)? } catch {
+            commit.Error.Unknown => failed(mut session, "unknown")?,
+            branches.Error.Unavailable => failed(mut session, "unavailable")?,
+            _ => ?,
+        }
+        if !session.take_completed().is_empty() { fail commit.Error.Invalid }
+        sessions.insert(request.session, move session)
+        pipe.send(result)?
+    }
+}
+
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random }
-    fails { std.sys.IoError, commit.Error } {
+    fails { std.sys.IoError, commit.Error, branches.Error, transactions.Error } {
     let args = std.os.args()
-    if args.len() != 3 { return 2 }
+    if args.len() != 3 && args.len() != 4 { return 2 }
+    let database: Option<u8> = try std.num.parse_u8(if args.len() == 4 { args[3] } else { "2" })
+    let fixture = database ?? return 2
     let member: Option<u8> = try std.num.parse_u8(args[1])
     let id = member ?? return 2
     let mode: commit.Mode = match args[2] { "create" => .Create, "recover" => .Recover, _ => return 2 }
-    provide { commit.Silent, Pipe } {
-        let node = replication.Replica.open(args[0], mode, .{ bytes: [2; 16] }, id)?
-        defer replication.Replica.close(move node)
-        loop {
-            let line = receive(.Invalid)?
-            let result = try { apply(mut node, line)? } catch {
-                commit.Error.Unavailable => "unavailable",
-                commit.Error.Unknown => "unknown",
-                _ => ?,
-            }
-            std.sys.Stdio.write_out("$result\n")?
+    let pipe = replication.Peer.new(0, 1)?
+    provide { commit.Silent } {
+        let node = replication.Replica.open(args[0], mode, .{ bytes: [fixture; 16] }, id)?
+        let (epoch, admission) = try { voter(mut node, pipe)? } catch {
+            err => { replication.Replica.close(move node); fail err },
+        }
+        provide { parser.PgQuery, executor.Pglz } {
+            serve(move node, pipe, epoch, admission)?
         }
     }
 }
