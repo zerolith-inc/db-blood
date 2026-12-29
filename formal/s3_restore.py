@@ -258,7 +258,7 @@ def forwarding(port, respond, *, reject_put=None, alter_list=None, list_page=Non
             worker.join()
 
 
-def live(root, lose):
+def live(root, lose, fork=False):
     (root / "store/zdb").mkdir(parents=True)
     files, points = fixture["archive"](root / "fixture")
     source = root / "writer"
@@ -291,6 +291,9 @@ def live(root, lose):
         else:
             for _ in range(2):
                 lines = subprocess.check_output([sys.argv[1], db, "inspect", "-"], text=True, timeout=10)
+                if fork:
+                    compare("fork at 13", [s for s in lines.splitlines() if s.startswith("view 15 ")],
+                            ["view 15 15 32= ff=0d"])
                 compare("live row", [s for s in lines.splitlines() if s.startswith("view 9 ")],
                         ["view 9 13 32= ff=0d"])
             fixture["invoke"](db, "release")
@@ -301,7 +304,7 @@ def live(root, lose):
         compare("initial", output, f"published 11 {old}\n")
         wal = prefix + "v2-" + hashlib.sha256(files[WAL][:points[12][1]]).hexdigest()
         with blocked_put(port, lose, wal) as (proxy, pending, resume):
-            with subprocess.Popen(command(source, "live", old, proxy), stdin=subprocess.PIPE,
+            with subprocess.Popen(command(source, "live-fork" if fork else "live", old, proxy), stdin=subprocess.PIPE,
                                   stdout=subprocess.PIPE, bufsize=0) as child:
                 def step(line):
                     child.stdin.write(b"go\n")
@@ -316,6 +319,8 @@ def live(root, lose):
                     compare("durable head", (source / HEAD).read_bytes()[36:52],
                             (3).to_bytes(8, "little") + (source / WAL).stat().st_size.to_bytes(8, "little"))
                     step(b"checkpoint 14\n")
+                    if fork:
+                        step(b"fork 15\n")
                     compare("collected", (source / "log2-1").exists(), False)
                     fixture["invoke"](source, "inspect")
                     compare("during PUT", cold("before", 11), old)
@@ -330,8 +335,12 @@ def live(root, lose):
         compare("after PUT", cold("after", 11 if lose else 12), expected)
         output = subprocess.check_output(command(source, "advance-live", expected), text=True, timeout=10)
         shutil.rmtree(source)
-        token = cold("retry", 14)
-        compare("post-GC publication", output, f"published 14 {token}\n")
+        final = 15 if fork else 14
+        token = cold("retry", final)
+        compare("post-GC publication", output, f"published {final} {token}\n")
+    if fork:
+        print("Live S3: forked 15 during PUT and recovered the child after disk loss.")
+        return
     print(f"Live S3: 11 -> {'lost PUT' if lose else '12'} -> 14, commit and GC during transfer.")
 
 
@@ -880,6 +889,7 @@ if __name__ == "__main__":
         redirect(Path(tmp) / "redirect")
         live(Path(tmp) / "live", False)
         live(Path(tmp) / "lost", True)
+        live(Path(tmp) / "fork-live", False, fork=True)
         quiescent_retry(Path(tmp) / "retry")
         remote = Path(tmp) / "retry-s3"
         (remote / "store/zdb").mkdir(parents=True)

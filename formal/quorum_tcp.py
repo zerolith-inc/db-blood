@@ -65,13 +65,13 @@ class Exchange:
         event["sent"] = True
 
 
-def voter(stack, root, member, traffic, recover=False, port=0):
+def voter(stack, root, member, traffic, recover=False, port=0, executable=None):
     directory = root / str(member)
     if not recover:
         directory.mkdir()
     traffic.append(dict(member=member, directory=str(directory), recover=recover, port=port, database=DATABASE))
     process = stack.enter_context(subprocess.Popen([
-        sys.argv[2], "member", "recover" if recover else "create", directory, DATABASE,
+        executable or sys.argv[2], "member", "recover" if recover else "create", directory, DATABASE,
         str(member), f"{HOST}:{port}",
     ], stdout=subprocess.PIPE))
     stack.callback(stop, process)
