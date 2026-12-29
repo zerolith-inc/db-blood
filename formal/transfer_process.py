@@ -49,10 +49,11 @@ def methods(dsn):
             return conn
 
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(Case)
-    check("reference methods", METHODS, sorted(test._testMethodName for test in suite))
+    discovered = sorted(test._testMethodName for test in suite)
+    check("reference methods", [], sorted(set(METHODS) - set(discovered)))
     log = StringIO()
     result = unittest.TextTestRunner(stream=log, verbosity=2).run(suite)
-    check(log.getvalue(), (len(METHODS), 0, True), (result.testsRun, len(result.skipped), result.wasSuccessful()))
+    check(log.getvalue(), (len(discovered), 0, True), (result.testsRun, len(result.skipped), result.wasSuccessful()))
 
 
 def outcome(pg):

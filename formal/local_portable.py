@@ -471,6 +471,13 @@ TYPED = [
     "CREATE INDEX kinds_small ON kinds(small)",
     "CREATE INDEX kinds_instant ON kinds(instant)",
     "CREATE TABLE notes(id bigint PRIMARY KEY, kind uuid REFERENCES kinds(id) ON DELETE CASCADE, stamp date)",
+    "CREATE TABLE all_arrays(id integer PRIMARY KEY, ab boolean[], ai2 smallint[], ai4 integer[], ai8 bigint[],"
+    " af4 real[], af8 double precision[], anum numeric(6,2)[], atxt text[], avc varchar(4)[], ach char(3)[],"
+    " aby bytea[], auu uuid[], adt date[], atm time[], ats timestamp[], atz timestamptz[], aiv interval[], ajb jsonb[])",
+    "INSERT INTO all_arrays VALUES (1, '{true,NULL}', '{-7,30}', '{1,NULL,3}', '{9007199254740993}', '{1.25,-Infinity}',"
+    " '{0.1,NaN}', '{1.5,12.345}', '{\"a b\",NULL}', '{abcd,x}', '{ab,c}', '{\"\\\\x00ff\"}',"
+    " '{A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11}', '{2024-02-29,infinity}', '{12:34:56.7,24:00}',"
+    " '{\"2024-02-29 01:02:03\"}', '{\"2024-02-29 01:02:03+09\"}', '{\"1 mon -2 days\"}', '{\"{\\\"b\\\":1,\\\"a\\\":2}\"}')",
     "INSERT INTO kinds VALUES ('A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11', true, -7, 7, 9007199254740993, 1.1, 1e300, 12.345, 'x', 'code',"
     " 'ab', '\\x00ff', '2024-02-29', '12:34:56.7', '2024-02-29 01:02:03', '2024-02-29 01:02:03+09', '1 mon -2 days 03:04:05',"
     " '{\"b\": 1, \"a\": [1, null]}', '{1,NULL,3}', '{\"a b\",NULL,c}', '2024-01-01 00:00:00.12345')",
@@ -497,6 +504,7 @@ TYPED_READS = [
     "SELECT id FROM kinds WHERE doc = '{\"a\": [1, null], \"b\": 1}'",
     "SELECT * FROM priced ORDER BY price",
     "SELECT * FROM notes ORDER BY id",
+    "SELECT * FROM all_arrays ORDER BY id",
 ]
 TYPED_WRITES = [
     "INSERT INTO kinds(id) VALUES ('A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11')",
@@ -585,7 +593,7 @@ def typed(exe, root):
         with closing(psycopg.connect(workspace["dsn"](port, "typed"), autocommit=True)) as work:
             verify(work, [])
             columns = work.execute("SELECT c.oid, a.attname, a.attnum, format_type(a.atttypid, a.atttypmod) FROM pg_class c"
-                                   " JOIN pg_attribute a ON a.attrelid = c.oid WHERE c.relname IN ('kinds', 'notes')"
+                                   " JOIN pg_attribute a ON a.attrelid = c.oid WHERE c.relname IN ('kinds', 'notes', 'all_arrays')"
                                    " AND a.attnum > 0 ORDER BY c.relname, a.attnum").fetchall()
         head = catalog()["typed"]["head"]
         with closing(psycopg.connect(workspace["dsn"](port, "typed"), autocommit=True)) as work:

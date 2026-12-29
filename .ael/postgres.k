@@ -128,7 +128,7 @@ impl.Bind(ref.invariant("sql_observations")) {
     ]
     unverified = [
         impl.Gap { reason = "Compare predicates and ordering that require actual tuple locations or transaction and command IDs. PostgreSQL evaluates these values. The candidate currently rejects such reads with 0A000." },
-        impl.Gap { reason = "The 761 Simple Query messages, 12 policy cases and nine client workflows match PostgreSQL. SQL outside those inputs, including BETWEEN, current time functions and aggregates over numeric, is refused with 0A000. Extend the corpus with each added feature and compare the remaining concurrent schedules." }
+        impl.Gap { reason = "The 761 Simple Query messages, 12 policy cases and nine client workflows match PostgreSQL. SQL outside those inputs, including BETWEEN and current time functions, is refused with 0A000. Extend the corpus with each added feature and compare the remaining concurrent schedules." }
     ]
 }
 
