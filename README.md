@@ -37,6 +37,8 @@ The test checks the specific startup errors for a second writer and a damaged st
 nix build
 nix develop -c python3 -I formal/local_process.py result/bin/zerolith
 nix develop -c python3 -I formal/extended_process.py result/bin/zerolith
+nix develop -c python3 -I formal/psql_dml.py result/bin/zerolith
+nix develop -c python3 -I formal/psql_process.py result/bin/zerolith
 ```
 
 For a persistent database, set `ZEROLITH_ADMIN_FILE` to a private file (mode
