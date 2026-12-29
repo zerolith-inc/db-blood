@@ -391,6 +391,33 @@ def save(report):
     tmp.replace(REPORT)
 
 
+def check_compat(output, revision):
+    comparison = json.loads(REPORT.with_name("compat.json").read_text())
+    cal_match = re.search(
+        r"^Compatibility calibration: (\d+) comparisons\. Product acceptance pending\.$",
+        output, re.M,
+    )
+    require(comparison["revision"] == revision
+            and comparison["mode"] == "calibration"
+            and comparison["status"] == "completed"
+            and comparison["product"] == "pending"
+            and len(comparison["cases"]) >= 781
+            and cal_match is not None and int(cal_match[1]) == len(comparison["cases"])
+            and "client/pgjdbc-pool" in comparison["cases"]
+            and set(comparison["cases"].values()) == {"matched"},
+            "incomplete comparison evidence")
+    return comparison["suites"]
+
+
+def read_part(part, revision):
+    marker = REPORT.with_name(f"ci-{part}.revision")
+    require(marker.read_text().split() == [os.environ["GITHUB_RUN_ID"], revision],
+            f"wrong run or revision for {part}")
+    text = marker.with_suffix(".log").read_text()
+    require(text.strip(), f"empty log for {part}")
+    return text
+
+
 def stage_output(stage, revision, collect):
     if collect:
         # CI publishes a revision marker only after each command and tee succeed.
@@ -399,18 +426,108 @@ def stage_output(stage, revision, collect):
             "stress": ("stress-guard", "stress-asan", "stress-tsan", "stress-ubsan", "stress-fuzz"),
             "independent": ("independent",),
         }[stage]
-        logs = []
-        for part in parts:
-            marker = REPORT.with_name(f"ci-{part}.revision")
-            require(marker.read_text().split() == [os.environ["GITHUB_RUN_ID"], revision],
-                    f"wrong run or revision for {part}")
-            logs.append(marker.with_suffix(".log").read_text())
-        return "\n".join(logs)
+        return "\n".join(read_part(part, revision) for part in parts)
     result = subprocess.run(["tools/verify", stage], text=True, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT)
     print(result.stdout, end="", flush=True)
     result.check_returncode()
     return result.stdout
+
+
+VALID_GROUPS = (
+    "engine-blood",
+    "engine-postgres",
+    "models",
+    "stress-guard",
+    "stress-asan",
+    "stress-tsan",
+    "stress-ubsan",
+    "independent",
+)
+
+
+def run_incremental(groups_csv):
+    selected = [g.strip() for g in groups_csv.split(",") if g.strip()]
+    require(selected and len(selected) == len(set(selected)) and set(selected) <= set(VALID_GROUPS),
+            f"invalid incremental verification groups: {groups_csv!r}")
+    REPORT.parent.mkdir(parents=True, exist_ok=True)
+    stages = ("reference", "stress", "independent")
+    report = dict(started=datetime.now(timezone.utc).isoformat(), mode="incremental",
+                  selected_groups=selected, product="pending",
+                  revision=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+                  dirty=bool(subprocess.check_output(["git", "status", "--porcelain"])),
+                  suites=dict.fromkeys((*stages, "soak", "rust-reference"), "skipped_unchanged"))
+    save(report)
+    report.update(inventory())
+    save(report)
+    failures = []
+    revision = report["revision"]
+    parts = []
+    for group in selected:
+        parts.extend(["stress-ubsan", "stress-fuzz"] if group == "stress-ubsan" else [group])
+    logs = {}
+    for part in parts:
+        try:
+            logs[part] = read_part(part, revision)
+        except Exception as error:
+            failures.append(f"{part}: {error}")
+
+    ref_parts = ("engine-blood", "engine-postgres", "models")
+    if any(p in selected for p in ref_parts):
+        try:
+            if all(p in logs for p in ref_parts):
+                ref_output = "\n".join(logs[p] for p in ref_parts)
+                report.setdefault("observations", {})["reference"] = witnesses("reference", report, ref_output)
+                report["compatibility"] = check_compat(ref_output, revision)
+                for case in report["invariants"].values():
+                    case["reference"] = "observed"
+                report["suites"]["reference"] = "passed"
+            else:
+                if "engine-postgres" in logs:
+                    report["compatibility"] = check_compat(logs["engine-postgres"], revision)
+                if not any(f.startswith(tuple(p + ":" for p in ref_parts)) for f in failures):
+                    report["suites"]["reference"] = "passed_partial"
+                else:
+                    report["suites"]["reference"] = "failed"
+        except Exception as error:
+            report["suites"]["reference"] = "failed"
+            failures.append(f"reference: {error}")
+
+    stress_parts = [p for p in ("stress-guard", "stress-asan", "stress-tsan", "stress-ubsan", "stress-fuzz") if p in parts]
+    if stress_parts:
+        try:
+            obs = []
+            for part in stress_parts:
+                if part not in logs:
+                    raise ValueError(f"missing log for {part}")
+                token = "Blood " + part.removeprefix("stress-") + ":"
+                require(token in logs[part], f"{part}: missing observation {token}")
+                obs.append(token)
+            report.setdefault("observations", {})["stress"] = obs
+            report["suites"]["stress"] = "passed" if len(stress_parts) == 5 else "passed_partial"
+        except Exception as error:
+            report["suites"]["stress"] = "failed"
+            failures.append(f"stress: {error}")
+
+    if "independent" in selected:
+        try:
+            if "independent" not in logs:
+                raise ValueError("missing log for independent")
+            report.setdefault("observations", {})["independent"] = witnesses(
+                "independent", report, logs["independent"])
+            report["suites"]["independent"] = "passed"
+        except Exception as error:
+            report["suites"]["independent"] = "failed"
+            failures.append(f"independent: {error}")
+
+    if os.environ.get("CHECKS_RESULT") != "success":
+        failures.append("verification group failed or skipped")
+    if failures:
+        report["failure"] = "; ".join(failures)
+        save(report)
+        raise ValueError(report["failure"])
+    save(report)
+    print(f"Incremental evidence recorded in {REPORT} for groups: {', '.join(selected)}.")
 
 
 def run(mode, *, collect=False):
@@ -437,21 +554,7 @@ def run(mode, *, collect=False):
             output = stage_output(stage, report["revision"], collect)
             report.setdefault("observations", {})[stage] = witnesses(stage, report, output)
             if stage == "reference":
-                comparison = json.loads(REPORT.with_name("compat.json").read_text())
-                cal_match = re.search(
-                    r"^Compatibility calibration: (\d+) comparisons\. Product acceptance pending\.$",
-                    output, re.M,
-                )
-                require(comparison["revision"] == report["revision"]
-                        and comparison["mode"] == "calibration"
-                        and comparison["status"] == "completed"
-                        and comparison["product"] == "pending"
-                        and len(comparison["cases"]) >= 781
-                        and cal_match is not None and int(cal_match[1]) == len(comparison["cases"])
-                        and "client/pgjdbc-pool" in comparison["cases"]
-                        and set(comparison["cases"].values()) == {"matched"},
-                        "incomplete comparison evidence")
-                report["compatibility"] = comparison["suites"]
+                report["compatibility"] = check_compat(output, report["revision"])
                 for case in report["invariants"].values():
                     case["reference"] = "observed"
         except Exception as error:
@@ -478,7 +581,9 @@ if __name__ == "__main__":
         print(json.dumps(before(*sys.argv[2:]), ensure_ascii=False, indent=2))
     elif sys.argv[1:] == ["collect"]:
         run("all", collect=True)
+    elif len(sys.argv) == 4 and sys.argv[1] == "collect" and sys.argv[2] == "--groups":
+        run_incremental(sys.argv[3])
     elif len(sys.argv) == 2 and sys.argv[1] in ("inventory", "quick", "all"):
         run(sys.argv[1])
     else:
-        raise SystemExit("usage: tools/readiness before [operation|invariant]|inventory|quick|all|collect")
+        raise SystemExit("usage: tools/readiness before [operation|invariant]|inventory|quick|all|collect [--groups csv]")
