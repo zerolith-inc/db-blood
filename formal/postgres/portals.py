@@ -341,6 +341,15 @@ class Portals(unittest.TestCase):
                 self.sync(execute(""), retry, status=b"E")
                 self.command("ROLLBACK", "ROLLBACK")
         self.sync(select + bind("", "") + execute(""), PARSED, BOUND, row(b"7"), complete("SELECT 1"))
+        self.command("BEGIN READ ONLY", "BEGIN", b"T")
+        self.sync(select + bind("", ""), PARSED, BOUND, status=b"T")
+        self.sync(parse("lock", "SELECT * FROM pinned_rows FOR UPDATE") + bind("p", "lock"),
+                  PARSED, (b"E", b"25006"), status=b"E")
+        self.sync(describe(b"P", "p"), NO_DATA, status=b"E")
+        self.sync(execute("p"), refused, status=b"E")
+        self.sync(describe(b"P", ""), refused, status=b"E")
+        self.command("ROLLBACK", "ROLLBACK")
+        self.sync(select + bind("", "") + execute(""), PARSED, BOUND, row(b"7"), complete("SELECT 1"))
         self.command("DROP TABLE pinned_rows", "DROP TABLE")
 
     def test_implicit_sync_expires_both_portals_only(self):

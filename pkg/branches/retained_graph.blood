@@ -23,86 +23,303 @@ priv fn target_id(action: Action) -> u64 {
     }
 }
 
-// Before ZBD1, an unwitnessed version after the last required use
-// could have removed an unprotected identity.
-priv fn optional_root(root: Root, needed: Vec<u64>, gap: u64) -> bool {
-    !root.protected && root.id < gap && needed[root.id] < gap
+// A pre-ZBD1 checkpoint lost the names of retired raw creations.
+// Match observable name transitions to distinct positions, without
+// guessing which of several unnamed IDs an Occupied result observed.
+@derive(Copy, Eq)
+priv enum Event { Free, Fork, Drop, Pin, Release, Fixed }
+
+@derive(Copy)
+priv struct Demand { kind: Event, after: u64, before: u64, span: u64 }
+
+@derive(Copy)
+priv struct Occupancy { pin: bool, last: u64, earliest: u64, first: Option<u64> = .None, before: u64 = 0 }
+
+priv struct Legacy {
+    free: Vec<bool>, needed: Vec<u64>,
+    events: Vec<Event>, demands: Vec<Demand>,
+    peer: Vec<u64>, observed: Vec<u64>, names: Map<Vec<u8>, u64>, spans: Vec<Occupancy>,
 }
 
-// Compare with the writer on the witnessed prefix. A missing raw name
-// could have occupied only the shared pin or top-level branch namespace.
-// Keep known names until a decision requires their retirement.
-priv fn reconcile(mut p: Catalog, r: Receipt, now: u64, needed: Vec<u64>, gap: u64, next: Vec<u64>, legacy: bool) -> bool {
+// Keep the two namespaces separate even for arbitrary binary KV names.
+priv fn shared_key(name: Vec<u8>, pin: bool) -> Vec<u8> {
+    let key = name.clone()
+    key.push(if pin { 1 } else { 0 })
+    key
+}
+
+// A span starts at a creation or the first observation of an unknown
+// name. It ends before the next creation or at the checkpoint boundary.
+priv fn observe_name(mut slots: Legacy, name: Vec<u8>, pin: bool, version: u64, busy: bool) {
+    let key = shared_key(name, pin)
+    let prior = slots.names.get_cloned(key) ?? 0
+    slots.observed[version] = slots.spans.len()
+    if prior != 0 && slots.spans[prior].last != 0 {
+        if busy {
+            slots.observed[version] = prior
+            slots.spans[prior].last = version
+            return
+        }
+        slots.spans[prior].before = version
+    }
+    let earliest = if busy { slots.spans[prior].earliest } else { version }
+    slots.names.insert(move key, slots.spans.len())
+    slots.spans.push(.{ pin, last: version, earliest, first: if busy { .Some(version) } else { .None } })
+}
+
+priv fn retire_name(mut slots: Legacy, root: Root, pin: bool, version: u64) {
+    if root.name.is_empty() {
+        slots.events[version] = if pin { .Release } else { .Drop }
+        slots.peer[version] = root.id
+        slots.peer[root.id] = version
+    } else if (pin && root.scope == 0) || (!pin && root.parent_id.is_none()) {
+        let key = shared_key(root.name, pin)
+        if slots.names.get_cloned(key) is .Some(i) {
+            slots.spans[i].last = 0
+            slots.spans[i].earliest = version
+        }
+    }
+}
+
+// If a retained retirement names an otherwise anonymous creation,
+// both endpoints belong to one identity. A replacement between two
+// observations needs an intervening release followed by a creation.
+priv fn candidate(slots: Legacy, job: Demand, id: u64) -> bool {
+    if slots.events[id] == .Free { return true }
+    if slots.events[id] != job.kind { return false }
+    let other = slots.peer[id]
+    let span = slots.spans[job.span]
+    if job.kind == .Fork || job.kind == .Pin {
+        if other == 0 { return true }
+        if other <= job.before || other >= span.before { return false }
+        if other > span.last { return true }
+        for j in (other + 1)..=span.last {
+            if slots.observed[j] == job.span { return false }
+            if slots.events[j] == .Free || slots.events[j] == job.kind { return true }
+        }
+    } else {
+        if other <= span.earliest || other >= span.last { return false }
+        if span.first is .Some(first) && other < first { return true }
+        let j = other
+        while j > span.earliest + 1 {
+            j -= 1
+            if slots.observed[j] == job.span { return false }
+            if slots.events[j] == .Free || slots.events[j] == job.kind { return true }
+        }
+    }
+    false
+}
+
+// If a single raw ID can explain an observation, its paired creation
+// and retirement are both spoken for. Any earlier or later observations
+// outside that lifetime require their own transitions.
+priv fn sole_position(slots: Legacy, job: Demand) -> u64 {
+    let only = 0u64
+    for id in (job.after + 1)..job.before {
+        if !candidate(slots, job, id) { continue }
+        if only != 0 { return 0 }
+        only = id
+    }
+    only
+}
+
+priv fn obligations(mut slots: Legacy, i: u64) {
+    while slots.spans[i].last != 0 {
+        let span = slots.spans[i]
+        let start = Demand { kind: if span.pin { .Pin } else { .Fork },
+            after: span.earliest, before: span.first ?? 0, span: i }
+        let end = Demand { kind: if span.pin { .Release } else { .Drop },
+            after: span.last, before: span.before, span: i }
+        let id = if span.first.is_some() { sole_position(slots, start) } else { 0 }
+        if slots.peer[id] != 0 {
+            let until = slots.peer[id]
+            slots.events[id] = .Fixed
+            slots.events[until] = .Fixed
+            if until > span.last { return }
+            let next = until + 1
+            while slots.observed[next] != i { next += 1 }
+            slots.spans[i].earliest = until
+            slots.spans[i].first = .Some(next)
+            continue
+        }
+        let until = sole_position(slots, end)
+        if slots.peer[until] != 0 {
+            let born = slots.peer[until]
+            slots.events[born] = .Fixed
+            slots.events[until] = .Fixed
+            if span.first is .Some(first) && born < first { return }
+            let prev = born - 1
+            while slots.observed[prev] != i { prev -= 1 }
+            slots.spans[i].before = born
+            slots.spans[i].last = prev
+            continue
+        }
+        if span.first.is_some() { slots.demands.push(start) }
+        slots.demands.push(end)
+        return
+    }
+}
+
+// Find an augmenting path only when an earlier assignment blocks the
+// current interval. The same position can never pay both endpoints.
+priv fn feasible(mut slots: Legacy, base: Directory) -> bool {
+    for root in base.live {
+        if root.parent_id.is_none() && slots.names.get_cloned(shared_key(root.name, false)) is .Some(i) { slots.spans[i].last = 0 }
+    }
+    for pin in base.pins {
+        if pin.scope == 0 && slots.names.get_cloned(shared_key(pin.name, true)) is .Some(i) { slots.spans[i].last = 0 }
+    }
+    for i in 1..slots.spans.len() {
+        if slots.spans[i].last == 0 { continue }
+        if slots.spans[i].before == 0 { slots.spans[i].before = base.version + 1 }
+        obligations(mut slots, i)
+    }
+    // A position required for a creation cannot double as a
+    // retirement in the middle of another name's lifetime.
+    for job in slots.demands {
+        if job.kind != .Pin && job.kind != .Fork { continue }
+        let only = sole_position(slots, job)
+        if only != 0 && slots.events[only] == .Free { slots.events[only] = job.kind }
+    }
+    if slots.demands.is_empty() { return true }
+    let owner = Vec.filled(slots.events.len(), 0u64)
+    let seen = owner.clone()
+    let via = owner.clone()
+    for i in 0..slots.demands.len() {
+        let search = i + 1
+        let queue: Vec<u64> = [0]
+        let j = 0u64
+        let matched = false
+        while j < queue.len() && !matched {
+            let prev = queue[j]
+            j += 1
+            let job = slots.demands[if prev == 0 { i } else { owner[prev] - 1 }]
+            for id in (job.after + 1)..job.before {
+                if seen[id] == search || !candidate(slots, job, id) { continue }
+                seen[id] = search
+                via[id] = prev
+                if owner[id] != 0 { queue.push(id); continue }
+                let at = id
+                while via[at] != 0 {
+                    owner[at] = owner[via[at]]
+                    at = via[at]
+                }
+                owner[at] = search
+                matched = true
+                break
+            }
+        }
+        if !matched { return false }
+    }
+    true
+}
+
+// Immutable IDs additionally constrain when a raw retirement is possible.
+// In deadline order take the earliest position after the last required use.
+priv fn reserve(mut slots: Legacy, after: u64) -> bool {
+    for id in (after + 1)..slots.free.len() {
+        if slots.free[id] {
+            slots.free[id] = false
+            return true
+        }
+    }
+    false
+}
+
+priv fn retire(mut slots: Legacy, mut roots: Vec<Root>, id: u64) -> bool {
+    let .Ok(i) = try find_root(roots, id) else { return false }
+    if roots[i].protected || !reserve(mut slots, slots.needed[id]) { return false }
+    roots.retain { root => root.id != id }
+    true
+}
+
+priv fn legacy_name(mut slots: Legacy, mut roots: Vec<Root>, version: u64, name: Vec<u8>,
+    busy: bool, parent: Option<u64>, scope: Option<u64>) -> bool {
+    let shared = parent.is_none() && (scope.is_none() || scope == .Some(0))
+    if shared && (scope.is_some() || !std.bytes.eq(name, "main")) { observe_name(mut slots, name, scope.is_some(), version, busy) }
+    for i in 0..roots.len() {
+        let root = roots[i]
+        if root.name != name { continue }
+        if scope is .Some(s) {
+            if root.scope != s { continue }
+        } else if root.parent_id != parent { continue }
+        if !busy { return retire(mut slots, mut roots, root.id) }
+        if !shared && slots.needed[root.id] < version { slots.needed[root.id] = version }
+        return true
+    }
+    !busy || shared
+}
+
+priv fn legacy_decision(mut p: Catalog, mut slots: Legacy, r: Receipt, now: u64, selection: Selection) -> bool {
+    if r.action is .Fork { .. } || r.action is .Restore { .. } || r.action is .Template { .. } {
+        for root in p.live.clone() {
+            if expired(root, now) && !retire(mut slots, mut p.live, root.id) { return false }
+        }
+    }
+    let id = target_id(r.action)
+    if r.outcome == .Retired || r.outcome == .Released {
+        let pin = r.outcome == .Released
+        let roots = if pin { p.pins } else { p.live }
+        let .Ok(i) = try find_root(roots, id) else { return false }
+        retire_name(mut slots, roots[i], pin, r.version)
+    }
+    if r.outcome == .Missing {
+        if (try recorded_decision(p, now, r, selection)) == .Ok(.Missing) { return true }
+        if r.parent_id is .Some(parent) && retire(mut slots, mut p.live, parent) { return true }
+        if r.action is .Restore { .. } || r.action is .Release(_) {
+            return retire(mut slots, mut p.pins, id)
+        }
+        return retire(mut slots, mut p.live, id)
+    }
+    // A customer snapshot can recreate a root after the last branch
+    // in its scope retires.
+    if r.action is .Restore { .. } && r.parent_id.is_none() &&
+        (try find_root(p.pins, id)) is .Ok(i) && p.pins[i].scope != 0 {
+        for root in p.live.clone() {
+            if root.scope == p.pins[i].scope && !retire(mut slots, mut p.live, root.id) { return false }
+        }
+    }
+    let busy = r.outcome == .Occupied
+    if !busy && !(r.outcome is .Created { .. }) && !(r.outcome is .Pinned(_)) { return true }
+    match r.action {
+        .Pin { name, .. } => {
+            let .Ok(i) = try find_root(p.live, id) else { return false }
+            legacy_name(mut slots, mut p.pins, r.version, std.bytes.of_str(name), busy, .None, .Some(p.live[i].scope))
+        },
+        .Fork { name, .. } | .Restore { name, .. } | .Template { name, .. } =>
+            legacy_name(mut slots, mut p.live, r.version, std.bytes.of_str(name), busy, r.parent_id, .None),
+        _ => false,
+    }
+}
+
+priv fn reconcile(mut p: Catalog, r: Receipt, now: u64, mut slots: Legacy, next: Vec<u64>, legacy: bool) -> bool {
     let selection: Selection = match r.outcome {
         .Created { source, .. } | .Pinned(source) => .Recorded(source, next[source]),
         _ => .Availability,
     }
+    if legacy && !legacy_decision(mut p, mut slots, r, now, selection) { return false }
     let .Ok(actual) = try recorded_decision(p, now, r, selection) else { return false }
-    if actual == r.outcome { return true }
-    if !legacy { return false }
-    let target = target_id(r.action)
-    if r.outcome == .Missing {
-        if r.parent_id is .Some(id) && (try find_root(p.live, id)) is .Ok(i) &&
-            optional_root(p.live[i], needed, gap) { return true }
-        if r.action is .Restore { .. } || r.action is .Release(_) {
-            let .Ok(i) = try find_root(p.pins, target) else { return false }
-            return optional_root(p.pins[i], needed, gap)
-        }
-        let .Ok(i) = try find_root(p.live, target) else { return false }
-        return optional_root(p.live[i], needed, gap)
-    }
-    // A customer pin can supply a root only after its last live parent
-    // disappears. A raw drop may account for that absence.
-    if actual == .Missing && r.action is .Restore { pin, .. } && r.parent_id.is_none() {
-        let .Ok(i) = try find_root(p.pins, pin) else { return false }
-        let scope = p.pins[i].scope
-        if scope == 0 { return false }
-        p.live.retain { root => root.scope != scope || !optional_root(root, needed, gap) }
-        let .Ok(retry) = try recorded_decision(p, now, r, selection) else { return false }
-        actual = retry
-        if actual == r.outcome { return true }
-    }
-    if r.outcome == .Occupied {
-        if actual is .Created { .. } && r.parent_id.is_none() {
-            for root in p.live { if root.name.is_empty() { return true } }
-            return gap != 0
-        }
-        if actual is .Pinned(_) {
-            let .Ok(i) = try find_root(p.live, target) else { return false }
-            if p.live[i].scope != 0 { return false }
-            for pin in p.pins { if pin.name.is_empty() { return true } }
-            return gap != 0
-        }
-        return false
-    }
-    if actual != .Occupied { return false }
-    let .Ok(.Some(edit)) = try effect(r) else { return false }
-    match edit {
-        .Fork { name, .. } => p.live.retain { root =>
-            root.name != name || root.parent_id != r.parent_id || !optional_root(root, needed, gap)
-        },
-        .Pin { name, .. } => {
-            let .Ok(i) = try find_root(p.live, target) else { return false }
-            let scope = p.live[i].scope
-            p.pins.retain { pin => pin.name != name || pin.scope != scope || !optional_root(pin, needed, gap) }
-        },
-        _ => return false,
-    }
-    (try recorded_decision(p, now, r, selection)) == .Ok(r.outcome)
+    actual == r.outcome || (legacy && r.outcome == .Occupied && (actual is .Created { .. } || actual is .Pinned(_)))
 }
 
-priv fn raw_name(roots: Vec<Root>, id: u64) -> Vec<u8> {
-    let .Ok(i) = try find_root(roots, id) else { return [] }
-    roots[i].name.clone()
+priv fn legacy_root(mut slots: Legacy, mut roots: Vec<Root>, saved: Vec<Root>, id: u64, cut: u64, pin: bool) -> bool {
+    let name: Vec<u8> = []
+    if (try find_root(saved, id)) is .Ok(i) {
+        name = saved[i].name.clone()
+        let scope: Option<u64> = if pin { .Some(0) } else { .None }
+        if !legacy_name(mut slots, mut roots, id, name, false, .None, scope) { return false }
+    } else { slots.events[id] = if pin { .Pin } else { .Fork } }
+    roots.push(.{ id, name, cut })
+    true
 }
 
-priv fn matches_directory(roots: Vec<Root>, saved: Vec<Root>, needed: Vec<u64>, gap: u64) -> bool {
+priv fn matches_directory(roots: Vec<Root>, saved: Vec<Root>, mut slots: Legacy) -> bool {
     let count = 0u64
     for root in roots {
         if (try find_root(saved, root.id)) is .Ok(i) {
             if root != saved[i] { return false }
             count += 1
-        } else if !optional_root(root, needed, gap) { return false }
+        } else if root.protected || !reserve(mut slots, slots.needed[root.id]) { return false }
     }
     count == saved.len()
 }
@@ -137,87 +354,13 @@ priv fn claim_directory(c: Catalog, base: u64, mut facts: Vec<Fact>) -> bool {
     true
 }
 
-priv fn replay_directory(mut p: Catalog, row: DirectoryEdit, now: u64) fails { Error } {
-    // A source may already be compacted. Its branch and position were
-    // checked against the retained graph before replay.
+priv fn replay_directory(mut p: Catalog, row: DirectoryEdit, now: u64, next: Vec<u64>) fails { Error } {
     match row.edit {
-        .Fork { name, .. } => free_name(p.live, name)?,
-        .Pin { name, .. } => free_name(p.pins, name, .None, .Some(0))?,
+        .Fork { source, name } | .Pin { source, name } =>
+            check_raw(p, row.branch, source, name, now, row.edit is .Fork { .. }, .Some(next[source]))?,
         _ => validate(p, row.version, now, row.edit)?,
     }
     apply_effect(mut p, row.version, row.edit)?
-}
-
-// Before ZBD1 the last checkpoint is the only available directory.
-// Every known, missing identity without a managed retirement needs a
-// separate unused position after its last required use.
-priv fn legacy_slots(base: Directory, facts: Vec<Fact>, needed: Vec<u64>, receipts: Vec<Receipt>, checkpoint: bool) -> bool {
-    let retired: Set<u64> = Set.new()
-    for r in receipts {
-        if r.version > base.version { break }
-        if r.outcome == .Retired || r.outcome == .Released { retired.insert(target_id(r.action)) }
-    }
-    let demand = Vec.filled(base.version + 1, 0u64)
-    for id in 1..=base.version {
-        if facts[id] != .Cut(id) && !(facts[id] is .Pin(_)) && facts[id] != .UnknownPin { continue }
-        if retired.contains(id) || (try find_root(base.live, id)) is .Ok(_) ||
-            (try find_root(base.pins, id)) is .Ok(_) { continue }
-        let after = if needed[id] > id { needed[id] } else { id }
-        if after >= base.version { return false }
-        demand[after] += 1
-    }
-    // Independently count lifetimes by name, including occupants with no
-    // surviving identity. Going backwards, an occupied name must survive
-    // or spend one later retirement. Creation makes it vacant again.
-    let names: Map<Vec<u8>, bool> = Map.new()
-    for root in base.live {
-        if root.parent_id.is_none() { names.insert(root.name.clone(), true) }
-    }
-    let pins: Map<Vec<u8>, bool> = Map.new()
-    for pin in base.pins {
-        if pin.scope == 0 { pins.insert(pin.name.clone(), true) }
-    }
-    let releases = 0u64
-    let free = 0u64
-    let id = base.version
-    while id > 0 {
-        if demand[id] > free { return false }
-        free -= demand[id]
-        if facts[id] == .Unknown && (!checkpoint || id < base.version) {
-            free += 1
-            releases += 1
-        } else if receipt_index(receipts, id) is .Some(i) {
-            let r = receipts[i]
-            if r.outcome == .Retired || r.outcome == .Released { releases += 1 }
-            if r.outcome == .Occupied || r.outcome is .Created { .. } || r.outcome is .Pinned(_) {
-                let held = r.outcome == .Occupied
-                let present = true
-                match r.action {
-                    .Pin { branch, name, .. } => if (try scope_of(receipts, branch)) == .Ok(0) {
-                        let key = std.bytes.of_str(name)
-                        present = pins.get_cloned(key) == .Some(true)
-                        pins.insert(move key, held)
-                    },
-                    .Fork { name, .. } | .Restore { name, .. } | .Template { name, .. } => if r.parent_id.is_none() {
-                        let key = std.bytes.of_str(name)
-                        present = names.get_cloned(key) == .Some(true)
-                        names.insert(move key, held)
-                    },
-                    _ => return false,
-                }
-                if !present {
-                    if releases == 0 { return false }
-                    releases -= 1
-                }
-            }
-        } else if facts[id] == .Cut(id) && (try find_root(base.live, id)) is .Ok(i) {
-            names.insert(base.live[i].name.clone(), false)
-        } else if facts[id] is .Pin(_) && (try find_root(base.pins, id)) is .Ok(i) {
-            pins.insert(base.pins[i].name.clone(), false)
-        }
-        id -= 1
-    }
-    true
 }
 
 priv fn valid_history(c: Catalog, recovery: bool) -> bool {
@@ -252,7 +395,7 @@ priv fn valid_history(c: Catalog, recovery: bool) -> bool {
     if recovery && facts[c.version] != .Unknown { return false }
     if base.version > 0 {
         if checkpoint && facts[base.version] != .Unknown { return false }
-        if !legacy_slots(base, facts, needed, c.receipts, checkpoint) { return false }
+        for id in 1..=base.version { if needed[id] < id { needed[id] = id } }
         for root in base.live { needed[root.id] = base.version }
         for pin in base.pins { needed[pin.id] = base.version }
     }
@@ -262,28 +405,35 @@ priv fn valid_history(c: Catalog, recovery: bool) -> bool {
     // or receipts. The checkpoint's later retention floor does not apply.
     let next = Vec.filled(facts.len(), facts.len())
     let p = initial()
-    let gap = 0u64
+    let slots = Legacy {
+        free: Vec.filled(base.version + 1, false), needed,
+        events: Vec.filled(base.version + 1, Event.Fixed), demands: [],
+        observed: Vec.filled(base.version + 1, 0u64), peer: Vec.filled(base.version + 1, 0u64),
+        names: Map.new(), spans: [.{ pin: false, last: 0, earliest: 0 }] }
     let j = 0u64
     let k = 0u64
     for id in 1..facts.len() {
         let now = c.times[id]
         if j < c.receipts.len() && c.receipts[j].version == id {
             let r = c.receipts[j]
-            if !reconcile(mut p, r, now, needed, gap, next, id <= base.version) { return false }
+            if !reconcile(mut p, r, now, mut slots, next, id <= base.version) { return false }
             if (try publish_validated(mut p, id, now, .Managed(r.clone()))) is .Err(_) { return false }
             j += 1
             continue
         }
         if k < c.directory.len() && c.directory[k].version == id {
-            if (try replay_directory(mut p, c.directory[k], now)) is .Err(_) { return false }
+            if (try replay_directory(mut p, c.directory[k], now, next)) is .Err(_) { return false }
             k += 1
         } else {
             match facts[id] {
-                .Unknown => if id < base.version || (id == base.version && !checkpoint) { gap = id },
+                .Unknown => if id < base.version || (id == base.version && !checkpoint) {
+                    slots.free[id] = true
+                    slots.events[id] = .Free
+                },
                 .Cut(branch) => {
                     if id == branch {
                         if id > base.version { return false }
-                        p.live.push(.{ id, name: raw_name(base.live, id), cut: id })
+                        if !legacy_root(mut slots, mut p.live, base.live, id, id, false) { return false }
                     } else {
                         let .Ok(i) = try find_root(p.live, branch) else { return false }
                         if expired(p.live[i], now) { return false }
@@ -298,18 +448,19 @@ priv fn valid_history(c: Catalog, recovery: bool) -> bool {
                     if facts[cut] is .Cut(branch) {
                         if (try scope_of(c.receipts, branch)) != .Ok(0) { return false }
                     } else if facts[cut] != .Unknown { return false }
-                    p.pins.push(.{ id, name: raw_name(base.pins, id), cut })
+                    if !legacy_root(mut slots, mut p.pins, base.pins, id, cut, true) { return false }
                 },
                 .UnknownPin => {
                     if id > base.version { return false }
+                    slots.events[id] = .Pin
                     p.pins.push(.{ id, name: [], cut: 0 })
                 },
                 .Decision => return false,
             }
         }
         if id == base.version {
-            if !matches_directory(p.live, base.live, needed, gap) ||
-                !matches_directory(p.pins, base.pins, needed, gap) { return false }
+            if !feasible(mut slots, base) || !matches_directory(p.live, base.live, mut slots) ||
+                !matches_directory(p.pins, base.pins, mut slots) { return false }
             p.live = base.live.clone()
             p.pins = base.pins.clone()
         }
