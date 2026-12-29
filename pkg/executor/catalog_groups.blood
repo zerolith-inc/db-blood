@@ -128,7 +128,7 @@ priv fn aggregate_group(data: CatalogData, input: CatalogRows, members: [u64], e
 }
 
 priv fn contains_aggregate(expr: Scalar) -> bool {
-    if expr.op is .Aggregate(_, _) { return true }
+    if expr.op is .Aggregate(_, _) || expr.op is .Grouping { return true }
     if expr.op is .Subquery(_, _) || expr.op is .Exists(_) || expr.op is .Window(_) { return false }
     for arg in expr.args { if contains_aggregate(arg) { return true } }
     false
@@ -149,10 +149,31 @@ priv fn validate_group(keys: [Scalar], expr: Scalar) fails { NotFound, Diagnosti
 priv fn catalog_groups(data: CatalogData, input: CatalogRows, values: [Scalar], filters: Scalar,
     terms: std.json.Value, having: Option<Scalar>, targets: [CatalogColumn]) -> Vec<Vec<Option<str>>> fails { NotFound, Diagnostic } {
     let keys: Vec<Scalar> = []
+    let sets: Vec<Vec<Scalar>> = []
     for i in 0..terms.len() {
         let term = terms.at(i)?
         if (try term.get("GroupingSet")) is .Ok(group) {
-            if terms.len() != 1 || attribute(group, "kind")? != "GROUPING_SET_EMPTY" { fail NotFound {} }
+            if terms.len() != 1 { fail NotFound {} }
+            let kind = attribute(group,"kind")?
+            if kind == "GROUPING_SET_EMPTY" { continue }
+            let items = group.get("content")?
+            if kind == "GROUPING_SET_ROLLUP" {
+                for j in 0..items.len() { keys.push(catalog_expr(data,input.columns,items.at(j)?)?) }
+                for j in 0..(keys.len()+1) { sets.push(keys[..keys.len()-j].to_vec()) }
+            } else if kind == "GROUPING_SET_SETS" {
+                for j in 0..items.len() {
+                    let item = items.at(j)?
+                    let set: Vec<Scalar> = []
+                    if (try item.get("GroupingSet")) is .Ok(empty) {
+                        if attribute(empty,"kind")? != "GROUPING_SET_EMPTY" { fail NotFound {} }
+                    } else if (try item.get("RowExpr")) is .Ok(tuple) {
+                        let args = tuple.get("args")?
+                        for k in 0..args.len() { set.push(catalog_expr(data,input.columns,args.at(k)?)?) }
+                    } else { set.push(catalog_expr(data,input.columns,item)?) }
+                    for expr in set { keys.push(expr.clone()) }
+                    sets.push(move set)
+                }
+            } else { fail NotFound {} }
         } else {
             // GROUP BY prefers a local column over an output alias.
             if (try term.get("ColumnRef")) is .Ok(column) && column.get("fields")?.len() == 1 {
@@ -172,13 +193,21 @@ priv fn catalog_groups(data: CatalogData, input: CatalogRows, values: [Scalar], 
     }
     for expr in values { validate_group(keys, expr)? }
     if having is .Some(condition) { validate_group(keys, condition)? }
+    if sets.is_empty() { sets.push(keys.clone()) }
+    let rows: Vec<Vec<Option<str>>> = []
+    for active in sets { emit_groups(data,input,values,filters,keys,active,having,mut rows)? }
+    rows
+}
+
+priv fn emit_groups(data: CatalogData, input: CatalogRows, values: [Scalar], filters: Scalar, keys: [Scalar],
+    active: [Scalar], having: Option<Scalar>, mut rows: Vec<Vec<Option<str>>>) fails { NotFound, Diagnostic } {
     let slots: Map<Vec<u8>, u64> = Map.new()
     let groups: Vec<Vec<u64>> = []
     for i in 0..input.rows.len() {
         let row = input.rows[i]
         if !filters.args.is_empty() && catalog_eval(data, input.columns, row, filters)? != .Some("t") { continue }
         let key: Vec<u8> = []
-        for term in keys {
+        for term in active {
             if catalog_eval(data, input.columns, row, term)? is .Some(value) {
                 key.push_u64_be(value.len())
                 key.push_str(value)
@@ -191,21 +220,19 @@ priv fn catalog_groups(data: CatalogData, input: CatalogRows, values: [Scalar], 
         }
         groups[slot].push(i)
     }
-    if keys.is_empty() && groups.is_empty() { groups.push([]) }
-    let rows: Vec<Vec<Option<str>>> = []
+    if active.len == 0 && groups.is_empty() { groups.push([]) }
     for group in groups {
         if having is .Some(condition_expr) {
-            let condition = group_expression(data, input, group, keys, condition_expr)?
+            let condition = group_expression(data, input, group, keys, active, condition_expr)?
             if catalog_eval(data, [], [], condition)? != .Some("t") { continue }
         }
         let row: Vec<Option<str>> = []
         for expr in values {
-            let bound = group_expression(data, input, group, keys, expr)?
+            let bound = group_expression(data, input, group, keys, active, expr)?
             row.push(catalog_eval(data, [], [], bound)?)
         }
         rows.push(move row)
     }
-    rows
 }
 
 priv fn array_cells(parts: [str]) -> str {
@@ -219,16 +246,34 @@ priv fn array_cells(parts: [str]) -> str {
 
 // Resolve grouping expressions and aggregates to one scalar per group.
 // The ordinary Boolean evaluator then applies SQL three-valued logic.
-priv fn group_expression(data: CatalogData, input: CatalogRows, members: [u64], keys: [Scalar], expr: Scalar)
+priv fn group_expression(data: CatalogData, input: CatalogRows, members: [u64], keys: [Scalar], active: [Scalar], expr: Scalar)
     -> Scalar fails { Diagnostic, NotFound } {
     let grouped = for key in keys { if catalog_same(key, expr) { break true } } else { false }
+    if expr.op is .Grouping {
+        let mask = 0u64
+        for arg in expr.args {
+            if !(for key in keys { if catalog_same(key,arg) { break true } } else { false }) { fail Diagnostic { code: "42803", position: arg.position } }
+            mask *= 2
+            if !(for key in active { if catalog_same(key,arg) { break true } } else { false }) { mask += 1 }
+        }
+        return scalar("",23,.Some("$mask"))
+    }
+    if expr.op is .OuterAggregate(query) {
+        let cell = aggregate_group(data,input,members,expr.args[0])?
+        let count = inner_cardinality(data,query)?
+        if count > 1 { fail Diagnostic { code: "21000" } }
+        return scalar("",expr.field.oid,if count == 0 { .None } else { cell })
+    }
+    if grouped && !(for key in active { if catalog_same(key,expr) { break true } } else { false }) {
+        return scalar("",expr.field.oid)
+    }
     if grouped || expr.op is .Aggregate(_, _) {
         return scalar("", expr.field.oid, aggregate_group(data, input, members, expr)?)
     }
     if expr.op is .Input(_) { fail Diagnostic { code: "42803", position: expr.position } }
     let bound = expr.clone()
     for i in 0..expr.args.len() {
-        bound.args[i] = group_expression(data, input, members, keys, expr.args[i])?
+        bound.args[i] = group_expression(data, input, members, keys, active, expr.args[i])?
     }
     bound
 }
@@ -259,4 +304,41 @@ priv fn integer_average(sum: i64, count: i64) -> str {
     let fraction = std.text.from_utf8(digits) ?? ""
     let sign = if sum < 0 { "-" } else { "" }
     "$sign$whole.$fraction"
+}
+
+// The aggregate belongs to the nearest scope which supplies a variable.
+// Constants do not determine the level of an aggregate.
+priv fn outer_arguments(expr: Scalar) -> bool {
+    let found = false
+    for arg in expr.args {
+        if arg.op is .Input(_) {
+            if arg.level != 1 { return false }
+            found = true
+        } else if !(arg.op is .Literal) {
+            if !outer_arguments(arg) { return false }
+            found = true
+        }
+    }
+    found
+}
+
+priv fn inner_cardinality(data: CatalogData, query: std.json.Value) -> u64 fails { NotFound,Diagnostic } {
+    parser.value_fields(query,["targetList","fromClause","whereClause","op","limitOption"])?
+    let input = CatalogRows { rows: [[]] }
+    if (try query.get("fromClause")) is .Ok(from) {
+        let aliases: Set<str> = Set.new()
+        for i in 0..from.len() {
+            let source = catalog_range(data,from.at(i)?,mut aliases,true,[],[],std.json.Value.Null)?
+            input = catalog_join(data,input,source,.None,false)?
+        }
+    }
+    if (try query.get("whereClause")) is .Ok(predicate) {
+        let condition = catalog_truth(catalog_expr(data,input.columns,predicate)?)?
+        let count = 0u64
+        for row in input.rows {
+            if catalog_eval(data,input.columns,row,condition)? == .Some("t") { count += 1 }
+        }
+        return count
+    }
+    input.rows.len()
 }

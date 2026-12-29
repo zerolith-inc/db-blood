@@ -5,6 +5,7 @@ pub enum Error { Invalid, Corrupt }
 
 @derive(Eq, Show)
 pub struct Field {
+    stored_oid: u32 = 0, collation: str = "",
     numeric: Option<i64> = .None,
     name: str, kind: keys.Kind, primary: bool = false, required: bool = false,
     default_expr: str = "", generated: str = "", identity: str = "", not_null_name: str = "", validated: bool = true,
@@ -129,6 +130,8 @@ priv fn valid_table(table: Table) -> bool {
         if field.numeric is .Some(modifier) {
             if field.kind != .TextC || field.is_name || (modifier != -1 && (modifier < 65540 || modifier > 65538051)) { return false }
         }
+        if field.stored_oid != 0 && (field.kind != .TextC || !(match field.stored_oid { 1007 | 1016 | 1000 | 1009 | 3802 => true, _ => false })) { return false }
+        if !field.collation.is_empty() && (field.collation != "C" && field.collation != "POSIX" || !(field.kind is .Varchar(_) || field.kind == .TextC)) { return false }
         if field.is_name && field.kind != .TextC { return false }
         if !field.identity.is_empty() && ((field.kind != .Int4 && field.kind != .Bigint) || !field.required || (field.identity != "d" && field.identity != "a")) { return false }
         if field.serial && (!(field.kind is .Int4) || !field.required || !field.primary) { return false }
@@ -201,6 +204,11 @@ pub fn encode(table: Table) -> Vec<u8> fails { Error } {
     for pos in table.primary_tail { out.push_u64_be(pos) }
     for field in table.columns {
         put_name(mut out, field.name)
+        if field.stored_oid != 0 || !field.collation.is_empty() {
+            out.push(8)
+            out.push_u32_be(field.stored_oid)
+            out.push(if field.collation == "C" { 1 } else if field.collation == "POSIX" { 2 } else { 0 })
+        }
         if field.numeric is .Some(modifier) { out.push(7); out.push_u32_be(modifier.to_u32()) }
         else { out.push(kind_tag(field.kind)?) }
         if field.kind is .Varchar(n) { out.push_u32_be(n) }
@@ -281,6 +289,13 @@ pub fn decode(data: Vec<u8>) -> Table fails { Error } {
     for _ in 0..count {
         let field = read_name(mut r)?
         let .Some(tag) = r.u8() else { fail .Corrupt }
+        let stored_oid = 0u32
+        let collation = ""
+        if tag == 8 {
+            stored_oid = r.u32_be() ?? fail Error.Corrupt
+            collation = match r.u8() ?? fail Error.Corrupt { 0 => "", 1 => "C", 2 => "POSIX", _ => fail Error.Corrupt }
+            tag = r.u8() ?? fail Error.Corrupt
+        }
         let numeric: Option<i64> = .None
         let kind = if tag == 7 {
             let modifier = r.u32_be() ?? fail Error.Corrupt
@@ -302,7 +317,7 @@ pub fn decode(data: Vec<u8>) -> Table fails { Error } {
         let not_null_oid = if required { r.u32_be() ?? fail Error.Corrupt } else { 0u32 }
         let primary = (flags & 1) != 0
         let primary_oid = if primary { r.u32_be() ?? fail Error.Corrupt } else { 0u32 }
-        columns.push(.{ name: field, numeric, default_expr, generated, identity, not_null_name, validated, kind, primary, required, not_null_oid, primary_oid, serial: (flags & 4) != 0, is_name: (flags & 8) != 0 })
+        columns.push(.{ name: field, stored_oid, collation, numeric, default_expr, generated, identity, not_null_name, validated, kind, primary, required, not_null_oid, primary_oid, serial: (flags & 4) != 0, is_name: (flags & 8) != 0 })
     }
     let checks: Vec<Check> = []
     let rules = r.u64_be() ?? fail Error.Corrupt
@@ -350,6 +365,8 @@ pub fn decode(data: Vec<u8>) -> Table fails { Error } {
     table
 }
 
+priv fn array_field(col: Field) -> bool { col.stored_oid != 0 && col.stored_oid != 3802 }
+
 // Store the arity and kinds at write time. A short payload is corruption,
 // even when the last complete value ends on an older schema boundary.
 pub fn encode_row(table: Table, values: Vec<keys.Value>) -> Vec<u8> fails { Error } {
@@ -365,7 +382,14 @@ priv fn encode_fields(fields: [Field], values: [keys.Value]) -> Vec<u8> fails { 
         out.push(kind_tag(field.kind)?)
         columns.push(.{ kind: field.kind })
     }
-    let .Ok(payload) = try keys.encode(columns, values) else { fail .Invalid }
+    if values.len() != fields.len() { fail .Invalid }
+    // Packed array elements use NUL separators. Escape them at the row
+    // boundary because ordinary PostgreSQL text keys exclude NUL.
+    let encoded = values.to_vec()
+    for i in 0..encoded.len() {
+        if array_field(fields[i]) && encoded[i] is .Text(raw) { encoded[i] = .Text(std.json.encode(raw)) }
+    }
+    let .Ok(payload) = try keys.encode(columns, encoded) else { fail .Invalid }
     out.push_bytes(payload)
     out
 }
@@ -398,6 +422,11 @@ priv fn decode_tuple(table: Table, data: Vec<u8>) -> (Vec<keys.Value>, u64) fail
     }
     let .Ok(row) = try keys.decode(columns, data[r.pos()..]) else { fail .Corrupt }
     if row.size != r.remaining() { fail .Corrupt }
+    for i in 0..count {
+        if array_field(table.columns[i]) && row.values[i] is .Text(raw) {
+            row.values[i] = .Text(std.json.decode<str>(raw) ?? fail Error.Corrupt)
+        }
+    }
     for _ in count..table.columns.len() { row.values.push(.Null) }
     (row.values, count)
 }

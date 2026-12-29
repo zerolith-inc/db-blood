@@ -92,7 +92,7 @@ priv struct Pending {
     syncing: bool = false,
 }
 
-priv struct Prepared { batch: Pending, description: Output }
+priv struct Prepared { path: Vec<str> = [], dependencies: Vec<(str,Vec<u8>)> = [], batch: Pending, description: Output }
 
 // An empty query (also a Bind that failed before setting the command tag)
 // can return EmptyQueryResponse repeatedly. Execution and transaction abort
@@ -122,6 +122,7 @@ pub struct Session {
     priv owner: Option<u64>,
     priv tx: u64,
     priv connection: u64 = 0,
+    priv initial_modes: Option<(str,bool,bool)> = .None,
     priv isolation: str = "read committed",
     priv read_only: bool = false,
     priv deferrable: bool = false,
@@ -130,6 +131,7 @@ pub struct Session {
     priv discard: bool = false,
     priv state: State,
     priv pending: Option<Pending>,
+    priv current_values: Map<u32,i64> = Map.new(),
     priv prepared: Map<str, Prepared> = Map.new(),
     priv cursors: Map<str, SqlCursor> = Map.new(),
     priv portals: Map<str, Portal> = Map.new(),
@@ -222,6 +224,12 @@ pub fn Session.restrict(mut s: Session, login: branches.Login) {
 // locks never widen what the grant already permits.
 priv fn statement_rights(stmt: parser.Statement, locking: bool) -> u64 {
     match stmt {
+        // WITH can carry INSERT, UPDATE or DELETE inside an outer SELECT.
+        .Catalog(query) if parser.has_modifying_cte(query) => branches.WRITE | branches.READ,
+        .Merge(_, _, _) => branches.WRITE | branches.READ,
+        .SequenceDdl(_, _, _, _) => branches.SCHEMA,
+        // currval only repeats a value this session already generated.
+        .SequenceCall(op, _, _, _, _) => if op == "currval" { branches.READ } else { branches.WRITE },
         .Select { .. } | .JoinRows(_) | .Catalog(_) => if locking { branches.READ | branches.WRITE } else { branches.READ },
         .ObjectIds(_) | .DeclareCursor(_, _, _) | .FetchCursor(_, _, _, _) | .Prepare(_, _, _) | .Execute(_, _) => branches.READ,
         // A temporary table belongs to the session but still allocates OIDs.
@@ -285,6 +293,7 @@ pub fn Session.disconnect(mut s: Session, mut e: transactions.Engine)
     let _ = e.advisory_unlock(s.connection, .None)
     s.cursors.clear()
     s.connection = 0
+    s.current_values.clear()
     s.prepared.clear()
     s.temporary = transactions.Temporary.new()
     s.discard = false
@@ -883,6 +892,7 @@ priv fn start_unit(mut s: Session, mut e: transactions.Engine, now: u64, chain: 
         s.read_only = historical || setting(s, "default_transaction_read_only") == .Some("on")
         s.deferrable = setting(s, "default_transaction_deferrable") == .Some("on")
     }
+    s.initial_modes = .Some((s.isolation.clone(),s.read_only,s.deferrable))
     if !historical {
         let .Ok(level) = try isolation_level(s.isolation) else { fail transactions.Error.Invalid }
         if !e.configure(s.tx, level, s.read_only)? { fail transactions.Error.Invalid }
@@ -936,7 +946,7 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
             // SHOW returns a row descriptor. Transaction control
             // and DDL take effect at Execute, never at Parse or Describe.
             match stmt {
-                .FetchCursor(_, _, _, _) | .AdvisoryCalls(_) | .Show(_) | .JoinRows(_) | .Select { .. } | .ObjectIds(_) | .ConnectionValues(_) | .Catalog(_) | .Insert { .. } | .Update { .. } | .Delete { .. } => {},
+                .Merge(_,_,_) | .SequenceCall(_,_,_,_,_) | .FetchCursor(_, _, _, _) | .AdvisoryCalls(_) | .Show(_) | .JoinRows(_) | .Select { .. } | .ObjectIds(_) | .ConnectionValues(_) | .Catalog(_) | .Insert { .. } | .Update { .. } | .Delete { .. } => {},
                 .Unsupported if located.savepoint.is_none() => {
                     results.push(.Failure(.{ code: "0A000" }))
                     return
@@ -952,6 +962,12 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
         if ends_block(stmt) {
             // A multi-statement Query can have a transaction ID even
             // though the client has not started an explicit block.
+            if s.state == .InError && s.saved_settings.is_empty() {
+                let .Some((level, read_only, deferrable)) = s.initial_modes.clone() else { fail transactions.Error.Invalid }
+                s.isolation = level
+                s.read_only = read_only
+                s.deferrable = deferrable
+            }
             let outside = s.state is .Idle
             if outside && stmt is .Chain(_) { results.push(.Failure(.{ code: "25P01" })); return }
             let tag = if stmt is .Rollback || stmt is .Chain(false) || s.state is .InError {
@@ -1006,6 +1022,15 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
         let answer: Option<Output> = try {
             if located.savepoint is .Some(command) {
                 .Some(savepoint_command(mut s, mut e, command)?)
+            } else if stmt is .SequenceCall(op, name, label, value, called) {
+                let fields: Vec<Field> = [.{ name: label.clone(), oid: 20 }]
+                if analyzing(batch.phase) { .Some(.Rows { fields, tag: "", rows: [], path: .Heap }) }
+                else {
+                    let n = sequence_value(mut e,mut s,now,op,name,value,called)?
+                    .Some(.Rows { fields, tag: "SELECT 1", rows: [[.Some("$n")]], path: .Heap })
+                }
+            } else if stmt is .SequenceDdl(tag,schema,name,node) {
+                .Some(sequence_ddl(mut e,s,now,tag,schema,name,node)?)
             } else if stmt is .SetTransaction(options, defaults) {
                 set_transaction(mut s, mut e, options, defaults)?
                 .Some(.Command("SET"))
@@ -1024,6 +1049,7 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
                 let _ = e.advisory_unlock(s.connection, .None)
                 s.cursors.clear()
                 s.prepared.clear()
+                s.current_values.clear()
                 .Some(.Command("DISCARD ALL"))
             } else if stmt is .AdvisoryCalls(calls) {
                 .Some(advisory_select(mut e, s, now, calls, analyzing(batch.phase), mut batch.params, mut batch.advisory, batch.fetch.formats)?)
@@ -1084,22 +1110,36 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
                 let params = sql_parameters(kinds)?
                 let description = catalog_query(mut e, s, query, sources, true, mut params, mut batch.fetch)?
                 if params.types.contains(0) { fail Diagnostic { code: "42P18" } }
+                let dependencies: Vec<(str,Vec<u8>)> = []
+                for source in sources {
+                    let definition = e.get(s.tx,catalog.table_key(source.name)?)? ?? fail Diagnostic { code: "42P01" }
+                    dependencies.push((source.name.clone(),definition))
+                }
                 e.end_statement(s.tx)?
                 let prepared = Pending { statement: id.clone(), params, statements: [plan], sql: batch.sql.clone(), at: 0, path: .None, phase: .Parse }
-                s.prepared.insert(id.clone(), .{ batch: prepared, description })
+                s.prepared.insert(id.clone(), .{ batch: prepared, description, path: search_path(s), dependencies })
                 .Some(.Command("PREPARE"))
             } else if stmt is .Execute(id, args) {
                 let .Some(prepared) = s.prepared.get_view(id) else { fail Diagnostic { code: "26000" } }
                 if prepared.batch.statements.len() != 1 { fail Diagnostic { code: "0A000" } }
                 let .Catalog(query) = prepared.batch.statements[0].statement else { fail Diagnostic { code: "0A000" } }
-                let .Some(sources) = read_sources(mut e, s, query, .Simple, mut batch.binding)? else { fail transactions.Error.Waiting }
+                let .Some(sources) = read_sources(mut e,s,query,.Simple,mut batch.binding,prepared.dependencies)? else { fail transactions.Error.Waiting }
                 e.start_at(s.tx, now)?
+                if prepared.path == search_path(s) && sources.len() == prepared.dependencies.len() {
+                    let valid = for (name,bytes) in prepared.dependencies {
+                        if e.get(s.tx,catalog.table_key(name)?)? != .Some(bytes.clone()) { break false }
+                    } else { true }
+                    if valid {
+                        for j in 0..sources.len() { sources[j].name = prepared.dependencies[j].0.clone() }
+                    }
+                }
                 let params = sql_arguments(prepared.batch.params, args)?
                 let result = catalog_query(mut e, s, query, sources, false, mut params, mut batch.fetch)?
                 if !same_result(prepared.description, result) { fail Diagnostic { code: "0A000" } }
                 e.end_statement(s.tx)?
                 .Some(result)
             } else if s.read_only && !private_dml(e, s, stmt, batch.phase, batch.temporary)? && (locking || !(stmt is .JoinRows(_) || stmt is .Select { .. } || stmt is .ObjectIds(_) || stmt is .Catalog(_) || stmt is .ConnectionValues(_) || stmt is .Unsupported)) {
+                if !historical && batch.phase == .Simple { fail Diagnostic { code: "25006" } }
                 .Some(read_only_command(mut e, s.tx, now, stmt, located.at, s.origins, batch.phase, mut batch.params, mut command_started)?)
             } else if stmt is .AuthorizationChange(change) {
                 change_authorization(mut e, s, now, change)?

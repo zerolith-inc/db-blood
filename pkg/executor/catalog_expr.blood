@@ -30,7 +30,7 @@ priv fn catalog_column(columns: [CatalogColumn], node: std.json.Value)
     if !alias.is_empty() && scope.is_none() { fail Diagnostic { code: "42P01", position: parser.value_location(node) } }
     if unavailable { fail NotFound {} }
     let .Some(pos) = found else { fail Diagnostic { code: "42703", position: parser.value_location(node) } }
-    .{ field: columns[pos].field.clone(), position: parser.value_location(node), level: columns[pos].level, op: .Input(pos) }
+    .{ collation: columns[pos].collation.clone(), field: columns[pos].field.clone(), position: parser.value_location(node), level: columns[pos].level, op: .Input(pos) }
 }
 
 priv fn catalog_literal(node: std.json.Value) -> Scalar fails { NotFound, Diagnostic } {
@@ -54,6 +54,13 @@ priv fn catalog_literal(node: std.json.Value) -> Scalar fails { NotFound, Diagno
 // Bind each expression before scanning. Only scalar evaluation receives a row.
 priv fn catalog_expr(data: CatalogData, columns: [CatalogColumn], expr: std.json.Value)
     -> Scalar fails { NotFound, Diagnostic } {
+    if (try expr.get("GroupingFunc")) is .Ok(node) {
+        let args = node.get("args")?
+        if args.len() > 31 { fail Diagnostic { code: "54011" } }
+        let result = Scalar { field: .{ name: "grouping", oid: 23 }, op: .Grouping }
+        for i in 0..args.len() { result.args.push(catalog_expr(data,columns,args.at(i)?)?) }
+        return result
+    }
     if (try expr.get("A_ArrayExpr")) is .Ok(array) {
         return array_constructor(data, columns, array)?
     }
@@ -186,6 +193,12 @@ priv fn catalog_expr(data: CatalogData, columns: [CatalogColumn], expr: std.json
         if name == "length" || name == "octet_length" || name == "encode" || name == "decode" {
             return text_function(data, columns, call, name)?
         }
+        if name == "array_dims" {
+            let args = catalog_arguments(call,name,1)?
+            let arg = catalog_expr(data,columns,args.at(0)?)?
+            if scalar_element(arg.field.oid) == 0 { fail NotFound {} }
+            return .{ field: .{ name, oid: 25 }, op: .ArrayOp("array_dims"), args: [move arg] }
+        }
         if name == "array_upper" {
             let args = catalog_arguments(call, name, 2)?
             let arg = catalog_expr(data, columns, args.at(0)?)?
@@ -238,7 +251,12 @@ priv fn catalog_expr(data: CatalogData, columns: [CatalogColumn], expr: std.json
         }
         if kind == "ANY_SUBLINK" {
             let arg = catalog_expr(data, columns, link.get("testexpr")?)?
-            return partition_member(data, columns, query, move arg)?
+            if attribute(query,"op")? == "SETOP_UNION" { return partition_member(data, columns, query, move arg)? }
+            let output = catalog_nested(data,query,columns,[])?
+            if output.columns.len() != 1 { fail Diagnostic { code: "42601" } }
+            let right = output.columns[0].field.oid
+            let _ = catalog_operator(arg.field.oid,right,"=",parser.value_location(link))?
+            return .{ field: .{ name: "?column?", oid: 16 }, op: .Membership(query.clone()), args: [move arg] }
         }
         if kind == "ARRAY_SUBLINK" {
             let output = catalog_nested(data, query, columns, [])?
@@ -253,6 +271,12 @@ priv fn catalog_expr(data: CatalogData, columns: [CatalogColumn], expr: std.json
         if output.columns.len() != 1 { fail NotFound {} }
         let field = output.columns[0].field
         result.field = .{ name: field.name.clone(), oid: field.oid }
+        if !output.bindings.is_empty() && output.bindings[0].op is .Aggregate(_,_) && outer_arguments(output.bindings[0]) {
+            let raw = query.get("targetList")?.at(0)?.get("ResTarget")?.get("val")?
+            result.op = .OuterAggregate(query.clone())
+            result.args = [catalog_expr(data,columns,raw)?]
+            return result
+        }
         result.op = .Subquery(query.clone(), move output.sort)
         result.args = move output.bindings
         return result
@@ -332,8 +356,18 @@ priv fn catalog_expr(data: CatalogData, columns: [CatalogColumn], expr: std.json
         }
         return array_operator(move lhs, move input, name, kind, parser.value_location(op))?
     }
-    if !lhs.collation.is_empty() && !rhs.collation.is_empty() && lhs.collation != rhs.collation {
-        fail Diagnostic { code: "42P21", position: rhs.collate_position }
+    let collation = lhs.collation.clone()
+    let collate_position = lhs.collate_position
+    if collation.is_empty() || (collate_position == 0 && rhs.collate_position != 0) {
+        collation = rhs.collation.clone()
+        collate_position = rhs.collate_position
+    } else if !rhs.collation.is_empty() && collation != rhs.collation {
+        if collate_position != 0 && rhs.collate_position != 0 { fail Diagnostic { code: "42P21", position: rhs.collate_position } }
+        if collate_position == 0 {
+            if name != "||" { fail Diagnostic { code: "42P22" } }
+            collation = "indeterminate"
+            collate_position = rhs.position
+        }
     }
     if scalar_element(rhs.field.oid) != 0 || scalar_element(lhs.field.oid) != 0 {
         return array_operator(move lhs, move rhs, name, kind, parser.value_location(op))?
@@ -371,7 +405,7 @@ priv fn catalog_expr(data: CatalogData, columns: [CatalogColumn], expr: std.json
         let second = b == 19 || b == 25 || b == 705
         if !(first && second) && !(a == 25 && (catalog_integer(b) || b == 16)) &&
             !(b == 25 && (catalog_integer(a) || a == 16)) { fail NotFound {} }
-        return .{ field: .{ name: "?column?", oid: 25 }, op: .Concat,
+        return .{ field: .{ name: "?column?", oid: 25 }, op: .Concat, collation, collate_position,
             args: [catalog_coerce(move lhs, 25)?, catalog_coerce(move rhs, 25)?] }
     }
     if kind == "AEXPR_OP_ANY" {
@@ -645,7 +679,7 @@ priv fn catalog_call(data: CatalogData, columns: [CatalogColumn], call: std.json
         "pg_get_constraintdef" => if args.len() == 1 { [26] } else { [26, 16] },
         "pg_get_indexdef" => if args.len() == 1 { [26] } else { [26, 23, 16] },
         "pg_get_expr" => if args.len() == 2 { [194, 26] } else { [194, 26, 16] },
-        "pg_get_statisticsobjdef_columns" => [26],
+        "pg_get_partkeydef" | "pg_get_statisticsobjdef_columns" => [26],
         _ => fail NotFound {},
     }
     if types.len() != args.len() { fail Diagnostic { code: "42883", position: result.position } }

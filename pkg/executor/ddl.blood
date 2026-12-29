@@ -21,7 +21,7 @@ priv fn append_column(mut table: catalog.Table, col: parser.Column) fails { Diag
     }
     if primary && col.primary { fail Diagnostic { code: "42P16" } }
     if table.columns.len()+table.dropped.len() >= 1600 { fail Diagnostic { code: "54011" } }
-    table.columns.push(.{ name: col.name.clone(), numeric: col.numeric, primary: col.primary, required: col.required,
+    table.columns.push(.{ name: col.name.clone(), stored_oid: col.stored_oid, collation: col.collation.clone(), numeric: col.numeric, primary: col.primary, required: col.required,
         default_expr: col.default_expr.clone(), generated: col.generated.clone(), identity: col.identity.clone(),
         serial: col.kind is .Serial, is_name: col.kind is .Name,
         kind: match col.kind { .Serial | .Int4 => .Int4, .Name | .Text => .TextC, .Boolean => .Boolean, .Varchar(n) => .Varchar(n), .Bytea => .Bytea, .Bigint => .Bigint } })
@@ -29,7 +29,7 @@ priv fn append_column(mut table: catalog.Table, col: parser.Column) fails { Diag
 
 priv fn allocate_oids(mut e: transactions.Engine, tx: u64, now: u64, count: u64) -> u32
     needs { std.sys.Fs, commit.Events } fails { Diagnostic, transactions.Error, branches.Error, commit.Error, std.sys.IoError } {
-    let .Some(start) = e.reserve_shared(tx, now, catalog.oid_counter(), count, 4294967296u64 - 16384)? else { fail Diagnostic { code: "54000" } }
+    let .Some(start) = e.reserve_shared(tx, now, catalog.oid_counter(), count, 4294967295u64 - 16384)? else { fail Diagnostic { code: "54000" } }
     (start + 16384).to_u32()
 }
 
@@ -170,7 +170,7 @@ priv fn resolve_relation(stmt: parser.Statement) -> (str, str, locks.Mode) fails
         .AddReference { table, schema, .. } => (schema.clone(), table.clone(), .TableShareRowExclusive),
         .Add { table, schema, .. } | .AlterColumn { table, schema, .. } | .DropTable { table, schema, .. } => (schema.clone(), table.clone(), .TableAccessExclusive),
         .Index { table, schema, .. } => (schema.clone(), table.clone(), .TableShare),
-        .Insert { table, schema, .. } => (schema.clone(), table.clone(), .TableRowExclusive),
+        .Merge(schema,table,_) | .Insert { table, schema, .. } => (schema.clone(), table.clone(), .TableRowExclusive),
         .Update { table, schema, .. } => (schema.clone(), table.clone(), .TableRowExclusive),
         .Delete { table, schema, .. } => (schema.clone(), table.clone(), .TableRowExclusive),
         _ => fail Diagnostic { code: "0A000" },
@@ -251,9 +251,16 @@ priv fn execute_one(mut e: transactions.Engine, s: Session, now: u64, stmt: pars
         return .Some(result)
     }
     if stmt is .Catalog(query) {
-        let .Some(sources) = read_sources(mut e, s, query, phase, mut binding)? else { return .None }
-        if phase == .Execute { e.start_portal_at(tx, now, portal)? } else { e.start_at(tx, now)? }
-        let result = catalog_query(mut e, s, query, sources, analyzing(phase), mut params, mut fetch)?
+        let resumed = parser.has_modifying_cte(query) && e.resume_write(tx)?
+        let .Some(sources) = if resumed { Option<Vec<HeapSource>>.Some(write_sources(mut e,s,query)?) }
+            else { read_sources(mut e, s, query, phase, mut binding)? } else { return .None }
+        if !resumed {
+            if phase == .Execute { e.start_portal_at(tx, now, portal)? } else { e.start_at(tx, now)? }
+        }
+        let changes = modifying_ctes(mut e,s,now,query,phase,mut params,mut refs,mut command_started)?
+        let result = catalog_query(mut e, s, query, sources, analyzing(phase), mut params, mut fetch,changes)?
+        for (owner,index) in refs.unique { check_unique(mut e,tx,owner,index)? }
+        for check in refs.immediate { require_parent(mut e,tx,check.child,check.fk,check.value)? }
         if phase is .Bind(_) { e.hold_portal(tx, portal)? } else { e.end_statement(tx)? }
         return .Some(result)
     }
@@ -483,6 +490,10 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
     if stmt is .DropTable { view, .. } {
         if view == schema.view.is_empty() { fail Diagnostic { code: "42809" } }
     } else if !schema.view.is_empty() && (!(stmt is .Select { .. }) || at.update_lock.is_some()) { fail Diagnostic { code: "0A000" } }
+    if stmt is .Merge(space,_,node) {
+        command_started = !analyzing(phase)
+        return merge_rows(mut e,s,now,schema,node,space.is_empty(),at,analyzing(phase),mut params,mut fetch,mut refs)?
+    }
     let (action, select, unqualified, update) = match stmt {
         .Select { schema: space, .. } => ("select", false, space.is_empty(), at.update_lock.is_some()),
         .Insert { schema: space, returning, conflict, .. } => ("insert", !returning.is_empty() || conflict.is_some(), space.is_empty(),
@@ -551,6 +562,7 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
                 fetch.bound_returning = .Some(projection.clone())
             }
         }
+        if return_list(schema,at)? is .Some(output) { return .Rows { fields: output.fields.clone(), rows: [], tag: "", path: .Heap } }
         if projection.width > std.i16.MAX.to_u64() { return wide_returning(schema, projection) }
         if stmt is .Select { count: true, .. } { return .Rows { fields: count_fields(at.count_name), rows: [], tag: "", path: .Heap } }
         if stmt is .Select { .. } || projection.width != 0 {

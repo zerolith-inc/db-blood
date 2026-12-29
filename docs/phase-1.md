@@ -424,7 +424,30 @@ and composite types are built from the current transaction snapshot.
 The [columns comparison](../formal/postgres/information_process.py) covers
 all 44 fields of information_schema.columns as postgres. Physical scan
 order can change after vacuum or DDL. Use ORDER BY for stable results.
-Full pg_class and pg_attribute star projections remain pending.
+The server exposes every field of pg_class and pg_attribute in PostgreSQL
+order for relation and column discovery. Physical storage fields describe
+the virtual catalog. String defaults include their type casts in
+pg_get_expr and JDBC column metadata.
+
+The SQL transcripts cover standalone sequences with CACHE 1. Ordinary
+nextval and setval calls publish immediately. CREATE and ALTER SEQUENCE
+RESTART keep their state private until commit. Each session tracks currval
+by sequence OID. The direct function calls in these checks do not establish
+support for arbitrary expressions containing sequence operations.
+
+Stored integer, bigint, boolean and text arrays and JSONB support subscript
+updates. Array extension preserves lower bounds and fills gaps with SQL
+NULL. JSONB array extension uses JSON null. Character limits on varchar
+count Unicode code points and allow excess trailing spaces.
+
+INSERT, UPDATE, DELETE and MERGE can project OLD and NEW rows in RETURNING.
+MERGE selects actions from a statement snapshot. A concurrent change to a
+selected target can require retrying the transaction with SQLSTATE 40001.
+Partial unique index inference covers matching predicate expressions.
+Data-modifying CTEs run to completion and expose their RETURNING rows to
+the outer SELECT, which still reads the original base table snapshot.
+The grouping checks cover empty grouping sets, ROLLUP, GROUPING SETS and
+the GROUPING bit mask, including aggregates over empty input.
 
 Run `python3 -I formal/postgres/surface_report.py target/zerolith` in the
 development shell after building the release binary. The report records
