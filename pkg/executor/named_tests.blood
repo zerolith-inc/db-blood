@@ -1,0 +1,70 @@
+namespace executor
+
+@tag("native")
+test "named Bind resumes on its own statement and expiry fences each Execute" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, commit.Silent, parser.PgQuery, Pglz } {
+        let now = seconds(.None)
+        std.sys.Fs.make_dir_all("data")?
+        {
+            let db = branches.Database.open("data", .Create, .{ bytes: [2;16] })?
+            defer branches.Database.close(move db)
+            let _ = db.request(now, .{ principal: "a" }, "new",
+                .Fork { branch: 0, at: .Head, name: "trial", ttl: .Some(2) })?
+        }
+        let e = open_engine("data", .Recover)?
+        defer transactions.Engine.close(move e)
+        let owner = Session.new(1)
+        let s = Session.new(1)
+        let _ = owner.query_live(mut e, "CREATE TABLE t(k bigint); INSERT INTO t VALUES(7)")?
+        let _ = s.parse_live(mut e, r"SELECT * FROM t WHERE k=$1", [], "lookup")?
+        let _ = s.parse_live(mut e, "DELETE FROM t", [], "delete")?
+        assert s.sync_live(mut e)? == .Idle
+        let _ = owner.query_live(mut e, "BEGIN; ALTER TABLE t ADD v text")?
+        let _ = s.query_live(mut e, "BEGIN")?
+        let args = BindInputs { count: 1, values: [.{ format: 0, bytes: .Some(['7']) }] }
+        assert s.resolve_live(mut e, .Some(0), args, "lookup", "a")?.waiting
+        assert s.resume_live(mut e)?.waiting
+        let _ = owner.query_live(mut e, "ROLLBACK")?
+        assert !s.resume_live(mut e)?.waiting
+        let _ = s.resolve_live(mut e, .Some(0), args, "lookup", "b")?
+        assert s.sync_live(mut e)? == .InTrans
+        let .Rows { rows, .. } = s.execute_live(mut e, 0, "a")?.results[0] else { fail NotFound {} }
+        assert rows == [[.Some("7")]]
+        e.observe(now + 2)?
+        for name in ["a", "b"] {
+            assert (try { let _ = s.execute_live(mut e, 0, name)?; false } catch { branches.Error.Invalid => true, _ => ? })
+            assert s.execute_live(mut e, 0, "b")?.results.is_empty()
+            assert s.sync_live(mut e)? == .InError
+        }
+        s.disconnect(mut e)?
+        owner.disconnect(mut e)?
+    }
+}
+
+@tag("native")
+test "retiring a snapshot fences named portal formats" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let now = seconds(.None)
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let live = Session.new(0)
+        let _ = live.query_live(mut e, "CREATE TABLE t(k bigint); INSERT INTO t VALUES(1),(2)")?
+        let pin = e.manage(now, .Pin { branch: 0, at: .Head, name: [1] })?
+        let s = Session.historical(mut e, now, .Snapshot(pin))?
+        assert s.query_live(mut e, "BEGIN")?.state == .InTrans
+        let _ = s.parse_live(mut e, "SELECT * FROM t ORDER BY k", [], "q")?
+        let _ = s.resolve_live(mut e, .Some(0), .{ formats: [1] }, "q", "p")?
+        assert s.describe_portal(mut e, "p")?.formats == [1]
+        let first = s.execute_live(mut e, 1, "p")?
+        assert first.suspended && first.formats == [1]
+        let _ = e.manage(now, .Release(pin))?
+        assert (try { let _ = s.execute_live(mut e, 1, "p")?; false } catch { branches.Error.Invalid => true, _ => ? })
+        assert s.describe_portal(mut e, "p")?.formats.is_empty()
+        assert s.sync_live(mut e)? == .InError
+        assert (try { let _ = s.describe_portal(mut e, "p")?; false } catch { branches.Error.Invalid => true, _ => ? })
+        assert s.execute_live(mut e, 1, "p")?.formats.is_empty()
+        assert s.sync_live(mut e)? == .InError
+        s.disconnect(mut e)?
+    }
+}
