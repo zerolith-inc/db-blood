@@ -452,6 +452,8 @@ Inside an explicit transaction, the server reports changes at the end of the Que
 | Three nodes with S3-compatible storage | At least two of the three nodes persist the WAL, and the cluster reaches consensus and publishes the changes. | Acknowledged changes survive one node failure. Losing a majority stops writes and reads of the latest state. |
 
 - Each database has one leader that orders writes across all branches. A former leader cannot resume writes on its own when it rejoins.
+- The first selector fixes the member ID. [Creation and WAL sync crash tests](../pkg/replication/identity_tests.blood) require a partial bootstrap to fail closed. Only the original member may reopen a published replica. Rejected opens preserve the WAL and recovery position, even with the same database ID.
+- [Leader changes](quorum.md#handoff-on-disk) preserve the agreed prefix across promises and restarts, including entries synchronized on two members before publication. An empty voter cannot claim a later acceptance on its own. A rejoining member can replace its tentative suffix with the elected history.
 - The database first records committed changes in a write-ahead log (WAL) for recovery. Branches share sorted, read-only files and store only the child's changes separately. You can fork even when S3 transfers lag, as long as the required log is available.
 - A write may have succeeded even if you lost the response. Look up or retry a management operation with the same ID. The server also records final duplicate-name errors. Blindly retrying ordinary SQL may apply a change twice. For explicit transactions, you can look up the commit outcome using a tracking ID obtained before writing. If the evidence is lost, the outcome is unknown.
 - After disk loss, [external restore](archive-gc.md) stops at the reported position, even if complete WAL exists beyond it. If required data is missing, the restore fails without falling back to an earlier position.
@@ -490,6 +492,9 @@ head and complete WAL. It rechecks both generations and the selected manifest
 before publication and cleanup. A mismatch stops the switch and leaves the
 previous WAL available for repair. Recovery rechecks the selected generation
 before removing old files.
+Each journal frame must contain one put at the empty key. A member also
+checks the checkpoint, accepted ballot and publication markers against
+the complete WAL before replay, repair or collection.
 The CLI journal scopes its ZCJ2 key by database, principal and request ID.
 Each record starts with ZCR2 and four reserved zero bytes, followed by the
 key and numeric target ID. This keeps all target IDs distinct from the type
