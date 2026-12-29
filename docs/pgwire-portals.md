@@ -50,7 +50,7 @@ For an unindexed `t(v text)`, consider a Simple Query inserting one 1,310,720-by
 ASCII literal and returning `v` 1,664 times. The declared Query length is
 1,314,087 bytes, below the 1,073,741,822-byte input limit. One heap column
 passes the width check. The encoded row takes 2,621,455 bytes, and the edit
-with its counter fits a 2,621,624-byte WAL frame (limit 1 GiB). Each field
+with its counter fits a 2,621,608-byte WAL frame (limit 1 GiB). Each field
 fits a signed 32-bit length. Together they require a DataRow length of
 2,181,044,742 bytes, above 2,147,483,647. [Lean](../formal/DataRow.lean)
 checks the arithmetic without allocating the row.
