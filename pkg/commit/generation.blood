@@ -526,15 +526,48 @@ priv fn Journal.held_cut(journal: Journal, pin: Option<u64> = .None)
     .Some(cut.digests)
 }
 
+// Serialize removal with other closers, recovery and receipt installation.
+// Recheck the name after taking the lock, including on a cleanup retry.
+priv fn lock_copy(path: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let lock = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    errdefer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+    if check_binding(path, lock)?.kind != .Dir { fail Error.Corrupt }
+    move lock
+}
+
+// The writer holds one OFD byte above the status diagnostics. It disappears
+// on close, even if a later writer reuses the path, inodes and timestamps.
+priv const PIN_BASE: u64 = 4294967296
+
+priv fn ArchiveCut.lock_copy(cut: ArchiveCut) -> std.os.Fd
+    needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let lock = lock_copy(cut.path)?
+    errdefer std.sys.Fs.close_quiet(move lock)
+    check_directory(cut.path, cut.locked)?
+    // SimFs uses unique inode numbers and supports whole-file locks only.
+    // On the host, prove that this pin still belongs to the open writer.
+    if std.sys.Fs.native_fd(lock).is_some() {
+        let writer = std.sys.Fs.open(cut.root, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move writer)
+        let held = try {
+            std.sys.Fs.lock(writer, .RangeTestExclusive { start: PIN_BASE + cut.pin, len: 1 })?
+            false
+        } catch { std.sys.IoError { kind: .WouldBlock, .. } => true, _ => ? }
+        if !held { fail Error.Invalid }
+    }
+    if std.sys.Fs.exists("${cut.path}/current.v3")? {
+        check_installed(cut.path, "current.v3", cut.selector)?
+    }
+    move lock
+}
+
 pub fn ArchiveCut.close(move cut: ArchiveCut) -> bool needs { std.sys.Fs } {
     try {
         if archive_present(cut.path, cut.locked)? {
-            // A duplicate close can see a reused directory inode. The copy's
-            // selector stays immutable until the last file is unlinked.
-            if std.sys.Fs.exists("${cut.path}/current.v3")? {
-                check_installed(cut.path, "current.v3", cut.selector)?
-            }
-            discard_archive(cut.root, cut.database)?
+            let lock = cut.lock_copy()?
+            defer std.sys.Fs.close_quiet(move lock)
+            archive_scratch(cut.path, cut.root, cut.database)?.remove()?
         }
         true
     } catch {
@@ -543,6 +576,11 @@ pub fn ArchiveCut.close(move cut: ArchiveCut) -> bool needs { std.sys.Fs } {
 }
 
 pub fn Journal.pin_archive(journal: Journal) -> ArchiveCut
+    needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    journal.archive_pin.with { mut registration => journal.make_copy(mut registration)? }
+}
+
+priv fn Journal.make_copy(journal: Journal, mut registration: Option<HeldCut>) -> ArchiveCut
     needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     let scope = journal.check()?
     let root = journal.root.clone()
@@ -561,17 +599,19 @@ pub fn Journal.pin_archive(journal: Journal) -> ArchiveCut
         discard_archive(root, database)?
     }
     if std.sys.Fs.exists(path)? { fail Error.Unavailable }
+    if registration is .Some(old) {
+        if std.sys.Fs.native_fd(journal.lock).is_some() {
+            std.sys.Fs.lock(journal.lock, .RangeUnlock { start: PIN_BASE + old.pin, len: 1 })?
+        }
+        registration = .None
+    }
     try { std.sys.Fs.create_dir_mode(path, 0o700)? } catch {
         std.sys.IoError { kind: .Exists, .. } => fail Error.Unavailable,
         err => {
-            journal.archive_pin.with { mut entry => entry = .None }
             journal.retry_pin.store(true, .Release)
             fail err
         }
     }
-    // Only the creator can retire a previous registration. An interrupted
-    // copy has no worker, even if cleanup leaves the directory in place.
-    journal.archive_pin.with { mut entry => entry = .None }
     try {
         let locked = std.sys.Fs.lstat(path)?
         let manifest = sealed_manifest(journal.manifest, database).into_vec()
@@ -596,9 +636,11 @@ pub fn Journal.pin_archive(journal: Journal) -> ArchiveCut
         let selector = std.sys.Fs.lstat("$path/current.v3")?
         let pin = std.sync.next_unique_id()
         let header_digest = std.crypto.sha256(header)
-        journal.archive_pin.with { mut entry =>
-            entry = .Some(HeldCut { pin, locked, digests: (identity, digest, header_digest) })
+        if pin >= 9223372036854775807 - PIN_BASE { fail Error.Unavailable }
+        if std.sys.Fs.native_fd(journal.lock).is_some() {
+            std.sys.Fs.lock(journal.lock, .RangeShared { start: PIN_BASE + pin, len: 1 })?
         }
+        registration = .Some(HeldCut { pin, locked, digests: (identity, digest, header_digest) })
         ArchiveCut { pin, path, root, locked, selector, database, generation, end: head.end, runs: move runs,
             wal: digest, head: header_digest, manifest: identity, previous }
     } catch {
@@ -621,6 +663,8 @@ pub fn Journal.record_archive(journal: Journal, cut: ArchiveCut, proof: Lineage)
     if cut.path != "${journal.root}/.archive-v2" || cut.database != scope.database ||
         generation < cut.generation ||
         journal.held_cut(.Some(cut.pin))? != .Some((cut.manifest, cut.wal, cut.head)) { fail Error.Invalid }
+    let lock = cut.lock_copy()?
+    defer std.sys.Fs.close_quiet(move lock)
     // Commits and rotation can advance the writer during transfer. Validate
     // its current generation before installing evidence for the pinned cut.
     let _ = check_root(journal.root, journal.manifest, journal.manifest, journal.store)?
