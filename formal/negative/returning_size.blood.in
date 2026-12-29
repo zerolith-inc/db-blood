@@ -1,0 +1,101 @@
+namespace executor
+
+// The private verification copy uses MaxAllocSize = 255. All payloads are
+// tiny. A packed text value takes one header byte through 126 bytes.
+@tag("native")
+test "scaled RETURNING tuple failure precedes all output and publication" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let observer = Session.new(0)
+        let _ = s.query_live(mut e, "CREATE TABLE t(v text)")?
+        let ok = std.text.repeat("a", 118)
+        let bad = std.text.repeat("z", 127)
+        let valid = s.query_live(mut e, "INSERT INTO t VALUES('$ok') RETURNING v,*")?
+        assert valid.results[0] is .Rows { rows, .. } && rows == [[.Some(ok.clone()), .Some(ok.clone())]]
+        let sql = "INSERT INTO t VALUES('first'),('$bad') RETURNING v,*"
+        let simple = s.query_live(mut e, "INSERT INTO t VALUES('prior'); $sql")?
+        assert simple.results[1] == .Failure(.{ code: "54000" }) && simple.state == .Idle
+        assert observer.query_live(mut e, "SELECT * FROM t")?.results[0] is .Rows { rows, .. } && rows == [[.Some(ok.clone())]]
+        // Both packed values fit the data area, but their header does not.
+        let packed = std.text.repeat("b", 119)
+        assert s.query_live(mut e, "INSERT INTO t VALUES('$packed') RETURNING v,v")?.results[0] == .Failure(.{ code: "XX000" })
+        let _ = s.query_live(mut e, "BEGIN")?
+        assert s.parse_live(mut e, sql)?.results[0] is .Rows { .. }
+        let _ = s.resolve_live(mut e, .Some(1), .{ formats: [1] }, "", "p")?
+        let failed = s.execute_live(mut e, 1, "p")?
+        assert !failed.suspended && failed.results == [.Failure(.{ code: "54000" })]
+        assert s.close_live(mut e, true, "p")?.results.is_empty()
+        assert s.sync_live(mut e)? == .InError
+        let _ = s.query_live(mut e, "ROLLBACK")?
+        assert observer.query_live(mut e, "SELECT * FROM t")?.results[0] is .Rows { rows, .. } && rows == [[.Some(ok)]]
+    }
+}
+
+@tag("native")
+test "scaled RETURNING DataRow checks the fetched page in its bound formats" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let observer = Session.new(0)
+        let _ = s.query_live(mut e, "CREATE TABLE t(k bigint, v text, n text, m text)")?
+        let v = std.text.repeat("猫", 15)
+        let k = "-9223372036854775808"
+        // Body = 2 + 8*4 + 2*20 + 4*45 = 254. Two NULL lengths count.
+        let targets = "k,k,v,v,v,v,n,m"
+        let ok = s.query_live(mut e, "INSERT INTO t VALUES($k,'$v') RETURNING $targets")?
+        assert ok.results[0] is .Rows { rows, .. } && rows.len() == 1
+        let _ = s.query_live(mut e, "DELETE FROM t")?
+        let sql = "INSERT INTO t VALUES(1,'',NULL),($k,'$v','a') RETURNING $targets"
+        assert s.query_live(mut e, sql)?.results[0] == .Failure(.{ code: "54000" })
+        assert s.parse_live(mut e, sql)?.results[0] is .Rows { .. }
+        // Tuple storage succeeds for both rows. Only the second DataRow fails.
+        // No CommandComplete or PortalSuspended may follow the valid prefix.
+        let prefix = s.query_live(mut e, "$sql; INSERT INTO t VALUES(3)")?
+        assert prefix.results == [.Failure(.{ code: "54000" })] && prefix.state == .Idle
+        assert prefix.prefix is .Some(data) && data.rows == [[.Some("1"), .Some("1"), .Some(""), .Some(""),
+            .Some(""), .Some(""), .None, .None]]
+        let _ = s.parse_live(mut e, sql)?
+        for limit in [0u64, 2u64] {
+            let _ = s.resolve_live(mut e, .Some(0))?
+            let page = s.execute_live(mut e, limit)?
+            assert !page.suspended && page.results == prefix.results && page.prefix == prefix.prefix
+            assert s.sync_live(mut e)? == .Idle
+            assert observer.query_live(mut e, "SELECT * FROM t")?.results[0] is .Rows { rows, .. } && rows.is_empty()
+        }
+        for close in [false, true] {
+            let _ = s.resolve_live(mut e, .Some(1), .{ formats: [0] }, "", "p")?
+            assert s.execute_live(mut e, 1, "p")?.suspended
+            assert observer.query_live(mut e, "SELECT * FROM t")?.results[0] is .Rows { rows, .. } && rows.is_empty()
+            if close { let _ = s.close_live(mut e, true, "p")? }
+            else {
+                assert s.execute_live(mut e, 0, "p")?.results == [.Failure(.{ code: "54000" })]
+                assert s.execute_live(mut e, 0, "p")?.results.is_empty()
+            }
+            assert s.sync_live(mut e)? == .Idle
+            assert observer.query_live(mut e, "SELECT * FROM t")?.results[0] is .Rows { rows, .. } &&
+                rows.len() == (if close { 2 } else { 0 })
+        }
+        // A short bigint grows in binary. An invalid format on the NULL
+        // column wins before sizing any DataRow fields.
+        let wide = "INSERT INTO t VALUES(1) RETURNING n${std.text.repeat(",k", 21)}"
+        let _ = s.parse_live(mut e, wide)?
+        let _ = s.resolve_live(mut e, .Some(1), .{ formats: [1] })?
+        assert s.execute_live(mut e)?.results == [.Failure(.{ code: "54000" })]
+        assert s.sync_live(mut e)? == .Idle
+        let _ = s.resolve_live(mut e, .Some(1), .{ formats: [2] })?
+        assert s.execute_live(mut e)?.results == [.Failure(.{ code: "22023" })]
+        assert s.sync_live(mut e)? == .Idle
+        let codes: Vec<Vec<u16>> = [[1], [0,1,0,1,0,1,1,0]]
+        for formats in codes {
+            let _ = s.parse_live(mut e, sql)?
+            assert s.resolve_live(mut e, .Some(0), .{ formats: formats.clone() })?.results[0] is .Rows { .. }
+            assert s.execute_live(mut e)?.results[0] is .Rows { rows, .. } && rows.len() == 2
+            assert s.sync_live(mut e)? == .Idle
+        }
+    }
+}

@@ -166,13 +166,45 @@ NoData. A lock wait during row revalidation never repeats that parameter list.
 produce two rows and PortalSuspended, followed by one row and `SELECT 1`.
 Limits of 2 then 1 suspend on the final row too. The next Execute returns
 `SELECT 0`. A limit of zero drains the remaining rows. An explicit transaction
-allows resumption across Sync. INSERT RETURNING remains a separate acceptance
-target.
+allows resumption across Sync.
 
 When a client pipelines an INSERT, a named binary SELECT in two batches and
 Sync, then closes its write side, the server processes both batches through
 Flush and Sync before EOF. The test checks the final `SELECT 2` tag, one idle
 ReadyForQuery and the committed insert after restart.
+
+**INSERT RETURNING.** For a table with columns k and v, `RETURNING v,*,k`
+produces v, k, v, k with their original attribute numbers. Describe statement
+reports text and Describe portal reports the formats chosen at Bind. The local
+subset accepts unqualified user columns and stars, including repeated targets.
+The first Execute stages the whole VALUES batch before sending any rows. A late
+duplicate therefore fails without a result prefix. A later error before Sync
+can also roll back a previously flushed batch. Closing a suspended portal leaves
+the writes intact. For three rows, fetching one then draining gives `INSERT 0 2`.
+Fetching exactly three then draining gives `INSERT 0 0`. Further fetches return
+the same zero count. A local ADD COLUMN between Bind and Execute leaves the
+bound descriptor intact but invalidates the insert at Execute with `42804`.
+
+Each statement in a Simple Query starts at its own first row. PostgreSQL
+18.7 accepts 1,665 through 32,767 RETURNING fields at Parse and Bind, then
+fails with `54011` when Execute forms the first output tuple. A duplicate
+or null primary key in that row fails first with `23505` or `23502`.
+A later duplicate cannot mask the first tuple error.
+
+At 32,768 fields (including expanded stars)
+Describe and Execute report `XX000`. Describe statement first sends the
+parameter types. A wrong result format count still fails at Bind with
+`08P01`. A Parse alone leaves earlier writes eligible to commit at Sync.
+Bind and Describe statement still check the prepared field names and types.
+A changed result of the same width fails with `0A000` before BindComplete
+or after ParameterDescription, rolling back earlier implicit writes.
+
+[Repeated projections](pgwire-portals.md#repeated-columns-and-row-size)
+must fit the portal tuple before any rows are sent. A row that fits the tuple
+but exceeds the DataRow buffer in its bound formats fails only when fetched.
+On a later DataRow error the client receives the preceding rows in that
+fetch, followed by ErrorResponse without a completion tag or suspension.
+Both failures roll back implicit writes. Close can discard unread output.
 
 **Named portals.** The [portal checks](../.ael/portals.k) also compare named
 `prepare` and `exec_prepared` calls with PostgreSQL 18.7. A statement and a

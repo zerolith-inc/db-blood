@@ -7,6 +7,9 @@ pub enum Path { Heap, Index(str) }
 pub struct Field { name: str, oid: u64, modifier: i64 = -1, table_oid: u32 = 0, number: i16 = 0 }
 
 @derive(Eq, Show)
+pub struct ReturningType { width: u64, fields: Vec<Field> }
+
+@derive(Eq, Show)
 pub struct Diagnostic {
     code: str, schema: str = "", table: str = "", column: str = "", constraint: str = "", position: i32 = 0,
 }
@@ -21,6 +24,8 @@ pub enum Output {
     Command(str)
     SetApplicationName(Option<str>)
     Rows { tag: str, fields: Vec<Field>, rows: Vec<Vec<Option<str>>>, path: Path }
+    // Parse and Bind can succeed even when no RowDescription can be formed.
+    WideReturning(ReturningType)
     Failure(Diagnostic)
 }
 
@@ -28,7 +33,12 @@ pub enum Output {
 pub enum State { Idle, InTrans, InError }
 
 @derive(Eq, Show)
+pub struct RowPrefix { fields: Vec<Field>, rows: Vec<Vec<Option<str>>> }
+
+@derive(Eq, Show)
 pub struct Reply {
+    // Rows sent before the final ErrorResponse never carry a completion tag.
+    prefix: Option<RowPrefix> = .None,
     results: Vec<Output>, state: State, waiting: bool = false, suspended: bool = false,
     // Only admitted Describe portal and Execute row replies carry formats.
     formats: Vec<u16> = [],
@@ -72,6 +82,7 @@ priv enum Execution { Empty, Ready(Pending), Suspended(Fetch), Finished }
 priv struct Portal {
     execution: Execution, description: Output, formats: Vec<u16>,
     binding: Binding = .Deferred,
+    returning: bool = false,
 }
 
 @derive(Copy)
@@ -351,9 +362,10 @@ pub fn Session.describe_portal(mut s: Session, mut e: transactions.Engine, name:
     if !s.portals.contains(name) { return s.protocol_error(mut e, "34000")? }
     recheck_cached(mut s, mut e)?
     let .Some(plan) = s.portals.get_view(name) else { fail transactions.Error.Invalid }
-    if s.state == .InError && plan.description is .Rows { .. } {
+    if s.state == .InError && (plan.returning || plan.description is .Rows { .. }) {
         return s.protocol_error(mut e, "25P02")?
     }
+    if plan.description is .WideReturning(_) { return s.protocol_error(mut e, "XX000")? }
     let response = reply(s, [plan.description.clone()])
     if plan.description is .Rows { .. } { response.formats = plan.formats.clone() }
     response
@@ -384,15 +396,30 @@ pub fn Session.execute_live(mut s: Session, mut e: transactions.Engine, limit: u
     if s.state == .InError { return s.protocol_error(mut e, "25P02")? }
     let .Rows { fields, .. } = plan.description else { return s.protocol_error(mut e, "55000")? }
     let .Some(fetch) = move remaining else {
-        return reply(s, [.Command("SELECT 0")])
+        return reply(s, [.Command(if plan.returning { "INSERT 0 0" } else { "SELECT 0" })])
     }
     fetch.limit = limit
     let output = try { take_rows(mut fetch, fields)? } catch {
+        Diagnostic { code, .. } => {
+            let failed = s.protocol_error(mut e, code)?
+            attach_prefix(mut failed, mut fetch, true)
+            return failed
+        },
         _ => { reject(mut s, mut e, true)?; fail branches.Error.Corrupt },
     }
     let page = reply(s, [output])
     finish_fetch(mut s, name, mut page, mut fetch)?
     page
+}
+
+priv fn attach_prefix(mut reply: Reply, mut fetch: Fetch, extended: bool) {
+    let .Some(prefix) = std.mem.replace(mut fetch.prefix, .None) else { return }
+    // Simple Query sends RowDescription even if the first DataRow fails.
+    if extended {
+        if prefix.rows.is_empty() { return }
+        reply.formats = std.mem.replace(mut fetch.formats, [])
+    }
+    reply.prefix = .Some(move prefix)
 }
 
 // A full batch suspends even when there is nothing left to retain. In
@@ -517,6 +544,7 @@ priv fn finish(mut s: Session, mut e: transactions.Engine, now: u64, pinned_read
 
 // Source relation identities are metadata, not part of the fixed row type.
 priv fn same_result(previous: Output, current: Output) -> bool {
+    if previous is .WideReturning(_) { return previous == current }
     let .Rows { fields: old, .. } = previous else { return current is .Empty }
     let .Rows { fields, .. } = current else { return false }
     if old.len() != fields.len() { return false }
@@ -547,6 +575,7 @@ priv fn run(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, mut 
             } else {
                 let .Some(plan) = s.prepared.get_view(batch.statement) else { fail transactions.Error.Invalid }
                 if !same_result(plan.description, results[0]) { return s.protocol_error(mut e, "0A000")? }
+                if batch.phase == .Describe && results[0] is .WideReturning(_) { return s.protocol_error(mut e, "XX000")? }
                 if batch.phase is .Bind(count) {
                     if batch.params.history.samples != plan.batch.params.history.samples {
                         let .Some(source) = s.prepared.remove(batch.statement) else { fail transactions.Error.Invalid }
@@ -557,11 +586,18 @@ priv fn run(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, mut 
                     if !batch.statements.is_empty() {
                         let .Some(portal) = s.portals.remove(batch.portal) else { fail transactions.Error.Invalid }
                         portal.binding = batch.binding.clone()
+                        portal.returning = batch.statements[0].statement is .Insert { returning, .. } && !returning.is_empty()
+                        if portal.returning { batch.fetch.formats = portal.formats.clone() }
                         portal.execution = .Ready(batch.clone())
                         portal.description = results[0].clone()
                         s.portals.insert(batch.portal.clone(), move portal)
                     }
-                    if results[0] is .Rows { fields, .. } && count > 1 && count != fields.len() {
+                    let width = match results[0] {
+                        .Rows { fields, .. } => fields.len(),
+                        .WideReturning(result) => result.width,
+                        _ => count,
+                    }
+                    if count > 1 && count != width {
                         return s.protocol_error(mut e, "08P01")?
                     }
                 }
@@ -578,6 +614,7 @@ priv fn run(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, mut 
         reject(mut s, mut e, batch.phase != .Simple)?
     }
     let response = reply(s, move results)
+    attach_prefix(mut response, mut batch.fetch, batch.phase != .Simple)
     // The first Execute can finish in resume_at after a write lock wait.
     if batch.phase == .Execute { finish_fetch(mut s, batch.portal, mut response, mut batch.fetch)? }
     response
@@ -688,10 +725,11 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
             if answer is .Some(output) && !(output is .Failure(_)) {
                 if batch.phase == .Simple { drop_portal(mut s, mut e)? }
             } else if command_started {
-                // Failure after portal startup leaves a non-executable
-                // command with NoData, even when startup occurs at Bind.
+                // A failed Simple Query with RETURNING still has a row
+                // descriptor. Describe must reject it in the failed block.
+                let returning = stmt is .Insert { returning: targets, .. } && !targets.is_empty()
                 drop_portal(mut s, mut e, batch.portal, batch.phase != .Simple)?
-                s.portals.insert(batch.portal.clone(), .{ execution: .Finished, description: .Empty, formats: [] })
+                s.portals.insert(batch.portal.clone(), .{ execution: .Finished, description: .Empty, formats: [], returning })
             }
         }
         let .Some(output) = answer else {
