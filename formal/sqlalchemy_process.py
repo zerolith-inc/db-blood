@@ -19,8 +19,10 @@ probe = runpy.run_path(str(Path(__file__).with_name("bytea_process.py")))
 local, check = probe["local"], probe["check"]
 ORM = Path(__file__).with_name("postgres") / "orm" / "sqlalchemy.jsonl"
 BANNER = "PostgreSQL 18.7 (Zerolith DB)"
+INT4 = ("int4", 23, 1007, "integer", ",")
 INT8 = ("int8", 20, 1016, "bigint", ",")
 TYPES = {
+    "int4": INT4, "integer": INT4,
     "int8": INT8, "bigint": INT8, "bytea": ("bytea", 17, 1001, "bytea", ","),
     "pg_catalog.text": ("text", 25, 1009, "text", ","), "no_such_type": None, "text": ("text", 25, 1009, "text", ","),
 }

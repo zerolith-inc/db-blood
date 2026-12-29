@@ -388,8 +388,39 @@ custom cost including planning. For a fresh indexed bigint and text table,
 the sixth NULL Bind holds the scan after zero or one NULL in the first five.
 It skips the scan after two or five. Closing and parsing the statement again
 resets this history. The estimate assumes one relation with default page and
-tuple costs. PostgreSQL statistics, competing paths and other query shapes
-can produce different plans and therefore different DDL outcomes.
+tuple costs. PostgreSQL column statistics, competing paths and other query
+shapes can produce different plans and therefore different DDL outcomes.
+
+For a prepared UPDATE assigning a bigint parameter to an integer column,
+Bind always checks the bigint input. A custom plan also folds the assignment
+cast at Bind, even for a miss. A generic plan charges for the cast per
+projected row and evaluates it at Execute only if a row matches. On a fresh
+`(i integer, b bigint)` heap, five non-NULL equality probes allow a generic
+plan. One NULL among those five keeps the next plan custom. An unfiltered
+UPDATE on this schema stays custom because casting every estimated row costs
+more than replanning. A bound portal keeps its choice through statement Close.
+An out-of-range bigint equality on an indexed integer column still contributes
+an index scan to the plan estimate. With the same parameter in SET and WHERE,
+five ordinary probes on an empty indexed table allow either overflow to
+return UPDATE 0 and commit. Explicit int4 input still fails at Bind.
+ADD COLUMN retains the source's cost history, including a rejected generic
+estimate even if custom planning then failed. Failed plans add no sample.
+
+An index build over live rows records the tuple count and estimated number
+of 8 KiB heap pages for the relation. Bind compares the heap and index costs.
+After five NULL probes a fresh UPDATE on a one-row table can therefore use
+a generic plan and return UPDATE 0 on a miss. The [integer probe](../formal/int4_process.py)
+checks this before and after ADD COLUMN and restart. Run it with
+`--index-statistics` before the executable path for the two-page boundary.
+With 239 integer/bigint pairs the generic plan wins. With 240 it loses.
+
+The estimate belongs to the table OID on the current branch. Like an in-place
+PostgreSQL statistics update, it can outlive DROP INDEX or a rolled-back
+CREATE INDEX. The index and its postings remain transactional. A private
+table definition (CREATE or ADD COLUMN in this transaction) carries its
+estimate through the same commit or rollback. Temporary estimates stay in
+the session's transactional overlay. The model packs live rows at build time.
+It does not track later heap growth, dead tuples or TOAST compression.
 
 INSERT captures the target row width at Bind. ADD COLUMN can run before
 Execute, but the old INSERT then fails with `42804` and the transaction
@@ -403,11 +434,12 @@ parameter types and fails with `0A000`. After rollback, the same statement can
 bind again.
 
 **Parameters.** For INSERT VALUES and column equality, Parse infers parameter
-types from columns when OIDs are omitted or zero. Explicit OIDs 20 and 25 mean
-bigint and text. Describe statement lists types in parameter order. Bind accepts
+types from columns when OIDs are omitted or zero. Explicit OIDs 17, 20, 23 and 25 mean
+bytea, bigint, integer and text. Describe statement lists types in parameter order. Bind accepts
 text or binary per parameter and distinguishes NULL from an empty string.
-A binary bigint uses eight signed bytes in network order. Short input gives
-`08P01` and long input gives `22P03`. Conversion failure skips BindComplete
+Binary integer and bigint use four and eight signed bytes in network order.
+Short input gives `08P01` and long input gives `22P03`. Conversion failure
+skips BindComplete
 and discards requests through Sync. Rebinding uses fresh values. Replacing the
 statement leaves an existing portal's values intact.
 
@@ -418,8 +450,8 @@ another connection cannot see the preceding uncommitted INSERT. A bigint
 equality comparison matches no rows and assignment to text preserves the digits.
 
 **Result formats.** Bind defaults to text and accepts one code for all columns
-or one per column. Text uses 0 and binary uses 1. Binary bigint and oid use
-eight and four bytes respectively in network order. Text retains its UTF-8
+or one per column. Text uses 0 and binary uses 1. Binary bigint uses eight bytes in network
+order. Integer and oid each use four bytes. Text retains its UTF-8
 bytes. Lengths −1 and 0 distinguish NULL and empty text. Portal Describe and
 Execute keep the selected formats across explicit Sync and statement replacement
 until the next Bind. Statement Describe and Simple Query always use text.
@@ -510,6 +542,8 @@ no notification. Committing the setting or completing COMMIT as ROLLBACK after
 failure sends no duplicate. Extended SET remains a separate target.
 
 The [bytea probe](../formal/bytea_process.py) checks inferred and explicit OID 17, arbitrary binary data, hex and escape input, NULL, empty values, primary and secondary indexes, rollback and committed rows after a release server restart. Text output uses PostgreSQL's default lowercase hex form.
+
+The [integer probe](../formal/int4_process.py) covers ordinary `integer`, `int` and `int4` columns, primary and secondary indexes, inferred and explicit parameters, signed bounds, binary results, metadata and rollback across restart. Psycopg resolves both `int4` and `integer` to OID 23, array OID 1007 and display name `integer`. This is a prerequisite for the SQLAlchemy migration. The full ORM workflow remains pending.
 
 The [SELECT lower bound probe](../formal/lower_bound_process.py) checks `>=` on stored bigint, text and bytea columns with literals and parameters. It covers signed extremes, NULL, ties, type errors and index creation.
 

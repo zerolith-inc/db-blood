@@ -40,6 +40,7 @@ nix develop -c python3 -I formal/extended_process.py result/bin/zerolith
 nix develop -c python3 -I formal/psql_dml.py result/bin/zerolith
 nix develop -c python3 -I formal/psql_process.py result/bin/zerolith
 nix develop -c python3 -I formal/bytea_process.py result/bin/zerolith
+nix develop -c python3 -I formal/int4_process.py result/bin/zerolith
 nix develop -c python3 -I formal/lower_bound_process.py result/bin/zerolith
 nix develop -c python3 -I formal/jdbc_process.py result/bin/zerolith
 nix develop -c python3 -I formal/sqlalchemy_process.py result/bin/zerolith
