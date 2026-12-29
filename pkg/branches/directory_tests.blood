@@ -501,3 +501,177 @@ test "directory replay checks the last receipt of an ordinary legacy catalog" {
     old.receipts[1].action = .Pin { branch: 0, at: .Head, name: "y" }
     assert (try encode_blocks(old)) is .Err(Error.Invalid)
 }
+
+// Substitute a same-size receipt in the serialized prefix, independently
+// of whether the encoder accepts the changed catalog.
+priv fn reject_nested(c: Catalog, index: u64, action: Action, parent: u64) fails { Error } {
+    let blocks = encode_blocks(c)?
+    assert restore_position(blocks, [])? == c.version
+    let prefix: Vec<u8> = []
+    for i in 0..index { put_receipt(mut prefix, c.receipts[i])? }
+    let offset = 28 + 8 * c.times.len() + 8 + prefix.len()
+    let bad = c.clone()
+    bad.receipts[index].action = action.clone()
+    bad.receipts[index].parent_id = .Some(parent)
+    let replacement: Vec<u8> = []
+    put_receipt(mut replacement, bad.receipts[index])?
+    for i in 0..replacement.len() { blocks[0][offset + i] = replacement[i] }
+    assert (try restore_position(blocks, [])) is .Err(Error.Corrupt)
+    assert (try encode_blocks(bad)) is .Err(Error.Invalid)
+}
+
+@tag("native")
+test "directory replay checks a nested Missing against the anonymous occupied pin" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let a = Actor { principal: "a" }
+        let absent = Action.Restore { pin: 9, name: "y", ttl: .None }
+        let live = Action.Restore { pin: 1, name: "y", ttl: .None }
+        {
+            let db = open_db(.Create)?
+            defer Database.close(move db)
+            assert db.apply(1, .Pin { branch: 0, at: .Head, name: [120] })? == 1
+            assert db.request(1, a, "restore", absent, .Some(0))?.outcome == .Missing
+            assert db.request(1, a, "busy", .Pin { branch: 0, at: .Head, name: "x" })?.outcome == .Occupied
+            assert db.apply(1, .Release(1))? == 4
+            assert db.apply(1, .Checkpoint)? == 5
+            let blocks = old_blocks(decode_blocks(db.journal.blocks()?)?)?
+            reject_nested(decode_blocks(blocks)?, 0, live, 0)?
+            db.journal.rotate(blocks)?
+        }
+        for i in [0u64, 1] {
+            std.sim.Disk.crash(0)
+            let db = open_db(.Recover)?
+            defer Database.close(move db)
+            assert db.request(90000 + i, a, "restore", absent, .Some(0))?.version == 2
+            let conflict = try { let _ = db.request(90000 + i, a, "restore", live, .Some(0))?
+                false } catch { Error.Conflict => true, _ => ? }
+            assert conflict
+            assert db.apply(90000 + i, .Checkpoint)? == 6 + i
+            reject_nested(decode_blocks(db.journal.blocks()?)?, 0, live, 0)?
+        }
+    }
+}
+
+test "directory replay binds both anonymous operands of a nested Missing" {
+    for pin in [true, false] {
+        let c = initial()
+        let a = Actor { principal: "a" }
+        publish(mut c, 1, 1, .Fork { source: 0, name: [120] })?
+        publish(mut c, 2, 1, .Managed(.{ actor: a.clone(), request_id: "x", version: 2,
+            action: .Fork { branch: 0, at: .Head, name: "x", ttl: .None }, outcome: .Occupied }))?
+        let source: Edit = if pin { .Pin { source: 0, name: [121] } } else { .Fork { source: 0, name: [121] } }
+        publish(mut c, 3, 1, source)?
+        let action: Action = if pin { .Restore { pin: 3, name: "z", ttl: .None } }
+            else { .Fork { branch: 3, at: .Head, name: "z", ttl: .None } }
+        publish(mut c, 4, 1, .Managed(.{ actor: a.clone(), request_id: "missing", version: 4,
+            action: action.clone(), parent_id: .Some(9), outcome: .Missing }))?
+        let busy: Action = if pin { .Pin { branch: 0, at: .Head, name: "y" } }
+            else { .Fork { branch: 0, at: .Head, name: "y", ttl: .None } }
+        publish(mut c, 5, 1, .Managed(.{ actor: a, request_id: "y", version: 5,
+            action: busy, outcome: .Occupied }))?
+        publish(mut c, 6, 1, .Drop(1))?
+        publish(mut c, 7, 1, if pin { .Release(3) } else { .Drop(3) })?
+        let old = decode_blocks(old_blocks(checkpoint(c, 90000)?)?)?
+        reject_nested(old, 1, action, 1)?
+    }
+}
+
+test "directory replay can retire the source while its parent still owns a name" {
+    let c = initial()
+    let a = Actor { principal: "a" }
+    let x = Action.Fork { branch: 0, at: .Head, name: "x", ttl: .None }
+    publish(mut c, 1, 1, .Managed(.{ actor: a.clone(), request_id: "create", version: 1,
+        action: x.clone(), outcome: .Created { source: 0, expires_at: .None } }))?
+    publish(mut c, 2, 1, .Managed(.{ actor: a.clone(), request_id: "pin", version: 2,
+        action: .Pin { branch: 0, at: .Head, name: "p" }, outcome: .Pinned(0) }))?
+    publish(mut c, 3, 1, .Release(2))?
+    publish(mut c, 4, 1, .Managed(.{ actor: a.clone(), request_id: "missing", version: 4,
+        action: .Restore { pin: 2, name: "y", ttl: .None }, parent_id: .Some(1), outcome: .Missing }))?
+    publish(mut c, 5, 1, .Managed(.{ actor: a, request_id: "busy", version: 5, action: x, outcome: .Occupied }))?
+    publish(mut c, 6, 1, .Drop(1))?
+    assert restore_position(old_blocks(checkpoint(c, 90000)?)?, [])? == 7
+}
+
+test "directory replay preserves a scope mismatch and a blocked private root restore" {
+    let c = initial()
+    let a = Actor { principal: "a" }
+    publish(mut c, 1, 1, .Managed(.{ actor: a.clone(), request_id: "private", version: 1,
+        action: .Template { branch: 0, version: 0, name: "A" }, outcome: .Created { source: 0, expires_at: .None } }))?
+    publish(mut c, 2, 1, .Managed(.{ actor: a.clone(), request_id: "save", version: 2,
+        action: .Pin { branch: 1, at: .Head, name: "p" }, outcome: .Pinned(1) }))?
+    let restore = Action.Restore { pin: 2, name: "y", ttl: .None }
+    publish(mut c, 3, 1, .Managed(.{ actor: a.clone(), request_id: "shared", version: 3,
+        action: restore.clone(), parent_id: .Some(0), outcome: .Missing }))?
+    publish(mut c, 4, 1, .Managed(.{ actor: a, request_id: "blocked", version: 4,
+        action: restore.clone(), outcome: .Missing }))?
+    let old = decode_blocks(old_blocks(checkpoint(c, 1)?)?)?
+    reject_nested(old, 2, restore, 1)?
+}
+
+@tag("native")
+test "directory replay handles reverse release order before each forced recreation" {
+    let n = 24u64
+    let c = initial()
+    let actor = Actor { principal: "a" }
+    for i in 0..n {
+        let name = "x${n - i}"
+        publish(mut c, i + 1, 1, .Pin { source: 0, name: std.bytes.of_str(name) })?
+    }
+    for i in 1..=n {
+        publish(mut c, n + i, 1, .Managed(.{ actor: actor.clone(), request_id: "busy$i", version: n + i,
+            action: .Pin { branch: 0, at: .Head, name: "x$i" }, outcome: .Occupied }))?
+    }
+    for i in 1..=n {
+        let v = 2 * n + 2 * i - 1
+        publish(mut c, v, 1, .Managed(.{ actor: actor.clone(), request_id: "free$i", version: v,
+            action: .Release(n + 1 - i), outcome: .Released }))?
+        publish(mut c, v + 1, 1, .Managed(.{ actor: actor.clone(), request_id: "recreate$i", version: v + 1,
+            action: .Pin { branch: 0, at: .Head, name: "x$i" }, outcome: .Pinned(0) }))?
+    }
+    let blocks = old_blocks(checkpoint(c, 1)?)?
+    assert restore_position(blocks, [])? == 4 * n + 1
+}
+
+test "directory replay preserves a pruned fork that supplied a raw pin" {
+    let c = initial()
+    let a = Actor { principal: "a" }
+    publish(mut c, 1, 1, .Fork { source: 0, name: [120] })?
+    publish(mut c, 2, 1, .Managed(.{ actor: a.clone(), request_id: "busy", version: 2,
+        action: .Fork { branch: 0, at: .Head, name: "x", ttl: .None }, outcome: .Occupied }))?
+    publish(mut c, 3, 1, .Pin { source: 1, name: [112] })?
+    publish(mut c, 4, 1, .Managed(.{ actor: a, request_id: "restore", version: 4,
+        action: .Restore { pin: 3, name: "y", ttl: .None }, outcome: .Created { source: 1, expires_at: .None } }))?
+    publish(mut c, 5, 1, .Drop(1))?
+    publish(mut c, 6, 1, .Drop(4))?
+    publish(mut c, 7, 1, .Release(3))?
+    let old = compact(c, 0)
+    assert old.nodes.len() == 1
+    assert restore_position(old_blocks(checkpoint(old, 1)?)?, [])? == 8
+    // All three positions after restore are retirements. None is a checkpoint.
+    assert (try restore_position(old_blocks(old)?, [])) is .Err(Error.Corrupt)
+}
+
+@tag("native")
+test "directory replay preserves continuous occupancy across earlier releases" {
+    let n = 21u64
+    let c = initial()
+    let a = Actor { principal: "a" }
+    for i in 1..=n { publish(mut c, i, 1, .Pin { source: 0, name: std.bytes.of_str("x$i") })? }
+    for i in 0..n {
+        let v = n + i + 1
+        let id = if i == 0 { n } else { i }
+        publish(mut c, v, 1, .Managed(.{ actor: a.clone(), request_id: "busy$i", version: v,
+            action: .Pin { branch: 0, at: .Head, name: "x$id" }, outcome: .Occupied }))?
+    }
+    for i in 1..n {
+        let v = 2 * n + i
+        publish(mut c, v, 1, .Managed(.{ actor: a.clone(), request_id: "release$i", version: v,
+            action: .Release(i), outcome: .Released }))?
+    }
+    publish(mut c, 3 * n, 1, .Managed(.{ actor: a.clone(), request_id: "again", version: 3 * n,
+        action: .Pin { branch: 0, at: .Head, name: "x$n" }, outcome: .Occupied }))?
+    publish(mut c, 3 * n + 1, 1, .Managed(.{ actor: a, request_id: "last", version: 3 * n + 1,
+        action: .Release(n), outcome: .Released }))?
+    assert restore_position(old_blocks(checkpoint(c, 1)?)?, [])? == 3 * n + 2
+}
