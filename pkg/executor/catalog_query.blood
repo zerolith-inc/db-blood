@@ -1,6 +1,10 @@
 namespace executor
 
-priv struct CatalogColumn { alias: str = "", qualified: bool = false, field: Field, level: u64 = 0 }
+priv struct CatalogColumn {
+    alias: str = "", qualified: bool = false, field: Field, level: u64 = 0,
+    // Only the first slot describes missing attributes of this range.
+    missing: Vec<str> = [], partial: bool = false,
+}
 priv struct CatalogRows {
     columns: Vec<CatalogColumn> = [],
     rows: Vec<Vec<Option<str>>> = [],
@@ -40,7 +44,7 @@ priv fn catalog_relation(node: std.json.Value, implicit: bool = false) -> (str, 
 }
 
 priv fn catalog_range(data: CatalogData, node: std.json.Value, mut aliases: Set<str>, implicit: bool,
-    outer: [CatalogColumn], row: [Option<str>]) -> CatalogRows fails { NotFound, Diagnostic } {
+    outer: [CatalogColumn], row: [Option<str>], restriction: std.json.Value) -> CatalogRows fails { NotFound, Diagnostic } {
     if (try node.get("RangeFunction")) is .Ok(series) {
         return catalog_ordinality(data, series, outer, row, mut aliases)?
     }
@@ -48,8 +52,10 @@ priv fn catalog_range(data: CatalogData, node: std.json.Value, mut aliases: Set<
         parser.value_fields(join, ["jointype", "larg", "rarg", "quals"])?
         let kind = attribute(join, "jointype")?
         if kind != "JOIN_LEFT" && kind != "JOIN_INNER" { fail NotFound {} }
-        let left = catalog_range(data, join.get("larg")?, mut aliases, implicit, outer, row)?
-        let right = catalog_range(data, join.get("rarg")?, mut aliases, implicit, outer, row)?
+        let left = catalog_range(data, join.get("larg")?, mut aliases, implicit, outer, row, restriction)?
+        // A WHERE predicate on the nullable side must see the null extension.
+        let right = catalog_range(data, join.get("rarg")?, mut aliases, implicit, outer, row,
+            if kind == "JOIN_LEFT" { std.json.Value.Null } else { restriction.clone() })?
         return catalog_join(data, left, right, .Some(join.get("quals")?), kind == "JOIN_LEFT")?
     }
     if (try node.get("RangeSubselect")) is .Ok(derived) {
@@ -69,36 +75,12 @@ priv fn catalog_range(data: CatalogData, node: std.json.Value, mut aliases: Set<
         fail NotFound {}
     }
     if !aliases.insert(alias.clone()) { fail Diagnostic { code: "42712" } }
-    let output = CatalogRows { rows: catalog_rows(data, name) }
     let qualified = (try node.get("RangeVar")?.get("alias")) is .Err(_)
-    for field in catalog_fields(name)? { output.columns.push(.{ alias: alias.clone(), qualified, field: field.clone() }) }
+    let output = CatalogRows { rows: catalog_rows(data, name), columns: catalog_columns(name, alias, qualified)? }
+    let tests = Scalar { field: .{ name: "?column?", oid: 16 }, op: .And }
+    scan_terms(data, output.columns, restriction, mut tests)
+    if !tests.args.is_empty() { catalog_prune(data, mut output, mut tests)? }
     output
-}
-
-priv fn catalog_join(data: CatalogData, left: CatalogRows, right: CatalogRows, on: Option<std.json.Value>,
-    outer: bool) -> CatalogRows fails { NotFound, Diagnostic } {
-    let result = CatalogRows { columns: left.columns.clone() }
-    for col in right.columns { result.columns.push(col.clone()) }
-    let predicate: Option<Scalar> = .None
-    if on is .Some(expr) { predicate = .Some(catalog_truth(catalog_expr(data, result.columns, expr)?)?) }
-    // Bound materialized intermediates before building a Cartesian product.
-    if !left.rows.is_empty() && right.rows.len() > 100000 / left.rows.len() { fail Diagnostic { code: "54000" } }
-    for a in left.rows {
-        let matched = false
-        for b in right.rows {
-            let row = a.clone()
-            for x in b { row.push(x.clone()) }
-            if predicate is .Some(expr) && catalog_eval(data, result.columns, row, expr)? != .Some("t") { continue }
-            result.rows.push(move row)
-            matched = true
-        }
-        if outer && !matched {
-            let row = a.clone()
-            for _ in right.columns { row.push(.None) }
-            result.rows.push(move row)
-        }
-    }
-    result
 }
 
 // Only move total operations on available slots. A later range can be
@@ -108,7 +90,10 @@ priv fn catalog_ready(expr: Scalar, width: u64) -> bool {
     match expr.op {
         .Input(pos) => return pos < width,
         .Literal | .Parameter(_) | .Subject => return true,
-        .Compare(name) => { if name != "=" && name != "<>" && name != ">" { return false } },
+        .Compare(name) => { if name != "=" && name != "<>" && name != ">" && name != "<" { return false } },
+        .Convert => {
+            if expr.field.oid != 25 || expr.args[0].field.oid != 1043 { return false }
+        },
         .IsNull(_) | .Not | .And | .In(_, _) | .Case(_) => {},
         _ => return false,
     }
@@ -157,6 +142,7 @@ priv fn catalog_project(data: CatalogData, move input: CatalogRows, query: std.j
                 let first = values.len()
                 for pos in 0..columns.len() {
                     if columns[pos].level != 0 || (!alias.is_empty() && alias != columns[pos].alias) { continue }
+                    if columns[pos].partial { fail NotFound {} }
                     output.columns.push(.{ field: columns[pos].field.clone() })
                     values.push(.{ field: columns[pos].field.clone(), op: .Input(pos) })
                 }
@@ -197,7 +183,7 @@ priv fn catalog_project(data: CatalogData, move input: CatalogRows, query: std.j
     }
     for source in rest {
         catalog_prune(data, mut input, mut filters)?
-        input = catalog_join(data, input, source, .None, false)?
+        input = catalog_join(data, input, source, .None, false, .Some(filters.clone()))?
     }
     let order: Vec<Tuple> = []
     if (try query.get("groupClause")) is .Ok(terms) {
@@ -434,12 +420,15 @@ priv fn catalog_select(data: CatalogData, query: std.json.Value, outer: [Catalog
         source == "pg_collation" { fail NotFound {} }
     // JOIN children and comma-separated items share this SELECT namespace.
     let aliases: Set<str> = Set.new()
-    let input = catalog_range(data, from.at(0)?, mut aliases, implicit, outer, row)?
+    let restriction = if from.len() > 1 || (try from.at(0)?.get("JoinExpr")) is .Ok(_) {
+        query.get("whereClause") ?? std.json.Value.Null
+    } else { std.json.Value.Null }
+    let input = catalog_range(data, from.at(0)?, mut aliases, implicit, outer, row, restriction)?
     let rest: Vec<CatalogRows> = []
     for i in 1..from.len() {
         if i == 1 && (try from.at(i)?.get("RangeFunction")) is .Ok(series) {
             catalog_expand_keys(data, mut input, series, mut aliases)?
-        } else { rest.push(catalog_range(data, from.at(i)?, mut aliases, implicit, outer, row)?) }
+        } else { rest.push(catalog_range(data, from.at(i)?, mut aliases, implicit, outer, row, restriction)?) }
     }
     if !outer.is_empty() {
         let scope = CatalogRows { columns: outer.to_vec() }
@@ -451,20 +440,24 @@ priv fn catalog_select(data: CatalogData, query: std.json.Value, outer: [Catalog
 
 // A startup scalar like version() needs no table scan. A subquery in
 // the target list can require a snapshot even without an outer FROM.
-priv fn has_sublink(query: std.json.Value) -> bool {
+priv fn needs_catalog_snapshot(query: std.json.Value) -> bool {
     let .Ok(list) = try query.get("targetList") else { return false }
     for i in 0..list.len() {
         let .Ok(item) = try list.at(i) else { return false }
         let .Ok(target) = try item.get("ResTarget") else { return false }
         let .Ok(value) = try target.get("val") else { return false }
         if (try value.get("SubLink")) is .Ok(_) { return true }
+        if (try value.get("TypeCast")) is .Ok(cast) { value = cast.get("arg") ?? std.json.Value.Null }
+        if (try value.get("FuncCall")) is .Ok(call) &&
+            (try { catalog_name(call.get("funcname")?)? }) is .Ok(name) &&
+            (name == "pg_get_indexdef" || name == "pg_get_constraintdef" || name == "pg_table_is_visible") { return true }
     }
     false
 }
 
 priv fn catalog_query(mut e: transactions.Engine, tx: u64, database: str, query: std.json.Value, counts: [str], describe: bool, mut params: Parameters, mut fetch: Fetch) -> Output
     fails { transactions.Error, branches.Error, catalog.Error, Diagnostic } {
-    let relations = (try query.get("fromClause")) is .Ok(_) || (try query.get("larg")) is .Ok(_) || has_sublink(query)
+    let relations = (try query.get("fromClause")) is .Ok(_) || (try query.get("larg")) is .Ok(_) || needs_catalog_snapshot(query)
     let data = if describe || !relations { CatalogData {} }
         else { catalog_snapshot(mut e, tx, database)? }
     data.describing = describe

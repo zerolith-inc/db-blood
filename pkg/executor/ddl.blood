@@ -160,6 +160,10 @@ priv fn resolve_relation(stmt: parser.Statement) -> (str, str, locks.Mode) fails
 priv fn check_system_relation(name: str, stmt: parser.Statement, at: parser.Locations) fails { Diagnostic } {
     if !(stmt is .Create { .. }) {
         if catalog.system_relation(name) is .Some(system) {
+            if stmt is .DropTable { .. } {
+                if system is .Index || system is .ReadOnlyView { fail Diagnostic { code: "42809" } }
+                fail Diagnostic { code: "42501" }
+            }
             if system is .Index { fail Diagnostic { code: "42809", position: at.relation } }
             if system is .ReadOnlyView && (stmt is .Delete { .. } || stmt is .Insert { .. }) {
                 fail Diagnostic { code: "55000" }
@@ -253,6 +257,7 @@ priv fn execute_one(mut e: transactions.Engine, s: Session, now: u64, stmt: pars
         temporary = space.is_empty() && e.temporary_exists(tx, key)?
     }
     if !temporary && space.is_empty() { check_system_relation(name, stmt, at)? }
+    if space == "pg_catalog" && stmt is .DropTable { table, .. } { check_system_relation(table, stmt, at)? }
     e.use_temporary(tx, temporary)?
     // Bind already acquired the SELECT relation lock. Avoid a live
     // catalog lookup or a new snapshot while executing that same plan.
@@ -275,7 +280,12 @@ priv fn execute_one(mut e: transactions.Engine, s: Session, now: u64, stmt: pars
             if !e.reference_relations(tx, child, parent)? { return .None }
         } else if !(stmt is .Create { .. }) {
             if !e.relation_exists(tx, key)? {
-                if stmt is .DropTable { missing_ok: true, .. } { return .Some(.Command("DROP TABLE")) }
+                if stmt is .DropTable { missing_ok, .. } {
+                    e.cancel_relation(tx, key, mode)?
+                    if missing_ok { return .Some(.Command("DROP TABLE")) }
+                    if space != "" && space != "public" && space != "pg_catalog" && space != "information_schema" &&
+                        !e.relation_exists(tx, catalog.schema_key(space)?)? { fail Diagnostic { code: "3F000" } }
+                }
                 fail Diagnostic { code: "42P01", position: relation_position(stmt, at) }
             }
             if !e.relation(tx, key, mode)? { return .None }
@@ -404,7 +414,12 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
     }
     let schema = read_schema(mut e, tx, name, key, relation_position(stmt, at))?
     if stmt is .DropTable { .. } {
-        if !s.settings.refs.pending.is_empty() { fail Diagnostic { code: "55006" } }
+        if !temporary {
+            for event in s.settings.refs.pending {
+                let child = match event { .Child { table, .. } | .Parent { table, .. } => table.clone() }
+                if child == schema.name { fail Diagnostic { code: "55006" } }
+            }
+        }
         return drop_table(mut e, tx, schema)?
     }
     check_qualifiers(schema, stmt, at, temporary)?
@@ -473,8 +488,8 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
                 // xid and cid lack a default B-tree operator class.
                 fail Diagnostic { code: if system_sortable(kind) { "0A000" } else { "42704" } }
             }
-            let idx = catalog.Index { name: idx_name.clone(), column: column(schema, field, 0)?, unique, pattern }
-            if pattern && schema.columns[idx.column].kind != .TextC { fail Diagnostic { code: "42804" } }
+            let idx = catalog.Index { name: idx_name.clone(), column: column(schema, field, 0)?, unique, pattern: pattern.clone() }
+            if !pattern.is_empty() && schema.columns[idx.column].kind != .TextC && !(schema.columns[idx.column].kind is .Varchar(_)) { fail Diagnostic { code: "42804" } }
             let oid = allocate_oids(mut e, tx, now, 1)?
             let index_key = catalog.table_key(idx_name)?
             lock_name(mut e, tx, index_key, false)?

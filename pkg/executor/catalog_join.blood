@@ -1,0 +1,115 @@
+namespace executor
+
+// Use a qualified local filter before forming a join. The complete WHERE
+// is still bound and evaluated in its original scope, including errors.
+// Never split OR, bind subqueries speculatively or move throwing casts.
+priv fn scan_terms(data: CatalogData, columns: [CatalogColumn], node: std.json.Value, mut tests: Scalar) {
+    if (try node.get("BoolExpr")) is .Ok(group) {
+        if (attribute(group, "boolop") ?? "") != "AND_EXPR" { return }
+        let .Ok(args) = try group.get("args") else { return }
+        for i in 0..args.len() {
+            if (try args.at(i)) is .Ok(arg) { scan_terms(data, columns, arg, mut tests) }
+        }
+        return
+    }
+    let .Ok(op) = try node.get("A_Expr") else { return }
+    let .Ok(names) = try { op.get("lexpr")?.get("ColumnRef")?.get("fields")? } else { return }
+    if names.len() < 2 { return }
+    let .Ok(rhs) = try op.get("rexpr") else { return }
+    if (try rhs.get("A_Const")) is .Err(_) && (try rhs.get("ParamRef")) is .Err(_) &&
+        (try rhs.get("TypeCast")) is .Err(_) && (try rhs.get("List")) is .Err(_) { return }
+    let bound: Option<Scalar> = try catalog_expr(data, columns, node)
+    if bound is .Some(term) && term.field.oid == 16 && catalog_ready(term, columns.len()) {
+        tests.args.push(move term)
+    }
+}
+
+// Only a top-level conjunct can be used to skip pairs. The bound slot
+// numbers identify the two inputs even in a self join or a nested join.
+priv fn join_equality(expr: Scalar, split: u64, width: u64) -> Option<(u64, u64)> {
+    if expr.op is .And {
+        for arg in expr.args {
+            if join_equality(arg, split, width) is .Some(pair) { return .Some(pair) }
+        }
+    } else if expr.op is .Compare(op) && op == "=" &&
+        expr.args[0].op is .Input(a) && expr.args[1].op is .Input(b) {
+        let x = std.num.min(a, b)
+        let y = std.num.max(a, b)
+        if x < split && y >= split && y < width { return .Some((x, y - split)) }
+    }
+    .None
+}
+
+// Rebase a total expression only if all of its inputs belong to this
+// range. An ON condition must never filter the preserved side of a LEFT JOIN.
+priv fn local_slots(mut expr: Scalar, start: u64) -> bool {
+    if expr.op is .Input(pos) {
+        if pos < start { return false }
+        expr.op = .Input(pos - start)
+    }
+    for arg in mut expr.args { if !local_slots(mut arg, start) { return false } }
+    true
+}
+
+priv fn right_filter(expr: Scalar, split: u64, width: u64, mut tests: Scalar) {
+    if expr.op is .And {
+        for arg in expr.args { right_filter(arg, split, width, mut tests) }
+    } else if catalog_ready(expr, width) {
+        let local = expr.clone()
+        if local_slots(mut local, split) { tests.args.push(move local) }
+    }
+}
+
+priv fn catalog_join(data: CatalogData, left: CatalogRows, right: CatalogRows, on: Option<std.json.Value>,
+    outer: bool, where_terms: Option<Scalar> = .None) -> CatalogRows fails { NotFound, Diagnostic } {
+    let result = CatalogRows { columns: left.columns.clone() }
+    for col in right.columns { result.columns.push(col.clone()) }
+    let predicate: Option<Scalar> = .None
+    if on is .Some(expr) { predicate = .Some(catalog_truth(catalog_expr(data, result.columns, expr)?)?) }
+    let split = left.columns.len()
+    let width = result.columns.len()
+    let tests = Scalar { field: .{ name: "?column?", oid: 16 }, op: .And }
+    let key: Option<(u64, u64)> = .None
+    let terms = if predicate.is_some() { predicate.clone() } else { where_terms.clone() }
+    if terms is .Some(expr) {
+        key = join_equality(expr, split, width)
+        right_filter(expr, split, width, mut tests)
+    }
+    // Equality uses the same canonical cell representation as catalog_test.
+    // Preserve duplicate matches and input order, and never index NULLs.
+    let by_key: Map<str, Vec<u64>> = Map.new()
+    let all: Vec<u64> = []
+    for i in 0..right.rows.len() {
+        let row = right.rows[i]
+        if !tests.args.is_empty() && catalog_eval(data, right.columns, row, tests)? != .Some("t") { continue }
+        if key is .Some((_, slot)) {
+            let .Some(value) = row[slot] else { continue }
+            let matches = by_key.remove(value) ?? []
+            matches.push(i)
+            by_key.insert(value.clone(), move matches)
+        } else { all.push(i) }
+    }
+    if key.is_none() && !all.is_empty() && left.rows.len() > 100000 / all.len() { fail Diagnostic { code: "54000" } }
+    let remaining = 100000u64
+    for a in left.rows {
+        let matched = false
+        let matches = if key is .Some((slot, _)) {
+            if a[slot] is .Some(value) { by_key.get_cloned(value) ?? [] } else { [] }
+        } else { all.clone() }
+        if matches.len() > remaining { fail Diagnostic { code: "54000" } }
+        remaining -= matches.len()
+        for i in matches {
+            let row = a.clone()
+            for x in right.rows[i] { row.push(x.clone()) }
+            if predicate is .Some(expr) && catalog_eval(data, result.columns, row, expr)? != .Some("t") { continue }
+            result.rows.push(move row)
+            matched = true
+        }
+        if outer && !matched {
+            let row = a.clone()
+            for _ in right.columns { row.push(.None) }
+            result.rows.push(move row)
+        }
+    }
+    result
+}

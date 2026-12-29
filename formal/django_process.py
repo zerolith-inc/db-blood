@@ -64,6 +64,10 @@ def exercise(port, reference):
         conn.execute("INSERT INTO authors VALUES(1,'ivy')")
         conn.execute("CREATE TABLE words(id integer,word text)")
         conn.execute("CREATE INDEX pattern ON words(word text_pattern_ops)")
+        conn.execute("CREATE INDEX x ON words(word varchar_pattern_ops)")
+        check("varchar opclass on text", [("CREATE INDEX x ON public.words USING btree (word varchar_pattern_ops)",)],
+              conn.execute("SELECT pg_get_indexdef('x'::regclass)").fetchall())
+        conn.execute("DROP INDEX x")
         conn.execute("INSERT INTO words VALUES(1,'a'),(2,'A'),(3,'é'),(4,'e\u0301'),(5,'雪'),(6,NULL),(7,'a')")
         read(conn)
         conn.execute("BEGIN")
@@ -86,8 +90,7 @@ def exercise(port, reference):
         else:
             for sql in ('CREATE INDEX x ON words(word COLLATE "C" text_pattern_ops)',
                         'CREATE INDEX x ON words(word COLLATE "POSIX" text_pattern_ops)',
-                        "CREATE UNIQUE INDEX uq ON words(word text_pattern_ops)",
-                        "CREATE INDEX x ON words(word varchar_pattern_ops)"):
+                        "CREATE UNIQUE INDEX uq ON words(word text_pattern_ops)"):
                 query(conn, sql, [dict(error="0A000")])
 
 

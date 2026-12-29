@@ -26,6 +26,7 @@ priv fn identity(db: branches.Database, reader: u64, name: str) -> Identity fail
 priv struct Secondary { id: Identity, index: catalog.Index }
 priv struct Image {
     id: Identity,
+    storage: str,
     table: catalog.Table,
     primary: Option<str>,
     indexes: Vec<Secondary>,
@@ -64,10 +65,11 @@ priv fn images(db: branches.Database, reader: u64) -> Vec<Image> fails { branche
         }
         // Keep internal lookup keys out of logical records. Escape a dot
         // inside a public identifier distinctly from a schema separator.
-        let (space, name) = relation_parts(table.name)
+        let storage = table.name.clone()
+        let (space, name) = relation_parts(storage)
         table.name = if space != "public" { "${identifier(space)}.${identifier(name)}" }
             else if name.contains(".") || name.contains("\"") { identifier(name) } else { name }
-        result.push(.{ id, table, primary, indexes, rows })
+        result.push(.{ id, storage, table, primary, indexes, rows })
     }
     result
 }
@@ -147,16 +149,46 @@ priv fn index_edits(mut out: Edits, tag: str, source: Image, other: [Secondary])
             else { tag }
         let parts: Vec<std.json.Value> = [string_value(action), string_value(source.table.name), string_value(local_name(idx.index.name)),
             string_value(source.table.columns[idx.index.column].name)]
-        if idx.index.pattern { parts.push(string_value("text_pattern_ops")) }
+        if !idx.index.pattern.is_empty() { parts.push(string_value(idx.index.pattern)) }
         let value = array(move parts)
         if tag == "drop_index" { out.prefix.push(move value) }
         else { out.suffix.push(move value) }
     }
 }
 
-// Current table DDL only appends fields. An inherited table keeps its ID,
-// name and position relative to all other inherited tables. New tables
-// contribute their entire contents, even if the other side created a peer.
+// Match on the stored key and creation identity. Emit each old row before
+// releasing the table and its indexes. Drop referencing children first.
+priv fn inherited_tables(base: [Image], target: [Image], mut items: Edits)
+    -> Map<str, u64> fails { catalog.Error } {
+    let surviving: Map<str, Identity> = Map.new()
+    for image in target { surviving.insert(image.storage.clone(), image.id) }
+    let inherited: Map<str, u64> = Map.new()
+    let removed: Vec<u64> = []
+    for i in 0..base.len() {
+        if surviving.get_cloned(base[i].storage) == .Some(base[i].id) { inherited.insert(base[i].storage.clone(), i) }
+        else { removed.push(i) }
+    }
+    while !removed.is_empty() {
+        let parents: Set<str> = Set.new()
+        for i in removed {
+            if base[i].table.reference is .Some(fk) { let _ = parents.insert(fk.parent.clone()) }
+        }
+        let pending: Vec<u64> = []
+        for i in removed {
+            let old = base[i]
+            if parents.contains(old.storage) { pending.push(i); continue }
+            let name = string_value(old.table.name)
+            for edit in catalog.row_diff(old.table, old.rows, old.table, [])? {
+                items.prefix.push(row_edit(name, edit)?)
+            }
+            items.prefix.push(array([string_value("drop_table"), move name]))
+        }
+        if pending.len() == removed.len() { fail catalog.Error.Corrupt }
+        removed = move pending
+    }
+    inherited
+}
+
 priv fn side_edits(db: branches.Database, original: u64, reader: u64, base: Vec<Image>)
     -> std.json.Value fails { branches.Error, catalog.Error } {
     let items = Edits { prefix: std.buf.new<std.json.Value>(), suffix: [] }
@@ -175,19 +207,19 @@ priv fn side_edits(db: branches.Database, original: u64, reader: u64, base: Vec<
         items.prefix.push(array([string_value("create_schema"), string_value(name)]))
     }
     let target = images(db, reader)?
-    let i = 0u64
+    let inherited = inherited_tables(base, target, mut items)?
     for image in target {
         let table = image.table
         let name = string_value(table.name)
-        let inherited = i < base.len() && base[i].id == image.id
-        if table.reference is .Some(fk) && (!inherited || base[i].table.reference.is_none()) {
+        let previous = inherited.get_cloned(image.storage)
+        let existing_fk = previous is .Some(prior) && base[prior].table.reference.is_some()
+        if table.reference is .Some(fk) && !existing_fk {
             references.push(array([string_value("add_foreign_key"), name.clone(), string_value(fk.name),
                 string_value(table.columns[fk.column].name), string_value(fk.parent), string_value(fk.target),
                 string_value(reference_definition(table, fk))]))
         }
-        let edits = if inherited {
+        let edits = if previous is .Some(i) {
             let old = base[i]
-            i += 1
             if old.table.name != table.name { fail catalog.Error.Corrupt }
             for j in old.table.columns.len()..table.columns.len() {
                 let field = table.columns[j]
@@ -207,7 +239,6 @@ priv fn side_edits(db: branches.Database, original: u64, reader: u64, base: Vec<
         }
         for edit in edits { items.emit(row_edit(name, edit)?, false) }
     }
-    if i != base.len() { fail catalog.Error.Corrupt }
     let Edits { prefix, suffix } = move items
     for edit in move suffix { prefix.push(move edit) }
     for edit in move references { prefix.push(move edit) }

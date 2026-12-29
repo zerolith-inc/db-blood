@@ -224,6 +224,8 @@ ael.Flow("client_matrix") {
     mode = "pipeline"
     steps = [
         "Compare output alias precedence, nullable JOIN filters and IN lists, atomic multi-column updates, boolean and bounded varchar, catalog OID ordering, type aliases, system attributes, information schema, SQLAlchemy index inspection, DEALLOCATE and rollback reuse, and DROP TABLE with dependent keys.",
+        "Calibrate client SQL with PostgreSQL in both slots. Track uncovered server features separately and keep session advisory lock acquisition and release as positive pool_reset expectations. Distinguish unimplemented catalog columns (0A000) from unknown names (42703), including partial star projections.",
+        "Compare transactional table recreation, fresh relation identity and sequence state, rollback to savepoint, deferred checks on unrelated tables and DROP TABLE IF EXISTS after a conflicting drop commits. Include selective reflection above 100 tables and parameter assignment timing on generic UPDATE plans.",
         "Record exact client, driver, ORM and server versions, SQL, protocol formats, configuration and normalized observations. Only the target and credentials may vary.",
         "With psql run a migration, parameterized CRUD, a duplicate key recovered through a savepoint and table description. With DBeaver browse schemas, columns, indexes and foreign keys and edit a row.",
         "Run both psql comparisons on loopback TCP as postgres against main. Require SCRAM-SHA-256 in libpq and verify password authentication on the actual connections.",
@@ -299,6 +301,7 @@ impl.Bind(ref.flow("client_matrix")) {
         impl.file("formal/alembic_process.py", purpose = "Compare the first Alembic CREATE, catalog and constraint diagnostics on PostgreSQL 18.7 and Blood through restart."),
         impl.file("pkg/executor/foreign_tests.blood", purpose = "Require fork-local foreign key definitions and maintain the child index after a DDL wait."),
         impl.file("pkg/executor/unique_tests.blood", purpose = "Check waiting writers, NULL postings, failed updates, forced index reads and unique schema changes."),
+        impl.file("pkg/executor/drop_table_tests.blood", purpose = "Exercise DROP TABLE IF EXISTS queued behind a committing or aborting drop and immediately reuse the waiter."),
         impl.file("formal/client_sql.py", purpose = "Compare client SQL, descriptors, SQLSTATEs and session reuse with PostgreSQL 18.7."),
         impl.file("formal/orm_process.py", purpose = "Run each ORM against PostgreSQL 18.7 and the release server, with a separate parent check on routed databases."),
         impl.file("formal/postgres/orm.py", purpose = "Share the native migrations, workloads and independent observer with the frozen reference."),

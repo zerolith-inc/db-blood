@@ -164,9 +164,21 @@ index inspection. It compares multi-column UPDATE assignments of literals
 or parameters, boolean and varchar columns, and transactional DROP TABLE
 with an optional IF EXISTS clause. DROP TABLE accepts one relation, rejects
 dependent foreign keys and is unavailable in work-budget sessions.
+Recreating a table allocates a fresh OID, row counter and SERIAL namespace,
+including within a transaction. Logical branch diffs emit the old row
+deletions or multiplicity changes before `drop_table`. Reusing the name
+then emits `create_table` and the new rows. A waiting DROP TABLE IF EXISTS
+succeeds when the first drop commits.
 The check also exercises Psycopg's automatic preparation, rollback and
 connection reuse. DEALLOCATE removes a named statement or reports 26000
 for a missing name. DEALLOCATE ALL removes the session's prepared statements.
+
+Run `python3 -I formal/client_sql.py --calibrate` in the development shell to
+compare two independent PostgreSQL 18.7 instances. The same observations
+run against Blood. A separate list records queries for which the local server
+can report `0A000`. Successful responses must match the reference. Session
+advisory locks remain a [pool reset requirement](../.ael/transfer.k) tested
+on PostgreSQL. Blood does not yet implement those calls.
 
 Catalog discovery includes current_database(), built-in SQL type aliases,
 numeric OID ordering, the six negative pg_attribute positions on tables
@@ -174,8 +186,10 @@ and pg_class identities for the exposed system relations. The
 information_schema.tables and columns views describe user tables and
 session-local temporary tables. Column metadata covers names, positions,
 defaults, nullability, SQL types, varchar bounds and underlying type names.
-Composite type discovery and full system catalog inventories remain outside
-this subset.
+PostgreSQL 18.7 supplies the full column names for the exposed relations.
+An unknown column gives `42703`. An unimplemented column or a star that
+would omit columns gives `0A000`. Composite type discovery and full system
+catalog inventories remain outside this subset.
 
 Both psql checks connect to the `main` database over loopback TCP as
 `postgres` and require SCRAM-SHA-256 on both servers. The reference uses
@@ -208,14 +222,17 @@ a transaction, rollback and index removal. Index definitions quote keywords
 according to PostgreSQL 18.7's `pg_get_keywords()` and `quote_ident`.
 The [catalog join check](../formal/catalog_joins.py) describes one of 30
 primary-key tables and compares selective joins, duplicate rows, NULL
-extension and empty descriptors. An unfiltered 108,000-row product still
-exceeds the engine's 100,000-pair limit.
+extension and empty descriptors. Equality joins look up matching rows by
+key and apply eligible single-relation filters before expanding pairs.
+The client SQL check also inspects columns and foreign keys with over
+100 indexed tables. An unfiltered product still has a 100,000-pair limit.
 The [NOT NULL check](../formal/catalog_not_null.py) compares one
 `pg_constraint` row of type `n` per required column, including primary
 keys. It checks generated names and definitions, table and index
 `attnotnull` flags, psql output and constraint identities across repeated
 reads, ADD COLUMN and rollback. Explicitly named NOT NULL constraints
-remain outside the grammar. The pre-release `ZCT4` schema stores a
+remain outside the grammar. The pre-release `ZCT5` schema uses OID-scoped heap counters.
+A table created with name-scoped counters requires a fresh store. The schema stores a
 four-byte OID for each required column, a separate four-byte primary
 constraint OID on a primary key and a four-byte reference OID followed
 by its definition when present. Each secondary definition reserves bits
@@ -596,7 +613,7 @@ The [integer probe](../formal/int4_process.py) covers ordinary `integer`, `int` 
 
 The [SELECT lower bound probe](../formal/lower_bound_process.py) checks `>=` on stored bigint, text and bytea columns with literals and parameters. It covers signed extremes, NULL, ties, type errors and index creation.
 
-The [Active Record settings probe](../formal/session_process.py) replays startup SET and SHOW requests. It checks session and transaction scope for `client_min_messages` and `IntervalStyle`, including ParameterStatus after rollback. The supported configuration keeps `TimeZone` at UTC and `standard_conforming_strings` on.
+The [Active Record settings probe](../formal/session_process.py) replays startup SET and SHOW requests. It checks session and transaction scope for `client_min_messages` and `IntervalStyle`, including ParameterStatus after rollback. The supported configuration keeps `TimeZone` at UTC and `standard_conforming_strings` on. The local server rejects startup packets that specify a time zone other than the literal `UTC`. pgJDBC sends the JVM time zone at startup. Launch Java with `-Duser.timezone=UTC` before connecting.
 
 The [SERIAL probe](../formal/serial_process.py) replays the Drizzle migration table and its prepared INSERT on a clean database. It checks permanent SERIAL primary keys, omitted and explicit DEFAULT values, column lists, parameter inference, failure timing, rollback, and durable progress on reopen. PostgreSQL reconnects to the live reference server and Blood restarts after process termination. Crash recovery may leave sequence gaps on PostgreSQL. This probe does not establish support for sequence functions, sequence catalog relations, temporary SERIAL, ALTER ADD SERIAL or a complete Drizzle migration.
 
@@ -648,10 +665,12 @@ built-in domain checks against PostgreSQL 18.7.
 
 The [Django migration comparison](../formal/django_process.py) applies the
 native migration through commit on main. For the default C collation,
-`text_pattern_ops` on a single text column supports equality and duplicate
-keys. The separate UNIQUE constraint enforces uniqueness. Ordinary range
+`text_pattern_ops` and `varchar_pattern_ops` on a single text or varchar
+column support equality and duplicate keys. The separate UNIQUE constraint
+enforces uniqueness. Ordinary range
 comparisons and ORDER BY use their own operators. Schema diffs append
-`text_pattern_ops` to the index entry and logical index records use tag 3.
+the operator class to the index entry. Logical index records use tag 3 for
+`text_pattern_ops` and tag 4 for `varchar_pattern_ops`.
 The native comparison calls Django introspection after migration. Explicit
 COLLATE clauses and other operator classes remain outside this check.
 
