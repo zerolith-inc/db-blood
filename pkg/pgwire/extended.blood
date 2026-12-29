@@ -31,7 +31,7 @@ pub fn Cycle.cancel_queued(mut c: Cycle, input: [u8]) -> Option<(executor.ErrorS
         return .Some((.Query, size))
     }
     c.reject()
-    if input[0] == 'P' && (try parse_message(input[5..size])) is .Ok(.Parse("", _, _)) {
+    if input[0] == 'P' && (try pgcodec.parse(input[5..size])) is .Ok(("", _, _)) {
         return .Some((.CancelledParse, size))
     }
     .Some((.Extended, size))
@@ -43,7 +43,7 @@ pub fn Cycle.cancel_queued(mut c: Cycle, input: [u8]) -> Option<(executor.ErrorS
 pub fn Cycle.skipped(c: Cycle, input: [u8]) -> u64 {
     let at = 0u64
     while at < input.len() && input[at] != 'S' && input[at] != 'X' {
-        let .Ok(.Some(size)) = try frame_size(input[at..]) else { break }
+        let .Ok(.Some(size)) = try pgcodec.frame_size(input[at..]) else { break }
         // A client can still send the rest of a COPY stream that failed.
         let stale = input[at] == 'd' || input[at] == 'c' || input[at] == 'f'
         if c.stage != .Discard && !stale && (input[at] != 'H' || size != 5) { break }
@@ -52,121 +52,60 @@ pub fn Cycle.skipped(c: Cycle, input: [u8]) -> u64 {
     at
 }
 
-@derive(Copy)
-priv enum StringError { Unterminated, Encoding }
-
-priv fn read_string(body: [u8], mut at: u64) -> str fails { StringError } {
-    let .Some(n) = std.bytes.find_byte_opt(body[at..], 0) else { fail .Unterminated }
-    let .Ok(text) = try std.text.from_utf8_slice(body[at..at+n]) else { fail .Encoding }
-    at += n + 1
-    text
-}
-
 // PostgreSQL keys both namespaces by the first 63 bytes, even across a
 // UTF8 character. Validate the whole string before encoding that raw prefix.
 // A 126-digit key cannot collide with a shorter, unencoded name.
-priv fn read_name(body: [u8], mut at: u64) -> str fails { StringError } {
-    let start = at
-    let name = read_string(body, mut at)?
+priv fn name_key(move name: str) -> str {
     if name.len() < 63 { return name }
-    std.enc.hex_str(body[start..start+63])
-}
-
-priv fn parse_message(body: [u8]) -> Action fails { StringError } {
-    let at = 0u64
-    let name = read_name(body, mut at)?
-    let sql = read_string(body, mut at)?
-    if body.len() < at + 2 { return .Reject("08P01") }
-    let count = std.bytes.load_u16_be(body, at).to_u64()
-    at += 2
-    if body.len() != at + count * 4 { return .Reject("08P01") }
-    let types: Vec<u32> = []
-    for i in 0..count { types.push(std.bytes.load_u32_be(body, at + 4 * i)) }
-    .Parse(name, sql, types)
-}
-
-priv fn bind_message(mut c: Cycle, body: [u8]) -> Action fails { StringError } {
-    let at = 0u64
-    let portal = read_name(body, mut at)?
-    let statement = read_name(body, mut at)?
-    // Once both names are known, statement lookup takes precedence over
-    // any header error, even if the format vector itself is truncated.
-    c.stage = .Binding
-    if body.len() < at + 4 { return .Bind(portal, statement, 0, .{ fault: .Header }) }
-    let codes = std.bytes.load_u16_be(body, at).to_u64()
-    let start = at + 2
-    at = start + 2 * codes
-    if at + 2 > body.len() { return .Bind(portal, statement, codes, .{ fault: .Header }) }
-    let count = std.bytes.load_u16_be(body, at).to_u64()
-    at += 2
-    let values: Vec<executor.Input> = []
-    for i in 0..count {
-        if at + 4 > body.len() || (codes > 1 && i >= codes) { break }
-        let format = if codes == 0 { 0u16 }
-            else { std.bytes.load_u16_be(body, if codes == 1 { start } else { start + 2 * i }) }
-        let length = std.bytes.load_u32_be(body, at).to_u64()
-        at += 4
-        if length == 0xffff_ffff { values.push(.{ format, bytes: .None }); continue }
-        if length > body.len() - at { break }
-        values.push(.{ format, bytes: .Some(body[at..at+length].to_vec()) })
-        at += length
-    }
-    if values.len() != count || at + 2 > body.len() {
-        return .Bind(portal, statement, codes, .{ count, values, fault: .Body })
-    }
-    let outputs = std.bytes.load_u16_be(body, at).to_u64()
-    at += 2
-    if body.len() != at + 2 * outputs {
-        return .Bind(portal, statement, codes, .{ count, values, fault: .Body })
-    }
-    let formats: Vec<u16> = []
-    for i in 0..outputs { formats.push(std.bytes.load_u16_be(body, at + 2 * i)) }
-    .Bind(portal, statement, codes, .{ count, values, formats })
+    let bytes: [u8] = name
+    std.enc.hex_str(bytes[..63])
 }
 
 // Name the portal of a complete, well-formed Execute at the head of input.
 pub fn execute_target(input: [u8]) -> Option<str> {
     if input.is_empty() || input[0] != 'E' { return .None }
     let .Some(size) = buffered_query_size(input) else { return .None }
-    let at = 0u64
-    let .Ok(name) = try read_name(input[5..size], mut at) else { return .None }
-    if at + 4 != size - 5 { return .None }
-    .Some(name)
+    let .Ok((name, _)) = try pgcodec.execute(input[5..size]) else { return .None }
+    .Some(name_key(move name))
 }
 
 // The SQL text of a complete, well-formed Parse at the head of input.
 pub fn parse_target(input: [u8]) -> Option<str> {
     if input.is_empty() || input[0] != 'P' { return .None }
     let .Some(size) = buffered_query_size(input) else { return .None }
-    let .Ok(.Parse(_, sql, _)) = try parse_message(input[5..size]) else { return .None }
+    let .Ok((_, sql, _)) = try pgcodec.parse(input[5..size]) else { return .None }
     .Some(sql)
 }
 
 pub fn Cycle.receive(mut c: Cycle, tag: u8, body: [u8]) -> Action {
     try { decode_action(mut c, tag, body)? } catch {
-        StringError.Unterminated => .Reject("08P01"),
-        StringError.Encoding => .Reject("22021"),
+        pgcodec.BodyError.Invalid => .Reject("08P01"),
+        pgcodec.BodyError.Encoding => .Reject("22021"),
     }
 }
 
-priv fn decode_action(mut c: Cycle, tag: u8, body: [u8]) -> Action fails { StringError } {
+priv fn decode_action(mut c: Cycle, tag: u8, body: [u8]) -> Action fails { pgcodec.BodyError } {
     if tag == 'H' && body.is_empty() { return .Flush }
     match tag {
         'P' => {
             c.stage = .Parsing
-            parse_message(body)?
+            let (name, sql, types) = pgcodec.parse(body)?
+            .Parse(name_key(move name), sql, types)
         },
-        'B' => bind_message(mut c, body)?,
+        'B' => {
+            let bind = pgcodec.bind(body)?
+            c.stage = .Binding
+            .Bind(name_key(move bind.portal), name_key(move bind.statement), bind.codes,
+                .{ count: bind.count, values: move bind.values, formats: move bind.formats, fault: bind.fault })
+        },
         'C' | 'D' => {
-            if body.is_empty() || (body[0] != 'P' && body[0] != 'S') { return .Reject("08P01") }
-            let at = 1u64
-            let name = read_name(body, mut at)?
-            if at != body.len() { return .Reject("08P01") }
+            let (portal, raw) = pgcodec.target(body)?
+            let name = name_key(move raw)
             if tag == 'C' {
                 c.stage = .Closing
-                return .Close(body[0] == 'P', name)
+                return .Close(portal, name)
             }
-            if body[0] == 'S' {
+            if !portal {
                 c.stage = .Statement
                 return .Statement(name)
             }
@@ -174,12 +113,9 @@ priv fn decode_action(mut c: Cycle, tag: u8, body: [u8]) -> Action fails { Strin
             .Portal(name)
         },
         'E' => {
-            let at = 0u64
-            let name = read_name(body, mut at)?
-            if at + 4 != body.len() { return .Reject("08P01") }
+            let (name, limit) = pgcodec.execute(body)?
             c.stage = .Active
-            let limit = std.bytes.load_u32_be(body, at).to_i32()
-            .Execute(if limit > 0 { limit.to_u64() } else { 0 }, name)
+            .Execute(if limit > 0 { limit.to_u64() } else { 0 }, name_key(move name))
         },
         'S' => {
             if body.is_empty() { return .Sync }
@@ -206,10 +142,10 @@ pub fn Cycle.encode(mut c: Cycle, reply: executor.Reply) -> Vec<u8> fails { Erro
     let out: Vec<u8> = []
     if reply.parameter_types is .Some(types) {
         if c.stage != .Statement { fail Error.InvalidReply }
-        let at = begin_frame(mut out, 't')
+        let at = pgcodec.begin_frame(mut out, 't')
         out.push_u16_be(types.len().to_u16())
         for oid in types { out.push_u32_be(oid) }
-        end_frame(mut out, at)?
+        pgcodec.end_frame(mut out, at) ?? fail Error.InvalidReply
     }
     if reply.waiting && !reply.copying { return out }
     // A transaction warning belongs to its Execute, before CommandComplete.

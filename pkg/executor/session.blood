@@ -24,6 +24,7 @@ pub enum Output {
     Command(str)
     SetApplicationName(Option<str>)
     Rows { tag: str, fields: Vec<Field>, rows: Vec<Vec<Option<str>>>, path: Path }
+    TypedRows { tag: str, fields: Vec<Field>, rows: Vec<TypedRow>, path: Path }
     // The statement waits for the client's stream, or already has its own.
     CopyIn { binary: bool, width: u64 }
     CopyOut { tag: str, binary: bool, width: u64, data: Vec<Vec<u8>> }
@@ -36,7 +37,7 @@ pub enum Output {
 pub enum State { Idle, InTrans, InError }
 
 @derive(Eq, Show)
-pub struct RowPrefix { fields: Vec<Field>, rows: Vec<Vec<Option<str>>> }
+pub struct RowPrefix { fields: Vec<Field>, rows: Vec<Vec<Option<str>>>, typed: Vec<TypedRow> = [] }
 
 @derive(Eq, Show)
 pub struct Reply {
@@ -96,7 +97,7 @@ priv struct Pending {
     completing: Option<Output> = .None,
     syncing: bool = false,
     // COPY FROM STDIN first collects its input without a statement open.
-    receiving: bool = false, input: Option<Vec<u8>> = .None,
+    receiving: bool = false,
 }
 
 priv struct Prepared { path: Vec<str> = [], dependencies: Vec<(str,Vec<u8>)> = [], batch: Pending, description: Output }
@@ -580,7 +581,7 @@ priv fn attach_prefix(mut reply: Reply, mut fetch: Fetch, extended: bool) {
     let .Some(prefix) = std.mem.replace(mut fetch.prefix, .None) else { return }
     // Simple Query sends RowDescription even if the first DataRow fails.
     if extended {
-        if prefix.rows.is_empty() { return }
+        if prefix.rows.is_empty() && prefix.typed.is_empty() { return }
         reply.formats = std.mem.replace(mut fetch.formats, [])
     }
     reply.prefix = .Some(move prefix)
@@ -590,10 +591,14 @@ priv fn attach_prefix(mut reply: Reply, mut fetch: Fetch, extended: bool) {
 // that case the next admitted Execute uses the ordinary drained path.
 priv fn finish_fetch(mut s: Session, name: str, mut reply: Reply, mut fetch: Fetch) fails { transactions.Error } {
     if reply.waiting { return }
-    let .Rows { rows, .. } = reply.results[0] else { return }
+    let count = match reply.results[0] {
+        .Rows { rows, .. } => rows.len(),
+        .TypedRows { rows, .. } => rows.len(),
+        _ => return,
+    }
     let .Some(plan) = s.portals.get_view(name) else { fail transactions.Error.Invalid }
     reply.formats = plan.formats.clone()
-    if fetch.limit == 0 || rows.len() != fetch.limit { return }
+    if fetch.limit == 0 || count != fetch.limit { return }
     reply.suspended = true
     if fetch.next < fetch.data.len() {
         let .Some(portal) = s.portals.remove(name) else { fail transactions.Error.Invalid }
@@ -929,7 +934,12 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
             results.push(output.clone())
             return
         }
-        if batch.phase == .Simple && i > 0 { batch.fetch = .{}; batch.binding = .Deferred; batch.temporary = false }
+        if batch.phase == .Simple && i > 0 {
+            let input = std.mem.replace(mut batch.fetch.input, .None)
+            batch.fetch = .{ input }
+            batch.binding = .Deferred
+            batch.temporary = false
+        }
         batch.fetch.until = s.until
         batch.fetch.time_zone = session_zone(s)
         batch.params.time_zone = session_zone(s)
@@ -1193,7 +1203,6 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
                 if stmt is .Copy { .. } {
                     batch.fetch.limit = 0
                     batch.fetch.formats = []
-                    batch.fetch.input = std.mem.replace(mut batch.input, .None)
                 }
                 // Append events only once the entire statement has succeeded.
                 let refs = References { mode: s.settings.refs.mode }
@@ -1229,9 +1238,11 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
         }
         let .Some(output) = answer else {
             batch.at = i
-            // A retry after a lock wait decodes the same input again.
-            batch.input = std.mem.replace(mut batch.fetch.input, .None)
-            s.pending = .Some(batch.clone())
+            // Transfer a pending COPY without cloning all its decoded rows.
+            let input = std.mem.replace(mut batch.fetch.input, .None)
+            let retry = batch.clone()
+            retry.fetch.input = move input
+            s.pending = .Some(move retry)
             return
         }
         if output is .Failure(_) { results.push(output); break }

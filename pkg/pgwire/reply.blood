@@ -3,35 +3,9 @@ namespace pgwire
 @derive(Copy, Eq, Show)
 pub enum Error { InvalidReply }
 
-// The length includes the length word itself but excludes the tag.
-priv fn begin_frame(mut out: Vec<u8>, tag: u8) -> u64 {
-    out.push(tag)
-    let at = out.len()
-    out.push_u32_be(0)
-    at
-}
-
-priv fn end_frame(mut out: Vec<u8>, at: u64) fails { Error } {
-    let size = out.len() - at
-    if size > std.i32.MAX.to_u64() { fail Error.InvalidReply }
-    out.put_u32_be(at, size.to_u32())
-}
-
-priv fn cstring(mut out: Vec<u8>, value: str) fails { Error } {
-    if value.contains("\0") { fail Error.InvalidReply }
-    out.push_str(value)
-    out.push(0)
-}
-
-priv fn complete(mut out: Vec<u8>, tag: str) fails { Error } {
-    let at = begin_frame(mut out, 'C')
-    cstring(mut out, tag)?
-    end_frame(mut out, at)?
-}
-
 priv fn describe(mut out: Vec<u8>, fields: Vec<executor.Field>, formats: [u16]) fails { Error } {
     if fields.len() > std.i16.MAX.to_u64() { fail Error.InvalidReply }
-    let at = begin_frame(mut out, 'T')
+    let at = pgcodec.begin_frame(mut out, 'T')
     out.push_u16_be(fields.len().to_u16())
     for i in 0..fields.len() {
         let field = fields[i]
@@ -51,78 +25,49 @@ priv fn describe(mut out: Vec<u8>, fields: Vec<executor.Field>, formats: [u16]) 
         if field.modifier < std.i32.MIN.to_i64() || field.modifier > std.i32.MAX.to_i64() {
             fail Error.InvalidReply
         }
-        cstring(mut out, field.name)?
-        out.push_u32_be(field.table_oid)
-        out.push_u16_be(field.number.to_u16())
-        out.push_u32_be(field.oid.to_u32())
-        out.push_u16_be(width.to_u16())
-        out.push_u32_be(field.modifier.to_u32())
-        out.push_u16_be(executor.result_format(formats, i))
+        pgcodec.field(mut out, .{ name: field.name.clone(), table_oid: field.table_oid, number: field.number,
+            oid: field.oid.to_u32(), width, modifier: field.modifier.to_i32(), format: pgcodec.result_format(formats, i) }) ?? fail Error.InvalidReply
     }
-    end_frame(mut out, at)?
-}
-
-priv fn put_cell(mut out: Vec<u8>, bytes: [u8]) fails { Error } {
-    if bytes.len() > std.i32.MAX.to_u64() { fail Error.InvalidReply }
-    out.push_u32_be(bytes.len().to_u32())
-    out.push_bytes(bytes)
+    pgcodec.end_frame(mut out, at) ?? fail Error.InvalidReply
 }
 
 priv fn data_row(mut out: Vec<u8>, row: Vec<Option<str>>, fields: Vec<executor.Field>, formats: [u16]) fails { Error } {
     if row.len() != fields.len() { fail Error.InvalidReply }
-    let at = begin_frame(mut out, 'D')
+    let at = pgcodec.begin_frame(mut out, 'D')
     out.push_u16_be(row.len().to_u16())
     for i in 0..row.len() {
-        let code = executor.result_format(formats, i)
+        let code = pgcodec.result_format(formats, i)
         if code > 1 { fail Error.InvalidReply }
-        let .Some(text) = row[i] else { out.push_u32_be(0xffff_ffff); continue }
-        if code == 0 {
-            let .Ok(cell) = try executor.output_text(fields[i].oid, text) else { fail Error.InvalidReply }
-            put_cell(mut out, std.bytes.of_str(cell))?
-        } else {
-            let .Ok(cell) = try executor.output_binary(fields[i].oid, text) else { fail Error.InvalidReply }
-            put_cell(mut out, cell)?
-        }
+        let .Some(text) = row[i] else { pgcodec.put_cell(mut out, .Null) ?? fail Error.InvalidReply; continue }
+        executor.write_text_cell(mut out, fields[i].oid, text, code) ?? fail Error.InvalidReply
     }
-    end_frame(mut out, at)?
+    pgcodec.end_frame(mut out, at) ?? fail Error.InvalidReply
+}
+
+priv fn typed_rows(mut out: Vec<u8>, rows: [executor.TypedRow], fields: [executor.Field], formats: [u16]) fails { Error } {
+    for row in rows {
+        let at = pgcodec.begin_frame(mut out, 'D')
+        row.write(mut out, fields, formats) ?? fail Error.InvalidReply
+        pgcodec.end_frame(mut out, at) ?? fail Error.InvalidReply
+    }
 }
 
 priv fn notice(mut out: Vec<u8>, warning: executor.TransactionWarning) fails { Error } {
-    let at = begin_frame(mut out, 'N')
-    if warning is .SchemaExists || warning is .RelationExists || warning is .Skipped { out.push_str("SNOTICE\0VNOTICE\0") }
-    else { out.push_str("SWARNING\0VWARNING\0") }
-    match warning {
-        .SchemaExists => out.push_str("C42P06\0Mschema already exists, skipping\0"),
-        .RelationExists => out.push_str("C42P07\0Mrelation already exists, skipping\0"),
-        .Skipped => out.push_str("C00000\0Mobject does not exist, skipping\0"),
-        .LocalOutside => out.push_str("C25P01\0MSET LOCAL can only be used in transaction blocks\0"),
-        .NoTransaction => out.push_str("C25P01\0Mthere is no transaction in progress\0"),
-        .AlreadyInTransaction => out.push_str("C25001\0Mthere is already a transaction in progress\0"),
+    let (severity, code, message) = match warning {
+        .SchemaExists => ("NOTICE", "42P06", "schema already exists, skipping"),
+        .RelationExists => ("NOTICE", "42P07", "relation already exists, skipping"),
+        .Skipped => ("NOTICE", "00000", "object does not exist, skipping"),
+        .LocalOutside => ("WARNING", "25P01", "SET LOCAL can only be used in transaction blocks"),
+        .NoTransaction => ("WARNING", "25P01", "there is no transaction in progress"),
+        .AlreadyInTransaction => ("WARNING", "25001", "there is already a transaction in progress"),
     }
-    out.push(0)
-    end_frame(mut out, at)?
+    pgcodec.diagnostic(mut out, 'N', .{ severity, code, message }) ?? fail Error.InvalidReply
 }
 
 priv fn diagnostic(mut out: Vec<u8>, error: executor.Diagnostic) fails { Error } {
-    if error.code.len() != 5 || error.position < 0 { fail Error.InvalidReply }
-    let at = begin_frame(mut out, 'E')
-    out.push_str("SERROR\0VERROR\0C")
-    cstring(mut out, error.code)?
-    // The executor retains structured diagnostics only.
-    out.push_str("MSQLSTATE ")
-    cstring(mut out, error.code)?
-    if error.position > 0 {
-        out.push('P')
-        out.push_u64(error.position.to_u64())
-        out.push(0)
-    }
-    if error.schema != "" { out.push('s'); cstring(mut out, error.schema)? }
-    if error.table != "" { out.push('t'); cstring(mut out, error.table)? }
-    if error.column != "" { out.push('c'); cstring(mut out, error.column)? }
-    if error.datatype != "" { out.push('d'); cstring(mut out, error.datatype)? }
-    if error.constraint != "" { out.push('n'); cstring(mut out, error.constraint)? }
-    out.push(0)
-    end_frame(mut out, at)?
+    pgcodec.diagnostic(mut out, 'E', .{ severity: "ERROR", code: error.code.clone(), message: "SQLSTATE ${error.code}",
+        position: error.position, schema: error.schema.clone(), table: error.table.clone(), column: error.column.clone(),
+        datatype: error.datatype.clone(), constraint: error.constraint.clone() }) ?? fail Error.InvalidReply
 }
 
 // Simple Query and extended Sync share the last value reported on this connection.
@@ -137,10 +82,10 @@ priv fn ready(mut out: Vec<u8>, mut h: Handshake, state: executor.State, name: O
         h.reported_name = value
     }
     if interval != h.reported_interval {
-        let at = begin_frame(mut out, 'S')
+        let at = pgcodec.begin_frame(mut out, 'S')
         out.push_str("IntervalStyle\0")
-        cstring(mut out, interval)?
-        end_frame(mut out, at)?
+        pgcodec.cstring(mut out, interval) ?? fail Error.InvalidReply
+        pgcodec.end_frame(mut out, at) ?? fail Error.InvalidReply
         h.reported_interval = interval.clone()
     }
     let status: u8 = match state { .Idle => 'I', .InTrans => 'T', .InError => 'E' }
@@ -154,20 +99,10 @@ pub fn Handshake.encode(mut h: Handshake, reply: executor.Reply) -> Vec<u8> fail
     out
 }
 
-// Every column of a COPY stream has the same format.
-priv fn copy_response(mut out: Vec<u8>, tag: u8, binary: bool, width: u64) fails { Error } {
-    if width > std.i16.MAX.to_u64() { fail Error.InvalidReply }
-    let code: u8 = if binary { 1 } else { 0 }
-    let at = begin_frame(mut out, tag)
-    out.push(code)
-    out.push_u16_be(width.to_u16())
-    for _ in 0..width { out.push_u16_be(code.to_u16()) }
-    end_frame(mut out, at)?
-}
-
 priv fn failed_rows(mut out: Vec<u8>, reply: executor.Reply, simple: bool) fails { Error } {
     if reply.prefix is .Some(prefix) {
         if simple { describe(mut out, prefix.fields, [])? }
+        typed_rows(mut out, prefix.typed, prefix.fields, reply.formats)?
         for row in prefix.rows { data_row(mut out, row, prefix.fields, reply.formats)? }
     }
 }
@@ -178,10 +113,10 @@ priv fn encode_results(reply: executor.Reply, simple: bool, formats: [u16]) -> V
         match result {
             .Empty => out.push_bytes(['I', 0, 0, 0, 4]),
             .Warning(warning) => notice(mut out, warning)?,
-            .Command(tag) => complete(mut out, tag)?,
+            .Command(tag) => pgcodec.complete(mut out, tag) ?? fail Error.InvalidReply,
             .SetApplicationName(setting) => {
                 if setting is .Some(name) { let _ = application_value(mut out, name)? }
-                complete(mut out, "SET")?
+                pgcodec.complete(mut out, "SET") ?? fail Error.InvalidReply
             },
             .Rows { tag, fields, rows, .. } => {
                 let binary = [1u16]
@@ -189,18 +124,23 @@ priv fn encode_results(reply: executor.Reply, simple: bool, formats: [u16]) -> V
                 if simple { describe(mut out, fields, output_formats)? }
                 for row in rows { data_row(mut out, row, fields, output_formats)? }
                 if reply.suspended { out.push_bytes(['s', 0, 0, 0, 4]) }
-                else { complete(mut out, tag)? }
+                else { pgcodec.complete(mut out, tag) ?? fail Error.InvalidReply }
             },
-            .CopyIn { binary, width } => copy_response(mut out, 'G', binary, width)?,
+            .TypedRows { tag, fields, rows, .. } => {
+                typed_rows(mut out, rows, fields, formats)?
+                if reply.suspended { out.push_bytes(['s', 0, 0, 0, 4]) }
+                else { pgcodec.complete(mut out, tag) ?? fail Error.InvalidReply }
+            },
+            .CopyIn { binary, width } => pgcodec.copy_response(mut out, 'G', binary, width) ?? fail Error.InvalidReply,
             .CopyOut { tag, binary, width, data } => {
-                copy_response(mut out, 'H', binary, width)?
+                pgcodec.copy_response(mut out, 'H', binary, width) ?? fail Error.InvalidReply
                 for chunk in data {
-                    let at = begin_frame(mut out, 'd')
+                    let at = pgcodec.begin_frame(mut out, 'd')
                     out.push_bytes(chunk)
-                    end_frame(mut out, at)?
+                    pgcodec.end_frame(mut out, at) ?? fail Error.InvalidReply
                 }
                 out.push_bytes(['c', 0, 0, 0, 4])
-                complete(mut out, tag)?
+                pgcodec.complete(mut out, tag) ?? fail Error.InvalidReply
             },
             .WideReturning(_) => fail Error.InvalidReply,
             .Failure(error) => {
