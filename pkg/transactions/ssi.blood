@@ -1,0 +1,193 @@
+namespace transactions
+
+// For R ->rw P ->rw W we need only the first W to commit. Branch
+// versions order successful publications, including across checkpoints.
+@derive(Copy)
+priv struct SerializableState {
+    cut: u64 = 0,
+    first_out: u64 = 0,
+    doomed: bool = false,
+    rejected: bool = false,
+}
+
+// A reader that finishes without writing can only close the structure
+// if it saw W. Its snapshot therefore substitutes for its commit version.
+priv struct SerializableCommit {
+    branch: u64,
+    cut: u64,
+    version: u64,
+    first_out: u64,
+    reads: Vec<Span>,
+    writes: Vec<Vec<u8>>,
+}
+
+priv fn serial_peer(tx: Transaction, branch: u64) -> bool {
+    tx.level is .Serializable && tx.reader != 0 && tx.branch == branch
+}
+
+priv fn forget_serial_commits(mut e: Engine, branch: u64) {
+    let oldest = std.u64.MAX
+    for tx in e.active {
+        if serial_peer(tx, branch) && tx.ssi.cut < oldest { oldest = tx.ssi.cut }
+    }
+    e.serial.retain { peer => peer.branch != branch || peer.version > oldest }
+}
+
+priv fn covers(span: Span, key: Vec<u8>) -> bool {
+    if span.upper is .Some(end) && key >= end { return false }
+    span.lower <= key
+}
+
+priv fn reads_key(reads: [Span], key: Vec<u8>) -> bool {
+    for span in reads {
+        if covers(span, key) { return true }
+    }
+    false
+}
+
+// If another publication replaced the version R saw before P took
+// its snapshot, that publication already carries the edge from R.
+priv fn same_version(e: Engine, branch: u64, key: Vec<u8>, reader: u64, writer: u64) -> bool {
+    if reader >= writer { return true }
+    for peer in e.serial {
+        if peer.branch == branch && peer.version > reader && peer.version <= writer && peer.writes.contains(key) {
+            return false
+        }
+    }
+    true
+}
+
+// Check for an incoming edge to P from a reader that did not finish
+// before W. An active READ WRITE reader can still make writes of its own.
+priv fn incoming(e: Engine, pivot: Transaction, key: Vec<u8>) -> bool {
+    let out = pivot.ssi.first_out
+    for peer in e.serial {
+        if peer.branch == pivot.branch && peer.version >= out && reads_key(peer.reads, key) &&
+            same_version(e, pivot.branch, key, peer.cut, pivot.ssi.cut) { return true }
+    }
+    for tx in e.active {
+        if tx.id == pivot.id || !serial_peer(tx, pivot.branch) || tx.ssi.doomed { continue }
+        if tx.read_only && tx.ssi.cut < out { continue }
+        if reads_key(tx.reads, key) && same_version(e, pivot.branch, key, tx.ssi.cut, pivot.ssi.cut) { return true }
+    }
+    false
+}
+
+// A snapshot write collision and an SSI failure share SQLSTATE 40001.
+// Keep the cause until the failed statement is unwound by the frontend.
+pub fn Engine.serialization_dependency(e: Engine, id: u64) -> bool {
+    for tx in e.active {
+        if tx.id == id { return tx.failed && tx.ssi.rejected }
+    }
+    false
+}
+
+priv fn reject_dependency(mut e: Engine, i: u64) fails { Error, branches.Error } {
+    e.active[i].ssi.rejected = true
+    e.reject(e.active[i].id)?
+    fail Error.Serialization
+}
+
+priv fn check_serial_write(mut e: Engine, i: u64, key: Vec<u8>) fails { Error, branches.Error } {
+    let tx = e.active[i]
+    if tx.ssi.doomed || (tx.ssi.first_out != 0 && incoming(e, tx, key)) {
+        reject_dependency(mut e, i)?
+    }
+}
+
+priv fn mark_out(mut e: Engine, i: u64, version: u64) {
+    let previous = e.active[i].ssi.first_out
+    if previous != 0 && previous <= version { return }
+    e.active[i].ssi.first_out = version
+    for change in e.active[i].edits {
+        if incoming(e, e.active[i], change.key) {
+            e.active[i].ssi.doomed = true
+            return
+        }
+    }
+    for r in e.active[i].ranges {
+        if !(r.kind is .Shared) && incoming(e, e.active[i], r.key) {
+            e.active[i].ssi.doomed = true
+            return
+        }
+    }
+}
+
+priv fn writes_span(e: Engine, tx: Transaction, span: Span, cut: u64) -> bool {
+    for change in tx.edits {
+        if covers(span, change.key) && same_version(e, tx.branch, change.key, cut, tx.ssi.cut) { return true }
+    }
+    for r in tx.ranges {
+        if !(r.kind is .Shared) && covers(span, r.key) && same_version(e, tx.branch, r.key, cut, tx.ssi.cut) { return true }
+    }
+    false
+}
+
+// A read can also discover a writer after it committed, or complete an
+// incoming edge to an active pivot. The latter must fail on its next
+// write or commit, not in the reader's session.
+priv fn serial_read(mut e: Engine, i: u64, move span: Span) fails { Error, branches.Error } {
+    let branch = e.active[i].branch
+    let cut = e.active[i].ssi.cut
+    let read_only = e.active[i].read_only
+    let first = 0u64
+    for peer in e.serial {
+        if peer.branch != branch || peer.version <= cut { continue }
+        for key in peer.writes {
+            if !covers(span, key) { continue }
+            if peer.first_out != 0 && (!read_only || peer.first_out <= cut) {
+                if !same_version(e, branch, key, cut, peer.cut) { continue }
+                return reject_dependency(mut e, i)?
+            }
+            if first == 0 || peer.version < first { first = peer.version }
+            break
+        }
+    }
+    if first != 0 && !read_only && !e.active[i].ssi.doomed {
+        mark_out(mut e, i, first)
+        if e.active[i].ssi.doomed {
+            reject_dependency(mut e, i)?
+        }
+    }
+    for j in 0..e.active.len() {
+        if i == j || !serial_peer(e.active[j], branch) { continue }
+        let out = e.active[j].ssi.first_out
+        if out == 0 || (read_only && cut < out) { continue }
+        if writes_span(e, e.active[j], span, cut) { e.active[j].ssi.doomed = true }
+    }
+    e.active[i].reads.push(move span)
+}
+
+// Capture keys, never row values. Only make the witness visible after
+// publication succeeds and only while another snapshot can overlap it.
+priv fn serial_witness(mut e: Engine, i: u64, changes: [types.Change]) -> Option<SerializableCommit> {
+    let branch = e.active[i].branch
+    if !serial_peer(e.active[i], branch) { return .None }
+    for j in 0..e.active.len() {
+        if i == j || !serial_peer(e.active[j], branch) { continue }
+        let cut = e.active[i].ssi.cut
+        if changes.is_empty() && e.active[j].ssi.cut >= cut { continue }
+        let keys: Vec<Vec<u8>> = []
+        for change in changes { keys.push(change.key.clone()) }
+        let reads = std.mem.replace(mut e.active[i].reads, [])
+        return .Some(.{ branch, cut, version: cut, first_out: e.active[i].ssi.first_out, reads, writes: keys })
+    }
+    .None
+}
+
+priv fn remember_commit(mut e: Engine, move witness: Option<SerializableCommit>, version: u64 = 0) {
+    let .Some(peer) = move witness else { return }
+    if version != 0 { peer.version = version }
+    e.serial.push(move peer)
+    if version == 0 { return }
+    let last = e.serial.len() - 1
+    for i in 0..e.active.len() {
+        if !serial_peer(e.active[i], e.serial[last].branch) || e.active[i].read_only { continue }
+        for key in e.serial[last].writes {
+            if reads_key(e.active[i].reads, key) {
+                mark_out(mut e, i, version)
+                break
+            }
+        }
+    }
+}
