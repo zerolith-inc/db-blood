@@ -118,6 +118,7 @@ RULES = [
     ("DropIndexOwner", r"""held' = held \cup {"ix"}""", "held' = held", "ProtectName"),
     ("Visibility", "UNCHANGED <<base, delta>>", "base' = parent' /\\ UNCHANGED delta", "ParentIsolation"),
     ("MemberStart", "opened' = (request = current)", 'opened\' = (request = current \\/ request = "local")', "MemberOnly"),
+    ("ArchiveClose", "~Serialize \\/ ~pending", "TRUE", "Survives"),
     ("PeerDecision", "current == epoch = 1", "current == TRUE", "NoLateDecision"),
     ("PeerDecision", "THEN published' ELSE", "THEN AB ELSE", "PublishedBeforeReply"),
     ("PeerDecision", r"epoch = 1 /\ live IN", "epoch = 1 IN", "NoLateDecision"),
