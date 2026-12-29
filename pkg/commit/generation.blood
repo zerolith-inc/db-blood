@@ -405,6 +405,9 @@ priv fn check_switch(journal: Journal, selected: Manifest, next: Manifest, fresh
         .Some(Lineage { origin: .Some((identity, 0, std.crypto.sha256([]))), ..data })
     } else { .None }
     if load_lineage(dir, identity, fresh.log, 0)? != expected { fail Error.Corrupt }
+    // A close can finish during the switch. Check whatever still survives
+    // against the writer registration at both publication and collection.
+    let _ = journal.held_cut()?
 }
 
 // The caller includes every retained dependency in blocks. A failed switch
@@ -481,6 +484,7 @@ priv fn Journal.install(mut journal: Journal, input: Vec<Vec<u8>>, first: bool, 
 
 priv struct HeldCut {
     pin: u64,
+    generation: u64,
     locked: std.sys.Stat,
     digests: ([u8; 32], [u8; 32], [u8; 32]),
 }
@@ -513,7 +517,23 @@ priv fn archive_present(path: str, locked: std.sys.Stat) -> bool needs { std.sys
     true
 }
 
-// Read the pinned manifest, WAL and head even after the live writer advances.
+// An interrupted close can leave only part of the copy. Use the original
+// cut even when the writer has since appended or switched generations.
+// A concurrent close can unlink a file before open or during the read.
+priv fn check_pin(dir: str, generation: u64, digests: ([u8; 32], [u8; 32], [u8; 32]))
+    needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let (selector, log, head) = digests
+    for (name, digest) in [("current.v3", selector), ("log2-$generation/wal.v2", log), ("log2-$generation/head.v2", head)] {
+        let file = try { std.sys.Fs.open("$dir/$name", .ReadNonBlockNoFollow)? } catch {
+            std.sys.IoError { kind: .NotFound, .. } => continue,
+            _ => ?
+        }
+        defer std.sys.Fs.close_quiet(move file)
+        let stat = std.sys.Fs.stat_fd(file)?
+        if stat.kind != .File || prefix_digest(file, stat.len)? != digest { fail Error.Corrupt }
+    }
+}
+
 priv fn Journal.held_cut(journal: Journal, pin: Option<u64> = .None)
     -> Option<([u8; 32], [u8; 32], [u8; 32])>
     needs { std.sys.Fs } fails { std.sys.IoError, Error } {
@@ -521,6 +541,7 @@ priv fn Journal.held_cut(journal: Journal, pin: Option<u64> = .None)
     let .Some(cut) = held else { return .None }
     if pin is .Some(id) && id != cut.pin { return .None }
     if !archive_present("${journal.root}/.archive-v2", cut.locked)? { return .None }
+    check_pin("${journal.root}/.archive-v2", cut.generation, cut.digests)?
     .Some(cut.digests)
 }
 
@@ -563,9 +584,20 @@ priv fn ArchiveCut.lock_copy(cut: ArchiveCut) -> std.os.Fd
 pub fn ArchiveCut.close(move cut: ArchiveCut) -> bool needs { std.sys.Fs } {
     try {
         if archive_present(cut.path, cut.locked)? {
+            // The writer may close as soon as the pin check returns. Keep
+            // our own root descriptor through the last unlink, so reuse of
+            // the writer descriptor can never redirect the cleanup.
+            let root = std.sys.Fs.open(cut.root, .ReadNonBlockNoFollow)?
+            defer std.sys.Fs.close_quiet(move root)
+            if std.sys.Fs.native_fd(root).is_some() {
+                cut.root = "/proc/self/fd/${root.borrow().raw_fd()}/."
+                cut.path = "${cut.root}/.archive-v2"
+            }
             let lock = cut.lock_copy()?
             defer std.sys.Fs.close_quiet(move lock)
-            archive_scratch(cut.path, cut.root, cut.database)?.remove()?
+            let files = archive_scratch(cut.path, cut.root, cut.database)?
+            check_pin(cut.path, cut.generation, (cut.manifest, cut.wal, cut.head))?
+            files.remove()?
         }
         true
     } catch {
@@ -638,7 +670,7 @@ priv fn Journal.make_copy(journal: Journal, mut registration: Option<HeldCut>) -
         if std.sys.Fs.native_fd(journal.lock).is_some() {
             std.sys.Fs.lock(journal.lock, .RangeShared { start: PIN_BASE + pin, len: 1 })?
         }
-        registration = .Some(HeldCut { pin, locked, digests: (identity, digest, header_digest) })
+        registration = .Some(HeldCut { pin, generation, locked, digests: (identity, digest, header_digest) })
         ArchiveCut { pin, path, root, locked, selector, database, generation, end: head.end, runs: move runs,
             wal: digest, head: header_digest, manifest: identity, previous }
     } catch {
