@@ -242,7 +242,6 @@ ael.Operation(ref.component("control"), "command") {
         "Support start for local bootstrap, database create NAME, request show REQUEST_ID, branch ttl NAME --seconds SECONDS or --clear, and branch view NAME --at CUT for a read-only target.",
         "Support branch create NAME --from-template SOURCE --at VERSION for explicit template approval and creation, branch protect NAME and branch unprotect NAME.",
         "Support branch create NAME --from SOURCE [--at CUT] [--ttl SECONDS], list, drop, diff LEFT RIGHT, and branch create NAME --snapshot ID.",
-        "For branch create LEAF --parent-id N require --from id:ID or --snapshot ID. Bind both immutable IDs before sending. Reject mixed paths, named sources and templates. Never resolve a named parent for an explicit request ID without a matching journal entry.",
         "Support snapshot create NAME --from SOURCE [--at CUT], list, drop and read-only connection details. Support access grant, access issue --grant ID --ttl SECONDS --output FILE, access revoke --grant ID or --credential ID and history filtered by agent and run.",
         "Before first send, persist the request key, resolved immutable target IDs and canonical nonsecret arguments locally. A retry reuses that payload even after name reuse. If lost, require original IDs or outcome lookup before replay. Return the selected immutable IDs and request ID for automation. Allow explicit --request-id and expose unresolved outcomes without automatically resubmitting SQL."
     ]
