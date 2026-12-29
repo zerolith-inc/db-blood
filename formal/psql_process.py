@@ -368,13 +368,12 @@ def catalog_scalars(conn, longest):
         changed["results"][0]["error"] = "00000"
         dml["reject_change"]("skipped catalog binding", changed, error)
 
-    # A single Query message must roll back the preceding write. Scalar
-    # catalog casts do not support arrays. Keep PostgreSQL's own outcomes
-    # separate from the candidate's required rejection.
+    # A malformed supported array must preserve PostgreSQL's input error
+    # and position, and roll back the preceding write in the same Query.
     expect("CREATE TABLE probe (k bigint)", dict(tag="CREATE TABLE"))
     prefix = "INSERT INTO probe VALUES (1); "
     candidate = len(sys.argv) > 1
-    malformed = dict(error="0A000") if candidate else dict(error="22P02", statement_position=str(len(prefix) + 8))
+    malformed = dict(error="22P02", statement_position=str(len(prefix) + 8))
     for query, failure in [
         (f"SELECT nspname IN ('public',{multi})" + public, dict(error="21000")),
         ("SELECT 'bad'::text[]" + public, malformed),
@@ -390,10 +389,13 @@ def catalog_scalars(conn, longest):
         dml["reject_change"]("implicit batch committed", changed, count)
     for expr, field, value in [("'{ok}'::text[]", ("text", 1009), "{ok}"), ("NULL::int4[]", ("int4", 1007), None)]:
         sql = "SELECT " + expr + public
-        if candidate:
-            expect(sql, dict(error="0A000"))
-        else:
-            select(sql, [field], [[value]])
+        select(sql, [field], [[value]])
+    # A cast with an unsupported element type still fails closed.
+    unsupported = "SELECT NULL::uuid[]" + public
+    if candidate:
+        expect(unsupported, dict(error="0A000"))
+    else:
+        select(unsupported, [("uuid", 2951)], [[None]])
     select("SELECT k FROM probe", [("k", 20)], [])
 
     partition = ("SELECT confrelid FROM pg_catalog.pg_constraint WHERE confrelid IN (SELECT "
