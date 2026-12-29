@@ -319,6 +319,29 @@ def live(root, lose):
     print(f"Live S3: 11 -> {'lost PUT' if lose else '12'} -> 14, commit and GC during transfer.")
 
 
+def redirect(root):
+    root.mkdir()
+    files, points = fixture["archive"](root / "fixture")
+    source = root / "writer"
+    fixture["stage"](source, files, points[11])
+    other = root / "other"
+    for bucket in (root / "store/zdb", root / "store/other", other / "store/zdb"):
+        bucket.mkdir(parents=True)
+    with server(root, writable=True) as (port, _), server(other, writable=True) as (second, _):
+        result = subprocess.run([sys.argv[1], source, "redirect-live", "-", str(port), str(second)],
+                                capture_output=True, text=True, timeout=10)
+        for bucket in (root / "store/other", other / "store/zdb"):
+            compare("no redirected selector", list(bucket.rglob("selected-v2")), [])
+        compare("original destination", (result.returncode, result.stdout.startswith("published 11 ")), (0, True))
+        shutil.rmtree(source)
+        source.mkdir(mode=0o700)
+        output = subprocess.check_output([sys.argv[1], source, "cold", "-", str(port), "-"],
+                                         text=True, timeout=10)
+        compare("original restore", output, "restored 11\n")
+        fixture["restored"](source / "db.v2", 11)
+    print("Live S3: rejected bucket and endpoint changes, restored 11 from the original destination.")
+
+
 def quiescent_retry(root, port=None):
     root.mkdir(exist_ok=True)
     files, points = fixture["archive"](root / "fixture")
@@ -567,6 +590,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         scenario(Path(tmp))
         live_model(Path(tmp))
+        redirect(Path(tmp) / "redirect")
         live(Path(tmp) / "live", False)
         live(Path(tmp) / "lost", True)
         quiescent_retry(Path(tmp) / "retry")

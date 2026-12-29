@@ -400,3 +400,111 @@ test "archive distinguishes histories after compaction discards the conflicting 
         }
     }
 }
+
+@tag("live")
+test "archive refuses the zero database identity before upload" {
+    provide { std.sys.Host, runtime.LocalObjects, commit.Silent } {
+        let source = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move source)
+        let objects = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move objects)
+        let database: types.DatabaseId = .{ bytes: [0; 16] }
+        let db = branches.Database.open(source.path(), .Create, database)?
+        branches.Database.close(move db)
+        assert (try { let _ = archive(source.path(), objects.path(), database, .None)?; false } catch {
+            commit.Error.Invalid => true, _ => ?
+        })
+        assert std.sys.Fs.list(objects.path())?.is_empty()
+        assert !std.sys.Fs.exists(source.join("log2-0/lineage.v3")?)?
+    }
+}
+
+@tag("live")
+test "archive refuses a checksummed journal edit with an extra KV change" {
+    provide { std.sys.Host, runtime.LocalObjects, commit.Silent } {
+        let source = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move source)
+        let objects = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move objects)
+        let database: types.DatabaseId = .{ bytes: [2; 16] }
+        let log = source.join("log2-0")?
+        let db = branches.Database.open(source.path(), .Create, database)?
+        branches.Database.close(move db)
+        let old = archive(source.path(), objects.path(), database, .None)?
+        let prior = std.sys.Fs.read("$log/lineage.v3")?
+        let head = std.sys.Fs.read("$log/head.v2")?
+        let branch: types.BranchId = .{ bytes: [0; 16] }
+        for i in 0..16 { branch.bytes[i] = head[20 + i] }
+        // Reuse an actual branch event in a valid two-key KV batch.
+        let event = {
+            let other = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move other)
+            {
+                let writer = branches.Database.open(other.path(), .Create, database)?
+                defer branches.Database.close(move writer)
+                assert writer.apply(1, .Write { branch: 0, changes: [.{ key: [1], value: .Some([2]) }] })? == 1
+            }
+            let reader = commit.Journal.open(other.path(), .Recover, database)?
+            defer commit.Journal.close(move reader)
+            reader.tail()?[0].clone()
+        }
+        // A standalone Store requires a log without the journal receipt.
+        std.sys.Fs.remove("$log/lineage.v3")?
+        {
+            let writer = commit.Store.open(log, .Recover, database, branch)?
+            defer commit.Store.close(move writer)
+            assert writer.write([.{ key: [], value: .Some(event) }, .{ key: [1], value: .Some([3]) }])?.value == 1
+        }
+        std.sys.Fs.write("$log/lineage.v3", prior)?
+        assert (try { let _ = archive(source.path(), objects.path(), database, .Some(old.token))?; false } catch {
+            commit.Error.Corrupt => true, _ => ?
+        })
+        let .Some(still) = selected(objects.path(), database)? else { fail commit.Error.Corrupt }
+        assert still.token == old.token
+        assert std.sys.Fs.read("$log/lineage.v3")? == prior
+    }
+}
+
+priv layer ReplaceArchiveSource(log: str, other: str): commit.Events needs { std.sys.Fs } {
+    fn reached(stage: str) fails { std.sys.IoError } {
+        if stage == "replay" {
+            for name in ["wal.v2", "head.v2"] {
+                std.sys.Fs.write_durable("$log/$name", std.sys.Fs.read("$other/$name")?, .Stable)?
+            }
+        }
+    }
+}
+
+@tag("live")
+test "archive refuses a different source at the same WAL extent during replay" {
+    provide { std.sys.Host, runtime.LocalObjects, commit.Silent } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let source = tmp.join("source")?
+        let other = tmp.join("other")?
+        let objects = tmp.join("objects")?
+        let database: types.DatabaseId = .{ bytes: [2; 16] }
+        std.sys.Fs.create_dir_mode(objects, 0o700)?
+        for dir in [source.clone(), other.clone()] {
+            std.sys.Fs.create_dir_mode(dir, 0o700)?
+            let db = branches.Database.open(dir, .Create, database)?
+            defer branches.Database.close(move db)
+            let value = if dir == source { 30u8 } else { 99u8 }
+            assert db.apply(1, .Write { branch: 0, changes: [.{ key: [1], value: .Some([value]) }] })? == 1
+        }
+        let log = "$source/log2-0"
+        let first = std.sys.Fs.read("$log/wal.v2")?
+        let replacement = std.sys.Fs.read("$other/log2-0/wal.v2")?
+        assert first != replacement && first.len() == replacement.len()
+        let refused = provide { ReplaceArchiveSource(log, "$other/log2-0") } {
+            try { let _ = archive(source, objects, database, .None)?; false } catch {
+                commit.Error.Corrupt => true, _ => ?
+            }
+        }
+        assert std.sys.Fs.read("$log/wal.v2")? == replacement
+        assert refused
+        assert !std.sys.Fs.exists("$log/lineage.v3")?
+        assert selected(objects, database)?.is_none()
+        assert archive(source, objects, database, .None)?.point.wal.digest == std.crypto.sha256(replacement)
+    }
+}

@@ -804,3 +804,188 @@ test "a misplaced sealed head needs the selected copy before collection" {
         assert !std.sys.Fs.exists(dir)?
     }
 }
+
+@tag("live")
+test "archive scratch preserves a misplaced journal before tail repair" {
+    provide { std.sys.Host, Silent } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let database: types.DatabaseId = .{ bytes: [2; 16] }
+        let other: types.DatabaseId = .{ bytes: [3; 16] }
+        let slot = "$root/.archive-v2"
+        let log = "$root/log2-0/wal.v2"
+        Journal.close(Journal.open(root, .Create, database)?)
+        std.sys.Fs.write(log, std.bytes.of_str("ZW"))?
+        std.sys.Fs.create_dir_mode(slot, 0o700)?
+        {
+            let misplaced = Journal.open(slot, .Create, other)?
+            defer Journal.close(move misplaced)
+            misplaced.append([42])?
+        }
+        let before = std.sys.Fs.read("$slot/log2-0/wal.v2")?
+        let refused = try {
+            Journal.close(Journal.open(root, .Recover, database)?)
+            false
+        } catch { Error.Corrupt => true, _ => ? }
+        assert refused
+        assert std.sys.Fs.read("$slot/log2-0/wal.v2")? == before
+        assert std.bytes.eq(std.sys.Fs.read(log)?, "ZW")
+        std.sys.Fs.rename(slot, "$root/.verify-1")?
+        Journal.close(Journal.open(root, .Recover, database)?)
+        assert std.sys.Fs.read(log)?.is_empty()
+        let intact = Journal.open("$root/.verify-1", .Recover, other)?
+        defer Journal.close(move intact)
+        assert intact.tail()? == [[42]]
+    }
+}
+
+@tag("live")
+test "archive scratch refuses legacy WAL and unclaimed replay entries before collection" {
+    provide { std.sys.Host, Silent } {
+        for name in ["log2-0/wal.v2", ".verify-0/user", "replay-02020202020202020202020202020202/log2-0/wal.v2"] {
+            let tmp = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let root = tmp.path()
+            let database: types.DatabaseId = .{ bytes: [2; 16] }
+            let slot = "$root/.archive-v2"
+            let path = "$slot/$name"
+            let (closed, header) = {
+                let journal = Journal.open(root, .Create, database)?
+                defer Journal.close(move journal)
+                journal.append([42])?
+                let pin = journal.pin_archive()?
+                let header = std.sys.Fs.read("$slot/log2-0/head.v2")?
+                std.sys.Fs.make_dir_all(std.path.parent(path) ?? fail Error.Invalid)?
+                std.sys.Fs.write(path, std.bytes.of_str("ZWL1"))?
+                (ArchiveCut.close(move pin), header)
+            }
+            let refused = try {
+                Journal.close(Journal.open(root, .Recover, database)?)
+                false
+            } catch { Error.Corrupt => true, _ => ? }
+            assert !closed && refused
+            assert std.sys.Fs.read("$slot/log2-0/head.v2")? == header
+            assert std.bytes.eq(std.sys.Fs.read(path)?, "ZWL1")
+        }
+    }
+}
+
+@tag("native")
+test "archive scratch retries an interrupted copy on the same writer without stealing a pin" {
+    provide { std.sim.SimDisk, std.sys.SimFs, Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let journal = test_journal(.Create)?
+        defer Journal.close(move journal)
+        journal.append([42])?
+        // Stop after a scratch mutation. SimDisk rejects cleanup too.
+        let _ = std.sim.Disk.run(.Cut { at: 3, before: false })?
+        let stopped = try { let _ = journal.pin_archive()?; false } catch {
+            std.sys.IoError { kind: .Other { code }, .. } if code == std.sim.CUT_ERRNO => true, _ => ?
+        }
+        assert stopped
+        require_cut(3)?
+        let _ = std.sim.Disk.run(.Cut { at: 0, before: false })?
+        assert std.sys.Fs.exists("data/.archive-v2")?
+        journal.append([43])?
+        let retry: Option<ArchiveCut> = try journal.pin_archive()
+        assert retry.is_some()
+        let .Some(pin) = retry else { fail Error.Invalid }
+        let second: Option<ArchiveCut> = try journal.pin_archive()
+        assert second.is_none()
+        assert std.sys.Fs.read("data/.archive-v2/log2-0/wal.v2")? == std.sys.Fs.read("data/log2-0/wal.v2")?
+        assert ArchiveCut.close(move pin)
+    }
+}
+
+@tag("native")
+test "archive scratch frees a stopped copy before promoting a surviving WAL frame" {
+    provide { std.sim.SimDisk, std.sys.SimFs, Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let head = "data/log2-0/head.v2"
+        {
+            let journal = test_journal(.Create)?
+            defer Journal.close(move journal)
+            let _ = journal.pin_archive()?
+            journal.append([42])?
+        }
+        let published = std.sys.Fs.read(head)?
+        std.sys.Fs.write(head, std.sys.Fs.read("data/.archive-v2/log2-0/head.v2")?)?
+        // Only the existing data fits. The 60-byte replacement head
+        // requires space currently occupied by the private copy.
+        let used = 2 * (72 + 60) + std.sys.Fs.stat("data/log2-0/wal.v2")?.len
+        std.sim.Env.disk_faults(.{ eio_at: 0, space: used })
+        let promoted = try {
+            let journal = test_journal(.Recover)?
+            defer Journal.close(move journal)
+            journal.tail()? == [[42]]
+        } catch {
+            std.sys.IoError { kind: .Other { code }, .. } if code == std.os.ENOSPC => false, _ => ?
+        }
+        assert promoted
+        assert std.sys.Fs.read(head)? == published
+        assert !std.sys.Fs.exists("data/.archive-v2")?
+    }
+}
+
+@tag("native")
+test "archive scratch reclaims a pinned older generation and its interrupted verification" {
+    provide { std.sim.SimDisk, std.sys.SimFs, Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        {
+            let journal = test_journal(.Create)?
+            defer Journal.close(move journal)
+            journal.rotate([block(1, 7)])?
+            journal.append([42])?
+            let _ = journal.pin_archive()?
+            let slot = "data/.archive-v2"
+            let stage = "$slot/.verify-0"
+            std.sys.Fs.make_dir_all("$stage/log2-1")?
+            for name in ["current.v3", "log2-1/head.v2", "log2-1/wal.v2"] {
+                std.sys.Fs.write("$stage/$name", std.sys.Fs.read("$slot/$name")?)?
+            }
+            std.sys.Fs.write("$stage/.run2-1-1.blood-tmp-0-1", [1, 0])?
+            journal.rotate([block(2, 8)])?
+        }
+        let journal = test_journal(.Recover)?
+        defer Journal.close(move journal)
+        assert journal.blocks()? == [block(2, 8)]
+        assert !std.sys.Fs.exists("data/.archive-v2")?
+        assert ArchiveCut.close(journal.pin_archive()?)
+    }
+}
+
+// An error can be reported after the directory itself has become visible.
+// A failed close still has its caller, unlike a failed pin.
+@tag("native")
+test "archive scratch retries after mkdir and each unlink of a rotated cut" {
+    for at in 0..=6 {
+        provide { std.sim.SimDisk, std.sys.SimFs, Silent } {
+            std.sys.Fs.make_dir_all("data")?
+            let journal = test_journal(.Create)?
+            defer Journal.close(move journal)
+            journal.rotate([block(1, 7)])?
+            journal.append([42])?
+            if at == 0 {
+                let _ = std.sim.Disk.run(.Cut { at: 1, before: false })?
+                let failed: Option<ArchiveCut> = try journal.pin_archive()
+                assert failed.is_none()
+                require_cut(1)?
+                let _ = std.sim.Disk.run(.Cut { at: 0, before: false })?
+                assert std.sys.Fs.exists("data/.archive-v2")?
+            } else {
+                let pin = journal.pin_archive()?
+                journal.rotate([block(2, 8)])?
+                let _ = std.sim.Disk.run(.Cut { at, before: false })?
+                assert !ArchiveCut.close(pin.clone())
+                require_cut(at)?
+                let _ = std.sim.Disk.run(.Cut { at: 0, before: false })?
+                assert ArchiveCut.close(move pin)
+            }
+            let retry: Option<ArchiveCut> = try journal.pin_archive()
+            assert retry.is_some()
+            let .Some(pin) = retry else { fail Error.Invalid }
+            assert ArchiveCut.close(move pin)
+        }
+    }
+}
