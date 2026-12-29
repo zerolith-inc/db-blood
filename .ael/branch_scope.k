@@ -84,6 +84,8 @@ impl.Bind(ref.invariant("protected_scope")) {
 
 impl.Bind(ref.flow("protected_branch_cases")) {
     verified_by = [
+        impl.file("formal/BranchProtection.tla", purpose = "Interleave protection, TTL, deadline crossing and retirement on one work identity."),
+        impl.file("formal/BranchProtection.cfg", purpose = "Require every protected state to be live without a TTL."),
         impl.file("formal/branch_scope.py", purpose = "Check the two-customer, same-name reference cases and negative controls."),
         impl.file("formal/negative/storage_format.py", purpose = "Start two standalone servers and refuse legacy, mixed and foreign inputs without repair or collection."),
         impl.file("formal/vectors/legacy_stores.json", purpose = "Retain two acknowledged pre-release stores with different tenant IDs and the same database ID."),
