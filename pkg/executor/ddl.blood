@@ -84,6 +84,7 @@ priv fn store_index(mut e: transactions.Engine, tx: u64, table: str, index: cata
     fails { catalog.Error, transactions.Error, branches.Error } {
     let definition: Vec<u8> = []
     definition.push_u64_be(catalog.index_word(index))
+    for pos in index.tail { definition.push_u64_be(pos) }
     put(mut e, tx, catalog.definition(table, index.name)?, .Some(definition))?
 }
 
@@ -100,10 +101,28 @@ priv fn reserve_table_definition(mut e: transactions.Engine, tx: u64, table: cat
     .Some((branch, owner))
 }
 
+priv fn key_tail(table: catalog.Table, first: u64, names: [str]) -> Vec<u64> fails { Diagnostic } {
+    let tail: Vec<u64> = []
+    for name in names {
+        let pos = column(table, name, 0)?
+        if pos == first || tail.contains(pos) { fail Diagnostic { code: "42701" } }
+        tail.push(pos)
+    }
+    tail
+}
+
+priv fn key_label(table: catalog.Table, first: u64, tail: [u64]) -> str {
+    let label = table.columns[first].name.clone()
+    for pos in tail { label = "${label}_${table.columns[pos].name}" }
+    label
+}
+
 priv fn reserve_constraint(mut e: transactions.Engine, tx: u64, table: catalog.Table, oid: u32, column: u64,
-    owner: Option<(u64, Identity)>, constraint_oid: u32, explicit: str = "")
+    owner: Option<(u64, Identity)>, constraint_oid: u32, explicit: str = "", unique: Option<catalog.Index> = .None)
     fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
     let field = table.columns[column]
+    let primary = unique.is_none()
+    let label = if unique is .Some(idx) { key_label(table, column, idx.tail) } else { field.name.clone() }
     let (space, owner_name) = relation_parts(table.name)
     let n = 0u64
     let name = loop {
@@ -117,8 +136,8 @@ priv fn reserve_constraint(mut e: transactions.Engine, tx: u64, table: catalog.T
             }
             break index
         }
-        let local = if field.primary { primary_candidate(owner_name, n) }
-            else { constraint_name(owner_name, field.name, if n == 0 { "_key" } else { "_key$n" }) }
+        let local = if primary { primary_candidate(owner_name, n) }
+            else { constraint_name(owner_name, label, if n == 0 { "_key" } else { "_key$n" }) }
         let candidate = relation_name(space, local)
         // Skip busy generated names without inspecting another transaction's edits.
         let key = catalog.table_key(candidate)?
@@ -127,13 +146,16 @@ priv fn reserve_constraint(mut e: transactions.Engine, tx: u64, table: catalog.T
     }
     if table.reference is .Some(fk) && fk.name == local_name(name) { fail Diagnostic { code: "42710" } }
     if owner is .Some((branch, id)) {
-        e.record_catalog(tx, index_record(.{ branch, oid }, name, id, column, field.primary, !field.primary).len())?
+        e.record_catalog(tx, index_record(.{ branch, oid }, name, id, column, primary, !primary).len())?
     }
     stage_reservation(mut e, tx, catalog.table_key(name)?, name, oid)?
-    if field.primary {
+    if primary {
         put(mut e, tx, catalog.primary_name(table.name)?, .Some(std.bytes.of_str(name)))?
     } else {
-        store_index(mut e, tx, table.name, .{ name, column, unique: true, constraint_oid })?
+        let .Some(idx) = unique.clone() else { fail catalog.Error.Invalid }
+        idx.name = name
+        idx.constraint_oid = constraint_oid
+        store_index(mut e, tx, table.name, idx)?
     }
 }
 
@@ -328,7 +350,7 @@ priv fn execute_one(mut e: transactions.Engine, s: Session, now: u64, stmt: pars
     }
     // Like PostgreSQL AFTER ROW triggers, process references only after
     // the statement has checked all immediate uniqueness constraints.
-    for check in refs.immediate { require_parent(mut e, tx, check.child, check.fk, check.kind, check.value)? }
+    for check in refs.immediate { require_parent(mut e, tx, check.child, check.fk, check.kinds, check.value)? }
     if phase is .Bind(_) && stmt is .Select { .. } { e.hold_portal(tx, portal)? }
     else { e.end_statement(tx)? }
     .Some(output)
@@ -371,6 +393,8 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
         // key subsumes UNIQUE on the same column regardless of source order.
         if table_primary is .Some(rule) {
             let i = column(definition, rule.column, rule.position)?
+            definition.primary_tail = key_tail(definition, i, rule.tail)?
+            for pos in definition.primary_tail { definition.columns[pos].required = true }
             definition.columns[i].primary = true
             definition.columns[i].required = true
             primary = .Some(i)
@@ -378,11 +402,17 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
         for field in definition.columns {
             if field.serial && (temporary || !field.primary) { fail Diagnostic { code: "0A000" } }
         }
-        let uniques: Vec<u64> = []
+        let uniques: Vec<catalog.Index> = []
         for rule in constraints {
             if rule.primary { continue }
             let i = column(definition, rule.column, rule.position)?
-            if primary != .Some(i) && !uniques.contains(i) { uniques.push(i) }
+            let tail = key_tail(definition, i, rule.tail)?
+            let idx = catalog.Index { name: rule.name.clone(), column: i, tail, unique: true, nulls_equal: rule.nulls_equal }
+            if (primary != .Some(i) || definition.primary_tail != idx.tail) && !uniques.contains(idx) { uniques.push(idx) }
+        }
+        if e.work_branch(tx)?.is_some() {
+            if !definition.primary_tail.is_empty() { fail Diagnostic { code: "0A000" } }
+            for idx in uniques { if !idx.tail.is_empty() || idx.nulls_equal { fail Diagnostic { code: "0A000" } } }
         }
         if e.get(tx, key)?.is_some() { fail Diagnostic { code: "42P07" } }
         // Reserve one durable range, with relation IDs before the constraints.
@@ -428,9 +458,9 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
             let explicit = if table_primary is .Some(rule) { rule.name.clone() } else { columns[i].primary_name.clone() }
             reserve_constraint(mut e, tx, definition, index_oid, i, owner, definition.columns[i].primary_oid, explicit)?
         }
-        for i in uniques {
+        for idx in uniques {
             index_oid += 1
-            reserve_constraint(mut e, tx, definition, index_oid, i, owner, oid + offset)?
+            reserve_constraint(mut e, tx, definition, index_oid, idx.column, owner, oid + offset, idx.name, .Some(idx.clone()))?
             offset += 1
         }
         put(mut e, tx, key, .Some(catalog.encode(definition)?))?
