@@ -204,3 +204,30 @@ Run `nix develop -c tools/verify quorum` for the [SQL relay](../formal/quorum_sq
 * Select a malformed tentative journal event from either the incumbent or its peer. Reject it before copying. Rejoin the losing member, disconnect during a live admission and distinguish the revoked access from a registered reader.
 
 These runs use the executor directly in local processes. They hold full histories in memory and reject replicated checkpoints. They do not exercise a resident PostgreSQL listener in HA mode, independent hosts or S3 integration.
+
+### WAL voters over TCP
+
+Use the release executable on a trusted private network. Each member owns an independent, pre-provisioned directory on durable storage. Give the database a single fresh 16-byte ID, represented by 32 hex digits. Keep one copy of each member ID (1, 2 and 3). Never clone a live voter or replace a lost directory with an empty one under the same ID.
+
+For example, to start member 3 on a private address, set `DATABASE_ID` to the database's ID and run the following on that host.
+
+```sh
+mkdir -m 700 /var/lib/zerolith/wal3
+zerolith member create /var/lib/zerolith/wal3 "$DATABASE_ID" 3 10.0.0.3:7432
+```
+
+After stopping the process, reopen it with the same identity.
+
+```sh
+zerolith member recover /var/lib/zerolith/wal3 "$DATABASE_ID" 3 10.0.0.3:7432
+```
+
+Use a distinct address and directory for member 2. The `member ID PORT` line means the voter has opened its WAL and can receive requests. SQL readiness requires a separate majority election and replay. The listener accepts numeric IPv4 and bracketed IPv6 addresses. Port 0 requests an ephemeral listener for a test. Keep these ports isolated from clients. The protocol assumes trusted peers and provides no authentication or encryption.
+
+On the SQL host, supply `std.sys.Net`, `std.sys.Poll`, `std.sys.Clock`, `std.sys.Random` and `std.sys.Fs` at the entry point. Wire `replication.Tcp` over the commit event provider, for example `provide { commit.Silent, replication.Tcp }`. To elect member 1 with member 3, open member 1's local replica, construct `replication.Peer.tcp(address, 3)?` with member 3's socket address and call `branches.Database.remote(move leader, peer, epoch)?`. The peer owns no persistent descriptor. The existing SQL engine receives the recovered database only after both voters have published the selected history.
+
+Each exchange uses a new TCP connection with a three-second connect timeout and a five-second network deadline. A voter serializes calls, checking the destination ID before dispatch. Before a fresh read or publication it checks the ballot and history, sends a fresh random challenge and a digest of the exact request, then waits on the same connection for the leader to confirm both. The leader checks the digest against its outstanding request. The voter holds the validated ballot throughout the exchange. A delayed request or confirmation from a previous exchange cannot authorize a decision. A confirmation already sent can be in flight when the leader dies. Publication requires a durable voter marker before the reply. A missing reply leaves the leader uncertain and blocks fresh reads until recovery. No directory or lock is shared between processes.
+
+A leader uses one configured voter at a time. If that path fails, the leader refuses fresh work. To change the pair, reopen the candidate with a reachable voter. To promote 2 after losing 1, stop the voter process on 2 and open its original directory as candidate 2 with voter 3 and a higher epoch. A live 1 can no longer obtain a decision from 3. To rejoin 1, stop its old engine and run `member recover` on its original directory. Never start a second process for that ID against a different copy.
+
+Run `nix develop -c tools/verify quorum` for the [TCP schedules](../formal/quorum_tcp.py). The driver sends SQL to the executor and starts release voters on separate loopback addresses with unrelated directory roots. It kills both voters, checks refusal, restarts the intersecting voter, promotes an initially empty candidate, checks the old leader's refusal, and recovers the updated rows after switching pairs. Separate schedules withhold a completed COMMIT reply and deliver a publication request after its leader dies. These tests cover process loss on one machine. Full-history messages, operator-directed promotion, a single active voter connection per request and the absence of replicated checkpoints limit this deployment. Multi-host partitions and power loss require separate tests.
