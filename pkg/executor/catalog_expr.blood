@@ -3,8 +3,10 @@ namespace executor
 priv fn catalog_column(columns: [CatalogColumn], node: std.json.Value)
     -> Scalar fails { NotFound, Diagnostic } {
     let names = node.get("fields")?
-    if names.len() != 1 && names.len() != 2 { fail NotFound {} }
-    let alias = if names.len() == 2 { attribute(names.at(0)?.get("String")?, "sval")? } else { "" }
+    if names.len() == 0 || names.len() > 3 { fail NotFound {} }
+    let qualified = names.len() == 3
+    if qualified && attribute(names.at(0)?.get("String")?, "sval")? != "pg_catalog" { fail NotFound {} }
+    let alias = if names.len() >= 2 { attribute(names.at(names.len()-2)?.get("String")?, "sval")? } else { "" }
     let name = attribute(names.at(names.len()-1)?.get("String")?, "sval")?
     let found: Option<u64> = .None
     let scope: Option<u64> = .None
@@ -13,7 +15,7 @@ priv fn catalog_column(columns: [CatalogColumn], node: std.json.Value)
         // range alias also hides an outer alias of the same name.
         if scope is .Some(level) && level < columns[i].level { break }
         if !alias.is_empty() {
-            if alias != columns[i].alias { continue }
+            if alias != columns[i].alias || (qualified && !columns[i].qualified) { continue }
             scope = .Some(columns[i].level)
         }
         if columns[i].field.name != name { continue }
@@ -21,6 +23,7 @@ priv fn catalog_column(columns: [CatalogColumn], node: std.json.Value)
         if found.is_some() { fail Diagnostic { code: "42702", position: parser.value_location(node) } }
         found = .Some(i)
     }
+    if qualified && scope.is_none() { fail Diagnostic { code: "42P01", position: parser.value_location(node) } }
     let .Some(pos) = found else { fail Diagnostic { code: "42703", position: parser.value_location(node) } }
     .{ field: columns[pos].field.clone(), position: parser.value_location(node), level: columns[pos].level, op: .Input(pos) }
 }
@@ -39,6 +42,10 @@ priv fn catalog_literal(node: std.json.Value) -> Scalar fails { NotFound } {
 // Bind each expression before scanning. Only scalar evaluation receives a row.
 priv fn catalog_expr(data: CatalogData, columns: [CatalogColumn], expr: std.json.Value)
     -> Scalar fails { NotFound, Diagnostic } {
+    if (try expr.get("ParamRef")) is .Ok(param) {
+        let n = param.get("number")?.as_u64() ?? fail NotFound {}
+        return data.parameters.get_cloned(n) ?? fail NotFound {}
+    }
     if (try expr.get("ColumnRef")) is .Ok(col) { return catalog_column(columns, col)? }
     if (try expr.get("A_Const")) is .Ok(n) { return catalog_literal(n)? }
     if (try expr.get("CollateClause")) is .Ok(node) {
@@ -59,7 +66,7 @@ priv fn catalog_expr(data: CatalogData, columns: [CatalogColumn], expr: std.json
         let kind = catalog_name(ty.get("names")?)?
         let oid = match kind {
             "regclass" => 2205u64, "regtype" => 2206u64, "regnamespace" => 4089u64,
-            "text" => 25u64, "name" => 19u64, "bool" => 16u64,
+            "text" => 25u64, "varchar" => 1043u64, "name" => 19u64, "bool" => 16u64,
             "oid" => 26u64, "int4" => 23u64, _ => fail NotFound {},
         }
         let source = arg.field.oid
@@ -128,6 +135,21 @@ priv fn catalog_expr(data: CatalogData, columns: [CatalogColumn], expr: std.json
     let lhs = catalog_expr(data, columns, op.get("lexpr")?)?
     if kind == "AEXPR_IN" && (name == "=" || name == "<>") {
         return catalog_in(data, columns, move lhs, op, name == "<>")?
+    }
+    if kind == "AEXPR_OP_ANY" && name == "=" && (try op.get("rexpr")?.get("A_ArrayExpr")) is .Ok(array) {
+        let items = array.get("elements")?
+        if items.len() == 0 { fail NotFound {} }
+        // Evaluate the entire array before testing for a match, including
+        // NULLs. Reuse IN's scalar-array comparison and three-valued result.
+        result.op = .In(false, items.len())
+        result.args.push(move lhs)
+        for i in 0..items.len() {
+            let item = catalog_expr(data, columns, items.at(i)?)?
+            if item.field.oid != 1043 { fail NotFound {} }
+            let subject = catalog_subject(result.args[0])
+            result.args.push(catalog_compare(move subject, move item, "=", parser.value_location(op))?)
+        }
+        return result
     }
     let rhs = catalog_expr(data, columns, op.get("rexpr")?)?
     if kind == "AEXPR_OP_ANY" {
@@ -297,21 +319,13 @@ priv fn catalog_call(data: CatalogData, columns: [CatalogColumn], call: std.json
         if name == "version" { return scalar(name, 25, .Some("PostgreSQL 18.7 (Zerolith DB)")) }
         if name == "current_schema" { return scalar(name, 19, .Some("public")) }
     }
-    let oid = match name { "to_regtype" => 2206u64, "pg_relation_is_publishable" => 16u64, "pg_partition_ancestors" => 2205u64, _ => 25u64 }
+    let oid = match name { "to_regtype" => 2206u64, "pg_relation_is_publishable" | "pg_table_is_visible" => 16u64, "pg_partition_ancestors" => 2205u64, _ => 25u64 }
     let result = scalar(name, oid, .None, parser.value_location(call))
     result.op = .Call(name.clone())
     let .Ok(args) = try call.get("args") else { fail Diagnostic { code: "42883", position: result.position } }
     for i in 0..args.len() {
         let arg = args.at(i)?
-        if name == "to_regtype" && (try arg.get("ParamRef")) is .Ok(param) {
-            let number = param.get("number")?.as_u64() ?? fail NotFound {}
-            let value = data.parameters.get_cloned(number) ?? fail NotFound {}
-            result.args.push(match value {
-                .Text(text) => scalar("", 25, .Some(text.clone())),
-                .Null => scalar("", 25),
-                _ => fail NotFound {},
-            })
-        } else if name == "array_to_string" && i == 0 && (try arg.get("SubLink")) is .Ok(link) &&
+        if name == "array_to_string" && i == 0 && (try arg.get("SubLink")) is .Ok(link) &&
            attribute(link, "subLinkType")? == "ARRAY_SUBLINK" {
             result.args.push(catalog_array_argument(data, columns, link.get("subselect")?.get("SelectStmt")?)?)
         } else { result.args.push(catalog_expr(data, columns, arg)?) }
@@ -330,6 +344,7 @@ priv fn catalog_call(data: CatalogData, columns: [CatalogColumn], call: std.json
             if args.len() == 3 { [array, 25u64, 25u64] } else { [array, 25u64] }
         },
         "to_regtype" => [25],
+        "pg_table_is_visible" => [26],
         "format_type" => [26, 23],
         "pg_get_constraintdef" => [26, 16],
         "pg_get_indexdef" => if args.len() == 1 { [26] } else { [26, 23, 16] },

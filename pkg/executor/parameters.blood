@@ -23,6 +23,7 @@ priv struct Parameters {
     // A generic portal retains the parameter to narrow at row projection.
     update_cast: Option<u64> = .None,
     enabled: bool = false,
+    catalog_inputs: bool = false,
     inferred_in_row: Vec<u64> = [],
     types: Vec<u32> = [],
     // Above the wire count limit keep only referenced slots until Parse
@@ -31,15 +32,21 @@ priv struct Parameters {
     values: Vec<keys.Value> = [],
 }
 
-priv fn decode_input(oid: u32, input: Input) -> keys.Value fails { Diagnostic } {
+priv fn decode_input(oid: u32, input: Input, catalog_inputs: bool) -> keys.Value fails { Diagnostic } {
     // Empty Parse can retain an unresolved type. PostgreSQL attempts
     // type lookup even for a NULL parameter.
     if oid == 0 { fail Diagnostic { code: "XX000" } }
-    if oid != 17 && oid != 20 && oid != 23 && oid != 25 && oid != 26 { fail Diagnostic { code: "0A000" } }
+    if oid != 17 && oid != 20 && oid != 23 && oid != 25 && oid != 26 &&
+        !(catalog_inputs && (oid == 16 || oid == 1043)) { fail Diagnostic { code: "0A000" } }
     if input.format > 1 { fail Diagnostic { code: "22023" } }
     let .Some(bytes) = input.bytes else { return .Null }
     if input.format == 1 && oid == 17 { return .Bytea(bytes.clone()) }
-    if input.format == 1 && oid != 25 {
+    if input.format == 1 && oid == 16 {
+        if bytes.is_empty() { fail Diagnostic { code: "08P01" } }
+        if bytes.len() > 1 { fail Diagnostic { code: "22P03" } }
+        return .Text(pg_bool(bytes[0] != 0))
+    }
+    if input.format == 1 && oid != 25 && oid != 1043 {
         let width = if oid == 20 { 8u64 } else { 4u64 }
         if bytes.len() < width { fail Diagnostic { code: "08P01" } }
         if bytes.len() > width { fail Diagnostic { code: "22P03" } }
@@ -51,7 +58,8 @@ priv fn decode_input(oid: u32, input: Input) -> keys.Value fails { Diagnostic } 
     let .Ok(text) = try std.text.from_utf8_slice(bytes) else { fail Diagnostic { code: "22021" } }
     if text.contains("\0") { fail Diagnostic { code: "22021" } }
     if oid == 17 { return bytea_input(text)? }
-    if oid == 25 { return .Text(text) }
+    if oid == 16 { return .Text(catalog_bool(text, 0)?) }
+    if oid == 25 || oid == 1043 { return .Text(text) }
     if oid == 26 {
         let n = unsigned_input(std.bytes.trim_ascii(text), true, 0)?
         if !fits_system_id(n) { fail Diagnostic { code: "22003" } }
@@ -63,7 +71,7 @@ priv fn decode_input(oid: u32, input: Input) -> keys.Value fails { Diagnostic } 
 priv fn decode_inputs(mut p: Parameters, inputs: BindInputs) fails { Diagnostic } {
     for i in 0..p.types.len() {
         if i == inputs.values.len() { break }
-        p.values.push(decode_input(p.types[i], inputs.values[i])?)
+        p.values.push(decode_input(p.types[i], inputs.values[i], p.catalog_inputs)?)
     }
     if inputs.fault == .Body || inputs.values.len() != p.types.len() { fail Diagnostic { code: "08P01" } }
 }
@@ -77,19 +85,28 @@ priv fn type_oid(kind: keys.Kind) -> u32 {
     match kind { .Int2 => 21, .Int4 => 23, .Bigint => 20, .TextC => 25, .Bytea => 17 }
 }
 
-// Assignment to text also accepts a typed value via its output function.
-priv fn resolve_parameter(mut p: Parameters, n: u64, kind: keys.Kind, position: i32, comparison: i32) -> keys.Value
-    fails { Diagnostic } {
+// Return the previously declared type, or zero when this reference
+// supplied the type for an untyped parameter.
+priv fn infer_parameter(mut p: Parameters, n: u64, expected: u32, position: i32) -> u32 fails { Diagnostic } {
     check_reference(p, n, position)?
     let sparse = n > std.u16.MAX.to_u64()
     if !sparse && p.types.len() < n {
         p.types.reserve(n - p.types.len())
         while p.types.len() < n { p.types.push(0) }
     }
-    let expected = type_oid(kind)
     let oid = if sparse { p.sparse.get_cloned(n) ?? 0 } else { p.types[n-1] }
     if oid == 0 {
         if sparse { p.sparse.insert(n, expected) } else { p.types[n-1] = expected }
+    }
+    oid
+}
+
+// Assignment to text also accepts a typed value via its output function.
+priv fn resolve_parameter(mut p: Parameters, n: u64, kind: keys.Kind, position: i32, comparison: i32) -> keys.Value
+    fails { Diagnostic } {
+    let expected = type_oid(kind)
+    let oid = infer_parameter(mut p, n, expected, position)?
+    if oid == 0 {
         if comparison == 0 { p.inferred_in_row.push(n) }
     } else if oid != expected {
         let integers = (oid == 20 && expected == 23) || (oid == 23 && expected == 20)
