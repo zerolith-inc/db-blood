@@ -3,7 +3,7 @@ namespace commit
 // The outer lock spans all generations. The inner Store's branch field
 // identifies the generation, independent of logical branch ids in events.
 pub linear struct Journal {
-    priv instance: u64,
+    priv archive_pin: std.sync.Mutex<Option<HeldCut>>,
     priv lock: std.os.Fd,
     priv root: str,
     priv manifest: Manifest,
@@ -17,7 +17,8 @@ pub linear struct Journal {
 }
 
 pub fn Journal.close(move journal: Journal) needs { std.sys.Fs } {
-    let Journal { lock, store, .. } = move journal
+    let Journal { lock, store, archive_pin, .. } = move journal
+    let _ = std.sync.Mutex.into_inner(move archive_pin)
     Store.close(move store)
     std.sys.Fs.close_quiet(move lock)
 }
@@ -194,7 +195,7 @@ priv fn Journal.acquire(dir: str, mode: Mode, owner: Owner, configured: Option<D
         collect(root, manifest)?
     }
     check_directory(caller, locked)?
-    Journal { instance: std.sync.next_unique_id(), lock: move lock, root, manifest, initial_blocks: move initial_blocks, initial_member: move initial_member,
+    Journal { archive_pin: std.sync.Mutex.new(.None), lock: move lock, root, manifest, initial_blocks: move initial_blocks, initial_member: move initial_member,
         store: move store, ready: true }
 }
 
@@ -442,10 +443,17 @@ priv fn Journal.install(mut journal: Journal, input: Vec<Vec<u8>>, first: bool, 
     journal.ready = true
 }
 
+@derive(Copy)
+priv struct HeldCut {
+    pin: u64,
+    locked: std.sys.Stat,
+    digests: ([u8; 32], [u8; 32], [u8; 32]),
+}
+
 // A single private copy belongs to the current writer. It has no recovery
 // authority. Discard it on close or after a crash.
 pub struct ArchiveCut {
-    priv instance: u64,
+    priv pin: u64,
     priv root: str,
     priv locked: std.sys.Stat,
     path: str,
@@ -459,12 +467,30 @@ pub struct ArchiveCut {
     previous: Option<Lineage>,
 }
 
+// A successful close removes the private directory for all copies of the
+// handle. Cleanup may be retried if the previous unlink lost its reply.
+priv fn archive_present(path: str, locked: std.sys.Stat) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    try { check_directory(path, locked)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return false,
+        _ => ?
+    }
+    true
+}
+
+// Read the pinned manifest, WAL and head even after the live writer advances.
+priv fn Journal.held_cut(journal: Journal, pin: Option<u64> = .None)
+    -> Option<([u8; 32], [u8; 32], [u8; 32])>
+    needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let held = journal.archive_pin.with { mut entry => entry.clone() }
+    let .Some(cut) = held else { return .None }
+    if pin is .Some(id) && id != cut.pin { return .None }
+    if !archive_present("${journal.root}/.archive-v2", cut.locked)? { return .None }
+    .Some(cut.digests)
+}
+
 pub fn ArchiveCut.close(move cut: ArchiveCut) -> bool needs { std.sys.Fs } {
     try {
-        if std.sys.Fs.exists(cut.path)? {
-            check_directory(cut.path, cut.locked)?
-            discard_archive(cut.root, cut.database)?
-        }
+        if archive_present(cut.path, cut.locked)? { discard_archive(cut.root, cut.database)? }
         true
     } catch {
         std.sys.IoError { .. } | Error.Corrupt | Error.Invalid | Error.Unavailable | Error.Unknown => false
@@ -513,8 +539,15 @@ pub fn Journal.pin_archive(journal: Journal) -> ArchiveCut
         std.sys.Fs.write("$log/head.v2", header)?
         let identity = std.crypto.sha256(manifest)
         let previous = load_lineage("$root/log2-$generation", identity, journal.store.log, head.end)?
-        ArchiveCut { instance: journal.instance, path, root, locked, database, generation, end: head.end, runs: move runs,
-            wal: digest, head: std.crypto.sha256(header), manifest: identity, previous }
+        // A new pin can reuse the same path, inode and WAL prefix. Assign
+        // its own identity only after a successful copy, across all owners.
+        let pin = std.sync.next_unique_id()
+        let header_digest = std.crypto.sha256(header)
+        journal.archive_pin.with { mut entry =>
+            entry = .Some(HeldCut { pin, locked, digests: (identity, digest, header_digest) })
+        }
+        ArchiveCut { pin, path, root, locked, database, generation, end: head.end, runs: move runs,
+            wal: digest, head: header_digest, manifest: identity, previous }
     } catch {
         err => {
             try { discard_archive(root, database)? } catch {
@@ -532,8 +565,9 @@ pub fn Journal.record_archive(journal: Journal, cut: ArchiveCut, proof: Lineage)
     needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     let scope = journal.check()?
     let generation = journal.manifest.generation
-    if cut.instance != journal.instance || cut.path != "${journal.root}/.archive-v2" ||
-        cut.database != scope.database || generation < cut.generation { fail Error.Invalid }
+    if cut.path != "${journal.root}/.archive-v2" || cut.database != scope.database ||
+        generation < cut.generation ||
+        journal.held_cut(.Some(cut.pin))? != .Some((cut.manifest, cut.wal, cut.head)) { fail Error.Invalid }
     // Commits and rotation can advance the writer during transfer. Validate
     // its current generation before installing evidence for the pinned cut.
     let _ = check_root(journal.root, journal.manifest, journal.manifest, journal.store)?
