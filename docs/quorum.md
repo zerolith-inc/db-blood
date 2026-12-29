@@ -160,4 +160,6 @@ A peer that refuses before authorization leaves the name in place. The leader ca
 
 For publication, the peer syncs the chosen position to its WAL before returning the decided history. The leader checks the database, challenge, member, epoch, operation and every entry. It records the same publication position before delivering the result. A completed reply can arrive after failover and cannot authorize another read. A mismatched reply leaves publication uncertain and a fresh read unavailable even if cleanup of the rendezvous name fails.
 
+Once the reply matches, the peer has already consumed the rendezvous. Failure to remove a replacement at that path leaves the result intact. With A published and B synchronized, the process test requires AB for publication and A for a fresh read, both with and without the cleanup fault. Replaying that reply on a new challenge fails. The confirmed prefix remains readable across restart.
+
 This mechanism assumes trusted IPC on one host. An asynchronous request alone cannot tell the receiver whether the sender still waits or has stopped. Local directories share physical failure modes. Partitions across independent hosts, SQL visibility and responses, peer authentication, S3, physical disk faults, competing candidates and repeated elections require separate safety and progress checks.
