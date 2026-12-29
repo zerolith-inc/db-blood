@@ -491,7 +491,10 @@ Before staging a checkpoint, the writer verifies the selected manifest, runs,
 head and complete WAL. It rechecks both generations and the selected manifest
 before publication and cleanup. A mismatch stops the switch and leaves the
 previous WAL available for repair. Recovery rechecks the selected generation
-before removing old files.
+before removing old files. A complete temporary archive receipt in the active
+log must match its checksum, the selected manifest and the digest of a WAL
+prefix ending at a frame boundary or zero. Recovery accepts interrupted
+writes and zero-filled staging without promoting a temporary receipt.
 Each journal frame must contain one put at the empty key. A member also
 checks the checkpoint, accepted ballot and publication markers against
 the complete WAL before replay, repair or collection. A failed decision
