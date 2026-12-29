@@ -202,7 +202,9 @@ def compact_contracts(inputs, limit):
 
 
 def is_safety_block(exc):
-    return "cybersecurity" in str(exc).lower()
+    text = str(exc).lower()
+    return ("flagged for possible cybersecurity" in text
+            or "cybersecurity_policy_violation" in text)
 
 
 def run_model(model, effort, instructions, head, payload, base=None):

@@ -143,7 +143,7 @@ class ReviewTest(unittest.TestCase):
 
         def non_safety_error(model, effort, instructions, head, payload, base=None):
             other_attempts.append(model)
-            raise RuntimeError("Upstream 502 Bad Gateway")
+            raise RuntimeError("Upstream 502 Bad Gateway: cybersecurity proxy unavailable")
 
         with patch.dict(assess.__globals__, run_model=non_safety_error):
             with self.assertRaisesRegex(RuntimeError, "502 Bad Gateway"):

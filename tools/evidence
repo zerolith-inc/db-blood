@@ -81,117 +81,189 @@ def preserve_steps(before, after):
                 raise ValueError(f"{name} step {i} removed, replaced or reordered: {step}")
 
 
+REQUIRED_BLOOD_FLOORS = {
+    "vm": (13, 1),
+    "native": (15, 1),
+    "bytes": (1, 256),
+    "guard": (13, 1),
+    "asan": (13, 1),
+    "tsan": (13, 1),
+    "ubsan": (13, 1),
+    "fuzz": (1, 10000),
+}
+
+
 def parse_blood_call(name, min_tests, min_cases, tail):
     if min_tests < 1 or min_cases < 1:
-        return None
-    try:
-        tokens = shlex.split(tail, comments=True)
-    except ValueError:
-        return None
+        raise ValueError(f"invalid blood_test floor for {name}: {(min_tests, min_cases)}")
+    if name in REQUIRED_BLOOD_FLOORS:
+        req_t, req_c = REQUIRED_BLOOD_FLOORS[name]
+        if min_tests < req_t or min_cases < req_c:
+            if name == "fuzz":
+                raise ValueError("Blood requires at least 10000 generated cases")
+            if name in {"guard", "asan", "tsan", "ubsan"}:
+                raise ValueError(f"Blood stress sanitizer floor reduced: {name}")
+            raise ValueError(f"Blood {name} floor reduced")
+    tokens = shlex.split(tail, comments=True)
     engine = "vm" if name in {"vm", "fuzz"} else ("guarded" if name == "guard" else "native")
     has_guard = False
     flag_san = None
     seeds = None
     fuzz = None
-    pos_groups = []
-    skip_tags = set()
+    selector = []
     i = 0
     while i < len(tokens):
         tok = tokens[i]
-        if tok in {"--engine", "--tag", "--skip-tag", "--seeds", "--fuzz", "--trials"}:
+        if tok in {"--engine", "--tag", "--skip-tag", "--seeds", "--fuzz", "--trials",
+                   "--shrink-probes", "--timeout", "--slowest"}:
             if i + 1 >= len(tokens):
-                return None
+                raise ValueError(f"missing value for {tok} in blood_test {name}")
             val = tokens[i + 1]
             i += 2
             if tok == "--engine":
                 if val not in {"vm", "native"} or name in {"guard", "asan", "tsan", "ubsan", "fuzz"}:
-                    return None
+                    raise ValueError(f"invalid --engine {val} in blood_test {name}")
                 engine = val
-            elif tok == "--tag":
-                grp = frozenset(t for t in val.split(",") if t)
-                if not grp:
-                    return None
-                pos_groups.append(grp)
-            elif tok == "--skip-tag":
-                skip_tags.update(t for t in val.split(",") if t)
-            elif tok in {"--seeds", "--fuzz", "--trials"}:
+            elif tok in {"--tag", "--skip-tag"}:
+                if not any(t for t in val.split(",") if t):
+                    raise ValueError(f"empty {tok} in blood_test {name}")
+                selector.extend((tok, val))
+            elif tok in {"--seeds", "--fuzz", "--trials", "--shrink-probes", "--slowest"}:
                 if not val.isdigit() or int(val) < 1:
-                    return None
+                    raise ValueError(f"invalid {tok} {val} in blood_test {name}")
                 if tok == "--seeds":
                     seeds = int(val)
                 elif tok == "--fuzz":
                     fuzz = int(val)
+            elif tok == "--timeout":
+                if not val.strip():
+                    raise ValueError(f"empty --timeout in blood_test {name}")
         elif tok in {"--guard", "--guard=underflow"}:
             has_guard = True
             i += 1
         elif tok in {"--asan", "--tsan", "--ubsan"}:
             if flag_san is not None:
-                return None
+                raise ValueError(f"duplicate sanitizer switch in blood_test {name}")
             flag_san = tok.lstrip("-")
             i += 1
-        elif tok in {"--dev", "--release"}:
+        elif tok in {"--dev", "--release", "--all-reaching", "--show-output", "-x", "--fail-fast"}:
             i += 1
         else:
-            return None
+            raise ValueError(f"unsupported or narrowed option {tok} in blood_test {name}")
     if name == "guard":
         if not has_guard or flag_san or fuzz is not None:
-            return None
+            raise ValueError("invalid guard lane options")
         modes = frozenset({"guard"})
     elif name in {"asan", "tsan", "ubsan"}:
         if flag_san != name or has_guard or engine != "native" or fuzz is not None:
-            return None
+            raise ValueError(f"invalid {name} lane options")
         modes = frozenset({name})
     elif name == "fuzz":
-        if has_guard or flag_san or engine != "vm" or fuzz is None or fuzz < 10000 or min_cases < 10000:
-            return None
+        if has_guard or flag_san or engine != "vm" or fuzz is None or fuzz < 10000:
+            raise ValueError("Blood requires at least 10000 generated cases")
         modes = frozenset({"fuzz"})
+    elif name == "bytes":
+        if has_guard or flag_san or fuzz is not None or engine != "native" or (seeds or 0) < 256:
+            raise ValueError("Blood bytes floor reduced")
+        modes = frozenset({"native", "bytes"})
     elif engine == "vm":
         if has_guard or flag_san or fuzz is not None:
-            return None
+            raise ValueError(f"invalid vm lane options for {name}")
         modes = frozenset({"vm"})
     else:
         if has_guard or flag_san or fuzz is not None or engine != "native":
-            return None
+            raise ValueError(f"invalid native lane options for {name}")
         modes = frozenset({"native", "bytes"}) if (min_cases >= 256 and (seeds or 0) >= 256) else frozenset({"native"})
-    return (name, min_tests, min_cases, tuple(pos_groups), frozenset(skip_tags), modes)
+    return (name, min_tests, min_cases, tuple(selector), modes)
 
 
-def blood_lanes(verify_script):
+def parse_suite_body(body):
+    stripped = "\n".join(line.split("#", 1)[0] for line in body.splitlines())
+    if re.search(r"(?:^|[;\s])(?:if|elif|else|fi|case|esac|while|until|return|exit)(?:$|[;\s])|\|\||&&",
+                 stripped, re.M):
+        raise ValueError("conditional or short-circuited blood_test execution is not allowed")
     lanes = []
-    loop_spans = []
-    for m in re.finditer(r"^\s*for\s+(\w+)\s+in\s+([^;\n]+);\s*do\n(.*?)\n\s*done\b", verify_script, re.M | re.S):
-        var, items_str, body = m.group(1), m.group(2), m.group(3)
-        loop_spans.append(m.span())
+
+    def expand_loop(match):
+        var, items_str, loop_body = match.group(1), match.group(2), match.group(3)
         items = items_str.split()
-        var_pat = rf'^\s*blood_test\s+(?:"\$\{{?{re.escape(var)}\}}?"|\$\{{?{re.escape(var)}\}}?)\s+(\d+)\s+(\d+)\b(.*)$'
-        for call in re.finditer(var_pat, body, re.M):
-            mt, mc, tail = int(call.group(1)), int(call.group(2)), call.group(3)
-            for item in items:
-                expanded = tail.replace(f"${{{var}}}", item).replace(f"${var}", item)
-                parsed = parse_blood_call(item, mt, mc, expanded)
-                if parsed is not None:
-                    lanes.append(parsed)
-        for call in re.finditer(r"^\s*blood_test\s+([\w-]+)\s+(\d+)\s+(\d+)\b(.*)$", body, re.M):
-            parsed = parse_blood_call(call.group(1), int(call.group(2)), int(call.group(3)), call.group(4))
-            if parsed is not None:
-                lanes.append(parsed)
-    for call in re.finditer(r"^\s*blood_test\s+([\w-]+)\s+(\d+)\s+(\d+)\b(.*)$", verify_script, re.M):
-        pos = call.start()
-        if any(lo <= pos < hi for lo, hi in loop_spans):
+        if not items:
+            raise ValueError(f"empty loop for {var}")
+        for raw_line in loop_body.splitlines():
+            line = raw_line.strip()
+            if not line or not re.match(r"^blood_test\b", line):
+                if "blood_test" in line:
+                    raise ValueError(f"unparsed blood_test line: {line}")
+                continue
+            m_var = re.match(
+                rf'^blood_test\s+(?:"\$\{{?{re.escape(var)}\}}?"|\$\{{?{re.escape(var)}\}}?)\s+(\d+)\s+(\d+)\b(.*)$',
+                line,
+            )
+            if m_var:
+                mt, mc, tail = int(m_var.group(1)), int(m_var.group(2)), m_var.group(3)
+                for item in items:
+                    expanded = tail.replace(f"${{{var}}}", item).replace(f"${var}", item)
+                    lanes.append(parse_blood_call(item, mt, mc, expanded))
+                continue
+            m_lit = re.match(r"^blood_test\s+([\w-]+)\s+(\d+)\s+(\d+)\b(.*)$", line)
+            if not m_lit:
+                raise ValueError(f"unparsed blood_test line in loop: {line}")
+            lanes.append(parse_blood_call(m_lit.group(1), int(m_lit.group(2)), int(m_lit.group(3)), m_lit.group(4)))
+        return ""
+
+    rest = re.sub(r"^\s*for\s+(\w+)\s+in\s+([^;\n]+);\s*do\n(.*?)\n\s*done\s*$",
+                  expand_loop, stripped, flags=re.M | re.S)
+    for raw_line in rest.splitlines():
+        line = raw_line.strip()
+        if not line:
             continue
-        parsed = parse_blood_call(call.group(1), int(call.group(2)), int(call.group(3)), call.group(4))
-        if parsed is not None:
-            lanes.append(parsed)
+        if re.match(r"^blood_test\b", line):
+            m_lit = re.match(r"^blood_test\s+([\w-]+)\s+(\d+)\s+(\d+)\b(.*)$", line)
+            if not m_lit:
+                raise ValueError(f"unparsed blood_test line: {line}")
+            lanes.append(parse_blood_call(m_lit.group(1), int(m_lit.group(2)), int(m_lit.group(3)), m_lit.group(4)))
+        elif "blood_test" in line:
+            raise ValueError(f"wrapped or conditional blood_test line: {line}")
     return lanes
 
 
-def selector_args(pos_groups, skip_tags):
-    args = []
-    for grp in pos_groups:
-        args += ["--tag", ",".join(sorted(grp))]
-    if skip_tags:
-        args += ["--skip-tag", ",".join(sorted(skip_tags))]
-    return tuple(args)
+def blood_lanes(verify_script):
+    funcs = {}
+    def strip_func(match):
+        funcs[match.group(1)] = match.group(2)
+        return ""
+
+    outside = re.sub(r"^(\w+)\(\)\s*\{\n(.*?)\n^\}", strip_func, verify_script, flags=re.M | re.S)
+    if not funcs:
+        return parse_suite_body(verify_script)
+    outside_code = "\n".join(line.split("#", 1)[0] for line in outside.splitlines())
+    if re.search(r"\bblood_test\b", outside_code):
+        raise ValueError("blood_test must only be called from verification suite functions")
+    if "engine_checks" not in funcs or "stress" not in funcs:
+        raise ValueError("missing engine_checks or stress suite in tools/verify")
+    reachable = set()
+    stack = ["engine_checks", "stress"]
+    while stack:
+        fn = stack.pop()
+        if fn in reachable or fn not in funcs or fn == "blood_test":
+            continue
+        reachable.add(fn)
+        body_code = "\n".join(line.split("#", 1)[0] for line in funcs[fn].splitlines())
+        for tok in re.findall(r"^\s*([A-Za-z_]\w*)\s*$", body_code, re.M):
+            if tok in funcs and tok != "blood_test":
+                stack.append(tok)
+    for fn, body in funcs.items():
+        if fn == "blood_test":
+            continue
+        body_code = "\n".join(line.split("#", 1)[0] for line in body.splitlines())
+        if re.search(r"\bblood_test\b", body_code) and fn not in reachable:
+            raise ValueError(f"uncalled blood_test in {fn}")
+    lanes = []
+    for fn in sorted(reachable):
+        body_code = "\n".join(line.split("#", 1)[0] for line in funcs[fn].splitlines())
+        if re.search(r"\bblood_test\b", body_code):
+            lanes.extend(parse_suite_body(funcs[fn]))
+    return lanes
 
 
 def strip_namespace(qualified_name, namespace):
@@ -214,15 +286,14 @@ def blood_catalog(root, lanes, *, report=None):
     declarations = {item["name"]: item for item in shown.get("items", [shown])}
     all_names = frozenset(names)
     matched_by_selector = {(): all_names}
-    for _, _, _, pos_groups, skip_tags, _ in lanes:
-        sel = selector_args(pos_groups, skip_tags)
-        if sel not in matched_by_selector:
-            res = subprocess.run(["blood", "test", "--list", "--json", *sel],
+    for _, _, _, selector, _ in lanes:
+        if selector not in matched_by_selector:
+            res = subprocess.run(["blood", "test", "--list", "--json", *selector],
                                  cwd=root, stdout=subprocess.PIPE, check=False)
             if res.returncode not in (0, 2) or not res.stdout:
                 res.check_returncode()
             tagged = json.loads(res.stdout)
-            matched_by_selector[sel] = frozenset(
+            matched_by_selector[selector] = frozenset(
                 c["name"] for c in (tagged.get("choices") or []) if c["name"] in all_names
             )
     entries = []
@@ -233,8 +304,8 @@ def blood_catalog(root, lanes, *, report=None):
         label = strip_namespace(c["name"], namespace)
         covered = frozenset(
             (lane_name, mode)
-            for lane_name, _, _, pos_groups, skip_tags, modes in lanes
-            if c["name"] in matched_by_selector[selector_args(pos_groups, skip_tags)]
+            for lane_name, _, _, selector, modes in lanes
+            if c["name"] in matched_by_selector[selector]
             for mode in modes
         )
         entries.append((label, covered, c["cases"]))
@@ -290,18 +361,18 @@ def preserve_blood_catalog(base_entries, cand_entries):
 def blood_floor(script):
     lanes = blood_lanes(script)
     if not any(name == "fuzz" and mt >= 1 and mc >= 10000 and "fuzz" in modes
-               for name, mt, mc, _, _, modes in lanes):
+               for name, mt, mc, _, modes in lanes):
         raise ValueError("Blood requires at least 10000 generated cases")
     for req_name, req_t, req_c, req_mode in (("vm", 13, 1, "vm"), ("native", 15, 1, "native"),
                                              ("bytes", 1, 256, "bytes")):
         if not any(name == req_name and mt >= req_t and mc >= req_c and req_mode in modes
-                   for name, mt, mc, _, _, modes in lanes):
+                   for name, mt, mc, _, modes in lanes):
             raise ValueError(f"Blood {req_name} floor reduced")
     required_sanitizers = {"guard", "asan", "tsan", "ubsan"}
     covered = {
         san for san in required_sanitizers
         if any(name == san and mt >= 13 and mc >= 1 and san in modes
-               for name, mt, mc, _, _, modes in lanes)
+               for name, mt, mc, _, modes in lanes)
     }
     if covered != required_sanitizers:
         raise ValueError(f"Blood stress sanitizer floor reduced: missing {sorted(required_sanitizers - covered)}")
@@ -360,7 +431,7 @@ def self_test():
     rejected(validate_blood_execution, sample_report(first=1))
     assert strip_namespace("pkg.storage.read.db.v2", "pkg.storage") == "read.db.v2"
     valid_verify = (
-        "blood_test faults 1 1 --engine native --tag faults\n"
+        "blood_test faults 1 1 --engine native --tag faults --timeout 120 --show-output\n"
         "blood_test vm 13 1 --engine vm --skip-tag live,native\n"
         "blood_test native 15 1 --engine native --skip-tag generated,simulation,faults\n"
         "blood_test bytes 1 256 --engine native --tag bytes --seeds 256\n"
@@ -370,10 +441,13 @@ def self_test():
         "blood_test fuzz 1 10000 --tag generated --fuzz 10000\n"
     )
     lanes = blood_floor(valid_verify)
-    assert selector_args((frozenset({"bytes"}),), frozenset({"live", "native"})) == (
-        "--tag", "bytes", "--skip-tag", "live,native",
-    )
-    blood_floor(valid_verify + "blood_test native 1 256 --engine native --tag extra --seeds 256\n")
+    assert lanes[0][3] == ("--tag", "faults")
+    blood_floor(valid_verify + "blood_test extra 1 256 --engine native --tag extra --seeds 256\n")
+    blood_floor(valid_verify + "blood_test native 15 1 --engine native --tag extra\n")
+    rejected(blood_floor, valid_verify + "blood_test native 1 256 --engine native --tag extra --seeds 256\n")
+    rejected(blood_floor, valid_verify + "blood_test fuzz 1 100 --tag generated --fuzz 100\n")
+    rejected(blood_floor, valid_verify + "blood_test faults 1 1 --engine native -k narrow\n")
+    rejected(blood_floor, "if [[ -n \"${FULL_FUZZ:-}\" ]]; then\n" + valid_verify + "fi\n")
     std_cov = frozenset({("vm", "vm"), ("native", "native"), ("guard", "guard"),
                          ("asan", "asan"), ("tsan", "tsan"), ("ubsan", "ubsan")})
     bytes_cov = std_cov | frozenset({("bytes", "bytes"), ("bytes", "native")})
@@ -445,8 +519,8 @@ def baseline(base):
     blood_changed = bool(git("diff", "--name-only", revision, "--", "*.blood"))
     base_lanes = blood_lanes(git("show", revision + ":tools/verify"))
     cand_lanes = blood_floor(Path("tools/verify").read_text())
-    lanes_changed = [(n, m, pg, sk) for n, _, _, pg, sk, m in base_lanes] != [
-        (n, m, pg, sk) for n, _, _, pg, sk, m in cand_lanes
+    lanes_changed = [(n, m, sel) for n, _, _, sel, m in base_lanes] != [
+        (n, m, sel) for n, _, _, sel, m in cand_lanes
     ]
     with tempfile.TemporaryDirectory() as tmp:
         archive = subprocess.check_output(["git", "archive", revision])
