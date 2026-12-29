@@ -76,7 +76,7 @@ ael.Flow("protected_branch_cases") {
 
 impl.Bind(ref.invariant("protected_scope")) {
     verified_by = [
-        impl.file("pkg/branches/retained_graph_tests.blood", purpose = "Reject substitution of any reader in an active comparison without releasing the original pins."),
+        impl.file("pkg/branches/comparison_reader_tests.blood", purpose = "Reject substitution of any reader in an active comparison without releasing the original pins."),
         impl.file("formal/BranchScope.lean", purpose = "Prove scoped lookup, immutable target checks and same-scope approval laws."),
         impl.file("formal/branch_scope.py", purpose = "Compare scoped observations and portable logical images in a bounded reference model with targeted faults.")
     ]
