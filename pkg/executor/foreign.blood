@@ -40,9 +40,11 @@ priv fn add_reference(mut e: transactions.Engine, s: Session, oid: u32, mut chil
     }
     let parent = read_schema(mut e, tx, owner, catalog.table_key(owner)?, 0)?
     let pos = column(child, rule.column, 0)?
-    let target = column(parent, rule.target, 0)?
+    let target = if rule.target.is_empty() {
+        for i in 0..parent.columns.len() { if parent.columns[i].primary { break i } } else { fail Diagnostic { code: "42830" } }
+    } else { column(parent, rule.target, 0)? }
     if !parent.columns[target].primary { fail Diagnostic { code: "42830" } }
-    if parent.columns[target].kind != child.columns[pos].kind || (rule.cascade && child.columns[pos].primary) {
+    if parent.columns[target].kind != child.columns[pos].kind || ((rule.update == "c" || rule.delete == "c") && child.columns[pos].primary) {
         fail Diagnostic { code: "0A000" }
     }
     let name = if rule.name.is_empty() { constraint_name(local_name(child.name), rule.column, "_fkey") } else { rule.name.clone() }
@@ -56,8 +58,8 @@ priv fn add_reference(mut e: transactions.Engine, s: Session, oid: u32, mut chil
         if field.required && not_null_name(local_name(child.name), field.name, mut used) == name { fail Diagnostic { code: "42710" } }
     }
     let fk = catalog.ForeignKey { oid, name, column: pos,
-        parent: owner, target: rule.target.clone(), deferrable: rule.deferrable, deferred: rule.deferred,
-        cascade: rule.cascade, restrict_delete: rule.restrict_delete }
+        parent: owner, target: parent.columns[target].name.clone(), deferrable: rule.deferrable, deferred: rule.deferred,
+        update: rule.update.clone(), delete: rule.delete.clone() }
     if existing {
         for row in records(mut e, tx, child, .All, .Heap)? {
             require_parent(mut e, tx, child.name, fk, child.columns[pos].kind, row.values[pos])?
@@ -114,7 +116,8 @@ priv fn parent_change(mut e: transactions.Engine, tx: u64, parent: catalog.Table
         let child = catalog.decode(bytes)?
         let .Some(fk) = child.reference else { continue }
         if fk.parent != parent.name { continue }
-        if fk.cascade && next is .Some(replacement) {
+        let action = if next.is_some() { fk.update } else { fk.delete }
+        if action == "c" || action == "n" || action == "d" {
             e.reference_lock(tx, entry.key, .TableRowExclusive)?
             let .Some(latest) = e.reference_value(tx, entry.key)? else { fail catalog.Error.Corrupt }
             let current = catalog.decode(latest)?
@@ -125,10 +128,20 @@ priv fn parent_change(mut e: transactions.Engine, tx: u64, parent: catalog.Table
                 let .Some(data) = locked(mut e, tx, key)? else { continue }
                 let prior = Record { id, values: catalog.decode_row(current, data)? }
                 if prior.values[fk.column] == value {
-                    let _ = replace_row(mut e, tx, current, indexes, object, prior, [(fk.column, replacement.clone())], mut refs)?
+                    if action == "c" && next.is_none() {
+                        if e.get(tx, catalog.referenced(current.name)?)?.is_some() { fail Diagnostic { code: "0A000" } }
+                        e.record_row(tx, logical_record(object, current, id, .Delete, prior.values, [])?.len())?
+                        e.stage(tx, .{ key, value: .None })?
+                        index_row(mut e, tx, current, indexes, prior, false, .None)?
+                    } else {
+                        let replacement = if action == "c" { next.clone() ?? fail catalog.Error.Corrupt }
+                            else if action == "d" { default_value(current.columns[fk.column])? } else { keys.Value.Null }
+                        if action == "d" && replacement == value { fail foreign_error(current.name, fk) }
+                        let _ = replace_row(mut e, tx, current, indexes, object, prior, [(fk.column, replacement)], mut refs)?
+                    }
                 }
             }
-        } else if fk.restrict_delete && next.is_none() {
+        } else if action == "r" {
             require_unreferenced(mut e, tx, child, fk, value, true)?
         } else if fk.deferrable && (refs.mode ?? fk.deferred) {
             refs.pending.push(.Parent { parent: parent.name.clone(), table: child.name.clone(), oid: fk.oid, value: value.clone() })

@@ -278,10 +278,10 @@ priv fn additional_assignments(table: catalog.Table, first: u64, extra: [(str, p
     changes
 }
 
-priv fn modify(mut e: transactions.Engine, tx: u64, table: catalog.Table, access: RowAccess, plan: Plan, predicate: Option<parser.Comparison>, excluded: bool,
+priv fn modify(mut e: transactions.Engine, tx: u64, now: u64, table: catalog.Table, access: RowAccess, plan: Plan, predicate: Option<parser.Comparison>, excluded: bool,
     assignment: Option<parser.Comparison>, extra: [(str, parser.Literal, i32, i32)], returning: [parser.ResultTarget], at: parser.Locations, origins: bool,
     mut params: Parameters, mut fetch: Fetch, mut command_started: bool, mut refs: References) -> Output
-    needs { Pglz } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    needs { Pglz, std.sys.Fs, commit.Events } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error, commit.Error, std.sys.IoError } {
     let filter = stored_filter(table, predicate, at, mut params)?
     let action = if assignment.is_some() { "update" } else { "delete" }
     let candidates = records(mut e, tx, table, if excluded { .Never } else { filter }, plan.path, .Constant, access, action)?
@@ -300,7 +300,7 @@ priv fn modify(mut e: transactions.Engine, tx: u64, table: catalog.Table, access
     let data: Vec<Record> = []
     let object = relation_identity(mut e, tx, table.name)?
     let count = 0u64
-    let parent_keys: Vec<keys.Value> = []
+    let parent_keys: Vec<(keys.Value, Option<keys.Value>)> = []
     let changes = additional_assignments(table, pos, extra, mut params)?
     if assignment.is_some() { changes.push((pos, value)) }
     let primary: Option<u64> = .None
@@ -314,6 +314,12 @@ priv fn modify(mut e: transactions.Engine, tx: u64, table: catalog.Table, access
             e.get(tx, catalog.referenced(table.name)?)?.is_some() { primary = .Some(index.index.column) }
     }
     for candidate in candidates {
+        if assignment is .Some(set) && set.value is .Default && (table.columns[pos].serial || !table.columns[pos].identity.is_empty()) {
+            let .Some(n) = e.next_serial(tx, now, catalog.relation_oid(table.name)?, catalog.serial_counter(object.oid), candidate.id)?
+                else { fail Diagnostic { code: "2200H" } }
+            changes[changes.len()-1] = (pos, .Int4(n))
+            if primary == .Some(pos) { replacement = .Some(.Int4(n)) }
+        }
         // Validate the projected tuple before attempting the physical update.
         for (field, cell) in changes { check_required(table, field, cell)? }
         let key = catalog.heap(table.name, candidate.id)?
@@ -322,7 +328,7 @@ priv fn modify(mut e: transactions.Engine, tx: u64, table: catalog.Table, access
         // Recheck the predicate against the latest locked row.
         if !accepts(filter, old.values) || !permits_row(access, old.values, action)? { continue }
         if primary is .Some(i) && replacement != .Some(old.values[i].clone()) {
-            parent_keys.push(old.values[i].clone())
+            parent_keys.push((old.values[i].clone(), replacement.clone()))
         }
         if assignment.is_none() {
             e.record_row(tx, logical_record(object, table, old.id, .Delete, old.values, [])?.len())?
@@ -336,8 +342,8 @@ priv fn modify(mut e: transactions.Engine, tx: u64, table: catalog.Table, access
         count += 1
     }
     // Parent actions must also follow the last row's unique checks.
-    for key in parent_keys {
-        parent_change(mut e, tx, table, key, replacement, mut refs)?
+    for (key, next) in parent_keys {
+        parent_change(mut e, tx, table, key, next, mut refs)?
     }
     if projection.width != 0 {
         return return_rows(mut fetch, table, if origins { object.oid } else { 0u32 }, move projection.sources, move data,
