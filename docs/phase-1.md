@@ -28,7 +28,7 @@ See the [acceptance criteria](../.ael/control.k) and [verification coverage](ver
 
 See [administrator commands, budget accounting, blocked approvals, row origins and storage usage](agent-work.md).
 
-[SQL DML v2](logical-meter.md#sql-dml-encoding-v2) measures supported row changes through Simple Query and extended execution, including retries and rollback.
+[SQL DML v2](logical-meter.md#sql-dml-encoding-v2) measures supported row changes through Simple Query and extended execution, including retries and rollback. [SQL budgets](logical-meter.md#sql-reservations-and-recovery) enforce row and byte limits on INSERT, UPDATE and DELETE for explicitly bound sessions. [Catalog and sequence charges](logical-meter.md#catalog-and-sequence-encoding-v2) cover CREATE TABLE, ADD COLUMN, CREATE INDEX, DROP INDEX and independent shared counter advances, including OID ranges. Local recovery restores each principal’s spent counters with the committed changes, including after a lost reply. The caller rebinds limits on reopen. Server authentication and policy management, renewal, failover, elapsed time and reviewed publication remain open.
 
 ## Core design decisions
 
@@ -94,7 +94,7 @@ zerolith branch create B/staging --from B
 
 Management retries use the database, authenticated principal and request ID to identify the operation. Database creation and imports use the local store, operator and request ID. Database IDs could overlap across tenants in the old format, so the database rejects that format and preserves the original files. Start the new format in an empty storage location.
 
-The current Blood implementation rejects a second branch named `staging` even under a different parent. Customer isolation is still at the [reference model verification stage](verification-map.md). Do not rely on it to separate customers until the implementation passes acceptance tests on a real system.
+The same leaf name is available under distinct parents, such as `A/staging` and `B/staging`. A duplicate under the same parent conflicts. Customer isolation still requires [end-to-end verification](verification-map.md) of access decisions. Do not rely on it to separate customers until the implementation passes acceptance tests on a real system.
 
 ## 2. Concurrent changes
 
