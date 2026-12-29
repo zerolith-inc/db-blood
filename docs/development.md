@@ -135,6 +135,7 @@ The release build checks every field against the Lean output.
 | `tools/verify branches` | [Branch KV](branch-kv.md) against eager copies, generated histories, process kills, compound faults, checkpoint reuse and damage. Also runs in `kv`. |
 | `tools/verify kv` | [Local store](verification-tools.md) — TLC-generated crash schedules, native trace validation, SimDisk replay, damaged logs and Lean revision lookup. Also runs in `blood`. |
 | `tools/verify quorum` | [Three WAL processes](quorum.md), TCP SQL failover, stale vote rejection, concurrent fork and HA disaster restore. Also runs in `blood`. |
+| `tools/verify acceptance` | Every [Phase 1 workflow](../.ael/phase1.k) on release processes. Fails while any workflow is absent, skipped or failing and lists each one in `target/evidence/phase1-acceptance.json`. Add `three-profiles` to require only durability and branching in `local`, `single_s3` and `ha_s3`. |
 | `tools/verify before [target]` | List AEL targets or inspect one operation (`branches::fork`) or invariant (`branch_cut`). Preserves the last execution report. |
 | `tools/verify inventory` | [Prerequisites and verification inventory](preflight.md) · Check all AEL assignments without running experiments |
 | `tools/verify compat` | [PostgreSQL comparison](compatibility-checks.md) on independent disposable clusters |

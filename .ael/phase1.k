@@ -171,6 +171,16 @@ ael.Flow("phase_one_acceptance") {
     preserves = [ref.invariant("evidence_integrity")]
 }
 
+impl.Bind(ref.component("evidence")) {
+    owns = [impl.glob("formal/phase1_acceptance.py")]
+}
+
+impl.Bind(ref.flow("phase_one_acceptance")) {
+    verified_by = [
+        impl.file("formal/phase1_acceptance.py", purpose = "Run local, single_s3 and ha_s3 release processes through crash, partition, disk loss and exact restore. Audit saved client histories against acknowledged commits and reported positions, reject damaged histories and fail the full run for every Phase 1 workflow that is absent, skipped or failing."),
+    ]
+}
+
 impl.Bind(ref.flow("retained_fork_recovery")) {
     verified_by = [
         impl.file("formal/postgres/direct_sql.jsonl", purpose = "Freeze SQL, rows, metadata, tags and transaction states for the initial fork, divergent edits and rolled back DDL."),
