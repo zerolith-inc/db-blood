@@ -191,6 +191,7 @@ impl.Bind(ref.invariant("branch_cut")) {
 
 impl.Bind(ref.invariant("reachable_history")) {
     verified_by = [
+        impl.file("pkg/branches/retained_graph_tests.blood", purpose = "Reject a missing live head or a skipped historical cut witnessed by SQL attribution or a receipt. Allow pruning before the window predecessor."),
         impl.file("pkg/branches/managed_tests.blood", purpose = "Check committed decisions and conflicts across a lost WAL response, checkpoint, TTL changes, pinned reads and name reuse."),
         impl.file("pkg/branches/comparison_tests.blood", purpose = "Pin the latest common base and both selected views across retirement and collection. Check independent readers and cleanup on failure."),
         impl.file("formal/ExpiryFloor.tla", purpose = "Remember crossed deadlines across crashes and backwards clock adjustments without publishing an edit."),

@@ -29,6 +29,8 @@ See the [acceptance criteria](../.ael/control.k) and [verification coverage](ver
 
 See [administrator commands, budget accounting, blocked approvals, row origins and storage usage](agent-work.md).
 
+[SQL DML v2](logical-meter.md#sql-dml-encoding-v2) measures supported row changes through Simple Query and extended execution, including retries and rollback.
+
 ## Core design decisions
 
 | Decision | Proposed approach | What it means for users |
