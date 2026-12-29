@@ -1,0 +1,123 @@
+namespace executor
+
+// Bound catalog scalars contain input slots and converted literals. CASE
+// and IN pass the value of their shared operand to the comparison nodes.
+priv fn catalog_eval(data: CatalogData, columns: [CatalogColumn], row: [Option<str>], expr: Scalar,
+    subject: Option<str> = .None) -> Option<str> fails { NotFound, Diagnostic } {
+    let args = expr.args
+    match expr.op {
+        .Literal => expr.value.clone(),
+        .Input(pos) => row[pos].clone(),
+        .Subject => subject.clone(),
+        .Unavailable => fail NotFound {},
+        .Collate => catalog_eval(data, columns, row, args[0], subject)?,
+        .Convert => {
+            let value = catalog_eval(data, columns, row, args[0], subject)?
+            let .Some(raw) = value else { return .None }
+            let source = args[0].field.oid
+            let oid = expr.field.oid
+            // Object aliases are OIDs until converted to text or sent to
+            // the client. A function taking an oid must see the identity.
+            if catalog_oid_alias(oid) { return catalog_value(source, value, 26, expr.position)? }
+            if oid == 25 && source == 2205 { return .Some(data.names.get_cloned(raw) ?? raw.clone()) }
+            if oid == 25 && source == 16 { return .Some(if raw == "t" { "true" } else { "false" }) }
+            catalog_value(source, value, oid, expr.position)?
+        },
+        .Compare(name) => {
+            let left = catalog_eval(data, columns, row, args[0], subject)?
+            let right = catalog_eval(data, columns, row, args[1], subject)?
+            catalog_test(left, right, name)?
+        },
+        .IsNull(negated) => .Some(pg_bool(catalog_eval(data, columns, row, args[0])?.is_none() != negated)),
+        .Not => {
+            let .Some(value) = catalog_eval(data, columns, row, args[0])? else { return .None }
+            .Some(pg_bool(value == "f"))
+        },
+        .And => {
+            let value: Option<str> = .Some("t")
+            for arg in args {
+                let current = catalog_eval(data, columns, row, arg)?
+                if current == .Some("f") { return .Some("f") }
+                if current.is_none() { value = .None }
+            }
+            value
+        },
+        .In(negated, grouped) => {
+            let left = catalog_eval(data, columns, row, args[0])?
+            let unknown = false
+            // A scalar-array comparison materializes the whole array,
+            // including scalar subqueries, before looking for a match.
+            let start = grouped + 1
+            if grouped != 0 {
+                let converted = catalog_eval(data, columns, row, args[1].args[0], left)?
+                let items: Vec<Option<str>> = []
+                for i in 1..start { items.push(catalog_eval(data, columns, row, args[i].args[1])?) }
+                for item in items {
+                    let comparison = catalog_test(converted, item, "=")?
+                    if comparison == .Some("t") { return .Some(pg_bool(!negated)) }
+                    if comparison.is_none() { unknown = true }
+                }
+            }
+            for i in start..args.len() {
+                let comparison = catalog_eval(data, columns, row, args[i], left)?
+                if comparison == .Some("t") { return .Some(pg_bool(!negated)) }
+                if comparison.is_none() { unknown = true }
+            }
+            if unknown { .None } else { .Some(pg_bool(negated)) }
+        },
+        .Case(simple) => {
+            let operand: Option<str> = if simple { catalog_eval(data, columns, row, args[0])? } else { .None }
+            let i = if simple { 1u64 } else { 0u64 }
+            while i + 1 < args.len() {
+                if catalog_eval(data, columns, row, args[i], operand)? == .Some("t") {
+                    return catalog_eval(data, columns, row, args[i+1])?
+                }
+                i += 2
+            }
+            catalog_eval(data, columns, row, args[i])?
+        },
+        .Subquery(query, _) => {
+            let output = catalog_nested(data, query, columns, row)?
+            if output.rows.len() > 1 { fail Diagnostic { code: "21000" } }
+            if output.rows.is_empty() { .None } else { output.rows[0][0].clone() }
+        },
+        .Partition => {
+            let .Some(id) = catalog_eval(data, columns, row, args[0])? else { return .None }
+            // The bound ancestor call contributes no rows on these tables.
+            catalog_eval(data, columns, row, args[1])?
+            for i in 2..args.len() {
+                if catalog_eval(data, columns, row, args[i])? is .Some(item) && item == id { return .Some("t") }
+            }
+            .Some("f")
+        },
+        .Call(name) => {
+            // format_type accepts a NULL typmod. The definition functions
+            // are strict in every argument, including display options.
+            let inputs: Vec<Option<str>> = []
+            for arg in args {
+                let value = catalog_eval(data, columns, row, arg)?
+                if name != "format_type" && value.is_none() { return .None }
+                inputs.push(move value)
+            }
+            let .Some(id) = inputs[0] else { return .None }
+            let output = match name {
+                "format_type" => match id {
+                    "20" => "bigint", "25" => "text", _ => fail NotFound {},
+                },
+                "pg_get_constraintdef" => data.constraint_defs.get_cloned(id) ?? fail NotFound {},
+                "pg_get_indexdef" => {
+                    let .Some(index) = data.index_defs.get_cloned(id) else { return .None }
+                    if inputs.len() == 3 {
+                        if inputs[1] == .Some("1") { return .Some(index.field.clone()) }
+                        if inputs[1] != .Some("0") { return .Some("") }
+                    }
+                    let schema = if inputs.len() == 3 && inputs[2] == .Some("t") { "" } else { "public." }
+                    let unique = if index.unique { "UNIQUE " } else { "" }
+                    "CREATE ${unique}INDEX ${index.name} ON $schema${index.owner} USING btree (${index.field})"
+                },
+                _ => fail NotFound {},
+            }
+            .Some(output)
+        },
+    }
+}

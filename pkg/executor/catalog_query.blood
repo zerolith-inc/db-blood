@@ -1,0 +1,377 @@
+namespace executor
+
+priv struct CatalogColumn { alias: str = "", field: Field, level: u64 = 0 }
+priv struct CatalogRows {
+    columns: Vec<CatalogColumn> = [],
+    rows: Vec<Vec<Option<str>>> = [],
+    bindings: Vec<Scalar> = [],
+    sort: Vec<CatalogSort> = [],
+}
+
+priv fn attribute(node: std.json.Value, key: str) -> str fails { NotFound } {
+    node.get(key)?.as_str() ?? fail NotFound {}
+}
+
+priv fn catalog_name(names: std.json.Value) -> str fails { NotFound } {
+    if names.len() == 2 {
+        if attribute(names.at(0)?.get("String")?, "sval")? != "pg_catalog" { fail NotFound {} }
+    } else if names.len() != 1 { fail NotFound {} }
+    attribute(names.at(names.len()-1)?.get("String")?, "sval")?
+}
+
+priv fn catalog_relation(node: std.json.Value) -> (str, str) fails { NotFound } {
+    let var = node.get("RangeVar")?
+    parser.value_fields(var, ["schemaname", "relname", "alias", "inh", "relpersistence", "location"])?
+    if attribute(var, "schemaname")? != "pg_catalog" { fail NotFound {} }
+    let name = attribute(var, "relname")?
+    let alias = name.clone()
+    if (try var.get("alias")) is .Ok(spec) {
+        parser.value_fields(spec, ["aliasname"])?
+        alias = attribute(spec, "aliasname")?
+    }
+    (name, alias)
+}
+
+priv fn catalog_range(data: CatalogData, node: std.json.Value, mut aliases: Set<str>) -> CatalogRows fails { NotFound, Diagnostic } {
+    if (try node.get("JoinExpr")) is .Ok(join) {
+        parser.value_fields(join, ["jointype", "larg", "rarg", "quals"])?
+        let kind = attribute(join, "jointype")?
+        if kind != "JOIN_LEFT" && kind != "JOIN_INNER" { fail NotFound {} }
+        let left = catalog_range(data, join.get("larg")?, mut aliases)?
+        let right = catalog_range(data, join.get("rarg")?, mut aliases)?
+        return catalog_join(data, left, right, .Some(join.get("quals")?), kind == "JOIN_LEFT")?
+    }
+    let (name, alias) = catalog_relation(node)?
+    if !aliases.insert(alias.clone()) { fail Diagnostic { code: "42712" } }
+    let output = CatalogRows { rows: catalog_rows(data, name) }
+    for field in catalog_fields(name)? { output.columns.push(.{ alias: alias.clone(), field: field.clone() }) }
+    output
+}
+
+priv fn catalog_join(data: CatalogData, left: CatalogRows, right: CatalogRows, on: Option<std.json.Value>,
+    outer: bool) -> CatalogRows fails { NotFound, Diagnostic } {
+    let result = CatalogRows { columns: left.columns.clone() }
+    for col in right.columns { result.columns.push(col.clone()) }
+    let predicate: Option<Scalar> = .None
+    if on is .Some(expr) { predicate = .Some(catalog_truth(catalog_expr(data, result.columns, expr)?)?) }
+    // Bound materialized intermediates before building a Cartesian product.
+    if !left.rows.is_empty() && right.rows.len() > 100000 / left.rows.len() { fail Diagnostic { code: "54000" } }
+    for a in left.rows {
+        let matched = false
+        for b in right.rows {
+            let row = a.clone()
+            for x in b { row.push(x.clone()) }
+            if predicate is .Some(expr) && catalog_eval(data, result.columns, row, expr)? != .Some("t") { continue }
+            result.rows.push(move row)
+            matched = true
+        }
+        if outer && !matched {
+            let row = a.clone()
+            for _ in right.columns { row.push(.None) }
+            result.rows.push(move row)
+        }
+    }
+    result
+}
+
+// Only move total operations on available slots. A later range can be
+// empty, so a cast, pattern or function must not fail on a partial row.
+// Scalar subqueries also need the complete outer scope.
+priv fn catalog_ready(expr: Scalar, width: u64) -> bool {
+    match expr.op {
+        .Input(pos) => return pos < width,
+        .Literal | .Subject => return true,
+        .Compare(name) => { if name != "=" && name != "<>" && name != ">" { return false } },
+        .IsNull(_) | .Not | .And | .In(_, _) | .Case(_) => {},
+        _ => return false,
+    }
+    for arg in expr.args { if !catalog_ready(arg, width) { return false } }
+    true
+}
+
+// Only split top-level WHERE conjunctions. Each range has already applied
+// its ON condition and extended unmatched LEFT JOIN rows with NULLs.
+priv fn catalog_prune(data: CatalogData, mut input: CatalogRows, mut pending: Scalar)
+    fails { NotFound, Diagnostic } {
+    let ready = Scalar { field: pending.field.clone(), op: .And }
+    let terms = std.mem.replace(mut pending.args, [])
+    for term in move terms {
+        if catalog_ready(term, input.columns.len()) { ready.args.push(move term) }
+        else { pending.args.push(move term) }
+    }
+    if ready.args.is_empty() { return }
+    let rows = std.mem.replace(mut input.rows, [])
+    for row in move rows {
+        if catalog_eval(data, input.columns, row, ready)? == .Some("t") { input.rows.push(move row) }
+    }
+}
+
+priv fn catalog_project(data: CatalogData, move input: CatalogRows, query: std.json.Value,
+    bind_only: bool, rest: [CatalogRows] = []) -> CatalogRows
+    fails { NotFound, Diagnostic } {
+    // Bind against every source before filtering even an empty prefix.
+    let columns = input.columns.clone()
+    for source in rest {
+        for col in source.columns { columns.push(col.clone()) }
+    }
+    let targets = query.get("targetList")?
+    if targets.len() > 1664 { fail Diagnostic { code: "54011" } }
+    let output = CatalogRows {}
+    let values: Vec<Scalar> = []
+    for i in 0..targets.len() {
+        let item = targets.at(i)?.get("ResTarget")?
+        parser.value_fields(item, ["val", "name", "location"])?
+        let expr = item.get("val")?
+        let bound = catalog_expr(data, columns, expr)?
+        let field = bound.field.clone()
+        field.oid = catalog_output_type(field.oid)
+        if (try item.get("name")) is .Ok(alias) { field.name = alias.as_str() ?? fail NotFound {} }
+        else if field.name == "?column?" {
+            let source = expr
+            while (try source.get("CollateClause")) is .Ok(node) { source = node.get("arg")? }
+            if (try source.get("TypeCast")) is .Ok(cast) { field.name = catalog_name(cast.get("typeName")?.get("names")?)? }
+        }
+        output.columns.push(.{ field })
+        values.push(move bound)
+    }
+    let filters = Scalar { field: .{ name: "?column?", oid: 16 }, op: .And }
+    if (try query.get("whereClause")) is .Ok(expr) {
+        let predicate = catalog_truth(catalog_expr(data, columns, expr)?)?
+        if predicate.op is .And { filters = move predicate }
+        else { filters.args.push(move predicate) }
+    }
+    let sort: Vec<CatalogSort> = []
+    if (try query.get("sortClause")) is .Ok(terms) {
+        sort = catalog_sort(data, columns, output.columns, mut values, terms)?
+    }
+    // Scalar subqueries bind with an empty outer input. Retain all
+    // expressions which can refer to outer variables, including sort keys
+    // that are not already represented by the target list.
+    if bind_only {
+        output.bindings = move values
+        output.bindings.push(move filters)
+        output.sort = move sort
+        return output
+    }
+    for source in rest {
+        catalog_prune(data, mut input, mut filters)?
+        input = catalog_join(data, input, source, .None, false)?
+    }
+    let order: Vec<Tuple> = []
+    for row in input.rows {
+        if !filters.args.is_empty() && catalog_eval(data, input.columns, row, filters)? != .Some("t") { continue }
+        let projected: Vec<Option<str>> = []
+        for expr in values { projected.push(catalog_eval(data, input.columns, row, expr)?) }
+        if !sort.is_empty() {
+            let key = catalog_sort_key(projected, sort)?
+            projected.truncate(output.columns.len())
+            order.push(.{ key, index: output.rows.len() })
+        }
+        output.rows.push(move projected)
+    }
+    // An empty set-operation arm still needs its uncoerced literals and
+    // source locations until the parent resolves the common output type.
+    if output.rows.is_empty() { output.bindings = move values }
+    if !order.is_empty() {
+        order.sort_by { a, b => a.key.cmp(b.key) }
+        let rows = std.mem.replace(mut output.rows, [])
+        for pair in order { output.rows.push(std.mem.replace(mut rows[pair.index], [])) }
+    }
+    output
+}
+
+// Range identity includes aliases and join structure but excludes parser
+// offsets. Targets and predicates are compared as bound expressions.
+priv fn catalog_same_syntax(a: std.json.Value, b: std.json.Value) -> bool {
+    if a == b { return true }
+    if a.len() != b.len() { return false }
+    if a is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            let key = keys.get(i)
+            if key == "location" { continue }
+            let .Ok(left) = try a.get(key) else { return false }
+            let .Ok(right) = try b.get(key) else { return false }
+            if !catalog_same_syntax(left, right) { return false }
+        }
+        return true
+    }
+    if a.len() == 0 { return false }
+    for i in 0..a.len() {
+        let .Ok(left) = try a.at(i) else { return false }
+        let .Ok(right) = try b.at(i) else { return false }
+        if !catalog_same_syntax(left, right) { return false }
+    }
+    true
+}
+
+priv fn catalog_same_subquery(a: std.json.Value, b: std.json.Value) -> bool {
+    for key in ["fromClause", "larg", "rarg"] {
+        let left = try a.get(key)
+        let right = try b.get(key)
+        if left is .Ok(x) {
+            let .Ok(y) = right else { return false }
+            if !catalog_same_syntax(x, y) { return false }
+        } else if right is .Ok(_) { return false }
+    }
+    true
+}
+
+// Compare bound expressions, ignoring source positions and output labels.
+// Input slots distinguish aliases of the same relation in a self join.
+priv fn catalog_same(a: Scalar, b: Scalar) -> bool {
+    if a.field.oid != b.field.oid || a.level != b.level || a.value != b.value || a.args.len() != b.args.len() { return false }
+    if a.op is .Subquery(left, left_sort) {
+        let .Subquery(right, right_sort) = b.op else { return false }
+        if left_sort != right_sort || a.field.name != b.field.name || !catalog_same_subquery(left, right) { return false }
+    } else if a.op != b.op { return false }
+    for i in 0..a.args.len() { if !catalog_same(a.args[i], b.args[i]) { return false } }
+    true
+}
+
+priv fn catalog_sort_position(expr: std.json.Value, output: [CatalogColumn], values: [Scalar])
+    -> Option<u64> fails { NotFound, Diagnostic } {
+    if (try expr.get("A_Const")) is .Ok(n) {
+        let position = parser.value_location(n)
+        let .Ok(number) = try n.get("ival") else { fail Diagnostic { code: "42601", position } }
+        let pos = if number.len() == 0 { 0i64 } else { number.get("ival")?.as_i64() ?? fail NotFound {} }
+        if pos < 1 || pos.to_u64() > output.len { fail Diagnostic { code: "42P10", position } }
+        return .Some(pos.to_u64()-1)
+    }
+    let .Ok(col) = try expr.get("ColumnRef") else { return .None }
+    let names = col.get("fields")?
+    if names.len() != 1 { return .None }
+    let name = attribute(names.at(0)?.get("String")?, "sval")?
+    let found: Option<u64> = .None
+    for i in 0..output.len {
+        if output[i].field.name != name { continue }
+        if found is .Some(previous) {
+            if !catalog_same(values[previous], values[i]) { fail Diagnostic { code: "42702", position: parser.value_location(col) } }
+        } else { found = .Some(i) }
+    }
+    found
+}
+
+// The same target slots and key descriptors drive execution and subquery
+// equality. Append hidden expressions after the visible output slots.
+@derive(Copy, Eq)
+priv struct CatalogSort { slot: u64, column: keys.Column }
+
+priv fn catalog_sort_slot(data: CatalogData, input: [CatalogColumn], output: [CatalogColumn],
+    mut values: Vec<Scalar>, expr: std.json.Value) -> u64 fails { NotFound, Diagnostic } {
+    if catalog_sort_position(expr, output, values)? is .Some(pos) { return pos }
+    let bound = catalog_expr(data, input, expr)?
+    for i in 0..values.len() { if catalog_same(values[i], bound) { return i } }
+    values.push(move bound)
+    values.len() - 1
+}
+
+priv fn catalog_sort(data: CatalogData, input: [CatalogColumn], output: [CatalogColumn], mut values: Vec<Scalar>,
+    terms: std.json.Value) -> Vec<CatalogSort> fails { NotFound, Diagnostic } {
+    let sort: Vec<CatalogSort> = []
+    for i in 0..terms.len() {
+        let term = terms.at(i)?.get("SortBy")?
+        let expr = term.get("node")?
+        let dir = attribute(term, "sortby_dir")?
+        if dir != "SORTBY_ASC" && dir != "SORTBY_DESC" && dir != "SORTBY_DEFAULT" { fail NotFound {} }
+        if attribute(term, "sortby_nulls")? != "SORTBY_NULLS_DEFAULT" { fail NotFound {} }
+        let slot = catalog_sort_slot(data, input, output, mut values, expr)?
+        let repeated = for key in sort { if key.slot == slot { break true } } else { false }
+        if repeated { continue }
+        let oid = values[slot].field.oid
+        let numeric = catalog_integer(oid) || oid == 26
+        sort.push(.{ slot, column: .{ kind: if numeric { .Bigint } else { .TextC }, desc: dir == "SORTBY_DESC" } })
+    }
+    sort
+}
+
+priv fn catalog_sort_key(projected: [Option<str>], sort: [CatalogSort]) -> Vec<u8> fails { NotFound } {
+    let columns: Vec<keys.Column> = []
+    let parts: Vec<keys.Value> = []
+    for term in sort {
+        let value = projected[term.slot]
+        columns.push(term.column)
+        if value is .Some(text) {
+            if term.column.kind is .Bigint { parts.push(.Bigint(std.num.parse_i64(text) ?? fail NotFound {})) }
+            else { parts.push(.Text(text.clone())) }
+        } else { parts.push(.Null) }
+    }
+    let .Ok(bytes) = try keys.encode(columns, parts) else { fail NotFound {} }
+    bytes
+}
+
+// Only empty UNION is executable in the catalog subset. Resolve each
+// binary node separately, so an inner pair of unknowns becomes text.
+priv fn catalog_union(data: CatalogData, query: std.json.Value, move left: CatalogRows, move right: CatalogRows)
+    -> CatalogRows fails { NotFound, Diagnostic } {
+    if !left.rows.is_empty() || !right.rows.is_empty() { fail NotFound {} }
+    if left.columns.len() != right.columns.len() {
+        fail Diagnostic { code: "42601", position: right.bindings[0].position }
+    }
+    let output = CatalogRows {}
+    for i in 0..left.columns.len() {
+        let a = left.bindings[i]
+        let b = right.bindings[i]
+        let common = catalog_common(a.field.oid, b.field.oid) ?? fail Diagnostic { code: "42804", position: b.position }
+        let oid = catalog_output_type(common)
+        if a.field.oid == 705 { catalog_coerce(a.clone(), oid)? }
+        if b.field.oid == 705 { catalog_coerce(b.clone(), oid)? }
+        let field = Field { name: left.columns[i].field.name.clone(), oid }
+        output.columns.push(.{ field: field.clone() })
+        output.bindings.push(.{ field, position: a.position, op: .Input(i) })
+    }
+    if (try query.get("sortClause")) is .Ok(terms) {
+        output.sort = catalog_sort(data, output.columns, output.columns, mut output.bindings, terms)?
+        if output.bindings.len() > output.columns.len() { fail NotFound {} }
+    }
+    // Both arms can refer to a containing query.
+    for arg in move left.bindings { output.bindings.push(move arg) }
+    for arg in move right.bindings { output.bindings.push(move arg) }
+    output
+}
+
+priv fn catalog_select(data: CatalogData, query: std.json.Value, outer: [CatalogColumn], row: [Option<str>])
+    -> CatalogRows fails { NotFound, Diagnostic } {
+    if attribute(query, "op")? == "SETOP_UNION" {
+        parser.value_fields(query, ["op", "limitOption", "larg", "rarg", "sortClause"])?
+        let left = catalog_select(data, query.get("larg")?, outer, row)?
+        let right = catalog_select(data, query.get("rarg")?, outer, row)?
+        return catalog_union(data, query, move left, move right)?
+    }
+    parser.value_fields(query, ["targetList", "fromClause", "whereClause", "sortClause", "limitOption", "op"])?
+    if attribute(query, "op")? != "SETOP_NONE" { fail NotFound {} }
+    let from = query.get("fromClause")?
+    // JOIN children and comma-separated items share this SELECT namespace.
+    let aliases: Set<str> = Set.new()
+    let input = catalog_range(data, from.at(0)?, mut aliases)?
+    let rest: Vec<CatalogRows> = []
+    for i in 1..from.len() { rest.push(catalog_range(data, from.at(i)?, mut aliases)?) }
+    if !outer.is_empty() {
+        let scope = CatalogRows { columns: outer.to_vec() }
+        if !row.is_empty() { scope.rows.push(row.to_vec()) }
+        rest.push(move scope)
+    }
+    catalog_project(data, move input, query, !outer.is_empty() && row.is_empty(), rest)?
+}
+
+priv fn catalog_query(mut e: transactions.Engine, tx: u64, query: std.json.Value) -> Output
+    fails { transactions.Error, branches.Error, catalog.Error, Diagnostic } {
+    let data = catalog_snapshot(mut e, tx)?
+    let output = try { catalog_select(data, query, [], [])? } catch {
+        NotFound {} => fail Diagnostic { code: "0A000" },
+        _ => ?,
+    }
+    let fields: Vec<Field> = []
+    for col in output.columns {
+        match col.field.oid {
+            16 | 18 | 19 | 20 | 21 | 23 | 25 | 26 | 2205 => fields.push(col.field.clone()),
+            _ => fail Diagnostic { code: "0A000" },
+        }
+    }
+    for i in 0..fields.len() {
+        if fields[i].oid != 2205 { continue }
+        for row in mut output.rows {
+            if row[i] is .Some(id) && data.names.get_cloned(id) is .Some(name) { row[i] = .Some(name) }
+        }
+    }
+    .Rows { tag: "SELECT ${output.rows.len()}", fields, rows: move output.rows, path: .Heap }
+}

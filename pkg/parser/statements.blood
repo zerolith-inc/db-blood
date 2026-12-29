@@ -26,9 +26,10 @@ pub enum Statement {
     Add { table: str, column: Column }
     Insert { table: str, rows: Vec<Vec<Literal>>, returning: Vec<ResultTarget> = [] }
     Update { table: str, column: str, value: Literal, predicate: Option<Equality> }
-    Delete { table: str, predicate: Option<Equality> }
-    Select { table: str, predicate: Option<Equality>, order: Option<str>, targets: Vec<ResultTarget> = [.Star] }
+    Delete { table: str, predicate: Option<Equality>, returning: Vec<ResultTarget> = [] }
+    Select { table: str, predicate: Option<Equality>, order: Option<str>, targets: Vec<ResultTarget> = [.Star], count: bool = false }
     ObjectIds(Vec<ObjectRef>)
+    Catalog(std.json.Value)
     SetApplicationName { value: Option<str>, local: bool }
     Begin
     Commit
@@ -177,20 +178,54 @@ priv fn statement(node: std.json.DocNode, mut at: Locations) -> Statement fails 
         if kind == "TRANS_STMT_ROLLBACK" { return .Rollback }
         fail NotFound {}
     }
-    if node.get("SelectStmt") is .Some(query) { return select_rows(query, mut at)? }
+    if node.get("SelectStmt") is .Some(query) {
+        if (try catalog_source(query)) is .Ok(_) { return .Catalog(query.to_value()) }
+        return select_rows(query, mut at)?
+    }
     if node.get("InsertStmt") is .Some(insert) { return insert_rows(insert, mut at)? }
     if node.get("DeleteStmt") is .Some(del) {
-        fields(del, ["relation", "whereClause"])?
-        return .Delete { table: relation(child(del, "relation")?, mut at)?, predicate: predicate(del, mut at)? }
+        fields(del, ["relation", "whereClause", "returningClause"])?
+        let filter = predicate(del, mut at)?
+        let returning = returning_targets(del)?
+        if filter.is_none() && !returning.is_empty() { fail NotFound {} }
+        return .Delete { table: relation(child(del, "relation")?, mut at)?, predicate: filter, returning }
     }
     if node.get("UpdateStmt") is .Some(update) {
         fields(update, ["relation", "targetList", "whereClause"])?
         let target = child(one(child(update, "targetList")?)?, "ResTarget")?
         fields(target, ["name", "val", "location"])?
         at.target = location(target)
-        at.assignment = location(child(child(target, "val")?, "A_Const")?)
+        let (value, offset) = operand(child(target, "val")?)?
+        at.assignment = offset
         return .Update { table: relation(child(update, "relation")?, mut at)?, column: text(target, "name")?,
-            value: literal(child(target, "val")?)?, predicate: predicate(update, mut at)? }
+            value, predicate: predicate(update, mut at)? }
     }
     ddl(node, mut at)?
+}
+
+// Keep the parsed expression tree for qualified catalog scans. The executor
+// binds every range variable against its virtual relation schemas.
+priv fn catalog_source(query: std.json.DocNode) fails { NotFound } {
+    if query.get("larg") is .Some(left) { return catalog_source(left)? }
+    let source = child(query, "fromClause")?.at(0) ?? fail NotFound {}
+    while source.get("JoinExpr") is .Some(join) { source = child(join, "larg")? }
+    if text(child(source, "RangeVar")?, "schemaname")? != "pg_catalog" { fail NotFound {} }
+}
+
+// Catalog expressions outlive the borrowed parser document.
+pub fn value_location(node: std.json.Value) -> i32 {
+    let .Ok(value) = try node.get("location") else { return 0 }
+    let .Some(n) = value.as_u64() else { return 0 }
+    if n >= 2147483647 { return 0 }
+    n.to_i32() + 1
+}
+
+pub fn value_fields(node: std.json.Value, allowed: [str]) fails { NotFound } {
+    let .Object { keys, .. } = node else { fail NotFound {} }
+    for i in 0..keys.len() {
+        let known = for key in allowed {
+            if key == keys.get(i) { break true }
+        } else { false }
+        if !known { fail NotFound {} }
+    }
 }

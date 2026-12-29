@@ -83,12 +83,39 @@ priv fn resolve_values(table: catalog.Table, rows: Vec<Vec<parser.Literal>>, at:
     .Some(batch)
 }
 
+// Simple Query resolves its own targets. A portal already expanded stars
+// against its Bind descriptor, even if ADD COLUMN has since extended rows.
+priv fn returning_projection(table: catalog.Table, targets: [parser.ResultTarget], fetch: Fetch)
+    -> Projection fails { Diagnostic } {
+    if fetch.bound_returning is .Some(projection) { return projection.clone() }
+    result_sources(table, targets)?
+}
+
+priv fn buffer_returning(mut data: Vec<Record>, move record: Record, sources: [u64])
+    fails { Diagnostic, catalog.Error } {
+    if sources.is_empty() { return }
+    // Form each output tuple after its row and index checks.
+    if sources.len() > 1664 { fail Diagnostic { code: "54011" } }
+    check_returning_tuple(record.values, sources)?
+    data.push(move record)
+}
+
+// Publish no prefix on a wait or error. Resume only the output once every
+// heap and index write has been staged successfully.
+priv fn return_rows(mut fetch: Fetch, table: catalog.Table, oid: u32, move sources: Vec<u64>,
+    move data: Vec<Record>, move command: str) -> Output fails { Diagnostic, catalog.Error } {
+    let fields = row_fields(table, oid, sources)
+    fetch = .{ limit: fetch.limit, formats: std.mem.replace(mut fetch.formats, []),
+        sources: move sources, command: move command, data: move data }
+    take_rows(mut fetch, fields)?
+}
+
 priv fn insert_rows(mut e: transactions.Engine, tx: u64, table: catalog.Table, indexes: [WriteIndex], rows: Vec<Vec<parser.Literal>>,
     returning: [parser.ResultTarget], at: parser.Locations, origins: bool, mut params: Parameters,
     mut fetch: Fetch, mut command_started: bool) -> Output
     needs { Pglz } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
     let values = resolve_values(table, rows, at, mut params)?
-    let projection = result_sources(table, returning)?
+    let projection = returning_projection(table, returning, fetch)?
     let .Some(batch) = move values else { fail Diagnostic { code: "22003" } }
     command_started = true
     if projection.width > std.i16.MAX.to_u64() { fail Diagnostic { code: "XX000" } }
@@ -107,24 +134,13 @@ priv fn insert_rows(mut e: transactions.Engine, tx: u64, table: catalog.Table, i
         e.stage(tx, .{ key, value: .Some(catalog.encode_row(table, values)?) })?
         let record = Record { id, values: move values }
         index_row(mut e, tx, table, indexes, record, true, .None)?
-        if !sources.is_empty() {
-            // Form the first output tuple after its row and index checks.
-            if sources.len() > 1664 { fail Diagnostic { code: "54011" } }
-            check_returning_tuple(record.values, sources)?
-            data.push(move record)
-        }
+        buffer_returning(mut data, move record, sources)?
     }
     if sources.is_empty() { return .Command("INSERT 0 ${count}") }
-    // Publish no prefix on a wait or error. Resume only the output once
-    // every heap and index write has been staged successfully.
-    let oid = if origins { object.oid } else { 0u32 }
-    let fields = row_fields(table, oid, sources)
-    fetch = .{ limit: fetch.limit, formats: std.mem.replace(mut fetch.formats, []),
-        sources: move sources, returning: true, data: move data }
-    take_rows(mut fetch, fields)?
+    return_rows(mut fetch, table, if origins { object.oid } else { 0u32 }, move sources, move data, "INSERT 0")?
 }
 
-priv fn resolve_assignment(table: catalog.Table, assignment: Option<parser.Equality>, at: parser.Locations)
+priv fn resolve_assignment(table: catalog.Table, assignment: Option<parser.Equality>, at: parser.Locations, mut params: Parameters)
     -> Option<(u64, keys.Value)> fails { Diagnostic } {
     let pos = 0u64
     let value = keys.Value.Null
@@ -134,17 +150,22 @@ priv fn resolve_assignment(table: catalog.Table, assignment: Option<parser.Equal
         numeric_input(set.value, at.assignment)?
         let kind = table.columns[pos].kind
         if kind is .Bigint && set.value is .WideInteger(_) { return .None }
-        value = convert(kind, set.value, at.assignment)?
+        value = if set.value is .Parameter(n) { resolve_parameter(mut params, n, kind, at.assignment, 0)? }
+            else { convert(kind, set.value, at.assignment)? }
     }
     .Some((pos, value))
 }
 
 priv fn modify(mut e: transactions.Engine, tx: u64, table: catalog.Table, plan: Plan, predicate: Option<parser.Equality>,
-    assignment: Option<parser.Equality>, at: parser.Locations, mut params: Parameters, mut command_started: bool) -> Output
+    assignment: Option<parser.Equality>, returning: [parser.ResultTarget], at: parser.Locations, origins: bool,
+    mut params: Parameters, mut fetch: Fetch, mut command_started: bool) -> Output
     needs { Pglz } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
     let candidates = records(mut e, tx, table, stored_filter(table, predicate, at, mut params)?, plan.path)?
-    let .Some((pos, value)) = resolve_assignment(table, assignment, at)? else { fail Diagnostic { code: "22003" } }
+    let .Some((pos, value)) = resolve_assignment(table, assignment, at, mut params)? else { fail Diagnostic { code: "22003" } }
+    let projection = returning_projection(table, returning, fetch)?
     command_started = true
+    if projection.width > std.i16.MAX.to_u64() { fail Diagnostic { code: "XX000" } }
+    let data: Vec<Record> = []
     let object = relation_identity(mut e, tx, table.name)?
     let count = 0u64
     for candidate in candidates {
@@ -164,6 +185,7 @@ priv fn modify(mut e: transactions.Engine, tx: u64, table: catalog.Table, plan: 
             e.record_row(tx, logical_record(object, table, old.id, .Delete, old.values, [])?.len())?
             e.stage(tx, .{ key, value: .None })?
             index_row(mut e, tx, table, plan.writes, old, false, .None)?
+            buffer_returning(mut data, move old, projection.sources)?
         } else {
             let next = Record { id: old.id, values: old.values.clone() }
             next.values[pos] = value.clone()
@@ -184,6 +206,9 @@ priv fn modify(mut e: transactions.Engine, tx: u64, table: catalog.Table, plan: 
             }
         }
         count += 1
+    }
+    if projection.width != 0 {
+        return return_rows(mut fetch, table, if origins { object.oid } else { 0u32 }, move projection.sources, move data, "DELETE")?
     }
     if assignment.is_some() { .Command("UPDATE ${count}") } else { .Command("DELETE ${count}") }
 }

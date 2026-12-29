@@ -141,6 +141,69 @@ Setting retention to zero seconds disables ordinary historical reads. The databa
 | sqlx, PostgreSQL JDBC | Use connection pools, prepared statements, NULL and binary values, rollbacks and connection reuse after errors. |
 | Drizzle, Prisma, SQLAlchemy with Alembic, Django ORM, Active Record | With standard PostgreSQL connection settings, run migrations, fetch related data, create, read, update and delete records, handle unique constraint violations, roll back and reconnect. |
 
+Both psql checks connect to the `main` database over loopback TCP as
+`postgres` and require SCRAM-SHA-256 on both servers. The reference uses
+a private Unix socket only to create the database and install the verifier.
+
+The [psql DML check](../formal/psql_dml.py) covers a single bound UPDATE
+assignment, DELETE with an equality predicate and RETURNING columns or
+`*`, and a single `count(*)` target with an optional equality predicate.
+A bound DELETE keeps its original RETURNING columns across ADD COLUMN.
+Executing the drained portal again returns `DELETE 0`.
+Unfiltered DELETE with RETURNING remains unsupported.
+
+The [psql process check](../formal/psql_process.py) runs psql 18.7 against
+the local server, including `\bind`, duplicate recovery through a savepoint,
+reconnect and `\d public.notes`. It checks each of the eleven underlying
+catalog results, including the source relation and column number even when
+no rows match. It also checks the display. A second table exercises DDL inside
+a transaction, rollback and index removal. Index definitions quote keywords
+according to PostgreSQL 18.7's `pg_get_keywords()` and `quote_ident`.
+The [catalog join check](../formal/catalog_joins.py) describes one of 30
+primary-key tables and compares selective joins, duplicate rows, NULL
+extension and empty descriptors. An unfiltered 108,000-row product still
+exceeds the engine's 100,000-pair limit.
+The [NOT NULL check](../formal/catalog_not_null.py) compares one
+`pg_constraint` row of type `n` per required column, including primary
+keys. It checks generated names and definitions, table and index
+`attnotnull` flags, psql output and constraint identities across repeated
+reads, ADD COLUMN and rollback. Explicitly named NOT NULL constraints
+remain outside the grammar. The pre-release `ZCT2` schema stores a
+four-byte OID for each required column (at most 6,400 extra bytes per
+table). Earlier `ZCT1` schemas cannot be opened by this build. CREATE and ADD
+reserve all object IDs in one range per statement. Adding a required
+column consumes a durable OID even on rollback. The logical catalog
+record still charges the required flag and each sequence publication
+is charged once.
+This covers Simple Query on the
+qualified `pg_catalog` subset for ordinary public tables and their indexes.
+Catalog comparisons and CASE results resolve untyped strings and NULLs
+before scanning, including in ORDER BY and unselected arms. The checks
+compare field types, origins, error positions and three-valued IN predicates.
+ORDER BY accepts a repeated output name when all matching targets bind
+to the same expression, including operator input types and explicit
+collations. In scalar subqueries, equivalent sort expressions, output names
+and ordinals share a key. The first direction wins for repeated keys.
+Range names must be unique within a query level, even on empty input.
+A nested query can shadow an outer range name. A NULL argument to
+`pg_get_constraintdef` or `pg_get_indexdef` gives NULL.
+
+IN groups compatible expressions without references to columns at the
+current query level. This includes uncorrelated scalar subqueries.
+A grouped list evaluates every element before comparison.
+The empty catalog UNION used by psql resolves common output types and
+checks untyped literals. Function arguments are bound even for empty
+catalogs. Array casts in scalar projections are unsupported (`0A000`).
+The check records PostgreSQL's array results separately and verifies that
+failed queries roll back earlier writes in the same message. Calls to
+`pg_get_indexdef` resolve argument types even in unreachable CASE arms.
+Anchored literal patterns use
+text even when the table name occupies all 63 bytes of a name field.
+Defaults, partitions, publications, policies and extended statistics have
+no rows in this DDL subset. General
+catalog SQL, including extended-protocol catalog queries, remains outside
+this check.
+
 The [extended query process test](../formal/extended_process.py) uses libpq 18.7
 `exec_params` and raw frames to compare single DDL, DML and SELECT statements
 with named and unnamed portals, including limited SELECT batches.

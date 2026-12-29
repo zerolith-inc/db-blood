@@ -153,6 +153,12 @@ priv fn execute_one(mut e: transactions.Engine, s: Session, now: u64, stmt: pars
     needs { Pglz, std.sys.Fs, commit.Events }
     fails { Diagnostic, catalog.Error, transactions.Error, branches.Error, commit.Error, std.sys.IoError } {
     let tx = s.tx
+    if stmt is .Catalog(query) {
+        e.start_at(tx, now)?
+        let result = catalog_query(mut e, tx, query)?
+        e.end_statement(tx)?
+        return .Some(result)
+    }
     if stmt is .ObjectIds(refs) {
         if phase == .Execute { e.start_portal_at(tx, now, portal)? } else { e.start_at(tx, now)? }
         let result = object_ids(mut e, tx, refs, analyzing(phase), fetch.formats)?
@@ -195,9 +201,22 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
             if primary.is_some() { fail Diagnostic { code: "42P16", position: at.primary } }
             primary = .Some(i)
         }
-        for col in columns { append_column(mut definition, col)? }
+        let relations = if primary.is_some() { 2u64 } else { 1u64 }
+        let count = relations
+        for col in columns {
+            append_column(mut definition, col)?
+            if col.required { count += 1 }
+        }
         if e.get(tx, key)?.is_some() { fail Diagnostic { code: "42P07" } }
-        let oid = allocate_oids(mut e, tx, now, if primary.is_some() { 2 } else { 1 })?
+        // Reserve one durable range, with relation IDs before the constraints.
+        let oid = allocate_oids(mut e, tx, now, count)?
+        let offset = relations.to_u32()
+        for i in 0..definition.columns.len() {
+            if definition.columns[i].required {
+                definition.columns[i].not_null_oid = oid + offset
+                offset += 1
+            }
+        }
         lock_name(mut e, tx, key, true)?
         let owner = reserve_table_definition(mut e, tx, definition, .Some(oid))?
         stage_reservation(mut e, tx, key.clone(), name, oid)?
@@ -210,8 +229,12 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
         let (filter, projection) = resolve_operands(schema, stmt, at, phase, mut params)?
         if phase is .Bind(_) && s.target is .Live(_) {
             binding = bind_plan(mut e, tx, schema, stmt, filter, mut params.history)?
+            if projection.width != 0 && (stmt is .Insert { .. } || stmt is .Delete { .. }) {
+                fetch.bound_returning = .Some(projection.clone())
+            }
         }
         if projection.width > std.i16.MAX.to_u64() { return wide_returning(schema, projection) }
+        if stmt is .Select { count: true, .. } { return .Rows { fields: count_fields(), rows: [], tag: "", path: .Heap } }
         if stmt is .Select { .. } || projection.width != 0 {
             return .Rows { fields: row_fields(schema, if origins { object_id(mut e, tx, schema.name)? } else { 0u32 }, projection.sources), rows: [], tag: "", path: .Heap }
         }
@@ -223,8 +246,15 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
     let plan: Plan = match binding {
         .Scan { path: selected, .. } => .{ path: selected.clone(), writes: [] },
         .NoRows => {
+            if stmt is .Select { count: true, .. } { return count_rows(mut fetch, 0, .Heap)? }
             if stmt is .Update { .. } { return .Command("UPDATE 0") }
-            if stmt is .Delete { .. } { return .Command("DELETE 0") }
+            if stmt is .Delete { returning, .. } {
+                if returning.is_empty() { return .Command("DELETE 0") }
+                let .Some(projection) = fetch.bound_returning else { fail catalog.Error.Corrupt }
+                if projection.width > std.i16.MAX.to_u64() { fail Diagnostic { code: "XX000" } }
+                fetch.command = "DELETE"
+                return take_rows(mut fetch, row_fields(schema, if origins { object_id(mut e, tx, name)? } else { 0u32 }, projection.sources))?
+            }
             let .Select { targets, .. } = stmt else { fail catalog.Error.Corrupt }
             let projection = result_sources(schema, targets, true)?
             return take_rows(mut fetch, row_fields(schema, if origins { object_id(mut e, tx, name)? } else { 0u32 }, projection.sources))?
@@ -238,9 +268,11 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
                 fail Diagnostic { code: "23502", schema: "public", table: name.clone(), column: col.name.clone() }
             }
             let owner = reserve_table_definition(mut e, tx, schema, .None)?
-            if col.primary {
-                let oid = allocate_oids(mut e, tx, now, 1)?
-                reserve_primary(mut e, tx, name, oid, schema.columns.len() - 1, owner)?
+            if col.required {
+                let pos = schema.columns.len() - 1
+                let oid = allocate_oids(mut e, tx, now, if col.primary { 2 } else { 1 })?
+                schema.columns[pos].not_null_oid = if col.primary { oid + 1 } else { oid }
+                if col.primary { reserve_primary(mut e, tx, name, oid, pos, owner)? }
             }
             put(mut e, tx, key, .Some(catalog.encode(schema)?))?
             .Command("ALTER TABLE")
@@ -267,13 +299,13 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
             put(mut e, tx, data_key, .Some(definition))?
             .Command("CREATE INDEX")
         },
-        .Select { targets, predicate, order, .. } =>
-            select_rows(mut e, tx, schema, targets, predicate, order, plan.path, at, origins, mut params, mut fetch)?,
+        .Select { targets, predicate, order, count, .. } =>
+            select_rows(mut e, tx, schema, targets, predicate, order, count, plan.path, at, origins, mut params, mut fetch)?,
         .Insert { rows, returning, .. } => insert_rows(mut e, tx, schema, plan.writes, rows, returning,
             at, origins, mut params, mut fetch, mut command_started)?,
         .Update { column: field, value, predicate, .. } =>
-            modify(mut e, tx, schema, plan, predicate, .Some(.{ column: field.clone(), value: value.clone() }), at, mut params, mut command_started)?,
-        .Delete { predicate, .. } => modify(mut e, tx, schema, plan, predicate, .None, at, mut params, mut command_started)?,
+            modify(mut e, tx, schema, plan, predicate, .Some(.{ column: field.clone(), value: value.clone() }), [], at, origins, mut params, mut fetch, mut command_started)?,
+        .Delete { predicate, returning, .. } => modify(mut e, tx, schema, plan, predicate, .None, returning, at, origins, mut params, mut fetch, mut command_started)?,
         _ => fail Diagnostic { code: "0A000" },
     }
 }

@@ -1,0 +1,168 @@
+namespace executor
+
+priv struct CatalogIndex { name: str, owner: str, field: str, unique: bool }
+
+// Only the public namespace and relations visible in this statement's
+// catalog snapshot are exposed. Index reservations have no table payload.
+priv struct CatalogData {
+    classes: Vec<Vec<Option<str>>> = [],
+    attributes: Vec<Vec<Option<str>>> = [],
+    indexes: Vec<Vec<Option<str>>> = [],
+    constraints: Vec<Vec<Option<str>>> = [],
+    names: Map<str, str> = Map.new(),
+    index_defs: Map<str, CatalogIndex> = Map.new(),
+    constraint_defs: Map<str, str> = Map.new(),
+}
+
+priv fn pg_bool(value: bool) -> str { if value { "t" } else { "f" } }
+
+// PostgreSQL 18.7 pg_get_keywords(), grouped by catcode R, C and T.
+// quote_ident leaves unreserved (U) keywords unquoted.
+priv fn quote_keyword(name: str) -> bool {
+    match name {
+        "all" | "analyse" | "analyze" | "and" | "any" | "array" | "as" | "asc" | "asymmetric" |
+        "both" | "case" | "cast" | "check" | "collate" | "column" | "constraint" | "create" |
+        "current_catalog" | "current_date" | "current_role" | "current_time" | "current_timestamp" |
+        "current_user" | "default" | "deferrable" | "desc" | "distinct" | "do" | "else" | "end" |
+        "except" | "false" | "fetch" | "for" | "foreign" | "from" | "grant" | "group" | "having" |
+        "in" | "initially" | "intersect" | "into" | "lateral" | "leading" | "limit" | "localtime" |
+        "localtimestamp" | "not" | "null" | "offset" | "on" | "only" | "or" | "order" | "placing" |
+        "primary" | "references" | "returning" | "select" | "session_user" | "some" | "symmetric" |
+        "system_user" | "table" | "then" | "to" | "trailing" | "true" | "union" | "unique" | "user" |
+        "using" | "variadic" | "when" | "where" | "window" | "with" => true,
+        "between" | "bigint" | "bit" | "boolean" | "char" | "character" | "coalesce" | "dec" |
+        "decimal" | "exists" | "extract" | "float" | "greatest" | "grouping" | "inout" | "int" |
+        "integer" | "interval" | "json" | "json_array" | "json_arrayagg" | "json_exists" |
+        "json_object" | "json_objectagg" | "json_query" | "json_scalar" | "json_serialize" |
+        "json_table" | "json_value" | "least" | "merge_action" | "national" | "nchar" | "none" |
+        "normalize" | "nullif" | "numeric" | "out" | "overlay" | "position" | "precision" | "real" |
+        "row" | "setof" | "smallint" | "substring" | "time" | "timestamp" | "treat" | "trim" |
+        "values" | "varchar" | "xmlattributes" | "xmlconcat" | "xmlelement" | "xmlexists" |
+        "xmlforest" | "xmlnamespaces" | "xmlparse" | "xmlpi" | "xmlroot" | "xmlserialize" |
+        "xmltable" => true,
+        "authorization" | "binary" | "collation" | "concurrently" | "cross" | "current_schema" |
+        "freeze" | "full" | "ilike" | "inner" | "is" | "isnull" | "join" | "left" | "like" |
+        "natural" | "notnull" | "outer" | "overlaps" | "right" | "similar" | "tablesample" |
+        "verbose" => true,
+        _ => false,
+    }
+}
+
+priv fn identifier(name: str) -> str {
+    let quote = false
+    let bytes = std.bytes.of_str(name)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == '_' || (b >= 'a' && b <= 'z') || (i > 0 && std.text.is_ascii_digit(b)) { continue }
+        quote = true
+    }
+    if !quote && !quote_keyword(name) { return name.clone() }
+    let escaped = std.text.replace(name, "\"", "\"\"")
+    "\"${escaped}\""
+}
+
+priv fn add_class(mut data: CatalogData, oid: str, name: str, index: bool, indexed: bool) {
+    data.names.insert(oid.clone(), identifier(name))
+    data.classes.push([.Some(oid.clone()), .Some(name.clone()), .Some("2200"), .Some("0"),
+        .Some(if index { "403" } else { "2" }), .Some("0"), .Some("0"), .Some(pg_bool(indexed)),
+        .Some("p"), .Some(if index { "i" } else { "r" }), .Some("0"), .Some("f"), .Some("f"),
+        .Some("f"), .Some("f"), .Some(if index { "n" } else { "d" }), .Some("f"), .None])
+}
+
+priv fn add_attribute(mut data: CatalogData, oid: str, col: catalog.Field, number: u64, required: bool) {
+    let bigint = col.kind is .Bigint
+    data.attributes.push([.Some(oid.clone()), .Some(col.name.clone()), .Some(if bigint { "20" } else { "25" }),
+        .Some("$number"), .Some("-1"), .Some(pg_bool(required)), .Some("f"), .Some(""), .Some(""),
+        .Some("f"), .Some(if bigint { "0" } else { "100" })])
+}
+
+// PostgreSQL makeObjectName shortens the longer component first, taking
+// a byte from the column on ties. Clip both at UTF-8 boundaries only after
+// reserving the complete suffix, including any collision number.
+priv fn not_null_name(table: str, column: str, mut names: Set<str>) -> str {
+    let n = 0u64
+    loop {
+        let suffix = if n == 0 { "_not_null" } else { "_not_null$n" }
+        let a = table.len()
+        let b = column.len()
+        while a + b + 1 + suffix.len() > 63 {
+            if a > b { a -= 1 } else { b -= 1 }
+        }
+        let owner = table[..std.text.floor_char_boundary(table, a)]
+        let field = column[..std.text.floor_char_boundary(column, b)]
+        let name = "${owner}_$field$suffix"
+        if names.insert(name.clone()) { return name }
+        n += 1
+    }
+}
+
+priv struct CatalogConstraint { oid: str, name: str, kind: str, index: str = "0", definition: str }
+
+priv fn add_constraint(mut data: CatalogData, owner: str, move item: CatalogConstraint) fails { catalog.Error } {
+    if data.constraint_defs.contains(item.oid) { fail catalog.Error.Corrupt }
+    data.constraints.push([.Some(item.oid.clone()), .Some(item.name), .Some(item.kind),
+        .Some("f"), .Some("f"), .Some(owner.clone()), .Some(item.index), .Some("0"), .Some("0"), .Some("f")])
+    data.constraint_defs.insert(item.oid, item.definition)
+}
+
+priv fn catalog_snapshot(mut e: transactions.Engine, tx: u64) -> CatalogData
+    fails { transactions.Error, branches.Error, catalog.Error } {
+    let data = CatalogData {}
+    let range = catalog.tables()
+    for entry in e.scan(tx, range.lower, range.upper)? {
+        let .Some(bytes) = entry.value else { fail catalog.Error.Corrupt }
+        if bytes.is_empty() { continue }
+        let table = catalog.decode(bytes)?
+        if entry.key != catalog.table_key(table.name)? { fail catalog.Error.Corrupt }
+        let oid = object_id(mut e, tx, table.name)?
+        let id = "$oid"
+        let indexes = table_indexes(mut e, tx, table)?
+        add_class(mut data, id, table.name, false, !indexes.is_empty())
+        let names: Set<str> = Set.new()
+        for pos in 0..table.columns.len() {
+            let col = table.columns[pos]
+            add_attribute(mut data, id, col, pos + 1, col.required)
+            if !col.required { continue }
+            if col.not_null_oid < 16384 { fail catalog.Error.Corrupt }
+            let name = not_null_name(table.name, col.name, mut names)
+            let field = identifier(col.name)
+            add_constraint(mut data, id, .{ oid: "${col.not_null_oid}", name, kind: "n", definition: "NOT NULL $field" })?
+        }
+        for idx in indexes {
+            let key = "${idx.oid}"
+            let col = table.columns[idx.index.column]
+            add_class(mut data, key, idx.index.name, true, false)
+            add_attribute(mut data, key, col, 1, false)
+            let flag = pg_bool(idx.primary)
+            data.indexes.push([.Some(key.clone()), .Some(id.clone()), .Some(flag.clone()), .Some(flag.clone()),
+                .Some("f"), .Some("t"), .Some("f")])
+            let name = identifier(idx.index.name)
+            let owner = identifier(table.name)
+            let field = identifier(col.name)
+            data.index_defs.insert(key.clone(), .{ name, owner, field: field.clone(), unique: idx.primary })
+            if idx.primary {
+                // Constraint identity is local to pg_constraint. Its backing
+                // index supplies a stable identifier in this catalog.
+                add_constraint(mut data, id, .{ oid: key.clone(), name: idx.index.name.clone(),
+                    kind: "p", index: key, definition: "PRIMARY KEY ($field)" })?
+            }
+        }
+    }
+    data
+}
+
+priv fn catalog_rows(data: CatalogData, name: str) -> Vec<Vec<Option<str>>> {
+    match name {
+        "pg_class" => data.classes.clone(),
+        "pg_attribute" => data.attributes.clone(),
+        "pg_index" => data.indexes.clone(),
+        "pg_constraint" => data.constraints.clone(),
+        "pg_namespace" => [[.Some("2200"), .Some("public")]],
+        "pg_am" => [[.Some("2"), .Some("heap")], [.Some("403"), .Some("btree")]],
+        "pg_type" => [[.Some("20"), .Some("int8"), .Some("0")], [.Some("25"), .Some("text"), .Some("100")]],
+        "pg_collation" => [[.Some("100"), .Some("default")]],
+        // No defaults, inheritance, policies, extended statistics or publications
+        // can be created by the supported DDL. Their relations are typed but empty.
+        _ => [],
+    }
+}
