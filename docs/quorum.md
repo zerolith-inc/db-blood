@@ -140,6 +140,8 @@ nix develop -c lean -DwarningAsError=true formal/ReplicatedPrefix.lean
 nix develop -c blood test --engine native -k replication
 ```
 
+The [raw rotation tests](../pkg/replication/rotation_tests.blood) compare a proposed checkpoint with the selected image including all WAL entries. A promise keeps the accepted epoch and history. A new acceptance can select a different history only at the promised epoch. Within an accepted ballot a checkpoint may extend the prefix, but the checkpoint format cannot encode pending or completed publication markers. Once either marker exists, rotation requires a newer promise. Rolling back even an empty voter's ballot could let a superseded leader acknowledge writes.
+
 The [handoff tests](../pkg/replication/handoff_tests.blood) reopen independent directories and check AC and ABC. TLC's `Complete` invariant and the Blood read after rejoin both detect retaining an old suffix of equal length. The [branch test](../pkg/replication/branch_tests.blood) records a parent write, a fork and a child write. It replays the published stream into another journal, opens it with `branches.Database` and compares parent and child values.
 
 A [peer vote](../pkg/replication/peer.blood) carries the format, member and database IDs, promised epoch and candidate, accepted epoch, history, publication information and a challenge. Each publication or fresh read uses a new 16-byte random challenge. A matching challenge, epoch and history are necessary but the vote alone cannot authorize a reply. Each pipe handles one request at a time and reads through the newline across multiple reads. Long-term bandwidth and memory costs remain unmeasured.
@@ -152,6 +154,6 @@ The [decision protocol](../pkg/replication/peer.blood) places sibling WAL direct
 
 A peer that refuses before authorization leaves the name in place. The leader can remove it even after repeated refusals. If removal succeeds, the peer cannot have claimed the request. If the name is gone, a refusal could be for a duplicate of a completed publication. The leader preserves uncertainty in that case.
 
-For publication, the peer syncs the chosen position to its WAL before returning the decided history. The leader checks the database, challenge, member, epoch, operation and every entry. It records the same publication position before delivering the result. A completed reply can arrive after failover and cannot authorize another read.
+For publication, the peer syncs the chosen position to its WAL before returning the decided history. The leader checks the database, challenge, member, epoch, operation and every entry. It records the same publication position before delivering the result. A completed reply can arrive after failover and cannot authorize another read. A mismatched reply leaves publication uncertain and a fresh read unavailable even if cleanup of the rendezvous name fails.
 
 This mechanism assumes trusted IPC on one host. An asynchronous request alone cannot tell the receiver whether the sender still waits or has stopped. Local directories share physical failure modes. Partitions across independent hosts, SQL visibility and responses, peer authentication, S3, physical disk faults, competing candidates and repeated elections require separate safety and progress checks.
