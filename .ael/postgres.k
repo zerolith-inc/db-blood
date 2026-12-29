@@ -69,7 +69,7 @@ ael.Operation(ref.component("postgres"), "execute") {
 }
 
 impl.Bind(ref.component("postgres")) {
-    owns = [impl.glob("pkg/parser/**"), impl.glob("pkg/executor/**"), impl.glob("pkg/catalog/**"), impl.glob("pkg/pgwire/**"), impl.glob("formal/sql_process.py"), impl.glob("formal/extended_process.py"), impl.glob("formal/savepoint_process.py"), impl.glob("formal/psql_dml.py"), impl.glob("formal/psql_process.py"), impl.glob("formal/catalog_joins.py"), impl.glob("formal/catalog_not_null.py"), impl.glob("formal/bytea_process.py"), impl.glob("formal/lower_bound_process.py"), impl.glob("formal/regclass_portal_process.py"), impl.glob("formal/jdbc_process.py"), impl.glob("formal/field_metadata_process.py"), impl.glob("verification/rust/sqlx/**")]
+    owns = [impl.glob("pkg/parser/**"), impl.glob("pkg/executor/**"), impl.glob("pkg/catalog/**"), impl.glob("pkg/pgwire/**"), impl.glob("formal/sql_process.py"), impl.glob("formal/extended_process.py"), impl.glob("formal/savepoint_process.py"), impl.glob("formal/psql_dml.py"), impl.glob("formal/psql_process.py"), impl.glob("formal/catalog_joins.py"), impl.glob("formal/catalog_not_null.py"), impl.glob("formal/bytea_process.py"), impl.glob("formal/lower_bound_process.py"), impl.glob("formal/regclass_portal_process.py"), impl.glob("formal/orm_process.py"), impl.glob("formal/jdbc_process.py"), impl.glob("formal/field_metadata_process.py"), impl.glob("verification/rust/sqlx/**")]
 }
 
 impl.Bind(ref.invariant("sql_observations")) {
@@ -233,6 +233,7 @@ ael.Flow("client_matrix") {
         "Run the frozen pool comparison on both servers via SCRAM on loopback as postgres against main. Require session-private temporary tables to shadow permanent names, preserve bound namespaces and snapshots, respect savepoints and mixed rollback and disappear at disconnect. Across a failed mixed commit recover only the surviving permanent writes. Exclude temporary data from forks and refuse temporary creation for budgeted sessions pending accounting.",
         "Resolve user and temporary relation identities from the statement snapshot in extended catalog joins. Compare repeated attribute requests, origin metadata, text and binary values, required flags and nullable expressions. Require the temporary namespace in errors to agree with the same session catalog.",
         "With each of Drizzle, Prisma, SQLAlchemy with Alembic, Django ORM and Active Record use its PostgreSQL provider for schema migration, relation load, parameterized CRUD, uniqueness failure, rollback and reconnect.",
+        "On separate, empty main databases use authenticated loopback connections for the same five native ORM programs and the independent metadata and foreign key probes from orm_reference. Report each reference and product result separately. Fail the comparison on any unsuccessful migration, application assertion or observer check.",
         "Compare actual pg_catalog and information_schema queries including namespaces, classes, attributes, types, indexes, constraints, defaults and object relationships. Normalize generated identifiers by consistent identity mapping.",
         "Repeat branch-local operations after a fork. Verify the parent separately. Record any unsupported operation or work-around as a failing case for that workflow."
     ]
@@ -242,6 +243,8 @@ ael.Flow("client_matrix") {
 
 impl.Bind(ref.flow("client_matrix")) {
     verified_by = [
+        impl.file("formal/orm_process.py", purpose = "Run each ORM against PostgreSQL 18.7 and the release server, with a separate parent check on routed databases."),
+        impl.file("formal/postgres/orm.py", purpose = "Share the native migrations, workloads and independent observer with the frozen reference."),
         impl.file("formal/local_process.py", purpose = "Configure the shared SCRAM verifier and disposable PostgreSQL 18.7 main database for the psql and SQLx comparisons."),
         impl.file("verification/rust/sqlx/Cargo.toml", purpose = "Use the PostgreSQL driver and Tokio runtime without adding Cargo to Blood."),
         impl.file("verification/rust/sqlx/Cargo.lock", purpose = "Freeze SQLx and all driver dependencies for both runs."),

@@ -7,7 +7,7 @@ import psycopg
 
 settings.configure(DATABASES={"default": {
     "ENGINE": "django.db.backends.postgresql", "NAME": os.environ["PGDATABASE"],
-    "USER": "postgres", "HOST": os.environ["ZDB_REFERENCE_SOCKET"],
+    "USER": "postgres", "HOST": os.environ["PGHOST"],
 }}, INSTALLED_APPS=[])
 django.setup()
 
