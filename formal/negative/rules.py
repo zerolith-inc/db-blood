@@ -154,6 +154,11 @@ RULES = [
     ("WorkReservation", 'outcome = "unknown"', "FALSE", "Conservation"),
     ("WorkReservation", "Sub(reserved,<<1,2>>)", "Zero", "Conservation"),
     ("Budget", "spentBytes' = spentBytes + i", "spentBytes' = spentBytes", "Accounting"),
+    ("Returning", "        /\\ UNCHANGED published", "        /\\ published' = 3", "PrivateUntilSync"),
+    ("Returning", "staged' = 3", "staged' = position'", "WholeBatch"),
+    ("Returning", "staged' = staged", "staged' = 0", "KeepWrites"),
+    ("Returning", "IF capped THEN n ELSE left", "IF capped THEN n ELSE 3", "Completion"),
+    ("Returning", """event' = "error" /\\ staged' = 0""", """event' = "error" /\\ staged' = staged""", "AtomicSync"),
     ("Extended", "IF discard THEN committed ELSE staged", "staged", "PublishOnlyOnSuccess"),
     ("ForkOrder", "cut' = parent", "cut' = requested", "PublicationOrder"),
     ("Outcome", """row' = IF d = "committed" THEN 1 ELSE 0""", "row' = 0", "Evidence"),
@@ -168,6 +173,8 @@ RULES = [
     ("PortalView", """state' = "drained" /""", """state' = "absent" /""", "Lifetime"),
     ("PortalView", """state' = "drained" /\\ pin' = "none"\n""",
      """state' = "drained" /\\ pin' = pin\n""", "Release"),
+    ("Portals", r"Names \ failed : owner[p]", "Names : owner[p]", "ScanUse"),
+    ("Portals", '0, 0, "55000">>', '0, 0, "complete">>', "FailedPortal"),
     ("Portals", 'IF capped THEN "suspended" ELSE "complete"', '"complete"', "Movement"),
     ("Quorum", "shown[e] # None /\\ Round(e)", "shown[e] # None", "Responses"),
     ("RecoveryOrder", "(1..Applied) \\ sent", "(1..Complete) \\ sent", "WholePrefix"),
@@ -178,6 +185,11 @@ RULES = [
      "main = 0 /\\ valid /\\ winner = 0", "Fresh"),
     ("Transaction", "result' = <<result[1], cut[2], own>>",
      "result' = <<result[1], committed[2], own>>", "StatementView"),
+    ("SavepointScopes", "current' = IF saved = <<>> THEN Initial ELSE saved[Len(saved)]",
+     "current' = IF saved = <<>> THEN Initial ELSE saved[1]", "Boundaries"),
+    # Keep Error correct so the wrong same-name target first appears on ROLLBACK TO.
+    ("SavepointScopes", "current' = IF saved = <<>> THEN Initial ELSE saved[Len(saved)]",
+     "current' = IF saved = <<>> THEN Initial ELSE IF failed THEN saved[1] ELSE saved[Len(saved)]", "Boundaries"),
     ("CounterRead", 'observer = "active" /\\ Visible', 'FALSE', "NoCycle"),
     ("CounterRead", """observer' = "commit" /\\ Visible""", 'FALSE', "NoCycle"),
     ("CounterRead", """observer' = "commit" /\\ Visible""", 'Visible', "SelfOnly"),
@@ -195,6 +207,17 @@ RULES = [
     ("AllocationOrder", "Blocked(t) == mode", "Blocked(t) == FALSE /\\ mode", "Dependency"),
     ("AllocationOrder", "Stale == mode", "Stale == FALSE /\\ mode", "Dependency"),
     ("Visibility", 'delta = "delete" -> "none"', 'delta = "delete" -> base', "DeleteHidesBase"),
+    ("NamedBindings", "Bind(p,v) ==", r"Bind(p,v) == /\ FALSE", "CanBind"),
+    ("NamedBindings", "<<plan,v,head>>", "<<3-plan,v,head>>", "Capture"),
+    ("NamedBindings", "<<plan,v,head>>", "<<plan,3-v,head>>", "Capture"),
+    ("NamedBindings", "![p] = head]", "![p] = 0]", "Capture"),
+    ("NamedBindings", "row == <<bound[p][1],", "row == <<IF plan = 0 THEN bound[p][1] ELSE plan,", "Result"),
+    ("NamedBindings", "bound[p][2], pin[p]", "3-bound[p][2], pin[p]", "Result"),
+    ("NamedBindings", "bound[p][2], pin[p]", "bound[p][2], head", "Result"),
+    ("NamedBindings", "THEN <<>> ELSE row", "THEN bound[p] ELSE row", "Result"),
+    ("NamedBindings", "    /\\ pin' = [pin EXCEPT ![p] = 0]\n    /\\ UNCHANGED <<plan,head,bound>>",
+     "    /\\ pin' = Empty\n    /\\ UNCHANGED <<plan,head,bound>>", "Independent"),
+    ("NamedBindings", "[bound EXCEPT ![p] = Vacant]", "bound", "Closed"),
 ]
 
 
@@ -302,9 +325,22 @@ def reject_other_rules():
             raise AssertionError(result)
         print("Blood rejected lost writes in both byte and generated histories")
 
+        # Exercise the real session and transaction paths with tiny rows.
+        shutil.copyfile(ROOT.parent / "visibility.blood", tmp / "visibility.blood")
+        executor = tmp / "pkg/executor"
+        (executor / "width.blood").write_text(mutate(
+            "../pkg/executor/width.blood", "RETURNING_MAX_ALLOC: u64 = 0x3fff_ffff",
+            "RETURNING_MAX_ALLOC: u64 = 255"))
+        shutil.copyfile(ROOT / "negative/returning_size.blood.in", executor / "returning_size_tests.blood")
+        result = run("blood", "test", "--json", "--engine", "native", "-k", "scaled RETURNING")
+        report = json.loads(result.stdout)
+        if result.returncode or report["picked"] != 4 or report["passed"] != 4:
+            raise AssertionError(result)
+        print("Blood checked scaled RETURNING tuple and DataRow bounds")
+
 
 if __name__ == "__main__":
-    if len(RULES) != 166 or len({r[0] for r in RULES}) != 31:
+    if len(RULES) != 185 or len({r[0] for r in RULES}) != 34:
         raise AssertionError("missing TLC mutation")
     reject_tla_rules()
     reject_other_rules()

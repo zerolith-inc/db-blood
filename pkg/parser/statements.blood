@@ -16,17 +16,20 @@ pub struct Equality { column: str, value: Literal }
 pub struct ObjectRef { name: str, alias: str, position: i32 }
 
 @derive(Eq, Show)
+pub enum ResultTarget { Star, Column(str, i32) }
+
+@derive(Eq, Show)
 pub enum Statement {
     Create { table: str, columns: Vec<Column> }
     Index { name: str, table: str, column: str }
     DropIndex(str)
     Add { table: str, column: Column }
-    Insert { table: str, rows: Vec<Vec<Literal>> }
+    Insert { table: str, rows: Vec<Vec<Literal>>, returning: Vec<ResultTarget> = [] }
     Update { table: str, column: str, value: Literal, predicate: Option<Equality> }
     Delete { table: str, predicate: Option<Equality> }
-    Select { table: str, predicate: Option<Equality>, order: Option<str> }
+    Select { table: str, predicate: Option<Equality>, order: Option<str>, targets: Vec<ResultTarget> = [.Star] }
     ObjectIds(Vec<ObjectRef>)
-    SetApplicationName(Option<str>)
+    SetApplicationName { value: Option<str>, local: bool }
     Begin
     Commit
     Rollback
@@ -50,7 +53,18 @@ pub struct Locations {
     target: i32 = 0, assignment: i32 = 0, values: Vec<Vec<i32>>,
     lock_error: Option<(str, i32)> = .None,
 }
-pub struct Located { statement: Statement, at: Locations, locking: Option<Statement> = .None }
+
+// The plain batch projection cannot express a named transaction boundary.
+// Session dispatch consumes the full command and never sees a plain ROLLBACK
+// for ROLLBACK TO.
+@derive(Eq, Show)
+pub enum Savepoint { Create(str), Release(str), RollbackTo(str) }
+
+pub struct Located {
+    statement: Statement, at: Locations,
+    locking: Option<Statement> = .None,
+    savepoint: Option<Savepoint> = .None,
+}
 
 priv fn location(node: std.json.Value) -> i32 {
     let .Ok(value) = try node.get("location") else { return 0 }
@@ -76,6 +90,10 @@ pub fn located(sql: str) -> Vec<Located> needs { PgQuery } fails { Error } {
         let .Ok(item) = try nodes.at(i) else { fail .InvalidResult }
         let .Ok(stmt) = try item.get("stmt") else { fail .InvalidResult }
         let at = Locations { values: [] }
+        if (try stmt.get("TransactionStmt")) is .Ok(tx) && (try savepoint(tx)) is .Ok(command) {
+            out.push(.{ statement: .Unsupported, at, savepoint: .Some(command) })
+            continue
+        }
         let decoded: Option<Statement> = try statement(stmt, mut at)
         // A locking read remains unsupported for execution. Keep its
         // operands separately for analysis on read-only connections.
@@ -114,23 +132,35 @@ priv fn relation(node: std.json.Value, mut at: Locations) -> str fails { NotFoun
     text(node, "relname")?
 }
 
+priv fn savepoint(tx: std.json.Value) -> Savepoint fails { NotFound } {
+    fields(tx, ["kind", "location", "savepoint_name"])?
+    let kind = text(tx, "kind")?
+    let name = text(tx, "savepoint_name")?
+    if kind == "TRANS_STMT_SAVEPOINT" { return .Create(name) }
+    if kind == "TRANS_STMT_RELEASE" { return .Release(name) }
+    if kind == "TRANS_STMT_ROLLBACK_TO" { return .RollbackTo(name) }
+    fail NotFound {}
+}
+
 priv fn statement(node: std.json.Value, mut at: Locations) -> Statement fails { NotFound } {
     if (try node.get("VariableSetStmt")) is .Ok(setting) {
-        fields(setting, ["kind", "name", "args", "location"])?
+        fields(setting, ["kind", "name", "args", "location", "is_local"])?
+        let local = (try setting.get("is_local")) is .Ok(flag) && flag.as_bool() == .Some(true)
         if !std.text.eq_ignore_ascii_case(text(setting, "name")?, "application_name") { fail NotFound {} }
         let kind = text(setting, "kind")?
-        if kind == "VAR_SET_DEFAULT" { return .SetApplicationName(.None) }
+        if kind == "VAR_SET_DEFAULT" { return .SetApplicationName { value: .None, local } }
         if kind != "VAR_SET_VALUE" { fail NotFound {} }
         let arg = one(setting.get("args")?)?
         // SET preserves the grammar's float spelling, including trailing zeros.
         if (try arg.get("A_Const")?.get("fval")) is .Ok(number) {
-            return .SetApplicationName(.Some(text(number, "fval")?))
+            return .SetApplicationName { value: .Some(text(number, "fval")?), local }
         }
-        return match literal(arg)? {
-            .String(name) => .SetApplicationName(.Some(name)),
-            .Integer(n) => .SetApplicationName(.Some("$n")),
+        let name = match literal(arg)? {
+            .String(value) => value,
+            .Integer(n) => "$n",
             _ => fail NotFound {},
         }
+        return .SetApplicationName { value: .Some(name), local }
     }
     if (try node.get("TransactionStmt")) is .Ok(tx) {
         fields(tx, ["kind", "location"])?
