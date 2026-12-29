@@ -184,7 +184,9 @@ A separate schedule closes the engine after a two-row COMMIT and a private third
 
 ### SQL across three local WAL processes
 
-`branches.Database.remote(move leader, peer, epoch)` owns one replica. The caller keeps the two descriptors of the [trusted peer pipe](../pkg/replication/pipe.blood) open and serializes requests through the entire operation. The same serialized probe and decision protocol serves both SQL and raw WAL operations. Each probe reads 16 fresh bytes from the Linux random device. No other process writes a member's directory.
+`branches.Database.remote(move leader, peer, epoch)` owns one replica. The caller keeps the two descriptors of the [trusted peer pipe](../pkg/replication/pipe.blood) open and serializes requests through the entire operation. The same serialized probe and decision protocol serves both SQL and raw WAL operations. No other process writes a member's directory.
+
+Construct the peer with `replication.Peer.new(input, output)` under `std.sys.Random.Live`. On the supported x86-64 Linux host, the pinned Blood runtime calls [getrandom with flags zero](https://man7.org/linux/man-pages/man2/getrandom.2.html), which waits for kernel initialization. Construction checks this once. Journal operations use the existing filesystem service to read 16 fresh bytes per probe from [the same kernel source](https://man7.org/linux/man-pages/man4/urandom.4.html). This requires the real `/dev/urandom` device and a free descriptor in the member's environment. Failure to obtain a complete challenge prevents dispatch. If an edit was already proposed, its SQL outcome remains unknown until recovery.
 
 The candidate promises its ballot and asks its peer to do the same. It replays the selected history inside `adopt_checked` before installation, synchronization or publication. A new `transactions.Engine` can serve sessions only after the pair publishes that history. Each journal edit requires a local proposal, a follower vote and a completed publication. Any failure after the proposal can leave an entry eligible for recovery. The SQL caller receives an unknown outcome and the engine fences further reads and edits until reopen.
 
