@@ -130,6 +130,7 @@ impl.Bind(ref.flow("archive_interruption_cases")) {
         impl.file("formal/ArchiveLineage.tla", purpose = "Check both outcomes of an interrupted selector switch followed by checkpoint and GC, including a competing restore of the previous point."),
         impl.file("formal/ArchiveRestore.tla", purpose = "Generate isolated recovery schedules on either side of external publication and reject admission before complete replay and sync."),
         impl.file("formal/archive_restore.py", purpose = "After removing the source, stage archived Blood files, interrupt recovery and distinguish a stale pin from a valid but unpublished WAL tail."),
+        impl.file("pkg/host/lineage_tests.blood", purpose = "Reject a valid receipt from a divergent WAL at pin authorization, before append and before collecting an unpublished generation."),
         impl.file("pkg/host/selector_tests.blood", purpose = "Exercise local selector reads across an interrupted rename, lock contention, directory sync failure and retry."),
         impl.file("pkg/host/archive_tests.blood", purpose = "Publish a bounded Blood journal into independent local objects. Reject stale, divergent and incomplete replacements, retry after response loss and restore the selected prefix cold after disk loss."),
         impl.file("formal/branch_process.py", purpose = "Provide eager-copy views and check exclusive open during each process interruption."),
