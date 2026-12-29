@@ -6,7 +6,8 @@ pub enum Error { Invalid, Corrupt }
 @derive(Eq, Show)
 pub struct Field {
     name: str, kind: keys.Kind, primary: bool = false, required: bool = false,
-    not_null_oid: u32 = 0, primary_oid: u32 = 0, serial: bool = false,
+    default_expr: str = "", generated: str = "", identity: str = "", not_null_name: str = "", validated: bool = true,
+    not_null_oid: u32 = 0, primary_oid: u32 = 0, serial: bool = false, is_name: bool = false,
 }
 
 @derive(Eq, Show)
@@ -44,7 +45,10 @@ pub struct ForeignKey {
 }
 
 @derive(Eq, Show)
-pub struct Table { name: str, columns: Vec<Field>, indexes: Vec<Index>, reference: Option<ForeignKey> = .None }
+pub struct Check { name: str, raw: str, validated: bool, oid: u32, column: u64 }
+
+@derive(Eq, Show)
+pub struct Table { checks: Vec<Check> = [], name: str, columns: Vec<Field>, indexes: Vec<Index>, reference: Option<ForeignKey> = .None }
 
 // Never persist the compiler's enum discriminants. These tags also separate
 // index definitions whose comparison bytes could coincide (including NULL).
@@ -84,6 +88,8 @@ priv fn valid_table(table: Table) -> bool {
     if !valid_name(table.name) { return false }
     let fields: std.BTreeSet<str> = std.BTreeSet.new()
     for field in table.columns {
+        if field.is_name && field.kind != .TextC { return false }
+        if !field.identity.is_empty() && (field.kind != .Int4 || !field.required || (field.identity != "d" && field.identity != "a")) { return false }
         if field.serial && (!(field.kind is .Int4) || !field.required || !field.primary) { return false }
         if !field.required && field.not_null_oid != 0 { return false }
         if !field.primary && field.primary_oid != 0 { return false }
@@ -119,7 +125,7 @@ priv fn read_name(mut r: std.bytes.Reader) -> str fails { Error } {
 pub fn encode(table: Table) -> Vec<u8> fails { Error } {
     if !valid_table(table) { fail .Invalid }
     let out: Vec<u8> = []
-    out.push_str("ZCT5")
+    out.push_str("ZCT6")
     put_name(mut out, table.name)
     out.push_u64_be(table.columns.len())
     for field in table.columns {
@@ -129,9 +135,29 @@ pub fn encode(table: Table) -> Vec<u8> fails { Error } {
         let flags: u8 = if field.primary { 1 } else { 0 }
         if field.required { flags += 2 }
         if field.serial { flags += 4 }
+        if field.is_name { flags += 8 }
+        if !field.default_expr.is_empty() { flags += 16 }
+        if !field.generated.is_empty() { flags += 32 }
+        if !field.identity.is_empty() { flags += 64 }
+        if !field.not_null_name.is_empty() { flags += 128 }
         out.push(flags)
+        if !field.default_expr.is_empty() { put_name(mut out, field.default_expr) }
+        if !field.generated.is_empty() { put_name(mut out, field.generated) }
+        if !field.identity.is_empty() { put_name(mut out, field.identity) }
+        if !field.not_null_name.is_empty() {
+            put_name(mut out, field.not_null_name)
+            out.push(if field.validated { 1 } else { 0 })
+        }
         if field.required { out.push_u32_be(field.not_null_oid) }
         if field.primary { out.push_u32_be(field.primary_oid) }
+    }
+    out.push_u64_be(table.checks.len())
+    for rule in table.checks {
+        put_name(mut out, rule.name)
+        put_name(mut out, rule.raw)
+        out.push_u32_be(rule.oid)
+        out.push_u64_be(rule.column)
+        out.push(if rule.validated { 1 } else { 0 })
     }
     out.push_u64_be(table.indexes.len())
     for idx in table.indexes {
@@ -157,7 +183,7 @@ pub fn encode(table: Table) -> Vec<u8> fails { Error } {
 pub fn decode(data: Vec<u8>) -> Table fails { Error } {
     let r = std.bytes.Reader.new(data)
     let .Some(magic) = r.take(4) else { fail .Corrupt }
-    if !std.bytes.eq(magic, "ZCT5") { fail .Corrupt }
+    if !std.bytes.eq(magic, "ZCT6") { fail .Corrupt }
     let name = read_name(mut r)?
     let .Some(count) = r.u64_be() else { fail .Corrupt }
     if count > r.remaining() / 11 { fail .Corrupt }
@@ -172,12 +198,28 @@ pub fn decode(data: Vec<u8>) -> Table fails { Error } {
             kind = .Varchar(n)
         }
         let .Some(flags) = r.u8() else { fail .Corrupt }
-        if flags > 7 { fail .Corrupt }
+        let default_expr = if (flags & 16) != 0 { read_name(mut r)? } else { "" }
+        let generated = if (flags & 32) != 0 { read_name(mut r)? } else { "" }
+        let identity = if (flags & 64) != 0 { read_name(mut r)? } else { "" }
+        let not_null_name = if (flags & 128) != 0 { read_name(mut r)? } else { "" }
+        let validated = (flags & 128) == 0 || (r.u8() ?? fail Error.Corrupt) == 1
         let required = (flags & 2) != 0
         let not_null_oid = if required { r.u32_be() ?? fail Error.Corrupt } else { 0u32 }
         let primary = (flags & 1) != 0
         let primary_oid = if primary { r.u32_be() ?? fail Error.Corrupt } else { 0u32 }
-        columns.push(.{ name: field, kind, primary, required, not_null_oid, primary_oid, serial: (flags & 4) != 0 })
+        columns.push(.{ name: field, default_expr, generated, identity, not_null_name, validated, kind, primary, required, not_null_oid, primary_oid, serial: (flags & 4) != 0, is_name: (flags & 8) != 0 })
+    }
+    let checks: Vec<Check> = []
+    let rules = r.u64_be() ?? fail Error.Corrupt
+    if rules > r.remaining() / 29 { fail .Corrupt }
+    for _ in 0..rules {
+        let label = read_name(mut r)?
+        let raw = read_name(mut r)?
+        let oid = r.u32_be() ?? fail Error.Corrupt
+        let column = r.u64_be() ?? fail Error.Corrupt
+        let flag = r.u8() ?? fail Error.Corrupt
+        if flag > 1 || column > count || label.is_empty() || raw.is_empty() || oid < 16384 { fail .Corrupt }
+        checks.push(.{ name: label, raw, oid, column, validated: flag == 1 })
     }
     let .Some(total) = r.u64_be() else { fail .Corrupt }
     if total > r.remaining() / 17 { fail .Corrupt }
@@ -199,7 +241,7 @@ pub fn decode(data: Vec<u8>) -> Table fails { Error } {
         reference = .Some(.{ oid, name: constraint, column, parent, target, deferrable: (flags & 1) != 0,
             deferred: (flags & 2) != 0, cascade: (flags & 4) != 0, restrict_delete: (flags & 8) != 0 })
     }
-    let table = Table { name, columns, indexes, reference }
+    let table = Table { name, checks, columns, indexes, reference }
     if !r.is_empty() || !valid_table(table) { fail .Corrupt }
     table
 }

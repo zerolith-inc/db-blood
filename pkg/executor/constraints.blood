@@ -1,0 +1,146 @@
+namespace executor
+
+priv fn default_value(field: catalog.Field) -> keys.Value fails { Diagnostic } {
+    if field.default_expr.is_empty() { return .Null }
+    let .Ok(node) = try std.json.Value.parse(field.default_expr) else { fail Diagnostic { code: "XX000" } }
+    let .Ok(constant) = try node.get("A_Const") else { fail Diagnostic { code: "0A000" } }
+    let .Ok(expr) = try catalog_literal(constant) else { fail Diagnostic { code: "0A000" } }
+    let .Some(value) = expr.value else { return .Null }
+    bounded(field.kind, convert(field.kind, .String(value.clone()), expr.position)?)?
+}
+
+priv fn validate_expressions(table: catalog.Table) fails { Diagnostic } {
+    let sequences = 0u64
+    for field in table.columns {
+        if field.serial || !field.identity.is_empty() {
+            sequences += 1
+            if sequences > 1 || field.kind != .Int4 { fail Diagnostic { code: "0A000" } }
+        }
+        let _ = default_value(field)?
+        if field.generated.is_empty() { continue }
+        let expr = bind_expression(table, "", "", field.generated)?
+        if type_oid(field.kind).to_u64() != expr.field.oid { fail Diagnostic { code: "42804" } }
+        validate_generated(table, expr)?
+    }
+}
+
+priv fn validate_generated(table: catalog.Table, expr: Scalar) fails { Diagnostic } {
+    if expr.op is .Input(i) && !table.columns[i].generated.is_empty() { fail Diagnostic { code: "42P17" } }
+    for arg in expr.args { validate_generated(table, arg)? }
+}
+
+priv fn evaluate_column(table: catalog.Table, values: [keys.Value], expr: Scalar) -> Option<str> fails { Diagnostic } {
+    try { catalog_eval(.{}, [], scalar_row(values), expr)? } catch {
+        NotFound {} => fail Diagnostic { code: "0A000", table: table.name.clone() },
+        _ => ?,
+    }
+}
+
+priv fn generate_columns(table: catalog.Table, mut values: Vec<keys.Value>) fails { Diagnostic } {
+    for i in 0..table.columns.len() {
+        let field = table.columns[i]
+        if field.is_name && values[i] is .Text(text) && text.len() > 63 {
+            values[i] = .Text(text[..std.text.floor_char_boundary(text, 63)].clone())
+        }
+        if field.generated.is_empty() { continue }
+        let expr = bind_expression(table, "", "", field.generated)?
+        let value = evaluate_column(table, values, expr)?
+        values[i] = if value is .Some(text) { convert(field.kind, .String(text.clone()), 0)? } else { .Null }
+    }
+}
+
+// PostgreSQL CHECK accepts UNKNOWN. This is distinct from a policy
+// predicate, where a row must qualify with TRUE.
+priv fn check_constraints(table: catalog.Table, values: [keys.Value], name: str = "") fails { Diagnostic } {
+    for rule in table.checks {
+        if !name.is_empty() && name != rule.name { continue }
+        let expr = bind_predicate(table, "", "", rule.raw)?
+        if evaluate_column(table, values, expr)? == .Some("f") {
+            fail Diagnostic { code: "23514", schema: "public", table: table.name.clone(), constraint: rule.name.clone() }
+        }
+    }
+}
+
+priv fn first_slot(expr: Scalar) -> Option<u64> {
+    if expr.op is .Input(i) { return .Some(i) }
+    for arg in expr.args { if first_slot(arg) is .Some(i) { return .Some(i) } }
+    .None
+}
+
+priv fn add_check(mut table: catalog.Table, rule: parser.Rule, oid: u32) fails { Diagnostic } {
+    let expr = bind_predicate(table, "", "", rule.raw)?
+    let pos = first_slot(expr)
+    let name = rule.name.clone()
+    if name.is_empty() {
+        let base = local_name(table.name)
+        name = if pos is .Some(i) { constraint_name(base, table.columns[i].name, "_check") } else { "${base}_check" }
+    }
+    for item in table.checks { if item.name == name { fail Diagnostic { code: "42710" } } }
+    table.checks.push(.{ name, raw: rule.raw.clone(), oid, validated: rule.valid,
+        column: if pos is .Some(i) { i+1 } else { 0 } })
+}
+
+priv fn change_constraint(mut e: transactions.Engine, tx: u64, now: u64, mut table: catalog.Table,
+    name: str, action: parser.ColumnChange)
+    needs { std.sys.Fs, commit.Events }
+    fails { Diagnostic, catalog.Error, transactions.Error, branches.Error, commit.Error, std.sys.IoError } {
+    if e.work_branch(tx)?.is_some() { fail Diagnostic { code: "0A000" } }
+    let target = name.clone()
+    if action is .AddRule(rule) {
+        let oid = allocate_oids(mut e, tx, now, 1)?
+        if rule.raw.is_empty() {
+            let pos = column(table, rule.column, 0)?
+            if table.columns[pos].required { fail Diagnostic { code: "42710" } }
+            if target.is_empty() { target = constraint_name(local_name(table.name), rule.column, "_not_null") }
+            table.columns[pos].required = true
+            table.columns[pos].not_null_oid = oid
+            table.columns[pos].not_null_name = target.clone()
+            table.columns[pos].validated = rule.valid
+        } else {
+            add_check(mut table, rule, oid)?
+            target = table.checks[table.checks.len()-1].name.clone()
+        }
+        if !rule.valid { return }
+    }
+    for i in 0..table.columns.len() {
+        if table.columns[i].not_null_name != target { continue }
+        if action is .DropRule {
+            if table.columns[i].primary || !table.columns[i].identity.is_empty() { fail Diagnostic { code: "42P16" } }
+            table.columns[i].required = false
+            table.columns[i].not_null_name = ""
+            table.columns[i].not_null_oid = 0
+        } else {
+            for row in records(mut e, tx, table, .All, .Heap)? { check_required(table, i, row.values[i])? }
+        }
+        table.columns[i].validated = true
+        return
+    }
+    for i in 0..table.checks.len() {
+        if table.checks[i].name != target { continue }
+        if action is .DropRule {
+            for item in std.mem.replace(mut table.checks, []) {
+                if item.name != target { table.checks.push(item.clone()) }
+            }
+        } else {
+            for row in records(mut e, tx, table, .All, .Heap)? { check_constraints(table, row.values, target)? }
+            table.checks[i].validated = true
+        }
+        return
+    }
+    fail Diagnostic { code: "42704" }
+}
+
+// Store the value at ADD COLUMN time so a later SET DEFAULT cannot
+// retroactively change existing rows.
+priv fn populate_default(mut e: transactions.Engine, tx: u64, table: catalog.Table)
+    fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    if e.work_branch(tx)?.is_some() { fail Diagnostic { code: "0A000" } }
+    let pos = table.columns.len()-1
+    let value = default_value(table.columns[pos])?
+    for row in records(mut e, tx, table, .All, .Heap)? {
+        check_required(table, pos, value)?
+        let values = row.values.clone()
+        values[pos] = value.clone()
+        put(mut e, tx, catalog.heap(table.name, row.id)?, .Some(catalog.encode_row(table, values)?))?
+    }
+}

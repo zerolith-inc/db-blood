@@ -1,13 +1,16 @@
 namespace parser
 
 @derive(Copy, Eq, Show)
-pub enum Kind { Serial, Int4, Bigint, Text, Bytea, Boolean, Varchar(u32) }
+pub enum Kind { Name, Serial, Int4, Bigint, Text, Bytea, Boolean, Varchar(u32) }
 
 @derive(Eq, Show)
-pub enum ColumnChange { Rename(str), Required(bool) }
+pub enum ColumnChange { Rename(str), Required(bool), AddRule(Rule), Validate, DropRule, Default(str) }
 
 @derive(Eq, Show)
-pub struct Column { name: str, kind: Kind, primary: bool = false, required: bool = false }
+pub struct Rule { name: str, column: str, raw: str, valid: bool }
+
+@derive(Eq, Show)
+pub struct Column { primary_name: str = "", default_expr: str = "", generated: str = "", identity: str = "", name: str, kind: Kind, primary: bool = false, required: bool = false }
 
 @derive(Eq, Show)
 pub struct TableKey { column: str, primary: bool, position: i32, name: str = "" }
@@ -19,7 +22,7 @@ pub struct Reference {
 }
 
 @derive(Eq, Show)
-pub enum Literal { Default, Parameter(u64), Null, Boolean(bool), Integer(i64), WideInteger(str), String(str) }
+pub enum Literal { CurrentUser, Default, Parameter(u64), Null, Boolean(bool), Integer(i64), WideInteger(str), String(str) }
 
 @derive(Copy, Eq, Show)
 pub enum Operator { Equal, AtLeast, IsNull, IsNotNull, In }
@@ -55,7 +58,10 @@ pub enum ResultTarget { Star, AllOf(Qualifier, i32), Column(ColumnRef) }
 
 @derive(Eq, Show)
 pub enum Statement {
-    Create { table: str, schema: str = "", missing_ok: bool = false, columns: Vec<Column>, temporary: bool = false, constraints: Vec<TableKey> = [], reference: Option<Reference> = .None }
+    AuthorizationChange(Authorization)
+    Prepare(str, std.json.Value)
+    Execute(str)
+    Create { rules: Vec<Rule> = [], table: str, schema: str = "", missing_ok: bool = false, columns: Vec<Column>, temporary: bool = false, constraints: Vec<TableKey> = [], reference: Option<Reference> = .None }
     AddReference { table: str, schema: str = "", rule: Reference }
     Constraints(bool)
     CreateSchema { name: str, missing_ok: bool }
@@ -80,6 +86,7 @@ pub enum Statement {
     ResetAll
     DiscardAll
     AdvisoryCalls(Vec<Advisory>)
+    Chain(bool)
     Commit
     Rollback
     Unsupported
@@ -97,7 +104,7 @@ pub fn batch(sql: str) -> Vec<Statement> needs { PgQuery } fails { Error } {
 // offsets. Reserve zero for absent positions and convert to characters
 // once when emitting an error, including any preceding statements.
 pub struct Locations {
-    start_transaction: bool = false, count_name: str = "count",
+    overriding: str = "", start_transaction: bool = false, count_name: str = "count",
     relation: i32 = 0, primary: i32 = 0,
     filter: i32 = 0, comparison: i32 = 0, operand: i32 = 0, ordering: i32 = 0,
     limit: i32 = 0, offset: i32 = 0, order_qualifier: Qualifier = .{},
@@ -211,6 +218,15 @@ priv fn savepoint(tx: std.json.DocNode) -> Savepoint fails { NotFound } {
 }
 
 priv fn statement(node: std.json.DocNode, mut at: Locations) -> Statement fails { NotFound } {
+    if (try authorization(node, mut at)) is .Ok(change) { return .AuthorizationChange(change) }
+    if node.get("PrepareStmt") is .Some(plan) {
+        fields(plan, ["name", "query"])?
+        return .Prepare(text(plan, "name")?, child(child(plan, "query")?, "SelectStmt")?.to_value())
+    }
+    if node.get("ExecuteStmt") is .Some(plan) {
+        fields(plan, ["name"])?
+        return .Execute(text(plan, "name")?)
+    }
     if node.get("DeallocateStmt") is .Some(cmd) {
         fields(cmd, ["name", "isall", "location"])?
         if cmd.get("name").is_some() { return .Deallocate(.Some(text(cmd, "name")?)) }
@@ -241,7 +257,7 @@ priv fn statement(node: std.json.DocNode, mut at: Locations) -> Statement fails 
         let local = setting.get("is_local") is .Some(flag) && flag.as_bool() == .Some(true)
         let name = std.text.ascii_lower_str(text(setting, "name")?.clone())
         match name {
-            "search_path" | "default_transaction_isolation" | "transaction_isolation" | "application_name" | "client_min_messages" | "standard_conforming_strings" | "intervalstyle" | "timezone" => {},
+            "role" | "session_authorization" | "search_path" | "default_transaction_isolation" | "transaction_isolation" | "application_name" | "client_min_messages" | "standard_conforming_strings" | "intervalstyle" | "timezone" => {},
             _ => fail NotFound {},
         }
         let kind = text(setting, "kind")?
@@ -274,7 +290,10 @@ priv fn statement(node: std.json.DocNode, mut at: Locations) -> Statement fails 
         return .Set { name, value: .Some(argument), local }
     }
     if node.get("TransactionStmt") is .Some(tx) {
-        fields(tx, ["kind", "location", "options"])?
+        fields(tx, ["kind", "location", "options", "chain"])?
+        if tx.get("chain") is .Some(flag) && flag.as_bool() == .Some(true) {
+            return .Chain(text(tx, "kind")? == "TRANS_STMT_COMMIT")
+        }
         let kind = text(tx, "kind")?
         if kind == "TRANS_STMT_START" || kind == "TRANS_STMT_BEGIN" {
             at.start_transaction = kind == "TRANS_STMT_START"
@@ -320,7 +339,11 @@ priv fn statement(node: std.json.DocNode, mut at: Locations) -> Statement fails 
         let target = child(list.at(0) ?? fail NotFound {}, "ResTarget")?
         fields(target, ["name", "val", "location"])?
         at.target = location(target)
-        let (value, offset) = operand(child(target, "val")?, mut at)?
+        let arg = child(target, "val")?
+        let (value, offset) = if arg.get("SQLValueFunction") is .Some(fncall) && text(fncall, "op")? == "SVFOP_CURRENT_USER" {
+            (Literal.CurrentUser, location(fncall))
+        } else if arg.get("SetToDefault") is .Some(def) { (Literal.Default, location(def)) }
+        else { operand(arg, mut at)? }
         at.assignment = offset
         let extra: Vec<(str, Literal, i32, i32)> = []
         for i in 1..list.len() {

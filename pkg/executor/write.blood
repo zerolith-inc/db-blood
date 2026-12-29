@@ -81,7 +81,10 @@ priv fn resolve_values(table: catalog.Table, targets: [(str, i32)], rows: Vec<Ve
     let serial: Option<u64> = .None
     for i in 0..table.columns.len() {
         if targets.is_empty() { positions.push(i) }
-        if table.columns[i].serial { serial = .Some(i) }
+        if table.columns[i].serial || !table.columns[i].identity.is_empty() {
+            if serial.is_some() { fail Diagnostic { code: "0A000" } }
+            serial = .Some(i)
+        }
     }
     let batch: Vec<InsertRow> = []
     let range_error = false
@@ -102,11 +105,15 @@ priv fn resolve_values(table: catalog.Table, targets: [(str, i32)], rows: Vec<Ve
             fail Diagnostic { code: "42601", position }
         }
         let values: Vec<keys.Value> = []
-        for _ in table.columns { values.push(.Null) }
+        for field in table.columns { values.push(default_value(field)?) }
         let generate = serial
         for i in 0..row.len() {
             if row[i] is .Default { continue }
             let pos = positions[i]
+            let field = table.columns[pos]
+            if !field.generated.is_empty() { fail Diagnostic { code: "428C9" } }
+            if !field.identity.is_empty() && at.overriding == "OVERRIDING_USER_VALUE" { continue }
+            if field.identity == "a" && at.overriding != "OVERRIDING_SYSTEM_VALUE" { fail Diagnostic { code: "428C9" } }
             if generate == .Some(pos) { generate = .None }
             let kind = table.columns[pos].kind
             // A numeric assignment cast runs after unknown literals in
@@ -154,7 +161,7 @@ priv fn return_rows(mut fetch: Fetch, table: catalog.Table, oid: u32, move sourc
     take_rows(mut fetch, fields)?
 }
 
-priv fn insert_rows(mut e: transactions.Engine, tx: u64, now: u64, table: catalog.Table, indexes: [WriteIndex], targets: [(str, i32)], rows: Vec<Vec<parser.Literal>>,
+priv fn insert_rows(mut e: transactions.Engine, tx: u64, now: u64, table: catalog.Table, access: RowAccess, indexes: [WriteIndex], targets: [(str, i32)], rows: Vec<Vec<parser.Literal>>,
     conflict: Option<parser.Conflict>, returning: [parser.ResultTarget], at: parser.Locations, origins: bool, mut params: Parameters,
     mut fetch: Fetch, mut command_started: bool, mut refs: References) -> Output
     needs { Pglz, std.sys.Fs, commit.Events }
@@ -190,7 +197,10 @@ priv fn insert_rows(mut e: transactions.Engine, tx: u64, now: u64, table: catalo
                 else { fail Diagnostic { code: "2200H" } }
             values[pos] = .Int4(n)
         }
+        generate_columns(table, mut values)?
+        if !permits_row(access, values, "insert", true)? { fail Diagnostic { code: "42501" } }
         for i in 0..values.len() { check_required(table, i, values[i])? }
+        check_constraints(table, values)?
         check_heap_width(values)?
         let record = Record { id, values: move values }
         if arbiter is .Some(target) {
@@ -199,14 +209,15 @@ priv fn insert_rows(mut e: transactions.Engine, tx: u64, now: u64, table: catalo
                 let locator = catalog.locator(heap)?
                 if !affected.insert(locator) { fail Diagnostic { code: "21000" } }
                 let .Some(bytes) = locked(mut e, tx, heap)? else { fail catalog.Error.Corrupt }
-                if !target.enabled { let _ = affected.remove(locator); continue }
                 let old = Record { id: locator, values: catalog.decode_row(table, bytes)? }
+                if !permits_row(access, old.values, "update")? { fail Diagnostic { code: "42501" } }
+                if !target.enabled { let _ = affected.remove(locator); continue }
                 let changes: Vec<(u64, keys.Value)> = []
                 for (dest, src) in target.assignments {
                     check_required(table, dest, record.values[src])?
                     changes.push((dest, record.values[src].clone()))
                 }
-                let updated = replace_row(mut e, tx, table, indexes, object, old, changes, mut refs)?
+                let updated = replace_row(mut e, tx, table, indexes, object, old, changes, mut refs, access)?
                 buffer_returning(mut data, move updated, sources)?
                 count += 1
                 continue
@@ -233,6 +244,10 @@ priv fn resolve_assignment(table: catalog.Table, assignment: Option<parser.Compa
     if assignment is .Some(set) {
         if system_column(set.column).is_some() { fail Diagnostic { code: "0A000", position: at.target } }
         pos = column(table, set.column, at.target)?
+        let field = table.columns[pos]
+        if set.value is .Default { return .Some((pos, default_value(field)?)) }
+        if field.identity == "a" || !field.generated.is_empty() { fail Diagnostic { code: "428C9" } }
+        if set.value is .CurrentUser { return .Some((pos, convert(field.kind, .String(params.role.clone()), at.assignment)?)) }
         numeric_input(set.value, at.assignment)?
         let kind = table.columns[pos].kind
         if defer_casts && set.value is .Parameter(n) &&
@@ -263,12 +278,13 @@ priv fn additional_assignments(table: catalog.Table, first: u64, extra: [(str, p
     changes
 }
 
-priv fn modify(mut e: transactions.Engine, tx: u64, table: catalog.Table, plan: Plan, predicate: Option<parser.Comparison>, excluded: bool,
+priv fn modify(mut e: transactions.Engine, tx: u64, table: catalog.Table, access: RowAccess, plan: Plan, predicate: Option<parser.Comparison>, excluded: bool,
     assignment: Option<parser.Comparison>, extra: [(str, parser.Literal, i32, i32)], returning: [parser.ResultTarget], at: parser.Locations, origins: bool,
     mut params: Parameters, mut fetch: Fetch, mut command_started: bool, mut refs: References) -> Output
     needs { Pglz } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
     let filter = stored_filter(table, predicate, at, mut params)?
-    let candidates = records(mut e, tx, table, if excluded { .Never } else { filter }, plan.path)?
+    let action = if assignment.is_some() { "update" } else { "delete" }
+    let candidates = records(mut e, tx, table, if excluded { .Never } else { filter }, plan.path, .Constant, access, action)?
     let projection = returning_projection(table, returning, fetch)?
     if !params.update_casts.is_empty() && candidates.is_empty() {
         command_started = true
@@ -304,7 +320,7 @@ priv fn modify(mut e: transactions.Engine, tx: u64, table: catalog.Table, plan: 
         let .Some(bytes) = locked(mut e, tx, key)? else { continue }
         let old = Record { id: candidate.id, values: catalog.decode_row(table, bytes)? }
         // Recheck the predicate against the latest locked row.
-        if !accepts(filter, old.values) { continue }
+        if !accepts(filter, old.values) || !permits_row(access, old.values, action)? { continue }
         if primary is .Some(i) && replacement != .Some(old.values[i].clone()) {
             parent_keys.push(old.values[i].clone())
         }
@@ -314,7 +330,7 @@ priv fn modify(mut e: transactions.Engine, tx: u64, table: catalog.Table, plan: 
             index_row(mut e, tx, table, plan.writes, old, false, .None)?
             buffer_returning(mut data, move old, projection.sources)?
         } else {
-            let updated = replace_row(mut e, tx, table, plan.writes, object, old, changes, mut refs)?
+            let updated = replace_row(mut e, tx, table, plan.writes, object, old, changes, mut refs, access)?
             buffer_returning(mut data, move updated, projection.sources)?
         }
         count += 1
@@ -332,11 +348,15 @@ priv fn modify(mut e: transactions.Engine, tx: u64, table: catalog.Table, plan: 
 
 // Cascades use the same heap, logical meter and index maintenance as UPDATE.
 priv fn replace_row(mut e: transactions.Engine, tx: u64, table: catalog.Table, indexes: [WriteIndex], object: Identity,
-    old: Record, changes: [(u64, keys.Value)], mut refs: References) -> Record
+    old: Record, changes: [(u64, keys.Value)], mut refs: References, access: RowAccess = .{}) -> Record
     needs { Pglz } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
     let key = catalog.heap(table.name, old.id)?
     let next = Record { id: old.id, values: old.values.clone() }
     for (pos, value) in changes { next.values[pos] = value.clone() }
+    generate_columns(table, mut next.values)?
+    if !permits_row(access, next.values, "update", true)? { fail Diagnostic { code: "42501" } }
+    for i in 0..next.values.len() { check_required(table, i, next.values[i])? }
+    check_constraints(table, next.values)?
     check_heap_width(next.values)?
     // A competing insert waits on unchanged mappings. Parent lookups can
     // proceed unless the UPDATE changes a primary or unique key.
