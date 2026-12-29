@@ -31,15 +31,19 @@ def wal(packet):
 
 
 class Member:
-    def __init__(self, stack, root, number, traffic, recover=False):
+    def __init__(self, stack, root, number, traffic, recover=False, database=None):
         path = root / str(number)
         self.number = number
         self.traffic = traffic
-        traffic.append(dict(member=number, directory=str(path), recover=recover))
+        self.database = database
+        traffic.append(dict(member=number, directory=str(path), recover=recover, database=database))
         if not recover:
             path.mkdir()
+        args = [sys.argv[1], path, str(number), "recover" if recover else "create"]
+        if database is not None:
+            args.append(str(database))
         self.process = stack.enter_context(subprocess.Popen(
-            [sys.argv[1], path, str(number), "recover" if recover else "create"],
+            args,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         ))
         stack.callback(self.close)
@@ -148,7 +152,7 @@ def start_at_a(stack, root, traffic):
 def restart(stack, root, member, traffic):
     member.close()
     require(member.process.returncode, -signal.SIGKILL)
-    return Member(stack, root, member.number, traffic, recover=True)
+    return Member(stack, root, member.number, traffic, recover=True, database=member.database)
 
 
 def failed_head(stack, root, traffic, *, after_sync):

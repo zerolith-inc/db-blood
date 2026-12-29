@@ -46,6 +46,7 @@ ael.Operation(ref.component("commit"), "failover") {
 
 impl.Bind(ref.invariant("quorum_authority")) {
     verified_by = [
+        impl.file("formal/quorum_rejections.py", purpose = "Refuse foreign, obsolete and duplicate voters before promising and keep both existing majorities readable."),
         impl.file("formal/quorum_sql.py", purpose = "Deny fresh SQL and a staged COMMIT while the peer is unreachable after another pair has published a new value."),
         impl.file("replicated_sql_tests.blood", purpose = "Reject a staged commit and fresh SQL on the isolated leader after promotion and refuse reads on loss of the new peer."),
         impl.file("formal/PeerDecision.tla", purpose = "Fence a decision when the waiting member disappears even if its peer has not observed a newer epoch."),
@@ -121,6 +122,7 @@ impl.Bind(ref.component("commit")) {
 
 impl.Bind(ref.invariant("durable_before_ack")) {
     verified_by = [
+        impl.file("formal/quorum_rejections.py", purpose = "Require only BEGIN and UPDATE before an unknown COMMIT and all three completions after successful publication."),
         impl.file("formal/quorum_sql.py", purpose = "Check the deciding voter's synced publication before returning COMMIT and require unknown with no completion for either publication cut."),
         impl.file("replicated_sql_tests.blood", purpose = "Withhold explicit COMMIT and implicit INSERT completion across a cut after majority sync and check the durable histories."),
         impl.file("formal/RecoveryOrder.tla", purpose = "Recover every acknowledged update."),

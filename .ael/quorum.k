@@ -34,6 +34,8 @@ ael.Flow("replicated_quorum_cases") {
         "Start empty on main. Submit A and B in order on leader 1, then C on replacement 2. Use separate append-only effects so the ordered identities remain visible. Repeat with a fork, its retention pin and a child commit. Pause object uploads.",
         "Stop at each replica synchronization, at majority agreement, after atomic publication and after sending success. Delay or drop replies. A single durable copy cannot justify success. Two distinct durable votes for the same ordered batch under current authority suffice for durability. Require publication before success.",
         "Isolate 1. Delay old requests and duplicate votes across the election, including after process restart. A replica that persisted a higher epoch must reject older writes. A single reachable member must never authorize success or a fresh read. Do not count S3, cached votes or retransmissions as extra replicas.",
+        "Before either remote SQL promise, verify a distinct voter of this database and format. Redirect the probe or the actual promise to a different database. Preserve both stores byte for byte, reopen and require the original majorities to keep serving.",
+        "Send BEGIN, UPDATE and COMMIT in a single query. At either publication cut report the two completed commands and unknown, with no COMMIT tag. Fence reads and recover the agreed edit. With no cut return all three tags.",
         "Run the SQL executor on three separate local WAL processes over the trusted peer channel. After a two-row COMMIT and rollback, fork and edit only the child. Cut the publication request before delivery or lose its completed reply. Require unknown without a COMMIT result, a read fence through restart and recovery of the exact child change by 2 and 3. With no cut leave a private insert on 1. After promotion require fresh reads and its COMMIT to fail without results on isolated 1. Deny isolated SQL on 2, then recover the updated parent and unchanged child on each pair. Repeat corrupt selection in both directions before copying.",
         "Admit a live lookup, then disconnect during the next admission. Refuse the retained live access as well as untimed head lookup. Reconnect and require a new admission to observe the same head.",
         "Keep an immutable statement reader acquired at that head. Read its admitted cut during isolation and finish it. Even after a new admission succeeds, never revive the old live access.",
@@ -64,6 +66,7 @@ ael.Flow("replicated_quorum_cases") {
 
 impl.Bind(ref.flow("replicated_quorum_cases")) {
     verified_by = [
+        impl.file("formal/quorum_rejections.py", purpose = "Check SQL election scope on independent stores and distinguish an earlier command prefix from COMMIT success."),
         impl.file("formal/quorum_sql.py", purpose = "Require SQL responses, peer decisions and durable histories across a local three-process handoff, publication loss and corrupt adoption attempts."),
         impl.file("replicated_sql_tests.blood", purpose = "Exercise SQL commit, rollback, fork, publication cuts, rejection of invalid selected histories and promotion on independently persisted Blood members in one process."),
         impl.file("formal/Quorum.tla", purpose = "Interleave two old batches, durable promises, one election, prefix adoption, a new batch, rejoin, partitions, publication, success and live reads."),
@@ -80,6 +83,7 @@ impl.Bind(ref.flow("replicated_quorum_cases")) {
 
 impl.Bind(ref.invariant("replicated_prefix")) {
     verified_by = [
+        impl.file("formal/quorum_rejections.py", purpose = "After either publication cut recover the agreed UPDATE on a replacement pair."),
         impl.file("formal/quorum_sql.py", purpose = "Compare forked SQL rows and journal entries across restart, promotion and rejoin. Refuse a selected opaque event before installation."),
         impl.file("replicated_sql_tests.blood", purpose = "Recover a child batch from the intersecting member before and after publication and recover an insert after a simulated disk crash. Reject a tentative non-journal event before it spreads to a second member."),
         impl.file("formal/PeerDecision.tla", purpose = "Separate the current peer's publication and read decisions from the arrival of packets at the old leader."),
