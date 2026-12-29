@@ -138,7 +138,7 @@ priv fn reserve_constraint(mut e: transactions.Engine, tx: u64, table: catalog.T
 
 // PostgreSQL's DDL relation lookup has no parser cursor position.
 priv fn relation_position(stmt: parser.Statement, at: parser.Locations) -> i32 {
-    if stmt is .Index { .. } || stmt is .Add { .. } || stmt is .AddReference { .. } { 0 } else { at.relation }
+    if stmt is .Index { .. } || stmt is .Add { .. } || stmt is .AlterColumn { .. } || stmt is .AddReference { .. } { 0 } else { at.relation }
 }
 
 priv fn resolve_relation(stmt: parser.Statement) -> (str, str, locks.Mode) fails { Diagnostic } {
@@ -146,7 +146,7 @@ priv fn resolve_relation(stmt: parser.Statement) -> (str, str, locks.Mode) fails
         .Select { table, schema, .. } => (schema.clone(), table.clone(), .TableAccessShare),
         .Create { table, schema, .. } => (schema.clone(), table.clone(), .TableAccessExclusive),
         .AddReference { table, schema, .. } => (schema.clone(), table.clone(), .TableShareRowExclusive),
-        .Add { table, schema, .. } | .DropTable { table, schema, .. } => (schema.clone(), table.clone(), .TableAccessExclusive),
+        .Add { table, schema, .. } | .AlterColumn { table, schema, .. } | .DropTable { table, schema, .. } => (schema.clone(), table.clone(), .TableAccessExclusive),
         .Index { table, schema, .. } => (schema.clone(), table.clone(), .TableShare),
         .Insert { table, schema, .. } => (schema.clone(), table.clone(), .TableRowExclusive),
         .Update { table, schema, .. } => (schema.clone(), table.clone(), .TableRowExclusive),
@@ -236,6 +236,7 @@ priv fn execute_one(mut e: transactions.Engine, s: Session, now: u64, stmt: pars
         return .Some(result)
     }
     let (space, name, mode) = resolve_relation(stmt)?
+    if at.update_lock.is_some() { mode = .TableRowShare }
     if space.is_empty() && setting(s, "search_path").is_some() && !(stmt is .Create { temporary: true, .. }) {
         if phase == .Execute && binding is .Scan { table, .. } { name = table.clone() }
         else { name = path_relation(mut e, s, name, stmt is .Create { .. }, at.relation)? }
@@ -248,7 +249,7 @@ priv fn execute_one(mut e: transactions.Engine, s: Session, now: u64, stmt: pars
         if local && !space.is_empty() { fail Diagnostic { code: "42P16" } }
         temporary = local
         if local && s.work.is_some() { fail Diagnostic { code: "0A000" } }
-    } else if phase != .Execute || stmt is .AddReference { .. } || stmt is .Add { .. } || stmt is .DropTable { .. } || stmt is .Index { .. } {
+    } else if phase != .Execute || stmt is .AddReference { .. } || stmt is .Add { .. } || stmt is .AlterColumn { .. } || stmt is .DropTable { .. } || stmt is .Index { .. } {
         temporary = space.is_empty() && e.temporary_exists(tx, key)?
     }
     if !temporary && space.is_empty() { check_system_relation(name, stmt, at)? }
@@ -257,7 +258,7 @@ priv fn execute_one(mut e: transactions.Engine, s: Session, now: u64, stmt: pars
     // Bind already acquired the SELECT relation lock. Avoid a live
     // catalog lookup or a new snapshot while executing that same plan.
     if phase == .Execute && stmt is .Select { .. } {
-        e.start_portal_at(tx, now, portal)?
+        if at.update_lock.is_none() || !e.resume_write(tx)? { e.start_portal_at(tx, now, portal)? }
     } else if !e.resume_write(tx)? {
         // New tables have no public relation to lock. Competing creators
         // serialize on the namespace entry inside the statement instead.
@@ -295,7 +296,7 @@ priv fn execute_one(mut e: transactions.Engine, s: Session, now: u64, stmt: pars
             return .Some(.Command("CREATE TABLE"))
         }
     }
-    if (stmt is .Add { .. } || stmt is .AddReference { .. } || stmt is .Index { .. } || stmt is .DropTable { .. }) && in_use(s, name, temporary) { fail Diagnostic { code: "55006" } }
+    if (stmt is .Add { .. } || stmt is .AlterColumn { .. } || stmt is .AddReference { .. } || stmt is .Index { .. } || stmt is .DropTable { .. }) && in_use(s, name, temporary) { fail Diagnostic { code: "55006" } }
     let output = try {
         dispatch(mut e, s, now, name, key, stmt, at, temporary, path, phase, mut binding, mut params, mut fetch, mut command_started, mut refs)?
     } catch {
@@ -408,16 +409,27 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
         return .Command("CREATE TABLE")
     }
     let schema = read_schema(mut e, tx, name, key, relation_position(stmt, at))?
-    if stmt is .DropTable { .. } {
+    if stmt is .DropTable { .. } || stmt is .AlterColumn { .. } {
         if !temporary {
             for event in s.settings.refs.pending {
                 let owner = match event { .Child { table, .. } => table.clone(), .Parent { parent, .. } => parent.clone() }
                 if owner == schema.name { fail Diagnostic { code: "55006" } }
             }
         }
+        if stmt is .AlterColumn { field, action, .. } {
+            alter_column(mut e, tx, now, mut schema, field, action)?
+            return .Command("ALTER TABLE")
+        }
         return drop_table(mut e, tx, schema)?
     }
     check_qualifiers(schema, stmt, at, temporary)?
+    let selected: Option<(Vec<Vec<parser.Literal>>, parser.Locations)> = .None
+    if stmt is .Insert { source: .Some(query), targets, .. } {
+        if temporary { fail Diagnostic { code: "0A000" } }
+        let positions = at.clone()
+        let rows = insert_select(mut e, s, query, schema, targets, analyzing(phase), mut params, mut positions)?
+        selected = .Some((move rows, move positions))
+    }
     if analyzing(phase) {
         let (filter, projection) = resolve_operands(schema, stmt, at, phase, mut params)?
         if phase is .Bind(_) && s.target is .Live(_) {
@@ -434,7 +446,7 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
         }
         return .Empty
     }
-    // ADD COLUMN is the only supported change to an existing row type.
+    // ADD COLUMN can change the width of a bound row type.
     // Writes still maintain the indexes visible at execution.
     if binding is .Insert(width) && width != schema.columns.len() { fail Diagnostic { code: "42804" } }
     let plan: Plan = match binding {
@@ -506,8 +518,14 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
         },
         .Select { targets, predicate, excluded, order, descending, page, count, .. } =>
             select_rows(mut e, tx, schema, targets, predicate, excluded, order, descending, page, count, plan.path, at, origins, mut params, mut fetch)?,
-        .Insert { targets, rows, returning, .. } => insert_rows(mut e, tx, now, schema, plan.writes, targets, rows, returning,
-            at, origins, mut params, mut fetch, mut command_started, mut refs)?,
+        .Insert { targets, rows, returning, conflict, .. } => {
+            if selected is .Some((input, positions)) {
+                return insert_rows(mut e, tx, now, schema, plan.writes, targets, input, conflict, returning,
+                    positions, origins, mut params, mut fetch, mut command_started, mut refs)?
+            }
+            insert_rows(mut e, tx, now, schema, plan.writes, targets, rows, conflict, returning,
+                at, origins, mut params, mut fetch, mut command_started, mut refs)?
+        },
         .Update { column: field, value, predicate, excluded, returning, extra, .. } =>
             modify(mut e, tx, schema, plan, predicate, excluded, .Some(.{ column: field.clone(), value: value.clone() }), extra, returning, at, origins, mut params, mut fetch, mut command_started, mut refs)?,
         .Delete { predicate, excluded, returning, .. } => modify(mut e, tx, schema, plan, predicate, excluded, .None, [], returning, at, origins, mut params, mut fetch, mut command_started, mut refs)?,
