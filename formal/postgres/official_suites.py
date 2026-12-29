@@ -356,7 +356,12 @@ def evaluate(executable=None, *, calibrate=False, workers=None, suite_timeout=6.
 
     if artifacts_dir is not None:
         artifacts_dir = Path(artifacts_dir)
-        shutil.rmtree(artifacts_dir, ignore_errors=True)
+        for sub in ("results/regress", "results/isolation", "diffs/regress", "diffs/isolation"):
+            sub_dir = artifacts_dir / sub
+            if sub_dir.is_dir():
+                for old_file in sub_dir.iterdir():
+                    if old_file.is_file() and old_file.suffix in (".out", ".diff"):
+                        old_file.unlink()
         artifacts_dir.mkdir(parents=True, exist_ok=True)
 
     report["executable_sha256"] = None if calibrate else sha256(resolved_exe.read_bytes()).hexdigest()
@@ -470,6 +475,13 @@ def evaluate(executable=None, *, calibrate=False, workers=None, suite_timeout=6.
                             for i in range(iso_cluster_count)
                         ]:
                             merged.update(fut.result())
+
+                for log_file in sorted(tmp_root.glob("pg_*.log")):
+                    log_text = man_mod.decode_display(log_file.read_bytes())
+                    if "was terminated by signal" in log_text or "PANIC:" in log_text:
+                        tag = f"reference/{log_file.stem}"
+                        if tag not in report["crashes"]:
+                            report["crashes"].append(tag)
             else:
                 creds_dir = tmp_root / "creds"
                 creds_dir.mkdir()
@@ -628,7 +640,11 @@ def self_test():
         parts[2] = "bogus_tier"
         bad_tier = tmp_path / "tier.tsv"
         bad_tier.write_text("\n".join([raw_lines[0], "\t".join(parts), *raw_lines[2:]]) + "\n", encoding="utf-8")
-        for candidate in (bad_omit, bad_order, bad_tier):
+        padded_parts = raw_lines[1].split("\t")
+        padded_parts[0] = "regress "
+        bad_pad = tmp_path / "pad.tsv"
+        bad_pad.write_text("\n".join([raw_lines[0], "\t".join(padded_parts), *raw_lines[2:]]) + "\n", encoding="utf-8")
+        for candidate in (bad_omit, bad_order, bad_tier, bad_pad):
             try:
                 man_mod.load_manifest(candidate)
             except ValueError:
@@ -896,7 +912,7 @@ def self_test():
         raise AssertionError("accepted unresolvable --base-ref")
     print(
         f"PostgreSQL official suite harness: {len(rows)} schedule entries, "
-        f"{iso_count} specs ({expected_perm_headers} expected permutations) and 30 negative controls verified."
+        f"{iso_count} specs ({expected_perm_headers} expected permutations) and 31 negative controls verified."
     )
 
 

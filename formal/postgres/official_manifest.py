@@ -188,14 +188,13 @@ def load_manifest(manifest_path=MANIFEST, regress_dir=None):
 
     seen = set()
     by_kind = {"regress": [], "isolation": []}
-    for row in rows:
-        kind = (row.get("kind") or "").strip()
-        name = (row.get("name") or "").strip()
-        tier = (row.get("tier") or "").strip()
-        area = (row.get("area") or "").strip()
-        rationale = (row.get("rationale") or "").strip()
-        if kind not in by_kind or not name or not rationale:
-            raise ValueError(f"malformed manifest row: {row}")
+    for raw_row in rows:
+        raw_vals = [raw_row.get(col) for col in ("kind", "name", "tier", "area", "rationale")]
+        if any(v is None or v != v.strip() or not v for v in raw_vals):
+            raise ValueError(f"malformed or whitespace-padded manifest row: {raw_row}")
+        kind, name, tier, area, rationale = raw_vals
+        if kind not in by_kind:
+            raise ValueError(f"malformed manifest row: {raw_row}")
         if tier not in VALID_TIERS:
             raise ValueError(f"invalid tier {tier!r} for {kind}/{name}")
         if area not in VALID_AREAS:
@@ -217,7 +216,7 @@ def load_manifest(manifest_path=MANIFEST, regress_dir=None):
         raise ValueError("regress manifest does not match upstream parallel_schedule order")
     if [r["name"] for r in by_kind["isolation"]] != expected_isolation:
         raise ValueError("isolation manifest does not match upstream isolation_schedule order")
-    return rows
+    return [*by_kind["regress"], *by_kind["isolation"]]
 
 
 def extract_diagnostics(actual_bytes, returncode):
