@@ -21,6 +21,12 @@ def exercise(conn):
         """SELECT jsonb_set('{"x":[1]}'::jsonb,'{x,-1}','true'), '["a",1]'::jsonb ? '1',
                   '{"k":[null]}'::jsonb #> '{k,0}', '{"k":[null]}'::jsonb #>> '{k,0}'""",
         """SELECT * FROM jsonb_array_elements('[1,2,null,{"a":"b"}]'::jsonb)""",
+        "SELECT timestamp(0) '1999-12-31 23:59:59.5', time '24:00' - time '00:00'",
+        "SELECT date '2000-02-29'+1, timestamp '2024-01-31' + interval '2 months', "
+        "extract(epoch FROM timestamp '2024-03-01')",
+        "SELECT timestamp '2025-03-09 02:30' AT TIME ZONE 'America/New_York', "
+        "timestamp '2025-11-02 01:30' AT TIME ZONE 'America/New_York'",
+        "SELECT timestamptz '2024-01-01 00:00+00' AT TIME ZONE 'Asia/Tokyo'",
         "SELECT 'bad'::uuid",
         "SELECT length('🐈'), octet_length('🐈'), 'あ'::char(4), 'あ '::char(5)::text",
         "SELECT 'あいう' LIKE '_い_', 'あいう' LIKE '%い%', 'Ay' ILIKE 'a_'",
