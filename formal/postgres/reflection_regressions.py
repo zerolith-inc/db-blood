@@ -25,6 +25,10 @@ def exercise(conn):
     for sql in ["SELECT c.id FROM c LEFT JOIN p ON c.pid=p.id WHERE ctid IS NULL",
                 "SELECT ctid FROM pg_class c JOIN pg_index i ON i.indexrelid=c.oid"]:
         command(conn, sql, "42703")
+    command(conn, "SELECT c.id FROM c CROSS JOIN p WHERE ctid IS NULL", "42703")
+    command(conn, "SELECT c.id FROM c, p WHERE ctid IS NULL", "42702")
+    command(conn, "SELECT pg_class.relname FROM pg_class c", "42P01")
+    command(conn, "SELECT x.relname FROM pg_class c", "42P01")
     for drop_parent in (True, False):
         command(conn, "BEGIN", "BEGIN", state="INTRANS")
         command(conn, "DELETE FROM p WHERE id=1", "DELETE 1", state="INTRANS")
