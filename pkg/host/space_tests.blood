@@ -1,0 +1,57 @@
+namespace host
+
+priv layer LimitedSpace(blocks: u64): commit.Events {
+    fn reached(_stage: str) {}
+    fn capacity(_fd: i32) -> Option<(u64, u64, u64)> { .Some((blocks, 65536, 4096)) }
+}
+
+@tag("live")
+test "checkpoint and clock admission protect a pinned generation and keep the writer usable" {
+    provide { std.sys.Host, LimitedSpace(65536) } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.path()
+        let id = types.DatabaseId { bytes: [2; 16] }
+        let db = branches.Database.open(path, .Create, id)?
+        defer branches.Database.close(move db)
+        let value = Vec.filled(262144, 7u8)
+        let large = branches.Command.Write { branch: 0, changes: [.{ key: [1], value: .Some(value) }] }
+        let small = branches.Command.Write { branch: 0, changes: [.{ key: [1], value: .Some([42]) }] }
+        // The WAL alone fits, but the two scratch copies would not.
+        provide { LimitedSpace(2048 + 128) } {
+            assert (try { let _ = db.apply(1, large)?; false } catch { branches.Error.Capacity => true, _ => ? })
+        }
+        assert db.apply(1, large)? == 1
+        let (_, cut) = db.pin_archive()?
+        let before = std.sys.Fs.read("$path/current.v3")?
+        let head = std.sys.Fs.read("$path/log2-0/head.v2")?
+        let wal = std.sys.Fs.read("$path/log2-0/wal.v2")?
+        provide { LimitedSpace(2048 + 128) } {
+            assert (try { let _ = db.apply(2, .Checkpoint)?; false } catch { branches.Error.Capacity => true, _ => ? })
+        }
+        provide { LimitedSpace(0) } {
+            let view = branches.View.Branch { id: 0, at: .Version(1) }
+            assert (try db.acquire(90000, view)) is .Err(branches.Error.Capacity)
+        }
+        assert db.version()? == 1 && !db.clock_behind(1)
+        assert std.sys.Fs.read("$path/current.v3")? == before
+        assert std.sys.Fs.read("$path/log2-0/head.v2")? == head
+        assert std.sys.Fs.read("$path/log2-0/wal.v2")? == wal
+        assert !std.sys.Fs.exists("$path/log2-1")?
+        for entry in std.sys.Fs.list(path)? { assert !entry.name.starts_with("run2-") }
+        assert db.apply(2, .Checkpoint)? == 2
+        provide { LimitedSpace(2048 + 128) } {
+            // The selected runs now hold the large value, with an empty WAL.
+            assert (try { let _ = db.apply(3, small)?; false } catch { branches.Error.Capacity => true, _ => ? })
+        }
+        assert db.apply(3, small)? == 3
+        assert db.apply(90000, .Checkpoint)? == 4
+        // Compaction removed the large value. Its earlier live pin may
+        // still require a full replay even after two generation switches.
+        provide { LimitedSpace(2048 + 48) } {
+            assert (try { let _ = db.apply(90001, small)?; false } catch { branches.Error.Capacity => true, _ => ? })
+            assert commit.ArchiveCut.close(move cut)
+            assert db.apply(90001, small)? == 5
+        }
+    }
+}

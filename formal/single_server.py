@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 from hashlib import sha256
 from pathlib import Path
+import os
 import re
 import runpy
 import shutil
@@ -48,10 +49,10 @@ def command(data, port, remote):
 
 
 @contextmanager
-def running(data, remote, *, stderr=None):
+def running(data, remote, *, stderr=None, **extra_env):
     port = free_port()
     dsn = local["client"]["local_dsn"](local["HOST"], port)
-    with subprocess.Popen(command(data, port, remote), env=local["server_env"](), stderr=stderr) as proc:
+    with subprocess.Popen(command(data, port, remote), env=local["server_env"]() | extra_env, stderr=stderr) as proc:
         watchdog = Timer(25, proc.kill)
         watchdog.start()
         try:
@@ -158,9 +159,115 @@ def descriptor_pressure(root, port, free):
         local["query"](conn, local["client"]["SELECT"], [local["ITEMS"]])
 
 
+def durable_space(root, port):
+    data, sample, shim = root / "space", root / "free", root / "space.so"
+    journal = data / "db.v2"
+    log = journal / "log2-0"
+    wal = log / "wal.v2"
+    subprocess.run([os.environ["BLOOD_CC"], "-shared", "-fPIC", HERE / "durable_space.c",
+                    "-o", shim], check=True)
+    env = dict(LD_PRELOAD=str(shim), TEST_SPACE=str(sample), TEST_JOURNAL=str(journal))
+
+    def capacity(blocks=65536, files=65536, unit=4096):
+        staging = sample.with_suffix(".tmp")
+        staging.write_text(f"{blocks} {files} {unit}")
+        staging.replace(sample)
+
+    def durable():
+        return {p: (p.stat().st_ino, p.stat().st_mtime_ns, p.read_bytes())
+                for p in data.rglob("*") if ".archive-v2" not in p.parts and p.is_file()}
+
+    def wait_for(check, failure):
+        deadline = time.monotonic() + 6
+        while not check():
+            if time.monotonic() >= deadline:
+                raise AssertionError(failure)
+            time.sleep(0.02)
+
+    def caught_up():
+        return selector.exists() and selector.read_bytes()[108:140] == sha256(wal.read_bytes()).digest()
+
+    capacity()
+    with running(data, port, **env) as (_, conn):
+        conn.execute("CREATE TABLE items(id bigint PRIMARY KEY, label text)")
+        insert(conn, 1)
+        ident = (data / "identity.v2").read_bytes()[5:21].hex()
+        selector = root / "store/zdb/database-v2" / ident / "selected-v2"
+        wait_for(caught_up, "initial archive")
+        previous = selector.read_bytes()
+
+    failures = 0
+    online = Event()
+
+    def outage(request, reply):
+        nonlocal failures
+        if online.is_set():
+            return True
+        request.send_response_only(503)
+        request.send_header("Content-Length", "0")
+        request.end_headers()
+        failures += 1
+        return False
+
+    query = local["query"]
+    refused = [{"error": "53100"}]
+    write = "INSERT INTO items VALUES (3,'saved')"
+    with s3["forwarding"](port, outage) as relay:
+        with running(data, relay, **env) as (_, conn):
+            wait_for(lambda: failures >= 2, "no repeated S3 failure")
+            insert(conn, 2)
+            sql_rows(conn, 2)
+            before = durable()
+            conn.execute("BEGIN")
+            insert(conn, 3)
+            capacity(0)
+            query(conn, "COMMIT", refused)
+            sql_rows(conn, 2)
+            # 8 MiB recovery floor, two five-block images (two directories,
+            # selector, head and one WAL block each), receipt, append and head.
+            compare("single WAL block", 0 < wal.stat().st_size < 2048, True)
+            capacity(2048 + 10 + 1 + 1)
+            query(conn, write, refused)
+            capacity(files=0)
+            query(conn, "BEGIN; CREATE TABLE denied(id bigint)", [{"tag": "BEGIN"}, *refused], "INERROR")
+            query(conn, "ROLLBACK", [{"tag": "ROLLBACK"}])
+            # The extended protocol commits an implicit transaction at Sync.
+            result = conn.pgconn.exec_params(write.encode(), [])
+            compare("Sync refusal", result.error_field(psycopg.pq.DiagnosticField.SQLSTATE), b"53100")
+            for blocks, files, unit in [("unknown", 1, 4096), (65536, 65536, 0),
+                                        (2**64 - 1, 65536, 4096), (65536, 2**64 - 1, 4096)]:
+                capacity(blocks, files, unit)
+                query(conn, write, refused)
+            sql_rows(conn, 2)
+            compare("no WAL, head, OID or selector change", durable(), before)
+            compare("preserved external cut", selector.read_bytes(), previous)
+            capacity(0)
+        # Recovery must not depend on making a new pin. Observe an actual
+        # retry interval without permitting even a selector GET under pressure.
+        stopped = failures
+        error = root / "space.log"
+        with error.open("wb") as out, running(data, relay, stderr=out, **env) as (_, conn):
+            sql_rows(conn, 2)
+            query(conn, write, refused)
+            wait_for(lambda: error.read_bytes().count(b"archive degraded") >= 2, "no pin retry")
+            compare("no transfer under pressure", failures, stopped)
+            compare("no scratch", (journal / ".archive-v2").exists(), False)
+            compare("offline restart", durable(), before)
+            capacity()
+            insert(conn, 3)
+            sql_rows(conn, 3)
+            compare("still offline", selector.read_bytes(), previous)
+            online.set()
+            wait_for(caught_up, "archive did not catch up after pressure")
+    with running(data, free_port()) as (_, conn):
+        sql_rows(conn, 3)
+    print("Resident single_s3: durable space, offline reads, rollback, restart and catch-up.", flush=True)
+
+
 def check(root, port):
     data = root / "source"
     local["configure"](root)
+    durable_space(root, port)
     for free in (3, 2, 4):
         descriptor_pressure(root, port, free)
     print("Resident single_s3: retry, replay, cancellation and commits with 2–4 free descriptors.", flush=True)
