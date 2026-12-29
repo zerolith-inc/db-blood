@@ -94,12 +94,16 @@ priv fn branch_run(dir: str, action: str)
 
 // The probe only decodes a fixture's already selected publication. It gives
 // the host object keys, including a WAL which may extend past the selection.
-priv fn object_ref(args: Vec<str>, i: u64) -> host.ObjectRef fails { std.Malformed, commit.Error } {
+priv fn parse_digest(text: str) -> [u8; 32] fails { std.Malformed, commit.Error } {
     let digest: [u8; 32] = [0; 32]
-    if args[i + 1].len() != 64 || std.enc.hex_decode(args[i + 1], mut digest)? != 32 {
+    if text.len() != 64 || std.enc.hex_decode(text, mut digest)? != 32 {
         fail commit.Error.Invalid
     }
-    host.ObjectRef { key: args[i].clone(), digest }
+    digest
+}
+
+priv fn object_ref(args: Vec<str>, i: u64) -> host.ObjectRef fails { std.Malformed, commit.Error } {
+    host.ObjectRef { key: args[i].clone(), digest: parse_digest(args[i + 1])? }
 }
 
 priv fn archive(args: Vec<str>)
@@ -123,9 +127,96 @@ priv fn archive(args: Vec<str>)
     std.sys.Stdio.write_out("restored $position\n")?
 }
 
+// One paused publisher holds only its own source lock. Independent writers
+// must arbitrate at the object store, even for the first publication.
+priv fn publication(args: Vec<str>)
+    needs { std.sys.Fs, std.sys.Stdio, commit.Events, runtime.Objects }
+    fails { std.sys.IoError, branches.Error, commit.Error, std.Malformed } {
+    let database: types.DatabaseId = .{ bytes: [2; 16] }
+    let prefix = if runtime.Objects.local() { args[3].clone() }
+        else { "database-v2/${std.enc.hex_str(database.bytes)}" }
+    if args[1] == "cold" || args[1] == "cold-local" {
+        let .Some(found) = host.selected(prefix, database)? else { fail commit.Error.Invalid }
+        let position = host.restore(args[0], database, found.point)?
+        std.sys.Stdio.write_out("restored $position\n")?
+    } else {
+        let expected: Option<[u8; 32]> = .None
+        if args[4] != "-" { expected = .Some(parse_digest(args[4])?) }
+        let result = host.archive(args[0], prefix, database, expected)?
+        std.sys.Stdio.write_out("published ${result.point.position} ${std.enc.hex_str(result.token)}\n")?
+    }
+}
+
+// The parent sends each command only after the proxy has observed a real
+// PUT. No worker owns a reference to the engine or its mutable log.
+priv fn proceed() needs { std.sys.Stdio } fails { std.sys.IoError, commit.Error } {
+    let input = std.bytes.Bytes.new()
+    if std.sys.Stdio.read_in(mut input)? != 3 || !std.bytes.eq(input.view_of(), "go\n") {
+        fail commit.Error.Invalid
+    }
+}
+
+priv fn during_transfer(mut engine: transactions.Engine)
+    needs { std.sys.Stdio, std.sys.Fs, commit.Events }
+    fails { std.sys.IoError, commit.Error, branches.Error, transactions.Error } {
+    proceed()?
+    let id = engine.begin(9, .ReadCommitted, false)?
+    engine.start(id, 100000)?
+    let _ = engine.lock(id, [255], .Wait)?
+    engine.stage(id, .{ key: [255], value: .Some([13]) })?
+    engine.end_statement(id)?
+    let .Published(version) = engine.commit_tx(id, 100000)? else { fail commit.Error.Invalid }
+    std.sys.Stdio.write_out("synced $version\n")?
+    proceed()?
+    let checkpoint = engine.manage(100000, .Checkpoint)?
+    std.sys.Stdio.write_out("checkpoint $checkpoint\n")?
+}
+
+priv fn live_publication(args: Vec<str>)
+    needs { std.sys.Fs, std.sys.Stdio, commit.Events, runtime.Objects, std.tasks.Tasks }
+    fails { std.sys.IoError, branches.Error, commit.Error, transactions.Error, std.Malformed } {
+    let database: types.DatabaseId = .{ bytes: [2; 16] }
+    let prefix = "database-v2/${std.enc.hex_str(database.bytes)}"
+    let db = branches.Database.open(args[0], .Recover, database)?
+    let engine = transactions.Engine.new(move db)
+    defer transactions.Engine.close(move engine)
+    let expected = parse_digest(args[4])?
+    let concurrent = args[1] == "live"
+    if concurrent {
+        if engine.manage(100000, .Release(5))? != 12 { fail commit.Error.Invalid }
+    }
+    let pin = host.pin_archive(engine)?
+    defer host.Archive.close(move pin)
+    let second: Option<host.Archive> = try host.pin_archive(engine)
+    if second is .Some(duplicate) {
+        host.Archive.close(move duplicate)
+        fail commit.Error.Invalid
+    }
+    scope {
+        let work = fork {
+            let pending: Option<host.PreparedArchive> = try host.prepare_archive(pin, prefix, .Some(expected))
+            pending
+        }
+        let writer: Option<bool> = try {
+            if concurrent { during_transfer(mut engine)? }
+            true
+        }
+        let result = std.tasks.Task.join_ok(move work)
+        let .Some(true) = writer else { fail commit.Error.Invalid }
+        let .Some(prepared) = result else { fail commit.Error.Invalid }
+        let authorized = host.authorize_archive(engine, pin, prepared)?
+        let cas = fork {
+            let published: Option<host.Selection> = try host.finish_archive(pin, authorized)
+            published
+        }
+        let .Some(selection) = std.tasks.Task.join_ok(move cas) else { fail commit.Error.Invalid }
+        std.sys.Stdio.write_out("published ${selection.point.position} ${std.enc.hex_str(selection.token)}\n")?
+    }
+}
+
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
     let args = std.os.args()
-    if args.len() != 3 && (args.len() < 3 || (args[1] != "archive" && args[1] != "s3")) { return 2 }
+    if args.len() < 3 { return 2 }
     provide { zerolith.kvcheck.Gate } {
         try {
             if args[1] == "archive" {
@@ -133,7 +224,45 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std
             } else if args[1] == "s3" {
                 let port = std.num.parse_u64(args[2])?
                 provide { runtime.Curl, runtime.LoopbackS3(port, "zdb", 67108864) } { archive(args)? }
-            } else { branch_run(args[0], args[1])? }
+            } else if args.len() == 5 && (args[1] == "publish-local" || args[1] == "cold-local") {
+                provide { runtime.LocalObjects } { publication(args)? }
+            } else if args.len() == 5 && (args[1] == "publish" || args[1] == "cold") {
+                let port = std.num.parse_u64(args[3])?
+                provide { runtime.Curl, runtime.LoopbackS3(port, "zdb", 67108864) } { publication(args)? }
+            } else if args.len() == 5 && args[1] == "redirect-live" {
+                let port = std.num.parse_u64(args[3])?
+                let other = std.num.parse_u64(args[4])?
+                let database: types.DatabaseId = .{ bytes: [2; 16] }
+                let prefix = "database-v2/${std.enc.hex_str(database.bytes)}"
+                let db = branches.Database.open(args[0], .Recover, database)?
+                let engine = transactions.Engine.new(move db)
+                defer transactions.Engine.close(move engine)
+                let pin = host.pin_archive(engine)?
+                defer host.Archive.close(move pin)
+                let prepared = provide { runtime.Curl, runtime.LoopbackS3(port, "zdb", 67108864) } {
+                    host.prepare_archive(pin, prefix, .None)?
+                }
+                let authorized = host.authorize_archive(engine, pin, prepared)?
+                for (endpoint, bucket) in [(port, "other"), (other, "zdb")] {
+                    provide { runtime.Curl, runtime.LoopbackS3(endpoint, bucket, 67108864) } {
+                        let refused = try {
+                            let _ = host.finish_archive(pin, authorized)?
+                            false
+                        } catch { commit.Error.Invalid => true, _ => ? }
+                        if !refused { fail commit.Error.Corrupt }
+                    }
+                }
+                provide { runtime.Curl, runtime.LoopbackS3(port, "zdb", 67108864) } {
+                    let result = host.finish_archive(pin, authorized)?
+                    std.sys.Stdio.write_out("published ${result.point.position} ${std.enc.hex_str(result.token)}\n")?
+                }
+            } else if args.len() == 5 && (args[1] == "live" || args[1] == "advance-live") {
+                let port = std.num.parse_u64(args[3])?
+                provide { runtime.Curl, runtime.LoopbackS3(port, "zdb", 67108864), commit.Silent, std.tasks.PoolTasks } {
+                    live_publication(args)?
+                }
+            } else if args.len() == 3 { branch_run(args[0], args[1])? }
+            else { return 2 }
             0
         } catch {
             _ => {

@@ -54,6 +54,7 @@ ael.Flow("protected_branch_cases") {
     mode = "pipeline"
     steps = [
         ael.Step(ref.component("control").operation("provision")) { action = "Initialize two standalone databases without a tenant account. Repeat names, local IDs and request IDs. Reject swapped identity files, WAL, replica votes, manifests and cached results across the databases. Present two legacy stores with equal database IDs but different tenant IDs. Refuse both, including mixed old and new records, with original bytes and names untouched." },
+        "Introduce a legacy WAL suffix before a live pin, while the live worker owns its cut or during a quiescent upload. Refuse the pin or receipt without rewriting the source WAL or publishing a selector.",
         "Refuse legacy and foreign metadata even in interrupted temporary writes before repair or collection. Permit partial new writes with matching identity without promoting them.",
         "Reopen a valid database with an abandoned run. Reject generation zero, noncanonical names and mismatched run IDs including legacy WAL under a run name before collection. Preserve prior CLI retries across a zero-filled unpublished sibling without accepting mixed or published zero-filled records.",
         ael.Step(ref.component("branches").operation("fork")) { action = "From a reviewed customer-free template cut create protected A and B. Edit the template between creations. Both see only its selected schema and seed. Fork staging under each, then fork another staging under a different parent within A. Require all three names, refuse duplicates locally and grant no access through ancestry." },
@@ -90,6 +91,8 @@ impl.Bind(ref.flow("protected_branch_cases")) {
         impl.file("formal/branch_scope.py", purpose = "Check the two-customer, same-name reference cases and negative controls."),
         impl.file("formal/negative/storage_format.py", purpose = "Start two standalone servers and refuse legacy, mixed and foreign inputs without repair or collection."),
         impl.file("formal/vectors/legacy_stores.json", purpose = "Retain two acknowledged pre-release stores with different tenant IDs and the same database ID."),
+        impl.file("pkg/host/format_tests.blood", purpose = "Refuse legacy selector names and bytes before publishing objects."),
+        impl.file("pkg/host/mixed_wal_tests.blood", purpose = "Refuse an obsolete WAL suffix or damaged first frame before any upload or verification cleanup."),
         impl.file("pkg/replication/format_tests.blood", purpose = "Refuse foreign and obsolete replica metadata and votes before accepting a ballot."),
         impl.file("pkg/replication/vote_format_tests.blood", purpose = "Require strict standalone vote, request and decision schemas, including the nested leader vote."),
         impl.file("formal/ProtectedAdmission.tla", purpose = "Interleave grants to two protected branches, spare work, recovery and cancellation."),
@@ -100,6 +103,7 @@ impl.Bind(ref.flow("protected_branch_cases")) {
 
 impl.Bind(ref.decision("standalone_identity")) {
     verified_by = [
+        impl.file("formal/s3_restore.py", purpose = "Refuse obsolete keys throughout a paged S3 database prefix before publication or cold restore, including mixed archives."),
         impl.file("pkg/host/admission_tests.blood", purpose = "Keep the local data directory and identity consistent with the opened database before acknowledging changes."),
         impl.file("pkg/commit/recovery_admission_tests.blood", purpose = "Inject legacy names and changed selectors or runs during journal recovery. Preserve WAL and head before repair or promotion and recover the complete frame on retry."),
         impl.file("pkg/commit/receipt_admission_tests.blood", purpose = "Preserve a legacy command under a staged receipt name before collecting an unselected log. Permit a genuine interrupted receipt on retry."),

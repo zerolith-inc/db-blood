@@ -1,0 +1,174 @@
+namespace host
+
+// The CAS token covers the full record. A generation can have many WAL
+// extents, and a journal version is not the database-wide position.
+pub struct Selection {
+    token: [u8; 32],
+    point: Publication,
+}
+
+priv fn object_ref(objects: str, digest: [u8; 32]) -> ObjectRef {
+    ObjectRef { key: "$objects/v2-${std.enc.hex_str(digest)}", digest }
+}
+
+// ZAP2: database ID, generation, position, WAL end, manifest/head/WAL digests,
+// ordered run digests, then SHA-256 over all preceding bytes. Never
+// interpret untrusted strings as filenames. Relocating the directory is safe.
+priv fn selection_bytes(point: Publication, database: types.DatabaseId)
+    -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("ZAP2")
+    out.push_bytes(database.bytes)
+    out.push_u64_le(point.generation)
+    out.push_u64_le(point.position)
+    out.push_u64_le(point.end)
+    out.push_bytes(point.manifest.digest)
+    out.push_bytes(point.head.digest)
+    out.push_bytes(point.wal.digest)
+    for run in point.runs { out.push_bytes(run.digest) }
+    let token = std.crypto.sha256(out.view_of())
+    out.push_bytes(token)
+    out
+}
+
+priv fn ref_at(objects: str, data: [u8], at: u64) -> ObjectRef {
+    let digest: [u8; 32] = [0; 32]
+    for i in 0..32 { digest[i] = data[at + i] }
+    object_ref(objects, digest)
+}
+
+priv fn decode_selection(objects: str, database: types.DatabaseId, data: [u8])
+    -> Selection fails { commit.Error } {
+    if data.len() < 172 || (data.len() - 172) % 32 != 0 ||
+        !std.bytes.eq(data[0..4], "ZAP2") ||
+        !std.bytes.eq(data[4..20], database.bytes) { fail commit.Error.Corrupt }
+    let limit = data.len() - 32
+    let token = std.crypto.sha256(data[0..limit])
+    if !std.bytes.eq(data[limit..data.len()], token) { fail commit.Error.Corrupt }
+    let runs: Vec<ObjectRef> = []
+    let at = 140u64
+    while at < limit {
+        runs.push(ref_at(objects, data, at))
+        at += 32
+    }
+    Selection { token, point: .{
+        generation: std.bytes.load_u64_le(data, 20),
+        position: std.bytes.load_u64_le(data, 28),
+        end: std.bytes.load_u64_le(data, 36),
+        manifest: ref_at(objects, data, 44),
+        head: ref_at(objects, data, 76),
+        wal: ref_at(objects, data, 108),
+        runs,
+    } }
+}
+
+// Read only the atomic record. Restore verifies the referenced objects
+// again, even after an apparently successful publication.
+pub fn selected(objects: str, database: types.DatabaseId)
+    -> Option<Selection> needs { std.sys.Fs, runtime.Objects } fails { std.sys.IoError, commit.Error } {
+    if runtime.Objects.local() {
+        let lock = locked_dir(objects)?
+        defer std.sys.Fs.close_quiet(move lock)
+        let (current, _) = read_selection(pinned_dir(lock, objects), objects, database)?
+        return current
+    }
+    let (current, _) = read_selection(objects, objects, database)?
+    current
+}
+
+priv fn check_archive_name(name: str) fails { commit.Error } {
+    if name.len() == 64 { fail commit.Error.Corrupt }
+    check_key(name)?
+}
+
+// An interrupted rename leaves an empty file or a prefix of the next
+// record. Its length does not identify the number of runs. Check every
+// available identity byte without ever using the file for selection.
+priv fn check_local_selectors(dest: str, database: types.DatabaseId)
+    needs { std.sys.Fs } fails { std.sys.IoError, commit.Error } {
+    let names = std.sys.Fs.list_lossless(dest)?
+    if !names.invalid.is_empty() { fail commit.Error.Corrupt }
+    for entry in names.entries {
+        let name = entry.name
+        check_archive_name(name)?
+        if !name.starts_with(".selected") || !name.contains(".blood-tmp-") { continue }
+        if entry.kind != .File { fail commit.Error.Corrupt }
+        let file = std.sys.Fs.open("$dest/$name", .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move file)
+        let stat = std.sys.Fs.stat_fd(file)?
+        if stat.kind != .File || stat.nlink != 1 || stat.len > std.sys.MAX_FILE_LEN ||
+            types.durable_target(name, std.sys.Fs.native_fd(file).is_none()) != .Some("selected-v2") {
+            fail commit.Error.Corrupt
+        }
+        let expected = std.bytes.Bytes.new()
+        expected.push_str("ZAP2")
+        expected.push_bytes(database.bytes)
+        let n = std.num.min(stat.len, expected.len())
+        if !std.bytes.eq(std.sys.Fs.read_exact_at(file, 0, n)?, expected.view_of()[..n]) {
+            fail commit.Error.Corrupt
+        }
+    }
+}
+
+// Legacy runs and bare digest keys have no fixed name to probe. Inspect
+// only this database's prefix, retaining one page and a bounded set of
+// cursor digests. A stale or cyclic listing cannot establish absence.
+priv fn check_remote_keys(dest: str)
+    needs { runtime.Objects } fails { std.sys.IoError, commit.Error } {
+    let prefix = "$dest/"
+    let token = ""
+    let last = ""
+    let seen: Set<Vec<u8>> = Set.new()
+    for _ in 0..65536 {
+        let (keys, next) = runtime.Objects.list(prefix, token, 64)?
+        if !keys.is_empty() {
+            if !(last.cmp(keys[0]) is .Less) { fail commit.Error.Corrupt }
+            last = keys[keys.len() - 1].clone()
+        }
+        for key in keys {
+            let .Ok(name) = try key.strip_prefix(prefix) else { fail commit.Error.Corrupt }
+            if name.contains("/") { continue }
+            check_archive_name(name)?
+        }
+        if next.is_empty() { return }
+        if !seen.insert(std.crypto.sha256(std.bytes.of_str(next)).to_vec()) { fail commit.Error.Corrupt }
+        token = next
+    }
+    fail commit.Error.Corrupt
+}
+
+priv fn check_archive_keys(dest: str, database: types.DatabaseId)
+    needs { std.sys.Fs, runtime.Objects } fails { std.sys.IoError, commit.Error } {
+    if runtime.Objects.local() { check_local_selectors(dest, database)? }
+    else { check_remote_keys(dest)? }
+}
+
+// Local callers hold the publication lock. A publisher can exit after
+// rename, so stabilize that name and reused objects before reading.
+priv fn read_selection(dest: str, objects: str, database: types.DatabaseId)
+    -> (Option<Selection>, str) needs { std.sys.Fs, runtime.Objects } fails { std.sys.IoError, commit.Error } {
+    if database.bytes == [0; 16] { fail commit.Error.Invalid }
+    if runtime.Objects.local() {
+        check_local_selectors(dest, database)?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dest))?
+    } else {
+        if objects != "database-v2/${std.enc.hex_str(database.bytes)}" { fail commit.Error.Invalid }
+        check_remote_keys(dest)?
+        let legacy = try {
+            let _ = runtime.Objects.selector("$dest/selected")?
+            true
+        } catch {
+            std.sys.IoError { kind: .NotFound, .. } => false,
+            _ => ?
+        }
+        if legacy { fail commit.Error.Corrupt }
+    }
+    let (data, tag) = try {
+        runtime.Objects.selector("$dest/selected-v2")?
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return (.None, ""),
+        _ => ?
+    }
+    // Returned object paths must outlive the pinned directory descriptor.
+    (.Some(decode_selection(objects, database, data)?), tag)
+}

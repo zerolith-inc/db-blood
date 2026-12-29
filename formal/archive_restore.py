@@ -25,6 +25,39 @@ cases = dict(branch["scenario"]())
 WAL, HEAD = Path("log2-1/wal.v2"), Path("log2-1/head.v2")
 
 
+def lineage(work):
+    shutil.copy(Path(__file__).with_name("ArchiveLineage.tla"), work)
+    for fault in ("none", "position", "forget", "image", "overwrite"):
+        (work / "ArchiveLineage.cfg").write_text(
+            f'INIT Init\nNEXT Next\nINVARIANT ExtendsSelection Cases\nCONSTANT Fault = "{fault}"\n')
+        run = subprocess.run(["tlc", "-workers", "1", "ArchiveLineage"], cwd=work,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60)
+        if fault == "none":
+            if run.returncode or "Model checking completed. No error has been found." not in run.stdout:
+                raise AssertionError(run.stdout)
+            compare("lineage outcomes", sorted(re.findall(
+                r'^<<"lineage", "([AB])", ([23]), (TRUE|FALSE)>>$', run.stdout, re.M)),
+                [("A", "2", "TRUE"), ("A", "3", "TRUE"), ("B", "2", "TRUE"), ("B", "3", "FALSE")])
+            compare("retries after stale CAS", sorted(re.findall(
+                r'^<<"race", (TRUE|FALSE), (\d+), (TRUE|FALSE)>>$', run.stdout, re.M)),
+                [("FALSE", "3", "TRUE"), ("FALSE", "99", "FALSE"),
+                 ("TRUE", "3", "TRUE"), ("TRUE", "4", "TRUE"), ("TRUE", "99", "FALSE")])
+            compare("compacted histories", sorted(re.findall(
+                r'^<<"compact", "([AB])", "(\w+)", (TRUE|FALSE)>>$', run.stdout, re.M)),
+                [(w, phase, str(w == "A").upper()) for w in "AB" for phase in ("afterRetry", "direct", "retried")])
+        else:
+            witness = {
+                "position": ('writer = "B"', 'selected = 3', 'published = TRUE'),
+                "overwrite": ('phase = "checked"', 'selected = 3', 'published = FALSE'),
+                "forget": ('writer = "A"', 'selected = 2', 'published = FALSE'),
+                "image": ('writer = "B"', 'selected = 5', 'published = TRUE'),
+            }[fault]
+            state = {"image": "State 6:", "overwrite": "State 7:"}.get(fault, "State 5:")
+            if not run.returncode or "Invariant ExtendsSelection is violated." not in run.stdout or not all(
+                    line in run.stdout.split(state)[-1] for line in witness):
+                raise AssertionError(run.stdout)
+
+
 def schedules(work):
     shutil.copy(Path(__file__).with_name("ArchiveRestore.tla"), work)
 
@@ -184,6 +217,58 @@ def refused(command):
     compare("refuse restore", (p.returncode, p.stdout), (1, "refused\n"))
 
 
+def restore_lineage(refs, position, end):
+    # Derive the receipt independently from the requested ZAP2 record.
+    ids = bytes([2]) * 16
+    digests = [bytes.fromhex(digest) for _, digest in refs]
+    record = b"ZAP2" + ids + struct.pack("<QQQ", 1, position, end) + b"".join(digests)
+    token = hashlib.sha256(record).digest()
+    receipt = b"ZAL3" + digests[0] + struct.pack("<Q", end) + digests[2] + token + token
+    return receipt + hashlib.sha256(receipt).digest()
+
+
+def staged_lineage(root, files, points):
+    refs = publication(root / "receipts", files, points[12])
+    receipt = restore_lineage(refs, 12, points[12][1])
+    linked = b"ZAL4" + receipt[4:-32] + bytes(range(32))
+    linked += hashlib.sha256(linked).digest()
+    db = root / "staged-lineage"
+    stage(db, files, points[12])
+    log = db / WAL.parent
+    name = ".lineage.v3.blood-tmp-7-8"
+    for record in (receipt, linked):
+        for partial in (b"ZAL", record[:17], record, bytes(len(record))):
+            (log / name).write_bytes(partial)
+            invoke(db, "inspect", cases["edit"])
+            compare("never promote scratch", (log / "lineage.v3").exists(), False)
+        (log / name).unlink()
+        (log / "lineage.v3").write_bytes(record)
+        invoke(db, "inspect", cases["edit"])
+        (log / "lineage.v3").unlink()
+
+    # Recovery must refuse the mixed namespace before repairing a torn
+    # tail, collecting another log or discarding the interrupted upload.
+    (db / WAL).write_bytes((db / WAL).read_bytes() + files[WAL][points[12][1]:][:3])
+    scratch = db / ".archive-v2"
+    scratch.mkdir()
+    (scratch / "marker").write_bytes(b"preserve")
+    retired = db / "log2-0"
+    retired.mkdir()
+    for directory, key, bad in [
+        (log, name, b"ZAL2"), (retired, name, b"ZAL1"),
+        (log, name, receipt[:4] + bytes(32)),
+        (log, name, bytes(32) + b"ZAL1"),
+        (log, name + "-extra", receipt), (log, ".lineage.blood-tmp-7-8", receipt),
+        (log, "lineage.v3", receipt[:17]), (retired, "lineage.v3", linked[:172]),
+    ]:
+        path = directory / key
+        path.write_bytes(bad)
+        before = contents(db)
+        invoke(db, "inspect")
+        compare("preserve mixed lineage", contents(db), before)
+        path.unlink()
+
+
 def host_cases(root, files, points, plans):
     for position, stop in sorted(plans):
         work = root / f"host-{position}-{stop}"
@@ -219,7 +304,8 @@ def host_cases(root, files, points, plans):
         command = request(target, refs, position, end)
         p = subprocess.run(command, capture_output=True, text=True, timeout=10)
         compare("reported restore position", (p.returncode, p.stdout), (0, f"restored {position}\n"))
-        expected = files | {HEAD: head, WAL: files[WAL][:end]}
+        expected = files | {HEAD: head, WAL: files[WAL][:end],
+                            Path("log2-1/lineage.v3"): restore_lineage(refs, position, end)}
         compare("published bytes", contents(target / "db.v2"), expected)
         refused(command)
         compare("preserve target", contents(target / "db.v2"), expected)
@@ -227,9 +313,50 @@ def host_cases(root, files, points, plans):
         compare("preserve archive", contents(work / "objects"), before)
 
 
+def local_surplus(root, files, point, stale):
+    # Keep the third frame outside the durable floor. Its genuine header
+    # and every visible byte of the journal lengths must admit a torn write.
+    _, end = point
+    wal = files[WAL]
+    for visible in (*range(60, 69), len(wal) - end):
+        db, dest = root / f"floor-{visible}", root / f"objects-{visible}"
+        stage(db, files, point)
+        dest.mkdir(mode=0o700)
+        (db / WAL).write_bytes(wal[:end + visible])
+        result = subprocess.check_output([sys.argv[1], db, "publish-local", "-", dest, "-"], timeout=10)
+        compare("only the durable prefix", result.split()[:2], [b"published", b"12"])
+        compare("surplus preserved", (db / WAL).read_bytes(), wal[:end + visible])
+
+    # Recompute the header CRC32C so only the inner lengths reveal the
+    # boundary between the genuine surplus frame and the legacy record.
+    db, dest = root / "mixed-floor", root / "mixed-objects"
+    stage(db, files, point)
+    dest.mkdir(mode=0o700)
+
+    def header_crc(data):
+        crc = 0xffffffff
+        for byte in data[end:end + 56]:
+            crc ^= byte
+            for _ in range(8):
+                crc = (crc >> 1) ^ (0x82f63b78 if crc & 1 else 0)
+        return struct.pack("<I", crc ^ 0xffffffff)
+
+    compare("genuine header CRC", header_crc(wal), wal[end + 56:end + 60])
+    mixed = bytearray(wal + stale)
+    for extra in (0, 1):
+        struct.pack_into("<I", mixed, end + 52, len(mixed) - end + extra)
+        mixed[end + 56:end + 60] = header_crc(mixed)
+        (db / WAL).write_bytes(mixed)
+        before = contents(db)
+        refused([sys.argv[1], db, "publish-local", "-", dest, "-"])
+        compare("mixed source unchanged", contents(db), before)
+        compare("no upload", list(dest.iterdir()), [])
+
+
 def legacy_staging(root, files, points):
     old = json.loads(Path(__file__).with_name("vectors").joinpath("legacy_stores.json").read_text())[0]
     stale = bytes.fromhex(old["db/log-0/wal"])
+    local_surplus(root, files, points[12], stale)
     db = root / "interrupted"
     db.mkdir()
     for action, expected in cases.items():
@@ -369,7 +496,9 @@ def dependency_staging(root, files, points):
     compare("no staging for wrong position", list(target.iterdir()), [])
     result = subprocess.run(request(target, refs, 12, end), capture_output=True, timeout=10)
     compare("retry original publication", (result.returncode, result.stdout), (0, b"restored 12\n"))
-    compare("retry installed bytes", contents(target / "db.v2"), files | {HEAD: head, WAL: wal[:end]})
+    expected = files | {HEAD: head, WAL: wal[:end],
+                        Path("log2-1/lineage.v3"): restore_lineage(refs, 12, end)}
+    compare("retry installed bytes", contents(target / "db.v2"), expected)
 
 
 def host_faults(root, files, points):
@@ -439,6 +568,7 @@ def host_faults(root, files, points):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
+        lineage(root)
         plans = schedules(root)
         files, points = archive(root / "source")
         kills = 0
@@ -452,6 +582,7 @@ if __name__ == "__main__":
         damaged = damage(root, files, points)
         compare("reached", (kills, damaged), (4, 4))
         controls(root, files, points)
+        staged_lineage(root, files, points)
         legacy_staging(root, files, points)
         host_cases(root, files, points, plans)
         dependency_staging(root, files, points)
