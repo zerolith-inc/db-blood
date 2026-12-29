@@ -190,7 +190,7 @@ def run(root, port, stack, *, slow=False):
             with HISTORY.connect(dsn, autocommit=True) as conn:
                 conn.execute("CREATE TABLE items(id bigint PRIMARY KEY, label text)")
                 published(2)
-                conn.execute(f"INSERT INTO items VALUES (1,'{'x' * (4 * 1024 * 1024)}')")
+                conn.execute(f"INSERT INTO items VALUES (1,'{'x' * (8 * 1024 * 1024)}')")
                 published(3, timeout=18)
                 compare("one slow HA WAL PUT", len(uploads) == 1 and uploads[0] > 5, True)
                 started.clear()
