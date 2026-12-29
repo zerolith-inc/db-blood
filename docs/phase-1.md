@@ -331,6 +331,11 @@ The failed portal keeps its name and rejects Execute with `55000`, but its
 scan no longer prevents ADD COLUMN. The process checks cover a table scan,
 a regclass OID lookup and INSERT RETURNING.
 
+A [bound regclass lookup](../formal/regclass_portal_process.py) keeps the OID
+of each name across explicit Sync. If a temporary table later shadows a
+public one, a fresh lookup sees the temporary OID while the earlier portal
+still returns the public OID.
+
 RELEASE promotes open portals and preserves each portal's original view of
 private writes. Retrying it after a row lock wait preserves later completed
 writes for subsequently bound portals and for commit.
@@ -492,6 +497,8 @@ failure sends no duplicate. Extended SET remains a separate target.
 The [bytea probe](../formal/bytea_process.py) checks inferred and explicit OID 17, arbitrary binary data, hex and escape input, NULL, empty values, primary and secondary indexes, rollback and committed rows after a release server restart. Text output uses PostgreSQL's default lowercase hex form.
 
 The [SELECT lower bound probe](../formal/lower_bound_process.py) checks `>=` on stored bigint, text and bytea columns with literals and parameters. It covers signed extremes, NULL, ties, type errors and index creation.
+
+The [pool comparison](../formal/jdbc_process.py) uses pgJDBC 42.7.8, extended queries and forced binary transfers. Temporary tables default to preserving rows across commits in one physical session. Names are local to that session. Forks and recovery exclude those rows. Work sessions with a budget reject temporary creation with `0A000` until temporary spend can be recorded.
 
 The [pgJDBC 42.7.8 connection test](../.ael/startup.k) connects to the local `main` with the JVM set to UTC. It checks `DateStyle=ISO`, `TimeZone=UTC` and the effect of the driver's standalone `SET application_name`. Connection pool operations that use the extended query protocol have separate acceptance criteria.
 
