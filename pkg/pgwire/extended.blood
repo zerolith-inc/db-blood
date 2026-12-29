@@ -15,6 +15,19 @@ pub enum Action {
 }
 
 pub fn Cycle.new() -> Cycle { .{} }
+// Only a complete extended message can share the current SQL turn.
+// Recovery uses skipped() at the normal admission boundary.
+pub fn Cycle.buffered(c: Cycle, input: [u8]) -> Option<u8> {
+    if input.is_empty() || c.stage == .Discard { return .None }
+    match input[0] {
+        'P' | 'B' | 'D' | 'E' | 'C' | 'H' | 'S' => {
+            let .Ok(.Some(_)) = try frame_size(input) else { return .None }
+            .Some(input[0])
+        },
+        _ => .None,
+    }
+}
+
 pub fn Cycle.active(c: Cycle) -> bool { c.stage != .Idle }
 
 // A Simple Query owns its ReadyForQuery, even before the next Sync.
@@ -80,7 +93,7 @@ priv fn parse_message(body: [u8]) -> Action fails { StringError } {
     let count = std.bytes.load_u16_be(body, at).to_u64()
     at += 2
     if body.len() != at + count * 4 { return .Reject("08P01") }
-    let types: Vec<u32> = []
+    let types: Vec<u32> = Vec.with_capacity(count)
     for i in 0..count { types.push(std.bytes.load_u32_be(body, at + 4 * i)) }
     .Parse(name, sql, types)
 }
@@ -99,7 +112,7 @@ priv fn bind_message(mut c: Cycle, body: [u8]) -> Action fails { StringError } {
     if at + 2 > body.len() { return .Bind(portal, statement, codes, .{ fault: .Header }) }
     let count = std.bytes.load_u16_be(body, at).to_u64()
     at += 2
-    let values: Vec<executor.Input> = []
+    let values: Vec<executor.Input> = Vec.with_capacity(std.num.min(count, (body.len() - at) / 4))
     for i in 0..count {
         if at + 4 > body.len() || (codes > 1 && i >= codes) { break }
         let format = if codes == 0 { 0u16 }
@@ -119,7 +132,7 @@ priv fn bind_message(mut c: Cycle, body: [u8]) -> Action fails { StringError } {
     if body.len() != at + 2 * outputs {
         return .Bind(portal, statement, codes, .{ count, values, fault: .Body })
     }
-    let formats: Vec<u16> = []
+    let formats: Vec<u16> = Vec.with_capacity(outputs)
     for i in 0..outputs { formats.push(std.bytes.load_u16_be(body, at + 2 * i)) }
     .Bind(portal, statement, codes, .{ count, values, formats })
 }
@@ -194,16 +207,25 @@ priv fn decode_action(mut c: Cycle, tag: u8, body: [u8]) -> Action fails { Strin
 }
 
 pub fn Cycle.synced(mut c: Cycle, mut h: Handshake, state: executor.State, name: Option<str>, interval: str) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(16)
+    c.append_sync(mut out, mut h, state, name, interval)?
+    out.into_vec()
+}
+
+pub fn Cycle.append_sync(mut c: Cycle, mut out: std.bytes.Bytes, mut h: Handshake, state: executor.State, name: Option<str>, interval: str) fails { Error } {
     c.stage = .Idle
-    let out: Vec<u8> = []
     ready(mut out, mut h, state, name, interval)?
-    out
 }
 
 pub fn Cycle.reject(mut c: Cycle) { c.stage = .Discard }
 
 pub fn Cycle.encode(mut c: Cycle, reply: executor.Reply) -> Vec<u8> fails { Error } {
-    let out: Vec<u8> = []
+    let out = std.bytes.Bytes.with_capacity(128)
+    c.append_reply(mut out, reply)?
+    out.into_vec()
+}
+
+pub fn Cycle.append_reply(mut c: Cycle, mut out: std.bytes.Bytes, reply: executor.Reply) fails { Error } {
     if reply.parameter_types is .Some(types) {
         if c.stage != .Statement { fail Error.InvalidReply }
         let at = begin_frame(mut out, 't')
@@ -211,12 +233,12 @@ pub fn Cycle.encode(mut c: Cycle, reply: executor.Reply) -> Vec<u8> fails { Erro
         for oid in types { out.push_u32_be(oid) }
         end_frame(mut out, at)?
     }
-    if reply.waiting && !reply.copying { return out }
+    if reply.waiting && !reply.copying { return }
     // A transaction warning belongs to its Execute, before CommandComplete.
     if c.stage == .Active && reply.results.len() == 2 && reply.results[0] is .Warning(_) {
         if reply.results[1] is .Failure(_) { c.reject() }
         else if !(reply.results[1] is .Command(_) || reply.results[1] is .SetApplicationName(_)) { fail Error.InvalidReply }
-        return encode_results(reply, false, [])?
+        return encode_results(mut out, reply, false, [])?
     }
     if reply.results.len() != 1 { fail Error.InvalidReply }
     let stage = std.mem.replace(mut c.stage, .Active)
@@ -224,19 +246,18 @@ pub fn Cycle.encode(mut c: Cycle, reply: executor.Reply) -> Vec<u8> fails { Erro
         c.reject()
         failed_rows(mut out, reply, false)?
         diagnostic(mut out, err)?
-        return out
+        return
     }
     match stage {
-        .Parsing => ['1', 0, 0, 0, 4],
-        .Closing => ['3', 0, 0, 0, 4],
-        .Binding => ['2', 0, 0, 0, 4],
+        .Parsing => out.push_bytes(['1', 0, 0, 0, 4]),
+        .Closing => out.push_bytes(['3', 0, 0, 0, 4]),
+        .Binding => out.push_bytes(['2', 0, 0, 0, 4]),
         .Statement | .Portal => {
             if reply.results[0] is .Rows { fields, .. } {
                 describe(mut out, fields, reply.formats)?
             } else { out.push_bytes(['n', 0, 0, 0, 4]) }
-            out
         },
-        .Active => encode_results(reply, false, reply.formats)?,
+        .Active => encode_results(mut out, reply, false, reply.formats)?,
         _ => fail Error.InvalidReply,
     }
 }

@@ -9,40 +9,55 @@ priv fn successor(key: Vec<u8>) -> Option<Vec<u8>> {
 }
 
 priv fn changed(db: branches.Database, tx: Transaction) -> bool fails { branches.Error } {
+    for key in tx.points.items_view() {
+        if db.changed_admitted(tx.access, tx.reader, key, successor(key), tx.own_allocations)? { return true }
+    }
     for span in tx.reads {
         if db.changed_admitted(tx.access, tx.reader, span.lower, span.upper, tx.own_allocations)? { return true }
     }
     false
 }
 
-// No entry means consult the pinned reader. A private tombstone is an
-// entry and terminates lookup just like a private empty byte string.
-priv fn last_edit(tx: Transaction, key: Vec<u8>, before: u64) -> Option<u64> {
-    let .Some(positions) = tx.places.get_view(key) else { return .None }
-    let j = positions.len()
-    while j > 0 {
-        j -= 1
-        if positions[j] < before { return .Some(positions[j]) }
+// The latest write is a single lookup. Only a historical statement
+// or portal cut may need to follow earlier writes of the same key.
+// Tombstones are entries too and terminate the search.
+priv struct EditIndex {
+    latest: Map<Vec<u8>, u64> = Map.new(),
+    previous: Vec<Option<u64>> = [],
+}
+
+priv fn find_edit(places: EditIndex, key: Vec<u8>, before: u64) -> Option<u64> {
+    let at = places.latest.lookup(key)
+    while at is .Some(i) {
+        if i < before { return .Some(i) }
+        at = places.previous[i]
     }
     .None
 }
 
-priv fn push_edit(mut tx: Transaction, change: types.Change) {
-    let positions = tx.places.remove(change.key) ?? []
-    positions.push(tx.edits.len())
-    tx.places.insert(change.key.clone(), move positions)
-    tx.edits.push(change.clone())
+priv fn append_edit(mut places: EditIndex, mut edits: Vec<types.Change>, change: types.Change) {
+    places.previous.push(places.latest.lookup(change.key))
+    places.latest.insert(change.key.clone(), edits.len())
+    edits.push(change.clone())
 }
 
-// Rollback and retry discard a suffix of the log and of its index.
-priv fn truncate_edits(mut tx: Transaction, size: u64) {
-    for i in size..tx.edits.len() {
-        let key = tx.edits[i].key.clone()
-        let positions = tx.places.remove(key) ?? []
-        positions.retain { at => at < size }
-        if !positions.is_empty() { tx.places.insert(key, move positions) }
+priv fn rewind_edits(mut places: EditIndex, mut edits: Vec<types.Change>, size: u64) {
+    let i = edits.len()
+    while i > size {
+        i -= 1
+        if places.previous[i] is .Some(pos) { places.latest.insert(edits[i].key.clone(), pos) }
+        else { let _ = places.latest.remove(edits[i].key) }
     }
-    tx.edits.truncate(size)
+    places.previous.truncate(size)
+    edits.truncate(size)
+}
+
+priv fn last_edit(tx: Transaction, key: Vec<u8>, before: u64) -> Option<u64> {
+    find_edit(tx.places, key, before)
+}
+
+priv fn truncate_edits(mut tx: Transaction, size: u64) {
+    rewind_edits(mut tx.places, mut tx.edits, size)
 }
 
 // A private definition and its derived metadata must share the same fate.
@@ -96,7 +111,7 @@ pub fn Engine.origin(mut e: Engine, id: u64, key: Vec<u8>) -> Option<(u64,Vec<u8
         return .Some((e.active[i].branch, value.clone()))
     }
     if e.active[i].level is .Serializable {
-        e.active[i].reads.push(.{ lower: key.clone(), upper: successor(key) })
+        let _ = e.active[i].points.insert(key.clone())
     }
     e.db.origin(e.active[i].reader, key)?
 }
