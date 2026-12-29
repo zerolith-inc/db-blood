@@ -60,7 +60,7 @@ Indexes:
 """
 
 
-def catalog_scalars(conn):
+def catalog_scalars(conn, longest):
     def expect(sql, result):
         observed = client["observe"](conn, sql)
         reference = dict(sql=sql, results=[result], state="IDLE")
@@ -90,6 +90,32 @@ def catalog_scalars(conn):
     select("SELECT relkind='row', relkind='row'::text, 'r'::text=relkind, "
            "CASE WHEN true THEN 'x' ELSE 'y'::text END, true::text" + indexed,
            [boolean] * 3 + [("case", 25), ("text", 25)], [["t", "f", "t", "x", "true"]])
+    matched = select("SELECT relname FROM pg_catalog.pg_class WHERE relkind IN ('row',relname::text) "
+                     "AND relname='notes'", [("relname", 19)], [["notes"]])
+    changed = deepcopy(matched)
+    changed["results"][0].update(tag="SELECT 0", rows=[])
+    dml["reject_change"]("mixed IN row selection", changed, matched)
+    select("SELECT relkind IN ('row','z'::text), relkind NOT IN ('row','z'::text,NULL), "
+           "relkind IN ('row',relname), relkind=relname, relkind ~ '^r$'" + indexed,
+           [boolean] * 5, [["t", "f", "t", "f", "t"]])
+
+    # A name literal is clipped to 63 bytes. A text operand remains intact
+    # unless it belongs to a group of constants coerced to a name array.
+    longer = f"'{longest}b'"
+    select(f"SELECT relname={longer}, relname={longer}::text, relname ~ '^({longest})$', "
+           f"relname IN ({longer}::text,'z'::text), relname IN ({longer}::text,relkind::text), "
+           f"relname IN ({longer}::text,CASE WHEN true THEN relkind::text ELSE 'z' END) "
+           f"FROM pg_catalog.pg_class WHERE relname='{longest}'",
+           [boolean] * 6, [["t", "f", "t", "t", "f", "f"]])
+    repeated = select("SELECT nspname,nspname" + public + " ORDER BY nspname",
+                      [("nspname", 19)] * 2, [["public", "public"]])
+    changed = deepcopy(repeated)
+    changed["results"][0]["fields"][1][1] = 25
+    dml["reject_change"]("duplicate target type", changed, repeated)
+    select("SELECT nspname,pg_namespace.nspname" + public + " ORDER BY nspname",
+           [("nspname", 19)] * 2, [["public", "public"]])
+    select("SELECT nspname::text AS n,nspname::text AS n" + public + " ORDER BY n",
+           [("n", 25)] * 2, [["public", "public"]])
     select("SELECT '2200'=oid, oid='0x898', oid=2200, '00002200'=oid" + public,
            [boolean] * 4, [["t", "t", "t", "f"]])
     cases = ("SELECT CASE WHEN true THEN '0042' ELSE 1 END, CASE WHEN false THEN 1 END, "
@@ -103,6 +129,19 @@ def catalog_scalars(conn):
 
     empty = " FROM pg_catalog.pg_namespace WHERE false"
     for sql, code, position in [
+        ("SELECT relhasindex IN ('bogus','abc'::text) FROM pg_catalog.pg_class WHERE false", "22P02", 24),
+        ("SELECT relhasindex IN ('abc'::text,'bogus') FROM pg_catalog.pg_class WHERE false", "42883", 20),
+        ("SELECT relchecks='32770x' FROM pg_catalog.pg_class WHERE false", "22003", 18),
+        ("SELECT relchecks='32768x' FROM pg_catalog.pg_class WHERE false", "22P02", 18),
+        ("SELECT CASE WHEN false THEN '2147483650x' ELSE 1 END" + empty, "22003", 29),
+        ("SELECT CASE WHEN false THEN '2147483648x' ELSE 1 END" + empty, "22P02", 29),
+        ("SELECT nspname AS n,oid AS n" + public + " ORDER BY n", "42702", 91),
+        ("SELECT nspname AS n,nspname::text AS n" + empty + " ORDER BY n", "42702", 90),
+        ("SELECT a.nspname AS n,b.nspname AS n FROM pg_catalog.pg_namespace a, "
+         "pg_catalog.pg_namespace b WHERE false ORDER BY n", "42702", 117),
+        ("SELECT nspname" + empty + " ORDER BY 2", "42P10", 66),
+        ("SELECT nspname" + empty + " ORDER BY 0", "42P10", 66),
+        ("SELECT nspname" + empty + " ORDER BY 'x'", "42601", 66),
         ("SELECT CASE WHEN true THEN 'oops' ELSE 1 END" + public, "22P02", 28),
         ("SELECT CASE WHEN false THEN 'oops' ELSE 1 END" + empty, "22P02", 29),
         ("SELECT CASE WHEN true THEN 1 WHEN false THEN 'oops' END" + empty, "22P02", 46),
@@ -174,7 +213,12 @@ def exercise(dsn):
                 changed = deepcopy(observed)
                 changed["results"][0]["fields"][0][1] = 0
                 dml["reject_change"](sql, changed, reference)
-        catalog_scalars(conn)
+        longest = "a" * 63
+        script = f"CREATE TABLE {longest} (k bigint);\n\\t off\n\\d public.{longest}\n"
+        display = (f'CREATE TABLE\nTable "public.{longest}"\n'
+                   'Column|Type|Collation|Nullable|Default\nk|bigint|||\n')
+        check("maximum length name", client["psql"](dsn, script, script=True), (0, display.encode(), b""))
+        catalog_scalars(conn, longest)
         index_keywords(conn)
     finally:
         conn.finish()
