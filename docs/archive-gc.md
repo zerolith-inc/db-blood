@@ -77,6 +77,16 @@ is still `local`. Each profile requires its own private data directory.
 zerolith start --profile single_s3 --data-dir writer --s3-port 9000 --bucket zdb
 ```
 
+Grant ListObjectsV2 on the bucket for the database prefix, GET on its
+objects and conditional PUT with `If-None-Match` and `If-Match`. GET must
+return strong ETags. On first start the writer checks that the generated
+`database-v2/<id>/` prefix is empty, conditionally creates the immutable
+empty WAL and reads it back before creating any local database files.
+Other database prefixes can share the bucket. If initialization stops
+after the PUT, that prefix can retain an unselected WAL. Retry with the
+empty directory to generate a new ID. Only a verified publication creates
+a restore point.
+
 Save the 32-digit hexadecimal database ID printed to stderr outside the
 writer disk. The server uses `database-v2/<id>/` in the bucket. Restart a
 surviving writer with the same arguments, including during an S3 outage.

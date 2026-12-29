@@ -46,11 +46,49 @@ priv fn identity(data: [u8], profile: Profile) -> types.DatabaseId fails { commi
 
 pub fn Local.open(path: str) -> Local needs { std.sys.Fs, std.sys.Random, commit.Events }
     fails { std.sys.IoError, std.os.Errno, commit.Error, branches.Error } {
-    Local.open_profile(path, .Local)?
+    finish_open(path, begin_open(path, .Local)?)?
 }
 
-pub fn Local.open_profile(path: str, profile: Profile) -> Local needs { std.sys.Fs, std.sys.Random, commit.Events }
+// A missing selector alone cannot distinguish a fresh prefix from a missing
+// bucket. Claim the initial empty WAL with If-None-Match and verify readback.
+// Only the archive worker may publish a selector after replay.
+priv fn bootstrap_archive(database: types.DatabaseId) needs { runtime.Objects }
+    fails { std.sys.IoError, commit.Error } {
+    let prefix = "database-v2/${std.enc.hex_str(database.bytes)}"
+    let (keys, next) = runtime.Objects.list("$prefix/", "", 1)?
+    if !keys.is_empty() || !next.is_empty() { fail commit.Error.Unavailable }
+    let wal = object_ref(prefix, std.crypto.sha256([]))
+    if !runtime.Objects.publish(wal.key, [], "")? { fail commit.Error.Unavailable }
+    let (bytes, _) = runtime.Objects.selector(wal.key)?
+    if !bytes.is_empty() { fail commit.Error.Unavailable }
+}
+
+pub fn Local.open_profile(path: str, profile: Profile) -> Local
+    needs { std.sys.Fs, std.sys.Random, commit.Events, runtime.Objects }
     fails { std.sys.IoError, std.os.Errno, commit.Error, branches.Error } {
+    let opening = begin_open(path, profile)?
+    if opening.mode == .Create && profile == .SingleS3 {
+        try { bootstrap_archive(opening.database)? } catch {
+            err => {
+                let Opening { lock, .. } = move opening
+                std.sys.Fs.close_quiet(move lock)
+                fail err
+            },
+        }
+    }
+    finish_open(path, move opening)?
+}
+
+priv linear struct Opening {
+    lock: std.os.Fd,
+    profile: Profile,
+    mode: commit.Mode,
+    data: std.bytes.Bytes,
+    database: types.DatabaseId,
+}
+
+priv fn begin_open(path: str, profile: Profile) -> Opening needs { std.sys.Fs, std.sys.Random }
+    fails { std.sys.IoError, std.os.Errno, commit.Error } {
     let lock = locked_dir(path)?
     errdefer std.sys.Fs.close_quiet(move lock)
     let root = pinned_dir(lock, path)
@@ -64,8 +102,20 @@ pub fn Local.open_profile(path: str, profile: Profile) -> Local needs { std.sys.
         std.sys.Fs.read_regular_bounded_nofollow(file, 25)?
     }
     let database = identity(data.view_of(), profile)?
+    Opening { lock: move lock, profile, mode, data: move data, database }
+}
+
+priv fn finish_open(path: str, move opening: Opening) -> Local needs { std.sys.Fs, commit.Events }
+    fails { std.sys.IoError, commit.Error, branches.Error } {
+    let Opening { lock, profile, mode, data, database } = move opening
+    errdefer std.sys.Fs.close_quiet(move lock)
+    let root = pinned_dir(lock, path)
+    let file = "$root/identity.v2"
     let dir = "$root/db.v2"
-    if mode == .Create { std.sys.Fs.create_dir_mode(dir, 0o700)? }
+    if mode == .Create {
+        if commit.data_mode(root)? != .Create { fail commit.Error.Invalid }
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+    }
     // Open through the lock, but keep the configured path for publication
     // checks. A pinned descriptor follows a rename of the entire data root.
     let configured = commit.DataRoot { path: path.clone(), identity: data.clone(), locked: std.sys.Fs.stat_fd(lock)? }
