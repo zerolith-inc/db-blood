@@ -56,7 +56,7 @@ python3 -I wake.py
 python3 -I register.py
 
 # Keep TLC state, crash traces and generated modules out of the checkout.
-for model in BranchProtection ProtectedAdmission Visibility Transaction AllocationOrder CounterRead SavepointWaiters Retention Extended SimpleWait Portals PortalView PortalError Rebind ForkOrder RecoveryOrder MemberStart Quorum Handoff PeerDecision Admission Review Budget WorkReservation Outcome ForkRecovery AuthorityRetry RequestRecovery DropIndexOwner BranchExpiry ExpiryFloor HistoryClock BatchExpiry CommandReplay; do
+for model in BranchProtection ProtectedAdmission Visibility Transaction AllocationOrder CounterRead SavepointWaiters Retention Extended SimpleWait Portals NamedBindings PortalView PortalError Rebind ForkOrder RecoveryOrder MemberStart Quorum Handoff PeerDecision Admission Review Budget WorkReservation Outcome ForkRecovery AuthorityRetry RequestRecovery DropIndexOwner BranchExpiry ExpiryFloor HistoryClock BatchExpiry CommandReplay; do
     cp "$model.tla" "$model.cfg" "$work"
     (
         cd "$work"
@@ -98,6 +98,11 @@ for witness in '"first denied"' '"pinned finish"' '"next denied"' '"resume denie
         exit 1
     }
 done
+
+grep -Fxq '<<"named results", <<1, 1, 1>>, <<1, 2, 2>>>>' "$work/NamedBindings.log" || {
+    echo "Missing NamedBindings results after commit and reprepare" >&2
+    exit 1
+}
 
 for witness in 'late admission' 'before ttl' 'inclusive' 'retired history'; do
     grep -Fxq "\"$witness\"" "$work/HistoryClock.log" || {

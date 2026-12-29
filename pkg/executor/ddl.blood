@@ -137,14 +137,26 @@ priv fn read_schema(mut e: transactions.Engine, tx: u64, name: str, key: Vec<u8>
     schema
 }
 
-priv fn execute_one(mut e: transactions.Engine, tx: u64, now: u64, stmt: parser.Statement, at: parser.Locations, path: Option<Path>, origins: bool, phase: Phase, mut params: Parameters, mut command_started: bool)
+// Tables and indexes share a namespace. Check only the relations
+// actually opened by this session, after acquiring the DDL lock.
+priv fn in_use(s: Session, name: str) -> bool {
+    for portal in s.portals.values_view() {
+        if portal.binding is .Scan { table, path } {
+            if table == name || (path is .Index(index) && index == name) { return true }
+        }
+    }
+    false
+}
+
+priv fn execute_one(mut e: transactions.Engine, s: Session, now: u64, stmt: parser.Statement, at: parser.Locations, path: Option<Path>, phase: Phase, portal: str, mut binding: Binding, mut params: Parameters, mut fetch: Fetch, mut command_started: bool)
     -> Option<Output>
     needs { Pglz, std.sys.Fs, commit.Events }
     fails { Diagnostic, catalog.Error, transactions.Error, branches.Error, commit.Error, std.sys.IoError } {
+    let tx = s.tx
     if stmt is .ObjectIds(refs) {
-        if phase == .Execute { e.start_portal_at(tx, now)? } else { e.start_at(tx, now)? }
+        if phase == .Execute { e.start_portal_at(tx, now, portal)? } else { e.start_at(tx, now)? }
         let result = object_ids(mut e, tx, refs, analyzing(phase))?
-        if phase is .Bind(_) { e.hold_portal(tx)? } else { e.end_statement(tx)? }
+        if phase is .Bind(_) { e.hold_portal(tx, portal)? } else { e.end_statement(tx)? }
         return .Some(result)
     }
     let (name, mode) = resolve_relation(stmt, at)?
@@ -152,7 +164,7 @@ priv fn execute_one(mut e: transactions.Engine, tx: u64, now: u64, stmt: parser.
     // Bind already acquired the SELECT relation lock. Avoid a live
     // catalog lookup or a new snapshot while executing that same plan.
     if phase == .Execute && stmt is .Select { .. } {
-        e.start_portal_at(tx, now)?
+        e.start_portal_at(tx, now, portal)?
     } else if !e.resume_write(tx)? {
         // New tables have no public relation to lock. Competing creators
         // serialize on the namespace entry inside the statement instead.
@@ -162,16 +174,19 @@ priv fn execute_one(mut e: transactions.Engine, tx: u64, now: u64, stmt: parser.
         }
         e.start_at(tx, now)?
     }
-    let output = dispatch(mut e, tx, now, name, key, stmt, at, path, origins, phase, mut params, mut command_started)?
-    if phase is .Bind(_) && stmt is .Select { .. } { e.hold_portal(tx)? }
+    if (stmt is .Add { .. } || stmt is .Index { .. }) && in_use(s, name) { fail Diagnostic { code: "55006" } }
+    let output = dispatch(mut e, s, now, name, key, stmt, at, path, phase, mut binding, mut params, mut fetch, mut command_started)?
+    if phase is .Bind(_) && stmt is .Select { .. } { e.hold_portal(tx, portal)? }
     else { e.end_statement(tx)? }
     .Some(output)
 }
 
-priv fn dispatch(mut e: transactions.Engine, tx: u64, now: u64, name: str, key: Vec<u8>, stmt: parser.Statement, at: parser.Locations, path: Option<Path>, origins: bool, phase: Phase, mut params: Parameters, mut command_started: bool)
+priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, key: Vec<u8>, stmt: parser.Statement, at: parser.Locations, path: Option<Path>, phase: Phase, mut binding: Binding, mut params: Parameters, mut fetch: Fetch, mut command_started: bool)
     -> Output
     needs { Pglz, std.sys.Fs, commit.Events }
     fails { Diagnostic, catalog.Error, transactions.Error, branches.Error, commit.Error, std.sys.IoError } {
+    let tx = s.tx
+    let origins = s.origins
     if stmt is .Create { columns, .. } {
         let definition = catalog.Table { name: name.clone(), columns: [], indexes: [] }
         let primary: Option<u64> = .None
@@ -192,13 +207,27 @@ priv fn dispatch(mut e: transactions.Engine, tx: u64, now: u64, name: str, key: 
     }
     let schema = read_schema(mut e, tx, name, key, relation_position(stmt, at))?
     if analyzing(phase) {
-        resolve_operands(schema, stmt, at, phase, mut params)?
+        let filter = resolve_operands(schema, stmt, at, phase, mut params)?
+        if phase is .Bind(_) && s.target is .Live(_) {
+            binding = bind_plan(mut e, tx, schema, stmt, filter, mut params.history)?
+        }
         if stmt is .Select { .. } {
             return .Rows { fields: row_fields(schema, if origins { object_id(mut e, tx, schema.name)? } else { 0u32 }), rows: [], tag: "", path: .Heap }
         }
         return .Empty
     }
-    let plan = plan_statement(mut e, tx, schema, stmt, path)?
+    // ADD COLUMN is the only supported change to an existing row type.
+    // Writes still maintain the indexes visible at execution.
+    if binding is .Insert(width) && width != schema.columns.len() { fail Diagnostic { code: "42804" } }
+    let plan: Plan = match binding {
+        .Scan { path: selected, .. } => .{ path: selected.clone(), writes: [] },
+        .NoRows => {
+            if stmt is .Update { .. } { return .Command("UPDATE 0") }
+            if stmt is .Delete { .. } { return .Command("DELETE 0") }
+            return take_rows(mut fetch, row_fields(schema, if origins { object_id(mut e, tx, name)? } else { 0u32 }))?
+        },
+        _ => plan_statement(mut e, tx, schema, stmt, path, binding)?,
+    }
     match stmt {
         .Add { column: col, .. } => {
             append_column(mut schema, col)?
@@ -235,11 +264,11 @@ priv fn dispatch(mut e: transactions.Engine, tx: u64, now: u64, name: str, key: 
             put(mut e, tx, data_key, .Some(definition))?
             .Command("CREATE INDEX")
         },
-        .Select { predicate, order, .. } => select_rows(mut e, tx, schema, predicate, order, plan.path, at, origins, mut params)?,
+        .Select { predicate, order, .. } => select_rows(mut e, tx, schema, predicate, order, plan.path, at, origins, mut params, mut fetch)?,
         .Insert { rows, .. } => insert_rows(mut e, tx, schema, plan.writes, rows, at, mut params, mut command_started)?,
         .Update { column: field, value, predicate, .. } =>
-            modify(mut e, tx, schema, plan.writes, predicate, .Some(.{ column: field.clone(), value: value.clone() }), at, mut params, mut command_started)?,
-        .Delete { predicate, .. } => modify(mut e, tx, schema, plan.writes, predicate, .None, at, mut params, mut command_started)?,
+            modify(mut e, tx, schema, plan, predicate, .Some(.{ column: field.clone(), value: value.clone() }), at, mut params, mut command_started)?,
+        .Delete { predicate, .. } => modify(mut e, tx, schema, plan, predicate, .None, at, mut params, mut command_started)?,
         _ => fail Diagnostic { code: "0A000" },
     }
 }
