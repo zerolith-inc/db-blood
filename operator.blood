@@ -1,0 +1,211 @@
+namespace zerolith
+
+// This endpoint is local to the database operator. It is never exposed by
+// the SQL listener. Check the OS identity at both ends before exchanging data.
+priv fn same_user(fd: std.os.Fd) -> bool needs { std.sys.Unix } fails { std.sys.IoError } {
+    let peer = std.sys.Unix.peer(fd)?
+    std.os.current_euid() == .Some(peer.uid())
+}
+
+priv fn exchange(path: str, req: command.Request) -> command.Reply
+    needs { std.sys.Net, std.sys.Unix, httpwire.Http } fails { std.sys.IoError, httpwire.Error } {
+    let fd = std.sys.Unix.connect(path)?
+    defer std.sys.Net.close_quiet(move fd)
+    if !same_user(fd)? { fail std.sys.io(.Denied, "operator peer") }
+    let out = httpwire.encode_request(.{ method: req.method.clone(), path: req.path.clone(), body: req.body.clone() })?
+    std.sys.Net.send(fd, out.view_of())?
+    let input = std.bytes.Bytes.new()
+    loop {
+        if std.sys.Net.recv_upto(fd, mut input, 65536)? == 0 { fail std.sys.io(.UnexpectedEof, "response") }
+        if httpwire.decode_response(input.view_of())? is .Some(r) {
+            return .{ status: r.status, body: r.body }
+        }
+    }
+}
+
+priv layer LocalTransport(path: str): command.Transport needs { std.sys.Net, std.sys.Unix, httpwire.Http } {
+    fn send(req: command.Request) -> command.Reply {
+        let reply: Option<command.Reply> = try exchange(path, req)
+        reply ?? .{ status: 0, body: "" }
+    }
+}
+
+priv fn invalid_command(id: Option<str>) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let msg = control.failure(400, "invalid", id, "fix_request")
+    std.sys.Stdio.write_out("${msg.body}\n")?
+    2
+}
+
+priv fn operator_command(args: Vec<str>, socket: Option<str>) -> u8
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Random, httpwire.Http }
+    fails { std.sys.IoError } {
+    let .Ok(cmd) = try command.parse(args) else {
+        return invalid_command(command.supplied_id(args))?
+    }
+    let .Some(path) = socket else {
+        std.sys.Stdio.eprintln("Set ZEROLITH_ADMIN_SOCKET to the local operator socket.")
+        if !cmd.json { return 2 }
+        if cmd.operation is .Show(id) { return invalid_command(.Some(id.clone()))? }
+        return invalid_command(cmd.request_id)?
+    }
+    let dir = std.sys.Env.var_non_empty("ZEROLITH_STATE_DIR") ?? ""
+    let reply = provide { LocalTransport(path) } { command.run(dir, cmd) }
+    std.sys.Stdio.write_out("${reply.body}\n")?
+    if reply.status >= 200 && reply.status < 300 { 0 } else { 1 }
+}
+
+priv const MAX_OPERATOR_PEERS: u64 = 32
+priv const OPERATOR_LISTENER: u64 = 4294967296
+
+priv struct OperatorPeer {
+    decoder: httpwire.RequestDecoder = httpwire.RequestDecoder.new(),
+    fd: i32, input: std.bytes.Bytes, output: std.bytes.Bytes, until: u64,
+}
+
+priv struct Operator {
+    fd: i32 = -1, path: str = "", device: u64 = 0, inode: u64 = 0,
+    peers: Vec<OperatorPeer> = [], scope: command.Context,
+    diffs: Vec<DiffScan> = [], history: Vec<HistoryScan> = [],
+}
+
+priv fn lock_socket_dir(path: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Ok(parent) = try std.path.parent(path) else { fail std.sys.io(.Invalid, "socket path") }
+    let dir = std.sys.Fs.open(parent, .ReadNonBlockNoFollow)?
+    errdefer std.sys.Fs.close_quiet(move dir)
+    let stat = std.sys.Fs.stat_fd(dir)?
+    if stat.kind != .Dir || stat.mode & 0o077 != 0 { fail std.sys.io(.Denied, "socket directory") }
+    std.sys.Fs.lock(dir, .ExclusiveNonBlocking)?
+    move dir
+}
+
+// Serialize bind and shutdown cleanup using the same directory lock.
+priv fn listen_operator(path: str) -> (std.os.Fd, std.sys.Stat)
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    let dir = lock_socket_dir(path)?
+    defer std.sys.Fs.close_quiet(move dir)
+    match try std.sys.Fs.lstat(path) {
+        .Ok(entry) => {
+            if entry.mode & 0o170000 != 0o140000 { fail std.sys.io(.Exists, "socket path") }
+            match try std.sys.Unix.connect(path) {
+                .Ok(existing) => {
+                    std.sys.Net.close_quiet(move existing)
+                    fail std.sys.io(.Exists, "socket active")
+                },
+                .Err(err) => {
+                    if !(err.kind is .Other(code) && code == std.os.ECONNREFUSED) { fail err }
+                    std.sys.Fs.remove(path)?
+                },
+            }
+        },
+        .Err(err) => { if !(err.kind is .NotFound) { fail err } },
+    }
+    let listener = std.sys.Unix.listen_with_mode(path, 128, 0o600)?
+    errdefer std.sys.Net.close_quiet(move listener)
+    let entry = std.sys.Fs.lstat(path)?
+    (move listener, entry)
+}
+
+priv fn open_operator(path: Option<str>, mut poll: std.sys.Poller, scope: command.Context) -> Operator
+    needs { std.sys.Fs, std.sys.Poll, std.sys.Net, std.sys.Unix } fails { std.sys.IoError } {
+    let svc = Operator { scope: scope.clone() }
+    if path is .Some(name) {
+        let (listener, entry) = listen_operator(name)?
+        errdefer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        std.sys.Poll.register_fd(mut poll, listener.borrow(), .{ raw: OPERATOR_LISTENER }, std.sys.Interest.of(.Readable))?
+        svc.fd = std.os.into_raw(move listener)
+        svc.path = name.clone()
+        svc.device = entry.dev
+        svc.inode = entry.inode
+    }
+    svc
+}
+
+priv fn close_operator(mut svc: Operator) needs { std.sys.Fs, std.sys.Net } {
+    if svc.fd < 0 { return }
+    for peer in svc.peers { std.sys.Net.close_quiet(move std.os.from_raw(peer.fd)) }
+    // If cleanup cannot establish ownership, leave a stale socket for
+    // the next start rather than unlinking a different instance's path.
+    if (try lock_socket_dir(svc.path)) is .Ok(dir) {
+        defer std.sys.Fs.close_quiet(move dir)
+        if (try std.sys.Fs.lstat(svc.path)) is .Ok(entry) {
+            if entry.mode & 0o170000 == 0o140000 && entry.dev == svc.device && entry.inode == svc.inode {
+                std.sys.Fs.remove(svc.path) ?? ()
+            }
+        }
+    }
+    std.sys.Net.close_quiet(move std.os.from_raw(svc.fd))
+}
+
+// A single bounded accept per iteration gives the SQL listener priority.
+// Keep the WAL descriptor and an additional cancellation slot available.
+priv fn accept_operator(mut svc: Operator, mut poll: std.sys.Poller)
+    needs { std.sys.Fs, std.sys.Poll, std.sys.Net, std.sys.Unix, std.sys.Clock }
+    fails { std.sys.IoError } {
+    let listener = std.os.from_raw(svc.fd)
+    let next = try std.sys.Net.accept_nonblocking(listener)
+    let _ = std.os.into_raw(move listener)
+    let .Ok(fd) = next else { return }
+    errdefer std.sys.Net.close_quiet(move fd)
+    let room = if (try std.sys.Fs.open("/dev/null", .Read)) is .Ok(reserved) {
+        defer std.sys.Fs.close_quiet(move reserved)
+        has_spare()
+    } else { false }
+    if !room || !(same_user(fd) ?? false) { std.sys.Net.close_quiet(move fd); return }
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), .{ raw: 4294967297 }, std.sys.Interest.of(.Readable))?
+    svc.peers.push(.{ fd: std.os.into_raw(move fd), input: std.bytes.Bytes.new(),
+        output: std.bytes.Bytes.new(), until: std.sys.Clock.now() + 30000000000 })
+}
+
+priv fn service_peer(mut peer: OperatorPeer, mut diffs: Vec<DiffScan>, mut history: Vec<HistoryScan>, scope: command.Context, mut e: transactions.Engine,
+    mut poll: std.sys.Poller) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Fs, commit.Events, httpwire.Http, std.sys.Random }
+    fails { branches.Error, commit.Error, std.sys.IoError } {
+    if std.sys.Clock.now() >= peer.until { return false }
+    let writing = peer.output.len() != 0
+    let fd = std.os.from_raw(peer.fd)
+    let n = try {
+        if writing { std.sys.Net.send_from(fd, peer.output, 0)? }
+        else { std.sys.Net.recv_upto(fd, mut peer.input, 65536)? }
+    } catch { err => { let _ = std.os.into_raw(move fd); return transient(err) } }
+    let _ = std.os.into_raw(move fd)
+    if n == 0 { return false }
+    if writing { peer.output.consume(n); return peer.output.len() != 0 }
+    let now = (std.sys.Clock.wall().ns / 1000000000).to_u64()
+    let result = match try peer.decoder.receive(peer.input.view_of()) {
+        .Ok(.None) => return true,
+        .Ok(.Some(req)) => management(mut e, mut diffs, mut history, now, scope, req)?,
+        .Err(.Invalid) => control.failure(400, "invalid", .None, "fix_request"),
+        .Err(.TooLarge) => control.failure(413, "too_large", .None, "fix_request"),
+    }
+    let .Ok(output) = try httpwire.encode_response(.{ status: result.status, body: result.body }) else { return false }
+    peer.output = output
+    std.sys.Poll.modify(mut poll, peer.fd, .{ raw: 4294967297 }, std.sys.Interest.of(.Writable))?
+    true
+}
+
+priv fn service_operator(mut svc: Operator, mut poll: std.sys.Poller, mut e: transactions.Engine)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Unix, httpwire.Http, commit.Events, std.sys.Random }
+    fails { branches.Error, commit.Error, std.sys.IoError } {
+    if svc.fd < 0 { return }
+    expire_diffs(mut e, mut svc.diffs, std.sys.Clock.now())?
+    let was_full = svc.peers.len() >= MAX_OPERATOR_PEERS
+    if !was_full { accept_operator(mut svc, mut poll)? }
+    let i = svc.peers.len()
+    while i != 0 {
+        i -= 1
+        if service_peer(mut svc.peers[i], mut svc.diffs, mut svc.history, svc.scope, mut e, mut poll)? { continue }
+        let fd = svc.peers[i].fd
+        std.sys.Poll.deregister(mut poll, fd) ?? ()
+        std.sys.Net.close_quiet(move std.os.from_raw(fd))
+        let _ = svc.peers.swap_remove(i) ?? fail std.sys.io(.Invalid, "operator peer")
+    }
+    // A queued connection keeps the listener readable until accepted.
+    // Only change the watch if capacity changed across the whole turn.
+    let full = svc.peers.len() >= MAX_OPERATOR_PEERS
+    if full == was_full { return }
+    if full {
+        std.sys.Poll.deregister(mut poll, svc.fd)?
+    } else {
+        std.sys.Poll.register(mut poll, svc.fd, .{ raw: OPERATOR_LISTENER }, std.sys.Interest.of(.Readable))?
+    }
+}
