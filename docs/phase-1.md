@@ -173,7 +173,12 @@ Range names must be unique within a query level, even on empty input.
 A nested query can shadow an outer range name. A NULL argument to
 `pg_get_constraintdef` or `pg_get_indexdef` gives NULL. IN groups compatible expressions without references to
 columns at the current query level. This includes uncorrelated scalar
-subqueries. Calls to `pg_get_indexdef` resolve argument types even
+subqueries. A grouped list evaluates every element before comparison.
+The empty catalog UNION used by psql resolves common output types and
+checks untyped literals. Function arguments are bound even for empty
+catalogs. Array casts in scalar projections are unsupported (`0A000`).
+The check records PostgreSQL's array results separately and verifies that
+failed queries roll back earlier writes in the same message. Calls to `pg_get_indexdef` resolve argument types even
 in unreachable CASE arms. Anchored literal patterns use
 text even when the table name occupies all 63 bytes of a name field.
 Defaults, partitions, publications, policies and extended statistics have

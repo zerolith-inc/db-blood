@@ -293,6 +293,77 @@ def catalog_scalars(conn, longest):
         changed["results"][0]["statement_position"] = "0"
         dml["reject_change"]("catalog error position", changed, error)
 
+    # The grouped array is evaluated before the first comparison. A row
+    # variable instead leaves separate, short-circuiting comparisons.
+    multi = "(SELECT amname FROM pg_catalog.pg_am)"
+    select(f"SELECT nspname IN (nspname,{multi}), nspname IN ('public',"
+           "(SELECT amname FROM pg_catalog.pg_am WHERE nspname='public'))" + public,
+           [boolean] * 2, [["t", "t"]])
+    for op in ("IN", "NOT IN"):
+        error = expect(f"SELECT nspname {op} ('public',{multi})" + public, dict(error="21000"))
+        changed = deepcopy(error)
+        changed["results"][0] = dict(tag="SELECT 1", fields=[["?column?", 16, -1]],
+                                     rows=[["t" if op == "IN" else "f"]])
+        dml["reject_change"]("skipped grouped input", changed, error)
+
+    def union(left, right):
+        return f"SELECT {left}{empty} UNION SELECT {right}{empty}"
+
+    for left, right, oid in [("NULL", "true", 16), ("1", "oid", 26), ("NULL", "NULL", 25)]:
+        result = select(union(left, right), [("?column?", oid)], [])
+        changed = deepcopy(result)
+        changed["results"][0]["fields"][0][1] = 705
+        dml["reject_change"]("empty UNION descriptor", changed, result)
+    select(union("oid", "oid") + " ORDER BY 1", [("oid", 26)], [])
+    select("SELECT pg_relation_is_publishable(oid)" + empty, [("pg_relation_is_publishable", 16)], [])
+    for sql, code, position in [
+        (union("1", "true"), "42804", 64),
+        (union("1", "1,2"), "42601", 64),
+        (union("'bad'", "true"), "22P02", 8),
+        (union("true", "'bad'"), "22P02", 67),
+        (union("oid", "oid") + " ORDER BY absent", "42703", 120),
+        ("SELECT pg_catalog.pg_relation_is_publishable(absent)" + empty, "42703", 46),
+        ("SELECT pg_relation_is_publishable(true)" + empty, "42883", 8),
+        ("SELECT array_to_string(absent,',')" + empty, "42703", 24),
+        ("SELECT array_to_string(NULL,absent)" + empty, "42703", 29),
+        ("SELECT array_to_string(oid,',')" + empty, "42883", 8),
+        ("SELECT array_to_string(array(select absent from pg_catalog.pg_roles),',')" + empty, "42703", 37),
+        ("SELECT pg_catalog.array_to_string(array(select rolname from pg_catalog.pg_roles where "
+         "oid=any(pol.absent) order by 1),',') FROM pg_catalog.pg_policy pol WHERE false", "42703", 95),
+    ]:
+        error = expect(sql, dict(error=code, statement_position=str(position)))
+        changed = deepcopy(error)
+        changed["results"][0]["error"] = "00000"
+        dml["reject_change"]("skipped catalog binding", changed, error)
+
+    # A single Query message must roll back the preceding write. Scalar
+    # catalog casts do not support arrays. Keep PostgreSQL's own outcomes
+    # separate from the candidate's required rejection.
+    expect("CREATE TABLE probe (k bigint)", dict(tag="CREATE TABLE"))
+    prefix = "INSERT INTO probe VALUES (1); "
+    candidate = len(sys.argv) > 1
+    malformed = dict(error="0A000") if candidate else dict(error="22P02", statement_position=str(len(prefix) + 8))
+    for query, failure in [
+        (f"SELECT nspname IN ('public',{multi})" + public, dict(error="21000")),
+        ("SELECT 'bad'::text[]" + public, malformed),
+        (union("1", "true"), dict(error="42804", statement_position=str(len(prefix) + 64))),
+        ("SELECT pg_catalog.pg_relation_is_publishable(absent)" + empty,
+         dict(error="42703", statement_position=str(len(prefix) + 46))),
+    ]:
+        sql = prefix + query
+        check(sql, client["observe"](conn, sql), dict(sql=sql, results=[dict(tag="INSERT 0 1"), failure], state="IDLE"))
+        count = expect("SELECT count(*) FROM probe", dml["count"](0))
+        changed = deepcopy(count)
+        changed["results"][0]["rows"] = [["1"]]
+        dml["reject_change"]("implicit batch committed", changed, count)
+    for expr, field, value in [("'{ok}'::text[]", ("text", 1009), "{ok}"), ("NULL::int4[]", ("int4", 1007), None)]:
+        sql = "SELECT " + expr + public
+        if candidate:
+            expect(sql, dict(error="0A000"))
+        else:
+            select(sql, [field], [[value]])
+    expect("DROP TABLE probe", dict(tag="DROP TABLE"))
+
 
 def index_keywords(conn):
     entries = (HERE / "postgres/keywords.tsv").read_text().splitlines()
