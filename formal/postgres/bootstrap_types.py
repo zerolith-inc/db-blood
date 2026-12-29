@@ -51,6 +51,30 @@ def generate(conn):
         assert all(" " not in v for v in values)
         lines.append('        ' + literal(' '.join(values)) + ',')
     lines += ["    ]", "}", ""]
+    # Deduplicate the type/privilege metadata shared by bootstrap columns.
+    # Join by logical name, independently of the information_schema plan.
+    columns = conn.pgconn.exec_(b"SELECT * FROM information_schema.columns")
+    assert columns.nfields == 44
+    templates = {}
+    labels = {}
+    for i in range(columns.ntuples):
+        fields = [(columns.get_value(i, j) or b"").decode() for j in range(44)]
+        key = tuple(fields[1:4])
+        for j in (0, 1, 2, 3, 4, 32):
+            fields[j] = ""
+        for j in (19, 22, 25):
+            if fields[j]:
+                fields[j] = "@"
+        template = "\t".join(fields)
+        labels[key] = templates.setdefault(template, len(templates))
+    lines += ["priv fn bootstrap_column_templates() -> Vec<str> {", "    ["]
+    for template in templates:
+        lines.append("        " + literal(template) + ",")
+    lines += ["    ]", "}", ""]
+    relations = dict(conn.execute("""
+        SELECT c.oid, ARRAY[n.nspname, c.relname] FROM pg_class c
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+    """))
     for name, sql in [
         ("attributes", b"""
             SELECT attrelid,attname,atttypid,attnum,atttypmod,attnotnull,atthasdef,attidentity,
@@ -70,9 +94,13 @@ def generate(conn):
         lines += [f"priv fn bootstrap_{name}() -> Vec<str> {{", "    ["]
         for i in range(result.ntuples):
             fields = [(result.get_value(i, j) or b"").decode() for j in range(result.nfields)]
+            if name == "attributes":
+                key = (*relations[int(fields[0])], fields[1])
+                fields.append(str(labels.pop(key, "")))
             assert all("\t" not in field and "\n" not in field for field in fields)
             lines.append("        " + literal("\t".join(fields)) + ",")
         lines += ["    ]", "}", ""]
+    assert not labels
     # Measure free tuple positions left by initdb for a fresh database. Use
     # ordinary single-column DDL and retain no object names or user data.
     with conn.transaction(force_rollback=True):
