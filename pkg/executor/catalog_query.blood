@@ -7,6 +7,7 @@ priv struct CatalogColumn {
 }
 priv struct CatalogRows {
     late_error: Option<Diagnostic> = .None,
+    order_keys: Vec<Vec<u8>> = [],
     columns: Vec<CatalogColumn> = [],
     rows: Vec<Vec<Option<str>>> = [],
     bindings: Vec<Scalar> = [],
@@ -168,7 +169,7 @@ priv fn catalog_project(data: CatalogData, move input: CatalogRows, query: std.j
                 continue
             }
         }
-        let bound = catalog_target(data, columns, expr)?
+        let bound = catalog_target(data, columns, expr, query)?
         let field = bound.field.clone()
         field.oid = catalog_output_type(field.oid)
         if (try item.get("name")) is .Ok(alias) { field.name = alias.as_str() ?? fail NotFound {} }
@@ -190,6 +191,25 @@ priv fn catalog_project(data: CatalogData, move input: CatalogRows, query: std.j
     if (try query.get("sortClause")) is .Ok(terms) {
         sort = catalog_sort(data, columns, output.columns, mut values, terms)?
     }
+    let distinct_slots: Vec<u64> = []
+    if (try query.get("distinctClause")) is .Ok(distinct) && distinct.len() > 0 && distinct.at(0)?.len() != 0 {
+        for i in 0..distinct.len() {
+            let slot = catalog_sort_slot(data, columns, output.columns, mut values, distinct.at(i)?)?
+            if !distinct_slots.contains(slot) { distinct_slots.push(slot) }
+        }
+        for i in 0..std.num.min(distinct_slots.len(), sort.len()) {
+            if !distinct_slots.contains(sort[i].slot) {
+                for j in 0..distinct.len() {
+                    let term = distinct.at(j)?
+                    let slot = catalog_sort_slot(data, columns, output.columns, mut values, term)?
+                    if !(for key in sort[..i] { if key.slot == slot { break true } } else { false }) {
+                        let node = term.get("ColumnRef") ?? term
+                        fail Diagnostic { code: "42P10", position: parser.value_location(node) }
+                    }
+                }
+            }
+        }
+    }
     // Scalar subqueries bind with an empty outer input. Retain all
     // expressions which can refer to outer variables, including sort keys
     // that are not already represented by the target list.
@@ -209,7 +229,7 @@ priv fn catalog_project(data: CatalogData, move input: CatalogRows, query: std.j
     let aggregate = for expr in values { if contains_aggregate(expr) { break true } } else { false }
     if aggregate || having.is_some() || (try query.get("groupClause")) is .Ok(_) {
         let terms = query.get("groupClause") ?? std.json.Value.Null
-        output.rows = catalog_groups(data, input, values, filters, terms, having)?
+        output.rows = catalog_groups(data, input, values, filters, terms, having, output.columns)?
     } else if for expr in values { if expr.op is .Window(_) { break true } } else { false } {
         window_rows(data, move input, filters, values, mut output)?
     } else {
@@ -239,7 +259,7 @@ priv fn catalog_project(data: CatalogData, move input: CatalogRows, query: std.j
             output.rows.push(move projected)
         }
     }
-    if (try query.get("distinctClause")) is .Ok(distinct) {
+    if distinct_slots.is_empty() && (try query.get("distinctClause")) is .Ok(distinct) {
         if distinct.len() != 1 || distinct.at(0)?.len() != 0 { fail NotFound {} }
         if values.len() > output.columns.len() { fail Diagnostic { code: "42P10", position: values[output.columns.len()].position } }
         distinct_rows(mut output)
@@ -247,7 +267,6 @@ priv fn catalog_project(data: CatalogData, move input: CatalogRows, query: std.j
     if !sort.is_empty() {
         for i in 0..output.rows.len() {
             let key = catalog_sort_key(output.rows[i], sort)?
-            output.rows[i].truncate(output.columns.len())
             order.push(.{ key, index: i })
         }
     }
@@ -257,7 +276,25 @@ priv fn catalog_project(data: CatalogData, move input: CatalogRows, query: std.j
     if !order.is_empty() {
         order.sort_by { a, b => a.key.cmp(b.key) }
         let rows = std.mem.replace(mut output.rows, [])
-        for pair in order { output.rows.push(std.mem.replace(mut rows[pair.index], [])) }
+        for pair in order {
+            output.order_keys.push(pair.key.clone())
+            output.rows.push(std.mem.replace(mut rows[pair.index], []))
+        }
+    }
+    if !distinct_slots.is_empty() || !sort.is_empty() {
+        let seen: Set<Vec<u8>> = Set.new()
+        let rows = std.mem.replace(mut output.rows, [])
+        let order_keys = std.mem.replace(mut output.order_keys, [])
+        for i in 0..rows.len() {
+            if !distinct_slots.is_empty() {
+                let cells: Vec<Option<str>> = []
+                for slot in distinct_slots { cells.push(rows[i][slot].clone()) }
+                if !seen.insert(set_key(cells)) { continue }
+            }
+            if !order_keys.is_empty() { output.order_keys.push(order_keys[i].clone()) }
+            rows[i].truncate(output.columns.len())
+            output.rows.push(std.mem.replace(mut rows[i], []))
+        }
     }
     output
 }
@@ -435,13 +472,20 @@ priv fn catalog_page(move result: CatalogRows, query: std.json.Value) -> Catalog
     let offset = 0u64
     for clause in ["limitCount", "limitOffset"] {
         let .Ok(bound) = try query.get(clause) else { continue }
-        if attribute(query, "limitOption")? == "LIMIT_OPTION_WITH_TIES" { fail NotFound {} }
+
         let value = catalog_literal(bound.get("A_Const")?)?
         let .Some(text) = value.value else { continue }
         let n = std.num.parse_i64(text) ?? fail NotFound {}
         if n < 0 { fail Diagnostic { code: if clause == "limitCount" { "2201W" } else { "2201X" } } }
         if clause == "limitCount" { limit = n.to_u64() } else { offset = n.to_u64() }
     }
+    if attribute(query, "limitOption")? == "LIMIT_OPTION_WITH_TIES" && !result.rows.is_empty() {
+        if result.order_keys.is_empty() { fail Diagnostic { code: "42601" } }
+        if offset < result.rows.len() && limit > 0 && limit < result.rows.len()-offset {
+            while offset + limit < result.rows.len() && result.order_keys[offset+limit] == result.order_keys[offset+limit-1] { limit += 1 }
+        }
+    }
+    result.order_keys = []
     if offset >= result.rows.len() { result.rows.clear() }
     else if offset != 0 { result.rows = result.rows[offset..].to_vec() }
     if result.rows.len() > limit { result.rows.truncate(limit) }
@@ -461,7 +505,7 @@ priv fn catalog_select(data: CatalogData, query: std.json.Value, outer: [Catalog
         let right = catalog_select(data, query.get("rarg")?, outer, row)?
         return catalog_set(data, query, move left, move right)?
     }
-    parser.value_fields(query, ["targetList", "fromClause", "whereClause", "sortClause", "groupClause", "havingClause", "distinctClause", "limitOption", "limitCount", "limitOffset", "op", "withClause"])?
+    parser.value_fields(query, ["targetList", "fromClause", "whereClause", "sortClause", "groupClause", "windowClause", "havingClause", "distinctClause", "limitOption", "limitCount", "limitOffset", "op", "withClause"])?
     if attribute(query, "op")? != "SETOP_NONE" { fail NotFound {} }
     // A SELECT without FROM has one input row and no columns.
     if (try query.get("fromClause")) is .Err(_) {
