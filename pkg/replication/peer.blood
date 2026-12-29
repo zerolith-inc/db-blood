@@ -109,18 +109,23 @@ priv fn claim(node: Replica, request: Request) needs { std.sys.Fs } fails { comm
     fail commit.Error.Unavailable
 }
 
-priv fn disconnect(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
-    try { std.sys.Fs.remove(path)? } catch {
-        std.sys.IoError { kind: .NotFound, .. } => return false,
-        _ => ?,
-    }
-    true
+// Losing a cleanup race cannot replace a completed decision.
+priv fn cancel(path: str) needs { std.sys.Fs } {
+    try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => return }
 }
 
-// Only a successful unlink proves cancellation. A cleanup error must
-// never replace the outcome of a failed decision.
-priv fn cancel(path: str) -> bool needs { std.sys.Fs } {
-    (try disconnect(path)) is .Ok(true)
+// Compete with claim's unlink by moving the request out of reach first.
+// Only the file still held by this leader can prove non-delivery. Checking
+// the name before removing it would leave a race with the peer.
+priv fn withdraw(path: str, locked: std.os.Fd) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let taken = "$path.withdrawn"
+    let slot = std.sys.Fs.open(taken, .CreateNew)?
+    defer std.sys.Fs.close_quiet(move slot)
+    defer cancel(taken)
+    std.sys.Fs.rename(path, taken)?
+    let named = std.sys.Fs.lstat(taken)?
+    let original = std.sys.Fs.stat_fd(locked)?
+    named.dev == original.dev && named.inode == original.inode && named.inode_hi == original.inode_hi
 }
 
 priv fn remote(leader: Replica, request: Request, end: u64) -> Vec<Vec<u8>>
@@ -140,25 +145,25 @@ priv fn remote(leader: Replica, request: Request, end: u64) -> Vec<Vec<u8>>
         }
     } catch {
         commit.Error.Unavailable => {
-            // A refusal can be for a duplicate after the peer claimed this
-            // exact request. Only winning the unlink proves it never did.
-            let cancelled = cancel(path)
-            if request.publish && !cancelled { fail commit.Error.Unknown }
+            // A refusal may be for a duplicate after publication.
+            if request.publish {
+                if !((try withdraw(path, fd)) is .Ok(true)) { fail commit.Error.Unknown }
+            } else { cancel(path) }
             fail commit.Error.Unavailable
         },
-        err => { let _ = cancel(path); fail err },
+        err => { cancel(path); fail err },
     }
     if result.database != request.leader.database || result.challenge != request.leader.challenge || result.id != request.target ||
         result.epoch != leader.state.promised.epoch || result.publish != request.publish ||
         result.entries != leader.state.entries.slice(0, end) {
         // An unrelated reply cannot rule out publication on the peer.
-        let _ = cancel(path)
+        cancel(path)
         if request.publish { fail commit.Error.Unknown }
         fail commit.Error.Unavailable
     }
     // The peer consumed the rendezvous before deciding. Cleanup cannot
     // invalidate the verified reply or prevent the leader from recording it.
-    let _ = cancel(path)
+    cancel(path)
     result.entries
 }
 
