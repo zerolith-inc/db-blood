@@ -11,6 +11,7 @@ pub struct ReturningType { width: u64, fields: Vec<Field> }
 
 @derive(Eq, Show)
 pub struct Diagnostic {
+    dependency: bool = false,
     code: str, schema: str = "", datatype: str = "", table: str = "", column: str = "", constraint: str = "", position: i32 = 0,
 }
 
@@ -23,7 +24,7 @@ pub enum Output {
     Warning(TransactionWarning)
     Command(str)
     SetApplicationName(Option<str>)
-    Rows { tag: str, fields: Vec<Field>, rows: Vec<Vec<Option<str>>>, path: Path }
+    Rows { tag: str, fields: Vec<Field>, rows: Vec<Vec<Option<str>>>, path: Path, settings: Vec<SettingChange> = [] }
     // Parse and Bind can succeed even when no RowDescription can be formed.
     WideReturning(ReturningType)
     Failure(Diagnostic)
@@ -46,7 +47,7 @@ pub struct Reply {
     parameter_types: Option<Vec<u32>> = .None,
     // None selects the connection's startup value. An empty string overrides it.
     application_name: Option<str> = .None,
-    interval_style: str = "postgres",
+    interval_style: str = "postgres", date_style: str = "ISO, MDY", time_zone: str = "UTC",
 }
 
 @derive(Copy, Eq)
@@ -137,6 +138,7 @@ pub struct Session {
     priv portals: Map<str, Portal> = Map.new(),
     priv completed: Vec<Output> = [],
     priv committed: transactions.LogicalCost = .{},
+    priv startup_settings: Map<str, str> = Map.new(),
     priv committed_settings: Map<str, str> = Map.new(),
     priv temporary: transactions.Temporary = transactions.Temporary.new(),
     priv settings: Settings = .{},
@@ -200,7 +202,8 @@ pub fn application_identifier(name: str) -> str {
 }
 
 priv fn reply(s: Session, move results: Vec<Output>) -> Reply {
-    .{ results, state: s.state, waiting: s.pending.is_some(), application_name: s.application_name(), interval_style: s.interval_style() }
+    .{ results, state: s.state, waiting: s.pending.is_some(), application_name: s.application_name(), interval_style: s.interval_style(),
+        date_style: date_style(s), time_zone: session_zone(s) }
 }
 
 // Only the admission layer supplies this identity. Keep it across transaction
@@ -293,6 +296,7 @@ pub fn Session.disconnect(mut s: Session, mut e: transactions.Engine)
     bind(mut s, e)?
     let _ = e.advisory_unlock(s.connection, .None)
     s.cursors.clear()
+    e.backend(s.connection, 0)
     s.connection = 0
     s.current_values.clear()
     s.prepared.clear()
@@ -541,7 +545,7 @@ pub fn Session.execute_live(mut s: Session, mut e: transactions.Engine, limit: u
     fetch.limit = limit
     fetch.until = s.until
     fetch.time_zone = session_zone(s)
-    let output = try { take_rows(mut fetch, fields)? } catch {
+    let output = try { format_page(s, take_rows(mut fetch, fields)?, fetch.formats)? } catch {
         Diagnostic { code, .. } => {
             fail_portal(mut s, name)
             let failed = s.protocol_error(mut e, code)?
@@ -600,7 +604,7 @@ pub fn Session.sync_live(mut s: Session, mut e: transactions.Engine) -> State
             return s.state
         }
         try { let _ = finish(mut s, mut e, now, false)? } catch {
-            transactions.Error.Serialization => s.completed.push(.Failure(.{ code: "40001" })),
+            transactions.Error.Serialization => s.completed.push(.Failure(.{ code: "40001", dependency: true })),
             _ => ?,
         }
     }
@@ -814,7 +818,7 @@ priv fn run(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, mut 
     } catch {
         branches.Error.Capacity => results.push(.Failure(.{ code: "53100" })),
         transactions.Error.Serialization => {
-            results.push(.Failure(.{ code: "40001" }))
+            results.push(.Failure(.{ code: "40001", dependency: true }))
         },
         err => {
             s.completed = move results
@@ -889,6 +893,7 @@ priv fn start_unit(mut s: Session, mut e: transactions.Engine, now: u64, chain: 
     if s.actor is .Some(by) { e.identify(s.tx, by.principal)? }
     if s.connection == 0 { s.connection = s.tx }
     e.advisory_session(s.tx, s.connection)?
+    if s.peer is .Some(peer) { e.backend(s.connection, peer.pid) }
     e.attach_temporary(s.tx, s.temporary)?
     if !chain {
         s.isolation = if historical { "repeatable read" } else { default_level(s) }
@@ -1173,7 +1178,7 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
         } catch {
             Diagnostic { code, schema, table, column, datatype, constraint, position } =>
                 .Some(.Failure(.{ code, schema, table, column, datatype, constraint, position: if stmt is .Execute(id, _) && s.prepared.get_view(id) is .Some(plan) { parser.character_position(plan.batch.sql, position) } else { parser.character_position(batch.sql, position) } })),
-            transactions.Error.Serialization => .Some(.Failure(.{ code: "40001" })),
+            transactions.Error.Serialization => .Some(.Failure(.{ code: "40001", dependency: s.isolation == "serializable" && stmt is .Insert { .. } })),
             transactions.Error.LockUnavailable => .Some(.Failure(.{ code: "55P03" })),
             transactions.Error.ReadOnly => .Some(.Failure(.{ code: "25006" })),
             transactions.Error.MissingSavepoint => .Some(.Failure(.{ code: "3B001" })),
@@ -1201,6 +1206,17 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
             return
         }
         if output is .Failure(_) { results.push(output); break }
+        if !analyzing(batch.phase) && output is .Rows { .. } {
+            output = match try format_page(s, move output, batch.fetch.formats) {
+                .Ok(page) => page,
+                .Err(error) => { results.push(.Failure(error)); break },
+            }
+        }
+        if output is .Rows { settings, .. } && !settings.is_empty() {
+            let .Rows { tag, fields, rows, path, settings: changes } = move output else { fail transactions.Error.Invalid }
+            for change in changes { write_setting(mut s, change.name, change.value, change.local) }
+            output = .Rows { tag, fields, rows, path }
+        }
         if timed_out(s) { results.push(.Failure(.{ code: "53400" })); return }
         if batch.phase == .Execute {
             s.executed = true

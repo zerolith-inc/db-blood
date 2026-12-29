@@ -9,13 +9,21 @@ priv fn ordered(oid: u64, value: Option<str>) -> Option<str> fails { Diagnostic 
 // and IN pass the value of their shared operand to the comparison nodes.
 priv fn catalog_eval(data: CatalogData, columns: [CatalogColumn], row: [Option<str>], expr: Scalar,
     subject: Option<str> = .None) -> Option<str> fails { NotFound, Diagnostic } {
+    let changes: Vec<SettingChange> = []
+    let result = eval_target(mut changes, data, columns, row, expr, subject)?
+    if !changes.is_empty() { fail NotFound {} }
+    result
+}
+
+priv fn eval_target(mut changes: Vec<SettingChange>, data: CatalogData, columns: [CatalogColumn], row: [Option<str>], expr: Scalar,
+    subject: Option<str> = .None) -> Option<str> fails { NotFound, Diagnostic } {
     let args = expr.args
     match expr.op {
         .Literal | .Parameter(_) => expr.value.clone(),
         .Input(pos) => if pos < row.len() { row[pos].clone() } else { fail NotFound {} },
         .Subject => subject.clone(),
         .Membership(query) => {
-            let left = catalog_eval(data,columns,row,args[0])?
+            let left = eval_target(mut changes, data,columns,row,args[0])?
             let output = catalog_nested(data,query,columns,row)?
             let unknown = false
             for item in output.rows {
@@ -28,14 +36,14 @@ priv fn catalog_eval(data: CatalogData, columns: [CatalogColumn], row: [Option<s
         .Grouping | .OuterAggregate(_) | .Unavailable | .Window(_) | .Aggregate(_, _) => fail NotFound {},
         .Choose(name) => evaluate_choice(data, columns, row, expr, name)?,
         .NullIf => {
-            let a = catalog_eval(data, columns, row, args[0])?
-            let b = catalog_eval(data, columns, row, args[1])?
+            let a = eval_target(mut changes, data, columns, row, args[0])?
+            let b = eval_target(mut changes, data, columns, row, args[1])?
             if ordered(args[0].field.oid, a)? == ordered(args[1].field.oid, b)? { .None } else { a }
         },
         .Exists(query) => .Some(pg_bool(!catalog_nested(data, query, columns, row)?.rows.is_empty())),
         .BitAnd | .Math(_) => {
-            let .Some(a) = catalog_eval(data, columns, row, args[0])? else { return .None }
-            let .Some(b) = catalog_eval(data, columns, row, args[1])? else { return .None }
+            let .Some(a) = eval_target(mut changes, data, columns, row, args[0])? else { return .None }
+            let .Some(b) = eval_target(mut changes, data, columns, row, args[1])? else { return .None }
             if expr.op is .Math(op) {
                 if expr.field.oid == 1700 { return .Some(decimal_math(a,b,op)?) }
                 if expr.field.oid == 700 || expr.field.oid == 701 { return .Some(float_math(a,b,op,expr.field.oid)?) }
@@ -49,18 +57,18 @@ priv fn catalog_eval(data: CatalogData, columns: [CatalogColumn], row: [Option<s
             .Some("${left & right}")
         },
         .Concat => {
-            let .Some(a) = catalog_eval(data, columns, row, args[0])? else { return .None }
-            let .Some(b) = catalog_eval(data, columns, row, args[1])? else { return .None }
+            let .Some(a) = eval_target(mut changes, data, columns, row, args[0])? else { return .None }
+            let .Some(b) = eval_target(mut changes, data, columns, row, args[1])? else { return .None }
             .Some("$a$b")
         },
-        .KeyArray => .Some(catalog_eval(data, columns, row, args[0])? ?? "NULL"),
+        .KeyArray => .Some(eval_target(mut changes, data, columns, row, args[0])? ?? "NULL"),
         .KeyPart(ordinal) => {
-            let key = catalog_eval(data, columns, row, args[0])?
+            let key = eval_target(mut changes, data, columns, row, args[0])?
             if ordinal && key.is_some() { .Some("1") } else { key }
         },
         .Subscript => {
-            let value = catalog_eval(data, columns, row, args[0])?
-            let offset = catalog_eval(data, columns, row, args[1])?
+            let value = eval_target(mut changes, data, columns, row, args[0])?
+            let offset = eval_target(mut changes, data, columns, row, args[1])?
             if args[0].field.oid == 1003 {
                 let .Some(raw) = value else { return .None }
                 let .Some(index) = offset else { return .None }
@@ -77,14 +85,14 @@ priv fn catalog_eval(data: CatalogData, columns: [CatalogColumn], row: [Option<s
             .Some(parts[index - origin].clone())
         },
         .KeySet(subscripts) => {
-            let value = catalog_eval(data, columns, row, args[0])?
+            let value = eval_target(mut changes, data, columns, row, args[0])?
             if !subscripts || value.is_none() { return value }
-            if catalog_eval(data, columns, row, args[1])? == .Some("1") { .Some(key_origin(args[0].field.oid)) }
+            if eval_target(mut changes, data, columns, row, args[1])? == .Some("1") { .Some(key_origin(args[0].field.oid)) }
             else { .None }
         },
-        .Collate => catalog_eval(data, columns, row, args[0], subject)?,
+        .Collate => eval_target(mut changes, data, columns, row, args[0], subject)?,
         .Convert => {
-            let value = catalog_eval(data, columns, row, args[0], subject)?
+            let value = eval_target(mut changes, data, columns, row, args[0], subject)?
             let .Some(raw) = value else { return .None }
             let source = args[0].field.oid
             let oid = expr.field.oid
@@ -132,6 +140,12 @@ priv fn catalog_eval(data: CatalogData, columns: [CatalogColumn], row: [Option<s
                 return value
             }
             if oid == 25 && source == 16 { return .Some(if raw == "t" { "true" } else { "false" }) }
+            if temporal_type(source) && (oid == 25 || oid == 1043) {
+                return .Some(formatted_time(raw,source,data.time_zone,data.date_style,data.interval_style)?)
+            }
+            if temporal_type(oid) && (source == 25 || source == 1043) {
+                value = .Some(temporal_input(data,raw,oid,0)?)
+            }
             // Execution errors in typed casts carry no parse location.
             let converted = catalog_value(source, value, oid, if source == 705 { expr.position } else { 0 }, data.time_zone)?
             if temporal_type(oid) && expr.field.modifier >= 0 && converted is .Some(text) { return .Some(round_text(text, oid, expr.field.modifier, data.time_zone)?) }
@@ -139,16 +153,16 @@ priv fn catalog_eval(data: CatalogData, columns: [CatalogColumn], row: [Option<s
         },
         .RowOrder(name) => {
             for item in args {
-                let left = ordered(item.args[0].field.oid, catalog_eval(data, columns, row, item.args[0])?)?
-                let right = ordered(item.args[1].field.oid, catalog_eval(data, columns, row, item.args[1])?)?
+                let left = ordered(item.args[0].field.oid, eval_target(mut changes, data, columns, row, item.args[0])?)?
+                let right = ordered(item.args[1].field.oid, eval_target(mut changes, data, columns, row, item.args[1])?)?
                 if left.is_none() || right.is_none() { return .None }
                 if left != right { return catalog_test(left, right, name, catalog_integer(item.args[0].field.oid))? }
             }
             .Some(pg_bool(name == "<=" || name == ">="))
         },
         .Compare(name) => {
-            let left = catalog_eval(data, columns, row, args[0], subject)?
-            let right = catalog_eval(data, columns, row, args[1], subject)?
+            let left = eval_target(mut changes, data, columns, row, args[0], subject)?
+            let right = eval_target(mut changes, data, columns, row, args[1], subject)?
             if numeric_type(args[0].field.oid) && !catalog_integer(args[0].field.oid) && left is .Some(a) && right is .Some(b) {
                 let order = decimal_order(a,b)?
                 return catalog_test(.Some("$order"), .Some("0"), name)?
@@ -161,12 +175,12 @@ priv fn catalog_eval(data: CatalogData, columns: [CatalogColumn], row: [Option<s
             catalog_test(left, right, name, catalog_integer(oid) || oid == 26)?
         },
         .Distinct(negated) => {
-            let a = catalog_eval(data, columns, row, args[0], subject)?
-            let b = catalog_eval(data, columns, row, args[1], subject)?
+            let a = eval_target(mut changes, data, columns, row, args[0], subject)?
+            let b = eval_target(mut changes, data, columns, row, args[1], subject)?
             .Some(pg_bool((ordered(args[0].field.oid, a)? != ordered(args[1].field.oid, b)?) != negated))
         },
         .BooleanTest(predicate) => {
-            let value = catalog_eval(data, columns, row, args[0])?
+            let value = eval_target(mut changes, data, columns, row, args[0])?
             let truth = match predicate {
                 "IS_TRUE" | "IS_NOT_TRUE" => value == .Some("t"),
                 "IS_FALSE" | "IS_NOT_FALSE" => value == .Some("f"),
@@ -175,16 +189,16 @@ priv fn catalog_eval(data: CatalogData, columns: [CatalogColumn], row: [Option<s
             }
             .Some(pg_bool(truth != predicate.starts_with("IS_NOT_")))
         },
-        .IsNull(negated) => .Some(pg_bool(catalog_eval(data, columns, row, args[0])?.is_none() != negated)),
+        .IsNull(negated) => .Some(pg_bool(eval_target(mut changes, data, columns, row, args[0])?.is_none() != negated)),
         .Not => {
-            let .Some(value) = catalog_eval(data, columns, row, args[0])? else { return .None }
+            let .Some(value) = eval_target(mut changes, data, columns, row, args[0])? else { return .None }
             .Some(pg_bool(value == "f"))
         },
         .And | .Or => {
             let disjunction = expr.op is .Or
             let value: Option<str> = .Some(pg_bool(!disjunction))
             for arg in args {
-                let current = catalog_eval(data, columns, row, arg)?
+                let current = eval_target(mut changes, data, columns, row, arg)?
                 if current == .Some(pg_bool(disjunction)) { return current }
                 if current.is_none() { value = .None }
             }
@@ -192,8 +206,8 @@ priv fn catalog_eval(data: CatalogData, columns: [CatalogColumn], row: [Option<s
         },
         .ArrayOp(op) => array_operation(data, columns, row, args, op)?,
         .Quantified(op, all) => {
-            let left = catalog_eval(data, columns, row, args[0])?
-            let .Some(raw) = catalog_eval(data, columns, row, args[1])? else { return .None }
+            let left = eval_target(mut changes, data, columns, row, args[0])?
+            let .Some(raw) = eval_target(mut changes, data, columns, row, args[1])? else { return .None }
             let array = array_parts(raw)?
             let unknown = false
             for item in array.cells {
@@ -204,8 +218,8 @@ priv fn catalog_eval(data: CatalogData, columns: [CatalogColumn], row: [Option<s
             if unknown { .None } else { .Some(pg_bool(all)) }
         },
         .AnyEqual => {
-            let left = catalog_eval(data, columns, row, args[0])?
-            let .Some(array) = catalog_eval(data, columns, row, args[1])? else { return .None }
+            let left = eval_target(mut changes, data, columns, row, args[0])?
+            let .Some(array) = eval_target(mut changes, data, columns, row, args[1])? else { return .None }
             if array.is_empty() { return .Some("f") }
             let .Some(value) = left else { return .None }
             let unknown = false
@@ -216,15 +230,15 @@ priv fn catalog_eval(data: CatalogData, columns: [CatalogColumn], row: [Option<s
             if unknown { .None } else { .Some("f") }
         },
         .In(negated, grouped) => {
-            let left = catalog_eval(data, columns, row, args[0])?
+            let left = eval_target(mut changes, data, columns, row, args[0])?
             let unknown = false
             // A scalar-array comparison materializes the whole array,
             // including scalar subqueries, before looking for a match.
             let start = grouped + 1
             if grouped != 0 {
-                let converted = catalog_eval(data, columns, row, args[1].args[0], left)?
+                let converted = eval_target(mut changes, data, columns, row, args[1].args[0], left)?
                 let items: Vec<Option<str>> = []
-                for i in 1..start { items.push(catalog_eval(data, columns, row, args[i].args[1])?) }
+                for i in 1..start { items.push(eval_target(mut changes, data, columns, row, args[i].args[1])?) }
                 for item in items {
                     let oid = args[1].args[0].field.oid
                     let comparison = catalog_test(ordered(oid, converted)?, ordered(oid, item)?, "=")?
@@ -233,22 +247,22 @@ priv fn catalog_eval(data: CatalogData, columns: [CatalogColumn], row: [Option<s
                 }
             }
             for i in start..args.len() {
-                let comparison = catalog_eval(data, columns, row, args[i], left)?
+                let comparison = eval_target(mut changes, data, columns, row, args[i], left)?
                 if comparison == .Some("t") { return .Some(pg_bool(!negated)) }
                 if comparison.is_none() { unknown = true }
             }
             if unknown { .None } else { .Some(pg_bool(negated)) }
         },
         .Case(simple) => {
-            let operand: Option<str> = if simple { catalog_eval(data, columns, row, args[0])? } else { .None }
+            let operand: Option<str> = if simple { eval_target(mut changes, data, columns, row, args[0])? } else { .None }
             let i = if simple { 1u64 } else { 0u64 }
             while i + 1 < args.len() {
-                if catalog_eval(data, columns, row, args[i], operand)? == .Some("t") {
-                    return catalog_eval(data, columns, row, args[i+1])?
+                if eval_target(mut changes, data, columns, row, args[i], operand)? == .Some("t") {
+                    return eval_target(mut changes, data, columns, row, args[i+1])?
                 }
                 i += 2
             }
-            catalog_eval(data, columns, row, args[i])?
+            eval_target(mut changes, data, columns, row, args[i])?
         },
         .Subquery(query, _) => {
             let output = catalog_nested(data, query, columns, row)?
@@ -261,22 +275,22 @@ priv fn catalog_eval(data: CatalogData, columns: [CatalogColumn], row: [Option<s
             if output.rows.is_empty() { .None } else { output.rows[0][0].clone() }
         },
         .Partition => {
-            let .Some(id) = catalog_eval(data, columns, row, args[0])? else { return .None }
+            let .Some(id) = eval_target(mut changes, data, columns, row, args[0])? else { return .None }
             // The bound ancestor call contributes no rows on these tables.
-            catalog_eval(data, columns, row, args[1])?
+            eval_target(mut changes, data, columns, row, args[1])?
             for i in 2..args.len() {
-                if catalog_eval(data, columns, row, args[i])? is .Some(item) && item == id { return .Some("t") }
+                if eval_target(mut changes, data, columns, row, args[i])? is .Some(item) && item == id { return .Some("t") }
             }
             .Some("f")
         },
         .Call(name) => {
             if name.starts_with("text:") || name.starts_with("variadic:") { return text_operation(data, columns, row, expr, name)? }
             if name == "pg_typeof" {
-                let _ = catalog_eval(data,columns,row,args[0])?
+                let _ = eval_target(mut changes, data,columns,row,args[0])?
                 return .Some(if args[0].domain.is_empty() { "${args[0].field.oid}" } else { args[0].domain.clone() })
             }
             if name.starts_with("domain:") {
-                let value = catalog_eval(data,columns,row,args[0])?
+                let value = eval_target(mut changes, data,columns,row,args[0])?
                 let domain = data.domains.get_cloned(name[7..]) ?? fail NotFound {}
                 return domain_check(data,domain,value)?
             }
@@ -284,10 +298,11 @@ priv fn catalog_eval(data: CatalogData, columns: [CatalogColumn], row: [Option<s
             // are strict in every argument, including display options.
             let inputs: Vec<Option<str>> = []
             for arg in args {
-                let value = catalog_eval(data, columns, row, arg)?
-                if name != "format_type" && !(name == "json:jsonb_set_lax" && inputs.len() == 2) && value.is_none() { return .None }
+                let value = eval_target(mut changes, data, columns, row, arg)?
+                if name != "set_config" && name != "format_type" && !(name == "json:jsonb_set_lax" && inputs.len() == 2) && value.is_none() { return .None }
                 inputs.push(move value)
             }
+            if name == "current_setting" || name == "set_config" { return config_call(data, mut changes, name, inputs)? }
             if name.starts_with("time:") { return .Some(temporal_operation(data,name[5..],expr,inputs)?) }
             if name.starts_with("json:") { return json_operation(name[5..],args,inputs)? }
             let .Some(id) = inputs[0] else { return .None }
@@ -350,9 +365,20 @@ priv fn catalog_eval(data: CatalogData, columns: [CatalogColumn], row: [Option<s
                     let .Some(relation) = data.names.get_view(id) else { return .None }
                     pg_bool(data.visible.get_cloned(relation) == .Some(id.clone()))
                 },
-                "current_setting" if std.text.eq_ignore_ascii_case(id, "application_name") => data.application_name.clone(),
-                "current_setting" if std.text.eq_ignore_ascii_case(id, "search_path") => data.path_setting.clone(),
-                "current_setting" if std.text.eq_ignore_ascii_case(id, "server_version_num") => "180007",
+                "pg_blocking_pids" | "pg_isolation_test_session_is_blocked" => {
+                    let pid = std.num.parse_u32(id) ?? 0
+                    let blockers = data.blockers.get_cloned(pid) ?? []
+                    if name == "pg_blocking_pids" {
+                        let items: Vec<str> = []
+                        for blocker in blockers { items.push("v$blocker") }
+                        return .Some(array_cells(items))
+                    }
+                    if !data.blockers.contains(pid) { return .Some("f") }
+                    let pids = array_parts(inputs[1].clone() ?? fail NotFound {})?
+                    if pids.cells.contains("n") { fail Diagnostic { code: "XX000" } }
+                    for blocker in blockers { if pids.cells.contains("v$blocker") { return .Some("t") } }
+                    "f"
+                },
                 "to_regclass" => {
                     let parts = id.split(".")
                     if parts.len() == 1 { return data.visible.get_cloned(identifier(regclass_part(id)?)) }

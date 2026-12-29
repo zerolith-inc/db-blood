@@ -10,10 +10,17 @@ priv struct Settings {
 }
 
 priv fn setting(s: Session, name: str) -> Option<str> {
-    if s.settings.local.get_cloned(name) is .Some(value) { return value }
-    if s.settings.session.get_cloned(name) is .Some(value) { return value }
-    s.committed_settings.get_cloned(name)
+    let active = if s.settings.local.get_cloned(name) is .Some(value) { value }
+        else if s.settings.session.get_cloned(name) is .Some(value) { value }
+        else { s.committed_settings.get_cloned(name) }
+    if active.is_some() { active } else { s.startup_settings.get_cloned(name) }
 }
+
+pub fn Session.initialize_settings(mut s: Session, move defaults: Map<str,str>) {
+    s.startup_settings = move defaults
+}
+
+priv fn date_style(s: Session) -> str { setting(s, "datestyle") ?? "ISO, MDY" }
 
 pub fn Session.application_name(s: Session) -> Option<str> { setting(s, "application_name") }
 
@@ -23,6 +30,12 @@ priv fn message_level(s: Session) -> str { setting(s, "client_min_messages") ?? 
 
 priv fn show_setting(s: Session, name: str) -> (str, str) fails { Diagnostic } {
     match name {
+        "application_name" => (name.clone(), s.application_name() ?? ""),
+        "datestyle" => ("DateStyle", date_style(s)),
+        "server_version_num" => (name.clone(), "180007"),
+        "server_version" => (name.clone(), "18.7"),
+        "client_encoding" | "server_encoding" => (name.clone(), "UTF8"),
+        "integer_datetimes" => (name.clone(), "on"),
         "transaction_isolation" => (name.clone(), s.isolation.clone()),
         "default_transaction_isolation" => (name.clone(), default_level(s)),
         "transaction_deferrable" => (name.clone(), if s.deferrable { "on" } else { "off" }),
@@ -38,11 +51,36 @@ priv fn show_setting(s: Session, name: str) -> (str, str) fails { Diagnostic } {
     }
 }
 
-priv fn normalize_setting(name: str, value: str) -> str fails { Diagnostic } {
+priv fn normalize_date_style(value: str, current: str) -> str fails { Diagnostic } {
+    let prior = current.split(", ")
+    let style = ""
+    let order = ""
+    for part in value.split(",") {
+        let word = std.text.ascii_upper_str(part.trim())
+        match word {
+            "ISO" | "POSTGRES" | "GERMAN" | "SQL" => {
+                let label = match word { "POSTGRES" => "Postgres", "GERMAN" => "German", _ => word.clone() }
+                if !style.is_empty() && style != label { fail Diagnostic { code: "22023" } }
+                style = label
+            },
+            "MDY" | "DMY" | "YMD" => {
+                if !order.is_empty() && order != word { fail Diagnostic { code: "22023" } }
+                order = word.clone()
+            },
+            _ => fail Diagnostic { code: "22023" },
+        }
+    }
+    if order.is_empty() { order = if style == "German" { "DMY" } else { prior[1].clone() } }
+    if style.is_empty() { style = prior[0].clone() }
+    "$style, $order"
+}
+
+priv fn normalize_setting(name: str, value: str, current: str) -> str fails { Diagnostic } {
     if name == "application_name" { return application_identifier(value) }
     if name == "role" || name == "session_authorization" || name == "search_path" { return value.clone() }
     let word = std.text.ascii_lower_str(value)
     match name {
+        "datestyle" => normalize_date_style(value, current)?,
         "default_transaction_isolation" => { let _ = isolation_level(word)?; word },
         "client_min_messages" => match word {
             "info" | "notice" | "warning" | "error" | "log" | "debug1" | "debug2" | "debug3" | "debug4" | "debug5" => word,
@@ -59,8 +97,29 @@ priv fn normalize_setting(name: str, value: str) -> str fails { Diagnostic } {
             "on"
         },
         "timezone" if word == "utc" => "UTC",
+        "timezone" if word == "gmt" => "GMT",
+        "timezone" if word == "america/los_angeles" => "America/Los_Angeles",
+        "timezone" if word == "pst8pdt" => "PST8PDT",
         "timezone" if word == "asia/tokyo" => "Asia/Tokyo",
         "timezone" if word == "america/new_york" => "America/New_York",
+        "timezone" => numeric_zone(value)?,
+        "client_encoding" if word == "utf8" || word == "utf-8" => "UTF8",
+        "extra_float_digits" => {
+            let n = std.num.parse_i64(value) ?? fail Diagnostic { code: "22023" }
+            if n < -15 || n > 3 { fail Diagnostic { code: "22023" } }
+            if n < 1 { fail Diagnostic { code: "0A000" } }
+            "$n"
+        },
+        _ => fail Diagnostic { code: "0A000" },
+    }
+}
+
+// Startup cannot select a role or change the authenticated identity.
+pub fn startup_setting(name: str, value: str, current: str) -> str fails { Diagnostic } {
+    match name {
+        "application_name" | "datestyle" | "timezone" | "intervalstyle" | "client_encoding" |
+        "extra_float_digits" | "client_min_messages" | "standard_conforming_strings" | "search_path" |
+        "default_transaction_isolation" => normalize_setting(name, value, current)?,
         _ => fail Diagnostic { code: "0A000" },
     }
 }
@@ -68,15 +127,61 @@ priv fn normalize_setting(name: str, value: str) -> str fails { Diagnostic } {
 priv fn assign_setting(mut s: Session, name: str, value: Option<str>, local: bool, reset: bool) -> Output fails { Diagnostic } {
     let normalized: Option<str> = match value {
         .None => .None,
-        .Some(text) => .Some(normalize_setting(name, text)?),
+        .Some(text) => .Some(normalize_setting(name, text, date_style(s))?),
     }
-    if local {
-        s.settings.local.insert(name.clone(), move normalized)
-    } else {
-        s.settings.session.insert(name.clone(), move normalized)
-        let _ = s.settings.local.remove(name)
-    }
+    write_setting(mut s, name, normalized, local)
     if reset { return .Command("RESET") }
     if name == "application_name" { return .SetApplicationName(value.clone()) }
     .Command("SET")
+}
+
+// A scalar can run many times in one statement. Carry its writes with
+// the successful result, in evaluation order, until the session owns it.
+@derive(Eq, Show)
+pub struct SettingChange { name: str, value: Option<str>, local: bool }
+
+priv fn write_setting(mut s: Session, name: str, value: Option<str>, local: bool) {
+    if local { s.settings.local.insert(name.clone(), value.clone()) }
+    else {
+        s.settings.session.insert(name.clone(), value.clone())
+        let _ = s.settings.local.remove(name)
+    }
+}
+
+priv fn config_default(data: CatalogData, name: str) -> str fails { Diagnostic } {
+    if data.startup_settings.get_cloned(name) is .Some(value) { return value }
+    match name {
+        "application_name" => "", "timezone" => "UTC", "datestyle" => "ISO, MDY",
+        "intervalstyle" => "postgres", "client_min_messages" => "notice",
+        "search_path" => "\"$$user\", public", "default_transaction_isolation" => "read committed",
+        "standard_conforming_strings" => "on",
+        _ => fail Diagnostic { code: "42704" },
+    }
+}
+
+priv fn config_read(data: CatalogData, changes: [SettingChange], name: str) -> Option<str> fails { Diagnostic } {
+    let i = changes.len()
+    while i > 0 {
+        i -= 1
+        if changes[i].name == name { return .Some(changes[i].value.clone() ?? config_default(data, name)?) }
+    }
+    data.configuration.get_cloned(name)
+}
+
+priv fn config_call(data: CatalogData, mut changes: Vec<SettingChange>, function: str, inputs: [Option<str>])
+    -> Option<str> fails { Diagnostic } {
+    if data.describing { return .None }
+    let .Some(raw) = inputs[0] else { fail Diagnostic { code: "22004" } }
+    let name = std.text.ascii_lower_str(raw)
+    if function == "current_setting" {
+        let value = config_read(data, changes, name)?
+        if value.is_none() && !(inputs.len() == 2 && inputs[1] == .Some("t")) { fail Diagnostic { code: "42704" } }
+        return value
+    }
+    // Never bypass SET ROLE or the authorization and transaction checks.
+    let fallback = config_default(data, name)?
+    let prior = config_read(data, changes, "datestyle")? ?? "ISO, MDY"
+    let value: Option<str> = if inputs[1] is .Some(text) { .Some(normalize_setting(name,text,prior)?) } else { Option<str>.None }
+    changes.push(.{ name, value: value.clone(), local: inputs[2] == .Some("t") })
+    .Some(value ?? fallback)
 }

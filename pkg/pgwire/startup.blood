@@ -6,7 +6,7 @@ priv const PROTOCOL_3_0: u32 = 0x0003_0000
 priv enum Startup {
     Negotiate(u32),
     Cancel(u32, u32),
-    Open { user: str, database: str, version: u32, options: Vec<str>, application_names: Vec<str> },
+    Open { user: str, database: str, version: u32, options: Vec<str>, raw: str, direct: Vec<(str,str)> },
 }
 
 pub fn credential_id(user: str) -> Option<u64> {
@@ -15,6 +15,46 @@ pub fn credential_id(user: str) -> Option<u64> {
     let id = parsed?
     if id == 0 || text != "$id" { return .None }
     .Some(id)
+}
+
+// pg_split_opts treats a backslash as escaping exactly the next byte.
+// Quotes have no special meaning. A trailing backslash is discarded.
+priv fn split_options(raw: str) -> Vec<str> fails { executor.Diagnostic } {
+    let words: Vec<str> = []
+    let current: Vec<u8> = []
+    let escaped = false
+    for byte in std.bytes.of_str(raw) {
+        if !escaped && byte == '\\' { escaped = true; continue }
+        if !escaped && std.bytes.is_space(byte) {
+            if !current.is_empty() {
+                words.push(std.text.from_utf8(std.mem.replace(mut current, [])) ?? fail executor.Diagnostic { code: "22023" })
+            }
+        } else { current.push(byte) }
+        escaped = false
+    }
+    if !current.is_empty() { words.push(std.text.from_utf8(current) ?? fail executor.Diagnostic { code: "22023" }) }
+    words
+}
+
+priv fn option_settings(raw: str) -> Vec<(str,str)> fails { executor.Diagnostic } {
+    let words = split_options(raw)?
+    let settings: Vec<(str,str)> = []
+    let index = 0u64
+    while index < words.len() {
+        let word = words[index]
+        index += 1
+        let arg = if word == "-c" {
+            if index == words.len() { fail executor.Diagnostic { code: "22023" } }
+            index += 1
+            words[index-1].clone()
+        } else if word.starts_with("-c") || word.starts_with("--") { word[2..].clone() }
+        else { fail executor.Diagnostic { code: "0A000" } }
+        let at = std.bytes.find(std.bytes.of_str(arg), 0, arg.len(), ['='])
+        if at == 0 || at == arg.len() { fail executor.Diagnostic { code: "22023" } }
+        let key = std.text.replace(std.text.ascii_lower_str(arg[..at].clone()), "-", "_")
+        settings.push((key, arg[at+1..].clone()))
+    }
+    settings
 }
 
 priv fn startup(input: [u8], names: [str], prefixes: [str] = [], scoped: bool = false, refuse_plaintext: bool = false) -> Option<(Startup, u64)> fails { AdmissionError } {
@@ -38,34 +78,17 @@ priv fn startup(input: [u8], names: [str], prefixes: [str] = [], scoped: bool = 
     let user = ""
     let database = ""
     let options: Vec<str> = []
-    let application_names: Vec<str> = []
+    let raw = ""
+    let direct: Vec<(str,str)> = []
     let i = 0u64
     while i + 1 < parts.len() {
         let value = parts[i+1]
         match parts[i] {
             "user" => { if user != "" { fail AdmissionError.Protocol }; user = value.clone() },
             "database" => { if database != "" { fail AdmissionError.Protocol }; database = value.clone() },
-            "client_encoding" => {
-                if !std.text.eq_ignore_ascii_case(value, "UTF8") && !std.text.eq_ignore_ascii_case(value, "UTF-8") {
-                    fail AdmissionError.Protocol
-                }
-            },
-            name => {
-                if std.text.eq_ignore_ascii_case(name, "application_name") {
-                    application_names.push(value.clone())
-                } else if std.text.eq_ignore_ascii_case(name, "DateStyle") {
-                    // Only settings consistent with the local session defaults.
-                    if !std.text.eq_ignore_ascii_case(value, "ISO") &&
-                        !std.text.eq_ignore_ascii_case(value, "ISO, MDY") { fail AdmissionError.Protocol }
-                } else if std.text.eq_ignore_ascii_case(name, "TimeZone") {
-                    if value != "UTC" { fail AdmissionError.Protocol }
-                } else if std.text.eq_ignore_ascii_case(name, "extra_float_digits") {
-                    // PostgreSQL 18 uses the same shortest output for all three positive settings.
-                    if value != "1" && value != "2" && value != "3" { fail AdmissionError.Protocol }
-                } else if name.starts_with("_pq_.") {
-                    options.push(name.clone())
-                } else { fail AdmissionError.Protocol }
-            },
+            "options" => raw = value.clone(),
+            name if name.starts_with("_pq_.") => options.push(name.clone()),
+            name => direct.push((std.text.ascii_lower_str(name), value.clone())),
         }
         i += 2
     }
@@ -80,7 +103,22 @@ priv fn startup(input: [u8], names: [str], prefixes: [str] = [], scoped: bool = 
     // Scoped logins check the selected identity with the credential before
     // the challenge. Give hidden and absent names the same protocol prefix.
     if user == "postgres" && (database.is_empty() || !known) { fail AdmissionError.Database(database) }
-    .Some((.Open { user, database, version, options, application_names }, size))
+    .Some((.Open { user, database, version, options, raw, direct }, size))
+}
+
+priv fn startup_settings(raw: str, move direct: Vec<(str,str)>) -> Vec<(str,str)> fails { executor.Diagnostic } {
+    // Command-line options precede individual startup parameters regardless
+    // of packet order. Keep duplicate names for truncation notices.
+    let settings = option_settings(raw)?
+    for pair in move direct { settings.push(move pair) }
+    let style = "ISO, MDY"
+    for pair in mut settings {
+        let (name, value) = pair
+        let normalized = executor.startup_setting(name, value, style)?
+        if name == "datestyle" { style = normalized.clone() }
+        if name != "application_name" { pair = (name.clone(), normalized) }
+    }
+    settings
 }
 
 @derive(Copy, Eq)
@@ -97,9 +135,12 @@ pub struct Handshake {
     priv policy: Encryption = .Refuse, priv encrypted: bool = false,
     priv application_names: Vec<str> = [],
     priv startup_name: Vec<u8> = [], priv reported_name: Vec<u8> = [],
+    priv defaults: Map<str,str> = Map.new(),
+    priv reported_date: str = "ISO, MDY", priv reported_zone: str = "UTC",
     priv reported_interval: str = "postgres",
 }
 
+pub fn Handshake.settings(h: Handshake) -> Map<str,str> { h.defaults.clone() }
 pub fn Handshake.credential(h: Handshake) -> Option<u64> { h.credential }
 pub fn Handshake.database(h: Handshake) -> str { h.database.clone() }
 pub fn Handshake.new(policy: Encryption = .Refuse) -> Handshake { .{ stage: .Startup, policy } }
@@ -163,11 +204,15 @@ priv fn Handshake.welcome(mut h: Handshake, mut out: Vec<u8>, backend: Cancellat
     authentication(mut out, 0, "")?
     let value = ""
     for name in h.application_names { value = application_value(mut out, name)? }
+    if !h.application_names.is_empty() { h.defaults.insert("application_name", value.clone()) }
+    h.reported_date = h.defaults.get_cloned("datestyle") ?? "ISO, MDY"
+    h.reported_interval = h.defaults.get_cloned("intervalstyle") ?? "postgres"
+    h.reported_zone = h.defaults.get_cloned("timezone") ?? "UTC"
     h.reported_name = clean_application_name(value)
     h.startup_name = h.reported_name.clone()
     application_status(mut out, h.reported_name)?
     for field in ["server_version\018.7", "server_encoding\0UTF8", "client_encoding\0UTF8",
-                  "DateStyle\0ISO, MDY", "IntervalStyle\0postgres", "TimeZone\0UTC", "integer_datetimes\0on",
+                  "DateStyle\0${h.reported_date}", "IntervalStyle\0${h.reported_interval}", "TimeZone\0${h.reported_zone}", "integer_datetimes\0on",
                   "standard_conforming_strings\0on", "session_authorization\0${h.role}"] {
         let at = begin_frame(mut out, 'S')
         out.push_str(field)
@@ -195,7 +240,7 @@ pub fn fatal(code: str, message: str) -> Vec<u8> fails { Error } {
 
 pub fn Handshake.receive(mut h: Handshake, input: [u8], v: Verifier, pid: u32, names: [str] = ["main"],
     prefixes: [str] = [], scoped: bool = false, role: Option<str> = .None)
-    -> Option<(Vec<u8>, u64)> needs { std.sys.Random } fails { AdmissionError, Error, std.os.Errno } {
+    -> Option<(Vec<u8>, u64)> needs { std.sys.Random } fails { AdmissionError, Error, std.os.Errno, executor.Diagnostic } {
     let out: Vec<u8> = []
     if h.stage is .Startup {
         let .Some(pair) = startup(input, names, prefixes, scoped, h.policy == .Require && !h.encrypted)? else { return .None }
@@ -221,7 +266,8 @@ pub fn Handshake.receive(mut h: Handshake, input: [u8], v: Verifier, pid: u32, n
             }
             return .Some((['N'], size))
         }
-        let .Open { user, database, version, options, application_names } = request else { fail AdmissionError.Protocol }
+        let .Open { user, database, version, options, raw, direct } = request else { fail AdmissionError.Protocol }
+        let settings = startup_settings(raw, move direct)?
         if version > PROTOCOL_3_0 || !options.is_empty() {
             let at = begin_frame(mut out, 'v')
             out.push_u32_be(PROTOCOL_3_0)
@@ -232,7 +278,10 @@ pub fn Handshake.receive(mut h: Handshake, input: [u8], v: Verifier, pid: u32, n
         authentication(mut out, 10, "SCRAM-SHA-256\0\0")?
         h.credential = credential_id(user)
         h.database = database
-        h.application_names = application_names
+        for (name, value) in settings {
+            if name == "application_name" { h.application_names.push(value.clone()) }
+            else { h.defaults.insert(name.clone(), value.clone()) }
+        }
         h.stage = .Initial
         return .Some((out, size))
     }
