@@ -63,7 +63,29 @@ QUERIES = [
 EXPECTED = []
 
 
+def window_counts(conn):
+    """Exercise a single partition across the former million-member work boundary."""
+    conn.execute("CREATE TABLE window_rows(k integer)")
+    conn.execute("INSERT INTO window_rows VALUES " + ",".join(f"({i})" for i in range(1000)))
+    for size in (1000, 1001):
+        if size == 1001:
+            conn.execute("INSERT INTO window_rows VALUES (NULL)")
+        for arg, count in (("*", size), ("k", 1000)):
+            sql = f"SELECT count({arg}) OVER () AS n FROM window_rows"
+            observed = observe(conn.pgconn, sql)
+            expected = dict(tag=f"SELECT {size}", fields=[["n", 20, -1]], rows=[[str(count)]] * size)
+            if observed["state"] != "IDLE" or observed["results"] != [expected]:
+                raise AssertionError((sql, size, str(observed)[:250]))
+    sql = """SELECT k, count(*) OVER (ORDER BY k ROWS UNBOUNDED PRECEDING),
+                    count(k) OVER (PARTITION BY k % 2),
+                    count(*) OVER (ORDER BY k ROWS UNBOUNDED PRECEDING EXCLUDE CURRENT ROW)
+             FROM window_rows WHERE k < 3 ORDER BY k"""
+    if conn.execute(sql).fetchall() != [(0, 1, 2, 0), (1, 2, 1, 1), (2, 3, 2, 2)]:
+        raise AssertionError("changing window frame, partition or exclusion")
+
+
 def exercise(conn):
+    window_counts(conn)
     reference = not EXPECTED
     failures = []
     for i, sql in enumerate(QUERIES):
