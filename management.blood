@@ -312,7 +312,7 @@ priv fn history_item(event: branches.Activity, f: HistoryFilters) -> Option<Hist
         .RevokeCredential | .RevokeSnapshotCredential => "revoke_credential",
         .Grant | .GrantSnapshot => "grant",
         .RevokeGrant | .RevokeSnapshotGrant => "revoke_grant",
-        .Write => "write", .Fork => "fork", .Restore => "restore", .Pin => "pin",
+        .Export => "export", .Write => "write", .Fork => "fork", .Restore => "restore", .Pin => "pin",
         .Template => "template", .Protect => "protect", .Unprotect => "unprotect",
         .Drop => "drop", .Release => "release", .Lifetime => "lifetime", .Expire => "expire",
     }
@@ -461,18 +461,23 @@ priv fn list_reply(mut e: transactions.Engine, mut pages: Vec<ListScan>, now: u6
 
 // Only the authenticated local database administrator can use this dispatcher.
 priv fn management(mut e: transactions.Engine, mut diffs: Vec<DiffScan>, mut history: Vec<HistoryScan>, mut lists: Vec<ListScan>, now: u64, scope: command.Context, req: httpwire.Request)
-    -> control.Response needs { std.sys.Fs, std.sys.Random, std.sys.Clock, commit.Events } fails { std.sys.IoError, commit.Error, branches.Error } {
+    -> control.Response needs { std.sys.Env, executor.Pglz, std.sys.Fs, std.sys.Random, std.sys.Clock, commit.Events } fails { std.sys.IoError, commit.Error, branches.Error } {
     // Even context discovery and rejected routes can be the first deadline crossing.
     e.observe(now)?
     if req.method == "GET" {
         if !req.body.is_empty() { return invalid_request() }
         if req.path == "/v1/context" { return .{ status: 200, body: std.json.encode(scope) } }
     }
+    if (req.method == "POST" && req.path == "/v1/imports") ||
+        (req.method == "GET" && req.path.starts_with("/v1/requests/")) {
+        return operator_import(req, now)
+    }
     let base = "/v1/databases/${scope.database}"
     let .Ok(path) = try req.path.strip_prefix(base) else { return missing_resource(control.supplied_id(req.body)) }
     if !path.starts_with("/") { return missing_resource(control.supplied_id(req.body)) }
     if req.method != "GET" {
         let actor = branches.Actor { principal: scope.principal.clone() }
+        if req.method == "POST" && path == "/exports" { return export_reply(mut e, now, actor, req.body)? }
         let minted: Option<(str, str)> = if req.method == "POST" && path == "/credentials" {
             let pair = pgwire.mint() ?? fail branches.Error.Unavailable
             .Some(pair)
@@ -507,4 +512,132 @@ priv fn management(mut e: transactions.Engine, mut diffs: Vec<DiffScan>, mut his
         return reply
     }
     missing_resource()
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ExportRequest { request_id: str, branch_id: u64, version: u64 }
+
+priv fn export_result(mut e: transactions.Engine, actor: branches.Actor, input: ExportRequest,
+    now: u64, digest: str, artifact: Option<str>) -> control.Response
+    needs { std.sys.Fs, commit.Events } fails { branches.Error, std.sys.IoError, commit.Error } {
+    let action = branches.Action.Export { branch: input.branch_id, version: input.version, digest: digest.clone() }
+    let item = try { e.request(now, actor, input.request_id, action)? } catch {
+        transactions.ClockBehind {} => return control.failure(503, "unavailable", .Some(input.request_id.clone()), "same_request_id"),
+        branches.Error.Invalid => return control.failure(400, "invalid", .Some(input.request_id.clone()), "fix_request"),
+        _ => ?
+    }
+    let .Ok(reply) = try control.response(item, .None, artifact) else { fail branches.Error.Corrupt }
+    reply
+}
+
+priv fn export_reply(mut e: transactions.Engine, now: u64, actor: branches.Actor, body: str)
+    -> control.Response needs { std.sys.Fs, std.sys.Clock, commit.Events, executor.Pglz }
+    fails { branches.Error, std.sys.IoError, commit.Error } {
+    let .Ok(input) = try std.json.decode<ExportRequest>(body) else {
+        return control.failure(400, "invalid", control.supplied_id(body), "fix_request")
+    }
+    if !branches.valid_request_id(input.request_id) { return invalid_request() }
+    if e.receipt(now, actor.principal, input.request_id)? is .Some(prior) {
+        if prior.action is .Export { branch, version, .. } && branch == input.branch_id && version == input.version {
+            return control.outcome(mut e, now, actor.principal, input.request_id)?
+        }
+        return control.failure(409, "conflict", .Some(input.request_id), "new_request_id")
+    }
+    let view = branches.View.Branch { id: input.branch_id, at: .Version(input.version) }
+    let (access, cut) = try { e.history(now, view)? } catch {
+        branches.Error.Invalid => return export_result(mut e, actor, input, now, "", .None)?,
+        _ => ?
+    }
+    defer e.finish_history(access)?
+    let bytes = try { executor.export_view(mut e, now, access)? } catch {
+        catalog.Error.Invalid | catalog.Error.Corrupt => return control.failure(400, "invalid", .Some(input.request_id), "fix_request"),
+        _ => ?
+    }
+    if bytes.len() > control.IMAGE_LIMIT {
+        return control.failure(413, "too_large", .Some(input.request_id), "fix_request")
+    }
+    let digest = std.enc.hex_str(std.crypto.sha256(bytes))
+    let artifact = std.enc.hex_str(bytes)
+    // The operator still owns the exclusive engine borrow. A branch deadline
+    // may have crossed while the image and its indexes were being verified.
+    let release = (std.sys.Clock.wall().ns / 1000000000).to_u64()
+    let reply = export_result(mut e, actor, input, release, digest, .Some(artifact))?
+    if reply.status == 201 {
+        let .Some(saved) = e.receipt(release, actor.principal, input.request_id)? else { fail branches.Error.Corrupt }
+        if saved.outcome != .Exported(cut) { fail branches.Error.Corrupt }
+        try { e.check_history(access, (std.sys.Clock.wall().ns / 1000000000).to_u64())? } catch {
+            branches.Error.Invalid => return control.failure(410, "unavailable_version", .Some(input.request_id), "new_request_id"),
+            _ => ?
+        }
+    }
+    reply
+}
+
+priv fn import_reply(store: str, item: host.ImportDecision, status: u16) -> control.Response {
+    let .Some(database) = item.database else {
+        return control.failure(409, "conflict", .Some(item.request_id.clone()), "new_request_id")
+    }
+    let out = std.json.Writer.new()
+    out.begin_object()
+    out.field_str("request_id", item.request_id)
+    out.field_str("operation", "import")
+    out.field_str("database", database)
+    out.field_str("name", item.intent.name)
+    out.field_str("admin", item.intent.admin)
+    out.field_str("sha256", item.intent.sha256)
+    out.field_str("data_dir", item.path(store))
+    out.field_u64("version", 1)
+    out.end_object()
+    .{ status, body: std.json.Writer.finish(move out) }
+}
+
+// This catalog is local to the operator, independent of the serving database.
+// A failed staging write cannot fence the serving engine.
+priv fn operator_import(req: httpwire.Request, now: u64) -> control.Response
+    needs { std.sys.Env, std.sys.Fs, std.sys.Random, commit.Events, executor.Pglz } {
+    let id = ""
+    if req.method == "GET" {
+        let .Ok(segment) = try req.path.strip_prefix("/v1/requests/") else { return invalid_request() }
+        if segment.contains("/") || (try std.url.decode_segment(segment, mut id)) is .Err(_) { return invalid_request() }
+    } else {
+        let .Some(key) = control.supplied_id(req.body) else { return invalid_request() }
+        id = key
+    }
+    if !branches.valid_request_id(id) { return invalid_request() }
+    let .Some(store) = std.sys.Env.var_non_empty("ZEROLITH_DATABASES_DIR") else {
+        return control.failure(403, "forbidden", .Some(id), "fix_request")
+    }
+    let reply: Option<control.Response> = try import_request(store, id, req, now)
+    reply ?? control.failure(503, "unavailable", .Some(id), "same_request_id")
+}
+
+priv fn import_request(store: str, id: str, req: httpwire.Request, now: u64) -> control.Response
+    needs { std.sys.Fs, std.sys.Random, commit.Events, executor.Pglz }
+    fails { std.sys.IoError, std.os.Errno, commit.Error, branches.Error } {
+    let invalid = control.failure(400, "invalid", .Some(id.clone()), "fix_request")
+    if !store.starts_with("/") { return invalid }
+    let conflict = control.failure(409, "conflict", .Some(id.clone()), "new_request_id")
+    let prior = host.import_decision(store, id, now, .None, [])?
+    if req.method == "GET" {
+        let .Some(item) = prior else { return control.failure(404, "not_found", .Some(id.clone()), "same_request_id") }
+        return import_reply(store, item, 200)
+    }
+    let .Ok(input) = try std.json.decode<control.ImportRequest>(req.body) else { return invalid }
+    if input.request_id != id || (try branches.check_segment(input.name)) is .Err(_) { return invalid }
+    let .Some(bytes) = control.image_bytes(input.artifact) else { return invalid }
+    let digest = std.crypto.sha256(bytes)
+    let intent = host.ImportIntent { name: input.name, admin: input.admin, sha256: input.sha256 }
+    if prior is .Some(item) {
+        if intent != item.intent || std.enc.hex_str(digest) != intent.sha256 { return conflict }
+        return import_reply(store, item, 200)
+    }
+    if intent.admin != "postgres" || std.enc.hex_str(digest) != intent.sha256 { return invalid }
+    let .Ok(changes) = try executor.trusted_changes(bytes, digest) else { return invalid }
+    let decision = try { host.import_decision(store, id, now, .Some(intent), changes)? } catch {
+        branches.Error.Conflict => return conflict,
+        _ => ?
+    }
+    let .Some(item) = decision else { fail commit.Error.Invalid }
+    import_reply(store, item, 201)
 }

@@ -147,6 +147,7 @@ impl.Bind(ref.flow("portable_sql_cases")) {
     verified_by = [
         impl.file("formal/local_portable.py", purpose = "Move a historical SQL view through the release CLI and local API. Check one-time delivery, independent psql access, request replay after a lost reply and overwrite refusal across restarts."),
         impl.file("formal/portable_publish.c", purpose = "Kill the release process immediately before the staged import directory becomes visible."),
+        impl.file("pkg/branches/export_tests.blood", purpose = "Retain a receipt for a cut earlier than the database selector through branch retirement, checkpoint and recovery."),
         impl.file("formal/BranchScope.lean", purpose = "Prove membership after index reconstruction, independence from private keys and fresh bounded tickets."),
         impl.file("formal/postgres/direct_sql.jsonl", purpose = "Freeze the child SQL, fields, rows and diagnostics on PostgreSQL 18.7."),
         impl.file("formal/postgres/direct_sql.py", purpose = "Compare real PostgreSQL sequential and index scans on the child."),

@@ -68,7 +68,7 @@ Work through the list in order, starting with the first unchecked item. Check of
 
   **Acceptance criteria** — Start the server with `zerolith start` on a clean Linux system and load initial data with `psql`. Create branches and inspect diffs through the CLI and management API. Credentials restricted to a work branch must fail to connect to `main`. Both parent and child must retain the correct rows, columns and indexes after restart. Verify [customer isolation](../.ael/branch_scope.k) with identically named work branches, connections after access is revoked, changes to branch protection, exports and imports.
 
-  [Connection checks](verification-map.md#m6-local-connections) cover login, SQL waits and disconnects. [Workspace checks](../formal/local_workspace.py) cover local administrator operations, pinned diffs, retries, expiry and recovery of both branches. [Scoped SQL credentials](phase-1.md#permissions-and-access) cover same-name customer workspaces, independent snapshot access and revocation on open sessions. Portable export and import remain open.
+  [Connection checks](verification-map.md#m6-local-connections) cover login, SQL waits and disconnects. [Workspace checks](../formal/local_workspace.py) cover local administrator operations, pinned diffs, retries, expiry and recovery of both branches. [Scoped SQL credentials](phase-1.md#permissions-and-access) cover same-name customer workspaces, independent snapshot access and revocation on open sessions. [Local portable views](../formal/local_portable.py) cover unmasked operator transfers, restart, lost replies and overwrite refusal. Masking and restricted management remain open.
 
 ## Failure handling and release
 

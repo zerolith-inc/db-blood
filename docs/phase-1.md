@@ -185,9 +185,51 @@ parent and source IDs. The CLI refuses to resolve names again.
 - **Branch names resolve within a parent, and snapshot names resolve within an isolation scope.** For a user authorized only for A, the existence of B must have no effect on listings, counts, errors, statistics, diffs or retry results. Check this property when reusing pooled connections as well.
 - **Protected branches reject deletion and expiry settings while allowing authorized SQL.** The `main` branch is always protected. Administrators can toggle protection on other branches with `branch protect NAME` and `branch unprotect NAME`. Explicitly clear any deadline before enabling protection. Removing protection preserves scope membership and permissions.
 - **Live and historical SQL on a protected branch share its turn.** The server checks protection by branch ID before each grant. A named snapshot has independent priority. A protected waiter rejoins the rotation as soon as its lock becomes available, including when a concurrent DROP INDEX switches tables. The server processes cancellation received during a committing Sync before resuming the waiter. A retry that remains blocked leaves the grant available to ready queries, even under continuous Sync traffic. Expired work fails even under sustained protected load, whether queued or waiting on a lock. Cancelling a queued Simple Query returns `57014` and leaves the next Query intact. Cancelling a queued Parse after Flush skips Bind and Execute until Sync. A cancelled, well-formed Simple Query or unnamed Parse still retires the prior unnamed statement.
-- **Exports and imports cover a single committed version.** Use `zerolith branch export A --at VERSION --output FILE` to export the schema, rows, index definitions, sequence state and masking provenance. The export excludes source permissions, credentials and history. Use `zerolith branch import NAME --input FILE` to validate a trusted export and publish it atomically as the protected `main` of a new database. Imports cannot overwrite an existing database or remove masking.
+- **Exports and imports cover a single committed version.** A portable image excludes source permissions, credentials, other branches, history and WAL. It carries the visible SQL catalog and rows. A new database receives an independent ID and protected `main`.
 
-The current [engine check](../pkg/executor/portable_tests.blood) exercises only a trusted, unpublished staging database. Hold the authorized history reader until release. Pass the complete file's SHA-256 from a trusted source separately from the file. The ZPV1 checksum alone cannot establish trust. The engine rebuilds primary and secondary indexes, preserves durable OID and heap allocation marks and installs one bounded WAL edit, including for an empty view. This in-memory format covers the existing bigint and text catalog. User-defined sequences, masking provenance, external authorization, publication and management retries remain outside this engine check.
+### Move one committed SQL view
+
+Use the local administrator socket and [private CLI state directory](../README.md#branch-a-local-database).
+Before starting the receiving server, set `ZEROLITH_DATABASES_DIR` to the absolute
+path of a dedicated private directory (mode 0700) outside the server data and
+CLI state directories. The receiving process owns this catalog. The following
+example assumes branch A has a retained head at version 42.
+
+```sh
+zerolith branch export A --at 42 --output view.zpv --json
+# On the receiving operator socket, supply the trusted source receipt's digest.
+zerolith branch import copy --input view.zpv --admin postgres \
+  --sha256 "$TRUSTED_SHA256" --request-id move-copy --json
+```
+
+Obtain the lowercase SHA-256 of the complete file from the authenticated
+export receipt through a trusted channel. Computing it from an untrusted
+file would only attest to those same bytes. The CLI publishes a complete
+0600 file without replacing an existing path. The server returns the
+artifact only on first success. A retry or `zerolith request show ID`
+recovers the export receipt alone. After a lost file delivery, start a
+new export with a fresh request ID.
+
+The import receipt gives the database ID and `data_dir`. Start that database
+with `zerolith start --data-dir "$DATA_DIR" --port 5433` and its own
+`ZEROLITH_ADMIN_FILE`. Use a separate socket path if both servers run at once.
+A single rename publishes the complete database with its receipt. An
+interrupted import may leave a private `.stage-*` directory outside the
+published catalog. Retry the same command and request ID. Reusing an ID
+with different arguments or occupying an existing database name conflicts.
+
+The JSON API accepts `request_id`, `branch_id` and `version` at
+`POST /v1/databases/{database}/exports`. The initial reply adds a
+hex-encoded `artifact` to the receipt. Send `request_id`, `name`,
+`admin`, `sha256` and `artifact` to `POST /v1/imports`. Query
+`GET /v1/requests/{id}` on the receiving operator for an import outcome.
+
+[Release checks](../formal/local_portable.py) exercise the same-UID operator
+and `postgres` administrator. The inline format supports up to 500,000 image
+bytes within the 1 MiB JSON request limit. The [engine checks](../pkg/executor/portable_tests.blood)
+cover rebuilt indexes, durable OID and heap allocation marks and a single
+bounded WAL edit. User-defined sequences, masking provenance and delegated
+management authorization remain open. Only transfer trusted, unmasked images.
 
 Management retries use the database, authenticated principal and request ID to identify the operation. Database creation and imports use the local store, operator and request ID. Database IDs could overlap across tenants in the old format, so the database rejects that format and preserves the original files. Start the new format in an empty storage location.
 
@@ -195,7 +237,7 @@ Local branch checkpoints require a complete `ZBD1` directory log starting at ver
 
 The same leaf name is available under distinct parents, such as `A/staging` and `B/staging`. A duplicate under the same parent conflicts. Customer isolation still requires [end-to-end verification](verification-map.md) of access decisions. Do not rely on it to separate customers until the implementation passes acceptance tests on a real system.
 
-[Admin tests](../formal/local_workspace.py) cover both paths, name reuse and cross-scope refusal. Restricted credentials and export/import remain open.
+[Admin tests](../formal/local_workspace.py) cover both paths, name reuse and cross-scope refusal. Restricted management access and masked transfer remain open.
 
 ## 2. Concurrent changes
 

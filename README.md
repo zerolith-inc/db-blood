@@ -38,6 +38,7 @@ nix build
 nix develop -c python3 -I formal/local_process.py result/bin/zerolith
 nix develop -c python3 -I formal/extended_process.py result/bin/zerolith
 nix develop -c python3 -I formal/local_workspace.py result/bin/zerolith
+nix develop -c python3 -I formal/local_portable.py result/bin/zerolith
 ```
 
 For a persistent database, set `ZEROLITH_ADMIN_FILE` to a private file (mode
@@ -101,7 +102,8 @@ export ZEROLITH_ADMIN_SOCKET="$HOME/.local/state/zerolith/admin.sock"
 export ZEROLITH_STATE_DIR="$HOME/.local/state/zerolith/requests"
 ```
 
-[Branch and compare](docs/phase-1.md#1-give-an-agent-a-work-branch)
+[Branch and compare](docs/phase-1.md#1-give-an-agent-a-work-branch),
+[move one committed SQL view](docs/phase-1.md#move-one-committed-sql-view)
 or [inspect history](docs/phase-1.md#inspect-committed-activity).
 Drop `trial` with `zerolith branch drop trial --json`. Keep CLI state for retries.
 Use `zerolith request show REQUEST_ID --json` or repeat the command with `--request-id REQUEST_ID`.
