@@ -86,6 +86,7 @@ ael.Flow("protected_branch_cases") {
 
 impl.Bind(ref.invariant("protected_scope")) {
     verified_by = [
+        impl.file("formal/local_workspace.py", purpose = "Use local administrator grants and one-time credentials with two PostgreSQL clients on same-name forks. Check restricted writes and reads, protection changes, revocation before commit, expiry, restart, snapshots and name reuse."),
         impl.file("pkg/branches/directory_tests.blood", purpose = "Reject impossible occupancy and missing managed pins on encode and restore. Keep one directory event per version across raw and managed edits."),
         impl.file("pkg/branches/comparison_reader_tests.blood", purpose = "Reject substitution of any reader in an active comparison without releasing the original pins."),
         impl.file("pkg/branches/retained_graph_tests.blood", purpose = "Reject shared forks of private cuts, stale selectors, write IDs used as branches and protection changes inconsistent with TTL or retirement. Bind recovered names and terminal decisions to the evidence at each version."),
@@ -97,6 +98,7 @@ impl.Bind(ref.invariant("protected_scope")) {
 
 impl.Bind(ref.flow("protected_branch_cases")) {
     verified_by = [
+        impl.file("formal/local_workspace.py", purpose = "Use local administrator grants and one-time credentials with two PostgreSQL clients on same-name forks. Check restricted writes and reads, protection changes, revocation before commit, expiry, restart, snapshots and name reuse."),
         impl.file("pkg/branches/directory_tests.blood", purpose = "Recover mixed directory edits and reuse after restart. Distinguish raw release, checkpoint and ordinary encoded catalog positions."),
         impl.file("formal/BranchProtection.tla", purpose = "Interleave protection, TTL, deadline crossing and retirement on one work identity."),
         impl.file("formal/BranchProtection.cfg", purpose = "Require every protected state to be live without a TTL."),

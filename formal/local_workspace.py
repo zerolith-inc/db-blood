@@ -666,6 +666,117 @@ def immutable_parent(executable, root):
         check([r["request_id"] for r in cli("history")["activity"] if r["request_id"] in ("r", "s")], ["r", "s"])
 
 
+def scoped_access(executable, root):
+    """Use only the release process to provision both the clients and their data."""
+    local["configure"](root)
+    data, state = root / "db", root / "state"
+    for directory in (data, state):
+        directory.mkdir(mode=0o700)
+    os.environ.update(ZEROLITH_ADMIN_SOCKET=str(root / "operator.sock"), ZEROLITH_STATE_DIR=str(state))
+    port = local["free_port"]()
+    query = "SELECT * FROM items ORDER BY id"
+
+    def issue(grant, key, ttl=600):
+        output = root / key
+        args = ("access", "issue", "--grant", str(grant["id"]), "--ttl", str(ttl),
+                "--request-id", key, "--output", str(output))
+        receipt = cli(*args)
+        check(output.stat().st_mode & 0o777, 0o600)
+        password = output.read_text().strip()
+        check(bool(password) and password not in json.dumps(receipt), True)
+        check(cli("request", "show", key), receipt)
+        check(cli(*args), receipt)
+        check(output.read_text().strip() == password, True)
+        return dict(receipt, password=password)
+
+    def connect(credential, name=None):
+        return psycopg.connect(host=local["HOST"], port=port, user=credential["username"],
+                               password=credential["password"], sslmode="disable", connect_timeout=4,
+                               dbname=name or credential["target"]["dbname"], autocommit=True)
+
+    def denied(credential, *names):
+        for name in names:
+            try:
+                conn = connect(credential, name)
+            except psycopg.OperationalError as error:
+                check("authentication failed" in str(error), True)
+            else:
+                conn.close()
+                raise AssertionError(("unexpected admission", name))
+
+    with local["running"](executable, data, port):
+        base = "/v1/databases/" + api("GET", "/v1/context", 200)["database"]
+        sql(port, "main", diffs["CASES"]["demo"][0], "CREATE TABLE\nCREATE INDEX\nINSERT 0 2\n")
+        cut = str(catalog()["main"]["head"])
+        for name in ("A", "B"):
+            cli("branch", "create", name, "--from-template", "main", "--at", cut)
+        left, right = [cli("branch", "create", f"{name}/staging", "--from", name) for name in ("A", "B")]
+        grant = cli("access", "grant", "--branch", "A/staging", "--principal", "dev", "--sql-role", "writer",
+                    "--rights", "connect,read,write", "--run-id", "test")
+        check(api("GET", base + "/requests/" + grant["request_id"], 200), grant)
+        a = issue(grant, "first")
+        check(a["target"]["dbname"], left["target"]["dbname"])
+        denied(a, "main", "A", "B/staging", right["target"]["dbname"], "absent")
+        with connect(a, "A/staging") as pool:
+            check(pool.execute(query).fetchall(), [(1, "base"), (2, "keep")])
+            cli("branch", "protect", "A/staging")
+            pool.execute("UPDATE items SET label='private' WHERE id=1")
+            cli("branch", "unprotect", "A/staging")
+            pool.execute("BEGIN")
+            pool.execute("DELETE FROM items")
+            cli("access", "revoke", "--grant", str(grant["id"]))
+            revoked(pool.pgconn.exec_(b"COMMIT"))
+        denied(a, "A/staging")
+        sql(port, "A/staging", query, "1|private\n2|keep\n")
+        sql(port, "B/staging", query, "1|base\n2|keep\n")
+        check(bool(cli("branch", "diff", "A", "A/staging")["changes"]["right"]), True)
+        writes = cli("history", "--run-id", "test")["activity"]
+        check([(r["principal"], r["branch_id"], r["scope"]) for r in writes],
+              [("dev", left["id"], left["parent_id"])])
+        body = dict(request_id="grant-b", scope=dict(branch_id=right["id"]), principal="reviewer",
+                    rights=["connect", "read"], sql_role="reader")
+        other = api("POST", base + "/grants", 201, body)
+        b = issue(other, "second")
+        with connect(b) as conn:
+            check(conn.execute(query).fetchall(), [(1, "base"), (2, "keep")])
+            check(conn.pgconn.exec_(b"DELETE FROM items").error_field(psycopg.pq.DiagnosticField.SQLSTATE), b"42501")
+        denied(b, "A/staging", "main")
+        pin = cli("snapshot", "create", "saved", "--from", "B/staging")
+        saved = cli("access", "grant", "--snapshot", str(pin["id"]), "--principal", "viewer",
+                    "--sql-role", "reader", "--rights", "read")
+        snapshot = issue(saved, "pin")
+        check(snapshot["target"]["dbname"], f"snapshot:{pin['id']}:{pin['source_cut']}")
+        request = dict(request_id="http", grant_id=other["id"], ttl_seconds=600)
+        direct = api("POST", base + "/credentials", 201, request)
+        with connect(direct) as conn:
+            check(conn.execute(query).fetchall(), [(1, "base"), (2, "keep")])
+            api("DELETE", base + f"/credentials/{direct['id']}", 200, dict(request_id="undo"))
+            revoked(conn.pgconn.exec_(query.encode()))
+        password = direct.pop("password")
+        check(api("POST", base + "/credentials", 201, request), direct)
+        check(api("GET", base + "/requests/http", 200), direct)
+        for secret in (password, a["password"], b["password"], snapshot["password"]):
+            check(all(secret.encode() not in path.read_bytes() for directory in (state, data)
+                      for path in directory.rglob("*") if path.is_file()), True)
+
+    with local["running"](executable, data, port):
+        denied(a, "A/staging")
+        with connect(b) as conn:
+            check(conn.execute(query).fetchall(), [(1, "base"), (2, "keep")])
+        short = issue(other, "short", 2)
+        with connect(short) as conn:
+            time.sleep(max(0, short["expires_at"] - time.time() + .1))
+            revoked(conn.pgconn.exec_(query.encode()))
+        denied(short, "B/staging")
+        cli("access", "revoke", "--credential", str(short["id"]))
+        cli("branch", "drop", "B/staging")
+        cli("branch", "create", "B/staging", "--from", "B")
+        denied(b, "B/staging", right["target"]["dbname"])
+        with connect(snapshot) as conn:
+            check(conn.execute(query).fetchall(), [(1, "base"), (2, "keep")])
+        denied(snapshot, "B/staging")
+
+
 def protected_paths(executable, root):
     local["configure"](root)
     data, state = root / "db", root / "state"
@@ -994,6 +1105,8 @@ if __name__ == "__main__":
         immutable_parent(sys.argv[1], Path(tmp))
     with tempfile.TemporaryDirectory() as tmp:
         protected_paths(sys.argv[1], Path(tmp))
+    with tempfile.TemporaryDirectory() as tmp:
+        scoped_access(sys.argv[1], Path(tmp))
     for exercise in (diff_pages, large_diff):
         with tempfile.TemporaryDirectory() as tmp:
             diff_process(sys.argv[1], Path(tmp), exercise)
