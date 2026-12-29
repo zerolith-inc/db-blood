@@ -19,15 +19,7 @@ priv fn catalog_name(names: std.json.Value) -> str fails { NotFound } {
     attribute(names.at(names.len()-1)?.get("String")?, "sval")?
 }
 
-priv fn catalog_range(data: CatalogData, node: std.json.Value, mut aliases: Set<str>) -> CatalogRows fails { NotFound, Diagnostic } {
-    if (try node.get("JoinExpr")) is .Ok(join) {
-        parser.value_fields(join, ["jointype", "larg", "rarg", "quals"])?
-        let kind = attribute(join, "jointype")?
-        if kind != "JOIN_LEFT" && kind != "JOIN_INNER" { fail NotFound {} }
-        let left = catalog_range(data, join.get("larg")?, mut aliases)?
-        let right = catalog_range(data, join.get("rarg")?, mut aliases)?
-        return catalog_join(data, left, right, .Some(join.get("quals")?), kind == "JOIN_LEFT")?
-    }
+priv fn catalog_relation(node: std.json.Value) -> (str, str) fails { NotFound } {
     let var = node.get("RangeVar")?
     parser.value_fields(var, ["schemaname", "relname", "alias", "inh", "relpersistence", "location"])?
     if attribute(var, "schemaname")? != "pg_catalog" { fail NotFound {} }
@@ -37,6 +29,19 @@ priv fn catalog_range(data: CatalogData, node: std.json.Value, mut aliases: Set<
         parser.value_fields(spec, ["aliasname"])?
         alias = attribute(spec, "aliasname")?
     }
+    (name, alias)
+}
+
+priv fn catalog_range(data: CatalogData, node: std.json.Value, mut aliases: Set<str>) -> CatalogRows fails { NotFound, Diagnostic } {
+    if (try node.get("JoinExpr")) is .Ok(join) {
+        parser.value_fields(join, ["jointype", "larg", "rarg", "quals"])?
+        let kind = attribute(join, "jointype")?
+        if kind != "JOIN_LEFT" && kind != "JOIN_INNER" { fail NotFound {} }
+        let left = catalog_range(data, join.get("larg")?, mut aliases)?
+        let right = catalog_range(data, join.get("rarg")?, mut aliases)?
+        return catalog_join(data, left, right, .Some(join.get("quals")?), kind == "JOIN_LEFT")?
+    }
+    let (name, alias) = catalog_relation(node)?
     if !aliases.insert(alias.clone()) { fail Diagnostic { code: "42712" } }
     let output = CatalogRows { rows: catalog_rows(data, name) }
     for field in catalog_fields(name)? { output.columns.push(.{ alias: alias.clone(), field: field.clone() }) }
@@ -77,7 +82,7 @@ priv fn catalog_ready(expr: Scalar, width: u64) -> bool {
         .Input(pos) => return pos < width,
         .Literal | .Subject => return true,
         .Compare(name) => { if name != "=" && name != "<>" && name != ">" { return false } },
-        .IsNull(_) | .Not | .And | .In(_) | .Case(_) => {},
+        .IsNull(_) | .Not | .And | .In(_, _) | .Case(_) => {},
         _ => return false,
     }
     for arg in expr.args { if !catalog_ready(arg, width) { return false } }
@@ -164,6 +169,9 @@ priv fn catalog_project(data: CatalogData, move input: CatalogRows, query: std.j
         }
         output.rows.push(move projected)
     }
+    // An empty set-operation arm still needs its uncoerced literals and
+    // source locations until the parent resolves the common output type.
+    if output.rows.is_empty() { output.bindings = move values }
     if !order.is_empty() {
         order.sort_by { a, b => a.key.cmp(b.key) }
         let rows = std.mem.replace(mut output.rows, [])
@@ -291,15 +299,43 @@ priv fn catalog_sort_key(projected: [Option<str>], sort: [CatalogSort]) -> Vec<u
     bytes
 }
 
+// Only empty UNION is executable in the catalog subset. Resolve each
+// binary node separately, so an inner pair of unknowns becomes text.
+priv fn catalog_union(data: CatalogData, query: std.json.Value, move left: CatalogRows, move right: CatalogRows)
+    -> CatalogRows fails { NotFound, Diagnostic } {
+    if !left.rows.is_empty() || !right.rows.is_empty() { fail NotFound {} }
+    if left.columns.len() != right.columns.len() {
+        fail Diagnostic { code: "42601", position: right.bindings[0].position }
+    }
+    let output = CatalogRows {}
+    for i in 0..left.columns.len() {
+        let a = left.bindings[i]
+        let b = right.bindings[i]
+        let common = catalog_common(a.field.oid, b.field.oid) ?? fail Diagnostic { code: "42804", position: b.position }
+        let oid = catalog_output_type(common)
+        if a.field.oid == 705 { catalog_coerce(a.clone(), oid)? }
+        if b.field.oid == 705 { catalog_coerce(b.clone(), oid)? }
+        let field = Field { name: left.columns[i].field.name.clone(), oid }
+        output.columns.push(.{ field: field.clone() })
+        output.bindings.push(.{ field, position: a.position, op: .Input(i) })
+    }
+    if (try query.get("sortClause")) is .Ok(terms) {
+        output.sort = catalog_sort(data, output.columns, output.columns, mut output.bindings, terms)?
+        if output.bindings.len() > output.columns.len() { fail NotFound {} }
+    }
+    // Both arms can refer to a containing query.
+    for arg in move left.bindings { output.bindings.push(move arg) }
+    for arg in move right.bindings { output.bindings.push(move arg) }
+    output
+}
+
 priv fn catalog_select(data: CatalogData, query: std.json.Value, outer: [CatalogColumn], row: [Option<str>])
     -> CatalogRows fails { NotFound, Diagnostic } {
     if attribute(query, "op")? == "SETOP_UNION" {
         parser.value_fields(query, ["op", "limitOption", "larg", "rarg", "sortClause"])?
         let left = catalog_select(data, query.get("larg")?, outer, row)?
         let right = catalog_select(data, query.get("rarg")?, outer, row)?
-        // UNION of empty relations needs no distinct or sort step.
-        if !left.rows.is_empty() || !right.rows.is_empty() || left.columns.len() != right.columns.len() { fail NotFound {} }
-        return left
+        return catalog_union(data, query, move left, move right)?
     }
     parser.value_fields(query, ["targetList", "fromClause", "whereClause", "sortClause", "limitOption", "op"])?
     if attribute(query, "op")? != "SETOP_NONE" { fail NotFound {} }
