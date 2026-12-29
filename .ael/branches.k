@@ -176,6 +176,8 @@ impl.Bind(ref.invariant("historical_views")) {
 
 impl.Bind(ref.invariant("branch_cut")) {
     verified_by = [
+        impl.file("pkg/branches/retained_graph_tests.blood", purpose = "Bind shared forks to shared data and recover the last source cut through each selector, including tombstones and tied times."),
+        impl.file("pkg/branches/creation_tests.blood", purpose = "Reject redirected fork and template predecessors and mismatched retained source branches while permitting collection after retirement."),
         impl.file("pkg/branches/managed_tests.blood", purpose = "Check committed decisions and conflicts across a lost WAL response, checkpoint, TTL changes, pinned reads and name reuse."),
         impl.file("pkg/executor/retention_tests.blood", purpose = "Fork during private parent DDL and keep the child schema, rows and index separate through restore."),
         impl.file("formal/ForkOrder.tla", purpose = "Inherit the version immediately preceding the fork in commit order."),
@@ -188,6 +190,7 @@ impl.Bind(ref.invariant("branch_cut")) {
 
 impl.Bind(ref.invariant("reachable_history")) {
     verified_by = [
+        impl.file("pkg/branches/retained_graph_tests.blood", purpose = "Reject a missing live head or a skipped historical cut witnessed by SQL attribution or a receipt. Allow pruning before the window predecessor."),
         impl.file("pkg/branches/managed_tests.blood", purpose = "Check committed decisions and conflicts across a lost WAL response, checkpoint, TTL changes, pinned reads and name reuse."),
         impl.file("pkg/branches/comparison_tests.blood", purpose = "Pin the latest common base and both selected views across retirement and collection. Check independent readers and cleanup on failure."),
         impl.file("formal/ExpiryFloor.tla", purpose = "Remember crossed deadlines across crashes and backwards clock adjustments without publishing an edit."),
@@ -199,6 +202,7 @@ impl.Bind(ref.invariant("reachable_history")) {
         impl.file("formal/archive_gc.py", purpose = "Recheck dependencies immediately before deletion."),
         impl.file("formal/Retention.tla", purpose = "Model a grandchild relying on a deletion during WAL trimming, checkpoint publication and recovery."),
         impl.file("pkg/branches/codec_tests.blood", purpose = "Validate retained links and strictly ordered immutable runs before publication."),
+        impl.file("pkg/branches/snapshot_scope_tests.blood", purpose = "Require the retained pin and restore decisions to agree with the recorded snapshot cut, including after release."),
         impl.file("formal/Compaction.lean", purpose = "Prove lookup and two-sided net change preservation between protected cuts."),
         impl.file("pkg/branches/recovery_tests.blood", purpose = "Combine checkpoint failure, interrupted recovery and a lost write reply on the same simulated disk."),
         impl.file("pkg/branches/compact_tests.blood", purpose = "Check live roots, independent readers and physical pruning of obsolete edits."),
