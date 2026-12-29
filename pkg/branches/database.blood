@@ -18,6 +18,7 @@ pub enum View {
 
 pub linear struct Database {
     priv journal: commit.Journal,
+    priv database: types.DatabaseId,
     priv catalog: Catalog,
     priv ready: bool,
     priv next_reader: u64,
@@ -32,11 +33,13 @@ pub fn Database.close(move db: Database) needs { std.sys.Fs } {
 
 pub fn Database.open(dir: str, mode: commit.Mode, database: types.DatabaseId, configured: Option<commit.DataRoot> = .None)
     -> Database needs { std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error, Error } {
-    let journal = commit.Journal.open(dir, mode, database, configured)?
+    let catalog = initial()
+    let journal = commit.Journal.open_checked(dir, mode, database, configured) { blocks =>
+        if !blocks.is_empty() { catalog = decode_blocks(blocks, true)? }
+    }?
     errdefer commit.Journal.close(move journal)
-    let blocks = journal.blocks()?
-    let (catalog, observed) = replay(blocks, journal.tail()?)?
-    Database { observed, instance: std.sync.next_unique_id(), journal: move journal, catalog: move catalog, ready: true, next_reader: 1 }
+    let observed = replay_tail(mut catalog, journal.tail()?)?
+    Database { database, observed, instance: std.sync.next_unique_id(), journal: move journal, catalog: move catalog, ready: true, next_reader: 1 }
 }
 
 // A clock-only frame advances the WAL without advancing the database.
@@ -47,7 +50,12 @@ pub fn restore_position(blocks: Vec<Vec<u8>>, tail: Vec<Vec<u8>>) -> u64 fails {
 }
 
 priv fn replay(blocks: Vec<Vec<u8>>, tail: Vec<Vec<u8>>) -> (Catalog, u64) fails { Error } {
-    let catalog = if blocks.is_empty() { initial() } else { decode_blocks(blocks)? }
+    let catalog = if blocks.is_empty() { initial() } else { decode_blocks(blocks, true)? }
+    let observed = replay_tail(mut catalog, tail)?
+    (move catalog, observed)
+}
+
+priv fn replay_tail(mut catalog: Catalog, tail: Vec<Vec<u8>>) -> u64 fails { Error } {
     let observed = catalog.times[catalog.version]
     for data in tail {
         if std.bytes.starts_with(data, "ZBT1") || std.bytes.starts_with(data, "ZBH1") {
@@ -59,7 +67,7 @@ priv fn replay(blocks: Vec<Vec<u8>>, tail: Vec<Vec<u8>>) -> (Catalog, u64) fails
         observed = time
         try { publish(mut catalog, version, time, edit)? } catch { _ => fail Error.Corrupt }
     }
-    (move catalog, observed)
+    observed
 }
 
 priv fn ready(db: Database) fails { Error } {
@@ -85,9 +93,12 @@ priv fn select_cut(c: Catalog, now: u64, view: View) -> u64 fails { Error } {
     }
 }
 
-priv fn prepare(c: Catalog, now: u64, command: Command) -> Edit fails { Error } {
+priv fn prepare(c: Catalog, now: u64, command: Command, actor: Option<Actor>) -> Edit fails { Error } {
     match command {
-        .Write { branch, changes } => .Write { branch, changes: sorted(changes) },
+        .Write { branch, changes } => match actor {
+            .Some(a) => .Sql { branch, changes: sorted(changes), actor: a.clone() },
+            .None => .Write { branch, changes: sorted(changes) },
+        },
         .Fork { branch, at, name } => .Fork { name: name.clone(), source: resolve(c, branch, at, now)? },
         .Pin { branch, at, name } => .Pin { name: name.clone(), source: resolve(c, branch, at, now)? },
         .Restore { pin, name } => .Fork { name: name.clone(), source: select_cut(c, now, .Snapshot(pin))? },
@@ -102,18 +113,19 @@ priv fn start_publication(mut db: Database, now: u64) needs { std.sys.Fs, commit
     if now < db.observed { fail Error.Invalid }
 }
 
-pub fn Database.write_charged(mut db: Database, now: u64, branch: u64, changes: Vec<types.Change>, charge: WorkCharge)
+pub fn Database.write_charged(mut db: Database, now: u64, branch: u64, changes: Vec<types.Change>, charge: WorkCharge, actor: Option<Actor> = .None)
     -> u64 needs { std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error, Error } {
     start_publication(mut db, now)?
-    append_edit(mut db, now, .ChargedWrite { branch, changes: sorted(changes), charge: charge.clone() })?
+    append_edit(mut db, now, .ChargedWrite { branch, changes: sorted(changes), charge: charge.clone(), actor: actor.clone() })?
     db.catalog.version
 }
 
 // The caller supplies authoritative UTC seconds. The exclusive mutable
 // borrow orders writes, branch events, reader registration and reclamation.
-pub fn Database.apply(mut db: Database, now: u64, command: Command) -> u64
+pub fn Database.apply(mut db: Database, now: u64, command: Command, actor: Option<Actor> = .None) -> u64
     needs { std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error, Error } {
     start_publication(mut db, now)?
+    if actor.is_some() && !(command is .Write { .. }) { fail Error.Invalid }
     match command {
         .Fork { at, .. } | .Pin { at, .. } => observe_selector(mut db, now, at)?,
         _ => {},
@@ -134,7 +146,7 @@ pub fn Database.apply(mut db: Database, now: u64, command: Command) -> u64
         db.catalog = move next
         db.observed = now
     } else {
-        let edit = prepare(db.catalog, now, command)?
+        let edit = prepare(db.catalog, now, command, actor)?
         append_edit(mut db, now, edit)?
     }
     db.ready = true
@@ -231,6 +243,9 @@ pub fn Database.scan_with(db: Database, reader: u64, lower: Vec<u8>, upper: Opti
 
 pub fn Database.diff(db: Database, left: u64, right: u64) -> Diff fails { Error } {
     ready(db)?
+    let a = view_scope(db.catalog, .Branch { id: left, at: .Head })?
+    let b = view_scope(db.catalog, .Branch { id: right, at: .Head })?
+    if a != b { fail Error.Conflict }
     diff(db.catalog, db.head(left)?, db.head(right)?)
 }
 

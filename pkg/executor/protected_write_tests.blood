@@ -1,0 +1,59 @@
+namespace executor
+
+@tag("native")
+test "authorized SQL writes remain available on protected customer branches" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let a = branches.Actor { principal: "admin" }
+        let main = Session.authorized(0, a)
+        assert main.query(mut e, 1, "CREATE TABLE t(k bigint)")?.results == [.Command("CREATE TABLE")]
+        let version = e.roots(1, false)?[0].cut
+        let root = e.request(2, a, "customer", .Template { branch: 0, version, name: "A" })?
+        assert e.roots(2, false)?[1].protected
+        let s = Session.authorized(root.version, a)
+        assert s.query(mut e, 3, "INSERT INTO t VALUES(42)")?.results == [.Command("INSERT 0 1")]
+        assert e.roots(3, false)?[0].cut == version
+        let log = e.activity(3, root.version, 1)?
+        assert log.len() == 1 && log[0].operation == .Write && log[0].scope == root.version
+    }
+}
+
+@tag("native")
+test "combined work attribution with checkpoint and WAL recovery" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let admin = branches.Actor { principal: "admin" }
+        let root = {
+            let e = open_engine("data", .Create)?
+            defer transactions.Engine.close(move e)
+            let main = Session.authorized(0, admin)
+            assert main.query(mut e, 1, "CREATE TABLE t(k bigint)")?.results == [.Command("CREATE TABLE")]
+            let version = e.roots(1, false)?[0].cut
+            let root = e.request(2, admin, "customer", .Template { branch: 0, version, name: "A" })?.version
+            let work = e.set_work_budget("agent", .{ rows: .Some(2) })?
+            let s = Session.for_work(root, work)
+            assert s.query(mut e, 3, "INSERT INTO t VALUES(42)")?.results == [.Command("INSERT 0 1")]
+            assert e.work_usage(work)?.spent.rows == 1
+            let _ = e.manage(4, .Checkpoint)?
+            assert s.query(mut e, 5, "INSERT INTO t VALUES(43)")?.results == [.Command("INSERT 0 1")]
+            assert e.work_usage(work)?.spent.rows == 2
+            root
+        }
+        std.sim.Disk.crash(0)
+        let e = open_engine("data", .Recover)?
+        defer transactions.Engine.close(move e)
+        let work = e.set_work_budget("agent", .{ rows: .Some(2) })?
+        assert e.work_usage(work)?.spent.rows == 2
+        let s = Session.for_work(root, work)
+        assert s.query(mut e, 6, "INSERT INTO t VALUES(44)")?.results == [.Failure(.{ code: "53400" })]
+        let .Rows { rows, .. } = s.query(mut e, 6, "SELECT * FROM t ORDER BY k")?.results[0] else { fail NotFound {} }
+        assert rows == [[.Some("42")],[.Some("43")]]
+        assert e.activity(6, 0, 2)?.len() == 2
+        let log = e.activity(6, root, 10)?
+        assert log.len() == 2
+        assert log[0].version == root+1 && log[1].version == root+3
+        for item in log { assert item.target == root && item.scope == root && item.actor.principal == "agent" }
+    }
+}
