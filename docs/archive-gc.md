@@ -124,6 +124,10 @@ A crossing spends that allowance even if a later sample reports zero.
 It syncs the clock in the ordinary WAL without consuming a database
 version. Clock rollback cannot reopen the branch after a restart.
 
+With an installed publication receipt or an active copy, rotation also
+reserves one inode and 292 bytes rounded up to whole fragments for the
+local switch record. Both use the same record. Neither copy includes it.
+
 An additional 8 MiB and 16 inodes remain for recovery and filesystem
 metadata. This operating margin allows 128 allocations of 64 KiB, well
 above the 60-byte head replacement needed to promote a surviving frame.
