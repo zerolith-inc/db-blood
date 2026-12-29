@@ -54,10 +54,13 @@ def refusals(executable, root, tls, other):
 
 
 @contextmanager
-def serving(executable, data, log, *options):
+def serving(executable, data, log, *options, leader=()):
     port = local["free_port"]()
+    command = local["command"](executable, data, port)
+    if leader:
+        command = [executable, "leader", "create", data, *leader, "--port", str(port)]
     with log.open("ab") as output, subprocess.Popen(
-            [*local["command"](executable, data, port), *map(str, options)],
+            [*command, *map(str, options)],
             env=local["server_env"](), stdin=subprocess.DEVNULL, stdout=output, stderr=output) as proc:
         try:
             deadline = time.monotonic() + 15
@@ -328,6 +331,35 @@ def remote_management(executable, port, tls, other, user, base):
         check(remote_cli(executable, bad, cert, "branch", "list", token=token, status=2)[0]["code"], "invalid")
 
 
+def replicated_leader(executable, root, tls, log):
+    """Apply the same listener rules to the leader of a WAL majority."""
+    directory, database = root / "member", "02" * 16
+    directory.mkdir()
+    (root / "leader").mkdir()
+    member = [executable, "member", "create", directory, database, "3", f"{HOST}:0"]
+    with subprocess.Popen(member, stdout=subprocess.PIPE) as voter:
+        try:
+            address = f"{HOST}:{voter.stdout.readline().split()[2].decode()}"
+            leader = (database, "1", "1", "3", address)
+            exposed = subprocess.run([executable, "leader", "create", root / "refused", *leader, "--host", "0.0.0.0"],
+                                     env=local["server_env"](), capture_output=True, timeout=10)
+            check((exposed.returncode, b"need --tls-cert and --tls-key" in exposed.stderr), (2, True))
+            check((root / "refused").exists(), False)
+            management = local["free_port"]()
+            with serving(executable, root / "leader", log, "--tls-cert", tls[0], "--tls-key", tls[1], "--host", "0.0.0.0",
+                         "--management-listen", f"{HOST}:{management}", leader=leader) as (_, port):
+                refused("requires a TLS connection", port)
+                with closing(connect(port, tls[0])) as conn:
+                    check(conn.execute(SSL_SELECT).fetchall(), [(True, "scram-sha-256:postgres")])
+                    conn.execute("CREATE TABLE replicated(k bigint PRIMARY KEY)")
+                user = scoped_user(root, "replica", "replica")
+                remote(management, tls[0], "GET", "/v1/context", 401)
+                check(remote(management, tls[0], "GET", "/v1/context", 200, token=user["token"]),
+                      dict(database=database, principal="replica"))
+        finally:
+            voter.kill()
+
+
 def scoped_user(root, name, principal):
     branch = cli("branch", "create", name, "--from", "main")["id"]
     grant = cli("access", "grant", "--branch", f"id:{branch}", "--principal", principal, "--sql-role", "writer",
@@ -386,6 +418,8 @@ def main(executable):
         for path in [log, *(root / "state").rglob("*"), *data.rglob("*")]:
             if path.is_file():
                 check((path, any(secret in path.read_bytes() for secret in private)), (path, False))
+        replicated_leader(executable, root, tls, log)
+    print("TLS leader: encrypted SQL, bearer-only management and refusal of an exposed plaintext listener checked.")
     print("TLS SQL: verification, plaintext and injection refusals, cancellation, large replies and stalled handshakes checked.")
     print("TLS management: bearer-only access, CA and host verification, retries and secret redaction checked.")
 

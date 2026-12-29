@@ -54,6 +54,7 @@ ael.Flow("protected_branch_cases") {
     mode = "pipeline"
     steps = [
         ael.Step(ref.component("control").operation("provision")) { action = "Initialize two standalone databases without a tenant account. Repeat names, local IDs and request IDs. Reject swapped identity files, WAL, replica votes, manifests and cached results across the databases. Present two legacy stores with equal database IDs but different tenant IDs. Refuse both, including mixed old and new records, with original bytes and names untouched." },
+        "Introduce a legacy WAL suffix before a live pin, while the live worker owns its cut or during a quiescent upload. Refuse the pin or receipt without rewriting the source WAL or publishing a selector.",
         "Refuse legacy and foreign metadata even in interrupted temporary writes before repair or collection. Permit partial new writes with matching identity without promoting them.",
         "Reopen a valid database with an abandoned run. Reject generation zero, noncanonical names and mismatched run IDs including legacy WAL under a run name before collection. Preserve prior CLI retries across a zero-filled unpublished sibling without accepting mixed or published zero-filled records.",
         ael.Step(ref.component("branches").operation("fork")) { action = "From a reviewed customer-free template cut create protected A and B. Edit the template between creations. Both see only its selected schema and seed. Fork staging under each, then fork another staging under a different parent within A. Require all three names, refuse duplicates locally and grant no access through ancestry." },
@@ -97,7 +98,7 @@ impl.Bind(ref.invariant("protected_scope")) {
         impl.file("formal/BranchScope.lean", purpose = "Prove scoped lookup, immutable target checks and same-scope approval laws."),
         impl.file("formal/branch_scope.py", purpose = "Compare scoped observations and portable logical images in a bounded reference model with targeted faults.")
     ]
-    unverified = [impl.Gap { reason = "Check masked portable artifacts, user-defined sequence state and failover beyond the local socket and PostgreSQL clients." }]
+    unverified = [impl.Gap { reason = "Check user-defined sequence state and failover between separate hosts." }]
 }
 
 impl.Bind(ref.flow("protected_branch_cases")) {
@@ -114,6 +115,10 @@ impl.Bind(ref.flow("protected_branch_cases")) {
         impl.file("formal/branch_scope.py", purpose = "Check the two-customer, same-name reference cases and negative controls."),
         impl.file("formal/negative/storage_format.py", purpose = "Start two standalone servers and refuse legacy, mixed and foreign inputs without repair or collection."),
         impl.file("formal/vectors/legacy_stores.json", purpose = "Retain two acknowledged pre-release stores with different tenant IDs and the same database ID."),
+        impl.file("pkg/host/format_tests.blood", purpose = "Refuse legacy selector names and bytes before publishing objects."),
+        impl.file("pkg/host/mixed_wal_tests.blood", purpose = "Refuse an obsolete WAL suffix or damaged first frame before any upload or verification cleanup."),
+        impl.file("pkg/replication/format_tests.blood", purpose = "Refuse foreign and obsolete replica metadata and votes before accepting a ballot."),
+        impl.file("pkg/replication/vote_format_tests.blood", purpose = "Require strict standalone vote, request and decision schemas, including the nested leader vote."),
         impl.file("formal/ProtectedAdmission.tla", purpose = "Interleave grants to two protected branches, spare work, recovery and cancellation."),
         impl.file("formal/ProtectedAdmission.cfg", purpose = "Select the finite admission model and its checks."),
         impl.file("formal/admission_send.c", purpose = "Pause after socket writes and at a selected commit fsync to schedule branch contention and cancellation."),
@@ -124,8 +129,10 @@ impl.Bind(ref.flow("protected_branch_cases")) {
 
 impl.Bind(ref.decision("standalone_identity")) {
     verified_by = [
+        impl.file("formal/s3_restore.py", purpose = "Refuse obsolete keys throughout a paged S3 database prefix before publication or cold restore, including mixed archives."),
         impl.file("pkg/host/admission_tests.blood", purpose = "Keep the local data directory and identity consistent with the opened database before acknowledging changes."),
         impl.file("pkg/commit/recovery_admission_tests.blood", purpose = "Inject legacy names and changed selectors or runs during journal recovery. Preserve WAL and head before repair or promotion and recover the complete frame on retry."),
+        impl.file("pkg/commit/receipt_admission_tests.blood", purpose = "Preserve a legacy command under a staged receipt name before collecting an unselected log. Permit a genuine interrupted receipt on retry."),
         impl.file("append_selection_tests.blood", purpose = "Refuse detached generation and WAL names, changed selectors, stale heads and foreign heads before journal appends, including expiry writes during a checkpoint."),
         impl.file("checkpoint_files_tests.blood", purpose = "On native disk, refuse replaced log directories, renamed WALs and mixed log files before staging or collecting a checkpoint.")
     ]
@@ -152,6 +159,7 @@ impl.Bind(ref.flow("portable_sql_cases")) {
         impl.file("formal/postgres/direct_sql.jsonl", purpose = "Freeze the child SQL, fields, rows and diagnostics on PostgreSQL 18.7."),
         impl.file("formal/postgres/direct_sql.py", purpose = "Compare real PostgreSQL sequential and index scans on the child."),
         impl.file("pkg/executor/direct_tests.blood", purpose = "Observe the Blood SQL results and physical scan intervals against the same fixture."),
-        impl.file("pkg/executor/portable_tests.blood", purpose = "Exercise pinned export, independent installation, allocation gaps and semantic rejection on native files.")
+        impl.file("pkg/executor/portable_tests.blood", purpose = "Exercise pinned export, independent installation, allocation gaps and semantic rejection on native files. Preserve the mask policy byte for byte across two independent imports, forks and checkpoints, and reject a malformed policy."),
+        impl.file("formal/workspace_protection_process.py", purpose = "Import two masked images and one raw image into independent databases. Return the policy revision and label in the receipt, refuse reviews and templates before and after SIGKILL and export the same bytes again.")
     ]
 }

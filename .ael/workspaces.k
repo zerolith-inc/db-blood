@@ -54,16 +54,18 @@ ael.Flow("workspace_protection_cases") {
 
 impl.Bind(ref.flow("workspace_protection_cases")) {
     verified_by = [
-        impl.file("formal/workspace_protection_process.py", purpose = "Reject invalid policies and cross-scope operations and inspect a restored, forked and imported masked root."),
+        impl.file("formal/workspace_protection_process.py", purpose = "Reject invalid policies and cross-scope operations and inspect a restored, forked and imported masked root with its policy revision and label."),
         impl.file("formal/agent_work_process.py", purpose = "Query SQL and approval provenance and local storage ownership over the management socket.")
     ]
 }
 
 impl.Bind(ref.invariant("masked_lineage")) {
     verified_by = [
+        impl.file("formal/ha_server.py", purpose = "Mask main on the replicated log and refuse its review in both directions after promotion and S3 restore."),
+        impl.file("pkg/executor/portable_tests.blood", purpose = "Keep the mask policy through import, fork, checkpoint and another export, even from the empty version before the import."),
         impl.file("pkg/branches/decision_tests.blood", purpose = "Preserve independent masked ancestry through pruning and repeated recovery."),
         impl.file("formal/workspace_protection_process.py", purpose = "Exercise local SQL and administrator operations against a release server across SIGKILL."),
         impl.file("formal/Masked.als", purpose = "Check bounded inheritance, raw reachability and exclusion from approval for fork and restore descendants.")
     ]
-    unverified = [impl.Gap { reason = "Verify foreign key mappings, interrupted full rewrites, remote reclamation and failover on Blood." }]
+    unverified = [impl.Gap { reason = "Verify foreign key mappings, interrupted full rewrites and remote reclamation on Blood." }]
 }

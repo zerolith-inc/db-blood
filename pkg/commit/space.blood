@@ -1,0 +1,84 @@
+namespace commit
+
+// Charge whole fragments per file. Saturating sums cannot fit a valid
+// sample, even if the total size of all selected runs would overflow.
+priv fn fragments(bytes: u64, unit: u64) -> u64 {
+    if bytes == 0 { 0 } else { (bytes - 1) / unit + 1 }
+}
+
+// One writer, one live pin and at most one replay of that pin. The worker
+// can start its replay after a checkpoint has replaced the original WAL.
+priv fn fits(journal: Journal, frame: u64, checkpoint: [Vec<u8>], pin: bool, reserved_wal: u64) -> bool
+    needs { std.sys.Fs, Events } {
+    let rotating = !checkpoint.is_empty()
+    let end = if rotating { 0u64 } else { journal.store.head.end }
+    if frame > std.sys.MAX_FILE_LEN - end || reserved_wal > std.sys.MAX_FILE_LEN - end - frame { return false }
+    let .Some((available, files, unit)) = Events.capacity(journal.lock.borrow().raw_fd()) else { return true }
+    if unit == 0 || available == std.u64.MAX || files == std.u64.MAX ||
+        available > std.u64.MAX / unit {
+        Events.admission(pin, .Some(.Sample))
+        return false
+    }
+    // Keep space for recovery and metadata even at peak usage. The head
+    // replacement and longest publication receipt each get a separate file.
+    let blocks = fragments(8 * 1024 * 1024, unit) + fragments(204, unit)
+    let nodes = 16u64 + 1
+    // Pending deadlines can extend the WAL even while new work is
+    // stopped. Charge the extension once locally and in both future
+    // copies. Serial crossings reuse one temporary replacement head.
+    if reserved_wal != 0 {
+        blocks = blocks.saturating_add(fragments(reserved_wal, unit).saturating_mul(3))
+        blocks = blocks.saturating_add(fragments(60, unit))
+        nodes += 1
+    }
+    let pending = journal.budget.with { b => b.replay_nodes.load(.Acquire) }
+    let replay = !pin && pending != 0 && (std.sys.Fs.exists("${journal.root}/.archive-v2") ?? true)
+    if replay {
+        blocks = blocks.saturating_add(journal.budget.with { b => b.replay_blocks.load(.Acquire) })
+        nodes += pending
+    }
+    // A switch records both kinds of evidence together. The local witness
+    // belongs only to the new log, never to the pin or its replay.
+    if rotating && (replay || (std.sys.Fs.exists("${journal.store.root}/lineage.v3") ?? true)) {
+        blocks = blocks.saturating_add(fragments(CUTOVER_SIZE, unit))
+        nodes += 1
+    }
+    let count = if rotating { checkpoint.len() } else { journal.manifest.runs.len() }
+    // A cut has two directories, a sealed ZJM3 selector, head, WAL and
+    // one file per run. Reserve a new pin and its complete verification
+    // copy. For rotation count a third image even when runs can be reused.
+    let image = 2 + fragments(72 + 28 * count, unit) + fragments(60, unit)
+    if rotating {
+        for block in checkpoint { image = image.saturating_add(fragments(block.len(), unit)) }
+    } else {
+        image += fragments(journal.store.head.end + frame, unit)
+        for run in journal.manifest.runs { image = image.saturating_add(fragments(run.length, unit)) }
+        if !pin {
+            blocks = blocks.saturating_add(fragments(frame, unit) + fragments(60, unit))
+            nodes += 1
+        }
+    }
+    let copies = if rotating { 3u64 } else { 2u64 }
+    let limit: Option<SpaceLimit> = if blocks.saturating_add(image.saturating_mul(copies)) > available {
+        .Some(.Blocks)
+    } else if nodes + (count + 5) * copies > files { .Some(.Inodes) } else { .None }
+    Events.admission(pin, limit)
+    if limit.is_some() { return false }
+    if pin {
+        journal.budget.with { b => b.replay_blocks.store(image, .Release) }
+        journal.budget.with { b => b.replay_nodes.store(count + 5, .Release) }
+    }
+    true
+}
+
+// A journal entry is one value with an empty key.
+pub const ENTRY_OVERHEAD: u64 = std.os.IO_MAX - wal.MAX_SINGLE_VALUE
+
+pub fn Journal.can_append(journal: Journal, length: u64, reserved_wal: u64) -> bool needs { std.sys.Fs, Events } {
+    if length > MAX_ENTRY_SIZE { return false }
+    fits(journal, length + ENTRY_OVERHEAD, [], false, reserved_wal)
+}
+
+pub fn Journal.can_rotate(journal: Journal, blocks: [Vec<u8>], reserved_wal: u64) -> bool needs { std.sys.Fs, Events } {
+    fits(journal, 0, blocks, false, reserved_wal)
+}

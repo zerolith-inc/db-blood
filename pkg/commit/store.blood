@@ -5,8 +5,30 @@ namespace commit
 @derive(Copy, Eq, Show)
 pub enum Error { Invalid, Corrupt, Unknown, Unavailable }
 
+@derive(Copy)
+pub enum SpaceLimit { Blocks, Inodes, Sample }
+
 pub service Events default Silent {
+    // Called under the exclusive lock of an empty member directory, before
+    // creating anything in it. Read-only, so a refusal needs no rollback.
+    fn preflight_member(_directory: i32, _database: [u8; 16]) fails { std.sys.IoError, Error } {}
+    // Called under the exclusive member lock, after syncing every file of the
+    // initial image and before its first selector. A refusal must be definite.
+    fn claim_member(_database: [u8; 16], _cluster: [u8; 16]) fails { std.sys.IoError, Error } {}
+    // Called before an election changes either ballot, with the cluster
+    // identity recorded by the pair (zero if neither member has one).
+    fn admit_member(_database: [u8; 16], _cluster: [u8; 16]) fails { std.sys.IoError, Error } {}
+    fn writer(_directory: i32) {}
+    fn admission(_pin: bool, _limit: Option<SpaceLimit>) {}
+    fn archive_degraded(_failed: bool) {}
+    // The resident archive owner supplies available fragments, inodes
+    // and fragment size. Other profiles have no live archive budget.
+    fn capacity(_fd: i32) -> Option<(u64, u64, u64)> { .None }
     fn reached(stage: str) fails { std.sys.IoError }
+    // Only a deployment with an explicit WAL transport may contact a voter.
+    fn exchange(_address: std.sys.SocketAddr, _message: str, _decision: bool, _sync_bytes: u64) -> str fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .Invalid, path: "peer" }
+    }
 }
 
 pub layer Silent: Events {
@@ -23,6 +45,7 @@ pub linear struct Store {
     priv ready: bool,
     priv selection: Option<Selection> = .None,
     priv changed: i64 = 0,
+    priv receipt: Option<Lineage> = .None,
 }
 
 pub fn Store.close(move store: Store) needs { std.sys.Fs } {
@@ -65,7 +88,7 @@ pub fn Store.write(mut store: Store, changes: Vec<types.Change>) -> types.Versio
     Events.reached("before")?
     store.ready = false
     check_wal(store.log)?
-    check_selected(store, store.head.end)?
+    store.receipt = check_selected(store, store.head.end)?
     try {
         let written = std.sys.Fs.write_at(store.log, store.head.end, encoded)?
         if written != encoded.len() { fail Error.Unknown }
@@ -75,13 +98,13 @@ pub fn Store.write(mut store: Store, changes: Vec<types.Change>) -> types.Versio
         // The data flush protects a surviving frame. Only the independently
         // synced head makes its absence detectable on the next open.
         Events.reached("wal_synced")?
-        check_selected(store, pending.end, encoded)?
+        if check_selected(store, pending.end, encoded)? != store.receipt { fail Error.Unknown }
         save_head(pending, store.path)?
         Events.reached("head_synced")?
         store.index.apply(next.version, changes)
         store.head = pending
         Events.reached("published")?
-        check_selected(store, pending.end, encoded)?
+        if check_selected(store, pending.end, encoded)? != store.receipt { fail Error.Unknown }
     } catch {
         Error.Corrupt | std.sys.IoError { .. } => fail Error.Unknown,
         _ => ?

@@ -1,0 +1,237 @@
+namespace commit
+
+// Interrupt a genuine switch, retaining both selectors for cleanup tests.
+priv fn stopped_generation(root: str, value: u8) -> Vec<u8>
+    needs { std.sys.Fs, Events, std.r#test.Asserts } fails { Error, std.sys.IoError } {
+    let db = types.DatabaseId { bytes: [2; 16] }
+    std.sys.Fs.make_dir_all(root)?
+    let _ = seed_receipt(root, db, value)?
+    let selected = std.sys.Fs.read("$root/current.v3")?
+    let journal = Journal.open(root, .Recover, db)?
+    defer Journal.close(move journal)
+    provide { StopSwitched } {
+        assert (try { journal.rotate([block(1, 7)])?; false } catch { Error.Unknown => true, _ => ? })
+    }
+    selected
+}
+
+@tag("native")
+test "generation admission refuses unbound complete carries with identical tokens" {
+    for staged in [false, true] {
+        provide { std.sim.SimDisk, std.sys.SimFs, Silent } {
+            let db = types.DatabaseId { bytes: [2; 16] }
+            let selected = stopped_generation("data", 7)?
+            let _ = stopped_generation("other", 8)?
+            let next = std.sys.Fs.read("data/current.v3")?
+            std.sys.Fs.write("data/current.v3", selected)?
+            let dir = "data/log2-1"
+            let path = if staged { "$dir/.lineage.v3.blood-tmp-0-8" } else { "$dir/lineage.v3" }
+            let own = std.sys.Fs.read("$dir/lineage.v3")?
+            let other = std.sys.Fs.read("other/log2-1/lineage.v3")?
+            assert !std.bytes.eq(own[4..36], other[4..36]) && std.bytes.eq(own[76..140], other[76..140])
+            std.sys.Fs.remove("$dir/cutover.v1")?
+            if staged { std.sys.Fs.remove("$dir/lineage.v3")? }
+            std.sys.Fs.write(path, other)?
+            let prior = std.sys.Fs.read("data/log2-0/lineage.v3")?
+            assert (try { Journal.close(test_journal(.Recover)?); false } catch { Error.Corrupt => true, _ => ? })
+            assert (try { let _ = archive_extent("data", db)?; false } catch { Error.Corrupt => true, _ => ? })
+            assert (try { retire_carry("data", db, 0)?; false } catch { Error.Corrupt => true, _ => ? })
+            assert std.sys.Fs.read(path)? == other && std.sys.Fs.read("data/log2-0/lineage.v3")? == prior
+            let selector = "data/.current.v3.blood-tmp-0-9"
+            std.sys.Fs.write(selector, next)?
+            assert (try { retire_carry("data", db, 0)?; false } catch { Error.Corrupt => true, _ => ? })
+            std.sys.Fs.write(path, own)?
+            retire_carry("data", db, 0)?
+            assert !std.sys.Fs.exists(path)?
+            let journal = test_journal(.Recover)?
+            defer Journal.close(move journal)
+            assert journal.tail()? == [[7]] && !std.sys.Fs.exists(selector)?
+        }
+    }
+}
+
+@tag("native")
+test "generation admission validates selected staging before retiring the predecessor" {
+    for unlink in [false, true] {
+        provide { std.sim.SimDisk, std.sys.SimFs, Silent } {
+            let db = types.DatabaseId { bytes: [2; 16] }
+            let _ = stopped_generation("data", 7)?
+            if unlink { std.sys.Fs.remove("data/log2-0/wal.v2")? }
+            let prior = std.sys.Fs.read("data/log2-0/lineage.v3")?
+            let carried = std.sys.Fs.read("data/log2-1/lineage.v3")?
+            let staged = "data/log2-1/.lineage.v3.blood-tmp-0-8"
+            std.sys.Fs.create_dir("copy")?
+            let manifest = std.crypto.sha256(std.sys.Fs.read("data/current.v3")?)
+            save_lineage("copy", manifest, 0, std.crypto.sha256([7]), [1; 32], [2; 32], .Some([3; 32]))?
+            for bad in [prior.clone(), std.sys.Fs.read("copy/lineage.v3")?] {
+                std.sys.Fs.write(staged, bad)?
+                assert (try { retire_carry("data", db, 1)?; false } catch { Error.Corrupt => true, _ => ? })
+                assert (try { let _ = archive_extent("data", db)?; false } catch { Error.Corrupt => true, _ => ? })
+                assert std.sys.Fs.read("data/log2-0/lineage.v3")? == prior && std.sys.Fs.read(staged)? == bad
+                assert std.sys.Fs.read("data/log2-1/lineage.v3")? == carried
+            }
+            std.sys.Fs.write(staged, carried)?
+            retire_carry("data", db, 1)?
+            assert !std.sys.Fs.exists("data/log2-0/lineage.v3")?
+            let journal = test_journal(.Recover)?
+            defer Journal.close(move journal)
+            assert journal.blocks()? == [block(1, 7)] && !std.sys.Fs.exists(staged)?
+        }
+    }
+}
+
+@tag("native")
+test "generation admission accepts unfinished staging before the next selector" {
+    for n in [0u64, 4, 36, 171, 172] {
+        provide { std.sim.SimDisk, std.sys.SimFs, Silent } {
+            let selected = stopped_generation("data", 7)?
+            std.sys.Fs.write("data/current.v3", selected)?
+            let dir = "data/log2-1"
+            let own = std.sys.Fs.read("$dir/lineage.v3")?
+            std.sys.Fs.remove("$dir/cutover.v1")?
+            std.sys.Fs.remove("$dir/lineage.v3")?
+            let partial = if n == 172 { [0u8; 172].to_vec() } else { own[..n].to_vec() }
+            std.sys.Fs.write("$dir/.lineage.v3.blood-tmp-0-8", partial)?
+            let journal = test_journal(.Recover)?
+            defer Journal.close(move journal)
+            assert journal.tail()? == [[7]] && !std.sys.Fs.exists(dir)?
+        }
+    }
+}
+
+@tag("native")
+test "generation admission survives every cleanup cut before reusing the next generation" {
+    let exercised = 0u64
+    for witness in ["selector", "cutover"] {
+        let edges = 0u64
+        let cut = 0u64
+        while cut <= 2 * edges {
+            provide { std.sim.SimDisk, std.sys.SimFs, Silent } {
+                let selected = stopped_generation("data", 7)?
+                let next = std.sys.Fs.read("data/current.v3")?
+                let selector = "data/.current.v3.blood-tmp-0-9"
+                let dir = "data/log2-1"
+                std.sys.Fs.write_durable("data/current.v3", selected, .Stable)?
+                if witness == "selector" {
+                    std.sys.Fs.write_durable(selector, next, .Stable)?
+                    std.sys.Fs.remove("$dir/cutover.v1")?
+                    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+                }
+                let at = (cut + 1) / 2
+                let _ = std.sim.Disk.run(.Cut { at, before: cut % 2 == 1 })?
+                let stopped = try { Journal.close(test_journal(.Recover)?); false } catch {
+                    std.sys.IoError { kind: .Other { code }, .. } if code == std.sim.CUT_ERRNO => true, _ => ?
+                }
+                if cut == 0 {
+                    let .Cut { edges: count, hit } = std.sim.Disk.run(.CutState)? else { fail Error.Invalid }
+                    assert !stopped && !hit && count > 0
+                    edges = count
+                } else {
+                    assert stopped
+                    require_cut(at)?
+                }
+                let _ = std.sim.Disk.run(.CutCrash { seed: cut })?
+                if std.sys.Fs.exists("$dir/lineage.v3")? {
+                    assert std.sys.Fs.exists(selector)? || std.sys.Fs.exists("$dir/cutover.v1")?
+                }
+                {
+                    let journal = test_journal(.Recover)?
+                    defer Journal.close(move journal)
+                    assert journal.tail()? == [[7]] && !std.sys.Fs.exists(selector)? && !std.sys.Fs.exists(dir)?
+                    journal.rotate([block(1, 8)])?
+                }
+                std.sim.Disk.crash(cut)
+                let journal = test_journal(.Recover)?
+                defer Journal.close(move journal)
+                assert journal.blocks()? == [block(1, 8)] && !std.sys.Fs.exists(selector)?
+            }
+            cut += 1
+        }
+        assert edges > 0 && cut == 2 * edges + 1
+        exercised += 1
+    }
+    assert exercised == 2
+}
+
+@tag("live")
+test "generation admission permits a torn suffix but refuses a short archive extent" {
+    provide { std.sys.Host, Silent } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let db: types.DatabaseId = .{ bytes: [2; 16] }
+        {
+            let journal = Journal.open(root, .Create, db)?
+            defer Journal.close(move journal)
+            journal.append([7])?
+        }
+        let path = "$root/log2-0/wal.v2"
+        let wal_bytes = std.sys.Fs.read(path)?
+        let end = wal_bytes.len()
+        wal_bytes.push_str("ZW")
+        std.sys.Fs.write(path, wal_bytes)?
+        let (_, extent, _) = archive_extent(root, db)?
+        assert extent == end && std.sys.Fs.read(path)? == wal_bytes
+        let short = wal_bytes[..end - 1].to_vec()
+        std.sys.Fs.write(path, short)?
+        assert (try { let _ = archive_extent(root, db)?; false } catch { Error.Corrupt => true, _ => ? })
+        assert std.sys.Fs.read(path)? == short
+    }
+}
+
+@tag("live")
+test "generation admission requires the exact decoded archive floor before retirement" {
+    provide { std.sys.Host, Silent } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let db = types.DatabaseId { bytes: [2; 16] }
+        let log = "$root/log2-0/wal.v2"
+        let header = "$root/log2-0/head.v2"
+        let (first, head) = {
+            let journal = Journal.open(root, .Create, db)?
+            defer Journal.close(move journal)
+            journal.append([7])?
+            let saved = (std.sys.Fs.read(log)?, std.sys.Fs.read(header)?)
+            journal.append([8])?
+            saved
+        }
+        std.sys.Fs.write(header, head)?
+        let longer = std.sys.Fs.read(log)?
+        let (_, floor, _) = archive_extent(root, db)?
+        assert floor == first.len() && longer.len() > floor && std.sys.Fs.read(log)? == longer
+        for value in [[7u8, 8].to_vec(), [9u8].to_vec(), [7u8].to_vec()] {
+            let other = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move other)
+            let journal = Journal.open(other.path(), .Create, db)?
+            defer Journal.close(move journal)
+            journal.append(value)?
+            let wrong = std.sys.Fs.read(other.join("log2-0/wal.v2")?)?
+            if wrong == first { wrong[wrong.len() - 5] = 99 }
+            std.sys.Fs.write(log, wrong)?
+            assert (try { let _ = archive_extent(root, db)?; false } catch { Error.Corrupt => true, _ => ? })
+            assert (try { retire_carry(root, db, 0)?; false } catch { Error.Corrupt => true, _ => ? })
+            assert std.sys.Fs.read(log)? == wrong && std.sys.Fs.read(header)? == head
+        }
+    }
+}
+
+@tag("native")
+test "generation admission verifies selected runs before reporting an extent or retiring a receipt" {
+    provide { std.sim.SimDisk, std.sys.SimFs, Silent } {
+        let db = types.DatabaseId { bytes: [2; 16] }
+        let _ = stopped_generation("data", 7)?
+        // Once the predecessor receipt is gone it no longer forces a
+        // cutover history check. The selected runs still need validation.
+        retire_carry("data", db, 1)?
+        let run = "data/run2-1-1"
+        std.sys.Fs.write(run, block(1, 8))?
+        assert (try { let _ = archive_extent("data", db)?; false } catch { Error.Corrupt => true, _ => ? })
+        assert (try { retire_carry("data", db, 1)?; false } catch { Error.Corrupt => true, _ => ? })
+        std.sys.Fs.write(run, block(1, 7))?
+        let (generation, end, runs) = archive_extent("data", db)?
+        assert generation == 1 && end == 0 && runs == ["run2-1-1"]
+        retire_carry("data", db, 1)?
+        assert !std.sys.Fs.exists("data/log2-0/lineage.v3")?
+    }
+}

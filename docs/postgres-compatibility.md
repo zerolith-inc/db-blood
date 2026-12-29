@@ -240,3 +240,17 @@ The [parser](../pkg/parser/parser.blood) parses an entire Query at once using th
 `nix develop -c blood test --engine native -k parser` reads the same 761 messages from five files as the PostgreSQL 18.7 reference tests, plus [five cases](../formal/postgres/parser.jsonl) whose failure stage was determined on PostgreSQL. It checks statement counts on success, empty input, and syntax error positions in later statements, among other cases. When a runtime error causes later statements to be skipped, the number of statements that received responses sets a lower bound. This check alone cannot establish whether rows or types match.
 
 [Translation into executable instructions](../pkg/parser/statements.blood) covers the demo's bigint and text column definitions, primary keys, NOT NULL, single-column nonunique indexes, column additions, row operations, equality predicates, ascending sorts, and transaction start, commit, and rollback. Statements containing unsupported clauses pass through as `Unsupported` in their original order. The [translation tests](../pkg/parser/statements_tests.blood) catch cases where translation drops multiple assignments, partial indexes, or LIMIT inside INSERT, among other errors. Catalog name resolution and SQL execution results are checked separately.
+
+### Open projection gap observed in the archive test
+
+On the local Simple Query server at `fbdee60`, the last statement returns
+`0A000`. The pinned PostgreSQL 18.7 server returns 1, 2, 3, 4 and 6.
+The [single_s3 restart check](../formal/single_server.py) checks both columns
+using `SELECT * FROM items ORDER BY id`. Keep this narrower projection as a
+separate compatibility case.
+
+```sql
+CREATE TABLE items(id bigint PRIMARY KEY, label text);
+INSERT INTO items VALUES (1,'saved'), (2,'saved'), (3,'saved'), (4,'saved'), (6,'saved');
+SELECT id FROM items ORDER BY id;
+```

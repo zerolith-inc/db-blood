@@ -341,3 +341,59 @@ priv fn portable_tuple(schema: [u8], row: [u8]) -> Vec<u8> {
     out.push_bytes(checksum)
     out
 }
+
+priv fn masked_fixture(policy: Vec<u8>) -> Vec<u8> fails { catalog.Error } {
+    let plain = portable_fixture("valid")?
+    let out = std.bytes.of_str("ZPM1")
+    out.push_u64_be(policy.len())
+    out.push_bytes(policy)
+    out.push_bytes(plain[4..plain.len() - 32])
+    let checksum = std.crypto.sha256(out.view_of())
+    out.push_bytes(checksum)
+    out
+}
+
+// Install, fork, checkpoint and export again. The policy must survive each
+// step byte for byte, even from the empty version before the import.
+@tag("live")
+test "portable SQL keeps the mask policy across independent imports" {
+    provide { std.sys.Host, commit.Silent, parser.PgQuery, Pglz } {
+        for label in [Option<str>.None, .Some(""), .Some("顧客 v2")] {
+            let tmp = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let policy = branches.MaskPolicy { revision: std.enc.hex_str(std.crypto.sha256(std.bytes.of_str("rules"))), label: label.clone() }
+            let encoded = policy.encode()?
+            assert branches.MaskPolicy.decode(encoded) == .Some(policy.clone())
+            let image = masked_fixture(encoded)?
+            for i in 0..2u64 {
+                let path = tmp.join("db$i")?
+                std.sys.Fs.create_dir(path)?
+                let id = types.DatabaseId { bytes: [3; 16] }
+                {
+                    let db = branches.Database.open(path, .Create, id)?
+                    defer branches.Database.close(move db)
+                    for damaged in [encoded[..32].to_vec(), std.bytes.of_str(policy.revision)] {
+                        let invalid = masked_fixture(damaged)?
+                        assert try { let _ = import_trusted(mut db, 1, invalid, std.crypto.sha256(invalid))?; false } catch { catalog.Error.Corrupt => true, _ => ? }
+                    }
+                    assert import_trusted(mut db, 1, image, std.crypto.sha256(image))? == 1
+                    assert db.apply(2, .Fork { branch: 0, at: .Head, name: std.bytes.of_str("child") })? == 2
+                    let _ = db.apply(3, .Checkpoint)?
+                }
+                let e = transactions.Engine.new(branches.Database.open(path, .Recover, id)?)
+                defer transactions.Engine.close(move e)
+                let _ = e.manage(4, .Checkpoint)?
+                for branch in [0u64, 2] {
+                    assert e.masked(branch)
+                    let (access, _) = e.history(4, .Branch { id: branch, at: .Head })?
+                    defer e.finish_history(access)?
+                    assert export_view(mut e, 4, access)? == image
+                }
+                let (origin, _) = e.history(4, .Branch { id: 0, at: .Version(0) })?
+                defer e.finish_history(origin)?
+                let empty = export_view(mut e, 4, origin)?
+                assert std.bytes.eq(empty[..4], "ZPM1") && std.bytes.eq(empty[12..12 + encoded.len()], encoded)
+            }
+        }
+    }
+}
