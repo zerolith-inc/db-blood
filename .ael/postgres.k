@@ -212,6 +212,8 @@ ael.Flow("client_matrix") {
     steps = [
         "Record exact client, driver, ORM and server versions, SQL, protocol formats, configuration and normalized observations. Only the target and credentials may vary.",
         "With psql run a migration, parameterized CRUD, a duplicate key recovered through a savepoint and table description. With DBeaver browse schemas, columns, indexes and foreign keys and edit a row.",
+        "In BEGIN, Bind a named filtered DELETE RETURNING * and Sync. Add a column locally. Preserve the original portal descriptor and return only the bound fields at Execute. Repeat Execute for DELETE 0, commit and check the deletion.",
+        "Render index identifiers as PostgreSQL 18.7 quote_ident does. Compare keyword categories against pg_get_keywords() and check psql table descriptions.",
         "With sqlx and PostgreSQL JDBC exercise pooling, prepared bindings, NULL and binary data, rollback and connection reuse after error.",
         ael.Step(ref.component("postgres").operation("protocol")) { action = "Use pgJDBC 42.7.8 in extended mode with prepareThreshold=-1. Commit bytea 00ff, NULL and empty bytes, then insert a fourth row in an explicit transaction. Require 23505 on a duplicate, 25P02 on the next insert and idle after rollback. Borrow the same physical connection again and require autocommit, binary int8 and bytea fields and exactly the three committed rows in key order." },
         "With each of Drizzle, Prisma, SQLAlchemy with Alembic, Django ORM and Active Record use its PostgreSQL provider for schema migration, relation load, parameterized CRUD, uniqueness failure, rollback and reconnect.",
@@ -224,8 +226,9 @@ ael.Flow("client_matrix") {
 
 impl.Bind(ref.flow("client_matrix")) {
     verified_by = [
-        impl.file("formal/psql_dml.py", purpose = "Compare simple and extended UPDATE, bound parameter types, filtered DELETE RETURNING and count(*) on PostgreSQL 18.7 and the release process, including empty results and rollback after a constraint violation."),
-        impl.file("formal/psql_process.py", purpose = "Replay the identical psql workload and controls, reissue all 11 catalog queries, and check transactional changes on a second table."),
+        impl.file("formal/psql_dml.py", purpose = "Compare simple and extended UPDATE, bound parameter types, filtered DELETE RETURNING and count(*) on PostgreSQL 18.7 and the release process, including empty results, rollback after a constraint violation and a bound DELETE across ADD COLUMN."),
+        impl.file("formal/psql_process.py", purpose = "Replay the identical psql workload and controls, reissue all 11 catalog queries, check transactional changes and compare index definitions for all PostgreSQL keywords."),
+        impl.file("formal/postgres/keywords.tsv", purpose = "Freeze PostgreSQL 18.7 keyword categories for quote_ident and index definition comparisons."),
         impl.file("formal/describe_results.jsonl", purpose = "Preserve PostgreSQL 18.7 command tags, field names, types, modifiers and rows behind the psql display. Only the relation OID varies."),
         impl.file("formal/postgres/JdbcPool.java", purpose = "Observe prepared writes, the fourth row and its byte 0x2a before failure, transaction states and binary results across two logical leases on one pgJDBC connection."),
         impl.file("nix/sqlancer.nix", purpose = "Run the JDBC probe with the pinned PostgreSQL driver and Unix socket transport."),

@@ -2,10 +2,11 @@
 from pathlib import Path
 import os
 import runpy
+import socket
 import sys
 import tempfile
 
-from psycopg import pq
+from psycopg import conninfo, pq
 
 ext = runpy.run_path(str(Path(__file__).with_name("extended_process.py")))
 local = ext["local"]
@@ -16,6 +17,43 @@ FIELDS = [["v", 25, -1], ["k", 20, -1]]
 
 def count(value):
     return dict(tag="SELECT 1", fields=[["count", 20, -1]], rows=[[str(value)]])
+
+
+def reject_change(stage, changed, expected):
+    try:
+        check(stage, changed, expected)
+    except AssertionError:
+        return
+    raise AssertionError(("missed mutation", stage))
+
+
+def delete_portal(conn, simple):
+    wire = ext["wire"]
+    simple("CREATE TABLE victim(k bigint PRIMARY KEY)", {"tag": "CREATE TABLE"})
+    simple("INSERT INTO victim VALUES (1)", {"tag": "INSERT 0 1"})
+    oid = conn.exec_(b"SELECT k FROM victim").ftable(0)
+    if not oid:
+        raise AssertionError("missing victim origin")
+    fields = wire["description"](wire["column"]("k", 20, 8, table=oid, number=1))
+    describe = wire["describe"](b"P", "p")
+    execute = wire["execute"]("p")
+    simple("BEGIN", {"tag": "BEGIN"}, "INTRANS")
+    with socket.socket(fileno=os.dup(conn.socket)) as sock, sock.makefile("rb") as reader:
+        sock.settimeout(5)
+
+        def sync(request, *expected):
+            sock.sendall(request + wire["message"](b"S"))
+            for frame in (*expected, (b"Z", b"T")):
+                check(request, ext["frames"]["receive"](reader), frame)
+
+        sql = "DELETE FROM victim WHERE k=1 RETURNING *"
+        sync(wire["parse"]("q", sql) + wire["bind"]("p", "q") + describe,
+             wire["PARSED"], wire["BOUND"], fields)
+        simple("ALTER TABLE victim ADD COLUMN a text", {"tag": "ALTER TABLE"}, "INTRANS")
+        sync(describe + execute, fields, wire["row"](b"1"), wire["complete"]("DELETE 1"))
+        sync(execute, wire["complete"]("DELETE 0"))
+    simple("COMMIT", {"tag": "COMMIT"})
+    simple("SELECT count(*) FROM victim", count(0))
 
 
 def exercise(dsn):
@@ -40,7 +78,9 @@ def exercise(dsn):
         update = "UPDATE edited SET v=$1 WHERE k=$2"
         check("prepare", conn.prepare(b"u", update.encode()).status, pq.ExecStatus.COMMAND_OK)
         desc = conn.describe_prepared(b"u")
-        check("update bind types", [desc.param_type(i) for i in range(desc.nparams)], [25, 20])
+        types = [desc.param_type(i) for i in range(desc.nparams)]
+        check("update bind types", types, [25, 20])
+        reject_change("update bind types", types[::-1], [25, 20])
         bound(update, [b"new", b"3"], {"tag": "UPDATE 1"})
         bound(update, [b"never", b"4"], {"tag": "UPDATE 0"})
         bound("SELECT count(*) FROM edited WHERE v=$1", [b"new"], count(1))
@@ -59,6 +99,7 @@ def exercise(dsn):
         check("DELETE source positions", [result.ftablecol(i) for i in range(2)], [2, 1])
         simple("SELECT count(*) FROM edited", count(1))
         simple("SELECT v,k FROM edited", dict(tag="SELECT 1", fields=FIELDS, rows=[["left", "7"]]))
+        delete_portal(conn, simple)
     finally:
         conn.finish()
     print("Simple and extended UPDATE, filtered DELETE RETURNING and count(*) matched.")
@@ -72,7 +113,8 @@ def run(workload):
         root = Path(tmp)
         if len(sys.argv) == 1:
             with client["compat"]["endpoint"](root / "ref") as dsn:
-                workload(dsn)
+                target = conninfo.conninfo_to_dict(dsn)
+                workload(client["local_dsn"](target["host"], target["port"], target["user"], target["dbname"]))
         else:
             executable, = sys.argv[1:]
             local["configure"](root)

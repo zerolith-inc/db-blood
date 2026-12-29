@@ -142,13 +142,17 @@ Setting retention to zero seconds disables ordinary historical reads. The databa
 The [psql DML check](../formal/psql_dml.py) covers a single bound UPDATE
 assignment, DELETE with an equality predicate and RETURNING columns or
 `*`, and a single `count(*)` target with an optional equality predicate.
+A bound DELETE keeps its original RETURNING columns across ADD COLUMN.
+Executing the drained portal again returns `DELETE 0`.
 Unfiltered DELETE with RETURNING remains unsupported.
 
 The [psql process check](../formal/psql_process.py) runs psql 18.7 against
 the local server, including `\bind`, duplicate recovery through a savepoint,
 reconnect and `\d public.notes`. It checks each of the eleven underlying
 catalog results as well as the display. A second table exercises DDL inside
-a transaction, rollback and index removal. This covers Simple Query on the
+a transaction, rollback and index removal. Index definitions quote keywords
+according to PostgreSQL 18.7's `pg_get_keywords()` and `quote_ident`.
+This covers Simple Query on the
 qualified `pg_catalog` subset for ordinary public tables and their indexes.
 Name patterns are anchored literals. Defaults, partitions, publications,
 policies and extended statistics have no rows in this DDL subset. General
