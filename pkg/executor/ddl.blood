@@ -197,6 +197,28 @@ priv fn check_system_relation(name: str, stmt: parser.Statement, at: parser.Loca
     }
 }
 
+// Always read the visible bytes through the transaction, even on a hit.
+// This covers private DDL, rollback, historical reads and temporary shadowing
+// without consulting a newer branch head or bypassing SSI read tracking.
+priv struct SchemaCache {
+    tables: Map<str,(Vec<u8>,catalog.Table)> = Map.new(),
+    definitions: Vec<types.Change> = [], indexes: Vec<catalog.Index> = [],
+    owner: str = "",
+}
+
+priv fn cached_schema(mut e: transactions.Engine, tx: u64, name: str, key: Vec<u8>, position: i32,
+    mut cache: SchemaCache) -> catalog.Table fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    let .Some(bytes) = e.get(tx, key)? else { fail Diagnostic { code: "42P01", position } }
+    if bytes.is_empty() { fail Diagnostic { code: "42809", position } }
+    if cache.tables.get_view(name) is .Some(entry) && entry.0 == bytes { return entry.1.clone() }
+    let schema = catalog.decode(bytes)?
+    if schema.name != name { fail catalog.Error.Corrupt }
+    if cache.tables.len() >= 8 { cache.tables.clear() }
+    cache.tables.insert(name.clone(), (move bytes, schema.clone()))
+    cache.owner = ""
+    schema
+}
+
 priv fn read_schema(mut e: transactions.Engine, tx: u64, name: str, key: Vec<u8>, position: i32)
     -> catalog.Table fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
     let .Some(bytes) = e.get(tx, key)? else { fail Diagnostic { code: "42P01", position } }
@@ -495,7 +517,7 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
         put(mut e, tx, key, .Some(catalog.encode(definition)?))?
         return .Command(if definition.view.is_empty() { "CREATE TABLE" } else { "CREATE VIEW" })
     }
-    let schema = read_schema(mut e, tx, name, key, relation_position(stmt, at))?
+    let schema = cached_schema(mut e, tx, name, key, relation_position(stmt, at), mut params.decoded)?
     if stmt is .DropTable { view, .. } {
         if view == schema.view.is_empty() { fail Diagnostic { code: "42809" } }
     } else if stmt is .Copy { .. } {
@@ -599,7 +621,7 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
             fetch.command = command
             return take_rows(mut fetch, row_fields(schema, if origins { object_id(mut e, tx, name)? } else { 0u32 }, projection.sources))?
         },
-        _ => plan_statement(mut e, tx, schema, stmt, path, binding)?,
+        _ => plan_statement(mut e, tx, schema, stmt, path, binding, mut params.decoded)?,
     }
     match stmt {
         .AddReference { rule, .. } => {

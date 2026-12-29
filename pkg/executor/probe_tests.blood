@@ -1,0 +1,93 @@
+namespace executor
+
+@tag("native")
+test "expression selects probe the visible primary mapping without scanning unrelated schemas or heaps" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let _ = s.query(mut e,1,"CREATE TABLE t(a bigint,b bigint,v bigint,PRIMARY KEY(a,b)); INSERT INTO t VALUES(1,1,4),(1,2,5),(2,2,6)")?
+        e.trace_scans()
+        let .Rows { rows, .. } = s.query(mut e,2,"SELECT v+1 FROM t WHERE b=2 AND a=1 AND v>4")?.results[0] else { fail NotFound {} }
+        assert rows == [[.Some("6")]]
+        assert e.take_scans().is_empty()
+        let .Rows { rows: range, .. } = s.query(mut e,3,"SELECT v FROM t WHERE a=1 AND b>1 AND b<=2")?.results[0] else { fail NotFound {} }
+        assert range == [[.Some("5")]]
+        let .Rows { rows: residual, .. } = s.query(mut e,4,"SELECT v FROM t WHERE a=1 AND b=2 AND v<5")?.results[0] else { fail NotFound {} }
+        assert residual.is_empty()
+        let _ = s.query(mut e,5,"BEGIN; UPDATE t SET v=9 WHERE v=5")?
+        let .Rows { rows: own, .. } = s.query(mut e,6,"SELECT v FROM t WHERE a=1 AND b=2")?.results[0] else { fail NotFound {} }
+        assert own == [[.Some("9")]]
+        let _ = s.query(mut e,7,"ROLLBACK")?
+        let .Rows { rows: restored, .. } = s.query(mut e,8,"SELECT v FROM t WHERE a=1 AND b=2")?.results[0] else { fail NotFound {} }
+        assert restored == [[.Some("5")]]
+    }
+}
+
+@tag("native")
+test "posting ranges exclude NULL and whole duplicate groups before LIMIT" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let _ = s.query(mut e,1,"CREATE TABLE t(id bigint PRIMARY KEY,x bigint); CREATE INDEX ix ON t(x); INSERT INTO t VALUES(1,NULL),(2,3),(3,3),(4,-2),(5,4)")?
+        e.trace_scans()
+        let .Rows { rows, .. } = s.query(mut e,2,"SELECT id FROM t WHERE x>3 ORDER BY x LIMIT 1")?.results[0] else { fail NotFound {} }
+        assert rows == [[.Some("5")]]
+        let scans = e.take_scans()
+        let start = catalog.index_group("t","ix",.Bigint,.Bigint(3))?
+        let end = catalog.index_group("t","ix",.Bigint,.Null)?
+        assert scans.len() == 2 && start.upper == .Some(scans[1].lower.clone()) && scans[1].upper == .Some(end.lower.clone())
+        let .Rows { rows: below, .. } = s.query(mut e,3,"SELECT x FROM t WHERE x<3 ORDER BY x DESC LIMIT 2")?.results[0] else { fail NotFound {} }
+        assert below == [[.Some("-2")]]
+        let .Rows { rows: equal, .. } = s.query(mut e,4,"SELECT count(*) FROM t WHERE x>=3 AND x<=3")?.results[0] else { fail NotFound {} }
+        assert equal == [[.Some("2")]]
+        let .Rows { rows: distinct_keys, .. } = s.query(mut e,5,"SELECT id FROM t WHERE id IN (3,2,2,NULL) AND x=3 ORDER BY id")?.results[0] else { fail NotFound {} }
+        assert distinct_keys == [[.Some("2")],[.Some("3")]]
+    }
+}
+
+@tag("native")
+test "hashed sublinks distinguish NULL, empty sets and duplicate correlation keys" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let _ = s.query(mut e,1,"CREATE TABLE t(id bigint PRIMARY KEY,v bigint); CREATE TABLE u(k bigint,v bigint); INSERT INTO t VALUES(1,3),(2,4),(3,NULL); INSERT INTO u VALUES(1,3),(1,3),(2,NULL),(NULL,4)")?
+        let sql = "SELECT id, v IN (SELECT u.v FROM u WHERE u.k=t.id), v NOT IN (SELECT u.v FROM u WHERE u.k=t.id), EXISTS(SELECT 1 FROM u WHERE u.k=t.id) FROM t ORDER BY id"
+        let .Rows { rows, .. } = s.query(mut e,2,sql)?.results[0] else { fail NotFound {} }
+        assert rows == [[.Some("1"),.Some("t"),.Some("f"),.Some("t")],
+            [.Some("2"),.None,.None,.Some("t")],[.Some("3"),.Some("f"),.Some("t"),.Some("f")]]
+        let .Rows { rows: result, .. } = s.query(mut e,3,"SELECT count(*) FROM t WHERE id IN (SELECT k FROM u)")?.results[0] else { fail NotFound {} }
+        assert result == [[.Some("2")]]
+        let .Rows { rows: absent, .. } = s.query(mut e,4,"SELECT count(*) FROM t WHERE id NOT IN (SELECT k FROM u)")?.results[0] else { fail NotFound {} }
+        assert absent == [[.Some("0")]]
+        let _ = s.query(mut e,5,"DELETE FROM u; INSERT INTO u VALUES(9,0)")?
+        let throwing = "SELECT count(*) FROM t WHERE id IN (SELECT k FROM u WHERE 1/v>0)"
+        assert s.query(mut e,6,throwing)?.results[0] is .Failure(d) && d.code == "22012"
+    }
+}
+
+@tag("native")
+test "ordered probes apply the SQL page after row security and preserve window peers" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let _ = s.query(mut e,1,"CREATE TABLE t(id bigint PRIMARY KEY,x bigint); CREATE INDEX ix ON t(x); INSERT INTO t VALUES(3,4),(1,2),(4,NULL),(2,4)")?
+        let _ = s.query(mut e,2,"CREATE ROLE reader; GRANT SELECT ON t TO reader; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY visible ON t USING(id>1); SET ROLE reader")?
+        let .Rows { rows, .. } = s.query(mut e,3,"SELECT id FROM t ORDER BY id LIMIT 1 OFFSET 1")?.results[0] else { fail NotFound {} }
+        assert rows == [[.Some("3")]]
+        let .Rows { rows: first, .. } = s.query(mut e,4,"SELECT x FROM t ORDER BY x DESC LIMIT 2")?.results[0] else { fail NotFound {} }
+        assert first == [[.None],[.Some("4")]]
+        let .Rows { rows: limited, .. } = s.query(mut e,5,"SELECT x FROM t WHERE x>0 ORDER BY x LIMIT 2")?.results[0] else { fail NotFound {} }
+        assert limited == [[.Some("4")],[.Some("4")]]
+        let sql = "SELECT id, count(*) OVER (ORDER BY x), sum(x) OVER (ORDER BY x) FROM t ORDER BY id"
+        let .Rows { rows: peers, .. } = s.query(mut e,6,sql)?.results[0] else { fail NotFound {} }
+        assert peers == [[.Some("2"),.Some("2"),.Some("8")],[.Some("3"),.Some("2"),.Some("8")],[.Some("4"),.Some("3"),.Some("8")]]
+    }
+}

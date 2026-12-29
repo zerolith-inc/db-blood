@@ -237,6 +237,10 @@ priv fn catalog_project(data: CatalogData, move input: CatalogRows, query: std.j
         output.sort = move sort
         return output
     }
+    if !data.describing && !columns.is_empty() && !input.rows.is_empty() {
+        plan_sublinks(data, columns, mut filters)
+        for expr in mut values { plan_sublinks(data, columns, mut expr) }
+    }
     for source in rest {
         catalog_prune(data, mut input, mut filters)?
         input = catalog_join(data, input, source, .None, false, .Some(filters.clone()))?
@@ -564,40 +568,82 @@ priv fn catalog_select(data: CatalogData, query: std.json.Value, outer: [Catalog
     catalog_page(move result, query)?
 }
 
-// A startup scalar like version() needs no table scan. A subquery in
-// the target list can require a snapshot even without an outer FROM.
-priv fn needs_catalog_snapshot(query: std.json.Value) -> bool {
-    let .Ok(list) = try query.get("targetList") else { return false }
-    for i in 0..list.len() {
-        let .Ok(item) = try list.at(i) else { return false }
-        let .Ok(target) = try item.get("ResTarget") else { return false }
-        let .Ok(value) = try target.get("val") else { return false }
-        if (try value.get("SubLink")) is .Ok(_) { return true }
-        if (try value.get("TypeCast")) is .Ok(cast) { value = cast.get("arg") ?? std.json.Value.Null }
-        if (try value.get("FuncCall")) is .Ok(call) &&
-            (try { catalog_name(call.get("funcname")?)? }) is .Ok(name) &&
-            (name == "to_regclass" || name == "pg_get_indexdef" || name == "pg_get_constraintdef" || name == "pg_table_is_visible") { return true }
-    }
-    false
+// Walk the complete tree, including ranges hidden inside joins, CTEs,
+// set operations, sublinks and casts. User ranges are opened separately.
+priv struct CatalogNeeds {
+    snapshot: bool = false, procedures: bool = false, prepared: bool = false,
+    attributes: bool = false, domains: bool = false,
+    implicit: Set<str> = Set.new(),
 }
 
-priv fn query_data(mut e: transactions.Engine, s: Session, query: std.json.Value, sources: [HeapSource], describe: bool) -> CatalogData
+priv fn catalog_needs(node: std.json.Value, mut needs: CatalogNeeds) fails { NotFound } {
+    if node.is_array() {
+        for i in 0..node.len() { catalog_needs(node.at(i)?, mut needs)? }
+    } else if node is .Object { keys, .. } {
+        if (try node.get("RangeVar")) is .Ok(var) {
+            let schema = attribute(var, "schemaname") ?? ""
+            let name = attribute(var, "relname")?
+            if schema == "pg_catalog" || schema == "information_schema" ||
+                (schema.is_empty() && catalog.system_relation(name).is_some()) {
+                needs.snapshot = true
+                if schema.is_empty() { let _ = needs.implicit.insert(name.clone()) }
+                // pg_class.relnatts and information_schema.columns also
+                // consume the user relation attributes.
+                if name == "pg_attribute" || name == "pg_class" || name == "columns" { needs.attributes = true }
+                if name == "pg_prepared_statements" { needs.prepared = true }
+                // pg_type has regproc columns, including typinput.
+                if name == "pg_type" || name == "pg_proc" { needs.procedures = true }
+            }
+            return
+        }
+        if (try node.get("FuncCall")) is .Ok(call) {
+            let name = catalog_name(call.get("funcname")?)?
+            if name.starts_with("pg_") || name.starts_with("has_") || name.starts_with("to_reg") ||
+                name == "format_type" || name == "current_schema" || name == "current_schemas" {
+                needs.snapshot = true
+            }
+        }
+        if (try node.get("SQLValueFunction")) is .Ok(value) && attribute(value,"op")? == "SVFOP_CURRENT_SCHEMA" {
+            needs.snapshot = true
+        }
+        if (try node.get("TypeCast")) is .Ok(cast) {
+            let names = cast.get("typeName")?.get("names")?
+            let name = catalog_name(names) ?? ""
+            if name == "regproc" { needs.procedures = true }
+            // Unqualified names can resolve to a domain on the search path.
+            if names.len() != 2 || name.is_empty() { needs.domains = true }
+            if name.starts_with("reg") { needs.snapshot = true }
+        }
+        for i in 0..keys.len() { catalog_needs(node.get(keys.get(i))?, mut needs)? }
+    }
+}
+
+priv fn query_data(mut e: transactions.Engine, s: Session, query: std.json.Value, sources: [HeapSource], describe: bool, mut params: Parameters) -> CatalogData
     needs { std.sys.Clock } fails { transactions.Error, branches.Error, catalog.Error, Diagnostic } {
     let tx = s.tx
     let database = s.database
-    let relations = setting(s, "search_path").is_some() || (try query.get("fromClause")) is .Ok(_) || (try query.get("larg")) is .Ok(_) || needs_catalog_snapshot(query)
+    let needs = CatalogNeeds {}
+    if (try catalog_needs(query, mut needs)) is .Err(_) {
+        needs.snapshot = true
+        needs.prepared = true
+        needs.attributes = true
+        needs.procedures = true
+        for name in implicit_catalogs() { let _ = needs.implicit.insert(name.clone()) }
+    }
+    let relations = needs.snapshot
     let data = if describe || !relations { CatalogData {} }
-        else { catalog_snapshot(mut e, tx, database, search_path(s))? }
+        else { catalog_snapshot(mut e, tx, database, search_path(s), needs.attributes)? }
     data.describing = describe
     data.database = database.clone()
     data.time_zone = session_zone(s)
-    if !describe && !relations { add_system_relations(mut data)? }
     data.user_name = current_user(s)
     data.login = session_user(s)
     data.user_label = shown_user(s)
     data.login_label = setting(s, "session_authorization") ?? shown_login(s)
     data.application_name = s.application_name() ?? ""
-    if describe || !relations { data.authorization = catalog.authorization(e.get(tx, catalog.authorization_key())?)? }
+    // User table permissions and RLS are checked by open_heap. The
+    // metadata evaluator needs a second copy only for catalog queries.
+    if describe && relations { data.authorization = catalog.authorization(e.get(tx, catalog.authorization_key())?)? }
     data.unlisted = !data.authorization.roles.contains(data.user_name) && data.user_name == login_name(s)
     data.path = search_path(s)
     if setting(s, "search_path") is .Some(path) {
@@ -615,37 +661,62 @@ priv fn query_data(mut e: transactions.Engine, s: Session, query: std.json.Value
             }
         }
     }
-    for source in sources { data.heaps.insert(source.position, heap_rows(mut e, s, source, describe)?) }
+    // Bind parameters against descriptors before choosing any heap bounds.
+    let opened: Vec<OpenHeap> = []
+    for source in sources {
+        let (heap, descriptor) = open_heap(mut e, s, source, mut params.decoded)?
+        data.heaps.insert(source.position, move descriptor)
+        opened.push(move heap)
+    }
+    try { catalog_parameters(query, mut params, mut data)? }
+        catch { NotFound {} => fail Diagnostic { code: "0A000" }, _ => ? }
+    if !describe {
+        // Materialize a sublink's already-authorized input before probing
+        // the sole outer heap, regardless of JSON field traversal order.
+        let outer: Option<i32> = try { parser.value_location(query.get("fromClause")?.at(0)?.get("RangeVar")?) }
+        let order: Vec<u64> = []
+        for i in 0..sources.len { if outer != .Some(sources[i].position) { order.push(i) } }
+        for i in 0..sources.len { if outer == .Some(sources[i].position) { order.push(i) } }
+        for i in order {
+            let source = sources[i]
+            let descriptor = data.heaps.remove(source.position) ?? fail catalog.Error.Corrupt
+            let heap = heap_rows(mut e, s, source, opened[i], data, query, mut params.decoded, move descriptor)?
+            data.heaps.insert(source.position, move heap)
+        }
+    }
+    if !relations {
+        if needs.domains { load_domains(mut data,mut e,tx)? }
+        return data
+    }
     for name in implicit_catalogs() {
-        if e.temporary_visible(tx, catalog.table_key(name)?)? { data.shadowed.insert(name.clone()) }
+        if needs.implicit.contains(name) && e.temporary_visible(tx, catalog.table_key(name)?)? { data.shadowed.insert(name.clone()) }
     }
     data.types = catalog_types()
-    for name in s.prepared.keys() {
-        if name.is_empty() { continue }
-        let .Some(plan) = s.prepared.get_view(name) else { continue }
-        let list = ""
-        for oid in plan.batch.params.types {
-            let label = type_display(data.types, "$oid") ?? "$oid"
-            if !list.is_empty() { list = "$list," }
-            list = "$list$label"
+    if needs.prepared {
+        for name in s.prepared.keys() {
+            if name.is_empty() { continue }
+            let .Some(plan) = s.prepared.get_view(name) else { continue }
+            let list = ""
+            for oid in plan.batch.params.types {
+                let label = type_display(data.types, "$oid") ?? "$oid"
+                if !list.is_empty() { list = "$list," }
+                list = "$list$label"
+            }
+            data.prepared.push([.Some(name.clone()), .Some("{$list}")])
         }
-        data.prepared.push([.Some(name.clone()), .Some("{$list}")])
     }
     load_domains(mut data,mut e,tx)?
-    if relations {
-        if !describe { add_domain_constraints(mut data) }
-        for ty in data.row_types { data.types.push(ty.clone()) }
-        bootstrap_procedures(mut data)
-    }
+    if !describe { add_domain_constraints(mut data) }
+    for ty in data.row_types { data.types.push(ty.clone()) }
+    if needs.procedures { bootstrap_procedures(mut data) }
     data
 }
 
 priv fn query_result(mut e: transactions.Engine, s: Session, query: std.json.Value, sources: [HeapSource], describe: bool, mut params: Parameters, defer_errors: bool = false, changes: Map<str,CatalogRows> = Map.new()) -> (CatalogData, CatalogRows)
     needs { std.sys.Clock } fails { transactions.Error, branches.Error, catalog.Error, Diagnostic } {
-    let data = query_data(mut e, s, query, sources, describe)?
+    let data = query_data(mut e, s, query, sources, describe, mut params)?
     data.changes = changes.clone()
     let output = try {
-        catalog_parameters(query, mut params, mut data)?
         // An untyped IS NULL cannot acquire its type retroactively
         // from a later reference to the same parameter.
         if data.unresolved is .Some((n, position)) {
