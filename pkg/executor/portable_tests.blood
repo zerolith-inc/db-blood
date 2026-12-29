@@ -42,6 +42,7 @@ test "portable SQL view survives release and removal of all source files" {
             let (access, cut) = e.history(9, view)?
             assert cut == version
             defer e.finish_history(access)?
+            diff_query(mut e, mut trial, 10, "DROP INDEX items_label; DELETE FROM items")?
             let _ = e.manage(90000, .Checkpoint)?
             assert (try e.history(90000, view)) is .Err(branches.Error.Invalid)
             let tx = e.begin_history(access, 90000)?
@@ -54,7 +55,7 @@ test "portable SQL view survives release and removal of all source files" {
             e.abort(tx)?
 
             let bytes = export_view(mut e, 90000, access)?
-            assert bytes == fixture("valid")?
+            assert bytes == portable_fixture("valid")?
             digest = std.crypto.sha256(bytes)
             e.check_history(access, 90000)?
             std.sys.Fs.write(path, bytes)?
@@ -68,16 +69,22 @@ test "portable SQL view survives release and removal of all source files" {
             defer branches.Database.close(move db)
             let damaged = artifact.clone()
             damaged[7] ^= 1
-            assert (try import_trusted(mut db, 1, artifact, [0; 32])) is .Err(catalog.Error.Corrupt)
-            assert (try import_trusted(mut db, 1, damaged, std.crypto.sha256(damaged))) is .Err(catalog.Error.Corrupt)
-            for fault in ["version", "oid", "alias", "column", "heap", "duplicate", "null", "trailing", "missing"] {
-                let invalid = fixture(fault)?
-                assert (try import_trusted(mut db, 1, invalid, std.crypto.sha256(invalid))) is .Err(catalog.Error.Corrupt)
+            assert try { let _ = import_trusted(mut db, 1, artifact, [0; 32])?; false } catch { catalog.Error.Corrupt => true, _ => ? }
+            assert try {
+                let _ = import_trusted(mut db, 1, damaged, std.crypto.sha256(damaged))?
+                false
+            } catch { catalog.Error.Corrupt => true, _ => ? }
+            for fault in ["version", "oid", "overflow", "alias", "column", "heap", "duplicate", "null", "trailing", "missing"] {
+                let invalid = portable_fixture(fault)?
+                assert try {
+                    let _ = import_trusted(mut db, 1, invalid, std.crypto.sha256(invalid))?
+                    false
+                } catch { catalog.Error.Corrupt => true, _ => ? }
                 assert db.version()? == 0
             }
             let _ = import_trusted(mut db, 1, artifact, digest)?
             assert db.version()? == 1
-            assert (try import_trusted(mut db, 2, artifact, digest)) is .Err(branches.Error.Invalid)
+            assert try { let _ = import_trusted(mut db, 2, artifact, digest)?; false } catch { branches.Error.Invalid => true, _ => ? }
         }
         {
             let db = branches.Database.open(dest, .Recover, .{ bytes: [3; 16] })?
@@ -106,14 +113,14 @@ test "portable SQL view survives release and removal of all source files" {
 
 // Independent ZPV1 fixture. Exact bytes also exclude non-SQL keys, private
 // history, other branches, raw postings, actor identities and receipts.
-priv fn fixture(fault: str) -> Vec<u8> fails { catalog.Error } {
+priv fn portable_fixture(fault: str) -> Vec<u8> fails { catalog.Error } {
     let table = catalog.Table { name: "items", indexes: [], columns: [
         .{ name: "id", kind: .Bigint, primary: true, required: true },
         .{ name: "label", kind: .TextC, required: true },
         .{ name: "child_only", kind: .TextC },
     ] }
     let out = std.bytes.of_str(if fault == "version" { "ZPV2" } else { "ZPV1" })
-    out.push_u64_be(if fault == "oid" { 2 } else { 4 })
+    out.push_u64_be(if fault == "oid" { 2 } else if fault == "overflow" { 4294967296u64 } else { 4 })
     out.push_u64_be(1)
     let schema = catalog.encode(table)?
     out.push_u64_be(schema.len())
@@ -159,10 +166,45 @@ test "portable SQL empty image consumes the staging database exactly once" {
         let (access, _) = e.history(1, .Branch { id: 0, at: .Head })?
         let bytes = export_view(mut e, 1, access)?
         e.finish_history(access)?
-        assert (try export_view(mut e, 1, access)) is .Err(branches.Error.Invalid)
+        assert try { let _ = export_view(mut e, 1, access)?; false } catch { branches.Error.Invalid => true, _ => ? }
         let db = branches.Database.open(dest, .Create, .{ bytes: [3; 16] })?
         defer branches.Database.close(move db)
         let _ = import_trusted(mut db, 1, bytes, std.crypto.sha256(bytes))?
-        assert (try import_trusted(mut db, 2, bytes, std.crypto.sha256(bytes))) is .Err(branches.Error.Invalid)
+        assert try { let _ = import_trusted(mut db, 2, bytes, std.crypto.sha256(bytes))?; false } catch { branches.Error.Invalid => true, _ => ? }
+    }
+}
+
+@tag("native")
+test "portable SQL rebuilds duplicate and NULL postings and preserves a generated primary name" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.create_dir("source")?
+        std.sys.Fs.create_dir("dest")?
+        let e = open_engine("source", .Create)?
+        defer transactions.Engine.close(move e)
+        let session = Session.new(0)
+        diff_query(mut e, mut session, 1, """
+            CREATE TABLE t_pkey(k text);
+            INSERT INTO t_pkey VALUES ('a'),('a'),(NULL);
+            ALTER TABLE t_pkey ADD v bigint;
+            CREATE INDEX ix ON t_pkey(k);
+            CREATE TABLE t(k text PRIMARY KEY);
+            INSERT INTO t VALUES ('saved')
+            """)?
+        let (access, _) = e.history(2, .Branch { id: 0, at: .Head })?
+        defer e.finish_history(access)?
+        let bytes = export_view(mut e, 2, access)?
+        let db = branches.Database.open("dest", .Create, .{ bytes: [3; 16] })?
+        defer branches.Database.close(move db)
+        let _ = import_trusted(mut db, 3, bytes, std.crypto.sha256(bytes))?
+        assert db.latest(0, catalog.primary_name("t")?)? == .Some(std.bytes.of_str("t_pkey1"))
+        let reader = db.acquire(4, .Branch { id: 0, at: .Head })?
+        defer db.finish(reader)?
+        let all = catalog.postings("t_pkey", "ix", .TextC)?
+        assert db.scan(reader, all.lower, all.upper)?.len() == 3
+        for i in 1u64..4 {
+            let value = if i == 3 { keys.Value.Null } else { keys.Value.Text("a") }
+            let heap = catalog.heap("t_pkey", i)?
+            assert db.get(reader, catalog.index("t_pkey", "ix", .TextC, value, i)?)? == .Some(heap.clone())
+        }
     }
 }
