@@ -656,7 +656,7 @@ if __name__ == "__main__":
         with server(remote, writable=True) as (port, _):
             quiescent_retry(remote, port)
         for case in ("retry", "manifest", "tokens", "scratch", "selector", "repeat"):
-            interrupted_carry(Path(tmp) / case, case)
+            interrupted_carry(Path(tmp) / "carry" / case, case)
         publish(Path(tmp) / "publish")
         for last in (4, 6):
             checkpoint_race(Path(tmp) / f"race-{last}", last)
