@@ -1,11 +1,22 @@
 #define _GNU_SOURCE
 #include <limits.h>
 #include <unistd.h>
+#include <sys/statvfs.h>
 #include <curl/curl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+// Query the filesystem of the already locked journal without opening a
+// path or spending another descriptor. Zero fragments signal an error.
+uint64_t zdb_s3_capacity(int32_t fd, uint64_t *blocks, uint64_t *files) {
+    struct statvfs sample;
+    if (fstatvfs(fd, &sample) != 0) return 0;
+    *blocks = sample.f_bavail;
+    *files = sample.f_favail;
+    return sample.f_frsize;
+}
 
 // Give the long-lived worker its own descriptor table before SQL listens.
 // Retain the writer's pinned directory descriptors at their original numbers.
