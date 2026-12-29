@@ -358,3 +358,146 @@ test "directory replay refuses managed WAL occupancy before due retirement" {
     assert restore_position([], [create.clone(), encode_edit(2, 1, duplicate)?])? == 2
     assert (try restore_position([], [create, encode_edit(2, 2, duplicate)?])) is .Err(Error.Corrupt)
 }
+
+// Change only the target of a failed request. The surrounding successes
+// and refusals must still have a single explanation in the old prefix.
+priv fn check_missing(c: Catalog, index: u64, target: u64) fails { Error } {
+    let blocks = encode_blocks(c)?
+    assert restore_position(blocks, [])? == c.version
+    let prefix: Vec<u8> = []
+    for i in 0..=index { put_receipt(mut prefix, c.receipts[i])? }
+    let pos = 28 + 8 * c.times.len() + 8 + prefix.len() - 17
+    assert std.bytes.load_u64_le(blocks[0], pos) == 9
+    blocks[0].put_u64_le(pos, target)
+    let bad = c.clone()
+    bad.receipts[index].action = .Release(target)
+    assert (try restore_position(blocks, [])) is .Err(Error.Corrupt)
+    assert (try encode_blocks(bad)) is .Err(Error.Invalid)
+}
+
+@tag("native")
+test "directory replay reserves a release before Missing across migration and restart" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let a = Actor { principal: "a" }
+        let y = Action.Pin { branch: 0, at: .Head, name: "y" }
+        {
+            let db = open_db(.Create)?
+            defer Database.close(move db)
+            assert db.request(1, a, "x", .Pin { branch: 0, at: .Head, name: "x" })?.outcome == .Pinned(0)
+            assert db.apply(1, .Pin { branch: 0, at: .Head, name: [121] })? == 2
+            assert db.request(1, a, "release", .Release(9))?.outcome == .Missing
+            assert db.request(1, a, "y", y)?.outcome == .Occupied
+            assert db.apply(1, .Release(1))? == 5
+            assert db.apply(1, .Release(2))? == 6
+            assert db.apply(1, .Checkpoint)? == 7
+            let old = decode_blocks(db.journal.blocks()?)?
+            old.anchor = .None
+            old.directory.truncate(0)
+            // Version 2 cannot both retire x before 3 and create y before 4.
+            check_missing(old, 1, 1)?
+            db.journal.rotate(encode_blocks(old)?)?
+        }
+        for i in [0u64, 1] {
+            std.sim.Disk.crash(0)
+            let db = open_db(.Recover)?
+            defer Database.close(move db)
+            assert db.request(90000 + i, a, "release", .Release(9))?.version == 3
+            assert db.request(90000 + i, a, "y", y)?.outcome == .Occupied
+            let conflict = try { let _ = db.request(90000 + i, a, "release", .Release(1))?
+                false } catch { Error.Conflict => true, _ => ? }
+            assert conflict
+            assert db.apply(90000 + i, .Checkpoint)? == 8 + i
+            check_missing(decode_blocks(db.journal.blocks()?)?, 1, 1)?
+        }
+    }
+}
+
+test "directory replay constrains an otherwise anonymous pin by a failed release" {
+    let c = initial()
+    publish(mut c, 1, 1, .Pin { source: 0, name: [120] })?
+    publish(mut c, 2, 1, .Managed(.{ actor: .{ principal: "a" }, request_id: "miss", version: 2,
+        action: .Release(9), outcome: .Missing }))?
+    publish(mut c, 3, 1, .Managed(.{ actor: .{ principal: "a" }, request_id: "busy", version: 3,
+        action: .Pin { branch: 0, at: .Head, name: "x" }, outcome: .Occupied }))?
+    publish(mut c, 4, 1, .Release(1))?
+    let old = decode_blocks(old_blocks(checkpoint(c, 1)?)?)?
+    check_missing(old, 0, 1)?
+    let (next, _) = replay(encode_blocks(old)?, [])?
+    check_missing(checkpoint(next, 90000)?, 0, 1)?
+}
+
+test "directory replay allows a replacement between two refusals of the same name" {
+    let c = initial()
+    let x = Action.Pin { branch: 0, at: .Head, name: "x" }
+    publish(mut c, 1, 1, .Managed(.{ actor: .{ principal: "a" }, request_id: "1", version: 1,
+        action: x.clone(), outcome: .Pinned(0) }))?
+    publish(mut c, 2, 1, .Managed(.{ actor: .{ principal: "a" }, request_id: "2", version: 2,
+        action: x.clone(), outcome: .Occupied }))?
+    publish(mut c, 3, 1, .Release(1))?
+    publish(mut c, 4, 1, .Managed(.{ actor: .{ principal: "a" }, request_id: "4", version: 4,
+        action: .Release(1), outcome: .Missing }))?
+    publish(mut c, 5, 1, .Pin { source: 0, name: [120] })?
+    publish(mut c, 6, 1, .Managed(.{ actor: .{ principal: "a" }, request_id: "6", version: 6,
+        action: x, outcome: .Occupied }))?
+    publish(mut c, 7, 1, .Release(5))?
+    let (next, _) = replay(old_blocks(checkpoint(c, 1)?)?, [])?
+    assert restore_position(encode_blocks(checkpoint(next, 90000)?)?, [])? == 9
+}
+
+@tag("native")
+test "directory replay requires a live source at a legacy raw pin even with an active reader" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let db = open_db(.Create)?
+        defer Database.close(move db)
+        assert db.apply(1, .Fork { branch: 0, at: .Head, name: [120] })? == 1
+        assert db.apply(1, .Write { branch: 1, changes: run_rows() })? == 2
+        let reader = db.acquire(1, .Branch { id: 1, at: .Head })?
+        assert db.apply(1, .Drop(1))? == 3
+        assert db.apply(1, .Pin { branch: 0, at: .Head, name: [112] })? == 4
+        assert db.apply(1, .Checkpoint)? == 5
+        assert db.cut(reader)? == 2
+        db.finish(reader)?
+        let blocks = old_blocks(decode_blocks(db.journal.blocks()?)?)?
+        assert restore_position(blocks, [])? == 5
+        let (old, _) = replay(blocks, [])?
+        let pos = blocks[0].len() - 16 * old.nodes.len() - 10
+        assert std.bytes.load_u64_le(blocks[0], pos) == 0
+        blocks[0].put_u64_le(pos, 2)
+        assert (try restore_position(blocks, [])) is .Err(Error.Corrupt)
+        // Ordinary catalogs can use position 5 for a drop. Migration
+        // retains the checkpoint boundary even on the encode path.
+        let migrated = checkpoint(old, 1)?
+        assert restore_position(encode_blocks(migrated)?, [])? == 6
+        migrated.pins[0].cut = 2
+        let .Some(base) = migrated.anchor else { fail Error.Invalid }
+        base.pins[0].cut = 2
+        migrated.anchor = .Some(move base)
+        assert (try encode_blocks(migrated)) is .Err(Error.Invalid)
+    }
+}
+
+test "directory replay permits a legacy pin followed by source retirement and restore" {
+    let c = initial()
+    publish(mut c, 1, 1, .Fork { source: 0, name: [120] })?
+    publish(mut c, 2, 1, .Write { branch: 1, changes: run_rows() })?
+    publish(mut c, 3, 1, .Pin { source: 2, name: [112] })?
+    publish(mut c, 4, 1, .Drop(1))?
+    let old = old_blocks(checkpoint(c, 1)?)?
+    let (next, _) = replay(old, [encode_edit(6, 90000, .Fork { source: 2, name: [121] })?])?
+    assert get(next, 6, [0]) == .Some([])
+    assert restore_position(encode_blocks(checkpoint(next, 90000)?)?, [])? == 7
+}
+
+test "directory replay checks the last receipt of an ordinary legacy catalog" {
+    let c = initial()
+    let x = Action.Pin { branch: 0, at: .Head, name: "x" }
+    publish(mut c, 1, 1, .Managed(.{ actor: .{ principal: "a" }, request_id: "1", version: 1,
+        action: x.clone(), outcome: .Pinned(0) }))?
+    publish(mut c, 2, 1, .Managed(.{ actor: .{ principal: "a" }, request_id: "2", version: 2,
+        action: x, outcome: .Occupied }))?
+    let old = decode_blocks(old_blocks(c)?)?
+    old.receipts[1].action = .Pin { branch: 0, at: .Head, name: "y" }
+    assert (try encode_blocks(old)) is .Err(Error.Invalid)
+}

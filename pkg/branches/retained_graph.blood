@@ -23,214 +23,203 @@ priv fn target_id(action: Action) -> u64 {
     }
 }
 
-// A pre-ZBD1 checkpoint lost the names of retired raw creations.
-// Match observable name transitions to distinct positions, without
-// guessing which of several unnamed IDs an Occupied result observed.
+// Pre-ZBD1 checkpoints lost retired raw names. A lifetime belongs to a
+// single immutable ID. Its retirement is either known (including survival
+// to the checkpoint) or needs a free position strictly inside the window.
+@derive(Copy)
+priv struct Lifetime { after: u64, before: u64, raw: bool = false }
+
 @derive(Copy, Eq)
-priv enum Event { Free, Fork, Drop, Pin, Release, Fixed }
+priv enum Event { Free, Fork, Pin, Fixed }
 
 @derive(Copy)
-priv struct Demand { kind: Event, after: u64, before: u64, span: u64 }
-
-@derive(Copy)
-priv struct Occupancy { pin: bool, last: u64, earliest: u64, first: Option<u64> = .None, before: u64 = 0 }
+priv struct Observation { at: u64, prior: u64, pin: bool, busy: bool }
 
 priv struct Legacy {
-    free: Vec<bool>, needed: Vec<u64>,
-    events: Vec<Event>, demands: Vec<Demand>,
-    peer: Vec<u64>, observed: Vec<u64>, names: Map<Vec<u8>, u64>, spans: Vec<Occupancy>,
+    life: Vec<Lifetime>, events: Vec<Event>,
+    names: Map<Vec<u8>, u64>, observations: Vec<Observation>,
+    missing_pin: Vec<u64>, missing_branch: Vec<u64>,
 }
 
-// Keep the two namespaces separate even for arbitrary binary KV names.
-priv fn shared_key(name: Vec<u8>, pin: bool) -> Vec<u8> {
+priv fn observe_name(mut slots: Legacy, name: Vec<u8>, pin: bool, at: u64, busy: bool) {
     let key = name.clone()
     key.push(if pin { 1 } else { 0 })
-    key
-}
-
-// A span starts at a creation or the first observation of an unknown
-// name. It ends before the next creation or at the checkpoint boundary.
-priv fn observe_name(mut slots: Legacy, name: Vec<u8>, pin: bool, version: u64, busy: bool) {
-    let key = shared_key(name, pin)
     let prior = slots.names.get_cloned(key) ?? 0
-    slots.observed[version] = slots.spans.len()
-    if prior != 0 && slots.spans[prior].last != 0 {
-        if busy {
-            slots.observed[version] = prior
-            slots.spans[prior].last = version
-            return
-        }
-        slots.spans[prior].before = version
-    }
-    let earliest = if busy { slots.spans[prior].earliest } else { version }
-    slots.names.insert(move key, slots.spans.len())
-    slots.spans.push(.{ pin, last: version, earliest, first: if busy { .Some(version) } else { .None } })
+    slots.names.insert(move key, at)
+    slots.observations.push(.{ at, prior, pin, busy })
 }
 
-priv fn retire_name(mut slots: Legacy, root: Root, pin: bool, version: u64) {
-    if root.name.is_empty() {
-        slots.events[version] = if pin { .Release } else { .Drop }
-        slots.peer[version] = root.id
-        slots.peer[root.id] = version
-    } else if (pin && root.scope == 0) || (!pin && root.parent_id.is_none()) {
-        let key = shared_key(root.name, pin)
-        if slots.names.get_cloned(key) is .Some(i) {
-            slots.spans[i].last = 0
-            slots.spans[i].earliest = version
-        }
-    }
+// A Missing decision may be the only reference to a discarded raw ID.
+// If that position later explains occupancy, it must have retired in time.
+priv fn missing_id(mut slots: Legacy, id: u64, pin: bool, at: u64) {
+    if id >= at || slots.events[id] != .Free { return }
+    if pin {
+        if slots.missing_pin[id] == 0 { slots.missing_pin[id] = at }
+    } else if slots.missing_branch[id] == 0 { slots.missing_branch[id] = at }
 }
 
-// If a retained retirement names an otherwise anonymous creation,
-// both endpoints belong to one identity. A replacement between two
-// observations needs an intervening release followed by a creation.
-priv fn candidate(slots: Legacy, job: Demand, id: u64) -> bool {
-    if slots.events[id] == .Free { return true }
-    if slots.events[id] != job.kind { return false }
-    let other = slots.peer[id]
-    let span = slots.spans[job.span]
-    if job.kind == .Fork || job.kind == .Pin {
-        if other == 0 { return true }
-        if other <= job.before || other >= span.before { return false }
-        if other > span.last { return true }
-        for j in (other + 1)..=span.last {
-            if slots.observed[j] == job.span { return false }
-            if slots.events[j] == .Free || slots.events[j] == job.kind { return true }
-        }
-    } else {
-        if other <= span.earliest || other >= span.last { return false }
-        if span.first is .Some(first) && other < first { return true }
-        let j = other
-        while j > span.earliest + 1 {
-            j -= 1
-            if slots.observed[j] == job.span { return false }
-            if slots.events[j] == .Free || slots.events[j] == job.kind { return true }
-        }
-    }
-    false
-}
-
-// If a single raw ID can explain an observation, its paired creation
-// and retirement are both spoken for. Any earlier or later observations
-// outside that lifetime require their own transitions.
-priv fn sole_position(slots: Legacy, job: Demand) -> u64 {
-    let only = 0u64
-    for id in (job.after + 1)..job.before {
-        if !candidate(slots, job, id) { continue }
-        if only != 0 { return 0 }
-        only = id
-    }
-    only
-}
-
-priv fn obligations(mut slots: Legacy, i: u64) {
-    while slots.spans[i].last != 0 {
-        let span = slots.spans[i]
-        let start = Demand { kind: if span.pin { .Pin } else { .Fork },
-            after: span.earliest, before: span.first ?? 0, span: i }
-        let end = Demand { kind: if span.pin { .Release } else { .Drop },
-            after: span.last, before: span.before, span: i }
-        let id = if span.first.is_some() { sole_position(slots, start) } else { 0 }
-        if slots.peer[id] != 0 {
-            let until = slots.peer[id]
-            slots.events[id] = .Fixed
-            slots.events[until] = .Fixed
-            if until > span.last { return }
-            let next = until + 1
-            while slots.observed[next] != i { next += 1 }
-            slots.spans[i].earliest = until
-            slots.spans[i].first = .Some(next)
-            continue
-        }
-        let until = sole_position(slots, end)
-        if slots.peer[until] != 0 {
-            let born = slots.peer[until]
-            slots.events[born] = .Fixed
-            slots.events[until] = .Fixed
-            if span.first is .Some(first) && born < first { return }
-            let prev = born - 1
-            while slots.observed[prev] != i { prev -= 1 }
-            slots.spans[i].before = born
-            slots.spans[i].last = prev
-            continue
-        }
-        if span.first.is_some() { slots.demands.push(start) }
-        slots.demands.push(end)
-        return
-    }
-}
-
-// Find an augmenting path only when an earlier assignment blocks the
-// current interval. The same position can never pay both endpoints.
-priv fn feasible(mut slots: Legacy, base: Directory) -> bool {
-    for root in base.live {
-        if root.parent_id.is_none() && slots.names.get_cloned(shared_key(root.name, false)) is .Some(i) { slots.spans[i].last = 0 }
-    }
-    for pin in base.pins {
-        if pin.scope == 0 && slots.names.get_cloned(shared_key(pin.name, true)) is .Some(i) { slots.spans[i].last = 0 }
-    }
-    for i in 1..slots.spans.len() {
-        if slots.spans[i].last == 0 { continue }
-        if slots.spans[i].before == 0 { slots.spans[i].before = base.version + 1 }
-        obligations(mut slots, i)
-    }
-    // A position required for a creation cannot double as a
-    // retirement in the middle of another name's lifetime.
-    for job in slots.demands {
-        if job.kind != .Pin && job.kind != .Fork { continue }
-        let only = sole_position(slots, job)
-        if only != 0 && slots.events[only] == .Free { slots.events[only] = job.kind }
-    }
-    if slots.demands.is_empty() { return true }
-    let owner = Vec.filled(slots.events.len(), 0u64)
-    let seen = owner.clone()
-    let via = owner.clone()
-    for i in 0..slots.demands.len() {
-        let search = i + 1
-        let queue: Vec<u64> = [0]
-        let j = 0u64
-        let matched = false
-        while j < queue.len() && !matched {
-            let prev = queue[j]
-            j += 1
-            let job = slots.demands[if prev == 0 { i } else { owner[prev] - 1 }]
-            for id in (job.after + 1)..job.before {
-                if seen[id] == search || !candidate(slots, job, id) { continue }
-                seen[id] = search
-                via[id] = prev
-                if owner[id] != 0 { queue.push(id); continue }
-                let at = id
-                while via[at] != 0 {
-                    owner[at] = owner[via[at]]
-                    at = via[at]
-                }
-                owner[at] = search
-                matched = true
-                break
-            }
-        }
-        if !matched { return false }
-    }
-    true
-}
-
-// Immutable IDs additionally constrain when a raw retirement is possible.
-// In deadline order take the earliest position after the last required use.
-priv fn reserve(mut slots: Legacy, after: u64) -> bool {
-    for id in (after + 1)..slots.free.len() {
-        if slots.free[id] {
-            slots.free[id] = false
-            return true
-        }
-    }
-    false
-}
-
-priv fn retire(mut slots: Legacy, mut roots: Vec<Root>, id: u64) -> bool {
+priv fn retire(mut slots: Legacy, mut roots: Vec<Root>, id: u64, before: u64) -> bool {
     let .Ok(i) = try find_root(roots, id) else { return false }
-    if roots[i].protected || !reserve(mut slots, slots.needed[id]) { return false }
+    if roots[i].protected || slots.life[id].after >= before { return false }
+    slots.life[id].before = before
+    slots.life[id].raw = true
     roots.retain { root => root.id != id }
     true
+}
+
+// In deadline order, take the earliest available position in each
+// interval. An exchange with any later feasible assignment preserves
+// every remaining deadline. Skip consumed positions by path compression.
+priv fn scheduled(slots: Legacy, births: Vec<Lifetime>, taken: Vec<bool>) -> bool {
+    let jobs = births.clone()
+    let next = Vec.filled(slots.events.len() + 1, slots.events.len())
+    let id = slots.events.len()
+    while id > 0 {
+        id -= 1
+        if slots.life[id].raw { jobs.push(slots.life[id]) }
+        next[id] = if slots.events[id] == .Free && !taken[id] { id } else { next[id + 1] }
+    }
+    jobs.sort_by { a, b => a.before.cmp(b.before) }
+    for job in jobs {
+        let at = job.after + 1
+        while next[at] != at {
+            next[at] = next[next[at]]
+            at = next[at]
+        }
+        if at >= job.before { return false }
+        next[at] = next[at + 1]
+    }
+    true
+}
+
+// Only positions mentioned by a failed request distinguish otherwise
+// interchangeable raw creations. Keep a single interval between them.
+@derive(Copy)
+priv enum Origin { Known(u64), Window(u64, u64) }
+
+priv fn origins(slots: Legacy) -> Vec<Origin> {
+    let options: Vec<Origin> = []
+    let first = 0u64
+    for id in 1..slots.events.len() {
+        if slots.events[id] == .Fixed { continue }
+        if slots.events[id] != .Free { options.push(.Known(id)); continue }
+        if slots.missing_pin[id] == 0 && slots.missing_branch[id] == 0 {
+            if first == 0 { first = id }
+        } else {
+            if first != 0 { options.push(.Window(first - 1, id)); first = 0 }
+            options.push(.Known(id))
+        }
+    }
+    if first != 0 { options.push(.Window(first - 1, slots.events.len())) }
+    options
+}
+
+@derive(Copy)
+priv struct Choice {
+    cursor: u64 = 0, id: u64 = 0, births: u64 = 0,
+    original: Lifetime = .{ after: 0, before: 0 }, previous: Lifetime = .{ after: 0, before: 0 },
+    birth: Lifetime = .{ after: 0, before: 0 },
+}
+
+// Prefer extending an existing lifetime. A replacement can also be a
+// retained anonymous ID, whose creation and retirement stay paired.
+priv fn choose(slots: Legacy, row: Observation, prior: u64, taken: Vec<bool>,
+    options: Vec<Origin>, mut choice: Choice) -> u64 {
+    if !row.busy {
+        if choice.cursor != 0 { return 0 }
+        choice.cursor = 1
+        return row.at
+    }
+    if choice.cursor == 0 {
+        choice.cursor = 1
+        if prior != 0 && slots.life[prior].before > row.at { return prior }
+    }
+    let old = slots.life[prior]
+    let after = if prior == 0 { 0 } else if old.raw { old.after } else { old.before }
+    if after >= row.at { return 0 }
+    while choice.cursor <= options.len() {
+        let option = options[choice.cursor - 1]
+        choice.cursor += 1
+        match option {
+            .Window(start, end) => {
+                // Two unconstrained successive occupants can be merged.
+                if prior != 0 && old.raw && old.before == slots.life.len() { continue }
+                let lo = if after > start { after } else { start }
+                let hi = if row.at < end { row.at } else { end }
+                if lo + 1 >= hi { continue }
+                choice.birth = .{ after: lo, before: hi }
+                return row.at
+            },
+            .Known(id) => {
+                if id <= after || id >= row.at || taken[id] { continue }
+                let event = slots.events[id]
+                if event == .Free {
+                    let until = if row.pin { slots.missing_pin[id] } else { slots.missing_branch[id] }
+                    if until == 0 || until > row.at { return id }
+                } else if event == (if row.pin { Event.Pin } else { Event.Fork }) && slots.life[id].before > row.at {
+                    return id
+                }
+            },
+        }
+    }
+    0
+}
+
+// Search only the lost bindings, never the permutations of raw
+// retirements. The stack is explicit because a checkpoint can contain
+// thousands of observations. No inferred name is written to the catalog.
+priv fn feasible(mut slots: Legacy) -> bool {
+    let options = origins(slots)
+    let taken = Vec.filled(slots.events.len(), false)
+    let owner = Vec.filled(slots.events.len(), 0u64)
+    let stack = Vec.filled(slots.observations.len(), Choice {})
+    let births: Vec<Lifetime> = []
+    let i = 0u64
+    loop {
+        if i == stack.len() {
+            if scheduled(slots, births, taken) { return true }
+        } else {
+            let row = slots.observations[i]
+            let prior = owner[row.prior]
+            let id = choose(slots, row, prior, taken, options, mut stack[i])
+            if id != 0 {
+                let birth = row.busy && id == row.at
+                let old = slots.life[prior]
+                let before = if birth { stack[i].birth.before } else { id }
+                if prior != 0 && prior != id &&
+                    (if old.raw { old.after + 1 >= before } else { old.before >= before }) { continue }
+                stack[i].id = id
+                stack[i].births = births.len()
+                stack[i].previous = old
+                stack[i].original = slots.life[id]
+                if prior != 0 && prior != id && old.raw && before < old.before { slots.life[prior].before = before }
+                if birth {
+                    // The preceding retirement has no later deadline
+                    // or lower bound. Swap the two if assigned in reverse.
+                    births.push(stack[i].birth)
+                    slots.life[id].raw = true
+                } else if slots.events[id] == .Free && prior != id {
+                    slots.life[id].raw = true
+                    let until = if row.pin { slots.missing_pin[id] } else { slots.missing_branch[id] }
+                    if until != 0 { slots.life[id].before = until }
+                }
+                if slots.life[id].after < row.at { slots.life[id].after = row.at }
+                owner[row.at] = id
+                taken[id] = true
+                i += 1
+                continue
+            }
+            stack[i] = .{}
+        }
+        if i == 0 { return false }
+        i -= 1
+        let prior = owner[slots.observations[i].prior]
+        let last = stack[i]
+        slots.life[last.id] = last.original
+        slots.life[prior] = last.previous
+        if prior != last.id { taken[last.id] = false }
+        births.truncate(last.births)
+    }
 }
 
 priv fn legacy_name(mut slots: Legacy, mut roots: Vec<Root>, version: u64, name: Vec<u8>,
@@ -243,8 +232,8 @@ priv fn legacy_name(mut slots: Legacy, mut roots: Vec<Root>, version: u64, name:
         if scope is .Some(s) {
             if root.scope != s { continue }
         } else if root.parent_id != parent { continue }
-        if !busy { return retire(mut slots, mut roots, root.id) }
-        if !shared && slots.needed[root.id] < version { slots.needed[root.id] = version }
+        if !busy { return retire(mut slots, mut roots, root.id, version) }
+        if !shared && slots.life[root.id].after < version { slots.life[root.id].after = version }
         return true
     }
     !busy || shared
@@ -253,7 +242,7 @@ priv fn legacy_name(mut slots: Legacy, mut roots: Vec<Root>, version: u64, name:
 priv fn legacy_decision(mut p: Catalog, mut slots: Legacy, r: Receipt, now: u64, selection: Selection) -> bool {
     if r.action is .Fork { .. } || r.action is .Restore { .. } || r.action is .Template { .. } {
         for root in p.live.clone() {
-            if expired(root, now) && !retire(mut slots, mut p.live, root.id) { return false }
+            if expired(root, now) && !retire(mut slots, mut p.live, root.id, r.version) { return false }
         }
     }
     let id = target_id(r.action)
@@ -261,22 +250,27 @@ priv fn legacy_decision(mut p: Catalog, mut slots: Legacy, r: Receipt, now: u64,
         let pin = r.outcome == .Released
         let roots = if pin { p.pins } else { p.live }
         let .Ok(i) = try find_root(roots, id) else { return false }
-        retire_name(mut slots, roots[i], pin, r.version)
+        slots.life[roots[i].id].before = r.version
     }
     if r.outcome == .Missing {
-        if (try recorded_decision(p, now, r, selection)) == .Ok(.Missing) { return true }
-        if r.parent_id is .Some(parent) && retire(mut slots, mut p.live, parent) { return true }
-        if r.action is .Restore { .. } || r.action is .Release(_) {
-            return retire(mut slots, mut p.pins, id)
+        if (try recorded_decision(p, now, r, selection)) == .Ok(.Missing) {
+            if r.parent_id.is_none() {
+                missing_id(mut slots, id, r.action is .Restore { .. } || r.action is .Release(_), r.version)
+            }
+            return true
         }
-        return retire(mut slots, mut p.live, id)
+        if r.parent_id is .Some(parent) && retire(mut slots, mut p.live, parent, r.version) { return true }
+        if r.action is .Restore { .. } || r.action is .Release(_) {
+            return retire(mut slots, mut p.pins, id, r.version)
+        }
+        return retire(mut slots, mut p.live, id, r.version)
     }
     // A customer snapshot can recreate a root after the last branch
     // in its scope retires.
     if r.action is .Restore { .. } && r.parent_id.is_none() &&
         (try find_root(p.pins, id)) is .Ok(i) && p.pins[i].scope != 0 {
         for root in p.live.clone() {
-            if root.scope == p.pins[i].scope && !retire(mut slots, mut p.live, root.id) { return false }
+            if root.scope == p.pins[i].scope && !retire(mut slots, mut p.live, root.id, r.version) { return false }
         }
     }
     let busy = r.outcome == .Occupied
@@ -319,7 +313,10 @@ priv fn matches_directory(roots: Vec<Root>, saved: Vec<Root>, mut slots: Legacy)
         if (try find_root(saved, root.id)) is .Ok(i) {
             if root != saved[i] { return false }
             count += 1
-        } else if root.protected || !reserve(mut slots, slots.needed[root.id]) { return false }
+        } else {
+            if root.protected { return false }
+            slots.life[root.id].raw = true
+        }
     }
     count == saved.len()
 }
@@ -405,11 +402,12 @@ priv fn valid_history(c: Catalog, recovery: bool) -> bool {
     // or receipts. The checkpoint's later retention floor does not apply.
     let next = Vec.filled(facts.len(), facts.len())
     let p = initial()
+    let limit = base.version + 1
     let slots = Legacy {
-        free: Vec.filled(base.version + 1, false), needed,
-        events: Vec.filled(base.version + 1, Event.Fixed), demands: [],
-        observed: Vec.filled(base.version + 1, 0u64), peer: Vec.filled(base.version + 1, 0u64),
-        names: Map.new(), spans: [.{ pin: false, last: 0, earliest: 0 }] }
+        life: Vec.filled(limit, Lifetime { after: 0, before: limit }),
+        events: Vec.filled(limit, Event.Fixed), names: Map.new(), observations: [],
+        missing_pin: Vec.filled(limit, 0u64), missing_branch: Vec.filled(limit, 0u64) }
+    for id in 0..limit { slots.life[id].after = needed[id] }
     let j = 0u64
     let k = 0u64
     for id in 1..facts.len() {
@@ -419,15 +417,12 @@ priv fn valid_history(c: Catalog, recovery: bool) -> bool {
             if !reconcile(mut p, r, now, mut slots, next, id <= base.version) { return false }
             if (try publish_validated(mut p, id, now, .Managed(r.clone()))) is .Err(_) { return false }
             j += 1
-            continue
-        }
-        if k < c.directory.len() && c.directory[k].version == id {
+        } else if k < c.directory.len() && c.directory[k].version == id {
             if (try replay_directory(mut p, c.directory[k], now, next)) is .Err(_) { return false }
             k += 1
         } else {
             match facts[id] {
                 .Unknown => if id < base.version || (id == base.version && !checkpoint) {
-                    slots.free[id] = true
                     slots.events[id] = .Free
                 },
                 .Cut(branch) => {
@@ -446,8 +441,13 @@ priv fn valid_history(c: Catalog, recovery: bool) -> bool {
                     if id > base.version { return false }
                     // A raw pin can survive solely as a restore source.
                     if facts[cut] is .Cut(branch) {
-                        if (try scope_of(c.receipts, branch)) != .Ok(0) { return false }
-                    } else if facts[cut] != .Unknown { return false }
+                        if (try scope_of(c.receipts, branch)) != .Ok(0) ||
+                            (try check_source(p, branch, cut, now, .Some(next[cut]))) is .Err(_) { return false }
+                        if slots.life[branch].after < id { slots.life[branch].after = id }
+                    } else if facts[cut] == .Unknown {
+                        // A collected cut with no surviving owner is still a write.
+                        slots.events[cut] = .Fixed
+                    } else { return false }
                     if !legacy_root(mut slots, mut p.pins, base.pins, id, cut, true) { return false }
                 },
                 .UnknownPin => {
@@ -459,13 +459,15 @@ priv fn valid_history(c: Catalog, recovery: bool) -> bool {
             }
         }
         if id == base.version {
-            if !feasible(mut slots, base) || !matches_directory(p.live, base.live, mut slots) ||
-                !matches_directory(p.pins, base.pins, mut slots) { return false }
+            if !matches_directory(p.live, base.live, mut slots) || !matches_directory(p.pins, base.pins, mut slots) ||
+                !feasible(mut slots) { return false }
             p.live = base.live.clone()
             p.pins = base.pins.clone()
         }
-        p.times.push(now)
-        p.version = id
+        if p.version != id {
+            p.times.push(now)
+            p.version = id
+        }
     }
     if p.live != c.live || p.pins != c.pins { return false }
     // Each live path must match the witnessed timeline from the head back
