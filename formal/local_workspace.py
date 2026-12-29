@@ -770,6 +770,19 @@ def scoped_access(executable, root):
             result = conn.pgconn.exec_(b"INSERT INTO items VALUES (4,'blocked') RETURNING id")
             check(result.error_field(psycopg.pq.DiagnosticField.SQLSTATE), b"42501")
             check(result.ntuples, 0)
+            with conn.cursor() as cursor:
+                try:
+                    cursor.execute("INSERT INTO items VALUES (5,'prepared') RETURNING id", prepare=True)
+                except psycopg.errors.InsufficientPrivilege:
+                    pass
+                else:
+                    raise AssertionError("prepared INSERT returned a restricted column")
+            conn.execute("BEGIN")
+            conn.execute("SAVEPOINT sp")
+            for code in (b"42501", b"25P02"):
+                check(conn.pgconn.exec_(query.encode()).error_field(psycopg.pq.DiagnosticField.SQLSTATE), code)
+            conn.execute("ROLLBACK TO sp")
+            check(conn.execute("COMMIT").statusmessage, "COMMIT")
         sql(port, "A/staging", query, "1|private\n2|keep\n3|loaded\n")
         saved = cli("access", "grant", "--snapshot", str(pin["id"]), "--principal", "viewer",
                     "--sql-role", "reader", "--rights", "read")
