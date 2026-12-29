@@ -527,15 +527,30 @@ def invalid_command(root, command):
                 node.kill()
 
 
-def decision_io(stack, root, traffic, publish):
+def decision_io(stack, root, traffic, publish, cleanup=False):
     one, _, three = start_at_a(stack, root, traffic)
     vote = three.send("follow " + one.send("propose 1 B"))
     command = "publish " + vote if publish else "fresh"
     request = one.send(three.send(one.send(command)))
     require(request.split()[0], "decide")
-    require(wal(three.send(request)), ["A", "B"] if publish else ["A"])
+    channel, = root.glob("decision-*")
+    reply = three.send(request)
+    require(wal(reply), ["A", "B"] if publish else ["A"])
     require(three.send("publication"), "2" if publish else "1")
-    require(one.send("io-loss"), "unknown" if publish else "unavailable")
+    expected = "unknown" if publish else "unavailable"
+    if cleanup:
+        # After the peer consumes the request, block removal with a nonempty directory.
+        # A mismatched reply must still fence the publication.
+        wrong = dict(json.loads(reply), id=2)
+        channel.mkdir()
+        (channel / "busy").touch()
+        try:
+            require(one.send(json.dumps(wrong)), expected)
+        finally:
+            (channel / "busy").unlink()
+            channel.rmdir()
+    else:
+        require(one.send("io-loss"), expected)
     if publish:
         denied(one.serve("fresh", three)[0])
         one = restart(stack, root, one, traffic)
@@ -659,6 +674,11 @@ if __name__ == "__main__":
             traffic[key] = []
             with tempfile.TemporaryDirectory() as root, ExitStack() as stack:
                 decision_io(stack, Path(root) / key, traffic[key], publish)
+            key += "-cleanup-mismatch"
+            active = dict(schedule=key)
+            traffic[key] = []
+            with tempfile.TemporaryDirectory() as root, ExitStack() as stack:
+                decision_io(stack, Path(root) / key, traffic[key], publish, cleanup=True)
         active = dict(schedule="check")
         check(runs)
     except Exception as error:
