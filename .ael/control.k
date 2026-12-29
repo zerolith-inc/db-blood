@@ -209,6 +209,7 @@ ael.Operation(ref.component("control"), "access") {
 ael.Operation(ref.component("control"), "request") {
     title = "Management request and response"
     statement = "Expose versioned JSON operations under /v1 with explicit database scope and stable results for automation."
+    description = "GET /v1/requests/{id} returns the operator's import outcomes as well as database creation outcomes."
     interface = ref.interface("branch_api")
     pre = [
         "Use POST /v1/databases for creation, POST /v1/imports for independent import and GET /v1/requests/{id} for the operator's database creation outcomes. Database-relative paths use /v1/databases/{database} with DatabaseId and immutable resource IDs.",
@@ -243,6 +244,7 @@ ael.Operation(ref.component("control"), "request") {
 ael.Operation(ref.component("control"), "command") {
     title = "Operate from the CLI"
     statement = "Map CLI operations to the management API with named targets or IDs, an explicit context and reusable request IDs."
+    description = "Use request show REQUEST_ID to query the current database first. On a missing outcome (404), look up the operator outcome at GET /v1/requests/{id}. Keep recorded database decisions, including terminal rejections. Accept --operator only on request show to query the operator directly, even when both scopes have the same ID."
     interface = ref.interface("cli")
     post = [
         "Support start for local bootstrap, database create NAME, request show REQUEST_ID, branch ttl NAME --seconds SECONDS or --clear, and branch view NAME --at CUT for a read-only target.",

@@ -1,0 +1,180 @@
+namespace zerolith
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ReviewInput { request_id: str, source_branch_id: u64, target_branch_id: u64, checks: Vec<str> = [] }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ApprovalInput { request_id: str, source_version: u64, target_version: u64, allow_identity_advance: bool = false }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct CloseInput { request_id: str }
+
+priv fn work_intent(path: str, req: httpwire.Request) -> str {
+    let body = req.body.clone()
+    if path == "/reviews" && (try std.json.decode<ReviewInput>(body)) is .Ok(input) {
+        body = std.json.encode(input)
+    } else if path == "/masked-branches" && (try std.json.decode<MaskInput>(body)) is .Ok(input) {
+        body = std.json.encode(input)
+    } else if path.starts_with("/budgets/") && (try control.budget_input("", body)) is .Ok(input) {
+        body = std.json.encode(input)
+    } else if req.method == "DELETE" && (try std.json.decode<CloseInput>(body)) is .Ok(input) {
+        body = std.json.encode(input)
+    } else if path.ends_with("/approve") && (try std.json.decode<ApprovalInput>(body)) is .Ok(a) {
+        body = std.json.encode(a)
+    }
+    std.enc.hex_str(std.crypto.sha256(std.bytes.of_str("${req.method}\0$path\0$body")))
+}
+
+priv fn stage(mut e: transactions.Engine, now: u64, w: branches.WorkDecision)
+    -> executor.Proposal needs { std.sys.Fs, commit.Events, executor.Pglz, parser.PgQuery } fails { branches.Error } {
+    let checks: Vec<Option<parser.Check>> = []
+    for sql in w.checks { checks.push(parser.review_check(sql)) }
+    let proposal = try {
+        e.with_comparison(now, .Branch { id: w.source, at: .Head }, .Branch { id: w.target, at: .Head },
+            { db, readers => executor.stage_review(db, readers, checks)? }, true)?
+    } catch {
+        catalog.Error.Invalid => fail branches.Error.Invalid,
+        catalog.Error.Corrupt => fail branches.Error.Corrupt, _ => ?
+    }
+    proposal.validate()
+    proposal
+}
+
+priv fn report(w: branches.WorkDecision, p: executor.Proposal, id: str, version: u64) -> str {
+    let out = std.json.Writer.new()
+    out.begin_object()
+    out.field_str("request_id", id)
+    out.field_str("status", p.status)
+    out.field_u64("review_id", version)
+    out.field_u64("version", version)
+    out.field_u64("source_branch_id", w.source)
+    out.field_u64("target_branch_id", w.target)
+    out.field_u64("source_version", w.source_version)
+    out.field_u64("target_version", w.target_version)
+    out.field_u64("base", p.base)
+    out.field_u64("expires_at", w.deadline)
+    out.field_u64("rows", p.cost.rows)
+    out.field_u64("write_bytes", p.cost.write_bytes)
+    out.field("effects", p.effects)
+    out.field("counts", p.counts)
+    out.field("locks", p.locks)
+    out.field("checks", p.checks)
+    out.field("warnings", p.warnings)
+    out.field("schema", p.schema)
+    out.field("conflicts", p.conflicts)
+    out.field("identity_advances", p.advances)
+    out.field_str("state", "open")
+    out.end_object()
+    std.json.Writer.finish(move out)
+}
+
+// Everything except the lifecycle state stays as it was when reviewed.
+priv fn report_at(frozen: str, state: str) -> str fails { branches.Error } {
+    if state == "open" { return frozen.clone() }
+    let .Ok(.Object { keys, values }) = try std.json.Value.parse(frozen) else { fail .Corrupt }
+    let out = std.json.Writer.new()
+    out.begin_object()
+    for i in 0..keys.len() {
+        if keys[i] == "state" { out.field_str("state", state) } else { out.field(keys[i], values[i]) }
+    }
+    out.end_object()
+    std.json.Writer.finish(move out)
+}
+
+priv fn refused_work(mut e: transactions.Engine, now: u64, actor: branches.Actor, id: str, intent: str, code: str)
+    -> control.Response needs { std.sys.Fs, commit.Events } fails { branches.Error, commit.Error, std.sys.IoError } {
+    let status: u16 = if code == "expired" { 410 } else { 409 }
+    let reply = control.failure(status, code, .Some(id.clone()), "new_request_id")
+    let _ = e.record_work(now, actor, id, .{ kind: "refused", intent: intent.clone(), status, response: reply.body.clone() })?
+    reply
+}
+
+priv fn required_checks() -> Vec<str> needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("ZEROLITH_REQUIRED_CHECK") is .Some(check) { return [check] }
+    []
+}
+
+priv fn review_reply(mut e: transactions.Engine, now: u64, actor: branches.Actor, id: str, intent: str,
+    path: str, req: httpwire.Request) -> control.Response needs { std.sys.Fs, commit.Events, std.sys.Env, executor.Pglz, parser.PgQuery, std.sys.Clock }
+    fails { branches.Error, commit.Error, std.sys.IoError } {
+    let roots = e.roots(now, false)?
+    let policy = control.policy_version(e, actor.principal)
+    if path == "/reviews" && req.method == "POST" {
+        let .Ok(input) = try std.json.decode<ReviewInput>(req.body) else { return invalid_request() }
+        let .Some((source, target)) = control.endpoints(roots, input.source_branch_id, input.target_branch_id)
+            else { return refused_work(mut e, now, actor, id, intent, "conflict")? }
+        if e.masked(source.id) || e.masked(target.id) { return refused_work(mut e, now, actor, id, intent, "conflict")? }
+        let deadline = now + branches.HISTORY_SECONDS
+        for end in [source.expires_at, target.expires_at] {
+            if end is .Some(t) && t < deadline { deadline = t }
+        }
+        let checks = required_checks()
+        let required = std.json.encode(checks)
+        for sql in input.checks { checks.push(sql.clone()) }
+        let w = branches.WorkDecision { kind: "preview", source: source.id, target: target.id, deadline,
+            source_version: source.cut, target_version: target.cut, status: 201, checks, policy, intent: intent.clone(), name: required }
+        let p = stage(mut e, now, w)?
+        w.base = p.base
+        w.rows = p.cost.rows
+        w.write_bytes = p.cost.write_bytes
+        w.response = report(w, p, id, e.version()? + 1)
+        if w.response.len() > httpwire.RESPONSE_LIMIT { return control.failure(413, "too_large", .Some(id.clone()), "fix_request") }
+        let publish = wall_seconds()
+        if publish >= deadline { return refused_work(mut e, publish, actor, id, intent, "expired")? }
+        let _ = e.record_work(publish, actor, id, w)?
+        return .{ status: 201, body: w.response }
+    }
+    let .Ok(suffix) = try path.strip_prefix("/reviews/") else { return missing_resource(.Some(id.clone())) }
+    let parts = suffix.split("/")
+    let close = parts.len() == 1 && req.method == "DELETE"
+    if !close && !(parts.len() == 2 && parts[1] == "approve" && req.method == "POST") { return invalid_request() }
+    let .Some(review) = route_id(parts[0]) else { return invalid_request() }
+    let .Some(original) = e.decision(review) else { return missing_resource(.Some(id.clone())) }
+    if original.kind != "preview" || original.status != 201 { return missing_resource(.Some(id.clone())) }
+    if !e.review_open(review, now) {
+        return refused_work(mut e, now, actor, id, intent, if e.reached(original.deadline, now) { "expired" } else { "conflict" })?
+    }
+    let version = e.version()? + 1
+    let out = std.json.Writer.new()
+    out.begin_object()
+    out.field_u64("review_id", review)
+    out.field_u64("version", version)
+    out.field_str("request_id", id)
+    out.field_str("status", if close { "closed" } else { "approved" })
+    out.end_object()
+    let w = branches.WorkDecision { kind: if close { "close" } else { "approve" },
+        intent: intent.clone(), response: std.json.Writer.finish(move out), review }
+    if close {
+        if (try std.json.decode<CloseInput>(req.body)) is .Err(_) { return invalid_request() }
+        let _ = e.record_work(now, actor, id, w)?
+    } else {
+        let .Ok(input) = try std.json.decode<ApprovalInput>(req.body) else { return invalid_request() }
+        let .Some((a, b)) = control.endpoints(roots, original.source, original.target)
+            else { return refused_work(mut e, now, actor, id, intent, "stale_review")? }
+        if a.cut != original.source_version || b.cut != original.target_version ||
+            input.source_version != a.cut || input.target_version != b.cut || policy != original.policy ||
+            original.name != std.json.encode(required_checks()) || e.masked(a.id) || e.masked(b.id) {
+            return refused_work(mut e, now, actor, id, intent, "stale_review")?
+        }
+        let p = stage(mut e, now, original)?
+        if p.status != "ready" || original.response != report(original, p, control.supplied_id(original.response) ?? fail branches.Error.Corrupt, review) ||
+            !e.can_publish(actor.principal, original)? { return refused_work(mut e, now, actor, id, intent, "conflict")? }
+        if !p.advances.is_empty() && !input.allow_identity_advance {
+            return refused_work(mut e, now, actor, id, intent, "identity_consent_required")?
+        }
+        w.source = a.id
+        w.target = b.id
+        w.source_version = a.cut
+        w.target_version = b.cut
+        w.deadline = original.deadline
+        w.origins = move p.origins
+        if policy != 0 { w.rows = p.cost.rows; w.write_bytes = p.cost.write_bytes }
+        let publish = wall_seconds()
+        if publish >= w.deadline { return refused_work(mut e, publish, actor, id, intent, "expired")? }
+        let _ = e.record_work(publish, actor, id, w, p.edits)?
+    }
+    .{ status: 200, body: w.response }
+}

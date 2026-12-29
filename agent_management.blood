@@ -1,0 +1,165 @@
+namespace zerolith
+
+priv fn component(raw: str) -> Option<str> {
+    let s = ""
+    if raw.is_empty() || raw.contains("/") || (try std.url.decode_segment(raw, mut s)) is .Err(_) ||
+        s.contains("\0") { return .None }
+    .Some(s)
+}
+
+priv fn origin_reply(mut e: transactions.Engine, now: u64, path: str) -> control.Response
+    needs { std.sys.Fs, commit.Events } fails { branches.Error } {
+    let parts = path.splitn("/origin?", 2)
+    if parts.len() != 2 { return invalid_request() }
+    let .Some(branch) = route_id(parts[0]) else { return invalid_request() }
+    let table: Option<str> = .None
+    let key: Option<std.json.Value> = .None
+    let at: branches.Selector = .Head
+    for pair in parts[1].split("&") {
+        let field = pair.splitn("=", 2)
+        if field.len() != 2 { return invalid_request() }
+        let .Some(value) = component(field[1]) else { return invalid_request() }
+        match field[0] {
+            "table" if table.is_none() => table = .Some(value),
+            "key" if key.is_none() => {
+                let .Ok(raw) = try std.json.Value.parse(value) else { return invalid_request() }
+                key = .Some(raw)
+            },
+            "version" | "at" if at is .Head => {
+                let .Some(n) = route_id(value) else { return invalid_request() }
+                at = if field[0] == "at" { .Time(n) } else { .Version(n) }
+            },
+            _ => return invalid_request(),
+        }
+    }
+    let .Some(name) = table else { return invalid_request() }
+    let .Some(value) = key else { return invalid_request() }
+    let (access, _) = try { e.history(now, .Branch { id: branch, at })? } catch {
+        branches.Error.Invalid => return missing_resource(), _ => ?
+    }
+    defer e.finish_history(access)?
+    let origin = try {
+        e.read_history(now, access) { db, reader => executor.row_origin(db, reader, name, value)? }?
+    } catch {
+        catalog.Error.Invalid => return control.failure(400, "unsupported_key", .None, "fix_request"),
+        catalog.Error.Corrupt => fail branches.Error.Corrupt, _ => ?
+    }
+    match origin {
+        .Absent => missing_resource(),
+        // Say nothing about the origin itself. A retry cannot recover it.
+        .Unavailable => control.failure(410, "unavailable", .None, "fix_request"),
+        .Known(item) => .{ status: 200, body: std.json.encode(item) },
+    }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct MaskInput {
+    request_id: str, source_branch_id: u64, name: str, policy: executor.Policy,
+    version: Option<u64> = .None, at: Option<u64> = .None, ttl_seconds: Option<u64> = .None,
+    parent_id: Option<u64> = .None,
+}
+
+priv fn mask_reply(mut e: transactions.Engine, now: u64, actor: branches.Actor, intent: str, body: str)
+    -> control.Response needs { std.sys.Fs, commit.Events, executor.Pglz, std.sys.Clock } fails { branches.Error, commit.Error, std.sys.IoError } {
+    let invalid = control.failure(400, "invalid", control.supplied_id(body), "fix_request")
+    let .Ok(input) = try std.json.decode<MaskInput>(body) else { return invalid }
+    if input.at.is_some() && input.version.is_some() || (try branches.check_segment(input.name)) is .Err(_) { return invalid }
+    let at: branches.Selector = if input.at is .Some(t) { .Time(t) }
+        else if input.version is .Some(v) { .Version(v) } else { .Head }
+    let deadline = 0u64
+    if input.ttl_seconds is .Some(seconds) {
+        if seconds == 0 || seconds > std.u64.MAX - now { return invalid }
+        deadline = now + seconds
+    }
+    let (access, cut) = try { e.history(now, .Branch { id: input.source_branch_id, at })? } catch {
+        branches.Error.Invalid => return gone(), _ => ?
+    }
+    defer e.finish_history(access)?
+    let image = try {
+        e.read_history(now, access) { db, reader => executor.mask_image(db, reader, input.policy)? }?
+    } catch {
+        catalog.Error.Invalid | catalog.Error.Corrupt => return invalid, _ => ?
+    }
+    let .Ok(edits) = try executor.masked_changes(image) else { return invalid }
+    let version = e.version()? + 1
+    let out = std.json.Writer.new()
+    out.begin_object()
+    out.field_str("request_id", input.request_id)
+    out.field_str("operation", "mask")
+    out.field_u64("id", version)
+    out.field_u64("version", version)
+    out.field("masked", true)
+    let revision = input.policy.digest()
+    out.field_str("policy_revision", revision)
+    out.field("policy_label", input.policy.revision)
+    out.field_u64("source_cut", cut)
+    out.key("target")
+    out.begin_object()
+    out.field_u64("branch_id", version)
+    out.field_str("dbname", "branch:$version")
+    out.end_object()
+    out.end_object()
+    let w = branches.WorkDecision { kind: "mask", source: input.source_branch_id, source_version: cut, name: input.name.clone(),
+        deadline, policy_revision: revision, intent: intent.clone(), status: 201, response: std.json.Writer.finish(move out) }
+    let publish = wall_seconds()
+    let _ = try { e.record_work(publish, actor, input.request_id, w, edits, input.parent_id)? } catch {
+        branches.Error.Invalid => return refused_work(mut e, publish, actor, input.request_id, intent, "conflict")?, _ => ?
+    }
+    .{ status: 201, body: w.response }
+}
+
+// The caller has authenticated the database administrator.
+priv fn agent_route(mut e: transactions.Engine, now: u64, actor: branches.Actor, path: str, req: httpwire.Request)
+    -> control.Response needs { std.sys.Fs, commit.Events, executor.Pglz, parser.PgQuery, std.sys.Env, std.sys.Clock }
+    fails { branches.Error, commit.Error, std.sys.IoError } {
+    if req.method == "GET" {
+        if path == "/storage/retention" { return .{ status: 200, body: std.json.encode(e.retention(now)?) } }
+        if (try path.strip_prefix("/branches/")) is .Ok(rest) { return origin_reply(mut e, now, rest)? }
+        if (try path.strip_prefix("/sql-outcomes/")) is .Ok(raw) {
+            let .Some(key) = component(raw) else { return invalid_request() }
+            return control.sql_outcome(e, key)?
+        }
+        if (try path.strip_prefix("/budgets/")) is .Ok(raw) {
+            let .Some(name) = component(raw) else { return invalid_request() }
+            let .Some((_, w)) = e.policy(name) else { return missing_resource() }
+            // Report as reserved only what a running request still holds.
+            e.settle_time(name)?
+            return control.budget(mut e, w)?
+        }
+        if (try path.strip_prefix("/reviews/")) is .Ok(raw) {
+            let .Some(id) = route_id(raw) else { return invalid_request() }
+            let .Some(w) = e.decision(id) else { return missing_resource() }
+            if w.kind != "preview" || w.status != 201 { return missing_resource() }
+            if e.reached(w.deadline, now) { return control.failure(410, "expired", .None, "fix_request") }
+            return .{ status: 200, body: report_at(w.response, e.review_state(id))? }
+        }
+        return missing_resource()
+    }
+    let .Some(id) = control.supplied_id(req.body) else { return invalid_request() }
+    let intent = work_intent(path, req)
+    if e.receipt(now, actor.principal, id)? is .Some(prior) {
+        if prior.action is .Work(w) && w.intent == intent { return .{ status: w.status, body: w.response.clone() } }
+        return control.failure(409, "conflict", .Some(id), "new_request_id")
+    }
+    if req.method == "POST" && path == "/masked-branches" { return mask_reply(mut e, now, actor, intent, req.body)? }
+    if (try path.strip_prefix("/budgets/")) is .Ok(raw) && req.method == "PUT" {
+        let .Some(name) = component(raw) else { return invalid_request() }
+        let .Ok(w) = try control.budget_input(name, req.body) else { return invalid_request() }
+        // An idle grant must not make a limit equal to the spent time fail.
+        e.settle_time(name)?
+        let result = if e.can_limit(w)? { control.budget(mut e, w, .Some(id.clone()))? }
+            else { control.failure(409, "conflict", .Some(id.clone()), "new_request_id") }
+        w.intent = intent
+        w.status = result.status
+        w.response = result.body.clone()
+        let _ = e.record_work(now, actor, id, w)?
+        return result
+    }
+    review_reply(mut e, now, actor, id, intent, path, req)?
+}
+
+priv fn route_id(raw: str) -> Option<u64> {
+    if raw.starts_with("+") { return .None }
+    try std.num.parse_u64(raw)
+}

@@ -12,6 +12,7 @@ priv enum QueryState { Idle, Waiting, Complete }
 priv enum StartupFailure { Busy, InvalidStore }
 
 priv struct Client {
+    principal: str = "postgres", meter: Option<TimeSlice> = .None,
     watch: Watch = .Read, notified: bool = false,
     queued: u64 = 0,
     fd: i32, pid: u32, branch: Option<u64> = .None, login: pgwire.Handshake, session: executor.Session,
@@ -191,7 +192,8 @@ priv fn admit(mut c: Client, verifier: pgwire.Verifier, cancel_only: bool, mut e
                     branches.Error.Invalid => { refuse(mut c, "3D000", "database \"$database\" does not exist")?; return },
                     _ => ?
                 }
-                if account is .Some(login) { c.session.restrict(login) }
+                if account is .Some(login) { c.session.restrict(login); c.principal = login.actor.principal.clone() }
+                c.session.attach(std.enc.hex_str(std.sys.Random.bytes(24)?))
                 c.session.describe_sources()
             }
             c.output.push_bytes(reply)
@@ -267,6 +269,11 @@ priv fn dispatch(mut c: Client, mut e: transactions.Engine)
                 c.session.protocol_error(mut e, "22021", .Query)?
             },
         }
+    }
+    // Once the executor has stopped, deliver its diagnostic even if the
+    // grant ran out while producing it. Active result streams stay metered.
+    if c.meter.is_some() && !reply.results.is_empty() && reply.results[reply.results.len()-1] is .Failure(_) {
+        let _ = tick_meter(mut c, mut e, true)?
     }
     send_reply(mut c, reply)?
 }
@@ -390,6 +397,9 @@ priv fn service_clients(mut clients: Vec<Client>, verifier: pgwire.Verifier,
             update_watch(mut clients[i], mut poll)?
         }
         if clients[i].closing && clients[i].output.len() == 0 {
+            if clients[i].meter.is_some() {
+                let _ = tick_meter(mut clients[i], mut e, true) ?? fail branches.Error.Unavailable
+            }
             close_client(mut clients[i], mut e, mut poll)
             let _ = clients.swap_remove(i) ?? fail std.sys.io(.Invalid, "client")
         }
@@ -404,7 +414,11 @@ priv fn process_frame(mut c: Client, mut e: transactions.Engine)
         refuse(mut c, "57P01", "access no longer available")?
         return
     }
-    try { dispatch(mut c, mut e)? } catch {
+    try {
+        if begin_meter(mut c, mut e)? { dispatch(mut c, mut e)? }
+        else { interrupt_meter(mut c, mut e)?; return }
+        if c.query is .Waiting && !begin_meter(mut c, mut e)? { stop_work(mut c, mut e)? }
+    } catch {
         commit.Error.Unknown | branches.Error.Unavailable => fail branches.Error.Unavailable,
         branches.Error.Invalid => reject_target(mut c, mut e)?,
         _ => {
@@ -685,8 +699,16 @@ priv fn serve(path: str, port: u16, file: str, socket: Option<str>)
             if prepared { break }
             for i in 0..clients.len() {
                 if !deferred && clients[i].query is .Complete { clients[i].query = .Idle }
+                if clients[i].meter.is_some() {
+                    let done = !(clients[i].query is .Waiting) && clients[i].output.len() == 0
+                    if !tick_meter(mut clients[i], mut local.engine, done)? {
+                        interrupt_meter(mut clients[i], mut local.engine) ?? fail branches.Error.Corrupt
+                    }
+                }
                 if prepare(mut clients[i], turn) {
                     if service_frame(mut clients[i], mut local.engine)? { prepared = true }
+                } else if clients[i].meter.is_some() && !(clients[i].query is .Waiting) && clients[i].output.len() == 0 {
+                    let _ = tick_meter(mut clients[i], mut local.engine, true)?
                 }
                 update_watch(mut clients[i], mut poll)?
             }
@@ -719,9 +741,15 @@ priv fn serve(path: str, port: u16, file: str, socket: Option<str>)
         let now = wall_seconds()
         if now != last_tick {
             local.engine.retire_due(now)?
+            local.engine.settle_idle()?
             last_tick = now
         }
     }
     if slot is .Some(r) { close_client(mut r.client, mut local.engine, mut poll) }
-    for i in 0..clients.len() { close_client(mut clients[i], mut local.engine, mut poll) }
+    for i in 0..clients.len() {
+        let _ = tick_meter(mut clients[i], mut local.engine, true) ?? false
+        close_client(mut clients[i], mut local.engine, mut poll)
+    }
+    // A clean stop has no outstanding work to charge on the next start.
+    local.engine.settle_idle() ?? ()
 }

@@ -23,13 +23,26 @@ priv fn identity(db: branches.Database, reader: u64, name: str) -> Identity fail
     .{ branch, oid }
 }
 
-priv struct Secondary { id: Identity, index: catalog.Index }
+// An approval allocates a new identity on its target. The creation position
+// still names the original object there.
+priv fn creation(db: branches.Database, reader: u64, name: str) -> branches.Position fails { branches.Error } {
+    let .Ok(key) = try catalog.relation_oid(name) else { fail .Corrupt }
+    db.creation(reader, key)? ?? fail .Corrupt
+}
+
+@derive(Eq)
+priv struct Secondary { id: Identity, created: branches.Position, index: catalog.Index }
 priv struct Image {
     id: Identity,
+    created: branches.Position,
     table: catalog.Table,
     primary: Option<str>,
     indexes: Vec<Secondary>,
     rows: Vec<Vec<keys.Value>>,
+    locators: Vec<u64> = [],
+    // Set only on a common image merged from several views that disagree.
+    clashes: Vec<keys.Value> = [],
+    unsettled: bool = false,
 }
 
 // Schema keys and per-table definition keys both scan in name order.
@@ -55,24 +68,27 @@ priv fn schemas(db: branches.Database, reader: u64) -> (Vec<Image>, u64) fails {
         for item in db.scan(reader, defs.lower, defs.upper)? {
             let .Some(bytes) = item.value else { fail catalog.Error.Corrupt }
             let index = catalog.read_index(table, item.key, bytes)?
-            indexes.push(.{ id: identity(db, reader, index.name)?, index })
+            indexes.push(.{ id: identity(db, reader, index.name)?, created: creation(db, reader, index.name)?, index })
         }
-        result.push(.{ id, table, primary, indexes, rows: [] })
+        result.push(.{ id, created: creation(db, reader, table.name)?, table, primary, indexes, rows: [] })
     }
     (result, reserved)
 }
 
-priv fn images(db: branches.Database, reader: u64) -> Vec<Image> fails { branches.Error, catalog.Error } {
-    let (result, _) = schemas(db, reader)?
+// Keep the count of namespace reservations read from storage. A caller that
+// recounts the decoded definitions could never notice an orphan.
+priv fn images(db: branches.Database, reader: u64) -> (Vec<Image>, u64) fails { branches.Error, catalog.Error } {
+    let (result, reserved) = schemas(db, reader)?
     for i in 0..result.len() {
         let heap = catalog.heap_group(result[i].table.name)?
         for item in db.scan(reader, heap.lower, heap.upper)? {
             let .Some(bytes) = item.value else { fail catalog.Error.Corrupt }
             let row = catalog.decode_row(result[i].table, bytes)?
+            result[i].locators.push(catalog.locator(item.key)?)
             result[i].rows.push(move row)
         }
     }
-    result
+    (result, reserved)
 }
 
 priv fn string_value(s: str) -> std.json.Value { .Str { value: s.clone() } }
@@ -83,9 +99,17 @@ priv fn array(move values: Vec<std.json.Value>) -> std.json.Value {
     .List { items }
 }
 
+priv fn kind_name(kind: keys.Kind) -> str fails { catalog.Error } {
+    match kind { .Bigint => "bigint", .TextC => "text", _ => fail .Corrupt }
+}
+
+priv fn constraint_name(field: catalog.Field) -> str {
+    if field.primary { "primary_key" } else if field.required { "not_null" } else { "nullable" }
+}
+
 priv fn column_value(field: catalog.Field, add_to: Option<str>, primary: Option<str>) -> std.json.Value fails { catalog.Error } {
-    let kind = match field.kind { .Bigint => "bigint", .TextC => "text", _ => fail .Corrupt }
-    let constraint = if field.primary { "primary_key" } else if field.required { "not_null" } else { "nullable" }
+    let kind = kind_name(field.kind)?
+    let constraint = constraint_name(field)
     let items = std.buf.new<std.json.Value>()
     if add_to is .Some(table) {
         items.push(string_value("add_column"))
@@ -194,8 +218,8 @@ pub fn pinned_changes(db: branches.Database, readers: branches.Comparison)
     let base = db.position(readers.base)?
     let a = db.position(readers.left)?
     let b = db.position(readers.right)?
-    let original = if a == b { [] } else { images(db, readers.base)? }
-    let lhs = if a == base { array([]) } else { side_edits(original, images(db, readers.left)?)? }
-    let rhs = if b == base { array([]) } else { side_edits(original, images(db, readers.right)?)? }
+    let original: Vec<Image> = if a == b { [] } else { images(db, readers.base)?.0 }
+    let lhs = if a == base { array([]) } else { side_edits(original, images(db, readers.left)?.0)? }
+    let rhs = if b == base { array([]) } else { side_edits(original, images(db, readers.right)?.0)? }
     Changes { base, left: a, right: b, lhs, rhs }
 }

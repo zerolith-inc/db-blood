@@ -1,0 +1,130 @@
+namespace branches
+
+priv fn put(mut db: Database, now: u64, branch: u64, key: u8, value: u8) -> u64
+    needs { std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error, Error } {
+    db.apply(now, .Write { branch, changes: [.{ key: [key], value: .Some([value]) }] }, .Some(.{ principal: "writer" }))?
+}
+
+priv fn split(mut db: Database, now: u64, parent: u64, name: str) -> u64
+    needs { std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error, Error } {
+    db.request(now, .{ principal: "admin" }, "fork-$name", .Fork { branch: parent, at: .Head, name: name.clone(), ttl: .None })?.version
+}
+
+priv fn join(mut db: Database, now: u64, source: u64, target: u64, key: u8, value: u8) -> u64
+    needs { std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error, Error } {
+    let by = Actor { principal: "admin" }
+    let w = WorkDecision { kind: "preview", source, source_version: db.head(source)?, target, target_version: db.head(target)?,
+        deadline: now + 1000, status: 201 }
+    w.review = db.record_work(now, by, "preview-$source-$target-$now", w, [])?.version
+    w.kind = "approve"
+    w.status = 200
+    db.record_work(now, by, "approve-$source-$target-$now", w, [.{ key: [key], value: .Some([value]) }])?.version
+}
+
+// Cuts of the latest common views, then the number of pins the review held.
+priv fn bases(mut db: Database, now: u64, left: u64, right: u64) -> (Vec<u64>, u64)
+    needs { std.sys.Fs, commit.Events } fails { Error } {
+    let held = db.catalog.readers.len()
+    let readers = db.compare(now, .Branch { id: left, at: .Head }, .Branch { id: right, at: .Head }, true)?
+    let count = db.catalog.readers.len() - held
+    let cuts: Vec<u64> = []
+    for id in db.common_views(readers, [readers.left], [readers.right])? { cuts.push(db.cut(id)?) }
+    if db.cut(readers.base)? != cuts[cuts.len()-1] { fail .Corrupt }
+    db.finish_comparison(readers)?
+    if db.catalog.readers.len() != held { fail .Corrupt }
+    (cuts, count)
+}
+
+@tag("native")
+test "a review starts at the approved source after its history window has passed" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        {
+            let db = open_db(.Create)?
+            defer Database.close(move db)
+            assert put(mut db, 1, 0, 1, 1)? == 1
+            assert split(mut db, 2, 0, "work")? == 2
+            assert bases(mut db, 2, 2, 0)? == ([1], 3)
+            assert put(mut db, 3, 2, 1, 9)? == 3
+            assert join(mut db, 4, 2, 0, 1, 9)? == 5
+            // Later work hides the approved value on both branches.
+            assert put(mut db, 5, 2, 1, 7)? == 6
+            assert put(mut db, 6, 2, 2, 7)? == 7
+            assert put(mut db, 7, 0, 1, 5)? == 8
+            assert bases(mut db, 7, 2, 0)? == ([3], 3) && bases(mut db, 7, 0, 2)? == ([3], 3)
+            let _ = db.apply(200000, .Checkpoint)?
+        }
+        for i in 0..2u64 {
+            let db = open_db(.Recover)?
+            defer Database.close(move db)
+            let now = 200000 + i
+            assert bases(mut db, now, 2, 0)? == ([3], 3)
+            let readers = db.compare(now, .Branch { id: 2, at: .Head }, .Branch { id: 0, at: .Head }, true)?
+            assert db.get(readers.base, [1])? == .Some([9]) && db.get(readers.base, [2])?.is_none()
+            db.finish_comparison(readers)?
+            // A diff still starts at the fork.
+            let plain = db.compare(now, .Branch { id: 2, at: .Head }, .Branch { id: 0, at: .Head })?
+            assert db.cut(plain.base)? == 1
+            db.finish_comparison(plain)?
+            let _ = db.apply(now, .Checkpoint)?
+        }
+    }
+}
+
+@tag("native")
+test "a retired source stays only while two branches share it" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let db = open_db(.Create)?
+        defer Database.close(move db)
+        assert put(mut db, 1, 0, 1, 1)? == 1
+        assert split(mut db, 2, 0, "staging")? == 2
+        assert split(mut db, 3, 0, "work")? == 3
+        assert put(mut db, 4, 3, 1, 9)? == 4
+        assert join(mut db, 5, 3, 2, 1, 9)? == 6
+        assert join(mut db, 6, 3, 0, 1, 9)? == 8
+        assert put(mut db, 7, 3, 1, 3)? == 9
+        // Main and staging share cut 4 without the source. Dropping the
+        // source can only release the later write (24 framed bytes and 10).
+        let before = db.retention(7)?.roots
+        assert before[2].id == 3 && before[2].releasable_estimate == 34
+        assert before[3].kind == "base" && before[3].id == 3 && before[3].cut == 4 && !before[3].removable
+        assert db.request(8, .{ principal: "admin" }, "drop", .Drop(3))?.outcome == .Retired
+        assert db.retention(8)?.roots[2].cut == 4
+        let _ = db.apply(200000, .Checkpoint)?
+        assert bases(mut db, 200000, 2, 0)? == ([4], 3)
+        assert db.request(200001, .{ principal: "admin" }, "drop-staging", .Drop(2))?.outcome == .Retired
+        assert db.retention(200001)?.roots.len() == 1
+        let _ = db.apply(200002, .Checkpoint)?
+        assert (for node in db.catalog.nodes { if node.branch == 3 { break false } } else { true })
+    }
+}
+
+@tag("native")
+test "crossed approvals keep every latest common view and their shared history" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let db = open_db(.Create)?
+        defer Database.close(move db)
+        assert put(mut db, 1, 0, 1, 1)? == 1
+        assert split(mut db, 2, 0, "staging")? == 2
+        assert split(mut db, 3, 2, "work")? == 3
+        assert put(mut db, 4, 3, 1, 4)? == 4
+        assert join(mut db, 5, 3, 2, 1, 4)? == 6
+        assert put(mut db, 6, 2, 2, 7)? == 7
+        assert join(mut db, 7, 2, 0, 1, 4)? == 9
+        // Approval evidence carries through staging, so main knows cut 4.
+        assert bases(mut db, 7, 3, 0)? == ([4], 3)
+        assert put(mut db, 8, 3, 3, 1)? == 10
+        assert join(mut db, 9, 3, 0, 3, 1)? == 12
+        assert join(mut db, 10, 3, 2, 3, 1)? == 14
+        // Neither staging at 7 nor work at 10 contains the other. They share 4.
+        assert bases(mut db, 10, 2, 0)? == ([7, 10], 5)
+        assert put(mut db, 11, 2, 1, 8)? == 15 && put(mut db, 11, 3, 1, 8)? == 16 && put(mut db, 11, 0, 1, 8)? == 17
+        let _ = db.apply(200000, .Checkpoint)?
+        assert bases(mut db, 200000, 2, 0)? == ([7, 10], 5)
+        // One approval between the two leaves a single latest view again.
+        assert join(mut db, 200001, 2, 0, 1, 8)? == 20
+        assert bases(mut db, 200001, 2, 0)? == ([15], 3)
+    }
+}
