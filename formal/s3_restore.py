@@ -189,7 +189,7 @@ def live_model(root):
 
 
 @contextmanager
-def blocked_put(port, lose, wal):
+def blocked_put(port, lose, wal, alter_list=None):
     # Forward to the real S3 endpoint. Withhold the response to the
     # new WAL PUT until after the writer has synchronized and collected.
     pending, resume = Event(), Event()
@@ -202,16 +202,18 @@ def blocked_put(port, lose, wal):
                 conn.request(self.command, self.path, data, dict(self.headers))
                 reply = conn.getresponse()
                 body = reply.read()
-                if self.command == "PUT" and self.path == "/zdb/" + wal:
+                if alter_list and self.command == "GET" and "list-type=2" in self.path:
+                    body = alter_list(body)
+                if wal and self.command == "PUT" and self.path == "/zdb/" + wal:
                     if reply.status != 200:
                         raise AssertionError((self.path, reply.status))
                     pending.set()
                     if not resume.wait(10) or lose:
                         return
                 self.send_response_only(reply.status)
-                for header in ("Content-Length", "ETag"):
-                    if reply.getheader(header):
-                        self.send_header(header, reply.getheader(header))
+                self.send_header("Content-Length", str(len(body)))
+                if reply.getheader("ETag"):
+                    self.send_header("ETag", reply.getheader("ETag"))
                 self.end_headers()
                 self.wfile.write(body)
             finally:
@@ -512,6 +514,93 @@ def interrupted_carry(root, case):
     compare("refused carry", fixture["contents"](db), before)
 
 
+def legacy_namespace(root):
+    bucket = root / "store/zdb"
+    prefix = "database-v2/" + "02" * 16 + "/"
+    objects = bucket / prefix
+    objects.mkdir(parents=True)
+    files, points = fixture["archive"](root / "fixture")
+    source, target = root / "writer", root / "cold"
+    fixture["stage"](source, files, points[11])
+    target.mkdir(mode=0o700)
+
+    def command(action):
+        return [sys.argv[1], source if action == "publish" else target, action, "-", str(port), "-"]
+
+    def snapshot():
+        return fixture["contents"](source), fixture["contents"](bucket), list(target.iterdir())
+
+    def reject(name, mixed=False):
+        request(port, prefix + name, "PUT", b"legacy")
+        prior = snapshot()
+        fixture["refused"](command("publish"))
+        if mixed:
+            fixture["refused"](command("cold"))
+        compare(name, snapshot(), prior)
+        request(port, prefix + name, "DELETE", status=204)
+
+    with server(root, writable=True) as (port, _):
+        for name in ("lineage", "wal", "head", "current", "identity", "selected",
+                     "run-1-0", hashlib.sha256(b"legacy").hexdigest()):
+            reject(name)
+
+        # An interrupted V2 upload can leave more than one page of immutable
+        # objects. Only the last page contains the obsolete WAL key.
+        other = "database-v2/" + "03" * 16 + "/wal"
+        request(port, other, "PUT", b"other")
+        for i in range(65):
+            data = bytes([i])
+            request(port, prefix + "v2-" + hashlib.sha256(data).hexdigest(), "PUT", data)
+        reject("wal")
+        # Replace listing responses only. An ignored parser error would let
+        # the clean archive publish. The real endpoint serves all object I/O.
+        for fault in ("prefix", "repeat", "missing-token", "doctype"):
+            pages = []
+
+            def damage(body):
+                pages.append(body)
+                if fault == "prefix":
+                    return body.replace(prefix.encode(), b"elsewhere/")
+                if fault == "repeat":
+                    return pages[0]
+                if fault == "missing-token":
+                    return re.sub(b"<NextContinuationToken>.*?</NextContinuationToken>", b"", body)
+                return body.replace(b"<ListBucketResult ", b'<!DOCTYPE ListBucketResult><ListBucketResult ')
+
+            prior = snapshot()
+            with blocked_put(port, False, None, damage) as (relay, _, _):
+                cmd = command("publish")
+                cmd[4] = str(relay)
+                fixture["refused"](cmd)
+            compare(fault, len(pages), 2 if fault == "repeat" else 1)
+            compare(fault, snapshot(), prior)
+
+        # Between checks an external writer can still add an obsolete key.
+        # Only the final pause already owns a durable preparation receipt.
+        for stop in ("uploaded", "replay", "archive_prepared"):
+            cmd = command("publish")
+            cmd[3] = stop
+            before = fixture["contents"](source)
+            with paused(cmd, resume=True):
+                request(port, prefix + "wal", "PUT", b"late")
+                stored = fixture["contents"](bucket)
+                if stop == "archive_prepared":
+                    before = fixture["contents"](source)
+                    compare("durable preparation", Path("log2-1/lineage.v3") in before, True)
+            compare(stop, snapshot(), (before, stored, []))
+            request(port, prefix + "wal", "DELETE", status=204)
+
+        result = subprocess.check_output(command("publish"), text=True, timeout=10)
+        token = (objects / "selected-v2").read_bytes()[-32:].hex()
+        compare("reuse V2 prefix", result, f"published 11 {token}\n")
+        reject("lineage", mixed=True)
+        reject("wal", mixed=True)
+        compare("exact retry", subprocess.check_output(command("publish"), text=True, timeout=10), result)
+        compare("clean restore", subprocess.check_output(command("cold"), text=True, timeout=10), "restored 11\n")
+        compare("other database", request(port, other)[0], b"other")
+    print("S3 namespace: old keys alone and mixed, paged V2 retry, separate database and cold restore.")
+
+
 def publish(root):
     (root / "store/zdb").mkdir(parents=True)
     files, points = fixture["archive"](root / "original")
@@ -679,6 +768,7 @@ if __name__ == "__main__":
         for case in ("retry", "manifest", "tokens", "scratch", "selector", "repeat",
                      "retired", "partial", "republish", "foreign-temp", "valid-temp"):
             interrupted_carry(Path(tmp) / "carry" / case, case)
+        legacy_namespace(Path(tmp) / "namespace")
         publish(Path(tmp) / "publish")
         for last in (4, 6):
             checkpoint_race(Path(tmp) / f"race-{last}", last)
