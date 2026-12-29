@@ -43,4 +43,6 @@ If the previous result is available and the base tree, request and review code m
 
 Assign the `nix` runner label to Linux x64 workers provisioned for the engine, models and extended verification groups. Leave it off shared builders where concurrent disk writes cause test timeouts. Reviews, evidence collection and the Rust reference job can use either pool. Keep workers with the pinned Nix environment in both pools.
 
+Set the repository variable `CELESTO_MODELS=true` to run the models group on a fresh Celesto Memory runner. Clear the variable before the workspace runs out of credit to keep new jobs on the self-hosted Nix pool. The same model checks and evidence requirements apply on either runner.
+
 Restrict the `db-review` environment to `main`. Store the internal gateway's `REVIEW_KEY` as a secret in that environment. Regular builds and verification require no key. Run local review tests with `nix develop .#review -c python3 -I .github/scripts/test_review.py`.
