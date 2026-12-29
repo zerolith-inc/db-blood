@@ -1,4 +1,4 @@
-"""Parse PostgreSQL isolation specs and execute bounded multi-session permutations."""
+"""Parse PostgreSQL isolation specs and execute full multi-session permutations."""
 import re
 import time
 
@@ -110,6 +110,8 @@ def parse_isolation_spec(text):
                         blockers.append(("*", None))
                     else:
                         bname = take("ident")
+                        if bname not in step_owner:
+                            raise ValueError(f"unknown blocker step {bname} in permutation")
                         n_notices = None
                         if peek()[0] == "notices":
                             take("notices")
@@ -129,15 +131,13 @@ def parse_isolation_spec(text):
     return {"setups": setups, "teardown": teardown, "sessions": sessions, "permutations": permutations}
 
 
-def default_permutations(sessions, limit):
+def all_permutations(sessions):
     piles = [0] * len(sessions)
     total = sum(len(s["steps"]) for s in sessions)
     acc = []
     current = []
 
     def recurse():
-        if len(acc) >= limit:
-            return
         if len(current) == total:
             acc.append(list(current))
             return
@@ -150,11 +150,13 @@ def default_permutations(sessions, limit):
                 recurse()
                 current.pop()
                 piles[s_idx] -= 1
-                if len(acc) >= limit:
-                    return
 
     recurse()
     return acc
+
+
+def spec_permutations(parsed):
+    return parsed["permutations"] or all_permutations(parsed["sessions"])
 
 
 def drain_step_result(pgconn):
@@ -202,68 +204,184 @@ def exec_bounded(pgconn, sql, timeout=5.0):
     return drain_step_result(pgconn)
 
 
-def run_spec_on_dsn(dsn, parsed, max_permutations=2, step_timeout=2.0):
+def query_session_blocked(ctrl_pgconn, pid, all_pids):
+    """Return True/False via pg_isolation_test_session_is_blocked, or None if unsupported."""
+    arr = "{" + ",".join(str(p) for p in all_pids) + "}"
+    sql = f"SELECT pg_catalog.pg_isolation_test_session_is_blocked({int(pid)}, '{arr}')"
+    items = exec_bounded(ctrl_pgconn, sql, 1.0)
+    if not items or "rows" not in items[0] or not items[0]["rows"]:
+        return None
+    return items[0]["rows"][0][0] == "t"
+
+
+def wait_or_complete_dispatch(ctrl_pgconn, pgc, pid, all_pids, use_server_wait, step_timeout):
+    """Wait until pgc either completes (returns True) or enters a confirmed lock wait (returns False)."""
+    if not use_server_wait:
+        return poll_ready(pgc, 0.05), False
+    deadline = time.monotonic() + step_timeout
+    while True:
+        pgc.consume_input()
+        if not pgc.is_busy():
+            return True, True
+        blocked = query_session_blocked(ctrl_pgconn, pid, all_pids)
+        if blocked is None:
+            return poll_ready(pgc, 0.05), False
+        if blocked:
+            pgc.consume_input()
+            return (not pgc.is_busy()), True
+        if time.monotonic() >= deadline:
+            return None, True
+        time.sleep(0.002)
+
+
+def run_spec_on_dsn(dsn, parsed, step_timeout=5.0):
     sessions = parsed["sessions"]
-    perms = parsed["permutations"] or default_permutations(sessions, max_permutations)
-    perms = perms[:max_permutations]
+    perms = spec_permutations(parsed)
     step_lookup = {
         stname: (s_idx, stsql)
         for s_idx, sess in enumerate(sessions)
         for stname, stsql in sess["steps"]
     }
     traces = []
+    use_server_wait = True
+
     for perm in perms:
         with psycopg.connect(dsn, autocommit=True) as ctrl:
             for sql in parsed["setups"]:
                 setup_items = exec_bounded(ctrl.pgconn, sql, step_timeout * 2)
                 if setup_items is None:
-                    return {"phase": "timeout", "step": "setup", "traces": traces}
+                    return {
+                        "phase": "timeout",
+                        "step": "setup",
+                        "completed_perms": len(traces),
+                        "total_perms": len(perms),
+                        "traces": traces,
+                    }
                 for r in setup_items:
                     if "error" in r:
-                        return {"phase": "setup", "error": r["error"], "traces": traces}
+                        return {
+                            "phase": "setup",
+                            "error": r["error"],
+                            "completed_perms": len(traces),
+                            "total_perms": len(perms),
+                            "traces": traces,
+                        }
+
             conns = [psycopg.connect(dsn, autocommit=True) for _ in sessions]
+            notices = [0] * len(sessions)
+            for s_idx, conn in enumerate(conns):
+                conn.add_notice_handler(lambda _diag, i=s_idx: notices.__setitem__(i, notices[i] + 1))
+
             try:
                 for s_idx, sess in enumerate(sessions):
                     if sess["setup"]:
                         sitems = exec_bounded(conns[s_idx].pgconn, sess["setup"], step_timeout * 2)
                         if sitems is None:
-                            return {"phase": "timeout", "step": f"{sess['name']}.setup", "traces": traces}
+                            return {
+                                "phase": "timeout",
+                                "step": f"{sess['name']}.setup",
+                                "completed_perms": len(traces),
+                                "total_perms": len(perms),
+                                "traces": traces,
+                            }
                         for r in sitems:
                             if "error" in r:
-                                return {"phase": "session_setup", "error": r["error"], "traces": traces}
+                                return {
+                                    "phase": "session_setup",
+                                    "error": r["error"],
+                                    "completed_perms": len(traces),
+                                    "total_perms": len(perms),
+                                    "traces": traces,
+                                }
 
-                waiting = None
+                pids = [c.pgconn.backend_pid for c in conns]
+                # waiting entries: [step_name, s_idx, other_step_blockers, notice_targets]
+                waiting = []
                 perm_events = []
-                for stname, _ in perm:
+
+                def blockers_satisfied(other_steps, notice_targets):
+                    active_names = {w[0] for w in waiting}
+                    if any(b in active_names for b in other_steps):
+                        return False
+                    for b_sidx, target_n in notice_targets:
+                        conns[b_sidx].pgconn.consume_input()
+                        if notices[b_sidx] < target_n:
+                            return False
+                    return True
+
+                def drain_unblocked(poll_wait=0.0):
+                    progressed = True
+                    while progressed and waiting:
+                        progressed = False
+                        idx = 0
+                        while idx < len(waiting):
+                            w_name, w_sidx, w_others, w_notices = waiting[idx]
+                            w_pgc = conns[w_sidx].pgconn
+                            if poll_ready(w_pgc, poll_wait) and blockers_satisfied(w_others, w_notices):
+                                perm_events.append((w_name, "completed", drain_step_result(w_pgc)))
+                                waiting.pop(idx)
+                                progressed = True
+                            else:
+                                idx += 1
+
+                for stname, blockers in perm:
                     s_idx, stsql = step_lookup[stname]
-                    if waiting is not None and waiting[1] == s_idx:
-                        if not poll_ready(conns[s_idx].pgconn, step_timeout):
-                            return {"phase": "timeout", "step": waiting[0], "traces": traces}
-                        perm_events.append((waiting[0], "completed", drain_step_result(conns[s_idx].pgconn)))
-                        waiting = None
+                    for w_idx, (w_name, w_sidx, _, _) in enumerate(waiting):
+                        if w_sidx == s_idx:
+                            if not poll_ready(conns[s_idx].pgconn, step_timeout):
+                                return {
+                                    "phase": "timeout",
+                                    "step": w_name,
+                                    "completed_perms": len(traces),
+                                    "total_perms": len(perms),
+                                    "traces": traces,
+                                }
+                            perm_events.append((w_name, "completed", drain_step_result(conns[s_idx].pgconn)))
+                            waiting.pop(w_idx)
+                            drain_unblocked(0.005)
+                            break
+
+                    has_star = any(b == "*" for b, _ in blockers)
+                    other_steps = [b for b, n in blockers if b != "*" and n is None]
+                    notice_targets = [
+                        (step_lookup[b][0], notices[step_lookup[b][0]] + n)
+                        for b, n in blockers
+                        if b != "*" and n is not None
+                    ]
 
                     pgc = conns[s_idx].pgconn
                     pgc.send_query(stsql.encode("utf-8"))
                     pgc.flush()
-                    if poll_ready(pgc, 0.15):
+                    ready, use_server_wait = wait_or_complete_dispatch(
+                        ctrl.pgconn, pgc, pids[s_idx], pids, use_server_wait, step_timeout
+                    )
+                    if ready is None:
+                        return {
+                            "phase": "timeout",
+                            "step": stname,
+                            "completed_perms": len(traces),
+                            "total_perms": len(perms),
+                            "traces": traces,
+                        }
+                    if ready and not has_star and blockers_satisfied(other_steps, notice_targets):
                         perm_events.append((stname, "done", drain_step_result(pgc)))
+                        drain_unblocked(0.005 if use_server_wait else 0.015)
                     else:
-                        if waiting is not None:
-                            return {"phase": "double_wait", "step": stname, "traces": traces}
                         perm_events.append((stname, "waiting", None))
-                        waiting = (stname, s_idx)
+                        waiting.append([stname, s_idx, other_steps, notice_targets])
+                        drain_unblocked(0.005 if use_server_wait else 0.01)
 
-                    if waiting is not None and waiting[1] != s_idx:
-                        w_pgc = conns[waiting[1]].pgconn
-                        if poll_ready(w_pgc, 0.08):
-                            perm_events.append((waiting[0], "completed", drain_step_result(w_pgc)))
-                            waiting = None
-
-                if waiting is not None:
-                    w_pgc = conns[waiting[1]].pgconn
-                    if not poll_ready(w_pgc, step_timeout):
-                        return {"phase": "timeout", "step": waiting[0], "traces": traces}
-                    perm_events.append((waiting[0], "completed", drain_step_result(w_pgc)))
+                deadline = time.monotonic() + step_timeout
+                while waiting:
+                    drain_unblocked(0.01)
+                    if waiting and time.monotonic() >= deadline:
+                        return {
+                            "phase": "timeout",
+                            "step": waiting[0][0],
+                            "completed_perms": len(traces),
+                            "total_perms": len(perms),
+                            "traces": traces,
+                        }
 
                 for s_idx, c in enumerate(conns):
                     if c.pgconn.status != pq.ConnStatus.OK:
@@ -277,18 +395,42 @@ def run_spec_on_dsn(dsn, parsed, max_permutations=2, step_timeout=2.0):
                     if sessions[s_idx]["teardown"]:
                         st_items = exec_bounded(c.pgconn, sessions[s_idx]["teardown"], step_timeout * 2)
                         if st_items is None:
-                            return {"phase": "timeout", "step": f"{sessions[s_idx]['name']}.teardown", "traces": traces}
+                            return {
+                                "phase": "timeout",
+                                "step": f"{sessions[s_idx]['name']}.teardown",
+                                "completed_perms": len(traces),
+                                "total_perms": len(perms),
+                                "traces": traces,
+                            }
                         for r in st_items:
                             if "error" in r:
-                                return {"phase": "session_teardown", "error": r["error"], "traces": traces}
+                                return {
+                                    "phase": "session_teardown",
+                                    "error": r["error"],
+                                    "completed_perms": len(traces),
+                                    "total_perms": len(perms),
+                                    "traces": traces,
+                                }
 
                 if parsed["teardown"]:
                     td_items = exec_bounded(ctrl.pgconn, parsed["teardown"], step_timeout * 2)
                     if td_items is None:
-                        return {"phase": "timeout", "step": "teardown", "traces": traces}
+                        return {
+                            "phase": "timeout",
+                            "step": "teardown",
+                            "completed_perms": len(traces),
+                            "total_perms": len(perms),
+                            "traces": traces,
+                        }
                     for r in td_items:
                         if "error" in r:
-                            return {"phase": "teardown", "error": r["error"], "traces": traces}
+                            return {
+                                "phase": "teardown",
+                                "error": r["error"],
+                                "completed_perms": len(traces),
+                                "total_perms": len(perms),
+                                "traces": traces,
+                            }
 
                 traces.append(perm_events)
             finally:
@@ -310,7 +452,13 @@ def run_spec_on_dsn(dsn, parsed, max_permutations=2, step_timeout=2.0):
                         exec_bounded(ctrl.pgconn, parsed["teardown"], 1.0)
                     except Exception:
                         pass
-    return {"phase": "ok", "error": None, "traces": traces}
+    return {
+        "phase": "ok",
+        "error": None,
+        "completed_perms": len(traces),
+        "total_perms": len(perms),
+        "traces": traces,
+    }
 
 
 def first_trace_error(run_result):
@@ -321,6 +469,8 @@ def first_trace_error(run_result):
             for item in items or []:
                 if "error" in item:
                     return item["error"]
+    if run_result.get("phase") not in (None, "ok"):
+        return f"incomplete:{run_result['phase']}"
     return None
 
 
@@ -334,3 +484,23 @@ def has_only_unsupported(run_result):
                 if "error" in item:
                     codes.append(item["error"])
     return bool(codes) and all(c == "0A000" for c in codes)
+
+
+def verdict_from_isolation(ref_obs, cand_obs):
+    if cand_obs.get("phase") == "timeout":
+        return "timeout", f"step {cand_obs.get('step')} timed out"
+    complete = (
+        ref_obs is not None
+        and ref_obs.get("phase") == "ok"
+        and cand_obs.get("phase") == "ok"
+        and cand_obs.get("total_perms", 0) > 0
+        and cand_obs.get("completed_perms") == cand_obs.get("total_perms")
+        and ref_obs.get("completed_perms") == ref_obs.get("total_perms")
+    )
+    if complete and ref_obs == cand_obs:
+        return "passed", None
+    if has_only_unsupported(cand_obs):
+        return "unsupported", "0A000"
+    if ref_obs is not None and ref_obs.get("phase") != "ok":
+        return "differed", f"reference_{ref_obs.get('phase')}"
+    return "differed", first_trace_error(cand_obs)

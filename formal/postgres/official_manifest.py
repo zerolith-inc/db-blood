@@ -30,15 +30,21 @@ ROW_COUNT_RE = re.compile(r"^\(\d+ rows?\)$", re.M)
 ERROR_LINE_RE = re.compile(r"^(?:psql:[^\n]*?:\s*)?ERROR:\s+(.*)$", re.M)
 
 
-def parse_schedule(path):
-    names = []
+def parse_schedule_groups(path):
+    groups = []
     for raw in Path(path).read_text(encoding="utf-8").splitlines():
         line = raw.split("#", 1)[0].strip()
         if line.startswith("test:"):
-            names.extend(line[5:].split())
-    if not names:
+            names = line[5:].split()
+            if names:
+                groups.append(names)
+    if not groups:
         raise ValueError(f"empty schedule: {path}")
-    return names
+    return groups
+
+
+def parse_schedule(path):
+    return [name for group in parse_schedule_groups(path) for name in group]
 
 
 def expected_variants(expected_dir, name):
@@ -202,35 +208,44 @@ def check_floor(report, floor):
 
 
 def render_markdown(report):
-    dx = report["direct_execution"]
-    s_reg = report["strict_harness"]["regress"]
-    s_iso = report["strict_harness"]["isolation"]
+    dx = report.get("direct_execution", {})
+    s_reg = report.get("strict_harness", {}).get("regress", {})
+    s_iso = report.get("strict_harness", {}).get("isolation", {})
+    totals = report.get("schedule_totals", {"regress": 0, "isolation": 0, "all": 0})
     lines = [
         "# PostgreSQL 18.7 Official Test Compatibility Report",
         "",
-        f"- **Revision**: `{report['revision']}` (`{report['mode']}`)",
-        f"- **Official Schedule**: {report['schedule_totals']['regress']} `pg_regress` + "
-        f"{report['schedule_totals']['isolation']} `pg_isolation_regress` = "
-        f"**{report['schedule_totals']['all']} suites**",
-        f"- **Server Crashes**: **{len(report['crashes'])}**"
-        + (f" ({', '.join(report['crashes'])})" if report["crashes"] else ""),
-        f"- **Suite Timeouts**: **{len(report['timeouts'])}**"
-        + (f" ({', '.join(report['timeouts'])})" if report["timeouts"] else ""),
-        "",
-        "## 1. Unmodified Upstream Harness (`pg_regress` / `pg_isolation_regress`)",
-        "",
-        "| Suite | Passed | Total | Blocker |",
-        "| --- | ---: | ---: | --- |",
-        f"| `pg_regress` | {dx['strict_regress_passed_count']} | {report['schedule_totals']['regress']} | "
-        f"{'`' + s_reg['blocker'] + '`' if s_reg.get('blocker') else 'none'} |",
-        f"| `pg_isolation_regress` | {dx['strict_isolation_passed_count']} | {report['schedule_totals']['isolation']} | "
-        f"{'`' + s_iso['blocker'] + '`' if s_iso.get('blocker') else 'none'} |",
-        "",
-        "## 2. Direct Execution Across All 365 Suites (`psql -Xaq` & Multi-Session `libpq`)",
-        "",
-        "| Tier | Passed | Unsupported (`0A000`) | Differed | Timeout | Crashed | Total |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+        f"- **Revision**: `{report.get('revision', 'unknown')}` (`{report.get('mode', 'unknown')}`)",
+        f"- **Status**: `{report.get('status', 'completed')}`",
+        f"- **Official Schedule**: {totals['regress']} `pg_regress` + "
+        f"{totals['isolation']} `pg_isolation_regress` = **{totals['all']} suites**",
+        f"- **Server Crashes**: **{len(report.get('crashes', []))}**"
+        + (f" ({', '.join(report['crashes'])})" if report.get("crashes") else ""),
+        f"- **Suite Timeouts**: **{len(report.get('timeouts', []))}**"
+        + (f" ({', '.join(report['timeouts'])})" if report.get("timeouts") else ""),
     ]
+    if report.get("error"):
+        lines.extend(["", f"- **Error**: `{report['error']}`"])
+    if not dx:
+        return "\n".join(lines) + "\n"
+    lines.extend(
+        [
+            "",
+            "## 1. Unmodified Upstream Harness (`pg_regress` / `pg_isolation_regress`)",
+            "",
+            "| Suite | Passed | Total | Blocker |",
+            "| --- | ---: | ---: | --- |",
+            f"| `pg_regress` | {dx['strict_regress_passed_count']} | {totals['regress']} | "
+            f"{'`' + s_reg['blocker'] + '`' if s_reg.get('blocker') else 'none'} |",
+            f"| `pg_isolation_regress` | {dx['strict_isolation_passed_count']} | {totals['isolation']} | "
+            f"{'`' + s_iso['blocker'] + '`' if s_iso.get('blocker') else 'none'} |",
+            "",
+            "## 2. Direct Execution Across All Suites (`psql -Xaq` & Multi-Session `libpq`)",
+            "",
+            "| Tier | Passed | Unsupported (`0A000`) | Differed | Timeout | Crashed | Total |",
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ]
+    )
     for tier in VALID_TIERS:
         c = report["tiers"].get(tier, {})
         lines.append(
