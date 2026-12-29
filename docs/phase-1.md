@@ -222,7 +222,22 @@ After reading both Bind names, the server reports a missing statement
 The executor returns portal formats with admitted Describe and Execute results.
 A retired snapshot cannot supply cached formats.
 
-At the transaction layer, RELEASE preserves a portal's original view of
+**Savepoints.** The [process checks](../formal/savepoint_process.py) compare
+Simple Query and extended execution on PostgreSQL 18.7 and Blood. After an
+extended query error, Sync ends the discard period. A fresh ROLLBACK TO
+restores the most recent matching boundary, including DDL, locks, rows and
+both SET and SET LOCAL values for application_name. The target remains
+available until RELEASE or transaction end.
+
+ROLLBACK TO removes portals bound in the discarded scope. Earlier portals
+keep their positions. For example, bind an INSERT RETURNING before the
+savepoint and fetch one result inside it. Rolling back the insert still
+leaves the remaining results available. An Execute rejected with `25P02`
+preserves an earlier binding. Retrying the portal that caused a duplicate key
+error or exceeded the DataRow limit during a later fetch returns `55000`
+after recovery.
+
+RELEASE promotes open portals and preserves each portal's original view of
 private writes. Retrying it after a row lock wait preserves later completed
 writes for subsequently bound portals and for commit.
 
