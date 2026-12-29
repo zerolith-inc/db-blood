@@ -1,0 +1,67 @@
+namespace executor
+
+// Materialize the source once at the statement snapshot. Each target
+// tuple is modified at most once, even if several source rows match.
+priv struct WriteJoin {
+    data: CatalogData, columns: Vec<CatalogColumn>, rows: Vec<Vec<Option<str>>>,
+    predicate: Scalar, assignment: Option<Scalar>,
+}
+
+priv fn write_join(mut e: transactions.Engine, s: Session, node: std.json.Value, table: catalog.Table,
+    describe: bool, mut params: Parameters) -> WriteJoin fails { Diagnostic, transactions.Error, branches.Error, catalog.Error } {
+    let sources = write_sources(mut e, s, node)?
+    let data = query_data(mut e, s, node, sources, describe)?
+    try {
+        catalog_parameters(node, mut params, mut data)?
+        let ranges = node.get("fromClause") ?? node.get("usingClause")?
+        if ranges.len() != 1 { fail NotFound {} }
+        let aliases: Set<str> = Set.new()
+        let name = local_name(table.name)
+        let _ = aliases.insert(name.clone())
+        let source = catalog_range(data, ranges.at(0)?, mut aliases, true, [], [], .Null)?
+        let columns: Vec<CatalogColumn> = []
+        for field in table.columns {
+            columns.push(.{ alias: name.clone(), field: .{ name: field.name.clone(),
+                oid: if field.is_name { 19 } else { type_oid(field.kind).to_u64() } } })
+        }
+        for col in move source.columns { columns.push(move col) }
+        let predicate = scalar("", 16, .Some("t"))
+        if (try node.get("whereClause")) is .Ok(expr) {
+            predicate = catalog_truth(catalog_expr(data, columns, expr)?)?
+        }
+        let assignment: Option<Scalar> = .None
+        if (try node.get("targetList")) is .Ok(list) {
+            let target = list.at(0)?.get("ResTarget")?
+            let index = column(table, attribute(target, "name")?, parser.value_location(target))?
+            let value = catalog_expr(data, columns, target.get("val")?)?
+            let oid = columns[index].field.oid
+            let input = value.field.oid
+            if input != 705 && input != oid && !(catalog_integer(oid) && catalog_integer(input)) &&
+                oid != 25 && oid != 1043 { fail Diagnostic { code: "42804", position: value.position } }
+            assignment = .Some(catalog_coerce(move value, oid)?)
+        }
+        WriteJoin { data: move data, columns, rows: move source.rows, predicate, assignment }
+    } catch {
+        NotFound {} => fail Diagnostic { code: "0A000" },
+        _ => ?,
+    }
+}
+
+priv fn join_match(source: WriteJoin, target: [keys.Value], field: catalog.Field)
+    -> Option<keys.Value> fails { Diagnostic } {
+    let row = scalar_row(target)
+    try {
+        for other in source.rows {
+            row.truncate(target.len())
+            for cell in other { row.push(cell.clone()) }
+            if catalog_eval(source.data, source.columns, row, source.predicate)? != .Some("t") { continue }
+            let .Some(expr) = source.assignment else { return .Some(.Null) }
+            let .Some(value) = catalog_eval(source.data, source.columns, row, expr)? else { return .Some(.Null) }
+            return .Some(bounded(field.kind, convert(field.kind, .String(value), expr.position)?)?)
+        }
+        .None
+    } catch {
+        NotFound {} => fail Diagnostic { code: "0A000" },
+        _ => ?,
+    }
+}
