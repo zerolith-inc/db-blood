@@ -9,10 +9,10 @@ priv struct CloseGate {
 
 priv fn drop_gate(move gate: std.sync.Shared<CloseGate>) { std.sync.Shared.release(move gate) }
 
-priv layer PauseClose(source: str, move gate: std.sync.Shared<CloseGate>): std.sys.Fs needs { std.sys.Fs } {
+priv layer PauseClose(move gate: std.sync.Shared<CloseGate>): std.sys.Fs needs { std.sys.Fs } {
     defer drop_gate(move gate)
     fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
-        if path == source {
+        if path.ends_with("/./current.v3") {
             let resumed = gate.with { g =>
                 g.paused.count_down()
                 g.resume.wait_timeout(std.time.millis(10000))
@@ -35,10 +35,9 @@ test "archive lifecycle cloned teardown cannot unlink a replacement during clean
         let old = journal.pin_archive()?
         let gate = std.sync.Shared.new(CloseGate {})
         defer drop_gate(move gate)
-        let source = "${journal.root}/current.v3"
         let next: Option<ArchiveCut> = scope {
             let task = fork {
-                provide { PauseClose(source, move gate.share()) } {
+                provide { PauseClose(move gate.share()) } {
                     ArchiveCut.close(old.clone())
                 }
             }
@@ -78,5 +77,49 @@ test "archive lifecycle reopened writer owns its new pin" {
         assert std.sys.Fs.exists("${fresh.path}/current.v3")?
         journal.record_archive(fresh, cut_proof(fresh, 0, 2)?)?
         assert ArchiveCut.close(move fresh)
+    }
+}
+
+@tag("live")
+test "archive lifecycle cleanup stays on the old directory after writer descriptor reuse" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Silent } {
+        let first = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move first)
+        let second = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move second)
+        let db: types.DatabaseId = .{ bytes: [2; 16] }
+        let gate = std.sync.Shared.new(CloseGate {})
+        defer drop_gate(move gate)
+        scope {
+            let (journal, old) = {
+                let journal = Journal.open(first.path(), .Create, db)?
+                errdefer Journal.close(move journal)
+                journal.append([7])?
+                let old = journal.pin_archive()?
+                (move journal, old)
+            }
+            let task = fork {
+                provide { PauseClose(move gate.share()) } { ArchiveCut.close(old.clone()) }
+            }
+            assert gate.with { g => g.paused.wait_timeout(std.time.millis(10000)) }
+            let root = journal.root.clone()
+            Journal.close(move journal)
+            let (writer, fresh) = {
+                defer {
+                    gate.with { g => g.resume.count_down() }
+                    let _ = std.tasks.Task.join_ok(move task)
+                }
+                let writer = Journal.open(second.path(), .Create, db)?
+                errdefer Journal.close(move writer)
+                assert writer.root == root
+                writer.append([8])?
+                let fresh = writer.pin_archive()?
+                (move writer, fresh)
+            }
+            defer Journal.close(move writer)
+            assert std.sys.Fs.exists("${fresh.path}/current.v3")?
+            writer.record_archive(fresh, cut_proof(fresh, 0, 2)?)?
+            assert ArchiveCut.close(move fresh)
+        }
     }
 }
