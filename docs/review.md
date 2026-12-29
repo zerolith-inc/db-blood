@@ -45,4 +45,6 @@ Assign the `nix` runner label to Linux x64 workers provisioned for the engine, m
 
 Assign `db-ci` to trusted self-hosted Linux x64 and Apple Silicon macOS runners that can run the pinned `review` shell. They share the review queue, so Linux runners can take new reviews while a Mac sleeps. The Blood build and database tests still require Linux x64.
 
+Set the repository variable `CELESTO_MODELS=true` to run the models group on a fresh Celesto Memory runner. Clear the variable before the workspace runs out of credit to keep new jobs on the self-hosted Nix pool. The same model checks and evidence requirements apply on either runner.
+
 Restrict the `db-review` environment to `main`. Store the internal gateway's `REVIEW_KEY` as a secret in that environment. Regular builds and verification require no key. Run local review tests with `nix develop .#review -c python3 -I .github/scripts/test_review.py`.
