@@ -51,4 +51,12 @@ Set the limits to 2 rows and 85 bytes. Reserve `insert_null` in the parent trans
 
 The same checks detect each of the following errors individually. They catch conflating NULL with an empty string, omitting the new key, rejecting a reservation that exactly meets the limit, advancing a sequence without accounting for existing reservations, overlooking reserved rows or used bytes, refunding the sequence charge on ROLLBACK TO, and losing a reservation on RELEASE.
 
-The field widths, type tags, and convention of counting metadata-only changes as zero rows apply only to these reference examples. The product encoding and how it applies to other types remain to be specified. The examples cover only sequence advances that persist independently. The [budget model](../formal/Budget.tla) covers contention between transactions. Product tests still need to verify actual metering in Blood, recovery of reservations after a crash, and execution time measurement.
+The field widths, type tags, and convention of counting metadata-only changes as zero rows apply only to these reference examples. The examples cover only sequence advances that persist independently. The [budget model](../formal/Budget.tla) covers contention between transactions. Recovery of reservations after a crash and execution time measurement remain open.
+
+## SQL DML encoding v2
+
+The Blood executor measures each supported INSERT, UPDATE and DELETE before staging its heap change. The [v2 vectors](../pkg/executor/logical_cost_tests.blood) cover bigint and text. The [record contract](../.ael/logical_meter.k) identifies a table by its creating branch and OID. It frames the primary key or heap locator, any changed key and the complete resulting tuple in network byte order. Deletion ends after the original key. The executor discards the measurement record after counting it.
+
+For a table with a text primary key, bigint and text, inserting `('a', -1, NULL)` costs 44 bytes. Empty text costs 48 bytes and `'雪'` costs 51 bytes. An update restoring NULL after a transient change still counts both changes.
+
+`Session.pending_cost` reports the current transaction's DML. Parse, Describe and Bind add nothing. Execute stages the cost until successful implicit Sync or explicit commit. A failed implicit cycle discards it. `Session.committed_cost` reports publications observed by that session, saturating each counter at the unsigned 64-bit maximum.
