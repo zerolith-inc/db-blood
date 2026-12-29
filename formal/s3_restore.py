@@ -554,6 +554,21 @@ def legacy_namespace(root):
             compare(fault, len(pages), 2 if fault == "repeat" else 1)
             compare(fault, snapshot(), prior)
 
+        # Between checks an external writer can still add an obsolete key.
+        # Only the final pause already owns a durable preparation receipt.
+        for stop in ("uploaded", "replay", "archive_prepared"):
+            cmd = command("publish")
+            cmd[3] = stop
+            before = fixture["contents"](source)
+            with paused(cmd, resume=True):
+                request(port, prefix + "wal", "PUT", b"late")
+                stored = fixture["contents"](bucket)
+                if stop == "archive_prepared":
+                    before = fixture["contents"](source)
+                    compare("durable preparation", Path("log2-1/lineage.v3") in before, True)
+            compare(stop, snapshot(), (before, stored, []))
+            request(port, prefix + "wal", "DELETE", status=204)
+
         result = subprocess.check_output(command("publish"), text=True, timeout=10)
         token = (objects / "selected-v2").read_bytes()[-32:].hex()
         compare("reuse V2 prefix", result, f"published 11 {token}\n")
