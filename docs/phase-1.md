@@ -31,7 +31,7 @@ See the [acceptance criteria](../.ael/control.k) and [verification coverage](ver
 
 See [administrator commands, budget accounting, blocked approvals, row origins and storage usage](agent-work.md).
 
-[SQL DML v2](logical-meter.md#sql-dml-encoding-v2) measures supported row changes through Simple Query and extended execution, including retries and rollback. [SQL budgets](logical-meter.md#sql-reservations-and-recovery) enforce row and byte limits on INSERT, UPDATE and DELETE for explicitly bound sessions. [Catalog and sequence charges](logical-meter.md#catalog-and-sequence-encoding-v2) cover CREATE TABLE, ADD COLUMN, CREATE INDEX, DROP INDEX and independent shared counter advances, including OID ranges. Local recovery restores each principal’s spent counters with the committed changes, including after a lost reply. The local server binds durable limits to authenticated principals across branches and meters active SQL time. The [agent workflow](agent-work.md) covers reviewed publication, masked roots, provenance, retention and tracked SQL outcomes. Cross-node failover and renewal remain open.
+[SQL DML v2](logical-meter.md#sql-dml-encoding-v2) measures supported row changes through Simple Query and extended execution, including retries and rollback. [SQL budgets](logical-meter.md#sql-reservations-and-recovery) enforce row and byte limits on INSERT, UPDATE, DELETE and MERGE, including writes inside WITH, for explicitly bound sessions. [Catalog and sequence charges](logical-meter.md#catalog-and-sequence-encoding-v2) cover CREATE TABLE, ADD COLUMN, CREATE INDEX, DROP INDEX and independent shared counter advances, including OID ranges. Local recovery restores each principal’s spent counters with the committed changes, including after a lost reply. The local server binds durable limits to authenticated principals across branches and meters active SQL time. The [agent workflow](agent-work.md) covers reviewed publication, masked roots, provenance, retention and tracked SQL outcomes. Cross-node failover and renewal remain open.
 
 ## Core design decisions
 
@@ -303,12 +303,15 @@ bytes within the 1 MiB JSON request limit. The [engine checks](../pkg/executor/p
 cover rebuilt indexes, durable OID and heap allocation marks and a single
 bounded WAL edit. An image carries schemas, domains, every stored column type,
 keys, references, CHECK constraints, defaults, generated and identity columns,
-views, index definitions, sequence positions and row policies. The import
+views, index definitions, identity positions, standalone sequences and row
+policies. A masked image keeps sequence definitions and restarts them, because
+a position discloses how many values the source issued. The import
 evaluates all constraints on the complete image before publication. SQL roles,
 memberships, privileges and owners stay behind. A table with row security
 therefore admits only the administrator until you create its roles and grant
 access. This format starts with `ZPV2`, or `ZPM2` for a masked branch. Images
-from earlier builds are refused. Only import images from a source you trust.
+from earlier builds are refused. The import also rejects a stored value that is
+not in the canonical form of its column type. Only import images from a source you trust.
 
 An export of a masked branch carries the policy revision and label of its
 latest masking. The import receipt returns them as `policy_revision` and
@@ -322,7 +325,7 @@ Management retries use the database, authenticated principal and request ID to i
 
 Local branch checkpoints require a complete `ZBD1` directory log starting at version zero. Recovery rejects missing logs and nonzero origins before changing any files. It checks each decision against the directory at that version. A nested fork or restore can return `Missing` if its source or parent is unavailable or their scopes differ. Restoring a private snapshot at the top level also returns `Missing` while a live branch remains in that scope. A name stays occupied by the same ID until a replacement can be created. A collected fork that supplied a snapshot still needs its own retirement position.
 
-The same leaf name is available under distinct parents, such as `A/staging` and `B/staging`. A duplicate under the same parent conflicts. Customer isolation still requires [end-to-end verification](verification-map.md) of access decisions. Do not rely on it to separate customers until the implementation passes acceptance tests on a real system.
+The same leaf name is available under distinct parents, such as `A/staging` and `B/staging`. A duplicate under the same parent conflicts. The [acceptance run](verification-map.md#phase-1-acceptance) checks access decisions between customers in one database on one host. Customers still share the server process, its Unix account and its physical resources.
 
 [Admin tests](../formal/local_workspace.py) cover both paths, name reuse and cross-scope refusal. They also exercise two restricted management principals.
 
@@ -433,7 +436,38 @@ The SQL transcripts cover standalone sequences with CACHE 1. Ordinary
 nextval and setval calls publish immediately. CREATE and ALTER SEQUENCE
 RESTART keep their state private until commit. Each session tracks currval
 by sequence OID. The direct function calls in these checks do not establish
-support for arbitrary expressions containing sequence operations.
+support for arbitrary expressions containing sequence operations. A scoped
+credential needs `write` for nextval and setval, `read` for currval and
+`schema` to define a sequence. `pg_sequences` lists each sequence. `pg_class`
+does not. A [review](agent-work.md) blocks when the work branch created,
+advanced, altered or dropped a standalone sequence, because no column shows
+where its values went.
+
+### Column types
+
+A table can store every type below. Values, type modifiers, ordering, errors
+and text and binary transfers match PostgreSQL 18.7 in the
+[typed branch check](../formal/local_portable.py), across restart, export and
+import.
+
+| Type | Keys, indexes and ORDER BY |
+| --- | --- |
+| `smallint`, `integer`, `bigint`, `boolean`, `text`, `varchar(n)`, `bytea` | Yes |
+| `real`, `double precision`, `numeric(p,s)`, `char(n)`, `uuid` | Yes |
+| `date`, `time(p)`, `timestamp(p)`, `timestamptz(p)`, `interval` | Yes |
+| `jsonb`, `integer[]`, `bigint[]`, `boolean[]`, `text[]` | Equality only. Others report `0A000`. |
+
+- Assignment applies PostgreSQL's implicit and assignment casts. Ordering
+  follows SQL values, so `1.0` and `1.00` collide in a unique `numeric` key.
+- `timestamptz` is stored in UTC and displayed in the session time zone. A
+  CHECK, generated column, index predicate or row policy is refused with
+  `0A000` if its meaning depends on the session time zone.
+- Dates and timestamps cover years 1 to 9999 and infinity. Named time zones
+  are UTC, Tokyo and New York.
+- Identity and `serial` need `integer` or `bigint`. ALTER COLUMN TYPE
+  reads `integer`, `bigint`, `boolean`, `text` and `varchar` columns and
+  produces any of these except `varchar`. Other types report `0A000`.
+- INSERT ... SELECT cannot copy an array column.
 
 Stored integer, bigint, boolean and text arrays and JSONB support subscript
 updates. Array extension preserves lower bounds and fills gaps with SQL
@@ -460,7 +494,6 @@ For focused comparisons, run the following scripts under
   including all catalogs returned by the pinned server.
 - `scalar_wire_process.py` compares decimal arithmetic, row comparisons,
   temporal literals, character operations and UUID and JSONB wire formats.
-  Scalar expression support exceeds the types available for stored columns.
   Named zone conversion covers UTC, Tokyo from 1952 and New York from 2007.
 - `domain_process.py` covers scalar domain casts, named and generated CHECK
   diagnostics, conditional evaluation, transactional DROP and restart.
@@ -1037,7 +1070,7 @@ Inside an explicit transaction, the server reports changes at the end of the Que
 
 The [PostgreSQL comparison procedure](compatibility-checks.md) distinguishes calibration of the comparator from measurements on the product.
 
-See the [prerequisites for implementation](preflight.md) for each operation's acceptance procedure and the items awaiting implementation. The [verification map and boundary cases](verification-map.md) describe the expected results fixed in advance, when to use live systems or formal models and which product checks remain.
+See the [prerequisites for implementation](preflight.md) for each operation's acceptance procedure and the items awaiting implementation. The [verification map and boundary cases](verification-map.md) describe the expected results fixed in advance, when to use live systems or formal models and which product checks remain. `nix develop -c tools/verify acceptance full` runs every Phase 1 workflow on release processes.
 
 | Evidence | What it establishes |
 | --- | --- |

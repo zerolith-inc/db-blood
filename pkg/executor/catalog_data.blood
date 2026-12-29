@@ -135,8 +135,10 @@ priv fn add_attribute(mut data: CatalogData, oid: str, col: catalog.Field, numbe
     data.attributes.push([.Some(oid.clone()), .Some(col.name.clone()), .Some("$type_id"),
         .Some("$number"), .Some("${field_modifier(col)}"), .Some(pg_bool(required)), .Some(pg_bool(col.serial || !col.generated.is_empty() || !col.default_expr.is_empty())),
         .Some(col.identity.clone()), .Some(if col.generated.is_empty() { "" } else { "s" }),
-        .Some("f"), .Some(if col.collation == "C" { "950" } else if col.collation == "POSIX" { "951" } else if col.stored_oid == 0 && col.numeric.is_none() && (col.kind is .TextC || col.kind is .Varchar(_)) { "100" } else { "0" })])
+        .Some("f"), .Some(if col.collation == "C" { "950" } else if col.collation == "POSIX" { "951" } else { type_collation(type_id) })])
 }
+
+priv fn type_collation(oid: u64) -> str { if oid == 25 || oid == 1042 || oid == 1043 || oid == 1009 { "100" } else if oid == 19 { "950" } else { "0" } }
 
 // PostgreSQL makeObjectName shortens the longer component first, taking
 // a byte from the column on ties. Clip both at UTF-8 boundaries only after
@@ -228,6 +230,15 @@ priv fn catalog_snapshot(mut e: transactions.Engine, tx: u64, database: str, pat
 
 priv fn append_relations(mut data: CatalogData, mut e: transactions.Engine, tx: u64, temp: Option<str>)
     fails { transactions.Error, branches.Error, catalog.Error } {
+    if temp.is_none() {
+        let sequences = catalog.sequences()
+        for entry in e.scan(tx, sequences.lower, sequences.upper)? {
+            let .Some(bytes) = entry.value else { fail catalog.Error.Corrupt }
+            let (space, name) = relation_parts(catalog.sequence_name(entry.key)?)
+            let seq = decode_sequence(bytes)?
+            data.sequences.push([.Some(space), .Some(name), if seq.called { .Some("${seq.last}") } else { .None }])
+        }
+    }
     let range = catalog.tables()
     for entry in e.scan(tx, range.lower, range.upper)? {
         let .Some(bytes) = entry.value else { fail catalog.Error.Corrupt }
@@ -289,10 +300,12 @@ priv fn append_relations(mut data: CatalogData, mut e: transactions.Engine, tx: 
             let generated: Option<str> = .None
             if !col.default_expr.is_empty() || !col.generated.is_empty() {
                 let raw = if col.generated.is_empty() { col.default_expr } else { col.generated }
-                if (try bind_expression(table, "", "", raw)) is .Ok(expr) && (try deparse_value(table, expr)) is .Ok(text) {
-                    if expr.op is .Literal && expr.value.is_some() && (expr.field.oid == 705 || expr.field.oid == 25) {
-                        if field_oid(col) == 25 { text = "${text}::text" }
-                        if field_oid(col) == 1043 { text = "${text}::character varying" }
+                if (try bind_expression(table, raw)) is .Ok(expr) && (try deparse_value(table, expr)) is .Ok(text) {
+                    if expr.op is .Literal && expr.value is .Some(constant) && (expr.field.oid == 705 || custom_type(expr.field.oid)) {
+                        if custom_field(col) && expr.field.oid == 705 { text = default_text(field_oid(col), constant) ?? text }
+                        else if custom_type(expr.field.oid) { text = default_text(expr.field.oid, constant) ?? text }
+                        else if field_oid(col) == 25 { text = "${text}::text" }
+                        else if field_oid(col) == 1043 { text = "${text}::character varying" }
                     }
                     data.defaults.push([.Some(id.clone()), .Some("$number"), .Some(text.clone())])
                     if col.generated.is_empty() { default_value = .Some(text) } else { generated = .Some(text) }
@@ -339,9 +352,9 @@ priv fn append_relations(mut data: CatalogData, mut e: transactions.Engine, tx: 
             } else { add_attribute(mut data, key, col, 1, false) }
             let unique = idx.primary || idx.index.unique
             let width = "${idx.index.tail.len()+1}"
-            let collation = if col.kind is .TextC || col.kind is .Varchar(_) { "100" } else { "0" }
+            let collation = type_collation(field_oid(col))
             let keys = "${attribute_number(table,idx.index.column)}"
-            let classes = index_opclass(col.kind, idx.index.pattern)?
+            let classes = index_opclass(col.kind, idx.index.pattern, field_oid(col))?
             let options = "0"
             let field = identifier(col.name)
             let expression: Option<str> = .None
@@ -359,9 +372,9 @@ priv fn append_relations(mut data: CatalogData, mut e: transactions.Engine, tx: 
                 field = "$field, $part"
                 fields.push(part)
                 keys = "$keys ${attribute_number(table,pos)}"
-                classes = "$classes ${index_opclass(other.kind, "")?}"
+                classes = "$classes ${index_opclass(other.kind, "", field_oid(other))?}"
                 options = "$options 0"
-                let coll = if other.kind is .TextC || other.kind is .Varchar(_) { "100" } else { "0" }
+                let coll = type_collation(field_oid(other))
                 collation = "$collation $coll"
             }
             let included: Vec<str> = []
@@ -375,7 +388,7 @@ priv fn append_relations(mut data: CatalogData, mut e: transactions.Engine, tx: 
             let include = if included.is_empty() { "" } else { " INCLUDE (${std.text.join(included, ", ")})" }
             let predicate: Option<str> = .None
             if !idx.index.predicate.is_empty() {
-                let expr = bind_predicate(table,"","",idx.index.predicate) ?? fail catalog.Error.Corrupt
+                let expr = bind_predicate(table, idx.index.predicate) ?? fail catalog.Error.Corrupt
                 predicate = .Some(deparse_value(table,expr) ?? fail catalog.Error.Corrupt)
             }
             let clause = if predicate is .Some(raw) { " WHERE $raw" } else { "" }
@@ -474,6 +487,12 @@ priv fn catalog_rows(data: CatalogData, name: str) -> Vec<Vec<Option<str>>> {
         "pg_opclass" => [
             [.Some("10003"), .Some("bool_ops"), .Some("t")], [.Some("10006"), .Some("bytea_ops"), .Some("t")],
             [.Some("1978"), .Some("int4_ops"), .Some("t")], [.Some("3124"), .Some("int8_ops"), .Some("t")],
+            [.Some("1979"), .Some("int2_ops"), .Some("t")], [.Some("10012"), .Some("float4_ops"), .Some("t")],
+            [.Some("3123"), .Some("float8_ops"), .Some("t")], [.Some("10004"), .Some("bpchar_ops"), .Some("t")],
+            [.Some("3122"), .Some("date_ops"), .Some("t")], [.Some("10038"), .Some("time_ops"), .Some("t")],
+            [.Some("3128"), .Some("timestamp_ops"), .Some("t")], [.Some("3127"), .Some("timestamptz_ops"), .Some("t")],
+            [.Some("10022"), .Some("interval_ops"), .Some("t")], [.Some("3125"), .Some("numeric_ops"), .Some("t")],
+            [.Some("10065"), .Some("uuid_ops"), .Some("t")],
             [.Some("3126"), .Some("text_ops"), .Some("t")], [.Some("4217"), .Some("text_pattern_ops"), .Some("f")],
             [.Some("4218"), .Some("varchar_pattern_ops"), .Some("f")],
         ],

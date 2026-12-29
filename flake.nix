@@ -90,11 +90,17 @@
               platforms = supportedSystems;
             };
           };
+          # Ubuntu 24.04 packages no llhttp library, so release binaries link it
+          # statically instead of depending on a runtime host package.
+          llhttpStatic = pkgs.llhttp.overrideAttrs (old: {
+            outputs = [ "out" ];
+            cmakeFlags = (old.cmakeFlags or [ ]) ++ [ "-DLLHTTP_BUILD_STATIC_LIBS=ON" "-DLLHTTP_BUILD_SHARED_LIBS=OFF" ];
+          });
           # Compiler and static C libraries for portable release binary builds
-          # linked against the host OS toolchain and system libcurl.
+          # linked against the host OS toolchain, libcurl, OpenSSL and libxml2.
           releaseDeps = pkgs.symlinkJoin {
             name = "zerolith-release-deps";
-            paths = [ blood pgQuery pgPglz ];
+            paths = [ blood pgQuery pgPglz llhttpStatic ];
           };
         in
         {

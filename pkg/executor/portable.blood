@@ -3,7 +3,8 @@ namespace executor
 // ZPV2 is a logical SQL image. ZPM2 is the same image preceded by the
 // framed policy of its masked lineage. Big-endian lengths and counts are u64,
 // OIDs are u32. Only the current SQL catalog and row codecs are accepted.
-// Schemas, domains and row security precede the tables. Definitions,
+// Schemas, domains, row security and standalone sequences precede the
+// tables. A raw image keeps each sequence position. Definitions,
 // constraints and views use their catalog encodings. Postings, uniqueness
 // entries and planner estimates are rebuilt. A trailing SHA-256 covers the
 // header and body. Trust in the complete file digest must come from outside
@@ -51,6 +52,21 @@ priv fn write_metadata(mut out: Vec<u8>, db: branches.Database, reader: u64) fai
     frame(mut out, row_security(catalog.authorization(db.get(reader, catalog.authorization_key())?)?))
 }
 
+// A masked image restarts each sequence. Its position would disclose how
+// many values the source issued.
+priv fn write_sequences(mut out: Vec<u8>, db: branches.Database, reader: u64, restart: bool) -> u64
+    fails { branches.Error, catalog.Error } {
+    let sequences = view_sequences(db, reader)?
+    out.push_u64_be(sequences.len())
+    for (name, state) in sequences {
+        let seq = state
+        if restart { seq.last = seq.start; seq.called = false }
+        write_relation(mut out, db, reader, name)?
+        frame(mut out, std.bytes.of_str(std.json.encode(seq)))
+    }
+    sequences.len()
+}
+
 // Roles, memberships, privileges and owners stay behind. Policies belong to
 // the schema: without them an imported table would show hidden rows.
 priv fn row_security(state: catalog.Authorization) -> Vec<u8> {
@@ -88,7 +104,7 @@ priv fn serialize_view(db: branches.Database, reader: u64, tables: Vec<Image>, r
     if policy is .Some(item) { frame(mut out, item.encode()?) }
     out.push_u64_be(mark(db, reader, catalog.oid_counter())?)
     write_metadata(mut out, db, reader)?
-    let defined = 0u64
+    let defined = write_sequences(mut out, db, reader, sanitized.is_some())?
     out.push_u64_be(tables.len())
     for image in tables {
         let table = image.table
@@ -246,6 +262,17 @@ priv fn Installation.metadata(mut dest: Installation, mut r: std.bytes.Reader) f
     }
 }
 
+priv fn Installation.sequences(mut dest: Installation, mut r: std.bytes.Reader) fails { catalog.Error } {
+    for _ in 0..number(mut r)? {
+        let name = read_identifier(mut r)?
+        let oid = dest.relation(mut r, name, [])?
+        let data = block(mut r)?
+        let seq = decode_sequence(data)?
+        if seq.oid != oid || !valid_sequence(seq) || std.bytes.of_str(std.json.encode(seq)) != data { fail .Corrupt }
+        dest.add(catalog.sequence_key(name)?, move data)?
+    }
+}
+
 priv fn Installation.table(mut dest: Installation, mut r: std.bytes.Reader)
     needs { Pglz } fails { catalog.Error, Diagnostic } {
     let schema = block(mut r)?
@@ -277,7 +304,7 @@ priv fn Installation.table(mut dest: Installation, mut r: std.bytes.Reader)
         let key = catalog.definition(table.name, name)?
         let index = catalog.read_index(table, key, data)?
         if index.constraint_oid != 0 { dest.claim(index.constraint_oid)? }
-        if !index.predicate.is_empty() { let _ = bind_predicate(table, "", "", index.predicate)? }
+        if !index.predicate.is_empty() { let _ = bind_predicate(table, index.predicate)? }
         dest.add(move key, move data)?
         image.indexes.push(.{ id: .{ branch: 0, oid }, created, index })
     }
@@ -299,6 +326,7 @@ priv fn Installation.table(mut dest: Installation, mut r: std.bytes.Reader)
         let data = block(mut r)?
         let (values, stored) = catalog.decode_canonical_row(table, data)?
         check_heap_width(values[..stored])?
+        for i in 0..values.len() { if !stored_form(table.columns[i], values[i]) { fail catalog.Error.Corrupt } }
         let heap = catalog.heap(table.name, id)?
         for key in row_entries(table, indexes, .{ id, values: values.clone() })? { dest.add(key.clone(), heap.clone())? }
         dest.add(move heap, move data)?
@@ -327,6 +355,7 @@ priv fn decode_image(bytes: Vec<u8>) -> Vec<types.Change> needs { Pglz } fails {
     }
     dest.number(catalog.oid_counter(), high)?
     dest.metadata(mut r)?
+    dest.sequences(mut r)?
     for _ in 0..number(mut r)? { dest.table(mut r)? }
     if !r.is_empty() { fail catalog.Error.Corrupt }
     // Constraints can span tables, so evaluate them on the whole image.
@@ -340,8 +369,8 @@ priv fn decode_image(bytes: Vec<u8>) -> Vec<types.Change> needs { Pglz } fails {
     for item in dest.security.tables {
         let table = for image in dest.images { if image.storage == item.table { break image.table } } else { fail catalog.Error.Corrupt }
         for rule in item.policies {
-            let _ = bind_predicate(table, "", "", rule.predicate)?
-            let _ = bind_predicate(table, "", "", rule.check)?
+            let _ = bind_predicate(table, rule.predicate)?
+            let _ = bind_predicate(table, rule.check)?
         }
     }
     // Ordinary writes coalesce repeated keys. Reject duplicate primary

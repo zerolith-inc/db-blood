@@ -209,7 +209,7 @@ See [Choosing verification methods and understanding their limits](verification-
 
 | AEL source | Contract | Current evidence |
 | --- | --- | --- |
-| [Phase 1](../.ael/phase1.k) | Release scope, library boundaries and end-to-end acceptance scenarios. | Planned product checks. |
+| [Phase 1](../.ael/phase1.k) | Release scope, library boundaries and end-to-end acceptance scenarios. | [39 workflows](verification-map.md#phase-1-acceptance) on release processes. |
 | [Reviewed changes](../.ael/agent_work.k) | Explicit approval, validation and shared limits. | [Three-way rules](../formal/Changes.lean), [review](../formal/Review.tla), [budgets](../formal/Budget.tla) and [target SQL](../formal/postgres/review.py). |
 | [Workspace protection](../.ael/workspaces.k) | Masked copies, attribution, checkpoints and retained bytes. | [Bounded Alloy lineage checks](../formal/Masked.als). |
 | [Failure replay](../.ael/simulation.k) | Runtime boundaries, outcome lookup, failure schedules and independent checks. | [Tracked transaction model](../formal/Outcome.tla). Product replay pending. |
@@ -223,7 +223,7 @@ See [Choosing verification methods and understanding their limits](verification-
 | [ORM workloads](../.ael/orm_reference.k) | Native migrations, relations, rollback and reconnect. | [Five PostgreSQL clients](orm-reference.md) with captured SQL and an independent check of generated constraints. |
 | [Fork order](../.ael/fork_order.k) | Distinguish fork request, publication and parent acknowledgement. | [Two-row interleavings](../formal/ForkOrder.tla). |
 | [Local replay](../.ael/recovery_order.k) | Distinguish surviving log records, sync, publication and acknowledgement. | [Two local batches and repeated restart](../formal/RecoveryOrder.tla), [Blood process tests](../tools/kv-recovery). |
-| [PostgreSQL](../.ael/postgres.k) | Wire sessions, SQL, catalogs, privileges and nine client workflows. | [Direct SQL](../pkg/executor/direct_tests.blood) on local branches and PostgreSQL reference checks. [Local psql and libpq checks](verification-map.md#m6-local-connections) cover a subset of the client matrix. |
+| [PostgreSQL](../.ael/postgres.k) | Wire sessions, SQL, catalogs, privileges and nine client workflows. | [Direct SQL](../pkg/executor/direct_tests.blood) on local branches and PostgreSQL reference checks. [Local connections](verification-map.md#m6-local-connections) and [all nine clients](verification-map.md#phase-1-acceptance) on `main` and a work branch. |
 | [Agent workspaces](../.ael/control.k) | Database and branch grants, CLI, API, TTL, request replay and activity. | [Dispatch and expiry](../formal/Admission.tla) and [history window laws](../formal/HistoryWindow.lean). [Local CLI and API checks](../formal/local_workspace.py) use the administrator socket. |
 | [Key order](../.ael/key_order.k) | Ordered composite keys and null placement. | [Lean framing laws](../formal/KeyOrder.lean) and [PostgreSQL ordering and COPY checks](../formal/postgres/transfer.py). |
 | [Record validation](../.ael/records.k) | Block boundaries, compaction and retention. | [Finite binary example](../formal/records.py) with corrupted and truncated records. |

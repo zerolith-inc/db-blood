@@ -26,19 +26,19 @@ priv fn check_required(table: catalog.Table, i: u64, value: keys.Value) fails { 
 // Each posting includes its heap locator, even for duplicate values and NULL.
 priv fn index_member(table: catalog.Table, index: catalog.Index, row: Record) -> bool fails { Diagnostic } {
     if index.predicate.is_empty() { return true }
-    let expr = bind_predicate(table, "", "", index.predicate)?
+    let expr = bind_predicate(table, index.predicate)?
     evaluate_column(table, row.values, expr)? == .Some("t")
 }
 
-priv fn index_value(idx: catalog.Index, row: Record) -> keys.Value {
+priv fn index_value(table: catalog.Table, idx: catalog.Index, row: Record) -> keys.Value fails { Diagnostic } {
     let cell = row.values[idx.column]
     if idx.lower && cell is .Text(value) { return .Text(std.text.ascii_lower_str(value)) }
-    cell.clone()
+    key_cell(table.columns[idx.column], cell)?
 }
 
 priv fn post(mut e: transactions.Engine, tx: u64, table: catalog.Table, idx: catalog.Index, row: Record, present: bool)
     needs { Pglz } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
-    let indexed = index_value(idx,row)
+    let indexed = index_value(table,idx,row)?
     if present { check_index_size(table.name, idx.name, indexed)? }
     let kind = table.columns[idx.column].kind
     let key = catalog.index(table.name, idx.name, kind, indexed, row.id)?
@@ -64,8 +64,8 @@ priv fn uniqueness_key(table: catalog.Table, item: WriteIndex, row: Record) -> O
     let i = item.index.column
     if !item.primary && !item.index.unique { return .None }
     if !index_member(table,item.index,row)? { return .None }
-    let values = key_values(row.values, i, item.index.tail)
-    if item.index.lower { values[0] = index_value(item.index,row) }
+    let values = key_cells(table, row.values, i, item.index.tail)?
+    if item.index.lower { values[0] = index_value(table,item.index,row)? }
     if !item.primary && !item.index.nulls_equal && values.contains(.Null) { return .None }
     let owner = if item.primary { table.name } else { item.index.name }
     .Some(catalog.composite(owner, key_kinds(table, i, item.index.tail), values)?)
@@ -117,6 +117,8 @@ priv fn resolve_values(table: catalog.Table, targets: [(str, i32)], rows: Vec<Ve
             serial = .Some(i)
         }
     }
+    let defaults: Vec<keys.Value> = []
+    if !rows.is_empty() { for field in table.columns { defaults.push(default_value(field)?) } }
     let batch: Vec<InsertRow> = []
     let range_error = false
     for row in rows {
@@ -135,8 +137,7 @@ priv fn resolve_values(table: catalog.Table, targets: [(str, i32)], rows: Vec<Ve
             let (_, position) = targets[row.len()]
             fail Diagnostic { code: "42601", position }
         }
-        let values: Vec<keys.Value> = []
-        for field in table.columns { values.push(default_value(field)?) }
+        let values = defaults.clone()
         let generate = serial
         for i in 0..row.len() {
             if row[i] is .Default { continue }
@@ -149,8 +150,8 @@ priv fn resolve_values(table: catalog.Table, targets: [(str, i32)], rows: Vec<Ve
             let kind = table.columns[pos].kind
             // A numeric assignment cast runs after unknown literals in
             // the entire VALUES list have been resolved.
-            if field.stored_oid != 0 {
-                values[pos] = stored_input(field,row[i],offsets[i])?
+            if custom_field(field) || custom_operand(row[i], params) {
+                values[pos] = assign_operand(field, row[i], mut params, offsets[i])?
             } else if row[i] is .Parameter(n) {
                 values[pos] = resolve_parameter(mut params, n, kind, offsets[i], 0)?
             } else if numeric_overflow(kind, row[i]) {
@@ -189,7 +190,7 @@ priv fn buffer_returning(mut data: Vec<Record>, move record: Record, sources: [u
 priv fn return_rows(mut fetch: Fetch, table: catalog.Table, oid: u32, move sources: Vec<u64>,
     move data: Vec<Record>, move command: str, joined: Option<WriteJoin> = .None) -> Output needs { std.sys.Clock } fails { Diagnostic, catalog.Error } {
     let fields = if joined is .Some(source) { source.fields.clone() } else { row_fields(table, oid, sources) }
-    fetch = .{ until: fetch.until, limit: fetch.limit, formats: std.mem.replace(mut fetch.formats, []),
+    fetch = .{ until: fetch.until, time_zone: fetch.time_zone.clone(), limit: fetch.limit, formats: std.mem.replace(mut fetch.formats, []),
         sources: move sources, command: move command, data: move data }
     take_rows(mut fetch, fields)?
 }
@@ -200,7 +201,7 @@ priv fn insert_rows(mut e: transactions.Engine, tx: u64, now: u64, table: catalo
     needs { Pglz, std.sys.Fs, commit.Events, std.sys.Clock }
     fails { Diagnostic, catalog.Error, transactions.Error, branches.Error, commit.Error, std.sys.IoError } {
     let values = resolve_values(table, targets, rows, at, mut params)?
-    let list = return_list(table,at)?
+    let list = return_list(table,at,false,params.time_zone)?
     let projection = returning_projection(table, returning, fetch)?
     let .Some(batch) = move values else { fail Diagnostic { code: "22003" } }
     command_started = true
@@ -282,14 +283,14 @@ priv fn resolve_assignment(table: catalog.Table, assignment: Option<parser.Compa
         if set.value is .Default { return .Some((pos, default_value(field)?)) }
         if field.identity == "a" || !field.generated.is_empty() { fail Diagnostic { code: "428C9" } }
         if !at.subscripts.is_empty() { return .Some((pos,.Null)) }
-        if field.stored_oid != 0 { return .Some((pos,stored_input(field,set.value,at.assignment)?)) }
         if set.value is .Expression(raw) {
-            let expr = bind_expression(table,params.role,params.role,raw)?
-            if field_oid(field) != expr.field.oid && !(numeric_type(field_oid(field)) && numeric_type(expr.field.oid)) {
+            let expr = bind_expression(table, raw, viewer(params))?
+            if !assignable(expr.field.oid, field_oid(field)) {
                 fail Diagnostic { code: "42804", position: at.assignment }
             }
             return .Some((pos,.Null))
         }
+        if custom_field(field) || custom_operand(set.value, params) { return .Some((pos, assign_operand(field, set.value, mut params, at.assignment)?)) }
         if set.value is .CurrentUser { return .Some((pos, convert(field.kind, .String(params.role.clone()), at.assignment)?)) }
         numeric_input(set.value, at.assignment)?
         let kind = table.columns[pos].kind
@@ -326,9 +327,9 @@ priv fn modify(mut e: transactions.Engine, tx: u64, now: u64, table: catalog.Tab
     mut params: Parameters, mut fetch: Fetch, mut command_started: bool, mut refs: References) -> Output
     needs { Pglz, std.sys.Fs, commit.Events, std.sys.Clock } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error, commit.Error, std.sys.IoError } {
     let filter = stored_filter(table, predicate, at, mut params)?
-    let list = return_list(table,at)?
+    let list = return_list(table,at,false,params.time_zone)?
     let action = if assignment.is_some() { "update" } else { "delete" }
-    let condition = bind_predicate(table,params.role,params.role,at.condition)?
+    let condition = bind_predicate(table, at.condition, viewer(params))?
     let candidates = records(mut e, tx, table, if excluded { .Never } else { filter }, plan.path, .Constant, access, action)?
     let projection = if joined is .Some(source) { Projection { width: source.returning.len(), sources: source.returning.clone() } }
         else { returning_projection(table, returning, fetch)? }
@@ -353,12 +354,12 @@ priv fn modify(mut e: transactions.Engine, tx: u64, now: u64, table: catalog.Tab
     for index in plan.writes {
         if index.primary && e.get(tx, catalog.referenced(table.name)?)?.is_some() { primary = .Some(index.index.column) }
     }
-    let expression: Option<Scalar> = if assignment is .Some(set) && set.value is .Expression(raw) && table.columns[pos].stored_oid == 0 {
-        .Some(bind_expression(table,params.role,params.role,raw)?)
+    let expression: Option<Scalar> = if assignment is .Some(set) && set.value is .Expression(raw) {
+        .Some(bind_expression(table, raw, viewer(params))?)
     } else { .None }
     for candidate in candidates {
         check_time(e.deadline())?
-        if !at.condition.is_empty() && evaluate_column(table,candidate.values,condition)? != .Some("t") { continue }
+        if !at.condition.is_empty() && evaluate_column(table,candidate.values,condition,params.time_zone)? != .Some("t") { continue }
         if assignment is .Some(set) && set.value is .Default && (table.columns[pos].serial || !table.columns[pos].identity.is_empty()) {
             let .Some(n) = e.next_serial(tx, now, catalog.relation_oid(table.name)?, catalog.serial_counter(object.oid), candidate.id)?
                 else { fail Diagnostic { code: "2200H" } }
@@ -376,8 +377,8 @@ priv fn modify(mut e: transactions.Engine, tx: u64, now: u64, table: catalog.Tab
         let .Some(bytes) = locked(mut e, tx, key)? else { continue }
         let old = Record { id: candidate.id, values: catalog.decode_row(table, bytes)? }
         // Recheck the predicate against the latest locked row.
-        if !at.condition.is_empty() && evaluate_column(table,old.values,condition)? != .Some("t") { continue }
-        if !accepts(filter, old.values) || !permits_row(access, old.values, action)? { continue }
+        if !at.condition.is_empty() && evaluate_column(table,old.values,condition,params.time_zone)? != .Some("t") { continue }
+        if !accepts(filter, old.values)? || !permits_row(access, old.values, action)? { continue }
         if joined is .Some(source) {
             if old.values != candidate.values {
                 let .Some((i, cell)) = join_match(source, old.values, table.columns[pos])? else { continue }
@@ -389,11 +390,8 @@ priv fn modify(mut e: transactions.Engine, tx: u64, now: u64, table: catalog.Tab
             changes[changes.len()-1] = (pos,assign_subscript(table.columns[pos],old.values[pos],at.subscripts,set.value)?)
         }
         if expression is .Some(expr) {
-            let result = evaluate_column(table,old.values,expr)?
-            let field = table.columns[pos]
-            let converted = catalog_value(expr.field.oid,result,field_oid(field),0) ?? fail Diagnostic { code: "22003" }
-            let cell = if converted is .Some(text) { bounded(field.kind,convert(field.kind,.String(text.clone()),0)?)? } else { keys.Value.Null }
-            changes[changes.len()-1] = (pos,cell)
+            let result = evaluate_column(table,old.values,expr,params.time_zone)?
+            changes[changes.len()-1] = (pos,assign_cell(table.columns[pos],expr.field.oid,result,params.time_zone,0)?)
         }
         let previous: Option<Vec<keys.Value>> = if primary is .Some(i) { .Some(key_values(old.values, i, table.primary_tail)) } else { .None }
         let prior: Vec<keys.Value> = if list.is_some() && assignment.is_some() { old.values.clone() } else { [] }

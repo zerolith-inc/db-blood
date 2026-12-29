@@ -1,0 +1,129 @@
+namespace executor
+
+// Binary send and receive formats of the types stored as text. Dates and
+// timestamps count from 2000-01-01, and numeric uses base 10000 digits.
+priv const EPOCH_US: i64 = 946684800000000
+
+priv fn custom_wire(oid: u32) -> bool {
+    oid == 700 || oid == 701 || oid == 1700 || oid == 1042 || temporal_type(oid.to_u64())
+}
+
+priv fn numeric_send(text: str) -> Vec<u8> fails { Diagnostic } {
+    let n = decimal_input(text)?
+    let out: Vec<u8> = []
+    if n.special != 0 {
+        for word in [0u16, 0, if n.special == 2 { 0xc000 } else if n.special == 1 { 0xd000 } else { 0xf000 }, 0] { out.push_u16_be(word) }
+        return out
+    }
+    let (weight, _) = decimal_head(n)
+    let groups: Vec<u16> = []
+    let at = weight
+    while !n.digits.is_empty() && (at + 1)*4 > -n.scale {
+        let group = 0u16
+        for i in 0..4 { group = group*10 + digit_at(n, at*4 + n.scale + 3 - i.to_i64()).to_u16() }
+        groups.push(group)
+        at -= 1
+    }
+    while !groups.is_empty() && groups[groups.len()-1] == 0 { let _ = groups.pop() ?? break }
+    out.push_u16_be(groups.len().to_u16())
+    out.push_u16_be((if groups.is_empty() { 0 } else { weight }).to_i16().to_u16())
+    out.push_u16_be(if n.negative { 0x4000 } else { 0 })
+    out.push_u16_be(n.scale.to_u16())
+    for group in groups { out.push_u16_be(group) }
+    out
+}
+
+priv fn numeric_receive(bytes: Vec<u8>) -> str fails { Diagnostic } {
+    if bytes.len() < 8 { fail Diagnostic { code: "08P01" } }
+    let count = std.bytes.load_u16_be(bytes, 0).to_u64()
+    let weight = std.bytes.load_u16_be(bytes, 2).to_i16().to_i64()
+    let sign = std.bytes.load_u16_be(bytes, 4)
+    let scale = std.bytes.load_u16_be(bytes, 6).to_i64()
+    if sign == 0xc000 { return "NaN" }
+    if sign == 0xd000 { return "Infinity" }
+    if sign == 0xf000 { return "-Infinity" }
+    if (sign != 0 && sign != 0x4000) || scale > 16383 { fail Diagnostic { code: "22P03" } }
+    if bytes.len() < 8 + 2*count { fail Diagnostic { code: "08P01" } }
+    if bytes.len() > 8 + 2*count { fail Diagnostic { code: "22P03" } }
+    let digits = ""
+    for i in 0..count {
+        let group = std.bytes.load_u16_be(bytes, 8 + 2*i).to_u64()
+        if group > 9999 { fail Diagnostic { code: "22P03" } }
+        digits = "$digits${"${10000 + group}"[1..]}"
+    }
+    if digits.is_empty() { digits = "0" }
+    let exponent = if count == 0 { 0i64 } else { (weight - count.to_i64() + 1)*4 }
+    let n = decimal_input("${if sign == 0 { "" } else { "-" }}${digits}e$exponent")?
+    decimal_round(mut n, scale, true)
+    decimal_output(n)?
+}
+
+// None marks a type whose binary form equals its text.
+pub fn binary_output(oid: u64, text: str) -> Option<Vec<u8>> fails { Diagnostic } {
+    let out: Vec<u8> = []
+    if oid == 1700 { return .Some(numeric_send(text)?) }
+    if oid == 700 || oid == 701 {
+        let n = std.num.parse_f64(text) ?? fail Diagnostic { code: "XX000" }
+        if oid == 700 { out.push_u32_be(n.to_f32().to_bits()) } else { out.push_u64_be(n.to_bits()) }
+        return .Some(out)
+    }
+    if !temporal_type(oid) { return .None }
+    let below = text == "-infinity"
+    if below || text == "infinity" {
+        let limit = if below { std.i64.MIN } else { std.i64.MAX }
+        if oid == 1082 { out.push_u32_be((if below { std.i32.MIN } else { std.i32.MAX }).to_u32()); return .Some(out) }
+        out.push_u64_be(limit.to_u64())
+        if oid == 1186 { for _ in 0..2 { out.push_u32_be((if below { std.i32.MIN } else { std.i32.MAX }).to_u32()) } }
+        return .Some(out)
+    }
+    if oid == 1186 {
+        let span = span_value(text, 0)?
+        out.push_u64_be(span.micros.to_u64())
+        out.push_u32_be(span.days.to_u32())
+        out.push_u32_be(span.months.to_u32())
+        return .Some(out)
+    }
+    let stamp = stamp_value(text, oid, "UTC", 0)?
+    if oid == 1082 { out.push_u32_be(((stamp - EPOCH_US)/DAY_US).to_u32()) }
+        else { out.push_u64_be((if oid == 1083 { stamp } else { stamp - EPOCH_US }).to_u64()) }
+    .Some(out)
+}
+
+priv fn binary_input(oid: u64, bytes: Vec<u8>, zone: str) -> str fails { Diagnostic } {
+    if oid == 1700 { return numeric_receive(bytes)? }
+    if oid == 1042 {
+        let text = std.text.from_utf8_slice(bytes) ?? fail Diagnostic { code: "22021" }
+        if text.contains("\0") { fail Diagnostic { code: "22021" } }
+        return text
+    }
+    let width = match oid { 700 | 1082 => 4u64, 1186 => 16u64, _ => 8u64 }
+    if bytes.len() < width { fail Diagnostic { code: "08P01" } }
+    if bytes.len() > width { fail Diagnostic { code: "22P03" } }
+    if oid == 700 { return float_output(std.f32.from_bits(std.bytes.load_u32_be(bytes, 0)).to_f64(), 700)? }
+    if oid == 701 { return float_output(std.f64.from_bits(std.bytes.load_u64_be(bytes, 0)), 701)? }
+    if oid == 1082 {
+        let day = std.bytes.load_u32_be(bytes, 0).to_i32()
+        if day == std.i32.MAX { return "infinity" }
+        if day == std.i32.MIN { return "-infinity" }
+        return stamp_text(day.to_i64()*DAY_US + EPOCH_US, 1082, zone)?
+    }
+    let n = std.bytes.load_u64_be(bytes, 0).to_i64()
+    if oid != 1083 {
+        if n == std.i64.MAX { return "infinity" }
+        if n == std.i64.MIN { return "-infinity" }
+    }
+    if oid == 1186 {
+        let days = std.bytes.load_u32_be(bytes, 8).to_i32().to_i64()
+        let months = std.bytes.load_u32_be(bytes, 12).to_i32().to_i64()
+        // Read the text back, so that both formats share one range.
+        let text = span_text(.{ months, days, micros: n })
+        let _ = span_value(text, 0)?
+        return text
+    }
+    if oid == 1083 {
+        if n < 0 || n > DAY_US { fail Diagnostic { code: "22008" } }
+        return clock_text(n)
+    }
+    if n > 300000000000000000 || n < -300000000000000000 { fail Diagnostic { code: "22008" } }
+    stamp_text(n + EPOCH_US, oid, zone)?
+}

@@ -21,7 +21,7 @@ priv fn append_column(mut table: catalog.Table, col: parser.Column) fails { Diag
     }
     if primary && col.primary { fail Diagnostic { code: "42P16" } }
     if table.columns.len()+table.dropped.len() >= 1600 { fail Diagnostic { code: "54011" } }
-    table.columns.push(.{ name: col.name.clone(), stored_oid: col.stored_oid, collation: col.collation.clone(), numeric: col.numeric, primary: col.primary, required: col.required,
+    table.columns.push(.{ name: col.name.clone(), stored_oid: col.stored_oid, precision: col.precision, collation: col.collation.clone(), numeric: col.numeric, primary: col.primary, required: col.required,
         default_expr: col.default_expr.clone(), generated: col.generated.clone(), identity: col.identity.clone(),
         serial: col.kind is .Serial, is_name: col.kind is .Name,
         kind: match col.kind { .Serial | .Int4 => .Int4, .Name | .Text => .TextC, .Boolean => .Boolean, .Varchar(n) => .Varchar(n), .Bytea => .Bytea, .Bigint => .Bigint } })
@@ -377,6 +377,7 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
     let tx = s.tx
     let origins = s.origins
     params.role = current_user(s)
+    params.time_zone = session_zone(s)
     if stmt is .Create { columns, constraints, reference, rules, on_commit, .. } {
         if !temporary && on_commit != "ONCOMMIT_NOOP" { fail Diagnostic { code: "42P16" } }
         if on_commit == "ONCOMMIT_DROP" || on_commit == "ONCOMMIT_DELETE_ROWS" {
@@ -405,7 +406,10 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
             if primary.is_some() || table_primary.is_some() { fail Diagnostic { code: "42P16", position: at.primary } }
             table_primary = .Some(rule.clone())
         }
-        for col in columns { append_column(mut definition, col)? }
+        for col in columns {
+            append_column(mut definition, col)?
+            settle_default(mut definition.columns[definition.columns.len()-1], params.time_zone)?
+        }
         // Resolve after all columns, including forward references. A primary
         // key subsumes UNIQUE on the same column regardless of source order.
         if table_primary is .Some(rule) {
@@ -419,11 +423,13 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
         for field in definition.columns {
             if field.serial && (temporary || !field.primary) { fail Diagnostic { code: "0A000" } }
         }
+        if primary is .Some(i) { check_key(definition, i, definition.primary_tail)? }
         let uniques: Vec<catalog.Index> = []
         for rule in constraints {
             if rule.primary { continue }
             let i = column(definition, rule.column, rule.position)?
             let tail = key_tail(definition, i, rule.tail)?
+            check_key(definition, i, tail)?
             if rule.deferrable && temporary { fail Diagnostic { code: "0A000" } }
             let idx = catalog.Index { name: rule.name.clone(), column: i, tail, unique: true, nulls_equal: rule.nulls_equal,
                 deferrable: rule.deferrable, deferred: rule.deferred }
@@ -460,6 +466,8 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
             offset += 1
         }
         validate_expressions(definition)?
+        for rule in definition.checks { check_stored(definition, rule.raw, params.time_zone)? }
+        for field in definition.columns { check_stored(definition, field.generated, params.time_zone)? }
         if reference is .Some(rule) {
             add_reference(mut e, s, oid + offset, mut definition, rule, false)?
             offset += 1
@@ -515,7 +523,7 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
                 let slot = attribute_number(schema, column(schema,field,0)?)
                 check_views(mut e,tx,schema,.Some(slot),action is .Drop(true),action is .Type(_,_))?
             }
-            alter_column(mut e, tx, now, mut schema, field, action)?
+            alter_column(mut e, tx, now, mut schema, field, action, params.time_zone)?
             return .Command("ALTER TABLE")
         }
         if temporary { put(mut e, tx, catalog.temporary_action(name)?, .None)? }
@@ -598,6 +606,8 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
         },
         .Add { column: col, .. } => {
             append_column(mut schema, col)?
+            settle_default(mut schema.columns[schema.columns.len()-1], params.time_zone)?
+            if col.primary { check_key(schema, schema.columns.len()-1, [])? }
             validate_expressions(schema)?
             if !col.default_expr.is_empty() { populate_default(mut e, tx, schema)? }
             if col.required && col.default_expr.is_empty() && !records(mut e, tx, schema, .All, .Heap)?.is_empty() {
@@ -626,15 +636,18 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
             let first = column(schema, field, 0)?
             let idx = catalog.Index { name: idx_name.clone(), column: first, unique, pattern: pattern.clone(),
                 lower, tail: key_tail(schema,first,tail)?, include: key_tail(schema,first,include)?, predicate: predicate.clone() }
+            check_key(schema, first, idx.tail)?
+            check_stored(schema, predicate, params.time_zone)?
             if lower && field_oid(schema.columns[first]) != 25 && field_oid(schema.columns[first]) != 1043 { fail Diagnostic { code: "42883" } }
             for pos in idx.include { if idx.tail.contains(pos) { fail Diagnostic { code: "42P17" } } }
             if !predicate.is_empty() {
-                let expr = bind_predicate(schema, "", "", predicate)?
+                let expr = bind_predicate(schema, predicate)?
                 let _ = deparse_value(schema,expr) ?? fail Diagnostic { code: "0A000" }
             }
             if e.work_branch(tx)?.is_some() && (lower || !tail.is_empty() || !include.is_empty() || !predicate.is_empty()) {
                 fail Diagnostic { code: "0A000" }
             }
+            if !pattern.is_empty() && custom_field(schema.columns[idx.column]) { fail Diagnostic { code: "42804" } }
             if !pattern.is_empty() && schema.columns[idx.column].kind != .TextC && !(schema.columns[idx.column].kind is .Varchar(_)) { fail Diagnostic { code: "42804" } }
             let oid = allocate_oids(mut e, tx, now, 1)?
             let index_key = catalog.table_key(idx_name)?
@@ -654,7 +667,7 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
                 add_heap_tuple(mut size, row.values)?
                 if index_member(schema,idx,row)? {
                     let values = key_values(row.values,idx.column,idx.tail)
-                    values[0] = index_value(idx,row)
+                    values[0] = index_value(schema,idx,row)?
                     for pos in idx.include { values.push(row.values[pos].clone()) }
                     pack_tuple(mut leaves, values, true)?
                 }

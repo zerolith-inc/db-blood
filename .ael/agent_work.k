@@ -103,7 +103,7 @@ impl.Bind(ref.invariant("exact_review")) {
         impl.file("formal/Review.cfg", purpose = "Check freshness, at most one effect, replay and enabled approvals."),
         impl.file("formal/postgres/review.py", purpose = "Observe cascade, restriction, sequence collision and the shapes of SQL check results on PostgreSQL.")
     ]
-    unverified = [impl.Gap { reason = "Exercise general boolean SELECT expressions as checks, table and column removal, column type changes, privilege and policy changes and distributed approval fencing." }]
+    unverified = [impl.Gap { reason = "Exercise general boolean SELECT expressions as checks, standalone sequence changes, table and column removal, column type changes, privilege and policy changes and distributed approval fencing." }]
 }
 
 impl.Bind(ref.invariant("bounded_work")) {
@@ -118,6 +118,7 @@ impl.Bind(ref.invariant("bounded_work")) {
         impl.file("formal/WorkReservation.tla", purpose = "Interleave two sessions, a retried suffix and uncertain publication with row limits 0..3 and byte limits 0..5."),
         impl.file("formal/WorkReservation.cfg", purpose = "Check both counters against surviving prefixes and terminal outcomes."),
         impl.file("pkg/executor/work_budget_tests.blood", purpose = "Verify atomic row and byte reservations on SQL DML for a shared engine-local principal."),
+        impl.file("pkg/executor/stored_types_tests.blood", purpose = "Reserve every row that MERGE and a data-modifying CTE would change and release it on rollback."),
         impl.file("pkg/executor/work_recovery_tests.blood", purpose = "Recover DML charges with their writes across restart, checkpoint and unknown outcomes."),
         impl.file("pkg/branches/work_recovery_tests.blood", purpose = "Reject truncated charged edits, duplicate checkpoint principals and counter overflow during replay."),
         impl.file("pkg/executor/catalog_budget_tests.blood", purpose = "Verify zero-row byte charges for table and index definitions, rollback and publication."),

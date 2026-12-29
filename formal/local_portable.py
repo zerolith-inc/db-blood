@@ -38,12 +38,18 @@ def source(exe, root, output):
         cli("branch", "create", "B/staging", "--from", "B")
         sql(port, "B/staging", "UPDATE items SET label='other' WHERE id=2", "UPDATE 1\n")
         sql(port, "A/staging", edits[0], "ALTER TABLE\nDELETE 1\nUPDATE 1\n")
+        sql(port, "A/staging", "CREATE SEQUENCE counter", "CREATE SEQUENCE\n")
         grant = cli("access", "grant", "--branch", "A/staging", "--principal", "dev", "--sql-role", "reader",
                     "--rights", "connect,read")
         credential = api("POST", f"/v1/databases/{db}/credentials", 201,
                          dict(request_id="old-login", grant_id=grant["id"], ttl_seconds=600))
         with closing(login(port, "A/staging", credential)) as reader:
             check(reader.execute("SELECT id FROM items").fetchall(), [(2,)])
+            # A nested or sequence write needs the same rights as a plain one.
+            for statement in ["WITH x AS (DELETE FROM items RETURNING id) SELECT id FROM x", "SELECT nextval('counter')",
+                              "WITH x AS (INSERT INTO items VALUES (8,'x',NULL) RETURNING id) SELECT id FROM x",
+                              "MERGE INTO items USING items s ON items.id=s.id WHEN MATCHED THEN DELETE", "DROP SEQUENCE counter"]:
+                check(observed(reader, statement), "42501")
         cut = next(row["head"] for row in cli("branch", "list")["branches"] if row["id"] == child)
         sql(port, "A/staging", "SELECT * FROM items ORDER BY id", "2|child|\n")
         sql(port, "B/staging", "SELECT * FROM items ORDER BY id", "1|base\n2|other\n")
@@ -450,6 +456,179 @@ def relational(exe, root):
             local["stop"](proc, main, signal.SIGKILL)
 
 
+# Every Phase 1 column type, with the constraints, view, policy and
+# standalone sequences that have to follow it. PostgreSQL supplies the
+# expected rows, definitions and errors.
+TYPED = [
+    "CREATE ROLE reader",
+    "CREATE SEQUENCE ticket START 100 INCREMENT 5",
+    "CREATE SEQUENCE spare MINVALUE -3 MAXVALUE 3 START 2 INCREMENT -1 CYCLE",
+    "CREATE TABLE kinds(id uuid PRIMARY KEY, flag boolean, small smallint CHECK (small < 1000), whole integer, big bigint,"
+    " single real, wide double precision, price numeric(10,2) DEFAULT 1.50, label text, code varchar(8), fixed char(4) UNIQUE,"
+    " raw bytea, day date DEFAULT '2024-01-01' NOT NULL, at time, moment timestamp, instant timestamptz, span interval,"
+    " doc jsonb DEFAULT '{}', numbers int[], words text[], brief timestamp(3))",
+    "CREATE UNIQUE INDEX kinds_price ON kinds(price)",
+    "CREATE INDEX kinds_small ON kinds(small)",
+    "CREATE INDEX kinds_instant ON kinds(instant)",
+    "CREATE TABLE notes(id bigint PRIMARY KEY, kind uuid REFERENCES kinds(id) ON DELETE CASCADE, stamp date)",
+    "INSERT INTO kinds VALUES ('A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11', true, -7, 7, 9007199254740993, 1.1, 1e300, 12.345, 'x', 'code',"
+    " 'ab', '\\x00ff', '2024-02-29', '12:34:56.7', '2024-02-29 01:02:03', '2024-02-29 01:02:03+09', '1 mon -2 days 03:04:05',"
+    " '{\"b\": 1, \"a\": [1, null]}', '{1,NULL,3}', '{\"a b\",NULL,c}', '2024-01-01 00:00:00.12345')",
+    "INSERT INTO kinds(id, small, single, wide, price, fixed, day, at, moment, instant, span, numbers, words) VALUES"
+    " ('00000000-0000-0000-0000-000000000002', 30, '-Infinity', 'NaN', 9.5, 'b', 'infinity', '24:00', '-infinity', '1999-12-31 23:59:59.5Z', '-3 days', '{}', '{}'),"
+    " ('00000000-0000-0000-0000-000000000003', 4, 100000000, 0.1, 100, NULL, '0001-01-01', '00:00', '9999-12-31', NULL, '30 days', NULL, NULL)",
+    "INSERT INTO kinds(id, price) VALUES ('00000000-0000-0000-0000-000000000004', -0.5)",
+    "INSERT INTO notes VALUES (1, 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', '2024-03-01'), (2, '00000000-0000-0000-0000-000000000002', NULL)",
+    "CREATE VIEW priced AS SELECT id, price, day FROM kinds",
+    "ALTER TABLE kinds ENABLE ROW LEVEL SECURITY",
+    "CREATE POLICY recent ON kinds TO reader USING (day > '2024-01-15')",
+    "GRANT SELECT ON kinds TO reader",
+    "SELECT nextval('ticket')", "SELECT nextval('ticket')", "SELECT nextval('spare')", "SELECT setval('spare', -3)",
+]
+TYPED_READS = [
+    "SELECT * FROM kinds ORDER BY id",
+    *(f"SELECT id, {column} FROM kinds ORDER BY {column}, id" for column in
+      "small single wide price fixed day at moment instant span".split()),
+    "SELECT id FROM kinds WHERE price = 12.350",
+    "SELECT id FROM kinds WHERE price >= 9.50 ORDER BY id",
+    "SELECT id FROM kinds WHERE small = 30",
+    "SELECT id FROM kinds WHERE instant = '2024-02-28 16:02:03+00'",
+    "SELECT id FROM kinds WHERE fixed = 'ab'",
+    "SELECT id FROM kinds WHERE doc = '{\"a\": [1, null], \"b\": 1}'",
+    "SELECT * FROM priced ORDER BY price",
+    "SELECT * FROM notes ORDER BY id",
+]
+TYPED_WRITES = [
+    "INSERT INTO kinds(id) VALUES ('A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11')",
+    "INSERT INTO kinds(id, price) VALUES ('00000000-0000-0000-0000-000000000009', 9.500)",
+    "INSERT INTO kinds(id, price, fixed) VALUES ('00000000-0000-0000-0000-000000000009', 2, 'ab  ')",
+    "INSERT INTO kinds(id, price, small) VALUES ('00000000-0000-0000-0000-000000000009', 2, 1000)",
+    "INSERT INTO kinds(id, price, small) VALUES ('00000000-0000-0000-0000-000000000009', 2, 40000)",
+    "INSERT INTO kinds(id, price, day) VALUES ('00000000-0000-0000-0000-000000000009', 2, NULL)",
+    "INSERT INTO kinds(id, price, day) VALUES ('00000000-0000-0000-0000-000000000009', 2, '2024-02-30')",
+    "INSERT INTO kinds(id, price, doc) VALUES ('00000000-0000-0000-0000-000000000009', 2, '{')",
+    "INSERT INTO kinds(id, price, fixed) VALUES ('00000000-0000-0000-0000-000000000009', 2, 'abcde')",
+    "INSERT INTO notes VALUES (3, '00000000-0000-0000-0000-000000000009', NULL)",
+    "CREATE SEQUENCE ticket",
+]
+
+
+def observed(conn, statement):
+    """Text rows and column types, or the SQLSTATE."""
+    try:
+        result = conn.execute(statement.encode()).pgresult
+    except psycopg.Error as error:
+        return error.sqlstate
+    names = range(result.nfields)
+    return ([(result.fname(j), result.ftype(j), result.fmod(j)) for j in names],
+            [[result.get_value(i, j) for j in names] for i in range(result.ntuples)])
+
+
+def user_definitions(conn):
+    """The candidate lists CHECK constraints without printing their expressions."""
+    return [conn.execute(query).fetchall() for query in (
+        "SELECT conname, contype, CASE WHEN contype <> 'c' THEN pg_get_constraintdef(oid) END FROM pg_constraint"
+        " WHERE conrelid >= 16384 ORDER BY conname",
+        "SELECT c.relname, pg_get_indexdef(c.oid) FROM pg_class c WHERE c.relkind = 'i' AND c.oid >= 16384"
+        " AND c.relname NOT LIKE 'pg_toast%' ORDER BY c.relname",
+        "SELECT a.attname, pg_get_expr(d.adbin, d.adrelid) FROM pg_attrdef d JOIN pg_attribute a"
+        " ON a.attrelid = d.adrelid AND a.attnum = d.adnum ORDER BY a.attname",
+        "SELECT sequencename, last_value FROM pg_sequences ORDER BY sequencename",
+    )]
+
+
+def reader_view(conn, created):
+    with conn.transaction(force_rollback=True):
+        for statement in created:
+            conn.execute(statement)
+        conn.execute("SET LOCAL ROLE reader")
+        return observed(conn, "SELECT id, day FROM kinds ORDER BY id")
+
+
+def typed(exe, root):
+    """Persist, restart, export and import a branch with every column type."""
+    local["configure"](root)
+    port, reference = local["free_port"](), local["free_port"]()
+    store = root / "databases"
+    store.mkdir(mode=0o700)
+    os.environ["ZEROLITH_DATABASES_DIR"] = str(store)
+    with local["postgres_reference"](root, reference), \
+            closing(psycopg.connect(host=local["HOST"], port=reference, user="postgres", dbname="main", autocommit=True)) as oracle:
+        for statement in TYPED:
+            oracle.execute(statement)
+        expected = [observed(oracle, query) for query in TYPED_READS]
+        errors = [observed(oracle, statement) for statement in TYPED_WRITES]
+        shape = user_definitions(oracle)
+        limited = reader_view(oracle, [])
+        following = [observed(oracle, f"SELECT nextval('{name}')") for name in ("ticket", "spare") for _ in range(2)]
+    check(all(isinstance(state, str) for state in errors), True)
+
+    def verify(conn, rights):
+        for query, rows in zip(TYPED_READS, expected):
+            check((query, observed(conn, query)), (query, rows))
+        for statement, state in zip(TYPED_WRITES, errors):
+            check((statement, observed(conn, statement)), (statement, state))
+        check(user_definitions(conn)[:3], shape[:3])
+        check(reader_view(conn, rights), limited)
+
+    raw, safe, policy = root / "raw", root / "safe", root / "policy.json"
+    with local["running"](exe, root / "db", port) as (proc, main):
+        cli("branch", "create", "typed", "--from", "main")
+        with closing(psycopg.connect(workspace["dsn"](port, "typed"), autocommit=True)) as work:
+            for statement in TYPED:
+                work.execute(statement)
+            verify(work, [])
+        # The parent has none of the child's relations or sequences.
+        check(observed(main, "SELECT nextval('ticket')"), "42P01")
+        local["stop"](proc, main, signal.SIGKILL)
+    with local["running"](exe, root / "db", port) as (proc, main):
+        with closing(psycopg.connect(workspace["dsn"](port, "typed"), autocommit=True)) as work:
+            verify(work, [])
+            columns = work.execute("SELECT c.oid, a.attname, a.attnum, format_type(a.atttypid, a.atttypmod) FROM pg_class c"
+                                   " JOIN pg_attribute a ON a.attrelid = c.oid WHERE c.relname IN ('kinds', 'notes')"
+                                   " AND a.attnum > 0 ORDER BY c.relname, a.attnum").fetchall()
+        head = catalog()["typed"]["head"]
+        with closing(psycopg.connect(workspace["dsn"](port, "typed"), autocommit=True)) as work:
+            check(user_definitions(work)[3], shape[3])
+        cli("branch", "export", "typed", "--at", str(head), "--output", raw)
+        # An unapproved position can hide a future collision with main.
+        review = cli("review", "create", "typed", "--into", "main")
+        check((review["status"], sorted(item["table"] for item in review["conflicts"] if item["reason"] == "unsupported_sequence")),
+              ("blocked", ["spare", "ticket"]))
+        constants = dict(label="hidden", price=None, day="2020-02-02", span="1 day", doc='{"masked": true}', words="{hidden}", moment=None)
+        rules = []
+        for oid, name, number, kind in columns:
+            rule = dict(table_id=int(oid), table_branch=catalog()["typed"]["id"], column_id=int(number), type=kind, action="keep")
+            if name in constants:
+                rule.update(action="null") if constants[name] is None else rule.update(action="constant", value=constants[name])
+            rules.append(rule)
+        policy.write_text(json.dumps(dict(columns=rules, revision="typed-v1")))
+        masked = cli("branch", "mask", "typed-safe", "--from", "typed", "--policy", policy)
+        cli("branch", "export", "typed-safe", "--at", str(masked["version"]), "--output", safe)
+        copies = [cli("branch", "import", image.name, "--input", image, "--admin", "postgres",
+                      "--sha256", sha256(image.read_bytes()).hexdigest()) for image in (raw, safe)]
+        check((copies[1]["policy_revision"], copies[1]["policy_label"]), (masked["policy_revision"], "typed-v1"))
+        check("policy_revision" in copies[0], False)
+        local["stop"](proc, main, signal.SIGKILL)
+    for attempt in range(2):
+        with local["running"](exe, Path(copies[0]["data_dir"]), port) as (proc, main):
+            verify(main, ["CREATE ROLE reader", "GRANT SELECT ON kinds TO reader"])
+            check([observed(main, f"SELECT nextval('{name}')") for name in ("ticket", "spare")], following[attempt::2])
+            with main.transaction(force_rollback=True):
+                main.execute("DELETE FROM kinds WHERE id = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'")
+                check(main.execute("SELECT id FROM notes").fetchall(), [(2,)])
+            local["stop"](proc, main, signal.SIGKILL)
+    with local["running"](exe, Path(copies[1]["data_dir"]), port) as (proc, main):
+        check(user_definitions(main)[:3], shape[:3])
+        check(observed(main, "SELECT DISTINCT label, price, day, span, doc, words, moment FROM kinds")[1],
+              [[b"hidden", None, b"2020-02-02", b"1 day", b'{"masked": true}', b"{hidden}", None]])
+        check(observed(main, "SELECT id, small, instant FROM kinds ORDER BY id")[1],
+              [[row[0], row[2], row[15]] for row in expected[0][1]])
+        # A masked image must not disclose how many values were issued.
+        check([observed(main, f"SELECT nextval('{name}')")[1] for name in ("ticket", "spare")], [[[b"100"]], [[b"2"]]])
+        local["stop"](proc, main, signal.SIGTERM)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
@@ -464,6 +643,10 @@ if __name__ == "__main__":
         full = root / "relational"
         full.mkdir(mode=0o700)
         relational(sys.argv[1], full)
+        every = root / "typed"
+        every.mkdir(mode=0o700)
+        typed(sys.argv[1], every)
     print("Operator catalog: empty databases, interrupted CLI recovery, shared names and restart checked.")
     print("Portable SQL: historical export, independent import, lost reply, restart and overwrite refusal checked.")
     print("Relational SQL: schemas, types, keys, references, checks, identity, views and masked policy checked.")
+    print("Typed SQL: 20 column types, standalone sequences, constraints, policy and masking match PostgreSQL 18.7 after restart and import.")

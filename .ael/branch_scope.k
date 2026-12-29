@@ -99,7 +99,7 @@ impl.Bind(ref.invariant("protected_scope")) {
         impl.file("formal/BranchScope.lean", purpose = "Prove scoped lookup, immutable target checks and same-scope approval laws."),
         impl.file("formal/branch_scope.py", purpose = "Compare scoped observations and portable logical images in a bounded reference model with targeted faults.")
     ]
-    unverified = [impl.Gap { reason = "Check user-defined sequence state and failover between separate hosts." }]
+    unverified = [impl.Gap { reason = "Check failover between separate hosts." }]
 }
 
 impl.Bind(ref.flow("protected_branch_cases")) {
@@ -153,7 +153,8 @@ ael.Flow("portable_sql_cases") {
 
 impl.Bind(ref.flow("portable_sql_cases")) {
     verified_by = [
-        impl.file("formal/local_portable.py", purpose = "Move a historical SQL view through the release CLI and local API. Check one-time delivery, independent psql access, request replay after a lost reply and overwrite refusal across restarts. Compare every catalog definition, row, constraint error, row policy and next identity on the import, and require roles and privileges to stay behind."),
+        impl.file("formal/local_portable.py", purpose = "Move a historical SQL view through the release CLI and local API. Check one-time delivery, independent psql access, request replay after a lost reply and overwrite refusal across restarts. Compare every catalog definition, row, constraint error, row policy and next identity on the import, and require roles and privileges to stay behind. Compare 20 column types, standalone sequences, constraints, a view, a row policy and masked provenance with PostgreSQL 18.7 after restart, export and import. Block a review of a changed sequence."),
+        impl.file("pkg/executor/stored_types_tests.blood", purpose = "Reject imported values that are not canonical for their column type and sequence states that no statement could produce."),
         impl.file("formal/portable_publish.c", purpose = "Kill the release process immediately before the staged import directory becomes visible."),
         impl.file("pkg/branches/export_tests.blood", purpose = "Retain a receipt for a cut earlier than the database selector through branch retirement, checkpoint and recovery."),
         impl.file("formal/BranchScope.lean", purpose = "Prove membership after index reconstruction, independence from private keys and fresh bounded tickets."),

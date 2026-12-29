@@ -128,13 +128,14 @@ impl.Bind(ref.invariant("sql_observations")) {
     ]
     unverified = [
         impl.Gap { reason = "Compare predicates and ordering that require actual tuple locations or transaction and command IDs. PostgreSQL evaluates these values. The candidate currently rejects such reads with 0A000." },
-        impl.Gap { reason = "The unnamed portal transcript covers a subset of SQL. Compare the remaining real clients, SQL transcripts and concurrent schedules against both servers." }
+        impl.Gap { reason = "The 761 Simple Query messages, 12 policy cases and nine client workflows match PostgreSQL. SQL outside those inputs, including BETWEEN, current time functions and aggregates over numeric, is refused with 0A000. Extend the corpus with each added feature and compare the remaining concurrent schedules." }
     ]
 }
 
 impl.Bind(ref.invariant("index_equivalence")) {
     verified_by = [
         impl.file("formal/prisma_process.py", purpose = "Compare backfilled non-NULL keys, repeated NULLs and visibility after failed builds, updates, drops and retries."),
+        impl.file("pkg/executor/stored_types_tests.blood", purpose = "Keep the key form of numeric, floating-point, character, interval and timestamp values in PostgreSQL order, with equal SQL values sharing one key."),
         impl.file("pkg/executor/unique_tests.blood", purpose = "Verify standalone unique posting scans, constraint ownership and fork-local drops."),
         impl.file("pkg/executor/drop_index_tests.blood", purpose = "Check rollback scan bounds, inherited posting removal after restart, table locking and independent index replacement on a fork."),
         impl.file("pkg/executor/planning_tests.blood", purpose = "Choose a visible index for equality and trace its real bounds across rollback and two reads of the same transaction."),

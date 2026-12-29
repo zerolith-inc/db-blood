@@ -69,13 +69,15 @@ priv fn convert(kind: keys.Kind, value: parser.Literal, position: i32) -> keys.V
     }
 }
 
-priv enum RowFilter { All, Never, Any(u64, Vec<keys.Value>), NullTest(u64, bool), Column(u64, keys.Value, parser.Operator) }
+// Any and Column compare the ordered form of the named type. Zero selects
+// the stored value of a type with its own key kind.
+priv enum RowFilter { All, Never, Any(u64, u64, Vec<keys.Value>), NullTest(u64, bool), Column(u64, u64, keys.Value, parser.Operator) }
 
 // A lower bound below the column minimum must still exclude NULL.
 priv fn outside_range(pos: u64, kind: keys.Kind, negative: bool, op: parser.Operator) -> RowFilter {
     if op is .Equal || !negative { return .Never }
     let minimum: keys.Value = if kind is .Int4 { .Int4(std.i32.MIN) } else { .Bigint(std.i64.MIN) }
-    .Column(pos, minimum, op)
+    .Column(pos, 0, minimum, op)
 }
 
 priv fn stored_filter(table: catalog.Table, predicate: Option<parser.Comparison>, at: parser.Locations, mut params: Parameters)
@@ -88,34 +90,44 @@ priv fn stored_filter(table: catalog.Table, predicate: Option<parser.Comparison>
         fail Diagnostic { code: "42883", position: at.comparison }
     }
     let pos = column(table, filter.column, at.filter)?
-    if table.columns[pos].numeric.is_some() { fail Diagnostic { code: "0A000" } }
-    let kind = table.columns[pos].kind
-    column_filter(pos, kind, filter, at, mut params)?
+    column_filter(pos, table.columns[pos], filter, at, mut params)?
 }
 
-priv fn column_filter(pos: u64, kind: keys.Kind, filter: parser.Comparison, at: parser.Locations, mut params: Parameters)
+priv fn column_filter(pos: u64, field: catalog.Field, filter: parser.Comparison, at: parser.Locations, mut params: Parameters)
     -> RowFilter fails { Diagnostic } {
     if filter.op is .IsNull || filter.op is .IsNotNull { return .NullTest(pos, filter.op is .IsNull) }
     if filter.op is .In {
         let values: Vec<keys.Value> = []
+        let oid = 0u64
         for i in 0..filter.alternatives.len()+1 {
             let (item, location) = if i == 0 { (filter.value.clone(), at.operand) } else { filter.alternatives[i-1].clone() }
-            let bound = single_filter(pos, kind, item, .Equal, location, at, mut params)?
-            if bound is .Column(_, cell, _) && !(cell is .Null) { values.push(cell.clone()) }
+            let bound = single_filter(pos, field, item, .Equal, location, at, mut params)?
+            if bound is .Column(_, form, cell, _) {
+                oid = form
+                if !(cell is .Null) { values.push(cell.clone()) }
+            }
         }
-        return .Any(pos, values)
+        return .Any(pos, oid, values)
     }
-    single_filter(pos, kind, filter.value, filter.op, at.operand, at, mut params)?
+    single_filter(pos, field, filter.value, filter.op, at.operand, at, mut params)?
 }
 
-priv fn single_filter(pos: u64, kind: keys.Kind, operand: parser.Literal, op: parser.Operator,
+priv fn single_filter(pos: u64, field: catalog.Field, operand: parser.Literal, op: parser.Operator,
     location: i32, at: parser.Locations, mut params: Parameters) -> RowFilter fails { Diagnostic } {
+    let kind = field.kind
+    if field.stored_oid == 21 && operand is .Parameter(_) {
+        let (_, value) = typed_operand(operand, mut params, 21, location, at.comparison)?
+        let .Some(text) = value else { return .Column(pos, 0, .Null, op) }
+        let n = std.num.parse_i64(text) ?? fail Diagnostic { code: "42883", position: at.comparison }
+        return literal_filter(pos, kind, .Integer(n), op, at, location)?
+    }
+    if custom_field(field) && field.stored_oid != 21 { return typed_filter(pos, field, operand, op, location, at.comparison, mut params)? }
     if operand is .Parameter(n) {
         let value = resolve_parameter(mut params, n, kind, location, at.comparison)?
         if kind is .Int4 && value is .Bigint(number) {
             return literal_filter(pos, kind, .Integer(number), op, at, location)?
         }
-        return .Column(pos, value, op)
+        return .Column(pos, 0, value, op)
     }
     literal_filter(pos, kind, operand, op, at, location)?
 }
@@ -131,7 +143,7 @@ priv fn literal_filter(pos: u64, kind: keys.Kind, operand: parser.Literal, op: p
     if operand is .Integer(number) && numeric_overflow(kind, operand) {
         return outside_range(pos, kind, number < 0, op)
     }
-    .Column(pos, convert(kind, operand, location)?, op)
+    .Column(pos, 0, convert(kind, operand, location)?, op)
 }
 
 priv fn matches_bound(value: keys.Value, target: keys.Value, op: parser.Operator) -> bool {
@@ -146,12 +158,12 @@ priv fn matches_bound(value: keys.Value, target: keys.Value, op: parser.Operator
     }
 }
 
-priv fn accepts(filter: RowFilter, values: [keys.Value]) -> bool {
+priv fn accepts(filter: RowFilter, values: [keys.Value]) -> bool fails { Diagnostic } {
     match filter {
         .All => true,
         .Never => false,
-        .Column(pos, target, op) => matches_bound(values[pos], target, op),
-        .Any(pos, items) => items.contains(values[pos]),
+        .Column(pos, oid, target, op) => matches_bound(filter_cell(oid, values[pos])?, target, op),
+        .Any(pos, oid, items) => items.contains(filter_cell(oid, values[pos])?),
         .NullTest(pos, is_null) => (values[pos] is .Null) == is_null,
     }
 }
@@ -169,7 +181,7 @@ priv fn records(mut e: transactions.Engine, tx: u64, table: catalog.Table, filte
             let key = catalog.definition(table.name, name)?
             let .Some(bytes) = e.get(tx, key)? else { fail Diagnostic { code: "0A000" } }
             let idx = catalog.read_index(table, key, bytes)?
-            if filter is .Column(pos, target, op) && pos == idx.column {
+            if filter is .Column(pos, _, target, op) && pos == idx.column {
                 let kind = table.columns[pos].kind
                 let group = catalog.index_group(table.name, name, kind, target)?
                 if op is .AtLeast {
@@ -193,7 +205,7 @@ priv fn records(mut e: transactions.Engine, tx: u64, table: catalog.Table, filte
         }
         let .Some(bytes) = data else { fail catalog.Error.Corrupt }
         let values = catalog.decode_row(table, bytes)?
-        if !accepts(filter, values) || !permits_row(access, values, command)? { continue }
+        if !accepts(filter, values)? || !permits_row(access, values, command)? { continue }
         out.push(.{ id, values: move values })
     }
     out
@@ -204,7 +216,7 @@ priv struct Tuple { key: Vec<u8>, index: u64 }
 // Engine.scan returns a vector at the Bind cut. Retain the decoded
 // records and only the sort permutation, never a second set of row values.
 priv struct Fetch {
-    until: u64 = 0,
+    until: u64 = 0, time_zone: str = "UTC",
     defer_errors: bool = false, late_error: Option<Diagnostic> = .None,
     limit: u64 = 0,
     formats: Vec<u16> = [],
@@ -230,7 +242,7 @@ priv fn field_oid(field: catalog.Field) -> u64 {
     if field.stored_oid != 0 { field.stored_oid.to_u64() } else if field.numeric.is_some() { 1700 } else if field.is_name { 19 } else { type_oid(field.kind).to_u64() }
 }
 
-priv fn field_modifier(field: catalog.Field) -> i64 { field.numeric ?? type_modifier(field.kind) }
+priv fn field_modifier(field: catalog.Field) -> i64 { field.numeric ?? if field.precision >= 0 { field.precision } else { type_modifier(field.kind) } }
 
 priv fn type_modifier(kind: keys.Kind) -> i64 {
     if kind is .Varchar(n) && n != 0 { return n.to_i64() + 4 }
@@ -267,7 +279,7 @@ priv fn output_order(fields: [Field], sources: [u64], name: str, position: i32) 
 priv fn count_fields(label: str) -> Vec<Field> { [.{ name: label.clone(), oid: 20 }] }
 
 priv fn count_rows(mut fetch: Fetch, size: u64, path: Path, label: str) -> Output needs { std.sys.Clock } fails { Diagnostic, catalog.Error } {
-    fetch = .{ until: fetch.until, limit: fetch.limit, formats: std.mem.replace(mut fetch.formats, []),
+    fetch = .{ until: fetch.until, time_zone: fetch.time_zone.clone(), limit: fetch.limit, formats: std.mem.replace(mut fetch.formats, []),
         sources: [0], data: [.{ id: 0, values: [.Bigint(size.to_i64())] }], path: path.clone() }
     take_rows(mut fetch, count_fields(label))?
 }
@@ -303,13 +315,15 @@ priv fn select_rows(mut e: transactions.Engine, tx: u64, table: catalog.Table, a
         first = pos
         columns.push(.{ kind: table.columns[first].kind, desc: descending })
     }
-    fetch = .{ until: fetch.until, limit: fetch.limit, formats: std.mem.replace(mut fetch.formats, []),
+    fetch = .{ until: fetch.until, time_zone: fetch.time_zone.clone(), limit: fetch.limit, formats: std.mem.replace(mut fetch.formats, []),
         sources: move sources, data: move data, path: path.clone() }
     if !columns.is_empty() {
         let tuples: Vec<Tuple> = []
         for i in 0..fetch.data.len() {
             check_time(fetch.until)?
-            let .Ok(key) = try keys.encode(columns.view_of(), fetch.data[i].values.view_of()[first..first + columns.len()])
+            let cells: Vec<keys.Value> = []
+            for pos in first..first + columns.len() { cells.push(key_cell(table.columns[pos], fetch.data[i].values[pos])?) }
+            let .Ok(key) = try keys.encode(columns, cells)
                 else { fail catalog.Error.Corrupt }
             tuples.push(.{ key, index: i })
         }
@@ -347,12 +361,13 @@ priv fn take_rows(mut fetch: Fetch, fields: Vec<Field>) -> Output needs { std.sy
         let values = std.mem.replace(mut fetch.data[i].values, [])
         let cells: Vec<Option<str>> = []
         for pos in fetch.sources {
+            let zoned = cells.len() < fields.len() && fields[cells.len()].oid == 1184 && fetch.time_zone != "UTC"
             match values[pos] {
                 .Null => cells.push(.None),
                 .Int4(n) => cells.push(.Some("${n}")),
                 .Bigint(n) => cells.push(.Some("${n}")),
                 .Bytea(bytes) => cells.push(.Some(bytea_text(bytes))),
-                .Text(text) => cells.push(.Some(text.clone())),
+                .Text(text) => cells.push(.Some(if zoned { temporal_text(705, text, 1184, fetch.time_zone, 0)? } else { text.clone() })),
                 _ => fail catalog.Error.Corrupt,
             }
         }

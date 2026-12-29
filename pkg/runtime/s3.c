@@ -287,8 +287,13 @@ char *zdb_s3_list(const char *url, const char *bucket, const char *prefix,
     char *body = zdb_s3_get(request, 262144, &length, &status, NULL, 0, NULL);
     curl_free(request);
     if (!body) return NULL;
-    xmlDoc *doc = xmlReadMemory(body, (int)length, NULL, "UTF-8",
-        XML_PARSE_NO_XXE | XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING);
+    // Without NOENT or DTDLOAD no version loads external entities, and page()
+    // rejects any DTD. libxml2 2.13 can also refuse them outright.
+    int options = XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING;
+#if LIBXML_VERSION >= 21300
+    options |= XML_PARSE_NO_XXE;
+#endif
+    xmlDoc *doc = xmlReadMemory(body, (int)length, NULL, "UTF-8", options);
     free(body);
     if (!doc) return NULL;
     char *out = malloc(max_keys * 1025 + 4096);
