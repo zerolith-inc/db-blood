@@ -89,6 +89,9 @@ def catalog_scalars(conn):
     select("SELECT CASE WHEN false THEN 1 ELSE '001' END, CASE relhasindex WHEN 'yes' THEN 'ok' END, "
            "'on'=relhasindex, relhasindex IN (NULL,'1'), '000'=relchecks, relchecks='00', relkind='row'" + indexed,
            [("case", 23), ("case", 25)] + [boolean] * 5, [["1", "ok", "t", "t", "t", "t", "t"]])
+    select("SELECT relkind='row', relkind='row'::text, 'r'::text=relkind, "
+           "CASE WHEN true THEN 'x' ELSE 'y'::text END, true::text" + indexed,
+           [boolean] * 3 + [("case", 25), ("text", 25)], [["t", "f", "t", "x", "true"]])
     select("SELECT '2200'=oid, oid='0x898', oid=2200, '00002200'=oid" + public,
            [boolean] * 4, [["t", "t", "t", "f"]])
     cases = ("SELECT CASE WHEN true THEN '0042' ELSE 1 END, CASE WHEN false THEN 1 END, "
