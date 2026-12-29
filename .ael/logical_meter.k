@@ -5,7 +5,7 @@ import ael.impl
 ael.Flow("logical_meter_cases") {
     title = "Count logical effects before reserving write capacity"
     statement = "Compare uncompressed logical records to fixed reference bytes before charging an effect. Reserve rows and bytes together. Preserve independently spent work across partial and complete rollback."
-    description = "Reference revision 1 covers text keys, small typed tuples and two metadata examples. Field widths, type tags and metadata row counts are fixture conventions. Product encoding, other types, shared runtime accounting and durable recovery require separate evidence."
+    description = "Reference revision 1 covers text keys, small typed tuples and two metadata examples. Field widths, type tags and metadata row counts are fixture conventions. Revision 2 covers bigint and text SQL DML. Other types, shared runtime accounting and durable recovery require separate evidence."
     mode = "pipeline"
     steps = [
         ael.Step(ref.component("control").operation("budget")) { action = "Reserve the last row and request another. Refuse the excess, release on rollback and retain independent sequence costs. Attempt to set a principal's budget in another database without administrative rights there. Deny the call and preserve the prior limits." },
@@ -13,7 +13,10 @@ ael.Flow("logical_meter_cases") {
         "Match the exact versioned bytes and length of every vector. With sufficient rows, test the byte limit one below, at and one above the cost. Separately exhaust rows. A refusal returns 53400 before the effect and leaves neither dimension partially reserved.",
         "With one row and 100 bytes, reserve the 25-byte insert then refuse the 35-byte key move. With one row and 25 bytes, independently spend 25 bytes on the sequence then refuse the insert. Require 53400 on each second request and preserve both counters in both dimensions. With spent and held charges together test every permutation of the insert, independent allocation and delete at the exact combined byte cost and one byte below it.",
         "Hold a parent mutation across SAVEPOINT. Reserve a key change and independently charge a durable sequence allocation against the same remaining limit. ROLLBACK TO releases the discarded work only. RELEASE transfers later reservations to the parent. Test both outer commit and abort. An independent allocation cannot spend capacity already reserved by the transaction.",
-        "Under the same checks require distinct counterexamples for faulty encoding, admission and reservation lifetime."
+        "Under the same checks require distinct counterexamples for faulty encoding, admission and reservation lifetime.",
+        "For an implicit extended INSERT, require zero cost after Parse, Describe and Bind. Count the bound UTF-8 tuple once at Execute and publish only on successful Sync. Reject a premature Simple Query and discard the pending cost.",
+        "For supported SQL INSERT, UPDATE and DELETE, freeze logical record v2 in network byte order. Write version 2 and ASCII I/U/D as one byte each, the creating branch (u64) and relation OID (u32), then the primary key or u64 row locator with a u32 byte length. On update write a one-byte key change flag and frame the new key if changed. For non-deletes write the u16 column count, then each type (ASCII b/t), presence byte and, if present, a u32 length and the signed eight-byte bigint or UTF-8 text. Do not persist the measurement record.",
+        "Compare complete v2 records with fixed bytes and lengths. In real sessions count every applied row before staging, including transient and repeated updates, independent of indexes and command tags. Compare pending and committed DML totals across no matches, partial failures, lock retries, engine savepoints, rollback and publication. Session totals measure observed commits only and do not enforce a shared budget."
     ]
     satisfies = [ref.requirement("reviewed_work")]
     preserves = [ref.invariant("bounded_work"), ref.invariant("scope_binding")]
@@ -22,6 +25,7 @@ ael.Flow("logical_meter_cases") {
 impl.Bind(ref.flow("logical_meter_cases")) {
     verified_by = [
         impl.file("formal/logical_meter.py", purpose = "Compare logical record bytes to fixed vectors, exercise row and byte admission, savepoints and independent sequence charges, and detect faulty rules."),
-        impl.file("formal/vectors/logical_meter.tsv", purpose = "Freeze the expected rows, byte lengths and exact logical bytes of reference revision 1.")
+        impl.file("formal/vectors/logical_meter.tsv", purpose = "Freeze the expected rows, byte lengths and exact logical bytes of reference revision 1."),
+        impl.file("pkg/executor/logical_cost_tests.blood", purpose = "Check exact v2 DML bytes and counts through SQL, including equal writes, changed keys, rollback and retry.")
     ]
 }
