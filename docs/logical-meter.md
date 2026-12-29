@@ -67,9 +67,9 @@ For a table with a text primary key, bigint and text, inserting `('a', -1, NULL)
 
 ## Catalog and sequence encoding v2
 
-A session bound by `Session.for_work` reserves the complete logical table or index definition before staging it. Catalog and sequence changes use bytes and zero rows. An index definition counts once even if creating or dropping it rewrites many postings. A generated primary key index also has its own definition. Private heap locators add no separate charge.
+A session bound by `Session.for_work` reserves the complete logical table or index definition before staging it. Catalog and sequence changes use bytes and zero rows. An index definition counts once even if creating or dropping it rewrites many postings. Each generated primary or unique constraint index has its own definition. Private heap locators add no separate charge.
 
-The [catalog vectors](../pkg/executor/catalog_budget_tests.blood) use the v2 relation identity and a framed UTF-8 name. A drop ends after the name. A table definition contains all columns in order, including the type, primary and required flags and name. An index definition identifies the owner by creating branch and OID, the column by ordinal and the primary status by one byte.
+The [catalog vectors](../pkg/executor/catalog_budget_tests.blood) use the v2 relation identity and a framed UTF-8 name. A drop ends after the name. A table definition contains all columns in order, including the type, primary and required flags and name. An index definition identifies the owner by creating branch and OID, the column by ordinal and the index kind by one byte (0 for ordinary, 1 for primary, 2 for unique constraint).
 
 The [shared sequence vectors](../pkg/transactions/sequence_budget_tests.blood) identify each counter by branch and framed key. One publication records the unsigned high-water mark once, even if the range holds several OIDs. A retry reuses the range. Independent spending appears in `Engine.work_usage` as soon as allocation commits, outside the transaction totals in `Session.pending_cost` and `Session.committed_cost`.
 
