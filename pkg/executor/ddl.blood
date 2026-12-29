@@ -100,11 +100,13 @@ priv fn reserve_table_definition(mut e: transactions.Engine, tx: u64, table: cat
 
 priv fn reserve_constraint(mut e: transactions.Engine, tx: u64, table: str, oid: u32, column: u64, owner: Option<(u64, Identity)>, unique: Option<str> = .None)
     fails { catalog.Error, transactions.Error, branches.Error } {
+    let (space, owner_name) = relation_parts(table)
     let n = 0u64
     loop {
-        let name = if unique is .Some(field) {
-            constraint_name(table, field, if n == 0 { "_key" } else { "_key$n" })
-        } else { primary_candidate(table, n) }
+        let candidate = if unique is .Some(field) {
+            constraint_name(owner_name, field, if n == 0 { "_key" } else { "_key$n" })
+        } else { primary_candidate(owner_name, n) }
+        let name = relation_name(space, candidate)
         // Skip busy names without inspecting another transaction's edits.
         let key = catalog.table_key(name)?
         if !e.relation_exists(tx, key)? && e.lock(tx, key, .Skip)? is .Locked(.None) {
@@ -128,18 +130,18 @@ priv fn relation_position(stmt: parser.Statement, at: parser.Locations) -> i32 {
     if stmt is .Index { .. } || stmt is .Add { .. } { 0 } else { at.relation }
 }
 
-priv fn resolve_relation(stmt: parser.Statement) -> (str, locks.Mode) fails { Diagnostic } {
-    let (name, mode): (str, locks.Mode) = match stmt {
-        .Select { table, .. } => (table.clone(), .TableAccessShare),
-        .Create { table, .. } => (table.clone(), .TableAccessExclusive),
-        .Add { table, .. } => (table.clone(), .TableAccessExclusive),
-        .Index { table, .. } => (table.clone(), .TableShare),
-        .Insert { table, .. } => (table.clone(), .TableRowExclusive),
-        .Update { table, .. } => (table.clone(), .TableRowExclusive),
-        .Delete { table, .. } => (table.clone(), .TableRowExclusive),
+priv fn resolve_relation(stmt: parser.Statement) -> (str, str, locks.Mode) fails { Diagnostic } {
+    let (schema, name, mode): (str, str, locks.Mode) = match stmt {
+        .Select { table, schema, .. } => (schema.clone(), table.clone(), .TableAccessShare),
+        .Create { table, schema, .. } => (schema.clone(), table.clone(), .TableAccessExclusive),
+        .Add { table, schema, .. } => (schema.clone(), table.clone(), .TableAccessExclusive),
+        .Index { table, schema, .. } => (schema.clone(), table.clone(), .TableShare),
+        .Insert { table, schema, .. } => (schema.clone(), table.clone(), .TableRowExclusive),
+        .Update { table, schema, .. } => (schema.clone(), table.clone(), .TableRowExclusive),
+        .Delete { table, schema, .. } => (schema.clone(), table.clone(), .TableRowExclusive),
         _ => fail Diagnostic { code: "0A000" },
     }
-    (name, mode)
+    (schema.clone(), relation_name(schema, name), mode)
 }
 
 // After the temporary namespace, pg_catalog precedes public.
@@ -176,7 +178,7 @@ priv fn in_use(s: Session, name: str, temporary: bool) -> bool {
     false
 }
 
-priv fn execute_one(mut e: transactions.Engine, s: Session, now: u64, stmt: parser.Statement, at: parser.Locations, path: Option<Path>, phase: Phase, portal: str, mut binding: Binding, mut temporary: bool, mut params: Parameters, mut fetch: Fetch, mut command_started: bool)
+priv fn execute_one(mut e: transactions.Engine, s: Session, now: u64, stmt: parser.Statement, at: parser.Locations, path: Option<Path>, phase: Phase, portal: str, mut binding: Binding, mut temporary: bool, mut params: Parameters, mut fetch: Fetch, mut command_started: bool, mut results: Vec<Output>)
     -> Option<Output>
     needs { Pglz, std.sys.Fs, commit.Events }
     fails { Diagnostic, catalog.Error, transactions.Error, branches.Error, commit.Error, std.sys.IoError } {
@@ -193,17 +195,18 @@ priv fn execute_one(mut e: transactions.Engine, s: Session, now: u64, stmt: pars
         if phase is .Bind(_) { e.hold_portal(tx, portal)? } else { e.end_statement(tx)? }
         return .Some(result)
     }
-    let (name, mode) = resolve_relation(stmt)?
+    let (space, name, mode) = resolve_relation(stmt)?
     let key = catalog.table_key(name)?
     // Executing a portal keeps the namespace chosen at Bind even if a
     // later statement has created a temporary table with the same name.
     if stmt is .Create { temporary: local, .. } {
+        if local && !space.is_empty() { fail Diagnostic { code: "42P16" } }
         temporary = local
         if local && s.work.is_some() { fail Diagnostic { code: "0A000" } }
     } else if phase != .Execute || stmt is .Add { .. } || stmt is .Index { .. } {
-        temporary = e.temporary_exists(tx, key)?
+        temporary = space.is_empty() && e.temporary_exists(tx, key)?
     }
-    if !temporary { check_system_relation(name, stmt, at)? }
+    if !temporary && space.is_empty() { check_system_relation(name, stmt, at)? }
     e.use_temporary(tx, temporary)?
     // Bind already acquired the SELECT relation lock. Avoid a live
     // catalog lookup or a new snapshot while executing that same plan.
@@ -218,11 +221,24 @@ priv fn execute_one(mut e: transactions.Engine, s: Session, now: u64, stmt: pars
         }
         e.start_at(tx, now)?
     }
+    if stmt is .Create { missing_ok, .. } {
+        if !schema_exists(mut e, tx, space)? { fail Diagnostic { code: "3F000", position: at.relation } }
+        if missing_ok && e.get(tx, key)?.is_some() {
+            e.end_statement(tx)?
+            if permits_notice(s) { results.push(.Warning(.RelationExists)) }
+            return .Some(.Command("CREATE TABLE"))
+        }
+    }
     if (stmt is .Add { .. } || stmt is .Index { .. }) && in_use(s, name, temporary) { fail Diagnostic { code: "55006" } }
     let output = try {
         dispatch(mut e, s, now, name, key, stmt, at, path, phase, mut binding, mut params, mut fetch, mut command_started)?
     } catch {
         Diagnostic { code, schema, table, column, constraint, position } => {
+            if schema == "public" {
+                table = local_name(table)
+                if !constraint.is_empty() { constraint = local_name(constraint) }
+                if !space.is_empty() { schema = space.clone() }
+            }
             if temporary && schema == "public" {
                 let .Some(ns) = temporary_namespace(mut e, tx)? else { fail catalog.Error.Corrupt }
                 schema = "pg_temp_$ns"
@@ -359,7 +375,8 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
             put(mut e, tx, key, .Some(catalog.encode(schema)?))?
             .Command("ALTER TABLE")
         },
-        .Index { name: idx_name, column: field, .. } => {
+        .Index { name: index, schema: space, column: field, .. } => {
+            let idx_name = relation_name(space, index)
             if system_column(field) is .Some(kind) {
                 // xid and cid lack a default B-tree operator class.
                 fail Diagnostic { code: if system_sortable(kind) { "0A000" } else { "42704" } }

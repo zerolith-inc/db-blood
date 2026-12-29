@@ -25,7 +25,7 @@ priv fn catalog_relation(node: std.json.Value, implicit: bool = false) -> (str, 
     let name = attribute(var, "relname")?
     if (try attribute(var, "schemaname")) is .Ok(schema) {
         if schema != "pg_catalog" { fail NotFound {} }
-    } else if !implicit || name != "pg_type" { fail NotFound {} }
+    } else if !implicit || (name != "pg_type" && name != "pg_namespace") { fail NotFound {} }
     let alias = name.clone()
     if (try var.get("alias")) is .Ok(spec) {
         parser.value_fields(spec, ["aliasname"])?
@@ -369,8 +369,13 @@ priv fn catalog_select(data: CatalogData, query: std.json.Value, outer: [Catalog
         for i in 0..list.len() {
             let value = list.at(i)?.get("ResTarget")?.get("val")?
             if (try value.get("A_Const")) is .Ok(_) || (try value.get("SQLValueFunction")) is .Ok(_) { continue }
+            if (try value.get("SubLink")) is .Ok(link) && attribute(link, "subLinkType")? == "EXISTS_SUBLINK" { continue }
+            if (try value.get("TypeCast")) is .Ok(cast) { value = cast.get("arg")? }
             let call = value.get("FuncCall")?
-            parser.value_fields(call, ["funcname", "funcformat", "location"])?
+            if catalog_name(call.get("funcname")?)? == "current_setting" {
+                let args = call.get("args")?
+                if args.len() != 1 || (try args.at(0)?.get("A_Const")) is .Err(_) { fail NotFound {} }
+            } else { parser.value_fields(call, ["funcname", "funcformat", "location"])? }
         }
         return catalog_project(data, .{ rows: [[]] }, query, false)?
     }
@@ -388,11 +393,25 @@ priv fn catalog_select(data: CatalogData, query: std.json.Value, outer: [Catalog
     catalog_project(data, move input, query, !outer.is_empty() && row.is_empty(), rest)?
 }
 
+// A startup scalar like version() needs no table scan. The supported
+// uncorrelated EXISTS projection reads only the namespace catalog.
+priv fn has_namespace_probe(query: std.json.Value) -> bool {
+    let .Ok(list) = try query.get("targetList") else { return false }
+    for i in 0..list.len() {
+        let .Ok(item) = try list.at(i) else { return false }
+        let .Ok(target) = try item.get("ResTarget") else { return false }
+        let .Ok(value) = try target.get("val") else { return false }
+        if (try value.get("SubLink")) is .Ok(_) { return true }
+    }
+    false
+}
+
 priv fn catalog_query(mut e: transactions.Engine, tx: u64, query: std.json.Value, describe: bool, mut params: Parameters, mut fetch: Fetch) -> Output
     fails { transactions.Error, branches.Error, catalog.Error, Diagnostic } {
-    let data = if describe || ((try query.get("fromClause")) is .Err(_) && (try query.get("larg")) is .Err(_)) {
-        CatalogData {}
-    } else { catalog_snapshot(mut e, tx)? }
+    let relations = (try query.get("fromClause")) is .Ok(_) || (try query.get("larg")) is .Ok(_)
+    let data = if describe || (!relations && !has_namespace_probe(query)) { CatalogData {} }
+        else { catalog_snapshot(mut e, tx, relations)? }
+    data.shadow_namespace = e.temporary_visible(tx, catalog.table_key("pg_namespace")?)?
     let output = try {
         catalog_parameters(query, mut params, mut data)?
         // Only the single top-level source was checked for temporary shadowing.

@@ -1,10 +1,12 @@
 namespace executor
 
-priv struct CatalogIndex { name: str, owner: str, field: str, unique: bool }
+priv struct CatalogIndex { name: str, owner: str, field: str, unique: bool, schema: str }
 
-// Expose public and this session's temporary relations at one statement cut.
+// Expose permanent schemas and this session's temporary relations at one statement cut.
 priv struct CatalogData {
-    parameters: Map<u64, keys.Value> = Map.new(),
+    shadow_namespace: bool = false,
+    parameters: Map<u64, Scalar> = Map.new(),
+    namespace_ids: Map<str, str> = Map.new(),
     namespaces: Vec<Vec<Option<str>>> = [[.Some("2200"), .Some("public")]],
     classes: Vec<Vec<Option<str>>> = [],
     attributes: Vec<Vec<Option<str>>> = [],
@@ -62,11 +64,13 @@ priv fn identifier(name: str) -> str {
     "\"${escaped}\""
 }
 
-priv fn add_class(mut data: CatalogData, oid: str, name: str, index: bool, indexed: bool, namespace_id: str) {
-    data.names.insert(oid.clone(), identifier(name))
+priv fn add_class(mut data: CatalogData, oid: str, name: str, index: bool, indexed: bool, namespace_id: str, space: str, temporary: bool) {
+    let label = identifier(name)
+    if space != "public" && !temporary { label = "${identifier(space)}.$label" }
+    data.names.insert(oid.clone(), move label)
     data.classes.push([.Some(oid.clone()), .Some(name.clone()), .Some(namespace_id.clone()), .Some("0"),
         .Some(if index { "403" } else { "2" }), .Some("0"), .Some("0"), .Some(pg_bool(indexed)),
-        .Some(if namespace_id == "2200" { "p" } else { "t" }), .Some(if index { "i" } else { "r" }), .Some("0"), .Some("f"), .Some("f"),
+        .Some(if temporary { "t" } else { "p" }), .Some(if index { "i" } else { "r" }), .Some("0"), .Some("f"), .Some("f"),
         .Some("f"), .Some("f"), .Some(if index { "n" } else { "d" }), .Some("f"), .None])
 }
 
@@ -106,22 +110,30 @@ priv fn temporary_namespace(mut e: transactions.Engine, tx: u64) -> Option<u32>
     .Some(std.bytes.load_u32_be(bytes, 0))
 }
 
-priv fn catalog_snapshot(mut e: transactions.Engine, tx: u64) -> CatalogData
+priv fn catalog_snapshot(mut e: transactions.Engine, tx: u64, relations: bool) -> CatalogData
     fails { transactions.Error, branches.Error, catalog.Error } {
     let data = CatalogData {}
-    append_namespace(mut data, mut e, tx, "2200")?
+    let schemas = catalog.schemas()
+    data.namespace_ids.insert("public", "2200")
+    for entry in e.scan(tx, schemas.lower, schemas.upper)? {
+        let .Some(bytes) = entry.value else { fail catalog.Error.Corrupt }
+        let (name, oid) = catalog.schema_entry(entry.key, bytes)?
+        data.namespace_ids.insert(name.clone(), "$oid")
+        data.namespaces.push([.Some("$oid"), .Some(name)])
+    }
+    if relations { append_relations(mut data, mut e, tx, .None)? }
     if e.temporary_visible(tx, catalog.temporary_namespace())? {
         e.use_temporary(tx, true)?
         if temporary_namespace(mut e, tx)? is .Some(ns) {
             data.namespaces.push([.Some("$ns"), .Some("pg_temp_$ns")])
-            append_namespace(mut data, mut e, tx, "$ns")?
+            if relations { append_relations(mut data, mut e, tx, .Some("$ns"))? }
         }
         e.use_temporary(tx, false)?
     }
     data
 }
 
-priv fn append_namespace(mut data: CatalogData, mut e: transactions.Engine, tx: u64, namespace_id: str)
+priv fn append_relations(mut data: CatalogData, mut e: transactions.Engine, tx: u64, temp: Option<str>)
     fails { transactions.Error, branches.Error, catalog.Error } {
     let range = catalog.tables()
     for entry in e.scan(tx, range.lower, range.upper)? {
@@ -132,33 +144,35 @@ priv fn append_namespace(mut data: CatalogData, mut e: transactions.Engine, tx: 
         let oid = object_id(mut e, tx, table.name)?
         let id = "$oid"
         let indexes = table_indexes(mut e, tx, table)?
-        add_class(mut data, id, table.name, false, !indexes.is_empty(), namespace_id)
+        let (space, name) = relation_parts(table.name)
+        let namespace_id = temp ?? data.namespace_ids.get_cloned(space) ?? fail catalog.Error.Corrupt
+        add_class(mut data, id, name, false, !indexes.is_empty(), namespace_id, space, temp.is_some())
         let names: Set<str> = Set.new()
         for pos in 0..table.columns.len() {
             let col = table.columns[pos]
             add_attribute(mut data, id, col, pos + 1, col.required)
             if !col.required { continue }
             if col.not_null_oid < 16384 { fail catalog.Error.Corrupt }
-            let name = not_null_name(table.name, col.name, mut names)
+            let constraint = not_null_name(name, col.name, mut names)
             let field = identifier(col.name)
-            add_constraint(mut data, id, .{ oid: "${col.not_null_oid}", name, kind: "n", definition: "NOT NULL $field" })?
+            add_constraint(mut data, id, .{ oid: "${col.not_null_oid}", name: constraint, kind: "n", definition: "NOT NULL $field" })?
         }
         for idx in indexes {
             let key = "${idx.oid}"
             let col = table.columns[idx.index.column]
-            add_class(mut data, key, idx.index.name, true, false, namespace_id)
+            let index = local_name(idx.index.name)
+            add_class(mut data, key, index, true, false, namespace_id, space, temp.is_some())
             add_attribute(mut data, key, col, 1, false)
             let constrained = idx.primary || idx.index.unique
             data.indexes.push([.Some(key.clone()), .Some(id.clone()), .Some(pg_bool(idx.primary)), .Some(pg_bool(constrained)),
                 .Some("f"), .Some("t"), .Some("f")])
-            let name = identifier(idx.index.name)
-            let owner = identifier(table.name)
+            let owner = identifier(name)
             let field = identifier(col.name)
-            data.index_defs.insert(key.clone(), .{ name, owner, field: field.clone(), unique: constrained })
+            data.index_defs.insert(key.clone(), .{ name: identifier(index), owner, field: field.clone(), unique: constrained, schema: identifier(space) })
             if constrained {
                 // Constraint identity is local to pg_constraint. Its backing
                 // index supplies a stable identifier in this catalog.
-                add_constraint(mut data, id, .{ oid: key.clone(), name: idx.index.name.clone(),
+                add_constraint(mut data, id, .{ oid: key.clone(), name: index,
                     kind: if idx.primary { "p" } else { "u" }, index: key,
                     definition: if idx.primary { "PRIMARY KEY ($field)" } else { "UNIQUE ($field)" } })?
             }

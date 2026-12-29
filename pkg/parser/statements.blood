@@ -26,14 +26,15 @@ pub enum ResultTarget { Star, Column(str, i32) }
 
 @derive(Eq, Show)
 pub enum Statement {
-    Create { table: str, columns: Vec<Column>, temporary: bool = false, constraints: Vec<TableKey> = [] }
-    Index { name: str, table: str, column: str }
+    CreateSchema { name: str, missing_ok: bool }
+    Create { table: str, schema: str = "", missing_ok: bool = false, columns: Vec<Column>, temporary: bool = false, constraints: Vec<TableKey> = [] }
+    Index { name: str, table: str, schema: str = "", column: str }
     DropIndex(str)
-    Add { table: str, column: Column }
-    Insert { table: str, rows: Vec<Vec<Literal>>, returning: Vec<ResultTarget> = [] }
-    Update { table: str, column: str, value: Literal, predicate: Option<Comparison> }
-    Delete { table: str, predicate: Option<Comparison>, returning: Vec<ResultTarget> = [] }
-    Select { table: str, predicate: Option<Comparison>, order: Option<str>, targets: Vec<ResultTarget> = [.Star], count: bool = false }
+    Add { table: str, schema: str = "", column: Column }
+    Insert { table: str, schema: str = "", rows: Vec<Vec<Literal>>, returning: Vec<ResultTarget> = [] }
+    Update { table: str, schema: str = "", column: str, value: Literal, predicate: Option<Comparison> }
+    Delete { table: str, schema: str = "", predicate: Option<Comparison>, returning: Vec<ResultTarget> = [] }
+    Select { table: str, schema: str = "", predicate: Option<Comparison>, order: Option<str>, targets: Vec<ResultTarget> = [.Star], count: bool = false }
     ObjectIds(Vec<ObjectRef>)
     Catalog(std.json.Value)
     Show(str)
@@ -112,10 +113,11 @@ pub fn located(sql: str) -> Vec<Located> needs { PgQuery } fails { Error } {
             out.push(.{ statement: .Unsupported, at, locking: .Some(decoded ?? Statement.Unsupported) })
         } else if stmt.get("SelectStmt") is .Some(query) && query.get("fromClause") is .Some(from) &&
             from.len() == 1 && from.at(0) is .Some(item) && item.get("RangeVar") is .Some(source) &&
-            source.get("schemaname") is .None && (try text(source, "relname")) is .Ok("pg_type") {
+            source.get("schemaname") is .None && (try text(source, "relname")) is .Ok(name) &&
+            (name == "pg_type" || name == "pg_namespace") {
             // Preserve the ordinary table plan if a temporary relation
             // shadows the implicit catalog at Bind.
-            out.push(.{ statement: .Catalog(query.to_value()), at, shadow: .Some(("pg_type", decoded ?? Statement.Unsupported)) })
+            out.push(.{ statement: .Catalog(query.to_value()), at, shadow: .Some((name, decoded ?? Statement.Unsupported)) })
         } else { out.push(.{ statement: decoded ?? Statement.Unsupported, at }) }
     }
     out
@@ -147,11 +149,12 @@ priv fn one(nodes: std.json.DocNode) -> std.json.DocNode from { nodes } fails { 
     nodes.at(0) ?? fail NotFound {}
 }
 
-priv fn relation(node: std.json.DocNode, mut at: Locations, persistence: str = "p") -> str fails { NotFound } {
-    fields(node, ["relname", "inh", "relpersistence", "location"])?
+priv fn relation(node: std.json.DocNode, mut at: Locations, persistence: str = "p") -> (str, str) fails { NotFound } {
+    fields(node, ["schemaname", "relname", "inh", "relpersistence", "location"])?
     if text(node, "relpersistence")? != persistence || child(node, "inh")?.as_bool() != .Some(true) { fail NotFound {} }
     at.relation = location(node)
-    text(node, "relname")?
+    let schema = if node.get("schemaname").is_some() { text(node, "schemaname")? } else { "" }
+    (schema, text(node, "relname")?)
 }
 
 priv fn savepoint(tx: std.json.DocNode) -> Savepoint fails { NotFound } {
@@ -165,6 +168,11 @@ priv fn savepoint(tx: std.json.DocNode) -> Savepoint fails { NotFound } {
 }
 
 priv fn statement(node: std.json.DocNode, mut at: Locations) -> Statement fails { NotFound } {
+    if node.get("CreateSchemaStmt") is .Some(create) {
+        fields(create, ["schemaname", "if_not_exists"])?
+        return .CreateSchema { name: text(create, "schemaname")?,
+            missing_ok: create.get("if_not_exists") is .Some(flag) && flag.as_bool() == .Some(true) }
+    }
     if node.get("VariableShowStmt") is .Some(show) {
         fields(show, ["name"])?
         return .Show(std.text.ascii_lower_str(text(show, "name")?.clone()))
@@ -212,7 +220,8 @@ priv fn statement(node: std.json.DocNode, mut at: Locations) -> Statement fails 
         let filter = predicate(del, mut at)?
         let returning = returning_targets(del)?
         if filter.is_none() && !returning.is_empty() { fail NotFound {} }
-        return .Delete { table: relation(child(del, "relation")?, mut at)?, predicate: filter, returning }
+        let (schema, table) = relation(child(del, "relation")?, mut at)?
+        return .Delete { table, schema, predicate: filter, returning }
     }
     if node.get("UpdateStmt") is .Some(update) {
         fields(update, ["relation", "targetList", "whereClause"])?
@@ -221,7 +230,8 @@ priv fn statement(node: std.json.DocNode, mut at: Locations) -> Statement fails 
         at.target = location(target)
         let (value, offset) = operand(child(target, "val")?)?
         at.assignment = offset
-        return .Update { table: relation(child(update, "relation")?, mut at)?, column: text(target, "name")?,
+        let (schema, table) = relation(child(update, "relation")?, mut at)?
+        return .Update { table, schema, column: text(target, "name")?,
             value, predicate: predicate(update, mut at)? }
     }
     ddl(node, mut at)?
@@ -234,6 +244,7 @@ priv fn catalog_source(query: std.json.DocNode) fails { NotFound } {
     let .Some(from) = query.get("fromClause") else {
         let first = child(query, "targetList")?.at(0) ?? fail NotFound {}
         let value = child(child(first, "ResTarget")?, "val")?
+        if value.get("SubLink") is .Some(link) && text(link, "subLinkType")? == "EXISTS_SUBLINK" { return }
         if value.get("FuncCall").is_some() || value.get("SQLValueFunction").is_some() { return }
         fail NotFound {}
     }
