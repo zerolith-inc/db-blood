@@ -17,7 +17,7 @@ from openai_codex.generated.v2_all import ReasoningEffort
 REPO = "zerolith-inc/db"
 API = f"https://api.github.com/repos/{REPO}"
 GATEWAY = "https://zerolith-ai-gateway.fly.dev/v1"
-MAX_INPUT_BYTES = 1_200_000
+MAX_INPUT_BYTES = 1_000_000
 MAX_LOOKUPS = 24
 ROLES = {
     "defect": "Check software correctness, crash recovery, durability, concurrency ordering and test coverage against the declared AEL specifications.",
@@ -59,8 +59,8 @@ def git(*args):
     return subprocess.check_output(["git", *args]).decode(errors="replace").rstrip("\n")
 
 
-def diff(base, head):
-    return git("diff", "--no-ext-diff", "--no-textconv", "--no-renames", "-U3", base, head)
+def diff(base, head, unified=3):
+    return git("diff", "--no-ext-diff", "--no-textconv", "--no-renames", f"-U{unified}", base, head)
 
 
 def context(base, head, files=None):
@@ -170,20 +170,35 @@ def review_payload(inputs):
     return json.dumps(inputs, ensure_ascii=False)
 
 
+def fits_limit(payload, limit):
+    return len(payload.encode()) <= limit and len(payload) <= limit
+
+
 def compact_contracts(inputs, limit):
     payload = review_payload(inputs)
-    if len(payload.encode()) <= limit or not isinstance(inputs.get("contracts"), dict):
+    if fits_limit(payload, limit):
         return inputs, payload
-    keep_inline = {"docs/milestones.md", ".ael/phase1.k", *inputs.get("modified_contracts", ())}
     compacted = dict(inputs)
-    contracts = {}
-    for path, body in inputs["contracts"].items():
-        if path in keep_inline:
-            contracts[path] = body
-        else:
-            contracts[path] = "[Unmodified base contract omitted for size; inspect with read_source(query, revision='base', offset=0) if needed]"
-    compacted["contracts"] = contracts
-    return compacted, review_payload(compacted)
+    if isinstance(inputs.get("contracts"), dict):
+        keep_inline = {"docs/milestones.md", ".ael/phase1.k", *inputs.get("modified_contracts", ())}
+        contracts = {}
+        for path, body in inputs["contracts"].items():
+            if path in keep_inline:
+                contracts[path] = body
+            else:
+                contracts[path] = "[Unmodified base contract omitted for size; inspect with read_source(query, revision='base', offset=0) if needed]"
+        compacted["contracts"] = contracts
+        payload = review_payload(compacted)
+        if fits_limit(payload, limit):
+            return compacted, payload
+    if compacted.get("base") and compacted.get("head") and isinstance(compacted.get("patch"), str):
+        # Tighten hunk context from -U3 to -U1 without truncating any changed lines.
+        try:
+            compacted["patch"] = diff(compacted["base"], compacted["head"], unified=1)
+            payload = review_payload(compacted)
+        except subprocess.CalledProcessError:
+            pass
+    return compacted, payload
 
 
 def is_safety_block(exc):
@@ -194,7 +209,7 @@ def run_model(model, effort, instructions, head, payload, base=None):
     with tempfile.TemporaryDirectory() as home:
         # ExternalMessage uses the tool output budget (four bytes per token).
         Path(home, "config.toml").write_text(f"""
-tool_output_token_limit = {max(MAX_INPUT_BYTES // 4, 125_000)}
+tool_output_token_limit = {max(MAX_INPUT_BYTES // 3, 260_000)}
 model_provider = "zerolith"
 web_search = "disabled"
 [model_providers.zerolith]
@@ -231,7 +246,7 @@ def assess(instructions, inputs, prebuilt_payload=None):
         compacted, payload = compact_contracts(inputs, MAX_INPUT_BYTES)
     else:
         compacted, payload = inputs, prebuilt_payload
-    if len(payload.encode()) > MAX_INPUT_BYTES:
+    if not fits_limit(payload, MAX_INPUT_BYTES):
         raise ValueError("Review input too large. Split the change into smaller PRs.")
     last_error = None
     for model, effort in REVIEW_MODELS:
@@ -292,7 +307,7 @@ def evaluate(role, inputs, old, same, dispute, delta):
             inputs = dict(inputs, previous=previous)
             incremental = dict(inputs, incremental=delta)
             compacted_inc, inc_payload = compact_contracts(incremental, MAX_INPUT_BYTES)
-            if len(inc_payload.encode()) <= MAX_INPUT_BYTES:
+            if fits_limit(inc_payload, MAX_INPUT_BYTES):
                 kind = "Incremental review"
                 instructions += ("\nRecheck previous findings, the incremental patch and its "
                                  "effects only.")

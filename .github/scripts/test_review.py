@@ -14,6 +14,8 @@ class ReviewTest(unittest.TestCase):
     def test_app_server_preserves_review_input(self):
         # Capture the real App Server request before inference. The default tool
         # output budget silently elides the middle of large ExternalMessages.
+        run_model = review["run_model"]
+        assess = review["assess"]
         sent = []
 
         class Capture(BaseHTTPRequestHandler):
@@ -22,19 +24,19 @@ class ReviewTest(unittest.TestCase):
                 sent.extend(i["output"] for i in body["input"] if i.get("name") == "review_input")
                 self.send_error(400, "End of transport test")
 
-        inputs = {"head": review["git"]("rev-parse", "HEAD"), "patch": "変更" * 180000}
-        run_model = review["run_model"]
-        assess = review["assess"]
-        with HTTPServer(("127.0.0.1", 0), Capture) as server:
-            url = f"http://127.0.0.1:{server.server_port}/v1"
-            Thread(target=server.serve_forever, daemon=True).start()
-            try:
-                with patch.dict(run_model.__globals__, GATEWAY=url), patch.dict(os.environ, REVIEW_KEY="local"):
-                    with self.assertRaises(RuntimeError):
-                        assess("Check transport", inputs)
-            finally:
-                server.shutdown()
-        self.assertEqual(sent, [json.dumps(inputs, ensure_ascii=False)])
+        for patch_text in ("変更" * 160000, "x" * 990000):
+            sent.clear()
+            inputs = {"head": review["git"]("rev-parse", "HEAD"), "patch": patch_text}
+            with HTTPServer(("127.0.0.1", 0), Capture) as server:
+                url = f"http://127.0.0.1:{server.server_port}/v1"
+                Thread(target=server.serve_forever, daemon=True).start()
+                try:
+                    with patch.dict(run_model.__globals__, GATEWAY=url), patch.dict(os.environ, REVIEW_KEY="local"):
+                        with self.assertRaises(RuntimeError):
+                            assess("Check transport", inputs)
+                finally:
+                    server.shutdown()
+            self.assertEqual(sent, [json.dumps(inputs, ensure_ascii=False)])
 
     def test_verifier_contracts_are_included_by_binding(self):
         # A real change to tools/verify without any contract name in its path.
