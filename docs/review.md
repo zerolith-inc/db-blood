@@ -37,4 +37,6 @@ If the previous result is available and the base tree, request and review code m
 
 ## Operations
 
+Assign the `nix` runner label to Linux x64 workers provisioned for the engine, models and extended verification groups. Leave it off shared builders where concurrent disk writes cause test timeouts. Reviews, evidence collection and the Rust reference job can use either pool. Keep workers with the pinned Nix environment in both pools.
+
 Restrict the `db-review` environment to main. Store the internal gateway's `REVIEW_KEY` as a secret in that environment. Reviews do not run on PRs from forks. Regular builds and verification require no key. Run local tests with `nix develop .#review -c python3 -I .github/scripts/test_review.py`.

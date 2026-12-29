@@ -38,3 +38,23 @@ theorem same_permissions (roots : List Root) (xs ys : List Nat)
   simp only [visible, eq]
 
 end Listing
+
+namespace Activity
+
+-- A version identifies one event. The predicate stands for the intersection
+-- of all filters. This law applies while the next event remains retained.
+def selected (matchesFilter : Nat → Bool) (cut : Nat) (versions : List Nat) :=
+  versions.filter fun v => decide (v ≤ cut) && matchesFilter v
+
+theorem stable (p : Nat → Bool) (cut : Nat) (prior added : List Nat)
+    (later : ∀ v ∈ added, cut < v) :
+    selected p cut (prior ++ added) = selected p cut prior := by
+  have empty : selected p cut added = [] := by
+    apply List.eq_nil_iff_forall_not_mem.mpr
+    intro v hv
+    obtain ⟨hin, ok⟩ := List.mem_filter.mp hv
+    simp [Nat.not_le.mpr (later v hin)] at ok
+  unfold selected at *
+  rw [List.filter_append, empty, List.append_nil]
+
+end Activity
