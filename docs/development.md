@@ -209,7 +209,7 @@ See [Choosing verification methods and understanding their limits](verification-
 
 | AEL source | Contract | Current evidence |
 | --- | --- | --- |
-| [Phase 1](../.ael/phase1.k) | Release scope, library boundaries and end-to-end acceptance scenarios. | [39 workflows](verification-map.md#phase-1-acceptance) on release processes. |
+| [Phase 1](../.ael/phase1.k) | Release scope, library boundaries and end-to-end acceptance scenarios. | [40 workflows](verification-map.md#phase-1-acceptance) on release processes. |
 | [Reviewed changes](../.ael/agent_work.k) | Explicit approval, validation and shared limits. | [Three-way rules](../formal/Changes.lean), [review](../formal/Review.tla), [budgets](../formal/Budget.tla) and [target SQL](../formal/postgres/review.py). |
 | [Workspace protection](../.ael/workspaces.k) | Masked copies, attribution, checkpoints and retained bytes. | [Bounded Alloy lineage checks](../formal/Masked.als). |
 | [Failure replay](../.ael/simulation.k) | Runtime boundaries, outcome lookup, failure schedules and independent checks. | [Tracked transaction model](../formal/Outcome.tla). Product replay pending. |

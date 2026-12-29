@@ -387,15 +387,16 @@ def catalog_scalars(conn, longest):
         changed = deepcopy(count)
         changed["results"][0]["rows"] = [["1"]]
         dml["reject_change"]("implicit batch committed", changed, count)
-    for expr, field, value in [("'{ok}'::text[]", ("text", 1009), "{ok}"), ("NULL::int4[]", ("int4", 1007), None)]:
+    for expr, field, value in [("'{ok}'::text[]", ("text", 1009), "{ok}"), ("NULL::int4[]", ("int4", 1007), None),
+                               ("NULL::uuid[]", ("uuid", 2951), None)]:
         sql = "SELECT " + expr + public
         select(sql, [field], [[value]])
     # A cast with an unsupported element type still fails closed.
-    unsupported = "SELECT NULL::uuid[]" + public
+    unsupported = "SELECT NULL::inet[]" + public
     if candidate:
         expect(unsupported, dict(error="0A000"))
     else:
-        select(unsupported, [("uuid", 2951)], [[None]])
+        select(unsupported, [("inet", 1041)], [[None]])
     select("SELECT k FROM probe", [("k", 20)], [])
 
     partition = ("SELECT confrelid FROM pg_catalog.pg_constraint WHERE confrelid IN (SELECT "

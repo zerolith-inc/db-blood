@@ -51,6 +51,33 @@ priv fn reference_cast(value: keys.Value, kind: keys.Kind) -> keys.Value fails {
     value.clone()
 }
 
+// Integers of any width, strings without padding and padded strings each
+// share one equality operator, whatever their declared length.
+priv fn comparable_keys(parent: catalog.Field, child: catalog.Field) -> bool {
+    let a = field_oid(parent)
+    let b = field_oid(child)
+    if a == 25 || a == 1043 { return b == 25 || b == 1043 }
+    a == b || (catalog_integer(a) && catalog_integer(b))
+}
+
+priv fn is_referenced(mut e: transactions.Engine, tx: u64, name: str) -> bool fails { catalog.Error, transactions.Error, branches.Error } {
+    !referencing_tables(mut e, tx, name)?.is_empty()
+}
+
+// Every other table whose foreign key names this one.
+priv fn referencing_tables(mut e: transactions.Engine, tx: u64, name: str) -> Vec<catalog.Table>
+    fails { catalog.Error, transactions.Error, branches.Error } {
+    let result: Vec<catalog.Table> = []
+    let range = catalog.tables()
+    for entry in e.scan(tx, range.lower, range.upper)? {
+        let .Some(bytes) = entry.value else { fail catalog.Error.Corrupt }
+        if bytes.is_empty() { continue }
+        let table = catalog.decode(bytes)?
+        if table.reference is .Some(fk) && fk.parent == name { result.push(move table) }
+    }
+    result
+}
+
 priv fn reference_key(mut e: transactions.Engine, tx: u64, fk: catalog.ForeignKey, value: [keys.Value])
     -> Vec<u8> fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
     let parent = read_schema(mut e,tx,fk.parent,catalog.table_key(fk.parent)?,0)?
@@ -83,7 +110,7 @@ priv fn add_reference(mut e: transactions.Engine, s: Session, oid: u32, mut chil
     needs { std.sys.Clock, commit.Events, std.sys.Fs } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
     let tx = s.tx
     let owner = reference_owner(mut e, s, rule)?
-    if child.reference.is_some() || child.name == owner || e.work_branch(tx)?.is_some() {
+    if child.reference.is_some() || child.name == owner || e.work_limited(tx)? {
         fail Diagnostic { code: "0A000" }
     }
     let parent = read_schema(mut e, tx, owner, catalog.table_key(owner)?, 0)?
@@ -108,15 +135,10 @@ priv fn add_reference(mut e: transactions.Engine, s: Session, oid: u32, mut chil
         if !rule.target.is_empty() && rule.targets[i] != name { fail Diagnostic { code: "42830" } }
         targets.push(name.clone())
     }
-    let parent_types = key_kinds(parent,target,parent.primary_tail)
-    let child_types = key_kinds(child,pos,tail)
-    for i in 0..parent_types.len() {
-        let a = field_oid(parent.columns[if i == 0 { target } else { parent.primary_tail[i-1] }])
-        let b = field_oid(child.columns[if i == 0 { pos } else { tail[i-1] }])
-        if a != b && !(catalog_integer(a) && catalog_integer(b)) { fail Diagnostic { code: "42804" } }
-        if parent_types[i] != child_types[i] && !(parent_types[i] == .Bigint && child_types[i] == .Int4) {
-            fail Diagnostic { code: "42804" }
-        }
+    for i in 0..tail.len()+1 {
+        let a = parent.columns[if i == 0 { target } else { parent.primary_tail[i-1] }]
+        let b = child.columns[if i == 0 { pos } else { tail[i-1] }]
+        if !comparable_keys(a, b) { fail Diagnostic { code: "42804" } }
     }
     if rule.update == "c" || rule.delete == "c" {
         if child.columns[pos].primary || child.primary_tail.contains(pos) { fail Diagnostic { code: "0A000" } }
@@ -128,10 +150,7 @@ priv fn add_reference(mut e: transactions.Engine, s: Session, oid: u32, mut chil
             if (idx.primary || idx.index.constraint_oid != 0) && local_name(idx.index.name) == name { fail Diagnostic { code: "42710" } }
         }
     }
-    let used: Set<str> = Set.new()
-    for field in child.columns {
-        if field.required && not_null_name(local_name(child.name), field.name, mut used) == name { fail Diagnostic { code: "42710" } }
-    }
+    if not_null_names(child).contains(name) { fail Diagnostic { code: "42710" } }
     let fk = catalog.ForeignKey { oid, name, column: pos, tail, targets, full: rule.full,
         parent: owner, target: parent.columns[target].name.clone(), deferrable: rule.deferrable, deferred: rule.deferred,
         update: rule.update.clone(), delete: rule.delete.clone() }
@@ -171,6 +190,13 @@ priv fn require_unreferenced(mut e: transactions.Engine, tx: u64, child: catalog
             fail foreign_error(child.name, fk, if restrict { "23001" } else { "23503" })
         }
     }
+}
+
+// ON UPDATE CASCADE assigns the parent's new value to the child column.
+priv fn reference_assign(parent: catalog.Table, i: u64, value: keys.Value, field: catalog.Field) -> keys.Value fails { Diagnostic } {
+    let first = for pos in 0..parent.columns.len() { if parent.columns[pos].primary { break pos } } else { fail Diagnostic { code: "XX000" } }
+    let source = parent.columns[if i == 0 { first } else { parent.primary_tail[i-1] }]
+    assign_cell(field, field_oid(source), scalar_row([value.clone()])[0].clone(), "UTC", 0)?
 }
 
 priv fn child_change(table: catalog.Table, row: Record, mut refs: References) {
@@ -216,7 +242,7 @@ priv fn parent_change(mut e: transactions.Engine, tx: u64, parent: catalog.Table
                         let same = true
                         for i in 0..value.len() {
                             let pos = if i == 0 { fk.column } else { fk.tail[i-1] }
-                            let cell = if action == "c" && next is .Some(after) { reference_cast(after[i],current.columns[pos].kind)? }
+                            let cell = if action == "c" && next is .Some(after) { reference_assign(parent, i, after[i], current.columns[pos])? }
                                 else if action == "d" { default_value(current.columns[pos])? } else { keys.Value.Null }
                             if value[i] != cell { same = false }
                             changes.push((pos, cell))

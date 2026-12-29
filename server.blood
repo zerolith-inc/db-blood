@@ -6,7 +6,7 @@ priv enum Watch { Read, Write, Paused }
 // Complete still needs an admission pass: cancellation identifies a
 // backend, so a queued request cannot distinguish consecutive Queries.
 @derive(Copy)
-priv enum QueryState { Idle, Waiting, Complete }
+priv enum QueryState { Idle, Waiting, Copying, Complete }
 
 @derive(Copy)
 priv enum StartupFailure { Busy, InvalidStore, NoMajority, InvalidTls, PublicSecret, PublicKeyFile }
@@ -210,7 +210,7 @@ priv fn admit(mut c: Client, verifier: pgwire.Verifier, cancel_only: bool, secur
 }
 
 priv fn send_reply(mut c: Client, reply: executor.Reply) fails { pgwire.Error } {
-    c.query = if reply.waiting { .Waiting } else { .Complete }
+    c.query = if reply.copying { .Copying } else if reply.waiting { .Waiting } else { .Complete }
     let bytes = if c.cycle.active() { c.cycle.encode(reply)? } else { c.login.encode(reply)? }
     c.output.push_bytes(bytes)
 }
@@ -224,10 +224,41 @@ priv fn reject_target(mut c: Client, mut e: transactions.Engine)
     end_session(mut c, mut e, "57P01", "branch no longer available")?
 }
 
+// Buffer every complete CopyData at once. A stream of single bytes would
+// otherwise need one pass of the event loop for each of them.
+priv fn copy_frames(mut c: Client, mut e: transactions.Engine) -> Option<executor.Reply>
+    needs { std.sys.Clock, std.sys.Fs, commit.Events, executor.Pglz }
+    fails { pgwire.Error, transactions.Error, branches.Error, commit.Error, std.sys.IoError } {
+    let at = 0u64
+    let reply: Option<executor.Reply> = .None
+    while reply.is_none() && !c.closing {
+        let message = match try pgwire.decode(c.input.view_of()[at..]) {
+            .Ok(.None) => break,
+            .Ok(.Some((message, size))) => { at += size; message },
+            .Err(.Body(size)) | .Err(.Encoding(size)) => { at += size; reply = .Some(c.session.cancel(mut e, "08P01")?); break },
+            .Err(.Invalid) => { c.closing = true; break },
+            .Err(.UnknownTag) => { refuse(mut c, "08P01", "invalid frontend message type")?; break },
+        }
+        match message {
+            .Other('d', bytes) => if !c.session.copy_data(bytes) { reply = .Some(c.session.cancel(mut e, "54000")?) },
+            // PostgreSQL ignores these too. libpq sends Sync with Execute.
+            .Other('H' | 'S', _) => {},
+            .Other('c', _) => reply = .Some(c.session.copy_done(mut e)?),
+            .Other('f', _) => reply = .Some(c.session.cancel(mut e)?),
+            .Terminate => c.closing = true,
+            _ => reply = .Some(c.session.cancel(mut e, "08P01")?),
+        }
+    }
+    c.input.consume(at)
+    reply
+}
+
 priv fn dispatch(mut c: Client, mut e: transactions.Engine)
     needs { std.sys.Clock, std.sys.Fs, commit.Events, parser.PgQuery, executor.Pglz }
     fails { pgwire.Error, transactions.Error, branches.Error, commit.Error, std.sys.IoError } {
-    let reply = if c.query is .Waiting { c.session.resume_live(mut e)? } else {
+    let reply = if c.query is .Waiting { c.session.resume_live(mut e)? } else if c.query is .Copying {
+        copy_frames(mut c, mut e)? ?? return
+    } else {
         match try pgwire.decode(c.input.view_of()) {
             .Ok(.None) => return,
             .Ok(.Some(pair)) => {
@@ -239,7 +270,8 @@ priv fn dispatch(mut c: Client, mut e: transactions.Engine)
                         c.cycle.begin_query()
                         c.session.query_live(mut e, sql)?
                     },
-                    .Other('F' | 'c' | 'd' | 'f', _) => { refuse(mut c, "0A000", "unsupported frontend message")?; return },
+                    .Other('c' | 'd' | 'f', _) => return,
+                    .Other('F', _) => { refuse(mut c, "0A000", "unsupported frontend message")?; return },
                     .Other(tag, body) => match c.cycle.receive(tag, body) {
                         .Parse(name, sql, types) => c.session.parse_live(mut e, sql, types, name)?,
                         .Bind(portal, statement, codes, inputs) => c.session.resolve_live(mut e, .Some(codes), inputs, statement, portal)?,
@@ -326,7 +358,7 @@ priv fn cancel_query(mut clients: Vec<Client>, mut e: transactions.Engine,
     needs { std.sys.Poll } fails { std.sys.IoError, transactions.Error, branches.Error, pgwire.Error } {
     for i in 0..clients.len() {
         if clients[i].closing || !clients[i].login.matches(request) { continue }
-        let reply = if clients[i].query is .Waiting {
+        let reply = if clients[i].query is .Waiting || clients[i].query is .Copying {
             clients[i].session.cancel(mut e)?
         } else {
             // Only the head frame owns the queued turn. A Simple Query
@@ -483,6 +515,12 @@ priv fn prepare(mut c: Client, turn: u64) -> bool needs { std.sys.Net, tls.OpenS
         }
     }
     if !c.closing && c.login.ready() && c.output.len() == 0 && c.queued == 0 {
+        // Input rows only fill a buffer. Storing them needs a SQL turn.
+        if c.query is .Copying {
+            if !pgwire.copy_ends(c.input.view_of()) { return c.input.len() != 0 }
+            c.queued = turn
+            return false
+        }
         if !(c.query is .Waiting) {
             let skipped = c.cycle.skipped(c.input.view_of())
             if skipped != 0 { c.input.consume(skipped) }

@@ -1,33 +1,111 @@
 namespace executor
 
-// A flat array uses the same tagged cells as bind inputs and array_agg.
-// Prefix a dimension record only for non-default bounds or matrices.
-pub struct ArrayValue { lower: i64 = 1, width: u64 = 0, cells: Vec<str> = [] }
+// Tagged elements in storage order, "v" and the text or "n" for NULL, with
+// the lower bound and length of each dimension. An empty array has neither.
+pub struct ArrayValue { bounds: Vec<(i64, u64)> = [], cells: Vec<str> = [] }
 
+pub fn is_array(oid: u64) -> bool { catalog.element_type(oid) != 0 }
+
+priv const MAX_CELLS: u64 = 100000
+
+// The internal form omits the bounds of an ordinary vector and otherwise
+// starts with a record of them.
 pub fn array_parts(raw: str) -> ArrayValue fails { NotFound } {
-    let result = ArrayValue {}
-    if raw.is_empty() { return result }
+    if raw.is_empty() { return .{} }
     let parts = raw.split("\0")
-    if parts[0].starts_with("d") || parts[0].starts_with("b") {
-        if parts[0].starts_with("d") {
-            result.width = std.num.parse_u64(parts[0][1..]) ?? fail NotFound {}
-            if result.width == 0 || (parts.len()-1)%result.width != 0 { fail NotFound {} }
-        } else { result.lower = std.num.parse_i64(parts[0][1..]) ?? fail NotFound {} }
-        result.cells = parts[1..].to_vec()
-    } else { result.cells = move parts }
+    if !parts[0].starts_with("b") { return .{ bounds: [(1, parts.len())], cells: move parts } }
+    let result = ArrayValue { cells: parts[1..].to_vec() }
+    let size = 1u64
+    for item in parts[0][1..].clone().split(",") {
+        let pair = item.split(":")
+        if pair.len() != 2 || result.bounds.len() == 6 { fail NotFound {} }
+        let lower = std.num.parse_i64(pair[0]) ?? fail NotFound {}
+        let length = std.num.parse_u64(pair[1]) ?? fail NotFound {}
+        if !valid_bound(lower, length) || size > MAX_CELLS / length { fail NotFound {} }
+        size *= length
+        result.bounds.push((lower, length))
+    }
+    if size != result.cells.len() { fail NotFound {} }
     result
 }
 
-priv fn array_pack(move value: ArrayValue) -> str {
-    let raw = array_cells(value.cells)
-    if value.cells.is_empty() { return "" }
-    if value.width != 0 { return "d${value.width}\0$raw" }
-    if value.lower != 1 { return "b${value.lower}\0$raw" }
-    raw
+// The upper bound has to be a representable subscript with a successor.
+priv fn valid_bound(lower: i64, length: u64) -> bool {
+    length > 0 && lower >= std.i32.MIN.to_i64() && length <= std.i32.MAX.to_u64() && lower + length.to_i64() <= std.i32.MAX.to_i64()
 }
 
-priv fn scalar_element(oid: u64) -> u64 {
-    match oid { 3807 => 3802, 1231 => 1700, 1000 => 16, 1007 => 23, 1009 => 25, 1016 => 20, _ => 0 }
+priv fn array_pack(move value: ArrayValue) -> str {
+    if value.cells.is_empty() { return "" }
+    let raw = array_cells(value.cells)
+    if value.bounds == [(1i64, value.cells.len())] { return raw }
+    let parts: Vec<str> = []
+    for (lower, length) in value.bounds { parts.push("$lower:$length") }
+    "b${std.text.join(parts, ",")}\0$raw"
+}
+
+priv fn vector(move cells: Vec<str>, lower: i64 = 1) -> ArrayValue {
+    if cells.is_empty() { return .{} }
+    .{ bounds: [(lower, cells.len())], cells: move cells }
+}
+
+// The number of elements below one step of each dimension.
+priv fn array_strides(bounds: [(i64, u64)]) -> Vec<u64> {
+    let result = Vec.filled(bounds.len(), 1u64)
+    let i = bounds.len()
+    while i > 1 {
+        i -= 1
+        let (_, length) = bounds[i]
+        result[i-1] = result[i] * length
+    }
+    result
+}
+
+// PostgreSQL array_out quotes empty strings and literal NULL elements.
+priv fn quoted_element(text: str) -> str {
+    let quote = text.is_empty() || std.text.eq_ignore_ascii_case(text, "null")
+    for b in std.bytes.of_str(text) {
+        if b == '{' || b == '}' || b == ',' || b == '"' || b == '\\' || std.bytes.is_space(b) { quote = true; break }
+    }
+    if !quote { return text.clone() }
+    let escaped = std.text.replace(std.text.replace(text, "\\", "\\\\"), "\"", "\\\"")
+    "\"$escaped\""
+}
+
+// The array literal that PostgreSQL prints, which reads back unchanged.
+priv fn array_output(raw: str) -> str fails { Diagnostic } {
+    let array = stored_array(raw)?
+    if array.cells.is_empty() { return "{}" }
+    let out: Vec<u8> = []
+    if for (lower, _) in array.bounds { if lower != 1 { break true } } else { false } {
+        for (lower, length) in array.bounds { out.push_str("[$lower:${lower+length.to_i64()-1}]") }
+        out.push('=')
+    }
+    let strides = array_strides(array.bounds)
+    let blocks: Vec<u64> = [array.cells.len()]
+    for i in 0..strides.len()-1 { blocks.push(strides[i]) }
+    for i in 0..array.cells.len() {
+        if i > 0 {
+            for size in blocks { if i % size == 0 { out.push('}') } }
+            out.push(',')
+        }
+        for size in blocks { if i % size == 0 { out.push('{') } }
+        let item = array.cells[i]
+        out.push_str(if item == "n" { "NULL" } else { quoted_element(item[1..].clone()) })
+    }
+    for _ in blocks { out.push('}') }
+    std.text.from_utf8(out) ?? fail Diagnostic { code: "XX000" }
+}
+
+// A stored array has already been validated.
+priv fn stored_array(raw: str) -> ArrayValue fails { Diagnostic } { array_parts(raw) ?? fail Diagnostic { code: "XX000" } }
+
+// Catalog vectors use space-separated attribute numbers internally.
+priv fn vector_items(oid: u64, raw: str) -> Vec<Option<str>> fails { NotFound } {
+    let items: Vec<Option<str>> = []
+    if catalog.element_type(oid) != 0 {
+        for item in array_parts(raw)?.cells { items.push(if item == "n" { .None } else { .Some(item[1..].clone()) }) }
+    } else { for part in raw.split(" ") { items.push(.Some(part.clone())) } }
+    items
 }
 
 priv fn array_constructor(data: CatalogData, columns: [CatalogColumn], node: std.json.Value, element: u64 = 705)
@@ -36,74 +114,82 @@ priv fn array_constructor(data: CatalogData, columns: [CatalogColumn], node: std
     let values: Vec<Scalar> = []
     let common = element
     for i in 0..items.len() {
-        let item = catalog_expr(data, columns, items.at(i)?)?
+        // A cast applies to every nested constructor in turn.
+        let expr = items.at(i)?
+        let item = if element != 705 && (try expr.get("A_ArrayExpr")) is .Ok(inner) { array_constructor(data, columns, inner, element)? }
+            else { catalog_expr(data, columns, expr)? }
         if element == 705 {
             common = catalog_common(common, item.field.oid) ?? fail Diagnostic { code: "42804", position: item.position }
-        }
+        } else if item.field.oid == catalog.array_type(element) { common = item.field.oid }
         values.push(move item)
-    }
-    if common == 21 && values.len() == 1 {
-        return .{ field: .{ name: "array", oid: 1005 }, op: .KeyArray, args: move values }
     }
     if common == 705 && values.is_empty() { fail Diagnostic { code: "42P18", position: parser.value_location(node) } }
     common = catalog_output_type(common)
-    let oid = match common {
-        3802 => 3807u64, 1700 => 1231u64, 16 => 1000u64, 23 => 1007u64, 20 => 1016u64, 25 => 1009u64,
-        _ if scalar_element(common) != 0 => common, _ => fail NotFound {},
-    }
+    let oid = if catalog.element_type(common) != 0 { common } else { catalog.array_type(common) }
+    if oid == 0 { fail NotFound {} }
     let result = scalar("array", oid, .None, parser.value_location(node))
     result.op = .ArrayOp("build")
-    for value in move values { result.args.push(catalog_coerce(move value, common)?) }
+    for value in move values { result.args.push(catalog_coerce(move value, common, data.time_zone)?) }
     result
 }
 
 priv fn array_cast(data: CatalogData, columns: [CatalogColumn], cast: std.json.Value, ty: std.json.Value)
     -> Scalar fails { NotFound, Diagnostic } {
-    parser.value_fields(ty, ["names", "arrayBounds", "typemod", "location"])?
+    parser.value_fields(ty, ["names", "arrayBounds", "typemod", "location", "typmods"])?
     let name = catalog_name(ty.get("names")?)?
-    let oid = match name { "int4" => 1007u64, "int8" => 1016u64, "text" => 1009u64, "bool" => 1000u64, _ => fail NotFound {} }
+    let element = type_oid_named(name)?
+    let oid = catalog.array_type(element)
+    if oid == 0 { fail NotFound {} }
+    let modifier = match element {
+        1700 => decimal_modifier(ty)?, 1042 | 1043 => char_modifier(ty)?, _ => if temporal_type(element) { temporal_modifier(ty, element)? } else { -1i64 },
+    }
+    if modifier == -1 && (try ty.get("typmods")) is .Ok(_) { fail NotFound {} }
     let arg = cast.get("arg")?
-    if (try arg.get("A_ArrayExpr")) is .Ok(node) { return array_constructor(data, columns, node, scalar_element(oid))? }
-    let literal = catalog_literal(arg.get("A_Const")?)?
-    if literal.field.oid != 705 { fail NotFound {} }
-    let .Some(raw) = literal.value else { return scalar(name, oid) }
-    let value = ArrayValue {}
-    let text = raw.clone()
-    let count: Option<i64> = .None
-    if text.starts_with("[") {
-        let parts = text.split("]=")
-        if parts.len() != 2 { fail NotFound {} }
-        let bounds = parts[0][1..].clone().split(":")
-        if bounds.len() != 2 { fail NotFound {} }
-        let lo = std.num.parse_i64(bounds[0]) ?? fail NotFound {}
-        let hi = std.num.parse_i64(bounds[1]) ?? fail NotFound {}
-        if lo < std.i32.MIN.to_i64() || hi > std.i32.MAX.to_i64() || hi < lo { fail Diagnostic { code: "2202E" } }
-        value.lower = lo
-        count = .Some(hi-lo+1)
-        text = parts[1].clone()
-    }
-    let cells = match try array_text(scalar_element(oid).to_u32(), std.bytes.of_str(text)) {
-        .Ok(parts) => parts,
-        .Err(error) => fail Diagnostic { code: error.code, position: literal.position },
-    }
-    if !cells.is_empty() { value.cells = cells.split("\0") }
-    if count is .Some(n) && n != value.cells.len().to_i64() { fail Diagnostic { code: "22P02", position: literal.position } }
-    scalar(name, oid, .Some(array_pack(move value)), literal.position)
+    let value = if (try arg.get("A_ArrayExpr")) is .Ok(node) { array_constructor(data, columns, node, element)? }
+        else { catalog_expr(data, columns, arg)? }
+    let source = value.field.oid
+    if source != 705 && source != 25 && source != 1043 && !castable(catalog.element_type(source), element) { fail NotFound {} }
+    let label = value.field.name.clone()
+    let result = catalog_coerce(move value, oid, data.time_zone)?
+    if modifier != -1 { result = Scalar { field: .{ name: "", oid, modifier }, op: .Convert, position: result.position, args: [move result] } }
+    result.field.name = label
+    result
 }
 
-priv fn array_subscript(data: CatalogData, columns: [CatalogColumn], move vector: Scalar, index: std.json.Value)
+// An explicit cast also converts between strings and any other type.
+priv fn castable(source: u64, oid: u64) -> bool {
+    source != 0 && (assignable(source, oid) || source == 25 || source == 1043 || source == 1042)
+}
+
+priv fn type_oid_named(name: str) -> u64 fails { NotFound } {
+    match name {
+        "bool" => 16, "bytea" => 17, "name" => 19, "int8" => 20, "int2" => 21, "int4" => 23, "text" => 25, "float4" => 700, "float8" => 701,
+        "bpchar" => 1042, "varchar" => 1043, "date" => 1082, "time" => 1083, "timestamp" => 1114, "timestamptz" => 1184, "interval" => 1186,
+        "numeric" => 1700, "uuid" => 2950, "jsonb" => 3802, _ => fail NotFound {},
+    }
+}
+
+// One slice makes every subscript a slice. A plain subscript n then means
+// 1:n, as in PostgreSQL.
+priv fn array_subscript(data: CatalogData, columns: [CatalogColumn], move source: Scalar, path: std.json.Value)
     -> Scalar fails { NotFound, Diagnostic } {
-    let slice = (try index.get("is_slice")) is .Ok(flag) && flag.as_bool() == .Some(true)
-    let oid = if slice { vector.field.oid } else { scalar_element(vector.field.oid) }
-    let result = scalar(vector.field.name, oid)
+    let slice = false
+    for i in 0..path.len() { if (try path.at(i)?.get("A_Indices")?.get("is_slice")) is .Ok(_) { slice = true } }
+    if path.len() > 6 { fail Diagnostic { code: "54000" } }
+    let oid = if slice { source.field.oid } else { catalog.element_type(source.field.oid) }
+    let result = scalar(source.field.name, oid)
     result.op = .ArrayOp(if slice { "slice" } else { "subscript" })
-    result.args.push(move vector)
-    for key in ["lidx", "uidx"] {
-        if !slice && key == "lidx" { continue }
-        if (try index.get(key)) is .Ok(node) {
-            let arg = catalog_expr(data, columns, node)?
-            result.args.push(catalog_coerce(move arg, 23)?)
-        } else { result.args.push(scalar("", 0)) }
+    result.args.push(move source)
+    for i in 0..path.len() {
+        let index = path.at(i)?.get("A_Indices")?
+        parser.value_fields(index, ["is_slice", "lidx", "uidx"])?
+        let ranged = (try index.get("is_slice")) is .Ok(_)
+        for key in ["lidx", "uidx"] {
+            if !slice && key == "lidx" { continue }
+            if (try index.get(key)) is .Ok(node) { result.args.push(catalog_coerce(catalog_expr(data, columns, node)?, 23)?) }
+            // An omitted bound of a slice is the bound of the array.
+            else { result.args.push(if ranged { scalar("", 0) } else { scalar("", 23, .Some("1")) }) }
+        }
     }
     result
 }
@@ -114,18 +200,38 @@ priv fn array_operator(move left: Scalar, move right: Scalar, name: str, kind: s
     let b = right.field.oid
     let result = scalar("?column?", 16, .None, position)
     if kind == "AEXPR_OP_ANY" || kind == "AEXPR_OP_ALL" {
-        let element = scalar_element(b)
+        let element = catalog.element_type(b)
         if element == 0 { fail NotFound {} }
-        let (input, _) = catalog_operator(a, element, name, position)?
+        let (input, item) = catalog_operator(a, element, name, position)?
         result.op = .Quantified(name.clone(), kind == "AEXPR_OP_ALL")
-        result.args = [catalog_coerce(move left, input)?, move right]
+        let items = if item == element || (catalog_integer(item) && catalog_integer(element)) { right } else { catalog_coerce(move right, catalog.array_type(item))? }
+        result.args = [catalog_coerce(move left, input)?, items]
         return result
     }
-    if kind != "AEXPR_OP" { fail NotFound {} }
+    // An unknown literal takes the type of the other array.
+    if a == 705 && catalog.element_type(b) != 0 { left = catalog_coerce(move left, b)?; a = b }
+    if b == 705 && catalog.element_type(a) != 0 { right = catalog_coerce(move right, a)?; b = a }
+    let equality = kind == "AEXPR_DISTINCT" || kind == "AEXPR_NOT_DISTINCT" || kind == "AEXPR_NULLIF"
+    if kind != "AEXPR_OP" && !equality { fail NotFound {} }
     if name == "||" {
-        if a != b && a != scalar_element(b) && b != scalar_element(a) { fail NotFound {} }
-        result.field.oid = if scalar_element(a) != 0 { a } else { b }
-    } else if a != b || !(name == "=" || name == "<>" || name == "@>" || name == "<@" || name == "&&") { fail NotFound {} }
+        if a != b && a != catalog.element_type(b) && b != catalog.element_type(a) { fail NotFound {} }
+        result.field.oid = if catalog.element_type(a) != 0 { a } else { b }
+    } else if a != b {
+        fail Diagnostic { code: "42883", position }
+    } else {
+        match name {
+            "=" | "<>" | "<" | ">" | "<=" | ">=" => {
+                result.op = match kind {
+                    "AEXPR_OP" => .Compare(name.clone()), "AEXPR_NULLIF" => .NullIf, _ => .Distinct(kind == "AEXPR_NOT_DISTINCT"),
+                }
+                if kind == "AEXPR_NULLIF" { result.field = .{ name: "nullif", oid: a } }
+                result.args = [move left, move right]
+                return result
+            },
+            "@>" | "<@" | "&&" => {},
+            _ => fail NotFound {},
+        }
+    }
     result.op = .ArrayOp(name.clone())
     result.args = [move left, move right]
     result

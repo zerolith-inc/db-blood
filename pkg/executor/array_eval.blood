@@ -1,96 +1,180 @@
 namespace executor
 
+// The bounds without the lower bound of the first dimension.
+priv fn below(bounds: [(i64, u64)]) -> Vec<(i64, u64)> { bounds[1..].to_vec() }
+
 priv fn array_join(move a: ArrayValue, move b: ArrayValue) -> str fails { Diagnostic } {
     if a.cells.is_empty() { return array_pack(move b) }
     if b.cells.is_empty() { return array_pack(move a) }
-    if a.width != b.width {
-        if a.width == 0 { a.width = a.cells.len() }
-        if b.width == 0 { b.width = b.cells.len() }
-        if a.width != b.width || a.lower != 1 || b.lower != 1 { fail Diagnostic { code: "2202E" } }
+    // An array with one dimension less is a single element of the other.
+    let (lower, count) = a.bounds[0]
+    let (_, extra) = b.bounds[0]
+    let bounds = if a.bounds.len() == b.bounds.len() {
+        if below(a.bounds) != below(b.bounds) { fail Diagnostic { code: "2202E" } }
+        let total = a.bounds.clone()
+        total[0] = (lower, count + extra)
+        total
+    } else if a.bounds.len() + 1 == b.bounds.len() {
+        if a.bounds != below(b.bounds) { fail Diagnostic { code: "2202E" } }
+        let total = b.bounds.clone()
+        let (first, _) = b.bounds[0]
+        total[0] = (first, extra + 1)
+        total
+    } else {
+        if a.bounds.len() != b.bounds.len() + 1 || below(a.bounds) != b.bounds { fail Diagnostic { code: "2202E" } }
+        let total = a.bounds.clone()
+        total[0] = (lower, count + 1)
+        total
     }
-    for item in move b.cells { a.cells.push(move item) }
-    array_pack(move a)
+    let cells = move a.cells
+    for item in move b.cells { cells.push(move item) }
+    let (first, length) = bounds[0]
+    if !valid_bound(first, length) || cells.len() > MAX_CELLS { fail Diagnostic { code: "54000" } }
+    array_pack(.{ bounds, cells })
 }
 
 priv fn build_array(data: CatalogData, columns: [CatalogColumn], row: [Option<str>], args: [Scalar])
     -> str fails { NotFound, Diagnostic } {
+    let nested = args.len > 0 && catalog.element_type(args[0].field.oid) != 0
     let result = ArrayValue {}
+    let inner: Option<Vec<(i64, u64)>> = .None
+    let empty = false
     for arg in args {
         let cell = catalog_eval(data, columns, row, arg)?
-        if scalar_element(arg.field.oid) == 0 { result.cells.push(array_item(cell)); continue }
-        let .Some(raw) = cell else { fail Diagnostic { code: "2202E" } }
-        let part = array_parts(raw)?
-        if part.width != 0 || part.lower != 1 { fail NotFound {} }
-        if part.cells.is_empty() || (result.width != 0 && result.width != part.cells.len()) { fail Diagnostic { code: "2202E" } }
-        result.width = part.cells.len()
+        if !nested { result.cells.push(array_item(cell)); continue }
+        let part = array_parts(cell ?? "")?
+        if part.cells.is_empty() { empty = true; continue }
+        if (inner ?? part.bounds.clone()) != part.bounds { fail Diagnostic { code: "2202E" } }
+        inner = .Some(part.bounds.clone())
         for item in move part.cells { result.cells.push(move item) }
     }
+    if !nested { return array_pack(vector(move result.cells)) }
+    let .Some(bounds) = move inner else { return "" }
+    if empty { fail Diagnostic { code: "2202E" } }
+    if bounds.len() == 6 || result.cells.len() > MAX_CELLS { fail Diagnostic { code: "54000" } }
+    result.bounds = [(1, args.len)]
+    for item in bounds { result.bounds.push(item) }
     array_pack(move result)
+}
+
+// A subscript position in storage order, or None outside the bounds.
+priv fn array_slot(bounds: [(i64, u64)], path: [i64]) -> Option<u64> {
+    if path.len != bounds.len { return .None }
+    let slot = 0u64
+    for i in 0..path.len {
+        let (lower, length) = bounds[i]
+        if path[i] < lower || path[i] >= lower + length.to_i64() { return .None }
+        slot = slot * length + (path[i] - lower).to_u64()
+    }
+    .Some(slot)
+}
+
+priv fn array_slice(array: ArrayValue, limits: [(Option<i64>, Option<i64>)]) -> str {
+    if limits.len > array.bounds.len() { return "" }
+    let from: Vec<i64> = []
+    let bounds: Vec<(i64, u64)> = []
+    for i in 0..array.bounds.len() {
+        let (lower, length) = array.bounds[i]
+        let lo = lower
+        let hi = lower + length.to_i64() - 1
+        if i < limits.len {
+            let (first, last) = limits[i]
+            lo = std.num.max(lo, first ?? lo)
+            hi = std.num.min(hi, last ?? hi)
+        }
+        if lo > hi { return "" }
+        from.push(lo)
+        bounds.push((1, (hi - lo + 1).to_u64()))
+    }
+    let strides = array_strides(array.bounds)
+    let slots: Vec<u64> = [0]
+    for i in 0..bounds.len() {
+        let (lower, _) = array.bounds[i]
+        let (_, count) = bounds[i]
+        let next: Vec<u64> = []
+        for slot in slots { for j in 0..count { next.push(slot + ((from[i] - lower).to_u64() + j) * strides[i]) } }
+        slots = move next
+    }
+    let cells: Vec<str> = []
+    for slot in slots { cells.push(array.cells[slot].clone()) }
+    array_pack(.{ bounds, cells })
 }
 
 priv fn array_operation(data: CatalogData, columns: [CatalogColumn], row: [Option<str>], args: [Scalar], op: str)
     -> Option<str> fails { NotFound, Diagnostic } {
     if op == "build" { return .Some(build_array(data, columns, row, args)?) }
     let first = catalog_eval(data, columns, row, args[0])?
-    let second = if args.len() > 1 { catalog_eval(data, columns, row, args[1])? } else { Option<str>.None }
+    if op == "slice" || op == "subscript" {
+        let .Some(raw) = first else { return .None }
+        let array = array_parts(raw)?
+        let numbers: Vec<Option<i64>> = []
+        for i in 1..args.len {
+            if args[i].field.oid == 0 { numbers.push(.None); continue }
+            let .Some(text) = catalog_eval(data, columns, row, args[i])? else { return .None }
+            numbers.push(.Some(std.num.parse_i64(text) ?? fail NotFound {}))
+        }
+        if op == "slice" {
+            let limits: Vec<(Option<i64>, Option<i64>)> = []
+            for i in 0..numbers.len()/2 { limits.push((numbers[2*i], numbers[2*i+1])) }
+            return .Some(array_slice(array, limits))
+        }
+        let path: Vec<i64> = []
+        for n in numbers { path.push(n ?? fail NotFound {}) }
+        let .Some(slot) = array_slot(array.bounds, path) else { return .None }
+        let item = array.cells[slot]
+        return if item == "n" { .None } else { .Some(item[1..].clone()) }
+    }
+    let second = if args.len > 1 { catalog_eval(data, columns, row, args[1])? } else { Option<str>.None }
     if op == "||" {
-        let left = scalar_element(args[0].field.oid) != 0
-        let right = scalar_element(args[1].field.oid) != 0
+        let left = catalog.element_type(args[0].field.oid) != 0
+        let right = catalog.element_type(args[1].field.oid) != 0
         if left && right && (first.is_none() || second.is_none()) { return if first.is_none() { second } else { first } }
-        let a = if left { array_parts(first ?? "")? } else { ArrayValue { cells: [array_item(first)] } }
-        let b = if right { array_parts(second ?? "")? } else { ArrayValue { cells: [array_item(second)] } }
-        if (!left && b.width != 0) || (!right && a.width != 0) { fail Diagnostic { code: "22000" } }
+        let a = if left { array_parts(first ?? "")? } else { vector([array_item(first)]) }
+        let b = if right { array_parts(second ?? "")? } else { vector([array_item(second)]) }
+        if (!left && b.bounds.len() > 1) || (!right && a.bounds.len() > 1) { fail Diagnostic { code: "22000" } }
+        // Prepending an element keeps the lower bound of the array.
+        if !left && !b.cells.is_empty() { let (lower, _) = b.bounds[0]; a.bounds[0] = (lower, 1) }
         return .Some(array_join(move a, move b)?)
     }
     let .Some(raw) = first else { return .None }
-    let a = array_parts(raw)?
-    let width = if a.width == 0 { 1u64 } else { a.width }
-    let size = a.cells.len()/width
+    let array = array_parts(raw)?
+    if op == "cardinality" { return .Some("${array.cells.len()}") }
     if op == "array_dims" {
-        if size == 0 { return .None }
-        let dims = "[${a.lower}:${a.lower+size.to_i64()-1}]"
-        return .Some(if a.width == 0 { dims } else { "${dims}[1:$width]" })
+        if array.cells.is_empty() { return .None }
+        let text = ""
+        for (lower, length) in array.bounds { text = "$text[$lower:${lower+length.to_i64()-1}]" }
+        return .Some(text)
     }
-    if op == "cardinality" { return .Some("${a.cells.len()}") }
-    if op == "array_length" {
-        if second == .Some("1") && size != 0 { return .Some("$size") }
-        if second == .Some("2") && a.width != 0 { return .Some("$width") }
-        return .None
+    if op == "array_length" || op == "array_upper" || op == "array_lower" || op == "array_ndims" {
+        if array.cells.is_empty() { return .None }
+        if op == "array_ndims" { return .Some("${array.bounds.len()}") }
+        let n = std.num.parse_i64(second ?? return .None) ?? fail NotFound {}
+        if n < 1 || n.to_u64() > array.bounds.len() { return .None }
+        let (lower, length) = array.bounds[n.to_u64()-1]
+        return .Some(match op { "array_length" => "$length", "array_lower" => "$lower", _ => "${lower+length.to_i64()-1}" })
     }
+    let element = catalog.element_type(args[0].field.oid)
     if op == "array_position" {
-        if a.width != 0 { fail NotFound {} }
-        let item = array_item(second)
-        for i in 0..size { if a.cells[i] == item { return .Some("${a.lower+i.to_i64()}") } }
+        if array.bounds.len() > 1 { fail NotFound {} }
+        if array.cells.is_empty() { return .None }
+        let (lower, _) = array.bounds[0]
+        let wanted = array_item(ordered(element, second)?)
+        let cells = element_keys(element, array)?
+        for i in 0..cells.len() { if cells[i] == wanted { return .Some("${lower+i.to_i64()}") } }
         return .None
-    }
-    if op == "slice" || op == "subscript" {
-        let lo = a.lower
-        let hi = a.lower+size.to_i64()-1
-        if args[1].field.oid != 0 {
-            let .Some(index) = second else { return .None }
-            lo = std.num.parse_i64(index) ?? fail NotFound {}
-        }
-        if op == "subscript" {
-            if a.width != 0 || lo < a.lower || lo > hi { return .None }
-            let item = a.cells[(lo-a.lower).to_u64()]
-            if item == "n" { return .None }
-            return .Some(item[1..].clone())
-        }
-        if args[2].field.oid != 0 {
-            let .Some(end) = catalog_eval(data, columns, row, args[2])? else { return .None }
-            hi = std.num.min(hi, std.num.parse_i64(end) ?? fail NotFound {})
-        }
-        lo = std.num.max(lo, a.lower)
-        if lo > hi { return .Some("") }
-        let start = (lo-a.lower).to_u64()*width
-        let end = (hi-a.lower+1).to_u64()*width
-        return .Some(array_pack(.{ width: a.width, cells: a.cells[start..end].to_vec() }))
     }
     let .Some(other) = second else { return .None }
-    if op == "=" || op == "<>" { return .Some(pg_bool((raw == other) == (op == "="))) }
-    let b = array_parts(other)?
-    if op == "<@" { return array_contains(b.cells, a.cells, false) }
-    array_contains(a.cells, b.cells, op == "&&")
+    let a = element_keys(element, array)?
+    let b = element_keys(element, array_parts(other)?)?
+    if op == "<@" { return array_contains(b, a, false) }
+    array_contains(a, b, op == "&&")
+}
+
+// Elements in the form that compares by SQL value.
+priv fn element_keys(element: u64, array: ArrayValue) -> Vec<str> fails { Diagnostic } {
+    let keys: Vec<str> = []
+    for item in array.cells { keys.push(if item == "n" { "n" } else { "v${order_text(element, item[1..].clone())?}" }) }
+    keys
 }
 
 priv fn array_contains(haystack: Vec<str>, needles: Vec<str>, overlap: bool) -> Option<str> {

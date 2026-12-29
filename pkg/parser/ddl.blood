@@ -1,36 +1,56 @@
 namespace parser
 
-priv fn data_type(node: std.json.DocNode) -> Kind fails { NotFound } {
-    fields(node, ["names", "typemod", "typmods", "location"])?
-    let names = child(node, "names")?
-    if names.len() == 2 {
-        if text(child((names.at(0) ?? fail NotFound {}), "String")?, "sval")? != "pg_catalog" { fail NotFound {} }
-    } else if names.len() != 1 { fail NotFound {} }
-    let name = text(child((names.at(names.len() - 1) ?? fail NotFound {}), "String")?, "sval")?
-    if node.get("typmods") is .Some(mods) {
-        if name != "varchar" { fail NotFound {} }
-        let .Integer(n) = literal(one(mods)?)? else { fail NotFound {} }
-        if n < 1 || n > 10485760 { fail NotFound {} }
-        return .Varchar(n.to_u32())
-    }
-    if name == "varchar" { return .Varchar(0) }
-    if name == "name" { return .Name }
-    if name == "bool" { return .Boolean }
-    if names.len() == 1 && (name == "serial" || name == "serial4") { return .Serial }
-    if name == "int4" { return .Int4 }
-    if name == "int8" { return .Bigint }
-    if name == "bytea" { return .Bytea }
-    if name == "text" { return .Text }
-    fail NotFound {}
-}
-
 // Types that a column stores without a key kind of their own.
 priv fn stored_type(name: str) -> Option<u32> {
     match name {
         "int2" => .Some(21), "float4" => .Some(700), "float8" => .Some(701), "bpchar" => .Some(1042), "date" => .Some(1082),
         "time" => .Some(1083), "timestamp" => .Some(1114), "timestamptz" => .Some(1184), "interval" => .Some(1186),
-        "uuid" => .Some(2950), _ => .None,
+        "uuid" => .Some(2950), "jsonb" => .Some(3802), _ => .None,
     }
+}
+
+// Every type a column can have. PostgreSQL ignores declared array bounds.
+// An array keeps the type and modifier of its elements in the other fields.
+priv fn column_type(ty: std.json.DocNode) -> Column fails { NotFound } {
+    fields(ty, ["names", "typemod", "typmods", "location", "arrayBounds"])?
+    let names = child(ty, "names")?
+    if names.len() == 0 || names.len() > 2 || (names.len() == 2 && field_name(names, 0)? != "pg_catalog") { fail NotFound {} }
+    let array = ty.get("arrayBounds").is_some()
+    let mods: Vec<i64> = []
+    if ty.get("typmods") is .Some(list) {
+        for i in 0..list.len() {
+            let .Integer(n) = literal(list.at(i) ?? fail NotFound {})? else { fail NotFound {} }
+            mods.push(n)
+        }
+        if mods.is_empty() || mods.len() > 2 { fail NotFound {} }
+    }
+    let name = field_name(names, names.len()-1)?
+    if name == "numeric" {
+        let modifier = -1i64
+        if !mods.is_empty() {
+            let scale = if mods.len() == 2 { mods[1] } else { 0i64 }
+            if mods[0] < 1 || mods[0] > 1000 || scale < -1000 || scale > 1000 { fail NotFound {} }
+            modifier = ((mods[0] << 16) | (scale & 2047)) + 4
+        }
+        return .{ name: "", kind: .Text, numeric: .Some(modifier), array }
+    }
+    if mods.len() > 1 { fail NotFound {} }
+    if name == "varchar" || name == "bpchar" {
+        let n = if mods.is_empty() { 0i64 } else { mods[0] }
+        if !mods.is_empty() && (n < 1 || n > 10485760) { fail NotFound {} }
+        return .{ name: "", kind: .Varchar(n.to_u32()), stored_oid: if name == "bpchar" { 1042 } else { 0 }, array }
+    }
+    if stored_type(name) is .Some(oid) {
+        if !mods.is_empty() && ((oid != 1083 && oid != 1114 && oid != 1184) || mods[0] < 0 || mods[0] > 6) { fail NotFound {} }
+        return .{ name: "", kind: if oid == 21 { .Int4 } else { .Text }, stored_oid: oid,
+            precision: if mods.is_empty() { -1 } else { mods[0] }, array }
+    }
+    if !mods.is_empty() { fail NotFound {} }
+    let kind: Kind = match name {
+        "name" if !array => .Name, "serial" | "serial4" if names.len() == 1 && !array => .Serial,
+        "bool" => .Boolean, "int4" => .Int4, "int8" => .Bigint, "bytea" => .Bytea, "text" => .Text, _ => fail NotFound {},
+    }
+    .{ name: "", kind, array }
 }
 
 // A default is one constant, possibly with a cast that names its type.
@@ -171,63 +191,32 @@ priv fn column(node: std.json.DocNode, mut checks: Vec<Rule>, mut at: Locations,
     }
     if primary && nullable { fail NotFound {} }
     if !default_expr.is_empty() && (!generated.is_empty() || !identity.is_empty()) { fail NotFound {} }
-    let ty = child(col, "typeName")?
-    let names = child(ty, "names")?
-    let numeric: Option<i64> = .None
     let collation = if col.get("collClause") is .Some(clause) {
         let label = text(child(one(child(clause,"collname")?)?,"String")?,"sval")?
         if label != "C" && label != "POSIX" { fail NotFound {} }
         label
     } else { "" }
-    let stored_oid = 0u32
-    let precision = -1i64
-    let typename = field_name(names,names.len()-1)?
-    let kind = if ty.get("arrayBounds").is_some() || typename == "jsonb" {
-        fields(ty,["names","typemod","location","arrayBounds"])?
-        if names.len() > 2 || (names.len() == 2 && field_name(names,0)? != "pg_catalog") { fail NotFound {} }
-        stored_oid = match typename {
-            "int4" => 1007, "int8" => 1016, "bool" => 1000, "text" => 1009,
-            "jsonb" if ty.get("arrayBounds").is_none() => 3802, _ => fail NotFound {},
-        }
-        Kind.Text
-    } else if names.len() > 0 && text(child(names.at(names.len()-1) ?? fail NotFound {}, "String")?, "sval")? == "numeric" {
-        fields(ty, ["names", "typemod", "typmods", "location"])?
-        if names.len() > 2 || (names.len() == 2 && text(child(names.at(0) ?? fail NotFound {}, "String")?, "sval")? != "pg_catalog") { fail NotFound {} }
-        numeric = .Some(-1)
-        if ty.get("typmods") is .Some(mods) {
-            if mods.len() == 0 || mods.len() > 2 { fail NotFound {} }
-            let .Integer(p) = literal(mods.at(0) ?? fail NotFound {})? else { fail NotFound {} }
-            let scale = 0i64
-            if mods.len() == 2 {
-                let .Integer(s) = literal(mods.at(1) ?? fail NotFound {})? else { fail NotFound {} }
-                scale = s
-            }
-            if p < 1 || p > 1000 || scale < -1000 || scale > 1000 { fail NotFound {} }
-            numeric = .Some(((p << 16) | (scale & 2047)) + 4)
-        }
-        Kind.Text
-    } else if stored_type(typename) is .Some(oid) {
-        fields(ty, ["names", "typemod", "typmods", "location"])?
-        if names.len() > 2 || (names.len() == 2 && field_name(names,0)? != "pg_catalog") { fail NotFound {} }
-        stored_oid = oid
-        let modifier: Option<i64> = .None
-        if ty.get("typmods") is .Some(mods) {
-            let .Integer(n) = literal(one(mods)?)? else { fail NotFound {} }
-            modifier = .Some(n)
-        }
-        if oid == 1042 {
-            let n = modifier ?? 0
-            if modifier.is_some() && (n < 1 || n > 10485760) { fail NotFound {} }
-            Kind.Varchar(n.to_u32())
-        } else {
-            if modifier is .Some(n) {
-                if (oid != 1083 && oid != 1114 && oid != 1184) || n < 0 || n > 6 { fail NotFound {} }
-                precision = n
-            }
-            if oid == 21 { Kind.Int4 } else { Kind.Text }
-        }
-    } else { data_type(ty)? }
-    .{ stored_oid, precision, collation, primary_name, generated, default_expr, identity, name: text(col, "colname")?, kind, numeric, primary, required: required || primary }
+    let result = column_type(child(col, "typeName")?)?
+    if !collation.is_empty() && result.array { fail NotFound {} }
+    result.name = text(col, "colname")?
+    result.collation = collation
+    result.primary_name = primary_name
+    result.generated = generated
+    result.default_expr = default_expr
+    result.identity = identity
+    result.primary = primary
+    result.required = required || primary
+    result
+}
+
+priv fn table_key(rule: std.json.DocNode) -> TableKey fails { NotFound } {
+    fields(rule, ["contype", "keys", "conname", "nulls_not_distinct", "deferrable", "initdeferred", "location"])?
+    let kind = text(rule, "contype")?
+    let primary = kind == "CONSTR_PRIMARY"
+    if (!primary && kind != "CONSTR_UNIQUE") || (primary && rule.get("deferrable").is_some()) { fail NotFound {} }
+    let (column, tail) = key_names(child(rule, "keys")?)?
+    .{ column, tail, primary, deferrable: rule.get("deferrable").is_some(), deferred: rule.get("initdeferred").is_some(),
+        nulls_equal: rule.get("nulls_not_distinct").is_some(), position: location(rule), name: text(rule, "conname") ?? "" }
 }
 
 priv fn ddl(node: std.json.DocNode, mut at: Locations) -> Statement fails { NotFound } {
@@ -249,15 +238,10 @@ priv fn ddl(node: std.json.DocNode, mut at: Locations) -> Statement fails { NotF
                     reference = .Some(foreign_rule(rule, "")?)
                     continue
                 }
-                fields(rule, ["contype", "keys", "conname", "nulls_not_distinct", "deferrable", "initdeferred", "location"])?
-                let kind = text(rule, "contype")?
-                let primary = kind == "CONSTR_PRIMARY"
-                if !primary && kind != "CONSTR_UNIQUE" { fail NotFound {} }
-                let (name, tail) = key_names(child(rule, "keys")?)?
-                let position = location(rule)
-                if primary && rule.get("deferrable").is_some() { fail NotFound {} }
-                constraints.push(.{ column: name, tail, primary, deferrable: rule.get("deferrable").is_some(),
-                    deferred: rule.get("initdeferred").is_some(), nulls_equal: rule.get("nulls_not_distinct").is_some(), position, name: text(rule, "conname") ?? "" })
+                let key = table_key(rule)?
+                let primary = key.primary
+                let position = key.position
+                constraints.push(move key)
                 if primary { primary_count += 1; at.primary = position }
             } else {
                 let col = column(entry, mut checks, mut at, mut constraints, mut reference)?
@@ -331,11 +315,18 @@ priv fn ddl(node: std.json.DocNode, mut at: Locations) -> Statement fails { NotF
         let view = text(drop, "removeType")? == "OBJECT_VIEW"
         if view || text(drop, "removeType")? == "OBJECT_TABLE" {
             fields(drop, ["objects", "removeType", "behavior", "missing_ok"])?
-            if text(drop, "behavior")? != "DROP_RESTRICT" { fail NotFound {} }
             let names = child(child(one(child(drop, "objects")?)?, "List")?, "items")?
             if names.len() != 1 && names.len() != 2 { fail NotFound {} }
             return .DropTable { view, schema: if names.len() == 2 { field_name(names, 0)? } else { "" },
-                table: field_name(names, names.len()-1)?, missing_ok: drop.get("missing_ok").is_some() }
+                table: field_name(names, names.len()-1)?, missing_ok: drop.get("missing_ok").is_some(),
+                cascade: text(drop, "behavior")? == "DROP_CASCADE" }
+        }
+        if text(drop, "removeType")? == "OBJECT_SCHEMA" {
+            fields(drop, ["objects", "removeType", "behavior", "missing_ok"])?
+            let objects = child(drop, "objects")?
+            let names: Vec<str> = []
+            for i in 0..objects.len() { names.push(field_name(objects, i)?) }
+            return .DropSchema { names, missing_ok: drop.get("missing_ok").is_some(), cascade: text(drop, "behavior")? == "DROP_CASCADE" }
         }
         fields(drop, ["objects", "removeType", "behavior"])?
         if text(drop, "removeType")? != "OBJECT_INDEX" || text(drop, "behavior")? != "DROP_RESTRICT" { fail NotFound {} }
@@ -344,7 +335,15 @@ priv fn ddl(node: std.json.DocNode, mut at: Locations) -> Statement fails { NotF
         return .DropIndex(text(name, "sval")?)
     }
     if node.get("RenameStmt") is .Some(rename) {
-        fields(rename, ["renameType", "relationType", "relation", "subname", "newname", "behavior"])?
+        fields(rename, ["renameType", "relationType", "relation", "subname", "newname", "behavior", "missing_ok"])?
+        let kind = text(rename, "renameType")?
+        if kind == "OBJECT_SCHEMA" { return .RenameSchema(text(rename, "subname")?, text(rename, "newname")?) }
+        if kind == "OBJECT_TABLE" || kind == "OBJECT_INDEX" || kind == "OBJECT_VIEW" {
+            let (schema, table) = relation(child(rename, "relation")?, mut at)?
+            let keyword = if kind == "OBJECT_TABLE" { "TABLE" } else if kind == "OBJECT_INDEX" { "INDEX" } else { "VIEW" }
+            return .Rename { keyword, table, schema, to: text(rename, "newname")?, missing_ok: rename.get("missing_ok").is_some() }
+        }
+        if rename.get("missing_ok").is_some() { fail NotFound {} }
         if text(rename, "renameType")? != "OBJECT_COLUMN" || text(rename, "relationType")? != "OBJECT_TABLE" ||
             text(rename, "behavior")? != "DROP_RESTRICT" { fail NotFound {} }
         let (schema, table) = relation(child(rename, "relation")?, mut at)?
@@ -367,17 +366,11 @@ priv fn ddl(node: std.json.DocNode, mut at: Locations) -> Statement fails { NotF
         let field = text(cmd, "name")?
         let definition = child(child(cmd, "def")?, "ColumnDef")?
         fields(definition, ["typeName", "raw_default", "location"])?
-        let kind = data_type(child(definition, "typeName")?)?
-        let explicit = false
-        if definition.get("raw_default") is .Some(expr) {
-            let cast = child(expr, "TypeCast")?
-            let .Column(input) = reference(child(cast, "arg")?)? else { fail NotFound {} }
-            if !input.qualifier.table.is_empty() || input.name != field || data_type(child(cast, "typeName")?)? != kind {
-                fail NotFound {}
-            }
-            explicit = true
-        }
-        return .AlterColumn { table, schema, field, action: .Type(kind, explicit) }
+        let target = column_type(child(definition, "typeName")?)?
+        if target.kind is .Serial || target.kind is .Name { fail NotFound {} }
+        // The parser stores USING where a column definition has its default.
+        let transform = if definition.get("raw_default") is .Some(expr) { std.json.encode(expr.to_value()) } else { "" }
+        return .AlterColumn { table, schema, field, action: .Type(target, transform) }
     }
     if subtype == "AT_SetNotNull" || subtype == "AT_DropNotNull" {
         fields(cmd, ["subtype", "name", "behavior"])?
@@ -386,14 +379,17 @@ priv fn ddl(node: std.json.DocNode, mut at: Locations) -> Statement fails { NotF
         return .AlterColumn { table, schema, field: text(cmd, "name")?, action: .Required(subtype == "AT_SetNotNull") }
     }
     if subtype == "AT_ValidateConstraint" || subtype == "AT_DropConstraint" || subtype == "AT_ColumnDefault" {
-        fields(cmd, ["subtype", "name", "def", "behavior"])?
-        if text(cmd, "behavior")? != "DROP_RESTRICT" { fail NotFound {} }
+        fields(cmd, ["subtype", "name", "def", "behavior", "missing_ok"])?
+        let drops = subtype == "AT_DropConstraint"
+        let cascade = text(cmd, "behavior")? == "DROP_CASCADE"
+        let missing_ok = cmd.get("missing_ok").is_some()
+        if !drops && (cascade || missing_ok) { fail NotFound {} }
         let (schema, table) = relation(child(alter, "relation")?, mut at)?
         let action = if subtype == "AT_ColumnDefault" {
             let raw = ""
             if cmd.get("def") is .Some(expr) { raw = default_constant(expr)? }
             ColumnChange.Default(raw)
-        } else if subtype == "AT_ValidateConstraint" { ColumnChange.Validate } else { ColumnChange.DropRule }
+        } else if subtype == "AT_ValidateConstraint" { ColumnChange.Validate } else { ColumnChange.DropRule { missing_ok, cascade } }
         return .AlterColumn { table, schema, field: text(cmd, "name")?, action }
     }
     fields(cmd, ["subtype", "def", "behavior"])?
@@ -408,6 +404,10 @@ priv fn ddl(node: std.json.DocNode, mut at: Locations) -> Statement fails { NotF
                 Rule { name, column: field, raw: "", valid: item.get("skip_validation").is_none() }
             }
             return .AlterColumn { table, schema, field: rule.name.clone(), action: .AddRule(rule) }
+        }
+        if kind == "CONSTR_PRIMARY" || kind == "CONSTR_UNIQUE" {
+            let key = table_key(item)?
+            return .AlterColumn { table, schema, field: key.name.clone(), action: .AddKey(key) }
         }
         return .AddReference { table, schema,
             rule: foreign_rule(child(child(cmd, "def")?, "Constraint")?, "")? }

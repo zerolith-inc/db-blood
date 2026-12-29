@@ -7,7 +7,8 @@ priv fn alter_column(mut e: transactions.Engine, tx: u64, now: u64, mut table: c
     needs { Pglz, std.sys.Fs, commit.Events, std.sys.Clock }
     fails { Diagnostic, catalog.Error, transactions.Error, branches.Error, commit.Error, std.sys.IoError } {
     if action is .AddRule(rule) { check_stored(table, rule.raw, zone)? }
-    if action is .AddRule(_) || action is .Validate || action is .DropRule {
+    if action is .AddKey(key) { add_key(mut e, tx, now, mut table, key)?; return }
+    if action is .AddRule(_) || action is .Validate || action is .DropRule { .. } {
         change_constraint(mut e, tx, now, mut table, field, action)?
         put(mut e, tx, catalog.table_key(table.name)?, .Some(catalog.encode(table)?))?
         return
@@ -15,24 +16,22 @@ priv fn alter_column(mut e: transactions.Engine, tx: u64, now: u64, mut table: c
     let pos = column(table, field, 0)?
     match action {
         .Drop(_) => drop_column(mut e, tx, mut table, pos)?,
-        .Type(kind, explicit) => rewrite_column(mut e, tx, mut table, pos, kind, explicit)?,
+        .Type(target, transform) => rewrite_column(mut e, tx, mut table, pos, target, transform, zone)?,
         .Default(raw) => {
             if !table.columns[pos].identity.is_empty() || !table.columns[pos].generated.is_empty() { fail Diagnostic { code: "0A000" } }
             table.columns[pos].default_expr = raw.clone()
             settle_default(mut table.columns[pos], zone)?
             let _ = default_value(table.columns[pos])?
         },
-        .AddRule(_) | .Validate | .DropRule => fail Diagnostic { code: "XX000" },
+        .AddRule(_) | .Validate | .DropRule { .. } | .AddKey(_) => fail Diagnostic { code: "XX000" },
         .Rename(name) => {
             if system_column(name).is_some() { fail Diagnostic { code: "42701" } }
             for other in table.columns { if other.name == name { fail Diagnostic { code: "42701" } } }
             // Constraint names and incoming FK targets must keep their
             // original identities. They cannot yet be renamed independently.
             if (table.columns[pos].primary || table.primary_tail.contains(pos)) && e.get(tx, catalog.referenced(table.name)?)?.is_some() { fail Diagnostic { code: "0A000" } }
-            if table.columns[pos].required && table.columns[pos].not_null_name.is_empty() {
-                let used: Set<str> = Set.new()
-                table.columns[pos].not_null_name = not_null_name(local_name(table.name), field, mut used)
-            }
+            table.columns[pos].not_null_name = not_null_names(table)[pos].clone()
+            if table.columns[pos].serial || !table.columns[pos].identity.is_empty() { table.columns[pos].sequence = sequence_label(table, pos) }
             table.columns[pos].name = name.clone()
             validate_expressions(table)?
             for idx in table_indexes(mut e,tx,table)? {
@@ -69,28 +68,27 @@ priv fn alter_column(mut e: transactions.Engine, tx: u64, now: u64, mut table: c
 
 // Rewrite the heap under the same exclusive lock and transaction as
 // the new descriptor. Other branches keep their old descriptor and rows.
+// Without USING each value takes the ordinary assignment cast.
 priv fn rewrite_column(mut e: transactions.Engine, tx: u64, mut table: catalog.Table,
-    pos: u64, kind: parser.Kind, explicit: bool)
+    pos: u64, target: parser.Column, transform: str, zone: str)
     needs { Pglz, std.sys.Clock } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
-    let target: keys.Kind = match kind {
-        .Int4 => .Int4, .Bigint => .Bigint, .Text => .TextC, .Boolean => .Boolean,
-        _ => fail Diagnostic { code: "0A000" },
-    }
     let field = table.columns[pos].clone()
-    if custom_field(field) || field.serial || field.is_name || !field.identity.is_empty() || !field.generated.is_empty() ||
-        field.kind is .Bytea || !field.default_expr.is_empty() { fail Diagnostic { code: "0A000" } }
+    if field.serial || field.is_name || !field.identity.is_empty() || !field.generated.is_empty() || !field.default_expr.is_empty() { fail Diagnostic { code: "0A000" } }
+    let result = column_field(target)
+    let expression: Option<Scalar> = if transform.is_empty() { .None } else { .Some(bind_expression(table, transform, .{ zone: zone.clone() })?) }
+    let source = if expression is .Some(expr) { expr.field.oid } else { field_oid(field) }
+    if !assignable(source, field_oid(result)) { fail Diagnostic { code: "42804" } }
     let indexes: Vec<WriteIndex> = []
     for idx in table_indexes(mut e, tx, table)? {
-        if !idx.index.predicate.is_empty() || idx.index.lower { fail Diagnostic { code: "0A000" } }
+        if !idx.index.predicate.is_empty() || idx.index.lower || !idx.index.pattern.is_empty() { fail Diagnostic { code: "0A000" } }
         if idx.index.column == pos || idx.index.tail.contains(pos) { indexes.push(idx.clone()) }
     }
     if table.reference is .Some(fk) && (fk.column == pos || fk.tail.contains(pos)) { fail Diagnostic { code: "0A000" } }
-    let numeric = (field.kind is .Int4 || field.kind is .Bigint) && (target is .Int4 || target is .Bigint)
-    let string = field.kind is .TextC || field.kind is .Varchar(_)
-    if !numeric && field.kind != target && target != .TextC && !(explicit && string) { fail Diagnostic { code: "42804" } }
-    if (field.primary || table.primary_tail.contains(pos)) && !numeric && field.kind != target &&
-        e.get(tx,catalog.referenced(table.name)?)?.is_some() { fail Diagnostic { code: "42804" } }
-    if !indexes.is_empty() && !numeric { fail Diagnostic { code: "0A000" } }
+    if (field.primary || table.primary_tail.contains(pos)) && e.get(tx,catalog.referenced(table.name)?)?.is_some() && is_referenced(mut e, tx, table.name)? {
+        // The referencing column keeps its type and its rows.
+        if !comparable_keys(result, field) { fail Diagnostic { code: "42804" } }
+        if !transform.is_empty() { fail Diagnostic { code: "0A000" } }
+    }
     for col in table.columns {
         if !col.generated.is_empty() && depends_on(bind_expression(table, col.generated)?,pos) { fail Diagnostic { code: "0A000" } }
     }
@@ -100,18 +98,27 @@ priv fn rewrite_column(mut e: transactions.Engine, tx: u64, mut table: catalog.T
     }
     let input = records(mut e, tx, table, .All, .Heap)?
     let object = relation_identity(mut e, tx, table.name)?
-    for record in input { index_row(mut e,tx,table,indexes,record,false,.None)? }
-    table.columns[pos].kind = target
+    let values: Vec<keys.Value> = []
+    for record in input {
+        let raw = if expression is .Some(expr) { evaluate_column(table, record.values, expr, zone)? } else { scalar_row([record.values[pos].clone()])[0].clone() }
+        values.push(assign_cell(result, source, raw, zone, 0)?)
+        index_row(mut e,tx,table,indexes,record,false,.None)?
+    }
+    let changed = table.columns[pos].clone()
+    changed.kind = result.kind
+    changed.stored_oid = result.stored_oid
+    changed.precision = result.precision
+    changed.numeric = result.numeric
+    changed.collation = ""
+    table.columns[pos] = move changed
     for check in table.checks { let _ = bind_predicate(table, check.raw)? }
-    for record in move input {
+    for i in 0..input.len() {
+        let record = input[i].clone()
         let prior = record.values.clone()
-        let raw = scalar_row(prior)[pos]
-        if raw is .Some(text) {
-            let value = if field.kind is .Boolean && target == .TextC { if text == "t" { "true" } else { "false" } }
-                else { text.clone() }
-            record.values[pos] = convert(target, .String(value), 0)?
-        }
+        record.values[pos] = values[i].clone()
+        check_required(table, pos, record.values[pos])?
         check_constraints(table, record.values)?
+        check_heap_width(record.values)?
         index_row(mut e,tx,table,indexes,record,true,.None)?
         e.record_row(tx, logical_record(object, table, record.id, .Update, prior, record.values)?.len())?
         put(mut e, tx, catalog.heap(table.name, record.id)?, .Some(catalog.encode_row(table, record.values)?))?
@@ -122,7 +129,7 @@ priv fn rewrite_column(mut e: transactions.Engine, tx: u64, mut table: catalog.T
 // and old payloads together on earlier cuts. Attribute numbers remain stable.
 priv fn drop_column(mut e: transactions.Engine, tx: u64, mut table: catalog.Table, pos: u64)
     needs { std.sys.Clock } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
-    if e.work_branch(tx)?.is_some() || table.reference.is_some() ||
+    if e.work_limited(tx)? || table.reference.is_some() ||
         table.columns[pos].primary || table.primary_tail.contains(pos) { fail Diagnostic { code: "0A000" } }
     let auth = catalog.authorization(e.get(tx, catalog.authorization_key())?)?
     for item in auth.tables {

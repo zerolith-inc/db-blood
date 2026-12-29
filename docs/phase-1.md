@@ -396,7 +396,12 @@ dependent foreign keys and is unavailable in work-budget sessions.
 Recreating a table allocates a fresh OID, row counter and SERIAL namespace,
 including within a transaction. Logical branch diffs emit the old row
 deletions or multiplicity changes before `drop_table`. Reusing the name
-then emits `create_table` and the new rows. A waiting DROP TABLE IF EXISTS
+then emits `create_table` and the new rows. A rename emits `rename_schema`,
+`rename_table`, `rename_view` or `rename_index` first, and later edits use
+the new names. If the base already used the new name, the relation appears as
+a removal and a creation instead. Removed constraints emit `drop_foreign_key`,
+`drop_primary_key` and `drop_unique` before the rows change. Arrays appear as
+PostgreSQL literals. A waiting DROP TABLE IF EXISTS
 succeeds when the first drop commits.
 The check also exercises Psycopg's automatic preparation, rollback and
 connection reuse. DEALLOCATE removes a named statement or reports 26000
@@ -443,6 +448,40 @@ does not. A [review](agent-work.md) blocks when the work branch created,
 advanced, altered or dropped a standalone sequence, because no column shows
 where its values went.
 
+### COPY, TRUNCATE and changes to relation names
+
+`COPY table [(columns)] FROM STDIN` and `TO STDOUT` and `COPY (SELECT ...) TO
+STDOUT` transfer text, CSV and binary data in both protocols. The
+[transfer check](../formal/transfer_process.py) runs one byte at a time against
+PostgreSQL 18.7 and Blood, across SIGKILL.
+
+- An import runs when CopyDone arrives, as one statement. A malformed line, a
+  violated constraint, CopyFail, a cancellation or a lost connection leaves no
+  row. In a transaction the block stays unusable until ROLLBACK or ROLLBACK TO.
+- The server buffers the stream in memory. An import that cannot fit in one
+  1 GiB transaction record fails with `54000`.
+- `DELIMITER`, `NULL`, `HEADER`, `QUOTE`, `ESCAPE` and `ENCODING 'UTF8'` are
+  accepted. Files, programs, `COPY FROM ... WHERE`, `ON_ERROR`, `FORCE_*`,
+  other encodings, system catalogs and data-modifying queries report `0A000`.
+- Row and byte budgets charge each imported row like an INSERT, and row
+  policies apply to exports. An import into a table whose row policies apply
+  to the current role reports `0A000`, as in PostgreSQL.
+
+`TRUNCATE [TABLE] name [, ...] [RESTRICT | CASCADE]` charges each removed row
+like a DELETE and fires no ON DELETE action. A table that others reference
+reports `0A000` unless the command lists them or uses CASCADE. `RESTART
+IDENTITY` and TRUNCATE privileges for a role that does not own the table are
+unavailable.
+
+`ALTER TABLE`, `ALTER VIEW` and `ALTER INDEX [IF EXISTS] ... RENAME TO`, `ALTER
+SCHEMA ... RENAME TO` and `DROP SCHEMA [IF EXISTS] ... [RESTRICT | CASCADE]`
+move or remove every dependent key, index, reference, view, sequence, domain
+and privilege in one transaction. `ALTER TABLE ... DROP CONSTRAINT [IF EXISTS]
+... [RESTRICT | CASCADE]` covers primary, unique, foreign key and CHECK
+constraints. RESTRICT reports `2BP01` while a foreign key needs the constraint.
+Creating an object in a schema waits for a concurrent DROP or RENAME of that
+schema. These commands report `0A000` in a session with a row or byte budget.
+
 ### Column types
 
 A table can store every type below. Values, type modifiers, ordering, errors
@@ -455,7 +494,7 @@ import.
 | `smallint`, `integer`, `bigint`, `boolean`, `text`, `varchar(n)`, `bytea` | Yes |
 | `real`, `double precision`, `numeric(p,s)`, `char(n)`, `uuid` | Yes |
 | `date`, `time(p)`, `timestamp(p)`, `timestamptz(p)`, `interval` | Yes |
-| `jsonb`, `integer[]`, `bigint[]`, `boolean[]`, `text[]` | Equality only. Others report `0A000`. |
+| `jsonb` and arrays of every type above, including `jsonb[]` | Yes |
 
 - Assignment applies PostgreSQL's implicit and assignment casts. Ordering
   follows SQL values, so `1.0` and `1.00` collide in a unique `numeric` key.
@@ -464,13 +503,20 @@ import.
   `0A000` if its meaning depends on the session time zone.
 - Dates and timestamps cover years 1 to 9999 and infinity. Named time zones
   are UTC, Tokyo and New York.
-- Identity and `serial` need `integer` or `bigint`. ALTER COLUMN TYPE
-  reads `integer`, `bigint`, `boolean`, `text` and `varchar` columns and
-  produces any of these except `varchar`. Other types report `0A000`.
-- INSERT ... SELECT cannot copy an array column.
+- Equality, joins, grouping, DISTINCT and set operations use the same value
+  order as indexes, so `1.0` joins `1.00` and `{"a": 1}` joins `{"a": 1.0}`.
+- Arrays have up to six dimensions and keep custom lower bounds through
+  storage, text and binary transfers. Casts and defaults apply type modifiers
+  to each element.
+- Identity and `serial` need `integer` or `bigint`. ALTER COLUMN TYPE applies
+  the assignment cast between any two of these types, or a USING expression
+  over the row.
+- `sum`, `avg`, `min` and `max` accept `smallint`, `integer`, `bigint`,
+  `numeric`, `real` and `double precision`, with DISTINCT, FILTER and OVER.
+  `min` and `max` also order strings, dates, times, intervals and arrays.
+  `sum` and `avg` over `interval` and `array_agg(DISTINCT ...)` report `0A000`.
 
-Stored integer, bigint, boolean and text arrays and JSONB support subscript
-updates. Array extension preserves lower bounds and fills gaps with SQL
+Stored arrays and JSONB support subscript updates. Array extension preserves lower bounds and fills gaps with SQL
 NULL. JSONB array extension uses JSON null. Character limits on varchar
 count Unicode code points and allow excess trailing spaces.
 
@@ -576,8 +622,7 @@ current query level. This includes uncorrelated scalar subqueries.
 A grouped list evaluates every element before comparison.
 The empty catalog UNION used by psql resolves common output types and
 checks untyped literals. Function arguments are bound even for empty
-catalogs. Array casts in scalar projections are unsupported (`0A000`).
-The check records PostgreSQL's array results separately and verifies that
+catalogs. The check records PostgreSQL's array results separately and verifies that
 failed queries roll back earlier writes in the same message. Calls to
 `pg_get_indexdef` resolve argument types even in unreachable CASE arms.
 Anchored literal patterns use

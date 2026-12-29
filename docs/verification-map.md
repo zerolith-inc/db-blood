@@ -184,7 +184,7 @@ Certificate reload, revocation and client certificates are not covered.
 ## Phase 1 acceptance
 
 `nix develop -c tools/verify acceptance full` builds the release executables and
-runs [39 workflows](../formal/phase1_acceptance.py) in separate processes and
+runs [40 workflows](../formal/phase1_acceptance.py) in separate processes and
 private networks. A missing, skipped or failed workflow fails the run, and so
 do uncommitted changes.
 
@@ -193,6 +193,7 @@ do uncommitted changes.
 | Durability, branching and management in `local`, `single_s3` and `ha_s3` | 15 |
 | Customer isolation, portable SQL, agent work and masking | 4 |
 | TLS with `verify-full` and SCRAM | 1 |
+| [COPY, connection reset and key order](../formal/transfer_process.py) on PostgreSQL and Blood across SIGKILL | 1 |
 | SQL report with 761 messages and 12 row policy cases | 1 |
 | psql, SQLAlchemy, Django, Active Record, Drizzle, Prisma, pgJDBC, SQLx and DBeaver on `main` and a work branch | 18 |
 

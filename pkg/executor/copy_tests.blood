@@ -1,0 +1,103 @@
+namespace executor
+
+priv fn copied(csv: bool, data: str) -> Result<Vec<Vec<Option<str>>>, str> needs { std.sys.Clock, parser.PgQuery } {
+    let sql = if csv { "COPY t(a,b) FROM STDIN (FORMAT csv)" } else { "COPY t(a,b) FROM STDIN" }
+    let .Copy { columns, options, .. } = (parser.batch(sql) ?? [])[0] else { return .Err("parse") }
+    let format = match try copy_format(options, true) { .Ok(format) => format, .Err(error) => return .Err(error.code.clone()) }
+    match try text_input(format, std.bytes.of_str(data), columns, 0) {
+        .Ok(input) => if input.error.is_empty() { .Ok(input.rows) } else { .Err(input.error.clone()) },
+        .Err(error) => .Err(error.code.clone()),
+    }
+}
+
+// Every result was observed on PostgreSQL 18.7.
+@tag("native")
+test "COPY input distinguishes NULL, empty text and escaped separators" {
+    provide { std.sys.Clock.Fixed, parser.PgQuery } {
+        for (csv, data, row) in [
+            (true, "1,", [Option<str>.Some("1"), .None]), (true, "1,\"\"\n", [.Some("1"), .Some("")]),
+            (true, "\"a\"\"b\",\"x\ny\"\r\n", [.Some("a\"b"), .Some("x\ny")]), (true, " a ,b\"c\"d\n", [.Some(" a "), .Some("bcd")]),
+            (false, "\\N\t\n", [.None, .Some("")]), (false, "a\\tb\t\\101\\x42\\q\n", [.Some("a\tb"), .Some("ABq")]),
+        ] { assert copied(csv, data) == .Ok([row.to_vec()]) }
+        assert copied(true, "") == .Ok([]) && copied(false, "1\t2\n\\.\n") == .Ok([[.Some("1"), .Some("2")]])
+        for (csv, data) in [(true, "1\n"), (true, "1,2,3\n"), (true, "1,\"open"), (false, "1\n"), (false, "1\t2\r\n3\t4\n"), (false, "1\t2\n3\t4\r")] {
+            assert copied(csv, data) == .Err("22P04")
+        }
+    }
+}
+
+// The statement starts again after the wait. It must not ask the client
+// for the same rows twice.
+@tag("native")
+test "COPY keeps its input across a row lock wait and removes every row on failure" {
+    provide { std.sys.Clock.Fixed, std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("copy")?
+        let e = open_engine("copy", .Create)?
+        defer transactions.Engine.close(move e)
+        let a = Session.new(0)
+        let b = Session.new(0)
+        let _ = a.query_live(mut e, "CREATE TABLE t(k integer PRIMARY KEY)")?
+        for (ending, output, rows) in [("ROLLBACK", Output.Command("COPY 2"), "2"),
+            ("COMMIT", .Failure(.{ code: "23505", schema: "public", table: "t", constraint: "t_pkey" }), "1")] {
+            let _ = a.query_live(mut e, "DELETE FROM t")?
+            let _ = a.query_live(mut e, "BEGIN; INSERT INTO t VALUES (2)")?
+            let open = b.query_live(mut e, "COPY t FROM STDIN")?
+            assert open.copying && open.results == [.CopyIn { binary: false, width: 1 }]
+            assert b.copy_data(std.bytes.of_str("1\n")) && b.copy_data(std.bytes.of_str("2\n"))
+            let wait = b.copy_done(mut e)?
+            assert wait.waiting && !wait.copying && wait.results.is_empty()
+            let _ = a.query_live(mut e, ending)?
+            let done = b.resume_live(mut e)?
+            assert !done.waiting && done.results == [output.clone()] && done.state is .Idle
+            let .Rows { rows: found, .. } = a.query_live(mut e, "SELECT count(*) FROM t")?.results[0] else { fail NotFound {} }
+            assert found == [[.Some(rows.clone())]]
+        }
+        let _ = b.query_live(mut e, "BEGIN; COPY t FROM STDIN")?
+        assert b.cancel(mut e)?.results == [.Failure(.{ code: "57014" })]
+        assert b.query_live(mut e, "ROLLBACK")?.results == [.Command("ROLLBACK")]
+    }
+}
+
+// Without a row or byte limit, as with a time limit alone, every statement
+// stays available.
+@tag("native")
+test "only row and byte limits restrict schema changes and charge TRUNCATE" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("limits")?
+        let e = open_engine("limits", .Create)?
+        defer transactions.Engine.close(move e)
+        let work = e.set_work_budget("p", .{})?
+        let s = Session.for_work(0, work)
+        diff_query(mut e, mut s, 1, "CREATE TABLE t(k integer PRIMARY KEY, v text UNIQUE); CREATE SEQUENCE q; ALTER TABLE t RENAME TO u; INSERT INTO u VALUES (1,'a'),(2,'b')")?
+        let _ = e.set_work_budget("p", .{ rows: .Some(3) })?
+        for (sql, code) in [("ALTER TABLE u RENAME TO t", "0A000"), ("DROP SCHEMA public CASCADE", "0A000"), ("SELECT nextval('q')", "42501")] {
+            assert s.query(mut e, 2, sql)?.results == [.Failure(.{ code: code.clone() })]
+        }
+        assert s.query(mut e, 3, "TRUNCATE u")?.results == [.Failure(.{ code: "53400" })]
+        assert only_row(mut e, mut s, "SELECT count(*) FROM u")? == [.Some("2")]
+        let _ = e.set_work_budget("p", .{ rows: .Some(4) })?
+        assert s.query(mut e, 4, "TRUNCATE u")?.results == [.Command("TRUNCATE TABLE")]
+        assert e.work_usage(work)?.spent.rows == 4
+    }
+}
+
+// The dropped schema stays closed to a table that another session creates.
+@tag("native")
+test "DROP SCHEMA waits for a concurrent creation and then sees its table" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("schema")?
+        let e = open_engine("schema", .Create)?
+        defer transactions.Engine.close(move e)
+        let a = Session.new(0)
+        let b = Session.new(0)
+        diff_query(mut e, mut a, 1, "CREATE SCHEMA s")?
+        let _ = a.query(mut e, 2, "BEGIN; CREATE TABLE s.t(k integer)")?
+        assert b.query(mut e, 3, "DROP SCHEMA s")?.waiting
+        let _ = a.query(mut e, 4, "COMMIT")?
+        assert b.resume(mut e, 4)?.results == [.Failure(.{ code: "2BP01" })]
+        let _ = a.query(mut e, 5, "BEGIN; DROP SCHEMA s CASCADE")?
+        assert b.query(mut e, 6, "CREATE TABLE s.u(k integer)")?.waiting
+        let _ = a.query(mut e, 7, "COMMIT")?
+        assert b.resume(mut e, 7)?.results == [.Failure(.{ code: "3F000", position: 14 })]
+    }
+}

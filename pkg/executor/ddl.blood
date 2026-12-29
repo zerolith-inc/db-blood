@@ -21,10 +21,13 @@ priv fn append_column(mut table: catalog.Table, col: parser.Column) fails { Diag
     }
     if primary && col.primary { fail Diagnostic { code: "42P16" } }
     if table.columns.len()+table.dropped.len() >= 1600 { fail Diagnostic { code: "54011" } }
-    table.columns.push(.{ name: col.name.clone(), stored_oid: col.stored_oid, precision: col.precision, collation: col.collation.clone(), numeric: col.numeric, primary: col.primary, required: col.required,
-        default_expr: col.default_expr.clone(), generated: col.generated.clone(), identity: col.identity.clone(),
-        serial: col.kind is .Serial, is_name: col.kind is .Name,
-        kind: match col.kind { .Serial | .Int4 => .Int4, .Name | .Text => .TextC, .Boolean => .Boolean, .Varchar(n) => .Varchar(n), .Bytea => .Bytea, .Bigint => .Bigint } })
+    let field = column_field(col)
+    field.primary = col.primary
+    field.required = col.required
+    field.default_expr = col.default_expr.clone()
+    field.generated = col.generated.clone()
+    field.identity = col.identity.clone()
+    table.columns.push(move field)
 }
 
 priv fn allocate_oids(mut e: transactions.Engine, tx: u64, now: u64, count: u64) -> u32
@@ -118,7 +121,7 @@ priv fn key_label(table: catalog.Table, first: u64, tail: [u64]) -> str {
 
 priv fn reserve_constraint(mut e: transactions.Engine, tx: u64, table: catalog.Table, oid: u32, column: u64,
     owner: Option<(u64, Identity)>, constraint_oid: u32, explicit: str = "", unique: Option<catalog.Index> = .None)
-    needs { commit.Events, std.sys.Fs } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    -> str needs { commit.Events, std.sys.Fs } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
     let field = table.columns[column]
     let primary = unique.is_none()
     let label = if unique is .Some(idx) { key_label(table, column, idx.tail) } else { field.name.clone() }
@@ -129,10 +132,7 @@ priv fn reserve_constraint(mut e: transactions.Engine, tx: u64, table: catalog.T
             // A supplied name must either win the exact reservation or fail.
             let index = relation_name(space, explicit)
             lock_name(mut e, tx, catalog.table_key(index)?, false)?
-            let used: Set<str> = Set.new()
-            for col in table.columns {
-                if col.required && not_null_name(owner_name, col.name, mut used) == explicit { fail Diagnostic { code: "42710" } }
-            }
+            if not_null_names(table).contains(explicit) { fail Diagnostic { code: "42710" } }
             break index
         }
         let local = if primary { primary_candidate(owner_name, n) }
@@ -152,10 +152,11 @@ priv fn reserve_constraint(mut e: transactions.Engine, tx: u64, table: catalog.T
         put(mut e, tx, catalog.primary_name(table.name)?, .Some(std.bytes.of_str(name)))?
     } else {
         let .Some(idx) = unique.clone() else { fail catalog.Error.Invalid }
-        idx.name = name
+        idx.name = name.clone()
         idx.constraint_oid = constraint_oid
         store_index(mut e, tx, table.name, idx)?
     }
+    name
 }
 
 // PostgreSQL's DDL relation lookup has no parser cursor position.
@@ -171,7 +172,8 @@ priv fn resolve_relation(stmt: parser.Statement) -> (str, str, locks.Mode) fails
         .Add { table, schema, .. } | .AlterColumn { table, schema, .. } | .DropTable { table, schema, .. } => (schema.clone(), table.clone(), .TableAccessExclusive),
         .Index { table, schema, .. } => (schema.clone(), table.clone(), .TableShare),
         .Merge(schema,table,_) | .Insert { table, schema, .. } => (schema.clone(), table.clone(), .TableRowExclusive),
-        .Update { table, schema, .. } => (schema.clone(), table.clone(), .TableRowExclusive),
+        .Update { table, schema, .. } | .Copy { table, schema, from: true, .. } => (schema.clone(), table.clone(), .TableRowExclusive),
+        .Copy { table, schema, .. } => (schema.clone(), table.clone(), .TableAccessShare),
         .Delete { table, schema, .. } => (schema.clone(), table.clone(), .TableRowExclusive),
         _ => fail Diagnostic { code: "0A000" },
     }
@@ -287,7 +289,7 @@ priv fn execute_one(mut e: transactions.Engine, s: Session, now: u64, stmt: pars
     if stmt is .Create { temporary: local, .. } {
         if local && !space.is_empty() { fail Diagnostic { code: "42P16" } }
         temporary = local
-        if local && s.work.is_some() { fail Diagnostic { code: "0A000" } }
+        if local && limited(e, s)? { fail Diagnostic { code: "0A000" } }
     } else if phase != .Execute || stmt is .AddReference { .. } || stmt is .Add { .. } || stmt is .AlterColumn { .. } || stmt is .DropTable { .. } || stmt is .Index { .. } {
         temporary = space.is_empty() && e.temporary_exists(tx, key)?
     }
@@ -305,6 +307,7 @@ priv fn execute_one(mut e: transactions.Engine, s: Session, now: u64, stmt: pars
     } else if !e.resume_write(tx)? {
         // New tables have no public relation to lock. Competing creators
         // serialize on the namespace entry inside the statement instead.
+        if stmt is .Create { .. } && !temporary && !hold_schemas(mut e, tx, [space.clone()])? { return .None }
         let reference: Option<parser.Reference> = match stmt {
             .Create { reference, .. } => reference.clone(),
             .AddReference { rule, .. } => .Some(rule.clone()),
@@ -315,16 +318,16 @@ priv fn execute_one(mut e: transactions.Engine, s: Session, now: u64, stmt: pars
             if !e.relation(tx,catalog.table_key(source)?,.TableAccessShare)? { return .None }
         } else if reference is .Some(rule) {
             let parent = catalog.table_key(reference_owner(mut e, s, rule)?)?
-            if temporary || s.work.is_some() || (rule.parent_schema.is_empty() && e.temporary_exists(tx, parent)?) {
+            if temporary || limited(e, s)? || (rule.parent_schema.is_empty() && e.temporary_exists(tx, parent)?) {
                 fail Diagnostic { code: "0A000" }
             }
             let child: Option<Vec<u8>> = if stmt is .Create { .. } { .None } else { .Some(key.clone()) }
             if !e.reference_relations(tx, child, parent)? { return .None }
         } else if !(stmt is .Create { .. }) {
             if !e.relation_exists(tx, key)? {
-                if stmt is .DropTable { missing_ok, .. } {
+                if stmt is .DropTable { .. } || stmt is .Copy { .. } {
                     e.cancel_relation(tx, key, mode)?
-                    if missing_ok { return .Some(.Command(if stmt is .DropTable { view: true, .. } { "DROP VIEW" } else { "DROP TABLE" })) }
+                    if stmt is .DropTable { missing_ok: true, .. } { return .Some(.Command(if stmt is .DropTable { view: true, .. } { "DROP VIEW" } else { "DROP TABLE" })) }
                     if space != "" && space != "public" && space != "pg_catalog" && space != "information_schema" &&
                         !e.relation_exists(tx, catalog.schema_key(space)?)? { fail Diagnostic { code: "3F000" } }
                 }
@@ -423,19 +426,17 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
         for field in definition.columns {
             if field.serial && (temporary || !field.primary) { fail Diagnostic { code: "0A000" } }
         }
-        if primary is .Some(i) { check_key(definition, i, definition.primary_tail)? }
         let uniques: Vec<catalog.Index> = []
         for rule in constraints {
             if rule.primary { continue }
             let i = column(definition, rule.column, rule.position)?
             let tail = key_tail(definition, i, rule.tail)?
-            check_key(definition, i, tail)?
             if rule.deferrable && temporary { fail Diagnostic { code: "0A000" } }
             let idx = catalog.Index { name: rule.name.clone(), column: i, tail, unique: true, nulls_equal: rule.nulls_equal,
                 deferrable: rule.deferrable, deferred: rule.deferred }
             if (primary != .Some(i) || definition.primary_tail != idx.tail) && !uniques.contains(idx) { uniques.push(idx) }
         }
-        if e.work_branch(tx)?.is_some() {
+        if e.work_limited(tx)? {
             if !definition.primary_tail.is_empty() { fail Diagnostic { code: "0A000" } }
             for idx in uniques { if !idx.tail.is_empty() || idx.nulls_equal || idx.deferrable { fail Diagnostic { code: "0A000" } } }
         }
@@ -484,11 +485,11 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
         if primary is .Some(i) {
             index_oid += 1
             let explicit = if table_primary is .Some(rule) { rule.name.clone() } else { columns[i].primary_name.clone() }
-            reserve_constraint(mut e, tx, definition, index_oid, i, owner, definition.columns[i].primary_oid, explicit)?
+            let _ = reserve_constraint(mut e, tx, definition, index_oid, i, owner, definition.columns[i].primary_oid, explicit)?
         }
         for idx in uniques {
             index_oid += 1
-            reserve_constraint(mut e, tx, definition, index_oid, idx.column, owner, oid + offset, idx.name, .Some(idx.clone()))?
+            let _ = reserve_constraint(mut e, tx, definition, index_oid, idx.column, owner, oid + offset, idx.name, .Some(idx.clone()))?
             offset += 1
         }
         put(mut e, tx, key, .Some(catalog.encode(definition)?))?
@@ -497,6 +498,9 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
     let schema = read_schema(mut e, tx, name, key, relation_position(stmt, at))?
     if stmt is .DropTable { view, .. } {
         if view == schema.view.is_empty() { fail Diagnostic { code: "42809" } }
+    } else if stmt is .Copy { .. } {
+        if !schema.view.is_empty() { fail Diagnostic { code: "42809" } }
+        return copy_table(mut e, s, now, schema, stmt, at, mut params, mut fetch, mut command_started, mut refs)?
     } else if !schema.view.is_empty() && (!(stmt is .Select { .. }) || at.update_lock.is_some()) { fail Diagnostic { code: "0A000" } }
     if stmt is .Merge(space,_,node) {
         command_started = !analyzing(phase)
@@ -607,7 +611,6 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
         .Add { column: col, .. } => {
             append_column(mut schema, col)?
             settle_default(mut schema.columns[schema.columns.len()-1], params.time_zone)?
-            if col.primary { check_key(schema, schema.columns.len()-1, [])? }
             validate_expressions(schema)?
             if !col.default_expr.is_empty() { populate_default(mut e, tx, schema)? }
             if col.required && col.default_expr.is_empty() && !records(mut e, tx, schema, .All, .Heap)?.is_empty() {
@@ -620,7 +623,7 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
                 schema.columns[pos].not_null_oid = if col.primary { oid + 1 } else { oid }
                 if col.primary {
                     schema.columns[pos].primary_oid = oid + 2
-                    reserve_constraint(mut e, tx, schema, oid, pos, owner, oid + 2)?
+                    let _ = reserve_constraint(mut e, tx, schema, oid, pos, owner, oid + 2)?
                 }
             }
             put(mut e, tx, key, .Some(catalog.encode(schema)?))?
@@ -636,7 +639,6 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
             let first = column(schema, field, 0)?
             let idx = catalog.Index { name: idx_name.clone(), column: first, unique, pattern: pattern.clone(),
                 lower, tail: key_tail(schema,first,tail)?, include: key_tail(schema,first,include)?, predicate: predicate.clone() }
-            check_key(schema, first, idx.tail)?
             check_stored(schema, predicate, params.time_zone)?
             if lower && field_oid(schema.columns[first]) != 25 && field_oid(schema.columns[first]) != 1043 { fail Diagnostic { code: "42883" } }
             for pos in idx.include { if idx.tail.contains(pos) { fail Diagnostic { code: "42P17" } } }
@@ -644,7 +646,7 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
                 let expr = bind_predicate(schema, predicate)?
                 let _ = deparse_value(schema,expr) ?? fail Diagnostic { code: "0A000" }
             }
-            if e.work_branch(tx)?.is_some() && (lower || !tail.is_empty() || !include.is_empty() || !predicate.is_empty()) {
+            if e.work_limited(tx)? && (lower || !tail.is_empty() || !include.is_empty() || !predicate.is_empty()) {
                 fail Diagnostic { code: "0A000" }
             }
             if !pattern.is_empty() && custom_field(schema.columns[idx.column]) { fail Diagnostic { code: "42804" } }
