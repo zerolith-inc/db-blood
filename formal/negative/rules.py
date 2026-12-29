@@ -162,6 +162,11 @@ RULES = [
      "main = 0 /\\ valid /\\ winner = 0", "Fresh"),
     ("Transaction", "result' = <<result[1], cut[2], own>>",
      "result' = <<result[1], committed[2], own>>", "StatementView"),
+    ("SavepointScopes", "current' = IF saved = <<>> THEN Initial ELSE saved[Len(saved)]",
+     "current' = IF saved = <<>> THEN Initial ELSE saved[1]", "Boundaries"),
+    # Keep Error correct so the wrong same-name target first appears on ROLLBACK TO.
+    ("SavepointScopes", "current' = IF saved = <<>> THEN Initial ELSE saved[Len(saved)]",
+     "current' = IF saved = <<>> THEN Initial ELSE IF failed THEN saved[1] ELSE saved[Len(saved)]", "Boundaries"),
     ("CounterRead", 'observer = "active" /\\ Visible', 'FALSE', "NoCycle"),
     ("CounterRead", """observer' = "commit" /\\ Visible""", 'FALSE', "NoCycle"),
     ("CounterRead", """observer' = "commit" /\\ Visible""", 'Visible', "SelfOnly"),
@@ -312,7 +317,7 @@ def reject_other_rules():
 
 
 if __name__ == "__main__":
-    if len(RULES) != 160 or len({r[0] for r in RULES}) != 28:
+    if len(RULES) != 162 or len({r[0] for r in RULES}) != 29:
         raise AssertionError("missing TLC mutation")
     reject_tla_rules()
     reject_other_rules()
