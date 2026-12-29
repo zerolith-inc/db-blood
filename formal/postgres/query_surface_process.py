@@ -48,6 +48,16 @@ QUERIES = [
     "SELECT id,rank() OVER (PARTITION BY flag ORDER BY n),sum(n) OVER (PARTITION BY tag ORDER BY id) FROM items ORDER BY id",
     "SELECT id,sum(n) OVER (ORDER BY n GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW),sum(n) OVER (ORDER BY n RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM items ORDER BY id",
     "SELECT tag,avg(n) FROM items GROUP BY tag ORDER BY 1",
+    "SELECT i.id,m.label FROM items i LEFT JOIN more m ON i.id=m.id ORDER BY i.id",
+    "CREATE TABLE notes(id integer PRIMARY KEY,item_id integer REFERENCES items(id))",
+    "INSERT INTO notes VALUES (1,1)",
+    "CREATE TEMP TABLE ephemeral(id integer)",
+    "INSERT INTO ephemeral VALUES(1)",
+    "BEGIN READ ONLY",
+    "SELECT * FROM ephemeral FOR UPDATE",
+    "UPDATE ephemeral SET id=2 RETURNING id",
+    "COMMIT",
+    "SELECT * FROM ephemeral",
     "SELECT datcollate,datctype FROM pg_database WHERE datname=current_database()",
 ]
 EXPECTED = []
