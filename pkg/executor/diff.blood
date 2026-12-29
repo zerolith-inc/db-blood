@@ -47,7 +47,7 @@ priv fn images(db: branches.Database, reader: u64) -> Vec<Image> fails { branche
             if !field.primary { continue }
             let .Some(bytes) = db.get(reader, catalog.primary_name(table.name)?)? else { fail catalog.Error.Corrupt }
             let .Ok(name) = try std.text.from_utf8(bytes) else { fail catalog.Error.Corrupt }
-            if name != primary_candidate(table.name, 0) { primary = .Some(name) }
+            if local_name(name) != primary_candidate(local_name(table.name), 0) { primary = .Some(local_name(name)) }
         }
         let indexes: Vec<Secondary> = []
         let defs = catalog.definitions(table.name)?
@@ -62,6 +62,11 @@ priv fn images(db: branches.Database, reader: u64) -> Vec<Image> fails { branche
             let .Some(bytes) = item.value else { fail catalog.Error.Corrupt }
             rows.push(catalog.decode_row(table, bytes)?)
         }
+        // Keep internal lookup keys out of logical records. Escape a dot
+        // inside a public identifier distinctly from a schema separator.
+        let (space, name) = relation_parts(table.name)
+        table.name = if space != "public" { "${identifier(space)}.${identifier(name)}" }
+            else if name.contains(".") || name.contains("\"") { identifier(name) } else { name }
         result.push(.{ id, table, primary, indexes, rows })
     }
     result
@@ -76,7 +81,10 @@ priv fn array(move values: Vec<std.json.Value>) -> std.json.Value {
 }
 
 priv fn column_value(field: catalog.Field, add_to: Option<str>, primary: Option<str>) -> std.json.Value fails { catalog.Error } {
-    let kind = match field.kind { .Bigint => "bigint", .TextC => "text", _ => fail .Corrupt }
+    let kind = match field.kind {
+        .Int4 => if field.serial { "serial" } else { "integer" },
+        .Bigint => "bigint", .TextC => "text", .Bytea => "bytea", _ => fail .Corrupt,
+    }
     let constraint = if field.primary { "primary_key" } else if field.required { "not_null" } else { "nullable" }
     let items = std.buf.new<std.json.Value>()
     if add_to is .Some(table) {
@@ -95,8 +103,10 @@ priv fn row_value(row: Vec<keys.Value>) -> std.json.Value fails { catalog.Error 
     for value in row {
         items.push(match value {
             .Null => .Null,
+            .Int4(n) => std.json.Value.from_i64(n.to_i64()),
             .Bigint(n) => std.json.Value.from_i64(n),
             .Text(s) => string_value(s),
+            .Bytea(bytes) => string_value(bytea_text(bytes)),
             _ => fail .Corrupt,
         })
     }
@@ -131,8 +141,14 @@ priv fn index_edits(mut out: Edits, tag: str, source: Image, other: [Secondary])
     for idx in source.indexes {
         while j < other.len() && other[j].index.name.cmp(idx.index.name) is .Less { j += 1 }
         if j < other.len() && other[j].id == idx.id { continue }
-        let value = array([string_value(tag), string_value(source.table.name), string_value(idx.index.name),
-            string_value(source.table.columns[idx.index.column].name)])
+        let action = if tag == "drop_index" { tag }
+            else if idx.index.constraint_oid != 0 { "add_unique" }
+            else if idx.index.unique { "create_unique_index" }
+            else { tag }
+        let parts: Vec<std.json.Value> = [string_value(action), string_value(source.table.name), string_value(local_name(idx.index.name)),
+            string_value(source.table.columns[idx.index.column].name)]
+        if idx.index.pattern { parts.push(string_value("text_pattern_ops")) }
+        let value = array(move parts)
         if tag == "drop_index" { out.prefix.push(move value) }
         else { out.suffix.push(move value) }
     }
@@ -141,16 +157,38 @@ priv fn index_edits(mut out: Edits, tag: str, source: Image, other: [Secondary])
 // Current table DDL only appends fields. An inherited table keeps its ID,
 // name and position relative to all other inherited tables. New tables
 // contribute their entire contents, even if the other side created a peer.
-priv fn side_edits(base: Vec<Image>, target: Vec<Image>) -> std.json.Value fails { catalog.Error } {
+priv fn side_edits(db: branches.Database, original: u64, reader: u64, base: Vec<Image>)
+    -> std.json.Value fails { branches.Error, catalog.Error } {
     let items = Edits { prefix: std.buf.new<std.json.Value>(), suffix: [] }
+    // Apply references after both endpoint tables and their rows exist.
+    let references: Vec<std.json.Value> = []
+    // CREATE SCHEMA is independent of CREATE TABLE. Namespace keys
+    // are append-only and their origin and OID never change in place.
+    let range = catalog.schemas()
+    for entry in db.scan(reader, range.lower, range.upper)? {
+        let .Some(value) = entry.value else { fail catalog.Error.Corrupt }
+        let (name, _) = catalog.schema_entry(entry.key, value)?
+        if db.origin(original, entry.key)? is .Some(prior) {
+            if db.origin(reader, entry.key)? != .Some(prior) { fail catalog.Error.Corrupt }
+            continue
+        }
+        items.prefix.push(array([string_value("create_schema"), string_value(name)]))
+    }
+    let target = images(db, reader)?
     let i = 0u64
     for image in target {
         let table = image.table
         let name = string_value(table.name)
-        let edits = if i < base.len() && base[i].id == image.id {
+        let inherited = i < base.len() && base[i].id == image.id
+        if table.reference is .Some(fk) && (!inherited || base[i].table.reference.is_none()) {
+            references.push(array([string_value("add_foreign_key"), name.clone(), string_value(fk.name),
+                string_value(table.columns[fk.column].name), string_value(fk.parent), string_value(fk.target),
+                string_value(reference_definition(table, fk))]))
+        }
+        let edits = if inherited {
             let old = base[i]
             i += 1
-            if old.table.name != table.name { fail .Corrupt }
+            if old.table.name != table.name { fail catalog.Error.Corrupt }
             for j in old.table.columns.len()..table.columns.len() {
                 let field = table.columns[j]
                 items.emit(column_value(field, .Some(table.name.clone()), image.primary)?, field.primary)
@@ -169,9 +207,10 @@ priv fn side_edits(base: Vec<Image>, target: Vec<Image>) -> std.json.Value fails
         }
         for edit in edits { items.emit(row_edit(name, edit)?, false) }
     }
-    if i != base.len() { fail .Corrupt }
+    if i != base.len() { fail catalog.Error.Corrupt }
     let Edits { prefix, suffix } = move items
     for edit in move suffix { prefix.push(move edit) }
+    for edit in move references { prefix.push(move edit) }
     .List { items: prefix }
 }
 
@@ -187,7 +226,7 @@ pub fn pinned_changes(db: branches.Database, readers: branches.Comparison)
     let a = db.position(readers.left)?
     let b = db.position(readers.right)?
     let original = if a == b { [] } else { images(db, readers.base)? }
-    let lhs = if a == base { array([]) } else { side_edits(original, images(db, readers.left)?)? }
-    let rhs = if b == base { array([]) } else { side_edits(original, images(db, readers.right)?)? }
+    let lhs = if a == base { array([]) } else { side_edits(db, readers.base, readers.left, original)? }
+    let rhs = if b == base { array([]) } else { side_edits(db, readers.base, readers.right, original)? }
     Changes { base, left: a, right: b, lhs, rhs }
 }

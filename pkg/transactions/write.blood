@@ -55,6 +55,12 @@ pub fn Engine.lock(mut e: Engine, id: u64, key: Vec<u8>, policy: locks.Policy)
         e.reject(id)?
         fail .ReadOnly
     }
+    if e.active[i].temp.selected {
+        let _ = live_branch(mut e, i)?
+        e.active[i].locked = .Some(key.clone())
+        let view = e.active[i].temp
+        return .Locked(temporary_value(view, key, view.edits.len()))
+    }
     match acquire_row(mut e, i, key, .Update, policy)? {
         .Waiting => return .Waiting,
         .Skipped => return .Skipped,
@@ -80,6 +86,11 @@ pub fn Engine.stage(mut e: Engine, id: u64, change: types.Change) fails { Error 
     let i = require_state(e, id, true)?
     let .Some(key) = e.active[i].locked else { fail .Invalid }
     if key != change.key { fail .Invalid }
+    if e.active[i].temp.selected {
+        e.active[i].temp.edits.push(change.clone())
+        e.active[i].locked = .None
+        return
+    }
     for r in e.active[i].ranges {
         if r.key == key { fail Error.Invalid }
     }
@@ -96,6 +107,7 @@ pub fn Engine.relation(mut e: Engine, id: u64, key: Vec<u8>, mode: locks.Mode) -
     // An immutable schema neither waits for nor blocks concurrent DDL.
     if e.active[i].access.reader().is_some() { return true }
     let _ = live_branch(mut e, i)?
+    if e.active[i].temp.selected { return true }
     acquire_relation(mut e, i, key, mode)?
 }
 
@@ -151,7 +163,7 @@ pub fn Engine.discard_relation_probe(mut e: Engine, id: u64) fails { Error, bran
 pub fn Engine.resume_write(mut e: Engine, id: u64) -> bool fails { Error, branches.Error } {
     let i = index(e, id)?
     let .Some((key, mode)) = e.active[i].waiting.clone() else { return false }
-    if mode is .Share {
+    if !(mode is .Update) {
         if acquire_row(mut e, i, key, mode, .Wait)? is .Waiting { fail Error.Waiting }
     } else if e.lock(id, key, .Wait)? is .Waiting { fail Error.Waiting }
     let prior = e.active[i].prior_edits
@@ -159,5 +171,59 @@ pub fn Engine.resume_write(mut e: Engine, id: u64) -> bool fails { Error, branch
     let prefix = e.active[i].prior_cost
     restore_cost(mut e, i, prefix)
     e.active[i].locked = .None
+    true
+}
+
+// The ordinary DML scan keeps its statement snapshot across a wait.
+// Referential integrity must recheck committed changes and our new rows.
+pub fn Engine.reference_rows(e: Engine, id: u64, lower: Vec<u8>, upper: Option<Vec<u8>>)
+    -> Vec<types.Change> fails { Error, branches.Error } {
+    let tx = e.active[require_state(e, id, true)?]
+    if tx.level != .ReadCommitted || tx.temp.selected { fail Error.Invalid }
+    e.db.scan_live_with(tx.access, lower, upper, tx.edits)?
+}
+
+pub fn Engine.reference_value(e: Engine, id: u64, key: Vec<u8>) -> Option<Vec<u8>> fails { Error, branches.Error } {
+    let tx = e.active[require_state(e, id, true)?]
+    if tx.level != .ReadCommitted || tx.temp.selected { fail Error.Invalid }
+    if last_edit(tx, key, tx.edits.len()) is .Some(pos) { return tx.edits[pos].value.clone() }
+    e.db.read_live(tx.access, key)?
+}
+
+// Internal trigger queries run inside an existing statement. Reuse its
+// wait slot for both the relation lock and the subsequent key lookup.
+pub fn Engine.reference_lock(mut e: Engine, id: u64, key: Vec<u8>, mode: locks.Mode) fails { Error, branches.Error } {
+    let i = require_state(e, id, true)?
+    if e.active[i].level != .ReadCommitted || e.active[i].temp.selected { fail Error.Invalid }
+    if acquire_row(mut e, i, key, mode, .Wait)? is .Waiting { fail Error.Waiting }
+}
+
+pub fn Engine.key_share(mut e: Engine, id: u64, key: Vec<u8>) -> Option<Vec<u8>> fails { Error, branches.Error } {
+    e.reference_lock(id, key, .KeyShare)?
+    e.reference_value(id, key)?
+}
+
+// The referencing table lock precedes the referenced table lock. On
+// retry, resume the second acquisition without switching wait queues.
+pub fn Engine.reference_relations(mut e: Engine, id: u64, child: Option<Vec<u8>>, parent: Vec<u8>) -> bool
+    fails { Error, branches.Error } {
+    let i = index(e, id)?
+    if child is .Some(key) && e.active[i].relation != .Some((parent.clone(), locks.Mode.TableShareRowExclusive)) {
+        if !e.relation(id, key, .TableShareRowExclusive)? { return false }
+    }
+    e.relation(id, parent, .TableShareRowExclusive)?
+}
+
+// Resume a multi-range read at the contested relation. Earlier locks
+// remain held by the transaction while it waits for a later range.
+pub fn Engine.read_relations(mut e: Engine, id: u64, keys: [Vec<u8>]) -> bool fails { Error, branches.Error } {
+    let i = index(e, id)?
+    let pending = e.active[i].relation.clone()
+    for key in keys {
+        if pending is .Some((target, _)) && target != key { continue }
+        pending = .None
+        if !e.relation(id, key, .TableAccessShare)? { return false }
+    }
+    if pending.is_some() { fail Error.Invalid }
     true
 }

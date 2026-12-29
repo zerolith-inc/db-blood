@@ -15,8 +15,8 @@ const books = pgTable("books", {
 
 async function connected(work) {
   const pool = new Pool({
-    host: process.env.ZDB_REFERENCE_SOCKET, database: process.env.PGDATABASE,
-    port: 5432, user: "postgres", max: 1,
+    host: process.env.PGHOST, database: process.env.PGDATABASE,
+    port: Number(process.env.PGPORT), user: "postgres", max: 1,
   })
   try {
     await work(drizzle(pool))

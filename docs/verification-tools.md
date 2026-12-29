@@ -39,7 +39,7 @@ M3 compares sequences of branch and GC operations with full copies. M4 checks un
 | Isolation levels | [Elle](elle.md) evaluates five histories and distinguishes a history allowed by snapshot isolation that violates serializability. | Fault injection and history collection on real replicas remain to be done. |
 | Long-running consistency | Weekly CI runs a one-hour workload against a disposable PostgreSQL instance using four connections and targeting 100 operations per second. After restart, it checks counts, per-account balances, and the total against the history. | Evaluating product performance and durability requires measurements on the product. |
 
-The [Rust tests in a separate environment](../verification/rust/README.md) cover only Rust implementations, including machine verification of reference functions and exploration of concurrent schedules. A Blood release requires additional evidence.
+The [isolated Rust job](../verification/rust/README.md) checks reference functions and concurrent schedules in Rust. Those results apply only to the models. Its separate SQLx client runs against PostgreSQL 18.7 and the Blood release executable on `main`.
 
 ## Changes to verification
 

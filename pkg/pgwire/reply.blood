@@ -36,8 +36,12 @@ priv fn describe(mut out: Vec<u8>, fields: Vec<executor.Field>, formats: [u16]) 
     for i in 0..fields.len() {
         let field = fields[i]
         let width: i16 = match field.oid {
+            16 | 18 => 1, // bool, "char"
+            19 => 64, // name
+            21 => 2,  // int2
+            23 | 24 | 2205 => 4, // int4, regproc, regclass
             20 => 8,  // int8
-            25 => -1, // text
+            17 | 22 | 25 | 114 | 1003 | 1005 | 1009 => -1, // varlena
             26 => 4,  // oid
             _ => fail Error.InvalidReply,
         }
@@ -63,15 +67,41 @@ priv fn data_row(mut out: Vec<u8>, row: Vec<Option<str>>, fields: Vec<executor.F
         let code = executor.result_format(formats, i)
         if code > 1 { fail Error.InvalidReply }
         let .Some(text) = row[i] else { out.push_u32_be(0xffff_ffff); continue }
-        if code == 0 || fields[i].oid == 25 {
+        if fields[i].oid == 22 || fields[i].oid == 1003 || fields[i].oid == 1005 || fields[i].oid == 1009 {
+            key_array(mut out, fields[i].oid, text, code == 1)?
+        } else if code == 0 || fields[i].oid == 25 || fields[i].oid == 19 {
             if text.len() > std.i32.MAX.to_u64() { fail Error.InvalidReply }
             out.push_u32_be(text.len().to_u32())
             out.push_str(text)
+        } else if fields[i].oid == 16 {
+            out.push_u32_be(1)
+            out.push(match text { "t" => 1, "f" => 0, _ => fail Error.InvalidReply })
+        } else if fields[i].oid == 18 {
+            if text.len() > 1 { fail Error.InvalidReply }
+            out.push_u32_be(1)
+            out.push(if text.is_empty() { 0 } else { std.bytes.of_str(text)[0] })
+        } else if fields[i].oid == 21 || fields[i].oid == 23 {
+            let n = std.num.parse_i64(text) ?? fail Error.InvalidReply
+            if fields[i].oid == 21 {
+                if n.to_i16().to_i64() != n { fail Error.InvalidReply }
+                out.push_u32_be(2)
+                out.push_u16_be(n.to_u16())
+            } else {
+                if n.to_i32().to_i64() != n { fail Error.InvalidReply }
+                out.push_u32_be(4)
+                out.push_u32_be(n.to_u32())
+            }
+        } else if fields[i].oid == 17 {
+            if !text.starts_with("\\x") { fail Error.InvalidReply }
+            let .Ok(bytes) = try std.text.from_hex(text[2..]) else { fail Error.InvalidReply }
+            if bytes.len() > std.i32.MAX.to_u64() { fail Error.InvalidReply }
+            out.push_u32_be(bytes.len().to_u32())
+            out.push_bytes(bytes)
         } else if fields[i].oid == 20 {
             let n = std.num.parse_i64(text) ?? fail Error.InvalidReply
             out.push_u32_be(8)
             out.push_u64_be(n.to_u64())
-        } else if fields[i].oid == 26 {
+        } else if fields[i].oid == 24 || fields[i].oid == 26 {
             let oid = std.num.parse_u32(text) ?? fail Error.InvalidReply
             out.push_u32_be(4)
             out.push_u32_be(oid)
@@ -82,8 +112,11 @@ priv fn data_row(mut out: Vec<u8>, row: Vec<Option<str>>, fields: Vec<executor.F
 
 priv fn notice(mut out: Vec<u8>, warning: executor.TransactionWarning) fails { Error } {
     let at = begin_frame(mut out, 'N')
-    out.push_str("SWARNING\0VWARNING\0")
+    if warning is .SchemaExists || warning is .RelationExists { out.push_str("SNOTICE\0VNOTICE\0") }
+    else { out.push_str("SWARNING\0VWARNING\0") }
     match warning {
+        .SchemaExists => out.push_str("C42P06\0Mschema already exists, skipping\0"),
+        .RelationExists => out.push_str("C42P07\0Mrelation already exists, skipping\0"),
         .LocalOutside => out.push_str("C25P01\0MSET LOCAL can only be used in transaction blocks\0"),
         .NoTransaction => out.push_str("C25P01\0Mthere is no transaction in progress\0"),
         .AlreadyInTransaction => out.push_str("C25001\0Mthere is already a transaction in progress\0"),
@@ -115,7 +148,7 @@ priv fn diagnostic(mut out: Vec<u8>, error: executor.Diagnostic) fails { Error }
 
 // Simple Query and extended Sync share the last value reported on this connection.
 // Flush and suspended replies never publish a setting.
-priv fn ready(mut out: Vec<u8>, mut h: Handshake, state: executor.State, name: Option<str>) fails { Error } {
+priv fn ready(mut out: Vec<u8>, mut h: Handshake, state: executor.State, name: Option<str>, interval: str) fails { Error } {
     let value = match name {
         .Some(text) => clean_application_name(text),
         .None => h.startup_name.clone(),
@@ -124,6 +157,13 @@ priv fn ready(mut out: Vec<u8>, mut h: Handshake, state: executor.State, name: O
         application_status(mut out, value)?
         h.reported_name = value
     }
+    if interval != h.reported_interval {
+        let at = begin_frame(mut out, 'S')
+        out.push_str("IntervalStyle\0")
+        cstring(mut out, interval)?
+        end_frame(mut out, at)?
+        h.reported_interval = interval.clone()
+    }
     let status: u8 = match state { .Idle => 'I', .InTrans => 'T', .InError => 'E' }
     out.push_bytes(['Z', 0, 0, 0, 5, status])
 }
@@ -131,7 +171,7 @@ priv fn ready(mut out: Vec<u8>, mut h: Handshake, state: executor.State, name: O
 // Each execute/resume reply carries only newly completed statements.
 pub fn Handshake.encode(mut h: Handshake, reply: executor.Reply) -> Vec<u8> fails { Error } {
     let out = encode_results(reply, true, [])?
-    if !reply.waiting { ready(mut out, mut h, reply.state, reply.application_name)? }
+    if !reply.waiting { ready(mut out, mut h, reply.state, reply.application_name, reply.interval_style)? }
     out
 }
 

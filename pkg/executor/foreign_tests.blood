@@ -1,0 +1,64 @@
+namespace executor
+
+@tag("native")
+test "foreign key ALTER survives a fork and cascades charge parent and child atomically" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let main = Session.new(0)
+        let ddl = "CREATE TABLE p(id integer PRIMARY KEY); CREATE TABLE b(id integer PRIMARY KEY,k integer)"
+        assert main.query(mut e, 1, ddl)?.results == [.Command("CREATE TABLE"), .Command("CREATE TABLE")]
+        assert main.query(mut e, 2, "INSERT INTO p VALUES(1); INSERT INTO b VALUES(7,1)")?.results ==
+            [.Command("INSERT 0 1"), .Command("INSERT 0 1")]
+        let branch = e.manage(3, .Fork { branch: 0, at: .Head, name: [1] })?
+        let child = Session.new(branch)
+        let alter = "ALTER TABLE b ADD CONSTRAINT fk FOREIGN KEY(k) REFERENCES p(id) ON UPDATE CASCADE ON DELETE RESTRICT"
+        assert child.query(mut e, 4, alter)?.results == [.Command("ALTER TABLE")]
+        let diff = changes(mut e, 5, .Branch { id: 0, at: .Head }, .Branch { id: branch, at: .Head })?
+        assert diff.rhs == std.json.Value.parse("""
+            [["add_foreign_key","b","fk","k","p","id","FOREIGN KEY (k) REFERENCES p(id) ON UPDATE CASCADE ON DELETE RESTRICT"]]
+            """)?
+        // v2 header + integer key + changed-key flag + optional new key + width + columns.
+        // Parent 14+8+1+8+2+10 = 43, child 14+8+1+2+20 = 45.
+        let change = "UPDATE p SET id=2"
+        let low = e.set_work_budget("low", .{ rows: .Some(1) })?
+        let refused = Session.for_work(branch, low)
+        assert refused.query(mut e, 6, change)?.results == [.Failure(.{ code: "53400" })]
+        assert e.work_usage(low)?.reserved == cost(0,0) && e.work_usage(low)?.spent == cost(0,0)
+        let work = e.set_work_budget("exact", .{ rows: .Some(2), write_bytes: .Some(88) })?
+        let s = Session.for_work(branch, work)
+        assert s.query(mut e, 7, "BEGIN; $change")?.results == [.Command("BEGIN"), .Command("UPDATE 1")]
+        assert e.work_usage(work)?.reserved == cost(2,88)
+        assert s.query(mut e, 8, "ROLLBACK")?.results == [.Command("ROLLBACK")]
+        assert e.work_usage(work)?.reserved == cost(0,0)
+        assert s.query(mut e, 9, change)?.results == [.Command("UPDATE 1")]
+        assert e.work_usage(work)?.spent == cost(2,88)
+        let .Rows { rows, .. } = child.query(mut e, 10, "SELECT k FROM b")?.results[0] else { fail NotFound {} }
+        assert rows == [[.Some("2")]]
+        let .Rows { rows: before, .. } = main.query(mut e, 11, "SELECT k FROM b")?.results[0] else { fail NotFound {} }
+        assert before == [[.Some("1")]]
+    }
+}
+
+@tag("native")
+test "foreign key cascade waits for index DDL and maintains the committed child index" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let a = Session.new(0)
+        let b = Session.new(0)
+        let ddl = "CREATE TABLE p(id integer PRIMARY KEY); CREATE TABLE b(k integer REFERENCES p(id) ON UPDATE CASCADE)"
+        assert a.query(mut e, 1, ddl)?.results == [.Command("CREATE TABLE"), .Command("CREATE TABLE")]
+        assert a.query(mut e, 2, "INSERT INTO p VALUES(1); INSERT INTO b VALUES(1)")?.results ==
+            [.Command("INSERT 0 1"), .Command("INSERT 0 1")]
+        assert a.query(mut e, 3, "BEGIN; CREATE INDEX fk_idx ON b(k)")?.results == [.Command("BEGIN"), .Command("CREATE INDEX")]
+        assert b.query(mut e, 4, "UPDATE p SET id=2")?.waiting
+        assert b.resume(mut e, 5)?.waiting
+        assert a.query(mut e, 6, "COMMIT")?.results == [.Command("COMMIT")]
+        assert b.resume(mut e, 7)?.results == [.Command("UPDATE 1")]
+        let .Rows { rows, .. } = a.execute(mut e, 8, "SELECT * FROM b WHERE k=2", .Index("fk_idx"))?.results[0] else { fail NotFound {} }
+        assert rows == [[.Some("2")]]
+    }
+}

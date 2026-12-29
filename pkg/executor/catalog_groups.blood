@@ -1,0 +1,116 @@
+namespace executor
+
+// Aggregate arguments and their local ORDER BY keys bind against the
+// input columns. The SELECT's ORDER BY applies to the completed groups.
+priv fn catalog_aggregate(data: CatalogData, columns: [CatalogColumn], call: std.json.Value, name: str)
+    -> Scalar fails { NotFound, Diagnostic } {
+    parser.value_fields(call, ["funcname", "args", "funcformat", "location", "agg_order"])?
+    let args = call.get("args")?
+    if args.len() != 1 { fail NotFound {} }
+    let value = catalog_expr(data, columns, args.at(0)?)?
+    let source = value.field.oid
+    let oid = match name {
+        "array_agg" if source == 19 => 1003u64,
+        "array_agg" if source == 25 => 1009u64,
+        "bool_and" if source == 16 => 16u64,
+        "min" if catalog_integer(source) || source == 25 => source,
+        _ => fail NotFound {},
+    }
+    let result = scalar(name, oid, .None, parser.value_location(call))
+    result.args.push(move value)
+    let sort: Vec<CatalogSort> = []
+    if (try call.get("agg_order")) is .Ok(terms) {
+        sort = catalog_sort(data, columns, [], mut result.args, terms)?
+    }
+    result.op = .Aggregate(name.clone(), move sort)
+    result
+}
+
+// A NUL cannot occur in PostgreSQL text. Tag each internal element so
+// empty strings, NULL elements and a zero-dimensional array stay distinct.
+priv fn array_item(cell: Option<str>) -> str {
+    if cell is .Some(value) { "v$value" } else { "n" }
+}
+
+priv fn aggregate_group(data: CatalogData, input: CatalogRows, members: [u64], expr: Scalar)
+    -> Option<str> fails { NotFound, Diagnostic } {
+    let .Aggregate(name, sort) = expr.op else {
+        return catalog_eval(data, input.columns, input.rows[members[0]], expr)?
+    }
+    let result: Option<str> = .None
+    let items: Vec<str> = []
+    let order: Vec<Tuple> = []
+    for i in members {
+        let row = input.rows[i]
+        let value = catalog_eval(data, input.columns, row, expr.args[0])?
+        if name == "array_agg" {
+            let projected: Vec<Option<str>> = [value.clone()]
+            for j in 1..expr.args.len() { projected.push(catalog_eval(data, input.columns, row, expr.args[j])?) }
+            let key: Vec<u8> = if sort.is_empty() { [] } else { catalog_sort_key(projected, sort)? }
+            order.push(.{ key, index: items.len() })
+            items.push(array_item(value))
+        } else if value is .Some(current) {
+            if result is .Some(prior) {
+                if name == "bool_and" && prior == "f" { continue }
+                if name == "min" {
+                    if expr.field.oid == 25 {
+                        if !(current.cmp(prior) is .Less) { continue }
+                    } else if catalog_test(result, value, ">")? != .Some("t") { continue }
+                }
+            }
+            result = value.clone()
+        }
+    }
+    if items.is_empty() { return result }
+    if !sort.is_empty() { order.sort_by { a, b => a.key.cmp(b.key) } }
+    let parts: Vec<str> = []
+    for pair in order { parts.push(std.mem.replace(mut items[pair.index], "")) }
+    .Some(array_cells(parts))
+}
+
+priv fn catalog_groups(data: CatalogData, input: CatalogRows, values: [Scalar], filters: Scalar,
+    terms: std.json.Value) -> Vec<Vec<Option<str>>> fails { NotFound, Diagnostic } {
+    let keys: Vec<Scalar> = []
+    for i in 0..terms.len() { keys.push(catalog_expr(data, input.columns, terms.at(i)?)?) }
+    if keys.is_empty() { fail NotFound {} }
+    for expr in values {
+        if expr.op is .Aggregate(_, _) { continue }
+        let grouped = for key in keys { if catalog_same(expr, key) { break true } } else { false }
+        if !grouped { fail Diagnostic { code: "42803", position: expr.position } }
+    }
+    let slots: Map<Vec<u8>, u64> = Map.new()
+    let groups: Vec<Vec<u64>> = []
+    for i in 0..input.rows.len() {
+        let row = input.rows[i]
+        if !filters.args.is_empty() && catalog_eval(data, input.columns, row, filters)? != .Some("t") { continue }
+        let key: Vec<u8> = []
+        for term in keys {
+            if catalog_eval(data, input.columns, row, term)? is .Some(value) {
+                key.push_u64_be(value.len())
+                key.push_str(value)
+            } else { key.push_u64_be(std.u64.MAX) }
+        }
+        let slot = slots.get_cloned(key) ?? groups.len()
+        if slot == groups.len() {
+            slots.insert(key, slot)
+            groups.push([])
+        }
+        groups[slot].push(i)
+    }
+    let rows: Vec<Vec<Option<str>>> = []
+    for group in groups {
+        let row: Vec<Option<str>> = []
+        for expr in values { row.push(aggregate_group(data, input, group, expr)?) }
+        rows.push(move row)
+    }
+    rows
+}
+
+priv fn array_cells(parts: [str]) -> str {
+    let bytes: Vec<u8> = []
+    for value in parts {
+        if !bytes.is_empty() { bytes.push(0) }
+        bytes.push_str(value)
+    }
+    std.text.from_utf8_slice(bytes) ?? ""
+}

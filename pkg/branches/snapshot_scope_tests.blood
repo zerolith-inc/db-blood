@@ -1,0 +1,87 @@
+namespace branches
+
+@tag("native")
+test "customer snapshot restores its scope only when the last possible parent is gone" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let a = Actor { principal: "admin" }
+        let restore = Action.Restore { pin: 4, name: "recovered", ttl: .None }
+        {
+            let db = open_db(.Create)?
+            defer Database.close(move db)
+            for name in ["A", "B"] {
+                assert db.request(1, a, name, .Template { branch: 0, version: 0, name: name.clone() })?.outcome is .Created { .. }
+            }
+            assert db.apply(2, .Write { branch: 1, changes: [.{ key: [1], value: .Some([7]) }] })? == 3
+            assert db.request(2, a, "save", .Pin { branch: 1, at: .Head, name: "saved" })?.outcome == .Pinned(3)
+            assert db.request(2, a, "early", restore)?.outcome == .Missing
+            assert db.request(3, a, "unlock", .Protection { id: 1, protected: false })?.outcome == .Protection(false)
+            assert db.request(3, a, "drop", .Drop(1))?.outcome == .Retired
+            assert db.apply(90000, .Checkpoint)? == 8
+        }
+        std.sim.Disk.crash(0)
+        let id = {
+            let db = open_db(.Recover)?
+            defer Database.close(move db)
+            for parent in [0u64, 1, 2] {
+                assert db.request(90001, a, "parent-$parent", restore, .Some(parent))?.outcome == .Missing
+            }
+            assert db.request(90001, a, "early", restore)?.outcome == .Missing
+            let result = db.request(90001, a, "restore", restore)?
+            assert result.outcome == .Created { source: 3, expires_at: .None }
+            assert result.version == 12 && db.latest(result.version, [1])? == .Some([7])
+            assert db.apply(90001, .Write { branch: result.version, changes: [.{ key: [1], value: .Some([9]) }] })? == 13
+            result.version
+        }
+        for pass in 0..2u64 {
+            std.sim.Disk.crash(0)
+            let db = open_db(.Recover)?
+            defer Database.close(move db)
+            let root = db.heads()?[2]
+            assert root.id == id && root.scope == 1 && root.parent_id == .None
+            assert db.latest(id, [1])? == .Some([9]) && db.latest(2, [1])? == .None
+            assert db.request(90002, a, "restore", restore)?.version == id
+            if pass == 0 {
+                let other = Action.Restore { pin: 4, name: "other", ttl: .None }
+                assert db.request(90002, a, "second", other)?.outcome == .Missing
+                assert db.request(90002, a, "child", other, .Some(id))?.outcome is .Created { source: 3, .. }
+                assert db.request(90002, a, "release", .Release(4))?.outcome == .Released
+                let _ = db.apply(90002, .Checkpoint)?
+            }
+        }
+    }
+}
+
+test "customer snapshot checkpoint rejects a retained cut different from its pin receipt" {
+    let c = persisted_example()
+    c.directory.truncate(1)
+    c.receipts.push(.{ actor: .{ principal: "admin" }, request_id: "save", version: 4,
+        action: .Pin { branch: 2, at: .Version(2), name: "a" }, outcome: .Pinned(2) })
+    let blocks = encode_blocks(c)?
+    assert decode_blocks(blocks)? == c
+    // The one-byte pin name and four node directory pairs follow the cut.
+    for cut in [1u64, 3] {
+        blocks[0].put_u64_le(blocks[0].len() - 4 * 16 - 2 - 8, cut)
+        assert (try restore_position(blocks, [])) is .Err(Error.Corrupt)
+        c.pins[0].cut = cut
+        assert (try encode_blocks(c)) is .Err(Error.Invalid)
+    }
+}
+
+test "customer snapshot restore receipt stays bound to the selected cut after release" {
+    let c = initial()
+    let actor = Actor { principal: "admin" }
+    publish(mut c, 1, 1, .Write { branch: 0, changes: run_rows() })?
+    publish(mut c, 2, 2, .Managed(.{ actor: actor.clone(), request_id: "save", version: 2,
+        action: .Pin { branch: 0, at: .Head, name: "saved" }, outcome: .Pinned(1) }))?
+    publish(mut c, 3, 3, .Managed(.{ actor: actor.clone(), request_id: "restore", version: 3,
+        action: .Restore { pin: 2, name: "copy", ttl: .None }, outcome: .Created { source: 1, expires_at: .None } }))?
+    publish(mut c, 4, 4, .Release(2))?
+    let saved = checkpoint(c, 90000)?
+    assert decode_blocks(encode_blocks(saved)?)? == saved
+    let redirected = saved.clone()
+    redirected.nodes[2].prior = 0
+    assert (try encode_blocks(redirected)) is .Err(Error.Invalid)
+    saved.receipts[1].outcome = .Created { source: 0, expires_at: .None }
+    assert (try encode_blocks(saved)) is .Err(Error.Invalid)
+}

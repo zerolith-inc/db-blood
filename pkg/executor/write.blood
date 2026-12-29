@@ -17,6 +17,15 @@ priv fn post(mut e: transactions.Engine, tx: u64, table: catalog.Table, idx: cat
     put(mut e, tx, key, value)?
 }
 
+// A table and its secondary indexes have distinct relation names. Reuse
+// the primary lookup space under the owning relation for each non-NULL key.
+priv fn uniqueness_key(table: catalog.Table, item: WriteIndex, row: Record) -> Option<Vec<u8>> fails { catalog.Error } {
+    let i = item.index.column
+    if !item.primary && (!item.index.unique || row.values[i] is .Null) { return .None }
+    let owner = if item.primary { table.name } else { item.index.name }
+    .Some(catalog.primary(owner, table.columns[i].kind, row.values[i])?)
+}
+
 // INSERT and DELETE touch every index. UPDATE moves only entries on the
 // changed column. The heap locator stays stable across primary key moves.
 priv fn index_row(mut e: transactions.Engine, tx: u64, table: catalog.Table, indexes: [WriteIndex], row: Record, present: bool, changed: Option<u64>)
@@ -26,11 +35,8 @@ priv fn index_row(mut e: transactions.Engine, tx: u64, table: catalog.Table, ind
         if changed.is_some() && changed != .Some(i) { continue }
         if !item.primary {
             post(mut e, tx, table, item.index, row, present)?
-            continue
-        }
-        let field = table.columns[i]
-        if present { check_index_size(table.name, item.index.name, row.values[i])? }
-        let key = catalog.primary(table.name, field.kind, row.values[i])?
+        } else if present { check_index_size(table.name, item.index.name, row.values[i])? }
+        let .Some(key) = uniqueness_key(table, item, row)? else { continue }
         let heap = catalog.heap(table.name, row.id)?
         // A snapshot read would miss a duplicate staged earlier in this statement.
         let previous = locked(mut e, tx, key)?
@@ -43,12 +49,25 @@ priv fn index_row(mut e: transactions.Engine, tx: u64, table: catalog.Table, ind
     }
 }
 
-// None denotes a numeric-to-bigint cast that overflows after analysis.
+priv struct InsertRow { values: Vec<keys.Value>, generate: Option<u64> }
+
+// None denotes a numeric assignment cast that overflows after analysis.
 // Unknown strings, including out-of-range values, fail during analysis.
-priv fn resolve_values(table: catalog.Table, rows: Vec<Vec<parser.Literal>>, at: parser.Locations, mut params: Parameters)
-    -> Option<Vec<Vec<keys.Value>>> fails { Diagnostic } {
-    // Resolve every VALUES expression before enforcing row constraints.
-    let batch: Vec<Vec<keys.Value>> = []
+priv fn resolve_values(table: catalog.Table, targets: [(str, i32)], rows: Vec<Vec<parser.Literal>>, at: parser.Locations, mut params: Parameters)
+    -> Option<Vec<InsertRow>> fails { Diagnostic } {
+    // Resolve target names before inspecting any VALUES expressions.
+    let positions: Vec<u64> = []
+    for (name, position) in targets {
+        let pos = column(table, name, position)?
+        if positions.contains(pos) { fail Diagnostic { code: "42701", position } }
+        positions.push(pos)
+    }
+    let serial: Option<u64> = .None
+    for i in 0..table.columns.len() {
+        if targets.is_empty() { positions.push(i) }
+        if table.columns[i].serial { serial = .Some(i) }
+    }
+    let batch: Vec<InsertRow> = []
     let range_error = false
     for row in rows {
         let offsets = at.values[batch.len()]
@@ -59,36 +78,72 @@ priv fn resolve_values(table: catalog.Table, rows: Vec<Vec<parser.Literal>>, at:
             else { numeric_input(row[i], offsets[i])? }
         }
         if row.len() != rows[0].len() { fail Diagnostic { code: "42601", position: offsets[0] } }
-        if row.len() > table.columns.len() {
-            fail Diagnostic { code: "42601", position: offsets[table.columns.len()] }
+        if row.len() > positions.len() {
+            fail Diagnostic { code: "42601", position: offsets[positions.len()] }
+        }
+        if !row.is_empty() && row.len() < targets.len() {
+            let (_, position) = targets[row.len()]
+            fail Diagnostic { code: "42601", position }
         }
         let values: Vec<keys.Value> = []
+        for _ in table.columns { values.push(.Null) }
+        let generate = serial
         for i in 0..row.len() {
-            let kind = table.columns[i].kind
-            // A numeric-to-bigint cast runs after unknown literals in
+            if row[i] is .Default { continue }
+            let pos = positions[i]
+            if generate == .Some(pos) { generate = .None }
+            let kind = table.columns[pos].kind
+            // A numeric assignment cast runs after unknown literals in
             // the entire VALUES list have been resolved.
             if row[i] is .Parameter(n) {
-                values.push(resolve_parameter(mut params, n, kind, offsets[i], 0)?)
-            } else if kind is .Bigint && row[i] is .WideInteger(_) {
+                values[pos] = resolve_parameter(mut params, n, kind, offsets[i], 0)?
+            } else if numeric_overflow(kind, row[i]) {
                 range_error = true
-            } else { values.push(convert(kind, row[i], offsets[i])?) }
+            } else { values[pos] = convert(kind, row[i], offsets[i])? }
         }
         // PostgreSQL resolves all references in one row before coercing
         // them. Subsequent rows see these parameters as already typed.
         params.inferred_in_row = []
-        for _ in row.len()..table.columns.len() { values.push(.Null) }
-        batch.push(move values)
+        batch.push(.{ values: move values, generate })
     }
     if range_error { return .None }
     .Some(batch)
 }
 
-priv fn insert_rows(mut e: transactions.Engine, tx: u64, table: catalog.Table, indexes: [WriteIndex], rows: Vec<Vec<parser.Literal>>,
+// Simple Query resolves its own targets. A portal already expanded stars
+// against its Bind descriptor, even if ADD COLUMN has since extended rows.
+priv fn returning_projection(table: catalog.Table, targets: [parser.ResultTarget], fetch: Fetch)
+    -> Projection fails { Diagnostic } {
+    if fetch.bound_returning is .Some(projection) { return projection.clone() }
+    result_sources(table, targets)?
+}
+
+priv fn buffer_returning(mut data: Vec<Record>, move record: Record, sources: [u64])
+    fails { Diagnostic, catalog.Error } {
+    if sources.is_empty() { return }
+    // Form each output tuple after its row and index checks.
+    if sources.len() > 1664 { fail Diagnostic { code: "54011" } }
+    check_returning_tuple(record.values, sources)?
+    data.push(move record)
+}
+
+// Publish no prefix on a wait or error. Resume only the output once every
+// heap and index write has been staged successfully.
+priv fn return_rows(mut fetch: Fetch, table: catalog.Table, oid: u32, move sources: Vec<u64>,
+    move data: Vec<Record>, move command: str) -> Output fails { Diagnostic, catalog.Error } {
+    let fields = row_fields(table, oid, sources)
+    fetch = .{ limit: fetch.limit, formats: std.mem.replace(mut fetch.formats, []),
+        sources: move sources, command: move command, data: move data }
+    take_rows(mut fetch, fields)?
+}
+
+priv fn insert_rows(mut e: transactions.Engine, tx: u64, now: u64, table: catalog.Table, indexes: [WriteIndex], targets: [(str, i32)], rows: Vec<Vec<parser.Literal>>,
     returning: [parser.ResultTarget], at: parser.Locations, origins: bool, mut params: Parameters,
-    mut fetch: Fetch, mut command_started: bool) -> Output
-    needs { Pglz } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
-    let values = resolve_values(table, rows, at, mut params)?
-    let projection = result_sources(table, returning)?
+    mut fetch: Fetch, mut command_started: bool, mut refs: References) -> Output
+    needs { Pglz, std.sys.Fs, commit.Events }
+    fails { Diagnostic, catalog.Error, transactions.Error, branches.Error, commit.Error, std.sys.IoError } {
+    let values = resolve_values(table, targets, rows, at, mut params)?
+    let projection = returning_projection(table, returning, fetch)?
     let .Some(batch) = move values else { fail Diagnostic { code: "22003" } }
     command_started = true
     if projection.width > std.i16.MAX.to_u64() { fail Diagnostic { code: "XX000" } }
@@ -97,8 +152,16 @@ priv fn insert_rows(mut e: transactions.Engine, tx: u64, table: catalog.Table, i
     let .Some(id) = e.reserve_range(tx, catalog.counter(table.name)?, batch.len())? else { fail Diagnostic { code: "54000" } }
     let count = batch.len()
     let data: Vec<Record> = []
-    for values in move batch {
+    for row in move batch {
         id += 1
+        let InsertRow { values, generate } = move row
+        // Evaluate volatile defaults only as their row reaches execution.
+        // The reserved heap locator is stable through a lock wait.
+        if generate is .Some(pos) {
+            let .Some(n) = e.next_serial(tx, now, catalog.relation_oid(table.name)?, catalog.serial_counter(object.oid), id)?
+                else { fail Diagnostic { code: "2200H" } }
+            values[pos] = .Int4(n)
+        }
         for i in 0..values.len() { check_required(table, i, values[i])? }
         check_heap_width(values)?
         let key = catalog.heap(table.name, id)?
@@ -107,24 +170,14 @@ priv fn insert_rows(mut e: transactions.Engine, tx: u64, table: catalog.Table, i
         e.stage(tx, .{ key, value: .Some(catalog.encode_row(table, values)?) })?
         let record = Record { id, values: move values }
         index_row(mut e, tx, table, indexes, record, true, .None)?
-        if !sources.is_empty() {
-            // Form the first output tuple after its row and index checks.
-            if sources.len() > 1664 { fail Diagnostic { code: "54011" } }
-            check_returning_tuple(record.values, sources)?
-            data.push(move record)
-        }
+        child_change(table, record, mut refs)
+        buffer_returning(mut data, move record, sources)?
     }
     if sources.is_empty() { return .Command("INSERT 0 ${count}") }
-    // Publish no prefix on a wait or error. Resume only the output once
-    // every heap and index write has been staged successfully.
-    let oid = if origins { object.oid } else { 0u32 }
-    let fields = row_fields(table, oid, sources)
-    fetch = .{ limit: fetch.limit, formats: std.mem.replace(mut fetch.formats, []),
-        sources: move sources, returning: true, data: move data }
-    take_rows(mut fetch, fields)?
+    return_rows(mut fetch, table, if origins { object.oid } else { 0u32 }, move sources, move data, "INSERT 0")?
 }
 
-priv fn resolve_assignment(table: catalog.Table, assignment: Option<parser.Equality>, at: parser.Locations)
+priv fn resolve_assignment(table: catalog.Table, assignment: Option<parser.Comparison>, at: parser.Locations, mut params: Parameters)
     -> Option<(u64, keys.Value)> fails { Diagnostic } {
     let pos = 0u64
     let value = keys.Value.Null
@@ -133,20 +186,34 @@ priv fn resolve_assignment(table: catalog.Table, assignment: Option<parser.Equal
         pos = column(table, set.column, at.target)?
         numeric_input(set.value, at.assignment)?
         let kind = table.columns[pos].kind
-        if kind is .Bigint && set.value is .WideInteger(_) { return .None }
-        value = convert(kind, set.value, at.assignment)?
+        if numeric_overflow(kind, set.value) { return .None }
+        value = if set.value is .Parameter(n) { resolve_parameter(mut params, n, kind, at.assignment, 0)? }
+            else { convert(kind, set.value, at.assignment)? }
     }
     .Some((pos, value))
 }
 
-priv fn modify(mut e: transactions.Engine, tx: u64, table: catalog.Table, plan: Plan, predicate: Option<parser.Equality>,
-    assignment: Option<parser.Equality>, at: parser.Locations, mut params: Parameters, mut command_started: bool) -> Output
+priv fn modify(mut e: transactions.Engine, tx: u64, table: catalog.Table, plan: Plan, predicate: Option<parser.Comparison>, excluded: bool,
+    assignment: Option<parser.Comparison>, returning: [parser.ResultTarget], at: parser.Locations, origins: bool,
+    mut params: Parameters, mut fetch: Fetch, mut command_started: bool, mut refs: References) -> Output
     needs { Pglz } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
-    let candidates = records(mut e, tx, table, stored_filter(table, predicate, at, mut params)?, plan.path)?
-    let .Some((pos, value)) = resolve_assignment(table, assignment, at)? else { fail Diagnostic { code: "22003" } }
+    let filter = stored_filter(table, predicate, at, mut params)?
+    let candidates = records(mut e, tx, table, if excluded { .Never } else { filter }, plan.path)?
+    let projection = returning_projection(table, returning, fetch)?
+    let resolved: Option<(u64, keys.Value)> = if params.update_cast.is_some() && candidates.is_empty() { .Some((0u64, keys.Value.Null)) }
+        else { resolve_assignment(table, assignment, at, mut params)? }
+    let .Some((pos, value)) = resolved else { fail Diagnostic { code: "22003" } }
     command_started = true
+    if projection.width > std.i16.MAX.to_u64() { fail Diagnostic { code: "XX000" } }
+    let data: Vec<Record> = []
     let object = relation_identity(mut e, tx, table.name)?
     let count = 0u64
+    let parent_keys: Vec<keys.Value> = []
+    let primary: Option<u64> = .None
+    for index in plan.writes {
+        if index.primary && (assignment.is_none() || index.index.column == pos) &&
+            e.get(tx, catalog.referenced(table.name)?)?.is_some() { primary = .Some(index.index.column) }
+    }
     for candidate in candidates {
         // Validate the projected tuple before attempting the physical update.
         // Only the assigned column can introduce a NULL here.
@@ -160,30 +227,61 @@ priv fn modify(mut e: transactions.Engine, tx: u64, table: catalog.Table, plan: 
             let field = column(table, filter.column, at.filter)?
             if old.values[field] != candidate.values[field] { continue }
         }
+        if primary is .Some(i) && (assignment.is_none() || old.values[i] != value) {
+            parent_keys.push(old.values[i].clone())
+        }
         if assignment.is_none() {
             e.record_row(tx, logical_record(object, table, old.id, .Delete, old.values, [])?.len())?
             e.stage(tx, .{ key, value: .None })?
             index_row(mut e, tx, table, plan.writes, old, false, .None)?
+            buffer_returning(mut data, move old, projection.sources)?
         } else {
-            let next = Record { id: old.id, values: old.values.clone() }
-            next.values[pos] = value.clone()
-            check_heap_width(next.values)?
-            // Even an unchanged primary key belongs to an in-progress
-            // row version. A uniqueness probe must await its final fate.
-            for i in 0..table.columns.len() {
-                let field = table.columns[i]
-                if !field.primary { continue }
-                let primary = catalog.primary(table.name, field.kind, old.values[i])?
-                if locked(mut e, tx, primary)? != .Some(key.clone()) { fail catalog.Error.Corrupt }
-            }
-            e.record_row(tx, logical_record(object, table, old.id, .Update, old.values, next.values)?.len())?
-            put(mut e, tx, key, .Some(catalog.encode_row(table, next.values)?))?
-            if old.values[pos] != value {
-                index_row(mut e, tx, table, plan.writes, old, false, .Some(pos))?
-                index_row(mut e, tx, table, plan.writes, next, true, .Some(pos))?
-            }
+            let updated = replace_row(mut e, tx, table, plan.writes, object, old, pos, value, mut refs)?
+            buffer_returning(mut data, move updated, projection.sources)?
         }
         count += 1
     }
+    // Parent actions must also follow the last row's unique checks.
+    for key in parent_keys {
+        let next: Option<keys.Value> = if assignment.is_some() { .Some(value.clone()) } else { .None }
+        parent_change(mut e, tx, table, key, next, mut refs)?
+    }
+    if projection.width != 0 {
+        return return_rows(mut fetch, table, if origins { object.oid } else { 0u32 }, move projection.sources, move data,
+            if assignment.is_some() { "UPDATE" } else { "DELETE" })?
+    }
     if assignment.is_some() { .Command("UPDATE ${count}") } else { .Command("DELETE ${count}") }
+}
+
+// Cascades use the same heap, logical meter and index maintenance as UPDATE.
+priv fn replace_row(mut e: transactions.Engine, tx: u64, table: catalog.Table, indexes: [WriteIndex], object: Identity,
+    old: Record, pos: u64, value: keys.Value, mut refs: References) -> Record
+    needs { Pglz } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    let key = catalog.heap(table.name, old.id)?
+    let next = Record { id: old.id, values: old.values.clone() }
+    next.values[pos] = value.clone()
+    check_heap_width(next.values)?
+    // A competing insert waits on unchanged mappings. Parent lookups can
+    // proceed unless the UPDATE changes a primary or unique key.
+    let non_key = for item in indexes {
+        if (item.primary || item.index.unique) && item.index.column == pos && old.values[pos] != value { break false }
+    } else { true }
+    for item in indexes {
+        let .Some(mapping) = uniqueness_key(table, item, old)? else { continue }
+        let current = if non_key && item.primary && e.get(tx, catalog.referenced(table.name)?)?.is_some() {
+            e.reference_lock(tx, mapping, .NoKeyUpdate)?
+            e.reference_value(tx, mapping)?
+        } else { locked(mut e, tx, mapping)? }
+        if current != .Some(key.clone()) { fail catalog.Error.Corrupt }
+    }
+    e.record_row(tx, logical_record(object, table, old.id, .Update, old.values, next.values)?.len())?
+    put(mut e, tx, key, .Some(catalog.encode_row(table, next.values)?))?
+    if old.values[pos] != value {
+        index_row(mut e, tx, table, indexes, old, false, .Some(pos))?
+        index_row(mut e, tx, table, indexes, next, true, .Some(pos))?
+    }
+    if table.reference is .Some(fk) && fk.column == pos && old.values[pos] != value {
+        child_change(table, next, mut refs)
+    }
+    next
 }

@@ -3,7 +3,7 @@ require "pg"
 
 puts "Active Record #{ActiveRecord::VERSION::STRING}, pg #{PG::VERSION}"
 ActiveRecord::Base.establish_connection(
-  adapter: "postgresql", host: ENV.fetch("ZDB_REFERENCE_SOCKET"),
+  adapter: "postgresql", host: ENV.fetch("PGHOST"),
   database: ENV.fetch("PGDATABASE"), username: "postgres"
 )
 

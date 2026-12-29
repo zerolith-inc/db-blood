@@ -41,3 +41,19 @@ The 171 entries correspond to client requests recorded in the server logs. Five 
 - We compare the statements PostgreSQL logged, their execution order, bind values when logged, and SQLSTATEs. In some Django examples the client interpolates values. With other drivers, the logs sometimes record SQL and values separately.
 - We renumber session IDs in order of first appearance. For SQLAlchemy's constraint query, we replace the table OID with the table name only after verifying that it matches the OID of `public.authors` in that database. This catches queries against the wrong table.
 - The fixtures capture one typical migration, read, and write workflow per ORM. This run alone cannot establish coverage of all migration history features, driver settings, wire protocol fields, or behavior on Blood and its branches.
+
+## Comparing the product
+
+Run `nix develop -c blood build --release -o target/zerolith` followed by
+`nix develop -c python3 -I formal/orm_process.py target/zerolith`. The same
+comparison runs in `tools/verify blood` and fails if any workflow fails. Each client gets an
+empty PostgreSQL 18.7 database and a separate empty Blood store, both named
+`main`, using SCRAM over loopback. Both runs use the same migration tools,
+application code and independent schema and foreign key probes. Keep the
+logged Unix socket reference above as a separate check of the exact SQL.
+
+For a routed run, call `compare(name, reference_port, target_port, database)`
+with a fresh branch database name from the creation receipt and the same
+disposable credentials as the local process fixture. After the branch
+workflow, the two migrated tables must still be absent on the empty parent.
+A successful connection or partial migration alone cannot pass this check.

@@ -1,0 +1,174 @@
+namespace executor
+
+// Unknown constants (PostgreSQL OID 705) retain their input spelling until
+// the surrounding operator, CASE or output column supplies a type. A missing
+// value is SQL NULL, independently of the type.
+@derive(Eq)
+priv enum CatalogOp {
+    Literal, Parameter(u64), Input(u64), Subject, Convert, Collate, Compare(str), IsNull(bool), Not, And, Or, In(bool, u64), Case(bool),
+    Aggregate(str, Vec<CatalogSort>), BitAnd, KeySet(bool), KeyArray, Subscript, Concat, Call(str), Subquery(std.json.Value, Vec<CatalogSort>), Partition, Unavailable,
+}
+
+priv struct Scalar {
+    field: Field, value: Option<str> = .None, position: i32 = 0,
+    level: u64 = 0, op: CatalogOp = .Literal, args: Vec<Scalar> = [],
+}
+
+priv fn scalar(name: str, oid: u64, value: Option<str> = .None, position: i32 = 0) -> Scalar {
+    .{ field: .{ name: name.clone(), oid }, value: value.clone(), position }
+}
+
+priv fn catalog_bool(text: str, position: i32) -> str fails { Diagnostic } {
+    let .Ok(trimmed) = try std.text.from_utf8_slice(std.bytes.trim_ascii(text)) else { fail Diagnostic { code: "22P02", position } }
+    let word = std.text.ascii_lower_str(trimmed)
+    // PostgreSQL accepts unambiguous prefixes. "o" could be on or off.
+    if !word.is_empty() && word != "o" {
+        if "true".starts_with(word) || "yes".starts_with(word) || "on".starts_with(word) || word == "1" { return "t" }
+        if "false".starts_with(word) || "no".starts_with(word) || "off".starts_with(word) || word == "0" { return "f" }
+    }
+    fail Diagnostic { code: "22P02", position }
+}
+
+priv fn catalog_oid_alias(oid: u64) -> bool { oid == 2205 || oid == 2206 || oid == 4089 }
+
+priv fn catalog_integer(oid: u64) -> bool { oid == 21 || oid == 23 || oid == 20 }
+
+// CASE and scalar arrays require one common type. name and text have
+// implicit casts both ways, so the first typed input wins. Internal "char"
+// belongs to a different category even though it can be compared to text.
+priv fn catalog_common(a: u64, b: u64) -> Option<u64> {
+    if a == b || b == 705 { return .Some(a) }
+    if a == 705 { return .Some(b) }
+    if catalog_integer(a) && catalog_integer(b) {
+        return .Some(if a == 20 || b == 20 { 20 } else { 23 })
+    }
+    if (a == 26 && catalog_integer(b)) || (b == 26 && catalog_integer(a)) { return .Some(26) }
+    if (a == 19 && b == 25) || (b == 19 && a == 25) { return .Some(a) }
+    .None
+}
+
+priv fn catalog_output_type(oid: u64) -> u64 { if oid == 705 { 25 } else { oid } }
+
+priv fn catalog_value(source: u64, value: Option<str>, oid: u64, position: i32) -> Option<str> fails { NotFound, Diagnostic } {
+    let .Some(text) = value else { return .None }
+    if source == oid || oid == 25 || oid == 1043 { return value.clone() }
+    // regtype keeps its OID until explicitly cast to text.
+    if (source == 2206 && oid == 26) || (source == 26 && oid == 2206) { return value.clone() }
+    if oid == 26 {
+        if source == 23 || source == 21 {
+            let n = std.num.parse_i64(text) ?? fail NotFound {}
+            return .Some("${n.to_u32()}")
+        }
+        let n = unsigned_input(std.bytes.trim_ascii(text), true, position)?
+        if !fits_system_id(n) { fail Diagnostic { code: "22003", position } }
+        return .Some("${n.to_u32()}")
+    }
+    if catalog_integer(oid) {
+        let minimum = match oid { 21 => -32768i64, 23 => std.i32.MIN.to_i64(), _ => std.i64.MIN }
+        let n = match try parser.parse_integer(text, minimum) {
+            .Ok(v) => v,
+            .Err(.Syntax) => fail Diagnostic { code: "22P02", position },
+            .Err(.Range) => fail Diagnostic { code: "22003", position },
+        }
+        return .Some("$n")
+    }
+    if oid == 16 { return .Some(catalog_bool(text, position)?) }
+    if oid == 19 { return .Some(text[..std.text.floor_char_boundary(text, 63)].clone()) }
+    if oid == 18 {
+        if text.is_empty() { return .Some("") }
+        if text.byte(0) >= 128 || text.starts_with("\\") { fail NotFound {} }
+        return .Some(text[..1].clone())
+    }
+    fail NotFound {}
+}
+
+// PostgreSQL converts unknown literals during analysis. A conversion
+// between known types remains an expression, even for a constant: an
+// integer cast to oid is distinct from an oid literal in ORDER BY.
+priv fn catalog_coerce(move arg: Scalar, oid: u64) -> Scalar fails { NotFound, Diagnostic } {
+    if arg.field.oid == oid { return arg }
+    if arg.op is .Collate && arg.field.oid == 705 {
+        let inner = std.mem.replace(mut arg.args[0], scalar("", 705))
+        let converted = catalog_coerce(move inner, oid)?
+        if oid != 19 && oid != 25 { return converted }
+        arg.field.oid = oid
+        arg.args[0] = move converted
+        return arg
+    }
+    if arg.op is .Literal && arg.field.oid == 705 && !catalog_oid_alias(oid) {
+        arg.value = catalog_value(arg.field.oid, arg.value, oid, arg.position)?
+        arg.field.oid = oid
+        return arg
+    }
+    let result = scalar(arg.field.name, oid, .None, arg.position)
+    result.op = .Convert
+    result.args.push(move arg)
+    result
+}
+
+priv fn catalog_truth(move arg: Scalar) -> Scalar fails { NotFound, Diagnostic } {
+    if arg.field.oid != 16 && arg.field.oid != 705 { fail Diagnostic { code: "42804", position: arg.position } }
+    catalog_coerce(move arg, 16)?
+}
+
+// The operator determines each operand type. In particular, nameregexeq
+// takes (name, text), whereas name equality can take (name, name).
+priv fn catalog_operator(a: u64, b: u64, name: str, position: i32) -> (u64, u64) fails { NotFound, Diagnostic } {
+    // Unbounded varchar uses the text comparison operators.
+    if a == 1043 || b == 1043 {
+        return catalog_operator(if a == 1043 { 25 } else { a }, if b == 1043 { 25 } else { b }, name, position)?
+    }
+    if name == "~" || name == "~~" {
+        if (a == 18 || a == 19 || a == 25 || a == 705) && (b == 18 || b == 19 || b == 25 || b == 705) {
+            return (if a == 19 { 19u64 } else { 25u64 }, 25)
+        }
+        fail Diagnostic { code: "42883", position }
+    }
+    if name != "=" && name != "<>" && name != ">" { fail NotFound {} }
+    let left = if a == 705 { catalog_output_type(b) } else { a }
+    let right = if b == 705 { left } else { b }
+    if left == 1005 && right == 1005 && name == "=" { return (left, right) }
+    if (left == 26 && catalog_oid_alias(right)) || (catalog_oid_alias(left) && right == 26) { return (26, 26) }
+    if catalog_integer(left) && catalog_integer(right) { return (left, right) }
+    if (left == 26 && catalog_integer(right)) || (right == 26 && catalog_integer(left)) { return (26, 26) }
+    if left == right && (left == 16 || left == 18 || left == 19 || left == 25 || left == 26) { return (left, right) }
+    if (left == 18 || left == 19 || left == 25) && (right == 18 || right == 19 || right == 25) {
+        return (if left == 18 { 25u64 } else { left }, if right == 18 { 25u64 } else { right })
+    }
+    if left > 26 || right > 26 { fail NotFound {} }
+    fail Diagnostic { code: "42883", position }
+}
+
+priv fn catalog_compare(move lhs: Scalar, move rhs: Scalar, name: str, position: i32) -> Scalar fails { NotFound, Diagnostic } {
+    let result = scalar("?column?", 16, .None, position)
+    // The empty policy catalog compares its role array with a one-element
+    // OID array. Validate the input without pretending to compare arrays.
+    if name == "=" && lhs.field.oid == 1028 && rhs.field.oid == 705 {
+        result.op = .Unavailable
+        let .Some(array) = rhs.value else { return result }
+        if !array.starts_with("{") || !array.ends_with("}") { fail NotFound {} }
+        let n = unsigned_input(std.bytes.trim_ascii(array[1..array.len()-1]), true, rhs.position)?
+        if !fits_system_id(n) { fail Diagnostic { code: "22003", position: rhs.position } }
+        return result
+    }
+    let (left, right) = catalog_operator(lhs.field.oid, rhs.field.oid, name, position)?
+    if name == ">" && !catalog_integer(left) && left != 26 { fail NotFound {} }
+    result.op = .Compare(name.clone())
+    result.args.push(catalog_coerce(move lhs, left)?)
+    result.args.push(catalog_coerce(move rhs, right)?)
+    result
+}
+
+priv fn catalog_test(left: Option<str>, right: Option<str>, name: str) -> Option<str> fails { NotFound } {
+    let .Some(a) = left else { return .None }
+    let .Some(b) = right else { return .None }
+    let ok = match name {
+        "=" => a == b,
+        "<>" => a != b,
+        ">" => (std.num.parse_i64(a) ?? fail NotFound {}) > (std.num.parse_i64(b) ?? fail NotFound {}),
+        "~" => literal_pattern(a, b)?,
+        "~~" => like_literal(a, b)?,
+        _ => fail NotFound {},
+    }
+    .Some(pg_bool(ok))
+}

@@ -1,0 +1,197 @@
+namespace executor
+
+// Bound catalog scalars contain input slots and converted literals. CASE
+// and IN pass the value of their shared operand to the comparison nodes.
+priv fn catalog_eval(data: CatalogData, columns: [CatalogColumn], row: [Option<str>], expr: Scalar,
+    subject: Option<str> = .None) -> Option<str> fails { NotFound, Diagnostic } {
+    let args = expr.args
+    match expr.op {
+        .Literal | .Parameter(_) => expr.value.clone(),
+        .Input(pos) => row[pos].clone(),
+        .Subject => subject.clone(),
+        .Unavailable | .Aggregate(_, _) => fail NotFound {},
+        .BitAnd => {
+            let .Some(a) = catalog_eval(data, columns, row, args[0])? else { return .None }
+            let .Some(b) = catalog_eval(data, columns, row, args[1])? else { return .None }
+            let left = std.num.parse_i64(a) ?? fail NotFound {}
+            let right = std.num.parse_i64(b) ?? fail NotFound {}
+            .Some("${left & right}")
+        },
+        .Concat => {
+            let .Some(a) = catalog_eval(data, columns, row, args[0])? else { return .None }
+            let .Some(b) = catalog_eval(data, columns, row, args[1])? else { return .None }
+            .Some("$a$b")
+        },
+        .KeyArray => .Some(catalog_eval(data, columns, row, args[0])? ?? "NULL"),
+        .Subscript => {
+            let value = catalog_eval(data, columns, row, args[0])?
+            let offset = catalog_eval(data, columns, row, args[1])?
+            if offset == .Some(key_origin(args[0].field.oid)) { value } else { .None }
+        },
+        .KeySet(subscripts) => {
+            let value = catalog_eval(data, columns, row, args[0])?
+            if !subscripts || value.is_none() { return value }
+            if catalog_eval(data, columns, row, args[1])? == .Some("1") { .Some(key_origin(args[0].field.oid)) }
+            else { .None }
+        },
+        .Collate => catalog_eval(data, columns, row, args[0], subject)?,
+        .Convert => {
+            let value = catalog_eval(data, columns, row, args[0], subject)?
+            let .Some(raw) = value else { return .None }
+            let source = args[0].field.oid
+            let oid = expr.field.oid
+            // Object aliases are OIDs until converted to text or sent to
+            // the client. A function taking an oid must see the identity.
+            let number: Option<i64> = try std.num.parse_i64(raw)
+            if oid == 2205 && (source == 705 || source == 25) && number.is_none() {
+                if data.describing { return .None }
+                let parts = raw.split(".")
+                if parts.len() > 2 { fail NotFound {} }
+                let label = identifier(regclass_part(parts[parts.len()-1])?)
+                if parts.len() == 1 {
+                    return .Some(data.visible.get_cloned(label) ?? fail Diagnostic { code: "42P01", position: expr.position })
+                }
+                let schema = regclass_part(parts[0])?
+                let key = "${identifier(schema)}.$label"
+                return .Some(data.qualified.get_cloned(key) ?? fail Diagnostic { code: "42P01", position: expr.position })
+            }
+            if catalog_oid_alias(oid) { return catalog_value(source, value, 26, expr.position)? }
+            if oid == 25 && source == 24 { return .Some(data.procedures.get_cloned(raw) ?? raw.clone()) }
+            if oid == 25 && source == 2205 { return .Some(data.names.get_cloned(raw) ?? raw.clone()) }
+            if oid == 25 && source == 2206 {
+                return .Some(if raw == "0" { "-" } else { type_display(data.types, raw) ?? raw.clone() })
+            }
+            if oid == 25 && source == 4089 {
+                if raw == "0" { return .Some("-") }
+                if raw == "11" { return .Some("pg_catalog") }
+                for ns in data.namespaces {
+                    if ns[0] == value && ns[1] is .Some(name) { return .Some(identifier(name)) }
+                }
+                return value
+            }
+            if oid == 25 && source == 16 { return .Some(if raw == "t" { "true" } else { "false" }) }
+            catalog_value(source, value, oid, expr.position)?
+        },
+        .Compare(name) => {
+            let left = catalog_eval(data, columns, row, args[0], subject)?
+            let right = catalog_eval(data, columns, row, args[1], subject)?
+            catalog_test(left, right, name)?
+        },
+        .IsNull(negated) => .Some(pg_bool(catalog_eval(data, columns, row, args[0])?.is_none() != negated)),
+        .Not => {
+            let .Some(value) = catalog_eval(data, columns, row, args[0])? else { return .None }
+            .Some(pg_bool(value == "f"))
+        },
+        .And | .Or => {
+            let disjunction = expr.op is .Or
+            let value: Option<str> = .Some(pg_bool(!disjunction))
+            for arg in args {
+                let current = catalog_eval(data, columns, row, arg)?
+                if current == .Some(pg_bool(disjunction)) { return current }
+                if current.is_none() { value = .None }
+            }
+            value
+        },
+        .In(negated, grouped) => {
+            let left = catalog_eval(data, columns, row, args[0])?
+            let unknown = false
+            // A scalar-array comparison materializes the whole array,
+            // including scalar subqueries, before looking for a match.
+            let start = grouped + 1
+            if grouped != 0 {
+                let converted = catalog_eval(data, columns, row, args[1].args[0], left)?
+                let items: Vec<Option<str>> = []
+                for i in 1..start { items.push(catalog_eval(data, columns, row, args[i].args[1])?) }
+                for item in items {
+                    let comparison = catalog_test(converted, item, "=")?
+                    if comparison == .Some("t") { return .Some(pg_bool(!negated)) }
+                    if comparison.is_none() { unknown = true }
+                }
+            }
+            for i in start..args.len() {
+                let comparison = catalog_eval(data, columns, row, args[i], left)?
+                if comparison == .Some("t") { return .Some(pg_bool(!negated)) }
+                if comparison.is_none() { unknown = true }
+            }
+            if unknown { .None } else { .Some(pg_bool(negated)) }
+        },
+        .Case(simple) => {
+            let operand: Option<str> = if simple { catalog_eval(data, columns, row, args[0])? } else { .None }
+            let i = if simple { 1u64 } else { 0u64 }
+            while i + 1 < args.len() {
+                if catalog_eval(data, columns, row, args[i], operand)? == .Some("t") {
+                    return catalog_eval(data, columns, row, args[i+1])?
+                }
+                i += 2
+            }
+            catalog_eval(data, columns, row, args[i])?
+        },
+        .Subquery(query, _) => {
+            let output = catalog_nested(data, query, columns, row)?
+            if expr.field.oid == 1003 {
+                let items: Vec<str> = []
+                for item in output.rows { items.push(array_item(item[0])) }
+                return .Some(array_cells(items))
+            }
+            if output.rows.len() > 1 { fail Diagnostic { code: "21000" } }
+            if output.rows.is_empty() { .None } else { output.rows[0][0].clone() }
+        },
+        .Partition => {
+            let .Some(id) = catalog_eval(data, columns, row, args[0])? else { return .None }
+            // The bound ancestor call contributes no rows on these tables.
+            catalog_eval(data, columns, row, args[1])?
+            for i in 2..args.len() {
+                if catalog_eval(data, columns, row, args[i])? is .Some(item) && item == id { return .Some("t") }
+            }
+            .Some("f")
+        },
+        .Call(name) => {
+            // format_type accepts a NULL typmod. The definition functions
+            // are strict in every argument, including display options.
+            let inputs: Vec<Option<str>> = []
+            for arg in args {
+                let value = catalog_eval(data, columns, row, arg)?
+                if name != "format_type" && value.is_none() { return .None }
+                inputs.push(move value)
+            }
+            let .Some(id) = inputs[0] else { return .None }
+            let output = match name {
+                "col_description" => return .None,
+                "pg_type_is_visible" => {
+                    for ty in data.types { if ty.id == id { return .Some(pg_bool(ty.namespace_id == "11")) } }
+                    return .None
+                },
+                "pg_table_is_visible" => {
+                    let .Some(relation) = data.names.get_view(id) else { return .None }
+                    pg_bool(data.visible.get_cloned(relation) == .Some(id.clone()))
+                },
+                "current_setting" if std.text.eq_ignore_ascii_case(id, "server_version_num") => "180007",
+                "to_regtype" => return type_identity(data.types, id)?,
+                "pg_get_expr" => id.clone(),
+                "format_type" => {
+                    let label = type_display(data.types, id)?
+                    if inputs[1] is .Some(modifier) && modifier != "-1" {
+                        let n = std.num.parse_i64(modifier) ?? fail NotFound {}
+                        if id == "1043" && n >= 4 { return .Some("character varying(${n - 4})") }
+                        if id == "1184" { return .Some("timestamp($n) with time zone") }
+                    }
+                    label
+                },
+                "pg_get_constraintdef" => return data.constraint_defs.get_cloned(id),
+                "pg_get_indexdef" => {
+                    let .Some(index) = data.index_defs.get_cloned(id) else { return .None }
+                    if inputs.len() == 3 {
+                        if inputs[1] == .Some("1") { return .Some(index.field.clone()) }
+                        if inputs[1] != .Some("0") { return .Some("") }
+                    }
+                    let schema = if index.schema == "public" && inputs.len() == 3 && inputs[2] == .Some("t") { "" } else { "${index.schema}." }
+                    let unique = if index.unique { "UNIQUE " } else { "" }
+                    let opclass = if index.pattern { " text_pattern_ops" } else { "" }
+                    "CREATE ${unique}INDEX ${index.name} ON $schema${index.owner} USING btree (${index.field}$opclass)"
+                },
+                _ => fail NotFound {},
+            }
+            .Some(output)
+        },
+    }
+}

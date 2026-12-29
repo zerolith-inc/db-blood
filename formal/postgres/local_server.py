@@ -137,25 +137,29 @@ def verify_client(write, read):
     # of public.notes varies. Preserve every reference to that same OID.
     code, stdout, stderr = read
     hidden = re.compile(rb"/\*+ QUERY \*+/\n(.*?)/\*+/\n\n", re.S)
-    queries = b"".join(hidden.findall(stdout))
+    statements = hidden.findall(stdout)
+    queries = b"".join(statements)
     ids = set(re.findall(rb"'([0-9]+)'", queries))
     if len(ids) != 1 or int(next(iter(ids))) == 0:
         raise AssertionError(("notes OID", ids))
-    normalized = queries.replace(b"'" + ids.pop() + b"'", b"'<notes>'")
+    oid = ids.pop()
+    normalized = queries.replace(b"'" + oid + b"'", b"'<notes>'")
     if normalized != (HERE / "describe_notes.sql").read_bytes():
         raise AssertionError(("psql catalog queries", queries))
     actual = write, (code, hidden.sub(b"", stdout), stderr)
     expected = (0, CLIENT_OUTPUT, b"ERROR:  23505\n"), (0, READBACK_OUTPUT, b"")
     if actual != expected:
         raise AssertionError(("psql client", expected, actual))
+    return statements, oid.decode()
 
 
 def check_client(dsn):
     write = psql(dsn, CLIENT_SCRIPT, script=True)
     # Require the updated value to survive the session that committed it.
     read = psql(dsn, CLIENT_READBACK, script=True)
-    verify_client(write, read)
-    return write, read
+    description = verify_client(write, read)
+    client_controls(write, read)
+    return description
 
 
 def client_controls(write, read):
@@ -273,7 +277,7 @@ def reference(dsn):
         try:
             transcript = check_server(admin.info.host, admin.info.port)
             client = local_dsn(admin.info.host, admin.info.port)
-            client_controls(*check_client(client))
+            check_client(client)
             detected = controls(transcript)
             wire = runpy.run_path(str(HERE / "simple_frames.py"))
             wire["check_negotiation"](admin.info.host, admin.info.port, "3.2")

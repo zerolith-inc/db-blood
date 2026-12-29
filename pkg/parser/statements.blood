@@ -1,35 +1,73 @@
 namespace parser
 
 @derive(Copy, Eq, Show)
-pub enum Kind { Bigint, Text }
+pub enum Kind { Serial, Int4, Bigint, Text, Bytea }
 
 @derive(Eq, Show)
 pub struct Column { name: str, kind: Kind, primary: bool = false, required: bool = false }
 
 @derive(Eq, Show)
-pub enum Literal { Parameter(u64), Null, Integer(i64), WideInteger(str), String(str) }
+pub struct TableKey { column: str, primary: bool, position: i32, name: str = "" }
 
 @derive(Eq, Show)
-pub struct Equality { column: str, value: Literal }
+pub struct Reference {
+    name: str, column: str, parent: str, parent_schema: str, target: str,
+    deferrable: bool, deferred: bool, cascade: bool, restrict_delete: bool,
+}
+
+@derive(Eq, Show)
+pub enum Literal { Default, Parameter(u64), Null, Integer(i64), WideInteger(str), String(str) }
+
+@derive(Copy, Eq, Show)
+pub enum Operator { Equal, AtLeast }
+
+@derive(Eq, Show)
+pub struct Qualifier { schema: str = "", table: str = "" }
+
+@derive(Eq, Show)
+pub struct ColumnRef { qualifier: Qualifier = .{}, name: str, position: i32 }
+
+@derive(Eq, Show)
+pub struct Comparison { column: str, value: Literal, op: Operator = .Equal, qualifier: Qualifier = .{} }
+
+@derive(Eq, Show)
+pub struct Page { limit: Option<Literal> = .None, offset: Option<Literal> = .None }
+
+@derive(Eq, Show)
+pub struct Range { schema: str, table: str, alias: str, position: i32 }
+
+@derive(Eq, Show)
+pub struct Join {
+    left: Range, right: Range, outer: bool,
+    lhs: ColumnRef, rhs: ColumnRef, comparison: i32,
+    targets: Vec<ResultTarget>, aliases: Vec<str>,
+    order: Option<ColumnRef>, descending: bool, page: Page,
+}
 
 @derive(Eq, Show)
 pub struct ObjectRef { name: str, alias: str, position: i32 }
 
 @derive(Eq, Show)
-pub enum ResultTarget { Star, Column(str, i32) }
+pub enum ResultTarget { Star, AllOf(Qualifier, i32), Column(ColumnRef) }
 
 @derive(Eq, Show)
 pub enum Statement {
-    Create { table: str, columns: Vec<Column> }
-    Index { name: str, table: str, column: str }
+    Create { table: str, schema: str = "", missing_ok: bool = false, columns: Vec<Column>, temporary: bool = false, constraints: Vec<TableKey> = [], reference: Option<Reference> = .None }
+    AddReference { table: str, schema: str = "", rule: Reference }
+    Constraints(bool)
+    CreateSchema { name: str, missing_ok: bool }
+    Index { name: str, table: str, schema: str = "", column: str, pattern: bool = false, unique: bool = false }
     DropIndex(str)
-    Add { table: str, column: Column }
-    Insert { table: str, rows: Vec<Vec<Literal>>, returning: Vec<ResultTarget> = [] }
-    Update { table: str, column: str, value: Literal, predicate: Option<Equality> }
-    Delete { table: str, predicate: Option<Equality> }
-    Select { table: str, predicate: Option<Equality>, order: Option<str>, targets: Vec<ResultTarget> = [.Star] }
+    Add { table: str, schema: str = "", column: Column }
+    Insert { table: str, schema: str = "", targets: Vec<(str, i32)> = [], rows: Vec<Vec<Literal>>, returning: Vec<ResultTarget> = [] }
+    Update { table: str, schema: str = "", column: str, value: Literal, predicate: Option<Comparison>, excluded: bool = false, returning: Vec<ResultTarget> = [] }
+    Delete { table: str, schema: str = "", predicate: Option<Comparison>, excluded: bool = false, returning: Vec<ResultTarget> = [] }
+    Select { table: str, schema: str = "", predicate: Option<Comparison>, excluded: bool = false, order: Option<str>, descending: bool = false, page: Page = .{}, targets: Vec<ResultTarget> = [.Star], count: bool = false }
+    JoinRows(Join)
     ObjectIds(Vec<ObjectRef>)
-    SetApplicationName { value: Option<str>, local: bool }
+    Catalog(std.json.Value)
+    Show(str)
+    Set { name: str, value: Option<str>, local: bool, reset: bool = false }
     Begin
     Commit
     Rollback
@@ -50,7 +88,9 @@ pub fn batch(sql: str) -> Vec<Statement> needs { PgQuery } fails { Error } {
 pub struct Locations {
     relation: i32 = 0, primary: i32 = 0,
     filter: i32 = 0, comparison: i32 = 0, operand: i32 = 0, ordering: i32 = 0,
+    limit: i32 = 0, offset: i32 = 0, order_qualifier: Qualifier = .{},
     target: i32 = 0, assignment: i32 = 0, values: Vec<Vec<i32>>,
+    casts: Vec<(u64, u32, i32)> = [],
     lock_error: Option<(str, i32)> = .None,
 }
 
@@ -62,6 +102,7 @@ pub enum Savepoint { Create(str), Release(str), RollbackTo(str) }
 
 pub struct Located {
     statement: Statement, at: Locations,
+    shadow: Option<(str, Statement)> = .None,
     locking: Option<Statement> = .None,
     savepoint: Option<Savepoint> = .None,
 }
@@ -101,6 +142,13 @@ pub fn located(sql: str) -> Vec<Located> needs { PgQuery } fails { Error } {
         // operands separately for analysis on read-only connections.
         if stmt.get("SelectStmt") is .Some(query) && query.get("lockingClause") is .Some(_) {
             out.push(.{ statement: .Unsupported, at, locking: .Some(decoded ?? Statement.Unsupported) })
+        } else if stmt.get("SelectStmt") is .Some(query) && query.get("fromClause") is .Some(from) &&
+            from.len() == 1 && from.at(0) is .Some(item) && item.get("RangeVar") is .Some(source) &&
+            source.get("schemaname") is .None && (try text(source, "relname")) is .Ok(name) &&
+            (name == "pg_type" || name == "pg_range" || name == "pg_namespace" || name == "pg_constraint" || name == "pg_index" || name == "pg_class" || name == "pg_attribute") {
+            // Preserve the ordinary table plan if a temporary relation
+            // shadows the implicit catalog at Bind.
+            out.push(.{ statement: .Catalog(query.to_value()), at, shadow: .Some((name, decoded ?? Statement.Unsupported)) })
         } else { out.push(.{ statement: decoded ?? Statement.Unsupported, at }) }
     }
     out
@@ -132,11 +180,12 @@ priv fn one(nodes: std.json.DocNode) -> std.json.DocNode from { nodes } fails { 
     nodes.at(0) ?? fail NotFound {}
 }
 
-priv fn relation(node: std.json.DocNode, mut at: Locations) -> str fails { NotFound } {
-    fields(node, ["relname", "inh", "relpersistence", "location"])?
-    if text(node, "relpersistence")? != "p" || child(node, "inh")?.as_bool() != .Some(true) { fail NotFound {} }
+priv fn relation(node: std.json.DocNode, mut at: Locations, persistence: str = "p") -> (str, str) fails { NotFound } {
+    fields(node, ["schemaname", "relname", "inh", "relpersistence", "location"])?
+    if text(node, "relpersistence")? != persistence || child(node, "inh")?.as_bool() != .Some(true) { fail NotFound {} }
     at.relation = location(node)
-    text(node, "relname")?
+    let schema = if node.get("schemaname").is_some() { text(node, "schemaname")? } else { "" }
+    (schema, text(node, "relname")?)
 }
 
 priv fn savepoint(tx: std.json.DocNode) -> Savepoint fails { NotFound } {
@@ -150,24 +199,43 @@ priv fn savepoint(tx: std.json.DocNode) -> Savepoint fails { NotFound } {
 }
 
 priv fn statement(node: std.json.DocNode, mut at: Locations) -> Statement fails { NotFound } {
+    if node.get("ConstraintsSetStmt") is .Some(set) {
+        fields(set, ["deferred"])?
+        return .Constraints(set.get("deferred") is .Some(flag) && flag.as_bool() == .Some(true))
+    }
+    if node.get("CreateSchemaStmt") is .Some(create) {
+        fields(create, ["schemaname", "if_not_exists"])?
+        return .CreateSchema { name: text(create, "schemaname")?,
+            missing_ok: create.get("if_not_exists") is .Some(flag) && flag.as_bool() == .Some(true) }
+    }
+    if node.get("VariableShowStmt") is .Some(show) {
+        fields(show, ["name"])?
+        return .Show(std.text.ascii_lower_str(text(show, "name")?.clone()))
+    }
     if node.get("VariableSetStmt") is .Some(setting) {
         fields(setting, ["kind", "name", "args", "location", "is_local"])?
         let local = setting.get("is_local") is .Some(flag) && flag.as_bool() == .Some(true)
-        if !std.text.eq_ignore_ascii_case(text(setting, "name")?, "application_name") { fail NotFound {} }
+        let name = std.text.ascii_lower_str(text(setting, "name")?.clone())
+        match name {
+            "application_name" | "client_min_messages" | "standard_conforming_strings" | "intervalstyle" | "timezone" => {},
+            _ => fail NotFound {},
+        }
         let kind = text(setting, "kind")?
-        if kind == "VAR_SET_DEFAULT" { return .SetApplicationName { value: .None, local } }
+        if kind == "VAR_SET_DEFAULT" || kind == "VAR_RESET" {
+            return .Set { name, value: .None, local, reset: kind == "VAR_RESET" }
+        }
         if kind != "VAR_SET_VALUE" { fail NotFound {} }
         let arg = one(child(setting, "args")?)?
         // SET preserves the grammar's float spelling, including trailing zeros.
         if child(arg, "A_Const")?.get("fval") is .Some(number) {
-            return .SetApplicationName { value: .Some(text(number, "fval")?), local }
+            return .Set { name, value: .Some(text(number, "fval")?), local }
         }
-        let name = match literal(arg)? {
+        let argument = match literal(arg)? {
             .String(value) => value,
             .Integer(n) => "$n",
             _ => fail NotFound {},
         }
-        return .SetApplicationName { value: .Some(name), local }
+        return .Set { name, value: .Some(argument), local }
     }
     if node.get("TransactionStmt") is .Some(tx) {
         fields(tx, ["kind", "location"])?
@@ -177,20 +245,76 @@ priv fn statement(node: std.json.DocNode, mut at: Locations) -> Statement fails 
         if kind == "TRANS_STMT_ROLLBACK" { return .Rollback }
         fail NotFound {}
     }
-    if node.get("SelectStmt") is .Some(query) { return select_rows(query, mut at)? }
+    if node.get("SelectStmt") is .Some(query) {
+        if (try catalog_source(query)) is .Ok(_) { return .Catalog(query.to_value()) }
+        return select_rows(query, mut at)?
+    }
     if node.get("InsertStmt") is .Some(insert) { return insert_rows(insert, mut at)? }
     if node.get("DeleteStmt") is .Some(del) {
-        fields(del, ["relation", "whereClause"])?
-        return .Delete { table: relation(child(del, "relation")?, mut at)?, predicate: predicate(del, mut at)? }
+        fields(del, ["relation", "whereClause", "returningClause"])?
+        let (filter, excluded) = predicate(del, mut at)?
+        let returning = returning_targets(del)?
+        let (schema, table) = relation(child(del, "relation")?, mut at)?
+        return .Delete { table, schema, predicate: filter, excluded, returning }
     }
     if node.get("UpdateStmt") is .Some(update) {
-        fields(update, ["relation", "targetList", "whereClause"])?
+        fields(update, ["relation", "targetList", "whereClause", "returningClause"])?
         let target = child(one(child(update, "targetList")?)?, "ResTarget")?
         fields(target, ["name", "val", "location"])?
         at.target = location(target)
-        at.assignment = location(child(child(target, "val")?, "A_Const")?)
-        return .Update { table: relation(child(update, "relation")?, mut at)?, column: text(target, "name")?,
-            value: literal(child(target, "val")?)?, predicate: predicate(update, mut at)? }
+        let (value, offset) = operand(child(target, "val")?, mut at)?
+        at.assignment = offset
+        let (schema, table) = relation(child(update, "relation")?, mut at)?
+        let (filter, excluded) = predicate(update, mut at)?
+        return .Update { table, schema, column: text(target, "name")?,
+            value, predicate: filter, excluded, returning: returning_targets(update)? }
     }
     ddl(node, mut at)?
+}
+
+// Keep the parsed expression tree for qualified catalog scans. The executor
+// binds every range variable against its virtual relation schemas.
+priv fn catalog_source(query: std.json.DocNode, nested: bool = false) fails { NotFound } {
+    if query.get("larg") is .Some(left) { return catalog_source(left)? }
+    let .Some(from) = query.get("fromClause") else {
+        let first = child(query, "targetList")?.at(0) ?? fail NotFound {}
+        let value = child(child(first, "ResTarget")?, "val")?
+        if value.get("SubLink").is_some() { return }
+        if value.get("FuncCall").is_some() || value.get("SQLValueFunction").is_some() { return }
+        fail NotFound {}
+    }
+    let source = from.at(0) ?? fail NotFound {}
+    while source.get("JoinExpr") is .Some(join) { source = child(join, "larg")? }
+    if source.get("RangeSubselect") is .Some(derived) {
+        return catalog_source(child(child(derived, "subquery")?, "SelectStmt")?, true)?
+    }
+    let variable = child(source, "RangeVar")?
+    if variable.get("schemaname").is_none() {
+        // A single implicit name has a second, ordinary table plan in
+        // located() for the case where a temporary table shadows it.
+        if !nested && from.len() == 1 && (from.at(0) ?? fail NotFound {}).get("RangeVar").is_some() { fail NotFound {} }
+        match text(variable, "relname")? {
+            "pg_type" | "pg_constraint" | "pg_class" | "pg_index" | "pg_attribute" => return,
+            _ => fail NotFound {},
+        }
+    }
+    if text(variable, "schemaname")? != "pg_catalog" { fail NotFound {} }
+}
+
+// Catalog expressions outlive the borrowed parser document.
+pub fn value_location(node: std.json.Value) -> i32 {
+    let .Ok(value) = try node.get("location") else { return 0 }
+    let .Some(n) = value.as_u64() else { return 0 }
+    if n >= 2147483647 { return 0 }
+    n.to_i32() + 1
+}
+
+pub fn value_fields(node: std.json.Value, allowed: [str]) fails { NotFound } {
+    let .Object { keys, .. } = node else { fail NotFound {} }
+    for i in 0..keys.len() {
+        let known = for key in allowed {
+            if key == keys.get(i) { break true }
+        } else { false }
+        if !known { fail NotFound {} }
+    }
 }

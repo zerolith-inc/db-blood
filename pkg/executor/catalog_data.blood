@@ -1,0 +1,270 @@
+namespace executor
+
+priv struct CatalogIndex { name: str, owner: str, field: str, unique: bool, pattern: bool, schema: str }
+
+// Expose permanent schemas and this session's temporary relations at one statement cut.
+priv struct CatalogData {
+    describing: bool = false,
+    counts: Map<str, u64> = Map.new(),
+    qualified: Map<str, str> = Map.new(),
+    visible: Map<str, str> = Map.new(),
+    shadowed: Set<str> = Set.new(),
+    types: Vec<CatalogType> = [],
+    procedures: Map<str, str> = Map.new(),
+    parameters: Map<u64, Scalar> = Map.new(),
+    namespace_ids: Map<str, str> = Map.new(),
+    namespaces: Vec<Vec<Option<str>>> = [
+        [.Some("11"), .Some("pg_catalog")], [.Some("99"), .Some("pg_toast")],
+        [.Some("2200"), .Some("public")], [.Some("13330"), .Some("information_schema")],
+    ],
+    defaults: Vec<Vec<Option<str>>> = [],
+    classes: Vec<Vec<Option<str>>> = [],
+    attributes: Vec<Vec<Option<str>>> = [],
+    indexes: Vec<Vec<Option<str>>> = [],
+    constraints: Vec<Vec<Option<str>>> = [],
+    names: Map<str, str> = Map.new(),
+    index_defs: Map<str, CatalogIndex> = Map.new(),
+    constraint_defs: Map<str, str> = Map.new(),
+}
+
+priv fn pg_bool(value: bool) -> str { if value { "t" } else { "f" } }
+
+// PostgreSQL 18.7 pg_get_keywords(), grouped by catcode R, C and T.
+// quote_ident leaves unreserved (U) keywords unquoted.
+priv fn quote_keyword(name: str) -> bool {
+    match name {
+        "all" | "analyse" | "analyze" | "and" | "any" | "array" | "as" | "asc" | "asymmetric" |
+        "both" | "case" | "cast" | "check" | "collate" | "column" | "constraint" | "create" |
+        "current_catalog" | "current_date" | "current_role" | "current_time" | "current_timestamp" |
+        "current_user" | "default" | "deferrable" | "desc" | "distinct" | "do" | "else" | "end" |
+        "except" | "false" | "fetch" | "for" | "foreign" | "from" | "grant" | "group" | "having" |
+        "in" | "initially" | "intersect" | "into" | "lateral" | "leading" | "limit" | "localtime" |
+        "localtimestamp" | "not" | "null" | "offset" | "on" | "only" | "or" | "order" | "placing" |
+        "primary" | "references" | "returning" | "select" | "session_user" | "some" | "symmetric" |
+        "system_user" | "table" | "then" | "to" | "trailing" | "true" | "union" | "unique" | "user" |
+        "using" | "variadic" | "when" | "where" | "window" | "with" => true,
+        "between" | "bigint" | "bit" | "boolean" | "char" | "character" | "coalesce" | "dec" |
+        "decimal" | "exists" | "extract" | "float" | "greatest" | "grouping" | "inout" | "int" |
+        "integer" | "interval" | "json" | "json_array" | "json_arrayagg" | "json_exists" |
+        "json_object" | "json_objectagg" | "json_query" | "json_scalar" | "json_serialize" |
+        "json_table" | "json_value" | "least" | "merge_action" | "national" | "nchar" | "none" |
+        "normalize" | "nullif" | "numeric" | "out" | "overlay" | "position" | "precision" | "real" |
+        "row" | "setof" | "smallint" | "substring" | "time" | "timestamp" | "treat" | "trim" |
+        "values" | "varchar" | "xmlattributes" | "xmlconcat" | "xmlelement" | "xmlexists" |
+        "xmlforest" | "xmlnamespaces" | "xmlparse" | "xmlpi" | "xmlroot" | "xmlserialize" |
+        "xmltable" => true,
+        "authorization" | "binary" | "collation" | "concurrently" | "cross" | "current_schema" |
+        "freeze" | "full" | "ilike" | "inner" | "is" | "isnull" | "join" | "left" | "like" |
+        "natural" | "notnull" | "outer" | "overlaps" | "right" | "similar" | "tablesample" |
+        "verbose" => true,
+        _ => false,
+    }
+}
+
+priv fn identifier(name: str) -> str {
+    let quote = false
+    let bytes = std.bytes.of_str(name)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == '_' || (b >= 'a' && b <= 'z') || (i > 0 && std.text.is_ascii_digit(b)) { continue }
+        quote = true
+    }
+    if !quote && !quote_keyword(name) { return name.clone() }
+    let escaped = std.text.replace(name, "\"", "\"\"")
+    "\"${escaped}\""
+}
+
+priv fn add_class(mut data: CatalogData, oid: str, name: str, index: bool, indexed: bool, namespace_id: str, space: str, temporary: bool) {
+    let label = identifier(name)
+    if !temporary { data.qualified.insert("${identifier(space)}.$label", oid.clone()) }
+    if space != "public" && !temporary { label = "${identifier(space)}.$label" }
+    // Temporary relations shadow unqualified public names.
+    if temporary || (space == "public" && catalog.system_relation(name).is_none()) {
+        data.visible.insert(label.clone(), oid.clone())
+    }
+    data.names.insert(oid.clone(), move label)
+    data.classes.push([.Some(oid.clone()), .Some(name.clone()), .Some(namespace_id.clone()), .Some("0"),
+        .Some(if index { "403" } else { "2" }), .Some("0"), .Some("0"), .Some(pg_bool(indexed)),
+        .Some(if temporary { "t" } else { "p" }), .Some(if index { "i" } else { "r" }), .Some("0"), .Some("f"), .Some("f"),
+        .Some("f"), .Some("f"), .Some(if index { "n" } else { "d" }), .Some("f"), .None, .None])
+}
+
+priv fn add_attribute(mut data: CatalogData, oid: str, col: catalog.Field, number: u64, required: bool) {
+    let type_id = type_oid(col.kind)
+    data.attributes.push([.Some(oid.clone()), .Some(col.name.clone()), .Some("$type_id"),
+        .Some("$number"), .Some("-1"), .Some(pg_bool(required)), .Some(pg_bool(col.serial)), .Some(""), .Some(""),
+        .Some("f"), .Some(if col.kind is .TextC { "100" } else { "0" })])
+}
+
+// PostgreSQL makeObjectName shortens the longer component first, taking
+// a byte from the column on ties. Clip both at UTF-8 boundaries only after
+// reserving the complete suffix, including any collision number.
+priv fn not_null_name(table: str, column: str, mut names: Set<str>) -> str {
+    let n = 0u64
+    loop {
+        let suffix = if n == 0 { "_not_null" } else { "_not_null$n" }
+        let name = constraint_name(table, column, suffix)
+        if names.insert(name.clone()) { return name }
+        n += 1
+    }
+}
+
+priv fn reference_definition(table: catalog.Table, fk: catalog.ForeignKey) -> str {
+    let field = identifier(table.columns[fk.column].name)
+    let (space, relation) = relation_parts(fk.parent)
+    let parent = if space == "public" { identifier(relation) } else { "${identifier(space)}.${identifier(relation)}" }
+    let target = identifier(fk.target)
+    let definition = "FOREIGN KEY ($field) REFERENCES ${parent}($target)"
+    if fk.cascade { definition = "$definition ON UPDATE CASCADE" }
+    if fk.restrict_delete { definition = "$definition ON DELETE RESTRICT" }
+    if fk.deferrable { definition = "$definition DEFERRABLE" }
+    if fk.deferred { definition = "$definition INITIALLY DEFERRED" }
+    definition
+}
+
+priv struct CatalogConstraint { oid: str, name: str, kind: str, index: str = "0", definition: str,
+    number: u64, target: Option<str> = .None,
+    parent: str = "0", deferrable: bool = false, deferred: bool = false, update: str = " ", delete: str = " ",
+}
+
+priv fn add_constraint(mut data: CatalogData, owner: str, space: str, move item: CatalogConstraint) fails { catalog.Error } {
+    if data.constraint_defs.contains(item.oid) { fail catalog.Error.Corrupt }
+    data.constraints.push([.Some(item.oid.clone()), .Some(item.name), .Some(item.kind),
+        .Some(pg_bool(item.deferrable)), .Some(pg_bool(item.deferred)), .Some(owner.clone()), .Some(item.index),
+        .Some("0"), .Some(item.parent), .Some("f"), .Some("t"), .Some(item.update), .Some(item.delete),
+        .Some(space.clone()), .Some("${item.number}"), item.target, .Some("0")])
+    data.constraint_defs.insert(item.oid, item.definition)
+}
+
+priv fn temporary_namespace(mut e: transactions.Engine, tx: u64) -> Option<u32>
+    fails { transactions.Error, branches.Error, catalog.Error } {
+    let .Some(bytes) = e.get(tx, catalog.temporary_namespace())? else { return .None }
+    if bytes.len() != 4 { fail catalog.Error.Corrupt }
+    .Some(std.bytes.load_u32_be(bytes, 0))
+}
+
+priv fn catalog_snapshot(mut e: transactions.Engine, tx: u64, relations: bool) -> CatalogData
+    fails { transactions.Error, branches.Error, catalog.Error } {
+    let data = CatalogData {}
+    let schemas = catalog.schemas()
+    data.namespace_ids.insert("public", "2200")
+    for entry in e.scan(tx, schemas.lower, schemas.upper)? {
+        let .Some(bytes) = entry.value else { fail catalog.Error.Corrupt }
+        let (name, oid) = catalog.schema_entry(entry.key, bytes)?
+        data.namespace_ids.insert(name.clone(), "$oid")
+        data.namespaces.push([.Some("$oid"), .Some(name)])
+    }
+    if relations { append_relations(mut data, mut e, tx, .None)? }
+    if e.temporary_visible(tx, catalog.temporary_namespace())? {
+        e.use_temporary(tx, true)?
+        if temporary_namespace(mut e, tx)? is .Some(ns) {
+            data.namespaces.push([.Some("$ns"), .Some("pg_temp_$ns")])
+            if relations { append_relations(mut data, mut e, tx, .Some("$ns"))? }
+        }
+        e.use_temporary(tx, false)?
+    }
+    data
+}
+
+priv fn append_relations(mut data: CatalogData, mut e: transactions.Engine, tx: u64, temp: Option<str>)
+    fails { transactions.Error, branches.Error, catalog.Error } {
+    let range = catalog.tables()
+    for entry in e.scan(tx, range.lower, range.upper)? {
+        let .Some(bytes) = entry.value else { fail catalog.Error.Corrupt }
+        if bytes.is_empty() { continue }
+        let table = catalog.decode(bytes)?
+        if entry.key != catalog.table_key(table.name)? { fail catalog.Error.Corrupt }
+        let oid = object_id(mut e, tx, table.name)?
+        let id = "$oid"
+        let indexes = table_indexes(mut e, tx, table)?
+        let (space, name) = relation_parts(table.name)
+        let namespace_id = temp ?? data.namespace_ids.get_cloned(space) ?? fail catalog.Error.Corrupt
+        add_class(mut data, id, name, false, !indexes.is_empty(), namespace_id, space, temp.is_some())
+        let names: Set<str> = Set.new()
+        for pos in 0..table.columns.len() {
+            let col = table.columns[pos]
+            add_attribute(mut data, id, col, pos + 1, col.required)
+            if col.serial {
+                let sequence = identifier(constraint_name(name, col.name, "_seq"))
+                if space != "public" { sequence = "${identifier(space)}.$sequence" }
+                let escaped = std.text.replace(sequence, "'", "''")
+                data.defaults.push([.Some(id.clone()), .Some("${pos + 1}"), .Some("nextval('$escaped'::regclass)")])
+            }
+            if !col.required { continue }
+            if col.not_null_oid < 16384 { fail catalog.Error.Corrupt }
+            let constraint = not_null_name(name, col.name, mut names)
+            let field = identifier(col.name)
+            add_constraint(mut data, id, namespace_id, .{ oid: "${col.not_null_oid}", name: constraint, kind: "n", number: pos + 1, definition: "NOT NULL $field" })?
+        }
+        if table.reference is .Some(fk) {
+            let definition = reference_definition(table, fk)
+            let parent_oid = object_id(mut e, tx, fk.parent)?
+            let parent = read_schema(mut e, tx, fk.parent, catalog.table_key(fk.parent)?, 0) ?? fail catalog.Error.Corrupt
+            let target = column(parent, fk.target, 0) ?? fail catalog.Error.Corrupt
+            let primary = primary_constraint(mut e, tx, fk.parent)?
+            let index = object_id(mut e, tx, primary)?
+            add_constraint(mut data, id, namespace_id, .{ oid: "${fk.oid}", name: fk.name.clone(), kind: "f", index: "$index",
+                number: fk.column + 1, target: .Some("${target + 1}"), definition, parent: "$parent_oid", deferrable: fk.deferrable, deferred: fk.deferred,
+                update: if fk.cascade { "c" } else { "a" }, delete: if fk.restrict_delete { "r" } else { "a" } })?
+        }
+        for idx in indexes {
+            let key = "${idx.oid}"
+            let col = table.columns[idx.index.column]
+            let index = local_name(idx.index.name)
+            add_class(mut data, key, index, true, false, namespace_id, space, temp.is_some())
+            add_attribute(mut data, key, col, 1, false)
+            let unique = idx.primary || idx.index.unique
+            data.indexes.push([.Some(key.clone()), .Some(id.clone()), .Some(pg_bool(idx.primary)), .Some(pg_bool(unique)),
+                .Some("f"), .Some("t"), .Some("f"), .Some("${idx.index.column + 1}"), .Some("1"), .Some("f"), .Some("0"), .None, .None])
+            let owner = identifier(name)
+            let field = identifier(col.name)
+            data.index_defs.insert(key.clone(), .{ name: identifier(index), owner, field: field.clone(), unique,
+                pattern: idx.index.pattern, schema: identifier(space) })
+            if idx.primary || idx.index.constraint_oid != 0 {
+                let constraint_oid = if idx.primary { col.primary_oid } else { idx.index.constraint_oid }
+                if constraint_oid < 16384 || constraint_oid == idx.oid { fail catalog.Error.Corrupt }
+                add_constraint(mut data, id, namespace_id, .{ oid: "$constraint_oid", name: index, number: idx.index.column + 1,
+                    kind: if idx.primary { "p" } else { "u" }, index: key,
+                    definition: if idx.primary { "PRIMARY KEY ($field)" } else { "UNIQUE ($field)" } })?
+            }
+        }
+    }
+}
+
+priv fn catalog_rows(data: CatalogData, name: str) -> Vec<Vec<Option<str>>> {
+    match name {
+        "pg_attrdef" => data.defaults.clone(),
+        "pg_class" => data.classes.clone(),
+        "pg_attribute" => data.attributes.clone(),
+        "pg_index" => data.indexes.clone(),
+        "pg_constraint" => data.constraints.clone(),
+        "pg_namespace" => data.namespaces.clone(),
+        "pg_am" => [[.Some("2"), .Some("heap")], [.Some("403"), .Some("btree")]],
+        "pg_range" => catalog_ranges(),
+        "pg_type" => {
+            let rows: Vec<Vec<Option<str>>> = []
+            for ty in data.types {
+                rows.push([.Some(ty.id.clone()), .Some(ty.name.clone()), .Some(ty.collation.clone()),
+                    .Some(ty.kind.clone()), .Some(ty.required.clone()), .Some(ty.array.clone()), .Some(ty.delimiter.clone()),
+                    .Some(ty.element.clone()), .Some(ty.procedure.clone()), .Some(ty.base.clone()),
+                    .Some(ty.namespace_id.clone()), .Some(ty.modifier.clone()), ty.default_value.clone()])
+            }
+            rows
+        },
+        "pg_collation" => [[.Some("100"), .Some("default")], [.Some("950"), .Some("C")]],
+        // No comments, inheritance, policies, statistics or publications
+        // can be created by the supported DDL. Their relations are typed but empty.
+        _ => [],
+    }
+}
+
+// The information_schema domain checks have a type owner and no relation
+// or attribute keys. Keep them separate from user table constraints.
+priv struct DomainCheck { oid: str, name: str, domain: str, definition: str }
+
+priv fn add_domain_check(mut data: CatalogData, move check: DomainCheck) {
+    data.constraints.push([.Some(check.oid.clone()), .Some(check.name), .Some("c"), .Some("f"), .Some("f"),
+        .Some("0"), .Some("0"), .Some("0"), .Some("0"), .Some("f"), .Some("t"), .Some(" "), .Some(" "),
+        .Some("13330"), .None, .None, .Some(check.domain)])
+    data.constraint_defs.insert(check.oid, check.definition)
+}

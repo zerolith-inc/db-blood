@@ -1,0 +1,97 @@
+namespace executor
+
+// The supported indexes and constraints have a single attribute. Keep
+// its decimal spelling in the cell until array output or subscripting.
+priv fn key_origin(oid: u64) -> str { if oid == 22 { "0" } else { "1" } }
+
+priv fn catalog_target(data: CatalogData, columns: [CatalogColumn], expr: std.json.Value)
+    -> Scalar fails { NotFound, Diagnostic } {
+    let .Ok(call) = try expr.get("FuncCall") else { return catalog_expr(data, columns, expr)? }
+    let name = catalog_name(call.get("funcname")?)?
+    if name == "array_agg" || name == "min" || name == "bool_and" {
+        return catalog_aggregate(data, columns, call, name)?
+    }
+    let subscripts = name == "generate_subscripts"
+    if !subscripts && name != "unnest" { return catalog_expr(data, columns, expr)? }
+    let args = catalog_arguments(call, name, if subscripts { 2 } else { 1 })?
+    let key = catalog_expr(data, columns, args.at(0)?)?
+    if key.field.oid != 22 && key.field.oid != 1005 { fail NotFound {} }
+    let result = scalar(name, if subscripts { 23 } else { 21 })
+    result.op = .KeySet(subscripts)
+    result.args.push(move key)
+    if subscripts {
+        let dimension = catalog_expr(data, columns, args.at(1)?)?
+        if dimension.field.oid != 23 { fail NotFound {} }
+        result.args.push(move dimension)
+    }
+    result
+}
+
+priv fn catalog_ordinality(data: CatalogData, series: std.json.Value, outer: [CatalogColumn],
+    row: [Option<str>], mut aliases: Set<str>) -> CatalogRows fails { NotFound, Diagnostic } {
+    parser.value_fields(series, ["functions", "alias", "ordinality"])?
+    let funcs = series.get("functions")?
+    if funcs.len() != 1 || series.get("ordinality")?.as_bool() != .Some(true) { fail NotFound {} }
+    let items = funcs.at(0)?.get("List")?.get("items")?
+    if items.len() != 2 || items.at(1)?.len() != 0 { fail NotFound {} }
+    let args = catalog_arguments(items.at(0)?.get("FuncCall")?, "unnest", 1)?
+    let key = catalog_expr(data, outer, args.at(0)?)?
+    if key.field.oid != 1005 && key.field.oid != 22 { fail NotFound {} }
+    let spec = series.get("alias")?
+    parser.value_fields(spec, ["aliasname", "colnames"])?
+    let alias = attribute(spec, "aliasname")?
+    if !aliases.insert(alias.clone()) { fail Diagnostic { code: "42712" } }
+    let names = spec.get("colnames")?
+    if names.len() != 2 { fail NotFound {} }
+    let result = CatalogRows {}
+    for i in 0..2 {
+        let name = attribute(names.at(i)?.get("String")?, "sval")?
+        result.columns.push(.{ alias: alias.clone(), field: .{ name, oid: if i == 0 { 21 } else { 20 } } })
+    }
+    if !row.is_empty() && catalog_eval(data, outer, row, key)? is .Some(value) {
+        result.rows.push([.Some(value), .Some("1")])
+    }
+    result
+}
+
+// FROM unnest(vector, ...) WITH ORDINALITY is implicitly lateral. Each
+// supported catalog vector contains one slot. Zip them with NULL padding.
+priv fn catalog_expand_keys(data: CatalogData, mut input: CatalogRows, series: std.json.Value, mut aliases: Set<str>)
+    fails { NotFound, Diagnostic } {
+    parser.value_fields(series, ["functions", "alias", "ordinality"])?
+    let funcs = series.get("functions")?
+    if funcs.len() != 1 || series.get("ordinality")?.as_bool() != .Some(true) { fail NotFound {} }
+    let items = funcs.at(0)?.get("List")?.get("items")?
+    if items.len() != 2 || items.at(1)?.len() != 0 { fail NotFound {} }
+    let call = items.at(0)?.get("FuncCall")?
+    let args = catalog_arguments(call, "unnest", call.get("args")?.len())?
+    let spec = series.get("alias")?
+    parser.value_fields(spec, ["aliasname", "colnames"])?
+    let alias = attribute(spec, "aliasname")?
+    if !aliases.insert(alias.clone()) { fail Diagnostic { code: "42712" } }
+    let names = spec.get("colnames")?
+    if names.len() != args.len() + 1 { fail NotFound {} }
+    let expressions: Vec<Scalar> = []
+    for i in 0..args.len() {
+        let arg = catalog_expr(data, input.columns, args.at(i)?)?
+        if arg.field.oid != 22 && arg.field.oid != 1005 { fail NotFound {} }
+        expressions.push(move arg)
+    }
+    let rows = std.mem.replace(mut input.rows, [])
+    for row in move rows {
+        let found = false
+        for expr in expressions {
+            let value = catalog_eval(data, input.columns, row, expr)?
+            if value.is_some() { found = true }
+            row.push(move value)
+        }
+        if found {
+            row.push(.Some("1"))
+            input.rows.push(move row)
+        }
+    }
+    for i in 0..names.len() {
+        let name = attribute(names.at(i)?.get("String")?, "sval")?
+        input.columns.push(.{ alias: alias.clone(), field: .{ name, oid: if i == args.len() { 20 } else { 21 } } })
+    }
+}

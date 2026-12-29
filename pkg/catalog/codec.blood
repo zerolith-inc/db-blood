@@ -4,13 +4,45 @@ namespace catalog
 pub enum Error { Invalid, Corrupt }
 
 @derive(Eq, Show)
-pub struct Field { name: str, kind: keys.Kind, primary: bool = false, required: bool = false }
+pub struct Field {
+    name: str, kind: keys.Kind, primary: bool = false, required: bool = false,
+    not_null_oid: u32 = 0, primary_oid: u32 = 0, serial: bool = false,
+}
 
 @derive(Eq, Show)
-pub struct Index { name: str, column: u64 }
+pub struct Index { name: str, column: u64, unique: bool = false, pattern: bool = false, constraint_oid: u32 = 0 }
+
+// Bits 0..15 store the ordinal (at most 1599), bits 16..47 the full
+// owning constraint OID (zero for standalone indexes). Flags grow down
+// from bit 63. Keep both sources of secondary definitions identical.
+priv const UNIQUE: u64 = 0x8000_0000_0000_0000
+
+priv const PATTERN: u64 = 0x4000_0000_0000_0000
+
+pub fn index_word(idx: Index) -> u64 {
+    let word = idx.column | (idx.constraint_oid.to_u64() << 16)
+    if idx.unique { word | UNIQUE } else if idx.pattern { word | PATTERN } else { word }
+}
+
+priv fn valid_word(idx: Index) -> bool {
+    idx.column < 1600 && (idx.constraint_oid == 0 || (idx.unique && idx.constraint_oid >= 16384))
+}
+
+priv fn unpack_index(name: str, word: u64) -> Index fails { Error } {
+    let idx = Index { name: name.clone(), column: word & 0xffff, unique: (word & UNIQUE) != 0,
+        pattern: (word & PATTERN) != 0, constraint_oid: ((word >> 16) & 0xffff_ffff).to_u32() }
+    if !valid_word(idx) || index_word(idx) != word { fail .Corrupt }
+    idx
+}
 
 @derive(Eq, Show)
-pub struct Table { name: str, columns: Vec<Field>, indexes: Vec<Index> }
+pub struct ForeignKey {
+    oid: u32, name: str, column: u64, parent: str, target: str,
+    deferrable: bool, deferred: bool, cascade: bool, restrict_delete: bool,
+}
+
+@derive(Eq, Show)
+pub struct Table { name: str, columns: Vec<Field>, indexes: Vec<Index>, reference: Option<ForeignKey> = .None }
 
 // Never persist the compiler's enum discriminants. These tags also separate
 // index definitions whose comparison bytes could coincide (including NULL).
@@ -18,6 +50,8 @@ priv fn kind_tag(kind: keys.Kind) -> u8 fails { Error } {
     match kind {
         .Bigint => 1,
         .TextC => 2,
+        .Bytea => 3,
+        .Int4 => 4,
         _ => fail .Invalid,
     }
 }
@@ -26,21 +60,35 @@ priv fn read_kind(tag: u8) -> keys.Kind fails { Error } {
     match tag {
         1 => .Bigint,
         2 => .TextC,
+        3 => .Bytea,
+        4 => .Int4,
         _ => fail .Corrupt,
     }
 }
 
 priv fn valid_name(name: str) -> bool { !name.is_empty() && !name.contains("\0") }
 
+priv fn valid_index(table: Table, idx: Index) -> bool {
+    valid_word(idx) && idx.column < table.columns.len() && (!idx.pattern || (!idx.unique && table.columns[idx.column].kind == .TextC))
+}
+
 priv fn valid_table(table: Table) -> bool {
     if !valid_name(table.name) { return false }
     let fields: std.BTreeSet<str> = std.BTreeSet.new()
     for field in table.columns {
+        if field.serial && (!(field.kind is .Int4) || !field.required || !field.primary) { return false }
+        if !field.required && field.not_null_oid != 0 { return false }
+        if !field.primary && field.primary_oid != 0 { return false }
         if !valid_name(field.name) || !fields.insert(field.name.clone()) { return false }
+    }
+    if table.reference is .Some(fk) {
+        if !valid_name(fk.name) || fk.oid < 16384 || fk.column >= table.columns.len() ||
+            !valid_name(fk.parent) || fk.parent == table.name || !valid_name(fk.target) ||
+            (fk.deferred && !fk.deferrable) || (fk.cascade && table.columns[fk.column].primary) { return false }
     }
     let indexes: std.BTreeSet<str> = std.BTreeSet.new()
     for idx in table.indexes {
-        if idx.column >= table.columns.len() || !valid_name(idx.name) || !indexes.insert(idx.name.clone()) {
+        if !valid_index(table, idx) || !valid_name(idx.name) || !indexes.insert(idx.name.clone()) {
             return false
         }
     }
@@ -63,7 +111,7 @@ priv fn read_name(mut r: std.bytes.Reader) -> str fails { Error } {
 pub fn encode(table: Table) -> Vec<u8> fails { Error } {
     if !valid_table(table) { fail .Invalid }
     let out: Vec<u8> = []
-    out.push_str("ZCT1")
+    out.push_str("ZCT4")
     put_name(mut out, table.name)
     out.push_u64_be(table.columns.len())
     for field in table.columns {
@@ -71,20 +119,36 @@ pub fn encode(table: Table) -> Vec<u8> fails { Error } {
         out.push(kind_tag(field.kind)?)
         let flags: u8 = if field.primary { 1 } else { 0 }
         if field.required { flags += 2 }
+        if field.serial { flags += 4 }
         out.push(flags)
+        if field.required { out.push_u32_be(field.not_null_oid) }
+        if field.primary { out.push_u32_be(field.primary_oid) }
     }
     out.push_u64_be(table.indexes.len())
     for idx in table.indexes {
         put_name(mut out, idx.name)
-        out.push_u64_be(idx.column)
+        out.push_u64_be(index_word(idx))
     }
+    if table.reference is .Some(fk) {
+        out.push_u32_be(fk.oid)
+        put_name(mut out, fk.name)
+        out.push_u64_be(fk.column)
+        put_name(mut out, fk.parent)
+        put_name(mut out, fk.target)
+        let flags = 0u8
+        if fk.deferrable { flags += 1 }
+        if fk.deferred { flags += 2 }
+        if fk.cascade { flags += 4 }
+        if fk.restrict_delete { flags += 8 }
+        out.push(flags)
+    } else { out.push_u32_be(0) }
     out
 }
 
 pub fn decode(data: Vec<u8>) -> Table fails { Error } {
     let r = std.bytes.Reader.new(data)
     let .Some(magic) = r.take(4) else { fail .Corrupt }
-    if !std.bytes.eq(magic, "ZCT1") { fail .Corrupt }
+    if !std.bytes.eq(magic, "ZCT4") { fail .Corrupt }
     let name = read_name(mut r)?
     let .Some(count) = r.u64_be() else { fail .Corrupt }
     if count > r.remaining() / 11 { fail .Corrupt }
@@ -93,8 +157,12 @@ pub fn decode(data: Vec<u8>) -> Table fails { Error } {
         let field = read_name(mut r)?
         let .Some(tag) = r.u8() else { fail .Corrupt }
         let .Some(flags) = r.u8() else { fail .Corrupt }
-        if flags > 3 { fail .Corrupt }
-        columns.push(.{ name: field, kind: read_kind(tag)?, primary: (flags & 1) != 0, required: (flags & 2) != 0 })
+        if flags > 7 { fail .Corrupt }
+        let required = (flags & 2) != 0
+        let not_null_oid = if required { r.u32_be() ?? fail Error.Corrupt } else { 0u32 }
+        let primary = (flags & 1) != 0
+        let primary_oid = if primary { r.u32_be() ?? fail Error.Corrupt } else { 0u32 }
+        columns.push(.{ name: field, kind: read_kind(tag)?, primary, required, not_null_oid, primary_oid, serial: (flags & 4) != 0 })
     }
     let .Some(total) = r.u64_be() else { fail .Corrupt }
     if total > r.remaining() / 17 { fail .Corrupt }
@@ -102,9 +170,21 @@ pub fn decode(data: Vec<u8>) -> Table fails { Error } {
     for _ in 0..total {
         let idx = read_name(mut r)?
         let .Some(column) = r.u64_be() else { fail .Corrupt }
-        indexes.push(.{ name: idx, column })
+        indexes.push(unpack_index(idx, column)?)
     }
-    let table = Table { name, columns, indexes }
+    let oid = r.u32_be() ?? fail Error.Corrupt
+    let reference: Option<ForeignKey> = .None
+    if oid != 0 {
+        let constraint = read_name(mut r)?
+        let column = r.u64_be() ?? fail Error.Corrupt
+        let parent = read_name(mut r)?
+        let target = read_name(mut r)?
+        let flags = r.u8() ?? fail Error.Corrupt
+        if flags > 15 { fail Error.Corrupt }
+        reference = .Some(.{ oid, name: constraint, column, parent, target, deferrable: (flags & 1) != 0,
+            deferred: (flags & 2) != 0, cascade: (flags & 4) != 0, restrict_delete: (flags & 8) != 0 })
+    }
+    let table = Table { name, columns, indexes, reference }
     if !r.is_empty() || !valid_table(table) { fail .Corrupt }
     table
 }
