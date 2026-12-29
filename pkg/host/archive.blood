@@ -13,28 +13,19 @@ priv fn upload_file(objects: str, path: str) -> ObjectRef needs { std.sys.Fs, ru
     upload(objects, data.view_of())?
 }
 
-priv fn install(path: str, object: ObjectRef)
-    needs { runtime.Objects, std.sys.Fs } fails { std.sys.IoError, commit.Error } {
-    std.sys.Fs.write_durable(path, fetch(object, .None)?, .Stable)?
-}
-
 // Never open the source for recovery. A scratch replay checks every WAL
 // frame, branch event and run, and accounts for non-versioned clock frames.
 priv fn verify_upload(stage: str, database: types.DatabaseId,
-    point: Publication, names: Vec<str>) -> u64
+    point: Publication) -> u64
     needs { std.sys.Fs, runtime.Objects, commit.Events }
     fails { std.sys.IoError, commit.Error, branches.Error } {
     std.sys.Fs.create_dir_mode(stage, 0o700)?
     let position = try {
-        let log = "$stage/log2-${point.generation}"
-        std.sys.Fs.create_dir_mode(log, 0o700)?
-        install("$stage/current.v3", point.manifest)?
-        install("$log/head.v2", point.head)?
-        install("$log/wal.v2", point.wal)?
-        for n in 0..names.len() { install("$stage/${names[n]}", point.runs[n])? }
+        let expected = stage_restore(stage, database, point, .Upload)?
         let db = branches.Database.open(stage, .Recover, database)?
         defer branches.Database.close(move db)
-        db.version()?
+        if db.version()? != expected { fail commit.Error.Corrupt }
+        expected
     } catch {
         err => { std.sys.Fs.remove_tree(stage)?; fail err },
     }
@@ -85,7 +76,7 @@ priv fn check_interrupted(root: str, database: types.DatabaseId, generation: u64
 // of .verify-* in either location. A crashed live cut may also
 // be present here until Journal.open reclaims it.
 priv fn verify_quiescent(root: str, database: types.DatabaseId,
-    point: Publication, names: Vec<str>) -> u64
+    point: Publication) -> u64
     needs { std.sys.Fs, runtime.Objects, commit.Events }
     fails { std.sys.IoError, commit.Error, branches.Error } {
     let path = "$root/.archive-v2"
@@ -99,7 +90,7 @@ priv fn verify_quiescent(root: str, database: types.DatabaseId,
         defer std.sys.Fs.close_quiet(move prior)
         std.sys.Fs.remove_tree(stage)?
     }
-    let position = verify_upload(stage, database, point, names)?
+    let position = verify_upload(stage, database, point)?
     if std.sys.Fs.list(scratch)?.is_empty() { std.sys.Fs.remove_tree(path)? }
     position
 }
@@ -211,6 +202,15 @@ priv fn publish_archive(root: str, database: types.DatabaseId,
     let (generation, end, _) = commit.archive_extent(root, database)?
     if generation != point.generation || end != point.end { fail commit.Error.Corrupt }
     let log = "$root/log2-${point.generation}"
+    // A different valid history can have the same generation and extent.
+    // Bind the receipt to the bytes still selected under the writer lock.
+    let manifest = std.sys.Fs.read_regular_bounded_nofollow("$root/current.v3", std.sys.MAX_FILE_LEN)?
+    let head = std.sys.Fs.read_regular_bounded_nofollow("$log/head.v2", std.sys.MAX_FILE_LEN)?
+    let file = std.sys.Fs.open("$log/wal.v2", .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move file)
+    if std.crypto.sha256(manifest.view_of()) != point.manifest.digest ||
+        std.crypto.sha256(head.view_of()) != point.head.digest ||
+        std.crypto.sha256(std.sys.Fs.read_exact_at(file, 0, end)?) != point.wal.digest { fail commit.Error.Corrupt }
     let proof = prepared.proof
     commit.save_lineage(log, point.manifest.digest, point.end, point.wal.digest,
         proof.base, proof.candidate, proof.pending)?
@@ -220,7 +220,8 @@ priv fn publish_archive(root: str, database: types.DatabaseId,
 pub struct PreparedArchive {
     priv next: Selection,
     priv proof: commit.Lineage,
-    priv dest: str,
+    priv selector: str,
+    priv location: str,
     priv publish: bool,
     priv tag: str,
     priv record: std.bytes.Bytes,
@@ -234,6 +235,8 @@ priv fn prepare(root: str, database: types.DatabaseId,
     -> PreparedArchive needs { std.sys.Fs, runtime.Objects, commit.Events }
     fails { std.sys.IoError, commit.Error, branches.Error } {
     let (current, tag) = read_selection(dest, objects, database)?
+    let selector = "$dest/selected-v2"
+    let location = runtime.Objects.location(selector)?
     let (generation, end, names) = commit.archive_extent(root, database)?
     let log = "$root/log2-$generation"
     let file = std.sys.Fs.open("$log/wal.v2", .ReadNonBlockNoFollow)?
@@ -258,12 +261,12 @@ priv fn prepare(root: str, database: types.DatabaseId,
             let named = std.sys.Fs.lstat("$log/wal.v2")?
             if named.dev != stat.dev || named.inode != stat.inode || named.inode_hi != stat.inode_hi ||
                 named.len != stat.len || named.changed.ns != stat.changed.ns { fail commit.Error.Corrupt }
-            verify_quiescent(root, database, point, names)?
+            verify_quiescent(root, database, point)?
         },
         .Pinned(_) => {
             let i = 0u64
             while std.sys.Fs.exists("$root/.verify-$i")? { i += 1 }
-            verify_upload("$root/.verify-$i", database, point, names)?
+            verify_upload("$root/.verify-$i", database, point)?
         },
     }
     let record = selection_bytes(point, database)
@@ -273,15 +276,16 @@ priv fn prepare(root: str, database: types.DatabaseId,
         .Pinned(proof) => proof.clone(),
     }
     let (publish, proof) = prepare_lineage(dest, previous, current, expected, next, prefix)?
-    PreparedArchive { next, proof, dest: dest.clone(), publish, tag, record: move record }
+    PreparedArchive { next, proof, selector, location, publish, tag, record: move record }
 }
 
 priv fn switch_selection(prepared: PreparedArchive) -> Selection
     needs { runtime.Objects, commit.Events } fails { std.sys.IoError, commit.Error } {
+    if runtime.Objects.location(prepared.selector)? != prepared.location { fail commit.Error.Invalid }
     if prepared.publish {
         commit.Events.reached("archive_prepared")?
         try {
-            if !runtime.Objects.publish("${prepared.dest}/selected-v2", prepared.record.view_of(), prepared.tag)? {
+            if !runtime.Objects.publish(prepared.selector, prepared.record.view_of(), prepared.tag)? {
                 fail commit.Error.Invalid
             }
             commit.Events.reached("archived")?
