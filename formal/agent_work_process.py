@@ -616,3 +616,4 @@ if __name__ == "__main__":
         scenario(sys.argv[1], Path(directory))
     with tempfile.TemporaryDirectory() as directory:
         more_cases(sys.argv[1], Path(directory))
+    print("Agent work: time limits, reviewed publication, budgets, row origins, retention and tracked outcomes checked.")

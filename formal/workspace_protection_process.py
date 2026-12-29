@@ -142,3 +142,4 @@ def scenario(exe, root):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
         scenario(sys.argv[1], Path(directory))
+    print("Masked branches: export, trusted import, inherited masking, refused publication and restart checked.")
