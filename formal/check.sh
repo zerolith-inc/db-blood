@@ -31,6 +31,7 @@ lean -DwarningAsError=true Changes.lean
 lean -DwarningAsError=true RowDiff.lean
 lean -DwarningAsError=true RetainedIndex.lean
 lean -DwarningAsError=true DataRow.lean
+lean -DwarningAsError=true ReplicatedPrefix.lean
 alloy6 exec -q -t none -o "$work/masking" -c '*' Masked.als
 jq -e '.commands |
     (.Witness.solution | length) == 1 and
@@ -55,7 +56,7 @@ python3 -I wake.py
 python3 -I register.py
 
 # Keep TLC state, crash traces and generated modules out of the checkout.
-for model in ProtectedAdmission Visibility Transaction AllocationOrder CounterRead SavepointWaiters Retention Extended SimpleWait Portals NamedBindings PortalView PortalError Rebind ForkOrder RecoveryOrder Quorum Admission Review Budget Outcome ForkRecovery AuthorityRetry RequestRecovery DropIndexOwner BranchExpiry ExpiryFloor HistoryClock BatchExpiry CommandReplay; do
+for model in ProtectedAdmission Visibility Transaction AllocationOrder CounterRead SavepointWaiters Retention Extended SimpleWait Portals NamedBindings PortalView PortalError Rebind ForkOrder RecoveryOrder MemberStart Quorum Handoff PeerDecision Admission Review Budget WorkReservation Outcome ForkRecovery AuthorityRetry RequestRecovery DropIndexOwner BranchExpiry ExpiryFloor HistoryClock BatchExpiry CommandReplay; do
     cp "$model.tla" "$model.cfg" "$work"
     (
         cd "$work"
@@ -64,6 +65,23 @@ for model in ProtectedAdmission Visibility Transaction AllocationOrder CounterRe
         echo "TLC checked $model"
     )
 done
+
+# Conservation alone also holds if only session 1 can reserve.
+(
+    cd "$work"
+    witness='"both sessions at capacity"'
+    grep -Fxq "$witness" WorkReservation.log || {
+        echo "Missing WorkReservation witness: $witness" >&2
+        exit 1
+    }
+    sed -i 's/phase\[i\] = "open" .*count\[i\] < 3-i/& \/\\ i = 1/' WorkReservation.tla
+    tlc -workers 1 WorkReservation.tla > single.log
+    grep -Fxq 'Model checking completed. No error has been found.' single.log
+    if grep -Fxq "$witness" single.log; then
+        echo 'WorkReservation witness survived disabling session 2' >&2
+        exit 1
+    fi
+)
 
 for witness in '<<"A1", "B">>' '<<"A2", "B">>' '<<"B", "A1">>' '<<"B", "A2">>' \
     '"spare work"' '"busy recovery"' '"busy cancellation"'; do
@@ -228,6 +246,7 @@ reject_waiter_fault XidLifetime 's/~xidWait /TRUE /' \
 reject_waiter_fault SurvivingRow "s/IF a' = \"commit\" .* THEN 11/IF a' = \"commit\" THEN 11/" \
     'Release WaitB RollbackTo Probe FinishA'
 
+python3 -I negative/handoff.py "$work/Handoff.log"
 python3 -I negative/rules.py
 python3 -I negative/fork_recovery.py
 python3 -I negative/authority_retry.py

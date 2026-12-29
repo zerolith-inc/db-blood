@@ -33,9 +33,8 @@ priv fn allocate_oids(mut e: transactions.Engine, tx: u64, now: u64, count: u64)
 
 // Tables and indexes share a relation namespace. An empty catalog entry
 // reserves an index name. Its definition belongs to the owning table.
-priv fn reserve(mut e: transactions.Engine, tx: u64, name: str, creating_table: bool, oid: u32)
-    fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
-    let key = catalog.table_key(name)?
+priv fn lock_name(mut e: transactions.Engine, tx: u64, key: Vec<u8>, creating_table: bool)
+    fails { Diagnostic, transactions.Error, branches.Error } {
     if e.get(tx, key)?.is_some() { fail Diagnostic { code: "42P07" } }
     // A relation that became visible after the lookup conflicts on the
     // catalog's unique index. Only two tables also compete for a row type.
@@ -45,10 +44,9 @@ priv fn reserve(mut e: transactions.Engine, tx: u64, name: str, creating_table: 
         }
         fail Diagnostic { code: "23505", schema: "pg_catalog", table: "pg_class", constraint: "pg_class_relname_nsp_index" }
     }
-    stage_reservation(mut e, tx, move key, name, oid)?
 }
 
-// Both callers hold a vacant namespace key. A generated name can have
+// Callers hold a vacant namespace key. A generated name can have
 // become free after the statement snapshot, so use the locked result.
 priv fn stage_reservation(mut e: transactions.Engine, tx: u64, move key: Vec<u8>, name: str, oid: u32)
     fails { catalog.Error, transactions.Error, branches.Error } {
@@ -67,7 +65,20 @@ priv fn primary_candidate(table: str, n: u64) -> str {
     "$prefix$suffix"
 }
 
-priv fn reserve_primary(mut e: transactions.Engine, tx: u64, table: str, oid: u32)
+// A new primary index belongs to this branch even when ALTER changes
+// a table inherited from another branch.
+priv fn reserve_table_definition(mut e: transactions.Engine, tx: u64, table: catalog.Table, created: Option<u32>)
+    -> Option<(u64, Identity)> fails { catalog.Error, transactions.Error, branches.Error } {
+    let .Some(branch) = e.work_branch(tx)? else { return .None }
+    let owner = match created {
+        .Some(oid) => Identity { branch, oid },
+        .None => relation_identity(mut e, tx, table.name)?,
+    }
+    e.record_catalog(tx, table_record(owner, table)?.len())?
+    .Some((branch, owner))
+}
+
+priv fn reserve_primary(mut e: transactions.Engine, tx: u64, table: str, oid: u32, column: u64, owner: Option<(u64, Identity)>)
     fails { catalog.Error, transactions.Error, branches.Error } {
     let n = 0u64
     loop {
@@ -75,6 +86,9 @@ priv fn reserve_primary(mut e: transactions.Engine, tx: u64, table: str, oid: u3
         // Skip busy names without inspecting another transaction's edits.
         let key = catalog.table_key(name)?
         if !e.relation_exists(tx, key)? && e.lock(tx, key, .Skip)? is .Locked(.None) {
+            if owner is .Some((branch, id)) {
+                e.record_catalog(tx, index_record(.{ branch, oid }, name, id, column, true).len())?
+            }
             stage_reservation(mut e, tx, move key, name, oid)?
             put(mut e, tx, catalog.primary_name(table)?, .Some(std.bytes.of_str(name)))?
             return
@@ -175,17 +189,19 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
     let origins = s.origins
     if stmt is .Create { columns, .. } {
         let definition = catalog.Table { name: name.clone(), columns: [], indexes: [] }
-        let primary = false
-        for col in columns {
-            if !col.primary { continue }
-            if primary { fail Diagnostic { code: "42P16", position: at.primary } }
-            primary = true
+        let primary: Option<u64> = .None
+        for i in 0..columns.len() {
+            if !columns[i].primary { continue }
+            if primary.is_some() { fail Diagnostic { code: "42P16", position: at.primary } }
+            primary = .Some(i)
         }
         for col in columns { append_column(mut definition, col)? }
         if e.get(tx, key)?.is_some() { fail Diagnostic { code: "42P07" } }
-        let oid = allocate_oids(mut e, tx, now, if primary { 2 } else { 1 })?
-        reserve(mut e, tx, name, true, oid)?
-        if primary { reserve_primary(mut e, tx, name, oid + 1)? }
+        let oid = allocate_oids(mut e, tx, now, if primary.is_some() { 2 } else { 1 })?
+        lock_name(mut e, tx, key, true)?
+        let owner = reserve_table_definition(mut e, tx, definition, .Some(oid))?
+        stage_reservation(mut e, tx, key.clone(), name, oid)?
+        if primary is .Some(i) { reserve_primary(mut e, tx, name, oid + 1, i, owner)? }
         put(mut e, tx, key, .Some(catalog.encode(definition)?))?
         return .Command("CREATE TABLE")
     }
@@ -218,9 +234,10 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
             if col.required && !records(mut e, tx, schema, .All, .Heap)?.is_empty() {
                 fail Diagnostic { code: "23502", schema: "public", table: name.clone(), column: col.name.clone() }
             }
+            let owner = reserve_table_definition(mut e, tx, schema, .None)?
             if col.primary {
                 let oid = allocate_oids(mut e, tx, now, 1)?
-                reserve_primary(mut e, tx, name, oid)?
+                reserve_primary(mut e, tx, name, oid, schema.columns.len() - 1, owner)?
             }
             put(mut e, tx, key, .Some(catalog.encode(schema)?))?
             .Command("ALTER TABLE")
@@ -232,7 +249,13 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
             }
             let idx = catalog.Index { name: idx_name.clone(), column: column(schema, field, 0)? }
             let oid = allocate_oids(mut e, tx, now, 1)?
-            reserve(mut e, tx, idx_name, false, oid)?
+            let index_key = catalog.table_key(idx_name)?
+            lock_name(mut e, tx, index_key, false)?
+            if e.work_branch(tx)? is .Some(branch) {
+                let owner = relation_identity(mut e, tx, name)?
+                e.record_catalog(tx, index_record(.{ branch, oid }, idx_name, owner, idx.column, false).len())?
+            }
+            stage_reservation(mut e, tx, move index_key, idx_name, oid)?
             let data = records(mut e, tx, schema, .All, .Heap)?
             for row in data { post(mut e, tx, schema, idx, row, true)? }
             let data_key = catalog.definition(name, idx_name)?

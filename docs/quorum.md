@@ -59,4 +59,34 @@ In the shortest counterexample, node 2 declares its candidacy, then nodes 1 and 
 | Prevent old leader 1 from rejoining after C is published | After nodes 2 and 3 publish C, only the link between nodes 1 and 2 stabilizes. Node 1 never catches up, so the majority never recovers. |
 | Disable `NewSync` | Execution can continue indefinitely without publishing C even though the new leader and its peer can communicate. |
 
-This check represents a stopped node as unreachable. Separate tests will use three Blood processes, each with independent storage, to verify process restarts combined with [local WAL recovery](recovery-order.md), actual syncing of votes and logs, corruption, competing candidates, repeated leader changes, delayed or duplicate responses in transit, and recovery of actual rows, indexes, and branches.
+The model above treats a stopped member as unreachable. The following tests combine [local WAL recovery](recovery-order.md) with one leadership change. They cover process restarts, durable writes and duplicate or delayed votes and replies.
+
+## Votes and replies across restart
+
+[Handoff](../formal/Handoff.tla) models message ordering during one election. Members 1 and 3 have synchronized A. Leader 1 has published A and sent success. Member 2 has an empty WAL. Object uploads are paused. The relay holds the success reply for A while another connection submits B.
+
+1. After 1 syncs B, replay its vote and an old vote for A from 3. Neither can authorize success for B. In the schedules where 3 also syncs B, hold its vote. Isolate 1 before publication.
+2. Restart 3 immediately after 2 and 3 promise the new epoch. Member 3 must refuse an append of B in the old epoch. Delivering its held vote to isolated leader 1 must allow neither a new success nor a fresh read. Drop the old success reply for A or deliver it to the original connection.
+3. Recover on 2 and 3, read from 2, then sync and publish C. Switch communication to 1 and 2 and check the rejoining WAL on 1.
+
+| Members that synced B | First fresh read on 2 before C | History on 1 after rejoin |
+| --- | --- | --- |
+| 1 | A | AC |
+| 1 and 3 | AB | ABC |
+
+In the first case neither voter in the new election has B. Other elections can adopt a minority entry if a voter carries it.
+
+```sh
+nix develop -c bash <<'SH'
+set -euo pipefail
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cp formal/Handoff.{tla,cfg} "$work"
+(cd "$work" && tlc -workers 1 Handoff) | tee "$work/Handoff.log"
+python3 -I formal/negative/handoff.py "$work/Handoff.log"
+SH
+```
+
+The [checker](../formal/negative/handoff.py) compares all 16 observations in each of the four schedules in order and saves the reference histories in `target/evidence/quorum-handoff.json`. The [mutation tests](../formal/negative/rules.py) inject nine faults separately, including retaining AB when the new leader has the equally long AC.
+
+TLC models the restart and WAL. Testing three Blood processes remains pending.
