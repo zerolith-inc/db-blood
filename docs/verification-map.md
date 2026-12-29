@@ -150,7 +150,7 @@ Writing the same row twice can leave the expected final value. To detect duplica
 
 ## M6 local connections
 
-After `nix build`, run `nix develop -c python3 -I formal/local_process.py result/bin/zerolith` to start the [actual Blood process](../formal/local_process.py). The test uses a dedicated temporary directory and a temporary SCRAM verifier. It connects to `main` over IPv4 loopback as the `postgres` administrator and checks [expected psql and Simple Query results](../formal/postgres/local_server.py) and [responses to fragmented and back-to-back messages](../formal/postgres/simple_frames.py).
+Follow the [local server checks](development.md#run-the-local-server-checks) to start the [actual Blood process](../formal/local_process.py). The test uses a dedicated temporary directory and a temporary SCRAM verifier. It connects to `main` over IPv4 loopback as the `postgres` administrator and checks [expected psql and Simple Query results](../formal/postgres/local_server.py) and [responses to fragmented and back-to-back messages](../formal/postgres/simple_frames.py).
 
 The test verifies that one connection cannot read another's uncommitted updates and that a waiter on a row sees the effects of a commit or disconnect. A second process using the same storage directory must fail to start even on a different port. After either a normal shutdown or forced termination, uncommitted rows disappear and acknowledged rows survive restart. If the storage directory is corrupted after shutdown, the server refuses to reinitialize it.
 
