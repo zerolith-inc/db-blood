@@ -39,6 +39,64 @@ priv fn diff_query(query: str) -> Option<(DiffFilters, Option<str>)> {
     .Some((DiffFilters { left: a, right: b, lhs, rhs, limit }, cursor))
 }
 
+priv fn view_selector(query: str) -> Option<branches.View> {
+    let branch: Option<u64> = .None
+    let at: branches.Selector = .Head
+    let fields = query.splitn("&", 3)
+    for field in fields {
+        let pair = field.splitn("=", 2)
+        if pair.len() != 2 || pair[1].starts_with("+") { return .None }
+        let number: Option<u64> = try std.num.parse_u64(pair[1])
+        let .Some(n) = number else { return .None }
+        if pair[0] == "snapshot_id" && fields.len() == 1 { return .Some(.Snapshot(n)) }
+        if pair[0] == "branch_id" && branch.is_none() { branch = number }
+        else if pair[0] == "version" && at is .Head { at = .Version(n) }
+        else if pair[0] == "at" && at is .Head { at = .Time(n) }
+        else { return .None }
+    }
+    let .Some(id) = branch else { return .None }
+    if at is .Head { return .None }
+    .Some(.Branch { id, at })
+}
+
+priv fn view_reply(mut e: transactions.Engine, now: u64, query: str)
+    -> control.Response needs { std.sys.Fs, commit.Events } fails { branches.Error } {
+    let .Some(view) = view_selector(query) else { return invalid_request() }
+    // Resolution is not a lease. Only an authenticated SQL session owns a
+    // long-lived reader, and it will have to acquire this exact cut again.
+    let (access, cut) = try { e.history(now, view)? } catch {
+        branches.Error.Invalid => {
+            let .Branch { id, .. } = view else { return missing_resource() }
+            try { e.check_live(id, now)? } catch {
+                branches.Error.Invalid => return missing_resource(),
+                _ => ?
+            }
+            return control.failure(410, "unavailable_version", .None, "fix_request")
+        },
+        _ => ?
+    }
+    e.finish_history(access)?
+    let out = std.json.Writer.new()
+    out.begin_object()
+    out.field("read_only", true)
+    out.field_u64("cut", cut)
+    out.key("target")
+    out.begin_object()
+    match view {
+        .Branch { id, .. } => {
+            out.field_u64("branch_id", id)
+            out.field_str("dbname", "history:$id:$cut")
+        },
+        .Snapshot(id) => {
+            out.field_u64("snapshot_id", id)
+            out.field_str("dbname", "snapshot:$id:$cut")
+        },
+    }
+    out.end_object()
+    out.end_object()
+    .{ status: 200, body: std.json.Writer.finish(move out) }
+}
+
 // An offset is meaningful only inside one comparison. Share its pins across
 // retries, including the last page. Never keep row images in the cursor table.
 priv struct DiffScan {
@@ -393,4 +451,50 @@ priv fn list_reply(mut e: transactions.Engine, mut pages: Vec<ListScan>, now: u6
         pages.push(move scan)
     }
     reply
+}
+
+// Only the authenticated local database administrator can use this dispatcher.
+priv fn management(mut e: transactions.Engine, mut diffs: Vec<DiffScan>, mut history: Vec<HistoryScan>, mut lists: Vec<ListScan>, now: u64, scope: command.Context, req: httpwire.Request)
+    -> control.Response needs { std.sys.Fs, std.sys.Random, std.sys.Clock, commit.Events } fails { std.sys.IoError, commit.Error, branches.Error } {
+    // Even context discovery and rejected routes can be the first deadline crossing.
+    e.observe(now)?
+    if req.method == "GET" {
+        if !req.body.is_empty() { return invalid_request() }
+        if req.path == "/v1/context" { return .{ status: 200, body: std.json.encode(scope) } }
+    }
+    let base = "/v1/databases/${scope.database}"
+    let .Ok(path) = try req.path.strip_prefix(base) else { return missing_resource(control.supplied_id(req.body)) }
+    if !path.starts_with("/") { return missing_resource(control.supplied_id(req.body)) }
+    if req.method != "GET" {
+        let actor = branches.Actor { principal: scope.principal.clone() }
+        return control.submit(mut e, now, actor, req.method, path, req.body)?
+    }
+    let target = path.splitn("?", 2)
+    if target[0] == "/view" {
+        if target.len() != 2 { return invalid_request() }
+        return view_reply(mut e, now, target[1])?
+    }
+    if target[0] == "/history" {
+        let query = if target.len() == 2 { target[1].clone() } else { "" }
+        // One same-UID socket admission per request. No client-supplied identity.
+        return history_reply(mut e, mut history, now, std.sys.Clock.now(), scope, scope.principal == "postgres", query)?
+    }
+    if target[0] == "/diff" {
+        if target.len() != 2 { return invalid_request() }
+        return diff_reply(mut e, mut diffs, now, std.sys.Clock.now(), scope, target[1])?
+    }
+    if target[0] == "/branches" || target[0] == "/snapshots" {
+        if target.len() == 2 && target[1].is_empty() { return invalid_request() }
+        let query = if target.len() == 2 { target[1].clone() } else { "" }
+        return list_reply(mut e, mut lists, now, std.sys.Clock.now(), scope, target[0] == "/snapshots", query)?
+    }
+    if (try target[0].strip_prefix("/requests/")) is .Ok(segment) {
+        if target.len() != 1 || segment.contains("/") { return invalid_request() }
+        let id = ""
+        if (try std.url.decode_segment(segment, mut id)) is .Err(_) { return invalid_request() }
+        let reply = control.outcome(mut e, now, scope.principal, id)?
+        if reply.status == 201 { reply.status = 200 }
+        return reply
+    }
+    missing_resource()
 }
