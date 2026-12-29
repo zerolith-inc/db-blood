@@ -276,7 +276,7 @@ def sync_while_locked(proc, main, holder, waiter):
         check(select.select([waiter.pgconn.socket], [], [], 0)[0], [])
 
 
-def sync_release(proc, stack, connect, main, spare, a, x, *, cancel=False):
+def sync_release(proc, stack, connect, main, spare, a, x, *, cancel=False, full=False):
     holder, waiter = connect("A"), connect("A")
     wire = frames["wire"]
     sock, reader = raw_socket(stack, holder)
@@ -294,11 +294,16 @@ def sync_release(proc, stack, connect, main, spare, a, x, *, cancel=False):
         check((prefix.command_status, waiter.pgconn.is_busy()), (b"UPDATE 1", True))
         # Spare work proves the protected retry has blocked. For the
         # rotation check, leave another grant ready to prevent an idle poll.
-        drain_spare = burst(stack, spare, 399 if cancel else 400, 1 if cancel else 2)
+        drain_spare = burst(stack, spare, (398 if full else 399) if cancel else 400, 1 if cancel else 2)
         until(spare.pgconn.socket)
         sock.sendall(wire["message"](b"S"))
         if cancel:
             gate = Path(os.environ["ZEROLITH_STATE_DIR"]) / "commit"
+            if full:
+                # Blood 0.0.25 uses backlog 128. Fill the Linux queue
+                # before Sync, including the last accepted connection.
+                for _ in range(129):
+                    stack.enter_context(socket.create_connection(("127.0.0.1", int(main.info.port)), timeout=5))
             gate.touch()
             try:
                 proc.send_signal(signal.SIGCONT)
@@ -493,6 +498,8 @@ def exercise(root):
         cancel_replacement(proc, main, connect("queued"))
         cancel_queued(proc, main, connect("queued"))
         sync_release(proc, stack, connect, main, left, a, x, cancel=True)
+        with ExitStack() as intake:
+            sync_release(proc, intake, connect, main, left, a, x, cancel=True, full=True)
         sync_release(proc, stack, connect, main, left, a, x)
         moved_index(proc, stack, connect, main, left, a, x)
         expired_query(proc, stack, connect, main)
