@@ -102,7 +102,7 @@ priv fn relation_position(stmt: parser.Statement, at: parser.Locations) -> i32 {
     if stmt is .Index { .. } || stmt is .Add { .. } { 0 } else { at.relation }
 }
 
-priv fn resolve_relation(stmt: parser.Statement, at: parser.Locations) -> (str, locks.Mode) fails { Diagnostic } {
+priv fn resolve_relation(stmt: parser.Statement) -> (str, locks.Mode) fails { Diagnostic } {
     let (name, mode): (str, locks.Mode) = match stmt {
         .Select { table, .. } => (table.clone(), .TableAccessShare),
         .Create { table, .. } => (table.clone(), .TableAccessExclusive),
@@ -113,9 +113,11 @@ priv fn resolve_relation(stmt: parser.Statement, at: parser.Locations) -> (str, 
         .Delete { table, .. } => (table.clone(), .TableRowExclusive),
         _ => fail Diagnostic { code: "0A000" },
     }
-    // CREATE targets the default creation schema (public). Unqualified
-    // references search pg_catalog first. Never bind an unsupported
-    // system object to a same-named user table.
+    (name, mode)
+}
+
+// After the temporary namespace, pg_catalog precedes public.
+priv fn check_system_relation(name: str, stmt: parser.Statement, at: parser.Locations) fails { Diagnostic } {
     if !(stmt is .Create { .. }) {
         if catalog.system_relation(name) is .Some(system) {
             if system is .Index { fail Diagnostic { code: "42809", position: at.relation } }
@@ -125,7 +127,6 @@ priv fn resolve_relation(stmt: parser.Statement, at: parser.Locations) -> (str, 
             fail Diagnostic { code: "0A000" }
         }
     }
-    (name, mode)
 }
 
 priv fn read_schema(mut e: transactions.Engine, tx: u64, name: str, key: Vec<u8>, position: i32)
@@ -139,8 +140,9 @@ priv fn read_schema(mut e: transactions.Engine, tx: u64, name: str, key: Vec<u8>
 
 // Tables and indexes share a namespace. Check only the relations
 // actually opened by this session, after acquiring the DDL lock.
-priv fn in_use(s: Session, name: str) -> bool {
+priv fn in_use(s: Session, name: str, temporary: bool) -> bool {
     for portal in s.portals.values_view() {
+        if portal.temporary != temporary { continue }
         if portal.binding is .Scan { table, path } {
             if table == name || (path is .Index(index) && index == name) { return true }
         }
@@ -148,7 +150,7 @@ priv fn in_use(s: Session, name: str) -> bool {
     false
 }
 
-priv fn execute_one(mut e: transactions.Engine, s: Session, now: u64, stmt: parser.Statement, at: parser.Locations, path: Option<Path>, phase: Phase, portal: str, mut binding: Binding, mut params: Parameters, mut fetch: Fetch, mut command_started: bool)
+priv fn execute_one(mut e: transactions.Engine, s: Session, now: u64, stmt: parser.Statement, at: parser.Locations, path: Option<Path>, phase: Phase, portal: str, mut binding: Binding, mut temporary: bool, mut params: Parameters, mut fetch: Fetch, mut command_started: bool)
     -> Option<Output>
     needs { Pglz, std.sys.Fs, commit.Events }
     fails { Diagnostic, catalog.Error, transactions.Error, branches.Error, commit.Error, std.sys.IoError } {
@@ -165,8 +167,18 @@ priv fn execute_one(mut e: transactions.Engine, s: Session, now: u64, stmt: pars
         if phase is .Bind(_) { e.hold_portal(tx, portal)? } else { e.end_statement(tx)? }
         return .Some(result)
     }
-    let (name, mode) = resolve_relation(stmt, at)?
+    let (name, mode) = resolve_relation(stmt)?
     let key = catalog.table_key(name)?
+    // Executing a portal keeps the namespace chosen at Bind even if a
+    // later statement has created a temporary table with the same name.
+    if stmt is .Create { temporary: local, .. } {
+        temporary = local
+        if local && s.work.is_some() { fail Diagnostic { code: "0A000" } }
+    } else if phase != .Execute || stmt is .Add { .. } || stmt is .Index { .. } {
+        temporary = e.temporary_exists(tx, key)?
+    }
+    if !temporary { check_system_relation(name, stmt, at)? }
+    e.use_temporary(tx, temporary)?
     // Bind already acquired the SELECT relation lock. Avoid a live
     // catalog lookup or a new snapshot while executing that same plan.
     if phase == .Execute && stmt is .Select { .. } {
@@ -180,7 +192,7 @@ priv fn execute_one(mut e: transactions.Engine, s: Session, now: u64, stmt: pars
         }
         e.start_at(tx, now)?
     }
-    if (stmt is .Add { .. } || stmt is .Index { .. }) && in_use(s, name) { fail Diagnostic { code: "55006" } }
+    if (stmt is .Add { .. } || stmt is .Index { .. }) && in_use(s, name, temporary) { fail Diagnostic { code: "55006" } }
     let output = dispatch(mut e, s, now, name, key, stmt, at, path, phase, mut binding, mut params, mut fetch, mut command_started)?
     if phase is .Bind(_) && stmt is .Select { .. } { e.hold_portal(tx, portal)? }
     else { e.end_statement(tx)? }

@@ -78,6 +78,7 @@ priv enum Binding { Deferred, Scan { table: str, path: Path }, NoRows, Insert(u6
 priv struct Pending {
     binding: Binding = .Deferred,
     phase: Phase = .Simple,
+    temporary: bool = false,
     statement: str = "", portal: str = "",
     params: Parameters = .{},
     fetch: Fetch = .{},
@@ -92,6 +93,7 @@ priv struct Prepared { batch: Pending, description: Output }
 // consume a nonempty batch but leave its descriptor for Describe.
 priv enum Execution { Empty, Ready(Pending), Suspended(Fetch), Finished, Failed }
 priv struct Portal {
+    temporary: bool = false,
     depth: u64, execution: Execution, description: Output, formats: Vec<u16>,
     binding: Binding = .Deferred,
     returning: Option<str> = .None,
@@ -123,6 +125,7 @@ pub struct Session {
     priv completed: Vec<Output> = [],
     priv committed: transactions.LogicalCost = .{},
     priv committed_name: Option<str> = .None,
+    priv temporary: transactions.Temporary = transactions.Temporary.new(),
     priv settings: Settings = .{},
     priv saved_settings: Vec<Settings> = [],
 }
@@ -211,6 +214,7 @@ pub fn Session.disconnect(mut s: Session, mut e: transactions.Engine)
     fails { transactions.Error, branches.Error } {
     bind(mut s, e)?
     s.prepared.clear()
+    s.temporary = transactions.Temporary.new()
     s.discard = false
     abort_unit(mut s, mut e)?
     if s.target is .Historical(access, _) {
@@ -577,12 +581,16 @@ priv fn finish(mut s: Session, mut e: transactions.Engine, now: u64, pinned_read
     s.saved_settings = []
     let setting = std.mem.replace(mut s.settings, .{}).session
     let cost = e.logical_cost(tx)?
+    let temporary = e.temporary_result(tx)?
     // A read without private writes can finish on its pinned view.
     let outcome = if pinned_read {
         e.abort(tx)?
         transactions.Resolution.ReadOnly
     } else { e.commit_tx(tx, now)? }
-    if outcome is .Published(_) {
+    if !(outcome is .RolledBack) && temporary is .Some(data) {
+        s.temporary = data.clone()
+    }
+    if outcome is .Published(_) || (outcome is .ReadOnly && temporary.is_some()) {
         s.committed.rows = session_total(s.committed.rows, cost.rows)
         s.committed.write_bytes = session_total(s.committed.write_bytes, cost.write_bytes)
     }
@@ -637,6 +645,7 @@ priv fn run(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, mut 
                         let .Some(portal) = s.portals.remove(batch.portal) else { fail transactions.Error.Invalid }
                         portal.binding = batch.binding.clone()
                         portal.returning = drained_tag(batch.statements[0].statement)
+                        portal.temporary = batch.temporary
                         batch.fetch.formats = portal.formats.clone()
                         portal.execution = .Ready(batch.clone())
                         portal.description = results[0].clone()
@@ -771,6 +780,7 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
                 .Historical(access, _) => e.begin_history(access, now)?,
                 .Closed => fail transactions.Error.Invalid,
             }
+            e.attach_temporary(s.tx, s.temporary)?
         }
         if stmt is .Begin {
             if batch.phase == .Simple { drop_portal(mut s, mut e)? }
@@ -804,8 +814,13 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
                 .Some(Output.SetApplicationName(value.clone()))
             } else if historical && (locking || !(stmt is .Select { .. } || stmt is .ObjectIds(_) || stmt is .Catalog(_) || stmt is .Unsupported)) {
                 .Some(read_only_command(mut e, s.tx, now, stmt, located.at, s.origins, batch.phase, mut batch.params, mut command_started)?)
-            } else if stmt is .DropIndex(name) { drop_index(mut e, s.tx, now, name, mut batch.drop_lock, in_use(s, name))? }
-            else { execute_one(mut e, s, now, stmt, located.at, batch.path, batch.phase, batch.portal, mut batch.binding, mut batch.params, mut batch.fetch, mut command_started)? }
+            } else if stmt is .DropIndex(name) {
+                let temporary = e.temporary_exists(s.tx, catalog.table_key(name)?)?
+                drop_index(mut e, s.tx, now, name, mut batch.drop_lock, in_use(s, name, temporary), temporary)?
+            } else {
+                execute_one(mut e, s, now, stmt, located.at, batch.path, batch.phase, batch.portal,
+                    mut batch.binding, mut batch.temporary, mut batch.params, mut batch.fetch, mut command_started)?
+            }
         } catch {
             Diagnostic { code, schema, table, column, constraint, position } =>
                 .Some(.Failure(.{ code, schema, table, column, constraint, position: parser.character_position(batch.sql, position) })),
