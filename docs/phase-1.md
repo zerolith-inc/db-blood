@@ -138,12 +138,23 @@ Setting retention to zero seconds disables ordinary historical reads. The databa
 | --- | --- |
 | psql | Create tables, run parameterized reads and writes, recover from duplicate key errors and display table definitions. |
 | DBeaver | Inspect schemas, columns, indexes and foreign keys, and edit rows. |
-| sqlx, PostgreSQL JDBC | Use connection pools, prepared statements, NULL and binary values, rollbacks and connection reuse after errors. |
+| SQLx, PostgreSQL JDBC | Use connection pools, prepared statements, NULL and binary values, rollbacks and connection reuse after errors. |
 | Drizzle, Prisma, SQLAlchemy with Alembic, Django ORM, Active Record | With standard PostgreSQL connection settings, run migrations, fetch related data, create, read, update and delete records, handle unique constraint violations, roll back and reconnect. |
 
 Both psql checks connect to the `main` database over loopback TCP as
 `postgres` and require SCRAM-SHA-256 on both servers. The reference uses
 a private Unix socket only to create the database and install the verifier.
+
+The [SQLx 0.9.1 comparison](../verification/rust/README.md) uses one pool slot
+and the same SCRAM login on loopback without TLS on PostgreSQL 18.7 and Blood.
+It keeps the driver's UTF8, `DateStyle=ISO, MDY`, UTC and `extra_float_digits=2`
+startup settings. The local server accepts the three positive values of
+`extra_float_digits` that select PostgreSQL's shortest output mode. This check
+covers bigint and bytea, with no float queries or precision changes.
+After a duplicate key error and a failed follow-up insert, the client rolls
+back and reads back binary rows on the same physical connection and again
+after reconnecting. This covers `main`. Repeating the workflow on a fork
+and checking the parent independently remain pending.
 
 The [psql DML check](../formal/psql_dml.py) covers a single bound UPDATE
 assignment, DELETE with an equality predicate and RETURNING columns or
