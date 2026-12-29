@@ -69,11 +69,12 @@ ael.Operation(ref.component("postgres"), "execute") {
 }
 
 impl.Bind(ref.component("postgres")) {
-    owns = [impl.glob("pkg/parser/**"), impl.glob("pkg/executor/**"), impl.glob("pkg/catalog/**"), impl.glob("pkg/pgwire/**"), impl.glob("formal/sql_process.py"), impl.glob("formal/extended_process.py"), impl.glob("formal/savepoint_process.py"), impl.glob("formal/psql_dml.py"), impl.glob("formal/psql_process.py"), impl.glob("formal/catalog_joins.py"), impl.glob("formal/catalog_not_null.py"), impl.glob("formal/bytea_process.py"), impl.glob("formal/lower_bound_process.py"), impl.glob("formal/regclass_portal_process.py"), impl.glob("formal/session_process.py"), impl.glob("formal/schema_process.py"), impl.glob("formal/orm_process.py"), impl.glob("formal/sqlalchemy_process.py"), impl.glob("formal/int4_process.py"), impl.glob("formal/alembic_process.py"), impl.glob("formal/jdbc_process.py"), impl.glob("formal/field_metadata_process.py"), impl.glob("verification/rust/sqlx/**")]
+    owns = [impl.glob("pkg/parser/**"), impl.glob("pkg/executor/**"), impl.glob("pkg/catalog/**"), impl.glob("pkg/pgwire/**"), impl.glob("formal/sql_process.py"), impl.glob("formal/extended_process.py"), impl.glob("formal/savepoint_process.py"), impl.glob("formal/psql_dml.py"), impl.glob("formal/psql_process.py"), impl.glob("formal/catalog_joins.py"), impl.glob("formal/catalog_not_null.py"), impl.glob("formal/bytea_process.py"), impl.glob("formal/lower_bound_process.py"), impl.glob("formal/regclass_portal_process.py"), impl.glob("formal/session_process.py"), impl.glob("formal/schema_process.py"), impl.glob("formal/active_record_process.py"), impl.glob("formal/orm_process.py"), impl.glob("formal/sqlalchemy_process.py"), impl.glob("formal/int4_process.py"), impl.glob("formal/alembic_process.py"), impl.glob("formal/jdbc_process.py"), impl.glob("formal/field_metadata_process.py"), impl.glob("verification/rust/sqlx/**")]
 }
 
 impl.Bind(ref.invariant("sql_observations")) {
     verified_by = [
+        impl.file("formal/active_record_process.py", purpose = "Verify the real Ruby adapter, type discovery and generated non-composite system catalog against a fresh PostgreSQL 18.7 server."),
         impl.file("formal/schema_process.py", purpose = "Compare ORM namespace creation, discovery, diagnostics, isolation and durable qualified tables with PostgreSQL 18.7."),
         impl.file("formal/session_process.py", purpose = "Check the pinned Active Record settings, reported values and transaction scopes on PostgreSQL and Blood."),
         impl.file("formal/int4_process.py", purpose = "Compare typed integer DDL, DML, range predicates, conversion timing, metadata and recovery with PostgreSQL 18.7."),
@@ -245,6 +246,7 @@ ael.Flow("client_matrix") {
         "Replay the exact first Django CREATE TABLE from orm_reference in a transaction. Require an inline UNIQUE duplicate to identify authors_name_key with 23505 and roll back the table. Check repeated NULLs and preservation of both NOT NULL constraints alongside the Alembic primary and unique keys after restart.",
         "Replay Active Record startup SET and SHOW requests. Verify client_min_messages and IntervalStyle across independent connections, SET LOCAL, reset, savepoint rollback, failed transactions and reconnect. Match ParameterStatus and reject invalid values with 22023.",
         "Replay the Drizzle and Prisma CREATE SCHEMA requests. Resolve a bound namespace EXISTS probe, preserve catalog identities and qualified tables across restart, and distinguish reserved names, missing namespaces and duplicates. Keep uncommitted schemas private and roll them back with their contents. Report skipped names at NOTICE unless suppressed.",
+        "Compare the four Active Record type probes from orm_reference on a clean PostgreSQL 18.7 database and Blood. Match unordered row multiplicities, pg_type and pg_range field origins, text and binary values, regproc input functions and NULL extension. Initialize the pinned adapter twice across disconnect.",
         "With each of Drizzle, Prisma, SQLAlchemy with Alembic, Django ORM and Active Record use its PostgreSQL provider for schema migration, relation load, parameterized CRUD, uniqueness failure, rollback and reconnect.",
         "On separate, empty main databases use authenticated loopback connections for the same five native ORM programs and the independent metadata and foreign key probes from orm_reference. Report each reference and product result separately. Fail the comparison on any unsuccessful migration, application assertion or observer check.",
         "Compare actual pg_catalog and information_schema queries including namespaces, classes, attributes, types, indexes, constraints, defaults and object relationships. Normalize generated identifiers by consistent identity mapping.",
@@ -256,6 +258,7 @@ ael.Flow("client_matrix") {
 
 impl.Bind(ref.flow("client_matrix")) {
     verified_by = [
+        impl.file("formal/active_record_process.py", purpose = "Verify the real Ruby adapter, type discovery and generated non-composite system catalog against a fresh PostgreSQL 18.7 server."),
         impl.file("formal/schema_process.py", purpose = "Compare ORM namespace creation, discovery, diagnostics, isolation and durable qualified tables with PostgreSQL 18.7."),
         impl.file("formal/session_process.py", purpose = "Check the pinned Active Record settings, reported values and transaction scopes on PostgreSQL and Blood."),
         impl.file("formal/sqlalchemy_process.py", purpose = "Compare SQLAlchemy first connect, Alembic setup, Session reads and Psycopg type discovery on PostgreSQL 18.7 and the Blood release."),
