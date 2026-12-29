@@ -383,8 +383,66 @@ priv fn history_reply(mut e: transactions.Engine, mut pages: Vec<HistoryScan>, n
     reply
 }
 
+// At a fixed database version only deadline crossings can shrink the local
+// administrator's list. Recheck both before reusing an offset. No scan owns
+// copies of the names or of the potentially large JSON response.
+priv struct ListScan {
+    scope: command.Context, snapshots: bool, limit: Option<u64>, cut: u64, count: u64,
+    until: u64, offsets: Vec<(str, u64)> = [],
+}
+
+priv fn list_page(roots: Vec<branches.Root>, mut scan: ListScan, start: u64)
+    -> control.Response needs { std.sys.Random } fails { branches.Error } {
+    let out = std.json.Writer.new()
+    out.begin_object()
+    let next = control.write_listing(mut out, roots, scan.snapshots, start, scan.limit ?? std.u64.MAX, httpwire.RESPONSE_LIMIT)?
+    if next < roots.len() {
+        if next == start { return control.failure(413, "too_large", .None, "fix_request") }
+        let .Ok(token) = try page_token(mut scan.offsets, next) else {
+            return control.failure(503, "unavailable", .None, "retry")
+        }
+        out.field_str("cursor", token)
+    }
+    out.end_object()
+    .{ status: 200, body: std.json.Writer.finish(move out) }
+}
+
+priv fn list_reply(mut e: transactions.Engine, mut pages: Vec<ListScan>, now: u64, tick: u64,
+    scope: command.Context, snapshots: bool, query: str)
+    -> control.Response needs { std.sys.Fs, std.sys.Random, commit.Events } fails { branches.Error } {
+    let .Some((filters, cursor)) = history_query(query) else { return invalid_request() }
+    if filters.branch.is_some() || filters.agent.is_some() || filters.run.is_some() ||
+        filters.lower.is_some() || filters.upper.is_some() { return invalid_request() }
+    let until = tick + PAGE_TTL
+    pages.retain { page => tick < page.until }
+    if cursor is .Some(token) {
+        for i in 0..pages.len() {
+            for (key, offset) in pages[i].offsets {
+                if token != key { continue }
+                if !same_caller(pages[i].scope, scope) { return missing_resource() }
+                if pages[i].snapshots != snapshots || pages[i].limit != filters.limit { return invalid_request() }
+                if pages[i].cut != e.version()? { return gone() }
+                let roots = e.roots(now, snapshots)?
+                if pages[i].count != roots.len() { return gone() }
+                pages[i].until = until
+                return list_page(roots, mut pages[i], offset)?
+            }
+        }
+        return gone()
+    }
+    let roots = e.roots(now, snapshots)?
+    let scan = ListScan { scope: scope.clone(), snapshots, limit: filters.limit,
+        cut: e.version()?, count: roots.len(), until }
+    let reply = list_page(roots, mut scan, 0)?
+    if !scan.offsets.is_empty() {
+        if pages.len() == MAX_SCANS { let _ = pages.try_remove(0) }
+        pages.push(move scan)
+    }
+    reply
+}
+
 // Only the authenticated local database administrator can use this dispatcher.
-priv fn management(mut e: transactions.Engine, mut diffs: Vec<DiffScan>, mut history: Vec<HistoryScan>, now: u64, scope: command.Context, req: httpwire.Request)
+priv fn management(mut e: transactions.Engine, mut diffs: Vec<DiffScan>, mut history: Vec<HistoryScan>, mut lists: Vec<ListScan>, now: u64, scope: command.Context, req: httpwire.Request)
     -> control.Response needs { std.sys.Fs, std.sys.Random, std.sys.Clock, commit.Events } fails { std.sys.IoError, commit.Error, branches.Error } {
     // Even context discovery and rejected routes can be the first deadline crossing.
     e.observe(now)?
@@ -414,8 +472,9 @@ priv fn management(mut e: transactions.Engine, mut diffs: Vec<DiffScan>, mut his
         return diff_reply(mut e, mut diffs, now, std.sys.Clock.now(), scope, target[1])?
     }
     if target[0] == "/branches" || target[0] == "/snapshots" {
-        if target.len() != 1 { return invalid_request() }
-        return control.listing(mut e, now, path == "/snapshots", .None)?
+        if target.len() == 2 && target[1].is_empty() { return invalid_request() }
+        let query = if target.len() == 2 { target[1].clone() } else { "" }
+        return list_reply(mut e, mut lists, now, std.sys.Clock.now(), scope, target[0] == "/snapshots", query)?
     }
     if (try target[0].strip_prefix("/requests/")) is .Ok(segment) {
         if target.len() != 1 || segment.contains("/") { return invalid_request() }
