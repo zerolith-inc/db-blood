@@ -1,0 +1,68 @@
+namespace executor
+
+// Model PostgreSQL's 8 KiB heap, not the byte length of a Blood KV record.
+// Estimate a fresh packing of the live tuples already read by CREATE INDEX.
+@derive(Copy)
+priv struct RelationSize { pages: u64 = 0, tuples: u64 = 0, free: u64 = 0 }
+
+priv fn add_heap_tuple(mut size: RelationSize, values: [keys.Value]) fails { catalog.Error } {
+    let bitmap = 0u64
+    let data = 0u64
+    for value in values {
+        match value {
+            .Null => bitmap = (values.len + 7) / 8,
+            .Int4(_) => data = (data + 3) / 4 * 4 + 4,
+            .Bigint(_) => data = (data + 7) / 8 * 8 + 8,
+            .Text(text) => data = tuple_varlena_end(data, text.len()),
+            .Bytea(bytes) => data = tuple_varlena_end(data, bytes.len()),
+            _ => fail catalog.Error.Invalid,
+        }
+    }
+    // Aligned tuple header and body, plus a four-byte item identifier.
+    let bytes = std.num.min(8168u64, (23 + bitmap + 7) / 8 * 8 + (data + 7) / 8 * 8 + 4)
+    if bytes > size.free {
+        size.pages += 1
+        size.free = 8168
+    }
+    size.free -= bytes
+    size.tuples += 1
+}
+
+priv fn relation_size(mut e: transactions.Engine, tx: u64, schema: catalog.Table)
+    -> Option<RelationSize> fails { catalog.Error, transactions.Error, branches.Error } {
+    let key = catalog.estimate_key(object_id(mut e, tx, schema.name)?)
+    let .Some(bytes) = e.get(tx, key)? else { return .None }
+    if bytes.len() != 16 { fail catalog.Error.Corrupt }
+    let pages = std.bytes.load_u64_be(bytes, 0)
+    let tuples = std.bytes.load_u64_be(bytes, 8)
+    if pages == 0 || pages > tuples || pages > std.u32.MAX.to_u64() || tuples > pages * (8168 / 28) {
+        fail catalog.Error.Corrupt
+    }
+    .Some(.{ pages, tuples })
+}
+
+priv fn record_size(mut e: transactions.Engine, s: Session, now: u64, schema: catalog.Table,
+    definition: Vec<u8>, size: RelationSize) needs { std.sys.Fs, commit.Events }
+    fails { catalog.Error, transactions.Error, branches.Error, commit.Error, std.sys.IoError } {
+    let key = catalog.estimate_key(object_id(mut e, s.tx, schema.name)?)
+    let bytes: Vec<u8> = []
+    bytes.push_u64_be(size.pages)
+    bytes.push_u64_be(size.tuples)
+    if e.private_definition(s.tx, definition)? {
+        put(mut e, s.tx, key, .Some(bytes))?
+        return
+    }
+    // PostgreSQL updates statistics in place on an existing pg_class
+    // tuple. Publish only the derived estimate independently. Concurrent
+    // SHARE index builds must never wait on a staged table rewrite.
+    let .Live(branch) = s.target else { fail transactions.Error.Invalid }
+    let tx = e.begin_at(branch, .ReadCommitted, false, now)?
+    try {
+        e.start_at(tx, now)?
+        put(mut e, tx, key, .Some(bytes))?
+        e.end_statement(tx)?
+    } catch {
+        err => { e.abort(tx)?; fail err },
+    }
+    let _ = e.commit_tx(tx, now)?
+}

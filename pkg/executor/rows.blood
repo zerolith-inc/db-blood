@@ -9,21 +9,27 @@ priv fn column(table: catalog.Table, name: str, position: i32) -> u64 fails { Di
     fail Diagnostic { code: "42703", position }
 }
 
+// Unquoted constants keep their wider type through analysis. Assignment
+// overflow is folded at planning time, while comparison never narrows them.
+priv fn numeric_overflow(kind: keys.Kind, value: parser.Literal) -> bool {
+    if value is .WideInteger(_) { return kind is .Bigint || kind is .Int4 }
+    kind is .Int4 && value is .Integer(n) && n.to_i32().to_i64() != n
+}
+
 priv fn coerce(kind: keys.Kind, value: parser.Literal) -> keys.Value fails { Diagnostic } {
     if kind is .Bytea && (value is .Integer(_) || value is .WideInteger(_)) { fail Diagnostic { code: "42804" } }
+    if numeric_overflow(kind, value) { fail Diagnostic { code: "22003" } }
     match value {
         .Parameter(_) => fail Diagnostic { code: "42P02" },
         .Null => .Null,
-        .Integer(n) => if kind is .Bigint { .Bigint(n) } else { .Text("${n}") },
-        .WideInteger(text) => {
-            if kind is .Bigint { fail Diagnostic { code: "22003" } }
-            .Text(text.clone())
-        },
+        .Integer(n) => match kind { .Int4 => .Int4(n.to_i32()), .Bigint => .Bigint(n), _ => .Text("${n}") },
+        .WideInteger(text) => .Text(text.clone()),
         .String(text) => {
             if kind is .Bytea { return bytea_input(text)? }
             if kind is .TextC { return .Text(text.clone()) }
-            match try parser.parse_integer(text, std.i64.MIN) {
-                .Ok(n) => .Bigint(n),
+            let minimum = if kind is .Int4 { std.i32.MIN.to_i64() } else { std.i64.MIN }
+            match try parser.parse_integer(text, minimum) {
+                .Ok(n) => if kind is .Int4 { .Int4(n.to_i32()) } else { .Bigint(n) },
                 .Err(.Syntax) => fail Diagnostic { code: "22P02" },
                 .Err(.Range) => fail Diagnostic { code: "22003" },
             }
@@ -43,11 +49,18 @@ priv fn numeric_input(value: parser.Literal, position: i32) fails { Diagnostic }
 priv fn convert(kind: keys.Kind, value: parser.Literal, position: i32) -> keys.Value fails { Diagnostic } {
     match try coerce(kind, value) {
         .Ok(cell) => cell,
-        .Err(error) => fail Diagnostic { code: error.code, position: if value is .WideInteger(_) && kind is .Bigint { 0 } else { position } },
+        .Err(error) => fail Diagnostic { code: error.code, position: if numeric_overflow(kind, value) { 0 } else { position } },
     }
 }
 
 priv enum RowFilter { All, Never, Column(u64, keys.Value, parser.Operator) }
+
+// A lower bound below the column minimum must still exclude NULL.
+priv fn outside_range(pos: u64, kind: keys.Kind, negative: bool, op: parser.Operator) -> RowFilter {
+    if op is .Equal || !negative { return .Never }
+    let minimum: keys.Value = if kind is .Int4 { .Int4(std.i32.MIN) } else { .Bigint(std.i64.MIN) }
+    .Column(pos, minimum, op)
+}
 
 priv fn stored_filter(table: catalog.Table, predicate: Option<parser.Comparison>, at: parser.Locations, mut params: Parameters)
     -> RowFilter fails { Diagnostic } {
@@ -59,27 +72,35 @@ priv fn stored_filter(table: catalog.Table, predicate: Option<parser.Comparison>
         fail Diagnostic { code: "42883", position: at.comparison }
     }
     let pos = column(table, filter.column, at.filter)?
+    let kind = table.columns[pos].kind
     if filter.value is .Parameter(n) {
-        return .Column(pos, resolve_parameter(mut params, n, table.columns[pos].kind, at.operand, at.comparison)?, filter.op)
+        let value = resolve_parameter(mut params, n, kind, at.operand, at.comparison)?
+        if kind is .Int4 && value is .Bigint(number) {
+            return literal_filter(pos, kind, .Integer(number), filter.op, at)?
+        }
+        return .Column(pos, value, filter.op)
     }
-    numeric_input(filter.value, at.operand)?
-    if !(table.columns[pos].kind is .Bigint) && (filter.value is .Integer(_) || filter.value is .WideInteger(_)) {
+    literal_filter(pos, kind, filter.value, filter.op, at)?
+}
+
+priv fn literal_filter(pos: u64, kind: keys.Kind, operand: parser.Literal, op: parser.Operator, at: parser.Locations)
+    -> RowFilter fails { Diagnostic } {
+    numeric_input(operand, at.operand)?
+    if !(kind is .Bigint || kind is .Int4) && (operand is .Integer(_) || operand is .WideInteger(_)) {
         fail Diagnostic { code: "42883", position: at.comparison }
     }
-    if filter.value is .WideInteger(number) {
-        // A lower bound below int8 still excludes NULL rows.
-        if filter.op is .AtLeast && number.starts_with("-") {
-            return .Column(pos, .Bigint(std.i64.MIN), .AtLeast)
-        }
-        return .Never
+    if operand is .WideInteger(number) { return outside_range(pos, kind, number.starts_with("-"), op) }
+    if operand is .Integer(number) && numeric_overflow(kind, operand) {
+        return outside_range(pos, kind, number < 0, op)
     }
-    .Column(pos, convert(table.columns[pos].kind, filter.value, at.operand)?, filter.op)
+    .Column(pos, convert(kind, operand, at.operand)?, op)
 }
 
 priv fn matches_bound(value: keys.Value, target: keys.Value, op: parser.Operator) -> bool {
     if value is .Null || target is .Null { return false }
     if op is .Equal { return value == target }
     match (value, target) {
+        (.Int4(a), .Int4(b)) => a >= b,
         (.Bigint(a), .Bigint(b)) => a >= b,
         (.Text(a), .Text(b)) => !(a.cmp(b) is .Less),
         (.Bytea(a), .Bytea(b)) => !(a.cmp(b) is .Less),
@@ -224,6 +245,7 @@ priv fn take_rows(mut fetch: Fetch, fields: Vec<Field>) -> Output fails { Diagno
         for pos in fetch.sources {
             match values[pos] {
                 .Null => cells.push(.None),
+                .Int4(n) => cells.push(.Some("${n}")),
                 .Bigint(n) => cells.push(.Some("${n}")),
                 .Bytea(bytes) => cells.push(.Some(bytea_text(bytes))),
                 .Text(text) => cells.push(.Some(text.clone())),
