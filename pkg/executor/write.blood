@@ -83,13 +83,22 @@ priv fn resolve_values(table: catalog.Table, rows: Vec<Vec<parser.Literal>>, at:
     .Some(batch)
 }
 
-priv fn insert_rows(mut e: transactions.Engine, tx: u64, table: catalog.Table, indexes: [WriteIndex], rows: Vec<Vec<parser.Literal>>, at: parser.Locations, mut params: Parameters, mut command_started: bool) -> Output
+priv fn insert_rows(mut e: transactions.Engine, tx: u64, table: catalog.Table, indexes: [WriteIndex], rows: Vec<Vec<parser.Literal>>,
+    returning: [parser.ResultTarget], at: parser.Locations, origins: bool, mut params: Parameters,
+    mut fetch: Fetch, mut command_started: bool) -> Output
     needs { Pglz } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
-    let .Some(batch) = resolve_values(table, rows, at, mut params)? else { fail Diagnostic { code: "22003" } }
+    let values = resolve_values(table, rows, at, mut params)?
+    let projection = returning_sources(table, returning)?
+    let .Some(batch) = move values else { fail Diagnostic { code: "22003" } }
     command_started = true
+    if projection.width > std.i16.MAX.to_u64() { fail Diagnostic { code: "XX000" } }
+    let sources = move projection.sources
+    if sources.len() > 1664 { fail Diagnostic { code: "54011" } }
     let object = relation_identity(mut e, tx, table.name)?
     let .Some(id) = e.reserve_range(tx, catalog.counter(table.name)?, batch.len())? else { fail Diagnostic { code: "54000" } }
-    for values in batch {
+    let count = batch.len()
+    let data: Vec<Record> = []
+    for values in move batch {
         id += 1
         for i in 0..values.len() { check_required(table, i, values[i])? }
         check_heap_width(values)?
@@ -97,9 +106,21 @@ priv fn insert_rows(mut e: transactions.Engine, tx: u64, table: catalog.Table, i
         if locked(mut e, tx, key)?.is_some() { fail catalog.Error.Corrupt }
         e.record_row(tx, logical_record(object, table, id, .Insert, [], values)?.len())?
         e.stage(tx, .{ key, value: .Some(catalog.encode_row(table, values)?) })?
-        index_row(mut e, tx, table, indexes, .{ id, values: values.clone() }, true, .None)?
+        let record = Record { id, values: move values }
+        index_row(mut e, tx, table, indexes, record, true, .None)?
+        if !sources.is_empty() {
+            check_returning_tuple(record.values, sources)?
+            data.push(move record)
+        }
     }
-    .Command("INSERT 0 ${batch.len()}")
+    if sources.is_empty() { return .Command("INSERT 0 ${count}") }
+    // Publish no prefix on a wait or error. Resume only the output once
+    // every heap and index write has been staged successfully.
+    let oid = if origins { object.oid } else { 0u32 }
+    let fields = row_fields(table, oid, sources)
+    fetch = .{ limit: fetch.limit, formats: std.mem.replace(mut fetch.formats, []),
+        returning: move sources, data: move data }
+    take_rows(mut fetch, fields)?
 }
 
 priv fn resolve_assignment(table: catalog.Table, assignment: Option<parser.Equality>, at: parser.Locations)
