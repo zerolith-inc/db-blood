@@ -4,7 +4,6 @@ pub shareable extern service ArchiveWorker {
     fn capacity(fd: i32, mut blocks: u64, mut files: u64) -> u64 = "zdb_s3_capacity"
     fn report(fd: i32, field: i32, value: i32) = "zdb_s3_report"
     fn health(fd: i32, field: i32) -> i32 = "zdb_s3_health"
-    fn writable(fd: i32) -> i32 = "zdb_s3_writable"
     fn cancel() = "zdb_s3_cancel"
     fn isolate() -> i32 = "zdb_s3_isolate_worker"
 }
@@ -32,19 +31,63 @@ pub fn writer_health(fd: i32) -> (bool, Option<commit.SpaceLimit>)
 // Only the archive worker may publish a selector after replay.
 pub fn bootstrap_archive(database: [u8; 16]) needs { Objects }
     fails { std.sys.IoError, commit.Error } {
-    let prefix = "database-v2/${std.enc.hex_str(database)}"
-    let (keys, next) = Objects.list("$prefix/", "", 1)?
-    if !keys.is_empty() || !next.is_empty() { fail commit.Error.Unavailable }
+    let prefix = empty_prefix(database)?
     let wal = "$prefix/v2-${std.enc.hex_str(std.crypto.sha256([]))}"
     if !Objects.publish(wal, [], "")? { fail commit.Error.Unavailable }
     let (bytes, _) = Objects.selector(wal)?
     if !bytes.is_empty() { fail commit.Error.Unavailable }
 }
 
-pub layer ResidentArchive(directory: std.sync.Atomic<i32>): commit.Events needs { ArchiveWorker, Objects } {
-    fn prepare_member(fd: i32, database: [u8; 16]) fails { std.sys.IoError, commit.Error } {
-        if ArchiveWorker.writable(fd) == 0 { fail commit.Error.Invalid }
-        bootstrap_archive(database)?
+priv fn empty_prefix(database: [u8; 16]) -> str needs { Objects } fails { std.sys.IoError, commit.Error } {
+    let prefix = "database-v2/${std.enc.hex_str(database)}"
+    let (keys, next) = Objects.list("$prefix/", "", 1)?
+    if !keys.is_empty() || !next.is_empty() { fail commit.Error.Unavailable }
+    prefix
+}
+
+// One immutable object names the cluster that owns the prefix. A database
+// ID alone cannot distinguish a rebuilt cluster from the archive it left.
+priv fn cluster_claim(database: [u8; 16], cluster: [u8; 16]) -> (str, Vec<u8>) fails { commit.Error } {
+    if cluster == [0; 16] { fail commit.Error.Unavailable }
+    let data: Vec<u8> = []
+    data.push_str("ZCL1")
+    data.push_bytes(database)
+    data.push_bytes(cluster)
+    ("database-v2/${std.enc.hex_str(database)}/cluster-v1", move data)
+}
+
+// The identity is fresh, so reading it back proves this PUT succeeded even
+// if its reply was lost. A concurrent claimant leaves different bytes.
+pub fn claim_cluster(database: [u8; 16], cluster: [u8; 16]) needs { Objects }
+    fails { std.sys.IoError, commit.Error } {
+    let (key, data) = cluster_claim(database, cluster)?
+    let _ = empty_prefix(database)?
+    let _ = try { Objects.publish(key, data, "")? } catch { std.sys.IoError { .. } => false }
+    if Objects.get(key)? != data { fail commit.Error.Unavailable }
+}
+
+pub fn check_cluster(database: [u8; 16], cluster: [u8; 16]) needs { Objects }
+    fails { std.sys.IoError, commit.Error } {
+    let (key, data) = cluster_claim(database, cluster)?
+    if Objects.get(key)? != data { fail commit.Error.Unavailable }
+}
+
+pub layer ResidentArchive(directory: std.sync.Atomic<i32>): commit.Events needs { ArchiveWorker, Objects, std.sys.Stdio } {
+    fn claim_member(database: [u8; 16], cluster: [u8; 16]) fails { std.sys.IoError, commit.Error } {
+        claim_cluster(database, cluster)?
+    }
+    // A member holds a cluster identity only after its leader claimed the
+    // archive. That record admits a majority while the endpoint is down.
+    // A store that answers without this cluster's claim is the wrong one.
+    fn admit_member(database: [u8; 16], cluster: [u8; 16]) fails { std.sys.IoError, commit.Error } {
+        try { check_cluster(database, cluster)? } catch {
+            commit.Error.Unavailable | std.sys.IoError { kind: .NotFound, .. } => {
+                std.sys.Stdio.eprintln("zerolith: this cluster has no claim on the S3 archive")
+                fail commit.Error.Invalid
+            },
+            std.sys.IoError { .. } => return,
+            _ => ?,
+        }
     }
     fn writer(fd: i32) { directory.store(fd, .Release) }
     fn archive_degraded(failed: bool) {

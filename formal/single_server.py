@@ -20,6 +20,12 @@ local = runpy.run_path(str(HERE / "local_process.py"))
 s3 = runpy.run_path(str(HERE / "s3_restore.py"))
 compare = s3["compare"]
 free_port = local["free_port"]
+HISTORY = runpy.run_path(str(HERE / "client_history.py"))["History"]()
+
+
+def query(conn, sql, results, state="IDLE"):
+    with HISTORY.call("sql", session=conn.session, port=conn.info.port, sql=sql, expected=results):
+        local["query"](conn, sql, results, state)
 
 
 def model(root):
@@ -60,7 +66,7 @@ def running(data, remote, *, stderr=None, **extra_env):
             deadline = time.monotonic() + 10
             while proc.poll() is None and time.monotonic() < deadline:
                 try:
-                    conn = psycopg.connect(dsn, autocommit=True)
+                    conn = HISTORY.connect(dsn, autocommit=True)
                 except psycopg.OperationalError:
                     time.sleep(0.03)
                     continue
@@ -190,7 +196,7 @@ def descriptor_pressure(root, port, free):
     log = root / f"pressure-{free}.log"
     with log.open("wb") as out, s3["forwarding"](port, respond) as relay, \
             running(data, relay, stderr=out) as (proc, holder):
-        with psycopg.connect(holder.info.dsn, autocommit=True) as waiter:
+        with HISTORY.connect(holder.info.dsn, autocommit=True) as waiter:
             holder.execute("CREATE TABLE items(id bigint PRIMARY KEY, label text)")
             if not first.wait(3):
                 raise AssertionError("missing initial selector GET")
@@ -225,7 +231,9 @@ def descriptor_pressure(root, port, free):
                     digest = sha256((data / "db.v2/log2-0/wal.v2").read_bytes()).digest()
                     deadline = time.monotonic() + 5
                     while time.monotonic() < deadline:
-                        if selected.exists() and s3["request"](port, key)[0][108:140] == digest:
+                        # The disposable server replaces files in place. Poll its
+                        # disk so a GET never races an unfinished write.
+                        if selected.exists() and selected.read_bytes()[108:140] == digest:
                             break
                         time.sleep(0.03)
                     else:
@@ -234,7 +242,7 @@ def descriptor_pressure(root, port, free):
                 for _, resume in stops:
                     resume.set()
     with running(data, free_port()) as (_, conn):
-        local["query"](conn, local["client"]["SELECT"], [local["ITEMS"]])
+        query(conn, local["client"]["SELECT"], [local["ITEMS"]])
 
 
 def wait_for(check, failure, timeout=6):
@@ -297,7 +305,6 @@ def durable_space(root, port):
         failures += 1
         return False
 
-    query = local["query"]
     refused = [{"error": "53100"}]
     write = "INSERT INTO items VALUES (3,'saved')"
     with s3["forwarding"](port, outage) as relay:
@@ -441,6 +448,7 @@ def transfer_progress(root, port):
                 [(1,), (2,)])
         wait_for(lambda: int.from_bytes(selected.read_bytes()[28:36], "little") == 4,
                  "buffered upload did not publish", timeout=15)
+        HISTORY.position("selector", 4, database=database, token=selected.read_bytes()[-32:].hex())
         compare("one buffered WAL PUT", len(buffered), 1)
 
     stalled, release = Event(), Event()
@@ -465,12 +473,17 @@ def transfer_progress(root, port):
 def check(root, port):
     data = root / "source"
     local["configure"](root)
+    HISTORY.schedule = "bootstrap"
     bootstrap(root, port)
+    HISTORY.schedule = "transfer_progress"
     transfer_progress(root, port)
+    HISTORY.schedule = "durable_space"
     durable_space(root, port)
     for free in (3, 2, 4):
+        HISTORY.schedule = f"descriptor_pressure {free}"
         descriptor_pressure(root, port, free)
     print("Resident single_s3: retry, replay, cancellation and commits with 2–4 free descriptors.", flush=True)
+    HISTORY.schedule = "restore"
     plain = root / "local"
     with local["running"](sys.argv[1], plain, free_port()) as (_, conn):
         conn.execute("CREATE TABLE items(id bigint PRIMARY KEY, label text)")
@@ -490,7 +503,8 @@ def check(root, port):
         digest = sha256(wal.read_bytes()).digest()
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
-            if (root / "store/zdb" / key).is_file():
+            stored = root / "store/zdb" / key
+            if stored.is_file() and stored.read_bytes()[108:140] == digest:
                 record = selected()
                 if record[108:140] == digest:
                     compare("selector", record[:20], b"ZAP2" + ident[5:21])
@@ -499,6 +513,7 @@ def check(root, port):
                     token = record[-32:].hex()
                     compare("reported cut", subprocess.check_output(status, timeout=10, text=True),
                             f"selected {position} {token}\n")
+                    HISTORY.position("selector", position, database=database, token=token, wal_sha256=digest.hex())
                     return position, token
             time.sleep(0.03)
         raise AssertionError(("never published WAL", position, digest.hex()))
@@ -575,6 +590,7 @@ def check(root, port):
         path.write_bytes(original)
     compare("reported restore", subprocess.check_output(restore, timeout=10, text=True),
             f"restored {position}\n")
+    HISTORY.position("restore", position, database=database, token=token)
     reject(restore)
     compare("restored identity", (target / "identity.v2").read_bytes(), ident)
     with running(target, port) as (proc, conn):
@@ -596,6 +612,6 @@ if __name__ == "__main__":
         root = Path(directory)
         model(root)
         (root / "store/zdb").mkdir(parents=True)
-        with s3["server"](root, writable=True) as (port, _):
+        with s3["server"](root, writable=True) as (port, _), HISTORY.saved("single-server"):
             s3["conditions"](port)
             check(root, port)

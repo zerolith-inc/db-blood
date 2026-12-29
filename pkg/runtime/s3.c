@@ -64,10 +64,6 @@ int32_t zdb_s3_isolate_worker(void) {
         close_range(3, UINT_MAX, CLOSE_RANGE_UNSHARE | CLOSE_RANGE_CLOEXEC) == 0;
 }
 
-int32_t zdb_s3_writable(int32_t fd) {
-    return faccessat(fd, ".", W_OK | X_OK, AT_EACCESS) == 0;
-}
-
 // A resident process runs one SQL server. Cancel the current transfer and
 // any further requests in its job before joining the worker on shutdown.
 static atomic_bool stopping;

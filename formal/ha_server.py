@@ -2,8 +2,11 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from functools import partial
+from http.client import HTTPConnection
+import json
 from pathlib import Path
 import os
+import resource
 import runpy
 import select
 import shutil
@@ -23,6 +26,8 @@ local, s3, compare = (single[k] for k in ("local", "s3", "compare"))
 database, stop, voter = (tcp[k] for k in ("DATABASE", "stop", "voter"))
 binary = sys.argv[1]
 voter = partial(voter, executable=binary)
+HISTORY = single["HISTORY"]
+NO_CLAIM = b"no claim on the S3 archive"
 
 
 def run(root, port, stack, *, slow=False):
@@ -38,7 +43,7 @@ def run(root, port, stack, *, slow=False):
     status = [binary, "status", "--profile", "ha_s3", *args]
     selector = root / f"store/zdb/database-v2/{database}/selected-v2"
 
-    def leader(member, epoch, remote, refuse=False, recovered=None):
+    def leader(member, epoch, remote, refuse=False, recovered=None, stderr=None):
         # Rotate the verifier and race the previous operator against the current one.
         previous = (root / "pgpass").read_text().strip().rsplit(":", 1)[1]
         if not refuse:
@@ -84,7 +89,7 @@ def run(root, port, stack, *, slow=False):
             witness.send_signal(signal.SIGSTOP)
             os.waitpid(witness.pid, os.WUNTRACED)
         try:
-            proc = stack.enter_context(subprocess.Popen(command, env=local["server_env"]()))
+            proc = stack.enter_context(subprocess.Popen(command, env=local["server_env"](), stderr=stderr))
             stack.callback(stop, proc)
             deadline = time.monotonic() + 15
             arrivals = Barrier(3, timeout=3)
@@ -93,7 +98,7 @@ def run(root, port, stack, *, slow=False):
                 waiting = recovered is not None
                 while proc.poll() is None and time.monotonic() < deadline:
                     try:
-                        conn = psycopg.connect(dsn, autocommit=True, connect_timeout=2,
+                        conn = HISTORY.connect(dsn, autocommit=True, connect_timeout=2,
                                                **({"password": previous} if stale else {}))
                     except psycopg.OperationalError as err:
                         if "Connection refused" in str(err):
@@ -130,12 +135,14 @@ def run(root, port, stack, *, slow=False):
                 witness.send_signal(signal.SIGCONT)
 
     def rows(dsn, count):
-        with psycopg.connect(dsn, autocommit=True) as conn:
+        with HISTORY.connect(dsn, autocommit=True) as conn:
             single["sql_rows"](conn, count)
 
     def fenced(dsn):
         for sql in (tcp["SELECT"], "INSERT INTO items VALUES (9,'lost')"):
-            code, out, err = local["client"]["psql"](dsn, sql)
+            with HISTORY.call("sql", port=psycopg.conninfo.conninfo_to_dict(dsn)["port"], sql=sql) as event:
+                code, out, err = local["client"]["psql"](dsn, sql)
+                event.update(status=code, rows=out.decode(), diagnostic=err.decode())
             compare("no majority", (code, out, err.splitlines()[:1]), (2, b"", [b"FATAL:  57P03"]))
 
     def published(position, timeout=6):
@@ -145,6 +152,7 @@ def run(root, port, stack, *, slow=False):
         token = selector.read_bytes()[-32:].hex()
         compare("verified external point", subprocess.check_output(status, text=True, timeout=10),
                 f"profile=ha_s3 database={database} external={position} token={token}\n")
+        HISTORY.position("external", position, database=database, token=token)
         return token
 
     if slow:
@@ -152,7 +160,7 @@ def run(root, port, stack, *, slow=False):
         throttle = single["throttle"](uploads, started)
         with s3["forwarding"](port, lambda *_: True, read_body=throttle) as relay:
             proc, dsn = leader(1, 1, relay)
-            with psycopg.connect(dsn, autocommit=True) as conn:
+            with HISTORY.connect(dsn, autocommit=True) as conn:
                 conn.execute("CREATE TABLE items(id bigint PRIMARY KEY, label text)")
                 published(2)
                 conn.execute(f"INSERT INTO items VALUES (1,'{'x' * (4 * 1024 * 1024)}')")
@@ -164,8 +172,34 @@ def run(root, port, stack, *, slow=False):
                     raise AssertionError("no second slow HA WAL PUT")
                 proc.terminate()
                 compare("shutdown during active HA upload", proc.wait(timeout=1), 0)
-            voter(stack, one, 1, log, recover=True)
+        # A gateway can accept the whole body and answer much later. The
+        # idle-transfer timeout must not count that wait as a stall.
+        buffered, held = [], Event()
+
+        def answer_late(request, _reply):
+            if request.command == "PUT" and int(request.headers["Content-Length"]) >= 8 * 1024 * 1024:
+                start = time.monotonic()
+                held.set()
+                time.sleep(7)
+                buffered.append(time.monotonic() - start)
+            return True
+
+        errors = root / "buffered.log"
+        with errors.open("wb") as out, s3["forwarding"](port, answer_late) as relay:
+            proc, dsn = leader(1, 2, relay, stderr=out)
+            with HISTORY.connect(dsn, autocommit=True) as conn:
+                compare("restart after cancellation", conn.execute("SELECT id FROM items ORDER BY id").fetchall(),
+                        [(1,), (2,)])
+                if not held.wait(5):
+                    raise AssertionError("no buffered HA WAL PUT")
+                published(3)
+                published(4, timeout=15)
+                compare("one buffered HA WAL PUT", len(buffered) == 1 and buffered[0] > 5, True)
+                single["insert"](conn, 3)
+                published(5, timeout=15)
+        compare("no degraded buffered upload", b"archive degraded" in errors.read_bytes(), False)
         print("Resident ha_s3: slow WAL PUT advanced the verified external position from 2 to 3.")
+        print("Resident ha_s3: WAL PUT answered 7 seconds after its body advanced the verified position from 3 to 4.")
         return
 
     pending, resume, pause, stale_cas = Event(), Event(), Event(), Event()
@@ -184,7 +218,7 @@ def run(root, port, stack, *, slow=False):
             old_pass = root / "old-pgpass"
             shutil.copy(root / "pgpass", old_pass)
             old = psycopg.conninfo.make_conninfo(old, passfile=str(old_pass))
-            with psycopg.connect(old, autocommit=True) as conn:
+            with HISTORY.connect(old, autocommit=True) as conn:
                 conn.execute("CREATE TABLE items(id bigint PRIMARY KEY, label text)")
                 # CREATE publishes a durable shared OID reservation and the schema.
                 published(2)
@@ -218,7 +252,7 @@ def run(root, port, stack, *, slow=False):
     restarted, new = leader(2, 3, local["free_port"](), recovered=4)
     rows(new, 5)
     payload = "x" * (2 * 1024 * 1024)
-    with psycopg.connect(new, autocommit=True) as conn:
+    with HISTORY.connect(new, autocommit=True) as conn:
         for n in (6, 7):
             conn.execute(f"INSERT INTO items VALUES ({n},'{payload}')")
         compare("live read", conn.execute("SELECT id FROM items ORDER BY id").fetchall(),
@@ -226,7 +260,7 @@ def run(root, port, stack, *, slow=False):
     stop(restarted)
     # Member 1 trails the witness. It must catch up in a single election.
     caught_up, new = leader(1, 4, local["free_port"]())
-    with psycopg.connect(new, autocommit=True) as conn:
+    with HISTORY.connect(new, autocommit=True) as conn:
         expected = [(n, "saved") for n in range(1, 6)] + [(6, payload), (7, payload)]
         if conn.execute("SELECT * FROM items ORDER BY id").fetchall() != expected:
             raise AssertionError("wrong recovered multi-megabyte history")
@@ -249,6 +283,7 @@ def run(root, port, stack, *, slow=False):
     compare("no incomplete restore", list(target.iterdir()), [])
     wal.write_bytes(data)
     compare("restore", subprocess.check_output(restore, text=True, timeout=10), "restored 6\n")
+    HISTORY.position("restore", 6, database=database, token=token)
     with single["running"](target, port) as (_, conn):
         single["sql_rows"](conn, 4)
     print("Resident ha_s3: 3 members, paused PUT, fenced leader, immediate reads, restart, disk loss, restore 6.")
@@ -301,7 +336,307 @@ def live_fork(root, port, stack):
     print("Live ha_s3: fork on a TCP majority during PUT, both branches recovered after disk loss.")
 
 
-def scenario(check):
+def attempt(stack, root, member, epoch, address, remote, *, create=False, bucket="zdb", profile=True, **popen):
+    """Start a leader. Return its process and DSN, or its diagnostics if it refuses."""
+    sql_port = local["free_port"]()
+    args = [*single["endpoint"](remote)[:-1], bucket] if profile else []
+    command = [binary, "leader", "create" if create else "recover", root / str(member), database, str(member),
+               str(epoch), "3", f"127.0.0.1:{address}", "--port", str(sql_port),
+               *(["--profile", "ha_s3", *args] if profile else [])]
+    errors = root / f"leader-{sql_port}.log"
+    with errors.open("wb") as out:
+        proc = stack.enter_context(subprocess.Popen(command, env=local["server_env"](), stderr=out, **popen))
+    stack.callback(stop, proc)
+    dsn = local["client"]["local_dsn"](local["HOST"], sql_port)
+    deadline = time.monotonic() + 15
+    while proc.poll() is None and time.monotonic() < deadline:
+        try:
+            psycopg.connect(dsn).close()
+            return proc, dsn, b""
+        except psycopg.OperationalError:
+            time.sleep(0.02)
+    compare("definite leader refusal", proc.returncode, 1)
+    return proc, None, errors.read_bytes()
+
+
+def files(root):
+    return {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+
+def initialization(root, port, stack):
+    """Never serve before this cluster owns the archive, and leave nothing behind on refusal."""
+    local["configure"](root)
+    store = root / "store"
+    group = 0
+
+    def members():
+        nonlocal group
+        group += 1
+        base = root / f"group-{group}"
+        (base / "1").mkdir(mode=0o700, parents=True)
+        two, _ = voter(stack, base, 2, [])
+        three, address = voter(stack, base, 3, [])
+        return base, two, three, address
+
+    def refuse_recovery(base, two, address, remote=port, diagnostic=NO_CLAIM, **options):
+        # Member 2 never saw the rejected creation. Its refusal must also
+        # leave the voter's ballot alone.
+        stop(two)
+        before = {n: files(base / n) for n in "23"}
+        _, dsn, errors = attempt(stack, base, 2, 1, address, remote, **options)
+        compare("no service without an archive claim", (dsn, diagnostic in errors), (None, True))
+        compare("no promise without an archive claim", {n: files(base / n) for n in "23"}, before)
+
+    def refuse_creation(base, address, remote=port, **options):
+        _, dsn, _ = attempt(stack, base, 1, 1, address, remote, create=True, **options)
+        compare("creation refused with an empty directory", (dsn, list((base / "1").iterdir())), (None, []))
+
+    def create_bucket(name):
+        # The disposable server caches listings. A directory made behind its
+        # back can stay invisible to S3 clients.
+        conn = HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request("PUT", "/" + name)
+        compare("created bucket", conn.getresponse().status, 200)
+        conn.close()
+
+    # Missing bucket and offline endpoint. Create the bucket and retry.
+    base, two, _, address = members()
+    refuse_creation(base, address, local["free_port"]())
+    refuse_creation(base, address, bucket="later")
+    refuse_recovery(base, two, address, bucket="later")
+    refuse_recovery(base, two, address, local["free_port"]())
+    create_bucket("later")
+    proc, dsn, _ = attempt(stack, base, 1, 1, address, port, create=True, bucket="later")
+    compare("creation after the bucket returns", dsn is not None, True)
+    # A live leader survives an attempt to replace it using the wrong bucket.
+    _, dsn2, errors = attempt(stack, base, 2, 2, address, port)
+    compare("wrong bucket", (dsn2, NO_CLAIM in errors), (None, True))
+    with HISTORY.connect(dsn, autocommit=True) as conn:
+        conn.execute("CREATE TABLE items(id bigint PRIMARY KEY, label text)")
+        single["insert"](conn, 1)
+        single["sql_rows"](conn, 1)
+    stop(proc)
+    proc, dsn, errors = attempt(stack, base, 2, 2, address, port, bucket="later")
+    compare("promotion within the claimed bucket", (dsn is not None, errors), (True, b""))
+    with HISTORY.connect(dsn, autocommit=True) as conn:
+        single["sql_rows"](conn, 1)
+    stop(proc)
+
+    # Fill the disk after zero bytes, within the log head, block zero and the
+    # staged selector. A real partial write must roll back before any claim.
+    base, two, three, address = members()
+
+    def full(limit):
+        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))
+
+    for limit in (0, 60, 61, 99):
+        refuse_creation(base, address, preexec_fn=partial(full, limit))
+        compare(("no claim on a full disk", limit), list((store / "zdb").rglob("*")), [])
+    # The reply to the claim is lost. Its unique contents still prove ownership.
+    lost = []
+
+    def drop(request, _reply):
+        if request.command == "PUT" and not lost:
+            lost.append(request.path)
+            return False
+        return True
+
+    with s3["forwarding"](port, drop) as relay:
+        proc, dsn, _ = attempt(stack, base, 1, 1, address, relay, create=True)
+    compare("claim survived its lost reply", (dsn is not None, lost), (True, [f"/zdb/database-v2/{database}/cluster-v1"]))
+    stop(proc)
+
+    # Rebuild from empty disks with the same database ID, first against a bare
+    # claim and then against an archive that already has a recovery point.
+    for bucket in ("zdb", "archived"):
+        prefix = store / bucket / f"database-v2/{database}"
+        if bucket == "archived":
+            create_bucket(bucket)
+            base, two, three, address = members()
+            proc, dsn, _ = attempt(stack, base, 1, 1, address, port, create=True, bucket=bucket)
+            with HISTORY.connect(dsn, autocommit=True) as conn:
+                conn.execute("CREATE TABLE items(id bigint PRIMARY KEY, label text)")
+            single["wait_for"]((prefix / "selected-v2").exists, "no recovery point")
+            stop(proc)
+        stop(two)
+        stop(three)
+        shutil.rmtree(base)
+        before = files(prefix)
+        base, two, three, address = members()
+        refuse_creation(base, address, bucket=bucket)
+        refuse_recovery(base, two, address, bucket=bucket)
+        compare(("previous archive preserved", bucket), files(prefix), before)
+
+    # A majority that never had an archive cannot adopt an existing prefix.
+    base, two, three, address = members()
+    proc, dsn, _ = attempt(stack, base, 1, 1, address, port, create=True, profile=False)
+    with HISTORY.connect(dsn, autocommit=True) as conn:
+        conn.execute("CREATE TABLE items(id bigint PRIMARY KEY, label text)")
+    stop(proc)
+    stop(two)
+    _, dsn, errors = attempt(stack, base, 2, 2, address, port, bucket="archived")
+    compare("replicated history without a claim", (dsn, NO_CLAIM in errors), (None, True))
+    compare("archive preserved", files(prefix), before)
+    print("Resident ha_s3: full disk, lost claim reply, missing bucket and rebuilt cluster refused or retried cleanly.")
+
+
+class Operator:
+    """Drive management and SQL on one owner of the database through the engine API."""
+
+    def __init__(self, stack, *args):
+        self.process = stack.enter_context(subprocess.Popen(
+            [sys.argv[2], *map(str, args)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True))
+        stack.callback(stop, self.process)
+        self.now = int(time.time())
+        compare("operator", self.read(), "ready")
+
+    def read(self):
+        if not select.select([self.process.stdout], [], [], 15)[0]:
+            raise AssertionError("operator timed out")
+        return self.process.stdout.readline().rstrip("\n")
+
+    def __call__(self, op, text="", *, branch=0, principal="admin", run="first", limit=0, method="", path=""):
+        step = dict(op=op, now=self.now, branch=branch, principal=principal, run=run, limit=limit,
+                    method=method, path=path, text=text)
+        with HISTORY.call("operator", **step) as event:
+            self.process.stdin.write(json.dumps(step) + "\n")
+            self.process.stdin.flush()
+            event["reply"] = self.read()
+        return event["reply"]
+
+    def close(self):
+        self.process.stdin.write("close\n")
+        self.process.stdin.flush()
+        compare("operator exit", self.process.wait(timeout=10), 0)
+
+
+class Trace:
+    """The committed outcome of every request and row, independent of the engine's state."""
+
+    def __init__(self):
+        self.decisions, self.rows, self.guarded, self.spent = [], {0: {}}, {}, None
+
+    def decide(self, operator, status, method, path, **body):
+        text = json.dumps(body)
+        reply = operator("manage", text, method=method, path=path)
+        compare((method, path, body), int(reply.split(" ", 1)[0]), status)
+        self.decisions.append((body["request_id"], method, path, text, reply))
+        return json.loads(reply.split(" ", 1)[1])
+
+    def verify(self, operator):
+        version = operator("version")
+        for request, method, path, text, reply in self.decisions:
+            # The run label is audit data. The original decision still answers.
+            compare(("replayed request", request), operator("manage", text, method=method, path=path, run="retry"), reply)
+            compare(("recorded outcome", request), operator("outcome", request), reply)
+            changed = json.dumps(dict(request_id=request, name="changed", branch_id=0))
+            conflict = operator("manage", changed, method="POST", path="/snapshots")
+            compare(("changed payload", request), (conflict[:4], json.loads(conflict[4:])["retry"]), ("409 ", "new_request_id"))
+        roots = json.loads(operator("branches"))["branches"]
+        compare("branches and protection", {r["id"]: (r["name"], r["protected"]) for r in roots}, self.guarded)
+        compare("spent allowance", operator("spent", principal="agent", limit=2), self.spent)
+        compare("no second allowance", operator("work", "UPDATE items SET label='over' WHERE id=2", principal="agent", limit=2),
+                "error 53400")
+        for branch, rows in self.rows.items():
+            full = [[str(n), label] for n, label in sorted(rows.items())]
+            compare(("heap", branch), json.loads(operator("heap", "SELECT id,label FROM items ORDER BY id", branch=branch)), full)
+            for label in ("a", "b", "c", "d", "over"):
+                sql = f"SELECT id,label FROM items WHERE label='{label}' ORDER BY id"
+                expected = [row for row in full if row[1] == label]
+                for access, name in (("heap", ""), ("index", "items_label")):
+                    compare((access, branch, label), json.loads(operator(access, sql, branch=branch, path=name)), expected)
+        compare("replays committed nothing", operator("version"), version)
+
+    def verify_sql(self, dsn):
+        rows = sorted(self.rows[0].items())
+        with HISTORY.connect(dsn, autocommit=True) as conn:
+            compare("server heap", conn.execute("SELECT id,label FROM items ORDER BY id").fetchall(), rows)
+            for label in ("a", "b", "c", "d", "over"):
+                compare(("server index", label), conn.execute(
+                    f"SELECT id,label FROM items WHERE label='{label}' ORDER BY id").fetchall(),
+                    [row for row in rows if row[1] == label])
+
+
+def committed_state(root, port, stack):
+    """Carry authority, request outcomes and indexes through promotion and disk loss."""
+    local["configure"](root)
+    (root / "1").mkdir(mode=0o700)
+    two, _ = voter(stack, root, 2, [])
+    three, address = voter(stack, root, 3, [])
+    trace = Trace()
+
+    def operate(role, directory):
+        return Operator(stack, directory, "operate-local" if role == "local" else "operate", role, port, f"127.0.0.1:{address}")
+
+    first = operate("1", root / "1")
+    compare("seed", json.loads(first("sql", "CREATE TABLE items(id bigint PRIMARY KEY, label text);"
+            "CREATE INDEX items_label ON items(label); INSERT INTO items VALUES (1,'a'),(2,'b'),(3,'a'),(4,NULL)")),
+            ["CREATE TABLE", "CREATE INDEX", "INSERT 0 4"])
+    trace.rows[0] = {1: "a", 2: "b", 3: "a", 4: None}
+    trial = trace.decide(first, 201, "POST", "/branches", request_id="fork", name="trial", source_branch_id=0)["id"]
+    trace.decide(first, 409, "POST", "/branches", request_id="taken", name="trial", source_branch_id=0)
+    trace.decide(first, 200, "PATCH", f"/branches/{trial}", request_id="guard", protected=True)
+    trace.decide(first, 409, "DELETE", f"/branches/{trial}", request_id="guarded-drop")
+    for sql, tag in (("UPDATE items SET label='b' WHERE id=1", "UPDATE 1"), ("DELETE FROM items WHERE id=3", "DELETE 1")):
+        compare("charged work", json.loads(first("work", sql, branch=trial, principal="agent", limit=2)), [tag])
+    trace.rows[trial] = {1: "b", 2: "b", 4: None}
+    trace.guarded = {0: ("main", True), trial: ("trial", True)}
+    trace.spent = first("spent", principal="agent", limit=2)
+    compare("charged rows", trace.spent.split()[0], "2")
+    compare("update main", json.loads(first("sql", "UPDATE items SET label='c' WHERE id=2")), ["UPDATE 1"])
+    trace.rows[0][2] = "c"
+    trace.verify(first)
+    # Everything above is acknowledged by members 1 and 3 but not archived.
+    stop(first.process)
+    stop(two)
+    leader, dsn, _ = attempt(stack, root, 2, 2, address, port)
+    trace.verify_sql(dsn)
+    with HISTORY.connect(dsn, autocommit=True) as conn:
+        conn.execute("INSERT INTO items VALUES (5,'a')")
+        conn.execute("UPDATE items SET label='d' WHERE id=1")
+    trace.rows[0].update({5: "a", 1: "d"})
+    trace.verify_sql(dsn)
+    stop(leader)
+
+    promoted = operate("3", root / "2")
+    trace.verify(promoted)
+    trace.decide(promoted, 409, "DELETE", f"/branches/{trial}", request_id="drop-after-promotion")
+    trace.decide(promoted, 200, "PATCH", f"/branches/{trial}", request_id="open", protected=False)
+    trace.decide(promoted, 200, "DELETE", f"/branches/{trial}", request_id="retire")
+    again = trace.decide(promoted, 201, "POST", "/branches", request_id="reuse", name="trial", source_branch_id=0)["id"]
+    compare("fresh identity", again > trial, True)
+    del trace.rows[trial]
+    trace.rows[again] = dict(trace.rows[0])
+    trace.guarded = {0: ("main", True), again: ("trial", False)}
+    trace.verify(promoted)
+    position = int(promoted("publish").removeprefix("published "))
+    promoted.close()
+    stop(three)
+    for n in "123":
+        shutil.rmtree(root / n)
+
+    args = [*single["endpoint"](port), "--database-id", database]
+    status = subprocess.check_output([binary, "status", "--profile", "ha_s3", *args], text=True, timeout=10)
+    token = status.split("token=")[1].strip()
+    compare("verified external point", status, f"profile=ha_s3 database={database} external={position} token={token}\n")
+    HISTORY.position("external", position, database=database, token=token)
+    target = root / "restored"
+    target.mkdir(mode=0o700)
+    compare("restored state", subprocess.check_output(
+        [binary, "restore", *args, "--data-dir", target, "--token", token], text=True, timeout=10), f"restored {position}\n")
+    HISTORY.position("restore", position, database=database, token=token)
+    with single["running"](target, port) as (_, conn):
+        trace.verify_sql(conn.info.dsn)
+    restored = operate("local", target / "db.v2")
+    trace.verify(restored)
+    restored.close()
+    print(f"Resident ha_s3: {len(trace.decisions)} request outcomes, protection, spent work and index lookups "
+          "matched the committed trace after promotion and disk loss.")
+
+
+def scenario(name, check):
+    HISTORY.schedule = name
     with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
         root = Path(tmp)
         (root / "store/zdb").mkdir(parents=True)
@@ -310,6 +645,9 @@ def scenario(check):
 
 
 if __name__ == "__main__":
-    scenario(run)
-    scenario(partial(run, slow=True))
-    scenario(live_fork)
+    with HISTORY.saved("ha-server"):
+        scenario("failover", run)
+        scenario("slow upload", partial(run, slow=True))
+        scenario("live fork", live_fork)
+        scenario("initialization", initialization)
+        scenario("committed state", committed_state)

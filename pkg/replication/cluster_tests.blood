@@ -1,0 +1,100 @@
+namespace replication
+
+// Inspect the directory at the external claim and then decide its outcome.
+priv layer ClaimCheck(path: str, accept: bool): commit.Events needs { std.sys.Fs } {
+    fn reached(_stage: str) {}
+    fn claim_member(database: [u8; 16], cluster: [u8; 16]) fails { std.sys.IoError, commit.Error } {
+        if database != [2; 16] || cluster != [7; 16] || std.sys.Fs.exists("$path/current.v3")? { fail commit.Error.Corrupt }
+        // Both logs, block zero and the staged selector already occupy space.
+        if std.sys.Fs.list(path)?.len() != 4 || std.sys.Fs.lstat("$path/run2-1-0")?.len != 62 { fail commit.Error.Corrupt }
+        if !accept { fail commit.Error.Unavailable }
+    }
+}
+
+priv fn claimed(path: str, id: u8, cluster: [u8; 16]) -> Replica
+    needs { std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error } {
+    Replica.open(path, .Create, .{ bytes: [2; 16] }, id, cluster)?
+}
+
+@tag("live")
+test "a refused archive claim leaves the member directory empty for a retry" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        for accept in [false, true] {
+            provide { ClaimCheck(tmp.path(), accept) } {
+                let created = try {
+                    let node = claimed(tmp.path(), 1, [7; 16])?
+                    Replica.close(move node)
+                    true
+                } catch { commit.Error.Unavailable => false, _ => ? }
+                assert created == accept
+                assert std.sys.Fs.exists(tmp.join("current.v3")?)? == accept
+                if !accept { assert std.sys.Fs.list(tmp.path())?.is_empty() }
+            }
+        }
+        provide { commit.Silent } {
+            let node = member(tmp.path(), .Recover, 1)?
+            defer Replica.close(move node)
+            assert node.cluster() == [7; 16]
+        }
+    }
+}
+
+@tag("live")
+test "an election binds an empty member to one cluster across restart" {
+    provide { std.sys.Host, commit.Silent } {
+        let a = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move a)
+        let b = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move b)
+        {
+            let one = claimed(a.path(), 1, [7; 16])?
+            defer Replica.close(move one)
+            let three = member(b.path(), .Create, 3)?
+            defer Replica.close(move three)
+            assert three.cluster() == [0; 16]
+            one.promise(1, 1)?
+            // The bare ballot omits the leader's identity.
+            three.promise(1, 1)?
+            assert (try one.adopt(three.vote("")?)) is .Err(commit.Error.Unavailable)
+            assert (try three.promise(1, 1, .Some([7; 16]))) is .Err(commit.Error.Unavailable)
+            one.promise(2, 1)?
+            three.promise(2, 1, .Some([7; 16]))?
+            one.adopt(three.vote("")?)?
+            three.follow(one)?
+        }
+        let three = member(b.path(), .Recover, 3)?
+        defer Replica.close(move three)
+        assert three.cluster() == [7; 16]
+        let before = std.sys.Fs.read(b.join("current.v3")?)?
+        for other in [[8u8; 16], [0u8; 16]] {
+            assert (try three.promise(3, 2, .Some(other))) is .Err(commit.Error.Unavailable)
+        }
+        assert std.sys.Fs.read(b.join("current.v3")?)? == before
+        three.promise(3, 2, .Some([7; 16]))?
+    }
+}
+
+@tag("live")
+test "history accepted without a cluster cannot join one later" {
+    provide { std.sys.Host, commit.Silent } {
+        let a = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move a)
+        let b = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move b)
+        let one = member(a.path(), .Create, 1)?
+        defer Replica.close(move one)
+        let three = member(b.path(), .Create, 3)?
+        defer Replica.close(move three)
+        start_pair(mut one, mut three)?
+        assert (try three.promise(2, 2, .Some([7; 16]))) is .Err(commit.Error.Unavailable)
+        // The journal enforces the same rule on a raw rotation.
+        let refused = try {
+            three.journal.rotate(image(three.database, 3, .{ epoch: 2, leader: 2 }, 1, [], [7; 16]))?
+            false
+        } catch { commit.Error.Invalid => true, _ => ? }
+        assert refused
+        three.promise(2, 2)?
+    }
+}

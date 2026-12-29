@@ -109,7 +109,7 @@ priv struct Owner {
 
 priv fn Owner.accepts(owner: Owner, blocks: Vec<Vec<u8>>) -> bool {
     if owner.member.is_some() {
-        if blocks.is_empty() || blocks[0].len() != 46 { return false }
+        if blocks.is_empty() || blocks[0].len() != MEMBER_META { return false }
         let meta = blocks[0].view_of()
         return std.bytes.load_u64_le(meta, 0) == 0 && matches_zero(owner, meta)
     }
@@ -157,7 +157,11 @@ priv fn Journal.open_owned(dir: str, mode: Mode, owner: Owner,
         if genesis.is_empty() {
             publish_manifest(journal.manifest, journal.root, owner.database)?
         } else {
-            journal.install(genesis, true)?
+            try { journal.install(genesis, true)? } catch {
+                // The selector may exist, or the process is stopping.
+                Error.Unknown => fail Error.Unknown,
+                err => { discard_creation(journal.root); fail err },
+            }
             journal.initial_member = move initial
         }
     }
@@ -165,6 +169,21 @@ priv fn Journal.open_owned(dir: str, mode: Mode, owner: Owner,
         journal.phase = .Some(phase(state, owner.member ?? fail Error.Invalid))
     }
     move journal
+}
+
+// A definite refusal leaves an empty directory for the next attempt. The
+// caller found it empty and still holds its lock. Keep foreign names.
+priv fn discard_creation(root: str) needs { std.sys.Fs } {
+    try {
+        if std.sys.Fs.exists("$root/current.v3")? { return }
+        for entry in std.sys.Fs.list(root)? {
+            let path = "$root/${entry.name}"
+            if entry.kind == .Dir && (entry.name == "log2-0" || entry.name == "log2-1") { std.sys.Fs.remove_tree(path)? }
+            else if entry.kind == .File && (entry.name.starts_with("run2-1-") ||
+                types.durable_target(entry.name, true) == .Some("current.v3")) { std.sys.Fs.remove(path)? }
+        }
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root))?
+    } catch { std.sys.IoError { .. } => return }
 }
 
 priv fn Journal.acquire(dir: str, mode: Mode, owner: Owner, configured: Option<DataRoot>,
@@ -180,10 +199,12 @@ priv fn Journal.acquire(dir: str, mode: Mode, owner: Owner, configured: Option<D
     let caller = if configured is .Some(host) { "${host.path}/db.v2" } else { dir.clone() }
     let locked = check_binding(caller, lock)?
     let initial_blocks: Vec<Vec<u8>> = []
+    let creating = false
+    errdefer { if creating { discard_creation(root) } }
     let manifest = if mode == .Create {
         let names = std.sys.Fs.list_lossless(root)?
         if !names.entries.is_empty() || !names.invalid.is_empty() { fail Error.Invalid }
-        if owner.member.is_some() { Events.prepare_member(lock.borrow().raw_fd(), database.bytes)? }
+        creating = owner.member.is_some()
         std.sys.Fs.create_dir("$root/log2-0")?
         Manifest { generation: 0, runs: [] }
     } else {
@@ -474,10 +495,24 @@ priv fn Journal.install(mut journal: Journal, input: Vec<Vec<u8>>, first: bool, 
         .Some(proof)
     } else { .None }
     std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root))?
+    try { Events.reached("sealed")? } catch { std.sys.IoError { .. } => fail Error.Unknown }
+    if first {
+        // Finish every allocation before claiming the archive. Only the
+        // rename below remains, so a full disk cannot strand the claim.
+        check_switch(journal, journal.manifest, next, fresh, digest, prior, cut, true)?
+        let staged = stage_selector(next, root, scope.database)?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root))?
+        Events.claim_member(scope.database.bytes, member_image(blocks)?.cluster)?
+        try {
+            std.sys.Fs.rename(staged, "$root/current.v3")?
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root))?
+        } catch { std.sys.IoError { .. } => fail Error.Unknown }
+    }
     try {
-        Events.reached("sealed")?
-        check_switch(journal, journal.manifest, next, fresh, digest, prior, cut, first)?
-        publish_manifest(next, root, scope.database)?
+        if !first {
+            check_switch(journal, journal.manifest, next, fresh, digest, prior, cut)?
+            publish_manifest(next, root, scope.database)?
+        }
         Events.reached("switched")?
         check_switch(journal, next, next, fresh, digest, prior, cut)?
         collect(root, next)?

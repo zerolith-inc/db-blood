@@ -71,7 +71,7 @@ ael.Component("storage_reference") {
 
 impl.Bind(ref.component("storage_reference")) {
     owns = [impl.glob("formal/records.py"), impl.glob("formal/branch_oracle.py"), impl.glob("formal/branch_process.py"), impl.glob("formal/branch_stateful.py"), impl.glob("formal/histories.py"), impl.glob("formal/replay.py"),
-        impl.glob("formal/restore_status.py"), impl.glob("formal/single_server.py"), impl.glob("formal/ha_server.py"), impl.glob("formal/durable_space.c"), impl.glob("formal/SingleServer.tla"),
+        impl.glob("formal/restore_status.py"), impl.glob("formal/single_server.py"), impl.glob("formal/ha_server.py"), impl.glob("formal/client_history.py"), impl.glob("formal/durable_space.c"), impl.glob("formal/SingleServer.tla"),
         impl.glob("formal/archive_gc.py"), impl.glob("formal/archive_restore.py"), impl.glob("formal/publication_guard.py"), impl.glob("formal/s3_restore.py"), impl.glob("formal/retained_index.py")]
 }
 

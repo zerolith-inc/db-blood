@@ -141,7 +141,7 @@ impl.Bind(ref.invariant("request_identity")) {
         impl.file("formal/RequestRecovery.cfg", purpose = "Require the original effect, response identity and durable acceptance or rejection."),
         impl.file("formal/AuthorityRetry.tla", purpose = "Use the original immutable ID and recorded decision exactly once.")
     ]
-    unverified = [impl.Gap { reason = "Replay concurrent management requests and lost responses through real recovery and failover." }]
+    unverified = [impl.Gap { reason = "Sequential management requests replay across HA promotion and S3 restore through the engine API. Replay concurrent requests and lost responses, and include access grants once the product persists them." }]
 }
 
 ael.Interface("cli") {

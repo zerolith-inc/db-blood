@@ -231,7 +231,9 @@ priv fn replicated_fork(args: Vec<str>)
     let database: types.DatabaseId = .{ bytes: [2; 16] }
     let .Ok(address) = try std.sys.SocketAddr.parse(args[4]) else { fail commit.Error.Invalid }
     let peer = replication.Peer.tcp(address, 3)?
-    let node = replication.Replica.open(args[0], .Create, database, 1)?
+    let cluster: [u8; 16] = [9; 16]
+    runtime.claim_cluster(database.bytes, cluster)?
+    let node = replication.Replica.open(args[0], .Create, database, 1, cluster)?
     let db = branches.Database.remote(move node, peer, 1)?
     let engine = {
         errdefer branches.Database.close(move db)
@@ -259,6 +261,117 @@ priv fn replicated_fork(args: Vec<str>)
     host.publish_replica(database, next)?
 }
 
+// One operation from the driver's trace. The driver owns every expected
+// result and replays the same requests after promotion and restore.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Step {
+    op: str, now: u64, branch: u64, principal: str, run: str, limit: u64,
+    method: str, path: str, text: str,
+}
+
+priv fn failure_code(reply: executor.Reply) -> Option<str> {
+    for item in reply.results { if item is .Failure(detail) { return .Some(detail.code.clone()) } }
+    .None
+}
+
+// Return tags, or the rows of a single SELECT from the requested path.
+priv fn sql_reply(reply: executor.Reply) -> str fails { commit.Error } {
+    if failure_code(reply) is .Some(code) { return "error $code" }
+    let tags: Vec<str> = []
+    for item in reply.results {
+        match item {
+            .Command(tag) => tags.push(tag.clone()),
+            .Rows { rows, .. } if reply.results.len() == 1 => return std.json.encode(rows),
+            _ => fail commit.Error.Invalid,
+        }
+    }
+    std.json.encode(tags)
+}
+
+priv fn perform(mut e: transactions.Engine, step: Step, replicated: bool) -> str
+    needs { std.sys.Fs, commit.Events, runtime.Objects, parser.PgQuery, executor.Pglz }
+    fails { std.sys.IoError, commit.Error, branches.Error, transactions.Error } {
+    let actor = branches.Actor { principal: step.principal.clone(), run: .Some(step.run.clone()) }
+    match step.op {
+        "manage" => {
+            let reply = control.submit(mut e, step.now, actor, step.method, step.path, step.text)?
+            "${reply.status} ${reply.body}"
+        },
+        "outcome" => {
+            let reply = control.outcome(mut e, step.now, step.principal, step.text)?
+            "${reply.status} ${reply.body}"
+        },
+        "branches" => control.listing(mut e, step.now, false, .None)?.body,
+        "version" => {
+            // A replicated position needs a fresh majority decision.
+            if !replicated { return "${e.version()?}" }
+            let .Some(cut) = e.replica_archive(.None)? else { fail commit.Error.Invalid }
+            let (position, _) = cut.cursor()
+            "$position"
+        },
+        // The administrator's allowance is configuration. Only the amount
+        // already spent by the principal comes from the committed history.
+        "work" | "spent" => {
+            let work = e.set_work_budget(step.principal, .{ rows: .Some(step.limit) })?
+            if step.op == "spent" {
+                let spent = e.work_usage(work)?.spent
+                return "${spent.rows} ${spent.write_bytes}"
+            }
+            let session = executor.Session.for_work(step.branch, work)
+            sql_reply(session.query(mut e, step.now, step.text)?)?
+        },
+        "sql" => {
+            let session = executor.Session.new(step.branch)
+            sql_reply(session.query(mut e, step.now, step.text)?)?
+        },
+        "heap" | "index" => {
+            let session = executor.Session.new(step.branch)
+            let path: executor.Path = if step.op == "heap" { .Heap } else { .Index(step.path.clone()) }
+            let reply = session.execute(mut e, step.now, step.text, path)?
+            // Reject a fallback to the other access path.
+            if reply.results.len() == 1 && reply.results[0] is .Rows { path: used, .. } && used != path { fail commit.Error.Invalid }
+            sql_reply(reply)?
+        },
+        "publish" if replicated => {
+            let .Some(cut) = e.replica_archive(.None)? else { fail commit.Error.Invalid }
+            host.publish_replica(.{ bytes: [2; 16] }, cut)?
+            let (position, _) = cut.cursor()
+            "published $position"
+        },
+        _ => fail commit.Error.Invalid,
+    }
+}
+
+// Reopen the same history as a founding leader, a promoted member or the
+// restored single writer. Management has no network listener yet.
+priv fn operate(args: Vec<str>)
+    needs { std.sys.Fs, std.sys.Random, commit.Events, runtime.Objects, parser.PgQuery, executor.Pglz }
+    fails { std.sys.IoError, branches.Error, commit.Error, transactions.Error } {
+    let database: types.DatabaseId = .{ bytes: [2; 16] }
+    let replicated = args[1] != "operate-local"
+    let db = if !replicated { branches.Database.open(args[0], .Recover, database)? } else {
+        let .Ok(address) = try std.sys.SocketAddr.parse(args[4]) else { fail commit.Error.Invalid }
+        let first = args[2] == "1"
+        let member: u8 = if first { 1 } else { 2 }
+        let epoch: Option<u64> = try std.num.parse_u64(args[2])
+        let cluster: [u8; 16] = [0; 16]
+        if first { cluster = [9; 16]; runtime.claim_cluster(database.bytes, cluster)? }
+        let node = replication.Replica.open(args[0], if first { .Create } else { .Recover }, database, member, cluster)?
+        branches.Database.remote(move node, replication.Peer.tcp(address, 3)?, epoch ?? fail commit.Error.Invalid)?
+    }
+    let engine = transactions.Engine.new(move db)
+    defer transactions.Engine.close(move engine)
+    let pipe = replication.Peer.new(0, 1)?
+    pipe.send("ready")?
+    loop {
+        let line = pipe.receive(.Invalid)?
+        if line == "close" { return }
+        let .Ok(step) = try std.json.decode<Step>(line) else { fail commit.Error.Invalid }
+        pipe.send(perform(mut engine, step, replicated)?)?
+    }
+}
+
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random,
     std.sys.Clock, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     let args = std.os.args()
@@ -279,6 +392,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Rand
                 let port = std.num.parse_u64(args[3])?
                 provide { runtime.Curl, runtime.LoopbackS3(port, "zdb", 67108864), commit.Silent, replication.Tcp, std.tasks.PoolTasks } {
                     replicated_fork(args)?
+                }
+            } else if args.len() == 5 && (args[1] == "operate" || args[1] == "operate-local") {
+                let port = std.num.parse_u64(args[3])?
+                provide { runtime.Curl, runtime.LoopbackS3(port, "zdb", 67108864), commit.Silent, replication.Tcp, parser.PgQuery, executor.Pglz } {
+                    operate(args)?
                 }
             } else if args.len() == 5 && args[1] == "closed-live" {
                 let port = std.num.parse_u64(args[3])?

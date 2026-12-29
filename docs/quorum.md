@@ -133,7 +133,7 @@ The [replication package](../pkg/replication/quorum.blood) uses the same selecti
 1. `promise` persists the epoch and candidate together. It refuses older epochs and a different candidate in the same epoch. A promise leaves the accepted epoch unchanged.
 2. The candidate checks promises from itself and one other member. `recover` selects the log with the [newer accepted epoch](../formal/ReplicatedPrefix.lean). For equal epochs, one log must be a prefix of the other and the longer one wins. The candidate saves its selection first and keeps it on retry in that epoch. A returning member promises the new epoch before calling `follow`.
 3. `propose` adds an unpublished entry on one member. In the same accepted epoch, `follow` appends missing entries. In an older epoch it replaces even an equal-length divergent history. Before recording the publication position, `publish` requires matching epochs and complete histories on two members. For both `fresh` and `publish`, the leader must contain the voter's entire accepted log as a prefix. For `fresh`, the voter must cover at least the published position. A tentative proposal on the leader alone or on both members still allows reading the previous publication.
-4. The [disk format](../pkg/replication/disk.blood) stores ballot metadata in the first block of a generation and numbered events in subsequent blocks. `ZRP3` binds the database and member IDs. Earlier formats are rejected. Empty WAL records mark publication. The leader syncs one before requesting publication of a new tail and another after confirming the result. The peer syncs one at decision time. Events form one ordered stream of nonempty database journal payloads bounded by `commit.MAX_ENTRY_SIZE`. The implementation holds the history in memory and compares the full prefix on publication.
+4. The [disk format](../pkg/replication/disk.blood) stores ballot metadata in the first block of a generation and numbered events in subsequent blocks. `ZRP4` binds the database, member and cluster IDs. The cluster ID is zero without an S3 archive. Earlier formats are rejected. Empty WAL records mark publication. The leader syncs one before requesting publication of a new tail and another after confirming the result. The peer syncs one at decision time. Events form one ordered stream of nonempty database journal payloads bounded by `commit.MAX_ENTRY_SIZE`. The implementation holds the history in memory and compares the full prefix on publication.
 
 ```sh
 nix develop -c lean -DwarningAsError=true formal/ReplicatedPrefix.lean
@@ -311,19 +311,37 @@ zerolith leader recover /var/lib/zerolith/wal2 "$DATABASE_ID" 2 2 3 10.0.0.3:743
   --profile ha_s3 --s3-port 9000 --bucket zdb
 ```
 
-Creation locks an existing empty, writable member directory. While holding
-that lock, it checks the bucket and prefix, claims the empty WAL object
-and verifies it before writing any member files. If the directory is
-missing, create it and retry. If the bucket is unreachable, restore access
-and retry `create` with the directory still empty. An occupied prefix is
-refused. Never delete an existing archive to make room for a new cluster.
-If the first PUT succeeded but its reply was lost, inspect the prefix
-before retrying. An unselected object still occupies the prefix.
+Creation locks an existing empty member directory, then writes and syncs
+every initial file. Only then does it claim the empty prefix with a
+`cluster-v1` object containing the database ID and a new random cluster
+identity. After reading that object back it publishes the member's first
+selector. If the disk fills or the claim is refused, creation removes its
+own files. Fix the cause and retry `create` on the same directory. An
+occupied prefix is refused. Never delete an existing archive to make room
+for a new cluster. If creation dies after the claim, or cannot read back a
+claim that did arrive, the object still occupies the prefix. Inspect it
+before retrying with another database ID.
 
-Use `recover` only for an initialized member. On restart the leader
-recovers from a majority even while the endpoint is offline. Each
-archive job captures the published application entries under a fresh vote.
-The worker encodes them into the same generation-zero journal on every
+The election stores the cluster identity on both members with their
+ballots. A member keeps the first identity it joins and must join before
+it accepts any history. `recover --profile ha_s3` checks the identity
+recorded by the pair before either member promises, so a refusal leaves
+the current leader in place.
+
+| Identity on the pair | S3 | `recover` |
+| --- | --- | --- |
+| None, including after a refused `create` | Any | Refuse |
+| Recorded | Claim matches | Continue |
+| Recorded | Missing bucket, missing claim or another cluster's claim | Refuse |
+| Recorded | Endpoint offline | Continue and archive later |
+
+The last case keeps an S3 outage from blocking failover. A recorded
+identity proves that creation claimed the archive. Every later upload
+checks the claim again before writing. A replicated group created without
+`ha_s3` has no identity and cannot adopt an archive.
+
+Each archive job captures the published application entries under a fresh
+vote. The worker encodes them into the same generation-zero journal on every
 leader, omitting ballots and publication markers. It checks the selected
 prefix byte for byte, replays the uploaded dependencies and conditionally
 replaces the selector. A delayed PUT from a previous leader can lose that
@@ -355,5 +373,10 @@ directory. Promotion remains operator-directed. The [HA process test](../formal/
 uses three independent directories and processes, a disposable S3 server,
 and real PostgreSQL clients on one Linux host. It covers a rejected stale
 selector switch, authentication after rotation, loss of all member disks,
-and a concurrent fork on a live majority. It does not simulate loss of
-power or an independently hosted network.
+and a concurrent fork on a live majority. It also delays an upload reply
+by seven seconds, fills the disk during creation and rebuilds a cluster
+over an existing archive. Another schedule replays management requests and
+compares forced index and heap reads after promotion and after S3 restore.
+Client calls and verified positions stay in `target/evidence/ha-server.json`.
+The test does not cover access grants, which the product does not store
+yet, loss of power or an independently hosted network.
