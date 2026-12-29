@@ -37,7 +37,7 @@ def test_docs_patch_forces_full():
 
 
 def test_blood_only_skips_models_independent_and_rust():
-    res = plan("pull_request", ["pkg/executor/sql.blood", "main.blood"])
+    res = plan("pull_request", ["pkg/executor/sql.blood", "pkg/runtime/s3.c", "main.blood"])
     assert res["full"] is False
     assert res["mode"] == "incremental"
     assert res["groups"] == [
@@ -63,41 +63,23 @@ def test_rust_only():
     assert res["run_evidence_in_verify"] is True
 
 
-def test_models_only():
-    res = plan("pull_request", ["formal/Quorum.tla", "formal/KeyOrder.lean"])
+def test_blood_plus_rust_combines_groups():
+    res = plan("pull_request", ["main.blood", "verification/rust/Cargo.toml"])
     assert res["full"] is False
     assert res["mode"] == "incremental"
-    assert res["groups"] == ["models"]
-    assert res["run_rust"] is False
-    assert res["run_evidence_in_verify"] is True
-
-
-def test_apalache_tla_runs_models_and_independent():
-    for path in ("formal/Visibility.tla", "formal/Visibility.cfg", "formal/register.py"):
-        res = plan("pull_request", [path])
-        assert res["full"] is False, path
-        assert res["groups"] == ["models", "independent"], path
-        assert res["run_rust"] is False, path
-        assert res["run_evidence_in_verify"] is True, path
-
-
-def test_visibility_vector_includes_rust():
-    res = plan("pull_request", ["formal/vectors/visibility.tsv"])
-    assert res["full"] is False
-    assert res["groups"] == ["engine-blood", "engine-postgres", "models"]
+    assert res["groups"] == [
+        "engine-blood",
+        "engine-postgres",
+        "stress-guard",
+        "stress-asan",
+        "stress-tsan",
+        "stress-ubsan",
+    ]
     assert res["run_rust"] is True
     assert res["run_evidence_in_verify"] is False
 
 
-def test_postgres_only():
-    res = plan("pull_request", ["tools/postgres"])
-    assert res["full"] is False
-    assert res["groups"] == ["engine-postgres"]
-    assert res["run_rust"] is False
-    assert res["run_evidence_in_verify"] is True
-
-
-def test_unknown_or_infra_paths_fail_closed():
+def test_formal_tools_infra_and_unknown_paths_fail_closed():
     for path in (
         "flake.nix",
         "flake.lock",
@@ -106,12 +88,21 @@ def test_unknown_or_infra_paths_fail_closed():
         "verification/rust/verus.nix",
         "verification/rust/tools/verify",
         "formal/check.sh",
-        ".ael/phase1.k",
-        ".github/workflows/verify.yml",
+        "formal/Visibility.tla",
+        "formal/Visibility.cfg",
+        "formal/NewModel.tla",
+        "formal/postgres/queries.py",
+        "formal/vectors/visibility.tsv",
+        "tools/postgres",
+        "tools/apalache",
         "tools/verify",
         "tools/readiness",
         "tools/evidence",
+        ".ael/phase1.k",
+        ".github/workflows/verify.yml",
+        " README.md",
         "unknown/new_file.txt",
+        "<non-utf8-path>",
     ):
         res = plan("pull_request", [path])
         assert res["full"] is True, path

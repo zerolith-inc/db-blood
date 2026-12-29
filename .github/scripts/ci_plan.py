@@ -3,7 +3,6 @@
 import argparse
 import json
 import subprocess
-import sys
 from pathlib import PurePosixPath
 
 ALL_GROUPS = (
@@ -19,60 +18,10 @@ ALL_GROUPS = (
 
 STRESS_GROUPS = ("stress-guard", "stress-asan", "stress-tsan", "stress-ubsan")
 
-ENGINE_BLOOD_FORMAL_FILES = frozenset({
-    "formal/ArchiveRestore.tla",
-    "formal/IndexLookup.lean",
-    "formal/KVTrace.tla",
-    "formal/archive_restore.py",
-    "formal/branch_stateful.py",
-    "formal/kv_trace.py",
-    "formal/native_probe.py",
-    "formal/negative/blood_rules.py",
-    "formal/negative/restore_start.py",
-    "formal/negative/returning_size.blood.in",
-    "formal/negative/storage_format.py",
-    "formal/s3_restore.py",
-    "formal/sql_process.py",
-})
-
-BOTH_ENGINE_FORMAL_FILES = frozenset({
-    "formal/extended_process.py",
-    "formal/local_process.py",
-    "formal/savepoint_process.py",
-})
-
-INDEPENDENT_TLA_FILES = frozenset({
-    "formal/Extended.cfg",
-    "formal/Extended.tla",
-    "formal/Outcome.cfg",
-    "formal/Outcome.tla",
-    "formal/Retention.cfg",
-    "formal/Retention.tla",
-    "formal/Visibility.cfg",
-    "formal/Visibility.tla",
-})
-
-MODELS_FORMAL_FILES = frozenset({
-    "formal/Budget.smt2",
-    "formal/Masked.als",
-    "formal/approval.py",
-    "formal/archive_gc.py",
-    "formal/branch_scope.py",
-    "formal/histories.py",
-    "formal/logical_meter.py",
-    "formal/negative/authority_retry.py",
-    "formal/negative/fork_recovery.py",
-    "formal/negative/handoff.py",
-    "formal/negative/rules.py",
-    "formal/records.py",
-    "formal/replay.py",
-    "formal/retained_index.py",
-    "formal/store_open.py",
-    "formal/wake.py",
-})
-
 
 def is_doc_only_path(path):
+    if path != path.strip():
+        return False
     p = PurePosixPath(path)
     if p.suffix != ".md":
         return False
@@ -110,45 +59,7 @@ def classify_path(path):
     if is_rust_reference_source(path):
         return set(), True, False
 
-    if path == "tools/postgres" or path == "formal/TxProbe.tla":
-        return {"engine-postgres"}, False, False
-
-    if path in {"tools/kv-recovery", "tools/index-lookup"}:
-        return {"engine-blood"}, False, False
-
-    if path in {"tools/apalache", "tools/elle", "tools/sqlancer", "formal/replicas.py"}:
-        return {"independent"}, False, False
-
-    if path.startswith("formal/apalache/") or path.startswith("formal/elle/"):
-        return {"independent"}, False, False
-
-    if path.startswith("formal/postgres/"):
-        return {"engine-blood", "engine-postgres"}, False, False
-
-    if path.startswith("formal/vectors/"):
-        run_rust = path == "formal/vectors/visibility.tsv"
-        return {"engine-blood", "engine-postgres", "models"}, run_rust, False
-
-    if path in {"formal/branch_process.py", "formal/branch_oracle.py"}:
-        return {"engine-blood", "models"}, False, False
-
-    if path in BOTH_ENGINE_FORMAL_FILES:
-        return {"engine-blood", "engine-postgres"}, False, False
-
-    if path in ENGINE_BLOOD_FORMAL_FILES:
-        return {"engine-blood"}, False, False
-
-    if path in INDEPENDENT_TLA_FILES or path == "formal/register.py":
-        return {"models", "independent"}, False, False
-
-    if path in MODELS_FORMAL_FILES:
-        return {"models"}, False, False
-
-    p = PurePosixPath(path)
-    if len(p.parts) == 2 and p.parts[0] == "formal" and p.suffix in {".lean", ".tla", ".cfg"}:
-        return {"models"}, False, False
-
-    # Any CI/Nix/AEL/tooling/unknown path falls back to full verification.
+    # Formal models, tools, CI, Nix, AEL, and any unrecognized paths fail closed to full verification.
     return set(ALL_GROUPS), True, True
 
 
@@ -173,23 +84,18 @@ def plan(event_name, changed_files):
 
     selected = set()
     run_rust = False
-    force_full = False
     for path in files:
         groups, rust, full = classify_path(path)
         if full:
-            force_full = True
-            break
+            return full_plan()
         selected.update(groups)
         run_rust = run_rust or rust
 
-    if force_full or (selected == set(ALL_GROUPS) and run_rust):
+    if selected == set(ALL_GROUPS) and run_rust:
         return full_plan()
 
     ordered = [g for g in ALL_GROUPS if g in selected]
-    if not ordered and not run_rust:
-        mode = "docs-only"
-    else:
-        mode = "incremental"
+    mode = "docs-only" if not ordered and not run_rust else "incremental"
 
     return {
         "full": False,
@@ -203,11 +109,19 @@ def plan(event_name, changed_files):
 
 def git_changed_files(base):
     # Disable rename detection and NUL-delimit paths so exact filenames are preserved.
-    output = subprocess.check_output(
+    raw = subprocess.check_output(
         ["git", "diff", "--no-renames", "--name-only", "-z", f"{base}...HEAD"],
-        text=True,
     )
-    return [p for p in output.split("\0") if p]
+    paths = []
+    for entry in raw.split(b"\0"):
+        if not entry:
+            continue
+        try:
+            paths.append(entry.decode("utf-8"))
+        except UnicodeDecodeError:
+            # Non-UTF-8 path falls closed to full verification via unrecognized sentinel.
+            paths.append("<non-utf8-path>")
+    return paths
 
 
 def main(argv=None):
