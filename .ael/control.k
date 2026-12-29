@@ -82,6 +82,7 @@ ael.Operation(ref.component("control"), "inspect") {
 
 impl.Bind(ref.invariant("scope_binding")) {
     verified_by = [
+        impl.file("pkg/executor/activity_tests.blood", purpose = "Read authorized SQL and lifecycle effects in database order across WAL replay and checkpoint, including expiry, name reuse, tied times, rollback, retention and clock regression. Does not test permission enforcement."),
         impl.file("pkg/pgwire/startup_tests.blood", purpose = "Check PostgreSQL startup against the available database names, including rejection of trial when only main is available, and SCRAM-SHA-256 against the RFC 7677 exchange."),
         impl.file("formal/local_process.py", purpose = "Require explicit SCRAM authentication even for the local administrator and isolate simultaneous transactions. Check the recovered WAL commit time after a clock tick during direct and resumed Simple Queries."),
         impl.file("pkg/executor/history_tests.blood", purpose = "Bind historical SQL to the original branch or named pin. Check TTL within a batch, independent source retirement and name reuse after release. Authorization is external."),
@@ -113,6 +114,8 @@ impl.Bind(ref.component("control")) {
 
 impl.Bind(ref.invariant("request_identity")) {
     verified_by = [
+        impl.file("pkg/executor/activity_tests.blood", purpose = "Count each effective management change once with the original actor, source, request and target. Exclude business rejections and preserve receipts beyond activity expiry."),
+        impl.file("pkg/branches/activity_tests.blood", purpose = "Check the durable actor after a lost response and a retry from another run. Reject ambiguous SQL record framing and malformed activity at recovery."),
         impl.file("pkg/control/dispatch_tests.blood", purpose = "Dispatch six JSON mutations for an already authorized actor and database. On clock rollback, replay known results and return 503 for new decisions without reserving the ID. Check durable receipts, another run, principal isolation, invalid input, changed payloads and lost replies on a real file store. Confirm that observing expiry on rejected input leaves the request ID free and consumes no operation version."),
         impl.file("formal/CommandReplay.tla", purpose = "Interleave one drop or TTL request, interruption, name reuse, lost requests and replies, and loss of the local record."),
         impl.file("formal/CommandReplay.cfg", purpose = "Require the original durable target before send, refuse changed name retries and distinguish lookup from replay."),

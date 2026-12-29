@@ -461,19 +461,23 @@ def interrupted_carry(root, case):
         return [sys.argv[1], db, "publish-local", stop, objects, token]
 
     selector = objects / "selected-v2"
-    if case in ("scratch", "selector"):
+    if case in ("scratch", "selector", "installed"):
         subprocess.check_call(publish(), stdout=subprocess.DEVNULL, timeout=10)
         invoke(db, "seed", cases["seed"])
         prior = (db / "log2-0/lineage.v3").read_bytes(), selector.read_bytes()
         if case == "scratch":
             path, data = db / ".archive-v2/log2-0/wal.v2", b"ZWL1"
+        elif case == "installed":
+            body = b"ZAP1" + bytes([1]) * 16 + prior[1][4:-32]
+            path, data = selector, body + hashlib.sha256(body).digest()
         else:
             path, data = objects / ".selected-v2.blood-tmp-7-8", b"ZAP1"
         with paused(publish(prior[1][-32:].hex(), "replay"), resume=True):
             path.parent.mkdir(mode=0o700, exist_ok=True)
             path.write_bytes(data)
-        compare(case, ((db / "log2-0/lineage.v3").read_bytes(), selector.read_bytes()), prior)
         compare("mixed bytes preserved", path.read_bytes(), data)
+        compare(case, (db / "log2-0/lineage.v3").read_bytes(), prior[0])
+        compare("installed selector", selector.read_bytes(), data if case == "installed" else prior[1])
         return
 
     invoke(db, "seed", cases["seed"])
@@ -586,6 +590,10 @@ def legacy_namespace(root):
         reject("wal")
         # Replace listing responses only. An ignored parser error would let
         # the clean archive publish. The real endpoint serves all object I/O.
+        def empty_page(body):
+            body = re.sub(b"<Contents>.*?</Contents>", b"", body, flags=re.S)
+            return re.sub(b"<KeyCount>.*?</KeyCount>", b"<KeyCount>0</KeyCount>", body)
+
         for fault in ("prefix", "repeat", "no-progress", "empty", "missing-token", "doctype"):
             pages = []
 
@@ -601,8 +609,7 @@ def legacy_namespace(root):
                     return re.sub(b"<NextContinuationToken>.*?</NextContinuationToken>",
                                   b"<NextContinuationToken>fresh</NextContinuationToken>", pages[0])
                 if fault == "empty":
-                    body = re.sub(b"<Contents>.*?</Contents>", b"", body)
-                    return body.replace(b"<KeyCount>64</KeyCount>", b"<KeyCount>0</KeyCount>")
+                    return empty_page(body)
                 if fault == "missing-token":
                     return re.sub(b"<NextContinuationToken>.*?</NextContinuationToken>", b"", body)
                 return body.replace(b"<ListBucketResult ", b'<!DOCTYPE ListBucketResult><ListBucketResult ')
@@ -633,6 +640,25 @@ def legacy_namespace(root):
         result = subprocess.check_output(command("publish"), text=True, timeout=10)
         token = (objects / "selected-v2").read_bytes()[-32:].hex()
         compare("reuse V2 prefix", result, f"published 11 {token}\n")
+        # The last page contains the legacy key. A terminal response with
+        # no keys cannot satisfy the preceding page's continuation.
+        request(port, prefix + "wal", "PUT", b"legacy")
+        prior = snapshot()
+        for action in ("publish", "cold"):
+            pages = []
+
+            def empty_last(body):
+                pages.append(body)
+                return empty_page(body) if b"<IsTruncated>false</IsTruncated>" in body else body
+
+            with blocked_put(port, False, None, empty_last) as (relay, _, _):
+                cmd = command(action)
+                cmd[4] = str(relay)
+                fixture["refused"](cmd)
+            compare("terminal continuation", len(pages), 2)
+            compare("omitted WAL", (prefix + "wal</Key>").encode() in pages[1], True)
+            compare(action, snapshot(), prior)
+        request(port, prefix + "wal", "DELETE", status=204)
         reject("lineage", mixed=True)
         reject("wal", mixed=True)
         reject(wal, mixed=True, data=bytes.fromhex(old[wal]))
@@ -859,7 +885,7 @@ if __name__ == "__main__":
         (remote / "store/zdb").mkdir(parents=True)
         with server(remote, writable=True) as (port, _):
             quiescent_retry(remote, port)
-        for case in ("retry", "manifest", "tokens", "scratch", "selector", "repeat",
+        for case in ("retry", "manifest", "tokens", "scratch", "selector", "installed", "repeat",
                      "retired", "partial", "republish", "foreign-temp", "valid-temp"):
             interrupted_carry(Path(tmp) / "carry" / case, case)
         legacy_namespace(Path(tmp) / "namespace")

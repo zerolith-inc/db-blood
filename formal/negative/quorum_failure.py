@@ -5,6 +5,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -72,6 +73,10 @@ def relay(binary):
         print(response[2:7], end="", flush=True)
         time.sleep(8)
         print(response[7:], end="", flush=True)
+    elif fault == "newline":
+        print(response.rstrip("\n"), end="", flush=True)
+        time.sleep(13)
+        print(flush=True)
     elif fault == "silent":
         time.sleep(13)
     else:
@@ -79,6 +84,18 @@ def relay(binary):
 
 
 def challenge(root, fault):
+    try:
+        exercise(root, fault)
+    finally:
+        # Keep each driver's original report even when the control itself
+        # fails. Never publish a control as a successful handoff history.
+        source = root / "target/evidence"
+        if source.is_dir():
+            destination = Path("target/evidence/quorum-controls") / fault
+            shutil.copytree(source, destination, dirs_exist_ok=True)
+
+
+def exercise(root, fault):
     root.mkdir()
     proxy = Path(__file__).resolve()
     driver = proxy.parents[1] / "quorum_process.py"
@@ -108,9 +125,10 @@ def challenge(root, fault):
         assert failure["error"].startswith("UnicodeDecodeError("), failure
         assert "UnicodeDecodeError:" in result.stderr
         return
-    elif fault in ("partial", "silent", *WRITE_FAULTS):
+    elif fault in ("partial", "silent", "newline", *WRITE_FAULTS):
         error = TimeoutError(duplicate["request"])
-        assert duplicate["response"] == ("unavail" if fault in ("partial", "resumed") else None)
+        expected = {"partial": "unavail", "resumed": "unavail", "newline": "unavailable"}
+        assert duplicate["response"] == expected.get(fault)
     else:
         error = AssertionError(("missing reply", duplicate["request"], ""))
         assert duplicate["response"] is None
@@ -128,7 +146,7 @@ if __name__ == "__main__":
     else:
         with tempfile.TemporaryDirectory() as root, ThreadPoolExecutor(max_workers=2) as pool:
             cases = [pool.submit(challenge, Path(root) / fault, fault)
-                     for fault in ("wrong", "split", "eof", "binary", "silent", "partial", *WRITE_FAULTS)]
+                     for fault in ("wrong", "split", "eof", "binary", "silent", "partial", "newline", *WRITE_FAULTS)]
             for case in cases:
                 case.result()
         print("Handoff: rejected duplicate vote success and retained the failing exchange.")
