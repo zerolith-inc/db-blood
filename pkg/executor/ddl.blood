@@ -150,7 +150,27 @@ priv fn in_use(s: Session, name: str, temporary: bool) -> bool {
     false
 }
 
-priv fn execute_one(mut e: transactions.Engine, s: Session, now: u64, stmt: parser.Statement, at: parser.Locations, path: Option<Path>, phase: Phase, portal: str, mut binding: Binding, mut temporary: bool, mut params: Parameters, mut fetch: Fetch, mut command_started: bool)
+// Only a public plan parsed with an existing temporary namespace can
+// survive a later shadow. ADD COLUMN and index changes invalidate it.
+@derive(Eq)
+priv struct PublicDependency { namespace_oid: u32, oid: u32, width: u64, indexes: Vec<u32> }
+
+priv fn public_dependency(mut e: transactions.Engine, tx: u64, name: str, key: Vec<u8>)
+    -> Option<PublicDependency> fails { transactions.Error, branches.Error, catalog.Error } {
+    // A rollback may have removed the table or freed the name for an index.
+    let schema = try { read_schema(mut e, tx, name, key, 0)? } catch {
+        Diagnostic { .. } => return .None,
+        _ => ?,
+    }
+    e.use_temporary(tx, true)?
+    let .Some(ns) = temporary_namespace(mut e, tx)? else { fail catalog.Error.Corrupt }
+    e.use_temporary(tx, false)?
+    let indexes: Vec<u32> = []
+    for index in table_indexes(mut e, tx, schema)? { indexes.push(index.oid) }
+    .Some(.{ namespace_oid: ns, oid: object_id(mut e, tx, name)?, width: schema.columns.len(), indexes })
+}
+
+priv fn execute_one(mut e: transactions.Engine, s: Session, now: u64, stmt: parser.Statement, at: parser.Locations, path: Option<Path>, phase: Phase, portal: str, mut binding: Binding, mut temporary: bool, mut dependency: Option<PublicDependency>, mut params: Parameters, mut fetch: Fetch, mut command_started: bool)
     -> Option<Output>
     needs { Pglz, std.sys.Fs, commit.Events }
     fails { Diagnostic, catalog.Error, transactions.Error, branches.Error, commit.Error, std.sys.IoError } {
@@ -177,12 +197,25 @@ priv fn execute_one(mut e: transactions.Engine, s: Session, now: u64, stmt: pars
     } else if phase != .Execute || stmt is .Add { .. } || stmt is .Index { .. } {
         temporary = e.temporary_exists(tx, key)?
     }
+    let shadow = analyzing(phase) && temporary && dependency.is_some()
+    if shadow { temporary = false }
     if !temporary { check_system_relation(name, stmt, at)? }
     e.use_temporary(tx, temporary)?
     // Bind already acquired the SELECT relation lock. Avoid a live
     // catalog lookup or a new snapshot while executing that same plan.
     if phase == .Execute && stmt is .Select { .. } {
         e.start_portal_at(tx, now, portal)?
+    } else if shadow {
+        // Recheck after any DDL wait. Release only this probe's grant if
+        // the original plan is invalid and lookup selects the local table.
+        if !e.start_relation_probe(tx, now, key, mode)? { return .None }
+        if dependency != public_dependency(mut e, tx, name, key)? {
+            e.discard_relation_probe(tx)?
+            temporary = true
+            dependency = .None
+            e.use_temporary(tx, true)?
+            e.start_at(tx, now)?
+        }
     } else if !e.resume_write(tx)? {
         // New tables have no public relation to lock. Competing creators
         // serialize on the namespace entry inside the statement instead.
@@ -191,6 +224,12 @@ priv fn execute_one(mut e: transactions.Engine, s: Session, now: u64, stmt: pars
             if !e.relation(tx, key, mode)? { return .None }
         }
         e.start_at(tx, now)?
+        if analyzing(phase) {
+            dependency = .None
+            if !temporary && e.temporary_visible(tx, catalog.temporary_namespace())? {
+                dependency = public_dependency(mut e, tx, name, key)?
+            }
+        }
     }
     if (stmt is .Add { .. } || stmt is .Index { .. }) && in_use(s, name, temporary) { fail Diagnostic { code: "55006" } }
     let output = try {
