@@ -161,8 +161,12 @@ qualified `pg_catalog` subset for ordinary public tables and their indexes.
 Catalog comparisons and CASE results resolve untyped strings and NULLs
 before scanning, including in ORDER BY and unselected arms. The checks
 compare field types, origins, error positions and three-valued IN predicates.
-Name patterns are anchored literals. Defaults, partitions, publications,
-policies and extended statistics have no rows in this DDL subset. General
+ORDER BY accepts a repeated output name when all matching targets bind
+to the same expression. IN groups compatible constants and
+compares column expressions separately. Anchored literal patterns use
+text even when the table name occupies all 63 bytes of a name field.
+Defaults, partitions, publications, policies and extended statistics have
+no rows in this DDL subset. General
 catalog SQL, including extended-protocol catalog queries, remains outside
 this check.
 

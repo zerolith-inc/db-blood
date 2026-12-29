@@ -1,6 +1,6 @@
 namespace executor
 
-priv fn catalog_column(columns: [CatalogColumn], row: [Option<str>], node: std.json.Value)
+priv fn catalog_column(columns: [CatalogColumn], node: std.json.Value)
     -> Scalar fails { NotFound, Diagnostic } {
     let names = node.get("fields")?
     if names.len() != 1 && names.len() != 2 { fail NotFound {} }
@@ -13,7 +13,7 @@ priv fn catalog_column(columns: [CatalogColumn], row: [Option<str>], node: std.j
         found = .Some(i)
     }
     let .Some(pos) = found else { fail Diagnostic { code: "42703", position: parser.location(node) } }
-    .{ field: columns[pos].field.clone(), position: parser.location(node), value: if row.is_empty() { .None } else { row[pos].clone() } }
+    .{ field: columns[pos].field.clone(), position: parser.location(node), op: .Input(pos) }
 }
 
 priv fn catalog_literal(node: std.json.Value) -> Scalar fails { NotFound } {
@@ -27,89 +27,74 @@ priv fn catalog_literal(node: std.json.Value) -> Scalar fails { NotFound } {
     fail NotFound {}
 }
 
-// An empty input row binds a descriptor without evaluating values. All
-// supported catalog scans have at least one source column.
-priv fn catalog_expr(data: CatalogData, columns: [CatalogColumn], row: [Option<str>], expr: std.json.Value)
+// Bind each expression before scanning. Only scalar evaluation receives a row.
+priv fn catalog_expr(data: CatalogData, columns: [CatalogColumn], expr: std.json.Value)
     -> Scalar fails { NotFound, Diagnostic } {
-    if (try expr.get("ColumnRef")) is .Ok(col) { return catalog_column(columns, row, col)? }
+    if (try expr.get("ColumnRef")) is .Ok(col) { return catalog_column(columns, col)? }
     if (try expr.get("A_Const")) is .Ok(n) { return catalog_literal(n)? }
     if (try expr.get("CollateClause")) is .Ok(node) {
         if catalog_name(node.get("collname")?)? != "default" { fail NotFound {} }
-        return catalog_expr(data, columns, row, node.get("arg")?)?
+        return catalog_expr(data, columns, node.get("arg")?)?
     }
     if (try expr.get("TypeCast")) is .Ok(cast) {
-        let arg = catalog_expr(data, columns, row, cast.get("arg")?)?
+        let arg = catalog_expr(data, columns, cast.get("arg")?)?
         let kind = catalog_name(cast.get("typeName")?.get("names")?)?
         let oid = match kind {
             "regclass" => 2205u64, "regtype" => 2206u64, "regnamespace" => 4089u64,
             "text" => 25u64, _ => fail NotFound {},
         }
-        let value = arg.value.clone()
-        if value is .Some(raw) && !row.is_empty() {
-            if kind == "regclass" {
-                let _ = std.num.parse_u32(raw) ?? fail NotFound {}
-                value = .Some(data.names.get_cloned(raw) ?? raw.clone())
-            } else if kind != "text" { fail NotFound {} }
-        }
-        if oid == 25 && arg.field.oid == 16 && value is .Some(b) {
-            value = .Some(if b == "t" { "true" } else { "false" })
-        }
-        // A cast's type name is only a fallback for a direct target.
-        // An enclosing CASE can inherit a column or function name instead.
-        return scalar(arg.field.name, oid, value, arg.position)
+        // Explicit output casts lose the column origin.
+        let result = scalar(arg.field.name, oid, .None, arg.position)
+        result.op = .Convert
+        result.args.push(move arg)
+        return result
     }
-    if (try expr.get("FuncCall")) is .Ok(call) { return catalog_call(data, columns, row, call)? }
-    if (try expr.get("CaseExpr")) is .Ok(node) { return catalog_case(data, columns, row, node)? }
+    if (try expr.get("FuncCall")) is .Ok(call) { return catalog_call(data, columns, call)? }
+    if (try expr.get("CaseExpr")) is .Ok(node) { return catalog_case(data, columns, node)? }
+    let result = scalar("?column?", 16)
     if (try expr.get("NullTest")) is .Ok(node) {
-        let arg = catalog_expr(data, columns, row, node.get("arg")?)?
-        let negated = attribute(node, "nulltesttype")? == "IS_NOT_NULL"
-        return scalar("?column?", 16, .Some(pg_bool(arg.value.is_none() != negated)))
+        result.op = .IsNull(attribute(node, "nulltesttype")? == "IS_NOT_NULL")
+        result.args.push(catalog_expr(data, columns, node.get("arg")?)?)
+        return result
     }
     if (try expr.get("SubLink")) is .Ok(link) {
         let kind = attribute(link, "subLinkType")?
         let query = link.get("subselect")?.get("SelectStmt")?
         if kind == "ANY_SUBLINK" {
-            let arg = catalog_expr(data, columns, row, link.get("testexpr")?)?
-            return partition_member(data, columns, row, query, arg.value)?
+            let arg = catalog_expr(data, columns, link.get("testexpr")?)?
+            return partition_member(data, columns, query, move arg)?
         }
         if kind != "EXPR_SUBLINK" { fail NotFound {} }
-        // Empty publication metadata uses a correlated string_agg over
-        // generate_series. Its scalar result is text. Execution of range
-        // functions remains outside the catalog subset.
-        if row.is_empty() && (try query.get("fromClause")?.at(0)?.get("RangeFunction")) is .Ok(series) {
+        if (try query.get("fromClause")?.at(0)?.get("RangeFunction")) is .Ok(series) {
             return publication_aggregate(data, columns, query, series)?
         }
-        let output = catalog_select(data, query, columns, row)?
+        let output = catalog_select(data, query, columns, [])?
         if output.columns.len() != 1 { fail NotFound {} }
-        if output.rows.len() > 1 { fail Diagnostic { code: "21000" } }
         let field = output.columns[0].field
-        return scalar(field.name, field.oid, if output.rows.is_empty() { .None } else { output.rows[0][0].clone() })
+        result.field = .{ name: field.name.clone(), oid: field.oid }
+        result.op = .Subquery(query.clone())
+        return result
     }
     if (try expr.get("BoolExpr")) is .Ok(node) {
         let op = attribute(node, "boolop")?
         let args = node.get("args")?
-        if op != "AND_EXPR" && op != "NOT_EXPR" { fail NotFound {} }
-        let value: Option<str> = .Some("t")
+        result.op = match op { "AND_EXPR" => .And, "NOT_EXPR" => .Not, _ => fail NotFound {} }
         for i in 0..args.len() {
-            let arg = catalog_truth(catalog_expr(data, columns, row, args.at(i)?)?)?
-            if row.is_empty() { continue }
-            if arg.is_none() { value = .None }
-            else if arg == .Some("f") { return scalar("?column?", 16, .Some(pg_bool(op == "NOT_EXPR"))) }
+            result.args.push(catalog_truth(catalog_expr(data, columns, args.at(i)?)?)?)
         }
-        if value.is_some() && op == "NOT_EXPR" { value = .Some("f") }
-        return scalar("?column?", 16, value)
+        return result
     }
     let op = expr.get("A_Expr")?
     let kind = attribute(op, "kind")?
     let name = catalog_name(op.get("name")?)?
-    let lhs = catalog_expr(data, columns, row, op.get("lexpr")?)?
+    let lhs = catalog_expr(data, columns, op.get("lexpr")?)?
     if kind == "AEXPR_IN" && (name == "=" || name == "<>") {
-        return catalog_in(data, columns, row, lhs, op, name == "<>")?
+        return catalog_in(data, columns, move lhs, op, name == "<>")?
     }
-    let rhs = catalog_expr(data, columns, row, op.get("rexpr")?)?
-    if kind == "AEXPR_OP_ANY" && row.is_empty() { return scalar("?column?", 16) }
+    let rhs = catalog_expr(data, columns, op.get("rexpr")?)?
+    if kind == "AEXPR_OP_ANY" { result.op = .Unavailable; return result }
     if kind != "AEXPR_OP" { fail NotFound {} }
-    scalar("?column?", 16, catalog_compare(lhs, rhs, name, parser.location(op))?)
+    catalog_compare(move lhs, move rhs, name, parser.location(op))?
 }
 
 priv fn publication_aggregate(data: CatalogData, columns: [CatalogColumn], query: std.json.Value, series: std.json.Value)
@@ -124,9 +109,9 @@ priv fn publication_aggregate(data: CatalogData, columns: [CatalogColumn], query
     let bound = generator.get("args")?.at(1)?.get("FuncCall")?
     if catalog_name(generator.get("funcname")?)? != "generate_series" || catalog_name(bound.get("funcname")?)? != "array_upper" { fail NotFound {} }
     let source = bound.get("args")?.at(0)?.get("TypeCast")?.get("arg")?.get("ColumnRef")?
-    let field = catalog_column(columns, [], source)?.field
+    let field = catalog_column(columns, source)?.field
     if field.table_oid != 6106 || field.number != 5 || !catalog_rows(data, "pg_publication_rel").is_empty() { fail NotFound {} }
-    scalar("string_agg", 25)
+    .{ field: .{ name: "string_agg", oid: 25 }, op: .Unavailable }
 }
 
 // Anchored literal regular expressions only. Do not treat regex syntax
@@ -142,8 +127,8 @@ priv fn literal_pattern(value: str, pattern: str) -> bool fails { NotFound } {
     value == literal
 }
 
-priv fn partition_member(data: CatalogData, columns: [CatalogColumn], row: [Option<str>],
-    query: std.json.Value, value: Option<str>) -> Scalar fails { NotFound, Diagnostic } {
+priv fn partition_member(data: CatalogData, columns: [CatalogColumn],
+    query: std.json.Value, move arg: Scalar) -> Scalar fails { NotFound, Diagnostic } {
     // Unpartitioned relations have no partition ancestors. In a UNION ALL
     // with a VALUES list, only the latter can contribute members.
     parser.fields(query, ["limitOption", "op", "all", "larg", "rarg"])?
@@ -155,25 +140,27 @@ priv fn partition_member(data: CatalogData, columns: [CatalogColumn], row: [Opti
     if targets.len() != 1 || catalog_name(call.get("funcname")?)? != "pg_partition_ancestors" { fail NotFound {} }
     let rhs = query.get("rarg")?
     parser.fields(rhs, ["valuesLists", "limitOption", "op"])?
+    let result = scalar("?column?", 16)
+    result.op = .Partition
+    result.args.push(move arg)
     let lists = rhs.get("valuesLists")?
     for i in 0..lists.len() {
         let items = lists.at(i)?.get("List")?.get("items")?
         if items.len() != 1 { fail NotFound {} }
-        let item = catalog_expr(data, columns, row, items.at(0)?)?
-        if value is .Some(x) && (data.names.get_cloned(x) ?? x.clone()) == (item.value ?? "") {
-            return scalar("?column?", 16, .Some("t"))
-        }
+        result.args.push(catalog_expr(data, columns, items.at(0)?)?)
     }
-    scalar("?column?", 16, .Some("f"))
+    result
 }
 
-priv fn catalog_call(data: CatalogData, columns: [CatalogColumn], row: [Option<str>], call: std.json.Value)
+priv fn catalog_call(data: CatalogData, columns: [CatalogColumn], call: std.json.Value)
     -> Scalar fails { NotFound, Diagnostic } {
     parser.fields(call, ["funcname", "args", "funcformat", "location"])?
     let name = catalog_name(call.get("funcname")?)?
     let args = call.get("args")?
-    if name == "pg_relation_is_publishable" && row.is_empty() { return scalar(name, 16) }
-    if name == "array_to_string" && row.is_empty() { return scalar(name, 25) }
+    if name == "pg_relation_is_publishable" || name == "array_to_string" {
+        let oid = if name == "array_to_string" { 25u64 } else { 16u64 }
+        return .{ field: .{ name, oid }, op: .Unavailable }
+    }
     let valid = match name {
         "format_type" | "pg_get_constraintdef" => args.len() == 2,
         "pg_get_indexdef" => args.len() == 3,
@@ -182,84 +169,96 @@ priv fn catalog_call(data: CatalogData, columns: [CatalogColumn], row: [Option<s
         _ => false,
     }
     if !valid { fail NotFound {} }
-    let input = catalog_expr(data, columns, row, args.at(0)?)?
-    let .Some(id) = input.value else { return scalar(name, 25) }
-    let output = match name {
-        "format_type" => match id {
-            "20" => "bigint", "25" => "text", _ => fail NotFound {},
-        },
-        "pg_get_constraintdef" => data.constraint_defs.get_cloned(id) ?? fail NotFound {},
-        "pg_get_indexdef" => {
-            if catalog_expr(data, columns, row, args.at(1)?)?.value != .Some("0") { fail NotFound {} }
-            data.index_defs.get_cloned(id) ?? fail NotFound {}
-        },
-        _ => fail NotFound {},
-    }
-    scalar(name, 25, .Some(output))
+    let result = scalar(name, 25)
+    result.op = .Call(name.clone())
+    for i in 0..args.len() { result.args.push(catalog_expr(data, columns, args.at(i)?)?) }
+    result
 }
 
-// Visit every arm during binding, including arms after a constant match.
-// At execution only the chosen result receives the current row. This keeps
-// unselected correlated subqueries and function calls from reading values.
-priv fn catalog_case(data: CatalogData, columns: [CatalogColumn], row: [Option<str>], node: std.json.Value)
+// A simple CASE or IN evaluates its subject once. An unknown literal must
+// still be coerced separately for each independent comparison.
+priv fn catalog_subject(arg: Scalar) -> Scalar {
+    if arg.field.oid == 705 { return arg.clone() }
+    .{ field: arg.field.clone(), position: arg.position, op: .Subject }
+}
+
+priv fn catalog_case(data: CatalogData, columns: [CatalogColumn], node: std.json.Value)
     -> Scalar fails { NotFound, Diagnostic } {
     let choices = node.get("args")?
-    let operand: Option<Scalar> = .None
+    let result = scalar("case", 705, .None, parser.location(node))
     if (try node.get("arg")) is .Ok(expr) {
-        let arg = catalog_expr(data, columns, row, expr)?
-        arg.field.oid = catalog_output_type(arg.field.oid)
-        operand = .Some(move arg)
+        let arg = catalog_expr(data, columns, expr)?
+        let oid = catalog_output_type(arg.field.oid)
+        result.args.push(catalog_coerce(move arg, oid)?)
     }
-    let results: Vec<Scalar> = []
-    let selected = choices.len()
+    let start = result.args.len()
+    result.op = .Case(start == 1)
     for i in 0..choices.len() {
         let branch = choices.at(i)?.get("CaseWhen")?
-        let condition = if selected == choices.len() { catalog_expr(data, columns, row, branch.get("expr")?)? }
-            else { catalog_expr(data, columns, [], branch.get("expr")?)? }
-        let matched = if operand is .Some(arg) {
-            catalog_compare(arg, condition, "=", parser.location(branch))?
-        } else { catalog_truth(condition)? }
-        if selected == choices.len() && matched == .Some("t") { selected = i }
-        let expr = branch.get("result")?
-        if selected == i { results.push(catalog_expr(data, columns, row, expr)?) }
-        else { results.push(catalog_expr(data, columns, [], expr)?) }
+        let comparison = catalog_expr(data, columns, branch.get("expr")?)?
+        let condition = if start == 1 {
+            catalog_compare(catalog_subject(result.args[0]), move comparison, "=", parser.location(branch))?
+        } else { catalog_truth(move comparison)? }
+        result.args.push(move condition)
+        result.args.push(catalog_expr(data, columns, branch.get("result")?)?)
     }
     let other = scalar("case", 705)
-    if (try node.get("defresult")) is .Ok(expr) {
-        other = if selected == choices.len() { catalog_expr(data, columns, row, expr)? }
-            else { catalog_expr(data, columns, [], expr)? }
-    }
+    if (try node.get("defresult")) is .Ok(expr) { other = catalog_expr(data, columns, expr)? }
+    if other.field.name != "?column?" { result.field.name = other.field.name.clone() }
     let oid = other.field.oid
-    for arm in results { oid = catalog_common(oid, arm.field.oid, arm.position, false)? }
-    oid = catalog_output_type(oid)
-    let value = catalog_value(other, oid)?
-    for i in 0..results.len() {
-        let converted = catalog_value(results[i], oid)?
-        if selected == i { value = converted }
+    for i in 0..choices.len() {
+        let arm = result.args[start + 2*i + 1]
+        oid = catalog_common(oid, arm.field.oid) ?? fail Diagnostic { code: "42804", position: arm.position }
     }
-    let name = if other.field.name == "?column?" { "case" } else { other.field.name.clone() }
-    scalar(name, oid, value, parser.location(node))
+    oid = catalog_output_type(oid)
+    result.field.oid = oid
+    result.args.push(catalog_coerce(move other, oid)?)
+    for i in 0..choices.len() {
+        let pos = start + 2*i + 1
+        let arm = std.mem.replace(mut result.args[pos], scalar("", 705))
+        result.args[pos] = catalog_coerce(move arm, oid)?
+    }
+    result
 }
 
-priv fn catalog_in(data: CatalogData, columns: [CatalogColumn], row: [Option<str>], lhs: Scalar,
+priv fn catalog_variable(arg: Scalar) -> bool {
+    if arg.op is .Input(_) || arg.op is .Subquery(_) { return true }
+    for child in arg.args { if catalog_variable(child) { return true } }
+    false
+}
+
+// PostgreSQL transformAExprIn groups two or more non-variable items
+// only when a common array element type exists. Otherwise every item
+// resolves its own equality operator in source order.
+priv fn catalog_in(data: CatalogData, columns: [CatalogColumn], move lhs: Scalar,
     op: std.json.Value, negated: bool) -> Scalar fails { NotFound, Diagnostic } {
     let items = op.get("rexpr")?.get("List")?.get("items")?
     let args: Vec<Scalar> = []
-    let oid = lhs.field.oid
+    let variables: Vec<bool> = []
+    let common: Option<u64> = .Some(lhs.field.oid)
+    let constants = 0u64
     for i in 0..items.len() {
-        let arg = catalog_expr(data, columns, row, items.at(i)?)?
-        oid = catalog_common(oid, arg.field.oid, parser.location(op), true)?
+        let arg = catalog_expr(data, columns, items.at(i)?)?
+        let variable = catalog_variable(arg)
+        variables.push(variable)
+        if !variable {
+            constants += 1
+            if common is .Some(oid) { common = catalog_common(oid, arg.field.oid) }
+        }
         args.push(move arg)
     }
-    oid = catalog_output_type(oid)
-    let left = catalog_value(lhs, oid)?
-    let unknown = left.is_none()
-    let matched = false
-    for arg in args {
-        let right = catalog_value(arg, oid)?
-        if right.is_none() { unknown = true }
-        else if left == right { matched = true }
+    let grouped = constants > 1 && common.is_some()
+    let result = scalar("?column?", 16, .None, parser.location(op))
+    result.op = .In(negated)
+    result.args.push(move lhs)
+    for group in 0..(if grouped { 2u64 } else { 1u64 }) {
+        for i in 0..args.len() {
+            if grouped && variables[i] != (group == 1) { continue }
+            let arg = std.mem.replace(mut args[i], scalar("", 705))
+            if grouped && group == 0 { arg = catalog_coerce(move arg, catalog_output_type(common ?? fail NotFound {}))? }
+            let subject = catalog_subject(result.args[0])
+            result.args.push(catalog_compare(move subject, move arg, "=", parser.location(op))?)
+        }
     }
-    if !matched && unknown { return scalar("?column?", 16) }
-    scalar("?column?", 16, .Some(pg_bool(matched != negated)))
+    result
 }
