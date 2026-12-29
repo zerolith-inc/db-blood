@@ -9,6 +9,8 @@ observe = runpy.run_path(str(Path(__file__).with_name("queries.py")))["observe"]
 QUERIES = [
     "SELECT current_user, session_user, current_schema(), current_schemas(true), current_schemas(false)",
     "SELECT datname, datallowconn, datistemplate FROM pg_database WHERE datname=current_database()",
+    "SELECT boot_val FROM pg_settings WHERE name = 'search_path'",
+    "SELECT n.oid,n.*,d.description FROM pg_catalog.pg_namespace n LEFT OUTER JOIN pg_catalog.pg_description d ON d.objoid=n.oid AND d.objsubid=0 AND d.classoid='pg_namespace'::regclass ORDER BY nspname",
     "CREATE SCHEMA team",
     "SET search_path TO team, public",
     "SHOW search_path",
