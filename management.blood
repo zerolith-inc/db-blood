@@ -8,6 +8,27 @@ priv struct DiffFilters {
     left: u64, right: u64, lhs: branches.Selector, rhs: branches.Selector, limit: Option<u64>,
 }
 
+// Route parameters use literal keys, decimal numbers and opaque cursors.
+// Only the two history identifiers are percent-decoded. A form decoder
+// would translate a literal plus into a space before validation.
+priv fn query_fields(query: str, limit: u64) -> Option<Vec<std.text.Pair>> {
+    let fields = query.splitn("&", limit + 1)
+    if fields.len() > limit { return .None }
+    let pairs: Vec<std.text.Pair> = []
+    let seen: Set<str> = Set.new()
+    for field in fields {
+        let .Ok(pair) = try std.text.split_once(field, "=") else { return .None }
+        if pair.after.is_empty() || !seen.insert(pair.before.clone()) { return .None }
+        pairs.push(move pair)
+    }
+    .Some(pairs)
+}
+
+priv fn query_number(value: str) -> Option<u64> {
+    if value.starts_with("+") { return .None }
+    try std.num.parse_u64(value)
+}
+
 priv fn diff_query(query: str) -> Option<(DiffFilters, Option<str>)> {
     let left: Option<u64> = .None
     let right: Option<u64> = .None
@@ -15,23 +36,20 @@ priv fn diff_query(query: str) -> Option<(DiffFilters, Option<str>)> {
     let rhs: branches.Selector = .Head
     let limit: Option<u64> = .None
     let cursor: Option<str> = .None
-    for field in query.splitn("&", 7) {
-        let pair = field.splitn("=", 2)
-        if pair.len() != 2 || pair[1].starts_with("+") { return .None }
-        let key = pair[0]
-        if key == "cursor" && cursor.is_none() && command.valid_cursor(pair[1]) {
-            cursor = .Some(pair[1].clone())
+    for pair in query_fields(query, 6)? {
+        let key = pair.before
+        if key == "cursor" && command.valid_cursor(pair.after) {
+            cursor = .Some(pair.after.clone())
             continue
         }
-        let number: Option<u64> = try std.num.parse_u64(pair[1])
-        let .Some(n) = number else { return .None }
-        if key == "left" && left.is_none() { left = number }
-        else if key == "right" && right.is_none() { right = number }
+        let n = query_number(pair.after)?
+        if key == "left" { left = .Some(n) }
+        else if key == "right" { right = .Some(n) }
         else if key == "left_version" && lhs is .Head { lhs = .Version(n) }
         else if key == "right_version" && rhs is .Head { rhs = .Version(n) }
         else if key == "left_at" && lhs is .Head { lhs = .Time(n) }
         else if key == "right_at" && rhs is .Head { rhs = .Time(n) }
-        else if key == "limit" && limit.is_none() && n > 0 { limit = number }
+        else if key == "limit" && n > 0 { limit = .Some(n) }
         else { return .None }
     }
     let .Some(a) = left else { return .None }
@@ -42,16 +60,13 @@ priv fn diff_query(query: str) -> Option<(DiffFilters, Option<str>)> {
 priv fn view_selector(query: str) -> Option<branches.View> {
     let branch: Option<u64> = .None
     let at: branches.Selector = .Head
-    let fields = query.splitn("&", 3)
-    for field in fields {
-        let pair = field.splitn("=", 2)
-        if pair.len() != 2 || pair[1].starts_with("+") { return .None }
-        let number: Option<u64> = try std.num.parse_u64(pair[1])
-        let .Some(n) = number else { return .None }
-        if pair[0] == "snapshot_id" && fields.len() == 1 { return .Some(.Snapshot(n)) }
-        if pair[0] == "branch_id" && branch.is_none() { branch = number }
-        else if pair[0] == "version" && at is .Head { at = .Version(n) }
-        else if pair[0] == "at" && at is .Head { at = .Time(n) }
+    let fields = query_fields(query, 2)?
+    for pair in fields {
+        let n = query_number(pair.after)?
+        if pair.before == "snapshot_id" && fields.len() == 1 { return .Some(.Snapshot(n)) }
+        if pair.before == "branch_id" { branch = .Some(n) }
+        else if pair.before == "version" && at is .Head { at = .Version(n) }
+        else if pair.before == "at" && at is .Head { at = .Time(n) }
         else { return .None }
     }
     let .Some(id) = branch else { return .None }
@@ -137,6 +152,19 @@ priv fn page_token(mut offsets: Vec<(str, u64)>, next: u64) -> str needs { std.s
     token
 }
 
+priv fn finish_page(move out: std.json.Writer, mut offsets: Vec<(str, u64)>, written: u64, next: Option<u64>)
+    -> control.Response needs { std.sys.Random } {
+    if next is .Some(offset) {
+        if written == 0 { return control.failure(413, "too_large", .None, "fix_request") }
+        let .Ok(token) = try page_token(mut offsets, offset) else {
+            return control.failure(503, "unavailable", .None, "retry")
+        }
+        out.field_str("cursor", token)
+    }
+    out.end_object()
+    .{ status: 200, body: std.json.Writer.finish(move out) }
+}
+
 priv fn diff_page(e: transactions.Engine, mut scan: DiffScan, start: u64)
     -> control.Response needs { std.sys.Random } fails { branches.Error } {
     let diff = try {
@@ -186,15 +214,7 @@ priv fn diff_page(e: transactions.Engine, mut scan: DiffScan, start: u64)
         out.end_array()
     }
     out.end_object()
-    if next < total {
-        if next == start { return control.failure(413, "too_large", .None, "fix_request") }
-        let .Ok(token) = try page_token(mut scan.offsets, next) else {
-            return control.failure(503, "unavailable", .None, "retry")
-        }
-        out.field_str("cursor", token)
-    }
-    out.end_object()
-    .{ status: 200, body: std.json.Writer.finish(move out) }
+    finish_page(move out, mut scan.offsets, next - start, if next < total { .Some(next) } else { .None })
 }
 
 priv fn diff_endpoints_live(mut e: transactions.Engine, now: u64, filters: DiffFilters)
@@ -277,26 +297,21 @@ priv fn history_query(query: str) -> Option<(HistoryFilters, Option<str>)> {
     let f = HistoryFilters {}
     let cursor: Option<str> = .None
     if query.is_empty() { return .Some((f, cursor)) }
-    for field in query.splitn("&", 8) {
-        let pair = field.splitn("=", 2)
-        if pair.len() != 2 || pair[1].is_empty() { return .None }
-        let key = pair[0]
-        if key == "cursor" && cursor.is_none() && command.valid_cursor(pair[1]) {
-            cursor = .Some(pair[1].clone())
+    for pair in query_fields(query, 7)? {
+        let key = pair.before
+        if key == "cursor" && command.valid_cursor(pair.after) {
+            cursor = .Some(pair.after.clone())
         } else if key == "agent_id" || key == "run_id" {
             let id = ""
-            if (try std.url.decode_segment(pair[1], mut id)) is .Err(_) || id.contains("\0") { return .None }
-            if key == "agent_id" && f.agent.is_none() { f.agent = .Some(id) }
-            else if key == "run_id" && f.run.is_none() { f.run = .Some(id) }
-            else { return .None }
+            if (try std.url.decode_segment(pair.after, mut id)) is .Err(_) || id.contains("\0") { return .None }
+            if key == "agent_id" { f.agent = .Some(id) }
+            else { f.run = .Some(id) }
         } else {
-            if pair[1].starts_with("+") { return .None }
-            let number: Option<u64> = try std.num.parse_u64(pair[1])
-            let .Some(n) = number else { return .None }
-            if key == "branch_id" && f.branch.is_none() { f.branch = number }
-            else if key == "from_version" && f.lower.is_none() { f.lower = number }
-            else if key == "to_version" && f.upper.is_none() { f.upper = number }
-            else if key == "limit" && f.limit.is_none() && n > 0 { f.limit = number }
+            let n = query_number(pair.after)?
+            if key == "branch_id" { f.branch = .Some(n) }
+            else if key == "from_version" { f.lower = .Some(n) }
+            else if key == "to_version" { f.upper = .Some(n) }
+            else if key == "limit" && n > 0 { f.limit = .Some(n) }
             else { return .None }
         }
     }
@@ -371,7 +386,6 @@ priv fn history_page(mut e: transactions.Engine, mut scan: HistoryScan, now: u64
             let size = 0u64
             item.to_json(mut empty, mut size)
             if count == (scan.filters.limit ?? std.u64.MAX) || out.len() + size + 48 > httpwire.RESPONSE_LIMIT {
-                if count == 0 { return control.failure(413, "too_large", .None, "fix_request") }
                 next = .Some(after)
                 break
             }
@@ -380,14 +394,7 @@ priv fn history_page(mut e: transactions.Engine, mut scan: HistoryScan, now: u64
         }
     }
     out.end_array()
-    if next is .Some(version) {
-        let .Ok(token) = try page_token(mut scan.offsets, version) else {
-            return control.failure(503, "unavailable", .None, "retry")
-        }
-        out.field_str("cursor", token)
-    }
-    out.end_object()
-    .{ status: 200, body: std.json.Writer.finish(move out) }
+    finish_page(move out, mut scan.offsets, count, next)
 }
 
 priv fn history_reply(mut e: transactions.Engine, mut pages: Vec<HistoryScan>, now: u64, tick: u64,
@@ -436,15 +443,7 @@ priv fn list_page(roots: Vec<branches.Root>, mut scan: ListScan, start: u64)
     let out = std.json.Writer.new()
     out.begin_object()
     let next = control.write_listing(mut out, roots, scan.snapshots, start, scan.limit ?? std.u64.MAX, httpwire.RESPONSE_LIMIT)?
-    if next < roots.len() {
-        if next == start { return control.failure(413, "too_large", .None, "fix_request") }
-        let .Ok(token) = try page_token(mut scan.offsets, next) else {
-            return control.failure(503, "unavailable", .None, "retry")
-        }
-        out.field_str("cursor", token)
-    }
-    out.end_object()
-    .{ status: 200, body: std.json.Writer.finish(move out) }
+    finish_page(move out, mut scan.offsets, next - start, if next < roots.len() { .Some(next) } else { .None })
 }
 
 priv fn list_reply(mut e: transactions.Engine, mut pages: Vec<ListScan>, now: u64, tick: u64,
