@@ -69,7 +69,7 @@ ael.Operation(ref.component("postgres"), "execute") {
 }
 
 impl.Bind(ref.component("postgres")) {
-    owns = [impl.glob("pkg/parser/**"), impl.glob("pkg/executor/**"), impl.glob("pkg/catalog/**"), impl.glob("pkg/pgwire/**"), impl.glob("formal/sql_process.py"), impl.glob("formal/extended_process.py"), impl.glob("formal/savepoint_process.py"), impl.glob("formal/psql_dml.py"), impl.glob("formal/psql_process.py"), impl.glob("formal/catalog_joins.py")]
+    owns = [impl.glob("pkg/parser/**"), impl.glob("pkg/executor/**"), impl.glob("pkg/catalog/**"), impl.glob("pkg/pgwire/**"), impl.glob("formal/sql_process.py"), impl.glob("formal/extended_process.py"), impl.glob("formal/savepoint_process.py"), impl.glob("formal/psql_dml.py"), impl.glob("formal/psql_process.py"), impl.glob("formal/catalog_joins.py"), impl.glob("formal/catalog_not_null.py")]
 }
 
 impl.Bind(ref.invariant("sql_observations")) {
@@ -221,6 +221,7 @@ ael.Flow("client_matrix") {
         "Bind catalog CASE arms, comparisons and IN lists before scanning. Compare PostgreSQL 18.7 field types, origins, converted literals, NULL truth values and diagnostics even for unreachable branches and empty results.",
         "Describe a 63-byte public table with psql. Compare name and text operands in anchored patterns, equality and IN with constants and column references. Check duplicate ORDER BY targets by expression identity and integer input error precedence before scanning.",
         "Describe one of 30 primary-key tables with psql. Match selective multi-way catalog queries, duplicate rows, ordering, NULL extension and empty descriptors. Bind all expressions before filtering and retain the engine limit on unfiltered products.",
+        "Compare explicit and primary-key-implied NOT NULL constraints with PostgreSQL 18.7. Check one row per required table column, generated names and definitions, stable distinct identities, table and index nullability, psql descriptions and fresh identities on retry after ADD COLUMN rollback.",
         "With sqlx and PostgreSQL JDBC exercise pooling, prepared bindings, NULL and binary data, rollback and connection reuse after error.",
         ael.Step(ref.component("postgres").operation("protocol")) { action = "Use pgJDBC 42.7.8 in extended mode with prepareThreshold=-1. Commit bytea 00ff, NULL and empty bytes, then insert a fourth row in an explicit transaction. Require 23505 on a duplicate, 25P02 on the next insert and idle after rollback. Borrow the same physical connection again and require autocommit, binary int8 and bytea fields and exactly the three committed rows in key order." },
         "With each of Drizzle, Prisma, SQLAlchemy with Alembic, Django ORM and Active Record use its PostgreSQL provider for schema migration, relation load, parameterized CRUD, uniqueness failure, rollback and reconnect.",
@@ -236,6 +237,7 @@ impl.Bind(ref.flow("client_matrix")) {
         impl.file("formal/psql_dml.py", purpose = "Compare simple and extended UPDATE, bound parameter types, filtered DELETE RETURNING and count(*) on PostgreSQL 18.7 and the release process, including empty results, rollback after a constraint violation and a bound DELETE across ADD COLUMN."),
         impl.file("formal/psql_process.py", purpose = "Replay the identical psql workload and controls, reissue all 11 catalog queries, check transactional changes and compare index definitions for all PostgreSQL keywords. Check catalog sort identity, strict NULL propagation and per-query alias scope. Compare empty UNION descriptors, argument binding, grouped IN cardinality and rollback including unsupported array casts."),
         impl.file("formal/catalog_joins.py", purpose = "Compare a 30-table psql description and selective catalog joins against PostgreSQL 18.7 and reject an oversized Cartesian product on the candidate."),
+        impl.file("formal/catalog_not_null.py", purpose = "Compare pg_constraint, pg_get_constraintdef, pg_attribute and psql descriptions for required columns including a primary key, UTF-8 name collisions and transactional DDL."),
         impl.file("formal/postgres/keywords.tsv", purpose = "Freeze PostgreSQL 18.7 keyword categories for quote_ident and index definition comparisons."),
         impl.file("formal/describe_results.jsonl", purpose = "Preserve PostgreSQL 18.7 command tags, field names, types, modifiers and rows behind the psql display. Only the relation OID varies."),
         impl.file("formal/postgres/JdbcPool.java", purpose = "Observe prepared writes, the fourth row and its byte 0x2a before failure, transaction states and binary results across two logical leases on one pgJDBC connection."),

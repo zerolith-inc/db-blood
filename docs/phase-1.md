@@ -160,6 +160,18 @@ The [catalog join check](../formal/catalog_joins.py) describes one of 30
 primary-key tables and compares selective joins, duplicate rows, NULL
 extension and empty descriptors. An unfiltered 108,000-row product still
 exceeds the engine's 100,000-pair limit.
+The [NOT NULL check](../formal/catalog_not_null.py) compares one
+`pg_constraint` row of type `n` per required column, including primary
+keys. It checks generated names and definitions, table and index
+`attnotnull` flags, psql output and constraint identities across repeated
+reads, ADD COLUMN and rollback. Explicitly named NOT NULL constraints
+remain outside the grammar. The pre-release `ZCT2` schema stores a
+four-byte OID for each required column (at most 6,400 extra bytes per
+table). Earlier `ZCT1` schemas cannot be opened by this build. CREATE and ADD
+reserve all object IDs in one range per statement. Adding a required
+column consumes a durable OID even on rollback. The logical catalog
+record still charges the required flag and each sequence publication
+is charged once.
 This covers Simple Query on the
 qualified `pg_catalog` subset for ordinary public tables and their indexes.
 Catalog comparisons and CASE results resolve untyped strings and NULLs
