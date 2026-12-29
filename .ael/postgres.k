@@ -69,7 +69,7 @@ ael.Operation(ref.component("postgres"), "execute") {
 }
 
 impl.Bind(ref.component("postgres")) {
-    owns = [impl.glob("pkg/parser/**"), impl.glob("pkg/executor/**"), impl.glob("pkg/catalog/**"), impl.glob("pkg/pgwire/**"), impl.glob("formal/sql_process.py"), impl.glob("formal/extended_process.py"), impl.glob("formal/savepoint_process.py"), impl.glob("formal/retired_portal.py")]
+    owns = [impl.glob("pkg/parser/**"), impl.glob("pkg/executor/**"), impl.glob("pkg/catalog/**"), impl.glob("pkg/pgwire/**"), impl.glob("formal/sql_process.py"), impl.glob("formal/extended_process.py"), impl.glob("formal/savepoint_process.py"), impl.glob("formal/retired_portal.py"), impl.glob("formal/dbeaver_process.py")]
 }
 
 impl.Bind(ref.invariant("sql_observations")) {
@@ -228,6 +228,9 @@ impl.Bind(ref.flow("client_matrix")) {
         impl.file("nix/sqlancer.nix", purpose = "Run the JDBC probe with the pinned PostgreSQL driver and Unix socket transport."),
         impl.file("formal/postgres/compat.py", purpose = "Check the frozen JDBC transcript on PostgreSQL 18.7, reject mutations and compare the same workload on the peer."),
         impl.file("formal/postgres/describe_notes.sql", purpose = "Match every catalog query issued by psql 18.7 for the notes table, normalizing its single generated OID."),
+        impl.file("formal/dbeaver_process.py", purpose = "Compare DBeaver catalog results, pgJDBC metadata and committed row edits with PostgreSQL 18.7 on main or a fork, pair generated identifiers one to one, reject changed schemas and require the parent to lack the fork's tables."),
+        impl.file("formal/postgres/DBeaver.java", purpose = "Replay the captured DBeaver sessions with pgJDBC 42.7.8, read schemas, tables, columns, primary keys, indexes and foreign keys through DatabaseMetaData and edit rows."),
+        impl.file("formal/postgres/dbeaver.sql", purpose = "Freeze the statements that DBeaver 26.2.0 sent to PostgreSQL 18.7 while connecting and browsing a table's columns. The trace has no index or foreign key query."),
         impl.file("formal/postgres/local_server.py", purpose = "Record psql 18.7 parameterized CRUD, a duplicate key recovered with a savepoint, table description and index names on PostgreSQL. Product and other client runs remain separate.")
     ]
 }
