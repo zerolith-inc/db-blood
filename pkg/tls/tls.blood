@@ -1,0 +1,101 @@
+namespace tls
+
+// A certificate or key that cannot start a server, or a failed connection.
+@derive(Copy, Eq, Show)
+pub enum Error { Configuration, Connection }
+
+@derive(Copy) @repr(transparent)
+pub struct Context { priv raw: u64 }
+@derive(Copy) @repr(transparent)
+priv struct Connection { priv raw: u64 }
+
+pub extern service OpenSsl {
+    priv fn context(cert: [u8], key: [u8]) -> Option<Context> = "zdb_tls_context"
+    priv fn context_free(move ctx: Context) = "zdb_tls_context_free"
+    priv fn accept(ctx: Context) -> Option<Connection> = "zdb_tls_accept"
+    priv fn free(move conn: Connection) = "zdb_tls_free"
+    priv fn feed(conn: Connection, raw: [u8]) -> i32 = "zdb_tls_feed"
+    priv fn read(conn: Connection, mut out: [u8]) -> i64 = "zdb_tls_read"
+    priv fn write(conn: Connection, data: [u8]) -> i32 = "zdb_tls_write"
+    priv fn pending(conn: Connection, mut out: [u8]) -> u64 = "zdb_tls_pending"
+    priv fn shutdown(conn: Connection) = "zdb_tls_shutdown"
+}
+
+/// Parse PEM text. The key must match the first certificate.
+pub fn Context.load(cert: [u8], key: [u8]) -> Context needs { OpenSsl } fails { Error } {
+    OpenSsl.context(cert, key) ?? fail Error.Configuration
+}
+
+pub fn Context.close(ctx: Context) needs { OpenSsl } { OpenSsl.context_free(ctx) }
+
+priv const CHUNK: u64 = 262144
+
+// The server side of one connection. Close it exactly once.
+pub struct Stream {
+    priv conn: Connection,
+    // Bytes to send as they are, in protocol order.
+    wire: std.bytes.Bytes,
+    // Plaintext at the front of the caller's output, already in wire.
+    priv sealed: u64 = 0,
+    priv ended: bool = false,
+}
+
+/// Start with a plaintext reply that precedes the handshake, if any.
+pub fn Stream.accept(ctx: Context, preface: [u8] = []) -> Stream needs { OpenSsl } fails { Error } {
+    let conn = OpenSsl.accept(ctx) ?? fail Error.Connection
+    let wire = std.bytes.Bytes.new()
+    wire.push_bytes(preface)
+    .{ conn, wire }
+}
+
+/// No plaintext can follow after the peer's close_notify.
+pub fn Stream.ended(s: Stream) -> bool { s.ended }
+
+priv fn Stream.collect(mut s: Stream) needs { OpenSsl } {
+    let block: [u8; 16384] = [0; 16384]
+    loop {
+        let n = OpenSsl.pending(s.conn, mut block)
+        if n == 0 { return }
+        s.wire.push_bytes(block[..n])
+    }
+}
+
+/// Decrypt every complete record. Replies to the peer, including a fatal
+/// alert, are queued in wire even when this fails.
+pub fn Stream.receive(mut s: Stream, raw: [u8], mut plain: std.bytes.Bytes) needs { OpenSsl } fails { Error } {
+    if OpenSsl.feed(s.conn, raw) != 1 { fail Error.Connection }
+    let block: [u8; 16384] = [0; 16384]
+    let n = 1i64
+    while n > 0 {
+        n = OpenSsl.read(s.conn, mut block)
+        if n > 0 { plain.push_bytes(block[..n.to_u64()]) }
+    }
+    s.collect()
+    if n == -1 { s.ended = true }
+    if n == -2 { fail Error.Connection }
+}
+
+/// Encrypt the front of output once earlier ciphertext has left. The caller
+/// keeps that plaintext until sent reports the last ciphertext byte.
+pub fn Stream.seal(mut s: Stream, output: [u8]) needs { OpenSsl } fails { Error } {
+    if s.wire.len() != 0 || output.is_empty() { return }
+    let n = if output.len() < CHUNK { output.len() } else { CHUNK }
+    if OpenSsl.write(s.conn, output[..n]) != 1 { fail Error.Connection }
+    s.sealed = n
+    s.collect()
+}
+
+/// Return how much of the caller's output has completely left.
+pub fn Stream.sent(mut s: Stream, n: u64) -> u64 {
+    s.wire.consume(n)
+    if s.wire.len() != 0 { return 0 }
+    std.mem.replace(mut s.sealed, 0)
+}
+
+/// Queue close_notify after the last output.
+pub fn Stream.finish(mut s: Stream) needs { OpenSsl } {
+    OpenSsl.shutdown(s.conn)
+    s.collect()
+}
+
+pub fn Stream.close(s: Stream) needs { OpenSsl } { OpenSsl.free(s.conn) }

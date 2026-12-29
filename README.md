@@ -61,17 +61,39 @@ nix develop -c python3 -I formal/local_process.py "$out/bin/zerolith"
 
 For your own queries, see [Start a persistent local server](docs/development.md#start-a-persistent-local-server).
 
+### Branch a local database
+
+[Create the local credentials](docs/development.md#start-a-persistent-local-server)
+once. In both shells, use the same Unix account and run the following from the
+repository root inside `nix develop`.
+
+```sh
+out=$(nix build --no-link --print-out-paths)
+export PATH="$out/bin:$PATH"
+export ZEROLITH_ADMIN_FILE="$HOME/.zerolith-local/operator"
+export ZEROLITH_ADMIN_SOCKET="$HOME/.zerolith-local/admin.sock"
+export ZEROLITH_STATE_DIR="$HOME/.zerolith-local/requests"
+install -d -m 700 "$ZEROLITH_STATE_DIR"
+export PGPASSFILE="$HOME/.zerolith-local/pgpass" PGUSER=postgres
+export PGHOST=127.0.0.1 PGPORT=5432 PGSSLMODE=disable PGREQUIREAUTH=scram-sha-256
+```
+
+[Start the server and compare two branches](docs/phase-1.md#1-give-an-agent-a-work-branch).
+Keep the request directory for retries. The local management socket grants
+administrator access to the server's Unix account.
+
 ## What works today
 
 | Entry point | What you can try |
 | --- | --- |
 | [Storage engine](docs/branch-kv.md) | Copy-on-write branches, historical reads, snapshots, two-sided diffs and local recovery. |
 | [Direct SQL](docs/verification-map.md#m5-branching-and-ddl) | Change rows, columns and indexes on separate branches. Compare query results with PostgreSQL 18. |
-| [Local server](docs/development.md#sql-and-protocol-coverage) | Connect as an administrator to `main` on loopback. Try basic DDL and DML, transactions, savepoints and prepared statements. |
+| [Local server](docs/development.md#sql-and-protocol-coverage) | Connect on loopback as an administrator or with branch-scoped credentials. Try basic DDL and DML, transactions, savepoints and prepared statements. |
+| [Management CLI](docs/phase-1.md#1-give-an-agent-a-work-branch) | Create databases, create and compare branches, issue scoped credentials, inspect history and move a committed SQL view to a new database. |
 
 [Phase 1](docs/phase-1.md) targets PostgreSQL application compatibility, S3-backed
-storage and isolated workspaces for agents. Branch management through the CLI,
-branch-scoped connections, reviewed changes, and replicated deployments are still in development.
+storage and isolated workspaces for agents. Reviewed changes and replicated
+deployments are still in development.
 
 ## How we check the engine
 

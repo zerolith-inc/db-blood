@@ -9,7 +9,7 @@ pub enum Error { Invalid, Failed, MissingSavepoint, ReadOnly, Serialization, Loc
 @derive(Copy, Eq, Show)
 pub enum Resolution { Published(u64), ReadOnly, RolledBack }
 
-priv struct Savepoint { scope_id: u64, name: str, edits: u64, ranges: u64, mark: u64, cost: LogicalCost }
+priv struct Savepoint { scope_id: u64, name: str, edits: u64, temporary: u64, ranges: u64, mark: u64, cost: LogicalCost }
 pub struct Span { lower: Vec<u8>, upper: Option<Vec<u8>> }
 priv struct Transaction {
     id: u64,
@@ -17,6 +17,8 @@ priv struct Transaction {
     access: branches.Access,
     level: Isolation,
     read_only: bool,
+    connection: u64 = 0, blocked_by: u64 = 0,
+    snapshot_taken: bool = false,
     reader: u64,
     portals: Map<str, PortalView> = Map.new(),
     executing: bool,
@@ -25,9 +27,12 @@ priv struct Transaction {
     visible_edits: u64,
     prior_edits: u64,
     prior_ranges: u64,
+    principal: Option<str> = .None,
+    tracking: Option<str> = .None,
     account: Option<u64> = .None,
     cost: LogicalCost = .{},
     prior_cost: LogicalCost = .{},
+    temp: PrivateView = .{},
     edits: Vec<types.Change>,
     ranges: Vec<Reservation>,
     scopes: Vec<Savepoint>,
@@ -48,9 +53,11 @@ pub linear struct Engine {
     priv instance: u64,
     priv active: Vec<Transaction>,
     priv accounts: Vec<Account> = [],
+    priv advisory: Vec<Advisory> = [],
     priv manager: locks.Manager,
     priv next: u64,
     priv trace: Option<Vec<Span>>,
+    priv until: u64 = 0,
 }
 
 pub fn Engine.new(move db: branches.Database) -> Engine {
@@ -59,6 +66,8 @@ pub fn Engine.new(move db: branches.Database) -> Engine {
 
 // An open instance owns its transaction numbers, including after a reopen.
 pub fn Engine.instance_id(e: Engine) -> u64 { e.instance }
+
+pub fn Engine.lock_blocked(e: Engine, id: u64) -> bool { e.manager.blocked(id) }
 
 pub fn Engine.close(move e: Engine) needs { std.sys.Fs } {
     let Engine { db, .. } = move e
@@ -169,9 +178,11 @@ pub fn Engine.start_at(mut e: Engine, id: u64, now: u64)
 
 // Admission precedes any relation wait. The reader is opened only
 // after the lock is granted, using the successful attempt's access.
-priv fn admit_statement(mut e: Engine, i: u64, now: u64) -> branches.Access
+priv fn admit_statement(mut e: Engine, i: u64, now: u64, reader: u64 = 0) -> branches.Access
     needs { std.sys.Fs, commit.Events } fails { Error, branches.Error } {
-    try { e.db.readmit(e.active[i].access, now)? } catch {
+    let held = if reader != 0 { reader } else { e.active[i].reader }
+    let binding: Option<u64> = if held == 0 { .None } else { .Some(held) }
+    try { e.db.readmit(e.active[i].access, now, binding)? } catch {
         err => { e.reject(e.active[i].id)?; fail err },
     }
 }
@@ -194,11 +205,13 @@ priv fn start_with(mut e: Engine, i: u64, admission: Result<(branches.Access, u6
     e.active[i].access = access
     e.active[i].reader = reader
     let prior_edits = e.active[i].edits.len()
+    e.active[i].temp.visible = e.active[i].temp.edits.len()
     e.active[i].visible_edits = prior_edits
     e.active[i].prior_edits = prior_edits
     e.active[i].prior_ranges = e.active[i].ranges.len()
     e.active[i].prior_cost = e.active[i].cost
     e.active[i].probe_mark = .None
+    e.active[i].snapshot_taken = true
     e.active[i].executing = true
 }
 
@@ -213,7 +226,9 @@ priv fn finish_reader(mut e: Engine, i: u64) fails { branches.Error } {
 pub fn Engine.end_statement(mut e: Engine, id: u64) fails { Error, branches.Error } {
     let i = require_state(e, id, true)?
     if !fixed(e.active[i].level) { finish_reader(mut e, i)? }
+    e.active[i].temp.selected = false
     e.active[i].executing = false
+    e.db.suspend(mut e.active[i].access)
     e.active[i].locked = .None
 }
 
@@ -225,8 +240,10 @@ pub fn Engine.abort(mut e: Engine, id: u64) fails { Error, branches.Error } {
     if account is .Some(slot) { refund(mut e.accounts[slot].usage, cost) }
 }
 
-priv fn remove_transaction(mut e: Engine, i: u64) fails { Error, branches.Error } {
+priv fn remove_transaction(mut e: Engine, i: u64) fails { branches.Error } {
     let id = e.active[i].id
+    e.db.suspend(mut e.active[i].access)
+    rollback_advisory(mut e, i, 0)
     e.manager.finish(id)
     discard_portals(mut e, i, 0)?
     finish_reader(mut e, i)?
@@ -255,7 +272,7 @@ priv fn observe_allocations(mut e: Engine, i: u64, committing: bool) fails { bra
 
 pub fn Engine.has_writes(e: Engine, id: u64) -> bool fails { Error } {
     let tx = e.active[require_state(e, id, false)?]
-    !tx.edits.is_empty() || !tx.ranges.is_empty()
+    !tx.edits.is_empty() || !tx.ranges.is_empty() || !tx.temp.edits.is_empty()
 }
 
 pub fn Engine.commit_tx(mut e: Engine, id: u64, now: u64, actor: Option<branches.Actor> = .None) -> Resolution
@@ -268,13 +285,17 @@ pub fn Engine.commit_tx(mut e: Engine, id: u64, now: u64, actor: Option<branches
         return .RolledBack
     }
     let branch = e.active[i].branch
-    match try e.db.readmit(e.active[i].access, now) {
+    let tracking = e.active[i].tracking.clone()
+    match try e.db.readmit(e.active[i].access, now, .Some(e.active[i].reader)) {
         .Ok(access) => e.active[i].access = access,
         .Err(err) => { e.abort(id)?; fail err },
     }
     if !e.has_writes(id)? {
         observe_allocations(mut e, i, true)?
         e.abort(id)?
+        if tracking is .Some(key) && actor is .Some(by) {
+            let _ = e.db.record_work(now, by, "\0work:$key", .{ kind: "readonly", name: key.clone(), target: branch }, [])?
+        }
         return .ReadOnly
     }
     // Validate serializable writers in publication order. A read-only
@@ -299,5 +320,19 @@ pub fn Engine.commit_tx(mut e: Engine, id: u64, now: u64, actor: Option<branches
     let account = e.active[i].account
     let cost = e.active[i].cost
     remove_transaction(mut e, i)?
-    .Published(publish_charged(mut e, account, cost, branch, move changes, now, actor)?)
+    .Published(publish_charged(mut e, account, cost, branch, move changes, now, actor, tracking)?)
+}
+
+pub fn Engine.disconnect_peer(mut e: Engine) needs { std.sys.Fs } fails { branches.Error } {
+    e.db.disconnect_peer()?
+}
+
+// A READ COMMITTED statement can already have released its reader. The
+// first snapshot still closes the window for changing isolation.
+pub fn Engine.configure(mut e: Engine, id: u64, level: Isolation, read_only: bool) -> bool fails { Error } {
+    let i = require_state(e, id, false)?
+    if e.active[i].snapshot_taken || e.active[i].access.reader().is_some() { return false }
+    e.active[i].level = level
+    e.active[i].read_only = read_only
+    true
 }

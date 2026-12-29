@@ -1,0 +1,189 @@
+namespace executor
+
+priv fn system_attributes(mut data: CatalogData, id: str) {
+    for (name, number, kind) in [("tableoid", "-6", "26"), ("cmax", "-5", "29"), ("xmax", "-4", "28"),
+        ("cmin", "-3", "29"), ("xmin", "-2", "28"), ("ctid", "-1", "27")] {
+        data.attributes.push([.Some(id.clone()), .Some(name.clone()), .Some(kind.clone()), .Some(number.clone()),
+            .Some("-1"), .Some("t"), .Some("f"), .Some(""), .Some(""), .Some("f"), .Some("0")])
+    }
+}
+
+// Use the same identities for regclass lookup and the exposed virtual relations.
+priv fn add_system_relations(mut data: CatalogData) fails { catalog.Error } {
+    for name in catalog.system_tables() {
+        let .Ok(columns) = try catalog_fields(name) else { fail catalog.Error.Corrupt }
+        let id = "${columns[0].table_oid}"
+        add_class(mut data, id, name, false, true, "11", "pg_catalog", false)
+    }
+}
+
+priv fn index_opclass(kind: keys.Kind, pattern: str, oid: u64) -> str fails { catalog.Error } {
+    if pattern == "varchar_pattern_ops" { return "4218" }
+    if pattern == "text_pattern_ops" { return "4217" }
+    match oid {
+        21 => return "1979", 700 => return "10012", 701 => return "3123", 1042 => return "10004", 1082 => return "3122",
+        1083 => return "10038", 1114 => return "3128", 1184 => return "3127", 1186 => return "10022", 1700 => return "3125",
+        2950 => return "10065", _ => {},
+    }
+    match kind {
+        .Int4 => "1978", .Bigint => "3124", .TextC | .Varchar(_) => "3126",
+        .Boolean => "10003", .Bytea => "10006", _ => fail catalog.Error.Corrupt,
+    }
+}
+
+priv fn deparse_value(table: catalog.Table, expr: Scalar, domain: bool = false) -> str fails { NotFound } {
+    match expr.op {
+        .Literal => {
+            let .Some(value) = expr.value else { return "NULL" }
+            if numeric_type(expr.field.oid) { return value.clone() }
+            if expr.field.oid == 16 { return if value == "t" { "true" } else { "false" } }
+            let escaped = std.text.replace(value, "'", "''")
+            "'$escaped'"
+        },
+        .Input(i) => if domain { "VALUE" } else { identifier(table.columns[i].name) },
+        .Convert => {
+            let value = deparse_value(table,expr.args[0],domain)?
+            let kind = match expr.field.oid { 1700 => "numeric", 20 => "bigint", 23 => "integer", 25 => "text", _ => fail NotFound {} }
+            "($value)::$kind"
+        },
+        .Math(op) | .Compare(op) => {
+            let left = deparse_value(table,expr.args[0],domain)?
+            let right = deparse_value(table,expr.args[1],domain)?
+            "($left $op $right)"
+        },
+        _ => fail NotFound {},
+    }
+}
+
+priv fn information_column(mut data: CatalogData, id: str, schema: str, table: str, col: catalog.Field, number: u64,
+    default_value: Option<str>, generated: Option<str>) fails { catalog.Error } {
+    let oid = field_oid(col)
+    let (display, typname) = type_names(oid)?
+    if scalar_element(oid) != 0 { display = "ARRAY" }
+    let precision: Option<str> = .None
+    let scale: Option<str> = .None
+    if col.numeric is .Some(modifier) && modifier >= 4 {
+        precision = .Some("${(modifier-4)>>16}")
+        scale = .Some("${numeric_scale(modifier)}")
+    } else if catalog_integer(oid) {
+        precision = .Some(match oid { 21 => "16", 23 => "32", _ => "64" })
+        scale = .Some("0")
+    } else if oid == 700 || oid == 701 { precision = .Some(if oid == 700 { "24" } else { "53" }) }
+    let moment: Option<str> = if !temporal_type(oid) { .None } else if oid == 1082 { .Some("0") }
+        else { .Some(if col.precision >= 0 { "${col.precision}" } else { "6" }) }
+    let max_length: Option<str> = if col.kind is .Varchar(n) && n > 0 { .Some("$n") } else { .None }
+    let octets: Option<str> = if oid == 19 || oid == 25 || oid == 1043 || (oid == 1042 && max_length.is_some()) {
+        if col.kind is .Varchar(n) && n > 0 { .Some("${n.to_u64()*4}") } else { .Some("1073741824") }
+    } else { .None }
+    let radix: Option<str> = if col.numeric.is_some() { .Some("10") } else if precision.is_some() { .Some("2") } else { .None }
+    let identity = !col.identity.is_empty()
+    let maximum = if col.kind == .Bigint { "9223372036854775807" } else { "2147483647" }
+    data.info_columns.insert("$id $number", [.Some(data.database.clone()), .Some(schema.clone()), .Some(table.clone()),
+        .Some(col.name.clone()), .Some("$number"), default_value.clone(), .Some(if col.required { "NO" } else { "YES" }),
+        .Some(display), max_length, octets, precision, radix, scale, moment, .None, .None, .None, .None, .None,
+        .None, .None, .None, .None, .None, .None, .Some(data.database.clone()), .Some("pg_catalog"), .Some(typname),
+        .None, .None, .None, .None, .Some("$number"), .Some("NO"), .Some(if identity { "YES" } else { "NO" }),
+        if identity { .Some(if col.identity == "a" { "ALWAYS" } else { "BY DEFAULT" }) } else { .None },
+        if identity { .Some("1") } else { .None }, if identity { .Some("1") } else { .None },
+        if identity { .Some(maximum) } else { .None }, if identity { .Some("1") } else { .None },
+        .Some("NO"), .Some(if col.generated.is_empty() { "NEVER" } else { "ALWAYS" }),
+        generated.clone(), .Some("YES")])
+}
+
+// Use the bootstrap heap's order and identities for catalog scans. The
+// resolver still exposes only system relations with supported descriptors.
+priv fn relation_rows(data: CatalogData) -> Vec<Vec<Option<str>>> {
+    let rows: Vec<Vec<Option<str>>> = []
+    for record in bootstrap_relations() {
+        let p = record.split(" ")
+        rows.push([.Some(p[0].clone()), .Some(p[1].clone()), .Some(p[2].clone()), .Some("0"),
+            .Some(p[5].clone()), .Some("0"), .Some(p[9].clone()), .Some(p[8].clone()),
+            .Some("p"), .Some(p[4].clone()), .Some("0"), .Some(p[10].clone()), .Some(p[11].clone()),
+            .Some("f"), .Some("f"), .Some(p[12].clone()), .Some("f"), .None, .None,
+            .Some(p[6].clone()), .Some(p[7].clone()), .Some(p[3].clone()), .Some("10")])
+    }
+    let current = data.classes.clone()
+    current.sort_by { a,b => class_order(data,a).cmp(class_order(data,b)) }
+    let additions: Vec<Vec<Option<str>>> = []
+    for row in move current {
+        if row[2] == .Some("11") { continue }
+        if row[0] is .Some(id) && data.trigger_order.contains(id) { row[12] = .Some("t") }
+        row.push(.Some("10"))
+        additions.push(move row)
+    }
+    let counts: Map<str,u64> = Map.new()
+    for attr in data.attributes {
+        if attr[0] is .Some(id) && attr[3] is .Some(n) && !n.starts_with("-") {
+            counts.insert(id.clone(), (counts.get_cloned(id) ?? 0)+1)
+        }
+    }
+    let result: Vec<Vec<Option<str>>> = []
+    for row in fill_slots(move rows, move additions, pg_class_slots()) {
+        let id = row[0].clone() ?? ""
+        let physical = row[9] != .Some("v")
+        let heap = row[9] == .Some("r") || row[9] == .Some("t")
+        let n = counts.get_cloned(id) ?? 0
+        result.push([row[0].clone(),row[1].clone(),row[2].clone(),row[21].clone(),row[3].clone(),row[22].clone(),row[4].clone(),if physical { row[0].clone() } else { .Some("0") },
+            row[5].clone(),row[19].clone(),row[20].clone(),.Some("0"),.Some("0"),row[6].clone(),row[7].clone(),.Some("f"),row[8].clone(),row[9].clone(),.Some("$n"),
+            row[10].clone(),row[11].clone(),row[12].clone(),.Some("f"),row[13].clone(),row[14].clone(),.Some("t"),row[15].clone(),row[16].clone(),.Some("0"),
+            .Some(if heap { "3" } else { "0" }),.Some(if heap { "1" } else { "0" }),.None,row[17].clone(),row[18].clone()])
+    }
+    result
+}
+
+priv fn type_rows(data: CatalogData) -> Vec<Vec<Option<str>>> {
+    let rows: Vec<Vec<Option<str>>> = []
+    for record in bootstrap_types() {
+        let parts = record.split("\t")
+        let row: Vec<Option<str>> = []
+        for i in 0..32 {
+            row.push(if parts[i].is_empty() { .None } else { .Some(parts[i].clone()) })
+        }
+        rows.push(move row)
+    }
+    for ty in data.types {
+        if ty.kind != "d" || (std.num.parse_u64(ty.id) ?? 0) < 16384 { continue }
+        let base: Option<Vec<Option<str>>> = .None
+        let vector: Option<Vec<Option<str>>> = .None
+        for row in rows {
+            if row[0] == .Some(ty.base.clone()) { base = .Some(row.clone()) }
+            if row[13] == .Some(ty.base.clone()) && row[7] == .Some("A") { vector = .Some(row.clone()) }
+        }
+        let .Some(domain) = base else { continue }
+        let .Some(array) = vector else { continue }
+        array[0] = .Some(ty.array.clone())
+        array[1] = .Some("_${ty.name}")
+        array[2] = .Some(ty.namespace_id.clone())
+        array[13] = .Some(ty.id.clone())
+        rows.push(move array)
+        domain[0] = .Some(ty.id.clone())
+        domain[1] = .Some(ty.name.clone())
+        domain[2] = .Some(ty.namespace_id.clone())
+        domain[6] = .Some("d")
+        domain[8] = .Some("f")
+        domain[14] = .Some(ty.array.clone())
+        domain[15] = .Some("2597")
+        domain[17] = .Some("2598")
+        domain[19] = .Some("0")
+        domain[20] = .Some("0")
+        domain[24] = .Some(ty.required.clone())
+        domain[25] = .Some(ty.base.clone())
+        domain[30] = ty.default_value.clone()
+        rows.push(move domain)
+    }
+    for ty in data.row_types {
+        for array in [false, true] {
+            rows.push([.Some(if array { ty.array.clone() } else { ty.id.clone() }),
+                .Some(if array { "_${ty.name}" } else { ty.name.clone() }), .Some(ty.namespace_id.clone()),
+                .Some("10"), .Some("-1"), .Some("f"), .Some(if array { "b" } else { "c" }),
+                .Some(if array { "A" } else { "C" }), .Some("f"), .Some("t"), .Some(","),
+                .Some(if array { "0" } else { ty.relation.clone() }), .Some(if array { "6179" } else { "0" }),
+                .Some(if array { ty.id.clone() } else { "0" }), .Some(if array { "0" } else { ty.array.clone() }),
+                .Some(if array { "750" } else { "2290" }), .Some(if array { "751" } else { "2291" }),
+                .Some(if array { "2400" } else { "2402" }), .Some(if array { "2401" } else { "2403" }),
+                .Some("0"), .Some("0"), .Some(if array { "3816" } else { "0" }),
+                .Some("d"), .Some("x"), .Some("f"), .Some("0"), .Some("-1"), .Some("0"), .Some("0"), .None, .None, .None])
+        }
+    }
+    rows
+}

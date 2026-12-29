@@ -157,8 +157,10 @@ impl.Bind(ref.invariant("historical_views")) {
         impl.file("pkg/executor/select_attributes_tests.blood", purpose = "Resolve system attributes and a quoted column at the retained cut after live ALTER TABLE. Check the original rows against the relation OID."),
         impl.file("pkg/executor/history_error_tests.blood", purpose = "Resolve DML and locking SELECT against the acquired schema after live DDL. Reject before any scan or publication even while the live relation is locked."),
         impl.file("pkg/executor/history_tests.blood", purpose = "Read the original SQL schema, rows and index after live DDL, rollback, collection and restart. Deny writes and row locks and release the reader only at disconnect."),
+        impl.file("formal/local_workspace.py", purpose = "Replay the pinned demo and divergent SQL vectors over psql and the release CLI. Compare both sides and all three cuts after parent retirement and two process kills."),
         impl.file("formal/HistoryClock.tla", purpose = "Order explicit history selection, clock correction, restart and a new branch deadline installed after admission."),
         impl.file("formal/HistoryClock.cfg", purpose = "Check inclusive retention, durable expiry and stale dispatch against the new deadline."),
+        impl.file("pkg/branches/comparison_clock_tests.blood", purpose = "After rejection on a missing comparison endpoint, keep expiry of an explicit cut across clock rollback and restart in both orders. Head and pin lookups alone leave the history bound unchanged."),
         impl.file("pkg/branches/managed_tests.blood", purpose = "After clock rollback, bound ordinary history by the durable time floor while rejecting future selectors."),
         impl.file("formal/RowDiff.lean", purpose = "Prove reversible edits per stable key and per full-row count under append-only NULL extension."),
         impl.file("pkg/catalog/row_diff_tests.blood", purpose = "Replay ordered changes on both sides of the same base, including changed keys, duplicates and NULLs across added columns."),
@@ -176,6 +178,8 @@ impl.Bind(ref.invariant("historical_views")) {
 
 impl.Bind(ref.invariant("branch_cut")) {
     verified_by = [
+        impl.file("pkg/branches/retained_graph_tests.blood", purpose = "Bind shared forks to shared data and recover the last source cut through each selector, including tombstones and tied times."),
+        impl.file("pkg/branches/creation_tests.blood", purpose = "Reject redirected fork and template predecessors and mismatched retained source branches while permitting collection after retirement."),
         impl.file("pkg/branches/managed_tests.blood", purpose = "Check committed decisions and conflicts across a lost WAL response, checkpoint, TTL changes, pinned reads and name reuse."),
         impl.file("pkg/executor/retention_tests.blood", purpose = "Fork during private parent DDL and keep the child schema, rows and index separate through restore."),
         impl.file("formal/ForkOrder.tla", purpose = "Inherit the version immediately preceding the fork in commit order."),
@@ -188,6 +192,7 @@ impl.Bind(ref.invariant("branch_cut")) {
 
 impl.Bind(ref.invariant("reachable_history")) {
     verified_by = [
+        impl.file("pkg/branches/retained_graph_tests.blood", purpose = "Reject a missing live head or a skipped historical cut witnessed by SQL attribution or a receipt. Allow pruning before the window predecessor."),
         impl.file("pkg/branches/managed_tests.blood", purpose = "Check committed decisions and conflicts across a lost WAL response, checkpoint, TTL changes, pinned reads and name reuse."),
         impl.file("pkg/branches/comparison_tests.blood", purpose = "Pin the latest common base and both selected views across retirement and collection. Check independent readers and cleanup on failure."),
         impl.file("formal/ExpiryFloor.tla", purpose = "Remember crossed deadlines across crashes and backwards clock adjustments without publishing an edit."),
@@ -199,12 +204,14 @@ impl.Bind(ref.invariant("reachable_history")) {
         impl.file("formal/archive_gc.py", purpose = "Recheck dependencies immediately before deletion."),
         impl.file("formal/Retention.tla", purpose = "Model a grandchild relying on a deletion during WAL trimming, checkpoint publication and recovery."),
         impl.file("pkg/branches/codec_tests.blood", purpose = "Validate retained links and strictly ordered immutable runs before publication."),
+        impl.file("pkg/branches/snapshot_scope_tests.blood", purpose = "Require the retained pin and restore decisions to agree with the recorded snapshot cut, including after release."),
         impl.file("formal/Compaction.lean", purpose = "Prove lookup and two-sided net change preservation between protected cuts."),
         impl.file("pkg/branches/recovery_tests.blood", purpose = "Combine checkpoint failure, interrupted recovery and a lost write reply on the same simulated disk."),
         impl.file("pkg/branches/compact_tests.blood", purpose = "Check live roots, independent readers and physical pruning of obsolete edits."),
         impl.file("pkg/commit/generation_tests.blood", purpose = "Check immutable run reuse, selector validation and repeated recovery across 38 simulated disk interruptions."),
         impl.file("pkg/commit/checkpoint_history_tests.blood", purpose = "Bind an immutable generation to its predecessor, committed WAL and ordered blocks even for equivalent layouts."),
         impl.file("pkg/commit/checkpoint_selection_tests.blood", purpose = "Replace selectors, heads, runs and WAL contents on disk before staging, at publication and before collection. Require refusal without deleting the previous WAL, including after replay."),
+        impl.file("pkg/commit/checkpoint_receipt_tests.blood", purpose = "Reject a substituted or missing receipt during checkpoint publication and a foreign manifest receipt before append."),
         impl.file("pkg/commit/checkpoint_wal_tests.blood", purpose = "Refuse checkpoint publication and collection when the open journal, durable head and validated WAL disagree."),
         impl.file("formal/Retention.cfg", purpose = "Check NoResurrection across all reachable retention states.")
     ]

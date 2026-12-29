@@ -1,0 +1,168 @@
+namespace executor
+
+@derive(std.Json)
+priv struct DomainRule { name: str, expression: str }
+
+@derive(std.Json)
+priv struct Domain {
+    schema: str, name: str, base: u64, oid: u32 = 0, required: bool = false,
+    rules: Vec<DomainRule> = [], default_expr: str = "", default_sql: str = "",
+}
+
+priv fn domain_name(names: std.json.Value) -> (str,str) fails { NotFound } {
+    if names.len() == 0 || names.len() > 2 { fail NotFound {} }
+    let schema = if names.len() == 2 { attribute(names.at(0)?.get("String")?,"sval")? } else { "" }
+    (schema,attribute(names.at(names.len()-1)?.get("String")?,"sval")?)
+}
+
+priv fn domain_lookup(data: CatalogData, names: std.json.Value) -> Option<Domain> fails { NotFound } {
+    if data.domains.is_empty() { return .None }
+    let (schema,name) = domain_name(names)?
+    if !schema.is_empty() { return data.domains.get_cloned(relation_name(schema,name)) }
+    for space in data.path {
+        if data.domains.get_cloned(relation_name(space,name)) is .Some(domain) { return .Some(domain) }
+    }
+    .None
+}
+
+priv fn load_domains(mut data: CatalogData, mut e: transactions.Engine, tx: u64)
+    fails { transactions.Error, branches.Error, catalog.Error } {
+    let range = catalog.domains()
+    for entry in e.scan(tx,range.lower,range.upper)? {
+        let bytes = entry.value ?? fail catalog.Error.Corrupt
+        let raw = std.text.from_utf8(bytes) ?? fail catalog.Error.Corrupt
+        let domain = std.json.decode<Domain>(raw) ?? fail catalog.Error.Corrupt
+        let key = relation_name(domain.schema,domain.name)
+        if catalog.domain_key(key)? != entry.key { fail catalog.Error.Corrupt }
+        let display = if data.path.contains(domain.schema) { identifier(domain.name) }
+            else { "${identifier(domain.schema)}.${identifier(domain.name)}" }
+        let namespace_id = data.namespace_ids.get_cloned(domain.schema) ?? "0"
+        let base = catalog.Table { name: "", columns: [], indexes: [] }
+        for i in 0..domain.rules.len() {
+            let rule = domain.rules[i]
+            let raw = std.json.Value.parse(rule.expression) ?? fail catalog.Error.Corrupt
+            let id = "${domain.oid.to_u64()+1+i}"
+            data.constraints.push([.Some(id.clone()),.Some(rule.name.clone()),.Some("c"),.Some("f"),.Some("f"),
+                .Some("0"),.Some("0"),.Some("0"),.Some("0"),.Some("f"),.Some("t"),.Some(" "),.Some(" "),
+                .Some(namespace_id.clone()),.None,.None,.Some("${domain.oid}"),.Some(" "),.Some("f")])
+            let predicate: Option<Scalar> = try domain_predicate(domain.base,raw)
+            if predicate is .Some(expr) &&
+                (try deparse_value(base,expr,true)) is .Ok(text) {
+                data.constraint_defs.insert(id,"CHECK $text")
+            }
+        }
+        data.types.push(.{ id: "${domain.oid}", name: domain.name.clone(), display, array: "${domain.oid-1}",
+            collation: if domain.base == 25 { "100" } else { "0" }, kind: "d", namespace_id,
+            default_value: if domain.default_sql.is_empty() { .None } else { .Some(domain.default_sql.clone()) },
+            required: pg_bool(domain.required), delimiter: ",", element: "0", input: "domain_in", base: "${domain.base}", procedure: "2597" })
+        data.domains.insert(key,move domain)
+    }
+}
+
+priv fn domain_predicate(base: u64, node: std.json.Value) -> Scalar fails { NotFound, Diagnostic } {
+    let columns: Vec<CatalogColumn> = [.{ field: .{ name: "value", oid: base } }]
+    catalog_truth(catalog_expr(.{},columns,node)?)?
+}
+
+priv fn domain_definition(node: std.json.Value, schema: str, name: str) -> Domain fails { NotFound, Diagnostic } {
+    parser.value_fields(node,["domainname","typeName","constraints"])?
+    let ty = node.get("typeName")?
+    parser.value_fields(ty,["names","typemod","location"])?
+    let base = match catalog_name(ty.get("names")?)? {
+        "int2" => 21u64, "int4" => 23u64, "int8" => 20u64, "text" => 25u64, "bool" => 16u64,
+        "numeric" => 1700u64, _ => fail NotFound {},
+    }
+    let domain = Domain { schema: schema.clone(), name: name.clone(), base }
+    let rules = node.get("constraints") ?? std.json.Value.Null
+    let assigned: Set<str> = Set.new()
+    for i in 0..rules.len() {
+        let c = rules.at(i)?.get("Constraint")?
+        parser.value_fields(c,["contype","conname","location","is_enforced","initially_valid","raw_expr"])?
+        match attribute(c,"contype")? {
+            "CONSTR_CHECK" => {
+                let raw = c.get("raw_expr")?
+                let _ = domain_predicate(base,raw)?
+                let label = if (try c.get("conname")) is .Ok(_) { attribute(c,"conname")? } else {
+                    let n = 0u64
+                    let candidate = constraint_name(name,"","check")
+                    while assigned.contains(candidate) { n += 1; candidate = constraint_name(name,"","check$n") }
+                    candidate
+                }
+                if !assigned.insert(label.clone()) { fail Diagnostic { code: "42710" } }
+                domain.rules.push(.{ name: label, expression: std.json.encode(raw) })
+            },
+            "CONSTR_DEFAULT" => {
+                if !domain.default_expr.is_empty() { fail Diagnostic { code: "42601" } }
+                let raw = c.get("raw_expr")?
+                let expr = catalog_coerce(catalog_literal(raw.get("A_Const")?)?,base)?
+                domain.default_sql = deparse_value(.{ name: "", columns: [], indexes: [] },expr)?
+                domain.default_expr = std.json.encode(raw)
+            },
+            "CONSTR_NOTNULL" => domain.required = true,
+            "CONSTR_NULL" => {},
+            _ => fail NotFound {},
+        }
+    }
+    domain.rules.sort_by { a,b => a.name.cmp(b.name) }
+    domain
+}
+
+priv fn change_domain(mut e: transactions.Engine, s: Session, now: u64, create: bool, node: std.json.Value) -> Output
+    needs { std.sys.Fs, commit.Events }
+    fails { Diagnostic, catalog.Error, transactions.Error, branches.Error, commit.Error, std.sys.IoError } {
+    let tx = s.tx
+    e.use_temporary(tx,false)?
+    if !e.resume_write(tx)? { e.start_at(tx,now)? }
+    if e.work_branch(tx)?.is_some() { fail Diagnostic { code: "0A000" } }
+    let (schema,name) = try {
+        if create { domain_name(node.get("domainname")?)? } else {
+            parser.value_fields(node,["objects","removeType","behavior","missing_ok"])?
+            let items = node.get("objects")?
+            if items.len() != 1 { fail NotFound {} }
+            domain_name(items.at(0)?.get("TypeName")?.get("names")?)?
+        }
+    } catch { NotFound {} => fail Diagnostic { code: "0A000" } }
+    if schema.is_empty() {
+        for space in search_path(s) {
+            if !schema_exists(mut e,tx,space)? { continue }
+            if create || e.get(tx,catalog.domain_key(relation_name(space,name))?)?.is_some() { schema = space.clone(); break }
+        }
+    }
+    if create && (schema.is_empty() || !schema_exists(mut e,tx,schema)?) { fail Diagnostic { code: "3F000" } }
+    let label = relation_name(schema,name)
+    let key = catalog.domain_key(label)?
+    if create {
+        let table = locked(mut e,tx,catalog.table_key(label)?)?
+        if table is .Some(bytes) && !bytes.is_empty() || locked(mut e,tx,key)?.is_some() { fail Diagnostic { code: "42710" } }
+        let domain = try { domain_definition(node,schema,name)? } catch {
+            NotFound {} => fail Diagnostic { code: "0A000" }, _ => ?,
+        }
+        domain.oid = allocate_oids(mut e,tx,now,2+domain.rules.len())?+1
+        put(mut e,tx,key,.Some(std.bytes.of_str(std.json.encode(domain))))?
+    } else if locked(mut e,tx,key)?.is_none() {
+        if (try node.get("missing_ok")) is .Err(_) { fail Diagnostic { code: "42704" } }
+    } else { put(mut e,tx,key,.None)? }
+    e.end_statement(tx)?
+    .Command(if create { "CREATE DOMAIN" } else { "DROP DOMAIN" })
+}
+
+priv fn domain_cast(move arg: Scalar, domain: Domain) -> Scalar fails { NotFound, Diagnostic } {
+    let key = relation_name(domain.schema,domain.name)
+    let input = catalog_coerce(move arg,domain.base)?
+    .{ domain: "${domain.oid}", field: .{ name: domain.name.clone(), oid: domain.base },
+       op: .Call("domain:$key"), args: [move input] }
+}
+
+priv fn domain_check(data: CatalogData, domain: Domain, value: Option<str>) -> Option<str> fails { NotFound, Diagnostic } {
+    if value.is_none() && domain.required {
+        fail Diagnostic { code: "23502", schema: domain.schema.clone(), datatype: domain.name.clone() }
+    }
+    for rule in domain.rules {
+        let raw = std.json.Value.parse(rule.expression) ?? fail NotFound {}
+        let expr = domain_predicate(domain.base,raw)?
+        if catalog_eval(data,[],[value.clone()],expr)? == .Some("f") {
+            fail Diagnostic { code: "23514", schema: domain.schema.clone(), datatype: domain.name.clone(), constraint: rule.name.clone() }
+        }
+    }
+    value.clone()
+}

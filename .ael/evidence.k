@@ -27,6 +27,10 @@ ael.Flow("evidence_cases") {
         "Replay upstream driver, ORM and application tests and binary protocol workflows on private endpoints. Count executed cases, distinguish missing, skipped and failed checks, and retain the first divergent response with its reproduction input.",
         "Soak a disposable reference cluster with concurrent transfers at a fixed offered rate. After restart compare committed count, each account balance and totals with the history. Report duration, throughput and latency without treating reference performance as product evidence.",
         "Before implementation, resolve a qualified operation or invariant to its acceptance criteria, distinguishing fault, evidence sources and open gaps without replacing execution results. Reject unknown targets. At commit time check the staged contract, verifier pins and coverage in isolation from unstaged fixes. Neither check counts as an executed experiment.",
+        "Interrupt a Blood handoff with a false success for a duplicate vote. Require the original failure, the selected synchronization and delivery schedule, completed and partial observations, and ordered member requests and replies including any unanswered request. Keep this evidence separate from the four complete histories.",
+        "Give each member reply one ten-second deadline through its terminating newline. Accept a complete line across multiple reads without extending the deadline. On timeout or premature EOF retain the received prefix, or null if no bytes arrived, with the failing exchange and partial history. Never count the incomplete line as a reply.",
+        "Start that same deadline before writing the member request. Stop reading partway through a long vote, then separately resume after five seconds and return only a reply prefix. Neither write progress nor the transition to reading may renew the deadline. Preserve the entire attempted request including its unsent suffix in both failure traces.",
+        "Retain complete TCP schedules, client traffic, interposed peer messages and recovered WAL positions. Preserve the failed schedule, partial bytes and member directories on error. Include listener startup and proxied lines in the ten-second deadline through the terminating newline.",
         "Check the base revision's evidence and runner changes separately from current pins. Keep old verifier inputs for unchanged guarantees. Refuse a missing previous check, reduced execution count or unreviewed replacement. Keep failure traces and report unknown or unexecuted work separately."
     ]
     satisfies = [ref.requirement("phase_one")]
@@ -39,6 +43,10 @@ impl.Bind(ref.invariant("evidence_integrity")) {
         impl.file(".github/scripts/test_preflight.sh", purpose = "Exercise target selection and reject a stale staged verifier even when the working copy is restored."),
         impl.file("tools/readiness", purpose = "Check coverage against the compiled AEL graph and distinguish execution from pending product work."),
         impl.file("tools/evidence", purpose = "Compare previous verifier bindings, metadata mappings and frozen oracle baselines, verify Blood test completion and check execution floors."),
+        impl.file("formal/quorum_tcp.py", purpose = "Record TCP schedules and interrupted exchanges with bounded line reads and retain failed stores."),
+        impl.file("formal/quorum_process.py", purpose = "Bound each request and reply by one deadline and retain the active handoff schedule, partial histories and pipe exchanges on failure without accepting incomplete runs."),
+        impl.file("formal/negative/quorum_tcp_failure.py", purpose = "Stall a split TCP member startup line and verify the deadline, partial history and retained WAL."),
+        impl.file("formal/negative/quorum_failure.py", purpose = "Verify a split proposal, replace, truncate or delay a real duplicate-vote denial, stall a long vote during transmission and require the corresponding failure and its replay evidence."),
         impl.file("tools/verify", purpose = "Run the declared local and CI suites, separating independent and soak checks."),
         impl.file("verification/rust/tools/verify", purpose = "Run isolated comparison tests and proofs with their original vector data."),
         impl.file("verification/rust/tools/fuzz", purpose = "Require all 10000 AddressSanitizer fuzz iterations."),
@@ -51,6 +59,8 @@ impl.Bind(ref.invariant("evidence_integrity")) {
 
 impl.Bind(ref.flow("evidence_cases")) {
     verified_by = [
+        impl.file("formal/quorum_process.py", purpose = "Enforce the original request deadline through the final read and retain incomplete exchanges."),
+        impl.file("formal/negative/quorum_failure.py", purpose = "Retain each interrupted handoff separately, including a response missing only its final newline."),
         impl.file("formal/Replay.tla", purpose = "Validate complete observed histories against the RecoveryOrder actions without accepting dead ends."),
         impl.file("formal/replay.py", purpose = "Stop a real writer at thirteen boundaries and reject three invalid traces on the reference format."),
         impl.file("formal/Budget.smt2", purpose = "Find a wrapping counterexample and check overflow-safe admission of unsigned 64-bit work."),
@@ -85,8 +95,10 @@ ael.Component("evidence") {
 }
 
 impl.Bind(ref.component("evidence")) {
-    owns = [impl.glob("formal/apalache/check.py"), impl.glob("formal/native_probe.py"), impl.glob("formal/kv_trace.py"), impl.glob("formal/replicas.py"),
-        impl.glob("formal/local_process.py"), impl.glob("formal/store_open.py"), impl.glob("formal/approval.py"), impl.glob("formal/branch_scope.py"), impl.glob("formal/wake.py"), impl.glob("formal/register.py"), impl.glob("formal/logical_meter.py"), impl.glob("formal/negative/**"),
+    owns = [impl.glob("formal/apalache/check.py"), impl.glob("formal/native_probe.py"), impl.glob("formal/kv_trace.py"), impl.glob("formal/replicas.py"), impl.glob("formal/quorum_process.py"), impl.glob("formal/quorum_sql.py"), impl.glob("formal/quorum_tcp.py"), impl.glob("formal/quorum_rejections.py"),
+        impl.glob("formal/local_activity.py"), impl.glob("formal/protected_admission.py"), impl.glob("formal/admission_send.c"),
+        impl.glob("formal/agent_work_process.py"), impl.glob("formal/workspace_protection_process.py"),
+        impl.glob("formal/local_process.py"), impl.glob("formal/local_workspace.py"), impl.glob("formal/tls_process.py"), impl.glob("formal/local_portable.py"), impl.glob("formal/portable_publish.c"), impl.glob("formal/store_open.py"), impl.glob("formal/approval.py"), impl.glob("formal/branch_scope.py"), impl.glob("formal/wake.py"), impl.glob("formal/register.py"), impl.glob("formal/logical_meter.py"), impl.glob("formal/negative/**"),
         impl.glob(".github/scripts/ci_plan.py"), impl.glob(".github/scripts/test_ci_plan.py")]
 }
 

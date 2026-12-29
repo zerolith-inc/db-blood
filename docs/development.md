@@ -49,6 +49,9 @@ out=$(nix build --no-link --print-out-paths)
 nix develop -c python3 -I formal/local_process.py "$out/bin/zerolith"
 nix develop -c python3 -I formal/extended_process.py "$out/bin/zerolith"
 nix develop -c python3 -I formal/savepoint_process.py "$out/bin/zerolith"
+nix develop -c python3 -I formal/local_workspace.py "$out/bin/zerolith"
+nix develop -c python3 -I formal/tls_process.py "$out/bin/zerolith"
+nix develop -c python3 -I formal/local_portable.py "$out/bin/zerolith"
 ```
 
 ## Start a persistent local server
@@ -88,9 +91,46 @@ nix develop -c env PGPASSFILE="$HOME/.zerolith-local/pgpass" psql -X -w \
   -c 'CREATE TABLE example(k bigint PRIMARY KEY); INSERT INTO example VALUES (1); SELECT * FROM example'
 ```
 
+## Accept remote clients over TLS
+
+The server listens on `127.0.0.1` by default. `--host ADDR` takes one numeric
+IPv4 or IPv6 address. Every address outside loopback requires `--tls-cert` and
+`--tls-key`, and the server then refuses SQL sessions without TLS 1.2 or later
+with SQLSTATE 28000. On loopback the same options offer TLS, and
+`--require-tls` makes it mandatory. `zerolith leader` accepts the same listener options.
+The certificate file can contain a chain.
+The private key must be unencrypted PEM in a file without group or other access.
+
+```sh
+ZEROLITH_ADMIN_FILE="$HOME/.zerolith-local/operator" "$out/bin/zerolith" start \
+  --data-dir "$HOME/.zerolith-local/data" --port 5432 --host 0.0.0.0 \
+  --tls-cert server.crt --tls-key server.key --management-listen 0.0.0.0:8443
+```
+
+Connect with `sslmode=verify-full` and `sslrootcert`. `sslmode=require` alone
+encrypts the session but does not verify the server.
+
+`--management-listen HOST:PORT` serves the management API over HTTPS with the
+same certificate. Each request needs an issued credential. Without one the
+reply is 401, because only the private Unix socket identifies the local
+operator. Point the CLI at that listener with an origin and the CA file.
+
+```sh
+ZEROLITH_TOKEN="$USERNAME.$PASSWORD" ZEROLITH_STATE_DIR="$HOME/.zerolith-agent" \
+  zerolith branch list --api-url https://db.example.com:8443 --ca-cert ca.crt --json
+```
+
+The CLI trusts only that CA file, checks the host name or address and connects
+directly without a proxy. If the reply is lost, retry with the same request ID.
+A connection that does not finish its login within 60 seconds is closed. The
+management listener allows 30 seconds per request and 32 connections at a time,
+separate from the local socket. The server reads its certificate only at
+startup and does not offer SCRAM channel binding. See the
+[TLS checks](../formal/tls_process.py).
+
 ## SQL and protocol coverage
 
-This step of M6 serves the local administrator on IPv4 loopback and supports
+The local server accepts administrator and scoped SQL connections and supports
 Simple Query for the demo SQL subset. The [extended query check](../formal/extended_process.py)
 also exercises libpq 18.7 `exec_params`, `prepare` and `exec_prepared`
 with SELECT, DDL and DML statements. INSERT VALUES and column
@@ -126,8 +166,8 @@ SET LOCAL overrides. RELEASE keeps changes private until the outer COMMIT.
 See the [savepoint and portal checks](../formal/savepoint_process.py).
 
 A client can cancel a lock wait. Uninterrupted computation still runs to
-completion on the event loop. TLS, branch credentials and the management
-CLI remain separate acceptance targets.
+completion on the event loop. See [scoped credentials](phase-1.md#permissions-and-access)
+and the [local management CLI](../README.md#branch-a-local-database).
 
 ## Working in the Blood workspace
 
@@ -150,6 +190,8 @@ The release build checks every field against the Lean output.
 | `blood test --engine native -k transactions -k locks` | [Concurrent KV schedules](transaction-schedules.md), lock matrix, branch isolation and restart |
 | `tools/verify branches` | [Branch KV](branch-kv.md) against eager copies, generated histories, process kills, compound faults, checkpoint reuse and damage. Also runs in `kv`. |
 | `tools/verify kv` | [Local store](verification-tools.md) — TLC-generated crash schedules, native trace validation, SimDisk replay, damaged logs and Lean revision lookup. Also runs in `blood`. |
+| `tools/verify quorum` | [Three WAL processes](quorum.md), TCP SQL failover, stale vote rejection, concurrent fork and HA disaster restore. Also runs in `blood`. |
+| `tools/verify acceptance` | Every [Phase 1 workflow](../.ael/phase1.k) on release processes. Fails while any workflow is absent, skipped or failing and lists each one in `target/evidence/phase1-acceptance.json`. Add `three-profiles` to require only durability, branching and management in `local`, `single_s3` and `ha_s3`. |
 | `tools/verify before [target]` | List AEL targets or inspect one operation (`branches::fork`) or invariant (`branch_cut`). Preserves the last execution report. |
 | `tools/verify inventory` | [Prerequisites and verification inventory](preflight.md) · Check all AEL assignments without running experiments |
 | `tools/verify compat` | [PostgreSQL comparison](compatibility-checks.md) on independent disposable clusters |
@@ -167,7 +209,7 @@ See [Choosing verification methods and understanding their limits](verification-
 
 | AEL source | Contract | Current evidence |
 | --- | --- | --- |
-| [Phase 1](../.ael/phase1.k) | Release scope, library boundaries and end-to-end acceptance scenarios. | Planned product checks. |
+| [Phase 1](../.ael/phase1.k) | Release scope, library boundaries and end-to-end acceptance scenarios. | [39 workflows](verification-map.md#phase-1-acceptance) on release processes. |
 | [Reviewed changes](../.ael/agent_work.k) | Explicit approval, validation and shared limits. | [Three-way rules](../formal/Changes.lean), [review](../formal/Review.tla), [budgets](../formal/Budget.tla) and [target SQL](../formal/postgres/review.py). |
 | [Workspace protection](../.ael/workspaces.k) | Masked copies, attribution, checkpoints and retained bytes. | [Bounded Alloy lineage checks](../formal/Masked.als). |
 | [Failure replay](../.ael/simulation.k) | Runtime boundaries, outcome lookup, failure schedules and independent checks. | [Tracked transaction model](../formal/Outcome.tla). Product replay pending. |
@@ -181,15 +223,15 @@ See [Choosing verification methods and understanding their limits](verification-
 | [ORM workloads](../.ael/orm_reference.k) | Native migrations, relations, rollback and reconnect. | [Five PostgreSQL clients](orm-reference.md) with captured SQL and an independent check of generated constraints. |
 | [Fork order](../.ael/fork_order.k) | Distinguish fork request, publication and parent acknowledgement. | [Two-row interleavings](../formal/ForkOrder.tla). |
 | [Local replay](../.ael/recovery_order.k) | Distinguish surviving log records, sync, publication and acknowledgement. | [Two local batches and repeated restart](../formal/RecoveryOrder.tla), [Blood process tests](../tools/kv-recovery). |
-| [PostgreSQL](../.ael/postgres.k) | Wire sessions, SQL, catalogs, privileges and nine client workflows. | [Direct SQL](../pkg/executor/direct_tests.blood) on local branches and PostgreSQL reference checks. [Local psql and libpq checks](verification-map.md#m6-local-connections) cover a subset of the client matrix. |
-| [Agent workspaces](../.ael/control.k) | Database and branch grants, CLI, API, TTL, request replay and activity. | [Dispatch and expiry](../formal/Admission.tla) and [history window laws](../formal/HistoryWindow.lean). Server checks pending. |
+| [PostgreSQL](../.ael/postgres.k) | Wire sessions, SQL, catalogs, privileges and nine client workflows. | [Direct SQL](../pkg/executor/direct_tests.blood) on local branches and PostgreSQL reference checks. [Local connections](verification-map.md#m6-local-connections) and [all nine clients](verification-map.md#phase-1-acceptance) on `main` and a work branch. |
+| [Agent workspaces](../.ael/control.k) | Database and branch grants, CLI, API, TTL, request replay and activity. | [Dispatch and expiry](../formal/Admission.tla) and [history window laws](../formal/HistoryWindow.lean). [Local CLI and API checks](../formal/local_workspace.py) use the administrator socket. |
 | [Key order](../.ael/key_order.k) | Ordered composite keys and null placement. | [Lean framing laws](../formal/KeyOrder.lean) and [PostgreSQL ordering and COPY checks](../formal/postgres/transfer.py). |
 | [Record validation](../.ael/records.k) | Block boundaries, compaction and retention. | [Finite binary example](../formal/records.py) with corrupted and truncated records. |
 | [Branch oracle](../.ael/branch_oracle.k) | Forks, pins, collection and two-sided diffs. | [Full-copy and delta models](../formal/branch_oracle.py) and [native recovery](../formal/branch_process.py). |
-| [Quorum](../.ael/quorum.k) | Majority durability, promotion and rejoining. | [Three members, one leadership change](../formal/Quorum.tla). |
+| [Quorum](../.ael/quorum.k) | Majority durability, promotion and rejoining. | [Three members, one leadership change](../formal/Quorum.tla) and [TCP elections and SQL](../formal/quorum_tcp.py). |
 | [Query oracles](../.ael/query_oracles.k) | Relational rewrites and serial witnesses. | [Bag comparisons and observed histories](../formal/postgres/query_oracles.py). |
-| [Storage](../.ael/storage.k) | Versioned WAL, immutable sorted runs, range reads and cache eviction. | Local WAL and memory index tested. Local immutable runs and [restore from a loopback S3 endpoint](../formal/s3_restore.py) checked. Full S3 operation pending. |
-| [Self-hosting](../.ael/host.k) | Blood implementation, deployment profiles, archive restore and compute lifecycle. | Pending real process and storage tests. |
+| [Storage](../.ael/storage.k) | Versioned WAL, immutable sorted runs, range reads and cache eviction. | Local WAL and memory index tested. Local immutable runs and [restore from a loopback S3 endpoint](../formal/s3_restore.py) checked. The [live HA test](../formal/ha_server.py) verifies external replay after losing three member disks. |
+| [Self-hosting](../.ael/host.k) | Blood implementation, deployment profiles, archive restore and compute lifecycle. | [Local](../formal/local_process.py), [single_s3](../formal/single_server.py) and [ha_s3](../formal/ha_server.py) process tests. Automatic suspension is unavailable. |
 | [Transactions](../.ael/transactions.k) | READ COMMITTED captures a view for each ordinary SELECT. Private writes override the view. Commit publishes the whole batch. | [Transaction.tla](../formal/Transaction.tla) interleaves a two-row writer with a reader, commit, abort and a fresh statement. |
 | [Branches](../.ael/branches.k) | Fork pins the parent cut, including committed changes awaiting upload. Dropping an ancestor retains dependencies of live descendants. | [Retention.tla](../formal/Retention.tla) checks that a grandchild still masks a deleted value when WAL, checkpoint and drop operations interleave. |
 | [Commit and recovery](../.ael/commit.k) | One database orders branch events and commits. Acknowledgement follows durability and publication. Local mode assumes disk survival. Three-node mode requires durable majority agreement. | [Commit fixture](../verification/rust/crates/verification/tests/commit.rs) checks one simulated log and concurrent single-key histories. |

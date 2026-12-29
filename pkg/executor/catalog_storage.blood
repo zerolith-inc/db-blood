@@ -1,0 +1,156 @@
+namespace executor
+
+// PostgreSQL uses a four-tuples-per-page threshold for deciding whether a
+// relation needs an auxiliary TOAST heap. Bounded strings use UTF-8's
+// maximum character width. Fixed-width columns alone never need TOAST.
+priv fn needs_toast(table: catalog.Table) -> bool {
+    let width = 24u64
+    let variable = false
+    for field in table.columns {
+        if field.is_name { width += 64; continue }
+        if field.numeric is .Some(modifier) {
+            if modifier < 0 { return true }
+            width += 8 + 2*((((modifier-4)>>16).to_u64()+3)/4)
+            variable = true
+            continue
+        }
+        if field.stored_oid != 0 && field.stored_oid != 1042 {
+            width += match field.stored_oid {
+                21 => 2, 700 | 1082 => 4, 701 | 1083 | 1114 | 1184 => 8, 1186 | 2950 => 16, _ => return true,
+            }
+            continue
+        }
+        match field.kind {
+            .TextC | .Bytea | .Varchar(0) => return true,
+            .Varchar(n) => { width += 4 + n.to_u64()*4; variable = true },
+            .Int4 => width += 4,
+            .Bigint => width += 8,
+            .Boolean => width += 1,
+            _ => {},
+        }
+    }
+    variable && width > 2032
+}
+
+// Auxiliary relations have stable virtual identities and no row type.
+priv fn add_toast(mut data: CatalogData, owner: u64) {
+    let heap = 2147483648u64 + owner*2
+    let index = heap+1
+    let pos = data.classes.len()-1
+    data.classes[pos][6] = .Some("$heap")
+    let label = "pg_toast_$owner"
+    for oid in [heap,index] {
+        let is_index = oid == index
+        let name = if is_index { "${label}_index" } else { label.clone() }
+        data.names.insert("$oid","pg_toast.$name")
+        data.toast.insert("$oid",owner*4+1+oid-heap)
+        data.classes.push([.Some("$oid"), .Some(name), .Some("99"), .Some("0"),
+            .Some(if is_index { "403" } else { "2" }), .Some("0"), .Some("0"), .Some(pg_bool(!is_index)),
+            .Some("p"), .Some(if is_index { "i" } else { "t" }), .Some("0"), .Some("f"), .Some("f"),
+            .Some("f"), .Some("f"), .Some("n"), .Some("f"), .None, .None,
+            .Some(if is_index { "1" } else { "0" }), .Some(if is_index { "0" } else { "-1" }), .Some("0")])
+        for (field,number,kind) in [("chunk_id","1","26"),("chunk_seq","2","23"),("chunk_data","3","17")] {
+            if is_index && number == "3" { continue }
+            data.attributes.push([.Some("$oid"),.Some(field.clone()),.Some(kind.clone()),.Some(number.clone()),
+                .Some("-1"),.Some("t"),.Some("f"),.Some(""),.Some(""),.Some("f"),.Some("0")])
+        }
+    }
+    system_attributes(mut data,"$heap")
+}
+
+priv fn relation_order(data: CatalogData, row: [Option<str>]) -> u64 {
+    let .Some(id) = row[0] else { return 0 }
+    data.toast.get_cloned(id) ?? (std.num.parse_u64(id) ?? 0)*4
+}
+
+priv fn class_order(data: CatalogData, row: [Option<str>]) -> u64 {
+    if row[0] is .Some(id) && data.trigger_order.get_cloned(id) is .Some(order) { return order }
+    relation_order(data,row)
+}
+
+priv fn attribute_order(data: CatalogData, row: [Option<str>]) -> u64 {
+    let number = std.num.parse_i64(row[3].clone() ?? "0") ?? 0
+    relation_order(data,row)*2048 + if number > 0 { number.to_u64() } else { (1600-number).to_u64() }
+}
+
+// Reuse bootstrap gaps in scan order before appending new catalog rows.
+// The physical order after subsequent updates or vacuum is unspecified.
+priv fn fill_slots(move initial: Vec<Vec<Option<str>>>, move current: Vec<Vec<Option<str>>>, slots: [u64]) -> Vec<Vec<Option<str>>> {
+    let rows: Vec<Vec<Option<str>>> = []
+    let pos = 0u64
+    for row in move initial {
+        while pos < current.len() && pos < slots.len() && slots[pos] == rows.len() {
+            rows.push(current[pos].clone())
+            pos += 1
+        }
+        rows.push(move row)
+    }
+    for i in pos..current.len() { rows.push(current[i].clone()) }
+    rows
+}
+
+priv fn attribute_rows(data: CatalogData, information: bool = false) -> Vec<Vec<Option<str>>> {
+    let rows: Vec<Vec<Option<str>>> = []
+    for record in bootstrap_attributes() {
+        let fields: Vec<Option<str>> = []
+        let parts = record.split("\t")
+        for i in 0..(if information { 14u64 } else { 13u64 }) { fields.push(.Some(parts[i].clone())) }
+        rows.push(move fields)
+    }
+    let attributes = data.attributes.clone()
+    attributes.sort_by { a,b => attribute_order(data,a).cmp(attribute_order(data,b)) }
+    let current: Vec<Vec<Option<str>>> = []
+    for row in move attributes {
+        let kind = row[2].clone() ?? ""
+        let size = match kind {
+            "16" | "18" => "1", "19" => "64", "21" => "2",
+            "23" | "24" | "26" | "28" | "29" | "700" | "1082" | "2205" | "2206" => "4",
+            "27" => "6", "20" | "701" | "1083" | "1114" | "1184" => "8",
+            "1186" | "2950" => "16", _ => "-1",
+        }
+        let toast = row[0] is .Some(id) && data.toast.contains(id)
+        row.push(.Some(size.clone()))
+        row.push(.Some(if size != "-1" || toast { "p" } else if kind == "1700" { "m" } else { "x" }))
+        current.push(move row)
+    }
+    let attrs = fill_slots(move rows, move current, pg_attribute_slots())
+    if information { return attrs }
+    let result: Vec<Vec<Option<str>>> = []
+    for row in attrs {
+        let len = row[11].clone() ?? ""
+        let by_value = len == "1" || len == "2" || len == "4" || len == "8"
+        let align = if row[2] == .Some("2950") { "c" } else if row[2] == .Some("1186") { "d" }
+            else { match len { "1" => "c", "2" | "6" => "s", "8" => "d", _ => "i" } }
+        let options: Option<str> = .None
+        if row[0] is .Some(id) && row[3] is .Some(n) && !n.starts_with("-") && (std.num.parse_u64(id) ?? 0) >= 16384 {
+            options = .Some("vpg_attver=$id")
+        }
+        result.push([row[0].clone(),row[1].clone(),row[2].clone(),row[11].clone(),row[3].clone(),row[4].clone(),.Some("0"),.Some(pg_bool(by_value)),.Some(align),
+            row[12].clone(),.Some(""),row[5].clone(),row[6].clone(),.Some("f"),row[7].clone(),row[8].clone(),row[9].clone(),.Some("t"),.Some("0"),row[10].clone(),
+            .None,.None,options,.None,.None])
+    }
+    result
+}
+
+priv fn constraint_rows(data: CatalogData) -> Vec<Vec<Option<str>>> {
+    let rows: Vec<Vec<Option<str>>> = []
+    for record in bootstrap_constraints() {
+        let fields: Vec<Option<str>> = []
+        let parts = record.split("\t")
+        for i in 0..19 { fields.push(if parts[i].is_empty() { .None } else { .Some(parts[i].clone()) }) }
+        rows.push(move fields)
+    }
+    let current = data.constraints.clone()
+    current.sort_by { a,b => (std.num.parse_u64(a[0].clone() ?? "") ?? 0).cmp(std.num.parse_u64(b[0].clone() ?? "") ?? 0) }
+    for row in move current { rows.push(move row) }
+    rows
+}
+
+priv fn catalog_constraint_definition(data: CatalogData, id: str) -> Option<str> {
+    if data.constraint_defs.get_cloned(id) is .Some(text) { return .Some(text) }
+    for record in bootstrap_constraints() {
+        let parts = record.split("\t")
+        if parts[0] == id { return .Some(parts[19].clone()) }
+    }
+    .None
+}

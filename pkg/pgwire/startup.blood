@@ -9,7 +9,15 @@ priv enum Startup {
     Open { user: str, database: str, version: u32, options: Vec<str>, application_names: Vec<str> },
 }
 
-priv fn startup(input: [u8], names: [str]) -> Option<(Startup, u64)> fails { AdmissionError } {
+pub fn credential_id(user: str) -> Option<u64> {
+    let .Ok(text) = try user.strip_prefix("zdb_") else { return .None }
+    let parsed: Option<u64> = try std.num.parse_u64(text)
+    let id = parsed?
+    if id == 0 || text != "$id" { return .None }
+    .Some(id)
+}
+
+priv fn startup(input: [u8], names: [str], prefixes: [str] = [], scoped: bool = false, refuse_plaintext: bool = false) -> Option<(Startup, u64)> fails { AdmissionError } {
     if input.len() < 4 { return .None }
     let size = std.bytes.load_u32_be(input, 0).to_u64()
     if size < 8 || size > 10004 { fail AdmissionError.Protocol }
@@ -20,6 +28,9 @@ priv fn startup(input: [u8], names: [str]) -> Option<(Startup, u64)> fails { Adm
     }
     if size == 8 && (version == 80877103 || version == 80877104) { return .Some((.Negotiate(version), size)) }
     if (version & 0xffff_0000) != PROTOCOL_3_0 { fail AdmissionError.Unsupported(version) }
+    // Refuse before looking at the user or database, so that a plaintext
+    // client cannot learn which names exist.
+    if refuse_plaintext { fail AdmissionError.Unencrypted }
     if size < 9 || input[size-1] != 0 { fail AdmissionError.Protocol }
     let .Ok(text) = try std.text.from_utf8_slice(input[8..size-1]) else { fail AdmissionError.Protocol }
     let parts = std.text.split(text, "\0")
@@ -44,9 +55,13 @@ priv fn startup(input: [u8], names: [str]) -> Option<(Startup, u64)> fails { Adm
                     application_names.push(value.clone())
                 } else if std.text.eq_ignore_ascii_case(name, "DateStyle") {
                     // Only settings consistent with the local session defaults.
-                    if !std.text.eq_ignore_ascii_case(value, "ISO") { fail AdmissionError.Protocol }
+                    if !std.text.eq_ignore_ascii_case(value, "ISO") &&
+                        !std.text.eq_ignore_ascii_case(value, "ISO, MDY") { fail AdmissionError.Protocol }
                 } else if std.text.eq_ignore_ascii_case(name, "TimeZone") {
                     if value != "UTC" { fail AdmissionError.Protocol }
+                } else if std.text.eq_ignore_ascii_case(name, "extra_float_digits") {
+                    // PostgreSQL 18 uses the same shortest output for all three positive settings.
+                    if value != "1" && value != "2" && value != "3" { fail AdmissionError.Protocol }
                 } else if name.starts_with("_pq_.") {
                     options.push(name.clone())
                 } else { fail AdmissionError.Protocol }
@@ -54,24 +69,47 @@ priv fn startup(input: [u8], names: [str]) -> Option<(Startup, u64)> fails { Adm
         }
         i += 2
     }
-    if user != "postgres" { fail AdmissionError.Denied }
+    if user != "postgres" && (!scoped || credential_id(user).is_none()) { fail AdmissionError.Denied }
     let known = for name in names {
         if name == database { break true }
     } else { false }
-    if database.is_empty() || !known { fail AdmissionError.Database(database) }
+    // A dynamic target must be checked in full by the server before welcome.
+    for prefix in prefixes {
+        if !prefix.is_empty() && database.starts_with(prefix) { known = true; break }
+    }
+    // Scoped logins check the selected identity with the credential before
+    // the challenge. Give hidden and absent names the same protocol prefix.
+    if user == "postgres" && (database.is_empty() || !known) { fail AdmissionError.Database(database) }
     .Some((.Open { user, database, version, options, application_names }, size))
 }
 
 @derive(Copy, Eq)
 pub struct Cancellation { priv pid: u32, priv key: u32 }
 priv enum Stage { Startup, Initial, Proof(Exchange), Ready(Cancellation), Cancel(Cancellation) }
+// Require also refuses a session without TLS. As in PostgreSQL, a plaintext
+// cancellation remains valid because it opens no session.
+@derive(Copy, Eq)
+pub enum Encryption { Refuse, Offer, Require }
+
 pub struct Handshake {
+    priv database: str = "", priv credential: Option<u64> = .None, priv role: str = "postgres",
     priv stage: Stage, priv refused_ssl: bool = false, priv refused_gss: bool = false,
+    priv policy: Encryption = .Refuse, priv encrypted: bool = false,
     priv application_names: Vec<str> = [],
     priv startup_name: Vec<u8> = [], priv reported_name: Vec<u8> = [],
+    priv reported_interval: str = "postgres",
 }
 
-pub fn Handshake.new() -> Handshake { .{ stage: .Startup } }
+pub fn Handshake.credential(h: Handshake) -> Option<u64> { h.credential }
+pub fn Handshake.database(h: Handshake) -> str { h.database.clone() }
+pub fn Handshake.new(policy: Encryption = .Refuse) -> Handshake { .{ stage: .Startup, policy } }
+// The accepted SSLRequest is the last plaintext message in either direction.
+pub fn Handshake.encrypted(h: Handshake) -> bool { h.encrypted }
+// The authenticated login, which SET ROLE and the granted role never change.
+pub fn Handshake.user(h: Handshake) -> str {
+    if h.credential is .Some(id) { "zdb_$id" } else { "postgres" }
+}
+pub fn Handshake.role(h: Handshake) -> str { h.role.clone() }
 pub fn Handshake.accepting_startup(h: Handshake) -> bool { h.stage is .Startup }
 pub fn Handshake.ready(h: Handshake) -> bool { h.stage is .Ready(_) }
 
@@ -129,8 +167,8 @@ priv fn Handshake.welcome(mut h: Handshake, mut out: Vec<u8>, backend: Cancellat
     h.startup_name = h.reported_name.clone()
     application_status(mut out, h.reported_name)?
     for field in ["server_version\018.7", "server_encoding\0UTF8", "client_encoding\0UTF8",
-                  "DateStyle\0ISO, MDY", "TimeZone\0UTC", "integer_datetimes\0on",
-                  "standard_conforming_strings\0on", "session_authorization\0postgres"] {
+                  "DateStyle\0ISO, MDY", "IntervalStyle\0postgres", "TimeZone\0UTC", "integer_datetimes\0on",
+                  "standard_conforming_strings\0on", "session_authorization\0${h.role}"] {
         let at = begin_frame(mut out, 'S')
         out.push_str(field)
         out.push(0)
@@ -155,11 +193,12 @@ pub fn fatal(code: str, message: str) -> Vec<u8> fails { Error } {
     out
 }
 
-pub fn Handshake.receive(mut h: Handshake, input: [u8], v: Verifier, pid: u32)
+pub fn Handshake.receive(mut h: Handshake, input: [u8], v: Verifier, pid: u32, names: [str] = ["main"],
+    prefixes: [str] = [], scoped: bool = false, role: Option<str> = .None)
     -> Option<(Vec<u8>, u64)> needs { std.sys.Random } fails { AdmissionError, Error, std.os.Errno } {
     let out: Vec<u8> = []
     if h.stage is .Startup {
-        let .Some(pair) = startup(input, ["main"])? else { return .None }
+        let .Some(pair) = startup(input, names, prefixes, scoped, h.policy == .Require && !h.encrypted)? else { return .None }
         let (request, size) = pair
         if request is .Cancel(target, key) {
             h.stage = .Cancel(.{ pid: target, key })
@@ -167,15 +206,22 @@ pub fn Handshake.receive(mut h: Handshake, input: [u8], v: Verifier, pid: u32)
         }
         if request is .Negotiate(method) {
             if method == 80877103 {
-                if h.refused_ssl { fail AdmissionError.Unsupported(method) }
+                if h.refused_ssl || h.encrypted { fail AdmissionError.Unsupported(method) }
+                if h.policy != .Refuse {
+                    // Bytes sent before the handshake could be injected into
+                    // the encrypted session by an intermediary.
+                    if input.len() != size { fail AdmissionError.Protocol }
+                    h.encrypted = true
+                    return .Some((['S'], size))
+                }
                 h.refused_ssl = true
             } else {
-                if h.refused_gss { fail AdmissionError.Unsupported(method) }
+                if h.refused_gss || h.encrypted { fail AdmissionError.Unsupported(method) }
                 h.refused_gss = true
             }
             return .Some((['N'], size))
         }
-        let .Open { version, options, application_names, .. } = request else { fail AdmissionError.Protocol }
+        let .Open { user, database, version, options, application_names } = request else { fail AdmissionError.Protocol }
         if version > PROTOCOL_3_0 || !options.is_empty() {
             let at = begin_frame(mut out, 'v')
             out.push_u32_be(PROTOCOL_3_0)
@@ -184,10 +230,16 @@ pub fn Handshake.receive(mut h: Handshake, input: [u8], v: Verifier, pid: u32)
             end_frame(mut out, at)?
         }
         authentication(mut out, 10, "SCRAM-SHA-256\0\0")?
+        h.credential = credential_id(user)
+        h.database = database
         h.application_names = application_names
         h.stage = .Initial
         return .Some((out, size))
     }
+    if h.credential.is_some() {
+        let .Some(name) = role else { fail AdmissionError.Denied }
+        h.role = name.clone()
+    } else if role.is_some() { fail AdmissionError.Denied }
     if h.ready() || h.cancellation().is_some() { fail AdmissionError.Protocol }
     if input.is_empty() { return .None }
     if input[0] != 'p' { fail AdmissionError.Protocol }

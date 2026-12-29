@@ -1,0 +1,98 @@
+namespace transactions
+
+// Session storage never shares the branch keyspace. Only relation OIDs
+// use the shared allocator. No temporary key can reach publish_ranges or WAL.
+pub struct Temporary { priv rows: std.BTreeMap<Vec<u8>, Vec<u8>> = std.BTreeMap.new() }
+pub fn Temporary.new() -> Temporary { .{} }
+
+priv struct PrivateView {
+    base: Temporary = .{},
+    edits: Vec<types.Change> = [],
+    visible: u64 = 0,
+    selected: bool = false,
+}
+
+priv fn temporary_value(view: PrivateView, key: Vec<u8>, before: u64) -> Option<Vec<u8>> {
+    let j = before
+    while j > 0 {
+        j -= 1
+        if view.edits[j].key == key { return view.edits[j].value.clone() }
+    }
+    view.base.rows.get_cloned(key)
+}
+
+priv fn Temporary.apply(mut data: Temporary, change: types.Change) {
+    if change.value is .Some(bytes) { data.rows.insert(change.key.clone(), bytes.clone()) }
+    else { let _ = data.rows.remove(change.key) }
+}
+
+priv fn temporary_scan(view: PrivateView, lower: Vec<u8>, upper: Option<Vec<u8>>) -> Vec<types.Change> {
+    let hi: std.Bound<Vec<u8>> = match upper {
+        .Some(key) => .Excluded(key.clone()),
+        .None => .Unbounded,
+    }
+    let data = Temporary {}
+    view.base.rows.for_each_range(.Included(lower.clone()), hi) { key, value =>
+        data.rows.insert(key.clone(), value.clone())
+    }
+    for i in 0..view.visible {
+        let edit = view.edits[i]
+        if edit.key.cmp(lower) is .Less { continue }
+        if upper is .Some(end) && !(edit.key.cmp(end) is .Less) { continue }
+        data.apply(edit)
+    }
+    let rows: Vec<types.Change> = []
+    data.rows.for_each { key, value => rows.push(.{ key: key.clone(), value: .Some(value.clone()) }) }
+    rows
+}
+
+pub fn Engine.attach_temporary(mut e: Engine, id: u64, data: Temporary) fails { Error } {
+    let i = require_state(e, id, false)?
+    e.active[i].temp.base = data.clone()
+}
+
+pub fn Engine.temporary_exists(e: Engine, id: u64, key: Vec<u8>) -> bool fails { Error } {
+    let view = e.active[index(e, id)?].temp
+    temporary_value(view, key, view.edits.len()).is_some()
+}
+
+// Resolve names inside a statement at the same private cut as its reads.
+// Pre-lock and DDL lookups still need the live namespace above.
+pub fn Engine.temporary_visible(e: Engine, id: u64, key: Vec<u8>) -> bool fails { Error } {
+    let view = e.active[require_state(e, id, true)?].temp
+    temporary_value(view, key, view.visible).is_some()
+}
+
+pub fn Engine.use_temporary(mut e: Engine, id: u64, selected: bool) fails { Error } {
+    let i = index(e, id)?
+    if selected && (e.active[i].account.is_some() || e.active[i].access.reader().is_some()) { fail Error.Invalid }
+    e.active[i].temp.selected = selected
+}
+
+pub fn Engine.temporary_changed(e: Engine, id: u64) -> bool fails { Error } {
+    !e.active[index(e, id)?].temp.edits.is_empty()
+}
+
+// Construct the prospective session contents. The caller installs this
+// value only after the whole transaction, including shared writes, succeeds.
+pub fn Engine.temporary_result(e: Engine, id: u64) -> Option<Temporary> fails { Error } {
+    let view = e.active[index(e, id)?].temp
+    if view.edits.is_empty() { return .None }
+    let data = view.base.clone()
+    for edit in view.edits { data.apply(edit) }
+    .Some(move data)
+}
+
+priv fn reserve_private(mut view: PrivateView, key: Vec<u8>, count: u64) -> Option<u64> fails { Error } {
+    if count == 0 { fail Error.Invalid }
+    let start = 0u64
+    if temporary_value(view, key, view.edits.len()) is .Some(bytes) {
+        if bytes.len() != 8 { fail Error.Invalid }
+        start = std.bytes.load_u64_be(bytes, 0)
+    }
+    if count > std.u64.MAX - start { return .None }
+    let value: Vec<u8> = []
+    value.push_u64_be(start + count)
+    view.edits.push(.{ key: key.clone(), value: .Some(value) })
+    .Some(start)
+}

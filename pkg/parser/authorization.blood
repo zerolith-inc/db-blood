@@ -1,0 +1,111 @@
+namespace parser
+
+@derive(Eq, Show)
+pub struct Authorization {
+    action: str, name: str = "", table: str = "", schema: str = "",
+    roles: Vec<str> = [], privileges: Vec<str> = [],
+    inherit: Option<bool> = .None, allow_set: Option<bool> = .None,
+    command: str = "", permissive: bool = false, predicate: str = "", check: str = "",
+    missing_ok: bool = false,
+}
+
+priv fn role_name(node: std.json.DocNode) -> str fails { NotFound } {
+    match text(node, "roletype")? {
+        "ROLESPEC_PUBLIC" => "public",
+        "ROLESPEC_CSTRING" => text(node, "rolename")?,
+        _ => fail NotFound {},
+    }
+}
+
+priv fn role_list(nodes: std.json.DocNode) -> Vec<str> fails { NotFound } {
+    let result: Vec<str> = []
+    let items = nodes.elems()
+    while items.next(nodes) is .Some(item) { result.push(role_name(child(item, "RoleSpec")?)?) }
+    result
+}
+
+priv fn authorization(node: std.json.DocNode, mut at: Locations) -> Authorization fails { NotFound } {
+    if node.get("CreateRoleStmt") is .Some(create) {
+        fields(create, ["stmt_type", "role"])?
+        if text(create, "stmt_type")? != "ROLESTMT_ROLE" { fail NotFound {} }
+        return .{ action: "CREATE ROLE", name: text(create, "role")? }
+    }
+    if node.get("DropRoleStmt") is .Some(drop) {
+        fields(drop, ["roles", "missing_ok"])?
+        return .{ action: "DROP ROLE", roles: role_list(child(drop, "roles")?)?, missing_ok: drop.get("missing_ok").is_some() }
+    }
+    if node.get("GrantRoleStmt") is .Some(grant) {
+        fields(grant, ["granted_roles", "grantee_roles", "is_grant", "opt", "behavior"])?
+        let role = child(one(child(grant, "granted_roles")?)?, "AccessPriv")?
+        fields(role, ["priv_name"])?
+        let item = Authorization { action: if grant.get("is_grant").is_some() { "GRANT ROLE" } else { "REVOKE ROLE" },
+            name: text(role, "priv_name")?, roles: role_list(child(grant, "grantee_roles")?)? }
+        if grant.get("opt") is .Some(options) {
+            let list = options.elems()
+            while list.next(options) is .Some(entry) {
+                let opt = child(entry, "DefElem")?
+                let flag = child(child(opt, "arg")?, "Boolean")?
+                let value = flag.get("boolval") is .Some(b) && b.as_bool() == .Some(true)
+                match text(opt, "defname")? {
+                    "inherit" => item.inherit = .Some(value),
+                    "set" => item.allow_set = .Some(value),
+                    _ => fail NotFound {},
+                }
+            }
+        }
+        return item
+    }
+    if node.get("GrantStmt") is .Some(grant) {
+        fields(grant, ["is_grant", "targtype", "objtype", "objects", "privileges", "grantees", "behavior"])?
+        if text(grant, "targtype")? != "ACL_TARGET_OBJECT" { fail NotFound {} }
+        let object = one(child(grant, "objects")?)?
+        let item = Authorization { action: if grant.get("is_grant").is_some() { "GRANT" } else { "REVOKE" },
+            roles: role_list(child(grant, "grantees")?)? }
+        match text(grant, "objtype")? {
+            "OBJECT_TABLE" => {
+                let (schema, table) = relation(child(object, "RangeVar")?, mut at)?
+                item.schema = schema
+                item.table = table
+            },
+            "OBJECT_SCHEMA" => item.schema = text(child(object, "String")?, "sval")?,
+            _ => fail NotFound {},
+        }
+        let names = child(grant, "privileges")?
+        let list = names.elems()
+        while list.next(names) is .Some(entry) {
+            let rule = child(entry, "AccessPriv")?
+            fields(rule, ["priv_name"])?
+            item.privileges.push(text(rule, "priv_name")?)
+        }
+        return item
+    }
+    if node.get("AlterTableStmt") is .Some(alter) {
+        fields(alter, ["relation", "cmds", "objtype"])?
+        if text(alter, "objtype")? != "OBJECT_TABLE" { fail NotFound {} }
+        let cmd = child(one(child(alter, "cmds")?)?, "AlterTableCmd")?
+        fields(cmd, ["subtype", "newowner", "behavior"])?
+        let action = text(cmd, "subtype")?
+        let owner = match action {
+            "AT_ChangeOwner" => role_name(child(cmd, "newowner")?)?,
+            "AT_EnableRowSecurity" | "AT_DisableRowSecurity" | "AT_ForceRowSecurity" | "AT_NoForceRowSecurity" => "",
+            _ => fail NotFound {},
+        }
+        let (schema, table) = relation(child(alter, "relation")?, mut at)?
+        return .{ action, name: owner, schema, table }
+    }
+    if node.get("DropStmt") is .Some(drop) {
+        if text(drop, "removeType")? != "OBJECT_POLICY" { fail NotFound {} }
+        let parts = child(child(one(child(drop, "objects")?)?, "List")?, "items")?
+        if parts.len() < 2 || parts.len() > 3 { fail NotFound {} }
+        return .{ action: "DROP POLICY", schema: if parts.len() == 3 { field_name(parts, 0)? } else { "" },
+            table: field_name(parts, parts.len()-2)?, name: field_name(parts, parts.len()-1)?, missing_ok: drop.get("missing_ok").is_some() }
+    }
+    let create = node.get("CreatePolicyStmt").is_some()
+    let policy = child(node, if create { "CreatePolicyStmt" } else { "AlterPolicyStmt" })?
+    let (schema, table) = relation(child(policy, "table")?, mut at)?
+    .{ action: if create { "CREATE POLICY" } else { "ALTER POLICY" }, name: text(policy, "policy_name")?, schema, table,
+        command: text(policy, "cmd_name") ?? "", permissive: policy.get("permissive").is_some(),
+        roles: if policy.get("roles") is .Some(roles) { role_list(roles)? } else { [] },
+        predicate: if policy.get("qual") is .Some(expr) { std.json.encode(expr.to_value()) } else { "" },
+        check: if policy.get("with_check") is .Some(expr) { std.json.encode(expr.to_value()) } else { "" } }
+}

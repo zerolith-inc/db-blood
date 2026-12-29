@@ -1,0 +1,126 @@
+namespace zerolith
+
+// The owner grants time before dispatch. The same clock continues across
+// lock waits and nonblocking result sends, but not across idle input gaps.
+// Only the monotonic clock takes part, so a wall clock step is irrelevant.
+@derive(Copy)
+priv struct TimeSlice { start: u64, held: u64 }
+
+priv fn deadline(start: u64, available: u64) -> u64 {
+    start + std.num.min(available, (std.u64.MAX - start) / 1000000) * 1000000
+}
+
+// A client must still be able to discard work after exhausting its time.
+priv fn discards_work(c: Client) -> bool needs { parser.PgQuery } {
+    let input = c.input.view_of()
+    if pgwire.execute_target(input) is .Some(portal) { return c.session.portal_discards_work(portal) }
+    let sql = if pgwire.parse_target(input) is .Some(text) { text }
+        else if (try pgwire.decode(input)) is .Ok(.Some((.Query(text), _))) { text } else { return false }
+    (try parser.located(sql)) is .Ok(batch) && c.session.discards_work(batch)
+}
+
+// Simple Query, Parse and Execute run SQL work from their first moment. Bind
+// and Describe only revalidate a plan, so their time counts from a lock wait.
+priv fn metered(c: Client) -> bool {
+    if c.query is .Waiting { return true }
+    let input = c.input.view_of()
+    !input.is_empty() && (input[0] == 'Q' || input[0] == 'P' || input[0] == 'E') && pgwire.buffered_query_size(input).is_some()
+}
+
+priv fn begin_meter(mut c: Client, mut e: transactions.Engine) -> bool
+    needs { std.sys.Fs, std.sys.Clock, commit.Events, parser.PgQuery }
+    fails { branches.Error } {
+    if c.meter.is_some() { return true }
+    if !metered(c) { return true }
+    let .Some((_, policy)) = e.policy(c.principal) else { return true }
+    if policy.time_limit.is_none() { return true }
+    let hold = e.hold_time(c.principal, 0, 0)?
+    if hold.available == 0 { return !(c.query is .Waiting) && discards_work(c) }
+    let start = std.sys.Clock.now()
+    c.meter = .Some(.{ start, held: hold.held })
+    c.session.deadline(deadline(start, hold.available))
+    true
+}
+
+// The administrator can change the limit during a wait. Refresh both the
+// grant and the deadline that the session checks between rows.
+priv fn tick_meter(mut c: Client, mut e: transactions.Engine, done: bool) -> bool
+    needs { std.sys.Fs, std.sys.Clock, commit.Events } fails { branches.Error } {
+    let .Some(slice) = c.meter else { return true }
+    let used = std.num.max(1u64, (std.sys.Clock.now() - slice.start + 999999) / 1000000)
+    if !done {
+        let hold = e.hold_time(c.principal, slice.held, used)?
+        if used < hold.available {
+            c.meter = .Some(.{ start: slice.start, held: hold.held })
+            c.session.deadline(deadline(slice.start, hold.available))
+            return true
+        }
+    }
+    e.finish_time(c.principal, slice.held, used)?
+    c.meter = .None
+    c.session.deadline(0)
+    done
+}
+
+// The code to report if this frame cannot run. A new grant is a durable
+// write, so a full disk refuses it like any other.
+priv fn start_meter(mut c: Client, mut e: transactions.Engine) -> Option<str>
+    needs { std.sys.Fs, std.sys.Clock, commit.Events, parser.PgQuery } fails { branches.Error } {
+    let ready = try { begin_meter(mut c, mut e)? } catch {
+        branches.Error.Capacity => {
+            if c.query is .Waiting || !discards_work(c) { return .Some("53100") }
+            true
+        },
+        _ => ?,
+    }
+    if ready { .None } else { .Some("53400") }
+}
+
+priv fn refresh_meter(mut c: Client, mut e: transactions.Engine, done: bool)
+    needs { std.sys.Fs, std.sys.Clock, commit.Events } fails { branches.Error } {
+    if c.meter.is_none() { return }
+    let code = "53400"
+    let running = try { tick_meter(mut c, mut e, done)? } catch {
+        branches.Error.Capacity => {
+            // Execution is over once only the reply remains. Deliver it and
+            // charge its time at the end, which needs no admission.
+            if !(c.query is .Waiting) { return }
+            let _ = tick_meter(mut c, mut e, true)?
+            code = "53100"
+            false
+        },
+        branches.Error.Unavailable if e.majority_log() => {
+            end_session(mut c, mut e, "57P03", "WAL majority unavailable") ?? fail branches.Error.Corrupt
+            return
+        },
+        _ => ?,
+    }
+    if !running { interrupt_meter(mut c, mut e, code) ?? fail branches.Error.Corrupt }
+}
+
+priv fn interrupt_meter(mut c: Client, mut e: transactions.Engine, code: str) fails { pgwire.Error, transactions.Error, branches.Error } {
+    if c.output.len() != 0 {
+        c.queued = 0
+        // A partially sent frame cannot be replaced by an ErrorResponse.
+        c.output.clear()
+        c.closing = true
+        c.session.disconnect(mut e)?
+        return
+    }
+    stop_work(mut c, mut e, code)?
+}
+
+// Complete replies can still precede the diagnostic, such as the parameter
+// types that a waiting Describe has already reported.
+priv fn stop_work(mut c: Client, mut e: transactions.Engine, code: str) fails { pgwire.Error, transactions.Error, branches.Error } {
+    c.queued = 0
+    if c.query is .Waiting {
+        let reply = c.session.cancel(mut e, code)?
+        send_reply(mut c, reply)?
+        return
+    }
+    let .Some((source, size)) = c.cycle.cancel_queued(c.input.view_of()) else { fail transactions.Error.Invalid }
+    c.input.consume(size)
+    let reply = c.session.protocol_error(mut e, code, source)?
+    send_reply(mut c, reply)?
+}

@@ -1,0 +1,183 @@
+namespace host
+
+priv layer LimitedSpace(blocks: u64): commit.Events {
+    fn reached(_stage: str) {}
+    fn capacity(_fd: i32) -> Option<(u64, u64, u64)> { .Some((blocks, 65536, 4096)) }
+}
+
+@tag("live")
+test "checkpoint and clock admission protect a pinned generation and keep the writer usable" {
+    provide { std.sys.Host, LimitedSpace(65536) } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.path()
+        let id = types.DatabaseId { bytes: [2; 16] }
+        let db = branches.Database.open(path, .Create, id)?
+        defer branches.Database.close(move db)
+        let value = Vec.filled(262144, 7u8)
+        let large = branches.Command.Write { branch: 0, changes: [.{ key: [1], value: .Some(value) }] }
+        let small = branches.Command.Write { branch: 0, changes: [.{ key: [1], value: .Some([42]) }] }
+        // The WAL alone fits, but the two scratch copies would not.
+        provide { LimitedSpace(2048 + 128) } {
+            assert (try { let _ = db.apply(1, large)?; false } catch { branches.Error.Capacity => true, _ => ? })
+        }
+        assert db.apply(1, large)? == 1
+        let (_, cut) = db.pin_archive()?
+        let before = std.sys.Fs.read("$path/current.v3")?
+        let head = std.sys.Fs.read("$path/log2-0/head.v2")?
+        let wal = std.sys.Fs.read("$path/log2-0/wal.v2")?
+        provide { LimitedSpace(2048 + 128) } {
+            assert (try { let _ = db.apply(2, .Checkpoint)?; false } catch { branches.Error.Capacity => true, _ => ? })
+        }
+        provide { LimitedSpace(0) } {
+            let view = branches.View.Branch { id: 0, at: .Version(1) }
+            assert (try db.acquire(90000, view)) is .Err(branches.Error.Capacity)
+        }
+        assert db.version()? == 1 && !db.clock_behind(1)
+        assert std.sys.Fs.read("$path/current.v3")? == before
+        assert std.sys.Fs.read("$path/log2-0/head.v2")? == head
+        assert std.sys.Fs.read("$path/log2-0/wal.v2")? == wal
+        assert !std.sys.Fs.exists("$path/log2-1")?
+        for entry in std.sys.Fs.list(path)? { assert !entry.name.starts_with("run2-") }
+        assert db.apply(2, .Checkpoint)? == 2
+        provide { LimitedSpace(2048 + 128) } {
+            // The selected runs now hold the large value, with an empty WAL.
+            assert (try { let _ = db.apply(3, small)?; false } catch { branches.Error.Capacity => true, _ => ? })
+        }
+        assert db.apply(3, small)? == 3
+        assert db.apply(90000, .Checkpoint)? == 4
+        // Compaction removed the large value. Its earlier live pin may
+        // still require a full replay even after two generation switches.
+        provide { LimitedSpace(2048 + 48) } {
+            assert (try { let _ = db.apply(90001, small)?; false } catch { branches.Error.Capacity => true, _ => ? })
+            assert commit.ArchiveCut.close(move cut)
+            assert db.apply(90001, small)? == 5
+        }
+    }
+}
+
+@tag("live")
+test "deadline under archive pressure" {
+    provide { std.sys.Host, LimitedSpace(65536) } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.path()
+        let id = types.DatabaseId { bytes: [2; 16] }
+        {
+            let db = branches.Database.open(path, .Create, id)?
+            defer branches.Database.close(move db)
+            assert db.request(1, .{ principal: "a" }, "trial",
+                .Fork { branch: 0, at: .Head, name: "trial", ttl: .Some(2) })?.version == 1
+            assert db.check_live(1, 2)? == 1
+            provide { LimitedSpace(0) } {
+                assert (try db.admit(1, 3)) is .Err(branches.Error.Invalid)
+                assert (try db.admit(1, 2)) is .Err(branches.Error.Invalid)
+                assert db.archive_cursor()? == (1, 3)
+                assert (try { let _ = db.apply(3, .Checkpoint)?; false } catch { branches.Error.Capacity => true, _ => ? })
+            }
+        }
+        let db = branches.Database.open(path, .Recover, id)?
+        defer branches.Database.close(move db)
+        assert (try db.admit(1, 2)) is .Err(branches.Error.Invalid)
+        assert db.archive_cursor()? == (1, 3)
+    }
+}
+
+priv layer DeadlineSpace(files: u64): commit.Events {
+    fn reached(_stage: str) {}
+    fn capacity(_fd: i32) -> Option<(u64, u64, u64)> { .Some((65536, files, 4096)) }
+}
+
+priv layer StopDeadline: commit.Events {
+    fn reached(stage: str) fails { std.sys.IoError } {
+        if stage == "wal_synced" { fail std.sys.IoError { kind: .Invalid, path: stage.clone() } }
+    }
+    fn capacity(_fd: i32) -> Option<(u64, u64, u64)> { .Some((0, 0, 4096)) }
+}
+
+@tag("live")
+test "deadline reserve survives checkpoint and an interrupted second crossing" {
+    provide { std.sys.Host, LimitedSpace(65536) } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.path()
+        let id = types.DatabaseId { bytes: [2; 16] }
+        let actor = branches.Actor { principal: "a" }
+        let fork = branches.Action.Fork { branch: 0, at: .Head, name: "trial", ttl: .Some(2) }
+        {
+            let db = branches.Database.open(path, .Create, id)?
+            defer branches.Database.close(move db)
+            // One small edit needs 2048 + 13 blocks and 28 inodes. Also
+            // charge the deadline WAL extension, both copies and one head.
+            provide { LimitedSpace(2048 + 16) } {
+                assert (try { let _ = db.request(1, actor, "a", fork)?; false } catch { branches.Error.Capacity => true, _ => ? })
+            }
+            provide { DeadlineSpace(28) } {
+                assert (try { let _ = db.request(1, actor, "a", fork)?; false } catch { branches.Error.Capacity => true, _ => ? })
+            }
+            assert db.version()? == 0
+            provide { LimitedSpace(2048 + 17) } {
+                assert db.request(1, actor, "a", fork)?.version == 1
+            }
+            provide { LimitedSpace(2048 + 11) } {
+                assert (try { let _ = db.pin_archive()?; false } catch { commit.Error.Unavailable => true, _ => ? })
+            }
+            provide { LimitedSpace(2048 + 13) } {
+                let edit = branches.Command.Write { branch: 0, changes: [.{ key: [1], value: .Some([1]) }] }
+                assert (try { let _ = db.apply(1, edit)?; false } catch { branches.Error.Capacity => true, _ => ? })
+            }
+            provide { DeadlineSpace(29) } {
+                assert db.request(1, actor, "b",
+                    .Fork { branch: 0, at: .Head, name: "later", ttl: .Some(3) })?.version == 2
+            }
+            // Three copies of four runs, selector, head and directories
+            // plus the receipt fit, but the future deadline WAL would not.
+            provide { LimitedSpace(2048 + 25) } {
+                assert (try { let _ = db.apply(2, .Checkpoint)?; false } catch { branches.Error.Capacity => true, _ => ? })
+            }
+            assert db.apply(2, .Checkpoint)? == 3
+        }
+        {
+            let db = branches.Database.open(path, .Recover, id)?
+            defer branches.Database.close(move db)
+            provide { DeadlineSpace(0) } {
+                assert (try db.admit(1, 3)) is .Err(branches.Error.Invalid)
+                assert db.check_live(2, 3)? == 2
+            }
+            provide { StopDeadline } {
+                assert (try db.admit(2, 4)) is .Err(branches.Error.Unavailable)
+            }
+            assert (try db.admit(2, 3)) is .Err(branches.Error.Unavailable)
+        }
+        let db = branches.Database.open(path, .Recover, id)?
+        defer branches.Database.close(move db)
+        assert db.archive_cursor()? == (3, 4)
+        assert (try db.admit(1, 2)) is .Err(branches.Error.Invalid)
+        assert (try db.admit(2, 3)) is .Err(branches.Error.Invalid)
+    }
+}
+
+@tag("live")
+test "new lifetime after unbounded branch requires reserved space" {
+    provide { std.sys.Host, LimitedSpace(65536) } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let id = types.DatabaseId { bytes: [2; 16] }
+        let actor = branches.Actor { principal: "a" }
+        let db = branches.Database.open(tmp.path(), .Create, id)?
+        defer branches.Database.close(move db)
+        let fork = branches.Action.Fork { branch: 0, at: .Head, name: "trial", ttl: .None }
+        assert db.request(1, actor, "a", fork)?.version == 1
+        let ttl = branches.Action.Lifetime { id: 1, ttl: .Some(1) }
+        provide { LimitedSpace(2048 + 16) } {
+            assert (try { let _ = db.request(2, actor, "ttl", ttl)?; false } catch { branches.Error.Capacity => true, _ => ? })
+        }
+        assert db.version()? == 1
+        provide { LimitedSpace(2048 + 17) } {
+            assert db.request(2, actor, "ttl", ttl)?.version == 2
+        }
+        provide { LimitedSpace(0) } {
+            assert (try db.admit(1, 3)) is .Err(branches.Error.Invalid)
+        }
+    }
+}

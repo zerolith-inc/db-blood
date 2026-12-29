@@ -1,0 +1,103 @@
+namespace zerolith
+
+// Both listeners run on the event loop. Never wait for a peer here, even
+// halfway through a handshake.
+priv fn transient(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .WouldBlock => true,
+        .Other(code) => code == std.os.EINTR,
+        _ => false,
+    }
+}
+
+priv fn sending(output: std.bytes.Bytes, stream: Option<tls.Stream>) -> bool {
+    output.len() != 0 || (stream is .Some(s) && s.wire.len() != 0)
+}
+
+priv fn flush(fd: std.os.Fd, mut s: tls.Stream, mut output: std.bytes.Bytes) -> bool
+    needs { std.sys.Net, tls.OpenSsl } fails { std.sys.IoError, tls.Error } {
+    s.seal(output.view_of())?
+    if s.wire.len() == 0 { return true }
+    let n = std.sys.Net.send_from(fd, s.wire, 0)?
+    output.consume(s.sent(n))
+    n != 0
+}
+
+priv fn fill(fd: std.os.Fd, mut s: tls.Stream, mut input: std.bytes.Bytes) -> bool
+    needs { std.sys.Net, tls.OpenSsl } fails { std.sys.IoError, tls.Error } {
+    if s.ended() { return false }
+    let raw = std.bytes.Bytes.new()
+    if std.sys.Net.recv_upto(fd, mut raw, 65536)? == 0 { return false }
+    let before = input.len()
+    s.receive(raw.view_of(), mut input)?
+    // Deliver plaintext that shares a read with close_notify. The next read
+    // then reports the end, exactly as for data followed by a FIN.
+    !s.ended() || input.len() != before
+}
+
+// Move one batch in one direction. False means that the connection ended.
+// The caller owns the raw descriptor.
+priv fn transfer_bytes(raw: i32, mut stream: Option<tls.Stream>, mut input: std.bytes.Bytes,
+    mut output: std.bytes.Bytes, writable: bool) -> bool needs { std.sys.Net, tls.OpenSsl } {
+    let fd = std.os.from_raw(raw)
+    let alive = if std.mem.replace(mut stream, .None) is .Some(s) {
+        let moved = try {
+            if writable { flush(fd, mut s, mut output)? } else { fill(fd, mut s, mut input)? }
+        } catch {
+            tls.Error.Configuration | tls.Error.Connection => {
+                // Send the alert that names the failure if the socket has room.
+                if s.wire.len() != 0 { let _ = std.sys.Net.send_from(fd, s.wire, 0) ?? 0 }
+                s.wire.clear()
+                false
+            },
+            err => transient(err),
+        }
+        stream = .Some(move s)
+        moved
+    } else {
+        try {
+            if writable {
+                let n = std.sys.Net.send_from(fd, output, 0)?
+                output.consume(n)
+                n != 0
+            } else { std.sys.Net.recv_upto(fd, mut input, 65536)? != 0 }
+        } catch { err => transient(err) }
+    }
+    let _ = std.os.into_raw(move fd)
+    alive
+}
+
+// The connection already failed. Unsent ciphertext has no receiver.
+priv fn discard(mut stream: Option<tls.Stream>) {
+    if std.mem.replace(mut stream, .None) is .Some(s) {
+        s.wire.clear()
+        stream = .Some(move s)
+    }
+}
+
+priv fn close_socket(raw: i32, mut stream: Option<tls.Stream>) needs { std.sys.Net, tls.OpenSsl } {
+    let fd = std.os.from_raw(raw)
+    if std.mem.replace(mut stream, .None) is .Some(s) {
+        s.finish()
+        if s.wire.len() != 0 { let _ = std.sys.Net.send_from(fd, s.wire, 0) ?? 0 }
+        s.close()
+    }
+    std.sys.Net.close_quiet(move fd)
+}
+
+// Check the mode on the open descriptor, before reading any of the secret.
+priv fn read_private(path: str, limit: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError, StartupFailure } {
+    let secret = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move secret)
+    if std.sys.Fs.stat_fd(secret)?.mode & 0o077 != 0 { fail StartupFailure.PublicSecret }
+    std.sys.Fs.read_regular_bounded_fd(secret, limit)?
+}
+
+priv fn load_tls(cert: str, key: str) -> tls.Context needs { std.sys.Fs, tls.OpenSsl } fails { StartupFailure } {
+    let secret = try { read_private(key, 65536)? } catch {
+        StartupFailure.PublicSecret => fail StartupFailure.PublicKeyFile,
+        _ => fail StartupFailure.InvalidTls,
+    }
+    let chain = std.sys.Fs.read_regular_bounded(cert, 1048576) ?? fail StartupFailure.InvalidTls
+    tls.Context.load(chain.view_of(), secret.view_of()) ?? fail StartupFailure.InvalidTls
+}

@@ -23,22 +23,41 @@ priv fn identity(db: branches.Database, reader: u64, name: str) -> Identity fail
     .{ branch, oid }
 }
 
-priv struct Secondary { id: Identity, index: catalog.Index }
+// An approval allocates a new identity on its target. The creation position
+// still names the original object there.
+priv fn creation(db: branches.Database, reader: u64, name: str) -> branches.Position fails { branches.Error } {
+    let .Ok(key) = try catalog.relation_oid(name) else { fail .Corrupt }
+    db.creation(reader, key)? ?? fail .Corrupt
+}
+
+@derive(Eq)
+priv struct Secondary { id: Identity, created: branches.Position, index: catalog.Index }
 priv struct Image {
     id: Identity,
+    created: branches.Position,
+    // The namespace-qualified key in the catalog.
+    storage: str,
     table: catalog.Table,
     primary: Option<str>,
     indexes: Vec<Secondary>,
     rows: Vec<Vec<keys.Value>>,
+    locators: Vec<u64> = [],
+    // Committed row locator and generated value positions.
+    high: u64 = 0,
+    sequence: u64 = 0,
+    // Set only on a common image merged from several views that disagree.
+    clashes: Vec<Vec<keys.Value>> = [],
+    unsettled: bool = false,
 }
 
 // Schema keys and per-table definition keys both scan in name order.
-priv fn images(db: branches.Database, reader: u64) -> Vec<Image> fails { branches.Error, catalog.Error } {
+priv fn schemas(db: branches.Database, reader: u64) -> (Vec<Image>, u64) fails { branches.Error, catalog.Error } {
     let result: Vec<Image> = []
+    let reserved = 0u64
     let tables = catalog.tables()
     for entry in db.scan(reader, tables.lower, tables.upper)? {
         let .Some(data) = entry.value else { fail catalog.Error.Corrupt }
-        if data.is_empty() { continue } // Index namespace reservation.
+        if data.is_empty() { reserved += 1; continue } // Index namespace reservation.
         let table = catalog.decode(data)?
         if entry.key != catalog.table_key(table.name)? { fail catalog.Error.Corrupt }
         let id = identity(db, reader, table.name)?
@@ -47,24 +66,49 @@ priv fn images(db: branches.Database, reader: u64) -> Vec<Image> fails { branche
             if !field.primary { continue }
             let .Some(bytes) = db.get(reader, catalog.primary_name(table.name)?)? else { fail catalog.Error.Corrupt }
             let .Ok(name) = try std.text.from_utf8(bytes) else { fail catalog.Error.Corrupt }
-            if name != primary_candidate(table.name, 0) { primary = .Some(name) }
+            if local_name(name) != primary_candidate(local_name(table.name), 0) { primary = .Some(local_name(name)) }
         }
         let indexes: Vec<Secondary> = []
         let defs = catalog.definitions(table.name)?
         for item in db.scan(reader, defs.lower, defs.upper)? {
             let .Some(bytes) = item.value else { fail catalog.Error.Corrupt }
             let index = catalog.read_index(table, item.key, bytes)?
-            indexes.push(.{ id: identity(db, reader, index.name)?, index })
+            indexes.push(.{ id: identity(db, reader, index.name)?, created: creation(db, reader, index.name)?, index })
         }
-        let rows: Vec<Vec<keys.Value>> = []
-        let heap = catalog.heap_group(table.name)?
+        result.push(.{ id, created: creation(db, reader, table.name)?, storage: table.name.clone(), table, primary, indexes, rows: [] })
+    }
+    (result, reserved)
+}
+
+// Keep the count of namespace reservations read from storage. A caller that
+// recounts the decoded definitions could never notice an orphan.
+priv fn images(db: branches.Database, reader: u64) -> (Vec<Image>, u64) fails { branches.Error, catalog.Error } {
+    let (result, reserved) = schemas(db, reader)?
+    for i in 0..result.len() {
+        result[i].high = mark(db, reader, catalog.counter(result[i].id.oid))?
+        result[i].sequence = mark(db, reader, catalog.serial_counter(result[i].id.oid))?
+        let heap = catalog.heap_group(result[i].table.name)?
         for item in db.scan(reader, heap.lower, heap.upper)? {
             let .Some(bytes) = item.value else { fail catalog.Error.Corrupt }
-            rows.push(catalog.decode_row(table, bytes)?)
+            let row = catalog.decode_row(result[i].table, bytes)?
+            result[i].locators.push(catalog.locator(item.key)?)
+            result[i].rows.push(move row)
         }
-        result.push(.{ id, table, primary, indexes, rows })
     }
-    result
+    (result, reserved)
+}
+
+// Keep internal lookup keys out of logical records. Escape a dot
+// inside a public identifier distinctly from a schema separator.
+priv fn display_name(storage: str) -> str {
+    let (space, name) = relation_parts(storage)
+    if space != "public" { "${identifier(space)}.${identifier(name)}" }
+        else if name.contains(".") || name.contains("\"") { identifier(name) } else { name }
+}
+
+priv fn displayed(move tables: Vec<Image>) -> Vec<Image> {
+    for i in 0..tables.len() { tables[i].table.name = display_name(tables[i].storage) }
+    tables
 }
 
 priv fn string_value(s: str) -> std.json.Value { .Str { value: s.clone() } }
@@ -75,9 +119,13 @@ priv fn array(move values: Vec<std.json.Value>) -> std.json.Value {
     .List { items }
 }
 
+priv fn constraint_label(field: catalog.Field) -> str {
+    if field.primary { "primary_key" } else if field.required { "not_null" } else { "nullable" }
+}
+
 priv fn column_value(field: catalog.Field, add_to: Option<str>, primary: Option<str>) -> std.json.Value fails { catalog.Error } {
-    let kind = match field.kind { .Bigint => "bigint", .TextC => "text", _ => fail .Corrupt }
-    let constraint = if field.primary { "primary_key" } else if field.required { "not_null" } else { "nullable" }
+    let kind = type_label(field)?
+    let constraint = constraint_label(field)
     let items = std.buf.new<std.json.Value>()
     if add_to is .Some(table) {
         items.push(string_value("add_column"))
@@ -95,8 +143,10 @@ priv fn row_value(row: Vec<keys.Value>) -> std.json.Value fails { catalog.Error 
     for value in row {
         items.push(match value {
             .Null => .Null,
+            .Int4(n) => std.json.Value.from_i64(n.to_i64()),
             .Bigint(n) => std.json.Value.from_i64(n),
             .Text(s) => string_value(s),
+            .Bytea(bytes) => string_value(bytea_text(bytes)),
             _ => fail .Corrupt,
         })
     }
@@ -131,26 +181,96 @@ priv fn index_edits(mut out: Edits, tag: str, source: Image, other: [Secondary])
     for idx in source.indexes {
         while j < other.len() && other[j].index.name.cmp(idx.index.name) is .Less { j += 1 }
         if j < other.len() && other[j].id == idx.id { continue }
-        let value = array([string_value(tag), string_value(source.table.name), string_value(idx.index.name),
-            string_value(source.table.columns[idx.index.column].name)])
+        let action = if tag == "drop_index" { tag }
+            else if idx.index.constraint_oid != 0 { "add_unique" }
+            else if idx.index.unique { "create_unique_index" }
+            else { tag }
+        let parts: Vec<std.json.Value> = [string_value(action), string_value(source.table.name), string_value(local_name(idx.index.name)),
+            string_value(source.table.columns[idx.index.column].name)]
+        if !idx.index.pattern.is_empty() { parts.push(string_value(idx.index.pattern)) }
+        let value = array(move parts)
         if tag == "drop_index" { out.prefix.push(move value) }
         else { out.suffix.push(move value) }
     }
 }
 
-// Current table DDL only appends fields. An inherited table keeps its ID,
-// name and position relative to all other inherited tables. New tables
-// contribute their entire contents, even if the other side created a peer.
-priv fn side_edits(base: Vec<Image>, target: Vec<Image>) -> std.json.Value fails { catalog.Error } {
+// Match on the stored key and creation identity. Emit each old row before
+// releasing the table and its indexes. Drop referencing children first.
+priv fn inherited_tables(base: [Image], target: [Image], mut items: Edits)
+    -> Map<str, u64> fails { catalog.Error } {
+    let surviving: Map<str, Identity> = Map.new()
+    for image in target { surviving.insert(image.storage.clone(), image.id) }
+    let inherited: Map<str, u64> = Map.new()
+    let removed: Vec<u64> = []
+    for i in 0..base.len() {
+        if surviving.get_cloned(base[i].storage) == .Some(base[i].id) { inherited.insert(base[i].storage.clone(), i) }
+        else { removed.push(i) }
+    }
+    while !removed.is_empty() {
+        let parents: Set<str> = Set.new()
+        for i in removed {
+            if base[i].table.reference is .Some(fk) { let _ = parents.insert(fk.parent.clone()) }
+        }
+        let pending: Vec<u64> = []
+        for i in removed {
+            let old = base[i]
+            if parents.contains(old.storage) { pending.push(i); continue }
+            let name = string_value(old.table.name)
+            for edit in catalog.row_diff(old.table, old.rows, old.table, [])? {
+                items.prefix.push(row_edit(name, edit)?)
+            }
+            items.prefix.push(array([string_value("drop_table"), move name]))
+        }
+        if pending.len() == removed.len() { fail catalog.Error.Corrupt }
+        removed = move pending
+    }
+    inherited
+}
+
+priv fn side_edits(db: branches.Database, original: u64, reader: u64, base: Vec<Image>)
+    -> std.json.Value fails { branches.Error, catalog.Error } {
     let items = Edits { prefix: std.buf.new<std.json.Value>(), suffix: [] }
-    let i = 0u64
+    // Apply references after both endpoint tables and their rows exist.
+    let references: Vec<std.json.Value> = []
+    // CREATE SCHEMA is independent of CREATE TABLE. Namespace keys
+    // are append-only and their origin and OID never change in place.
+    let range = catalog.schemas()
+    for entry in db.scan(reader, range.lower, range.upper)? {
+        let .Some(value) = entry.value else { fail catalog.Error.Corrupt }
+        let (name, _) = catalog.schema_entry(entry.key, value)?
+        if db.origin(original, entry.key)? is .Some(prior) {
+            if db.origin(reader, entry.key)? != .Some(prior) { fail catalog.Error.Corrupt }
+            continue
+        }
+        items.prefix.push(array([string_value("create_schema"), string_value(name)]))
+    }
+    let before = view_sequences(db, original)?
+    let after = view_sequences(db, reader)?
+    for (name, seq) in before {
+        let current = find_sequence(after, name)
+        if current is .Some(next) && next.oid == seq.oid {
+            if next != seq { items.prefix.push(array([string_value("alter_sequence"), string_value(display_name(name))])) }
+        } else { items.prefix.push(array([string_value("drop_sequence"), string_value(display_name(name))])) }
+    }
+    for (name, seq) in after {
+        if find_sequence(before, name) is .Some(prior) && prior.oid == seq.oid { continue }
+        items.prefix.push(array([string_value("create_sequence"), string_value(display_name(name))]))
+    }
+    let target = displayed(move images(db, reader)?.0)
+    let inherited = inherited_tables(base, target, mut items)?
     for image in target {
         let table = image.table
         let name = string_value(table.name)
-        let edits = if i < base.len() && base[i].id == image.id {
+        let previous = inherited.get_cloned(image.storage)
+        let existing_fk = previous is .Some(prior) && base[prior].table.reference.is_some()
+        if table.reference is .Some(fk) && !existing_fk {
+            references.push(array([string_value("add_foreign_key"), name.clone(), string_value(fk.name),
+                string_value(table.columns[fk.column].name), string_value(fk.parent), string_value(fk.target),
+                string_value(reference_definition(table, fk))]))
+        }
+        let edits = if previous is .Some(i) {
             let old = base[i]
-            i += 1
-            if old.table.name != table.name { fail .Corrupt }
+            if old.table.name != table.name { fail catalog.Error.Corrupt }
             for j in old.table.columns.len()..table.columns.len() {
                 let field = table.columns[j]
                 items.emit(column_value(field, .Some(table.name.clone()), image.primary)?, field.primary)
@@ -169,9 +289,9 @@ priv fn side_edits(base: Vec<Image>, target: Vec<Image>) -> std.json.Value fails
         }
         for edit in edits { items.emit(row_edit(name, edit)?, false) }
     }
-    if i != base.len() { fail .Corrupt }
     let Edits { prefix, suffix } = move items
     for edit in move suffix { prefix.push(move edit) }
+    for edit in move references { prefix.push(move edit) }
     .List { items: prefix }
 }
 
@@ -186,8 +306,8 @@ pub fn pinned_changes(db: branches.Database, readers: branches.Comparison)
     let base = db.position(readers.base)?
     let a = db.position(readers.left)?
     let b = db.position(readers.right)?
-    let original = if a == b { [] } else { images(db, readers.base)? }
-    let lhs = if a == base { array([]) } else { side_edits(original, images(db, readers.left)?)? }
-    let rhs = if b == base { array([]) } else { side_edits(original, images(db, readers.right)?)? }
+    let original: Vec<Image> = if a == b { [] } else { displayed(move images(db, readers.base)?.0) }
+    let lhs = if a == base { array([]) } else { side_edits(db, readers.base, readers.left, original)? }
+    let rhs = if b == base { array([]) } else { side_edits(db, readers.base, readers.right, original)? }
     Changes { base, left: a, right: b, lhs, rhs }
 }

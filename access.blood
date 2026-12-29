@@ -1,0 +1,164 @@
+namespace zerolith
+
+// Only the same-UID operator without an Authorization header has no grants
+// list. A bearer credential authenticates its principal and run. Each request
+// then uses that principal's current grants, one grant per target.
+priv struct Caller {
+    scope: command.Context, actor: branches.Actor,
+    credential: Option<u64> = .None, grants: Option<Vec<branches.Authority>> = .None,
+}
+
+priv fn bearer(header: str) -> Option<(u64, str)> {
+    let parts = header.splitn(" ", 2)
+    if parts.len() != 2 || !std.text.eq_ignore_ascii_case(parts[0], "Bearer") { return .None }
+    let token = parts[1].splitn(".", 2)
+    if token.len() != 2 { return .None }
+    .Some((pgwire.credential_id(token[0])?, token[1].clone()))
+}
+
+// None covers missing, revoked and expired credentials alike. The operator's
+// own name must never gain its receipts or cursors through a grant.
+priv fn authenticate(mut e: transactions.Engine, now: u64, operator: command.Context, header: Option<str>)
+    -> Option<Caller> needs { std.sys.Fs, commit.Events } fails { branches.Error } {
+    let .Some(value) = header else {
+        return .Some(.{ scope: operator.clone(), actor: .{ principal: operator.principal.clone() } })
+    }
+    let .Some((id, password)) = bearer(value) else { return .None }
+    let .Some(login) = e.login(now, id)? else { return .None }
+    let .Ok(verifier) = try pgwire.Verifier.parse(login.verifier) else { return .None }
+    if login.actor.principal == operator.principal || !verifier.accepts(password) { return .None }
+    .Some(.{ scope: .{ database: operator.database.clone(), principal: login.actor.principal.clone() },
+        actor: login.actor.clone(), credential: .Some(id), grants: .Some(e.authority(now, login.actor)?) })
+}
+
+// Repeat the decision after long work. Its password was already verified.
+priv fn reauthorize(mut e: transactions.Engine, now: u64, mut caller: Caller) -> bool
+    needs { std.sys.Fs, commit.Events } fails { branches.Error } {
+    let .Some(id) = caller.credential else { return true }
+    if e.login(now, id)?.is_none() { return false }
+    caller.grants = .Some(e.authority(now, caller.actor)?)
+    true
+}
+
+priv fn covers(grants: Vec<branches.Authority>, target: branches.GrantTarget, rights: u64, live: bool) -> bool {
+    for g in grants {
+        if (g.live || !live) && g.target == target && (rights & g.rights) == rights { return true }
+    }
+    false
+}
+
+// Zero rights ask only whether the caller can know that the target exists.
+priv fn permits(grants: Option<Vec<branches.Authority>>, target: branches.GrantTarget, rights: u64) -> bool {
+    let .Some(held) = grants else { return true }
+    covers(held, target, rights, true)
+}
+
+// A hidden target and an absent one receive the same reply.
+priv fn denial(grants: Option<Vec<branches.Authority>>, target: branches.GrantTarget, rights: u64,
+    id: Option<str> = .None) -> Option<control.Response> {
+    if permits(grants, target, rights) { return .None }
+    .Some(if permits(grants, target, 0) { forbidden(id) } else { missing_resource(id) })
+}
+
+priv fn forbidden(id: Option<str> = .None) -> control.Response { control.failure(403, "forbidden", id, "fix_request") }
+priv fn unauthorized(id: Option<str>) -> control.Response { control.failure(401, "unauthorized", id, "fix_request") }
+
+priv fn subject(action: branches.Action) -> Option<(branches.GrantTarget, u64)> {
+    match action {
+        .Drop(id) | .Lifetime { id, .. } => .Some((.Branch(id), branches.MANAGE)),
+        .Release(id) => .Some((.Snapshot(id), branches.MANAGE)),
+        .Pin { branch, .. } => .Some((.Branch(branch), branches.EXPORT)),
+        .Export { branch, .. } => .Some((.Branch(branch), branches.READ | branches.EXPORT)),
+        // Grants, credentials, protection and templates belong to the database
+        // administrator. A fork or restore also needs the create_branch right,
+        // which no branch or snapshot grant can convey.
+        _ => .None,
+    }
+}
+
+// Decide before admission so that a refusal reserves no request ID. A recorded
+// request stays available for retry while its grant outlives the target.
+priv fn authorize(mut e: transactions.Engine, now: u64, caller: Caller, action: branches.Action, id: str)
+    -> Option<control.Response> needs { std.sys.Fs, commit.Events } fails { branches.Error } {
+    let .Some(held) = caller.grants else { return .None }
+    let .Some((target, rights)) = subject(action) else { return .Some(forbidden(.Some(id.clone()))) }
+    if e.receipt(now, caller.actor.principal, id)?.is_some() && covers(held, target, rights, false) { return .None }
+    if denial(caller.grants, target, rights, .Some(id.clone())) is .Some(reply) { return .Some(reply) }
+    let at: branches.Selector = match action {
+        .Pin { at, .. } => at,
+        .Export { version, .. } => .Version(version),
+        _ => return .None,
+    }
+    for root in e.roots(now, false)? {
+        if root.id != target.id() { continue }
+        let past = match at { .Head => false, .Version(v) => v < root.cut, .Time(_) => true }
+        if past && !permits(caller.grants, target, branches.HISTORY) { return .Some(forbidden(.Some(id.clone()))) }
+        // Snapshot names are shared throughout a protection scope. Without
+        // authority over its root, refuse before a conflict can reveal one.
+        if action is .Pin { .. } && !permits(caller.grants, .Branch(root.scope), branches.MANAGE) {
+            return .Some(forbidden(.Some(id.clone())))
+        }
+    }
+    .None
+}
+
+// Losing every grant on a target also hides its earlier decisions.
+priv fn outcome_visible(mut e: transactions.Engine, now: u64, caller: Caller, id: str) -> bool
+    needs { std.sys.Fs, commit.Events } fails { branches.Error } {
+    let .Some(held) = caller.grants else { return true }
+    let .Some(item) = e.receipt(now, caller.actor.principal, id)? else { return true }
+    let .Some((target, _)) = subject(item.action) else { return false }
+    covers(held, target, 0, false)
+}
+
+// Hide the ID of an unauthorized parent. Its child is then a root of the
+// caller's own namespace and resolves by leaf name or immutable ID.
+priv fn visible_roots(mut e: transactions.Engine, now: u64, snapshots: bool, grants: Option<Vec<branches.Authority>>)
+    -> Vec<branches.Root> needs { std.sys.Fs, commit.Events } fails { branches.Error } {
+    let roots = e.roots(now, snapshots)?
+    if grants.is_none() { return roots }
+    roots.retain { root => permits(grants, if snapshots { .Snapshot(root.id) } else { .Branch(root.id) }, 0) }
+    for i in 0..roots.len() {
+        if roots[i].parent_id is .Some(parent) && !permits(grants, .Branch(parent), 0) { roots[i].parent_id = .None }
+    }
+    roots
+}
+
+// The base and both endpoints need read. A cut behind its branch head also
+// needs history. Fix the list at opening so later commits cannot change it.
+priv fn comparison_needs(mut e: transactions.Engine, now: u64, readers: branches.Comparison)
+    -> Vec<(u64, u64)> needs { std.sys.Fs, commit.Events } fails { branches.Error } {
+    let cuts = e.read_comparison(readers) { db, r => [db.position(r.base)?, db.position(r.left)?, db.position(r.right)?] }?
+    let roots = e.roots(now, false)?
+    let required: Vec<(u64, u64)> = []
+    for pos in cuts {
+        let rights = branches.READ | branches.HISTORY
+        for root in roots {
+            if root.id == pos.branch && root.cut == pos.cut { rights = branches.READ }
+        }
+        required.push((pos.branch, rights))
+    }
+    required
+}
+
+priv fn comparison_denial(grants: Option<Vec<branches.Authority>>, required: Vec<(u64, u64)>) -> Option<control.Response> {
+    for (branch, rights) in required {
+        if denial(grants, .Branch(branch), rights) is .Some(reply) { return .Some(reply) }
+    }
+    .None
+}
+
+priv fn event_visible(grants: Option<Vec<branches.Authority>>, item: HistoryItem) -> bool {
+    if item.snapshot_id is .Some(id) { return permits(grants, .Snapshot(id), branches.MANAGE) }
+    if item.branch_id is .Some(id) { return permits(grants, .Branch(id), branches.HISTORY) }
+    grants.is_none()
+}
+
+priv fn reads_history(grants: Option<Vec<branches.Authority>>) -> bool {
+    let .Some(held) = grants else { return true }
+    for g in held {
+        let right = if g.target is .Branch(_) { branches.HISTORY } else { branches.MANAGE }
+        if g.live && (g.rights & right) != 0 { return true }
+    }
+    false
+}

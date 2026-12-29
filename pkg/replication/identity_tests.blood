@@ -1,0 +1,171 @@
+namespace replication
+
+priv layer StopAfterSync: commit.Events {
+    fn reached(stage: str) fails { std.sys.IoError } {
+        if stage == "wal_synced" { fail std.sys.IoError { kind: .Invalid, path: stage.clone() } }
+    }
+}
+
+// Creation, promise and adoption each install one generation.
+priv fn interrupted_follower(a: str, b: str) -> (str, Vec<u8>)
+    needs { std.sys.Fs, commit.Events, std.r#test.Asserts } fails { commit.Error, std.sys.IoError } {
+    let one = member(a, .Create, 1)?
+    defer Replica.close(move one)
+    let three = member(b, .Create, 3)?
+    defer Replica.close(move three)
+    start_pair(mut one, mut three)?
+    one.propose(1, [7])?
+    let head = "$b/log2-3/head.v2"
+    let floor = std.sys.Fs.read(head)?
+    provide { StopAfterSync } {
+        assert (try three.follow(one)) is .Err(commit.Error.Unknown)
+    }
+    (head, floor)
+}
+
+@tag("live")
+test "only the matching member can advance the head after WAL sync" {
+    provide { std.sys.Host, commit.Silent } {
+        let a = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move a)
+        let b = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move b)
+        let (head, before) = interrupted_follower(a.path(), b.path())?
+        let wal = b.join("log2-3/wal.v2")?
+        assert std.sys.Fs.read(head)? == before
+        let synced = std.sys.Fs.read(wal)?
+        assert !synced.is_empty()
+        let selector = std.sys.Fs.read(b.join("current.v3")?)?
+        let meta = std.sys.Fs.read(b.join("run2-3-0")?)?
+        let rejected = try {
+            let wrong = member(b.path(), .Recover, 1)?
+            Replica.close(move wrong)
+            false
+        } catch { commit.Error.Corrupt => true, _ => ? }
+        assert rejected
+        assert std.sys.Fs.read(b.join("current.v3")?)? == selector
+        assert std.sys.Fs.read(b.join("run2-3-0")?)? == meta
+        assert std.sys.Fs.read(wal)? == synced
+        assert std.sys.Fs.read(head)? == before
+
+        let reopened = member(b.path(), .Recover, 3)?
+        defer Replica.close(move reopened)
+        assert reopened.vote("")?.entries == [[7]]
+        assert std.sys.Fs.read(head)? != before
+        assert std.sys.Fs.read(wal)? == synced
+    }
+}
+
+@tag("live")
+test "local recovery cannot repair or collect a stopped replica with matching database IDs" {
+    provide { std.sys.Host, commit.Silent } {
+        let a = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move a)
+        let b = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move b)
+        let (head, before) = interrupted_follower(a.path(), b.path())?
+        let wal = b.join("log2-3/wal.v2")?
+        assert std.sys.Fs.read(head)? == before
+        let synced = std.sys.Fs.read(wal)?
+        assert !synced.is_empty()
+        let selector = std.sys.Fs.read(b.join("current.v3")?)?
+        let meta = std.sys.Fs.read(b.join("run2-3-0")?)?
+        // An unselected run would be swept by recovery of the right member.
+        let stale = b.join("run2-2-9")?
+        std.sys.Fs.write(stale, [9])?
+        let rejected = try {
+            let local = branches.Database.open(b.path(), .Recover, .{ bytes: [2; 16] })?
+            branches.Database.close(move local)
+            false
+        } catch { commit.Error.Corrupt | branches.Error.Corrupt => true, _ => ? }
+        assert rejected
+        assert std.sys.Fs.read(b.join("current.v3")?)? == selector
+        assert std.sys.Fs.read(b.join("run2-3-0")?)? == meta
+        assert std.sys.Fs.read(wal)? == synced
+        assert std.sys.Fs.read(head)? == before
+        assert std.sys.Fs.read(stale)? == [9]
+        assert std.sys.Fs.list(b.path())?.len() == 4
+        assert std.sys.Fs.list(b.join("log2-3")?)?.len() == 2
+
+        let reopened = member(b.path(), .Recover, 3)?
+        defer Replica.close(move reopened)
+        assert reopened.vote("")?.entries == [[7]]
+        assert std.sys.Fs.read(head)? != before
+        assert std.sys.Fs.read(wal)? == synced
+        assert !std.sys.Fs.exists(stale)?
+    }
+}
+
+priv layer StopCreation(cut: str): commit.Events {
+    fn reached(stage: str) fails { std.sys.IoError } {
+        if stage == cut { fail std.sys.IoError { kind: .Invalid, path: stage.clone() } }
+    }
+}
+
+@tag("live")
+test "the first selector binds the member even if creation stops before returning" {
+    provide { std.sys.Host, commit.Silent } {
+        for cut in ["sealed", "switched"] {
+            let tmp = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let path = tmp.path()
+            provide { StopCreation(cut) } {
+                let stopped = try {
+                    let node = member(path, .Create, 3)?
+                    Replica.close(move node)
+                    false
+                } catch { commit.Error.Unknown => true, _ => ? }
+                assert stopped
+            }
+            let selected = cut == "switched"
+            let selector = tmp.join("current.v3")?
+            let files: Vec<str> = ["log2-0/head.v2", "log2-0/wal.v2", "log2-1/head.v2", "log2-1/wal.v2", "run2-1-0"]
+            if selected { files.push("current.v3") }
+            let before: Vec<Vec<u8>> = []
+            for file in files { before.push(std.sys.Fs.read(tmp.join(file)?)?) }
+
+            let local_refused = try {
+                let db = branches.Database.open(path, .Recover, .{ bytes: [2; 16] })?
+                branches.Database.close(move db)
+                false
+            } catch {
+                std.sys.IoError { kind: .NotFound, .. } => !selected,
+                commit.Error.Corrupt => selected,
+                _ => ?
+            }
+            assert local_refused
+            for id in [1u8, 3u8] {
+                if selected && id == 3 { continue }
+                let refused = try {
+                    let node = member(path, .Recover, id)?
+                    Replica.close(move node)
+                    false
+                } catch {
+                    std.sys.IoError { kind: .NotFound, .. } => !selected,
+                    commit.Error.Corrupt => selected,
+                    _ => ?
+                }
+                assert refused
+            }
+            let refused = try {
+                let node = member(path, .Create, 3)?
+                Replica.close(move node)
+                false
+            } catch { commit.Error.Invalid => true, _ => ? }
+            assert refused
+            assert std.sys.Fs.exists(selector)? == selected
+            assert std.sys.Fs.list(path)?.len() == files.len() - 2
+            for log in ["log2-0", "log2-1"] { assert std.sys.Fs.list(tmp.join(log)?)?.len() == 2 }
+            for i in 0..files.len() {
+                assert std.sys.Fs.read(tmp.join(files[i])?)? == before[i]
+            }
+            if selected {
+                let node = member(path, .Recover, 3)?
+                defer Replica.close(move node)
+                let vote = node.vote("")?
+                assert vote.id == 3 && vote.epoch == 0 && vote.entries.is_empty()
+                assert !std.sys.Fs.exists(tmp.join("log2-0")?)?
+            }
+        }
+    }
+}

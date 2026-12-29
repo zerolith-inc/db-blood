@@ -61,7 +61,7 @@ tlc_jobs=$(nproc 2>/dev/null || echo 2)
 if (( tlc_jobs > 6 )); then tlc_jobs=6; fi
 tlc_models=()
 tlc_pids=()
-for model in BranchProtection ProtectedAdmission Visibility Transaction AllocationOrder CounterRead SavepointWaiters SavepointScopes Retention Extended Returning SimpleWait Portals NamedBindings PortalView PortalError Rebind ForkOrder RecoveryOrder MemberStart Quorum Handoff PeerDecision Admission Review Budget WorkReservation Outcome ForkRecovery AuthorityRetry RequestRecovery DropIndexOwner BranchExpiry ExpiryFloor HistoryClock BatchExpiry CommandReplay; do
+for model in BranchProtection ProtectedAdmission Visibility Transaction AllocationOrder CounterRead SavepointWaiters SavepointScopes Retention Extended Returning SimpleWait Portals NamedBindings PortalView PortalError Rebind ForkOrder RecoveryOrder MemberStart ArchiveClose Quorum Handoff PeerDecision TcpDecision Admission Review Budget WorkReservation Outcome ForkRecovery AuthorityRetry RequestRecovery DropIndexOwner BranchExpiry ExpiryFloor HistoryClock BatchExpiry CommandReplay; do
     tlc_models+=("$model")
     mkdir -p "$work/tlc-$model"
     cp "$model.tla" "$model.cfg" "$work/tlc-$model/"
@@ -86,6 +86,14 @@ for i in "${!tlc_models[@]}"; do
     echo "TLC checked $model"
 done
 
+for witness in '"TCP echo after death"' '"TCP delayed publication"' '"TCP closed exchange"' \
+    '<<"TCP success", "fresh">>' '<<"TCP success", "publish">>'; do
+    grep -Fxq "$witness" "$work/TcpDecision.log" || {
+        echo "Missing TCP decision witness: $witness" >&2
+        exit 1
+    }
+done
+
 grep -Fxq '"failed inner scope with outer local setting"' "$work/SavepointScopes.log"
 
 # Conservation alone also holds if only session 1 can reserve.
@@ -108,7 +116,8 @@ cp SavepointWaiters.cfg "$work/"
 )
 
 for witness in '<<"A1", "B">>' '<<"A2", "B">>' '<<"B", "A1">>' '<<"B", "A2">>' \
-    '"spare work"' '"busy recovery"' '"busy cancellation"'; do
+    '<<"history:A", "B">>' '<<"B", "history:A">>' '"busy expiry"' \
+    '"busy Sync"' '"queued expiry"' '"spare work"' '"busy recovery"' '"busy cancellation"'; do
     grep -Fxq "$witness" "$work/ProtectedAdmission.log" || {
         echo "Missing ProtectedAdmission witness: $witness" >&2
         exit 1

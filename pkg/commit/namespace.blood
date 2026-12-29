@@ -105,7 +105,7 @@ priv fn check_head_name(file: std.os.Fd, dir: str, database: types.DatabaseId, s
         // A complete temporary copy of the selected head has no authority
         // here. A seal alone cannot identify it as part of this history.
         if generation < id {
-            if selected.is_empty() || std.sys.Fs.read_regular_bounded_nofollow(selected, 60)? != bytes {
+            if selected.is_empty() || std.sys.Fs.read_regular_bounded_nofollow("$selected/head.v2", 60)? != bytes {
                 fail Error.Corrupt
             }
             return
@@ -138,7 +138,7 @@ priv fn check_head_name(file: std.os.Fd, dir: str, database: types.DatabaseId, s
         let length = std.sys.Fs.size(log)?
         if version > length / wal.HEADER_SIZE { fail Error.Corrupt }
         while boundary.snapshot.version.value < version {
-            let .Some((frame, _)) = read_frame(log, boundary, length - boundary.end)? else { fail Error.Corrupt }
+            let .Some((frame, _)) = read_frame(log, boundary, length - boundary.end, !(stream is .Active(_)))? else { fail Error.Corrupt }
             boundary = Head { snapshot: successor(boundary)?, end: boundary.end + frame.size, checksum: frame.checksum }
         }
     }
@@ -147,7 +147,7 @@ priv fn check_head_name(file: std.os.Fd, dir: str, database: types.DatabaseId, s
 }
 
 priv fn check_staged_selector(file: std.os.Fd, database: types.DatabaseId, active: u64)
-    needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    -> Option<[u8; 32]> needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     let size = std.sys.Fs.size(file)?
     let expected = std.bytes.Bytes.new()
     expected.push_str("ZJM3")
@@ -156,22 +156,78 @@ priv fn check_staged_selector(file: std.os.Fd, database: types.DatabaseId, activ
     let header = std.sys.Fs.read_exact_at(file, 0, n)?
     if !std.bytes.eq(header, expected.view_of()[..n]) {
         if !types.zero_filled(file, size)? { fail Error.Corrupt }
-        return
+        return .None
     }
-    if size <= n { return }
+    if size <= n { return .None }
     let bytes = std.sys.Fs.read_exact_at(file, 0, size)?
     let newest = if active == std.u64.MAX { active } else { active + 1 }
     let parsed = manifest_prefix(bytes, database, newest)?
+    if parsed is .Some(next) && next.generation > active { return .Some(std.crypto.sha256(bytes)) }
     // An intact legacy record can share its leading target and scope
     // bytes with a selector. Never discard it as a torn write.
     if parsed.is_none() && std.bytes.eq(bytes[8..12], "ZCJ1") &&
         types.has_record(file, bytes, size)? { fail Error.Corrupt }
+    .None
+}
+
+// A new log can only carry the selected log's receipt. Its own WAL
+// is still empty and the two publication tokens and link are unchanged.
+priv fn check_receipt(file: std.os.Fd, staged: bool, manifest: Option<[u8; 32]>, selected: str)
+    -> Option<Lineage> needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let size = std.sys.Fs.size(file)?
+    if size > 204 || (!staged && size != 172 && size != 204) { fail Error.Corrupt }
+    let bytes = std.sys.Fs.read_exact_at(file, 0, size)?
+    let linked = size > 172 || (staged && size >= 4 && std.bytes.eq(bytes[..4], "ZAL4"))
+    let expected = std.bytes.Bytes.new()
+    expected.push_str(if linked { "ZAL4" } else { "ZAL3" })
+    if manifest is .Some(digest) { expected.push_bytes(digest) }
+    let n = std.num.min(size, expected.len())
+    if !std.bytes.eq(bytes[..n], expected.view_of()[..n]) {
+        if !staged || !types.zero_filled(file, size)? { fail Error.Corrupt }
+        return .None
+    }
+    if size >= 72 && std.bytes.eq(bytes[8..12], "ZCJ1") && types.has_record(file, bytes, size)? {
+        fail Error.Corrupt
+    }
+    let complete = size == (if linked { 204 } else { 172 })
+    if selected.is_empty() && (!staged || complete) {
+        // For a retired log, check_predecessor verifies the recorded digest.
+        return .Some(decode_lineage(bytes, manifest ?? lineage_digest(bytes, 4))?)
+    }
+    if !selected.is_empty() && size > 4 {
+        let path = "$selected/lineage.v3"
+        if !std.sys.Fs.exists(path)? { fail Error.Corrupt }
+        let prior = std.sys.Fs.read_regular_bounded_nofollow(path, 204)?
+        let data = prior.view_of()
+        if data.len() != (if linked { 204 } else { 172 }) { fail Error.Corrupt }
+        let empty = std.bytes.Bytes.new()
+        empty.push_u64_le(0)
+        empty.push_bytes(std.crypto.sha256([]))
+        empty.push_bytes(data[76..data.len() - 32])
+        if size > 36 && !std.bytes.eq(bytes[36..std.num.min(size, data.len() - 32)],
+            empty.view_of()[..std.num.min(size - 36, empty.len())]) { fail Error.Corrupt }
+        // Only the cutover or a complete staged selector can identify
+        // the next manifest. The receipt cannot vouch for its own origin.
+        if complete { let _ = decode_lineage(bytes, manifest ?? fail Error.Corrupt)? }
+    }
+    .None
+}
+
+priv fn check_active_receipt(dir: str, database: types.DatabaseId, branch: types.BranchId, proof: Lineage)
+    needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let log = std.sys.Fs.open("$dir/wal.v2", .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move log)
+    check_wal(log)?
+    let scope = types.Snapshot { database, branch, version: .{ value: 0 } }
+    check_receipt_frames(proof, log, scope, std.sys.Fs.size(log)?)?
 }
 
 // A failed generation switch may leave incomplete files. Never treat a
 // legacy log or a renamed foreign stream as one of those disposable files.
-priv fn check_log_names(dir: str, database: types.DatabaseId, stream: LogScope, retire: bool = false, selected: str = "")
-    needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+priv fn check_log_names(dir: str, database: types.DatabaseId, stream: LogScope,
+                        manifest: Option<[u8; 32]> = .None, retire: bool = false, selected: str = "", predecessor_root: str = "")
+    -> Option<Lineage> needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let receipt: Option<Lineage> = .None
     let checked: Vec<(str, std.sys.Stat)> = []
     let known: Vec<u8> = []
     let names = std.sys.Fs.list_lossless(dir)?
@@ -190,23 +246,63 @@ priv fn check_log_names(dir: str, database: types.DatabaseId, stream: LogScope, 
                 .Retired(id) | .Unpublished(id) => check_retired(file, database, id, mut known)?,
                 .Active(_) => {},
             }
-        } else {
-            if name != "head.v2" && types.durable_target(name, std.sys.Fs.native_fd(file).is_none()) != .Some("head.v2") {
-                fail Error.Corrupt
-            }
+            continue
+        }
+        let staged = types.durable_target(name, std.sys.Fs.native_fd(file).is_none())
+        if name == "cutover.v1" || staged == .Some("cutover.v1") {
+            check_cutover_name(file, database, stream, manifest, staged.is_some())?
+        } else if name == "head.v2" || staged == .Some("head.v2") {
             check_head_name(file, dir, database, stream, name != "head.v2", mut known, selected)?
-            if retire && name != "head.v2" { checked.push((name.clone(), std.sys.Fs.stat_fd(file)?)) }
+            if retire && selected.is_empty() && name != "head.v2" { checked.push((name.clone(), std.sys.Fs.stat_fd(file)?)) }
+        } else if name == "lineage.v3" || staged == .Some("lineage.v3") {
+            // A bare KV store never has a journal receipt.
+            if stream is .Active(_) && manifest.is_none() { fail Error.Corrupt }
+            // The switch removes and syncs all temporary receipts before
+            // publication. No part of a staged receipt can survive here.
+            if stream is .Retired(_) && staged.is_some() { fail Error.Corrupt }
+            let proof = check_receipt(file, name != "lineage.v3", manifest, selected)?
+            // A complete staged write must describe this stream, but only
+            // the installed name can provide the journal's receipt.
+            if name != "lineage.v3" && stream is .Active(branch) && proof is .Some(staged_proof) {
+                check_active_receipt(dir, database, branch, staged_proof)?
+            }
+            if stream is .Retired(id) && proof is .Some(prior) {
+                check_predecessor(predecessor_root, database, id, prior)?
+            }
+            if name == "lineage.v3" { receipt = proof }
+            if retire && (!selected.is_empty() || staged.is_some()) {
+                checked.push((name.clone(), std.sys.Fs.stat_fd(file)?))
+            }
+        } else {
+            fail Error.Corrupt
         }
     }
     for (name, stat) in checked {
         check_installed(dir, name, stat)?
         std.sys.Fs.remove("$dir/$name")?
     }
+    if !checked.is_empty() { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))? }
+    receipt
+}
+
+// Compare every available identity byte of an interrupted block zero.
+// The ballot between member and database may differ across generations.
+// The trailing cluster identity is checked against the member image instead.
+priv fn matches_zero(owner: Owner, data: [u8]) -> bool {
+    let .Some(id) = owner.member else {
+        return data.len() < 11 || !std.bytes.eq(data[8..11], "ZRP")
+    }
+    if data.len() <= 8 { return true }
+    let end = std.num.min(data.len(), 12)
+    if !std.bytes.eq(data[8..end], "ZRP4"[..end - 8]) { return false }
+    if data.len() >= 13 && data[12] != id { return false }
+    let known = std.num.min(data.len(), 46)
+    known <= 30 || std.bytes.eq(data[30..known], owner.database.bytes[..known - 30])
 }
 
 // An interrupted run can contain just a prefix of the logical ID.
 // Reject misplaced records before recovery can collect them as stale runs.
-priv fn check_run_name(root: str, name: str) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+priv fn check_run_name(root: str, name: str, owner: Owner, installed: bool) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     let parts = name.split("-")
     if parts.len() != 3 { fail Error.Corrupt }
     let generation = number(parts[1]) ?? fail Error.Corrupt
@@ -214,13 +310,22 @@ priv fn check_run_name(root: str, name: str) needs { std.sys.Fs } fails { std.sy
     if generation == 0 || name != "run2-$generation-$id" { fail Error.Corrupt }
     let file = std.sys.Fs.open("$root/$name", .ReadNonBlockNoFollow)?
     defer std.sys.Fs.close_quiet(move file)
+    check_run_prefix(file, id, owner, installed)?
+}
+
+priv fn check_run_prefix(file: std.os.Fd, id: u64, owner: Owner, installed: bool)
+    needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     let size = std.sys.Fs.size(file)?
     let n = std.num.min(size, 8)
     let expected: [u8; 8] = [0; 8]
     std.bytes.store_u64_le_slice(mut expected, 0, id)
-    let header = std.sys.Fs.read_exact_at(file, 0, std.num.min(size, 12))?
+    let header = std.sys.Fs.read_exact_at(file, 0, std.num.min(size, MEMBER_META))?
+    if id == 0 {
+        if owner.member.is_some() && (size > MEMBER_META || (installed && size != MEMBER_META)) { fail Error.Corrupt }
+        if !matches_zero(owner, header) && (installed || !types.zero_filled(file, size)?) { fail Error.Corrupt }
+    }
     if types.has_record(file, header, size)? { fail Error.Corrupt }
-    if !std.bytes.eq(header[..n], expected[..n]) && !types.zero_filled(file, size)? {
+    if !std.bytes.eq(header[..n], expected[..n]) && (installed || !types.zero_filled(file, size)?) {
         fail Error.Corrupt
     }
 }
@@ -243,9 +348,19 @@ priv fn check_unpublished(dir: str, adjacent: bool) needs { std.sys.Fs } fails {
     }
 }
 
-priv fn check_generation_names(root: str, database: types.DatabaseId, manifest: Manifest)
-    needs { std.sys.Fs } fails { std.sys.IoError, Error } {
-    check_entries(root, database, manifest.generation, Map.new(), 0)?
+// Admit the complete namespace before replay, publication or retirement.
+// Return the independent next-generation binding for the final unlink check.
+// Appends use check_namespace and reuse the open writer's receipt instead.
+priv fn check_generation_names(root: str, owner: Owner, manifest: Manifest)
+    -> Option<[u8; 32]> needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let identity = manifest_digest(manifest, owner.database)
+    let next = check_entries(root, owner, manifest.generation, identity, Map.new(), .None)?
+    let dir = "$root/log2-${manifest.generation}"
+    let branch = log_id(manifest, owner.database)
+    if check_log_names(dir, owner.database, .Active(branch), .Some(identity))? is .Some(proof) {
+        check_active_receipt(dir, owner.database, branch, proof)?
+    }
+    next
 }
 
 priv fn check_installed(root: str, name: str, installed: std.sys.Stat)
@@ -256,15 +371,48 @@ priv fn check_installed(root: str, name: str, installed: std.sys.Stat)
         named.modified.ns != installed.modified.ns { fail Error.Corrupt }
 }
 
-priv fn check_entries(root: str, database: types.DatabaseId, active: u64,
-                      installed: Map<str, (Run, std.sys.Stat)>, wal_changed: i64)
-    needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+// A numbered verification slot can belong to another user. Keep unrelated
+// files, but reserve every generation of the store's metadata names, even
+// under a temporary name. Only the journal owns the archive subtree.
+priv fn reserved_metadata(name: str) -> bool {
+    let target = types.durable_target(name, true) ?? name.clone()
+    for base in ["identity", "db", "current", "head", "wal", "lineage", "cutover"] {
+        if target == base { return true }
+        if (try target.strip_prefix("${base}.v")) is .Ok(version) && number(version).is_some() { return true }
+    }
+    for prefix in ["log-", "log2-"] {
+        if (try target.strip_prefix(prefix)) is .Ok(suffix) { return number(suffix).is_some() }
+    }
+    target.starts_with("run-") || target.starts_with("run2-")
+}
+
+priv fn check_entries(root: str, owner: Owner, active: u64, identity: [u8; 32],
+                      installed: Map<str, (Run, std.sys.Stat)>, append_clock: Option<i64>)
+    -> Option<[u8; 32]> needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let database = owner.database
     let seen = 0u64
+    let staged: Option<[u8; 32]> = .None
+    let adjacent: Option<u64> = .None
     let names = std.sys.Fs.list_lossless(root)?
     if !names.invalid.is_empty() { fail Error.Corrupt }
     for entry in names.entries {
         let name = entry.name
         if name == "current.v3" && entry.kind == .File { continue }
+        // Only the private cut belongs to the journal. A numbered replay
+        // directory may predate this writer and must survive collection.
+        if entry.kind == .Dir && name == ".archive-v2" {
+            check_archive_entries("$root/$name", root, owner, append_clock.is_some())?
+            continue
+        }
+        if entry.kind == .Dir && name.starts_with(".verify-") {
+            let slot = number(name[8..]) ?? fail Error.Corrupt
+            if name != ".verify-$slot" { fail Error.Corrupt }
+            // Preserve unrelated files without admitting a second store.
+            for child in scratch_names("$root/$name")? {
+                if child.kind != .File || reserved_metadata(child.name) { fail Error.Corrupt }
+            }
+            continue
+        }
         if name.contains(".blood-tmp-") {
             if entry.kind != .File { fail Error.Corrupt }
             let file = std.sys.Fs.open("$root/$name", .ReadNonBlockNoFollow)?
@@ -272,25 +420,30 @@ priv fn check_entries(root: str, database: types.DatabaseId, active: u64,
             if types.durable_target(name, std.sys.Fs.native_fd(file).is_none()) != .Some("current.v3") {
                 fail Error.Corrupt
             }
-            check_staged_selector(file, database, active)?
+            if check_staged_selector(file, database, active)? is .Some(digest) {
+                if staged is .Some(prior) && prior != digest { fail Error.Corrupt }
+                staged = .Some(digest)
+            }
         } else if name.starts_with("run2-") {
             if entry.kind != .File { fail Error.Corrupt }
             if installed.get_cloned_str(name) is .Some((run, stat)) {
                 check_installed(root, name, stat)?
+                if name.ends_with("-0") { check_run_name(root, name, owner, true)? }
                 // Until the WAL has a strictly newer timestamp, an in-place
                 // overwrite can still share the run's filesystem clock tick.
-                if stat.changed.ns >= wal_changed { let _ = read_run(run, root)? }
+                if stat.changed.ns >= (append_clock ?? std.i64.MIN) { let _ = read_run(run, root)? }
                 seen += 1
-            } else { check_run_name(root, name)? }
+            } else { check_run_name(root, name, owner, false)? }
         } else if name.starts_with("log2-") {
             let generation = number(name[5..]) ?? fail Error.Corrupt
             if name != "log2-$generation" || entry.kind != .Dir { fail Error.Corrupt }
             // The active log is checked under its own lock by Store.open.
             if generation > active {
                 check_unpublished("$root/$name", generation - active == 1)?
-                check_log_names("$root/$name", database, .Unpublished(generation), false, "$root/log2-$active/head.v2")?
+                if generation - active == 1 { adjacent = .Some(generation) }
+                else { check_log_names("$root/$name", database, .Unpublished(generation), .None, false, "$root/log2-$active")? }
             } else if generation < active {
-                check_log_names("$root/$name", database, .Retired(generation))?
+                check_log_names("$root/$name", database, .Retired(generation), .None, false, "", root)?
             }
         } else {
             // This directory is dedicated to one journal. Refuse any
@@ -298,5 +451,19 @@ priv fn check_entries(root: str, database: types.DatabaseId, active: u64,
             fail Error.Corrupt
         }
     }
+    // The witness precedes the carry. If the selector also survived,
+    // both must agree independently of directory enumeration order.
+    if adjacent is .Some(id) {
+        let dir = "$root/log2-$id"
+        if std.sys.Fs.exists("$dir/cutover.v1")? {
+            let bytes = std.sys.Fs.read_regular_bounded_nofollow("$dir/cutover.v1", CUTOVER_SIZE)?
+            let proof = decode_cutover(bytes.view_of(), database, id, staged, false)? ?? fail Error.Corrupt
+            if proof.prior != identity { fail Error.Corrupt }
+            check_previous_wal(root, active, proof)?
+            staged = .Some(proof.selected)
+        }
+        check_log_names(dir, database, .Unpublished(id), staged, false, "$root/log2-$active")?
+    }
     if seen != installed.len() { fail Error.Corrupt }
+    staged
 }

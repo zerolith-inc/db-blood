@@ -1,0 +1,89 @@
+namespace executor
+
+// Bind the current tuple and the two transition tuples as separate
+// ranges. Only the current tuple contributes to an unqualified star.
+priv struct ReturnList {
+    fields: Vec<Field> = [], values: Vec<Scalar> = [], sources: Vec<u64> = [], zone: str = "UTC",
+}
+
+priv fn bind_return_list(table: catalog.Table, clause: std.json.Value, merge: bool, zone: str)
+    -> ReturnList fails { NotFound, Diagnostic } {
+    let old = "old"
+    let new = "new"
+    let options = clause.get("options") ?? std.json.Value.Null
+    for i in 0..options.len() {
+        let opt = options.at(i)?.get("ReturningOption")?
+        let name = attribute(opt,"value")?
+        match attribute(opt,"option")? {
+            "RETURNING_OPTION_OLD" => old = name,
+            "RETURNING_OPTION_NEW" => new = name,
+            _ => fail NotFound {},
+        }
+    }
+    if old == new { fail Diagnostic { code: "42712" } }
+    let columns: Vec<CatalogColumn> = []
+    for alias in [local_name(table.name),old,new] {
+        for col in table.columns {
+            columns.push(.{ alias: alias.clone(), qualified_only: columns.len() >= table.columns.len(),
+                field: .{ name: col.name.clone(), oid: field_oid(col), modifier: field_modifier(col) } })
+        }
+    }
+    let list = clause.get("exprs")?
+    let result = ReturnList { zone: zone.clone() }
+    for i in 0..list.len() {
+        let target = list.at(i)?.get("ResTarget")?
+        let raw = target.get("val")?
+        if (try raw.get("ColumnRef")) is .Ok(col) && (try col.get("fields")) is .Ok(names) && (try names.at(names.len()-1)?.get("A_Star")) is .Ok(_) {
+            let alias = if names.len() == 1 { local_name(table.name) } else { attribute(names.at(0)?.get("String")?,"sval")? }
+            let before = result.values.len()
+            for j in 0..columns.len() {
+                if columns[j].alias != alias { continue }
+                result.values.push(.{ field: columns[j].field.clone(), op: .Input(j) })
+            }
+            if before == result.values.len() { fail Diagnostic { code: "42P01" } }
+            continue
+        }
+        let expr = if merge && (try raw.get("MergeSupportFunc")) is .Ok(_) {
+            Scalar { field: .{ name: "merge_action", oid: 25 }, op: .Input(columns.len()) }
+        } else { catalog_expr(.{ time_zone: zone.clone() },columns,raw)? }
+        if (try attribute(target,"name")) is .Ok(alias) { expr.field.name = alias.clone() }
+        result.values.push(move expr)
+    }
+    if result.values.len() > 1664 { fail Diagnostic { code: "54011" } }
+    for expr in result.values {
+        result.fields.push(expr.field.clone())
+        result.sources.push(result.sources.len())
+    }
+    result
+}
+
+priv fn return_list(table: catalog.Table, at: parser.Locations, merge: bool = false, zone: str = "UTC") -> Option<ReturnList> fails { Diagnostic } {
+    let .Some(clause) = at.returning_exprs else { return .None }
+    try { .Some(bind_return_list(table,clause,merge,zone)?) } catch { NotFound {} => fail Diagnostic { code: "0A000" }, _ => ? }
+}
+
+priv fn transition_row(list: ReturnList, current: [keys.Value], old: [keys.Value], action: str) -> Record fails { Diagnostic } {
+    let row = scalar_row(current)
+    let previous = scalar_row(old)
+    for i in 0..current.len {
+        if action == "INSERT" { row.push(.None) }
+        else if action == "DELETE" { row.push(row[i].clone()) }
+        else { row.push(previous[i].clone()) }
+    }
+    for i in 0..current.len { row.push(if action == "DELETE" { .None } else { row[i].clone() }) }
+    row.push(.Some(action.clone()))
+    let result = Record { id: 0, values: [] }
+    for expr in list.values {
+        let cell = try { catalog_eval(.{ time_zone: list.zone.clone() },[],row,expr)? } catch { NotFound {} => fail Diagnostic { code: "0A000" }, _ => ? }
+        result.values.push(if cell is .Some(text) { .Text(text.clone()) } else { .Null })
+    }
+    result
+}
+
+priv fn transition_output(mut fetch: Fetch, list: ReturnList, move rows: Vec<Record>, command: str)
+    -> Output needs { std.sys.Clock } fails { Diagnostic, catalog.Error } {
+    fetch.sources = list.sources.clone()
+    fetch.command = command.clone()
+    fetch.data = move rows
+    take_rows(mut fetch,list.fields)?
+}

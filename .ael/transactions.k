@@ -101,6 +101,8 @@ impl.Bind(ref.invariant("atomic_batch")) {
         impl.file("formal/SavepointScopes.tla", purpose = "Compare restore, release and failure to private workspaces with two same-name boundaries, a row and local and session settings."),
         impl.file("formal/SavepointScopes.cfg", purpose = "Require stack agreement and reach a failed inner scope under a local override."),
         impl.file("formal/negative/rules.py", purpose = "Reject restoring the oldest same-name savepoint on error and on ROLLBACK TO after an error."),
+        impl.file("formal/serial_process.py", purpose = "Separate private SERIAL creation from durable shared defaults across failed batches, rollback, concurrent sessions and reopen."),
+        impl.file("pkg/executor/serial_tests.blood", purpose = "Retain per-row SERIAL reservations through repeated waits and resume without replaying their effects."),
         impl.file("formal/savepoint_process.py", purpose = "Compare savepoint tags, diagnostics, failed-block recovery, settings, lock waits, DDL, rows and disconnect on PostgreSQL 18.7 and Blood."),
         impl.file("pkg/executor/savepoint_tests.blood", purpose = "Check parent waits, fresh writers, disconnect and recovery under a pinned read-only view."),
         impl.file("pkg/parser/savepoint_tests.blood", purpose = "Keep named savepoint commands distinct from plain ROLLBACK in the session parser and statement projection."),

@@ -18,6 +18,7 @@ ael.Operation(ref.component("control"), "preview") {
     title = "Preview a branch against an authorized target"
     interface = ref.interface("branch_api")
     statement = "POST /reviews with source_branch_id and target_branch_id or zerolith review create SOURCE --into TARGET [--checks FILE] materializes an immutable proposal without altering either branch."
+    description = "An approval makes its source version common history of both branches, and further approvals carry it on. The latest common cut is therefore the newest approved source version or fork that both heads contain. Compare a later review only from there, for existing and newly created tables alike. If approvals crossed and left several latest common cuts, merge them first. Follow creation provenance through every approval to the original creation. A relation created after the fork corresponds to another only if approval provenance names the same original creation. For independent creations skip only an identical complete definition and contents, otherwise block. Retain these cuts while two views can need them, beyond the ordinary history window. The report also shows the primary key of every row conflict and the lock mode required per table. Its state field alone changes from open to approved or closed. Keep both terminal reports readable until the deadline, then return 410."
     pre = [
         "Require a database administrator with complete current access to the retained common base and both views. A branch grant alone never admits review or approval.",
         "Resolve distinct live source and target IDs in one database and protection scope. Allow any authorized destination including main or another protected branch. Reject masked origins on either side, unrelated histories and cross-customer proposals even with administrator rights."
@@ -56,6 +57,7 @@ ael.Operation(ref.component("control"), "budget") {
     title = "Assign and account for change limits"
     interface = ref.interface("branch_api")
     statement = "PUT /budgets/{principal} or zerolith budget set PRINCIPAL sets optional nonnegative rows, write_bytes and execution_ms limits for an authenticated principal within one database. GET or budget show exposes limits, spent and reserved totals."
+    description = "Read the current execution limit at each check, including for a request already waiting. Never refuse a client discarding its transaction or savepoint after exhaustion. Persist time grants outside database versions and wall time, so a wall clock step neither corrupts nor aborts elapsed-time metering that is already active. A new transaction still requires a monotonic commit clock and fails with 57P01 while the clock is behind. Consecutive requests can share one durable grant."
     pre = ["Only the database administrator assigns limits. No policy means unrestricted by this facility. Zero means no use of that dimension. Preserve spent counters on edits, reject a reduction below spent plus reserved. Only explicit administrative renewal with no outstanding work starts a fresh budget identity."]
     post = [
         "Charge every applied logical row mutation including equal-value updates, repeated changes, COPY, data-changing CTEs, referential actions and affected rows of bulk DDL. Skipped conflicts and unmatched rows cost zero. Do not change PostgreSQL command tags. A key change costs one update with both keys. Reject unmeterable destructive actions before effect.",
@@ -75,6 +77,8 @@ ael.Flow("review_cases") {
         ael.Step(ref.component("control").operation("approve")) { action = "Race two approvals for one frozen report. Require one publication, one charge and no additional effect on replay. Cut power before sync. For every acknowledged approval require the exact durable outcome on restart." },
         ael.Step(ref.component("control").operation("preview")) { action = "Update a reviewed head and restore its original value. Reject approval of the original report as stale. Pin both endpoints during GC and refuse a caller lacking read rights on either." },
         "Fork two rows. Independently edit distinct rows on main and trial, require both values in the candidate. Reject divergent edits on one row. Add a new referencing child on main after the fork and require its cascade deletion in the reviewed effects and charge. Repeat with a restricted reference and with a duplicate unique key.",
+        "Create a table, an index and rows on trial. Approve trial into staging, then staging into main. Require one original creation on every branch and empty reviews on every route. Edit and delete approved rows and add columns twice on the source, then remove a row and an index on the target. Propose only the later source changes and never restore what the target removed. Cross the approvals, retire trial, pass the history window at a checkpoint and restart. Require the same comparison.",
+        "Exhaust the time budget inside an explicit transaction. Refuse COMMIT while it is healthy. Accept COMMIT, END, ROLLBACK and ROLLBACK TO once it has failed, over both query protocols. Block Parse, Bind and Describe on a table lock and require the wait to be charged and stopped at the limit.",
         "Try false, NULL, empty, two rows, a modifying CTE and a successful check. Race approval with a changed head restored to its old value, name reuse, revocation, expiry, policy changes and duplicate approvals. Require separate consent for an advancing identity, then retry after publication with the review expired and result access intact. Revoke result access and refuse further disclosure. Crash before and after publication. Check main, audit, quota and retry outcomes together.",
         "Give two sessions one shared remaining row. Permit one reservation, release on abort and retry the other. Repeat at byte limit minus one, equal and plus one. Include COPY, SAVEPOINT, cascade, no-op updates, sequence gaps, execution timeout and restart with outstanding reservations."
     ]
@@ -82,19 +86,31 @@ ael.Flow("review_cases") {
     preserves = [ref.invariant("exact_review"), ref.invariant("bounded_work"), ref.invariant("durable_before_ack"), ref.invariant("reachable_history"), ref.invariant("scope_binding")]
 }
 
+impl.Bind(ref.flow("review_cases")) {
+    verified_by = [
+        impl.file("formal/agent_work_process.py", purpose = "Race approvals and SQL reservations over the local server, check CLI reports, repeated and chained reviews after approval and terminal states, and recover the recorded decisions. Follow CASCADE, SET NULL and SET DEFAULT into rows that only the target contains, charge them, and block RESTRICT, NO ACTION, unique, foreign key and CHECK violations. Require consent for an identity advance and never move a position back.")
+    ]
+}
+
 impl.Bind(ref.invariant("exact_review")) {
     verified_by = [
+        impl.file("formal/agent_work_process.py", purpose = "Exercise local SQL and administrator operations against a release server across SIGKILL."),
+        impl.file("pkg/branches/decision_tests.blood", purpose = "Check approval, attribution and budget charges through checkpoint and repeated recovery. Cut power before and after the approval sync and require target contents, receipt, charge and review consumption together."),
+        impl.file("pkg/branches/ancestry_tests.blood", purpose = "Resolve the latest common cuts through chained and crossed approvals, and retain them past the history window, a retired source and repeated recovery only while two branches need them."),
         impl.file("formal/approval.py", purpose = "Apply exactly once and only if both endpoints still match the reviewed versions."),
         impl.file("formal/Changes.lean", purpose = "Prove the per-key three-way comparison rules for comparable optional values."),
         impl.file("formal/Review.tla", purpose = "Race two approvals against head changes, invalidation and reply loss for one ready report."),
         impl.file("formal/Review.cfg", purpose = "Check freshness, at most one effect, replay and enabled approvals."),
         impl.file("formal/postgres/review.py", purpose = "Observe cascade, restriction, sequence collision and the shapes of SQL check results on PostgreSQL.")
     ]
-    unverified = [impl.Gap { reason = "Exercise full target staging, SQL check restrictions, locks, actual authority, durable replay and CLI on Blood." }]
+    unverified = [impl.Gap { reason = "Exercise general boolean SELECT expressions as checks, standalone sequence changes, table and column removal, column type changes, privilege and policy changes and distributed approval fencing." }]
 }
 
 impl.Bind(ref.invariant("bounded_work")) {
     verified_by = [
+        impl.file("formal/ha_server.py", purpose = "Charge one restricted row change once across promotion and S3 restore."),
+        impl.file("formal/single_server.py", purpose = "On a full disk refuse new execution time with 53100, allow ROLLBACK and keep the server available for the retry."),
+        impl.file("formal/agent_work_process.py", purpose = "Exercise local SQL and administrator operations against a release server across SIGKILL."),
         impl.file("formal/logical_meter.py", purpose = "Keep consumed plus reserved work within both limits."),
         impl.file("formal/Changes.lean", purpose = "Prove conservation of a charged dimension on transfer and release."),
         impl.file("formal/Budget.tla", purpose = "Interleave two distinct reservations, release, expiry and publication with row limits 0..2 and byte limits 0..3."),
@@ -102,12 +118,16 @@ impl.Bind(ref.invariant("bounded_work")) {
         impl.file("formal/WorkReservation.tla", purpose = "Interleave two sessions, a retried suffix and uncertain publication with row limits 0..3 and byte limits 0..5."),
         impl.file("formal/WorkReservation.cfg", purpose = "Check both counters against surviving prefixes and terminal outcomes."),
         impl.file("pkg/executor/work_budget_tests.blood", purpose = "Verify atomic row and byte reservations on SQL DML for a shared engine-local principal."),
+        impl.file("pkg/executor/stored_types_tests.blood", purpose = "Reserve every row that MERGE and a data-modifying CTE would change and release it on rollback."),
         impl.file("pkg/executor/work_recovery_tests.blood", purpose = "Recover DML charges with their writes across restart, checkpoint and unknown outcomes."),
         impl.file("pkg/branches/work_recovery_tests.blood", purpose = "Reject truncated charged edits, duplicate checkpoint principals and counter overflow during replay."),
         impl.file("pkg/executor/catalog_budget_tests.blood", purpose = "Verify zero-row byte charges for table and index definitions, rollback and publication."),
+        impl.file("pkg/transactions/time_budget_tests.blood", purpose = "Share durable time grants across requests, observe live limits, settle idle grants and recover outstanding ones once without consuming versions. On a full disk refuse a new grant but charge an overrun."),
+        impl.file("pkg/branches/work_time_tests.blood", purpose = "Recover execution totals from WAL and checkpoint without versions or clock changes and reject damaged records."),
+        impl.file("formal/postgres/offset_clock.c", purpose = "Shift only the tested server's wall clock during metered waits, leaving monotonic time and the host clock alone."),
         impl.file("pkg/transactions/sequence_budget_tests.blood", purpose = "Check independent shared counter charges across retries, rollback and refusal."),
         impl.file("pkg/executor/catalog_recovery_tests.blood", purpose = "Recover the table definition and the OID cost of a refused index exactly once."),
         impl.file("formal/Budget.cfg", purpose = "Reject overcommit, false refusal, lost charges and post-expiry commit.")
     ]
-    unverified = [impl.Gap { reason = "Verify server identity binding, policy renewal, elapsed execution, failover of reservations and spent work, bulk changes and catalog operations beyond CREATE TABLE, ADD COLUMN, CREATE INDEX and DROP INDEX." }]
+    unverified = [impl.Gap { reason = "Verify mid-statement CPU preemption, policy renewal, failover of reservations and elapsed time, bulk changes and catalog operations beyond CREATE TABLE, ADD COLUMN, CREATE INDEX and DROP INDEX." }]
 }

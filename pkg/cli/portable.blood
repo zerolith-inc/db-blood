@@ -1,0 +1,65 @@
+namespace command
+
+// Publish a fully written private inode without ever replacing a file,
+// including an existing symlink. A lost reply cannot deliver the bytes again.
+priv fn publish_file(path: str, bytes: Vec<u8>) needs { std.sys.Fs, std.sys.Random }
+    fails { std.sys.IoError, std.os.Errno } {
+    let parent = std.path.parent(path) ?? "."
+    let dir = if parent.is_empty() { "." } else { parent.clone() }
+    let stage = "$dir/.export-${std.enc.hex_str(std.sys.Random.bytes(16)?)}"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(stage), .CreateNew, 0o600)?
+    defer std.sys.Fs.close_quiet(move fd)
+    defer std.sys.Fs.remove(stage) ?? ()
+    std.sys.Fs.write_all(fd, bytes)?
+    std.sys.Fs.sync(fd, .Stable)?
+    std.sys.Fs.link_os(std.path.OsPath.from_str(stage), std.path.OsPath.from_str(path))?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+}
+
+@derive(std.Json)
+priv struct Delivery { request_id: str, operation: str, id: u64, version: u64, source_cut: u64, sha256: str, artifact: str }
+
+priv fn receive_export(reply: Reply, id: str, path: str) -> Reply
+    needs { std.sys.Fs, std.sys.Random } fails { Reply } {
+    let .Ok(item) = try std.json.decode<Delivery>(reply.body) else { fail unavailable(.Some(id.clone())) }
+    let .Some(bytes) = control.image_bytes(item.artifact) else { fail unavailable(.Some(id.clone())) }
+    if item.request_id != id || item.operation != "export" || std.enc.hex_str(std.crypto.sha256(bytes)) != item.sha256 {
+        fail unavailable(.Some(id.clone()))
+    }
+    let delivered: Option<()> = try publish_file(path, bytes)
+    if delivered.is_none() {
+        fail failure(500, "delivery_failed", .Some(id.clone()), "new_request_id")
+    }
+    let out = std.json.Writer.new()
+    out.begin_object()
+    out.field_str("request_id", id)
+    out.field_str("operation", item.operation)
+    out.field_u64("version", item.version)
+    out.field_u64("id", item.id)
+    out.field_u64("source_cut", item.source_cut)
+    out.field_str("sha256", item.sha256)
+    out.end_object()
+    .{ status: reply.status, body: std.json.Writer.finish(move out) }
+}
+
+// The serving database and the operator catalog can decide the same request ID
+// independently. A DatabaseId has no slash, so their journal keys are disjoint.
+priv fn submit_operator(dir: str, context: Context, cmd: Command) -> Reply
+    needs { std.sys.Fs, std.sys.Random, Transport } fails { Reply } {
+    // An unreadable file sends nothing and leaves no request to recover.
+    let image = std.bytes.Bytes.new()
+    if cmd.operation is .Import { input, .. } {
+        let .Ok(bytes) = try std.sys.Fs.read_regular_bounded_nofollow(input, control.IMAGE_LIMIT) else {
+            fail failure(400, "invalid", cmd.request_id, "fix_request")
+        }
+        image = bytes
+    }
+    let owner = Context { database: "operator/${context.database}", principal: context.principal.clone() }
+    let .Ready(saved) = prepare_send(dir, owner, cmd, .None)? else { fail unavailable(cmd.request_id) }
+    let wire = saved.request
+    if cmd.operation is .Import { name, admin, digest, .. } {
+        wire.body = std.json.encode(control.ImportRequest { request_id: saved.request_id.clone(), name: name.clone(),
+            admin: admin.clone(), sha256: digest.clone(), artifact: std.enc.hex_str(image.view_of()) })
+    }
+    send(wire, .Some(saved.request_id), .None)
+}

@@ -1,0 +1,95 @@
+namespace replication
+
+// TCP carries the ballot plus a commitment to the entire ordered log. Only
+// promise and follow may supply missing entries. Resolve against the local
+// image before applying the same quorum checks as the full-image transport.
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Prefix { count: u64, digest: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WireVote { header: Vote, log: Prefix, suffix: Vec<str> }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WireProbe { vote: WireVote, bytes: u64 }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WirePromise { request: PromiseRequest, known: Prefix }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WireRequest { leader: WireVote, target: u8, publish: bool }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WireDecision { header: Decision, log: Prefix }
+
+// Cache one fixed-width hash per data entry. Rebuild from the verified
+// image on open and rotation. Publication markers are not data entries.
+priv fn entry_hashes(entries: Vec<Vec<u8>>) -> Vec<u8> {
+    let hashes = Vec.with_capacity_u8(entries.len() * 32)
+    for entry in entries { hashes.push_bytes(std.crypto.sha256(entry)) }
+    hashes
+}
+
+priv fn prefix(hashes: Vec<u8>, count: u64) -> Prefix {
+    Prefix { count, digest: std.enc.hex_str(std.crypto.sha256(hashes.view_of()[..count * 32])) }
+}
+
+priv fn has_prefix(log: Prefix, node: Replica) -> bool {
+    log.count <= node.state.entries.len() && log == prefix(node.hashes, log.count)
+}
+
+priv fn history_size(node: Replica) -> u64 {
+    let length = 0u64
+    for entry in node.state.entries { length += entry.len() }
+    length
+}
+
+priv fn transfer(node: Replica, challenge: str, start: u64) -> WireVote fails { commit.Error } {
+    let count = node.state.entries.len()
+    let suffix: Vec<str> = []
+    for i in start..count { suffix.push(std.enc.base64_str(node.state.entries[i], .Standard)) }
+    WireVote { header: header(node, challenge)?, log: prefix(node.hashes, count), suffix: move suffix }
+}
+
+priv fn summary(node: Replica, vote: Vote, count: u64) -> WireVote {
+    WireVote { header: vote.clone(), log: prefix(node.hashes, count), suffix: [] }
+}
+
+priv fn verify_summary(wire: WireVote, node: Replica) fails { commit.Error } {
+    if !wire.header.entries.is_empty() || !wire.suffix.is_empty() || !has_prefix(wire.log, node) {
+        fail commit.Error.Unavailable
+    }
+}
+
+priv fn resolve_vote(wire: WireVote, node: Replica, allow_suffix: bool = false) -> Vote
+    fails { commit.Error } {
+    if !wire.header.entries.is_empty() || (!allow_suffix && !wire.suffix.is_empty()) ||
+        wire.suffix.len() > wire.log.count { fail commit.Error.Unavailable }
+    let start = wire.log.count - wire.suffix.len()
+    if start > node.state.entries.len() { fail commit.Error.Unavailable }
+    let entries = node.state.entries.slice(0, start)
+    let hashes = node.hashes.slice(0, start * 32)
+    for encoded in wire.suffix {
+        let .Ok(entry) = try std.enc.base64_decode_vec(encoded, .Standard) else { fail commit.Error.Unavailable }
+        hashes.push_bytes(std.crypto.sha256(entry))
+        entries.push(move entry)
+    }
+    if wire.log != prefix(hashes, entries.len()) { fail commit.Error.Unavailable }
+    Vote { entries: move entries, ..wire.header.clone() }
+}
+
+priv fn tcp_decision(leader: Replica, peer: Peer, request: Request, count: u64, end: u64) -> Decision
+    needs { std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error } {
+    let wire = WireRequest { leader: summary(leader, request.leader, count), target: request.target, publish: request.publish }
+    let reply = exchange<WireDecision>(peer, "decide ${std.json.encode(wire)}", request.publish, true)?
+    if !reply.header.entries.is_empty() || reply.log != prefix(leader.hashes, end) {
+        if request.publish { fail commit.Error.Unknown }
+        fail commit.Error.Unavailable
+    }
+    reply.header
+}

@@ -1,0 +1,171 @@
+namespace executor
+
+// Each list is in PostgreSQL 18.7 btree order. Neighbours differ, and the
+// aliases below have to collide with exactly one of them.
+test "stored type keys preserve SQL order and equality" {
+    for (oid, list) in [
+        (1700u64, "-Infinity|-100000000000000000000|-10.5|-10|-9|-1.5|-1|-0.001|0|0.0001|0.001|0.9|1|1.0001|1.5|9|10|1000000|Infinity|NaN"),
+        (701, "-Infinity|-1e+300|-2|-1e-300|0|1e-300|0.1|2|10|1e+300|Infinity|NaN"),
+        (700, "-Infinity|-1e+20|-0.1|0|1e-20|0.1|1.5|16777216|1e+20|Infinity|NaN"),
+        (1186, "-1 mons|-3 days|-00:00:01|00:00:00|00:00:01|23:59:59|1 day|1 day 00:00:01|29 days|1 mon|1 mon 00:00:01|31 days|1 year"),
+        (1184, "-infinity|0001-01-01 00:00:00+00|2024-01-01 00:00:00+00|2024-01-01 00:00:00.5+00|2024-01-01 00:00:01+00|infinity"),
+        (1114, "-infinity|0001-01-01 00:00:00|2024-01-01 00:00:00|2024-01-01 00:00:00.000001|9999-12-31 23:59:59|infinity"),
+        (1082, "-infinity|0001-01-01|1999-12-31|2000-01-01|infinity"),
+        (1083, "00:00:00|00:00:00.1|09:00:00|10:00:00|24:00:00"),
+    ] {
+        let values = list.split("|")
+        for i in 1..values.len() {
+            let left = order_text(oid, values[i-1])?
+            assert left.cmp(order_text(oid, values[i])?) is .Less
+        }
+    }
+    for (oid, a, b) in [(1700u64, "1.0", "1.000"), (1700, "0", "0.00"), (701, "0", "-0"), (700, "0.1", "0.10000000149"), (1042, "ab", "ab   "),
+        (1186, "30 days", "1 mon"), (1186, "24:00:00", "1 day"), (1184, "2024-01-01 09:00:00+09", "2024-01-01 00:00:00+00")] {
+        assert order_text(oid, a)? == order_text(oid, b)?
+    }
+}
+
+// Results observed on PostgreSQL 18.7. Text order would invert each one.
+@tag("native")
+test "expressions compare stored types by value" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("values")?
+        let e = open_engine("values", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        diff_query(mut e, mut s, 1, "CREATE TABLE t(a numeric, b numeric, i interval, j interval); INSERT INTO t VALUES (10.0, 9.5, '-1 year -1 day', '40 days')")?
+        for (sql, value) in [("SELECT greatest(a,b) FROM t", "10.0"), ("SELECT least(a,b) FROM t", "9.5"), ("SELECT greatest(j,'1 mon') FROM t", "40 days"),
+            ("SELECT (a,b) > (b,a) FROM t", "t"), ("SELECT (a,b) >= (10,9.50) FROM t", "t"), ("SELECT i FROM t", "-1 years -1 days"), ("SELECT i < j FROM t", "t")] {
+            assert only_row(mut e, mut s, sql)? == [.Some(value.clone())]
+        }
+    }
+}
+
+test "binary numerics match PostgreSQL's send format and reject malformed groups" {
+    for (text, hex) in [("0", "0000000000000000"), ("0.00", "0000000000000002"), ("1", "00010000000000000001"), ("-12345.678", "0003000140000003000109291a7c"),
+        ("0.0001", "0001ffff000000040001"), ("10000", "00010001000000000001"), ("NaN", "00000000c0000000"), ("Infinity", "00000000d0000000"), ("-Infinity", "00000000f0000000")] {
+        let bytes = std.text.from_hex(hex)?
+        assert numeric_send(text)? == bytes
+        assert numeric_receive(bytes)? == text
+    }
+    for (hex, code) in [("00010000000000", "08P01"), ("0001000000000000", "08P01"), ("00010000000000002710", "22P03"), ("0000000012340000", "22P03"), ("000000000000000000", "22P03")] {
+        assert (try numeric_receive(std.text.from_hex(hex)?)) is .Err(error) && error.code == code
+    }
+}
+
+priv fn failures(reply: Reply) -> Vec<str> {
+    let codes: Vec<str> = []
+    for item in reply.results { if item is .Failure(error) { codes.push(error.code.clone()) } }
+    codes
+}
+
+@tag("native")
+test "MERGE and data-modifying CTEs reserve every row against the work budget" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("budget")?
+        let e = open_engine("budget", .Create)?
+        defer transactions.Engine.close(move e)
+        let setup = Session.new(0)
+        diff_query(mut e, mut setup, 1, "CREATE TABLE t(k int PRIMARY KEY, v int); CREATE TABLE u(k int PRIMARY KEY, v int); INSERT INTO t VALUES (1,1),(2,2); INSERT INTO u VALUES (2,20),(3,30)")?
+        let merge = "MERGE INTO t USING u ON t.k=u.k WHEN MATCHED THEN UPDATE SET v=u.v WHEN NOT MATCHED THEN INSERT VALUES (u.k,u.v)"
+        let cte = "WITH gone AS (DELETE FROM t RETURNING k) SELECT count(*) FROM gone"
+        for (sql, rows) in [(merge, 2u64), (cte, 2)] {
+            let work = e.set_work_budget("p", .{ rows: .Some(rows - 1) })?
+            let s = Session.for_work(0, work)
+            assert failures(s.query(mut e, 2, sql)?) == ["53400"]
+            assert e.work_usage(work)?.reserved.rows == 0 && e.work_usage(work)?.spent.rows == 0
+            let _ = e.set_work_budget("p", .{ rows: .Some(rows) })?
+            assert failures(s.query(mut e, 3, "BEGIN; $sql")?).is_empty() && e.work_usage(work)?.reserved.rows == rows
+            assert failures(s.query(mut e, 3, "ROLLBACK")?).is_empty() && e.work_usage(work)?.reserved.rows == 0
+            // Independently durable sequence positions stay outside a budget.
+            assert failures(s.query(mut e, 3, "CREATE SEQUENCE q")?) == ["42501"]
+        }
+    }
+}
+
+// The stored expression evaluates in UTC. Refuse one whose meaning came from
+// another session time zone, but keep a default as the instant it named.
+@tag("native")
+test "timestamptz defaults and stored expressions do not change with the session time zone" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("zones")?
+        let e = open_engine("zones", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        for sql in ["CREATE TABLE t(k int, z timestamptz DEFAULT '2024-01-01 00:00:00', CHECK (z > '2020-01-01'))", "SET TimeZone='Asia/Tokyo'",
+            "CREATE TABLE a(k int, z timestamptz DEFAULT '2024-01-01 00:00:00')", "INSERT INTO t(k) VALUES (1)", "INSERT INTO a(k) VALUES (1)"] {
+            assert failures(s.query(mut e, 1, sql)?).is_empty()
+        }
+        assert only_row(mut e, mut s, "SELECT z FROM t")? == [.Some("2024-01-01 09:00:00+09")]
+        assert only_row(mut e, mut s, "SELECT z FROM a")? == [.Some("2024-01-01 00:00:00+09")]
+        // An unknown literal beside a timestamptz belongs to this session.
+        for (sql, value) in [("SELECT coalesce(NULL,z,'2023-01-01') FROM a", "2024-01-01 00:00:00+09"), ("SELECT CASE WHEN k=2 THEN z ELSE '2023-01-01' END FROM a", "2023-01-01 00:00:00+09"),
+            ("SELECT least(z,'2023-01-01') FROM a", "2023-01-01 00:00:00+09"), ("SELECT k FROM a WHERE z IN ('2024-01-01','2024-01-03')", "1"), ("SELECT z::text FROM a WHERE z='2024-01-01'", "2024-01-01 00:00:00+09")] {
+            assert only_row(mut e, mut s, sql)? == [.Some(value.clone())]
+        }
+        for sql in ["CREATE TABLE b(z timestamptz CHECK (z > '2020-01-01'))", "ALTER TABLE a ADD CONSTRAINT c CHECK (z > '2020-01-01')", "CREATE INDEX i ON a(k) WHERE z > '2020-01-01'"] {
+            assert failures(s.query(mut e, 1, sql)?) == ["0A000"]
+        }
+        let _ = s.query(mut e, 1, "RESET TimeZone")?
+        assert only_row(mut e, mut s, "SELECT z FROM a")? == [.Some("2023-12-31 15:00:00+00")]
+    }
+}
+
+// Reject stored text that no assignment could have written. Otherwise the
+// first read of an imported row would fail or sort in the wrong place.
+@tag("native")
+test "portable SQL rejects noncanonical typed values and altered sequences" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, Pglz } {
+        std.sys.Fs.create_dir("dest")?
+        let db = branches.Database.open("dest", .Create, .{ bytes: [3; 16] })?
+        defer branches.Database.close(move db)
+        for (oid, good, bad) in [(2950u32, "00000000-0000-0000-0000-000000000001", "00000000000000000000000000000001"), (1082, "2024-01-01", "2024-1-1"),
+            (1184, "2024-01-01 00:00:00+00", "2024-01-01 09:00:00+09"), (1186, "1 day", "24 hours"), (701, "1.5", "1.50"), (3802, "{\"a\": 1}", "{\"a\":1}"),
+            (1007, "v1\0n", "v1\0vx"), (1009, "", "x")] {
+            for (text, valid) in [(good.clone(), true), (bad.clone(), false)] {
+                let table = catalog.Table { name: "t", indexes: [], columns: [.{ name: "c", kind: .TextC, stored_oid: oid }] }
+                let image = portable_tuple(catalog.encode(table)?, catalog.encode_row(table, [.Text(text.clone())])?)
+                assert (try trusted_changes(image, std.crypto.sha256(image))) is .Ok(_) == valid
+            }
+        }
+        for (oid, start, last, valid) in [(16384u32, 1i64, 5i64, true), (16385, 1, 5, false), (16384, 0, 5, false), (16384, 1, 0, false)] {
+            let seq = Sequence { oid, start, last, called: true }
+            let out = std.bytes.of_str("ZPV2")
+            out.push_u64_be(1)
+            for _ in 0..3 { out.push_u64_be(0) }
+            out.push_u64_be(1)
+            frame(mut out, std.bytes.of_str("q"))
+            out.push_u32_be(16384)
+            frame(mut out, std.bytes.of_str(std.json.encode(seq)))
+            out.push_u64_be(0)
+            let checksum = std.crypto.sha256(out.view_of())
+            out.push_bytes(checksum)
+            assert (try trusted_changes(out, std.crypto.sha256(out))) is .Ok(_) == valid
+        }
+    }
+}
+
+@tag("native")
+test "a changed standalone sequence blocks approval and appears in the diff" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("review")?
+        let e = open_engine("review", .Create)?
+        defer transactions.Engine.close(move e)
+        let main = Session.new(0)
+        diff_query(mut e, mut main, 1, "CREATE TABLE t(k int PRIMARY KEY); CREATE SEQUENCE q; CREATE SEQUENCE idle")?
+        let now = 1u64
+        for (sql, op, blocked) in [("INSERT INTO t VALUES (1)", "", false), ("SELECT nextval('q')", "alter_sequence", true),
+            ("DROP SEQUENCE q", "drop_sequence", true), ("CREATE SEQUENCE fresh", "create_sequence", true)] {
+            now += 1
+            let child = e.manage(now, .Fork { branch: 0, at: .Head, name: std.bytes.of_str("b-$op") })?
+            let work = Session.new(child)
+            assert failures(work.query(mut e, now, sql)?).is_empty()
+            let source = branches.View.Branch { id: child, at: .Head }
+            let target = branches.View.Branch { id: 0, at: .Head }
+            let lhs = std.json.encode(changes(mut e, now, source, target)?.lhs)
+            assert op.is_empty() || lhs.contains("[\"$op\",")
+            let p = e.with_comparison(now, source, target) { db, readers => stage_review(db, readers, [])? }?
+            assert (p.status == "blocked") == blocked && p.warnings.contains("unsupported_sequence") == blocked
+        }
+    }
+}

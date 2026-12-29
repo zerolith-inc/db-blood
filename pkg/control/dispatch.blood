@@ -15,20 +15,21 @@ pub fn failure(status: u16, code: str, request_id: Option<str>, retry: str) -> R
 @derive(std.Json)
 priv struct RequestId { request_id: str }
 
-priv fn supplied_id(body: str) -> Option<str> {
+pub fn supplied_id(body: str) -> Option<str> {
     let .Ok(item) = try std.json.decode<RequestId>(body) else { return .None }
     if !branches.valid_request_id(item.request_id) { return .None }
     .Some(item.request_id)
 }
 
-priv fn recorded_response(item: branches.Receipt) -> Response fails { branches.Error } {
-    let .Ok(reply) = try response(item) else { fail .Corrupt }
+priv fn recorded_response(item: branches.Receipt, password: Option<str> = .None) -> Response fails { branches.Error } {
+    let .Ok(reply) = try response(item, password) else { fail .Corrupt }
     reply
 }
 
 // Internal dispatch only. The caller must authorize the actor, database and
 // operation on every attempt, including retries under a different run.
-pub fn submit(mut e: transactions.Engine, now: u64, actor: branches.Actor, method: str, path: str, body: str)
+pub fn submit(mut e: transactions.Engine, now: u64, actor: branches.Actor, method: str, path: str, body: str,
+    minted: Option<(str, str)> = .None)
     -> Response needs { std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error, branches.Error } {
     let input = match try mutation(method, path, body) {
         .Ok(input) => input,
@@ -41,13 +42,32 @@ pub fn submit(mut e: transactions.Engine, now: u64, actor: branches.Actor, metho
             }
         },
     }
+    // A retry compares the submitted intent using the original verifier.
+    // Only the first successful decision can deliver the new password.
+    let password: Option<str> = .None
+    if input.action is .Issue(req) {
+        let issue = req.clone()
+        if e.receipt(now, actor.principal, input.request_id)? is .Some(prior) {
+            if prior.action is .Issue(original) { issue.verifier = original.verifier.clone() }
+        } else {
+            let .Some((secret, verifier)) = minted else { fail branches.Error.Invalid }
+            password = .Some(secret.clone())
+            issue.verifier = verifier.clone()
+        }
+        input.action = .Issue(issue)
+    }
     let item = try { e.request(now, actor, input.request_id, input.action, input.parent_id)? } catch {
         transactions.ClockBehind {} => return failure(503, "unavailable", .Some(input.request_id), "same_request_id"),
-        branches.Error.Invalid => return failure(400, "invalid", .Some(input.request_id), "fix_request"),
+        branches.Error.Invalid => {
+            if input.action is .Issue(req) && (try req.validate(now)) is .Ok(_) {
+                return failure(404, "not_found", .Some(input.request_id), "fix_request")
+            }
+            return failure(400, "invalid", .Some(input.request_id), "fix_request")
+        },
         branches.Error.Conflict => return failure(409, "conflict", .Some(input.request_id), "new_request_id"),
         _ => ?
     }
-    recorded_response(item)?
+    recorded_response(item, password)?
 }
 
 // The caller has reauthorized this principal and database. An absent record

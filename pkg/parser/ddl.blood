@@ -1,77 +1,423 @@
 namespace parser
 
 priv fn data_type(node: std.json.DocNode) -> Kind fails { NotFound } {
-    fields(node, ["names", "typemod", "location"])?
+    fields(node, ["names", "typemod", "typmods", "location"])?
     let names = child(node, "names")?
     if names.len() == 2 {
         if text(child((names.at(0) ?? fail NotFound {}), "String")?, "sval")? != "pg_catalog" { fail NotFound {} }
     } else if names.len() != 1 { fail NotFound {} }
     let name = text(child((names.at(names.len() - 1) ?? fail NotFound {}), "String")?, "sval")?
+    if node.get("typmods") is .Some(mods) {
+        if name != "varchar" { fail NotFound {} }
+        let .Integer(n) = literal(one(mods)?)? else { fail NotFound {} }
+        if n < 1 || n > 10485760 { fail NotFound {} }
+        return .Varchar(n.to_u32())
+    }
+    if name == "varchar" { return .Varchar(0) }
+    if name == "name" { return .Name }
+    if name == "bool" { return .Boolean }
+    if names.len() == 1 && (name == "serial" || name == "serial4") { return .Serial }
+    if name == "int4" { return .Int4 }
     if name == "int8" { return .Bigint }
+    if name == "bytea" { return .Bytea }
     if name == "text" { return .Text }
     fail NotFound {}
 }
 
-priv fn column(node: std.json.DocNode, mut at: Locations) -> Column fails { NotFound } {
+// Types that a column stores without a key kind of their own.
+priv fn stored_type(name: str) -> Option<u32> {
+    match name {
+        "int2" => .Some(21), "float4" => .Some(700), "float8" => .Some(701), "bpchar" => .Some(1042), "date" => .Some(1082),
+        "time" => .Some(1083), "timestamp" => .Some(1114), "timestamptz" => .Some(1184), "interval" => .Some(1186),
+        "uuid" => .Some(2950), _ => .None,
+    }
+}
+
+// A default is one constant, possibly with a cast that names its type.
+priv fn default_constant(expr: std.json.DocNode) -> str fails { NotFound } {
+    let _ = literal(if expr.get("TypeCast") is .Some(cast) { child(cast, "arg")? } else { expr })?
+    std.json.encode(expr.to_value())
+}
+
+priv fn key_names(parts: std.json.DocNode) -> (str, Vec<str>) fails { NotFound } {
+    if parts.len() == 0 || parts.len() > 32 { fail NotFound {} }
+    let tail: Vec<str> = []
+    for i in 1..parts.len() { tail.push(text(child(parts.at(i) ?? fail NotFound {}, "String")?, "sval")?) }
+    (text(child(parts.at(0) ?? fail NotFound {}, "String")?, "sval")?, tail)
+}
+
+priv fn foreign_rule(rule: std.json.DocNode, inline: str) -> Reference fails { NotFound } {
+    fields(rule, ["contype", "conname", "is_enforced", "initially_valid", "pktable", "pk_attrs",
+        "fk_attrs", "fk_matchtype", "fk_upd_action", "fk_del_action", "deferrable", "initdeferred", "location"])?
+    if text(rule, "contype")? != "CONSTR_FOREIGN" || (text(rule, "fk_matchtype")? != "s" && text(rule, "fk_matchtype")? != "f") ||
+        child(rule, "is_enforced")?.as_bool() != .Some(true) || child(rule, "initially_valid")?.as_bool() != .Some(true) {
+        fail NotFound {}
+    }
+    let update = text(rule, "fk_upd_action")?
+    let delete = text(rule, "fk_del_action")?
+    for action in [update.clone(), delete.clone()] {
+        if action != "a" && action != "c" && action != "r" && action != "n" && action != "d" { fail NotFound {} }
+    }
+    let at = Locations { values: [] }
+    let (parent_schema, parent) = relation(child(rule, "pktable")?, mut at)?
+    let (column, tail): (str, Vec<str>) = if inline.is_empty() { key_names(child(rule, "fk_attrs")?)? } else { (inline.clone(), []) }
+    let (target, targets): (str, Vec<str>) = if rule.get("pk_attrs") is .Some(parts) { key_names(parts)? } else { ("", []) }
+    .{ tail, targets, full: text(rule, "fk_matchtype")? == "f", name: text(rule, "conname") ?? "", column, parent, parent_schema, target, update, delete,
+       deferrable: rule.get("deferrable").is_some(), deferred: rule.get("initdeferred").is_some() }
+}
+
+priv fn check_rule(rule: std.json.DocNode, field: str) -> Rule fails { NotFound } {
+    fields(rule, ["contype", "conname", "is_enforced", "initially_valid", "skip_validation", "location", "raw_expr"])?
+    if !rule.get("is_enforced").is_some() { fail NotFound {} }
+    .{ name: text(rule, "conname") ?? "", column: field.clone(), raw: std.json.encode(child(rule, "raw_expr")?.to_value()),
+        valid: rule.get("skip_validation").is_none() }
+}
+
+priv fn column(node: std.json.DocNode, mut checks: Vec<Rule>, mut at: Locations, mut keys: Vec<TableKey>, mut reference: Option<Reference>) -> Column fails { NotFound } {
     let col = child(node, "ColumnDef")?
-    fields(col, ["colname", "typeName", "is_local", "constraints", "location"])?
+    fields(col, ["colname", "typeName", "is_local", "constraints", "location", "collClause"])?
+    let primary_name = ""
+    let generated = ""
+    let identity = ""
+    let default_expr = ""
     let primary = false
     let required = false
+    let nullable = false
     if col.get("constraints") is .Some(rules) {
         let constraints = rules.elems()
+        // Inline REFERENCES attributes follow the FK as sibling constraints.
+        let unique = false
+        let foreign = false
+        let deferrable: Option<bool> = .None
+        let deferred: Option<bool> = .None
         while constraints.next(rules) is .Some(entry) {
             let rule = child(entry, "Constraint")?
-            fields(rule, ["contype", "is_enforced", "initially_valid", "location"])?
+            if unique {
+                let kind = text(rule, "contype")?
+                let pos = keys.len()-1
+                if kind == "CONSTR_ATTR_DEFERRABLE" || kind == "CONSTR_ATTR_NOT_DEFERRABLE" {
+                    keys[pos].deferrable = kind == "CONSTR_ATTR_DEFERRABLE"
+                    continue
+                }
+                if kind == "CONSTR_ATTR_DEFERRED" || kind == "CONSTR_ATTR_IMMEDIATE" {
+                    keys[pos].deferred = kind == "CONSTR_ATTR_DEFERRED"
+                    if keys[pos].deferred { keys[pos].deferrable = true }
+                    continue
+                }
+                unique = false
+            }
+            if text(rule, "contype")? == "CONSTR_FOREIGN" && reference.is_none() {
+                reference = .Some(foreign_rule(rule, text(col, "colname")?)?)
+                foreign = true
+                continue
+            }
             let kind = text(rule, "contype")?
+            if kind == "CONSTR_CHECK" { checks.push(check_rule(rule, text(col, "colname")?)?); continue }
+            if kind == "CONSTR_DEFAULT" && default_expr.is_empty() {
+                fields(rule, ["contype", "raw_expr", "location"])?
+                let expr = child(rule, "raw_expr")?
+                default_expr = default_constant(expr)?
+                continue
+            }
+            if kind == "CONSTR_GENERATED" && generated.is_empty() {
+                fields(rule, ["contype", "raw_expr", "generated_when", "generated_kind", "location"])?
+                if text(rule, "generated_kind")? != "s" { fail NotFound {} }
+                generated = std.json.encode(child(rule, "raw_expr")?.to_value())
+                continue
+            }
+            if kind == "CONSTR_IDENTITY" && identity.is_empty() {
+                fields(rule, ["contype", "generated_when", "location"])?
+                identity = text(rule, "generated_when")?
+                required = true
+                continue
+            }
+            if kind == "CONSTR_UNIQUE" {
+                fields(rule, ["contype", "conname", "nulls_not_distinct", "location"])?
+                keys.push(.{ column: text(col, "colname")?, primary: false, position: location(rule),
+                    name: text(rule, "conname") ?? "", nulls_equal: rule.get("nulls_not_distinct").is_some() })
+                foreign = false
+                unique = true
+                continue
+            }
+            fields(rule, ["contype", "conname", "is_enforced", "initially_valid", "location"])?
+            if rule.get("conname").is_some() && kind != "CONSTR_PRIMARY" { fail NotFound {} }
+            if foreign && (kind == "CONSTR_ATTR_DEFERRABLE" || kind == "CONSTR_ATTR_NOT_DEFERRABLE") {
+                if deferrable.is_some() { fail NotFound {} }
+                deferrable = .Some(kind == "CONSTR_ATTR_DEFERRABLE")
+                continue
+            }
+            if foreign && (kind == "CONSTR_ATTR_DEFERRED" || kind == "CONSTR_ATTR_IMMEDIATE") {
+                if deferred.is_some() { fail NotFound {} }
+                deferred = .Some(kind == "CONSTR_ATTR_DEFERRED")
+                continue
+            }
+            foreign = false
             if kind == "CONSTR_PRIMARY" && !primary {
+                primary_name = text(rule, "conname") ?? ""
                 primary = true
                 at.primary = location(rule)
             }
-            else if kind == "CONSTR_NOTNULL" { required = true }
+            else if kind == "CONSTR_NOTNULL" && !nullable { required = true }
+            else if kind == "CONSTR_NULL" && !required { nullable = true }
             else { fail NotFound {} }
         }
+        if deferrable.is_some() || deferred.is_some() {
+            let .Some(fk) = reference.clone() else { fail NotFound {} }
+            fk.deferred = deferred ?? false
+            fk.deferrable = deferrable ?? fk.deferred
+            if fk.deferred && !fk.deferrable { fail NotFound {} }
+            reference = .Some(move fk)
+        }
     }
-    .{ name: text(col, "colname")?, kind: data_type(child(col, "typeName")?)?, primary, required: required || primary }
+    if primary && nullable { fail NotFound {} }
+    if !default_expr.is_empty() && (!generated.is_empty() || !identity.is_empty()) { fail NotFound {} }
+    let ty = child(col, "typeName")?
+    let names = child(ty, "names")?
+    let numeric: Option<i64> = .None
+    let collation = if col.get("collClause") is .Some(clause) {
+        let label = text(child(one(child(clause,"collname")?)?,"String")?,"sval")?
+        if label != "C" && label != "POSIX" { fail NotFound {} }
+        label
+    } else { "" }
+    let stored_oid = 0u32
+    let precision = -1i64
+    let typename = field_name(names,names.len()-1)?
+    let kind = if ty.get("arrayBounds").is_some() || typename == "jsonb" {
+        fields(ty,["names","typemod","location","arrayBounds"])?
+        if names.len() > 2 || (names.len() == 2 && field_name(names,0)? != "pg_catalog") { fail NotFound {} }
+        stored_oid = match typename {
+            "int4" => 1007, "int8" => 1016, "bool" => 1000, "text" => 1009,
+            "jsonb" if ty.get("arrayBounds").is_none() => 3802, _ => fail NotFound {},
+        }
+        Kind.Text
+    } else if names.len() > 0 && text(child(names.at(names.len()-1) ?? fail NotFound {}, "String")?, "sval")? == "numeric" {
+        fields(ty, ["names", "typemod", "typmods", "location"])?
+        if names.len() > 2 || (names.len() == 2 && text(child(names.at(0) ?? fail NotFound {}, "String")?, "sval")? != "pg_catalog") { fail NotFound {} }
+        numeric = .Some(-1)
+        if ty.get("typmods") is .Some(mods) {
+            if mods.len() == 0 || mods.len() > 2 { fail NotFound {} }
+            let .Integer(p) = literal(mods.at(0) ?? fail NotFound {})? else { fail NotFound {} }
+            let scale = 0i64
+            if mods.len() == 2 {
+                let .Integer(s) = literal(mods.at(1) ?? fail NotFound {})? else { fail NotFound {} }
+                scale = s
+            }
+            if p < 1 || p > 1000 || scale < -1000 || scale > 1000 { fail NotFound {} }
+            numeric = .Some(((p << 16) | (scale & 2047)) + 4)
+        }
+        Kind.Text
+    } else if stored_type(typename) is .Some(oid) {
+        fields(ty, ["names", "typemod", "typmods", "location"])?
+        if names.len() > 2 || (names.len() == 2 && field_name(names,0)? != "pg_catalog") { fail NotFound {} }
+        stored_oid = oid
+        let modifier: Option<i64> = .None
+        if ty.get("typmods") is .Some(mods) {
+            let .Integer(n) = literal(one(mods)?)? else { fail NotFound {} }
+            modifier = .Some(n)
+        }
+        if oid == 1042 {
+            let n = modifier ?? 0
+            if modifier.is_some() && (n < 1 || n > 10485760) { fail NotFound {} }
+            Kind.Varchar(n.to_u32())
+        } else {
+            if modifier is .Some(n) {
+                if (oid != 1083 && oid != 1114 && oid != 1184) || n < 0 || n > 6 { fail NotFound {} }
+                precision = n
+            }
+            if oid == 21 { Kind.Int4 } else { Kind.Text }
+        }
+    } else { data_type(ty)? }
+    .{ stored_oid, precision, collation, primary_name, generated, default_expr, identity, name: text(col, "colname")?, kind, numeric, primary, required: required || primary }
 }
 
 priv fn ddl(node: std.json.DocNode, mut at: Locations) -> Statement fails { NotFound } {
     if node.get("CreateStmt") is .Some(create) {
-        fields(create, ["relation", "tableElts", "oncommit"])?
-        if text(create, "oncommit")? != "ONCOMMIT_NOOP" { fail NotFound {} }
+        fields(create, ["relation", "tableElts", "oncommit", "if_not_exists"])?
+        let on_commit = text(create, "oncommit")?
         let elements = child(create, "tableElts")?
         let columns: Vec<Column> = []
+        let checks: Vec<Rule> = []
+        let constraints: Vec<TableKey> = []
+        let reference: Option<Reference> = .None
         let primary_count = 0u64
         let columns_it = elements.elems()
         while columns_it.next(elements) is .Some(entry) {
             let prior = at.primary
-            let col = column(entry, mut at)?
-            if col.primary { primary_count += 1 }
+            if entry.get("Constraint") is .Some(rule) {
+                if text(rule, "contype")? == "CONSTR_CHECK" { checks.push(check_rule(rule, "")?); continue }
+                if text(rule, "contype")? == "CONSTR_FOREIGN" && reference.is_none() {
+                    reference = .Some(foreign_rule(rule, "")?)
+                    continue
+                }
+                fields(rule, ["contype", "keys", "conname", "nulls_not_distinct", "deferrable", "initdeferred", "location"])?
+                let kind = text(rule, "contype")?
+                let primary = kind == "CONSTR_PRIMARY"
+                if !primary && kind != "CONSTR_UNIQUE" { fail NotFound {} }
+                let (name, tail) = key_names(child(rule, "keys")?)?
+                let position = location(rule)
+                if primary && rule.get("deferrable").is_some() { fail NotFound {} }
+                constraints.push(.{ column: name, tail, primary, deferrable: rule.get("deferrable").is_some(),
+                    deferred: rule.get("initdeferred").is_some(), nulls_equal: rule.get("nulls_not_distinct").is_some(), position, name: text(rule, "conname") ?? "" })
+                if primary { primary_count += 1; at.primary = position }
+            } else {
+                let col = column(entry, mut checks, mut at, mut constraints, mut reference)?
+                if col.primary { primary_count += 1 }
+                columns.push(col)
+            }
             if primary_count > 2 { at.primary = prior }
-            columns.push(col)
         }
-        return .Create { table: relation(child(create, "relation")?, mut at)?, columns }
+        let target = child(create, "relation")?
+        let persistence = text(target, "relpersistence")?
+        if persistence != "p" && persistence != "t" { fail NotFound {} }
+        let (schema, table) = relation(target, mut at, persistence)?
+        let missing_ok = create.get("if_not_exists") is .Some(flag) && flag.as_bool() == .Some(true)
+        return .Create { on_commit, rules: checks, table, schema, missing_ok, columns, temporary: persistence == "t", constraints, reference }
+    }
+    if node.get("ViewStmt") is .Some(view) {
+        fields(view, ["view", "query", "withCheckOption"])?
+        if text(view, "withCheckOption")? != "NO_CHECK_OPTION" { fail NotFound {} }
+        let select = child(child(view, "query")?, "SelectStmt")?
+        fields(select, ["targetList", "fromClause", "op", "limitOption"])?
+        if text(select, "op")? != "SETOP_NONE" { fail NotFound {} }
+        let (base, source) = relation(child(one(child(select, "fromClause")?)?, "RangeVar")?, mut at)?
+        let targets = result_targets(child(select,"targetList")?, true)?
+        let definition = View { schema: base, table: source, targets, position: at.relation }
+        let (schema, table) = relation(child(view, "view")?, mut at)?
+        return .Create { table, schema, columns: [], view: .Some(definition) }
     }
     if node.get("IndexStmt") is .Some(index) {
-        fields(index, ["idxname", "relation", "accessMethod", "indexParams"])?
+        fields(index, ["idxname", "relation", "accessMethod", "indexParams", "indexIncludingParams", "whereClause", "unique"])?
         if text(index, "accessMethod")? != "btree" { fail NotFound {} }
-        let item = child(one(child(index, "indexParams")?)?, "IndexElem")?
-        fields(item, ["name", "ordering", "nulls_ordering"])?
+        let params = child(index, "indexParams")?
+        if params.len() == 0 || params.len() > 32 { fail NotFound {} }
+        let item = child(params.at(0) ?? fail NotFound {}, "IndexElem")?
+        fields(item, ["name", "expr", "ordering", "nulls_ordering", "opclass"])?
+        let lower = item.get("expr").is_some()
+        let column = if lower {
+            let call = child(child(item, "expr")?, "FuncCall")?
+            fields(call, ["funcname", "args", "funcformat", "location"])?
+            if text(child(one(child(call,"funcname")?)?, "String")?, "sval")? != "lower" { fail NotFound {} }
+            let .Column(input) = reference(one(child(call,"args")?)?)? else { fail NotFound {} }
+            if !input.qualifier.table.is_empty() { fail NotFound {} }
+            input.name.clone()
+        } else { text(item, "name")? }
+        let tail: Vec<str> = []
+        let include: Vec<str> = []
+        for section in ["indexParams", "indexIncludingParams"] {
+            let .Some(elements) = index.get(section) else { continue }
+            let start = if section == "indexParams" { 1u64 } else { 0u64 }
+            for i in start..elements.len() {
+                let elem = child(elements.at(i) ?? fail NotFound {}, "IndexElem")?
+                fields(elem, ["name", "ordering", "nulls_ordering"])?
+                if text(elem, "ordering")? != "SORTBY_DEFAULT" || text(elem, "nulls_ordering")? != "SORTBY_NULLS_DEFAULT" { fail NotFound {} }
+                if start == 1 { tail.push(text(elem,"name")?) } else { include.push(text(elem,"name")?) }
+            }
+        }
+        if tail.len()+include.len() >= 32 { fail NotFound {} }
+        let predicate = if index.get("whereClause") is .Some(clause) { std.json.encode(clause.to_value()) } else { "" }
+        let pattern = ""
+        if item.get("opclass") is .Some(names) {
+            pattern = text(child(one(names)?, "String")?, "sval")?
+            if pattern != "text_pattern_ops" && pattern != "varchar_pattern_ops" { fail NotFound {} }
+        }
         if text(item, "ordering")? != "SORTBY_DEFAULT" ||
             text(item, "nulls_ordering")? != "SORTBY_NULLS_DEFAULT" { fail NotFound {} }
-        return .Index { name: text(index, "idxname")?, table: relation(child(index, "relation")?, mut at)?, column: text(item, "name")? }
+        let (schema, table) = relation(child(index, "relation")?, mut at)?
+        let unique = index.get("unique").is_some()
+        if !pattern.is_empty() && (unique || lower || !tail.is_empty()) { fail NotFound {} }
+        return .Index { name: text(index, "idxname")?, table, schema, column, pattern, unique, lower, tail, include, predicate }
     }
     if node.get("DropStmt") is .Some(drop) {
+        let view = text(drop, "removeType")? == "OBJECT_VIEW"
+        if view || text(drop, "removeType")? == "OBJECT_TABLE" {
+            fields(drop, ["objects", "removeType", "behavior", "missing_ok"])?
+            if text(drop, "behavior")? != "DROP_RESTRICT" { fail NotFound {} }
+            let names = child(child(one(child(drop, "objects")?)?, "List")?, "items")?
+            if names.len() != 1 && names.len() != 2 { fail NotFound {} }
+            return .DropTable { view, schema: if names.len() == 2 { field_name(names, 0)? } else { "" },
+                table: field_name(names, names.len()-1)?, missing_ok: drop.get("missing_ok").is_some() }
+        }
         fields(drop, ["objects", "removeType", "behavior"])?
         if text(drop, "removeType")? != "OBJECT_INDEX" || text(drop, "behavior")? != "DROP_RESTRICT" { fail NotFound {} }
         let names = child(one(child(drop, "objects")?)?, "List")?
         let name = child(one(child(names, "items")?)?, "String")?
         return .DropIndex(text(name, "sval")?)
     }
+    if node.get("RenameStmt") is .Some(rename) {
+        fields(rename, ["renameType", "relationType", "relation", "subname", "newname", "behavior"])?
+        if text(rename, "renameType")? != "OBJECT_COLUMN" || text(rename, "relationType")? != "OBJECT_TABLE" ||
+            text(rename, "behavior")? != "DROP_RESTRICT" { fail NotFound {} }
+        let (schema, table) = relation(child(rename, "relation")?, mut at)?
+        return .AlterColumn { table, schema, field: text(rename, "subname")?, action: .Rename(text(rename, "newname")?) }
+    }
     let alter = child(node, "AlterTableStmt")?
     fields(alter, ["relation", "cmds", "objtype"])?
     if text(alter, "objtype")? != "OBJECT_TABLE" { fail NotFound {} }
     let cmd = child(one(child(alter, "cmds")?)?, "AlterTableCmd")?
+    let subtype = text(cmd, "subtype")?
+    if subtype == "AT_DropColumn" {
+        fields(cmd, ["subtype", "name", "behavior"])?
+        let (schema, table) = relation(child(alter, "relation")?, mut at)?
+        return .AlterColumn { table, schema, field: text(cmd, "name")?, action: .Drop(text(cmd, "behavior")? == "DROP_CASCADE") }
+    }
+    if subtype == "AT_AlterColumnType" {
+        fields(cmd, ["subtype", "name", "def", "behavior"])?
+        if text(cmd, "behavior")? != "DROP_RESTRICT" { fail NotFound {} }
+        let (schema, table) = relation(child(alter, "relation")?, mut at)?
+        let field = text(cmd, "name")?
+        let definition = child(child(cmd, "def")?, "ColumnDef")?
+        fields(definition, ["typeName", "raw_default", "location"])?
+        let kind = data_type(child(definition, "typeName")?)?
+        let explicit = false
+        if definition.get("raw_default") is .Some(expr) {
+            let cast = child(expr, "TypeCast")?
+            let .Column(input) = reference(child(cast, "arg")?)? else { fail NotFound {} }
+            if !input.qualifier.table.is_empty() || input.name != field || data_type(child(cast, "typeName")?)? != kind {
+                fail NotFound {}
+            }
+            explicit = true
+        }
+        return .AlterColumn { table, schema, field, action: .Type(kind, explicit) }
+    }
+    if subtype == "AT_SetNotNull" || subtype == "AT_DropNotNull" {
+        fields(cmd, ["subtype", "name", "behavior"])?
+        if text(cmd, "behavior")? != "DROP_RESTRICT" { fail NotFound {} }
+        let (schema, table) = relation(child(alter, "relation")?, mut at)?
+        return .AlterColumn { table, schema, field: text(cmd, "name")?, action: .Required(subtype == "AT_SetNotNull") }
+    }
+    if subtype == "AT_ValidateConstraint" || subtype == "AT_DropConstraint" || subtype == "AT_ColumnDefault" {
+        fields(cmd, ["subtype", "name", "def", "behavior"])?
+        if text(cmd, "behavior")? != "DROP_RESTRICT" { fail NotFound {} }
+        let (schema, table) = relation(child(alter, "relation")?, mut at)?
+        let action = if subtype == "AT_ColumnDefault" {
+            let raw = ""
+            if cmd.get("def") is .Some(expr) { raw = default_constant(expr)? }
+            ColumnChange.Default(raw)
+        } else if subtype == "AT_ValidateConstraint" { ColumnChange.Validate } else { ColumnChange.DropRule }
+        return .AlterColumn { table, schema, field: text(cmd, "name")?, action }
+    }
     fields(cmd, ["subtype", "def", "behavior"])?
+    if text(cmd, "subtype")? == "AT_AddConstraint" && text(cmd, "behavior")? == "DROP_RESTRICT" {
+        let (schema, table) = relation(child(alter, "relation")?, mut at)?
+        let item = child(child(cmd, "def")?, "Constraint")?
+        let kind = text(item, "contype")?
+        if kind == "CONSTR_CHECK" || kind == "CONSTR_NOTNULL" {
+            let rule = if kind == "CONSTR_CHECK" { check_rule(item, "")? } else {
+                let name = text(item, "conname") ?? ""
+                let field = text(child(one(child(item, "keys")?)?, "String")?, "sval")?
+                Rule { name, column: field, raw: "", valid: item.get("skip_validation").is_none() }
+            }
+            return .AlterColumn { table, schema, field: rule.name.clone(), action: .AddRule(rule) }
+        }
+        return .AddReference { table, schema,
+            rule: foreign_rule(child(child(cmd, "def")?, "Constraint")?, "")? }
+    }
     if text(cmd, "subtype")? != "AT_AddColumn" || text(cmd, "behavior")? != "DROP_RESTRICT" { fail NotFound {} }
-    .Add { table: relation(child(alter, "relation")?, mut at)?, column: column(child(cmd, "def")?, mut at)? }
+    let checks: Vec<Rule> = []
+    let constraints: Vec<TableKey> = []
+    let reference: Option<Reference> = .None
+    let added = column(child(cmd, "def")?, mut checks, mut at, mut constraints, mut reference)?
+    if !checks.is_empty() || !added.identity.is_empty() || !added.generated.is_empty() || added.kind is .Serial || !constraints.is_empty() || reference.is_some() { fail NotFound {} }
+    let (schema, table) = relation(child(alter, "relation")?, mut at)?
+    .Add { table, schema, column: added }
 }

@@ -1,0 +1,348 @@
+namespace executor
+
+// Timestamps use signed microseconds from the civil Unix epoch. A zoned
+// timestamp is a UTC instant. Interval days/months remain calendar units.
+priv const DAY_US: i64 = 86400000000
+priv const HOUR_US: i64 = 3600000000
+priv const MINUTE_US: i64 = 60000000
+
+@derive(Copy)
+priv struct Span { months: i64 = 0, days: i64 = 0, micros: i64 = 0 }
+
+priv fn civil_day(stamp: i64) -> i64 {
+    let day = stamp / DAY_US
+    if stamp % DAY_US < 0 { day - 1 } else { day }
+}
+
+priv fn civil_date(stamp: i64) -> std.time.Date fails { Diagnostic } {
+    let day = civil_day(stamp)
+    if day < -719162 || day > 2932896 { fail Diagnostic { code: "22008" } }
+    std.time.civil_from_days(day)
+}
+
+priv fn two_digits(value: i64) -> str { if value < 10 { "0$value" } else { "$value" } }
+
+priv fn clock_text(value: i64) -> str {
+    let sign = if value < 0 { "-" } else { "" }
+    let n = if value < 0 { -value } else { value }
+    let fraction = ""
+    if n%1000000 != 0 {
+        let digits = "${1000000+n%1000000}"
+        let end = digits.len()
+        while digits.byte(end-1) == '0' { end -= 1 }
+        fraction = ".${digits[1..end]}"
+    }
+    "$sign${two_digits(n/HOUR_US)}:${two_digits(n/MINUTE_US%60)}:${two_digits(n/1000000%60)}$fraction"
+}
+
+priv fn clock_value(text: str, position: i32, interval: bool) -> i64 fails { Diagnostic } {
+    let parts = text.split(":")
+    let invalid = Diagnostic { code: "22007", position }
+    if parts.len() < 2 || parts.len() > 3 { fail invalid }
+    let h = std.num.parse_i64(parts[0]) ?? fail invalid
+    let m = std.num.parse_i64(parts[1]) ?? fail invalid
+    let seconds = if parts.len() == 3 { parts[2].clone() } else { "0" }
+    let fields = seconds.split(".")
+    let sec = std.num.parse_i64(fields[0]) ?? fail invalid
+    let micros = 0i64
+    if fields.len() > 2 { fail invalid }
+    if fields.len() == 2 {
+        let digits = fields[1]
+        for ch in std.bytes.of_str(digits) { if ch < '0' || ch > '9' { fail invalid } }
+        if digits.len() > 6 { fail Diagnostic { code: "0A000" } }
+        let padded = "${digits}000000"
+        micros = std.num.parse_i64(padded[..6]) ?? fail invalid
+    }
+    if h < 0 || h > 10000000 || m < 0 || m >= 60 || sec < 0 || sec > 60 || micros < 0 ||
+        (sec == 60 && micros != 0) { fail Diagnostic { code: "22008", position } }
+    let n = h*HOUR_US + m*MINUTE_US + sec*1000000 + micros
+    if !interval && n > DAY_US { fail Diagnostic { code: "22008", position } }
+    n
+}
+
+priv fn span_value(text: str, position: i32) -> Span fails { Diagnostic } {
+    let parts = std.text.ascii_lower_str(text.trim()).split(" ")
+    let at = 0u64
+    let span = Span {}
+    if parts.len() > 24 { fail Diagnostic { code: "0A000" } }
+    while at < parts.len() {
+        let part = parts[at]
+        at += 1
+        if part.contains(":") {
+            let neg = part.starts_with("-")
+            let start = if neg || part.starts_with("+") { 1u64 } else { 0u64 }
+            let us = clock_value(part[start..],position,true)?
+            span.micros += if neg { -us } else { us }
+            continue
+        }
+        let n = std.num.parse_i64(part) ?? fail Diagnostic { code: "22007", position }
+        if n < -1000000 || n > 1000000 { fail Diagnostic { code: "22015", position } }
+        if at == parts.len() { span.micros += n*1000000; break }
+        match parts[at] {
+            "year" | "years" => span.months += n*12,
+            "month" | "months" | "mon" | "mons" => span.months += n,
+            "day" | "days" => span.days += n,
+            "week" | "weeks" => span.days += n*7,
+            "hour" | "hours" => span.micros += n*HOUR_US,
+            "minute" | "minutes" | "min" | "mins" => span.micros += n*MINUTE_US,
+            "second" | "seconds" | "sec" | "secs" => span.micros += n*1000000,
+            _ => fail Diagnostic { code: "22007", position },
+        }
+        at += 1
+    }
+    if span.months < -120000 || span.months > 120000 || span.days < -4000000 || span.days > 4000000 {
+        fail Diagnostic { code: "0A000" }
+    }
+    span
+}
+
+priv fn span_text(span: Span) -> str {
+    let parts: Vec<str> = []
+    let negative = false
+    for (n,label) in [(span.months/12,"year"), (span.months%12,"mon"), (span.days,"day")] {
+        if n == 0 { continue }
+        let sign = if negative && n > 0 { "+" } else { "" }
+        let suffix = if n == 1 { "" } else { "s" }
+        parts.push("$sign$n $label$suffix")
+        negative = n < 0
+    }
+    if span.micros != 0 || parts.is_empty() {
+        let sign = if negative && span.micros > 0 { "+" } else { "" }
+        parts.push("$sign${clock_text(span.micros)}")
+    }
+    std.text.join(parts," ")
+}
+
+priv fn sunday(year: i32, month: std.time.Month) -> i64 fails { Diagnostic } {
+    let first = std.time.date(year,month,std.time.Day(1)) ?? fail Diagnostic { code: "22008" }
+    let day = std.time.days_from_civil(first)
+    (day + (3-day%7+7)%7)*DAY_US
+}
+
+// Support the same named zones as SET. For modern New York, use
+// standard time on both ambiguous and nonexistent local clock readings.
+priv fn zone_offset(name: str, stamp: i64, local: bool) -> i64 fails { Diagnostic } {
+    let zone = std.text.ascii_lower_str(name)
+    if zone == "utc" || zone == "gmt" || zone == "z" { return 0 }
+    if zone == "asia/tokyo" {
+        if civil_date(stamp)?.year < 1952 { fail Diagnostic { code: "0A000" } }
+        return 9*HOUR_US
+    }
+    if zone == "america/new_york" {
+        let year = civil_date(stamp)?.year
+        if year < 2007 { fail Diagnostic { code: "0A000" } }
+        let start = sunday(year,std.time.Month(3))?+7*DAY_US+(if local { 3i64 } else { 7i64 })*HOUR_US
+        let end = sunday(year,std.time.Month(11))?+(if local { 1i64 } else { 6i64 })*HOUR_US
+        return if stamp >= start && stamp < end { -4*HOUR_US } else { -5*HOUR_US }
+    }
+    if zone.starts_with("+") || zone.starts_with("-") {
+        let parts = zone[1..].clone().split(":")
+        let h = std.num.parse_u64(parts[0]) ?? fail Diagnostic { code: "22009" }
+        let m = if parts.len() > 1 { std.num.parse_u64(parts[1]) ?? fail Diagnostic { code: "22009" } } else { 0u64 }
+        if h > 15 || m >= 60 || parts.len() > 2 { fail Diagnostic { code: "22009" } }
+        return (h.to_i64()*HOUR_US+m.to_i64()*MINUTE_US)*(if zone.starts_with("-") { -1i64 } else { 1i64 })
+    }
+    fail Diagnostic { code: "22023" }
+}
+
+priv fn stamp_value(raw: str, oid: u64, zone: str, position: i32) -> i64 fails { Diagnostic } {
+    let text = raw.trim()
+    let stamp = 0i64
+    let rest = text.clone()
+    if oid != 1083 {
+        if text.len() < 10 { fail Diagnostic { code: "22007", position } }
+        for i in 0..10 {
+            let ch = text.byte(i)
+            if i == 4 || i == 7 {
+                if ch != '-' { fail Diagnostic { code: "22007", position } }
+            } else if ch < '0' || ch > '9' { fail Diagnostic { code: "22007", position } }
+        }
+        let d = std.time.parse_date(text[..10]) ?? fail Diagnostic { code: "22008", position }
+        if d.year == 0 { fail Diagnostic { code: "22008", position } }
+        stamp = std.time.days_from_civil(d)*DAY_US
+        if oid == 1082 && text.len() == 10 { return stamp }
+        if text.len() > 10 && text.byte(10) != ' ' && text.byte(10) != 'T' { fail Diagnostic { code: "22007", position } }
+        rest = if text.len() > 10 { text[11..].clone() } else { "" }
+    }
+    let end = 0u64
+    while end < rest.len() {
+        let ch = rest.byte(end)
+        if ch != ':' && ch != '.' && (ch < '0' || ch > '9') { break }
+        end += 1
+    }
+    if end > 0 { stamp += clock_value(rest[..end],position,false)? }
+    else if oid == 1083 { fail Diagnostic { code: "22007", position } }
+    if oid == 1184 {
+        let source = if end == rest.len() { zone.clone() } else { rest[end..].clone().trim() }
+        stamp -= zone_offset(source,stamp,true)?
+    } else if end < rest.len() {
+        let _ = zone_offset(rest[end..].clone().trim(),stamp,true)?
+    }
+    if oid == 1082 { return civil_day(stamp)*DAY_US }
+    stamp
+}
+
+priv fn stamp_text(stamp: i64, oid: u64, zone: str) -> str fails { Diagnostic } {
+    if oid == 1083 { return clock_text(stamp) }
+    let offset = if oid == 1184 { zone_offset(zone,stamp,false)? } else { 0i64 }
+    let local = stamp+offset
+    let date = civil_date(local)?
+    if oid == 1082 { return "$date" }
+    let suffix = ""
+    if oid == 1184 {
+        let sign = if offset < 0 { "-" } else { "+" }
+        let n = if offset < 0 { -offset } else { offset }
+        suffix = "$sign${two_digits(n/HOUR_US)}"
+        if n%HOUR_US != 0 { suffix = "$suffix:${two_digits(n/MINUTE_US%60)}" }
+    }
+    "$date ${clock_text(local-civil_day(local)*DAY_US)}$suffix"
+}
+
+priv fn temporal_type(oid: u64) -> bool { oid == 1082 || oid == 1083 || oid == 1114 || oid == 1184 || oid == 1186 }
+
+priv fn temporal_cast(data: CatalogData, ty: std.json.Value, kind: str, move arg: Scalar) -> Scalar fails { NotFound, Diagnostic } {
+    let oid = match kind {
+        "date" => 1082u64, "time" => 1083u64, "timestamp" => 1114u64, "timestamptz" => 1184u64, "interval" => 1186u64,
+        _ => fail NotFound {},
+    }
+    let source = arg.field.oid
+    if source != 705 && source != 25 && source != 1043 && !(temporal_type(source) && assignable(source, oid)) { fail NotFound {} }
+    let modifier = -1i64
+    if (try ty.get("typmods")) is .Ok(items) {
+        if items.len() != 1 || oid == 1186 { fail NotFound {} }
+        let spec = catalog_literal(items.at(0)?.get("A_Const")?)?
+        modifier = std.num.parse_i64(spec.value ?? fail NotFound {}) ?? fail NotFound {}
+        if modifier < 0 || modifier > 6 { fail NotFound {} }
+    }
+    let result = scalar(if arg.field.name == "?column?" { kind } else { arg.field.name },oid,.None,arg.position)
+    result.field.modifier = modifier
+    if source != 705 || !(arg.op is .Literal) {
+        if source == oid && modifier == -1 { return arg }
+        result.op = .Convert
+        result.args.push(move arg)
+        return result
+    }
+    let .Some(text) = arg.value else { return result }
+    let value = temporal_text(705,text,oid,data.time_zone,arg.position)?
+    result.value = .Some(if modifier == -1 { value } else { round_text(value,oid,modifier,data.time_zone)? })
+    result
+}
+
+priv fn round_text(text: str, oid: u64, places: i64, zone: str) -> str fails { Diagnostic } {
+    if text.ends_with("infinity") { return text.clone() }
+    stamp_text(round_stamp(stamp_value(text, oid, zone, 0)?, oid, places), oid, zone)?
+}
+
+priv fn span_add(stamp: i64, zone: str, with_zone: bool, span: Span, sign: i64) -> i64 fails { Diagnostic } {
+    let value = stamp
+    if span.months != 0 || span.days != 0 {
+        if with_zone { value += zone_offset(zone,stamp,false)? }
+        if span.months != 0 {
+            let d = civil_date(value)?
+            let m = d.year.to_i64()*12 + d.month.to_i64() - 1 + span.months*sign
+            if m < 12 || m >= 120000 { fail Diagnostic { code: "22008" } }
+            let year = (m/12).to_i32()
+            let month = std.time.Month((m%12+1).to_u8())
+            let day = std.time.Day(std.num.min(d.day.to_u64().to_u8(),std.time.days_in_month(year,month)))
+            let next = std.time.date(year,month,day) ?? fail Diagnostic { code: "22008" }
+            value += (std.time.days_from_civil(next)-std.time.days_from_civil(d))*DAY_US
+        }
+        value += span.days*DAY_US*sign
+        if with_zone { value -= zone_offset(zone,value,true)? }
+    }
+    value + span.micros*sign
+}
+
+priv fn temporal_operator(move a: Scalar, move b: Scalar, op: str) -> Scalar fails { NotFound } {
+    let x = a.field.oid
+    let y = b.field.oid
+    let output = if op == "+" || op == "-" {
+        if x == 1082 && y == 23 { 1082u64 }
+        else if y == 1186 && temporal_type(x) { if x == 1082 { 1114u64 } else { x } }
+        else if op == "-" && x == y && temporal_type(x) { if x == 1082 { 23u64 } else { 1186u64 } }
+        else if op == "+" && (x == 1186 || x == 23) && temporal_type(y) {
+            return temporal_operator(move b,move a,op)?
+        } else { fail NotFound {} }
+    } else if x == y && (op == "=" || op == "<>" || op == "<" || op == ">" || op == "<=" || op == ">=") {
+        16u64
+    } else { fail NotFound {} }
+    .{ field: .{ name: "?column?", oid: output }, op: .Call("time:$op"), args: [move a,move b] }
+}
+
+priv fn time_call(data: CatalogData, columns: [CatalogColumn], call: std.json.Value, name: str)
+    -> Scalar fails { NotFound, Diagnostic } {
+    let nodes = catalog_arguments(call,name,2)?
+    let key = catalog_expr(data,columns,nodes.at(0)?)?
+    let input = catalog_expr(data,columns,nodes.at(1)?)?
+    let id = input.field.oid
+    if id != 1114 && id != 1184 { fail NotFound {} }
+    let oid = if name == "extract" { 1700u64 } else if id == 1114 { 1184u64 } else { 1114u64 }
+    .{ field: .{ name: name.clone(), oid }, op: .Call("time:$name"), args: [move key, move input] }
+}
+
+priv fn temporal_compare(a: i64, b: i64, op: str) -> str fails { NotFound } {
+    pg_bool(match op {
+        "=" => a == b, "<>" => a != b, "<" => a < b, ">" => a > b, "<=" => a <= b, ">=" => a >= b,
+        _ => fail NotFound {},
+    })
+}
+
+priv fn temporal_operation(data: CatalogData, op: str, expr: Scalar, inputs: [Option<str>]) -> str fails { Diagnostic, NotFound } {
+    let a = inputs[0].clone() ?? fail NotFound {}
+    let b = inputs[1].clone() ?? fail NotFound {}
+    let x = expr.args[0].field.oid
+    let y = expr.args[1].field.oid
+    let oid = expr.field.oid
+    let zone = data.time_zone
+    if op == "extract" {
+        if a != "epoch" { fail NotFound {} }
+        if b == "infinity" { return "Infinity" }
+        if b == "-infinity" { return "-Infinity" }
+        let stamp = stamp_value(b,y,zone,0)?
+        return decimal_cast("${stamp}e-6", -1, 0)?
+    }
+    if op == "timezone" {
+        if b.ends_with("infinity") { return b }
+        let stamp = stamp_value(b,y,zone,0)?
+        let offset = zone_offset(a,stamp,y == 1114)?
+        return stamp_text(if y == 1114 { stamp-offset } else { stamp+offset },oid,zone)?
+    }
+    let sign = if op == "-" { -1i64 } else { 1i64 }
+    if a.ends_with("infinity") || b.ends_with("infinity") {
+        if oid == 16 {
+            let left = if a == "-infinity" { -1i64 } else if a == "infinity" { 1i64 } else { 0i64 }
+            let right = if b == "-infinity" { -1i64 } else if b == "infinity" { 1i64 } else { 0i64 }
+            return temporal_compare(left,right,op)?
+        }
+        if oid == 23 { fail Diagnostic { code: "22008" } }
+        let rhs = if sign == 1 { b.clone() } else if b == "infinity" { "-infinity" } else { "infinity" }
+        if a.ends_with("infinity") && b.ends_with("infinity") && a != rhs { fail Diagnostic { code: "22008" } }
+        return if a.ends_with("infinity") { a } else { rhs }
+    }
+    if x == 1186 {
+        let left = span_value(a,0)?
+        let right = span_value(b,0)?
+        if oid == 16 {
+            return temporal_compare((left.months*30+left.days)*DAY_US+left.micros,
+                (right.months*30+right.days)*DAY_US+right.micros,op)?
+        }
+        return span_text(.{ months: left.months+sign*right.months, days: left.days+sign*right.days, micros: left.micros+sign*right.micros })
+    }
+    let stamp = stamp_value(a,x,zone,0)?
+    if y == 23 {
+        let days = std.num.parse_i64(b) ?? fail NotFound {}
+        if days < -4000000 || days > 4000000 { fail Diagnostic { code: "22008" } }
+        return stamp_text(stamp+sign*days*DAY_US,oid,zone)?
+    }
+    if y == 1186 {
+        let span = span_value(b,0)?
+        if x == 1083 { return clock_text(((stamp+sign*span.micros)%DAY_US+DAY_US)%DAY_US) }
+        return stamp_text(span_add(stamp,zone,x == 1184,span,sign)?,oid,zone)?
+    }
+    let rhs = stamp_value(b,y,zone,0)?
+    if oid == 16 { return temporal_compare(stamp,rhs,op)? }
+    let diff = stamp-rhs
+    if oid == 23 { return "${diff/DAY_US}" }
+    if x == 1083 { return clock_text(diff) }
+    span_text(.{ days: diff/DAY_US, micros: diff%DAY_US })
+}
