@@ -252,7 +252,7 @@ impl.Bind(ref.flow("client_matrix")) {
         impl.file("formal/field_metadata_process.py", purpose = "Compare independent field metadata joins with reordered aliases, duplicate derived rows and one missing attribute against PostgreSQL 18.7 and the release process."),
         impl.file("pkg/executor/temporary_tests.blood", purpose = "Check fork isolation, work limits, disconnect and mixed publication failure before append and after surviving append."),
         impl.file("formal/postgres/JdbcPool.java", purpose = "Observe prepared writes, the fourth row and its byte 0x2a before failure, transaction states and binary results across two logical leases on one pgJDBC connection."),
-        impl.file("nix/sqlancer.nix", purpose = "Run the JDBC probe with the pinned PostgreSQL driver and Unix socket transport."),
+        impl.file("nix/sqlancer.nix", purpose = "Run the JDBC probe with the pinned PostgreSQL driver over loopback or a private Unix socket."),
         impl.file("formal/postgres/compat.py", purpose = "Check the frozen JDBC transcript on PostgreSQL 18.7, reject mutations and compare the same workload on the peer."),
         impl.file("formal/postgres/describe_notes.sql", purpose = "Match every catalog query issued by psql 18.7 for the notes table, normalizing its single generated OID."),
         impl.file("formal/postgres/local_server.py", purpose = "Record psql 18.7 parameterized CRUD, a duplicate key recovered with a savepoint, table description and index names on PostgreSQL. Product and other client runs remain separate.")

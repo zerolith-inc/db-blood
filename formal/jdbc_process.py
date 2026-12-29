@@ -106,6 +106,20 @@ def exercise(conn):
     command(conn, "DROP INDEX temp_idx", "DROP INDEX")
 
 
+def compare(reference_dsn, target_dsn):
+    """Replay on an empty main or the dbname from a fresh branch creation receipt."""
+    client["compat"]["jdbc_comparison"](reference_dsn, target_dsn, check)
+    for dsn in (reference_dsn, target_dsn):
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            exercise(conn)
+        with psycopg.connect(dsn, autocommit=True) as fresh:
+            readback(fresh)
+    if psycopg.conninfo.conninfo_to_dict(target_dsn)["dbname"] != "main":
+        with psycopg.connect(target_dsn, dbname="main", autocommit=True) as parent:
+            for name in ['"Draft"', "draft", "jdbc_pool", "scratch"]:
+                command(parent, f"SELECT * FROM {name}", "42P01")
+
+
 def main(executable):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -114,14 +128,7 @@ def main(executable):
         with local["postgres_reference"](root, port):
             dsn = client["local_dsn"](local["HOST"], port)
             with local["running"](executable, root / "db", local["free_port"]()) as (_, conn):
-                client["compat"]["jdbc_comparison"](dsn, conn.info.dsn, check)
-                with psycopg.connect(dsn, autocommit=True) as reference:
-                    exercise(reference)
-                with psycopg.connect(dsn, autocommit=True) as fresh:
-                    readback(fresh)
-                exercise(conn)
-                with psycopg.connect(conn.info.dsn, autocommit=True) as fresh:
-                    readback(fresh)
+                compare(dsn, conn.info.dsn)
         with local["running"](executable, root / "db", local["free_port"]()) as (_, conn):
             readback(conn)
         print("Blood matched pgJDBC 42.7.8 and session-private table checks including restart.")
