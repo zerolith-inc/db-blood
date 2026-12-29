@@ -85,6 +85,10 @@ impl.Bind(ref.flow("retained_index_cases")) {
 
 impl.Bind(ref.flow("durability_cases")) {
     verified_by = [
+        impl.file("formal/quorum_tcp.py", purpose = "Require the release SQL leader to recover acknowledged rows after promotion and restart and to refuse startup without a voter."),
+        impl.file("pkg/replication/journal_callback_tests.blood", purpose = "After member WAL sync, refuse a permissive local callback before advancing the head. Recover the entry once under the matching member identity."),
+        impl.file("pkg/replication/journal_identity_tests.blood", purpose = "Open a selected member through the raw journal with the same database ID. Require refusal before collection and allow only the matching member to collect the stale run."),
+        impl.file("pkg/replication/identity_tests.blood", purpose = "Interrupt initial creation before and after the first selector. Require only the selected member to recover and preserve the directory on refusal. Stop after WAL sync on member 3. Reject member 1 and local branch recovery with the same database ID without changing the selector, metadata, WAL or head. Preserve an unselected run on local refusal. Replay the entry once and advance the head as member 3."),
         impl.file("formal/local_process.py", purpose = "Run the foreground Blood server on an empty directory and require exclusive open, SCRAM libpq sessions, SQL recovery and refusal of damaged state."),
         impl.file("formal/store_open.py", purpose = "Use independent directory descriptors and temporary Linux files to check exclusive open, stable IDs and refusal without destructive initialization."),
         impl.file("formal/replay.py", purpose = "Compare process interruption traces with local recovery actions.")

@@ -1,0 +1,177 @@
+namespace commit
+
+@derive(Copy, Eq)
+pub struct Ballot { epoch: u64, leader: u8 }
+
+// The selected checkpoint and its WAL form one image. Transfer the
+// validated result to the replica without replaying through the KV index.
+pub struct MemberImage {
+    promised: Ballot,
+    accepted: u64,
+    entries: Vec<Vec<u8>>,
+    published: Option<u64> = .None,
+    pending: bool = false,
+    priv minimum: u64 = 0,
+}
+
+// The owner has already checked block zero's size and identity.
+priv fn member_image(blocks: Vec<Vec<u8>>, stored: bool = false) -> MemberImage fails { Error } {
+    let meta = blocks[0].view_of()
+    let promised = Ballot { leader: meta[13], epoch: std.bytes.load_u64_le(meta, 14) }
+    let accepted = std.bytes.load_u64_le(meta, 22)
+    if accepted > promised.epoch || (promised.epoch == 0 && promised.leader != 0) ||
+        (promised.epoch != 0 && (promised.leader < 1 || promised.leader > 3)) ||
+        (accepted == 0 && blocks.len() != 1) { fail Error.Corrupt }
+    let entries: Vec<Vec<u8>> = []
+    let minimum = 0u64
+    for i in 1..blocks.len() {
+        let block = blocks[i].view_of()
+        // Only the journal derives this final run. A caller cannot
+        // install its own lower bound by handing us a sealed image.
+        if stored && i + 1 == blocks.len() && block.len() == 20 &&
+            std.bytes.load_u64_le(block, 0) == std.u64.MAX && std.bytes.eq(block[8..12], "ZRF1") {
+            minimum = std.bytes.load_u64_le(block, 12)
+            if minimum == 0 || minimum > entries.len() { fail Error.Corrupt }
+            break
+        }
+        if block.len() <= 12 || block.len() - 12 > MAX_ENTRY_SIZE ||
+            std.bytes.load_u64_le(block, 0) != i * 256 || !std.bytes.eq(block[8..12], "ZRE1") {
+            fail Error.Corrupt
+        }
+        entries.push(block[12..].to_vec())
+    }
+    MemberImage { promised, accepted, entries: move entries, minimum }
+}
+
+// An election may replace a tentative tail only with the actual
+// selected peer history. Votes use the same trusted channel as replication.
+pub struct Adoption {
+    format: u8,
+    database: str,
+    id: u8,
+    promised: Ballot,
+    accepted: u64,
+    entries: Vec<Vec<u8>>,
+}
+
+// Empty frames represent publication and cannot be proposed as data.
+pub fn validate_vote_entries(accepted: u64, entries: Vec<Vec<u8>>) fails { Error } {
+    if accepted == 0 && !entries.is_empty() { fail Error.Corrupt }
+    for event in entries {
+        if event.is_empty() || event.len() > MAX_ENTRY_SIZE { fail Error.Corrupt }
+    }
+}
+
+// The candidate and the disk validator use the same order. A
+// follower can install only a vote from its already promised leader.
+pub fn Adoption.select_peer(vote: Adoption, database: types.DatabaseId, id: u8, current: MemberImage)
+    -> bool fails { Error } {
+    if vote.format != 3 || vote.database != std.enc.hex_str(database.bytes) ||
+        vote.id < 1 || vote.id > 3 || vote.id == id || vote.promised != current.promised ||
+        vote.accepted > vote.promised.epoch { fail Error.Invalid }
+    validate_vote_entries(vote.accepted, vote.entries)?
+    if id != vote.promised.leader {
+        if vote.id != vote.promised.leader || vote.accepted != vote.promised.epoch { fail Error.Invalid }
+        return true
+    }
+    if vote.accepted != current.accepted { return vote.accepted > current.accepted }
+    if !covers(vote.entries, current, std.num.min(current.entries.len(), vote.entries.len())) { fail Error.Corrupt }
+    vote.entries.len() > current.entries.len()
+}
+
+pub fn MemberImage.retains(current: MemberImage, entries: Vec<Vec<u8>>) -> bool {
+    covers(entries, current, current.minimum)
+}
+
+priv fn covers(entries: Vec<Vec<u8>>, current: MemberImage, count: u64) -> bool {
+    if count > entries.len() { return false }
+    for i in 0..count {
+        if current.entries[i] != entries[i] { return false }
+    }
+    true
+}
+
+// Without a peer vote only the first, empty follower can start accepted.
+priv fn first_follower(state: MemberImage, id: u8) -> bool {
+    state.accepted == 1 && state.promised.epoch == 1 && state.promised.leader != id && state.entries.is_empty()
+}
+
+// A promise preserves the accepted history. Only an election can
+// replace a tentative tail with the selected peer history.
+priv fn prepare_member(mut journal: Journal, owner: Owner, id: u8, mut blocks: Vec<Vec<u8>>,
+                       source: Option<Adoption>) -> MemberImage
+    needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let .Ok(next) = try member_image(blocks) else { fail Error.Invalid }
+    let current = member_image(journal.blocks()?, true)?
+    for event in journal.tail()? { current.apply(id, event)? }
+    if next.promised.epoch < current.promised.epoch ||
+        (next.promised.epoch == current.promised.epoch && next.promised != current.promised) ||
+        next.accepted < current.accepted { fail Error.Invalid }
+
+    let minimum = std.num.max(current.minimum, current.published ?? 0)
+    if current.pending { minimum = current.entries.len() }
+    if current.accepted != 0 && current.accepted == current.promised.epoch && id != current.promised.leader {
+        // A follower accepting the leader's entries is the second disk.
+        minimum = current.entries.len()
+    }
+    if next.accepted > current.accepted {
+        if next.accepted != next.promised.epoch { fail Error.Invalid }
+        if source is .Some(vote) {
+            if next.promised != current.promised { fail Error.Invalid }
+            let peer = vote.select_peer(owner.database, id, current)?
+            if next.entries != (if peer { vote.entries } else { current.entries }) { fail Error.Invalid }
+            if !covers(next.entries, current, minimum) { fail Error.Corrupt }
+        } else if current.promised.epoch != 0 || !first_follower(next, id) {
+            fail Error.Invalid
+        }
+    } else if next.accepted != next.promised.epoch {
+        if next.entries != current.entries { fail Error.Invalid }
+    } else {
+        if current.pending || current.published.is_some() ||
+            !covers(next.entries, current, current.entries.len()) { fail Error.Invalid }
+    }
+    if minimum != 0 {
+        let floor = Vec.with_capacity_u8(20)
+        floor.push_u64_le(std.u64.MAX)
+        floor.push_str("ZRF1")
+        floor.push_u64_le(minimum)
+        blocks.push(move floor)
+    }
+    journal.phase = .Some(phase(next, id))
+    next.minimum = minimum
+    move next
+}
+
+// The journal retains only the state needed to admit the next frame
+// after handing the recovered entries to the replica.
+@derive(Copy, Eq)
+priv enum MemberPhase { Inactive, Follower, Leader, Pending }
+
+priv fn phase(state: MemberImage, id: u8) -> MemberPhase {
+    if state.accepted == 0 || state.accepted != state.promised.epoch { return .Inactive }
+    if state.pending { return .Pending }
+    if id == state.promised.leader { .Leader } else { .Follower }
+}
+
+// An empty frame is a decision on a follower. A leader first records
+// uncertainty and must finish that decision before accepting more data.
+priv fn transition(current: MemberPhase, empty: bool) -> Option<MemberPhase> {
+    match current {
+        .Inactive => .None,
+        .Follower => .Some(.Follower),
+        .Leader => if empty { .Some(.Pending) } else { .Some(.Leader) },
+        .Pending => if empty { .Some(.Leader) } else { .None },
+    }
+}
+
+pub fn MemberImage.apply(mut state: MemberImage, id: u8, event: Vec<u8>) fails { Error } {
+    let next = transition(phase(state, id), event.is_empty()) ?? fail Error.Corrupt
+    state.pending = next == .Pending
+    if !event.is_empty() { state.entries.push(event.clone()) }
+    else if !state.pending { state.published = .Some(state.entries.len()) }
+}
+
+pub fn Journal.take_member(mut journal: Journal) -> MemberImage fails { Error } {
+    let state = std.mem.replace(mut journal.initial_member, .None) ?? fail Error.Invalid
+    move state
+}

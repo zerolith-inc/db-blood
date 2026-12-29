@@ -454,6 +454,8 @@ Inside an explicit transaction, the server reports changes at the end of the Que
 | Three nodes with S3-compatible storage | At least two of the three nodes persist the WAL, and the cluster reaches consensus and publishes the changes. | Acknowledged changes survive one node failure. Losing a majority stops writes and reads of the latest state. |
 
 - Each database has one leader that orders writes across all branches. A former leader cannot resume writes on its own when it rejoins.
+- The first selector fixes the member ID. [Creation and WAL sync crash tests](../pkg/replication/identity_tests.blood) require a partial bootstrap to fail closed. Only the original member may reopen a published replica. Rejected opens preserve the WAL and recovery position, even with the same database ID.
+- [Leader changes](quorum.md#handoff-on-disk) preserve the agreed prefix across promises and restarts, including entries synchronized on two members before publication. An empty voter cannot claim a later acceptance on its own. A rejoining member can replace its tentative suffix with the elected history.
 - The database first records committed changes in a write-ahead log (WAL) for recovery. Branches share sorted, read-only files and store only the child's changes separately. You can fork even when S3 transfers lag, as long as the required log is available.
 - A write may have succeeded even if you lost the response. Look up or retry a management operation with the same ID. The server also records final duplicate-name errors. Blindly retrying ordinary SQL may apply a change twice. For explicit transactions, you can look up the commit outcome using a tracking ID obtained before writing. If the evidence is lost, the outcome is unknown.
 - After disk loss, [external restore](archive-gc.md) stops at the reported position, even if complete WAL exists beyond it. If required data is missing, the restore fails without falling back to an earlier position.
@@ -478,6 +480,10 @@ See the [prerequisites for implementation](preflight.md) for each operation's ac
 
 For the local KV store, we generate operations with TLA+, run them in Blood and recheck the recorded order with TLC. We compare every recovered version against an independent full copy. We inject repeated faults with SimDisk and verify the binary search for versions in Lean. Shutdown and promotion tests on three PostgreSQL nodes validate the history checker. M7 separately requires the [quorum acceptance procedure](../.ael/quorum.k) on three Blood nodes, including network partitions and nodes rejoining.
 
+The [Blood handoff test](quorum.md#replaying-the-handoff-in-three-blood-processes) checks four WAL histories over local IPC. It covers isolation, restart after voting, rejoin, refusal of delayed decisions and fresh read fencing until uncertain publication is confirmed. Cross-host partitions remain open.
+
+[Direct SQL replication](quorum.md#sql-through-a-direct-majority) exercises the Blood engine with two independently persisted voting members at a time in one process. It checks DDL, rollback, fork isolation, recovery of an agreed child transaction, rejection of invalid journal events before replication during election and refusal of fresh reads and commits after losing a peer. [SQL over local IPC](quorum.md#sql-across-three-local-wal-processes) runs the same executor with a separate voter. It checks command completion against durable publication, unknown outcomes, fresh admission after isolation, and the two branch histories after promotion and restart. [TCP WAL voters](quorum.md#wal-voters-over-tcp) run as `zerolith member` on trusted private addresses with separate durable directories. The SQL executor can promote a new pair, recover after process loss and fence a superseded leader without a shared filesystem. The TCP schedules check recovered publication before election traffic and distinguish a delayed request from completion of an already authorized exchange after leader death. The [replicated SQL server](quorum.md#replicated-sql-server) accepts `psql` on an elected leader. The process test checks refusal on the isolated and superseded leader and reads back committed rows after promotion and two restarts. Replicated checkpoints and S3 integration remain open for `ha_s3`.
+
 The [default executable](../main.blood) checks the value of one key as seen from a forked child. A separate [KV test executable](../kvcheck.blood) exercises real persistence and recovery. The [local KV tests](local-kv.md) verify that the storage destination stays fixed even if the parent directory is swapped, the store rejects WAL shared through hard links and committed history survives another crash immediately after recovery. You can build and test the default package without Cargo. Independent Rust comparisons run in a dedicated environment. See [verification methods and coverage](verification-tools.md) for the guarantees each test provides. A test cannot count as passing until the relevant implementation exists and the test has run.
 
 ## Standalone storage identity
@@ -492,6 +498,11 @@ head and complete WAL. It rechecks both generations and the selected manifest
 before publication and cleanup. A mismatch stops the switch and leaves the
 previous WAL available for repair. Recovery rechecks the selected generation
 before removing old files.
+Each journal frame must contain one put at the empty key. A member also
+checks the checkpoint, accepted ballot and publication markers against
+the complete WAL before replay, repair or collection. A failed decision
+read after publication leaves the outcome unknown and fresh reads blocked
+until the leader confirms publication.
 The CLI journal scopes its ZCJ2 key by database, principal and request ID.
 Each record starts with ZCR2 and four reserved zero bytes, followed by the
 key and numeric target ID. This keeps all target IDs distinct from the type

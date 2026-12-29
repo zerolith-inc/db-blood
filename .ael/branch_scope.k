@@ -84,6 +84,7 @@ impl.Bind(ref.invariant("protected_scope")) {
     verified_by = [
         impl.file("pkg/branches/directory_tests.blood", purpose = "Reject impossible occupancy and missing managed pins on encode and restore. Keep one directory event per version across raw and managed edits. Reject expired conflicts and raw sources unavailable at publication. Check nested Missing against recorded names and scope after collection."),
         impl.file("pkg/branches/comparison_reader_tests.blood", purpose = "Reject substitution of any reader in an active comparison without releasing the original pins."),
+        impl.file("pkg/branches/retained_graph_tests.blood", purpose = "Reject shared forks of private cuts, stale selectors, write IDs used as branches and protection changes inconsistent with TTL or retirement. Bind recovered names and terminal decisions to the evidence at each version."),
         impl.file("formal/BranchScope.lean", purpose = "Prove scoped lookup, immutable target checks and same-scope approval laws."),
         impl.file("formal/branch_scope.py", purpose = "Compare scoped observations and portable logical images in a bounded reference model with targeted faults.")
     ]
@@ -96,10 +97,13 @@ impl.Bind(ref.flow("protected_branch_cases")) {
         impl.file("formal/BranchProtection.tla", purpose = "Interleave protection, TTL, deadline crossing and retirement on one work identity."),
         impl.file("formal/BranchProtection.cfg", purpose = "Require every protected state to be live without a TTL."),
         impl.file("pkg/control/protection_tests.blood", purpose = "Exercise already authorized management on a local store, including separate parent and source IDs, protection, scope checks, name reuse, WAL and checkpoint replay."),
+        impl.file("pkg/branches/snapshot_scope_tests.blood", purpose = "Restore the last retired customer branch from its pin without transferring scope to main or another customer, including WAL and checkpoint recovery."),
         impl.file("pkg/executor/protected_write_tests.blood", purpose = "Check protected writes, independent template state and recovery of work attribution and spend."),
         impl.file("formal/branch_scope.py", purpose = "Check the two-customer, same-name reference cases and negative controls."),
         impl.file("formal/negative/storage_format.py", purpose = "Start two standalone servers and refuse legacy, mixed and foreign inputs without repair or collection."),
         impl.file("formal/vectors/legacy_stores.json", purpose = "Retain two acknowledged pre-release stores with different tenant IDs and the same database ID."),
+        impl.file("pkg/replication/format_tests.blood", purpose = "Refuse foreign and obsolete replica metadata and votes before accepting a ballot."),
+        impl.file("pkg/replication/vote_format_tests.blood", purpose = "Require strict standalone vote, request and decision schemas, including the nested leader vote."),
         impl.file("formal/ProtectedAdmission.tla", purpose = "Interleave grants to two protected branches, spare work, recovery and cancellation."),
         impl.file("formal/ProtectedAdmission.cfg", purpose = "Select the finite admission model and its checks."),
         impl.file("formal/negative/rules.py", purpose = "Reject session-biased service and blocked recovery or cancellation.")

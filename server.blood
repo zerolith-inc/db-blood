@@ -9,7 +9,7 @@ priv enum Watch { Read, Write, Paused }
 priv enum QueryState { Idle, Waiting, Complete }
 
 @derive(Copy)
-priv enum StartupFailure { Busy, InvalidStore }
+priv enum StartupFailure { Busy, InvalidStore, NoMajority }
 
 priv struct Client {
     watch: Watch = .Read, notified: bool = false,
@@ -346,7 +346,17 @@ priv fn release_standby(mut standby: i32) needs { std.sys.Fs } {
     }
 }
 
-priv fn serve(path: str, port: u16, file: str)
+priv fn end_session(mut c: Client, mut engine: transactions.Engine, code: str, message: str) fails { pgwire.Error } {
+    // Preserve earlier Simple Query results without a ReadyForQuery or
+    // a completion for the statement that lost authority.
+    let results = c.session.take_completed()
+    let bytes = c.login.encode(.{ results, state: .Idle, waiting: true })?
+    c.output.push_bytes(bytes)
+    refuse(mut c, code, message)?
+    c.session.disconnect(mut engine) ?? ()
+}
+
+priv fn serve(path: str, port: u16, file: str, leader: Option<Leader>)
     needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Random,
         commit.Events, parser.PgQuery, executor.Pglz }
     fails { std.sys.IoError, std.os.Errno, commit.Error, branches.Error, pgwire.Error, pgwire.AdmissionError, std.Malformed, StartupFailure } {
@@ -356,6 +366,18 @@ priv fn serve(path: str, port: u16, file: str)
         if std.sys.Fs.stat_fd(secret)?.mode & 0o077 != 0 { fail pgwire.AdmissionError.Configuration }
         let raw = std.sys.Fs.read_regular_bounded_fd(secret, 4096)?
         pgwire.Verifier.parse(std.text.from_utf8_slice(raw.view_of())?)?
+    }
+    if leader is .Some(config) {
+        let member = config.member
+        let node = replication.Replica.open(path, member.mode, member.database, member.id)?
+        let db = try { branches.Database.remote(move node, config.peer, config.epoch)? } catch {
+            commit.Error.Unavailable => fail StartupFailure.NoMajority,
+            _ => ?,
+        }
+        let engine = transactions.Engine.new(move db)
+        defer transactions.Engine.close(move engine)
+        listen(mut engine, port, verifier, true)?
+        return
     }
     try { std.sys.Fs.create_dir_mode(path, 0o700)? } catch {
         std.sys.IoError { kind: .Exists, .. } => {
@@ -369,6 +391,14 @@ priv fn serve(path: str, port: u16, file: str)
         _ => ?,
     }
     defer host.Local.close(move local)
+    listen(mut local.engine, port, verifier, false)?
+}
+
+// Both profiles own a recovered engine before binding the SQL socket.
+priv fn listen(mut engine: transactions.Engine, port: u16, verifier: pgwire.Verifier, replicated: bool)
+    needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Random,
+        commit.Events, parser.PgQuery, executor.Pglz }
+    fails { std.sys.IoError, branches.Error, pgwire.Error } {
     let address = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(2130706433), port)
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer std.sys.Signals.close(move signals) ?? ()
@@ -409,7 +439,7 @@ priv fn serve(path: str, port: u16, file: str)
             deferred = false
             let incoming = poll_clients(mut poll, mut events, mut clients, timeout)?
             timeout = 0
-            service_reserved(mut slot, incoming && budget > 0, verifier, mut clients, mut local.engine, mut poll)?
+            service_reserved(mut slot, incoming && budget > 0, verifier, mut clients, mut engine, mut poll)?
             if incoming && budget > 0 {
                 if accept_one(listener, mut poll, mut clients, mut slot, pid)? {
                     pid += 1
@@ -426,7 +456,7 @@ priv fn serve(path: str, port: u16, file: str)
                 deferred = true
             }
             let before = clients.len()
-            service_clients(mut clients, verifier, deferred, mut local.engine, mut poll)?
+            service_clients(mut clients, verifier, deferred, mut engine, mut poll)?
             // Closing a holder may free both the row and a descriptor.
             // Retry within the same intake budget before resuming the waiter.
             if !deferred || clients.len() == before { break }
@@ -458,15 +488,11 @@ priv fn serve(path: str, port: u16, file: str)
             if clients[j].closing || !clients[j].login.ready() || clients[j].output.len() != 0 ||
                 (!(clients[j].query is .Waiting) && clients[j].input.len() == 0) { continue }
             if deferred && needs_admission(clients[j]) { continue }
-            try { dispatch(mut clients[j], mut local.engine)? } catch {
-                commit.Error.Unknown | branches.Error.Unavailable => fail branches.Error.Unavailable,
-                branches.Error.Invalid => {
-                    let results = clients[j].session.take_completed()
-                    let bytes = clients[j].login.encode(.{ results, state: .Idle, waiting: true })?
-                    clients[j].output.push_bytes(bytes)
-                    refuse(mut clients[j], "57P01", "branch no longer available")?
-                    clients[j].session.disconnect(mut local.engine) ?? ()
-                },
+            try { dispatch(mut clients[j], mut engine)? } catch {
+                commit.Error.Unknown | branches.Error.Unavailable if !replicated => fail branches.Error.Unavailable,
+                commit.Error.Unknown => end_session(mut clients[j], mut engine, "08007", "transaction outcome unknown")?,
+                branches.Error.Unavailable => end_session(mut clients[j], mut engine, "57P03", "WAL majority unavailable")?,
+                branches.Error.Invalid => end_session(mut clients[j], mut engine, "57P01", "branch no longer available")?,
                 _ => {
                     clients[j].closing = true
                     clients[j].output.clear()
@@ -477,6 +503,6 @@ priv fn serve(path: str, port: u16, file: str)
             break
         }
     }
-    if slot is .Some(r) { close_client(mut r.client, mut local.engine, mut poll) }
-    for i in 0..clients.len() { close_client(mut clients[i], mut local.engine, mut poll) }
+    if slot is .Some(r) { close_client(mut r.client, mut engine, mut poll) }
+    for i in 0..clients.len() { close_client(mut clients[i], mut engine, mut poll) }
 }

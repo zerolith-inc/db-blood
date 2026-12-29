@@ -57,7 +57,7 @@ python3 -I wake.py
 python3 -I register.py
 
 # Keep TLC state, crash traces and generated modules out of the checkout.
-for model in BranchProtection ProtectedAdmission Visibility Transaction AllocationOrder CounterRead SavepointWaiters SavepointScopes Retention Extended Returning SimpleWait Portals NamedBindings PortalView PortalError Rebind ForkOrder RecoveryOrder MemberStart Quorum Handoff PeerDecision Admission Review Budget WorkReservation Outcome ForkRecovery AuthorityRetry RequestRecovery DropIndexOwner BranchExpiry ExpiryFloor HistoryClock BatchExpiry CommandReplay; do
+for model in BranchProtection ProtectedAdmission Visibility Transaction AllocationOrder CounterRead SavepointWaiters SavepointScopes Retention Extended Returning SimpleWait Portals NamedBindings PortalView PortalError Rebind ForkOrder RecoveryOrder MemberStart Quorum Handoff PeerDecision TcpDecision Admission Review Budget WorkReservation Outcome ForkRecovery AuthorityRetry RequestRecovery DropIndexOwner BranchExpiry ExpiryFloor HistoryClock BatchExpiry CommandReplay; do
     cp "$model.tla" "$model.cfg" "$work"
     (
         cd "$work"
@@ -65,6 +65,14 @@ for model in BranchProtection ProtectedAdmission Visibility Transaction Allocati
         grep -Fxq 'Model checking completed. No error has been found.' "$model.log"
         echo "TLC checked $model"
     )
+done
+
+for witness in '"TCP echo after death"' '"TCP delayed publication"' '"TCP closed exchange"' \
+    '<<"TCP success", "fresh">>' '<<"TCP success", "publish">>'; do
+    grep -Fxq "$witness" "$work/TcpDecision.log" || {
+        echo "Missing TCP decision witness: $witness" >&2
+        exit 1
+    }
 done
 
 grep -Fxq '"failed inner scope with outer local setting"' "$work/SavepointScopes.log"

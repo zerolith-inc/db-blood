@@ -1,0 +1,236 @@
+namespace replication
+
+priv fn genesis_block(id: u8, db: u8) -> Vec<u8> {
+    let block: Vec<u8> = []
+    block.push_u64_le(0)
+    block.push_str("ZRP3")
+    block.push_bytes([id, 0])
+    block.push_u64_le(0)
+    block.push_u64_le(0)
+    block.push_bytes([db; 16])
+    block
+}
+
+@tag("live")
+test "member recovery checks stale metadata before repairing the WAL or collecting runs" {
+    provide { std.sys.Host, commit.Silent } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.path()
+        let three = member(path, .Create, 3)?
+        Replica.close(move three)
+        let stale = tmp.join("run2-2-0")?
+        let meta = genesis_block(3, 2)
+        assert std.sys.Fs.read(tmp.join("run2-1-0")?)? == meta
+        std.sys.Fs.write(stale, [0u8; 46].to_vec())?
+        let clean = member(path, .Recover, 3)?
+        Replica.close(move clean)
+        assert !std.sys.Fs.exists(stale)?
+        for size in 0..47 {
+            std.sys.Fs.write(stale, meta.slice(0, size))?
+            let reopened = member(path, .Recover, 3)?
+            Replica.close(move reopened)
+            assert !std.sys.Fs.exists(stale)?
+        }
+        let selector = std.sys.Fs.read(tmp.join("current.v3")?)?
+        let wal = tmp.join("log2-1/wal.v2")?
+        std.sys.Fs.write(wal, [90, 87])?
+        let foreign = genesis_block(1, 2)
+        let other_db = genesis_block(3, 4)
+        let legacy = meta.clone()
+        legacy[11] = 50
+        for block in [foreign.clone(), other_db.clone(), foreign.slice(0, 13), other_db.slice(0, 31), legacy] {
+            std.sys.Fs.write(stale, block)?
+            let rejected = try {
+                let reopened = member(path, .Recover, 3)?
+                Replica.close(move reopened)
+                false
+            } catch { commit.Error.Corrupt => true, _ => ? }
+            assert rejected
+            assert std.sys.Fs.read(stale)? == block
+            assert std.sys.Fs.read(wal)? == [90, 87]
+            assert std.sys.Fs.read(tmp.join("current.v3")?)? == selector
+        }
+    }
+}
+
+@tag("live")
+test "member rotation cannot install another identity" {
+    provide { std.sys.Host, commit.Silent } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.path()
+        let db: types.DatabaseId = .{ bytes: [2; 16] }
+        let journal = commit.Journal.open_member(path, .Create, db, 3, [genesis_block(3, 2)])?
+        defer commit.Journal.close(move journal)
+        let before = std.sys.Fs.read(tmp.join("current.v3")?)?
+        for block in [genesis_block(1, 2), genesis_block(3, 4), [0, 0, 0, 0, 0, 0, 0, 0]] {
+            let refused = try { journal.rotate([block.clone()])?; false } catch { commit.Error.Invalid => true, _ => ? }
+            assert refused
+            assert std.sys.Fs.read(tmp.join("current.v3")?)? == before
+            assert std.sys.Fs.list(path)?.len() == 3
+        }
+        journal.rotate([genesis_block(3, 2)])?
+    }
+}
+
+@tag("live")
+test "member append verifies both installed and stale metadata before writing" {
+    provide { std.sys.Host, commit.Silent } {
+        for name in ["run2-1-0", "run2-2-0"] {
+            let tmp = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let db: types.DatabaseId = .{ bytes: [2; 16] }
+            let meta = genesis_block(3, 2)
+            meta[13] = 1
+            meta[14] = 1
+            meta[22] = 1
+            let journal = commit.Journal.open_member(tmp.path(), .Create, db, 3, [meta])?
+            defer commit.Journal.close(move journal)
+            let before = std.sys.Fs.read(tmp.join("log2-1/head.v2")?)?
+            let block = genesis_block(1, 2)
+            std.sys.Fs.write(tmp.join(name)?, block)?
+            let refused = try { journal.append([7])?; false } catch { commit.Error.Corrupt => true, _ => ? }
+            assert refused
+            assert std.sys.Fs.read(tmp.join("log2-1/wal.v2")?)?.is_empty()
+            assert std.sys.Fs.read(tmp.join("log2-1/head.v2")?)? == before
+            assert std.sys.Fs.read(tmp.join(name)?)? == block
+        }
+    }
+}
+
+@tag("live")
+test "a published event that resembles a CLI record survives election and restart" {
+    provide { std.sys.Host, commit.Silent } {
+        let a = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move a)
+        let b = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move b)
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_u64_le(1)
+        bytes.push_str("ZCJ2")
+        bytes.push_bytes([0; 56])
+        let crc = std.hash.crc32c(bytes.view_of())
+        bytes.push_u32_le(crc)
+        let event = bytes.view_of()[8..72].to_vec()
+        {
+            let one = member(a.path(), .Create, 1)?
+            defer Replica.close(move one)
+            let three = member(b.path(), .Create, 3)?
+            defer Replica.close(move three)
+            start_pair(mut one, mut three)?
+            one.propose(1, event)?
+            three.follow(one)?
+            assert one.publish(mut three)? == 1
+            assert one.fresh(three)? == [event.clone()]
+            assert (try three.promise(2, 3)) is .Ok(_)
+            one.promise(2, 3)?
+            three.recover(mut one)?
+            assert three.publish(mut one)? == 1
+        }
+        let one = member(a.path(), .Recover, 1)?
+        defer Replica.close(move one)
+        let three = member(b.path(), .Recover, 3)?
+        defer Replica.close(move three)
+        assert three.fresh(one)? == [event]
+    }
+}
+
+// Seal the test image independently of Journal.rotate. Exercise the
+// matching control and the malformed inputs through the same encoder.
+priv fn write_member_fixture(path: str, database: types.DatabaseId, block: Vec<u8>,
+                             generation: u64 = 1, event: Option<Vec<u8>> = .None)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let manifest: Vec<u8> = []
+    manifest.push_str("ZJM3")
+    manifest.push_bytes(database.bytes)
+    manifest.push_u64_le(generation)
+    manifest.push_u64_le(if event.is_some() { 2 } else { 1 })
+    manifest.push_bytes(std.crypto.sha256(block.view_of()))
+    let blocks: Vec<Vec<u8>> = [block.clone()]
+    if event is .Some(row) { blocks.push(row.clone()) }
+    for b in blocks {
+        let id = std.bytes.load_u64_le(b.view_of(), 0)
+        manifest.push_u64_le(generation)
+        manifest.push_u64_le(id)
+        manifest.push_u64_le(b.len())
+        manifest.push_u32_le(std.hash.crc32c(b.view_of()))
+        std.sys.Fs.write("$path/run2-$generation-$id", b)?
+    }
+    let checksum = std.hash.crc32c(manifest.view_of())
+    manifest.push_u32_le(checksum)
+    let head: Vec<u8> = []
+    head.push_str("ZHD2")
+    head.push_bytes(database.bytes)
+    head.push_u64_le(generation)
+    head.push_u32_le(checksum)
+    head.push_bytes([0; 24])
+    let crc = std.hash.crc32c(head.view_of())
+    head.push_u32_le(crc)
+    std.sys.Fs.create_dir("$path/log2-$generation")?
+    std.sys.Fs.write("$path/log2-$generation/wal.v2", [])?
+    std.sys.Fs.write("$path/log2-$generation/head.v2", head)?
+    std.sys.Fs.write("$path/current.v3", manifest)?
+}
+
+// Inject a synchronized journal suffix without asking a member to
+// acknowledge an event that would be invalid for its current ballot.
+priv fn sync_suffix(dir: str, database: types.DatabaseId, value: u8)
+    needs { std.sys.Fs, std.r#test.Asserts } fails { std.sys.IoError, commit.Error } {
+    let head = std.sys.Fs.read("$dir/head.v2")?
+    let branch = types.BranchId { bytes: [0; 16] }
+    for i in 0..16 { branch.bytes[i] = head[20 + i] }
+    let version = std.bytes.load_u64_le(head.view_of(), 36) + 1
+    let .Ok(frame) = try wal.encode(.{ database, branch, version: .{ value: version } },
+        std.bytes.load_u32_le(head.view_of(), 52), [.{ key: [], value: .Some([value]) }]) else { fail commit.Error.Invalid }
+    let file = std.sys.Fs.open("$dir/wal.v2", .ReadWriteNoFollow)?
+    defer std.sys.Fs.close_quiet(move file)
+    let end = std.bytes.load_u64_le(head.view_of(), 44)
+    assert std.sys.Fs.size(file)? == end
+    assert std.sys.Fs.write_at(file, end, frame)? == frame.len()
+    std.sys.Fs.sync(file, .Stable)?
+}
+
+@tag("live")
+test "a matching independently encoded member fixture opens" {
+    provide { std.sys.Host, commit.Silent } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        write_member_fixture(tmp.path(), .{ bytes: [2; 16] }, genesis_block(3, 2))?
+        let node = member(tmp.path(), .Recover, 3)?
+        defer Replica.close(move node)
+        assert node.vote("")?.id == 3
+    }
+}
+
+@tag("live")
+test "a local journal cannot stage or sweep member metadata" {
+    provide { std.sys.Host, commit.Silent } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.path()
+        let db: types.DatabaseId = .{ bytes: [2; 16] }
+        let block = genesis_block(1, 2)
+        let old = block.clone()
+        old[11] = 49
+        {
+            let local = commit.Journal.open(path, .Create, db)?
+            defer commit.Journal.close(move local)
+            let before = std.sys.Fs.read(tmp.join("current.v3")?)?
+            for meta in [block.clone(), genesis_block(3, 4), old] {
+                let refused = try { local.rotate([meta.clone()])?; false } catch { commit.Error.Invalid => true, _ => ? }
+                assert refused
+                assert std.sys.Fs.read(tmp.join("current.v3")?)? == before
+                assert std.sys.Fs.list(path)?.len() == 2
+            }
+        }
+        let stale = tmp.join("run2-1-0")?
+        std.sys.Fs.write(stale, block)?
+        let rejected = try {
+            let local = commit.Journal.open(path, .Recover, db)?
+            commit.Journal.close(move local)
+            false
+        } catch { commit.Error.Corrupt => true, _ => ? }
+        assert rejected && std.sys.Fs.read(stale)? == block
+    }
+}

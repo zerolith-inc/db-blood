@@ -1,0 +1,120 @@
+namespace branches
+
+// A direct majority owns both exclusive member locks for its lifetime.
+// There is no local copy of a replicated catalog or independent replay log.
+pub linear enum Journal {
+    Local(commit.Journal)
+    Pair(replication.Replica, replication.Replica, u64)
+    Remote(replication.Replica, replication.Peer, u64)
+    Isolated(replication.Replica)
+}
+
+pub fn Journal.close(move journal: Journal) needs { std.sys.Fs } {
+    match move journal {
+        .Local(log) => commit.Journal.close(move log),
+        .Pair(leader, peer, _) => {
+            replication.Replica.close(move peer)
+            replication.Replica.close(move leader)
+        },
+        .Remote(leader, _, _) | .Isolated(leader) => replication.Replica.close(move leader),
+    }
+}
+
+pub fn Database.replicated(move leader: replication.Replica, move peer: replication.Replica, epoch: u64)
+    -> Database needs { std.sys.Fs, commit.Events } fails { commit.Error, Error } {
+    let (catalog, observed) = try {
+        let candidate = leader.vote("")?
+        let voter = peer.vote("")?
+        if candidate.database != voter.database || candidate.id == voter.id { fail commit.Error.Invalid }
+        leader.promise(epoch, candidate.id)?
+        peer.promise(epoch, candidate.id)?
+        let state = leader.adopt_checked(peer.vote("")?) { entries => replay([], entries)? }?
+        peer.follow(leader)?
+        let _ = leader.publish(mut peer)?
+        move state
+    } catch {
+        err => {
+            replication.Replica.close(move peer)
+            replication.Replica.close(move leader)
+            fail err
+        },
+    }
+    let database = leader.database_id()
+    restored(database, .Pair(move leader, move peer, epoch), move catalog, observed)
+}
+
+// Only the leader is local. Replay the selected history while it is still
+// tentative, including the incumbent tail on a same-epoch restart.
+pub fn Database.remote(move leader: replication.Replica, peer: replication.Peer, epoch: u64)
+    -> Database needs { std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error, Error } {
+    errdefer replication.Replica.close(move leader)
+    let promise = leader.promise_remote(peer, epoch)?
+    let (catalog, observed) = leader.adopt_checked(promise) { entries => replay([], entries)? }?
+    let vote = peer.follow(leader)?
+    let _ = leader.publish_remote(peer, vote)?
+    let database = leader.database_id()
+    restored(database, .Remote(move leader, peer, epoch), move catalog, observed)
+}
+
+// Release the voter for another election. Sessions on this instance may
+// clean up, but must never resume from their cached branch heads.
+pub fn Database.disconnect_peer(mut db: Database) needs { std.sys.Fs } fails { Error } {
+    isolate(mut db.journal)?
+    db.ready = false
+}
+
+priv fn isolate(mut journal: Journal) needs { std.sys.Fs } fails { Error } {
+    match move journal {
+        .Pair(leader, peer, _) => {
+            journal = .Isolated(move leader)
+            replication.Replica.close(move peer)
+        },
+        other => { journal = move other; fail .Invalid },
+    }
+}
+
+pub fn Journal.append(mut journal: Journal, data: Vec<u8>)
+    needs { std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error } {
+    match move journal {
+        .Local(log) => {
+            defer { journal = .Local(move log) }
+            log.append(data)?
+        },
+        .Pair(leader, peer, epoch) => {
+            defer { journal = .Pair(move leader, move peer, epoch) }
+            leader.propose(epoch, data)?
+            // Even the first copy can be selected by the next election.
+            // After proposing, a failure is never a definitive rejection.
+            try {
+                peer.follow(leader)?
+                commit.Events.reached("quorum_agreed")?
+                let _ = leader.publish(mut peer)?
+                commit.Events.reached("quorum_published")?
+            } catch { _ => fail commit.Error.Unknown }
+        },
+        .Remote(leader, peer, epoch) => {
+            defer { journal = .Remote(move leader, peer, epoch) }
+            leader.propose(epoch, data)?
+            try {
+                let vote = peer.follow(leader)?
+                let _ = leader.publish_remote(peer, vote)?
+                commit.Events.reached("quorum_published")?
+            } catch { _ => fail commit.Error.Unknown }
+        },
+        .Isolated(leader) => {
+            journal = .Isolated(move leader)
+            fail commit.Error.Unavailable
+        },
+    }
+}
+
+pub fn Journal.rotate(mut journal: Journal, blocks: Vec<Vec<u8>>)
+    needs { std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error } {
+    match move journal {
+        .Local(log) => {
+            defer { journal = .Local(move log) }
+            log.rotate(blocks)?
+        },
+        other => { journal = move other; fail commit.Error.Invalid },
+    }
+}

@@ -46,10 +46,18 @@ ael.Operation(ref.component("commit"), "failover") {
 
 impl.Bind(ref.invariant("quorum_authority")) {
     verified_by = [
+        impl.file("formal/quorum_tcp.py", purpose = "Require psql to receive no successful result on the isolated or superseded SQL leader."),
+        impl.file("formal/quorum_rejections.py", purpose = "Refuse foreign, obsolete and duplicate voters before promising and keep both existing majorities readable."),
+        impl.file("quorumcheck.blood", purpose = "Use retained access for a fresh lookup before any other admission and contrast it with the original immutable reader. Exercise row lock retries."),
+        impl.file("formal/quorum_sql.py", purpose = "Isolate the old leader before a direct live read, head, conflict lookup or wait retry. Deny fresh SQL and a staged COMMIT while the peer is unreachable after another pair has published a new value."),
+        impl.file("replicated_sql_tests.blood", purpose = "Reject a staged commit and fresh SQL on the isolated leader after promotion and refuse reads on loss of the new peer."),
+        impl.file("formal/TcpDecision.tla", purpose = "Freeze only the exact result authorized while the TCP voter holds its ballot and the leader is waiting."),
+        impl.file("formal/quorum_tcp.py", purpose = "Distinguish an in-flight authorization from delayed requests and challenges across elections."),
         impl.file("formal/PeerDecision.tla", purpose = "Fence a decision when the waiting member disappears even if its peer has not observed a newer epoch."),
+        impl.file("formal/quorum_process.py", purpose = "Reject delayed requests on a lone member and fence old fresh reads across loss, restart and pair change."),
         impl.file("formal/Quorum.tla", purpose = "Allow only a leader with a current majority to respond.")
     ]
-    unverified = [impl.Gap { reason = "Test three independent WAL replicas under partition, crash, election, delayed old-leader traffic and rejoin. The current simulator has a single log." }]
+    unverified = [impl.Gap { reason = "Extend the local three-process authority test to independent hosts with real network partitions, crashes and delayed old-leader traffic." }]
 }
 
 ael.Assumption("surviving_log") {
@@ -111,12 +119,16 @@ ael.Operation(ref.component("commit"), "recover") {
 impl.Bind(ref.component("commit")) {
     owns = [
         impl.glob("verification/rust/crates/verification/tests/commit.rs"),
-        impl.glob("pkg/commit/**")
+        impl.glob("pkg/commit/**"),
+        impl.glob("pkg/replication/**")
     ]
 }
 
 impl.Bind(ref.invariant("durable_before_ack")) {
     verified_by = [
+        impl.file("formal/quorum_rejections.py", purpose = "Require only BEGIN and UPDATE before an unknown COMMIT and all three completions after successful publication."),
+        impl.file("formal/quorum_sql.py", purpose = "Check the deciding voter's synced publication before returning COMMIT, require unknown with no completion for either publication cut and check the recovered boundary before promotion."),
+        impl.file("replicated_sql_tests.blood", purpose = "Withhold explicit COMMIT and implicit INSERT completion across a cut after majority sync and check the durable histories."),
         impl.file("formal/RecoveryOrder.tla", purpose = "Recover every acknowledged update."),
         impl.symbol("simulate_commit_faults", file = "verification/rust/crates/verification/tests/commit.rs"),
         impl.symbol("reject_invalid_recovery", file = "verification/rust/crates/verification/tests/commit.rs")

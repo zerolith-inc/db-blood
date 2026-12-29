@@ -202,7 +202,7 @@ def outcomes(output, label, names):
 
 def reference_counts(output):
     # Drop-in counterexamples may share an invariant, so check their multiplicity too.
-    for label, n in [("TLC rejected ", 185), ("TLC rejected BranchProtection through Exclusive", 3),
+    for label, n in [("TLC rejected ", 194), ("TLC rejected BranchProtection through Exclusive", 3),
                      ("TLC rejected WorkReservation through Conservation", 2), ("TLC rejected MemberStart through MemberOnly", 1), ("TLC rejected PeerDecision through ", 6),
                      ("TLC rejected PeerDecision through NoLateDecision", 2), ("TLC rejected PeerDecision through NoRollback", 2), ("TLC rejected Handoff through ", 9),
                      ("TLC rejected Handoff through DistinctVotes", 2), ("TLC rejected Handoff through NoAuthority", 2),
@@ -219,6 +219,11 @@ def reference_counts(output):
                      ("Rejected ", 16)]:
         hits = sum(line.startswith(label) for line in output.splitlines())
         require(hits >= n, f"{label} only {hits}/{n} results")
+    tcp = [line.removeprefix("TLC rejected TcpDecision through ") for line in output.splitlines()
+           if line.startswith("TLC rejected TcpDecision through ")]
+    require(tcp == ["NoLateDecision", "NoLateDecision", "BoundRequest", "SameExchange",
+                    "PublishedBeforeReply", "ExactReply", "ReadFence", "DurableSuccess", "DurableSuccess"],
+            f"unexpected TcpDecision counterexamples: {tcp}")
     outcomes(output, "TLC rejected PeerDecision through ", "NoLateDecision PublishedBeforeReply NoRollback Recovered")
     outcomes(output, "TLC rejected Handoff through ",
              "DistinctVotes DurableFence RejectOld NoAuthority SentOnly Recovered Complete")
@@ -261,6 +266,44 @@ def reference_counts(output):
     counts = [int(n) for n in re.findall(r"^Ran (\d+) tests in ", output, re.M)]
     require(len(counts) >= 5 and all(n >= floor for n, floor in zip(counts[:5], [27, 5, 47, 20, 7]))
             and output.splitlines().count("OK") >= 5, f"incomplete PostgreSQL schedules: {counts}")
+
+
+def tcp_witnesses(output):
+    cases = ["handoff", "delayed", "lost-reply", "acknowledged", "delayed-request",
+             "lost-echo", "delayed-echo", "closed-exchange", "psql"]
+    summary = "TCP WAL: " + ", ".join(cases) + "."
+    require(output.splitlines().count(summary) == 1, "missing or duplicate TCP schedules")
+    runs = json.loads(REPORT.with_name("quorum-tcp.json").read_text())
+    require(list(runs) == cases and not REPORT.with_name("quorum-tcp-failure.json").exists(),
+            "missing or failed TCP schedules")
+    for case, events in runs.items():
+        require(any(e.get("request") == "inspect" and e.get("response") for e in events),
+                f"{case}: missing TCP member history")
+        voter = [e for e in events if e.get("recovered") == 3]
+        require(voter and any("cut" in e for e in events), f"{case}: missing TCP cut or recovery")
+        if case in ("handoff", "delayed"):
+            continue
+        if case == "psql":
+            before, after = voter
+            require(before["published"] == before["entries"] and
+                    after["published"] == after["entries"] == before["entries"] + 1,
+                    "missing psql publication before or after promotion")
+            starts = [(e["leader"], e["epoch"], e["peer"], e["ready"]) for e in events if "leader" in e]
+            require(starts == [(1, 1, 3, True), (2, 2, 3, True), (2, 2, 3, False),
+                               (2, 2, 3, True), (2, 3, 1, True)], "wrong psql election or restart")
+            clients = [e for e in events if "psql" in e]
+            require([e["status"] for e in clients] == [0, 0, 0, 0, 2, 2, 0, 0, 0, 2, 2, 0, 0] and
+                    all(e["member"] == 1 and not e["rows"] and e["error"].startswith("FATAL:  57P03")
+                        for e in clients if e["status"] == 2) and
+                    all(e["member"] == 2 and e["rows"] == "1|second\n2|keep\n" for e in clients[-2:]),
+                    "missing psql refusal or incorrect recovery")
+            continue
+        before, after = voter
+        full = case in ("lost-reply", "acknowledged", "delayed-echo")
+        require(after["entries"] == before["published"] + 1 and
+                after["published"] == before["published"] + int(full),
+                f"{case}: wrong recovered TCP publication")
+    return summary
 
 
 def protocol_witnesses(output):
@@ -311,6 +354,11 @@ def witnesses(stage, report, output):
             "Blood vm:", "Blood native:", "Blood bytes:", "Blood KV: 14 process kills", "Logical meter v1: 9 byte vectors",
             "KVTrace: 196 TLC schedules, two reopens each, 6 invalid traces rejected.",
             "M5 local SQL: 7 process kills, repeated heap/index and schema checks, short write discarded, stale checkpoint rejected",
+            "Handoff: 4 Blood histories, 3 independent WALs, 4 SIGKILLs, AC and ABC.",
+            "Handoff: rejected duplicate vote success and retained the failing exchange.",
+            "Handoff: multi-read votes published through restart and election.",
+            "Peer decisions: 4 delivery windows, 4 lost publications, 4 orphan requests.",
+            "Handoff: split reply, unanswered EOF, silent and partial reply timeouts checked.",
             "M6 Query boundary: PostgreSQL 18.7 and both local connection orders checked.",
             "M6 commit clock: direct and resumed INSERT times checked after restart.",
             "M6 WAL reserve: commit after lower descriptor limit during cancellation recovered in both orders.",
@@ -344,6 +392,8 @@ def witnesses(stage, report, output):
             "direct_sql.jsonl: matched 73 simple Query messages, 58 scans and 17 negative controls on PostgreSQL 18.7.",
             "Matched 2 queries on 2 actual access paths at 7 visibility boundaries.",
         ]
+        required.append(tcp_witnesses(output))
+        required.append("TCP WAL: stalled member startup rejected with partial line, prior exchanges and WAL retained.")
         required.extend(protocol_witnesses(output))
     elif stage == "stress":
         required = ["Blood " + mode + ":" for mode in ("guard", "asan", "tsan", "ubsan", "fuzz")]

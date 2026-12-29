@@ -28,7 +28,7 @@ ael.Component("host") {
 }
 
 impl.Bind(ref.component("host")) {
-    owns = [impl.glob("pkg/host/**"), impl.glob("server.blood"), impl.glob("pkg/runtime/s3.c")]
+    owns = [impl.glob("pkg/host/**"), impl.glob("server.blood"), impl.glob("member.blood"), impl.glob("pkg/runtime/s3.c")]
 }
 
 ael.Invariant("restorable_root") {
@@ -92,11 +92,13 @@ impl.Bind(ref.invariant("restorable_root")) {
 
 impl.Bind(ref.invariant("safe_wake")) {
     verified_by = [
+        impl.file("formal/quorum_tcp.py", purpose = "Start the release WAL listener on distinct addresses and recover independent member directories after process failure."),
         impl.file("formal/local_process.py", purpose = "Check local startup, single-writer exclusion, durable commit with one free descriptor, cancellation under connection pressure, ordinary connections after limit restoration, shutdown, stable storage and database identities across restart and damaged-store refusal through the release executable."),
         impl.file("pkg/host/restore_parent_tests.blood", purpose = "Refuse restore before staging if the parent of the destination cannot be synchronized."),
         impl.file("pkg/host/local_tests.blood", purpose = "Check exclusive local bootstrap, stable identities, directory shape and refusal of damaged, foreign or mismatched state on Linux. Fail before initializing state if the directory containing the new data root cannot be synced."),
         impl.file("formal/MemberStart.tla", purpose = "Check one HA initialization and one recovery attempt across pre-rename, unsynced rename and durable selector cuts."),
         impl.file("formal/MemberStart.cfg", purpose = "Require the first selector to admit only the original member and no recovery before selection."),
+        impl.file("pkg/replication/identity_tests.blood", purpose = "Stop initial member publication before and after selection. Refuse local or foreign authority without modifying either generation."),
         impl.file("formal/wake.py", purpose = "Resume exactly once with current permissions and the restored version.")
     ]
     unverified = [impl.Gap { reason = "Local bootstrap, exclusion and restart are checked on the Blood server. Check stable IDs through the management API and invalid memberships in replicated mode. Race optional suspension and mandatory recovery with active transactions, simultaneous connects, TTL expiry and leadership changes on the server." }]
