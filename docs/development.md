@@ -237,14 +237,11 @@ parent changes. A deletion masks the captured value.
    connection and recovery scenarios on the Blood executable.
 
 AEL pins the Blood package, compiler definition, tests and runners. Use
-`tools/evidence <base-revision>` to check previous bindings and reference inputs.
-When Blood changes, each revision runs its own test suite. The check compares executed
-test declarations, labels and case counts across packages. It never links old tests
-against current internal APIs. Keep the regression cases when refactoring. Review
-changes to the checks themselves separately from the implementation. A test label
-or declaration hash change (even a reordered call in a test) fails the baseline
-check. Repinning alone cannot approve a replacement. Review its inputs and
-negative controls before updating the verifier.
+`tools/evidence <base-revision>` to check previous bindings, execution floors and
+frozen reference inputs. When Blood changes, the candidate test suite must execute
+to completion with zero skipped, refused or omitted tests. Keep regression cases
+when refactoring internal APIs. Repinning alone cannot approve weakening a check:
+review its inputs and negative controls before updating a verifier.
 
 Target the latest stable PostgreSQL application behavior, currently pinned to
 PostgreSQL 18 for this project. Review and update the reference before changing

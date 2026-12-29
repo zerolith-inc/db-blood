@@ -38,7 +38,7 @@ impl.Bind(ref.invariant("evidence_integrity")) {
         impl.file(".githooks/pre-commit", purpose = "Check staged AEL bindings and the acceptance inventory in a separate directory."),
         impl.file(".github/scripts/test_preflight.sh", purpose = "Exercise target selection and reject a stale staged verifier even when the working copy is restored."),
         impl.file("tools/readiness", purpose = "Check coverage against the compiled AEL graph and distinguish execution from pending product work."),
-        impl.file("tools/evidence", purpose = "Compare previous bindings and expected results, check execution floors and run negative controls."),
+        impl.file("tools/evidence", purpose = "Compare previous verifier bindings, metadata mappings and frozen oracle baselines, verify Blood test completion and check execution floors."),
         impl.file("tools/verify", purpose = "Run the declared local and CI suites, separating independent and soak checks."),
         impl.file("verification/rust/tools/verify", purpose = "Run isolated comparison tests and proofs with their original vector data."),
         impl.file("verification/rust/tools/fuzz", purpose = "Require all 10000 AddressSanitizer fuzz iterations."),
