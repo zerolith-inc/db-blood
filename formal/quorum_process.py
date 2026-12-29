@@ -217,6 +217,33 @@ def duplicate_decision(stack, root, traffic, replaced=False):
     require(accepted(one.serve("fresh", three)[0]), ["A", "B"])
 
 
+def withdrawn_decision(stack, root, traffic, replaced):
+    """Deliver a delayed refusal while 3 is claiming a duplicate request."""
+    one, _, three = start_at_a(stack, root, traffic)
+    vote = three.send("follow " + one.send("propose 1 B"))
+    publish = "publish " + vote
+    request = one.send(three.send(one.send(publish)))
+    require(request.split()[0], "decide")
+    channel, = root.glob("decision-*")
+    # Disconnect the first delivery, then restore the same locked file.
+    parked = channel.rename(root / "held")
+    refusal = three.send(request)
+    denied(refusal)
+    parked.rename(channel)
+    require(three.send(request.replace("decide ", "pause-claim ", 1)), "contended")
+    denied(one.send(refusal))
+    require(channel.exists(), False)
+    if replaced:
+        channel.touch(exist_ok=False)
+    reply = three.send("")
+    require(three.send("publication"), "1")
+    denied(reply)
+    three = restart(stack, root, three, traffic)
+    require(three.send("publication"), "1")
+    require(accepted(one.serve(publish, three)[0]), ["A", "B"])
+    require(accepted(one.serve("fresh", three)[0]), ["A", "B"])
+
+
 def large_history(stack, root, traffic):
     """A full-history vote and its challenge must survive arbitrary pipe reads."""
     one, two, three = start_at_a(stack, root, traffic)
@@ -673,6 +700,12 @@ if __name__ == "__main__":
         traffic["replaced-decision"] = []
         with tempfile.TemporaryDirectory() as root, ExitStack() as stack:
             duplicate_decision(stack, Path(root) / "replaced", traffic["replaced-decision"], replaced=True)
+        for replaced in (False, True):
+            key = "withdrawn-replaced" if replaced else "withdrawn"
+            active = dict(schedule=key)
+            traffic[key] = []
+            with tempfile.TemporaryDirectory() as root, ExitStack() as stack:
+                withdrawn_decision(stack, Path(root) / key, traffic[key], replaced)
         active = dict(schedule="large-history")
         traffic["large-history"] = []
         with tempfile.TemporaryDirectory() as root, ExitStack() as stack:
