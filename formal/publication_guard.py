@@ -89,19 +89,30 @@ def check(root, port=None):
         for name, content in original.items():
             (source / name).write_bytes(content)
 
+    # Mutate the server through its API so the conditional retry also sees
+    # the deletion in rclone's directory cache.
+    def remove_candidate():
+        if port:
+            s3["request"](port, candidate.relative_to(root / "store/zdb").as_posix(), "DELETE", status=204)
+        else:
+            candidate.unlink()
+
     for fault in ("missing", "corrupt"):
         with s3["paused"](command(source, "publish", old, "archive_prepared"), resume=True):
             compare("uploaded WAL", candidate.read_bytes(), data)
             prepared = receipt.read_bytes()
-            if fault == "missing":
-                candidate.unlink()
-            else:
-                candidate.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+            remove_candidate()
+            if fault == "corrupt":
+                damaged = data[:-1] + bytes([data[-1] ^ 1])
+                if port:
+                    s3["request"](port, candidate.relative_to(root / "store/zdb").as_posix(), "PUT", damaged)
+                else:
+                    candidate.write_bytes(damaged)
         compare(fault, selector.read_bytes(), prior)
         compare("durable preparation", receipt.read_bytes(), prepared)
         cold(11)
         if fault == "corrupt":
-            candidate.unlink()
+            remove_candidate()
     publish(13, old)
     cold(13)
     print(f"Publication guards ({'S3' if port else 'local'}): retained 11, retried and restored 13.")
