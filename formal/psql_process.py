@@ -62,6 +62,61 @@ Indexes:
 """
 
 
+def catalog_scalars(conn):
+    def expect(sql, result):
+        observed = client["observe"](conn, sql)
+        reference = dict(sql=sql, results=[result], state="IDLE")
+        check(sql, observed, reference)
+        return observed
+
+    def select(sql, fields, rows):
+        return expect(sql, dict(tag=f"SELECT {len(rows)}", fields=[[name, oid, -1] for name, oid in fields],
+                                rows=rows))
+
+    public = " FROM pg_catalog.pg_namespace WHERE nspname='public'"
+    indexed = " FROM pg_catalog.pg_class WHERE relname='notes'"
+    select("SELECT relhasindex" + indexed, [("relhasindex", 16)], [["t"]])
+    select("SELECT relname" + indexed + " AND relhasindex='true'", [("relname", 19)], [["notes"]])
+    select("SELECT nspname" + public + " AND NOT (nspname IN ('missing',NULL))", [("nspname", 19)], [])
+    boolean = ("?column?", 16)
+    truth = select("SELECT nspname IN ('missing',NULL), nspname IN (NULL,'public'), "
+                   "nspname NOT IN ('missing',NULL), NULL IN ('x','y'), nspname IN ('x','y')" + public,
+                   [boolean] * 5, [[None, "t", None, None, "f"]])
+    changed = deepcopy(truth)
+    changed["results"][0]["rows"][0][0] = "f"
+    dml["reject_change"]("unknown IN", changed, truth)
+
+    select("SELECT CASE WHEN false THEN 1 ELSE '001' END, CASE relhasindex WHEN 'yes' THEN 'ok' END, "
+           "'on'=relhasindex, relhasindex IN (NULL,'1'), '000'=relchecks, relchecks='00', relkind='row'" + indexed,
+           [("case", 23), ("case", 25)] + [boolean] * 5, [["1", "ok", "t", "t", "t", "t", "t"]])
+    select("SELECT '2200'=oid, oid='0x898', oid=2200, '00002200'=oid" + public,
+           [boolean] * 4, [["t", "t", "t", "f"]])
+    cases = ("SELECT CASE WHEN true THEN '0042' ELSE 1 END, CASE WHEN false THEN 1 END, "
+             "CASE WHEN true THEN 'yes' ELSE false END, CASE WHEN true THEN nspname ELSE NULL END, "
+             "CASE WHEN NULL THEN 'a' ELSE 'b' END, NULL, ''")
+    types = [("case", 23), ("case", 23), ("case", 16), ("case", 19), ("case", 25), ("?column?", 25), ("?column?", 25)]
+    select(cases + public, types, [["42", None, "t", "public", "b", None, ""]])
+    select(cases + public + " AND false", types, [])
+    origin = conn.exec_(("SELECT nspname, CASE WHEN true THEN NULL ELSE nspname END" + public).encode())
+    check("CASE origin", [(origin.ftable(i), origin.ftablecol(i)) for i in range(2)], [(2615, 2), (0, 0)])
+
+    empty = " FROM pg_catalog.pg_namespace WHERE false"
+    for sql, code, position in [
+        ("SELECT CASE WHEN true THEN 'oops' ELSE 1 END" + public, "22P02", 28),
+        ("SELECT CASE WHEN false THEN 'oops' ELSE 1 END" + empty, "22P02", 29),
+        ("SELECT CASE WHEN true THEN 1 WHEN false THEN 'oops' END" + empty, "22P02", 46),
+        ("SELECT CASE WHEN true THEN 1 ELSE 'oops' END" + empty, "22P02", 35),
+        ("SELECT CASE WHEN true THEN '2147483648' ELSE 1 END" + empty, "22003", 28),
+        ("SELECT CASE WHEN true THEN 1 ELSE nspname END" + empty, "42804", 28),
+        ("SELECT CASE WHEN false THEN 0 ELSE '42'::text END" + empty, "42804", 29),
+        ("SELECT CASE WHEN 1 THEN 1 END" + empty, "42804", 18),
+        ("SELECT relname FROM pg_catalog.pg_class WHERE false AND relhasindex='bogus'", "22P02", 69),
+        ("SELECT relname FROM pg_catalog.pg_class WHERE false AND relhasindex IN (true, 'bogus')", "22P02", 79),
+        ("SELECT relname FROM pg_catalog.pg_class WHERE false AND relhasindex='true'::text", "42883", 68),
+    ]:
+        expect(sql, dict(error=code, statement_position=str(position)))
+
+
 def index_keywords(conn):
     entries = (HERE / "postgres/keywords.tsv").read_text().splitlines()
     words = [line.split("\t") for line in entries]
@@ -112,6 +167,7 @@ def exercise(dsn):
                 changed = deepcopy(observed)
                 changed["results"][0]["fields"][0][1] = 0
                 dml["reject_change"](sql, changed, reference)
+        catalog_scalars(conn)
         index_keywords(conn)
     finally:
         conn.finish()
