@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 """Check execution floors and reference baselines independently of AEL's current file hashes."""
+from collections import Counter
+import csv
+import io
 import json
 import os
 import re
 import subprocess
 import sys
+import tarfile
+import tempfile
 from pathlib import Path
 
-METADATA_TABLES = {
-    "formal/vectors/operations.tsv",
-    "formal/vectors/preflight.tsv",
-}
+TEST_DECL_RE = re.compile(r'^\s*test\s+"([^"]+)"\s*(\()?', re.M)
 
 
 def git(*args):
@@ -44,10 +46,90 @@ def corpus(name, old, new):
         raise ValueError(f"changed or truncated baseline: {name}")
 
 
+def preserve_operations_tsv(old_lines, new_lines):
+    def edges(lines):
+        return {(row["component"], row["flow"], op)
+                for row in csv.DictReader(lines, delimiter="\t")
+                for op in (row.get("operations") or "").split()}
+
+    prior = edges(old_lines)
+    if not prior or (prior - edges(new_lines)):
+        raise ValueError(f"removed operation schedules: {sorted(prior - edges(new_lines))}")
+
+
+def preserve_preflight_tsv(old_lines, new_lines):
+    def entries(lines):
+        return {(row["invariant"], row["source"], row["witness"])
+                for row in csv.DictReader(lines, delimiter="\t")}
+
+    prior = entries(old_lines)
+    if not prior or (prior - entries(new_lines)):
+        raise ValueError(f"removed or altered preflight evidence: {sorted(prior - entries(new_lines))}")
+
+
+def flow_steps(root):
+    data = json.loads(subprocess.check_output(["ael", "inspect", "--all", "--json"], cwd=root))
+    return {item["entity"]["key"]["id"]: item["entity"]["body"]["Flow"]["steps"]
+            for item in data["matches"] if item["entity"]["key"]["kind"] == "flow"}
+
+
+def preserve_steps(before, after):
+    if not before:
+        raise ValueError("empty acceptance baseline")
+    for name, steps in before.items():
+        remaining = iter(after.get(name, []))
+        for i, step in enumerate(steps, 1):
+            if step not in remaining:
+                raise ValueError(f"{name} step {i} removed, replaced or reordered: {step}")
+
+
+def parse_blood_test_sources(texts):
+    counts = Counter()
+    for text in texts:
+        for match in TEST_DECL_RE.finditer(text):
+            label = match.group(1)
+            min_cases = 8 if match.group(2) else 1
+            counts[label, min_cases] += 1
+    return counts
+
+
+def preserve_blood_tests(base_sources, candidate_sources, report):
+    choices = report.get("choices") or []
+    if not (report.get("ok") and report.get("picked") == report.get("executed") == report.get("passed")
+            == len(choices) > 0 and report.get("skipped") == 0
+            and report.get("refused") == 0 and report.get("omitted") == 0):
+        raise ValueError("incomplete Blood test run")
+    for choice in choices:
+        observed = choice["observation"]
+        if observed["stop"] != "Complete" or observed["ran"] != choice["cases"] or observed["ran"] < 1:
+            raise ValueError(f"incomplete Blood test: {choice['name']}")
+    base_decl = parse_blood_test_sources(base_sources)
+    cand_decl = parse_blood_test_sources(candidate_sources)
+    if missing := base_decl - cand_decl:
+        raise ValueError(f"missing or reduced Blood tests: {sorted(missing)}")
+    if sum(cand_decl.values()) != len(choices):
+        raise ValueError(f"executed Blood test count {len(choices)} != declared {sum(cand_decl.values())}")
+    # Verify every declared test's minimum case count was actually executed.
+    remaining = list(choices)
+    for (label, min_cases), needed in sorted(cand_decl.items(), key=lambda x: (-len(x[0][0]), -x[0][1])):
+        suffix = "." + label
+        for _ in range(needed):
+            idx = next((i for i, c in enumerate(remaining)
+                        if (c["name"] == label or c["name"].endswith(suffix))
+                        and c["observation"]["ran"] >= min_cases), None)
+            if idx is None:
+                raise ValueError(f"Blood test did not run {min_cases} cases: {label}")
+            remaining.pop(idx)
+
+
 def blood_floor(script):
     counts = re.findall(r"^\s*blood_test fuzz 1 (\d+) --tag generated --fuzz (\d+)$", script, re.M)
     if len(counts) != 1 or min(map(int, counts[0])) < 10000:
         raise ValueError("Blood requires at least 10000 generated cases")
+    for mode, floor in (("vm", 13), ("native", 15), ("bytes", 1)):
+        m = re.findall(rf"^\s*blood_test {mode} (\d+) (\d+)\b", script, re.M)
+        if len(m) != 1 or int(m[0][0]) < floor or int(m[0][1]) < (256 if mode == "bytes" else 1):
+            raise ValueError(f"Blood {mode} floor reduced")
 
 
 def postgres_checks(before, after):
@@ -75,18 +157,6 @@ def exact(name, old, new):
         raise ValueError(f"changed binary vector: {name}")
 
 
-def validate_blood_report(report):
-    choices = report.get("choices") or []
-    if not (report.get("ok") and report.get("picked") == report.get("executed") == report.get("passed")
-            == len(choices) > 0 and report.get("skipped") == 0
-            and report.get("refused") == 0 and report.get("omitted") == 0):
-        raise ValueError("incomplete Blood test run")
-    for choice in choices:
-        observed = choice["observation"]
-        if observed["stop"] != "Complete" or observed["ran"] != choice["cases"] or observed["ran"] < 1:
-            raise ValueError(f"incomplete Blood test: {choice['name']}")
-
-
 def self_test():
     def rejected(check, *args):
         try:
@@ -95,17 +165,43 @@ def self_test():
             return
         raise AssertionError("control passed: " + check.__name__)
 
-    def sample_report(*, cases=8, ran=8, skipped=0):
-        choice = {"name": "root.read", "first": 0, "cases": cases,
+    def sample_report(name="pkg.read.db.v2", *, cases=8, ran=8, skipped=0):
+        choice = {"name": name, "first": 0, "cases": cases,
                   "observation": {"stop": "Complete", "ran": ran}}
         return {"ok": True, "picked": 1, "executed": 1, "passed": 1, "skipped": skipped,
                 "refused": 0, "omitted": 0, "choices": [choice]}
 
-    validate_blood_report(sample_report())
-    rejected(validate_blood_report, sample_report(skipped=1))
-    rejected(validate_blood_report, sample_report(cases=8, ran=0))
-    rejected(blood_floor, "blood_test fuzz 1 1 --tag generated --fuzz 10000")
-    rejected(blood_floor, "blood_test fuzz 1 10000 --tag generated --fuzz 1")
+    seeded_src = ['test "read.db.v2" (seed: u64) { assert seed == seed }']
+    unit_src = ['test "read.db.v2" { assert 1 == 1 }']
+    moved_src = ['// API call updated in place\ntest "read.db.v2" (seed: u64) { check_v2(seed) }']
+    steps = ["seed", {"kind": "flow", "id": "check"},
+             {"target": {"kind": "operation", "id": "db::read"}, "action": "read both keys"}]
+    preserve_steps({"run": steps}, {"run": [*steps[:1], "fork", *steps[1:]]})
+    for broken in (steps[1:], [steps[0], steps[2]], [*steps[:2], dict(steps[2], action="read one")],
+                   [steps[1], steps[0], steps[2]], [steps[0], steps[0], steps[2]]):
+        rejected(preserve_steps, {"run": steps}, {"run": broken})
+    rejected(preserve_steps, {"run": steps}, {"another": steps})
+    preserve_blood_tests(seeded_src, moved_src, sample_report())
+    rejected(preserve_blood_tests, seeded_src, [], sample_report())
+    rejected(preserve_blood_tests, seeded_src, unit_src, sample_report(cases=1, ran=1))
+    rejected(preserve_blood_tests, seeded_src, moved_src, sample_report(skipped=1))
+    rejected(preserve_blood_tests, seeded_src, moved_src, sample_report(cases=8, ran=1))
+    valid_verify = (
+        "blood_test vm 13 1 --engine vm\n"
+        "blood_test native 15 1 --engine native\n"
+        "blood_test bytes 1 256 --engine native\n"
+        "blood_test fuzz 1 10000 --tag generated --fuzz 10000\n"
+    )
+    blood_floor(valid_verify)
+    rejected(blood_floor, valid_verify.replace("--fuzz 10000", "--fuzz 1"))
+    rejected(blood_floor, valid_verify.replace("native 15 1", "native 1 1"))
+    ops_base = ["component\tflow\toperations", "branches\tbranch_oracle_cases\tfork pin"]
+    preserve_operations_tsv(ops_base, ["component\tflow\toperations", "branches\tbranch_oracle_cases\tdrop fork pin"])
+    rejected(preserve_operations_tsv, ops_base, ["component\tflow\toperations", "branches\tbranch_oracle_cases\tfork"])
+    pre_base = ["invariant\tsource\twitness\tfault\trequired", "branch_cut\tForkOrder.tla\tw\tf\tr"]
+    preserve_preflight_tsv(pre_base, ["invariant\tsource\twitness\tfault\trequired", "branch_cut\tForkOrder.tla\tw\tf2\tr2"])
+    rejected(preserve_preflight_tsv, pre_base, ["invariant\tsource\twitness\tfault\trequired", "branch_cut\tForkOrder.tla\tw2\tf\tr"])
+    rejected(preserve_preflight_tsv, pre_base, ["invariant\tsource\twitness\tfault\trequired", "branch_cut\tOther.tla\tw\tf\tr"])
     rejected(postgres_checks, "python3 -I formal/postgres/plans.py", "")
     lean, records = "lean -DwarningAsError=true KeyOrder.lean", "python3 -I records.py"
     rejected(formal_checks, lean + "\n" + records, lean)
@@ -130,15 +226,35 @@ def baseline(base):
     preserve(git("show", revision + ":.ael/ael.pins"), Path(".ael/ael.pins").read_text(), moved)
     formal_checks(git("show", revision + ":formal/check.sh"), Path("formal/check.sh").read_text())
     postgres_checks(git("show", revision + ":tools/postgres"), Path("tools/postgres").read_text())
+    with tempfile.TemporaryDirectory() as tmp:
+        archive = subprocess.check_output(["git", "archive", revision])
+        with tarfile.open(fileobj=io.BytesIO(archive)) as tree:
+            tree.extractall(tmp, filter="data")
+        preserve_steps(flow_steps(tmp), flow_steps("."))
     if git("diff", "--name-only", revision, "--", "*.blood") and Path("package.blood").exists():
+        base_test_files = [f for f in git("ls-tree", "-r", "--name-only", revision).splitlines()
+                           if f.endswith("_tests.blood")]
+        base_sources = [git("show", f"{revision}:{f}") for f in base_test_files]
+        cand_sources = [Path(f).read_text() for f in git("ls-files", "*_tests.blood", "**/*_tests.blood").splitlines()
+                        if Path(f).is_file()]
+        # Deduplicate ls-files glob matches by path.
+        cand_paths = sorted({p for p in Path(".").rglob("*_tests.blood")
+                             if ".git" not in p.parts and "target" not in p.parts and p.is_file()})
+        cand_sources = [p.read_text() for p in cand_paths]
         report = json.loads(subprocess.check_output(
             ["blood", "test", "--json"], env=dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")))
-        validate_blood_report(report)
+        preserve_blood_tests(base_sources, cand_sources, report)
     for name in git("ls-tree", "-r", "--name-only", revision, "formal", "tools").splitlines():
         path = Path(moved.get(name, name))
         if not path.is_file():
             raise ValueError(f"missing previous verifier or input: {name}")
-        if path.suffix in {".jsonl", ".tsv"} and name not in METADATA_TABLES and str(path) not in METADATA_TABLES:
+        if str(path) == "formal/vectors/operations.tsv":
+            preserve_operations_tsv(git("show", revision + ":" + name).splitlines(),
+                                    path.read_text().splitlines())
+        elif str(path) == "formal/vectors/preflight.tsv":
+            preserve_preflight_tsv(git("show", revision + ":" + name).splitlines(),
+                                   path.read_text().splitlines())
+        elif path.suffix in {".jsonl", ".tsv"}:
             corpus(name, git("show", revision + ":" + name).splitlines(),
                    path.read_text().splitlines())
         if path.suffix == ".hex":

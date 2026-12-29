@@ -42,14 +42,16 @@ class ReviewTest(unittest.TestCase):
         for path in ("evidence", "recovery_order", "visibility"):
             self.assertIn(f".ael/{path}.k", contracts)
 
-    def test_contract_compaction_keeps_large_patches_within_limit(self):
+    def test_contract_compaction_keeps_modified_contracts_and_fits_limit(self):
         compact = review["compact_contracts"]
         inputs = {
             "head": "head",
             "patch": "x" * 100,
+            "modified_contracts": [".ael/evidence.k"],
             "contracts": {
                 "docs/milestones.md": "m",
                 ".ael/phase1.k": "p",
+                ".ael/evidence.k": "base_evidence",
                 ".ael/control.k": "c" * 1000,
             },
         }
@@ -57,13 +59,14 @@ class ReviewTest(unittest.TestCase):
         self.assertLessEqual(len(payload.encode()), 500)
         self.assertEqual(compacted["contracts"]["docs/milestones.md"], "m")
         self.assertEqual(compacted["contracts"][".ael/phase1.k"], "p")
+        self.assertEqual(compacted["contracts"][".ael/evidence.k"], "base_evidence")
         self.assertIn("read_source", compacted["contracts"][".ael/control.k"])
 
     def test_safety_block_falls_back_to_next_reviewer_model(self):
         assess = review["assess"]
         attempts = []
 
-        def fake_run(model, effort, instructions, head, payload):
+        def fake_run(model, effort, instructions, head, payload, base=None):
             attempts.append(model)
             if model == "gpt-6.3-astra":
                 raise RuntimeError("This content was flagged for possible cybersecurity risk.")
@@ -77,9 +80,14 @@ class ReviewTest(unittest.TestCase):
     def test_lookup_is_bound_to_commit_and_path(self):
         lookup = review["lookup"]
         sha = review["git"]("rev-parse", "f12c5d0")
+        head = review["git"]("rev-parse", "HEAD")
         self.assertIn("blood_test", lookup(sha, "read_source", "tools/verify"))
         self.assertIn("tools/verify:", lookup(sha, "search_source", "blood_test"))
-        self.assertNotIn("pr_review", lookup(sha, "read_source", ".ael/evidence.k"))
+        self.assertNotIn("pr_review", lookup(head, "read_source", ".ael/evidence.k", base=sha, revision="base"))
+        long_file = lookup(head, "read_source", ".ael/control.k", offset=0)
+        self.assertIn("pass offset=16000", long_file)
+        tail = lookup(head, "read_source", ".ael/control.k", offset=16000)
+        self.assertGreater(len(tail), 1000)
         with self.assertRaises(ValueError):
             lookup(sha, "read_source", "../.git/config")
 
@@ -120,7 +128,8 @@ class ReviewTest(unittest.TestCase):
         for limit, expected, kind in [(size, incremental, "Incremental review"),
                                       (size - 1, previous, "Full review")]:
             with self.subTest(limit=limit), patch.dict(
-                evaluate.__globals__, MAX_INPUT_BYTES=limit, assess=lambda instructions, data: (instructions, data)
+                evaluate.__globals__, MAX_INPUT_BYTES=limit,
+                assess=lambda instructions, data, prebuilt_payload=None: (instructions, data)
             ):
                 instructions, payload, label = evaluate("defect", inputs, old, False, "", delta)
                 self.assertEqual(label, kind)

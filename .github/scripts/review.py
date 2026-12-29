@@ -88,23 +88,54 @@ def linked_requests(number):
     return [r for r in refs if r["repository"]["nameWithOwner"] == REPO]
 
 
-TOOLS = {"read_source": "Read a repository-relative file at the reviewed revision.",
-         "search_source": "Search for a literal string in the reviewed revision."}
+TOOLS = {
+    "read_source": (
+        "Read a repository-relative file at the reviewed head (default) or base revision, with optional character offset.",
+        {
+            "type": "object",
+            "required": ["query"],
+            "properties": {
+                "query": {"type": "string"},
+                "revision": {"type": "string", "enum": ["head", "base"]},
+                "offset": {"type": "integer", "minimum": 0},
+            },
+            "additionalProperties": False,
+        },
+    ),
+    "search_source": (
+        "Search for a literal string in the reviewed head (default) or base revision.",
+        {
+            "type": "object",
+            "required": ["query"],
+            "properties": {
+                "query": {"type": "string"},
+                "revision": {"type": "string", "enum": ["head", "base"]},
+            },
+            "additionalProperties": False,
+        },
+    ),
+}
 
 
-def lookup(head, tool, query):
+def lookup(head, tool, query, *, base=None, revision="head", offset=0):
     if not isinstance(query, str) or not query or len(query) > 500 or "\0" in query:
         raise ValueError("Invalid query")
+    if revision not in ("head", "base") or not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
+        raise ValueError("Invalid revision or offset")
+    target = (base or head) if revision == "base" else head
     if tool == "read_source" and not Path(query).is_absolute() and ".." not in Path(query).parts:
-        text = git("cat-file", "blob", f"{head}:{query}")
-    elif tool == "search_source":
-        text = git("grep", "-nIF", "-e", query, head, "--").replace(head + ":", "")
+        text = git("cat-file", "blob", f"{target}:{query}")
+    elif tool == "search_source" and offset == 0:
+        text = git("grep", "-nIF", "-e", query, target, "--").replace(target + ":", "")
     else:
         raise ValueError("Unsupported lookup")
-    return text if len(text) <= 16000 else text[:16000] + "\n[truncated]"
+    chunk = text[offset:offset + 16000]
+    if offset + 16000 < len(text):
+        return f"{chunk}\n[truncated at {offset + 16000} of {len(text)}; pass offset={offset + 16000} to continue]"
+    return chunk
 
 
-def source_tools(head):
+def source_tools(head, base=None):
     calls = 0
 
     def handle(method, params):
@@ -115,7 +146,15 @@ def source_tools(head):
             return {"success": False, "errorMessage": "Lookup budget spent. Finalize the review now."}
         calls += 1
         try:
-            text = lookup(head, params["tool"], params["arguments"]["query"])
+            args = params["arguments"]
+            text = lookup(
+                head,
+                params["tool"],
+                args["query"],
+                base=base,
+                revision=args.get("revision", "head"),
+                offset=args.get("offset", 0),
+            )
         except (KeyError, TypeError, ValueError, subprocess.CalledProcessError):
             return {"success": False, "errorMessage": "No match or invalid path"}
         print("Source lookup", calls, params["tool"], len(text), flush=True)
@@ -132,13 +171,14 @@ def compact_contracts(inputs, limit):
     payload = review_payload(inputs)
     if len(payload.encode()) <= limit or not isinstance(inputs.get("contracts"), dict):
         return inputs, payload
+    keep_inline = {"docs/milestones.md", ".ael/phase1.k", *inputs.get("modified_contracts", ())}
     compacted = dict(inputs)
     contracts = {}
     for path, body in inputs["contracts"].items():
-        if path in ("docs/milestones.md", ".ael/phase1.k"):
+        if path in keep_inline:
             contracts[path] = body
         else:
-            contracts[path] = "[Contract omitted for size; inspect with read_source if needed]"
+            contracts[path] = "[Unmodified base contract omitted for size; inspect with read_source(query, revision='base', offset=0) if needed]"
     compacted["contracts"] = contracts
     return compacted, review_payload(compacted)
 
@@ -148,7 +188,7 @@ def is_safety_block(exc):
     return "cybersecurity" in msg or "flagged for possible" in msg
 
 
-def run_model(model, effort, instructions, head, payload):
+def run_model(model, effort, instructions, head, payload, base=None):
     with tempfile.TemporaryDirectory() as home:
         # ExternalMessage uses the tool output budget (four bytes per token).
         Path(home, "config.toml").write_text(f"""
@@ -168,17 +208,15 @@ multi_agent = false
         config = CodexConfig(
             cwd=home, env={"HOME": home, "CODEX_HOME": home, "GH_TOKEN": "", "GITHUB_TOKEN": ""},
             launch_args_override=("timeout", "-k", "5s", "10m", "codex", "app-server", "--stdio"))
-        with CodexClient(config, approval_handler=source_tools(head)) as client:
+        with CodexClient(config, approval_handler=source_tools(head, base)) as client:
             client.initialize()
             started = client.thread_start({
                 "model": model, "ephemeral": True, "approvalPolicy": "never",
                 "sandbox": "read-only", "environments": [], "allowProviderModelFallback": False,
                 "developerInstructions": RULES + "\n" + instructions,
                 "dynamicTools": [{"type": "function", "name": name, "description": desc,
-                                  "inputSchema": {"type": "object", "required": ["query"],
-                                                  "properties": {"query": {"type": "string"}},
-                                                  "additionalProperties": False}}
-                                 for name, desc in TOOLS.items()]})
+                                  "inputSchema": schema}
+                                 for name, (desc, schema) in TOOLS.items()]})
             result = Thread(client, started.thread.id).run(
                 ExternalMessage("review_input", payload), effort=effort, output_schema=SCHEMA)
             if result.status.value != "completed" or not result.final_response:
@@ -186,14 +224,17 @@ multi_agent = false
             return report(json.loads(result.final_response))
 
 
-def assess(instructions, inputs):
-    compacted, payload = compact_contracts(inputs, MAX_INPUT_BYTES)
+def assess(instructions, inputs, prebuilt_payload=None):
+    if prebuilt_payload is None:
+        compacted, payload = compact_contracts(inputs, MAX_INPUT_BYTES)
+    else:
+        compacted, payload = inputs, prebuilt_payload
     if len(payload.encode()) > MAX_INPUT_BYTES:
         raise ValueError("Review input too large. Split the change into smaller PRs.")
     last_error = None
     for model, effort in REVIEW_MODELS:
         try:
-            return run_model(model, effort, instructions, compacted["head"], payload)
+            return run_model(model, effort, instructions, compacted["head"], payload, compacted.get("base"))
         except Exception as exc:
             last_error = exc
             if not is_safety_block(exc):
@@ -248,14 +289,16 @@ def evaluate(role, inputs, old, same, dispute, delta):
         else:
             inputs = dict(inputs, previous=previous)
             incremental = dict(inputs, incremental=delta)
-            _, inc_payload = compact_contracts(incremental, MAX_INPUT_BYTES)
+            compacted_inc, inc_payload = compact_contracts(incremental, MAX_INPUT_BYTES)
             if len(inc_payload.encode()) <= MAX_INPUT_BYTES:
                 kind = "Incremental review"
                 instructions += ("\nRecheck previous findings, the incremental patch and its "
                                  "effects only.")
-                inputs = incremental
-            else:
-                instructions += "\nReview the entire current patch and recheck previous findings."
+                instructions += (" Keep unresolved blockers. Do not repeat refuted findings "
+                                 "without new evidence.")
+                conclusion, summary = assess(instructions, compacted_inc, inc_payload)
+                return conclusion, summary, kind
+            instructions += "\nReview the entire current patch and recheck previous findings."
             instructions += (" Keep unresolved blockers. Do not repeat refuted findings "
                              "without new evidence.")
     conclusion, summary = assess(instructions, inputs)
@@ -282,7 +325,13 @@ def main():
     if since and (base != since or since == head):
         raise ValueError("Integration base must precede the PR head")
     issues = linked_requests(number)
-    inputs = dict(head=head, contracts=context(base, head), requests=issues, patch=diff(base, head))
+    modified_contracts = [
+        p for p in git("diff", "--no-renames", "--name-only", "-z", base, head).split("\0")
+        if p.startswith(".ael/") and p.endswith(".k")
+    ]
+    inputs = dict(base=base, head=head, contracts=context(base, head), requests=issues, patch=diff(base, head))
+    if modified_contracts:
+        inputs["modified_contracts"] = modified_contracts
     mode = "integration" if since else "review"
     inputs["integration"] = bool(since)
     policy = hashlib.sha256(Path(__file__).read_bytes() + json.dumps(

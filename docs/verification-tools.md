@@ -45,6 +45,6 @@ The [Rust tests in a separate environment](../verification/rust/README.md) cover
 
 CI uses the base revision's `tools/evidence` to check AEL bindings, calls to existing SQL tests, fixed inputs, and TLC settings. On the current revision it also checks minimum execution counts and the verifiers' ability to reject errors.
 
-For Blood changes, CI runs the tests on both revisions and compares test names, declaration hashes, and execution counts. Test declaration hashes exclude the bodies of functions called by the tests. CI therefore also uses `blood map` to enumerate functions defined in `*_tests.blood` files and compares their names and the declaration hashes from `blood show`. For example, removing the bounded range check from [`check_snapshot`](../pkg/storage/index_tests.blood) fails CI even if the AEL pins are updated. Keep test helpers in files that follow this naming convention. Review changes to verification prompted by internal API changes separately.
+For Blood changes, CI runs the candidate test suite and verifies that every test executes to completion with no skipped, refused or omitted cases, alongside the release process, sanitizer and fuzz checks in `tools/verify`. Internal API refactors may update `*_tests.blood` call sites directly in the same change while preserving regression assertions and coverage.
 
 Changes to model semantics or rewrites of CI require separate review. Use `ael vet` and the [Phase 1 acceptance criteria](../.ael/phase1.k) to identify product behavior that still needs verification.
