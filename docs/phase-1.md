@@ -90,6 +90,23 @@ Login pins `history:BRANCH_ID:CUT` or `snapshot:SNAPSHOT_ID:CUT` read-only until
 
 ### Permissions and access
 
+The local administrator socket accepts `POST /v1/databases/{database}/grants`.
+For example, to grant read access to branch 1 for a single run, send
+
+```json
+{"request_id":"allow-trial","principal":"dev","scope":{"branch_id":1},"rights":["connect","read"],"sql_role":"reader","run_id":"job"}
+```
+
+Specify exactly one of `branch_id` and `snapshot_id`. A snapshot permits only
+`read`, `export` and `manage`. Both `run_id` and the absolute Unix deadline
+`expires_at` are optional. Revoke the returned grant ID with
+`DELETE /v1/databases/{database}/grants/{id}` and a new `request_id`.
+Replaying the original request returns its stored result, even after revocation.
+The grant registry checks current rights in the owning database. Issuing SQL
+credentials and using grants at SQL dispatch are separate acceptance steps.
+
+The full access workflow requires the following behavior.
+
 - To hand off the work, an administrator grants the agent connect, read and write permissions on `trial` and the corresponding SQL role. The agent can then obtain time-limited credentials. The password is available only once, at issuance. These credentials cannot connect to `main`.
 - The database is the root of administration. Grant access to branches and named snapshots separately within it. Authorization uses the database ID, the resource kind and immutable ID, and the scope to which the resource belongs.
 - A connection selects its target at startup. SQL cannot switch an open connection to another branch. Reusing a deleted name leaves existing connections, grants and operation history tied to the original ID. [Checkpoint recovery](branch-kv.md#persistence-and-recovery) checks that a name was occupied when a duplicate was refused and that each retirement has a separate version.
