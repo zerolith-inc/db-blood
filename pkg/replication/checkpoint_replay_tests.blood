@@ -1,6 +1,6 @@
 namespace replication
 
-// Use the raw journal to seal each image and bind the surviving WAL to it.
+// Bind the same synced WAL suffix to each independently sealed image.
 // Change only the accepted epoch or event tag, never an outer checksum.
 priv fn checkpoint_replay(accepted: u8, tag: str, recoverable: bool)
     needs { std.sys.Fs, std.sys.Env, commit.Events, std.r#test.Asserts } fails { std.sys.IoError, commit.Error } {
@@ -19,23 +19,11 @@ priv fn checkpoint_replay(accepted: u8, tag: str, recoverable: bool)
     event.push(7)
     let head = "$path/log2-2/head.v2"
     let wal = "$path/log2-2/wal.v2"
-    let (old_head, floor) = {
-        let journal = commit.Journal.open_member(path, .Create, db, 3, [genesis.clone()])?
-        defer commit.Journal.close(move journal)
-        let previous = std.sys.Fs.read("$path/log2-1/head.v2")?
-        journal.rotate([meta.clone(), event.clone()])?
-        let before = std.sys.Fs.read(head)?
-        provide { StopAfterSync } {
-            let stopped = try { journal.append([8])?; false } catch { commit.Error.Unknown => true, _ => ? }
-            assert stopped
-        }
-        (move previous, move before)
-    }
-    // Recreate the predecessor left by a crash before collection.
-    std.sys.Fs.create_dir("$path/log2-1")?
-    std.sys.Fs.write("$path/log2-1/head.v2", old_head)?
-    std.sys.Fs.write("$path/log2-1/wal.v2", [])?
-    std.sys.Fs.write("$path/run2-1-0", genesis)?
+    write_member_fixture(path, db, genesis)?
+    let old_head = std.sys.Fs.read("$path/log2-1/head.v2")?
+    write_member_fixture(path, db, meta, 2, .Some(event.clone()))?
+    let floor = std.sys.Fs.read(head)?
+    sync_suffix("$path/log2-2", db, 8)?
     let selector = std.sys.Fs.read("$path/current.v3")?
     let synced = std.sys.Fs.read(wal)?
     assert !synced.is_empty() && std.sys.Fs.read(head)? == floor
@@ -76,4 +64,42 @@ test "member checkpoint replay refuses an acceptance above the promise before re
 @tag("live")
 test "member checkpoint replay refuses a malformed event before repair" {
     provide { std.sys.Host, commit.Silent } { checkpoint_replay(1, "ZRE0", false)? }
+}
+
+@tag("live")
+test "member rotation refuses unrecoverable images before staging" {
+    provide { std.sys.Host, commit.Silent } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.path()
+        let db: types.DatabaseId = .{ bytes: [2; 16] }
+        let meta = genesis_block(3, 2)
+        meta[13] = 1
+        meta[14] = 1
+        meta[22] = 1
+        {
+            let journal = commit.Journal.open_member(path, .Create, db, 3, [genesis_block(3, 2)])?
+            defer commit.Journal.close(move journal)
+            let before = std.sys.Fs.read("$path/current.v3")?
+            let invalid = meta.clone()
+            invalid[22] = 2
+            let event: Vec<u8> = []
+            event.push_u64_le(256)
+            event.push_str("ZRE0")
+            event.push(7)
+            let inputs: Vec<Vec<Vec<u8>>> = [[invalid], [meta.clone(), event]]
+            for blocks in inputs {
+                let refused = try { journal.rotate(blocks)?; false } catch { commit.Error.Invalid => true, _ => ? }
+                assert refused
+                assert std.sys.Fs.read("$path/current.v3")? == before
+                assert std.sys.Fs.list(path)?.len() == 3
+                assert std.sys.Fs.read("$path/run2-1-0")? == genesis_block(3, 2)
+            }
+            journal.rotate([meta])?
+            journal.append([7])?
+        }
+        let node = member(path, .Recover, 3)?
+        defer Replica.close(move node)
+        assert node.vote("")?.entries == [[7]]
+    }
 }
