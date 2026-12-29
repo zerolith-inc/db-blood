@@ -7,12 +7,12 @@ import argparse
 import json
 import os
 from pathlib import Path
-import re
 import runpy
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 import psycopg
@@ -24,48 +24,64 @@ if str(HERE) not in sys.path:
 import official_manifest as man_mod  # noqa: E402
 
 CAPPED_PREFIX = ("bash", "-c", 'ulimit -v 2097152 && exec "$@"', "zerolith-capped")
-PREAMBLE_BLOCKER_PREFIXES = (
-    "psql: error: connection to server",
-    "Connection 0 failed:",
-    "setting of application name failed:",
-    "prepare of lock wait query failed:",
-)
+PORT_LOCK = threading.Lock()
+
+
+def reserve_port(local_mod):
+    with PORT_LOCK:
+        return local_mod["free_port"]()
 
 
 @contextmanager
-def start_zerolith(local_mod, executable, data_dir, port, creds_dir):
+def start_zerolith(local_mod, executable, data_dir, creds_dir):
+    data_dir = Path(data_dir)
     env = {k: v for k, v in os.environ.items() if not k.startswith(("PG", "ZEROLITH_"))}
     env["ZEROLITH_ADMIN_FILE"] = str(Path(creds_dir) / "operator")
-    dsn = (
-        f"host=127.0.0.1 port={port} user=postgres dbname=main "
-        f"passfile={Path(creds_dir) / 'pgpass'} sslmode=disable gssencmode=disable "
-        "client_encoding=UTF8 connect_timeout=3"
-    )
-    cmd = [*CAPPED_PREFIX, *local_mod["command"](str(executable), str(data_dir), port)]
-    with subprocess.Popen(
-        cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-    ) as proc:
-        try:
-            deadline = time.monotonic() + 15.0
-            while proc.poll() is None:
-                try:
-                    with closing(psycopg.connect(dsn, autocommit=True)):
-                        break
-                except psycopg.OperationalError as exc:
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError("Zerolith DB startup timed out") from exc
-                    time.sleep(0.03)
-            else:
-                raise RuntimeError(f"Zerolith DB exited during startup with {proc.returncode}")
-            yield proc, dsn
-        finally:
-            if proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
+    proc = None
+    err_path = data_dir.with_suffix(".stderr.log")
+    for attempt in range(2):
+        port = reserve_port(local_mod)
+        dsn = (
+            f"host=127.0.0.1 port={port} user=postgres dbname=main "
+            f"passfile={Path(creds_dir) / 'pgpass'} sslmode=disable gssencmode=disable "
+            "client_encoding=UTF8 connect_timeout=3"
+        )
+        cmd = [*CAPPED_PREFIX, *local_mod["command"](str(executable), str(data_dir), port)]
+        with err_path.open("wb") as err_out:
+            proc = subprocess.Popen(
+                cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err_out
+            )
+        deadline = time.monotonic() + 15.0
+        ready = False
+        while proc.poll() is None:
+            try:
+                with closing(psycopg.connect(dsn, autocommit=True)):
+                    ready = True
+                    break
+            except psycopg.OperationalError as exc:
+                if time.monotonic() >= deadline:
                     proc.kill()
                     proc.wait()
+                    raise TimeoutError("Zerolith DB startup timed out") from exc
+                time.sleep(0.03)
+        if ready:
+            break
+        err_text = man_mod.decode_display(err_path.read_bytes()) if err_path.is_file() else ""
+        if attempt == 0 and ("Address already in use" in err_text or "EADDRINUSE" in err_text):
+            shutil.rmtree(data_dir, ignore_errors=True)
+            continue
+        raise RuntimeError(f"Zerolith DB exited during startup with {proc.returncode}: {err_text.strip()}")
+
+    try:
+        yield proc, port, dsn
+    finally:
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
 
 
 def probe_strict_harness(kind, target, manifest_names, work_dir, *, proc=None):
@@ -124,39 +140,23 @@ def probe_strict_harness(kind, target, manifest_names, work_dir, *, proc=None):
             "blocker": f"server exited with {proc.returncode} during {kind} canary",
             "passed": [],
             "failed": [canary],
+            "blocked": [],
             "executed_count": 1,
             "unexecuted_count": len(manifest_names) - 1,
             "returncode": canary_res.returncode,
         }
-    if canary_res.returncode not in (0, 1):
-        raise RuntimeError(
-            f"{tool} canary failed with exit code {canary_res.returncode}: "
-            f"{(canary_res.stderr or canary_res.stdout).strip()}"
-        )
-    canary_out_file = canary_dir / "results" / f"{canary}.out"
-    if not canary_out_file.is_file() or canary_out_file.stat().st_size == 0:
-        raise RuntimeError(f"{tool} canary produced no result file for {canary}")
-    canary_diffs = canary_dir / "regression.diffs"
-    if canary_res.returncode == 1 and (not canary_diffs.is_file() or canary_diffs.stat().st_size == 0):
-        raise RuntimeError(f"{tool} canary exited 1 without regression.diffs")
-
-    canary_out = man_mod.read_transcript(canary_out_file)
-    for prefix in PREAMBLE_BLOCKER_PREFIXES:
-        for line in canary_out.splitlines():
-            if prefix in line:
-                cleaned = re.sub(r"\bport \d+\b", "port <ephemeral>", line.strip())
-                return {
-                    "status": "blocked_by_preamble",
-                    "ran_all": False,
-                    "crashed": False,
-                    "exit_code": None,
-                    "blocker": cleaned,
-                    "passed": [],
-                    "failed": [canary],
-                    "executed_count": 1,
-                    "unexecuted_count": len(manifest_names) - 1,
-                    "returncode": canary_res.returncode,
-                }
+    canary_checked = man_mod.validate_strict_schedule_output(
+        tool,
+        canary_res.stdout,
+        canary_res.stderr,
+        canary_res.returncode,
+        canary_dir,
+        [canary],
+        total_scheduled=len(manifest_names),
+        is_canary=True,
+    )
+    if canary_checked["status"] == "blocked_by_preamble":
+        return canary_checked
 
     full_dir, full_res = invoke([f"--schedule={schedule}"], f"{kind}_full")
     if proc is not None and proc.poll() is not None:
@@ -170,6 +170,7 @@ def probe_strict_harness(kind, target, manifest_names, work_dir, *, proc=None):
             "blocker": f"server exited with {proc.returncode} during {kind}",
             "passed": passed,
             "failed": failed,
+            "blocked": [],
             "executed_count": executed,
             "unexecuted_count": max(0, len(manifest_names) - executed),
             "returncode": full_res.returncode,
@@ -186,84 +187,130 @@ def record_strict_crash(strict_result, kind, crashes, proc=None):
             crashes.append(tag)
 
 
-def run_psql_suite(dsn, env_base, build_dir, regress_dir, entry, suite_timeout):
-    name = entry["name"]
-    sql_file = regress_dir / "sql" / f"{name}.sql"
-    exp_files = man_mod.expected_variants(regress_dir / "expected", name)
-    exp_rows = len(man_mod.ROW_COUNT_RE.findall(man_mod.read_transcript(exp_files[0])))
-    env = dict(env_base, PGAPPNAME=f"pg_regress/{name}")
+def execute_direct_suite(entry, dsn, env_base, cwd, source_root, isolation_bin, suite_timeout):
+    kind, name = entry["kind"], entry["name"]
+    if kind == "regress":
+        input_file = source_root / "sql" / f"{name}.sql"
+        cmd = [
+            "psql",
+            "-X",
+            "-a",
+            "-q",
+            "-w",
+            "-v",
+            "HIDE_TABLEAM=on",
+            "-v",
+            "HIDE_TOAST_COMPRESSION=on",
+            "-d",
+            dsn,
+        ]
+        appname = f"pg_regress/{name}"
+    else:
+        input_file = source_root / "specs" / f"{name}.spec"
+        cmd = [str(isolation_bin), dsn]
+        appname = f"isolation/{name}"
+    exp_files = man_mod.expected_variants(source_root / "expected", name)
+    exp_rows = man_mod.count_row_blocks(exp_files[0].read_bytes())
+    env = dict(env_base, PGAPPNAME=appname)
     try:
-        with sql_file.open("rb") as sql_in:
+        with input_file.open("rb") as fh:
             res = subprocess.run(
-                [
-                    "psql",
-                    "-X",
-                    "-a",
-                    "-q",
-                    "-w",
-                    "-v",
-                    "HIDE_TABLEAM=on",
-                    "-v",
-                    "HIDE_TOAST_COMPRESSION=on",
-                    "-d",
-                    dsn,
-                ],
-                stdin=sql_in,
+                cmd,
+                stdin=fh,
                 env=env,
-                cwd=build_dir,
+                cwd=cwd,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 timeout=suite_timeout,
             )
-        return False, res.stdout.decode("utf-8", "replace"), res.returncode, exp_files, exp_rows
+        return False, res.stdout, res.returncode, exp_files, exp_rows
     except subprocess.TimeoutExpired as exc:
-        return True, (exc.stdout or b"").decode("utf-8", "replace"), None, exp_files, exp_rows
+        return True, bytes(exc.stdout or b""), None, exp_files, exp_rows
 
 
-def run_isolationtester_suite(dsn, env_base, isolation_bin, isolation_dir, entry, suite_timeout):
-    name = entry["name"]
-    spec_file = isolation_dir / "specs" / f"{name}.spec"
-    exp_files = man_mod.expected_variants(isolation_dir / "expected", name)
-    exp_rows = len(man_mod.ROW_COUNT_RE.findall(man_mod.read_transcript(exp_files[0])))
-    env = dict(env_base, PGAPPNAME=f"isolation/{name}")
-    try:
-        with spec_file.open("rb") as spec_in:
-            res = subprocess.run(
-                [str(isolation_bin), dsn],
-                stdin=spec_in,
-                env=env,
-                cwd=isolation_dir,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                timeout=suite_timeout,
-            )
-        return False, res.stdout.decode("utf-8", "replace"), res.returncode, exp_files, exp_rows
-    except subprocess.TimeoutExpired as exc:
-        return True, (exc.stdout or b"").decode("utf-8", "replace"), None, exp_files, exp_rows
-
-
-def aborted_suite_record(entry, status, stdout_text, exp_files, exp_rows, first_error, artifacts_dir, exit_code=None):
+def aborted_suite_record(entry, status, raw_bytes, exp_files, exp_rows, first_error, artifacts_dir, exit_code=None):
     primary_file = exp_files[0]
-    primary_expected = man_mod.read_transcript(primary_file)
-    paths = man_mod.persist_case_evidence(artifacts_dir, entry["kind"], entry["name"], primary_expected, stdout_text)
+    primary_bytes = primary_file.read_bytes()
+    paths = man_mod.persist_case_evidence(artifacts_dir, entry["kind"], entry["name"], primary_bytes, raw_bytes)
     rec = {
         **entry,
         "status": status,
         "returncode": exit_code,
         "expected_file": primary_file.name,
-        "expected_sha256": man_mod.sha256_text(primary_expected),
-        "actual_sha256": man_mod.sha256_text(stdout_text),
-        "row_blocks": len(man_mod.ROW_COUNT_RE.findall(stdout_text)),
+        "expected_sha256": man_mod.sha256_bytes(primary_bytes),
+        "actual_sha256": man_mod.sha256_bytes(raw_bytes),
+        "row_blocks": man_mod.count_row_blocks(raw_bytes),
         "expected_row_blocks": exp_rows,
         "unsupported_errors": 0,
         "other_errors": 1 if status == "crashed" else 0,
         "first_error": first_error,
-        "first_divergence": man_mod.compute_first_divergence(entry["kind"], primary_expected, stdout_text),
+        "first_divergence": man_mod.compute_first_divergence(entry["kind"], primary_bytes, raw_bytes),
         **paths,
     }
     if exit_code is not None:
         rec["exit_code"] = exit_code
     return rec
+
+
+def finalize_direct_suite(entry, timed_out, raw_bytes, rc, exp_files, exp_rows, timeout_sec, artifacts_dir):
+    if timed_out:
+        return aborted_suite_record(
+            entry,
+            "timeout",
+            raw_bytes,
+            exp_files,
+            exp_rows,
+            f"exceeded {timeout_sec}s timeout",
+            artifacts_dir,
+        )
+    verdict = man_mod.classify_suite_output(
+        entry["kind"], entry["name"], exp_files, raw_bytes, rc, artifacts_dir
+    )
+    return {**entry, **verdict}
+
+
+def load_base_floor(base_ref):
+    explicit = bool(base_ref and base_ref != "0" * 40)
+    ref = base_ref if explicit else None
+    if ref is None:
+        has_origin_main = (
+            subprocess.run(
+                ["git", "rev-parse", "--verify", "--quiet", "origin/main^{commit}"],
+                cwd=man_mod.ROOT,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            ).returncode
+            == 0
+        )
+        if not has_origin_main:
+            return None
+        ref = "origin/main"
+    elif (
+        subprocess.run(
+            ["git", "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
+            cwd=man_mod.ROOT,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        ).returncode
+        != 0
+    ):
+        raise RuntimeError(f"cannot resolve --base-ref commit {ref!r}")
+
+    rel_floor = man_mod.FLOOR_PATH.relative_to(man_mod.ROOT)
+    exists = subprocess.run(
+        ["git", "cat-file", "-e", f"{ref}:{rel_floor}"],
+        cwd=man_mod.ROOT,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    if exists.returncode != 0:
+        return None
+    shown = subprocess.check_output(
+        ["git", "show", f"{ref}:{rel_floor}"],
+        cwd=man_mod.ROOT,
+        text=True,
+    )
+    return json.loads(shown)
 
 
 def evaluate(executable=None, *, calibrate=False, workers=None, suite_timeout=6.0, artifacts_dir=None):
@@ -283,7 +330,6 @@ def evaluate(executable=None, *, calibrate=False, workers=None, suite_timeout=6.
     regress_groups = man_mod.parse_schedule_groups(regress_dir / "parallel_schedule")
 
     compat = runpy.run_path(str(HERE / "compat.py"))
-    upstream = runpy.run_path(str(HERE / "upstream.py"))
     local = runpy.run_path(str(HERE.parent / "local_process.py"))
     os.environ.pop("PGREQUIREAUTH", None)
 
@@ -377,23 +423,12 @@ def evaluate(executable=None, *, calibrate=False, workers=None, suite_timeout=6.
 
                 def run_cal_regress(name):
                     entry = regress_by_name[name]
-                    timed_out, stdout_text, rc, exp_files, exp_rows = run_psql_suite(
-                        reg_dsn, cal_env, reg_build_dir, regress_dir, entry, cal_timeout
+                    timed_out, raw_bytes, rc, exp_files, exp_rows = execute_direct_suite(
+                        entry, reg_dsn, cal_env, reg_build_dir, regress_dir, isolation_bin, cal_timeout
                     )
-                    if timed_out:
-                        return f"regress/{name}", aborted_suite_record(
-                            entry,
-                            "timeout",
-                            stdout_text,
-                            exp_files,
-                            exp_rows,
-                            f"exceeded {cal_timeout}s timeout",
-                            artifacts_dir,
-                        )
-                    verdict = man_mod.classify_suite_output(
-                        "regress", name, exp_files, stdout_text, rc, artifacts_dir
+                    return f"regress/{name}", finalize_direct_suite(
+                        entry, timed_out, raw_bytes, rc, exp_files, exp_rows, cal_timeout, artifacts_dir
                     )
-                    return f"regress/{name}", {**entry, **verdict}
 
                 for group in regress_groups:
                     with ThreadPoolExecutor(max_workers=min(workers, len(group))) as pool:
@@ -415,28 +450,15 @@ def evaluate(executable=None, *, calibrate=False, workers=None, suite_timeout=6.
                         host=shard_host, port=5432, user="postgres", dbname="isolation_regression"
                     )
                     for entry in entries:
-                        name = entry["name"]
                         with psycopg.connect(admin_dsn, autocommit=True) as admin:
                             admin.execute("DROP DATABASE IF EXISTS isolation_regression WITH (FORCE)")
                             admin.execute("CREATE DATABASE isolation_regression TEMPLATE template0")
-                        timed_out, stdout_text, rc, exp_files, exp_rows = run_isolationtester_suite(
-                            iso_dsn, cal_env, isolation_bin, isolation_dir, entry, cal_timeout
+                        timed_out, raw_bytes, rc, exp_files, exp_rows = execute_direct_suite(
+                            entry, iso_dsn, cal_env, isolation_dir, isolation_dir, isolation_bin, cal_timeout
                         )
-                        if timed_out:
-                            out[f"isolation/{name}"] = aborted_suite_record(
-                                entry,
-                                "timeout",
-                                stdout_text,
-                                exp_files,
-                                exp_rows,
-                                f"exceeded {cal_timeout}s timeout",
-                                artifacts_dir,
-                            )
-                        else:
-                            verdict = man_mod.classify_suite_output(
-                                "isolation", name, exp_files, stdout_text, rc, artifacts_dir
-                            )
-                            out[f"isolation/{name}"] = {**entry, **verdict}
+                        out[f"isolation/{entry['name']}"] = finalize_direct_suite(
+                            entry, timed_out, raw_bytes, rc, exp_files, exp_rows, cal_timeout, artifacts_dir
+                        )
                     return out
 
                 iso_shards = [isolation_entries[i::iso_cluster_count] for i in range(iso_cluster_count)]
@@ -455,10 +477,11 @@ def evaluate(executable=None, *, calibrate=False, workers=None, suite_timeout=6.
                     del os.environ[key]
 
             for kind, entries in (("regress", regress_entries), ("isolation", isolation_entries)):
-                s_port = local["free_port"]()
-                with start_zerolith(
-                    local, resolved_exe, tmp_root / f"strict_{kind}_db", s_port, creds_dir
-                ) as (s_proc, _):
+                with start_zerolith(local, resolved_exe, tmp_root / f"strict_{kind}_db", creds_dir) as (
+                    s_proc,
+                    s_port,
+                    _,
+                ):
                     target_cfg = {
                         "host": "127.0.0.1",
                         "port": s_port,
@@ -473,21 +496,19 @@ def evaluate(executable=None, *, calibrate=False, workers=None, suite_timeout=6.
                     record_strict_crash(res, kind, report["crashes"], proc=s_proc)
 
             cand_env = dict(env_base, PGPASSFILE=str(creds_dir / "pgpass"))
-            setup_sql = (regress_dir / "sql/test_setup.sql").read_text(errors="replace")
+            setup_sql = (regress_dir / "sql/test_setup.sql").read_bytes()
             reg_root = tmp_root / "reg_direct"
             gen = 0
 
             def boot_regress(reseed):
                 nonlocal gen
                 gen += 1
-                port = local["free_port"]()
-                cm = start_zerolith(local, resolved_exe, reg_root / f"db_{gen}", port, creds_dir)
-                proc, dsn = cm.__enter__()
+                cm = start_zerolith(local, resolved_exe, reg_root / f"db_{gen}", creds_dir)
+                proc, _, dsn = cm.__enter__()
                 if reseed:
                     subprocess.run(
                         ["psql", "-X", "-q", "-w", "-d", dsn],
                         input=setup_sql,
-                        text=True,
                         env=cand_env,
                         cwd=reg_build_dir,
                         stdout=subprocess.DEVNULL,
@@ -500,15 +521,15 @@ def evaluate(executable=None, *, calibrate=False, workers=None, suite_timeout=6.
             try:
                 for entry in regress_entries:
                     name = entry["name"]
-                    timed_out, stdout_text, rc, exp_files, exp_rows = run_psql_suite(
-                        dsn, cand_env, reg_build_dir, regress_dir, entry, suite_timeout
+                    timed_out, raw_bytes, rc, exp_files, exp_rows = execute_direct_suite(
+                        entry, dsn, cand_env, reg_build_dir, regress_dir, isolation_bin, suite_timeout
                     )
                     if proc.poll() is not None:
                         exit_code = proc.returncode
                         merged[f"regress/{name}"] = aborted_suite_record(
                             entry,
                             "crashed",
-                            stdout_text,
+                            raw_bytes,
                             exp_files,
                             exp_rows,
                             f"server exited with {exit_code}",
@@ -520,26 +541,16 @@ def evaluate(executable=None, *, calibrate=False, workers=None, suite_timeout=6.
                         except Exception:
                             pass
                         cm, proc, dsn = boot_regress(reseed=True)
-                    elif timed_out:
-                        merged[f"regress/{name}"] = aborted_suite_record(
-                            entry,
-                            "timeout",
-                            stdout_text,
-                            exp_files,
-                            exp_rows,
-                            f"exceeded {suite_timeout}s timeout",
-                            artifacts_dir,
-                        )
-                        try:
-                            cm.__exit__(None, None, None)
-                        except Exception:
-                            pass
-                        cm, proc, dsn = boot_regress(reseed=True)
                     else:
-                        verdict = man_mod.classify_suite_output(
-                            "regress", name, exp_files, stdout_text, rc, artifacts_dir
+                        merged[f"regress/{name}"] = finalize_direct_suite(
+                            entry, timed_out, raw_bytes, rc, exp_files, exp_rows, suite_timeout, artifacts_dir
                         )
-                        merged[f"regress/{name}"] = {**entry, **verdict}
+                        if timed_out:
+                            try:
+                                cm.__exit__(None, None, None)
+                            except Exception:
+                                pass
+                            cm, proc, dsn = boot_regress(reseed=True)
             finally:
                 try:
                     cm.__exit__(None, None, None)
@@ -552,40 +563,30 @@ def evaluate(executable=None, *, calibrate=False, workers=None, suite_timeout=6.
                 shard_dir.mkdir(parents=True, exist_ok=True)
                 for idx, entry in enumerate(entries, 1):
                     name = entry["name"]
-                    port = local["free_port"]()
-                    with start_zerolith(
-                        local, resolved_exe, shard_dir / f"db_{idx}", port, creds_dir
-                    ) as (iso_proc, iso_dsn):
-                        timed_out, stdout_text, rc, exp_files, exp_rows = run_isolationtester_suite(
-                            iso_dsn, cand_env, isolation_bin, isolation_dir, entry, suite_timeout
+                    with start_zerolith(local, resolved_exe, shard_dir / f"db_{idx}", creds_dir) as (
+                        iso_proc,
+                        _,
+                        iso_dsn,
+                    ):
+                        timed_out, raw_bytes, rc, exp_files, exp_rows = execute_direct_suite(
+                            entry, iso_dsn, cand_env, isolation_dir, isolation_dir, isolation_bin, suite_timeout
                         )
                         if iso_proc.poll() is not None:
                             exit_code = iso_proc.returncode
                             out[f"isolation/{name}"] = aborted_suite_record(
                                 entry,
                                 "crashed",
-                                stdout_text,
+                                raw_bytes,
                                 exp_files,
                                 exp_rows,
                                 f"server exited with {exit_code}",
                                 artifacts_dir,
                                 exit_code=exit_code,
                             )
-                        elif timed_out:
-                            out[f"isolation/{name}"] = aborted_suite_record(
-                                entry,
-                                "timeout",
-                                stdout_text,
-                                exp_files,
-                                exp_rows,
-                                f"exceeded {suite_timeout}s timeout",
-                                artifacts_dir,
-                            )
                         else:
-                            verdict = man_mod.classify_suite_output(
-                                "isolation", name, exp_files, stdout_text, rc, artifacts_dir
+                            out[f"isolation/{name}"] = finalize_direct_suite(
+                                entry, timed_out, raw_bytes, rc, exp_files, exp_rows, suite_timeout, artifacts_dir
                             )
-                            out[f"isolation/{name}"] = {**entry, **verdict}
                 return out
 
             iso_shards = [isolation_entries[i::workers] for i in range(workers)]
@@ -603,8 +604,6 @@ def evaluate(executable=None, *, calibrate=False, workers=None, suite_timeout=6.
             report["timeouts"].append(key)
 
     man_mod.summarize_report(report)
-    if calibrate:
-        man_mod.verify_calibration(report, upstream["REGRESS"])
     return report
 
 
@@ -616,7 +615,7 @@ def self_test():
         raise AssertionError("missing upstream isolationtester executable")
     iso_count = sum(1 for row in rows if row["kind"] == "isolation")
     expected_perm_headers = sum(
-        (iso_dir / "expected" / f"{row['name']}.out").read_text(errors="replace").count("starting permutation:")
+        (iso_dir / "expected" / f"{row['name']}.out").read_bytes().count(b"starting permutation:")
         for row in rows
         if row["kind"] == "isolation"
     )
@@ -644,25 +643,59 @@ def self_test():
             else:
                 raise AssertionError(f"accepted malformed manifest {candidate.name}")
 
-        # Verify frozen expectation comparator, exit-code enforcement and saved divergence artifacts.
-        exp_file = tmp_path / "sample.out"
-        exp_text = (
-            "Parsed test spec with 2 sessions\n\n"
-            "starting permutation: s1a s2b\n"
-            "step s1a: NOTIFY c2, 'payload\\rkeep';\n"
-            "s2: NOTIFY \"c2\" with payload \"payload\rkeep\" from s1\n"
-            "(1 row)\n"
+        # Verify primary expected file requirement and numbered-only variants (rejecting select_distinct.out).
+        exp_dir = tmp_path / "expected_check"
+        exp_dir.mkdir()
+        (exp_dir / "select_distinct.out").write_bytes(b"distinct\n")
+        (exp_dir / "select_1.out").write_bytes(b"variant1\n")
+        try:
+            man_mod.expected_variants(exp_dir, "select")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("accepted missing primary select.out when select_distinct.out existed")
+        (exp_dir / "select.out").write_bytes(b"primary\n")
+        variants = [p.name for p in man_mod.expected_variants(exp_dir, "select")]
+        if variants != ["select.out", "select_1.out"]:
+            raise AssertionError(f"expected_variants included unrelated suite output: {variants}")
+        sibling_attempt = man_mod.classify_suite_output(
+            "regress", "select", man_mod.expected_variants(exp_dir, "select"), b"distinct\n", 0, tmp_path / "ev"
         )
-        exp_file.write_bytes(exp_text.encode("utf-8"))
-        exact = man_mod.classify_suite_output("isolation", "sample", [exp_file], exp_text, 0, tmp_path / "ev")
+        if sibling_attempt["status"] == "passed":
+            raise AssertionError("unrelated select_distinct.out transcript falsely passed select")
+
+        # Verify raw-byte comparator, CR/LF fidelity, non-UTF-8 byte distinction and artifact persistence.
+        exp_file = tmp_path / "sample.out"
+        exp_bytes = (
+            b"Parsed test spec with 2 sessions\n\n"
+            b"starting permutation: s1a s2b\n"
+            b"step s1a: NOTIFY c2, 'payload\\rkeep';\n"
+            b"s2: NOTIFY \"c2\" with payload \"payload\rkeep\" from s1\n"
+            b"(1 row)\n"
+        )
+        exp_file.write_bytes(exp_bytes)
+        exact = man_mod.classify_suite_output("isolation", "sample", [exp_file], exp_bytes, 0, tmp_path / "ev")
         if exact["status"] != "passed" or exact["first_divergence"] is not None:
             raise AssertionError(f"exact transcript with literal CR did not pass: {exact}")
 
-        cr_replaced = exp_text.replace("\r", "\n")
+        cr_replaced = exp_bytes.replace(b"\r", b"\n")
         if man_mod.classify_suite_output("isolation", "sample", [exp_file], cr_replaced, 0)["status"] == "passed":
             raise AssertionError("universal-newline translation masked CR vs LF difference")
 
-        nonzero_same = man_mod.classify_suite_output("isolation", "sample", [exp_file], exp_text, 1, tmp_path / "ev")
+        win1252_exp = tmp_path / "win1252.out"
+        win1252_exp.write_bytes(b"col\n\xe4\n(1 row)\n")
+        win1252_act = b"col\n\xe5\n(1 row)\n"
+        win1252_res = man_mod.classify_suite_output(
+            "regress", "win1252", [win1252_exp], win1252_act, 0, tmp_path / "ev"
+        )
+        if (
+            win1252_res["status"] != "differed"
+            or win1252_res["expected_sha256"] == win1252_res["actual_sha256"]
+            or Path(win1252_res["output_path"]).read_bytes() != win1252_act
+        ):
+            raise AssertionError(f"non-UTF-8 byte difference masked or corrupted on disk: {win1252_res}")
+
+        nonzero_same = man_mod.classify_suite_output("isolation", "sample", [exp_file], exp_bytes, 1, tmp_path / "ev")
         if nonzero_same["status"] == "passed":
             raise AssertionError("nonzero process exit code must never pass even with matching stdout")
 
@@ -670,14 +703,14 @@ def self_test():
             "isolation",
             "sample_0a000",
             [exp_file],
-            "setting of application name failed: ERROR:  SQLSTATE 0A000\n",
+            b"setting of application name failed: ERROR:  SQLSTATE 0A000\n",
             1,
             tmp_path / "ev",
         )
         if preamble_0a000["status"] != "unsupported" or "0A000" not in (preamble_0a000["first_error"] or ""):
             raise AssertionError(f"0A000 preamble failure misclassified: {preamble_0a000}")
 
-        missing_notify = exp_text.replace('s2: NOTIFY "c2" with payload "payload\rkeep" from s1\n', "")
+        missing_notify = exp_bytes.replace(b's2: NOTIFY "c2" with payload "payload\rkeep" from s1\n', b"")
         diff_res = man_mod.classify_suite_output(
             "isolation", "sample_notify", [exp_file], missing_notify, 0, tmp_path / "ev"
         )
@@ -689,12 +722,12 @@ def self_test():
         ):
             raise AssertionError(f"missing NOTIFY divergence or diff artifact not recorded: {diff_res}")
 
-        # Verify strict harness TAP completeness and exit-code checks.
+        # Verify strict harness TAP completeness, canary TAP enforcement and full-schedule preamble rejection.
         full_dir = tmp_path / "strict_full"
         (full_dir / "results").mkdir(parents=True)
         for sname in ("test_setup", "boolean", "char"):
-            (full_dir / "results" / f"{sname}.out").write_text("SELECT 1;\n", encoding="utf-8")
-        (full_dir / "regression.diffs").write_text("--- a\n+++ b\n@@ -1 +1 @@\n-1\n+2\n", encoding="utf-8")
+            (full_dir / "results" / f"{sname}.out").write_bytes(b"SELECT 1;\n")
+        (full_dir / "regression.diffs").write_bytes(b"--- a\n+++ b\n@@ -1 +1 @@\n-1\n+2\n")
         valid_tap = (
             "ok 1         - test_setup                                 40 ms\n"
             "# parallel group (2 tests):  boolean char\n"
@@ -723,7 +756,49 @@ def self_test():
             else:
                 raise AssertionError(f"accepted invalid strict TAP run: {bad_case[0]}")
 
-        (full_dir / "regression.diffs").write_text("", encoding="utf-8")
+        # Subsequent client startup failure during a full schedule must be rejected, never marked completed.
+        (full_dir / "results" / "char.out").write_bytes(
+            b'psql: error: connection to server at "127.0.0.1", port 5432 failed: FATAL:  invalid startup packet\n'
+        )
+        try:
+            man_mod.validate_strict_schedule_output(
+                "pg_regress", valid_tap, "", 1, full_dir, ["test_setup", "boolean", "char"], is_canary=False
+            )
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("accepted startup failure during full schedule as completed")
+
+        # Canary preamble block requires valid TAP plan and verdict, and records all suites as unexecuted.
+        canary_dir = tmp_path / "canary"
+        (canary_dir / "results").mkdir(parents=True)
+        (canary_dir / "results" / "boolean.out").write_bytes(
+            b'psql: error: connection to server at "127.0.0.1", port 5432 failed: FATAL:  invalid startup packet\n'
+        )
+        (canary_dir / "regression.diffs").write_bytes(b"diff\n")
+        try:
+            man_mod.validate_strict_schedule_output(
+                "pg_regress", "", "", 1, canary_dir, ["boolean"], total_scheduled=235, is_canary=True
+            )
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("accepted canary preamble block without TAP plan and verdict")
+        canary_ok = man_mod.validate_strict_schedule_output(
+            "pg_regress",
+            "not ok 1 - boolean 3 ms\n1..1\n",
+            "",
+            1,
+            canary_dir,
+            ["boolean"],
+            total_scheduled=235,
+            is_canary=True,
+        )
+        if canary_ok["status"] != "blocked_by_preamble" or canary_ok["unexecuted_count"] != 235:
+            raise AssertionError(f"unexpected canary block record: {canary_ok}")
+
+        (full_dir / "results" / "char.out").write_bytes(b"SELECT 1;\n")
+        (full_dir / "regression.diffs").write_bytes(b"")
         try:
             man_mod.validate_strict_schedule_output(
                 "pg_regress", valid_tap, "", 1, full_dir, ["test_setup", "boolean", "char"]
@@ -746,14 +821,16 @@ def self_test():
                 "status": "blocked_by_preamble",
                 "ran_all": False,
                 "blocker": "FATAL: invalid startup packet",
-                "executed_count": 1,
-                "unexecuted_count": 234,
+                "blocked": ["boolean"],
+                "executed_count": 0,
+                "unexecuted_count": 235,
                 "passed": [],
             },
             "isolation": {
                 "status": "completed",
                 "ran_all": True,
                 "blocker": None,
+                "blocked": [],
                 "executed_count": 130,
                 "unexecuted_count": 0,
                 "passed": ["lock-nowait"],
@@ -777,7 +854,22 @@ def self_test():
         "required_direct_regress_suites": ["comments"],
         "required_direct_isolation_suites": ["lock-nowait"],
     }
-    man_mod.check_floor(sample_report, floor)
+    man_mod.check_floor(sample_report, floor, base_floor=floor)
+
+    lowered_floor = {**floor, "regress_row_blocks": 99}
+    try:
+        man_mod.check_floor(sample_report, lowered_floor, base_floor=floor)
+    except AssertionError:
+        pass
+    else:
+        raise AssertionError("accepted candidate floor reduction below base revision")
+
+    try:
+        load_base_floor("nonexistent-base-ref-00000000")
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("accepted unresolvable --base-ref")
 
     incomplete_strict = {
         **sample_report,
@@ -787,6 +879,7 @@ def self_test():
                 "status": "completed",
                 "ran_all": True,
                 "blocker": None,
+                "blocked": [],
                 "executed_count": 129,
                 "unexecuted_count": 1,
                 "passed": ["lock-nowait"],
@@ -812,7 +905,7 @@ def self_test():
             raise AssertionError("floor check missed a regression")
     print(
         f"PostgreSQL official suite harness: {len(rows)} schedule entries, "
-        f"{iso_count} specs ({expected_perm_headers} expected permutations) and 19 negative controls verified."
+        f"{iso_count} specs ({expected_perm_headers} expected permutations) and 26 negative controls verified."
     )
 
 
@@ -831,7 +924,7 @@ def main(argv=None):
     parser.add_argument("--self-test", action="store_true", help="Verify schedules, TAP checks and negative controls")
     parser.add_argument("--calibrate", action="store_true", help="Verify runner against PostgreSQL 18.7 expectations")
     parser.add_argument("--check-floor", action="store_true", help="Enforce non-regressing baseline floors")
-    parser.add_argument("--floor-file", type=Path, default=man_mod.FLOOR_PATH)
+    parser.add_argument("--base-ref", help="Base Git revision used to reject candidate floor reductions")
     parser.add_argument("--report", type=Path, default=man_mod.DEFAULT_JSON)
     parser.add_argument("--markdown", type=Path, default=man_mod.DEFAULT_MD)
     parser.add_argument("--workers", type=int, default=None)
@@ -873,10 +966,20 @@ def main(argv=None):
 
     md = write_outputs(report, args.report, args.markdown)
     print(md, end="")
-    if args.check_floor:
-        floor = json.loads(args.floor_file.read_text(encoding="utf-8"))
-        man_mod.check_floor(report, floor)
-        print(f"Official PostgreSQL floor check passed ({args.floor_file}).")
+    try:
+        if args.calibrate:
+            upstream = runpy.run_path(str(HERE / "upstream.py"))
+            man_mod.verify_calibration(report, upstream["REGRESS"])
+        if args.check_floor:
+            floor = json.loads(man_mod.FLOOR_PATH.read_text(encoding="utf-8"))
+            base_floor = load_base_floor(args.base_ref)
+            man_mod.check_floor(report, floor, base_floor=base_floor)
+            print(f"Official PostgreSQL floor check passed ({man_mod.FLOOR_PATH}).")
+    except Exception as exc:
+        report["status"] = "failed"
+        report["error"] = str(exc)
+        write_outputs(report, args.report, args.markdown)
+        raise
     return 0
 
 

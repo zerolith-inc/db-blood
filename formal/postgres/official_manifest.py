@@ -1,4 +1,4 @@
-"""Validate upstream PostgreSQL 18.7 schedules, classify transcripts and enforce floors."""
+"""Validate upstream PostgreSQL 18.7 schedules, classify raw transcripts and enforce floors."""
 from collections import Counter
 import csv
 import difflib
@@ -28,6 +28,23 @@ VALID_AREAS = (
     "planner_explain",
     "replication_os",
 )
+NUMERIC_FLOOR_KEYS = (
+    "strict_regress_passed",
+    "strict_isolation_passed",
+    "direct_regress_passed",
+    "direct_isolation_passed",
+    "regress_row_blocks",
+)
+DEFAULT_MIN_FLOOR = {
+    "max_crashes": 0,
+    "strict_regress_passed": 0,
+    "strict_isolation_passed": 0,
+    "direct_regress_passed": 0,
+    "direct_isolation_passed": 0,
+    "regress_row_blocks": 0,
+    "required_direct_regress_suites": [],
+    "required_direct_isolation_suites": [],
+}
 ROW_COUNT_RE = re.compile(r"^\(\d+ rows?\)$", re.M)
 SEVERITY_DIAG_RE = re.compile(r"(?:ERROR|FATAL):\s+([^\n]+)")
 HARNESS_DIAG_RE = re.compile(
@@ -36,16 +53,24 @@ HARNESS_DIAG_RE = re.compile(
     r"lock wait query failed:|PQconsumeInput failed:)[^\n]*)$",
     re.M,
 )
+PREAMBLE_BLOCKER_RE = re.compile(
+    r"(?:psql: error: connection to server|Connection \d+ failed:|"
+    r"setting of application name failed:|prepare of lock wait query failed:)[^\n]*"
+)
 TAP_VERDICT_RE = re.compile(r"^(ok|not ok)\s+(\d+)\s+[-+]\s+(\S+)(?:\s|$)")
 TAP_PLAN_RE = re.compile(r"^1\.\.(\d+)\s*$", re.M)
 
 
-def sha256_text(text):
-    return sha256(text.encode("utf-8", "replace")).hexdigest()
+def sha256_bytes(data):
+    return sha256(data).hexdigest()
 
 
-def read_transcript(path):
-    return Path(path).read_bytes().decode("utf-8", "replace")
+def decode_display(data):
+    return data.decode("utf-8", "backslashreplace")
+
+
+def count_row_blocks(data):
+    return len(ROW_COUNT_RE.findall(decode_display(data)))
 
 
 def rel_or_str(path):
@@ -74,11 +99,15 @@ def parse_schedule(path):
 
 
 def expected_variants(expected_dir, name):
+    expected_dir = Path(expected_dir)
     primary = expected_dir / f"{name}.out"
-    extras = sorted(expected_dir.glob(f"{name}_*.out"))
-    variants = ([primary] if primary.is_file() else []) + [p for p in extras if p.is_file()]
-    if not variants:
-        raise ValueError(f"missing expected output for {name} in {expected_dir}")
+    if not primary.is_file():
+        raise ValueError(f"missing primary expected output for {name} in {expected_dir}")
+    numbered_re = re.compile(rf"^{re.escape(name)}_[0-9]+\.out$")
+    extras = sorted(
+        p for p in expected_dir.glob(f"{name}_*.out") if p.is_file() and numbered_re.match(p.name)
+    )
+    variants = [primary, *extras]
     if any(p.stat().st_size == 0 for p in variants):
         raise ValueError(f"empty expected output for {name} in {expected_dir}")
     return variants
@@ -132,7 +161,8 @@ def load_manifest(manifest_path=MANIFEST, regress_dir=None):
     return rows
 
 
-def extract_diagnostics(actual_text, returncode):
+def extract_diagnostics(actual_bytes, returncode):
+    actual_text = decode_display(actual_bytes)
     diags = [m.strip() for m in SEVERITY_DIAG_RE.findall(actual_text) if m.strip()]
     for m in HARNESS_DIAG_RE.findall(actual_text):
         cleaned = m.strip()
@@ -147,9 +177,9 @@ def extract_diagnostics(actual_text, returncode):
     return unsupported, other, first_error
 
 
-def compute_first_divergence(kind, expected_text, actual_text):
-    exp_lines = expected_text.split("\n")
-    act_lines = actual_text.split("\n")
+def compute_first_divergence(kind, expected_bytes, actual_bytes):
+    exp_lines = decode_display(expected_bytes).split("\n")
+    act_lines = decode_display(actual_bytes).split("\n")
     limit = min(len(exp_lines), len(act_lines))
     idx = next((i for i in range(limit) if exp_lines[i] != act_lines[i]), limit)
     divergence = {
@@ -170,7 +200,7 @@ def compute_first_divergence(kind, expected_text, actual_text):
     return divergence
 
 
-def persist_case_evidence(artifacts_dir, kind, name, primary_expected, actual_text):
+def persist_case_evidence(artifacts_dir, kind, name, primary_expected_bytes, actual_bytes):
     if artifacts_dir is None:
         return {}
     root = Path(artifacts_dir)
@@ -178,12 +208,11 @@ def persist_case_evidence(artifacts_dir, kind, name, primary_expected, actual_te
     diff_file = root / "diffs" / kind / f"{name}.diff"
     out_file.parent.mkdir(parents=True, exist_ok=True)
     diff_file.parent.mkdir(parents=True, exist_ok=True)
-    with out_file.open("w", encoding="utf-8", newline="") as fh:
-        fh.write(actual_text)
+    out_file.write_bytes(actual_bytes)
     diff_text = "".join(
         difflib.unified_diff(
-            primary_expected.splitlines(True),
-            actual_text.splitlines(True),
+            decode_display(primary_expected_bytes).splitlines(True),
+            decode_display(actual_bytes).splitlines(True),
             fromfile=f"expected/{name}.out",
             tofile=f"results/{kind}/{name}.out",
             n=3,
@@ -194,17 +223,21 @@ def persist_case_evidence(artifacts_dir, kind, name, primary_expected, actual_te
     return {"output_path": rel_or_str(out_file), "diff_path": rel_or_str(diff_file)}
 
 
-def classify_suite_output(kind, name, expected_files, actual_text, returncode=0, artifacts_dir=None):
+def classify_suite_output(kind, name, expected_files, actual_bytes, returncode=0, artifacts_dir=None):
+    if not isinstance(actual_bytes, (bytes, bytearray)):
+        raise TypeError("actual_bytes must be raw bytes")
+    actual_bytes = bytes(actual_bytes)
+    expected_blobs = [(p, p.read_bytes()) for p in expected_files]
     if returncode == 0:
-        matched = next((p for p in expected_files if read_transcript(p) == actual_text), None)
+        matched = next(((p, blob) for p, blob in expected_blobs if blob == actual_bytes), None)
         if matched is not None:
-            matched_text = read_transcript(matched)
-            digest = sha256_text(matched_text)
-            rows = len(ROW_COUNT_RE.findall(matched_text))
+            matched_file, matched_bytes = matched
+            digest = sha256_bytes(matched_bytes)
+            rows = count_row_blocks(matched_bytes)
             return {
                 "status": "passed",
                 "returncode": 0,
-                "expected_file": matched.name,
+                "expected_file": matched_file.name,
                 "expected_sha256": digest,
                 "actual_sha256": digest,
                 "row_blocks": rows,
@@ -215,32 +248,31 @@ def classify_suite_output(kind, name, expected_files, actual_text, returncode=0,
                 "first_divergence": None,
             }
 
-    primary_file = expected_files[0]
-    primary_expected = read_transcript(primary_file)
-    expected_rows = len(ROW_COUNT_RE.findall(primary_expected))
-    observed_rows = len(ROW_COUNT_RE.findall(actual_text))
-    unsupported, other, first_error = extract_diagnostics(actual_text, returncode)
+    primary_file, primary_bytes = expected_blobs[0]
+    expected_rows = count_row_blocks(primary_bytes)
+    observed_rows = count_row_blocks(actual_bytes)
+    unsupported, other, first_error = extract_diagnostics(actual_bytes, returncode)
     if returncode != 0 and unsupported > 0 and other == 0 and all(
-        read_transcript(p) != actual_text for p in expected_files
+        blob != actual_bytes for _, blob in expected_blobs
     ):
         status = "unsupported"
     elif returncode == 0 and unsupported > 0 and other == 0:
         status = "unsupported"
     else:
         status = "differed"
-    paths = persist_case_evidence(artifacts_dir, kind, name, primary_expected, actual_text)
+    paths = persist_case_evidence(artifacts_dir, kind, name, primary_bytes, actual_bytes)
     return {
         "status": status,
         "returncode": returncode,
         "expected_file": primary_file.name,
-        "expected_sha256": sha256_text(primary_expected),
-        "actual_sha256": sha256_text(actual_text),
+        "expected_sha256": sha256_bytes(primary_bytes),
+        "actual_sha256": sha256_bytes(actual_bytes),
         "row_blocks": observed_rows,
         "expected_row_blocks": expected_rows,
         "unsupported_errors": unsupported,
         "other_errors": other,
         "first_error": first_error,
-        "first_divergence": compute_first_divergence(kind, primary_expected, actual_text),
+        "first_divergence": compute_first_divergence(kind, primary_bytes, actual_bytes),
         **paths,
     }
 
@@ -266,7 +298,17 @@ def parse_tap_verdicts(stdout_text):
     return passed, failed, numbers
 
 
-def validate_strict_schedule_output(tool, stdout_text, stderr_text, returncode, full_dir, manifest_names):
+def find_preamble_blocker(raw_bytes):
+    match = PREAMBLE_BLOCKER_RE.search(decode_display(raw_bytes))
+    if not match:
+        return None
+    return re.sub(r"\bport \d+\b", "port <ephemeral>", match.group(0).strip())
+
+
+def validate_strict_schedule_output(
+    tool, stdout_text, stderr_text, returncode, out_dir, manifest_names, *, total_scheduled=None, is_canary=False
+):
+    scheduled_total = len(manifest_names) if total_scheduled is None else total_scheduled
     if returncode not in (0, 1):
         raise RuntimeError(
             f"{tool} failed with infrastructure exit code {returncode}: {(stderr_text or stdout_text).strip()}"
@@ -285,15 +327,20 @@ def validate_strict_schedule_output(tool, stdout_text, stderr_text, returncode, 
         raise RuntimeError(
             f"{tool} incomplete TAP results (missing={missing[:5]}, unexpected={unexpected[:5]})"
         )
-    empty_outputs = [
-        name
-        for name in manifest_names
-        if not (Path(full_dir) / "results" / f"{name}.out").is_file()
-        or (Path(full_dir) / "results" / f"{name}.out").stat().st_size == 0
-    ]
+
+    out_root = Path(out_dir)
+    empty_outputs = []
+    transcripts = {}
+    for name in manifest_names:
+        res_path = out_root / "results" / f"{name}.out"
+        if not res_path.is_file() or res_path.stat().st_size == 0:
+            empty_outputs.append(name)
+        else:
+            transcripts[name] = res_path.read_bytes()
     if empty_outputs:
         raise RuntimeError(f"{tool} produced missing or empty result transcripts: {empty_outputs[:5]}")
-    diffs_file = Path(full_dir) / "regression.diffs"
+
+    diffs_file = out_root / "regression.diffs"
     diffs_bytes = diffs_file.stat().st_size if diffs_file.is_file() else 0
     if returncode == 0 and failed:
         raise RuntimeError(f"{tool} exited 0 despite failed TAP suites: {failed[:5]}")
@@ -301,16 +348,48 @@ def validate_strict_schedule_output(tool, stdout_text, stderr_text, returncode, 
         raise RuntimeError(
             f"{tool} exited 1 without failed TAP suites or non-empty regression.diffs (diffs_bytes={diffs_bytes})"
         )
+
+    blocked = []
+    first_blocker = None
+    for name in failed:
+        blocker = find_preamble_blocker(transcripts[name])
+        if blocker is not None:
+            blocked.append(name)
+            if first_blocker is None:
+                first_blocker = blocker
+
+    if blocked:
+        if not is_canary:
+            raise RuntimeError(
+                f"{tool} encountered connection/preamble failure during full schedule on "
+                f"{blocked[:5]}: {first_blocker}"
+            )
+        return {
+            "status": "blocked_by_preamble",
+            "ran_all": False,
+            "crashed": False,
+            "exit_code": None,
+            "blocker": first_blocker,
+            "passed": [],
+            "failed": [],
+            "blocked": blocked,
+            "executed_count": 0,
+            "unexecuted_count": scheduled_total,
+            "returncode": returncode,
+            "diffs_bytes": diffs_bytes,
+        }
+
     return {
         "status": "completed",
-        "ran_all": True,
+        "ran_all": len(manifest_names) == scheduled_total,
         "crashed": False,
         "exit_code": None,
         "blocker": None,
         "passed": passed,
         "failed": failed,
+        "blocked": [],
         "executed_count": len(manifest_names),
-        "unexecuted_count": 0,
+        "unexecuted_count": scheduled_total - len(manifest_names),
         "returncode": returncode,
         "diffs_bytes": diffs_bytes,
     }
@@ -365,7 +444,28 @@ def summarize_report(report):
     report["areas"] = {k: dict(v) for k, v in area_counts.items() if v["total"] > 0}
 
 
-def check_floor(report, floor):
+def check_floor_monotonic(base_floor, current_floor):
+    if current_floor["max_crashes"] > base_floor["max_crashes"]:
+        raise AssertionError(
+            f"floor max_crashes loosened above base revision "
+            f"({current_floor['max_crashes']} > {base_floor['max_crashes']})"
+        )
+    for key in NUMERIC_FLOOR_KEYS:
+        if current_floor[key] < base_floor[key]:
+            raise AssertionError(
+                f"floor {key} reduced below base revision ({current_floor[key]} < {base_floor[key]})"
+            )
+    for key in ("required_direct_regress_suites", "required_direct_isolation_suites"):
+        removed = sorted(set(base_floor[key]) - set(current_floor[key]))
+        if removed:
+            raise AssertionError(f"floor {key} removed required suites from base revision: {removed}")
+
+
+def check_floor(report, floor, base_floor=None):
+    check_floor_monotonic(DEFAULT_MIN_FLOOR, floor)
+    if base_floor is not None:
+        check_floor_monotonic(base_floor, floor)
+
     dx = report["direct_execution"]
     crashes = len(report["crashes"])
     if crashes > floor["max_crashes"]:
@@ -385,14 +485,16 @@ def check_floor(report, floor):
                 or strict.get("unexecuted_count") != 0
                 or strict.get("executed_count") != expected_total
                 or strict.get("blocker") is not None
+                or strict.get("blocked")
             ):
                 raise AssertionError(f"incomplete strict_harness completion for {kind}: {strict}")
         elif st == "blocked_by_preamble":
             if (
                 strict.get("ran_all") is not False
                 or not strict.get("blocker")
-                or strict.get("executed_count", 0) < 1
-                or strict.get("executed_count", 0) + strict.get("unexecuted_count", 0) != expected_total
+                or strict.get("executed_count") != 0
+                or strict.get("unexecuted_count") != expected_total
+                or not strict.get("blocked")
             ):
                 raise AssertionError(f"invalid strict_harness preamble block record for {kind}: {strict}")
         else:
