@@ -6,7 +6,7 @@ import socket
 import sys
 import tempfile
 
-from psycopg import conninfo, pq
+from psycopg import pq
 
 ext = runpy.run_path(str(Path(__file__).with_name("extended_process.py")))
 local = ext["local"]
@@ -120,18 +120,17 @@ def run(workload):
             del os.environ[name]
     with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
         root = Path(tmp)
+        local["configure"](root)
+        port = local["free_port"]()
         if len(sys.argv) == 1:
-            with client["compat"]["endpoint"](root / "ref") as dsn:
-                target = conninfo.conninfo_to_dict(dsn)
-                workload(client["local_dsn"](target["host"], target["port"], target["user"], target["dbname"]))
+            server = local["postgres_reference"](root, port)
         else:
             executable, = sys.argv[1:]
-            local["configure"](root)
             data = root / "data"
             data.mkdir(mode=0o700)
-            port = local["free_port"]()
-            with local["running"](executable, data, port):
-                workload(client["local_dsn"](local["HOST"], port))
+            server = local["running"](executable, data, port)
+        with server:
+            workload(client["local_dsn"](local["HOST"], port))
 
 
 if __name__ == "__main__":

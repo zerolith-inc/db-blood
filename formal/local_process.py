@@ -54,6 +54,32 @@ def configure(root):
                       ZEROLITH_ADMIN_FILE=str(verifier))
 
 
+@contextmanager
+def postgres_reference(root, port):
+    """Use the configured verifier on TCP. Only bootstrap uses the private Unix socket."""
+    data = root / "pg"
+    subprocess.run(["initdb", "-D", data, "-U", "postgres", "--no-locale", "-E", "UTF8",
+                    "--auth-local=trust", "--auth-host=reject"], check=True, stdout=subprocess.DEVNULL)
+    (data / "pg_hba.conf").write_text(
+        "local postgres postgres trust\nhostnossl main postgres 127.0.0.1/32 scram-sha-256\n"
+    )
+    ctl = ["pg_ctl", "-D", data, "-w", "-s"]
+    try:
+        options = f"-k {root} -h {HOST} -p {port}"
+        subprocess.run([*ctl, "-o", options, "-l", root / "log", "start"], check=True)
+        with psycopg.connect(host=str(root), port=port, user="postgres", dbname="postgres",
+                             require_auth="none", autocommit=True) as admin:
+            if admin.info.server_version != 180007:
+                raise AssertionError("expected PostgreSQL 18.7")
+            admin.execute("CREATE DATABASE main")
+            verifier = (root / "operator").read_text().strip()
+            admin.execute(psycopg.sql.SQL("ALTER ROLE postgres PASSWORD {}").format(verifier))
+        yield
+    finally:
+        if (data / "postmaster.pid").exists():
+            subprocess.run([*ctl, "-m", "immediate", "stop"], check=True)
+
+
 def server_env():
     return {name: value for name, value in os.environ.items() if not name.startswith("PG")}
 

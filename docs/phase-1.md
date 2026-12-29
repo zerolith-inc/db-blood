@@ -139,6 +139,10 @@ Setting retention to zero seconds disables ordinary historical reads. The databa
 | sqlx, PostgreSQL JDBC | Use connection pools, prepared statements, NULL and binary values, rollbacks and connection reuse after errors. |
 | Drizzle, Prisma, SQLAlchemy with Alembic, Django ORM, Active Record | With standard PostgreSQL connection settings, run migrations, fetch related data, create, read, update and delete records, handle unique constraint violations, roll back and reconnect. |
 
+Both psql checks connect to the `main` database over loopback TCP as
+`postgres` and require SCRAM-SHA-256 on both servers. The reference uses
+a private Unix socket only to create the database and install the verifier.
+
 The [psql DML check](../formal/psql_dml.py) covers a single bound UPDATE
 assignment, DELETE with an equality predicate and RETURNING columns or
 `*`, and a single `count(*)` target with an optional equality predicate.
