@@ -65,6 +65,28 @@ zerolith branch diff main trial --json
 
 At this point, `main` still contains the two original rows. Only `trial` has the extra column, and only row 2 remains there. The same results must hold after a server restart. This is the first demo we plan to show. **Completing Phase 1 also requires the failure and compatibility tests below.**
 
+### Pagination in the first local management server
+
+The following list, history and diff commands are planned for the first local management server. The current executable accepts only `start`.
+
+#### List branches and snapshots
+
+`branch list` and `snapshot list` return one complete JSON result. Name lookups follow the same pages. The CLI discards partial results if any fetch fails.
+
+Scoped `GET /branches` and `GET /snapshots` return increasing IDs. Each page fits in 64 MiB after JSON encoding. Repeat the same optional positive `limit` with the returned `cursor` until the cursor is absent. Start again on 410, including after a database version change or branch expiry changes the list.
+
+#### Inspect committed activity
+
+Run `zerolith history --branch-id 3 --limit 10 --json` or `GET /history?branch_id=3&limit=10`. IDs survive retirement and reuse. Omit the branch filter for snapshots. Filter by exact `--agent-id`, `--run-id` or inclusive `--from-version` and `--to-version`. HTTP uses underscores.
+
+`activity` records each committed SQL write transaction once in order. Local `postgres` has no agent or run even with `application_name`. Expiry logs `expire` with a null principal. Reads, rollback, allocations, rejections and retries add nothing. Legacy writes stay unattributed. Receipts outlive activity.
+
+#### Compare and page through changes
+
+Run `zerolith branch diff main trial --limit 2 --json` or `GET /diff?left=0&right=3&limit=2`. Pages start on the left. Pin both heads or select versions or Unix seconds with `--left-version`, `--left-at` and their right equivalents. The server pins the base too. A change over the 64 MiB page limit returns 413.
+
+Repeat options with `--cursor TOKEN` or `&cursor=TOKEN`. Each API retains 32 scans of 64 cursors, checks access on every page and excludes later commits. Rescan on 410 after eviction, five idle minutes, restart or event expiry.
+
 ### Permissions and access
 
 - To hand off the work, an administrator grants the agent connect, read and write permissions on `trial` and the corresponding SQL role. The agent can then obtain time-limited credentials. The password is available only once, at issuance. These credentials cannot connect to `main`.
@@ -88,6 +110,17 @@ zerolith branch create B --from-template main --at 12
 zerolith branch create A/staging --from A
 zerolith branch create B/staging --from B
 ```
+
+To assign a request ID on the first call, supply both immutable IDs.
+For example, if A has ID 1, run
+`zerolith branch create staging --parent-id 1 --from id:1 --request-id r`.
+Use a single name with `--parent-id`. The source may be a different branch
+ID in the same scope or a snapshot selected with `--snapshot ID`.
+
+For a named path such as `A/staging`, let the CLI generate the request ID.
+Retry with that ID and the original arguments. If the journal is missing,
+use `zerolith request show r` with your request ID or supply the original
+parent and source IDs. The CLI refuses to resolve names again.
 
 - **Fork ancestry and authorization scope are independent.** A and B are separate protected production branches. Neither inherits the shared template's permissions or prior history. Later schema changes on `main` leave existing customer branches unchanged. Rolling changes out to all customers at once is outside Phase 1. Regular forks and restores stay within the same scope. You cannot initialize a customer from another customer or from masked data.
 - **Branch names resolve within a parent, and snapshot names resolve within an isolation scope.** For a user authorized only for A, the existence of B must have no effect on listings, counts, errors, statistics, diffs or retry results. Check this property when reusing pooled connections as well.
@@ -456,6 +489,7 @@ Inside an explicit transaction, the server reports changes at the end of the Que
 - Each database has one leader that orders writes across all branches. A former leader cannot resume writes on its own when it rejoins.
 - The database first records committed changes in a write-ahead log (WAL) for recovery. Branches share sorted, read-only files and store only the child's changes separately. You can fork even when S3 transfers lag, as long as the required log is available.
 - A write may have succeeded even if you lost the response. Look up or retry a management operation with the same ID. The server also records final duplicate-name errors. Blindly retrying ordinary SQL may apply a change twice. For explicit transactions, you can look up the commit outcome using a tracking ID obtained before writing. If the evidence is lost, the outcome is unknown.
+- A gateway timeout can hide a committed branch or snapshot change. When the outcome is uncertain, the CLI reports the saved `request_id`, the selected source or target as `target_id`, and the destination `parent_id` if present. Use `zerolith request show REQUEST_ID` to check the result. If you lose the local journal, replay only with the original IDs and arguments. A reused name can select a different resource.
 - After disk loss, [external restore](archive-gc.md) stops at the reported position, even if complete WAL exists beyond it. If required data is missing, the restore fails without falling back to an earlier position.
 - The [S3 restore test](../formal/s3_restore.py) fetches data anonymously from a disposable local S3-compatible server. Repeatedly fetching the same data with WAL through position 13 still stops at the requested position 12. A 404 for a required run, a WAL file one byte short or a server outage prevents publication of the restored database even if local files with matching names exist. Creating and selecting publication records, authenticated transfers and database server integration require separate verification.
 - `zerolith status` shows the committed position and the external recovery point separately. If transfer failures leave too little free space, the server limits new writes and preserves the history needed for recovery.

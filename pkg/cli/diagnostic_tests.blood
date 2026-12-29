@@ -1,0 +1,128 @@
+namespace command
+
+// Deliver the actual drop, then substitute a complete gateway error for
+// the committed receipt. Replay checks the journal before control.submit.
+priv layer Gateway(db: str, dir: str): Transport needs { std.sys.Fs, std.sys.Random, commit.Events } {
+    fn send(req: Request) -> Reply {
+        let stage = if req.method == "DELETE" { Stage.Replay } else { Stage.Normal }
+        let result: Option<Reply> = try exchange(db, dir, stage, req)
+        let .Some(reply) = result else { return .{ status: 599, body: "unexpected exchange" } }
+        if req.method != "DELETE" { return reply }
+        assert reply.status == 200
+        .{ status: 504, body: "Gateway Timeout" }
+    }
+}
+
+@tag("live")
+test "command recovers a committed drop behind a gateway timeout after journal loss and name reuse" {
+    provide { std.sys.Host, commit.Silent } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = tmp.join("db")?
+        let dir = tmp.join("journal")?
+        let clean = tmp.join("empty")?
+        std.sys.Fs.make_dir_all(db)?
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+        std.sys.Fs.create_dir_mode(clean, 0o700)?
+        let store = branches.Database.open(db, .Create, .{ bytes: [2; 16] })?
+        branches.Database.close(move store)
+        let create = parse(["branch", "create", "trial", "--from", "main"])?
+        let lost = provide { Gateway(db, dir) } {
+            assert run(dir, create).status == 201
+            run(dir, parse(["branch", "drop", "trial", "--json"])?)
+        }
+        provide { Api(db, clean, .Normal) } {
+            assert run(clean, create).status == 201
+            assert lost.status == 503
+            let body = std.json.Value.parse(lost.body)?
+            let .Some(key) = body.get("request_id")?.as_str() else { fail Error.Invalid }
+            let .Some(target) = body.get("target_id")?.as_u64() else { fail Error.Invalid }
+            assert body.len() == 4 && target == 1
+            assert body.get("code")?.as_str() == .Some("unavailable")
+            assert body.get("retry")?.as_str() == .Some("same_request_id")
+            let original = run(clean, parse(["request", "show", key.clone()])?)
+            assert original.status == 200 && std.json.Value.parse(original.body)?.get("version")?.as_u64() == .Some(2)
+            let replay = run(clean, parse(["branch", "drop", "id:$target", "--request-id", key])?)
+            assert replay.status == 200 && replay.body == original.body
+            assert run(clean, parse(["branch", "list"])?).body.contains(r#""id":3,"name":"trial""#)
+        }
+    }
+}
+
+priv layer Diagnostic(path: str, status: u16, body: str): Transport {
+    fn send(req: Request) -> Reply {
+        if req.method == "GET" && req.path == "$BASE/branches" {
+            return .{ status: 200, body: r#"{"branches":[{"id":7,"name":"A"},{"id":8,"name":"source"}]}"# }
+        }
+        if req.path == path { return .{ status, body: body.clone() } }
+        assert req.method == "GET" && req.path == "/v1/context"
+        .{ status: 200, body: CONTEXT }
+    }
+}
+
+@tag("native")
+test "command retains the saved source and parent on uncertain gateway replies" {
+    for status in [302u16, 408, 429, 500, 502, 503, 504, 599] {
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed,
+            Diagnostic("$BASE/branches", status, r#"{"code":"failed","retry":"retry"}"#) } {
+            std.sys.Fs.make_dir_all("data")?
+            let create = parse(["branch", "create", "A/trial", "--from", "source"])?
+            let reply = run("data", create)
+            assert reply.status == 503
+            let body = std.json.Value.parse(reply.body)?
+            let .Some(key) = body.get("request_id")?.as_str() else { fail Error.Invalid }
+            assert body.len() == 5 && body.get("target_id")?.as_u64() == .Some(8)
+            assert body.get("parent_id")?.as_u64() == .Some(7)
+            assert body.get("code")?.as_str() == .Some("unavailable")
+            assert body.get("retry")?.as_str() == .Some("same_request_id")
+            let retry = parse(["branch", "create", "A/trial", "--from", "source", "--request-id", key])?
+            let .Ready(saved) = prepare("data", owner(), retry, .None)? else { fail Error.Invalid }
+            assert saved.id == 8 && saved.parent_id == .Some(7)
+        }
+    }
+}
+
+@tag("native")
+test "command retains supplied keys and server guidance at context, outcome and mutation failures" {
+    let drop = parse(["branch", "drop", "id:7", "--request-id", "known"])?
+    let show = parse(["request", "show", "known"])?
+    for (cmd, path) in [(drop.clone(), "/v1/context"), (show.clone(), "/v1/context"),
+                        (show, "$BASE/requests/known"), (drop, "$BASE/branches/7")] {
+        let denied = control.failure(401, "unauthorized", .None, "authenticate")
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed, Diagnostic(path, denied.status, denied.body) } {
+            std.sys.Fs.make_dir_all("data")?
+            let reply = run("data", cmd)
+            assert reply.status == 401
+            let body = std.json.Value.parse(reply.body)?
+            assert body.get("request_id")?.as_str() == .Some("known")
+            assert body.get("code")?.as_str() == .Some("unauthorized")
+            assert body.get("retry")?.as_str() == .Some("authenticate")
+            if path == "/v1/context" { assert std.sys.Fs.list("data")?.is_empty() && body.len() == 3 }
+        }
+    }
+}
+
+@tag("native")
+test "command distinguishes matching throttling guidance from a foreign rejection" {
+    let cmd = parse(["branch", "drop", "id:7", "--request-id", "known"])?
+    let busy = control.failure(429, "busy", .Some("known"), "lookup_request")
+    let foreign = control.failure(409, "conflict", .Some("other"), "new_request_id")
+    for error in [busy, foreign, control.Response { status: 403, body: "upstream failure" }] {
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed, Diagnostic("$BASE/branches/7", error.status, error.body) } {
+            std.sys.Fs.make_dir_all("data")?
+            let reply = run("data", cmd)
+            let body = std.json.Value.parse(reply.body)?
+            assert body.get("request_id")?.as_str() == .Some("known")
+            assert body.get("target_id")?.as_u64() == .Some(7) && body.len() == 4
+            if error.status == 429 {
+                assert reply.status == 429
+                assert body.get("code")?.as_str() == .Some("busy")
+                assert body.get("retry")?.as_str() == .Some("lookup_request")
+            } else {
+                assert reply.status == 503
+                assert body.get("code")?.as_str() == .Some("unavailable")
+                assert body.get("retry")?.as_str() == .Some("same_request_id")
+            }
+        }
+    }
+}

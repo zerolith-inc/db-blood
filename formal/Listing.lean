@@ -37,6 +37,11 @@ theorem same_permissions (roots : List Root) (xs ys : List Nat)
     simp [same]
   simp only [visible, eq]
 
+-- At an unchanged cut, splitting after any visible prefix loses no rows.
+theorem pages (roots : List Root) (allowed : Option (List Nat)) (n : Nat) :
+    (visible roots allowed).take n ++ (visible roots allowed).drop n = visible roots allowed :=
+  List.take_append_drop n _
+
 end Listing
 
 namespace Activity
