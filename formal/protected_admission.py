@@ -211,6 +211,29 @@ def expired_waiter(proc, stack, connect, main):
     check(writes(ttl["version"]), [spare_id] * 2 + [0] * 12)
 
 
+def sync_while_locked(proc, main, holder, waiter):
+    # Give main the last grant. Sync in the explicit transaction keeps
+    # the lock, so even repeated wakeups cannot give the waiter a turn.
+    check(main.execute("SELECT * FROM items ORDER BY id").fetchone(), (1, "base"))
+    with ExitStack() as stack:
+        sock = stack.enter_context(socket.socket(fileno=os.dup(holder.pgconn.socket)))
+        sock.settimeout(5)
+        reader = stack.enter_context(sock.makefile("rb"))
+        remaining = 8
+        with stepping(proc) as until:
+            sock.sendall(frames["message"](b"S") * remaining)
+            finish = burst(stack, main, 80, 1)
+            while main.pgconn.socket not in until(main.pgconn.socket, sock):
+                check(frames["receive"](reader), (b"Z", b"T"))
+                remaining -= 1
+                if not remaining:
+                    raise AssertionError("explicit Sync pipeline drained before main")
+        finish()
+        for _ in range(remaining):
+            check(frames["receive"](reader), (b"Z", b"T"))
+        check(select.select([waiter.pgconn.socket], [], [], 0)[0], [])
+
+
 def sync_release(proc, stack, connect, main, spare, a, x):
     holder, waiter = connect("A"), connect("A")
     wire = frames["wire"]
@@ -321,6 +344,7 @@ def exercise(root):
         prefix = local["next_result"](waiter, time.monotonic() + 5, "missing suspended prefix")
         check((prefix.command_status, waiter.pgconn.is_busy()), (b"UPDATE 1", True))
         local["query"](left, "INSERT INTO items VALUES (3,'spare')", [{"tag": "INSERT 0 1"}])
+        sync_while_locked(proc, main, holder, waiter)
         # A still has four runnable sessions. Its blocked fifth session
         # cannot count as a grant and give B consecutive turns.
         cut = cli("history")["cut"]
