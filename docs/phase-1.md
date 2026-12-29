@@ -492,12 +492,15 @@ Before staging a checkpoint, the writer verifies the selected manifest, runs,
 head and complete WAL. It rechecks both generations and the selected manifest
 before publication and cleanup. A mismatch stops the switch and leaves the
 previous WAL available for repair. Recovery rechecks the selected generation
-before removing old files. A complete temporary archive receipt in the active
+before removing old files. Every complete archive receipt in the active
 log must match its checksum, the selected manifest and the digest of a WAL
 prefix ending at a frame boundary or zero. Recovery accepts interrupted
 writes and zero-filled staging without promoting a temporary receipt.
 Recovery and checkpoint staging retire validated temporary receipts while
-the source WAL still exists. A local checkpoint with a publication receipt
+the source WAL still exists. A temporary receipt in a retired log therefore
+stops recovery. Numbered verification directories may contain unrelated
+files, but a nested journal stops recovery before repair or collection.
+A local checkpoint with a publication receipt
 or a held archive pin stores one fixed-size `cutover.v1` in the next log.
 It binds the two manifest digests, the previous WAL length and digest,
 the prior receipt and the held copy to that switch. It is never a restore
