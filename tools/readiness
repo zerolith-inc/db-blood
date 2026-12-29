@@ -111,7 +111,7 @@ def graph(matches, cases):
         key = case["invariant"]
         binding = invs[key]["impl_binding"]
         source = "formal/" + case["source"]
-        require(all(case.values()) and source in {x.get("path") for x in binding["verified_by"]}
+        require(all(v and v.strip() for v in case.values()) and source in {x.get("path") for x in binding["verified_by"]}
                 and Path(source).is_file(), f"{key}: missing verifier or condition")
         links = [name for name, flow in flows.items() if key in flow["invariants"]]
         require(links, f"no acceptance flow for {key}")
@@ -265,9 +265,27 @@ def reference_counts(output):
         count = len(path.read_text().splitlines())
         require(count and f"{path.name}: matched {count} simple Query messages" in output,
                 f"missing transcript: {path}")
-    counts = [int(n) for n in re.findall(r"^Ran (\d+) tests in ", output, re.M)]
-    require(len(counts) >= 5 and all(n >= floor for n, floor in zip(counts[:5], [27, 5, 47, 20, 7]))
-            and output.splitlines().count("OK") >= 5, f"incomplete PostgreSQL schedules: {counts}")
+    all_runs = [int(n) for n in re.findall(r"^Ran (\d+) tests? in ", output, re.M)]
+    ok_runs = [int(n) for n in re.findall(r"^Ran (\d+) tests? in [^\n]+\n\nOK$", output, re.M)]
+    require(len(all_runs) >= 5 and all_runs == ok_runs and all(n >= 1 for n in ok_runs),
+            f"incomplete PostgreSQL schedules: {all_runs}")
+    for suite, floor in [("isolation.py", 27), ("extended.py", 5), ("contention.py", 47),
+                         ("portals.py", 20), ("transfer.py", 7)]:
+        esc = re.escape(suite)
+        blocks = re.findall(
+            rf"^PostgreSQL suite: {esc}\n((?:(?!^PostgreSQL suite(?: ok)?: ).*\n)+)PostgreSQL suite ok: {esc}$",
+            output, re.M,
+        )
+        require(bool(blocks), f"missing PostgreSQL schedule block {suite}")
+        suite_max = 0
+        for block in blocks:
+            block_all = [int(n) for n in re.findall(r"^Ran (\d+) tests? in ", block, re.M)]
+            block_ok = [int(n) for n in re.findall(r"^Ran (\d+) tests? in [^\n]+\n\nOK$", block, re.M)]
+            require(bool(block_ok) and block_all == block_ok and all(n >= 1 for n in block_ok),
+                    f"incomplete PostgreSQL schedule {suite}")
+            suite_max = max(suite_max, max(block_ok))
+        require(suite_max >= floor,
+                f"missing or reduced PostgreSQL schedule {suite} (need >= {floor})")
 
 
 def tcp_witnesses(output):
@@ -318,7 +336,7 @@ def tcp_witnesses(output):
 
 
 def protocol_witnesses(output):
-    lines = set(output.splitlines())
+    raw_lines = output.splitlines()
     required = []
     for server in ("PostgreSQL 18.7", "Blood"):
         required.append(f"{server}: unnamed extended cycles matched.")
@@ -327,14 +345,18 @@ def protocol_witnesses(output):
         required.append(f"{server}: unnamed extended controls rejected wrong rows, DataRow and response order.")
     for server in ("PostgreSQL 18.7", "M6 local"):
         required.append(f"{server}: pgJDBC startup and standalone application_name changes matched.")
-        required.append(f"{server}: SET transaction, rollback and batch checked, 66 startup mutations rejected.")
+        m = re.findall(rf"^{re.escape(server)}: SET transaction, rollback and batch checked, (\d+) startup mutations rejected\.$",
+                       output, re.M)
+        require(len(m) == 1 and int(m[0]) >= 66, f"missing or reduced {server} startup mutation checks")
+        required.append(f"{server}: SET transaction, rollback and batch checked, {m[0]} startup mutations rejected.")
         required.append(f"{server}: transaction warnings matched via psql, libpq and Simple Query frames.")
     for case in ("transaction", "batch"):
         expected = f"M6 local: SET {case} matched PostgreSQL."
-        require(expected in lines, f"missing SET {case} outcome")
+        observed = [line for line in raw_lines if line.startswith(f"M6 local: SET {case} ")]
+        require(observed == [expected], f"missing or ambiguous SET {case} outcome")
         required.append(expected)
     for line in required:
-        require(line in lines, f"missing observation: {line}")
+        require(raw_lines.count(line) == 1, f"missing or duplicate observation: {line}")
     return required
 
 
@@ -396,13 +418,19 @@ def witnesses(stage, report, output):
             "M3 PostgreSQL: 14 native stages matched materialized branch rows.",
             "SQL models: 4424 typed expressions, 64 predicates, 160 schedules, 64 waits.",
             "pgJDBC 42.7.8 on PostgreSQL 18.7: pooled rollback, 10 mutations rejected.",
-            "Compatibility calibration: 781 comparisons. Product acceptance pending.",
             "Matched 4860 ordered expression and assignment cases.", "Review: cascade, rollback",
             "Matched EXISTS and anti-join rewrites on 1600 ordered input pairs",
             "M6 logical diff: 12 pairs reconstructed on PostgreSQL 18.7, 32 mutations rejected.",
             "direct_sql.jsonl: matched 73 simple Query messages, 58 scans and 17 negative controls on PostgreSQL 18.7.",
             "Matched 2 queries on 2 actual access paths at 7 visibility boundaries.",
         ]
+        cal_w = re.findall(
+            r"^Compatibility calibration: (\d+) comparisons\. Product acceptance pending\.$",
+            output, re.M,
+        )
+        require(len(cal_w) == 1 and int(cal_w[0]) >= 781,
+                "missing or reduced Compatibility calibration pending observation")
+        required.append(f"Compatibility calibration: {cal_w[0]} comparisons. Product acceptance pending.")
         required.append(tcp_witnesses(output))
         required.append("Live ha_s3: fork on a TCP majority during PUT, both branches recovered after disk loss.")
         required.append("Resident ha_s3: 3 members, paused PUT, fenced leader, immediate reads, restart, disk loss, restore 6.")
@@ -433,7 +461,11 @@ def save(report):
 def stage_output(stage, revision, collect):
     if collect:
         # CI publishes a revision marker only after each command and tee succeed.
-        parts = ("engine", "models") if stage == "reference" else (stage,)
+        parts = {
+            "reference": ("engine-blood", "engine-postgres", "models"),
+            "stress": ("stress-guard", "stress-asan", "stress-tsan", "stress-ubsan", "stress-fuzz"),
+            "independent": ("independent",),
+        }[stage]
         logs = []
         for part in parts:
             marker = REPORT.with_name(f"ci-{part}.revision")
@@ -473,10 +505,17 @@ def run(mode, *, collect=False):
             report.setdefault("observations", {})[stage] = witnesses(stage, report, output)
             if stage == "reference":
                 comparison = json.loads(REPORT.with_name("compat.json").read_text())
+                cal_match = re.search(
+                    r"^Compatibility calibration: (\d+) comparisons\. Product acceptance pending\.$",
+                    output, re.M,
+                )
                 require(comparison["revision"] == report["revision"]
-                        and comparison["mode"] in ("calibration", "product")
+                        and comparison["mode"] == "calibration"
                         and comparison["status"] == "completed"
-                        and len(comparison["cases"]) >= 781 and "client/pgjdbc-pool" in comparison["cases"]
+                        and comparison["product"] == "pending"
+                        and len(comparison["cases"]) >= 781
+                        and cal_match is not None and int(cal_match[1]) == len(comparison["cases"])
+                        and "client/pgjdbc-pool" in comparison["cases"]
                         and set(comparison["cases"].values()) == {"matched"},
                         "incomplete comparison evidence")
                 report["compatibility"] = comparison["suites"]

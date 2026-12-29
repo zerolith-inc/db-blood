@@ -42,7 +42,7 @@ impl.Bind(ref.invariant("evidence_integrity")) {
         impl.file(".githooks/pre-commit", purpose = "Check staged AEL bindings and the acceptance inventory in a separate directory."),
         impl.file(".github/scripts/test_preflight.sh", purpose = "Exercise target selection and reject a stale staged verifier even when the working copy is restored."),
         impl.file("tools/readiness", purpose = "Check coverage against the compiled AEL graph and distinguish execution from pending product work."),
-        impl.file("tools/evidence", purpose = "Compare previous bindings and expected results, check execution floors and run negative controls."),
+        impl.file("tools/evidence", purpose = "Compare previous verifier bindings, metadata mappings and frozen oracle baselines, verify Blood test completion and check execution floors."),
         impl.file("formal/quorum_tcp.py", purpose = "Record TCP schedules and interrupted exchanges with bounded line reads and retain failed stores."),
         impl.file("formal/quorum_process.py", purpose = "Bound each request and reply by one deadline and retain the active handoff schedule, partial histories and pipe exchanges on failure without accepting incomplete runs."),
         impl.file("formal/negative/quorum_tcp_failure.py", purpose = "Stall a split TCP member startup line and verify the deadline, partial history and retained WAL."),
