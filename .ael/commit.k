@@ -111,7 +111,8 @@ ael.Operation(ref.component("commit"), "recover") {
 impl.Bind(ref.component("commit")) {
     owns = [
         impl.glob("verification/rust/crates/verification/tests/commit.rs"),
-        impl.glob("pkg/commit/**")
+        impl.glob("pkg/commit/**"),
+        impl.glob("pkg/replication/**")
     ]
 }
 

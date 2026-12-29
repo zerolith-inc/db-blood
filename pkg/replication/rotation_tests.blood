@@ -1,0 +1,122 @@
+namespace replication
+
+priv fn refuse_rotation(mut journal: commit.Journal, path: str, blocks: Vec<Vec<u8>>)
+    needs { std.sys.Fs, commit.Events, std.r#test.Asserts } fails { std.sys.IoError, commit.Error } {
+    let before = std.sys.Fs.read("$path/current.v3")?
+    let count = std.sys.Fs.list(path)?.len()
+    let refused = try { journal.rotate(blocks)?; false } catch { commit.Error.Invalid => true, _ => ? }
+    assert refused
+    assert std.sys.Fs.read("$path/current.v3")? == before
+    assert std.sys.Fs.list(path)?.len() == count
+}
+
+@tag("live")
+test "member rotation cannot revive a superseded leader after an election" {
+    provide { std.sys.Host, commit.Silent } {
+        let a = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move a)
+        let b = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move b)
+        let c = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move c)
+        let one = member(a.path(), .Create, 1)?
+        defer Replica.close(move one)
+        let two = member(b.path(), .Create, 2)?
+        defer Replica.close(move two)
+        let path = c.path()
+        let db: types.DatabaseId = .{ bytes: [2; 16] }
+        let saved: Vec<Vec<u8>> = []
+        {
+            let three = member(path, .Create, 3)?
+            defer Replica.close(move three)
+            start_pair(mut one, mut three)?
+            saved = three.journal.blocks()?
+            two.promise(2, 2)?
+            three.promise(2, 2)?
+            two.recover(mut three)?
+            assert two.publish(three)? == 0
+        }
+        {
+            let journal = commit.Journal.open_member(path, .Recover, db, 3, [])?
+            defer commit.Journal.close(move journal)
+            refuse_rotation(mut journal, path, saved)?
+        }
+        let three = member(path, .Recover, 3)?
+        defer Replica.close(move three)
+        one.propose(1, [65])?
+        assert (try three.follow(one)) is .Err(commit.Error.Unavailable)
+        assert (try one.publish(three)) is .Err(commit.Error.Unavailable)
+        assert two.fresh(three)?.is_empty()
+        two.propose(2, [66])?
+        three.follow(two)?
+        assert two.publish(three)? == 1
+        assert two.fresh(three)? == [[66]]
+    }
+}
+
+@tag("live")
+test "member rotation checks the accepted checkpoint and WAL after handoff" {
+    provide { std.sys.Host, commit.Silent } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.path()
+        let db: types.DatabaseId = .{ bytes: [2; 16] }
+        let first = commit.Ballot { epoch: 1, leader: 1 }
+        let second = commit.Ballot { epoch: 2, leader: 2 }
+        {
+            let journal = commit.Journal.open_member(path, .Create, db, 3, image(db, 3, first, 1, [[65]]))?
+            defer commit.Journal.close(move journal)
+            journal.append([66])?
+        }
+        {
+            let journal = commit.Journal.open_member(path, .Recover, db, 3, [])?
+            defer commit.Journal.close(move journal)
+            assert journal.take_member()?.entries == [[65], [66]]
+            let wal = std.sys.Fs.read("$path/log2-1/wal.v2")?
+            let head = std.sys.Fs.read("$path/log2-1/head.v2")?
+            refuse_rotation(mut journal, path, image(db, 3, first, 1, [[65]]))?
+            refuse_rotation(mut journal, path, image(db, 3, first, 1, [[65], [67]]))?
+            refuse_rotation(mut journal, path, image(db, 3, first, 1, [[67], [66]]))?
+            refuse_rotation(mut journal, path, image(db, 3, .{ epoch: 1, leader: 2 }, 1, [[65], [66]]))?
+            refuse_rotation(mut journal, path, image(db, 3, second, 0, []))?
+            refuse_rotation(mut journal, path, image(db, 3, second, 1, [[65], [66], [67]]))?
+            refuse_rotation(mut journal, path, image(db, 3, .{ epoch: 3, leader: 2 }, 2, [[65]]))?
+            assert std.sys.Fs.read("$path/log2-1/wal.v2")? == wal
+            assert std.sys.Fs.read("$path/log2-1/head.v2")? == head
+            let abc: Vec<Vec<u8>> = [[65], [66], [67]]
+            journal.rotate(image(db, 3, first, 1, abc))?
+            journal.rotate(image(db, 3, second, 1, abc))?
+            refuse_rotation(mut journal, path, image(db, 3, first, 1, abc))?
+            refuse_rotation(mut journal, path, image(db, 3, second, 1, [[65], [66], [67], [68]]))?
+            journal.rotate(image(db, 3, second, 2, [[65], [66], [68]]))?
+        }
+        let node = member(path, .Recover, 3)?
+        defer Replica.close(move node)
+        assert node.vote("")?.entries == [[65], [66], [68]]
+    }
+}
+
+@tag("live")
+test "member rotation cannot clear a publication in the same ballot" {
+    provide { std.sys.Host, commit.Silent } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.path()
+        let db: types.DatabaseId = .{ bytes: [2; 16] }
+        let blocks = image(db, 3, .{ epoch: 1, leader: 3 }, 1, [[65]])
+        {
+            let journal = commit.Journal.open_member(path, .Create, db, 3, blocks)?
+            defer commit.Journal.close(move journal)
+            journal.append([])?
+            refuse_rotation(mut journal, path, blocks)?
+            journal.append([])?
+            refuse_rotation(mut journal, path, blocks)?
+        }
+        let node = member(path, .Recover, 3)?
+        defer Replica.close(move node)
+        assert node.publication() == .Some(1)
+        node.promise(2, 2)?
+        assert node.publication().is_none()
+        assert node.vote("")?.entries == [[65]]
+    }
+}

@@ -90,3 +90,25 @@ SH
 The [checker](../formal/negative/handoff.py) compares all 16 observations in each of the four schedules in order and saves the reference histories in `target/evidence/quorum-handoff.json`. The [mutation tests](../formal/negative/rules.py) inject nine faults separately, including retaining AB when the new leader has the equally long AC.
 
 TLC models the restart and WAL. Testing three Blood processes remains pending.
+
+## Handoff on disk
+
+The [replication package](../pkg/replication/quorum.blood) checks votes and publishes the agreed history in one process. Assign each member ID from 1 through 3 exactly one fixed directory for its database. Directory locks do not enforce uniqueness across separate copies of the same member. [commit.Journal](../pkg/commit/generation.blood) holds an exclusive lock and checks database and member identity before recovery. Each member processes one request at a time.
+
+1. `promise` persists the epoch and candidate together. It refuses older epochs and a different candidate in the same epoch. A promise leaves the accepted epoch unchanged.
+2. The candidate checks promises from itself and one other member. `recover` selects the log with the [newer accepted epoch](../formal/ReplicatedPrefix.lean). For equal epochs, one log must be a prefix of the other and the longer one wins. The candidate saves its selection first and keeps it on retry in that epoch. A returning member promises the new epoch before calling `follow`.
+3. `propose` adds an unpublished entry on one member. In the same accepted epoch, `follow` appends missing entries. In an older epoch it replaces even an equal-length divergent history. Before recording the publication position, `publish` requires matching epochs and complete histories on two members. For both `fresh` and `publish`, the leader must contain the voter's entire accepted log as a prefix. For `fresh`, the voter must cover at least the published position. A tentative proposal on the leader alone or on both members still allows reading the previous publication.
+4. The [disk format](../pkg/replication/disk.blood) stores ballot metadata in the first block of a generation and numbered events in subsequent blocks. `ZRP3` binds the database and member IDs. Earlier formats are rejected. Empty WAL records mark publication. For a new tail the leader syncs a pending marker and then a confirmation marker. Events form one ordered stream of nonempty database journal payloads bounded by `commit.MAX_ENTRY_SIZE`. The implementation holds the history in memory and compares the full prefix on publication.
+
+```sh
+nix develop -c lean -DwarningAsError=true formal/ReplicatedPrefix.lean
+nix develop -c blood test --engine native -k replication
+```
+
+The [raw rotation tests](../pkg/replication/rotation_tests.blood) compare a proposed checkpoint with the selected image including all WAL entries. A promise keeps the accepted epoch and history. A new acceptance can select a different history only at the promised epoch. Within an accepted ballot a checkpoint may extend the prefix, but the checkpoint format cannot encode pending or completed publication markers. Once either marker exists, rotation requires a newer promise. Rolling back even an empty voter's ballot could let a superseded leader acknowledge writes.
+
+The [accepted prefix tests](../pkg/replication/accepted_prefix_tests.blood) also cover an empty third voter trying to claim a higher acceptance. A promise clears the current publication position but preserves the minimum history witnessed by a follower, a publication or a pending decision. A nonzero minimum occupies the final run, whose ID is the maximum unsigned 64-bit integer. The payload is `ZRF1` followed by a little-endian 64-bit event count. The journal computes this count and rejects a supplied floor or a stored count outside the history. Older images have no explicit count. A raw caller cannot shorten their recovered histories. Opening the member log as a standalone KV store cannot repair its head.
+
+For a new acceptance the journal checks the promised peer and recomputes the selected history. An empty first-epoch follower can bootstrap without a vote. A separately initialized checkpoint that already contains accepted entries can model a private extension and replace that extension under the same exclusive lock. This ends on append, transfer of the member image or close. A replica starts empty and always uses the peer selection path. A retry at an already published position completes any pending marker before serving further reads.
+
+The [handoff tests](../pkg/replication/handoff_tests.blood) reopen independent directories and check AC and ABC. TLC's `Complete` invariant and the Blood read after rejoin both detect retaining an old suffix of equal length. The [branch test](../pkg/replication/branch_tests.blood) records a parent write, a fork and a child write. It replays the published stream into another journal, opens it with `branches.Database` and compares parent and child values.
