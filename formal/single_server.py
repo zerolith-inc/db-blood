@@ -185,9 +185,12 @@ def durable_space(root, port):
         return {p: (p.stat().st_ino, p.stat().st_mtime_ns, p.read_bytes())
                 for p in data.rglob("*") if ".archive-v2" not in p.parts and p.is_file()}
 
+    def probe(remote=port):
+        return subprocess.run([sys.argv[1], "status", "--data-dir", data, "--profile", "single_s3",
+                               *endpoint(remote)], text=True, capture_output=True, timeout=10)
+
     def limit(expected, remote=port):
-        status = subprocess.run([sys.argv[1], "status", "--data-dir", data, "--profile", "single_s3",
-                                 *endpoint(remote)], text=True, capture_output=True, timeout=10)
+        status = probe(remote)
         fields = [f for f in status.stdout.split() if f.startswith("limit=")]
         compare("limiting resource", (status.returncode, fields), (1, ["limit=" + expected]))
 
@@ -237,6 +240,11 @@ def durable_space(root, port):
             capacity(2048 + 10 + 1 + 1)
             query(conn, write, refused)
             limit("blocks")
+            # The pin is smaller than the refused append. Even a successful
+            # retry must leave the last foreground refusal visible.
+            attempts = failures
+            wait_for(lambda: failures >= attempts + 2, "no smaller pin retry")
+            limit("blocks")
             capacity(files=0)
             query(conn, "BEGIN; CREATE TABLE denied(id bigint)", [{"tag": "BEGIN"}, *refused], "INERROR")
             limit("inodes")
@@ -258,6 +266,25 @@ def durable_space(root, port):
         stopped = failures
         error = root / "space.log"
         with error.open("wb") as out, running(data, relay, stderr=out, **env) as (_, conn):
+            # No foreground admission attempt can supply a reason here.
+            sql_rows(conn, 2)
+            for reason, blocks, files in [("blocks", 0, 65536), ("inodes", 65536, 0), ("sample", "unknown", 1)]:
+                capacity(blocks, files)
+                attempts = error.read_bytes().count(b"archive degraded")
+                wait_for(lambda: error.read_bytes().count(b"archive degraded") >= attempts + 2, "no pin retry")
+                status = probe()
+                compare("pin pressure during reads", (status.returncode, status.stdout.split()[-5:]),
+                        (1, ["selected=3", "external=3", "lag=1", "archive=degraded", "limit=" + reason]))
+            compare("no transfer before pin", failures, stopped)
+            compare("read-only restart", durable(), before)
+            capacity()
+            wait_for(lambda: failures > stopped, "no transfer after pin retry")
+            status = probe()
+            compare("pin limit cleared", (status.returncode, status.stdout.split()[-2:]),
+                    (1, ["lag=1", "archive=degraded"]))
+        capacity(0)
+        stopped = failures
+        with error.open("wb") as out, running(data, relay, stderr=out, **env) as (_, conn):
             sql_rows(conn, 2)
             query(conn, write, refused)
             wait_for(lambda: error.read_bytes().count(b"archive degraded") >= 2, "no pin retry")
@@ -268,9 +295,9 @@ def durable_space(root, port):
             capacity()
             insert(conn, 3)
             sql_rows(conn, 3)
+            wait_for(lambda: failures > stopped, "no pin after foreground admission")
             compare("still offline", selector.read_bytes(), previous)
-            status = subprocess.run([sys.argv[1], "status", "--data-dir", data, "--profile", "single_s3",
-                                     *endpoint(port)], text=True, capture_output=True, timeout=10)
+            status = probe()
             compare("admitted with archive still offline", (status.returncode, status.stdout.split()[-2:]),
                     (1, ["lag=2", "archive=degraded"]))
             online.set()

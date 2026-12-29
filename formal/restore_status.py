@@ -262,6 +262,36 @@ def sql(root, port):
     report(target, 5, port, 5, 5)
 
 
+def interrupted_status(data, port):
+    # Hold the token recheck after local and external checkpoint replay.
+    # Account only this probe's writes, including writes to a tmpfs.
+    pending, resume = Event(), Event()
+    selectors = 0
+
+    def hold(request, reply):
+        nonlocal selectors
+        if request.command == "GET" and request.path.endswith("/selected-v2") and reply.status == 200:
+            selectors += 1
+            if selectors == 2:
+                pending.set()
+                resume.wait(10)
+                return False
+        return True
+
+    before = snapshot(data.parent)
+    with s3["forwarding"](port, hold) as relay, subprocess.Popen(
+            [sys.argv[1], "status", "--data-dir", data, "--profile", "single_s3", *endpoint(relay)]) as proc:
+        try:
+            compare("selector recheck", pending.wait(5), True)
+            counters = dict(line.split(": ") for line in Path(f"/proc/{proc.pid}/io").read_text().splitlines())
+        finally:
+            proc.kill()
+            proc.wait(timeout=5)
+            resume.set()
+    compare("unchanged after kill", snapshot(data.parent), before)
+    compare("no status replay writes", (int(counters["wchar"]), int(counters["write_bytes"])), (0, 0))
+
+
 def checkpoint(root, port):
     # The post-checkpoint WAL has two frames but represents database position 12.
     source = root / "checkpoint"
@@ -284,6 +314,8 @@ def checkpoint(root, port):
     command = [sys.argv[1], "restore", *endpoint(port), "--database-id", database,
                "--data-dir", data, "--token", output.split()[2]]
     compare("restore", subprocess.check_output(command, timeout=10, text=True), "restored 12\n")
+    report(data, 12, port, 12, 12)
+    interrupted_status(data, port)
     report(data, 12, port, 12, 12)
     # Status must apply the same journal checks as restart without
     # reclaiming a numbered verification directory or repairing damage.

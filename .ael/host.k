@@ -84,9 +84,9 @@ impl.Bind(ref.invariant("restorable_root")) {
     verified_by = [
         impl.file("formal/durable_space.c", purpose = "Supply bounded writer filesystem samples to the release server during an outage."),
         impl.file("pkg/host/space_tests.blood", purpose = "Check capacity before checkpoint, clock frames and appends across rotation with a pinned replay."),
-        impl.file("formal/restore_status.py", purpose = "Compare live SQL and checkpoint cuts with verified S3 replay, missing objects, selector loss and interrupted uploads without changing either store."),
+        impl.file("formal/restore_status.py", purpose = "Compare live SQL and checkpoint cuts with verified S3 replay, missing objects, selector loss and interrupted uploads. Kill status at the selector recheck and verify no replay writes or store changes."),
         impl.file("formal/SingleServer.tla", purpose = "Bound one SQL commit during a pinned transfer, crash or finish, retry and restore from the selected prefix."),
-        impl.file("formal/single_server.py", purpose = "Hold a WAL PUT during SQL commits, recover offline, retry and restore only the explicit selected cut after source loss."),
+        impl.file("formal/single_server.py", purpose = "Hold a WAL PUT during SQL commits, recover offline, retry and restore only the explicit selected cut after source loss. Check read-only pin pressure and independent foreground admission failures."),
         impl.file("pkg/host/archive_scratch_tests.blood", purpose = "Reject a different database before reclaiming interrupted verification scratch."),
         impl.file("pkg/host/selector_tests.blood", purpose = "Require local publication exclusion and durable selector visibility before reporting the restore point."),
         impl.file("formal/LiveArchive.tla", purpose = "Interleave one pinned upload, one commit and one rotation. Check selector safety and retry after GC with and without a PUT reply."),
@@ -100,7 +100,7 @@ impl.Bind(ref.invariant("restorable_root")) {
 
 impl.Bind(ref.invariant("safe_wake")) {
     verified_by = [
-        impl.file("formal/single_server.py", purpose = "Hold a WAL PUT during SQL commits, recover offline, retry and restore only the explicit selected cut after source loss."),
+        impl.file("formal/single_server.py", purpose = "Hold a WAL PUT during SQL commits, recover offline, retry and restore only the explicit selected cut after source loss. Check read-only pin pressure and independent foreground admission failures."),
         impl.file("formal/local_process.py", purpose = "Check local startup, single-writer exclusion, durable commit with one free descriptor, cancellation under connection pressure, ordinary connections after limit restoration, shutdown, stable storage and database identities across restart and damaged-store refusal through the release executable."),
         impl.file("pkg/host/restore_parent_tests.blood", purpose = "Refuse restore before staging if the parent of the destination cannot be synchronized."),
         impl.file("pkg/host/single_restore_parent_tests.blood", purpose = "Fail single_s3 restore before fetching dependencies if syncing the destination parent fails."),
@@ -151,6 +151,7 @@ ael.Operation(ref.component("host"), "status") {
     statement = "zerolith status exposes scoped readiness, profile, authority, replica health, committed position, local persistence, archive coverage and effective retention."
     post = [
         "Restrict database-wide status and capacity to database administrators. Report branch and database IDs, compute state, WAL bytes, run bytes, cache usage, active pins, pending uploads and the oldest accessible position. Distinguish unknown from zero.",
+        "Replay local and selected status samples without staging files. Report a refused archive pin even without foreground writes. Keep foreground and pin capacity failures independent and show the foreground reason first.",
         "During upload failure report degraded archive health, retain uncovered WAL and bound pending work. Apply backpressure or refuse work before exhausting safe durable space. Never delete protected history to admit writes.",
         "On local disk loss only explicitly archived history is externally recoverable. Report a missing archive as unavailable. Do not claim zero data loss after destruction of the sole disk or a replicated majority."
     ]

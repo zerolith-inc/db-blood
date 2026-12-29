@@ -142,9 +142,8 @@ zerolith status --profile single_s3 --data-dir writer --s3-port 9000 --bucket zd
 `wal_bytes` counts the current WAL file, including any `unconfirmed_bytes`
 beyond that head. Normal recovery may advance through a valid surviving tail.
 `run_bytes` counts the runs referenced by the current manifest. The command
-leaves the writer and archive unchanged. It requires space in `/tmp` for
-private local and external replay copies. A killed probe can leave its
-`zerolith-status-*` directory there.
+leaves the writer and archive unchanged. It replays both cuts in memory.
+Killing a probe during a remote read leaves no replay files.
 
 | Sample | Meaning |
 | --- | --- |
@@ -165,10 +164,12 @@ still comes from independent replay against the endpoint supplied to
 | `limit=inodes` | Free inodes outside the data directory or increase the inode budget. |
 | `limit=sample` | Check that the filesystem can report valid free space and inode counts. The writer refuses unsafe writes when sampling fails. |
 
-The archive warning clears after successful publication and cleanup. The
-limit describes the last foreground space check until another foreground
-check succeeds. A smaller background transfer cannot clear it. Both
-diagnostics use Linux open file description locks on the data directory
+The archive warning clears after successful publication and cleanup. The writer
+tracks foreground and archive pin space checks independently. Each
+refusal clears when that kind of check succeeds. A foreground refusal
+takes precedence. Otherwise the limit reports any pin refusal, even if
+the server has only served reads since restart. Live diagnostics use Linux
+open file description locks on the data directory
 and disappear when the writer exits. A pending transfer or lag alone
 does not imply failure.
 
