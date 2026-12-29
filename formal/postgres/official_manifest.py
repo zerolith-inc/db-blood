@@ -465,22 +465,19 @@ def validate_strict_schedule_output(
                 first_blocker = blocker
 
     if blocked:
-        if not is_canary:
-            raise RuntimeError(
-                f"{tool} encountered connection/preamble failure during full schedule on "
-                f"{blocked[:5]}: {first_blocker}"
-            )
+        executed_failed = [n for n in failed if n not in set(blocked)]
+        actually_executed = len(passed) + len(executed_failed)
         return {
-            "status": "blocked_by_preamble",
+            "status": "blocked_by_preamble" if is_canary else "partial_preamble_failure",
             "ran_all": False,
             "crashed": False,
             "exit_code": None,
             "blocker": first_blocker,
-            "passed": [],
-            "failed": [],
+            "passed": passed,
+            "failed": executed_failed,
             "blocked": blocked,
-            "executed_count": 0,
-            "unexecuted_count": scheduled_total,
+            "executed_count": actually_executed,
+            "unexecuted_count": scheduled_total - actually_executed,
             "returncode": returncode,
             "diffs_bytes": diffs_bytes,
         }

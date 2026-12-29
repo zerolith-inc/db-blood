@@ -27,6 +27,21 @@ CAPPED_PREFIX = ("bash", "-c", 'ulimit -v 2097152 && exec "$@"', "zerolith-cappe
 PORT_LOCK = threading.Lock()
 
 
+def stop_zerolith(proc):
+    if proc is None:
+        return None
+    pre_exit = proc.poll()
+    if pre_exit is not None:
+        return pre_exit
+    proc.terminate()
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+    return None
+
+
 def reserve_port(local_mod):
     with PORT_LOCK:
         return local_mod["free_port"]()
@@ -75,13 +90,7 @@ def start_zerolith(local_mod, executable, data_dir, creds_dir):
     try:
         yield proc, port, dsn
     finally:
-        if proc is not None and proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
+        stop_zerolith(proc)
 
 
 def build_strict_crash_record(out_dir, stdout_text, returncode, exit_code, manifest_names, label):
@@ -573,8 +582,11 @@ def evaluate(executable=None, *, calibrate=False, workers=None, suite_timeout=6.
                             timed_out, raw_bytes, rc, exp_files = execute_direct_suite(
                                 entry, iso_dsn, cand_env, isolation_dir, isolation_dir, isolation_bin, suite_timeout
                             )
-                            if iso_proc.poll() is not None:
-                                exit_code = iso_proc.returncode
+                            verdict_rec = finalize_direct_suite(
+                                entry, timed_out, raw_bytes, rc, exp_files, suite_timeout, artifacts_dir
+                            )
+                            exit_code = stop_zerolith(iso_proc)
+                            if exit_code is not None:
                                 out[f"isolation/{name}"] = aborted_suite_record(
                                     entry,
                                     "crashed",
@@ -585,9 +597,7 @@ def evaluate(executable=None, *, calibrate=False, workers=None, suite_timeout=6.
                                     exit_code=exit_code,
                                 )
                             else:
-                                out[f"isolation/{name}"] = finalize_direct_suite(
-                                    entry, timed_out, raw_bytes, rc, exp_files, suite_timeout, artifacts_dir
-                                )
+                                out[f"isolation/{name}"] = verdict_rec
                     return out
 
                 iso_shards = [isolation_entries[i::workers] for i in range(workers)]
@@ -798,14 +808,16 @@ def self_test():
         (full_dir / "results" / "char.out").write_bytes(
             b'psql: error: connection to server at "127.0.0.1", port 5432 failed: FATAL:  invalid startup packet\n'
         )
-        try:
-            man_mod.validate_strict_schedule_output(
-                "pg_regress", valid_tap, "", 1, full_dir, ["test_setup", "boolean", "char"], is_canary=False
-            )
-        except RuntimeError:
-            pass
-        else:
-            raise AssertionError("accepted startup failure during full schedule as completed")
+        partial_res = man_mod.validate_strict_schedule_output(
+            "pg_regress", valid_tap, "", 1, full_dir, ["test_setup", "boolean", "char"], is_canary=False
+        )
+        if (
+            partial_res["status"] != "partial_preamble_failure"
+            or partial_res["executed_count"] != 2
+            or partial_res["unexecuted_count"] != 1
+            or partial_res["blocked"] != ["char"]
+        ):
+            raise AssertionError(f"unexpected full-schedule preamble failure breakdown: {partial_res}")
 
         canary_dir = tmp_path / "canary"
         (canary_dir / "results").mkdir(parents=True)
@@ -891,9 +903,25 @@ def self_test():
             "regress": {**sample_report["strict_harness"]["regress"], "passed": ["int2"]},
         },
     }
+    partial_strict_report = {
+        **sample_report,
+        "strict_harness": {
+            **sample_report["strict_harness"],
+            "regress": {
+                "status": "partial_preamble_failure",
+                "ran_all": False,
+                "blocker": "FATAL: invalid startup packet",
+                "blocked": ["char"],
+                "executed_count": 234,
+                "unexecuted_count": 1,
+                "passed": ["boolean"],
+            },
+        },
+    }
     for mutated in (
         {**sample_report, "crashes": crashes},
         swapped_strict,
+        partial_strict_report,
         {**sample_report, "direct_execution": {**sample_report["direct_execution"], "regress_passed_suites": []}},
         {**sample_report, "direct_execution": {**sample_report["direct_execution"], "regress_row_blocks": 99}},
     ):
@@ -912,7 +940,7 @@ def self_test():
         raise AssertionError("accepted unresolvable --base-ref")
     print(
         f"PostgreSQL official suite harness: {len(rows)} schedule entries, "
-        f"{iso_count} specs ({expected_perm_headers} expected permutations) and 31 negative controls verified."
+        f"{iso_count} specs ({expected_perm_headers} expected permutations) and 32 negative controls verified."
     )
 
 
