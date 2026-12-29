@@ -451,6 +451,27 @@ def interrupted_carry(root, case):
     invoke(db, "seed", cases["seed"])
     subprocess.check_call(publish(), stdout=subprocess.DEVNULL, timeout=10)
     token = selector.read_bytes()[-32:].hex()
+    if case in ("retired", "partial", "republish", "foreign-temp", "valid-temp"):
+        fixture["interrupt"](db, "collect", "switched")
+        previous = db / "log2-0"
+        if case in ("foreign-temp", "valid-temp"):
+            # Both receipts are complete. Only one belongs to the old WAL.
+            owner = db / "log2-1" if case == "foreign-temp" else previous
+            staged = previous / ".lineage.v3.blood-tmp-7-8"
+            staged.write_bytes((owner / "lineage.v3").read_bytes())
+            if case == "foreign-temp":
+                before = fixture["contents"](db)
+                invoke(db, "inspect")
+                compare("preserve foreign temporary receipt", fixture["contents"](db), before)
+                return
+        if case in ("partial", "republish"):
+            (previous / "wal.v2").unlink()
+        if case != "partial":
+            output = subprocess.check_output(publish(token), text=True, timeout=10)
+            compare("published after switch", output, f"published 2 {selector.read_bytes()[-32:].hex()}\n")
+        for _ in range(2):
+            invoke(db, "inspect", cases["seed"])
+        return
     other = root / "other"
     shutil.copytree(db, other)
     invoke(db, "fork", cases["fork"])
@@ -655,7 +676,8 @@ if __name__ == "__main__":
         (remote / "store/zdb").mkdir(parents=True)
         with server(remote, writable=True) as (port, _):
             quiescent_retry(remote, port)
-        for case in ("retry", "manifest", "tokens", "scratch", "selector", "repeat"):
+        for case in ("retry", "manifest", "tokens", "scratch", "selector", "repeat",
+                     "retired", "partial", "republish", "foreign-temp", "valid-temp"):
             interrupted_carry(Path(tmp) / "carry" / case, case)
         publish(Path(tmp) / "publish")
         for last in (4, 6):
