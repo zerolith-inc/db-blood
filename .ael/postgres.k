@@ -69,11 +69,12 @@ ael.Operation(ref.component("postgres"), "execute") {
 }
 
 impl.Bind(ref.component("postgres")) {
-    owns = [impl.glob("pkg/parser/**"), impl.glob("pkg/executor/**"), impl.glob("pkg/catalog/**"), impl.glob("pkg/pgwire/**"), impl.glob("formal/sql_process.py"), impl.glob("formal/extended_process.py"), impl.glob("formal/savepoint_process.py"), impl.glob("formal/psql_dml.py"), impl.glob("formal/psql_process.py"), impl.glob("formal/catalog_joins.py"), impl.glob("formal/catalog_not_null.py"), impl.glob("formal/bytea_process.py"), impl.glob("formal/lower_bound_process.py"), impl.glob("formal/regclass_portal_process.py"), impl.glob("formal/orm_process.py"), impl.glob("formal/sqlalchemy_process.py"), impl.glob("formal/int4_process.py"), impl.glob("formal/alembic_process.py"), impl.glob("formal/jdbc_process.py"), impl.glob("formal/field_metadata_process.py"), impl.glob("verification/rust/sqlx/**")]
+    owns = [impl.glob("pkg/parser/**"), impl.glob("pkg/executor/**"), impl.glob("pkg/catalog/**"), impl.glob("pkg/pgwire/**"), impl.glob("formal/sql_process.py"), impl.glob("formal/extended_process.py"), impl.glob("formal/savepoint_process.py"), impl.glob("formal/psql_dml.py"), impl.glob("formal/psql_process.py"), impl.glob("formal/catalog_joins.py"), impl.glob("formal/catalog_not_null.py"), impl.glob("formal/bytea_process.py"), impl.glob("formal/lower_bound_process.py"), impl.glob("formal/regclass_portal_process.py"), impl.glob("formal/orm_process.py"), impl.glob("formal/sqlalchemy_process.py"), impl.glob("formal/int4_process.py"), impl.glob("formal/alembic_process.py"), impl.glob("formal/foreign_process.py"), impl.glob("formal/jdbc_process.py"), impl.glob("formal/field_metadata_process.py"), impl.glob("verification/rust/sqlx/**")]
 }
 
 impl.Bind(ref.invariant("sql_observations")) {
     verified_by = [
+        impl.file("formal/foreign_process.py", purpose = "Check foreign key timing, rollback, validation and parent-child waits against PostgreSQL 18.7."),
         impl.file("formal/int4_process.py", purpose = "Compare typed integer DDL, DML, range predicates, conversion timing, metadata and recovery with PostgreSQL 18.7."),
         impl.file("formal/bytea_process.py", purpose = "Replay bytea format, inference, escape, index and rollback checks against PostgreSQL 18.7 and the release server, including restart."),
         impl.file("pkg/executor/projection_tests.blood", purpose = "Resolve projected names, source attributes, star expansion and portal rows at the historical cut after a live update and ADD COLUMN."),
@@ -241,6 +242,8 @@ ael.Flow("client_matrix") {
         "Look up int4 and integer through Psycopg on PostgreSQL 18.7 and Blood. Require the same int4 type name, OID 23, array OID 1007 and integer display name.",
         "On a separate clean main execute the first real Alembic create_table and compare the emitted SQL with orm_reference. Check single-column table PRIMARY KEY and UNIQUE constraints through catalog definitions, implicit and explicit NOT NULL, distinct NULLs, generated names, SQLSTATE, failed writes, rollback, fresh reads and restart. Preserve index postings and uniqueness on UPDATE, DELETE, retry and lock waits. Distinguish a unique constraint from a plain index in the schema diff.",
         "Replay the exact first Django CREATE TABLE from orm_reference in a transaction. Require an inline UNIQUE duplicate to identify authors_name_key with 23505 and roll back the table. Check repeated NULLs and preservation of both NOT NULL constraints alongside the Alembic primary and unique keys after restart.",
+        "Replay single-column inline, table and ALTER TABLE references to a primary key from the ORM migrations. Check existing rows, explicit NULL on ADD COLUMN, generated and supplied names, table and index ownership, validation and action metadata, immediate NO ACTION, deferred NO ACTION and CASCADE on update with RESTRICT on delete.",
+        "Compare the exact constraint and SQLSTATE on failed child writes, SET CONSTRAINTS ALL IMMEDIATE, COMMIT and implicit Sync after Execute. Roll back to a savepoint, repair and force deferred checks. Race both orders of immediate child insertion and parent deletion, plus deferred child commit after a pending deletion. Verify blocker commit and rollback outcomes and repeat action checks after restart.",
         "With each of Drizzle, Prisma, SQLAlchemy with Alembic, Django ORM and Active Record use its PostgreSQL provider for schema migration, relation load, parameterized CRUD, uniqueness failure, rollback and reconnect.",
         "On separate, empty main databases use authenticated loopback connections for the same five native ORM programs and the independent metadata and foreign key probes from orm_reference. Report each reference and product result separately. Fail the comparison on any unsuccessful migration, application assertion or observer check.",
         "Compare actual pg_catalog and information_schema queries including namespaces, classes, attributes, types, indexes, constraints, defaults and object relationships. Normalize generated identifiers by consistent identity mapping.",
@@ -256,6 +259,10 @@ impl.Bind(ref.flow("client_matrix")) {
         impl.file("formal/postgres/orm/sqlalchemy.jsonl", purpose = "Require the first nine logged SQL and parameter observations and the first CREATE TABLE from the unchanged full ORM reference workflow."),
         impl.file("formal/int4_process.py", purpose = "Exercise ordinary integer keys and fields through libpq, raw Bind and a fresh connection."),
         impl.file("formal/postgres/orm/django.jsonl", purpose = "Replay the pinned first Django CREATE TABLE with an inline UNIQUE constraint."),
+        impl.file("formal/foreign_process.py", purpose = "Replay emitted foreign key clauses and independent transaction schedules on separate clean main databases."),
+        impl.file("formal/postgres/orm/prisma.jsonl", purpose = "Use the migration's named foreign key and referential actions."),
+        impl.file("formal/postgres/orm/active_record.jsonl", purpose = "Use the Rails foreign key independently of serial generation."),
+        impl.file("formal/postgres/orm/drizzle.jsonl", purpose = "Replay the inline REFERENCES declaration."),
         impl.file("formal/alembic_process.py", purpose = "Compare the first Alembic CREATE, catalog and constraint diagnostics on PostgreSQL 18.7 and Blood through restart."),
         impl.file("pkg/executor/unique_tests.blood", purpose = "Check waiting writers, NULL postings, failed updates, forced index reads and unique schema changes."),
         impl.file("formal/orm_process.py", purpose = "Run each ORM against PostgreSQL 18.7 and the release server, with a separate parent check on routed databases."),

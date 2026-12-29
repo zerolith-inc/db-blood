@@ -549,7 +549,20 @@ The [SELECT lower bound probe](../formal/lower_bound_process.py) checks `>=` on 
 
 The [SQLAlchemy first connection](../formal/sqlalchemy_process.py) compares PostgreSQL 18.7 and Blood on an empty `main` with SCRAM. It checks the first nine SQL and bind entries from the [full ORM reference](orm-reference.md), initializes Alembic Operations and uses a Session on the same connection. The libpq trace includes field metadata even for absent types, savepoint handling, rollback and commit. Type lookups compare `oid` and `regtype` in both directions with bound names, literals and explicit text. Only the build suffix of `version()` differs. The [first migration check](../formal/alembic_process.py) starts from a fresh database and compares Alembic's first `CREATE TABLE authors` with the frozen SQL. It checks the resulting primary and unique keys through catalog queries, direct writes, rollback and restart.
 
-`CREATE TABLE` accepts unnamed single-column table constraints `PRIMARY KEY (column)` and `UNIQUE (column)`. The probe also replays Django's first CREATE TABLE with an inline UNIQUE declaration inside a rolled-back transaction. Primary keys require a value. Unique constraints allow multiple NULLs and report the generated index name on duplicates. Schema diffs use `add_unique` with the table, index name and column. Standalone `CREATE UNIQUE INDEX`, composite keys, foreign keys, full ORM reflection, relationship writes and the complete branch workflow remain pending.
+`CREATE TABLE` accepts unnamed single-column table constraints `PRIMARY KEY (column)` and `UNIQUE (column)`. The probe also replays Django's first CREATE TABLE with an inline UNIQUE declaration inside a rolled-back transaction. Primary keys require a value. Unique constraints allow multiple NULLs and report the generated index name on duplicates. Schema diffs use `add_unique` with the table, index name and column. Standalone `CREATE UNIQUE INDEX`, composite keys, full ORM reflection, relationship writes and the complete branch workflow remain pending.
+
+The [foreign key comparison](../formal/foreign_process.py) exercises one
+same-type reference per permanent child to a distinct table's single primary
+key. It checks inline REFERENCES, table constraints and ALTER TABLE, including
+validation of existing rows. NO ACTION can be immediate or deferred. Changing
+a referenced key under ON UPDATE CASCADE updates the child and its indexes.
+ON DELETE RESTRICT fails immediately. The comparison checks lock waits,
+constraint names, rollback, implicit Sync and restart on main. The Active
+Record input substitutes ordinary integers for serial columns, and the
+Prisma check isolates the generated ALTER TABLE. These checks do not count
+as complete ORM runs. Composite keys, other referential actions, temporary
+or budgeted FK creation, wider catalog reflection and routed runs remain
+separate obligations.
 
 The [pool comparison](../formal/jdbc_process.py) uses pgJDBC 42.7.8, SCRAM on loopback, extended queries and forced binary transfers. Its `compare(reference_dsn, target_dsn)` entry point accepts an empty fork using the creation receipt’s `target.dbname` and checks the parent separately. The default run covers `main`. Temporary tables default to preserving rows across commits in one physical session. Names are local to that session. Forks and recovery exclude those rows. Work sessions with a budget reject temporary creation with `0A000` until temporary spend can be recorded.
 

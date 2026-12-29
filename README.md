@@ -45,6 +45,7 @@ nix develop -c python3 -I formal/lower_bound_process.py result/bin/zerolith
 nix develop -c python3 -I formal/jdbc_process.py result/bin/zerolith
 nix develop -c python3 -I formal/sqlalchemy_process.py result/bin/zerolith
 nix develop -c python3 -I formal/alembic_process.py result/bin/zerolith
+nix develop -c python3 -I formal/foreign_process.py result/bin/zerolith
 nix develop -c python3 -I formal/field_metadata_process.py result/bin/zerolith
 nix develop -c python3 -I formal/catalog_joins.py result/bin/zerolith
 nix develop -c python3 -I formal/catalog_not_null.py result/bin/zerolith
