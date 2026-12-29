@@ -224,6 +224,70 @@ priv fn recheck(move db: branches.Database, pipe: replication.Peer, allocate: bo
     "rechecked"
 }
 
+// Give B its scan before A's independent publication. The relay separates
+// all quorum traffic from the final synchronous row decision.
+priv fn row_decision(move db: branches.Database, pipe: replication.Peer, scenario: str) -> str
+    needs { std.sys.Fs, commit.Events }
+    fails { std.sys.IoError, commit.Error, branches.Error, transactions.Error } {
+    try {
+        let _ = db.apply(1, .Write { branch: 0, changes: [.{ key: [1], value: .Some([10]) }] })?
+    } catch { err => { branches.Database.close(move db); fail err } }
+    let e = transactions.Engine.new(move db)
+    defer transactions.Engine.close(move e)
+    let level = match scenario {
+        "repeatable" => transactions.Isolation.RepeatableRead,
+        "serial" => transactions.Isolation.Serializable,
+        _ => transactions.Isolation.ReadCommitted,
+    }
+    let a = e.begin_at(0, .ReadCommitted, false, 1)?
+    let b = e.begin_at(0, level, false, 1)?
+    e.start_at(a, 1)?
+    e.start_at(b, 1)?
+    if e.get(b, [1])? != .Some([10]) || e.lock(a, [1], .Wait)? != .Locked(.Some([10])) { return "bad candidate" }
+    e.stage(a, .{ key: [1], value: .Some([11]) })?
+    if scenario == "deadlock" && e.lock(b, [3], .Wait)? != .Locked(.None) { return "missing lock" }
+    if scenario == "suspended" && e.lock(b, [1], .Wait)? != .Waiting { return "missing wait" }
+    if e.reserve_shared(a, 1, [2], 1, 10)? != .Some(0) { return "bad allocation" }
+    match scenario {
+        "deadlock" => if e.lock(a, [3], .Wait)? != .Waiting { return "no cycle" },
+        "skip" | "nowait" => {},
+        "replace" | "repeatable" | "serial" => {
+            e.end_statement(a)?
+            if !(e.commit_tx(a, 2)? is .Published(_)) { return "missing commit" }
+        },
+        _ => e.abort(a)?,
+    }
+    pipe.send("published")?
+    if pipe.receive(.Invalid)? != "decide-row" { fail commit.Error.Invalid }
+    if scenario == "revoked" {
+        if !((try e.check_live(0, 2)) is .Err(branches.Error.Unavailable)) { return "connected" }
+        e.check_live(0, 2)?
+    }
+    let policy = match scenario { "skip" => locks.Policy.Skip, "nowait" => locks.Policy.Nowait, _ => locks.Policy.Wait }
+    let row = try { e.lock(b, [1], policy)? } catch {
+        branches.Error.Unavailable => return "unavailable",
+        transactions.Error.Deadlock => return "deadlock",
+        transactions.Error.LockUnavailable => return "nowait",
+        transactions.Error.Serialization => return "serialization",
+        _ => ?,
+    }
+    if row is .Skipped { return "skip" }
+    if e.get(b, [1])? != .Some([10]) { return "moved reader" }
+    let expected: u8 = if scenario == "replace" { 11 } else { 10 }
+    if row != .Locked(.Some([expected])) { return "wrong grant" }
+    e.stage(b, .{ key: [1], value: .Some([expected + 1]) })?
+    pipe.send("granted")?
+    if pipe.receive(.Invalid)? != "write" { fail commit.Error.Invalid }
+    if e.reserve_shared(b, 2, [2], 1, 10)? != .Some(1) { return "counter reused" }
+    if e.lock(b, [3], .Wait)? != .Locked(.None) { return "missing later lock" }
+    e.end_statement(b)?
+    if !(e.commit_tx(b, 2)? is .Published(_)) { return "missing write" }
+    let c = e.begin_at(0, .ReadCommitted, true, 2)?
+    e.start_at(c, 2)?
+    if e.get(c, [1])? != .Some([expected + 1]) { return "wrong write" }
+    "written"
+}
+
 priv fn check(move db: branches.Database, pipe: replication.Peer) -> str
     needs { std.sys.Fs, commit.Events }
     fails { std.sys.IoError, commit.Error, branches.Error, transactions.Error } {
@@ -233,6 +297,11 @@ priv fn check(move db: branches.Database, pipe: replication.Peer) -> str
     } catch { err => { branches.Database.close(move db); fail err } }
     if command == "wait" { return wait_check(move db, pipe)? }
     if command == "recheck" || command == "allocate" { return recheck(move db, pipe, command == "allocate")? }
+    match command {
+        "abort" | "deadlock" | "skip" | "nowait" | "replace" | "repeatable" | "serial" | "suspended" | "revoked" =>
+            return row_decision(move db, pipe, command)?,
+        _ => {},
+    }
     defer branches.Database.close(move db)
     match command {
         "disconnect" => admission_check(mut db)?,

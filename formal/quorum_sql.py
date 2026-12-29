@@ -161,6 +161,27 @@ def recheck(stack, root, traffic, one, two, three, command):
     require(exchange(one, three, "resume", "rechecked"), [False])
 
 
+ROW_RESULTS = {
+    "abort": "granted", "deadlock": "deadlock", "skip": "skip", "nowait": "nowait",
+    "replace": "granted", "repeatable": "serialization", "serial": "serialization",
+    "suspended": "unavailable", "revoked": "unavailable",
+}
+
+
+def row_decision(stack, root, traffic, one, two, three, scenario):
+    require(exchange(one, three, "admission 1", "checking"), [True])
+    decisions = exchange(one, three, scenario, "published")
+    require(decisions.count(True), 3 if scenario in ("replace", "repeatable", "serial") else 2)
+    if scenario == "revoked":
+        require(one.send("decide-row").partition(" ")[0], "probe")
+        require(exchange(one, three, "offline", "unavailable"), [False])
+        return
+    expected = ROW_RESULTS[scenario]
+    require(one.send("decide-row"), expected)
+    if expected == "granted":
+        require(exchange(one, three, "write", "written").count(True), 2)
+
+
 def retained(stack, root, traffic, one, two, three, operation):
     require(exchange(one, three, "admission 1", "checking"), [True])
     if operation in ("resume", "retry"):
@@ -185,6 +206,7 @@ if __name__ == "__main__":
     failure.unlink(missing_ok=True)
     for case, variants in ((handoff, (None, "before", "after")), (corrupt, (False, True)),
                            (recheck, ("recheck", "allocate")),
+                           (row_decision, ROW_RESULTS),
                            (retained, ("read", "head", "changed", "resume", "retry"))):
         for variant in variants:
             traffic = []
