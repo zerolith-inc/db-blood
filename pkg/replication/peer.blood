@@ -48,11 +48,6 @@ pub struct Decision {
     entries: Vec<Vec<u8>>,
 }
 
-pub service Peer {
-    fn probe(challenge: str) -> Vote fails { std.sys.IoError, commit.Error }
-    fn decide(request: Request) -> Decision fails { std.sys.IoError, commit.Error }
-}
-
 pub fn Replica.publication(node: Replica) -> Option<u64> { node.state.published }
 
 // Serialized with promise and accept on the second member. A matching
@@ -74,11 +69,22 @@ pub fn Replica.decide(mut node: Replica, request: Request) -> Decision
     }
 }
 
-priv fn probe(leader: Replica, target: Option<u8>, end: u64) -> Request
-    needs { Peer, std.sys.Random } fails { std.sys.IoError, commit.Error } {
-    let .Ok(bytes) = try std.sys.Random.bytes(16) else { fail commit.Error.Unknown }
-    let challenge = std.enc.hex_str(bytes)
-    let peer = Peer.probe(challenge)?
+// A new 16-byte OS challenge per operation, even on the same prefix.
+// Journal dispatch uses descriptor I/O for the pipe and the random source.
+priv fn challenge() -> str needs { std.sys.Fs } fails { std.sys.IoError, commit.Error } {
+    let fd = std.sys.Fs.open("/dev/urandom", .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.new()
+    while buf.len() < 16 {
+        if std.sys.Fs.read_some_max(fd, mut buf, 16 - buf.len())? == 0 { fail commit.Error.Unavailable }
+    }
+    std.enc.hex_str(buf.view_of())
+}
+
+priv fn probe(leader: Replica, pipe: Peer, target: Option<u8>, end: u64) -> Request
+    needs { std.sys.Fs } fails { std.sys.IoError, commit.Error } {
+    let challenge = try { challenge()? } catch { _ => fail commit.Error.Unavailable }
+    let peer = pipe.probe(challenge)?
     if peer.challenge != challenge || (target ?? peer.id) != peer.id { fail commit.Error.Unavailable }
     // Probe votes are transient replies. Reject inconsistent histories
     // before dispatch without treating them as a damaged local journal.
@@ -128,14 +134,14 @@ priv fn withdraw(path: str, locked: std.os.Fd) -> bool needs { std.sys.Fs } fail
     named.dev == original.dev && named.inode == original.inode && named.inode_hi == original.inode_hi
 }
 
-priv fn remote(leader: Replica, request: Request, end: u64) -> Vec<Vec<u8>>
-    needs { Peer, std.sys.Fs } fails { std.sys.IoError, commit.Error } {
+priv fn remote(leader: Replica, pipe: Peer, request: Request, end: u64) -> Vec<Vec<u8>>
+    needs { std.sys.Fs } fails { std.sys.IoError, commit.Error } {
     let path = channel(leader, request)
     let fd = std.sys.Fs.open(path, .CreateNew)?
     defer std.sys.Fs.close_quiet(move fd)
     let result = try {
         std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
-        try { Peer.decide(request)? } catch {
+        try { pipe.decide(request)? } catch {
             std.sys.IoError { .. } => {
                 // A transport failure can follow a durable decision.
                 if request.publish { fail commit.Error.Unknown }
@@ -167,20 +173,20 @@ priv fn remote(leader: Replica, request: Request, end: u64) -> Vec<Vec<u8>>
     result.entries
 }
 
-pub fn Replica.publish_remote(mut leader: Replica, vote: Vote) -> Vec<Vec<u8>>
-    needs { Peer, std.sys.Random, std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error } {
+pub fn Replica.publish_remote(mut leader: Replica, pipe: Peer, vote: Vote) -> Vec<Vec<u8>>
+    needs { std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error } {
     let end = leader.state.entries.len()
     agreed(leader, vote, leader.id, end)?
-    let request = probe(leader, .Some(vote.id), end)?
+    let request = probe(leader, pipe, .Some(vote.id), end)?
     begin_publication(mut leader, end)?
-    let result = remote(leader, request, end)?
+    let result = remote(leader, pipe, request, end)?
     // Mirror only the completed decision. No second publication on retry.
     mark_publication(mut leader, end)?
     result
 }
 
-pub fn Replica.fresh_remote(leader: Replica) -> Vec<Vec<u8>>
-    needs { Peer, std.sys.Random, std.sys.Fs } fails { std.sys.IoError, commit.Error } {
+pub fn Replica.fresh_remote(leader: Replica, pipe: Peer) -> Vec<Vec<u8>>
+    needs { std.sys.Fs } fails { std.sys.IoError, commit.Error } {
     let end = readable(leader)?
-    remote(leader, probe(leader, .None, end)?, end)?
+    remote(leader, pipe, probe(leader, pipe, .None, end)?, end)?
 }

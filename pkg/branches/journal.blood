@@ -5,6 +5,7 @@ namespace branches
 pub linear enum Journal {
     Local(commit.Journal)
     Pair(replication.Replica, replication.Replica, u64)
+    Remote(replication.Replica, replication.Peer, u64)
     Isolated(replication.Replica)
 }
 
@@ -15,7 +16,7 @@ pub fn Journal.close(move journal: Journal) needs { std.sys.Fs } {
             replication.Replica.close(move peer)
             replication.Replica.close(move leader)
         },
-        .Isolated(leader) => replication.Replica.close(move leader),
+        .Remote(leader, _, _) | .Isolated(leader) => replication.Replica.close(move leader),
     }
 }
 
@@ -41,6 +42,20 @@ pub fn Database.replicated(move leader: replication.Replica, move peer: replicat
     restored(.Pair(move leader, move peer, epoch), move catalog, observed)
 }
 
+// Only the leader is local. Replay the selected history while it is still
+// tentative, including the incumbent tail on a same-epoch restart.
+pub fn Database.remote(move leader: replication.Replica, peer: replication.Peer, epoch: u64)
+    -> Database needs { std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error, Error } {
+    errdefer replication.Replica.close(move leader)
+    let id = leader.vote("")?.id
+    leader.promise(epoch, id)?
+    let promise = peer.promise(epoch, id)?
+    let (catalog, observed) = leader.adopt_checked(promise) { entries => replay([], entries)? }?
+    let vote = peer.follow(leader)?
+    let _ = leader.publish_remote(peer, vote)?
+    restored(.Remote(move leader, peer, epoch), move catalog, observed)
+}
+
 // Release the voter for another election. Sessions on this instance may
 // clean up, but must never resume from their cached branch heads.
 pub fn Database.disconnect_peer(mut db: Database) needs { std.sys.Fs } fails { Error } {
@@ -62,7 +77,7 @@ pub fn Journal.tail(journal: Journal) -> Vec<Vec<u8>> fails { commit.Error } {
     match journal {
         .Local(log) => log.tail()?,
         .Pair(leader, peer, _) => leader.fresh(peer)?,
-        .Isolated(_) => fail commit.Error.Unavailable,
+        .Remote(_, _, _) | .Isolated(_) => fail commit.Error.Unavailable,
     }
 }
 
@@ -82,6 +97,16 @@ pub fn Journal.append(mut journal: Journal, data: Vec<u8>)
                 peer.follow(leader)?
                 commit.Events.reached("quorum_agreed")?
                 let _ = leader.publish(peer)?
+                commit.Events.reached("quorum_published")?
+            } catch { _ => fail commit.Error.Unknown }
+        },
+        .Remote(leader, peer, epoch) => {
+            defer { journal = .Remote(move leader, peer, epoch) }
+            leader.propose(epoch, data)?
+            try {
+                let vote = peer.follow(leader)?
+                commit.Events.reached("quorum_agreed")?
+                let _ = leader.publish_remote(peer, vote)?
                 commit.Events.reached("quorum_published")?
             } catch { _ => fail commit.Error.Unknown }
         },
