@@ -11,6 +11,8 @@ SYSTEM = """pg_class pg_attribute pg_type pg_index pg_namespace pg_am pg_attrdef
 pg_constraint pg_opclass pg_collation pg_range pg_description pg_inherits pg_sequence
 pg_enum pg_policy pg_statistic_ext pg_publication pg_publication_namespace pg_publication_rel""".split()
 VIEWS = ["tables", "columns"]
+# Relations with column lists that the catalog snapshot does not enumerate.
+DESCRIBED = ["pg_database", "pg_extension"]
 
 
 def generate():
@@ -29,8 +31,8 @@ def generate():
               ((c.relnamespace='pg_catalog'::regnamespace AND c.relname=ANY(%s)) OR
                (c.relnamespace='information_schema'::regnamespace AND c.relname=ANY(%s)))
             GROUP BY c.relname
-        """, (SYSTEM, VIEWS)))
-        assert columns.keys() == set(SYSTEM + VIEWS)
+        """, (SYSTEM + DESCRIBED, VIEWS)))
+        assert columns.keys() == set(SYSTEM + VIEWS + DESCRIBED)
     if len(rows) != 268 or any(not name.startswith("pg_") for name, *_ in rows):
         raise AssertionError("unexpected PostgreSQL system relation set")
     groups = {"Index": [], "ReadOnlyView": [], "Other": []}
@@ -59,7 +61,7 @@ pub fn system_relation(name: str) -> Option<SystemRelation> {
     yield "    ]\n}"
     yield "\npub fn system_columns(name: str) -> Vec<str> {"
     yield "    match name {"
-    for name in SYSTEM + VIEWS:
+    for name in SYSTEM + DESCRIBED + VIEWS:
         yield f'        "{name}" => ['
         fields = columns[name]
         for i in range(0, len(fields), 5):
@@ -76,4 +78,4 @@ if __name__ == "__main__":
     elif target.read_text() != expected:
         raise AssertionError(f"{target} differs from pg_catalog")
     else:
-        print(f"PostgreSQL 18.7: matched 268 implicit names and {len(SYSTEM + VIEWS)} column lists.")
+        print(f"PostgreSQL 18.7: matched 268 implicit names and {len(SYSTEM + DESCRIBED + VIEWS)} column lists.")
