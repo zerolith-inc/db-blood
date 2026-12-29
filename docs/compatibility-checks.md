@@ -37,3 +37,11 @@ nix develop -c tools/verify compat --replay tx target/evidence/tx-probe.json
 ```
 
 Hypothesis shrinks the generated expressions. Once a failure reproduces, add its `tree` and `pivot` to the [fixed regression suite](../formal/vectors/rewrite_regressions.jsonl). Future runs check these cases before generating new ones. For transaction histories, the runner uses the saved isolation level and steps to regenerate expected results from TLC.
+
+## Tracking all official PostgreSQL suites
+
+`nix develop -c tools/pg-official` measures Zerolith DB against the entire PostgreSQL 18.7 upstream schedule — 235 `pg_regress` suites from `parallel_schedule` and 130 `pg_isolation_regress` specs from `isolation_schedule` (365 suites total).
+
+- The [suite manifest](../formal/vectors/pg_official_suites.tsv) classifies every upstream suite in schedule order into `application` (target: full compatibility for standard PostgreSQL applications), `staged` (procedural languages, triggers, rules and user-defined routines), and `out_of_scope` (VACUUM, physical storage and WAL internals, C extension ABI, planner `EXPLAIN` formatting and logical replication). The runner rejects missing, extra or reordered entries against the pinned PostgreSQL 18.7 schedules.
+- Each run checks both unmodified upstream harnesses (`pg_regress` and `pg_isolation_regress`) and direct execution across all 365 files (`psql -X -a -q` against upstream expected transcripts for regression suites, and multi-session `libpq` permutation comparison against a live PostgreSQL 18.7 cluster for isolation specs). Keeping the two views separate exposes startup or harness blockers without hiding SQL progress or server crashes inside individual suites.
+- Results are written to `target/evidence/pg-official.json` and `target/evidence/pg-official.md`. Passing `--check-floor` enforces the non-regressing baseline in [`official_floor.json`](../formal/postgres/official_floor.json), rejecting any server crash, dropped suite pass or reduced result count. Run `nix develop -c tools/pg-official --calibrate` to verify the runner between two disposable PostgreSQL 18.7 clusters.
