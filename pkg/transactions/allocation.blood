@@ -7,6 +7,12 @@ namespace transactions
 priv enum Allocation { Locator, Private(u64), Shared }
 priv struct Reservation { key: Vec<u8>, start: u64, end: u64, kind: Allocation, slot: u64 }
 
+priv fn index_range(mut tx: Transaction, pos: u64) {
+    let r = tx.ranges[pos]
+    tx.counters.insert(r.key.clone(), pos)
+    tx.reservations.insert((r.key.clone(), r.slot), pos)
+}
+
 priv fn high_water(db: branches.Database, access: branches.Access, key: Vec<u8>) -> u64 fails { branches.Error } {
     let .Some(bytes) = db.read_admitted(access, key)? else { return 0 }
     let reader = std.bytes.Reader.new(bytes)
@@ -41,28 +47,31 @@ priv fn reserve_bounded(mut e: Engine, i: u64, key: Vec<u8>, count: u64, limit: 
         if e.lock(id, key, .Wait)? is .Waiting { fail Error.Waiting }
         e.active[i].locked = .None
     } else if acquire_row(mut e, i, key, .Share, .Wait)? is .Waiting { fail Error.Waiting }
-    let branch = e.active[i].branch
-    let start = match try high_water(e.db, e.active[i].access, key) {
-        .Ok(n) => n,
-        .Err(err) => { e.reject(id)?; fail err },
-    }
-    for tx in e.active {
-        if tx.branch != branch { continue }
-        for j in 0..tx.ranges.len() {
-            let r = tx.ranges[j]
-            if r.key != key { continue }
-            if tx.id == id && j >= tx.prior_ranges {
-                if r.kind != kind { fail Error.Invalid }
-                if r.slot == slot {
-                    if r.end - r.start != count || r.end > limit { fail Error.Invalid }
-                    return .Some(r.start)
-                }
-            }
-            if r.end > start { start = r.end }
+    let tx = e.active[i]
+    if tx.counters.lookup(key) is .Some(j) && j >= tx.prior_ranges {
+        if tx.ranges[j].kind != kind { fail Error.Invalid }
+        if tx.reservations.lookup((key.clone(), slot)) is .Some(pos) && pos >= tx.prior_ranges {
+            let r = tx.ranges[pos]
+            if r.end - r.start != count || r.end > limit { fail Error.Invalid }
+            return .Some(r.start)
         }
     }
+    let start = if e.pending.owner == id && e.pending.ends.lookup(key) is .Some(n) { n } else {
+        let n = match try high_water(e.db, tx.access, key) {
+            .Ok(value) => value,
+            .Err(err) => { e.reject(id)?; fail err },
+        }
+        // The newest range for each owner is its highest surviving end.
+        for other in e.active {
+            if other.branch != tx.branch { continue }
+            if other.counters.lookup(key) is .Some(j) { n = std.num.max(n, other.ranges[j].end) }
+        }
+        n
+    }
     if start > limit || count > limit - start { return .None }
+    let pos = e.active[i].ranges.len()
     e.active[i].ranges.push(.{ key: key.clone(), start, end: start + count, kind, slot })
+    index_range(mut e.active[i], pos)
     .Some(start)
 }
 
@@ -90,47 +99,104 @@ pub fn Engine.next_serial(mut e: Engine, id: u64, now: u64, owner: Vec<u8>, key:
     .Some((n + 1).to_i32())
 }
 
-// A shared sequence is independent of the caller's transactional changes.
-// Sync its high-water mark before exposing a value, even if the caller later
-// aborts. A statement retry keeps the original range without writing it twice.
+// Public engine calls outside a SQL dispatch are independent yield points.
+// Inside a dispatch the exclusive owner can combine advances until the
+// next statement admission, publication, or return to the socket loop.
+@derive(Copy)
+priv enum Cleanup { None, End, Reject, Abort }
+priv struct PendingCounters {
+    owner: u64 = 0, now: u64 = 0,
+    ends: Map<Vec<u8>, u64> = Map.new(),
+    cost: LogicalCost = .{}, exempt: bool = true,
+    cleanup: Cleanup = .None,
+}
+
+pub fn Engine.batch_allocations<T>(mut e: Engine, run: |mut Engine| -> T fails E) -> T
+    needs { std.sys.Fs, commit.Events } fails { Error, branches.Error, commit.Error, std.sys.IoError, E } {
+    if e.batching { fail Error.Invalid }
+    e.batching = true
+    defer { e.batching = false }
+    defer flush_counters(mut e)?
+    run(mut e)?
+}
+
+// Rejection, abort and row waits have no filesystem capability. Keep the
+// edits, locks and charge intact until the dispatch has synced its prefix.
+// No client can observe a reply or enter the engine before this returns.
+priv fn flush_counters(mut e: Engine) needs { std.sys.Fs, commit.Events }
+    fails { Error, branches.Error, commit.Error, std.sys.IoError } {
+    if e.pending.owner == 0 { return }
+    let batch = std.mem.replace(mut e.pending, .{})
+    let id = batch.owner
+    let i = index(e, id)?
+    let changes: Vec<types.Change> = Vec.with_capacity(batch.ends.len())
+    for key in batch.ends.keys_view() {
+        let value = Vec.with_capacity_u8(8)
+        value.push_u64_be(batch.ends.lookup(key) ?? fail Error.Invalid)
+        changes.push(.{ key: key.clone(), value: .Some(move value) })
+    }
+    let account = e.active[i].account
+    let branch = e.active[i].branch
+    let version = try { publish_charged(mut e, account, batch.cost, branch, move changes, batch.now)? } catch {
+        err => {
+            if batch.cleanup is .Abort { e.abort(id)? } else { e.reject(id)? }
+            fail err
+        },
+    }
+    if batch.exempt { let _ = e.active[i].own_allocations.insert(version) }
+    match batch.cleanup {
+        .End => finish_statement(mut e, i)?,
+        .Abort => e.abort(id)?,
+        .Reject => e.reject(id)?,
+        .None => if e.active[i].executing && e.active[i].waiting.is_none() { resume_access(mut e, i)? },
+    }
+}
+
+// Admission exposes branch failures only. A failed journal remains fenced.
+priv fn observe_counters(mut e: Engine) needs { std.sys.Fs, commit.Events } fails { branches.Error } {
+    try { flush_counters(mut e)? } catch {
+        Error.Invalid | Error.Failed => fail branches.Error.Corrupt,
+        branches.Error.Capacity => fail branches.Error.Capacity,
+        branches.Error.Invalid => fail branches.Error.Invalid,
+        _ => fail branches.Error.Unavailable,
+    }
+}
+
 pub fn Engine.reserve_shared(mut e: Engine, id: u64, now: u64, key: Vec<u8>, count: u64, limit: u64, slot: u64 = 0)
     -> Option<u64> needs { std.sys.Fs, commit.Events }
     fails { Error, branches.Error, commit.Error, std.sys.IoError } {
+    if e.pending.owner != 0 && (e.pending.owner != id || e.pending.now != now) { flush_counters(mut e)? }
     let i = require_state(e, id, true)?
     let branch = e.active[i].branch
-    // A retry or an exhausted counter can finish without a new WAL write.
-    if (try e.check_live(branch, now)) is .Err(err) {
+    if e.pending.owner == 0 && (try e.check_live(branch, now)) is .Err(err) {
         e.reject(id)?
         fail err
     }
+    let before = e.active[i].ranges.len()
     let .Some(start) = reserve_bounded(mut e, i, key, count, limit, .Shared, slot)? else { return .None }
+    // Replaying an existing slot after a wait must neither charge nor
+    // publish it again, even if another owner has advanced the sequence.
+    if e.active[i].ranges.len() == before { return .Some(start) }
     let end = start + count
-    if end > high_water(e.db, e.active[i].access, key)? {
-        // Compaction may retain only this single-key publication. If it
-        // overwrites a foreign change since the snapshot, keep it visible
-        // to validation, including for reads made after this allocation.
-        let exempt = e.active[i].level is .Serializable &&
+    let exempt = e.pending.exempt
+    if !e.pending.ends.contains(key) {
+        // A version can be masked from SSI only when it covers no foreign
+        // change since this transaction's fixed snapshot.
+        exempt = exempt && e.active[i].level is .Serializable &&
             !e.db.changed_admitted(e.active[i].access, e.active[i].reader, key, successor(key), e.active[i].own_allocations)?
-        let value: Vec<u8> = []
-        value.push_u64_be(end)
-        let changes: Vec<types.Change> = [.{ key: key.clone(), value: .Some(value) }]
-        // This reservation belongs to the independent publication. Never
-        // include it in a statement prefix or a savepoint refund.
-        let account = e.active[i].account
-        let version = try {
-            let cost = LogicalCost {}
-            if account is .Some(account_id) {
-                cost.write_bytes = sequence_record(branch, key, end)?.len()
-                reserve_cost(mut e.accounts[account_id].usage, cost)?
-            }
-            publish_charged(mut e, account, cost, branch, move changes, now)?
-        } catch {
+    }
+    if e.active[i].account is .Some(account) {
+        let bytes = sequence_record(branch, key, end)?.len()
+        try { reserve_cost(mut e.accounts[account].usage, .{ write_bytes: bytes })? } catch {
             err => { e.reject(id)?; fail err },
         }
-        if exempt { e.active[i].own_allocations.insert(version) }
-        // The independent publication moved this statement's live head.
-        resume_access(mut e, i)?
+        e.pending.cost.write_bytes += bytes
     }
+    e.pending.exempt = exempt
+    e.pending.owner = id
+    e.pending.now = now
+    e.pending.ends.insert(key.clone(), end)
+    if !e.batching { flush_counters(mut e)? }
     .Some(start)
 }
 
@@ -140,6 +206,7 @@ pub fn Engine.reserve_shared(mut e: Engine, id: u64, now: u64, key: Vec<u8>, cou
 // repeatable read. The synchronous publication is atomic in this engine.
 pub fn Engine.sequence_state(mut e: Engine, id: u64, key: Vec<u8>) -> Option<Vec<u8>>
     needs { commit.Events, std.sys.Fs } fails { Error, branches.Error } {
+    observe_counters(mut e)?
     let i = require_state(e,id,true)?
     if e.active[i].read_only { fail Error.ReadOnly }
     if acquire_row(mut e,i,key,.Share,.Wait)? is .Waiting { fail Error.Waiting }
@@ -151,6 +218,7 @@ pub fn Engine.sequence_state(mut e: Engine, id: u64, key: Vec<u8>) -> Option<Vec
 
 pub fn Engine.advance_sequence(mut e: Engine, id: u64, now: u64, key: Vec<u8>, move bytes: Vec<u8>)
     needs { std.sys.Fs, commit.Events } fails { Error, branches.Error, commit.Error, std.sys.IoError } {
+    flush_counters(mut e)?
     let i = require_state(e,id,true)?
     if e.active[i].read_only || e.work_limited(id)? { fail Error.ReadOnly }
     let edit = types.Change { key: key.clone(), value: .Some(move bytes) }
