@@ -2,7 +2,10 @@
 import os
 from socket import AF_UNIX, socket
 from struct import pack, unpack
+import time
 import unittest
+
+import psycopg
 
 
 def string(value):
@@ -96,6 +99,7 @@ class Portals(unittest.TestCase):
         self.assertEqual(settings[b"DateStyle"], b"ISO, YMD")
         self.assertEqual(settings[b"IntervalStyle"], b"postgres")
         self.assertEqual(tag, b"K")
+        self.backend_key = body
         self.assertEqual(self.receive(), (b"Z", b"I"))
 
     def tearDown(self):
@@ -284,6 +288,27 @@ class Portals(unittest.TestCase):
         self.sync(bind("p", "q") + close(b"P", "p") + execute("p"),
                   BOUND, CLOSED, (b"E", b"34000"))
 
+    def cancel_blocked_select(self, holder, request):
+        pid, _ = unpack("!II", self.backend_key)
+        with holder.transaction():
+            holder.execute("LOCK TABLE items IN ACCESS EXCLUSIVE MODE")
+            self.sock.sendall(request)
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                blockers = holder.execute("SELECT pg_blocking_pids(%s)", (pid,)).fetchone()[0]
+                if blockers == [holder.info.backend_pid]:
+                    break
+                time.sleep(0.005)
+            else:
+                self.fail("replacement SELECT did not wait for ACCESS EXCLUSIVE")
+            with socket(AF_UNIX) as cancel:
+                cancel.settimeout(5)
+                cancel.connect(self.sock.getpeername())
+                cancel.sendall(message(b"", pack("!I", 80877102) + self.backend_key))
+                self.assertEqual(cancel.recv(1), b"")
+            self.assertEqual(self.receive(), (b"E", b"57014"))
+            self.assertEqual(self.receive(), (b"Z", b"I"))
+
     def test_unnamed_replacement(self):
         self.flush(parse("", SERIES) + bind("", "") + bind("p", "") + execute("", 1)
                    + parse("", "SELECT 8") + execute("", 1),
@@ -293,6 +318,20 @@ class Portals(unittest.TestCase):
         self.sync(close(b"S", "") + execute("p"),
                   CLOSED, row(b"2"), row(b"3"), complete("SELECT 2"))
         self.sync(bind("", ""), (b"E", b"26000"))
+
+        # A replacement retires the old DELETE even if cancelled during analysis.
+        sql = "SELECT * FROM items"
+        with psycopg.connect(host=os.environ["ZDB_REFERENCE_SOCKET"], autocommit=True) as holder:
+            holder.execute("CREATE TABLE items(id bigint PRIMARY KEY, label text NOT NULL)")
+            holder.execute("INSERT INTO items VALUES (1,'base'), (2,'keep')")
+            for request in (parse("", sql) + message(b"S"), message(b"Q", string(sql))):
+                with self.subTest(request=request):
+                    self.sync(parse("", "DELETE FROM items"), PARSED)
+                    self.cancel_blocked_select(holder, request)
+                    self.sync(bind("", "") + execute(""), (b"E", b"26000"))
+                    self.assertEqual(holder.execute("SELECT * FROM items ORDER BY id").fetchall(),
+                                     [(1, "base"), (2, "keep")])
+            holder.execute("DROP TABLE items")
 
     def test_simple_query_replaces_unnamed_objects(self):
         for request, code in [(execute(""), b"34000"), (bind("", ""), b"26000")]:
