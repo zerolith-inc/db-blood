@@ -68,14 +68,16 @@ class Member:
                     raise
                 return None
 
-        def wait(readers, writers):
-            remaining = deadline - time.monotonic()
-            ready = remaining > 0 and any(select.select(readers, writers, [], remaining))
+        def check_deadline(ready=True):
             if not ready or time.monotonic() >= deadline:
                 exchange["elapsed"] = time.monotonic() - start
                 if data and (prefix := received(on_timeout=True)) is not None:
                     exchange["response"] = prefix
                 raise TimeoutError(command)
+
+        def wait(readers, writers):
+            remaining = deadline - time.monotonic()
+            check_deadline(remaining > 0 and any(select.select(readers, writers, [], remaining)))
 
         fd = self.process.stdin.fileno()
         payload = command if isinstance(command, bytes) else command.encode()
@@ -94,6 +96,7 @@ class Member:
             # performs at most one pipe read before we check the deadline again.
             chunk = out.read1(65536)
             data.extend(chunk)
+            check_deadline()
             if not chunk or b"\n" in chunk:
                 break
         line = received()
