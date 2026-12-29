@@ -148,6 +148,8 @@ RULES = [
      r"IN reply' = IF r = 2 /\ interrupted # <<>> THEN Answer(r, saved.ttl, saved) ELSE Answer(r, ttl, result)", "InputIdentity"),
     ("Admission", 'StartFetch == /\\ agent = "queued" /\\ valid',
      'StartFetch == /\\ agent = "queued"', "Dispatch"),
+    ("WorkReservation", 'outcome = "unknown"', "FALSE", "Conservation"),
+    ("WorkReservation", "Sub(reserved,<<1,2>>)", "Zero", "Conservation"),
     ("Budget", "spentBytes' = spentBytes + i", "spentBytes' = spentBytes", "Accounting"),
     ("Extended", "IF discard THEN committed ELSE staged", "staged", "PublishOnlyOnSuccess"),
     ("ForkOrder", "cut' = parent", "cut' = requested", "PublicationOrder"),
@@ -299,7 +301,7 @@ def reject_other_rules():
 
 
 if __name__ == "__main__":
-    if len(RULES) != 161 or len({r[0] for r in RULES}) != 29:
+    if len(RULES) != 163 or len({r[0] for r in RULES}) != 30:
         raise AssertionError("missing TLC mutation")
     reject_tla_rules()
     reject_other_rules()
