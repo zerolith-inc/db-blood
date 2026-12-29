@@ -4,7 +4,7 @@ namespace executor
 pub enum Path { Heap, Index(str) }
 
 @derive(Eq, Show)
-pub struct Field { name: str, oid: u64, modifier: i64 = -1, table_oid: u32 = 0, number: i16 = 0 }
+pub struct Field { binary: bool = false, name: str, oid: u64, modifier: i64 = -1, table_oid: u32 = 0, number: i16 = 0 }
 
 @derive(Eq, Show)
 pub struct ReturningType { width: u64, fields: Vec<Field> }
@@ -126,6 +126,7 @@ pub struct Session {
     priv state: State,
     priv pending: Option<Pending>,
     priv prepared: Map<str, Prepared> = Map.new(),
+    priv cursors: Map<str, SqlCursor> = Map.new(),
     priv portals: Map<str, Portal> = Map.new(),
     priv completed: Vec<Output> = [],
     priv committed: transactions.LogicalCost = .{},
@@ -225,6 +226,7 @@ pub fn Session.disconnect(mut s: Session, mut e: transactions.Engine)
     fails { transactions.Error, branches.Error } {
     bind(mut s, e)?
     let _ = e.advisory_unlock(s.connection, .None)
+    s.cursors.clear()
     s.connection = 0
     s.prepared.clear()
     s.temporary = transactions.Temporary.new()
@@ -244,6 +246,7 @@ priv fn abort_unit(mut s: Session, mut e: transactions.Engine) fails { transacti
     s.pending = .None
     s.settings = .{}
     s.saved_settings = []
+    end_cursors(mut s, false)
     s.portals.clear()
 }
 
@@ -354,7 +357,7 @@ pub fn Session.resolve_live(mut s: Session, mut e: transactions.Engine, input_co
             return s.protocol_error(mut e, "25P02")?
         }
         // Value transfer, conversion and planning all follow replacement.
-        if portal != "" && s.portals.contains(portal) { return s.protocol_error(mut e, "42P03")? }
+        if portal != "" && (s.portals.contains(portal) || s.cursors.contains(portal)) { return s.protocol_error(mut e, "42P03")? }
         drop_portal(mut s, mut e, portal, true)?
         batch.portal = portal.clone()
         s.portals.insert(portal.clone(), .{ depth: s.saved_settings.len(), execution: .Empty, description: .Empty, formats: inputs.formats.clone() })
@@ -645,6 +648,7 @@ priv fn finish(mut s: Session, mut e: transactions.Engine, now: u64, pinned_read
         e.abort(tx)?
         transactions.Resolution.ReadOnly
     } else { e.commit_tx(tx, now, s.actor)? }
+    end_cursors(mut s, !(outcome is .RolledBack))
     if !(outcome is .RolledBack) && temporary is .Some(data) {
         s.temporary = data.clone()
     }
@@ -767,6 +771,7 @@ priv fn savepoint_command(mut s: Session, mut e: transactions.Engine, command: p
             e.rollback_to(s.tx, name)?
             let depth = e.savepoint_depth(s.tx)?
             s.saved_settings.truncate(depth)
+            cursor_savepoint(mut s, depth, true)
             // Engine already discarded the matching SELECT readers.
             for key in s.portals.keys() {
                 if s.portals.get_view(key) is .Some(portal) && portal.depth >= depth {
@@ -781,6 +786,7 @@ priv fn savepoint_command(mut s: Session, mut e: transactions.Engine, command: p
             e.release(s.tx, name)?
             let depth = e.savepoint_depth(s.tx)?
             s.saved_settings.truncate(depth)
+            cursor_savepoint(mut s, depth, false)
             for key in s.portals.keys() {
                 if s.portals.remove(key) is .Some(portal) {
                     if portal.depth > depth { portal.depth = depth }
@@ -846,7 +852,7 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
             // SHOW returns a row descriptor. Transaction control
             // and DDL take effect at Execute, never at Parse or Describe.
             match stmt {
-                .AdvisoryCalls(_) | .Show(_) | .JoinRows(_) | .Select { .. } | .ObjectIds(_) | .Catalog(_) | .Insert { .. } | .Update { .. } | .Delete { .. } => {},
+                .FetchCursor(_, _, _, _) | .AdvisoryCalls(_) | .Show(_) | .JoinRows(_) | .Select { .. } | .ObjectIds(_) | .Catalog(_) | .Insert { .. } | .Update { .. } | .Delete { .. } => {},
                 .Unsupported if located.savepoint.is_none() => {
                     results.push(.Failure(.{ code: "0A000" }))
                     return
@@ -926,6 +932,7 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
                 s.temporary = transactions.Temporary.new()
                 e.attach_temporary(s.tx, s.temporary)?
                 let _ = e.advisory_unlock(s.connection, .None)
+                s.cursors.clear()
                 s.prepared.clear()
                 .Some(.Command("DISCARD ALL"))
             } else if stmt is .AdvisoryCalls(calls) {
@@ -958,6 +965,26 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
                 if name == "role" || name == "session_authorization" {
                     .Some(set_role(mut e, mut s, now, name, value, local, reset)?)
                 } else { .Some(assign_setting(mut s, name, value, local, reset)?) }
+            } else if stmt is .DeclareCursor(name, options, query) {
+                let hold = (options & 32) != 0
+                if !hold && s.state == .Idle && batch.statements.len() == 1 { fail Diagnostic { code: "25P01" } }
+                if s.cursors.contains(name) || s.portals.contains(name) { fail Diagnostic { code: "42P03" } }
+                let .Some(sources) = read_sources(mut e, s, query, .Simple, mut batch.binding)? else { fail transactions.Error.Waiting }
+                e.start_at(s.tx, now)?
+                let fetch = Fetch { defer_errors: !hold }
+                let result = catalog_query(mut e, s, query, sources, false, mut batch.params, mut fetch)?
+                e.end_statement(s.tx)?
+                let .Rows { fields, rows, .. } = move result else { fail Diagnostic { code: "0A000" } }
+                s.cursors.insert(name.clone(), .{ fields, rows, depth: s.saved_settings.len(), hold, binary: (options & 1) != 0,
+                    scroll: (options & 4) == 0, error: move fetch.late_error })
+                .Some(.Command("DECLARE CURSOR"))
+            } else if stmt is .FetchCursor(name, direction, count, moving) {
+                .Some(cursor_fetch(mut s, name, direction, count, moving, batch.phase)?)
+            } else if stmt is .CloseCursor(name) {
+                if name is .Some(id) {
+                    if s.cursors.remove(id).is_none() { fail Diagnostic { code: "34000" } }
+                } else { s.cursors.clear() }
+                .Some(.Command("CLOSE CURSOR"))
             } else if stmt is .Prepare(id, kinds, query) {
                 if s.prepared.contains(id) { fail Diagnostic { code: "42P05" } }
                 let plan = parser.Located { statement: .Catalog(query.clone()), at: located.at.clone() }
