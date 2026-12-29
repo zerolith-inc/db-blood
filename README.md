@@ -54,13 +54,18 @@ psql -X -W 'host=127.0.0.1 port=5432 user=postgres dbname=main sslmode=disable r
 
 This step of M6 serves the local administrator on IPv4 loopback and supports
 Simple Query for the demo SQL subset. The [extended query check](formal/extended_process.py)
-also exercises libpq 18.7 `exec_params` with a single SELECT, DDL or DML
-statement and an unnamed portal without a row limit. INSERT VALUES and column
+also exercises libpq 18.7 `exec_params`, `prepare` and `exec_prepared`
+with SELECT, DDL and DML statements. INSERT VALUES and column
 equality accept bigint and text parameters in either format, including NULL. Bind
 selects text or binary results for bigint, text and oid. The raw protocol
-checks also mix formats by column.
-SELECT reads the snapshot held at Bind. A drained portal still supports Describe
-and returns SELECT 0 on another Execute until replacement, Close or transaction end.
+checks interleave named and unnamed SELECT portals with different batch
+sizes and per-column formats.
+The first Execute scans the Bind snapshot once. Later requests reuse the
+remaining rows and sort order after checking branch access again. An exact
+limit yields PortalSuspended even on the last row. Execute(0) drains the
+rest. The SELECT tag counts only the completing batch. A drained portal
+still supports Describe and returns SELECT 0 on another Execute until
+replacement, Close or transaction end.
 Flush makes responses available. Inside BEGIN, a Simple Query after Flush
 reports its own transaction status. Sync leaves the write private until COMMIT.
 An empty Simple Query drops the unnamed statement but keeps the portal.
@@ -69,7 +74,19 @@ switching to Simple Query. Blood rejects the unsynchronized switch with
 0A000. On PostgreSQL 18.7, INSERT, Flush, Simple Query SET and Sync reported
 T then I without publishing the row. The next INSERT failed with XX000,
 `StartTransactionCommand: unexpected state STARTED`.
-Named statements and suspended portals remain separate acceptance targets.
+Prepared statements survive transaction end. Closing or reusing a statement
+name preserves each portal's values, snapshot, formats and next row.
+`INSERT ... VALUES ... RETURNING` accepts column names and `*` in any order.
+The first Execute stages all rows. Closing a suspended portal discards unread
+results and leaves the writes in the transaction. The `INSERT 0 n` tag counts
+only the rows sent by the completing Execute.
+
+Simple and extended queries support SAVEPOINT, ROLLBACK TO and RELEASE in
+an explicit transaction. The most recent matching name wins. ROLLBACK TO
+restores private changes and the previous application_name, including
+SET LOCAL overrides. RELEASE keeps changes private until the outer COMMIT.
+See the [savepoint and portal checks](formal/savepoint_process.py).
+
 A client can cancel a lock wait. Uninterrupted computation still runs to
 completion on the event loop. TLS, branch credentials and the management
 CLI remain separate acceptance targets.
