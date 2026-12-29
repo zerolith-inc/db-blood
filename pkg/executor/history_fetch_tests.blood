@@ -1,0 +1,83 @@
+namespace executor
+
+// The executor exposes rollback after a rejected dispatch. The SQL server
+// closes the connection on branch invalidation instead (FATAL 57P01).
+@tag("native")
+test "historical split fetch rechecks a retired target midstream, at the exact limit and after completion" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, commit.Silent, parser.PgQuery, Pglz } {
+        let now = seconds(.None)
+        for path in ["drop", "ttl", "release"] {
+            std.sys.Fs.make_dir_all(path)?
+            {
+                let db = branches.Database.open(path, .Create, .{ bytes: [2;16] })?
+                defer branches.Database.close(move db)
+                let ttl: Option<u64> = if path == "ttl" { .Some(2) } else { .None }
+                let _ = db.request(now, .{ principal: "a" }, "new",
+                    .Fork { branch: 0, at: .Head, name: "trial", ttl })?
+            }
+            let e = open_engine(path, .Recover)?
+            defer transactions.Engine.close(move e)
+            let live = Session.new(1)
+            let _ = live.query_live(mut e, "CREATE TABLE t(k bigint, v text); INSERT INTO t VALUES(2,'x'),(0,'y'),(1,'x')")?
+            let view = if path == "release" {
+                let pin = e.manage(now, .Pin { branch: 1, at: .Head, name: [1] })?
+                branches.View.Snapshot(pin)
+            } else { branches.View.Branch { id: 1, at: .Head } }
+            let sessions: Vec<Session> = []
+            let fields: Vec<Field> = [.{ name: "k", oid: 20 }, .{ name: "v", oid: 25 }]
+            let desc: Output = .Rows { tag: "", fields: fields.clone(), rows: [], path: .Heap }
+            for _ in 0..3 {
+                let s = Session.historical(mut e, now, view)?
+                assert s.query_live(mut e, "SET application_name='reader'")?.application_name == .Some("reader")
+                assert s.query_live(mut e, "BEGIN; SET application_name='tx'")?.application_name == .Some("tx")
+                assert s.parse_live(mut e, r"SELECT * FROM t WHERE v=$1 ORDER BY k")?.results == [desc.clone()]
+                let x = BindInputs { count: 1, values: [.{ format: 0, bytes: .Some([120]) }] }
+                assert s.resolve_live(mut e, .Some(0), x)?.results == [desc.clone()]
+                assert s.sync_live(mut e)? == .InTrans
+                sessions.push(move s)
+            }
+            assert live.query_live(mut e, "UPDATE t SET v='y'; ALTER TABLE t ADD extra bigint")?.results ==
+                [.Command("UPDATE 3"), .Command("ALTER TABLE")]
+            for i in 0..3 {
+                e.trace_scans()
+                let end = if i == 0 { 2u64 } else { 3u64 }
+                for k in 1..end {
+                    assert sessions[i].describe_portal(mut e)?.results == [desc.clone()]
+                    let page = sessions[i].execute_live(mut e, 1)?
+                    assert page.suspended && page.application_name == .Some("tx")
+                    assert page.results == [.Rows { tag: "SELECT 1", fields: fields.clone(),
+                        rows: [[.Some("${k}"), .Some("x")]], path: .Heap }]
+                    assert sessions[i].sync_live(mut e)? == .InTrans
+                    if k == 1 { assert sessions[i].parse_live(mut e, "SELECT * FROM t")?.results == [desc.clone()] }
+                }
+                if i == 2 {
+                    let done = sessions[i].execute_live(mut e)?
+                    assert !done.suspended && done.results == [.Command("SELECT 0")]
+                    assert done.application_name == .Some("tx")
+                    assert sessions[i].sync_live(mut e)? == .InTrans
+                }
+                // Planning the equality reads index definitions before the one heap scan.
+                let spans = e.take_scans()
+                let defs = catalog.definitions("t")?
+                let heap = catalog.heap_group("t")?
+                assert spans.len() == 2 && spans[0].lower == defs.lower && spans[0].upper == defs.upper
+                assert spans[1].lower == heap.lower && spans[1].upper == heap.upper
+            }
+            if view is .Snapshot(pin) { let _ = e.manage(now, .Release(pin))? }
+            else if path == "ttl" { e.observe(now + 2)? }
+            else { let _ = e.manage(now, .Drop(1))? }
+            for s in mut sessions {
+                assert (try { let _ = s.execute_live(mut e, 1)?; false } catch { branches.Error.Invalid => true, _ => ? })
+                assert s.take_completed().is_empty()
+                assert s.sync_live(mut e)? == .InError
+                assert s.application_name() == .Some("reader")
+                assert s.parse_live(mut e, "ROLLBACK")?.results == [.Empty]
+                assert s.resolve_live(mut e, .Some(0))?.results == [.Empty]
+                assert s.execute_live(mut e)?.results == [.Command("ROLLBACK")]
+                assert s.sync_live(mut e)? == .Idle
+                assert s.application_name() == .Some("reader")
+                s.disconnect(mut e)?
+            }
+        }
+    }
+}
