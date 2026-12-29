@@ -69,6 +69,10 @@ def exercise(dsn):
         changed["results"][0]["fields"][1][1] = 25
         dml["reject_change"]("empty descriptor", changed, empty)
 
+        # No complete row reaches the function, even for a non-index OID.
+        select("SELECT t.relname FROM pg_catalog.pg_class t, pg_catalog.pg_inherits i"
+               " WHERE pg_catalog.pg_get_indexdef(t.oid,0,true) IS NULL", [name], [])
+
         for sql in ("SELECT i.absent" + SOURCES + " WHERE false",
                     "SELECT t.relname" + SOURCES + " WHERE false AND i.absent",
                     "SELECT t.relname" + SOURCES + " WHERE false ORDER BY i.absent"):
