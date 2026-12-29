@@ -164,3 +164,156 @@ test "directory replay cannot assign two raw releases to the same position" {
         assert (try restore_position(blocks, [])) is .Err(Error.Corrupt)
     }
 }
+
+priv fn old_blocks(c: Catalog) -> Vec<Vec<u8>> fails { Error } {
+    let old = c.clone()
+    old.anchor = .None
+    old.directory.truncate(0)
+    encode_blocks(old)?
+}
+
+// Change just the name in the second receipt, with or without a migrated base.
+priv fn corrupt_duplicate(c: Catalog, pin: bool) fails { Error } {
+    let blocks = encode_blocks(c)?
+    assert restore_position(blocks, [])? == c.version
+    let prefix: Vec<u8> = []
+    for i in 0..2u64 { put_receipt(mut prefix, c.receipts[i])? }
+    let name = 28 + 8 * c.times.len() + 8 + prefix.len() - (if pin { 10u64 } else { 11 })
+    assert blocks[0][name] == 120
+    blocks[0][name] = 121
+    assert (try restore_position(blocks, [])) is .Err(Error.Corrupt)
+}
+
+test "directory replay requires a legacy retirement between occupancy and reuse" {
+    let c = checkpoint(initial(), 1)?
+    for v in [2u64, 3, 4] {
+        publish(mut c, v, 1, .Managed(.{ actor: .{ principal: "a" }, request_id: "$v", version: v,
+            action: .Fork { branch: 0, at: .Head, name: if v == 4 { "y" } else { "x" }, ttl: .None },
+            outcome: if v == 3 { .Occupied } else { .Created { source: 0, expires_at: .None } } }))?
+    }
+    corrupt_duplicate(decode_blocks(old_blocks(checkpoint(checkpoint(c, 1)?, 1)?)?)?, false)?
+}
+
+priv fn legacy_pins(migrate: bool) fails { Error } {
+    let c = initial()
+    publish(mut c, 1, 1, .Pin { source: 0, name: [120] })?
+    for v in [2u64, 3] {
+        publish(mut c, v, 1, .Managed(.{ actor: .{ principal: "a" }, request_id: "$v", version: v,
+            action: .Pin { branch: 0, at: .Head, name: "x" }, outcome: .Occupied }))?
+    }
+    publish(mut c, 4, 1, .Release(1))?
+    let blocks = old_blocks(checkpoint(checkpoint(c, 1)?, 1)?)?
+    if migrate {
+        let (next, _) = replay(blocks, [encode_edit(7, 2, .Pin { source: 0, name: [121] })?])?
+        corrupt_duplicate(checkpoint(next, 2)?, true)?
+    } else { corrupt_duplicate(decode_blocks(blocks)?, true)? }
+}
+
+test "directory replay requires distinct legacy creations" { legacy_pins(false)? }
+test "directory replay requires distinct legacy creations after migration" { legacy_pins(true)? }
+
+test "directory replay migrates ZBC1 through ZBC4 and restores a dropped branch via its pin" {
+    for kind in [1u64, 2, 3, 4] {
+        let c = initial()
+        let actor = Actor { principal: "a" }
+        publish(mut c, 1, 1, .Fork { source: 0, name: [120] })?
+        let edit: Edit = match kind {
+            4 => .Sql { branch: 1, changes: run_rows(), actor: actor.clone() },
+            3 => .ChargedWrite { branch: 1, actor: .None, changes: run_rows(), charge: .{ principal: "a", rows: 2, write_bytes: 44 } },
+            _ => .Write { branch: 1, changes: run_rows() },
+        }
+        publish(mut c, 2, 1, edit)?
+        if kind == 1 { publish(mut c, 3, 1, .Pin { source: 2, name: [120] })? }
+        else { publish(mut c, 3, 1, .Managed(.{ actor, request_id: "save", version: 3,
+            action: .Pin { branch: 1, at: .Head, name: "x" }, outcome: .Pinned(2) }))? }
+        let old = old_blocks(checkpoint(c, 1)?)?
+        assert old[0][11].to_u64() == 48 + kind && restore_position(old, [])? == 4
+        let (next, _) = replay(old, [encode_edit(5, 1, .Drop(1))?, encode_edit(6, 1, .Fork { source: 2, name: [120] })?,
+            encode_edit(7, 1, .Release(3))?])?
+        let (saved, _) = replay(encode_blocks(checkpoint(next, 90000)?)?, [])?
+        assert saved.live[1].id == 6 && saved.pins.is_empty() && get(saved, 6, [0]) == .Some([])
+        assert restore_position(encode_blocks(checkpoint(saved, 91000)?)?, [])? == 9
+    }
+}
+
+@tag("native")
+test "directory replay rejects a raw pin from a dropped source retained by a fork" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let db = open_db(.Create)?
+        defer Database.close(move db)
+        assert db.apply(1, .Fork { branch: 0, at: .Head, name: [120] })? == 1
+        assert db.apply(1, .Write { branch: 1, changes: run_rows() })? == 2
+        assert db.apply(1, .Fork { branch: 1, at: .Head, name: [122] })? == 3
+        assert db.apply(1, .Drop(1))? == 4
+        let rejected = try { let _ = db.apply(1, .Pin { branch: 1, at: .Head, name: [115] })?
+            false } catch { Error.Invalid => true, _ => ? }
+        assert rejected
+        assert db.apply(1, .Pin { branch: 0, at: .Head, name: [115] })? == 5
+        assert db.apply(1, .Checkpoint)? == 6
+        let blocks = db.journal.blocks()?
+        assert restore_position(blocks, [])? == 6
+        let c = decode_blocks(blocks)?
+        let pos = 28 + 7 * 8 + 24 + 27 * 2 + 17
+        assert std.bytes.load_u64_le(blocks[0], pos) == 5
+        blocks[0].put_u64_le(pos + 9, 2)
+        blocks[0].put_u64_le(pos + 19, 1)
+        blocks[0].put_u64_le(blocks[0].len() - 16 * c.nodes.len() - 10, 2)
+        c.directory[3].edit = .Pin { source: 2, name: [115] }
+        c.directory[3].branch = 1
+        c.pins[0].cut = 2
+        assert (try restore_position(blocks, [])) is .Err(Error.Corrupt)
+        assert (try encode_blocks(c)) is .Err(Error.Invalid)
+    }
+}
+
+priv fn at_expiry(pin: bool) fails { Error } {
+    let c = initial()
+    let x = Action.Fork { branch: 0, at: .Head, name: "x", ttl: .Some(1) }
+    publish(mut c, 1, 1, .Managed(.{ actor: .{ principal: "a" }, request_id: "1", version: 1,
+        action: x.clone(), outcome: .Created { source: 0, expires_at: .Some(2) } }))?
+    if pin { publish(mut c, 2, 1, .Pin { source: 1, name: [115] })? }
+    else { publish(mut c, 2, 1, .Managed(.{ actor: .{ principal: "a" }, request_id: "2", version: 2,
+        action: x, outcome: .Occupied }))? }
+    let saved = checkpoint(c, 2)?
+    let blocks = encode_blocks(saved)?
+    assert restore_position(blocks, [])? == 3
+    blocks[0].put_u64_le(28 + 2 * 8, 2)
+    saved.times[2] = 2
+    assert (try restore_position(blocks, [])) is .Err(Error.Corrupt)
+    assert (try encode_blocks(saved)) is .Err(Error.Invalid)
+}
+
+test "directory replay cannot pin an expired raw source" { at_expiry(true)? }
+test "directory replay retires a due name before a managed allocation" { at_expiry(false)? }
+
+test "directory replay cannot spend a legacy creation on a second retirement" {
+    let c = initial()
+    let x = Action.Pin { branch: 0, at: .Head, name: "x" }
+    publish(mut c, 1, 1, .Managed(.{ actor: .{ principal: "a" }, request_id: "1", version: 1,
+        action: x.clone(), outcome: .Pinned(0) }))?
+    let next = checkpoint(c, 1)?
+    publish(mut next, 3, 1, .Managed(.{ actor: .{ principal: "a" }, request_id: "3", version: 3,
+        action: x, outcome: .Occupied }))?
+    publish(mut next, 4, 1, .Release(1))?
+    corrupt_duplicate(decode_blocks(old_blocks(checkpoint(next, 1)?)?)?, true)?
+}
+
+test "directory replay distinguishes an old current head from a superseded cut" {
+    let c = initial()
+    publish(mut c, 1, 1, .Write { branch: 0, changes: run_rows() })?
+    publish(mut c, 2, 2, .Write { branch: 0, changes: run_rows() })?
+    publish(mut c, 3, 90000, .Pin { source: 2, name: [120] })?
+    let old = checkpoint(c, 90000)?
+    assert old.nodes.len() == 2 && restore_position(encode_blocks(old)?, [])? == 4
+    publish(mut c, 4, 90000, .Release(3))?
+    let saved = checkpoint(c, 90000)?
+    let blocks = encode_blocks(saved)?
+    assert restore_position(blocks, [])? == 5
+    let source = 28 + 8 * saved.times.len() + 24 + 9
+    assert std.bytes.load_u64_le(blocks[0], source) == 2
+    blocks[0].put_u64_le(source, 1)
+    saved.directory[0].edit = .Pin { source: 1, name: [120] }
+    assert (try restore_position(blocks, [])) is .Err(Error.Corrupt)
+    assert (try encode_blocks(saved)) is .Err(Error.Invalid)
+}
