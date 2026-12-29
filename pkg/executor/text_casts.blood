@@ -85,3 +85,199 @@ priv fn row_comparison(data: CatalogData, columns: [CatalogColumn], left: std.js
     }
     result
 }
+
+// The internal "char" type represents one byte. Its textual representation
+// must stay valid UTF-8 even when only the first byte of a character fits.
+priv fn char_byte(text: str) -> u8 {
+    if text.is_empty() { return 0 }
+    if text.len() == 4 && text.byte(0) == '\\' {
+        let value = 0u64
+        for i in 1..4 {
+            let c = text.byte(i)
+            if c < '0' || c > '7' { return '\\' }
+            value = value*8 + (c-'0').to_u64()
+        }
+        return (value & 255).to_u8()
+    }
+    text.byte(0)
+}
+
+priv fn internal_char(source: u64, text: str) -> str fails { Diagnostic } {
+    let byte = char_byte(text)
+    if source == 23 {
+        let n = std.num.parse_i64(text) ?? fail Diagnostic { code: "XX000" }
+        if n < -128 || n > 127 { fail Diagnostic { code: "22003" } }
+        byte = (n & 255).to_u8()
+    }
+    if byte == 0 { return "" }
+    if byte < 128 { return std.text.from_utf8([byte]) ?? fail Diagnostic { code: "XX000" } }
+    "\\${byte >> 6}${(byte >> 3) & 7}${byte & 7}"
+}
+
+priv fn uuid_extract(text: str, version_only: bool, zone: str) -> Option<str> fails { Diagnostic } {
+    let bytes = std.text.from_hex(std.text.replace(text, "-", "")) ?? fail Diagnostic { code: "22P02" }
+    if bytes.len() != 16 || (bytes[8] & 192) != 128 { return .None }
+    let version = bytes[6] >> 4
+    if version_only { return .Some("$version") }
+    let stamp = 0i64
+    if version == 7 {
+        for i in 0..6 { stamp = stamp*256 + bytes[i].to_i64() }
+        stamp *= 1000
+    } else if version == 1 {
+        // UUIDv1 stores 100 ns ticks since 1582-10-15 in low/mid/high order.
+        stamp = (bytes[6] & 15).to_i64()
+        for i in [7u64, 4, 5, 0, 1, 2, 3] { stamp = stamp*256 + bytes[i].to_i64() }
+        stamp = stamp/10 - 12219292800000000
+    } else { return .None }
+    .Some(stamp_text(stamp, 1184, zone)?)
+}
+
+priv fn text_variadic(data: CatalogData, columns: [CatalogColumn], call: std.json.Value, name: str)
+    -> Scalar fails { NotFound, Diagnostic } {
+    parser.value_fields(call, ["funcname", "args", "funcformat", "location", "func_variadic"])?
+    let variadic = (try call.get("func_variadic")) is .Ok(_)
+    let args = call.get("args") ?? std.json.Value.Null
+    let position = parser.value_location(call)
+    let fixed = if name == "concat" { 0u64 } else { 1u64 }
+    if args.len() == 0 || (name == "concat_ws" && args.len() < 2) ||
+        (variadic && args.len() != fixed+1) || (name.starts_with("quote_") && (args.len() != 1 || variadic)) {
+        fail Diagnostic { code: "42883", position }
+    }
+    let result = scalar(name, 25, .None, position)
+    result.op = .Call(if variadic { "variadic:$name" } else { "text:$name" })
+    for i in 0..args.len() {
+        let item = catalog_expr(data, columns, args.at(i)?)?
+        let oid = item.field.oid
+        if i < fixed && name != "quote_literal" && name != "quote_nullable" {
+            if oid != 705 && oid != 25 && oid != 19 && oid != 1042 && oid != 1043 { fail Diagnostic { code: "42883", position } }
+            item = catalog_coerce(move item, 25)?
+        } else if variadic {
+            if scalar_element(oid) == 0 { fail Diagnostic { code: "42804", position: item.position } }
+        } else if scalar_element(oid) != 0 { fail NotFound {} }
+        result.args.push(move item)
+    }
+    result
+}
+
+priv fn quoted_text(value: Option<str>, conversion: u8) -> str fails { Diagnostic } {
+    let .Some(raw) = value else {
+        if conversion == 'I' { fail Diagnostic { code: "22004" } }
+        return if conversion == 'L' { "NULL" } else { "" }
+    }
+    if conversion == 's' { return raw.clone() }
+    if conversion == 'I' { return if raw.is_empty() { "\"\"" } else { identifier(raw) } }
+    let quoted = std.text.replace(raw, "'", "''")
+    if quoted.contains("\\") {
+        let escaped = std.text.replace(quoted, "\\", "\\\\")
+        return "E'$escaped'"
+    }
+    "'$quoted'"
+}
+
+priv fn format_number(pattern: str, mut at: u64) -> u64 fails { Diagnostic } {
+    let n = 0u64
+    while at < pattern.len() && std.text.is_ascii_digit(pattern.byte(at)) {
+        n = n*10 + (pattern.byte(at) - '0').to_u64()
+        if n > 2147483647 { fail Diagnostic { code: "22003" } }
+        at += 1
+    }
+    n
+}
+
+// Positions are one-based. A dynamic width consumes an argument before
+// the value, and either explicit position resets the next implicit one.
+priv fn format_text(pattern: str, inputs: [Option<str>]) -> str fails { Diagnostic } {
+    let out: Vec<u8> = []
+    let at = 0u64
+    let next = 1u64
+    while at < pattern.len() {
+        let c = pattern.byte(at)
+        at += 1
+        if c != '%' { out.push(c); continue }
+        if at < pattern.len() && pattern.byte(at) == '%' { out.push('%'); at += 1; continue }
+        let start = at
+        let arg = format_number(pattern, mut at)?
+        if at > start && at < pattern.len() && pattern.byte(at) == '$' {
+            if arg == 0 { fail Diagnostic { code: "22023" } }
+            at += 1
+        } else { arg = 0; at = start }
+        let left = false
+        while at < pattern.len() && pattern.byte(at) == '-' { left = true; at += 1 }
+        let width = 0u64
+        if at < pattern.len() && pattern.byte(at) == '*' {
+            at += 1
+            let begin = at
+            let index = format_number(pattern, mut at)?
+            if at != begin {
+                if index == 0 || at == pattern.len() || pattern.byte(at) != '$' { fail Diagnostic { code: "22023" } }
+                at += 1
+                next = index
+            }
+            if next >= inputs.len() { fail Diagnostic { code: "22023" } }
+            if inputs[next] is .Some(raw) {
+                let n = match try parser.parse_integer(raw, std.i32.MIN.to_i64()) {
+                    .Ok(v) => v,
+                    .Err(.Syntax) => fail Diagnostic { code: "22P02" },
+                    .Err(.Range) => fail Diagnostic { code: "22003" },
+                }
+                if n == std.i32.MIN.to_i64() { fail Diagnostic { code: "22003" } }
+                if n < 0 { left = true; n = -n }
+                width = n.to_u64()
+            }
+            next += 1
+        } else { width = format_number(pattern, mut at)? }
+        if arg != 0 { next = arg }
+        if at == pattern.len() || next >= inputs.len() { fail Diagnostic { code: "22023" } }
+        let conversion = pattern.byte(at)
+        if conversion != 's' && conversion != 'I' && conversion != 'L' { fail Diagnostic { code: "22023" } }
+        at += 1
+        let value = quoted_text(inputs[next], conversion)?
+        next += 1
+        let count = std.text.char_count(value)
+        let padding = if width > count { width-count } else { 0u64 }
+        if out.len() + padding + value.len() > std.os.IO_MAX { fail Diagnostic { code: "54000" } }
+        if left { out.push_str(value) }
+        for _ in 0..padding { out.push(' ') }
+        if !left { out.push_str(value) }
+    }
+    std.text.from_utf8(out) ?? fail Diagnostic { code: "XX000" }
+}
+
+priv fn text_operation(data: CatalogData, columns: [CatalogColumn], row: [Option<str>], expr: Scalar, op: str)
+    -> Option<str> fails { NotFound, Diagnostic } {
+    let variadic = op.starts_with("variadic:")
+    let name = if variadic { op[9..].clone() } else { op[5..].clone() }
+    let inputs: Vec<Option<str>> = []
+    for arg in expr.args {
+        let value = catalog_eval(data, columns, row, arg)?
+        if variadic && scalar_element(arg.field.oid) != 0 {
+            let .Some(raw) = value else {
+                if name != "format" { return .None }
+                break
+            }
+            for cell in array_parts(raw)?.cells {
+                inputs.push(if cell == "n" { .None } else { .Some(cell[1..].clone()) })
+            }
+        } else { inputs.push(move value) }
+    }
+    if name == "format" {
+        let .Some(pattern) = inputs[0] else { return .None }
+        return .Some(format_text(pattern, inputs)?)
+    }
+    if name.starts_with("quote_") {
+        if name != "quote_nullable" && inputs[0].is_none() { return .None }
+        return .Some(quoted_text(inputs[0], if name == "quote_ident" { 'I' } else { 'L' })?)
+    }
+    let start = if name == "concat_ws" { 1u64 } else { 0u64 }
+    let separator = if start == 1 { inputs[0].clone() ?? return .None } else { "" }
+    let out: Vec<u8> = []
+    let first = true
+    for i in start..inputs.len() {
+        let .Some(value) = inputs[i] else { continue }
+        if out.len() + value.len() + (if first { 0u64 } else { separator.len() }) > std.os.IO_MAX { fail Diagnostic { code: "54000" } }
+        if !first { out.push_str(separator) }
+        out.push_str(value)
+        first = false
+    }
+    .Some(std.text.from_utf8(out) ?? fail Diagnostic { code: "XX000" })
+}

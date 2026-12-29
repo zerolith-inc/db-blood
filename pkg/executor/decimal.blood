@@ -21,7 +21,23 @@ priv fn decimal_shift(mut n: Decimal, places: i64) {
 }
 
 priv fn decimal_input(raw: str, position: i32 = 0) -> Decimal fails { Diagnostic } {
-    let text = std.text.ascii_lower_str(raw.trim())
+    let text = std.text.ascii_lower_str(std.text.trim_bytes(raw, std.bytes.is_space).clone())
+    match try parser.prefixed_integer(text) {
+        .Ok(.Some(integer)) => text = move integer,
+        .Ok(.None) => {
+            if text.contains("_") {
+                for i in 0..text.len() {
+                    if text.byte(i) == '_' && (i == 0 || i+1 == text.len() ||
+                        !std.text.is_ascii_digit(text.byte(i-1)) || !std.text.is_ascii_digit(text.byte(i+1))) {
+                        fail Diagnostic { code: "22P02", position }
+                    }
+                }
+                text = std.text.replace(text, "_", "")
+            }
+        },
+        .Err(.Syntax) => fail Diagnostic { code: "22P02", position },
+        .Err(.Range) => fail Diagnostic { code: "22003", position },
+    }
     match text {
         "nan" => return .{ special: 2 },
         "infinity" | "+infinity" | "inf" | "+inf" => return .{ special: 1 },
@@ -256,8 +272,12 @@ priv fn decimal_modifier(ty: std.json.Value) -> i64 fails { NotFound, Diagnostic
         let value = std.num.parse_i64(n.value ?? fail NotFound {}) ?? fail NotFound {}
         if i == 0 { precision = value } else { scale = value }
     }
+    numeric_modifier(precision, scale, parser.value_location(ty))?
+}
+
+priv fn numeric_modifier(precision: i64, scale: i64, position: i32) -> i64 fails { Diagnostic } {
     if precision < 1 || precision > 1000 || scale < -1000 || scale > 1000 {
-        fail Diagnostic { code: "22023", position: parser.value_location(ty) }
+        fail Diagnostic { code: "22023", position }
     }
     ((precision << 16) | (scale & 2047)) + 4
 }
@@ -282,9 +302,75 @@ priv fn float_output(value: f64, oid: u64) -> str fails { Diagnostic } {
     decimal_output(n)?
 }
 
+// PostgreSQL's floating input accepts hexadecimal significands and a binary
+// exponent (unlike numeric, no separators). Keep guard and sticky bits until
+// rounding to the destination precision, including subnormal results.
+priv fn hex_float(text: str, start: u64, oid: u64, position: i32) -> f64 fails { Diagnostic } {
+    let at = start+2
+    let point = false
+    let seen = false
+    let significand = 0u64
+    let power = 0i64
+    let sticky = false
+    while at < text.len() {
+        let c = text.byte(at)
+        if c == 'p' || c == 'P' { break }
+        at += 1
+        if c == '.' && !point { point = true; continue }
+        let digit = std.enc.hex_nibble(c) ?? fail Diagnostic { code: "22P02", position }
+        seen = true
+        if point { power -= 4 }
+        if significand < (1u64 << 53) { significand = significand*16 + digit.to_u64() }
+        else { power += 4; sticky = sticky || digit != 0 }
+    }
+    if !seen { fail Diagnostic { code: "22P02", position } }
+    if at < text.len() {
+        at += 1
+        let minus = at < text.len() && text.byte(at) == '-'
+        if minus || (at < text.len() && text.byte(at) == '+') { at += 1 }
+        if at == text.len() { fail Diagnostic { code: "22P02", position } }
+        let exponent = 0i64
+        while at < text.len() {
+            let c = text.byte(at)
+            if !std.text.is_ascii_digit(c) { fail Diagnostic { code: "22P02", position } }
+            if exponent < 10000000000 { exponent = exponent*10 + (c-'0').to_i64() }
+            at += 1
+        }
+        power += if minus { -exponent } else { exponent }
+    }
+    let negative = text.starts_with("-")
+    if significand == 0 { return if negative { -0.0 } else { 0.0 } }
+    let fraction = if oid == 700 { 23i64 } else { 52i64 }
+    let bias = if oid == 700 { 127i64 } else { 1023i64 }
+    while significand < (1u64 << 56) { significand *= 2; power -= 1 }
+    power += 56
+    if power > bias || power < -bias-fraction { fail Diagnostic { code: "22003", position } }
+    let exponent = std.num.max(power, 1-bias)
+    let drop = (56-fraction+exponent-power).to_u64()
+    let kept = significand >> drop
+    let tail = significand - (kept << drop)
+    let half = 1u64 << (drop-1)
+    if tail > half || (tail == half && (sticky || kept%2 == 1)) { kept += 1 }
+    let bits = ((exponent+bias-1).to_u64() << fraction.to_u64()) + kept
+    if bits == 0 || bits >= ((2*bias+1).to_u64() << fraction.to_u64()) { fail Diagnostic { code: "22003", position } }
+    let value = if oid == 700 { std.f32.from_bits(bits.to_u32()).to_f64() } else { std.f64.from_bits(bits) }
+    if negative { -value } else { value }
+}
+
 priv fn float_value(raw: str, oid: u64, position: i32) -> str fails { Diagnostic } {
-    let text = raw.trim()
+    let text = std.text.trim_bytes(raw, std.bytes.is_space).clone()
+    let start = if text.starts_with("-") || text.starts_with("+") { 1u64 } else { 0u64 }
+    if text[start..].starts_with("0x") || text[start..].starts_with("0X") {
+        return float_output(hex_float(text, start, oid, position)?, oid)?
+    }
     let n = std.num.parse_f64(text) ?? fail Diagnostic { code: "22P02", position }
+    if n == 0.0 || (oid == 700 && n.to_f32() == 0.0) {
+        // A zero significand is exact even for an extreme exponent.
+        for c in std.bytes.of_str(text) {
+            if c == 'e' || c == 'E' { break }
+            if c >= '1' && c <= '9' { fail Diagnostic { code: "22003", position } }
+        }
+    }
     let out = float_output(n, oid)?
     if (out == "Infinity" || out == "-Infinity") && !std.text.ascii_lower_str(text).contains("inf") {
         fail Diagnostic { code: "22003", position }
