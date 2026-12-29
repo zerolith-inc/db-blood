@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include <limits.h>
+#include <fcntl.h>
 #include <unistd.h>
 #include <sys/statvfs.h>
 #include <curl/curl.h>
@@ -16,6 +17,39 @@ uint64_t zdb_s3_capacity(int32_t fd, uint64_t *blocks, uint64_t *files) {
     *blocks = sample.f_bavail;
     *files = sample.f_favail;
     return sample.f_frsize;
+}
+
+// Linux OFD read locks are independent of the exclusive flock used for
+// writer admission. Encode each live diagnostic as the length of a range
+// on the owner's open directory description. The kernel drops both on
+// last close, including SIGKILL. No new descriptor or disk space is needed.
+static off_t health_offset(int32_t field) {
+    return 0x5a444200 + 8 * field;
+}
+
+void zdb_s3_report(int32_t fd, int32_t field, int32_t value) {
+    struct flock range = {.l_type = F_RDLCK, .l_whence = SEEK_SET,
+                          .l_start = health_offset(field), .l_len = value};
+    // Grow before trimming, so a change between two refusal reasons
+    // never briefly looks like a successful admission.
+    if (value && fcntl(fd, F_OFD_SETLK, &range) < 0) goto failed;
+    range.l_type = F_UNLCK;
+    range.l_start += value;
+    range.l_len = 4 - value;
+    if (fcntl(fd, F_OFD_SETLK, &range) == 0) return;
+failed:
+    perror("zerolith: could not report writer health");
+}
+
+int32_t zdb_s3_health(int32_t fd, int32_t field) {
+    // GETLK only queries conflicts. It never takes or releases a lock.
+    struct flock range = {.l_type = F_WRLCK, .l_whence = SEEK_SET,
+                          .l_start = health_offset(field), .l_len = 1};
+    if (fcntl(fd, F_OFD_GETLK, &range) < 0) return -1;
+    if (range.l_type == F_UNLCK) return 0;
+    if (range.l_type != F_RDLCK || range.l_pid != -1 ||
+        range.l_start != health_offset(field) || range.l_len < 1 || range.l_len > 3) return -1;
+    return range.l_len;
 }
 
 // Give the long-lived worker its own descriptor table before SQL listens.

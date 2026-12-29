@@ -140,7 +140,27 @@ private local and external replay copies. A killed probe can leave its
 | `selected=3 external=unavailable lag=unknown` | Metadata was readable, but independent recovery or ancestry could not be verified. |
 | `selected=unknown external=unavailable lag=unknown` | The selector was missing, invalid or unreachable. |
 
-Exit 0 means a verified sample, including positive lag. Exit 1 means
+A running `single_s3` writer can add the following diagnostics to the same
+line. They describe the writer for this data directory. The external cut
+still comes from independent replay against the endpoint supplied to
+`status`.
+
+| Diagnostic | Operator action |
+| --- | --- |
+| `archive=degraded` | Check the archive endpoint, write access and local scratch space. The writer retries automatically. A readable older selection can still provide a verified restore point. |
+| `limit=blocks` | Free blocks or expand the writer volume. Allow for the recovery margin and replay copies. |
+| `limit=inodes` | Free inodes outside the data directory or increase the inode budget. |
+| `limit=sample` | Check that the filesystem can report valid free space and inode counts. The writer refuses unsafe writes when sampling fails. |
+
+The archive warning clears after successful publication and cleanup. The
+limit describes the last foreground space check until another foreground
+check succeeds. A smaller background transfer cannot clear it. Both
+diagnostics use Linux open file description locks on the data directory
+and disappear when the writer exits. A pending transfer or lag alone
+does not imply failure.
+
+Exit 0 means a verified sample with no reported writer failure, including
+positive lag. Exit 1 means degraded publication, a capacity refusal,
 unavailable coverage or a failed local inspection. Retry if a concurrent
 commit, checkpoint or publication changed the sample. Exit 2 indicates
 invalid arguments. The check reads all selected dependencies and rechecks
