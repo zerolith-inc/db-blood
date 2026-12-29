@@ -331,10 +331,10 @@ def sync_release(proc, stack, connect, main, spare, a, x, *, cancel=False, full=
     check(writes(cut), [x, x, a, 0, a] + [0] * 11)
 
 
-def moved_index(proc, stack, connect, main, spare, a, x):
+def moved_index(proc, stack, connect, main, spare, a, x, *, cancel=False):
     # Open the reader before DROP for retry order, but enqueue DROP
     # first at the lock. Both prefixes must arrive while the mover holds t.
-    mover, locker, reader, drop = [connect("A") for _ in range(4)]
+    mover, locker, reader, drop = [connect("B" if cancel else "A") for _ in range(4)]
     mover.execute("CREATE TABLE t(v text); CREATE TABLE u(k bigint); CREATE INDEX ix ON t(v)")
     mover.execute("BEGIN; DROP INDEX ix; CREATE INDEX ix ON u(k)")
     locker.execute("BEGIN; SELECT * FROM u")
@@ -346,12 +346,34 @@ def moved_index(proc, stack, connect, main, spare, a, x):
             until(conn.pgconn.socket)
             prefix = local["next_result"](conn, time.monotonic() + 5, "missing suspended prefix")
             check((prefix.command_status, conn.pgconn.is_busy()), (b"SELECT 1", True))
-        drain_spare = burst(stack, spare, 700, 2)
+        drain_spare = burst(stack, spare, 720, 1) if cancel else burst(stack, spare, 700, 2)
         until(spare.pgconn.socket)
         mover.pgconn.send_query(b"COMMIT")
-        drain = burst(stack, main, 700, 12)
+        if cancel:
+            until(mover.pgconn.socket)
+            # Pause inside the retry that releases t and queues on u.
+            gate = Path(os.environ["ZEROLITH_STATE_DIR"]) / "retry"
+            gate.touch()
+            try:
+                proc.send_signal(signal.SIGCONT)
+                check(os.WIFSTOPPED(os.waitpid(proc.pid, os.WUNTRACED)[1]), True)
+                check(gate.exists(), False)
+                request = local["send_cancel"](stack, reader)
+            finally:
+                gate.unlink(missing_ok=True)
+        else:
+            drain = burst(stack, main, 700, 12)
     local["completion"](mover, [{"tag": "COMMIT"}], "IDLE")
     drain_spare()
+    if cancel:
+        local["cancel_eof"](request)
+        local["completion"](reader, [{"error": "57014"}], "IDLE")
+        check(reader.execute("SELECT * FROM items WHERE id=700").fetchall(), [])
+        check(select.select([drop.pgconn.socket], [], [], 0)[0], [])
+        locker.execute("COMMIT")
+        local["completion"](drop, [{"tag": "DROP INDEX"}], "IDLE")
+        check(writes(cut), [x, a, a])
+        return
     drain()
     check(select.select([drop.pgconn.socket], [], [], 0)[0], [])
     local["completion"](reader, [{"tag": "SELECT 0", "fields": [["v", 25, -1]], "rows": []},
@@ -409,7 +431,8 @@ def exercise(root):
     library = root / "admission_send.so"
     source = Path(__file__).with_name("admission_send.c")
     subprocess.run([os.environ["BLOOD_CC"], "-shared", "-fPIC", source, "-o", library], check=True)
-    env = dict(LD_PRELOAD=str(library), TEST_STEP=str(state / "step"), TEST_COMMIT=str(state / "commit"))
+    env = dict(LD_PRELOAD=str(library), TEST_STEP=str(state / "step"), TEST_COMMIT=str(state / "commit"),
+               TEST_RETRY=str(state / "retry"))
     with local["running"](sys.argv[1], data, port, **env) as (proc, main), ExitStack() as stack:
         def connect(name):
             return stack.enter_context(closing(psycopg.connect(workspace["dsn"](port, name), autocommit=True)))
@@ -502,6 +525,7 @@ def exercise(root):
             sync_release(proc, intake, connect, main, left, a, x, cancel=True, full=True)
         sync_release(proc, stack, connect, main, left, a, x)
         moved_index(proc, stack, connect, main, left, a, x)
+        moved_index(proc, stack, connect, main, left, b, x, cancel=True)
         expired_query(proc, stack, connect, main)
 
 
