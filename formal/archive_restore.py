@@ -241,7 +241,7 @@ def staged_lineage(root, files, points):
             (log / name).write_bytes(partial)
             invoke(db, "inspect", cases["edit"])
             compare("never promote scratch", (log / "lineage.v3").exists(), False)
-        (log / name).unlink()
+            compare("retire validated scratch", (log / name).exists(), False)
         (log / "lineage.v3").write_bytes(record)
         invoke(db, "inspect", cases["edit"])
         (log / "lineage.v3").unlink()
