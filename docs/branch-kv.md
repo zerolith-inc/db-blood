@@ -1,8 +1,10 @@
 # M3 — Local key-value storage with branches
 
-The [Blood Database implementation](../pkg/branches/database.blood) supports multiple writable branches in a single database. Forking records only the parent's commit position. It writes no files and requires no copying proportional to the number of rows in the parent. Subsequent updates to the parent stay on the parent, and deletions in the child leave the parent untouched.
+The [Blood Database implementation](../pkg/branches/database.blood) supports multiple writable branches in a single database. A fork records the parent’s commit position in the write-ahead log (WAL). It shares the existing data without copying the parent’s rows. Subsequent updates to the parent stay on the parent, and deletions in the child leave the parent untouched.
 
 ## Try it
+
+For a short walkthrough with decoded values, [run the branch demo](../README.md#try-a-branch).
 
 Run these commands from the repository root. The first command [compares the results with full copies](../formal/branch_process.py) and runs forced-termination tests. The remaining commands let you try the same operations one at a time in separate processes.
 

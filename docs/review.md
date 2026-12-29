@@ -1,6 +1,8 @@
 # Independent pull request reviews
 
-When a PR in this repository is ready for review, two checks run alongside CI. Each role reports under Checks as soon as it finishes. You can push fixes together and continue other work while the reviews run.
+**Fork PRs skip verification and automated review.** Contributors should [report local results](../CONTRIBUTING.md#open-a-pull-request). Maintainers handle the workflows below.
+
+When a PR from a branch in this repository targets `main` and is ready for review, two checks run alongside CI.
 
 - `review/defect` checks for failures, data loss, concurrency bugs and gaps in verification.
 - `review/scope` checks acceptance criteria, unnecessary code and duplication.
@@ -11,7 +13,9 @@ The internal gateway receives the diff, the milestones and relevant AEL from the
 
 Each role can read files and search text at the reviewed commit up to 12 times in total. Each result includes the first 16,000 characters and flags any truncation. Shell commands and external searches are disabled. Reproduce findings using regular CI and a separate workspace.
 
-## Before merging
+## Maintainer checks before merging
+
+For a fork contribution, inspect the patch before allowing it to run on self-hosted runners. Once trusted, apply the reviewed changes to a branch in this repository, preserve attribution and open a PR linking the original. Run verification and both reviews on that PR and merge only the checked revision. Manual review dispatch also rejects fork PRs.
 
 For behavior or verifier changes, compare the [counterexample before implementation and the result afterward](preflight.md#before-implementation) with the PR record. Confirm that the same input detects the intended fault and that the expected result and verification scope stayed fixed. Distinguish reference model results from observations of the product.
 
@@ -35,8 +39,8 @@ gh workflow run review.yml --ref main -f pr=42 -f since="$(git rev-parse "$MILES
 
 If the previous result is available and the base tree, request and review code match, an identical tree reuses that result. A push that adds commits focuses the review on previous findings and the effects of the fixes. If adding the incremental diff would exceed 500,000 bytes, the reviewer examines the full current patch and rechecks the previous findings. Other changes trigger a full review. If the required input still exceeds the limit, the review remains incomplete. No input is truncated. If the integration cannot be split, supplement it with independent review and record the scope covered.
 
-## Operations
+## Maintainer operations
 
 Assign the `nix` runner label to Linux x64 workers provisioned for the engine, models and extended verification groups. Leave it off shared builders where concurrent disk writes cause test timeouts. Reviews, evidence collection and the Rust reference job can use either pool. Keep workers with the pinned Nix environment in both pools.
 
-Restrict the `db-review` environment to main. Store the internal gateway's `REVIEW_KEY` as a secret in that environment. Reviews do not run on PRs from forks. Regular builds and verification require no key. Run local tests with `nix develop .#review -c python3 -I .github/scripts/test_review.py`.
+Restrict the `db-review` environment to `main`. Store the internal gateway's `REVIEW_KEY` as a secret in that environment. Regular builds and verification require no key. Run local review tests with `nix develop .#review -c python3 -I .github/scripts/test_review.py`.

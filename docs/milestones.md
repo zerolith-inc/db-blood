@@ -84,4 +84,4 @@ Work through the list in order, starting with the first unchecked item. Check of
 
   **Acceptance criteria** — Pass every procedure referenced by [`phase_one_acceptance`](../.ael/phase1.k). Record the revision, inputs, environment, results and limitations. Do not count a case as passing if only the reference model succeeds, the product lacks the implementation or the test has yet to run.
 
-At each milestone, review the [verification scope and counterexamples](preflight.md) before changing behavior. See the [README](../README.md) for commands.
+At each milestone, review the [verification scope and counterexamples](preflight.md) before changing behavior. See the [development guide](development.md) for commands.
