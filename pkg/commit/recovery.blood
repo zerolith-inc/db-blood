@@ -34,7 +34,9 @@ priv fn read_frame(log: std.os.Fd, head: Head, remaining: u64, journal: bool = t
 priv fn check_repair(store: Store, image: std.sys.Stat, required: Head, decoded: Head)
     needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     if store.selection is .Some(selection) {
-        check_namespace(selection, required.snapshot, image.changed.ns)?
+        if check_namespace(selection, required.snapshot, image.changed.ns)? is .Some(proof) {
+            check_receipt_prefix(proof, store.log, decoded.end)?
+        }
     } else {
         check_log_names(store.root, required.snapshot.database, .Active(required.snapshot.branch))?
     }
@@ -89,6 +91,9 @@ priv fn recover(mut store: Store, blocks: Vec<Vec<u8>>) -> Option<MemberImage>
     // Replay and synchronization may suspend. Neither tail repair nor head
     // advancement may overwrite a different image when recovery resumes.
     check_repair(store, image, required, current)?
+    // Only a fully checked recovery under the writer lock can reclaim
+    // stopped uploads. Free their space before syncing a replacement head.
+    if store.selection is .Some(selection) { discard_archive(selection.root, required.snapshot.database)? }
     if current.end != length {
         std.sys.Fs.truncate(store.log, current.end)?
     }
@@ -96,9 +101,13 @@ priv fn recover(mut store: Store, blocks: Vec<Vec<u8>>) -> Option<MemberImage>
     std.sys.Fs.sync(store.log, .Stable)?
     Events.reached("recovery_synced")?
     check_repair(store, repaired, required, current)?
+    if store.selection is .Some(selection) { discard_archive(selection.root, required.snapshot.database)? }
     if current != required { save_head(current, store.path)? }
     // Check the exact names we retire after any durable head replacement.
-    check_log_names(store.root, current.snapshot.database, .Active(current.snapshot.branch), true)?
+    let manifest: Option<[u8; 32]> = if store.selection is .Some(selection) {
+        .Some(std.crypto.sha256(selection.selector.view_of()))
+    } else { .None }
+    check_log_names(store.root, current.snapshot.database, .Active(current.snapshot.branch), manifest, true)?
     store.head = current
     store.changed = repaired.changed.ns
     move member
@@ -145,7 +154,8 @@ priv fn check_standalone(store: Store) needs { std.sys.Fs } fails { std.sys.IoEr
 
 // Keep the log locked while the journal binds its selected generation
 // before recovery. A standalone store has no outer selection.
-priv fn open_log(dir: str, mode: Mode, database: types.DatabaseId, branch: types.BranchId)
+priv fn open_log(dir: str, mode: Mode, database: types.DatabaseId, branch: types.BranchId,
+                 manifest: Option<[u8; 32]> = .None)
     -> Store needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     let lock = std.sys.Fs.open(dir, .ReadNonBlockNoFollow)?
     errdefer std.sys.Fs.close_quiet(move lock)
@@ -161,7 +171,7 @@ priv fn open_log(dir: str, mode: Mode, database: types.DatabaseId, branch: types
         let names = std.sys.Fs.list_lossless(root)?
         if !names.entries.is_empty() || !names.invalid.is_empty() { fail Error.Invalid }
     } else {
-        check_log_names(root, database, .Active(branch))?
+        check_log_names(root, database, .Active(branch), manifest)?
     }
     let log = std.sys.Fs.open("$root/wal.v2", if fresh { .ReadWriteCreateNew } else { .ReadWriteNoFollow })?
     errdefer std.sys.Fs.close_quiet(move log)

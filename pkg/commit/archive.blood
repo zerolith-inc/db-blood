@@ -1,0 +1,63 @@
+namespace commit
+
+// The caller holds the journal directory lock until all files are copied.
+// Ordinary Journal.open may advance head by recovering a surviving tail.
+// Read the durable boundary directly instead, leaving the source untouched.
+pub fn archive_extent(root: str, database: types.DatabaseId)
+    -> (u64, u64, Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let manifest = load_manifest(root, database)?
+    check_generation_names(root, .{ database, member: .None }, manifest)?
+    let dir = "$root/log2-${manifest.generation}"
+    let branch = log_id(manifest, database)
+    check_log_names(dir, database, .Active(branch), .Some(manifest_digest(manifest, database)))?
+    let file = std.sys.Fs.open("$dir/wal.v2", .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move file)
+    check_archive_layout(file, std.sys.Fs.size(file)?, database, branch)?
+    let head = load_head("$dir/head.v2", .{
+        database, branch, version: .{ value: 0 },
+    })?
+    if head.end > std.sys.MAX_FILE_LEN { fail Error.Corrupt }
+    let names: Vec<str> = []
+    for run in manifest.runs { names.push(run_name(run)) }
+    (manifest.generation, head.end, names)
+}
+
+// A stopped switch may leave receipts on either side of the current log.
+// Validate both before replacing the last matching publication tokens.
+pub fn retire_carry(root: str, database: types.DatabaseId, generation: u64)
+    needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let manifest = load_manifest(root, database)?
+    if manifest.generation != generation { fail Error.Corrupt }
+    check_generation_names(root, .{ database, member: .None }, manifest)?
+    if generation > 0 {
+        let prior = "$root/log2-${generation - 1}"
+        if std.sys.Fs.exists(prior)? { retire_receipts(prior, true)? }
+    }
+    if generation == std.u64.MAX { return }
+    let next = generation + 1
+    let dir = "$root/log2-$next"
+    if !std.sys.Fs.exists(dir)? { return }
+    check_log_names(dir, database, .Unpublished(next), .None, true, "$root/log2-$generation")?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+}
+
+// Check every journal boundary, including a torn frame beyond the durable
+// floor. Skip values during writer admission. Replay checks their contents.
+priv fn check_archive_layout(file: std.os.Fd, length: u64, database: types.DatabaseId, branch: types.BranchId)
+    needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let at = 0u64
+    let previous = 0u32
+    let version = 1u64
+    while at < length {
+        let prefix = std.sys.Fs.read_exact_at(file, at, std.num.min(wal.JOURNAL_PREFIX, length - at))?
+        let target = types.Snapshot { database, branch, version: .{ value: version } }
+        let frame = try { wal.journal_frame_size(target, previous, prefix)? } catch {
+            wal.Error.Corrupt | wal.Error.InvalidBatch => fail Error.Corrupt
+        }
+        let .Some(size) = frame else { return }
+        if size >= length - at { return }
+        at += size
+        previous = std.bytes.load_u32_le(std.sys.Fs.read_exact_at(file, at - 4, 4)?, 0)
+        version += 1
+    }
+}
