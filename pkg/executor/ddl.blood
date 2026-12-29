@@ -65,6 +65,26 @@ priv fn primary_candidate(table: str, n: u64) -> str {
     "$prefix$suffix"
 }
 
+// PostgreSQL shortens the longer component first, breaking ties by
+// shortening the column. Clip both byte budgets at character boundaries.
+priv fn constraint_name(table: str, field: str, suffix: str) -> str {
+    let a = table.len()
+    let b = field.len()
+    while a + b + 1 + suffix.len() > 63 {
+        if a > b { a -= 1 } else { b -= 1 }
+    }
+    let left = table[..std.text.floor_char_boundary(table, a)]
+    let right = field[..std.text.floor_char_boundary(field, b)]
+    "${left}_$right$suffix"
+}
+
+priv fn store_index(mut e: transactions.Engine, tx: u64, table: str, index: catalog.Index)
+    fails { catalog.Error, transactions.Error, branches.Error } {
+    let definition: Vec<u8> = []
+    definition.push_u64_be(catalog.index_word(index))
+    put(mut e, tx, catalog.definition(table, index.name)?, .Some(definition))?
+}
+
 // A new primary index belongs to this branch even when ALTER changes
 // a table inherited from another branch.
 priv fn reserve_table_definition(mut e: transactions.Engine, tx: u64, table: catalog.Table, created: Option<u32>)
@@ -78,19 +98,25 @@ priv fn reserve_table_definition(mut e: transactions.Engine, tx: u64, table: cat
     .Some((branch, owner))
 }
 
-priv fn reserve_primary(mut e: transactions.Engine, tx: u64, table: str, oid: u32, column: u64, owner: Option<(u64, Identity)>)
+priv fn reserve_constraint(mut e: transactions.Engine, tx: u64, table: str, oid: u32, column: u64, owner: Option<(u64, Identity)>, unique: Option<str> = .None)
     fails { catalog.Error, transactions.Error, branches.Error } {
     let n = 0u64
     loop {
-        let name = primary_candidate(table, n)
+        let name = if unique is .Some(field) {
+            constraint_name(table, field, if n == 0 { "_key" } else { "_key$n" })
+        } else { primary_candidate(table, n) }
         // Skip busy names without inspecting another transaction's edits.
         let key = catalog.table_key(name)?
         if !e.relation_exists(tx, key)? && e.lock(tx, key, .Skip)? is .Locked(.None) {
             if owner is .Some((branch, id)) {
-                e.record_catalog(tx, index_record(.{ branch, oid }, name, id, column, true).len())?
+                e.record_catalog(tx, index_record(.{ branch, oid }, name, id, column, unique.is_none(), unique.is_some()).len())?
             }
             stage_reservation(mut e, tx, move key, name, oid)?
-            put(mut e, tx, catalog.primary_name(table)?, .Some(std.bytes.of_str(name)))?
+            if unique.is_some() {
+                store_index(mut e, tx, table, .{ name, column, unique: true })?
+            } else {
+                put(mut e, tx, catalog.primary_name(table)?, .Some(std.bytes.of_str(name)))?
+            }
             return
         }
         n += 1
@@ -216,7 +242,7 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
     fails { Diagnostic, catalog.Error, transactions.Error, branches.Error, commit.Error, std.sys.IoError } {
     let tx = s.tx
     let origins = s.origins
-    if stmt is .Create { columns, temporary, .. } {
+    if stmt is .Create { columns, temporary, constraints, .. } {
         let definition = catalog.Table { name: name.clone(), columns: [], indexes: [] }
         let primary: Option<u64> = .None
         for i in 0..columns.len() {
@@ -224,15 +250,33 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
             if primary.is_some() { fail Diagnostic { code: "42P16", position: at.primary } }
             primary = .Some(i)
         }
-        let relations = if primary.is_some() { 2u64 } else { 1u64 }
-        let count = relations
-        for col in columns {
-            append_column(mut definition, col)?
-            if col.required { count += 1 }
+        let table_primary: Option<parser.TableKey> = .None
+        for rule in constraints {
+            if !rule.primary { continue }
+            if primary.is_some() || table_primary.is_some() { fail Diagnostic { code: "42P16", position: at.primary } }
+            table_primary = .Some(rule.clone())
+        }
+        for col in columns { append_column(mut definition, col)? }
+        // Resolve after all columns, including forward references. A primary
+        // key subsumes UNIQUE on the same column regardless of source order.
+        if table_primary is .Some(rule) {
+            let i = column(definition, rule.column, rule.position)?
+            definition.columns[i].primary = true
+            definition.columns[i].required = true
+            primary = .Some(i)
+        }
+        let uniques: Vec<u64> = []
+        for rule in constraints {
+            if rule.primary { continue }
+            let i = column(definition, rule.column, rule.position)?
+            if primary != .Some(i) && !uniques.contains(i) { uniques.push(i) }
         }
         if e.get(tx, key)?.is_some() { fail Diagnostic { code: "42P07" } }
         // Reserve one durable range, with relation IDs before the constraints.
         let new_namespace = temporary && temporary_namespace(mut e, tx)?.is_none()
+        let relations = uniques.len() + if primary.is_some() { 2u64 } else { 1u64 }
+        let count = relations
+        for col in definition.columns { if col.required { count += 1 } }
         if new_namespace { count += 1 }
         let oid = allocate_oids(mut e, tx, now, count)?
         if new_namespace {
@@ -251,7 +295,14 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
         lock_name(mut e, tx, key, true)?
         let owner = reserve_table_definition(mut e, tx, definition, .Some(oid))?
         stage_reservation(mut e, tx, key.clone(), name, oid)?
-        if primary is .Some(i) { reserve_primary(mut e, tx, name, oid + 1, i, owner)? }
+        if primary is .Some(i) {
+            oid += 1
+            reserve_constraint(mut e, tx, name, oid, i, owner)?
+        }
+        for i in uniques {
+            oid += 1
+            reserve_constraint(mut e, tx, name, oid, i, owner, .Some(definition.columns[i].name.clone()))?
+        }
         put(mut e, tx, key, .Some(catalog.encode(definition)?))?
         return .Command("CREATE TABLE")
     }
@@ -303,7 +354,7 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
                 let pos = schema.columns.len() - 1
                 let oid = allocate_oids(mut e, tx, now, if col.primary { 2 } else { 1 })?
                 schema.columns[pos].not_null_oid = if col.primary { oid + 1 } else { oid }
-                if col.primary { reserve_primary(mut e, tx, name, oid, pos, owner)? }
+                if col.primary { reserve_constraint(mut e, tx, name, oid, pos, owner)? }
             }
             put(mut e, tx, key, .Some(catalog.encode(schema)?))?
             .Command("ALTER TABLE")
@@ -328,10 +379,7 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
                 post(mut e, tx, schema, idx, row, true)?
                 add_heap_tuple(mut size, row.values)?
             }
-            let data_key = catalog.definition(name, idx_name)?
-            let definition: Vec<u8> = []
-            definition.push_u64_be(idx.column)
-            put(mut e, tx, data_key, .Some(definition))?
+            store_index(mut e, tx, name, idx)?
             if size.tuples != 0 { record_size(mut e, s, now, schema, key, size)? }
             .Command("CREATE INDEX")
         },

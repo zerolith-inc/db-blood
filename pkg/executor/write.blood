@@ -17,6 +17,15 @@ priv fn post(mut e: transactions.Engine, tx: u64, table: catalog.Table, idx: cat
     put(mut e, tx, key, value)?
 }
 
+// A table and its secondary indexes have distinct relation names. Reuse
+// the primary lookup space under the owning relation for each non-NULL key.
+priv fn uniqueness_key(table: catalog.Table, item: WriteIndex, row: Record) -> Option<Vec<u8>> fails { catalog.Error } {
+    let i = item.index.column
+    if !item.primary && (!item.index.unique || row.values[i] is .Null) { return .None }
+    let owner = if item.primary { table.name } else { item.index.name }
+    .Some(catalog.primary(owner, table.columns[i].kind, row.values[i])?)
+}
+
 // INSERT and DELETE touch every index. UPDATE moves only entries on the
 // changed column. The heap locator stays stable across primary key moves.
 priv fn index_row(mut e: transactions.Engine, tx: u64, table: catalog.Table, indexes: [WriteIndex], row: Record, present: bool, changed: Option<u64>)
@@ -26,11 +35,8 @@ priv fn index_row(mut e: transactions.Engine, tx: u64, table: catalog.Table, ind
         if changed.is_some() && changed != .Some(i) { continue }
         if !item.primary {
             post(mut e, tx, table, item.index, row, present)?
-            continue
-        }
-        let field = table.columns[i]
-        if present { check_index_size(table.name, item.index.name, row.values[i])? }
-        let key = catalog.primary(table.name, field.kind, row.values[i])?
+        } else if present { check_index_size(table.name, item.index.name, row.values[i])? }
+        let .Some(key) = uniqueness_key(table, item, row)? else { continue }
         let heap = catalog.heap(table.name, row.id)?
         // A snapshot read would miss a duplicate staged earlier in this statement.
         let previous = locked(mut e, tx, key)?
@@ -191,13 +197,10 @@ priv fn modify(mut e: transactions.Engine, tx: u64, table: catalog.Table, plan: 
             let next = Record { id: old.id, values: old.values.clone() }
             next.values[pos] = value.clone()
             check_heap_width(next.values)?
-            // Even an unchanged primary key belongs to an in-progress
-            // row version. A uniqueness probe must await its final fate.
-            for i in 0..table.columns.len() {
-                let field = table.columns[i]
-                if !field.primary { continue }
-                let primary = catalog.primary(table.name, field.kind, old.values[i])?
-                if locked(mut e, tx, primary)? != .Some(key.clone()) { fail catalog.Error.Corrupt }
+            // A competing insert must wait even on an unchanged unique value.
+            for item in plan.writes {
+                let .Some(mapping) = uniqueness_key(table, item, old)? else { continue }
+                if locked(mut e, tx, mapping)? != .Some(key.clone()) { fail catalog.Error.Corrupt }
             }
             e.record_row(tx, logical_record(object, table, old.id, .Update, old.values, next.values)?.len())?
             put(mut e, tx, key, .Some(catalog.encode_row(table, next.values)?))?
