@@ -89,6 +89,17 @@ priv fn open_session(mut e: transactions.Engine, now: u64, branch: Option<u64>, 
     s
 }
 
+// The selected live identity was bound at startup. Historical selectors
+// also name their immutable kind and ID and are checked in full at open.
+priv fn permits_target(login: branches.Login, branch: Option<u64>, database: str) -> bool {
+    match login.target {
+        .Branch(id) => branch == .Some(id) ||
+            ((login.rights & (branches.HISTORY | branches.READ)) == (branches.HISTORY | branches.READ) &&
+             database.starts_with("history:$id:")),
+        .Snapshot(id) => database.starts_with("snapshot:$id:"),
+    }
+}
+
 // Bind the selected name once, before sending the challenge. The final
 // proof can only open that identity, even if the name has since moved.
 priv fn admit(mut c: Client, verifier: pgwire.Verifier, cancel_only: bool, mut e: transactions.Engine)
@@ -124,7 +135,21 @@ priv fn admit(mut c: Client, verifier: pgwire.Verifier, cancel_only: bool, mut e
         }
     }
     let prefixes: Vec<str> = if cancel_only { [] } else { ["history:", "snapshot:"] }
-    let answer = try { c.login.receive(c.input.view_of(), verifier, c.pid, offered, prefixes)? } catch {
+    let account: Option<branches.Login> = .None
+    if c.login.credential() is .Some(id) {
+        account = e.login(wall_seconds(), id)?
+        let .Some(login) = account else { refuse(mut c, "28P01", "authentication failed")?; return }
+        if !permits_target(login, c.branch, c.login.database()) {
+            refuse(mut c, "28P01", "authentication failed")?
+            return
+        }
+    }
+    let answer = try {
+        if account is .Some(login) {
+            let key = pgwire.Verifier.parse(login.verifier)?
+            c.login.receive(c.input.view_of(), key, c.pid, offered, prefixes, true, .Some(login.role.clone()))?
+        } else { c.login.receive(c.input.view_of(), verifier, c.pid, offered, prefixes, !cancel_only)? }
+    } catch {
         pgwire.AdmissionError.Database(name) => {
             if cancel_only { refuse(mut c, "53300", "remaining connection slot is reserved for cancellation")? }
             else { refuse(mut c, "3D000", "database \"$name\" does not exist")? }
@@ -166,6 +191,7 @@ priv fn admit(mut c: Client, verifier: pgwire.Verifier, cancel_only: bool, mut e
                     branches.Error.Invalid => { refuse(mut c, "3D000", "database \"$database\" does not exist")?; return },
                     _ => ?
                 }
+                if account is .Some(login) { c.session.restrict(login) }
                 c.session.describe_sources()
             }
             c.output.push_bytes(reply)
@@ -377,6 +403,11 @@ priv fn service_clients(mut clients: Vec<Client>, verifier: pgwire.Verifier,
 priv fn process_frame(mut c: Client, mut e: transactions.Engine)
     needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, commit.Events, parser.PgQuery, executor.Pglz }
     fails { branches.Error, pgwire.Error } {
+    if c.login.credential() is .Some(id) && e.login(wall_seconds(), id)?.is_none() {
+        c.session.disconnect(mut e) ?? ()
+        refuse(mut c, "57P01", "access no longer available")?
+        return
+    }
     try { dispatch(mut c, mut e)? } catch {
         commit.Error.Unknown | branches.Error.Unavailable => fail branches.Error.Unavailable,
         branches.Error.Invalid => reject_target(mut c, mut e)?,
@@ -458,6 +489,10 @@ priv fn next_client(clients: Vec<Client>, deferred: bool, last: u64, mut served_
                 continue
             }
             if priority != .Some(true) { branch = .None }
+        }
+        if c.login.credential() is .Some(id) && e.login(wall_seconds(), id)?.is_none() {
+            if expired is .None || (expired is .Some(j) && c.queued < clients[j].queued) { expired = .Some(i) }
+            continue
         }
         if c.query is .Waiting && c.session.lock_blocked(e) { continue }
         if best is .Some((j, prior)) {

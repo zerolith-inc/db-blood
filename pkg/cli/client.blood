@@ -129,7 +129,7 @@ priv fn resolve(entries: Vec<Entry>, target: Target) -> u64 fails { Reply } {
 
 priv fn lookup(base: str, resource: Resource) -> u64 needs { Transport } fails { Reply } {
     match resource {
-        .Branch(.Id(id)) | .Snapshot(.Id(id)) => id,
+        .Grant(id) | .Credential(id) | .Branch(.Id(id)) | .Snapshot(.Id(id)) => id,
         .Branch(t) => resolve(listing<Entry>(base, false)?, t)?,
         .Snapshot(t) => resolve(listing<Entry>(base, true)?, t)?,
     }
@@ -168,7 +168,11 @@ priv fn mutate(dir: str, context: Context, base: str, cmd: Command) -> Reply
     }
     let .Ready(saved) = state else { fail unavailable(cmd.request_id) }
     let wire = saved.request
-    send(.{ method: wire.method, path: "$base${wire.path}", body: wire.body }, .Some(saved.request_id), .Some(saved.id), saved.parent_id)
+    let reply = send(.{ method: wire.method, path: "$base${wire.path}", body: wire.body }, .Some(saved.request_id.clone()), .Some(saved.id), saved.parent_id)
+    if cmd.operation is .Issue { output, .. } && reply.status == 201 {
+        return deliver(reply, saved.request_id, output)?
+    }
+    reply
 }
 
 priv fn dispatch(dir: str, cmd: Command) -> Reply needs { std.sys.Fs, std.sys.Random, Transport } fails { Reply } {
@@ -210,4 +214,31 @@ pub fn run(dir: str, cmd: Command) -> Reply needs { std.sys.Fs, std.sys.Random, 
     match try dispatch(dir, cmd) {
         .Ok(reply) | .Err(reply) => reply,
     }
+}
+
+// A lost delivery cannot be replayed. In particular, never overwrite an
+// existing destination and never include the password in a diagnostic.
+priv fn save_password(path: str, password: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str("$password\n"))?
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+priv fn deliver(reply: Reply, request_id: str, path: str) -> Reply needs { std.sys.Fs } fails { Reply } {
+    let .Ok(.Object { keys, values }) = try std.json.Value.parse(reply.body) else {
+        fail unavailable(.Some(request_id.clone()))
+    }
+    let out = std.json.Writer.new()
+    out.begin_object()
+    for i in 0..keys.len() {
+        if keys[i] == "password" {
+            let .Some(secret) = values[i].as_str() else { fail unavailable(.Some(request_id.clone())) }
+            if (try save_password(path, secret)) is .Err(_) {
+                fail failure(500, "delivery_failed", .Some(request_id.clone()), "revoke_and_reissue")
+            }
+        } else { out.field(keys[i], values[i]) }
+    }
+    out.end_object()
+    .{ status: reply.status, body: std.json.Writer.finish(move out) }
 }
