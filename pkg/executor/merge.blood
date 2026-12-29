@@ -1,0 +1,205 @@
+namespace executor
+
+priv struct MergeClause {
+    kind: str, action: str, condition: Scalar, access: RowAccess, assignments: Vec<(u64,Scalar)> = [],
+}
+
+priv struct MergeInput {
+    columns: Vec<CatalogColumn>, source: CatalogRows, on: Scalar, clauses: Vec<MergeClause> = [],
+}
+
+// Resolve every action and its privileges before looking at any row.
+priv fn bind_merge(mut e: transactions.Engine, s: Session, table: catalog.Table, node: std.json.Value,
+    data: CatalogData, unqualified: bool, at: parser.Locations) -> MergeInput
+    fails { NotFound, Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    let target = node.get("relation")?
+    let name = if (try target.get("alias")) is .Ok(alias) { attribute(alias,"aliasname")? } else { local_name(table.name) }
+    let aliases: Set<str> = Set.new()
+    let _ = aliases.insert(name.clone())
+    let source = catalog_range(data,node.get("sourceRelation")?,mut aliases,true,[],[],.Null)?
+    let columns: Vec<CatalogColumn> = []
+    for field in table.columns {
+        columns.push(.{ alias: name.clone(), field: .{ name: field.name.clone(), oid: field_oid(field) } })
+    }
+    for col in source.columns { columns.push(col.clone()) }
+    let on = catalog_truth(catalog_expr(data,columns,node.get("joinCondition")?)?)?
+    let clauses: Vec<MergeClause> = []
+    let list = node.get("mergeWhenClauses")?
+    let final: Set<str> = Set.new()
+    for i in 0..list.len() {
+        let raw = list.at(i)?.get("MergeWhenClause")?
+        let kind = attribute(raw,"matchKind")?
+        if final.contains(kind) { fail Diagnostic { code: "42601" } }
+        let action = match attribute(raw,"commandType")? {
+            "CMD_UPDATE" => "UPDATE", "CMD_DELETE" => "DELETE", "CMD_INSERT" => "INSERT",
+            "CMD_NOTHING" => "NOTHING", _ => fail NotFound {},
+        }
+        let access = if action == "NOTHING" { RowAccess {} }
+            else { row_access(mut e,s,table,std.text.ascii_lower_str(action),true,unqualified,at.relation)? }
+        let condition = if (try raw.get("condition")) is .Ok(test_expr) {
+            catalog_truth(catalog_expr(data,columns,test_expr)?)?
+        } else {
+            let _ = final.insert(kind.clone())
+            scalar("",16,.Some("t"))
+        }
+        let clause = MergeClause { kind, action: action.clone(), condition, access }
+        let dest = raw.get("targetList") ?? std.json.Value.Null
+        let vals = raw.get("values") ?? std.json.Value.Null
+        let count = if action == "INSERT" { vals.len() } else { dest.len() }
+        if count > table.columns.len() || (dest.len() != 0 && dest.len() != count) { fail Diagnostic { code: "42601" } }
+        let seen: Set<u64> = Set.new()
+        for j in 0..count {
+            let slot = if dest.len() != 0 {
+                let col = dest.at(j)?.get("ResTarget")?
+                parser.value_fields(col,["name","val","location"])?
+                column(table,attribute(col,"name")?,parser.value_location(col))?
+            } else { j }
+            if !seen.insert(slot) { fail Diagnostic { code: "42701" } }
+            let field = table.columns[slot]
+            let expr = if action == "INSERT" { vals.at(j)? } else { dest.at(j)?.get("ResTarget")?.get("val")? }
+            if (try expr.get("SetToDefault")) is .Ok(_) {
+                if action != "INSERT" { fail NotFound {} }
+                continue
+            }
+            if !field.generated.is_empty() || field.identity == "a" { fail Diagnostic { code: "428C9" } }
+            let value = catalog_coerce(catalog_expr(data,columns,expr)?,field_oid(field))?
+            clause.assignments.push((slot,move value))
+        }
+        clauses.push(move clause)
+    }
+    .{ columns,source,on,clauses }
+}
+
+priv struct MergeCandidate { target: Option<u64>, clause: u64, row: Vec<Option<str>> }
+
+priv fn choose_merge(data: CatalogData, plan: MergeInput, kind: str, target: Option<u64>,
+    move row: Vec<Option<str>>, mut actions: Vec<MergeCandidate>) fails { NotFound, Diagnostic } {
+    for i in 0..plan.clauses.len() {
+        let clause = plan.clauses[i]
+        if clause.kind != kind || catalog_eval(data,plan.columns,row,clause.condition)? != .Some("t") { continue }
+        if clause.action != "NOTHING" { actions.push(.{ target, clause: i, row: move row }) }
+        return
+    }
+}
+
+// Determine join membership only once. Inserts are never candidates for
+// later source rows and an ignored match still excludes BY SOURCE actions.
+priv fn merge_candidates(data: CatalogData, plan: MergeInput, targets: [Record], width: u64)
+    -> Vec<MergeCandidate> fails { NotFound, Diagnostic } {
+    let matched: Set<u64> = Set.new()
+    let actions: Vec<MergeCandidate> = []
+    for source in plan.source.rows {
+        let found = false
+        for i in 0..targets.len {
+            let row = scalar_row(targets[i].values)
+            for cell in source { row.push(cell.clone()) }
+            if catalog_eval(data,plan.columns,row,plan.on)? != .Some("t") { continue }
+            found = true
+            let _ = matched.insert(i)
+            choose_merge(data,plan,"MERGE_WHEN_MATCHED",.Some(i),move row,mut actions)?
+        }
+        if !found {
+            let row: Vec<Option<str>> = Vec.filled(width,Option<str>.None)
+            for cell in source { row.push(cell.clone()) }
+            choose_merge(data,plan,"MERGE_WHEN_NOT_MATCHED_BY_TARGET",.None,move row,mut actions)?
+        }
+    }
+    for i in 0..targets.len {
+        if matched.contains(i) { continue }
+        let row = scalar_row(targets[i].values)
+        for _ in plan.source.columns { row.push(.None) }
+        choose_merge(data,plan,"MERGE_WHEN_NOT_MATCHED_BY_SOURCE",.Some(i),move row,mut actions)?
+    }
+    actions
+}
+
+priv fn merge_rows(mut e: transactions.Engine,s: Session,now: u64,table: catalog.Table,node: std.json.Value,
+    unqualified: bool,at: parser.Locations,describe: bool,mut params: Parameters,mut fetch: Fetch,mut refs: References)
+    -> Output needs { Pglz,std.sys.Fs,commit.Events }
+    fails { Diagnostic,catalog.Error,transactions.Error,branches.Error,commit.Error,std.sys.IoError } {
+    let tx = s.tx
+    let access = row_access(mut e,s,table,"select",false,unqualified,at.relation)?
+    let sources = write_sources(mut e,s,node)?
+    let data = query_data(mut e,s,node,sources,describe)?
+    let plan = try {
+        catalog_parameters(node,mut params,mut data)?
+        bind_merge(mut e,s,table,node,data,unqualified,at)?
+    } catch { NotFound {} => fail Diagnostic { code: "0A000" }, _ => ? }
+    let list = return_list(table,at,true)?
+    if describe {
+        if list is .Some(output) { return .Rows { fields: output.fields.clone(), rows: [], tag: "", path: .Heap } }
+        return .Empty
+    }
+    let targets = records(mut e,tx,table,.All,.Heap,.Constant,access)?
+    let actions = try { merge_candidates(data,plan,targets,table.columns.len())? }
+        catch { NotFound {} => fail Diagnostic { code: "0A000" }, _ => ? }
+    let object = relation_identity(mut e,tx,table.name)?
+    let indexes = table_indexes(mut e,tx,table)?
+    let inserts = 0u64
+    for item in actions { if item.target.is_none() { inserts += 1 } }
+    let locator = if inserts == 0 { 0u64 } else {
+        e.reserve_range(tx,catalog.counter(object.oid),inserts)? ?? fail Diagnostic { code: "54000" }
+    }
+    let affected: Set<u64> = Set.new()
+    let rows: Vec<Record> = []
+    for item in actions {
+        let clause = plan.clauses[item.clause]
+        let changes: Vec<(u64,keys.Value)> = []
+        for (slot,expr) in clause.assignments {
+            let field = table.columns[slot]
+            let result = try { catalog_eval(data,plan.columns,item.row,expr)? }
+                catch { NotFound {} => fail Diagnostic { code: "0A000" }, _ => ? }
+            let value = if result is .Some(text) { bounded(field.kind,convert(field.kind,.String(text.clone()),0)?)? } else { keys.Value.Null }
+            changes.push((slot,value))
+        }
+        let prior: Vec<keys.Value> = []
+        let current = if item.target is .Some(pos) {
+            let old = targets[pos]
+            if !affected.insert(old.id) { fail Diagnostic { code: "21000" } }
+            let key = catalog.heap(table.name,old.id)?
+            let .Some(bytes) = locked(mut e,tx,key)? else { fail Diagnostic { code: "40001" } }
+            if catalog.decode_row(table,bytes)? != old.values { fail Diagnostic { code: "40001" } }
+            if !permits_row(clause.access,old.values,std.text.ascii_lower_str(clause.action))? { fail Diagnostic { code: "42501" } }
+            prior = old.values.clone()
+            let next = if clause.action == "DELETE" {
+                e.record_row(tx,logical_record(object,table,old.id,.Delete,old.values,[])?.len())?
+                e.stage(tx,.{ key,value: .None })?
+                index_row(mut e,tx,table,indexes,old,false,.None)?
+                old.clone()
+            } else { replace_row(mut e,tx,table,indexes,object,old,changes,mut refs,clause.access)? }
+            for idx in indexes {
+                if !idx.primary || e.get(tx,catalog.referenced(table.name)?)?.is_none() { continue }
+                let before = key_values(old.values,idx.index.column,table.primary_tail)
+                let after: Option<Vec<keys.Value>> = if clause.action == "DELETE" { .None }
+                    else { .Some(key_values(next.values,idx.index.column,table.primary_tail)) }
+                if after != .Some(before.clone()) { parent_change(mut e,tx,table,before,after,mut refs)? }
+            }
+            next
+        } else {
+            locator += 1
+            let values: Vec<keys.Value> = []
+            for field in table.columns { values.push(default_value(field)?) }
+            for (slot,value) in changes { values[slot] = value.clone() }
+            for i in 0..table.columns.len() {
+                let field = table.columns[i]
+                if !field.serial && field.identity.is_empty() { continue }
+                if for (slot,_) in changes { if slot == i { break true } } else { false } { continue }
+                let n = e.next_serial(tx,now,catalog.relation_oid(table.name)?,catalog.serial_counter(object.oid),locator)? ?? fail Diagnostic { code: "2200H" }
+                values[i] = if field.kind == .Bigint { .Bigint(n.to_i64()) } else { .Int4(n) }
+            }
+            generate_columns(table,mut values)?
+            if !permits_row(clause.access,values,"insert",true)? { fail Diagnostic { code: "42501" } }
+            for i in 0..values.len() { check_required(table,i,values[i])? }
+            check_constraints(table,values)?
+            check_heap_width(values)?
+            let record = Record { id: locator,values }
+            stage_insert(mut e,tx,table,object,indexes,record,mut refs)?
+            record
+        }
+        if list is .Some(output) {
+            buffer_returning(mut rows,transition_row(output,current.values,prior,clause.action)?,output.sources)?
+        }
+    }
+    if list is .Some(output) { return transition_output(mut fetch,output,move rows,"MERGE")? }
+    .Command("MERGE ${actions.len()}")
+}

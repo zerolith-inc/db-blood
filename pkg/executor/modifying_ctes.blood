@@ -1,0 +1,57 @@
+namespace executor
+
+priv fn references_cte(node: std.json.Value,name: str,root: bool) -> bool fails { NotFound } {
+    if node.is_array() {
+        for i in 0..node.len() { if references_cte(node.at(i)?,name,false)? { return true } }
+    } else if node is .Object { keys, .. } {
+        if (try node.get("RangeVar")) is .Ok(var) {
+            return (try var.get("schemaname")) is .Err(_) && attribute(var,"relname")? == name
+        }
+        for i in 0..keys.len() {
+            let key = keys.get(i)
+            if root && key == "withClause" { continue }
+            if references_cte(node.get(key)?,name,false)? { return true }
+        }
+    }
+    false
+}
+
+// All CTEs use the existing statement reader. dispatch stages changes but
+// never advances visible_edits. Only RETURNING tuples cross this boundary.
+priv fn modifying_ctes(mut e: transactions.Engine,s: Session,now: u64,query: std.json.Value,phase: Phase,
+    mut params: Parameters,mut refs: References,mut started: bool) -> Map<str,CatalogRows>
+    needs { Pglz,std.sys.Fs,commit.Events }
+    fails { Diagnostic,catalog.Error,transactions.Error,branches.Error,commit.Error,std.sys.IoError } {
+    let changes: Map<str,CatalogRows> = Map.new()
+    let .Ok(clause) = try query.get("withClause") else { return changes }
+    try {
+        let list = clause.get("ctes")?
+        for i in 0..list.len() {
+            let cte = list.at(i)?.get("CommonTableExpr")?
+            let raw = cte.get("ctequery")?
+            if (try raw.get("SelectStmt")) is .Ok(_) { continue }
+            let label = attribute(cte,"ctename")?
+            let cmd = parser.modifying_statement(raw)?
+            let (space,name,mode) = resolve_relation(cmd.statement)?
+            if space.is_empty() && setting(s,"search_path").is_some() {
+                name = path_relation(mut e,s,name,false,cmd.at.relation)?
+            }
+            let key = catalog.table_key(name)?
+            let temp = space.is_empty() && e.temporary_exists(s.tx,key)?
+            if !temp && s.read_only { fail Diagnostic { code: "25006" } }
+            if !temp { e.reference_lock(s.tx,key,mode)? }
+            e.use_temporary(s.tx,temp)?
+            let binding = Binding.Deferred
+            let fetch = Fetch {}
+            let result = dispatch(mut e,s,now,name,key,cmd.statement,cmd.at,temp,.None,phase,mut binding,mut params,mut fetch,mut started,mut refs)?
+            e.use_temporary(s.tx,false)?
+            let output = CatalogRows {}
+            if result is .Rows { fields,rows,.. } {
+                for field in fields { output.columns.push(.{ field: field.clone() }) }
+                output.rows = rows.clone()
+            } else if references_cte(query,label,true)? { fail Diagnostic { code: "0A000" } }
+            changes.insert(label,move output)
+        }
+    } catch { NotFound {} => fail Diagnostic { code: "0A000" }, _ => ? }
+    changes
+}
