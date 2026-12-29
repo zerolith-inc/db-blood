@@ -4,8 +4,10 @@ Run the commands below from the repository root. For a first look, [try the bran
 
 ## Start here
 
-Use an unprivileged x86-64 Linux account with Git and Nix (flakes and nix-command).
-Nix fetches Blood 0.0.25, Clang and the verification tools on first use.
+Use an unprivileged Linux (`x86_64`, `arm64`) or Apple Silicon macOS (`arm64`)
+account with Git and Nix (flakes and nix-command).
+Nix fetches Blood 0.0.25, Clang and the package dependencies on first use; the full
+verification shell (`devShells.x86_64-linux.default`) targets x86-64 Linux.
 The root package builds and runs without Cargo or Rustup.
 
 ```sh
@@ -16,6 +18,17 @@ blood check
 blood test
 blood run
 ```
+
+To build the OCI container image locally on Linux (`x86_64` or `arm64`):
+
+```sh
+img=$(nix build .#container --no-link --print-out-paths)
+docker load < "$img"
+```
+
+Multi-architecture container images (`linux/amd64`, `linux/arm64`) are published
+to `ghcr.io/zerolith-inc/db`, and portable release archives (`linux-x86_64`,
+`linux-arm64`, `macos-arm64`) are attached to tagged GitHub Releases.
 
 Use `--no-link` when building with Nix. A plain `nix build` creates a
 `result` symlink in the package root. Blood 0.0.25 refuses to load a package
