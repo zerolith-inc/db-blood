@@ -1,0 +1,183 @@
+namespace command
+
+pub struct Reply { status: u16, body: str }
+
+// A transport returns status zero when it could not obtain a complete reply.
+// It must not resubmit on its own, even if delivery is uncertain.
+pub service Transport {
+    fn send(req: Request) -> Reply
+}
+
+priv fn failure(status: u16, code: str, request_id: Option<str>, retry: str) -> Reply {
+    let r = control.failure(status, code, request_id, retry)
+    .{ status: r.status, body: r.body }
+}
+
+priv fn unavailable(id: Option<str>) -> Reply {
+    failure(503, "unavailable", id, if id.is_some() { "same_request_id" } else { "retry" })
+}
+
+@derive(std.Json)
+priv struct Retry { request_id: str, code: str, retry: str }
+
+// A proxy or unavailable server may report a 503 before reading the ID.
+// Only a matching diagnostic can override the local retry guidance.
+priv fn send(req: Request, id: Option<str>, target: Option<u64>, parent_id: Option<u64> = .None)
+    -> Reply needs { Transport } {
+    let reply = Transport.send(req)
+    if reply.status != 0 && reply.status != 503 { return reply }
+    let .Some(expected) = id else {
+        return if reply.status == 0 { unavailable(.None) } else { reply }
+    }
+    let code = "unavailable"
+    let retry = "same_request_id"
+    if reply.status == 503 && (try std.json.decode<Retry>(reply.body)) is .Ok(info) {
+        if info.request_id == expected && !info.code.is_empty() && !info.retry.is_empty() {
+            if target.is_none() { return reply }
+            code = info.code
+            retry = info.retry
+        }
+    }
+    let .Some(selected) = target else { return unavailable(id) }
+    // The selected source or target is known even when the result ID and
+    // committed version are unknown. Only a receipt can supply those fields.
+    let out = std.json.Writer.new()
+    out.begin_object()
+    out.field_str("code", code)
+    out.field_str("request_id", expected)
+    out.field_str("retry", retry)
+    out.field_u64("target_id", selected)
+    if parent_id is .Some(parent) { out.field_u64("parent_id", parent) }
+    out.end_object()
+    .{ status: 503, body: std.json.Writer.finish(move out) }
+}
+
+priv fn get(path: str, id: Option<str>) -> Reply needs { Transport } fails { Reply } {
+    let r = send(.{ method: "GET", path: path.clone(), body: "" }, id, .None)
+    if r.status != 200 { fail r }
+    r
+}
+
+@derive(std.Json)
+priv struct Entry { id: u64, name: str, parent_id: Option<u64> = .None }
+@derive(std.Json)
+priv struct BranchList { branches: Vec<Entry> }
+@derive(std.Json)
+priv struct SnapshotList { snapshots: Vec<Entry> }
+
+priv fn listing(base: str, snapshots: bool) -> Vec<Entry> needs { Transport } fails { Reply } {
+    if snapshots {
+        let r = get("$base/snapshots", .None)?
+        let .Ok(list) = try std.json.decode<SnapshotList>(r.body) else { fail unavailable(.None) }
+        return list.snapshots
+    }
+    let r = get("$base/branches", .None)?
+    let .Ok(list) = try std.json.decode<BranchList>(r.body) else { fail unavailable(.None) }
+    list.branches
+}
+
+priv fn resolve(entries: Vec<Entry>, target: Target) -> u64 fails { Reply } {
+    let path = match target {
+        .Id(id) => return id,
+        .Name(name) => name.clone(),
+    }
+    let parent: Option<u64> = .None
+    for segment in path.split("/") {
+        let found: Option<u64> = .None
+        for item in entries {
+            if item.parent_id == parent && item.name == segment {
+                if found.is_some() { fail failure(400, "invalid", .None, "fix_request") }
+                found = .Some(item.id)
+            }
+        }
+        if found.is_none() { fail failure(404, "not_found", .None, "fix_request") }
+        parent = found
+    }
+    let .Some(id) = parent else { fail failure(400, "invalid", .None, "fix_request") }
+    id
+}
+
+priv fn lookup(base: str, resource: Resource) -> u64 needs { Transport } fails { Reply } {
+    match resource {
+        .Branch(.Id(id)) | .Snapshot(.Id(id)) => id,
+        .Branch(t) => resolve(listing(base, false)?, t)?,
+        .Snapshot(t) => resolve(listing(base, true)?, t)?,
+    }
+}
+
+priv fn prepare_send(dir: str, context: Context, cmd: Command, resolved: Option<u64>, parent_id: Option<u64> = .None) -> Preparation
+    needs { std.sys.Fs, std.sys.Random } fails { Reply } {
+    try { prepare(dir, context, cmd, resolved, parent_id)? } catch {
+        ReplayError.Invalid => fail failure(400, "invalid", cmd.request_id, "fix_request"),
+        ReplayError.Conflict => fail failure(409, "conflict", cmd.request_id, "new_request_id"),
+        ReplayError.Missing | ReplayError.Corrupt => fail failure(409, "conflict", cmd.request_id, "lookup_request"),
+        _ => fail unavailable(cmd.request_id),
+    }
+}
+
+priv fn mutate(dir: str, context: Context, base: str, cmd: Command) -> Reply
+    needs { std.sys.Fs, std.sys.Random, Transport } fails { Reply } {
+    // Only a fresh named command can ask for resolution. Reopening a saved
+    // request never consults the current owner, even if the name is absent.
+    let state = prepare_send(dir, context, cmd, .None)?
+    if state is .Resolve(item) {
+        if cmd.parent is .Some(path) {
+            // A single catalog cut binds both selectors before any submission.
+            let entries = listing(base, false)?
+            let parent = resolve(entries, .Name(path.clone()))?
+            let id = match item {
+                .Branch(t) => resolve(entries, t)?,
+                .Snapshot(.Id(pin)) => pin,
+                _ => fail unavailable(cmd.request_id),
+            }
+            state = prepare_send(dir, context, cmd, .Some(id), .Some(parent))?
+        } else {
+            let id = lookup(base, item)?
+            state = prepare_send(dir, context, cmd, .Some(id))?
+        }
+    }
+    let .Ready(saved) = state else { fail unavailable(cmd.request_id) }
+    let wire = saved.request
+    send(.{ method: wire.method, path: "$base${wire.path}", body: wire.body }, .Some(saved.request_id), .Some(saved.id), saved.parent_id)
+}
+
+priv fn dispatch(dir: str, cmd: Command) -> Reply needs { std.sys.Fs, std.sys.Random, Transport } fails { Reply } {
+    let key: Option<str> = match cmd.operation {
+        .Show(id) => .Some(id.clone()),
+        _ => cmd.request_id.clone(),
+    }
+    let scope = get("/v1/context", key)?
+    let .Ok(context) = try std.json.decode<Context>(scope.body) else { fail unavailable(key) }
+    if context.database.is_empty() || context.principal.is_empty() {
+        fail unavailable(key)
+    }
+    let base = "/v1/databases/${segment(context.database)}"
+    let path = match cmd.operation {
+        .Branches => "/branches",
+        .History => "/history${cmd.page_options}",
+        .Snapshots => "/snapshots",
+        .Show(id) => "/requests/${segment(id)}",
+        .BranchView { target, at } => {
+            let id = lookup(base, .Branch(target.clone()))?
+            match at {
+                .Time(t) => "/view?branch_id=$id&at=$t",
+                .Version(v) => "/view?branch_id=$id&version=$v",
+                .Head => fail failure(400, "invalid", .None, "fix_request"),
+            }
+        },
+        .SnapshotView(t) => "/view?snapshot_id=${lookup(base, .Snapshot(t.clone()))?}",
+        .Diff { left, right } => {
+            // Both names must refer to the same listing.
+            let entries: Vec<Entry> = if left is .Name(_) || right is .Name(_) { listing(base, false)? } else { [] }
+            "/diff?left=${resolve(entries, left)?}&right=${resolve(entries, right)?}${cmd.page_options}"
+        },
+        _ => return mutate(dir, context, base, cmd)?,
+    }
+    get("$base$path", key)?
+}
+
+pub fn run(dir: str, cmd: Command) -> Reply needs { std.sys.Fs, std.sys.Random, Transport } {
+    match try dispatch(dir, cmd) {
+        .Ok(reply) | .Err(reply) => reply,
+    }
+}

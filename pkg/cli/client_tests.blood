@@ -1,0 +1,288 @@
+namespace command
+
+priv const BASE: str = "/v1/databases/d"
+priv const CONTEXT: str = r#"{"database":"d","principal":"agent"}"#
+
+@derive(Copy, Eq, Show)
+priv enum Stage { Normal, LoseRequest, LoseResponse, Replay }
+
+// Reopen the server on every exchange. Intercept the named drop at the
+// transport boundary and require its original binding to exist already.
+priv fn exchange(db: str, dir: str, stage: Stage, req: Request) -> Reply
+    needs { std.sys.Fs, std.sys.Random, commit.Events }
+    fails { std.sys.IoError, std.os.Errno, commit.Error, branches.Error, Error, ReplayError, control.Error } {
+    if req.method == "GET" && req.path == "/v1/context" { return .{ status: 200, body: CONTEXT } }
+    let .Ok(path) = try req.path.strip_prefix(BASE) else { fail Error.Invalid }
+    let store = branches.Database.open(db, .Recover, .{ bytes: [2; 16] })?
+    let e = transactions.Engine.new(move store)
+    defer transactions.Engine.close(move e)
+    let actor = branches.Actor { principal: "agent" }
+    let result = if req.method == "GET" {
+        if (try path.strip_prefix("/requests/")) is .Ok(id) {
+            control.outcome(mut e, 1, actor.principal, id)?
+        } else {
+            assert stage != .Replay
+            assert path == "/branches" || path == "/snapshots"
+            control.listing(mut e, 1, path == "/snapshots", .None)?
+        }
+    } else {
+        if stage != .Normal {
+            let input = control.mutation(req.method, path, req.body)?
+            assert input.action == .Drop(1)
+            let retry = parse(["branch", "drop", "trial", "--request-id", input.request_id])?
+            let .Ready(saved) = prepare(dir, owner(), retry, .None)? else { fail Error.Invalid }
+            assert saved.id == 1 && saved.request.body == req.body
+            if stage == .LoseRequest { return .{ status: 0, body: "" } }
+        }
+        control.submit(mut e, 1, actor, req.method, path, req.body)?
+    }
+    if stage == .LoseResponse && req.method != "GET" { return .{ status: 0, body: "" } }
+    .{ status: result.status, body: result.body }
+}
+
+priv layer Api(db: str, dir: str, stage: Stage): Transport needs { std.sys.Fs, std.sys.Random, commit.Events } {
+    fn send(req: Request) -> Reply {
+        let result: Option<Reply> = try exchange(db, dir, stage, req)
+        let .Some(reply) = result else { return .{ status: 599, body: "unexpected exchange" } }
+        reply
+    }
+}
+
+@tag("live")
+test "command saves before delivery and replays only the original drop after name reuse" {
+    provide { std.sys.Host, commit.Silent } {
+        for loss in [Stage.LoseRequest, Stage.LoseResponse] {
+            let tmp = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let db = tmp.join("db")?
+            let dir = tmp.join("journal")?
+            std.sys.Fs.make_dir_all(db)?
+            std.sys.Fs.create_dir_mode(dir, 0o700)?
+            let store = branches.Database.open(db, .Create, .{ bytes: [2; 16] })?
+            branches.Database.close(move store)
+            let create = parse(["branch", "create", "trial", "--from", "main"])?
+            provide { Api(db, dir, .Normal) } {
+                assert run(dir, create).status == 201
+            }
+            let lost = provide { Api(db, dir, loss) } {
+                run(dir, parse(["branch", "drop", "trial"])?)
+            }
+            assert lost.status == 503
+            let body = std.json.Value.parse(lost.body)?
+            assert body.get("code")?.as_str() == .Some("unavailable")
+            assert body.get("retry")?.as_str() == .Some("same_request_id")
+            let .Some(id) = body.get("request_id")?.as_str() else { fail Error.Invalid }
+            let show = parse(["request", "show", id.clone()])?
+            provide { Api(db, dir, .Normal) } {
+                if loss == .LoseRequest {
+                    assert run(dir, show).status == 404
+                    assert run(dir, parse(["branch", "drop", "id:1"])?).status == 200
+                } else { assert run(dir, show).status == 200 }
+                assert run(dir, create).status == 201
+            }
+            provide { Api(db, dir, .Replay) } {
+                let replay = run(dir, parse(["branch", "drop", "trial", "--request-id", id.clone()])?)
+                assert replay.status == (if loss == .LoseRequest { 404 } else { 200 })
+                let receipt = std.json.Value.parse(replay.body)?
+                assert receipt.get("id")?.as_u64() == .Some(1)
+                assert receipt.get("request_id")?.as_str() == .Some(id.clone())
+                if loss == .LoseRequest {
+                    assert receipt.get("code")?.as_str() == .Some("not_found")
+                    assert receipt.get("retry")?.as_str() == .Some("new_request_id")
+                }
+                assert replay.body == run(dir, show).body
+            }
+            provide { Api(db, dir, .Normal) } {
+                let live = run(dir, parse(["branch", "list"])?)
+                assert live.status == 200 && live.body.contains(r#""id":3,"name":"trial""#)
+            }
+        }
+    }
+}
+
+priv layer Routes: Transport {
+    fn send(req: Request) -> Reply {
+        assert req.method == "GET" && req.body.is_empty()
+        let body = match req.path {
+            "/v1/context" => CONTEXT,
+            "/v1/databases/d/branches" => r#"{"branches":[{"id":7,"name":"x"},{"id":8,"name":"y"}]}"#,
+            "/v1/databases/d/snapshots" => r#"{"snapshots":[{"id":9,"name":"x"}]}"#,
+            _ => req.path.clone(),
+        }
+        .{ status: 200, body }
+    }
+}
+
+@tag("native")
+test "command scopes view, diff and outcome reads without creating a journal" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed, Routes } {
+        assert run("", parse(["branch", "view", "x", "--at", "12"])?).body == "$BASE/view?branch_id=7&version=12"
+        assert run("", parse(["branch", "view", "id:8", "--at", "at:0"])?).body == "$BASE/view?branch_id=8&at=0"
+        assert run("", parse(["snapshot", "view", "x"])?).body == "$BASE/view?snapshot_id=9"
+        assert run("", parse(["branch", "diff", "y", "x"])?).body == "$BASE/diff?left=8&right=7"
+        assert run("", parse(["request", "show", "猫/%+?#"])?).body == "$BASE/requests/%E7%8C%AB%2F%25%2B%3F%23"
+        assert run("", parse(["snapshot", "view", "y"])?).status == 404
+    }
+}
+
+priv layer ContextOnly: Transport {
+    fn send(req: Request) -> Reply {
+        assert req.method == "GET" && req.path == "/v1/context"
+        .{ status: 200, body: CONTEXT }
+    }
+}
+
+@tag("native")
+test "command neither resolves a missing named retry nor submits after failed journal sync" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed, ContextOnly } {
+        std.sys.Fs.make_dir_all("data")?
+        let retry = parse(["branch", "drop", "trial", "--request-id", "lost"])?
+        assert run("data", retry).status == 409
+        assert std.sys.Fs.list("data")?.is_empty()
+        let _ = std.sim.Disk.run(.Cut { at: 5, before: true })?
+        let exact = parse(["branch", "drop", "id:7", "--request-id", "r"])?
+        assert run("data", exact).status == 503
+        let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail Error.Invalid }
+        assert hit
+    }
+}
+
+priv layer Unavailable(at_context: bool): Transport {
+    fn send(req: Request) -> Reply {
+        if at_context {
+            assert req.path == "/v1/context"
+            return .{ status: 0, body: "" }
+        }
+        if req.path == "/v1/context" { return .{ status: 200, body: CONTEXT } }
+        if req.method == "GET" {
+            assert req.path == "$BASE/branches"
+            return .{ status: 200, body: r#"{"branches":[{"id":7,"name":"trial"}]}"# }
+        }
+        assert req.method == "DELETE" && req.path == "$BASE/branches/7"
+        .{ status: 503, body: r#"{"code":"unavailable","retry":"retry"}"# }
+    }
+}
+
+@tag("native")
+test "command retains supplied request IDs when the context lookup fails" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed, Unavailable(true) } {
+        let drop = parse(["branch", "drop", "id:7", "--request-id", "known"])?
+        let show = parse(["request", "show", "known"])?
+        for cmd in [drop, show] {
+            let reply = run("data", cmd)
+            assert reply.status == 503
+            let body = std.json.Value.parse(reply.body)?
+            assert body.get("retry")?.as_str() == .Some("same_request_id")
+            assert body.get("request_id")?.as_str() == .Some("known")
+        }
+    }
+}
+
+@tag("native")
+test "command supplies the saved ID when a 503 omits it after submission" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed, Unavailable(false) } {
+        std.sys.Fs.make_dir_all("data")?
+        let reply = run("data", parse(["branch", "drop", "trial"])?)
+        assert reply.status == 503
+        let body = std.json.Value.parse(reply.body)?
+        assert body.get("retry")?.as_str() == .Some("same_request_id")
+        let .Some(id) = body.get("request_id")?.as_str() else { fail Error.Invalid }
+        let retry = parse(["branch", "drop", "trial", "--request-id", id])?
+        let .Ready(saved) = prepare("data", owner(), retry, .None)? else { fail Error.Invalid }
+        assert saved.id == 7
+    }
+}
+
+@tag("live")
+test "command recovers an interrupted drop by the returned target after journal loss and name reuse" {
+    provide { std.sys.Host, commit.Silent } {
+        for loss in [Stage.LoseRequest, Stage.LoseResponse] {
+            let tmp = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let db = tmp.join("db")?
+            let dir = tmp.join("journal")?
+            let clean = tmp.join("empty")?
+            std.sys.Fs.make_dir_all(db)?
+            std.sys.Fs.create_dir_mode(dir, 0o700)?
+            std.sys.Fs.create_dir_mode(clean, 0o700)?
+            let store = branches.Database.open(db, .Create, .{ bytes: [2; 16] })?
+            branches.Database.close(move store)
+            let create = parse(["branch", "create", "trial", "--from", "main"])?
+            provide { Api(db, dir, .Normal) } {
+                assert run(dir, create).status == 201
+            }
+            let lost = provide { Api(db, dir, loss) } {
+                run(dir, parse(["branch", "drop", "trial", "--json"])?)
+            }
+            assert lost.status == 503
+            let body = std.json.Value.parse(lost.body)?
+            let .Some(id) = body.get("request_id")?.as_str() else { fail Error.Invalid }
+            let .Some(target) = body.get("target_id")?.as_u64() else { fail Error.Invalid }
+            assert body.get("code")?.as_str() == .Some("unavailable")
+            assert body.get("retry")?.as_str() == .Some("same_request_id")
+            assert target == 1 && body.len() == 4
+            provide { Api(db, clean, .Normal) } {
+                let show = parse(["request", "show", id.clone()])?
+                let before = run(clean, show)
+                if loss == .LoseRequest {
+                    assert before.status == 404
+                    assert run(clean, parse(["branch", "drop", "id:1"])?).status == 200
+                } else { assert before.status == 200 }
+                assert run(clean, create).status == 201
+                assert run(clean, parse(["branch", "drop", "trial", "--request-id", id.clone()])?).status == 409
+                let replay = run(clean, parse(["branch", "drop", "id:$target", "--request-id", id.clone()])?)
+                assert replay.status == (if loss == .LoseRequest { 404 } else { 200 })
+                if loss == .LoseResponse { assert replay.body == before.body }
+                let receipt = std.json.Value.parse(replay.body)?
+                assert receipt.get("id")?.as_u64() == .Some(1)
+                assert receipt.get("request_id")?.as_str() == .Some(id.clone())
+                assert replay.body == run(clean, show).body
+                assert run(clean, parse(["branch", "list"])?).body.contains(r#""id":3,"name":"trial""#)
+            }
+        }
+    }
+}
+
+@tag("native")
+test "command returns the resolved target when a 503 omits the request ID" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed, Unavailable(false) } {
+        std.sys.Fs.make_dir_all("data")?
+        let reply = run("data", parse(["branch", "drop", "trial"])?)
+        assert reply.status == 503
+        let body = std.json.Value.parse(reply.body)?
+        assert body.get("target_id")?.as_u64() == .Some(7)
+    }
+}
+
+priv layer Refused: Transport {
+    fn send(req: Request) -> Reply {
+        if req.path == "/v1/context" { return .{ status: 200, body: CONTEXT } }
+        assert req.method == "POST" && req.path == "$BASE/branches"
+        .{ status: 503, body: r#"{"code":"busy","request_id":"known","retry":"lookup_request"}"# }
+    }
+}
+
+@tag("native")
+test "command pairs a matching 503 diagnostic with the source ID before creation is confirmed" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed, Refused } {
+        std.sys.Fs.make_dir_all("data")?
+        let create = parse(["branch", "create", "trial", "--from", "id:0", "--request-id", "known"])?
+        let reply = run("data", create)
+        assert reply.status == 503
+        let body = std.json.Value.parse(reply.body)?
+        assert body.get("code")?.as_str() == .Some("busy")
+        assert body.get("retry")?.as_str() == .Some("lookup_request")
+        assert body.get("request_id")?.as_str() == .Some("known")
+        assert body.get("target_id")?.as_u64() == .Some(0)
+        assert body.len() == 4
+
+        let other = parse(["branch", "create", "trial", "--from", "id:9", "--request-id", "other"])?
+        let mismatch = run("data", other)
+        assert mismatch.status == 503
+        let local = std.json.Value.parse(mismatch.body)?
+        assert local.get("code")?.as_str() == .Some("unavailable")
+        assert local.get("retry")?.as_str() == .Some("same_request_id")
+        assert local.get("request_id")?.as_str() == .Some("other")
+        assert local.get("target_id")?.as_u64() == .Some(9)
+    }
+}
