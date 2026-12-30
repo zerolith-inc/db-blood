@@ -66,6 +66,45 @@ priv fn catalog_ordinality(data: CatalogData, series: std.json.Value, outer: [Ca
 
 // FROM unnest(vector, ...) WITH ORDINALITY is implicitly lateral. Each
 // vector may have a different length. Zip them with NULL padding.
+priv fn catalog_expand_lateral_function(data: CatalogData, mut input: CatalogRows, series: std.json.Value, mut aliases: Set<str>)
+    fails { NotFound, Diagnostic } {
+    parser.value_fields(series, ["functions", "alias", "lateral"])?
+    let funcs = series.get("functions")?
+    if funcs.len() != 1 { fail NotFound {} }
+    let items = funcs.at(0)?.get("List")?.get("items")?
+    if items.len() != 2 || items.at(1)?.len() != 0 { fail NotFound {} }
+    let call = items.at(0)?.get("FuncCall")?
+    if catalog_name(call.get("funcname")?)? != "pg_input_error_info" { fail NotFound {} }
+    let expr = catalog_call(data, input.columns, call)?
+    let alias = "pg_input_error_info"
+    let names = input_columns()
+    if (try series.get("alias")) is .Ok(spec) {
+        parser.value_fields(spec, ["aliasname", "colnames"])?
+        alias = attribute(spec, "aliasname")?
+        if (try spec.get("colnames")) is .Ok(labels) {
+            if labels.len() > names.len() { fail Diagnostic { code: "42P10" } }
+            for i in 0..labels.len() { names[i] = attribute(labels.at(i)?.get("String")?, "sval")? }
+        }
+    }
+    if !aliases.insert(alias.clone()) { fail Diagnostic { code: "42712" } }
+    if !data.describing {
+        let rows = std.mem.replace(mut input.rows, [])
+        for row in move rows {
+            let val_in = catalog_eval(data, input.columns, row, expr.args[0])?
+            let decl_in = catalog_eval(data, input.columns, row, expr.args[1])?
+            let issue: Option<InputIssue> = if val_in is .Some(text) && decl_in is .Some(ty) {
+                input_issue(data, text, ty)?
+            } else { .None }
+            let tuple = row.clone()
+            for cell in move input_cells(issue) { tuple.push(move cell) }
+            input.rows.push(move tuple)
+        }
+    }
+    for name in names {
+        input.columns.push(.{ alias: alias.clone(), field: .{ name: name.clone(), oid: 25 } })
+    }
+}
+
 priv fn catalog_expand_keys(data: CatalogData, mut input: CatalogRows, series: std.json.Value, mut aliases: Set<str>, preserve: bool = false)
     fails { NotFound, Diagnostic } {
     parser.value_fields(series, ["functions", "alias", "ordinality", "lateral"])?
@@ -126,6 +165,34 @@ priv fn integer_series(data: CatalogData, series: std.json.Value, mut aliases: S
     let call = items.at(0)?.get("FuncCall")?
     if catalog_name(call.get("funcname")?)? == "pg_input_error_info" {
         return input_error_rows(data, series, call, mut aliases)?
+    }
+    if catalog_name(call.get("funcname")?)? == "unnest" {
+        let args = catalog_arguments(call, "unnest", 1)?
+        let arg = catalog_expr(data, [], args.at(0)?)?
+        let elem_oid = if arg.field.oid == 22 { 21u64 } else if arg.field.oid == 30 { 26u64 } else { catalog.element_type(arg.field.oid) }
+        if elem_oid == 0 { fail NotFound {} }
+        let alias = "unnest"
+        let col_name = "unnest"
+        if (try series.get("alias")) is .Ok(spec) {
+            parser.value_fields(spec, ["aliasname", "colnames"])?
+            alias = attribute(spec, "aliasname")?
+            col_name = alias.clone()
+            if (try spec.get("colnames")) is .Ok(names) {
+                if names.len() != 1 { fail Diagnostic { code: "42P10" } }
+                col_name = attribute(names.at(0)?.get("String")?, "sval")?
+            }
+        }
+        if !aliases.insert(alias.clone()) { fail Diagnostic { code: "42712" } }
+        let output = CatalogRows { columns: [.{ alias, field: .{ name: col_name, oid: elem_oid } }] }
+        if !data.describing && catalog_eval(data, [], [], arg)? is .Some(raw) {
+            let parts = vector_items(arg.field.oid, raw)?
+            if parts.len() > 100000 { fail Diagnostic { code: "54000" } }
+            for item in move parts { output.rows.push([move item]) }
+        }
+        return output
+    }
+    if temporal_seq_rows(data, series, call, mut aliases)? is .Some(ts_rows) {
+        return ts_rows
     }
     if catalog_name(call.get("funcname")?)? == "pg_get_keywords" {
         parser.value_fields(call, ["funcname", "funcformat", "location"])?

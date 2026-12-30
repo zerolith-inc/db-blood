@@ -1,0 +1,627 @@
+namespace executor
+
+// SQL strings are already validated UTF-8. All UCD lookups and normalization
+// operate on scalar values, including supplementary characters.
+priv fn uc_points(text: str) -> Vec<u64> {
+    let points: Vec<u64> = []
+    let i = 0u64
+    while i < text.len() {
+        let b = text.byte(i).to_u64()
+        i += 1
+        if b < 128 { points.push(b); continue }
+        let cp = b & (if b < 224 { 31u64 } else if b < 240 { 15u64 } else { 7u64 })
+        while i < text.len() && (text.byte(i) & 192) == 128 {
+            cp = cp * 64 + (text.byte(i) & 63).to_u64()
+            i += 1
+        }
+        points.push(cp)
+    }
+    points
+}
+
+priv fn uc_append(mut out: Vec<u8>, cp: u64) {
+    if cp < 128 { out.push(cp.to_u8()); return }
+    if cp < 2048 { out.push((192 + cp / 64).to_u8()) }
+    else {
+        if cp < 65536 { out.push((224 + cp / 4096).to_u8()) }
+        else {
+            out.push((240 + cp / 262144).to_u8())
+            out.push((128 + cp / 4096 % 64).to_u8())
+        }
+        out.push((128 + cp / 64 % 64).to_u8())
+    }
+    out.push((128 + cp % 64).to_u8())
+}
+
+priv fn uc_read(table: str, at: u64, width: u64 = 3) -> u64 {
+    let n = 0u64
+    for i in at..at+width {
+        let b = table.byte(i)
+        n = n * 64 + (if b == '/' { 44u64 } else { b.to_u64() - 48 })
+    }
+    n
+}
+
+// Exact keys for mappings and compositions, predecessor keys for ranges.
+priv fn uc_find(table: str, stride: u64, key: u64, width: u64 = 3) -> u64 {
+    let lo = 0u64
+    let hi = table.len() / stride
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let item = uc_read(table, mid * stride, width)
+        if item == key { return mid * stride }
+        if item < key { lo = mid + 1 } else { hi = mid }
+    }
+    if width == 4 { (lo - 1) * stride } else { table.len() }
+}
+
+priv fn uc_props(cp: u64) -> u64 {
+    uc_read(UCD_PROPS, uc_find(UCD_PROPS, 7, cp, 4) + 4)
+}
+
+@derive(Copy)
+priv struct UcMark { cp: u64, ccc: u64 = 0 }
+
+priv fn uc_decompose(cp: u64, compat: bool, mut out: Vec<UcMark>) {
+    if cp >= 0xac00 && cp <= 0xd7a3 {
+        let s = cp - 0xac00
+        out.push(.{ cp: 0x1100 + s / 588 })
+        out.push(.{ cp: 0x1161 + s / 28 % 21 })
+        if s % 28 != 0 { out.push(.{ cp: 0x11a7 + s % 28 }) }
+        return
+    }
+    let at = uc_find(UCD_NORM, 9, cp)
+    if at == UCD_NORM.len() { out.push(.{ cp }); return }
+    let flags = uc_read(UCD_NORM, at + 5, 1)
+    if (flags & 31) == 0 || (!compat && flags >= 32) {
+        out.push(.{ cp, ccc: uc_read(UCD_NORM, at + 3, 2) })
+        return
+    }
+    let start = uc_read(UCD_NORM, at + 6)
+    for i in start..start+(flags & 31) { uc_decompose(uc_read(UCD_DECOMP, i * 3), compat, mut out) }
+}
+
+priv fn uc_pair(a: u64, b: u64) -> Option<u64> {
+    if a >= 0x1100 && a < 0x1113 && b >= 0x1161 && b < 0x1176 {
+        return .Some(0xac00 + ((a - 0x1100) * 21 + b - 0x1161) * 28)
+    }
+    if a >= 0xac00 && a <= 0xd7a3 && (a - 0xac00) % 28 == 0 && b > 0x11a7 && b < 0x11c3 {
+        return .Some(a + b - 0x11a7)
+    }
+    if b >= 262144 { return .None }
+    let at = uc_find(UCD_COMPOSE, 9, a * 262144 + b, 6)
+    if at == UCD_COMPOSE.len() { return .None }
+    .Some(uc_read(UCD_COMPOSE, at + 6))
+}
+
+priv fn uc_normalize(text: str, form: str) -> str fails { Diagnostic } {
+    let mode = std.text.ascii_upper_str(form)
+    match mode {
+        "NFC" | "NFD" | "NFKC" | "NFKD" => {},
+        _ => fail Diagnostic { code: "22023", message: "invalid normalization form: $form" },
+    }
+    let marks: Vec<UcMark> = []
+    for cp in uc_points(text) { uc_decompose(cp, mode.starts_with("NFK"), mut marks) }
+    // Stable ordering of each non-starter run, including leading marks.
+    let begin = 0u64
+    for i in 0..marks.len() {
+        if marks[i].ccc == 0 { begin = i + 1; continue }
+        let j = i
+        while j > begin && marks[j-1].ccc > marks[j].ccc {
+            marks.swap(j-1, j)
+            j -= 1
+        }
+    }
+    let points: Vec<u64> = []
+    let starter = 0u64
+    let previous = 0u64
+    let compose = mode.ends_with("C")
+    for mark in marks {
+        if compose && starter < points.len() && (previous == 0 || previous < mark.ccc) &&
+            uc_pair(points[starter], mark.cp) is .Some(composite) {
+            points[starter] = composite
+            continue
+        }
+        previous = mark.ccc
+        if previous == 0 { starter = points.len() }
+        points.push(mark.cp)
+    }
+    let out: Vec<u8> = []
+    for cp in points { uc_append(mut out, cp) }
+    std.text.from_utf8(out) ?? fail Diagnostic { code: "XX000" }
+}
+
+priv fn uc_cased(points: [u64], pos: u64, backwards: bool) -> bool {
+    let i = pos
+    while (backwards && i > 0) || (!backwards && i + 1 < points.len()) {
+        if backwards { i -= 1 } else { i += 1 }
+        let props = uc_props(points[i])
+        if (props & 128) == 0 { return (props & 256) != 0 }
+    }
+    false
+}
+
+priv fn uc_digit(cp: u64, full: bool) -> bool {
+    if full { (uc_props(cp) & 4) != 0 } else { cp >= 48 && cp <= 57 }
+}
+
+priv fn uc_map(text: str, name: str, locale: str) -> str fails { Diagnostic } {
+    let full = locale == "pg_unicode_fast"
+    let ascii = locale == "C"
+    let points = uc_points(text)
+    let out: Vec<u8> = []
+    let word = false
+    for i in 0..points.len() {
+        let cp = points[i]
+        if ascii && cp >= 128 { uc_append(mut out, cp); word = false; continue }
+        let kind = match name {
+            "upper" => 2u64, "casefold" => 3u64, "initcap" if !word => if full { 1u64 } else { 2u64 },
+            _ => 0u64,
+        }
+        if name == "initcap" { word = (uc_props(cp) & 2) != 0 || uc_digit(cp, full) }
+        let at = uc_find(UCD_CASE, 17, cp)
+        if at == UCD_CASE.len() { uc_append(mut out, cp); continue }
+        let special = uc_read(UCD_CASE, at + 15, 2)
+        if full && special != 0 && (cp != 0x3a3 || (uc_cased(points, i, true) && !uc_cased(points, i, false))) {
+            for j in 0..3 {
+                let mapped = uc_read(UCD_SPECIAL, special * 36 + kind * 9 + j * 3)
+                if mapped != 0 { uc_append(mut out, mapped) }
+            }
+        } else { uc_append(mut out, uc_read(UCD_CASE, at + 3 + kind * 3)) }
+    }
+    std.text.from_utf8(out) ?? fail Diagnostic { code: "XX000" }
+}
+
+priv fn uc_builtin(name: str) -> Option<str> {
+    match name {
+        "C" | "POSIX" | "default" => .Some(name.clone()),
+        "pg_c_utf8" | "pg_unicode_fast" => .Some(name.clone()),
+        _ => .None,
+    }
+}
+
+priv fn uc_definition(node: std.json.Value) -> str fails { NotFound, Diagnostic } {
+    let options = node.get("definition")?
+    let provider = ""
+    let locale = ""
+    let seen: Set<str> = Set.new()
+    for i in 0..options.len() {
+        let opt = options.at(i)?.get("DefElem")?
+        let key = attribute(opt, "defname")?
+        if !seen.insert(key.clone()) { fail Diagnostic { code: "42601", message: "conflicting or redundant options" } }
+        let arg = opt.get("arg")?
+        let value = if (try arg.get("TypeName")) is .Ok(ty) { catalog_name(ty.get("names")?)? }
+            else { attribute(arg.get("String")?, "sval")? }
+        match key {
+            "provider" => provider = value,
+            "locale" => locale = value,
+            _ => fail NotFound {},
+        }
+    }
+    if provider != "builtin" { fail NotFound {} }
+    match locale {
+        "C" => "C",
+        "C.UTF8" | "C.UTF-8" => "pg_c_utf8",
+        "PG_UNICODE_FAST" => "pg_unicode_fast",
+        _ => fail Diagnostic { code: "42809", message: "invalid locale name \"$locale\" for builtin provider" },
+    }
+}
+
+priv fn uc_user_tag(locale: str, key: str) -> str { "user:$locale:$key" }
+
+priv fn uc_effective_locale(collation: str) -> str {
+    let resolved = if collation.starts_with("user:") {
+        let rest = collation[5..].clone()
+        if (try rest.find(":")) is .Ok(sep) { rest[..sep].clone() } else { "C" }
+    } else { collation.clone() }
+    if resolved == "pg_unicode_fast" || resolved == "pg_c_utf8" { resolved } else { "C" }
+}
+
+priv fn column_uses_collation(collation: str, target_key: str) -> bool {
+    if !collation.starts_with("user:") { return false }
+    let rest = collation[5..].clone()
+    let .Ok(sep) = try rest.find(":") else { return false }
+    rest[sep + 1..] == target_key
+}
+
+priv fn first_collation_column(table: catalog.Table, target_key: str) -> Option<u64> {
+    for pos in 0..table.columns.len() {
+        if column_uses_collation(table.columns[pos].collation, target_key) { return .Some(pos) }
+    }
+    .None
+}
+
+priv fn collation_dependency_error(table: catalog.Table, pos: u64, display_name: str) -> Diagnostic {
+    let detail = if !table.view.is_empty() {
+        "view ${local_name(table.name)} depends on collation $display_name"
+    } else {
+        "column ${table.columns[pos].name} of table ${local_name(table.name)} depends on collation $display_name"
+    }
+    .{
+        code: "2BP01",
+        message: "cannot drop collation $display_name because other objects depend on it",
+        detail,
+        hint: "Use DROP ... CASCADE to drop the dependent objects too.",
+    }
+}
+
+priv fn drop_collation_dependents(mut e: transactions.Engine, s: Session, tx: u64, target_key: str,
+    display_name: str, cascade: bool)
+    needs { std.sys.Clock } fails { Diagnostic, transactions.Error, branches.Error, catalog.Error } {
+    let group = catalog.tables()
+    let has_temp = e.temporary_visible(tx, catalog.temporary_namespace())?
+    for is_temp in [false, true] {
+        if is_temp && !has_temp { continue }
+        e.use_temporary(tx, is_temp)?
+        let entries = if is_temp { e.scan(tx, group.lower, group.upper)? }
+            else { e.reference_rows(tx, group.lower, group.upper)? }
+        for entry in entries {
+            let bytes = entry.value ?? { e.use_temporary(tx, false)?; fail catalog.Error.Corrupt }
+            if bytes.is_empty() { continue }
+            let preview = catalog.decode(bytes)?
+            let .Some(first_pos) = first_collation_column(preview, target_key) else { continue }
+            if !cascade {
+                e.use_temporary(tx, false)?
+                fail collation_dependency_error(preview, first_pos, display_name)
+            }
+            if !is_temp { e.reference_lock(tx, entry.key, .TableAccessExclusive)? }
+            let current_opt = if is_temp { e.get(tx, entry.key)? } else { e.reference_value(tx, entry.key)? }
+            let .Some(current) = current_opt else { continue }
+            if current.is_empty() { continue }
+            let table = catalog.decode(current)?
+            if first_collation_column(table, target_key).is_none() { continue }
+            if in_use(s, table.name, is_temp) {
+                e.use_temporary(tx, false)?
+                fail Diagnostic { code: "55006" }
+            }
+            try { check_pending_references(s, table.name, is_temp)? } catch {
+                err => { e.use_temporary(tx, false)?; fail err },
+            }
+            if !table.view.is_empty() {
+                try {
+                    check_views(mut e, s, table, is_temp, .None, true, false, "")?
+                    remove_table(mut e, tx, table)?
+                } catch {
+                    err => { e.use_temporary(tx, false)?; fail err },
+                }
+                continue
+            }
+            try {
+                while first_collation_column(table, target_key) is .Some(pos) {
+                    let slot = attribute_number(table, pos)
+                    check_views(mut e, s, table, is_temp, .Some(slot), true, false, "")?
+                    drop_column(mut e, tx, mut table, pos)?
+                }
+                let _ = reserve_table_definition(mut e, tx, table, .None)?
+                put(mut e, tx, entry.key, .Some(catalog.encode(table)?))?
+            } catch {
+                err => { e.use_temporary(tx, false)?; fail err },
+            }
+        }
+    }
+    e.use_temporary(tx, false)?
+}
+
+priv fn change_collation(mut e: transactions.Engine, s: Session, now: u64, create: bool, node: std.json.Value)
+    -> Option<Output> needs { std.sys.Fs, std.sys.Clock, commit.Events }
+    fails { Diagnostic, transactions.Error, branches.Error, catalog.Error } {
+    if current_user(s) != "postgres" { fail Diagnostic { code: "42501" } }
+    let tx = s.tx
+    let (schema, name) = try {
+        if create { domain_name(node.get("defnames")?)? }
+        else {
+            let objects = node.get("objects")?
+            if objects.len() != 1 { fail NotFound {} }
+            domain_name(objects.at(0)?.get("List")?.get("items")?)?
+        }
+    } catch { NotFound {} => fail Diagnostic { code: "0A000" } }
+    let explicit_schema = !schema.is_empty()
+    let path = if explicit_schema { [schema.clone()].to_vec() } else { search_path(s) }
+    e.use_temporary(tx, false)?
+    if !e.resume_write(tx)? {
+        if create && !hold_schemas(mut e, tx, path)? { return .None }
+        e.start_at(tx, now)?
+    }
+    if e.work_limited(tx)? { fail Diagnostic { code: "0A000" } }
+    if explicit_schema && !schema_exists(mut e, tx, schema)? {
+        if !create && (try node.get("missing_ok")) is .Ok(_) {
+            e.end_statement(tx)?
+            return .Some(.Command("DROP COLLATION"))
+        }
+        fail Diagnostic { code: "3F000" }
+    }
+    for space in path {
+        if !schema_exists(mut e, tx, space)? { continue }
+        if create || e.get(tx, catalog.collation_key(relation_name(space, name))?)?.is_some() {
+            schema = space.clone()
+            break
+        }
+    }
+    if create && (schema.is_empty() || !schema_exists(mut e, tx, schema)?) { fail Diagnostic { code: "3F000" } }
+    if !create && schema.is_empty() {
+        if (try node.get("missing_ok")) is .Ok(_) {
+            e.end_statement(tx)?
+            return .Some(.Command("DROP COLLATION"))
+        }
+        fail Diagnostic { code: "42704", message: "collation \"$name\" for encoding \"UTF8\" does not exist" }
+    }
+    let key = catalog.collation_key(relation_name(schema, name))?
+    let exists = locked(mut e, tx, key)?.is_some()
+    if create {
+        let locale = uc_definition(node)? catch { NotFound {} => fail Diagnostic { code: "0A000" }, _ => ? }
+        if !exists { put(mut e, tx, key, .Some(std.bytes.of_str(locale)))? }
+        else if (try node.get("if_not_exists")) is .Err(_) {
+            fail Diagnostic { code: "42710", message: "collation \"$name\" already exists" }
+        }
+    } else if exists {
+        let cascade = (attribute(node, "behavior") ?? "") == "DROP_CASCADE"
+        drop_collation_dependents(mut e, s, tx, relation_name(schema, name), name, cascade)?
+        put(mut e, tx, key, .None)?
+    }
+    else if (try node.get("missing_ok")) is .Err(_) {
+        fail Diagnostic { code: "42704", message: "collation \"$name\" for encoding \"UTF8\" does not exist" }
+    }
+    e.end_statement(tx)?
+    .Some(.Command(if create { "CREATE COLLATION" } else { "DROP COLLATION" }))
+}
+
+priv fn load_user_collations(mut e: transactions.Engine, tx: u64, mut data: CatalogData)
+    fails { transactions.Error, branches.Error, catalog.Error } {
+    let range = catalog.collations()
+    for entry in e.scan(tx, range.lower, range.upper)? {
+        let .Ok(parts) = try keys.decode([.{ kind: .TextC }], entry.key[2..]) else { fail catalog.Error.Corrupt }
+        let .Text(key) = parts.values[0] else { fail catalog.Error.Corrupt }
+        if catalog.collation_key(key)? != entry.key { fail catalog.Error.Corrupt }
+        let raw = std.text.from_utf8(entry.value ?? fail catalog.Error.Corrupt) ?? fail catalog.Error.Corrupt
+        data.collations.insert(key.clone(), uc_builtin(raw) ?? fail catalog.Error.Corrupt)
+    }
+}
+
+priv fn uc_missing(name: str, position: i32) -> Diagnostic {
+    .{ code: "42704", message: "collation \"$name\" for encoding \"UTF8\" does not exist", position }
+}
+
+priv fn resolve_table_collation(mut e: transactions.Engine, s: Session, tx: u64, temporary: bool, schema: str, name: str)
+    -> str fails { Diagnostic, transactions.Error, branches.Error, catalog.Error } {
+    if (schema.is_empty() || schema == "pg_catalog") && uc_builtin(name) is .Some(locale) {
+        return locale
+    }
+    if temporary { e.use_temporary(tx, false)? }
+    if !schema.is_empty() && schema != "pg_catalog" && !schema_exists(mut e, tx, schema)? {
+        if temporary { e.use_temporary(tx, true)? }
+        fail Diagnostic { code: "3F000" }
+    }
+    let path = if schema.is_empty() { search_path(s) } else if schema == "pg_catalog" { [] } else { [schema.clone()].to_vec() }
+    for space in path {
+        let coll_key = relation_name(space, name)
+        if e.get(tx, catalog.collation_key(coll_key)?)? is .Some(bytes) {
+            if temporary { e.use_temporary(tx, true)? }
+            let raw = std.text.from_utf8(bytes) ?? fail catalog.Error.Corrupt
+            let locale = uc_builtin(raw) ?? fail catalog.Error.Corrupt
+            return uc_user_tag(locale, coll_key)
+        }
+    }
+    if temporary { e.use_temporary(tx, true)? }
+    fail uc_missing(name, 0)
+}
+
+priv fn validate_column_collation(mut e: transactions.Engine, s: Session, tx: u64, temporary: bool, col: parser.Column, mut field: catalog.Field)
+    fails { Diagnostic, transactions.Error, branches.Error, catalog.Error } {
+    if col.collation.is_empty() { return }
+    if !text_operand(field_oid(field)) { fail Diagnostic { code: "42804" } }
+    field.collation = resolve_table_collation(mut e, s, tx, temporary, col.collation_schema, col.collation)?
+}
+
+priv fn bind_collate_clause(data: CatalogData, columns: [CatalogColumn], node: std.json.Value)
+    -> Scalar fails { NotFound, Diagnostic } {
+    let (schema, name) = domain_name(node.get("collname")?)?
+    let tag = if schema.is_empty() || schema == "pg_catalog" { uc_builtin(name) } else { Option<str>.None }
+    if tag.is_none() {
+        let path = if schema.is_empty() { data.path.clone() } else { [schema].to_vec() }
+        for space in path {
+            let coll_key = relation_name(space, name)
+            if data.collations.get_cloned(coll_key) is .Some(locale) {
+                tag = .Some(uc_user_tag(locale, coll_key))
+                break
+            }
+        }
+    }
+    let pos = parser.value_location(node)
+    let arg = catalog_expr(data, columns, node.get("arg")?)?
+    let oid = arg.field.oid
+    if !text_operand(oid) {
+        let label = type_display(catalog_types(), "$oid") ?? "unknown"
+        fail Diagnostic { code: "42804", message: "collations are not supported by type $label", position: pos }
+    }
+    let result = scalar(arg.field.name, oid, .None, arg.position)
+    result.collation = tag ?? fail uc_missing(name, pos)
+    result.collate_position = pos
+    result.op = .Collate
+    result.args.push(move arg)
+    result
+}
+
+priv fn bind_unicode_collate_call(data: CatalogData, columns: [CatalogColumn], call: std.json.Value, name: str)
+    -> Option<Scalar> fails { NotFound, Diagnostic } {
+    let count = match name {
+        "unicode_version" => 0u64,
+        "normalize" | "is_normalized" => if (call.get("args") ?? std.json.Value.Null).len() == 2 { 2u64 } else { 1u64 },
+        "unicode_assigned" | "casefold" | "lower" | "upper" | "initcap" => 1u64,
+        "convert_to" => 2u64,
+        _ => return .None,
+    }
+    let nodes = catalog_arguments(call, name, count)?
+    let oid = match name { "unicode_assigned" | "is_normalized" => 16u64, "convert_to" => 17u64, _ => 25u64 }
+    let result = scalar(name, oid, .None, parser.value_location(call))
+    result.op = .Call(name.clone())
+    for i in 0..count {
+        let arg = catalog_expr(data, columns, nodes.at(i)?)?
+        if !text_operand(arg.field.oid) { fail missing_function(name, [move arg], result.position) }
+        if i == 0 && oid == 25 {
+            result.collation = arg.collation.clone()
+            result.collate_position = arg.collate_position
+        }
+        result.args.push(catalog_coerce(move arg, 25)?)
+    }
+    .Some(move result)
+}
+
+priv fn eval_unicode_collate_call(mut _changes: ScalarEffects, _data: CatalogData, _columns: [CatalogColumn], _row: [Option<str>],
+    expr: Scalar, name: str, inputs: [Option<str>]) -> Option<Option<str>> fails { NotFound, Diagnostic } {
+    if name == "unicode_version" { return .Some(.Some("16.0")) }
+    match name {
+        "normalize" | "is_normalized" | "unicode_assigned" | "convert_to" | "lower" | "upper" | "initcap" | "casefold" => {},
+        _ => return .None,
+    }
+    let .Some(text) = inputs[0] else { return .Some(.None) }
+    let value = match name {
+        "unicode_assigned" => {
+            for cp in uc_points(text) { if (uc_props(cp) & 1) == 0 { return .Some(.Some("f")) } }
+            "t"
+        },
+        "normalize" | "is_normalized" => {
+            let form = if inputs.len() == 2 { inputs[1].clone() ?? fail NotFound {} } else { "NFC" }
+            let normalized = uc_normalize(text, form)?
+            if name == "normalize" { normalized } else { pg_bool(text == normalized) }
+        },
+        "convert_to" => {
+            let encoding = std.text.ascii_upper_str(inputs[1].clone() ?? fail NotFound {})
+            if encoding != "UTF8" && encoding != "UTF-8" { fail NotFound {} }
+            bytea_text(std.bytes.of_str(text))
+        },
+        _ => uc_map(text, name, uc_effective_locale(expr.collation))?,
+    }
+    .Some(.Some(value))
+}
+
+// A bracket expression is a union of character classes and inclusive ranges.
+// Use simple case partners for regex matching even in full-mapping locales.
+priv struct UcBracket {
+    ranges: Vec<(u64,u64)> = [], classes: Vec<str> = [], inverted: bool = false,
+}
+
+priv fn uc_class(cp: u64, name: str, locale: str, insensitive: bool) -> bool fails { Diagnostic } {
+    let full = locale == "pg_unicode_fast"
+    let props = if locale == "C" && cp >= 128 { 0u64 } else { uc_props(cp) }
+    let digit = uc_digit(cp, full)
+    match name {
+        "alpha" => (props & 2) != 0,
+        "alnum" => digit || (props & 2) != 0,
+        "digit" => digit,
+        "upper" => (props & (if insensitive { 24u64 } else { 8u64 })) != 0,
+        "lower" => (props & (if insensitive { 24u64 } else { 16u64 })) != 0,
+        "punct" => (props & (if full { 64u64 } else { 32u64 })) != 0,
+        "space" => (props & 512) != 0,
+        "word" => if full { (props & 1024) != 0 } else { cp == 95 || digit || (props & 2) != 0 },
+        "blank" => (props & 2048) != 0,
+        "graph" => (props & 4096) != 0,
+        "print" => (props & 8192) != 0,
+        "cntrl" => (props & 16384) != 0,
+        "xdigit" => if full { (props & 32768) != 0 } else { cp < 128 && std.enc.hex_nibble(cp.to_u8()).is_some() },
+        _ => fail Diagnostic { code: "2201B", message: "invalid regular expression: invalid character class" },
+    }
+}
+
+priv fn uc_matches(atom: UcBracket, cp: u64, locale: str, insensitive: bool) -> bool fails { Diagnostic } {
+    for name in atom.classes { if uc_class(cp, name, locale, insensitive)? { return !atom.inverted } }
+    for (lo, hi) in atom.ranges {
+        if cp >= lo && cp <= hi { return !atom.inverted }
+        if !insensitive || (locale == "C" && cp >= 128) { continue }
+        let at = uc_find(UCD_CASE, 17, cp)
+        if at == UCD_CASE.len() { continue }
+        for i in 1..4 {
+            let mapped = uc_read(UCD_CASE, at + 3*i)
+            if mapped >= lo && mapped <= hi { return !atom.inverted }
+        }
+    }
+    atom.inverted
+}
+
+priv fn uc_regex_atom(pattern: [u64], mut i: u64) -> UcBracket fails { Diagnostic, NotFound } {
+    let bracket = pattern[i] == 91
+    let atom = UcBracket {}
+    if bracket {
+        i += 1
+        if i < pattern.len() && pattern[i] == 94 { atom.inverted = true; i += 1 }
+    } else if pattern[i] == 46 { i += 1; atom.inverted = true; return atom }
+    else if pattern[i] == 40 || pattern[i] == 41 || pattern[i] == 124 || pattern[i] == 123 { fail NotFound {} }
+    while i < pattern.len() {
+        if bracket && pattern[i] == 93 && (!atom.classes.is_empty() || !atom.ranges.is_empty()) { i += 1; return atom }
+        if bracket && pattern[i] == 91 && i+1 < pattern.len() && pattern[i+1] == 58 {
+            i += 2
+            let bytes: Vec<u8> = []
+            while i < pattern.len() && pattern[i] != 58 {
+                if pattern[i] > 127 { fail NotFound {} }
+                bytes.push(pattern[i].to_u8())
+                i += 1
+            }
+            if i+1 >= pattern.len() || pattern[i+1] != 93 { break }
+            let name = std.text.from_utf8(bytes) ?? fail NotFound {}
+            let _ = uc_class(0, name, "C", false)?
+            atom.classes.push(name)
+            i += 2
+            continue
+        }
+        let lo = pattern[i]
+        i += 1
+        if lo == 92 {
+            if i == pattern.len() { fail Diagnostic { code: "2201B", message: "invalid regular expression: invalid escape \\ sequence" } }
+            lo = pattern[i]
+            i += 1
+            let name = match lo { 100 | 68 => "digit", 115 | 83 => "space", 119 | 87 => "word", _ => "" }
+            if !name.is_empty() {
+                if lo < 97 {
+                    if bracket { fail NotFound {} }
+                    atom.inverted = true
+                }
+                atom.classes.push(name)
+                if !bracket { return atom }
+                continue
+            }
+        }
+        let hi = lo
+        if bracket && i+1 < pattern.len() && pattern[i] == 45 && pattern[i+1] != 93 {
+            hi = pattern[i+1]
+            i += 2
+            if hi < lo { fail Diagnostic { code: "2201B", message: "invalid regular expression: invalid character range" } }
+        }
+        atom.ranges.push((lo,hi))
+        if !bracket { return atom }
+    }
+    fail Diagnostic { code: "2201B", message: "invalid regular expression: brackets [] not balanced" }
+}
+
+priv fn eval_collated_regex(_data: CatalogData, collation: str, left: Option<str>, right: Option<str>, op: str)
+    -> Option<Option<str>> fails { NotFound, Diagnostic } {
+    if collation.is_empty() || collation == "default" { return .None }
+    let .Some(text) = left else { return .Some(.None) }
+    let .Some(raw) = right else { return .Some(.None) }
+    let locale = uc_effective_locale(collation)
+    let points = uc_points(text)
+    let pattern = uc_points(raw)
+    let anchored = raw.starts_with("^")
+    let i = if anchored { 1u64 } else { 0u64 }
+    // Reachable end positions after each atom, with no recursive backtracking.
+    let ends: Vec<bool> = []
+    for j in 0..points.len()+1 { ends.push(!anchored || j == 0) }
+    while i < pattern.len() {
+        if pattern[i] == 36 && i+1 == pattern.len() {
+            return .Some(.Some(pg_bool(ends[points.len()] != op.starts_with("!"))))
+        }
+        let atom = uc_regex_atom(pattern, mut i)? catch {
+            NotFound {} if locale == "C" => return .None,
+            _ => ?,
+        }
+        let q = if i < pattern.len() { pattern[i] } else { 0u64 }
+        let repeat = q == 42 || q == 43
+        let optional = q == 42 || q == 63
+        if repeat || optional { i += 1 }
+        let next: Vec<bool> = [optional && ends[0]]
+        for j in 0..points.len() {
+            let matches = (ends[j] || (repeat && next[j])) && uc_matches(atom, points[j], locale, op.ends_with("*"))?
+            next.push(matches || (optional && ends[j+1]))
+        }
+        ends = move next
+    }
+    .Some(.Some(pg_bool(ends.contains(true) != op.starts_with("!"))))
+}

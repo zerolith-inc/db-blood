@@ -3,7 +3,7 @@ namespace executor
 priv struct CatalogColumn {
     // Range locations distinguish aliases of one heap, including self joins.
     key_range: i32 = 0, key_width: u64 = 0, key_part: u64 = 0, heap_oid: u32 = 0,
-    collation: str = "",
+    collation: str = "", denied_relation: str = "",
     qualified_only: bool = false, joined: bool = false, alias: str = "", qualified: bool = false, field: Field, level: u64 = 0,
     // Only the first slot describes missing attributes of this range.
     missing: Vec<str> = [], partial: bool = false,
@@ -38,7 +38,7 @@ priv fn catalog_name(names: std.json.Value) -> str fails { NotFound } {
 }
 
 priv fn implicit_catalogs() -> Vec<str> {
-    ["pg_locks", "pg_depend", "pg_prepared_statements", "pg_sequences", "pg_settings", "pg_database", "pg_extension", "pg_type", "pg_range", "pg_namespace", "pg_constraint", "pg_attribute", "pg_class", "pg_index", "pg_am", "pg_attrdef", "pg_collation"]
+    ["pg_locks", "pg_depend", "pg_prepared_statements", "pg_sequences", "pg_sequence", "pg_settings", "pg_database", "pg_extension", "pg_type", "pg_range", "pg_namespace", "pg_constraint", "pg_attribute", "pg_class", "pg_index", "pg_am", "pg_attrdef", "pg_collation", "pg_authid", "pg_init_privs", "pg_operator", "pg_proc", "pg_ts_config", "pg_ts_dict", "pg_auth_members"]
 }
 
 priv fn catalog_relation(node: std.json.Value, implicit: bool = false) -> (str, str) fails { NotFound } {
@@ -46,8 +46,8 @@ priv fn catalog_relation(node: std.json.Value, implicit: bool = false) -> (str, 
     parser.value_fields(var, ["schemaname", "relname", "alias", "inh", "relpersistence", "location"])?
     let name = attribute(var, "relname")?
     if (try attribute(var, "schemaname")) is .Ok(schema) {
-        if schema != "pg_catalog" && !(schema == "information_schema" && (name == "tables" || name == "columns" || name == "table_privileges")) { fail NotFound {} }
-        if schema == "pg_catalog" && (name == "tables" || name == "columns" || name == "table_privileges") { fail NotFound {} }
+        if schema != "pg_catalog" && !(schema == "information_schema" && (name == "tables" || name == "columns" || name == "table_privileges" || name == "sequences")) { fail NotFound {} }
+        if schema == "pg_catalog" && (name == "tables" || name == "columns" || name == "table_privileges" || name == "sequences") { fail NotFound {} }
     } else if !implicit || !implicit_catalogs().contains(name) { fail NotFound {} }
     let alias = name.clone()
     if (try var.get("alias")) is .Ok(spec) {
@@ -337,6 +337,7 @@ priv fn catalog_range_with(mut effects: ScalarEffects, data: CatalogData, node: 
     if !aliases.insert(alias.clone()) { fail Diagnostic { code: "42712" } }
     let qualified = (try node.get("RangeVar")?.get("alias")) is .Err(_)
     let output = CatalogRows { rows: catalog_rows(data, name), columns: catalog_columns(name, alias, qualified)? }
+    if name == "pg_authid" { apply_authid_access(data, mut output)? }
     let tests = Scalar { field: .{ name: "?column?", oid: 16 }, op: .And }
     if (try node.get("RangeVar")?.get("alias")) is .Ok(spec) { alias_columns(mut output, spec, alias)? }
     scan_terms(data, output.columns, restriction, mut tests)
@@ -355,7 +356,7 @@ priv fn catalog_ready(expr: Scalar, width: u64) -> bool {
         .Convert => {
             if expr.field.oid != 25 || expr.args[0].field.oid != 1043 { return false }
         },
-        .IsNull(_) | .Not | .And | .In(_, _) | .Case(_) => {},
+        .IsNull(_) | .Not | .And | .In(_, _) | .Between(_, _) | .Case(_) => {},
         _ => return false,
     }
     for arg in expr.args { if !catalog_ready(arg, width) { return false } }
@@ -411,6 +412,9 @@ priv fn catalog_project_with(mut effects: ScalarEffects, data: CatalogData, move
                 for pos in 0..columns.len() {
                     if columns[pos].level != 0 || (!alias.is_empty() && alias != columns[pos].alias) { continue }
                     if alias.is_empty() && columns[pos].qualified_only { continue }
+                    if !columns[pos].denied_relation.is_empty() {
+                        fail Diagnostic { code: "42501", message: "permission denied for table ${columns[pos].denied_relation}" }
+                    }
                     if columns[pos].partial { fail NotFound {} }
                     output.columns.push(.{ field: columns[pos].field.clone() })
                     values.push(.{ field: columns[pos].field.clone(), op: .Input(pos) })
@@ -1059,6 +1063,8 @@ priv fn catalog_select_with(mut effects: ScalarEffects, data: CatalogData, query
     for i in 1..from.len() {
         if i == 1 && (try from.at(i)?.get("RangeFunction")) is .Ok(series) && (try series.get("ordinality")) is .Ok(_) {
             catalog_expand_keys(data, mut input, series, mut aliases)?
+        } else if (try from.at(i)?.get("RangeFunction")) is .Ok(series) && (try series.get("lateral")) is .Ok(lat) && lat.as_bool() == .Some(true) {
+            catalog_expand_lateral_function(data, mut input, series, mut aliases)?
         } else { rest.push(catalog_range_with(mut effects, data, from.at(i)?, mut aliases, implicit, outer, row, restriction, if range_demand == .Some(0) { .Some(0) } else { .None })?) }
     }
     let range_changes: Vec<SettingChange> = []
@@ -1097,7 +1103,8 @@ priv fn query_data(mut e: transactions.Engine, s: Session, query: std.json.Value
     for oid in params.types {
         match oid.to_u64() {
             2205 => need.names = true,
-            2206 | 24 => need.types = true,
+            24 | 2202 => { need.types = true; need.procedures = true },
+            2206 => need.types = true,
             4089 => need.schemas = true,
             id if id >= 16384 => need.domains = true,
             _ => {},
@@ -1110,7 +1117,8 @@ priv fn query_data(mut e: transactions.Engine, s: Session, query: std.json.Value
         for col in descriptor.columns {
             match col.field.oid {
                 2205 => need.names = true,
-                2206 | 24 => need.types = true,
+                24 | 2202 => { need.types = true; need.procedures = true },
+                2206 => need.types = true,
                 4089 => need.schemas = true,
                 _ => {},
             }
@@ -1120,6 +1128,7 @@ priv fn query_data(mut e: transactions.Engine, s: Session, query: std.json.Value
     let relations = needs_relations(need) || need.schemas
     let data = if describe || !relations { CatalogData {} }
         else { catalog_snapshot(mut e, tx, database, search_path(s), need)? }
+    if describe && need.schemas { load_user_collations(mut e, tx, mut data)? }
     data.describing = describe
     data.database = database.clone()
     data.runtime = s.runtime.clone()
@@ -1189,6 +1198,7 @@ priv fn query_data(mut e: transactions.Engine, s: Session, query: std.json.Value
     if need.domains || need.types || need.constraints { load_domains(mut data,mut e,tx)? }
     if !describe && need.constraints { add_domain_constraints(mut data) }
     if need.types { for ty in data.row_types { data.types.push(ty.clone()) } }
+    if !describe && need.procedures { populate_procedure_index(mut data) }
     // Bind parameters against descriptors before choosing any heap bounds.
     try {
         if params.enabled {
@@ -1229,6 +1239,9 @@ priv fn query_data(mut e: transactions.Engine, s: Session, query: std.json.Value
         !needs_group_input(query)
     let empty = !describe && sources.len == 1 && heaps[0].table.view.is_empty() &&
         !heaps[0].access.enabled && (empty_heap(data, query, sources[0]) ?? false)
+    if empty && !no_scan && sources[0].inherit && !sources[0].temporary {
+        let _ = descendants(mut e, tx, heaps[0].table, .TableAccessShare, mut params.decoded)?
+    }
     if !describe && !no_scan && !empty {
         let eq_cols: Set<str> = Set.new()
         if !sources.is_empty() { collect_eq_columns(query, mut eq_cols) }
@@ -1386,7 +1399,7 @@ priv fn projection_inputs(mut expr: Scalar) -> bool {
     match expr.op {
         .Parameter(n) => expr.op = .Input(n - 1),
         .Literal | .Subject | .Math(_) | .Compare(_) | .Distinct(_) | .Convert | .Concat | .Bitwise(_) |
-        .Choose(_) | .NullIf | .IsNull(_) | .BooleanTest(_) | .Not | .And | .Or | .Case(_) => {},
+        .Choose(_) | .NullIf | .IsNull(_) | .BooleanTest(_) | .Not | .And | .Or | .Between(_, _) | .Case(_) => {},
         .Call(name) if reusable_call_name(name) => {},
         _ => return false,
     }
@@ -1427,7 +1440,7 @@ priv fn catalog_bound_query(mut e: transactions.Engine, s: Session, query: std.j
     for col in output.columns {
         match col.field.oid {
             oid if catalog.element_type(oid) != 0 => fields.push(col.field.clone()),
-            600 | 601 | 602 | 603 | 628 | 718 | 774 | 790 | 829 | 1560 | 1562 | 2211 | 2249 | 2277 | 2278 | 16 | 17 | 18 | 1042 | 2950 | 3802 | 1082 | 1083 | 1114 | 1184 | 1186 | 27 | 28 | 29 | 30 | 194 | 701 | 700 | 1034 | 1700 | 19 | 20 | 21 | 23 | 24 | 25 | 26 | 22 | 114 | 1043 | 2205 | 2206 => fields.push(col.field.clone()),
+            600 | 601 | 602 | 603 | 628 | 718 | 774 | 790 | 829 | 1266 | 1560 | 1562 | 2202 | 2203 | 2204 | 2211 | 2249 | 2277 | 2278 | 16 | 17 | 18 | 1042 | 2950 | 3734 | 3769 | 3802 | 4072 | 4089 | 4096 | 4191 | 1082 | 1083 | 1114 | 1184 | 1186 | 27 | 28 | 29 | 30 | 194 | 701 | 700 | 1034 | 1700 | 19 | 20 | 21 | 23 | 24 | 25 | 26 | 22 | 114 | 1043 | 2205 | 2206 => fields.push(col.field.clone()),
             _ => fail Diagnostic { code: "0A000" },
         }
     }
@@ -1447,20 +1460,12 @@ priv fn catalog_bound_query(mut e: transactions.Engine, s: Session, query: std.j
     // the ordinary portal batch cursor, result formats and suspension rules.
     for i in 0..fields.len() {
         if (fields[i].oid == 30 || fields[i].oid == 2249 || fields[i].oid == 194 || fields[i].oid == 1034) && pgcodec.result_format(fetch.formats, i) == 1 { fail Diagnostic { code: "0A000" } }
-        if fields[i].oid == 24 && pgcodec.result_format(fetch.formats, i) == 0 {
-            for row in mut output.rows {
-                if row[i] is .Some(id) && bootstrap_procedure(id) is .Some(name) { row[i] = .Some(name) }
-            }
-        }
-        if fields[i].oid == 2206 && pgcodec.result_format(fetch.formats, i) == 0 {
-            for row in mut output.rows {
-                if row[i] is .Some(id) { row[i] = .Some(type_display(data.types, id) ?? id.clone()) }
-            }
-        }
-        if fields[i].oid == 2205 {
-            if pgcodec.result_format(fetch.formats, i) == 1 { fail Diagnostic { code: "0A000" } }
-            for row in mut output.rows {
-                if row[i] is .Some(id) && data.names.get_cloned(id) is .Some(name) { row[i] = .Some(name) }
+        if catalog_oid_alias(fields[i].oid) {
+            if fields[i].oid == 2205 && pgcodec.result_format(fetch.formats, i) == 1 { fail Diagnostic { code: "0A000" } }
+            if pgcodec.result_format(fetch.formats, i) == 0 {
+                for row in mut output.rows {
+                    if row[i] is .Some(id) && format_reg_output(data, fields[i].oid, id) is .Some(name) { row[i] = .Some(name) }
+                }
             }
         }
         fetch.sources.push(i)

@@ -12,6 +12,7 @@ pub struct ReturningType { width: u64, fields: Vec<Field> }
 @derive(Eq, Show)
 pub struct Diagnostic {
     dependency: bool = false,
+    severity: str = "",
     message: str = "", detail: str = "", hint: str = "", context: str = "",
     code: str, schema: str = "", datatype: str = "", table: str = "", column: str = "", constraint: str = "", position: i32 = 0,
 }
@@ -205,7 +206,6 @@ pub struct Session {
     priv discard: bool = false,
     priv state: State,
     priv pending: Option<Pending>,
-    priv current_values: Map<u32,i64> = Map.new(),
     priv decoded: SchemaCache = .{},
     priv settings_gen: u64 = 1,
     priv syntax: Option<Syntax> = .None,
@@ -329,13 +329,13 @@ priv fn statement_rights(stmt: parser.Statement, locking: bool) -> u64 {
         .CopyFile { input, .. } => if input { branches.WRITE } else { branches.READ },
         .SequenceDdl(_, _, _, _) => branches.SCHEMA,
         // currval only repeats a value this session already generated.
-        .SequenceCall(op, _, _, _, _) => if op == "currval" { branches.READ } else { branches.WRITE },
+        .SequenceCall(op, _, _, _, _) => if op == "currval" || op == "lastval" { branches.READ } else { branches.WRITE },
         .Select { .. } | .JoinRows(_) | .Catalog(_) => if locking { branches.READ | branches.WRITE } else { branches.READ },
         .ObjectIds(_) | .DeclareCursor(_, _, _) | .FetchCursor(_, _, _, _) | .Prepare(_, _) | .Execute(_, _) => branches.READ,
         // A temporary table belongs to the session but still allocates OIDs.
         .Create { temporary: true, .. } => branches.WRITE,
         .Create { .. } | .Add { .. } | .Index { .. } | .Drop(_) | .AlterColumn { .. } |
-        .AddReference { .. } | .CreateSchema { .. } | .ChangeDomain(_, _) | .Rename { .. } | .RenameSchema(_, _) | .DropSchema { .. } => branches.SCHEMA,
+        .AddReference { .. } | .CreateSchema { .. } | .ChangeDomain(_, _) | .ChangeOperator(_, _) | .ChangeCollation(_, _) | .Rename { .. } | .RenameSchema(_, _) | .DropSchema { .. } => branches.SCHEMA,
         .Truncate { .. } | .Copy { from: true, .. } => branches.WRITE,
         .Copy { query: .Some(query), .. } if parser.has_modifying_cte(query) => branches.WRITE | branches.READ,
         .Copy { .. } => branches.READ,
@@ -349,7 +349,7 @@ priv fn statement_rights(stmt: parser.Statement, locking: bool) -> u64 {
         .Notify(_, _) => branches.WRITE,
         .Listen(_) | .Unlisten(_) |
         .Begin | .BeginWith(_) | .SetTransaction(_, _) | .Chain(_) | .Commit | .Rollback | .Constraints(_) |
-        .Set { .. } | .Show(_) | .ResetAll | .DiscardAll | .Deallocate(_) | .CloseCursor(_) | .AdvisoryCalls(_) |
+        .Set { .. } | .Show(_) | .ResetAll | .DiscardAll | .DiscardSequences | .Deallocate(_) | .CloseCursor(_) | .AdvisoryCalls(_) |
         .ConnectionValues(_) | .Unsupported => 0,
     }
 }
@@ -406,8 +406,8 @@ pub fn Session.disconnect(mut s: Session, mut e: transactions.Engine)
     e.unlisten_all(s.connection)
     s.cursors.clear()
     e.backend(s.connection, 0)
+    e.clear_sequence_session(s.connection)
     s.connection = 0
-    s.current_values.clear()
     s.prepared.clear()
     s.discard = false
     abort_unit(mut s, mut e)?
@@ -497,6 +497,7 @@ pub fn Session.deferred_commit_item(s: Session) -> Option<(u64, u64)> {
 }
 
 priv fn abort_unit(mut s: Session, mut e: transactions.Engine) fails { transactions.Error, branches.Error } {
+    forget_private_draws(s, mut e)
     if std.mem.replace(mut s.deferred, .None) is .Some(d) {
         if !e.cancel_queued_commit(d.tx) {
             e.abort(d.tx)?
@@ -516,7 +517,8 @@ priv fn abort_unit(mut s: Session, mut e: transactions.Engine) fails { transacti
     s.portals.clear()
 }
 
-priv fn restore_settings(mut s: Session) {
+priv fn restore_settings(mut s: Session, mut e: transactions.Engine) {
+    forget_private_draws(s, mut e)
     let depth = s.saved_settings.len()
     s.settings = if depth == 0 { Settings {} } else { s.saved_settings[depth - 1].clone() }
 }
@@ -528,7 +530,7 @@ priv fn reject(mut s: Session, mut e: transactions.Engine, extended: bool) fails
     if s.state is .Idle { abort_unit(mut s, mut e)? }
     else if s.state is .InTrans {
         e.reject(s.tx)?
-        restore_settings(mut s)
+        restore_settings(mut s, mut e)
         // Keep earlier bindings and their current positions through recovery.
         // A subsequent Bind in that block can prepare a real recovery command.
         let depth = s.saved_settings.len()
@@ -1113,6 +1115,7 @@ pub fn Session.complete_deferred_commit(mut s: Session, mut e: transactions.Engi
         results.push(if outcome is .RolledBack { .Command("ROLLBACK") } else { move out })
     }
     let response = reply(s, move results)
+    response.warnings = std.mem.replace(mut s.warnings, [])
     response.prefix = move d.prefix
     response.notifications = s.take_notifications(mut e, d.now)
     .Query(move response)
@@ -1128,6 +1131,7 @@ pub fn Session.fail_deferred_capacity(mut s: Session, mut e: transactions.Engine
     results.push(.Failure(.{ code: "53100" }))
     reject(mut s, mut e, d.extended)?
     let response = reply(s, move results)
+    response.warnings = std.mem.replace(mut s.warnings, [])
     response.prefix = move d.prefix
     .Query(move response)
 }
@@ -1380,7 +1384,7 @@ priv fn savepoint_command(mut s: Session, mut e: transactions.Engine, command: p
             cursor_savepoint(mut s, depth, true)
             // Engine already discarded the matching SELECT readers.
             s.portals.retain { _, portal => portal.depth < depth }
-            restore_settings(mut s)
+            restore_settings(mut s, mut e)
             s.state = .InTrans
             .Command("ROLLBACK")
         },
@@ -1581,7 +1585,7 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
         }
         // Utility commands enter execution directly. DML still has to
         // resolve its operands before replacing the unnamed portal.
-        let command_started = stmt is .LockTable(_,_,_) || stmt is .CopyFile { .. } || stmt is .ChangeDomain(_,_) || stmt is .AuthorizationChange(_) || located.savepoint.is_some() || stmt is .CreateSchema { .. } || stmt is .Create { .. } || (stmt is .Catalog(q) && (try q.get("intoClause")) is .Ok(_)) || stmt is .Add { .. } || stmt is .AlterColumn { .. } ||
+        let command_started = stmt is .LockTable(_,_,_) || stmt is .CopyFile { .. } || stmt is .ChangeDomain(_,_) || stmt is .ChangeOperator(_,_) || stmt is .ChangeCollation(_,_) || stmt is .AuthorizationChange(_) || located.savepoint.is_some() || stmt is .CreateSchema { .. } || stmt is .Create { .. } || (stmt is .Catalog(q) && (try q.get("intoClause")) is .Ok(_)) || stmt is .Add { .. } || stmt is .AlterColumn { .. } ||
             stmt is .Index { .. } || stmt is .Drop(_) || stmt is .Maintenance(_) || stmt is .Reindex { .. } || stmt is .Deallocate(_) || stmt is .AddReference { .. } || stmt is .Constraints(_) ||
             changes_relations(stmt)
         // Simple Query replaces the unnamed portal before a utility
@@ -1615,8 +1619,12 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
                 lock_table(mut e, s, targets, mode, nowait, fixed.is_none(), mut batch.deadlock_at)?
             } else if located.savepoint is .Some(command) {
                 .Some(savepoint_command(mut s, mut e, command)?)
+            } else if !locking && stmt is .Select { table,schema, .. } && sequence_relation(mut e,s,schema,table)? is .Some((label,local)) {
+                select_sequence(mut e,s,now,label,local,stmt,located.at,analyzing(batch.phase),mut batch.params,mut batch.fetch)?
             } else if stmt is .Catalog(query) && (try sequence_series(query)) is .Ok((name,label,series)) {
                 .Some(draw_series(mut e,mut s,now,name,label,series,analyzing(batch.phase),mut batch.fetch)?)
+            } else if stmt is .Catalog(query) && temporal_target_series(mut e, mut s, now, query, analyzing(batch.phase), mut batch.params, mut batch.fetch)? is .Some(series_out) {
+                .Some(series_out)
             } else if stmt is .SequenceCall(op, name, label, value, called) {
                 let fields: Vec<Field> = [.{ name: label.clone(), oid: 20 }]
                 if analyzing(batch.phase) { .Some(.Rows { fields, tag: "", rows: [], path: .Heap }) }
@@ -1629,7 +1637,7 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
             } else if stmt is .Maintenance(cmd) {
                 .Some(maintain(mut e, s, now, cmd, statements.len() != 1 || s.executed)?)
             } else if stmt is .SequenceDdl(tag,schema,name,node) {
-                .Some(sequence_ddl(mut e,s,now,tag,schema,name,node)?)
+                .Some(sequence_ddl(mut e,mut s,now,tag,schema,name,node)?)
             } else if stmt is .SetTransaction(options, defaults) {
                 set_transaction(mut s, mut e, options, defaults)?
                 .Some(.Command("SET"))
@@ -1649,8 +1657,10 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
                 e.unlisten_all(s.connection)
                 s.cursors.clear()
                 close_statements(mut s)?
-                s.current_values.clear()
+                e.clear_sequence_session(s.connection)
                 .Some(.Command("DISCARD ALL"))
+            } else if stmt is .DiscardSequences {
+                discard_sequences(s, mut e)
             } else if stmt is .AdvisoryCalls(calls) {
                 .Some(advisory_select(mut e, mut s, now, calls, analyzing(batch.phase), mut batch.params, mut batch.advisory, batch.fetch.formats)?)
             } else if stmt is .Deallocate(name) {
@@ -1678,7 +1688,15 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
                 if local && s.state is .Idle && !s.executed && statements.len() == 1 && message_level(s) != "error" {
                     results.push(.Warning(.LocalOutside))
                 }
-                if name == "role" || name == "session_authorization" {
+                if name == "createrole_self_grant" {
+                    if value is .Some(raw) {
+                        for word in raw.split(",") {
+                            if word.trim() != "set" && word.trim() != "inherit" && !word.trim().is_empty() { fail invalid_setting(name,raw) }
+                        }
+                    }
+                    write_setting(mut s,name,value,local)
+                    .Some(.Command(if reset { "RESET" } else { "SET" }))
+                } else if name == "role" || name == "session_authorization" {
                     .Some(set_role(mut e, mut s, now, name, value, local, reset)?)
                 } else { .Some(assign_setting(mut s, name, value, local, reset)?) }
             } else if stmt is .DeclareCursor(name, options, query) {
@@ -1739,10 +1757,16 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
                 }
                 .Some(read_only_command(mut e, s.tx, now, stmt, located.at, s.origins, batch.phase, mut batch.params, mut command_started)?)
             } else if stmt is .AuthorizationChange(change) {
-                change_authorization(mut e, s, now, change)?
+                if change.action == "AT_AddInherit" || change.action == "AT_DropInherit" {
+                    alter_inheritance(mut e,s,now,change)?
+                } else { change_authorization(mut e, mut s, now, change.clone())? }
             } else if stmt is .ChangeDomain(create, node) {
                 if current_user(s) != "postgres" { fail Diagnostic { code: "42501" } }
                 change_domain(mut e,s,now,create,node)?
+            } else if stmt is .ChangeOperator(create, node) {
+                change_operator(mut e, s, now, create, node)?
+            } else if stmt is .ChangeCollation(create, node) {
+                change_collation(mut e, s, now, create, node)?
             } else if stmt is .CreateSchema { name, missing_ok } {
                 if current_user(s) != login_name(s) { fail Diagnostic { code: "42501" } }
                 .Some(create_schema(mut e, s, now, name, missing_ok, mut results)?)

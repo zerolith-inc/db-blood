@@ -24,62 +24,270 @@ priv fn set_role(mut e: transactions.Engine, mut s: Session, now: u64, name: str
     assign_setting(mut s, name, target, local, reset)?
 }
 
-priv fn role_change(mut state: catalog.Authorization, cmd: parser.Authorization, user: str) fails { Diagnostic } {
-    if user != "postgres" {
-        let admin = for edge in state.memberships {
-            if edge.role == cmd.name && edge.member == user && edge.admin { break true }
-        } else { false }
-        if !admin || (cmd.action != "GRANT ROLE" && cmd.action != "REVOKE ROLE") { fail Diagnostic { code: "42501" } }
+priv fn sql_notice(mut s: Session, message: str) {
+    if permits_notice(s) { s.warnings.push(.{ severity: "NOTICE", code: "00000", message: message.clone() }) }
+}
+
+priv fn md5_password(text: str, name: str) -> str {
+    "md5${std.enc.hex_str(std.crypto.md5(std.bytes.of_str("$text$name")))}"
+}
+
+priv fn is_md5(text: str) -> bool {
+    if text.len() != 35 || !text.starts_with("md5") { return false }
+    for i in 3..text.len() { if std.enc.hex_nibble(text.byte(i)).is_none() { return false } }
+    true
+}
+
+// A password literal can be a precomputed verifier. Parse the entire
+// representation before treating it as one, including both decoded keys.
+priv fn scram_parts(text: str) -> Option<(u32,Vec<u8>,Vec<u8>)> {
+    let parts = text.split("$$")
+    if parts.len() != 3 || parts[0] != "SCRAM-SHA-256" { return .None }
+    let params = parts[1].split(":")
+    let keys = parts[2].split(":")
+    if params.len() != 2 || keys.len() != 2 { return .None }
+    let n = std.num.parse_u32(params[0]) ?? return .None
+    let salt = std.enc.base64_decode_vec(params[1], .Standard) ?? return .None
+    let stored = std.enc.base64_decode_vec(keys[0], .Standard) ?? return .None
+    let server = std.enc.base64_decode_vec(keys[1], .Standard) ?? return .None
+    if n == 0 || n > std.i32.MAX.to_u32() || stored.len() != 32 || server.len() != 32 { return .None }
+    .Some((n,salt,server))
+}
+
+priv fn role_password(mut s: Session, name: str, input: Option<str>) -> Option<str>
+    needs { std.sys.Fs } fails { Diagnostic, std.sys.IoError } {
+    let .Some(raw) = input else { return .None }
+    let result = raw.clone()
+    let scram = scram_parts(raw)
+    let empty = raw.is_empty() || raw == md5_password("",name)
+    if scram is .Some((n,salt,server)) {
+        if raw.len() > 512 { fail Diagnostic { code: "22023", message: "encrypted password is too long",
+            detail: "Encrypted passwords must be no longer than 512 bytes." } }
+        let key = std.crypto.pbkdf2_hmac_sha256([],salt,n,32) ?? fail Diagnostic { code: "XX000" }
+        empty = std.crypto.ct_eq(std.crypto.hmac_sha256(key,"Server Key"),server)
     }
-    if cmd.action == "CREATE ROLE" {
-        if state.roles.contains(cmd.name) { fail Diagnostic { code: "42710" } }
-        if cmd.name == "public" || cmd.name == "none" || cmd.name.starts_with("pg_") { fail Diagnostic { code: "42939" } }
-        state.roles.push(cmd.name.clone())
-        return
+    if empty {
+        sql_notice(mut s,"empty string is not a valid password, clearing password")
+        return .None
     }
-    if cmd.action == "DROP ROLE" {
-        for role in cmd.roles {
-            if role == user { fail Diagnostic { code: "55006" } }
-            if !state.roles.contains(role) && !cmd.missing_ok { fail Diagnostic { code: "42704" } }
-            for item in state.grants { if item.role == role { fail Diagnostic { code: "2BP01" } } }
-            for item in state.tables {
-                if item.owner == role { fail Diagnostic { code: "2BP01" } }
-                for rule in item.policies { if rule.roles.contains(role) { fail Diagnostic { code: "2BP01" } } }
-            }
+    if scram.is_none() && !is_md5(raw) {
+        if setting(s,"password_encryption") == .Some("md5") { result = md5_password(raw,name) }
+        else {
+            let file = std.sys.Fs.open("/dev/urandom", .ReadNonBlockNoFollow)?
+            defer std.sys.Fs.close_quiet(move file)
+            let salt = std.sys.Fs.read_exact_at(file,0,16)?
+            let n = std.num.parse_u32(setting(s,"scram_iterations") ?? "4096") ?? fail Diagnostic { code: "22023" }
+            let key = std.crypto.pbkdf2_hmac_sha256(std.bytes.of_str(raw),salt,n,32) ?? fail Diagnostic { code: "XX000" }
+            let stored = std.crypto.sha256(std.crypto.hmac_sha256(key,"Client Key"))
+            let server = std.crypto.hmac_sha256(key,"Server Key")
+            result = "SCRAM-SHA-256$$${n}:${std.enc.base64_str(salt,.Standard)}$$${std.enc.base64_str(stored,.Standard)}:${std.enc.base64_str(server,.Standard)}"
         }
-        for role in std.mem.replace(mut state.roles, []) { if !cmd.roles.contains(role) { state.roles.push(role.clone()) } }
-        for edge in std.mem.replace(mut state.memberships, []) {
-            if !cmd.roles.contains(edge.member) && !cmd.roles.contains(edge.role) && !cmd.roles.contains(edge.grantor) { state.memberships.push(edge.clone()) }
-        }
-        return
     }
-    if !state.roles.contains(cmd.name) { fail Diagnostic { code: "42704" } }
-    for role in cmd.roles {
-        if !state.roles.contains(role) { fail Diagnostic { code: "42704" } }
-        let inherit = true
-        let allow_set = true
-        let admin = false
-        for edge in std.mem.replace(mut state.memberships, []) {
-            if edge.member == role && edge.role == cmd.name && edge.grantor == user {
-                inherit = edge.inherit
-                allow_set = edge.allow_set
-                admin = edge.admin
-            }
-            else { state.memberships.push(edge.clone()) }
-        }
-        if cmd.action == "GRANT ROLE" {
-            if catalog.member(state, cmd.name, role, "MEMBER") { fail Diagnostic { code: "0LP01" } }
-            state.memberships.push(.{ member: role.clone(), role: cmd.name.clone(), inherit: cmd.inherit ?? inherit, allow_set: cmd.allow_set ?? allow_set,
-                admin: cmd.admin ?? admin, grantor: user.clone() })
-        }
+    if is_md5(result) && message_level(s) != "error" {
+        s.warnings.push(.{ code: "01P01", message: "setting an MD5-encrypted password",
+            detail: "MD5 password support is deprecated and will be removed in a future release of PostgreSQL.",
+            hint: "Refer to the PostgreSQL documentation for details about migrating to another password type." })
+    }
+    .Some(move result)
+}
+
+priv fn role_admin(state: catalog.Authorization, user: str, role: str) -> bool {
+    for edge in state.memberships {
+        if edge.role == role && edge.admin && catalog.member(state,user,edge.member,"MEMBER") { return true }
+    }
+    false
+}
+
+priv fn missing_role(name: str) -> Diagnostic { .{ code: "42704", message: "role \"$name\" does not exist" } }
+
+priv fn authorize_role(state: catalog.Authorization, actor: catalog.Role, name: str, verb: str) fails { Diagnostic } {
+    if actor.superuser { return }
+    let message = "permission denied to $verb role"
+    if catalog.role(state,name).superuser {
+        fail Diagnostic { code: "42501", message, detail: "Only roles with the SUPERUSER attribute may $verb roles with the SUPERUSER attribute." }
+    }
+    if !actor.createrole || !role_admin(state,actor.name,name) {
+        if verb == "comment" { fail Diagnostic { code: "42501", message: "permission denied",
+            detail: "The current user must have the ADMIN option on role \"$name\"." } }
+        fail Diagnostic { code: "42501", message,
+            detail: "Only roles with the CREATEROLE attribute and the ADMIN option on role \"$name\" may $verb this role." }
     }
 }
 
-priv fn change_privileges(mut state: catalog.Authorization, cmd: parser.Authorization, object: str, user: str) fails { Diagnostic } {
+priv fn grant_member(mut state: catalog.Authorization, actor: catalog.Role, target: str, member: str,
+    cmd: parser.Authorization, creating: bool = false) fails { Diagnostic } {
+    if target == "pg_database_owner" { fail Diagnostic { code: "0LP01", message: "role \"$target\" cannot have explicit members" } }
+    if !state.roles.contains(target) && !builtin_role(target).is_some() { fail missing_role(target) }
+    if !state.roles.contains(member) { fail missing_role(member) }
+    if !actor.superuser && !creating && !role_admin(state,actor.name,target) {
+        let message = "permission denied to grant role \"$target\""
+        let detail = if catalog.role(state,target).superuser {
+            "Only roles with the SUPERUSER attribute may grant roles with the SUPERUSER attribute."
+        } else { "Only roles with the ADMIN option on role \"$target\" may grant this role." }
+        fail Diagnostic { code: "42501", message, detail }
+    }
+    let grantor = if actor.superuser { "postgres" } else { actor.name.clone() }
+    let edge = catalog.Membership { member: member.clone(), role: target.clone(), grantor: grantor.clone(),
+        inherit: catalog.role(state,member).inherit, allow_set: true }
+    let found = false
+    for old in std.mem.replace(mut state.memberships,[]) {
+        if old.role == target && old.member == member && (old.grantor == grantor || actor.superuser) {
+            edge = old.clone()
+            found = true
+        } else { state.memberships.push(old.clone()) }
+    }
+    if cmd.action == "REVOKE ROLE" {
+        if !found || (cmd.inherit.is_none() && cmd.allow_set.is_none() && cmd.admin.is_none()) { return }
+    } else if catalog.member(state,target,member,"MEMBER") && target != "postgres" {
+        fail Diagnostic { code: "0LP01", message: "role \"$target\" is a member of role \"$member\"" }
+    }
+    edge.inherit = cmd.inherit ?? edge.inherit
+    edge.allow_set = cmd.allow_set ?? edge.allow_set
+    edge.admin = cmd.admin ?? edge.admin
+    state.memberships.push(move edge)
+}
+
+priv fn rename_role(mut state: catalog.Authorization, old: str, name: str) {
+    for role in mut state.roles { if role == old { role = name.clone() } }
+    for edge in mut state.memberships {
+        if edge.member == old { edge.member = name.clone() }
+        if edge.role == old { edge.role = name.clone() }
+        if edge.grantor == old { edge.grantor = name.clone() }
+    }
+    for item in mut state.tables {
+        if item.owner == old { item.owner = name.clone() }
+        for policy in mut item.policies {
+            for role in mut policy.roles { if role == old { role = name.clone() } }
+        }
+    }
+    for item in mut state.grants {
+        if item.role == old { item.role = name.clone() }
+        if item.grantor == old { item.grantor = name.clone() }
+    }
+    for item in mut state.schemas { if item.owner == old { item.owner = name.clone() } }
+    for item in mut state.databases {
+        if item.role == old { item.role = name.clone() }
+        if item.grantor == old { item.grantor = name.clone() }
+    }
+    for item in mut state.system_grants {
+        if item.role == old { item.role = name.clone() }
+        if item.grantor == old { item.grantor = name.clone() }
+    }
+}
+
+priv fn role_change(mut e: transactions.Engine, mut s: Session, now: u64, mut state: catalog.Authorization,
+    cmd: parser.Authorization, user: str) needs { std.sys.Fs, commit.Events }
+    fails { Diagnostic, std.sys.IoError, catalog.Error, transactions.Error, branches.Error, commit.Error } {
+    let actor = catalog.role(state,user)
+    let name = cmd.name.clone()
+    if cmd.action == "DROP ROLE" {
+        for role in cmd.roles {
+            if role == user { fail Diagnostic { code: "55006", message: "current user cannot be dropped" } }
+            if !state.roles.contains(role) {
+                if cmd.missing_ok { continue }
+                fail missing_role(role)
+            }
+            authorize_role(state,actor,role,"drop")?
+            let dependencies: Vec<str> = []
+            for item in state.grants { if item.role == role { fail Diagnostic { code: "2BP01" } } }
+            for item in state.system_grants { if item.role == role { dependencies.push("privileges for table ${item.relation}") } }
+            for item in state.databases { if item.role == role { dependencies.push("privileges for database ${item.database}") } }
+            for item in state.schemas { if item.owner == role { dependencies.push("owner of schema ${item.name}") } }
+            for item in state.tables {
+                if item.owner == role {
+                    let table = read_schema(mut e,s.tx,item.table,catalog.table_key(item.table)?,0)?
+                    let kind = if table.view.is_empty() { "table" } else { "view" }
+                    dependencies.push("owner of $kind ${item.table}")
+                }
+                for rule in item.policies { if rule.roles.contains(role) { fail Diagnostic { code: "2BP01" } } }
+            }
+            if !dependencies.is_empty() { fail Diagnostic { code: "2BP01", message: "role \"$role\" cannot be dropped because some objects depend on it",
+                detail: std.text.join(dependencies,"\n") } }
+        }
+        state.roles.retain { role => !cmd.roles.contains(role) }
+        state.attributes.retain { role => !cmd.roles.contains(role.name) }
+        state.memberships.retain { edge => !cmd.roles.contains(edge.member) && !cmd.roles.contains(edge.role) && !cmd.roles.contains(edge.grantor) }
+        return
+    }
+    if cmd.action == "GRANT ROLE" || cmd.action == "REVOKE ROLE" {
+        for role in cmd.roles { grant_member(mut state,actor,name,role,cmd)? }
+        return
+    }
+    let creating = cmd.action == "CREATE ROLE"
+    if creating {
+        if !actor.superuser && !actor.createrole { fail Diagnostic { code: "42501", message: "permission denied to create role" } }
+        if state.roles.contains(name) { fail Diagnostic { code: "42710" } }
+        if name == "public" || name == "none" || name.starts_with("pg_") { fail Diagnostic { code: "42939" } }
+    } else {
+        if !state.roles.contains(name) { fail missing_role(name) }
+        let verb = if cmd.action == "RENAME ROLE" { "rename" } else if cmd.action == "COMMENT ROLE" { "comment" } else { "alter" }
+        if !(name == user && cmd.options == ["password"] && verb == "alter") { authorize_role(state,actor,name,verb)? }
+    }
+    if cmd.duplicate > 0 { fail Diagnostic { code: "42601", message: "conflicting or redundant options", position: cmd.duplicate } }
+    let role = catalog.role(state,name)
+    if cmd.action == "RENAME ROLE" {
+        if state.roles.contains(cmd.command) { fail Diagnostic { code: "42710" } }
+        if cmd.command.starts_with("pg_") { fail Diagnostic { code: "42939" } }
+        if name == user || name == session_user(s) { fail Diagnostic { code: "0A000" } }
+        if role.password is .Some(value) && is_md5(value) {
+            role.password = .None
+            sql_notice(mut s,"MD5 password cleared because of role rename")
+        }
+        rename_role(mut state,name,cmd.command)
+        role.name = cmd.command.clone()
+    }
+    if cmd.action == "COMMENT ROLE" { role.comment = if cmd.command.is_empty() { .None } else { .Some(cmd.command.clone()) } }
+    if !actor.superuser {
+        for (option, label, allowed) in [("superuser","SUPERUSER",false), ("isreplication","REPLICATION",actor.replication),
+            ("bypassrls","BYPASSRLS",actor.bypassrls), ("createdb","CREATEDB",actor.createdb)] {
+            if allowed || !(if creating { cmd.enabled.contains(option) } else { cmd.options.contains(option) }) { continue }
+            let verb = if creating { "create" } else { "alter" }
+            let action = if creating { "create roles with" } else { "change" }
+            fail Diagnostic { code: "42501", message: "permission denied to $verb role",
+                detail: "Only roles with the $label attribute may $action the $label attribute." }
+        }
+    }
+    if creating || cmd.options.contains("canlogin") { role.login = cmd.enabled.contains("canlogin") }
+    if cmd.options.contains("superuser") { role.superuser = cmd.enabled.contains("superuser") }
+    if cmd.options.contains("inherit") { role.inherit = cmd.enabled.contains("inherit") }
+    if cmd.options.contains("createrole") { role.createrole = cmd.enabled.contains("createrole") }
+    if cmd.options.contains("createdb") { role.createdb = cmd.enabled.contains("createdb") }
+    if cmd.options.contains("isreplication") { role.replication = cmd.enabled.contains("isreplication") }
+    if cmd.options.contains("bypassrls") { role.bypassrls = cmd.enabled.contains("bypassrls") }
+    if cmd.options.contains("sysid") { sql_notice(mut s,"SYSID can no longer be specified") }
+    if cmd.options.contains("connectionlimit") {
+        if cmd.limit < -1 { fail Diagnostic { code: "22023", message: "invalid connection limit: ${cmd.limit}" } }
+        role.limit = cmd.limit
+    }
+    if cmd.options.contains("validUntil") {
+        role.until = catalog_value(705,.Some(cmd.until.clone()),1184,0,session_zone(s))? catch { NotFound {} => fail Diagnostic { code: "22007" }, _ => ? }
+    }
+    if cmd.options.contains("password") { role.password = role_password(mut s,name,cmd.password)? }
+    if creating {
+        role.oid = allocate_oids(mut e,s.tx,now,1)?
+        state.roles.push(name.clone())
+        if !actor.superuser {
+            state.memberships.push(.{ member: user.clone(), role: name.clone(), grantor: "postgres", inherit: false, allow_set: false, admin: true })
+            let setting_value = setting(s,"createrole_self_grant") ?? ""
+            if !setting_value.is_empty() {
+                state.memberships.push(.{ member: user.clone(), role: name.clone(), grantor: user.clone(), inherit: setting_value.contains("inherit"), allow_set: setting_value.contains("set") })
+            }
+        }
+    }
+    state.attributes.retain { item => item.name != name }
+    state.attributes.push(move role)
+    for parent in cmd.parents { grant_member(mut state,actor,parent,name,.{ action: "GRANT ROLE" })? }
+    for member in cmd.members { grant_member(mut state,actor,name,member,.{ action: "GRANT ROLE" },true)? }
+    for member in cmd.admins { grant_member(mut state,actor,name,member,.{ action: "GRANT ROLE", admin: .Some(true) },true)? }
+}
+
+priv fn change_privileges(mut state: catalog.Authorization, cmd: parser.Authorization, object: str, user: str, sequence: bool = false) fails { Diagnostic } {
     let schema = cmd.table.is_empty()
     for action in cmd.privileges {
         if schema {
             if action != "usage" && action != "create" { fail Diagnostic { code: "0LP01" } }
+        } else if sequence {
+            if action != "usage" && action != "select" && action != "update" { fail Diagnostic { code: "0LP01" } }
         } else if action != "select" && action != "update" && action != "delete" && action != "insert" && action != "maintain" && action != "truncate" { fail Diagnostic { code: "0LP01" } }
     }
     for item in std.mem.replace(mut state.grants, []) {
@@ -133,7 +341,7 @@ priv fn change_policy(mut item: catalog.Protection, cmd: parser.Authorization, t
 
 priv fn store_authorization(mut e: transactions.Engine, tx: u64, state: catalog.Authorization)
     fails { transactions.Error, branches.Error } {
-    e.stage(tx, .{ key: catalog.authorization_key(), value: .Some(std.bytes.of_str(std.json.encode(state))) })?
+    put(mut e,tx,catalog.authorization_key(),.Some(std.bytes.of_str(std.json.encode(state))))?
 }
 
 // Serialize cleanup with grants and ownership changes. Keep the same
@@ -182,17 +390,96 @@ priv fn drop_owned(mut e: transactions.Engine, s: Session, cmd: parser.Authoriza
     }
 }
 
-priv fn change_authorization(mut e: transactions.Engine, s: Session, now: u64, cmd: parser.Authorization) -> Option<Output>
-    needs { std.sys.Fs, commit.Events } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+priv fn check_set_role(state: catalog.Authorization, user: str, target: str) fails { Diagnostic } {
+    if !state.roles.contains(target) { fail missing_role(target) }
+    if !catalog.member(state,user,target,"SET") {
+        fail Diagnostic { code: "42501", message: "must be able to SET ROLE \"$target\"" }
+    }
+}
+
+priv fn change_database_grant(mut state: catalog.Authorization, cmd: parser.Authorization, user: str) fails { Diagnostic } {
+    if cmd.privileges != ["create"] { fail Diagnostic { code: "0A000" } }
+    let allowed = catalog.role(state,user).superuser
+    for grant in state.databases {
+        if grant.database == cmd.database && grant.role == user && grant.grant_option { allowed = true }
+    }
+    if !allowed { fail Diagnostic { code: "42501" } }
+    let revoke = cmd.roles.clone()
+    loop {
+        let before = revoke.len()
+        for grant in state.databases {
+            if grant.database == cmd.database && revoke.contains(grant.grantor) { add_name(mut revoke,grant.role) }
+        }
+        if before == revoke.len() { break }
+    }
+    if cmd.action == "REVOKE" {
+        if !cmd.cascade && revoke.len() > cmd.roles.len() { fail Diagnostic { code: "2BP01" } }
+        state.databases.retain { grant => grant.database != cmd.database || !revoke.contains(grant.role) }
+    } else {
+        for role in cmd.roles {
+            if !state.roles.contains(role) { fail missing_role(role) }
+            state.databases.push(.{ database: cmd.database.clone(), role: role.clone(), grantor: user.clone(), grant_option: cmd.grant_option })
+        }
+    }
+}
+
+priv fn grant_system(mut state: catalog.Authorization, cmd: parser.Authorization, user: str) fails { Diagnostic } {
+    if !catalog.role(state,user).superuser { fail Diagnostic { code: "42501" } }
+    if cmd.privileges != ["select"] { fail Diagnostic { code: "0A000" } }
+    let fields = catalog_fields(cmd.table) ?? fail Diagnostic { code: "42P01" }
+    let columns = cmd.columns.clone()
+    if columns.is_empty() { columns.push("") }
+    for column in columns {
+        if !column.is_empty() && !(for field in fields { if field.name == column { break true } } else { false }) {
+            fail Diagnostic { code: "42703" }
+        }
+        for role in cmd.roles {
+            if role != "public" && !state.roles.contains(role) { fail missing_role(role) }
+            if cmd.action == "REVOKE" && column.is_empty() {
+                state.system_grants.retain { g => g.role != role || g.relation != cmd.table }
+                continue
+            }
+            if cmd.action == "REVOKE" && !column.is_empty() {
+                let whole_grantor = for g in state.system_grants {
+                    if g.role == role && g.relation == cmd.table && g.column.is_empty() { break Option.Some(g.grantor.clone()) }
+                } else { Option.None }
+                state.system_grants.retain { g => g.role != role || g.relation != cmd.table || (!g.column.is_empty() && g.column != column) }
+                if whole_grantor is .Some(grantor) {
+                    for field in fields {
+                        if field.name == column { continue }
+                        let exists = for g in state.system_grants {
+                            if g.role == role && g.relation == cmd.table && g.column == field.name { break true }
+                        } else { false }
+                        if !exists {
+                            state.system_grants.push(.{ relation: cmd.table.clone(), column: field.name.clone(), role: role.clone(), grantor: grantor.clone() })
+                        }
+                    }
+                }
+                continue
+            }
+            state.system_grants.retain { g => g.role != role || g.relation != cmd.table || g.column != column }
+            if cmd.action == "GRANT" {
+                state.system_grants.push(.{ relation: cmd.table.clone(), column: column.clone(), role: role.clone(), grantor: user.clone() })
+            }
+        }
+    }
+}
+
+priv fn change_authorization(mut e: transactions.Engine, mut s: Session, now: u64, move cmd: parser.Authorization) -> Option<Output>
+    needs { std.sys.Fs, commit.Events } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error, commit.Error, std.sys.IoError } {
     if limited(e, s)? || s.target is .Historical(_, _) { fail Diagnostic { code: "42501" } }
     let tx = s.tx
     let user = current_user(s)
+    for role in mut cmd.roles { if role.is_empty() { role = user.clone() } }
+    let system = (cmd.action == "GRANT" || cmd.action == "REVOKE") && (cmd.schema == "" || cmd.schema == "pg_catalog") &&
+        (cmd.table == "pg_proc" || cmd.table == "pg_authid")
     let name = relation_name(cmd.schema, cmd.table)
     let resumed = e.resume_write(tx)?
-    if !cmd.table.is_empty() && cmd.schema.is_empty() && setting(s, "search_path").is_some() {
+    if !system && !cmd.columns.is_empty() { fail Diagnostic { code: "0A000" } }
+    if !system && !cmd.table.is_empty() && cmd.schema.is_empty() && setting(s, "search_path").is_some() {
         name = path_relation(mut e, s, name, false, 0)?
     }
-    if !resumed && !cmd.table.is_empty() {
+    if !resumed && !system && !cmd.table.is_empty() {
         let key = catalog.table_key(name)?
         if !e.relation_exists(tx, key)? { fail Diagnostic { code: "42P01" } }
         let mode = if cmd.action == "GRANT" || cmd.action == "REVOKE" { locks.Mode.TableAccessShare } else { locks.Mode.TableAccessExclusive }
@@ -202,7 +489,45 @@ priv fn change_authorization(mut e: transactions.Engine, s: Session, now: u64, c
     let state = catalog.authorization(locked(mut e, tx, catalog.authorization_key())?)?
     let tag = cmd.action.clone()
     if cmd.action == "DROP OWNED" { drop_owned(mut e, s, cmd, mut state)? }
-    else if cmd.action.ends_with(" ROLE") { role_change(mut state, cmd, user)? }
+    else if cmd.action.ends_with(" ROLE") {
+        role_change(mut e,mut s,now,mut state,cmd,user)?
+        if tag == "RENAME ROLE" { tag = "ALTER ROLE" }
+        if tag == "COMMENT ROLE" { tag = "COMMENT" }
+    } else if system { grant_system(mut state,cmd,user)? }
+    else if !cmd.database.is_empty() { change_database_grant(mut state,cmd,user)? }
+    else if cmd.action == "CREATE DATABASE" {
+        if !catalog.role(state,user).createdb { fail Diagnostic { code: "42501", message: "permission denied to create database" } }
+        fail Diagnostic { code: "0A000" }
+    } else if cmd.action == "REASSIGN OWNED" {
+        for role in cmd.roles {
+            if !catalog.member(state,user,role,"USAGE") {
+                fail Diagnostic { code: "42501", message: "permission denied to reassign objects",
+                    detail: "Only roles with privileges of role \"$role\" may reassign objects owned by it." }
+            }
+        }
+        check_set_role(state,user,cmd.name)?
+        for item in mut state.tables { if cmd.roles.contains(item.owner) { item.owner = cmd.name.clone() } }
+        for item in mut state.schemas { if cmd.roles.contains(item.owner) { item.owner = cmd.name.clone() } }
+    } else if cmd.action == "CREATE SCHEMA" || cmd.action == "ALTER SCHEMA" {
+        check_set_role(state,user,cmd.name)?
+        if !catalog.role(state,user).superuser && !(for g in state.databases { if g.role == user { break true } } else { false }) {
+            fail Diagnostic { code: "42501" }
+        }
+        if cmd.action == "CREATE SCHEMA" {
+            if cmd.schema.starts_with("pg_") { fail Diagnostic { code: "42939" } }
+            if schema_exists(mut e,tx,cmd.schema)? { fail Diagnostic { code: "42P06" } }
+            let key = catalog.schema_key(cmd.schema)?
+            if locked(mut e,tx,key)?.is_some() { fail Diagnostic { code: "23505" } }
+            let bytes: Vec<u8> = []
+            bytes.push_u32_be(allocate_oids(mut e,tx,now,1)?)
+            put(mut e,tx,key,.Some(bytes))?
+            state.schemas.push(.{ name: cmd.schema.clone(), owner: cmd.name.clone() })
+        } else {
+            let index = for i in 0..state.schemas.len() { if state.schemas[i].name == cmd.schema { break i } } else { fail Diagnostic { code: "3F000" } }
+            if !catalog.member(state,user,state.schemas[index].owner,"USAGE") { fail Diagnostic { code: "42501" } }
+            state.schemas[index].owner = cmd.name.clone()
+        }
+    }
     else {
         for role in cmd.roles {
             if role != "public" && !state.roles.contains(role) { fail Diagnostic { code: "42704" } }
@@ -211,14 +536,22 @@ priv fn change_authorization(mut e: transactions.Engine, s: Session, now: u64, c
             if !schema_exists(mut e, tx, cmd.schema)? { fail Diagnostic { code: "3F000" } }
             if user != "postgres" { fail Diagnostic { code: "42501" } }
             change_privileges(mut state, cmd, cmd.schema, user)?
+        } else if (cmd.action == "GRANT" || cmd.action == "REVOKE") && e.get(tx,catalog.sequence_key(name)?)?.is_some() {
+            if !catalog.owns(state,user,name) { fail Diagnostic { code: "42501" } }
+            let privileges = cmd.clone()
+            if cmd.privileges.contains("maintain") { privileges.privileges = ["usage","select","update"] }
+            change_privileges(mut state,privileges,name,user,true)?
         } else {
             let table = read_schema(mut e, tx, name, catalog.table_key(name)?, 0)?
-            if !catalog.owns(state, user, name) { fail Diagnostic { code: "42501" } }
+            if !catalog.owns(state, user, name) {
+                let kind = if table.view.is_empty() { "table" } else { "view" }
+                fail Diagnostic { code: "42501", message: "must be owner of $kind ${cmd.table}" }
+            }
             if cmd.action == "GRANT" || cmd.action == "REVOKE" { change_privileges(mut state, cmd, name, user)? }
             else {
                 if cmd.action == "AT_ChangeOwner" {
                     if !state.roles.contains(cmd.name) { fail Diagnostic { code: "42704" } }
-                    if !catalog.member(state, user, cmd.name, "SET") { fail Diagnostic { code: "42501" } }
+                    check_set_role(state,user,cmd.name)?
                 }
                 let pos = for i in 0..state.tables.len() {
                     if state.tables[i].table == name { break i }

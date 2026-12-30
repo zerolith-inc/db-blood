@@ -18,6 +18,21 @@ priv fn drop_table(mut e: transactions.Engine, tx: u64, table: catalog.Table) ->
 priv fn remove_table(mut e: transactions.Engine, tx: u64, table: catalog.Table)
     fails { catalog.Error, transactions.Error, branches.Error } {
     let name = table.name
+    let table_oid = object_id(mut e, tx, name)?
+    if e.get(tx,catalog.inheritance_key())?.is_some() {
+        let edges = catalog.inheritance(locked(mut e,tx,catalog.inheritance_key())?)?
+        edges.retain { edge => edge.child_oid != table_oid && edge.parent_oid != table_oid }
+        store_inheritance(mut e,tx,edges)?
+    }
+    let sequences = catalog.sequences()
+    for entry in e.scan(tx,sequences.lower,sequences.upper)? {
+        let seq = decode_sequence(entry.value.clone() ?? fail catalog.Error.Corrupt)?
+        if seq.owner_table != 0 && seq.owner_table == table_oid {
+            let label = catalog.sequence_name(entry.key)?
+            remove_sequence(mut e,tx,label)?
+            change_sequence_acl(mut e,tx,label,.None)?
+        }
+    }
     if e.get(tx, catalog.referenced(name)?)?.is_some() { put(mut e, tx, catalog.referenced(name)?, .None)? }
     for item in table_indexes(mut e, tx, table)? { remove_index(mut e, tx, table, item)? }
     if e.get(tx, catalog.authorization_key())?.is_some() {
@@ -31,6 +46,9 @@ priv fn remove_table(mut e: transactions.Engine, tx: u64, table: catalog.Table)
         store_authorization(mut e, tx, state)?
     }
     clear_group(mut e, tx, catalog.heap_group(name)?)?
+    if e.get(tx,catalog.relation_oid(name)?)? is .Some(bytes) {
+        clear_group(mut e,tx,catalog.heap_positions(decode_oid(bytes)?))?
+    }
     put(mut e, tx, catalog.relation_oid(name)?, .None)?
     put(mut e, tx, catalog.table_key(name)?, .None)?
 }
@@ -89,26 +107,26 @@ priv fn owned_sequence_owner(mut e: transactions.Engine, s: Session, now: u64, s
     let range = catalog.tables()
     if space.is_empty() {
         e.use_temporary(tx, true)?
-        e.start_at(tx, now)?
+        let started_temp = if !e.resume_write(tx)? { e.start_at(tx, now)?; true } else { false }
         let found_temp = for entry in e.scan(tx, range.lower, range.upper)? {
             let .Some(bytes) = entry.value else { fail catalog.Error.Corrupt }
             if bytes.is_empty() { continue }
             let table = catalog.decode(bytes)?
             if find_owned_sequence(table, input).is_some() { break table.name.clone() }
         } else { "" }
-        e.end_statement(tx)?
+        if started_temp { e.end_statement(tx)? }
         e.use_temporary(tx, false)?
         if !found_temp.is_empty() { return .Some((found_temp, true)) }
     }
     e.use_temporary(tx, false)?
-    e.start_at(tx, now)?
+    let started = if !e.resume_write(tx)? { e.start_at(tx, now)?; true } else { false }
     let spaces: Vec<str> = if space.is_empty() { search_path(s) } else { [space.clone()] }
     let tables: Vec<catalog.Table> = []
     for entry in e.scan(tx, range.lower, range.upper)? {
         let .Some(bytes) = entry.value else { fail catalog.Error.Corrupt }
         if !bytes.is_empty() { tables.push(catalog.decode(bytes)?) }
     }
-    e.end_statement(tx)?
+    if started { e.end_statement(tx)? }
     for schema in spaces {
         let expected = if schema == "public" { "" } else { schema.clone() }
         for table in tables {
@@ -165,6 +183,7 @@ priv fn lock_drop_targets(mut e: transactions.Engine, s: Session, now: u64, cmd:
                         owned_target = true
                         (owner, local_owner)
                     } else if cmd.missing_ok { continue }
+                    else if cmd.tag == "DROP SEQUENCE" { fail Diagnostic { code: "42P01", message: "sequence \"$input\" does not exist" } }
                     else { fail Diagnostic { code: if index { "42704" } else { "42P01" } } }
                 },
                 _ => ?,
@@ -206,14 +225,26 @@ priv fn lock_drop_targets(mut e: transactions.Engine, s: Session, now: u64, cmd:
             e.start_at(tx, now)?
             if owned_target {
                 let table = read_schema(mut e, tx, name, key, 0)?
-                if find_owned_sequence(table, input).is_none() {
+                let .Some(pos) = find_owned_sequence(table, input) else {
                     e.end_statement(tx)?
                     if cmd.missing_ok { continue }
                     fail Diagnostic { code: "42P01" }
                 }
                 let _ = row_access(mut e, s, table, "owner", false, space.is_empty(), 0)?
+                if !cmd.cascade {
+                    let owner_oid = object_id(mut e, tx, name)?
+                    let seq_oid = serial_oid(owner_oid, attribute_number(table, pos))
+                    let (owner_space, _) = relation_parts(name)
+                    let full_seq_name = relation_name(owner_space, input)
+                    check_sequence_default_dependents(mut e, tx, seq_oid, full_seq_name, input, temporary, cmd.targets.len() > 1, .Some((name.clone(), pos)))?
+                }
             } else if cmd.tag == "DROP SEQUENCE" {
-                if e.get(tx, catalog.sequence_key(name)?)?.is_none() { fail Diagnostic { code: "42809" } }
+                let seq_bytes = e.get(tx, catalog.sequence_key(name)?)? ?? fail Diagnostic { code: "42809" }
+                if !temporary && current_user(s) != login_name(s) && !catalog.owns(catalog.authorization(e.get(tx,catalog.authorization_key())?)?,current_user(s),name) { fail Diagnostic { code: "42501" } }
+                let seq_oid = decode_sequence(seq_bytes)?.oid
+                if !cmd.cascade {
+                    check_sequence_default_dependents(mut e, tx, seq_oid, name, input, temporary, cmd.targets.len() > 1, .None)?
+                }
             } else {
                 let table = read_schema(mut e, tx, name, key, 0)?
                 if (cmd.tag == "DROP VIEW") == table.view.is_empty() { fail Diagnostic { code: "42809" } }
@@ -236,75 +267,262 @@ priv fn lock_drop_targets(mut e: transactions.Engine, s: Session, now: u64, cmd:
 
 priv fn remove_sequence(mut e: transactions.Engine, tx: u64, name: str)
     fails { catalog.Error, transactions.Error, branches.Error } {
-    put(mut e, tx, catalog.sequence_key(name)?, .None)?
-    put(mut e, tx, catalog.table_key(name)?, .None)?
-    put(mut e, tx, catalog.relation_oid(name)?, .None)?
+    if e.get(tx, catalog.sequence_key(name)?)? is .Some(bytes) && (try decode_sequence(bytes)) is .Ok(seq) {
+        let pos_key = if seq.unlogged && !e.temporary_selected(tx)? {
+            catalog.unlogged_sequence_key(seq.oid, seq.generation)
+        } else {
+            catalog.sequence_position_key(seq.oid, seq.generation)
+        }
+        put(mut e, tx, pos_key, .None)?
+    }
+    unlink_sequence_name(mut e, tx, name)?
 }
 
-// A dependent view disappears. A referencing table survives and loses
-// just its FK. Neither blocks RESTRICT if it is itself an explicit target.
-priv fn drop_dependents(mut e: transactions.Engine, s: Session, names: Vec<str>, cascade: bool, target_temporary: bool = false)
+priv fn clear_sequence_default_dependents(mut e: transactions.Engine, s: Session, tx: u64,
+    seq_oid: u32, seq_name: str, target_temporary: bool)
+    fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    let group = catalog.tables()
+    let single = [(seq_oid, seq_name.clone())]
+    if !target_temporary {
+        e.use_temporary(tx, false)?
+        for entry in e.reference_rows(tx, group.lower, group.upper)? {
+            let bytes = entry.value ?? fail catalog.Error.Corrupt
+            if bytes.is_empty() { continue }
+            let preview = catalog.decode(bytes)?
+            if !table_uses_any_sequence(preview, single)? { continue }
+            e.reference_lock(tx, entry.key, .TableAccessExclusive)?
+            let .Some(current) = e.reference_value(tx, entry.key)? else { continue }
+            if current.is_empty() { continue }
+            let table = catalog.decode(current)?
+            if in_use(s, table.name, false) { fail Diagnostic { code: "55006" } }
+            if clear_table_sequence_defaults(mut table, single)? {
+                let _ = reserve_table_definition(mut e, tx, table, .None)?
+                put(mut e, tx, entry.key, .Some(catalog.encode(table)?))?
+            }
+        }
+    }
+    if e.temporary_visible(tx, catalog.temporary_namespace())? {
+        e.use_temporary(tx, true)?
+        for entry in e.scan(tx, group.lower, group.upper)? {
+            let bytes = entry.value ?? { e.use_temporary(tx, target_temporary)?; fail catalog.Error.Corrupt }
+            if bytes.is_empty() { continue }
+            let table = catalog.decode(bytes)?
+            if !table_uses_any_sequence(table, single)? { continue }
+            if in_use(s, table.name, true) { e.use_temporary(tx, target_temporary)?; fail Diagnostic { code: "55006" } }
+            if clear_table_sequence_defaults(mut table, single)? {
+                let _ = reserve_table_definition(mut e, tx, table, .None)?
+                put(mut e, tx, entry.key, .Some(catalog.encode(table)?))?
+            }
+        }
+    }
+    e.use_temporary(tx, target_temporary)?
+}
+
+priv fn slice_contains(items: [str], target: str) -> bool {
+    for item in items { if item == target { return true } }
+    false
+}
+
+priv fn inherits_any_oid(edges: [catalog.Inheritance], child_oid: u32, parent_oids: Set<u32>) -> bool {
+    if child_oid == 0 { return false }
+    for edge in edges {
+        if edge.child_oid == child_oid && parent_oids.contains(edge.parent_oid) { return true }
+    }
+    false
+}
+
+priv fn table_uses_any_sequence(table: catalog.Table, seqs: [(u32, str)]) -> bool fails { Diagnostic } {
+    for (seq_oid, seq_name) in seqs {
+        for pos in 0..table.columns.len() {
+            if default_depends_on_sequence(table.columns[pos].default_expr, seq_oid, seq_name)? { return true }
+        }
+    }
+    false
+}
+
+priv fn clear_table_sequence_defaults(mut table: catalog.Table, seqs: [(u32, str)]) -> bool fails { Diagnostic } {
+    let changed = false
+    for (seq_oid, seq_name) in seqs {
+        for pos in 0..table.columns.len() {
+            if default_depends_on_sequence(table.columns[pos].default_expr, seq_oid, seq_name)? {
+                table.columns[pos].default_expr = ""
+                changed = true
+            }
+        }
+    }
+    changed
+}
+
+priv fn check_sequence_default_dependents(mut e: transactions.Engine, tx: u64,
+    seq_oid: u32, seq_name: str, input: str, temporary: bool, multiple: bool,
+    skip_owner: Option<(str, u64)>)
+    fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    for table in all_tables(mut e, tx)? {
+        for pos in 0..table.columns.len() {
+            if skip_owner is .Some((owner_name, owner_pos)) && table.name == owner_name && pos == owner_pos { continue }
+            if default_depends_on_sequence(table.columns[pos].default_expr, seq_oid, seq_name)? {
+                fail sequence_dependency(table, pos, input, multiple)
+            }
+        }
+    }
+    if !temporary && e.temporary_visible(tx, catalog.temporary_namespace())? {
+        e.use_temporary(tx, true)?
+        for table in all_tables(mut e, tx)? {
+            for pos in 0..table.columns.len() {
+                if default_depends_on_sequence(table.columns[pos].default_expr, seq_oid, seq_name)? {
+                    e.use_temporary(tx, false)?
+                    fail sequence_dependency(table, pos, input, multiple)
+                }
+            }
+        }
+        e.use_temporary(tx, false)?
+    }
+}
+
+priv fn owned_sequences_for_tables(mut e: transactions.Engine, tx: u64, names: [str], oids: Set<u32>) -> Vec<(u32, str)>
+    fails { catalog.Error, transactions.Error, branches.Error } {
+    if oids.is_empty() { return [] }
+    let result: Vec<(u32, str)> = []
+    let range = catalog.sequences()
+    for entry in e.scan(tx, range.lower, range.upper)? {
+        let seq = decode_sequence(entry.value.clone() ?? fail catalog.Error.Corrupt)?
+        if seq.owner_table != 0 && oids.contains(seq.owner_table) {
+            result.push((seq.oid, catalog.sequence_name(entry.key)?))
+        }
+    }
+    for name in names {
+        let .Some(tb) = e.get(tx, catalog.table_key(name)?)? else { continue }
+        if tb.is_empty() { continue }
+        let .Some(ob) = e.get(tx, catalog.relation_oid(name)?)? else { continue }
+        let table_oid = decode_oid(ob)?
+        let table = catalog.decode(tb)?
+        let (space, _) = relation_parts(table.name)
+        for pos in 0..table.columns.len() {
+            let col = table.columns[pos]
+            if col.serial || !col.identity.is_empty() {
+                let seq_oid = serial_oid(table_oid, attribute_number(table, pos))
+                let seq_name = relation_name(space, sequence_label(table, pos))
+                result.push((seq_oid, seq_name))
+            }
+        }
+    }
+    result
+}
+
+// A dependent view or inheritance child disappears. A referencing table
+// survives and loses just its FK or sequence default. Neither blocks
+// RESTRICT if it is itself an explicit target.
+priv fn drop_dependents(mut e: transactions.Engine, s: Session, names: Vec<str>, cascade: bool,
+    target_temporary: bool = false, explicit_local: [str] = [])
     fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
     if names.is_empty() { return }
     let tx = s.tx
     let group = catalog.tables()
+    e.use_temporary(tx, target_temporary)?
+    let parent_oids: Set<u32> = Set.new()
+    for name in names {
+        if e.get(tx, catalog.relation_oid(name)?)? is .Some(ob) {
+            let _ = parent_oids.insert(decode_oid(ob)?)
+        }
+    }
+    let owned_seqs = owned_sequences_for_tables(mut e, tx, names, parent_oids)?
     if !target_temporary {
-        let dropped_views: Vec<str> = []
+        let dropped_children: Vec<str> = []
         e.use_temporary(tx, false)?
+        let perm_edges = catalog.inheritance(e.get(tx, catalog.inheritance_key())?)?
         for entry in e.reference_rows(tx, group.lower, group.upper)? {
             let bytes = entry.value ?? fail catalog.Error.Corrupt
             if bytes.is_empty() { continue }
             let child = catalog.decode(bytes)?
             if names.contains(child.name) { continue }
-            if !view_depends_any(child, names, false) && !(child.reference is .Some(fk) && names.contains(fk.parent)) { continue }
+            let preview_oid = if e.reference_value(tx, catalog.relation_oid(child.name)?)? is .Some(ob) { decode_oid(ob)? } else { 0u32 }
+            if !view_depends_any(child, names, false) &&
+                !inherits_any_oid(perm_edges, preview_oid, parent_oids) &&
+                !(child.reference is .Some(fk) && names.contains(fk.parent)) &&
+                !table_uses_any_sequence(child, owned_seqs)? { continue }
             e.reference_lock(tx, entry.key, .TableAccessExclusive)?
             let .Some(current) = e.reference_value(tx, entry.key)? else { continue }
             if current.is_empty() { continue }
             let table = catalog.decode(current)?
+            let live_oid = if e.reference_value(tx, catalog.relation_oid(table.name)?)? is .Some(ob) { decode_oid(ob)? } else { 0u32 }
+            let live_edges = catalog.inheritance(e.get(tx, catalog.inheritance_key())?)?
             let view = view_depends_any(table, names, false)
-            if !view && !(table.reference is .Some(fk) && names.contains(fk.parent)) { continue }
+            let inh = inherits_any_oid(live_edges, live_oid, parent_oids)
+            let has_fk = table.reference is .Some(fk) && names.contains(fk.parent)
+            let seq_def = table_uses_any_sequence(table, owned_seqs)?
+            if !view && !inh && !has_fk && !seq_def { continue }
             if !cascade { fail Diagnostic { code: "2BP01" } }
             if in_use(s, table.name, false) { fail Diagnostic { code: "55006" } }
             check_pending_references(s, table.name)?
-            if view {
-                dropped_views.push(table.name.clone())
-                remove_table(mut e, tx, table)?
+            if view || inh {
+                dropped_children.push(table.name.clone())
             } else {
-                table.reference = .None
+                if has_fk { table.reference = .None }
+                if clear_table_sequence_defaults(mut table, owned_seqs)? {
+                    let _ = reserve_table_definition(mut e, tx, table, .None)?
+                }
                 put(mut e, tx, entry.key, .Some(catalog.encode(table)?))?
             }
         }
-        if !dropped_views.is_empty() { drop_dependents(mut e, s, dropped_views, cascade, false)? }
+        if !dropped_children.is_empty() {
+            drop_dependents(mut e, s, dropped_children, cascade, false, explicit_local)?
+            e.use_temporary(tx, false)?
+            for cname in dropped_children {
+                if e.get(tx, catalog.table_key(cname)?)? is .Some(cb) && !cb.is_empty() {
+                    remove_table(mut e, tx, catalog.decode(cb)?)?
+                }
+            }
+        }
     }
-    let dropped_temp_views: Vec<str> = []
+    let dropped_temp_children: Vec<str> = []
     e.use_temporary(tx, true)?
+    let temp_edges = catalog.inheritance(e.get(tx, catalog.inheritance_key())?)?
     for entry in e.scan(tx, group.lower, group.upper)? {
         let bytes = entry.value ?? { e.use_temporary(tx, target_temporary)?; fail catalog.Error.Corrupt }
         if bytes.is_empty() { continue }
         let table = catalog.decode(bytes)?
-        if target_temporary && names.contains(table.name) { continue }
-        if !view_depends_any(table, names, target_temporary) { continue }
+        if (target_temporary && names.contains(table.name)) ||
+            (!target_temporary && slice_contains(explicit_local, table.name)) { continue }
+        let temp_oid = if e.get(tx, catalog.relation_oid(table.name)?)? is .Some(ob) { decode_oid(ob)? } else { 0u32 }
+        let view = view_depends_any(table, names, target_temporary)
+        let inh = inherits_any_oid(temp_edges, temp_oid, parent_oids)
+        let seq_def = table_uses_any_sequence(table, owned_seqs)?
+        if !view && !inh && !seq_def { continue }
         if !cascade { e.use_temporary(tx, target_temporary)?; fail Diagnostic { code: "2BP01" } }
         if in_use(s, table.name, true) { e.use_temporary(tx, target_temporary)?; fail Diagnostic { code: "55006" } }
-        put(mut e, tx, catalog.temporary_action(table.name)?, .None)?
-        dropped_temp_views.push(table.name.clone())
-        remove_table(mut e, tx, table)?
+        if view || inh {
+            dropped_temp_children.push(table.name.clone())
+        } else if clear_table_sequence_defaults(mut table, owned_seqs)? {
+            let _ = reserve_table_definition(mut e, tx, table, .None)?
+            put(mut e, tx, entry.key, .Some(catalog.encode(table)?))?
+        }
+    }
+    if !dropped_temp_children.is_empty() {
+        drop_dependents(mut e, s, dropped_temp_children, cascade, true, explicit_local)?
+        e.use_temporary(tx, true)?
+        for tname in dropped_temp_children {
+            if e.get(tx, catalog.table_key(tname)?)? is .Some(tb) && !tb.is_empty() {
+                put(mut e, tx, catalog.temporary_action(tname)?, .None)?
+                remove_table(mut e, tx, catalog.decode(tb)?)?
+            }
+        }
     }
     e.use_temporary(tx, target_temporary)?
-    if !dropped_temp_views.is_empty() { drop_dependents(mut e, s, dropped_temp_views, cascade, true)? }
 }
 
-priv fn remove_drop_tables(mut e: transactions.Engine, s: Session, names: Vec<str>, temporary: bool, cascade: bool)
+priv fn remove_drop_tables(mut e: transactions.Engine, s: Session, names: Vec<str>, temporary: bool, cascade: bool,
+    explicit_local: [str] = [])
     fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
     let tx = s.tx
-    drop_dependents(mut e, s, names, cascade, temporary)?
+    drop_dependents(mut e, s, names, cascade, temporary, explicit_local)?
     e.use_temporary(tx, temporary)?
     for name in names {
         if in_use(s, name, temporary) { fail Diagnostic { code: "55006" } }
         check_pending_references(s, name, temporary)?
         if temporary { put(mut e, tx, catalog.temporary_action(name)?, .None)? }
-        let table = read_schema(mut e, tx, name, catalog.table_key(name)?, 0)?
-        remove_table(mut e, tx, table)?
+        let .Some(bytes) = e.get(tx, catalog.table_key(name)?)? else { continue }
+        if bytes.is_empty() { continue }
+        remove_table(mut e, tx, catalog.decode(bytes)?)?
     }
 }
 
@@ -331,9 +549,16 @@ priv fn drop_objects(mut e: transactions.Engine, s: Session, now: u64, cmd: pars
             if cmd.tag == "DROP INDEX" {
                 for name in names { drop_index(mut e, s, name, temporary, cmd.cascade)? }
             } else if cmd.tag == "DROP SEQUENCE" {
-                for (owner, seq_name) in owned { drop_owned_sequence(mut e, s, owner, seq_name, temporary, cmd.cascade)? }
-                for name in names { remove_sequence(mut e, tx, name)? }
-            } else { remove_drop_tables(mut e, s, names, temporary, cmd.cascade)? }
+                for (owner, seq_name) in owned { drop_owned_sequence(mut e, s, owner, seq_name, temporary, cmd.cascade,cmd.targets.len()>1)? }
+                for name in names {
+                    if cmd.cascade && e.get(tx, catalog.sequence_key(name)?)? is .Some(seq_bytes) {
+                        let seq_oid = decode_sequence(seq_bytes)?.oid
+                        clear_sequence_default_dependents(mut e, s, tx, seq_oid, name, temporary)?
+                    }
+                    remove_sequence(mut e,tx,name)?
+                    change_sequence_acl(mut e,tx,name,.None)?
+                }
+            } else { remove_drop_tables(mut e, s, names, temporary, cmd.cascade, progress.local)? }
         }
     }
     e.end_statement(tx)?
@@ -341,7 +566,7 @@ priv fn drop_objects(mut e: transactions.Engine, s: Session, now: u64, cmd: pars
     .Some(.Command(cmd.tag.clone()))
 }
 
-priv fn drop_owned_sequence(mut e: transactions.Engine, s: Session, owner: str, seq_name: str, temporary: bool, cascade: bool)
+priv fn drop_owned_sequence(mut e: transactions.Engine, s: Session, owner: str, seq_name: str, temporary: bool, cascade: bool, multiple: bool)
     fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
     let tx = s.tx
     if in_use(s, owner, temporary) { fail Diagnostic { code: "55006" } }
@@ -350,10 +575,17 @@ priv fn drop_owned_sequence(mut e: transactions.Engine, s: Session, owner: str, 
     if bytes.is_empty() { fail Diagnostic { code: "42809" } }
     let table = decode_table_schema(owner, bytes)?
     let .Some(pos) = find_owned_sequence(table, seq_name) else { return }
-    if !table.columns[pos].identity.is_empty() || (!cascade && !table.columns[pos].no_default && table.columns[pos].default_expr.is_empty()) {
-        fail Diagnostic { code: "2BP01" }
+    if !table.columns[pos].identity.is_empty() { fail Diagnostic { code: "2BP01" } }
+    if !cascade && !table.columns[pos].no_default && table.columns[pos].default_expr.is_empty() {
+        fail sequence_dependency(table,pos,seq_name,multiple)
     }
     let oid = relation_identity(mut e, tx, owner)?.oid
+    let seq_oid = serial_oid(oid, attribute_number(table, pos))
+    if cascade {
+        let (owner_space, _) = relation_parts(owner)
+        clear_sequence_default_dependents(mut e, s, tx, seq_oid, relation_name(owner_space, seq_name), temporary)?
+        e.use_temporary(tx, temporary)?
+    }
     put(mut e, tx, sequence_key(table, oid, pos), .None)?
     table.columns[pos].serial = false
     table.columns[pos].no_default = false

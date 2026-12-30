@@ -6,6 +6,7 @@ priv struct CatalogIndex { gist: bool = false, hash: bool = false, include: str 
 priv struct CatalogData {
     notify_queue_usage: str = "0",
     lock_rows: Vec<Vec<Option<str>>> = [],
+    pg_sequence_rows: Vec<Vec<Option<str>>> = [],
     runtime: SqlRuntime = .{},
     owned_sequences: Map<str,str> = Map.new(),
     database: str = "main",
@@ -15,6 +16,7 @@ priv struct CatalogData {
     blockers: Map<u32,Vec<u32>> = Map.new(),
     configuration: Map<str,str> = Map.new(),
     startup_settings: Map<str,str> = Map.new(),
+    collations: Map<str,str> = Map.new(),
     domains: Map<str,Domain> = Map.new(),
     describing: bool = false,
     user_name: str = "postgres",
@@ -63,6 +65,15 @@ priv struct CatalogData {
     names: Map<str, str> = Map.new(),
     index_defs: Map<str, CatalogIndex> = Map.new(),
     constraint_defs: Map<str, str> = Map.new(),
+    operators: Vec<SqlOperator> = [],
+    proc_loaded: bool = false,
+    proc_by_name: Map<str, Vec<(str, str)>> = Map.new(),
+    proc_by_oid: Map<str, (str, str)> = Map.new(),
+    view_queries: Map<str, std.json.Value> = Map.new(),
+    comments: Map<str, str> = Map.new(),
+    sequence_states: Map<str, Sequence> = Map.new(),
+    sequence_dependencies: Vec<Vec<Option<str>>> = [],
+    sequence_owners: Map<(u32,u16),str> = Map.new(),
 }
 
 priv fn pg_bool(value: bool) -> str { if value { "t" } else { "f" } }
@@ -112,9 +123,9 @@ priv fn identifier(name: str) -> str {
     "\"${escaped}\""
 }
 
-priv fn add_class(mut data: CatalogData, oid: str, name: str, index: bool, indexed: bool, namespace_id: str, space: str, temporary: bool, checks: u64 = 0, enabled: bool = false, forced: bool = false, hash: bool = false, gist: bool = false) {
+priv fn add_class(mut data: CatalogData, oid: str, name: str, index: bool, indexed: bool, namespace_id: str, space: str, temporary: bool, checks: u64 = 0, enabled: bool = false, forced: bool = false, hash: bool = false, gist: bool = false, sequence: bool = false) {
     let row_type = "0"
-    if !index && space != "pg_catalog" {
+    if !index && !sequence && space != "pg_catalog" {
         // Type OIDs have a separate namespace. Give each relation a stable
         // pair (array, composite), independent of name and scan order.
         let relation = std.num.parse_u64(oid) ?? 0
@@ -221,6 +232,8 @@ priv fn catalog_snapshot(mut e: transactions.Engine, tx: u64, database: str, pat
     fails { transactions.Error, branches.Error, catalog.Error } {
     let include_attributes = need.attributes || need.classes || need.columns
     let data = CatalogData { include_attributes, path: path.clone(), database: database.clone(), authorization: catalog.authorization(e.get(tx, catalog.authorization_key())?)? }
+    load_user_collations(mut e, tx, mut data)?
+    if need.operators { data.operators = operator_defs(mut e,tx)? }
     if need.names { add_system_relations(mut data)? }
     let schemas = catalog.schemas()
     data.namespace_ids.insert("public", "2200")
@@ -244,19 +257,13 @@ priv fn catalog_snapshot(mut e: transactions.Engine, tx: u64, database: str, pat
 
 priv fn append_relations(mut data: CatalogData, mut e: transactions.Engine, tx: u64, temp: Option<str>, need: CatalogNeeds)
     fails { transactions.Error, branches.Error, catalog.Error } {
-    if temp.is_none() && need.sequences {
-        let sequences = catalog.sequences()
-        for entry in e.scan(tx, sequences.lower, sequences.upper)? {
-            let .Some(bytes) = entry.value else { fail catalog.Error.Corrupt }
-            let (space, name) = relation_parts(catalog.sequence_name(entry.key)?)
-            let seq = decode_sequence(bytes)?
-            data.sequences.push([.Some(space), .Some(name), if seq.called { .Some("${seq.last}") } else { .None }])
-        }
+    if need.sequences || need.classes || need.names || need.defaults || need.columns {
+        collect_catalog_sequences(mut data, mut e, tx, temp)?
     }
     // pg_class counts attributes. information_schema.columns also needs
     // their physical order and deparsed defaults.
     let attrs = need.attributes || need.classes || need.columns
-    let classes = attrs || need.names || need.types
+    let classes = attrs || need.names || need.types || need.defaults
     let range = catalog.tables()
     for entry in e.scan(tx, range.lower, range.upper)? {
         let .Some(bytes) = entry.value else { fail catalog.Error.Corrupt }
@@ -284,6 +291,7 @@ priv fn append_relations(mut data: CatalogData, mut e: transactions.Engine, tx: 
                 if attrs { system_attributes(mut data, id) }
                 if (attrs || need.names) && needs_toast(table) { add_toast(mut data,oid.to_u64()) }
             } else {
+                if need.tables && table.view.starts_with(QUERY_VIEW) { data.view_queries.insert(id.clone(),view_query(table)?.0.clone()) }
                 let pos = data.classes.len()-1
                 data.classes[pos][4] = .Some("0")
                 data.classes[pos][9] = .Some("v")
@@ -307,16 +315,11 @@ priv fn append_relations(mut data: CatalogData, mut e: transactions.Engine, tx: 
             let col = table.columns[pos]
             let number = attribute_number(table, pos)
             if attrs { add_attribute(mut data, id, col, number, col.required) }
-            if need.sequences && (col.serial || !col.identity.is_empty()) {
-                let sequence = sequence_label(table, pos)
-                let last: Option<str> = .None
-                if e.get(tx, sequence_key(table,oid,pos))? is .Some(bytes) {
-                    if bytes.len() != 8 { fail catalog.Error.Corrupt }
-                    last = .Some("${std.bytes.load_u64_be(bytes, 0)}")
-                }
-                let prefix = if temp.is_some() { "pg_temp" } else { identifier(schema) }
-                data.owned_sequences.insert("$id:${col.name}", "$prefix.${identifier(sequence)}")
-                data.sequences.push([.Some(schema.clone()), .Some(sequence), last])
+            if need.sequences && data.sequence_owners.get_cloned((oid,number.to_u16())) is .Some(sequence) {
+                data.owned_sequences.insert("$id:${col.name}",sequence.clone())
+            }
+            if (need.sequences || need.classes || need.names || need.defaults || need.columns) && (col.serial || !col.identity.is_empty()) {
+                collect_serial_sequence(mut data, mut e, tx, temp, schema, id, oid, table, pos)?
             }
             if need.defaults || need.columns {
                 if col.serial && !col.no_default && col.default_expr.is_empty() {
@@ -329,7 +332,10 @@ priv fn append_relations(mut data: CatalogData, mut e: transactions.Engine, tx: 
                 let generated: Option<str> = .None
                 if !col.default_expr.is_empty() || !col.generated.is_empty() {
                     let raw = if col.generated.is_empty() { col.default_expr } else { col.generated }
-                    if (try bind_expression(table, raw)) is .Ok(expr) && (try deparse_value(table, expr)) is .Ok(text) {
+                    if col.generated.is_empty() && deparse_nextval_default(data, raw) is .Some(seq_text) {
+                        data.defaults.push([.Some(id.clone()), .Some("$number"), .Some(seq_text.clone())])
+                        default_value = .Some(seq_text)
+                    } else if (try bind_expression(table, raw)) is .Ok(expr) && (try deparse_value(table, expr)) is .Ok(text) {
                         if expr.op is .Literal && expr.value is .Some(constant) && (expr.field.oid == 705 || custom_type(expr.field.oid)) {
                             if custom_field(col) && expr.field.oid == 705 { text = default_text(field_oid(col), constant) ?? text }
                             else if custom_type(expr.field.oid) { text = default_text(expr.field.oid, constant) ?? text }
@@ -454,6 +460,55 @@ priv fn append_relations(mut data: CatalogData, mut e: transactions.Engine, tx: 
     }
 }
 
+priv fn apply_authid_access(data: CatalogData, mut output: CatalogRows) fails { Diagnostic } {
+    if catalog.role(data.authorization, data.user_name).superuser { return }
+    let granted_cols: Set<str> = Set.new()
+    for grant in data.authorization.system_grants {
+        if grant.relation != "pg_authid" || !catalog.member(data.authorization, data.user_name, grant.role, "USAGE") {
+            continue
+        }
+        if grant.column.is_empty() { return }
+        let _ = granted_cols.insert(grant.column.clone())
+    }
+    if granted_cols.is_empty() {
+        fail Diagnostic { code: "42501", message: "permission denied for table pg_authid" }
+    }
+    for pos in 0..output.columns.len() {
+        if !granted_cols.contains(output.columns[pos].field.name) {
+            output.columns[pos].denied_relation = "pg_authid"
+            for row in mut output.rows {
+                if pos < row.len() { row[pos] = .None }
+            }
+        }
+    }
+}
+
+priv fn role_rows(state: catalog.Authorization) -> Vec<Vec<Option<str>>> {
+    let rows: Vec<Vec<Option<str>>> = []
+    for (name, oid) in bootstrap_roles() {
+        if name == "postgres" { continue }
+        rows.push([.Some(oid.clone()), .Some(name.clone()), .Some("f"), .Some("t"), .Some("f"),
+            .Some("f"), .Some("f"), .Some("f"), .Some("f"), .Some("-1"), .None, .None])
+    }
+    for role in state.attributes {
+        rows.push([.Some("${role.oid}"), .Some(role.name.clone()), .Some(pg_bool(role.superuser)),
+            .Some(pg_bool(role.inherit)), .Some(pg_bool(role.createrole)), .Some(pg_bool(role.createdb)),
+            .Some(pg_bool(role.login)), .Some(pg_bool(role.replication)), .Some(pg_bool(role.bypassrls)),
+            .Some("${role.limit}"), role.password.clone(), role.until.clone()])
+    }
+    rows
+}
+
+priv fn initial_privileges() -> Vec<Vec<Option<str>>> {
+    let output: Vec<Vec<Option<str>>> = []
+    for raw in bootstrap_initial_privileges() {
+        let row: Vec<Option<str>> = []
+        for value in raw.split("\t") { row.push(.Some(value.clone())) }
+        output.push(move row)
+    }
+    output
+}
+
 priv fn catalog_rows(data: CatalogData, name: str) -> Vec<Vec<Option<str>>> {
     match name {
         // The current catalog accepts one column per index.
@@ -506,6 +561,7 @@ priv fn catalog_rows(data: CatalogData, name: str) -> Vec<Vec<Option<str>>> {
             rows
         },
         "columns" => information_rows(data),
+        "sequences" => information_sequences_rows(data),
         "tables" => {
             let input = data.info_tables
             let rows: Vec<Vec<Option<str>>> = []
@@ -515,9 +571,14 @@ priv fn catalog_rows(data: CatalogData, name: str) -> Vec<Vec<Option<str>>> {
             }
             rows
         },
+        "pg_operator" => operator_rows(data),
+        "pg_authid" => role_rows(data.authorization),
+        "pg_init_privs" => initial_privileges(),
         "pg_locks" => data.lock_rows.clone(),
         "pg_prepared_statements" => data.prepared.clone(),
+        "pg_depend" => data.sequence_dependencies.clone(),
         "pg_sequences" => data.sequences.clone(),
+        "pg_sequence" => data.pg_sequence_rows.clone(),
         "pg_attrdef" => data.defaults.clone(),
         "pg_class" => relation_rows(data),
         "pg_attribute" => attribute_rows(data),

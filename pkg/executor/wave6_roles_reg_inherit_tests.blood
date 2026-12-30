@@ -1,0 +1,248 @@
+namespace executor
+
+@tag("native")
+test "a waiting aggregate uses the inheritance edges at child discovery" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let writer = Session.new(0)
+        let reader = Session.new(0)
+        let setup = "CREATE TABLE root(a int); CREATE TABLE leaf(a int); ALTER TABLE leaf INHERIT root; INSERT INTO root VALUES(2); INSERT INTO leaf VALUES(5)"
+        assert writer.query(mut e,1,setup)?.results.len() == 5
+        assert writer.query(mut e,2,"BEGIN; ALTER TABLE leaf NO INHERIT root")?.results == [.Command("BEGIN"), .Command("ALTER TABLE")]
+        assert reader.query(mut e,3,"SELECT sum(a) FROM root")?.waiting
+        assert writer.query(mut e,4,"COMMIT")?.results == [.Command("COMMIT")]
+        let .Rows { rows, .. } = reader.resume(mut e,5)?.results[0] else { fail NotFound {} }
+        assert rows == [[.Some("7")]]
+        let .Rows { rows: fresh, .. } = reader.query(mut e,6,"SELECT sum(a) FROM root")?.results[0] else { fail NotFound {} }
+        assert fresh == [[.Some("2")]]
+    }
+}
+
+@tag("native")
+test "an inherited update appends its tuple version and truncate skips foreign temporary children" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let a = Session.new(0)
+        let b = Session.new(0)
+        assert a.query(mut e,1,"CREATE TABLE root(a int)")?.results == [.Command("CREATE TABLE")]
+        let setup = "CREATE TEMP TABLE leaf () INHERITS (root); INSERT INTO leaf VALUES(5),(8)"
+        assert a.query(mut e,2,setup)?.results == [.Command("CREATE TABLE"),.Command("INSERT 0 2")]
+        assert b.query(mut e,2,setup)?.results == [.Command("CREATE TABLE"),.Command("INSERT 0 2")]
+        assert a.query(mut e,3,"UPDATE root SET a=15 WHERE a=5")?.results == [.Command("UPDATE 1")]
+        let .Rows { rows, .. } = a.query(mut e,4,"SELECT a FROM root")?.results[0] else { fail NotFound {} }
+        assert rows == [[.Some("8")],[.Some("15")]]
+        assert b.query(mut e,5,"BEGIN; LOCK leaf IN ACCESS EXCLUSIVE MODE")?.results[1] is .Command(_)
+        assert a.query(mut e,6,"TRUNCATE root")?.results == [.Command("TRUNCATE TABLE")]
+        let .Rows { rows: other, .. } = b.query(mut e,7,"SELECT a FROM root")?.results[0] else { fail NotFound {} }
+        assert other == [[.Some("5")],[.Some("8")]]
+    }
+}
+
+@tag("native")
+test "role rename clears an MD5 verifier and pg_authid requires read permission" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let sql = "SET password_encryption='md5'; CREATE USER starter NOINHERIT CONNECTION LIMIT 4 PASSWORD 'example'; ALTER ROLE starter RENAME TO editor"
+        assert s.query(mut e,1,sql)?.results.len() == 3
+        let .Rows { rows, .. } = s.query(mut e,2,"SELECT rolcanlogin, rolinherit, rolconnlimit, rolpassword FROM pg_authid WHERE rolname='editor'")?.results[0] else { fail NotFound {} }
+        assert rows == [[.Some("t"),.Some("f"),.Some("4"),.None]]
+        assert s.query(mut e,3,"SET ROLE editor; SELECT rolpassword FROM pg_authid")?.results[1] ==
+            .Failure(.{ code: "42501", message: "permission denied for table pg_authid" })
+    }
+}
+
+@tag("native")
+test "dropping a linked operator clears both reciprocal references" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let sql = "CREATE OPERATOR <# (procedure=int8lt,leftarg=bigint,rightarg=bigint); CREATE OPERATOR #> (procedure=int8gt,leftarg=bigint,rightarg=bigint,commutator= <#,negator= <#)"
+        assert s.query(mut e,1,sql)?.results == [.Command("CREATE OPERATOR"),.Command("CREATE OPERATOR")]
+        let query = "SELECT oprcom=0, oprnegate=0 FROM pg_operator WHERE oprname='<#'"
+        let .Rows { rows, .. } = s.query(mut e,2,query)?.results[0] else { fail NotFound {} }
+        assert rows == [[.Some("f"),.Some("f")]]
+        assert s.query(mut e,3,"DROP OPERATOR #>(bigint,bigint)")?.results == [.Command("DROP OPERATOR")]
+        let .Rows { rows: cleared, .. } = s.query(mut e,4,query)?.results[0] else { fail NotFound {} }
+        assert cleared == [[.Some("t"),.Some("t")]]
+    }
+}
+
+@tag("native")
+test "regprocedure resolution and missing input use the same catalog as formatting" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let sql = "SELECT 'abs(int4)'::regprocedure, to_regproc('no_such_fn'), pg_input_is_valid('no_such_fn','regproc'), regexp_replace('a2b3','([a-z])(\\d)','\\2\\1','g')"
+        let .Rows { rows, .. } = s.query(mut e,1,sql)?.results[0] else { fail NotFound {} }
+        assert rows == [[.Some("abs(integer)"),.None,.Some("f"),.Some("2a3b")]]
+    }
+}
+
+@tag("native")
+test "TRUNCATE on an inheritance root clears permanent and temporary grandchildren" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("inh_tree")?
+        let e = open_engine("inh_tree", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let setup = "CREATE TABLE root(a int); CREATE TABLE child() INHERITS (root); CREATE TABLE leaf() INHERITS (child); CREATE TEMP TABLE temp_leaf() INHERITS (child); INSERT INTO root VALUES(1); INSERT INTO child VALUES(2); INSERT INTO leaf VALUES(3); INSERT INTO temp_leaf VALUES(4)"
+        assert s.query(mut e, 1, setup)?.results.len() == 8
+        assert s.query(mut e, 2, "SELECT a FROM root LIMIT 1")?.results[0] is .Rows { rows: first, .. } && first == [[.Some("1")]]
+        assert s.query(mut e, 3, "TRUNCATE root")?.results == [.Command("TRUNCATE TABLE")]
+        assert s.query(mut e, 4, "SELECT count(*) FROM root")?.results[0] is .Rows { rows: empty_all, .. } && empty_all == [[.Some("0")]]
+        assert s.query(mut e, 5, "SELECT count(*) FROM leaf")?.results[0] is .Rows { rows: empty_leaf, .. } && empty_leaf == [[.Some("0")]]
+        assert s.query(mut e, 6, "SELECT count(*) FROM temp_leaf")?.results[0] is .Rows { rows: empty_temp, .. } && empty_temp == [[.Some("0")]]
+    }
+}
+
+@tag("native")
+test "CREATE OPERATOR rejects conflicting reciprocal commutator and negator links" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("op_conflict")?
+        let e = open_engine("op_conflict", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let setup = "CREATE OPERATOR <# (procedure=int8lt,leftarg=bigint,rightarg=bigint); CREATE OPERATOR #> (procedure=int8gt,leftarg=bigint,rightarg=bigint,commutator= <#,negator= <#)"
+        assert s.query(mut e, 1, setup)?.results == [.Command("CREATE OPERATOR"), .Command("CREATE OPERATOR")]
+        let bad_com = s.query(mut e, 2, "CREATE OPERATOR <## (procedure=int8gt,leftarg=bigint,rightarg=bigint,commutator= <#)")?
+        assert bad_com.results == [.Failure(.{ code: "42P13", message: "commutator operator <# is already the commutator of operator #>" })]
+        let bad_neg = s.query(mut e, 3, "CREATE OPERATOR ~## (procedure=int8gt,leftarg=bigint,rightarg=bigint,negator= <#)")?
+        assert bad_neg.results == [.Failure(.{ code: "42P13", message: "negator operator <# is already the negator of operator #>" })]
+        let intact = "SELECT c.oprname, n.oprname FROM pg_operator o JOIN pg_operator c ON c.oid = o.oprcom JOIN pg_operator n ON n.oid = o.oprnegate WHERE o.oprname = '<#'"
+        assert s.query(mut e, 4, intact)?.results[0] is .Rows { rows, .. } && rows == [[.Some("#>"), .Some("#>")]]
+    }
+}
+
+@tag("native")
+test "DROP TABLE enforces RESTRICT and CASCADE across permanent and temporary inheritance children" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("drop_inh")?
+        let e = open_engine("drop_inh", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let setup = "CREATE TABLE p(a int); CREATE TABLE c() INHERITS (p); CREATE TABLE g() INHERITS (c); CREATE TEMP TABLE tc() INHERITS (c)"
+        assert s.query(mut e, 1, setup)?.results.len() == 4
+        assert s.query(mut e, 2, "DROP TABLE p")?.results[0] is .Failure(f1) && f1.code == "2BP01"
+        assert s.query(mut e, 3, "DROP TABLE c")?.results[0] is .Failure(f2) && f2.code == "2BP01"
+        assert s.query(mut e, 4, "DROP TABLE p CASCADE")?.results == [.Command("DROP TABLE")]
+        assert s.query(mut e, 5, "SELECT to_regclass('p'), to_regclass('c'), to_regclass('g'), to_regclass('tc')")?.results[0] is .Rows { rows: gone, .. } &&
+            gone == [[.None, .None, .None, .None]]
+        assert s.query(mut e, 6, "CREATE TABLE p2(a int); CREATE TEMP TABLE tc2() INHERITS (p2)")?.results.len() == 2
+        assert s.query(mut e, 7, "DROP TABLE p2")?.results[0] is .Failure(f3) && f3.code == "2BP01"
+        assert s.query(mut e, 8, "DROP TABLE p2, tc2")?.results == [.Command("DROP TABLE")]
+    }
+}
+
+@tag("native")
+test "column-level GRANT SELECT on pg_authid exposes granted columns while denying ungranted columns" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("authid_col")?
+        let e = open_engine("authid_col", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let setup = "SET password_encryption='md5'; CREATE ROLE auth_reader PASSWORD 'secret'; GRANT SELECT (rolname, rolcanlogin) ON pg_authid TO auth_reader; SET ROLE auth_reader"
+        assert s.query(mut e, 1, setup)?.results.len() == 4
+        assert s.query(mut e, 2, "SELECT rolname, rolcanlogin FROM pg_authid WHERE rolname = 'auth_reader'")?.results[0] is .Rows { rows: ok_rows, .. } &&
+            ok_rows == [[.Some("auth_reader"), .Some("f")]]
+        assert s.query(mut e, 3, "SELECT count(*) > 0 FROM pg_authid")?.results[0] is .Rows { rows: cnt, .. } &&
+            cnt == [[.Some("t")]]
+        assert s.query(mut e, 4, "SELECT rolpassword FROM pg_authid")?.results ==
+            [.Failure(.{ code: "42501", message: "permission denied for table pg_authid" })]
+        assert s.query(mut e, 5, "SELECT * FROM pg_authid")?.results ==
+            [.Failure(.{ code: "42501", message: "permission denied for table pg_authid" })]
+        assert s.query(mut e, 6, "SELECT rolname FROM pg_authid WHERE rolpassword IS NULL")?.results ==
+            [.Failure(.{ code: "42501", message: "permission denied for table pg_authid" })]
+        let revoked = s.query(mut e, 7, "RESET ROLE; REVOKE SELECT ON pg_authid FROM auth_reader; SET ROLE auth_reader; SELECT rolname FROM pg_authid")?
+        assert revoked.results[3] is .Failure(rev_err) && rev_err.code == "42501"
+    }
+}
+
+@tag("native")
+test "inheritance parents include child rows in extremum and ordered LIMIT queries and fall back from pin_read" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("inh_push")?
+        let e = open_engine("inh_push", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        assert s.query(mut e, 1, "CREATE TABLE p(a int PRIMARY KEY); CREATE TABLE c() INHERITS (p); INSERT INTO p VALUES (10); INSERT INTO c VALUES (1)")?.results.len() == 4
+        assert s.query(mut e, 2, "SELECT min(a) FROM p")?.results[0] is .Rows { rows: r1, .. } &&
+            r1 == [[.Some("1")]]
+        assert s.query(mut e, 3, "SELECT a + 0 FROM p ORDER BY a + 0 LIMIT 1")?.results[0] is .Rows { rows: r2, .. } &&
+            r2 == [[.Some("1")]]
+        assert s.query(mut e, 4, "SELECT a FROM p ORDER BY a LIMIT 1")?.results[0] is .Rows { rows: r3, .. } &&
+            r3 == [[.Some("1")]]
+        let r = Session.new(0)
+        let _ = r.plan_read("SELECT sum(a) FROM p") ?? fail NotFound {}
+        let pinned = r.pin_read(mut e)?
+        let ineligible = match move pinned {
+            .Ineligible => true,
+            .Blocked => false,
+            .Ready { image, .. } => {
+                branches.release_read_image(move image)
+                r.disconnect(mut e)?
+                false
+            },
+        }
+        assert ineligible
+    }
+}
+
+@tag("native")
+test "TRUNCATE and DROP TABLE on a temporary shadow preserve temporary children of the shadowed permanent parent" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("shadow_inh")?
+        let e = open_engine("shadow_inh", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        assert s.query(mut e, 1, "CREATE TABLE p(v int); INSERT INTO p VALUES (1); CREATE TEMP TABLE c() INHERITS (p); INSERT INTO c VALUES (2); CREATE TEMP TABLE p(v int); INSERT INTO p VALUES (99)")?.results.len() == 6
+        assert s.query(mut e, 2, "TRUNCATE p")?.results == [.Command("TRUNCATE TABLE")]
+        assert s.query(mut e, 3, "SELECT v FROM p")?.results[0] is .Rows { rows: empty_shadow, .. } && empty_shadow.is_empty()
+        assert s.query(mut e, 4, "SELECT v FROM c")?.results[0] is .Rows { rows: child_kept, .. } && child_kept == [[.Some("2")]]
+        assert s.query(mut e, 5, "DROP TABLE p CASCADE")?.results == [.Command("DROP TABLE")]
+        assert s.query(mut e, 6, "SELECT v FROM p ORDER BY v")?.results[0] is .Rows { rows: perm_and_child, .. } &&
+            perm_and_child == [[.Some("1")], [.Some("2")]]
+    }
+}
+
+@tag("native")
+test "inherited RLS DML remaps reordered child column slots and locking SELECT locks child rows" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("inh_rls_lock")?
+        let e = open_engine("inh_rls_lock", .Create)?
+        defer transactions.Engine.close(move e)
+        let s1 = Session.new(0)
+        let s2 = Session.new(0)
+        assert s1.query(mut e, 1, "CREATE ROLE rls_actor; CREATE TABLE p(a int, b int); CREATE TABLE c(b int, extra text, a int); ALTER TABLE c INHERIT p; ALTER TABLE p ENABLE ROW LEVEL SECURITY; ALTER TABLE p FORCE ROW LEVEL SECURITY; CREATE POLICY p_pol ON p FOR ALL TO rls_actor USING (a = 1) WITH CHECK (a = 1); GRANT SELECT, UPDATE, DELETE ON p TO rls_actor; INSERT INTO p VALUES (1, 5); INSERT INTO c(b, extra, a) VALUES (1, 'unauth', 2), (9, 'auth', 1); CREATE TABLE j(id int, tag text); INSERT INTO j VALUES (2, 'hit')")?.results.len() == 12
+        assert s1.query(mut e, 2, "SET ROLE rls_actor; UPDATE p SET b = 20")?.results ==
+            [.Command("SET"), .Command("UPDATE 2")]
+        let denied = s1.query(mut e, 3, "UPDATE p SET a = 2 WHERE b = 20")?
+        assert denied.results[0] is .Failure(chk_err) && chk_err.code == "42501"
+        assert s1.query(mut e, 4, "DELETE FROM p; RESET ROLE")?.results ==
+            [.Command("DELETE 2"), .Command("RESET")]
+        assert s1.query(mut e, 5, "SELECT b, extra, a FROM c")?.results[0] is .Rows { rows: kept, .. } &&
+            kept == [[.Some("1"), .Some("unauth"), .Some("2")]]
+        let locked = s1.query(mut e, 6, "BEGIN; SELECT a, b FROM p ORDER BY a FOR UPDATE")?
+        assert locked.results[1] is .Rows { rows: lrows, .. } && lrows == [[.Some("2"), .Some("1")]]
+        let nowait = s2.query(mut e, 7, "SELECT a, b FROM p ORDER BY a FOR UPDATE NOWAIT")?
+        assert nowait.results[0] is .Failure(nw_err) && nw_err.code == "55P03"
+        let join_nw = s2.query(mut e, 8, "SELECT p.a, j.tag FROM p JOIN j ON p.a = j.id FOR UPDATE NOWAIT")?
+        assert join_nw.results[0] is .Failure(jnw_err) && jnw_err.code == "55P03"
+        assert s2.query(mut e, 9, "SELECT a, b FROM p ORDER BY a FOR UPDATE SKIP LOCKED")?.results[0] is .Rows { rows: skipped, .. } &&
+            skipped.is_empty()
+        assert s1.query(mut e, 10, "ROLLBACK")?.results == [.Command("ROLLBACK")]
+        assert s1.query(mut e, 11, "CREATE SCHEMA sp_inh; CREATE TABLE public.sp_p(v int); CREATE TABLE sp_inh.sp_p(v int); CREATE TABLE public.sp_c(v int); SET search_path = sp_inh, public; ALTER TABLE public.sp_c INHERIT sp_p; INSERT INTO public.sp_c VALUES (77); TRUNCATE public.sp_p")?.results.len() == 8
+        assert s1.query(mut e, 12, "SELECT v FROM sp_p")?.results[0] is .Rows { rows: sp_rows, .. } &&
+            sp_rows == [[.Some("77")]]
+    }
+}

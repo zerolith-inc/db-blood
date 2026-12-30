@@ -36,35 +36,53 @@ def reserve_port():
 
 
 @contextmanager
-def start_zerolith(executable, data_dir, creds_dir):
+def start_zerolith(executable, data_dir, creds_dir, dbname="regression"):
     data_dir = Path(data_dir)
+    state_dir = data_dir.with_suffix(".state")
+    sock_dir = Path(tempfile.mkdtemp(dir="/tmp", prefix="zdb-adm."))
     env = {k: v for k, v in server_env().items() if not k.startswith("ZEROLITH_")}
     env["ZEROLITH_ADMIN_FILE"] = str(Path(creds_dir) / "operator")
+    env["ZEROLITH_ADMIN_SOCKET"] = str(sock_dir / "op.sock")
+    env["ZEROLITH_STATE_DIR"] = str(state_dir)
+    proc = None
     err_path = data_dir.with_suffix(".stderr.log")
-    for attempt in range(2):
-        port = reserve_port()
-        dsn = (f"host={HOST} port={port} user=postgres dbname=main passfile={Path(creds_dir) / 'pgpass'} "
-               "sslmode=disable gssencmode=disable client_encoding=UTF8 connect_timeout=3")
-        with err_path.open("wb") as err_out:
-            proc = subprocess.Popen([*CAPPED_PREFIX, *command(str(executable), str(data_dir), port)],
-                                    env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err_out)
-        try:
-            conn = wait_postgres(proc, dsn, timeout=15.0, interval=0.03)
-        except TimeoutError as exc:
-            stop_zerolith(proc)
-            raise TimeoutError("Zerolith DB startup timed out") from exc
-        if conn is not None:
-            conn.close()
-            break
-        err_text = official.decode_display(err_path.read_bytes()) if err_path.is_file() else ""
-        if attempt == 0 and ("Address already in use" in err_text or "EADDRINUSE" in err_text):
-            shutil.rmtree(data_dir, ignore_errors=True)
-            continue
-        raise RuntimeError(f"Zerolith DB exited during startup with {proc.returncode}: {err_text.strip()}")
     try:
+        for attempt in range(2):
+            state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            port = reserve_port()
+            boot_dsn = (f"host={HOST} port={port} user=postgres dbname=main passfile={Path(creds_dir) / 'pgpass'} "
+                        "sslmode=disable gssencmode=disable client_encoding=UTF8 connect_timeout=3")
+            dsn = (f"host={HOST} port={port} user=postgres dbname={dbname} passfile={Path(creds_dir) / 'pgpass'} "
+                   "sslmode=disable gssencmode=disable client_encoding=UTF8 connect_timeout=3")
+            with err_path.open("wb") as err_out:
+                proc = subprocess.Popen([*CAPPED_PREFIX, *command(str(executable), str(data_dir), port)],
+                                        env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err_out)
+            try:
+                conn = wait_postgres(proc, boot_dsn, timeout=15.0, interval=0.03)
+            except TimeoutError as exc:
+                stop_zerolith(proc)
+                raise TimeoutError("Zerolith DB startup timed out") from exc
+            if conn is not None:
+                conn.close()
+                if dbname != "main":
+                    subprocess.run(
+                        [str(executable), "branch", "create", dbname, "--from", "main", "--json"],
+                        env=env, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=10,
+                    )
+                break
+            err_text = official.decode_display(err_path.read_bytes()) if err_path.is_file() else ""
+            if attempt == 0 and ("Address already in use" in err_text or "EADDRINUSE" in err_text):
+                shutil.rmtree(data_dir, ignore_errors=True)
+                shutil.rmtree(state_dir, ignore_errors=True)
+                (sock_dir / "op.sock").unlink(missing_ok=True)
+                continue
+            raise RuntimeError(f"Zerolith DB exited during startup with {proc.returncode}: {err_text.strip()}")
+
         yield proc, port, dsn
     finally:
-        stop_zerolith(proc)
+        if proc is not None:
+            stop_zerolith(proc)
+        shutil.rmtree(sock_dir, ignore_errors=True)
 
 
 def build_strict_crash_record(out_dir, stdout_text, returncode, exit_code, manifest_names, label):
@@ -403,7 +421,7 @@ def evaluate(executable=None, *, calibrate=False, workers=None, suite_timeout=No
         directory = root / f"iso_shard_{i}"
         directory.mkdir()
         for idx, entry in enumerate(shard, 1):
-            with start_zerolith(resolved_exe, directory / f"db_{idx}", creds) as (proc, _, dsn):
+            with start_zerolith(resolved_exe, directory / f"db_{idx}", creds, dbname="isolation_regression") as (proc, _, dsn):
                 result = execute(entry, dsn)
                 verdict = finish(entry, result)
                 code = stop_zerolith(proc)
@@ -431,8 +449,9 @@ def evaluate(executable=None, *, calibrate=False, workers=None, suite_timeout=No
                     if not suites:
                         probe(kind, {})
                         continue
-                    with start_zerolith(resolved_exe, root / f"strict_{kind}_db", creds) as (proc, port, _):
-                        probe(kind, dict(host=HOST, port=port, user="postgres", dbname="main",
+                    dbname = "regression" if kind == "regress" else "isolation_regression"
+                    with start_zerolith(resolved_exe, root / f"strict_{kind}_db", creds, dbname=dbname) as (proc, port, _):
+                        probe(kind, dict(host=HOST, port=port, user="postgres", dbname=dbname,
                                          pgpass=creds / "pgpass"), proc)
                 env["PGPASSFILE"] = str(creds / "pgpass")
                 setup = (regress_dir / "sql/test_setup.sql").read_bytes()

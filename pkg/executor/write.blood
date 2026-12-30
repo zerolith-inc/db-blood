@@ -154,9 +154,18 @@ priv fn row_default(mut e: transactions.Engine, tx: u64, now: u64, table: catalo
         let key = sequence_key(table,oid,pos)
         let n = e.next_serial(tx,now,catalog.relation_oid(table.name)?,key,locator,serial_limit(field),recheck)?
             ?? fail Diagnostic { code: "2200H" }
+        let seq_oid = serial_oid(oid, attribute_number(table, pos))
+        let is_temp = e.temporary_selected(tx)?
+        e.remember_sequence_oid(tx, seq_oid, table.name, is_temp)?
+        e.record_sequence_value(tx, seq_oid, is_temp, n, .Nextval)?
         return if field.kind == .Bigint { .Bigint(n) } else { .Int4(n.to_i32()) }
     }
     if field.default_expr.is_empty() { return .Null }
+    if (try nextval_default(field.default_expr)) is .Ok((name, bound)) {
+        let slot = locator.saturating_mul(2048).saturating_add(pos + 1)
+        let n = sequence_default_value(mut e, tx, now, name, bound, params.role, params.search_path, oid, slot, recheck)?
+        return assign_cell(field,20,.Some("$n"),params.time_zone,0)?
+    }
     let runtime = params.runtime.clone()
     runtime.locator = locator
     runtime.column = pos+1
@@ -188,6 +197,7 @@ priv fn resolve_values(table: catalog.Table, targets: [(str, i32)], rows: Vec<Ve
     }
     let batch: Vec<InsertRow> = []
     let range_error = false
+    let bigint_overflow = false
     for row in rows {
         let row_index = batch.len()
         // Transform references and constants before checking row width.
@@ -237,13 +247,14 @@ priv fn resolve_values(table: catalog.Table, targets: [(str, i32)], rows: Vec<Ve
                     row_rt.locator = row_index + 1
                     row_rt.column = pos + 1
                     let result = evaluate_column(empty,[],expr,params.time_zone,row_rt,params.date_style,params.interval_style)?
-                    values[pos] = assign_cell(field,expr.field.oid,result,params.time_zone,offset,params.date_style,params.interval_style)?
+                    values[pos] = assign_cell(field,expr.field.oid,result,params.time_zone,offset,params.date_style,params.interval_style,params.runtime.started_us)?
                 }
             } else if row[i] is .CurrentUser || custom_field(field) || custom_operand(row[i], params) {
                 values[pos] = assign_operand(field, row[i], mut params, offset)?
             } else if row[i] is .Parameter(n) {
                 values[pos] = resolve_parameter(mut params, n, kind, offset, 0)?
             } else if numeric_overflow(kind, row[i]) {
+                if !range_error { bigint_overflow = kind == .Bigint }
                 range_error = true
             } else { values[pos] = convert(kind, row[i], offset)? }
             if kind is .Varchar(_) { values[pos] = bounded(kind, values[pos])? }
@@ -253,6 +264,7 @@ priv fn resolve_values(table: catalog.Table, targets: [(str, i32)], rows: Vec<Ve
         params.inferred_in_row = []
         batch.push(.{ values: move values, generate, deferred_exprs: move deferred_exprs })
     }
+    if bigint_overflow && fold && !planning { fail Diagnostic { code: "22003", message: "bigint out of range" } }
     if range_error { return .None }
     .Some(batch)
 }
@@ -409,7 +421,7 @@ priv fn insert_rows(mut e: transactions.Engine, s: Session, tx: u64, now: u64, t
         }
         generate_stored(table, mut values, mut bound)?
         if !permits_row(access, values, "insert", true)? { fail Diagnostic { code: "42501" } }
-        check_write_row(table,values,mut bound,describe)?
+        check_write_row(table,values,mut bound,describe || (params.role == "postgres" && (for field in table.columns { if field.serial { break true } } else { false })))?
         let record = Record { id, values: move values }
         if arbiter is .Some(target) {
             if conflict_row(mut e, tx, table, indexes, target, record, mut bound)? is .Some(heap) {
@@ -626,6 +638,29 @@ priv fn modify(mut e: transactions.Engine, s: Session, tx: u64, now: u64, table:
     assignment: Option<parser.Comparison>, extra: [(str, parser.Literal, i32, i32)], returning: [parser.ResultTarget], at: parser.Locations, origins: bool,
     mut params: Parameters, mut fetch: Fetch, mut command_started: bool, mut refs: References) -> Output
     needs { Pglz, std.sys.Fs, commit.Events, std.sys.Clock } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error, commit.Error, std.sys.IoError } {
+    let children = descendants(mut e,tx,table,.TableRowExclusive,mut params.decoded)?
+    if !children.is_empty() && (!returning.is_empty() || joined.is_some() || at.returning_exprs.is_some()) {
+        fail Diagnostic { code: "0A000" }
+    }
+    let affected = 0u64
+    let output = modify_relation(mut e,s,tx,now,table,temporary,access,joined,plan,predicate,excluded,
+        assignment,extra,returning,at,origins,mut params,mut fetch,mut command_started,mut refs,mut affected,!children.is_empty())?
+    if children.is_empty() { return output }
+    for child in children {
+        e.use_temporary(tx,child.temporary)?
+        let indexes = table_indexes(mut e,tx,child.table)?
+        let child_access = remap_row_access(access, child.slots)
+        let _ = modify_relation(mut e,s,tx,now,child.table,child.temporary,child_access,.None,.{ writes: indexes },predicate,excluded,
+            assignment,extra,returning,at,origins,mut params,mut fetch,mut command_started,mut refs,mut affected,true)?
+        e.use_temporary(tx,false)?
+    }
+    .Command(if assignment.is_some() { "UPDATE $affected" } else { "DELETE $affected" })
+}
+
+priv fn modify_relation(mut e: transactions.Engine, s: Session, tx: u64, now: u64, table: catalog.Table, temporary: bool, access: RowAccess, joined: Option<WriteJoin>, plan: Plan, predicate: Option<parser.Comparison>, excluded: bool,
+    assignment: Option<parser.Comparison>, extra: [(str, parser.Literal, i32, i32)], returning: [parser.ResultTarget], at: parser.Locations, origins: bool,
+    mut params: Parameters, mut fetch: Fetch, mut command_started: bool, mut refs: References, mut affected: u64, inherited: bool) -> Output
+    needs { Pglz, std.sys.Fs, commit.Events, std.sys.Clock } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error, commit.Error, std.sys.IoError } {
     let filter = stored_filter(table, predicate, at, mut params)?
     let list = return_list(table,at,false,params.time_zone)?
     let action = if assignment.is_some() { "update" } else { "delete" }
@@ -664,6 +699,7 @@ priv fn modify(mut e: transactions.Engine, s: Session, tx: u64, now: u64, table:
         ((set.value is .Expression(raw) && raw.contains("\"SubLink\"")) ||
          (for (_, cell, _, _) in extra { if cell is .Expression(raw) && raw.contains("\"SubLink\"") { break true } } else { false }))
     let subqueries_evaluated = false
+    let updated: Vec<u64> = []
     for candidate in candidates {
         check_time(e.deadline())?
         if !at.condition.is_empty() {
@@ -745,6 +781,7 @@ priv fn modify(mut e: transactions.Engine, s: Session, tx: u64, now: u64, table:
             untrack_deferred_row(table, plan.writes, old, temporary, mut refs, mut bound)?
             move old
         } else {
+            if inherited { updated.push(old.id) }
             replace_row(mut e, tx, table, plan.writes, object, old, changes, mut refs, mut bound, access)?
         }
         if previous is .Some(before) {
@@ -762,6 +799,17 @@ priv fn modify(mut e: transactions.Engine, s: Session, tx: u64, now: u64, table:
         } else { buffer_returning(mut data, move returned, projection.sources)? }
         count += 1
     }
+    if !updated.is_empty() {
+        let marker = catalog.heap_positions(object.oid).lower
+        if e.get(tx,marker)?.is_none() { put(mut e,tx,marker,.Some([]))? }
+        let start = e.reserve_range(tx,catalog.counter(object.oid),updated.len(),true)? ?? fail Diagnostic { code: "54000" }
+        for i in 0..updated.len() {
+            let bytes: Vec<u8> = []
+            bytes.push_u64_be(start+i+1)
+            put(mut e,tx,catalog.heap_position(object.oid,updated[i]),.Some(move bytes))?
+        }
+    }
+    affected += count
     // Parent actions must also follow the last row's unique checks.
     parent_actions(mut e, tx, now, table, parent_keys, params, mut refs)?
     if list is .Some(output) {

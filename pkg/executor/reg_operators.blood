@@ -1,0 +1,639 @@
+namespace executor
+
+// Store both OID links with the definition. Link edits and removal use the
+// same branch transaction so no snapshot can see a dangling reference.
+@derive(std.Json)
+priv struct SqlOperator {
+    schema: str = "public", name: str = "", id: str = "0", namespace_id: str = "2200",
+    left: str = "0", right: str = "0", procedure: str = "0", result: str = "0",
+    commutator: str = "0", negator: str = "0",
+}
+
+priv fn operator_label(op: SqlOperator) -> str { "${op.schema}.${op.name}(${op.left},${op.right})" }
+
+priv fn operator_defs(mut e: transactions.Engine, tx: u64) -> Vec<SqlOperator>
+    fails { transactions.Error, branches.Error, catalog.Error } {
+    let defs: Vec<SqlOperator> = []
+    let range = catalog.operators()
+    for entry in e.scan(tx,range.lower,range.upper)? {
+        let .Some(bytes) = entry.value else { fail catalog.Error.Corrupt }
+        let raw = std.text.from_utf8(bytes) ?? fail catalog.Error.Corrupt
+        let op = std.json.decode<SqlOperator>(raw) ?? fail catalog.Error.Corrupt
+        if catalog.operator_key(operator_label(op))? != entry.key { fail catalog.Error.Corrupt }
+        defs.push(move op)
+    }
+    defs
+}
+
+priv fn operator_rows(data: CatalogData) -> Vec<Vec<Option<str>>> {
+    let rows: Vec<Vec<Option<str>>> = []
+    for raw in bootstrap_operator_rows() {
+        let row: Vec<Option<str>> = []
+        for part in raw.split("\t") { row.push(.Some(part.clone())) }
+        row.push(.Some("(0,${rows.len()+1})"))
+        rows.push(move row)
+    }
+    for op in data.operators {
+        rows.push([.Some(op.id.clone()),.Some(op.name.clone()),.Some(op.namespace_id.clone()),.Some("10"),
+            .Some(if op.left == "0" { "l" } else { "b" }),.Some("f"),.Some("f"),.Some(op.left.clone()),
+            .Some(op.right.clone()),.Some(op.result.clone()),.Some(op.commutator.clone()),.Some(op.negator.clone()),
+            .Some(op.procedure.clone()),.Some("0"),.Some("0"),.Some("(0,${rows.len()+1})")])
+    }
+    rows
+}
+
+priv fn operator_arg(arg: std.json.Value) -> str fails { NotFound } {
+    let ty = arg.get("TypeName")?
+    let kind = catalog_name(ty.get("names")?)?
+    type_identity(catalog_types(),kind)? ?? fail NotFound {}
+}
+
+priv fn parse_operator(node: std.json.Value, create: bool) -> SqlOperator fails { NotFound, Diagnostic } {
+    let op = SqlOperator {}
+    if create {
+        let (schema,name) = domain_name(node.get("defnames")?)?
+        if !schema.is_empty() { op.schema = schema }
+        op.name = name
+        let options = node.get("definition")?
+        let proc = ""
+        for i in 0..options.len() {
+            let opt = options.at(i)?.get("DefElem")?
+            let arg = opt.get("arg")?
+            match attribute(opt,"defname")? {
+                "leftarg" => op.left = operator_arg(arg)?,
+                "rightarg" => op.right = operator_arg(arg)?,
+                "function" | "procedure" => proc = catalog_name(arg.get("TypeName")?.get("names")?)?,
+                "commutator" => op.commutator = catalog_name(arg.get("List")?.get("items")?)?,
+                "negator" => op.negator = catalog_name(arg.get("List")?.get("items")?)?,
+                _ => fail NotFound {},
+            }
+        }
+        let args = if op.left == "0" { op.right.clone() } else { "${op.left} ${op.right}" }
+        for raw in bootstrap_procedure_signatures() {
+            let parts = raw.split("\t")
+            if parts[1] == proc && parts[2] == args { op.procedure = parts[0].clone(); op.result = parts[3].clone(); break }
+        }
+        if op.procedure == "0" { fail Diagnostic { code: "42883" } }
+    } else {
+        let objects = node.get("objects")?
+        if objects.len() != 1 { fail NotFound {} }
+        let obj = objects.at(0)?.get("ObjectWithArgs")?
+        let (schema,name) = domain_name(obj.get("objname")?)?
+        if !schema.is_empty() { op.schema = schema }
+        op.name = name
+        let args = obj.get("objargs")?
+        if args.len() != 2 { fail NotFound {} }
+        if (try args.at(0)?.get("TypeName")) is .Ok(_) { op.left = operator_arg(args.at(0)?)? }
+        op.right = operator_arg(args.at(1)?)?
+    }
+    op
+}
+
+priv fn save_operator(mut e: transactions.Engine, tx: u64, op: SqlOperator)
+    fails { catalog.Error, transactions.Error, branches.Error } {
+    put(mut e,tx,catalog.operator_key(operator_label(op))?,.Some(std.bytes.of_str(std.json.encode(op))))?
+}
+
+priv fn change_operator(mut e: transactions.Engine, s: Session, now: u64, create: bool, node: std.json.Value)
+    -> Option<Output> needs { std.sys.Fs, commit.Events }
+    fails { Diagnostic, transactions.Error, branches.Error, catalog.Error, commit.Error, std.sys.IoError } {
+    if current_user(s) != "postgres" || limited(e,s)? { fail Diagnostic { code: "42501" } }
+    let op = parse_operator(node,create)? catch { NotFound {} => fail Diagnostic { code: "0A000" }, _ => ? }
+    let tx = s.tx
+    e.use_temporary(tx,false)?
+    if !e.resume_write(tx)? {
+        if !hold_schemas(mut e,tx,[op.schema.clone()])? { return .None }
+        e.start_at(tx,now)?
+    }
+    if op.schema != "public" {
+        let .Some(bytes) = e.get(tx,catalog.schema_key(op.schema)?)? else { fail Diagnostic { code: "3F000" } }
+        op.namespace_id = "${std.bytes.load_u32_be(bytes,0)}"
+    }
+    let key = catalog.operator_key(operator_label(op))?
+    let old = locked(mut e,tx,key)?
+    let others = operator_defs(mut e,tx)?
+    if create {
+        if old.is_some() { fail Diagnostic { code: "42723" } }
+        op.id = "${allocate_oids(mut e,tx,now,1)?}"
+        for commute in [true,false] {
+            let link = if commute { op.commutator.clone() } else { op.negator.clone() }
+            if link == "0" { continue }
+            let left = if commute { op.right.clone() } else { op.left.clone() }
+            let right = if commute { op.left.clone() } else { op.right.clone() }
+            let id = "0"
+            if link == op.name && left == op.left && right == op.right {
+                if !commute { fail Diagnostic { code: "42P13" } }
+                id = op.id.clone()
+            } else {
+                for i in 0..others.len() {
+                    if others[i].name != link || others[i].schema != op.schema || others[i].left != left || others[i].right != right { continue }
+                    let existing = if commute { others[i].commutator.clone() } else { others[i].negator.clone() }
+                    if existing != "0" && existing != op.id {
+                        let holder = if existing == others[i].id { others[i].name.clone() } else {
+                            for h in others { if h.id == existing { break h.name.clone() } } else { existing.clone() }
+                        }
+                        let kind = if commute { "commutator" } else { "negator" }
+                        fail Diagnostic { code: "42P13", message: "$kind operator ${others[i].name} is already the $kind of operator $holder" }
+                    }
+                    if commute { others[i].commutator = op.id.clone() } else { others[i].negator = op.id.clone() }
+                    save_operator(mut e, tx, others[i])?
+                    id = others[i].id.clone()
+                    break
+                }
+            }
+            if id == "0" { fail Diagnostic { code: "42883" } }
+            if commute { op.commutator = id } else { op.negator = id }
+        }
+        save_operator(mut e,tx,op)?
+    } else if old.is_some() {
+        let id = for peer in others { if operator_label(peer) == operator_label(op) { break peer.id.clone() } } else { fail catalog.Error.Corrupt }
+        for peer in mut others {
+            if peer.id == id || (peer.commutator != id && peer.negator != id) { continue }
+            if peer.commutator == id { peer.commutator = "0" }
+            if peer.negator == id { peer.negator = "0" }
+            save_operator(mut e,tx,peer)?
+        }
+        put(mut e,tx,key,.None)?
+    } else if (try node.get("missing_ok")) is .Err(_) { fail Diagnostic { code: "42883" } }
+    e.end_statement(tx)?
+    .Some(.Command(if create { "CREATE OPERATOR" } else { "DROP OPERATOR" }))
+}
+
+priv fn populate_procedure_index(mut data: CatalogData) {
+    if data.proc_loaded { return }
+    for row in bootstrap_procedure_signatures() {
+        let proc = row.split("\t")
+        if proc.len() < 3 { continue }
+        data.proc_by_name.push_entry(proc[1].clone(), (proc[0].clone(), proc[2].clone()))
+        data.proc_by_oid.insert(proc[0].clone(), (proc[1].clone(), proc[2].clone()))
+    }
+    data.proc_loaded = true
+}
+
+priv fn reg_oid(kind: str) -> u64 {
+    match kind {
+        "regproc" => 24, "regprocedure" => 2202, "regoper" => 2203, "regoperator" => 2204,
+        "regclass" => 2205, "regtype" => 2206, "regconfig" => 3734, "regdictionary" => 3769,
+        "regnamespace" => 4089, "regrole" => 4096, "regcollation" => 4191, _ => 0,
+    }
+}
+
+priv fn reg_type_cast(source: u64, raw: str, oid: u64, position: i32) -> str fails { Diagnostic } {
+    if !catalog_oid_alias(oid) { fail Diagnostic { code: "42846", position } }
+    let number: Option<u32> = try std.num.parse_u32(raw)
+    if text_operand(source) && number.is_none() {
+        return reg_resolve(.{ types: catalog_types() },oid,raw,position)?
+    }
+    catalog_value(source,.Some(raw.clone()),26,position)? catch {
+        NotFound {} => fail Diagnostic { code: "0A000",position }, _ => ?,
+    } ?? fail Diagnostic { code: "XX000" }
+}
+
+priv fn bind_reg_cast(kind: str, ty: std.json.Value, move arg: Scalar, position: i32)
+    -> Option<Scalar> fails { NotFound } {
+    let oid = reg_oid(kind)
+    if oid == 0 { return .None }
+    parser.value_fields(ty,["names","typemod","location"])?
+    let pos = if arg.position > 0 { arg.position } else { position }
+    let name = if arg.field.name == "?column?" { kind.clone() } else { arg.field.name.clone() }
+    .Some(.{ field: .{ name,oid }, op: .Convert, args: [move arg], position: pos })
+}
+
+priv fn bind_reg_call(data: CatalogData, columns: [CatalogColumn], call: std.json.Value, name: str)
+    -> Option<Scalar> fails { NotFound, Diagnostic } {
+    if name == "regexp_replace" {
+        let n = call.get("args")?.len()
+        if n != 3 && n != 4 { fail NotFound {} }
+        let nodes = catalog_arguments(call,name,n)?
+        let result = Scalar { field: .{ name: name.clone(), oid: 25 }, op: .Call(name.clone()) }
+        for i in 0..n { result.args.push(catalog_coerce(catalog_expr(data,columns,nodes.at(i)?)?,25)?) }
+        return .Some(move result)
+    }
+    let soft = name.starts_with("to_reg")
+    let oid = reg_oid(if soft { name[3..].clone() } else { name.clone() })
+    if name == "to_regtypemod" { oid = 23 }
+    if name == "shobj_description" { oid = 25 }
+    if oid == 0 { return .None }
+    let nodes = catalog_arguments(call,name,if name == "shobj_description" { 2 } else { 1 })?
+    let arg = catalog_expr(data,columns,nodes.at(0)?)?
+    let result = Scalar { field: .{ name: name.clone(),oid }, op: .Call(name.clone()), position: arg.position, args: [move arg] }
+    if nodes.len() == 2 { result.args.push(catalog_expr(data,columns,nodes.at(1)?)?) }
+    .Some(move result)
+}
+
+priv fn eval_reg_convert(data: CatalogData, source: u64, oid: u64, raw: str, position: i32)
+    -> Option<Option<str>> fails { NotFound, Diagnostic } {
+    if oid == 25 && catalog_oid_alias(source) { return .Some(.Some(format_reg_output(data,source,raw) ?? raw.clone())) }
+    if !catalog_oid_alias(oid) { return .None }
+    if !text_operand(source) { return .Some(catalog_value(source,.Some(raw.clone()),26,position)?) }
+    if data.describing { return .Some(.None) }
+    .Some(.Some(reg_resolve(data,oid,raw,position)?))
+}
+
+priv fn eval_reg_call(mut _changes: ScalarEffects, data: CatalogData, _columns: [CatalogColumn], _row: [Option<str>],
+    expr: Scalar, name: str, inputs: [Option<str>]) -> Option<Option<str>> fails { Diagnostic } {
+    if name == "regexp_replace" {
+        for cell in inputs { if cell.is_none() { return .Some(.None) } }
+        return .Some(.Some(regexp_replace(inputs)?))
+    }
+    if inputs.is_empty() { return .None }
+    let .Some(raw) = inputs[0] else { return .None }
+    if name == "format_type" && raw == "1560" && inputs[1] == .Some("-1") { return .Some(.Some("\"bit\"")) }
+    if name == "shobj_description" {
+        if inputs[1] == .Some("pg_authid") {
+            for role in data.authorization.attributes { if "${role.oid}" == raw { return .Some(role.comment.clone()) } }
+        }
+        return .Some(.None)
+    }
+    if name == "to_regtypemod" {
+        let .Ok(ty) = try input_type(data,raw) else { return .Some(.None) }
+        let n = if (ty.oid == 1042 || ty.oid == 1043) && ty.modifier >= 0 { ty.modifier+4 } else { ty.modifier }
+        return .Some(.Some("$n"))
+    }
+    if !catalog_oid_alias(expr.field.oid) { return .None }
+    if name.starts_with("to_reg") { return .Some(try reg_resolve(data,expr.field.oid,raw,0)) }
+    if reg_oid(name) == 0 { return .None }
+    .Some(.Some(reg_resolve(data,expr.field.oid,raw,expr.position)?))
+}
+
+priv fn reg_identifier(text: str, position: i32) -> str fails { Diagnostic } {
+    regclass_part(text) ?? fail Diagnostic { code: "42602", message: "invalid name syntax", position }
+}
+
+priv fn reg_type_input(data: CatalogData, raw: str, position: i32) -> str fails { Diagnostic } {
+    let names = raw.split(".")
+    if names.len() > 3 { fail Diagnostic { code: "42601", message: "improper qualified name (too many dotted names): $raw" } }
+    if names.len() == 3 && names[0] != data.database {
+        fail Diagnostic { code: "0A000", message: "cross-database references are not implemented: $raw" }
+    }
+    if names.len() > 1 && names[0] != "pg_catalog" {
+        let space = reg_identifier(names[names.len()-2],position)?
+        if !data.namespace_ids.contains(space) { fail Diagnostic { code: "3F000", message: "schema \"$space\" does not exist", position } }
+    }
+    let .Ok(ty) = try input_type(data,raw) else {
+        let base = raw.split("(")[0].clone()
+        if std.text.ascii_lower_str(base) == "numeric" && raw.split(",").len() > 2 {
+            fail Diagnostic { code: "22023", message: "invalid NUMERIC type modifier" }
+        }
+        let words = base.split(" ")
+        if words.len() > 1 && !base.starts_with("\"") {
+            fail Diagnostic { code: "42601", message: "syntax error at or near \"${words[1]}\"",
+                position: words[0].len().to_i32()+2, context: "invalid type name \"$raw\"" }
+        }
+        fail Diagnostic { code: "42704", message: "type \"$raw\" does not exist", position }
+    }
+    if ty.array { return "${catalog.array_type(ty.oid)}" }
+    "${ty.oid}"
+}
+
+priv fn reg_signature(data: CatalogData, raw: str, oid: u64, position: i32) -> str fails { Diagnostic } {
+    let operator = oid == 2203 || oid == 2204
+    let signature = oid == 2202 || oid == 2204
+    let base = raw.clone()
+    let types: Vec<str> = []
+    if signature {
+        let left = for i in 0..raw.len() { if raw.byte(i) == '(' { break i } } else {
+            fail Diagnostic { code: "22P02", message: "expected a left parenthesis", position }
+        }
+        if !raw.ends_with(")") { fail Diagnostic { code: "22P02", message: "expected a right parenthesis", position } }
+        base = raw[..left].clone()
+        let args = raw[left+1..raw.len()-1].trim()
+        if !args.is_empty() {
+            for arg in args.split(",") {
+                if operator && std.text.ascii_lower_str(arg.trim()) == "none" { types.push("0") }
+                else { types.push(reg_type_input(data,arg.trim(),position)?) }
+            }
+        }
+        if operator && types.len() != 2 { fail Diagnostic { code: "22P02",message: "missing argument",position } }
+    }
+    let parts = base.split(".")
+    let schema = if parts.len() > 1 { reg_identifier(parts[0],position)? } else { "" }
+    let last = parts[parts.len()-1].trim()
+    let name = if operator { last.clone() } else { reg_identifier(last,position)? }
+    let matches: Vec<str> = []
+    if operator {
+        if schema.is_empty() || schema == "pg_catalog" {
+            for row in bootstrap_operator_rows() {
+                let op = row.split("\t")
+                if op[1] == name && (!signature || (op[7] == types[0] && op[8] == types[1])) { matches.push(op[0].clone()) }
+            }
+        }
+        for op in data.operators {
+            if op.name != name || (if schema.is_empty() { !data.path.contains(op.schema) } else { schema != op.schema }) { continue }
+            if !signature || (op.left == types[0] && op.right == types[1]) { matches.push(op.id.clone()) }
+        }
+        if matches.is_empty() { fail Diagnostic { code: "42883", message: "operator does not exist: $raw",position } }
+        if matches.len() > 1 { fail Diagnostic { code: "42725", message: "more than one operator named $raw",position } }
+    } else {
+        if schema.is_empty() || schema == "pg_catalog" {
+            let args = std.text.join(types," ")
+            if data.proc_loaded {
+                if data.proc_by_name.get_view(name) is .Some(entries) {
+                    for (proc_oid, proc_args) in entries {
+                        if !signature || proc_args == args { matches.push(proc_oid.clone()) }
+                    }
+                }
+            } else {
+                for row in bootstrap_procedure_signatures() {
+                    let proc = row.split("\t")
+                    if proc[1] == name && (!signature || proc[2] == args) { matches.push(proc[0].clone()) }
+                }
+            }
+        }
+        if matches.is_empty() { fail Diagnostic { code: "42883", message: "function \"$raw\" does not exist",position } }
+        if matches.len() > 1 { fail Diagnostic { code: "42725", message: "more than one function named \"$raw\"",position } }
+    }
+    matches[0].clone()
+}
+
+priv fn reg_resolve(data: CatalogData, oid: u64, text: str, position: i32) -> str fails { Diagnostic } {
+    let raw = text.trim()
+    let operator = oid == 2203 || oid == 2204
+    if raw == (if operator { "0" } else { "-" }) { return "0" }
+    let number: Option<u32> = try std.num.parse_u32(raw)
+    if number is .Some(id) { return "$id" }
+    if operator || oid == 24 || oid == 2202 { return reg_signature(data,raw,oid,position)? }
+    if oid == 2206 { return reg_type_input(data,raw,position)? }
+    if oid == 4096 || oid == 4089 {
+        let name = reg_identifier(raw,position)?
+        if oid == 4096 {
+            if builtin_role(name) is .Some(id) { return id }
+            for role in data.authorization.attributes { if role.name == name { return "${role.oid}" } }
+            fail Diagnostic { code: "42704", message: "role \"$name\" does not exist",position }
+        }
+        for ns in data.namespaces { if ns[1] == .Some(name.clone()) && ns[0] is .Some(id) { return id.clone() } }
+        fail Diagnostic { code: "3F000",message: "schema \"$name\" does not exist",position }
+    }
+    let parts = raw.split(".")
+    let schema = if parts.len() > 1 { reg_identifier(parts[0],position)? } else { "" }
+    let name = reg_identifier(parts[parts.len()-1],position)?
+    if oid == 2205 {
+        let label = identifier(name)
+        let result: Option<str> = if !schema.is_empty() {
+            data.qualified.get_cloned("${identifier(schema)}.$label")
+        } else {
+            let by_path: Option<str> = for sp in data.path {
+                if data.qualified.get_cloned("${identifier(sp)}.$label") is .Some(found) { break Option.Some(found) }
+            } else { Option.None }
+            if data.visible.get_cloned(label) is .Some(vis) &&
+                data.qualified.get_cloned("public.$label") != .Some(vis.clone()) &&
+                data.qualified.get_cloned("pg_catalog.$label") != .Some(vis.clone()) { .Some(vis) }
+            else if by_path.is_some() { by_path }
+            else { data.visible.get_cloned(label) }
+        }
+        if result is .Some(id) { return id }
+        if schema.is_empty() || schema == "pg_catalog" {
+            if (try catalog_fields(name)) is .Ok(fields) && fields[0].table_oid != 0 { return "${fields[0].table_oid}" }
+        }
+        fail Diagnostic { code: "42P01", message: "relation \"$raw\" does not exist", position }
+    }
+    if schema.is_empty() || schema == "pg_catalog" {
+        for (kind,id,label) in bootstrap_reg_names() { if kind == oid && label == name { return id.clone() } }
+    }
+    let kind = match oid { 3734 => "text search configuration", 3769 => "text search dictionary", _ => "collation" }
+    let encoding = if oid == 4191 { " for encoding \"UTF8\"" } else { "" }
+    fail Diagnostic { code: "42704", message: "$kind \"$raw\"$encoding does not exist",position }
+}
+
+priv fn display_operator(data: CatalogData, oid: u64, name: str, left: str, right: str) -> str {
+    if oid == 2203 { return name.clone() }
+    let a = type_display(data.types,left) ?? "NONE"
+    let b = type_display(data.types,right) ?? "NONE"
+    "$name($a,$b)"
+}
+
+priv fn format_proc_signature(types: [CatalogType], oid: u64, raw_name: str, raw_args: str) -> str {
+    let name = identifier(raw_name)
+    if oid == 24 { return name }
+    let args: Vec<str> = []
+    if !raw_args.is_empty() {
+        for arg in raw_args.split(" ") { args.push(type_display(types, arg) ?? arg.clone()) }
+    }
+    "$name(${std.text.join(args, ",")})"
+}
+
+priv fn format_reg_output(data: CatalogData, oid: u64, id: str) -> Option<str> {
+    if !catalog_oid_alias(oid) { return .None }
+    if id == "0" { return .Some(if oid == 2203 || oid == 2204 { "0" } else { "-" }) }
+    if oid == 24 || oid == 2202 {
+        if oid == 24 && bootstrap_procedure(id) is .Some(known) { return .Some(known) }
+        if data.proc_loaded {
+            if data.proc_by_oid.get_cloned(id) is .Some((raw_name, raw_args)) {
+                return .Some(format_proc_signature(data.types, oid, raw_name, raw_args))
+            }
+            return .None
+        }
+        for row in bootstrap_procedure_signatures() {
+            if !row.starts_with("$id\t") { continue }
+            let parts = row.split("\t")
+            return .Some(format_proc_signature(data.types, oid, parts[1], parts[2]))
+        }
+    }
+    if oid == 2203 || oid == 2204 {
+        for row in bootstrap_operator_rows() {
+            if !row.starts_with("$id\t") { continue }
+            let parts = row.split("\t")
+            return .Some(display_operator(data,oid,parts[1],parts[7],parts[8]))
+        }
+        for op in data.operators {
+            if op.id == id {
+                let name = if data.path.contains(op.schema) { op.name.clone() } else { "${identifier(op.schema)}.${op.name}" }
+                return .Some(display_operator(data,oid,name,op.left,op.right))
+            }
+        }
+    }
+    if oid == 2206 { return .Some(type_display(data.types,id) ?? id.clone()) }
+    if oid == 2205 {
+        if data.names.get_cloned(id) is .Some(name) { return .Some(name) }
+        for row in bootstrap_relations() { if row.starts_with("$id ") { return .Some(row.split(" ")[1].clone()) } }
+    }
+    if oid == 4089 {
+        for ns in data.namespaces {
+            if ns[0] == .Some(id.clone()) && ns[1] is .Some(name) { return .Some(identifier(name)) }
+        }
+    }
+    if oid == 4096 {
+        for (name,value) in bootstrap_roles() { if value == id { return .Some(identifier(name)) } }
+        for role in data.authorization.attributes { if "${role.oid}" == id { return .Some(identifier(role.name)) } }
+    }
+    for (kind,value,label) in bootstrap_reg_names() { if kind == oid && value == id { return .Some(identifier(label)) } }
+    .None
+}
+
+priv fn reg_input_issue(data: CatalogData, text: str, ty: InputType) -> Option<Option<InputIssue>> fails { Diagnostic } {
+    let .Err(error) = try reg_resolve(data,ty.oid,text,0) else { return .Some(.None) }
+    if ty.oid == 2206 && error.code != "42704" && error.code != "3F000" { fail error }
+    .Some(.Some(.{ code: error.code, message: error.message }))
+}
+
+// Bounded ARE subset for text replacement. Compile character classes once,
+// and retain capture offsets in explicit work items instead of recursing.
+priv struct RegexAtom {
+    literal: str = "", bytes: Vec<bool> = [], marker: u64 = 0,
+    anchor: u8 = 0, repeat: bool = false, optional: bool = false,
+}
+
+priv fn regex_class(pattern: str, mut pos: u64, insensitive: bool) -> Vec<bool> fails { Diagnostic } {
+    let negated = pos < pattern.len() && pattern.byte(pos) == '^'
+    if negated { pos += 1 }
+    let start = pos
+    let mask = Vec.filled(256,negated)
+    while pos < pattern.len() {
+        let first = pattern.byte(pos)
+        pos += 1
+        if first == ']' && pos > start+1 { return mask }
+        let last = first
+        if pos+1 < pattern.len() && pattern.byte(pos) == '-' && pattern.byte(pos+1) != ']' {
+            last = pattern.byte(pos+1)
+            pos += 2
+        }
+        if first > last || last > 127 { fail Diagnostic { code: "2201B", message: "invalid regular expression: invalid character range" } }
+        for i in first.to_u64()..last.to_u64()+1 {
+            mask[i] = !negated
+            if insensitive && (i | 32) >= 97 && (i | 32) <= 122 { mask[i ^ 32] = !negated }
+        }
+    }
+    fail Diagnostic { code: "2201B", message: "invalid regular expression: brackets [] not balanced" }
+}
+
+priv fn regex_atoms(pattern: str, quoted: bool, insensitive: bool) -> Vec<RegexAtom> fails { Diagnostic } {
+    let atoms: Vec<RegexAtom> = []
+    let groups: Vec<u64> = []
+    let captures = 0u64
+    let pos = 0u64
+    while pos < pattern.len() {
+        if atoms.len() >= 2048 { fail Diagnostic { code: "54000" } }
+        let start = pos
+        let ch = pattern.byte(pos)
+        pos = next_character(pattern,pos)
+        let atom = RegexAtom {}
+        if quoted { atom.literal = pattern[start..pos].clone() }
+        else if ch == '(' {
+            captures += 1
+            if captures > 9 { fail Diagnostic { code: "54000" } }
+            groups.push(captures)
+            atom.marker = captures*2
+        } else if ch == ')' {
+            let group = groups.pop() ?? fail Diagnostic { code: "2201B", message: "invalid regular expression: parentheses () not balanced" }
+            atom.marker = group*2+1
+        } else if ch == '^' || ch == '$' { atom.anchor = ch }
+        else if ch == '[' { atom.bytes = regex_class(pattern,mut pos,insensitive)? }
+        else if ch == '+' || ch == '*' || ch == '?' {
+            if atoms.is_empty() { fail Diagnostic { code: "2201B", message: "invalid regular expression: quantifier operand invalid" } }
+            let index = atoms.len()-1
+            if atoms[index].marker != 0 || atoms[index].anchor != 0 || atoms[index].repeat || atoms[index].optional {
+                fail Diagnostic { code: "0A000" }
+            }
+            atoms[index].repeat = ch != '?'
+            atoms[index].optional = ch != '+'
+            continue
+        } else if ch == '\\' {
+            if pos == pattern.len() { fail Diagnostic { code: "2201B", message: "invalid regular expression: invalid escape \\ sequence" } }
+            let code = pattern.byte(pos)
+            let end = next_character(pattern,pos)
+            atom.bytes = match code {
+                'd' | 'D' | 'w' | 'W' | 's' | 'S' => {
+                    let spec = if (code | 32) == 'd' { "0-9]" } else if (code | 32) == 'w' { "0-9a-zA-Z_]" } else { " \t\r\n\x0b\x0c]" }
+                    let offset = 0u64
+                    regex_class(if code < 97 { "^$spec" } else { spec },mut offset,false)?
+                },
+                _ => { atom.literal = pattern[pos..end].clone(); [] },
+            }
+            pos = end
+        } else if ch == '|' || ch == '{' { fail Diagnostic { code: "0A000" } }
+        else if ch != '.' { atom.literal = pattern[start..pos].clone() }
+        if insensitive { atom.literal = std.text.ascii_lower_str(atom.literal) }
+        atoms.push(move atom)
+    }
+    if !groups.is_empty() { fail Diagnostic { code: "2201B", message: "invalid regular expression: parentheses () not balanced" } }
+    atoms
+}
+
+priv struct RegexPath { token: u64 = 0, pos: u64, offsets: Vec<u64> }
+
+priv fn regex_search(input: str, atoms: [RegexAtom], start: u64, mut budget: u64) -> Option<Vec<u64>> fails { Diagnostic } {
+    let path = RegexPath { pos: start, offsets: Vec.filled(20,0u64) }
+    path.offsets[0] = start
+    let alternatives: Vec<RegexPath> = []
+    loop {
+        if budget == 0 || alternatives.len() > 32768 { fail Diagnostic { code: "54000" } }
+        budget -= 1
+        if path.token == atoms.len { path.offsets[1] = path.pos; return .Some(move path.offsets) }
+        let atom = atoms[path.token]
+        let pos = path.pos
+        if atom.marker != 0 { path.offsets[atom.marker] = pos; path.token += 1; continue }
+        if atom.anchor != 0 {
+            if (atom.anchor == '^' && pos == 0) || (atom.anchor == '$' && pos == input.len()) { path.token += 1; continue }
+        } else {
+            let end = if pos < input.len() { next_character(input,pos) } else { pos }
+            if end > pos && (if atom.bytes.is_empty() { atom.literal.is_empty() || atom.literal == input[pos..end] }
+                else { atom.bytes[input.byte(pos).to_u64()] }) {
+                if atom.optional { alternatives.push(.{ token: path.token+1, pos, offsets: path.offsets.clone() }) }
+                path.pos = end
+                if atom.repeat {
+                    if !atom.optional { alternatives.push(.{ token: path.token+1, pos: end, offsets: path.offsets.clone() }) }
+                } else { path.token += 1 }
+                continue
+            }
+            if atom.optional { path.token += 1; continue }
+        }
+        path = alternatives.pop() ?? return .None
+    }
+}
+
+priv fn regexp_replace(inputs: [Option<str>]) -> str fails { Diagnostic } {
+    let input = inputs[0] ?? ""
+    let pattern = inputs[1] ?? ""
+    let replacement = inputs[2] ?? ""
+    let options = if inputs.len == 4 { inputs[3] ?? "" } else { "" }
+    let insensitive = false
+    let quoted = false
+    let global = false
+    for option in std.bytes.of_str(options) {
+        match option {
+            'g' => global = true,
+            'i' | 'c' => insensitive = option == 'i',
+            'q' | 'e' => quoted = option == 'q',
+            's' => {},
+            _ => {
+                let arg = std.text.from_utf8([option]) ?? "?"
+                fail Diagnostic { code: "22023", message: "invalid regular expression option: \"$arg\"" }
+            },
+        }
+    }
+    let atoms = regex_atoms(pattern,quoted,insensitive)?
+    let text = if insensitive { std.text.ascii_lower_str(input) } else { input.clone() }
+    let out: Vec<u8> = []
+    let pos = 0u64
+    let copied = 0u64
+    let budget = 1000000u64
+    while pos <= input.len() {
+        if regex_search(text,atoms,pos,mut budget)? is .Some(offsets) {
+            out.push_bytes(input[copied..pos])
+            let i = 0u64
+            while i < replacement.len() {
+                if out.len() > 67108864 { fail Diagnostic { code: "54000" } }
+                let ch = replacement.byte(i)
+                i += 1
+                if ch == '\\' && i < replacement.len() {
+                    let next = replacement.byte(i)
+                    if next == '&' || (next >= '1' && next <= '9') {
+                        let group = if next == '&' { 0u64 } else { (next-'0').to_u64() }
+                        out.push_bytes(input[offsets[group*2]..offsets[group*2+1]])
+                        i += 1
+                        continue
+                    }
+                    if next == '\\' { i += 1 }
+                }
+                out.push(ch)
+            }
+            copied = offsets[1]
+            if !global { break }
+            if copied > pos { pos = copied; continue }
+        }
+        if pos == input.len() { break }
+        pos = next_character(input,pos)
+    }
+    out.push_bytes(input[copied..])
+    std.text.from_utf8(out) ?? fail Diagnostic { code: "22021" }
+}

@@ -2,7 +2,7 @@ namespace executor
 
 // Collect physical range variables before opening a statement. The same
 // relation locks protect nested subqueries and both arms of a set operation.
-priv struct HeapSource { temporary: bool = false, name: str, position: i32, unqualified: bool }
+priv struct HeapSource { inherit: bool = true, temporary: bool = false, name: str, position: i32, unqualified: bool }
 
 priv fn query_sources(node: std.json.Value, mut sources: Vec<HeapSource>, ctes: Vec<str> = []) fails { NotFound } {
     if node.is_array() {
@@ -14,8 +14,8 @@ priv fn query_sources(node: std.json.Value, mut sources: Vec<HeapSource>, ctes: 
             if schema == "pg_catalog" || schema == "information_schema" ||
                 (schema.is_empty() && (ctes.contains(name) || catalog.system_relation(name).is_some())) { return }
             parser.value_fields(var, ["relname", "alias", "schemaname", "inh", "relpersistence", "location"])?
-            if var.get("inh")?.as_bool() != .Some(true) { fail NotFound {} }
-            sources.push(.{ name: relation_name(schema, name), position: parser.value_location(var), unqualified: schema.is_empty() })
+            let inherit = (try var.get("inh")) is .Ok(flag) && flag.as_bool() == .Some(true)
+            sources.push(.{ inherit, name: relation_name(schema, name), position: parser.value_location(var), unqualified: schema.is_empty() })
             return
         }
         let names = ctes.clone()
@@ -60,7 +60,7 @@ priv fn read_sources(mut e: transactions.Engine, s: Session, query: std.json.Val
         let key = catalog.table_key(name)?
         if source.unqualified && e.temporary_exists(s.tx,key)? { sources[i].temporary = true }
         names.push(name.clone())
-        keys.push(key)
+        if !sources[i].temporary { keys.push(key) }
         sources[i].name = move name
     }
     for (name,_) in dependencies { keys.push(catalog.table_key(name)?) }
@@ -69,7 +69,7 @@ priv fn read_sources(mut e: transactions.Engine, s: Session, query: std.json.Val
     .Some(move sources)
 }
 
-priv struct OpenHeap { table: catalog.Table, access: RowAccess }
+priv struct OpenHeap { table: catalog.Table, access: RowAccess, sequence: Option<Sequence> = .None }
 
 priv fn populate_primary_dependency(table: catalog.Table, range_position: i32, mut columns: [CatalogColumn]) {
     if !table.primary_deferrable && (for field in table.columns { if field.primary { break true } } else { false }) {
@@ -85,6 +85,16 @@ priv fn open_heap(mut e: transactions.Engine, s: Session, source: HeapSource, mu
     -> (OpenHeap,CatalogRows) fails { Diagnostic, transactions.Error, branches.Error, catalog.Error } {
     let name = source.name
     if source.temporary { e.use_temporary(s.tx,true)? }
+    if e.get(s.tx,catalog.sequence_key(name)?)? is .Some(bytes) {
+        let seq = decode_sequence(bytes)?
+        overlay_sequence_snapshot(mut e, s.tx, mut seq)?
+        if !source.temporary { sequence_select_access(mut e,s,name)? }
+        let table = sequence_table(name)
+        let output = CatalogRows {}
+        for field in row_fields(table,if s.origins { seq.oid } else { 0u32 },[0,1,2]) { output.columns.push(.{ field: field.clone() }) }
+        if source.temporary { e.use_temporary(s.tx,false)? }
+        return (.{ table, access: .{}, sequence: .Some(seq) },move output)
+    }
     let table = cached_schema(mut e, s.tx, name, catalog.table_key(name)?, source.position, mut cache)?
     let access = row_access(mut e, s, table, "select", false, source.unqualified, source.position)?
     let oid = if s.origins { object_id(mut e, s.tx, name)? } else { 0u32 }
@@ -180,6 +190,11 @@ priv fn heap_rows(mut e: transactions.Engine, s: Session, source: HeapSource, op
     bitmap_only: Option<bool> = .None, move partner: Option<BoundTerm> = .None)
     -> CatalogRows needs { std.sys.Clock } fails { Diagnostic, transactions.Error, branches.Error, catalog.Error } {
     if source.temporary { e.use_temporary(s.tx,true)? }
+    if opened.sequence is .Some(seq) {
+        output.rows.push([.Some("${seq.last}"),.Some("${seq.log_count}"),.Some(pg_bool(seq.called))])
+        if source.temporary { e.use_temporary(s.tx,false)? }
+        return output
+    }
     let table = opened.table
     if table.view.starts_with(QUERY_VIEW) {
         let result = query_view_rows(mut e,s,table)?
@@ -189,7 +204,10 @@ priv fn heap_rows(mut e: transactions.Engine, s: Session, source: HeapSource, op
     let zone = data.time_zone
     let use_bitmap = bitmap_only ?? (!direct_index_enabled(s) && bitmap_scan_enabled(s))
     let has_partner = partner.is_some()
-    let plan: Option<OrderedProbe> = if forced_heap || use_bitmap || has_partner { .None }
+    let children = if source.inherit && !source.temporary {
+        descendants(mut e, s.tx, table, .TableAccessShare, mut cache)?
+    } else { [] }
+    let plan: Option<OrderedProbe> = if forced_heap || use_bitmap || has_partner || !children.is_empty() { .None }
         else { ordered_probe(mut e, s.tx, query, table, output.columns, mut cache, data, opened.access.enabled)? }
     let needed = heap_projection(query, table, opened.access) ?? []
     let projection: Option<[bool]> = if needed.is_empty() { .None } else { .Some(needed) }
@@ -201,6 +219,11 @@ priv fn heap_rows(mut e: transactions.Engine, s: Session, source: HeapSource, op
         let candidates = scan_candidates(mut e, s.tx, table, terms, mut cache)?
         read_records(mut e, s.tx, table, .All, .Heap, opened.access, "select",
             move candidates, 100001u64, false, forced_heap, projection, use_bitmap)?
+    }
+    if !children.is_empty() {
+        let rem = if rows.len() >= 100001 { 0u64 } else { 100001u64 - rows.len() }
+        let inherited = collect_descendant_rows(mut e, s.tx, children, .All, opened.access, rem)?
+        for row in move inherited { rows.push(move row) }
     }
     if rows.len() > 100000 {
         if source.temporary { e.use_temporary(s.tx,false)? }

@@ -9,6 +9,14 @@ pub enum Error { Invalid, Failed, MissingSavepoint, ReadOnly, Serialization, Loc
 @derive(Copy, Eq, Show)
 pub enum Resolution { Published(u64), ReadOnly, RolledBack }
 
+@derive(Copy, Eq, Show)
+pub struct DefaultDrawKey {
+    pub table_oid: u32, pub seq_oid: u32, pub slot: u64, pub temporary: bool, pub recheck: bool,
+}
+
+priv struct SavedDefaultDraw {
+    key: DefaultDrawKey, value: i64, staged: Option<(Vec<u8>, Vec<u8>)> = .None,
+}
 priv struct Savepoint { actions: u64, notify_bytes: u64, scope_id: u64, name: str, edits: u64, temporary: u64, ranges: u64, mark: u64, cost: LogicalCost }
 priv struct Transaction {
     actions: Vec<AsyncAction> = [],
@@ -46,6 +54,7 @@ priv struct Transaction {
     edits: EditLog = .{},
     points: Set<Vec<u8>> = Set.new(),
     ranges: Vec<Reservation>,
+    default_draws: Vec<SavedDefaultDraw> = [],
     created_serials: Vec<(Vec<u8>, u64)> = [],
     counters: Map<Vec<u8>, u64> = Map.new(),
     reservations: Map<(Vec<u8>, u64, bool), u64> = Map.new(),
@@ -85,6 +94,12 @@ pub linear struct Engine {
     priv pending: PendingCounters = .{},
     priv accounts: Vec<Account> = [],
     priv backends: Map<u64,u32> = Map.new(),
+    priv seq_gen: u64 = 0,
+    priv seq_sessions: Map<u64, SequenceSession> = Map.new(),
+    priv unlogged_run: u64 = 0,
+    priv unlogged_checked: bool = false,
+    priv unlogged_clean_range: Option<(u64, u64)> = .None,
+    priv unlogged_marker: Option<Vec<u8>> = .None,
     priv listeners: Vec<Listener> = [],
     priv advisory: Vec<Advisory> = [],
     priv deadlock_lines: Vec<str> = [],
@@ -183,7 +198,7 @@ pub fn Engine.deadlock_detail(e: Engine) -> str {
 }
 
 pub fn Engine.close(move e: Engine) needs { std.sys.Fs } {
-    if e.staged_in_scope.is_some() || !e.deferred_commits.is_empty() {
+    if e.staged_in_scope.is_some() || !e.deferred_commits.is_empty() || e.unlogged_run != 0 {
         provide { commit.Silent } {
             let _: Option<()> = try flush_staged_in_scope(mut e)
             for q in move std.mem.replace(mut e.deferred_commits, []) {
@@ -191,8 +206,16 @@ pub fn Engine.close(move e: Engine) needs { std.sys.Fs } {
                     let _: Option<()> = try publish_shared_counter(mut e, .None, move sc)
                 }
             }
+            flush_unlogged_on_close(mut e)
         }
     }
+    close_inflight_commit(mut e)
+    let Engine { db, worker, .. } = move e
+    release_view(move worker)
+    branches.Database.close(move db)
+}
+
+pub fn Engine.abort_for_crash(move e: Engine) needs { std.sys.Fs } {
     close_inflight_commit(mut e)
     let Engine { db, worker, .. } = move e
     release_view(move worker)
@@ -207,6 +230,7 @@ pub fn Engine.manage(mut e: Engine, now: u64, command: branches.Command) -> u64
     needs { std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error, branches.Error, Error } {
     flush_all_counters(mut e, now)?
     if command is .Write { .. } { fail Error.Invalid }
+    maybe_dirty_unlogged_run(mut e, now)?
     e.db.apply(now, command)?
 }
 
@@ -345,6 +369,7 @@ priv fn start_with(mut e: Engine, i: u64, admission: Result<(branches.Access, u6
     e.active[i].visible_edits = prior_edits
     e.active[i].prior_edits = prior_edits
     e.active[i].prior_ranges = e.active[i].ranges.len()
+    e.active[i].default_draws.clear()
     e.active[i].prior_cost = e.active[i].cost
     e.active[i].probe_mark = .None
     if e.active[i].level is .Serializable && !e.active[i].snapshot_taken {
@@ -369,6 +394,7 @@ pub fn Engine.end_statement(mut e: Engine, id: u64) fails { Error, branches.Erro
     e.active[i].portal_depth = .None
     e.active[i].temp.selected = false
     e.active[i].locked = .None
+    e.active[i].default_draws.clear()
     // Seal the statement here. Its dispatch owns I/O and must sync the
     // counters before returning the reader or admitting the next statement.
     if e.pending.owner == id { e.pending.cleanup = .End; return }

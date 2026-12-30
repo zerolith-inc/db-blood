@@ -54,6 +54,27 @@ priv fn catalog_eval_with(mut changes: ScalarEffects, data: CatalogData, columns
     result
 }
 
+priv fn eval_compare_pair(data: CatalogData, collation: str, left_oid: u64, right_oid: u64,
+    left: Option<str>, right: Option<str>, name: str) -> Option<str> fails { NotFound, Diagnostic } {
+    if (name == "~" || name == "!~" || name == "~*" || name == "!~*") &&
+        eval_collated_regex(data, collation, left, right, name)? is .Some(ans) {
+        return ans
+    }
+    if left_oid == 18 && left is .Some(a) && right is .Some(b) {
+        return catalog_test(.Some("${char_byte(a)}"), .Some("${char_byte(b)}"), name, true)?
+    }
+    if left_oid == 600 && left is .Some(a) && right is .Some(b) && name == "<>" {
+        return .Some(geo_operation(name, 600, 600, a, b)?)
+    }
+    if left_oid == 602 {
+        let .Some(a) = left else { return .None }
+        let .Some(b) = right else { return .None }
+        return catalog_test(.Some("${path_points(a)?}"), .Some("${path_points(b)?}"), name, true)?
+    }
+    if catalog_integer(left_oid) || left_oid == 26 { return catalog_test(left, right, name)? }
+    catalog_test(ordered(left_oid, left)?, ordered(right_oid, right)?, name, false)?
+}
+
 priv fn eval_target(mut changes: ScalarEffects, data: CatalogData, columns: [CatalogColumn], row: [Option<str>], expr: Scalar,
     subject: Option<str> = .None) -> Option<str> fails { NotFound, Diagnostic } {
     if expr.subplan is .Some(plan) { return probe_subplan(mut changes, data, columns, row, expr, plan)? }
@@ -225,44 +246,8 @@ priv fn eval_target(mut changes: ScalarEffects, data: CatalogData, columns: [Cat
                 let text = if source == 1042 && oid == 1043 { unpad(raw) } else { raw.clone() }
                 return .Some(character_cast(text, expr.field.modifier, oid == 1042))
             }
-            // Object aliases are OIDs until converted to text or sent to
-            // the client. A function taking an oid must see the identity.
-            let number: Option<i64> = try std.num.parse_i64(raw)
-            if oid == 24 && (source == 705 || source == 25) {
-                if number.is_some() { return catalog_value(source, value, 26, expr.position)? }
-                let label = if raw.starts_with("pg_catalog.") { raw[11..].clone() } else { raw.clone() }
-                for ty in data.types { if ty.input == label { return .Some(ty.procedure.clone()) } }
-                fail NotFound {}
-            }
-            if oid == 2205 && (source == 705 || source == 25) && number.is_none() {
-                if data.describing { return .None }
-                let parts = raw.split(".")
-                if parts.len() > 2 { fail NotFound {} }
-                let label = identifier(regclass_part(parts[parts.len()-1])?)
-                if parts.len() == 1 {
-                    return .Some(data.visible.get_cloned(label) ?? fail Diagnostic { code: "42P01", position: expr.position })
-                }
-                let schema = regclass_part(parts[0])?
-                let key = "${identifier(schema)}.$label"
-                return .Some(data.qualified.get_cloned(key) ?? fail Diagnostic { code: "42P01", position: expr.position })
-            }
-            if oid == 2206 && (source == 705 || source == 25) && number.is_none() {
-                return .Some(type_identity(data.types, raw)? ?? fail Diagnostic { code: "42704", position: expr.position })
-            }
-            if catalog_oid_alias(oid) { return catalog_value(source, value, 26, expr.position)? }
-            if oid == 25 && source == 24 { return .Some(bootstrap_procedure(raw) ?? raw.clone()) }
-            if oid == 25 && source == 2205 { return .Some(data.names.get_cloned(raw) ?? raw.clone()) }
-            if oid == 25 && source == 2206 {
-                return .Some(if raw == "0" { "-" } else { type_display(data.types, raw) ?? raw.clone() })
-            }
-            if oid == 25 && source == 4089 {
-                if raw == "0" { return .Some("-") }
-                if raw == "11" { return .Some("pg_catalog") }
-                for ns in data.namespaces {
-                    if ns[0] == value && ns[1] is .Some(name) { return .Some(identifier(name)) }
-                }
-                return value
-            }
+            if oid == 4072 { return .Some(eval_jsonpath_convert(source, raw, expr.position)?) }
+            if eval_reg_convert(data, source, oid, raw, expr.position)? is .Some(reg_out) { return reg_out }
             if oid == 25 && source == 16 { return .Some(if raw == "t" { "true" } else { "false" }) }
             if float_display_type(source) && (oid == 25 || oid == 1043) {
                 let extra = if data.configuration.get_view("extra_float_digits") is .Some(raw_extra) {
@@ -295,20 +280,50 @@ priv fn eval_target(mut changes: ScalarEffects, data: CatalogData, columns: [Cat
         .Compare(name) => {
             let left = eval_target(mut changes, data, columns, row, args[0], subject)?
             let right = eval_target(mut changes, data, columns, row, args[1], subject)?
-            let oid = args[0].field.oid
-            if oid == 18 && left is .Some(a) && right is .Some(b) {
-                return catalog_test(.Some("${char_byte(a)}"), .Some("${char_byte(b)}"), name, true)?
+            eval_compare_pair(data, expr.collation, args[0].field.oid, args[1].field.oid, left, right, name)?
+        },
+        .Between(negated, symmetric) => {
+            let left = eval_target(mut changes, data, columns, row, args[0], subject)?
+            if !symmetric {
+                let ge1 = eval_target(mut changes, data, columns, row, args[1], left)?
+                if ge1 == .Some("f") { return .Some(pg_bool(negated)) }
+                let le1 = eval_target(mut changes, data, columns, row, args[2], left)?
+                let forward: Option<str> = if le1 == .Some("f") { .Some("f") }
+                    else if ge1.is_none() || le1.is_none() { .None } else { .Some("t") }
+                let .Some(b) = forward else { return .None }
+                return .Some(pg_bool((b == "t") != negated))
             }
-            if oid == 600 && left is .Some(a) && right is .Some(b) && name == "<>" {
-                return .Some(geo_operation(name,600,600,a,b)?)
+            let cmp1 = args[1]
+            let cmp2 = args[2]
+            let time1 = cmp1.op is .Call(cn1) && cn1 == "time:>="
+            let time2 = cmp2.op is .Call(cn2) && cn2 == "time:<="
+            if !(cmp1.op is .Compare(">=") || time1) || !(cmp2.op is .Compare("<=") || time2) { fail NotFound {} }
+            let l1 = eval_target(mut changes, data, columns, row, cmp1.args[0], left)?
+            let r1 = eval_target(mut changes, data, columns, row, cmp1.args[1], subject)?
+            let ge1: Option<str> = if time1 {
+                if l1.is_none() || r1.is_none() { .None } else { .Some(temporal_operation(data, ">=", cmp1, [l1.clone(), r1.clone()])?) }
+            } else { eval_compare_pair(data, cmp1.collation, cmp1.args[0].field.oid, cmp1.args[1].field.oid, l1, r1, ">=")? }
+            let l2 = eval_target(mut changes, data, columns, row, cmp2.args[0], left)?
+            let r2 = eval_target(mut changes, data, columns, row, cmp2.args[1], subject)?
+            let le1: Option<str> = if time2 {
+                if l2.is_none() || r2.is_none() { .None } else { .Some(temporal_operation(data, "<=", cmp2, [l2.clone(), r2.clone()])?) }
+            } else { eval_compare_pair(data, cmp2.collation, cmp2.args[0].field.oid, cmp2.args[1].field.oid, l2, r2, "<=")? }
+            let forward: Option<str> = if ge1 == .Some("f") || le1 == .Some("f") { .Some("f") }
+                else if ge1.is_none() || le1.is_none() { .None } else { .Some("t") }
+            let ans: Option<str> = if forward == .Some("t") { forward } else {
+                let ge2: Option<str> = if time2 {
+                    if l2.is_none() || r2.is_none() { .None } else { .Some(temporal_operation(data, ">=", cmp2, [l2, r2])?) }
+                } else { eval_compare_pair(data, cmp2.collation, cmp2.args[0].field.oid, cmp2.args[1].field.oid, l2, r2, ">=")? }
+                let reverse: Option<str> = if ge2 == .Some("f") { .Some("f") } else {
+                    let le2: Option<str> = if time1 {
+                        if l1.is_none() || r1.is_none() { .None } else { .Some(temporal_operation(data, "<=", cmp1, [l1, r1])?) }
+                    } else { eval_compare_pair(data, cmp1.collation, cmp1.args[0].field.oid, cmp1.args[1].field.oid, l1, r1, "<=")? }
+                    if le2 == .Some("f") { .Some("f") } else if ge2.is_none() || le2.is_none() { .None } else { .Some("t") }
+                }
+                if reverse == .Some("t") { .Some("t") } else if forward.is_none() || reverse.is_none() { .None } else { .Some("f") }
             }
-            if oid == 602 {
-                let .Some(a) = left else { return .None }
-                let .Some(b) = right else { return .None }
-                return catalog_test(.Some("${path_points(a)?}"), .Some("${path_points(b)?}"), name, true)?
-            }
-            if catalog_integer(oid) || oid == 26 { return catalog_test(left, right, name)? }
-            catalog_test(ordered(oid, left)?, ordered(args[1].field.oid, right)?, name, false)?
+            let .Some(b) = ans else { return .None }
+            .Some(pg_bool((b == "t") != negated))
         },
         .Distinct(negated) => {
             let a = eval_target(mut changes, data, columns, row, args[0], subject)?
@@ -430,11 +445,11 @@ priv fn eval_target(mut changes: ScalarEffects, data: CatalogData, columns: [Cat
         .Call(name) => {
             if name.starts_with("text:") || name.starts_with("variadic:") { return text_operation(mut changes, data, columns, row, expr, name)? }
             if name == "pg_typeof" {
-                let _ = eval_target(mut changes, data,columns,row,args[0])?
+                let _ = eval_target(mut changes, data,columns,row,args[0],subject)?
                 return .Some(if args[0].domain.is_empty() { "${args[0].field.oid}" } else { args[0].domain.clone() })
             }
             if name.starts_with("domain:") {
-                let value = eval_target(mut changes, data,columns,row,args[0])?
+                let value = eval_target(mut changes, data,columns,row,args[0],subject)?
                 let domain = data.domains.get_cloned(name[7..]) ?? fail NotFound {}
                 return domain_check(data,domain,value)?
             }
@@ -442,7 +457,7 @@ priv fn eval_target(mut changes: ScalarEffects, data: CatalogData, columns: [Cat
             // are strict in every argument, including display options.
             let inputs: Vec<Option<str>> = []
             for arg in args {
-                let value = eval_target(mut changes, data, columns, row, arg)?
+                let value = eval_target(mut changes, data, columns, row, arg, subject)?
                 if name != "set_config" && name != "format_type" && !(name == "json:jsonb_set_lax" && inputs.len() == 2) && value.is_none() { return .None }
                 inputs.push(move value)
             }
@@ -495,6 +510,9 @@ priv fn eval_target(mut changes: ScalarEffects, data: CatalogData, columns: [Cat
             }
             if name == "current_setting" || name == "set_config" { return config_call(data, mut changes.settings, name, inputs)? }
             if name == "pg_notify" || name == "pg_notification_queue_usage" { return eval_notify_function(mut changes, data, name, inputs)? }
+            if eval_unicode_collate_call(mut changes, data, columns, row, expr, name, inputs)? is .Some(uc_val) { return uc_val }
+            if eval_temporal_seq_call(mut changes, data, columns, row, expr, name, inputs)? is .Some(ts_val) { return ts_val }
+            if eval_reg_call(mut changes, data, columns, row, expr, name, inputs)? is .Some(reg_val) { return reg_val }
             if name.starts_with("time:") { return .Some(temporal_operation(data,name[5..],expr,inputs)?) }
             if name.starts_with("json:") { return json_operation(name[5..],args,inputs)? }
             if name.starts_with("json_raw:") { return json_raw_operation(name[9..], args, inputs)? }
@@ -607,7 +625,14 @@ priv fn eval_target(mut changes: ScalarEffects, data: CatalogData, columns: [Cat
                     if needle.is_empty() { return .Some(id.clone()) }
                     std.text.replace(id, needle, inputs[2].clone() ?? fail NotFound {})
                 },
-                "pg_get_partkeydef" | "col_description" | "obj_description" => return .None,
+                "pg_get_partkeydef" | "col_description" => return .None,
+                "obj_description" => {
+                    if inputs.len() == 2 {
+                        let .Some(cat) = inputs[1] else { return .None }
+                        if cat != "pg_class" && cat != "pg_catalog.pg_class" { return .None }
+                    }
+                    return data.comments.get_cloned(id)
+                },
                 "pg_type_is_visible" => {
                     for ty in data.types { if ty.id == id { return .Some(pg_bool(ty.namespace_id == "11")) } }
                     return .None

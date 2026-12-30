@@ -220,6 +220,7 @@ priv struct SchemaCache {
     tables: Map<str,(Vec<u8>,catalog.Table)> = Map.new(),
     stamps: Map<str,(u64,u64,u64)> = Map.new(),
     definitions: Vec<types.Change> = [], indexes: Vec<catalog.Index> = [],
+    inheritance: Option<(u64, u64, Option<Vec<u8>>)> = .None,
     owner: str = "",
     decodes: u64 = 0,
 }
@@ -346,8 +347,8 @@ priv fn execute_one(mut e: transactions.Engine, s: Session, now: u64, stmt: pars
             e.end_statement(tx)?
             return .Some(move result)
         }
-        let resumed = parser.has_modifying_cte(query) && e.resume_write(tx)?
-        let .Some(sources) = if resumed { Option<Vec<HeapSource>>.Some(write_sources(mut e,s,query)?) }
+        let resumed = e.resume_write(tx)?
+        let .Some(sources) = if resumed { Option<Vec<HeapSource>>.Some(write_sources(mut e,s,query,!parser.has_modifying_cte(query))?) }
             else { read_sources(mut e, s, query, phase, mut binding)? } else { return .None }
         if !resumed {
             if phase == .Execute { e.start_portal_at(tx, now, portal)? } else { e.start_at(tx, now)? }
@@ -430,7 +431,16 @@ priv fn execute_one(mut e: transactions.Engine, s: Session, now: u64, stmt: pars
             .AddReference { rule, .. } => .Some(rule.clone()),
             _ => .None,
         }
-        if stmt is .Create { view: .Some(view), .. } {
+        if stmt is .Create { inherits: .Some((parent_space,parent)), .. } {
+            e.use_temporary(tx,false)?
+            if !parent_space.is_empty() && parent_space != "public" && parent_space != "pg_catalog" && parent_space != "information_schema" &&
+                !e.relation_exists(tx, catalog.schema_key(parent_space)?)? { fail Diagnostic { code: "3F000" } }
+            let (parent_name, parent_temp) = utility_name(mut e, s, parent_space, parent)?
+            if parent_temp { fail Diagnostic { code: if temporary { "0A000" } else { "42P16" } } }
+            let parent_key = catalog.table_key(parent_name)?
+            if !e.relation(tx,parent_key,.TableShareUpdateExclusive)? { return .None }
+            e.use_temporary(tx,temporary)?
+        } else if stmt is .Create { view: .Some(view), .. } {
             if view.query is .Some(q) {
                 let local_binding = Binding.Deferred
                 if read_sources(mut e, s, q, .Simple, mut local_binding)?.is_none() { return .None }
@@ -505,6 +515,7 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
     let origins = s.origins
     params.runtime = s.runtime.clone()
     params.role = current_user(s)
+    params.search_path = search_path(s)
     params.time_zone = session_zone(s)
     params.date_style = date_style(s)
     params.interval_style = s.interval_style()
@@ -524,6 +535,26 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
         if stmt is .Create { view: .Some(view), .. } {
             define_view(mut e,s,mut definition,view,temporary)?
         }
+        let inherited: Option<(str,u32)> = .None
+        if stmt is .Create { inherits: .Some((parent_space,parent)), .. } {
+            if !columns.is_empty() || reference.is_some() || !constraints.is_empty() { fail Diagnostic { code: "0A000" } }
+            e.use_temporary(tx,false)?
+            let base = resolve_name(mut e, s, parent_space, parent)?
+            let source = read_schema(mut e,tx,base,catalog.table_key(base)?,0)?
+            let _ = row_access(mut e,s,source,"owner",false,false,0)?
+            if !source.view.is_empty() || !source.checks.is_empty() { fail Diagnostic { code: "0A000" } }
+            let parent_oid = object_id(mut e,tx,base)?
+            inherited = .Some((base,parent_oid))
+            e.use_temporary(tx,temporary)?
+            for field in source.columns {
+                let copy = field.clone()
+                copy.primary = false
+                copy.primary_oid = 0
+                copy.identity = ""
+                copy.serial = false
+                definition.columns.push(move copy)
+            }
+        }
         let primary: Option<u64> = .None
         for i in 0..columns.len() {
             if !columns[i].primary { continue }
@@ -541,7 +572,10 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
         let known = column_names(definition)
         for col in columns {
             append_column(mut definition, col, mut known)?
-            settle_default(mut definition.columns[definition.columns.len()-1], params.time_zone, params.date_style, params.interval_style)?
+            let idx = definition.columns.len() - 1
+            validate_column_collation(mut e, s, tx, temporary, col, mut definition.columns[idx])?
+            bind_sequence_default(mut e, s, tx, temporary, mut definition.columns[idx])?
+            settle_default(mut definition.columns[idx], params.time_zone, params.date_style, params.interval_style)?
         }
         // Resolve after all columns, including forward references. A primary
         // key subsumes UNIQUE on the same column regardless of source order.
@@ -648,6 +682,9 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
             }
         }
         put(mut e, tx, key, .Some(catalog.encode(definition)?))?
+        if inherited is .Some((parent,parent_oid)) {
+            change_inheritance(mut e,tx,parent,name,parent_oid,oid,true)?
+        }
         return .Command(if definition.view.is_empty() { "CREATE TABLE" } else { "CREATE VIEW" })
     }
     let (schema, schema_raw) = portal_schema(mut e, tx, name, key, relation_position(stmt, at),
@@ -814,8 +851,11 @@ priv fn dispatch(mut e: transactions.Engine, s: Session, now: u64, name: str, ke
             if col.serial && e.work_limited(tx)? { fail Diagnostic { code: "0A000" } }
             let known = column_names(schema)
             append_column(mut schema, col, mut known)?
-            if col.primary { check_index_opclass(schema.columns[schema.columns.len() - 1], "btree")? }
-            settle_default(mut schema.columns[schema.columns.len()-1], params.time_zone, params.date_style, params.interval_style)?
+            let added = schema.columns.len() - 1
+            validate_column_collation(mut e, s, tx, temporary, col, mut schema.columns[added])?
+            bind_sequence_default(mut e, s, tx, temporary, mut schema.columns[added])?
+            if col.primary { check_index_opclass(schema.columns[added], "btree")? }
+            settle_default(mut schema.columns[added], params.time_zone, params.date_style, params.interval_style)?
             validate_expressions(schema)?
             if col.serial {
                 let table_oid = object_id(mut e, tx, schema.name)?

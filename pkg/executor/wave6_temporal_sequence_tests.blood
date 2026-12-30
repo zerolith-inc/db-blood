@@ -1,0 +1,367 @@
+namespace executor
+
+test "timetz preserves wall time and seconds west in comparison and binary I/O" {
+    let east = zoned_clock("12:00+01","UTC",0)?
+    let utc = zoned_clock("11:00+00","UTC",0)?
+    assert clock_order(east) < clock_order(utc)
+    assert zoned_text(ordered_clock(clock_order(east))) == "12:00:00+01"
+    assert zoned_text(zoned_clock("23:59:60+02","UTC",0)?) == "24:00:00+02"
+    let bytes = std.text.from_hex("0000000a8be6261400003138")?
+    assert output_binary(1266,"12:34:56.789012-03:30")? == bytes
+    assert binary_input(1266,bytes,"UTC")? == "12:34:56.789012-03:30"
+}
+
+test "calendar endpoints and date bins before the origin match PostgreSQL" {
+    assert calendar_input(.{},"J0",1082,0)? == "4714-11-24 BC"
+    assert calendar_input(.{},"1999-12-31 23:59:59.9999999",1114,0)? == "2000-01-01 00:00:00"
+    assert calendar_bin("15 minutes","1999-12-31 23:59:59","2000-01-01 00:00:00")? == "1999-12-31 23:45:00"
+    assert calendar_part("isoyear","-infinity",1082,false)? == .Some("-Infinity")
+    let bc = parse_calendar("Jan 1, 4713 BC", 1114, "ISO, MDY", 0)?
+    let upper = span_add_calendar(bc, "UTC", false, .{ days: 109203489 }, 1)?
+    assert calendar_text(upper, 1114, "ISO") == "294276-12-31 00:00:00"
+    assert (try span_add_calendar(upper, "UTC", false, .{ micros: std.i64.MAX }, 1)) is .Err(err) &&
+        err.code == "22008" && err.message == "timestamp out of range"
+}
+
+test "sequence reservations stop at the signed boundary before cycling" {
+    let seq = Sequence { oid: 1, start: std.i64.MAX-2, last: std.i64.MAX-2, cache: 10, step: 2, cycle: true }
+    assert reserve_sequence(mut seq,"counter")? == std.i64.MAX-2
+    assert seq.last == std.i64.MAX
+    assert reserve_sequence(mut seq,"counter")? == 1
+    assert seq.last == 19 && valid_sequence(seq)
+    assert decode_sequence(std.bytes.of_str(std.json.encode(seq)))? == seq
+}
+
+@tag("live")
+test "temporary sequence draws survive read-only rollback and discard forgets cached values" {
+    provide { std.sys.Host, commit.Silent, parser.PgQuery, Pglz } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("db")?
+        std.sys.Fs.make_dir_all(path)?
+        let e = open_engine(path,.Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        assert s.query(mut e,1,"CREATE TEMP SEQUENCE tickets CACHE 3")?.results == [.Command("CREATE SEQUENCE")]
+        let tx = s.query(mut e,2,"BEGIN READ ONLY; SELECT nextval('tickets'); ROLLBACK")?
+        assert tx.results[1] is .Rows { rows: first, .. } && first == [[.Some("1")]]
+        assert s.query(mut e,3,"SELECT nextval('tickets')")?.results[0] is .Rows { rows: second, .. } && second == [[.Some("2")]]
+        assert s.query(mut e,4,"DISCARD SEQUENCES")?.results == [.Command("DISCARD SEQUENCES")]
+        assert s.query(mut e,5,"SELECT nextval('tickets')")?.results[0] is .Rows { rows: fourth, .. } && fourth == [[.Some("4")]]
+    }
+}
+
+@tag("native")
+test "rollback to a savepoint discards draws reserved by ALTER SEQUENCE RESTART" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("counters")?
+        let e = open_engine("counters",.Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let tx = s.query(mut e,1,"BEGIN; CREATE SEQUENCE tickets CACHE 3; SELECT nextval('tickets'); SAVEPOINT mark; ALTER SEQUENCE tickets RESTART WITH 100; SELECT nextval('tickets'); ROLLBACK TO mark")?
+        assert tx.results[5] is .Rows { rows: restarted, .. } && restarted == [[.Some("100")]]
+        assert s.query(mut e,2,"SELECT currval('tickets')")?.results[0] is .Rows { rows: current, .. } && current == [[.Some("100")]]
+        assert s.query(mut e,3,"SELECT nextval('tickets')")?.results[0] is .Rows { rows: resumed, .. } && resumed == [[.Some("4")]]
+        let _ = s.query(mut e,4,"COMMIT")?
+    }
+}
+
+@tag("native")
+test "owned sequences follow the table lifetime and expose the column dependency" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("owned")?
+        let e = open_engine("owned",.Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        diff_query(mut e,mut s,1,"CREATE TABLE issued (id bigint); CREATE SEQUENCE counters OWNED BY issued.id")?
+        let link = s.query(mut e,2,"SELECT pg_get_serial_sequence('issued','id')")?
+        assert link.results[0] is .Rows { rows, .. } && rows == [[.Some("public.counters")]]
+        diff_query(mut e,mut s,3,"DROP TABLE issued")?
+        assert s.query(mut e,4,"SELECT to_regclass('counters')")?.results[0] is .Rows { rows: missing, .. } && missing == [[.None]]
+    }
+}
+
+@tag("native")
+test "ALTER SEQUENCE RESTART invalidates cached reservations in other sessions" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("cross_cache")?
+        let e = open_engine("cross_cache", .Create)?
+        defer transactions.Engine.close(move e)
+        let a = Session.new(0)
+        let b = Session.new(0)
+        assert a.query(mut e, 1, "CREATE SEQUENCE shared_s CACHE 3")?.results == [.Command("CREATE SEQUENCE")]
+        assert a.query(mut e, 2, "SELECT nextval('shared_s')")?.results[0] is .Rows { rows: r1, .. } && r1 == [[.Some("1")]]
+        let restart = b.query(mut e, 3, "ALTER SEQUENCE shared_s RESTART WITH 2; SELECT nextval('shared_s')")?
+        assert restart.results[1] is .Rows { rows: r2, .. } && r2 == [[.Some("2")]]
+        assert a.query(mut e, 4, "SELECT nextval('shared_s')")?.results[0] is .Rows { rows: r5, .. } && r5 == [[.Some("5")]]
+    }
+}
+
+@tag("native")
+test "UNLOGGED sequence advances survive clean close and reset after an unclean crash" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("unlogged_seq")?
+        {
+            let e = open_engine("unlogged_seq", .Create)?
+            defer transactions.Engine.close(move e)
+            let s = Session.new(0)
+            let setup = "CREATE UNLOGGED SEQUENCE u START 10; SELECT nextval('u'); SELECT nextval('u'); CREATE SEQUENCE conv START 20; SELECT nextval('conv'); SELECT nextval('conv'); CREATE SEQUENCE dur START 30; SELECT nextval('dur'); SELECT nextval('dur')"
+            assert s.query(mut e, 1, setup)?.results.len() == 9
+        }
+        {
+            let e = open_engine("unlogged_seq", .Recover)?
+            defer transactions.Engine.abort_for_crash(move e)
+            let s = Session.new(0)
+            assert s.query(mut e, 2, "SELECT last_value, is_called FROM u")?.results[0] is .Rows { rows: clean_u, .. } &&
+                clean_u == [[.Some("11"), .Some("t")]]
+            assert s.query(mut e, 3, "SELECT nextval('u')")?.results[0] is .Rows { rows: next_u, .. } &&
+                next_u == [[.Some("12")]]
+            assert s.query(mut e, 4, "ALTER SEQUENCE conv SET UNLOGGED; SELECT nextval('conv')")?.results[1] is .Rows { rows: next_conv, .. } &&
+                next_conv == [[.Some("22")]]
+        }
+        std.sim.Disk.crash(0)
+        let e = open_engine("unlogged_seq", .Recover)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        assert s.query(mut e, 5, "SELECT last_value, is_called FROM u")?.results[0] is .Rows { rows: reset_u, .. } &&
+            reset_u == [[.Some("10"), .Some("f")]]
+        let after_crash = s.query(mut e, 6, "SELECT nextval('u'); SELECT nextval('conv'); SELECT nextval('dur')")?
+        assert after_crash.results[0] is .Rows { rows: cu, .. } && cu == [[.Some("10")]]
+        assert after_crash.results[1] is .Rows { rows: cconv, .. } && cconv == [[.Some("22")]]
+        assert after_crash.results[2] is .Rows { rows: cdur, .. } && cdur == [[.Some("32")]]
+    }
+}
+
+@tag("native")
+test "DEFAULT nextval binds by sequence OID across rename and shares session cache and lastval" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("oid_default")?
+        let e = open_engine("oid_default", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let setup = "CREATE SEQUENCE tickets CACHE 3; CREATE TABLE orders(id bigint DEFAULT nextval('tickets'), dyn bigint DEFAULT nextval('tickets'::text)); SELECT nextval('tickets')"
+        assert s.query(mut e, 1, setup)?.results[2] is .Rows { rows: d1, .. } && d1 == [[.Some("1")]]
+        let renamed = "ALTER SEQUENCE tickets RENAME TO issued; CREATE SEQUENCE tickets START 100; INSERT INTO orders DEFAULT VALUES RETURNING id, dyn"
+        assert s.query(mut e, 2, renamed)?.results[2] is .Rows { rows: ins, .. } && ins == [[.Some("2"), .Some("100")]]
+        assert s.query(mut e, 3, "SELECT nextval('issued')")?.results[0] is .Rows { rows: d3, .. } && d3 == [[.Some("3")]]
+        assert s.query(mut e, 4, "CREATE TABLE items(id bigint DEFAULT nextval('issued')); INSERT INTO items DEFAULT VALUES RETURNING id")?.results[1] is .Rows { rows: d4, .. } &&
+            d4 == [[.Some("4")]]
+        let lv = s.query(mut e, 5, "SELECT lastval(); SELECT currval('issued')")?
+        assert lv.results[0] is .Rows { rows: lv0, .. } && lv0 == [[.Some("4")]]
+        assert lv.results[1] is .Rows { rows: cv0, .. } && cv0 == [[.Some("4")]]
+        let defs = s.query(mut e, 6, "SELECT column_default FROM information_schema.columns WHERE table_name = 'orders' ORDER BY ordinal_position")?
+        assert defs.results[0] is .Rows { rows: def_rows, .. } &&
+            def_rows == [[.Some("nextval('issued'::regclass)")], [.Some("nextval(('tickets'::text)::regclass)")]]
+        assert s.query(mut e, 7, "DROP SEQUENCE issued")?.results[0] is .Failure(dep) && dep.code == "2BP01"
+        assert s.query(mut e, 8, "DROP SEQUENCE issued CASCADE")?.results == [.Command("DROP SEQUENCE")]
+        assert s.query(mut e, 9, "INSERT INTO items DEFAULT VALUES RETURNING id")?.results[0] is .Rows { rows: cleared, .. } &&
+            cleared == [[.None]]
+    }
+}
+
+@tag("native")
+test "deeply nested BETWEEN SYMMETRIC evaluates linear bound nodes" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("between_sym")?
+        let e = open_engine("between_sym", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let expr = "true"
+        for _ in 0..14 { expr = "($expr BETWEEN SYMMETRIC true AND false)" }
+        assert s.query(mut e, 1, "SELECT $expr")?.results[0] is .Rows { rows, .. } && rows == [[.Some("t")]]
+    }
+}
+
+@tag("native")
+test "sequence draws after rename survive rollback and unlogged positions survive rename and aborted drop" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("seq_rename_rb")?
+        let e = open_engine("seq_rename_rb", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        assert s.query(mut e, 1, "CREATE SEQUENCE s; CREATE TEMP SEQUENCE ts; CREATE UNLOGGED SEQUENCE u START 10")?.results.len() == 3
+        let logged = s.query(mut e, 2, "BEGIN; ALTER SEQUENCE s RENAME TO t; SELECT nextval('t'); ROLLBACK; SELECT nextval('s')")?
+        assert logged.results[2] is .Rows { rows: r1, .. } && r1 == [[.Some("1")]]
+        assert logged.results[4] is .Rows { rows: r2, .. } && r2 == [[.Some("2")]]
+        let temp_rb = s.query(mut e, 3, "BEGIN; ALTER SEQUENCE ts RENAME TO tt; SELECT nextval('tt'); ROLLBACK; SELECT nextval('ts')")?
+        assert temp_rb.results[2] is .Rows { rows: tr1, .. } && tr1 == [[.Some("1")]]
+        assert temp_rb.results[4] is .Rows { rows: tr2, .. } && tr2 == [[.Some("2")]]
+        assert s.query(mut e, 4, "SELECT nextval('u')")?.results[0] is .Rows { rows: u10, .. } && u10 == [[.Some("10")]]
+        let unlogged = s.query(mut e, 5, "BEGIN; DROP SEQUENCE u; ROLLBACK; SELECT nextval('u'); ALTER SEQUENCE u RENAME TO u2; SELECT nextval('u2')")?
+        assert unlogged.results[3] is .Rows { rows: u11, .. } && u11 == [[.Some("11")]]
+        assert unlogged.results[5] is .Rows { rows: u12, .. } && u12 == [[.Some("12")]]
+    }
+}
+
+@tag("native")
+test "multi-row SERIAL sequence defaults allocate distinct values and dynamic defaults follow search_path" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("serial_def_multi")?
+        let e = open_engine("serial_def_multi", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let multi = s.query(mut e, 1, "CREATE TABLE src(id serial); CREATE TABLE dst(id int DEFAULT nextval('src_id_seq')); INSERT INTO dst VALUES (DEFAULT), (DEFAULT) RETURNING id")?
+        assert multi.results[2] is .Rows { rows: ids, .. } && ids == [[.Some("1")], [.Some("2")]]
+        let sv = s.query(mut e, 2, "SELECT setval('src_id_seq', 10); INSERT INTO dst DEFAULT VALUES RETURNING id; SELECT setval('src_id_seq', 4, false); SELECT nextval('src_id_seq')")?
+        assert sv.results[1] is .Rows { rows: id11, .. } && id11 == [[.Some("11")]]
+        assert sv.results[3] is .Rows { rows: id4, .. } && id4 == [[.Some("4")]]
+        let dyn = s.query(mut e, 3, "CREATE SCHEMA x; CREATE SEQUENCE x.s START 50; CREATE SEQUENCE public.s START 1; SET search_path = x, public; CREATE TABLE dyn_t(v bigint DEFAULT nextval('s'::text)); INSERT INTO dyn_t DEFAULT VALUES RETURNING v")?
+        assert dyn.results[5] is .Rows { rows: v50, .. } && v50 == [[.Some("50")]]
+        assert s.query(mut e, 4, "SET search_path = public; CREATE TABLE own_a(id int); CREATE SEQUENCE own_s OWNED BY own_a.id; CREATE TABLE own_b(id int DEFAULT nextval('own_s'))")?.results.len() == 4
+        assert s.query(mut e, 5, "DROP TABLE own_a")?.results[0] is .Failure(dep) && dep.code == "2BP01"
+        let cascaded = s.query(mut e, 6, "DROP TABLE own_a CASCADE; INSERT INTO own_b DEFAULT VALUES RETURNING id")?
+        assert cascaded.results[0] == .Command("DROP TABLE")
+        assert cascaded.results[1] is .Rows { rows: cleared, .. } && cleared == [[.None]]
+    }
+}
+
+@tag("native")
+test "REPEATABLE READ ALTER SEQUENCE preserves concurrent draws and SERIAL defaults populate currval and lastval" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("rr_alter_seq")?
+        let e = open_engine("rr_alter_seq", .Create)?
+        defer transactions.Engine.close(move e)
+        let a = Session.new(0)
+        let b = Session.new(0)
+        assert a.query(mut e, 1, "CREATE SEQUENCE s; CREATE TABLE anchor(v int); INSERT INTO anchor VALUES (1)")?.results.len() == 3
+        assert a.query(mut e, 2, "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ; SELECT v FROM anchor")?.results.len() == 2
+        assert b.query(mut e, 3, "SELECT nextval('s')")?.results[0] is .Rows { rows: b1, .. } && b1 == [[.Some("1")]]
+        assert a.query(mut e, 4, "ALTER SEQUENCE s CACHE 5; COMMIT")?.results == [.Command("ALTER SEQUENCE"), .Command("COMMIT")]
+        assert b.query(mut e, 5, "SELECT nextval('s')")?.results[0] is .Rows { rows: b2, .. } && b2 == [[.Some("2")]]
+        let ser = a.query(mut e, 6, "CREATE TABLE ser_t(id serial, note text); INSERT INTO ser_t DEFAULT VALUES; SELECT currval('ser_t_id_seq'); SELECT lastval()")?
+        assert ser.results[2] is .Rows { rows: cv, .. } && cv == [[.Some("1")]]
+        assert ser.results[3] is .Rows { rows: lv_ser, .. } && lv_ser == [[.Some("1")]]
+        let sp = a.query(mut e, 7, "CREATE SCHEMA sx; CREATE TABLE sx.t(id serial); SELECT setval('sx.t_id_seq', 40); CREATE SEQUENCE public.t_id_seq START 1; SET search_path = sx, public; CREATE TABLE use_sp(a int DEFAULT nextval('t_id_seq'), b int DEFAULT nextval('t_id_seq'::text)); INSERT INTO use_sp DEFAULT VALUES RETURNING a, b")?
+        assert sp.results[6] is .Rows { rows: sp_rows, .. } && sp_rows == [[.Some("41"), .Some("42")]]
+    }
+}
+
+@tag("native")
+test "aborted UNLOGGED sequence restarts discard positions across reopen and forks or pins retain live draws" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("unlogged_fork_rb")?
+        let child_branch = 0u64
+        let pin_id = 0u64
+        {
+            let e = open_engine("unlogged_fork_rb", .Create)?
+            defer transactions.Engine.close(move e)
+            let s = Session.new(0)
+            assert s.query(mut e, 1, "CREATE UNLOGGED SEQUENCE rb_s; CREATE UNLOGGED SEQUENCE fk_s START 10")?.results.len() == 2
+            let aborted = s.query(mut e, 2, "BEGIN; ALTER SEQUENCE rb_s RESTART WITH 100; SELECT nextval('rb_s'); ROLLBACK")?
+            assert aborted.results[2] is .Rows { rows: r100, .. } && r100 == [[.Some("100")]]
+            assert s.query(mut e, 3, "SELECT nextval('fk_s')")?.results[0] is .Rows { rows: d10, .. } && d10 == [[.Some("10")]]
+            pin_id = e.manage(4, .Pin { branch: 0, at: .Head, name: [1] })?
+            child_branch = e.manage(5, .Fork { branch: 0, at: .Head, name: [2] })?
+            let child = Session.new(child_branch)
+            assert child.query(mut e, 6, "SELECT nextval('fk_s')")?.results[0] is .Rows { rows: d11, .. } && d11 == [[.Some("11")]]
+            let hist = Session.historical(mut e, 6, .Snapshot(pin_id))?
+            assert hist.query(mut e, 6, "SELECT last_value, is_called FROM fk_s")?.results[0] is .Rows { rows: h10, .. } &&
+                h10 == [[.Some("10"), .Some("t")]]
+            hist.disconnect(mut e)?
+        }
+        let e = open_engine("unlogged_fork_rb", .Recover)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let after_reopen = s.query(mut e, 10, "ALTER SEQUENCE rb_s RESTART WITH 5; SELECT nextval('rb_s')")?
+        assert after_reopen.results[1] is .Rows { rows: r5, .. } && r5 == [[.Some("5")]]
+        let child = Session.new(child_branch)
+        assert child.query(mut e, 11, "SELECT nextval('fk_s')")?.results[0] is .Rows { rows: d12, .. } && d12 == [[.Some("12")]]
+        let hist = Session.historical(mut e, 11, .Snapshot(pin_id))?
+        assert hist.query(mut e, 11, "SELECT last_value, is_called FROM fk_s")?.results[0] is .Rows { rows: h10_again, .. } &&
+            h10_again == [[.Some("10"), .Some("t")]]
+        hist.disconnect(mut e)?
+    }
+}
+
+@tag("native")
+test "unlogged sequence positions survive past 512 clean reopen cycles and COMMENT ON SEQUENCE persists for obj_description" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("unlogged_520")?
+        {
+            let e = open_engine("unlogged_520", .Create)?
+            defer transactions.Engine.close(move e)
+            let s = Session.new(0)
+            assert s.query(mut e, 1, "CREATE UNLOGGED SEQUENCE keep_u START 42; CREATE UNLOGGED SEQUENCE spin_u; SELECT nextval('keep_u'); CREATE SCHEMA s_meta; CREATE SEQUENCE s_meta.tickets START 10; SELECT nextval('s_meta.tickets'); COMMENT ON SEQUENCE s_meta.tickets IS 'issued IDs'")?.results.len() == 7
+            let meta = s.query(mut e, 2, "SET search_path = s_meta, public; SELECT obj_description('tickets'::regclass), obj_description('tickets'::regclass, 'pg_class'), obj_description('tickets'::regclass, 'pg_sequence'); SELECT currval('tickets'); SELECT last_value FROM tickets")?
+            assert meta.results[1] is .Rows { rows: c1, .. } && c1 == [[.Some("issued IDs"), .Some("issued IDs"), .None]]
+            assert meta.results[2] is .Rows { rows: cv, .. } && cv == [[.Some("10")]]
+            assert meta.results[3] is .Rows { rows: lv, .. } && lv == [[.Some("10")]]
+            assert s.query(mut e, 3, "COMMENT ON SEQUENCE tickets IS NULL; SELECT obj_description('tickets'::regclass)")?.results[1] is .Rows { rows: c2, .. } &&
+                c2 == [[.None]]
+        }
+        for step in 0..4u64 {
+            let e = open_engine("unlogged_520", .Recover)?
+            defer transactions.Engine.close(move e)
+            let s = Session.new(0)
+            let _ = s.query(mut e, 10 + step, "SELECT nextval('spin_u')")?
+        }
+        {
+            let db = branches.Database.open("unlogged_520", .Recover, .{ bytes: [2; 16] })?
+            defer branches.Database.close(move db)
+            let cnt: Vec<u8> = []
+            cnt.push_u64_be(600)
+            let clean: Vec<u8> = [1u8]
+            clean.push_u64_be(1)
+            clean.push_u64_be(600)
+            let _ = db.apply(590, .Write { branch: 0, changes: [
+                .{ key: catalog.unlogged_run_counter_key(), value: .Some(move cnt) },
+                .{ key: catalog.unlogged_clean_marker(), value: .Some(move clean) },
+            ] })?
+        }
+        for step in 0..2u64 {
+            let e = open_engine("unlogged_520", .Recover)?
+            defer transactions.Engine.close(move e)
+            let s = Session.new(0)
+            let _ = s.query(mut e, 595 + step, "SELECT nextval('spin_u')")?
+        }
+        {
+            let e = open_engine("unlogged_520", .Recover)?
+            defer transactions.Engine.close(move e)
+            let s = Session.new(0)
+            assert s.query(mut e, 598, "CREATE TABLE ord_t(x int); INSERT INTO ord_t VALUES (7)")?.results.len() == 2
+        }
+        {
+            let e = open_engine("unlogged_520", .Recover)?
+            defer transactions.Engine.abort_for_crash(move e)
+            let s = Session.new(0)
+            assert s.query(mut e, 600, "SELECT last_value, is_called FROM keep_u")?.results[0] is .Rows { rows: kept, .. } &&
+                kept == [[.Some("42"), .Some("t")]]
+            assert s.query(mut e, 601, "INSERT INTO ord_t VALUES (8)")?.results == [.Command("INSERT 0 1")]
+        }
+        let e = open_engine("unlogged_520", .Recover)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        assert s.query(mut e, 602, "SELECT last_value, is_called FROM keep_u")?.results[0] is .Rows { rows: reset_rows, .. } &&
+            reset_rows == [[.Some("42"), .Some("f")]]
+        assert s.query(mut e, 603, "SELECT x FROM ord_t ORDER BY x")?.results[0] is .Rows { rows: ord_rows, .. } &&
+            ord_rows == [[.Some("7")], [.Some("8")]]
+        let sp = s.query(mut e, 604, "BEGIN; CREATE SEQUENCE sp_s; SAVEPOINT p; SELECT nextval('sp_s'); ROLLBACK TO p; SELECT nextval('sp_s'); COMMIT")?
+        assert sp.results[3] is .Rows { rows: sp1, .. } && sp1 == [[.Some("1")]]
+        assert sp.results[5] is .Rows { rows: sp2, .. } && sp2 == [[.Some("2")]]
+        assert s.query(mut e, 605, "CREATE TABLE src_ser(id serial); CREATE TABLE dst_ser(id int DEFAULT nextval('src_ser_id_seq'))")?.results.len() == 2
+        assert s.query(mut e, 606, "DROP TABLE src_ser")?.results[0] is .Failure(ser_dep) && ser_dep.code == "2BP01"
+        assert s.query(mut e, 607, "DROP TABLE src_ser CASCADE; INSERT INTO dst_ser DEFAULT VALUES; SELECT id FROM dst_ser")?.results[2] is .Rows { rows: dst_rows, .. } &&
+            dst_rows == [[.None]]
+    }
+}
+
+@tag("native")
+test "standalone DEFAULT nextval reuses its pre-wait draw across lock-wait retries" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("def_wait_seq")?
+        let e = open_engine("def_wait_seq", .Create)?
+        defer transactions.Engine.close(move e)
+        let s1 = Session.new(0)
+        let s2 = Session.new(0)
+        assert s1.query(mut e, 1, "CREATE SEQUENCE ds; CREATE TABLE dt(id int PRIMARY KEY, v int DEFAULT nextval('ds'))")?.results.len() == 2
+        assert s1.query(mut e, 2, "BEGIN; INSERT INTO dt(id, v) VALUES (1, 99)")?.results.len() == 2
+        let wait_ins = s2.query(mut e, 3, "INSERT INTO dt(id) VALUES (1)")?
+        assert wait_ins.waiting
+        assert s1.query(mut e, 4, "ROLLBACK")?.results == [.Command("ROLLBACK")]
+        assert s2.resume(mut e, 5)?.results == [.Command("INSERT 0 1")]
+        assert s1.query(mut e, 6, "SELECT id, v FROM dt")?.results[0] is .Rows { rows: ins_rows, .. } &&
+            ins_rows == [[.Some("1"), .Some("1")]]
+        assert s1.query(mut e, 7, "SELECT nextval('ds')")?.results[0] is .Rows { rows: nxt, .. } &&
+            nxt == [[.Some("2")]]
+    }
+}
