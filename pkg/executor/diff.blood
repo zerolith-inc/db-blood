@@ -84,6 +84,47 @@ priv fn schemas(db: branches.Database, reader: u64) -> (Vec<Image>, u64) fails {
 
 // Keep the count of namespace reservations read from storage. A caller that
 // recounts the decoded definitions could never notice an orphan.
+priv fn table_rows(db: branches.Database, reader: u64, table: catalog.Table, storage: str)
+    -> Vec<Vec<keys.Value>> fails { branches.Error, catalog.Error } {
+    if !table.view.is_empty() { return [] }
+    let rows: Vec<Vec<keys.Value>> = []
+    let heap = catalog.heap_group(storage)?
+    for item in db.scan(reader, heap.lower, heap.upper)? {
+        let .Some(bytes) = item.value else { fail catalog.Error.Corrupt }
+        let _ = catalog.locator(item.key)?
+        rows.push(catalog.decode_row(table, bytes)?)
+    }
+    rows
+}
+
+priv fn delta_table_edits(db: branches.Database, readers: branches.Comparison, original: u64, reader: u64,
+    old_storage: str, old_table: catalog.Table, new_storage: str, new_table: catalog.Table)
+    -> Vec<catalog.RowChange> fails { branches.Error, catalog.Error } {
+    if !new_table.view.is_empty() { return [] }
+    let pk = catalog.primary_columns(old_table)?
+    if !pk.is_empty() && old_storage == new_storage && pk == catalog.primary_columns(new_table)? {
+        let heap = catalog.heap_group(new_storage)?
+        match try db.changes(readers, heap.lower, heap.upper) {
+            .Ok(diff) => {
+                let deltas = if reader == readers.left { diff.lhs } else { diff.rhs }
+                let old_rows: Vec<Vec<keys.Value>> = []
+                let new_rows: Vec<Vec<keys.Value>> = []
+                for entry in deltas {
+                    let _ = catalog.locator(entry.key)?
+                    if entry.before is .Some(bytes) { old_rows.push(catalog.decode_row(old_table, bytes)?) }
+                    if entry.after is .Some(bytes) { new_rows.push(catalog.decode_row(new_table, bytes)?) }
+                }
+                return catalog.row_diff(old_table, old_rows, new_table, new_rows)?
+            },
+            .Err(.Conflict) => {},
+            .Err(err) => fail err,
+        }
+    }
+    let old_rows = table_rows(db, original, old_table, old_storage)?
+    let new_rows = table_rows(db, reader, new_table, new_storage)?
+    catalog.row_diff(old_table, old_rows, new_table, new_rows)?
+}
+
 priv fn images(db: branches.Database, reader: u64) -> (Vec<Image>, u64) fails { branches.Error, catalog.Error } {
     let (result, reserved) = schemas(db, reader)?
     for i in 0..result.len() {
@@ -279,7 +320,8 @@ priv fn inherited_tables(base: [Image], target: [Image]) -> Map<str, u64> {
 
 // Emit each old row before releasing the table and its indexes. Drop
 // referencing children and views first.
-priv fn drop_tables(base: [Image], inherited: Map<str, u64>, mut items: Edits) fails { catalog.Error } {
+priv fn drop_tables(db: branches.Database, original: u64, common: [Image], base: [Image], inherited: Map<str, u64>, mut items: Edits)
+    fails { branches.Error, catalog.Error } {
     let removed: Vec<u64> = []
     for i in 0..base.len() { if !inherited.contains(base[i].storage) { removed.push(i) } }
     while !removed.is_empty() {
@@ -293,7 +335,8 @@ priv fn drop_tables(base: [Image], inherited: Map<str, u64>, mut items: Edits) f
             let old = base[i]
             if parents.contains(old.storage) { pending.push(i); continue }
             let name = string_value(old.table.name)
-            for edit in catalog.row_diff(old.table, old.rows, old.table, [])? {
+            let old_rows = table_rows(db, original, common[i].table, common[i].storage)?
+            for edit in catalog.row_diff(old.table, old_rows, old.table, [])? {
                 items.prefix.push(row_edit(name, edit, old.table.columns)?)
             }
             items.prefix.push(array([string_value("drop_table"), move name]))
@@ -313,7 +356,7 @@ priv fn schema_names(db: branches.Database, reader: u64) -> Vec<(str, u32)> fail
     result
 }
 
-priv fn side_edits(db: branches.Database, original: u64, reader: u64, common: Vec<Image>)
+priv fn side_edits(db: branches.Database, readers: branches.Comparison, original: u64, reader: u64, common: Vec<Image>)
     -> std.json.Value fails { branches.Error, catalog.Error } {
     let items = Edits { prefix: std.buf.new<std.json.Value>(), suffix: [] }
     // Apply references after both endpoint tables and their rows exist.
@@ -347,7 +390,7 @@ priv fn side_edits(db: branches.Database, original: u64, reader: u64, common: Ve
         if for (_, prior) in before { if prior.oid == seq.oid { break true } } else { false } { continue }
         items.prefix.push(array([string_value("create_sequence"), string_value(display_name(name))]))
     }
-    let target = displayed(move images(db, reader)?.0)
+    let target = displayed(move executor.schemas(db, reader)?.0)
     let base = adopt_names(common, target, moved, mut items)
     let inherited = inherited_tables(base, target)
     // Release a reference before the key or table that it needs can go.
@@ -363,7 +406,7 @@ priv fn side_edits(db: branches.Database, original: u64, reader: u64, common: Ve
             items.prefix.push(array([string_value("drop_primary_key"), string_value(base[i].table.name), string_value(name)]))
         }
     }
-    drop_tables(base, inherited, mut items)?
+    drop_tables(db, original, common, base, inherited, mut items)?
     for name in gone { items.prefix.push(array([string_value("drop_schema"), string_value(name)])) }
     for name in created { items.prefix.push(array([string_value("create_schema"), string_value(name)])) }
     // A view needs the table that it reads.
@@ -393,7 +436,7 @@ priv fn side_edits(db: branches.Database, original: u64, reader: u64, common: Ve
             }
             index_edits(mut items, "drop_index", old, image.indexes)
             index_edits(mut items, "create_index", image, old.indexes)
-            catalog.row_diff(old.table, old.rows, table, image.rows)?
+            delta_table_edits(db, readers, original, reader, common[i].storage, old.table, image.storage, table)?
         } else {
             let columns = std.buf.new<std.json.Value>()
             for field in table.columns { columns.push(column_value(field, .None, .None)?) }
@@ -401,7 +444,8 @@ priv fn side_edits(db: branches.Database, original: u64, reader: u64, common: Ve
             if image.primary is .Some(constraint) { create.push(string_value(constraint)) }
             items.suffix.push(array(move create))
             index_edits(mut items, "create_index", image, [])
-            catalog.row_diff(table, [], table, image.rows)?
+            let new_rows = table_rows(db, reader, table, image.storage)?
+            catalog.row_diff(table, [], table, new_rows)?
         }
         for edit in edits { items.emit(row_edit(name, edit, table.columns)?, false) }
     }
@@ -422,8 +466,8 @@ pub fn pinned_changes(db: branches.Database, readers: branches.Comparison)
     let base = db.position(readers.base)?
     let a = db.position(readers.left)?
     let b = db.position(readers.right)?
-    let original: Vec<Image> = if a == b { [] } else { displayed(move images(db, readers.base)?.0) }
-    let lhs = if a == base { array([]) } else { side_edits(db, readers.base, readers.left, original)? }
-    let rhs = if b == base { array([]) } else { side_edits(db, readers.base, readers.right, original)? }
+    let original: Vec<Image> = if a == b { [] } else { displayed(move schemas(db, readers.base)?.0) }
+    let lhs = if a == base { array([]) } else { side_edits(db, readers, readers.base, readers.left, original)? }
+    let rhs = if b == base { array([]) } else { side_edits(db, readers, readers.base, readers.right, original)? }
     Changes { base, left: a, right: b, lhs, rhs }
 }
