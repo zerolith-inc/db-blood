@@ -277,9 +277,6 @@ class ReviewTest(unittest.TestCase):
         import tempfile
         from pathlib import Path
 
-        carryover_plan = review["carryover_plan"]
-        parse_prior_run = review["parse_prior_run"]
-
         with tempfile.TemporaryDirectory() as tmp:
             origin = Path(tmp, "origin")
             origin.mkdir()
@@ -292,8 +289,13 @@ class ReviewTest(unittest.TestCase):
             g("config", "user.name", "Test")
             (origin / ".ael").mkdir()
             (origin / "docs").mkdir()
+            (origin / "formal").mkdir()
+            (origin / "tools").mkdir()
             (origin / "docs/milestones.md").write_text("# Milestones\n", encoding="utf-8")
             (origin / ".ael/phase1.k").write_text("import ael\n", encoding="utf-8")
+            (origin / "formal/local_process.py").write_text("CLIENT = 1\n", encoding="utf-8")
+            (origin / "formal/local_workspace.py").write_text("WS = 1\n", encoding="utf-8")
+            (origin / "tools/verify").write_text("#!/usr/bin/env bash\n", encoding="utf-8")
             (origin / ".ael/ael.pins").write_text(json.dumps({
                 "entities": {
                     "inv.a": {"verifier_files": {"pkg/alpha/a_tests.blood": {"content_hash": "111"}}},
@@ -365,17 +367,72 @@ class ReviewTest(unittest.TestCase):
             subprocess.run(["git", "clone", "-q", f"file://{origin}", str(clone)], check=True)
             g("fetch", "-q", "origin", "refs/heads/pr:refs/remotes/origin/pr", repo_dir=clone)
             g("checkout", "-q", "main", repo_dir=clone)
+            self.assertFalse(review["commit_exists"](before) if os.getcwd() == str(clone) else False)
             self.assertNotEqual(
                 subprocess.run(["git", "-C", str(clone), "cat-file", "-e", f"{before}^{{commit}}"], capture_output=True).returncode,
                 0,
             )
 
-            # Exercise full main() end-to-end in the fresh clone: must fetch `before`, compute plan once,
-            # and reuse all 3 roles with 0 LLM calls.
             issues = [{"number": 188, "title": "Spec", "body": "Body"}]
             resolved_review_file = str(Path(review["__file__"]).resolve())
             script_bytes = Path(resolved_review_file).read_bytes() + review["DESIGN_SKILL"].read_bytes()
             rule_policy = hashlib.sha256(script_bytes + json.dumps([issues, "review"]).encode()).hexdigest()
+
+            def run_main_case(cwd_path, base_sha, head_sha, before_sha, check_runs, assess_fn):
+                patched = []
+                graph_calls = []
+                orig_graph = review["blood_dependency_graph"]
+
+                def counting_graph(revs):
+                    graph_calls.append(revs)
+                    return orig_graph(revs)
+
+                def fake_request(url, data=None, method=None):
+                    if url.endswith("/pulls/42"):
+                        return {
+                            "state": "open",
+                            "merged": False,
+                            "head": {"sha": head_sha, "repo": {"full_name": review["REPO"]}},
+                            "base": {"sha": base_sha},
+                        }
+                    if "/commits/" in url and url.endswith("/check-runs?per_page=100"):
+                        return {"check_runs": check_runs}
+                    if url.endswith("/check-runs") and method is None:
+                        return {"id": len(patched) + 1}
+                    if "/check-runs/" in url and method == "PATCH":
+                        patched.append((data["conclusion"], data["output"]["title"], data["output"]["summary"]))
+                        return {}
+                    raise AssertionError(f"unexpected API request: {url} {method}")
+
+                orig_cwd = os.getcwd()
+                os.chdir(cwd_path)
+                try:
+                    with (
+                        patch.dict(os.environ, {"PR": "42", "BEFORE": before_sha, "EXPECTED_HEAD": head_sha,
+                                                "GITHUB_RUN_ID": "1", "GH_TOKEN": ""}),
+                        patch.dict(review["main"].__globals__, __file__=resolved_review_file, request=fake_request,
+                                   linked_requests=lambda _: issues, blood_dependency_graph=counting_graph),
+                        patch.dict(review["evaluate"].__globals__, assess=assess_fn),
+                    ):
+                        review["main"]()
+                finally:
+                    os.chdir(orig_cwd)
+                return patched, graph_calls
+
+            # 1a) Force-push with NO eligible prior verdict must NOT fetch missing `before`.
+            no_verdict_calls = []
+            patched_empty, _ = run_main_case(
+                clone, base_orth, head_orth, before, [],
+                lambda instructions, data, prebuilt_payload=None: (no_verdict_calls.append(dict(data)) or ("success", "    No findings")),
+            )
+            self.assertEqual(len(patched_empty), 3)
+            self.assertTrue(all("Full review" in title for _, title, _ in patched_empty))
+            self.assertNotEqual(
+                subprocess.run(["git", "-C", str(clone), "cat-file", "-e", f"{before}^{{commit}}"], capture_output=True).returncode,
+                0,
+            )
+
+            # 1b) Force-pushed rebase with matching prior verdict fetches `before`, computes plan once, and reuses all 3 roles!
             prior_runs = [
                 {
                     "app": {"slug": "github-actions"},
@@ -386,53 +443,16 @@ class ReviewTest(unittest.TestCase):
                 }
                 for role in review["ROLES"]
             ]
-            patched_Titles = []
-            graph_calls = []
-            orig_graph = review["blood_dependency_graph"]
-
-            def counting_graph(revs):
-                graph_calls.append(revs)
-                return orig_graph(revs)
-
-            def fake_request(url, data=None, method=None):
-                if url.endswith("/pulls/42"):
-                    return {
-                        "state": "open",
-                        "merged": False,
-                        "head": {"sha": head_orth, "repo": {"full_name": review["REPO"]}},
-                        "base": {"sha": base_orth},
-                    }
-                if "/commits/" in url and url.endswith("/check-runs?per_page=100"):
-                    return {"check_runs": prior_runs}
-                if url.endswith("/check-runs") and method is None:
-                    return {"id": len(patched_Titles) + 1}
-                if "/check-runs/" in url and method == "PATCH":
-                    patched_Titles.append((data["conclusion"], data["output"]["title"], data["output"]["summary"]))
-                    return {}
-                raise AssertionError(f"unexpected API request: {url} {method}")
 
             def fail_assess(*args, **kwargs):
                 raise AssertionError("assess() must not be called on orthogonal base advance")
 
-            orig_cwd = os.getcwd()
-            os.chdir(clone)
-            try:
-                with (
-                    patch.dict(os.environ, {"PR": "42", "BEFORE": before, "EXPECTED_HEAD": head_orth,
-                                            "GITHUB_RUN_ID": "1", "GH_TOKEN": ""}),
-                    patch.dict(review["main"].__globals__, __file__=resolved_review_file, request=fake_request,
-                               linked_requests=lambda _: issues, blood_dependency_graph=counting_graph),
-                    patch.dict(review["evaluate"].__globals__, assess=fail_assess),
-                ):
-                    review["main"]()
-            finally:
-                os.chdir(orig_cwd)
-
-            self.assertEqual(len(patched_Titles), 3)
-            self.assertTrue(all("Reused identical review" in title for _, title, _ in patched_Titles))
+            patched_orth, graph_calls = run_main_case(clone, base_orth, head_orth, before, prior_runs, fail_assess)
+            self.assertEqual(len(patched_orth), 3)
+            self.assertTrue(all("Reused identical review" in title for _, title, _ in patched_orth))
             self.assertEqual(len(graph_calls), 1)
 
-            # 2) Multi-hop transitive dependent advance on main: delta_pkg -> gamma -> alpha (2 hops!).
+            # 2) End-to-end main() multi-hop transitive dependent advance: delta_pkg -> gamma -> alpha (2 hops!).
             g("checkout", "-q", "main")
             (origin / "pkg/delta_pkg/lib.blood").write_text("pub fn delta_fn() -> u64 { 42 }\n", encoding="utf-8")
             g("commit", "-q", "-am", "main delta_pkg")
@@ -442,36 +462,111 @@ class ReviewTest(unittest.TestCase):
             g("merge", "-q", "--no-edit", "main")
             head_dep = g("rev-parse", "HEAD")
 
-            os.chdir(origin)
-            try:
-                matched, parsed_base, parsed_tree = parse_prior_run(
-                    prior_runs, "review/defect · PR #42", f"42:{rule_policy}:",
-                )
-                self.assertIsNotNone(matched)
-                self.assertEqual((parsed_base, parsed_tree), (old_base, before_tree))
+            dep_payloads = []
+            patched_dep, dep_graphs = run_main_case(
+                origin, base_dep, head_dep, before, prior_runs,
+                lambda instructions, data, prebuilt_payload=None: (
+                    dep_payloads.append((instructions, dict(data))) or ("success", "    No findings")
+                ),
+            )
+            self.assertEqual(len(patched_dep), 3)
+            self.assertTrue(all("Incremental review" in title for _, title, _ in patched_dep))
+            self.assertEqual(len(dep_graphs), 1)
+            self.assertEqual(len(dep_payloads), 3)
+            for _, payload in dep_payloads:
+                self.assertIn("Prior ", payload["previous"])
+                self.assertIn("pkg/delta_pkg/lib.blood", payload["incremental"])
+                self.assertNotIn("pkg/beta/lib.blood", payload["incremental"])
 
-                dep_files = review["changed_paths"](base_dep, head_dep)
-                dep_inputs = {
-                    "contracts": review["context"](base_dep, head_dep, dep_files),
-                    "patch": review["diff"](base_dep, head_dep),
-                    "integration": False,
-                }
-                keep2, same2, delta2 = carryover_plan(
-                    old_base, before_tree, before, base_dep, head_dep, dep_inputs, dep_files, "",
-                )
-                self.assertTrue(keep2)
-                self.assertFalse(same2)
-                self.assertIn("pkg/delta_pkg/lib.blood", delta2)
-                self.assertNotIn("pkg/beta/lib.blood", delta2)
+            # 3) End-to-end main() non-ancestor AND missing old_base fallback -> Full review without crashing!
+            missing_sha = "e" * 40
+            missing_base_runs = [
+                dict(r, external_id=f"42:{rule_policy}:{missing_sha}:{before_tree}")
+                for r in prior_runs
+            ]
+            full_payloads = []
+            patched_missing, _ = run_main_case(
+                origin, base_dep, head_dep, before, missing_base_runs,
+                lambda instructions, data, prebuilt_payload=None: (
+                    full_payloads.append(dict(data)) or ("success", "    No findings")
+                ),
+            )
+            self.assertEqual(len(patched_missing), 3)
+            self.assertTrue(all("Full review" in title for _, title, _ in patched_missing))
+            self.assertTrue(all("previous" not in p for p in full_payloads))
 
-                # Non-ancestor old_base must fall back to full review (keep_old=False).
-                keep3, same3, _ = carryover_plan(
-                    head_orth, before_tree, before, base_dep, head_dep, dep_inputs, dep_files, "",
-                )
-                self.assertFalse(keep3)
-                self.assertFalse(same3)
-            finally:
-                os.chdir(orig_cwd)
+            non_anc_runs = [
+                dict(r, external_id=f"42:{rule_policy}:{head_orth}:{before_tree}")
+                for r in prior_runs
+            ]
+            non_anc_payloads = []
+            patched_non_anc, _ = run_main_case(
+                origin, base_dep, head_dep, before, non_anc_runs,
+                lambda instructions, data, prebuilt_payload=None: (
+                    non_anc_payloads.append(dict(data)) or ("success", "    No findings")
+                ),
+            )
+            self.assertTrue(all("Full review" in title for _, title, _ in patched_non_anc))
+            self.assertTrue(all("previous" not in p for p in non_anc_payloads))
+
+            # 4) Sibling formal/ advance (local_workspace.py PR vs local_process.py on main) MUST run Incremental review,
+            # and same-tree empty base advance on GLOBAL tools/verify MUST NOT reuse!
+            g("checkout", "-q", "-b", "formal-pr", base_dep)
+            (origin / "formal/local_workspace.py").write_text("WS = 2\n", encoding="utf-8")
+            g("commit", "-q", "-am", "formal ws")
+            formal_before = g("rev-parse", "HEAD")
+            formal_before_tree = g("rev-parse", "HEAD^{tree}")
+
+            g("checkout", "-q", "main")
+            (origin / "formal/local_process.py").write_text("CLIENT = 2\n", encoding="utf-8")
+            g("commit", "-q", "-am", "formal client")
+            base_formal = g("rev-parse", "HEAD")
+
+            g("checkout", "-q", "formal-pr")
+            g("merge", "-q", "--no-edit", "main")
+            head_formal = g("rev-parse", "HEAD")
+
+            formal_runs = [
+                dict(r, external_id=f"42:{rule_policy}:{base_dep}:{formal_before_tree}")
+                for r in prior_runs
+            ]
+            formal_payloads = []
+            patched_formal, _ = run_main_case(
+                origin, base_formal, head_formal, formal_before, formal_runs,
+                lambda instructions, data, prebuilt_payload=None: (
+                    formal_payloads.append(dict(data)) or ("success", "    No findings")
+                ),
+            )
+            self.assertTrue(all("Incremental review" in title for _, title, _ in patched_formal))
+            self.assertTrue(all("formal/local_process.py" in p["incremental"] for p in formal_payloads))
+
+            # Empty commit on main (new base SHA with identical tree) + GLOBAL tools/verify PR must NOT bypass GLOBAL check.
+            g("checkout", "-q", "main")
+            g("commit", "-q", "--allow-empty", "-m", "empty base advance")
+            base_same_tree = g("rev-parse", "HEAD")
+            g("checkout", "-q", "-b", "tools-pr", base_formal)
+            (origin / "tools/verify").write_text("#!/usr/bin/env bash\necho ok\n", encoding="utf-8")
+            g("commit", "-q", "-am", "edit tools/verify")
+            tools_before = g("rev-parse", "HEAD")
+            tools_before_tree = g("rev-parse", "HEAD^{tree}")
+            g("checkout", "-q", "-b", "tools-pr-rebased", base_same_tree)
+            (origin / "tools/verify").write_text("#!/usr/bin/env bash\necho ok\n", encoding="utf-8")
+            g("commit", "-q", "-am", "edit tools/verify rebased")
+            tools_head = g("rev-parse", "HEAD")
+
+            tools_runs = [
+                dict(r, external_id=f"42:{rule_policy}:{base_formal}:{tools_before_tree}")
+                for r in prior_runs
+            ]
+            tools_payloads = []
+            patched_tools, _ = run_main_case(
+                origin, base_same_tree, tools_head, tools_before, tools_runs,
+                lambda instructions, data, prebuilt_payload=None: (
+                    tools_payloads.append(dict(data)) or ("success", "    No findings")
+                ),
+            )
+            self.assertTrue(all("Incremental review" in title for _, title, _ in patched_tools))
+            self.assertEqual(len(tools_payloads), 3)
 
     def test_merge_ael_pins_driver_structural_and_fail_closed(self):
         import tempfile
@@ -557,6 +652,7 @@ class ReviewTest(unittest.TestCase):
 
     def test_merge_ael_pins_git_merge_and_rebase_recomputes_or_fails_closed(self):
         import hashlib
+        import shutil
         import subprocess
         import tempfile
         from pathlib import Path
@@ -566,12 +662,17 @@ class ReviewTest(unittest.TestCase):
             bin_dir = Path(tmp, "fakebin")
             bin_dir.mkdir()
             fake_ael = bin_dir / "ael"
+            # Enforce exact --no-daemon and --strict CLI flags whenever invoked by tools/merge-ael-pins.
             fake_ael.write_text(
                 "#!/usr/bin/env python3\n"
                 "import hashlib, json, sys\n"
                 "from pathlib import Path\n"
                 "args = sys.argv[1:]\n"
                 "cmd = args[0]\n"
+                "if '--no-daemon' not in args:\n"
+                "    sys.exit(3)\n"
+                "if cmd == 'check' and '--strict' not in args:\n"
+                "    sys.exit(4)\n"
                 "root = Path(args[args.index('--root') + 1]) if '--root' in args else Path('.')\n"
                 "spec = (root / '.ael/spec.k').read_text(encoding='utf-8')\n"
                 "if '<<<<<<<' in spec:\n"
@@ -608,30 +709,33 @@ class ReviewTest(unittest.TestCase):
             g("init", "-q", "-b", "main")
             g("config", "user.email", "test@example.com")
             g("config", "user.name", "Test")
-            g("config", "merge.ael-pins.driver", f"{driver_path} %O %A %B %P")
+            g("config", "merge.ael-pins.driver", f"{driver_path} %O %A %B %P %S %X %Y")
             (repo / ".gitattributes").write_text(".ael/ael.pins merge=ael-pins\n", encoding="utf-8")
             (repo / ".ael").mkdir()
             (repo / "pkg").mkdir()
             (repo / ".ael/spec.k").write_text('import ael\nstatement = "base"\n', encoding="utf-8")
             base_lines = [f"line {i}\n" for i in range(10)]
             (repo / "pkg/shared_tests.blood").write_text("".join(base_lines), encoding="utf-8")
-            subprocess.run([str(fake_ael), "pin", "--root", str(repo)], check=True, env=env)
+            subprocess.run([str(fake_ael), "pin", "--no-daemon", "--root", str(repo)], check=True, env=env)
             g("add", ".")
             g("commit", "-q", "-m", "base")
             base_sha = g("rev-parse", "HEAD").stdout.strip()
 
-            # Branch feat edits top of shared_tests.blood; main edits bottom (clean text auto-merge, colliding pin hash).
+            # Branch feat edits top of shared_tests.blood, then adds a later commit so feat_sha is a NON-TIP commit!
             g("checkout", "-q", "-b", "feat", base_sha)
             feat_lines = ["line 0 feat\n", *base_lines[1:]]
             (repo / "pkg/shared_tests.blood").write_text("".join(feat_lines), encoding="utf-8")
-            subprocess.run([str(fake_ael), "pin", "--root", str(repo)], check=True, env=env)
+            subprocess.run([str(fake_ael), "pin", "--no-daemon", "--root", str(repo)], check=True, env=env)
             g("commit", "-q", "-am", "feat top edit")
             feat_sha = g("rev-parse", "HEAD").stdout.strip()
+            (repo / "pkg/later.txt").write_text("later\n", encoding="utf-8")
+            g("add", "pkg/later.txt")
+            g("commit", "-q", "-m", "later commit on feat")
 
             g("checkout", "-q", "main")
             main_lines = [*base_lines[:-1], "line 9 main\n"]
             (repo / "pkg/shared_tests.blood").write_text("".join(main_lines), encoding="utf-8")
-            subprocess.run([str(fake_ael), "pin", "--root", str(repo)], check=True, env=env)
+            subprocess.run([str(fake_ael), "pin", "--no-daemon", "--root", str(repo)], check=True, env=env)
             g("commit", "-q", "-am", "main bottom edit")
             main_sha = g("rev-parse", "HEAD").stdout.strip()
 
@@ -648,8 +752,24 @@ class ReviewTest(unittest.TestCase):
                 expected_hash,
             )
 
-            # 2) Clean git rebase recomputes the combined file hash!
-            g("checkout", "-q", "feat")
+            # 2) Single-commit cherry-pick of non-tip commit `feat_sha` recomputes hash even under 4-arg %O %A %B %P!
+            g("config", "merge.ael-pins.driver", f"{driver_path} %O %A %B %P")
+            g("checkout", "-q", "-b", "cherry-clean", main_sha)
+            cp_clean = g("cherry-pick", feat_sha, check=False)
+            self.assertEqual(cp_clean.returncode, 0, cp_clean.stderr)
+            pins_cp = json.loads((repo / ".ael/ael.pins").read_text(encoding="utf-8"))
+            self.assertEqual(
+                pins_cp["entities"]["inv.shared"]["verifier_files"]["pkg/shared_tests.blood"]["content_hash"],
+                expected_hash,
+            )
+
+            # 3) Under 4-arg %O %A %B %P (without %S %X %Y), raw `git merge-tree` must NOT guess from unrelated branch tips!
+            mt_no_labels = g("merge-tree", "--write-tree", main_sha, feat_sha, check=False)
+            self.assertNotEqual(mt_no_labels.returncode, 0)
+
+            # Restore 7-arg %O %A %B %P %S %X %Y and verify clean git rebase!
+            g("config", "merge.ael-pins.driver", f"{driver_path} %O %A %B %P %S %X %Y")
+            g("checkout", "-q", "-b", "rebase-clean", feat_sha)
             rb = g("rebase", "main", check=False)
             self.assertEqual(rb.returncode, 0, rb.stderr)
             pins_rebased = json.loads((repo / ".ael/ael.pins").read_text(encoding="utf-8"))
@@ -658,19 +778,19 @@ class ReviewTest(unittest.TestCase):
                 expected_hash,
             )
 
-            # 3) Two-commit incoming branch where commit 1 edits .ael/spec.k without changing pins and
+            # 4) Two-commit incoming branch where commit 1 edits .ael/spec.k without changing pins and
             # commit 2 changes pins MUST use true merge-base and fail closed on conflicting .ael/spec.k!
             g("checkout", "-q", "-b", "spec-ours", base_sha)
             (repo / ".ael/spec.k").write_text('import ael\nstatement = "ours"\n', encoding="utf-8")
             (repo / "pkg/shared_tests.blood").write_text("".join(main_lines), encoding="utf-8")
-            subprocess.run([str(fake_ael), "pin", "--root", str(repo)], check=True, env=env)
+            subprocess.run([str(fake_ael), "pin", "--no-daemon", "--root", str(repo)], check=True, env=env)
             g("commit", "-q", "-am", "ours spec and pin")
 
             g("checkout", "-q", "-b", "spec-theirs", base_sha)
             (repo / ".ael/spec.k").write_text('import ael\nstatement = "theirs"\n', encoding="utf-8")
             g("commit", "-q", "-am", "theirs spec without pin change")
             (repo / "pkg/shared_tests.blood").write_text("".join(feat_lines), encoding="utf-8")
-            subprocess.run([str(fake_ael), "pin", "--root", str(repo)], check=True, env=env)
+            subprocess.run([str(fake_ael), "pin", "--no-daemon", "--root", str(repo)], check=True, env=env)
             g("commit", "-q", "-am", "theirs pin change")
 
             g("checkout", "-q", "spec-ours")
@@ -681,11 +801,11 @@ class ReviewTest(unittest.TestCase):
             self.assertIn(".ael/ael.pins", unmerged_spec)
             g("merge", "--abort")
 
-            # 4) True line conflict inside pinned verifier file MUST fail closed (never pin conflict markers).
+            # 5) True line conflict inside pinned verifier file MUST fail closed (never pin conflict markers).
             g("checkout", "-q", "-b", "conflict-branch", base_sha)
             bad_lines = [*base_lines[:-1], "line 9 conflicting\n"]
             (repo / "pkg/shared_tests.blood").write_text("".join(bad_lines), encoding="utf-8")
-            subprocess.run([str(fake_ael), "pin", "--root", str(repo)], check=True, env=env)
+            subprocess.run([str(fake_ael), "pin", "--no-daemon", "--root", str(repo)], check=True, env=env)
             g("commit", "-q", "-am", "conflicting bottom edit")
 
             mg = g("merge", "main", check=False)
@@ -693,6 +813,75 @@ class ReviewTest(unittest.TestCase):
             unmerged = g("diff", "--name-only", "--diff-filter=U").stdout.splitlines()
             self.assertIn("pkg/shared_tests.blood", unmerged)
             self.assertIn(".ael/ael.pins", unmerged)
+
+        # 6) Unconditionally verify real BLAKE3 `ael pin --no-daemon` + `ael check --no-daemon --strict`
+        # across clean `git merge` and `git rebase` using the real AEL CLI resolved by `find_ael_command()`.
+        driver_mod = runpy.run_path(str(driver_path))
+        real_ael_cmd = driver_mod["find_ael_command"]()
+        self.assertIsNotNone(real_ael_cmd)
+        with tempfile.TemporaryDirectory() as real_tmp:
+            rrepo = Path(real_tmp, "real_ael_repo")
+            rrepo.mkdir()
+
+            def rg(*args, check=True):
+                return subprocess.run(
+                    ["git", "-C", str(rrepo), *args],
+                    check=check,
+                    capture_output=True,
+                    text=True,
+                )
+
+            rg("init", "-q", "-b", "main")
+            rg("config", "user.email", "test@example.com")
+            rg("config", "user.name", "Test")
+            rg("config", "merge.ael-pins.driver", f"{driver_path} %O %A %B %P %S %X %Y")
+            (rrepo / ".gitattributes").write_text(".ael/ael.pins merge=ael-pins\n", encoding="utf-8")
+            (rrepo / ".ael").mkdir()
+            shutil.copyfile(".ael/kcl.mod", rrepo / ".ael/kcl.mod")
+            (rrepo / ".ael/spec.k").write_text(
+                'import ael\nimport ael.ref\nimport ael.impl\n'
+                'ael.Requirement("req") { title = "Req", statement = "Req." }\n'
+                'ael.Component("comp") { title = "Comp", statement = "Comp.", satisfies = [ref.requirement("req")], '
+                'preserves = [ref.invariant("inv")] }\n'
+                'ael.Invariant("inv") { title = "Inv", statement = "Inv.", scope = [ref.component("comp")] }\n'
+                'impl.Bind(ref.component("comp")) { owns = [impl.glob("check.sh")] }\n'
+                'impl.Bind(ref.invariant("inv")) { verified_by = [impl.file("check.sh", purpose = "Check.")] }\n',
+                encoding="utf-8",
+            )
+            lines0 = [f"# line {i}\n" for i in range(10)]
+            (rrepo / "check.sh").write_text("".join(lines0), encoding="utf-8")
+            subprocess.run([*real_ael_cmd, "pin", "--no-daemon", "--root", str(rrepo)], check=True, capture_output=True)
+            rg("add", ".")
+            rg("commit", "-q", "-m", "base")
+            rbase = rg("rev-parse", "HEAD").stdout.strip()
+
+            rg("checkout", "-q", "-b", "rfeat", rbase)
+            (rrepo / "check.sh").write_text("".join(["# feat 0\n", *lines0[1:]]), encoding="utf-8")
+            subprocess.run([*real_ael_cmd, "pin", "--no-daemon", "--root", str(rrepo)], check=True, capture_output=True)
+            rg("commit", "-q", "-am", "rfeat")
+            rfeat_sha = rg("rev-parse", "HEAD").stdout.strip()
+
+            rg("checkout", "-q", "main")
+            (rrepo / "check.sh").write_text("".join([*lines0[:-1], "# main 9\n"]), encoding="utf-8")
+            subprocess.run([*real_ael_cmd, "pin", "--no-daemon", "--root", str(rrepo)], check=True, capture_output=True)
+            rg("commit", "-q", "-am", "rmain")
+            rmain_sha = rg("rev-parse", "HEAD").stdout.strip()
+
+            rg("checkout", "-q", "-b", "rmerge", rmain_sha)
+            mg_real = rg("merge", "--no-edit", rfeat_sha, check=False)
+            self.assertEqual(mg_real.returncode, 0, mg_real.stderr)
+            self.assertEqual(
+                subprocess.run([*real_ael_cmd, "check", "--no-daemon", "--strict", "--root", str(rrepo)], capture_output=True).returncode,
+                0,
+            )
+
+            rg("checkout", "-q", "rfeat")
+            rb_real = rg("rebase", "main", check=False)
+            self.assertEqual(rb_real.returncode, 0, rb_real.stderr)
+            self.assertEqual(
+                subprocess.run([*real_ael_cmd, "check", "--no-daemon", "--strict", "--root", str(rrepo)], capture_output=True).returncode,
+                0,
+            )
 
 
 if __name__ == "__main__":

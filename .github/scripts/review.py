@@ -314,6 +314,14 @@ def prior(runs, name, prefix):
             return run
 
 
+def commit_exists(sha):
+    return (
+        bool(re.fullmatch("[0-9a-f]{40}", sha))
+        and sha != "0" * 40
+        and subprocess.run(["git", "cat-file", "-e", f"{sha}^{{commit}}"], capture_output=True).returncode == 0
+    )
+
+
 def is_ancestor(ancestor, descendant):
     return subprocess.run(["git", "merge-base", "--is-ancestor", ancestor, descendant]).returncode == 0
 
@@ -321,7 +329,7 @@ def is_ancestor(ancestor, descendant):
 def ensure_commit(sha, remote="origin"):
     if not re.fullmatch("[0-9a-f]{40}", sha) or sha == "0" * 40:
         return False
-    if subprocess.run(["git", "cat-file", "-e", f"{sha}^{{commit}}"], capture_output=True).returncode == 0:
+    if commit_exists(sha):
         return True
     cmd = ["git", "fetch", "--no-tags", "--quiet", remote, sha]
     token = os.environ.get("GH_TOKEN", "").strip()
@@ -339,7 +347,49 @@ def ensure_commit(sha, remote="origin"):
             sha,
         ]
     subprocess.run(cmd, capture_output=True)
-    return subprocess.run(["git", "cat-file", "-e", f"{sha}^{{commit}}"], capture_output=True).returncode == 0
+    return commit_exists(sha)
+
+
+def bounded_git_output(args, limit):
+    proc = subprocess.Popen(["git", *args], stdout=subprocess.PIPE)
+    chunks = []
+    total = 0
+    overflow = False
+    try:
+        assert proc.stdout is not None
+        while True:
+            piece = proc.stdout.read(65536)
+            if not piece:
+                break
+            total += len(piece)
+            if total > limit:
+                overflow = True
+                proc.terminate()
+                break
+            chunks.append(piece)
+    finally:
+        if proc.stdout:
+            proc.stdout.close()
+        rc = proc.wait()
+    if overflow:
+        return None, True
+    if rc not in (0, 1):
+        raise subprocess.CalledProcessError(rc, ["git", *args])
+    return b"".join(chunks).decode(errors="replace").rstrip("\n"), False
+
+
+def patch_delta_text(old_code, new_code, limit):
+    with tempfile.TemporaryDirectory() as tmp:
+        old_path = Path(tmp, "previous_pr.patch")
+        new_path = Path(tmp, "current_pr.patch")
+        old_path.write_text(old_code + ("\n" if old_code else ""), encoding="utf-8")
+        new_path.write_text(new_code + ("\n" if new_code else ""), encoding="utf-8")
+        out, overflow = bounded_git_output(
+            ["diff", "--no-index", "--no-ext-diff", "--no-textconv", "--patience", "-U2",
+             str(old_path), str(new_path)],
+            limit,
+        )
+        return out, overflow
 
 
 def changed_paths(base_rev, head_rev):
@@ -421,7 +471,7 @@ def blood_dependency_graph(revisions):
                 dir_to_pkg[Path(path).parts[1]] = pkg_name
             deps = {f"pkg:{d}" for d in dep_re.findall(text) if d != pkg_name}
             edges.setdefault(unit, set()).update(deps)
-    edges.setdefault("formal:harness", set()).add("pkg:zerolith")
+    edges.setdefault("formal", set()).add("pkg:zerolith")
     return dir_to_pkg, edges
 
 
@@ -441,10 +491,8 @@ def path_unit(path, dir_to_pkg):
         return "pkg:zerolith"
     if parts[:2] == ("verification", "rust"):
         return "verification:rust"
-    if parts[:3] == ("formal", "postgres", "harness"):
-        return "formal:harness"
     if parts[0] == "formal":
-        return f"formal:{'/'.join(parts[1:])}"
+        return "formal"
     if parts[0] == "docs" or (len(parts) == 1 and path.endswith(".md")):
         return f"doc:{path}"
     return "GLOBAL"
@@ -455,10 +503,7 @@ def reachable_units(seeds, edges):
     stack = list(seeds)
     while stack:
         cur = stack.pop()
-        extra = set(edges.get(cur, ()))
-        if cur.startswith("formal:") and cur != "formal:harness":
-            extra.update(("formal:harness", "pkg:zerolith"))
-        for nxt in extra:
+        for nxt in edges.get(cur, ()):
             if nxt not in seen:
                 seen.add(nxt)
                 stack.append(nxt)
@@ -476,78 +521,88 @@ def parse_prior_run(runs, name, rule_prefix):
 
 
 def carryover_plan(old_base, old_head_tree, before, base, head, inputs, cur_files, dispute):
-    import difflib
-
-    head_tree = git("rev-parse", head + "^{tree}")
-    same_base_tree = git("rev-parse", old_base + "^{tree}") == git("rev-parse", base + "^{tree}")
-    if same_base_tree:
-        if old_head_tree == head_tree:
-            return True, True, None
-        if dispute:
-            return False, False, None
-        if ensure_commit(before) and is_ancestor(before, head):
-            return True, False, diff(before, head)
-        return False, False, None
-
-    if dispute or inputs.get("integration") or not ensure_commit(before):
-        return False, False, None
     try:
+        head_tree = git("rev-parse", head + "^{tree}")
+        if old_base == base:
+            if old_head_tree == head_tree:
+                return True, True, None
+            if dispute:
+                return False, False, None
+            if ensure_commit(before) and is_ancestor(before, head):
+                delta_out, overflow = bounded_git_output(
+                    ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "-U3", before, head],
+                    MAX_INPUT_BYTES,
+                )
+                return True, False, ("x" * (MAX_INPUT_BYTES + 1) if overflow else delta_out)
+            return False, False, None
+
+        if dispute or inputs.get("integration"):
+            return False, False, None
+        if not commit_exists(old_base) or not is_ancestor(old_base, base):
+            return False, False, None
+        if not ensure_commit(before):
+            return False, False, None
         before_tree = git("rev-parse", before + "^{tree}")
+        if before_tree != old_head_tree:
+            return False, False, None
+
+        old_files = changed_paths(old_base, before)
+        base_files = changed_paths(old_base, base)
+        old_contracts = context(old_base, before, old_files)
+        old_code = code_diff(old_base, before)
+        new_code = code_diff(base, head)
+
+        dir_to_pkg, edges = blood_dependency_graph((old_base, base, head))
+        pr_non_pin = [f for f in set(old_files) | set(cur_files) if f and f != ".ael/ael.pins"]
+        base_non_pin = [f for f in base_files if f and f != ".ael/ael.pins"]
+        pr_units = {path_unit(f, dir_to_pkg) for f in pr_non_pin}
+        base_units = {path_unit(f, dir_to_pkg) for f in base_non_pin}
+        pr_reach = reachable_units(pr_units, edges)
+        base_reach = reachable_units(base_units, edges)
+
+        orthogonal = (
+            old_code == new_code
+            and pin_binding_delta(old_base, before) == pin_binding_delta(base, head)
+            and old_contracts == inputs.get("contracts")
+            and "GLOBAL" not in (pr_units | base_units)
+            and pr_reach.isdisjoint(base_units)
+            and base_reach.isdisjoint(pr_units)
+        )
+        if orthogonal:
+            return True, True, None
+
+        if old_code == new_code:
+            patch_section = "PR code diff against base is unchanged across the base advance."
+        else:
+            patch_diff, overflow = patch_delta_text(old_code, new_code, MAX_INPUT_BYTES)
+            if overflow:
+                return True, False, "x" * (MAX_INPUT_BYTES + 1)
+            patch_section = f"Changes to PR diff since previous review:\n{patch_diff}"
+
+        related_base_files = []
+        contract_paths = set((inputs.get("contracts") or {}).keys())
+        for f in base_non_pin:
+            u = path_unit(f, dir_to_pkg)
+            if ("GLOBAL" in pr_units or u == "GLOBAL" or f in contract_paths
+                    or u in pr_reach or not reachable_units({u}, edges).isdisjoint(pr_units)):
+                related_base_files.append(f)
+
+        if related_base_files:
+            budget = max(1, MAX_INPUT_BYTES - len(patch_section.encode("utf-8")))
+            scoped_base_diff, overflow = bounded_git_output(
+                ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "-U1",
+                 old_base, base, "--", *related_base_files],
+                budget,
+            )
+            if overflow:
+                return True, False, "x" * (MAX_INPUT_BYTES + 1)
+            base_section = f"Base branch changes in related scopes ({old_base[:8]}..{base[:8]}):\n{scoped_base_diff}"
+        else:
+            base_section = f"No base branch changes in related scopes ({old_base[:8]}..{base[:8]})."
+
+        return True, False, patch_section + "\n\n" + base_section
     except subprocess.CalledProcessError:
         return False, False, None
-    if before_tree != old_head_tree or not is_ancestor(old_base, base):
-        return False, False, None
-
-    old_files = changed_paths(old_base, before)
-    base_files = changed_paths(old_base, base)
-    old_contracts = context(old_base, before, old_files)
-    old_code = code_diff(old_base, before)
-    new_code = code_diff(base, head)
-
-    dir_to_pkg, edges = blood_dependency_graph((old_base, base, head))
-    pr_non_pin = [f for f in set(old_files) | set(cur_files) if f and f != ".ael/ael.pins"]
-    base_non_pin = [f for f in base_files if f and f != ".ael/ael.pins"]
-    pr_units = {path_unit(f, dir_to_pkg) for f in pr_non_pin}
-    base_units = {path_unit(f, dir_to_pkg) for f in base_non_pin}
-    pr_reach = reachable_units(pr_units, edges)
-    base_reach = reachable_units(base_units, edges)
-
-    orthogonal = (
-        old_code == new_code
-        and pin_binding_delta(old_base, before) == pin_binding_delta(base, head)
-        and old_contracts == inputs.get("contracts")
-        and "GLOBAL" not in (pr_units | base_units)
-        and pr_reach.isdisjoint(base_units)
-        and base_reach.isdisjoint(pr_units)
-    )
-    if orthogonal:
-        return True, True, None
-
-    if old_code == new_code:
-        patch_section = "PR code diff against base is unchanged across the base advance."
-    else:
-        patch_lines = list(difflib.unified_diff(
-            old_code.splitlines(), new_code.splitlines(),
-            fromfile="previous_pr.patch", tofile="current_pr.patch", lineterm="", n=2,
-        ))
-        patch_section = "Changes to PR diff since previous review:\n" + "\n".join(patch_lines)
-
-    related_base_files = []
-    contract_paths = set((inputs.get("contracts") or {}).keys())
-    for f in base_non_pin:
-        u = path_unit(f, dir_to_pkg)
-        if ("GLOBAL" in pr_units or u == "GLOBAL" or f in contract_paths
-                or u in pr_reach or not reachable_units({u}, edges).isdisjoint(pr_units)):
-            related_base_files.append(f)
-
-    if related_base_files:
-        scoped_base_diff = git("diff", "--no-ext-diff", "--no-textconv", "--no-renames", "-U1",
-                               old_base, base, "--", *related_base_files)
-        base_section = f"Base branch changes in related scopes ({old_base[:8]}..{base[:8]}):\n{scoped_base_diff}"
-    else:
-        base_section = f"No base branch changes in related scopes ({old_base[:8]}..{base[:8]})."
-
-    return True, False, patch_section + "\n\n" + base_section
 
 
 def evaluate(role, inputs, old, same, dispute, delta, *, guide=None):

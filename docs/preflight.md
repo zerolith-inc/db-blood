@@ -28,7 +28,7 @@ In a new clone, inspect existing settings and hooks with `git config --get core.
 ```sh
 git config --local core.hooksPath .githooks
 git config --local merge.ael-pins.name "Recompute AEL verifier hashes across branch merges"
-git config --local merge.ael-pins.driver "tools/merge-ael-pins %O %A %B %P"
+git config --local merge.ael-pins.driver "tools/merge-ael-pins %O %A %B %P %S %X %Y"
 ```
 
 To avoid recurring conflicts across parallel pull requests, ship each independently verifiable single concern (target `<= 1,500` changed lines and `<= 25` files) directly to `main`, place new regression tests in dedicated `*_tests.blood` files rather than appending to crowded shared test files, and update a branch from `main` once when ready to merge instead of rebasing repeatedly mid-review.

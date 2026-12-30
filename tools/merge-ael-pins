@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-"""Git custom merge driver for .ael/ael.pins (%O %A %B %P).
+"""Git custom merge driver for .ael/ael.pins (%O %A %B %P [%S %X %Y]).
 
-Resolves disjoint pin updates structurally and, when merging/rebasing Git commits,
-recomputes BLAKE3 verifier and signature hashes on the merged tree via `ael pin`
-while failing closed if any `.ael/` specification or pinned file has conflicts.
+Resolves disjoint pin updates structurally and, when merging/rebasing/cherry-picking
+Git commits, recomputes BLAKE3 verifier and signature hashes on the merged tree via
+`ael pin` while failing closed if any `.ael/` specification or pinned file conflicts.
 """
-import io
 import json
 import os
 from pathlib import Path
@@ -18,14 +17,11 @@ import tempfile
 
 SECTION_ORDER = ("signatures", "verifier_files", "verifier_symbols")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
-
-
-def git_bytes(*args):
-    return subprocess.check_output(["git", *args])
+HEX_PREFIX_RE = re.compile(r"^[0-9a-f]{7,40}$")
 
 
 def git_text(*args):
-    return git_bytes(*args).decode("utf-8", errors="replace").strip()
+    return subprocess.check_output(["git", *args]).decode("utf-8", errors="replace").strip()
 
 
 def load_pins(path):
@@ -176,6 +172,8 @@ def batch_commit_blobs(commits, rel_path):
 
 
 def resolve_commit(ref):
+    if not ref or ref.startswith("-"):
+        return None
     p = subprocess.run(
         ["git", "rev-parse", "--verify", "-q", f"{ref}^{{commit}}"],
         capture_output=True,
@@ -187,20 +185,81 @@ def resolve_commit(ref):
     return sha if SHA_RE.fullmatch(sha) else None
 
 
+def parse_conflict_label(label):
+    if not label:
+        return None, False
+    raw = label.strip()
+    is_parent = False
+    if raw.startswith("parent of "):
+        is_parent = True
+        raw = raw[len("parent of "):].strip()
+    if not raw or raw == "merged common ancestors":
+        return None, is_parent
+    direct = resolve_commit(raw)
+    if direct:
+        return (resolve_commit(f"{direct}^") if is_parent else direct), is_parent
+    first = raw.split(" ", 1)[0]
+    if HEX_PREFIX_RE.fullmatch(first):
+        sha = resolve_commit(first)
+        if sha:
+            return (resolve_commit(f"{sha}^") if is_parent else sha), is_parent
+    return None, is_parent
+
+
 def git_path(rel):
     p = subprocess.run(["git", "rev-parse", "--git-path", rel], capture_output=True, text=True)
     return Path(p.stdout.strip()) if p.returncode == 0 and p.stdout.strip() else None
 
 
-def is_sequencer_pick():
-    for rel in ("REBASE_HEAD", "CHERRY_PICK_HEAD", "rebase-merge", "rebase-apply"):
+def parent_cherry_pick_commits():
+    pid = os.getppid()
+    for _ in range(4):
+        if pid <= 1:
+            break
+        cmdline_path = Path(f"/proc/{pid}/cmdline")
+        if not cmdline_path.is_file():
+            break
+        try:
+            tokens = [t for t in cmdline_path.read_bytes().decode("utf-8", errors="replace").split("\0") if t]
+        except OSError:
+            break
+        if tokens and Path(tokens[0]).name == "git" and "cherry-pick" in tokens[1:]:
+            idx = tokens.index("cherry-pick", 1) + 1
+            found = []
+            for tok in tokens[idx:]:
+                if tok.startswith("-"):
+                    continue
+                sha = resolve_commit(tok)
+                if sha and sha not in found:
+                    found.append(sha)
+            if found:
+                return found
+        status_path = Path(f"/proc/{pid}/status")
+        if not status_path.is_file():
+            break
+        next_pid = 0
+        try:
+            for line in status_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                if line.startswith("PPid:"):
+                    next_pid = int(line.split()[1])
+                    break
+        except (OSError, ValueError, IndexError):
+            break
+        pid = next_pid
+    return []
+
+
+def is_sequencer_pick(base_label=None):
+    if base_label and base_label.strip().startswith("parent of "):
+        return True
+    for rel in ("REBASE_HEAD", "CHERRY_PICK_HEAD", "rebase-merge", "rebase-apply", "sequencer"):
         fp = git_path(rel)
         if fp and fp.exists():
             return True
-    return False
+    return bool(parent_cherry_pick_commits())
 
 
-def candidate_commits():
+def active_operation_commits():
     seen = []
 
     def add(ref):
@@ -222,27 +281,38 @@ def candidate_commits():
             if len(parts) >= 2 and parts[0] in ("pick", "p", "reword", "r", "edit", "e", "squash", "s", "fixup", "f", "merge", "m"):
                 add(parts[1])
                 break
-    for seq_path in ("rebase-merge/stopped-sha", "rebase-apply/original-commit", "rebase-merge/orig-head"):
+    todo_file = git_path("sequencer/todo")
+    if todo_file and todo_file.is_file():
+        for line in todo_file.read_text(encoding="utf-8", errors="replace").splitlines():
+            parts = line.strip().split()
+            if len(parts) >= 2 and parts[0] in ("pick", "revert"):
+                add(parts[1])
+                break
+    for seq_path in ("rebase-merge/stopped-sha", "rebase-apply/original-commit"):
         fp = git_path(seq_path)
         if fp and fp.is_file():
             add(fp.read_text(encoding="utf-8", errors="replace").strip())
-
-    if len(seen) < 2:
-        refs = subprocess.run(
-            ["git", "for-each-ref", "--sort=-committerdate", "--format=%(objectname)", "refs/heads", "refs/remotes"],
-            capture_output=True,
-            text=True,
-        )
-        if refs.returncode == 0:
-            for line in refs.stdout.splitlines()[:64]:
-                sha = line.strip()
-                if SHA_RE.fullmatch(sha) and sha not in seen:
-                    seen.append(sha)
+    for sha in parent_cherry_pick_commits():
+        if sha not in seen:
+            seen.append(sha)
     return seen
 
 
-def identify_merge_commits(base_oid, ours_oid, theirs_oid, rel_path):
-    commits = candidate_commits()
+def identify_merge_commits(base_oid, ours_oid, theirs_oid, rel_path, labels=None):
+    base_label, ours_label, theirs_label = labels if labels else (None, None, None)
+    commits = []
+    labeled_base = None
+    labeled_is_parent = False
+    if base_label:
+        labeled_base, labeled_is_parent = parse_conflict_label(base_label)
+    for lbl in (ours_label, theirs_label):
+        sha, _ = parse_conflict_label(lbl)
+        if sha and sha not in commits:
+            commits.append(sha)
+    for sha in active_operation_commits():
+        if sha not in commits:
+            commits.append(sha)
+
     blobs = batch_commit_blobs(commits, rel_path)
     ours_commit = next((c for c in commits if blobs.get(c) == ours_oid), None)
     if not ours_commit:
@@ -255,20 +325,23 @@ def identify_merge_commits(base_oid, ours_oid, theirs_oid, rel_path):
         return None
 
     base_candidates = []
-    if is_sequencer_pick():
+    if labeled_base:
+        base_candidates.append(labeled_base)
+    if labeled_is_parent or is_sequencer_pick(base_label):
         for ref in (f"{theirs_commit}^", "REBASE_HEAD^", "CHERRY_PICK_HEAD^"):
             sha = resolve_commit(ref)
             if sha and sha not in base_candidates:
                 base_candidates.append(sha)
-    p = subprocess.run(
-        ["git", "merge-base", ours_commit, theirs_commit],
-        capture_output=True,
-        text=True,
-    )
-    if p.returncode == 0:
-        mb = p.stdout.strip()
-        if SHA_RE.fullmatch(mb) and mb not in base_candidates:
-            base_candidates.append(mb)
+    else:
+        p = subprocess.run(
+            ["git", "merge-base", ours_commit, theirs_commit],
+            capture_output=True,
+            text=True,
+        )
+        if p.returncode == 0:
+            mb = p.stdout.strip()
+            if SHA_RE.fullmatch(mb) and mb not in base_candidates:
+                base_candidates.append(mb)
 
     base_blobs = batch_commit_blobs(base_candidates, rel_path)
     base_commit = next((c for c in base_candidates if base_blobs.get(c) == base_oid), None)
@@ -278,19 +351,43 @@ def identify_merge_commits(base_oid, ours_oid, theirs_oid, rel_path):
 
 
 def find_ael_command():
-    if shutil.which("ael"):
-        return ["ael"]
+    direct = shutil.which("ael")
+    if direct:
+        return [direct]
     if shutil.which("nix"):
-        return [
-            "nix",
-            "--extra-experimental-features",
-            "nix-command flakes",
-            "develop",
-            "--no-update-lock-file",
-            "-c",
-            "ael",
-        ]
+        flake_root = Path(__file__).resolve().parents[1]
+        p = subprocess.run(
+            [
+                "nix",
+                "--extra-experimental-features",
+                "nix-command flakes",
+                "build",
+                "--no-link",
+                "--no-update-lock-file",
+                "--print-out-paths",
+                f"{flake_root}#ael",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if p.returncode == 0:
+            lines = [line.strip() for line in p.stdout.splitlines() if line.strip()]
+            if lines:
+                candidate = Path(lines[-1], "bin", "ael")
+                if candidate.is_file():
+                    return [str(candidate)]
     return None
+
+
+def extract_tree_streaming(tree_oid, dest_dir):
+    proc = subprocess.Popen(["git", "archive", tree_oid], stdout=subprocess.PIPE)
+    try:
+        with tarfile.open(fileobj=proc.stdout, mode="r|") as tar:
+            tar.extractall(dest_dir, filter="data")
+    finally:
+        if proc.stdout:
+            proc.stdout.close()
+    return proc.wait() == 0
 
 
 def repin_merged_tree(commits, rel_path, merged_doc, ours_doc, theirs_doc):
@@ -333,9 +430,8 @@ def repin_merged_tree(commits, rel_path, merged_doc, ours_doc, theirs_doc):
         return None
 
     with tempfile.TemporaryDirectory(prefix="zdb-ael-pins-") as tmp:
-        archive = git_bytes("archive", tree_oid)
-        with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
-            tar.extractall(tmp, filter="data")
+        if not extract_tree_streaming(tree_oid, tmp):
+            return None
         pin_target = Path(tmp, rel_path)
         pin_target.parent.mkdir(parents=True, exist_ok=True)
         pin_target.write_text(json.dumps(merged_doc, indent=2) + "\n", encoding="utf-8")
@@ -367,11 +463,12 @@ def repin_merged_tree(commits, rel_path, merged_doc, ours_doc, theirs_doc):
 
 def main(argv=None):
     args = sys.argv[1:] if argv is None else list(argv)
-    if len(args) < 3 or len(args) > 4:
-        sys.stderr.write("usage: tools/merge-ael-pins <base> <ours> <theirs> [path]\n")
+    if len(args) not in (3, 4, 7):
+        sys.stderr.write("usage: tools/merge-ael-pins <base> <ours> <theirs> [path [base_label ours_label theirs_label]]\n")
         return 2
     base_file, ours_file, theirs_file = args[0], args[1], args[2]
-    rel_path = args[3] if len(args) == 4 else ".ael/ael.pins"
+    rel_path = args[3] if len(args) >= 4 else ".ael/ael.pins"
+    labels = (args[4], args[5], args[6]) if len(args) == 7 else None
 
     try:
         base_doc = load_pins(base_file)
@@ -382,7 +479,7 @@ def main(argv=None):
         base_oid = blob_oid(base_file)
         ours_oid = blob_oid(ours_file)
         theirs_oid = blob_oid(theirs_file)
-        commits = identify_merge_commits(base_oid, ours_oid, theirs_oid, rel_path)
+        commits = identify_merge_commits(base_oid, ours_oid, theirs_oid, rel_path, labels=labels)
         if commits is not None:
             repinned = repin_merged_tree(commits, rel_path, merged_doc, ours_doc, theirs_doc)
             if repinned is not None:
