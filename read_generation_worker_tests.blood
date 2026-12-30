@@ -1,0 +1,68 @@
+namespace zerolith
+
+priv fn replace_read_generation(mut db: branches.Database)
+    needs { std.sys.Fs, commit.Events } fails { std.sys.IoError, branches.Error, commit.Error } {
+    for i in 66..=128u64 {
+        let _ = db.apply(i, .Write { branch: 0, changes: [
+            .{ key: [1], value: .Some([i.to_u8()]) }, .{ key: [2], value: .None },
+        ] })?
+    }
+    let latest = db.acquire(128, .Branch { id: 0, at: .Head })?
+    let (head, fresh) = db.shared_read_image(latest)?
+    defer branches.release_read_image(move fresh)
+    let checked = branches.ReadChecks.new()
+    assert fresh.get_at(head, [1], mut checked) == .Some([128])
+    assert fresh.get_at(head, [2], mut checked).is_none()
+    db.finish(latest)?
+}
+
+@tag("native")
+test "parallel read worker owns the last pin after cache eviction and chunk merge" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let db = branches.Database.open("data", .Create, .{ bytes: [2; 16] })?
+        defer branches.Database.close(move db)
+        let seed = db.acquire(0, .Branch { id: 0, at: .Head })?
+        let (_, base) = db.shared_read_image(seed)?
+        branches.release_read_image(move base)
+        db.finish(seed)?
+
+        // Pin one sealed chunk and one tail node. Publishing through 128
+        // replaces both, leaving only the queued worker holding the old image.
+        for i in 1..=65u64 {
+            let _ = db.apply(i, .Write { branch: 0, changes: [
+                .{ key: [if i == 65 { 2u8 } else { 1u8 }], value: .Some([i.to_u8()]) },
+            ] })?
+        }
+        let reader = db.acquire(65, .Branch { id: 0, at: .Head })?
+        let (cut, image) = db.shared_read_image(reader)?
+        let queue: std.sync.Channel<branches.ReadImage> = std.sync.Channel.new(1)
+        defer std.sync.Channel.close_drain(move queue) { move pin => branches.release_read_image(move pin) }
+        if move queue.try_send(move image) is .Err(err) {
+            match move err {
+                .Full { item } | .Closed { item } => branches.release_read_image(move item),
+            }
+            fail NotFound {}
+        }
+        let started = std.sync.Latch.new(1)
+        let published = std.sync.Latch.new(1)
+        scope {
+            let task = fork {
+                let .Ok(pin) = queue.try_recv() else { fail NotFound {} }
+                defer branches.release_read_image(move pin)
+                let checked = branches.ReadChecks.new()
+                let before = pin.get_at(cut, [1], mut checked)
+                started.count_down()
+                published.wait_timeout(std.time.millis(10000)) && before == .Some([64]) &&
+                    pin.get_at(cut, [1], mut checked) == before && pin.get_at(cut, [2], mut checked) == .Some([65])
+            }
+            assert started.wait_timeout(std.time.millis(10000))
+            let replacement: Option<()> = try replace_read_generation(mut db)
+            published.count_down()
+            let result = std.tasks.Task.join(move task)?
+            assert result
+            assert replacement.is_some()
+        }
+        db.finish(reader)?
+    }
+}
