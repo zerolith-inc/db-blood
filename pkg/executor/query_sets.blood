@@ -82,6 +82,13 @@ priv fn value_rows(mut effects: ScalarEffects, data: CatalogData, query: std.jso
         rows.push(move values)
     }
     for col in mut result.columns { col.field.oid = catalog_output_type(col.field.oid) }
+    let val_slots: Vec<u64> = []
+    let val_cacheable = for r_cells in rows {
+        if !(for cell in r_cells { if !collect_outer_refs(cell, 0, mut val_slots) { break false } } else { true }) {
+            break false
+        }
+    } else { true }
+    result.independent_set = val_cacheable && val_slots.is_empty()
     if demand == .Some(0) {
         order_set(data, query, mut result)?
         return result
@@ -207,7 +214,7 @@ priv fn non_expanding_target(node: std.json.Value) -> bool {
     true
 }
 
-priv fn simple_cte_limit(query: std.json.Value, name: str) -> Option<u64> {
+priv fn simple_cte_limit(query: std.json.Value, name: str, demand: Option<u64> = .None) -> Option<u64> {
     if (attribute(query, "op") ?? "") != "SETOP_NONE" { return .None }
     for forbidden in ["whereClause", "groupClause", "havingClause", "sortClause", "distinctClause", "windowClause"] {
         if (try query.get(forbidden)) is .Ok(_) { return .None }
@@ -221,11 +228,21 @@ priv fn simple_cte_limit(query: std.json.Value, name: str) -> Option<u64> {
         let .Ok(val) = try { targets.at(i)?.get("ResTarget")?.get("val")? } else { return .None }
         if !non_expanding_target(val) { return .None }
     }
-    let .Ok(lim_const) = try { query.get("limitCount")?.get("A_Const")? } else { return .None }
-    let lim = if (try lim_const.get("ival")) is .Ok(iv) {
-        if iv.len() == 0 { 0i64 } else if (try iv.get("ival")) is .Ok(n) { n.as_i64() ?? return .None } else { return .None }
-    } else { return .None }
-    if lim < 0 { return .None }
+    let own_lim: Option<u64> = if (try query.get("limitCount")) is .Ok(lim_node) {
+        let .Ok(lim_const) = try lim_node.get("A_Const") else { return .None }
+        let lim = if (try lim_const.get("ival")) is .Ok(iv) {
+            if iv.len() == 0 { 0i64 } else if (try iv.get("ival")) is .Ok(n) { n.as_i64() ?? return .None } else { return .None }
+        } else { return .None }
+        if lim < 0 { return .None }
+        .Some(lim.to_u64())
+    } else { .None }
+    let eff_lim: Option<u64> = match (own_lim, demand) {
+        (.Some(a), .Some(b)) => .Some(std.num.min(a, b)),
+        (.Some(a), .None) => .Some(a),
+        (.None, .Some(b)) => .Some(b),
+        (.None, .None) => return .None,
+    }
+    let .Some(lim) = eff_lim else { return .None }
     if lim == 0 { return .Some(0) }
     let off = 0i64
     if (try query.get("limitOffset")) is .Ok(off_node) {
@@ -237,7 +254,8 @@ priv fn simple_cte_limit(query: std.json.Value, name: str) -> Option<u64> {
         }
         if off < 0 { return .None }
     }
-    .Some((lim + off).to_u64())
+    let uoff = off.to_u64()
+    .Some(if lim > std.u64.MAX - uoff { std.u64.MAX } else { lim + uoff })
 }
 
 priv fn row_streaming_step(step: std.json.Value) -> bool {
@@ -464,11 +482,13 @@ priv fn with_query(mut effects: ScalarEffects, data: CatalogData, query: std.jso
         for i in 0..list.len() { order.push(i) }
     }
     let cte_base = effects.settings.len()
+    let ctes_cacheable = true
     for i in order {
         let cte = list.at(i)?.get("CommonTableExpr")?
         let name = cte_names[i].clone()
         let names = cte.get("aliascolnames") ?? std.json.Value.Null
         if scoped.changes.get_cloned(name) is .Some(changed) {
+            ctes_cacheable = false
             rename_columns(mut changed,names)?
             scoped.ctes.insert(name,move changed)
             continue
@@ -478,16 +498,22 @@ priv fn with_query(mut effects: ScalarEffects, data: CatalogData, query: std.jso
         if !needed[i] || bind_only {
             let scratch = ScalarEffects {}
             let source = if self_recursive {
+                if needed[i] && json_mentions_set_config(child, true) { ctes_cacheable = false }
                 recursive_rows(mut scratch, mut scoped, name, names, child, .Some(0))?
             } else {
-                catalog_select_with(mut scratch, scoped, child, [], [], true, false, false, .Some(0), true)?
+                let bound_cte = catalog_select_with(mut scratch, scoped, child, [], [], true, false, false, .Some(0), true)?
+                if needed[i] {
+                    let (c_safe, c_slots) = nested_slots(bound_cte)
+                    if !c_safe || !c_slots.is_empty() { ctes_cacheable = false }
+                }
+                move bound_cte
             }
             rename_columns(mut source, names)?
             scoped.ctes.insert(name, move source)
             continue
         }
         let source = if self_recursive {
-            let cap: Option<u64> = if referenced_by_needed[i] { .None } else { simple_cte_limit(query, name) }
+            let cap: Option<u64> = if referenced_by_needed[i] { .None } else { simple_cte_limit(query, name, demand) }
             recursive_rows(mut effects, mut scoped, name, names, child, cap)?
         } else {
             let nr = catalog_select_with(mut effects, scoped, child, [], [], true)?
@@ -502,6 +528,10 @@ priv fn with_query(mut effects: ScalarEffects, data: CatalogData, query: std.jso
         cte_changes.push(effects.settings[s_idx].clone())
     }
     let out = catalog_select_with(mut effects, scoped, query, outer, row, implicit, true, false, demand, bind_only)?
+    if bind_only && !ctes_cacheable {
+        out.bind_simple = false
+        out.independent_set = false
+    }
     effects.settings.truncate(cte_base)
     if !cte_changes.is_empty() {
         let tail_lead = std.mem.replace(mut out.lead_settings, move cte_changes)

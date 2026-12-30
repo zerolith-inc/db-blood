@@ -253,7 +253,7 @@ priv fn simple_range_node(node: std.json.Value) -> bool {
 }
 
 priv fn simple_from_clause(query: std.json.Value) -> bool {
-    if (try query.get("withClause")) is .Ok(_) || (try query.get("windowClause")) is .Ok(_) || json_mentions_set_config(query,true) { return false }
+    if parser.has_modifying_cte(query) || (try query.get("windowClause")) is .Ok(_) || json_mentions_set_config(query,true) { return false }
     let .Ok(from) = try query.get("fromClause") else { return true }
     for i in 0..from.len() {
         let .Ok(item) = try from.at(i) else { return false }
@@ -377,6 +377,18 @@ priv fn catalog_prune(data: CatalogData, mut input: CatalogRows, mut pending: Sc
     }
 }
 
+priv fn validate_distinct_order(query: std.json.Value, distinct_slots: [u64], values: [Scalar], out_cols: u64)
+    -> bool fails { NotFound, Diagnostic } {
+    if distinct_slots.is_empty() && (try query.get("distinctClause")) is .Ok(distinct) {
+        if distinct.len() != 1 || distinct.at(0)?.len() != 0 { fail NotFound {} }
+        if values.len() > out_cols {
+            fail Diagnostic { code: "42P10", position: values[out_cols].position, message: "for SELECT DISTINCT, ORDER BY expressions must appear in select list" }
+        }
+        return true
+    }
+    false
+}
+
 priv fn catalog_project(data: CatalogData, move input: CatalogRows, query: std.json.Value,
     bind_only: bool, rest: [CatalogRows] = [], defer_errors: bool = false, demand: Option<u64> = .None) -> CatalogRows
     fails { NotFound, Diagnostic } {
@@ -485,6 +497,7 @@ priv fn catalog_project_with(mut effects: ScalarEffects, data: CatalogData, move
             let scratch = CatalogRows {}
             window_rows(mut effects, data, move empty, filters, values, mut scratch)?
         }
+        let _ = validate_distinct_order(query, distinct_slots, values, output.columns.len())?
         output.bindings = move values
         output.bindings.push(move filters)
         output.sort = move sort
@@ -636,11 +649,7 @@ priv fn catalog_project_with(mut effects: ScalarEffects, data: CatalogData, move
             effects.settings.truncate(prior_settings)
         }
     }
-    if distinct_slots.is_empty() && (try query.get("distinctClause")) is .Ok(distinct) {
-        if distinct.len() != 1 || distinct.at(0)?.len() != 0 { fail NotFound {} }
-        if values.len() > output.columns.len() {
-            fail Diagnostic { code: "42P10", position: values[output.columns.len()].position, message: "for SELECT DISTINCT, ORDER BY expressions must appear in select list" }
-        }
+    if validate_distinct_order(query, distinct_slots, values, output.columns.len())? {
         let merged: Vec<SettingChange> = []
         flatten_catalog_settings(mut merged, mut output)
         output.lead_settings = move merged
@@ -889,14 +898,13 @@ priv fn set_input(arm: CatalogRows, index: u64) -> Scalar {
 }
 
 // Resolve each pair separately so an inner pair of unknowns becomes text.
-priv fn catalog_set(mut seen: Set<Vec<u8>>, data: CatalogData, query: std.json.Value, move left: CatalogRows, move right: CatalogRows)
+priv fn catalog_set(data: CatalogData, query: std.json.Value, move left: CatalogRows, move right: CatalogRows)
     -> CatalogRows fails { NotFound, Diagnostic } {
     if left.columns.len() != right.columns.len() {
         let position = if right.bindings.is_empty() { 0 } else { right.bindings[0].position }
         fail Diagnostic { code: "42601", position }
     }
     let output = CatalogRows {}
-    let widened = false
     for i in 0..left.columns.len() {
         let a = set_input(left, i)
         let b = set_input(right, i)
@@ -905,7 +913,6 @@ priv fn catalog_set(mut seen: Set<Vec<u8>>, data: CatalogData, query: std.json.V
         if a.field.oid == 705 { catalog_coerce(a.clone(), oid, data.time_zone)? }
         if b.field.oid == 705 { catalog_coerce(b.clone(), oid, data.time_zone)? }
         if a.field.oid != oid {
-            widened = true
             for row in mut left.rows { row[i] = catalog_value(a.field.oid, row[i], oid, a.position, data.time_zone)? }
         }
         if b.field.oid != oid {
@@ -945,14 +952,7 @@ priv fn catalog_set(mut seen: Set<Vec<u8>>, data: CatalogData, query: std.json.V
             flatten_catalog_settings(mut output.lead_settings, mut right)
         }
         output.rows = move left.rows
-        if !all && op == "SETOP_UNION" {
-            for col in output.columns { require_default_equality(col.field.oid)? }
-            if widened { seen = Set.new() }
-            if seen.is_empty() { filter_seen(mut output,mut seen)? }
-            for row in move right.rows {
-                if seen.insert(set_key(row,output.columns)?) { output.rows.push(move row) }
-            }
-        } else { combine_set(mut output, move right, op, all)? }
+        combine_set(mut output, move right, op, all)?
         order_set(data, query, mut output)?
         return output
     }
@@ -1034,7 +1034,6 @@ priv fn catalog_select_with(mut effects: ScalarEffects, data: CatalogData, query
         if distinct_union(query) {
             return union_chain(mut effects, data, query, outer, row, demand, bind_only)?
         }
-        let seen: Set<Vec<u8>> = Set.new()
         let all_union = operation == "SETOP_UNION" &&
             (try query.get("all")) is .Ok(flag) && flag.as_bool() == .Some(true) &&
             (try query.get("sortClause")) is .Err(_)
@@ -1046,7 +1045,7 @@ priv fn catalog_select_with(mut effects: ScalarEffects, data: CatalogData, query
                 .Some(if left.rows.len() >= bound { 0u64 } else { bound - left.rows.len() })
             } else { .None }
         let right = catalog_select_with(mut effects, data, query.get("rarg")?, outer, row, false, false, false, right_demand, bind_only)?
-        return catalog_set(mut seen, data, query, move left, move right)?
+        return catalog_set(data, query, move left, move right)?
     }
     parser.value_fields(query, ["targetList", "fromClause", "whereClause", "sortClause", "groupClause", "windowClause", "havingClause", "distinctClause", "limitOption", "limitCount", "limitOffset", "op", "withClause"])?
     if attribute(query, "op")? != "SETOP_NONE" { fail NotFound {} }
