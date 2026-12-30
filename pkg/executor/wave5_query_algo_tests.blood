@@ -645,3 +645,60 @@ test "wave5 recursive CTE streaming, subquery caching, and static join hash reus
         let _ = s.query_live(mut e, "COMMIT")?
     }
 }
+
+@tag("native")
+test "wave5 exists SRF order, connected OR comma joins, and recursive ANY set reuse" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+
+        // EXISTS with set-returning ORDER BY preserves empty/non-empty SRF cardinality while stripping non-SRF sort expressions.
+        let srf_empty1 = s.query_live(mut e, "SELECT EXISTS(SELECT 1 FROM generate_series(1,1) g(n) ORDER BY generate_subscripts('{}'::smallint[],1))")?
+        assert srf_empty1.results[0] is .Rows { rows: se1, .. } && se1 == [[.Some("f")]]
+        let srf_empty2 = s.query_live(mut e, "SELECT EXISTS(SELECT 1 ORDER BY generate_subscripts('{}'::smallint[],1))")?
+        assert srf_empty2.results[0] is .Rows { rows: se2, .. } && se2 == [[.Some("f")]]
+        let srf_empty3 = s.query_live(mut e, "SELECT EXISTS(SELECT 1 FROM generate_series(1,1) g(n) ORDER BY unnest('{}'::smallint[]))")?
+        assert srf_empty3.results[0] is .Rows { rows: se3, .. } && se3 == [[.Some("f")]]
+        let srf_nonempty = s.query_live(mut e, "SELECT EXISTS(SELECT 1 FROM generate_series(1,1) g(n) ORDER BY generate_subscripts('{7}'::smallint[],1))")?
+        assert srf_nonempty.results[0] is .Rows { rows: sne, .. } && sne == [[.Some("t")]]
+        let div_order_exists = s.query_live(mut e, "SELECT EXISTS(SELECT 1 ORDER BY 1/0)")?
+        assert div_order_exists.results[0] is .Rows { rows: doe, .. } && doe == [[.Some("t")]]
+
+        // Connected comma join with OR residual predicate reorders connected equalities instead of building a 321x321 Cartesian product.
+        let _ = s.query_live(mut e, """
+            CREATE TABLE rna(k int); INSERT INTO rna SELECT n FROM generate_series(1, 321) g(n);
+            CREATE TABLE rnb(k int); INSERT INTO rnb SELECT n FROM generate_series(1, 321) g(n);
+            CREATE TABLE rnc(k int); INSERT INTO rnc SELECT n FROM generate_series(1, 321) g(n)
+            """)?
+        let or_comma = s.query_live(mut e, "SELECT count(*) FROM rna, rnb, rnc WHERE rna.k = rnc.k AND rnb.k = rnc.k AND (rna.k = 1 OR rnb.k = 2)")?
+        assert or_comma.results[0] is .Rows { rows: oc_rows, .. } && oc_rows == [[.Some("2")]]
+        let expr_comma = s.query_live(mut e, "SELECT count(*) FROM rna, rnb, rnc WHERE rna.k = rnc.k AND rnb.k = rnc.k AND rnb.k + rnc.k = 6")?
+        assert expr_comma.results[0] is .Rows { rows: ec_rows, .. } && ec_rows == [[.Some("1")]]
+
+        // Recursive CTE evaluating = ANY(constant_array) reuses one pre-built membership list across all iterations.
+        let _ = s.query_live(mut e, "BEGIN")?
+        let rec_any_sql = "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 250 AND (n % 5) = ANY(ARRAY[0, 1, 2, 3, 4])) SELECT count(*), max(n) FROM r"
+        let rany_doc = std.json.Value.parse(parser.parse(rec_any_sql)?) ?? fail NotFound {}
+        let rany_sel = rany_doc.get("stmts")?.at(0)?.get("stmt")?.get("SelectStmt")?
+        e.start_at(s.tx, 1)?
+        let rany_sources = write_sources(mut e, s, rany_sel)?
+        let rany_params = Parameters {}
+        let rany_data = query_data(mut e, s, rany_sel, rany_sources, false, mut rany_params)?
+        e.end_statement(s.tx)?
+        let rany_effects = ScalarEffects {}
+        let rany_out = catalog_select_with(mut rany_effects, rany_data, rany_sel, [], [], true)?
+        assert rany_out.rows == [[.Some("250"), .Some("250")]]
+        assert rany_effects.lists.len() == 1
+        let _ = s.query_live(mut e, "COMMIT")?
+
+        // Correlated non-equality EXISTS/scalar demand and shared deterministic expression window layouts.
+        let corr_gt = s.query_live(mut e, "SELECT count(*) FROM rna WHERE EXISTS (SELECT 1 FROM rnb WHERE rnb.k > rna.k)")?
+        assert corr_gt.results[0] is .Rows { rows: cg_rows, .. } && cg_rows == [[.Some("320")]]
+        let corr_card = s.query_live(mut e, "SELECT (SELECT rnb.k FROM rnb WHERE rnb.k > rna.k) FROM rna WHERE rna.k = 1")?
+        assert corr_card.results[0] is .Failure(cc_err) && cc_err.code == "21000"
+        let shared_mod_win = s.query_live(mut e, "SELECT sum(s1), sum(s2) FROM (SELECT sum(k) OVER (PARTITION BY k % 2 ORDER BY k) AS s1, count(k) OVER (PARTITION BY k % 2 ORDER BY k) AS s2 FROM rna WHERE k <= 6) w")?
+        assert shared_mod_win.results[0] is .Rows { rows: smw_rows, .. } && smw_rows == [[.Some("34"), .Some("12")]]
+    }
+}
