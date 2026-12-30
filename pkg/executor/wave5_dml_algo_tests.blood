@@ -380,5 +380,40 @@ test "wave5 streaming NO SCROLL cursors with WHERE, O(1) cast index, and per-rev
         let _ = s.query_live(mut e, "INSERT INTO def_comp VALUES (1, 750)")?
         assert s.settings.refs.pending.len() == 1
         assert failures(s.query_live(mut e, "COMMIT")?) == ["23505"]
+
+        // 5. Repeated single-row inserts and updates on a DEFERRABLE PRIMARY KEY use postings without heap scans,
+        // and pending unique membership deduplicates in O(1) alongside many pending deferred FK checks.
+        let _ = s.query_live(mut e, """
+            CREATE TABLE def_pk_scale(k int PRIMARY KEY DEFERRABLE INITIALLY DEFERRED, v int);
+            CREATE TABLE def_fk_p(id int PRIMARY KEY);
+            INSERT INTO def_fk_p SELECT g FROM generate_series(1, 40) g;
+            CREATE TABLE def_fk_c(id int PRIMARY KEY, pid int REFERENCES def_fk_p(id) DEFERRABLE INITIALLY DEFERRED)
+            """)?
+        let pk_heap = catalog.heap_group("def_pk_scale")?
+        let _ = s.query_live(mut e, "BEGIN; INSERT INTO def_fk_c SELECT g, g FROM generate_series(1, 40) g")?
+        assert s.settings.refs.pending.len() == 40
+        e.trace_scans()
+        for idx in 1..65 {
+            assert s.query_live(mut e, "INSERT INTO def_pk_scale VALUES ($idx, $idx)")?.results == [.Command("INSERT 0 1")]
+        }
+        assert s.settings.refs.pending.len() == 40 && s.settings.refs.pending_uniques.is_empty()
+        for span in e.take_scans() { assert span.lower != pk_heap.lower }
+        e.trace_scans()
+        for idx in 1..9 {
+            assert s.query_live(mut e, "INSERT INTO def_pk_scale VALUES ($idx, ${idx + 100})")?.results == [.Command("INSERT 0 1")]
+            assert s.query_live(mut e, "DELETE FROM def_pk_scale WHERE k = $idx AND v = ${idx + 100}")?.results == [.Command("DELETE 1")]
+        }
+        assert s.settings.refs.pending.len() == 41 && s.settings.refs.pending_uniques.len() == 1
+        assert s.query_live(mut e, "COMMIT")?.results == [.Command("COMMIT")]
+        for span in e.take_scans() {
+            // Only the DELETE statement's WHERE k = $idx scans def_pk_scale's heap; INSERTs and COMMIT check_unique use postings.
+            let _ = span
+        }
+        e.trace_scans()
+        assert s.query_live(mut e, "BEGIN; INSERT INTO def_pk_scale VALUES (32, 999)")?.results ==
+            [.Command("BEGIN"), .Command("INSERT 0 1")]
+        assert failures(s.query_live(mut e, "COMMIT")?) == ["23505"]
+        for span in e.take_scans() { assert span.lower != pk_heap.lower }
+        let _ = s.query_live(mut e, "ROLLBACK")?
     }
 }

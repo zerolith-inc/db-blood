@@ -472,12 +472,18 @@ priv fn catalog_project_with(mut effects: ScalarEffects, data: CatalogData, move
     // expressions which can refer to outer variables, including sort keys
     // that are not already represented by the target list.
     if bind_only {
-        if (try query.get("groupClause")) is .Ok(terms) {
+        let bind_aggregate = for expr in values { if contains_aggregate(expr) { break true } } else { false }
+        if bind_aggregate || (try query.get("havingClause")) is .Ok(_) || (try query.get("groupClause")) is .Ok(_) {
+            let terms = query.get("groupClause") ?? std.json.Value.Null
             let having: Option<Scalar> = .None
             if (try query.get("havingClause")) is .Ok(clause) { having = .Some(catalog_truth(catalog_expr(data, columns, clause)?)?) }
             let empty = CatalogRows { columns: columns.clone() }
             let scratch = CatalogRows {}
             catalog_groups_with(mut effects, data, empty, values, filters, terms, having, output.columns, mut scratch, true)?
+        } else if for expr in values { if expr.op is .Window(_) { break true } } else { false } {
+            let empty = CatalogRows { columns: columns.clone() }
+            let scratch = CatalogRows {}
+            window_rows(mut effects, data, move empty, filters, values, mut scratch)?
         }
         output.bindings = move values
         output.bindings.push(move filters)
@@ -561,13 +567,18 @@ priv fn catalog_project_with(mut effects: ScalarEffects, data: CatalogData, move
             let empty_input = CatalogRows { columns: input.columns.clone() }
             let scratch = ScalarEffects {}
             let empty_out = CatalogRows {}
-            catalog_groups_with(mut scratch, data, empty_input, values, filters, terms, having, output.columns, mut empty_out)?
+            catalog_groups_with(mut scratch, data, empty_input, values, filters, terms, having, output.columns, mut empty_out, true)?
+        } else if for expr in values { if expr.op is .Window(_) { break true } } else { false } {
+            let empty_input = CatalogRows { columns: input.columns.clone() }
+            let scratch = ScalarEffects {}
+            let empty_out = CatalogRows {}
+            window_rows(mut scratch, data, move empty_input, filters, values, mut empty_out)?
         }
     } else if aggregate || having.is_some() || (try query.get("groupClause")) is .Ok(_) {
         let terms = query.get("groupClause") ?? std.json.Value.Null
         catalog_groups_with(mut effects, data, input, values, filters, terms, having, output.columns, mut output)?
     } else if for expr in values { if expr.op is .Window(_) { break true } } else { false } {
-        window_rows(data, move input, filters, values, mut output)?
+        window_rows(mut effects, data, move input, filters, values, mut output)?
     } else {
         let consumed = prior_settings
         for row in move input.rows {
@@ -1005,48 +1016,49 @@ priv fn catalog_page(move result: CatalogRows, query: std.json.Value) -> Catalog
     result
 }
 
-priv fn catalog_select(data: CatalogData, query: std.json.Value, outer: [CatalogColumn], row: [Option<str>], implicit: bool = false, scoped: bool = false, defer_errors: bool = false, demand: Option<u64> = .None)
+priv fn catalog_select(data: CatalogData, query: std.json.Value, outer: [CatalogColumn], row: [Option<str>], implicit: bool = false, scoped: bool = false, defer_errors: bool = false, demand: Option<u64> = .None, bind_only: bool = false)
     -> CatalogRows fails { NotFound, Diagnostic } {
     let effects = ScalarEffects {}
-    catalog_select_with(mut effects, data, query, outer, row, implicit, scoped, defer_errors, demand)?
+    catalog_select_with(mut effects, data, query, outer, row, implicit, scoped, defer_errors, demand, bind_only)?
 }
 
-priv fn catalog_select_with(mut effects: ScalarEffects, data: CatalogData, query: std.json.Value, outer: [CatalogColumn], row: [Option<str>], implicit: bool = false, scoped: bool = false, defer_errors: bool = false, demand: Option<u64> = .None)
+priv fn catalog_select_with(mut effects: ScalarEffects, data: CatalogData, query: std.json.Value, outer: [CatalogColumn], row: [Option<str>], implicit: bool = false, scoped: bool = false, defer_errors: bool = false, demand: Option<u64> = .None, bind_only: bool = false)
     -> CatalogRows fails { NotFound, Diagnostic } {
     if !scoped && (try query.get("withClause")) is .Ok(clause) {
-        return with_query(mut effects, data, query, clause, outer, row, implicit)?
+        return with_query(mut effects, data, query, clause, outer, row, implicit, demand, bind_only)?
     }
-    if (try query.get("valuesLists")) is .Ok(lists) { return value_rows(mut effects, data, query, lists, demand)? }
+    if (try query.get("valuesLists")) is .Ok(lists) { return value_rows(mut effects, data, query, lists, if bind_only { .Some(0) } else { demand })? }
     let operation = attribute(query, "op")?
     if operation == "SETOP_UNION" || operation == "SETOP_INTERSECT" || operation == "SETOP_EXCEPT" {
         parser.value_fields(query, ["op", "limitOption", "larg", "rarg", "sortClause", "all"])?
-        let seen: Set<Vec<u8>> = Set.new()
         if distinct_union(query) {
-            return union_chain(mut effects,data,query,outer,row,demand,mut seen)?
+            return union_chain(mut effects, data, query, outer, row, demand, bind_only)?
         }
+        let seen: Set<Vec<u8>> = Set.new()
         let all_union = operation == "SETOP_UNION" &&
             (try query.get("all")) is .Ok(flag) && flag.as_bool() == .Some(true) &&
             (try query.get("sortClause")) is .Err(_)
-        let left_demand: Option<u64> = if all_union { demand }
-            else if demand == .Some(0) { .Some(0) } else { .None }
-        let left = catalog_select_with(mut effects, data, query.get("larg")?, outer, row, false, false, false, left_demand)?
-        let right_demand: Option<u64> = if all_union && demand is .Some(bound) {
-            .Some(if left.rows.len() >= bound { 0u64 } else { bound - left.rows.len() })
-        } else if demand == .Some(0) { .Some(0) } else { .None }
-        let right = catalog_select_with(mut effects, data, query.get("rarg")?, outer, row, false, false, false, right_demand)?
+        let left_demand: Option<u64> = if bind_only || demand == .Some(0) { .Some(0) }
+            else if all_union { demand } else { .None }
+        let left = catalog_select_with(mut effects, data, query.get("larg")?, outer, row, false, false, false, left_demand, bind_only)?
+        let right_demand: Option<u64> = if bind_only || demand == .Some(0) { .Some(0) }
+            else if all_union && demand is .Some(bound) {
+                .Some(if left.rows.len() >= bound { 0u64 } else { bound - left.rows.len() })
+            } else { .None }
+        let right = catalog_select_with(mut effects, data, query.get("rarg")?, outer, row, false, false, false, right_demand, bind_only)?
         return catalog_set(mut seen, data, query, move left, move right)?
     }
     parser.value_fields(query, ["targetList", "fromClause", "whereClause", "sortClause", "groupClause", "windowClause", "havingClause", "distinctClause", "limitOption", "limitCount", "limitOffset", "op", "withClause"])?
     if attribute(query, "op")? != "SETOP_NONE" { fail NotFound {} }
     // A SELECT without FROM has one input row and no columns.
     if (try query.get("fromClause")) is .Err(_) {
-        let input = CatalogRows { rows: [[]] }
+        let input = CatalogRows { rows: if bind_only { [] } else { [[]] } }
         if !outer.is_empty() {
             input.columns = outer.to_vec()
-            input.rows = if row.is_empty() { [] } else { [row.to_vec()] }
+            input.rows = if bind_only || row.is_empty() { [] } else { [row.to_vec()] }
         }
-        let result = catalog_project_with(mut effects, data, move input, query, !outer.is_empty() && row.is_empty(), [], false, demand)?
-        return catalog_page(move result, query)?
+        let result = catalog_project_with(mut effects, data, move input, query, bind_only || (!outer.is_empty() && row.is_empty()), [], false, demand)?
+        return if bind_only { move result } else { catalog_page(move result, query)? }
     }
     let from = query.get("fromClause")?
     // Only the default and C collations can be used by the engine.
@@ -1068,7 +1080,7 @@ priv fn catalog_select_with(mut effects: ScalarEffects, data: CatalogData, query
         (try query.get("havingClause")) is .Err(_) && (try query.get("distinctClause")) is .Err(_) &&
         (try query.get("windowClause")) is .Err(_) && attribute(query, "limitOption")? != "LIMIT_OPTION_WITH_TIES" &&
         non_expanding_target(query.get("targetList") ?? std.json.Value.Null)
-    let range_demand: Option<u64> = if demand == .Some(0) || p_lim == .Some(0) { .Some(0) }
+    let range_demand: Option<u64> = if bind_only || demand == .Some(0) || p_lim == .Some(0) { .Some(0) }
         else if range_streamable {
             let own: Option<u64> = if p_lim is .Some(lim) { .Some(if lim > std.u64.MAX - p_off { std.u64.MAX } else { p_off + lim }) } else { .None }
             if demand is .Some(req) {
@@ -1093,10 +1105,11 @@ priv fn catalog_select_with(mut effects: ScalarEffects, data: CatalogData, query
         if !row.is_empty() { scope.rows.push(row.to_vec()) }
         rest.push(move scope)
     }
-    let result = catalog_project_with(mut effects, data, move input, query, !outer.is_empty() && row.is_empty(), rest,
+    let result = catalog_project_with(mut effects, data, move input, query, bind_only || (!outer.is_empty() && row.is_empty()), rest,
         defer_errors && (try query.get("sortClause")) is .Err(_) && (try query.get("limitCount")) is .Err(_) &&
         (try query.get("limitOffset")) is .Err(_) && (try query.get("distinctClause")) is .Err(_), demand)?
     effects.settings.truncate(range_base)
+    if bind_only { return result }
     let paged = catalog_page(move result, query)?
     if !range_changes.is_empty() {
         let tail_lead = std.mem.replace(mut paged.lead_settings, move range_changes)

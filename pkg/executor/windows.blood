@@ -38,7 +38,7 @@ priv struct WindowLayout {
     groups: Vec<Vec<Tuple>> = [], numbers: Vec<Option<i64>> = [],
 }
 
-priv fn window_column(mut layouts: Vec<WindowLayout>, data: CatalogData, input: CatalogRows, expr: Scalar, over: std.json.Value,
+priv fn window_column(mut effects: ScalarEffects, mut layouts: Vec<WindowLayout>, data: CatalogData, input: CatalogRows, expr: Scalar, over: std.json.Value,
     mut output: CatalogRows, grouped_slot: Option<u64> = .None, group_keys: [Scalar] = [], sets: [Vec<Scalar>] = [])
     fails { NotFound, Diagnostic } {
     let function = expr.args[0]
@@ -52,6 +52,10 @@ priv fn window_column(mut layouts: Vec<WindowLayout>, data: CatalogData, input: 
     if grouped_slot.is_some() {
         for key in partition { validate_group(input.columns, group_keys, sets, key)? }
         for key in keys { validate_group(input.columns, group_keys, sets, key)? }
+    }
+    if !data.describing && !input.columns.is_empty() && !input.rows.is_empty() {
+        for term in mut partition { plan_sublinks(data, input.columns, mut term) }
+        for key in mut keys { plan_sublinks(data, input.columns, mut key) }
     }
     let flags = over.get("frameOptions")?.as_u64() ?? fail NotFound {}
     let offsets: Vec<i64> = []
@@ -80,7 +84,7 @@ priv fn window_column(mut layouts: Vec<WindowLayout>, data: CatalogData, input: 
         }
     }
     if slot == layouts.len() {
-        layouts.push(window_layout(data,input,move partition,move keys,order)?)
+        layouts.push(window_layout(mut effects, data, input, move partition, move keys, order)?)
     }
     if grouped_slot.is_none() {
         for row in mut output.rows { row.push(.None) }
@@ -94,7 +98,9 @@ priv fn window_column(mut layouts: Vec<WindowLayout>, data: CatalogData, input: 
         starts.push(group.len())
         let peer = 0u64
         let sliding = prefix_aggregate(function)
-        let state = WindowPrefix {}
+        let state = WindowPrefix {
+            cells: if sliding { Vec.filled(group.len(), Option<Option<str>>.None) } else { [] },
+        }
         let positions = [0u64,0u64]
         for i in 0..group.len() {
             let current = group[i]
@@ -107,12 +113,12 @@ priv fn window_column(mut layouts: Vec<WindowLayout>, data: CatalogData, input: 
                 "dense_rank" => .Some("${peer+1}"),
                 "lead" | "lag" => {
                     let args = function.args
-                    let delta: Option<str> = if args.len() < 2 { .Some("1") } else { catalog_eval(data, input.columns, input.rows[current.index], args[1])? }
+                    let delta: Option<str> = if args.len() < 2 { .Some("1") } else { catalog_eval_with(mut effects, data, input.columns, input.rows[current.index], args[1])? }
                     let .Some(text) = delta else { continue }
                     let count = std.num.parse_i64(text) ?? fail NotFound {}
                     let j = if function.field.name == "lead" { i.to_i64()+count } else { i.to_i64()-count }
-                    if j >= 0 && j < group.len().to_i64() { catalog_eval(data, input.columns, input.rows[group[j.to_u64()].index], args[0])? }
-                    else if args.len() == 3 { catalog_eval(data, input.columns, input.rows[current.index], args[2])? }
+                    if j >= 0 && j < group.len().to_i64() { catalog_eval_with(mut effects, data, input.columns, input.rows[group[j.to_u64()].index], args[0])? }
+                    else if args.len() == 3 { catalog_eval_with(mut effects, data, input.columns, input.rows[current.index], args[2])? }
                     else { .None }
                 },
                 _ => {
@@ -152,7 +158,7 @@ priv fn window_column(mut layouts: Vec<WindowLayout>, data: CatalogData, input: 
                     } else if (flags & 0x38000) == 0 && cached is .Some(frame) && frame.start == start && frame.stop == stop {
                         frame.value.clone()
                     } else if sliding {
-                        let computed = advance_window(data, input, function, group, start, stop, flags, i, rank, end, mut state)?
+                        let computed = advance_window(mut effects, data, input, function, group, start, stop, flags, i, rank, end, mut state)?
                         cached = .Some(.{ start, stop, value: computed.clone() })
                         move computed
                     } else {
@@ -165,7 +171,7 @@ priv fn window_column(mut layouts: Vec<WindowLayout>, data: CatalogData, input: 
                             if (flags & 0x20000) != 0 && j >= rank && j < end && i != j { continue }
                             members.push(group[j].index)
                         }
-                        let computed = aggregate_group(data, input, members, function)?
+                        let computed = aggregate_group_with(mut effects, data, input, members, function)?
                         if (flags & 0x38000) == 0 {
                             cached = .Some(.{ start, stop, value: computed.clone() })
                         }
@@ -179,10 +185,9 @@ priv fn window_column(mut layouts: Vec<WindowLayout>, data: CatalogData, input: 
     }
 }
 
-priv fn window_rows(data: CatalogData, move input: CatalogRows, filters: Scalar, values: [Scalar],
+priv fn window_rows(mut effects: ScalarEffects, data: CatalogData, move input: CatalogRows, filters: Scalar, values: [Scalar],
     mut output: CatalogRows) fails { NotFound, Diagnostic } {
     let rows = std.mem.replace(mut input.rows, [])
-    let effects = ScalarEffects {}
     for row in move rows {
         if catalog_eval_with(mut effects, data, input.columns, row, filters)? == .Some("t") {
             input.rows.push(move row)
@@ -191,14 +196,14 @@ priv fn window_rows(data: CatalogData, move input: CatalogRows, filters: Scalar,
     }
     let layouts: Vec<WindowLayout> = []
     for expr in values {
-        if expr.op is .Window(over) { window_column(mut layouts, data, input, expr, over, mut output)? }
+        if expr.op is .Window(over) { window_column(mut effects, mut layouts, data, input, expr, over, mut output)? }
         else {
             for i in 0..input.rows.len() { output.rows[i].push(catalog_eval_with(mut effects, data, input.columns, input.rows[i], expr)?) }
         }
     }
 }
 
-priv fn window_layout(data: CatalogData, input: CatalogRows, move partition: Vec<Scalar>,
+priv fn window_layout(mut effects: ScalarEffects, data: CatalogData, input: CatalogRows, move partition: Vec<Scalar>,
     move keys: Vec<Scalar>, order: [CatalogSort]) -> WindowLayout fails { NotFound, Diagnostic } {
     let slots: Map<Vec<u8>,u64> = Map.new()
     let groups: Vec<Vec<Tuple>> = []
@@ -207,7 +212,7 @@ priv fn window_layout(data: CatalogData, input: CatalogRows, move partition: Vec
         let row = input.rows[i]
         let key: Vec<u8> = []
         for term in partition {
-            if ordered(term.field.oid, catalog_eval(data, input.columns, row, term)?)? is .Some(value) {
+            if ordered(term.field.oid, catalog_eval_with(mut effects, data, input.columns, row, term)?)? is .Some(value) {
                 key.push_u64_be(value.len())
                 key.push_str(value)
             } else { key.push_u64_be(std.u64.MAX) }
@@ -215,7 +220,7 @@ priv fn window_layout(data: CatalogData, input: CatalogRows, move partition: Vec
         let slot = slots.get_cloned(key) ?? groups.len()
         if slot == groups.len() { slots.insert(key, slot); groups.push([]) }
         let cells: Vec<Option<str>> = []
-        for term in keys { cells.push(catalog_eval(data, input.columns, row, term)?) }
+        for term in keys { cells.push(catalog_eval_with(mut effects, data, input.columns, row, term)?) }
         let sort_key: Vec<u8> = if order.is_empty() { [] } else { catalog_sort_key(cells, order)? }
         groups[slot].push(.{ key: sort_key, index: i })
         if !cells.is_empty() && cells[0] is .Some(number) { numbers.push(try std.num.parse_i64(number)) }
@@ -231,15 +236,44 @@ priv struct FrameItem { pos: u64, value: str, scale: i64 }
 priv struct FrameRange { start: u64 = 0, stop: u64 = 0, head: u64 = 0, queue: Vec<FrameItem> = [] }
 priv struct WindowPrefix {
     ranges: Vec<FrameRange> = [], count: i64 = 0, total: ExactTotal = .{},
+    cells: Vec<Option<Option<str>>> = [],
+}
+
+priv fn window_arg_volatile(expr: Scalar) -> bool {
+    if expr.op is .OuterAggregate(_) || expr.op is .Window(_) || expr.op is .Unavailable ||
+        expr.op is .Aggregate(_, _) || expr.op is .KeySet(_) {
+        return true
+    }
+    if expr.op is .Call(name) && volatile_call(name) {
+        return true
+    }
+    if expr.op is .Exists(_) || expr.op is .Subquery(_, _) {
+        return !expr.cacheable
+    }
+    if expr.op is .Membership(_) {
+        return !expr.cacheable || window_arg_volatile(expr.args[0])
+    }
+    for arg in expr.args {
+        if window_arg_volatile(arg) { return true }
+    }
+    false
 }
 
 priv fn prefix_aggregate(function: Scalar) -> bool {
     if function.distinct || function.filtered || function.args.len() != 1 { return false }
     let arg = function.args[0]
-    if !(arg.op is .Input(_) || arg.op is .Literal) { return false }
+    if window_arg_volatile(arg) { return false }
     let name = function.field.name
     name == "count" || name == "min" || name == "max" || ((name == "sum" || name == "avg") &&
         (catalog_integer(arg.field.oid) || arg.field.oid == 1700))
+}
+
+priv fn eval_frame_cell(mut effects: ScalarEffects, data: CatalogData, input: CatalogRows, group: [Tuple],
+    pos: u64, arg: Scalar, mut cells: Vec<Option<Option<str>>>) -> Option<str> fails { NotFound, Diagnostic } {
+    if cells[pos] is .Some(cached) { return cached.clone() }
+    let computed = catalog_eval_with(mut effects, data, input.columns, input.rows[group[pos].index], arg)?
+    cells[pos] = .Some(computed.clone())
+    move computed
 }
 
 priv fn better_extreme(oid: u64, name: str, a: str, b: str) -> bool fails { NotFound, Diagnostic } {
@@ -247,7 +281,7 @@ priv fn better_extreme(oid: u64, name: str, a: str, b: str) -> bool fails { NotF
         if name == "min" { "<" } else { ">" },catalog_integer(oid))? == .Some("t")
 }
 
-priv fn advance_window(data: CatalogData, input: CatalogRows, function: Scalar, group: [Tuple],
+priv fn advance_window(mut effects: ScalarEffects, data: CatalogData, input: CatalogRows, function: Scalar, group: [Tuple],
     start: u64, stop: u64, flags: u64, i: u64, rank: u64, end: u64, mut state: WindowPrefix)
     -> Option<str> fails { NotFound, Diagnostic } {
     let name = function.field.name
@@ -275,7 +309,7 @@ priv fn advance_window(data: CatalogData, input: CatalogRows, function: Scalar, 
         let span = std.mem.replace(mut state.ranges[k], .{})
         if !extreme {
             for j in span.start..std.num.min(lo,span.stop) {
-                let .Some(v) = catalog_eval(data,input.columns,input.rows[group[j].index],function.args[0])? else { continue }
+                let .Some(v) = eval_frame_cell(mut effects, data, input, group, j, function.args[0], mut state.cells)? else { continue }
                 state.count -= 1
                 if sum { let _ = transition(mut state.total,v,catalog_integer(oid),true)? }
             }
@@ -289,7 +323,7 @@ priv fn advance_window(data: CatalogData, input: CatalogRows, function: Scalar, 
             span.head = 0
         }
         for j in std.num.max(lo,span.stop)..hi {
-            let .Some(v) = catalog_eval(data,input.columns,input.rows[group[j].index],function.args[0])? else { continue }
+            let .Some(v) = eval_frame_cell(mut effects, data, input, group, j, function.args[0], mut state.cells)? else { continue }
             if !extreme { state.count += 1 }
             let digits = if sum { transition(mut state.total,v,catalog_integer(oid))? } else { 0i64 }
             if !extreme && !(sum && oid == 1700) { continue }

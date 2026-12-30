@@ -26,6 +26,7 @@ priv struct Xid { owner: u64, mark: u64 }
 @derive(Copy)
 priv struct Assignment { order: u64, scope_id: u64 }
 priv struct Wait { request: Request, xid: Option<Xid> }
+priv struct LineQueue { head: u64 = 0, ids: Vec<u64> = [] }
 
 pub struct Manager {
     priv held: Vec<Grant>,
@@ -39,7 +40,7 @@ pub struct Manager {
     // edges use owner IDs, so moving the last slot fixes just one index.
     priv queue: Vec<Wait>,
     priv waiting: Map<u64, u64> = Map.new(),
-    priv lines: Map<(u64, Vec<u8>, bool), Vec<u64>> = Map.new(),
+    priv lines: Map<(u64, Vec<u8>, bool), LineQueue> = Map.new(),
     priv line_counts: Map<(u64, Vec<u8>, bool), Vec<u64>> = Map.new(),
     priv line_pos: Map<u64, u64> = Map.new(),
     priv sleepers: Map<u64, Set<u64>> = Map.new(),
@@ -115,6 +116,17 @@ priv fn row_reusable(owned: u64, wanted_mode: Mode) -> bool {
 
 priv fn sync_line_positions(mut m: Manager, ids: [u64], from: u64 = 0) {
     for k in from..ids.len() { m.line_pos.insert(ids[k], k) }
+}
+
+priv fn line_slice(q: LineQueue) -> [u64] {
+    q.ids.view_of()[q.head..q.ids.len()]
+}
+
+priv fn line_offset(m: Manager, q: LineQueue, owner: u64) -> Option<u64> {
+    if m.line_pos.lookup(owner) is .Some(raw) && raw >= q.head && raw < q.ids.len() && q.ids[raw] == owner {
+        return .Some(raw - q.head)
+    }
+    .None
 }
 
 priv fn line_mode_mask(m: Manager, key: (u64, Vec<u8>, bool)) -> u64 {
@@ -214,19 +226,43 @@ priv fn update_sleepers(mut m: Manager, owner: u64, mark: u64, action: ScopeEnd)
 
 priv fn cancel(mut m: Manager, owner: u64) {
     let .Some(i) = m.waiting.remove(owner) else { return }
-    let pos = m.line_pos.remove(owner) ?? 0
+    let raw_opt = m.line_pos.remove(owner)
     let req = m.queue[i].request
     let key = line(req)
-    let ids = m.lines.remove(key) ?? []
-    ids.retain { id => id != owner }
-    if !ids.is_empty() {
-        sync_line_positions(mut m, ids, pos)
+    let q = m.lines.remove(key) ?? LineQueue {}
+    if raw_opt is .Some(raw) && raw >= q.head && raw < q.ids.len() && q.ids[raw] == owner {
+        if raw == q.head {
+            q.head += 1
+            if q.head >= 64 && q.head * 2 >= q.ids.len() {
+                q.ids = q.ids.view_of()[q.head..q.ids.len()].to_vec()
+                q.head = 0
+                sync_line_positions(mut m, q.ids, 0)
+            }
+        } else if raw + 1 == q.ids.len() {
+            q.ids.truncate(raw)
+        } else {
+            for k in (raw + 1)..q.ids.len() {
+                q.ids[k - 1] = q.ids[k]
+            }
+            q.ids.truncate(q.ids.len() - 1)
+            sync_line_positions(mut m, q.ids, raw)
+        }
+    } else if q.head < q.ids.len() {
+        let kept: Vec<u64> = Vec.with_capacity(q.ids.len() - q.head)
+        for k in q.head..q.ids.len() {
+            if q.ids[k] != owner { kept.push(q.ids[k]) }
+        }
+        q.ids = move kept
+        q.head = 0
+        sync_line_positions(mut m, q.ids, 0)
+    }
+    if q.head < q.ids.len() {
         if m.line_counts.remove(key) is .Some(counts) {
             let slot = mode_slot(req.mode)
             if counts[slot] > 0 { counts[slot] -= 1 }
             m.line_counts.insert(key.clone(), move counts)
         }
-        m.lines.insert(move key, move ids)
+        m.lines.insert(move key, move q)
     } else {
         let _ = m.line_counts.remove(key)
     }
@@ -304,11 +340,11 @@ priv fn conflicts(a: Request, b: Request) -> bool {
 // Keep retries in place. An upgrade goes ahead of the first waiter
 // blocked by the owner's current grants, avoiding a cycle on its own lock.
 priv fn position(m: Manager, request: Request) -> u64 {
-    let .Some(ids) = m.lines.get_view(line(request)) else { return 0 }
-    if m.waiting.contains(request.owner) && m.line_pos.lookup(request.owner) is .Some(existing) &&
-        existing < ids.len() && ids[existing] == request.owner {
+    let .Some(q) = m.lines.get_view(line(request)) else { return 0 }
+    if m.waiting.contains(request.owner) && line_offset(m, q, request.owner) is .Some(existing) {
         return existing
     }
+    let ids = line_slice(q)
     let om = m.owner_places.get_cloned(owner_resource(request)) ?? OwnerModes {}
     let owned = om.unwritten | om.written
     if owned == 0 { return ids.len() }
@@ -331,7 +367,8 @@ priv fn queued_behind(m: Manager, request: Request, at: u64) -> bool {
     let key = line(request)
     let (_, req_blocked) = masks(request.mode)
     if (line_mode_mask(m, key) & req_blocked) == 0 { return false }
-    let .Some(ids) = m.lines.get_view(key) else { return false }
+    let .Some(q) = m.lines.get_view(key) else { return false }
+    let ids = line_slice(q)
     for j in 0..at {
         if conflicts(request, m.queue[slot_of(m, ids[j])].request) { return true }
     }
@@ -432,10 +469,9 @@ priv fn follow(m: Manager, i: u64, path: Path, omitted: Vec<u64>, mut pending: V
     let first = pending.len()
     let line_key = line(request)
     let (_, req_blocked) = masks(request.mode)
-    if (line_mode_mask(m, line_key) & req_blocked) != 0 && m.lines.get_view(line_key) is .Some(ids) {
-        let end = if m.line_pos.lookup(request.owner) is .Some(pos) && pos < ids.len() && ids[pos] == request.owner {
-            pos
-        } else { ids.len() }
+    if (line_mode_mask(m, line_key) & req_blocked) != 0 && m.lines.get_view(line_key) is .Some(q) {
+        let ids = line_slice(q)
+        let end = line_offset(m, q, request.owner) ?? ids.len()
         for idx in 0..end {
             let id = ids[idx]
             if id == request.owner { break }
@@ -459,10 +495,9 @@ pub fn Manager.blocked(m: Manager, owner: u64) -> bool {
     if grant_conflict { return true }
     let line_key = line(request)
     let (_, req_blocked) = masks(request.mode)
-    if (line_mode_mask(m, line_key) & req_blocked) != 0 && m.lines.get_view(line_key) is .Some(ids) {
-        let end = if m.line_pos.lookup(owner) is .Some(pos) && pos < ids.len() && ids[pos] == owner {
-            pos
-        } else { ids.len() }
+    if (line_mode_mask(m, line_key) & req_blocked) != 0 && m.lines.get_view(line_key) is .Some(q) {
+        let ids = line_slice(q)
+        let end = line_offset(m, q, owner) ?? ids.len()
         for idx in 0..end {
             let id = ids[idx]
             if id == owner { break }
@@ -537,10 +572,9 @@ priv fn follow_incremental(m: Manager, i: u64, path: Path, omitted: Vec<u64>, is
     }
     let (_, req_blocked) = masks(request.mode)
     let had_conflict = false
-    if (line_mode_mask(m, line_key) & req_blocked) != 0 && m.lines.get_view(line_key) is .Some(ids) {
-        let end = if m.line_pos.lookup(request.owner) is .Some(pos) && pos < ids.len() && ids[pos] == request.owner {
-            pos
-        } else { ids.len() }
+    if (line_mode_mask(m, line_key) & req_blocked) != 0 && m.lines.get_view(line_key) is .Some(q) {
+        let ids = line_slice(q)
+        let end = line_offset(m, q, request.owner) ?? ids.len()
         let ls = state.scans.remove(line_key) ?? LineScan {
             scanned_to: Vec.filled(12, 0u64),
             first_conflict: Vec.filled(12, std.u64.MAX),
@@ -769,7 +803,7 @@ priv fn collect_hub_reach(needs: [Vec<u64>], starts: [u64], count: u64) -> Vec<u
 // preserving exact tie-breaking in O(Q) edges instead of bi-clique scans.
 priv fn restore(mut m: Manager, at: u64, omitted: Vec<u64>) {
     let key = line(m.queue[at].request)
-    let ids = m.lines.get_cloned(key) ?? []
+    let ids = if m.lines.get_view(key) is .Some(q) { line_slice(q).to_vec() } else { [] }
     let count = ids.len()
     let slots: Map<u64, u64> = Map.new()
     for j in 0..count { slots.insert(ids[j], j) }
@@ -866,10 +900,9 @@ priv fn restore(mut m: Manager, at: u64, omitted: Vec<u64>) {
         let (_, req_blocked) = masks(request.mode)
         let m_slot = mode_slot(request.mode)
         let had_ahead_conflict = false
-        if (line_mode_mask(m, line_key) & req_blocked) != 0 && m.lines.get_view(line_key) is .Some(l_ids) {
-            let end = if m.line_pos.lookup(owner) is .Some(pos) && pos < l_ids.len() && l_ids[pos] == owner {
-                pos
-            } else { l_ids.len() }
+        if (line_mode_mask(m, line_key) & req_blocked) != 0 && m.lines.get_view(line_key) is .Some(lq) {
+            let l_ids = line_slice(lq)
+            let end = line_offset(m, lq, owner) ?? l_ids.len()
             if end > 0 {
                 let pkey = (request.branch, request.key.clone(), row(request.mode), m_slot)
                 let pscan = prefix_scans.remove(pkey) ?? RestorePrefix {}
@@ -930,7 +963,7 @@ priv fn restore(mut m: Manager, at: u64, omitted: Vec<u64>) {
     }
     if table_order(ids, count, needs, mut incoming) is .Some(order) {
         sync_line_positions(mut m, order, 0)
-        m.lines.insert(move key, move order)
+        m.lines.insert(move key, .{ head: 0, ids: move order })
         return
     }
     // A deferred deadlock on another resource can leave a cyclic graph.
@@ -962,7 +995,7 @@ priv fn restore(mut m: Manager, at: u64, omitted: Vec<u64>) {
     }
     if table_order(ids.view_of()[0..count].to_vec(), count, projected_needs, mut incoming, true) is .Some(order) {
         sync_line_positions(mut m, order, 0)
-        m.lines.insert(move key, move order)
+        m.lines.insert(move key, .{ head: 0, ids: move order })
     }
 }
 
@@ -1066,14 +1099,15 @@ pub fn Manager.acquire_in(mut m: Manager, owner: u64, branch: u64, key: Vec<u8>,
     if policy is .Skip { return .Skipped }
     if !retry {
         let resource_id = line(request)
-        let ids = m.lines.remove(resource_id) ?? []
-        let inserted = try ids.insert(at, owner)
+        let q = m.lines.remove(resource_id) ?? LineQueue {}
+        let phys_at = q.head + at
+        let inserted = try q.ids.insert(phys_at, owner)
         assert inserted is .Ok(_)
-        sync_line_positions(mut m, ids, at)
+        sync_line_positions(mut m, q.ids, phys_at)
         let counts = m.line_counts.remove(resource_id) ?? Vec.filled(12, 0u64)
         counts[mode_slot(request.mode)] += 1
         m.line_counts.insert(resource_id.clone(), move counts)
-        m.lines.insert(move resource_id, move ids)
+        m.lines.insert(move resource_id, move q)
         m.waiting.insert(owner, slot)
         m.queue.push(.{ request: move request, xid: .None })
     }
@@ -1085,7 +1119,7 @@ pub fn Manager.acquire_in(mut m: Manager, owner: u64, branch: u64, key: Vec<u8>,
     }
     // Two owners promoting conflicting grants on the same table can
     // identify their mutual wait immediately, before deadlock_timeout.
-    let line_len = if m.lines.get_view(line(m.queue[slot].request)) is .Some(ids) { ids.len() } else { 0u64 }
+    let line_len = if m.lines.get_view(line(m.queue[slot].request)) is .Some(q) { q.ids.len() - q.head } else { 0u64 }
     if defer_check && !(contested && !row(m.queue[slot].request.mode) && at + 1 < line_len) {
         return .Waiting
     }

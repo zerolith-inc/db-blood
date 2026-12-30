@@ -256,5 +256,64 @@ test "wave5 right-nested connected inner joins avoid cartesian intermediates and
         let cte_sql = "WITH RECURSIVE ${std.text.join(ctes, ", ")} SELECT v FROM c64"
         let cte_res = s.query_live(mut e, cte_sql)?
         assert cte_res.results[0] is .Rows { rows: cte_rows, .. } && cte_rows == [[.Some("64")]]
+
+        // 1. Bind-only zero-demand scalar subqueries and LIMIT 0 never evaluate 0-row implicit aggregates.
+        let _ = s.query_live(mut e, "CREATE TABLE two_rows(k int); INSERT INTO two_rows VALUES (1), (2); CREATE TABLE zero_rows(k int)")?
+        let sub_div = s.query_live(mut e, "SELECT (SELECT 10 / count(*) FROM two_rows)")?
+        assert sub_div.results[0] is .Rows { rows: sd_rows, .. } && sd_rows == [[.Some("5")]]
+        let sub_empty_div = s.query_live(mut e, "SELECT (SELECT 10 / count(*) FROM zero_rows)")?
+        assert sub_empty_div.results[0] is .Failure(zerr) && zerr.code == "22012"
+        let lim0_div = s.query_live(mut e, "SELECT 10 / count(*) FROM two_rows LIMIT 0")?
+        assert lim0_div.results[0] is .Rows { rows: l0_rows, .. } && l0_rows.is_empty()
+        let lim0_bad = s.query_live(mut e, "SELECT k, 10 / count(*) FROM two_rows LIMIT 0")?
+        assert lim0_bad.results[0] is .Failure(gerr) && gerr.code == "42803"
+
+        // 2. Sliding window aggregates over expressions (2,500 rows x 1,000-row frame = ~2.5M logical members).
+        let _ = s.query_live(mut e, "CREATE TABLE win_expr(n int); INSERT INTO win_expr SELECT g FROM generate_series(1, 2500) g")?
+        let win_sum = s.query_live(mut e, "SELECT s FROM (SELECT n, sum(n + 1) OVER (ORDER BY n ROWS BETWEEN 999 PRECEDING AND CURRENT ROW) AS s FROM win_expr) q WHERE n IN (1, 1000, 2500) ORDER BY n")?
+        assert win_sum.results[0] is .Rows { rows: ws_rows, .. } &&
+            ws_rows == [[.Some("2")], [.Some("501500")], [.Some("2001500")]]
+
+        // 3. Window PARTITION BY independent scalar subquery shares ScalarEffects and caches once.
+        let _ = s.query_live(mut e, "BEGIN")?
+        let win_doc = std.json.Value.parse(parser.parse("SELECT row_number() OVER (PARTITION BY (SELECT max(k) FROM rnb) ORDER BY k) FROM rna")?) ?? fail NotFound {}
+        let win_sel = win_doc.get("stmts")?.at(0)?.get("stmt")?.get("SelectStmt")?
+        e.start_at(s.tx, 1)?
+        let win_sources = write_sources(mut e, s, win_sel)?
+        let win_params = Parameters {}
+        let win_data = query_data(mut e, s, win_sel, win_sources, false, mut win_params)?
+        e.end_statement(s.tx)?
+        let win_effects = ScalarEffects {}
+        let win_out = catalog_select_with(mut win_effects, win_data, win_sel, [], [], true)?
+        assert win_out.rows.len() == 321 && win_out.rows[0] == [.Some("1")] && win_out.rows[320] == [.Some("321")]
+        assert win_effects.scalar_cache.len() == 1
+        let _ = s.query_live(mut e, "COMMIT")?
+
+        // 4. Right-nested DISTINCT UNION tree deduplicates in one pass while preserving binary pairwise type rules.
+        let right_union = "SELECT k + 470 FROM rna WHERE k <= 50"
+        let u_idx = 47u64
+        while u_idx > 0 {
+            u_idx -= 1
+            right_union = "SELECT k + ${u_idx * 10} FROM rna WHERE k <= 50 UNION ($right_union)"
+        }
+        let ru_res = s.query_live(mut e, "$right_union ORDER BY 1")?
+        assert ru_res.results[0] is .Rows { rows: ru_rows, .. } && ru_rows.len() == 520 &&
+            ru_rows[0] == [.Some("1")] && ru_rows[519] == [.Some("520")]
+        let ru_unknown_err = s.query_live(mut e, "SELECT 1 UNION (SELECT '2' UNION SELECT '3')")?
+        assert ru_unknown_err.results[0] is .Failure(uerr) && uerr.code == "42804"
+        let lu_unknown_ok = s.query_live(mut e, "(SELECT 1 UNION SELECT '2') UNION SELECT '3' ORDER BY 1")?
+        assert lu_unknown_ok.results[0] is .Rows { rows: lu_rows, .. } &&
+            lu_rows == [[.Some("1")], [.Some("2")], [.Some("3")]]
+
+        // 5. Multiple independent self-recursive CTEs reuse precomputed dependency edges.
+        let rec_ctes: Vec<str> = []
+        let rec_sums: Vec<str> = []
+        for idx in 1..17 {
+            rec_ctes.push("r$idx AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r$idx WHERE n < 3)")
+            rec_sums.push("(SELECT max(n) FROM r$idx)")
+        }
+        let rec_sql = "WITH RECURSIVE ${std.text.join(rec_ctes, ", ")} SELECT ${std.text.join(rec_sums, " + ")}"
+        let rec_res = s.query_live(mut e, rec_sql)?
+        assert rec_res.results[0] is .Rows { rows: rec_rows, .. } && rec_rows == [[.Some("48")]]
     }
 }
