@@ -69,16 +69,23 @@ priv fn array_item(cell: Option<str>) -> str {
 
 priv fn aggregate_group(data: CatalogData, input: CatalogRows, members: [u64], expr: Scalar)
     -> Option<str> fails { NotFound, Diagnostic } {
+    let effects = ScalarEffects {}
+    aggregate_group_with(mut effects, data, input, members, expr)?
+}
+
+priv fn aggregate_group_with(mut effects: ScalarEffects, data: CatalogData, input: CatalogRows, members: [u64], expr: Scalar)
+    -> Option<str> fails { NotFound, Diagnostic } {
     let .Aggregate(name, sort) = expr.op else {
-        if members.is_empty() { return catalog_eval(data, input.columns, [], expr)? }
-        return catalog_eval(data, input.columns, input.rows[members[0]], expr)?
+        if members.is_empty() { return eval_target(mut effects, data, input.columns, [], expr)? }
+        return eval_target(mut effects, data, input.columns, input.rows[members[0]], expr)?
     }
     if name == "string_agg" {
         let bytes: Vec<u8> = []
         let present = false
         for i in members {
-            let value = catalog_eval(data, input.columns, input.rows[i], expr.args[0])?
-            let delimiter = catalog_eval(data, input.columns, input.rows[i], expr.args[1])?
+            effects.row += 1
+            let value = eval_target(mut effects, data, input.columns, input.rows[i], expr.args[0])?
+            let delimiter = eval_target(mut effects, data, input.columns, input.rows[i], expr.args[1])?
             if value is .Some(text) {
                 if present && delimiter is .Some(separator) { bytes.push_str(separator) }
                 bytes.push_str(text)
@@ -97,13 +104,14 @@ priv fn aggregate_group(data: CatalogData, input: CatalogRows, members: [u64], e
     let seen: Set<str> = Set.new()
     let end = if expr.filtered { expr.args.len()-1 } else { expr.args.len() }
     for i in members {
+        effects.row += 1
         let row = input.rows[i]
-        if expr.filtered && catalog_eval(data, input.columns, row, expr.args[end])? != .Some("t") { continue }
-        let value = catalog_eval(data, input.columns, row, expr.args[0])?
+        if expr.filtered && eval_target(mut effects, data, input.columns, row, expr.args[end])? != .Some("t") { continue }
+        let value = eval_target(mut effects, data, input.columns, row, expr.args[0])?
         if expr.distinct && value is .Some(item) && !seen.insert(order_text(expr.args[0].field.oid, item)?) { continue }
         if name == "array_agg" {
             let projected: Vec<Option<str>> = [value.clone()]
-            for j in 1..end { projected.push(catalog_eval(data, input.columns, row, expr.args[j])?) }
+            for j in 1..end { projected.push(eval_target(mut effects, data, input.columns, row, expr.args[j])?) }
             let key: Vec<u8> = if sort.is_empty() { [] } else { catalog_sort_key(projected, sort)? }
             order.push(.{ key, index: items.len() })
             items.push(array_item(value))
@@ -168,17 +176,25 @@ priv fn group_key(data: CatalogData, columns: [CatalogColumn], term: std.json.Va
     values[slot].clone()
 }
 
-priv fn catalog_groups(data: CatalogData, input: CatalogRows, values: [Scalar], filters: Scalar,
-    terms: std.json.Value, having: Option<Scalar>, targets: [CatalogColumn]) -> Vec<Vec<Option<str>>> fails { NotFound, Diagnostic } {
+priv fn catalog_groups_with(mut effects: ScalarEffects, data: CatalogData, input: CatalogRows, values: [Scalar], filters: Scalar,
+    terms: std.json.Value, having: Option<Scalar>, targets: [CatalogColumn], mut output: CatalogRows) fails { NotFound, Diagnostic } {
+    let prior_settings = effects.settings.len()
     if terms.len() == 0 && !having.is_some() && values.len == 1 && count_all(values[0]) {
         let count = 0u64
         if filters.args.is_empty() { count = input.rows.len() }
         else {
             for row in input.rows {
-                if catalog_eval(data, input.columns, row, filters)? == .Some("t") { count += 1 }
+                effects.row += 1
+                if eval_target(mut effects, data, input.columns, row, filters)? == .Some("t") { count += 1 }
             }
         }
-        return [[.Some("$count")]]
+        while prior_settings < effects.settings.len() {
+            output.lead_settings.push(effects.settings[prior_settings].clone())
+            prior_settings += 1
+        }
+        effects.settings.truncate(effects.settings.len() - output.lead_settings.len())
+        output.rows = [[.Some("$count")]]
+        return
     }
     let keys: Vec<Scalar> = []
     let sets: Vec<Vec<Scalar>> = []
@@ -213,46 +229,74 @@ priv fn catalog_groups(data: CatalogData, input: CatalogRows, values: [Scalar], 
     for expr in values { validate_group(keys, expr)? }
     if having is .Some(condition) { validate_group(keys, condition)? }
     if sets.is_empty() { sets.push(keys.clone()) }
-    let rows: Vec<Vec<Option<str>>> = []
-    for active in sets { emit_groups(data,input,values,filters,keys,active,having,mut rows)? }
-    rows
+    for active in sets { emit_groups(mut effects, data, input, values, filters, keys, active, having, prior_settings, mut output)? }
+    effects.settings.truncate(prior_settings)
 }
 
-priv fn emit_groups(data: CatalogData, input: CatalogRows, values: [Scalar], filters: Scalar, keys: [Scalar],
-    active: [Scalar], having: Option<Scalar>, mut rows: Vec<Vec<Option<str>>>) fails { NotFound, Diagnostic } {
+priv fn emit_groups(mut effects: ScalarEffects, data: CatalogData, input: CatalogRows, values: [Scalar], filters: Scalar, keys: [Scalar],
+    active: [Scalar], having: Option<Scalar>, prior_settings: u64, mut output: CatalogRows) fails { NotFound, Diagnostic } {
     let slots: Map<Vec<u8>, u64> = Map.new()
     let groups: Vec<Vec<u64>> = []
-    let effects = ScalarEffects {}
+    let group_cells: Vec<Vec<Option<str>>> = []
+    let consumed = prior_settings
     for i in 0..input.rows.len() {
+        effects.row += 1
         let row = input.rows[i]
-        if !filters.args.is_empty() && catalog_eval_with(mut effects, data, input.columns, row, filters)? != .Some("t") { continue }
+        if !filters.args.is_empty() && eval_target(mut effects, data, input.columns, row, filters)? != .Some("t") { continue }
         let key: Vec<u8> = []
+        let active_vals: Vec<Option<str>> = []
         for term in active {
-            if ordered(term.field.oid, catalog_eval_with(mut effects, data, input.columns, row, term)?)? is .Some(value) {
+            let cell = eval_target(mut effects, data, input.columns, row, term)?
+            if ordered(term.field.oid, cell)? is .Some(value) {
                 key.push_u64_be(value.len())
                 key.push_str(value)
             } else { key.push_u64_be(std.u64.MAX) }
+            active_vals.push(move cell)
         }
         let slot = slots.get_cloned(key) ?? groups.len()
         if slot == groups.len() {
             slots.insert(key, slot)
             groups.push([])
+            group_cells.push(move active_vals)
         }
         groups[slot].push(i)
     }
-    if active.len == 0 && groups.is_empty() { groups.push([]) }
-    for group in groups {
+    while consumed < effects.settings.len() {
+        output.lead_settings.push(effects.settings[consumed].clone())
+        consumed += 1
+    }
+    if active.len == 0 && groups.is_empty() {
+        groups.push([])
+        group_cells.push([])
+    }
+    for g_idx in 0..groups.len() {
+        let group = groups[g_idx]
+        let cells = group_cells[g_idx]
+        effects.row += 1
         if having is .Some(condition_expr) {
-            let condition = group_expression(data, input, group, keys, active, condition_expr)?
-            if catalog_eval(data, [], [], condition)? != .Some("t") { continue }
+            let condition = group_expression_with(mut effects, data, input, group, keys, active, cells, condition_expr)?
+            if eval_target(mut effects, data, [], [], condition)? != .Some("t") {
+                while consumed < effects.settings.len() {
+                    output.lead_settings.push(effects.settings[consumed].clone())
+                    consumed += 1
+                }
+                continue
+            }
         }
         let row: Vec<Option<str>> = []
         for expr in values {
-            let bound = group_expression(data, input, group, keys, active, expr)?
-            row.push(catalog_eval(data, [], [], bound)?)
+            let bound = group_expression_with(mut effects, data, input, group, keys, active, cells, expr)?
+            row.push(eval_target(mut effects, data, [], [], bound)?)
         }
-        rows.push(move row)
+        let row_changes: Vec<SettingChange> = []
+        while consumed < effects.settings.len() {
+            row_changes.push(effects.settings[consumed].clone())
+            consumed += 1
+        }
+        output.row_settings.push(move row_changes)
+        output.rows.push(move row)
     }
+    effects.settings.truncate(prior_settings)
 }
 
 priv fn array_cells(parts: [str]) -> str {
@@ -266,7 +310,7 @@ priv fn array_cells(parts: [str]) -> str {
 
 // Resolve grouping expressions and aggregates to one scalar per group.
 // The ordinary Boolean evaluator then applies SQL three-valued logic.
-priv fn group_expression(data: CatalogData, input: CatalogRows, members: [u64], keys: [Scalar], active: [Scalar], expr: Scalar)
+priv fn group_expression_with(mut effects: ScalarEffects, data: CatalogData, input: CatalogRows, members: [u64], keys: [Scalar], active: [Scalar], active_cells: [Option<str>], expr: Scalar)
     -> Scalar fails { Diagnostic, NotFound } {
     let grouped = for key in keys { if catalog_same(key, expr) { break true } } else { false }
     if expr.op is .Grouping {
@@ -279,21 +323,26 @@ priv fn group_expression(data: CatalogData, input: CatalogRows, members: [u64], 
         return scalar("",23,.Some("$mask"))
     }
     if expr.op is .OuterAggregate(query) {
-        let cell = aggregate_group(data,input,members,expr.args[0])?
+        let cell = aggregate_group_with(mut effects, data, input, members, expr.args[0])?
         let count = inner_cardinality(data,query)?
         if count > 1 { fail Diagnostic { code: "21000" } }
         return scalar("",expr.field.oid,if count == 0 { .None } else { cell })
     }
-    if grouped && !(for key in active { if catalog_same(key,expr) { break true } } else { false }) {
+    if grouped {
+        for a_idx in 0..active.len {
+            if catalog_same(active[a_idx], expr) {
+                return scalar("", expr.field.oid, if a_idx < active_cells.len { active_cells[a_idx].clone() } else { aggregate_group_with(mut effects, data, input, members, expr)? })
+            }
+        }
         return scalar("",expr.field.oid)
     }
-    if grouped || expr.op is .Aggregate(_, _) {
-        return scalar("", expr.field.oid, aggregate_group(data, input, members, expr)?)
+    if expr.op is .Aggregate(_, _) {
+        return scalar("", expr.field.oid, aggregate_group_with(mut effects, data, input, members, expr)?)
     }
     if expr.op is .Input(_) { fail Diagnostic { code: "42803", position: expr.position } }
     let bound = expr.clone()
     for i in 0..expr.args.len() {
-        bound.args[i] = group_expression(data, input, members, keys, active, expr.args[i])?
+        bound.args[i] = group_expression_with(mut effects, data, input, members, keys, active, active_cells, expr.args[i])?
     }
     bound
 }
