@@ -235,6 +235,24 @@ priv fn send_reply(mut c: Client, reply: executor.Reply) fails { pgwire.Error } 
     else { c.login.append_reply(mut c.output, reply)? }
 }
 
+// Bind and Describe may still have a buffered prefix. Only the real Sync
+// ends the implicit unit and appends notifications and ReadyForQuery.
+priv fn finish_execute_read(mut c: Client, mut e: transactions.Engine, move bytes: Vec<u8>, failed: bool)
+    needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, commit.Events, parser.PgQuery, executor.Pglz }
+    fails { pgwire.Error, branches.Error } {
+    if bytes.is_empty() {
+        // Verification can fail after evaluation already rejected the unit.
+        if !failed { let _ = c.session.protocol_error(mut e, "XX000") ?? fail branches.Error.Corrupt }
+        send_reply(mut c, .{ results: [.Failure(.{ code: "XX000" })], state: .Idle })?
+    } else {
+        if failed { c.cycle.reject() }
+        c.enqueue(move bytes)
+    }
+    if c.cycle.buffered(c.input.view_of()) == .Some('S') {
+        let _ = try_service_client_frame(mut c, mut e, false)?
+    }
+}
+
 priv fn reject_target(mut c: Client, mut e: transactions.Engine)
     needs { std.sys.Clock, std.sys.Fs, commit.Events } fails { pgwire.Error } {
     if c.session.target_rejection() is .Some(reply) {
@@ -1220,6 +1238,7 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
                     !clients[j].closing && clients[j].query is .Complete &&
                     !clients[j].session.has_deferred_commit() &&
                     clients[j].output.len() < 65536 && clients[j].meter.is_none() {
+                    let previous = tag
                     tag = clients[j].cycle.buffered(clients[j].input.view_of())
                     if tag.is_none() { break }
                     let burst_wall: Option<std.time.Timestamp> = if engine.publication_busy() {
@@ -1246,7 +1265,11 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
                         // diagnostic. Keep timed work on its own send cycle.
                         if metered(clients[j]) && engine.policy(clients[j].principal) is .Some((_, policy)) &&
                             policy.time_limit.is_some() { break }
-                        if same_branch_contended || deferred || slot.is_some() { break }
+                        if deferred || slot.is_some() { break }
+                        let worker_turn = read_lane.enabled && read_lane.outstanding < 64 && burst_wall.is_none() &&
+                            (same_branch_contended || read_lane.outstanding != 0)
+                        if same_branch_contended && !(worker_turn && (tag == .Some('E') ||
+                            (previous == .Some('B') && tag == .Some('D') && describes_worker_point(clients[j])))) { break }
                         if poll_clients(mut poll, mut events, mut clients, mut active, slots, 0)? {
                             intake_ready = true
                             break
@@ -1256,6 +1279,11 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
                             if event.token.raw != clients[j].pid.to_u64() && !is_lane_wake_token(event.token.raw) { break true }
                         } else { false }
                         if other { intake_ready = true; break }
+                        if worker_turn && tag == .Some('E') {
+                            let .Some(id) = clients[j].session.branch_id() else { break }
+                            if dispatch_read(mut read_lane, fast_read_work, scan_read_work, mut clients[j], mut engine, id, true) { break }
+                            if same_branch_contended { break }
+                        }
                     }
                     clients[j].query = .Idle
                     if !service_frame_at(mut clients[j], mut engine, !replicated, burst_wall)? { break }
