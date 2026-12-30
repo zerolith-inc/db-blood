@@ -1,8 +1,10 @@
 """Counterbalanced release-process scaling checks. Run via tools/perf-check."""
 import argparse
+import hashlib
 import json
 import math
 import os
+import platform
 import runpy
 import socket
 import tempfile
@@ -20,6 +22,7 @@ from harness.sql import local_dsn
 
 EVIDENCE = Path("target/evidence/perf-scaling.json")
 FLOOR_MS = 2.0
+DIMENSIONS = {"small_rows": 250, "small_portal_rows": 200, "large_rows": 1000, "large_portal_rows": 800}
 REPEATS = {"portal": 16, "sql": 160, "branch_diff": 32, "branch_fork": 4}
 
 
@@ -130,7 +133,27 @@ def sql_trial(conn, sql, expected, *, prepared=False):
     return trial(rows, expected, REPEATS["sql"]), rows
 
 
-def workloads(stack, branch, api, port, size, portal_rows):
+def workloads(stack, workspace, executable, admin_sock, state_dir, port, size, portal_rows):
+    def with_env(fn, *args, **kwargs):
+        old_sock = os.environ.get("ZEROLITH_ADMIN_SOCKET")
+        old_state = os.environ.get("ZEROLITH_STATE_DIR")
+        os.environ["ZEROLITH_ADMIN_SOCKET"] = str(admin_sock)
+        os.environ["ZEROLITH_STATE_DIR"] = str(state_dir)
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            if old_sock is None:
+                os.environ.pop("ZEROLITH_ADMIN_SOCKET", None)
+            else:
+                os.environ["ZEROLITH_ADMIN_SOCKET"] = old_sock
+            if old_state is None:
+                os.environ.pop("ZEROLITH_STATE_DIR", None)
+            else:
+                os.environ["ZEROLITH_STATE_DIR"] = old_state
+
+    branch = partial(with_env, workspace["cli"], "branch", executable=executable)
+    api = partial(with_env, workspace["api"])
+
     def connect(name):
         dsn = local_dsn(local.HOST, port, dbname=name)
         return psycopg.connect(dsn, autocommit=True)
@@ -178,21 +201,26 @@ def workloads(stack, branch, api, port, size, portal_rows):
 
 
 def measure(executable, root, report):
-    state = root / "state"
-    state.mkdir(mode=0o700)
+    small_state, large_state = root / "state_small", root / "state_large"
+    small_state.mkdir(mode=0o700)
+    large_state.mkdir(mode=0o700)
     workspace = runpy.run_path(str(Path(__file__).with_name("local_workspace.py")))
-    branch = partial(workspace["cli"], "branch", executable=executable)
-    port = local.free_port()
+    small_port, large_port = local.free_port(), local.free_port()
     metrics = report["metrics"]
     ratios = report["ratios"]
     with (tempfile.TemporaryDirectory(dir="/tmp", prefix="zdb-sock.") as sock_dir,
           local.configured(root)):
-        os.environ.update(ZEROLITH_ADMIN_SOCKET=str(Path(sock_dir) / "admin.sock"),
-                          ZEROLITH_STATE_DIR=str(state))
-        with (local.running(executable, root / "data", port) as (proc, _),
+        small_sock = Path(sock_dir) / "small.sock"
+        large_sock = Path(sock_dir) / "large.sock"
+        with (local.running(executable, root / "data_small", small_port,
+                            ZEROLITH_ADMIN_SOCKET=str(small_sock), ZEROLITH_STATE_DIR=str(small_state)),
+              local.running(executable, root / "data_large", large_port,
+                            ZEROLITH_ADMIN_SOCKET=str(large_sock), ZEROLITH_STATE_DIR=str(large_state)) as (proc, _),
               ExitStack() as stack):
-            _, small = workloads(stack, branch, workspace["api"], port, 250, 200)
-            conn, large = workloads(stack, branch, workspace["api"], port, 1000, 800)
+            _, small = workloads(stack, workspace, executable, small_sock, small_state, small_port,
+                                 DIMENSIONS["small_rows"], DIMENSIONS["small_portal_rows"])
+            conn, large = workloads(stack, workspace, executable, large_sock, large_state, large_port,
+                                    DIMENSIONS["large_rows"], DIMENSIONS["large_portal_rows"])
             for name, ceiling in [("portal", 9), ("indexed_limit", 3), ("branch_lookup", 3),
                                   ("branch_diff", 3), ("branch_fork", 3)]:
                 a, b = abba(small[name], large[name])
@@ -223,15 +251,30 @@ def main():
         parser.error("--max-regression-ratio must be finite and positive")
     baseline = None
     if args.compare_baseline:
+        if (args.compare_baseline.resolve() == EVIDENCE.resolve()
+                and (args.save_baseline is None or args.save_baseline.resolve() != EVIDENCE.resolve())):
+            parser.error(f"--compare-baseline must be separate from {EVIDENCE} so failed runs preserve the reference")
         baseline = json.loads(args.compare_baseline.read_text())
         if (baseline.get("passed") is not True or baseline.get("repeats_per_trial") != REPEATS
+                or baseline.get("dimensions", DIMENSIONS) != DIMENSIONS
                 or not isinstance(baseline.get("metrics"), dict)):
-            raise ValueError("expected a passing baseline with the same trial sizes")
-    report = {"repeats_per_trial": REPEATS, "metrics": {}, "ratios": {}, "passed": False}
+            raise ValueError("expected a passing baseline with the same trial sizes and dimensions")
+    executable = args.bin.resolve()
+    report = {
+        "dimensions": DIMENSIONS,
+        "repeats_per_trial": REPEATS,
+        "environment": {
+            "platform": platform.platform(),
+            "executable_sha256": hashlib.sha256(executable.read_bytes()).hexdigest(),
+        },
+        "metrics": {},
+        "ratios": {},
+        "passed": False,
+    }
     EVIDENCE.parent.mkdir(parents=True, exist_ok=True)
     try:
         with tempfile.TemporaryDirectory() as directory:
-            measure(args.bin.resolve(), Path(directory), report)
+            measure(executable, Path(directory), report)
         if baseline is not None:
             check_baseline(report["metrics"], baseline["metrics"], args.max_regression_ratio)
         report["passed"] = True

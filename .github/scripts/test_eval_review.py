@@ -14,8 +14,8 @@ review = evaluator["review"]
 cases = json.loads(evaluator["CORPUS"].read_text(encoding="utf-8"))
 by_id = {case["id"]: case for case in cases}
 REQUIRED_BASELINE = {
-    "statement-copy": ("c861106f12de7757e5be7d8c8bf59373493d021d", "ab576d1036fc61a79a148200af2b789fb6298c08", True, ("pkg/executor/session.blood",), ("cost",), ("dispatch_statement", "resolved_statement", "located.statement", "deep cop", "statement cop", "statement clon", "ast cop", "ast clon", "rebinds the")),
-    "statement-borrow": ("f54a101dcad83de8b8af3973993f56e5e12a8352", "bbfab18549ff81ef8e81648d5efd66871d179ec9", False, ("pkg/executor/session.blood",), ("cost",), ("dispatch_statement", "resolved_statement", "located.statement", "deep cop", "statement cop", "statement clon", "ast cop", "ast clon", "rebinds the")),
+    "statement-copy": ("c861106f12de7757e5be7d8c8bf59373493d021d", "ab576d1036fc61a79a148200af2b789fb6298c08", True, ("pkg/executor/session.blood",), ("cost",), ("dispatch_statement", "resolved_statement", "located.statement", "deep cop", "statement cop", "statement clon", "ast cop", "ast clon")),
+    "statement-borrow": ("f54a101dcad83de8b8af3973993f56e5e12a8352", "bbfab18549ff81ef8e81648d5efd66871d179ec9", False, ("pkg/executor/session.blood",), ("cost",), ("dispatch_statement", "resolved_statement", "located.statement", "deep cop", "statement cop", "statement clon", "ast cop", "ast clon")),
     "group-commit-rescan": ("6c6bef4529532875d5830553aa2af20ce87731ce", "c8a9017c8c2afddd37e3e0c96c39282c81f0d599", True, ("server.blood",), ("cost",), ("active", "contended", "contention", "rescan", "pending_startup")),
     "group-commit-deferred-scan": ("af45febcbd189e0d9e23e2f21ea36a0f8f63f1cd", "f54a101dcad83de8b8af3973993f56e5e12a8352", False, ("server.blood",), ("cost",), ("active", "contended", "contention", "rescan", "pending_startup")),
     "bounded-edit-rescan": ("0ddfd2213e505ba83e64dcc56589fd96e202ee55", "3818b739d8f4c9d1c25feac523b687de1570edcb", True, ("pkg/branches/views.blood",), ("cost",), ("sorted", "edits", "normaliz", "order check")),
@@ -104,6 +104,8 @@ class ScoringTest(unittest.TestCase):
             ("pkg/executor/session.blood:4", "[cost] Rebinding portal parameters on Execute"),
         )
         self.assertFalse(evaluator["detected"](case, summary))
+        _, rebind_summary, _ = response(("pkg/executor/session.blood:4", "[cost] Execute rebinds the portal parameters"))
+        self.assertFalse(evaluator["detected"](case, rebind_summary))
         _, oracle_summary, _ = response(("formal/Portals.tla:22", "[cost] Check a larger state bound"))
         self.assertFalse(evaluator["detected"](by_id["portal-oracle"], oracle_summary))
         _, summary, _ = response(("pkg/executor/session.blood:5", "Deep copy of Statement on Bind"))
