@@ -205,9 +205,11 @@ priv fn non_expanding_target(node: std.json.Value) -> bool {
         let .Ok(names) = try call.get("funcname") else { return false }
         if names.len() == 0 { return false }
         let .Ok(last) = try { attribute(names.at(names.len()-1)?.get("String")?, "sval")? } else { return false }
-        match std.text.ascii_lower_str(last) {
-            "count" | "sum" | "avg" | "min" | "max" | "array_agg" | "string_agg" | "bool_and" | "bool_or" |
-            "every" | "generate_series" | "generate_subscripts" | "unnest" | "jsonb_each" | "jsonb_each_text" | "jsonb_object_keys" |
+        let lower = std.text.ascii_lower_str(last)
+        if aggregate_function_name(lower) { return false }
+        match lower {
+            "bool_or" | "every" | "generate_series" | "generate_subscripts" | "unnest" |
+            "jsonb_each" | "jsonb_each_text" | "jsonb_object_keys" |
             "jsonb_array_elements" | "jsonb_array_elements_text" | "_pg_expandarray" => return false,
             _ => {},
         }
@@ -221,8 +223,9 @@ priv fn non_expanding_target(node: std.json.Value) -> bool {
 
 priv fn simple_cte_limit(query: std.json.Value, name: str, demand: Option<u64> = .None, ignore_sort: bool = false) -> Option<u64> {
     if (attribute(query, "op") ?? "") != "SETOP_NONE" { return .None }
-    let skip_sort = ignore_sort && (try query.get("limitCount")) is .Err(_) && (try query.get("limitOffset")) is .Err(_) &&
-        (attribute(query, "limitOption") ?? "") != "LIMIT_OPTION_WITH_TIES"
+    let skip_sort = ignore_sort && (try query.get("limitOffset")) is .Err(_) &&
+        (attribute(query, "limitOption") ?? "") != "LIMIT_OPTION_WITH_TIES" &&
+        non_expanding_target(query.get("sortClause") ?? std.json.Value.Null)
     for forbidden in ["whereClause", "groupClause", "havingClause", "sortClause", "distinctClause", "windowClause"] {
         if forbidden == "sortClause" && skip_sort { continue }
         if (try query.get(forbidden)) is .Ok(_) { return .None }
@@ -266,11 +269,37 @@ priv fn simple_cte_limit(query: std.json.Value, name: str, demand: Option<u64> =
     .Some(if lim > std.u64.MAX - uoff { std.u64.MAX } else { lim + uoff })
 }
 
-priv fn row_streaming_step(step: std.json.Value) -> bool {
+priv fn plain_streaming_range(node: std.json.Value) -> bool {
+    if (try node.get("RangeVar")) is .Ok(_) { return true }
+    if (try node.get("RangeFunction")) is .Ok(series) {
+        return (try series.get("ordinality")) is .Err(_) && !json_mentions_set_config(series, true)
+    }
+    if (try node.get("JoinExpr")) is .Ok(join) {
+        let .Ok(l) = try join.get("larg") else { return false }
+        let .Ok(r) = try join.get("rarg") else { return false }
+        return plain_streaming_range(l) && plain_streaming_range(r)
+    }
+    false
+}
+
+priv fn row_streaming_step(step: std.json.Value, ref_count: u64) -> bool {
+    if ref_count != 1 { return false }
     if (attribute(step, "op") ?? "") != "SETOP_NONE" { return false }
     if (try step.get("withClause")) is .Ok(_) || (try step.get("valuesLists")) is .Ok(_) { return false }
     for forbidden in ["sortClause", "groupClause", "havingClause", "windowClause", "distinctClause", "limitCount", "limitOffset"] {
         if (try step.get(forbidden)) is .Ok(_) { return false }
+    }
+    if json_mentions_set_config(step, true) { return false }
+    if (try step.get("fromClause")) is .Ok(from) {
+        for i in 0..from.len() {
+            let .Ok(item) = try from.at(i) else { return false }
+            if !plain_streaming_range(item) { return false }
+        }
+    }
+    let .Ok(targets) = try step.get("targetList") else { return false }
+    for i in 0..targets.len() {
+        let .Ok(val) = try { targets.at(i)?.get("ResTarget")?.get("val")? } else { return false }
+        if !non_expanding_target(val) { return false }
     }
     true
 }
@@ -344,7 +373,7 @@ priv fn recursive_rows(mut effects: ScalarEffects, mut data: CatalogData, name: 
             if cap is .Some(limit) && result.rows.len() >= limit { break }
         }
         if cap is .Some(limit) && result.rows.len() >= limit { break }
-        if cap is .Some(limit) && row_streaming_step(step) {
+        if cap is .Some(limit) && row_streaming_step(step, ref_count) {
             let needed = limit - result.rows.len()
             let next_seed = CatalogRows { columns: result.columns.clone() }
             for w_row in move working {
