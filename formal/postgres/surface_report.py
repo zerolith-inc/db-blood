@@ -17,7 +17,8 @@ from pathlib import Path
 import psycopg
 
 from harness import local
-from harness.reference import clear_pg_env
+from harness.reference import clear_pg_env, endpoint
+from harness.sql import observe
 
 HERE = Path(__file__).resolve().parent
 compat = runpy.run_path(str(HERE / "compat.py"))
@@ -59,7 +60,7 @@ def measure(executable):
     clear_pg_env()
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="zdb-surface.") as tmp:
         root = Path(tmp)
-        with compat["endpoint"](root / "pg") as reference:
+        with endpoint(root / "pg") as reference:
             local.configure(root)
             # The reference uses its private socket. Blood still authenticates
             # through the verifier installed by the local process harness.
@@ -68,11 +69,11 @@ def measure(executable):
                 compat["transcripts"](reference, conn.info.dsn, record)
                 with psycopg.connect(reference, autocommit=True) as pg:
                     for i, sql in enumerate(POLICY, 1):
-                        expected = compat["observe"](pg.pgconn, sql)
+                        expected = observe(pg.pgconn, sql)
                         error = expected["results"][0].get("error")
                         if error != ("42501" if i in (9, 10) else None):
                             raise AssertionError(("policy reference", expected))
-                        record(f"policy/{i}", expected, compat["observe"](conn.pgconn, sql))
+                        record(f"policy/{i}", expected, observe(conn.pgconn, sql))
     path = Path("target/evidence/sql-surface.json")
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n")

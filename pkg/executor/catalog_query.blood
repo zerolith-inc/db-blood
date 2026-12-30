@@ -237,6 +237,10 @@ priv fn catalog_project(data: CatalogData, move input: CatalogRows, query: std.j
         output.sort = move sort
         return output
     }
+    if !data.describing && !columns.is_empty() && !input.rows.is_empty() {
+        plan_sublinks(data, columns, mut filters)
+        for expr in mut values { plan_sublinks(data, columns, mut expr) }
+    }
     for source in rest {
         catalog_prune(data, mut input, mut filters)?
         input = catalog_join(data, input, source, .None, false, .Some(filters.clone()))?
@@ -564,13 +568,13 @@ priv fn catalog_select(data: CatalogData, query: std.json.Value, outer: [Catalog
     catalog_page(move result, query)?
 }
 
-priv fn query_data(mut e: transactions.Engine, s: Session, query: std.json.Value, sources: [HeapSource], describe: bool, param_types: [u32] = []) -> CatalogData
+priv fn query_data(mut e: transactions.Engine, s: Session, query: std.json.Value, sources: [HeapSource], describe: bool, mut params: Parameters, forced_heap: bool = false, bind_indexes: bool = false) -> CatalogData
     needs { std.sys.Clock } fails { transactions.Error, branches.Error, catalog.Error, Diagnostic } {
     let tx = s.tx
     let database = s.database
     let need = CatalogNeeds {}
     if (try catalog_dependencies(query, mut need)) is .Err(_) { fail Diagnostic { code: "0A000" } }
-    for oid in param_types {
+    for oid in params.types {
         match oid.to_u64() {
             2205 => need.names = true,
             2206 | 24 => need.types = true,
@@ -579,10 +583,10 @@ priv fn query_data(mut e: transactions.Engine, s: Session, query: std.json.Value
             _ => {},
         }
     }
-    let loaded: Vec<(i32, CatalogRows)> = []
+    let opened: Vec<(i32, OpenHeap, CatalogRows)> = []
     for source in sources {
-        let rows = heap_rows(mut e, s, source, describe)?
-        for col in rows.columns {
+        let (heap, descriptor) = open_heap(mut e, s, source, mut params.decoded)?
+        for col in descriptor.columns {
             match col.field.oid {
                 2205 => need.names = true,
                 2206 | 24 => need.types = true,
@@ -590,7 +594,7 @@ priv fn query_data(mut e: transactions.Engine, s: Session, query: std.json.Value
                 _ => {},
             }
         }
-        loaded.push((source.position, move rows))
+        opened.push((source.position, move heap, move descriptor))
     }
     let relations = needs_relations(need) || need.schemas
     let data = if describe || !relations { CatalogData {} }
@@ -603,7 +607,11 @@ priv fn query_data(mut e: transactions.Engine, s: Session, query: std.json.Value
     data.user_label = shown_user(s)
     data.login_label = setting(s, "session_authorization") ?? shown_login(s)
     data.application_name = s.application_name() ?? ""
-    if describe || !relations { data.authorization = catalog.authorization(e.get(tx, catalog.authorization_key())?)? }
+    // User table permissions and RLS are checked by open_heap. The
+    // metadata evaluator needs a second copy only for catalog queries.
+    if (describe && relations) || (!relations && need.auth) {
+        data.authorization = catalog.authorization(e.get(tx, catalog.authorization_key())?)?
+    }
     data.unlisted = !data.authorization.roles.contains(data.user_name) && data.user_name == login_name(s)
     data.path = search_path(s)
     if setting(s, "search_path") is .Some(path) {
@@ -621,7 +629,11 @@ priv fn query_data(mut e: transactions.Engine, s: Session, query: std.json.Value
             }
         }
     }
-    for (position, rows) in move loaded { data.heaps.insert(position, move rows) }
+    let heaps: Vec<OpenHeap> = []
+    for (position, heap, descriptor) in move opened {
+        data.heaps.insert(position, move descriptor)
+        heaps.push(move heap)
+    }
     for name in need.implicit.items_view() {
         if e.temporary_visible(tx, catalog.table_key(name)?)? { data.shadowed.insert(name.clone()) }
     }
@@ -642,15 +654,42 @@ priv fn query_data(mut e: transactions.Engine, s: Session, query: std.json.Value
     if need.domains || need.types || need.constraints { load_domains(mut data,mut e,tx)? }
     if !describe && need.constraints { add_domain_constraints(mut data) }
     if need.types { for ty in data.row_types { data.types.push(ty.clone()) } }
+    // Bind parameters against descriptors before choosing any heap bounds.
+    try { catalog_parameters(query, mut params, mut data)? }
+        catch { NotFound {} => fail Diagnostic { code: "0A000" }, _ => ? }
+    if bind_indexes && !forced_heap {
+        for i in 0..sources.len {
+            let source = sources[i]
+            if source.temporary { continue }
+            let descriptor = data.heaps.get_view(source.position) ?? fail catalog.Error.Corrupt
+            let terms = query_terms(data, query, heaps[i].table, source.position, descriptor.columns) ?? []
+            if !terms.is_empty() && selected_index(mut e, tx, heaps[i].table, terms, mut params.decoded)? is .Some(idx) {
+                if !data.bound_indexes.contains(idx) { data.bound_indexes.push(move idx) }
+            }
+        }
+    }
+    if !describe {
+        // Materialize a sublink's already-authorized input before probing
+        // the sole outer heap, regardless of JSON field traversal order.
+        let outer: Option<i32> = try { parser.value_location(query.get("fromClause")?.at(0)?.get("RangeVar")?) }
+        let order: Vec<u64> = []
+        for i in 0..sources.len { if outer != .Some(sources[i].position) { order.push(i) } }
+        for i in 0..sources.len { if outer == .Some(sources[i].position) { order.push(i) } }
+        for i in order {
+            let source = sources[i]
+            let descriptor = data.heaps.remove(source.position) ?? fail catalog.Error.Corrupt
+            let heap = heap_rows(mut e, s, source, heaps[i], data, query, mut params.decoded, move descriptor, forced_heap)?
+            data.heaps.insert(source.position, move heap)
+        }
+    }
     data
 }
 
-priv fn query_result(mut e: transactions.Engine, s: Session, query: std.json.Value, sources: [HeapSource], describe: bool, mut params: Parameters, defer_errors: bool = false, changes: Map<str,CatalogRows> = Map.new()) -> (CatalogData, CatalogRows)
+priv fn query_result(mut e: transactions.Engine, s: Session, query: std.json.Value, sources: [HeapSource], describe: bool, mut params: Parameters, defer_errors: bool = false, changes: Map<str,CatalogRows> = Map.new(), forced_heap: bool = false, bind_indexes: bool = false) -> (CatalogData, CatalogRows)
     needs { std.sys.Clock } fails { transactions.Error, branches.Error, catalog.Error, Diagnostic } {
-    let data = query_data(mut e, s, query, sources, describe, params.types)?
+    let data = query_data(mut e, s, query, sources, describe, mut params, forced_heap, bind_indexes)?
     data.changes = changes.clone()
     let output = try {
-        catalog_parameters(query, mut params, mut data)?
         // An untyped IS NULL cannot acquire its type retroactively
         // from a later reference to the same parameter.
         if data.unresolved is .Some((n, position)) {
@@ -665,9 +704,15 @@ priv fn query_result(mut e: transactions.Engine, s: Session, query: std.json.Val
     (move data, move output)
 }
 
-priv fn catalog_query(mut e: transactions.Engine, s: Session, query: std.json.Value, sources: [HeapSource], describe: bool, mut params: Parameters, mut fetch: Fetch, changes: Map<str,CatalogRows> = Map.new()) -> Output
+priv fn catalog_query(mut e: transactions.Engine, s: Session, query: std.json.Value, sources: [HeapSource], describe: bool, mut params: Parameters, mut fetch: Fetch, changes: Map<str,CatalogRows> = Map.new(), forced_heap: bool = false) -> Output
     needs { std.sys.Clock } fails { transactions.Error, branches.Error, catalog.Error, Diagnostic } {
-    let (data, output) = query_result(mut e, s, query, sources, describe, mut params, fetch.defer_errors, changes)?
+    catalog_bound_query(mut e, s, query, sources, describe, mut params, mut fetch, changes, forced_heap, false)?.0
+}
+
+priv fn catalog_bound_query(mut e: transactions.Engine, s: Session, query: std.json.Value, sources: [HeapSource], describe: bool, mut params: Parameters, mut fetch: Fetch, changes: Map<str,CatalogRows> = Map.new(), forced_heap: bool = false, bind_indexes: bool = false) -> (Output, Vec<str>)
+    needs { std.sys.Clock } fails { transactions.Error, branches.Error, catalog.Error, Diagnostic } {
+    let (data, output) = query_result(mut e, s, query, sources, describe, mut params, fetch.defer_errors, changes, forced_heap, bind_indexes)?
+    let bound_indexes = std.mem.replace(mut data.bound_indexes, [])
     fetch.late_error = move output.late_error
     let fields: Vec<Field> = []
     for col in output.columns {
@@ -677,7 +722,7 @@ priv fn catalog_query(mut e: transactions.Engine, s: Session, query: std.json.Va
             _ => fail Diagnostic { code: "0A000" },
         }
     }
-    if describe { return .Rows { tag: "", fields, rows: [], path: .Heap } }
+    if describe { return (.Rows { tag: "", fields, rows: [], path: .Heap }, move bound_indexes) }
     // Catalog cells already have their text output representation. Reuse
     // the ordinary portal batch cursor, result formats and suspension rules.
     for i in 0..fields.len() {
@@ -707,5 +752,5 @@ priv fn catalog_query(mut e: transactions.Engine, s: Session, query: std.json.Va
         }
         fetch.data.push(.{ id: 0, values: move cells })
     }
-    take_rows(mut fetch, fields)?
+    (take_rows(mut fetch, fields)?, move bound_indexes)
 }

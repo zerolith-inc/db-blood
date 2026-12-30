@@ -25,6 +25,8 @@ priv struct Transaction {
     // A portal may read a shorter prefix than a retry must preserve.
     visible_edits: u64,
     prior_edits: u64,
+    prior_ranges: u64,
+    prior_temporary: u64 = 0,
     principal: Option<str> = .None,
     tracking: Option<str> = .None,
     account: Option<u64> = .None,
@@ -32,9 +34,10 @@ priv struct Transaction {
     prior_cost: LogicalCost = .{},
     temp: PrivateView = .{},
     edits: EditLog = .{},
+    points: Set<Vec<u8>> = Set.new(),
     ranges: Vec<Reservation>,
-    reserved: Map<Vec<u8>, u64> = Map.new(),
-    retries: Map<Vec<u8>, StatementRanges> = Map.new(),
+    counters: Map<Vec<u8>, u64> = Map.new(),
+    reservations: Map<(Vec<u8>, u64), u64> = Map.new(),
     scopes: Vec<Savepoint>,
     next_scope: u64,
     reads: Vec<branches.ReadSpan>,
@@ -52,7 +55,9 @@ pub linear struct Engine {
     priv db: branches.Database,
     priv instance: u64,
     priv active: Vec<Transaction>,
-    priv ends: Map<(u64, Vec<u8>), std.BTreeSet<u64>> = Map.new(),
+    priv slots: Map<u64, u64> = Map.new(),
+    priv batching: bool = false,
+    priv pending: PendingCounters = .{},
     priv accounts: Vec<Account> = [],
     priv advisory: Vec<Advisory> = [],
     priv manager: locks.Manager,
@@ -79,24 +84,28 @@ pub fn Engine.close(move e: Engine) needs { std.sys.Fs } {
 // may publish transactional data while the engine owns the database.
 pub fn Engine.manage(mut e: Engine, now: u64, command: branches.Command) -> u64
     needs { std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error, branches.Error, Error } {
+    flush_counters(mut e)?
     if command is .Write { .. } { fail Error.Invalid }
     e.db.apply(now, command)?
 }
 
 pub fn Engine.begin(mut e: Engine, branch: u64, level: Isolation, read_only: bool) -> u64
     fails { Error, branches.Error } {
+    if e.pending.owner != 0 { fail Error.Invalid }
     let access = e.db.unbounded(branch)?
     begin_with(mut e, level, read_only, access)?
 }
 
 pub fn Engine.begin_at(mut e: Engine, branch: u64, level: Isolation, read_only: bool, now: u64) -> u64
     needs { std.sys.Fs, commit.Events } fails { Error, branches.Error } {
+    observe_counters(mut e)?
     let access = e.db.admit(branch, now)?
     begin_with(mut e, level, read_only, access)?
 }
 
 pub fn Engine.history(mut e: Engine, now: u64, view: branches.View) -> (branches.Access, u64)
     needs { std.sys.Fs, commit.Events } fails { branches.Error } {
+    observe_counters(mut e)?
     e.db.history(now, view)?
 }
 
@@ -106,12 +115,14 @@ pub fn Engine.finish_history(mut e: Engine, access: branches.Access) fails { bra
 
 pub fn Engine.check_history(mut e: Engine, access: branches.Access, now: u64)
     needs { std.sys.Fs, commit.Events } fails { branches.Error } {
+    observe_counters(mut e)?
     if access.reader().is_none() { fail branches.Error.Invalid }
     let _ = e.db.readmit(access, now)?
 }
 
 pub fn Engine.begin_history(mut e: Engine, access: branches.Access, now: u64) -> u64
     needs { std.sys.Fs, commit.Events } fails { Error, branches.Error } {
+    observe_counters(mut e)?
     if access.reader().is_none() { fail Error.Invalid }
     let admitted = e.db.readmit(access, now)?
     begin_with(mut e, .RepeatableRead, true, admitted)?
@@ -122,18 +133,17 @@ priv fn begin_with(mut e: Engine, level: Isolation, read_only: bool, access: bra
     let id = e.next
     if id == std.u64.MAX { fail Error.Invalid }
     e.next += 1
+    e.slots.insert(id, e.active.len())
     e.active.push(.{
         id, branch: access.target(), access, level, read_only, reader: access.reader() ?? 0, executing: false, failed: false,
-        visible_edits: 0, prior_edits: 0, ranges: [], scopes: [], next_scope: 1, reads: [],
+        visible_edits: 0, prior_edits: 0, prior_ranges: 0, ranges: [], scopes: [], next_scope: 1, reads: [],
         own_allocations: std.BTreeSet.new(), locked: .None, waiting: .None, relation: .None,
     })
     id
 }
 
 priv fn index(e: Engine, id: u64) -> u64 fails { Error } {
-    let i = e.active.view_of().partition_point { tx => tx.id < id }
-    if i == e.active.len() || e.active[i].id != id { fail Error.Invalid }
-    i
+    e.slots.lookup(id) ?? fail Error.Invalid
 }
 
 priv fn require_state(e: Engine, id: u64, executing: bool) -> u64 fails { Error } {
@@ -153,12 +163,14 @@ pub fn Engine.check_live(mut e: Engine, branch: u64, now: u64)
 }
 
 pub fn Engine.observe(mut e: Engine, now: u64) needs { std.sys.Fs, commit.Events } fails { branches.Error } {
+    observe_counters(mut e)?
     e.db.observe_deadlines(now)?
 }
 
 // In-memory dispatch is available only for a database without deadlines.
 // Production SQL uses start_at even on main.
 pub fn Engine.start(mut e: Engine, id: u64, now: u64) fails { Error, branches.Error } {
+    if e.pending.owner != 0 { fail Error.Invalid }
     let i = require_state(e, id, false)?
     if e.active[i].access.reader().is_some() { fail Error.Invalid }
     let admission = try {
@@ -171,6 +183,7 @@ pub fn Engine.start(mut e: Engine, id: u64, now: u64) fails { Error, branches.Er
 
 pub fn Engine.start_at(mut e: Engine, id: u64, now: u64)
     needs { std.sys.Fs, commit.Events } fails { Error, branches.Error } {
+    observe_counters(mut e)?
     let i = require_state(e, id, false)?
     let access = admit_statement(mut e, i, now)?
     start_admitted(mut e, i, access, now)?
@@ -205,9 +218,11 @@ priv fn start_with(mut e: Engine, i: u64, admission: Result<(branches.Access, u6
     e.active[i].access = access
     e.active[i].reader = reader
     let prior_edits = e.active[i].edits.entries.len()
-    e.active[i].temp.visible = e.active[i].temp.edits.entries.len()
+    e.active[i].prior_temporary = e.active[i].temp.edits.entries.len()
+    e.active[i].temp.visible = e.active[i].prior_temporary
     e.active[i].visible_edits = prior_edits
     e.active[i].prior_edits = prior_edits
+    e.active[i].prior_ranges = e.active[i].ranges.len()
     e.active[i].prior_cost = e.active[i].cost
     e.active[i].probe_mark = .None
     e.active[i].snapshot_taken = true
@@ -224,16 +239,27 @@ priv fn finish_reader(mut e: Engine, i: u64) fails { branches.Error } {
 
 pub fn Engine.end_statement(mut e: Engine, id: u64) fails { Error, branches.Error } {
     let i = require_state(e, id, true)?
-    if !fixed(e.active[i].level) { finish_reader(mut e, i)? }
-    e.active[i].retries.clear()
-    e.active[i].temp.selected = false
     e.active[i].executing = false
-    e.db.suspend(mut e.active[i].access)
+    e.active[i].temp.selected = false
     e.active[i].locked = .None
+    // Seal the statement here. Its dispatch owns I/O and must sync the
+    // counters before returning the reader or admitting the next statement.
+    if e.pending.owner == id { e.pending.cleanup = .End; return }
+    finish_statement(mut e, i)?
+}
+
+priv fn finish_statement(mut e: Engine, i: u64) fails { branches.Error } {
+    if !fixed(e.active[i].level) { finish_reader(mut e, i)? }
+    e.db.suspend(mut e.active[i].access)
 }
 
 pub fn Engine.abort(mut e: Engine, id: u64) fails { Error, branches.Error } {
     let i = index(e, id)?
+    if e.pending.owner == id {
+        e.pending.cleanup = .Abort
+        e.active[i].failed = true
+        return
+    }
     let account = e.active[i].account
     let cost = e.active[i].cost
     remove_transaction(mut e, i)?
@@ -247,8 +273,9 @@ priv fn remove_transaction(mut e: Engine, i: u64) fails { branches.Error } {
     e.manager.finish(id)
     discard_portals(mut e, i, 0)?
     finish_reader(mut e, i)?
-    rewind_ranges(mut e, i, 0, 0)
-    e.active.retain { tx => tx.id != id }
+    let _ = e.slots.remove(id)
+    let _ = e.active.swap_remove(i) ?? fail branches.Error.Corrupt
+    if i < e.active.len() { e.slots.insert(e.active[i].id, i) }
 }
 
 // A fixed snapshot can see a shared allocation while missing its owner's
@@ -278,6 +305,9 @@ pub fn Engine.has_writes(e: Engine, id: u64) -> bool fails { Error } {
 
 pub fn Engine.commit_tx(mut e: Engine, id: u64, now: u64, actor: Option<branches.Actor> = .None) -> Resolution
     needs { std.sys.Fs, commit.Events } fails { Error, branches.Error, commit.Error, std.sys.IoError } {
+    try { flush_counters(mut e)? } catch {
+        err => { e.abort(id)?; fail err },
+    }
     let i = index(e, id)?
     if e.active[i].executing || e.active[i].relation.is_some() { fail Error.Invalid }
     if e.active[i].failed {

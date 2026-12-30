@@ -21,7 +21,7 @@ import psycopg
 from psycopg import pq
 
 from harness import local
-from harness.sql import local_dsn
+from harness.sql import check, local_dsn
 
 HERE = Path(__file__).resolve().parent
 reference = runpy.run_path(str(HERE / "postgres/transfer.py"))
@@ -35,11 +35,6 @@ TEXT = ('1\t1.005\t0.1\t\\\\x00ff\t{"b": [1, null], "a": "\\\\u65e5"}\t[0:1]={3,
 CSV = ('k;t;b\n3;"semi;colon ""quoted""\r\nsecond line";\n4;"";"\\x00"\n5;" padded ";\\xff\n').encode()
 SIGNATURE = b"PGCOPY\n\xff\r\n\x00" + pack("!II", 0, 0)
 BINARY = SIGNATURE + pack("!hiiiiiii", 3, 4, 6, -1, 0, 4, 2, 0) + pack("!h", -1)
-
-
-def check(stage, expected, actual):
-    if expected != actual:
-        raise AssertionError((stage, expected, actual))
 
 
 def methods(dsn):

@@ -1,0 +1,173 @@
+namespace parser
+
+// This recognizer has no diagnostics. On any miss, including an unconsumed
+// suffix, parse the original complete Query with PostgreSQL.
+priv fn space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+
+priv fn skip_space(sql: [u8], mut pos: u64) {
+    while pos < sql.len && space(sql[pos]) { pos += 1 }
+}
+
+priv fn eat(sql: [u8], mut pos: u64, byte: u8) -> bool {
+    if pos == sql.len || sql[pos] != byte { return false }
+    pos += 1
+    skip_space(sql, mut pos)
+    true
+}
+
+priv fn digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+priv fn word(sql: [u8], mut pos: u64, identifier: bool = false) -> str needs { PgQuery } fails { NotFound } {
+    let start = pos
+    while pos < sql.len {
+        let c = sql[pos]
+        if c >= 'A' && c <= 'Z' {
+            if identifier { fail NotFound {} }
+        } else if c != '_' && !(c >= 'a' && c <= 'z') && !(pos > start && digit(c)) { break }
+        pos += 1
+        if pos - start >= 63 { fail NotFound {} }
+    }
+    // '$' and high bytes can continue an identifier. Never split off
+    // a parameter or a keyword from the middle of a longer token.
+    if pos == start || (pos < sql.len && (sql[pos] == '$' || sql[pos] >= 128)) { fail NotFound {} }
+    let raw = sql[start..pos]
+    if identifier && !pgquery.plain_name(raw) { fail NotFound {} }
+    let name = std.text.from_utf8_slice(raw) ?? fail NotFound {}
+    skip_space(sql, mut pos)
+    if identifier { name } else { std.text.ascii_lower_str(name) }
+}
+
+priv fn simple_value(sql: [u8], mut pos: u64) -> Literal needs { PgQuery } fails { NotFound } {
+    if pos == sql.len { fail NotFound {} }
+    let start = pos
+    let first = sql[pos]
+    if first == '\'' {
+        pos += 1
+        while pos < sql.len && sql[pos] != '\'' {
+            if sql[pos] == 0 || sql[pos] == '\\' { fail NotFound {} }
+            pos += 1
+        }
+        let text = std.text.from_utf8_slice(sql[start+1..pos]) ?? fail NotFound {}
+        if !eat(sql, mut pos, '\'') { fail NotFound {} }
+        return .String(text)
+    }
+    if first != '$' && first != '-' && !digit(first) {
+        return match word(sql, mut pos)? {
+            "null" => .Null, "true" => .Boolean(true), "false" => .Boolean(false),
+            _ => fail NotFound {},
+        }
+    }
+    if first == '$' || first == '-' { pos += 1 }
+    let digits = pos
+    while pos < sql.len && digit(sql[pos]) { pos += 1 }
+    // Reject scanner errors such as 1where or $1where in an UPDATE.
+    if pos == digits { fail NotFound {} }
+    if pos < sql.len && !space(sql[pos]) && sql[pos] != ',' && sql[pos] != ')' && sql[pos] != ';' { fail NotFound {} }
+    let offset = if first == '$' { digits } else { start }
+    let token = std.text.from_utf8_slice(sql[offset..pos]) ?? fail NotFound {}
+    skip_space(sql, mut pos)
+    if first == '$' {
+        let .Ok(n) = try parse_integer(token, std.i64.MIN) else { fail NotFound {} }
+        if n > std.i32.MAX.to_i64() { fail NotFound {} }
+        return .Parameter(n.to_u64())
+    }
+    match try parse_integer(token, std.i64.MIN) {
+        .Ok(n) => .Integer(n),
+        .Err(.Range) => .WideInteger(wide_integer(token)?),
+        .Err(.Syntax) => fail NotFound {},
+    }
+}
+
+priv fn simple_relation(sql: [u8], mut pos: u64, mut at: Locations) -> str needs { PgQuery } fails { NotFound } {
+    at.relation = pos.to_i32() + 1
+    let table = word(sql, mut pos, true)?
+    // Implicit catalogs may need a shadow plan for a temporary table.
+    if table.starts_with("pg_") { fail NotFound {} }
+    table
+}
+
+priv fn simple_filter(sql: [u8], mut pos: u64, mut at: Locations) -> Option<Comparison> needs { PgQuery } fails { NotFound } {
+    if word(sql, mut pos)? != "where" { fail NotFound {} }
+    at.filter = pos.to_i32() + 1
+    let column = word(sql, mut pos, true)?
+    at.comparison = pos.to_i32() + 1
+    if !eat(sql, mut pos, '=') { fail NotFound {} }
+    at.operand = pos.to_i32() + 1
+    .Some(.{ column, value: simple_value(sql, mut pos)? })
+}
+
+priv fn simple_insert(sql: [u8], mut pos: u64, mut at: Locations) -> Statement needs { PgQuery } fails { NotFound } {
+    if word(sql, mut pos)? != "into" { fail NotFound {} }
+    let table = simple_relation(sql, mut pos, mut at)?
+    let targets: Vec<(str, i32)> = []
+    if eat(sql, mut pos, '(') {
+        loop {
+            let offset = pos.to_i32() + 1
+            targets.push((word(sql, mut pos, true)?, offset))
+            if !eat(sql, mut pos, ',') { break }
+        }
+        if !eat(sql, mut pos, ')') { fail NotFound {} }
+    }
+    if word(sql, mut pos)? != "values" { fail NotFound {} }
+    at.overriding = "OVERRIDING_NOT_SET"
+    let rows: Vec<Vec<Literal>> = []
+    loop {
+        if !eat(sql, mut pos, '(') { fail NotFound {} }
+        let row: Vec<Literal> = []
+        let offsets: Vec<i32> = []
+        loop {
+            offsets.push(pos.to_i32() + 1)
+            row.push(simple_value(sql, mut pos)?)
+            if !eat(sql, mut pos, ',') { break }
+        }
+        if !eat(sql, mut pos, ')') { fail NotFound {} }
+        rows.push(move row)
+        at.values.push(move offsets)
+        if !eat(sql, mut pos, ',') { break }
+    }
+    .Insert { table, targets, rows }
+}
+
+priv fn simple_command(sql: [u8]) -> Located needs { PgQuery } fails { NotFound } {
+    if sql.len >= std.i32.MAX.to_u64() { fail NotFound {} }
+    let pos = 0u64
+    skip_space(sql, mut pos)
+    let at = Locations { values: [] }
+    let statement: Statement = match word(sql, mut pos)? {
+        "begin" => .Begin,
+        "commit" => .Commit,
+        "rollback" => .Rollback,
+        "insert" => simple_insert(sql, mut pos, mut at)?,
+        "select" => {
+            let targets: Vec<ResultTarget> = []
+            loop {
+                let position = pos.to_i32() + 1
+                if eat(sql, mut pos, '*') { targets.push(.Star) }
+                else { targets.push(.Column(.{ name: word(sql, mut pos, true)?, position })) }
+                if !eat(sql, mut pos, ',') { break }
+            }
+            if word(sql, mut pos)? != "from" { fail NotFound {} }
+            let table = simple_relation(sql, mut pos, mut at)?
+            .Select { table, targets, predicate: simple_filter(sql, mut pos, mut at)?, order: .None }
+        },
+        "update" => {
+            let table = simple_relation(sql, mut pos, mut at)?
+            if word(sql, mut pos)? != "set" { fail NotFound {} }
+            at.target = pos.to_i32() + 1
+            let column = word(sql, mut pos, true)?
+            if !eat(sql, mut pos, '=') { fail NotFound {} }
+            at.assignment = pos.to_i32() + 1
+            let value = simple_value(sql, mut pos)?
+            .Update { table, column, value, predicate: simple_filter(sql, mut pos, mut at)? }
+        },
+        "delete" => {
+            if word(sql, mut pos)? != "from" { fail NotFound {} }
+            let table = simple_relation(sql, mut pos, mut at)?
+            .Delete { table, predicate: simple_filter(sql, mut pos, mut at)? }
+        },
+        _ => fail NotFound {},
+    }
+    let _ = eat(sql, mut pos, ';')
+    if pos != sql.len { fail NotFound {} }
+    .{ statement, at }
+}

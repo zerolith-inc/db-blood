@@ -64,11 +64,13 @@ password stays in `pgpass`. The server reads only `operator`.
 ```sh
 nix develop -c python3 -I - <<'PYTHON'
 from pathlib import Path
-from runpy import run_path
+import sys
+sys.path.insert(0, "formal/postgres")
+from harness.local import configure
 
 directory = Path.home() / ".zerolith-local"
 directory.mkdir(mode=0o700)
-run_path("formal/local_process.py")["configure"](directory)
+configure(directory)
 PYTHON
 ```
 

@@ -10,7 +10,25 @@ priv enum ReferenceEvent {
 
 priv struct ParentCheck { child: str, fk: catalog.ForeignKey, value: Vec<keys.Value> }
 
+// Child DDL is excluded after the trigger obtains its table lock. Share
+// the decoded definitions only within this dispatch. A wait restarts the
+// dispatch with a fresh References and reopens the surviving definitions.
+priv struct Cascade {
+    table: catalog.Table, indexes: Vec<WriteIndex>, object: Identity,
+    checked_children: bool = false, bound: StoredExpressions = .{},
+}
+
+// These indexes live only for one uninterrupted execution attempt. A
+// lock wait unwinds the statement and rebuilds them from reference_rows,
+// including newly committed child rows and the transaction's own edits.
+priv struct ReferenceRows {
+    loaded: Set<u32> = Set.new(),
+    buckets: Map<(u32, Vec<keys.Value>), Vec<u64>> = Map.new(),
+}
+
 priv struct References {
+    cascades: Map<str,Cascade> = Map.new(),
+    rows: ReferenceRows = .{},
     unique: Vec<(str, catalog.Index)> = [],
     immediate: Vec<ParentCheck> = [],
     mode: Option<bool> = .None,
@@ -150,26 +168,6 @@ priv fn add_reference(mut e: transactions.Engine, s: Session, oid: u32, mut chil
     child.reference = .Some(move fk)
 }
 
-// These indexes live only for one uninterrupted execution attempt. A
-// lock wait unwinds the statement and rebuilds them from reference_rows,
-// including newly committed child rows and the transaction's own edits.
-priv struct ReferenceRows {
-    loaded: Set<u32> = Set.new(),
-    buckets: Map<(u32, Vec<keys.Value>), Vec<u64>> = Map.new(),
-}
-
-priv struct CascadeTarget { table: catalog.Table, indexes: Vec<WriteIndex>, object: Identity }
-
-priv struct ChildAction {
-    child: catalog.Table, target: Option<CascadeTarget> = .None, bound: StoredExpressions = .{},
-}
-
-priv struct ParentActions {
-    loaded: bool = false,
-    children: Vec<ChildAction> = [],
-    rows: ReferenceRows = .{},
-}
-
 // Use one representation across integer widths without narrowing a parent
 // key that is outside the child type. Other types use their index keys.
 priv fn reference_bucket(child: catalog.Table, fk: catalog.ForeignKey, value: [keys.Value])
@@ -190,18 +188,51 @@ priv fn collect_reference(mut rows: ReferenceRows, child: catalog.Table, fk: cat
     if !value.contains(.Null) { rows.buckets.push_entry(reference_bucket(child, fk, value)?, id) }
 }
 
+// Use the live reference view, including edits staged earlier in the
+// statement. Callers still lock and recheck every matching heap tuple.
 priv fn referencing_rows(e: transactions.Engine, tx: u64, child: catalog.Table, fk: catalog.ForeignKey,
-    value: Vec<keys.Value>, mut rows: ReferenceRows) -> Vec<u64> fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
-    if rows.loaded.insert(fk.oid) {
+    value: Vec<keys.Value>, indexes: [WriteIndex], mut cached: ReferenceRows)
+    -> Vec<u64> fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    let rows: Vec<u64> = []
+    for item in indexes {
+        let idx = item.index
+        if idx.column != fk.column || idx.lower || !idx.predicate.is_empty() { continue }
+        if item.primary && idx.tail != fk.tail { continue }
+        let kinds = key_kinds(child, fk.column, fk.tail)
+        let cells: Vec<keys.Value> = []
+        for i in 0..kinds.len() {
+            let field = child.columns[if i == 0 { fk.column } else { fk.tail[i-1] }]
+            let key = key_cell(field, value[i])?
+            // A widened parent outside the child's domain has no matches.
+            let .Ok(cell) = try reference_cast(key, kinds[i]) else { return [] }
+            cells.push(move cell)
+        }
+        if item.primary {
+            let mapping = catalog.composite(child.name, kinds, cells)?
+            if e.reference_value(tx, mapping)? is .Some(heap) { rows.push(catalog.locator(heap)?) }
+        } else {
+            let group = catalog.index_group(child.name, idx.name, kinds[0], cells[0])?
+            for entry in e.reference_rows(tx, group.lower, group.upper)? {
+                let id = catalog.locator(entry.key)?
+                if !fk.tail.is_empty() {
+                    let .Some(bytes) = e.reference_value(tx, catalog.heap(child.name,id)?)? else { continue }
+                    if !references_row(child,fk,catalog.decode_row(child,bytes)?,value)? { continue }
+                }
+                rows.push(id)
+            }
+        }
+        return rows
+    }
+    if cached.loaded.insert(fk.oid) {
         let group = catalog.heap_group(child.name)?
         for entry in e.reference_rows(tx, group.lower, group.upper)? {
             let .Some(bytes) = entry.value else { fail catalog.Error.Corrupt }
-            collect_reference(mut rows, child, fk, catalog.decode_row(child, bytes)?, catalog.locator(entry.key)?)?
+            collect_reference(mut cached, child, fk, catalog.decode_row(child, bytes)?, catalog.locator(entry.key)?)?
         }
     }
     // A changed child is reinserted under its new key. Keep heap order
     // even when multiple old keys now map to the same default.
-    let matches = rows.buckets.remove(reference_bucket(child, fk, value)?) ?? []
+    let matches = cached.buckets.remove(reference_bucket(child, fk, value)?) ?? []
     matches.sort()
     matches
 }
@@ -216,7 +247,8 @@ priv fn require_unreferenced(mut e: transactions.Engine, tx: u64, child: catalog
         let mapping = reference_key(mut e,tx,fk,value)?
         if e.relation_exists(tx,mapping)? { return }
     }
-    for row in referencing_rows(e, tx, current, fk, value, mut rows)? {
+    let indexes = table_indexes(mut e, tx, current, true)?
+    for row in referencing_rows(e, tx, current, fk, value, indexes, mut rows)? {
         if e.key_share(tx, catalog.heap(child.name, row)?)? is .Some(bytes) &&
             references_row(current, fk, catalog.decode_row(current, bytes)?, value)? {
             fail foreign_error(child.name, fk, if restrict { "23001" } else { "23503" })
@@ -242,70 +274,63 @@ priv fn child_change(table: catalog.Table, row: Record, mut refs: References) {
     }
 }
 
-priv fn parent_change(mut e: transactions.Engine, tx: u64, parent: catalog.Table, value: Vec<keys.Value>,
-    next: Option<Vec<keys.Value>>, mut refs: References, mut actions: ParentActions)
+priv fn parent_change(mut e: transactions.Engine, tx: u64, parent: catalog.Table, children: [catalog.Table], value: Vec<keys.Value>,
+    next: Option<Vec<keys.Value>>, mut refs: References)
     needs { Pglz, commit.Events, std.sys.Fs } fails { Diagnostic, transactions.Error, branches.Error, catalog.Error } {
-    if !actions.loaded {
-        let children = referencing_tables(mut e, tx, parent.name)?
-        for child in move children { actions.children.push(.{ child: move child }) }
-        actions.loaded = true
-    }
-    for item in mut actions.children {
-        child_action(mut e, tx, parent, value, next, mut refs, mut item, mut actions.rows)?
-    }
-}
-
-priv fn child_action(mut e: transactions.Engine, tx: u64, parent: catalog.Table, value: Vec<keys.Value>,
-    next: Option<Vec<keys.Value>>, mut refs: References, mut item: ChildAction, mut rows: ReferenceRows)
-    needs { Pglz, commit.Events, std.sys.Fs } fails { Diagnostic, transactions.Error, branches.Error, catalog.Error } {
-    let child = item.child
-    let .Some(fk) = child.reference else { fail catalog.Error.Corrupt }
-    let action = if next.is_some() { fk.update } else { fk.delete }
-    if action == "c" || action == "n" || action == "d" {
-        if item.target.is_none() {
-            let key = catalog.table_key(child.name)?
-            e.reference_lock(tx, key, .TableRowExclusive)?
-            let .Some(latest) = e.reference_value(tx, key)? else { fail catalog.Error.Corrupt }
-            let table = catalog.decode(latest)?
-            let indexes = table_indexes(mut e, tx, table, true)?
-            let object = relation_identity(mut e, tx, table.name)?
-            item.target = .Some(.{ table, indexes, object })
-        }
-        let .Some(target) = item.target else { fail catalog.Error.Corrupt }
-        let current = target.table
-        let indexes = target.indexes
-        let object = target.object
-        for id in referencing_rows(e, tx, current, fk, value, mut rows)? {
-            let key = catalog.heap(current.name, id)?
-            let .Some(data) = locked(mut e, tx, key)? else { continue }
-            let prior = Record { id, values: catalog.decode_row(current, data)? }
-            if references_row(current, fk, prior.values, value)? {
-                if action == "c" && next.is_none() {
-                    if e.get(tx, catalog.referenced(current.name)?)?.is_some() { fail Diagnostic { code: "0A000" } }
-                    e.record_row(tx, logical_record(object, current, id, .Delete, prior.values, [])?.len())?
-                    e.stage(tx, .{ key, value: .None })?
-                    index_row(mut e, tx, current, indexes, prior, false, mut item.bound)?
-                } else {
-                    let changes: Vec<(u64, keys.Value)> = []
-                    let same = true
-                    for i in 0..value.len() {
-                        let pos = if i == 0 { fk.column } else { fk.tail[i-1] }
-                        let cell = if action == "c" && next is .Some(after) { reference_assign(parent, i, after[i], current.columns[pos])? }
-                            else if action == "d" { default_value(current.columns[pos])? } else { keys.Value.Null }
-                        if value[i] != cell { same = false }
-                        changes.push((pos, cell))
+    for child in children {
+        let .Some(fk) = child.reference else { fail catalog.Error.Corrupt }
+        let action = if next.is_some() { fk.update } else { fk.delete }
+        if action == "c" || action == "n" || action == "d" {
+            let cascade = if refs.cascades.remove(child.name) is .Some(plan) { move plan } else {
+                let definition = catalog.table_key(child.name)?
+                e.reference_lock(tx, definition, .TableRowExclusive)?
+                let .Some(latest) = e.reference_value(tx, definition)? else { fail catalog.Error.Corrupt }
+                let table = catalog.decode(latest)?
+                let indexes = table_indexes(mut e, tx, table, true)?
+                let object = relation_identity(mut e, tx, table.name)?
+                Cascade { table, indexes, object }
+            }
+            let current = cascade.table
+            let indexes = cascade.indexes
+            let object = cascade.object
+            for id in referencing_rows(e, tx, current, fk, value, indexes, mut refs.rows)? {
+                let key = catalog.heap(current.name, id)?
+                let .Some(data) = locked(mut e, tx, key)? else { continue }
+                let prior = Record { id, values: catalog.decode_row(current, data)? }
+                if references_row(current, fk, prior.values, value)? {
+                    if action == "c" && next.is_none() {
+                        if !cascade.checked_children {
+                            if e.get(tx, catalog.referenced(current.name)?)?.is_some() { fail Diagnostic { code: "0A000" } }
+                            cascade.checked_children = true
+                        }
+                        e.record_row(tx, logical_record(object, current, id, .Delete, prior.values, [])?.len())?
+                        e.stage(tx, .{ key, value: .None })?
+                        index_row(mut e, tx, current, indexes, prior, false, mut cascade.bound)?
+                    } else {
+                        let changes: Vec<(u64, keys.Value)> = []
+                        let same = true
+                        for i in 0..value.len() {
+                            let pos = if i == 0 { fk.column } else { fk.tail[i-1] }
+                            let cell = if action == "c" && next is .Some(after) { reference_assign(parent, i, after[i], current.columns[pos])? }
+                                else if action == "d" { default_value(current.columns[pos])? } else { keys.Value.Null }
+                            if value[i] != cell { same = false }
+                            changes.push((pos, cell))
+                        }
+                        if action == "d" && same { fail foreign_error(current.name, fk) }
+                        let updated = replace_row(mut e, tx, current, indexes, object, prior, changes, mut refs, mut cascade.bound)?
+                        if refs.rows.loaded.contains(fk.oid) {
+                            collect_reference(mut refs.rows, current, fk, updated.values, id)?
+                        }
                     }
-                    if action == "d" && same { fail foreign_error(current.name, fk) }
-                    let updated = replace_row(mut e, tx, current, indexes, object, prior, changes, mut refs, mut item.bound)?
-                    collect_reference(mut rows, current, fk, updated.values, id)?
                 }
             }
-        }
-    } else if action == "r" {
-        require_unreferenced(mut e, tx, child, fk, value, true, mut rows)?
-    } else if fk.deferrable && (refs.mode ?? fk.deferred) {
-        refs.pending.push(.Parent { parent: parent.name.clone(), table: child.name.clone(), oid: fk.oid, value: value.clone() })
-    } else { require_unreferenced(mut e, tx, child, fk, value, false, mut rows)? }
+            refs.cascades.insert(child.name.clone(), move cascade)
+        } else if action == "r" {
+            require_unreferenced(mut e, tx, child, fk, value, true, mut refs.rows)?
+        } else if fk.deferrable && (refs.mode ?? fk.deferred) {
+            refs.pending.push(.Parent { parent: parent.name.clone(), table: child.name.clone(), oid: fk.oid, value: value.clone() })
+        } else { require_unreferenced(mut e, tx, child, fk, value, false, mut refs.rows)? }
+    }
 }
 
 priv fn check_references(mut e: transactions.Engine, tx: u64, now: u64, mut refs: References)

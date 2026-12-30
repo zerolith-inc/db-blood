@@ -17,10 +17,10 @@ from pathlib import Path
 from threading import Event, Thread
 from urllib.parse import parse_qs, urlsplit
 
-from harness.process import paused
+from harness.process import compare, paused
 
 fixture = runpy.run_path(str(Path(__file__).with_name("archive_restore.py")))
-HEAD, WAL, compare = (fixture[name] for name in ("HEAD", "WAL", "compare"))
+HEAD, WAL = fixture["HEAD"], fixture["WAL"]
 
 
 @contextmanager

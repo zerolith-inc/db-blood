@@ -21,12 +21,12 @@ sys.dont_write_bytecode = True
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 from client_history import History
+from harness.local import free_port
+from harness.process import compare
 
 workspace = runpy.run_path(str(HERE / "local_workspace.py"))
 local = workspace["local"]
 s3 = runpy.run_path(str(HERE / "s3_restore.py"))
-compare = s3["compare"]
-free_port = local["free_port"]
 if "binary" not in globals():
     binary = sys.argv[1]
 api = workspace["api"]
@@ -515,7 +515,7 @@ def transfer_progress(root, port):
     with log.open("wb") as out, s3["forwarding"](port, lambda *_: True, read_body=throttle(uploads, started)) as relay, \
             running(data, relay, stderr=out) as (proc, conn):
         conn.execute("CREATE TABLE items(id bigint PRIMARY KEY, label text)")
-        conn.execute(f"INSERT INTO items VALUES (1,'{'x' * (4 * 1024 * 1024)}')")
+        conn.execute(f"INSERT INTO items VALUES (1,'{'x' * (8 * 1024 * 1024)}')")
         database = (data / "identity.v2").read_bytes()[5:21].hex()
         selected = root / f"store/zdb/database-v2/{database}/selected-v2"
         deadline = time.monotonic() + 15

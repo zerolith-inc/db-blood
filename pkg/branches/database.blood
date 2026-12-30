@@ -20,7 +20,6 @@ pub linear struct Database {
     priv journal: Journal,
     priv database: types.DatabaseId,
     priv catalog: Catalog,
-    priv history_index: HistoryIndex,
     priv ready: bool,
     priv next_reader: u64,
     priv dispatches: Vec<Dispatch> = [],
@@ -42,13 +41,13 @@ pub fn Database.open(dir: str, mode: commit.Mode, database: types.DatabaseId, co
         admit_block(mut catalog, block.index, block.count, block.data, true)?
     }?
     errdefer commit.Journal.close(move journal)
-    let observed = replay_tail(mut catalog, journal.tail()?)?
+    let observed = catalog.times[catalog.version]
+    journal.replay_tail { data => apply_tail_entry(mut catalog, mut observed, data)? }?
     restored(database, .Local(move journal), move catalog, observed)
 }
 
 priv fn restored(database: types.DatabaseId, move journal: Journal, move catalog: Catalog, observed: u64) -> Database {
-    let history_index = build_history_index(catalog)
-    Database { database, observed, history_index, deadlines: deadlines(catalog, observed), instance: std.sync.next_unique_id(), journal: move journal, catalog: move catalog, ready: true, next_reader: 1 }
+    Database { database, observed, deadlines: deadlines(catalog, observed), instance: std.sync.next_unique_id(), journal: move journal, catalog: move catalog, ready: true, next_reader: 1 }
 }
 
 // A clock or execution time frame advances the WAL without advancing the database.
@@ -64,19 +63,21 @@ priv fn replay(blocks: Vec<Vec<u8>>, tail: Vec<Vec<u8>>) -> (Catalog, u64) fails
     (move catalog, observed)
 }
 
+priv fn apply_tail_entry(mut catalog: Catalog, mut observed: u64, data: Vec<u8>) fails { Error } {
+    if std.bytes.starts_with(data, "ZBT1") || std.bytes.starts_with(data, "ZBH1") {
+        observed = replay_clock(catalog, observed, data)?
+        return
+    }
+    if std.bytes.starts_with(data, "ZBX1") { replay_elapsed(mut catalog, data)?; return }
+    let (version, time, edit) = decode_edit(data)?
+    if time < observed { fail Error.Corrupt }
+    observed = time
+    try { publish(mut catalog, version, time, edit)? } catch { _ => fail Error.Corrupt }
+}
+
 priv fn replay_tail(mut catalog: Catalog, tail: Vec<Vec<u8>>) -> u64 fails { Error } {
     let observed = catalog.times[catalog.version]
-    for data in tail {
-        if std.bytes.starts_with(data, "ZBT1") || std.bytes.starts_with(data, "ZBH1") {
-            observed = replay_clock(catalog, observed, data)?
-            continue
-        }
-        if std.bytes.starts_with(data, "ZBX1") { replay_elapsed(mut catalog, data)?; continue }
-        let (version, time, edit) = decode_edit(data)?
-        if time < observed { fail Error.Corrupt }
-        observed = time
-        try { publish(mut catalog, version, time, edit)? } catch { _ => fail Error.Corrupt }
-    }
+    for data in tail { apply_tail_entry(mut catalog, mut observed, data)? }
     observed
 }
 
@@ -183,7 +184,7 @@ pub fn Database.apply(mut db: Database, now: u64, command: Command, actor: Optio
         if !admit_rotation(db.journal, blocks, deadline_wal(db.deadlines)) { fail Error.Capacity }
         db.ready = false
         db.journal.rotate(blocks)?
-        db.history_index = build_history_index(next)
+        db.deadlines = deadlines(next, now)
         db.catalog = move next
         db.observed = now
     } else {
@@ -211,10 +212,8 @@ priv fn append_edit(mut db: Database, now: u64, edit: Edit)
     if !admit_append(db.journal, data.len(), deadline_wal(db.deadlines, extra)) { fail Error.Capacity }
     db.ready = false
     db.journal.append(data)?
-    let slot = db.catalog.nodes.len()
     publish_validated(mut db.catalog, version, now, edit)?
     track_edit(mut db.deadlines, db.catalog, now, edit)
-    if slot < db.catalog.nodes.len() { index_node(mut db.history_index, db.catalog.nodes[slot], slot) }
     db.observed = now
     db.ready = true
 }
@@ -281,24 +280,25 @@ priv fn register(mut db: Database, cut: u64) -> u64 fails { Error } {
     let id = db.next_reader
     if id == std.u64.MAX { fail .Unavailable }
     db.next_reader += 1
-    db.catalog.readers.push(.{ id, name: [], cut })
+    add_reader(mut db.catalog, id, cut)
     id
 }
 
 pub fn Database.finish(mut db: Database, reader: u64) fails { Error } {
     // Aborting a reader must release its in-memory pin even after a journal failure.
-    let _ = find_root(db.catalog.readers, reader)?
-    db.catalog.readers.retain { root => root.id != reader }
+    let i = db.catalog.index.readers.remove(reader) ?? fail Error.Invalid
+    let .Ok(_) = try db.catalog.readers.swap_remove(i) else { fail Error.Invalid }
+    if i < db.catalog.readers.len() { db.catalog.index.readers.insert(db.catalog.readers[i].id, i) }
     db.dispatches.retain { active => active.reader != reader }
 }
 
 pub fn Database.cut(db: Database, reader: u64) -> u64 fails { Error } {
     ready(db)?
-    db.catalog.readers[find_root(db.catalog.readers, reader)?].cut
+    db.catalog.readers[root_slot(db.catalog.index.readers, reader)?].cut
 }
 
 pub fn Database.get(db: Database, reader: u64, key: Vec<u8>) -> Option<Vec<u8>> fails { Error } {
-    value_at(db, db.cut(reader)?, key)
+    get(db.catalog, db.cut(reader)?, key)
 }
 
 pub fn Database.scan(db: Database, reader: u64, lower: Vec<u8>, upper: Option<Vec<u8>>)
@@ -342,21 +342,19 @@ pub fn Database.changed_admitted(db: Database, access: Access, reader: u64, lowe
 priv fn changed_since(db: Database, head: u64, reader: u64, lower: Vec<u8>, upper: Option<Vec<u8>>,
     excluded: std.BTreeSet<u64>) -> bool fails { Error } {
     let base = db.cut(reader)?
-    let at = head
-    while at > base {
-        let i = node_index(db.catalog, at)
-        at = db.catalog.nodes[i].prior
-        if excluded.contains(db.catalog.nodes[i].id) { continue }
-        let j = lower_bound(db.catalog.nodes[i].changes, lower)
-        if j < db.catalog.nodes[i].changes.len() {
-            match upper {
-                .None => return true,
-                .Some(key) => if db.catalog.nodes[i].changes[j].key.cmp(key) is .Less { return true },
-            }
+    let c = db.catalog
+    let result = visit_range(c, head, base, lower, upper) { _, history, end =>
+        let i = end
+        while i > 0 {
+            i -= 1
+            let hit = history[i]
+            let version = row_version(c.nodes[hit.node], hit.row)
+            if version <= base { break }
+            if !excluded.contains(version) { return true }
         }
+        false
     }
-    if at != base { fail .Invalid }
-    false
+    match result { .Complete => false, .Unrelated => fail .Invalid, .Stopped => true }
 }
 
 pub fn Database.head(db: Database, branch: u64) -> u64 fails { Error } {
@@ -364,18 +362,18 @@ pub fn Database.head(db: Database, branch: u64) -> u64 fails { Error } {
 }
 
 pub fn Database.latest(db: Database, branch: u64, key: Vec<u8>) -> Option<Vec<u8>> fails { Error } {
-    value_at(db, db.head(branch)?, key)
+    get(db.catalog, db.head(branch)?, key)
 }
 
 
 pub fn Database.read_live(mut db: Database, access: Access, key: Vec<u8>) -> Option<Vec<u8>>
     needs { std.sys.Fs, commit.Events } fails { Error } {
     let cut = db.current(access)?
-    value_at(db, cut, key)
+    get(db.catalog, cut, key)
 }
 
 pub fn Database.read_admitted(db: Database, access: Access, key: Vec<u8>) -> Option<Vec<u8>> fails { Error } {
-    value_at(db, db.admitted_cut(access)?, key)
+    get(db.catalog, db.admitted_cut(access)?, key)
 }
 
 // Referential checks run under the key lock, after any blocking writer.

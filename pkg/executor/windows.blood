@@ -86,6 +86,7 @@ priv fn window_column(data: CatalogData, input: CatalogRows, expr: Scalar, over:
         for i in 1..group.len() { if group[i].key != group[i-1].key { starts.push(i) } }
         starts.push(group.len())
         let peer = 0u64
+        let prefix = WindowPrefix {}
         for i in 0..group.len() {
             let current = group[i]
             if i == starts[peer+1] { peer += 1 }
@@ -142,25 +143,31 @@ priv fn window_column(data: CatalogData, input: CatalogRows, expr: Scalar, over:
                     }
                     let start = std.num.min(limits[0], limits[1])
                     let stop = limits[1]
-                    if (flags & 0x38000) == 0 && cached is .Some(frame) && frame.start == start && frame.stop == stop {
-                        let slot = output.rows[current.index].len()-1
-                        output.rows[current.index][slot] = frame.value.clone()
-                        continue
-                    }
-                    if stop-start > work { fail Diagnostic { code: "54000" } }
-                    work -= stop-start
-                    let members: Vec<u64> = []
-                    for j in start..stop {
-                        if (flags & 0x8000) != 0 && j == i { continue }
-                        if (flags & 0x10000) != 0 && j >= rank && j < end { continue }
-                        if (flags & 0x20000) != 0 && j >= rank && j < end && i != j { continue }
-                        members.push(group[j].index)
-                    }
-                    let computed = aggregate_group(data, input, members, function)?
-                    if (flags & 0x38000) == 0 {
+                    if count_all(function) && (flags & 0x38000) == 0 {
+                        .Some("${stop-start}")
+                    } else if (flags & 0x38000) == 0 && cached is .Some(frame) && frame.start == start && frame.stop == stop {
+                        frame.value.clone()
+                    } else if start == 0 && (flags & 0x38000) == 0 && stop >= prefix.end &&
+                        prefix_aggregate(function) {
+                        let computed = advance_window(data, input, function, group, stop, mut prefix)?
                         cached = .Some(.{ start, stop, value: computed.clone() })
+                        move computed
+                    } else {
+                        if stop-start > work { fail Diagnostic { code: "54000" } }
+                        work -= stop-start
+                        let members: Vec<u64> = []
+                        for j in start..stop {
+                            if (flags & 0x8000) != 0 && j == i { continue }
+                            if (flags & 0x10000) != 0 && j >= rank && j < end { continue }
+                            if (flags & 0x20000) != 0 && j >= rank && j < end && i != j { continue }
+                            members.push(group[j].index)
+                        }
+                        let computed = aggregate_group(data, input, members, function)?
+                        if (flags & 0x38000) == 0 {
+                            cached = .Some(.{ start, stop, value: computed.clone() })
+                        }
+                        move computed
                     }
-                    move computed
                 },
             }
             let slot = output.rows[current.index].len()-1
@@ -184,4 +191,36 @@ priv fn window_rows(data: CatalogData, move input: CatalogRows, filters: Scalar,
             for i in 0..input.rows.len() { output.rows[i].push(catalog_eval(data, input.columns, input.rows[i], expr)?) }
         }
     }
+}
+
+// Unbounded preceding frames advance monotonically. Reuse the exact
+// accumulator across peers instead of building every prefix from scratch.
+priv struct WindowPrefix { end: u64 = 0, count: u64 = 0, total: Decimal = .{} }
+
+priv fn prefix_aggregate(function: Scalar) -> bool {
+    if function.distinct || function.filtered || function.args.len() != 1 { return false }
+    let arg = function.args[0]
+    if !(arg.op is .Input(_) || arg.op is .Literal) { return false }
+    let name = function.field.name
+    name == "count" || ((name == "sum" || name == "avg") &&
+        (catalog_integer(arg.field.oid) || arg.field.oid == 1700))
+}
+
+priv fn advance_window(data: CatalogData, input: CatalogRows, function: Scalar, group: [Tuple],
+    stop: u64, mut prefix: WindowPrefix) -> Option<str> fails { NotFound, Diagnostic } {
+    let name = function.field.name
+    for j in prefix.end..stop {
+        let row = input.rows[group[j].index]
+        let .Some(value) = catalog_eval(data, input.columns, row, function.args[0])? else { continue }
+        prefix.count += 1
+        if name != "count" {
+            let total = std.mem.replace(mut prefix.total, .{})
+            prefix.total = decimal_add(move total, decimal_input(value)?)
+        }
+    }
+    prefix.end = stop
+    if name == "count" { return .Some("${prefix.count}") }
+    if prefix.count == 0 { return .None }
+    let total = decimal_output(prefix.total)?
+    .Some(if name == "avg" { decimal_math(total, "${prefix.count}", "/")? } else { total })
 }

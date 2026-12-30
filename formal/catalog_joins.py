@@ -72,6 +72,18 @@ def exercise(dsn):
                     "SELECT t.relname" + SOURCES + " WHERE false AND i.absent",
                     "SELECT t.relname" + SOURCES + " WHERE false ORDER BY i.absent"):
             expect(sql, dict(error="42703", statement_position=str(sql.index("i.absent") + 1)))
+
+        if len(sys.argv) > 1:
+            expect("CREATE TABLE cap_src(i bigint)", dict(tag="CREATE TABLE"))
+            expect("CREATE TABLE cap_dst(i bigint)", dict(tag="CREATE TABLE"))
+            expect("CREATE VIEW cap_v AS SELECT i FROM cap_src", dict(tag="CREATE VIEW"))
+            expect("INSERT INTO cap_src SELECT * FROM generate_series(1, 50000)", dict(tag="INSERT 0 50000"))
+            expect("INSERT INTO cap_src SELECT * FROM generate_series(50001, 100000)", dict(tag="INSERT 0 50000"))
+            select("SELECT sum(i) FROM cap_src", [["sum", 1700, -1]], [["5000050000"]])
+            expect("INSERT INTO cap_src VALUES (100001)", dict(tag="INSERT 0 1"))
+            expect("INSERT INTO cap_dst SELECT * FROM cap_src", dict(error="54000"))
+            expect("INSERT INTO cap_dst SELECT * FROM cap_v", dict(error="54000"))
+            select("SELECT count(*) FROM cap_dst", [["count", 20, -1]], [["0"]])
     finally:
         conn.finish()
     print("psql 18.7 table description, selective catalog joins and NULL controls matched.")
