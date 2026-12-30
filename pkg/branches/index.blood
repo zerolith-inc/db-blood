@@ -6,8 +6,12 @@ namespace branches
 priv struct Revision { node: u64, row: u64 }
 
 @derive(Show)
+priv struct Frozen { node: u64, index: storage.RunIndex }
+
+@derive(Show)
 priv struct Timeline {
     cuts: Vec<u64> = [],
+    frozen: Vec<Frozen> = [],
     slots: std.BTreeMap<Vec<u8>, u64> = std.BTreeMap.new(),
     histories: Vec<Vec<Revision>> = [],
 }
@@ -19,6 +23,7 @@ priv struct Lookup {
     live: Map<u64, u64> = Map.new(),
     pins: Map<u64, u64> = Map.new(),
     readers: Map<u64, u64> = Map.new(),
+    precomputed: Map<u64, storage.RunIndex> = Map.new(),
 }
 
 // Equality describes the graph and its leases. Derived lookup tables are
@@ -32,22 +37,32 @@ impl Eq for Catalog {
     }
 }
 
-priv fn index_node(mut index: Lookup, node: Node, i: u64) {
+priv fn index_node(mut index: Lookup, node: Node, i: u64, frozen: bool = false,
+    move prebuilt: Option<storage.RunIndex> = .None) {
     index.nodes.insert(node.id, i)
     let line = index.branches.remove(node.branch) ?? Timeline {}
     line.cuts.push(node.id)
-    for j in 0..node.changes.len() {
-        let key = node.changes[j].key
-        let slot = match line.slots.get_cloned(key) {
-            .Some(found) => found,
-            .None => {
-                let next = line.histories.len()
-                line.slots.insert(key.clone(), next)
-                line.histories.push([])
-                next
-            },
+    if !node.changes.is_empty() {
+        // Bound the number of independent run probes. Later retained cuts
+        // and the WAL tail share the per-key revision tree above this prefix.
+        if frozen && line.frozen.len() < 8 {
+            let built = move prebuilt ?? build_frozen_index(node)
+            line.frozen.push(.{ node: i, index: move built })
+        } else {
+            for j in 0..node.changes.len() {
+                let key = node.changes[j].key
+                let slot = match line.slots.get_cloned(key) {
+                    .Some(found) => found,
+                    .None => {
+                        let next = line.histories.len()
+                        line.slots.insert(key.clone(), next)
+                        line.histories.push([])
+                        next
+                    },
+                }
+                line.histories[slot].push(.{ node: i, row: j })
+            }
         }
-        line.histories[slot].push(.{ node: i, row: j })
     }
     index.branches.insert(node.branch, move line)
 }
@@ -59,8 +74,15 @@ priv fn root_slots(roots: Vec<Root>) -> Map<u64, u64> {
 }
 
 priv fn indexed(move c: Catalog) -> Catalog {
+    let precomputed = std.mem.replace(mut c.index.precomputed, Map.new())
     c.index = Lookup { live: root_slots(c.live), pins: root_slots(c.pins), readers: root_slots(c.readers) }
-    for i in 0..c.nodes.len() { index_node(mut c.index, c.nodes[i], i) }
+    for i in 0..c.nodes.len() {
+        if c.nodes[i].payload.ends.is_empty() {
+            let payload = storage.Payload.split(mut c.nodes[i].changes)
+            c.nodes[i].payload = move payload
+        }
+        index_node(mut c.index, c.nodes[i], i, true, precomputed.remove(i))
+    }
     move c
 }
 
@@ -93,6 +115,15 @@ priv fn revision(c: Catalog, cut: u64, key: Vec<u8>) -> Option<Revision> {
             let history = line.histories[slot]
             let end = revision_end(c, history, at)
             if end > 0 { return .Some(history[end - 1]) }
+        }
+        let i = line.frozen.len()
+        while i > 0 {
+            i -= 1
+            let run = line.frozen[i]
+            let node = c.nodes[run.node]
+            if node.id <= at && run.index.find(node.changes, key) is .Some(row) {
+                return .Some(.{ node: run.node, row })
+            }
         }
         at = parent_cut(c, branch)
     }

@@ -617,9 +617,16 @@ priv fn catalog_project_with(mut effects: ScalarEffects, data: CatalogData, move
         distinct_rows(mut output)?
     }
     if !sort.is_empty() {
+        // DISTINCT ON and WITH TIES can need rows past the prefix. Defer
+        // invalid page diagnostics to catalog_page, after evaluating keys.
+        let bound = 0u64
+        if distinct_slots.is_empty() && (attribute(query, "limitOption") ?? "") != "LIMIT_OPTION_WITH_TIES" {
+            let page: Option<(Option<u64>, u64)> = try query_page_bounds(query)
+            if page is .Some((.Some(limit), offset)) { bound = sort_bound(.{ limit, offset }, output.rows.len()) }
+        }
         for i in 0..output.rows.len() {
             let key = catalog_sort_key(output.rows[i], sort)?
-            order.push(.{ key, index: i })
+            add_tuple(mut order, .{ key, index: i }, bound)
         }
     }
     // An empty set-operation arm still needs its uncoerced literals and
@@ -631,14 +638,14 @@ priv fn catalog_project_with(mut effects: ScalarEffects, data: CatalogData, move
         output.lead_settings = move merged
     }
     if !order.is_empty() {
-        order.sort_by { a, b => a.key.cmp(b.key) }
+        order.sort_by { a, b => tuple_order(a,b) }
         let rows = std.mem.replace(mut output.rows, [])
         let inputs = std.mem.replace(mut kept_inputs, [])
-        for pair in order {
+        for pair in move order {
             if explicit_sort < sort.len() && attribute(query, "limitOption")? == "LIMIT_OPTION_WITH_TIES" {
                 // Extra keys order the groups but do not break ORDER BY ties.
                 output.order_keys.push(catalog_sort_key(rows[pair.index], sort[..explicit_sort])?)
-            } else { output.order_keys.push(pair.key.clone()) }
+            } else { output.order_keys.push(move pair.key) }
             output.rows.push(std.mem.replace(mut rows[pair.index], []))
             if defer_post_sort { kept_inputs.push(std.mem.replace(mut inputs[pair.index], [])) }
         }
@@ -1234,7 +1241,21 @@ priv fn catalog_query(mut e: transactions.Engine, s: Session, query: std.json.Va
     catalog_bound_query(mut e, s, query, sources, describe, mut params, mut fetch, changes, forced_heap, false)?.0
 }
 
-priv fn catalog_bound_query(mut e: transactions.Engine, s: Session, query: std.json.Value, sources: [HeapSource], describe: bool, mut params: Parameters, mut fetch: Fetch, changes: Map<str,CatalogRows> = Map.new(), forced_heap: bool = false, bind_indexes: bool = false) -> (Output, Vec<str>)
+// Exclude casts, functions, parameters, CTEs and every clause that
+// could observe the current session or change the cardinality.
+priv fn literal_list(query: std.json.Value) -> bool {
+    if (try parser.value_fields(query, ["targetList", "op", "limitOption"])) is .Err(_) { return false }
+    let .Some(list) = query.get_view("targetList") else { return false }
+    for i in 0..list.len() {
+        let .Some(item) = list.at_view(i) else { return false }
+        let .Some(target) = item.get_view("ResTarget") else { return false }
+        let .Some(expr) = target.get_view("val") else { return false }
+        if expr.get_view("A_Const").is_none() { return false }
+    }
+    true
+}
+
+priv fn catalog_bound_query(mut e: transactions.Engine, s: Session, query: std.json.Value, sources: [HeapSource], describe: bool, mut params: Parameters, mut fetch: Fetch, changes: Map<str,CatalogRows> = Map.new(), forced_heap: bool = false, bind_indexes: bool = false, parsing: bool = false) -> (Output, Vec<str>)
     needs { std.sys.Clock } fails { transactions.Error, branches.Error, catalog.Error, Diagnostic } {
     let (data, output) = query_result(mut e, s, query, sources, describe, mut params, fetch.defer_errors, changes, forced_heap, bind_indexes)?
     let bound_indexes = std.mem.replace(mut data.bound_indexes, [])
@@ -1247,7 +1268,16 @@ priv fn catalog_bound_query(mut e: transactions.Engine, s: Session, query: std.j
             _ => fail Diagnostic { code: "0A000" },
         }
     }
-    if describe { return (.Rows { tag: "", fields, rows: [], path: .Heap }, move bound_indexes) }
+    if describe {
+        if parsing && output.rows.len() == 1 && literal_list(query) {
+            let cells: Vec<keys.Value> = Vec.with_capacity(fields.len())
+            for cell in move std.mem.replace(mut output.rows[0], []) {
+                cells.push(match move cell { .Some(text) => .Text(move text), .None => .Null })
+            }
+            params.constants = .Some((fields.clone(), move cells))
+        }
+        return (.Rows { tag: "", fields, rows: [], path: .Heap }, move bound_indexes)
+    }
     // Catalog cells already have their text output representation. Reuse
     // the ordinary portal batch cursor, result formats and suspension rules.
     for i in 0..fields.len() {

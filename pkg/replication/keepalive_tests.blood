@@ -1,0 +1,164 @@
+namespace replication
+
+priv fn test_probe_reply(nonce: str, bytes: u64) -> str {
+    let vote = Vote {
+        format: 4,
+        database: "02020202020202020202020202020202",
+        cluster: "00000000000000000000000000000000",
+        id: 3,
+        epoch: 1,
+        leader: 1,
+        accepted: 1,
+        entries: [],
+        published: .Some(0),
+        challenge: nonce.clone(),
+    }
+    let summary = WireVote {
+        header: move vote,
+        log: .{ count: 0, digest: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" },
+        suffix: [],
+    }
+    std.json.encode(WireProbe { vote: move summary, bytes })
+}
+
+priv fn test_decide_request(nonce: str) -> str {
+    let vote = Vote {
+        format: 4,
+        database: "02020202020202020202020202020202",
+        cluster: "00000000000000000000000000000000",
+        id: 1,
+        epoch: 1,
+        leader: 1,
+        accepted: 1,
+        entries: [],
+        published: .Some(0),
+        challenge: nonce.clone(),
+    }
+    let summary = WireVote {
+        header: move vote,
+        log: .{ count: 0, digest: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" },
+        suffix: [],
+    }
+    let req = WireRequest { leader: move summary, target: 3, publish: true }
+    "3 decide ${std.json.encode(req)}"
+}
+
+@tag("native")
+test "idle TCP reuse distinguishes a late reply from clean EOF" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimNet } {
+        let listener = std.sys.Net.listen(.localhost(0), .{})?
+        defer std.sys.Net.close_quiet(move listener)
+        let address = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+        let client = std.sys.Net.connect(address, .None)?
+        defer std.sys.Net.close_quiet(move client)
+        std.sys.Net.set_nonblocking(client, true)?
+        {
+            let server = std.sys.Net.accept(listener)?
+            defer std.sys.Net.close_quiet(move server)
+            check_idle(client)?
+            std.sys.Net.send(server, [10])?
+            let .Err(stale) = try check_idle(client) else { assert false; return }
+            assert !disconnected(stale)
+        }
+        let .Err(closed) = try check_idle(client) else { assert false; return }
+        assert disconnected(closed)
+    }
+}
+
+@tag("live")
+test "pooled Tcp.exchange reuses a clean socket, isolates pre-queued and post-send stale replies and never retries after confirmation" {
+    provide { std.sys.Host, std.tasks.PoolTasks, commit.Silent } {
+        provide { Tcp } {
+            let listener = std.sys.Net.listen(.localhost(0), .{})?
+            defer std.sys.Net.close_quiet(move listener)
+            let address = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+            let late_ready: std.sync.Channel<()> = std.sync.Channel.new(1)
+            defer std.sync.Channel.release(move late_ready)
+            let probe2_seen: std.sync.Channel<()> = std.sync.Channel.new(1)
+            defer std.sync.Channel.release(move probe2_seen)
+            scope {
+                let server_task = fork {
+                    // 1. Two sequential JSON exchanges share one pooled socket; a pre-queued duplicate poisons check_idle.
+                    let s1 = std.sys.Net.accept(listener)?
+                    defer std.sys.Net.close_quiet(move s1)
+                    assert receive_line(s1, std.u64.MAX)? == "3 probe nonce1"
+                    send_line(s1, test_probe_reply("nonce1", 1), std.u64.MAX)?
+                    assert receive_line(s1, std.u64.MAX)? == "3 probe nonce2"
+                    send_line(s1, test_probe_reply("nonce2", 2), std.u64.MAX)?
+                    let _ = try probe2_seen.recv()
+                    send_line(s1, test_probe_reply("nonce2", 2), std.u64.MAX)?
+                    let _ = late_ready.send(())
+
+                    // 2. A delayed duplicate arriving AFTER check_idle and send_line (mismatched challenge)
+                    // is rejected in round_trip and evicts the socket so the trailing real reply never leaks.
+                    {
+                        let s2 = std.sys.Net.accept(listener)?
+                        defer std.sys.Net.close_quiet(move s2)
+                        assert receive_line(s2, std.u64.MAX)? == "3 probe nonce4"
+                        send_line(s2, test_probe_reply("nonce4", 4), std.u64.MAX)?
+                        assert receive_line(s2, std.u64.MAX)? == "3 probe nonce5"
+                        // Reply first with an old challenge, then with the real challenge on the same stream.
+                        send_line(s2, test_probe_reply("stale_nonce", 99), std.u64.MAX)?
+                        let _ = try send_line(s2, test_probe_reply("nonce5", 5), std.u64.MAX)
+                    }
+
+                    // 3. Partial reply followed by EOF and malformed complete line carrying a matching
+                    // challenge both fail without returning the broken socket to the pool.
+                    {
+                        let s3 = std.sys.Net.accept(listener)?
+                        defer std.sys.Net.close_quiet(move s3)
+                        assert receive_line(s3, std.u64.MAX)? == "3 probe nonce6"
+                        std.sys.Net.send(s3, std.bytes.of_str("{\"partial\":"))?
+                    }
+                    {
+                        let s3b = std.sys.Net.accept(listener)?
+                        defer std.sys.Net.close_quiet(move s3b)
+                        assert receive_line(s3b, std.u64.MAX)? == "3 probe nonce6b"
+                        send_line(s3b, "{\"header\":{\"challenge\":\"nonce6b\"}", std.u64.MAX)?
+                    }
+                    {
+                        let s3c = std.sys.Net.accept(listener)?
+                        defer std.sys.Net.close_quiet(move s3c)
+                        assert receive_line(s3c, std.u64.MAX)? == "3 probe nonce6c"
+                        // Syntactically valid JSON object carrying the expected challenge but missing WireProbe fields.
+                        send_line(s3c, "{\"header\":{\"challenge\":\"nonce6c\"}}", std.u64.MAX)?
+                    }
+
+                    // 4. Disconnect after echoed confirmation never opens a retry connection.
+                    {
+                        let s4 = std.sys.Net.accept(listener)?
+                        defer std.sys.Net.close_quiet(move s4)
+                        let req = receive_line(s4, std.u64.MAX)?
+                        assert req == test_decide_request("decide_nonce1")
+                        send_line(s4, "confirm 0123456789abcdef0123456789abcdef ${fingerprint(req)}", std.u64.MAX)?
+                        let echoed = receive_line(s4, std.u64.MAX)?
+                        assert echoed.starts_with("confirm ")
+                    }
+
+                    // 5. Subsequent fresh exchange connects cleanly on a fifth socket.
+                    let s5 = std.sys.Net.accept(listener)?
+                    defer std.sys.Net.close_quiet(move s5)
+                    assert receive_line(s5, std.u64.MAX)? == "3 probe nonce7"
+                    send_line(s5, test_probe_reply("nonce7", 7), std.u64.MAX)?
+                }
+                let client_res = try {
+                    assert commit.Events.exchange(address, "3 probe nonce1", false, 0)? == test_probe_reply("nonce1", 1)
+                    assert commit.Events.exchange(address, "3 probe nonce2", false, 0)? == test_probe_reply("nonce2", 2)
+                    let _ = probe2_seen.send(())
+                    let _ = try late_ready.recv()
+                    assert (try commit.Events.exchange(address, "3 probe nonce3", false, 0)) is .Err(_)
+                    assert commit.Events.exchange(address, "3 probe nonce4", false, 0)? == test_probe_reply("nonce4", 4)
+                    assert (try commit.Events.exchange(address, "3 probe nonce5", false, 0)) is .Err(_)
+                    assert (try commit.Events.exchange(address, "3 probe nonce6", false, 0)) is .Err(_)
+                    assert (try commit.Events.exchange(address, "3 probe nonce6b", false, 0)) is .Err(_)
+                    assert (try commit.Events.exchange(address, "3 probe nonce6c", false, 0)) is .Err(_)
+                    assert (try commit.Events.exchange(address, test_decide_request("decide_nonce1"), true, 0)) is .Err(_)
+                    assert commit.Events.exchange(address, "3 probe nonce7", false, 0)? == test_probe_reply("nonce7", 7)
+                }
+                let server_res = std.tasks.Task.join(move server_task)
+                server_res?
+                client_res?
+            }
+        }
+    }
+}

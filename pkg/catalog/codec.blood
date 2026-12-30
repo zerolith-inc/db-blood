@@ -525,26 +525,43 @@ pub fn decode_canonical_row(table: Table, data: Vec<u8>) -> (Vec<keys.Value>, u6
     (values, count)
 }
 
-priv fn read_cell(mut r: std.bytes.Reader, field: Field) -> keys.Value fails { Error } {
+// The mask keeps physical slot numbers. Unrequested slots are NULL and
+// trailing slots beyond its length are omitted, so [] validates without
+// allocating a result vector. Check skipped text in place, including NULs.
+pub fn decode_projected(table: Table, data: Vec<u8>, needed: [bool]) -> Vec<keys.Value> fails { Error } {
+    let (values, _) = decode_tuple(table, data, .Some(needed))?
+    values
+}
+
+priv fn read_cell(mut r: std.bytes.Reader, field: Field, needed: bool) -> keys.Value fails { Error } {
     let tag = r.u8() ?? fail Error.Corrupt
     if tag == 0 { return .Null }
     if tag != 1 { fail .Corrupt }
+    let size = match field.kind {
+        .Int2 => fail Error.Corrupt,
+        .Int4 => 4u64,
+        .Bigint => 8u64,
+        _ => (r.u32_be() ?? fail Error.Corrupt).to_u64(),
+    }
+    let bytes = r.take(size) ?? fail Error.Corrupt
     match field.kind {
         .Int2 => fail .Corrupt,
-        .Int4 => .Int4((r.u32_be() ?? fail Error.Corrupt).to_i32()),
-        .Bigint => .Bigint((r.u64_be() ?? fail Error.Corrupt).to_i64()),
-        .Bytea | .TextC | .Varchar(_) | .Boolean => {
-            let n = r.u32_be() ?? fail Error.Corrupt
-            let bytes = r.take(n.to_u64()) ?? fail Error.Corrupt
-            if field.kind == .Bytea { return .Bytea(bytes.to_vec()) }
+        .Int4 => if needed { .Int4(std.bytes.load_u32_be(bytes, 0).to_i32()) } else { .Null },
+        .Bigint => if needed { .Bigint(std.bytes.load_u64_be(bytes, 0).to_i64()) } else { .Null },
+        .Bytea => if needed { .Bytea(bytes.to_vec()) } else { .Null },
+        .TextC | .Varchar(_) | .Boolean => {
+            if !array_field(field) && bytes.find_byte(0, size, 0) != size { fail .Corrupt }
+            if !needed {
+                if !std.bytes.is_valid_utf8(bytes) { fail .Corrupt }
+                return .Null
+            }
             let .Ok(s) = try std.text.from_utf8_slice(bytes) else { fail .Corrupt }
-            if !array_field(field) && s.contains("\0") { fail .Corrupt }
             .Text(s)
         },
     }
 }
 
-priv fn decode_tuple(table: Table, data: Vec<u8>) -> (Vec<keys.Value>, u64) fails { Error } {
+priv fn decode_tuple(table: Table, data: Vec<u8>, projection: Option<[bool]> = .None) -> (Vec<keys.Value>, u64) fails { Error } {
     let r = std.bytes.Reader.new(data)
     let .Some(magic) = r.take(4) else { fail .Corrupt }
     if !std.bytes.eq(magic, "ZCR2") { fail .Corrupt }
@@ -553,9 +570,15 @@ priv fn decode_tuple(table: Table, data: Vec<u8>) -> (Vec<keys.Value>, u64) fail
     for i in 0..count {
         if r.u8() != .Some(kind_tag(table.columns[i].kind)?) { fail .Corrupt }
     }
-    let values: Vec<keys.Value> = []
-    for i in 0..count { values.push(read_cell(mut r, table.columns[i])?) }
+    let width = if projection is .Some(mask) { mask.len() } else { table.columns.len() }
+    if width > table.columns.len() { fail .Invalid }
+    let values: Vec<keys.Value> = Vec.with_capacity(width)
+    for i in 0..count {
+        let needed = if projection is .Some(mask) { i < width && mask[i] } else { true }
+        let cell = read_cell(mut r, table.columns[i], needed)?
+        if i < width { values.push(move cell) }
+    }
     if !r.is_empty() { fail .Corrupt }
-    for _ in count..table.columns.len() { values.push(.Null) }
+    if count < width { for _ in count..width { values.push(.Null) } }
     (values, count)
 }
