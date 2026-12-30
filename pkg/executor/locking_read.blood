@@ -96,30 +96,109 @@ priv fn eval_locking_condition(mut e: transactions.Engine, tx: u64, table: catal
     }
 }
 
-// Lock in the original ORDER BY order, then recheck the latest version.
-// SKIP LOCKED and disappearing rows do not count towards OFFSET or LIMIT.
-priv fn lock_candidates(mut e: transactions.Engine, tx: u64, table: catalog.Table, access: RowAccess, filter: RowFilter,
-    policy: str, at: parser.Locations, mut params: Parameters, slice: Slice, mut fetch: Fetch)
+// Evaluate scan predicates before an explicit Sort, then lock incrementally
+// up to the portal Execute row quota so suspended portals leave later rows unlocked.
+priv fn lock_select_rows(mut e: transactions.Engine, tx: u64, table: catalog.Table, access: RowAccess,
+    scan: RowFilter, sort: SortKey, descending: bool, path: Path, forced_heap: bool,
+    policy: str, at: parser.Locations, mut params: Parameters, slice: Slice,
+    move sources: Vec<u64>, fields: Vec<Field>, mut fetch: Fetch) -> Output
     needs { std.sys.Clock } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
     let (mode, wait) = row_lock(at, policy)?
-    // A suspended portal would need to defer the remaining row locks.
-    if fetch.limit != 0 { fail Diagnostic { code: "0A000" } }
     let condition = write_expression(table, at.condition, at.target_alias, mut params, false, true)?
     let cond_wall = !at.condition.is_empty() && uses_wall_clock(condition)
     let ordinal = 0u64
-    let result: Vec<Record> = []
-    for i in 0..fetch.data.len() {
-        if result.len() >= slice.offset && result.len()-slice.offset >= slice.limit { break }
-        let pos = if fetch.order.is_empty() { i } else { fetch.order[i] }
-        let id = fetch.data[pos].id
-        if !at.condition.is_empty() && eval_locking_condition(mut e, tx, table, fetch.data[pos].values, condition, params, id, mut ordinal)? != .Some("t") { continue }
-        let .Some(values) = lock_record(mut e, tx, table, id, mode, wait)? else { continue }
-        if !at.condition.is_empty() && (values != fetch.data[pos].values || cond_wall) &&
-            eval_locking_condition(mut e, tx, table, values, condition, params, id, mut ordinal)? != .Some("t") { continue }
-        if accepts(filter, values)? && permits_row(access, values, "select")? { result.push(.{ id, values: move values }) }
+    let pre_filtered = fetch.lock_pre_filtered
+    let candidates: Vec<Record> = if fetch.lock_initialized {
+        fetch.candidates.clone()
+    } else {
+        let ordered = sort is .Column(slot) && ((scan is .All && path is .Index(_)) ||
+            (scan is .Column(pos,_,_,_) && pos == slot &&
+                (path is .Index(_) || (!forced_heap && table.columns[pos].primary))))
+        let (raw_data, _) = read_records(mut e, tx, table, scan, path, sort, access, "select", .None, std.u64.MAX, false, ordered && descending, forced_heap)?
+        if sort is .Tid && !raw_data.is_empty() { fail Diagnostic { code: "0A000" } }
+        let first = 0u64
+        let sort_cols: Vec<keys.Column> = []
+        if sort is .WholeRow {
+            for field in table.columns { sort_cols.push(.{ kind: field.kind, desc: descending }) }
+        } else if sort is .Column(pos) && !ordered {
+            first = pos
+            sort_cols.push(.{ kind: table.columns[first].kind, desc: descending })
+        }
+        let explicit_sort = !sort_cols.is_empty() || (descending && !ordered)
+        pre_filtered = explicit_sort
+        let filtered: Vec<Record> = []
+        if explicit_sort && !at.condition.is_empty() {
+            for row in move raw_data {
+                check_time(fetch.until)?
+                if eval_locking_condition(mut e, tx, table, row.values, condition, params, row.id, mut ordinal)? == .Some("t") {
+                    filtered.push(move row)
+                }
+            }
+        } else {
+            filtered = move raw_data
+        }
+        if !sort_cols.is_empty() {
+            let tuples: Vec<Tuple> = []
+            for i in 0..filtered.len() {
+                check_time(fetch.until)?
+                let cells: Vec<keys.Value> = []
+                for pos in first..first + sort_cols.len() { cells.push(key_cell(table.columns[pos], filtered[i].values[pos])?) }
+                let .Ok(key) = try keys.encode(sort_cols, cells) else { fail catalog.Error.Corrupt }
+                tuples.push(.{ key, index: i })
+            }
+            tuples.sort_by { a, b => a.key.cmp(b.key) }
+            let sorted: Vec<Record> = []
+            for tuple in tuples { sorted.push(filtered[tuple.index].clone()) }
+            sorted
+        } else {
+            if descending && !ordered { filtered.reverse() }
+            filtered
+        }
     }
-    fetch.data = move result
-    fetch.order.clear()
+    let cursor = fetch.scan_cursor
+    let skipped = fetch.locked_skipped
+    let emitted = fetch.locked_emitted
+    let sql_rem = if emitted >= slice.limit { 0u64 } else { slice.limit - emitted }
+    let quota = if fetch.limit == 0 { sql_rem } else { std.num.min(fetch.limit, sql_rem) }
+    let page_rows: Vec<Record> = []
+    while cursor < candidates.len() && page_rows.len() < quota {
+        let cand = candidates[cursor].clone()
+        cursor += 1
+        if !pre_filtered && !at.condition.is_empty() &&
+            eval_locking_condition(mut e, tx, table, cand.values, condition, params, cand.id, mut ordinal)? != .Some("t") {
+            continue
+        }
+        let .Some(values) = lock_record(mut e, tx, table, cand.id, mode, wait)? else { continue }
+        if !at.condition.is_empty() && (values != cand.values || cond_wall) &&
+            eval_locking_condition(mut e, tx, table, values, condition, params, cand.id, mut ordinal)? != .Some("t") {
+            continue
+        }
+        if !accepts(scan, values)? || !permits_row(access, values, "select")? { continue }
+        if skipped < slice.offset {
+            skipped += 1
+            continue
+        }
+        emitted += 1
+        page_rows.push(.{ id: cand.id, values: move values })
+    }
+    let has_more = fetch.limit != 0 && page_rows.len() == fetch.limit && cursor < candidates.len() && emitted < slice.limit
+    fetch = .{
+        until: fetch.until,
+        time_zone: fetch.time_zone.clone(),
+        limit: fetch.limit,
+        formats: std.mem.replace(mut fetch.formats, []),
+        lock_initialized: true,
+        lock_pre_filtered: pre_filtered,
+        lock_has_more: has_more,
+        scan_cursor: cursor,
+        locked_skipped: skipped,
+        locked_emitted: emitted,
+        candidates: if has_more { move candidates } else { [] },
+        sources: move sources,
+        data: move page_rows,
+        path: path.clone(),
+    }
+    take_rows(mut fetch, fields)?
 }
 
 priv fn strength_name(at: parser.Locations) -> str {

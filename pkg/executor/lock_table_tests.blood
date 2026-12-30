@@ -194,11 +194,86 @@ test "per-row advisory predicates, mixed deadlocks, parent FOR UPDATE and column
         assert a.query(mut e,6,"BEGIN; SELECT * FROM parent WHERE id=1 FOR KEY SHARE")?.state is .InTrans
         assert b.query(mut e,6,"INSERT INTO parent VALUES(1,'nonkey') ON CONFLICT(id) DO UPDATE SET v=excluded.v")?.results ==
             [.Command("INSERT 0 1")]
-        let move_wait = b.query(mut e,6,"BEGIN; INSERT INTO parent VALUES(1,'move') ON CONFLICT(id) DO UPDATE SET id=99")?
-        assert move_wait.waiting && move_wait.results == [.Command("BEGIN")]
+        let false_cond_wait = b.query(mut e,6,"BEGIN; INSERT INTO parent VALUES(1,'move') ON CONFLICT(id) DO UPDATE SET id=99 WHERE false")?
+        assert false_cond_wait.waiting && false_cond_wait.results == [.Command("BEGIN")]
         assert a.query(mut e,6,"ROLLBACK")?.state is .Idle
-        assert b.resume(mut e,6)?.results[0] is .Failure(Diagnostic { code: "23503", .. })
+        assert b.resume(mut e,6)?.results == [.Command("INSERT 0 0")]
         assert b.query(mut e,6,"ROLLBACK")?.state is .Idle
+        assert a.query(mut e,7,"BEGIN; SELECT * FROM parent WHERE id=1 FOR KEY SHARE")?.state is .InTrans
+        let move_wait = b.query(mut e,7,"BEGIN; INSERT INTO parent VALUES(1,'move') ON CONFLICT(id) DO UPDATE SET id=99")?
+        assert move_wait.waiting && move_wait.results == [.Command("BEGIN")]
+        assert a.query(mut e,7,"ROLLBACK")?.state is .Idle
+        assert b.resume(mut e,7)?.results[0] is .Failure(Diagnostic { code: "23503", .. })
+        assert b.query(mut e,7,"ROLLBACK")?.state is .Idle
+        // Unindexed ORDER BY evaluates volatile advisory filters across all scanned rows before LIMIT.
+        assert a.query(mut e,8,"CREATE TABLE unidx(id int); INSERT INTO unidx VALUES(3),(1),(2)")?.results ==
+            [.Command("CREATE TABLE"), .Command("INSERT 0 3")]
+        assert a.query(mut e,8,"SELECT id FROM unidx WHERE pg_advisory_lock(id) IS NOT NULL ORDER BY id LIMIT 1 FOR UPDATE")?.results[0] is .Rows { rows: top, .. } &&
+            top == [[.Some("1")]]
+        assert b.query(mut e,8,"SELECT pg_try_advisory_lock(1), pg_try_advisory_lock(2), pg_try_advisory_lock(3)")?.results[0] is .Rows { rows: held_all, .. } &&
+            held_all == [[.Some("f"), .Some("f"), .Some("f")]]
+        let _ = a.query(mut e,8,"SELECT pg_advisory_unlock_all()")?
+        // Deferrable safe_snapshot deadlocks against a serializable writer waiting on a relation lock.
+        let ser = "BEGIN ISOLATION LEVEL SERIALIZABLE"
+        assert a.query(mut e,9,"$ser READ ONLY DEFERRABLE; LOCK TABLE unidx IN ACCESS SHARE MODE")?.results ==
+            [.Command("BEGIN"), .Command("LOCK TABLE")]
+        assert b.query(mut e,9,"$ser; SELECT id FROM unidx LIMIT 1")?.state is .InTrans
+        assert b.query(mut e,9,"LOCK TABLE unidx IN ACCESS EXCLUSIVE MODE")?.waiting
+        let .Failure(def_dead) = a.query(mut e,9,"SELECT id FROM unidx")?.results[0] else { fail NotFound {} }
+        assert def_dead.code == "40P01"
+        assert a.query(mut e,9,"ROLLBACK")?.state is .Idle
+        assert b.resume(mut e,9)?.results == [.Command("LOCK TABLE")]
+        assert b.query(mut e,9,"ROLLBACK")?.state is .Idle
+        a.disconnect(mut e)?
+        b.disconnect(mut e)?
+    }
+}
+
+@tag("native")
+test "extended locking portals defer execution beyond Parse and lock incrementally across Execute" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let a = Session.new(0)
+        let b = Session.new(0)
+        assert a.query_live(mut e,"CREATE TABLE parent(id int primary key,v text); INSERT INTO parent VALUES(1,'v1'),(2,'v2')")?.results ==
+            [.Command("CREATE TABLE"), .Command("INSERT 0 2")]
+        // Extended Parse/Describe/Bind of EXECUTE on a prepared locking query does not scan or acquire locks.
+        assert b.query_live(mut e,"PREPARE plock AS SELECT id FROM parent WHERE pg_advisory_lock(91) IS NOT NULL ORDER BY id FOR UPDATE")?.results ==
+            [.Command("PREPARE")]
+        assert a.query_live(mut e,"BEGIN; UPDATE parent SET v='held' WHERE id=1")?.state is .InTrans
+        assert b.parse_live(mut e,"EXECUTE plock",[],"ep")?.results[0] is .Rows { rows: er, .. } && er.is_empty()
+        assert b.resolve_live(mut e,.None,.{},"ep")?.results[0] is .Rows { .. }
+        assert b.resolve_live(mut e,.Some(0),.{},"ep","ep_p")?.results[0] is .Rows { .. }
+        assert a.query_live(mut e,"SELECT pg_try_advisory_lock(91); SELECT pg_advisory_unlock(91); ROLLBACK")?.results[0] is .Rows { rows: free91, .. } &&
+            free91 == [[.Some("t")]]
+        assert b.sync_live(mut e)? is .Idle
+        // Suspended locking portals paginate incrementally without pre-locking later rows, on scans and joins.
+        assert a.query_live(mut e,"BEGIN")?.results == [.Command("BEGIN")]
+        assert a.parse_live(mut e,"SELECT id, v FROM parent ORDER BY id FOR SHARE",[],"s_lock")?.results[0] is .Rows { .. }
+        assert a.resolve_live(mut e,.Some(0),.{},"s_lock","p_lock")?.results[0] is .Rows { .. }
+        let p1 = a.execute_live(mut e,1,"p_lock")?
+        assert p1.suspended && p1.results[0] is .Rows { rows: pr1, .. } && pr1 == [[.Some("1"), .Some("v1")]]
+        assert b.query_live(mut e,"SELECT id FROM parent WHERE id=1 FOR UPDATE NOWAIT")?.results[0] is .Failure(Diagnostic { code: "55P03", .. })
+        assert b.query_live(mut e,"UPDATE parent SET v='v2_new' WHERE id=2")?.results == [.Command("UPDATE 1")]
+        let p2 = a.execute_live(mut e,1,"p_lock")?
+        assert p2.suspended && p2.results[0] is .Rows { rows: pr2, .. } && pr2 == [[.Some("2"), .Some("v2_new")]]
+        assert a.execute_live(mut e,1,"p_lock")?.results == [.Command("SELECT 0")]
+        assert a.sync_live(mut e)? is .InTrans
+        assert a.query_live(mut e,"ROLLBACK")?.state is .Idle
+        assert a.query_live(mut e,"CREATE TABLE j1(k int primary key); CREATE TABLE j2(k int primary key); INSERT INTO j1 VALUES(1),(2); INSERT INTO j2 VALUES(1),(2)")?.state is .Idle
+        assert a.query_live(mut e,"BEGIN")?.results == [.Command("BEGIN")]
+        assert a.parse_live(mut e,"SELECT j1.k FROM j1 JOIN j2 ON j1.k=j2.k ORDER BY j1.k FOR SHARE OF j2",[],"j_lock")?.results[0] is .Rows { .. }
+        assert a.resolve_live(mut e,.Some(0),.{},"j_lock","pj_lock")?.results[0] is .Rows { .. }
+        let jp1 = a.execute_live(mut e,1,"pj_lock")?
+        assert jp1.suspended && jp1.results[0] is .Rows { rows: jr1, .. } && jr1 == [[.Some("1")]]
+        assert b.query_live(mut e,"SELECT k FROM j2 WHERE k=1 FOR UPDATE NOWAIT")?.results[0] is .Failure(Diagnostic { code: "55P03", .. })
+        assert b.query_live(mut e,"SELECT k FROM j2 WHERE k=2 FOR UPDATE NOWAIT")?.results[0] is .Rows { rows: jr_free, .. } && jr_free == [[.Some("2")]]
+        let jp2 = a.execute_live(mut e,1,"pj_lock")?
+        assert jp2.suspended && jp2.results[0] is .Rows { rows: jr2, .. } && jr2 == [[.Some("2")]]
+        assert a.execute_live(mut e,1,"pj_lock")?.results == [.Command("SELECT 0")]
+        assert a.query_live(mut e,"ROLLBACK")?.state is .Idle
         a.disconnect(mut e)?
         b.disconnect(mut e)?
     }

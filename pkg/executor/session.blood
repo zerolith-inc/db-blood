@@ -921,7 +921,20 @@ priv fn run(mut s: Session, mut e: transactions.Engine, fixed: Option<u64>, mut 
     let response = reply(s, move results)
     attach_prefix(mut response, mut batch.fetch, batch.phase != .Simple)
     // The first Execute can finish in resume_at after a write lock wait.
-    if batch.phase == .Execute { finish_fetch(mut s, batch.portal, mut response, mut batch.fetch)? }
+    if batch.phase == .Execute {
+        let portal_name = batch.portal.clone()
+        finish_fetch(mut s, portal_name, mut response, mut batch.fetch)?
+        if response.suspended && batch.fetch.lock_has_more {
+            batch.fetch.next = 0
+            batch.fetch.data = []
+            batch.fetch.order = []
+            batch.fetch.lock_has_more = false
+            let .Some(portal) = s.portals.remove(portal_name) else { fail transactions.Error.Invalid }
+            let empty = Pending { sql: "", statements: [], path: .None, at: 0, phase: batch.phase, portal: portal_name.clone() }
+            portal.execution = .Ready(std.mem.replace(mut batch, move empty))
+            s.portals.insert(portal_name, move portal)
+        }
+    }
     response
 }
 
@@ -1248,15 +1261,49 @@ priv fn run_statements(mut s: Session, mut e: transactions.Engine, fixed: Option
             } else if stmt is .Execute(id, args) && s.prepared.get_view(id) is .Some(prepared) &&
                 prepared.batch.statements.len() == 1 && prepared.batch.statements[0].at.update_lock.is_some() {
                 let plan = prepared.batch.statements[0]
-                if s.read_only { fail read_only_lock(plan.at) }
-                if s.credential.is_some() && (s.rights & branches.WRITE) == 0 { fail Diagnostic { code: "42501" } }
-                let params = sql_arguments(prepared.batch.params, args)?
-                let refs = References {}
-                let .Some(output) = execute_one(mut e, s, now, plan.statement, plan.at, .None, .Simple, "",
-                    mut batch.binding, mut batch.temporary, mut params, mut batch.fetch, mut command_started, mut refs, mut results)?
-                    else { fail transactions.Error.Waiting }
-                if !same_result(prepared.description, output) { fail Diagnostic { code: "0A000" } }
-                .Some(output)
+                if analyzing(batch.phase) {
+                    let maybe_params: Option<Parameters> = try { .Some(sql_arguments(prepared.batch.params, args)?) } catch {
+                        Diagnostic { .. } => .None,
+                    }
+                    if move maybe_params is .Some(params) {
+                        let local_binding = Binding.Deferred
+                        let local_temp = false
+                        let local_fetch = Fetch {}
+                        let started = false
+                        let refs = References {}
+                        let .Some(description) = execute_one(mut e, s, now, plan.statement, plan.at, .None, .Parse, "",
+                            mut local_binding, mut local_temp, mut params, mut local_fetch, mut started, mut refs, mut results)?
+                            else { fail transactions.Error.Waiting }
+                        if !same_result(prepared.description, description) { fail Diagnostic { code: "0A000" } }
+                        .Some(description)
+                    } else {
+                        .Some(.Empty)
+                    }
+                } else {
+                    if s.read_only || s.target is .Historical(_, _) { fail read_only_lock(plan.at) }
+                    if s.credential.is_some() && (s.rights & branches.WRITE) == 0 { fail Diagnostic { code: "42501" } }
+                    let params = sql_arguments(prepared.batch.params, args)?
+                    let refs = References {}
+                    let exec_phase = if batch.phase == .Execute && batch.fetch.lock_initialized { Phase.Execute } else { Phase.Simple }
+                    let portal_name = if batch.phase == .Execute { batch.portal.clone() } else { "" }
+                    let .Some(output) = execute_one(mut e, s, now, plan.statement, plan.at, .None, exec_phase, portal_name,
+                        mut batch.binding, mut batch.temporary, mut params, mut batch.fetch, mut command_started, mut refs, mut results)?
+                        else { fail transactions.Error.Waiting }
+                    if !same_result(prepared.description, output) { fail Diagnostic { code: "0A000" } }
+                    if batch.phase == .Execute && s.portals.get_view(batch.portal) is .Some(portal) {
+                        if output_fields(portal.description) is .Some(expected) {
+                            if !compatible_portal_fields(expected, output) { fail Diagnostic { code: "42804" } }
+                        } else if output is .Rows { tag, .. } | .TypedRows { tag, .. } {
+                            if batch.fetch.lock_has_more {
+                                batch.fetch.lock_has_more = false
+                                e.close_portal(s.tx, batch.portal)?
+                            }
+                            batch.fetch = .{}
+                            output = .Command(tag.clone())
+                        }
+                    }
+                    .Some(output)
+                }
             } else if stmt is .Execute(id, args) {
                 if s.prepared.get_view(id) is .Some(prepared) {
                     if prepared.batch.statements.len() != 1 { fail Diagnostic { code: "0A000" } }

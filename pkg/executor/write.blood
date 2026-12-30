@@ -169,7 +169,8 @@ priv fn value_offset(at: parser.Locations, row: u64, col: u64) -> i32 {
 
 // None denotes a numeric assignment cast that overflows after analysis.
 // Unknown strings, including out-of-range values, fail during analysis.
-priv fn resolve_values(table: catalog.Table, targets: [(str, i32)], rows: Vec<Vec<parser.Literal>>, at: parser.Locations, mut params: Parameters)
+priv fn resolve_values(table: catalog.Table, targets: [(str, i32)], rows: Vec<Vec<parser.Literal>>, at: parser.Locations,
+    mut params: Parameters, fold: bool = true, planning: bool = false)
     -> Option<Vec<InsertRow>> fails { Diagnostic } {
     // Resolve target names before inspecting any VALUES expressions.
     let positions: Vec<u64> = []
@@ -224,11 +225,16 @@ priv fn resolve_values(table: catalog.Table, targets: [(str, i32)], rows: Vec<Ve
             if row[i] is .Expression(raw) {
                 let empty = catalog.Table { name: "", columns: [], indexes: [] }
                 let expr = write_expression(empty,raw,"",mut params)?
-                let row_rt = params.runtime.clone()
-                row_rt.locator = row_index + 1
-                row_rt.column = pos + 1
-                let result = evaluate_column(empty,[],expr,params.time_zone,row_rt,params.date_style,params.interval_style)?
-                values[pos] = assign_cell(field,expr.field.oid,result,params.time_zone,offset,params.date_style,params.interval_style)?
+                if !assignable(expr.field.oid, field_oid(field)) {
+                    fail Diagnostic { code: "42804", position: offset }
+                }
+                if fold && (!planning || !has_sublink_or_volatile(expr)) {
+                    let row_rt = params.runtime.clone()
+                    row_rt.locator = row_index + 1
+                    row_rt.column = pos + 1
+                    let result = evaluate_column(empty,[],expr,params.time_zone,row_rt,params.date_style,params.interval_style)?
+                    values[pos] = assign_cell(field,expr.field.oid,result,params.time_zone,offset,params.date_style,params.interval_style)?
+                }
             } else if row[i] is .CurrentUser || custom_field(field) || custom_operand(row[i], params) {
                 values[pos] = assign_operand(field, row[i], mut params, offset)?
             } else if row[i] is .Parameter(n) {
@@ -274,6 +280,41 @@ priv fn return_rows(mut fetch: Fetch, table: catalog.Table, oid: u32, move sourc
     take_rows(mut fetch, fields)?
 }
 
+priv fn expr_uses_column(expr: Scalar, col: u64) -> bool {
+    if expr.op is .Input(i) && i == col { return true }
+    for arg in expr.args {
+        if expr_uses_column(arg, col) { return true }
+    }
+    false
+}
+
+priv fn conflict_lock_mode(table: catalog.Table, indexes: [WriteIndex], assignments: [Assignment],
+    mut bound: StoredExpressions) -> locks.Mode fails { Diagnostic } {
+    let modified: Set<u64> = Set.new()
+    for item in assignments { let _ = modified.insert(item.column) }
+    for col in 0..table.columns.len() {
+        if table.columns[col].generated.is_empty() { continue }
+        let gen = bind_expression(table, table.columns[col].generated)?
+        for src in modified.items_view() {
+            if expr_uses_column(gen, src) { let _ = modified.insert(col); break }
+        }
+    }
+    for item in indexes {
+        if !item.primary && !item.index.unique { continue }
+        if modified.contains(item.index.column) { return .Update }
+        for pos in item.index.tail {
+            if modified.contains(pos) { return .Update }
+        }
+        if !item.index.predicate.is_empty() {
+            let pred = stored_predicate(mut bound, table, item.index.predicate)?
+            for col in modified.items_view() {
+                if expr_uses_column(pred, col) { return .Update }
+            }
+        }
+    }
+    .NoKeyUpdate
+}
+
 priv fn insert_rows(mut e: transactions.Engine, tx: u64, now: u64, table: catalog.Table, access: RowAccess, indexes: [WriteIndex], targets: [(str, i32)], rows: Vec<Vec<parser.Literal>>,
     conflict: Option<parser.Conflict>, returning: [parser.ResultTarget], at: parser.Locations, origins: bool, mut params: Parameters,
     mut fetch: Fetch, mut command_started: bool, mut refs: References) -> Output
@@ -289,10 +330,12 @@ priv fn insert_rows(mut e: transactions.Engine, tx: u64, now: u64, table: catalo
     let object = relation_identity(mut e, tx, table.name)?
     let bound = StoredExpressions {}
     let arbiter: Option<Arbiter> = .None
+    let conflict_mode = locks.Mode.NoKeyUpdate
     if conflict is .Some(clause) {
         let target = bind_conflict(table,clause,at.target_alias,mut params)?
         check_arbiter(table,indexes,target,mut bound)?
         fold_assignments(table,mut target.assignments,params)?
+        conflict_mode = conflict_lock_mode(table, indexes, target.assignments, mut bound)?
         arbiter = .Some(move target)
     }
     if batch.is_empty() {
@@ -327,7 +370,7 @@ priv fn insert_rows(mut e: transactions.Engine, tx: u64, now: u64, table: catalo
                     fail Diagnostic { code: "21000", message: "ON CONFLICT DO UPDATE command cannot affect row a second time",
                         hint: "Ensure that no rows proposed for insertion within the same command have duplicate constrained values." }
                 }
-                let .Locked(current) = e.lock(tx, heap, .Wait, .NoKeyUpdate)? else { fail transactions.Error.Waiting }
+                let .Locked(current) = e.lock(tx, heap, .Wait, conflict_mode)? else { fail transactions.Error.Waiting }
                 let .Some(bytes) = current else { fail catalog.Error.Corrupt }
                 let old = Record { id: locator, values: catalog.decode_row(table, bytes)? }
                 if !permits_row(access, old.values, "update")? { fail Diagnostic { code: "42501" } }
