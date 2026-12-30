@@ -199,110 +199,182 @@ priv fn external_status(database: types.DatabaseId) -> u8
 }
 
 
-// Wave 7 owns asynchronous local WAL durability and pipelined group-commit overlap.
-priv enum WalWork {
-    Noop,
-}
-
-priv enum WalReply {
-    Noop,
-}
+// Move exclusive append authority through a one-place channel. Clients,
+// locks and publication state stay on the reactor until the reply arrives.
+priv linear struct WalWork { log: commit.Journal, frames: Vec<Vec<u8>> }
+priv linear struct WalReply { log: commit.Journal, result: Result<(), commit.Error> }
 
 @derive(Copy)
-priv struct WalWorkerContext {
-    enabled: bool = false,
-    local_silent_wal: bool = false,
-}
+priv struct WalWorkerContext { enabled: bool }
 
-priv struct WalLane {
-    enabled: bool,
-    local_silent_wal: bool,
-}
+@derive(Copy)
+priv struct WalClient { slot: u64, pid: u32, conn_gen: u64, req_id: u64, tx_id: u64 }
 
-priv fn open_wal_lane(
-    replicated: bool,
-    local_silent_wal: bool,
-    system_poller: bool
-) -> (WalLane, std.sync.Channel<WalWork>, std.sync.Channel<WalReply>) {
+priv struct WalLane { enabled: bool, pending: Vec<WalClient> = [] }
+
+priv fn open_wal_lane(replicated: bool, local_silent_wal: bool, system_poller: bool)
+    -> (WalLane, std.sync.Channel<WalWork>, std.sync.Channel<WalReply>) {
     let enabled = !replicated && local_silent_wal && system_poller
-    let work: std.sync.Channel<WalWork> = std.sync.Channel.new(2)
-    let replies: std.sync.Channel<WalReply> = std.sync.Channel.new(8)
-    (WalLane { enabled, local_silent_wal }, move work, move replies)
+    (WalLane { enabled }, std.sync.Channel.new(1), std.sync.Channel.new(1))
 }
 
 priv fn wal_worker_context(lane: WalLane) -> WalWorkerContext {
-    WalWorkerContext { enabled: false, local_silent_wal: lane.local_silent_wal }
+    WalWorkerContext { enabled: lane.enabled }
 }
 
-priv fn run_wal_worker(
-    ctx: WalWorkerContext,
-    _waker: std.sys.Waker,
-    _work: std.sync.Channel<WalWork>,
-    _replies: std.sync.Channel<WalReply>
-) needs { std.sys.Fs } {
+priv fn run_wal_worker(ctx: WalWorkerContext, waker: std.sys.Waker,
+    work: std.sync.Channel<WalWork>, replies: std.sync.Channel<WalReply>)
+    needs { std.sys.Fs, commit.Events } {
     if !ctx.enabled { return }
+    while (try work.recv()) is .Ok(job) {
+        let WalWork { log, frames } = move job
+        let result: Result<(), commit.Error> = try {
+            if frames.len() == 1 { log.append(frames[0])? }
+            else { let _ = log.append_batch(frames)? }
+            .Ok(())
+        } catch {
+            commit.Error.Invalid => .Err(.Invalid),
+            _ => .Err(.Unknown),
+        }
+        match replies.send(.{ log: move log, result }) {
+            .Ok(()) => waker.wake(),
+            .Err(.Closed { item } | .Full { item }) => {
+                let WalReply { log, .. } = move item
+                commit.Journal.close(move log)
+                return
+            },
+        }
+    }
 }
 
 priv fn stop_wal_lane(work: std.sync.Channel<WalWork>) {
     std.sync.Channel.close(work)
 }
 
-priv fn release_wal_lane(
-    _lane: WalLane,
-    move work: std.sync.Channel<WalWork>,
-    move replies: std.sync.Channel<WalReply>
-) needs { std.sys.Fs } {
-    std.sync.Channel.close_drain(move work) { move _item => () }
-    std.sync.Channel.close_drain(move replies) { move _item => () }
+// A reactor error can bypass the normal shutdown drain. After worker join,
+// close whichever channel still owns the descriptor and its directory lock.
+priv fn release_wal_lane(_lane: WalLane, move work: std.sync.Channel<WalWork>,
+    move replies: std.sync.Channel<WalReply>) needs { std.sys.Fs } {
+    std.sync.Channel.close_drain(move work) { move item =>
+        let WalWork { log, .. } = move item
+        commit.Journal.close(move log)
+    }
+    std.sync.Channel.close_drain(move replies) { move item =>
+        let WalReply { log, .. } = move item
+        commit.Journal.close(move log)
+    }
 }
 
 priv fn wal_publication_busy(_lane: WalLane, e: transactions.Engine) -> bool {
     e.publication_busy()
 }
 
-priv fn can_dispatch_while_wal_busy(_lane: WalLane, _c: Client, _e: transactions.Engine) -> bool
-    needs { parser.PgQuery } {
-    false
+priv fn can_dispatch_while_wal_busy(_lane: WalLane, c: Client, e: transactions.Engine) -> bool
+    needs { std.sys.Clock, parser.PgQuery } {
+    if !(c.query is .Idle || c.query is .Complete) || c.meter.is_some() ||
+        !c.session.wal_readable(e, wall_seconds()) { return false }
+    if e.policy(c.principal) is .Some((_, policy)) && policy.time_limit.is_some() { return false }
+    let .Ok(.Some((msg, _))) = try pgwire.decode(c.input.view_of()) else { return false }
+    match msg {
+        .Query(sql) => c.session.wal_read_sql(sql),
+        .Other(tag, body) => {
+            let cycle = c.cycle
+            match cycle.receive(tag, body) {
+                .Parse(_, sql, _) => c.session.wal_read_sql(sql),
+                .Bind(_, name, _, _) | .Statement(name) => c.session.wal_read_statement(name),
+                .Execute(_, name) | .Portal(name) => c.session.wal_read_portal(name),
+                .Flush | .Sync => true,
+                _ => false,
+            }
+        },
+        .Terminate => !c.session.in_transaction(),
+    }
 }
 
-priv fn drain_wal_lane(
-    mut _lane: WalLane,
-    _work: std.sync.Channel<WalWork>,
-    _replies: std.sync.Channel<WalReply>,
-    mut _clients: Vec<Client>,
-    mut _active: Vec<u64>,
-    _slots: Map<u64, u64>,
-    mut _e: transactions.Engine,
-    mut _poll: std.sys.Poller
-) needs { std.sys.Clock, std.sys.Fs, std.sys.Poll, commit.Events }
-  fails { std.sys.IoError, branches.Error, pgwire.Error } {}
+priv fn finish_wal_reply(mut lane: WalLane, move reply: WalReply, mut clients: Vec<Client>,
+    slots: Map<u64, u64>, mut e: transactions.Engine, mut poll: std.sys.Poller)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Poll, commit.Events }
+    fails { std.sys.IoError, branches.Error, pgwire.Error } {
+    let WalReply { log, result } = move reply
+    e.publish_queued(move log, result) ?? fail branches.Error.Unavailable
+    let pending: Vec<PendingClientCommit> = Vec.with_capacity(lane.pending.len())
+    for entry in lane.pending {
+        // swap_remove may move the committing connection when a peer exits.
+        let current: Option<u64> = if entry.slot < clients.len() && clients[entry.slot].pid == entry.pid { .Some(entry.slot) }
+            else { slots.lookup(entry.pid.to_u64()) }
+        if current is .Some(slot) && clients[slot].conn_gen == entry.conn_gen &&
+            clients[slot].query is .Committing(id) && id == entry.req_id {
+            clients[slot].query = .Complete
+            if !clients[slot].closing {
+                pending.push(.{ slot, tx_id: entry.tx_id })
+                continue
+            }
+            clients[slot].session.abandon_deferred_commit()
+        }
+        // Publication is final even if the connection no longer accepts a reply.
+        let _ = e.cancel_queued_commit(entry.tx_id)
+    }
+    lane.pending.clear()
+    flush_deferred_commits(mut clients, pending, wall_seconds(), mut e)?
+    for entry in pending { update_watch(mut clients[entry.slot], mut poll)? }
+}
 
-priv fn wait_wal_lane_idle(
-    mut _lane: WalLane,
-    _work: std.sync.Channel<WalWork>,
-    _replies: std.sync.Channel<WalReply>,
-    mut _clients: Vec<Client>,
-    mut _active: Vec<u64>,
-    _slots: Map<u64, u64>,
-    mut _e: transactions.Engine,
-    mut _poll: std.sys.Poller
-) needs { std.sys.Clock, std.sys.Fs, std.sys.Poll, commit.Events }
-  fails { std.sys.IoError, branches.Error, pgwire.Error } {}
+priv fn drain_wal_lane(mut lane: WalLane, _work: std.sync.Channel<WalWork>,
+    replies: std.sync.Channel<WalReply>, mut clients: Vec<Client>, mut _active: Vec<u64>,
+    slots: Map<u64, u64>, mut e: transactions.Engine, mut poll: std.sys.Poller)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Poll, commit.Events }
+    fails { std.sys.IoError, branches.Error, pgwire.Error } {
+    if !e.publication_busy() { return }
+    let .Ok(reply) = replies.try_recv() else { return }
+    finish_wal_reply(mut lane, move reply, mut clients, slots, mut e, mut poll)?
+}
 
-priv fn submit_or_flush_commits(
-    mut _lane: WalLane,
-    _work: std.sync.Channel<WalWork>,
-    _replies: std.sync.Channel<WalReply>,
-    mut clients: Vec<Client>,
-    pending: [PendingClientCommit],
-    now: u64,
-    mut e: transactions.Engine,
-    mut poll: std.sys.Poller
-) needs { std.sys.Clock, std.sys.Fs, std.sys.Poll, commit.Events }
-  fails { std.sys.IoError, branches.Error, pgwire.Error } {
+priv fn wait_wal_lane_idle(mut lane: WalLane, _work: std.sync.Channel<WalWork>,
+    replies: std.sync.Channel<WalReply>, mut clients: Vec<Client>, mut _active: Vec<u64>,
+    slots: Map<u64, u64>, mut e: transactions.Engine, mut poll: std.sys.Poller)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Poll, commit.Events }
+    fails { std.sys.IoError, branches.Error, pgwire.Error } {
+    if !e.publication_busy() { return }
+    let reply = replies.recv() ?? fail branches.Error.Unavailable
+    finish_wal_reply(mut lane, move reply, mut clients, slots, mut e, mut poll)?
+}
+
+priv fn submit_or_flush_commits(mut lane: WalLane, work: std.sync.Channel<WalWork>,
+    _replies: std.sync.Channel<WalReply>, mut clients: Vec<Client>, pending: [PendingClientCommit],
+    now: u64, mut e: transactions.Engine, mut poll: std.sys.Poller)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Poll, commit.Events }
+    fails { std.sys.IoError, branches.Error, pgwire.Error } {
     if pending.is_empty() { return }
+    if e.publication_busy() { fail branches.Error.Unavailable }
+    // An outstanding time grant may need to return unused credit during
+    // intake. Keep its accounting ordered before the next WAL publication.
+    let metering = for c in clients { if c.meter.is_some() { break true } } else { false }
+    if lane.enabled && !metering {
+        let live = wall_seconds()
+        let prepared = e.prepare_queued(if live == 0 { now } else { live }) ?? fail branches.Error.Unavailable
+        if move prepared is .Some((log, frames)) {
+            match work.send(.{ log: move log, frames: move frames }) {
+                .Ok(()) => {},
+                .Err(.Closed { item } | .Full { item }) => {
+                    let WalWork { log, .. } = move item
+                    e.publish_queued(move log, .Err(.Unavailable)) ?? fail branches.Error.Unavailable
+                    fail branches.Error.Unavailable
+                },
+            }
+            for entry in pending {
+                let j = entry.slot
+                clients[j].req_gen += 1
+                let req_id = clients[j].req_gen
+                clients[j].query = .Committing(req_id)
+                lane.pending.push(.{ slot: j, pid: clients[j].pid, conn_gen: clients[j].conn_gen, req_id, tx_id: entry.tx_id })
+                update_watch(mut clients[j], mut poll)?
+            }
+            return
+        }
+    }
     flush_deferred_commits(mut clients, pending, now, mut e)?
     for entry in pending { update_watch(mut clients[entry.slot], mut poll)? }
 }
 
+// service_clients retains a committing socket until finish_wal_reply.
 priv fn on_client_closed_wal(mut _lane: WalLane, _pid: u32, _conn_gen: u64) {}

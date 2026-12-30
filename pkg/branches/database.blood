@@ -100,6 +100,7 @@ priv fn untimed(db: Database) fails { Error } {
 }
 
 priv fn fresh(mut db: Database) needs { std.sys.Fs, commit.Events } fails { Error } {
+    if db.journal is .InFlight(_) { fail .Unavailable }
     ready(db)?
     if db.journal is .Remote(leader, peer, _) {
         try { let _ = leader.admit_remote(peer)? } catch {
@@ -152,6 +153,7 @@ priv fn prepare(c: Catalog, now: u64, command: Command, actor: Option<Actor>) ->
 }
 
 priv fn start_publication(mut db: Database, now: u64) needs { std.sys.Fs, commit.Events } fails { Error } {
+    if db.journal is .InFlight(_) { fail .Unavailable }
     db.observe(now)?
     if now < db.observed { fail Error.Invalid }
 }
@@ -247,6 +249,48 @@ pub fn Database.write_batch(mut db: Database, now: u64, writes: [BatchWrite]) ->
     } else {
         db.journal.append_batch(frames)?
     }
+    publish_batch(mut db, now, edits)?
+}
+
+pub struct PreparedPublication { priv edits: Vec<Edit>, priv base: u64, priv now: u64 }
+
+pub fn Database.prepare_local(mut db: Database, now: u64, writes: [BatchWrite])
+    -> (PreparedPublication, commit.Journal, Vec<Vec<u8>>)
+    needs { std.sys.Fs, commit.Events } fails { Error } {
+    if writes.is_empty() || !(db.journal is .Local(_)) { fail .Invalid }
+    let (edits, frames) = prepare_batch_frames(mut db, now, writes)?
+    if !admit_prepared_frames(db.journal, frames, deadline_wal(db.deadlines)) { fail .Capacity }
+    let publication = PreparedPublication { edits: move edits, base: db.catalog.version, now }
+    let log = detach_local(mut db.journal)?
+    (move publication, move log, move frames)
+}
+
+priv fn detach_local(mut journal: Journal) -> commit.Journal fails { Error } {
+    match move journal {
+        .Local(log) => {
+            journal = .InFlight(log.read_runs())
+            move log
+        },
+        other => { journal = move other; fail .Invalid },
+    }
+}
+
+pub fn Database.finish_local(mut db: Database, move publication: PreparedPublication,
+    move log: commit.Journal, result: Result<(), commit.Error>) -> Vec<u64>
+    needs { std.sys.Fs } fails { Error } {
+    let previous = std.mem.replace(mut db.journal, .Local(move log))
+    let valid = previous is .InFlight(_) && db.ready && publication.base == db.catalog.version
+    Journal.close(move previous)
+    db.ready = false
+    if !valid { fail .Unavailable }
+    match result {
+        .Ok(()) => publish_batch(mut db, publication.now, publication.edits) ?? fail Error.Unavailable,
+        .Err(.Invalid) => { db.ready = true; fail .Invalid },
+        .Err(_) => fail .Unavailable,
+    }
+}
+
+priv fn publish_batch(mut db: Database, now: u64, edits: [Edit]) -> Vec<u64> fails { Error } {
     let versions: Vec<u64> = Vec.with_capacity(edits.len())
     clear_read_cache(mut db.read_cache)
     for edit in edits {
@@ -304,6 +348,7 @@ pub fn Database.apply(mut db: Database, now: u64, command: Command, actor: Optio
 
 priv fn append_edit(mut db: Database, now: u64, edit: Edit)
     needs { std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error, Error } {
+    if db.journal is .InFlight(_) { fail Error.Unavailable }
     let version = db.catalog.version + 1
     validate(db.catalog, version, now, edit)?
     let data = encode_edit(version, now, edit)?

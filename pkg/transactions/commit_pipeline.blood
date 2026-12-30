@@ -3,8 +3,16 @@ namespace transactions
 @derive(Copy, Eq, Show)
 pub enum CommitError { Tx(Error), Branch(branches.Error), CredentialExpired }
 
-// Wave 7 owns this pipeline state and asynchronous local WAL persistence.
-priv struct InFlightCommit {}
+// The worker owns only the journal and encoded frames. Transaction IDs stay
+// stable across intervening reads, unlike positions in the active vector.
+priv struct InFlightCommit {
+    publication: branches.PreparedPublication,
+    at_now: u64,
+    active_entries: Vec<PreparedBatchEntry>,
+    writes: Vec<branches.BatchWrite>,
+    outcomes: Vec<Result<Resolution, CommitError>>,
+    ids: Vec<u64>,
+}
 
 priv fn close_inflight_commit(mut e: Engine) {
     let _ = std.mem.replace(mut e.inflight_commit, .None)
@@ -66,9 +74,7 @@ priv fn flush_queued_prefix(mut e: Engine, at_now: u64, mut valid_ids: Vec<u64>,
     let ids = std.mem.replace(mut valid_ids, [])
     let batch = std.mem.replace(mut entries, [])
     let outcomes = commit_batch_entries(mut e, at_now, mut batch)?
-    for m in 0..ids.len() {
-        if ids[m] != 0 { e.settled_deferred.insert(ids[m], outcomes[m]) }
-    }
+    settle_queued(mut e, ids, outcomes)
 }
 
 priv fn drain_deferred_commits(mut e: Engine, floor_now: u64 = 0)
@@ -227,10 +233,9 @@ priv fn finalize_batch_tx(mut e: Engine, i: u64, changes: [types.Change], commit
     }
 }
 
-priv fn flush_prepared_chunk(mut e: Engine, at_now: u64, mut chunk: Vec<PendingBatchTx>,
-    mut outcomes: Vec<Result<Resolution, CommitError>>)
+priv fn prepare_chunk(mut e: Engine, at_now: u64, mut chunk: Vec<PendingBatchTx>,
+    mut outcomes: Vec<Result<Resolution, CommitError>>) -> (Vec<PreparedBatchEntry>, Vec<branches.BatchWrite>)
     needs { std.sys.Fs, commit.Events } fails { commit.Error, std.sys.IoError } {
-    if chunk.is_empty() { return }
     let entries = std.mem.replace(mut chunk, [])
 
     // Emit each transaction's shared counter advance immediately before its row
@@ -333,9 +338,24 @@ priv fn flush_prepared_chunk(mut e: Engine, at_now: u64, mut chunk: Vec<PendingB
                 outcomes[entry.pos] = if abort_batch_tx(mut e, entry.id)? is .Some(err) { .Err(err) } else { .Ok(.ReadOnly) }
             }
         }
-        return
+        return ([], [])
     }
+    (move active_entries, move writes)
+}
 
+priv fn discard_uncertain(mut e: Engine, move active_entries: Vec<PreparedBatchEntry>) {
+    for entry in move active_entries {
+        if move entry.shared is .Some(sc) { refund_shared_counter(mut e, sc) }
+        if entry.id != 0 && (try index(e, entry.id)) is .Ok(i) { let _ = remove_batch_tx(mut e, i) }
+    }
+}
+
+priv fn flush_prepared_chunk(mut e: Engine, at_now: u64, mut chunk: Vec<PendingBatchTx>,
+    mut outcomes: Vec<Result<Resolution, CommitError>>)
+    needs { std.sys.Fs, commit.Events } fails { commit.Error, std.sys.IoError } {
+    if chunk.is_empty() { return }
+    let (active_entries, writes) = prepare_chunk(mut e, at_now, mut chunk, mut outcomes)?
+    if writes.is_empty() { return }
     let batch_outcome: Result<Vec<u64>, branches.Error> = try { .Ok(e.db.write_batch(at_now, writes)?) } catch {
         branches.Error.Capacity => .Err(.Capacity),
         branches.Error.Invalid => .Err(.Invalid),
@@ -343,10 +363,7 @@ priv fn flush_prepared_chunk(mut e: Engine, at_now: u64, mut chunk: Vec<PendingB
         branches.Error.Conflict => .Err(.Conflict),
         branches.Error.Corrupt => .Err(.Corrupt),
         commit.Error.Unknown => {
-            for entry in move active_entries {
-                if move entry.shared is .Some(sc) { refund_shared_counter(mut e, sc) }
-                if entry.id != 0 && (try index(e, entry.id)) is .Ok(i) { let _ = remove_batch_tx(mut e, i) }
-            }
+            discard_uncertain(mut e, move active_entries)
             fail commit.Error.Unknown
         },
         err => {
@@ -358,6 +375,13 @@ priv fn flush_prepared_chunk(mut e: Engine, at_now: u64, mut chunk: Vec<PendingB
         },
     }
 
+    resolve_chunk(mut e, at_now, move active_entries, writes, mut outcomes, batch_outcome)?
+}
+
+priv fn resolve_chunk(mut e: Engine, at_now: u64, move active_entries: Vec<PreparedBatchEntry>,
+    writes: [branches.BatchWrite], mut outcomes: Vec<Result<Resolution, CommitError>>,
+    batch_outcome: Result<Vec<u64>, branches.Error>)
+    needs { std.sys.Fs, commit.Events } fails { commit.Error, std.sys.IoError } {
     match batch_outcome {
         .Ok(versions) => {
             for entry in move active_entries {
@@ -432,6 +456,73 @@ priv fn flush_prepared_chunk(mut e: Engine, at_now: u64, mut chunk: Vec<PendingB
             }
         },
     }
+}
+
+priv fn settle_queued(mut e: Engine, ids: [u64], outcomes: [Result<Resolution, CommitError>]) {
+    for m in 0..ids.len() {
+        if ids[m] != 0 { e.settled_deferred.insert(ids[m], outcomes[m]) }
+    }
+}
+
+pub fn Engine.can_overlap_read(e: Engine, branch: u64, now: u64, login: Option<u64>) -> bool {
+    e.publication_busy() && e.db.can_overlap_read(branch, now, login)
+}
+
+pub fn Engine.read_only_transaction(e: Engine, id: u64) -> bool {
+    let .Ok(i) = try index(e, id) else { return false }
+    e.active[i].tracking.is_none() && !e.active[i].failed && (try e.has_writes(id)) == .Ok(false)
+}
+
+// Only split an uninterrupted local chunk. Existing barriers (counter flush,
+// expired credentials, serializable checks) still drain in queue order.
+pub fn Engine.prepare_queued(mut e: Engine, now: u64) -> Option<(commit.Journal, Vec<Vec<u8>>)>
+    needs { std.sys.Fs, commit.Events } fails { commit.Error, std.sys.IoError } {
+    if e.publication_busy() { fail commit.Error.Unavailable }
+    if e.deferred_commits.is_empty() || e.pending.owner != 0 || e.staged_in_scope.is_some() ||
+        e.flushing_batch || e.majority_log() { return .None }
+    for q in e.deferred_commits {
+        if q.id != 0 && (try e.can_batch_commit(q.id)) != .Ok(true) { return .None }
+        if q.credential is .Some(id) && !((try e.db.login(now, id)) is .Ok(.Some(_))) { return .None }
+    }
+    e.flushing_batch = true
+    defer { e.flushing_batch = false }
+    let ids: Vec<u64> = Vec.with_capacity(e.deferred_commits.len())
+    let chunk: Vec<PendingBatchTx> = Vec.with_capacity(e.deferred_commits.len())
+    for q in move std.mem.replace(mut e.deferred_commits, []) {
+        chunk.push(.{ pos: ids.len(), id: q.id, actor: move q.actor, shared: move q.shared })
+        ids.push(q.id)
+    }
+    let outcomes: Vec<Result<Resolution, CommitError>> = Vec.filled(ids.len(), .Ok(.ReadOnly))
+    let (active_entries, writes) = prepare_chunk(mut e, now, mut chunk, mut outcomes)?
+    if !writes.is_empty() {
+        match try e.db.prepare_local(now, writes) {
+            .Ok((publication, log, frames)) => {
+                e.inflight_commit = .Some(.{ publication: move publication, at_now: now,
+                    active_entries: move active_entries, writes: move writes, outcomes: move outcomes, ids: move ids })
+                return .Some((move log, move frames))
+            },
+            .Err(err) => resolve_chunk(mut e, now, move active_entries, writes, mut outcomes, .Err(err))?,
+        }
+    }
+    settle_queued(mut e, ids, outcomes)
+    .None
+}
+
+pub fn Engine.publish_queued(mut e: Engine, move log: commit.Journal, result: Result<(), commit.Error>)
+    needs { std.sys.Fs, commit.Events } fails { commit.Error, std.sys.IoError } {
+    let .Some(batch) = std.mem.replace(mut e.inflight_commit, .None) else {
+        commit.Journal.close(move log)
+        fail commit.Error.Unavailable
+    }
+    let outcome = try e.db.finish_local(move batch.publication, move log, result)
+    if outcome is .Err(.Unavailable | .Corrupt) {
+        discard_uncertain(mut e, move batch.active_entries)
+        fail commit.Error.Unknown
+    }
+    e.flushing_batch = true
+    defer { e.flushing_batch = false }
+    resolve_chunk(mut e, batch.at_now, move batch.active_entries, batch.writes, mut batch.outcomes, outcome)?
+    settle_queued(mut e, batch.ids, batch.outcomes)
 }
 
 priv fn abort_batch_tx(mut e: Engine, id: u64) -> Option<CommitError>
