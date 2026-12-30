@@ -1,0 +1,79 @@
+namespace executor
+
+// Bind already chose the relation, resolved native operands and acquired the
+// lock. Only hand off a single point, never a scan or a resumable fetch.
+priv fn worker_point(batch: Pending) -> bool {
+    let .Some(saved) = batch.fetch.bound_select else { return false }
+    if batch.temporary || batch.nested || batch.path.is_some() || !plain_read(batch.statements) ||
+        !(batch.binding is .Scan { path: .Heap, .. }) { return false }
+    let item = batch.statements[0]
+    if !item.at.target_columns.is_empty() || item.at.lock_projection.is_some() || !item.at.lock_strength.is_empty() { return false }
+    let bound = saved.view()
+    if bound.schema.primary_deferrable || !bound.schema.primary_tail.is_empty() { return false }
+    let .Ok(.Some(slot)) = try catalog.primary_column(bound.schema) else { return false }
+    let .Some(i) = equality_term(bound.filter.plan_terms, slot) else { return false }
+    bound.filter.plan_terms[i].values.len() == 1
+}
+
+pub fn Session.point_portal(s: Session, name: str) -> bool {
+    if !(s.target is .Live(_)) || s.state != .Idle || s.tx == 0 || s.executed || s.discard ||
+        s.pending.is_some() || s.deferred.is_some() || s.until != 0 || !s.cursors.is_empty() ||
+        s.portals.len() != 1 || !(s.settings.reply is .Some(r) && r.parallel_ok) ||
+        (s.credential.is_some() && (s.rights & branches.READ) == 0) { return false }
+    let .Some(portal) = s.portals.get_view(name) else { return false }
+    portal.execution is .Ready(batch) && worker_point(batch)
+}
+
+pub fn Session.pin_execute(mut s: Session, mut e: transactions.Engine, name: str) -> PinnedRead
+    needs { std.sys.Clock, std.sys.Fs, commit.Events } fails { transactions.Error, branches.Error } {
+    if !s.point_portal(name) { return .Ineligible }
+    bind(mut s, e)?
+    s.runtime.wall_ns = std.sys.Clock.wall().ns
+    let now = (s.runtime.wall_ns / 1000000000).to_u64()
+    // Never consume the frame or portal on a failed preflight. Re-enter
+    // normal Execute for the original admission diagnostic and recovery.
+    if s.credential is .Some(id) && e.login(now, id)?.is_none() { return .Ineligible }
+    check_target(s, mut e, now)?
+    e.start_portal_at(s.tx, now, name)?
+    let (cut, image) = e.shared_read_snapshot(s.tx) ?? {
+        e.hold_portal(s.tx, name)?
+        return .Ineligible
+    }
+    s.runtime.statement += 1
+    .Ready { cut, image: move image, point: true, stamp: .None }
+}
+
+priv fn take_bound(mut s: Session, name: str) -> Box<Pending> fails { transactions.Error } {
+    let .Some(portal) = s.portals.remove(name) else { fail transactions.Error.Invalid }
+    let .Ready(batch) = std.mem.replace(mut portal.execution, .Finished) else { fail transactions.Error.Invalid }
+    s.portals.insert(name.clone(), move portal)
+    batch.phase = .Execute
+    Box.new(move batch)
+}
+
+priv fn point_output(mut e: transactions.Engine, s: Session, mut batch: Pending) -> Output needs { std.sys.Clock }
+    fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    let item = batch.statements[0]
+    let .Select { schema, .. } = item.statement else { fail transactions.Error.Invalid }
+    // The single-use bound filter is consumed by select_rows. Move its
+    // schema out first so execution can borrow it without copying columns.
+    let .Some(saved) = std.mem.replace(mut batch.fetch.bound_select, .None) else { fail transactions.Error.Invalid }
+    let slot = saved.view_of_mut()
+    let table = std.mem.replace(mut slot[0].schema, .{ name: "", columns: [], indexes: [] })
+    batch.fetch.bound_select = .Some(move saved)
+    let access = row_access(mut e, s, table, "select", false, schema.is_empty(), item.at.relation)?
+    let plan = configure_statement_plan(mut e, s, s.tx, table, item.statement, batch.path, batch.binding, mut batch.params, mut batch.fetch)?
+    let output = select_rows(mut e, s.tx, table, access, item.statement, plan, batch.binding, item.at, s.origins, mut batch.params, mut batch.fetch)?
+    format_page(s, move output, batch.fetch.formats)?
+}
+
+priv fn point_reply(mut e: transactions.Engine, s: Session, mut batch: Pending) -> Reply needs { std.sys.Clock }
+    fails { catalog.Error, transactions.Error, branches.Error } {
+    let result = try { point_output(mut e, s, mut batch)? } catch {
+        Diagnostic { code, message, detail, hint, context, schema, table, column, datatype, constraint, position } =>
+            Output.Failure(.{ code, message, detail: visible_detail(s, code, detail), hint, context, schema, table, column,
+                datatype, constraint, position: parser.character_position(batch.sql, position) }),
+        _ => ?,
+    }
+    .{ results: [move result], state: .Idle, formats: std.mem.replace(mut batch.fetch.formats, []) }
+}
