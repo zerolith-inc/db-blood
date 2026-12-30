@@ -55,6 +55,30 @@ priv fn catalog_relation(node: std.json.Value, implicit: bool = false) -> (str, 
     (name, alias)
 }
 
+priv fn collect_eq_columns(node: std.json.Value, mut cols: Set<str>) {
+    if node.is_array() {
+        for i in 0..node.len() {
+            if (try node.at(i)) is .Ok(item) { collect_eq_columns(item, mut cols) }
+        }
+    } else if node is .Object { keys, .. } {
+        if (try node.get("A_Expr")) is .Ok(op) {
+            if (try op.get("name")) is .Ok(names) && names.len() == 1 &&
+                (try { attribute(names.at(0)?.get("String")?, "sval")? }) == .Ok("=") {
+                for side in ["lexpr", "rexpr"] {
+                    if (try { op.get(side)?.get("ColumnRef")?.get("fields")? }) is .Ok(f) && f.len() >= 1 {
+                        if (try { attribute(f.at(f.len() - 1)?.get("String")?, "sval")? }) is .Ok(cname) {
+                            let _ = cols.insert(cname)
+                        }
+                    }
+                }
+            }
+        }
+        for i in 0..keys.len() {
+            if (try node.get(keys.get(i))) is .Ok(child) { collect_eq_columns(child, mut cols) }
+        }
+    }
+}
+
 priv fn has_sublink_or_volatile(expr: Scalar) -> bool {
     if expr.op is .Exists(_) || expr.op is .Membership(_) || expr.op is .Subquery(_, _) ||
         expr.op is .OuterAggregate(_) || expr.op is .Unavailable || expr.op is .Window(_) ||
@@ -127,6 +151,90 @@ priv fn flatten_catalog_settings(mut out: Vec<SettingChange>, mut rows: CatalogR
     for ch in move tail { out.push(move ch) }
 }
 
+priv fn try_heap_eq_pair(data: CatalogData, loc: i32, local_cols: [CatalogColumn], combined: [CatalogColumn],
+    outer: [CatalogColumn], row: [Option<str>], side_a: std.json.Value, side_b: std.json.Value,
+    mut best: Option<Vec<u64>>) {
+    if !outer.is_empty() && row.is_empty() { return }
+    let .Ok(col_a) = try side_a.get("ColumnRef") else { return }
+    let lhs_opt: Option<Scalar> = try catalog_column(combined, col_a)
+    let .Some(lhs) = lhs_opt else { return }
+    if lhs.level != 0 { return }
+    let .Input(col_idx) = lhs.op else { return }
+    if col_idx >= local_cols.len() { return }
+    let map_key = ((loc.to_u64() & 0xffffffffu64) << 16) | col_idx
+    let .Some(idx_map) = data.heap_eq.get_view(map_key) else { return }
+    let rhs_opt: Option<Scalar> = try catalog_expr(data, combined, side_b)
+    let .Some(rhs) = rhs_opt else { return }
+    if has_sublink_or_volatile(rhs) || !local_slots(mut rhs, local_cols.len()) { return }
+    let eval_opt: Option<Option<str>> = try catalog_eval(data, outer, row, rhs)
+    let .Some(raw_val) = eval_opt else { return }
+    if raw_val.is_none() {
+        best = .Some([])
+        return
+    }
+    let rhs_val: Option<str> = .None
+    let rhs_oid = rhs.field.oid
+    let rhs_coll = rhs.collation.clone()
+    if rhs_oid == 705 {
+        let conv_opt: Option<Option<str>> = try catalog_value(705, raw_val, lhs.field.oid, 0, data.time_zone)
+        let .Some(conv) = conv_opt else { return }
+        if conv.is_none() {
+            best = .Some([])
+            return
+        }
+        rhs_val = conv
+        rhs_oid = lhs.field.oid
+    } else {
+        rhs_val = raw_val
+    }
+    if !lhs.collation.is_empty() && !rhs_coll.is_empty() && lhs.collation != rhs_coll { return }
+    let compat = lhs.field.oid == rhs_oid ||
+        (catalog_integer(lhs.field.oid) && catalog_integer(rhs_oid)) ||
+        ((lhs.field.oid == 25 || lhs.field.oid == 1043) && (rhs_oid == 25 || rhs_oid == 1043))
+    if !compat { return }
+    let .Ok(.Some(ord_key)) = try ordered(lhs.field.oid, rhs_val) else { return }
+    let matches = idx_map.get_cloned(ord_key) ?? []
+    if best is .Some(prev) {
+        if matches.len() < prev.len() { best = .Some(move matches) }
+    } else {
+        best = .Some(move matches)
+    }
+}
+
+priv fn scan_heap_probe(data: CatalogData, loc: i32, local_cols: [CatalogColumn], combined: [CatalogColumn],
+    outer: [CatalogColumn], row: [Option<str>], node: std.json.Value, mut best: Option<Vec<u64>>) {
+    if best is .Some(cur) && cur.is_empty() { return }
+    if (try node.get("BoolExpr")) is .Ok(group) {
+        if (attribute(group, "boolop") ?? "") != "AND_EXPR" { return }
+        let .Ok(args) = try group.get("args") else { return }
+        for i in 0..args.len() {
+            if (try args.at(i)) is .Ok(arg) {
+                scan_heap_probe(data, loc, local_cols, combined, outer, row, arg, mut best)
+                if best is .Some(cur) && cur.is_empty() { return }
+            }
+        }
+        return
+    }
+    let .Ok(op) = try node.get("A_Expr") else { return }
+    if (attribute(op, "kind") ?? "AEXPR_OP") != "AEXPR_OP" { return }
+    let .Ok(names) = try op.get("name") else { return }
+    if names.len() != 1 || (try { attribute(names.at(0)?.get("String")?, "sval")? }) != .Ok("=") { return }
+    let .Ok(lexpr) = try op.get("lexpr") else { return }
+    let .Ok(rexpr) = try op.get("rexpr") else { return }
+    try_heap_eq_pair(data, loc, local_cols, combined, outer, row, lexpr, rexpr, mut best)
+    if best is .Some(cur) && cur.is_empty() { return }
+    try_heap_eq_pair(data, loc, local_cols, combined, outer, row, rexpr, lexpr, mut best)
+}
+
+priv fn heap_probe_matches(data: CatalogData, loc: i32, local_cols: [CatalogColumn], outer: [CatalogColumn],
+    row: [Option<str>], node: std.json.Value) -> Option<Vec<u64>> {
+    let combined = local_cols.to_vec()
+    for col in outer { combined.push(col.clone()) }
+    let best: Option<Vec<u64>> = .None
+    scan_heap_probe(data, loc, local_cols, combined, outer, row, node, mut best)
+    best
+}
+
 priv fn simple_range_node(node: std.json.Value) -> bool {
     if (try node.get("RangeVar")) is .Ok(_) { return true }
     if (try node.get("JoinExpr")) is .Ok(join) {
@@ -155,7 +263,7 @@ priv fn catalog_range(data: CatalogData, node: std.json.Value, mut aliases: Set<
 
 priv fn catalog_range_with(mut effects: ScalarEffects, data: CatalogData, node: std.json.Value, mut aliases: Set<str>, implicit: bool,
     outer: [CatalogColumn], row: [Option<str>], restriction: std.json.Value,
-    demand: Option<u64> = .None) -> CatalogRows fails { NotFound, Diagnostic } {
+    demand: Option<u64> = .None, heap_filter: std.json.Value = std.json.Value.Null) -> CatalogRows fails { NotFound, Diagnostic } {
     if (try node.get("RangeFunction")) is .Ok(series) {
         if (try series.get("ordinality")) is .Err(_) { return integer_series(data, series, mut aliases)? }
         return catalog_ordinality(data, series, outer, row, mut aliases)?
@@ -204,13 +312,20 @@ priv fn catalog_range_with(mut effects: ScalarEffects, data: CatalogData, node: 
     }
     if (try node.get("RangeVar")) is .Ok(var) {
         let loc = parser.value_location(var)
-        let bind_only = !outer.is_empty() && row.is_empty() || demand == .Some(0)
+        let bind_only = (!outer.is_empty() && row.is_empty()) || demand == .Some(0)
         if bind_only {
             if data.heaps.get_view(loc) is .Some(heap) {
                 return named_source(.{ columns: heap.columns.clone() }, var, mut aliases)?
             }
-        } else if data.heaps.get_cloned(loc) is .Some(heap) {
-            let output = named_source(move heap, var, mut aliases)?
+        } else if data.heaps.get_view(loc) is .Some(heap) {
+            let output = named_source(.{ columns: heap.columns.clone() }, var, mut aliases)?
+            let active_filter = if !(heap_filter is .Null) { heap_filter } else { restriction }
+            if heap.rows.len() >= 32 && !(active_filter is .Null) &&
+                heap_probe_matches(data, loc, output.columns, outer, row, active_filter) is .Some(indices) {
+                for r_idx in indices { output.rows.push(heap.rows[r_idx].clone()) }
+            } else {
+                output.rows = heap.rows.clone()
+            }
             if !(restriction is .Null) {
                 let tests = Scalar { field: .{ name: "?column?", oid: 16 }, op: .And }
                 scan_terms(data, output.columns, restriction, mut tests)
@@ -849,6 +964,9 @@ priv fn catalog_select_with(mut effects: ScalarEffects, data: CatalogData, query
     let restriction = if from.len() > 1 || (try from.at(0)?.get("JoinExpr")) is .Ok(_) {
         where_clause.clone()
     } else { std.json.Value.Null }
+    let heap_filter = if from.len() == 1 && (try from.at(0)?.get("RangeVar")) is .Ok(_) {
+        where_clause
+    } else { restriction.clone() }
     let (p_lim, p_off) = query_page_bounds(query)?
     let range_streamable = from.len() == 1 && (try query.get("whereClause")) is .Err(_) &&
         (try query.get("sortClause")) is .Err(_) && (try query.get("groupClause")) is .Err(_) &&
@@ -863,7 +981,7 @@ priv fn catalog_select_with(mut effects: ScalarEffects, data: CatalogData, query
             } else { own }
         } else { .None }
     let range_prior = effects.settings.len()
-    let input = catalog_range_with(mut effects, data, from.at(0)?, mut aliases, implicit, outer, row, restriction, range_demand)?
+    let input = catalog_range_with(mut effects, data, from.at(0)?, mut aliases, implicit, outer, row, restriction, range_demand, heap_filter)?
     let rest: Vec<CatalogRows> = []
     for i in 1..from.len() {
         if i == 1 && (try from.at(i)?.get("RangeFunction")) is .Ok(series) && (try series.get("ordinality")) is .Ok(_) {
@@ -1025,6 +1143,8 @@ priv fn query_data(mut e: transactions.Engine, s: Session, query: std.json.Value
         }
     }
     if !describe {
+        let eq_cols: Set<str> = Set.new()
+        if !sources.is_empty() { collect_eq_columns(query, mut eq_cols) }
         // Materialize a sublink's already-authorized input before probing
         // the sole outer heap, regardless of JSON field traversal order.
         let outer: Option<i32> = try { parser.value_location(query.get("fromClause")?.at(0)?.get("RangeVar")?) }
@@ -1035,6 +1155,20 @@ priv fn query_data(mut e: transactions.Engine, s: Session, query: std.json.Value
             let source = sources[i]
             let descriptor = data.heaps.remove(source.position) ?? fail catalog.Error.Corrupt
             let heap = heap_rows(mut e, s, source, opened[i], data, query, mut params.decoded, move descriptor, forced_heap)?
+            if !eq_cols.is_empty() && heap.rows.len() >= 32 {
+                let loc_bits = (source.position.to_u64() & 0xffffffffu64) << 16
+                for col_idx in 0..heap.columns.len() {
+                    let oid = heap.columns[col_idx].field.oid
+                    if !eq_cols.contains(heap.columns[col_idx].field.name) { continue }
+                    let idx_map: Map<str, Vec<u64>> = Map.new()
+                    for r_idx in 0..heap.rows.len() {
+                        if heap.rows[r_idx][col_idx] is .Some(text) && (try order_text(oid, text)) is .Ok(ord) {
+                            idx_map.push_entry(ord.clone(), r_idx)
+                        }
+                    }
+                    data.heap_eq.insert(loc_bits | col_idx, move idx_map)
+                }
+            }
             data.heaps.insert(source.position, move heap)
         }
     }
