@@ -5,7 +5,7 @@ namespace executor
 @derive(Copy)
 priv enum EntryKind { Heap, Posting, Mapping }
 priv struct Candidates { kind: EntryKind = .Heap, entries: Vec<types.Change> = [] }
-priv struct BoundTerm { slot: u64, op: str, values: Vec<keys.Value> }
+priv struct BoundTerm { slot: u64, op: str, values: Vec<keys.Value>, folded_null: bool = false }
 
 priv fn point_rows(mut e: transactions.Engine, tx: u64, table: catalog.Table, owner: str,
     slots: [u64], terms: [BoundTerm]) -> Option<Candidates> fails { catalog.Error, transactions.Error, branches.Error } {
@@ -92,8 +92,66 @@ priv fn bounded_entries(mut e: transactions.Engine, tx: u64, table: catalog.Tabl
     result
 }
 
+priv fn has_point_terms(slots: [u64], terms: [BoundTerm]) -> bool {
+    if slots.is_empty() { return false }
+    let multi = false
+    for slot in slots {
+        let term = for term in terms {
+            if term.slot == slot && term.op == "=" { break term.clone() }
+        } else { return false }
+        if term.values.is_empty() { return true }
+        if term.values.len() > 1 {
+            if multi { return false }
+            multi = true
+        }
+    }
+    true
+}
+
+priv fn has_primary_prefix(primary: [u64], terms: [BoundTerm]) -> bool {
+    let leading = 0u64
+    for slot in primary {
+        let single = for term in terms {
+            if term.slot == slot && term.op == "=" && term.values.len() == 1 { break true }
+        } else { false }
+        if !single { break }
+        leading += 1
+    }
+    if leading == primary.len() { return false }
+    let next = primary[leading]
+    leading != 0 || (for term in terms { if term.slot == next && term.op != "=" { break true } } else { false })
+}
+
+priv fn selected_secondary_index(mut e: transactions.Engine, tx: u64, table: catalog.Table,
+    terms: [BoundTerm], mut cache: SchemaCache) -> Option<(catalog.Index, bool)>
+    fails { catalog.Error, transactions.Error, branches.Error } {
+    let selected: Option<catalog.Index> = .None
+    for idx in read_indexes(mut e, tx, table, mut cache)? {
+        if idx.lower || !idx.predicate.is_empty() { continue }
+        for term in terms {
+            if term.slot != idx.column { continue }
+            if term.op == "=" { return .Some((idx.clone(), true)) }
+            if selected.is_none() && idx.pattern.is_empty() { selected = .Some(idx.clone()) }
+        }
+    }
+    if selected is .Some(idx) { return .Some((idx, false)) }
+    .None
+}
+
+priv fn selected_index(mut e: transactions.Engine, tx: u64, table: catalog.Table, terms: [BoundTerm], mut cache: SchemaCache)
+    -> Option<str> fails { catalog.Error, transactions.Error, branches.Error } {
+    if (for term in terms { if term.folded_null { break true } } else { false }) { return .None }
+    let primary = catalog.primary_columns(table)?
+    if has_point_terms(primary, terms) { return .None }
+    if primary.len() == 1 && (for term in terms { if term.slot == primary[0] { break true } } else { false }) { return .None }
+    if primary.len() > 1 && has_primary_prefix(primary, terms) { return .None }
+    if selected_secondary_index(mut e, tx, table, terms, mut cache)? is .Some((idx, _)) { return .Some(idx.name) }
+    .None
+}
+
 priv fn scan_candidates(mut e: transactions.Engine, tx: u64, table: catalog.Table, terms: [BoundTerm], mut cache: SchemaCache)
     -> Option<Candidates> fails { catalog.Error, transactions.Error, branches.Error } {
+    if (for term in terms { if term.folded_null { break true } } else { false }) { return .Some(.{}) }
     let primary = catalog.primary_columns(table)?
     if point_rows(mut e, tx, table, table.name, primary, terms)? is .Some(rows) { return .Some(move rows) }
     if primary.len() == 1 {
@@ -104,24 +162,13 @@ priv fn scan_candidates(mut e: transactions.Engine, tx: u64, table: catalog.Tabl
     if primary.len() > 1 {
         if primary_prefix(mut e,tx,table,primary,terms)? is .Some(rows) { return .Some(move rows) }
     }
-    let selected: Option<catalog.Index> = .None
-    for idx in read_indexes(mut e, tx, table, mut cache)? {
-        if idx.lower || !idx.predicate.is_empty() { continue }
-        for term in terms {
-            if term.slot != idx.column { continue }
-            if term.op == "=" {
-                if idx.unique && !idx.deferrable {
-                    let slots: Vec<u64> = [idx.column]
-                    for pos in idx.tail { slots.push(pos) }
-                    if point_rows(mut e, tx, table, idx.name, slots, terms)? is .Some(rows) { return .Some(move rows) }
-                }
-                return .Some(bounded_entries(mut e, tx, table, term.slot, .Some(idx.name.clone()), terms)?)
-            }
-            if selected.is_none() && idx.pattern.is_empty() { selected = .Some(idx.clone()) }
-        }
+    let .Some((idx, equality)) = selected_secondary_index(mut e, tx, table, terms, mut cache)? else { return .None }
+    if equality && idx.unique && !idx.deferrable {
+        let slots: Vec<u64> = [idx.column]
+        for pos in idx.tail { slots.push(pos) }
+        if point_rows(mut e, tx, table, idx.name, slots, terms)? is .Some(rows) { return .Some(move rows) }
     }
-    if selected is .Some(idx) { return .Some(bounded_entries(mut e, tx, table, idx.column, .Some(idx.name.clone()), terms)?) }
-    .None
+    .Some(bounded_entries(mut e, tx, table, idx.column, .Some(idx.name), terms)?)
 }
 
 // Only use comparisons whose bound column has retained its original
@@ -149,7 +196,8 @@ priv fn probe_term(table: catalog.Table, expr: Scalar) -> BoundTerm fails { NotF
         if op != "=" && op != "<" && op != ">" && op != "<=" && op != ">=" { fail NotFound {} }
         let .Input(slot) = expr.args[0].op else { fail NotFound {} }
         let cell = probe_value(table.columns[slot], expr.args[1])?
-        return .{ slot, op: op.clone(), values: if cell is .Null { [] } else { [cell] } }
+        let folded_null = cell is .Null
+        return .{ slot, op: op.clone(), values: if folded_null { [] } else { [cell] }, folded_null }
     }
     let .In(false, _) = expr.op else { fail NotFound {} }
     let .Input(slot) = expr.args[0].op else { fail NotFound {} }
