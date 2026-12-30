@@ -47,7 +47,7 @@ priv fn word(sql: [u8], mut pos: u64, identifier: bool = false) -> str needs { P
     if identifier { name } else { std.text.ascii_lower_str(name) }
 }
 
-priv fn simple_value(sql: [u8], mut pos: u64) -> Literal needs { PgQuery } fails { NotFound } {
+priv fn simple_value(sql: [u8], mut pos: u64, decimal: bool = false) -> Literal needs { PgQuery } fails { NotFound } {
     if pos == sql.len { fail NotFound {} }
     let start = pos
     let first = sql[pos]
@@ -61,7 +61,7 @@ priv fn simple_value(sql: [u8], mut pos: u64) -> Literal needs { PgQuery } fails
         if !eat(sql, mut pos, '\'') { fail NotFound {} }
         return .String(text)
     }
-    if first != '$' && first != '-' && !digit(first) {
+    if first != '$' && first != '-' && !digit(first) && !(decimal && first == '.') {
         return match word(sql, mut pos)? {
             "null" => .Null, "true" => .Boolean(true), "false" => .Boolean(false),
             _ => fail NotFound {},
@@ -70,6 +70,21 @@ priv fn simple_value(sql: [u8], mut pos: u64) -> Literal needs { PgQuery } fails
     if first == '$' || first == '-' { pos += 1 }
     let digits = pos
     while pos < sql.len && digit(sql[pos]) { pos += 1 }
+    if decimal && first != '$' {
+        if pos < sql.len && sql[pos] == '.' {
+            pos += 1
+            while pos < sql.len && digit(sql[pos]) { pos += 1 }
+            if pos == digits + 1 { fail NotFound {} }
+        }
+        if pos == digits { fail NotFound {} }
+        if pos < sql.len && (sql[pos] == 'e' || sql[pos] == 'E') {
+            pos += 1
+            if pos < sql.len && (sql[pos] == '+' || sql[pos] == '-') { pos += 1 }
+            let exponent = pos
+            while pos < sql.len && digit(sql[pos]) { pos += 1 }
+            if pos == exponent { fail NotFound {} }
+        }
+    }
     // Reject scanner errors such as 1where or $1where in an UPDATE.
     if pos == digits { fail NotFound {} }
     if pos < sql.len && !space(sql[pos]) && sql[pos] != ',' && sql[pos] != ')' && sql[pos] != ';' { fail NotFound {} }
@@ -81,11 +96,7 @@ priv fn simple_value(sql: [u8], mut pos: u64) -> Literal needs { PgQuery } fails
         if n > std.i32.MAX.to_i64() { fail NotFound {} }
         return .Parameter(n.to_u64())
     }
-    match try parse_integer(token, std.i64.MIN) {
-        .Ok(n) => .Integer(n),
-        .Err(.Range) => .WideInteger(wide_integer(token)?),
-        .Err(.Syntax) => fail NotFound {},
-    }
+    numeric_literal(move token)?
 }
 
 priv fn simple_relation(sql: [u8], mut pos: u64, mut at: Locations) -> str needs { PgQuery } fails { NotFound } {
@@ -138,6 +149,124 @@ priv fn simple_insert(sql: [u8], mut pos: u64, mut at: Locations) -> Statement n
     .Insert { table, targets, rows }
 }
 
+priv fn simple_operator(sql: [u8], mut pos: u64) -> Operator needs { PgQuery } fails { NotFound } {
+    if pos == sql.len { fail NotFound {} }
+    let first = sql[pos]
+    if eat(sql, mut pos, '=') { return .Equal }
+    if first == '<' || first == '>' || first == '!' {
+        pos += 1
+        let equal = pos < sql.len && sql[pos] == '='
+        let different = first == '<' && pos < sql.len && sql[pos] == '>'
+        if equal || different { pos += 1 }
+        // The PostgreSQL scanner treats !=- as one custom operator.
+        if first == '!' && (!equal || (pos < sql.len && sql[pos] == '-')) { fail NotFound {} }
+        skip_space(sql, mut pos)
+        if different || first == '!' { return .NotEqual }
+        if first == '<' { return if equal { .AtMost } else { .Less } }
+        return if equal { .AtLeast } else { .Greater }
+    }
+    match word(sql, mut pos)? {
+        "in" => .In,
+        "is" => match word(sql, mut pos)? {
+            "null" => .IsNull,
+            "not" => {
+                if word(sql, mut pos)? != "null" { fail NotFound {} }
+                .IsNotNull
+            },
+            _ => fail NotFound {},
+        },
+        _ => fail NotFound {},
+    }
+}
+
+priv fn simple_term(sql: [u8], mut pos: u64, mut filters: SelectFilters) needs { PgQuery } fails { NotFound } {
+    let at = TermLocation { filter: pos.to_i32() + 1 }
+    let column = word(sql, mut pos, true)?
+    at.comparison = pos.to_i32() + 1
+    let op = simple_operator(sql, mut pos)?
+    if op == .IsNull || op == .IsNotNull {
+        add_filter(mut filters, .{ column, op, value: .Null }, at)
+        return
+    }
+    if op == .In && !eat(sql, mut pos, '(') { fail NotFound {} }
+    at.operand = pos.to_i32() + 1
+    let value = simple_value(sql, mut pos, true)?
+    let alternatives: Vec<(Literal, i32)> = []
+    if op == .In {
+        while eat(sql, mut pos, ',') {
+            let offset = pos.to_i32() + 1
+            alternatives.push((simple_value(sql, mut pos, true)?, offset))
+        }
+        if !eat(sql, mut pos, ')') { fail NotFound {} }
+        if alternatives.is_empty() { op = .Equal }
+    }
+    add_filter(mut filters, .{ column, op, value, alternatives }, at)
+}
+
+priv fn next_clause(sql: [u8], mut pos: u64) -> str needs { PgQuery } fails { NotFound } {
+    if pos == sql.len || sql[pos] == ';' { return "" }
+    word(sql, mut pos)?
+}
+
+priv fn page_value(sql: [u8], mut pos: u64) -> Literal needs { PgQuery } fails { NotFound } {
+    if pos == sql.len || (!digit(sql[pos]) && sql[pos] != '$') { fail NotFound {} }
+    simple_value(sql, mut pos)?
+}
+
+priv fn simple_select(sql: [u8], mut pos: u64, mut at: Locations) -> Statement needs { PgQuery } fails { NotFound } {
+    let targets: Vec<ResultTarget> = []
+    loop {
+        let position = pos.to_i32() + 1
+        if eat(sql, mut pos, '*') { targets.push(.Star) }
+        else {
+            let name = word(sql, mut pos, true)?
+            let alias = if pos < sql.len && (sql[pos] == 'a' || sql[pos] == 'A') {
+                if word(sql, mut pos)? != "as" { fail NotFound {} }
+                word(sql, mut pos, true)?
+            } else { "" }
+            targets.push(.Column(.{ name, position, alias }))
+        }
+        if !eat(sql, mut pos, ',') { break }
+    }
+    if word(sql, mut pos)? != "from" { fail NotFound {} }
+    let table = simple_relation(sql, mut pos, mut at)?
+    let clause = next_clause(sql, mut pos)?
+    let filters = SelectFilters {}
+    if clause == "where" {
+        loop {
+            simple_term(sql, mut pos, mut filters)?
+            clause = next_clause(sql, mut pos)?
+            if clause != "and" { break }
+        }
+    }
+    let order: Option<str> = .None
+    let descending = false
+    if clause == "order" {
+        if word(sql, mut pos)? != "by" { fail NotFound {} }
+        at.ordering = pos.to_i32() + 1
+        order = .Some(word(sql, mut pos, true)?)
+        clause = next_clause(sql, mut pos)?
+        if clause == "asc" || clause == "desc" {
+            descending = clause == "desc"
+            clause = next_clause(sql, mut pos)?
+        }
+    }
+    let page = Page {}
+    if clause == "limit" {
+        at.limit = pos.to_i32() + 1
+        page.limit = .Some(page_value(sql, mut pos)?)
+        clause = next_clause(sql, mut pos)?
+        if clause == "offset" {
+            at.offset = pos.to_i32() + 1
+            page.offset = .Some(page_value(sql, mut pos)?)
+            clause = next_clause(sql, mut pos)?
+        }
+    }
+    if !clause.is_empty() { fail NotFound {} }
+    let (predicate, conjuncts) = finish_filters(move filters, mut at)
+    .Select { table, targets, predicate, conjuncts, order, descending, page }
+}
+
 priv fn simple_command(sql: [u8]) -> Located needs { PgQuery } fails { NotFound } {
     if sql.len >= std.i32.MAX.to_u64() { fail NotFound {} }
     let pos = 0u64
@@ -148,18 +277,7 @@ priv fn simple_command(sql: [u8]) -> Located needs { PgQuery } fails { NotFound 
         "commit" => .Commit,
         "rollback" => .Rollback,
         "insert" => simple_insert(sql, mut pos, mut at)?,
-        "select" => {
-            let targets: Vec<ResultTarget> = []
-            loop {
-                let position = pos.to_i32() + 1
-                if eat(sql, mut pos, '*') { targets.push(.Star) }
-                else { targets.push(.Column(.{ name: word(sql, mut pos, true)?, position })) }
-                if !eat(sql, mut pos, ',') { break }
-            }
-            if word(sql, mut pos)? != "from" { fail NotFound {} }
-            let table = simple_relation(sql, mut pos, mut at)?
-            .Select { table, targets, predicate: simple_filter(sql, mut pos, mut at)?, order: .None }
-        },
+        "select" => simple_select(sql, mut pos, mut at)?,
         "update" => {
             let table = simple_relation(sql, mut pos, mut at)?
             if word(sql, mut pos)? != "set" { fail NotFound {} }
