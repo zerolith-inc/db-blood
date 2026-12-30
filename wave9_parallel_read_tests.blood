@@ -1,5 +1,13 @@
 namespace zerolith
 
+priv fn accept_registered_raw(listener: std.os.Fd, mut poll: std.sys.Poller, token: u64) -> i32
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let server_fd = std.sys.Net.accept_nonblocking(listener)?
+    errdefer std.sys.Net.close_quiet(move server_fd)
+    std.sys.Poll.register_fd(mut poll, server_fd.borrow(), .{ raw: token }, std.sys.Interest.of(.Readable))?
+    std.os.into_raw(move server_fd)
+}
+
 priv fn read_client(pid: u32, sql: str) -> Client {
     let input = std.bytes.Bytes.new()
     input.push_bytes(['Q'])
@@ -369,5 +377,84 @@ test "parallel read images share base catalog across delta writes and honor inde
             let .Rows { rows, .. } = out.results[0] else { fail NotFound {} }
             assert rows == expected
         }
+    }
+}
+
+@tag("native")
+test "parallel read preserves transaction timestamps and scan GUC routing" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, commit.Silent, parser.PgQuery, executor.Pglz } {
+        std.sys.Clock.sleep(std.time.seconds(1798675200))
+        std.sys.Fs.make_dir_all("data")?
+        let e = transactions.Engine.new(branches.Database.open("data", .Create, .{ bytes: [5; 16] })?)
+        defer transactions.Engine.close(move e)
+        let owner = executor.Session.new(0)
+        let reader = executor.Session.new(0)
+        let _ = owner.query_live(mut e, "CREATE TABLE t(id int PRIMARY KEY, v int); INSERT INTO t VALUES(1, 10),(2, 20)")?
+        let expected_ts = owner.query_live(mut e, "SELECT CURRENT_TIMESTAMP::text, CURRENT_DATE::text FROM t WHERE id = 1")?
+        let .Rows { rows: fg_ts, .. } = expected_ts.results[0] else { fail NotFound {} }
+        let worker = transactions.Engine.read_worker()
+        defer transactions.Engine.close(move worker)
+        let cache = branches.ReadCache.new()
+        let q = executor.ReadQuery.empty()
+        assert reader.plan_read("SELECT CURRENT_TIMESTAMP::text, CURRENT_DATE::text FROM t WHERE id = 1") == .Some(false)
+        let .Ready { cut: ts_cut, image: ts_img, stamp: ts_st, .. } = reader.pin_read(mut e)? else { fail NotFound {} }
+        defer branches.release_read_image(move ts_img)
+        reader.fill_read(mut q, ts_st)?
+        let wk_ts_reply = worker.run_read(0, ts_cut, ts_img.share(), std.sync.Shared.new_atomic(false), mut cache) { mut w, tx =>
+            q.execute(mut w, 0, tx)
+        }?
+        reader.finish_read(mut e, mut q)?
+        assert wk_ts_reply.results[0] is .Rows { rows: wk_ts, .. } && wk_ts == fg_ts
+        // Primary-key equality with both index scan GUCs disabled must classify as a scan,
+        // even after caching ReadPlan with index scans enabled.
+        assert reader.plan_read("SELECT v FROM t WHERE id = 1") == .Some(true)
+        let _ = reader.query_live(mut e, "SET enable_indexscan = off; SET enable_bitmapscan = off")?
+        assert reader.plan_read("SELECT v FROM t WHERE id = 1") == .Some(false)
+        let .Ready { image: scan_img, point: scan_point, .. } = reader.pin_read(mut e)? else { fail NotFound {} }
+        branches.release_read_image(move scan_img)
+        reader.disconnect(mut e)?
+        assert !scan_point
+    }
+}
+
+@tag("native")
+test "parallel read delivers committed notifications ahead of ReadyForQuery" {
+    provide { runtime.Live, tls.OpenSsl, commit.Silent, parser.PgQuery, executor.Pglz } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("data")?
+        std.sys.Fs.make_dir_all(path)?
+        let e = transactions.Engine.new(branches.Database.open(path, .Create, .{ bytes: [6; 16] })?)
+        defer transactions.Engine.close(move e)
+        let owner = executor.Session.new(0)
+        let _ = owner.query_live(mut e, "CREATE TABLE t(id int PRIMARY KEY, v int); INSERT INTO t VALUES(1, 10),(2, 20)")?
+        let listener = std.sys.Net.listen(.localhost(0), .{})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let peer = std.sys.Net.connect(.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move peer)
+        let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll) ?? ()
+        let waker = std.sys.Poller.waker(mut poll, .{ raw: WAL_WAKE_TOKEN })?
+        defer std.sys.Waker.release(move waker)
+        let c = read_client(7, "SELECT v FROM t WHERE id = 2")
+        c.fd = accept_registered_raw(listener, mut poll, 7)?
+        let _ = c.session.query_live(mut e, "LISTEN chan")?
+        let (lane, fast, scans, replies) = open_read_lane(false, true)
+        defer release_read_lane(move lane, move fast, move scans, move replies)
+        assert dispatch_read(mut lane, fast, scans, mut c, mut e, 0, true)
+        let _ = owner.query_live(mut e, "NOTIFY chan, 'hello'")?
+        stop_read_lane(fast, scans)
+        run_read_worker(read_worker_context(lane, 1), waker, fast, scans, replies)
+        let clients: Vec<Client> = [move c]
+        defer close_socket(clients[0].fd, mut clients[0].stream)
+        let active: Vec<u64> = [0]
+        let slots: Map<u64, u64> = Map.new()
+        slots.insert(7, 0)
+        drain_read_lane(mut lane, replies, mut clients, mut active, slots, mut e, mut poll)?
+        let wire_buf = std.bytes.Bytes.with_capacity(256)
+        let _ = std.sys.Net.recv_upto(peer, mut wire_buf, 256)?
+        let frames = decode_wire_frames(wire_buf.view_of().to_vec())?
+        assert frames.len() == 5 && frames[3].0 == 'A' && frames[4] == ('Z', ['I'])
     }
 }

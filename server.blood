@@ -769,7 +769,7 @@ priv fn next_client(mut clients: Vec<Client>, active: Vec<u64>, deferred: bool, 
             }
             if priority != .Some(true) { branch = .None }
         }
-        if c.login.credential() is .Some(id) && e.login(wall_seconds(), id)?.is_none() {
+        if c.login.credential() is .Some(id) && e.login(now, id)?.is_none() {
             if expired is .None || (expired is .Some(j) && earlier(clients, i, j)) { expired = .Some(i) }
             continue
         }
@@ -1134,14 +1134,12 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
                     !(clients[i].query is .Committing(_)) && clients[i].output.len() == 0
                 refresh_meter(mut clients[i], mut engine, done)?
                 if prepare(mut clients[i], turn) {
-                    if !engine.publication_busy() || can_dispatch_while_wal_busy(mut clients[i], engine, wall_seconds()) {
-                        if service_frame(mut clients[i], mut engine, !replicated)? {
-                            prepared = true
-                            if !replicated && clients[i].session.deferred_commit_item() is .Some((at_now, tx_id)) {
-                                if sync_commits.is_empty() { sync_now = at_now }
-                                else if at_now > sync_now { sync_now = at_now }
-                                sync_commits.push(.{ slot: i, tx_id })
-                            }
+                    if try_service_client_frame(mut clients[i], mut engine, !replicated)? is .Some(true) {
+                        prepared = true
+                        if !replicated && clients[i].session.deferred_commit_item() is .Some((at_now, tx_id)) {
+                            if sync_commits.is_empty() { sync_now = at_now }
+                            else if at_now > sync_now { sync_now = at_now }
+                            sync_commits.push(.{ slot: i, tx_id })
                         }
                     }
                 } else if !(clients[i].query is .Waiting) && !(clients[i].query is .Reading(_)) &&
@@ -1192,13 +1190,15 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
             let current_expired = expired
             let first_client_branch = clients[first_j].session.branch_id()
             while current is .Some((j, branch)) {
-                if engine.publication_busy() && !can_dispatch_while_wal_busy(mut clients[j], engine, wall_seconds()) {
-                    break
-                }
+                let dispatch_wall: Option<std.time.Timestamp> = if engine.publication_busy() {
+                    let w = std.sys.Clock.wall()
+                    if !can_dispatch_while_wal_busy(mut clients[j], engine, (w.ns / 1000000000).to_u64()) { break }
+                    .Some(w)
+                } else { .None }
                 clients[j].queued = 0
                 batched.push(j)
                 let tag: Option<u8> = if clients[j].query is .Idle { clients[j].cycle.buffered(clients[j].input.view_of()) } else { .None }
-                let granted = service_frame(mut clients[j], mut engine, !replicated)?
+                let granted = service_frame_at(mut clients[j], mut engine, !replicated, dispatch_wall)?
                 // The socket is already paused. Before a new cancellation
                 // target, probe admission without rearming the SQL socket.
                 // Yield to the regular intake on any new event or pressure.
@@ -1214,7 +1214,11 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
                     clients[j].output.len() < 65536 && clients[j].meter.is_none() {
                     tag = clients[j].cycle.buffered(clients[j].input.view_of())
                     if tag.is_none() { break }
-                    if engine.publication_busy() && !can_dispatch_while_wal_busy(mut clients[j], engine, wall_seconds()) { break }
+                    let burst_wall: Option<std.time.Timestamp> = if engine.publication_busy() {
+                        let w = std.sys.Clock.wall()
+                        if !can_dispatch_while_wal_busy(mut clients[j], engine, (w.ns / 1000000000).to_u64()) { break }
+                        .Some(w)
+                    } else { .None }
                     if steps == 0 {
                         let client_branch = clients[j].session.branch_id()
                         let blocked = for k in active {
@@ -1243,7 +1247,7 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
                         if other { intake_ready = true; break }
                     }
                     clients[j].query = .Idle
-                    if !service_frame(mut clients[j], mut engine, !replicated)? { break }
+                    if !service_frame_at(mut clients[j], mut engine, !replicated, burst_wall)? { break }
                     steps += 1
                 }
                 let joined = clients[j].session.deferred_commit_item()

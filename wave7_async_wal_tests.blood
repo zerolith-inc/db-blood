@@ -187,7 +187,7 @@ test "WAL read admission excludes locking reads, side effects and mixed batches"
 
 @tag("native")
 test "deadline crossing during in-flight WAL sync defers admission without failing the scheduler" {
-    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, commit.Silent, parser.PgQuery, executor.Pglz } {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Stdio.Null, std.sys.Clock.Test, commit.Silent, parser.PgQuery, executor.Pglz } {
         std.sys.Clock.sleep(std.time.seconds(10))
         std.sys.Fs.make_dir_all("data")?
         let e = transactions.Engine.new(branches.Database.open("data", .Create, .{ bytes: [3; 16] })?)
@@ -214,6 +214,19 @@ test "deadline crossing during in-flight WAL sync defers admission without faili
         // Before the TTL deadline (14 < 15), overlap reads remain admissible.
         std.sys.Clock.sleep(std.time.seconds(2))
         let before = try next_client(mut clients, active, false, 0, mut served_expired, mut schedule, mut e)
+        assert before == .Ok(.Some((0u64, .Some(0u64))))
+        // Advance to 14.5s and set a 600ms per-read clock step so a second clock read
+        // inside statement execution would cross the 15s TTL boundary during WAL sync.
+        std.sys.Clock.sleep(std.time.millis(500))
+        std.sys.Clock.Test.set_step(std.time.millis(600))
+        let mid_dispatch: Option<Option<bool>> = try try_service_client_frame(mut clients[0], mut e, true)
+        std.sys.Clock.Test.set_step(std.time.seconds(0))
+        let frames_before = decode_wire_frames(clients[0].output.view_of().to_vec()) ?? []
+        clients[0].output.clear()
+        clients[0].query = .Idle
+        let retry = read_client(1, "SELECT v FROM t WHERE id = 1")
+        clients[0].input = std.mem.replace(mut retry.input, std.bytes.Bytes.new())
+        clients[0].queued = 1
         // Once the deadline crosses (15 >= 15) while WAL sync is still in flight,
         // next_client must defer admission (.None) instead of failing with Unavailable.
         std.sys.Clock.sleep(std.time.seconds(1))
@@ -223,9 +236,10 @@ test "deadline crossing during in-flight WAL sync defers admission without faili
             ()
         }
         e.publish_queued(move log, if synced.is_some() { .Ok(()) } else { .Err(.Unknown) })?
-        assert before == .Ok(.Some((0u64, .Some(0u64))))
+        assert mid_dispatch == .Some(.Some(true))
+        assert frames_before.len() == 4 && frames_before[1] == ('D', [0, 1, 0, 0, 0, 2, '1', '0'])
         assert during == .Ok(.None)
-        let outcomes = e.finish_queued_commits(15, [tx_id])?
+        let outcomes = e.finish_queued_commits(16, [tx_id])?
         assert outcomes.len() == 1 && outcomes[0] is .Ok(.Published(_))
         let _ = writer.complete_deferred_commit(mut e, .Published(3))?
         assert next_client(mut clients, active, false, 0, mut served_expired, mut schedule, mut e)? == .Some((0u64, .Some(0u64)))
