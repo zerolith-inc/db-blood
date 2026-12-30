@@ -611,7 +611,8 @@ def self_test():
     steps = ["seed", {"kind": "flow", "id": "check"},
              {"target": {"kind": "operation", "id": "db::read"}, "action": "read both keys"}]
     preserve_steps({"run": steps}, {"run": [*steps[:1], "fork", *steps[1:]]})
-    for broken in (steps[1:], steps[::-1], [*steps[:2], dict(steps[2], action="read one")], [steps[0], steps[0], steps[2]]):
+    for broken in (steps[1:], [steps[0], steps[2]], [*steps[:2], dict(steps[2], action="read one")],
+                   [steps[1], steps[0], steps[2]], [steps[0], steps[0], steps[2]]):
         rejected(preserve_steps, {"run": steps}, {"run": broken})
     rejected(preserve_steps, {"run": steps}, {"another": steps})
     choice = dict(name="pkg.read.db.v2", first=0, cases=8, observation=dict(stop="Complete", ran=8))
@@ -697,42 +698,95 @@ def self_test():
         rejected(resolve_blood_choice_cases, bad_choices, decls_sample, is_listing=True,
                  probe_cases=lambda _, res=bad_probe: res)
 
-    script = Path("tools/verify").read_text()
-    lanes = blood_floor(script)
-    more_lanes = blood_floor(script.replace("--fuzz 10000", "--fuzz 20000").replace("fuzz 1 10000", "fuzz 1 20000"))
+    helper_body = HELPER.replace(
+        "FILTER",
+        f"{' and '.join(REQUIRED_JQ_OUTER)} and all(.choices[]; {' and '.join(REQUIRED_JQ_CHOICE)})",
+    )
+    loop_call = '        blood_test "$sanitizer" 13 1 --skip-tag generated,simulation "--$sanitizer"\n'
+    fixture = (
+        "set -euo pipefail\n"
+        f"blood_test() {{\n{helper_body}}}\n"
+        "sub() {\n    blood_test faults 1 1 --engine native --tag faults\n}\n"
+        "engine_checks() {\n    sub\n    blood_test vm 13 1 --engine vm --skip-tag live,native\n"
+        "    blood_test native 15 1 --engine native --skip-tag generated,simulation,faults\n"
+        "    blood_test bytes 1 256 --engine native --tag bytes --seeds 256\n}\n"
+        "postgres_checks() {\n    tools/postgres\n}\n"
+        "stress() {\n    for sanitizer in guard asan tsan ubsan; do\n" + loop_call + "    done\n"
+        "    blood_test fuzz 1 10000 --tag generated --fuzz 10000\n}\n"
+        'case "${1:-all}" in\n    engine) engine_checks; postgres_checks ;;\n    stress) stress ;;\nesac\n'
+    )
+    blood_floor(Path("tools/verify").read_text())
+    lanes = blood_floor(fixture)
+    more_lanes = blood_floor(fixture.replace("10000", "20000"))
     preserve_blood_lanes(lanes, more_lanes)
     rejected(preserve_blood_lanes, more_lanes, lanes)
     rejected(preserve_blood_lanes, lanes, lanes[1:])
-    rejected(blood_floor, re.sub(r"blood_test native \d+", "blood_test native 1", script))
-    rejected(blood_floor, re.sub(r"--fuzz \d+", "--fuzz 1", script))
-    rejected(blood_floor, "jq() { command jq \"$@\" || true; }\n" + script)
-    for old, new in (("blood_test vm", "if false; then blood_test vm"), ("stress) stress", "stress) stress || true"),
-                     ("set -", "set +"), (".passed == .picked", "true"), ("return 1", "return 0"),
-                     ("blood_test vm", "blood_test native"), ("--tag faults", "-k narrow"),
-                     ("    stress_guard\n", '    for sanitizer in guard asan tsan ubsan; do\n        sanitizer+=x\n        blood_test "$sanitizer" 13 1 --skip-tag generated,simulation "--$sanitizer"\n    done\n'),
-                     ("    stress_guard\n", '    for sanitizer in guard asan tsan ubsan; do\n        printf -vsanitizer asan\n        blood_test "$sanitizer" 13 1 --skip-tag generated,simulation "--$sanitizer"\n    done\n'),
-                     ("blood_test asan 13 1", "blood_test asan 1 1"), ("--seeds 256", "--seeds 128"),
-                     ("    blood_units\n", ""), ("    tools/postgres\n", "    exit 0\n    tools/postgres\n"),
-                     ("    stress_asan\n", "    stress_asan >target/asan.log\n"),
-                     (".picked >= $minimum and ", "")):
-        assert old in script
-        rejected(blood_floor, script.replace(old, new))
+    rejected(blood_floor, 'jq() { command jq "$@" || true; }\n' + fixture)
+    for old, new in (
+        ("set -euo pipefail", "set +e"),
+        ("set -euo pipefail\n", ""),
+        ("    sub\n", "    set +e\n    sub\n"),
+        ("    sub\n", "    return 0\n    sub\n"),
+        ("    sub\n", ""),
+        ("    sub\n", "    sub >target/sub.log\n"),
+        ("    tools/postgres\n", "    exit 0\n    tools/postgres\n"),
+        ("blood_test vm", "if false; then blood_test vm"),
+        ("blood_test vm", "blood_test native"),
+        ("native 15 1", "native 1 1"),
+        ("--tag faults", "-k narrow"),
+        ("--seeds 256", "--seeds 128"),
+        ("--fuzz 10000", "--fuzz 1"),
+        ('"$sanitizer" 13 1', '"$sanitizer" 1 1'),
+        (loop_call, "        sanitizer+=x\n" + loop_call),
+        (loop_call, "        printf -vsanitizer asan\n" + loop_call),
+        (loop_call, '        if [[ "$sanitizer" == tsan ]]; then continue; fi\n' + loop_call),
+        (loop_call, loop_call + "        break\n"),
+        ("stress) stress", "stress) stress || true"),
+        ("    engine) engine_checks", "    en*) true ;;\n    engine) engine_checks"),
+        (".picked >= $minimum and ", ""),
+        (".passed == .picked and", ".passed == .picked or"),
+        ("ran >= $cases)", "ran >= $cases) and true | true"),
+        ("return 1", "return 0"),
+    ):
+        assert old in fixture
+        rejected(blood_floor, fixture.replace(old, new))
 
-    def catalog(floors=(128, 16, 20), cases=8, lane="bytes", label="seeded"):
-        return [(label, {(lane, "native"): floors}, cases)]
+    std_cov = {(m, m): (1, 0, 0) for m in ("vm", "native", "guard", "asan", "tsan", "ubsan")}
+    bytes_cov = std_cov | {("bytes", m): (1, 0, 0) for m in ("bytes", "native")}
+    faults_cov = {k: v for k, v in std_cov.items() if k != ("native", "native")} | {("faults", "native"): (1, 0, 0)}
+    live_cov = {k: v for k, v in std_cov.items() if k != ("vm", "vm")}
+    gen_cov = {("vm", "vm"): (1, 0, 0), ("fuzz", "fuzz"): (1, 0, 10000)}
+    base_cat = [("read.db.v2", bytes_cov, 8)]
+    preserve_blood_catalog(base_cat, [*base_cat, ("extra", std_cov, 1)])
+    preserve_blood_catalog([("unit", live_cov, 1)], [("unit", bytes_cov, 8)])
+    dup_base = [("shared", std_cov, 1), ("shared", live_cov, 1)]
+    preserve_blood_catalog(dup_base, dup_base)
+    preserve_blood_catalog(dup_base, dup_base[::-1])
+    preserve_blood_catalog([("shared", bytes_cov, 1), ("shared", std_cov, 8)],
+                           [("shared", bytes_cov, 8), ("shared", std_cov, 8)])
+    for broken_cat in ([], [("renamed.db.v2", bytes_cov, 8)], [("read.db.v2", std_cov, 8)],
+                       [("read.db.v2", gen_cov, 8)], [("read.db.v2", bytes_cov, 1)]):
+        rejected(preserve_blood_catalog, base_cat, broken_cat)
+    rejected(preserve_blood_catalog, dup_base, dup_base[:1])
+    rejected(preserve_blood_catalog, [("fault_case", faults_cov, 1)], [("fault_case", std_cov, 1)])
+    rejected(preserve_blood_catalog, [("live_case", live_cov, 1)], [("live_case", {("native", "native"): (1, 0, 0)}, 1)])
 
-    base, more = catalog(), catalog((256, 16, 20))
-    preserve_blood_catalog(base + more, more + base)
-    for broken in ([], catalog(label="other"), catalog(lane="faults"), catalog(cases=1),
-                   catalog((8, 16, 20)), catalog((128, 8, 20)), catalog((128, 16, 10))):
-        rejected(preserve_blood_catalog, base, broken)
-    rejected(preserve_blood_catalog, base + base, base)
+    def extra(fl=(128, 16, 20)):
+        return [("seeded", {("extra", "native"): fl}, 8)]
+
+    preserve_blood_catalog(extra(), extra((256, 16, 20)))
+    for smaller in ((8, 16, 20), (128, 8, 20), (128, 16, 10)):
+        rejected(preserve_blood_catalog, extra(), extra(smaller))
+
     ops = ["component\tflow\toperations", "branches\tbranch_oracle_cases\tfork pin"]
+    preserve_operations_tsv(ops, [ops[0], "branches\tbranch_oracle_cases\tdrop fork pin"])
     rejected(preserve_operations_tsv, ops, [ops[0], ops[1].removesuffix(" pin")])
     pre = ["invariant\tsource\twitness\tfault\trequired", "branch_cut\tForkOrder.tla\tw\tf\tr"]
+    preserve_preflight_tsv(pre, [pre[0], "branch_cut\tForkOrder.tla\tw\tf2\tr2"])
     for field in ("w", "ForkOrder.tla", "f"):
         rejected(preserve_preflight_tsv, pre, [pre[0], pre[1].replace("\t" + field, "\t " if field == "f" else "\tx")])
     pg = Path("tools/postgres").read_text()
+    postgres_checks(pg, pg.replace('suite: isolation.py"\n', 'suite: isolation.py"\n# comment\n'))
     rejected(postgres_checks, pg, pg.replace("python3 -I formal/postgres/plans.py\n", ""))
     rejected(postgres_checks, pg, pg.replace("PostgreSQL suite: transfer.py", "missing"))
     lean, records = "lean -DwarningAsError=true KeyOrder.lean", "python3 -I records.py"
@@ -747,11 +801,15 @@ def self_test():
     rejected(corpus, "expected", ["a", "b"], ["a", "c"])
     rejected(corpus, "expected", ["a", "b"], ["a"])
     call = "local\tformal/int4_process.py target/zerolith"
-    rejected(preserve_python_cases_tsv, [], [call])
-    for broken in ([], [call.replace("local", "clients")], [call.replace("zerolith", "other")]):
-        rejected(preserve_python_cases_tsv, [call], broken)
+    other = "focused\tformal/postgres/any_process.py target/zerolith"
+    added = "restore\tformal/s3_restore.py target/branchcheck"
+    preserve_python_cases_tsv([call, other], [other, added, "local\tformal/int4_process.py   target/zerolith"])
     preserve_python_cases_tsv([call], [call.replace("int4", "renamed")],
                               {"formal/int4_process.py": "formal/renamed_process.py"})
+    for old_rows, broken in (([], [call]), ([call, other], [call]),
+                             ([call], [call.replace("local", "clients")]),
+                             ([call], [call.replace("zerolith", "other")])):
+        rejected(preserve_python_cases_tsv, old_rows, broken)
     rc_base = [dict(id="c1", base="a" * 40, head="b" * 40, expect_finding=True,
                     expected_paths=["server.blood"], tags=["cost"], topics=["rescan"], reason="r")]
     rc_added = [*rc_base, dict(rc_base[0], id="c2", expect_finding=False)]
