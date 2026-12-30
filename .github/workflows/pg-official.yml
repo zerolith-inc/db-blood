@@ -27,13 +27,50 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+      - name: Identify the tested tree
+        id: tree
+        run: |
+          tree=$(git rev-parse 'HEAD^{tree}')
+          echo "sha=$tree" >> "$GITHUB_OUTPUT"
+          echo "parents=$(git show -s --format=%P HEAD)" >> "$GITHUB_OUTPUT"
       - name: Match the PR tree and comparison base on main
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         id: source
+        continue-on-error: true
+        shell: nix develop --no-update-lock-file -c bash -euo pipefail {0}
         env:
-          GH_TOKEN: ${{ github.event_name == 'push' && github.token || '' }}
-        run: nix --extra-experimental-features 'nix-command flakes' develop --no-update-lock-file -c python3 -I .github/scripts/pg_reuse.py >> "$GITHUB_OUTPUT"
+          NIX_CONFIG: experimental-features = nix-command flakes
+          GH_TOKEN: ${{ github.token }}
+          TREE: ${{ steps.tree.outputs.sha }}
+          PARENTS: ${{ steps.tree.outputs.parents }}
+        run: |
+          read -r base head extra <<< "$PARENTS"
+          [[ "$base" == "$BASE_REF" && -n "$head" && -z "$extra" ]] || exit 0
+          api() {
+            curl -fsS --max-time 8 -H @- "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/$1" \
+              <<< "Authorization: Bearer $GH_TOKEN"
+          }
+          match=$(api "workflows/pg-official.yml/runs?event=pull_request&head_sha=$head&per_page=1" |
+            jq -r --arg head "$head" --arg repo "$GITHUB_REPOSITORY" '
+              .workflow_runs[0] | select(.event == "pull_request" and .path == ".github/workflows/pg-official.yml"
+                and .head_repository.full_name == $repo and .head_sha == $head
+                and .status == "completed" and .conclusion == "success")
+              | [.id, .run_attempt] | @tsv')
+          [[ -n "$match" ]] || exit 0
+          read -r run attempt <<< "$match"
+          [[ "$run" =~ ^[0-9]+$ && "$attempt" =~ ^[0-9]+$ ]] || exit 0
+          if api "runs/$run/artifacts" | jq -e --arg name "pg-official-$attempt-$base-$TREE" '
+            any(.artifacts[]; .name == $name and .expired == false and (.size_in_bytes | type == "number" and . > 0))' >/dev/null; then
+            echo "run=$run" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Link matching PR evidence
+        if: steps.source.outcome == 'success' && steps.source.outputs.run
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ steps.source.outputs.run }}
+          TREE: ${{ steps.tree.outputs.sha }}
+        run: echo "Reused [PR official suites]($RUN_URL) for tree \`$TREE\` against \`$BASE_REF\`." >> "$GITHUB_STEP_SUMMARY"
       - name: Run full PostgreSQL 18.7 official regression and isolation tracker
-        if: steps.source.outputs.reused != 'true'
+        if: steps.source.outcome != 'success' || steps.source.outputs.run == ''
         id: run
         run: |
           rm -rf target/evidence
@@ -55,7 +92,7 @@ jobs:
         if: "!cancelled() && (steps.run.outcome == 'success' || steps.run.outcome == 'failure')"
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ steps.source.outputs.artifact }}
+          name: pg-official-${{ github.run_attempt }}-${{ env.BASE_REF }}-${{ steps.tree.outputs.sha }}
           path: |
             target/evidence/pg-official.json
             target/evidence/pg-official.md
