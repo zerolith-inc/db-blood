@@ -1051,3 +1051,93 @@ test "grouped SQL commits recover exact-once when A loses reply, B is acknowledg
         }
     }
 }
+
+priv fn decode_wire_frames(raw: [u8]) -> Vec<(u8, Vec<u8>)> fails { std.sys.IoError } {
+    let frames: Vec<(u8, Vec<u8>)> = []
+    let at = 0u64
+    while at < raw.len() {
+        if raw.len() - at < 5 { fail std.sys.io(.UnexpectedEof, "short wire header") }
+        let tag = raw[at]
+        let size = std.bytes.load_u32_be(raw, at + 1).to_u64()
+        if size < 4 || at + 1 + size > raw.len() { fail std.sys.io(.Invalid, "bad wire length") }
+        frames.push((tag, raw[at + 5..at + 1 + size].to_vec()))
+        at += 1 + size
+    }
+    move frames
+}
+
+@tag("native")
+test "flush_deferred_commits preserves completed prefix messages before FATAL 57P01 on credential or branch expiry" {
+    provide {
+        std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed,
+        commit.Silent, parser.PgQuery, executor.Pglz
+    } {
+        std.sys.Fs.make_dir_all("data")?
+        let db = branches.Database.open("data", .Create, .{ bytes: [4; 16] })?
+        let e = transactions.Engine.new(move db)
+        defer transactions.Engine.close(move e)
+
+        let setup = executor.Session.new(0)
+        let _ = setup.query(mut e, 10, "CREATE TABLE t(id bigint PRIMARY KEY)")?
+        setup.disconnect(mut e)?
+
+        let operator = branches.Actor { principal: "admin" }
+        let grant_rec = e.request(10, operator, "g1", .Grant(.{
+            principal: "agent", role: "writer", target: .Branch(0),
+            rights: branches.CONNECT | branches.READ | branches.WRITE,
+        }))?
+        assert grant_rec.outcome == .Granted
+        let issue_rec = e.request(10, operator, "c1", .Issue(.{
+            grant_id: grant_rec.version, ttl: 5, run: .None, verifier: "scram-verifier",
+        }))?
+        let cred_id = issue_rec.version
+        let .Some(login) = e.login(10, cred_id)? else { assert false; return }
+
+        let c = Client {
+            fd: -1, pid: 1, login: pgwire.Handshake.new(.Refuse), session: executor.Session.new(0),
+            input: std.bytes.Bytes.new(), output: std.bytes.Bytes.with_capacity(1024), until: 0,
+        }
+        c.session.restrict(login)
+        c.session.set_defer_commit(true)
+        let held = c.session.query(mut e, 10, "BEGIN; INSERT INTO t VALUES (1); COMMIT; INSERT INTO t VALUES (2)")?
+        c.session.set_defer_commit(false)
+        assert held.results.is_empty()
+        let .Some((_, tx_id)) = c.session.deferred_commit_item() else { assert false; return }
+
+        let clients: Vec<Client> = [move c]
+        flush_deferred_commits(mut clients, [.{ slot: 0, tx_id }], 20, mut e)?
+        assert clients[0].closing
+        let frames = decode_wire_frames(clients[0].output.view_of())?
+        assert command_tags(frames)? == ["BEGIN", "INSERT 0 1", "COMMIT"]
+        assert sqlstate_of(frames) == .Some("57P01")
+        for (tag, _) in frames { assert tag != 'Z' }
+
+        // Also verify branch-TTL expiry during a deferred final write preserves the earlier COMMIT prefix.
+        let fork_rec = e.request(20, operator, "f1", .Fork {
+            branch: 0, at: .Head, name: "ephemeral", ttl: .Some(5),
+        })?
+        let fork_id = fork_rec.version
+        let cb = Client {
+            fd: -1, pid: 2, login: pgwire.Handshake.new(.Refuse), session: executor.Session.new(fork_id),
+            input: std.bytes.Bytes.new(), output: std.bytes.Bytes.with_capacity(1024), until: 0,
+        }
+        cb.session.set_defer_commit(true)
+        let held_b = cb.session.query(mut e, 20, "BEGIN; INSERT INTO t VALUES (10); COMMIT; INSERT INTO t VALUES (11)")?
+        cb.session.set_defer_commit(false)
+        assert held_b.results.is_empty()
+        let .Some((_, b_tx)) = cb.session.deferred_commit_item() else { assert false; return }
+        let b_clients: Vec<Client> = [move cb]
+        flush_deferred_commits(mut b_clients, [.{ slot: 0, tx_id: b_tx }], 30, mut e)?
+        assert b_clients[0].closing
+        let b_frames = decode_wire_frames(b_clients[0].output.view_of())?
+        assert command_tags(b_frames)? == ["BEGIN", "INSERT 0 1", "COMMIT"]
+        assert sqlstate_of(b_frames) == .Some("57P01")
+        for (tag, _) in b_frames { assert tag != 'Z' }
+
+        let check = executor.Session.new(0)
+        let rows_out = check.query(mut e, 30, "SELECT id FROM t ORDER BY id")?
+        let .Rows { rows, .. } = rows_out.results[0] else { assert false; return }
+        assert rows == [[.Some("1")]]
+        check.disconnect(mut e)?
+    }
+}
