@@ -1,0 +1,92 @@
+namespace commit
+
+// The scratch WAL is immutable between appends, but its name and contents
+// are still untrusted. Exercise both same-inode damage and replacement.
+@tag("native")
+test "archive verification rejects damaged copies after repeated grouped appends" {
+    for fault in 0..4 {
+        provide { std.sim.SimDisk, std.sys.SimFs, Silent } {
+            std.sys.Fs.make_dir_all("data")?
+            let journal = test_journal(.Create)?
+            defer Journal.close(move journal)
+            let events: Vec<Vec<u8>> = []
+            for i in 0..256 { events.push([i.to_u8(), 99]) }
+            let _ = journal.append_batch(events)?
+            let cut = journal.pin_archive()?
+            defer { let _ = ArchiveCut.close(move cut) }
+            let path = "${cut.path}/log2-0/wal.v2"
+            let _ = journal.append_batch([[1], [2]])?
+            journal.append([3])?
+            let bytes = std.sys.Fs.read(path)?
+            let at = bytes.len() / 2 - 5
+            bytes[at] ^= 1
+            if fault == 0 {
+                let fd = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+                defer std.sys.Fs.close_quiet(move fd)
+                assert std.sys.Fs.write_at(fd, at, bytes[at..at + 1])? == 1
+            } else if fault == 1 { std.sys.Fs.write(path, bytes)? }
+            else if fault == 2 { std.sys.Fs.write(path, bytes[..bytes.len() - 1].to_vec())? }
+            else { std.sys.Fs.write("${cut.path}/log2-0/unknown", [1])? }
+            assert (try { journal.append([4])?; false } catch { Error.Corrupt => true, _ => ? })
+        }
+    }
+}
+
+@tag("native")
+test "run slots follow rotated origins and reject retired ids" {
+    provide { std.sim.SimDisk, std.sys.SimFs, Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let journal = test_journal(.Create)?
+        defer Journal.close(move journal)
+        let blocks: Vec<Vec<u8>> = []
+        for i in 1..129 { blocks.push(block(i, 9)) }
+        journal.rotate(blocks)?
+        for i in 1..129 {
+            assert journal.run_meta(i)? == .Some((1, blocks[i - 1].len()))
+            assert journal.read_run_range(i, 8, 1)? == [9]
+        }
+        journal.rotate([block(128, 9), block(129, 8)])?
+        assert journal.run_meta(1)?.is_none()
+        assert journal.run_meta(128)? == .Some((1, blocks[127].len()))
+        assert journal.run_meta(129)? == .Some((2, block(129, 8).len()))
+    }
+}
+
+priv layer TraceArchiveReads(move trace: std.sync.Shared<std.sync.Mutex<Vec<str>>>): std.sys.Fs needs { std.sys.Fs } {
+    defer release_trace(move trace)
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex(trace) { mut seen => seen.push("read") }
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+    ..
+}
+
+@tag("native")
+test "archive scan groups 256 frames and cache requires a later filesystem tick" {
+    provide { std.sim.SimDisk, std.sys.SimFs, Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let journal = test_journal(.Create)?
+        defer Journal.close(move journal)
+        let _ = journal.append_batch(Vec.filled(256, [7u8].to_vec()))?
+        let cut = journal.pin_archive()?
+        defer { let _ = ArchiveCut.close(move cut) }
+        let path = "${cut.path}/log2-0/wal.v2"
+        let file = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move file)
+        let stat = std.sys.Fs.stat_fd(file)?
+        assert stat.len < 65536
+        let scope = journal.store.head.snapshot
+        let files = Scratch { clock: stat.changed.ns }
+        let trace: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+        defer release_trace(move trace)
+        provide { TraceArchiveReads(move trace.share()) } {
+            let (first, digest) = verified_copy(mut files, path, file, stat, scope)?
+            assert first == journal.store.head && files.cache.logs.is_empty()
+            files.clock += 1
+            assert verified_copy(mut files, path, file, stat, scope)? == (first, digest)
+            assert files.cache.logs.len() == 1
+            assert verified_copy(mut files, path, file, stat, scope)? == (first, digest)
+        }
+        assert std.sync.Shared.with_mutex(trace) { mut seen => seen.len() } == 2
+    }
+}

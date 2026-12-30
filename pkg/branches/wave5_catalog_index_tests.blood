@@ -1,0 +1,99 @@
+namespace branches
+
+@tag("native")
+test "indexed deadlines retire 128 branches in creation order and survive replay" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        {
+            let db = open_db(.Create)?
+            defer Database.close(move db)
+            for i in 1..129 {
+                let item = db.request(1, .{ principal: "owner" }, "fork-$i",
+                    .Fork { branch: 0, at: .Head, name: "b$i", ttl: .Some(130 - i) })?
+                assert item.version == i
+            }
+            assert !db.overdue(2) && db.overdue(3)
+            assert db.expire(130)? == 128
+            assert !db.overdue(130) && db.expire(130)? == 0
+            assert db.catalog.live.len() == 1 && db.catalog.index.expirations.len() == 0
+            let page = db.cached_activity(128, 128)?
+            assert page.len() == 128
+            for i in 0..128 {
+                assert page[i].operation == .Expire && page[i].target == i + 1
+                assert page[i].version == 129 + i
+            }
+        }
+        std.sim.Disk.crash(0)
+        let db = open_db(.Recover)?
+        defer Database.close(move db)
+        assert db.catalog.version == 256 && db.catalog.live.len() == 1
+        assert db.cached_activity(255, 1)?[0].target == 128
+        assert db.apply(131, .Checkpoint)? == 257
+    }
+}
+
+@tag("native")
+test "credential policy and request indexes survive checkpoint and revocation" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let owner = Actor { principal: "owner" }
+        {
+            let db = open_db(.Create)?
+            defer Database.close(move db)
+            let grant = Grant { principal: "dev", role: "reader", target: .Branch(0), rights: CONNECT | READ }
+            assert db.request(1, owner, "grant", .Grant(grant))?.outcome == .Granted
+            assert db.request(2, owner, "issue", .Issue(.{ grant_id: 1, ttl: 500, run: .None, verifier: "v" }))?.version == 2
+            for i in 0..128 {
+                let w = WorkDecision { kind: "policy", name: "dev", rows: i, status: if i == 127 { 409 } else { 200 } }
+                let _ = db.record_work(3, owner, "p$i", w, [])?
+            }
+            assert db.cached_login(3, 2)?.is_some()
+            assert db.apply(4, .Checkpoint)? == 131
+        }
+        let db = open_db(.Recover)?
+        defer Database.close(move db)
+        assert db.cached_login(4, 2)?.is_some()
+        let .Some((version, policy)) = db.latest_decision("policy", "dev") else { fail Error.Corrupt }
+        assert version == 129 && policy.rows == 126
+        assert db.catalog.index.request_index.len() == 130
+        assert db.catalog.index.credentials.get_cloned(2) == .Some(1)
+        assert db.authority(4, .{ principal: "dev" })?.len() == 1
+        assert db.request(4, owner, "revoke", .RevokeGrant(1))?.outcome == .Revoked
+        assert db.cached_login(4, 2)?.is_none()
+        assert db.authority(4, .{ principal: "dev" })?.is_empty()
+        assert db.request(4, owner, "withdraw", .RevokeCredential(2))?.outcome == .Withdrawn
+        assert db.catalog.index.withdrawn_credentials.contains(2)
+    }
+}
+
+@tag("native")
+test "batch sizing matches the encoded last write per key with attribution and charges" {
+    let write = BatchWrite { branch: 0, actor: .Some(.{ principal: "dev", run: .Some("test") }),
+        charge: .Some(.{ principal: "dev", rows: 2, write_bytes: 99 }),
+        changes: [.{ key: [2], value: .Some([9, 8]) }, .{ key: [1], value: .Some([1]) },
+            .{ key: [2], value: .None }] }
+    assert batch_length(write)? == encode_edit(1, 1, prepare_batch_write(write)?)?.len()
+}
+
+@tag("native")
+test "ancestry worklist discovers both incomparable bases and their retired shared source" {
+    let c = initial()
+    let shared = Position { branch: 1, cut: 1 }
+    let left = Position { branch: 2, cut: 6 }
+    let right = Position { branch: 3, cut: 7 }
+    let joins: Vec<Merge> = [
+        .{ target: 2, version: 6, source: shared }, .{ target: 3, version: 7, source: shared },
+        .{ target: 4, version: 8, source: left }, .{ target: 4, version: 9, source: right },
+        .{ target: 5, version: 10, source: right }, .{ target: 5, version: 11, source: left },
+    ]
+    let a = Position { branch: 4, cut: 9 }
+    let b = Position { branch: 5, cut: 11 }
+    let roots: Vec<Position> = []
+    for _ in 0..128 { roots.push(a); roots.push(b) }
+    let cuts = close_common(c, joins, roots)
+    assert cuts.len() == 5
+    for base in [left, right, shared] {
+        assert (for item in cuts { if item.at == base && item.foreign { break true } } else { false })
+    }
+    assert close_common(c, joins, [a]).len() == 1
+}

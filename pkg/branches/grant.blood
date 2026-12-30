@@ -40,27 +40,24 @@ priv fn check_grant(g: Grant, now: u64) fails { Error } {
 priv fn live_target(c: Catalog, target: GrantTarget, now: u64) -> bool {
     match target {
         .Branch(id) => {
-            let .Ok(i) = try find_root(c.live, id) else { return false }
+            let .Ok(i) = try live_root(c, id) else { return false }
             !expired(c.live[i], now)
         },
-        .Snapshot(id) => (try find_root(c.pins, id)) is .Ok(_),
+        .Snapshot(id) => (try pin_root(c, id)) is .Ok(_),
     }
 }
 
 // Consult the latest authority state even for a historical read. A retry
 // may retrieve the grant's original receipt but never reinstalls the grant.
-priv fn issued(receipts: Vec<Receipt>, id: u64) -> Option<Grant> {
-    let i = receipt_index(receipts, id)?
-    let .Grant(g) = receipts[i].action else { return .None }
-    if receipts[i].outcome != .Granted { return .None }
+priv fn issued(c: Catalog, id: u64) -> Option<Grant> {
+    let i = c.index.issued_grants.get_cloned(id)?
+    let .Grant(g) = c.receipts[i].action else { return .None }
+    if c.receipts[i].outcome != .Granted { return .None }
     .Some(g.clone())
 }
 
-priv fn revoked(receipts: Vec<Receipt>, id: u64) -> bool {
-    for r in receipts {
-        if r.outcome == .Revoked && r.action == .RevokeGrant(id) { return true }
-    }
-    false
+priv fn revoked(c: Catalog, id: u64) -> bool {
+    c.index.revoked_grants.contains(id)
 }
 
 pub fn Database.permits(mut db: Database, now: u64, database: types.DatabaseId,
@@ -68,11 +65,11 @@ pub fn Database.permits(mut db: Database, now: u64, database: types.DatabaseId,
     -> bool needs { std.sys.Fs, commit.Events } fails { Error } {
     if db.database != database { return false }
     db.observe(now)?
-    let .Some(g) = issued(db.catalog.receipts, grant_id) else { return false }
+    let .Some(g) = issued(db.catalog, grant_id) else { return false }
     let at = std.num.max(now, db.observed)
     g.principal == actor.principal && g.role == role && (g.run.is_none() || g.run == actor.run) &&
         g.target == target && rights != 0 && (rights & g.rights) == rights && !due(g.expires_at, at) &&
-        !revoked(db.catalog.receipts, grant_id) && live_target(db.catalog, target, at)
+        !revoked(db.catalog, grant_id) && live_target(db.catalog, target, at)
 }
 
 // Management combines targets, never rights from separate grants. A grant on
@@ -85,10 +82,12 @@ pub fn Database.authority(mut db: Database, now: u64, actor: Actor) -> Vec<Autho
     db.observe(now)?
     let at = std.num.max(now, db.observed)
     let held: Vec<Authority> = []
-    for r in db.catalog.receipts {
+    let .Some(grants) = db.catalog.index.target_grants.get_view(actor.principal) else { return held }
+    for i in grants {
+        let r = db.catalog.receipts[i]
         let .Grant(g) = r.action else { continue }
         if r.outcome != .Granted || g.principal != actor.principal || (g.run.is_some() && g.run != actor.run) ||
-            due(g.expires_at, at) || revoked(db.catalog.receipts, r.version) { continue }
+            due(g.expires_at, at) || revoked(db.catalog, r.version) { continue }
         held.push(.{ target: g.target, rights: g.rights, live: live_target(db.catalog, g.target, at) })
     }
     held
@@ -103,18 +102,15 @@ pub struct Login {
     id: u64, actor: Actor, role: str, target: GrantTarget, rights: u64, verifier: str,
 }
 
-priv fn credential(receipts: Vec<Receipt>, id: u64) -> Option<(Issue, u64, GrantTarget)> {
-    let i = receipt_index(receipts, id)?
-    let .Issue(req) = receipts[i].action else { return .None }
-    let .Issued { expires_at, target, .. } = receipts[i].outcome else { return .None }
+priv fn credential(c: Catalog, id: u64) -> Option<(Issue, u64, GrantTarget)> {
+    let i = c.index.credentials.get_cloned(id)?
+    let .Issue(req) = c.receipts[i].action else { return .None }
+    let .Issued { expires_at, target, .. } = c.receipts[i].outcome else { return .None }
     .Some((req.clone(), expires_at, target))
 }
 
-priv fn withdrawn(receipts: Vec<Receipt>, id: u64) -> bool {
-    for r in receipts {
-        if r.outcome == .Withdrawn && r.action == .RevokeCredential(id) { return true }
-    }
-    false
+priv fn withdrawn(c: Catalog, id: u64) -> bool {
+    c.index.withdrawn_credentials.contains(id)
 }
 
 priv fn sql_rights(g: Grant) -> u64 {
@@ -135,8 +131,8 @@ pub fn Issue.validate(req: Issue, now: u64) fails { Error } {
 
 // A rejected authority cannot reserve the request key or install a verifier.
 priv fn issue_decision(c: Catalog, req: Issue, now: u64) -> Outcome fails { Error } {
-    let .Some(g) = issued(c.receipts, req.grant_id) else { fail .Invalid }
-    if revoked(c.receipts, req.grant_id) || due(g.expires_at, now) ||
+    let .Some(g) = issued(c, req.grant_id) else { fail .Invalid }
+    if revoked(c, req.grant_id) || due(g.expires_at, now) ||
         (g.run.is_some() && req.run.is_some() && g.run != req.run) || !live_target(c, g.target, now) { fail .Invalid }
     let .Some(expires_at) = deadline(now, .Some(req.ttl))? else { fail .Invalid }
     if g.expires_at is .Some(end) { expires_at = std.num.min(expires_at, end) }
@@ -144,12 +140,12 @@ priv fn issue_decision(c: Catalog, req: Issue, now: u64) -> Outcome fails { Erro
     let cut = match g.target {
         .Branch(id) => {
             if (rights & CONNECT) == 0 { fail .Invalid }
-            if c.live[find_root(c.live, id)?].expires_at is .Some(end) { expires_at = std.num.min(expires_at, end) }
+            if c.live[live_root(c, id)?].expires_at is .Some(end) { expires_at = std.num.min(expires_at, end) }
             0
         },
         .Snapshot(id) => {
             if (rights & READ) == 0 { fail .Invalid }
-            c.pins[find_root(c.pins, id)?].cut
+            c.pins[pin_root(c, id)?].cut
         },
     }
     .Issued { expires_at, target: g.target, cut }
@@ -157,11 +153,11 @@ priv fn issue_decision(c: Catalog, req: Issue, now: u64) -> Outcome fails { Erro
 
 pub fn Database.cached_login(db: Database, now: u64, id: u64) -> Option<Login> fails { Error } {
     ready(db)?
-    let .Some((req, until, target)) = credential(db.catalog.receipts, id) else { return .None }
+    let .Some((req, until, target)) = credential(db.catalog, id) else { return .None }
     let at = std.num.max(now, db.observed)
-    if at >= until || withdrawn(db.catalog.receipts, id) || revoked(db.catalog.receipts, req.grant_id) ||
+    if at >= until || withdrawn(db.catalog, id) || revoked(db.catalog, req.grant_id) ||
         !live_target(db.catalog, target, at) { return .None }
-    let .Some(g) = issued(db.catalog.receipts, req.grant_id) else { fail .Corrupt }
+    let .Some(g) = issued(db.catalog, req.grant_id) else { fail .Corrupt }
     let run = if req.run.is_some() { req.run.clone() } else { g.run.clone() }
     .Some(.{ id, actor: .{ principal: g.principal.clone(), run }, role: g.role.clone(),
         target, rights: sql_rights(g), verifier: req.verifier.clone() })
