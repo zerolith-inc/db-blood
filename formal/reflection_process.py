@@ -9,7 +9,7 @@ import sqlalchemy as sa
 from psycopg import pq
 
 from harness import local, orm
-from harness.sql import check, local_dsn, query
+from harness.sql import check, expect_raises, local_dsn, query
 
 SOURCE = orm.SOURCE / "sqlalchemy.jsonl"
 SQL = json.loads(SOURCE.read_text().splitlines()[13])["sql"].removeprefix("execute <unnamed>: ")
@@ -101,12 +101,7 @@ def main(executable=None):
             native(port, True)
             with psycopg.connect(local_dsn(local.HOST, port), autocommit=True) as conn:
                 observe(conn)
-                try:
-                    check("wrong key", [BOOK], bound(conn.pgconn, b"other"))
-                except AssertionError:
-                    pass
-                else:
-                    raise AssertionError("missed wrong table")
+                expect_raises(AssertionError, check, "wrong key", [BOOK], bound(conn.pgconn, b"other"))
         print("PostgreSQL 18.7 matched SQLAlchemy FK reflection and rejected the mutation.", flush=True)
         if executable:
             with local.running(executable, root / "db", port) as (_, conn):

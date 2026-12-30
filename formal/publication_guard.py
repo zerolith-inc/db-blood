@@ -8,8 +8,10 @@ import subprocess
 import sys
 import tempfile
 
+from harness.process import compare, invoke, paused, rclone_s3
+
 s3 = runpy.run_path(str(Path(__file__).with_name("s3_restore.py")))
-fixture, compare, WAL, HEAD = (s3[k] for k in ("fixture", "compare", "WAL", "HEAD"))
+fixture, WAL, HEAD = (s3[k] for k in ("fixture", "WAL", "HEAD"))
 
 
 def check(root, port=None):
@@ -28,16 +30,12 @@ def check(root, port=None):
                 str(endpoint or objects), expected]
 
     def publish(position, expected="-"):
-        out = subprocess.check_output(command(source, "publish", expected), timeout=10, text=True)
-        record = selector.read_bytes()
-        compare("publication", out, f"published {position} {record[-32:].hex()}\n")
-        return record
+        return s3["publish_record"](command(source, "publish", expected), selector, position)
 
     def cold(position):
         target = root / "restore"
         target.mkdir(mode=0o700)
-        out = subprocess.check_output(command(target, "cold"), timeout=10, text=True)
-        compare("cold restore", out, f"restored {position}\n")
+        s3["cold_restore"](command(target, "cold"), position)
         db = target / "db.v2"
         if position == 11:
             fixture["restored"](db, 11)
@@ -63,12 +61,12 @@ def check(root, port=None):
 
     if not port:
         reject_legacy(False)
-        with s3["paused"](command(source, "publish", pause="replay"), resume=True):
+        with paused(command(source, "publish", pause="replay"), resume=True):
             selector.write_bytes(b"ZAP1")
         compare("unexpected selector", selector.read_bytes(), b"ZAP1")
         compare("no initial receipt", receipt.exists(), False)
         selector.unlink()
-        with s3["paused"](command(source, "publish", pause="archive_prepared"), resume=True):
+        with paused(command(source, "publish", pause="archive_prepared"), resume=True):
             prepared = receipt.read_bytes()
             selector.write_bytes(b"")
         compare("empty selector is present", selector.read_bytes(), b"")
@@ -78,7 +76,7 @@ def check(root, port=None):
     old = prior[-32:].hex()
     if port:
         key = "database-v2/" + "02" * 16 + "/v2-" + prior[108:140].hex()
-        with s3["paused"](command(source, "retry-live", old, "authorized"), resume=True):
+        with paused(command(source, "retry-live", old, "authorized"), resume=True):
             s3["request"](port, key, "DELETE", status=204)
         compare("retry selector", selector.read_bytes(), prior)
         s3["request"](port, key, status=404)
@@ -86,7 +84,7 @@ def check(root, port=None):
     else:
         reject_legacy(True)
     cold(11)
-    fixture["invoke"](source, "release", fixture["cases"]["release"])
+    invoke(source, "release", fixture["cases"]["release"])
     fixture["at13"](source, "edit")
     data = (source / WAL).read_bytes()
     candidate = objects / ("v2-" + sha256(data).hexdigest())
@@ -130,10 +128,10 @@ def check(root, port=None):
     if port:
         # Reopen the writer and pin an identical copy before the old
         # worker can finish. Both the old worker and selector are genuine.
-        with s3["paused"](command(source, "closed-live", old, "authorized"), resume=True):
+        with paused(command(source, "closed-live", old, "authorized"), resume=True):
             compare("replacement pin", (source / ".archive-v2" / WAL).read_bytes(), data)
     else:
-        with s3["paused"](command(source, "publish", old, "archive_prepared"), resume=True):
+        with paused(command(source, "publish", old, "archive_prepared"), resume=True):
             prepared = receipt.read_bytes()
             body = b"ZAP1" + bytes([1]) * 16 + prior[4:-32]
             replacement = body + sha256(body).digest()
@@ -142,7 +140,7 @@ def check(root, port=None):
         compare("durable preparation", receipt.read_bytes(), prepared)
         selector.write_bytes(prior)
         moved = root / "moved"
-        with s3["paused"](command(source, "publish", old, "archive_prepared"), resume=True):
+        with paused(command(source, "publish", old, "archive_prepared"), resume=True):
             objects.rename(moved)
             objects.mkdir(mode=0o700)
         objects.rmdir()
@@ -159,7 +157,7 @@ def check(root, port=None):
             candidate.unlink()
 
     for fault in ("missing", "corrupt"):
-        with s3["paused"](command(source, "publish", old, "archive_prepared"), resume=True):
+        with paused(command(source, "publish", old, "archive_prepared"), resume=True):
             compare("uploaded WAL", candidate.read_bytes(), data)
             prepared = receipt.read_bytes()
             remove_candidate()
@@ -184,5 +182,5 @@ if __name__ == "__main__":
         check(Path(directory) / "local")
         remote = Path(directory) / "remote"
         (remote / "store/zdb").mkdir(parents=True)
-        with s3["server"](remote, writable=True) as (port, _):
+        with rclone_s3(remote, writable=True) as (port, _):
             check(remote, port)

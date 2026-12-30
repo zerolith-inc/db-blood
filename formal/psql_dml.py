@@ -1,6 +1,4 @@
 """Frozen PostgreSQL 18.7 observations for the DML used by the psql workflow."""
-import os
-import socket
 from functools import partial
 
 from psycopg import pq
@@ -22,14 +20,8 @@ def delete_portal(conn, simple):
     describe = wire.describe(b"P", "p")
     execute = wire.execute("p")
     simple("BEGIN", {"tag": "BEGIN"}, "INTRANS")
-    with socket.socket(fileno=os.dup(conn.socket)) as sock, sock.makefile("rb") as reader:
-        sock.settimeout(5)
-
-        def sync(request, *expected):
-            sock.sendall(request + wire.message(b"S"))
-            for frame in (*expected, (b"Z", b"T")):
-                check(request, wire.receive(reader), frame)
-
+    with wire.WireSession.borrowed(conn) as session:
+        sync = partial(session.sync, status=b"T")
         sql = "DELETE FROM victim WHERE k=1 RETURNING *"
         sync(wire.parse("q", sql) + wire.bind("p", "q") + describe,
              wire.PARSED, wire.BOUND, fields)

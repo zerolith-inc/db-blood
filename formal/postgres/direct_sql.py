@@ -10,7 +10,7 @@ import psycopg
 from psycopg.sql import SQL, Identifier
 
 from harness.reference import digest, reference_dsn
-from harness.sql import checked_paths, observe
+from harness.sql import check as compare, checked_paths, expect_raises, observe
 
 HERE = Path(__file__).resolve().parent
 CORPUS = HERE / "direct_sql.jsonl"
@@ -44,8 +44,7 @@ def check(case, actual, stage):
     expected = {key: case[key] for key in ("sql", "results", "state")}
     if "index" in case:
         expected["Seq Scan"] = expected["Index Scan"] = case["results"]
-    if actual != expected:
-        raise AssertionError((stage, expected, actual))
+    compare(stage, expected, actual)
 
 
 def controls(conns, cases):
@@ -62,26 +61,18 @@ def controls(conns, cases):
 
     def reject(case, actual, stage):
         nonlocal detected
-        try:
-            check(case, actual, stage)
-        except AssertionError as exc:
-            if exc.args[0][0] != stage:
-                raise
-            detected += 1
-        else:
-            raise AssertionError(f"missed {stage}")
+        exc = expect_raises(AssertionError, check, case, actual, stage)
+        if exc.args[0][0] != stage:
+            raise exc
+        detected += 1
 
     # A matching number of statements and scans cannot prove that the
     # transaction was actually rolled back.
     changed = cases.copy()
     at = next(i for i, c in enumerate(cases) if c["sql"] == "ROLLBACK")
     changed[at] = dict(branch="trial", **observe(trial.pgconn, "SELECT 1"))
-    try:
-        check_schedule(changed)
-    except ValueError:
-        detected += 1
-    else:
-        raise AssertionError("missed replacement of ROLLBACK")
+    expect_raises(ValueError, check_schedule, changed)
+    detected += 1
 
     reject(parent, read(trial, parent), "aliased branches")
     main = conns["main"]

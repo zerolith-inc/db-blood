@@ -28,7 +28,7 @@ class Extended(unittest.TestCase):
         self.assertEqual(result.status, Status.TUPLES_OK)
         return [int(result.get_value(i, 0)) for i in range(result.ntuples)]
 
-    def cycle(self, *statements):
+    def cycle(self, *statements, sync_error=None):
         """One Sync for the whole list. libpq marks skipped requests PIPELINE_ABORTED."""
         c = self.c
         c.enter_pipeline_mode()
@@ -42,6 +42,9 @@ class Extended(unittest.TestCase):
             self.assertNotEqual(result.status, Status.PIPELINE_SYNC, sql)
             results.append(result)
             self.assertIsNone(c.get_result(), sql)
+        if sync_error:
+            self.check_error(c.get_result(), sync_error)
+            self.assertIsNone(c.get_result())
         self.assertEqual(c.get_result().status, Status.PIPELINE_SYNC)
         c.exit_pipeline_mode()
         return results
@@ -79,15 +82,8 @@ class Extended(unittest.TestCase):
     def test_implicit_deferred_failure(self):
         self.command(b"CREATE TEMP TABLE takes(k int REFERENCES events DEFERRABLE INITIALLY DEFERRED)")
         # Failure is raised at Sync after successful Execute, not by the insert.
-        self.c.enter_pipeline_mode()
-        self.c.send_query_params(b"INSERT INTO takes VALUES(42)", None)
-        self.c.pipeline_sync()
-        self.assertEqual(self.c.get_result().command_status, b"INSERT 0 1")
-        self.assertIsNone(self.c.get_result())
-        self.check_error(self.c.get_result(), b"23503")
-        self.assertIsNone(self.c.get_result())
-        self.assertEqual(self.c.get_result().status, Status.PIPELINE_SYNC)
-        self.c.exit_pipeline_mode()
+        inserted, = self.cycle(b"INSERT INTO takes VALUES(42)", sync_error=b"23503")
+        self.assertEqual(inserted.command_status, b"INSERT 0 1")
         self.assertEqual(self.c.transaction_status, Tx.IDLE)
         self.assertEqual(self.c.exec_(b"SELECT count(*) FROM takes").get_value(0, 0), b"0")
 

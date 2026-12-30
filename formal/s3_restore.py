@@ -1,7 +1,6 @@
 """Publish and restore a verified journal from a disposable path-style S3 endpoint."""
 import hashlib
 import json
-import os
 import re
 import runpy
 import select
@@ -9,41 +8,37 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import time
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from threading import Event, Thread
 from urllib.parse import parse_qs, urlsplit
 
-from harness.process import compare, paused
+from harness.process import compare, interrupt, invoke, paused, rclone_s3
+from harness.sql import expect_raises
 
 fixture = runpy.run_path(str(Path(__file__).with_name("archive_restore.py")))
 HEAD, WAL = fixture["HEAD"], fixture["WAL"]
+server = rclone_s3
 
 
-@contextmanager
-def server(root, writable=False):
-    log = root / "server.log"
-    with log.open("wb") as out, subprocess.Popen(
-        ["rclone", "serve", "s3", root / "store", "--config", "/dev/null",
-         "--addr", "127.0.0.1:0", *(() if writable else ("--read-only",)), "-vv"],
-        env={"PATH": os.environ["PATH"], "HOME": str(root)},
-        stdout=out, stderr=subprocess.STDOUT,
-    ) as child:
-        try:
-            deadline = time.monotonic() + 10
-            while child.poll() is None and time.monotonic() < deadline:
-                match = re.search(r"Starting s3 server on \[http://127\.0\.0\.1:(\d+)/\]", log.read_text())
-                if match:
-                    yield int(match[1]), log
-                    return
-                time.sleep(0.02)
-            raise AssertionError(log.read_text())
-        finally:
-            child.terminate()
-            child.wait(timeout=10)
+def cold_restore(command, position, label="cold restore"):
+    compare(label, subprocess.check_output(command, text=True, timeout=10), f"restored {position}\n")
+
+
+def publish_record(command, selector, position):
+    output = subprocess.check_output(command, text=True, timeout=10)
+    record = selector.read_bytes()
+    compare("publication", output, f"published {position} {record[-32:].hex()}\n")
+    return record
+
+
+def writer_fixture(root):
+    files, points = fixture["archive"](root / "fixture")
+    source = root / "writer"
+    fixture["stage"](source, files, points[11])
+    return source, files, points
 
 
 def gets(log):
@@ -65,12 +60,8 @@ def verify_fixture(port, log, objects, missing):
             compare(key, body, expected)
     observed = gets(log)[start:]
     check_reads(observed, objects)
-    try:
-        check_reads(observed[:-1], objects)
-    except AssertionError as error:
-        compare("missing GET", error.args[0][0], "S3 GETs")
-    else:
-        raise AssertionError("accepted missing GET")
+    error = expect_raises(AssertionError, check_reads, observed[:-1], objects)
+    compare("missing GET", error.args[0][0], "S3 GETs")
 
 
 def scenario(root):
@@ -155,9 +146,8 @@ def scenario(root):
     with server(root) as (port, log):
         verify_fixture(port, log, objects | {missing: None}, missing)
         restore("first")
-        restore("404", {run: missing})
-        restore("short", {wal: short})
-        restore("excess", {run: excess})
+        for label, original, replacement in (("404", run, missing), ("short", wal, short), ("excess", run, excess)):
+            restore(label, {original: replacement})
         for fault in ("ignored", "shifted", "extent", "changed"):
             restore(fault, fault=fault)
         restore("retry")
@@ -169,15 +159,12 @@ def scenario(root):
 
 
 def request(port, key, method="GET", data=None, headers=None, status=200):
-    conn = HTTPConnection("127.0.0.1", port, timeout=5)
-    try:
+    with closing(HTTPConnection("127.0.0.1", port, timeout=5)) as conn:
         conn.request(method, "/zdb/" + key, data, headers or {})
         response = conn.getresponse()
         body = response.read()
         compare((method, key), response.status, status)
         return body, response.getheader("ETag")
-    finally:
-        conn.close()
 
 
 def conditions(port):
@@ -194,10 +181,7 @@ def conditions(port):
 def live_model(root):
     shutil.copy(Path(__file__).with_name("LiveArchive.tla"), root)
     for fault in ("none", "follow", "forget"):
-        (root / "LiveArchive.cfg").write_text(
-            f'INIT Init\nNEXT Next\nINVARIANT Boundary Cases\nCONSTANT Fault = "{fault}"\n')
-        run = subprocess.run(["tlc", "-workers", "1", "LiveArchive"], cwd=root,
-                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60)
+        run = fixture["tlc"](root, "LiveArchive", "Boundary", f'Fault = "{fault}"')
         if fault == "none":
             if run.returncode or "Model checking completed. No error has been found." not in run.stdout:
                 raise AssertionError(run.stdout)
@@ -283,17 +267,18 @@ def forwarding(port, respond, *, reject_put=None, alter_list=None, list_page=Non
             worker.join()
 
 
+def publications(root, files, points):
+    refs = {pos: fixture["publication"](root / str(pos), files, point) for pos, point in points.items()}
+    receipts = {pos: fixture["restore_lineage"](refs[pos], pos, point[1]) for pos, point in points.items()}
+    return refs, receipts
+
+
 def live(root, lose, fork=False):
     (root / "store/zdb").mkdir(parents=True)
-    files, points = fixture["archive"](root / "fixture")
-    source = root / "writer"
-    fixture["stage"](source, files, points[11])
+    source, files, points = writer_fixture(root)
     prefix = "database-v2/" + "02" * 16 + "/"
     key = prefix + "selected-v2"
-    receipts = {}
-    for position, point in points.items():
-        refs = fixture["publication"](root / str(position), files, point)
-        receipts[position] = fixture["restore_lineage"](refs, position, point[1])
+    _, receipts = publications(root, files, points)
     old, pinned = (receipts[pos][-64:-32].hex() for pos in (11, 12))
 
     def command(db, action, token="-", endpoint=None):
@@ -305,8 +290,7 @@ def live(root, lose, fork=False):
         token = selected[-32:].hex()
         target = root / label
         target.mkdir(mode=0o700)
-        output = subprocess.check_output(command(target, "cold"), text=True, timeout=10)
-        compare(label, output, f"restored {position}\n")
+        cold_restore(command(target, "cold"), position, label)
         db = target / "db.v2"
         if position in points:
             head, end = points[position]
@@ -321,7 +305,7 @@ def live(root, lose, fork=False):
                             ["view 15 15 32= ff=0d"])
                 compare("live row", [s for s in lines.splitlines() if s.startswith("view 9 ")],
                         ["view 9 13 32= ff=0d"])
-            fixture["invoke"](db, "release")
+            invoke(db, "release")
         return token
 
     with server(root, writable=True) as (port, _):
@@ -347,7 +331,7 @@ def live(root, lose, fork=False):
                     if fork:
                         step(b"fork 15\n")
                     compare("collected", (source / "log2-1").exists(), False)
-                    fixture["invoke"](source, "inspect")
+                    invoke(source, "inspect")
                     compare("during PUT", cold("before", 11), old)
                     resume.set()
                     output, _ = child.communicate(timeout=10)
@@ -371,9 +355,7 @@ def live(root, lose, fork=False):
 
 def redirect(root):
     root.mkdir()
-    files, points = fixture["archive"](root / "fixture")
-    source = root / "writer"
-    fixture["stage"](source, files, points[11])
+    source, files, points = writer_fixture(root)
     other = root / "other"
     for bucket in (root / "store/zdb", root / "store/other", other / "store/zdb"):
         bucket.mkdir(parents=True)
@@ -385,9 +367,7 @@ def redirect(root):
         compare("original destination", (result.returncode, result.stdout.startswith("published 11 ")), (0, True))
         shutil.rmtree(source)
         source.mkdir(mode=0o700)
-        output = subprocess.check_output([sys.argv[1], source, "cold", "-", str(port), "-"],
-                                         text=True, timeout=10)
-        compare("original restore", output, "restored 11\n")
+        cold_restore([sys.argv[1], source, "cold", "-", str(port), "-"], 11, "original restore")
         fixture["restored"](source / "db.v2", 11)
     print("Live S3: rejected bucket and endpoint changes, restored 11 from the original destination.")
 
@@ -408,16 +388,12 @@ def quiescent_retry(root, port=None):
         return [sys.argv[1], db, action if port else action + "-local", stop, str(port or objects), token]
 
     def publish_at(position, expected="-"):
-        out = subprocess.check_output(command(source, expected), text=True, timeout=10)
-        token = (objects / "selected-v2").read_bytes()[-32:].hex()
-        compare("publication", out, f"published {position} {token}\n")
-        return token
+        return publish_record(command(source, expected), objects / "selected-v2", position)[-32:].hex()
 
     def cold(position):
         target = root / str(position)
         target.mkdir(mode=0o700)
-        out = subprocess.check_output(command(target, action="cold"), text=True, timeout=10)
-        compare("cold restore", out, f"restored {position}\n")
+        cold_restore(command(target, action="cold"), position)
         fixture["restored"](target / "db.v2", position)
 
     def reject_invalid_source():
@@ -436,17 +412,17 @@ def quiescent_retry(root, port=None):
         unexpected.mkdir()
         (unexpected / "user").write_bytes(b"keep")
         reject_invalid_source()
-        fixture["invoke"](source, "inspect")
+        invoke(source, "inspect")
         compare("preserve unexpected directory", (unexpected / "user").read_bytes(), b"keep")
         shutil.rmtree(unexpected)
     for name in (".verify-1", ".archive-v2"):
         unexpected = source / name
         unexpected.write_bytes(b"keep")
         reject_invalid_source()
-        fixture["invoke"](source, "inspect")
+        invoke(source, "inspect")
         compare("preserve unexpected file", unexpected.read_bytes(), b"keep")
         unexpected.unlink()
-    fixture["invoke"](source, "release", fixture["cases"]["release"])
+    invoke(source, "release", fixture["cases"]["release"])
     before = fixture["contents"](source)
     # Stop after all uploads to separate immutable objects from replay scratch.
     with paused(command(source, old, "uploaded")):
@@ -454,7 +430,7 @@ def quiescent_retry(root, port=None):
     for stop in ("replay", "recovery_synced"):
         with paused(command(source, old, stop)):
             fixture["refused"](command(source, old))
-            fixture["invoke"](source, "inspect")
+            invoke(source, "inspect")
         copies = sum(p.read_bytes() == before[WAL] for folder in (source, objects)
                      for p in folder.rglob(WAL.name)) - 1
         compare(("scratch copies", stop), copies, 1)
@@ -488,7 +464,7 @@ def interrupted_carry(root, case):
     db, objects = root / "db", root / "objects"
     db.mkdir(mode=0o700, parents=True)
     objects.mkdir(mode=0o700)
-    invoke, cases = fixture["invoke"], fixture["cases"]
+    cases = fixture["cases"]
     invoke(db, "init", cases["init"])
 
     def publish(token="-", stop="-"):
@@ -518,7 +494,7 @@ def interrupted_carry(root, case):
     subprocess.check_call(publish(), stdout=subprocess.DEVNULL, timeout=10)
     token = selector.read_bytes()[-32:].hex()
     if case in ("retired", "partial", "republish", "foreign-temp", "valid-temp"):
-        fixture["interrupt"](db, "collect", "switched")
+        interrupt(db, "collect", "switched")
         previous = db / "log2-0"
         if case in ("foreign-temp", "valid-temp"):
             # The switch already synced removal of every temporary receipt.
@@ -542,7 +518,7 @@ def interrupted_carry(root, case):
     other = root / "other"
     shutil.copytree(db, other)
     invoke(db, "fork", cases["fork"])
-    fixture["interrupt"](db, "collect", "sealed")
+    interrupt(db, "collect", "sealed")
     if case == "retry":
         output = subprocess.check_output(publish(token), text=True, timeout=10)
         compare("published after stop", output, f"published 2 {selector.read_bytes()[-32:].hex()}\n")
@@ -707,14 +683,10 @@ def listing_boundary(root, limit=65536):
     prefix = "database-v2/" + "02" * 16 + "/"
     objects = root / "store/zdb" / prefix
     (root / "store/zdb").mkdir(parents=True)
-    files, points = fixture["archive"](root / "fixture")
-    source = root / "writer"
-    fixture["stage"](source, files, points[11])
+    source, files, points = writer_fixture(root)
     with server(root, writable=True) as (port, _):
-        output = subprocess.check_output([sys.argv[1], source, "publish", "-", str(port), "-"],
-                                         text=True, timeout=10)
-        selection = (objects / "selected-v2").read_bytes()
-        compare("first selection", output, f"published 11 {selection[-32:].hex()}\n")
+        command = [sys.argv[1], source, "publish", "-", str(port), "-"]
+        selection = publish_record(command, objects / "selected-v2", 11)
         # Supply sorted, one-key pages of unselected V2 objects before the
         # real keys. All object reads and writes still go through rclone.
         padding = limit - len(list(objects.iterdir()))
@@ -769,8 +741,7 @@ def publish(root):
 
     prefix = "database-v2/" + "02" * 16 + "/"
     key = prefix + "selected-v2"
-    refs = {pos: fixture["publication"](root / str(pos), files, point) for pos, point in points.items()}
-    receipts = {pos: fixture["restore_lineage"](refs[pos], pos, point[1]) for pos, point in points.items()}
+    refs, receipts = publications(root, files, points)
     old, new = (receipts[pos][-64:-32].hex() for pos in (11, 12))
     wal = prefix + "v2-" + refs[12][2][1]
     for pos in points:
@@ -792,8 +763,7 @@ def publish(root):
         target = root / label
         target.mkdir(mode=0o700)
         start = len(gets(log))
-        output = subprocess.check_output(command(target, action="cold"), text=True, timeout=10)
-        compare(label, output, f"restored {position}\n")
+        cold_restore(command(target, action="cold"), position, label)
         check_reads(gets(log)[start:], [prefix + "selected", key, *(prefix + "v2-" + digest for _, digest in refs[position])])
         head, end = points[position]
         compare("cold bytes", fixture["contents"](target / "db.v2"),
@@ -846,7 +816,7 @@ def checkpoint_race(root, last):
     a.mkdir(mode=0o700)
     key = "database-v2/" + "02" * 16 + "/selected-v2"
     for action in ("init", "seed", "fork"):
-        fixture["invoke"](a, action, fixture["cases"][action])
+        invoke(a, action, fixture["cases"][action])
 
     def command(db, token="-", stop="-"):
         return [sys.argv[1], db, "publish", stop, str(port), token]
@@ -859,12 +829,12 @@ def checkpoint_race(root, last):
 
     with server(root, writable=True) as (port, log):
         old = publish_at(a, "-", 2)
-        fixture["invoke"](a, "parent", fixture["cases"]["parent"])
+        invoke(a, "parent", fixture["cases"]["parent"])
         with paused(command(a, old, "archive_prepared")):
             pass
         shutil.copytree(a, b)
         for position in range(4, last + 1):
-            fixture["invoke"](a, "collect", fixture["cases"]["parent"])
+            invoke(a, "collect", fixture["cases"]["parent"])
             compare("collected", (a / f"log2-{position - 4}").exists(), False)
             with paused(command(a, old, "archive_prepared"), resume=position == last):
                 compare("prior selection", request(port, key)[0][-32:].hex(), old)
@@ -900,10 +870,8 @@ def checkpoint_race(root, last):
         shutil.rmtree(a)
         target = root / "cold"
         target.mkdir(mode=0o700)
-        out = subprocess.check_output([sys.argv[1], target, "cold", "-", str(port), "-"],
-                                      text=True, timeout=10)
-        compare("checkpoint restore", out, f"restored {last}\n")
-        fixture["invoke"](target / "db.v2", "inspect", fixture["cases"]["parent"])
+        cold_restore([sys.argv[1], target, "cold", "-", str(port), "-"], last, "checkpoint restore")
+        invoke(target / "db.v2", "inspect", fixture["cases"]["parent"])
     print(f"S3 checkpoint: stale CAS, verified retry and cold restore at {last}.")
 
 
@@ -915,9 +883,8 @@ if __name__ == "__main__":
         scenario(Path(tmp))
         live_model(Path(tmp))
         redirect(Path(tmp) / "redirect")
-        live(Path(tmp) / "live", False)
-        live(Path(tmp) / "lost", True)
-        live(Path(tmp) / "fork-live", False, fork=True)
+        for name, lose, fork in (("live", False, False), ("lost", True, False), ("fork-live", False, True)):
+            live(Path(tmp) / name, lose, fork=fork)
         quiescent_retry(Path(tmp) / "retry")
         remote = Path(tmp) / "retry-s3"
         (remote / "store/zdb").mkdir(parents=True)

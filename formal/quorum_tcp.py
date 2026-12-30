@@ -12,7 +12,6 @@ import sys
 import tempfile
 import time
 from base64 import b64decode
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from hashlib import sha256
 from pathlib import Path
@@ -20,7 +19,8 @@ from pathlib import Path
 import psycopg
 
 from harness import local
-from harness.sql import local_dsn, psql
+from harness.process import TcpRelay, wait_until
+from harness.sql import expect_raises, local_dsn, psql
 
 observations = runpy.run_path(str(Path(__file__).with_name("register.py")))["observations"]
 sql = runpy.run_path(str(Path(__file__).with_name("quorum_sql.py")))
@@ -199,6 +199,11 @@ def refused_login(port):
     return next(field[1:] for field in reply[5:].split(b"\0") if field[:1] == b"C")
 
 
+def leader_command(binary, root, member, epoch, peer, address, port, *, create):
+    return [binary, "leader", "create" if create else "recover", root / str(member), DATABASE, str(member),
+            str(epoch), str(peer), f"{HOST}:{address}", "--port", str(port)]
+
+
 def sql_server(stack, roots, traffic):
     one, two, three = roots
     local.configure(one)
@@ -210,9 +215,7 @@ def sql_server(stack, roots, traffic):
         event = dict(leader=member, epoch=epoch, peer=peer, ready=None)
         traffic.append(event)
         sql_port = local.free_port()
-        args = [sys.argv[2], "leader", "create" if epoch == 1 else "recover",
-                roots[member - 1] / str(member), DATABASE, str(member), str(epoch),
-                str(peer), f"127.0.0.1:{address}", "--port", str(sql_port)]
+        args = leader_command(sys.argv[2], roots[member - 1], member, epoch, peer, address, sql_port, create=epoch == 1)
         if refused:
             result = subprocess.run(args, env=local.server_env(), capture_output=True, timeout=10)
             event.update(ready=False, status=result.returncode, error=result.stderr.decode())
@@ -220,15 +223,18 @@ def sql_server(stack, roots, traffic):
             return
         proc = stack.enter_context(subprocess.Popen(args, env=local.server_env()))
         stack.callback(stop, proc)
-        deadline = time.monotonic() + 10
-        while proc.poll() is None and time.monotonic() < deadline:
+
+        def ready():
+            if proc.poll() is not None:
+                raise AssertionError(("SQL leader startup", member, proc.returncode))
             try:
-                with socket.create_connection(("127.0.0.1", sql_port), timeout=1):
+                with socket.create_connection((HOST, sql_port), timeout=1):
                     event.update(ready=True)
-                    return proc, local_dsn("127.0.0.1", sql_port)
+                    return proc, local_dsn(HOST, sql_port)
             except ConnectionRefusedError:
-                time.sleep(0.02)
-        raise AssertionError(("SQL leader startup", member, proc.poll()))
+                return None
+
+        return wait_until(ready, timeout=10, interval=.02, failure=lambda: ("SQL leader startup", member, proc.poll()))
 
     def execute(dsn, statement, write=None):
         event = dict(psql=statement, member=1 if dsn == old else 2)
@@ -248,11 +254,9 @@ def sql_server(stack, roots, traffic):
         for conn, statement in zip(sessions, (SELECT, "INSERT INTO items VALUES (4,'lost')"), strict=True):
             event = dict(psql=statement, member=1, start=time.monotonic_ns())
             traffic.append(event)
-            try:
-                conn.execute(statement)
-            except psycopg.Error as error:
-                event.update(stop=time.monotonic_ns(), status=2, rows="", error=error.sqlstate)
-            require((event.get("error"), conn.closed), ("57P03", True))
+            error = expect_raises(psycopg.Error, conn.execute, statement)
+            event.update(stop=time.monotonic_ns(), status=2, rows="", error=error.sqlstate)
+            require((event["error"], conn.closed), ("57P03", True))
         # A new login cannot resolve its database without the latest history.
         code, out, err = execute(dsn, SELECT)
         require((code, out, err.endswith(b"FATAL:  WAL majority unavailable\n")), (2, b"", True))
@@ -308,20 +312,15 @@ def kill_waiter(leader, result, request):
     leader.traffic.append(dict(kill=1, pending=request))
     stop(leader.process)
     require(leader.process.returncode, -signal.SIGKILL)
-    try:
-        reply = result.result(timeout=10)
-    except AssertionError as error:
-        require(error.args, (("missing reply", request, ""),))
-    else:
-        raise AssertionError(("reply from killed leader", reply))
+    error = expect_raises(AssertionError, result.result, timeout=10)
+    require(error.args, (("missing reply", request, ""),))
 
 
 def delayed(stack, roots, traffic):
     # Hold the initial election decision. A duplicate cannot reuse the first challenge.
     leader = Member(stack, roots[0], 1, traffic)
     witness, port = voter(stack, roots[2], 3, traffic)
-    with socket.create_server((HOST, 0)) as proxy, ThreadPoolExecutor(1) as pool:
-        proxy.settimeout(10)
+    with TcpRelay.intercept(HOST) as (proxy, pool):
         request = f"tcp 1 3 {HOST}:{proxy.getsockname()[1]}"
         result = pool.submit(leader.send, request)
         for expected in (b"probe", b"promise", b"follow", b"probe", b"decide"):
@@ -415,8 +414,7 @@ def commit(stack, roots, traffic, cut):
     stop(witness)
     before = recovered(stack, roots, 3, traffic)
     kill_leader = cut in ("delayed-request", "lost-echo", "delayed-echo")
-    with socket.create_server((HOST, port)) as proxy, ThreadPoolExecutor(1) as pool:
-        proxy.settimeout(10)
+    with TcpRelay.intercept(HOST, port) as (proxy, pool):
         witness, upstream = voter(stack, roots[2], 3, traffic, recover=True)
         request = command("COMMIT")
         result = pool.submit(leader.send, request)
@@ -494,6 +492,7 @@ if __name__ == "__main__":
     if stores.exists():
         shutil.rmtree(stores)
     runs = {}
+    handlers = {"handoff": handoff, "delayed": delayed, "psql": sql_server}
     for case in ("handoff", "delayed", "lost-reply", "acknowledged", "delayed-request",
                  "lost-echo", "delayed-echo", "closed-exchange", "psql"):
         traffic = runs[case] = []
@@ -501,12 +500,8 @@ if __name__ == "__main__":
             roots = [Path(directories.enter_context(tempfile.TemporaryDirectory())) for _ in range(3)]
             try:
                 with ExitStack() as stack:
-                    if case == "handoff":
-                        handoff(stack, roots, traffic)
-                    elif case == "psql":
-                        sql_server(stack, roots, traffic)
-                    elif case == "delayed":
-                        delayed(stack, roots, traffic)
+                    if case in handlers:
+                        handlers[case](stack, roots, traffic)
                     else:
                         commit(stack, roots, traffic, case)
             except Exception as error:

@@ -16,6 +16,7 @@ from pathlib import Path
 import psycopg
 
 from harness import wire
+from harness.sql import expect_raises
 
 workspace = runpy.run_path(str(Path(__file__).with_name("local_workspace.py")))
 local, cli, check = (workspace[key] for key in ("local", "cli", "check"))
@@ -254,24 +255,30 @@ def expired_waiter(proc, stack, connect, main):
     check(writes(ttl["version"]), [spare_id] * 2 + [0] * 12)
 
 
+def interleave_main(proc, stack, main, sock, frame, reply, start, failure):
+    remaining = 8
+    with stepping(proc) as until:
+        sock.sendall(frame * remaining)
+        finish = burst(stack, main, start, 1)
+        while main.pgconn.socket not in until(main.pgconn.socket, sock):
+            reply()
+            remaining -= 1
+            if not remaining:
+                raise AssertionError(failure)
+    finish()
+    for _ in range(remaining):
+        reply()
+
+
 def sync_while_locked(proc, main, holder, waiter):
     # Give main the last grant. Sync in the explicit transaction keeps
     # the lock, so even repeated wakeups cannot give the waiter a turn.
     check(main.execute("SELECT * FROM items ORDER BY id").fetchone(), (1, "base"))
     with ExitStack() as stack:
         sock, reader = raw_socket(stack, holder)
-        remaining = 8
-        with stepping(proc) as until:
-            sock.sendall(wire.message(b"S") * remaining)
-            finish = burst(stack, main, 80, 1)
-            while main.pgconn.socket not in until(main.pgconn.socket, sock):
-                check(wire.receive(reader), (b"Z", b"T"))
-                remaining -= 1
-                if not remaining:
-                    raise AssertionError("explicit Sync pipeline drained before main")
-        finish()
-        for _ in range(remaining):
-            check(wire.receive(reader), (b"Z", b"T"))
+        interleave_main(proc, stack, main, sock, wire.message(b"S"),
+                        lambda: check(wire.receive(reader), (b"Z", b"T")), 80,
+                        "explicit Sync pipeline drained before main")
         check(select.select([waiter.pgconn.socket], [], [], 0)[0], [])
 
 
@@ -404,28 +411,14 @@ def expired_query(proc, stack, connect, main):
         check(wire.receive(reader), (b"I", b""))
         check(wire.receive(reader), (b"Z", b"I"))
 
-    remaining = 8
-    with stepping(proc) as until:
-        sock.sendall(wire.query("") * remaining)
-        finish = burst(stack, main, 512, 1)
-        while main.pgconn.socket not in until(main.pgconn.socket, sock):
-            empty_reply()
-            remaining -= 1
-            if not remaining:
-                raise AssertionError("expired connection drained before main")
-    finish()
-    for _ in range(remaining):
-        empty_reply()
+    interleave_main(proc, stack, main, sock, wire.query(""), empty_reply, 512,
+                    "expired connection drained before main")
     check(writes(ttl["version"]), [0] * 13)
 
 
 def exercise(root):
-    local["configure"](root)
-    data, state = root / "db", root / "state"
-    for directory in (data, state):
-        directory.mkdir(mode=0o700)
-    os.environ.update(ZEROLITH_ADMIN_SOCKET=str(root / "operator.sock"), ZEROLITH_STATE_DIR=str(state))
-    port = local["free_port"]()
+    data, port = workspace["directories"](root)
+    state = root / "state"
     library = root / "admission_send.so"
     source = Path(__file__).with_name("admission_send.c")
     subprocess.run([os.environ["BLOOD_CC"], "-shared", "-fPIC", source, "-o", library], check=True)
@@ -467,12 +460,7 @@ def exercise(root):
         for drain in drains:
             drain()
         alternating(writes(cut), a, b)
-        try:
-            alternating([a, a, b, b] * 2, a, b)
-        except AssertionError:
-            pass
-        else:
-            raise AssertionError("consecutive protected grants accepted")
+        expect_raises(AssertionError, alternating, [a, a, b, b] * 2, a, b)
 
         cut = cli("history")["cut"]
         with local["free_descriptors"](proc, 1):
@@ -515,9 +503,8 @@ def exercise(root):
         alternating(observed[:8], a, b)
         check(sorted(observed[8:]), [x] * 3 + [y] * 3)
 
-        cancel_extended(proc, main, connect("queued"))
-        cancel_replacement(proc, main, connect("queued"))
-        cancel_queued(proc, main, connect("queued"))
+        for cancel in (cancel_extended, cancel_replacement, cancel_queued):
+            cancel(proc, main, connect("queued"))
         sync_release(proc, stack, connect, main, left, a, x, cancel=True)
         with ExitStack() as intake:
             sync_release(proc, intake, connect, main, left, a, x, cancel=True, full=True)

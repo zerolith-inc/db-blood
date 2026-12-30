@@ -19,19 +19,27 @@ from pathlib import Path
 
 from harness.checksum import crc32c
 from harness.process import compare, interrupt, invoke, paused
+from harness.sql import expect_raises
 
 branch = runpy.run_path(str(Path(__file__).with_name("branch_process.py")))
 cases = dict(branch["scenario"]())
 WAL, HEAD = Path("log2-1/wal.v2"), Path("log2-1/head.v2")
 
 
+def tlc(work, model, invariant, constant):
+    (work / f"{model}.cfg").write_text(
+        f"INIT Init\nNEXT Next\nINVARIANT {invariant} Cases\nCONSTANT {constant}\n")
+    # TLC extracts standard modules to java.io.tmpdir and deletes them on exit.
+    with tempfile.TemporaryDirectory() as tmp:
+        options = os.environ.get("JAVA_TOOL_OPTIONS", "") + f" -Djava.io.tmpdir={tmp}"
+        return subprocess.run(["tlc", "-workers", "1", model], cwd=work, env=dict(os.environ, JAVA_TOOL_OPTIONS=options),
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60)
+
+
 def lineage(work):
     shutil.copy(Path(__file__).with_name("ArchiveLineage.tla"), work)
     for fault in ("none", "position", "forget", "image", "overwrite"):
-        (work / "ArchiveLineage.cfg").write_text(
-            f'INIT Init\nNEXT Next\nINVARIANT ExtendsSelection Cases\nCONSTANT Fault = "{fault}"\n')
-        run = subprocess.run(["tlc", "-workers", "1", "ArchiveLineage"], cwd=work,
-                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60)
+        run = tlc(work, "ArchiveLineage", "ExtendsSelection", f'Fault = "{fault}"')
         if fault == "none":
             if run.returncode or "Model checking completed. No error has been found." not in run.stdout:
                 raise AssertionError(run.stdout)
@@ -62,10 +70,7 @@ def schedules(work):
     shutil.copy(Path(__file__).with_name("ArchiveRestore.tla"), work)
 
     def check(early):
-        (work / "ArchiveRestore.cfg").write_text(
-            "INIT Init\nNEXT Next\nINVARIANT Exact Cases\nCONSTANT Early = " + early + "\n")
-        return subprocess.run(["tlc", "-workers", "1", "ArchiveRestore"], cwd=work,
-                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60)
+        return tlc(work, "ArchiveRestore", "Exact", "Early = " + early)
 
     good = check("FALSE")
     if good.returncode or "Model checking completed. No error has been found." not in good.stdout:
@@ -156,17 +161,12 @@ def controls(root, files, points):
             # Correct for a surviving local disk, wrong for external point 12.
             at13(db, "inspect")
             compare("advanced local floor", (db / HEAD).read_bytes(), files[HEAD])
-        try:
-            restored(db, 12)
-        except AssertionError as exc:
-            action, actual, _ = exc.args[0]
-            compare(fault, action, mismatch)
-            if fault == "fallback":
-                compare("stale pin released", actual, (0, cases["release"]))
-            else:
-                compare("surplus frame replayed", "view 9 13 32= ff=00" in actual[1], True)
-            continue
-        raise AssertionError("accepted " + fault)
+        action, actual, _ = expect_raises(AssertionError, restored, db, 12).args[0]
+        compare(fault, action, mismatch)
+        if fault == "fallback":
+            compare("stale pin released", actual, (0, cases["release"]))
+        else:
+            compare("surplus frame replayed", "view 9 13 32= ff=00" in actual[1], True)
 
 
 def damage(root, files, points):
@@ -283,10 +283,7 @@ def host_cases(root, files, points, plans):
                 compare("early publication", (target / "db.v2").exists(), False)
                 fd = os.open(target, os.O_RDONLY | os.O_DIRECTORY)
                 try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    raise AssertionError("restore did not lock its target")
-                except BlockingIOError:
-                    pass
+                    expect_raises(BlockingIOError, fcntl.flock, fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 finally:
                     os.close(fd)
                 invoke(target / "db.v2", "inspect")
@@ -525,19 +522,15 @@ def host_faults(root, files, points):
         refused(request(dest, [(key, refs[0][1]), *refs[1:]], 12, end))
         compare("legacy key " + name, list(dest.iterdir()), [])
         compare("legacy input " + name, key.read_bytes(), refs[0][0].read_bytes())
-    reject(database=1)
-    reject(database=3)
-    reject(generation=2)
-    reject(position=11)
-    reject(position=13)
-    reject(extent=2**64 - 1)
+    for change in (dict(database=1), dict(database=3), dict(generation=2),
+                   dict(position=11), dict(position=13), dict(extent=2**64 - 1)):
+        reject(**change)
     # Even a digest matching the supplied extent cannot replace head evidence.
     for size in (points[11][1], end + 1, len(files[WAL])):
         wal = (store / WAL, hashlib.sha256(files[WAL][:size]).hexdigest())
         reject([*refs[:2], wal, *refs[3:]], extent=size)
-    reject(refs[:-1])
-    reject(refs + refs[-1:])
-    reject([*refs[:3], *reversed(refs[3:])])
+    for objects in (refs[:-1], refs + refs[-1:], [*refs[:3], *reversed(refs[3:])]):
+        reject(objects)
     for i, (path, _) in enumerate(refs):
         data = path.read_bytes()
         path.unlink()

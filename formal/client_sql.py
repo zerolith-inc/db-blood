@@ -9,6 +9,7 @@ from psycopg.types import TypeInfo
 from sqlalchemy.orm import DeclarativeBase, Session, joinedload, relationship
 
 from harness import local
+from harness.sql import expect_sqlstate
 
 
 class Base(DeclarativeBase):
@@ -60,13 +61,7 @@ def observe(port):
             )
 
         def error(sql, expected):
-            try:
-                query(sql)
-            except psycopg.Error as exc:
-                assert exc.sqlstate == expected, (sql, exc)
-                observations[len(observations), sql] = exc.sqlstate
-            else:
-                raise AssertionError(sql)
+            observations[len(observations), sql] = expect_sqlstate(conn, sql, expected).sqlstate
 
         query("CREATE TABLE p(id integer PRIMARY KEY, name text UNIQUE)")
         query("CREATE TABLE c(id integer PRIMARY KEY, pid integer REFERENCES p(id), note text)")
@@ -93,9 +88,12 @@ def observe(port):
             observations[name] = TypeInfo.fetch(conn, name).oid
         query("CREATE TABLE flags(id integer PRIMARY KEY, b boolean, v varchar(3))")
         query("INSERT INTO flags VALUES (1,true,'猫猫猫'),(2,false,NULL)")
-        error("INSERT INTO flags VALUES (3,true,'long')", "22001")
-        error("UPDATE flags SET b=false,v='too long' WHERE id=1", "22001")
-        error("UPDATE flags SET v='1',v='2'", "42601")
+        for sql, code in [
+            ("INSERT INTO flags VALUES (3,true,'long')", "22001"),
+            ("UPDATE flags SET b=false,v='too long' WHERE id=1", "22001"),
+            ("UPDATE flags SET v='1',v='2'", "42601"),
+        ]:
+            error(sql, code)
         # PostgreSQL folds the custom plan's parameter casts at Bind. A
         # generic plan evaluates target expressions only for matching rows.
         for target, oid, value in (("id", 20, b"99999999999"), ("v", 1043, b"long")):
@@ -135,21 +133,22 @@ def observe(port):
                 observations["joined"] = session.get(Child, 10, options=[joinedload(Child.parent)]).parent.name
         finally:
             engine.dispose()
-        assert conn.pgconn.prepare(b"named", b"SELECT id FROM p").status == psycopg.pq.ExecStatus.COMMAND_OK
-        query("DEALLOCATE named")
-        error("DEALLOCATE named", "26000")
-        assert conn.pgconn.prepare(b"second", b"SELECT id FROM p").status == psycopg.pq.ExecStatus.COMMAND_OK
-        query("DEALLOCATE ALL")
-        error("DEALLOCATE second", "26000")
+        for name, target in [("named", "named"), ("second", "ALL")]:
+            assert conn.pgconn.prepare(name.encode(), b"SELECT id FROM p").status == psycopg.pq.ExecStatus.COMMAND_OK
+            query(f"DEALLOCATE {target}")
+            error(f"DEALLOCATE {name}", "26000")
         for sql in KNOWN_UNSUPPORTED:
             try:
                 query(sql)
             except psycopg.errors.FeatureNotSupported:
                 observations[len(observations), sql] = "0A000"
-        error("SELECT nonexistent FROM pg_class", "42703")
-        error("SELECT nonexistent FROM information_schema.columns", "42703")
-        error("DROP TABLE absent.t", "3F000")
-        error("DROP TABLE pg_catalog.pg_class", "42501")
+        for sql, code in [
+            ("SELECT nonexistent FROM pg_class", "42703"),
+            ("SELECT nonexistent FROM information_schema.columns", "42703"),
+            ("DROP TABLE absent.t", "3F000"),
+            ("DROP TABLE pg_catalog.pg_class", "42501"),
+        ]:
+            error(sql, code)
         query("CREATE INDEX flags_text ON flags(v text_pattern_ops)")
         query("CREATE INDEX flags_varchar ON flags(v varchar_pattern_ops)")
         query("SELECT indisready, indnatts, indimmediate, indisexclusion, indislive, indcheckxmin "
@@ -157,17 +156,13 @@ def observe(port):
         query("SELECT pg_get_indexdef('flags_varchar'::regclass), pg_get_indexdef('flags_text'::regclass)")
         query("SELECT c.id FROM c LEFT JOIN p ON c.pid=p.id WHERE p.ctid IS NULL")
         query("SELECT to_regtype('double  precision'), to_regtype('nchar'), to_regtype('national character varying')")
-        query("BEGIN")
-        query("SAVEPOINT before_drop")
-        query("DROP TABLE flags")
-        query("CREATE TABLE flags(id serial PRIMARY KEY, v text)")
-        query("INSERT INTO flags(v) VALUES ('new') RETURNING id")
-        query("ROLLBACK TO before_drop")
-        query("SELECT id, v FROM flags ORDER BY id")
-        query("COMMIT")
-        query("BEGIN")
-        query("CREATE TABLE reused(id integer PRIMARY KEY)")
-        query("INSERT INTO reused VALUES (1)")
+        for sql in (
+            "BEGIN", "SAVEPOINT before_drop", "DROP TABLE flags", "CREATE TABLE flags(id serial PRIMARY KEY, v text)",
+            "INSERT INTO flags(v) VALUES ('new') RETURNING id", "ROLLBACK TO before_drop",
+            "SELECT id, v FROM flags ORDER BY id", "COMMIT",
+            "BEGIN", "CREATE TABLE reused(id integer PRIMARY KEY)", "INSERT INTO reused VALUES (1)",
+        ):
+            query(sql)
         oid = conn.execute("SELECT oid FROM pg_class WHERE relname='reused'").fetchone()
         query("DROP TABLE reused")
         query("CREATE TABLE reused(id integer PRIMARY KEY)")

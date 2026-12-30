@@ -6,7 +6,7 @@ from pathlib import Path
 import psycopg
 
 from harness import local, orm
-from harness.sql import check, local_dsn, query
+from harness.sql import check, expect_raises, local_dsn, query
 
 # The public schema bootstrap is a separate capability. Keep the remaining
 # four statements, comments and statement boundaries exactly as emitted.
@@ -114,12 +114,8 @@ def main(executable=None):
             with psycopg.connect(dsn, autocommit=True) as conn:
                 ids = exercise(conn)
                 readback(conn, ids)
-                try:
-                    catalog(conn, mutation=True)
-                except AssertionError as error:
-                    check("mutation", "constraint ownership", error.args[0][0])
-                else:
-                    raise AssertionError("standalone index accepted as a constraint")
+                error = expect_raises(AssertionError, catalog, conn, mutation=True)
+                check("mutation", "constraint ownership", error.args[0][0])
             with psycopg.connect(dsn, autocommit=True) as fresh:
                 readback(fresh, ids)
         print("Prisma keys: PostgreSQL 18.7 matched and rejected the ownership mutation", flush=True)

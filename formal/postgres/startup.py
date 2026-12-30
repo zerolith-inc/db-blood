@@ -13,9 +13,11 @@ from struct import pack
 import psycopg
 from psycopg.pq import TransactionStatus
 
+from harness.local import free_port, init_cluster
 from harness.reference import clear_pg_env
-from harness.sql import observe, psql
-from harness.wire import ACTIVE, FAILED, IDLE, NESTED, NO_TX, complete, message, receive, status, string
+from harness.sql import check as compare, check_mutations, observe, psql
+from harness.wire import (ACTIVE, FAILED, IDLE, NESTED, NO_TX, WireSession, complete, query as query_frame,
+                          receive, startup as packet, status)
 
 
 def check(label, actual, expected):
@@ -104,8 +106,7 @@ BOUNDARIES = [
 
 def verify_jdbc(actual):
     def expect(stage, expected):
-        if actual[stage] != expected:
-            raise AssertionError((stage, expected, actual[stage]))
+        compare(stage, expected, actual[stage])
 
     expect("peer", "peer")
     expect("first", "first")
@@ -213,26 +214,16 @@ def jdbc_startup(port, passfile, *, local=False):
         for name in ("first", "peer"):
             conn = stack.enter_context(psycopg.connect(**params, application_name=name, autocommit=True))
             actual[name] = conn.info.parameter_status("application_name")
-            sock = stack.enter_context(socket.socket(fileno=os.dup(conn.pgconn.socket)))
-            sock.settimeout(5)
-            sessions[name] = conn, sock, stack.enter_context(sock.makefile("rb"))
+            sessions[name] = conn, stack.enter_context(WireSession.borrowed(conn.pgconn))
         reply = subprocess.check_output(["jdbc-startup", str(port)], text=True, timeout=20,
                                         env=dict(os.environ, PGPASSFILE=str(passfile)))
         actual["pgJDBC"] = reply.splitlines()
 
-        def query(session, stage, sql):
-            _, sock, reader = sessions[session]
-            sock.sendall(message(b"Q", string(sql)))
-            response = []
-            while not response or response[-1][0] != b"Z":
-                response.append(receive(reader))
-            actual[stage] = response
-
         for session, stage, sql, _ in SETTINGS + BOUNDARIES:
-            query(session, stage, sql)
-        for conn, _, reader in sessions.values():
+            actual[stage] = sessions[session][1].until_ready(query_frame(sql))
+        for conn, wire_session in sessions.values():
             conn.close()
-            if reader.read(1):
+            if wire_session.reader.read(1):
                 raise AssertionError("trailing frame after SET")
 
     # Diagnose the former compatibility gaps, including their recovery
@@ -252,16 +243,7 @@ def jdbc_startup(port, passfile, *, local=False):
         raise AssertionError(("0A000 compatibility gap", gaps))
 
     verify_jdbc(actual)
-    count = 0
-    for stage, changed in jdbc_mutations(actual):
-        try:
-            verify_jdbc({**actual, stage: changed})
-        except AssertionError as exc:
-            if exc.args != ((stage, actual[stage], changed),):
-                raise
-            count += 1
-        else:
-            raise AssertionError(("missed startup mutation", stage, changed))
+    count = check_mutations(verify_jdbc, actual, jdbc_mutations(actual))
     transaction_clients(params)
     server = "M6 local" if local else "PostgreSQL 18.7"
     if local:
@@ -326,11 +308,6 @@ def verified_session(port, cert, user, password, *, role=None, database="postgre
 
 
 SSL_REQUEST, GSS_REQUEST = (pack("!II", 8, code) for code in (80877103, 80877104))
-
-
-def packet(user, database):
-    body = pack("!I", 196608) + b"".join(map(string, ("user", user, "database", database))) + b"\0"
-    return pack("!I", len(body) + 4) + body
 
 
 def encrypted(port, cert, **options):
@@ -415,17 +392,14 @@ def run(work):
     # Keep inherited libpq connection settings away from both local connections.
     clear_pg_env()
     data = work / "data"
-    subprocess.run(["initdb", "-D", data, "-U", "postgres", "--no-locale", "-E", "UTF8",
-                    "--auth-local=trust", "--auth-host=reject"], check=True, stdout=subprocess.DEVNULL)
+    init_cluster(data)
     (data / "pg_hba.conf").write_text(
         "local postgres postgres trust\n"
         "hostnossl main postgres 127.0.0.1/32 scram-sha-256\n"
         "hostssl postgres startup 127.0.0.1/32 scram-sha-256\n"
     )
     _, key = certificate(work)
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        port = probe.getsockname()[1]
+    port = free_port()
     options = (f"-k {work} -h 127.0.0.1 -p {port} -c TimeZone=UTC -c statement_timeout=10s "
                f"-c ssl=on -c ssl_cert_file={work}/server.crt -c ssl_key_file={key}")
     ctl = ["pg_ctl", "-D", data, "-w", "-s"]

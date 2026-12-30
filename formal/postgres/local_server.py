@@ -15,7 +15,7 @@ import psycopg
 from psycopg import pq
 
 from harness.reference import reference_dsn
-from harness.sql import local_dsn, observe, psql
+from harness.sql import check as compare, check_mutations, expect_raises, local_dsn, observe, psql
 
 HERE = Path(__file__).resolve().parent
 
@@ -162,13 +162,9 @@ def client_controls(write, read):
         (output.replace(b"notes_body", b"wrong_index"), "psql client"),
         (output.replace(b"pg_catalog.pg_class", b"pg_catalog.pg_type"), "psql catalog queries"),
     ]:
-        try:
-            verify_client(write, (code, changed, stderr))
-        except AssertionError as exc:
-            if exc.args[0][0] != expected:
-                raise
-        else:
-            raise AssertionError(("missed psql mutation", expected))
+        exc = expect_raises(AssertionError, verify_client, write, (code, changed, stderr))
+        if exc.args[0][0] != expected:
+            raise exc
 
 
 def verify(transcript):
@@ -179,9 +175,7 @@ def verify(transcript):
         raise AssertionError("missing, repeated or out-of-order observations")
 
     def check(stage, expected):
-        observed = transcript[stage]
-        if observed != expected:
-            raise AssertionError((stage, expected, observed))
+        compare(stage, expected, transcript[stage])
 
     check("psql duplicate", (1, b"CREATE TABLE\nCREATE INDEX\n", b"ERROR:  23505\n"))
     check("psql seed", (0, b"CREATE TABLE\nCREATE INDEX\nINSERT 0 2\n", b""))
@@ -224,36 +218,25 @@ def check_server(host, port, *, user="postgres", dbname="main"):
 
 
 def controls(transcript):
-    detected = 0
-
-    def reject(stage, changed):
-        nonlocal detected
-        try:
-            verify({**transcript, stage: changed})
-        except AssertionError as exc:
-            if exc.args != ((stage, transcript[stage], changed),):
-                raise
-            detected += 1
-        else:
-            raise AssertionError(f"missed mutation: {stage}")
-
-    reject("psql seed", (0, b"CREATE TABLE\nCREATE INDEX\n", b""))
-    reject("startup", (30000, b"UTF8", False, pq.TransactionStatus.IDLE))
-    reject("empty", dict(transcript["empty"], results=[]))
     values = deepcopy(transcript["values"])
     values["results"][-1]["rows"][1][1] = ""
-    reject("values", values)
-    reject("parse", dict(transcript["parse"], results=[{"error": "42601", "statement_position": "44"}]))
-    commit = deepcopy(transcript["commit"])
-    del commit["results"][2]
-    reject("commit", commit)
-    reject("after commit", transcript["after implicit"])
-    reject("failed", dict(transcript["failed"], state="IDLE"))
-    reject("blocked", dict(transcript["blocked"], results=[{"error": "23505"}]))
-    reject("rollback", dict(transcript["rollback"], state="INERROR"))
-    reject("reconnect", (0, "1|固\n2|keep\n3|private\n".encode(), b""))
-    reject("reuse", (1, b"BEGIN\n", b"ERROR:  55P03\n"))
-    return detected
+    results = transcript["commit"]["results"].copy()
+    del results[2]
+    changes = [
+        ("psql seed", (0, b"CREATE TABLE\nCREATE INDEX\n", b"")),
+        ("startup", (30000, b"UTF8", False, pq.TransactionStatus.IDLE)),
+        ("empty", dict(transcript["empty"], results=[])),
+        ("values", values),
+        ("parse", dict(transcript["parse"], results=[{"error": "42601", "statement_position": "44"}])),
+        ("commit", dict(transcript["commit"], results=results)),
+        ("after commit", transcript["after implicit"]),
+        ("failed", dict(transcript["failed"], state="IDLE")),
+        ("blocked", dict(transcript["blocked"], results=[{"error": "23505"}])),
+        ("rollback", dict(transcript["rollback"], state="INERROR")),
+        ("reconnect", (0, "1|固\n2|keep\n3|private\n".encode(), b"")),
+        ("reuse", (1, b"BEGIN\n", b"ERROR:  55P03\n")),
+    ]
+    return check_mutations(verify, transcript, changes)
 
 
 def reference(dsn):

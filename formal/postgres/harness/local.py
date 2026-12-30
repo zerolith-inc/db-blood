@@ -102,6 +102,33 @@ def command(executable, data, port):
     return [executable, "start", "--data-dir", data, "--port", str(port)]
 
 
+def wait_postgres(proc, dsn, *, timeout=15.0, interval=0.05):
+    deadline = time.monotonic() + timeout
+    while proc.poll() is None:
+        try:
+            return psycopg.connect(dsn, autocommit=True)
+        except psycopg.OperationalError as exc:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("PostgreSQL startup") from exc
+            time.sleep(interval)
+    return None
+
+
+def terminate_process(proc, *, timeout=5.0):
+    if proc is None:
+        return None
+    pre_exit = proc.poll()
+    if pre_exit is not None:
+        return pre_exit
+    proc.terminate()
+    try:
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+    return None
+
+
 @contextmanager
 def running(executable, data, port, **extra_env):
     dsn = local_dsn(HOST, port)
@@ -110,20 +137,12 @@ def running(executable, data, port, **extra_env):
         watchdog = Timer(60, proc.kill)
         watchdog.start()
         try:
-            deadline = time.monotonic() + 15
-            while proc.poll() is None:
-                try:
-                    conn = psycopg.connect(dsn, autocommit=True)
-                except psycopg.OperationalError as exc:
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError("PostgreSQL startup") from exc
-                    time.sleep(0.05)
-                    continue
-                # Never retry a SQL mismatch after a successful handshake.
-                with closing(conn):
-                    yield proc, conn
-                return
-            raise AssertionError(("exited before PostgreSQL readiness", proc.returncode))
+            conn = wait_postgres(proc, dsn, timeout=15.0, interval=0.05)
+            if conn is None:
+                raise AssertionError(("exited before PostgreSQL readiness", proc.returncode))
+            # Never retry a SQL mismatch after a successful handshake.
+            with closing(conn):
+                yield proc, conn
         finally:
             watchdog.cancel()
             if proc.poll() is None:
