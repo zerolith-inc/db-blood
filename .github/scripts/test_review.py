@@ -230,6 +230,35 @@ class ReviewTest(unittest.TestCase):
                        {"app": {"slug": "other"}}):
             self.assertIsNone(prior([run | change], "review/defect", "12:policy:"))
 
+    def test_design_role_is_advisory_neutral_and_reusable(self):
+        finding = dict(location="pkg/executor/session.blood:10",
+                       impact="[cost] 64-const Bind+Execute copies Statement 4x",
+                       evidence="conditional let rebinds owned AST")
+        verdict, summary = review["report"]({"findings": [dict(finding, severity="block")]}, advisory=True)
+        self.assertEqual(verdict, "neutral")
+        self.assertIn("[note] pkg/executor/session.blood:10", summary)
+        self.assertNotIn("[block]", summary)
+
+        run = {"app": {"slug": "github-actions"}, "name": "review/design",
+               "conclusion": "neutral", "external_id": "12:policy:tree",
+               "output": {"summary": summary}}
+        self.assertIsNotNone(review["prior"]([run], "review/design", "12:policy:"))
+        reused = review["evaluate"]("design", {}, run, True, "", None)
+        self.assertEqual(reused, ("neutral", summary, "Reused identical review"))
+
+        captured = {}
+
+        def fake_assess(instructions, data, prebuilt_payload=None):
+            captured["instructions"] = instructions
+            captured["advisory"] = data.get("advisory")
+            return "neutral", summary
+
+        with patch.dict(review["evaluate"].__globals__, assess=fake_assess):
+            out = review["evaluate"]("design", {"head": "h", "patch": "p"}, None, False, "", None)
+        self.assertEqual(out, ("neutral", summary, "Full review"))
+        self.assertTrue(captured["advisory"])
+        self.assertIn("Bound cumulative complexity", captured["instructions"])
+
 
 if __name__ == "__main__":
     unittest.main()
