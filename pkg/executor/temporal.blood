@@ -496,24 +496,88 @@ priv fn round_text(text: str, oid: u64, places: i64, zone: str) -> str fails { D
     stamp_text(round_stamp(stamp_value(text, oid, zone, 0)?, oid, places), oid, zone)?
 }
 
-priv fn span_add(stamp: i64, zone: str, with_zone: bool, span: Span, sign: i64) -> i64 fails { Diagnostic } {
-    let value = stamp
-    if span.months != 0 || span.days != 0 {
-        if with_zone { value += zone_offset(zone,stamp,false)? }
-        if span.months != 0 {
-            let d = civil_date(value)?
-            let m = d.year.to_i64()*12 + d.month.to_i64() - 1 + span.months*sign
-            if m < 12 || m >= 120000 { fail Diagnostic { code: "22008" } }
-            let year = (m/12).to_i32()
-            let month = std.time.Month((m%12+1).to_u8())
-            let day = std.time.Day(std.num.min(d.day.to_u64().to_u8(),std.time.days_in_month(year,month)))
-            let next = std.time.date(year,month,day) ?? fail Diagnostic { code: "22008" }
-            value += (std.time.days_from_civil(next)-std.time.days_from_civil(d))*DAY_US
-        }
-        value += span.days*DAY_US*sign
-        if with_zone { value -= zone_offset(zone,value,true)? }
+priv fn checked_time_add(a: i64, b: i64, label: str = "timestamp") -> i64 fails { Diagnostic } {
+    if (b > 0 && a > std.i64.MAX - b) || (b < 0 && a < std.i64.MIN - b) {
+        fail Diagnostic { code: "22008", message: "$label out of range" }
     }
-    value + span.micros*sign
+    a + b
+}
+
+priv fn checked_time_mul(a: i64, b: i64, label: str = "timestamp") -> i64 fails { Diagnostic } {
+    if a == 0 || b == 0 { return 0 }
+    if a == std.i64.MIN || b == std.i64.MIN {
+        if a == 1 { return b }
+        if b == 1 { return a }
+        fail Diagnostic { code: "22008", message: "$label out of range" }
+    }
+    let aa = if a < 0 { -a } else { a }
+    let bb = if b < 0 { -b } else { b }
+    if aa > std.i64.MAX / bb {
+        fail Diagnostic { code: "22008", message: "$label out of range" }
+    }
+    a * b
+}
+
+priv fn month_length(year: i64, month: i64) -> i64 {
+    calendar_day(if month == 12 { year + 1 } else { year }, if month == 12 { 1 } else { month + 1 }, 1) - calendar_day(year, month, 1)
+}
+
+priv fn shift_calendar(day: i64, clock: i64, delta_us: i64) -> CalendarValue fails { Diagnostic } {
+    let next_day = checked_time_add(day, delta_us / DAY_US)?
+    let next_clock = clock + (delta_us % DAY_US)
+    if next_clock >= DAY_US {
+        next_clock -= DAY_US
+        next_day = checked_time_add(next_day, 1)?
+    } else if next_clock < 0 {
+        next_clock += DAY_US
+        next_day = checked_time_add(next_day, -1)?
+    }
+    .{ day: next_day, clock: next_clock }
+}
+
+priv fn zone_probe_stamp(c: CalendarValue) -> i64 {
+    std.num.clamp(c.day, -2000000, 2000000) * DAY_US + c.clock
+}
+
+priv fn span_add_calendar(base: CalendarValue, zone: str, with_zone: bool, span: Span, sign: i64) -> CalendarValue fails { Diagnostic } {
+    let max_day = calendar_day(294276, 12, 31)
+    let c = if with_zone && (span.months != 0 || span.days != 0) {
+        shift_calendar(base.day, base.clock, zone_offset(zone, zone_probe_stamp(base), false)?)?
+    } else { base }
+    if span.months != 0 {
+        let g = gregorian(c.day)
+        let delta_m = checked_time_mul(span.months, sign)?
+        let base_m = checked_time_add(checked_time_mul(g.year, 12)?, g.month - 1)?
+        let total_m = checked_time_add(base_m, delta_m)?
+        let next_y = floor_ratio(total_m, 12)
+        let next_m = total_m - next_y * 12 + 1
+        if next_y < -4713 || next_y > 294276 {
+            fail Diagnostic { code: "22008", message: "timestamp out of range" }
+        }
+        let next_d = std.num.min(g.day, month_length(next_y, next_m))
+        c.day = calendar_day(next_y, next_m, next_d)
+    }
+    if span.days != 0 {
+        c.day = checked_time_add(c.day, checked_time_mul(span.days, sign)?)?
+    }
+    if with_zone && (span.months != 0 || span.days != 0) {
+        c = shift_calendar(c.day, c.clock, -zone_offset(zone, zone_probe_stamp(c), true)?)?
+    }
+    let delta_us = checked_time_mul(span.micros, sign)?
+    c = shift_calendar(c.day, c.clock, delta_us)?
+    if c.day < -2440588 || c.day > max_day {
+        fail Diagnostic { code: "22008", message: "timestamp out of range" }
+    }
+    c
+}
+
+priv fn span_add(stamp: i64, zone: str, with_zone: bool, span: Span, sign: i64) -> i64 fails { Diagnostic } {
+    let d0 = civil_day(stamp)
+    let res = span_add_calendar(.{ day: d0, clock: stamp - d0 * DAY_US }, zone, with_zone, span, sign)?
+    if res.day > std.i64.MAX / DAY_US || (res.day == std.i64.MAX / DAY_US && res.clock > std.i64.MAX % DAY_US) {
+        fail Diagnostic { code: "22008", message: "timestamp out of range" }
+    }
+    res.day * DAY_US + res.clock
 }
 
 priv fn temporal_operator(move a: Scalar, move b: Scalar, op: str) -> Scalar fails { NotFound } {
@@ -738,25 +802,66 @@ priv fn temporal_operation(data: CatalogData, op: str, expr: Scalar, inputs: [Op
         let left = span_value(a,0)?
         let right = span_value(b,0)?
         if oid == 16 {
-            return temporal_compare((left.months*30+left.days)*DAY_US+left.micros,
-                (right.months*30+right.days)*DAY_US+right.micros,op)?
+            let ld = checked_time_add(checked_time_mul(left.months, 30, "interval")?,
+                checked_time_add(left.days, floor_ratio(left.micros, DAY_US), "interval")?, "interval")?
+            let lu = left.micros - floor_ratio(left.micros, DAY_US) * DAY_US
+            let rd = checked_time_add(checked_time_mul(right.months, 30, "interval")?,
+                checked_time_add(right.days, floor_ratio(right.micros, DAY_US), "interval")?, "interval")?
+            let ru = right.micros - floor_ratio(right.micros, DAY_US) * DAY_US
+            return if ld != rd { temporal_compare(ld, rd, op)? } else { temporal_compare(lu, ru, op)? }
         }
-        return span_text(.{ months: left.months+sign*right.months, days: left.days+sign*right.days, micros: left.micros+sign*right.micros })
+        return span_text(.{
+            months: checked_time_add(left.months, checked_time_mul(sign, right.months, "interval")?, "interval")?,
+            days: checked_time_add(left.days, checked_time_mul(sign, right.days, "interval")?, "interval")?,
+            micros: checked_time_add(left.micros, checked_time_mul(sign, right.micros, "interval")?, "interval")?,
+        })
+    }
+    if x == 1082 && y == 23 {
+        let days = std.num.parse_i64(b) ?? fail NotFound {}
+        let c = parse_calendar(a, 1082, "ISO, MDY", 0)?
+        let next_day = checked_time_add(c.day, checked_time_mul(sign, days, "date")?, "date")?
+        if next_day < -2440588 || next_day > calendar_day(5874897, 12, 31) {
+            fail Diagnostic { code: "22008", message: "date out of range" }
+        }
+        return calendar_text(.{ day: next_day }, 1082, "ISO")
+    }
+    if x == 1082 && y == 1082 {
+        let ld = parse_calendar(a, 1082, "ISO, MDY", 0)?.day
+        let rd = parse_calendar(b, 1082, "ISO, MDY", 0)?.day
+        if oid == 16 { return temporal_compare(ld, rd, op)? }
+        let diff_days = checked_time_add(ld, -rd, "integer")?
+        if diff_days < std.i32.MIN.to_i64() || diff_days > std.i32.MAX.to_i64() {
+            fail Diagnostic { code: "22003", message: "integer out of range" }
+        }
+        return "$diff_days"
+    }
+    if x == 1114 && y == 1114 && oid == 16 {
+        let lc = parse_calendar(a, 1114, "ISO, MDY", 0)?
+        let rc = parse_calendar(b, 1114, "ISO, MDY", 0)?
+        return if lc.day != rc.day { temporal_compare(lc.day, rc.day, op)? } else { temporal_compare(lc.clock, rc.clock, op)? }
+    }
+    if (x == 1082 || x == 1114) && y == 1186 {
+        let base = parse_calendar(a, x, "ISO, MDY", 0)?
+        let res = span_add_calendar(base, zone, false, span_value(b, 0)?, sign)?
+        return calendar_text(res, oid, "ISO")
     }
     let stamp = stamp_value(a,x,zone,0)?
-    if y == 23 {
-        let days = std.num.parse_i64(b) ?? fail NotFound {}
-        if days < -4000000 || days > 4000000 { fail Diagnostic { code: "22008" } }
-        return stamp_text(stamp+sign*days*DAY_US,oid,zone)?
-    }
     if y == 1186 {
         let span = span_value(b,0)?
-        if x == 1083 { return clock_text(((stamp+sign*span.micros)%DAY_US+DAY_US)%DAY_US) }
-        return stamp_text(span_add(stamp,zone,x == 1184,span,sign)?,oid,zone)?
+        if x == 1083 {
+            let rem = ((stamp % DAY_US) + ((sign * (span.micros % DAY_US)) % DAY_US) + 2 * DAY_US) % DAY_US
+            return clock_text(rem)
+        }
+        let d0 = civil_day(stamp)
+        let res = span_add_calendar(.{ day: d0, clock: stamp - d0 * DAY_US }, zone, x == 1184, span, sign)?
+        let offset = zone_offset(zone, zone_probe_stamp(res), false)?
+        let local = shift_calendar(res.day, res.clock, offset)?
+        return calendar_text(local, oid, "ISO", zone_text(offset))
     }
     let rhs = stamp_value(b,y,zone,0)?
     if oid == 16 { return temporal_compare(stamp,rhs,op)? }
-    let diff = stamp-rhs
+    if rhs == std.i64.MIN { fail interval_range() }
+    let diff = checked_time_add(stamp, -rhs, "interval")?
     if oid == 23 { return "${diff/DAY_US}" }
     if x == 1083 { return clock_text(diff) }
     span_text(.{ days: diff/DAY_US, micros: diff%DAY_US })

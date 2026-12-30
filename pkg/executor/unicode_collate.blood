@@ -220,13 +220,21 @@ priv fn change_collation(mut e: transactions.Engine, s: Session, now: u64, creat
             domain_name(objects.at(0)?.get("List")?.get("items")?)?
         }
     } catch { NotFound {} => fail Diagnostic { code: "0A000" } }
-    let path = if schema.is_empty() { search_path(s) } else { [schema.clone()].to_vec() }
+    let explicit_schema = !schema.is_empty()
+    let path = if explicit_schema { [schema.clone()].to_vec() } else { search_path(s) }
     e.use_temporary(tx, false)?
     if !e.resume_write(tx)? {
         if create && !hold_schemas(mut e, tx, path)? { return .None }
         e.start_at(tx, now)?
     }
     if e.work_limited(tx)? { fail Diagnostic { code: "0A000" } }
+    if explicit_schema && !schema_exists(mut e, tx, schema)? {
+        if !create && (try node.get("missing_ok")) is .Ok(_) {
+            e.end_statement(tx)?
+            return .Some(.Command("DROP COLLATION"))
+        }
+        fail Diagnostic { code: "3F000" }
+    }
     for space in path {
         if !schema_exists(mut e, tx, space)? { continue }
         if create || e.get(tx, catalog.collation_key(relation_name(space, name))?)?.is_some() {
@@ -267,18 +275,32 @@ priv fn uc_missing(name: str, position: i32) -> Diagnostic {
     .{ code: "42704", message: "collation \"$name\" for encoding \"UTF8\" does not exist", position }
 }
 
-priv fn validate_table_collations(mut e: transactions.Engine, tx: u64, mut table: catalog.Table)
-    fails { Diagnostic, transactions.Error, branches.Error, catalog.Error } {
-    for i in 0..table.columns.len() {
-        let name = table.columns[i].collation.clone()
-        if name.is_empty() { continue }
-        if !text_operand(field_oid(table.columns[i])) { fail Diagnostic { code: "42804" } }
-        if uc_builtin(name) is .Some(locale) { table.columns[i].collation = locale }
-        else {
-            let bytes = e.get(tx, catalog.collation_key(relation_name("public", name))?)? ?? fail uc_missing(name, 0)
-            table.columns[i].collation = std.text.from_utf8(bytes) ?? fail catalog.Error.Corrupt
+priv fn resolve_table_collation(mut e: transactions.Engine, s: Session, tx: u64, temporary: bool, schema: str, name: str)
+    -> str fails { Diagnostic, transactions.Error, branches.Error, catalog.Error } {
+    if (schema.is_empty() || schema == "pg_catalog") && uc_builtin(name) is .Some(locale) {
+        return locale
+    }
+    if temporary { e.use_temporary(tx, false)? }
+    if !schema.is_empty() && schema != "pg_catalog" && !schema_exists(mut e, tx, schema)? {
+        if temporary { e.use_temporary(tx, true)? }
+        fail Diagnostic { code: "3F000" }
+    }
+    let path = if schema.is_empty() { search_path(s) } else if schema == "pg_catalog" { [] } else { [schema.clone()].to_vec() }
+    for space in path {
+        if e.get(tx, catalog.collation_key(relation_name(space, name))?)? is .Some(bytes) {
+            if temporary { e.use_temporary(tx, true)? }
+            return std.text.from_utf8(bytes) ?? fail catalog.Error.Corrupt
         }
     }
+    if temporary { e.use_temporary(tx, true)? }
+    fail uc_missing(name, 0)
+}
+
+priv fn validate_column_collation(mut e: transactions.Engine, s: Session, tx: u64, temporary: bool, col: parser.Column, mut field: catalog.Field)
+    fails { Diagnostic, transactions.Error, branches.Error, catalog.Error } {
+    if col.collation.is_empty() { return }
+    if !text_operand(field_oid(field)) { fail Diagnostic { code: "42804" } }
+    field.collation = resolve_table_collation(mut e, s, tx, temporary, col.collation_schema, col.collation)?
 }
 
 priv fn bind_collate_clause(data: CatalogData, columns: [CatalogColumn], node: std.json.Value)
@@ -292,15 +314,16 @@ priv fn bind_collate_clause(data: CatalogData, columns: [CatalogColumn], node: s
             if locale.is_some() { break }
         }
     }
+    let pos = parser.value_location(node)
     let arg = catalog_expr(data, columns, node.get("arg")?)?
     let oid = arg.field.oid
     if !text_operand(oid) {
         let label = type_display(catalog_types(), "$oid") ?? "unknown"
-        fail Diagnostic { code: "42804", message: "collations are not supported by type $label", position: arg.position }
+        fail Diagnostic { code: "42804", message: "collations are not supported by type $label", position: pos }
     }
     let result = scalar(arg.field.name, oid, .None, arg.position)
-    result.collation = locale ?? fail uc_missing(name, parser.value_location(node))
-    result.collate_position = parser.value_location(node)
+    result.collation = locale ?? fail uc_missing(name, pos)
+    result.collate_position = pos
     result.op = .Collate
     result.args.push(move arg)
     result
@@ -458,7 +481,7 @@ priv fn uc_regex_atom(pattern: [u64], mut i: u64) -> UcBracket fails { Diagnosti
 
 priv fn eval_collated_regex(_data: CatalogData, collation: str, left: Option<str>, right: Option<str>, op: str)
     -> Option<Option<str>> fails { NotFound, Diagnostic } {
-    if collation.is_empty() { return .None }
+    if collation.is_empty() || collation == "default" { return .None }
     let .Some(text) = left else { return .Some(.None) }
     let .Some(raw) = right else { return .Some(.None) }
     let locale = if collation == "pg_unicode_fast" || collation == "pg_c_utf8" { collation.clone() } else { "C" }
@@ -473,7 +496,10 @@ priv fn eval_collated_regex(_data: CatalogData, collation: str, left: Option<str
         if pattern[i] == 36 && i+1 == pattern.len() {
             return .Some(.Some(pg_bool(ends[points.len()] != op.starts_with("!"))))
         }
-        let atom = uc_regex_atom(pattern, mut i)?
+        let atom = uc_regex_atom(pattern, mut i)? catch {
+            NotFound {} if locale == "C" => return .None,
+            _ => ?,
+        }
         let q = if i < pattern.len() { pattern[i] } else { 0u64 }
         let repeat = q == 42 || q == 43
         let optional = q == 42 || q == 63
