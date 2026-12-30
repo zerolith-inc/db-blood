@@ -2,28 +2,25 @@
 'index' case, both a full scan and that index must return the fixed result.
 PostgreSQL copies the database to model the logical fork, not its cost.
 """
-from contextlib import ExitStack
 import json
-import os
+from contextlib import ExitStack
 from pathlib import Path
-import runpy
-import tempfile
 
 import psycopg
-from psycopg.sql import Identifier, SQL
+from psycopg.sql import SQL, Identifier
+
+from harness.reference import digest, reference_dsn
+from harness.sql import checked_paths, observe
 
 HERE = Path(__file__).resolve().parent
 CORPUS = HERE / "direct_sql.jsonl"
-compat = runpy.run_path(str(HERE / "compat.py"))
-observe = compat["observe"]
-checked_paths = runpy.run_path(str(HERE / "plans.py"))["checked_paths"]
 
 
 def check_schedule(cases):
     # Pin only the reviewed inputs, including Query boundaries and fork points.
     # PostgreSQL independently checks every expected response below.
     inputs = [[c["branch"], c.get("fork"), c.get("index"), c["sql"]] for c in cases]
-    if compat["digest"](inputs) != "ce8a6c5e939725d922b770649da6bebf003239f9225d183fe02a030309c2cbb5":
+    if digest(inputs) != "ce8a6c5e939725d922b770649da6bebf003239f9225d183fe02a030309c2cbb5":
         raise ValueError("changed M5 direct SQL schedule")
 
 
@@ -200,12 +197,5 @@ def replay(dsn):
 
 
 if __name__ == "__main__":
-    for key in list(os.environ):
-        if key.startswith("PG"):
-            del os.environ[key]
-    if socket := os.environ.get("ZDB_REFERENCE_SOCKET"):
-        replay(psycopg.conninfo.make_conninfo(host=socket, port=5432, user="postgres",
-                                              dbname="postgres", connect_timeout=3))
-    else:
-        with tempfile.TemporaryDirectory(dir="/tmp") as tmp, compat["endpoint"](Path(tmp) / "ref") as dsn:
-            replay(dsn)
+    with reference_dsn() as dsn:
+        replay(dsn)

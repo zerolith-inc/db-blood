@@ -1,16 +1,16 @@
 """Compare session-private tables and the unchanged pgJDBC pool transcript."""
 import os
-from pathlib import Path
-import runpy
 import socket
 import sys
 import tempfile
+from pathlib import Path
 
 import psycopg
 
-probe = runpy.run_path(str(Path(__file__).with_name("bytea_process.py")))
-local, client = probe["local"], probe["client"]
-command, check, values = probe["command"], probe["check"], probe["values"]
+from harness import local, wire
+from harness.jdbc import jdbc_comparison
+from harness.sql import check, command, local_dsn, values
+
 TABLE = 'CREATE TEMP TABLE "Draft"(k bigint PRIMARY KEY)'
 
 
@@ -22,9 +22,7 @@ def keys(conn, name, expected, state="IDLE"):
 def bound_views(conn):
     # Bind the permanent table, then shadow it. A second portal sees
     # the temporary table as of Bind even after the same session writes.
-    frames = local["frames"]
-    wire = frames["wire"]
-    sync = wire["message"](b"S")
+    sync = wire.message(b"S")
     active = (b"Z", b"T")
     with socket.socket(fileno=os.dup(conn.pgconn.socket)) as sock, sock.makefile("rb") as reader:
         sock.settimeout(5)
@@ -32,14 +30,14 @@ def bound_views(conn):
         def exchange(request, *expected):
             sock.sendall(request + sync)
             for frame in (*expected, active):
-                check(request, frame, frames["receive"](reader))
+                check(request, frame, wire.receive(reader))
 
         def bind(name):
             sql = 'SELECT k FROM "Draft" ORDER BY k'
-            exchange(wire["parse"](name, sql) + wire["bind"](name, name), wire["PARSED"], wire["BOUND"])
+            exchange(wire.parse(name, sql) + wire.bind(name, name), wire.PARSED, wire.BOUND)
 
         def simple(sql, tag):
-            exchange(wire["message"](b"Q", wire["string"](sql)), wire["complete"](tag), active)
+            exchange(wire.query(sql), wire.complete(tag), active)
 
         bind("before")
         simple(TABLE, "CREATE TABLE")
@@ -47,7 +45,7 @@ def bound_views(conn):
         bind("after")
         simple('INSERT INTO "Draft" VALUES (4)', "INSERT 0 1")
         for name, value in [("before", b"9"), ("after", b"3")]:
-            exchange(wire["execute"](name), wire["row"](value), wire["complete"]("SELECT 1"))
+            exchange(wire.execute(name), wire.row(value), wire.complete("SELECT 1"))
 
 
 def readback(conn):
@@ -108,7 +106,7 @@ def exercise(conn):
 
 def compare(reference_dsn, target_dsn):
     """Replay on an empty main or the dbname from a fresh branch creation receipt."""
-    client["compat"]["jdbc_comparison"](reference_dsn, target_dsn, check)
+    jdbc_comparison(reference_dsn, target_dsn, check)
     for dsn in (reference_dsn, target_dsn):
         with psycopg.connect(dsn, autocommit=True) as conn:
             exercise(conn)
@@ -123,13 +121,13 @@ def compare(reference_dsn, target_dsn):
 def main(executable):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        local["configure"](root)
-        port = local["free_port"]()
-        with local["postgres_reference"](root, port):
-            dsn = client["local_dsn"](local["HOST"], port)
-            with local["running"](executable, root / "db", local["free_port"]()) as (_, conn):
+        local.configure(root)
+        port = local.free_port()
+        with local.postgres_reference(root, port):
+            dsn = local_dsn(local.HOST, port)
+            with local.running(executable, root / "db", local.free_port()) as (_, conn):
                 compare(dsn, conn.info.dsn)
-        with local["running"](executable, root / "db", local["free_port"]()) as (_, conn):
+        with local.running(executable, root / "db", local.free_port()) as (_, conn):
             readback(conn)
         print("Blood matched pgJDBC 42.7.8 and session-private table checks including restart.")
 

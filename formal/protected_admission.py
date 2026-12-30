@@ -1,9 +1,7 @@
 """Observe foreground grants by durable write order on the local SQL server."""
-from contextlib import ExitStack, closing, contextmanager
 import http.client
 import json
 import os
-from pathlib import Path
 import runpy
 import select
 import signal
@@ -12,12 +10,15 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import ExitStack, closing, contextmanager
+from pathlib import Path
 
 import psycopg
 
+from harness import wire
+
 workspace = runpy.run_path(str(Path(__file__).with_name("local_workspace.py")))
 local, cli, check = (workspace[key] for key in ("local", "cli", "check"))
-frames = local["frames"]
 
 
 @contextmanager
@@ -81,13 +82,13 @@ def burst(stack, conn, start, count):
     # Each complete Simple Query commits separately. All frames fit in one
     # socket read. Do not infer execution order from TCP response timing.
     sock, reader = raw_socket(stack, conn)
-    sock.sendall(b"".join(frames["message"](b"Q", frames["string"](
+    sock.sendall(b"".join(wire.message(b"Q", wire.string(
         f"INSERT INTO items VALUES ({i},'ok')")) for i in range(start, start + count)))
 
     def drain():
         for _ in range(count):
-            check(frames["receive"](reader), frames["complete"]("INSERT 0 1"))
-            check(frames["receive"](reader), (b"Z", b"I"))
+            check(wire.receive(reader), wire.complete("INSERT 0 1"))
+            check(wire.receive(reader), (b"Z", b"I"))
 
     return drain
 
@@ -115,17 +116,17 @@ def cancel_queued(proc, main, work):
                        "COMMIT" if explicit else "INSERT INTO items VALUES (5,'next')")
             cut = cli("history")["cut"]
             with during_burst(proc, cut, 60) as until:
-                sock.sendall(b"".join(frames["message"](b"Q", frames["string"](sql)) for sql in queries))
+                sock.sendall(b"".join(wire.query(sql) for sql in queries))
                 drain = burst(stack, main, 200 if explicit else 100, 60)
                 check(until(main.pgconn.socket), [main.pgconn.socket])
                 check(select.select([sock], [], [], 0)[0], [])
                 cancel = local["send_cancel"](stack, work)
                 until(sock)
                 local["cancel_eof"](cancel)
-                check(frames["receive"](reader), (b"E", [b"C57014"]))
-                check(frames["receive"](reader), (b"Z", b"E" if explicit else b"I"))
-            check(frames["receive"](reader), frames["complete"]("ROLLBACK" if explicit else "INSERT 0 1"))
-            check(frames["receive"](reader), (b"Z", b"I"))
+                check(wire.receive(reader), (b"E", [b"C57014"]))
+                check(wire.receive(reader), (b"Z", b"E" if explicit else b"I"))
+            check(wire.receive(reader), wire.complete("ROLLBACK" if explicit else "INSERT 0 1"))
+            check(wire.receive(reader), (b"Z", b"I"))
             drain()
             check(work.execute("SELECT * FROM items ORDER BY id").fetchall(),
                   [(1, "base"), (2, "keep"), (5, "next")])
@@ -134,19 +135,18 @@ def cancel_queued(proc, main, work):
 def cancel_extended(proc, main, work):
     # Flush cannot exempt the next Parse from the foreground queue.
     # Its cancellation must discard Bind and Execute through Sync.
-    wire = frames["wire"]
     with ExitStack() as stack:
         sock, reader = raw_socket(stack, work)
         with during_burst(proc, cli("history")["cut"], 60) as until:
-            sock.sendall(wire["message"](b"H") + wire["parse"]("", "DELETE FROM items")
-                         + wire["bind"]("", "") + wire["execute"]("") + wire["message"](b"S"))
+            sock.sendall(wire.message(b"H") + wire.parse("", "DELETE FROM items")
+                         + wire.bind("", "") + wire.execute("") + wire.message(b"S"))
             drain = burst(stack, main, 300, 60)
             check(until(main.pgconn.socket, sock), [main.pgconn.socket])
             cancel = local["send_cancel"](stack, work)
             until(sock)
             local["cancel_eof"](cancel)
-            check(frames["receive"](reader), (b"E", [b"C57014"]))
-        check(frames["receive"](reader), (b"Z", b"I"))
+            check(wire.receive(reader), (b"E", [b"C57014"]))
+        check(wire.receive(reader), (b"Z", b"I"))
         drain()
         check(work.execute("SELECT * FROM items ORDER BY id").fetchall(), [(1, "base"), (2, "keep")])
 
@@ -154,28 +154,27 @@ def cancel_extended(proc, main, work):
 def cancel_replacement(proc, main, work):
     # PostgreSQL 18.7: block SELECT behind ACCESS EXCLUSIVE, cancel at
     # its ungranted relation lock, then try the old DELETE after recovery.
-    wire = frames["wire"]
-    sync, idle = wire["message"](b"S"), (b"Z", b"I")
-    bind = wire["bind"]("", "")
+    sync, idle = wire.message(b"S"), (b"Z", b"I")
+    bind = wire.bind("", "")
     select_sql = "SELECT * FROM items"
     cases = [
         (bind + sync, False),
-        (wire["describe"](b"S", "") + sync, False),
-        (wire["execute"]("") + sync, False),
-        (wire["message"](b"P", b"\0bad") + sync, False),
-        (wire["message"](b"Q", b"bad"), False),
-        (wire["parse"]("", select_sql) + sync, True),
-        (wire["message"](b"Q", frames["string"](select_sql)), True),
+        (wire.describe(b"S", "") + sync, False),
+        (wire.execute("") + sync, False),
+        (wire.message(b"P", b"\0bad") + sync, False),
+        (wire.message(b"Q", b"bad"), False),
+        (wire.parse("", select_sql) + sync, True),
+        (wire.query(select_sql), True),
     ]
     for i, (request, replaces) in enumerate(cases):
         with ExitStack() as stack:
             sock, reader = raw_socket(stack, work)
 
             def pair():
-                return frames["receive"](reader), frames["receive"](reader)
+                return wire.receive(reader), wire.receive(reader)
 
-            sock.sendall(wire["parse"]("", "DELETE FROM items") + sync)
-            check(pair(), (wire["PARSED"], idle))
+            sock.sendall(wire.parse("", "DELETE FROM items") + sync)
+            check(pair(), (wire.PARSED, idle))
             with during_burst(proc, cli("history")["cut"], 12) as until:
                 sock.sendall(request)
                 drain = burst(stack, main, 600 + i * 12, 12)
@@ -183,15 +182,15 @@ def cancel_replacement(proc, main, work):
                 cancel = local["send_cancel"](stack, work)
                 until(sock)
                 local["cancel_eof"](cancel)
-                check(frames["receive"](reader), (b"E", [b"C57014"]))
-            check(frames["receive"](reader), idle)
+                check(wire.receive(reader), (b"E", [b"C57014"]))
+            check(wire.receive(reader), idle)
             drain()
             if replaces:
-                sock.sendall(bind + wire["execute"]("") + sync)
+                sock.sendall(bind + wire.execute("") + sync)
                 check(pair(), ((b"E", [b"C26000"]), idle))
             else:
                 sock.sendall(bind + sync)
-                check(pair(), (wire["BOUND"], idle))
+                check(pair(), (wire.BOUND, idle))
             check(work.execute("SELECT * FROM items ORDER BY id", prepare=False).fetchall(), [(1, "base"), (2, "keep")])
 
 
@@ -263,27 +262,26 @@ def sync_while_locked(proc, main, holder, waiter):
         sock, reader = raw_socket(stack, holder)
         remaining = 8
         with stepping(proc) as until:
-            sock.sendall(frames["message"](b"S") * remaining)
+            sock.sendall(wire.message(b"S") * remaining)
             finish = burst(stack, main, 80, 1)
             while main.pgconn.socket not in until(main.pgconn.socket, sock):
-                check(frames["receive"](reader), (b"Z", b"T"))
+                check(wire.receive(reader), (b"Z", b"T"))
                 remaining -= 1
                 if not remaining:
                     raise AssertionError("explicit Sync pipeline drained before main")
         finish()
         for _ in range(remaining):
-            check(frames["receive"](reader), (b"Z", b"T"))
+            check(wire.receive(reader), (b"Z", b"T"))
         check(select.select([waiter.pgconn.socket], [], [], 0)[0], [])
 
 
 def sync_release(proc, stack, connect, main, spare, a, x, *, cancel=False, full=False):
     holder, waiter = connect("A"), connect("A")
-    wire = frames["wire"]
     sock, reader = raw_socket(stack, holder)
-    sock.sendall(wire["parse"]("", "UPDATE items SET label='held' WHERE id=2")
-                 + wire["bind"]("", "") + wire["execute"]("") + wire["message"](b"H"))
-    for frame in (wire["PARSED"], wire["BOUND"], frames["complete"]("UPDATE 1")):
-        check(frames["receive"](reader), frame)
+    sock.sendall(wire.parse("", "UPDATE items SET label='held' WHERE id=2")
+                 + wire.bind("", "") + wire.execute("") + wire.message(b"H"))
+    for frame in (wire.PARSED, wire.BOUND, wire.complete("UPDATE 1")):
+        check(wire.receive(reader), frame)
 
     cut = cli("history")["cut"]
     with stepping(proc) as until:
@@ -296,7 +294,7 @@ def sync_release(proc, stack, connect, main, spare, a, x, *, cancel=False, full=
         # rotation check, leave another grant ready to prevent an idle poll.
         drain_spare = burst(stack, spare, (398 if full else 399) if cancel else 400, 1 if cancel else 2)
         until(spare.pgconn.socket)
-        sock.sendall(wire["message"](b"S"))
+        sock.sendall(wire.message(b"S"))
         if cancel:
             gate = Path(os.environ["ZEROLITH_STATE_DIR"]) / "commit"
             if full:
@@ -314,7 +312,7 @@ def sync_release(proc, stack, connect, main, spare, a, x, *, cancel=False, full=
                 gate.unlink(missing_ok=True)
         else:
             drain = burst(stack, main, 400, 12)
-    check(frames["receive"](reader), (b"Z", b"I"))
+    check(wire.receive(reader), (b"Z", b"I"))
     if cancel:
         local["cancel_eof"](request)
         local["completion"](waiter, [{"error": "57014"}], "IDLE")
@@ -403,12 +401,12 @@ def expired_query(proc, stack, connect, main):
     sock, reader = raw_socket(stack, idle)
 
     def empty_reply():
-        check(frames["receive"](reader), (b"I", b""))
-        check(frames["receive"](reader), (b"Z", b"I"))
+        check(wire.receive(reader), (b"I", b""))
+        check(wire.receive(reader), (b"Z", b"I"))
 
     remaining = 8
     with stepping(proc) as until:
-        sock.sendall(frames["message"](b"Q", frames["string"]("")) * remaining)
+        sock.sendall(wire.query("") * remaining)
         finish = burst(stack, main, 512, 1)
         while main.pgconn.socket not in until(main.pgconn.socket, sock):
             empty_reply()

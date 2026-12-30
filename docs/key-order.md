@@ -12,6 +12,20 @@ The `key_order_cases` in the [contract](../.ael/key_order.k) provide reference e
 | `-1` and `0` | Compare two's complement representations most significant byte first | `ff ff` sorts after `00 00` |
 | Empty and `00` in DESC order | Invert only the raw bytes | Empty still sorts before `ff`, so the endpoints do not reverse |
 
+## Package boundary
+
+The [memkey package](../pkg/memkey/codec.blood) writes and reads signed
+integers and byte strings in either direction. It handles NULL tags and the
+exclusive end of a byte prefix. A reader consumes the tag before reading a
+non-null payload. The caller supplies the same field order for both operations.
+The package has no database dependencies, including in its tests.
+
+The [SQL adapter](../pkg/keys/codec.blood) chooses the NULL placement and
+maps SQL kinds and text constraints to these fields. The catalog adds its own
+namespace and locator. Building a posting needs only the lower key. The scan
+path derives the exclusive end from that same prefix. Extraction leaves the
+persisted bytes unchanged.
+
 ## Reference encoding
 
 - Add 32768 to the `int2` value and write it as two bytes, most significant byte first.

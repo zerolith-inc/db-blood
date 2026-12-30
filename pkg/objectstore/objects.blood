@@ -1,0 +1,85 @@
+namespace objectstore
+
+// An exact half-open range, with the full object extent and an opaque
+// version for comparing successive reads. A zero-length read probes the
+// object without downloading its contents, including on an empty object.
+pub struct Range {
+    data: Vec<u8>,
+    extent: u64,
+    version: str,
+}
+
+// Compare the validator returned with the object, or create it if absent.
+// Local publishers hold the destination lock across comparison and rename.
+// Reusing an immutable key always requires independent readback.
+pub shareable service Objects {
+    fn local() -> bool
+    fn cancel()
+    // Identify the exact object even across separate worker providers.
+    fn location(key: str) -> str fails { std.sys.IoError }
+    // One ordered remote page. An empty continuation marks the last page.
+    fn list(prefix: str, token: str, max_keys: u64) -> (Vec<str>, str) fails { std.sys.IoError }
+    fn get(key: str) -> Vec<u8> fails { std.sys.IoError }
+    fn read_range(key: str, offset: u64, length: u64) -> Range fails { std.sys.IoError }
+    fn versioned(key: str) -> (Vec<u8>, str) fails { std.sys.IoError }
+    fn publish(key: str, data: [u8], tag: str) -> bool fails { std.sys.IoError }
+}
+
+priv fn local_versioned(key: str) -> (Vec<u8>, str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read_regular_bounded_nofollow(key, std.sys.MAX_FILE_LEN)?
+    (data.view_of().to_vec(), std.enc.hex_str(std.crypto.sha256(data.view_of())))
+}
+
+pub layer LocalObjects: Objects needs { std.sys.Fs } {
+    fn local() -> bool { true }
+    fn location(key: str) -> str { key.clone() }
+
+    // Local namespace checks need descriptor-relative file types and raw names.
+    fn list(prefix: str, _token: str, _max_keys: u64) -> (Vec<str>, str) fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .Invalid, path: prefix.clone() }
+    }
+
+    fn get(key: str) -> Vec<u8> fails { std.sys.IoError } {
+        std.sys.Fs.read(key)?
+    }
+
+    fn cancel() {}
+
+    fn read_range(key: str, offset: u64, length: u64) -> Range fails { std.sys.IoError } {
+        let file = std.sys.Fs.open(key, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move file)
+        let stat = std.sys.Fs.stat_fd(file)?
+        if stat.kind != .File || stat.nlink != 1 || stat.len > std.sys.MAX_FILE_LEN ||
+            offset > stat.len || length > stat.len - offset {
+            fail std.sys.IoError { kind: .Invalid, path: key.clone() }
+        }
+        let data = std.sys.Fs.read_exact_at(file, offset, length)?
+        let after = std.sys.Fs.stat_fd(file)?
+        if after.len != stat.len || after.changed.ns != stat.changed.ns {
+            fail std.sys.IoError { kind: .Invalid, path: key.clone() }
+        }
+        Range { data, extent: stat.len, version: "${stat.dev}:${stat.inode}:${stat.inode_hi}:${stat.changed.ns}" }
+    }
+
+    fn versioned(key: str) -> (Vec<u8>, str) fails { std.sys.IoError } {
+        local_versioned(key)?
+    }
+
+    fn publish(key: str, data: [u8], tag: str) -> bool fails { std.sys.IoError } {
+        if tag.is_empty() {
+            if std.sys.Fs.exists(key)? { return false }
+            std.sys.Fs.write_durable(key, data, .Stable)?
+            return true
+        }
+        let matches = try {
+            let (_, validator) = local_versioned(key)?
+            validator == tag
+        } catch {
+            std.sys.IoError { kind: .NotFound, .. } => false,
+            _ => ?
+        }
+        if !matches { return false }
+        std.sys.Fs.write_durable(key, data, .Stable)?
+        true
+    }
+}

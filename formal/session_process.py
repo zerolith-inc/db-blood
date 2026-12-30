@@ -1,13 +1,12 @@
 """Compare Active Record's startup settings and transaction scopes over libpq."""
 import json
-from pathlib import Path
-import runpy
 import sys
+from pathlib import Path
 
 import psycopg
 
-probe = runpy.run_path(str(Path(__file__).with_name("bytea_process.py")))
-check, command, values = (probe[k] for k in ("check", "command", "values"))
+from harness.probe import run
+from harness.sql import check, command, values
 
 
 def show(conn, name, expected, state="IDLE"):
@@ -66,4 +65,4 @@ def exercise(conn):
 
 
 if __name__ == "__main__":
-    probe["run"](sys.argv[1] if len(sys.argv) > 1 else None, exercise, defaults)
+    run(sys.argv[1] if len(sys.argv) > 1 else None, exercise, defaults)

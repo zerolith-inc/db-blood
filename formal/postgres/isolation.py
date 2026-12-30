@@ -9,7 +9,6 @@ from itertools import product
 import psycopg
 from psycopg.pq import TransactionStatus
 
-
 # Rows are holders, columns are requesters. X means conflict between sessions.
 TABLE = {
     "ACCESS SHARE":           ".......X",
@@ -29,10 +28,6 @@ ROW = {
 }
 
 
-def connect():
-    return psycopg.connect(host=os.environ["ZDB_REFERENCE_SOCKET"], autocommit=True, prepare_threshold=None)
-
-
 def outcome(conn, sql):
     try:
         cur = conn.execute(sql)
@@ -44,12 +39,15 @@ def outcome(conn, sql):
 
 
 class Isolation(unittest.TestCase):
+    def connect(self):
+        return psycopg.connect(host=os.environ["ZDB_REFERENCE_SOCKET"], autocommit=True, prepare_threshold=None)
+
     def setUp(self):
-        self.a = a = connect()
+        self.a = a = self.connect()
         self.addCleanup(a.close)
-        self.b = connect()
+        self.b = self.connect()
         self.addCleanup(self.b.close)
-        self.monitor = connect()
+        self.monitor = self.connect()
         self.addCleanup(self.monitor.close)
         self.pool = ThreadPoolExecutor(max_workers=1)
         self.addCleanup(self.pool.shutdown)
@@ -331,7 +329,7 @@ class Isolation(unittest.TestCase):
             ("idle_in_transaction_session_timeout", "25P03"),
             ("transaction_timeout", "25P04"),
         ]:
-            with self.subTest(setting=setting), connect() as c:
+            with self.subTest(setting=setting), self.connect() as c:
                 if setting != "idle_session_timeout":
                     c.execute("BEGIN")
                     c.execute(psycopg.sql.SQL("UPDATE {}.accounts SET v=99").format(

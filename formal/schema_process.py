@@ -1,18 +1,12 @@
 """PostgreSQL 18.7 and Blood namespaces through the public libpq endpoint."""
-import json
-from pathlib import Path
-import runpy
 import sys
 
 import psycopg
+from psycopg import pq
 
-probe = runpy.run_path(str(Path(__file__).with_name("bytea_process.py")))
-check, command, values, pq = (probe[k] for k in ("check", "command", "values", "pq"))
-
-
-def statement(orm, index):
-    fixture = Path(__file__).with_name("postgres") / "orm" / f"{orm}.jsonl"
-    return json.loads(fixture.read_text().splitlines()[index])["sql"].split(": ", 1)[1].encode()
+from harness.orm import statement
+from harness.probe import run
+from harness.sql import check, command, values
 
 
 def namespace(conn, name, state="IDLE", *, exists=True):
@@ -119,5 +113,5 @@ def exercise(conn):
 
 if __name__ == "__main__":
     ids = []
-    probe["run"](sys.argv[1] if len(sys.argv) > 1 else None,
+    run(sys.argv[1] if len(sys.argv) > 1 else None,
                  lambda conn: ids.append(exercise(conn)), lambda conn: readback(conn, ids[-1]))

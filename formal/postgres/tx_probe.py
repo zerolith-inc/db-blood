@@ -1,21 +1,20 @@
 """Compare one-key schedules with PostgreSQL, TLC traces and a statement-view oracle."""
-from contextlib import ExitStack, contextmanager
-from itertools import product
 import json
-from pathlib import Path
 import re
-import runpy
 import select
 import shutil
 import subprocess
 import tempfile
 import time
+from contextlib import ExitStack, contextmanager
+from itertools import product
+from pathlib import Path
 
 from psycopg import pq
 
+from harness.sql import observe, response
+
 HERE = Path(__file__).resolve().parent
-queries = runpy.run_path(str(HERE / "queries.py"))
-observe = queries["observe"]
 FAILURE = Path("target/evidence/tx-probe.json")
 LEVELS = ("read uncommitted", "read committed", "repeatable read", "serializable")
 CREATE = "CREATE TABLE tx_probe(id int PRIMARY KEY, v int NOT NULL)"
@@ -149,7 +148,7 @@ def wait_edge(clients):
         if select.select([clients["B"].socket], [], [], 0)[0]:
             clients["B"].consume_input()
             if not clients["B"].is_busy():
-                raise AssertionError(("B finished before release", queries["response"](clients["B"].get_result())))
+                raise AssertionError(("B finished before release", response(clients["B"].get_result())))
         sql = f"SELECT {a} = ANY(pg_blocking_pids({b}))"
         if command(clients["C"], sql)["rows"] == [["t"]]:
             return
@@ -173,7 +172,7 @@ def execute(clients, level, plan, events):
         actor, sql = SQL[step]
         if pending is not None and actor == "B":
             conn = clients["B"]
-            results = [queries["response"](r) for r in iter(conn.get_result, None)]
+            results = [response(r) for r in iter(conn.get_result, None)]
             event = dict(sql=pending, results=results, state=pq.TransactionStatus(conn.transaction_status).name)
             pending = None
         else:

@@ -180,6 +180,25 @@ def scenario(exe, root):
         cli("budget", "set", "postgres", "--execution-ms", "1")
         oversized = ",".join(f"({i},'large')" for i in range(1000, 2000))
         denied(main, "INSERT INTO t VALUES " + oversized, "53400")
+        used = cli("budget", "show", "postgres")["spent"]["execution_ms"]
+        cli("budget", "set", "postgres", "--execution-ms", str(used + 5))
+        stream = b"".join(f"{i}\tlarge\n".encode() for i in range(1000, 61000)) + b"1\t2\t3\n"
+        try:
+            with main.cursor().copy("COPY t FROM STDIN") as copy:
+                copy.write(stream)
+        except psycopg.Error as exc:
+            check(exc.sqlstate, "53400")
+        else:
+            raise AssertionError("expected COPY execution limit 53400")
+        check(cli("budget", "show", "postgres")["spent"]["execution_ms"], used + 5)
+        used = cli("budget", "show", "postgres")["spent"]["execution_ms"]
+        cli("budget", "set", "postgres", "--execution-ms", str(used + 20))
+        main.execute("BEGIN")
+        with main.cursor().copy("COPY t FROM STDIN") as copy:
+            for i in range(1000, 1050):
+                copy.write(f"{i}\tsmall\n".encode())
+        main.execute("ROLLBACK")
+        check(cli("budget", "show", "postgres")["spent"]["execution_ms"] < used + 20, True)
         cli("budget", "set", "postgres", "--rows", "1")
         check(main.execute("SELECT * FROM t ORDER BY k").fetchall(), [(1, "target"), (2, "source")])
 

@@ -129,25 +129,27 @@ priv fn encode_blocks(c: Catalog) -> Vec<Vec<u8>> fails { Error } {
         meta.push_u64_le(node.prior)
     }
     blocks.push(meta)
-    for node in c.nodes {
-        let run = Vec.with_capacity_u8(24)
-        run.push_u64_le(node.id)
-        let mixed = !node.versions.is_empty()
-        run.push_str(if mixed { "ZBR3" } else if !node.authors.is_empty() { "ZBR2" } else { "ZBR1" })
-        run.push_u64_le(node.branch)
-        if mixed {
-            run.push_u64_le(node.authors.len())
-            for by in node.authors {
-                run.push_u64_le(by.version)
-                put_actor(mut run, by.actor)?
-            }
-            run.push_u64_le(node.versions.len())
-            for version in node.versions { run.push_u64_le(version) }
-        } else if !node.authors.is_empty() { put_actor(mut run, node.authors[0].actor)? }
-        put_changes(mut run, node.changes, if mixed { std.sys.MAX_FILE_LEN } else { commit.MAX_ENTRY_SIZE })?
-        blocks.push(run)
-    }
+    for node in c.nodes { blocks.push(encode_node(node)?) }
     blocks
+}
+
+priv fn encode_node(node: Node) -> Vec<u8> fails { Error } {
+    let run = Vec.with_capacity_u8(24)
+    run.push_u64_le(node.id)
+    let mixed = !node.versions.is_empty()
+    run.push_str(if mixed { "ZBR3" } else if !node.authors.is_empty() { "ZBR2" } else { "ZBR1" })
+    run.push_u64_le(node.branch)
+    if mixed {
+        run.push_u64_le(node.authors.len())
+        for by in node.authors {
+            run.push_u64_le(by.version)
+            put_actor(mut run, by.actor)?
+        }
+        run.push_u64_le(node.versions.len())
+        for version in node.versions { run.push_u64_le(version) }
+    } else if !node.authors.is_empty() { put_actor(mut run, node.authors[0].actor)? }
+    put_changes(mut run, node.changes, if mixed { std.sys.MAX_FILE_LEN } else { commit.MAX_ENTRY_SIZE })?
+    run
 }
 
 priv fn project_directory(mut live: Vec<Root>, mut pins: Vec<Root>, receipts: Vec<Receipt>) -> bool {
@@ -161,9 +163,8 @@ priv fn project_directory(mut live: Vec<Root>, mut pins: Vec<Root>, receipts: Ve
     true
 }
 
-priv fn parse_blocks(blocks: Vec<Vec<u8>>) -> Option<Catalog> {
-    if blocks.is_empty() { return .None }
-    let r = std.bytes.Reader.new(blocks[0])
+priv fn parse_directory(meta: [u8], runs: u64) -> Option<Catalog> {
+    let r = std.bytes.Reader.new(meta)
     if r.u64_le()? != std.u64.MAX { return .None }
     let format = r.take(4)?
     let timed = std.bytes.eq(format, "ZBC5")
@@ -213,39 +214,58 @@ priv fn parse_blocks(blocks: Vec<Vec<u8>>) -> Option<Catalog> {
     let live = read_roots(mut r)?
     let pins = read_roots(mut r)?
     if !project_directory(mut live, mut pins, receipts) { return .None }
-    if r.remaining() != (blocks.len() - 1) * 16 { return .None }
+    if r.remaining() % 16 != 0 || r.remaining() / 16 != runs { return .None }
     let nodes: Vec<Node> = []
-    for i in 1..blocks.len() {
-        let id = r.u64_le()?
-        let prior = r.u64_le()?
-        let run = std.bytes.Reader.new(blocks[i])
-        if run.u64_le()? != id { return .None }
-        let format = run.take(4)?
-        let mixed = std.bytes.eq(format, "ZBR3")
-        if !mixed && blocks[i].len() > commit.MAX_ENTRY_SIZE { return .None }
-        let attributed = std.bytes.eq(format, "ZBR2")
-        if !mixed && !attributed && !std.bytes.eq(format, "ZBR1") { return .None }
-        let branch = run.u64_le()?
-        let authors: Vec<SqlWrite> = []
-        let versions: Vec<u64> = []
-        if mixed {
-            let n = run.u64_le()?
-            if n > run.remaining() / 8 { return .None }
-            for _ in 0..n { authors.push(.{ version: run.u64_le()?, branch, actor: read_actor(mut run)? }) }
-            let rows = run.u64_le()?
-            if rows == 0 || rows > run.remaining() / 16 { return .None }
-            for _ in 0..rows { versions.push(run.u64_le()?) }
-        } else if attributed { authors.push(.{ version: id, branch, actor: read_actor(mut run)? }) }
-        let count = run.u32_le()?.to_u64()
-        let changes = read_changes(mut run, count)?
-        if !run.is_empty() { return .None }
-        nodes.push(.{ id, branch, prior, changes, versions, authors })
+    for _ in 0..runs {
+        nodes.push(.{ id: r.u64_le()?, prior: r.u64_le()?, branch: 0, changes: [] })
     }
     .Some(.{ version, floor, nodes, live, pins, readers: [], times, receipts, spent, writes, directory, elapsed })
 }
 
+priv fn parse_node(data: [u8], entry: Node) -> Option<Node> {
+    let run = std.bytes.Reader.new(data)
+    let id = run.u64_le()?
+    if id != entry.id { return .None }
+    let format = run.take(4)?
+    let mixed = std.bytes.eq(format, "ZBR3")
+    if !mixed && data.len() > commit.MAX_ENTRY_SIZE { return .None }
+    let attributed = std.bytes.eq(format, "ZBR2")
+    if !mixed && !attributed && !std.bytes.eq(format, "ZBR1") { return .None }
+    let branch = run.u64_le()?
+    let authors: Vec<SqlWrite> = []
+    let versions: Vec<u64> = []
+    if mixed {
+        let n = run.u64_le()?
+        if n > run.remaining() / 8 { return .None }
+        for _ in 0..n { authors.push(.{ version: run.u64_le()?, branch, actor: read_actor(mut run)? }) }
+        let rows = run.u64_le()?
+        if rows == 0 || rows > run.remaining() / 16 { return .None }
+        for _ in 0..rows { versions.push(run.u64_le()?) }
+    } else if attributed { authors.push(.{ version: id, branch, actor: read_actor(mut run)? }) }
+    let count = run.u32_le()?.to_u64()
+    let changes = read_changes(mut run, count)?
+    if !run.is_empty() { return .None }
+    .Some(.{ id, branch, prior: entry.prior, changes, versions, authors })
+}
+
+// The directory lists exactly one entry per subsequent run. No caller
+// can observe the partially populated catalog before graph validation.
+priv fn admit_block(mut c: Catalog, index: u64, count: u64, data: [u8], recovery: bool) fails { Error } {
+    if index == 0 {
+        c = parse_directory(data, count - 1) ?? fail Error.Corrupt
+    } else {
+        let node = parse_node(data, c.nodes[index - 1]) ?? fail Error.Corrupt
+        c.nodes[index - 1] = move node
+    }
+    if index + 1 == count {
+        if !valid_graph(c, recovery) { fail Error.Corrupt }
+        c = indexed(move c)
+    }
+}
+
 priv fn decode_blocks(blocks: Vec<Vec<u8>>, recovery: bool = false) -> Catalog fails { Error } {
-    let .Some(c) = parse_blocks(blocks) else { fail .Corrupt }
-    if !valid_graph(c, recovery) { fail .Corrupt }
-    indexed(move c)
+    if blocks.is_empty() { fail Error.Corrupt }
+    let c = initial()
+    for i in 0..blocks.len() { admit_block(mut c, i, blocks.len(), blocks[i], recovery)? }
+    c
 }

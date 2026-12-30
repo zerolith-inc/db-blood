@@ -1,30 +1,27 @@
 """Exercise authenticated libpq and pgJDBC startup on a disposable loopback server."""
-from contextlib import ExitStack
 import os
-from pathlib import Path
-import runpy
 import secrets
 import socket
 import ssl
-from struct import pack
 import subprocess
 import tempfile
 import warnings
+from contextlib import ExitStack
+from pathlib import Path
+from struct import pack
 
 import psycopg
 from psycopg.pq import TransactionStatus
+
+from harness.reference import clear_pg_env
+from harness.sql import observe, psql
+from harness.wire import ACTIVE, FAILED, IDLE, NESTED, NO_TX, complete, message, receive, status, string
 
 
 def check(label, actual, expected):
     if actual != expected:
         raise AssertionError(f"{label}: expected {expected!r}, got {actual!r}")
 
-
-frames = runpy.run_path(str(Path(__file__).with_name("simple_frames.py")))
-complete, string = frames["complete"], frames["string"]
-IDLE = (b"Z", b"I")
-ACTIVE = (b"Z", b"T")
-FAILED = (b"Z", b"E")
 
 # Session, stage, SQL, expected ParameterStatus (None means no notification).
 SETTINGS = [
@@ -51,16 +48,10 @@ SETTINGS = [
 ]
 
 
-def status(name):
-    return b"S", string("application_name") + string(name)
-
-
 SET = complete("SET")
 BEGIN = complete("BEGIN")
 ROLLBACK = complete("ROLLBACK")
 COMMIT = complete("COMMIT")
-NO_TX = (b"N", [b"SWARNING", b"VWARNING", b"C25P01", b"Mthere is no transaction in progress"])
-NESTED = (b"N", [b"SWARNING", b"VWARNING", b"C25001", b"Mthere is already a transaction in progress"])
 # One row per Query, including all frames through ReadyForQuery.
 BOUNDARIES = [
     ("first", "begin", "BEGIN", [BEGIN, ACTIVE]),
@@ -187,9 +178,8 @@ def jdbc_mutations(actual):
 
 
 def transaction_clients(params):
-    client = runpy.run_path(str(Path(__file__).with_name("local_server.py")))
     dsn = psycopg.conninfo.make_conninfo(**params)
-    check("psql warnings", client["psql"](dsn, "SET application_name = 'foo'; COMMIT; BEGIN; BEGIN; ROLLBACK"),
+    check("psql warnings", psql(dsn, "SET application_name = 'foo'; COMMIT; BEGIN; BEGIN; ROLLBACK"),
           (0, b"SET\nCOMMIT\nBEGIN\nBEGIN\nROLLBACK\n", b"WARNING:  25P01\nWARNING:  25001\n"))
 
     with psycopg.connect(dsn, application_name="first", autocommit=True) as db:
@@ -198,7 +188,7 @@ def transaction_clients(params):
 
         def query(sql, tags, warnings, name, state):
             notices.clear()
-            observed = client["observe"](db.pgconn, sql)
+            observed = observe(db.pgconn, sql)
             check(sql, observed, dict(sql=sql, results=tags, state=state))
             check(sql, notices, [("WARNING", code) for code in warnings])
             check(sql, db.info.parameter_status("application_name"), name)
@@ -232,10 +222,10 @@ def jdbc_startup(port, passfile, *, local=False):
 
         def query(session, stage, sql):
             _, sock, reader = sessions[session]
-            sock.sendall(frames["message"](b"Q", string(sql)))
+            sock.sendall(message(b"Q", string(sql)))
             response = []
             while not response or response[-1][0] != b"Z":
-                response.append(frames["receive"](reader))
+                response.append(receive(reader))
             actual[stage] = response
 
         for session, stage, sql, _ in SETTINGS + BOUNDARIES:
@@ -362,7 +352,7 @@ def rejected_startups(port, cert, user, database):
     """Check refusals on a server that requires TLS for this login."""
     def fatal(sock, code):
         with sock, sock.makefile("rb") as reader:
-            check(code, frames["receive"](reader, fatal=True), (b"E", [b"C" + code.encode()]))
+            check(code, receive(reader, fatal=True), (b"E", [b"C" + code.encode()]))
             check("closed", reader.read(1), b"")
 
     # An unknown database gives the same reply, before any challenge.
@@ -423,9 +413,7 @@ def session(work, port):
 
 def run(work):
     # Keep inherited libpq connection settings away from both local connections.
-    for name in list(os.environ):
-        if name.startswith("PG"):
-            del os.environ[name]
+    clear_pg_env()
     data = work / "data"
     subprocess.run(["initdb", "-D", data, "-U", "postgres", "--no-locale", "-E", "UTF8",
                     "--auth-local=trust", "--auth-host=reject"], check=True, stdout=subprocess.DEVNULL)

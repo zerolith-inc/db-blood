@@ -1,13 +1,12 @@
 """Replay the executor's heap and B-tree limits as literal Simple Queries."""
 import os
-from pathlib import Path
 import random
-import runpy
 import string
 
 import psycopg
 
-observe = runpy.run_path(str(Path(__file__).with_name("queries.py")))["observe"]
+from harness.sql import observe
+
 SAMPLE = "".join(random.Random(42).choices(string.ascii_letters, k=3000))
 LIMIT = {"error": "54000"}
 TEXT = [["v", 25, -1]]

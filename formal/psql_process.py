@@ -1,15 +1,19 @@
 """Run unmodified psql 18.7 and compare the catalog results behind its display."""
-from copy import deepcopy
 import json
-from pathlib import Path
 import runpy
 import subprocess
 import sys
+from copy import deepcopy
+from functools import partial
+from pathlib import Path
+
+from harness import dml
+from harness.extended import check
+from harness.sql import observe, psql
 
 HERE = Path(__file__).resolve().parent
-dml = runpy.run_path(str(HERE / "psql_dml.py"))
-client = dml["client"]
-check = dml["check"]
+
+check_client = runpy.run_path(str(HERE / "postgres/local_server.py"))["check_client"]
 
 # PostgreSQL 18.7 PQftable and PQftablecol pairs in describe_results.jsonl order.
 # Computed outputs have no origin. Built-in catalog identifiers are fixed.
@@ -78,15 +82,10 @@ Indexes:
 
 
 def catalog_scalars(conn, longest):
-    def expect(sql, result):
-        observed = client["observe"](conn, sql)
-        reference = dict(sql=sql, results=[result], state="IDLE")
-        check(sql, observed, reference)
-        return observed
+    expect = partial(dml.expect, conn)
 
     def select(sql, fields, rows):
-        return expect(sql, dict(tag=f"SELECT {len(rows)}", fields=[[name, oid, -1] for name, oid in fields],
-                                rows=rows))
+        return dml.select(conn, sql, [[name, oid, -1] for name, oid in fields], rows)
 
     public = " FROM pg_catalog.pg_namespace WHERE nspname='public'"
     indexed = " FROM pg_catalog.pg_class WHERE relname='notes'"
@@ -98,7 +97,7 @@ def catalog_scalars(conn, longest):
                    [["id", "bigint", "public"], ["body", "text", "public"]])
     changed = deepcopy(names)
     changed["results"][0]["rows"][0][1:] = ["20", "2200"]
-    dml["reject_change"]("unrendered catalog OIDs", changed, names)
+    dml.reject_change("unrendered catalog OIDs", changed, names)
     select("SELECT conname,pg_catalog.pg_get_constraintdef(oid) FROM pg_catalog.pg_constraint "
            "WHERE conname IN ('notes_pkey','notes_body_not_null') ORDER BY conname",
            [("conname", 19), ("pg_get_constraintdef", 25)],
@@ -114,7 +113,7 @@ def catalog_scalars(conn, longest):
                    [boolean] * 5, [[None, "t", None, None, "f"]])
     changed = deepcopy(truth)
     changed["results"][0]["rows"][0][0] = "f"
-    dml["reject_change"]("unknown IN", changed, truth)
+    dml.reject_change("unknown IN", changed, truth)
 
     select("SELECT CASE WHEN false THEN 1 ELSE '001' END, CASE relhasindex WHEN 'yes' THEN 'ok' END, "
            "'on'=relhasindex, relhasindex IN (NULL,'1'), '000'=relchecks, relchecks='00', relkind='row'" + indexed,
@@ -126,7 +125,7 @@ def catalog_scalars(conn, longest):
                      "AND relname='notes'", [("relname", 19)], [["notes"]])
     changed = deepcopy(matched)
     changed["results"][0].update(tag="SELECT 0", rows=[])
-    dml["reject_change"]("mixed IN row selection", changed, matched)
+    dml.reject_change("mixed IN row selection", changed, matched)
     select("SELECT relkind IN ('row','z'::text), relkind NOT IN ('row','z'::text,NULL), "
            "relkind IN ('row',relname), relkind=relname, relkind ~ '^r$'" + indexed,
            [boolean] * 5, [["t", "f", "t", "f", "t"]])
@@ -158,7 +157,7 @@ def catalog_scalars(conn, longest):
         grouped = select(sql, [boolean], [[value]])
         changed = deepcopy(grouped)
         changed["results"][0]["rows"] = [["f" if value == "t" else "t"]]
-        dml["reject_change"]("IN query level", changed, grouped)
+        dml.reject_change("IN query level", changed, grouped)
 
     def ordered(left, right):
         return f"SELECT {left} AS n,{right} AS n{public} ORDER BY n"
@@ -211,7 +210,7 @@ def catalog_scalars(conn, longest):
         pair = select(sorted_pair(first, second), [("n", 19)] * 2, [["public", "public"]])
         changed = deepcopy(pair)
         changed["results"][0] = dict(error="42702", statement_position=str(len(pair["sql"])))
-        dml["reject_change"]("equivalent subquery ordering", changed, pair)
+        dml.reject_change("equivalent subquery ordering", changed, pair)
     for first, second in [
         ("1", "n.nspname DESC"), ("1", "oid"), ("1", "1,oid"),
         ("oid,1", "1,oid"), ("oid", "pg_namespace.oid"),
@@ -231,7 +230,7 @@ def catalog_scalars(conn, longest):
                     [["PRIMARY KEY (id)", None, None, "bigint"]])
     changed = deepcopy(strict)
     changed["results"][0]["rows"][0][1] = "PRIMARY KEY (id)"
-    dml["reject_change"]("ignored NULL argument", changed, strict)
+    dml.reject_change("ignored NULL argument", changed, strict)
 
     for sql in [
         "SELECT 1 FROM pg_catalog.pg_namespace a, pg_catalog.pg_namespace a WHERE false",
@@ -243,7 +242,7 @@ def catalog_scalars(conn, longest):
         duplicate = expect(sql, dict(error="42712"))
         changed = deepcopy(duplicate)
         changed["results"][0]["error"] = "42702"
-        dml["reject_change"]("duplicate range name", changed, duplicate)
+        dml.reject_change("duplicate range name", changed, duplicate)
     select("SELECT (SELECT a.nspname FROM pg_catalog.pg_namespace a WHERE a.nspname='public') "
            "FROM pg_catalog.pg_class a WHERE a.relname='notes'", [("nspname", 19)], [["public"]])
     expect("SELECT (SELECT a.nspname FROM pg_catalog.pg_class a WHERE false) FROM pg_catalog.pg_namespace a WHERE false",
@@ -263,7 +262,7 @@ def catalog_scalars(conn, longest):
                       [("nspname", 19)] * 2, [["public", "public"]])
     changed = deepcopy(repeated)
     changed["results"][0]["fields"][1][1] = 25
-    dml["reject_change"]("duplicate target type", changed, repeated)
+    dml.reject_change("duplicate target type", changed, repeated)
     select("SELECT nspname,pg_namespace.nspname" + public + " ORDER BY nspname",
            [("nspname", 19)] * 2, [["public", "public"]])
     select("SELECT nspname::text AS n,nspname::text AS n" + public + " ORDER BY n",
@@ -323,7 +322,7 @@ def catalog_scalars(conn, longest):
         error = expect(sql, dict(error=code, statement_position=str(position)))
         changed = deepcopy(error)
         changed["results"][0]["statement_position"] = "0"
-        dml["reject_change"]("catalog error position", changed, error)
+        dml.reject_change("catalog error position", changed, error)
 
     # The grouped array is evaluated before the first comparison. A row
     # variable instead leaves separate, short-circuiting comparisons.
@@ -336,7 +335,7 @@ def catalog_scalars(conn, longest):
         changed = deepcopy(error)
         changed["results"][0] = dict(tag="SELECT 1", fields=[["?column?", 16, -1]],
                                      rows=[["t" if op == "IN" else "f"]])
-        dml["reject_change"]("skipped grouped input", changed, error)
+        dml.reject_change("skipped grouped input", changed, error)
 
     def union(left, right):
         return f"SELECT {left}{empty} UNION SELECT {right}{empty}"
@@ -345,7 +344,7 @@ def catalog_scalars(conn, longest):
         result = select(union(left, right), [("?column?", oid)], [])
         changed = deepcopy(result)
         changed["results"][0]["fields"][0][1] = 705
-        dml["reject_change"]("empty UNION descriptor", changed, result)
+        dml.reject_change("empty UNION descriptor", changed, result)
     select(union("oid", "oid") + " ORDER BY 1", [("oid", 26)], [])
     select("SELECT pg_relation_is_publishable(oid)" + empty, [("pg_relation_is_publishable", 16)], [])
     for sql, code, position in [
@@ -366,7 +365,7 @@ def catalog_scalars(conn, longest):
         error = expect(sql, dict(error=code, statement_position=str(position)))
         changed = deepcopy(error)
         changed["results"][0]["error"] = "00000"
-        dml["reject_change"]("skipped catalog binding", changed, error)
+        dml.reject_change("skipped catalog binding", changed, error)
 
     # A malformed supported array must preserve PostgreSQL's input error
     # and position, and roll back the preceding write in the same Query.
@@ -382,11 +381,11 @@ def catalog_scalars(conn, longest):
          dict(error="42703", statement_position=str(len(prefix) + 46))),
     ]:
         sql = prefix + query
-        check(sql, client["observe"](conn, sql), dict(sql=sql, results=[dict(tag="INSERT 0 1"), failure], state="IDLE"))
-        count = expect("SELECT count(*) FROM probe", dml["count"](0))
+        check(sql, observe(conn, sql), dict(sql=sql, results=[dict(tag="INSERT 0 1"), failure], state="IDLE"))
+        count = expect("SELECT count(*) FROM probe", dml.count(0))
         changed = deepcopy(count)
         changed["results"][0]["rows"] = [["1"]]
-        dml["reject_change"]("implicit batch committed", changed, count)
+        dml.reject_change("implicit batch committed", changed, count)
     for expr, field, value in [("'{ok}'::text[]", ("text", 1009), "{ok}"), ("NULL::int4[]", ("int4", 1007), None),
                                ("NULL::uuid[]", ("uuid", 2951), None)]:
         sql = "SELECT " + expr + public
@@ -414,7 +413,7 @@ def catalog_scalars(conn, longest):
         error = expect(sql, dict(error="42703", statement_position=str(sql.index("absent") + 1)))
         changed = deepcopy(error)
         changed["results"] = valid["results"]
-        dml["reject_change"]("unchecked publication reference", changed, error)
+        dml.reject_change("unchecked publication reference", changed, error)
 
 
 def index_keywords(conn):
@@ -427,7 +426,7 @@ def index_keywords(conn):
         check("PostgreSQL keyword categories and quoting", sorted(actual), sorted(rendered))
         changed = actual.copy()
         changed[changed.index(("order", "R", '"order"'))] = ("order", "U", '"order"')
-        dml["reject_change"]("wrong keyword category", sorted(changed), sorted(rendered))
+        dml.reject_change("wrong keyword category", sorted(changed), sorted(rendered))
 
     # Keep each catalog small and reuse the same index names after rollback.
     query = b"""SELECT pg_catalog.pg_get_indexdef(i.indexrelid, 0, true)
@@ -447,48 +446,48 @@ def index_keywords(conn):
         check("keyword index definitions", actual, sorted(expected))
         if any(word == "order" for word, _, _ in batch):
             changed = [definition.replace('"order"', 'order') for definition in actual]
-            dml["reject_change"]("unquoted reserved identifier", sorted(changed), sorted(expected))
+            dml.reject_change("unquoted reserved identifier", sorted(changed), sorted(expected))
         check("rollback", conn.exec_(b"ROLLBACK").command_status, b"ROLLBACK")
 
 
 def exercise(dsn):
     check("psql version", subprocess.check_output(["psql", "--version"]).strip(), b"psql (PostgreSQL) 18.7")
-    queries, oid = client["check_client"](dsn)
+    queries, oid = check_client(dsn)
     # Reissue the verified hidden queries, including the one with no semicolon.
     expected = [json.loads(line) for line in (HERE / "describe_results.jsonl").read_text().splitlines()]
     check("catalog statement count", len(queries), 11)
-    conn = dml["connect"](dsn)
+    conn = dml.connect(dsn)
     try:
         for i, (query, result, origins) in enumerate(zip(queries, expected, ORIGINS, strict=True)):
             if i == 0:
                 result["rows"][0][0] = oid
             result["origins"] = origins
             sql = query.decode()
-            observed = client["observe"](conn, sql, origins=True)
+            observed = observe(conn, sql, origins=True)
             reference = dict(sql=sql, results=[result], state="IDLE")
             check(sql, observed, reference)
             changed = deepcopy(observed)
             changed["results"][0]["origins"][0][1] += 1
-            dml["reject_change"]("incorrect source attribute", changed, reference)
+            dml.reject_change("incorrect source attribute", changed, reference)
             if not result["rows"]:
                 changed = deepcopy(observed)
                 changed["results"][0]["fields"][0][1] = 0
-                dml["reject_change"](sql, changed, reference)
+                dml.reject_change(sql, changed, reference)
         longest = "a" * 63
         for name, title in [(longest, longest), ("hello$world", "hello$world"), ('"my.notes"', "my.notes")]:
             script = f"CREATE TABLE {name} (k bigint);\n\\t off\n\\d public.{name}\n"
             display = (f'CREATE TABLE\nTable "public.{title}"\n'
                        'Column|Type|Collation|Nullable|Default\nk|bigint|||\n')
-            check(name, client["psql"](dsn, script, script=True), (0, display.encode(), b""))
+            check(name, psql(dsn, script, script=True), (0, display.encode(), b""))
         catalog_scalars(conn, longest)
         index_keywords(conn)
     finally:
         conn.finish()
-    check("transactional catalog", client["psql"](dsn, VARIANT, script=True), (0, DISPLAY, b""))
-    check("unknown attribute", client["psql"](dsn, "SELECT c.absent FROM pg_catalog.pg_class c"),
+    check("transactional catalog", psql(dsn, VARIANT, script=True), (0, DISPLAY, b""))
+    check("unknown attribute", psql(dsn, "SELECT c.absent FROM pg_catalog.pg_class c"),
           (1, b"", b"ERROR:  42703\n"))
     print("psql 18.7 CRUD, recovery, 11 catalog results, negative controls, DDL and keyword quoting matched.")
 
 
 if __name__ == "__main__":
-    dml["run"](exercise)
+    dml.run(exercise)

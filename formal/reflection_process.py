@@ -1,17 +1,17 @@
 """Compare SQLAlchemy's single and multi-table FK reflection and the underlying Bind results."""
 import json
-from pathlib import Path
-import runpy
 import sys
 import tempfile
+from pathlib import Path
 
 import psycopg
-from psycopg import pq
 import sqlalchemy as sa
+from psycopg import pq
 
-probe = runpy.run_path(str(Path(__file__).with_name("foreign_process.py")))
-local, check = probe["local"], probe["check"]
-SOURCE = probe["SOURCE"] / "sqlalchemy.jsonl"
+from harness import local, orm
+from harness.sql import check, local_dsn, query
+
+SOURCE = orm.SOURCE / "sqlalchemy.jsonl"
 SQL = json.loads(SOURCE.read_text().splitlines()[13])["sql"].removeprefix("execute <unnamed>: ")
 FK = dict(name="books_author_id_fkey", constrained_columns=["author_id"], referred_schema=None,
           referred_table="authors", referred_columns=["id"], options={}, comment=None)
@@ -22,12 +22,12 @@ BOOK = [b"books", b"books_author_id_fkey", b"FOREIGN KEY (author_id) REFERENCES 
 
 def native(port, create):
     engine = sa.create_engine("postgresql+psycopg://", connect_args={
-        "host": local["HOST"], "port": port, "dbname": "main", "user": "postgres",
+        "host": local.HOST, "port": port, "dbname": "main", "user": "postgres",
     })
     try:
         with engine.begin() as conn:
             if create:
-                for statement in probe["create"]("sqlalchemy"):
+                for statement in orm.create("sqlalchemy"):
                     conn.exec_driver_sql(statement)
             inspect = sa.inspect(conn)
             check("books FK", [FK], inspect.get_foreign_keys("books"))
@@ -81,7 +81,7 @@ def observe(conn):
     check("NULL array equality", [(None, True)], rows)
     for alias in ("c", "pg_class"):
         sql = f"SELECT pg_catalog.pg_class.relname FROM pg_catalog.pg_class AS {alias}"
-        local["query"](conn, sql, [dict(error="42P01", statement_position="8")])
+        query(conn, sql, [dict(error="42P01", statement_position="8")])
     conn.execute("BEGIN")
     conn.execute("CREATE TEMP TABLE books(id integer)")
     check("visibility", [(False, "p"), (True, "t")], conn.execute("""
@@ -95,11 +95,11 @@ def observe(conn):
 def main(executable=None):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        local["configure"](root)
-        port = local["free_port"]()
-        with local["postgres_reference"](root, port):
+        local.configure(root)
+        port = local.free_port()
+        with local.postgres_reference(root, port):
             native(port, True)
-            with psycopg.connect(local["client"]["local_dsn"](local["HOST"], port), autocommit=True) as conn:
+            with psycopg.connect(local_dsn(local.HOST, port), autocommit=True) as conn:
                 observe(conn)
                 try:
                     check("wrong key", [BOOK], bound(conn.pgconn, b"other"))
@@ -109,10 +109,10 @@ def main(executable=None):
                     raise AssertionError("missed wrong table")
         print("PostgreSQL 18.7 matched SQLAlchemy FK reflection and rejected the mutation.", flush=True)
         if executable:
-            with local["running"](executable, root / "db", port) as (_, conn):
+            with local.running(executable, root / "db", port) as (_, conn):
                 native(port, True)
                 observe(conn)
-            with local["running"](executable, root / "db", port) as (_, conn):
+            with local.running(executable, root / "db", port) as (_, conn):
                 native(port, False)
                 reflect(conn)
             print("Blood matched both native reflection calls and repeated Bind through restart.")

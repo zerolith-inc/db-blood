@@ -1,20 +1,20 @@
 """Compare Active Record startup and regenerate built-in type metadata from PostgreSQL 18.7."""
-from collections import Counter
 import json
 import os
-from pathlib import Path
-import runpy
 import subprocess
 import sys
 import tempfile
+from collections import Counter
+from pathlib import Path
 
 import psycopg
+
+from harness import local
+from harness.sql import check, command, local_dsn
 
 ROOT = Path(__file__).resolve().parent
 SOURCE = ROOT / "postgres" / "orm" / "active_record.jsonl"
 GENERATED = ROOT.parent / "pkg" / "executor" / "builtin_types.blood"
-probe = runpy.run_path(str(ROOT / "bytea_process.py"))
-local, check = probe["local"], probe["check"]
 TYPES = """
 SELECT t.oid, t.typname, t.oid::regtype::text, t.typarray, t.typcollation, t.typtype,
        t.typnotnull, t.typdelim, t.typelem, t.typinput::text, t.typbasetype, t.typinput::oid,
@@ -65,7 +65,7 @@ def observe(conn):
     results = []
     for index, sql in enumerate(requests):
         if index in (0, 1, 2, 4, 8):
-            probe["command"](conn, sql, "SHOW" if index == 8 else "SET")
+            command(conn, sql, "SHOW" if index == 8 else "SET")
             continue
         for fmt in (0, 1):
             result = conn.pgconn.exec_params(sql.encode(), None, result_format=fmt)
@@ -102,16 +102,16 @@ ActiveRecord::Base.establish_connection(adapter: "postgresql", host: ENV.fetch("
 end
 """
     subprocess.run(["ruby", "-e", ruby], check=True, timeout=30,
-                   env=dict(os.environ, PGHOST=local["HOST"], PGPORT=str(port), PGDATABASE="main"))
+                   env=dict(os.environ, PGHOST=local.HOST, PGPORT=str(port), PGDATABASE="main"))
 
 
 def main(arg):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        local["configure"](root)
-        port = local["free_port"]()
-        dsn = local["client"]["local_dsn"](local["HOST"], port)
-        with local["postgres_reference"](root, port):
+        local.configure(root)
+        port = local.free_port()
+        dsn = local_dsn(local.HOST, port)
+        with local.postgres_reference(root, port):
             with psycopg.connect(dsn, autocommit=True) as conn:
                 source = generate(conn)
                 if arg == "--generate":
@@ -130,7 +130,7 @@ def main(arg):
             else:
                 raise AssertionError("missing type escaped comparison")
             print("PostgreSQL 18.7 and Active Record 7.2.3 startup matched, missing type rejected.", flush=True)
-        with local["running"](arg, root / "db", port) as (_, conn):
+        with local.running(arg, root / "db", port) as (_, conn):
             compare(expected, observe(conn))
             startup(port)
         check("regenerate built-in catalog", source, GENERATED.read_text())

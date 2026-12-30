@@ -1,20 +1,22 @@
 """Run the native ORM migrations and independent observers on clean loopback databases."""
 import os
-from pathlib import Path
 import runpy
 import sys
 import tempfile
+from pathlib import Path
 from urllib.parse import quote
 
 import psycopg
 
-local = runpy.run_path(str(Path(__file__).with_name("local_process.py")))
+from harness import local
+from harness.reference import clear_pg_env
+
 orm = runpy.run_path(str(Path(__file__).with_name("postgres") / "orm.py"))
 
 
 def exercise(name, project, port, database, password):
     orm["prepare"](project)
-    host = local["HOST"]
+    host = local.HOST
     url = f"postgresql://postgres:{quote(password, safe='')}@{host}:{port}/{quote(database, safe='')}?sslmode=disable"
     orm["workload"](name, project, host, port, database, url)
     with psycopg.connect(host=host, port=port, user="postgres", dbname=database) as observer:
@@ -30,7 +32,7 @@ def compare(name, reference_port, target_port, database="main"):
         print(f"{name}: PostgreSQL 18.7 passed", flush=True)
         exercise(name, root / "target", target_port, database, password)
         if database != "main":
-            with psycopg.connect(host=local["HOST"], port=target_port, user="postgres",
+            with psycopg.connect(host=local.HOST, port=target_port, user="postgres",
                                  dbname="main", autocommit=True) as parent:
                 for table in ("authors", "books"):
                     try:
@@ -42,18 +44,16 @@ def compare(name, reference_port, target_port, database="main"):
 
 
 def main(executable):
-    for key in list(os.environ):
-        if key.startswith("PG"):
-            del os.environ[key]
+    clear_pg_env()
     failures = []
     for name in orm["CLIENTS"]:
         with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
             root = Path(tmp)
-            local["configure"](root)
-            reference = local["free_port"]()
-            with local["postgres_reference"](root, reference):
-                target = local["free_port"]()
-                with local["running"](executable, root / "db", target):
+            local.configure(root)
+            reference = local.free_port()
+            with local.postgres_reference(root, reference):
+                target = local.free_port()
+                with local.running(executable, root / "db", target):
                     try:
                         compare(name, reference, target)
                     except Exception as error:

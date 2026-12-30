@@ -13,6 +13,7 @@ priv enum StartupFailure { Busy, InvalidStore, NoMajority, InvalidTls, PublicSec
 
 priv struct Client {
     principal: str = "postgres", meter: Option<TimeSlice> = .None,
+    copy_policy: u64 = 0, copy_credit: u64 = 0,
     watch: Watch = .Read, notified: bool = false,
     queued: u64 = 0,
     fd: i32, pid: u32, branch: Option<u64> = .None, login: pgwire.Handshake, session: executor.Session,
@@ -46,8 +47,15 @@ priv fn transfer(mut c: Client, writable: bool) -> bool needs { std.sys.Net, tls
     alive
 }
 
+// A normal reply owns the output buffer. A diagnostic may follow an
+// already queued prefix, which must stay ahead of it.
+priv fn Client.enqueue(mut c: Client, move bytes: Vec<u8>) {
+    if c.output.is_empty() { c.output = std.bytes.Bytes.from_vec(move bytes) }
+    else { c.output.push_bytes(bytes) }
+}
+
 priv fn refuse(mut c: Client, code: str, message: str) fails { pgwire.Error } {
-    c.output.push_bytes(pgwire.fatal(code, message)?)
+    c.enqueue(pgwire.fatal(code, message)?)
     c.closing = true
 }
 
@@ -174,7 +182,7 @@ priv fn admit(mut c: Client, verifier: pgwire.Verifier, cancel_only: bool, secur
         },
         _ => ?,
     }
-    if answer is .Some(pair) {
+    if move answer is .Some(pair) {
         let (reply, size) = pair
         c.input.consume(size)
         if c.login.encrypted() && c.stream.is_none() {
@@ -204,7 +212,7 @@ priv fn admit(mut c: Client, verifier: pgwire.Verifier, cancel_only: bool, secur
                 c.session.describe_connection(.{ user: c.login.user(), role: c.login.role(), database,
                     pid: c.pid, encrypted: c.login.encrypted() })
             }
-            c.output.push_bytes(reply)
+            c.enqueue(move reply)
         }
     }
 }
@@ -224,7 +232,7 @@ priv fn reject_target(mut c: Client, mut e: transactions.Engine)
     end_session(mut c, mut e, "57P01", "branch no longer available")?
 }
 
-// Buffer every complete CopyData at once. A stream of single bytes would
+// Consume every complete CopyData at once. A stream of single bytes would
 // otherwise need one pass of the event loop for each of them.
 priv fn copy_frames(mut c: Client, mut e: transactions.Engine) -> Option<executor.Reply>
     needs { std.sys.Clock, std.sys.Fs, commit.Events, executor.Pglz }
@@ -240,7 +248,7 @@ priv fn copy_frames(mut c: Client, mut e: transactions.Engine) -> Option<executo
             .Err(.UnknownTag) => { refuse(mut c, "08P01", "invalid frontend message type")?; break },
         }
         match message {
-            .Other('d', bytes) => if !c.session.copy_data(bytes) { reply = .Some(c.session.cancel(mut e, "54000")?) },
+            .Other('d', bytes) => if c.session.copy_data(bytes) is .Some(code) { reply = .Some(c.session.cancel(mut e, code)?) },
             // PostgreSQL ignores these too. libpq sends Sync with Execute.
             .Other('H' | 'S', _) => {},
             .Other('c', _) => reply = .Some(c.session.copy_done(mut e)?),
@@ -263,7 +271,7 @@ priv fn execute_frame(mut c: Client, mut e: transactions.Engine) -> Option<execu
             .Ok(.None) => return .None,
             .Ok(.Some(pair)) => {
                 let (message, size) = pair
-                c.input.consume(size)
+                defer c.input.consume(size)
                 match message {
                     .Terminate => { c.closing = true; return .None },
                     .Query(sql) => {
@@ -485,6 +493,7 @@ priv fn process_frame(mut c: Client, mut e: transactions.Engine)
     try {
         if start_meter(mut c, mut e)? is .Some(code) { interrupt_meter(mut c, mut e, code)?; return }
         dispatch(mut c, mut e)?
+        if c.query is .Copying && c.output.len() == 0 { refresh_meter(mut c, mut e, true)? }
         if c.query is .Waiting && start_meter(mut c, mut e)? is .Some(code) { stop_work(mut c, mut e, code)? }
     } catch {
         commit.Error.Unknown | branches.Error.Unavailable if !e.majority_log() => fail branches.Error.Unavailable,
@@ -522,7 +531,7 @@ priv fn prepare(mut c: Client, turn: u64) -> bool needs { std.sys.Net, tls.OpenS
         }
     }
     if !c.closing && c.login.ready() && c.output.len() == 0 && c.queued == 0 {
-        // Input rows only fill a buffer. Storing them needs a SQL turn.
+        // Only CopyDone admits the parsed rows for SQL execution.
         if c.query is .Copying {
             if !pgwire.copy_ends(c.input.view_of()) { return c.input.len() != 0 }
             c.queued = turn
@@ -730,7 +739,7 @@ priv fn end_session(mut c: Client, mut engine: transactions.Engine, code: str, m
 priv fn serve(path: str, network: Network, file: str, socket: Option<str>, leader: Option<Leader>)
     needs { tls.OpenSsl, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Random,
         std.sys.Unix, httpwire.Http,
-        commit.Events, parser.PgQuery, executor.Pglz, runtime.Objects, runtime.ArchiveWorker, std.tasks.Tasks }
+        commit.Events, parser.PgQuery, executor.Pglz, objectstore.Objects, runtime.ArchiveWorker, std.tasks.Tasks }
     fails { std.sys.IoError, std.os.Errno, commit.Error, branches.Error, pgwire.Error, pgwire.AdmissionError, std.Malformed, StartupFailure } {
     let raw = read_private(file, 4096)?
     let verifier = pgwire.Verifier.parse(std.text.from_utf8_slice(raw.view_of())?)?
@@ -739,7 +748,7 @@ priv fn serve(path: str, network: Network, file: str, socket: Option<str>, leade
     if leader is .Some(config) {
         let member = config.member
         let cluster: [u8; 16] = [0; 16]
-        if member.mode == .Create && !runtime.Objects.local() {
+        if member.mode == .Create && !objectstore.Objects.local() {
             let fresh = std.sys.Random.bytes(16)?
             for i in 0..16 { cluster[i] = fresh[i] }
         }
@@ -759,7 +768,7 @@ priv fn serve(path: str, network: Network, file: str, socket: Option<str>, leade
         },
         err => fail err,
     }
-    let profile: host.Profile = if runtime.Objects.local() { .Local } else { .SingleS3 }
+    let profile: host.Profile = if objectstore.Objects.local() { .Local } else { .SingleS3 }
     let local = try { host.Local.open_profile(path, profile)? } catch {
         std.sys.IoError { kind: .WouldBlock, .. } => fail StartupFailure.Busy,
         commit.Error.Corrupt | commit.Error.Invalid | branches.Error.Corrupt => fail StartupFailure.InvalidStore,
@@ -772,7 +781,7 @@ priv fn serve(path: str, network: Network, file: str, socket: Option<str>, leade
 // Both profiles own a recovered engine before binding the SQL socket.
 priv fn listen(mut engine: transactions.Engine, network: Network, security: Option<tls.Context>, verifier: pgwire.Verifier, socket: Option<str>, replicated: bool, db: types.DatabaseId)
     needs { tls.OpenSsl, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Random,
-        std.sys.Unix, httpwire.Http, commit.Events, parser.PgQuery, executor.Pglz, runtime.Objects, runtime.ArchiveWorker, std.tasks.Tasks }
+        std.sys.Unix, httpwire.Http, commit.Events, parser.PgQuery, executor.Pglz, objectstore.Objects, runtime.ArchiveWorker, std.tasks.Tasks }
     fails { std.sys.IoError, commit.Error, branches.Error, pgwire.Error } {
     let operator = command.Context { database: std.enc.hex_str(db.bytes), principal: "postgres" }
     let signals = std.sys.Signals.open([.Int, .Term])?
@@ -783,7 +792,7 @@ priv fn listen(mut engine: transactions.Engine, network: Network, security: Opti
     defer std.sync.Channel.release(move replies)
     let progress = ArchiveProgress {}
     defer close_progress(move progress)
-    if runtime.Objects.local() {
+    if objectstore.Objects.local() {
         serve_sql(mut engine, replicated, network, security, signals, verifier, operator, socket, work, replies, mut progress, false)?
         return
     }
@@ -793,7 +802,7 @@ priv fn listen(mut engine: transactions.Engine, network: Network, security: Opti
         let worker = fork { provide { commit.Silent } { archive_worker(work, replies, db) } }
         defer std.tasks.Task.join_ok(move worker)
         defer std.sync.Channel.close(work)
-        defer runtime.ArchiveWorker.cancel()
+        defer objectstore.Objects.cancel()
         // Never copy the listener or client sockets into the archive worker.
         let .Ok(.Ready) = try replies.recv() else { fail commit.Error.Unavailable }
         serve_sql(mut engine, replicated, network, security, signals, verifier, operator, socket, work, replies, mut progress, true)?

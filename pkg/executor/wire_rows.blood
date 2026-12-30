@@ -1,0 +1,77 @@
+namespace executor
+
+// Only pages with binary columns keep native values. Text columns in the
+// same projection still use the session's output conventions.
+@derive(Eq, Show)
+pub struct TypedRow { priv cells: Vec<keys.Value> }
+
+priv fn text_cell(oid: u64, value: keys.Value, zone: str) -> Option<str> fails { Diagnostic, catalog.Error } {
+    match value {
+        .Null => .None,
+        .Int4(n) => .Some("$n"),
+        .Bigint(n) => .Some("$n"),
+        .Bytea(bytes) => .Some(bytea_text(bytes)),
+        .Text(text) => .Some(session_text(oid, text, zone)?),
+        _ => fail catalog.Error.Corrupt,
+    }
+}
+
+priv fn typed_row(fetch: Fetch, fields: [Field], move values: Vec<keys.Value>, last: [u64]) -> TypedRow
+    fails { Diagnostic, catalog.Error } {
+    let cells: Vec<keys.Value> = []
+    for i in 0..fetch.sources.len() {
+        let pos = fetch.sources[i]
+        let oid = fields[i].oid
+        if pgcodec.result_format(fetch.formats, i) == 1 {
+            match values[pos] {
+                .Int4(n) if oid == 21 || oid == 23 => { cells.push(.Int4(n)); continue },
+                .Bigint(n) if oid == 20 => { cells.push(.Bigint(n)); continue },
+                .Bytea(_) if oid == 17 => {
+                    // Repeated projections may still need this same value.
+                    if last[pos] == i { cells.push(std.mem.replace(mut values[pos], .Null)) }
+                    else { cells.push(values[pos].clone()) }
+                    continue
+                },
+                _ => {},
+            }
+        }
+        let cell = text_cell(oid, values[pos], fetch.time_zone)?
+        cells.push(match move cell { .Some(text) => .Text(move text), .None => .Null })
+    }
+    .{ cells }
+}
+
+// COPY BINARY and DataRow share the count and length-prefixed field layout.
+pub fn TypedRow.write(row: TypedRow, mut out: std.bytes.Bytes, fields: [Field], formats: [u16])
+    fails { Diagnostic, std.Malformed } {
+    if row.cells.len() != fields.len() { fail std.Malformed { at: out.len() } }
+    out.push_u16_be(fields.len().to_u16())
+    for i in 0..fields.len() {
+        let oid = fields[i].oid
+        match row.cells[i] {
+            .Null => pgcodec.put_cell(mut out, .Null)?,
+            .Bytea(bytes) => pgcodec.put_cell(mut out, .Bytes(bytes))?,
+            .Int4(n) if oid == 21 => {
+                if n.to_i16().to_i32() != n { fail Diagnostic { code: "XX000" } }
+                pgcodec.put_cell(mut out, .Int2(n.to_i16()))?
+            },
+            .Int4(n) => pgcodec.put_cell(mut out, .Int4(n))?,
+            .Bigint(n) => pgcodec.put_cell(mut out, .Int8(n))?,
+            .Text(text) => write_text_cell(mut out, oid, text, pgcodec.result_format(formats, i))?,
+            _ => fail std.Malformed { at: out.len() },
+        }
+    }
+}
+
+pub fn write_text_cell(mut out: std.bytes.Bytes, oid: u64, text: str, format: u16) fails { Diagnostic, std.Malformed } {
+    if format == 0 {
+        if catalog.element_type(oid) == 0 { pgcodec.put_cell(mut out, .Bytes(text))? }
+        else {
+            let array = array_output(text)?
+            pgcodec.put_cell(mut out, .Bytes(array))?
+        }
+    } else {
+        let bytes = output_binary(oid, text)?
+        pgcodec.put_cell(mut out, .Bytes(bytes))?
+    }
+}

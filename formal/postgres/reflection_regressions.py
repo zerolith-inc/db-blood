@@ -1,12 +1,10 @@
 """PostgreSQL 18.7 regressions for extended UPDATE, deferred DDL and reflection."""
-from pathlib import Path
-import runpy
 import sys
 
 import sqlalchemy as sa
 
-probe = runpy.run_path(str(Path(__file__).parents[1] / "bytea_process.py"))
-command, check = probe["command"], probe["check"]
+from harness.probe import run
+from harness.sql import check, command
 
 
 def exercise(conn):
@@ -68,4 +66,4 @@ def exercise(conn):
 
 
 if __name__ == "__main__":
-    probe["run"](sys.argv[1], exercise, lambda _: None)
+    run(sys.argv[1], exercise)
