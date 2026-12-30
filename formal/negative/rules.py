@@ -226,6 +226,11 @@ RULES = [
      'state[r] \\in {"active", "aborted"} /\\ ~doomed[r]', "SoundRejection"),
     ("SerialPivot", "IF rCut >= wCut THEN TRUE\n    ELSE ~\\E m \\in Committed :",
      "IF TRUE THEN TRUE\n    ELSE ~\\E m \\in Committed :", "SoundRejection"),
+    ("SafeSnapshot", "IF Unsafe(cut[\"D\"])", "IF FALSE", "NoCycle"),
+    ("SafeSnapshot", "firstOut[p] # 0", "TRUE", "KeepSafeCut"),
+    ("SafeSnapshot", "CancelWait ==\n    /\\ state[\"D\"] = \"waiting\"\n    /\\ ~cancelled\n    /\\ state' = [state EXCEPT ![\"D\"] = \"new\"]\n    /\\ wait' = {}",
+     "CancelWait ==\n    /\\ state[\"D\"] = \"waiting\"\n    /\\ ~cancelled\n    /\\ state' = [state EXCEPT ![\"D\"] = \"new\"]\n    /\\ wait' = wait",
+     "CancelClearsWait"),
     ("AllocationOrder", "Max(high, live) + 1", "high + 1", "Disjoint"),
     ("AllocationOrder", "Max(high, live) + 1", 'Max(IF mode = "RR" THEN Cut ELSE high, live) + 1', "Disjoint"),
     ("AllocationOrder", "Max(high, ticket[t])", "ticket[t]", "PrivateBatch"),
@@ -318,7 +323,7 @@ def reject_other_rules():
 
 
 if __name__ == "__main__":
-    if len(RULES) < 206 or len({r[0] for r in RULES}) < 37:
+    if len(RULES) < 209 or len({r[0] for r in RULES}) < 38:
         raise AssertionError("missing TLC mutation")
     reject_tla_rules()
     reject_other_rules()

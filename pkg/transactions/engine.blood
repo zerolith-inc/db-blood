@@ -16,9 +16,13 @@ priv struct Transaction {
     access: branches.Access,
     level: Isolation,
     read_only: bool,
-    connection: u64 = 0, blocked_by: u64 = 0,
+    connection: u64 = 0, blocked_by: u64 = 0, blocked_key: i64 = 0,
     snapshot_taken: bool = false,
+    safe_wait: Vec<u64> = [],
+    advisory_results: Vec<bool> = [],
+    locked_mode: locks.Mode = .Update,
     reader: u64,
+    portal_depth: Option<u64> = .None,
     portals: Map<str, PortalView> = Map.new(),
     executing: bool,
     failed: bool,
@@ -72,6 +76,7 @@ pub linear struct Engine {
     priv accounts: Vec<Account> = [],
     priv backends: Map<u64,u32> = Map.new(),
     priv advisory: Vec<Advisory> = [],
+    priv deadlock_lines: Vec<str> = [],
     priv manager: locks.Manager,
     priv next: u64,
     priv trace: Option<Vec<branches.ReadSpan>>,
@@ -85,7 +90,17 @@ pub fn Engine.new(move db: branches.Database) -> Engine {
 // An open instance owns its transaction numbers, including after a reopen.
 pub fn Engine.instance_id(e: Engine) -> u64 { e.instance }
 
-pub fn Engine.lock_blocked(e: Engine, id: u64) -> bool { e.manager.blocked(id) }
+pub fn Engine.lock_blocked(e: Engine, id: u64) -> bool {
+    for tx in e.active {
+        if tx.id != id { continue }
+        if advisory_blocked(e, tx) { return true }
+        if !tx.safe_wait.is_empty() && !unsafe_snapshot(e, tx) {
+            for peer in e.active { if waiting_for_writer(tx, peer) { return true } }
+        }
+        break
+    }
+    e.manager.blocked(id)
+}
 
 // The connection survives commits and may own session advisory locks
 // even when it has no active transaction.
@@ -108,7 +123,12 @@ pub fn Engine.blocking_pids(e: Engine, id: u64) -> Map<u32,Vec<u32>> fails { Err
                 if other.id == owner && e.backends.get_cloned(other.connection) is .Some(other_pid) { pids.push(other_pid) }
             }
         }
-        if tx.blocked_by != 0 && e.backends.get_cloned(tx.blocked_by) is .Some(blocker) { pids.push(blocker) }
+        for other in e.active {
+            if waiting_for_writer(tx, other) && e.backends.get_cloned(other.connection) is .Some(other_pid) {
+                pids.push(other_pid)
+            }
+        }
+        if advisory_blocked(e, tx) && e.backends.get_cloned(tx.blocked_by) is .Some(blocker) { pids.push(blocker) }
         waits.insert(pid, move pids)
     }
     waits
@@ -121,22 +141,27 @@ priv fn owner_pid(e: Engine, owner: u64) -> u32 {
     owner.to_u32()
 }
 
+priv fn lock_wait_target(mode: locks.Mode, blocker: u64) -> str {
+    match mode {
+        .KeyShare | .Share | .NoKeyUpdate | .Update => "ShareLock on transaction $blocker",
+        .TableAccessShare => "AccessShareLock on relation",
+        .TableRowShare => "RowShareLock on relation",
+        .TableRowExclusive => "RowExclusiveLock on relation",
+        .TableShareUpdateExclusive => "ShareUpdateExclusiveLock on relation",
+        .TableShare => "ShareLock on relation",
+        .TableShareRowExclusive => "ShareRowExclusiveLock on relation",
+        .TableExclusive => "ExclusiveLock on relation",
+        .TableAccessExclusive => "AccessExclusiveLock on relation",
+    }
+}
+
 pub fn Engine.deadlock_detail(e: Engine) -> str {
+    if !e.deadlock_lines.is_empty() { return std.text.join(e.deadlock_lines, "\n") }
     let lines: Vec<str> = []
     for (waiter, mode, blocker) in e.manager.deadlock_cycle() {
         let wpid = owner_pid(e, waiter)
         let bpid = owner_pid(e, blocker)
-        let target = match mode {
-            .KeyShare | .Share | .NoKeyUpdate | .Update => "ShareLock on transaction $blocker",
-            .TableAccessShare => "AccessShareLock on relation",
-            .TableRowShare => "RowShareLock on relation",
-            .TableRowExclusive => "RowExclusiveLock on relation",
-            .TableShareUpdateExclusive => "ShareUpdateExclusiveLock on relation",
-            .TableShare => "ShareLock on relation",
-            .TableShareRowExclusive => "ShareRowExclusiveLock on relation",
-            .TableExclusive => "ExclusiveLock on relation",
-            .TableAccessExclusive => "AccessExclusiveLock on relation",
-        }
+        let target = lock_wait_target(mode, blocker)
         lines.push("Process $wpid waits for $target; blocked by process $bpid.")
     }
     std.text.join(lines, "\n")
@@ -284,6 +309,7 @@ priv fn start_with(mut e: Engine, i: u64, admission: Result<(branches.Access, u6
         .Ok(pair) => pair,
         .Err(err) => { e.reject(e.active[i].id)?; fail err },
     }
+    e.active[i].advisory_results.clear()
     e.active[i].access = access
     e.active[i].reader = reader
     let prior_edits = e.active[i].edits.entries.len()
@@ -313,6 +339,7 @@ priv fn finish_reader(mut e: Engine, i: u64) fails { branches.Error } {
 pub fn Engine.end_statement(mut e: Engine, id: u64) fails { Error, branches.Error } {
     let i = require_state(e, id, true)?
     e.active[i].executing = false
+    e.active[i].portal_depth = .None
     e.active[i].temp.selected = false
     e.active[i].locked = .None
     // Seal the statement here. Its dispatch owns I/O and must sync the

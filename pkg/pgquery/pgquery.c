@@ -193,16 +193,26 @@ static bool projection(Tape *t, SelectStmt *s) {
 static bool locking(Tape *t, List *clauses, const char *table) {
     if (!clauses) return tag(t, 0);
     LockingClause *lock = (LockingClause *)one(clauses);
-    if (!lock || lock->type != T_LockingClause) return false;
-    // Only FOR UPDATE carries an executable policy in Locations.
-    int policy = lock->strength == 4 ? 2 + lock->waitPolicy : 1;
-    if (!tag(t, policy)) return false;
-    for (int i = 0; i < count(lock->lockedRels); i++) {
+    if (!lock || lock->type != T_LockingClause || lock->strength < 1 || lock->strength > 4 ||
+        lock->waitPolicy < 0 || lock->waitPolicy > 2) return false;
+    if (!tag(t, lock->strength) || !tag(t, lock->waitPolicy)) return false;
+    int total = count(lock->lockedRels);
+    int kept = 0, err_kind = 0, err_loc = 0;
+    for (int i = 0; i < total; i++) {
+        if (!is(lock->lockedRels->elements[i], T_RangeVar)) return false;
+        if (err_kind) break;
         RangeVar *r = (RangeVar *)lock->lockedRels->elements[i];
-        if (r->schemaname || r->catalogname) return tag(t, 1) && position(t, r->location);
-        if (strcmp(r->relname, table)) return tag(t, 2) && position(t, r->location);
+        if (!r->relname) return false;
+        kept++;
+        if (r->schemaname || r->catalogname) { err_kind = 1; err_loc = r->location; }
+        else if (strcmp(r->relname, table)) { err_kind = 2; err_loc = r->location; }
     }
-    return tag(t, 0);
+    if (!word(t, kept)) return false;
+    for (int i = 0; i < kept; i++) {
+        RangeVar *r = (RangeVar *)lock->lockedRels->elements[i];
+        if (!string(t, r->relname)) return false;
+    }
+    return tag(t, err_kind) && (!err_kind || position(t, err_loc));
 }
 
 static bool select_rows(Tape *t, SelectStmt *s) {

@@ -1,0 +1,105 @@
+namespace executor
+
+priv fn lock_privilege(state: catalog.Authorization, user: str, name: str, mode: u64) -> bool {
+    if mode == 1 && catalog.allowed(state, user, false, name, "select") { return true }
+    if mode <= 3 && catalog.allowed(state, user, false, name, "insert") { return true }
+    for action in ["update", "delete", "truncate", "maintain"] {
+        if catalog.allowed(state, user, false, name, action) { return true }
+    }
+    false
+}
+
+priv fn lock_table(mut e: transactions.Engine, s: Session, targets: [(str,str)], number: u64, nowait: bool, timed: bool, mut deadline: u64)
+    -> Option<Output> needs { std.sys.Fs, std.sys.Clock, commit.Events }
+    fails { Diagnostic, transactions.Error, branches.Error, catalog.Error } {
+    if !(s.state is .InTrans) {
+        fail Diagnostic { code: "25P01", message: "LOCK TABLE can only be used in transaction blocks" }
+    }
+    let mode: locks.Mode = match number {
+        1 => .TableAccessShare, 2 => .TableRowShare, 3 => .TableRowExclusive, 4 => .TableShareUpdateExclusive,
+        5 => .TableShare, 6 => .TableShareRowExclusive, 7 => .TableExclusive, 8 => .TableAccessExclusive,
+        _ => fail Diagnostic { code: "0A000" },
+    }
+    let pending = e.pending_relation(s.tx)?
+    let user = current_user(s)
+    for (schema, table) in targets {
+        let display = if schema.is_empty() { table.clone() } else { "$schema.$table" }
+        let name = relation_name(schema, table)
+        if schema.is_empty() && setting(s, "search_path").is_some() {
+            name = path_relation(mut e, s, name, false, 0)?
+        }
+        let key = catalog.table_key(name)?
+        if pending is .Some(target) && target != key { continue }
+        pending = .None
+        if schema.is_empty() && e.temporary_exists(s.tx, key)? { continue }
+        if !schema.is_empty() && schema != "public" && e.lock_catalog(s.tx, catalog.schema_key(schema)?)?.is_none() {
+            fail Diagnostic { code: "3F000", message: "schema \"$schema\" does not exist" }
+        }
+        let .Some(definition) = e.lock_catalog(s.tx, key)? else {
+            fail Diagnostic { code: "42P01", message: "relation \"$display\" does not exist" }
+        }
+        if definition.is_empty() {
+            fail Diagnostic { code: "42809", message: "cannot lock relation \"$table\"", detail: "This operation is not supported for indexes." }
+        }
+        if user != "postgres" {
+            let state = catalog.authorization(e.lock_catalog(s.tx, catalog.authorization_key())?)?
+            let (space, _) = relation_parts(name)
+            if !catalog.allowed(state, user, true, space, "usage") {
+                fail Diagnostic { code: "42501", message: "permission denied for schema $space" }
+            }
+            if !lock_privilege(state, user, name, number) {
+                fail Diagnostic { code: "42501", message: "permission denied for table $table" }
+            }
+        }
+        let now = std.sys.Clock.now()
+        if timed && deadline == 0 { deadline = now + deadlock_ms(setting(s, "deadlock_timeout") ?? "1s")? * 1000000 }
+        let acquired = try { e.relation(s.tx, key, mode, if nowait { .Nowait } else { .Wait }, timed && now < deadline)? } catch {
+            transactions.Error.Deadlock => {
+                let detail = table_cycle(mut e, s)?
+                fail Diagnostic {
+                    code: "40P01",
+                    detail: if detail.is_empty() { e.deadlock_detail() } else { detail },
+                    hint: "See server log for query details.",
+                }
+            },
+            transactions.Error.LockUnavailable => fail Diagnostic {
+                code: "55P03", message: "could not obtain lock on relation \"$display\"",
+            },
+            _ => ?,
+        }
+        if !acquired {
+            if now >= deadline { deadline = std.u64.MAX }
+            return .None
+        }
+        deadline = 0
+    }
+    if pending.is_some() { fail Diagnostic { code: "42P01" } }
+    .Some(.Command("LOCK TABLE"))
+}
+
+priv fn table_cycle(mut e: transactions.Engine, s: Session) -> str
+    needs { std.sys.Fs, commit.Events } fails { transactions.Error, branches.Error, catalog.Error } {
+    let cycle = e.relation_cycle()
+    let detail = ""
+    let database = match s.database {
+        "postgres" => 5u32, "template1" => 1, "template0" => 4, _ => std.u32.MAX,
+    }
+    for i in 0..cycle.len() {
+        let (pid, mode, key) = cycle[i]
+        let name = match mode {
+            .TableAccessShare => "AccessShareLock", .TableRowShare => "RowShareLock",
+            .TableRowExclusive => "RowExclusiveLock", .TableShareUpdateExclusive => "ShareUpdateExclusiveLock",
+            .TableShare => "ShareLock", .TableShareRowExclusive => "ShareRowExclusiveLock",
+            .TableExclusive => "ExclusiveLock", .TableAccessExclusive => "AccessExclusiveLock",
+            _ => return "",
+        }
+        let .Some(bytes) = e.lock_catalog(s.tx,key)? else { return "" }
+        let .Ok(table) = try catalog.decode(bytes) else { return "" }
+        let .Some(identity) = e.lock_catalog(s.tx,catalog.relation_oid(table.name)?)? else { return "" }
+        let oid = decode_oid(identity)?
+        let next = cycle[(i+1)%cycle.len()].0
+        if i > 0 { detail = "$detail\n" }
+        detail = "${detail}Process $pid waits for $name on relation $oid of database $database; blocked by process $next."
+    }
+    detail
+}

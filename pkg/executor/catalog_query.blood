@@ -49,7 +49,7 @@ priv fn catalog_relation(node: std.json.Value, implicit: bool = false) -> (str, 
     } else if !implicit || !implicit_catalogs().contains(name) { fail NotFound {} }
     let alias = name.clone()
     if (try var.get("alias")) is .Ok(spec) {
-        parser.value_fields(spec, ["aliasname"])?
+        parser.value_fields(spec, ["aliasname", "colnames"])?
         alias = attribute(spec, "aliasname")?
     }
     (name, alias)
@@ -79,14 +79,20 @@ priv fn collect_eq_columns(node: std.json.Value, mut cols: Set<str>) {
     }
 }
 
+priv fn volatile_call(name: str) -> bool {
+    name == "random" || name == "uuidv7" || name == "uuidv4" || name == "gen_random_uuid" ||
+        name == "clock_timestamp" || name == "set_config" ||
+        name == "pg_advisory_lock" || name == "pg_advisory_xact_lock" ||
+        name == "pg_try_advisory_lock" || name == "pg_try_advisory_xact_lock"
+}
+
 priv fn has_sublink_or_volatile(expr: Scalar) -> bool {
     if expr.op is .Exists(_) || expr.op is .Membership(_) || expr.op is .Subquery(_, _) ||
         expr.op is .OuterAggregate(_) || expr.op is .Unavailable || expr.op is .Window(_) ||
         expr.op is .Aggregate(_, _) {
         return true
     }
-    if expr.op is .Call(name) && (name == "uuidv7" || name == "uuidv4" || name == "gen_random_uuid" ||
-        name == "set_config" || name == "current_setting") {
+    if expr.op is .Call(name) && (volatile_call(name) || name == "current_setting") {
         return true
     }
     for arg in expr.args {
@@ -269,34 +275,15 @@ priv fn catalog_range_with(mut effects: ScalarEffects, data: CatalogData, node: 
         return catalog_ordinality(data, series, outer, row, mut aliases)?
     }
     if (try node.get("JoinExpr")) is .Ok(join) {
-        parser.value_fields(join, ["jointype", "larg", "rarg", "quals", "usingClause"])?
-        let kind = attribute(join, "jointype")?
-        let keep_left = kind == "JOIN_LEFT" || kind == "JOIN_FULL"
-        let keep_right = kind == "JOIN_RIGHT" || kind == "JOIN_FULL"
-        if !keep_left && !keep_right && kind != "JOIN_INNER" { fail NotFound {} }
-        let child_demand: Option<u64> = if demand == .Some(0) { .Some(0) } else { .None }
-        let left = catalog_range_with(mut effects, data, join.get("larg")?, mut aliases, implicit, outer, row,
-            if keep_right { std.json.Value.Null } else { restriction.clone() }, child_demand)?
-        let rhs = join.get("rarg")?
-        let condition: Option<std.json.Value> = try join.get("quals")
-        if !keep_right && (try rhs.get("RangeFunction")) is .Ok(series) && (try series.get("ordinality")) is .Ok(_) {
-            if condition is .Some(qualifier) {
-                let value = catalog_literal(qualifier.get("A_Const")?)?
-                if value.field.oid != 16 || value.value != .Some("t") { fail NotFound {} }
-            }
-            catalog_expand_keys(data, mut left, series, mut aliases, keep_left)?
-            return left
+        if (try join.get("alias")) is .Ok(spec) {
+            let alias = attribute(spec, "aliasname")?
+            let children: Set<str> = Set.new()
+            let result = join_range(mut effects, data, join, mut children, implicit, outer, row, std.json.Value.Null, demand)?
+            alias_columns(mut result, spec, alias, true)?
+            if !aliases.insert(alias) { fail Diagnostic { code: "42712" } }
+            return result
         }
-        if (try rhs.get("RangeSubselect")) is .Ok(derived) && (try derived.get("lateral")) is .Ok(_) {
-            let lat_demand: Option<u64> = if demand == .Some(0) { .Some(0) }
-                else if !keep_right && condition.is_none() { demand } else { .None }
-            return lateral_select(mut effects, data, move left, derived, condition, keep_left, keep_right, mut aliases, lat_demand)?
-        }
-        let right = catalog_range_with(mut effects, data, join.get("rarg")?, mut aliases, implicit, outer, row,
-            if keep_left { std.json.Value.Null } else { restriction.clone() }, child_demand)?
-        if (try join.get("usingClause")) is .Ok(names) { return using_join(data, left, right, names, keep_left, keep_right)? }
-        let on: Option<std.json.Value> = try join.get("quals")
-        return catalog_join_with(mut effects, data, left, right, on, keep_left, .None, keep_right)?
+        return join_range(mut effects, data, join, mut aliases, implicit, outer, row, restriction, demand)?
     }
     if (try node.get("RangeSubselect")) is .Ok(derived) {
         parser.value_fields(derived, ["subquery", "alias"])?
@@ -306,8 +293,7 @@ priv fn catalog_range_with(mut effects: ScalarEffects, data: CatalogData, node: 
         if !aliases.insert(name.clone()) { fail Diagnostic { code: "42712" } }
         let output = catalog_select_with(mut effects, data, derived.get("subquery")?.get("SelectStmt")?, [], [], true, false, false, demand)?
         flatten_catalog_settings(mut effects.settings, mut output)
-        if (try alias.get("colnames")) is .Ok(names) { rename_columns(mut output, names)? }
-        for i in 0..output.columns.len() { output.columns[i].alias = name.clone() }
+        alias_columns(mut output, alias, name)?
         return output
     }
     if (try node.get("RangeVar")) is .Ok(var) {
@@ -348,6 +334,7 @@ priv fn catalog_range_with(mut effects: ScalarEffects, data: CatalogData, node: 
     let qualified = (try node.get("RangeVar")?.get("alias")) is .Err(_)
     let output = CatalogRows { rows: catalog_rows(data, name), columns: catalog_columns(name, alias, qualified)? }
     let tests = Scalar { field: .{ name: "?column?", oid: 16 }, op: .And }
+    if (try node.get("RangeVar")?.get("alias")) is .Ok(spec) { alias_columns(mut output, spec, alias)? }
     scan_terms(data, output.columns, restriction, mut tests)
     if !tests.args.is_empty() { catalog_prune(data, mut output, mut tests)? }
     output
@@ -454,23 +441,23 @@ priv fn catalog_project_with(mut effects: ScalarEffects, data: CatalogData, move
     if (try query.get("sortClause")) is .Ok(terms) {
         sort = catalog_sort(data, columns, output.columns, mut values, terms)?
     }
+    let explicit_sort = sort.len()
     let distinct_slots: Vec<u64> = []
     if (try query.get("distinctClause")) is .Ok(distinct) && distinct.len() > 0 && distinct.at(0)?.len() != 0 {
         for i in 0..distinct.len() {
-            let slot = catalog_sort_slot(data, columns, output.columns, mut values, distinct.at(i)?)?
-            if !distinct_slots.contains(slot) { distinct_slots.push(slot) }
+            distinct_slots.push(catalog_sort_slot(data, columns, output.columns, mut values, distinct.at(i)?, "DISTINCT ON")?)
         }
-        for i in 0..std.num.min(distinct_slots.len(), sort.len()) {
-            if !distinct_slots.contains(sort[i].slot) {
-                for j in 0..distinct.len() {
-                    let term = distinct.at(j)?
-                    let slot = catalog_sort_slot(data, columns, output.columns, mut values, term)?
-                    if !(for key in sort[..i] { if key.slot == slot { break true } } else { false }) {
-                        let node = term.get("ColumnRef") ?? term
-                        fail Diagnostic { code: "42P10", position: parser.value_location(node) }
-                    }
-                }
-            }
+        // A shorter ORDER BY is allowed. Once a non-key is seen, every
+        // DISTINCT ON key must already be present in the sort prefix.
+        let skipped = false
+        for key in sort {
+            if !distinct_slots.contains(key.slot) { skipped = true }
+            else if skipped { fail distinct_order_error(distinct, distinct_slots, key.slot)? }
+        }
+        for slot in distinct_slots {
+            if for key in sort { if key.slot == slot { break true } } else { false } { continue }
+            if skipped { fail distinct_order_error(distinct, distinct_slots, slot)? }
+            sort.push(sort_key_for(values[slot], slot, false, .Default)?)
         }
     }
     // Scalar subqueries bind with an empty outer input. Retain all
@@ -484,18 +471,10 @@ priv fn catalog_project_with(mut effects: ScalarEffects, data: CatalogData, move
         output.bind_simple = simple_from_clause(query)
         return output
     }
-    if !data.describing && !columns.is_empty() && !input.rows.is_empty() {
-        plan_sublinks(data, columns, mut filters)
-        for expr in mut values { plan_sublinks(data, columns, mut expr) }
-    }
-    for source in rest {
-        catalog_prune(data, mut input, mut filters)?
-        input = catalog_join_with(mut effects, data, input, source, .None, false, .Some(filters.clone()))?
-    }
     let order: Vec<Tuple> = []
     let (page_limit, page_offset) = query_page_bounds(query)?
     let can_stream = sort.is_empty() && distinct_slots.is_empty() &&
-        (try query.get("distinctClause")) is .Err(_) && attribute(query, "limitOption")? != "LIMIT_OPTION_WITH_TIES"
+        (try query.get("distinctClause")) is .Err(_) && (attribute(query, "limitOption") ?? "") != "LIMIT_OPTION_WITH_TIES"
     let stream_limit: Option<u64> = if can_stream {
         let own: Option<u64> = if page_limit is .Some(lim) { .Some(if lim > std.u64.MAX - page_offset { std.u64.MAX } else { page_offset + lim }) } else { .None }
         if demand is .Some(req) {
@@ -517,6 +496,27 @@ priv fn catalog_project_with(mut effects: ScalarEffects, data: CatalogData, move
     let kept_inputs: Vec<Vec<Option<str>>> = []
     let input_columns: Vec<CatalogColumn> = if defer_post_sort { input.columns.clone() } else { [] }
     let prior_settings = effects.settings.len()
+    if page_limit == .Some(0) || demand == .Some(0) {
+        input.rows.clear()
+        input.columns = columns.clone()
+    } else if !aggregate && having is .Some(condition) && !contains_aggregate(condition) && (try query.get("groupClause")) is .Err(_) {
+        // HAVING creates one implicit group even on an empty input. Bind the
+        // WHERE and ranges above, but never evaluate them for this group.
+        if !catalog_variable(filters) && !has_sublink_or_volatile(filters) {
+            let _ = catalog_eval(data, columns, [], filters)?
+        }
+        input.rows.clear()
+        input.columns = columns.clone()
+    } else {
+        if !data.describing && !columns.is_empty() && (!input.rows.is_empty() || !rest.is_empty()) {
+            plan_sublinks(data, columns, mut filters)
+            for expr in mut values { plan_sublinks(data, columns, mut expr) }
+        }
+        for source in rest {
+            catalog_prune(data, mut input, mut filters)?
+            input = catalog_join_with(mut effects, data, input, source, .None, false, .Some(filters.clone()))?
+        }
+    }
     if page_limit == .Some(0) || demand == .Some(0) {
         // Bind HAVING, GROUP BY and window descriptors before short-circuiting so
         // static analysis diagnostics remain observable while pulling zero tuples.
@@ -591,7 +591,9 @@ priv fn catalog_project_with(mut effects: ScalarEffects, data: CatalogData, move
     }
     if distinct_slots.is_empty() && (try query.get("distinctClause")) is .Ok(distinct) {
         if distinct.len() != 1 || distinct.at(0)?.len() != 0 { fail NotFound {} }
-        if values.len() > output.columns.len() { fail Diagnostic { code: "42P10", position: values[output.columns.len()].position } }
+        if values.len() > output.columns.len() {
+            fail Diagnostic { code: "42P10", position: values[output.columns.len()].position, message: "for SELECT DISTINCT, ORDER BY expressions must appear in select list" }
+        }
         let merged: Vec<SettingChange> = []
         flatten_catalog_settings(mut merged, mut output)
         output.lead_settings = move merged
@@ -623,7 +625,10 @@ priv fn catalog_project_with(mut effects: ScalarEffects, data: CatalogData, move
         let rows = std.mem.replace(mut output.rows, [])
         let inputs = std.mem.replace(mut kept_inputs, [])
         for pair in move order {
-            output.order_keys.push(move pair.key)
+            if explicit_sort < sort.len() && attribute(query, "limitOption")? == "LIMIT_OPTION_WITH_TIES" {
+                // Extra keys order the groups but do not break ORDER BY ties.
+                output.order_keys.push(catalog_sort_key(rows[pair.index], sort[..explicit_sort])?)
+            } else { output.order_keys.push(move pair.key) }
             output.rows.push(std.mem.replace(mut rows[pair.index], []))
             if defer_post_sort { kept_inputs.push(std.mem.replace(mut inputs[pair.index], [])) }
         }
@@ -734,13 +739,21 @@ priv fn catalog_same(a: Scalar, b: Scalar) -> bool {
     true
 }
 
-priv fn catalog_sort_position(expr: std.json.Value, output: [CatalogColumn], values: [Scalar])
+priv fn distinct_order_error(distinct: std.json.Value, slots: [u64], slot: u64) -> Diagnostic fails { NotFound } {
+    let index = for i in 0..slots.len { if slots[i] == slot { break i } } else { fail NotFound {} }
+    let term = distinct.at(index)?
+    let node = term.get("ColumnRef") ?? term.get("A_Const") ?? term.get("FuncCall") ?? term.get("A_Expr") ?? term
+    .{ code: "42P10", position: parser.value_location(node),
+        message: "SELECT DISTINCT ON expressions must match initial ORDER BY expressions" }
+}
+
+priv fn catalog_sort_position(expr: std.json.Value, output: [CatalogColumn], values: [Scalar], clause: str = "ORDER BY")
     -> Option<u64> fails { NotFound, Diagnostic } {
     if (try expr.get("A_Const")) is .Ok(n) {
         let position = parser.value_location(n)
-        let .Ok(number) = try n.get("ival") else { fail Diagnostic { code: "42601", position } }
+        let .Ok(number) = try n.get("ival") else { fail Diagnostic { code: "42601", position, message: "non-integer constant in $clause" } }
         let pos = if number.len() == 0 { 0i64 } else { number.get("ival")?.as_i64() ?? fail NotFound {} }
-        if pos < 1 || pos.to_u64() > output.len { fail Diagnostic { code: "42P10", position } }
+        if pos < 1 || pos.to_u64() > output.len { fail Diagnostic { code: "42P10", position, message: "$clause position $pos is not in select list" } }
         return .Some(pos.to_u64()-1)
     }
     let .Ok(col) = try expr.get("ColumnRef") else { return .None }
@@ -751,7 +764,7 @@ priv fn catalog_sort_position(expr: std.json.Value, output: [CatalogColumn], val
     for i in 0..output.len {
         if output[i].field.name != name { continue }
         if found is .Some(previous) {
-            if !catalog_same(values[previous], values[i]) { fail Diagnostic { code: "42702", position: parser.value_location(col) } }
+            if !catalog_same(values[previous], values[i]) { fail Diagnostic { code: "42702", position: parser.value_location(col), message: "$clause \"$name\" is ambiguous" } }
         } else { found = .Some(i) }
     }
     found
@@ -763,12 +776,19 @@ priv fn catalog_sort_position(expr: std.json.Value, output: [CatalogColumn], val
 priv struct CatalogSort { slot: u64, oid: u64, column: keys.Column }
 
 priv fn catalog_sort_slot(data: CatalogData, input: [CatalogColumn], output: [CatalogColumn],
-    mut values: Vec<Scalar>, expr: std.json.Value) -> u64 fails { NotFound, Diagnostic } {
-    if catalog_sort_position(expr, output, values)? is .Some(pos) { return pos }
+    mut values: Vec<Scalar>, expr: std.json.Value, clause: str = "ORDER BY") -> u64 fails { NotFound, Diagnostic } {
+    if catalog_sort_position(expr, output, values, clause)? is .Some(pos) { return pos }
     let bound = catalog_expr(data, input, expr)?
     for i in 0..values.len() { if catalog_same(values[i], bound) { return i } }
     values.push(move bound)
     values.len() - 1
+}
+
+priv fn sort_key_for(value: Scalar, slot: u64, desc: bool, nulls: keys.Nulls) -> CatalogSort fails { Diagnostic } {
+    if value.collation == "indeterminate" { fail Diagnostic { code: "42P21", position: value.collate_position } }
+    let oid = value.field.oid
+    let numeric = catalog_integer(oid) || oid == 26 || catalog_oid_alias(oid)
+    .{ slot, oid, column: .{ kind: if numeric { .Bigint } else { .TextC }, desc, nulls } }
 }
 
 priv fn catalog_sort(data: CatalogData, input: [CatalogColumn], output: [CatalogColumn], mut values: Vec<Scalar>,
@@ -778,18 +798,24 @@ priv fn catalog_sort(data: CatalogData, input: [CatalogColumn], output: [Catalog
         let term = terms.at(i)?.get("SortBy")?
         let expr = term.get("node")?
         let dir = attribute(term, "sortby_dir")?
+        if dir == "SORTBY_USING" {
+            let op = catalog_name(term.get("useOp")?)?
+            dir = match op {
+                "<" => "SORTBY_ASC", ">" => "SORTBY_DESC",
+                _ => fail Diagnostic { code: "42809", position: parser.value_location(term),
+                    message: "operator $op is not a valid ordering operator",
+                    hint: "Ordering operators must be \"<\" or \">\" members of btree operator families." },
+            }
+        }
         if dir != "SORTBY_ASC" && dir != "SORTBY_DESC" && dir != "SORTBY_DEFAULT" { fail NotFound {} }
         let nulls = match attribute(term, "sortby_nulls")? {
             "SORTBY_NULLS_FIRST" => keys.Nulls.First, "SORTBY_NULLS_LAST" => keys.Nulls.Last,
             "SORTBY_NULLS_DEFAULT" => keys.Nulls.Default, _ => fail NotFound {},
         }
         let slot = catalog_sort_slot(data, input, output, mut values, expr)?
-        if values[slot].collation == "indeterminate" { fail Diagnostic { code: "42P21", position: values[slot].collate_position } }
         let repeated = for key in sort { if key.slot == slot { break true } } else { false }
         if repeated { continue }
-        let oid = values[slot].field.oid
-        let numeric = catalog_integer(oid) || oid == 26 || catalog_oid_alias(oid)
-        sort.push(.{ slot, oid, column: .{ kind: if numeric { .Bigint } else { .TextC }, desc: dir == "SORTBY_DESC", nulls } })
+        sort.push(sort_key_for(values[slot], slot, dir == "SORTBY_DESC", nulls)?)
     }
     sort
 }
@@ -1134,7 +1160,9 @@ priv fn query_data(mut e: transactions.Engine, s: Session, query: std.json.Value
             }
         }
     }
-    if !describe {
+    let no_scan = (try query.get("havingClause")) is .Ok(_) && (try query.get("groupClause")) is .Err(_) &&
+        !needs_group_input(query)
+    if !describe && !no_scan {
         let eq_cols: Set<str> = Set.new()
         if !sources.is_empty() { collect_eq_columns(query, mut eq_cols) }
         // Materialize a sublink's already-authorized input before probing
@@ -1261,4 +1289,109 @@ priv fn catalog_bound_query(mut e: transactions.Engine, s: Session, query: std.j
     fetch.row_settings = move output.row_settings
     fetch.tail_settings = move output.tail_settings
     (take_rows(mut fetch, fields)?, move bound_indexes)
+}
+
+// SELECT INTO derives a fresh nullable schema from the projection. No
+// constraints, defaults or serial generators are inherited from the input.
+priv fn into_column(field: Field) -> parser.Column fails { Diagnostic } {
+    let element = catalog.element_type(field.oid)
+    let oid = if element == 0 { field.oid } else { element }
+    if (try type_names(oid)) is .Err(_) { fail Diagnostic { code: "0A000" } }
+    let typed = typed_field(oid, field.modifier)
+    let kind: parser.Kind = match typed.kind {
+        .Bigint => .Bigint, .Int2 | .Int4 => .Int4, .Boolean => .Boolean, .Bytea => .Bytea, .Varchar(n) => .Varchar(n),
+        .TextC => if oid == 19 { .Name } else { .Text },
+    }
+    .{ name: field.name.clone(), kind, array: element != 0, numeric: typed.numeric, precision: typed.precision,
+        stored_oid: if oid == 19 { 0 } else { typed.stored_oid } }
+}
+
+priv fn into_target(into: std.json.Value) -> (str, str, bool, i32, bool) fails { NotFound } {
+    parser.value_fields(into, ["rel", "onCommit", "createAs"])?
+    if attribute(into, "onCommit")? != "ONCOMMIT_NOOP" { fail NotFound {} }
+    let rel = into.get("rel")?
+    parser.value_fields(rel, ["relname", "schemaname", "inh", "relpersistence", "location"])?
+    let persistence = attribute(rel, "relpersistence")?
+    if persistence != "p" && persistence != "t" { fail NotFound {} }
+    let create_as = (try into.get("createAs")) is .Ok(_)
+    (attribute(rel, "schemaname") ?? "", attribute(rel, "relname")?, persistence == "t", parser.value_location(rel), create_as)
+}
+
+// Use one statement snapshot and the ordinary CREATE dispatcher. The table
+// and all rows remain private until the transaction publishes them together.
+priv fn select_into(mut e: transactions.Engine, s: Session, now: u64, query: std.json.Value, into: std.json.Value,
+    phase: Phase, portal: str, mut binding: Binding, mut params: Parameters, mut fetch: Fetch)
+    -> Option<Output> needs { Pglz, std.sys.Fs, std.sys.Clock, commit.Events }
+    fails { Diagnostic, catalog.Error, transactions.Error, branches.Error, commit.Error, std.sys.IoError } {
+    let tx = s.tx
+    let (space, table, temporary, position, create_as) = into_target(into) ?? fail Diagnostic { code: "0A000" }
+    if parser.has_modifying_cte(query) { fail Diagnostic { code: "0A000" } }
+    if !analyzing(phase) && (s.read_only || s.target is .Historical(_, _)) {
+        let cmd = if create_as { "CREATE TABLE AS" } else { "SELECT INTO" }
+        fail Diagnostic { code: "25006", message: "cannot execute $cmd in a read-only transaction" }
+    }
+    if temporary && !space.is_empty() { fail Diagnostic { code: "42P16" } }
+    if temporary && limited(e, s)? { fail Diagnostic { code: "0A000" } }
+    let select = json_delete(query, "intoClause", false)?
+    let name = relation_name(space, table)
+    if !temporary && space.is_empty() && setting(s, "search_path").is_some() {
+        name = path_relation(mut e, s, name, true, position)?
+        let (resolved, _) = relation_parts(name)
+        space = resolved
+    }
+    let key = catalog.table_key(name)?
+    e.use_temporary(tx, false)?
+    let sources = if e.resume_write(tx)? { write_sources(mut e, s, select)? } else {
+        if !temporary && !hold_schemas(mut e, tx, [space.clone()])? { return .None }
+        let .Some(inputs) = read_sources(mut e, s, select, phase, mut binding)? else { return .None }
+        if phase == .Execute { e.start_portal_at(tx, now, portal)? } else { e.start_at(tx, now)? }
+        inputs
+    }
+    if !analyzing(phase) {
+        if !schema_exists(mut e, tx, space)? { fail Diagnostic { code: "3F000", position } }
+        e.use_temporary(tx, temporary)?
+        if e.get(tx, key)?.is_some() { fail Diagnostic { code: "42P07", message: "relation \"$table\" already exists" } }
+        e.use_temporary(tx, false)?
+    }
+    let (_, output) = query_result(mut e, s, select, sources, analyzing(phase), mut params)?
+    if analyzing(phase) {
+        if phase is .Bind(_) { e.hold_portal(tx, portal)? } else { e.end_statement(tx)? }
+        return .Some(.Empty)
+    }
+    let columns: Vec<parser.Column> = []
+    let names: Set<str> = Set.new()
+    for col in output.columns {
+        if !names.insert(col.field.name.clone()) {
+            fail Diagnostic { code: "42701", message: "column \"${col.field.name}\" specified more than once" }
+        }
+        columns.push(into_column(col.field)?)
+    }
+    let stmt = parser.Statement.Create { table, schema: space, temporary, columns }
+    let at = parser.Locations { relation: position, values: [] }
+    let refs = References { mode: s.settings.refs.mode }
+    let started = true
+    e.use_temporary(tx, temporary)?
+    let _ = dispatch(mut e, s, now, name, key, stmt, at, temporary, .None, phase, mut binding, mut params,
+        mut fetch, mut started, mut refs)?
+    let count = output.rows.len()
+    if count != 0 {
+        // The snapshot predates CREATE. Only the transaction's locked view
+        // can see the new definition and its reserved relation identity.
+        let definition = catalog.decode(locked(mut e, tx, key)? ?? fail catalog.Error.Corrupt)?
+        let oid = decode_oid(locked(mut e, tx, catalog.relation_oid(name)?)? ?? fail catalog.Error.Corrupt)?
+        let object = Identity { branch: s.branch_id() ?? fail Diagnostic { code: "XX000" }, oid }
+        let id = e.reserve_range(tx, catalog.counter(oid), count)? ?? fail Diagnostic { code: "54000" }
+        let bound = StoredExpressions {}
+        for row in move output.rows {
+            check_time(e.deadline())?
+            let values: Vec<keys.Value> = []
+            for i in 0..row.len() {
+                values.push(assign_cell(definition.columns[i], output.columns[i].field.oid, row[i], params.time_zone, 0, params.date_style, params.interval_style)?)
+            }
+            id += 1
+            stage_insert(mut e, tx, definition, object, [], .{ id, values }, mut refs, mut bound)?
+        }
+    }
+    e.end_statement(tx)?
+    .Some(.Command("SELECT $count"))
 }

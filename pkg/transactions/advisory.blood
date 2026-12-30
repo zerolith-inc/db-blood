@@ -12,9 +12,11 @@ priv struct Advisory {
 pub struct AdvisoryRequest { key: i64, session: bool, wait: bool }
 
 pub fn Engine.advisory_lock(mut e: Engine, id: u64, owner: u64, request: AdvisoryRequest)
-    -> bool fails { Error } {
+    -> bool fails { Error, branches.Error } {
     let AdvisoryRequest { key, session, wait } = request
-    let i = require_state(e, id, false)?
+    let i = index(e, id)?
+    if e.active[i].failed { fail .Failed }
+    if e.active[i].connection == 0 { e.active[i].connection = owner }
     let branch = e.active[i].branch
     let depth = e.active[i].scopes.len()
     e.active[i].blocked_by = 0
@@ -23,6 +25,7 @@ pub fn Engine.advisory_lock(mut e: Engine, id: u64, owner: u64, request: Advisor
         if lock.owner != owner {
             if !wait { return false }
             e.active[i].blocked_by = lock.owner
+            e.active[i].blocked_key = key
             break
         }
         if session { lock.sessions += 1 }
@@ -31,19 +34,86 @@ pub fn Engine.advisory_lock(mut e: Engine, id: u64, owner: u64, request: Advisor
     }
     let blocker = e.active[i].blocked_by
     if blocker != 0 {
-        // Each connection waits on at most one advisory owner.
-        for _ in 0..e.active.len() {
-            if blocker == owner { fail .Deadlock }
-            blocker = for tx in e.active {
-                if tx.connection == blocker { break tx.blocked_by }
-            } else { 0u64 }
-            if blocker == 0 { break }
+        if mixed_deadlock(mut e, id) {
+            e.active[i].blocked_by = 0
+            e.reject(id)?
+            fail .Deadlock
         }
+        if e.active[i].executing { e.db.suspend(mut e.active[i].access) }
         fail .Waiting
     }
     if session { e.advisory.push(.{ branch, owner, key, sessions: 1 }) }
     else { e.advisory.push(.{ branch, owner, key, tx: id, depth }) }
     true
+}
+
+priv struct MixedStep { tx: u64, target: str, parent: u64 }
+
+// Walk row, relation, deferrable-snapshot, and session/transaction advisory
+// waits together so cross-subsystem cycles abort with 40P01 instead of hanging.
+priv fn mixed_deadlock(mut e: Engine, start_tx: u64) -> bool {
+    let visited: std.BTreeSet<u64> = std.BTreeSet.new()
+    let nodes: Vec<MixedStep> = [.{ tx: start_tx, target: "", parent: std.u64.MAX }]
+    let next = 0u64
+    while next < nodes.len() {
+        let cur = nodes[next].clone()
+        let cur_idx = next
+        next += 1
+        if cur_idx > 0 && cur.tx == start_tx {
+            let rev: Vec<str> = []
+            let at = cur_idx
+            while nodes[at].parent != std.u64.MAX {
+                let p = nodes[at].parent
+                let wpid = owner_pid(e, nodes[p].tx)
+                let bpid = owner_pid(e, nodes[at].tx)
+                rev.push("Process $wpid waits for ${nodes[at].target}; blocked by process $bpid.")
+                at = p
+            }
+            e.deadlock_lines.clear()
+            let k = rev.len()
+            while k > 0 {
+                k -= 1
+                e.deadlock_lines.push(rev[k].clone())
+            }
+            return true
+        }
+        if !visited.insert(cur.tx) { continue }
+        let blockers = e.manager.blockers(cur.tx)
+        if !blockers.is_empty() {
+            let mode = e.manager.wait_mode(cur.tx) ?? .Update
+            for blocker in blockers {
+                if blocker != cur.tx {
+                    nodes.push(.{ tx: blocker, target: lock_wait_target(mode, blocker), parent: cur_idx })
+                }
+            }
+        }
+        if (try index(e, cur.tx)) is .Ok(ci) {
+            let tx = e.active[ci]
+            if advisory_blocked(e, tx) {
+                let target = "ExclusiveLock on advisory lock (${tx.blocked_key})"
+                for other in e.active {
+                    if other.branch == tx.branch && other.id != cur.tx &&
+                        (other.connection == tx.blocked_by || (other.connection == 0 && other.id == tx.blocked_by)) {
+                        nodes.push(.{ tx: other.id, target: target.clone(), parent: cur_idx })
+                    }
+                }
+            }
+            for other in e.active {
+                if other.id != cur.tx && waiting_for_writer(tx, other) {
+                    nodes.push(.{ tx: other.id, target: "ShareLock on transaction ${other.id}", parent: cur_idx })
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn advisory_blocked(e: Engine, tx: Transaction) -> bool {
+    if tx.blocked_by == 0 { return false }
+    for lock in e.advisory {
+        if lock.owner == tx.blocked_by && lock.branch == tx.branch && lock.key == tx.blocked_key { return true }
+    }
+    false
 }
 
 pub fn Engine.advisory_unlock(mut e: Engine, owner: u64, key: Option<i64>) -> bool {
@@ -71,4 +141,16 @@ priv fn rollback_advisory(mut e: Engine, i: u64, depth: u64) {
 
 pub fn Engine.advisory_session(mut e: Engine, id: u64, owner: u64) fails { Error } {
     e.active[index(e, id)?].connection = owner
+}
+
+// Each retry reconstructs the same scan from its original snapshot. Keep
+// completed calls, including failed try-locks, until the statement ends.
+pub fn Engine.predicate_lock(mut e: Engine, id: u64, ordinal: u64, request: AdvisoryRequest)
+    -> bool fails { Error, branches.Error } {
+    let i = require_state(e, id, true)?
+    if ordinal < e.active[i].advisory_results.len() { return e.active[i].advisory_results[ordinal] }
+    let owner = e.active[i].connection
+    let granted = e.advisory_lock(id, owner, request)?
+    e.active[i].advisory_results.push(granted)
+    granted
 }

@@ -8,6 +8,7 @@ priv struct SerializableState {
     first_out: u64 = 0,
     doomed: bool = false,
     rejected: bool = false,
+    safe: bool = false,
     reason: u8 = 0,
 }
 
@@ -24,7 +25,7 @@ priv struct SerializableCommit {
 }
 
 priv fn serial_peer(tx: Transaction, branch: u64) -> bool {
-    tx.level is .Serializable && tx.reader != 0 && tx.branch == branch
+    tx.level is .Serializable && !tx.ssi.safe && tx.reader != 0 && tx.branch == branch
 }
 
 priv fn forget_serial_commits(mut e: Engine, branch: u64) {
@@ -152,6 +153,7 @@ priv fn writes_span(e: Engine, tx: Transaction, span: branches.ReadSpan, cut: u6
 }
 
 priv fn serial_point_read(mut e: Engine, i: u64, move key: Vec<u8>) fails { Error, branches.Error } {
+    if e.active[i].ssi.safe { return }
     let branch = e.active[i].branch
     let cut = e.active[i].ssi.cut
     let read_only = e.active[i].read_only
@@ -183,6 +185,7 @@ priv fn serial_point_read(mut e: Engine, i: u64, move key: Vec<u8>) fails { Erro
 // incoming edge to an active pivot. The latter must fail on its next
 // write or commit, not in the reader's session.
 priv fn serial_read(mut e: Engine, i: u64, move span: branches.ReadSpan) fails { Error, branches.Error } {
+    if e.active[i].ssi.safe { return }
     let branch = e.active[i].branch
     let cut = e.active[i].ssi.cut
     let read_only = e.active[i].read_only
@@ -247,4 +250,58 @@ priv fn remember_commit(mut e: Engine, move witness: Option<SerializableCommit>,
             }
         }
     }
+}
+
+// A deferrable reader waits only for read-write peers that already had a
+// snapshot at its candidate cut. Readers and later starters cannot make
+// that cut unsafe. Aborted transactions release their reader immediately.
+priv fn waiting_for_writer(reader: Transaction, peer: Transaction) -> bool {
+    reader.safe_wait.contains(peer.id) && serial_peer(peer, reader.branch)
+}
+
+priv fn unsafe_snapshot(e: Engine, reader: Transaction) -> bool {
+    let cut = reader.ssi.cut
+    for peer in e.serial {
+        if peer.branch == reader.branch && peer.version > cut && peer.first_out != 0 && peer.first_out <= cut && !peer.writes.is_empty() {
+            return true
+        }
+    }
+    false
+}
+
+pub fn Engine.safe_snapshot(mut e: Engine, id: u64, now: u64)
+    needs { std.sys.Fs, commit.Events } fails { Error, branches.Error } {
+    let i = index(e, id)?
+    if e.active[i].snapshot_taken && e.active[i].safe_wait.is_empty() { return }
+    let branch = e.active[i].branch
+    if !e.active[i].read_only || !(e.active[i].level is .Serializable) { fail Error.Invalid }
+    if !e.active[i].safe_wait.is_empty() && unsafe_snapshot(e, e.active[i]) {
+        // A concurrent writer committed with an outgoing rw conflict to
+        // an earlier commit already visible in the candidate snapshot.
+        finish_reader(mut e, i)?
+        e.active[i].snapshot_taken = false
+        e.active[i].safe_wait.clear()
+    }
+    if !e.active[i].snapshot_taken {
+        e.start_at(id, now)?
+        e.end_statement(id)?
+        let writers: Vec<u64> = []
+        for peer in e.active {
+            if serial_peer(peer, branch) && !peer.read_only { writers.push(peer.id) }
+        }
+        e.active[i].safe_wait = move writers
+    }
+    for peer in e.active {
+        if waiting_for_writer(e.active[i], peer) {
+            if mixed_deadlock(mut e, id) {
+                e.reject(id)?
+                fail Error.Deadlock
+            }
+            fail Error.Waiting
+        }
+    }
+    // No predicate tracking or SSI failure is possible on a safe cut.
+    e.active[i].safe_wait.clear()
+    e.active[i].ssi.safe = true
+    forget_serial_commits(mut e, branch)
 }

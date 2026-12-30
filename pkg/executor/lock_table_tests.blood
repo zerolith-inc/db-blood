@@ -1,0 +1,301 @@
+namespace executor
+
+@tag("native")
+test "LOCK TABLE checks transaction scope, access, relation lists and NOWAIT on empty heaps" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let a = Session.new(0)
+        let b = Session.new(0)
+        assert a.query(mut e,1,"CREATE TABLE a(); CREATE TABLE b()")?.results == [.Command("CREATE TABLE"), .Command("CREATE TABLE")]
+        assert a.query(mut e,1,"LOCK a")?.results ==
+            [.Failure(.{ code: "25P01", message: "LOCK TABLE can only be used in transaction blocks" })]
+        assert a.query(mut e,1,"BEGIN; LOCK TABLE ONLY a, public.b IN EXCLUSIVE MODE")?.results ==
+            [.Command("BEGIN"), .Command("LOCK TABLE")]
+        assert b.query(mut e,1,"BEGIN; LOCK public.b IN ROW SHARE MODE NOWAIT")?.results == [.Command("BEGIN"),
+            .Failure(.{ code: "55P03", message: "could not obtain lock on relation \"public.b\"" })]
+        assert b.query(mut e,1,"ROLLBACK; BEGIN; LOCK a IN ACCESS SHARE MODE NOWAIT")?.results ==
+            [.Command("ROLLBACK"), .Command("BEGIN"), .Command("LOCK TABLE")]
+        assert b.query(mut e,1,"LOCK a, b")?.waiting
+        assert a.query(mut e,1,"COMMIT")?.state is .Idle
+        assert b.resume(mut e,1)?.results == [.Command("LOCK TABLE")]
+        assert b.query(mut e,1,"ROLLBACK")?.state is .Idle
+        assert a.query(mut e,2,"CREATE ROLE reader; GRANT SELECT ON a TO reader; SET ROLE reader")?.results[2] is .Command(_)
+        assert a.query(mut e,2,"BEGIN; LOCK a IN ACCESS SHARE MODE; LOCK a IN ROW SHARE MODE")?.results ==
+            [.Command("BEGIN"), .Command("LOCK TABLE"), .Failure(.{ code: "42501", message: "permission denied for table a" })]
+        assert a.query(mut e,2,"ROLLBACK; RESET ROLE")?.results == [.Command("ROLLBACK"), .Command("RESET")]
+        // Exercise all eight PostgreSQL table lock modes against compatible and conflicting peers.
+        for (held, ok_peer, blocked_peer) in [
+            ("ACCESS SHARE", "EXCLUSIVE", "ACCESS EXCLUSIVE"),
+            ("ROW SHARE", "SHARE ROW EXCLUSIVE", "EXCLUSIVE"),
+            ("ROW EXCLUSIVE", "SHARE UPDATE EXCLUSIVE", "SHARE"),
+            ("SHARE UPDATE EXCLUSIVE", "ROW EXCLUSIVE", "SHARE UPDATE EXCLUSIVE"),
+            ("SHARE", "SHARE", "ROW EXCLUSIVE"),
+            ("SHARE ROW EXCLUSIVE", "ROW SHARE", "ROW EXCLUSIVE"),
+            ("EXCLUSIVE", "ACCESS SHARE", "ROW SHARE"),
+            ("ACCESS EXCLUSIVE", "", "ACCESS SHARE"),
+        ] {
+            assert a.query(mut e,3,"BEGIN; LOCK TABLE a IN $held MODE")?.results == [.Command("BEGIN"), .Command("LOCK TABLE")]
+            if !ok_peer.is_empty() {
+                assert b.query(mut e,3,"BEGIN; LOCK TABLE a IN $ok_peer MODE NOWAIT; ROLLBACK")?.results ==
+                    [.Command("BEGIN"), .Command("LOCK TABLE"), .Command("ROLLBACK")]
+            }
+            assert b.query(mut e,3,"BEGIN; LOCK TABLE a IN $blocked_peer MODE NOWAIT")?.results ==
+                [.Command("BEGIN"), .Failure(.{ code: "55P03", message: "could not obtain lock on relation \"a\"" })]
+            assert b.query(mut e,3,"ROLLBACK")?.state is .Idle
+            assert a.query(mut e,3,"ROLLBACK")?.state is .Idle
+        }
+        // Check LOCK TABLE deadlock detection (40P01) and zero-column table locking/DELETE USING.
+        assert a.query(mut e,4,"BEGIN; LOCK a IN SHARE UPDATE EXCLUSIVE MODE")?.results == [.Command("BEGIN"), .Command("LOCK TABLE")]
+        assert b.query(mut e,4,"BEGIN; LOCK b IN SHARE UPDATE EXCLUSIVE MODE")?.results == [.Command("BEGIN"), .Command("LOCK TABLE")]
+        assert a.query(mut e,4,"LOCK b IN SHARE UPDATE EXCLUSIVE MODE")?.waiting
+        let .Failure(dead) = b.query(mut e,4,"LOCK a IN SHARE UPDATE EXCLUSIVE MODE")?.results[0] else { fail NotFound {} }
+        assert dead.code == "40P01" && dead.hint == "See server log for query details."
+        assert b.query(mut e,4,"ROLLBACK")?.state is .Idle
+        assert a.resume(mut e,4)?.results == [.Command("LOCK TABLE")]
+        assert a.query(mut e,4,"ROLLBACK")?.state is .Idle
+        // PostgreSQL 18.7 classifies LOCK TABLE in all eight modes as COMMAND_OK_IN_READ_ONLY_TXN on live branches.
+        assert a.query(mut e,5,"BEGIN READ ONLY; LOCK TABLE a IN ACCESS EXCLUSIVE MODE; ROLLBACK")?.results ==
+            [.Command("BEGIN"), .Command("LOCK TABLE"), .Command("ROLLBACK")]
+        assert a.query(mut e,5,"INSERT INTO a DEFAULT VALUES; INSERT INTO a DEFAULT VALUES; INSERT INTO b DEFAULT VALUES")?.results ==
+            [.Command("INSERT 0 1"), .Command("INSERT 0 1"), .Command("INSERT 0 1")]
+        assert a.query(mut e,5,"SELECT * FROM a FOR UPDATE")?.results[0] is .Rows { fields, rows, tag: "SELECT 2", .. } &&
+            fields.is_empty() && rows.len() == 2
+        assert a.query(mut e,5,"DELETE FROM a USING b")?.results == [.Command("DELETE 2")]
+    }
+}
+
+@tag("native")
+test "locking predicates acquire advisory locks once and recheck after waiting" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let a = Session.new(0)
+        let b = Session.new(0)
+        let setup = a.query(mut e,1,"CREATE TABLE t(id int primary key); INSERT INTO t VALUES(1),(2)")?
+        assert setup.results == [.Command("CREATE TABLE"),.Command("INSERT 0 2")]
+        assert a.query(mut e,2,"SELECT * FROM t FOR KEY SHARE OF bad")?.results ==
+            [.Failure(.{ code: "42P01", message: "relation \"bad\" in FOR KEY SHARE clause not found in FROM clause", position: 34 })]
+        assert a.query(mut e,2,"BEGIN READ ONLY; SELECT * FROM t FOR NO KEY UPDATE")?.results ==
+            [.Command("BEGIN"),.Failure(.{ code: "25006", message: "cannot execute SELECT FOR NO KEY UPDATE in a read-only transaction" })]
+        assert a.query(mut e,2,"ROLLBACK")?.state is .Idle
+        let expression = a.query(mut e,2,"SELECT t.id+1 AS next FROM t WHERE id % 2 = 0 FOR KEY SHARE")?
+        assert expression.results[0] is .Rows { rows, .. } && rows == [[.Some("3")]]
+        assert a.query(mut e,2,"BEGIN; SELECT * FROM t WHERE id=2 FOR SHARE")?.state is .InTrans
+        assert b.query(mut e,2,"SELECT id FROM t WHERE pg_advisory_lock(9) IS NOT NULL ORDER BY id FOR UPDATE")?.waiting
+        assert a.query(mut e,2,"COMMIT")?.state is .Idle
+        assert b.resume(mut e,2)?.results[0] is .Rows { rows, .. } && rows == [[.Some("1")],[.Some("2")]]
+        for value in ["t","t","f"] {
+            assert b.query(mut e,2,"SELECT pg_advisory_unlock(9)")?.results[0] is .Rows { rows, .. } && rows == [[.Some(value.clone())]]
+        }
+        assert b.query(mut e,2,"PREPARE p AS SELECT id FROM t WHERE pg_advisory_lock(8) IS NOT NULL FOR UPDATE NOWAIT")?.results == [.Command("PREPARE")]
+        assert a.query(mut e,2,"SELECT pg_advisory_lock(8)")?.results[0] is .Rows { .. }
+        assert b.query(mut e,2,"BEGIN; EXECUTE p")?.waiting
+        assert a.query(mut e,2,"BEGIN; SELECT * FROM t WHERE id % 2 = 0 FOR SHARE; SELECT pg_advisory_unlock(8)")?.state is .InTrans
+        assert b.resume(mut e,2)?.results == [.Command("BEGIN"), .Failure(.{ code: "55P03", message: "could not obtain lock on row in relation \"t\"" })]
+        b.disconnect(mut e)?
+        a.disconnect(mut e)?
+    }
+}
+
+@tag("native")
+test "a locking join preserves both row identities and applies OF and SKIP LOCKED before LIMIT" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let a = Session.new(0)
+        let b = Session.new(0)
+        let setup = a.query(mut e,1,"CREATE TABLE x(k int); CREATE TABLE y(k int); INSERT INTO x VALUES(1),(2); INSERT INTO y VALUES(2),(1)")?
+        assert setup.results[3] == .Command("INSERT 0 2")
+        assert a.query(mut e,2,"BEGIN; SELECT * FROM y WHERE k=1 FOR UPDATE")?.state is .InTrans
+        let sql = "SELECT x.k FROM x JOIN y ON x.k=y.k ORDER BY x.k LIMIT 1 FOR SHARE OF y SKIP LOCKED"
+        let result = b.query(mut e,2,"BEGIN; $sql")?
+        assert result.results[1] is .Rows { rows, .. } && rows == [[.Some("2")]]
+        assert a.query(mut e,2,"SELECT * FROM x FOR UPDATE NOWAIT")?.results[0] is .Rows { .. }
+        assert a.query(mut e,2,"SELECT * FROM y WHERE k=2 FOR UPDATE NOWAIT")?.results[0] is .Failure(Diagnostic { code: "55P03", .. })
+        a.disconnect(mut e)?
+        b.disconnect(mut e)?
+    }
+}
+
+@tag("native")
+test "deferrable readers keep safe cuts and reacquire snapshots after conflicting writer commits" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let a = Session.new(0)
+        let b = Session.new(0)
+        let c = Session.new(0)
+        let begin = "BEGIN ISOLATION LEVEL SERIALIZABLE"
+        for unsafe_cut in [false,true] {
+            assert a.query(mut e,1,"CREATE TABLE t(k int PRIMARY KEY,v int); INSERT INTO t VALUES(1,0),(2,0)")?.results[1] == .Command("INSERT 0 2")
+            assert a.query(mut e,1,"$begin; SELECT v FROM t WHERE k=2")?.state is .InTrans
+            if unsafe_cut {
+                assert b.query(mut e,1,"$begin; UPDATE t SET v=20 WHERE k=2; COMMIT")?.results[2] == .Command("COMMIT")
+            }
+            assert c.query(mut e,1,"$begin READ ONLY DEFERRABLE")?.results == [.Command("BEGIN")]
+            assert c.query(mut e,1,"SAVEPOINT sp")?.results == [.Command("SAVEPOINT")]
+            assert c.query(mut e,1,"SELECT v FROM t WHERE k=1")?.waiting
+            assert c.cancel(mut e)?.results == [.Failure(.{ code: "57014" })]
+            assert c.query(mut e,1,"ROLLBACK TO sp")?.results == [.Command("ROLLBACK")]
+            assert c.query(mut e,1,"SELECT v FROM t WHERE k=1")?.waiting
+            assert a.query(mut e,1,"UPDATE t SET v=10 WHERE k=1; COMMIT")?.results == [.Command("UPDATE 1"), .Command("COMMIT")]
+            let expected = if unsafe_cut { "10" } else { "0" }
+            assert c.resume(mut e,1)?.results[0] is .Rows { rows, .. } && rows == [[.Some(expected.clone())]]
+            assert c.query(mut e,1,"SELECT v FROM t WHERE k=1")?.results[0] is .Rows { rows, .. } && rows == [[.Some(expected.clone())]]
+            assert c.query(mut e,1,"COMMIT")?.results == [.Command("COMMIT")]
+            assert a.query(mut e,1,"DROP TABLE t")?.state is .Idle
+        }
+    }
+}
+
+@tag("native")
+test "per-row advisory predicates, mixed deadlocks, parent FOR UPDATE and column-list locking compose" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let a = Session.new(0)
+        let b = Session.new(0)
+        assert a.query(mut e,1,"CREATE TABLE parent(id int primary key,v text); INSERT INTO parent VALUES(1,'a'),(2,'b'),(3,'c'),(4,'d'); CREATE TABLE child(pid int references parent(id))")?.results ==
+            [.Command("CREATE TABLE"), .Command("INSERT 0 4"), .Command("CREATE TABLE")]
+        assert a.query(mut e,2,"SELECT pg_advisory_lock(2)")?.results[0] is .Rows { .. }
+        let filtered = b.query(mut e,2,"SELECT f.k, f.label FROM parent AS f(k, label) WHERE f.k > 1 AND pg_try_advisory_lock(f.k) ORDER BY f.k USING > FOR SHARE OF f")?
+        assert filtered.results[0] is .Rows { rows, .. } && rows == [[.Some("4"), .Some("d")], [.Some("3"), .Some("c")]]
+        assert a.query(mut e,2,"SELECT pg_try_advisory_lock(1), pg_try_advisory_lock(3)")?.results[0] is .Rows { rows: probes, .. } &&
+            probes == [[.Some("t"), .Some("f")]]
+        let _ = a.query(mut e,2,"SELECT pg_advisory_unlock_all()")?
+        let _ = b.query(mut e,2,"SELECT pg_advisory_unlock_all()")?
+        // Mixed row-lock + advisory-lock deadlocks in both wait acquisition orders.
+        assert a.query(mut e,3,"BEGIN; SELECT id FROM parent WHERE id=1 FOR UPDATE")?.state is .InTrans
+        assert b.query(mut e,3,"BEGIN; SELECT pg_advisory_xact_lock(77)")?.state is .InTrans
+        assert a.query(mut e,3,"SELECT id FROM parent WHERE id=2 AND pg_advisory_xact_lock(77) IS NOT NULL FOR UPDATE")?.waiting
+        let .Failure(dead1) = b.query(mut e,3,"SELECT id FROM parent WHERE id=1 FOR UPDATE")?.results[0] else { fail NotFound {} }
+        assert dead1.code == "40P01" && dead1.detail.contains("advisory lock (77)")
+        assert b.query(mut e,3,"ROLLBACK")?.state is .Idle
+        assert a.resume(mut e,3)?.results[0] is .Rows { rows: r1, .. } && r1 == [[.Some("2")]]
+        assert a.query(mut e,3,"ROLLBACK")?.state is .Idle
+        assert a.query(mut e,4,"BEGIN; SELECT id FROM parent WHERE id=1 FOR UPDATE")?.state is .InTrans
+        assert b.query(mut e,4,"BEGIN; SELECT pg_advisory_xact_lock(78)")?.state is .InTrans
+        assert b.query(mut e,4,"SELECT id FROM parent WHERE id=1 FOR UPDATE")?.waiting
+        let .Failure(dead2) = a.query(mut e,4,"SELECT id FROM parent WHERE id=2 AND pg_advisory_xact_lock(78) IS NOT NULL FOR UPDATE")?.results[0] else { fail NotFound {} }
+        assert dead2.code == "40P01" && dead2.detail.contains("advisory lock (78)")
+        assert b.resume(mut e,4)?.results[0] is .Rows { rows: r2, .. } && r2 == [[.Some("1")]]
+        assert a.query(mut e,4,"ROLLBACK")?.state is .Idle
+        assert b.query(mut e,4,"ROLLBACK")?.state is .Idle
+        // Referenced parent FOR UPDATE blocks child FK INSERT, while FOR KEY SHARE allows non-key ON CONFLICT DO UPDATE.
+        assert a.query(mut e,5,"BEGIN; SELECT * FROM parent WHERE id=1 FOR UPDATE")?.state is .InTrans
+        let child_wait = b.query(mut e,5,"BEGIN; INSERT INTO child VALUES(1)")?
+        assert child_wait.waiting && child_wait.results == [.Command("BEGIN")]
+        assert a.query(mut e,5,"ROLLBACK")?.state is .Idle
+        assert b.resume(mut e,5)?.results == [.Command("INSERT 0 1")]
+        assert b.query(mut e,5,"COMMIT")?.state is .Idle
+        assert a.query(mut e,6,"BEGIN; SELECT * FROM parent WHERE id=1 FOR KEY SHARE")?.state is .InTrans
+        assert b.query(mut e,6,"SELECT missing_col+1 FROM parent FOR UPDATE NOWAIT")?.results[0] is .Failure(Diagnostic { code: "42703", .. })
+        assert b.query(mut e,6,"INSERT INTO parent VALUES(1,'nonkey') ON CONFLICT(id) DO UPDATE SET v=excluded.v")?.results ==
+            [.Command("INSERT 0 1")]
+        let false_cond_wait = b.query(mut e,6,"BEGIN; INSERT INTO parent VALUES(1,'move') ON CONFLICT(id) DO UPDATE SET id=99 WHERE false")?
+        assert false_cond_wait.waiting && false_cond_wait.results == [.Command("BEGIN")]
+        assert a.query(mut e,6,"ROLLBACK")?.state is .Idle
+        assert b.resume(mut e,6)?.results == [.Command("INSERT 0 0")]
+        // Retained conflict lock on referenced primary key still blocks child FK INSERT until transaction end.
+        let child_after_false = a.query(mut e,6,"BEGIN; INSERT INTO child VALUES(1)")?
+        assert child_after_false.waiting && child_after_false.results == [.Command("BEGIN")]
+        assert b.query(mut e,6,"ROLLBACK")?.state is .Idle
+        assert a.resume(mut e,6)?.results == [.Command("INSERT 0 1")]
+        assert a.query(mut e,6,"ROLLBACK")?.state is .Idle
+        assert a.query(mut e,7,"BEGIN; SELECT * FROM parent WHERE id=1 FOR KEY SHARE")?.state is .InTrans
+        let move_wait = b.query(mut e,7,"BEGIN; INSERT INTO parent VALUES(1,'move') ON CONFLICT(id) DO UPDATE SET id=99")?
+        assert move_wait.waiting && move_wait.results == [.Command("BEGIN")]
+        assert a.query(mut e,7,"ROLLBACK")?.state is .Idle
+        assert b.resume(mut e,7)?.results[0] is .Failure(Diagnostic { code: "23503", .. })
+        assert b.query(mut e,7,"ROLLBACK")?.state is .Idle
+        // Unindexed ORDER BY evaluates volatile advisory filters across all scanned rows before LIMIT.
+        assert a.query(mut e,8,"CREATE TABLE unidx(id int); INSERT INTO unidx VALUES(3),(1),(2)")?.results ==
+            [.Command("CREATE TABLE"), .Command("INSERT 0 3")]
+        assert a.query(mut e,8,"SELECT id FROM unidx WHERE pg_advisory_lock(id) IS NOT NULL ORDER BY id LIMIT 1 FOR UPDATE")?.results[0] is .Rows { rows: top, .. } &&
+            top == [[.Some("1")]]
+        assert b.query(mut e,8,"SELECT pg_try_advisory_lock(1), pg_try_advisory_lock(2), pg_try_advisory_lock(3)")?.results[0] is .Rows { rows: held_all, .. } &&
+            held_all == [[.Some("f"), .Some("f"), .Some("f")]]
+        let _ = a.query(mut e,8,"SELECT pg_advisory_unlock_all()")?
+        // Deferrable safe_snapshot deadlocks inside a SAVEPOINT and still waits and reacquires after ROLLBACK TO.
+        let c = Session.new(0)
+        let ser = "BEGIN ISOLATION LEVEL SERIALIZABLE"
+        assert b.query(mut e,9,"$ser; SELECT v FROM parent WHERE id=2")?.state is .InTrans
+        assert c.query(mut e,9,"$ser; UPDATE parent SET v='c2' WHERE id=2; COMMIT")?.results[2] == .Command("COMMIT")
+        assert a.query(mut e,9,"$ser READ ONLY DEFERRABLE; SAVEPOINT sp; LOCK TABLE parent IN ACCESS SHARE MODE")?.results ==
+            [.Command("BEGIN"), .Command("SAVEPOINT"), .Command("LOCK TABLE")]
+        assert b.query(mut e,9,"LOCK TABLE parent IN ACCESS EXCLUSIVE MODE")?.waiting
+        let .Failure(def_dead) = a.query(mut e,9,"SELECT v FROM parent WHERE id=1")?.results[0] else { fail NotFound {} }
+        assert def_dead.code == "40P01"
+        assert b.resume(mut e,9)?.results == [.Command("LOCK TABLE")]
+        assert b.query(mut e,9,"UPDATE parent SET v='b1' WHERE id=1")?.results == [.Command("UPDATE 1")]
+        assert a.query(mut e,9,"ROLLBACK TO sp")?.results == [.Command("ROLLBACK")]
+        assert a.query(mut e,9,"SELECT v FROM parent WHERE id=1")?.waiting
+        assert b.query(mut e,9,"COMMIT")?.results == [.Command("COMMIT")]
+        assert a.resume(mut e,9)?.results[0] is .Rows { rows: safe_val, .. } && safe_val == [[.Some("b1")]]
+        assert a.query(mut e,9,"COMMIT")?.results == [.Command("COMMIT")]
+        c.disconnect(mut e)?
+        a.disconnect(mut e)?
+        b.disconnect(mut e)?
+    }
+}
+
+@tag("native")
+test "extended locking portals defer execution beyond Parse and lock incrementally across Execute" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let a = Session.new(0)
+        let b = Session.new(0)
+        assert a.query_live(mut e,"CREATE TABLE parent(id int primary key,v text); INSERT INTO parent VALUES(1,'v1'),(2,'v2')")?.results ==
+            [.Command("CREATE TABLE"), .Command("INSERT 0 2")]
+        // Extended Parse/Describe/Bind of EXECUTE on a prepared locking query does not scan or acquire locks.
+        assert b.query_live(mut e,"PREPARE plock AS SELECT id FROM parent WHERE pg_advisory_lock(91) IS NOT NULL ORDER BY id FOR UPDATE")?.results ==
+            [.Command("PREPARE")]
+        assert a.query_live(mut e,"BEGIN; UPDATE parent SET v='held' WHERE id=1")?.state is .InTrans
+        assert b.parse_live(mut e,"EXECUTE plock",[],"ep")?.results[0] is .Rows { rows: er, .. } && er.is_empty()
+        assert b.resolve_live(mut e,.None,.{},"ep")?.results[0] is .Rows { .. }
+        assert b.resolve_live(mut e,.Some(0),.{},"ep","ep_p")?.results[0] is .Rows { .. }
+        assert a.query_live(mut e,"SELECT pg_try_advisory_lock(91); SELECT pg_advisory_unlock(91); ROLLBACK")?.results[0] is .Rows { rows: free91, .. } &&
+            free91 == [[.Some("t")]]
+        assert b.sync_live(mut e)? is .Idle
+        // Suspended locking portals paginate incrementally without pre-locking later rows, on scans and joins.
+        assert a.query_live(mut e,"BEGIN")?.results == [.Command("BEGIN")]
+        assert a.parse_live(mut e,"SELECT id, v FROM parent ORDER BY id FOR SHARE",[],"s_lock")?.results[0] is .Rows { .. }
+        assert a.resolve_live(mut e,.Some(0),.{},"s_lock","p_lock")?.results[0] is .Rows { .. }
+        assert a.sync_live(mut e)? is .InTrans
+        assert a.query_live(mut e,"SAVEPOINT sp_p")?.results == [.Command("SAVEPOINT")]
+        let p1 = a.execute_live(mut e,1,"p_lock")?
+        assert p1.suspended && p1.results[0] is .Rows { rows: pr1, .. } && pr1 == [[.Some("1"), .Some("v1")]]
+        assert b.query_live(mut e,"SELECT id FROM parent WHERE id=1 FOR UPDATE NOWAIT")?.results[0] is .Failure(Diagnostic { code: "55P03", .. })
+        assert b.query_live(mut e,"UPDATE parent SET v='v2_new' WHERE id=2")?.results == [.Command("UPDATE 1")]
+        assert a.sync_live(mut e)? is .InTrans
+        assert a.query_live(mut e,"ROLLBACK TO sp_p")?.results == [.Command("ROLLBACK")]
+        assert b.query_live(mut e,"SELECT id FROM parent WHERE id=1 FOR UPDATE NOWAIT")?.results[0] is .Rows { .. }
+        let p2 = a.execute_live(mut e,1,"p_lock")?
+        assert p2.suspended && p2.results[0] is .Rows { rows: pr2, .. } && pr2 == [[.Some("2"), .Some("v2_new")]]
+        assert a.execute_live(mut e,1,"p_lock")?.results == [.Command("SELECT 0")]
+        assert a.sync_live(mut e)? is .InTrans
+        assert a.query_live(mut e,"ROLLBACK")?.state is .Idle
+        assert a.query_live(mut e,"CREATE TABLE j1(k int primary key); CREATE TABLE j2(k int primary key); INSERT INTO j1 VALUES(1),(2); INSERT INTO j2 VALUES(1),(2)")?.state is .Idle
+        assert a.query_live(mut e,"BEGIN")?.results == [.Command("BEGIN")]
+        assert a.parse_live(mut e,"SELECT j1.k FROM j1 JOIN j2 ON j1.k=j2.k ORDER BY j1.k FOR SHARE OF j2",[],"j_lock")?.results[0] is .Rows { .. }
+        assert a.resolve_live(mut e,.Some(0),.{},"j_lock","pj_lock")?.results[0] is .Rows { .. }
+        let jp1 = a.execute_live(mut e,1,"pj_lock")?
+        assert jp1.suspended && jp1.results[0] is .Rows { rows: jr1, .. } && jr1 == [[.Some("1")]]
+        assert b.query_live(mut e,"SELECT k FROM j2 WHERE k=1 FOR UPDATE NOWAIT")?.results[0] is .Failure(Diagnostic { code: "55P03", .. })
+        assert b.query_live(mut e,"SELECT k FROM j2 WHERE k=2 FOR UPDATE NOWAIT")?.results[0] is .Rows { rows: jr_free, .. } && jr_free == [[.Some("2")]]
+        let jp2 = a.execute_live(mut e,1,"pj_lock")?
+        assert jp2.suspended && jp2.results[0] is .Rows { rows: jr2, .. } && jr2 == [[.Some("2")]]
+        assert a.execute_live(mut e,1,"pj_lock")?.results == [.Command("SELECT 0")]
+        assert a.query_live(mut e,"ROLLBACK")?.state is .Idle
+        a.disconnect(mut e)?
+        b.disconnect(mut e)?
+    }
+}

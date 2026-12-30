@@ -327,35 +327,49 @@ priv fn table_key(rule: std.json.DocNode) -> TableKey fails { NotFound } {
 }
 
 priv fn ddl(node: std.json.DocNode, mut at: Locations) -> Statement fails { NotFound } {
+    if node.get("LockStmt") is .Some(cmd) {
+        fields(cmd, ["relations", "mode", "nowait"])?
+        let relations = child(cmd, "relations")?
+        let targets: Vec<(str, str)> = []
+        let entries = relations.elems()
+        while entries.next(relations) is .Some(entry) {
+            // ONLY clears inh. Neither form has descendants on ordinary heaps.
+            let target = child(entry, "RangeVar")?
+            fields(target, ["schemaname", "relname", "inh", "relpersistence", "location"])?
+            targets.push((text(target, "schemaname") ?? "", text(target, "relname")?))
+        }
+        return .LockTable(targets, child(cmd, "mode")?.as_u64() ?? fail NotFound {}, cmd.get("nowait").is_some())
+    }
     if node.get("CreateStmt") is .Some(create) {
         fields(create, ["relation", "tableElts", "oncommit", "if_not_exists"])?
         let on_commit = text(create, "oncommit")?
-        let elements = child(create, "tableElts")?
         let columns: Vec<Column> = []
         let checks: Vec<Rule> = []
         let constraints: Vec<TableKey> = []
         let reference: Option<Reference> = .None
         let primary_count = 0u64
-        let columns_it = elements.elems()
-        while columns_it.next(elements) is .Some(entry) {
-            let prior = at.primary
-            if entry.get("Constraint") is .Some(rule) {
-                if text(rule, "contype")? == "CONSTR_CHECK" { checks.push(check_rule(rule, "")?); continue }
-                if text(rule, "contype")? == "CONSTR_FOREIGN" && reference.is_none() {
-                    reference = .Some(foreign_rule(rule, "")?)
-                    continue
+        if create.get("tableElts") is .Some(elements) {
+            let columns_it = elements.elems()
+            while columns_it.next(elements) is .Some(entry) {
+                let prior = at.primary
+                if entry.get("Constraint") is .Some(rule) {
+                    if text(rule, "contype")? == "CONSTR_CHECK" { checks.push(check_rule(rule, "")?); continue }
+                    if text(rule, "contype")? == "CONSTR_FOREIGN" && reference.is_none() {
+                        reference = .Some(foreign_rule(rule, "")?)
+                        continue
+                    }
+                    let key = table_key(rule)?
+                    let primary = key.primary
+                    let position = key.position
+                    constraints.push(move key)
+                    if primary { primary_count += 1; at.primary = position }
+                } else {
+                    let col = column(entry, mut checks, mut at, mut constraints, mut reference)?
+                    if col.primary { primary_count += 1 }
+                    columns.push(col)
                 }
-                let key = table_key(rule)?
-                let primary = key.primary
-                let position = key.position
-                constraints.push(move key)
-                if primary { primary_count += 1; at.primary = position }
-            } else {
-                let col = column(entry, mut checks, mut at, mut constraints, mut reference)?
-                if col.primary { primary_count += 1 }
-                columns.push(col)
+                if primary_count > 2 { at.primary = prior }
             }
-            if primary_count > 2 { at.primary = prior }
         }
         let target = child(create, "relation")?
         let persistence = text(target, "relpersistence")?
@@ -364,26 +378,34 @@ priv fn ddl(node: std.json.DocNode, mut at: Locations) -> Statement fails { NotF
         let missing_ok = create.get("if_not_exists") is .Some(flag) && flag.as_bool() == .Some(true)
         return .Create { on_commit, rules: checks, table, schema, missing_ok, columns, temporary: persistence == "t", constraints, reference }
     }
-    if node.get("ViewStmt").is_some() || node.get("CreateTableAsStmt").is_some() {
-        let materialize = node.get("CreateTableAsStmt").is_some()
-        let view = child(node, if materialize { "CreateTableAsStmt" } else { "ViewStmt" })?
-        let (schema, table) = if materialize {
-            fields(view,["query","into","objtype"])?
-            let into = child(view,"into")?
-            fields(into,["rel","onCommit"])?
-            if text(view,"objtype")? != "OBJECT_TABLE" || text(into,"onCommit")? != "ONCOMMIT_NOOP" { fail NotFound {} }
-            relation(child(into,"rel")?,mut at)?
-        } else {
-            fields(view, ["view", "query", "withCheckOption"])?
-            if text(view, "withCheckOption")? != "NO_CHECK_OPTION" { fail NotFound {} }
-            relation(child(view,"view")?,mut at)?
+    if node.get("CreateTableAsStmt") is .Some(ctas) {
+        fields(ctas, ["query", "into", "objtype"])?
+        let into = child(ctas, "into")?
+        fields(into, ["rel", "onCommit"])?
+        if text(ctas, "objtype")? != "OBJECT_TABLE" || text(into, "onCommit")? != "ONCOMMIT_NOOP" { fail NotFound {} }
+        let select = child(child(ctas, "query")?, "SelectStmt")?
+        if select.get("intoClause").is_some() || select.get("lockingClause").is_some() { fail NotFound {} }
+        for clause in ["limitOffset", "limitCount"] {
+            if select.get(clause) is .Some(bound) { let _ = child(bound, "A_Const")? }
         }
+        let .Object { keys: into_keys, values: into_values } = into.to_value() else { fail NotFound {} }
+        into_keys.push("createAs")
+        into_values.push(.Bool(true))
+        let .Object { keys, values } = select.to_value() else { fail NotFound {} }
+        keys.push("intoClause")
+        values.push(.Object { keys: into_keys, values: into_values })
+        return .Catalog(.Object { keys, values })
+    }
+    if node.get("ViewStmt") is .Some(view) {
+        fields(view, ["view", "query", "withCheckOption"])?
+        if text(view, "withCheckOption")? != "NO_CHECK_OPTION" { fail NotFound {} }
+        let (schema, table) = relation(child(view, "view")?, mut at)?
         let select = child(child(view, "query")?, "SelectStmt")?
         fields(select, ["targetList", "fromClause", "op", "limitOption"])?
         if text(select, "op")? != "SETOP_NONE" { fail NotFound {} }
         let (base, source) = relation(child(one(child(select, "fromClause")?)?, "RangeVar")?, mut at)?
-        let targets = result_targets(child(select,"targetList")?, true)?
-        let definition = View { materialize, schema: base, table: source, targets, position: at.relation }
+        let targets = result_targets(child(select, "targetList")?, true)?
+        let definition = View { schema: base, table: source, targets, position: at.relation }
         return .Create { table, schema, columns: [], view: .Some(definition) }
     }
     if node.get("IndexStmt") is .Some(index) {
@@ -393,15 +415,7 @@ priv fn ddl(node: std.json.DocNode, mut at: Locations) -> Statement fails { NotF
         if params.len() == 0 || params.len() > 32 { fail NotFound {} }
         let item = child(params.at(0) ?? fail NotFound {}, "IndexElem")?
         fields(item, ["name", "expr", "ordering", "nulls_ordering", "opclass"])?
-        let lower = item.get("expr").is_some()
-        let column = if lower {
-            let call = child(child(item, "expr")?, "FuncCall")?
-            fields(call, ["funcname", "args", "funcformat", "location"])?
-            if text(child(one(child(call,"funcname")?)?, "String")?, "sval")? != "lower" { fail NotFound {} }
-            let .Column(input) = reference(one(child(call,"args")?)?)? else { fail NotFound {} }
-            if !input.qualifier.table.is_empty() { fail NotFound {} }
-            input.name.clone()
-        } else { text(item, "name")? }
+        let (column, lower) = index_column(item)?
         let tail: Vec<str> = []
         let include: Vec<str> = []
         for section in ["indexParams", "indexIncludingParams"] {
@@ -426,7 +440,7 @@ priv fn ddl(node: std.json.DocNode, mut at: Locations) -> Statement fails { NotF
         let (schema, table) = relation(child(index, "relation")?, mut at)?
         let unique = index.get("unique").is_some()
         if !pattern.is_empty() && (unique || lower || !tail.is_empty()) { fail NotFound {} }
-        return .Index { name: text(index, "idxname")?, table, schema, column, pattern, unique, lower, tail, include, predicate }
+        return .Index { name: text(index, "idxname") ?? "", table, schema, column, pattern, unique, lower, tail, include, predicate }
     }
     if node.get("DropStmt") is .Some(drop) {
         if text(drop, "removeType")? == "OBJECT_SCHEMA" {
