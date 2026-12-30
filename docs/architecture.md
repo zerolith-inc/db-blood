@@ -1,7 +1,6 @@
 # Engine architecture and package ownership
 
-This map describes the running Blood implementation. The [next engine design](next-engine.md)
-separates product guarantees from candidate designs and defines the evidence required to switch.
+This map describes the Blood implementation. The [Rust engine requirements](next-engine.md) leave its architecture open.
 
 For improvement investigations, start with the [design assessment](design-assessment.md).
 In a design brief, cite the affected questions and [work bounds](../.ael/performance.k)

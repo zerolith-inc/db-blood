@@ -13,7 +13,7 @@ ael.Decision("verification_first") {
     statement = "Specify the observable outcome, review the oracle and demonstrate a counterexample before changing product behavior."
     rationale = "Keep independent evidence reusable across languages and prevent the implementation from redefining a passing result."
     governs = [ref.requirement("phase_one")]
-    description = "Use Lean for pure laws, TLA+ for ordering, PostgreSQL 18 for SQL, Blood verification for the current product and seeded simulation for failures. Keep Rust comparison evidence scoped to its fixtures. Require separate product evidence for the Rust successor. Preserve minimized failures, versions, seeds and schedules. Bind verifiers only for behavior they actually exercise."
+    description = "Use Lean for pure laws, TLA+ for ordering, PostgreSQL 18 for SQL, Blood verification for product code and seeded simulation for failures. Keep Rust evidence scoped to its fixtures. Preserve minimized failures, versions, seeds and schedules. Bind verifiers only for behavior they actually exercise."
 }
 
 ael.Flow("before_implementation") {
@@ -34,7 +34,7 @@ ael.Decision("library_boundary") {
     title = "Reuse compatible libraries"
     statement = "Prefer existing libraries for protocol handling, parsing, compression, object I/O and other utilities when they preserve the contracts."
     rationale = "Retain control over branch visibility, recovery, version order and reclamation. A core dependency must pass the same workloads and failure cases without imposing a conflicting storage model."
-    governs = [ref.decision("blood_engine"), ref.decision("next_engine")]
+    governs = [ref.decision("blood_engine")]
 }
 
 ael.Flow("retained_fork_recovery") {

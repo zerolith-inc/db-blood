@@ -2,8 +2,7 @@
 
 > Phase 1 is a development milestone. See the [README](../README.md) for working commands and current limitations.
 
-The recorded results here apply to the Blood product. The [Rust successor](next-engine.md)
-must independently demonstrate the product guarantees and performance requirements.
+This guide and its acceptance results apply to Blood. See the [Rust engine requirements](next-engine.md) for what carries over.
 
 The goal is to let you use your existing PostgreSQL applications and give an agent a writable database forked from a point in production history. The agent can add columns or delete rows without affecting production. When the work is done, you can inspect the diff and discard the entire branch. To bring changes from a regular fork into production, an administrator must review their effects on production and explicitly approve them.
 
