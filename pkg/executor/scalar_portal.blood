@@ -1,0 +1,75 @@
+namespace executor
+
+// The portal's descriptor and constant row can borrow the prepared plan by
+// name until removal. Detach before the name can identify a different plan.
+priv fn detach_scalar(mut portal: Portal, plan: Prepared) {
+    portal.scalar_source = .None
+    portal.description = plan.description.clone()
+    if plan.batch.params.constants is .Some(row) && portal.execution is .Ready(_) {
+        if std.mem.replace(mut portal.execution, .Finished) is .Ready(batch) {
+            batch.fetch.data.push(.{ id: 0, values: row.clone() })
+            portal.execution = .Ready(move batch)
+        }
+    }
+}
+
+priv fn close_statement(mut s: Session, name: str) -> bool {
+    let .Some(plan) = s.prepared.remove(name) else { return false }
+    if plan.batch.params.constants.is_some() || plan.batch.params.projection.is_some() {
+        s.portals.for_each_mut { _, mut portal =>
+            if portal.scalar_source is .Some(source) && source == name { detach_scalar(mut portal, plan) }
+        }
+    }
+    true
+}
+
+priv fn close_statements(mut s: Session) fails { transactions.Error } {
+    let plans = std.mem.replace(mut s.prepared, Map.new())
+    s.portals.for_each_mut { _, mut portal =>
+        if portal.scalar_source is .Some(name) {
+            let .Some(plan) = plans.get_view(name) else { fail transactions.Error.Invalid }
+            detach_scalar(mut portal, plan)
+        }
+    }?
+}
+
+priv fn portal_description(s: Session, portal: Portal) -> view Output from { s, portal } fails { transactions.Error } {
+    if portal.scalar_source is .Some(source) {
+        let .Some(plan) = s.prepared.get_view(source) else { fail transactions.Error.Invalid }
+        return plan.description
+    }
+    portal.description
+}
+
+// Only the session-independent expressions admitted by reusable_targets
+// reach this path. Each Bind evaluates its own inputs before reporting
+// success. Execute consumes the resulting row with the portal's formats.
+priv fn run_scalar(mut e: transactions.Engine, s: Session, now: u64, mut batch: Pending) -> Output
+    needs { std.sys.Clock, std.sys.Fs, commit.Events }
+    fails { Diagnostic, transactions.Error, branches.Error, catalog.Error } {
+    if batch.phase == .Execute {
+        e.start_portal_at(s.tx, now, batch.portal)?
+        let .Some(portal) = s.portals.get_view(batch.portal) else { fail transactions.Error.Invalid }
+        let .Rows { fields, .. } = portal_description(s, portal)? else { fail transactions.Error.Invalid }
+        if batch.fetch.data.is_empty() {
+            let .Some(source) = portal.scalar_source else { fail transactions.Error.Invalid }
+            let .Some(plan) = s.prepared.get_view(source) else { fail transactions.Error.Invalid }
+            let .Some(row) = plan.batch.params.constants else { fail transactions.Error.Invalid }
+            batch.fetch.data.push(.{ id: 0, values: row.clone() })
+        }
+        for i in 0..fields.len() { batch.fetch.sources.push(i) }
+        let output = take_rows(mut batch.fetch, fields)?
+        e.end_statement(s.tx)?
+        return output
+    }
+    e.start_at(s.tx, now)?
+    let .Some(plan) = s.prepared.get_view(batch.statement) else { fail transactions.Error.Invalid }
+    if batch.phase is .Bind(_) {
+        if plan.batch.params.projection is .Some(expressions) {
+            let cells = projection_cells(s, expressions, batch.params.values)?
+            batch.fetch.data.push(.{ id: 0, values: move cells })
+        }
+        e.hold_portal(s.tx, batch.portal)?
+    } else { e.end_statement(s.tx)? }
+    plan.description.clone()
+}
