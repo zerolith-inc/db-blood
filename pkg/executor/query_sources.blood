@@ -71,7 +71,17 @@ priv fn read_sources(mut e: transactions.Engine, s: Session, query: std.json.Val
 
 priv struct OpenHeap { table: catalog.Table, access: RowAccess }
 
-priv fn open_heap(mut e: transactions.Engine, s: Session, source: HeapSource, mut cache: SchemaCache)
+priv fn populate_primary_dependency(table: catalog.Table, range_position: i32, mut columns: [CatalogColumn]) {
+    if !table.primary_deferrable && (for field in table.columns { if field.primary { break true } } else { false }) {
+        for i in 0..columns.len {
+            columns[i].key_range = range_position
+            columns[i].key_width = 1 + table.primary_tail.len()
+            if table.columns[i].primary || table.primary_tail.contains(i) { columns[i].key_part = i + 1 }
+        }
+    }
+}
+
+priv fn open_heap(mut e: transactions.Engine, s: Session, source: HeapSource, mut cache: SchemaCache, grouped: bool)
     -> (OpenHeap,CatalogRows) fails { Diagnostic, transactions.Error, branches.Error, catalog.Error } {
     let name = source.name
     if source.temporary { e.use_temporary(s.tx,true)? }
@@ -84,7 +94,11 @@ priv fn open_heap(mut e: transactions.Engine, s: Session, source: HeapSource, mu
         output.columns.push(.{ collation: field.collation.clone(), field: .{ name: field.name.clone(), oid: field_oid(field),
             modifier: field_modifier(field), table_oid: oid, number: if oid == 0 { 0 } else { attribute_number(table,i).to_i16() } } })
     }
+    populate_primary_dependency(table, source.position, mut output.columns)
     if !output.columns.is_empty() {
+        if grouped && table.view.is_empty() {
+            output.columns[0].heap_oid = if oid != 0 { oid } else { object_id(mut e, s.tx, name)? }
+        }
         // Bind names even for unsupported physical values. A reference
         // shared by two independent ranges is ambiguous before evaluation.
         output.columns[0].missing = ["ctid", "xmin", "xmax", "cmin", "cmax", "tableoid"]
@@ -151,7 +165,8 @@ priv fn heap_projection(query: std.json.Value, table: catalog.Table, access: Row
 }
 
 priv fn heap_rows(mut e: transactions.Engine, s: Session, source: HeapSource, opened: OpenHeap,
-    data: CatalogData, query: std.json.Value, mut cache: SchemaCache, move output: CatalogRows, forced_heap: bool = false)
+    data: CatalogData, query: std.json.Value, mut cache: SchemaCache, move output: CatalogRows, forced_heap: bool = false,
+    bitmap_only: Option<bool> = .None)
     -> CatalogRows needs { std.sys.Clock } fails { Diagnostic, transactions.Error, branches.Error, catalog.Error } {
     if source.temporary { e.use_temporary(s.tx,true)? }
     let table = opened.table
@@ -161,19 +176,20 @@ priv fn heap_rows(mut e: transactions.Engine, s: Session, source: HeapSource, op
         return output
     }
     let zone = data.time_zone
+    let use_bitmap = bitmap_only ?? (!direct_index_enabled(s) && bitmap_scan_enabled(s))
     let terms = if forced_heap { [] } else { query_terms(data, query, table, source.position, output.columns) ?? [] }
-    let plan: Option<OrderedProbe> = if forced_heap || (opened.access.enabled && terms.is_empty()) { .None }
+    let plan: Option<OrderedProbe> = if forced_heap || use_bitmap || (opened.access.enabled && terms.is_empty()) { .None }
         else { ordered_probe(mut e, s.tx, query, table, terms, mut cache)? }
     // With row security the page counts permitted rows, not index entries.
     let pushed: Option<OrderedProbe> = if opened.access.enabled { .None } else { plan }
     let candidates = scan_candidates(mut e, s.tx, table, terms, mut cache, pushed)?
-    let (stop, reverse) = if candidates.is_some() && opened.access.enabled && plan is .Some(page) {
+    let (stop, reverse) = if !use_bitmap && candidates.is_some() && opened.access.enabled && plan is .Some(page) {
         (page.limit, page.reverse)
     } else { (100001u64, false) }
     let needed = heap_projection(query, table, opened.access) ?? []
     let projection: Option<[bool]> = if needed.is_empty() { .None } else { .Some(needed) }
     let rows = read_records(mut e, s.tx, table, .All, .Heap, opened.access, "select",
-        move candidates, stop, reverse, forced_heap, projection)?
+        move candidates, stop, reverse, forced_heap, projection, use_bitmap)?
     if rows.len() > 100000 {
         if source.temporary { e.use_temporary(s.tx,false)? }
         fail Diagnostic { code: "54000" }
