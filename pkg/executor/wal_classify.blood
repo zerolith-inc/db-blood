@@ -30,13 +30,16 @@ pub fn Session.wal_readable(s: Session, e: transactions.Engine, now: u64) -> boo
     e.can_overlap_read(branch, now, s.credential) && (s.tx == 0 || e.read_only_transaction(s.tx))
 }
 
+// The reactor and executor share the syntax retention limit for WAL overlap.
+pub const WAL_SQL_LIMIT: u64 = 4096
+
 pub fn Session.wal_read_sql(mut s: Session, sql: str) -> bool needs { parser.PgQuery } {
     if s.syntax is .Some(cached) && cached.source.is_none() && cached.sql == sql {
         return plain_read(cached.statements)
     }
     let .Ok(batch) = try parser.located(sql) else { return false }
     let ok = plain_read(batch)
-    if sql.len() <= 4096 {
+    if sql.len() <= WAL_SQL_LIMIT {
         s.syntax = .Some(.{ sql: sql.clone(), source: .None, statements: move batch })
     }
     ok
@@ -50,4 +53,57 @@ pub fn Session.wal_read_statement(s: Session, name: str) -> bool {
 pub fn Session.wal_read_portal(s: Session, name: str) -> bool {
     let .Some(plan) = s.portals.get_view(name) else { return false }
     plan.execution is .Ready(batch) && plain_read(batch.statements)
+}
+
+// Only a single, bounded heap replacement can use the detached-journal
+// window. In particular, DEFAULT and ON UPDATE actions may need to advance
+// a shared sequence even when the statement eventually aborts.
+priv fn point_replacement(table: catalog.Table, key: str, target: str) -> bool {
+    if !table.view.is_empty() || table.primary_deferrable || !table.primary_tail.is_empty() ||
+        table.reference.is_some() || !table.indexes.is_empty() || !table.checks.is_empty() ||
+        table.columns.len() > 64 { return false }
+    let primary = false
+    let found = false
+    for field in table.columns {
+        if !field.generated.is_empty() || !(field.kind is .Int2 | .Int4 | .Bigint) { return false }
+        if field.primary && field.name == key { primary = true }
+        if !field.primary && field.name == target { found = true }
+    }
+    primary && found
+}
+
+// wal_read_sql has already populated the syntax cache. Eligibility is only
+// a scheduling hint: the executor still acquires all locks, binds the schema
+// and rechecks the predicate against the current row.
+pub fn Session.wal_update(mut s: Session, e: transactions.Engine, sql: str) -> bool {
+    if !can_parallel_simple_read(s) || !s.allows_deferred_dml() || sql.len() > WAL_SQL_LIMIT { return false }
+    let .Some(cached) = s.syntax else { return false }
+    if cached.source.is_some() || cached.sql != sql || cached.statements.len() != 1 { return false }
+    let item = cached.statements[0]
+    if item.tracking || item.locking.is_some() || item.shadow.is_some() || item.savepoint.is_some() ||
+        !item.at.subscripts.is_empty() || !item.at.condition.is_empty() { return false }
+    let .Update { table, schema, column, value, extra, predicate, returning, source, .. } = item.statement else { return false }
+    let .Some(filter) = predicate else { return false }
+    if !extra.is_empty() || !returning.is_empty() || source.is_some() || filter.op != .Equal ||
+        !(filter.value is .Integer(_)) || value is .Default { return false }
+    if value is .Expression(raw) {
+        let .Ok(node) = try std.json.Value.parse(raw) else { return false }
+        if raw.contains("\"SubLink\"") || !(worker_expression(node) ?? false) { return false }
+    }
+    let .Live(branch) = s.target else { return false }
+    let .Ok((_, _, cut)) = try e.live_stamp(branch) else { return false }
+    let name = relation_name(schema, table)
+    let key = catalog.table_key(name) ?? return false
+    let .Ok(.Some(bytes)) = try e.catalog_at(cut, key) else { return false }
+    let references = catalog.referenced(name) ?? return false
+    if (try e.catalog_at(cut, references)) != .Ok(.None) { return false }
+    // Secondary definitions can change without rewriting the table row.
+    // Check the published cut even when the decoded schema is cached.
+    let defs = catalog.definitions(name) ?? return false
+    if (try e.catalog_any_at(cut, defs.lower, defs.upper)) != .Ok(false) { return false }
+    if s.decoded.tables.get_view(name) is .Some(entry) && entry.0 == bytes {
+        return point_replacement(entry.1, filter.column, column)
+    }
+    let .Ok(meta) = try insert_cached_schema(name, move bytes, mut s.decoded) else { return false }
+    point_replacement(meta, filter.column, column)
 }

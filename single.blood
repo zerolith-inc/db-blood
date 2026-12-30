@@ -210,7 +210,7 @@ priv struct WalWorkerContext { enabled: bool }
 @derive(Copy)
 priv struct WalClient { slot: u64, pid: u32, conn_gen: u64, req_id: u64, tx_id: u64 }
 
-priv struct WalLane { enabled: bool, pending: Vec<WalClient> = [] }
+priv struct WalLane { enabled: bool, pending: Vec<WalClient> = [], staged: Vec<WalClient> = [] }
 
 priv fn open_wal_lane(replicated: bool, local_silent_wal: bool, system_poller: bool)
     -> (WalLane, std.sync.Channel<WalWork>, std.sync.Channel<WalReply>) {
@@ -265,10 +265,19 @@ priv fn release_wal_lane(move work: std.sync.Channel<WalWork>,
     }
 }
 
-priv fn classify_wal_frame(mut c: Client) -> bool needs { parser.PgQuery } {
-    let .Ok(.Some((msg, _))) = try pgwire.decode(c.input.view_of()) else { return false }
-    match msg {
-        .Query(sql) => c.session.wal_read_sql(sql),
+@derive(Copy)
+priv enum WalAccess { Read, Update, Full, Blocked }
+
+priv fn classify_wal_frame(mut c: Client, e: transactions.Engine) -> WalAccess needs { parser.PgQuery } {
+    let .Ok(.Some((msg, _))) = try pgwire.decode(c.input.view_of()) else { return .Blocked }
+    let read = match msg {
+        .Query(sql) => {
+            if c.session.wal_read_sql(sql) { return .Read }
+            if sql.len() > executor.WAL_SQL_LIMIT { return .Blocked }
+            if !e.can_stage_update() { return .Full }
+            if c.session.wal_update(e, sql) { return .Update }
+            false
+        },
         .Other(tag, body) => {
             let cycle = c.cycle
             match cycle.receive(tag, body) {
@@ -281,20 +290,27 @@ priv fn classify_wal_frame(mut c: Client) -> bool needs { parser.PgQuery } {
         },
         .Terminate => !c.session.in_transaction(),
     }
+    if read { .Read } else { .Blocked }
 }
 
-priv fn can_dispatch_while_wal_busy(mut c: Client, e: transactions.Engine, now: u64) -> bool
+priv fn can_dispatch_while_wal_busy(mut c: Client, e: transactions.Engine, now: u64, read_worker: bool = false) -> bool
     needs { parser.PgQuery } {
     if !(c.query is .Idle || c.query is .Complete) || c.meter.is_some() ||
         !c.session.wal_readable(e, now) { return false }
     if e.policy(c.principal) is .Some((_, policy)) && policy.time_limit.is_some() { return false }
-    if c.queued != 0 && c.wal_frame_turn == c.queued { return c.wal_frame_read }
-    let ok = classify_wal_frame(mut c)
-    if c.queued != 0 {
+    // A ready socket can be examined for every grant. Classify only once
+    // per frame and published catalog version. Capacity can change sooner.
+    let cut = e.version() ?? return false
+    if c.queued == 0 || c.wal_frame_turn != c.queued ||
+        (c.wal_access is .Full && e.can_stage_update()) ||
+        (c.wal_access is .Update && c.wal_frame_cut != cut) {
+        c.wal_access = classify_wal_frame(mut c, e)
         c.wal_frame_turn = c.queued
-        c.wal_frame_read = ok
+        c.wal_frame_cut = cut
     }
-    ok
+    // A failed UPDATE need not consume a staging slot. Do not decode all
+    // remaining UPDATEs again on each pass through read admission.
+    c.wal_access is .Read || (!read_worker && c.wal_access is .Update && e.can_stage_update())
 }
 
 // Reuse the exact wall-clock reading that passed WAL-overlap deadline
@@ -311,9 +327,11 @@ priv fn service_frame_at(mut c: Client, mut e: transactions.Engine, in_batch: bo
     needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, commit.Events, parser.PgQuery, executor.Pglz }
     fails { branches.Error, pgwire.Error } {
     let .Some(wall) = pinned else { return service_frame(mut c, mut e, in_batch)? }
-    provide { PinnedWallClock(wall) } {
+    let granted = provide { PinnedWallClock(wall) } {
         service_frame(mut c, mut e, in_batch)?
     }
+    if c.wal_access is .Update && c.query is .Waiting { e.count_update_waiter() }
+    granted
 }
 
 priv fn try_service_client_frame(mut c: Client, mut e: transactions.Engine, in_batch: bool) -> Option<bool>
@@ -325,7 +343,17 @@ priv fn try_service_client_frame(mut c: Client, mut e: transactions.Engine, in_b
     .Some(service_frame_at(mut c, mut e, in_batch, .Some(wall))?)
 }
 
-priv fn finish_wal_reply(mut lane: WalLane, move reply: WalReply, mut clients: Vec<Client>,
+// swap_remove may move either group when an unrelated peer exits.
+priv fn wal_slot(entry: WalClient, clients: Vec<Client>, slots: Map<u64, u64>) -> Option<u64> {
+    let slot = if entry.slot < clients.len() && clients[entry.slot].pid == entry.pid { entry.slot }
+        else { slots.lookup(entry.pid.to_u64()) ?? return .None }
+    if clients[slot].conn_gen == entry.conn_gen && clients[slot].query is .Committing(id) && id == entry.req_id {
+        return .Some(slot)
+    }
+    .None
+}
+
+priv fn finish_wal_reply(mut lane: WalLane, work: std.sync.Channel<WalWork>, move reply: WalReply, mut clients: Vec<Client>,
     mut active: Vec<u64>, slots: Map<u64, u64>, mut e: transactions.Engine, mut poll: std.sys.Poller)
     needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, commit.Events, tls.OpenSsl }
     fails { std.sys.IoError, branches.Error, pgwire.Error } {
@@ -333,11 +361,7 @@ priv fn finish_wal_reply(mut lane: WalLane, move reply: WalReply, mut clients: V
     e.publish_queued(move log, result) ?? fail branches.Error.Unavailable
     let pending: Vec<PendingClientCommit> = Vec.with_capacity(lane.pending.len())
     for entry in lane.pending {
-        // swap_remove may move the committing connection when a peer exits.
-        let current: Option<u64> = if entry.slot < clients.len() && clients[entry.slot].pid == entry.pid { .Some(entry.slot) }
-            else { slots.lookup(entry.pid.to_u64()) }
-        if current is .Some(slot) && clients[slot].conn_gen == entry.conn_gen &&
-            clients[slot].query is .Committing(id) && id == entry.req_id {
+        if wal_slot(entry, clients, slots) is .Some(slot) {
             clients[slot].query = .Complete
             if !clients[slot].closing {
                 pending.push(.{ slot, tx_id: entry.tx_id })
@@ -360,41 +384,73 @@ priv fn finish_wal_reply(mut lane: WalLane, move reply: WalReply, mut clients: V
         update_watch(mut clients[j], mut poll)?
         activate(mut active, mut clients[j], j)
     }
+    if lane.staged.is_empty() { return }
+    pending.clear()
+    for entry in lane.staged {
+        if wal_slot(entry, clients, slots) is .Some(slot) {
+            clients[slot].query = .Complete
+            if !clients[slot].closing {
+                pending.push(.{ slot, tx_id: entry.tx_id })
+                continue
+            }
+            clients[slot].session.abandon_deferred_commit()
+        }
+        if e.staged_update(entry.tx_id) { e.abort(entry.tx_id) ?? fail branches.Error.Unavailable }
+    }
+    lane.staged.clear()
+    e.promote_updates() ?? fail branches.Error.Unavailable
+    submit_or_flush_commits(mut lane, work, mut clients, pending, wall_seconds(), mut e, mut poll, true)?
 }
 
-priv fn drain_wal_lane(mut lane: WalLane,
+priv fn drain_wal_lane(mut lane: WalLane, work: std.sync.Channel<WalWork>,
     replies: std.sync.Channel<WalReply>, mut clients: Vec<Client>, mut active: Vec<u64>,
     slots: Map<u64, u64>, mut e: transactions.Engine, mut poll: std.sys.Poller)
     needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, commit.Events, tls.OpenSsl }
     fails { std.sys.IoError, branches.Error, pgwire.Error } {
     if !e.publication_busy() { return }
     let .Ok(reply) = replies.try_recv() else { return }
-    finish_wal_reply(mut lane, move reply, mut clients, mut active, slots, mut e, mut poll)?
+    finish_wal_reply(mut lane, work, move reply, mut clients, mut active, slots, mut e, mut poll)?
 }
 
-priv fn wait_wal_lane_idle(mut lane: WalLane,
+priv fn wait_wal_lane_idle(mut lane: WalLane, work: std.sync.Channel<WalWork>,
     replies: std.sync.Channel<WalReply>, mut clients: Vec<Client>, mut active: Vec<u64>,
     slots: Map<u64, u64>, mut e: transactions.Engine, mut poll: std.sys.Poller)
     needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, commit.Events, tls.OpenSsl }
     fails { std.sys.IoError, branches.Error, pgwire.Error } {
-    if !e.publication_busy() { return }
-    let reply = replies.recv() ?? fail branches.Error.Unavailable
-    finish_wal_reply(mut lane, move reply, mut clients, mut active, slots, mut e, mut poll)?
+    while e.publication_busy() {
+        let reply = replies.recv() ?? fail branches.Error.Unavailable
+        finish_wal_reply(mut lane, work, move reply, mut clients, mut active, slots, mut e, mut poll)?
+    }
+}
+
+priv fn park_commits(mut group: Vec<WalClient>, mut clients: Vec<Client>, pending: [PendingClientCommit],
+    mut poll: std.sys.Poller) needs { std.sys.Poll } fails { std.sys.IoError } {
+    for entry in pending {
+        let j = entry.slot
+        clients[j].req_gen += 1
+        let req_id = clients[j].req_gen
+        clients[j].query = .Committing(req_id)
+        group.push(.{ slot: j, pid: clients[j].pid, conn_gen: clients[j].conn_gen, req_id, tx_id: entry.tx_id })
+        update_watch(mut clients[j], mut poll)?
+    }
 }
 
 priv fn submit_or_flush_commits(mut lane: WalLane, work: std.sync.Channel<WalWork>,
     mut clients: Vec<Client>, pending: [PendingClientCommit],
-    now: u64, mut e: transactions.Engine, mut poll: std.sys.Poller)
+    now: u64, mut e: transactions.Engine, mut poll: std.sys.Poller, successor: bool = false)
     needs { std.sys.Clock, std.sys.Fs, std.sys.Poll, commit.Events }
     fails { std.sys.IoError, branches.Error, pgwire.Error } {
     if pending.is_empty() { return }
-    if e.publication_busy() { fail branches.Error.Unavailable }
+    if e.publication_busy() {
+        park_commits(mut lane.staged, mut clients, pending, mut poll)?
+        return
+    }
     // An outstanding time grant may need to return unused credit during
     // intake. Keep its accounting ordered before the next WAL publication.
     let metering = for c in clients { if c.meter.is_some() { break true } } else { false }
     if lane.enabled && !metering {
         let live = wall_seconds()
-        let prepared = e.prepare_queued(if live == 0 { now } else { live }) ?? fail branches.Error.Unavailable
+        let prepared = e.prepare_queued(if live == 0 { now } else { live }, !successor) ?? fail branches.Error.Unavailable
         if move prepared is .Some((log, frames)) {
             match work.send(.{ log: move log, frames: move frames }) {
                 .Ok(()) => {},
@@ -404,14 +460,7 @@ priv fn submit_or_flush_commits(mut lane: WalLane, work: std.sync.Channel<WalWor
                     fail branches.Error.Unavailable
                 },
             }
-            for entry in pending {
-                let j = entry.slot
-                clients[j].req_gen += 1
-                let req_id = clients[j].req_gen
-                clients[j].query = .Committing(req_id)
-                lane.pending.push(.{ slot: j, pid: clients[j].pid, conn_gen: clients[j].conn_gen, req_id, tx_id: entry.tx_id })
-                update_watch(mut clients[j], mut poll)?
-            }
+            park_commits(mut lane.pending, mut clients, pending, mut poll)?
             return
         }
     }
