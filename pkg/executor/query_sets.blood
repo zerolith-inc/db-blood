@@ -59,7 +59,7 @@ priv fn order_set(data: CatalogData, query: std.json.Value, mut output: CatalogR
     for item in order { output.rows.push(std.mem.replace(mut rows[item.index], [])) }
 }
 
-priv fn value_rows(data: CatalogData, query: std.json.Value, lists: std.json.Value, demand: Option<u64> = .None)
+priv fn value_rows(mut effects: ScalarEffects, data: CatalogData, query: std.json.Value, lists: std.json.Value, demand: Option<u64> = .None)
     -> CatalogRows fails { NotFound, Diagnostic } {
     parser.value_fields(query, ["valuesLists", "limitOption", "op", "sortClause"])?
     let result = CatalogRows {}
@@ -81,14 +81,29 @@ priv fn value_rows(data: CatalogData, query: std.json.Value, lists: std.json.Val
     }
     for col in mut result.columns { col.field.oid = catalog_output_type(col.field.oid) }
     let can_bound = (try query.get("sortClause")) is .Err(_)
+    let prior_settings = effects.settings.len()
+    let consumed = prior_settings
     for row in move rows {
         if can_bound && demand is .Some(bound) && result.rows.len() >= bound { break }
+        effects.row += 1
         let values: Vec<Option<str>> = []
         for cell in move row {
             let expr = catalog_coerce(move cell, result.columns[values.len()].field.oid, data.time_zone)?
-            values.push(catalog_eval(data, [], [], expr)?)
+            values.push(eval_target(mut effects, data, [], [], expr)?)
         }
+        let row_changes: Vec<SettingChange> = []
+        while consumed < effects.settings.len() {
+            row_changes.push(effects.settings[consumed].clone())
+            consumed += 1
+        }
+        result.row_settings.push(move row_changes)
         result.rows.push(move values)
+    }
+    effects.settings.truncate(prior_settings)
+    if !can_bound {
+        let merged: Vec<SettingChange> = []
+        flatten_catalog_settings(mut merged, mut result)
+        result.lead_settings = move merged
     }
     order_set(data, query, mut result)?
     result
@@ -224,7 +239,7 @@ priv fn simple_cte_limit(query: std.json.Value, list: std.json.Value, index: u64
 priv fn row_streaming_step(step: std.json.Value) -> bool {
     if (attribute(step, "op") ?? "") != "SETOP_NONE" { return false }
     if (try step.get("withClause")) is .Ok(_) || (try step.get("valuesLists")) is .Ok(_) { return false }
-    for forbidden in ["sortClause", "groupClause", "havingClause", "windowClause", "limitCount", "limitOffset"] {
+    for forbidden in ["sortClause", "groupClause", "havingClause", "windowClause", "distinctClause", "limitCount", "limitOffset"] {
         if (try step.get(forbidden)) is .Ok(_) { return false }
     }
     true
@@ -240,7 +255,7 @@ priv fn validate_recursive_step_columns(step_cols: [CatalogColumn], target_cols:
     }
 }
 
-priv fn recursive_rows(mut data: CatalogData, name: str, aliases: std.json.Value, query: std.json.Value, cap: Option<u64>)
+priv fn recursive_rows(mut effects: ScalarEffects, mut data: CatalogData, name: str, aliases: std.json.Value, query: std.json.Value, cap: Option<u64>)
     -> CatalogRows fails { NotFound, Diagnostic } {
     parser.value_fields(query, ["op", "limitOption", "larg", "rarg", "all"])?
     if attribute(query, "op")? != "SETOP_UNION" { fail NotFound {} }
@@ -253,14 +268,16 @@ priv fn recursive_rows(mut data: CatalogData, name: str, aliases: std.json.Value
     check_recursive_refs(step, name, mut ref_count, false, false, false)?
     let all = (try query.get("all")) is .Ok(flag) && flag.as_bool() == .Some(true)
     let seen: Set<Vec<u8>> = Set.new()
-    let seed = catalog_select(data, larg, [], [], true, false, false, if all { cap } else { .None })?
+    let seed = catalog_select_with(mut effects, data, larg, [], [], true, false, false, if all { cap } else { .None })?
+    flatten_catalog_settings(mut effects.settings, mut seed)
     rename_columns(mut seed, aliases)?
     let result = CatalogRows { columns: seed.columns.clone() }
     let validated_step = false
     let deduped = false
     if cap == .Some(0) {
         data.ctes.insert(name.clone(), CatalogRows { columns: result.columns.clone() })
-        let check = catalog_select(data, step, [], [], true, false, false, .Some(0))?
+        let check = catalog_select_with(mut effects, data, step, [], [], true, false, false, .Some(0))?
+        flatten_catalog_settings(mut effects.settings, mut check)
         validate_recursive_step_columns(check.columns, result.columns, larg)?
         return result
     }
@@ -278,7 +295,8 @@ priv fn recursive_rows(mut data: CatalogData, name: str, aliases: std.json.Value
         if cap is .Some(limit) && result.rows.len() >= limit {
             if !validated_step {
                 data.ctes.insert(name.clone(), CatalogRows { columns: result.columns.clone() })
-                let check = catalog_select(data, step, [], [], true, false, false, .Some(0))?
+                let check = catalog_select_with(mut effects, data, step, [], [], true, false, false, .Some(0))?
+                flatten_catalog_settings(mut effects.settings, mut check)
                 validate_recursive_step_columns(check.columns, result.columns, larg)?
             }
             break
@@ -289,7 +307,8 @@ priv fn recursive_rows(mut data: CatalogData, name: str, aliases: std.json.Value
             for w_row in move working {
                 data.ctes.insert(name.clone(), CatalogRows { columns: result.columns.clone(), rows: [move w_row] })
                 let rem: Option<u64> = if all { .Some(needed - next_seed.rows.len()) } else { .None }
-                let part = catalog_select(data, step, [], [], true, false, false, rem)?
+                let part = catalog_select_with(mut effects, data, step, [], [], true, false, false, rem)?
+                flatten_catalog_settings(mut effects.settings, mut part)
                 if !validated_step {
                     validate_recursive_step_columns(part.columns, result.columns, larg)?
                     validated_step = true
@@ -306,7 +325,8 @@ priv fn recursive_rows(mut data: CatalogData, name: str, aliases: std.json.Value
             seed = move next_seed
         } else {
             data.ctes.insert(name.clone(), CatalogRows { columns: result.columns.clone(), rows: move working })
-            seed = catalog_select(data, step, [], [], true)?
+            seed = catalog_select_with(mut effects, data, step, [], [], true)?
+            flatten_catalog_settings(mut effects.settings, mut seed)
             validated_step = true
             validate_recursive_step_columns(seed.columns, result.columns, larg)?
             seed.columns = result.columns.clone()
@@ -315,11 +335,12 @@ priv fn recursive_rows(mut data: CatalogData, name: str, aliases: std.json.Value
     result
 }
 
-priv fn with_query(data: CatalogData, query: std.json.Value, clause: std.json.Value, outer: [CatalogColumn],
+priv fn with_query(mut effects: ScalarEffects, data: CatalogData, query: std.json.Value, clause: std.json.Value, outer: [CatalogColumn],
     row: [Option<str>], implicit: bool) -> CatalogRows fails { NotFound, Diagnostic } {
     let scoped = data.clone()
     let recursive = (try clause.get("recursive")) is .Ok(flag) && flag.as_bool() == .Some(true)
     let list = clause.get("ctes")?
+    let prior_settings = effects.settings.len()
     for i in 0..list.len() {
         let cte = list.at(i)?.get("CommonTableExpr")?
         parser.value_fields(cte, ["ctename", "aliascolnames", "ctequery", "ctematerialized", "location"])?
@@ -340,10 +361,25 @@ priv fn with_query(data: CatalogData, query: std.json.Value, clause: std.json.Va
             if !used { continue }
         }
         let source = if self_recursive {
-            recursive_rows(mut scoped, name, names, child, simple_cte_limit(query, list, i, name))?
-        } else { catalog_select(scoped, child, [], [], true)? }
+            recursive_rows(mut effects, mut scoped, name, names, child, simple_cte_limit(query, list, i, name))?
+        } else {
+            let nr = catalog_select_with(mut effects, scoped, child, [], [], true)?
+            flatten_catalog_settings(mut effects.settings, mut nr)
+            move nr
+        }
         rename_columns(mut source, names)?
         scoped.ctes.insert(name, move source)
     }
-    catalog_select(scoped, query, outer, row, implicit, true)?
+    let cte_changes: Vec<SettingChange> = []
+    while prior_settings < effects.settings.len() {
+        cte_changes.push(effects.settings[prior_settings].clone())
+        prior_settings += 1
+    }
+    effects.settings.truncate(effects.settings.len() - cte_changes.len())
+    let out = catalog_select_with(mut effects, scoped, query, outer, row, implicit, true)?
+    if !cte_changes.is_empty() {
+        let tail_lead = std.mem.replace(mut out.lead_settings, move cte_changes)
+        for ch in move tail_lead { out.lead_settings.push(move ch) }
+    }
+    out
 }
