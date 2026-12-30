@@ -12,8 +12,7 @@ priv struct Grant {
 }
 
 priv struct ResourceGrants {
-    positions: Vec<u64> = [],
-    counts: Vec<u64> = [],
+    by_mode: Vec<Vec<u64>> = [],
     mask: u64 = 0,
 }
 
@@ -98,7 +97,7 @@ priv fn has_other_conflict(m: Manager, request: Request) -> (OwnerModes, bool) {
     if active_conflicts == 0 { return (om, false) }
     for s in 0..12u64 {
         let bit = 1u64 << s
-        if (active_conflicts & bit) != 0 && res.counts[s] > own_mode_count(om, bit) {
+        if (active_conflicts & bit) != 0 && res.by_mode[s].len() > own_mode_count(om, bit) {
             return (om, true)
         }
     }
@@ -127,9 +126,10 @@ priv fn line_mode_mask(m: Manager, key: (u64, Vec<u8>, bool)) -> u64 {
     mask
 }
 
-priv fn granted(m: Manager, request: Request) -> [u64] {
-    if m.places.get_view(resource(request)) is .Some(res) { return res.positions.view_of() }
-    m.free.view_of()[..0]
+priv fn empty_by_mode() -> Vec<Vec<u64>> {
+    let buckets: Vec<Vec<u64>> = Vec.with_capacity(12)
+    for _ in 0..12u64 { buckets.push([]) }
+    move buckets
 }
 
 priv fn add_grant(mut m: Manager, move grant: Grant) {
@@ -139,11 +139,10 @@ priv fn add_grant(mut m: Manager, move grant: Grant) {
     let slot = mode_slot(grant.request.mode)
     let bit = 1u64 << slot
     let position = m.free.pop() ?? m.held.len()
-    let res = m.places.remove(key) ?? ResourceGrants { counts: Vec.filled(12, 0u64) }
-    if res.counts.is_empty() { res.counts = Vec.filled(12, 0u64) }
-    grant.place_index = res.positions.len()
-    res.positions.push(position)
-    res.counts[slot] += 1
+    let res = m.places.remove(key) ?? ResourceGrants { by_mode: empty_by_mode() }
+    if res.by_mode.is_empty() { res.by_mode = empty_by_mode() }
+    grant.place_index = res.by_mode[slot].len()
+    res.by_mode[slot].push(position)
     res.mask |= bit
     m.places.insert(move key, move res)
     let om = m.owner_places.remove(okey) ?? OwnerModes {}
@@ -257,15 +256,14 @@ priv fn rewind(mut m: Manager, owner: u64, mark: u64, action: ScopeEnd) {
             let key = resource(req)
             let okey = owner_resource(req)
             if m.places.remove(key) is .Some(res) {
-                let removed = try res.positions.swap_remove(place_idx)
+                let removed = try res.by_mode[mode_idx].swap_remove(place_idx)
                 assert removed is .Ok(_)
-                if place_idx < res.positions.len() {
-                    let moved = res.positions[place_idx]
+                if place_idx < res.by_mode[mode_idx].len() {
+                    let moved = res.by_mode[mode_idx][place_idx]
                     m.held[moved].place_index = place_idx
                 }
-                res.counts[mode_idx] -= 1
-                if res.counts[mode_idx] == 0 { res.mask &= std.u64.MAX ^ bit }
-                if !res.positions.is_empty() { m.places.insert(move key, move res) }
+                if res.by_mode[mode_idx].is_empty() { res.mask &= std.u64.MAX ^ bit }
+                if res.mask != 0 { m.places.insert(move key, move res) }
             }
             if m.owner_places.remove(okey) is .Some(found_om) {
                 let om = found_om
@@ -361,22 +359,47 @@ priv fn assign(mut m: Manager, owner: u64, scope_id: u64) {
 
 // Only the earliest conflicting member is a live XID dependency.
 // Break ties within the same assignment by enclosing scope first.
+// Inspect only mode buckets that conflict with request.mode.
 priv fn target(m: Manager, request: Request) -> Option<Xid> {
+    let (_, grant_conflict) = has_other_conflict(m, request)
+    if !grant_conflict { return .None }
+    let .Some(res) = m.places.get_view(resource(request)) else { return .None }
+    let (_, req_blocked) = masks(request.mode)
+    let active_conflicts = res.mask & req_blocked
     let selected = m.held.len()
     let earliest = m.next_order
-    for i in granted(m, request) {
-        if !conflicts(request, m.held[i].request) { continue }
-        let order = assigned(m, m.held[i].request.owner, m.held[i].scope_id)
-        if order < earliest || (order == earliest && (m.held[i].scope_id < m.held[selected].scope_id ||
-            (m.held[i].scope_id == m.held[selected].scope_id && m.held[i].mark < m.held[selected].mark))) {
-            selected = i
-            earliest = order
+    for s in 0..12u64 {
+        if (active_conflicts & (1u64 << s)) == 0 { continue }
+        for i in res.by_mode[s] {
+            if m.held[i].request.owner == request.owner { continue }
+            let order = assigned(m, m.held[i].request.owner, m.held[i].scope_id)
+            if order < earliest || (order == earliest && (m.held[i].scope_id < m.held[selected].scope_id ||
+                (m.held[i].scope_id == m.held[selected].scope_id && m.held[i].mark < m.held[selected].mark))) {
+                selected = i
+                earliest = order
+            }
         }
     }
     if selected == m.held.len() { return .None }
     let owner = m.held[selected].request.owner
     let mark = if m.held[selected].released { 0u64 } else { m.held[selected].mark }
     .Some(.{ owner, mark })
+}
+
+priv fn push_conflicting_grants(m: Manager, request: Request, table: Option<u64>, mut pending: Vec<Path>) {
+    let .Some(res) = m.places.get_view(resource(request)) else { return }
+    let (_, req_blocked) = masks(request.mode)
+    let active_conflicts = res.mask & req_blocked
+    if active_conflicts == 0 { return }
+    for s in 0..12u64 {
+        if (active_conflicts & (1u64 << s)) == 0 { continue }
+        for slot in res.by_mode[s] {
+            let holder = m.held[slot].request.owner
+            if holder != request.owner {
+                pending.push(.{ owner: holder, table })
+            }
+        }
+    }
 }
 
 priv fn same_table(a: Request, b: Request) -> bool {
@@ -398,12 +421,7 @@ priv fn follow(m: Manager, i: u64, path: Path, omitted: Vec<u64>, mut pending: V
             return
         }
     } else {
-        for slot in granted(m, request) {
-            let grant = m.held[slot]
-            if conflicts(request, grant.request) {
-                pending.push(.{ owner: grant.request.owner, table })
-            }
-        }
+        push_conflicting_grants(m, request, table, mut pending)
         for k in omitted {
             if same_table(request, m.queue[k].request) { return }
         }
@@ -461,6 +479,7 @@ priv struct LineScan {
     scanned_to: Vec<u64> = [],
     first_conflict: Vec<u64> = [],
     grants_done: u64 = 0,
+    row_target_done: u64 = 0,
 }
 
 pub struct WalkState {
@@ -501,12 +520,7 @@ priv fn follow_incremental(m: Manager, i: u64, path: Path, omitted: Vec<u64>, is
         let skip_grants = !is_start &&
             (if state.scans.get_view(line_key) is .Some(ls) { (ls.grants_done & m_bit) != 0 } else { false })
         if !skip_grants {
-            for slot in granted(m, request) {
-                let grant = m.held[slot]
-                if conflicts(request, grant.request) {
-                    pending.push(.{ owner: grant.request.owner, table })
-                }
-            }
+            push_conflicting_grants(m, request, table, mut pending)
             if !is_start {
                 let ls = state.scans.remove(line_key) ?? LineScan {
                     scanned_to: Vec.filled(12, 0u64),
@@ -544,10 +558,24 @@ priv fn follow_incremental(m: Manager, i: u64, path: Path, omitted: Vec<u64>, is
             ls.scanned_to[m_slot] = end
         }
         had_conflict = ls.first_conflict[m_slot] < end
-        state.scans.insert(move line_key, move ls)
+        state.scans.insert(line_key.clone(), move ls)
     }
-    if row(request.mode) && !had_conflict && target(m, request) is .Some(x) {
-        pending.push(.{ owner: x.owner, table })
+    if row(request.mode) && !had_conflict {
+        let skip_target = !is_start &&
+            (if state.scans.get_view(line_key) is .Some(ls) { (ls.row_target_done & m_bit) != 0 } else { false })
+        if !skip_target {
+            if !is_start {
+                let ls = state.scans.remove(line_key) ?? LineScan {
+                    scanned_to: Vec.filled(12, 0u64),
+                    first_conflict: Vec.filled(12, std.u64.MAX),
+                }
+                ls.row_target_done |= m_bit
+                state.scans.insert(move line_key, move ls)
+            }
+            if target(m, request) is .Some(x) {
+                pending.push(.{ owner: x.owner, table })
+            }
+        }
     }
 }
 

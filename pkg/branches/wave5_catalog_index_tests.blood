@@ -166,5 +166,216 @@ test "approval chains and wide main siblings scale subquadratically through rete
         let wcmp = db.compare(200000, .Branch { id: work, at: .Head }, .Branch { id: 0, at: .Head }, true)?
         assert db.get(wcmp.base, [1])? == .Some([96])
         db.finish_comparison(wcmp)?
+
+        // Interleave work -> main approvals with sibling forks AND common-donor approvals.
+        let donor = db.request(200001, by, "fork-donor", .Fork { branch: 0, at: .Head, name: "donor", ttl: .None })?.version
+        let donor_sibs: Vec<u64> = []
+        for s in 0..80u64 {
+            let val = (s + 1).to_u8()
+            let _ = db.apply(200002, .Write { branch: work, changes: [.{ key: [8], value: .Some([val]) }] }, .Some(by.clone()))?
+            let mw = WorkDecision { kind: "preview", source: work, source_version: db.head(work)?, target: 0,
+                target_version: db.head(0)?, deadline: 205000, status: 201 }
+            mw.review = db.record_work(200002, by, "mp-$s", mw, [])?.version
+            mw.kind = "approve"
+            mw.status = 200
+            let _ = db.record_work(200002, by, "ma-$s", mw, [.{ key: [8], value: .Some([val]) }])?
+            let sib = db.request(200002, by, "dsib-$s", .Fork { branch: 0, at: .Head, name: "ds$s", ttl: .None })?.version
+            if s == 0 {
+                // Write on donor after ds0 forks so donor's approved cut is newer than ds0's fork base on main.
+                let _ = db.apply(200002, .Write { branch: donor, changes: [.{ key: [9], value: .Some([77]) }] }, .Some(by.clone()))?
+            }
+            let dw = WorkDecision { kind: "preview", source: donor, source_version: db.head(donor)?, target: sib,
+                target_version: db.head(sib)?, deadline: 205000, status: 201 }
+            dw.review = db.record_work(200002, by, "dp-$s", dw, [])?.version
+            dw.kind = "approve"
+            dw.status = 200
+            let _ = db.record_work(200002, by, "da-$s", dw, [.{ key: [9], value: .Some([77]) }])?
+            donor_sibs.push(sib)
+        }
+        // Advance donor past the shared approved cut so only review_history foreign-base retention preserves it.
+        let _ = db.apply(200002, .Write { branch: donor, changes: [.{ key: [9], value: .Some([88]) }] }, .Some(by.clone()))?
+        // Write to donor_sibs in reverse order so label ages decrease as fork cuts increase.
+        let rev = donor_sibs.len()
+        while rev > 0 {
+            rev -= 1
+            let _ = db.apply(200002, .Write { branch: donor_sibs[rev], changes: [.{ key: [10], value: .Some([rev.to_u8()]) }] }, .Some(by.clone()))?
+        }
+        assert db.retention(200003)?.roots.len() >= 283
+        let _ = db.apply(400000, .Checkpoint)?
+        let dcmp = db.compare(400000, .Branch { id: donor_sibs[0], at: .Head }, .Branch { id: donor_sibs[79], at: .Head }, true)?
+        assert db.get(dcmp.base, [9])? == .Some([77])
+        db.finish_comparison(dcmp)?
+    }
+}
+
+@tag("native")
+test "diamond approval ladder with four branches and sibling fan scales subquadratically" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let db = open_db(.Create)?
+        defer Database.close(move db)
+        let by = Actor { principal: "admin" }
+        assert db.apply(1, .Write { branch: 0, changes: [.{ key: [1], value: .Some([0]) }] }, .Some(by.clone()))? == 1
+        let b_br = db.request(2, by, "fork-b", .Fork { branch: 0, at: .Head, name: "b", ttl: .None })?.version
+        let c_br = db.request(2, by, "fork-c", .Fork { branch: 0, at: .Head, name: "c", ttl: .None })?.version
+        let d_br = db.request(2, by, "fork-d", .Fork { branch: 0, at: .Head, name: "d", ttl: .None })?.version
+        let seed_a = db.request(2, by, "fork-sa", .Fork { branch: 0, at: .Head, name: "sa", ttl: .None })?.version
+        let seed_b = db.request(2, by, "fork-sb", .Fork { branch: 0, at: .Head, name: "sb", ttl: .None })?.version
+        let _ = db.apply(2, .Write { branch: seed_a, changes: [.{ key: [2], value: .Some([1]) }] }, .Some(by.clone()))?
+        let _ = db.apply(2, .Write { branch: seed_b, changes: [.{ key: [3], value: .Some([1]) }] }, .Some(by.clone()))?
+        // Seed main (A) and b_br (B) with independent approvals so cross-edges form diamonds.
+        for (idx, src, dst) in [(0u64, seed_a, 0u64), (1u64, seed_b, b_br)] {
+            let w = WorkDecision { kind: "preview", source: src, source_version: db.head(src)?, target: dst,
+                target_version: db.head(dst)?, deadline: 5000, status: 201 }
+            w.review = db.record_work(2, by, "sp-$idx", w, [])?.version
+            w.kind = "approve"
+            w.status = 200
+            let _ = db.record_work(2, by, "sa-$idx", w, [.{ key: [(idx + 2).to_u8()], value: .Some([1]) }])?
+        }
+        // Repeat 40 rounds approving D -> C -> B -> A, advancing D each round.
+        for r in 0..40u64 {
+            let val = (r + 1).to_u8()
+            let _ = db.apply(3, .Write { branch: d_br, changes: [.{ key: [4], value: .Some([val]) }] }, .Some(by.clone()))?
+            for (hop, src, dst) in [(0u64, d_br, c_br), (1u64, c_br, b_br), (2u64, b_br, 0u64)] {
+                let w = WorkDecision { kind: "preview", source: src, source_version: db.head(src)?, target: dst,
+                    target_version: db.head(dst)?, deadline: 5000, status: 201 }
+                w.review = db.record_work(3, by, "lp-$r-$hop", w, [])?.version
+                w.kind = "approve"
+                w.status = 200
+                let _ = db.record_work(3, by, "la-$r-$hop", w, [.{ key: [4], value: .Some([val]) }])?
+            }
+        }
+        let sibs: Vec<u64> = []
+        for s in 0..80u64 {
+            let _ = db.apply(4, .Write { branch: 0, changes: [.{ key: [5], value: .Some([s.to_u8()]) }] }, .Some(by.clone()))?
+            let sib = db.request(4, by, "lsib-$s", .Fork { branch: 0, at: .Head, name: "ls$s", ttl: .None })?.version
+            sibs.push(sib)
+        }
+        assert db.retention(5)?.roots.len() >= 86
+        let _ = db.apply(200000, .Checkpoint)?
+        let lcmp = db.compare(200000, .Branch { id: sibs[0], at: .Head }, .Branch { id: d_br, at: .Head }, true)?
+        assert db.get(lcmp.base, [4])? == .Some([40])
+        db.finish_comparison(lcmp)?
+    }
+}
+
+priv fn oracle_close_common(c: Catalog, joins: Vec<Merge>, roots: Vec<Position>) -> Vec<(u64, u64, bool)> {
+    let selected: Vec<Position> = []
+    let foreign_map: Map<(u64, u64), bool> = Map.new()
+    for r in roots {
+        let key = (r.branch, r.cut)
+        if !foreign_map.contains(key) {
+            foreign_map.insert(key, false)
+            selected.push(r)
+        }
+    }
+    let changed = true
+    while changed {
+        changed = false
+        let closures: Vec<Map<u64, u64>> = Vec.with_capacity(selected.len())
+        for pos in selected { closures.push(known(c, joins, [pos])) }
+        let n = selected.len()
+        for i in 0..n {
+            for j in (i + 1)..n {
+                for lca in latest_common(c, joins, closures[i], closures[j]) {
+                    let key = (lca.branch, lca.cut)
+                    let is_for = selected[i].branch != lca.branch && selected[j].branch != lca.branch
+                    if foreign_map.lookup(key) is .Some(prev) {
+                        if is_for && !prev {
+                            foreign_map.insert(key, true)
+                            changed = true
+                        }
+                    } else {
+                        foreign_map.insert(key, is_for)
+                        selected.push(lca)
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+    let out: Vec<(u64, u64, bool)> = Vec.with_capacity(selected.len())
+    for pos in selected {
+        let f = foreign_map.lookup((pos.branch, pos.cut)) ?? false
+        out.push((pos.branch, pos.cut, f))
+    }
+    out.sort_by { a, b =>
+        let c1 = a.0.cmp(b.0)
+        if !(c1 is .Equal) { return c1 }
+        a.1.cmp(b.1)
+    }
+    move out
+}
+
+priv fn sorted_close_common(cuts: Vec<SharedCut>) -> Vec<(u64, u64, bool)> {
+    let out: Vec<(u64, u64, bool)> = Vec.with_capacity(cuts.len())
+    for item in cuts { out.push((item.at.branch, item.at.cut, item.foreign)) }
+    out.sort_by { a, b =>
+        let c1 = a.0.cmp(b.0)
+        if !(c1 is .Equal) { return c1 }
+        a.1.cmp(b.1)
+    }
+    move out
+}
+
+@tag("native")
+test "ancestry closure matches pairwise latest common fixed point on diamonds donors and reverse writes" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let db = open_db(.Create)?
+        defer Database.close(move db)
+        let by = Actor { principal: "admin" }
+        assert db.apply(1, .Write { branch: 0, changes: [.{ key: [1], value: .Some([0]) }] }, .Some(by.clone()))? == 1
+        let b_br = db.request(2, by, "fb", .Fork { branch: 0, at: .Head, name: "b", ttl: .None })?.version
+        let c_br = db.request(2, by, "fc", .Fork { branch: 0, at: .Head, name: "c", ttl: .None })?.version
+        let d_br = db.request(2, by, "fd", .Fork { branch: 0, at: .Head, name: "d", ttl: .None })?.version
+        let donor = db.request(2, by, "fdon", .Fork { branch: 0, at: .Head, name: "donor", ttl: .None })?.version
+        for r in 0..8u64 {
+            let val = (r + 1).to_u8()
+            let _ = db.apply(3, .Write { branch: d_br, changes: [.{ key: [4], value: .Some([val]) }] }, .Some(by.clone()))?
+            for (hop, src, dst) in [(0u64, d_br, c_br), (1u64, c_br, b_br), (2u64, b_br, 0u64)] {
+                let w = WorkDecision { kind: "preview", source: src, source_version: db.head(src)?, target: dst,
+                    target_version: db.head(dst)?, deadline: 5000, status: 201 }
+                w.review = db.record_work(3, by, "op-$r-$hop", w, [])?.version
+                w.kind = "approve"
+                w.status = 200
+                let _ = db.record_work(3, by, "oa-$r-$hop", w, [.{ key: [4], value: .Some([val]) }])?
+            }
+        }
+        let sibs: Vec<u64> = []
+        for s in 0..10u64 {
+            let val = (s + 1).to_u8()
+            let _ = db.apply(4, .Write { branch: b_br, changes: [.{ key: [8], value: .Some([val]) }] }, .Some(by.clone()))?
+            let mw = WorkDecision { kind: "preview", source: b_br, source_version: db.head(b_br)?, target: 0,
+                target_version: db.head(0)?, deadline: 5000, status: 201 }
+            mw.review = db.record_work(4, by, "omp-$s", mw, [])?.version
+            mw.kind = "approve"
+            mw.status = 200
+            let _ = db.record_work(4, by, "oma-$s", mw, [.{ key: [8], value: .Some([val]) }])?
+            let sib = db.request(4, by, "osib-$s", .Fork { branch: 0, at: .Head, name: "os$s", ttl: .None })?.version
+            if (s % 3) == 0 {
+                let _ = db.apply(4, .Write { branch: donor, changes: [.{ key: [9], value: .Some([val]) }] }, .Some(by.clone()))?
+            }
+            if (s & 1) == 0 {
+                let dw = WorkDecision { kind: "preview", source: donor, source_version: db.head(donor)?, target: sib,
+                    target_version: db.head(sib)?, deadline: 5000, status: 201 }
+                dw.review = db.record_work(4, by, "odp-$s", dw, [])?.version
+                dw.kind = "approve"
+                dw.status = 200
+                let _ = db.record_work(4, by, "oda-$s", dw, [.{ key: [9], value: .Some([val]) }])?
+            }
+            sibs.push(sib)
+        }
+        let rev = sibs.len()
+        while rev > 0 {
+            rev -= 1
+            let _ = db.apply(4, .Write { branch: sibs[rev], changes: [.{ key: [10], value: .Some([rev.to_u8()]) }] }, .Some(by.clone()))?
+        }
+        let joins = merges(db.catalog)
+        let roots: Vec<Position> = []
+        for root in db.catalog.live {
+            roots.push(.{ branch: root.id, cut: root.cut })
+        }
+        assert sorted_close_common(close_common(db.catalog, joins, roots)) == oracle_close_common(db.catalog, joins, roots)
     }
 }
