@@ -1,14 +1,93 @@
-"""Drive the pause gate shared by the release process probes."""
+"""Drive the pause gate and shared process, CLI, Unix admin HTTP and S3 helpers."""
+from contextlib import closing, contextmanager
+import http.client
+import json
+import os
+import re
 import select
 import signal
+import socket
 import subprocess
 import sys
-from contextlib import contextmanager
+import time
 
 
 def compare(action, actual, expected):
     if actual != expected:
         raise AssertionError((action, actual, expected))
+
+
+def wait_until(predicate, *, timeout=5.0, interval=0.01, failure="timed out", exc_type=AssertionError):
+    deadline = time.monotonic() + timeout
+    while True:
+        value = predicate()
+        if value:
+            return value
+        if time.monotonic() >= deadline:
+            msg = failure() if callable(failure) else failure
+            raise exc_type(msg)
+        time.sleep(interval)
+
+
+def admin_api(method, path, status, body=None, token=None, *, socket_path=None, timeout=5):
+    target = socket_path or os.environ["ZEROLITH_ADMIN_SOCKET"]
+    with closing(http.client.HTTPConnection("localhost", timeout=timeout)) as conn:
+        conn.sock = socket.socket(socket.AF_UNIX)
+        conn.sock.settimeout(timeout)
+        conn.sock.connect(str(target))
+        payload = json.dumps(body).encode() if body is not None else None
+        headers = {"Content-Type": "application/json"}
+        if token is not None:
+            headers["Authorization"] = f"Bearer {token}"
+        conn.request(method, path, payload, headers)
+        with conn.sock.makefile("rb") as stream:
+            if stream.readline().split()[:2] != [b"HTTP/1.1", str(status).encode()]:
+                raise AssertionError((method, path, "unexpected HTTP status", status))
+            parsed = http.client.parse_headers(stream)
+            if (parsed.get_all("Content-Type") != ["application/json"]
+                    or parsed.get_all("Connection") != ["close"]):
+                raise AssertionError((method, path, "unexpected headers", dict(parsed)))
+            raw = stream.read()
+            if parsed.get_all("Content-Length") != [str(len(raw))]:
+                raise AssertionError((method, path, "content-length mismatch", len(raw)))
+        return json.loads(raw)
+
+
+def zerolith_cli(*args, error=None, token=None, executable=None, env=None, timeout=10):
+    run_env = os.environ if env is None else env
+    if token is not None:
+        run_env = run_env | {"ZEROLITH_TOKEN": token}
+    result = subprocess.run([executable or sys.argv[1], *args, "--json"],
+                            env=run_env, capture_output=True, timeout=timeout)
+    if (result.returncode == 0) != (error is None) or result.returncode < 0:
+        raise AssertionError((args, result))
+    body = json.loads(result.stdout)
+    if error is not None and body.get("code") != error:
+        raise AssertionError((args, body.get("code"), error))
+    return body
+
+
+@contextmanager
+def rclone_s3(root, *, writable=False, store="store", timeout=10):
+    log = root / "server.log"
+    with log.open("wb") as out, subprocess.Popen(
+        ["rclone", "serve", "s3", root / store, "--config", "/dev/null",
+         "--addr", "127.0.0.1:0", *(() if writable else ("--read-only",)), "-vv"],
+        env={"PATH": os.environ["PATH"], "HOME": str(root)},
+        stdout=out, stderr=subprocess.STDOUT,
+    ) as child:
+        try:
+            def ready():
+                if child.poll() is not None:
+                    raise AssertionError(log.read_text())
+                m = re.search(r"Starting s3 server on \[http://127\.0\.0\.1:(\d+)/\]", log.read_text())
+                return int(m[1]) if m else None
+
+            port = wait_until(ready, timeout=timeout, interval=0.02, failure=log.read_text)
+            yield port, log
+        finally:
+            child.terminate()
+            child.wait(timeout=10)
 
 
 @contextmanager

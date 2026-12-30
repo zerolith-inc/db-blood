@@ -112,3 +112,92 @@ NESTED = (b"N", [b"SWARNING", b"VWARNING", b"C25001", b"Mthere is already a tran
 
 def status(name):
     return b"S", string("application_name") + string(name)
+
+
+def startup(user="postgres", database="postgres", **extra):
+    pairs = [("user", user), ("database", database), *extra.items()]
+    payload = pack("!I", 3 << 16) + b"".join(string(k) + string(v) for k, v in pairs) + b"\0"
+    return message(b"", payload)
+
+
+class WireSession:
+    """Bounded PostgreSQL 3.0 wire session over a Unix or TCP socket."""
+
+    def __init__(self, sock, *, user="postgres", database="postgres", sqlstate_only=False, handshake=True):
+        self.sock = sock
+        self.reader = sock.makefile("rb")
+        self.sqlstate_only = sqlstate_only
+        self.settings = {}
+        self.backend_key = b""
+        if handshake:
+            self.sock.sendall(startup(user=user, database=database))
+            if self.receive() != (b"R", pack("!I", 0)):
+                raise AssertionError("expected AuthenticationOk")
+            while True:
+                tag, body = self.receive()
+                if tag != b"S":
+                    break
+                key, value, _ = body.split(b"\0")
+                self.settings[key] = value
+            if tag != b"K":
+                raise AssertionError(("expected BackendKeyData", tag))
+            self.backend_key = body
+            if self.receive() != IDLE:
+                raise AssertionError("expected ReadyForQuery IDLE")
+
+    @classmethod
+    def connect_unix(cls, directory, *, port=5432, timeout=10, **kwargs):
+        import os
+        from socket import AF_UNIX, socket
+        if not os.path.isabs(directory):
+            raise AssertionError("expected private Unix socket directory")
+        sock = socket(AF_UNIX)
+        sock.settimeout(timeout)
+        sock.connect(os.path.join(directory, f".s.PGSQL.{port}"))
+        return cls(sock, **kwargs)
+
+    def receive(self, *, fatal=False):
+        if not self.sqlstate_only:
+            return receive(self.reader, fatal=fatal)
+        tag = self.reader.read(1)
+        if not tag:
+            raise AssertionError("unexpected end of PostgreSQL responses")
+        length, = unpack("!I", self.reader.read(4))
+        body = self.reader.read(length - 4)
+        if len(body) != length - 4:
+            raise AssertionError(("truncated frame", tag, length, body))
+        if tag == b"E":
+            body = next(field[1:] for field in body.split(b"\0") if field.startswith(b"C"))
+        return tag, body
+
+    def exchange(self, requests, *expected):
+        self.sock.sendall(requests)
+        for index, frame in enumerate(expected, 1):
+            actual = self.receive()
+            if actual != frame:
+                raise AssertionError((f"response {index}", actual, frame, requests))
+
+    def flush(self, requests, *expected):
+        self.exchange(requests + message(b"H"), *expected)
+
+    def sync(self, requests, *expected, status=b"I"):
+        self.exchange(requests + message(b"S"), *expected, (b"Z", status))
+
+    def command(self, sql, tag, status=b"I"):
+        self.exchange(query(sql), complete(tag), (b"Z", status))
+
+    def close(self, *, terminate=True):
+        try:
+            if terminate:
+                self.sock.sendall(message(b"X"))
+                if self.reader.read(1) != b"":
+                    raise AssertionError("unexpected response after final ReadyForQuery")
+        finally:
+            self.reader.close()
+            self.sock.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close(terminate=exc[0] is None)
