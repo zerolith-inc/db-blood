@@ -5,7 +5,7 @@ from collections import Counter
 from psycopg import pq
 
 from harness import orm, probe
-from harness.sql import check
+from harness.sql import check, expect_raises
 
 
 def emitted(client, line):
@@ -96,12 +96,8 @@ def run(client, ddl, executable):
             if client == "variant":
                 check("non-first pair", (b"{3}", b"{2}"), next(iter(results[0][1]))[9:11])
                 wrong = observe(conn, RAILS.replace("c.conkey[1]", "c.confkey[1]"), 0, ids[0])
-                try:
-                    compare(client, results, [wrong, *results[1:]])
-                except AssertionError as error:
-                    check("wrong column", (client, 0), error.args[0][0])
-                else:
-                    raise AssertionError("accepted a swapped column")
+                error = expect_raises(AssertionError, compare, client, results, [wrong, *results[1:]])
+                check("wrong column", (client, 0), error.args[0][0])
             reference.extend(results)
         else:
             compare(client, reference, results)

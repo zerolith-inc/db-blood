@@ -1,7 +1,6 @@
 """PostgreSQL schedules. Control order by observing wait edges, never by sleeping."""
 import os
 import select
-import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from itertools import product
@@ -9,70 +8,56 @@ from itertools import product
 import psycopg
 from psycopg.pq import TransactionStatus
 
-# Rows are holders, columns are requesters. X means conflict between sessions.
-TABLE = {
-    "ACCESS SHARE":           ".......X",
-    "ROW SHARE":              "......XX",
-    "ROW EXCLUSIVE":          "....XXXX",
-    "SHARE UPDATE EXCLUSIVE": "...XXXXX",
-    "SHARE":                  "..XX.XXX",
-    "SHARE ROW EXCLUSIVE":    "..XXXXXX",
-    "EXCLUSIVE":              ".XXXXXXX",
-    "ACCESS EXCLUSIVE":       "XXXXXXXX",
-}
-ROW = {
-    "KEY SHARE":     "...X",
-    "SHARE":         "..XX",
-    "NO KEY UPDATE": ".XXX",
-    "UPDATE":        "XXXX",
-}
+from harness.sql import ROW_LOCK_MATRIX, TABLE_LOCK_MATRIX, sql_outcome as outcome, wait_for_blocker
+
+# negative.py mutates one cell per runpy invocation. Keep those faults private.
+ROW, TABLE = ROW_LOCK_MATRIX.copy(), TABLE_LOCK_MATRIX.copy()
 
 
-def outcome(conn, sql):
-    try:
-        cur = conn.execute(sql)
-        return cur.fetchall() if cur.description else cur.statusmessage
-    except psycopg.Error as exc:
-        if not exc.sqlstate:
-            raise
-        return exc.sqlstate
-
-
-class Isolation(unittest.TestCase):
+class Schedule(unittest.TestCase):
     def connect(self):
         return psycopg.connect(host=os.environ["ZDB_REFERENCE_SOCKET"], autocommit=True, prepare_threshold=None)
 
-    def setUp(self):
-        self.a = a = self.connect()
-        self.addCleanup(a.close)
-        self.b = self.connect()
-        self.addCleanup(self.b.close)
-        self.monitor = self.connect()
-        self.addCleanup(self.monitor.close)
-        self.pool = ThreadPoolExecutor(max_workers=1)
-        self.addCleanup(self.pool.shutdown)
-        # Use a new namespace per schedule. Never drop pre-existing relations.
-        schema = psycopg.sql.Identifier(self._testMethodName)
-        a.execute(psycopg.sql.SQL("CREATE SCHEMA {}").format(schema))
-        for conn in (a, self.b):
+    def client(self):
+        conn = self.connect()
+        self.addCleanup(conn.close)
+        return conn
+
+    def accounts(self, owner, clients, name, *, timeout=False):
+        # Each schedule owns a fresh namespace. Never drop pre-existing relations.
+        schema = psycopg.sql.Identifier(name)
+        owner.execute(psycopg.sql.SQL("CREATE SCHEMA {}").format(schema))
+
+        def configure(conn):
             conn.execute(psycopg.sql.SQL("SET search_path TO {}").format(schema))
-        a.execute("CREATE TABLE accounts (id int PRIMARY KEY, v int NOT NULL)")
-        a.execute("INSERT INTO accounts VALUES (1,10), (2,20)")
+            if timeout:
+                conn.execute("SET statement_timeout='10s'")
+            return conn
+
+        for conn in clients:
+            configure(conn)
+        owner.execute("CREATE TABLE accounts (id int PRIMARY KEY, v int NOT NULL)")
+        owner.execute("INSERT INTO accounts VALUES (1,10), (2,20)")
+        self.session = lambda: configure(self.client())
+
+    def expect(self, conn, sql, expected):
+        self.assertEqual(outcome(conn, sql), expected)
+
+    def begin(self, *clients):
+        for conn in clients:
+            conn.execute("BEGIN")
+
+
+class Isolation(Schedule):
+    def setUp(self):
+        self.a, self.b, self.monitor = (self.client() for _ in range(3))
+        self.pool = self.enterContext(ThreadPoolExecutor(max_workers=1))
+        self.accounts(self.a, (self.a, self.b), self._testMethodName)
 
     def blocked(self, sql):
         """Hand back control only when B is actually waiting on A."""
         future = self.pool.submit(outcome, self.b, sql)
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
-            if future.done():
-                self.fail(f"{sql} finished before release: {future.result()}")
-            if self.monitor.execute(
-                "SELECT %s::int = ANY(pg_blocking_pids(%s::int))",
-                (self.a.info.backend_pid, self.b.info.backend_pid),
-            ).fetchone()[0]:
-                return future
-            time.sleep(0.005)
-        self.fail(f"No wait edge for {sql}")
+        return wait_for_blocker(self.monitor, self.b, self.a, future)
 
     def test_matrix(self):
         a, b = self.a, self.b
@@ -82,14 +67,13 @@ class Isolation(unittest.TestCase):
         ]:
             for holder, (i, requester) in product(matrix, enumerate(matrix)):
                 with self.subTest(holder=holder, requester=requester):
-                    a.execute("BEGIN")
-                    b.execute("BEGIN")
+                    self.begin(a, b)
                     try:
                         a.execute(template.format(holder))
                         expected = "55P03" if matrix[holder][i] == "X" else (
                             [(1,)] if matrix is ROW else "LOCK TABLE"
                         )
-                        self.assertEqual(outcome(b, template.format(requester) + " NOWAIT"), expected)
+                        self.expect(b, template.format(requester) + " NOWAIT", expected)
                     finally:
                         a.execute("ROLLBACK")
                         b.execute("ROLLBACK")
@@ -106,15 +90,14 @@ class Isolation(unittest.TestCase):
                 a.execute("UPDATE accounts SET v=30 WHERE id=1")
                 a.execute("INSERT INTO accounts VALUES (3,40)")
                 read = "SELECT v FROM accounts WHERE v>=10 ORDER BY v"
-                self.assertEqual(outcome(b, read), [(10,), (20,)])
-                self.assertEqual(outcome(b, "SHOW transaction_isolation"), [(level,)])
+                self.expect(b, read, [(10,), (20,)])
+                self.expect(b, "SHOW transaction_isolation", [(level,)])
                 a.execute("COMMIT")
                 expected = [(10,), (20,)] if fixed else [(20,), (30,), (40,)]
-                self.assertEqual(outcome(b, read), expected)
-                self.assertEqual(outcome(b, "SELECT v FROM accounts WHERE id=1 FOR UPDATE"),
-                                 "40001" if fixed else [(30,)])
+                self.expect(b, read, expected)
+                self.expect(b, "SELECT v FROM accounts WHERE id=1 FOR UPDATE", "40001" if fixed else [(30,)])
                 b.execute("ROLLBACK")
-                self.assertEqual(outcome(b, read), [(20,), (30,), (40,)])
+                self.expect(b, read, [(20,), (30,), (40,)])
                 a.execute("DELETE FROM accounts WHERE id=3")
 
     def test_write_skew(self):
@@ -123,13 +106,13 @@ class Isolation(unittest.TestCase):
             a.execute("UPDATE accounts SET v=1")
             for c in (a, b):
                 c.execute("BEGIN ISOLATION LEVEL " + level)
-                self.assertEqual(outcome(c, "SELECT count(*) FROM accounts WHERE v=1"), [(2,)])
+                self.expect(c, "SELECT count(*) FROM accounts WHERE v=1", [(2,)])
             a.execute("UPDATE accounts SET v=0 WHERE id=1")
             b.execute("UPDATE accounts SET v=0 WHERE id=2")
             results = sorted(outcome(c, "COMMIT") for c in (a, b))
             serial = level == "SERIALIZABLE"
             self.assertEqual(results, ["40001", "COMMIT"] if serial else ["COMMIT", "COMMIT"])
-            self.assertEqual(outcome(a, "SELECT sum(v) FROM accounts"), [(1 if serial else 0,)])
+            self.expect(a, "SELECT sum(v) FROM accounts", [(1 if serial else 0,)])
 
     def test_wait_recheck(self):
         a, b = self.a, self.b
@@ -139,8 +122,8 @@ class Isolation(unittest.TestCase):
             waiting = self.blocked("DELETE FROM accounts WHERE v=20")
             a.execute(finish)
             self.assertEqual(waiting.result(), expected)
-            self.assertEqual(outcome(b, "SELECT id,v FROM accounts ORDER BY id"),
-                             [(1,20), (2,30)] if finish == "COMMIT" else [(2,30)])
+            self.expect(b, "SELECT id,v FROM accounts ORDER BY id",
+                        [(1,20), (2,30)] if finish == "COMMIT" else [(2,30)])
 
     def test_order_before_lock_wait(self):
         a = self.a
@@ -157,11 +140,11 @@ class Isolation(unittest.TestCase):
         a.execute("SAVEPOINT s")
         a.execute("SELECT * FROM accounts WHERE id=2 FOR UPDATE")
         scan = "SELECT id FROM accounts ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED"
-        self.assertEqual(outcome(b, scan), [])
+        self.expect(b, scan, [])
         a.execute("ROLLBACK TO s")
-        self.assertEqual(outcome(b, scan), [(2,)])
+        self.expect(b, scan, [(2,)])
         a.execute("ROLLBACK")
-        self.assertEqual(outcome(b, scan), [(1,)])
+        self.expect(b, scan, [(1,)])
 
     def test_upsert_wait(self):
         for action, finish, expected in [
@@ -177,7 +160,7 @@ class Isolation(unittest.TestCase):
             )
             self.a.execute(finish)
             self.assertEqual(waiting.result(), expected)
-            self.assertEqual(outcome(self.b, "SELECT v FROM accounts WHERE id=3"), expected or [(7,)])
+            self.expect(self.b, "SELECT v FROM accounts WHERE id=3", expected or [(7,)])
 
     def test_foreign_key(self):
         self.a.execute("CREATE TABLE dependents (pid int REFERENCES accounts)")
@@ -186,7 +169,7 @@ class Isolation(unittest.TestCase):
         waiting = self.blocked("INSERT INTO dependents VALUES (1)")
         self.a.execute("COMMIT")
         self.assertEqual(waiting.result(), "23503")
-        self.assertEqual(outcome(self.b, "SELECT * FROM dependents"), [])
+        self.expect(self.b, "SELECT * FROM dependents", [])
 
     def test_snapshot_after_table_wait(self):
         self.a.execute("BEGIN")
@@ -215,18 +198,18 @@ class Isolation(unittest.TestCase):
                     self.assertEqual(cur.fetchall(), expected)
                     a.execute("COMMIT")
                     if finish == "COMMIT":
-                        self.assertEqual(outcome(a, query), [("10",), ("20",)])
+                        self.expect(a, query, [("10",), ("20",)])
                         b.execute("ALTER TABLE accounts ALTER COLUMN v TYPE int USING v::int")
 
     def test_reader_delays_rewrite(self):
         self.a.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
         query = "SELECT v FROM accounts ORDER BY id"
-        self.assertEqual(outcome(self.a, query), [(10,), (20,)])
+        self.expect(self.a, query, [(10,), (20,)])
         waiting = self.blocked("ALTER TABLE accounts ALTER COLUMN v TYPE text USING v::text")
-        self.assertEqual(outcome(self.a, query), [(10,), (20,)])
+        self.expect(self.a, query, [(10,), (20,)])
         self.a.execute("COMMIT")
         self.assertEqual(waiting.result(), "ALTER TABLE")
-        self.assertEqual(outcome(self.a, query), [("10",), ("20",)])
+        self.expect(self.a, query, [("10",), ("20",)])
 
     def test_metadata_and_catalog_snapshots(self):
         a, b = self.a, self.b
@@ -235,10 +218,10 @@ class Isolation(unittest.TestCase):
         b.execute("ALTER TABLE accounts ADD COLUMN extra int DEFAULT 99")
         catalog = ("SELECT attname FROM pg_catalog.pg_attribute "
                    "WHERE attrelid='accounts'::regclass AND attnum>0 ORDER BY attnum")
-        self.assertEqual(outcome(a, "SELECT * FROM accounts WHERE id=1"), [(1, 10, 99)])
-        self.assertEqual(outcome(a, catalog), [("id",), ("v",)])
+        self.expect(a, "SELECT * FROM accounts WHERE id=1", [(1, 10, 99)])
+        self.expect(a, catalog, [("id",), ("v",)])
         a.execute("COMMIT")
-        self.assertEqual(outcome(a, catalog), [("id",), ("v",), ("extra",)])
+        self.expect(a, catalog, [("id",), ("v",), ("extra",)])
 
     def test_truncate_visibility(self):
         for level in ("REPEATABLE READ", "SERIALIZABLE"):
@@ -249,38 +232,38 @@ class Isolation(unittest.TestCase):
                 self.b.execute("TRUNCATE accounts")
                 self.b.execute("INSERT INTO accounts VALUES (3,30)")
                 self.b.execute("COMMIT")
-                self.assertEqual(outcome(self.a, "SELECT * FROM accounts"), [])
+                self.expect(self.a, "SELECT * FROM accounts", [])
                 self.a.execute("COMMIT")
-                self.assertEqual(outcome(self.a, "SELECT * FROM accounts"), [(3, 30)])
+                self.expect(self.a, "SELECT * FROM accounts", [(3, 30)])
                 self.a.execute("UPDATE accounts SET v=40")
 
     def test_cursor_keeps_its_view(self):
         self.a.execute("BEGIN")
         self.a.execute("DECLARE existing CURSOR FOR SELECT v FROM accounts ORDER BY id")
         self.b.execute("UPDATE accounts SET v=v+1")
-        self.assertEqual(outcome(self.a, "FETCH ALL FROM existing"), [(10,), (20,)])
-        self.assertEqual(outcome(self.a, "SELECT v FROM accounts ORDER BY id"), [(11,), (21,)])
+        self.expect(self.a, "FETCH ALL FROM existing", [(10,), (20,)])
+        self.expect(self.a, "SELECT v FROM accounts ORDER BY id", [(11,), (21,)])
         self.a.execute("COMMIT")
 
     def test_chain_starts_new_snapshot(self):
         self.a.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
         query = "SELECT v FROM accounts WHERE id=1"
-        self.assertEqual(outcome(self.a, query), [(10,)])
+        self.expect(self.a, query, [(10,)])
         for end, new in [("COMMIT", 11), ("ROLLBACK", 12)]:
             self.b.execute("UPDATE accounts SET v=v+1 WHERE id=1")
-            self.assertEqual(outcome(self.a, query), [(new-1,)])
+            self.expect(self.a, query, [(new-1,)])
             self.a.execute(end + " AND CHAIN")
-            self.assertEqual(outcome(self.a, query), [(new,)])
+            self.expect(self.a, query, [(new,)])
         self.a.execute("ROLLBACK")
 
     def test_upsert_filter_still_locks(self):
         self.a.execute("BEGIN")
-        self.assertEqual(outcome(self.a, "INSERT INTO accounts VALUES(1,50) ON CONFLICT(id) "
-                                 "DO UPDATE SET v=excluded.v WHERE false RETURNING v"), [])
+        self.expect(self.a, "INSERT INTO accounts VALUES(1,50) ON CONFLICT(id) "
+                            "DO UPDATE SET v=excluded.v WHERE false RETURNING v", [])
         lock = "SELECT v FROM accounts WHERE id=1 FOR UPDATE NOWAIT"
-        self.assertEqual(outcome(self.b, lock), "55P03")
+        self.expect(self.b, lock, "55P03")
         self.a.execute("COMMIT")
-        self.assertEqual(outcome(self.b, lock), [(10,)])
+        self.expect(self.b, lock, [(10,)])
 
     def test_merge_rechecks_condition(self):
         a = self.a
@@ -292,7 +275,7 @@ class Isolation(unittest.TestCase):
             "WHEN MATCHED THEN UPDATE SET v=t.v+1 RETURNING merge_action(),old.v,new.v")
         a.execute("COMMIT")
         self.assertEqual(waiting.result(), [("UPDATE", 11, 12)])
-        self.assertEqual(outcome(a, "SELECT * FROM accounts WHERE id=1"), [(1, 12)])
+        self.expect(a, "SELECT * FROM accounts WHERE id=1", [(1, 12)])
 
     def test_merge_concurrent_insert(self):
         self.a.execute("BEGIN")
@@ -302,7 +285,7 @@ class Isolation(unittest.TestCase):
             "WHEN MATCHED THEN UPDATE SET v=31 WHEN NOT MATCHED THEN INSERT VALUES (s.id,32)")
         self.a.execute("COMMIT")
         self.assertEqual(waiting.result(), "23505")
-        self.assertEqual(outcome(self.b, "SELECT v FROM accounts WHERE id=3"), [(30,)])
+        self.expect(self.b, "SELECT v FROM accounts WHERE id=3", [(30,)])
 
     def test_ddl_wait(self):
         for finish in ("ROLLBACK", "COMMIT"):
@@ -318,10 +301,10 @@ class Isolation(unittest.TestCase):
         for option, code in [("lock_timeout", "55P03"), ("statement_timeout", "57014")]:
             self.b.execute("BEGIN")
             self.b.execute(f"SET LOCAL {option}='100ms'")
-            self.assertEqual(outcome(self.b, "SELECT * FROM accounts FOR UPDATE SKIP LOCKED"), code)
+            self.expect(self.b, "SELECT * FROM accounts FOR UPDATE SKIP LOCKED", code)
             self.assertEqual(self.b.info.transaction_status, TransactionStatus.INERROR)
-            self.assertEqual(outcome(self.b, "SELECT 1"), "25P02")
-            self.assertEqual(outcome(self.b, "COMMIT"), "ROLLBACK")
+            self.expect(self.b, "SELECT 1", "25P02")
+            self.expect(self.b, "COMMIT", "ROLLBACK")
 
     def test_session_deadlines(self):
         for setting, code in [
@@ -336,9 +319,9 @@ class Isolation(unittest.TestCase):
                         psycopg.sql.Identifier(self._testMethodName)))
                 c.execute(f"SET {setting}='150ms'")
                 self.assertTrue(select.select([c], [], [], 5)[0], "No timeout response")
-                self.assertEqual(outcome(c, "SELECT 1"), code)
+                self.expect(c, "SELECT 1", code)
                 self.assertTrue(c.closed)
-                self.assertEqual(outcome(self.a, "SELECT v FROM accounts ORDER BY id"), [(10,), (20,)])
+                self.expect(self.a, "SELECT v FROM accounts ORDER BY id", [(10,), (20,)])
 
     def test_cancel_wait(self):
         self.a.execute("BEGIN")
@@ -349,15 +332,15 @@ class Isolation(unittest.TestCase):
         self.b.cancel_safe(timeout=3)
         self.assertEqual(waiting.result(), "57014")
         self.b.execute("ROLLBACK TO s")
-        self.assertEqual(outcome(self.b, "SELECT v FROM accounts WHERE id=1"), [(10,)])
+        self.expect(self.b, "SELECT v FROM accounts WHERE id=1", [(10,)])
         self.b.execute("COMMIT")
 
     def test_sequence_restart(self):
         a = self.a
         a.execute("CREATE SEQUENCE seq")
         a.execute("BEGIN")
-        self.assertEqual(outcome(a, "SELECT nextval('seq')"), [(1,)])
-        self.assertEqual(outcome(self.b, "SELECT nextval('seq')"), [(2,)])
+        self.expect(a, "SELECT nextval('seq')", [(1,)])
+        self.expect(self.b, "SELECT nextval('seq')", [(2,)])
         a.execute("ROLLBACK")
         for finish, value in [("ROLLBACK", 3), ("COMMIT", 42)]:
             a.execute("BEGIN")
@@ -373,14 +356,13 @@ class Isolation(unittest.TestCase):
         ]:
             self.a.execute("BEGIN")
             self.a.execute("UPDATE accounts " + change + " WHERE id=1")
-            self.assertEqual(outcome(self.b, "SELECT id FROM accounts WHERE id=1 FOR KEY SHARE NOWAIT"),
-                             expected)
+            self.expect(self.b, "SELECT id FROM accounts WHERE id=1 FOR KEY SHARE NOWAIT", expected)
             self.a.execute("ROLLBACK")
 
     def test_index_build(self):
         self.a.execute("BEGIN")
         self.a.execute("CREATE INDEX accounts_v ON accounts(v)")
-        self.assertEqual(outcome(self.b, "SELECT count(*) FROM accounts"), [(2,)])
+        self.expect(self.b, "SELECT count(*) FROM accounts", [(2,)])
         waiting = self.blocked("INSERT INTO accounts VALUES (3,42)")
         self.a.execute("COMMIT")
         self.assertEqual(waiting.result(), "INSERT 0 1")
@@ -396,7 +378,7 @@ class Isolation(unittest.TestCase):
                 self.assertEqual([d.type_code for d in cursor.description], [23, 25, 17, 1007])
         with self.assertRaises(psycopg.errors.SyntaxError):
             self.b.execute("SELECT %s::int; SELECT 2", (1,), prepare=True)
-        self.assertEqual(outcome(self.b, "SELECT 1"), [(1,)])
+        self.expect(self.b, "SELECT 1", [(1,)])
 
     def test_deadlock(self):
         a, b = self.a, self.b
@@ -407,8 +389,8 @@ class Isolation(unittest.TestCase):
         results = [outcome(a, "UPDATE accounts SET v=v+1 WHERE id=2"), waiting.result()]
         self.assertCountEqual(results, ["40P01", "UPDATE 1"])
         for c, result in zip((a, b), results):
-            self.assertEqual(outcome(c, "COMMIT"), "ROLLBACK" if result == "40P01" else "COMMIT")
-        self.assertEqual(outcome(a, "SELECT v FROM accounts ORDER BY id"), [(11,), (21,)])
+            self.expect(c, "COMMIT", "ROLLBACK" if result == "40P01" else "COMMIT")
+        self.expect(a, "SELECT v FROM accounts ORDER BY id", [(11,), (21,)])
 
 
 if __name__ == "__main__":

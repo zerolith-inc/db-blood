@@ -1,12 +1,14 @@
 """M6 Simple Query wire transcript on one disposable, empty local database."""
 import os
 import socket
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from struct import pack, unpack_from
 
 from psycopg import pq
 
-from harness.wire import column, columns, complete, description, message, receive, row, string
+from harness.sql import check as compare, expect_raises
+# local_process.py and tls_process.py also load message and string via runpy.
+from harness.wire import IDLE, column, columns, complete, description, message, query, receive, row, string
 
 SELECT = "SELECT * FROM a ORDER BY k"
 QUERIES = {
@@ -32,43 +34,41 @@ def check_negotiation(host, port, ceiling):
     # as an unsupported protocol version, even across the other method.
     unix = host.startswith("/")
     address = os.path.join(host, f".s.PGSQL.{port}") if unix else (host, port)
-    # PostgreSQL replies in the legacy wire format for nonzero versions below 3.0.
-    # Only newer ErrorResponse frames carry a SQLSTATE.
-    for major, minor in ((0, 0), (0, 1), (0, 65535), (1, 0), (2, 0), (4, 0), (65535, 0)):
+
+    @contextmanager
+    def connection():
         with socket.socket(socket.AF_UNIX if unix else socket.AF_INET) as sock:
             sock.settimeout(5)
             sock.connect(address)
-            options = b"user\0postgres\0database\0main\0\0"
-            sock.sendall(pack("!IHH", len(options) + 8, major, minor) + options)
             with sock.makefile("rb") as reader:
-                if (0, 0) < (major, minor) < (3, 0):
-                    expected = (f"EFATAL:  unsupported frontend protocol {major}.{minor}: "
-                                f"server supports 3.0 to {ceiling}\n\0").encode()
-                    if reader.read(len(expected)) != expected:
-                        raise AssertionError(("legacy fatal startup response", major))
-                elif receive(reader, fatal=True) != (b"E", [b"C0A000"]):
-                    raise AssertionError(("unsupported protocol major", major))
-                if reader.read(1):
-                    raise AssertionError(("data after unsupported startup", major))
+                yield sock, reader
+
+    options = b"user\0postgres\0database\0main\0\0"
+    for major, minor in ((0, 0), (0, 1), (0, 65535), (1, 0), (2, 0), (4, 0), (65535, 0)):
+        with connection() as (sock, reader):
+            sock.sendall(pack("!IHH", len(options) + 8, major, minor) + options)
+            # Legacy errors (nonzero versions below 3.0) carry no SQLSTATE.
+            if (0, 0) < (major, minor) < (3, 0):
+                expected = (f"EFATAL:  unsupported frontend protocol {major}.{minor}: "
+                            f"server supports 3.0 to {ceiling}\n\0").encode()
+                compare(("legacy fatal startup response", major), expected, reader.read(len(expected)))
+            else:
+                compare(("unsupported protocol major", major), (b"E", [b"C0A000"]), receive(reader, fatal=True))
+            compare(("data after unsupported startup", major), b"", reader.read(1))
     ssl, gss = 80877103, 80877104
     for first, other in ((ssl, gss), (gss, ssl)):
         for offers in ((first,), (first, other)):
-            with socket.socket(socket.AF_UNIX if unix else socket.AF_INET) as sock:
-                sock.settimeout(5)
-                sock.connect(address)
-                with sock.makefile("rb") as reader:
-                    for method in offers:
-                        sock.sendall(pack("!II", 8, method))
-                        if reader.read(1) != b"N":
-                            raise AssertionError(("expected negotiation refusal", offers, method))
-                    sock.sendall(pack("!II", 8, first))
-                    if receive(reader, fatal=True) != (b"E", [b"C0A000"]) or reader.read(1):
-                        raise AssertionError(("expected fatal unsupported protocol", offers))
+            with connection() as (sock, reader):
+                for method in offers:
+                    sock.sendall(pack("!II", 8, method))
+                    compare(("negotiation refusal", offers, method), b"N", reader.read(1))
+                sock.sendall(pack("!II", 8, first))
+                if receive(reader, fatal=True) != (b"E", [b"C0A000"]) or reader.read(1):
+                    raise AssertionError(("expected fatal unsupported protocol", offers))
 
 
 def exchange(sock, reader):
-    requests = [message(b"Q", string(sql)) for sql in QUERIES.values()]
-    empty, tables, seed, *rest = requests
+    empty, tables, seed, *rest = map(query, QUERIES.values())
     split = seed.index("猫".encode()) + 1
     # Require the previous ReadyForQuery before releasing the rest of a length
     # word or UTF-8 character. Send the remaining Queries without waiting.
@@ -81,12 +81,9 @@ def exchange(sock, reader):
     for stage in QUERIES:
         if stage in writes:
             sock.sendall(writes[stage])
-        frames = []
-        while True:
+        frames = transcript[stage] = []
+        while not frames or frames[-1][0] != b"Z":
             frames.append(receive(reader))
-            if frames[-1][0] == b"Z":
-                break
-        transcript[stage] = frames
     return transcript
 
 
@@ -101,9 +98,7 @@ def origin(frame):
 
 def verify(transcript):
     def check(stage, *frames, state=b"I"):
-        expected = [*frames, (b"Z", state)]
-        if transcript[stage] != expected:
-            raise AssertionError((stage, expected, transcript[stage]))
+        compare(stage, [*frames, (b"Z", state)], transcript[stage])
 
     check("empty", (b"I", b""))
     check("tables", complete("CREATE TABLE"), complete("CREATE TABLE"))
@@ -156,25 +151,28 @@ def controls(transcript):
     seed = transcript["seed"]
     result = transcript["after rollback"]
     changes = [
-        ("catalog", [transcript["catalog"][0], row(str(b).encode(), str(a).encode()), complete("SELECT 1"), (b"Z", b"I")]),
+        ("catalog", [transcript["catalog"][0], row(str(b).encode(), str(a).encode()), complete("SELECT 1"), IDLE]),
         ("tables", transcript["tables"][:-1]),
-        ("tables", [*transcript["tables"], (b"Z", b"I")]),
+        ("tables", [*transcript["tables"], IDLE]),
         ("seed", [*seed[:2], seed[5], *seed[2:5], seed[-1]]),
         ("seed", [*seed[:2], row(b"1", b""), *seed[3:]]),
         ("seed", [*seed[:4], row(b"3", b"?"), *seed[5:]]),
-        ("parse", [(b"E", [b"C42601", b"P39"]), (b"Z", b"I")]),
-        ("failed", [transcript["failed"][0], (b"Z", b"I")]),
+        ("parse", [(b"E", [b"C42601", b"P39"]), IDLE]),
+        ("failed", [transcript["failed"][0], IDLE]),
         ("blocked", transcript["failed"]),
         ("after rollback", [columns(b), *result[1:]]),
         ("after rollback", [columns(a, number=1), *result[1:]]),
         ("after rollback", [*transcript["private"][:-1], result[-1]]),
     ]
+    return check_mutations(verify, transcript, changes)
+
+
+def check_mutations(verify, transcript, changes):
+    """Require each altered stage to fail on the exact expected and observed values."""
+    count = 0
     for stage, changed in changes:
-        try:
-            verify({**transcript, stage: changed})
-        except AssertionError as exc:
-            if exc.args != ((stage, transcript[stage], changed),):
-                raise
-        else:
-            raise AssertionError(("missed mutation", stage, changed))
-    return len(changes)
+        exc = expect_raises(AssertionError, verify, transcript | {stage: changed})
+        if exc.args != ((stage, transcript[stage], changed),):
+            raise exc
+        count += 1
+    return count

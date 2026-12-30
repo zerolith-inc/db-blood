@@ -10,9 +10,6 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from openai_codex import CodexConfig, ExternalMessage, Thread
-from openai_codex.client import CodexClient
-from openai_codex.generated.v2_all import ContextCompactionThreadItem, ReasoningEffort
 
 REPO = "zerolith-inc/db"
 API = f"https://api.github.com/repos/{REPO}"
@@ -47,18 +44,19 @@ SCHEMA = {"type": "object", "additionalProperties": False, "required": ["finding
               "type": "object", "additionalProperties": False,
               "properties": FIELDS, "required": list(FIELDS)}}}}
 REVIEW_MODELS = (
-    ("gpt-6.3-astra", ReasoningEffort.high),
-    ("codex-auto-review", ReasoningEffort.high),
-    ("gpt-6.2-sol", ReasoningEffort.high),
+    ("gpt-6.3-astra", "high"),
+    ("codex-auto-review", "high"),
+    ("gpt-6.2-sol", "high"),
 )
 
 
 def request(url, data=None, method=None):
     body = None if data is None else json.dumps(data).encode()
     req = urllib.request.Request(url, body, method=method, headers={
-        "Authorization": "Bearer " + os.environ["GH_TOKEN"], "Content-Type": "application/json"})
+        "Authorization": "Bearer " + os.environ["GH_TOKEN"],
+        "Accept": "application/vnd.github+json", "Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=20) as response:
-        return json.load(response)
+        return json.loads(response.read() or b"{}")
 
 
 def git(*args):
@@ -95,33 +93,19 @@ def linked_requests(number):
     return [r for r in refs if r["repository"]["nameWithOwner"] == REPO]
 
 
-TOOLS = {
-    "read_source": (
-        "Read a repository-relative file at the reviewed head (default) or base revision, with optional character offset.",
-        {
-            "type": "object",
-            "required": ["query"],
-            "properties": {
-                "query": {"type": "string"},
-                "revision": {"type": "string", "enum": ["head", "base"]},
-                "offset": {"type": "integer", "minimum": 0},
-            },
-            "additionalProperties": False,
-        },
-    ),
-    "search_source": (
-        "Search for a literal string in the reviewed head (default) or base revision.",
-        {
-            "type": "object",
-            "required": ["query"],
-            "properties": {
-                "query": {"type": "string"},
-                "revision": {"type": "string", "enum": ["head", "base"]},
-            },
-            "additionalProperties": False,
-        },
-    ),
-}
+def lookup_tools(read_description, search_description, *, allow_head):
+    properties = {"query": {"type": "string"}}
+    if allow_head:
+        properties["revision"] = {"type": "string", "enum": ["head", "base"]}
+    schema = {"type": "object", "required": ["query"], "additionalProperties": False}
+    read = properties | {"offset": {"type": "integer", "minimum": 0}}
+    return {"read_source": (read_description, dict(schema, properties=read)),
+            "search_source": (search_description, dict(schema, properties=properties))}
+
+
+TOOLS = lookup_tools(
+    "Read a repository-relative file at the reviewed head (default) or base revision, with optional character offset.",
+    "Search for a literal string in the reviewed head (default) or base revision.", allow_head=True)
 
 
 def lookup(head, tool, query, *, base=None, revision="head", offset=0):
@@ -159,14 +143,7 @@ def source_tools(head, base=None, max_lookups=MAX_LOOKUPS, allow_head=True):
             rev = args.get("revision", "head" if allow_head else "base")
             if not allow_head and rev != "base":
                 raise ValueError("Head revision lookup disabled")
-            text = lookup(
-                head,
-                params["tool"],
-                args["query"],
-                base=base,
-                revision=rev,
-                offset=args.get("offset", 0),
-            )
+            text = lookup(head, params["tool"], args["query"], base=base, revision=rev, offset=args.get("offset", 0))
         except (KeyError, TypeError, ValueError, subprocess.CalledProcessError):
             return {"success": False, "errorMessage": "No match or invalid path"}
         print("Source lookup", calls, params["tool"], len(text), flush=True)
@@ -218,6 +195,11 @@ def is_safety_block(exc):
 
 def run_codex_thread(model, effort, developer_instructions, message_name, payload, schema, head,
                      base=None, *, tools=TOOLS, max_lookups=MAX_LOOKUPS, allow_head=True, timeout="10m"):
+    # The structural fork gate runs without the review SDK.
+    from openai_codex import CodexConfig, ExternalMessage, Thread
+    from openai_codex.client import CodexClient
+    from openai_codex.generated.v2_all import ContextCompactionThreadItem, ReasoningEffort
+
     with tempfile.TemporaryDirectory() as home:
         # Use the models' 872k context window so 1 MB payloads plus 24 lookups
         # never trigger App Server auto-compaction (~245k under the 272k default).
@@ -250,7 +232,7 @@ multi_agent = false
                                   "inputSchema": tool_schema}
                                  for name, (desc, tool_schema) in tools.items()]})
             result = Thread(client, started.thread.id).run(
-                ExternalMessage(message_name, payload), effort=effort, output_schema=schema)
+                ExternalMessage(message_name, payload), effort=ReasoningEffort(effort), output_schema=schema)
             if any(isinstance(item.root, ContextCompactionThreadItem) for item in result.items):
                 raise ValueError("Review context compacted; split the change into smaller PRs.")
             if result.status.value != "completed" or not result.final_response:

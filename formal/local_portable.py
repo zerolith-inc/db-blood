@@ -15,29 +15,21 @@ import tempfile
 import psycopg
 
 from harness.local import postgres_reference
+from harness.sql import expect_sqlstate
 
 workspace = runpy.run_path(str(Path(__file__).with_name("local_workspace.py")))
 local, api, cli, sql, catalog, check = (workspace[key] for key in ("local", "api", "cli", "sql", "catalog", "check"))
-
-
-def login(port, name, credential):
-    return psycopg.connect(host=local["HOST"], port=port, user=credential["username"],
-                           password=credential["password"], sslmode="disable", connect_timeout=4,
-                           dbname=name, autocommit=True)
+login = workspace["login"]
 
 
 def source(exe, root, output):
     local["configure"](root)
     port = local["free_port"]()
-    seed, _, edits = workspace["diffs"]["CASES"]["demo"]
+    edits = workspace["diffs"]["CASES"]["demo"][2]
     with local["running"](exe, root / "db", port) as (proc, admin):
         db = api("GET", "/v1/context", 200)["database"]
-        sql(port, "main", seed, "CREATE TABLE\nCREATE INDEX\nINSERT 0 2\n")
-        template = str(catalog()["main"]["head"])
-        for customer in ("A", "B"):
-            cli("branch", "create", customer, "--from-template", "main", "--at", template)
-        child = cli("branch", "create", "A/staging", "--from", "A")["id"]
-        cli("branch", "create", "B/staging", "--from", "B")
+        _, _, (left, _) = workspace["staging_pair"](port)
+        child = left["id"]
         sql(port, "B/staging", "UPDATE items SET label='other' WHERE id=2", "UPDATE 1\n")
         sql(port, "A/staging", edits[0], "ALTER TABLE\nDELETE 1\nUPDATE 1\n")
         sql(port, "A/staging", "CREATE SEQUENCE counter", "CREATE SEQUENCE\n")
@@ -222,12 +214,21 @@ def create(exe, root, output, digest):
         local["query"](admin, "SELECT * FROM only_here", [dict(error="42P01", statement_position="15")])
 
 
-def install(exe, root, output, digest, original, credential):
+def database_store(root):
     local["configure"](root)
     store = root / "databases"
     store.mkdir(mode=0o700)
     os.environ["ZEROLITH_DATABASES_DIR"] = str(store)
-    port = local["free_port"]()
+    return store, local["free_port"]()
+
+
+def import_images(raw, safe):
+    return [cli("branch", "import", image.name, "--input", image, "--admin", "postgres",
+                "--sha256", sha256(image.read_bytes()).hexdigest()) for image in (raw, safe)]
+
+
+def install(exe, root, output, digest, original, credential):
+    store, port = database_store(root)
     cmd = ("branch", "import", "copy", "--input", output, "--admin", "postgres", "--sha256", digest)
     request = dict(request_id="move", name="copy", admin="postgres", sha256=digest, artifact=output.read_bytes().hex())
     lookup = "/v1/requests/move"
@@ -289,13 +290,7 @@ def install(exe, root, output, digest, original, credential):
             check(cli(*cmd, "--request-id", "occupied", error="conflict"), denied)
             check(list(catalog()), ["main"])
             cli("request", "show", "old-login", error="not_found")
-            try:
-                old = login(port, "main", credential)
-            except psycopg.OperationalError as error:
-                check("authentication failed" in str(error), True)
-            else:
-                old.close()
-                raise AssertionError("imported source credential")
+            workspace["refuse_logins"](port, credential, "main")
             check(catalog()["main"]["protected"], True)
             sql(port, "main", "SELECT * FROM items ORDER BY id", "2|child|\n" + ("3|new|\n" if attempt else ""))
             sql(port, "main", "SELECT id FROM items WHERE label='child'", "2\n")
@@ -364,17 +359,9 @@ def definitions(conn):
 
 def relational(exe, root):
     """Move every stored definition, then masked data with its policy."""
-    local["configure"](root)
-    port = local["free_port"]()
-    store = root / "databases"
-    store.mkdir(mode=0o700)
-    os.environ["ZEROLITH_DATABASES_DIR"] = str(store)
+    _, port = database_store(root)
     raw, safe = root / "raw", root / "safe"
     policy = root / "policy.json"
-
-    def bring(name, image):
-        return cli("branch", "import", name, "--input", image, "--admin", "postgres",
-                   "--sha256", sha256(image.read_bytes()).hexdigest())
 
     with local["running"](exe, root / "db", port) as (proc, main):
         for statement in RELATIONAL:
@@ -420,7 +407,7 @@ def relational(exe, root):
         local["stop"](proc, main, signal.SIGKILL)
         copies = []
     with local["running"](exe, root / "db", port) as (proc, main):
-        copies = [bring("raw", raw), bring("safe", safe)]
+        copies = import_images(raw, safe)
         check((copies[1]["policy_revision"], copies[1]["policy_label"]), (masked["policy_revision"], "release"))
         local["stop"](proc, main, signal.SIGTERM)
     for attempt in range(2):
@@ -429,12 +416,7 @@ def relational(exe, root):
             for query, rows in CONTENTS:
                 check(main.execute(query).fetchall(), rows)
             for statement, state in REJECTED:
-                try:
-                    main.execute(statement)
-                except psycopg.Error as error:
-                    check((statement, error.sqlstate), (statement, state))
-                else:
-                    raise AssertionError(statement)
+                expect_sqlstate(main, statement, state)
             # Roles and privileges stay behind. Row policies do not.
             with main.transaction(force_rollback=True):
                 for statement in ["CREATE ROLE limited", "GRANT SELECT ON parent TO limited", "SET LOCAL ROLE limited"]:
@@ -557,11 +539,8 @@ def reader_view(conn, created):
 
 def typed(exe, root):
     """Persist, restart, export and import a branch with every column type."""
-    local["configure"](root)
-    port, reference = local["free_port"](), local["free_port"]()
-    store = root / "databases"
-    store.mkdir(mode=0o700)
-    os.environ["ZEROLITH_DATABASES_DIR"] = str(store)
+    _, port = database_store(root)
+    reference = local["free_port"]()
     with postgres_reference(root, reference), \
             closing(psycopg.connect(host=local["HOST"], port=reference, user="postgres", dbname="main", autocommit=True)) as oracle:
         for statement in TYPED:
@@ -574,10 +553,9 @@ def typed(exe, root):
     check(all(isinstance(state, str) for state in errors), True)
 
     def verify(conn, rights):
-        for query, rows in zip(TYPED_READS, expected):
-            check((query, observed(conn, query)), (query, rows))
-        for statement, state in zip(TYPED_WRITES, errors):
-            check((statement, observed(conn, statement)), (statement, state))
+        for checks, outcomes in ((TYPED_READS, expected), (TYPED_WRITES, errors)):
+            for statement, outcome in zip(checks, outcomes, strict=True):
+                check((statement, observed(conn, statement)), (statement, outcome))
         check(user_definitions(conn)[:3], shape[:3])
         check(reader_view(conn, rights), limited)
 
@@ -615,8 +593,7 @@ def typed(exe, root):
         policy.write_text(json.dumps(dict(columns=rules, revision="typed-v1")))
         masked = cli("branch", "mask", "typed-safe", "--from", "typed", "--policy", policy)
         cli("branch", "export", "typed-safe", "--at", str(masked["version"]), "--output", safe)
-        copies = [cli("branch", "import", image.name, "--input", image, "--admin", "postgres",
-                      "--sha256", sha256(image.read_bytes()).hexdigest()) for image in (raw, safe)]
+        copies = import_images(raw, safe)
         check((copies[1]["policy_revision"], copies[1]["policy_label"]), (masked["policy_revision"], "typed-v1"))
         check("policy_revision" in copies[0], False)
         local["stop"](proc, main, signal.SIGKILL)

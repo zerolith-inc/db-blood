@@ -47,17 +47,12 @@ def exercise(port, target, drained):
     rollback = wire.parse("", "ROLLBACK") + bind + execute
     with closing(psycopg.connect(workspace["dsn"](port, db), autocommit=True)) as conn:
         local["query"](conn, "BEGIN", [{"tag": "BEGIN"}], "INTRANS")
-        with socket.socket(fileno=os.dup(conn.pgconn.socket)) as sock, sock.makefile("rb") as reader:
-            sock.settimeout(5)
-
-            def exchange(request, *expected):
-                sock.sendall(request + sync)
-                for frame in expected:
-                    check(wire.receive(reader), frame)
-
-            exchange(select + bind, wire.PARSED, wire.BOUND, (b"Z", b"T"))
+        session = wire.WireSession(socket.socket(fileno=os.dup(conn.pgconn.socket)), handshake=False)
+        try:
+            session.sock.settimeout(5)
+            session.sync(select + bind, wire.PARSED, wire.BOUND, status=b"T")
             if drained:
-                exchange(execute, wire.row(b"7"), wire.complete("SELECT 1"), (b"Z", b"T"))
+                session.sync(execute, wire.row(b"7"), wire.complete("SELECT 1"), status=b"T")
             cli(kind, "drop", name)
             replacement = cli(kind, "create", name, "--from", "main")
             check(replacement["id"] > created["id"], True)
@@ -68,13 +63,15 @@ def exercise(port, target, drained):
             if target != "live":
                 probes.append(wire.describe(b"S", ""))
             for probe in probes:
-                sock.sendall(probe + rollback + sync)
-                retired(reader)
-                check(wire.receive(reader), (b"Z", b"E"))
-            exchange(rollback, wire.PARSED, wire.BOUND, wire.complete("ROLLBACK"), (b"Z", b"I"))
-            sock.sendall(select + bind + execute + sync)
-            retired(reader)
-            check(wire.receive(reader), (b"Z", b"I"))
+                session.sock.sendall(probe + rollback + sync)
+                retired(session.reader)
+                check(session.receive(), wire.FAILED)
+            session.sync(rollback, wire.PARSED, wire.BOUND, wire.complete("ROLLBACK"))
+            session.sock.sendall(select + bind + execute + sync)
+            retired(session.reader)
+            check(session.receive(), wire.IDLE)
+        finally:
+            session.close(terminate=False)
 
 
 if __name__ == "__main__":

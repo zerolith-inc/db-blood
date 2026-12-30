@@ -19,42 +19,17 @@ DEFAULT_CALIBRATE_MD = ROOT / "target/evidence/pg-official-calibration.md"
 
 VALID_TIERS = ("application", "staged", "out_of_scope")
 VALID_AREAS = (
-    "types",
-    "expressions",
-    "queries",
-    "dml_ddl",
-    "transactions",
-    "security_catalog",
-    "procedural_triggers",
-    "physical_storage",
-    "extension_abi",
-    "planner_explain",
-    "replication_os",
+    "types", "expressions", "queries", "dml_ddl", "transactions", "security_catalog",
+    "procedural_triggers", "physical_storage", "extension_abi", "planner_explain", "replication_os",
 )
-NUMERIC_FLOOR_KEYS = (
-    "strict_regress_passed",
-    "strict_isolation_passed",
-    "direct_regress_passed",
-    "direct_isolation_passed",
-    "regress_row_blocks",
-)
-SUITE_LIST_FLOOR_KEYS = (
-    "required_strict_regress_suites",
-    "required_strict_isolation_suites",
-    "required_direct_regress_suites",
-    "required_direct_isolation_suites",
-)
+KINDS = ("regress", "isolation")
+MEASURES = [f"{mode}_{kind}" for mode in ("strict", "direct") for kind in KINDS]
+NUMERIC_FLOOR_KEYS = (*(f"{key}_passed" for key in MEASURES), "regress_row_blocks")
+SUITE_LIST_FLOOR_KEYS = tuple(f"required_{key}_suites" for key in MEASURES)
 DEFAULT_MIN_FLOOR = {
     "max_crashes": 0,
-    "strict_regress_passed": 0,
-    "strict_isolation_passed": 0,
-    "direct_regress_passed": 0,
-    "direct_isolation_passed": 0,
-    "regress_row_blocks": 0,
-    "required_strict_regress_suites": [],
-    "required_strict_isolation_suites": [],
-    "required_direct_regress_suites": [],
-    "required_direct_isolation_suites": [],
+    **dict.fromkeys(NUMERIC_FLOOR_KEYS, 0),
+    **{key: [] for key in SUITE_LIST_FLOOR_KEYS},
 }
 ROW_COUNT_RE = re.compile(r"^\(\d+ rows?\)$", re.M)
 SEVERITY_DIAG_RE = re.compile(r"(?:ERROR|FATAL):\s+([^\n]+)")
@@ -86,15 +61,10 @@ def encode_lossless_line(line_bytes):
 
 
 def encode_lossless_lines(raw_bytes):
-    if not raw_bytes:
-        return []
-    parts = raw_bytes.split(b"\n")
-    has_trailing_nl = parts[-1] == b""
-    if has_trailing_nl:
-        parts = parts[:-1]
-    rendered = [encode_lossless_line(part) + "\n" for part in parts]
-    if not has_trailing_nl and rendered:
-        rendered[-1] = rendered[-1][:-1]
+    *lines, tail = raw_bytes.split(b"\n")
+    rendered = [encode_lossless_line(line) + "\n" for line in lines]
+    if tail:
+        rendered.append(encode_lossless_line(tail))
     return rendered
 
 
@@ -122,8 +92,8 @@ def parse_floor_json(raw_text):
 def validate_floor_schema(floor):
     if not isinstance(floor, dict):
         raise ValueError("floor specification must be a JSON object")
-    unknown = sorted(set(floor.keys()) - set(DEFAULT_MIN_FLOOR.keys()))
-    missing = sorted(set(DEFAULT_MIN_FLOOR.keys()) - set(floor.keys()))
+    unknown = sorted(floor.keys() - DEFAULT_MIN_FLOOR.keys())
+    missing = sorted(DEFAULT_MIN_FLOOR.keys() - floor.keys())
     if unknown or missing:
         raise ValueError(f"invalid floor keys (missing={missing}, unknown={unknown})")
     for key in ("max_crashes", *NUMERIC_FLOOR_KEYS):
@@ -158,12 +128,7 @@ def expected_variants(expected_dir, name):
     primary = expected_dir / f"{name}.out"
     if not primary.is_file():
         raise ValueError(f"missing primary expected output for {name} in {expected_dir}")
-    extras = [
-        p
-        for digit in range(10)
-        if (p := expected_dir / f"{name}_{digit}.out").is_file()
-    ]
-    variants = [primary, *extras]
+    variants = [primary, *(p for i in range(10) if (p := expected_dir / f"{name}_{i}.out").is_file())]
     if any(p.stat().st_size == 0 for p in variants):
         raise ValueError(f"empty expected output for {name} in {expected_dir}")
     return variants
@@ -177,19 +142,22 @@ def require_nonempty_input(path, label, name):
 def load_manifest(manifest_path=MANIFEST, regress_dir=None):
     regress_dir = Path(regress_dir or os.environ["ZDB_PG_REGRESS"])
     isolation_dir = regress_dir.parent / "isolation"
-    expected_regress = parse_schedule(regress_dir / "parallel_schedule")
-    expected_isolation = parse_schedule(isolation_dir / "isolation_schedule")
-
+    sources = {
+        "regress": (regress_dir, "parallel_schedule", "sql", "sql", "regress SQL"),
+        "isolation": (isolation_dir, "isolation_schedule", "specs", "spec", "isolation spec"),
+    }
+    schedules = {kind: parse_schedule(root / schedule) for kind, (root, schedule, *_) in sources.items()}
+    columns = ["kind", "name", "tier", "area", "rationale"]
     with Path(manifest_path).open(encoding="utf-8", newline="") as fh:
         reader = csv.DictReader(fh, delimiter="\t")
-        if reader.fieldnames != ["kind", "name", "tier", "area", "rationale"]:
+        if reader.fieldnames != columns:
             raise ValueError(f"invalid manifest header: {reader.fieldnames}")
         rows = list(reader)
 
     seen = set()
     by_kind = {"regress": [], "isolation": []}
     for raw_row in rows:
-        raw_vals = [raw_row.get(col) for col in ("kind", "name", "tier", "area", "rationale")]
+        raw_vals = [raw_row.get(col) for col in columns]
         if any(v is None or v != v.strip() or not v for v in raw_vals):
             raise ValueError(f"malformed or whitespace-padded manifest row: {raw_row}")
         kind, name, tier, area, rationale = raw_vals
@@ -202,20 +170,14 @@ def load_manifest(manifest_path=MANIFEST, regress_dir=None):
         if (kind, name) in seen:
             raise ValueError(f"duplicate manifest entry: {kind}/{name}")
         seen.add((kind, name))
-        if kind == "regress":
-            require_nonempty_input(regress_dir / "sql" / f"{name}.sql", "regress SQL", name)
-            expected_variants(regress_dir / "expected", name)
-        else:
-            require_nonempty_input(isolation_dir / "specs" / f"{name}.spec", "isolation spec", name)
-            expected_variants(isolation_dir / "expected", name)
-        by_kind[kind].append(
-            {"kind": kind, "name": name, "tier": tier, "area": area, "rationale": rationale}
-        )
+        root, _, folder, ext, label = sources[kind]
+        require_nonempty_input(root / folder / f"{name}.{ext}", label, name)
+        expected_variants(root / "expected", name)
+        by_kind[kind].append(dict(zip(columns, raw_vals)))
 
-    if [r["name"] for r in by_kind["regress"]] != expected_regress:
-        raise ValueError("regress manifest does not match upstream parallel_schedule order")
-    if [r["name"] for r in by_kind["isolation"]] != expected_isolation:
-        raise ValueError("isolation manifest does not match upstream isolation_schedule order")
+    for kind, names in schedules.items():
+        if [r["name"] for r in by_kind[kind]] != names:
+            raise ValueError(f"{kind} manifest does not match upstream {sources[kind][1]} order")
     return [*by_kind["regress"], *by_kind["isolation"]]
 
 
@@ -246,14 +208,10 @@ def compute_first_divergence(kind, expected_bytes, actual_bytes):
         "observed": [encode_lossless_line(b) for b in act_raw[idx : idx + 5]],
     }
     if kind == "isolation":
-        perm = None
-        for source in (act_raw[: idx + 1], exp_raw[: idx + 1]):
-            for raw_line in reversed(source):
-                if raw_line.startswith(b"starting permutation:"):
-                    perm = decode_display(raw_line[len(b"starting permutation:") :]).strip()
-                    break
-            if perm is not None:
-                break
+        prefix = b"starting permutation:"
+        perm = next((decode_display(line[len(prefix):]).strip()
+                     for lines in (act_raw, exp_raw) for line in reversed(lines[:idx + 1])
+                     if line.startswith(prefix)), None)
         divergence["permutation"] = perm or "preamble"
     return divergence
 
@@ -267,99 +225,39 @@ def persist_case_evidence(artifacts_dir, kind, name, primary_expected_bytes, act
     out_file.parent.mkdir(parents=True, exist_ok=True)
     diff_file.parent.mkdir(parents=True, exist_ok=True)
     out_file.write_bytes(actual_bytes)
-    diff_text = "".join(
-        difflib.unified_diff(
-            encode_lossless_lines(primary_expected_bytes),
-            encode_lossless_lines(actual_bytes),
-            fromfile=f"expected/{name}.out",
-            tofile=f"results/{kind}/{name}.out",
-            n=3,
-        )
-    )
-    with diff_file.open("w", encoding="utf-8", newline="") as fh:
-        fh.write(diff_text)
+    diff = difflib.unified_diff(encode_lossless_lines(primary_expected_bytes), encode_lossless_lines(actual_bytes),
+                                fromfile=f"expected/{name}.out", tofile=f"results/{kind}/{name}.out", n=3)
+    diff_file.write_text("".join(diff), encoding="utf-8", newline="")
     return {"output_path": rel_or_str(out_file), "diff_path": rel_or_str(diff_file)}
 
 
-def build_nonpassing_evidence(
-    kind,
-    name,
-    primary_file,
-    primary_bytes,
-    actual_bytes,
-    *,
-    status,
-    returncode,
-    unsupported_errors,
-    other_errors,
-    first_error,
-    artifacts_dir=None,
-):
-    paths = persist_case_evidence(artifacts_dir, kind, name, primary_bytes, actual_bytes)
-    return {
-        "status": status,
-        "returncode": returncode,
-        "expected_file": primary_file.name,
-        "expected_sha256": sha256_bytes(primary_bytes),
-        "actual_sha256": sha256_bytes(actual_bytes),
-        "row_blocks": count_row_blocks(actual_bytes),
-        "expected_row_blocks": count_row_blocks(primary_bytes),
-        "unsupported_errors": unsupported_errors,
-        "other_errors": other_errors,
-        "first_error": first_error,
-        "first_divergence": compute_first_divergence(kind, primary_bytes, actual_bytes),
-        **paths,
-    }
+def suite_evidence(kind, name, expected_file, expected, actual, status, returncode, diagnostics, artifacts_dir):
+    passed = status == "passed"
+    unsupported, other, first = diagnostics
+    digest, rows = sha256_bytes(actual), count_row_blocks(actual)
+    return dict(
+        status=status, returncode=returncode, expected_file=expected_file.name,
+        expected_sha256=digest if passed else sha256_bytes(expected), actual_sha256=digest,
+        row_blocks=rows, expected_row_blocks=rows if passed else count_row_blocks(expected),
+        unsupported_errors=unsupported, other_errors=other, first_error=first,
+        first_divergence=None if passed else compute_first_divergence(kind, expected, actual),
+        **({} if passed else persist_case_evidence(artifacts_dir, kind, name, expected, actual)),
+    )
 
 
 def classify_suite_output(kind, name, expected_files, actual_bytes, returncode=0, artifacts_dir=None):
     if not isinstance(actual_bytes, (bytes, bytearray)):
         raise TypeError("actual_bytes must be raw bytes")
-    actual_bytes = bytes(actual_bytes)
-    expected_blobs = [(p, p.read_bytes()) for p in expected_files]
-    if returncode == 0:
-        matched = next(((p, blob) for p, blob in expected_blobs if blob == actual_bytes), None)
-        if matched is not None:
-            matched_file, matched_bytes = matched
-            digest = sha256_bytes(matched_bytes)
-            rows = count_row_blocks(matched_bytes)
-            return {
-                "status": "passed",
-                "returncode": 0,
-                "expected_file": matched_file.name,
-                "expected_sha256": digest,
-                "actual_sha256": digest,
-                "row_blocks": rows,
-                "expected_row_blocks": rows,
-                "unsupported_errors": 0,
-                "other_errors": 0,
-                "first_error": None,
-                "first_divergence": None,
-            }
-
-    primary_file, primary_bytes = expected_blobs[0]
-    unsupported, other, first_error = extract_diagnostics(actual_bytes, returncode)
-    if returncode != 0 and unsupported > 0 and other == 0 and all(
-        blob != actual_bytes for _, blob in expected_blobs
-    ):
-        status = "unsupported"
-    elif returncode == 0 and unsupported > 0 and other == 0:
-        status = "unsupported"
-    else:
-        status = "differed"
-    return build_nonpassing_evidence(
-        kind,
-        name,
-        primary_file,
-        primary_bytes,
-        actual_bytes,
-        status=status,
-        returncode=returncode,
-        unsupported_errors=unsupported,
-        other_errors=other,
-        first_error=first_error,
-        artifacts_dir=artifacts_dir,
-    )
+    actual = bytes(actual_bytes)
+    blobs = [(p, p.read_bytes()) for p in expected_files]
+    match = next((p for p, blob in blobs if blob == actual), None)
+    if returncode == 0 and match is not None:
+        return suite_evidence(kind, name, match, actual, actual, "passed", 0, (0, 0, None), artifacts_dir)
+    diagnostics = extract_diagnostics(actual, returncode)
+    unsupported, other, _ = diagnostics
+    # Even an exact 0A000 transcript differs if the process failed.
+    status = "unsupported" if match is None and unsupported and not other else "differed"
+    return suite_evidence(kind, name, *blobs[0], actual, status, returncode, diagnostics, artifacts_dir)
 
 
 def parse_tap_verdicts(stdout_text):
@@ -371,15 +269,12 @@ def parse_tap_verdicts(stdout_text):
         m = TAP_VERDICT_RE.match(line)
         if not m:
             continue
-        verdict, num_s, name = m.group(1), m.group(2), m.group(3)
+        verdict, num_s, name = m.groups()
         if name in seen:
             raise RuntimeError(f"duplicate TAP result for suite {name!r}")
         seen.add(name)
         numbers.append(int(num_s))
-        if verdict == "ok":
-            passed.append(name)
-        else:
-            failed.append(name)
+        (passed if verdict == "ok" else failed).append(name)
     return passed, failed, numbers
 
 
@@ -461,85 +356,46 @@ def validate_strict_schedule_output(
             f"{tool} exited 1 without failed TAP suites or non-empty regression.diffs (diffs_bytes={diffs_bytes})"
         )
 
-    if blockers:
-        blocked = [n for n in failed if n in blockers]
-        executed_failed = [n for n in failed if n not in blockers]
-        actually_executed = len(passed) + len(executed_failed)
-        return {
-            "status": "blocked_by_preamble" if is_canary else "partial_preamble_failure",
-            "ran_all": False,
-            "crashed": False,
-            "exit_code": None,
-            "blocker": blockers[blocked[0]],
-            "passed": passed,
-            "failed": executed_failed,
-            "blocked": blocked,
-            "executed_count": actually_executed,
-            "unexecuted_count": scheduled_total - actually_executed,
-            "returncode": returncode,
-            "diffs_bytes": diffs_bytes,
-        }
-
-    return {
-        "status": "completed",
-        "ran_all": len(manifest_names) == scheduled_total,
-        "crashed": False,
-        "exit_code": None,
-        "blocker": None,
-        "passed": passed,
-        "failed": failed,
-        "blocked": [],
-        "executed_count": len(manifest_names),
-        "unexecuted_count": scheduled_total - len(manifest_names),
-        "returncode": returncode,
-        "diffs_bytes": diffs_bytes,
-    }
+    blocked = [n for n in failed if n in blockers]
+    executed_failed = [n for n in failed if n not in blockers]
+    executed = len(passed) + len(executed_failed) if blocked else len(manifest_names)
+    status = "blocked_by_preamble" if is_canary else "partial_preamble_failure"
+    return dict(
+        status=status if blocked else "completed", ran_all=not blocked and executed == scheduled_total,
+        crashed=False, exit_code=None, blocker=blockers[blocked[0]] if blocked else None,
+        passed=passed, failed=executed_failed, blocked=blocked, executed_count=executed,
+        unexecuted_count=scheduled_total - executed, returncode=returncode, diffs_bytes=diffs_bytes,
+    )
 
 
 def summarize_report(report):
-    reg_counts = Counter()
-    iso_counts = Counter()
+    counts = {kind: Counter() for kind in KINDS}
+    passes = {kind: [] for kind in KINDS}
     tier_counts = {t: Counter() for t in VALID_TIERS}
     area_counts = {a: Counter() for a in VALID_AREAS}
-    row_blocks = 0
-    expected_row_blocks = 0
-    error_reasons = Counter()
-
+    errors = Counter()
+    rows = expected = 0
     for info in report["suites"].values():
-        st = info["status"]
-        if info["kind"] == "regress":
-            reg_counts[st] += 1
-            row_blocks += info.get("row_blocks", 0)
-            expected_row_blocks += info.get("expected_row_blocks", 0)
-        else:
-            iso_counts[st] += 1
-        tier_counts[info["tier"]][st] += 1
-        tier_counts[info["tier"]]["total"] += 1
-        area_counts[info["area"]][st] += 1
-        area_counts[info["area"]]["total"] += 1
-        if st != "passed" and info.get("first_error"):
-            error_reasons[info["first_error"]] += 1
+        kind, status = info["kind"], info["status"]
+        counts[kind][status] += 1
+        if kind == "regress":
+            rows += info.get("row_blocks", 0)
+            expected += info.get("expected_row_blocks", 0)
+        for group in (tier_counts[info["tier"]], area_counts[info["area"]]):
+            group.update((status, "total"))
+        if status == "passed":
+            passes[kind].append(info["name"])
+        elif info.get("first_error"):
+            errors[info["first_error"]] += 1
 
-    strict_reg = report["strict_harness"].get("regress", {})
-    strict_iso = report["strict_harness"].get("isolation", {})
+    strict = report["strict_harness"]
     report["direct_execution"] = {
-        "regress": dict(reg_counts),
-        "isolation": dict(iso_counts),
-        "regress_passed_suites": sorted(
-            info["name"]
-            for info in report["suites"].values()
-            if info["kind"] == "regress" and info["status"] == "passed"
-        ),
-        "isolation_passed_suites": sorted(
-            info["name"]
-            for info in report["suites"].values()
-            if info["kind"] == "isolation" and info["status"] == "passed"
-        ),
-        "regress_row_blocks": row_blocks,
-        "regress_expected_row_blocks": expected_row_blocks,
-        "top_first_errors": error_reasons.most_common(12),
-        "strict_regress_passed_count": len(strict_reg.get("passed", [])),
-        "strict_isolation_passed_count": len(strict_iso.get("passed", [])),
+        **{k: dict(counts[k]) for k in KINDS},
+        **{f"{k}_passed_suites": sorted(passes[k]) for k in KINDS},
+        "regress_row_blocks": rows,
+        "regress_expected_row_blocks": expected,
+        "top_first_errors": errors.most_common(12),
+        **{f"strict_{k}_passed_count": len(strict.get(k, {}).get("passed", [])) for k in KINDS},
     }
     report["tiers"] = {k: dict(v) for k, v in tier_counts.items()}
     report["areas"] = {k: dict(v) for k, v in area_counts.items() if v["total"] > 0}
@@ -604,32 +460,21 @@ def check_floor(report, floor, base_floor=None):
         else:
             raise AssertionError(f"unacceptable strict_harness status for {kind}: {st!r}")
 
-    checks = [
-        ("strict_regress_passed", dx["strict_regress_passed_count"], floor["strict_regress_passed"]),
-        ("strict_isolation_passed", dx["strict_isolation_passed_count"], floor["strict_isolation_passed"]),
-        ("direct_regress_passed", len(dx["regress_passed_suites"]), floor["direct_regress_passed"]),
-        ("direct_isolation_passed", len(dx["isolation_passed_suites"]), floor["direct_isolation_passed"]),
-        ("regress_row_blocks", dx["regress_row_blocks"], floor["regress_row_blocks"]),
-    ]
-    for label, actual, minimum in checks:
-        if actual < minimum:
-            raise AssertionError(f"{label} regressed below floor: {actual} < {minimum}")
-    missing_strict_reg = sorted(
-        set(floor["required_strict_regress_suites"]) - set(report["strict_harness"]["regress"].get("passed", []))
-    )
-    if missing_strict_reg:
-        raise AssertionError(f"previously passing strict regress suites regressed: {missing_strict_reg}")
-    missing_strict_iso = sorted(
-        set(floor["required_strict_isolation_suites"]) - set(report["strict_harness"]["isolation"].get("passed", []))
-    )
-    if missing_strict_iso:
-        raise AssertionError(f"previously passing strict isolation suites regressed: {missing_strict_iso}")
-    missing_reg = sorted(set(floor["required_direct_regress_suites"]) - set(dx["regress_passed_suites"]))
-    if missing_reg:
-        raise AssertionError(f"previously passing regress suites regressed: {missing_reg}")
-    missing_iso = sorted(set(floor["required_direct_isolation_suites"]) - set(dx["isolation_passed_suites"]))
-    if missing_iso:
-        raise AssertionError(f"previously passing isolation suites regressed: {missing_iso}")
+    counts = {"regress_row_blocks": dx["regress_row_blocks"]}
+    suites = {}
+    for kind in KINDS:
+        suites[f"strict_{kind}"] = report["strict_harness"][kind].get("passed", [])
+        suites[f"direct_{kind}"] = dx[f"{kind}_passed_suites"]
+        counts[f"strict_{kind}_passed"] = dx[f"strict_{kind}_passed_count"]
+        counts[f"direct_{kind}_passed"] = len(suites[f"direct_{kind}"])
+    for key in NUMERIC_FLOOR_KEYS:
+        if counts[key] < floor[key]:
+            raise AssertionError(f"{key} regressed below floor: {counts[key]} < {floor[key]}")
+    for key in MEASURES:
+        missing = sorted(set(floor[f"required_{key}_suites"]) - set(suites[key]))
+        if missing:
+            label = key.removeprefix("direct_").replace("_", " ")
+            raise AssertionError(f"previously passing {label} suites regressed: {missing}")
 
 
 def verify_calibration(report, baseline_regress_suites):
@@ -665,8 +510,7 @@ def verify_calibration(report, baseline_regress_suites):
 
 def render_markdown(report):
     dx = report.get("direct_execution", {})
-    s_reg = report.get("strict_harness", {}).get("regress", {})
-    s_iso = report.get("strict_harness", {}).get("isolation", {})
+    strict = report.get("strict_harness", {})
     totals = report.get("schedule_totals", {"regress": 0, "isolation": 0, "all": 0})
     lines = [
         "# PostgreSQL 18.7 Official Test Compatibility Report",
@@ -684,61 +528,37 @@ def render_markdown(report):
         lines.extend(["", f"- **Error**: `{report['error']}`"])
     if not dx and not report.get("strict_harness"):
         return "\n".join(lines) + "\n"
-    lines.extend(
-        [
-            "",
-            "## 1. Unmodified Upstream Harness (`pg_regress` / `pg_isolation_regress`)",
-            "",
-            "| Suite | Passed | Executed | Unexecuted | Total | Status | Blocker |",
-            "| --- | ---: | ---: | ---: | ---: | --- | --- |",
-            f"| `pg_regress` | {dx.get('strict_regress_passed_count', len(s_reg.get('passed', [])))} | "
-            f"{s_reg.get('executed_count', 0)} | {s_reg.get('unexecuted_count', 0)} | {totals['regress']} | "
-            f"`{s_reg.get('status', 'unknown')}` | "
-            f"{'`' + s_reg['blocker'] + '`' if s_reg.get('blocker') else 'none'} |",
-            f"| `pg_isolation_regress` | {dx.get('strict_isolation_passed_count', len(s_iso.get('passed', [])))} | "
-            f"{s_iso.get('executed_count', 0)} | {s_iso.get('unexecuted_count', 0)} | {totals['isolation']} | "
-            f"`{s_iso.get('status', 'unknown')}` | "
-            f"{'`' + s_iso['blocker'] + '`' if s_reg and s_iso.get('blocker') else ('`' + s_iso['blocker'] + '`' if s_iso.get('blocker') else 'none')} |",
-        ]
-    )
+    lines.extend([
+        "", "## 1. Unmodified Upstream Harness (`pg_regress` / `pg_isolation_regress`)", "",
+        "| Suite | Passed | Executed | Unexecuted | Total | Status | Blocker |",
+        "| --- | ---: | ---: | ---: | ---: | --- | --- |",
+    ])
+    for kind, tool in (("regress", "pg_regress"), ("isolation", "pg_isolation_regress")):
+        result = strict.get(kind, {})
+        passed = dx.get(f"strict_{kind}_passed_count", len(result.get("passed", [])))
+        blocker = f"`{result['blocker']}`" if result.get("blocker") else "none"
+        lines.append(f"| `{tool}` | {passed} | {result.get('executed_count', 0)} | "
+                     f"{result.get('unexecuted_count', 0)} | {totals[kind]} | "
+                     f"`{result.get('status', 'unknown')}` | {blocker} |")
     if not dx:
         return "\n".join(lines) + "\n"
-    lines.extend(
-        [
-            "",
-            "## 2. Direct Execution Across All Suites (`psql -Xaq` & `isolationtester`)",
-            "",
-            "| Tier | Passed | Unsupported (`0A000`) | Differed | Timeout | Crashed | Total |",
-            "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
-        ]
-    )
-    for tier in VALID_TIERS:
-        c = report["tiers"].get(tier, {})
-        lines.append(
-            f"| `{tier}` | {c.get('passed', 0)} | {c.get('unsupported', 0)} | "
-            f"{c.get('differed', 0)} | {c.get('timeout', 0)} | {c.get('crashed', 0)} | {c.get('total', 0)} |"
-        )
-    lines.extend(
-        [
-            "",
-            f"- **Regression result blocks produced**: {dx['regress_row_blocks']} / "
-            f"{dx['regress_expected_row_blocks']}",
-            f"- **Exact `psql` regression suites**: "
-            f"{', '.join(f'`{n}`' for n in dx['regress_passed_suites']) or 'none'}",
-            f"- **Exact `isolationtester` specs**: "
-            f"{', '.join(f'`{n}`' for n in dx['isolation_passed_suites']) or 'none'}",
-            "",
-            "## 3. Functional Area Breakdown",
-            "",
-            "| Area | Passed | Unsupported (`0A000`) | Differed | Timeout | Crashed | Total |",
-            "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
-        ]
-    )
-    for area, c in report["areas"].items():
-        lines.append(
-            f"| `{area}` | {c.get('passed', 0)} | {c.get('unsupported', 0)} | "
-            f"{c.get('differed', 0)} | {c.get('timeout', 0)} | {c.get('crashed', 0)} | {c.get('total', 0)} |"
-        )
+
+    def breakdown(title, label, groups):
+        lines.extend(["", title, "",
+                      f"| {label} | Passed | Unsupported (`0A000`) | Differed | Timeout | Crashed | Total |",
+                      "| --- | ---: | ---: | ---: | ---: | ---: | ---: |"])
+        for name, c in groups:
+            lines.append(f"| `{name}` | {c.get('passed', 0)} | {c.get('unsupported', 0)} | "
+                         f"{c.get('differed', 0)} | {c.get('timeout', 0)} | {c.get('crashed', 0)} | {c.get('total', 0)} |")
+
+    breakdown("## 2. Direct Execution Across All Suites (`psql -Xaq` & `isolationtester`)", "Tier",
+              ((t, report["tiers"].get(t, {})) for t in VALID_TIERS))
+    lines.extend(["", f"- **Regression result blocks produced**: {dx['regress_row_blocks']} / "
+                      f"{dx['regress_expected_row_blocks']}"])
+    for key, label in (("regress", "`psql` regression suites"), ("isolation", "`isolationtester` specs")):
+        names = ", ".join(f"`{n}`" for n in dx[f"{key}_passed_suites"]) or "none"
+        lines.append(f"- **Exact {label}**: {names}")
+    breakdown("## 3. Functional Area Breakdown", "Area", report["areas"].items())
     if dx["top_first_errors"]:
         lines.extend(["", "## 4. Top Leading Diagnostics Across Non-Passing Suites", ""])
         for err, count in dx["top_first_errors"]:

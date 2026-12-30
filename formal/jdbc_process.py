@@ -3,6 +3,7 @@ import os
 import socket
 import sys
 import tempfile
+from functools import partial
 from pathlib import Path
 
 import psycopg
@@ -22,22 +23,17 @@ def keys(conn, name, expected, state="IDLE"):
 def bound_views(conn):
     # Bind the permanent table, then shadow it. A second portal sees
     # the temporary table as of Bind even after the same session writes.
-    sync = wire.message(b"S")
-    active = (b"Z", b"T")
-    with socket.socket(fileno=os.dup(conn.pgconn.socket)) as sock, sock.makefile("rb") as reader:
-        sock.settimeout(5)
-
-        def exchange(request, *expected):
-            sock.sendall(request + sync)
-            for frame in (*expected, active):
-                check(request, frame, wire.receive(reader))
+    session = wire.WireSession(socket.socket(fileno=os.dup(conn.pgconn.socket)), handshake=False)
+    try:
+        session.sock.settimeout(5)
+        exchange = partial(session.sync, status=b"T")
 
         def bind(name):
             sql = 'SELECT k FROM "Draft" ORDER BY k'
             exchange(wire.parse(name, sql) + wire.bind(name, name), wire.PARSED, wire.BOUND)
 
         def simple(sql, tag):
-            exchange(wire.query(sql), wire.complete(tag), active)
+            exchange(wire.query(sql), wire.complete(tag), wire.ACTIVE)
 
         bind("before")
         simple(TABLE, "CREATE TABLE")
@@ -46,6 +42,8 @@ def bound_views(conn):
         simple('INSERT INTO "Draft" VALUES (4)', "INSERT 0 1")
         for name, value in [("before", b"9"), ("after", b"3")]:
             exchange(wire.execute(name), wire.row(value), wire.complete("SELECT 1"))
+    finally:
+        session.close(terminate=False)
 
 
 def readback(conn):
@@ -56,10 +54,9 @@ def readback(conn):
 
 
 def exercise(conn):
-    command(conn, 'CREATE TABLE "Draft"(k bigint PRIMARY KEY)', "CREATE TABLE")
-    command(conn, 'INSERT INTO "Draft" VALUES (9)', "INSERT 0 1")
-    command(conn, "CREATE TABLE draft(k bigint PRIMARY KEY)", "CREATE TABLE")
-    command(conn, "INSERT INTO draft VALUES (10)", "INSERT 0 1")
+    for table, key in [('"Draft"', 9), ("draft", 10)]:
+        command(conn, f"CREATE TABLE {table}(k bigint PRIMARY KEY)", "CREATE TABLE")
+        command(conn, f"INSERT INTO {table} VALUES ({key})", "INSERT 0 1")
 
     def tx(sql, tag):
         command(conn, sql, tag, state="INTRANS")

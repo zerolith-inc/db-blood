@@ -9,7 +9,7 @@ from pathlib import Path
 import psycopg
 
 from harness import local, orm
-from harness.sql import check, local_dsn, query
+from harness.sql import check, expect_raises, local_dsn, query
 
 INDEX = "authors_name_b87ae7ca_like"
 LOOKUP = """SELECT i.indisunique, pg_catalog.pg_get_indexdef(i.indexrelid),
@@ -79,13 +79,8 @@ def exercise(port, reference):
         conn.execute("ROLLBACK")
         read(conn)
         if reference:
-            try:
-                actual = conn.execute(LOOKUP).fetchone()[2]
-                check("missing opclass", actual.replace(" text_pattern_ops", ""), actual)
-            except AssertionError:
-                pass
-            else:
-                raise AssertionError("missed operator class removal")
+            actual = conn.execute(LOOKUP).fetchone()[2]
+            expect_raises(AssertionError, check, "missing opclass", actual.replace(" text_pattern_ops", ""), actual)
             query(conn, "CREATE UNIQUE INDEX uq ON words(word text_pattern_ops)",
                   [dict(error="23505", schema_name="public", table_name="words", constraint_name="uq")])
         else:

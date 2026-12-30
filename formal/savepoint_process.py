@@ -14,93 +14,97 @@ from psycopg import pq
 from harness import extended, local, wire
 from harness.extended import FIELDS, check
 from harness.sql import local_dsn, query
+from harness.wire import (ACTIVE, BOUND, CLOSED, FAILED, IDLE, NO_DATA, PARSED, SUSPENDED,
+                          bind, column, complete as done, describe, execute as fetch, message, parse, row)
+
+SYNC = message(b"S")
+ACK = PARSED, BOUND, NO_DATA
 
 
-def savepoint_frames(exchange, run):
-    done, status = wire.complete, wire.status
-    idle, active, failed = (b"Z", b"I"), (b"Z", b"T"), (b"Z", b"E")
-    sync = wire.message(b"S")
-    ack = wire.PARSED, wire.BOUND, wire.NO_DATA
+def savepoint_frames(session):
+    def run(sql):
+        return parse("", sql) + bind("", "") + wire.describe(b"P", "") + fetch("")
+
+    status = wire.status
     outside, missing, blocked = ((b"E", [code]) for code in (b"C25P01", b"C3B001", b"C25P02"))
 
     def simple(sql, *expected):
-        exchange(wire.query(sql), *expected)
+        session.exchange(wire.query(sql), *expected)
 
     for sql in ["SAVEPOINT s", "RELEASE s", "ROLLBACK TO s"]:
-        simple(sql, outside, idle)
-        exchange(run(sql) + sync, *ack, outside, idle)
+        simple(sql, outside, IDLE)
+        session.sync(run(sql), *ACK, outside)
     warning = (b"N", [b"SWARNING", b"VWARNING", b"C25P01", b"MSET LOCAL can only be used in transaction blocks"])
-    simple("SET LOCAL application_name='alone'", warning, done("SET"), idle)
-    exchange(run("SET LOCAL application_name='alone'") + sync, *ack, warning, done("SET"), idle)
-    simple("INSERT INTO cycles VALUES(8); SAVEPOINT s", done("INSERT 0 1"), outside, idle)
+    simple("SET LOCAL application_name='alone'", warning, done("SET"), IDLE)
+    session.sync(run("SET LOCAL application_name='alone'"), *ACK, warning, done("SET"))
+    simple("INSERT INTO cycles VALUES(8); SAVEPOINT s", done("INSERT 0 1"), outside, IDLE)
     simple("BEGIN; SET application_name='root'; SAVEPOINT S; SET LOCAL application_name='middle'",
-           done("BEGIN"), done("SET"), done("SAVEPOINT"), done("SET"), status("middle"), active)
-    exchange(run("SAVEPOINT s") + sync, *ack, done("SAVEPOINT"), active)
-    exchange(run("SET application_name='leaf'") + sync, *ack, done("SET"), status("leaf"), active)
+           done("BEGIN"), done("SET"), done("SAVEPOINT"), done("SET"), status("middle"), ACTIVE)
+    session.sync(run("SAVEPOINT s"), *ACK, done("SAVEPOINT"), status=b"T")
+    session.sync(run("SET application_name='leaf'"), *ACK, done("SET"), status("leaf"), status=b"T")
     duplicate = (b"E", [b"C23505", b"ncycles_pkey", b"spublic", b"tcycles"])
-    exchange(run("INSERT INTO cycles VALUES(1)") + run("ROLLBACK TO s") + sync,
-             *ack, duplicate, status("middle"), failed)
+    session.sync(run("INSERT INTO cycles VALUES(1)") + run("ROLLBACK TO s"),
+                 *ACK, duplicate, status("middle"), status=b"E")
     for sql in ["SAVEPOINT x", "RELEASE s"]:
-        exchange(run(sql) + sync, blocked, failed)
-    exchange(run('ROLLBACK TO "S"') + sync, *ack, missing, failed)
-    exchange(run("ROLLBACK WORK TO SAVEPOINT s") + sync, *ack, done("ROLLBACK"), active)
-    simple("SET application_name=DEFAULT; ROLLBACK TO s", done("SET"), done("ROLLBACK"), active)
-    exchange(run("RELEASE SAVEPOINT s") + sync, *ack, done("RELEASE"), active)
-    simple("ROLLBACK TO s", done("ROLLBACK"), status("root"), active)
-    exchange(run("SET LOCAL application_name='last'") + sync, *ack, done("SET"), status("last"), active)
-    simple("RELEASE s; COMMIT", done("RELEASE"), done("COMMIT"), status("root"), idle)
+        session.sync(run(sql), blocked, status=b"E")
+    session.sync(run('ROLLBACK TO "S"'), *ACK, missing, status=b"E")
+    session.sync(run("ROLLBACK WORK TO SAVEPOINT s"), *ACK, done("ROLLBACK"), status=b"T")
+    simple("SET application_name=DEFAULT; ROLLBACK TO s", done("SET"), done("ROLLBACK"), ACTIVE)
+    session.sync(run("RELEASE SAVEPOINT s"), *ACK, done("RELEASE"), status=b"T")
+    simple("ROLLBACK TO s", done("ROLLBACK"), status("root"), ACTIVE)
+    session.sync(run("SET LOCAL application_name='last'"), *ACK, done("SET"), status("last"), status=b"T")
+    simple("RELEASE s; COMMIT", done("RELEASE"), done("COMMIT"), status("root"), IDLE)
     simple("BEGIN; SAVEPOINT a; SAVEPOINT b; RELEASE a; ROLLBACK TO b",
-           done("BEGIN"), done("SAVEPOINT"), done("SAVEPOINT"), done("RELEASE"), missing, failed)
-    simple("ROLLBACK", done("ROLLBACK"), idle)
+           done("BEGIN"), done("SAVEPOINT"), done("SAVEPOINT"), done("RELEASE"), missing, FAILED)
+    simple("ROLLBACK", done("ROLLBACK"), IDLE)
     simple("BEGIN; SAVEPOINT a; SET application_name='changed'; SAVEPOINT b; ROLLBACK TO a; RELEASE b",
-           done("BEGIN"), done("SAVEPOINT"), done("SET"), done("SAVEPOINT"), done("ROLLBACK"), missing, failed)
-    simple("ROLLBACK TO a; COMMIT", done("ROLLBACK"), done("COMMIT"), idle)
-    simple("BEGIN; RELEASE s", done("BEGIN"), missing, failed)
-    simple("COMMIT", done("ROLLBACK"), idle)
+           done("BEGIN"), done("SAVEPOINT"), done("SET"), done("SAVEPOINT"), done("ROLLBACK"), missing, FAILED)
+    simple("ROLLBACK TO a; COMMIT", done("ROLLBACK"), done("COMMIT"), IDLE)
+    simple("BEGIN; RELEASE s", done("BEGIN"), missing, FAILED)
+    simple("COMMIT", done("ROLLBACK"), IDLE)
 
     # Parse and Bind alone cannot push a boundary. The unnamed execution
     # portal is promoted on RELEASE and discarded by ROLLBACK TO itself.
     describe = wire.describe(b"P", "")
-    simple("BEGIN", done("BEGIN"), active)
-    exchange(wire.parse("", "SAVEPOINT pending") + wire.bind("", "") + describe + sync, *ack, active)
-    exchange(run("ROLLBACK TO pending") + sync, *ack, missing, failed)
-    simple("ROLLBACK", done("ROLLBACK"), idle)
-    simple("BEGIN; SAVEPOINT p", done("BEGIN"), done("SAVEPOINT"), active)
+    simple("BEGIN", done("BEGIN"), ACTIVE)
+    session.sync(wire.parse("", "SAVEPOINT pending") + wire.bind("", "") + describe, *ACK, status=b"T")
+    session.sync(run("ROLLBACK TO pending"), *ACK, missing, status=b"E")
+    simple("ROLLBACK", done("ROLLBACK"), IDLE)
+    simple("BEGIN; SAVEPOINT p", done("BEGIN"), done("SAVEPOINT"), ACTIVE)
     for sql, tag in [("SAVEPOINT c", "SAVEPOINT"), ("RELEASE c", "RELEASE")]:
-        exchange(run(sql) + sync, *ack, done(tag), active)
-        exchange(describe + sync, wire.NO_DATA, active)
+        session.sync(run(sql), *ACK, done(tag), status=b"T")
+        session.sync(describe, NO_DATA, status=b"T")
     for _ in range(2):
-        exchange(run("ROLLBACK TO p") + sync, *ack, done("ROLLBACK"), active)
-        exchange(describe + sync, (b"E", [b"C34000"]), failed)
-    simple("ROLLBACK", done("ROLLBACK"), idle)
+        session.sync(run("ROLLBACK TO p"), *ACK, done("ROLLBACK"), status=b"T")
+        session.sync(describe, (b"E", [b"C34000"]), status=b"E")
+    simple("ROLLBACK", done("ROLLBACK"), IDLE)
 
 
 def savepoint_sessions(dsn, observer, reference):
-
-    def command(tag):
-        return {"tag": tag}
+    def tags(*names):
+        return [dict(tag=name) for name in names]
 
     select = "SELECT * FROM sp ORDER BY k"
     initial = dict(tag="SELECT 2", fields=FIELDS, rows=[["1", "a"], ["2", "b"]])
     query(observer, "CREATE TABLE sp(k bigint PRIMARY KEY,v text); INSERT INTO sp VALUES(1,'a'),(2,'b')",
-          [command("CREATE TABLE"), command("INSERT 0 2")])
+          tags("CREATE TABLE", "INSERT 0 2"))
     with closing(psycopg.connect(dsn, autocommit=True)) as owner:
         query(owner, 'BEGIN; UPDATE sp SET v=\'keep\' WHERE k=1; SAVEPOINT "S"; '
               'ALTER TABLE sp ADD COLUMN draft text; CREATE INDEX draft_ix ON sp(v); '
               'SAVEPOINT s; DELETE FROM sp WHERE k=2; RELEASE s; INSERT INTO sp VALUES(1)',
-              [command(tag) for tag in ["BEGIN", "UPDATE 1", "SAVEPOINT", "ALTER TABLE", "CREATE INDEX",
-                                         "SAVEPOINT", "DELETE 1", "RELEASE"]] +
+              tags("BEGIN", "UPDATE 1", "SAVEPOINT", "ALTER TABLE", "CREATE INDEX",
+                   "SAVEPOINT", "DELETE 1", "RELEASE") +
               [dict(error="23505", schema_name="public", table_name="sp", constraint_name="sp_pkey")], "INERROR")
         # The inner failure has already released the discarded row and DDL locks.
         query(observer, "BEGIN; UPDATE sp SET v='free' WHERE k=2; ROLLBACK",
-              [command("BEGIN"), command("UPDATE 1"), command("ROLLBACK")])
+              tags("BEGIN", "UPDATE 1", "ROLLBACK"))
         query(owner, 'ROLLBACK TO "S"; CREATE INDEX draft_ix ON sp(v); ROLLBACK TO "S"',
-              [command("ROLLBACK"), command("CREATE INDEX"), command("ROLLBACK")], "INTRANS")
+              tags("ROLLBACK", "CREATE INDEX", "ROLLBACK"), "INTRANS")
         kept = dict(initial, rows=[["1", "keep"], ["2", "b"]])
         query(owner, select, [kept], "INTRANS")
         query(observer, select, [initial])
         query(owner, "SAVEPOINT child; UPDATE sp SET v='drop' WHERE k=2; RELEASE child",
-              [command("SAVEPOINT"), command("UPDATE 1"), command("RELEASE")], "INTRANS")
+              tags("SAVEPOINT", "UPDATE 1", "RELEASE"), "INTRANS")
         query(observer, select, [initial])
         # RELEASE holds the write lock. A fresh writer after outer rollback
         # can update row 2. A waiter on the top XID may wait until commit.
@@ -109,34 +113,31 @@ def savepoint_sessions(dsn, observer, reference):
                 sock.settimeout(5)
                 sql = "BEGIN; UPDATE sp SET v='waiter' WHERE k=2; ROLLBACK"
                 sock.sendall(wire.query(sql))
-                prefix = [wire.complete("BEGIN")]
+                prefix = [done("BEGIN")]
                 if reference:
                     local.reference_wait(owner, time.monotonic() + 5)
                 else:
                     check(sql, wire.receive(reader), prefix.pop())
                     check("RELEASE lock", multiplex.select([sock], [], [], 0.05)[0], [])
-                query(owner, 'ROLLBACK TO "S"', [command("ROLLBACK")], "INTRANS")
+                query(owner, 'ROLLBACK TO "S"', tags("ROLLBACK"), "INTRANS")
                 query(observer, "BEGIN; UPDATE sp SET v='fresh' WHERE k=2; ROLLBACK",
-                      [command("BEGIN"), command("UPDATE 1"), command("ROLLBACK")])
+                      tags("BEGIN", "UPDATE 1", "ROLLBACK"))
                 if reference:
                     local.reference_wait(owner, time.monotonic() + 5)
                 else:
                     check("top transaction wait", multiplex.select([sock], [], [], 0.05)[0], [])
-                query(owner, "COMMIT", [command("COMMIT")])
-                for frame in [*prefix, wire.complete("UPDATE 1"), wire.complete("ROLLBACK"), (b"Z", b"I")]:
+                query(owner, "COMMIT", tags("COMMIT"))
+                for frame in [*prefix, done("UPDATE 1"), done("ROLLBACK"), IDLE]:
                     check(sql, wire.receive(reader), frame)
         query(observer, select, [kept])
         query(owner, "BEGIN; UPDATE sp SET v='lost' WHERE k=1; SAVEPOINT a; DELETE FROM sp WHERE k=2",
-              [command("BEGIN"), command("UPDATE 1"), command("SAVEPOINT"), command("DELETE 1")], "INTRANS")
+              tags("BEGIN", "UPDATE 1", "SAVEPOINT", "DELETE 1"), "INTRANS")
     query(observer, "BEGIN; UPDATE sp SET v='probe'; ROLLBACK",
-          [command("BEGIN"), command("UPDATE 2"), command("ROLLBACK")])
+          tags("BEGIN", "UPDATE 2", "ROLLBACK"))
     query(observer, select, [kept])
 
 
-def failed_output(exchange, observer):
-    parse, bind, fetch, describe = wire.parse, wire.bind, wire.execute, wire.describe
-    done, column, row, send = wire.complete, wire.column, wire.row, wire.message
-    sync, idle, active, failed = send(b"S"), (b"Z", b"I"), (b"Z", b"T"), (b"Z", b"E")
+def failed_output(session, observer):
     select = "SELECT * FROM cycles ORDER BY k"
     alter = "ALTER TABLE cycles ADD x text"
     initial = [["1", None], ["2", None]]
@@ -145,17 +146,17 @@ def failed_output(exchange, observer):
     query = wire.query
 
     def start(sql, formats):
-        exchange(query("BEGIN"), done("BEGIN"), active)
-        exchange(parse("", sql) + bind("p", "", outputs=formats) + sync, wire.PARSED, wire.BOUND, active)
-        exchange(query("SAVEPOINT s"), done("SAVEPOINT"), active)
+        session.command("BEGIN", "BEGIN", status=b"T")
+        session.sync(parse("", sql) + bind("p", "", outputs=formats), PARSED, BOUND, status=b"T")
+        session.command("SAVEPOINT s", "SAVEPOINT", status=b"T")
 
     # Draining a scan retains its relation even after savepoint recovery.
     start(select, [])
-    exchange(fetch("p") + sync, row(b"1", None), row(b"2", None), done("SELECT 2"), active)
-    exchange(query("ROLLBACK TO s"), done("ROLLBACK"), active)
-    exchange(fetch("p") + sync, done("SELECT 0"), active)
-    exchange(query(alter), (b"E", [b"C55006"]), failed)
-    exchange(query("ROLLBACK"), done("ROLLBACK"), idle)
+    session.sync(fetch("p"), row(b"1", None), row(b"2", None), done("SELECT 2"), status=b"T")
+    session.command("ROLLBACK TO s", "ROLLBACK", status=b"T")
+    session.sync(fetch("p"), done("SELECT 0"), status=b"T")
+    session.exchange(query(alter), (b"E", [b"C55006"]), FAILED)
+    session.command("ROLLBACK", "ROLLBACK")
 
     key = column("k", 20, 8, fmt=2, table=oid, number=1)
     value = column("v", 25, -1, fmt=2, table=oid, number=2)
@@ -165,22 +166,18 @@ def failed_output(exchange, observer):
         ("INSERT INTO cycles VALUES(3) RETURNING k", [key]),
     ]:
         start(sql, [2])
-        exchange(fetch("p") + sync, (b"E", [b"C22023"]), failed)
-        exchange(query("ROLLBACK TO s"), done("ROLLBACK"), active)
-        exchange(describe(b"P", "p") + sync, wire.description(*columns), active)
-        exchange(query(alter), done("ALTER TABLE"), active)
-        exchange(fetch("p") + sync, (b"E", [b"C55000"]), failed)
-        exchange(query("ROLLBACK TO s"), done("ROLLBACK"), active)
-        exchange(wire.close(b"P", "p") + sync, wire.CLOSED, active)
-        exchange(query("COMMIT"), done("COMMIT"), idle)
+        session.sync(fetch("p"), (b"E", [b"C22023"]), status=b"E")
+        session.command("ROLLBACK TO s", "ROLLBACK", status=b"T")
+        session.sync(describe(b"P", "p"), wire.description(*columns), status=b"T")
+        session.command(alter, "ALTER TABLE", status=b"T")
+        session.sync(fetch("p"), (b"E", [b"C55000"]), status=b"E")
+        session.command("ROLLBACK TO s", "ROLLBACK", status=b"T")
+        session.sync(wire.close(b"P", "p"), CLOSED, status=b"T")
+        session.command("COMMIT", "COMMIT")
         extended.readback(observer, initial)
 
 
-def named_scopes(exchange, observer):
-    parse, bind, fetch, describe = wire.parse, wire.bind, wire.execute, wire.describe
-    parsed, bound, suspended = wire.PARSED, wire.BOUND, wire.SUSPENDED
-    row, done, send = wire.row, wire.complete, wire.message
-    sync, idle, active, failed = send(b"S"), (b"Z", b"I"), (b"Z", b"T"), (b"Z", b"E")
+def named_scopes(session, observer):
     blocked, missing, unusable = ((b"E", [code]) for code in (b"C25P02", b"C34000", b"C55000"))
     duplicate = (b"E", [b"C23505", b"ncycles_pkey", b"spublic", b"tcycles"])
     select = "SELECT * FROM cycles ORDER BY k"
@@ -195,87 +192,80 @@ def named_scopes(exchange, observer):
         extended.execute(observer, select, dict(tag=f"SELECT {len(keys)}", fields=FIELDS,
                                                    rows=[[str(k), None] for k in keys]))
 
-    exchange(query("BEGIN"), done("BEGIN"), active)
-    exchange(plan("read", select) + plan("pending", select) +
-             plan("write", "INSERT INTO cycles VALUES(3),(4) RETURNING k") +
-             plan("bad", "INSERT INTO cycles VALUES(1) RETURNING k") +
-             plan("recover", "ROLLBACK TO s") + sync, *([parsed, bound] * 5), active)
-    exchange(query("SAVEPOINT s"), done("SAVEPOINT"), active)
-    exchange(plan("child", "INSERT INTO cycles VALUES(5),(6) RETURNING k") + fetch("child", 1) +
-             fetch("read", 1) + fetch("write", 1) + sync, parsed, bound, row(b"5"), suspended,
-             first, suspended, row(b"3"), suspended, active)
+    session.command("BEGIN", "BEGIN", status=b"T")
+    session.sync(plan("read", select) + plan("pending", select) +
+                 plan("write", "INSERT INTO cycles VALUES(3),(4) RETURNING k") +
+                 plan("bad", "INSERT INTO cycles VALUES(1) RETURNING k") +
+                 plan("recover", "ROLLBACK TO s"), *([PARSED, BOUND] * 5), status=b"T")
+    session.command("SAVEPOINT s", "SAVEPOINT", status=b"T")
+    session.sync(plan("child", "INSERT INTO cycles VALUES(5),(6) RETURNING k") + fetch("child", 1) +
+                 fetch("read", 1) + fetch("write", 1), PARSED, BOUND, row(b"5"), SUSPENDED,
+                 first, SUSPENDED, row(b"3"), SUSPENDED, status=b"T")
     visible([1, 2])
-    exchange(fetch("bad") + fetch("recover") + sync, duplicate, failed)
+    session.sync(fetch("bad") + fetch("recover"), duplicate, status=b"E")
     for request in [describe(b"P", "child"), fetch("pending"), fetch("write")]:
-        exchange(request + sync, blocked, failed)
-    exchange(fetch("recover") + sync, done("ROLLBACK"), active)
-    exchange(fetch("read") + fetch("write") + fetch("pending") + sync,
-             second, done("SELECT 1"), row(b"4"), done("INSERT 0 1"), first, second, done("SELECT 2"), active)
+        session.sync(request, blocked, status=b"E")
+    session.sync(fetch("recover"), done("ROLLBACK"), status=b"T")
+    session.sync(fetch("read") + fetch("write") + fetch("pending"),
+                 second, done("SELECT 1"), row(b"4"), done("INSERT 0 1"), first, second, done("SELECT 2"), status=b"T")
     for portal, error in [("child", missing), ("bad", unusable)]:
-        exchange(fetch(portal) + sync, error, failed)
-        exchange(query("ROLLBACK TO s"), done("ROLLBACK"), active)
-    exchange(query("COMMIT"), done("COMMIT"), idle)
+        session.sync(fetch(portal), error, status=b"E")
+        session.command("ROLLBACK TO s", "ROLLBACK", status=b"T")
+    session.command("COMMIT", "COMMIT")
     visible([1, 2])
 
     # RELEASE promotes both unexecuted readers and partially drained writers.
-    exchange(query("BEGIN; SAVEPOINT outer_s; SAVEPOINT inner_s"), done("BEGIN"), done("SAVEPOINT"),
-             done("SAVEPOINT"), active)
-    exchange(plan("read", select) + plan("write", "INSERT INTO cycles VALUES(7),(8) RETURNING k") +
-             fetch("write", 1) + sync, parsed, bound, parsed, bound, row(b"7"), suspended, active)
-    exchange(query("RELEASE outer_s; SAVEPOINT again; ROLLBACK TO again"),
-             done("RELEASE"), done("SAVEPOINT"), done("ROLLBACK"), active)
-    exchange(fetch("read") + fetch("write") + sync,
-             first, second, done("SELECT 2"), row(b"8"), done("INSERT 0 1"), active)
+    session.exchange(query("BEGIN; SAVEPOINT outer_s; SAVEPOINT inner_s"), done("BEGIN"), done("SAVEPOINT"),
+                     done("SAVEPOINT"), ACTIVE)
+    session.sync(plan("read", select) + plan("write", "INSERT INTO cycles VALUES(7),(8) RETURNING k") +
+                 fetch("write", 1), PARSED, BOUND, PARSED, BOUND, row(b"7"), SUSPENDED, status=b"T")
+    session.exchange(query("RELEASE outer_s; SAVEPOINT again; ROLLBACK TO again"),
+                     done("RELEASE"), done("SAVEPOINT"), done("ROLLBACK"), ACTIVE)
+    session.sync(fetch("read") + fetch("write"),
+                 first, second, done("SELECT 2"), row(b"8"), done("INSERT 0 1"), status=b"T")
     visible([1, 2])
-    exchange(query("COMMIT"), done("COMMIT"), idle)
+    session.command("COMMIT", "COMMIT")
     visible([1, 2, 7, 8])
 
 
-def cancelled_portals(exchange, waiter, sock, holder, reference):
-    parse, bind, fetch = wire.parse, wire.bind, wire.execute
-    row, done, send = wire.row, wire.complete, wire.message
-    parsed, bound = wire.PARSED, wire.BOUND
-    sync, idle, active, failed = send(b"S"), (b"Z", b"I"), (b"Z", b"T"), (b"Z", b"E")
-
-    simple = wire.query
-
+def cancelled_portals(session, waiter, holder, reference):
     def plan(name, sql):
         return parse("", sql) + bind(name, "")
 
     query(holder, "CREATE TABLE busy(k bigint PRIMARY KEY, v text)", [{"tag": "CREATE TABLE"}])
-    exchange(parse("read_busy", "SELECT * FROM busy") + sync, parsed, idle)
+    session.sync(parse("read_busy", "SELECT * FROM busy"), PARSED)
     for stage in ("release", "parse", "bind", "execute"):
         writing = stage in ("release", "execute")
         lock = "INSERT INTO busy VALUES(2)" if writing else "ALTER TABLE busy ADD extra text"
         query(holder, "BEGIN; " + lock, [{"tag": "BEGIN"}, {"tag": "INSERT 0 1" if writing else "ALTER TABLE"}], "INTRANS")
-        exchange(simple("BEGIN"), done("BEGIN"), active)
+        session.command("BEGIN", "BEGIN", status=b"T")
         # Preserve an unnamed parent through named SAVEPOINT and ROLLBACK TO.
         # Cancelling Parse must not consume it via a default empty portal name.
-        exchange(plan("", "SELECT * FROM cycles WHERE k=1") + plan("recover", "ROLLBACK TO s") +
-                 plan("save", "SAVEPOINT s") + sync, *([parsed, bound] * 3), active)
+        session.sync(plan("", "SELECT * FROM cycles WHERE k=1") + plan("recover", "ROLLBACK TO s") +
+                     plan("save", "SAVEPOINT s"), *([PARSED, BOUND] * 3), status=b"T")
         if writing:
-            exchange(plan("p", "INSERT INTO busy VALUES(3),(2) RETURNING *") + sync, parsed, bound, active)
-        exchange(fetch("save") + sync, done("SAVEPOINT"), active)
+            session.sync(plan("p", "INSERT INTO busy VALUES(3),(2) RETURNING *"), PARSED, BOUND, status=b"T")
+        session.sync(fetch("save"), done("SAVEPOINT"), status=b"T")
         request = {"release": fetch("p", 1), "execute": fetch("p"),
                    "parse": parse("locked", "SELECT * FROM busy"), "bind": bind("locked", "read_busy")}
-        exchange(request[stage] + sync)
+        session.exchange(request[stage] + SYNC)
         if reference:
             local.reference_wait(holder, time.monotonic() + 5)
         else:
-            check(stage, multiplex.select([sock], [], [], 0.1)[0], [])
+            check(stage, multiplex.select([session.sock], [], [], 0.1)[0], [])
         if stage != "release":
             waiter.cancel_safe(timeout=3)
-            exchange(b"", (b"E", [b"C57014"]), failed)
+            session.exchange(b"", (b"E", [b"C57014"]), FAILED)
         query(holder, "ROLLBACK", [{"tag": "ROLLBACK"}])
         if stage == "release":
-            exchange(b"", row(b"3", None), wire.SUSPENDED, active)
-        exchange(fetch("recover") + sync, done("ROLLBACK"), active)
-        exchange(fetch("") + sync, row(b"1", None), done("SELECT 1"), active)
+            session.exchange(b"", row(b"3", None), SUSPENDED, ACTIVE)
+        session.sync(fetch("recover"), done("ROLLBACK"), status=b"T")
+        session.sync(fetch(""), row(b"1", None), done("SELECT 1"), status=b"T")
         if stage == "release":
-            exchange(fetch("p") + sync, row(b"2", None), done("INSERT 0 1"), active)
+            session.sync(fetch("p"), row(b"2", None), done("INSERT 0 1"), status=b"T")
         if stage == "execute":
-            exchange(fetch("p") + sync, (b"E", [b"C55000"]), failed)
-        exchange(simple("ROLLBACK"), done("ROLLBACK"), idle)
+            session.sync(fetch("p"), (b"E", [b"C55000"]), status=b"E")
+        session.command("ROLLBACK", "ROLLBACK")
         query(holder, "SELECT * FROM busy", [dict(tag="SELECT 0", fields=FIELDS, rows=[])])
 
 
@@ -287,21 +277,15 @@ def scenario(dsn, reference):
             check("PostgreSQL", observer.server_version, 180007)
         extended.execute(observer, "CREATE TABLE cycles(k bigint PRIMARY KEY, v text)", {"tag": "CREATE TABLE"})
         extended.execute(observer, "INSERT INTO cycles VALUES(1),(2)", {"tag": "INSERT 0 2"})
-        with socket.socket(fileno=os.dup(owner.pgconn.socket)) as sock, sock.makefile("rb") as reader:
-            sock.settimeout(5)
-
-            def exchange(request, *expected):
-                sock.sendall(request)
-                for frame in expected:
-                    check(request, wire.receive(reader), frame)
-
-            def run(sql):
-                return wire.parse("", sql) + wire.bind("", "") + wire.describe(b"P", "") + wire.execute("")
-
-            savepoint_frames(exchange, run)
-            failed_output(exchange, observer)
-            named_scopes(exchange, observer)
-            cancelled_portals(exchange, owner, sock, other, reference)
+        session = wire.WireSession(socket.socket(fileno=os.dup(owner.pgconn.socket)), handshake=False)
+        try:
+            session.sock.settimeout(5)
+            savepoint_frames(session)
+            failed_output(session, observer)
+            named_scopes(session, observer)
+            cancelled_portals(session, owner, other, reference)
+        finally:
+            session.close(terminate=False)
         savepoint_sessions(dsn, other, reference)
     print(("PostgreSQL 18.7" if reference else "Blood") + ": savepoint recovery, portals, settings and locks matched.")
 

@@ -1,95 +1,61 @@
 """Fixed PostgreSQL 18.7 schedules. Only the observer decides when a wait exists."""
-import os
+import sys
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from itertools import product
+from pathlib import Path
 
 import psycopg
 from psycopg.pq import TransactionStatus as Tx
 
+from harness.sql import ROW_LOCK_MATRIX, sql_outcome as result, wait_for_blocker
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from isolation import Schedule
 
 READ = "SELECT id,v FROM accounts ORDER BY id"
 EXCLUSIVE = "LOCK TABLE accounts IN ACCESS EXCLUSIVE MODE"
 ROW_LOCK = "SELECT v FROM accounts WHERE id=1 FOR "
-ROW_MODES = ("KEY SHARE", "SHARE", "NO KEY UPDATE", "UPDATE")
-ROW_CONFLICTS = ("...X", "..XX", ".XXX", "XXXX")
+ROW_MODES = tuple(ROW_LOCK_MATRIX)
+ROW_CONFLICTS = tuple(ROW_LOCK_MATRIX.values())
 INITIAL = [(1, 10), (2, 20)]
 UPDATE = "UPDATE accounts SET v=v+1 WHERE id=1 RETURNING old.v,new.v"
 
 
-def result(conn, sql):
-    try:
-        cur = conn.execute(sql)
-        return cur.fetchall() if cur.description else cur.statusmessage
-    except psycopg.Error as exc:
-        if exc.sqlstate is None:
-            raise
-        return exc.sqlstate
-
-
-class Contention(unittest.TestCase):
+class Contention(Schedule):
     def setUp(self):
-        def connect():
-            conn = psycopg.connect(host=os.environ["ZDB_REFERENCE_SOCKET"], autocommit=True,
-                                   prepare_threshold=None)
-            self.addCleanup(conn.close)
-            return conn
-
-        self.a, self.b, self.c, self.observer = (connect() for _ in range(4))
+        clients = [self.client() for _ in range(4)]
+        self.a, self.b, self.c, self.observer = clients
         self.pool = self.enterContext(ThreadPoolExecutor(max_workers=6))
         self.assertEqual(self.observer.info.server_version, 180007)
-        schema = psycopg.sql.Identifier(f"{self._testMethodName}_{self.observer.info.backend_pid}")
-        self.observer.execute(psycopg.sql.SQL("CREATE SCHEMA {}").format(schema))
-
-        def configure(conn):
-            conn.execute(psycopg.sql.SQL("SET search_path TO {}").format(schema))
-            conn.execute("SET statement_timeout='10s'")
-            return conn
-
-        self.session = lambda: configure(connect())
-        for conn in (self.a, self.b, self.c, self.observer):
-            configure(conn)
-        self.observer.execute("CREATE TABLE accounts (id int PRIMARY KEY, v int NOT NULL)")
-        self.observer.execute("INSERT INTO accounts VALUES (1,10), (2,20)")
+        self.accounts(self.observer, clients, f"{self._testMethodName}_{self.observer.info.backend_pid}",
+                      timeout=True)
 
     def waiting(self, conn, sql, blocker, *, snapshot=False):
-        future = self.pool.submit(result, conn, sql)
-        self.edge(conn, blocker, future, snapshot=snapshot)
-        return future
+        return self.edge(conn, blocker, self.pool.submit(result, conn, sql), snapshot=snapshot)
 
     def edge(self, conn, blocker, future, *, snapshot=False):
-        query = ("SELECT pg_safe_snapshot_blocking_pids(%s::int)" if snapshot
-                 else "SELECT pg_blocking_pids(%s::int)")
-        pid, expected = conn.info.backend_pid, blocker.info.backend_pid
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
-            if future.done():
-                self.fail(f"{pid} finished before release by {expected}: {future.result()}")
-            blockers = self.observer.execute(query, (pid,)).fetchone()[0]
-            if expected in blockers:
-                return
-            time.sleep(0.005)
-        self.fail(f"Expected {pid} to wait on {expected}, last blockers {blockers}")
+        return wait_for_blocker(self.observer, conn, blocker, future, snapshot=snapshot)
 
     def finish(self, conn, command="COMMIT", expected=None):
-        self.assertEqual(result(conn, command), expected or command)
+        self.expect(conn, command, expected or command)
         self.assertEqual(conn.info.transaction_status, Tx.IDLE)
 
     def failed(self, conn):
         self.assertEqual(conn.info.transaction_status, Tx.INERROR)
-        self.assertEqual(result(conn, "SELECT 1"), "25P02")
+        self.expect(conn, "SELECT 1", "25P02")
         self.finish(conn, expected="ROLLBACK")
 
     def final(self, rows):
         for conn in (self.a, self.b, self.c):
             self.assertEqual(conn.info.transaction_status, Tx.IDLE)
-        self.assertEqual(result(self.observer, READ), rows)
+        self.expect(self.observer, READ, rows)
 
     def reader_queue(self):
         a, b, c = self.a, self.b, self.c
         a.execute("BEGIN")
-        self.assertEqual(result(a, READ), INITIAL)
+        self.expect(a, READ, INITIAL)
         b.execute("BEGIN")
         lock = self.waiting(b, EXCLUSIVE, a)
         reader = self.waiting(c, READ, b)
@@ -100,17 +66,17 @@ class Contention(unittest.TestCase):
         a.execute("CREATE TABLE u(v bigint); CREATE INDEX t_pkey ON u(v)")
         a.execute("BEGIN; CREATE TABLE t(x bigint)")
         creator = self.waiting(b, "CREATE TABLE t(k bigint PRIMARY KEY)", a)
-        self.assertEqual(result(c, "DROP INDEX t_pkey"), "DROP INDEX")
+        self.expect(c, "DROP INDEX t_pkey", "DROP INDEX")
         self.edge(b, a, creator)
         self.finish(a, "ROLLBACK")
         self.assertEqual(creator.result(), "CREATE TABLE")
-        self.assertEqual(result(self.observer, "SELECT conname FROM pg_constraint "
-                                "WHERE conrelid='t'::regclass AND contype='p'"), [("t_pkey",)])
+        self.expect(self.observer, "SELECT conname FROM pg_constraint "
+                                   "WHERE conrelid='t'::regclass AND contype='p'", [("t_pkey",)])
         b.execute("INSERT INTO t VALUES(1)")
         with self.assertRaises(psycopg.errors.UniqueViolation) as duplicate:
             b.execute("INSERT INTO t VALUES(1)")
         self.assertEqual(duplicate.exception.diag.constraint_name, "t_pkey")
-        self.assertEqual(result(self.observer, "SELECT * FROM t"), [(1,)])
+        self.expect(self.observer, "SELECT * FROM t", [(1,)])
         self.final(INITIAL)
 
     def test_select_during_drop_index(self):
@@ -133,15 +99,15 @@ class Contention(unittest.TestCase):
                 cursor = reader.result()
                 self.assertEqual(cursor.statusmessage, "SELECT 1")
                 self.assertEqual(cursor.fetchall(), [(1,)])
-                self.assertEqual(result(self.observer, "SELECT * FROM ix"), [(1,)])
+                self.expect(self.observer, "SELECT * FROM ix", [(1,)])
                 a.execute("DROP TABLE ix")
             else:
                 with self.assertRaises(psycopg.Error) as error:
                     reader.result()
                 self.assertEqual(error.exception.sqlstate, code)
                 self.assertEqual(error.exception.diag.statement_position, "15")
-                self.assertEqual(result(self.observer, "SELECT indrelid::regclass::text FROM pg_index "
-                                        "WHERE indexrelid=to_regclass('ix')"), [(owner,)] if owner else [])
+                self.expect(self.observer, "SELECT indrelid::regclass::text FROM pg_index "
+                                           "WHERE indexrelid=to_regclass('ix')", [(owner,)] if owner else [])
                 if owner:
                     a.execute("DROP INDEX ix")
             self.final(INITIAL)
@@ -164,24 +130,24 @@ class Contention(unittest.TestCase):
         drop = self.waiting(b, "DROP INDEX ix", a)
         waiting_on("t")
         c.execute("BEGIN")
-        self.assertEqual(result(c, "SELECT * FROM u"), [])
+        self.expect(c, "SELECT * FROM u", [])
         self.finish(a)
         self.edge(b, c, drop)
         waiting_on("u")
-        self.assertEqual(result(c, "SELECT * FROM t"), [])
+        self.expect(c, "SELECT * FROM t", [])
         self.finish(c)
         self.assertEqual(drop.result(), "DROP INDEX")
         reader = self.waiting(c, "SELECT * FROM u", b)
         self.finish(b)
         self.assertEqual(reader.result(), [])
-        self.assertEqual(result(self.observer, "SELECT to_regclass('ix')"), [(None,)])
+        self.expect(self.observer, "SELECT to_regclass('ix')", [(None,)])
         self.final(INITIAL)
 
     def test_queued_exclusive(self):
         lock, reader = self.reader_queue()
         self.finish(self.a)
         self.assertEqual(lock.result(), "LOCK TABLE")
-        self.assertEqual(result(self.b, UPDATE), [(10, 11)])
+        self.expect(self.b, UPDATE, [(10, 11)])
         self.edge(self.c, self.b, reader)
         self.finish(self.b)
         self.assertEqual(reader.result(), [(1, 11), (2, 20)])
@@ -223,7 +189,7 @@ class Contention(unittest.TestCase):
         self.edge(c, b, read)
         self.finish(a)
         self.assertEqual(write.result(timeout=5), "LOCK TABLE")
-        self.assertEqual(result(b, UPDATE), [(10, 11)])
+        self.expect(b, UPDATE, [(10, 11)])
         self.finish(b)
         self.assertEqual(read.result(timeout=5), [(1, 11), (2, 20)])
         self.finish(c)
@@ -252,7 +218,7 @@ class Contention(unittest.TestCase):
         a.execute("ROLLBACK TO s")
         self.assertEqual(reader.result(), INITIAL)
         c.execute("BEGIN")
-        self.assertEqual(result(c, EXCLUSIVE + " NOWAIT"), "55P03")
+        self.expect(c, EXCLUSIVE + " NOWAIT", "55P03")
         self.failed(c)
         self.finish(a)
         self.final(INITIAL)
@@ -267,9 +233,9 @@ class Contention(unittest.TestCase):
         a.execute("ROLLBACK TO s")
         self.assertEqual(writer.result(), [(10, 11)])
         probe = "SELECT v FROM accounts WHERE id=1 FOR UPDATE NOWAIT"
-        self.assertEqual(result(c, probe), "55P03")
+        self.expect(c, probe, "55P03")
         self.finish(a)
-        self.assertEqual(result(c, probe), [(11,)])
+        self.expect(c, probe, [(11,)])
         self.final([(1, 11), (2, 20)])
 
     def test_prior_row_lock(self):
@@ -277,9 +243,9 @@ class Contention(unittest.TestCase):
         a.execute("BEGIN")
         a.execute("SELECT * FROM accounts WHERE id=1 FOR UPDATE")
         a.execute("SAVEPOINT s")
-        self.assertEqual(result(a, UPDATE), [(10, 11)])
+        self.expect(a, UPDATE, [(10, 11)])
         a.execute("ROLLBACK TO s")
-        self.assertEqual(result(a, READ), INITIAL)
+        self.expect(a, READ, INITIAL)
         writer = self.waiting(b, UPDATE, a)
         self.finish(a)
         self.assertEqual(writer.result(), [(10, 11)])
@@ -291,20 +257,15 @@ class Contention(unittest.TestCase):
         xid = a.execute("SELECT pg_current_xact_id()::text").fetchone()[0]
         a.execute("SAVEPOINT s")
         a.execute("SAVEPOINT t")
-        self.assertEqual(result(a, UPDATE), [(10, 11)])
+        self.expect(a, UPDATE, [(10, 11)])
         a.execute("RELEASE t")
-        self.assertEqual(result(a, READ), [(1, 11), (2, 20)])
-        self.assertEqual(result(self.c, READ), INITIAL)
+        self.expect(a, READ, [(1, 11), (2, 20)])
+        self.expect(self.c, READ, INITIAL)
         writer = self.waiting(b, UPDATE, a)
         # RELEASE has already removed the inner XID lock. B waits on A's top XID.
-        lock = self.observer.execute(
-            "SELECT transactionid::text FROM pg_locks WHERE pid=%s AND NOT granted",
-            (b.info.backend_pid,),
-        )
-        self.assertEqual(lock.fetchall(), [(xid,)])
+        self.wait_xid(b, xid)
         a.execute("ROLLBACK TO s")
-        self.assertEqual(result(self.c, "SELECT v FROM accounts WHERE id=1 FOR UPDATE NOWAIT"),
-                         [(10,)])
+        self.expect(self.c, "SELECT v FROM accounts WHERE id=1 FOR UPDATE NOWAIT", [(10,)])
         self.edge(b, a, writer)
         self.finish(a)
         self.assertEqual(writer.result(), [(10, 11)])
@@ -320,7 +281,7 @@ class Contention(unittest.TestCase):
         self.a.execute("BEGIN")
         self.a.execute("SAVEPOINT outer_scope")
         self.a.execute("SAVEPOINT s")
-        self.assertEqual(result(self.a, UPDATE), [(10, 11)])
+        self.expect(self.a, UPDATE, [(10, 11)])
         self.a.execute("RELEASE s")
         self.b.execute("BEGIN")
 
@@ -418,12 +379,12 @@ class Contention(unittest.TestCase):
         a, b, c = self.a, self.b, self.c
         read = "SELECT v FROM accounts WHERE id=1 FOR "
         a.execute("BEGIN")
-        self.assertEqual(result(a, read + "KEY SHARE"), [(10,)])
+        self.expect(a, read + "KEY SHARE", [(10,)])
         b.execute("BEGIN")
         writer = self.waiting(b, read + "UPDATE", a)
         for suffix in (" NOWAIT", " SKIP LOCKED", ""):
             c.execute("BEGIN")
-            self.assertEqual(result(c, read + "SHARE" + suffix), [(10,)])
+            self.expect(c, read + "SHARE" + suffix, [(10,)])
             self.edge(b, a, writer)
             self.finish(c)
         # Even with a table upgrade ahead of a queued exclusive request,
@@ -433,7 +394,7 @@ class Contention(unittest.TestCase):
         c.execute("LOCK accounts IN ACCESS SHARE MODE")
         d.execute("BEGIN")
         exclusive = self.waiting(d, EXCLUSIVE, c)
-        self.assertEqual(result(c, read + "SHARE"), [(10,)])
+        self.expect(c, read + "SHARE", [(10,)])
         self.finish(c)
         self.finish(a)
         self.assertEqual(writer.result(), [(10,)])
@@ -447,12 +408,11 @@ class Contention(unittest.TestCase):
         share = "SELECT v FROM accounts WHERE id=1 FOR SHARE"
         first = "SELECT v FROM accounts WHERE id=1 FOR UPDATE"
         for cancel in (True, False):
-            for conn in (a, b, c):
-                conn.execute("BEGIN")
+            self.begin(a, b, c)
             for holder in (a, b):
-                self.assertEqual(result(holder, share), [(10,)])
+                self.expect(holder, share, [(10,)])
             other = "SELECT v FROM accounts WHERE id=2 FOR UPDATE"
-            self.assertEqual(result(c, other), [(20,)])
+            self.expect(c, other, [(20,)])
             second = self.waiting(b, other, c)
             third = self.waiting(c, first, a)
             self.assertEqual(self.observer.execute(
@@ -521,8 +481,7 @@ class Contention(unittest.TestCase):
                     continue
                 with self.subTest(first=ROW_MODES[i], second=ROW_MODES[j],
                                   waiter=ROW_MODES[k], reverse=reverse):
-                    for conn in (a, b, c):
-                        conn.execute("BEGIN")
+                    self.begin(a, b, c)
                     if reverse:
                         b.execute("SELECT v FROM accounts WHERE id=2 FOR UPDATE")
                     a.execute(ROW_LOCK + ROW_MODES[i])
@@ -547,8 +506,7 @@ class Contention(unittest.TestCase):
     def test_reversed_share_cycle(self):
         a, b, c = self.a, self.b, self.c
         self.observer.execute("INSERT INTO accounts VALUES (3,30)")
-        for conn in (a, b, c):
-            conn.execute("BEGIN")
+        self.begin(a, b, c)
         b.execute("SELECT v FROM accounts WHERE id=3 FOR UPDATE")
         for holder in (a, b):
             holder.execute(ROW_LOCK + "SHARE")
@@ -598,7 +556,7 @@ class Contention(unittest.TestCase):
                 self.wait_xid(b, top if j <= i else outer)
                 a.execute("ROLLBACK TO s")
                 if j <= i:
-                    self.assertEqual(result(c, ROW_LOCK + "UPDATE NOWAIT"), [(10,)])
+                    self.expect(c, ROW_LOCK + "UPDATE NOWAIT", [(10,)])
                     self.edge(b, a, waiter)
                     self.wait_xid(b, top)
                     self.finish(a)
@@ -613,7 +571,7 @@ class Contention(unittest.TestCase):
     def test_released_row_modes(self):
         a, b = self.a, self.b
         lock = "SELECT v FROM accounts WHERE id=1 FOR "
-        for holder, conflicts in zip(ROW_MODES, ROW_CONFLICTS):
+        for holder, conflicts in ROW_LOCK_MATRIX.items():
             for mode, conflict in zip(ROW_MODES, conflicts):
                 if conflict != "X":
                     continue
@@ -626,12 +584,10 @@ class Contention(unittest.TestCase):
                     a.execute("RELEASE t")
                     b.execute("BEGIN")
                     waiter = self.waiting(b, lock + mode, a)
-                    query = "SELECT transactionid::text FROM pg_locks WHERE pid=%s AND NOT granted"
-                    pid = (b.info.backend_pid,)
-                    self.assertEqual(self.observer.execute(query, pid).fetchall(), [(xid,)])
+                    self.wait_xid(b, xid)
                     a.execute("ROLLBACK TO s")
                     self.edge(b, a, waiter)
-                    self.assertEqual(self.observer.execute(query, pid).fetchall(), [(xid,)])
+                    self.wait_xid(b, xid)
                     self.finish(a)
                     self.assertEqual(waiter.result(timeout=5), [(10,)])
                     self.finish(b)
@@ -639,13 +595,12 @@ class Contention(unittest.TestCase):
 
     def test_row_holder_recheck(self):
         a, b, c = self.a, self.b, self.c
-        for conn in (a, b, c):
-            conn.execute("BEGIN")
+        self.begin(a, b, c)
         share = "SELECT v FROM accounts WHERE id=1 FOR SHARE"
-        self.assertEqual(result(a, share), [(10,)])
+        self.expect(a, share, [(10,)])
         b.execute("UPDATE accounts SET v=22 WHERE id=2")
         second = self.waiting(b, "SELECT v FROM accounts WHERE id=1 FOR UPDATE", a)
-        self.assertEqual(result(c, share), [(10,)])
+        self.expect(c, share, [(10,)])
         third = self.waiting(c, "UPDATE accounts SET v=24 WHERE id=2", b)
         self.edge(b, a, second)
         self.finish(a)
@@ -666,17 +621,16 @@ class Contention(unittest.TestCase):
     def test_tuple_wait_chain(self):
         a, b, c, d = self.a, self.b, self.c, self.session()
         lock = "SELECT v FROM accounts WHERE id=1 FOR UPDATE"
-        for conn in (a, b, c, d):
-            conn.execute("BEGIN")
+        self.begin(a, b, c, d)
         a.execute("SAVEPOINT outer_scope")
         a.execute("SAVEPOINT s")
-        self.assertEqual(result(a, lock), [(10,)])
+        self.expect(a, lock, [(10,)])
         a.execute("RELEASE s")
         c.execute("UPDATE accounts SET v=22 WHERE id=2")
         second = self.waiting(b, lock, a)
         third = self.waiting(c, lock, b)
         a.execute("ROLLBACK TO outer_scope")
-        self.assertEqual(result(d, lock + " NOWAIT"), [(10,)])
+        self.expect(d, lock + " NOWAIT", [(10,)])
         fourth = self.waiting(d, "UPDATE accounts SET v=24 WHERE id=2 RETURNING old.v,new.v", c)
         for waiter, blocker in ((d, c), (c, b), (b, a)):
             blockers = self.observer.execute("SELECT pg_blocking_pids(%s)",
@@ -696,9 +650,8 @@ class Contention(unittest.TestCase):
     def test_table_cycle_preserves_tuple_order(self):
         self.observer.execute("CREATE TABLE other_table (v int)")
         a, b, c, d, e = self.a, self.b, self.c, self.session(), self.session()
-        for conn in (a, b, c, d, e):
-            conn.execute("BEGIN")
-        self.assertEqual(result(a, UPDATE), [(10, 11)])
+        self.begin(a, b, c, d, e)
+        self.expect(a, UPDATE, [(10, 11)])
         c.execute("UPDATE accounts SET v=22 WHERE id=2")
         second = self.waiting(b, UPDATE, a)
         third = self.waiting(c, UPDATE, b)
@@ -725,8 +678,7 @@ class Contention(unittest.TestCase):
         self.observer.execute("CREATE TABLE other_table (v int)")
         a, b, c = self.a, self.b, self.c
         d, e, f = (self.session() for _ in range(3))
-        for conn in (a, b, c, d, e, f):
-            conn.execute("BEGIN")
+        self.begin(a, b, c, d, e, f)
         lock = "SELECT v FROM accounts WHERE id=1 FOR UPDATE"
         other = "SELECT v FROM accounts WHERE id=2 FOR UPDATE"
         a.execute(lock)
@@ -789,7 +741,7 @@ class Contention(unittest.TestCase):
         second = self.waiting(b, "UPDATE accounts SET v=v+2 WHERE id=1 RETURNING old.v,new.v", a)
         a.execute("ROLLBACK TO outer_scope")
         c.execute("BEGIN")
-        self.assertEqual(result(c, "SELECT v FROM accounts WHERE id=1 FOR UPDATE NOWAIT"), [(10,)])
+        self.expect(c, "SELECT v FROM accounts WHERE id=1 FOR UPDATE NOWAIT", [(10,)])
         third = self.waiting(c, "UPDATE accounts SET v=25 WHERE id=2 RETURNING old.v,new.v", b)
         self.finish(a)
         self.edge(b, c, second)
@@ -811,32 +763,31 @@ class Contention(unittest.TestCase):
         for conn, key in ((self.a, 1), (self.b, 2)):
             conn.execute("BEGIN ISOLATION LEVEL SERIALIZABLE")
             conn.execute("SAVEPOINT s")
-            self.assertEqual(result(conn, f"SELECT v FROM accounts WHERE id={key} FOR UPDATE"), [(key * 10,)])
+            self.expect(conn, f"SELECT v FROM accounts WHERE id={key} FOR UPDATE", [(key * 10,)])
             conn.execute("ROLLBACK TO s")
-        self.assertEqual(result(self.a, "UPDATE accounts SET v=21 WHERE id=2"), "UPDATE 1")
-        self.assertEqual(result(self.b, "UPDATE accounts SET v=11 WHERE id=1"), "UPDATE 1")
+        self.expect(self.a, "UPDATE accounts SET v=21 WHERE id=2", "UPDATE 1")
+        self.expect(self.b, "UPDATE accounts SET v=11 WHERE id=1", "UPDATE 1")
         self.finish(self.a)
         self.finish(self.b, expected="40001")
         self.final([(1, 10), (2, 21)])
 
     def test_replaced_candidate(self):
         self.a.execute("BEGIN")
-        self.assertEqual(result(self.a, "DELETE FROM accounts WHERE id=1"), "DELETE 1")
+        self.expect(self.a, "DELETE FROM accounts WHERE id=1", "DELETE 1")
         writer = self.waiting(self.b, UPDATE, self.a)
-        self.assertEqual(result(self.a, "INSERT INTO accounts VALUES (1,10)"), "INSERT 0 1")
+        self.expect(self.a, "INSERT INTO accounts VALUES (1,10)", "INSERT 0 1")
         self.finish(self.a)
         self.assertEqual(writer.result(), [])
         self.final(INITIAL)
 
     def increments(self, middle, before, *, released=False, rewind=False):
         a, b, c = self.a, self.b, self.c
-        a.execute("BEGIN")
-        b.execute("BEGIN")
+        self.begin(a, b)
         if rewind:
             a.execute("SAVEPOINT outer_scope")
         if released:
             a.execute("SAVEPOINT s")
-        self.assertEqual(result(a, UPDATE), [(10, 11)])
+        self.expect(a, UPDATE, [(10, 11)])
         if released:
             a.execute("RELEASE s")
         second = self.waiting(b, "UPDATE accounts SET v=v+2 WHERE id=1 RETURNING old.v,new.v", a)
@@ -845,7 +796,7 @@ class Contention(unittest.TestCase):
             a.execute("ROLLBACK TO outer_scope")
             self.edge(b, a, second)
             self.edge(c, b, third)
-            self.assertEqual(result(self.observer, "SELECT v FROM accounts WHERE id=1 FOR UPDATE NOWAIT"), [(10,)])
+            self.expect(self.observer, "SELECT v FROM accounts WHERE id=1 FOR UPDATE NOWAIT", [(10,)])
         self.finish(a)
         self.assertEqual(second.result(), [(10, 12)] if rewind else [(11, 13)])
         self.edge(c, b, third)
@@ -861,7 +812,7 @@ class Contention(unittest.TestCase):
 
     def test_locking_predicate(self):
         self.a.execute("BEGIN")
-        self.assertEqual(result(self.a, UPDATE), [(10, 11)])
+        self.expect(self.a, UPDATE, [(10, 11)])
         reader = self.waiting(self.b, "SELECT id FROM accounts WHERE v=10 FOR UPDATE", self.a)
         self.finish(self.a)
         self.assertEqual(reader.result(), [])
@@ -870,13 +821,13 @@ class Contention(unittest.TestCase):
     def test_conditional_upsert(self):
         a, b, c = self.a, self.b, self.c
         a.execute("BEGIN")
-        self.assertEqual(result(a, UPDATE), [(10, 11)])
+        self.expect(a, UPDATE, [(10, 11)])
         b.execute("BEGIN")
         upsert = self.waiting(b, "INSERT INTO accounts VALUES (1,90) ON CONFLICT (id) "
                              "DO UPDATE SET v=excluded.v WHERE accounts.v=10 RETURNING v", a)
         self.finish(a)
         self.assertEqual(upsert.result(), [])
-        self.assertEqual(result(c, "SELECT v FROM accounts WHERE id=1 FOR UPDATE NOWAIT"), "55P03")
+        self.expect(c, "SELECT v FROM accounts WHERE id=1 FOR UPDATE NOWAIT", "55P03")
         writer = self.waiting(c, UPDATE, b)
         self.finish(b)
         self.assertEqual(writer.result(), [(11, 12)])
@@ -885,9 +836,9 @@ class Contention(unittest.TestCase):
     def fixed_snapshot(self, resolution):
         a, b = self.a, self.b
         b.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
-        self.assertEqual(result(b, READ), INITIAL)
+        self.expect(b, READ, INITIAL)
         a.execute("BEGIN")
-        self.assertEqual(result(a, UPDATE), [(10, 11)])
+        self.expect(a, UPDATE, [(10, 11)])
         writer = self.waiting(b, "UPDATE accounts SET v=v+2 WHERE id=1 RETURNING old.v,new.v", a)
         self.finish(a, resolution)
         if resolution == "COMMIT":
@@ -909,8 +860,8 @@ class Contention(unittest.TestCase):
         a, b = self.a, self.b
         a.execute("CREATE TABLE child (pid int REFERENCES accounts)")
         a.execute("BEGIN")
-        self.assertEqual(result(a, "INSERT INTO child VALUES (1)"), "INSERT 0 1")
-        self.assertEqual(result(self.c, UPDATE), [(10, 11)])
+        self.expect(a, "INSERT INTO child VALUES (1)", "INSERT 0 1")
+        self.expect(self.c, UPDATE, [(10, 11)])
         b.execute("BEGIN")
         delete = self.waiting(b, "DELETE FROM accounts WHERE id=1 RETURNING id", a)
         self.finish(a, resolution)
@@ -918,12 +869,12 @@ class Contention(unittest.TestCase):
             self.assertEqual(delete.result(), "23503")
             self.failed(b)
             self.final([(1, 11), (2, 20)])
-            self.assertEqual(result(self.observer, "SELECT pid FROM child"), [(1,)])
+            self.expect(self.observer, "SELECT pid FROM child", [(1,)])
         else:
             self.assertEqual(delete.result(), [(1,)])
             self.finish(b)
             self.final([(2, 20)])
-            self.assertEqual(result(self.observer, "SELECT pid FROM child"), [])
+            self.expect(self.observer, "SELECT pid FROM child", [])
 
     def test_child_commit(self):
         self.immediate_reference("COMMIT")
@@ -935,22 +886,22 @@ class Contention(unittest.TestCase):
         a, b = self.a, self.b
         a.execute("CREATE TABLE child (pid int REFERENCES accounts DEFERRABLE INITIALLY DEFERRED)")
         a.execute("BEGIN")
-        self.assertEqual(result(a, "DELETE FROM accounts WHERE id=1"), "DELETE 1")
+        self.expect(a, "DELETE FROM accounts WHERE id=1", "DELETE 1")
         b.execute("BEGIN")
-        self.assertEqual(result(b, "UPDATE accounts SET v=99 WHERE id=2"), "UPDATE 1")
-        self.assertEqual(result(b, "INSERT INTO child VALUES (1)"), "INSERT 0 1")
+        self.expect(b, "UPDATE accounts SET v=99 WHERE id=2", "UPDATE 1")
+        self.expect(b, "INSERT INTO child VALUES (1)", "INSERT 0 1")
         commit = self.waiting(b, "COMMIT", a)
-        self.assertEqual(result(self.observer, READ), INITIAL)
-        self.assertEqual(result(self.observer, "SELECT pid FROM child"), [])
+        self.expect(self.observer, READ, INITIAL)
+        self.expect(self.observer, "SELECT pid FROM child", [])
         self.finish(a, resolution)
         if resolution == "COMMIT":
             self.assertEqual(commit.result(), "23503")
             self.final([(2, 20)])
-            self.assertEqual(result(self.observer, "SELECT pid FROM child"), [])
+            self.expect(self.observer, "SELECT pid FROM child", [])
         else:
             self.assertEqual(commit.result(), "COMMIT")
             self.final([(1, 10), (2, 99)])
-            self.assertEqual(result(self.observer, "SELECT pid FROM child"), [(1,)])
+            self.expect(self.observer, "SELECT pid FROM child", [(1,)])
 
     def test_deferred_parent_commit(self):
         self.deferred_reference("COMMIT")
@@ -964,9 +915,9 @@ class Contention(unittest.TestCase):
         sessions = [self.a, self.b]
         for conn in sessions:
             conn.execute(begin)
-            self.assertEqual(result(conn, read), [])
+            self.expect(conn, read, [])
         for key, conn in enumerate(sessions, 3):
-            self.assertEqual(result(conn, f"INSERT INTO accounts VALUES ({key},1)"), "INSERT 0 1")
+            self.expect(conn, f"INSERT INTO accounts VALUES ({key},1)", "INSERT 0 1")
         outcomes = [result(conn, "COMMIT") for conn in sessions]
         if level == "REPEATABLE READ":
             self.assertEqual(outcomes, ["COMMIT", "COMMIT"])
@@ -977,7 +928,7 @@ class Contention(unittest.TestCase):
             retry = sessions[outcomes.index("40001")]
             self.assertEqual(retry.info.transaction_status, Tx.IDLE)
             retry.execute(begin)
-            self.assertEqual(result(retry, read), [(winner,)])
+            self.expect(retry, read, [(winner,)])
             self.finish(retry)
             self.final(INITIAL + [(winner, 1)])
 
@@ -990,21 +941,21 @@ class Contention(unittest.TestCase):
     def test_safe_snapshot(self):
         a, b = self.a, self.b
         a.execute("BEGIN ISOLATION LEVEL SERIALIZABLE")
-        self.assertEqual(result(a, UPDATE), [(10, 11)])
+        self.expect(a, UPDATE, [(10, 11)])
         b.execute("BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY DEFERRABLE")
         reader = self.waiting(b, READ, a, snapshot=True)
         self.finish(a)
         self.assertEqual(reader.result(), INITIAL)
-        self.assertEqual(result(b, READ), INITIAL)
+        self.expect(b, READ, INITIAL)
         self.finish(b)
         self.final([(1, 11), (2, 20)])
 
     def test_cancel_releases_earlier_writes(self):
         a, b, c = self.a, self.b, self.c
         a.execute("BEGIN")
-        self.assertEqual(result(a, UPDATE), [(10, 11)])
+        self.expect(a, UPDATE, [(10, 11)])
         b.execute("BEGIN")
-        self.assertEqual(result(b, "UPDATE accounts SET v=99 WHERE id=2"), "UPDATE 1")
+        self.expect(b, "UPDATE accounts SET v=99 WHERE id=2", "UPDATE 1")
         middle = self.waiting(b, UPDATE, a)
         last = self.waiting(c, "UPDATE accounts SET v=v+2 WHERE id=2 RETURNING old.v,new.v", b)
         b.cancel_safe(timeout=3)
@@ -1019,7 +970,7 @@ class Contention(unittest.TestCase):
         self.observer.execute("INSERT INTO accounts VALUES (3,30)")
         for key, conn in enumerate(sessions, 1):
             conn.execute("BEGIN")
-            self.assertEqual(result(conn, f"UPDATE accounts SET v=v+1 WHERE id={key}"), "UPDATE 1")
+            self.expect(conn, f"UPDATE accounts SET v=v+1 WHERE id={key}", "UPDATE 1")
         pending = {
             self.waiting(self.a, "UPDATE accounts SET v=v+2 WHERE id=2", self.b): 0,
             self.waiting(self.b, "UPDATE accounts SET v=v+2 WHERE id=3", self.c): 1,

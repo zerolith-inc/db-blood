@@ -12,7 +12,6 @@ from copy import deepcopy
 import fcntl
 from functools import partial
 from hashlib import sha256
-import http.client
 from importlib.metadata import version
 import json
 import os
@@ -37,8 +36,8 @@ sys.path.insert(0, str(HERE))
 from client_history import History, brief, incomplete
 from harness.checksum import crc32c
 from harness.local import postgres_reference
-from harness.process import compare
-from harness.sql import local_dsn, psql
+from harness.process import admin_api, compare, rclone_s3, zerolith_cli
+from harness.sql import expect_raises, local_dsn, psql
 
 EVIDENCE = Path("target/evidence")
 REPORT = EVIDENCE / "phase1-acceptance.json"
@@ -132,14 +131,6 @@ def verdict(required, workflows):
     return {name: status for name, status in unmet.items() if status != "passed"}
 
 
-def rejected(check, *args):
-    try:
-        check(*args)
-    except AssertionError:
-        return True
-    return False
-
-
 def challenge(history, schedule, needs=()):
     """Damage one observation at a time in an accepted history."""
     positions, recovered = audit(history, schedule, needs)
@@ -148,7 +139,7 @@ def challenge(history, schedule, needs=()):
     def fault(name, change):
         damaged = deepcopy(history)
         change(damaged["events"])
-        require(rejected(audit, damaged, schedule, needs), "accepted fault", name)
+        expect_raises(AssertionError, audit, damaged, schedule, needs)
         faults[name] = "rejected"
 
     def last(events, kind, **fields):
@@ -168,7 +159,7 @@ def challenge(history, schedule, needs=()):
     return positions, recovered, faults
 
 
-def challenge_verdict(required, workflows):
+def challenge_verdict(required):
     """Every required workflow must change the verdict when it is skipped, failed or absent."""
     accepted = {name: dict(status="passed") for name in required}
     require(not verdict(required, accepted), "rejected complete run")
@@ -195,29 +186,25 @@ def self_test():
     ]
     history = dict(schedules=["s"], events=events)
     _, _, faults = challenge(history, "s", ("external", "restore", "recovered"))
-    late = deepcopy(history)
+    late, leaked = deepcopy(history), deepcopy(history)
     late["events"][-1]["rows"].append(["3", "unarchived"])
-    require(rejected(audit, late, "s"), "accepted a commit after the restored cut")
-    leaked = deepcopy(history)
     leaked["events"][-1]["rows"][1][1] = "child"
-    require(rejected(audit, leaked, "s"), "accepted a child write on the parent")
-    require(rejected(audit, dict(schedules=["s", "skipped"], events=events), "s"), "accepted an empty schedule")
-    require(rejected(audit, history, "s", ("replicated",)), "accepted a missing position source")
     # A single position cannot fail a monotonicity or restore check by accident.
     sample = dict(schedules=["s"], events=[call, dict(events[4], position=0)])
     audit(sample, "s", ("external",))
-    require(rejected(audit, sample, "other"), "accepted another job's schedule")
-    require(rejected(audit, dict(sample, events=sample["events"] + [dict(call, schedule="other")]), "s"),
-            "accepted an event from another job")
-    mislabeled = dict(sample, events=sample["events"] + [dict(events[4], source="recovered")])
-    require(rejected(audit, mislabeled, "s", ("external", "recovered")), "accepted a position as recovered rows")
     invalid = [dict(position=-1), dict(position=False), dict(position=1.0), dict(source=" ")]
-    for fields in invalid:
-        damaged = dict(sample, events=[call, dict(events[4], **fields)])
-        require(rejected(audit, damaged, "s"), "accepted invalid position", fields)
+    controls = [
+        (late, "s"), (leaked, "s"), (dict(history, schedules=["s", "skipped"]), "s"),
+        (history, "s", ("replicated",)), (sample, "other"),
+        (dict(sample, events=sample["events"] + [dict(call, schedule="other")]), "s"),
+        (dict(sample, events=sample["events"] + [dict(events[4], source="recovered")]), "s", ("external", "recovered")),
+        *((dict(sample, events=[call, dict(events[4], **fields)]), "s") for fields in invalid),
+    ]
+    for args in controls:
+        expect_raises(AssertionError, audit, *args)
     required = [*required_workflows("full")]
-    challenge_verdict(required, {})
-    print(f"Acceptance controls: {len(faults) + 7 + len(invalid)} damaged histories and {4 * len(required) + 1} unmet verdicts rejected.")
+    challenge_verdict(required)
+    print(f"Acceptance controls: {len(faults) + len(controls)} damaged histories and {4 * len(required) + 1} unmet verdicts rejected.")
 
 
 # The remaining functions run in one workflow's own process.
@@ -539,35 +526,18 @@ class Link:
 def lead(stack, root, member, epoch, peer, address, remote):
     """Create at epoch 1 or recover the selected member with one voter."""
     port = local["free_port"]()
-    command = [BINARY, "leader", "create" if epoch == 1 else "recover", root / str(member), DATABASE, str(member),
-               str(epoch), str(peer), f"{HOST}:{address}", "--port", str(port), "--profile", "ha_s3",
-               *single["endpoint"](remote)]
+    command = ha["tcp"]["leader_command"](BINARY, root, member, epoch, peer, address, port, create=epoch == 1)
+    command.extend(["--profile", "ha_s3", *single["endpoint"](remote)])
     with HISTORY.call("leader", member=member, epoch=epoch, peer=peer):
         proc = stack.enter_context(subprocess.Popen(command, env=local["server_env"]()))
         stack.callback(ha["stop"], proc)
         dsn = local_dsn(HOST, port)
-        deadline = time.monotonic() + 20
-        while proc.poll() is None and time.monotonic() < deadline:
-            try:
-                return proc, stack.enter_context(HISTORY.connect(dsn, autocommit=True))
-            except ha["psycopg"].OperationalError:
-                time.sleep(0.02)
-        raise AssertionError(("leader startup", member, epoch, proc.poll()))
+        conn = single["wait_connection"](proc, dsn, ("leader startup", member, epoch), timeout=20, interval=.02)
+        return proc, stack.enter_context(conn)
 
 
 def fenced(dsn, sessions):
-    """Without a majority, admitted sessions lose their next statement and new logins are refused."""
-    for conn, sql in zip(sessions, ("SELECT id FROM items ORDER BY id", "INSERT INTO items VALUES (99,'lost')"), strict=True):
-        try:
-            conn.execute(sql)
-        except ha["psycopg"].Error as error:
-            compare("fenced", (error.sqlstate, conn.closed), ("57P03", True))
-        else:
-            raise AssertionError(("statement without a majority", sql))
-    port = ha["psycopg"].conninfo.conninfo_to_dict(dsn)["port"]
-    with HISTORY.call("login", port=port) as event:
-        event["refused"] = ha["tcp"]["refused_login"](port).decode()
-    compare("fenced login", event["refused"], "57P03")
+    ha["fenced_sessions"](dsn, sessions, ("SELECT id FROM items ORDER BY id", "INSERT INTO items VALUES (99,'lost')"))
 
 
 def ha_position(selector, port, position):
@@ -677,7 +647,6 @@ def ha_partition(root, stack, port):
         check(conn, "after restore")
 
 
-
 def reuse(name):
     """Run one existing profile schedule with its own assertions and history."""
     module, function = name.split(".")
@@ -691,26 +660,17 @@ def reuse(name):
     return run
 
 
+def recorded(kind, request, **fields):
+    with HISTORY.call(kind, **fields) as event:
+        return request(observe=lambda status, raw: event.update(status=status, reply=brief(raw)))
+
+
 def cli(*args):
-    with HISTORY.call("cli", args=list(args)) as event:
-        run = subprocess.run([BINARY, *args, "--json"], capture_output=True, text=True, timeout=15)
-        event.update(status=run.returncode, reply=brief(run.stdout))
-        compare(("cli", args, run.stderr), run.returncode, 0)
-    return json.loads(run.stdout)
+    return recorded("cli", partial(zerolith_cli, *args, executable=BINARY, timeout=15), args=list(args))
 
 
 def api(path):
-    with HISTORY.call("http", path=path) as event, socket.socket(socket.AF_UNIX) as sock:
-        sock.settimeout(10)
-        sock.connect(os.environ["ZEROLITH_ADMIN_SOCKET"])
-        conn = http.client.HTTPConnection("localhost")
-        conn.sock = sock
-        conn.request("GET", path)
-        reply = conn.getresponse()
-        body = reply.read()
-        event.update(status=reply.status, reply=brief(body))
-        compare(("GET", path), reply.status, 200)
-    return json.loads(body)
+    return recorded("http", partial(admin_api, "GET", path, 200, timeout=10), path=path)
 
 
 def operator_socket(root):
@@ -928,7 +888,7 @@ def job(name, binary, probe):
             local["configure"](root)
             if name.startswith(("single_s3/", "ha_s3/")) and name != "single_s3/fork_in_flight":
                 (root / "store/zdb").mkdir(parents=True)
-                port, _ = stack.enter_context(s3["server"](root, writable=True))
+                port, _ = stack.enter_context(rclone_s3(root, writable=True))
             if needs is None:
                 HISTORY.schedule = name
                 function(root, stack, port)
@@ -1011,7 +971,7 @@ def main(args):
     (EVIDENCE / "phase1").mkdir(parents=True, exist_ok=True)
     REPORT.unlink(missing_ok=True)
     required = [*required_workflows(args.mode)]
-    challenge_verdict(required, {})
+    challenge_verdict(required)
     digests = {path: sha256(Path(path).read_bytes()).hexdigest() for path in (args.zerolith, args.branchcheck)}
     dirty = git(["git", "status", "--porcelain"]).splitlines()
     report = dict(

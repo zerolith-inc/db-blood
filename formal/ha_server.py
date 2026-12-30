@@ -19,8 +19,8 @@ import time
 
 import psycopg
 
-from harness.process import compare
-from harness.sql import local_dsn
+from harness.process import compare, rclone_s3, wait_until
+from harness.sql import expect_raises, expect_sqlstate, local_dsn
 
 HERE = Path(__file__).resolve().parent
 tcp = runpy.run_path(str(HERE / "quorum_tcp.py"))
@@ -43,6 +43,17 @@ def untouched(directory):
             (directory.stat().st_mtime_ns, list(directory.iterdir())), (0, []))
 
 
+def fenced_sessions(dsn, sessions, statements):
+    """After losing the majority, reject both admitted sessions and new logins."""
+    for conn, sql in zip(sessions, statements, strict=True):
+        expect_sqlstate(conn, sql, "57P03")
+        compare("fenced session closed", conn.closed, True)
+    port = psycopg.conninfo.conninfo_to_dict(dsn)["port"]
+    with HISTORY.call("login", port=port) as event:
+        event["refused"] = tcp["refused_login"](port).decode()
+    compare("login without a majority", event["refused"], "57P03")
+
+
 def run(root, port, stack, *, slow=False):
     local["configure"](root)
     dirs = [root / str(n) for n in range(1, 4)]
@@ -62,10 +73,8 @@ def run(root, port, stack, *, slow=False):
         if not refuse:
             local["configure"](root)
         sql_port = local["free_port"]()
-        command = [binary, "leader", "create" if epoch == 1 else "recover",
-                   dirs[member-1] / str(member), database, str(member), str(epoch),
-                   "3", f"127.0.0.1:{address}", "--port", str(sql_port),
-                   "--profile", "ha_s3", *single["endpoint"](remote)]
+        command = tcp["leader_command"](binary, dirs[member - 1], member, epoch, 3, address, sql_port, create=epoch == 1)
+        command.extend(["--profile", "ha_s3", *single["endpoint"](remote)])
         if refuse:
             result = subprocess.run(command, capture_output=True, env=local["server_env"](), timeout=10)
             compare("leader cannot restart alone", (result.returncode, result.stderr),
@@ -107,12 +116,16 @@ def run(root, port, stack, *, slow=False):
             env = local["server_env"]() | {"ZEROLITH_ADMIN_SOCKET": str(root / f"admin-{member}.sock")}
             proc = stack.enter_context(subprocess.Popen(command, env=env, stderr=stderr))
             stack.callback(stop, proc)
-            deadline = time.monotonic() + 15
+            started = time.monotonic()
             arrivals = Barrier(3, timeout=3)
 
             def connect(stale):
                 waiting = recovered is not None
-                while proc.poll() is None and time.monotonic() < deadline:
+
+                def attempt():
+                    nonlocal waiting
+                    if proc.poll() is not None:
+                        raise AssertionError(("ha_s3 SQL startup", proc.returncode))
                     try:
                         conn = HISTORY.connect(dsn, autocommit=True, connect_timeout=2,
                                                **({"password": previous} if stale else {}))
@@ -121,18 +134,19 @@ def run(root, port, stack, *, slow=False):
                             if waiting:
                                 arrivals.wait()
                                 waiting = False
-                            time.sleep(0.01)
-                            continue
+                            return False
                         if stale and not waiting and "authentication failed" in str(err):
-                            return
+                            return True
                         raise
                     with conn:
                         if waiting or stale:
                             raise AssertionError("premature or stale admission")
                         single["sql_rows"](conn, recovered)
                         single["insert"](conn, recovered + 1)
-                        return
-                raise AssertionError(("ha_s3 SQL startup", proc.poll()))
+                        return True
+
+                wait_until(attempt, timeout=15 - (time.monotonic() - started),
+                           failure=lambda: ("ha_s3 SQL startup", proc.poll()))
 
             if recovered is None:
                 connect(True)
@@ -155,19 +169,7 @@ def run(root, port, stack, *, slow=False):
             single["sql_rows"](conn, count)
 
     def fenced(dsn, sessions):
-        # A session admitted with a majority loses it on the next statement.
-        for conn, sql in zip(sessions, (tcp["SELECT"], "INSERT INTO items VALUES (9,'lost')"), strict=True):
-            try:
-                conn.execute(sql)
-            except psycopg.Error as error:
-                compare("no majority", (error.sqlstate, conn.closed), ("57P03", True))
-            else:
-                raise AssertionError(("statement without a majority", sql))
-        # Logins and management read names and grants from the same history.
-        login = psycopg.conninfo.conninfo_to_dict(dsn)["port"]
-        with HISTORY.call("login", port=login) as event:
-            event["refused"] = tcp["refused_login"](login).decode()
-        compare("login without a majority", event["refused"], "57P03")
+        fenced_sessions(dsn, sessions, (tcp["SELECT"], "INSERT INTO items VALUES (9,'lost')"))
         os.environ["ZEROLITH_ADMIN_SOCKET"] = str(root / "admin-1.sock")
         request = dict(request_id="fenced", name="lost", source_branch_id=0)
         compare("management read without a majority", api("GET", "/v1/context", 503),
@@ -387,24 +389,26 @@ def attempt(stack, root, member, epoch, address, remote, *, create=False, bucket
 
 def start_leader(stack, root, member, epoch, address, remote, create, bucket, profile, popen):
     sql_port = local["free_port"]()
-    args = [*single["endpoint"](remote)[:-1], bucket] if profile else []
-    command = [binary, "leader", "create" if create else "recover", root / str(member), database, str(member),
-               str(epoch), "3", f"127.0.0.1:{address}", "--port", str(sql_port),
-               *(["--profile", "ha_s3", *args] if profile else [])]
+    command = tcp["leader_command"](binary, root, member, epoch, 3, address, sql_port, create=create)
+    if profile:
+        command.extend(["--profile", "ha_s3", *single["endpoint"](remote)[:-1], bucket])
     errors = root / f"leader-{sql_port}.log"
     with errors.open("wb") as out:
         proc = stack.enter_context(subprocess.Popen(command, env=local["server_env"](), stderr=out, **popen))
     stack.callback(stop, proc)
     dsn = local_dsn(local["HOST"], sql_port)
-    deadline = time.monotonic() + 15
-    while proc.poll() is None and time.monotonic() < deadline:
+
+    def ready():
+        if proc.poll() is not None:
+            compare("definite leader refusal", proc.returncode, 1)
+            return proc, None, errors.read_bytes()
         try:
             psycopg.connect(dsn).close()
             return proc, dsn, b""
         except psycopg.OperationalError:
-            time.sleep(0.02)
-    compare("definite leader refusal", proc.returncode, 1)
-    return proc, None, errors.read_bytes()
+            return None
+
+    return wait_until(ready, timeout=15, interval=.02, failure="leader neither admitted SQL nor exited")
 
 
 def files(root):
@@ -637,8 +641,7 @@ class Grants:
 
     def __init__(self, root):
         self.root, self.base, self.recorded = root, f"/v1/databases/{database}", {}
-        (root / "state").mkdir(mode=0o700)
-        os.environ.update(ZEROLITH_ADMIN_SOCKET=str(root / "operator.sock"), ZEROLITH_STATE_DIR=str(root / "state"))
+        single["workspace"]["operator_state"](root)
 
     def record(self, *args):
         receipt = cli(*args)
@@ -660,12 +663,8 @@ class Grants:
                                autocommit=True)
 
     def refused(self, dsn, user, name):
-        try:
-            self.connect(dsn, user, name).close()
-        except psycopg.OperationalError as error:
-            compare("SQL refusal", "authentication failed" in str(error), True)
-        else:
-            raise AssertionError(("admitted", name))
+        error = expect_raises(psycopg.OperationalError, lambda: self.connect(dsn, user, name).close())
+        compare("SQL refusal", "authentication failed" in str(error), True)
 
     def admitted(self, dsn, user, branch, rows):
         with self.connect(dsn, user, f"branch:{branch}") as conn:
@@ -697,8 +696,8 @@ class Grants:
         compare("tracked transaction", cli("transaction", "show", tracked["key"]), tracked["outcome"])
         for user in users:
             compare("restricted outcome", api("GET", self.base + "/requests/extend", 200, token=user["token"]), extended)
-        cli("review", "create", "safe", "--into", "main", error="conflict")
-        cli("review", "create", "main", "--into", "safe", error="conflict")
+        for source, target in (("safe", "main"), ("main", "safe")):
+            cli("review", "create", source, "--into", target, error="conflict")
 
 
 def committed_state(root, port, stack):
@@ -713,13 +712,18 @@ def committed_state(root, port, stack):
     def operate(role, directory):
         return Operator(stack, directory, "operate-local" if role == "local" else "operate", role, port, f"127.0.0.1:{address}")
 
+    def verify_access(dsn):
+        for user, branch in users:
+            access.admitted(dsn, user, branch, trace.rows[branch])
+        access.outcomes(tracked, extended, (dev, spare))
+
     first = operate("1", root / "1")
     compare("seed", json.loads(first("sql", "CREATE TABLE items(id bigint PRIMARY KEY, label text);"
             "CREATE INDEX items_label ON items(label); INSERT INTO items VALUES (1,'a'),(2,'b'),(3,'a'),(4,NULL)")),
             ["CREATE TABLE", "CREATE INDEX", "INSERT 0 4"])
     trace.rows[0] = {1: "a", 2: "b", 3: "a", 4: None}
-    trial = trace.decide(first, 201, "POST", "/branches", request_id="fork", name="trial", source_branch_id=0)["id"]
-    keep = trace.decide(first, 201, "POST", "/branches", request_id="keep", name="keep", source_branch_id=0)["id"]
+    trial, keep = (trace.decide(first, 201, "POST", "/branches", request_id=key, name=name, source_branch_id=0)["id"]
+                   for key, name in (("fork", "trial"), ("keep", "keep")))
     trace.decide(first, 409, "POST", "/branches", request_id="taken", name="trial", source_branch_id=0)
     trace.decide(first, 200, "PATCH", f"/branches/{trial}", request_id="guard", protected=True)
     trace.decide(first, 409, "DELETE", f"/branches/{trial}", request_id="guarded-drop")
@@ -767,18 +771,14 @@ def committed_state(root, port, stack):
         trace.guarded |= {change: ("change", False), safe: ("safe", False)}
         compare("replicated WAL retained", cli("status", "--retention")["recovery"]["wal_bytes"] > 0, True)
         users = ((dev, keep), (spare, keep), (temp, trial))
-        for user, branch in users:
-            access.admitted(dsn, user, branch, trace.rows[branch])
-        access.outcomes(tracked, extended, (dev, spare))
+        verify_access(dsn)
         # Everything above is acknowledged by members 1 and 3 but not archived.
         stop(leader)
     compare("nothing archived", (root / f"store/zdb/database-v2/{database}/selected-v2").exists(), False)
     stop(two)
     leader, dsn, _ = attempt(stack, root, 2, 3, address, port)
     trace.verify_sql(dsn)
-    for user, branch in users:
-        access.admitted(dsn, user, branch, trace.rows[branch])
-    access.outcomes(tracked, extended, (dev, spare))
+    verify_access(dsn)
     spent = cli("budget", "show", "dev")["spent"]
     compare("restricted work charged once", spent["rows"], 1)
     access.record("access", "revoke", "--credential", str(spare["id"]))
@@ -841,7 +841,7 @@ def scenario(name, check):
     with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
         root = Path(tmp)
         (root / "store/zdb").mkdir(parents=True)
-        port, _ = stack.enter_context(s3["server"](root, writable=True))
+        port, _ = stack.enter_context(rclone_s3(root, writable=True))
         # A socket path in a removed directory would stop the next leader.
         for name in ("ZEROLITH_ADMIN_SOCKET", "ZEROLITH_STATE_DIR"):
             stack.callback(os.environ.pop, name, None)
@@ -850,8 +850,6 @@ def scenario(name, check):
 
 if __name__ == "__main__":
     with HISTORY.saved("ha-server"):
-        scenario("failover", run)
-        scenario("slow upload", partial(run, slow=True))
-        scenario("live fork", live_fork)
-        scenario("initialization", initialization)
-        scenario("committed state", committed_state)
+        for name, exercise in (("failover", run), ("slow upload", partial(run, slow=True)), ("live fork", live_fork),
+                               ("initialization", initialization), ("committed state", committed_state)):
+            scenario(name, exercise)
