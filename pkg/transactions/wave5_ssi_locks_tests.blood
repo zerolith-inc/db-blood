@@ -67,14 +67,12 @@ test "wave5 hot row keeps FIFO through a mixed advisory and table cycle" {
 }
 
 @tag("native")
-test "wave5 session locks survive unrelated commits and savepoint rollback" {
+test "wave5 session locks idle settlement temporary merge cached login and soft edge reversal" {
     provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
         let e = open_tx_store()?
         defer Engine.close(move e)
         let owner = e.begin(0, .ReadCommitted, false)?
-        for k in 0..512u64 {
-            assert e.advisory_lock(owner, owner, .{ key: k.to_i64(), session: true, wait: false })?
-        }
+        for k in 0..512u64 { assert e.advisory_lock(owner, owner, .{ key: k.to_i64(), session: true, wait: false })? }
         e.savepoint(owner, "s")?
         assert e.advisory_lock(owner, owner, .{ key: 7, session: false, wait: true })?
         e.rollback_to(owner, "s")?
@@ -84,18 +82,78 @@ test "wave5 session locks survive unrelated commits and savepoint rollback" {
             assert e.commit_tx(tx, 1)? == .ReadOnly
         }
         let other = e.begin(0, .ReadCommitted, false)?
-        assert !e.advisory_lock(other, other, .{ key: 7, session: false, wait: false })?
-        assert e.advisory_lock(other, other, .{ key: 7, session: false, wait: false, two_keys: true })?
-        assert e.advisory_unlock(owner, .Some(.{ key: 7, shared: false, two_keys: false }))
-        assert e.advisory_lock(other, other, .{ key: 7, session: false, wait: false })?
-        assert e.advisory_unlock(owner, .None)
-        assert !e.advisory_unlock(owner, .None)
+        assert !e.advisory_lock(other, other, .{ key: 7, session: false, wait: false })? &&
+            e.advisory_lock(other, other, .{ key: 7, session: false, wait: false, two_keys: true })? &&
+            e.advisory_unlock(owner, .Some(.{ key: 7, shared: false, two_keys: false })) &&
+            e.advisory_lock(other, other, .{ key: 7, session: false, wait: false })? &&
+            e.advisory_unlock(owner, .None) && !e.advisory_unlock(owner, .None)
         e.abort(other)?
+
+        for i in 0..400 { let _ = e.set_work_budget("user$i", .{})? }
+        let held = e.hold_time("user399", 0, 0)?
+        let done = e.hold_time("user123", 0, 0)?
+        e.finish_time("user123", done.held, 3)?
+        e.settle_idle()?
+        assert e.elapsed("user123") == 3 && e.granted("user123") == 0 && e.granted("user399") == held.held
+        e.finish_time("user399", held.held, 5)?
+        e.settle_idle()?
+        assert e.elapsed("user399") == 5 && e.granted("user399") == 0
+
+        let admin = branches.Actor { principal: "admin" }
+        let grant = request_ok(mut e, 1, admin, "grant", .Grant(.{ principal: "worker", role: "writer", target: .Branch(0), rights: branches.CONNECT | branches.READ }))?
+        let cred = request_ok(mut e, 1, admin, "issue", .Issue(.{ grant_id: grant.version, ttl: 100, run: .None, verifier: "v1" }))?
+        let _ = e.activity_cut(1)?
+        assert e.credential_until(1, cred.version)? == .Some(101) && e.credential_until(101, cred.version)?.is_none() &&
+            e.login(1, cred.version)? is .Some(login) && login.actor.principal == "worker"
+        let _ = request_ok(mut e, 2, admin, "revoke", .RevokeCredential(cred.version))?
+        assert e.activity_cut(2)? == 3 && e.credential_until(2, cred.version)?.is_none() && e.login(2, cred.version)?.is_none() &&
+            e.cached_activity(0, 16)? == e.activity(2, 0, 16)? && e.cached_activity(2, 16)?.len() == 1
+
+        let tx_tmp = e.begin(0, .ReadCommitted, false)?
+        e.start(tx_tmp, 3)?
+        e.use_temporary(tx_tmp, true)?
+        for k in 1..33u64 { e.create_serial(tx_tmp, [k.to_u8()])?; assert e.next_serial(tx_tmp, 1, [100], [k.to_u8()], 0)? == .Some(1) }
+        e.end_statement(tx_tmp)?
+        e.savepoint(tx_tmp, "a")?
+        e.start(tx_tmp, 3)?
+        e.use_temporary(tx_tmp, true)?
+        for k in 1..33u64 { assert e.next_serial(tx_tmp, 1, [100], [k.to_u8()], 1)? == .Some(2) && e.next_serial(tx_tmp, 1, [100], [k.to_u8()], 2)? == .Some(3) }
+        e.create_serial(tx_tmp, [33])?
+        assert e.next_serial(tx_tmp, 1, [100], [33], 0)? == .Some(1)
+        e.end_statement(tx_tmp)?
+        e.rollback_to(tx_tmp, "a")?
+        e.start(tx_tmp, 3)?
+        e.use_temporary(tx_tmp, true)?
+        assert e.get(tx_tmp, [33])?.is_none()
+        for k in 1..33u64 { assert e.get(tx_tmp, [k.to_u8()])? == .Some(counter_bytes(3)) }
+        e.abort(tx_tmp)?
     }
+
+    let view = PrivateView {}
+    for k in [2u8, 4, 6, 8] { put_temporary(mut view.base, [k], [k]) }
+    for k in [1u8, 2, 3, 7, 9] { push_edit(mut view.edits, .{ key: [k], value: .Some([0]) }) }
+    push_edit(mut view.edits, .{ key: [4], value: .None })
+    view.visible = view.edits.entries.len()
+    push_edit(mut view.edits, .{ key: [3], value: .None })
+    assert temporary_scan(view, [2], .Some([8])) == [.{ key: [2], value: .Some([0]) }, .{ key: [3], value: .Some([0]) }, .{ key: [6], value: .Some([6]) }, .{ key: [7], value: .Some([0]) }]
+    assert temporary_scan(view, [8], .None).len() == 2
+
+    let m = locks.Manager.new()
+    assert m.acquire(1, 0, [1], .TableAccessShare, .Wait) is .Granted && m.acquire(2, 0, [1], .TableAccessExclusive, .Wait) is .Waiting
+    for owner in 3..133u64 {
+        if owner == 68 { assert m.acquire(owner, 0, [2], .TableAccessExclusive, .Wait) is .Granted }
+        assert m.acquire(owner, 0, [1], .TableAccessShare, .Wait) is .Waiting
+    }
+    assert m.acquire(1, 0, [2], .TableAccessExclusive, .Wait) is .Waiting
+    for owner in 3..133u64 { assert m.blocked(owner) == (owner != 68) }
+    assert m.acquire(68, 0, [1], .TableAccessShare, .Wait) is .Granted
+    m.finish(68)
+    m.finish(1)
+    assert !m.blocked(2) && m.blocked(132)
 }
 
 @tag("native")
-test "wave5 long snapshot keeps point and unbounded empty range witnesses" {
+test "wave5 long snapshot witnesses pruning and nonserial overwrite under merged spans" {
     provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
         let e = open_tx_store()?
         defer Engine.close(move e)
@@ -109,98 +167,13 @@ test "wave5 long snapshot keeps point and unbounded empty range witnesses" {
             assert e.get(writer, [254])?.is_none()
             put(mut e, writer, key, key)?
             e.end_statement(writer)?
-            assert e.commit_tx(writer, 1)? == .Published(k + 1)
-            assert e.get(reader, [key])?.is_none()
+            assert e.commit_tx(writer, 1)? == .Published(k + 1) && e.get(reader, [key])?.is_none()
         }
-        assert e.scan(reader, [100], .None)?.is_empty()
-        assert e.scan(reader, [0], .None)?.is_empty()
+        assert e.scan(reader, [100], .None)?.is_empty() && e.scan(reader, [0], .None)?.is_empty()
         assert read_spans_len(e.active[index(e, reader)?].reads) == 1
         assert try { put(mut e, reader, 254, 42)?; false } catch { Error.Serialization => true, _ => ? }
-        assert e.serialization_dependency(reader)
-        assert e.commit_tx(reader, 1)? == .RolledBack
-        assert e.serial.is_empty()
+        assert e.serialization_dependency(reader) && e.commit_tx(reader, 1)? == .RolledBack && e.serial.is_empty()
     }
-}
-
-@tag("native")
-test "wave5 idle settlement skips unused accounts and retains held time" {
-    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
-        let e = open_tx_store()?
-        defer Engine.close(move e)
-        for i in 0..400 { let _ = e.set_work_budget("user$i", .{})? }
-        let held = e.hold_time("user399", 0, 0)?
-        let done = e.hold_time("user123", 0, 0)?
-        e.finish_time("user123", done.held, 3)?
-        e.settle_idle()?
-        assert e.elapsed("user123") == 3 && e.granted("user123") == 0
-        assert e.granted("user399") == held.held
-        e.finish_time("user399", held.held, 5)?
-        e.settle_idle()?
-        assert e.elapsed("user399") == 5 && e.granted("user399") == 0
-    }
-}
-
-@tag("native")
-test "wave5 temporary merge respects the visible prefix, tombstones and upper bound" {
-    let view = PrivateView {}
-    for k in [2u8, 4, 6, 8] { put_temporary(mut view.base, [k], [k]) }
-    for k in [1u8, 2, 3, 7, 9] { push_edit(mut view.edits, .{ key: [k], value: .Some([0]) }) }
-    push_edit(mut view.edits, .{ key: [4], value: .None })
-    view.visible = view.edits.entries.len()
-    push_edit(mut view.edits, .{ key: [3], value: .None })
-    assert temporary_scan(view, [2], .Some([8])) == [
-        .{ key: [2], value: .Some([0]) }, .{ key: [3], value: .Some([0]) },
-        .{ key: [6], value: .Some([6]) }, .{ key: [7], value: .Some([0]) },
-    ]
-    assert temporary_scan(view, [8], .None).len() == 2
-}
-
-@tag("native")
-test "wave5 cached login and activity match admission through revocation" {
-    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
-        let e = open_tx_store()?
-        defer Engine.close(move e)
-        let admin = branches.Actor { principal: "admin" }
-        let grant = request_ok(mut e, 1, admin, "grant", .Grant(.{
-            principal: "worker", role: "writer", target: .Branch(0), rights: branches.CONNECT | branches.READ,
-        }))?
-        let cred = request_ok(mut e, 1, admin, "issue", .Issue(.{
-            grant_id: grant.version, ttl: 100, run: .None, verifier: "v1",
-        }))?
-        let _ = e.activity_cut(1)?
-        assert e.credential_until(1, cred.version)? == .Some(101)
-        assert e.login(1, cred.version)? is .Some(login) && login.actor.principal == "worker"
-        assert e.credential_until(101, cred.version)?.is_none()
-        let _ = request_ok(mut e, 2, admin, "revoke", .RevokeCredential(cred.version))?
-        assert e.activity_cut(2)? == 3
-        assert e.credential_until(2, cred.version)?.is_none() && e.login(2, cred.version)?.is_none()
-        assert e.cached_activity(0, 16)? == e.activity(2, 0, 16)?
-        assert e.cached_activity(2, 16)?.len() == 1
-    }
-}
-
-@tag("native")
-test "wave5 soft edge reversal picks the latest eligible waiter across bitmap words" {
-    let m = locks.Manager.new()
-    assert m.acquire(1, 0, [1], .TableAccessShare, .Wait) is .Granted
-    assert m.acquire(2, 0, [1], .TableAccessExclusive, .Wait) is .Waiting
-    for owner in 3..133u64 {
-        if owner == 68 { assert m.acquire(owner, 0, [2], .TableAccessExclusive, .Wait) is .Granted }
-        assert m.acquire(owner, 0, [1], .TableAccessShare, .Wait) is .Waiting
-    }
-    assert m.acquire(1, 0, [2], .TableAccessExclusive, .Wait) is .Waiting
-    for owner in 3..133u64 {
-        assert m.blocked(owner) == (owner != 68)
-    }
-    assert m.acquire(68, 0, [1], .TableAccessShare, .Wait) is .Granted
-    m.finish(68)
-    m.finish(1)
-    assert !m.blocked(2)
-    assert m.blocked(132)
-}
-
-@tag("native")
-test "wave5 pruning a repeated key keeps later witnesses for the next reader" {
     provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
         let e = open_tx_store()?
         defer Engine.close(move e)
@@ -217,35 +190,25 @@ test "wave5 pruning a repeated key keeps later witnesses for the next reader" {
             if k == 16 { e.start(late, 1)? }
         }
         e.abort(early)?
-        assert e.get(late, [1])? == .Some([16])
-        assert e.active[index(e, late)?].ssi.first_out == 17
+        assert e.get(late, [1])? == .Some([16]) && e.active[index(e, late)?].ssi.first_out == 17
         assert try { put(mut e, late, 9, 1)?; false } catch { Error.Serialization => true, _ => ? }
         e.abort(late)?
         assert e.serial.is_empty()
-    }
-}
 
-@tag("native")
-test "wave5 excluded serial commit cannot hide a nonserial overwrite under a merged span" {
-    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
-        let e = open_tx_store()?
-        defer Engine.close(move e)
-        let reader = e.begin(0, .Serializable, false)?
-        e.start(reader, 1)?
-        assert e.get(reader, [2])?.is_none()
-        assert e.scan(reader, [3], .None)?.is_empty()
-        assert e.scan(reader, [1], .Some([3]))?.is_empty()
-        put(mut e, reader, 0, 7)?
-        e.end_statement(reader)?
+        let r2 = e.begin(0, .Serializable, false)?
+        e.start(r2, 2)?
+        assert e.get(r2, [202])?.is_none() && e.scan(r2, [203], .None)?.is_empty() && e.scan(r2, [201], .Some([203]))?.is_empty()
+        put(mut e, r2, 200, 7)?
+        e.end_statement(r2)?
         for level in [Isolation.ReadCommitted, Isolation.Serializable] {
             let tx = e.begin(0, level, false)?
-            e.start(tx, 1)?
-            put(mut e, tx, 2, 8)?
+            e.start(tx, 2)?
+            put(mut e, tx, 202, 8)?
             e.end_statement(tx)?
-            assert e.commit_tx(tx, 1)? is .Published(_)
+            assert e.commit_tx(tx, 2)? is .Published(_)
         }
-        assert try { let _ = e.commit_tx(reader, 1)?; false } catch { Error.Serialization => true, _ => ? }
-        assert e.db.latest(0, [0])?.is_none()
+        assert try { let _ = e.commit_tx(r2, 2)?; false } catch { Error.Serialization => true, _ => ? }
+        assert e.db.latest(0, [200])?.is_none()
     }
 }
 
@@ -269,41 +232,8 @@ test "wave5 grouped edits publish final offsets and preserve a canceled counter 
             if n == 0 { e.abort(tx)? }
             else { assert e.finish_queued_commits(1, [tx])? == [.Ok(.Published(3))] }
         }
-        assert e.db.latest(0, [99])? == .Some(counter_bytes(2))
-        assert e.db.latest(0, [1])? == .Some([31])
+        assert e.db.latest(0, [99])? == .Some(counter_bytes(2)) && e.db.latest(0, [1])? == .Some([31])
         assert e.highs.is_empty() && e.queued_highs.is_empty() && e.counter_prefix[0].is_empty()
-    }
-}
-
-@tag("native")
-test "wave5 temporary serial rollback keeps each prior creation and its latest live advance" {
-    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
-        let e = open_tx_store()?
-        defer Engine.close(move e)
-        let tx = e.begin(0, .ReadCommitted, false)?
-        e.start(tx, 1)?
-        e.use_temporary(tx, true)?
-        for k in 1..33u64 {
-            e.create_serial(tx, [k.to_u8()])?
-            assert e.next_serial(tx, 1, [100], [k.to_u8()], 0)? == .Some(1)
-        }
-        e.end_statement(tx)?
-        e.savepoint(tx, "a")?
-        e.start(tx, 1)?
-        e.use_temporary(tx, true)?
-        for k in 1..33u64 {
-            assert e.next_serial(tx, 1, [100], [k.to_u8()], 1)? == .Some(2)
-            assert e.next_serial(tx, 1, [100], [k.to_u8()], 2)? == .Some(3)
-        }
-        e.create_serial(tx, [33])?
-        assert e.next_serial(tx, 1, [100], [33], 0)? == .Some(1)
-        e.end_statement(tx)?
-        e.rollback_to(tx, "a")?
-        e.start(tx, 1)?
-        e.use_temporary(tx, true)?
-        assert e.get(tx, [33])?.is_none()
-        for k in 1..33u64 { assert e.get(tx, [k.to_u8()])? == .Some(counter_bytes(3)) }
-        e.abort(tx)?
     }
 }
 
