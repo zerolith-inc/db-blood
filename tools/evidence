@@ -1361,31 +1361,27 @@ def strip_namespace(qualified_name, namespace):
     return qualified_name.split(".", 1)[1] if "." in qualified_name else qualified_name
 
 
-def _skip_blood_string(src, i, delim):
+_DELIM_PAIRS = {"(": ")", "[": "]", "{": "}"}
+_DELIM_CLOSERS = frozenset(_DELIM_PAIRS.values())
+
+
+def _skip_blood_string(src, i, delim, *, interpolate=True):
     n = len(src)
     while i < n:
         if src.startswith(delim, i):
             return i + len(delim)
+        if delim == '"' and src[i] in "\r\n":
+            raise ValueError("unclosed Blood string literal")
         if src[i] == "\\":
             if i + 1 >= n:
                 raise ValueError("unclosed Blood string escape")
             i += 2
             continue
-        if src.startswith("${", i):
+        if interpolate and src.startswith("$$", i):
             i += 2
-            depth = 1
-            while i < n and depth > 0:
-                jumped = _skip_blood_token(src, i)
-                if jumped is not None:
-                    i = jumped
-                    continue
-                if src[i] == "{":
-                    depth += 1
-                elif src[i] == "}":
-                    depth -= 1
-                i += 1
-            if depth != 0:
-                raise ValueError("unclosed Blood string interpolation")
+            continue
+        if interpolate and src.startswith("${", i):
+            i = _scan_balanced_group(src, i + 1, "{", "}")
             continue
         i += 1
     raise ValueError("unclosed Blood string literal")
@@ -1399,7 +1395,7 @@ def _skip_blood_token(src, i):
         nl = src.find("\n", i + 2)
         return n if nl < 0 else nl
     raw_at = i + 1 if src.startswith("br", i) else (i if src[i] == "r" else -1)
-    if raw_at >= 0 and (i == 0 or not (src[i - 1].isalnum() or src[i - 1] == "_")):
+    if raw_at >= 0 and (i == 0 or not (src[i - 1].isalnum() or src[i - 1] in "_#")):
         j = raw_at + 1
         while j < n and src[j] == "#":
             j += 1
@@ -1409,16 +1405,45 @@ def _skip_blood_token(src, i):
             if end < 0:
                 raise ValueError("unclosed Blood raw string")
             return end + len(closing)
-    str_at = i + 1 if src.startswith('b"', i) else i
-    if src.startswith('"""', str_at) and (str_at == i or i == 0 or not (src[i - 1].isalnum() or src[i - 1] == "_")):
-        return _skip_blood_string(src, str_at + 3, '"""')
-    if src[str_at] == '"' and (str_at == i or i == 0 or not (src[i - 1].isalnum() or src[i - 1] == "_")):
-        return _skip_blood_string(src, str_at + 1, '"')
+    if src.startswith('b"', i) and (i == 0 or not (src[i - 1].isalnum() or src[i - 1] in "_#")):
+        if src.startswith('b"""', i):
+            raise ValueError("block byte strings are invalid in Blood")
+        return _skip_blood_string(src, i + 2, '"', interpolate=False)
+    if src.startswith('"""', i):
+        return _skip_blood_string(src, i + 3, '"""', interpolate=True)
+    if src[i] == '"':
+        return _skip_blood_string(src, i + 1, '"', interpolate=True)
     if src[i] == "'":
+        if i > 0 and src[i - 1] == "b" and (i == 1 or not (src[i - 2].isalnum() or src[i - 2] in "_#")):
+            raise ValueError("byte char literals do not exist in Blood")
         j = i + 1
-        if j >= n:
+        if j >= n or src[j] in ("'", "\r", "\n"):
             raise ValueError("unclosed Blood char literal")
-        j += 2 if src[j] == "\\" else 1
+        if src[j] == "\\":
+            j += 1
+            if j >= n:
+                raise ValueError("unclosed Blood char literal")
+            if src[j] == "u":
+                if j + 1 >= n or src[j + 1] != "{":
+                    raise ValueError("malformed Blood unicode char escape")
+                end_u = src.find("}", j + 2)
+                digits = src[j + 2:end_u] if end_u >= 0 else ""
+                if not re.fullmatch(r"[0-9A-Fa-f]{1,6}", digits):
+                    raise ValueError("malformed Blood unicode char escape")
+                code = int(digits, 16)
+                if code > 0x10FFFF or 0xD800 <= code <= 0xDFFF:
+                    raise ValueError("out-of-range Blood unicode char escape")
+                j = end_u + 1
+            elif src[j] == "x":
+                if j + 3 > n or not re.fullmatch(r"[0-9A-Fa-f]{2}", src[j + 1:j + 3]):
+                    raise ValueError("malformed Blood hex char escape")
+                j += 3
+            elif src[j] in ("n", "r", "t", "0", "\\", "'", '"'):
+                j += 1
+            else:
+                raise ValueError("invalid Blood char escape")
+        else:
+            j += 1
         if j >= n or src[j] != "'":
             raise ValueError("unclosed Blood char literal")
         return j + 1
@@ -1451,56 +1476,89 @@ def _strip_blood_comments(src):
             nl = src.find("\n", i + 2)
             i = n if nl < 0 else nl
             continue
+        jumped = _skip_blood_token(src, i)
+        if jumped is not None:
+            out.append(src[i:jumped])
+            i = jumped
+            continue
         out.append(src[i])
         i += 1
     return "".join(out).strip()
 
 
+def _parse_blood_namespace(src, i):
+    n = len(src)
+    i = _skip_blood_ws(src, i)
+    if not src.startswith("namespace", i) or (i + 9 < n and (src[i + 9].isalnum() or src[i + 9] == "_")):
+        return "", i
+    j = _skip_blood_ws(src, i + 9)
+    m = re.match(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*", src[j:])
+    if not m:
+        raise ValueError("malformed Blood namespace header")
+    j += m.end()
+    while j < n and src[j] in " \t":
+        j += 1
+    if j < n and src[j] == ";":
+        j += 1
+    elif j < n and not (src[j] in "\r\n" or src.startswith("//", j)):
+        raise ValueError("unexpected tokens after Blood namespace header")
+    return m.group(0), j
+
+
 def extract_blood_namespace(decl_text):
-    i = _skip_blood_ws(decl_text, 0)
-    n = len(decl_text)
-    if not decl_text.startswith("namespace", i) or (i + 9 < n and (decl_text[i + 9].isalnum() or decl_text[i + 9] == "_")):
-        return ""
-    i = _skip_blood_ws(decl_text, i + 9)
-    m = re.match(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*", decl_text[i:])
-    return m.group(0) if m else ""
+    ns, _ = _parse_blood_namespace(decl_text, 0)
+    return ns
 
 
-def _split_top_level_commas(segment):
+def _scan_balanced_group(src, open_idx, open_ch, close_ch):
+    n = len(src)
+    if open_idx >= n or src[open_idx] != open_ch or _DELIM_PAIRS.get(open_ch) != close_ch:
+        raise ValueError(f"expected {open_ch!r} in Blood declaration")
+    stack = [close_ch]
+    i = open_idx + 1
+    while i < n and stack:
+        jumped = _skip_blood_token(src, i)
+        if jumped is not None:
+            i = jumped
+            continue
+        ch = src[i]
+        if ch in _DELIM_PAIRS:
+            stack.append(_DELIM_PAIRS[ch])
+        elif ch in _DELIM_CLOSERS:
+            if ch != stack[-1]:
+                raise ValueError("mismatched delimiter in Blood declaration")
+            stack.pop()
+        i += 1
+    if stack:
+        raise ValueError(f"unclosed {open_ch!r} in Blood declaration")
+    return i
+
+
+def _split_top_level_commas(segment, *, track_angles=True):
     parts = []
     cursor = 0
     i = 0
     n = len(segment)
-    paren = bracket = angle = brace = 0
+    pairs = dict(_DELIM_PAIRS, **({"<": ">"} if track_angles else {}))
+    closers = frozenset(pairs.values())
+    stack = []
     while i < n:
         jumped = _skip_blood_token(segment, i)
         if jumped is not None:
             i = jumped
             continue
         ch = segment[i]
-        if ch == "(":
-            paren += 1
-        elif ch == ")":
-            paren -= 1
-        elif ch == "[":
-            bracket += 1
-        elif ch == "]":
-            bracket -= 1
-        elif ch == "<":
-            angle += 1
-        elif ch == ">":
-            angle -= 1
-        elif ch == "{":
-            brace += 1
-        elif ch == "}":
-            brace -= 1
-        elif ch == "," and paren == 0 and bracket == 0 and angle == 0 and brace == 0:
+        if ch in pairs:
+            stack.append(pairs[ch])
+        elif ch in closers:
+            if not stack or ch != stack[-1]:
+                raise ValueError("unbalanced delimiters in Blood declaration")
+            stack.pop()
+        elif ch == "," and not stack:
             parts.append((_strip_blood_comments(segment[cursor:i]), True))
             cursor = i + 1
-        if paren < 0 or bracket < 0 or angle < 0 or brace < 0:
-            raise ValueError("unbalanced delimiters in Blood declaration")
         i += 1
-    if paren != 0 or bracket != 0 or angle != 0 or brace != 0:
+    if stack:
         raise ValueError("unclosed delimiters in Blood declaration")
     parts.append((_strip_blood_comments(segment[cursor:n]), False))
     return parts
@@ -1511,13 +1569,40 @@ def _valid_blood_type(expr):
     if not ty:
         return False
     if ty.startswith("[") and ty.endswith("]"):
-        inner = ty[1:-1].strip()
-        if ";" in inner:
-            elem, length = inner.rsplit(";", 1)
-            return bool(re.fullmatch(r"\d+(?:u64)?", length.strip())) and _valid_blood_type(elem)
+        try:
+            if _scan_balanced_group(ty, 0, "[", "]") != len(ty):
+                return False
+        except ValueError:
+            return False
+        inner = ty[1:-1]
+        semi = None
+        depth = 0
+        k = 0
+        while k < len(inner):
+            jumped = _skip_blood_token(inner, k)
+            if jumped is not None:
+                k = jumped
+                continue
+            if inner[k] in "([<{":
+                depth += 1
+            elif inner[k] in ")]>}":
+                depth -= 1
+                if depth < 0:
+                    return False
+            elif inner[k] == ";" and depth == 0:
+                if semi is not None:
+                    return False
+                semi = k
+            k += 1
+        if depth != 0:
+            return False
+        if semi is not None:
+            return bool(re.fullmatch(r"\d+(?:u64)?", inner[semi + 1:].strip())) and _valid_blood_type(inner[:semi])
         return _valid_blood_type(inner)
     if ty.startswith("(") and ty.endswith(")"):
         try:
+            if _scan_balanced_group(ty, 0, "(", ")") != len(ty):
+                return False
             items = _split_top_level_commas(ty[1:-1])
         except ValueError:
             return False
@@ -1545,25 +1630,36 @@ def _valid_blood_type(expr):
     return bool(non_empty) and all(_valid_blood_type(arg) for arg in non_empty)
 
 
-def _scan_balanced_group(src, open_idx, open_ch, close_ch):
-    n = len(src)
-    if open_idx >= n or src[open_idx] != open_ch:
-        raise ValueError(f"expected {open_ch!r} in Blood declaration")
-    depth = 1
-    i = open_idx + 1
-    while i < n and depth > 0:
-        jumped = _skip_blood_token(src, i)
+def _valid_blood_attr_value(expr):
+    val = _strip_blood_comments(expr)
+    if not val:
+        return False
+    jumped = _skip_blood_token(val, 0)
+    if jumped is not None:
+        return jumped == len(val)
+    if re.fullmatch(r"-?(?:0x[0-9A-Fa-f_]+|0b[01_]+|0o[0-7_]+|\d[\d_]*(?:\.\d[\d_]*)?)(?:[iu](?:8|16|32|64)|f(?:32|64))?", val):
+        return True
+    return bool(re.fullmatch(r"\.?(?:r#)?[A-Za-z_][A-Za-z0-9_]*(?:\.(?:r#)?[A-Za-z_][A-Za-z0-9_]*)*", val))
+
+
+def _valid_blood_attr_args(segment):
+    items = _split_top_level_commas(segment, track_angles=False)
+    if any(not text and had_comma for text, had_comma in items):
+        return False
+    non_empty = [text for text, _ in items if text]
+    if not non_empty:
+        return False
+    for item in non_empty:
+        jumped = _skip_blood_token(item, 0)
         if jumped is not None:
-            i = jumped
+            if jumped != len(item):
+                return False
             continue
-        if src[i] == open_ch:
-            depth += 1
-        elif src[i] == close_ch:
-            depth -= 1
-        i += 1
-    if depth != 0:
-        raise ValueError(f"unclosed {open_ch!r} in Blood declaration")
-    return i
+        m_named = re.match(r"^(?:r#)?[A-Za-z_][A-Za-z0-9_]*\s*:\s*(.+)$", item, re.S)
+        target = m_named.group(1) if m_named else item
+        if not _valid_blood_attr_value(target):
+            return False
+    return True
 
 
 def declared_test_cases(decl_text):
@@ -1571,34 +1667,27 @@ def declared_test_cases(decl_text):
     if not body.endswith("}"):
         raise ValueError("Blood test declaration must end with '}'")
     n = len(body)
-    i = _skip_blood_ws(body, 0)
-    if body.startswith("namespace", i) and (i + 9 == n or not (body[i + 9].isalnum() or body[i + 9] == "_")):
-        i = _skip_blood_ws(body, i + 9)
-        m = re.match(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*", body[i:])
-        if not m:
-            raise ValueError("malformed Blood namespace header")
-        i += m.end()
-        while i < n and body[i] in " \t":
-            i += 1
-        if i < n and body[i] == ";":
-            i += 1
+    _, i = _parse_blood_namespace(body, 0)
     while True:
         i = _skip_blood_ws(body, i)
         if i >= n or body[i] != "@":
             break
         i += 1
-        m = re.match(r"[A-Za-z_][A-Za-z0-9_.]*", body[i:])
+        m = re.match(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*", body[i:])
         if not m:
             raise ValueError("malformed Blood test attribute")
         i += m.end()
         while i < n and body[i] in " \t":
             i += 1
         if i < n and body[i] == "(":
-            i = _scan_balanced_group(body, i, "(", ")")
+            end_attr = _scan_balanced_group(body, i, "(", ")")
+            if not _valid_blood_attr_args(body[i + 1:end_attr - 1]):
+                raise ValueError("malformed Blood test attribute arguments")
+            i = end_attr
     if not body.startswith("test", i) or (i + 4 < n and (body[i + 4].isalnum() or body[i + 4] == "_")):
         raise ValueError("expected Blood test declaration")
     i = _skip_blood_ws(body, i + 4)
-    if i >= n or body[i] not in ('"', "r"):
+    if i >= n or not (body[i] == '"' or re.match(r"^r#*\"", body[i:])):
         raise ValueError("missing Blood test label")
     end_label = _skip_blood_token(body, i)
     if end_label is None:
@@ -1896,6 +1985,7 @@ def self_test():
     assert declared_test_cases("namespace pkg\n@tag(\"native\")\ntest \"empty parens\" () { assert true }") == 1
     assert declared_test_cases("namespace pkg\ntest r#\"raw \"name\"\"# needs { std.sys.Fs } { assert true }") == 1
     assert declared_test_cases("namespace pkg\ntest \"\"\"triple\"\"\" fails { std.Malformed } { assert true }") == 1
+    assert declared_test_cases("namespace pkg\n@tag(\"http://example\")\n@timeout(ms: 500)\ntest \"unicode char\" { let w: u32 = '\\u{e9}'; let b = b\"${not_interp}\"; let s = \"$$${w}\"; assert w == 0xe9 }") == 1
     assert declared_test_cases("namespace zerolith;\n@tag(\"bytes\")\ntest \"seeded\" (seed: u64) { assert seed >= 0 }") == 8
     assert declared_test_cases("namespace zerolith\n@tag(\"generated\")\ntest \"taped\" (mut seed: u64, mut t: std.Tape,) { assert true }") == 8
     assert choice_test_cases({"name": "pkg.a", "first": 0, "cases": 0, "refusal": ""},
@@ -1906,14 +1996,22 @@ def self_test():
                              "namespace pkg;\ntest \"s\" (seed: u64) { assert true }", is_listing=False) == 8
     for bad_decl in (
         "namespace pkg;\nfn helper() {}",
+        "namespace pkg extra\ntest \"a\" { assert true }",
+        "namespace pkg;\n@tag(\"ok\"])\ntest \"x\" (seed: u64) { assert true }",
+        "namespace pkg;\n@tag()\ntest \"x\" { assert true }",
+        "namespace pkg;\n@tag(,)\ntest \"x\" { assert true }",
+        "namespace pkg;\n@tag(!)\ntest \"x\" { assert true }",
+        "namespace pkg;\n@tag.\ntest \"x\" { assert true }",
         "namespace pkg;\ntest \"bad param\" (x: bool) { assert true }",
         "namespace pkg;\ntest \"untyped\" (seed) { assert true }",
         "namespace pkg;\ntest \"empty comma\" (,) { assert true }",
         "namespace pkg;\ntest \"missing comma\" (, seed: u64) { assert true }",
         "namespace pkg;\ntest \"bad extra type\" (seed: u64, t: !) { assert true }",
+        "namespace pkg;\ntest \"bad nested angle\" (seed: u64, t: Vec<[u8>) { assert true }",
         "namespace pkg;\ntest \"bad needs\" needs { ! } { assert true }",
         "namespace pkg;\ntest \"empty fails\" fails {} { assert true }",
         "namespace pkg;\ntest \"missing clause braces\" needs foo { assert true }",
+        "namespace pkg;\ntest \"bad unicode char\" { let w: u32 = '\\u{d800}'; assert w == 0 }",
         "namespace pkg;\ntest \"trailing garbage\" { assert true } extra {}",
         "namespace pkg;\n/* block */\ntest \"a\" { assert true }",
     ):
