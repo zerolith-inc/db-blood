@@ -74,7 +74,6 @@ def full_plan():
         "groups": list(ALL_GROUPS),
         "has_checks": True,
         "run_rust": True,
-        "run_evidence_in_verify": False,
     }
 
 
@@ -107,7 +106,6 @@ def plan(event_name, changed_files):
         "groups": ordered,
         "has_checks": bool(ordered),
         "run_rust": run_rust,
-        "run_evidence_in_verify": "engine-blood" not in selected,
     }
 
 
@@ -154,7 +152,6 @@ def main(argv=None):
             fh.write(f"groups_csv={','.join(result['groups'])}\n")
             fh.write(f"has_checks={'true' if result['has_checks'] else 'false'}\n")
             fh.write(f"run_rust={'true' if result['run_rust'] else 'false'}\n")
-            fh.write(f"run_evidence_in_verify={'true' if result['run_evidence_in_verify'] else 'false'}\n")
     print(json.dumps(result, indent=2))
     return 0
 
