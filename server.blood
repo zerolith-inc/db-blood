@@ -354,10 +354,6 @@ priv fn dispatch(mut c: Client, mut e: transactions.Engine, in_batch: bool = fal
     send_reply(mut c, reply)?
 }
 
-priv fn is_sync_frame(view: [u8]) -> bool {
-    view.len() >= 5 && view[0] == 'S' && std.bytes.load_u32_be(view, 1) == 4
-}
-
 priv fn ascii_prefix_ignore_case(bytes: [u8], word: str) -> bool {
     let target = std.bytes.of_str(word)
     if bytes.len() < target.len() { return false }
@@ -421,6 +417,7 @@ priv fn apply_deferred_reply(mut c: Client, move outcome: executor.DeferredReply
         .Query(reply) => send_reply(mut c, reply)?,
         .Sync(synced) => {
             if !synced.waiting && synced.results.is_empty() {
+                c.query = .Idle
                 c.cycle.append_sync(mut c.output, mut c.login, synced.state, synced.application_name, synced.interval_style, synced.date_style, synced.time_zone)?
                 return
             }
@@ -686,7 +683,7 @@ priv fn service_frame(mut c: Client, mut e: transactions.Engine, in_batch: bool 
 // Buffer one read per ready socket before awarding the single SQL slot.
 // An incomplete frame stays readable. A complete one must survive a FIN
 // even if a different branch wins this turn.
-priv fn prepare(mut c: Client, e: transactions.Engine, turn: u64) -> bool needs { std.sys.Net, tls.OpenSsl } {
+priv fn prepare(mut c: Client, turn: u64) -> bool needs { std.sys.Net, tls.OpenSsl } {
     if c.notified && !(c.watch is .Paused) {
         c.notified = false
         let writing = c.watch is .Write
@@ -707,8 +704,7 @@ priv fn prepare(mut c: Client, e: transactions.Engine, turn: u64) -> bool needs 
             if skipped != 0 { c.input.consume(skipped) }
         }
         let view = c.input.view_of()
-        if c.query is .Waiting || pgwire.buffered_query_size(view).is_some() ||
-            (is_sync_frame(view) && c.session.has_sync_commit(e)) {
+        if c.query is .Waiting || pgwire.buffered_query_size(view).is_some() {
             c.queued = turn
         } else if c.input.len() != 0 {
             // Partial frames, Terminate and protocol errors need no SQL
@@ -1088,14 +1084,23 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
             // Give the post-Sync intake a fresh queue even if the first
             // intake was full. Never process a second round of frames.
             if prepared { break }
+            let sync_commits: Vec<PendingClientCommit> = []
+            let sync_now = wall_seconds()
             let index = 0u64
             while index < active.len() {
                 let i = active[index]
                 if !deferred && clients[i].query is .Complete { clients[i].query = .Idle }
                 let done = !(clients[i].query is .Waiting) && clients[i].output.len() == 0
                 refresh_meter(mut clients[i], mut engine, done)?
-                if prepare(mut clients[i], engine, turn) {
-                    if service_frame(mut clients[i], mut engine)? { prepared = true }
+                if prepare(mut clients[i], turn) {
+                    if service_frame(mut clients[i], mut engine, !replicated)? {
+                        prepared = true
+                        if !replicated && clients[i].session.deferred_commit_item() is .Some((at_now, item)) {
+                            if sync_commits.is_empty() { sync_now = at_now }
+                            else if at_now > sync_now { sync_now = at_now }
+                            sync_commits.push(.{ slot: i, admitted_at: at_now, item: move item })
+                        }
+                    }
                 } else if !(clients[i].query is .Waiting) && clients[i].output.len() == 0 {
                     refresh_meter(mut clients[i], mut engine, true)?
                 }
@@ -1105,6 +1110,10 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
                     c.queued == 0 && c.meter.is_none() && c.input.len() == 0 && !c.sending() {
                     deactivate(mut active, mut clients, index)?
                 } else { index += 1 }
+            }
+            if !replicated && !sync_commits.is_empty() {
+                flush_deferred_commits(mut clients, sync_commits, sync_now, mut engine)?
+                for entry in sync_commits { update_watch(mut clients[entry.slot], mut poll)? }
             }
             if !prepared { break }
             budget = capacity
@@ -1130,7 +1139,7 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
             let batch_now = wall_seconds()
             let current = Option<(u64, Option<u64>)>.Some((first_j, first_branch))
             let current_expired = expired
-            let first_protected = first_branch.is_some()
+            let first_client_branch = clients[first_j].session.branch_id()
             while current is .Some((j, branch)) {
                 clients[j].queued = 0
                 batched.push(j)
@@ -1209,10 +1218,9 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
                 let candidate = next_client(clients, active, deferred, last, mut next_expired, mut schedule, mut engine)?
                 let .Some((k, next_branch)) = candidate else { break }
                 let k_view = clients[k].input.view_of()
-                let k_ready = pgwire.buffered_query_size(k_view).is_some() ||
-                    (is_sync_frame(k_view) && clients[k].session.has_sync_commit(engine))
-                if next_branch.is_some() != first_protected || !(clients[k].query is .Idle) ||
-                    clients[k].meter.is_some() || !k_ready || !buffered_may_commit(clients[k]) {
+                if next_branch != first_branch || clients[k].session.branch_id() != first_client_branch ||
+                    !(clients[k].query is .Idle) || clients[k].meter.is_some() ||
+                    pgwire.buffered_query_size(k_view).is_none() || !buffered_may_commit(clients[k]) {
                     break
                 }
                 current_expired = next_expired
