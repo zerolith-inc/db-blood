@@ -1,0 +1,123 @@
+namespace executor
+
+@tag("native")
+test "scalar plans retain exact portal formats and bind independent parameter rows" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let _ = s.query_live(mut e, "BEGIN")?
+        for n in [1u64,1,2] {
+            assert s.query_live(mut e, "SELECT $n+1")?.results[0] is .Rows { rows: r, .. } && r == [[.Some("${n+1}")]]
+            assert s.decoded.simple.is_some()
+        }
+        let _ = s.parse_live(mut e, "SELECT 1+1 AS a, 2*3, 4>3", [], "constant")?
+        assert s.prepared.get_view("constant") is .Some(q) && q.batch.params.constants.is_some()
+        let _ = s.resolve_live(mut e, .Some(0), .{}, "constant", "text")?
+        let _ = s.resolve_live(mut e, .Some(0), .{ formats: [1] }, "constant", "binary")?
+        assert s.execute_live(mut e, 0, "text")?.results[0] is .Rows { rows: text, .. } &&
+            text == [[.Some("2"), .Some("6"), .Some("t")]]
+        let result = s.execute_live(mut e, 1, "binary")?
+        assert result.suspended
+        let .TypedRows { fields, rows, .. } = result.results[0] else { fail NotFound {} }
+        assert fields[0].name == "a"
+        let wire = std.bytes.Bytes.new()
+        rows[0].write(mut wire, fields, result.formats)?
+        assert wire.view_of() == [0,3, 0,0,0,4,0,0,0,2, 0,0,0,4,0,0,0,6, 0,0,0,1,1]
+        assert s.execute_live(mut e, 0, "binary")?.results == [.Command("SELECT 0")]
+
+        let _ = s.parse_live(mut e, r"SELECT $1::int + 10", [], "add")?
+        assert s.prepared.get_view("add") is .Some(p) && p.batch.params.projection.is_some() && p.batch.params.constants.is_none()
+        let a = BindInputs { count: 1, values: [.{ format: 0, bytes: .Some(['7']) }] }
+        let b = BindInputs { count: 1, values: [.{ format: 1, bytes: .Some([0,0,0,3]) }], formats: [1] }
+        e.trace_scans()
+        let _ = s.resolve_live(mut e, .Some(0), a, "add", "a")?
+        let _ = s.resolve_live(mut e, .Some(1), b, "add", "b")?
+        let .TypedRows { fields: columns, rows: cells, .. } = s.execute_live(mut e, 0, "b")?.results[0] else { fail NotFound {} }
+        wire.clear()
+        cells[0].write(mut wire, columns, [1])?
+        assert wire.view_of() == [0,1, 0,0,0,4,0,0,0,13]
+        assert s.execute_live(mut e, 0, "a")?.results[0] is .Rows { rows: first, .. } && first == [[.Some("17")]]
+        assert e.take_scans().is_empty()
+        let _ = s.parse_live(mut e, r"SELECT 10 / $1::int", [], "division")?
+        let zero = BindInputs { count: 1, values: [.{ format: 0, bytes: .Some(['0']) }] }
+        assert s.resolve_live(mut e, .Some(0), zero, "division", "err")?.results[0] is .Failure(err) && err.code == "22012"
+    }
+}
+
+@tag("native")
+test "catalog dependencies include nested settings and live activity while immutable lists need neither" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let .Catalog(expr) = parser.batch("SELECT 1+2")?[0] else { fail NotFound {} }
+        let need = CatalogNeeds {}
+        catalog_dependencies(expr, mut need)?
+        assert !need.settings && !need.activity
+        let .Catalog(nested) = parser.batch("SELECT (SELECT current_setting('TimeZone')), pg_blocking_pids(1)")?[0] else { fail NotFound {} }
+        catalog_dependencies(nested, mut need)?
+        assert need.settings && need.activity
+        let sql = "SELECT current_setting('TimeZone'), current_setting('DateStyle'), current_setting('application_name')"
+        let _ = s.parse_live(mut e, sql, [], "guc")?
+        assert s.prepared.get_view("guc") is .Some(p) && p.batch.params.projection.is_none() && p.batch.params.constants.is_none()
+        let _ = s.sync_live(mut e)?
+        let _ = s.query_live(mut e, "SET TIME ZONE 'Asia/Tokyo'; SET DateStyle='ISO, DMY'; SET application_name='new'")?
+        let _ = s.resolve_live(mut e, .Some(0), .{}, "guc", "read")?
+        assert s.execute_live(mut e, 0, "read")?.results[0] is .Rows { rows, .. } &&
+            rows == [[.Some("Asia/Tokyo"), .Some("ISO, DMY"), .Some("new")]]
+        let _ = s.sync_live(mut e)?
+        let _ = s.parse_live(mut e, "SELECT '2020-01-01 00:00:00+00'::timestamptz", [], "temporal")?
+        assert s.prepared.get_view("temporal") is .Some(t) && t.batch.params.constants.is_none() && t.batch.params.projection.is_none()
+    }
+}
+
+@tag("native")
+test "catalog ordered pages include NULL groups, honor OFFSET and keep residual predicates" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let _ = s.query_live(mut e, "CREATE TABLE t(id int PRIMARY KEY, pad text, score int, n int NOT NULL); CREATE INDEX ix ON t(score); CREATE INDEX iy ON t(n); INSERT INTO t VALUES(1,'a',5,5),(2,'b',NULL,0),(3,'c',-2,-2),(4,'d',8,8)")?
+        for (order, expected) in [("ASC NULLS LAST", ["1","4","2"]), ("DESC NULLS FIRST", ["4","1","3"]),
+            ("DESC NULLS LAST", ["1","3","2"]), ("ASC NULLS FIRST", ["3","1","4"])] {
+            e.trace_scans()
+            let .Rows { rows, .. } = s.query_live(mut e, "SELECT id FROM t ORDER BY score $order LIMIT 3 OFFSET 1")?.results[0] else { fail NotFound {} }
+            assert rows == [[.Some(expected[0].clone())],[.Some(expected[1].clone())],[.Some(expected[2].clone())]]
+            let heap = catalog.heap_group("t")?
+            let scans = e.take_scans()
+            assert !scans.is_empty()
+            for span in scans { assert span.lower != heap.lower }
+        }
+        let sql = "SELECT id FROM t ORDER BY n DESC NULLS LAST LIMIT 2"
+        let .Catalog(query) = parser.batch(sql)?[0] else { fail NotFound {} }
+        let table = catalog.Table { name: "t", indexes: [], columns: [
+            .{ name: "id", kind: .Int4, primary: true }, .{ name: "pad", kind: .TextC },
+            .{ name: "score", kind: .Int4 }, .{ name: "n", kind: .Int4, required: true }] }
+        assert heap_projection(query, table, .{})? == [true,false,false,true]
+        let _ = s.query_live(mut e, "BEGIN")?
+        e.start_at(s.tx, seconds(.None))?
+        let .Some(page) = ordered_probe(mut e, s.tx, query, table, [], mut s.decoded)? else { fail NotFound {} }
+        assert page.reverse && page.limit == 2 && page.index == .Some("iy")
+        let page_rows = bounded_entries(mut e, s.tx, table, page.slot, page.index, [], page.limit, page.reverse)?
+        assert page_rows.entries.len() == 2
+        e.end_statement(s.tx)?
+        e.trace_scans()
+        let primary = "SELECT pad FROM t ORDER BY id DESC NULLS LAST LIMIT 1 OFFSET 1"
+        assert s.query_live(mut e, primary)?.results[0] is .Rows { rows: by_id, .. } && by_id == [[.Some("c")]]
+        let spans = e.take_scans()
+        assert spans.len() == 1 && spans[0].lower == catalog.primary_group("t")?.lower
+        let _ = s.parse_live(mut e, sql, [], "ordered")?
+        let _ = s.resolve_live(mut e, .Some(0), .{}, "ordered", "page")?
+        assert s.query_live(mut e, "DROP INDEX iy")?.results == [.Failure(.{ code: "55006" })]
+        let _ = s.query_live(mut e, "ROLLBACK")?
+        assert s.query_live(mut e, sql)?.results[0] is .Rows { rows: top, .. } && top == [[.Some("4")],[.Some("1")]]
+        let residual = "SELECT id FROM t WHERE score+1 < 1 ORDER BY n DESC NULLS LAST LIMIT 1"
+        assert s.query_live(mut e, residual)?.results[0] is .Rows { rows: filtered, .. } && filtered == [[.Some("3")]]
+        let _ = s.query_live(mut e, "CREATE ROLE reader; GRANT SELECT ON t TO reader; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY visible ON t USING (score < 6); SET ROLE reader")?
+        assert s.query_live(mut e, sql)?.results[0] is .Rows { rows: visible, .. } && visible == [[.Some("1")],[.Some("3")]]
+    }
+}

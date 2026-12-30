@@ -59,9 +59,30 @@ priv fn heap_entries(mut e: transactions.Engine, tx: u64, table: catalog.Table)
 // Strict bounds skip the entire posting group, never just one locator.
 // NULL sorts last and cannot satisfy an ordinary comparison.
 priv fn bounded_entries(mut e: transactions.Engine, tx: u64, table: catalog.Table, slot: u64,
-    index: Option<str>, terms: [BoundTerm]) -> Candidates fails { catalog.Error, transactions.Error, branches.Error } {
+    index: Option<str>, terms: [BoundTerm], limit: u64 = std.u64.MAX, reverse: bool = false,
+    split_nulls: bool = false) -> Candidates fails { catalog.Error, transactions.Error, branches.Error } {
     let kind = table.columns[slot].kind
     let result = Candidates { kind: if index.is_some() { .Posting } else { .Mapping } }
+    if terms.is_empty() {
+        let range = if index is .Some(name) { catalog.postings(table.name, name, kind)? }
+            else { catalog.primary_group(table.name)? }
+        // Postings place NULL last. For the non-default placement read
+        // the two disjoint spans in SQL order, sharing one page budget.
+        if split_nulls && index is .Some(name) {
+            let cut = catalog.index_group(table.name, name, kind, .Null)?.lower
+            let first = if reverse { range.lower } else { cut }
+            let end: Option<Vec<u8>> = if reverse { .Some(cut.clone()) } else { range.upper }
+            result.entries = e.scan_bounded(tx, first, end, limit, reverse)?
+            if result.entries.len() < limit {
+                let second = if reverse { cut } else { range.lower }
+                let last: Option<Vec<u8>> = if reverse { range.upper } else { .Some(cut.clone()) }
+                for entry in move e.scan_bounded(tx, second, last, limit - result.entries.len(), reverse)? {
+                    result.entries.push(move entry)
+                }
+            }
+        } else { result.entries = e.scan_bounded(tx, range.lower, range.upper, limit, reverse)? }
+        return move result
+    }
     if index is .Some(name) {
         for term in terms {
             if term.slot != slot || term.op != "=" { continue }
@@ -95,7 +116,10 @@ priv fn bounded_entries(mut e: transactions.Engine, tx: u64, table: catalog.Tabl
         if above && bound.cmp(lower) is .Greater { lower = move bound }
         else if !above && bound.cmp(upper) is .Less { upper = move bound }
     }
-    if lower.cmp(upper) is .Less { result.entries = e.scan(tx, lower, .Some(upper))? }
+    if lower.cmp(upper) is .Less {
+        result.entries = if limit == std.u64.MAX { e.scan(tx, lower, .Some(upper))? }
+            else { e.scan_bounded(tx, lower, .Some(upper), limit, reverse)? }
+    }
     result
 }
 
@@ -156,18 +180,24 @@ priv fn selected_index(mut e: transactions.Engine, tx: u64, table: catalog.Table
     .None
 }
 
-priv fn scan_candidates(mut e: transactions.Engine, tx: u64, table: catalog.Table, terms: [BoundTerm], mut cache: SchemaCache)
-    -> Option<Candidates> fails { catalog.Error, transactions.Error, branches.Error } {
+priv fn scan_candidates(mut e: transactions.Engine, tx: u64, table: catalog.Table, terms: [BoundTerm], mut cache: SchemaCache,
+    page: Option<OrderedProbe> = .None) -> Option<Candidates> fails { catalog.Error, transactions.Error, branches.Error } {
+    if terms.is_empty() {
+        let .Some(plan) = page else { return .None }
+        return .Some(bounded_entries(mut e, tx, table, plan.slot, plan.index, terms, plan.limit, plan.reverse, plan.split_nulls)?)
+    }
+    let limit = if page is .Some(plan) { plan.limit } else { std.u64.MAX }
+    let reverse = page is .Some(plan) && plan.reverse
     if (for term in terms { if term.folded_null { break true } } else { false }) { return .Some(.{}) }
     let primary = catalog.primary_columns(table)?
     if point_rows(mut e, tx, table, table.name, primary, terms)? is .Some(rows) { return .Some(move rows) }
     if primary.len() == 1 {
         for term in terms {
-            if term.slot == primary[0] { return .Some(bounded_entries(mut e, tx, table, term.slot, .None, terms)?) }
+            if term.slot == primary[0] { return .Some(bounded_entries(mut e, tx, table, term.slot, .None, terms, limit, reverse)?) }
         }
     }
     if primary.len() > 1 {
-        if primary_prefix(mut e,tx,table,primary,terms)? is .Some(rows) { return .Some(move rows) }
+        if primary_prefix(mut e,tx,table,primary,terms,limit,reverse)? is .Some(rows) { return .Some(move rows) }
     }
     let .Some((idx, equality)) = selected_secondary_index(mut e, tx, table, terms, mut cache)? else { return .None }
     if equality && idx.unique && !idx.deferrable {
@@ -175,7 +205,7 @@ priv fn scan_candidates(mut e: transactions.Engine, tx: u64, table: catalog.Tabl
         for pos in idx.tail { slots.push(pos) }
         if point_rows(mut e, tx, table, idx.name, slots, terms)? is .Some(rows) { return .Some(move rows) }
     }
-    .Some(bounded_entries(mut e, tx, table, idx.column, .Some(idx.name), terms)?)
+    .Some(bounded_entries(mut e, tx, table, idx.column, .Some(idx.name), terms, limit, reverse)?)
 }
 
 // Only use comparisons whose bound column has retained its original
@@ -278,17 +308,23 @@ priv fn query_terms(data: CatalogData, query: std.json.Value, table: catalog.Tab
     []
 }
 
-// A single bounded comparison is exact, so a matching index can stop
-// after OFFSET + LIMIT visible rows. Keep the general sort for expressions,
-// aliases, multiple keys, WITH TIES, and any residual predicates.
+// A single bounded comparison is exact. Without a predicate, require
+// a single base relation and never treat an unrecognized WHERE as empty.
 priv fn ordered_prefix(query: std.json.Value, table: catalog.Table, terms: [BoundTerm])
     -> (u64,bool) fails { NotFound, Diagnostic } {
-    if terms.len != 1 || terms[0].op == "=" { fail NotFound {} }
+    if !table.view.is_empty() || query.get_view("limitCount").is_none() { fail NotFound {} }
     parser.value_fields(query, ["op","targetList","fromClause","whereClause","sortClause","limitOption","limitCount","limitOffset"])?
-    if attribute(query,"limitOption")? == "LIMIT_OPTION_WITH_TIES" { fail NotFound {} }
+    if attribute(query,"limitOption")? == "LIMIT_OPTION_WITH_TIES" || attribute(query,"op")? != "SETOP_NONE" { fail NotFound {} }
     let from = query.get("fromClause")?
-    if from.len() != 1 || (try from.at(0)?.get("RangeVar")) is .Err(_) { fail NotFound {} }
-    let _ = query.get("whereClause")?.get("A_Expr")?
+    if from.len() != 1 { fail NotFound {} }
+    let var = from.at(0)?.get("RangeVar")?
+    if (try { var.get("alias")?.get("colnames")? }) is .Ok(_) { fail NotFound {} }
+    if terms.is_empty() {
+        if query.get_view("whereClause").is_some() { fail NotFound {} }
+    } else {
+        if terms.len != 1 || terms[0].op == "=" || terms[0].folded_null { fail NotFound {} }
+        let _ = query.get("whereClause")?.get("A_Expr")?
+    }
     let targets = query.get("targetList")?
     for i in 0..targets.len() {
         let target = targets.at(i)?.get("ResTarget")?
@@ -298,26 +334,53 @@ priv fn ordered_prefix(query: std.json.Value, table: catalog.Table, terms: [Boun
     let sort = query.get("sortClause")?
     if sort.len() != 1 { fail NotFound {} }
     let term = sort.at(0)?.get("SortBy")?
+    let dir = attribute(term,"sortby_dir")?
+    if dir != "SORTBY_ASC" && dir != "SORTBY_DEFAULT" && dir != "SORTBY_DESC" { fail NotFound {} }
+    let (count, offset) = query_page_bounds(query)?
+    let limit = count ?? fail NotFound {}
+    if limit == 0 { fail NotFound {} }
+    (std.num.min(limit + offset, 100001), dir == "SORTBY_DESC")
+}
+
+priv struct OrderedProbe {
+    slot: u64, index: Option<str> = .None, limit: u64, reverse: bool, split_nulls: bool = false,
+}
+
+priv fn ordered_key(query: std.json.Value, table: catalog.Table, terms: [BoundTerm])
+    -> OrderedProbe fails { NotFound, Diagnostic } {
+    let (limit, reverse) = ordered_prefix(query, table, terms)?
+    let term = query.get("sortClause")?.at(0)?.get("SortBy")?
     let fields = term.get("node")?.get("ColumnRef")?.get("fields")?
-    if fields.len() == 0 || attribute(fields.at(fields.len()-1)?.get("String")?, "sval")? != table.columns[terms[0].slot].name {
-        fail NotFound {}
+    if fields.len() == 0 { fail NotFound {} }
+    let name = attribute(fields.at(fields.len()-1)?.get("String")?, "sval")?
+    let slot = column(table, name, 0)?
+    if !terms.is_empty() && terms[0].slot != slot { fail NotFound {} }
+    let col = table.columns[slot]
+    let nullable = !col.primary && !(col.required && col.validated)
+    let nulls = attribute(term,"sortby_nulls")?
+    let split_nulls = terms.is_empty() && nullable &&
+        (if reverse { nulls == "SORTBY_NULLS_LAST" } else { nulls == "SORTBY_NULLS_FIRST" })
+    .{ slot, limit, reverse, split_nulls }
+}
+
+priv fn ordered_probe(mut e: transactions.Engine, tx: u64, query: std.json.Value, table: catalog.Table,
+    terms: [BoundTerm], mut cache: SchemaCache) -> Option<OrderedProbe> fails { catalog.Error, transactions.Error, branches.Error } {
+    let page: Option<OrderedProbe> = try ordered_key(query, table, terms)
+    let .Some(plan) = page else { return .None }
+    // Range predicates already choose their index in scan_candidates.
+    if terms.is_empty() && !table.columns[plan.slot].primary {
+        let .Index(name) = read_path(mut e, tx, table, table.columns[plan.slot].name, false, mut cache)? else { return .None }
+        plan.index = .Some(move name)
     }
-    let count = catalog_literal(query.get("limitCount")?.get("A_Const")?)?
-    let limit = std.num.parse_i64(count.value ?? fail NotFound {}) ?? fail NotFound {}
-    let offset = 0i64
-    if (try query.get("limitOffset")) is .Ok(node) {
-        let value = catalog_literal(node.get("A_Const")?)?
-        offset = std.num.parse_i64(value.value ?? fail NotFound {}) ?? fail NotFound {}
-    }
-    if limit < 1 || offset < 0 { fail NotFound {} }
-    (limit.to_u64()+offset.to_u64(), attribute(term,"sortby_dir")? == "SORTBY_DESC")
+    .Some(move plan)
 }
 
 // Composite primary keys put all type tags before the comparison tuple.
 // Derive that prefix through the catalog codec, then bound the longest
 // equality prefix and the first range column with the normal tuple codec.
 priv fn primary_prefix(mut e: transactions.Engine, tx: u64, table: catalog.Table,
-    primary: [u64], terms: [BoundTerm]) -> Option<Candidates> fails { catalog.Error, transactions.Error, branches.Error } {
+    primary: [u64], terms: [BoundTerm], limit: u64 = std.u64.MAX, reverse: bool = false)
+    -> Option<Candidates> fails { catalog.Error, transactions.Error, branches.Error } {
     let columns: Vec<keys.Column> = []
     let kinds: Vec<keys.Kind> = []
     let empty: Vec<keys.Value> = []
@@ -364,7 +427,9 @@ priv fn primary_prefix(mut e: transactions.Engine, tx: u64, table: catalog.Table
         key
     } else { catalog.primary_group(table.name)?.upper ?? fail catalog.Error.Corrupt }
     if !(lower.cmp(upper) is .Less) { return .Some(.{}) }
-    .Some(.{ kind: .Mapping, entries: e.scan(tx, lower, .Some(upper))? })
+    let entries = if limit == std.u64.MAX { e.scan(tx, lower, .Some(upper))? }
+        else { e.scan_bounded(tx, lower, .Some(upper), limit, reverse)? }
+    .Some(.{ kind: .Mapping, entries: move entries })
 }
 
 // For a positive semijoin the inner column supplies a superset of the

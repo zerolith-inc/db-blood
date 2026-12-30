@@ -210,6 +210,8 @@ priv fn check_system_relation(name: str, stmt: parser.Statement, at: parser.Loca
 // This covers private DDL, rollback, historical reads and temporary shadowing
 // without consulting a newer branch head or bypassing SSI read tracking.
 priv struct SchemaCache {
+    // As with the syntax cache, retain at most one small simple statement.
+    simple: Option<(std.json.Value, Vec<Field>, Vec<keys.Value>)> = .None,
     tables: Map<str,(Vec<u8>,catalog.Table)> = Map.new(),
     definitions: Vec<types.Change> = [], indexes: Vec<catalog.Index> = [],
     owner: str = "",
@@ -301,13 +303,29 @@ priv fn execute_one(mut e: transactions.Engine, s: Session, now: u64, stmt: pars
         return .Some(result)
     }
     if stmt is .Catalog(query) {
-        if params.constants is .Some((fields, cells)) {
+        if phase == .Simple && params.decoded.simple is .Some((prior, fields, cells)) && prior == query {
+            e.start_at(tx, now)?
+            for i in 0..fields.len() { fetch.sources.push(i) }
+            fetch.data.push(.{ id: 0, values: cells.clone() })
+            let result = take_rows(mut fetch, fields)?
+            e.end_statement(tx)?
+            return .Some(move result)
+        }
+        if params.constants.is_some() || params.projection.is_some() {
             if phase == .Execute { e.start_portal_at(tx, now, portal)? } else { e.start_at(tx, now)? }
+            let (fields, cells) = if params.projection is .Some((columns, expressions)) {
+                // Preserve Bind-time conversion and arithmetic errors.
+                let row = if phase == .Describe { [] } else { projection_cells(s, expressions, params.values)? }
+                (columns.clone(), move row)
+            } else {
+                let .Some((columns, row)) = params.constants else { fail catalog.Error.Corrupt }
+                (columns.clone(), if analyzing(phase) { [] } else { row.clone() })
+            }
             let result: Output = if analyzing(phase) {
-                .Rows { tag: "", fields: fields.clone(), rows: [], path: .Heap }
+                .Rows { tag: "", fields: move fields, rows: [], path: .Heap }
             } else {
                 for i in 0..fields.len() { fetch.sources.push(i) }
-                fetch.data.push(.{ id: 0, values: cells.clone() })
+                fetch.data.push(.{ id: 0, values: move cells })
                 take_rows(mut fetch, fields)?
             }
             if phase is .Bind(_) { e.hold_portal(tx, portal)? } else { e.end_statement(tx)? }
@@ -321,7 +339,7 @@ priv fn execute_one(mut e: transactions.Engine, s: Session, now: u64, stmt: pars
         }
         let changes = modifying_ctes(mut e,s,now,query,phase,mut params,mut refs,mut command_started)?
         let (result, bound_indexes) = catalog_bound_query(mut e, s, query, sources, analyzing(phase), mut params, mut fetch, changes, path is .Some(.Heap),
-            phase is .Bind(_) && s.target is .Live(_), phase == .Parse)?
+            phase is .Bind(_) && s.target is .Live(_), phase == .Parse, phase == .Simple)?
         if binding is .Reads(bound) {
             let names = bound.clone()
             for idx in move bound_indexes { if !names.contains(idx) { names.push(move idx) } }
