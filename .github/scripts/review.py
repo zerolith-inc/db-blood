@@ -314,6 +314,197 @@ def prior(runs, name, prefix):
             return run
 
 
+def is_ancestor(ancestor, descendant):
+    return subprocess.run(["git", "merge-base", "--is-ancestor", ancestor, descendant]).returncode == 0
+
+
+def changed_paths(base_rev, head_rev):
+    return [p for p in git("diff", "--no-renames", "--name-only", "-z", base_rev, head_rev).split("\0") if p]
+
+
+def code_diff(base_rev, head_rev, unified=3):
+    return git("diff", "--no-ext-diff", "--no-textconv", "--no-renames", f"-U{unified}",
+               base_rev, head_rev, "--", ".", ":(exclude).ael/ael.pins")
+
+
+def pin_entries_at(rev):
+    p = subprocess.run(["git", "cat-file", "blob", f"{rev}:.ael/ael.pins"], capture_output=True, text=True)
+    if p.returncode != 0:
+        return set()
+    doc = json.loads(p.stdout)
+    items = set()
+    for ent, body in doc.get("entities", {}).items():
+        if not isinstance(body, dict):
+            continue
+        for sec, entries in body.items():
+            if isinstance(entries, dict):
+                for key in entries:
+                    items.add((ent, sec, key))
+    return items
+
+
+def pin_binding_delta(base_rev, head_rev):
+    before_set = pin_entries_at(base_rev)
+    after_set = pin_entries_at(head_rev)
+    return after_set - before_set, before_set - after_set
+
+
+def blood_dependency_graph(revisions):
+    dir_to_pkg = {}
+    edges = {}
+    name_re = re.compile(r'\bname:\s*"([^"]+)"')
+    dep_re = re.compile(r'\bDep\s*\{\s*name:\s*"([^"]+)"')
+    for rev in revisions:
+        listing = subprocess.run(["git", "ls-tree", "-r", "--name-only", rev], capture_output=True, text=True)
+        if listing.returncode != 0:
+            continue
+        for path in listing.stdout.splitlines():
+            if path != "package.blood" and not (path.startswith("pkg/") and path.endswith("/package.blood")):
+                continue
+            blob = subprocess.run(["git", "cat-file", "blob", f"{rev}:{path}"], capture_output=True, text=True)
+            if blob.returncode != 0:
+                continue
+            m = name_re.search(blob.stdout)
+            if not m:
+                continue
+            pkg_name = m.group(1)
+            unit = f"pkg:{pkg_name}"
+            if path.startswith("pkg/"):
+                dir_to_pkg[Path(path).parts[1]] = pkg_name
+            deps = {f"pkg:{d}" for d in dep_re.findall(blob.stdout) if d != pkg_name}
+            edges.setdefault(unit, set()).update(deps)
+    edges.setdefault("formal:harness", set()).add("pkg:zerolith")
+    return dir_to_pkg, edges
+
+
+def path_unit(path, dir_to_pkg):
+    if path in ("workspace.blood", "package.blood", "flake.lock", ".gitattributes") or path.endswith(("/package.blood", ".nix")):
+        return "GLOBAL"
+    if path.startswith((".ael/", ".github/", "tools/", "nix/", ".githooks/")):
+        return "GLOBAL"
+    parts = Path(path).parts
+    if not parts:
+        return "GLOBAL"
+    if parts[0] == "pkg" and len(parts) >= 2:
+        return f"pkg:{dir_to_pkg.get(parts[1], parts[1])}"
+    if len(parts) == 1 and path.endswith((".blood", ".c", ".h")):
+        return "pkg:zerolith"
+    if parts[:2] == ("verification", "rust"):
+        return "verification:rust"
+    if parts[:3] == ("formal", "postgres", "harness"):
+        return "formal:harness"
+    if parts[0] == "formal":
+        return f"formal:{'/'.join(parts[1:])}"
+    if parts[0] == "docs" or (len(parts) == 1 and path.endswith(".md")):
+        return f"doc:{path}"
+    return "GLOBAL"
+
+
+def reachable_units(seeds, edges):
+    seen = set(seeds)
+    stack = list(seeds)
+    while stack:
+        cur = stack.pop()
+        extra = set(edges.get(cur, ()))
+        if cur.startswith("formal:") and cur != "formal:harness":
+            extra.update(("formal:harness", "pkg:zerolith"))
+        for nxt in extra:
+            if nxt not in seen:
+                seen.add(nxt)
+                stack.append(nxt)
+    return seen
+
+
+def parse_prior_run(runs, name, rule_prefix, legacy_prefix, current_base):
+    old = prior(runs, name, rule_prefix)
+    if old:
+        rest = (old.get("external_id") or "")[len(rule_prefix):]
+        parts = rest.split(":")
+        if len(parts) == 2 and all(re.fullmatch("[0-9a-f]{40}", p) for p in parts):
+            return old, parts[0], parts[1]
+    legacy = prior(runs, name, legacy_prefix)
+    if legacy:
+        tree = (legacy.get("external_id") or "")[len(legacy_prefix):]
+        if re.fullmatch("[0-9a-f]{40}", tree):
+            return legacy, current_base, tree
+    return None, None, None
+
+
+def carryover_plan(old_base, old_head_tree, before, base, head, inputs, cur_files, dispute):
+    import difflib
+
+    head_tree = git("rev-parse", head + "^{tree}")
+    same_base_tree = git("rev-parse", old_base + "^{tree}") == git("rev-parse", base + "^{tree}")
+    if same_base_tree:
+        if old_head_tree == head_tree:
+            return True, True, None
+        if dispute:
+            return False, False, None
+        if is_ancestor(before, head):
+            return True, False, diff(before, head)
+        return False, False, None
+
+    if dispute or inputs.get("integration") or not re.fullmatch("[0-9a-f]{40}", before):
+        return False, False, None
+    try:
+        before_tree = git("rev-parse", before + "^{tree}")
+    except subprocess.CalledProcessError:
+        return False, False, None
+    if before_tree != old_head_tree or not is_ancestor(old_base, base):
+        return False, False, None
+
+    old_files = changed_paths(old_base, before)
+    base_files = changed_paths(old_base, base)
+    old_contracts = context(old_base, before, old_files)
+    old_code = code_diff(old_base, before)
+    new_code = code_diff(base, head)
+
+    dir_to_pkg, edges = blood_dependency_graph((old_base, base, head))
+    pr_non_pin = [f for f in set(old_files) | set(cur_files) if f != ".ael/ael.pins"]
+    base_non_pin = [f for f in base_files if f != ".ael/ael.pins"]
+    pr_units = {path_unit(f, dir_to_pkg) for f in pr_non_pin}
+    base_units = {path_unit(f, dir_to_pkg) for f in base_non_pin}
+    pr_reach = reachable_units(pr_units, edges)
+    base_reach = reachable_units(base_units, edges)
+
+    orthogonal = (
+        old_code == new_code
+        and pin_binding_delta(old_base, before) == pin_binding_delta(base, head)
+        and old_contracts == inputs.get("contracts")
+        and "GLOBAL" not in (pr_units | base_units)
+        and pr_reach.isdisjoint(base_units)
+        and base_reach.isdisjoint(pr_units)
+    )
+    if orthogonal:
+        return True, True, None
+
+    if old_code == new_code:
+        patch_section = "PR code diff against base is unchanged across the base advance."
+    else:
+        patch_lines = list(difflib.unified_diff(
+            old_code.splitlines(), new_code.splitlines(),
+            fromfile="previous_pr.patch", tofile="current_pr.patch", lineterm="", n=2,
+        ))
+        patch_section = "Changes to PR diff since previous review:\n" + "\n".join(patch_lines)
+
+    related_base_files = []
+    contract_paths = set((inputs.get("contracts") or {}).keys())
+    for f in base_non_pin:
+        u = path_unit(f, dir_to_pkg)
+        if ("GLOBAL" in pr_units or u == "GLOBAL" or f in contract_paths
+                or u in pr_reach or not reachable_units({u}, edges).isdisjoint(pr_units)):
+            related_base_files.append(f)
+
+    if related_base_files:
+        scoped_base_diff = git("diff", "--no-ext-diff", "--no-textconv", "--no-renames", "-U1",
+                               old_base, base, "--", *related_base_files)
+        base_section = f"Base branch changes in related scopes ({old_base[:8]}..{base[:8]}):\n{scoped_base_diff}"
+    else:
+        base_section = f"No base branch changes in related scopes ({old_base[:8]}..{base[:8]})."
+
+    return True, False, patch_section + "\n\n" + base_section
+
+
 def evaluate(role, inputs, old, same, dispute, delta, *, guide=None):
     instructions = ROLES[role]
     if role == "design":
@@ -383,10 +574,14 @@ def main():
         inputs["modified_contracts"] = modified_contracts
     mode = "integration" if since else "review"
     inputs["integration"] = bool(since)
-    policy = hashlib.sha256(Path(__file__).read_bytes() + DESIGN_SKILL.read_bytes() + json.dumps(
+    script_bytes = Path(__file__).read_bytes() + DESIGN_SKILL.read_bytes()
+    rule_policy = hashlib.sha256(script_bytes + json.dumps([issues, mode]).encode()).hexdigest()
+    legacy_policy = hashlib.sha256(script_bytes + json.dumps(
         [git("rev-parse", base + "^{tree}"), issues, mode]).encode()).hexdigest()
-    prefix = f"{number}:{policy}:"
-    identity = prefix + git("rev-parse", head + "^{tree}")
+    rule_prefix = f"{number}:{rule_policy}:"
+    legacy_prefix = f"{number}:{legacy_policy}:"
+    head_tree = git("rev-parse", head + "^{tree}")
+    identity = f"{rule_prefix}{base}:{head_tree}"
     before = head if dispute else env.get("BEFORE", "")
     runs = []
     if re.fullmatch("[0-9a-f]{40}", before) and before != "0" * 40:
@@ -394,16 +589,17 @@ def main():
 
     def review(role):
         name = f"{mode}/{role} · PR #{number}"
-        old = prior(runs, name, prefix)
-        same = old and old["external_id"] == identity
-        if dispute and (not same or old["conclusion"] != "failure"):
-            return False
+        old, old_base, old_head_tree = parse_prior_run(runs, name, rule_prefix, legacy_prefix, base)
+        same = False
         delta = None
-        if old and not same:
-            if subprocess.run(["git", "merge-base", "--is-ancestor", before, head]).returncode:
+        if old:
+            keep_old, same, delta = carryover_plan(
+                old_base, old_head_tree, before, base, head, inputs, changed_files, dispute,
+            )
+            if not keep_old:
                 old = None
-            else:
-                delta = diff(before, head)
+        if dispute and (not same or not old or old["conclusion"] != "failure"):
+            return False
         run = request(f"{API}/check-runs", {
             "name": name, "head_sha": head, "status": "in_progress", "external_id": identity,
             "details_url": f"https://github.com/{REPO}/actions/runs/{env['GITHUB_RUN_ID']}"})

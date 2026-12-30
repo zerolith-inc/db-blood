@@ -1,0 +1,393 @@
+#!/usr/bin/env python3
+"""Git custom merge driver for .ael/ael.pins (%O %A %B %P).
+
+Resolves disjoint pin updates structurally and, when merging/rebasing Git commits,
+recomputes BLAKE3 verifier and signature hashes on the merged tree via `ael pin`
+while failing closed if any `.ael/` specification or pinned file has conflicts.
+"""
+import io
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+SECTION_ORDER = ("signatures", "verifier_files", "verifier_symbols")
+SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+
+
+def git_bytes(*args):
+    return subprocess.check_output(["git", *args])
+
+
+def git_text(*args):
+    return git_bytes(*args).decode("utf-8", errors="replace").strip()
+
+
+def load_pins(path):
+    doc = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(doc, dict) or set(doc.keys()) != {"entities"} or not isinstance(doc["entities"], dict):
+        raise ValueError(f"invalid ael.pins structure: {path}")
+    return doc
+
+
+def pinned_paths(doc):
+    paths = set()
+    for body in doc.get("entities", {}).values():
+        if not isinstance(body, dict):
+            continue
+        vf = body.get("verifier_files")
+        if isinstance(vf, dict):
+            paths.update(k for k in vf if isinstance(k, str))
+        for sec in ("signatures", "verifier_symbols"):
+            entries = body.get(sec)
+            if isinstance(entries, dict):
+                for meta in entries.values():
+                    if isinstance(meta, dict) and isinstance(meta.get("file"), str):
+                        paths.add(meta["file"])
+    return paths
+
+
+def ordered_sections(ours_ent, theirs_ent):
+    seen = []
+    for name in (*SECTION_ORDER, *ours_ent.keys(), *theirs_ent.keys()):
+        if (name in ours_ent or name in theirs_ent) and name not in seen:
+            seen.append(name)
+    return seen
+
+
+def merge_json_pins(base_doc, ours_doc, theirs_doc):
+    b_ents = base_doc["entities"]
+    o_ents = ours_doc["entities"]
+    t_ents = theirs_doc["entities"]
+
+    ent_order = list(o_ents.keys())
+    new_theirs_entities = []
+    for ent in t_ents:
+        if ent not in ent_order:
+            ent_order.append(ent)
+            if ent not in b_ents:
+                new_theirs_entities.append(ent)
+    for ent in b_ents:
+        if ent not in ent_order:
+            ent_order.append(ent)
+
+    merged_ents = {}
+    leaf_conflicts = []
+
+    for ent in ent_order:
+        in_b, in_o, in_t = (ent in b_ents), (ent in o_ents), (ent in t_ents)
+        be, oe, te = b_ents.get(ent, {}), o_ents.get(ent, {}), t_ents.get(ent, {})
+        if not in_o and not in_t:
+            continue
+        if in_b and not in_o:
+            if te == be:
+                continue
+            leaf_conflicts.append((ent, "*", "*"))
+            continue
+        if in_b and not in_t:
+            if oe == be:
+                continue
+            leaf_conflicts.append((ent, "*", "*"))
+            merged_ents[ent] = oe
+            continue
+        if not in_b and not in_o:
+            merged_ents[ent] = te
+            continue
+        if not in_b and not in_t:
+            merged_ents[ent] = oe
+            continue
+
+        merged_body = {}
+        for sec in ordered_sections(oe, te):
+            bs = be.get(sec, {})
+            os_ = oe.get(sec, {})
+            ts = te.get(sec, {})
+            if not isinstance(bs, dict) or not isinstance(os_, dict) or not isinstance(ts, dict):
+                if os_ == ts:
+                    merged_body[sec] = os_
+                elif os_ == bs:
+                    merged_body[sec] = ts
+                elif ts == bs:
+                    merged_body[sec] = os_
+                else:
+                    leaf_conflicts.append((ent, sec, "*"))
+                    merged_body[sec] = os_
+                continue
+
+            sec_items = {}
+            for key in sorted(set(bs.keys()) | set(os_.keys()) | set(ts.keys())):
+                kb, ko, kt = (key in bs), (key in os_), (key in ts)
+                bv, ov, tv = bs.get(key), os_.get(key), ts.get(key)
+                if ko and kt and ov == tv:
+                    sec_items[key] = ov
+                elif ko == kb and ov == bv:
+                    if kt:
+                        sec_items[key] = tv
+                elif kt == kb and tv == bv:
+                    if ko:
+                        sec_items[key] = ov
+                else:
+                    leaf_conflicts.append((ent, sec, key))
+                    if ko:
+                        sec_items[key] = ov
+                    elif kt:
+                        sec_items[key] = tv
+            if sec_items or (sec in oe and sec in te and not os_ and not ts):
+                merged_body[sec] = sec_items
+
+        if merged_body or (not oe and not te):
+            merged_ents[ent] = merged_body
+
+    return {"entities": merged_ents}, leaf_conflicts, bool(new_theirs_entities)
+
+
+def blob_oid(path):
+    return git_text("hash-object", "--", str(path))
+
+
+def commit_blob(commit, rel_path):
+    p = subprocess.run(
+        ["git", "rev-parse", "--verify", "-q", f"{commit}:{rel_path}"],
+        capture_output=True,
+        text=True,
+    )
+    if p.returncode != 0:
+        return None
+    oid = p.stdout.strip()
+    return oid if SHA_RE.fullmatch(oid) else None
+
+
+def resolve_commit(ref):
+    p = subprocess.run(
+        ["git", "rev-parse", "--verify", "-q", f"{ref}^{{commit}}"],
+        capture_output=True,
+        text=True,
+    )
+    if p.returncode != 0:
+        return None
+    sha = p.stdout.strip()
+    return sha if SHA_RE.fullmatch(sha) else None
+
+
+def git_path(rel):
+    p = subprocess.run(["git", "rev-parse", "--git-path", rel], capture_output=True, text=True)
+    return Path(p.stdout.strip()) if p.returncode == 0 and p.stdout.strip() else None
+
+
+def candidate_commits():
+    seen = []
+
+    def add(ref):
+        sha = resolve_commit(ref)
+        if sha and sha not in seen:
+            seen.append(sha)
+
+    for ref in ("HEAD", "MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD"):
+        add(ref)
+    for key in sorted(os.environ):
+        if key.startswith("GITHEAD_"):
+            suffix = key[len("GITHEAD_"):]
+            if SHA_RE.fullmatch(suffix):
+                add(suffix)
+    done_file = git_path("rebase-merge/done")
+    if done_file and done_file.is_file():
+        for line in reversed(done_file.read_text(encoding="utf-8", errors="replace").splitlines()):
+            parts = line.strip().split()
+            if len(parts) >= 2 and parts[0] in ("pick", "p", "reword", "r", "edit", "e", "squash", "s", "fixup", "f", "merge", "m"):
+                add(parts[1])
+                break
+    for seq_path in ("rebase-merge/stopped-sha", "rebase-apply/original-commit", "rebase-merge/orig-head"):
+        fp = git_path(seq_path)
+        if fp and fp.is_file():
+            add(fp.read_text(encoding="utf-8", errors="replace").strip())
+
+    refs = subprocess.run(
+        ["git", "for-each-ref", "--sort=-committerdate", "--format=%(objectname)", "refs/heads", "refs/remotes"],
+        capture_output=True,
+        text=True,
+    )
+    if refs.returncode == 0:
+        for line in refs.stdout.splitlines()[:64]:
+            if SHA_RE.fullmatch(line.strip()) and line.strip() not in seen:
+                seen.append(line.strip())
+
+    rev_list = subprocess.run(
+        ["git", "rev-list", "--max-count=128", "--all", "HEAD"],
+        capture_output=True,
+        text=True,
+    )
+    if rev_list.returncode == 0:
+        for line in rev_list.stdout.splitlines():
+            if SHA_RE.fullmatch(line.strip()) and line.strip() not in seen:
+                seen.append(line.strip())
+
+    for sha in list(seen[:16]):
+        add(f"{sha}^")
+    return seen
+
+
+def identify_merge_commits(base_oid, ours_oid, theirs_oid, rel_path):
+    commits = candidate_commits()
+    ours_commit = next((c for c in commits if commit_blob(c, rel_path) == ours_oid), None)
+    if not ours_commit:
+        return None
+    theirs_commit = next(
+        (c for c in commits if c != ours_commit and commit_blob(c, rel_path) == theirs_oid),
+        None,
+    )
+    if not theirs_commit:
+        return None
+
+    base_candidates = []
+    for ref in (f"{theirs_commit}^", "REBASE_HEAD^", "CHERRY_PICK_HEAD^"):
+        sha = resolve_commit(ref)
+        if sha and sha not in base_candidates:
+            base_candidates.append(sha)
+    p = subprocess.run(
+        ["git", "merge-base", ours_commit, theirs_commit],
+        capture_output=True,
+        text=True,
+    )
+    if p.returncode == 0:
+        mb = p.stdout.strip()
+        if SHA_RE.fullmatch(mb) and mb not in base_candidates:
+            base_candidates.append(mb)
+    for c in commits:
+        if c not in base_candidates:
+            base_candidates.append(c)
+
+    base_commit = next((c for c in base_candidates if commit_blob(c, rel_path) == base_oid), None)
+    if not base_commit:
+        return None
+    return base_commit, ours_commit, theirs_commit
+
+
+def find_ael_command():
+    if shutil.which("ael"):
+        return ["ael"]
+    if shutil.which("nix"):
+        return [
+            "nix",
+            "--extra-experimental-features",
+            "nix-command flakes",
+            "develop",
+            "--no-update-lock-file",
+            "-c",
+            "ael",
+        ]
+    return None
+
+
+def repin_merged_tree(commits, rel_path, merged_doc, ours_doc, theirs_doc):
+    ael_cmd = find_ael_command()
+    if not ael_cmd:
+        return None
+    base_commit, ours_commit, theirs_commit = commits
+    mt = subprocess.run(
+        [
+            "git",
+            "-c",
+            "merge.ael-pins.driver=true",
+            "merge-tree",
+            "--write-tree",
+            "-z",
+            "--name-only",
+            "--no-messages",
+            f"--merge-base={base_commit}",
+            ours_commit,
+            theirs_commit,
+        ],
+        capture_output=True,
+    )
+    if mt.returncode not in (0, 1) or not mt.stdout:
+        return None
+    parts = mt.stdout.split(b"\0")
+    tree_oid = parts[0].decode("utf-8", errors="replace").strip()
+    if not SHA_RE.fullmatch(tree_oid):
+        return None
+    conflicted = {
+        p.decode("utf-8", errors="replace")
+        for p in parts[1:]
+        if p
+    } - {rel_path}
+
+    if any(p == ".ael" or p.startswith(".ael/") for p in conflicted):
+        return None
+    prior_pinned = pinned_paths(ours_doc) | pinned_paths(theirs_doc)
+    if conflicted & prior_pinned:
+        return None
+
+    with tempfile.TemporaryDirectory(prefix="zdb-ael-pins-") as tmp:
+        archive = git_bytes("archive", tree_oid)
+        with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
+            tar.extractall(tmp, filter="data")
+        pin_target = Path(tmp, rel_path)
+        pin_target.parent.mkdir(parents=True, exist_ok=True)
+        pin_target.write_text(json.dumps(merged_doc, indent=2) + "\n", encoding="utf-8")
+
+        env = dict(os.environ, AEL_NO_DAEMON="1")
+        pin_run = subprocess.run(
+            [*ael_cmd, "pin", "--no-daemon", "--root", tmp],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        if pin_run.returncode != 0 or not pin_target.is_file():
+            return None
+
+        new_doc = load_pins(pin_target)
+        if conflicted & pinned_paths(new_doc):
+            return None
+
+        check_run = subprocess.run(
+            [*ael_cmd, "check", "--no-daemon", "--strict", "--root", tmp],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        if check_run.returncode != 0:
+            return None
+        return pin_target.read_bytes()
+
+
+def main(argv=None):
+    args = sys.argv[1:] if argv is None else list(argv)
+    if len(args) < 3 or len(args) > 4:
+        sys.stderr.write("usage: tools/merge-ael-pins <base> <ours> <theirs> [path]\n")
+        return 2
+    base_file, ours_file, theirs_file = args[0], args[1], args[2]
+    rel_path = args[3] if len(args) == 4 else ".ael/ael.pins"
+
+    try:
+        base_doc = load_pins(base_file)
+        ours_doc = load_pins(ours_file)
+        theirs_doc = load_pins(theirs_file)
+        merged_doc, leaf_conflicts, has_new_entities = merge_json_pins(base_doc, ours_doc, theirs_doc)
+
+        base_oid = blob_oid(base_file)
+        ours_oid = blob_oid(ours_file)
+        theirs_oid = blob_oid(theirs_file)
+        commits = identify_merge_commits(base_oid, ours_oid, theirs_oid, rel_path)
+        if commits is not None:
+            repinned = repin_merged_tree(commits, rel_path, merged_doc, ours_doc, theirs_doc)
+            if repinned is not None:
+                Path(ours_file).write_bytes(repinned)
+                return 0
+            return 1
+
+        if not leaf_conflicts and not has_new_entities:
+            Path(ours_file).write_text(json.dumps(merged_doc, indent=2) + "\n", encoding="utf-8")
+            return 0
+        return 1
+    except Exception as exc:
+        sys.stderr.write(f"merge-ael-pins failed: {exc}\n")
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

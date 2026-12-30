@@ -16,6 +16,8 @@ Each role can read files and search text at the reviewed head or base commit up 
 
 ## Maintainer checks before merging
 
+Submit each independently verifiable single concern (target `<= 1,500` changed lines and `<= 25` files) as a small pull request to `main` and merge it once maintainer review, CI verification, and both `review/defect` and `review/scope` pass on the current head SHA. Reserve multi-track integration branches strictly for tightly coupled cross-component changes that cannot build, pass verification or satisfy the specification independently; never bundle unrelated tracks or multiple waves into one PR.
+
 For a fork contribution that passed triage (`triage/ready`), inspect the patch at its exact head SHA before allowing it to run on self-hosted runners. Once trusted, promote that pinned SHA to a branch in this repository (`tools/adopt-pr <pr> <40-char-sha> --open-pr`), which preserves Git author attribution and opens a linked internal PR. Run verification and the independent reviews on that PR and merge only the checked revision. Manual review dispatch also rejects fork PRs.
 
 For behavior or verifier changes, compare the [counterexample before implementation and the result afterward](preflight.md#before-implementation) with the PR record. Confirm that the same input detects the intended fault and that the expected result and verification scope stayed fixed. Distinguish reference model results from observations of the product.
@@ -32,13 +34,13 @@ For missing results or execution errors, inspect AI review in Actions. To start 
 gh workflow run review.yml --ref main -f pr=42
 ```
 
-Before completing a milestone, supply the 40-character SHA of the ancestor from before work began. You can also rerun the review on a merged integration PR for a retrospective. Check `integration/defect` and `integration/scope` for changes that span components.
+For tightly coupled cross-component work integrated on a shared branch before landing, supply the 40-character SHA of the ancestor from before work began. You can also rerun the review on a merged integration PR for a retrospective. Check `integration/defect` and `integration/scope` for changes that span components.
 
 ```sh
 gh workflow run review.yml --ref main -f pr=42 -f since="$(git rev-parse "$MILESTONE_BASE")"
 ```
 
-If the previous result is available and the base tree, request and review code match, an identical tree reuses that result. A push that adds commits focuses the review on previous findings and the effects of the fixes. When needed to stay within the 1,000,000-byte payload limit, unmodified secondary AEL contracts are replaced with `read_source(revision='base', offset=...)` pointers while keeping `docs/milestones.md`, `.ael/phase1.k` and any modified AEL contracts inline, and diff hunk context tightens from `-U3` to `-U1` without truncating changed lines. If adding the incremental diff would exceed 1,000,000 bytes, the reviewer examines the full current patch and rechecks the previous findings. Other changes trigger a full review. If the required input still exceeds the limit, the review remains incomplete. No patch input is truncated. If the integration cannot be split, supplement it with independent review and record the scope covered.
+If the previous result is available and the request and review code match, an identical tree on the same base reuses that result, and a `main` advance whose changes are disjoint from the pull request's contracts and transitive package dependencies reuses the prior result when the pull request's effective diff is unchanged. A push that adds commits—or updates from `main` across overlapping packages or conflict resolutions—focuses the review on previous findings, the pull request patch changes and related base changes. To avoid unnecessary review churn, update a branch from `main` once when ready to merge rather than repeatedly mid-review. When needed to stay within the 1,000,000-byte payload limit, unmodified secondary AEL contracts are replaced with `read_source(revision='base', offset=...)` pointers while keeping `docs/milestones.md`, `.ael/phase1.k` and any modified AEL contracts inline, and diff hunk context tightens from `-U3` to `-U1` without truncating changed lines. If adding the incremental diff would exceed 1,000,000 bytes, the reviewer examines the full current patch and rechecks the previous findings. Other changes trigger a full review. If the required input still exceeds the limit, the review remains incomplete. No patch input is truncated. If the integration cannot be split, supplement it with independent review and record the scope covered.
 
 ## Maintainer operations
 
