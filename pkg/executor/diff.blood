@@ -190,43 +190,56 @@ priv fn same_primary_key(a: catalog.Table, b: catalog.Table) -> bool fails { cat
         a.primary_deferred == b.primary_deferred
 }
 
-priv fn base_relation_names(base: [Image], schemas: Map<str, str>) -> Set<str> {
+priv fn base_table_names(base: [Image], schemas: Map<str, str>) -> Set<str> {
     let taken: Set<str> = Set.new()
     for image in base {
         let (space, name) = relation_parts(image.storage)
+        taken.insert(relation_name(schemas.get_cloned(space) ?? space, name))
+    }
+    taken
+}
+
+priv fn base_index_names(base: [Image], schemas: Map<str, str>) -> Set<str> {
+    let taken: Set<str> = Set.new()
+    for image in base {
+        let (space, _) = relation_parts(image.storage)
         let mapped = schemas.get_cloned(space) ?? space
-        taken.insert(relation_name(mapped, name))
         if stored_primary(image) is .Some(pk) { taken.insert(relation_name(mapped, pk)) }
         for sec in image.indexes { taken.insert(relation_name(mapped, local_name(sec.index.name))) }
     }
     taken
 }
 
-priv fn fk_target_preserved(base_parent: Image, target_parent: Image, fk: catalog.ForeignKey) -> bool fails { catalog.Error } {
-    let fk_cols: Vec<str> = [fk.target.clone()]
-    for col in fk.targets { fk_cols.push(col.clone()) }
-    let pk_cols: Vec<str> = []
-    for pos in catalog.primary_columns(target_parent.table)? { pk_cols.push(target_parent.table.columns[pos].name.clone()) }
-    if pk_cols == fk_cols && same_primary_key(base_parent.table, target_parent.table)? { return true }
-    let target_oids: Set<u32> = Set.new()
-    for sec in target_parent.indexes { if sec.index.unique { target_oids.insert(sec.id.oid) } }
-    for sec in base_parent.indexes {
-        if sec.id.oid == 0 || !sec.index.unique || !target_oids.contains(sec.id.oid) { continue }
-        let idx_cols: Vec<str> = [base_parent.table.columns[sec.index.column].name.clone()]
-        for pos in sec.index.tail { idx_cols.push(base_parent.table.columns[pos].name.clone()) }
-        if idx_cols == fk_cols { return true }
-    }
-    false
+priv fn index_columns_text(table: catalog.Table, idx: catalog.Index) -> str {
+    if idx.tail.is_empty() { return table.columns[idx.column].name.clone() }
+    let positions: Vec<u64> = [idx.column]
+    for pos in idx.tail { positions.push(pos) }
+    column_list(table, positions)
 }
 
-priv fn kept_foreign_key(base: [Image], target: [Image], inherited: Map<str, u64>, target_by_storage: Map<str, u64>,
-    child_base_idx: u64, child_target: catalog.Table) -> bool fails { catalog.Error } {
-    let .Some(old_fk) = base[child_base_idx].table.reference else { return false }
-    let .Some(new_fk) = child_target.reference else { return false }
-    if old_fk.oid != new_fk.oid || old_fk.validated != new_fk.validated { return false }
-    let .Some(parent_base_idx) = inherited.get_cloned(old_fk.parent) else { return false }
-    let .Some(parent_target_idx) = target_by_storage.get_cloned(old_fk.parent) else { return false }
-    fk_target_preserved(base[parent_base_idx], target[parent_target_idx], new_fk)?
+priv fn single_index_edit(tag: str, table_label: str, table: catalog.Table, idx: catalog.Index) -> std.json.Value {
+    let owned = idx.constraint_oid != 0
+    let action = if tag == "drop_index" { if owned { "drop_unique" } else { tag } }
+        else if owned { "add_unique" }
+        else if idx.unique { "create_unique_index" }
+        else { tag }
+    let parts: Vec<std.json.Value> = [string_value(action), string_value(table_label), string_value(local_name(idx.name)),
+        string_value(index_columns_text(table, idx))]
+    if idx.gist { parts.push(string_value("gist")) }
+    else if idx.hash { parts.push(string_value("hash")) }
+    else if !idx.pattern.is_empty() { parts.push(string_value(idx.pattern)) }
+    array(move parts)
+}
+
+priv struct DeferredRename {
+    kind: str,
+    base_idx: u64,
+    sec_pos: Option<u64>,
+    is_primary: bool,
+    before: str,
+    after: str,
+    before_full: str,
+    after_full: str,
 }
 
 priv fn primary_key_edit(table: catalog.Table, pk_name: str) -> std.json.Value fails { catalog.Error } {
@@ -305,23 +318,13 @@ priv fn Edits.emit(mut edits: Edits, move value: std.json.Value, allocates: bool
     else { edits.prefix.push(move value) }
 }
 
-priv fn index_edits(mut out: Edits, tag: str, source: Image, other: [Secondary]) {
+priv fn index_edits(mut out: Edits, tag: str, source: Image, other: [Secondary], skip_oids: Set<u32> = Set.new()) {
     // An OID names one object on the whole path from the base.
     let present: Set<u32> = Set.new()
     for item in other { present.insert(item.id.oid) }
     for idx in source.indexes {
-        if present.contains(idx.id.oid) { continue }
-        let owned = idx.index.constraint_oid != 0
-        let action = if tag == "drop_index" { if owned { "drop_unique" } else { tag } }
-            else if owned { "add_unique" }
-            else if idx.index.unique { "create_unique_index" }
-            else { tag }
-        let parts: Vec<std.json.Value> = [string_value(action), string_value(source.table.name), string_value(local_name(idx.index.name)),
-            string_value(source.table.columns[idx.index.column].name)]
-        if idx.index.gist { parts.push(string_value("gist")) }
-        else if idx.index.hash { parts.push(string_value("hash")) }
-        else if !idx.index.pattern.is_empty() { parts.push(string_value(idx.index.pattern)) }
-        let value = array(move parts)
+        if idx.id.oid == 0 || present.contains(idx.id.oid) || skip_oids.contains(idx.id.oid) { continue }
+        let value = single_index_edit(tag, source.table.name, source.table, idx.index)
         if tag == "drop_index" { out.prefix.push(move value) }
         else { out.suffix.push(move value) }
     }
@@ -343,10 +346,14 @@ priv fn stored_primary(image: Image) -> Option<str> {
 // Give the base the names of the target. A schema, table or index keeps its
 // OID through a rename. A name that the base already used still appears as
 // a deletion and a creation, so that no edit depends on a scratch name.
-priv fn adopt_names(base: [Image], target: [Image], schemas: Map<str, str>, seq_names: [str], mut out: Edits) -> Vec<Image> fails { catalog.Error } {
+priv fn adopt_names(base: [Image], target: [Image], schemas: Map<str, str>, surviving_seqs: Set<str>, mut out: Edits)
+    -> (Vec<Image>, Vec<Option<str>>, Vec<DeferredRename>) fails { catalog.Error } {
     let result: Vec<Image> = []
-    let taken = base_relation_names(base, schemas)
-    for seq in seq_names { taken.insert(seq.clone()) }
+    let table_taken = base_table_names(base, schemas)
+    for seq in surviving_seqs.items_view() { table_taken.insert(seq.clone()) }
+    let index_taken = base_index_names(base, schemas)
+    let pre_labels: Vec<Option<str>> = Vec.filled(base.len(), .None)
+    let deferred: Vec<DeferredRename> = []
     for image in base {
         let copy = image.clone()
         let (space, name) = relation_parts(image.storage)
@@ -359,9 +366,18 @@ priv fn adopt_names(base: [Image], target: [Image], schemas: Map<str, str>, seq_
     for i in 0..result.len() {
         let .Some(at) = by_oid.get_cloned(result[i].id.oid) else { continue }
         let image = target[at]
-        if taken.contains(image.storage) || image.table.view.is_empty() != result[i].table.view.is_empty() { continue }
-        taken.insert(image.storage.clone())
-        rename_edit(mut out, if image.table.view.is_empty() { "table" } else { "view" }, [display_name(result[i].storage), display_name(image.storage)])
+        if table_taken.contains(image.storage) || image.table.view.is_empty() != result[i].table.view.is_empty() { continue }
+        table_taken.insert(image.storage.clone())
+        let old_storage = result[i].storage.clone()
+        let kind = if image.table.view.is_empty() { "table" } else { "view" }
+        if index_taken.contains(image.storage) {
+            pre_labels[i] = .Some(display_name(old_storage))
+            deferred.push(.{ kind, base_idx: i, sec_pos: .None, is_primary: false,
+                before: display_name(old_storage), after: display_name(image.storage),
+                before_full: old_storage, after_full: image.storage.clone() })
+        } else {
+            rename_edit(mut out, kind, [display_name(old_storage), display_name(image.storage)])
+        }
         result[i].storage = image.storage.clone()
     }
     for i in 0..result.len() { renamed.insert(base[i].storage.clone(), result[i].storage.clone()) }
@@ -384,32 +400,92 @@ priv fn adopt_names(base: [Image], target: [Image], schemas: Map<str, str>, seq_
         let current = stored_primary(target[at])
         if primary is .Some(before) && current is .Some(after) && same_primary_key(result[i].table, target[at].table)? && before != after {
             let dest_pk = relation_name(space, after)
-            if taken.contains(dest_pk) {
-                mark_recreated_primary(mut result[i].table)
-            } else {
-                taken.insert(dest_pk)
-                rename_edit(mut out, "index", [label.clone(), before.clone(), after.clone()])
+            if !table_taken.contains(dest_pk) && !index_taken.contains(dest_pk) && pre_labels[i].is_none() {
+                index_taken.insert(dest_pk)
+                rename_edit(mut out, "index", [label.clone(), before, after.clone()])
                 result[i].primary = .Some(after)
+            } else {
+                deferred.push(.{ kind: "index", base_idx: i, sec_pos: .None, is_primary: true,
+                    before: before.clone(), after: after.clone(),
+                    before_full: relation_name(space, before), after_full: dest_pk })
             }
         }
         let indexes: Map<u32, u64> = Map.new()
         for j in 0..target[at].indexes.len() { indexes.insert(target[at].indexes[j].id.oid, j) }
-        for item in mut result[i].indexes {
-            let .Some(j) = indexes.get_cloned(item.id.oid) else { continue }
+        for k in 0..result[i].indexes.len() {
+            let .Some(j) = indexes.get_cloned(result[i].indexes[k].id.oid) else { continue }
             let other = target[at].indexes[j]
+            let before_local = local_name(result[i].indexes[k].index.name)
             let other_local = local_name(other.index.name)
-            if other_local == local_name(item.index.name) { continue }
+            if other_local == before_local { continue }
             let dest_idx = relation_name(space, other_local)
-            if taken.contains(dest_idx) {
-                item.id.oid = 0
-                continue
+            if !table_taken.contains(dest_idx) && !index_taken.contains(dest_idx) && pre_labels[i].is_none() {
+                index_taken.insert(dest_idx)
+                rename_edit(mut out, "index", [label.clone(), before_local, other_local])
+                result[i].indexes[k].index.name = other.index.name.clone()
+            } else {
+                deferred.push(.{ kind: "index", base_idx: i, sec_pos: .Some(k), is_primary: false,
+                    before: before_local.clone(), after: other_local,
+                    before_full: relation_name(space, before_local), after_full: dest_idx })
             }
-            taken.insert(dest_idx)
-            rename_edit(mut out, "index", [label.clone(), local_name(item.index.name), other_local])
-            item.index.name = other.index.name.clone()
         }
     }
-    result
+    (result, pre_labels, deferred)
+}
+
+priv fn plan_deferred_renames(mut base: Vec<Image>, target: [Image], inherited: Map<str, u64>,
+    pre_labels: [Option<str>], surviving_seqs: Set<str>, move pending: Vec<DeferredRename>)
+    -> (Vec<DeferredRename>, Set<u32>, Set<str>) fails { catalog.Error } {
+    let planned: Vec<DeferredRename> = []
+    let broken_sec_oids: Set<u32> = Set.new()
+    let broken_fk_parents: Set<str> = Set.new()
+    if pending.is_empty() { return (planned, broken_sec_oids, broken_fk_parents) }
+    let occupied: Set<str> = Set.new()
+    for seq in surviving_seqs.items_view() { occupied.insert(seq.clone()) }
+    for d in pending { if d.kind != "index" { occupied.insert(d.before_full.clone()) } }
+    for image in target {
+        let .Some(i) = inherited.get_cloned(image.storage) else { continue }
+        if pre_labels[i].is_none() { occupied.insert(base[i].storage.clone()) }
+        let (sp, _) = relation_parts(base[i].storage)
+        if base[i].primary is .Some(pk) && stored_primary(image).is_some() && same_primary_key(base[i].table, image.table)? {
+            occupied.insert(relation_name(sp, pk))
+        }
+        let target_sec: Set<u32> = Set.new()
+        for item in image.indexes { target_sec.insert(item.id.oid) }
+        for sec in base[i].indexes {
+            if target_sec.contains(sec.id.oid) { occupied.insert(relation_name(sp, local_name(sec.index.name))) }
+        }
+    }
+    while !pending.is_empty() {
+        let ready: Option<u64> = for idx in 0..pending.len() {
+            if !occupied.contains(pending[idx].after_full) { break .Some(idx) }
+        } else { .None }
+        if ready is .Some(idx) {
+            let d = pending.remove(idx) ?? fail catalog.Error.Corrupt
+            let _ = occupied.remove(d.before_full)
+            occupied.insert(d.after_full.clone())
+            planned.push(move d)
+            continue
+        }
+        let victim = for idx in 0..pending.len() {
+            if pending[idx].sec_pos is .Some(k) && !base[pending[idx].base_idx].indexes[k].index.unique { break idx }
+        } else {
+            for idx in 0..pending.len() {
+                if pending[idx].sec_pos.is_some() { break idx }
+            } else { 0u64 }
+        }
+        let d = pending.remove(victim) ?? fail catalog.Error.Corrupt
+        let _ = occupied.remove(d.before_full)
+        if d.sec_pos is .Some(k) {
+            let sec = base[d.base_idx].indexes[k]
+            broken_sec_oids.insert(sec.id.oid)
+            if sec.index.unique { broken_fk_parents.insert(base[d.base_idx].storage.clone()) }
+        } else if d.is_primary {
+            mark_recreated_primary(mut base[d.base_idx].table)
+            broken_fk_parents.insert(base[d.base_idx].storage.clone())
+        }
+    }
+    (planned, broken_sec_oids, broken_fk_parents)
 }
 
 // Match on the stored key and creation identity. A view cannot outlive the
@@ -499,8 +575,9 @@ priv fn side_edits(db: branches.Database, readers: branches.Comparison, original
     }
     let before = view_sequences(db, original)?
     let after = view_sequences(db, reader)?
-    let base_relations = base_relation_names(common, moved)
-    let base_seq_names: Vec<str> = []
+    let base_tables_and_indexes = base_table_names(common, moved)
+    for idx_name in base_index_names(common, moved).items_view() { base_tables_and_indexes.insert(idx_name.clone()) }
+    let surviving_seqs: Set<str> = Set.new()
     let sequence_oids: Set<u32> = Set.new()
     let sequences: Map<str, Sequence> = Map.new()
     for (name, seq) in after { sequences.insert(name.clone(), seq) }
@@ -508,8 +585,8 @@ priv fn side_edits(db: branches.Database, readers: branches.Comparison, original
         sequence_oids.insert(seq.oid)
         let (space, local) = relation_parts(label)
         let name = relation_name(moved.get_cloned(space) ?? space, local)
-        base_seq_names.push(name.clone())
         if sequences.get_cloned(name) is .Some(next) && next.oid == seq.oid {
+            surviving_seqs.insert(name.clone())
             if next != seq { items.prefix.push(array([string_value("alter_sequence"), string_value(display_name(name))])) }
         } else { items.prefix.push(array([string_value("drop_sequence"), string_value(display_name(name))])) }
     }
@@ -517,27 +594,62 @@ priv fn side_edits(db: branches.Database, readers: branches.Comparison, original
         if sequence_oids.contains(seq.oid) { continue }
         let (seq_space, _) = relation_parts(name)
         let seq_edit = array([string_value("create_sequence"), string_value(display_name(name))])
-        if base_relations.contains(name) || created.contains(seq_space) { items.suffix.push(move seq_edit) }
-        else { items.prefix.push(move seq_edit) }
+        if base_tables_and_indexes.contains(name) || created.contains(seq_space) { items.suffix.push(move seq_edit) }
+        else { surviving_seqs.insert(name.clone()); items.prefix.push(move seq_edit) }
     }
     let target = displayed(move executor.schemas(db, reader)?.0)
-    let base = adopt_names(common, target, moved, base_seq_names, mut items)?
+    let (base, pre_labels, pending_renames) = adopt_names(common, target, moved, surviving_seqs, mut items)?
     let inherited = inherited_tables(base, target)
-    let target_by_storage: Map<str, u64> = Map.new()
-    for idx in 0..target.len() { target_by_storage.insert(target[idx].storage.clone(), idx) }
+    let (planned_renames, cycle_broken_sec_oids, broken_fk_parents) =
+        plan_deferred_renames(mut base, target, inherited, pre_labels, surviving_seqs, move pending_renames)?
     // Release a reference before the key or table that it needs can go.
     for image in target {
         let .Some(i) = inherited.get_cloned(image.storage) else { continue }
         let .Some(fk) = base[i].table.reference else { continue }
-        if kept_foreign_key(base, target, inherited, target_by_storage, i, image.table)? { continue }
-        items.prefix.push(array([string_value("drop_foreign_key"), string_value(base[i].table.name), string_value(fk.name)]))
+        if image.table.reference is .Some(kept) && kept.oid == fk.oid && kept.validated == fk.validated &&
+            inherited.contains(fk.parent) && !broken_fk_parents.contains(fk.parent) { continue }
+        let tbl_label = pre_labels[i].clone() ?? base[i].table.name.clone()
+        items.prefix.push(array([string_value("drop_foreign_key"), string_value(tbl_label), string_value(fk.name)]))
     }
     drop_tables(db, original, common, base, inherited, mut items)?
     for image in target {
         let .Some(i) = inherited.get_cloned(image.storage) else { continue }
         let pk_changed = !same_primary_key(base[i].table, image.table)?
         if base[i].primary is .Some(name) && (stored_primary(image).is_none() || pk_changed) {
-            items.prefix.push(array([string_value("drop_primary_key"), string_value(base[i].table.name), string_value(name)]))
+            let tbl_label = pre_labels[i].clone() ?? base[i].table.name.clone()
+            items.prefix.push(array([string_value("drop_primary_key"), string_value(tbl_label), string_value(name)]))
+        }
+    }
+    let early_dropped_oids: Set<u32> = Set.new()
+    if !planned_renames.is_empty() || !cycle_broken_sec_oids.is_empty() {
+        let claimed: Set<str> = Set.new()
+        for d in planned_renames { claimed.insert(d.after_full.clone()) }
+        for image in target {
+            let .Some(i) = inherited.get_cloned(image.storage) else { continue }
+            let present: Set<u32> = Set.new()
+            for item in image.indexes { present.insert(item.id.oid) }
+            let (sp, _) = relation_parts(base[i].storage)
+            let tbl_label = pre_labels[i].clone() ?? base[i].table.name.clone()
+            for k in 0..base[i].indexes.len() {
+                let oid = base[i].indexes[k].id.oid
+                let full = relation_name(sp, local_name(base[i].indexes[k].index.name))
+                let drop_early = cycle_broken_sec_oids.contains(oid) || (!present.contains(oid) && claimed.contains(full))
+                if !drop_early { continue }
+                items.prefix.push(single_index_edit("drop_index", tbl_label, base[i].table, base[i].indexes[k].index))
+                early_dropped_oids.insert(oid)
+                if cycle_broken_sec_oids.contains(oid) { base[i].indexes[k].id.oid = 0 }
+            }
+        }
+        for d in planned_renames {
+            if d.kind == "index" {
+                let tbl_label = pre_labels[d.base_idx].clone() ?? base[d.base_idx].table.name.clone()
+                rename_edit(mut items, "index", [tbl_label, d.before.clone(), d.after.clone()])
+                if d.is_primary { base[d.base_idx].primary = .Some(d.after.clone()) }
+                else if d.sec_pos is .Some(k) { base[d.base_idx].indexes[k].index.name = d.after_full.clone() }
+            } else {
+                rename_edit(mut items, d.kind, [d.before.clone(), d.after.clone()])
+                pre_labels[d.base_idx] = .None
+            }
         }
     }
     for name in gone { items.prefix.push(array([string_value("drop_schema"), string_value(name)])) }
@@ -568,7 +680,9 @@ priv fn side_edits(db: branches.Database, readers: branches.Comparison, original
         let table = image.table
         let name = string_value(table.name)
         let previous = inherited.get_cloned(image.storage)
-        let existing_fk = previous is .Some(prior) && kept_foreign_key(base, target, inherited, target_by_storage, prior, table)?
+        let existing_fk = previous is .Some(prior) && base[prior].table.reference is .Some(old) &&
+            table.reference is .Some(new) && old.oid == new.oid && old.validated == new.validated &&
+            inherited.contains(old.parent) && !broken_fk_parents.contains(old.parent)
         if table.reference is .Some(fk) && !existing_fk {
             references.push(array([string_value("add_foreign_key"), name.clone(), string_value(fk.name),
                 string_value(table.columns[fk.column].name), string_value(fk.parent), string_value(fk.target),
@@ -587,7 +701,7 @@ priv fn side_edits(db: branches.Database, readers: branches.Comparison, original
             if (stored_primary(old).is_none() || pk_changed) && stored_primary(image) is .Some(pk_name) && !inline_added_pk {
                 items.suffix.push(primary_key_edit(table, pk_name)?)
             }
-            index_edits(mut items, "drop_index", old, image.indexes)
+            index_edits(mut items, "drop_index", old, image.indexes, early_dropped_oids)
             index_edits(mut items, "create_index", image, old.indexes)
             delta_table_edits(db, original, reader, has_heap_deltas, heap_deltas, common[i].storage, old.table, image.storage, table)?
         } else {
