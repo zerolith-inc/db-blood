@@ -79,7 +79,7 @@ priv fn apply_tail_entry(mut catalog: Catalog, mut observed: u64, data: Vec<u8>)
         return
     }
     if std.bytes.starts_with(data, "ZBX1") { replay_elapsed(mut catalog, data)?; return }
-    let (version, time, edit) = decode_edit(data)?
+    let (version, time, edit) = decode_edit(data, catalog)?
     if time < observed { fail Error.Corrupt }
     observed = time
     try { publish(mut catalog, version, time, edit)? } catch { _ => fail Error.Corrupt }
@@ -145,10 +145,7 @@ priv fn select_cut(c: Catalog, now: u64, view: View) -> u64 fails { Error } {
 
 priv fn prepare(c: Catalog, now: u64, command: Command, actor: Option<Actor>) -> Edit fails { Error } {
     match command {
-        .Write { branch, changes } => match actor {
-            .Some(a) => .Sql { branch, changes: sorted(changes), actor: a.clone() },
-            .None => .Write { branch, changes: sorted(changes) },
-        },
+        .Write { branch, changes } => prepare_write(c, branch, changes, .None, actor)?,
         .Fork { branch, at, name } => .Fork { name: name.clone(), source: resolve(c, branch, at, now)? },
         .Pin { branch, at, name } => .Pin { name: name.clone(), source: resolve(c, branch, at, now)? },
         .Restore { pin, name } => .Fork { name: name.clone(), source: select_cut(c, now, .Snapshot(pin))? },
@@ -167,7 +164,8 @@ priv fn start_publication(mut db: Database, now: u64) needs { std.sys.Fs, commit
 pub fn Database.write_charged(mut db: Database, now: u64, branch: u64, changes: Vec<types.Change>, charge: WorkCharge, actor: Option<Actor> = .None)
     -> u64 needs { std.sys.Fs, commit.Events } fails { std.sys.IoError, commit.Error, Error } {
     start_publication(mut db, now)?
-    append_edit(mut db, now, .ChargedWrite { branch, changes: sorted(changes), charge: charge.clone(), actor: actor.clone() })?
+    let edit = prepare_write(db.catalog, branch, changes, .Some(charge.clone()), actor)?
+    append_edit(mut db, now, edit)?
     db.catalog.version
 }
 
@@ -178,15 +176,16 @@ pub struct BatchWrite {
     actor: Option<Actor> = .None,
 }
 
-priv fn prepare_batch_write(w: BatchWrite) -> Edit fails { Error } {
-    let ordered = sorted(w.changes)
+priv fn prepare_write(c: Catalog, branch: u64, changes: Vec<types.Change>, cost: Option<WorkCharge>, actor: Option<Actor>) -> Edit fails { Error } {
+    let ordered = sorted(changes)
+    let spans = share_values(c, branch, mut ordered)?
     if ordered.is_empty() { fail Error.Invalid }
-    if w.charge is .Some(charge) {
-        return .ChargedWrite { branch: w.branch, changes: move ordered, charge: charge.clone(), actor: w.actor.clone() }
+    if cost is .Some(charge) {
+        return .ChargedWrite { branch, spans: move spans, changes: move ordered, charge: charge.clone(), actor: actor.clone() }
     }
-    match w.actor {
-        .Some(a) => .Sql { branch: w.branch, changes: move ordered, actor: a.clone() },
-        .None => .Write { branch: w.branch, changes: move ordered },
+    match actor {
+        .Some(a) => .Sql { branch, spans: move spans, changes: move ordered, actor: a.clone() },
+        .None => .Write { branch, spans: move spans, changes: move ordered },
     }
 }
 
@@ -215,7 +214,8 @@ priv fn prepare_batch_frames(mut db: Database, now: u64, writes: [BatchWrite]) -
     let frames: Vec<Vec<u8>> = Vec.with_capacity(writes.len())
     let spent = db.catalog.spent.clone()
     for idx in 0..writes.len() {
-        let edit = prepare_batch_write(writes[idx])?
+        let w = writes[idx]
+        let edit = prepare_write(db.catalog, w.branch, w.changes, w.charge, w.actor)?
         if sql_actor(edit) is .Some(actor) && !valid_actor(actor) { fail Error.Invalid }
         let root_i = live_root(db.catalog, writes[idx].branch)?
         if expired(db.catalog.live[root_i], now) { fail Error.Invalid }
@@ -515,7 +515,7 @@ pub fn Database.get_cold(mut db: Database, reader: u64, key: Vec<u8>) -> Option<
             let end = revision_end(db.catalog, history, at)
             if end > 0 {
                 let hit = history[end - 1]
-                return row_value(db.catalog.nodes[hit.node], hit.row)
+                return row_value(db.catalog, hit)
             }
         }
         let i = line.frozen.len()
@@ -535,7 +535,7 @@ pub fn Database.get_cold(mut db: Database, reader: u64, key: Vec<u8>) -> Option<
                 }?
                 if move found is .Some((ver, val)) && ver <= at { return move val }
             } else if line.frozen[i].index.find(db.catalog.nodes[node_slot].changes, key) is .Some(row) {
-                return row_value(db.catalog.nodes[node_slot], row)
+                return row_value(db.catalog, .{ node: node_slot, row })
             }
         }
         at = parent_cut(db.catalog, branch)
@@ -563,7 +563,7 @@ pub fn Database.scan_cold(mut db: Database, reader: u64, lower: Vec<u8>, upper: 
             let end = revision_end(db.catalog, history, at)
             if end > 0 && !latest.contains(key) {
                 let hit = history[end - 1]
-                latest.insert(key.clone(), row_value(db.catalog.nodes[hit.node], hit.row))
+                latest.insert(key.clone(), row_value(db.catalog, hit))
             }
         }
         let i = line.frozen.len()
@@ -594,7 +594,7 @@ pub fn Database.scan_cold(mut db: Database, reader: u64, lower: Vec<u8>, upper: 
                         let key = rows[j].key
                         if upper is .Some(end) && std.bytes.cmp(key, end) != .Less { break }
                         if !latest.contains(key) {
-                            latest.insert(key.clone(), row_value(db.catalog.nodes[node_slot], j))
+                            latest.insert(key.clone(), row_value(db.catalog, .{ node: node_slot, row: j }))
                         }
                     }
                 }
@@ -775,9 +775,9 @@ priv fn read_cold_indexed_row(database: types.DatabaseId, header: (u64, u64), no
 priv fn cold_value(db: Database, mut cache: storage.BlockCache, mut window: ColdWindow, hit: Revision)
     -> Option<Vec<u8>> needs { std.sys.Fs } fails { Error } {
     let node = db.catalog.nodes[hit.node]
-    let .Some(header) = window.header else { return row_value(node, hit.row) }
+    let .Some(header) = window.header else { return row_value(db.catalog, hit) }
     let .Some(run) = db.cold_headers.get_view(header) else { fail Error.Corrupt }
-    let .Indexed(indexed_run) = run else { return row_value(node, hit.row) }
+    let .Indexed(indexed_run) = run else { return row_value(db.catalog, hit) }
     read_cold_indexed_row(db.database, header, node, hit.row, indexed_run, mut cache, mut window, true) { off, len =>
         fetch_local_run_range(db, node.id, off, len)?
     }?

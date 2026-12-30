@@ -1,0 +1,100 @@
+namespace branches
+
+// A WAL-tail row can borrow both ends of one immutable literal. Its value
+// slot holds only the intervening bytes (including an empty put). Slot
+// addresses are valid until compaction, while the journal names the run ID.
+priv const SHARED: u32 = 0xffff_fffe
+priv const MIN_SHARED: u64 = 2048
+
+@derive(Copy, Eq, Show)
+priv struct Span {
+    row: u64, id: u64, source: Revision, prefix: u64, suffix: u64, crc: u32,
+}
+
+priv fn shared_span(node: Node, row: u64) -> Option<Span> {
+    if node.spans.is_empty() { return .None }
+    let pos = node.spans.view_of().partition_point { s => s.row < row }
+    if pos == node.spans.len() || node.spans[pos].row != row { return .None }
+    .Some(node.spans[pos])
+}
+
+// Accept only a small replacement. Compare the long suffix in one slice
+// operation, then extend backwards through at most INLINE_LIMIT more bytes.
+priv fn shared_ends(old: [u8], data: [u8]) -> Option<(u64, u64)> {
+    let prefix = std.bytes.common_prefix_len(old, data)
+    let n = std.num.min(old.len(), data.len()) - prefix
+    let suffix = std.u64.saturating_sub(data.len() - prefix, storage.INLINE_LIMIT)
+    if suffix > n || !std.bytes.eq(old[old.len() - suffix..], data[data.len() - suffix..]) { return .None }
+    while suffix < n && old[old.len() - suffix - 1] == data[data.len() - suffix - 1] {
+        suffix += 1
+    }
+    if prefix + suffix < MIN_SHARED { return .None }
+    .Some((prefix, suffix))
+}
+
+priv fn share_values(c: Catalog, branch: u64, mut changes: Vec<types.Change>) -> Vec<Span> fails { Error } {
+    let spans: Vec<Span> = []
+    for i in 0..changes.len() {
+        let .Some(data) = changes[i].value else { continue }
+        if data.len() < MIN_SHARED { continue }
+        let cut = c.live[live_root(c, branch)?].cut
+        let .Some(hit) = revision(c, cut, changes[i].key) else { continue }
+        let source = if shared_span(c.nodes[hit.node], hit.row) is .Some(s) { s.source } else { hit }
+        let node = c.nodes[source.node]
+        if !has_value(node, source.row) { continue }
+        let old = external_slice(node, source.row)?
+        let .Some((prefix, suffix)) = shared_ends(old, data) else { continue }
+        spans.push(.{ row: i, id: node.id, source, prefix, suffix, crc: std.hash.crc32c(old) })
+        let literal = data.view_of()[prefix..data.len() - suffix].to_vec()
+        changes[i].value = .Some(move literal)
+    }
+    move spans
+}
+
+// A group may have multiple writes to one key prepared against the same
+// published base. Resolve the exact ancestor, never the latest prior frame.
+priv fn read_span(c: Catalog, branch: u64, key: Vec<u8>, row: u64, mut r: std.bytes.Reader) -> Option<Span> {
+    let id = r.u64_le()?
+    let prefix = r.u32_le()?.to_u64()
+    let suffix = r.u32_le()?.to_u64()
+    let crc = r.u32_le()?
+    let slot = c.index.nodes.get_cloned(id)?
+    let root = c.index.live.get_cloned(branch)?
+    if common_base(c, c.live[root].cut, id) != id { return .None }
+    let node = c.nodes[slot]
+    let pos = node.changes.view_of().partition_point { item => std.bytes.cmp(item.key, key) == .Less }
+    if pos == node.changes.len() || node.changes[pos].key != key ||
+        shared_span(node, pos).is_some() || !has_value(node, pos) { return .None }
+    let .Ok(old) = try external_slice(node, pos) else { return .None }
+    if prefix + suffix < MIN_SHARED || prefix + suffix > old.len() || std.hash.crc32c(old) != crc { return .None }
+    .Some(.{ row, id, source: .{ node: slot, row: pos }, prefix, suffix, crc })
+}
+
+priv fn row_value(c: Catalog, hit: Revision) -> Option<Vec<u8>> {
+    let node = c.nodes[hit.node]
+    let .Some(s) = shared_span(node, hit.row) else { return node.payload.value(node.changes, hit.row) }
+    let literal = node.changes[hit.row].value?
+    let .Ok(old) = try external_slice(c.nodes[s.source.node], s.source.row) else { return .None }
+    let out = Vec.with_capacity_u8(s.prefix + literal.len() + s.suffix)
+    out.push_bytes(old[..s.prefix])
+    out.push_bytes(literal)
+    out.push_bytes(old[old.len() - s.suffix..])
+    .Some(move out)
+}
+
+// Checkpoints and detached worker chunks may outlive or renumber the
+// source. Materialize only surviving rows before crossing that boundary.
+priv fn detached_node(c: Catalog, i: u64) -> Node {
+    let out = c.nodes[i].clone()
+    for s in c.nodes[i].spans {
+        out.changes[s.row].value = row_value(c, .{ node: i, row: s.row })
+    }
+    out.spans = []
+    move out
+}
+
+priv fn detached_nodes(c: Catalog, start: u64, end: u64) -> Vec<Node> {
+    let out: Vec<Node> = Vec.with_capacity(end - start)
+    for i in start..end { out.push(detached_node(c, i)) }
+    move out
+}

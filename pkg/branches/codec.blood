@@ -16,10 +16,12 @@ priv fn read_name(mut r: std.bytes.Reader) -> Option<Vec<u8>> {
     .Some(r.take(n)?.to_vec())
 }
 
-priv fn put_changes(mut out: Vec<u8>, changes: Vec<types.Change>) fails { Error } {
+priv fn put_changes(mut out: Vec<u8>, changes: Vec<types.Change>, spans: [Span] = []) fails { Error } {
     let limit = commit.MAX_ENTRY_SIZE
     if changes.len() > limit / 8 || changes.len() > std.u32.MAX.to_u64() { fail .Invalid }
     out.push_u32_le(changes.len().to_u32())
+    let logical = out.len()
+    let j = 0u64
     for i in 0..changes.len() {
         let change = changes[i]
         if i > 0 && std.bytes.cmp(changes[i - 1].key, change.key) != .Less { fail .Invalid }
@@ -28,27 +30,53 @@ priv fn put_changes(mut out: Vec<u8>, changes: Vec<types.Change>) fails { Error 
             .None => 0u64,
         }
         let bytes = 8 + change.key.len() + size
-        if bytes > commit.MAX_ENTRY_SIZE || out.len() + bytes > limit { fail .Invalid }
+        let shared = j < spans.len() && spans[j].row == i
+        logical += bytes
+        if shared { logical += spans[j].prefix + spans[j].suffix }
+        if logical > limit { fail .Invalid }
         out.push_u32_le(change.key.len().to_u32())
-        out.push_u32_le(if change.value is .None { DELETE } else { size.to_u32() })
+        out.push_u32_le(if shared { SHARED } else if change.value is .None { DELETE } else { size.to_u32() })
         out.push_bytes(change.key)
+        if shared {
+            let s = spans[j]
+            out.push_u64_le(s.id)
+            out.push_u32_le(s.prefix.to_u32())
+            out.push_u32_le(s.suffix.to_u32())
+            out.push_u32_le(s.crc)
+            out.push_u32_le(size.to_u32())
+            j += 1
+        }
         if change.value is .Some(v) { out.push_bytes(v) }
     }
 }
 
-priv fn read_changes(mut r: std.bytes.Reader, count: u64) -> Option<Vec<types.Change>> {
+priv fn read_changes(mut r: std.bytes.Reader, count: u64, c: Catalog, branch: Option<u64>)
+    -> Option<(Vec<types.Change>, Vec<Span>)> {
     if count > r.remaining() / 8 { return .None }
     let changes: Vec<types.Change> = []
+    let spans: Vec<Span> = []
+    let logical = r.pos()
     for i in 0..count {
         let n = r.u32_le()?.to_u64()
         let m = r.u32_le()?
-        if 8 + n + (if m == DELETE { 0u64 } else { m.to_u64() }) > commit.MAX_ENTRY_SIZE { return .None }
+        logical += 8 + n
+        if logical > commit.MAX_ENTRY_SIZE { return .None }
         let key = r.take(n)?.to_vec()
         if i > 0 && std.bytes.cmp(changes[i - 1].key, key) != .Less { return .None }
-        let value: Option<Vec<u8>> = if m == DELETE { .None } else { .Some(r.take(m.to_u64())?.to_vec()) }
+        let size = if m == SHARED {
+            let s = read_span(c, branch?, key, i, mut r)?
+            let len = r.u32_le()?.to_u64()
+            if len > storage.INLINE_LIMIT { return .None }
+            spans.push(s)
+            logical += s.prefix + s.suffix
+            len
+        } else if m == DELETE { 0u64 } else { m.to_u64() }
+        logical += size
+        if logical > commit.MAX_ENTRY_SIZE { return .None }
+        let value: Option<Vec<u8>> = if m == DELETE { .None } else { .Some(r.take(size)?.to_vec()) }
         changes.push(.{ key, value })
     }
-    .Some(changes)
+    .Some((move changes, move spans))
 }
 
 priv fn put_directory_edit(mut out: Vec<u8>, edit: Edit) fails { Error } {
@@ -91,7 +119,7 @@ priv fn encode_edit(version: u64, time: u64, edit: Edit) -> Vec<u8> fails { Erro
             out.push(6)
             put_receipt(mut out, item)?
         },
-        .Write { branch, changes } | .Sql { branch, changes, .. } | .ChargedWrite { branch, changes, .. } => {
+        .Write { branch, changes, spans } | .Sql { branch, changes, spans, .. } | .ChargedWrite { branch, changes, spans, .. } => {
             out.push(if edit is .ChargedWrite { .. } { 7 } else { 1 })
             out.push_u64_le(branch)
             if edit is .ChargedWrite { charge, .. } { put_charge(mut out, charge)? }
@@ -100,14 +128,14 @@ priv fn encode_edit(version: u64, time: u64, edit: Edit) -> Vec<u8> fails { Erro
                 out.push_u32_le(std.u32.MAX)
                 put_actor(mut out, actor)?
             }
-            put_changes(mut out, changes)?
+            put_changes(mut out, changes, spans)?
         },
         _ => put_directory_edit(mut out, edit)?,
     }
     out
 }
 
-priv fn parse_edit(mut r: std.bytes.Reader) -> Option<(u64, u64, Edit)> {
+priv fn parse_edit(mut r: std.bytes.Reader, c: Catalog) -> Option<(u64, u64, Edit)> {
     if !std.bytes.eq(r.take(4)?, "ZBE1") { return .None }
     let version = r.u64_le()?
     let time = r.u64_le()?
@@ -115,7 +143,7 @@ priv fn parse_edit(mut r: std.bytes.Reader) -> Option<(u64, u64, Edit)> {
     if kind == 8 {
         let receipt = read_receipt(mut r)?
         let count = r.u32_le()?
-        return .Some((version, time, .Materialized { receipt, changes: read_changes(mut r, count.to_u64())? }))
+        return .Some((version, time, .Materialized { receipt, changes: read_changes(mut r, count.to_u64(), c, .None)?.0 }))
     }
     if kind == 6 { return .Some((version, time, .Managed(read_receipt(mut r)?))) }
     let id = r.u64_le()?
@@ -131,20 +159,20 @@ priv fn parse_edit(mut r: std.bytes.Reader) -> Option<(u64, u64, Edit)> {
                 actor = .Some(a)
                 count = r.u32_le()?
             }
-            let changes = read_changes(mut r, count.to_u64())?
-            if charge is .Some(cost) { .ChargedWrite { branch: id, charge: cost, actor, changes } }
-            else if actor is .Some(a) { .Sql { branch: id, changes, actor: a } }
-            else { .Write { branch: id, changes } }
+            let (changes, spans) = read_changes(mut r, count.to_u64(), c, .Some(id))?
+            if charge is .Some(cost) { .ChargedWrite { branch: id, spans, charge: cost, actor, changes } }
+            else if actor is .Some(a) { .Sql { branch: id, spans, changes, actor: a } }
+            else { .Write { branch: id, spans, changes } }
         },
         _ => read_directory_edit(mut r, kind, id)?,
     }
     .Some((version, time, edit))
 }
 
-priv fn decode_edit(bytes: Vec<u8>) -> (u64, u64, Edit) fails { Error } {
+priv fn decode_edit(bytes: Vec<u8>, c: Catalog = initial()) -> (u64, u64, Edit) fails { Error } {
     if bytes.len() > commit.MAX_ENTRY_SIZE { fail .Corrupt }
     let r = std.bytes.Reader.new(bytes)
-    let .Some(row) = parse_edit(mut r) else { fail .Corrupt }
+    let .Some(row) = parse_edit(mut r, c) else { fail .Corrupt }
     if !r.is_empty() { fail .Corrupt }
     row
 }

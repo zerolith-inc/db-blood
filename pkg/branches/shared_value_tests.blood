@@ -1,0 +1,186 @@
+namespace branches
+
+priv fn wide_change(width: u64, marker: u8, fill: u8 = 65) -> types.Change {
+    let value = Vec.filled(width, fill)
+    value[16] = marker
+    .{ key: [1], value: .Some(move value) }
+}
+
+@tag("live")
+test "point writes share wide immutable bytes without growing narrow frames" {
+    provide { std.sys.Host, commit.Silent } {
+        for width in [32u64, 4096, 65536] {
+            let tmp = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let path = tmp.join("db")?
+            std.sys.Fs.make_dir_all(path)?
+            let database: types.DatabaseId = .{ bytes: [35; 16] }
+            let db = Database.open(path, .Create, database)?
+            defer Database.close(move db)
+            let wal_path = "$path/log2-0/wal.v2"
+            let _ = db.apply(1, .Write { branch: 0, changes: [wide_change(width, 1)] })?
+            let first = std.sys.Fs.stat(wal_path)?.len
+            for i in 2..=33 {
+                let _ = db.write_batch(i, [BatchWrite { branch: 0, changes: [wide_change(width, i.to_u8())] }])?
+            }
+            let delta = std.sys.Fs.stat(wal_path)?.len - first
+            assert db.latest(0, [1])? == wide_change(width, 33).value
+            if width == 32 { assert delta == first * 32 }
+            else { assert delta <= 160 * 32 }
+            let _ = db.apply(34, .Write { branch: 0, changes: [wide_change(width, 34, 66)] })?
+            assert std.sys.Fs.stat(wal_path)?.len == first * 2 + delta
+        }
+    }
+}
+
+test "shared edits require an intact earlier literal at the same key on the same path" {
+    let c = initial()
+    let first = Edit.Write { branch: 0, changes: [wide_change(4096, 1)] }
+    publish(mut c, 1, 1, first)?
+    let frame = encode_edit(2, 2, prepare_write(c, 0, [wide_change(4096, 2)], .None, .None)?)?
+    assert frame.len() < 100
+    let (_, _, edit) = decode_edit(frame, c)?
+    assert (try decode_edit(frame)) is .Err(Error.Corrupt)
+    for end in 0..frame.len() {
+        assert (try decode_edit(frame.slice(0, end), c)) is .Err(Error.Corrupt)
+    }
+    // Key, anchor ID, lengths, CRC and literal length after the fixed write header.
+    for offset in [41u64, 42, 53, 57, 58, 65] {
+        let bad = frame.clone()
+        bad[offset] ^= 128
+        assert (try decode_edit(bad, c)) is .Err(Error.Corrupt)
+    }
+    let damaged = initial()
+    publish(mut damaged, 1, 1, .Write { branch: 0, changes: [wide_change(4096, 1, 66)] })?
+    assert (try decode_edit(frame, damaged)) is .Err(Error.Corrupt)
+    publish(mut c, 2, 2, edit)?
+    assert get(c, 2, [1]) == wide_change(4096, 2).value
+    let chain = frame.clone()
+    chain.put_u64_le(42, 2)
+    assert (try decode_edit(chain, c)) is .Err(Error.Corrupt)
+    publish(mut c, 3, 3, .Fork { name: [3], source: 0 })?
+    let sibling = frame.clone()
+    sibling.put_u64_le(4, 4)
+    sibling.put_u64_le(21, 3)
+    assert (try decode_edit(sibling, c)) is .Err(Error.Corrupt)
+}
+
+test "archive replay validates shared group prefixes and re-emits the original runs" {
+    let c = initial()
+    publish(mut c, 1, 1, .Write { branch: 0, changes: [wide_change(4096, 1)] })?
+    let saved = checkpoint(c, 2)?
+    let blocks = encode_blocks(saved)?
+    let first = encode_edit(3, 3, prepare_write(saved, 0, [wide_change(4096, 3, 66)], .None, .None)?)?
+    let second = encode_edit(4, 3, prepare_write(saved, 0, [wide_change(4096, 4)], .None, .None)?)?
+    assert second.len() < 100
+    let (middle, _) = replay(blocks, [first.clone()])?
+    assert get(middle, 3, [1]) == wide_change(4096, 3, 66).value
+    let tail: Vec<Vec<u8>> = [first, second]
+    let restored = replay_runs(blocks.len(), tail) { i => blocks[i].clone() }?
+    assert restored.position == 4
+    assert get(restored.catalog, 4, [1]) == wide_change(4096, 4).value
+    for i in 0..blocks.len() { assert restored.block(i)? == blocks[i] }
+    let missing = blocks.slice(0, blocks.len() - 1)
+    assert (try restore_position(missing, tail)) is .Err(Error.Corrupt)
+    let damaged = blocks.clone()
+    damaged[2][damaged[2].len() - 6] ^= 1
+    assert (try restore_position(damaged, tail)) is .Err(Error.Corrupt)
+}
+
+@tag("native")
+test "shared values survive a lost reply and another crash during replay" {
+    for before in [true, false] {
+        provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+            std.sys.Fs.make_dir_all("data")?
+            {
+                let db = open_db(.Create)?
+                defer Database.close(move db)
+                let _ = db.apply(1, .Write { branch: 0, changes: [wide_change(4096, 1)] })?
+                let stopped = try {
+                    provide { GuardSync } {
+                        let _ = db.write_charged(2, 0, [wide_change(4096, 2)], .{ principal: "a", rows: 1, write_bytes: 4147 })?
+                    }
+                    false
+                } catch { commit.Error.Unknown => true, _ => ? }
+                assert stopped && (try db.heads()) is .Err(Error.Unavailable)
+            }
+            std.sim.Disk.crash(35)
+            provide { GuardSync } { break_recovery(before)? }
+            let db = open_db(.Recover)?
+            defer Database.close(move db)
+            assert db.latest(0, [1])? == wide_change(4096, 2).value
+            assert db.work_spent("a") == (1, 4147)
+            assert db.catalog.nodes[2].spans[0].id == 1
+        }
+    }
+}
+
+@tag("native")
+test "shared cuts survive source retirement until both the pin and last reader expire" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        {
+            let db = open_db(.Create)?
+            defer Database.close(move db)
+            let _ = db.apply(1, .Write { branch: 0, changes: [wide_change(4096, 1)] })?
+            let child = db.apply(2, .Fork { branch: 0, at: .Head, name: [2] })?
+            let _ = db.apply(3, .Write { branch: child, changes: [wide_change(4096, 3)] })?
+            let _ = db.apply(4, .Write { branch: child, changes: [wide_change(4096, 4)] })?
+            let _ = db.apply(5, .Pin { branch: child, at: .Version(3), name: [5] })?
+            let r = db.acquire(5, .Branch { id: child, at: .Head })?
+            let diff = db.diff(0, child)?
+            assert diff.rhs == [.{ key: [1], before: wide_change(4096, 1).value, after: wide_change(4096, 4).value }]
+            let _ = db.apply(6, .Drop(child))?
+            let _ = db.apply(7, .Write { branch: 0, changes: [.{ key: [1], value: .None }] })?
+            let _ = db.apply(90000, .Checkpoint)?
+            assert db.get_cold(r, [1])? == wide_change(4096, 4).value
+            db.finish(r)?
+        }
+        std.sim.Disk.crash(35)
+        let db = open_db(.Recover)?
+        defer Database.close(move db)
+        let reader = db.acquire(90001, .Snapshot(5))?
+        assert db.get(reader, [1])? == wide_change(4096, 3).value
+        let _ = db.apply(90002, .Release(5))?
+        let _ = db.apply(180000, .Checkpoint)?
+        assert db.scan_cold(reader, [], .None)? == [wide_change(4096, 3)]
+        assert db.retention(180000)?.physical_bytes >= 4096
+        db.finish(reader)?
+        let _ = db.apply(270000, .Checkpoint)?
+        assert db.latest(0, [1])? == .None
+        assert db.retention(270000)?.physical_bytes < 4096
+    }
+}
+
+@tag("live")
+test "hot reads resolve at most one literal across worker base, chunk and delta" {
+    provide { std.sys.Host, commit.Silent } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("db")?
+        std.sys.Fs.make_dir_all(path)?
+        let db = Database.open(path, .Create, .{ bytes: [42; 16] })?
+        defer Database.close(move db)
+        for i in 1..=68 {
+            let _ = db.apply(i, .Write { branch: 0, changes: [wide_change(4096, i.to_u8())] })?
+            if i > 1 {
+                let node = db.catalog.nodes[i]
+                assert node.spans.len() == 1 && node.spans[0].id == 1
+                assert node.changes[0].value == .Some([i.to_u8()])
+            }
+            if i == 2 || i == 68 {
+                let reader = db.acquire(i, .Branch { id: 0, at: .Head })?
+                let (cut, image) = db.shared_read_image(reader)?
+                defer release_read_image(move image)
+                let checks = ReadChecks {}
+                let cancelled = std.sync.Atomic.new(false)
+                for at in [2u64, cut - 1, cut] {
+                    let expected = wide_change(4096, at.to_u8())
+                    assert image.get_at(at, [1], mut checks) == expected.value
+                    assert image.scan_at(at, [], .None, mut checks, cancelled)? == [expected]
+                }
+                db.finish(reader)?
+            }
+        }
+    }
+}
