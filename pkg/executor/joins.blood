@@ -129,12 +129,25 @@ priv fn join_rows(mut e: transactions.Engine, s: Session, tx: u64, join: parser.
     fetch.sources = sources.clone()
     if join.excluded || slice.limit == 0 { return take_rows(mut fetch, fields)? }
     let candidates: Vec<Record> = []
+    let sorted_left_origins: Vec<u64> = []
     let sorted_right_ids: Vec<u64> = []
+    let sorted_right_origins: Vec<u64> = []
+    let left_children: Vec<Descendant> = []
+    let right_children: Vec<Descendant> = []
     if at.update_lock.is_some() && fetch.lock_initialized {
         candidates = fetch.candidates.clone()
+        sorted_left_origins = fetch.candidate_origins.clone()
         sorted_right_ids = fetch.join_right_ids.clone()
+        sorted_right_origins = fetch.join_right_origins.clone()
+        left_children = fetch.lock_children.clone()
+        right_children = fetch.join_right_children.clone()
     } else {
-        let (left, right) = if !join.outer && index_scans_enabled(s) && direct_index_enabled(s) && at.update_lock.is_none() &&
+        let left_mode = if lock_range(at, join.left) { locks.Mode.TableRowShare } else { locks.Mode.TableAccessShare }
+        let right_mode = if lock_range(at, join.right) { locks.Mode.TableRowShare } else { locks.Mode.TableAccessShare }
+        left_children = descendants(mut e, tx, tables[0], left_mode, mut params.decoded)?
+        right_children = descendants(mut e, tx, tables[1], right_mode, mut params.decoded)?
+        let (left, right) = if left_children.is_empty() && right_children.is_empty() &&
+            !join.outer && index_scans_enabled(s) && direct_index_enabled(s) && at.update_lock.is_none() &&
             !permissions[0].enabled && !permissions[1].enabled && tables[0].view.is_empty() && tables[1].view.is_empty() &&
             filter is .Column(pos, oid, value, .Equal) && (value is .Int4(_) || value is .Bigint(_)) &&
             catalog_integer(field_oid(types[pos])) &&
@@ -143,6 +156,16 @@ priv fn join_rows(mut e: transactions.Engine, s: Session, tx: u64, join: parser.
         } else {
             (records(mut e, tx, tables[0], .All, .Heap, permissions[0])?,
                 records(mut e, tx, tables[1], .All, .Heap, permissions[1])?)
+        }
+        let left_origins = Vec.filled(left.len(), 0u64)
+        for c_idx in 0..left_children.len() {
+            let child_rows = collect_descendant_rows(mut e, tx, [left_children[c_idx].clone()], .All, permissions[0])?
+            for r in move child_rows { left.push(move r); left_origins.push(c_idx + 1) }
+        }
+        let right_origins = Vec.filled(right.len(), 0u64)
+        for c_idx in 0..right_children.len() {
+            let child_rows = collect_descendant_rows(mut e, tx, [right_children[c_idx].clone()], .All, permissions[1])?
+            for r in move child_rows { right.push(move r); right_origins.push(c_idx + 1) }
         }
         let by_key: Map<Vec<u8>, Vec<u64>> = Map.new()
         let key_columns: Vec<keys.Column> = [.{ kind: key_kind, desc: false }]
@@ -155,8 +178,11 @@ priv fn join_rows(mut e: transactions.Engine, s: Session, tx: u64, join: parser.
         }
         let unmatched: Vec<u64> = if join.outer { [right.len()] } else { [] }
         let tuples: Vec<Tuple> = []
+        let cand_left_origins: Vec<u64> = []
         let right_ids: Vec<u64> = []
-        for row in left {
+        let cand_right_origins: Vec<u64> = []
+        for l_idx in 0..left.len() {
+            let row = left[l_idx]
             let cell = reference_cast(key_cell(tables[0].columns[left_key], row.values[left_key])?,key_kind)?
             let .Ok(key) = try keys.encode(key_columns, [cell]) else { fail catalog.Error.Corrupt }
             let matches = if by_key.get_view(key) is .Some(bucket) { bucket[..] } else { unmatched[..] }
@@ -171,7 +197,11 @@ priv fn join_rows(mut e: transactions.Engine, s: Session, tx: u64, join: parser.
                         else { fail catalog.Error.Corrupt }
                     tuples.push(.{ key: sort, index: fetch.data.len() })
                 }
-                if lock_range(at, join.right) { right_ids.push(right[i].id) }
+                cand_left_origins.push(left_origins[l_idx])
+                if lock_range(at, join.right) {
+                    right_ids.push(right[i].id)
+                    cand_right_origins.push(right_origins[i])
+                }
                 fetch.data.push(.{ id: row.id, values })
             }
         }
@@ -181,7 +211,11 @@ priv fn join_rows(mut e: transactions.Engine, s: Session, tx: u64, join: parser.
             for idx in 0..fetch.data.len() {
                 let pos = if fetch.order.is_empty() { idx } else { fetch.order[idx] }
                 candidates.push(fetch.data[pos].clone())
-                if lock_range(at, join.right) { sorted_right_ids.push(right_ids[pos]) }
+                sorted_left_origins.push(cand_left_origins[pos])
+                if lock_range(at, join.right) {
+                    sorted_right_ids.push(right_ids[pos])
+                    sorted_right_origins.push(cand_right_origins[pos])
+                }
             }
             fetch.data.clear()
             fetch.order.clear()
@@ -200,12 +234,16 @@ priv fn join_rows(mut e: transactions.Engine, s: Session, tx: u64, join: parser.
         while cursor < candidates.len() && locked.len() < quota {
             let row = candidates[cursor].clone()
             let orig_right_null = row.values[width + right_key] is .Null
+            let left_orig = if cursor < sorted_left_origins.len() { sorted_left_origins[cursor] } else { 0u64 }
             let right_id = if lock_range(at, join.right) { sorted_right_ids[cursor] } else { 0u64 }
+            let right_orig = if lock_range(at, join.right) && cursor < sorted_right_origins.len() { sorted_right_origins[cursor] } else { 0u64 }
             cursor += 1
             let matched = for j in 0..ranges.len() {
                 if !lock_range(at, ranges[j]) { continue }
                 let id = if j == 0 { row.id } else { right_id }
-                let .Some(values) = lock_record(mut e, tx, tables[j], id, mode, wait)? else { break false }
+                let orig = if j == 0 { left_orig } else { right_orig }
+                let children = if j == 0 { left_children[..] } else { right_children[..] }
+                let .Some(values) = lock_origin_record(mut e, tx, tables[j], children, orig, id, mode, wait)? else { break false }
                 if !permits_row(permissions[j], values, "select")? { break false }
                 let start = if j == 0 { 0u64 } else { width }
                 for k in 0..values.len() { row.values[start+k] = values[k].clone() }
@@ -235,7 +273,11 @@ priv fn join_rows(mut e: transactions.Engine, s: Session, tx: u64, join: parser.
             locked_skipped: skipped,
             locked_emitted: emitted,
             candidates: if has_more { move candidates } else { [] },
+            candidate_origins: if has_more { move sorted_left_origins } else { [] },
+            lock_children: if has_more { move left_children } else { [] },
             join_right_ids: if has_more { move sorted_right_ids } else { [] },
+            join_right_origins: if has_more { move sorted_right_origins } else { [] },
+            join_right_children: if has_more { move right_children } else { [] },
             sources: move sources,
             data: move locked,
         }

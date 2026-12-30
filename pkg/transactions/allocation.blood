@@ -665,36 +665,27 @@ priv fn apply_unlogged_changes(mut e: Engine, now: u64, branch: u64, move change
     }
 }
 
-pub fn Engine.configure_unlogged(mut e: Engine, marker: Vec<u8>, counter: Vec<u8>) {
-    if e.unlogged_marker.is_none() {
-        e.unlogged_marker = .Some(marker.clone())
-        e.unlogged_counter = .Some(counter.clone())
-    }
-}
-
-priv fn decode_clean_unlogged_runs(bytes: [u8]) -> Vec<u64> {
-    if bytes.len < 9 || bytes[0] != 1u8 || (bytes.len - 1) % 8 != 0 { return [] }
-    let runs: Vec<u64> = []
-    let pos = 1u64
-    while pos < bytes.len {
-        runs.push(std.bytes.load_u64_be(bytes, pos))
-        pos += 8
-    }
-    runs
+priv fn decode_clean_unlogged_range(bytes: [u8]) -> Option<(u64, u64)> {
+    if bytes.len != 17 || bytes[0] != 1u8 { return .None }
+    let lo = std.bytes.load_u64_be(bytes, 1)
+    let hi = std.bytes.load_u64_be(bytes, 9)
+    if lo == 0 || lo > hi { return .None }
+    .Some((lo, hi))
 }
 
 pub fn Engine.valid_unlogged_run(mut e: Engine, marker: Vec<u8>, run_id: u64)
     -> bool fails { branches.Error } {
     if run_id == 0 { return false }
     if e.unlogged_run != 0 {
-        return run_id == e.unlogged_run || e.unlogged_clean_runs.contains(run_id)
+        return run_id == e.unlogged_run ||
+            (e.unlogged_clean_range is .Some((lo, hi)) && run_id >= lo && run_id <= hi)
     }
     if e.worker is .Some(v) {
         let .Some((_, bytes)) = worker_origin(v, marker, mut e.checks)? else { return false }
-        return decode_clean_unlogged_runs(bytes).contains(run_id)
+        return decode_clean_unlogged_range(bytes) is .Some((lo, hi)) && run_id >= lo && run_id <= hi
     }
     let .Some(bytes) = e.db.latest(0, marker)? else { return false }
-    decode_clean_unlogged_runs(bytes).contains(run_id)
+    decode_clean_unlogged_range(bytes) is .Some((lo, hi)) && run_id >= lo && run_id <= hi
 }
 
 pub fn Engine.ensure_unlogged_run(mut e: Engine, id: u64, now: u64, marker: Vec<u8>, counter: Vec<u8>) -> u64
@@ -703,15 +694,16 @@ pub fn Engine.ensure_unlogged_run(mut e: Engine, id: u64, now: u64, marker: Vec<
     flush_all_counters(mut e, now)?
     let i = require_state(e, id, true)?
     if e.active[i].read_only || e.work_limited(id)? { fail Error.ReadOnly }
-    e.configure_unlogged(marker, counter)
+    if e.unlogged_marker.is_none() { e.unlogged_marker = .Some(marker.clone()) }
     if e.unlogged_run != 0 { return e.unlogged_run }
-    e.unlogged_clean_runs = if e.db.latest(0, marker)? is .Some(mb) {
-        decode_clean_unlogged_runs(mb)
-    } else { [] }
+    let prior: Option<(u64, u64)> = if e.db.latest(0, marker)? is .Some(mb) {
+        decode_clean_unlogged_range(mb)
+    } else { .None }
     let prev = if e.db.latest(0, counter)? is .Some(cb) && cb.len() == 8 {
         std.bytes.load_u64_be(cb, 0)
     } else { 0u64 }
     let run_id = prev + 1
+    e.unlogged_clean_range = if prior is .Some((lo, hi)) && hi + 1 == run_id { .Some((lo, hi)) } else { .None }
     let counter_bytes: Vec<u8> = []
     counter_bytes.push_u64_be(run_id)
     let dirty_bytes: Vec<u8> = [0u8]
@@ -730,13 +722,47 @@ pub fn Engine.ensure_unlogged_run(mut e: Engine, id: u64, now: u64, marker: Vec<
 priv fn flush_unlogged_on_close(mut e: Engine) needs { std.sys.Fs, commit.Events } {
     if e.unlogged_run == 0 { return }
     let .Some(marker) = e.unlogged_marker.clone() else { return }
+    let lo = if e.unlogged_clean_range is .Some((start, hi)) && hi + 1 == e.unlogged_run { start } else { e.unlogged_run }
     let clean_bytes: Vec<u8> = [1u8]
-    let start = if e.unlogged_clean_runs.len() > 511 { e.unlogged_clean_runs.len() - 511 } else { 0u64 }
-    for idx in start..e.unlogged_clean_runs.len() {
-        clean_bytes.push_u64_be(e.unlogged_clean_runs[idx])
-    }
+    clean_bytes.push_u64_be(lo)
     clean_bytes.push_u64_be(e.unlogged_run)
     let _ = apply_unlogged_changes(mut e, e.db.observed_time(), 0, [.{ key: marker, value: .Some(move clean_bytes) }])
+}
+
+pub fn Engine.has_private_sequence_edit(e: Engine, id: u64, key: Vec<u8>) -> bool fails { Error } {
+    let tx = e.active[require_state(e, id, true)?]
+    if tx.temp.selected {
+        return last_edit(tx.temp.edits, key, tx.temp.edits.entries.len()).is_some()
+    }
+    last_edit(tx.edits, key, tx.edits.entries.len()).is_some()
+}
+
+pub fn Engine.replay_default_draw(mut e: Engine, id: u64, key: DefaultDrawKey)
+    -> Option<i64> fails { Error, branches.Error } {
+    if key.slot == 0 { return .None }
+    let i = require_state(e, id, true)?
+    let found: Option<(i64, Option<(Vec<u8>, Vec<u8>)>)> = for d in e.active[i].default_draws {
+        if d.key == key {
+            break Option.Some((d.value, d.staged.clone()))
+        }
+    } else { Option.None }
+    let .Some((val, staged)) = move found else { return .None }
+    if move staged is .Some((pos_key, pos_bytes)) {
+        if key.temporary {
+            push_edit(mut e.active[i].temp.edits, .{ key: pos_key, value: .Some(move pos_bytes) })
+        } else {
+            if e.lock(id, pos_key, .Wait)? is .Waiting { fail Error.Waiting }
+            e.stage(id, .{ key: pos_key, value: .Some(move pos_bytes) })?
+        }
+    }
+    .Some(val)
+}
+
+pub fn Engine.record_default_draw(mut e: Engine, id: u64, key: DefaultDrawKey,
+    value: i64, move staged: Option<(Vec<u8>, Vec<u8>)>) fails { Error } {
+    if key.slot == 0 { return }
+    let i = require_state(e, id, true)?
+    e.active[i].default_draws.push(.{ key, value, staged })
 }
 
 priv fn seq_session_id(e: Engine, id: u64) -> u64 fails { Error } {

@@ -115,6 +115,25 @@ priv fn eval_locking_condition(mut e: transactions.Engine, tx: u64, table: catal
     }
 }
 
+priv fn lock_origin_record(mut e: transactions.Engine, tx: u64, root: catalog.Table, children: [Descendant],
+    origin: u64, id: u64, mode: locks.Mode, wait: locks.Policy)
+    -> Option<Vec<keys.Value>> fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    if origin == 0 { return lock_record(mut e, tx, root, id, mode, wait)? }
+    let child = children[origin - 1]
+    e.use_temporary(tx, child.temporary)?
+    let locked = try { lock_record(mut e, tx, child.table, id, mode, wait)? } catch {
+        err => {
+            e.use_temporary(tx, false)?
+            fail err
+        },
+    }
+    e.use_temporary(tx, false)?
+    let .Some(values) = locked else { return .None }
+    let projected: Vec<keys.Value> = Vec.with_capacity(child.slots.len())
+    for pos in child.slots { projected.push(values[pos].clone()) }
+    .Some(move projected)
+}
+
 // Evaluate scan predicates before an explicit Sort, then lock incrementally
 // up to the portal Execute row quota so suspended portals leave later rows unlocked.
 priv fn lock_select_rows(mut e: transactions.Engine, tx: u64, table: catalog.Table, access: RowAccess,
@@ -126,15 +145,38 @@ priv fn lock_select_rows(mut e: transactions.Engine, tx: u64, table: catalog.Tab
     let condition = write_expression(table, at.condition, at.target_alias, mut params, false, true)?
     let cond_wall = !at.condition.is_empty() && uses_wall_clock(condition)
     let pre_filtered = fetch.lock_pre_filtered
+    let children: Vec<Descendant> = []
+    let candidate_origins: Vec<u64> = []
     let candidates: Vec<Record> = if fetch.lock_initialized {
+        children = fetch.lock_children.clone()
+        candidate_origins = fetch.candidate_origins.clone()
         fetch.candidates.clone()
     } else {
         // A locked successor can fail recheck or be skipped. Keep the full
         // candidate set at the portal cut, but only lock the requested page.
+        children = descendants(mut e, tx, table, .TableRowShare, mut params.decoded)?
         let needed = select_columns(table, sources, scan, sort, access, false)
         let mask: Option<[bool]> = if sort is .WholeRow || !at.condition.is_empty() { .None } else { .Some(needed) }
         let (raw_data, _, ordered) = read_select(mut e, tx, table, scan, terms, path, sort, access,
             std.u64.MAX, false, descending, forced_heap, mask, fetch.bitmap_only)?
+        let raw_origins = Vec.filled(raw_data.len(), 0u64)
+        if !children.is_empty() && !(scan is .Never) {
+            ordered = false
+            for idx in 0..children.len() {
+                let child = children[idx]
+                e.use_temporary(tx, child.temporary)?
+                let child_rows = read_records(mut e, tx, child.table, .All, .Heap, .{}, "select", .None, std.u64.MAX, false, false)?
+                e.use_temporary(tx, false)?
+                for record in move child_rows {
+                    let values: Vec<keys.Value> = Vec.with_capacity(child.slots.len())
+                    for pos in child.slots { values.push(record.values[pos].clone()) }
+                    if accepts(scan, values)? && permits_row(access, values, "select")? {
+                        raw_data.push(.{ id: record.id, values })
+                        raw_origins.push(idx + 1)
+                    }
+                }
+            }
+        }
         if sort is .Tid && !raw_data.is_empty() { fail Diagnostic { code: "0A000" } }
         let first = 0u64
         let sort_cols: Vec<keys.Column> = []
@@ -147,15 +189,20 @@ priv fn lock_select_rows(mut e: transactions.Engine, tx: u64, table: catalog.Tab
         let explicit_sort = !sort_cols.is_empty() || (descending && !ordered)
         pre_filtered = explicit_sort
         let filtered: Vec<Record> = []
+        let filtered_origins: Vec<u64> = []
         if explicit_sort && !at.condition.is_empty() {
-            for row in move raw_data {
+            for i in 0..raw_data.len() {
                 check_time(fetch.until)?
-                if eval_locking_condition(mut e, tx, table, row.values, condition, params, row.id)? == .Some("t") {
+                let row = raw_data[i].clone()
+                let orig = raw_origins[i]
+                if eval_locking_condition(mut e, tx, table, row.values, condition, params, (orig << 48) | row.id)? == .Some("t") {
                     filtered.push(move row)
+                    filtered_origins.push(orig)
                 }
             }
         } else {
             filtered = move raw_data
+            filtered_origins = move raw_origins
         }
         if !sort_cols.is_empty() {
             let tuples: Vec<Tuple> = []
@@ -168,10 +215,17 @@ priv fn lock_select_rows(mut e: transactions.Engine, tx: u64, table: catalog.Tab
             }
             tuples.sort_by { a, b => a.key.cmp(b.key) }
             let sorted: Vec<Record> = []
-            for tuple in tuples { sorted.push(filtered[tuple.index].clone()) }
+            for tuple in tuples {
+                sorted.push(filtered[tuple.index].clone())
+                candidate_origins.push(filtered_origins[tuple.index])
+            }
             sorted
         } else {
-            if descending && !ordered { filtered.reverse() }
+            if descending && !ordered {
+                filtered.reverse()
+                filtered_origins.reverse()
+            }
+            candidate_origins = move filtered_origins
             filtered
         }
     }
@@ -183,14 +237,16 @@ priv fn lock_select_rows(mut e: transactions.Engine, tx: u64, table: catalog.Tab
     let page_rows: Vec<Record> = []
     while cursor < candidates.len() && page_rows.len() < quota {
         let cand = candidates[cursor].clone()
+        let origin = if cursor < candidate_origins.len() { candidate_origins[cursor] } else { 0u64 }
+        let row_key = (origin << 48) | cand.id
         cursor += 1
         if !pre_filtered && !at.condition.is_empty() &&
-            eval_locking_condition(mut e, tx, table, cand.values, condition, params, cand.id)? != .Some("t") {
+            eval_locking_condition(mut e, tx, table, cand.values, condition, params, row_key)? != .Some("t") {
             continue
         }
-        let .Some(values) = lock_record(mut e, tx, table, cand.id, mode, wait)? else { continue }
+        let .Some(values) = lock_origin_record(mut e, tx, table, children, origin, cand.id, mode, wait)? else { continue }
         if !at.condition.is_empty() && (values != cand.values || cond_wall) &&
-            eval_locking_condition(mut e, tx, table, values, condition, params, cand.id)? != .Some("t") {
+            eval_locking_condition(mut e, tx, table, values, condition, params, row_key)? != .Some("t") {
             continue
         }
         if !accepts(scan, values)? || !permits_row(access, values, "select")? { continue }
@@ -214,6 +270,8 @@ priv fn lock_select_rows(mut e: transactions.Engine, tx: u64, table: catalog.Tab
         locked_skipped: skipped,
         locked_emitted: emitted,
         candidates: if has_more { move candidates } else { [] },
+        candidate_origins: if has_more { move candidate_origins } else { [] },
+        lock_children: if has_more { move children } else { [] },
         sources: move sources,
         data: move page_rows,
         path: path.clone(),

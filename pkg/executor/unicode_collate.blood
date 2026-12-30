@@ -207,8 +207,103 @@ priv fn uc_definition(node: std.json.Value) -> str fails { NotFound, Diagnostic 
     }
 }
 
+priv fn uc_user_tag(locale: str, key: str) -> str { "user:$locale:$key" }
+
+priv fn uc_effective_locale(collation: str) -> str {
+    let resolved = if collation.starts_with("user:") {
+        let rest = collation[5..].clone()
+        if (try rest.find(":")) is .Ok(sep) { rest[..sep].clone() } else { "C" }
+    } else { collation.clone() }
+    if resolved == "pg_unicode_fast" || resolved == "pg_c_utf8" { resolved } else { "C" }
+}
+
+priv fn column_uses_collation(collation: str, target_key: str) -> bool {
+    if !collation.starts_with("user:") { return false }
+    let rest = collation[5..].clone()
+    let .Ok(sep) = try rest.find(":") else { return false }
+    rest[sep + 1..] == target_key
+}
+
+priv fn first_collation_column(table: catalog.Table, target_key: str) -> Option<u64> {
+    for pos in 0..table.columns.len() {
+        if column_uses_collation(table.columns[pos].collation, target_key) { return .Some(pos) }
+    }
+    .None
+}
+
+priv fn collation_dependency_error(table: catalog.Table, pos: u64, display_name: str) -> Diagnostic {
+    let detail = if !table.view.is_empty() {
+        "view ${local_name(table.name)} depends on collation $display_name"
+    } else {
+        "column ${table.columns[pos].name} of table ${local_name(table.name)} depends on collation $display_name"
+    }
+    .{
+        code: "2BP01",
+        message: "cannot drop collation $display_name because other objects depend on it",
+        detail,
+        hint: "Use DROP ... CASCADE to drop the dependent objects too.",
+    }
+}
+
+priv fn drop_collation_dependents(mut e: transactions.Engine, s: Session, tx: u64, target_key: str,
+    display_name: str, cascade: bool)
+    needs { std.sys.Clock } fails { Diagnostic, transactions.Error, branches.Error, catalog.Error } {
+    let group = catalog.tables()
+    let has_temp = e.temporary_visible(tx, catalog.temporary_namespace())?
+    for is_temp in [false, true] {
+        if is_temp && !has_temp { continue }
+        e.use_temporary(tx, is_temp)?
+        let entries = if is_temp { e.scan(tx, group.lower, group.upper)? }
+            else { e.reference_rows(tx, group.lower, group.upper)? }
+        for entry in entries {
+            let bytes = entry.value ?? { e.use_temporary(tx, false)?; fail catalog.Error.Corrupt }
+            if bytes.is_empty() { continue }
+            let preview = catalog.decode(bytes)?
+            let .Some(first_pos) = first_collation_column(preview, target_key) else { continue }
+            if !cascade {
+                e.use_temporary(tx, false)?
+                fail collation_dependency_error(preview, first_pos, display_name)
+            }
+            if !is_temp { e.reference_lock(tx, entry.key, .TableAccessExclusive)? }
+            let current_opt = if is_temp { e.get(tx, entry.key)? } else { e.reference_value(tx, entry.key)? }
+            let .Some(current) = current_opt else { continue }
+            if current.is_empty() { continue }
+            let table = catalog.decode(current)?
+            if first_collation_column(table, target_key).is_none() { continue }
+            if in_use(s, table.name, is_temp) {
+                e.use_temporary(tx, false)?
+                fail Diagnostic { code: "55006" }
+            }
+            try { check_pending_references(s, table.name, is_temp)? } catch {
+                err => { e.use_temporary(tx, false)?; fail err },
+            }
+            if !table.view.is_empty() {
+                try {
+                    check_views(mut e, s, table, is_temp, .None, true, false, "")?
+                    remove_table(mut e, tx, table)?
+                } catch {
+                    err => { e.use_temporary(tx, false)?; fail err },
+                }
+                continue
+            }
+            try {
+                while first_collation_column(table, target_key) is .Some(pos) {
+                    let slot = attribute_number(table, pos)
+                    check_views(mut e, s, table, is_temp, .Some(slot), true, false, "")?
+                    drop_column(mut e, tx, mut table, pos)?
+                }
+                let _ = reserve_table_definition(mut e, tx, table, .None)?
+                put(mut e, tx, entry.key, .Some(catalog.encode(table)?))?
+            } catch {
+                err => { e.use_temporary(tx, false)?; fail err },
+            }
+        }
+    }
+    e.use_temporary(tx, false)?
+}
+
 priv fn change_collation(mut e: transactions.Engine, s: Session, now: u64, create: bool, node: std.json.Value)
-    -> Option<Output> needs { std.sys.Fs, commit.Events }
+    -> Option<Output> needs { std.sys.Fs, std.sys.Clock, commit.Events }
     fails { Diagnostic, transactions.Error, branches.Error, catalog.Error } {
     if current_user(s) != "postgres" { fail Diagnostic { code: "42501" } }
     let tx = s.tx
@@ -251,7 +346,11 @@ priv fn change_collation(mut e: transactions.Engine, s: Session, now: u64, creat
         else if (try node.get("if_not_exists")) is .Err(_) {
             fail Diagnostic { code: "42710", message: "collation \"$name\" already exists" }
         }
-    } else if exists { put(mut e, tx, key, .None)? }
+    } else if exists {
+        let cascade = (attribute(node, "behavior") ?? "") == "DROP_CASCADE"
+        drop_collation_dependents(mut e, s, tx, relation_name(schema, name), name, cascade)?
+        put(mut e, tx, key, .None)?
+    }
     else if (try node.get("missing_ok")) is .Err(_) {
         fail Diagnostic { code: "42704", message: "collation \"$name\" for encoding \"UTF8\" does not exist" }
     }
@@ -287,9 +386,12 @@ priv fn resolve_table_collation(mut e: transactions.Engine, s: Session, tx: u64,
     }
     let path = if schema.is_empty() { search_path(s) } else if schema == "pg_catalog" { [] } else { [schema.clone()].to_vec() }
     for space in path {
-        if e.get(tx, catalog.collation_key(relation_name(space, name))?)? is .Some(bytes) {
+        let coll_key = relation_name(space, name)
+        if e.get(tx, catalog.collation_key(coll_key)?)? is .Some(bytes) {
             if temporary { e.use_temporary(tx, true)? }
-            return std.text.from_utf8(bytes) ?? fail catalog.Error.Corrupt
+            let raw = std.text.from_utf8(bytes) ?? fail catalog.Error.Corrupt
+            let locale = uc_builtin(raw) ?? fail catalog.Error.Corrupt
+            return uc_user_tag(locale, coll_key)
         }
     }
     if temporary { e.use_temporary(tx, true)? }
@@ -306,12 +408,15 @@ priv fn validate_column_collation(mut e: transactions.Engine, s: Session, tx: u6
 priv fn bind_collate_clause(data: CatalogData, columns: [CatalogColumn], node: std.json.Value)
     -> Scalar fails { NotFound, Diagnostic } {
     let (schema, name) = domain_name(node.get("collname")?)?
-    let locale = if schema.is_empty() || schema == "pg_catalog" { uc_builtin(name) } else { Option<str>.None }
-    if locale.is_none() {
+    let tag = if schema.is_empty() || schema == "pg_catalog" { uc_builtin(name) } else { Option<str>.None }
+    if tag.is_none() {
         let path = if schema.is_empty() { data.path.clone() } else { [schema].to_vec() }
         for space in path {
-            locale = data.collations.get_cloned(relation_name(space, name))
-            if locale.is_some() { break }
+            let coll_key = relation_name(space, name)
+            if data.collations.get_cloned(coll_key) is .Some(locale) {
+                tag = .Some(uc_user_tag(locale, coll_key))
+                break
+            }
         }
     }
     let pos = parser.value_location(node)
@@ -322,7 +427,7 @@ priv fn bind_collate_clause(data: CatalogData, columns: [CatalogColumn], node: s
         fail Diagnostic { code: "42804", message: "collations are not supported by type $label", position: pos }
     }
     let result = scalar(arg.field.name, oid, .None, arg.position)
-    result.collation = locale ?? fail uc_missing(name, pos)
+    result.collation = tag ?? fail uc_missing(name, pos)
     result.collate_position = pos
     result.op = .Collate
     result.args.push(move arg)
@@ -377,7 +482,7 @@ priv fn eval_unicode_collate_call(mut _changes: ScalarEffects, _data: CatalogDat
             if encoding != "UTF8" && encoding != "UTF-8" { fail NotFound {} }
             bytea_text(std.bytes.of_str(text))
         },
-        _ => uc_map(text, name, if expr.collation == "pg_unicode_fast" || expr.collation == "pg_c_utf8" { expr.collation.clone() } else { "C" })?,
+        _ => uc_map(text, name, uc_effective_locale(expr.collation))?,
     }
     .Some(.Some(value))
 }
@@ -484,7 +589,7 @@ priv fn eval_collated_regex(_data: CatalogData, collation: str, left: Option<str
     if collation.is_empty() || collation == "default" { return .None }
     let .Some(text) = left else { return .Some(.None) }
     let .Some(raw) = right else { return .Some(.None) }
-    let locale = if collation == "pg_unicode_fast" || collation == "pg_c_utf8" { collation.clone() } else { "C" }
+    let locale = uc_effective_locale(collation)
     let points = uc_points(text)
     let pattern = uc_points(raw)
     let anchored = raw.starts_with("^")
