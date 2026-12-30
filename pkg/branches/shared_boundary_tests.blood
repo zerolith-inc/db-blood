@@ -1,0 +1,91 @@
+namespace branches
+
+@tag("native")
+test "checkpoint payload damage cannot hide behind a WAL reference" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let db = open_db(.Create)?
+        defer Database.close(move db)
+        let _ = db.apply(1, .Write { branch: 0, changes: [wide_change(4096, 1)] })?
+        let _ = db.apply(2, .Checkpoint)?
+        let _ = db.apply(3, .Write { branch: 0, changes: [wide_change(4096, 3)] })?
+        // The first post-rotation write must be independently durable.
+        assert db.catalog.nodes[2].spans.is_empty()
+        let _ = db.apply(4, .Write { branch: 0, changes: [wide_change(4096, 4)] })?
+        assert db.catalog.nodes[3].spans[0].id == 3
+        let old_reader = db.acquire(4, .Branch { id: 0, at: .Version(1) })?
+        let reader = db.acquire(4, .Branch { id: 0, at: .Head })?
+        let run = "data/run2-1-1"
+        let bytes = std.sys.Fs.read(run)?
+        bytes[bytes.len() - 5] ^= 1
+        std.sys.Fs.write(run, bytes)?
+        assert (try db.get_cold(old_reader, [1])) is .Err(Error.Corrupt)
+        assert db.get_cold(reader, [1])? == wide_change(4096, 4).value
+    }
+}
+
+test "alternating small changes around a large value have bounded journal size" {
+    let c = initial()
+    let bytes = Vec.filled(65536, 65u8)
+    for i in 1..=32 {
+        if i % 2 == 1 { bytes[16] = i.to_u8() }
+        else { bytes[bytes.len() - 1] = i.to_u8() }
+        let edit = prepare_write(c, 0, [.{ key: [1], value: .Some(bytes.clone()) }], .None, .None)?
+        let frame = encode_edit(i, i, edit)?
+        if i > 1 { assert frame.len() < 400 }
+        let (_, _, decoded) = decode_edit(frame, c)?
+        publish(mut c, i, i, decoded)?
+        assert get(c, i, [1]) == .Some(bytes.clone())
+    }
+}
+
+@tag("native")
+test "an interrupted reference never exposes partial data before WAL sync" {
+    for cut in 0..4 {
+        provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+            std.sys.Fs.make_dir_all("data")?
+            {
+                let db = open_db(.Create)?
+                defer Database.close(move db)
+                let _ = db.apply(1, .Write { branch: 0, changes: [wide_change(4096, 1)] })?
+                // Cut before and after the append and its first sync.
+                let _ = std.sim.Disk.run(.Cut { at: cut / 2 + 1, before: cut % 2 == 0 })?
+                let stopped = try {
+                    let _ = db.apply(2, .Write { branch: 0, changes: [wide_change(4096, 2)] })?
+                    false
+                } catch { commit.Error.Unknown => true, _ => ? }
+                assert stopped && (try db.heads()) is .Err(Error.Unavailable)
+            }
+            let .Cut { hit, edges } = std.sim.Disk.run(.CutState)? else { fail Error.Invalid }
+            assert hit && edges == cut / 2 + 1
+            let _ = std.sim.Disk.run(.CutCrash { seed: 35 + cut })?
+            let db = open_db(.Recover)?
+            defer Database.close(move db)
+            let v = db.version()?
+            if cut == 0 { assert v == 1 }
+            else if cut == 3 { assert v == 2 }
+            else { assert v == 1 || v == 2 }
+            assert db.latest(0, [1])? == wide_change(4096, v.to_u8()).value
+        }
+    }
+}
+
+@tag("native")
+test "retention estimates checkpoint bytes without reconstructing shared rows" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let db = open_db(.Create)?
+        defer Database.close(move db)
+        let width = 65536u64
+        for i in 1..=16 {
+            let _ = db.apply(i, .Write { branch: 0, changes: [wide_change(width, i.to_u8())] })?
+        }
+        let start = std.perf.heap_bytes()
+        let estimate = db.retention(16)?.encoded_estimate
+        let bytes = std.perf.heap_bytes() - start
+        assert estimate >= width * 16
+        assert bytes < width * 4
+        let _ = db.apply(17, .Checkpoint)?
+        assert db.retention(17)?.physical_bytes == estimate
+    }
+}
