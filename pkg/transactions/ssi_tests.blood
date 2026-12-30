@@ -1,0 +1,162 @@
+namespace transactions
+
+// PostgreSQL read-only-anomaly-2. BEGIN precedes the first writer's
+// commit in all cases. It is the observer's first read that matters.
+@tag("native")
+test "serializable pivot rejects the write only when the observer can close the cycle" {
+    for mode in ["none", "early", "aborted", "late", "active", "mutual"] {
+        provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+            std.sys.Fs.make_dir_all("data")?
+            let e = open_store(.Create)?
+            defer Engine.close(move e)
+            accounts(mut e)?
+            let a = e.begin(0, .Serializable, false)?
+            let b = e.begin(0, .Serializable, false)?
+            let c = e.begin(0, .Serializable, mode != "late")?
+            assert e.relation(b, [9], .TableRowExclusive)?
+            e.start(b, 1)?
+            assert e.get(b, [1])? == .Some([10])
+            assert e.get(b, [2])? == .Some([20])
+            e.end_statement(b)?
+            if mode == "early" {
+                e.start(c, 1)?
+                assert e.get(c, [1])? == .Some([10])
+                e.end_statement(c)?
+            }
+            e.start(a, 1)?
+            if mode == "mutual" { assert e.get(a, [1])? == .Some([10]) }
+            assert e.get(a, [2])? == .Some([20])
+            put(mut e, a, 2, 21)?
+            e.end_statement(a)?
+            assert e.commit_tx(a, 2)? == .Published(2)
+            if mode == "late" || mode == "aborted" || mode == "active" {
+                e.start(c, 2)?
+                assert e.get(c, [1])? == .Some([10])
+                assert e.get(c, [2])? == .Some([21])
+                e.end_statement(c)?
+            }
+            if mode == "aborted" { e.abort(c)? }
+            else if mode != "active" { assert e.commit_tx(c, 2)? == .ReadOnly }
+            e.start(b, 2)?
+            assert e.lock(b, [1], .Wait)? == .Locked(.Some([10]))
+            let rejected = try { e.stage(b, .{ key: [1], value: .Some([11]) })?; false } catch {
+                Error.Serialization => true, _ => ?,
+            }
+            assert rejected == (mode == "late" || mode == "active" || mode == "mutual")
+            assert e.serialization_dependency(b) == rejected
+            if rejected {
+                assert (try { e.start(b, 2)?; false } catch { Error.Failed => true, _ => ? })
+                let other = e.begin(0, .ReadCommitted, false)?
+                assert e.relation(other, [9], .TableAccessExclusive)?
+                e.start(other, 2)?
+                assert e.lock(other, [1], .Nowait)? == .Locked(.Some([10]))
+                e.abort(other)?
+                assert e.commit_tx(b, 3)? == .RolledBack
+            } else {
+                e.end_statement(b)?
+                assert e.commit_tx(b, 3)? == .Published(3)
+            }
+            if mode == "active" { assert e.commit_tx(c, 3)? == .ReadOnly }
+        }
+    }
+}
+
+@tag("native")
+test "a committed serializable scan protects only its half-open interval against inserts" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+        let a = e.begin(0, .Serializable, false)?
+        let b = e.begin(0, .Serializable, false)?
+        e.start(b, 1)?
+        assert e.get(b, [1])? == .None
+        e.end_statement(b)?
+        e.start(a, 1)?
+        assert e.scan(a, [2], .Some([4]))?.is_empty()
+        put(mut e, a, 1, 10)?
+        e.end_statement(a)?
+        assert e.commit_tx(a, 1)? == .Published(1)
+        e.start(b, 2)?
+        put(mut e, b, 4, 40)?
+        assert (try { put(mut e, b, 2, 20)?; false } catch { Error.Serialization => true, _ => ? })
+        assert e.commit_tx(b, 2)? == .RolledBack
+        assert e.db.latest(0, [4])? == .None
+    }
+}
+
+@tag("native")
+test "a late read of a committed pivot fails only if its read-only snapshot saw the first writer" {
+    for early in [true, false] {
+        provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+            std.sys.Fs.make_dir_all("data")?
+            let e = open_store(.Create)?
+            defer Engine.close(move e)
+            accounts(mut e)?
+            let a = e.begin(0, .Serializable, false)?
+            let b = e.begin(0, .Serializable, false)?
+            let c = e.begin(0, .Serializable, true)?
+            e.start(b, 1)?
+            assert e.get(b, [2])? == .Some([20])
+            put(mut e, b, 1, 11)?
+            e.end_statement(b)?
+            if early { e.start(c, 1)? }
+            e.start(a, 1)?
+            put(mut e, a, 2, 21)?
+            e.end_statement(a)?
+            assert e.commit_tx(a, 2)? == .Published(2)
+            if !early { e.start(c, 2)? }
+            let balance = if early { 20u8 } else { 21u8 }
+            assert e.get(c, [2])? == .Some([balance])
+            e.end_statement(c)?
+            assert e.commit_tx(b, 3)? == .Published(3)
+            e.start(c, 3)?
+            if early {
+                assert e.get(c, [1])? == .Some([10])
+                e.end_statement(c)?
+                assert e.commit_tx(c, 3)? == .ReadOnly
+            } else {
+                assert (try { let _ = e.get(c, [1])?; false } catch { Error.Serialization => true, _ => ? })
+                assert e.serialization_dependency(c)
+                assert e.commit_tx(c, 3)? == .RolledBack
+            }
+            assert e.serial.is_empty()
+        }
+    }
+}
+
+// PostgreSQL multiple-row-versions. The first reader's dependency is
+// on the transaction replacing its version, not on a later overwrite.
+@tag("native")
+test "a second overwrite cannot turn an older version's reader into an incoming conflict" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+        accounts(mut e)?
+        let a = e.begin(0, .Serializable, false)?
+        let b = e.begin(0, .Serializable, false)?
+        let c = e.begin(0, .Serializable, false)?
+        let d = e.begin(0, .Serializable, false)?
+        e.start(a, 1)?
+        assert e.get(a, [1])? == .Some([10])
+        e.end_statement(a)?
+        e.start(b, 1)?
+        put(mut e, b, 1, 11)?
+        e.end_statement(b)?
+        assert e.commit_tx(b, 2)? == .Published(2)
+        e.start(c, 2)?
+        put(mut e, c, 1, 12)?
+        assert e.get(c, [2])? == .Some([20])
+        e.end_statement(c)?
+        e.start(d, 2)?
+        put(mut e, d, 2, 21)?
+        assert e.get(d, [3])? == .None
+        e.end_statement(d)?
+        assert e.commit_tx(d, 3)? == .Published(3)
+        assert e.commit_tx(c, 4)? == .Published(4)
+        e.start(a, 4)?
+        assert (try { put(mut e, a, 3, 30)?; false } catch { Error.Serialization => true, _ => ? })
+        assert e.commit_tx(a, 4)? == .RolledBack
+    }
+}

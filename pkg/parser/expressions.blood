@@ -76,7 +76,7 @@ priv fn reference(node: std.json.DocNode) -> ResultTarget fails { NotFound } {
 
 // Reduce literal integer equalities in a conjunction, retaining at most
 // one row comparison. Even an empty result must bind the row operand.
-priv fn conjunct(node: std.json.DocNode, mut at: Locations, allow_range: bool,
+priv fn conjunct(node: std.json.DocNode, mut at: Locations, read: bool,
     mut filter: Option<Comparison>, mut excluded: bool) fails { NotFound } {
     if node.get("NullTest") is .Some(null_check) {
         if filter.is_some() { fail NotFound {} }
@@ -92,7 +92,12 @@ priv fn conjunct(node: std.json.DocNode, mut at: Locations, allow_range: bool,
     if kind != "AEXPR_OP" && kind != "AEXPR_IN" { fail NotFound {} }
     let op = match text(child(one(child(expr, "name")?)?, "String")?, "sval")? {
         "=" => Operator.Equal,
-        ">=" if allow_range && kind == "AEXPR_OP" => Operator.AtLeast,
+        ">=" if kind == "AEXPR_OP" => Operator.AtLeast,
+        // Other read operators already use the general expression plan.
+        "<>" if !read && kind == "AEXPR_OP" => Operator.NotEqual,
+        "<" if !read && kind == "AEXPR_OP" => Operator.Less,
+        "<=" if !read && kind == "AEXPR_OP" => Operator.AtMost,
+        ">" if !read && kind == "AEXPR_OP" => Operator.Greater,
         _ => fail NotFound {},
     }
     let left = child(expr, "lexpr")?
@@ -121,7 +126,7 @@ priv fn conjunct(node: std.json.DocNode, mut at: Locations, allow_range: bool,
     filter = .Some(.{ column: field.name, qualifier: field.qualifier, value, op, alternatives })
 }
 
-priv fn predicate(node: std.json.DocNode, mut at: Locations, allow_range: bool = false) -> (Option<Comparison>, bool) fails { NotFound } {
+priv fn predicate(node: std.json.DocNode, mut at: Locations, read: bool = false) -> (Option<Comparison>, bool) fails { NotFound } {
     let .Some(clause) = node.get("whereClause") else { return (.None, false) }
     let filter: Option<Comparison> = .None
     let excluded = false
@@ -129,8 +134,8 @@ priv fn predicate(node: std.json.DocNode, mut at: Locations, allow_range: bool =
         if text(expr, "boolop")? != "AND_EXPR" { fail NotFound {} }
         let args = child(expr, "args")?
         let terms = args.elems()
-        while terms.next(args) is .Some(term) { conjunct(term, mut at, allow_range, mut filter, mut excluded)? }
-    } else { conjunct(clause, mut at, allow_range, mut filter, mut excluded)? }
+        while terms.next(args) is .Some(term) { conjunct(term, mut at, read, mut filter, mut excluded)? }
+    } else { conjunct(clause, mut at, read, mut filter, mut excluded)? }
     (filter, excluded)
 }
 
@@ -219,7 +224,25 @@ priv fn select_rows(node: std.json.DocNode, mut at: Locations) -> Statement fail
             page.offset = .Some(value)
         }
     } else { ordinary(node)? }
-    let .Some(from) = node.get("fromClause") else { return object_refs(node)? }
+    let .Some(from) = node.get("fromClause") else {
+        if (try object_refs(node)) is .Ok(refs) { return refs }
+        // The object resolver owns nested regclass casts. A scalar cast
+        // chain can instead be bound as a complete expression projection.
+        fields(node, ["targetList", "limitOption", "op"])?
+        let first = child(node, "targetList")?.at(0) ?? fail NotFound {}
+        let expr = child(child(first, "ResTarget")?, "val")?
+        let depth = 0u64
+        while expr.get("TypeCast") is .Some(cast) {
+            let names = child(child(cast, "typeName")?, "names")?
+            if names.len() == 0 { fail NotFound {} }
+            let name = field_name(names, names.len()-1)?
+            if name != "char" && (try column_type(child(cast, "typeName")?)) is .Err(_) { fail NotFound {} }
+            expr = child(cast, "arg")?
+            depth += 1
+        }
+        if depth < 2 { fail NotFound {} }
+        return .Catalog(node.to_value())
+    }
     if one(from)?.get("JoinExpr") is .Some(join) { return join_rows(node, join, page, mut at)? }
     // PostgreSQL omits targetList for SELECT FROM t.
     let targets: Vec<ResultTarget> = []
@@ -313,6 +336,11 @@ priv fn insert_rows(node: std.json.DocNode, mut at: Locations) -> Statement fail
             if item.get("A_ArrayExpr") is .Some(array) {
                 offsets.push(location(array))
                 row.push(.Expression(item.encode()))
+                continue
+            }
+            if runtime_value(item) is .Some(offset) {
+                offsets.push(offset)
+                row.push(.Expression(std.json.encode(item.to_value())))
                 continue
             }
             if constant_cast(item) is .Some(offset) {

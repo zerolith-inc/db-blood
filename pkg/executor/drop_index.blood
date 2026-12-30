@@ -5,7 +5,7 @@ namespace executor
 priv fn index_owner(mut e: transactions.Engine, tx: u64, name: str, index_key: Vec<u8>) -> catalog.Table
     fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
     let .Some(marker) = e.get(tx, index_key)? else { fail Diagnostic { code: "42704" } }
-    if !marker.is_empty() { fail Diagnostic { code: "42809" } }
+    if !marker.is_empty() || e.get(tx, catalog.sequence_key(name)?)?.is_some() { fail Diagnostic { code: "42809" } }
     let range = catalog.tables()
     for entry in e.scan(tx, range.lower, range.upper)? {
         let .Some(data) = entry.value else { fail catalog.Error.Corrupt }
@@ -18,27 +18,23 @@ priv fn index_owner(mut e: transactions.Engine, tx: u64, name: str, index_key: V
     fail catalog.Error.Corrupt
 }
 
-priv fn drop_index(mut e: transactions.Engine, tx: u64, now: u64, name: str, mut pending: Option<Vec<u8>>, in_use: bool = false, temporary: bool = false)
-    -> Option<Output> needs { std.sys.Fs, commit.Events } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
-    e.use_temporary(tx, temporary)?
-    if !temporary && catalog.system_relation(name) is .Some(system) {
-        fail Diagnostic { code: if system is .Index { "42501" } else { "42809" } }
-    }
+priv fn lock_drop_index(mut e: transactions.Engine, tx: u64, now: u64, name: str, mut pending: Option<Vec<u8>>, temporary: bool, missing_ok: bool)
+    -> bool needs { std.sys.Fs, commit.Events } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
     // A relation wait must resume on its original key. Once granted,
     // lookup can name a different table or even a different object kind.
     // Open the deletion snapshot only after acquiring the owner's lock.
     let index_key = catalog.table_key(name)?
-    let retry = e.resume_write(tx)?
-    let table = loop {
-        if !retry {
-            if pending is .Some(key) {
-                if !e.start_relation_probe(tx, now, key)? { return .None }
-            } else { e.start_at(tx, now)? }
+    loop {
+        if pending is .Some(key) {
+            if !e.start_relation_probe(tx, now, key)? { return false }
+        } else { e.start_at(tx, now)? }
+        if missing_ok && e.get(tx, index_key)?.is_none() {
+            if pending.is_some() { e.discard_relation_probe(tx)? } else { e.end_statement(tx)? }
+            pending = .None
+            return true
         }
         let owner = index_owner(mut e, tx, name, index_key)?
-        // A row retry or an index lock retry already holds the confirmed
-        // table. The two names are distinct in the relation namespace.
-        if temporary || retry || pending == .Some(index_key.clone()) { break owner }
+        if temporary || pending == .Some(index_key.clone()) { break }
         let key = catalog.table_key(owner.name)?
         if pending == .Some(key.clone()) {
             // Lock the index after its table. Direct references to the
@@ -46,21 +42,31 @@ priv fn drop_index(mut e: transactions.Engine, tx: u64, now: u64, name: str, mut
             e.end_statement(tx)?
             if !e.relation(tx, index_key, .TableAccessExclusive)? {
                 pending = .Some(index_key.clone())
-                return .None
+                return false
             }
-            e.start_at(tx, now)?
-            break owner
+            pending = .None
+            return true
         }
         if pending.is_some() { e.discard_relation_probe(tx)? }
         else { e.end_statement(tx)? }
         pending = .Some(key)
     }
+    e.end_statement(tx)?
     pending = .None
+    true
+}
+
+priv fn drop_index(mut e: transactions.Engine, s: Session, name: str, temporary: bool)
+    fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    let tx = s.tx
+    let index_key = catalog.table_key(name)?
+    let table = index_owner(mut e, tx, name, index_key)?
+    let _ = row_access(mut e, s, table, "owner", false, false, 0)?
     let definition = catalog.definition(table.name, name)?
     let .Some(bytes) = e.get(tx, definition)? else { fail Diagnostic { code: "2BP01" } }
     let idx = catalog.read_index(table, definition, bytes)?
     if idx.constraint_oid != 0 { fail Diagnostic { code: "2BP01" } }
-    if in_use { fail Diagnostic { code: "55006" } }
+    if in_use(s, name, temporary) { fail Diagnostic { code: "55006" } }
     if e.work_branch(tx)?.is_some() {
         let id = relation_identity(mut e, tx, name)?
         e.record_catalog(tx, catalog_key(id, name).len())?
@@ -78,6 +84,4 @@ priv fn drop_index(mut e: transactions.Engine, tx: u64, now: u64, name: str, mut
     put(mut e, tx, definition, .None)?
     put(mut e, tx, catalog.relation_oid(name)?, .None)?
     put(mut e, tx, index_key, .None)?
-    e.end_statement(tx)?
-    .Some(.Command("DROP INDEX"))
 }

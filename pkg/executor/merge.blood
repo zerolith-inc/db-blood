@@ -1,7 +1,7 @@
 namespace executor
 
 priv struct MergeClause {
-    kind: str, action: str, condition: Scalar, access: RowAccess, assignments: Vec<(u64,Scalar)> = [],
+    defaults: Vec<u64> = [], kind: str, action: str, condition: Scalar, access: RowAccess, assignments: Vec<(u64,Scalar)> = [],
 }
 
 priv struct MergeInput {
@@ -58,7 +58,7 @@ priv fn bind_merge(mut e: transactions.Engine, s: Session, table: catalog.Table,
             let field = table.columns[slot]
             let expr = if action == "INSERT" { vals.at(j)? } else { dest.at(j)?.get("ResTarget")?.get("val")? }
             if (try expr.get("SetToDefault")) is .Ok(_) {
-                if action != "INSERT" { fail NotFound {} }
+                if action == "UPDATE" { clause.defaults.push(slot) }
                 continue
             }
             if !field.generated.is_empty() || field.identity == "a" { fail Diagnostic { code: "428C9" } }
@@ -154,19 +154,27 @@ priv fn merge_rows(mut e: transactions.Engine,s: Session,now: u64,table: catalog
     let children: Option<Vec<catalog.Table>> = .None
     let affected: Set<u64> = Set.new()
     let rows: Vec<Record> = []
+    let action_index = 0u64
     for item in actions {
         check_time(e.deadline())?
+        action_index += 1
         let clause = plan.clauses[item.clause]
         let changes: Vec<(u64,keys.Value)> = []
         for (slot,expr) in clause.assignments {
             let field = table.columns[slot]
+            data.runtime.locator = action_index
+            data.runtime.column = slot + 1
+            if uses_wall_clock(expr) { data.runtime.wall_ns = std.sys.Clock.wall().ns }
             let result = try { catalog_eval(data,plan.columns,item.row,expr)? }
                 catch { NotFound {} => fail Diagnostic { code: "0A000" }, _ => ? }
-            changes.push((slot,assign_cell(field,expr.field.oid,result,data.time_zone,0)?))
+            changes.push((slot,assign_cell(field,expr.field.oid,result,data.time_zone,0,data.date_style,data.interval_style)?))
         }
         let prior: Vec<keys.Value> = []
         let current = if item.target is .Some(pos) {
             let old = targets[pos]
+            for slot in clause.defaults {
+                changes.push((slot,row_default(mut e,tx,now,table,object.oid,slot,old.id,params)?))
+            }
             if !affected.insert(old.id) { fail Diagnostic { code: "21000" } }
             let key = catalog.heap(table.name,old.id)?
             let .Some(bytes) = locked(mut e,tx,key)? else { fail Diagnostic { code: "40001" } }
@@ -187,21 +195,17 @@ priv fn merge_rows(mut e: transactions.Engine,s: Session,now: u64,table: catalog
                 if after != .Some(before.clone()) {
                     if children.is_none() { children = .Some(referencing_tables(mut e,tx,table.name)?) }
                     let .Some(list) = children else { fail catalog.Error.Corrupt }
-                    parent_change(mut e,tx,table,list,before,after,mut refs)?
+                    parent_change(mut e,tx,now,table,list,before,after,params,mut refs)?
                 }
             }
             next
         } else {
             locator += 1
-            let values: Vec<keys.Value> = []
-            for field in table.columns { values.push(default_value(field)?) }
+            let values = Vec.filled(table.columns.len(),keys.Value.Null)
             for (slot,value) in changes { values[slot] = value.clone() }
             for i in 0..table.columns.len() {
-                let field = table.columns[i]
-                if !field.serial && field.identity.is_empty() { continue }
                 if for (slot,_) in changes { if slot == i { break true } } else { false } { continue }
-                let n = e.next_serial(tx,now,catalog.relation_oid(table.name)?,catalog.serial_counter(object.oid),locator)? ?? fail Diagnostic { code: "2200H" }
-                values[i] = if field.kind == .Bigint { .Bigint(n.to_i64()) } else { .Int4(n) }
+                values[i] = row_default(mut e,tx,now,table,object.oid,i,locator,params)?
             }
             generate_stored(table, mut values, mut bound)?
             if !permits_row(clause.access,values,"insert",true)? { fail Diagnostic { code: "42501" } }
@@ -213,7 +217,7 @@ priv fn merge_rows(mut e: transactions.Engine,s: Session,now: u64,table: catalog
             record
         }
         if list is .Some(output) {
-            buffer_returning(mut rows,transition_row(output,current.values,prior,clause.action)?,output.sources)?
+            buffer_returning(mut rows,transition_row(output,current.values,prior,clause.action,params.runtime,current.id,params.date_style,params.interval_style)?,output.sources)?
         }
     }
     if list is .Some(output) { return transition_output(mut fetch,output,move rows,"MERGE")? }

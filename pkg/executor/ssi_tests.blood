@@ -1,0 +1,136 @@
+namespace executor
+
+@tag("native")
+test "serializable primary key writes fail at the closing statement of a read-only anomaly" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let a = Session.new(0)
+        let b = Session.new(0)
+        let c = Session.new(0)
+        let begin = "BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE"
+        let read = "SELECT id, balance FROM bank_account WHERE id IN ('X','Y') ORDER BY id"
+        let now = 1u64
+        for mode in ["none", "late", "early", "aborted"] {
+            assert a.query(mut e, now, "CREATE TABLE bank_account(id text PRIMARY KEY, balance decimal NOT NULL); INSERT INTO bank_account VALUES ('X',0),('Y',0)")?.results ==
+                [.Command("CREATE TABLE"), .Command("INSERT 0 2")]
+            assert a.query(mut e, now, begin)?.state is .InTrans
+            assert b.query(mut e, now, begin)?.state is .InTrans
+            let observer = if mode == "early" || mode == "aborted" { "$begin READ ONLY" } else { begin }
+            assert c.query(mut e, now, observer)?.state is .InTrans
+            for key in ["X", "Y"] {
+                assert b.query(mut e, now, "SELECT balance FROM bank_account WHERE id='$key'")?.results[0] is .Rows { rows, .. } && rows == [[.Some("0")]]
+            }
+            if mode == "early" { assert c.query(mut e, now, read)?.results[0] is .Rows { .. } }
+            assert a.query(mut e, now, "SELECT balance FROM bank_account WHERE id='Y'")?.results[0] is .Rows { .. }
+            assert a.query(mut e, now, "UPDATE bank_account SET balance=20 WHERE id='Y'")?.results == [.Command("UPDATE 1")]
+            assert a.query(mut e, now, "COMMIT")?.results == [.Command("COMMIT")]
+            now += 1
+            if mode == "late" || mode == "aborted" {
+                assert c.query(mut e, now, read)?.results[0] is .Rows { rows, .. } &&
+                    rows == [[.Some("X"), .Some("0")], [.Some("Y"), .Some("20")]]
+            }
+            if mode == "aborted" { assert c.query(mut e, now, "ROLLBACK")?.state is .Idle }
+            else if mode != "none" { assert c.query(mut e, now, "COMMIT")?.state is .Idle }
+            let result = b.query(mut e, now, "UPDATE bank_account SET balance=-11 WHERE id='X'")?
+            if mode == "late" {
+                assert result.state is .InError && result.results[0] is .Failure(Diagnostic { code: "40001", .. })
+                // The upstream permutation ends here, without a COMMIT.
+                assert a.query(mut e, now, "DROP TABLE bank_account")?.results == [.Command("DROP TABLE")]
+                assert b.query(mut e, now, "SELECT 1")?.results[0] is .Failure(Diagnostic { code: "25P02", .. })
+                assert b.query(mut e, now, "ROLLBACK")?.state is .Idle
+            } else {
+                assert result.results == [.Command("UPDATE 1")]
+                assert b.query(mut e, now, "COMMIT")?.results == [.Command("COMMIT")]
+                if mode == "none" { assert c.query(mut e, now, "COMMIT")?.state is .Idle }
+                assert a.query(mut e, now, "DROP TABLE bank_account")?.results == [.Command("DROP TABLE")]
+            }
+            now += 1
+        }
+    }
+}
+
+@tag("native")
+test "two active serializable writers defer write skew failure to the second commit" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let a = Session.new(0)
+        let b = Session.new(0)
+        assert a.query(mut e, 1, "CREATE TABLE fruit(i int PRIMARY KEY, t text); INSERT INTO fruit VALUES (5,'apple'),(7,'pear')")?.results ==
+            [.Command("CREATE TABLE"), .Command("INSERT 0 2")]
+        let begin = "BEGIN ISOLATION LEVEL SERIALIZABLE"
+        assert a.query(mut e, 2, begin)?.state is .InTrans
+        assert b.query(mut e, 2, begin)?.state is .InTrans
+        assert a.query(mut e, 2, "UPDATE fruit SET t='apple' WHERE t='pear'")?.results == [.Command("UPDATE 1")]
+        assert b.query(mut e, 2, "UPDATE fruit SET t='pear' WHERE t='apple'")?.results == [.Command("UPDATE 1")]
+        assert a.query(mut e, 3, "COMMIT")?.results == [.Command("COMMIT")]
+        let result = b.query(mut e, 3, "COMMIT")?
+        assert result.state is .Idle && result.results[0] is .Failure(Diagnostic { code: "40001", .. })
+    }
+}
+
+@tag("native")
+test "savepoint rollback preserves doomed serializable state and smallserial primary point lookups" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let p = Session.new(0)
+        let w = Session.new(0)
+        let r = Session.new(0)
+        let d = Session.new(0)
+        assert p.query(mut e, 1, "CREATE TABLE kv(k smallserial PRIMARY KEY, v int); INSERT INTO kv(v) VALUES (0),(0),(0)")?.results ==
+            [.Command("CREATE TABLE"), .Command("INSERT 0 3")]
+        let begin = "BEGIN ISOLATION LEVEL SERIALIZABLE"
+        assert p.query(mut e, 2, begin)?.state is .InTrans
+        assert w.query(mut e, 2, begin)?.state is .InTrans
+        assert p.query(mut e, 2, "SELECT v FROM kv WHERE k=2")?.results[0] is .Rows { .. }
+        assert w.query(mut e, 2, "UPDATE kv SET v=1 WHERE k=2; COMMIT")?.results == [.Command("UPDATE 1"), .Command("COMMIT")]
+        assert r.query(mut e, 3, begin)?.state is .InTrans
+        assert d.query(mut e, 3, begin)?.state is .InTrans
+        assert r.query(mut e, 3, "SELECT v FROM kv WHERE k=2; SELECT v FROM kv WHERE k=1; SAVEPOINT sp; UPDATE kv SET v=9 WHERE k=3")?.state is .InTrans
+        assert d.query(mut e, 3, "SELECT v FROM kv WHERE k=3; UPDATE kv SET v=2 WHERE k=2; COMMIT")?.results[1] == .Command("UPDATE 1")
+        assert r.query(mut e, 4, "ROLLBACK TO SAVEPOINT sp")?.results == [.Command("ROLLBACK")]
+        assert p.query(mut e, 4, "UPDATE kv SET v=1 WHERE k=1; COMMIT")?.results == [.Command("UPDATE 1"), .Command("COMMIT")]
+        let doomed = r.query(mut e, 5, "COMMIT")?
+        assert doomed.state is .Idle && doomed.results == [.Failure(.{
+            code: "40001", dependency: true,
+            detail: "Reason code: Canceled on identification as a pivot, during commit attempt.",
+            hint: "The transaction might succeed if retried.",
+        })]
+
+        // Single-key equality writes on a smallserial primary key do not scan unrelated rows.
+        assert p.query(mut e, 6, begin)?.state is .InTrans
+        assert w.query(mut e, 6, begin)?.state is .InTrans
+        assert w.query(mut e, 6, "SELECT v FROM kv WHERE k=1")?.results[0] is .Rows { .. }
+        assert p.query(mut e, 6, "UPDATE kv SET v=10 WHERE k=2")?.results == [.Command("UPDATE 1")]
+        assert w.query(mut e, 6, "UPDATE kv SET v=20 WHERE k=1")?.results == [.Command("UPDATE 1")]
+        assert p.query(mut e, 7, "COMMIT")?.results == [.Command("COMMIT")]
+        assert w.query(mut e, 7, "COMMIT")?.results == [.Command("COMMIT")]
+
+        // Autocommit SERIALIZABLE readers record their SSI read witness at implicit commit.
+        let auto = Session.new(0)
+        assert auto.query(mut e, 8, "SET default_transaction_isolation TO 'serializable'")?.results == [.Command("SET")]
+        assert p.query(mut e, 8, begin)?.state is .InTrans
+        assert w.query(mut e, 8, begin)?.state is .InTrans
+        assert p.query(mut e, 8, "SELECT v FROM kv WHERE k=1; SELECT v FROM kv WHERE k=2")?.state is .InTrans
+        assert w.query(mut e, 8, "SELECT v FROM kv WHERE k=2; UPDATE kv SET v=30 WHERE k=2; COMMIT")?.results[2] == .Command("COMMIT")
+        assert auto.query(mut e, 9, "SELECT k, v FROM kv WHERE k IN (1, 2) ORDER BY k")?.results[0] is .Rows { rows: auto_rows, .. } &&
+            auto_rows == [[.Some("1"), .Some("20")], [.Some("2"), .Some("30")]]
+        assert p.query(mut e, 9, "UPDATE kv SET v=99 WHERE k=1")?.results[0] is .Failure(Diagnostic { code: "40001", .. })
+        assert p.query(mut e, 9, "ROLLBACK")?.results == [.Command("ROLLBACK")]
+
+        // Existing temporary SERIAL sequences preserve nextval advances when COMMIT fails with 40001.
+        assert p.query(mut e, 10, "CREATE TEMP TABLE tt_ssi(id serial, v int)")?.results == [.Command("CREATE TABLE")]
+        assert p.query(mut e, 10, begin)?.state is .InTrans
+        assert w.query(mut e, 10, begin)?.state is .InTrans
+        assert p.query(mut e, 10, "SELECT v FROM kv WHERE k=1; INSERT INTO tt_ssi(v) VALUES (1); UPDATE kv SET v=100 WHERE k=2")?.state is .InTrans
+        assert w.query(mut e, 10, "SELECT v FROM kv WHERE k=2; UPDATE kv SET v=200 WHERE k=1; COMMIT")?.results[2] == .Command("COMMIT")
+        assert p.query(mut e, 11, "COMMIT")?.results[0] is .Failure(Diagnostic { code: "40001", .. })
+        assert p.query(mut e, 11, "INSERT INTO tt_ssi(v) VALUES (2) RETURNING id")?.results[0] is .Rows { rows: tt_next, .. } &&
+            tt_next == [[.Some("2")]]
+    }
+}

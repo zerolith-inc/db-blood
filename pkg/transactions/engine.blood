@@ -36,11 +36,13 @@ priv struct Transaction {
     edits: EditLog = .{},
     points: Set<Vec<u8>> = Set.new(),
     ranges: Vec<Reservation>,
+    created_serials: Vec<(Vec<u8>, u64)> = [],
     counters: Map<Vec<u8>, u64> = Map.new(),
     reservations: Map<(Vec<u8>, u64), u64> = Map.new(),
     scopes: Vec<Savepoint>,
     next_scope: u64,
     reads: Vec<branches.ReadSpan>,
+    ssi: SerializableState = .{},
     // Like reads, durable allocation versions survive ROLLBACK TO.
     own_allocations: std.BTreeSet<u64>,
     locked: Option<Vec<u8>>,
@@ -55,10 +57,12 @@ pub linear struct Engine {
     priv db: branches.Database,
     priv instance: u64,
     priv active: Vec<Transaction>,
+    priv serial: Vec<SerializableCommit> = [],
     priv slots: Map<u64, u64> = Map.new(),
     priv batching: bool = false,
     priv pending: PendingCounters = .{},
     priv accounts: Vec<Account> = [],
+    priv backends: Map<u64,u32> = Map.new(),
     priv advisory: Vec<Advisory> = [],
     priv manager: locks.Manager,
     priv next: u64,
@@ -74,6 +78,61 @@ pub fn Engine.new(move db: branches.Database) -> Engine {
 pub fn Engine.instance_id(e: Engine) -> u64 { e.instance }
 
 pub fn Engine.lock_blocked(e: Engine, id: u64) -> bool { e.manager.blocked(id) }
+
+// The connection survives commits and may own session advisory locks
+// even when it has no active transaction.
+pub fn Engine.backend(mut e: Engine, connection: u64, pid: u32) {
+    if pid == 0 { let _ = e.backends.remove(connection) }
+    else { e.backends.insert(connection, pid) }
+}
+
+// The engine dispatches one statement at a time. Translate live wait edges
+// to wire PIDs at execution, never when caching the prepared statement.
+pub fn Engine.blocking_pids(e: Engine, id: u64) -> Map<u32,Vec<u32>> fails { Error } {
+    let branch = e.active[index(e,id)?].branch
+    let waits: Map<u32,Vec<u32>> = Map.new()
+    for tx in e.active {
+        if tx.branch != branch { continue }
+        let .Some(pid) = e.backends.get_cloned(tx.connection) else { continue }
+        let pids: Vec<u32> = []
+        for owner in e.manager.blockers(tx.id) {
+            for other in e.active {
+                if other.id == owner && e.backends.get_cloned(other.connection) is .Some(other_pid) { pids.push(other_pid) }
+            }
+        }
+        if tx.blocked_by != 0 && e.backends.get_cloned(tx.blocked_by) is .Some(blocker) { pids.push(blocker) }
+        waits.insert(pid, move pids)
+    }
+    waits
+}
+
+priv fn owner_pid(e: Engine, owner: u64) -> u32 {
+    for tx in e.active {
+        if tx.id == owner && e.backends.get_cloned(tx.connection) is .Some(pid) { return pid }
+    }
+    owner.to_u32()
+}
+
+pub fn Engine.deadlock_detail(e: Engine) -> str {
+    let lines: Vec<str> = []
+    for (waiter, mode, blocker) in e.manager.deadlock_cycle() {
+        let wpid = owner_pid(e, waiter)
+        let bpid = owner_pid(e, blocker)
+        let target = match mode {
+            .KeyShare | .Share | .NoKeyUpdate | .Update => "ShareLock on transaction $blocker",
+            .TableAccessShare => "AccessShareLock on relation",
+            .TableRowShare => "RowShareLock on relation",
+            .TableRowExclusive => "RowExclusiveLock on relation",
+            .TableShareUpdateExclusive => "ShareUpdateExclusiveLock on relation",
+            .TableShare => "ShareLock on relation",
+            .TableShareRowExclusive => "ShareRowExclusiveLock on relation",
+            .TableExclusive => "ExclusiveLock on relation",
+            .TableAccessExclusive => "AccessExclusiveLock on relation",
+        }
+        lines.push("Process $wpid waits for $target; blocked by process $bpid.")
+    }
+    std.text.join(lines, "\n")
+}
 
 pub fn Engine.close(move e: Engine) needs { std.sys.Fs } {
     let Engine { db, .. } = move e
@@ -225,6 +284,9 @@ priv fn start_with(mut e: Engine, i: u64, admission: Result<(branches.Access, u6
     e.active[i].prior_ranges = e.active[i].ranges.len()
     e.active[i].prior_cost = e.active[i].cost
     e.active[i].probe_mark = .None
+    if e.active[i].level is .Serializable && !e.active[i].snapshot_taken {
+        e.active[i].ssi.cut = e.db.cut(reader)?
+    }
     e.active[i].snapshot_taken = true
     e.active[i].executing = true
 }
@@ -234,6 +296,7 @@ priv fn finish_reader(mut e: Engine, i: u64) fails { branches.Error } {
         // Borrowed history survives an abort, rollback or read-only commit.
         if e.active[i].access.reader().is_none() { e.db.finish(e.active[i].reader)? }
         e.active[i].reader = 0
+        if e.active[i].level is .Serializable { forget_serial_commits(mut e, e.active[i].branch) }
     }
 }
 
@@ -322,36 +385,52 @@ pub fn Engine.commit_tx(mut e: Engine, id: u64, now: u64, actor: Option<branches
         .Err(err) => { e.abort(id)?; fail err },
     }
     if !e.has_writes(id)? {
+        if e.active[i].level is .Serializable && e.active[i].ssi.doomed {
+            e.abort(id)?
+            fail .Serialization
+        }
         observe_allocations(mut e, i, true)?
+        let witness = serial_witness(mut e, i, [])
         e.abort(id)?
         if tracking is .Some(key) && actor is .Some(by) {
             let _ = e.db.record_work(now, by, "\0work:$key", .{ kind: "readonly", name: key.clone(), target: branch }, [])?
         }
+        remember_commit(mut e, move witness)
         return .ReadOnly
     }
-    // Validate serializable writers in publication order. A read-only
-    // transaction can serialize at its snapshot. Include empty intervals.
+    // SSI orders overlapping serializable writers. Independently published
+    // allocations and other changes still need snapshot validation.
     if e.active[i].level is .Serializable {
         observe_allocations(mut e, i, false)?
-        let stale = changed(e.db, mut e.active[i])?
+        let stale = e.active[i].ssi.doomed || changed(e, mut e.active[i])?
         if stale {
             e.abort(id)?
             fail .Serialization
         }
     }
-    let changes = std.mem.replace(mut e.active[i].edits.entries, [])
-    if (try publish_ranges(e.db, e.active[i], mut changes)) is .Err(err) {
+    let range_changes: Vec<types.Change> = []
+    if (try publish_ranges(e.db, e.active[i], mut range_changes)) is .Err(err) {
         e.abort(id)?
         fail err
     }
+    let changes = std.mem.replace(mut e.active[i].edits.entries, [])
+    e.active[i].edits = .{}
+    for item in move range_changes { changes.push(move item) }
     observe_allocations(mut e, i, true)?
-    if changes.is_empty() { e.abort(id)?; return .ReadOnly }
+    let witness = serial_witness(mut e, i, changes)
+    if changes.is_empty() {
+        e.abort(id)?
+        remember_commit(mut e, move witness)
+        return .ReadOnly
+    }
     // Consume the transaction handle before attempting publication.
     // No other session can run until this decision and the ledger agree.
     let account = e.active[i].account
     let cost = e.active[i].cost
     remove_transaction(mut e, i)?
-    .Published(publish_charged(mut e, account, cost, branch, move changes, now, actor, tracking)?)
+    let version = publish_charged(mut e, account, cost, branch, move changes, now, actor, tracking)?
+    remember_commit(mut e, move witness, version)
+    .Published(version)
 }
 
 pub fn Engine.disconnect_peer(mut e: Engine) needs { std.sys.Fs } fails { branches.Error } {

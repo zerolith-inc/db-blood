@@ -1,20 +1,29 @@
 namespace executor
 
-priv fn default_value(field: catalog.Field, zone: str = "UTC") -> keys.Value fails { Diagnostic } {
+priv fn default_value(field: catalog.Field, zone: str = "UTC", runtime: SqlRuntime = .{}, validate: bool = false,
+    date_style: str = "ISO, MDY", interval_style: str = "postgres") -> keys.Value fails { Diagnostic } {
     if field.default_expr.is_empty() { return .Null }
     let table = catalog.Table { name: "", columns: [], indexes: [] }
-    let expr = bind_expression(table, field.default_expr, .{ zone: zone.clone() })?
-    assign_cell(field, expr.field.oid, evaluate_column(table, [], expr, zone)?, zone, expr.position)?
+    let expr = bind_expression(table, field.default_expr, .{
+        zone: zone.clone(), date_style: date_style.clone(), interval_style: interval_style.clone(),
+    })?
+    // DDL checks assignment types without drawing a UUID or reading a
+    // timestamp. Literal defaults still need their input conversion here.
+    if validate && expr.op is .Call(_) {
+        if !assignable(expr.field.oid,field_oid(field)) { fail Diagnostic { code: "42804" } }
+        return .Null
+    }
+    assign_cell(field, expr.field.oid, evaluate_column(table, [], expr, zone, runtime, date_style, interval_style)?, zone, expr.position, date_style, interval_style)?
 }
 
 priv fn validate_expressions(table: catalog.Table) fails { Diagnostic } {
-    let sequences = 0u64
+    let identity = false
     for field in table.columns {
-        if field.serial || !field.identity.is_empty() {
-            sequences += 1
-            if sequences > 1 || (field.kind != .Int4 && field.kind != .Bigint) || field.stored_oid != 0 { fail Diagnostic { code: "0A000" } }
+        if !field.identity.is_empty() {
+            if identity || (field.kind != .Int4 && field.kind != .Bigint) || field.stored_oid != 0 { fail Diagnostic { code: "0A000" } }
+            identity = true
         }
-        let _ = default_value(field)?
+        let _ = default_value(field,"UTC",.{},true)?
         if field.generated.is_empty() { continue }
         let expr = bind_expression(table, field.generated)?
         if !assignable(expr.field.oid, field_oid(field)) { fail Diagnostic { code: "42804" } }
@@ -27,8 +36,14 @@ priv fn validate_generated(table: catalog.Table, expr: Scalar) fails { Diagnosti
     for arg in expr.args { validate_generated(table, arg)? }
 }
 
-priv fn evaluate_column(table: catalog.Table, values: [keys.Value], expr: Scalar, zone: str = "UTC") -> Option<str> fails { Diagnostic } {
-    try { catalog_eval(.{ time_zone: zone.clone() }, [], scalar_row(values), expr)? } catch {
+priv fn evaluate_column(table: catalog.Table, values: [keys.Value], expr: Scalar, zone: str = "UTC", runtime: SqlRuntime = .{},
+    date_style: str = "ISO, MDY", interval_style: str = "postgres") -> Option<str> fails { Diagnostic } {
+    try {
+        catalog_eval(.{
+            time_zone: zone.clone(), runtime: runtime.clone(),
+            date_style: date_style.clone(), interval_style: interval_style.clone(),
+        }, [], scalar_row(values), expr)?
+    } catch {
         NotFound {} => fail Diagnostic { code: "0A000", table: table.name.clone() },
         _ => ?,
     }
@@ -233,15 +248,22 @@ priv fn add_key(mut e: transactions.Engine, tx: u64, now: u64, mut table: catalo
 
 // Store the value at ADD COLUMN time so a later SET DEFAULT cannot
 // retroactively change existing rows.
-priv fn populate_default(mut e: transactions.Engine, tx: u64, table: catalog.Table)
-    needs { std.sys.Clock } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+priv fn populate_default(mut e: transactions.Engine, tx: u64, now: u64, table: catalog.Table, params: Parameters)
+    -> Vec<Record> needs { Pglz, std.sys.Fs, commit.Events, std.sys.Clock }
+    fails { Diagnostic, catalog.Error, transactions.Error, branches.Error, commit.Error, std.sys.IoError } {
     if e.work_limited(tx)? { fail Diagnostic { code: "0A000" } }
     let pos = table.columns.len()-1
-    let value = default_value(table.columns[pos])?
+    let oid = object_id(mut e, tx, table.name)?
+    let updated: Vec<Record> = []
     for row in records(mut e, tx, table, .All, .Heap)? {
+        check_time(e.deadline())?
+        let value = row_default(mut e, tx, now, table, oid, pos, row.id, params)?
         check_required(table, pos, value)?
         let values = row.values.clone()
         values[pos] = value.clone()
+        check_heap_width(values)?
         put(mut e, tx, catalog.heap(table.name, row.id)?, .Some(catalog.encode_row(table, values)?))?
+        updated.push(.{ id: row.id, values })
     }
+    updated
 }

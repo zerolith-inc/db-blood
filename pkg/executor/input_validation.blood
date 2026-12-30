@@ -1,0 +1,330 @@
+namespace executor
+
+// Resolve the type and modifier before catching data exceptions. An invalid
+// type declaration is an error even if its SQLSTATE also belongs to class 22.
+@derive(Copy)
+priv struct InputType { oid: u64, modifier: i64 = -1, array: bool = false }
+
+priv fn input_type(data: CatalogData, declaration: str) -> InputType fails { Diagnostic } {
+    let name = declaration.trim()
+    let array = false
+    while name.ends_with("]") {
+        let at = name.len()-1
+        while at > 0 && name.byte(at) != '[' { at -= 1 }
+        if at == 0 { fail Diagnostic { code: "42601" } }
+        let bound = name[at+1..name.len()-1].trim()
+        if !bound.is_empty() { let _ = std.num.parse_u64(bound) ?? fail Diagnostic { code: "42601" } }
+        array = true
+        name = name[..at].trim()
+    }
+    let parts = name.split("(")
+    if parts.len() > 2 || parts.is_empty() || parts[0].trim().is_empty() { fail Diagnostic { code: "42601" } }
+    let base = parts[0].trim()
+    let lower = std.text.ascii_lower_str(base)
+    if lower.contains(".") && !lower.starts_with("pg_catalog.") {
+        let names = lower.split(".")
+        if names.len() != 2 || names[0].is_empty() || names[1].is_empty() { fail Diagnostic { code: "42601" } }
+        for ns in data.namespaces {
+            if ns[1] == .Some(names[0].clone()) { fail Diagnostic { code: "42704" } }
+        }
+        fail Diagnostic { code: "3F000" }
+    }
+    let id = type_identity(data.types, base) ?? fail Diagnostic { code: "42601" }
+    let oid = std.num.parse_u64(id ?? fail Diagnostic { code: "42704" }) ?? fail Diagnostic { code: "XX000" }
+    for ty in data.types {
+        if ty.id == "$oid" && ty.input == "array_in" {
+            oid = std.num.parse_u64(ty.element) ?? fail Diagnostic { code: "XX000" }
+            array = true
+            break
+        }
+    }
+    let result = InputType { oid, array }
+    if parts.len() == 1 {
+        if (oid == 1042 && lower != "bpchar" && !lower.contains(".")) || lower == "bit" { result.modifier = 1 }
+        return result
+    }
+    let suffix = parts[1].clone()
+    if !suffix.ends_with(")") { fail Diagnostic { code: "42601" } }
+    let args = suffix[..suffix.len()-1].clone().split(",")
+    if args.is_empty() || args.len() > (if oid == 1700 { 2u64 } else { 1u64 }) { fail Diagnostic { code: "42601" } }
+    let n = std.num.parse_i64(args[0].trim()) ?? fail Diagnostic { code: "42601" }
+    if oid == 1700 {
+        let scale = if args.len() == 2 { std.num.parse_i64(args[1].trim()) ?? fail Diagnostic { code: "42601" } } else { 0i64 }
+        result.modifier = numeric_modifier(n, scale, 0)?
+    } else if lower == "float" {
+        if n < 1 || n > 53 { fail Diagnostic { code: "22023" } }
+        if n <= 24 { result.oid = 700 }
+    } else if oid == 1042 || oid == 1043 || oid == 1560 || oid == 1562 {
+        let maximum = if oid == 1560 || oid == 1562 { 83886080i64 } else { 10485760i64 }
+        if n < 1 || n > maximum { fail Diagnostic { code: "22023" } }
+        result.modifier = n
+    } else { fail Diagnostic { code: "42601" } }
+    result
+}
+
+priv struct InputIssue { code: str, message: str, detail: Option<str> = .None, hint: Option<str> = .None }
+
+priv fn input_character(text: str, at: u64) -> str {
+    let end = at+1
+    while end < text.len() && (text.byte(end) & 192) == 128 { end += 1 }
+    text[at..end].clone()
+}
+
+priv fn bit_issue(text: str, ty: InputType) -> Option<InputIssue> {
+    let hex = text.starts_with("x") || text.starts_with("X")
+    let start = if hex || text.starts_with("b") || text.starts_with("B") { 1u64 } else { 0u64 }
+    let length = (text.len()-start) * (if hex { 4u64 } else { 1u64 })
+    let width = ty.modifier
+    if width >= 0 && ty.oid == 1560 && length != width.to_u64() {
+        return .Some(.{ code: "22026", message: "bit string length $length does not match type bit($width)" })
+    }
+    if width >= 0 && length > width.to_u64() {
+        return .Some(.{ code: "22001", message: "bit string too long for type bit varying($width)" })
+    }
+    for i in start..text.len() {
+        let c = text.byte(i)
+        if (if hex { std.enc.hex_nibble(c).is_none() } else { c != '0' && c != '1' }) {
+            let kind = if hex { "hexadecimal" } else { "binary" }
+            return .Some(.{ code: "22P02", message: "\"${input_character(text,i)}\" is not a valid $kind digit" })
+        }
+    }
+    .None
+}
+
+priv fn bytea_issue(text: str) -> Option<InputIssue> {
+    let at = 0u64
+    let .Err(error) = try decode_bytea(text, mut at) else { return .None }
+    let message = if error.code == "22P02" { "invalid input syntax for type bytea" }
+        else if at == text.len() { "invalid hexadecimal data: odd number of digits" }
+        else { "invalid hexadecimal digit: \"${input_character(text, at)}\"" }
+    .Some(.{ code: error.code, message })
+}
+
+priv fn numeric_overflow_issue(text: str, modifier: i64) -> InputIssue {
+    if modifier < 4 { return .{ code: "22003", message: "value overflows numeric format" } }
+    let precision = (modifier-4) >> 16
+    let scale = numeric_scale(modifier)
+    let bound = if precision == scale { "1" } else { "10^${precision-scale}" }
+    let reason = if std.text.ascii_lower_str(text).contains("inf") { "cannot hold an infinite value" }
+        else { "must round to an absolute value less than $bound" }
+    .{ code: "22003", message: "numeric field overflow", detail: .Some("A field with precision $precision, scale $scale $reason.") }
+}
+
+priv fn integer_issue(code: str, name: str, raw: str) -> InputIssue {
+    let message = if code == "22003" { "value \"$raw\" is out of range for type $name" }
+        else { "invalid input syntax for type $name: \"$raw\"" }
+    .{ code: code.clone(), message }
+}
+
+priv fn vector_issue(text: str) -> Option<InputIssue> {
+    // int2vector parses decimal fields and reports the remaining suffix.
+    let at = 0u64
+    while at < text.len() {
+        if std.bytes.is_space(text.byte(at)) { at += 1; continue }
+        let start = at
+        if text.byte(at) == '+' || text.byte(at) == '-' { at += 1 }
+        while at < text.len() && std.text.is_ascii_digit(text.byte(at)) { at += 1 }
+        if at < text.len() && !std.bytes.is_space(text.byte(at)) {
+            return .Some(integer_issue("22P02", "smallint", text[start..].clone()))
+        }
+        if (try parser.parse_integer(text[start..at].clone(), -32768)) is .Err(reason) {
+            let code = if reason == .Range { "22003" } else { "22P02" }
+            return .Some(integer_issue(code, "smallint", text[start..].clone()))
+        }
+    }
+    .None
+}
+
+priv fn input_item(data: CatalogData, text: str, ty: InputType) -> Option<InputIssue> fails { Diagnostic } {
+    let oid = ty.oid
+    let width = ty.modifier
+    if oid == 1560 || oid == 1562 { return bit_issue(text, ty) }
+    if oid == 17 { return bytea_issue(text) }
+    if oid == 22 { return vector_issue(text) }
+    if oid == 1042 || oid == 1043 {
+        if width < 0 || (try bounded(.Varchar(width.to_u32()), .Text(text.clone()))) is .Ok(_) { return .None }
+        let label = if oid == 1042 { "character" } else { "character varying" }
+        return .Some(.{ code: "22001", message: "value too long for type $label($width)" })
+    }
+    let .Err(error) = try {
+        if oid == 1700 { decimal_cast(text, width, 0)? }
+        else { typed_text(705, text, oid, data.time_zone, 0, data.date_style, data.interval_style)? }
+    } else { return .None }
+    if !error.code.starts_with("22") { fail error }
+    let name = type_display(data.types, "$oid") ?? fail Diagnostic { code: "XX000" }
+    if error.code == "22003" {
+        if oid == 1700 { return .Some(numeric_overflow_issue(text, width)) }
+        if oid == 700 || oid == 701 {
+            return .Some(.{ code: "22003", message: "\"${text.trim()}\" is out of range for type $name" })
+        }
+    }
+    if !error.message.is_empty() {
+        return .Some(.{
+            code: error.code.clone(),
+            message: error.message.clone(),
+            detail: if error.detail.is_empty() { .None } else { .Some(error.detail.clone()) },
+            hint: if error.hint.is_empty() { .None } else { .Some(error.hint.clone()) },
+        })
+    }
+    .Some(integer_issue(error.code, name, text))
+}
+
+priv fn malformed_array(raw: str, detail: str) -> Option<InputIssue> {
+    .Some(.{ code: "22P02", message: "malformed array literal: \"$raw\"", detail: .Some(detail.clone()) })
+}
+
+// Validate the shape independently of the scalar element type. Leaf lists
+// use the same quoting, escaping and NULL rules as array bind parameters.
+priv fn input_array(data: CatalogData, raw: str, ty: InputType, mut at: u64, depth: u64, mut shape: Vec<u64>)
+    -> Option<InputIssue> fails { Diagnostic } {
+    if depth >= 6 { fail Diagnostic { code: "54000" } }
+    let mismatch = "Multidimensional arrays must have sub-arrays with matching dimensions."
+    let start = at
+    at += 1
+    while at < raw.len() && std.bytes.is_space(raw.byte(at)) { at += 1 }
+    let count = 0u64
+    if at < raw.len() && raw.byte(at) == '{' {
+        let nested: Vec<u64> = []
+        while true {
+            if at == raw.len() || raw.byte(at) != '{' { return malformed_array(raw, mismatch) }
+            let child: Vec<u64> = []
+            if input_array(data, raw, ty, mut at, depth+1, mut child)? is .Some(issue) { return .Some(move issue) }
+            if count == 0 { nested = move child }
+            else if child != nested { return malformed_array(raw, mismatch) }
+            count += 1
+            while at < raw.len() && std.bytes.is_space(raw.byte(at)) { at += 1 }
+            if at == raw.len() { return malformed_array(raw, "Unexpected end of input.") }
+            at += 1
+            if raw.byte(at-1) == '}' { break }
+            if raw.byte(at-1) != ',' { return malformed_array(raw, mismatch) }
+            while at < raw.len() && std.bytes.is_space(raw.byte(at)) { at += 1 }
+        }
+        shape.push(count)
+        for size in nested { shape.push(size) }
+        return .None
+    }
+    let first = at
+    let quoted = false
+    let comma = false
+    while at < raw.len() {
+        let c = raw.byte(at)
+        if c == '\\' && at+1 < raw.len() { at += 2; comma = false; continue }
+        if c == '"' { quoted = !quoted }
+        if !quoted && c == '}' { break }
+        if !quoted && c == '{' { return malformed_array(raw, mismatch) }
+        if !quoted && c == ',' && (comma || first == at) {
+            return malformed_array(raw, "Unexpected \",\" character.")
+        }
+        if !std.bytes.is_space(c) { comma = c == ',' }
+        at += 1
+    }
+    if at == raw.len() { return malformed_array(raw, "Unexpected end of input.") }
+    if comma { return malformed_array(raw, "Unexpected \"}\" character.") }
+    at += 1
+    let cells = match try array_text(25, std.bytes.of_str(raw)[start..at]) {
+        .Ok(value) => value,
+        .Err(error) => {
+            if !error.code.starts_with("22") { fail error }
+            return malformed_array(raw, "Incorrectly quoted array element.")
+        },
+    }
+    let parts = array_parts(cells) ?? fail Diagnostic { code: "XX000" }
+    shape.push(parts.cells.len())
+    for cell in parts.cells {
+        if cell != "n" && input_item(data, cell[1..].clone(), ty)? is .Some(issue) { return .Some(move issue) }
+    }
+    .None
+}
+
+priv fn input_issue(data: CatalogData, text: str, declaration: str) -> Option<InputIssue> fails { Diagnostic } {
+    let ty = input_type(data, declaration)?
+    if !ty.array { return input_item(data, text, ty)? }
+    let at = 0u64
+    while at < text.len() && std.bytes.is_space(text.byte(at)) { at += 1 }
+    let bounds: Vec<u64> = []
+    while at < text.len() && text.byte(at) == '[' {
+        if bounds.len() == 6 { fail Diagnostic { code: "54000" } }
+        at += 1
+        let start = at
+        while at < text.len() && text.byte(at) != ']' { at += 1 }
+        if at == text.len() { return malformed_array(text, "Unexpected end of input.") }
+        let range = text[start..at].clone().split(":")
+        if range.is_empty() || range.len() > 2 { return malformed_array(text, "Missing array dimension value.") }
+        let low = if range.len() == 2 { std.num.parse_i64(range[0]) ?? return malformed_array(text, "Missing array dimension value.") } else { 1i64 }
+        let high = std.num.parse_i64(range[range.len()-1]) ?? return malformed_array(text, "Missing array dimension value.")
+        if low < -2147483648 || high > 2147483647 || high < low { return malformed_array(text, "Invalid array dimensions.") }
+        bounds.push((high-low+1).to_u64())
+        at += 1
+        while at < text.len() && std.bytes.is_space(text.byte(at)) { at += 1 }
+    }
+    if !bounds.is_empty() {
+        if at == text.len() || text.byte(at) != '=' { return malformed_array(text, "Missing \"=\" sign after array dimensions.") }
+        at += 1
+        while at < text.len() && std.bytes.is_space(text.byte(at)) { at += 1 }
+    }
+    if at == text.len() || text.byte(at) != '{' { return malformed_array(text, "Array value must start with \"{\" or dimension information.") }
+    let shape: Vec<u64> = []
+    if input_array(data, text, ty, mut at, 0, mut shape)? is .Some(issue) { return .Some(move issue) }
+    if !text[at..].trim().is_empty() { return malformed_array(text, "Junk after closing right brace.") }
+    if !bounds.is_empty() && bounds != shape { return malformed_array(text, "Specified array dimensions do not match array contents.") }
+    .None
+}
+
+priv fn input_columns() -> Vec<str> { ["message", "detail", "hint", "sql_error_code"] }
+
+priv fn input_cells(problem: Option<InputIssue>) -> Vec<Option<str>> {
+    let .Some(issue) = problem else { return [.None, .None, .None, .None] }
+    [.Some(issue.message.clone()), issue.detail.clone(), issue.hint.clone(), .Some(issue.code.clone())]
+}
+
+priv fn input_error_field(move expr: Scalar, field: str, position: i32) -> Scalar fails { Diagnostic } {
+    let names = input_columns()
+    if !names.contains(field) { fail Diagnostic { code: "42703", position } }
+    expr.field = .{ name: field.clone(), oid: 25 }
+    expr.op = .Call("input:$field")
+    expr
+}
+
+priv fn input_result(data: CatalogData, name: str, text: str, declaration: str) -> Option<str> fails { Diagnostic } {
+    let issue = input_issue(data, text, declaration)?
+    if name == "pg_input_is_valid" { return .Some(pg_bool(issue.is_none())) }
+    let values = input_cells(issue)
+    let names = input_columns()
+    let record = "("
+    for i in 0..values.len() {
+        if name == "input:${names[i]}" { return values[i].clone() }
+        if i != 0 { record = "$record," }
+        if values[i] is .Some(raw) {
+            if i == 3 { record = "$record$raw"; continue }
+            let escaped = std.text.replace(std.text.replace(raw, "\\", "\\\\"), "\"", "\"\"")
+            record = "$record\"$escaped\""
+        }
+    }
+    .Some("$record)")
+}
+
+priv fn input_error_rows(data: CatalogData, series: std.json.Value, call: std.json.Value, mut aliases: Set<str>)
+    -> CatalogRows fails { NotFound, Diagnostic } {
+    let expr = catalog_call(data, [], call)?
+    let alias = "pg_input_error_info"
+    let names = input_columns()
+    if (try series.get("alias")) is .Ok(spec) {
+        parser.value_fields(spec, ["aliasname", "colnames"])?
+        alias = attribute(spec, "aliasname")?
+        if (try spec.get("colnames")) is .Ok(labels) {
+            if labels.len() > names.len() { fail Diagnostic { code: "42P10" } }
+            for i in 0..labels.len() { names[i] = attribute(labels.at(i)?.get("String")?, "sval")? }
+        }
+    }
+    if !aliases.insert(alias.clone()) { fail Diagnostic { code: "42712" } }
+    let output = CatalogRows {}
+    for name in names { output.columns.push(.{ alias: alias.clone(), field: .{ name: name.clone(), oid: 25 } }) }
+    if !data.describing {
+        let input = catalog_eval(data, [], [], expr.args[0])?
+        let declaration = catalog_eval(data, [], [], expr.args[1])?
+        let issue: Option<InputIssue> = .None
+        if input is .Some(text) && declaration is .Some(ty) { issue = input_issue(data, text, ty)? }
+        output.rows.push(input_cells(issue))
+    }
+    output
+}

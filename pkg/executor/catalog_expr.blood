@@ -43,7 +43,7 @@ priv fn catalog_literal(node: std.json.Value) -> Scalar fails { NotFound, Diagno
     if (try node.get("fval")) is .Ok(n) {
         let raw = attribute(n, "fval")?
         let position = parser.value_location(node)
-        let integer: Option<i64> = try std.num.parse_i64(raw)
+        let integer: Option<i64> = try parser.parse_integer(raw, std.i64.MIN)
         if integer is .Some(value) { return scalar("?column?", 20, .Some("$value"), position) }
         return scalar("?column?", 1700, .Some(decimal_cast(raw, -1, position)?), position)
     }
@@ -118,7 +118,7 @@ priv fn catalog_expr(data: CatalogData, columns: [CatalogColumn], expr: std.json
         parser.value_fields(ty, ["names", "typemod", "location"])?
         let oid = match kind {
             "float4" => 700u64, "float8" => 701u64, "uuid" => 2950u64, "jsonb" => 3802u64, "bytea" => 17u64, "regproc" => 24u64, "regclass" => 2205u64, "regtype" => 2206u64, "regnamespace" => 4089u64,
-            "text" => 25u64, "varchar" => 1043u64, "name" => 19u64, "bool" => 16u64,
+            "char" => 18u64, "text" => 25u64, "varchar" => 1043u64, "name" => 19u64, "bool" => 16u64,
             "oid" => 26u64, "int8" => 20u64, "int2" => 21u64, "int4" => 23u64, _ => fail NotFound {},
         }
         let source = arg.field.oid
@@ -126,7 +126,7 @@ priv fn catalog_expr(data: CatalogData, columns: [CatalogColumn], expr: std.json
             arg.domain = ""
             arg.field.name = kind.clone()
         }
-        if source != 705 && source != oid && oid != 25 && source != 25 {
+        if source != 705 && source != oid && oid != 25 && source != 25 && !explicit_scalar_cast(source, oid, parser.value_location(cast))? {
             let numeric = numeric_type(source) || source == 26 || catalog_oid_alias(source)
             if (oid == 26 || catalog_integer(oid) || catalog_oid_alias(oid)) && !numeric { fail NotFound {} }
             if oid == 16 || oid == 19 { fail NotFound {} }
@@ -152,6 +152,7 @@ priv fn catalog_expr(data: CatalogData, columns: [CatalogColumn], expr: std.json
         if indexes.len() != 1 { fail NotFound {} }
         if vector.field.oid == 2249 {
             let name = attribute(indexes.at(0)?.get("String")?, "sval")?
+            if vector.op == .Call("pg_input_error_info") { return input_error_field(move vector, name, parser.value_location(node))? }
             if name != "n" && name != "x" { fail NotFound {} }
             let ordinal = name == "n"
             return .{ field: .{ name, oid: if ordinal { 23 } else { 21 } }, op: .KeyPart(ordinal), args: [move vector] }
@@ -165,6 +166,9 @@ priv fn catalog_expr(data: CatalogData, columns: [CatalogColumn], expr: std.json
     }
     if (try expr.get("SQLValueFunction")) is .Ok(fncall) {
         return match attribute(fncall, "op")? {
+            "SVFOP_CURRENT_TIMESTAMP" => .{ field: .{ name: "current_timestamp", oid: 1184 }, op: .Call("current_timestamp") },
+            "SVFOP_CURRENT_DATE" => .{ field: .{ name: "current_date", oid: 1082 }, op: .Call("current_date") },
+            "SVFOP_LOCALTIMESTAMP" => .{ field: .{ name: "localtimestamp", oid: 1114 }, op: .Call("localtimestamp") },
             "SVFOP_CURRENT_CATALOG" => scalar("current_catalog", 19, .Some(data.database.clone())),
             "SVFOP_CURRENT_SCHEMA" => current_schema(data),
             "SVFOP_CURRENT_USER" => scalar("current_user", 19, .Some(shown(data.user_label, data.user_name))),
@@ -192,6 +196,9 @@ priv fn catalog_expr(data: CatalogData, columns: [CatalogColumn], expr: std.json
         }
         if name == "length" || name == "octet_length" || name == "encode" || name == "decode" {
             return text_function(data, columns, call, name)?
+        }
+        if name == "format" || name == "concat" || name == "concat_ws" || name == "quote_ident" || name == "quote_literal" || name == "quote_nullable" {
+            return text_variadic(data, columns, call, name)?
         }
         if name == "array_dims" || name == "array_ndims" || name == "cardinality" || name == "array_upper" || name == "array_lower" ||
             name == "array_length" || name == "array_position" {
@@ -236,7 +243,8 @@ priv fn catalog_expr(data: CatalogData, columns: [CatalogColumn], expr: std.json
                 for i in 0..targets.len() { let _ = targets.at(i)?.get("ResTarget")?.get("val")?.get("A_Const")? }
             }
             let output = catalog_nested(data, query, columns, [])?
-            return .{ field: .{ name: "exists", oid: 16 }, op: .Exists(query.clone()), args: move output.bindings }
+            let (cacheable, outer_slots) = sublink_outer_slots(output.bind_simple, output.bindings, output.inner_width)
+            return .{ field: .{ name: "exists", oid: 16 }, op: .Exists(query.clone()), args: move output.bindings, sublink_id: std.sync.next_unique_id(), outer_slots, cacheable }
         }
         if kind == "ANY_SUBLINK" {
             let arg = catalog_expr(data, columns, link.get("testexpr")?)?
@@ -247,13 +255,16 @@ priv fn catalog_expr(data: CatalogData, columns: [CatalogColumn], expr: std.json
             let right = output.columns[0].field.oid
             let (a, b) = catalog_operator(arg.field.oid, right, "=", parser.value_location(link))?
             let item = Scalar { field: .{ name: "", oid: right }, op: .Subject }
+            let (cacheable, outer_slots) = sublink_outer_slots(output.bind_simple, output.bindings, output.inner_width)
             return .{ field: .{ name: "?column?", oid: 16 }, op: .Membership(query.clone()),
-                args: [catalog_coerce(move arg, a, data.time_zone)?, catalog_coerce(move item, b, data.time_zone)?] }
+                args: [catalog_coerce(move arg, a, data.time_zone)?, catalog_coerce(move item, b, data.time_zone)?],
+                sublink_id: std.sync.next_unique_id(), outer_slots, cacheable }
         }
         if kind == "ARRAY_SUBLINK" {
             let output = catalog_nested(data, query, columns, [])?
             if output.columns.len() != 1 || output.columns[0].field.oid != 19 { fail NotFound {} }
-            return .{ field: .{ name: "array", oid: 1003 }, op: .Subquery(query.clone(), move output.sort), args: move output.bindings }
+            let (cacheable, outer_slots) = sublink_outer_slots(output.bind_simple, output.bindings, output.inner_width)
+            return .{ field: .{ name: "array", oid: 1003 }, op: .Subquery(query.clone(), move output.sort), args: move output.bindings, sublink_id: std.sync.next_unique_id(), outer_slots, cacheable }
         }
         if kind != "EXPR_SUBLINK" { fail NotFound {} }
         if (try query.get("fromClause")) is .Ok(from) && (try from.at(0)?.get("RangeFunction")) is .Ok(series) {
@@ -269,8 +280,12 @@ priv fn catalog_expr(data: CatalogData, columns: [CatalogColumn], expr: std.json
             result.args = [catalog_expr(data,columns,raw)?]
             return result
         }
+        let (cacheable, outer_slots) = sublink_outer_slots(output.bind_simple, output.bindings, output.inner_width)
         result.op = .Subquery(query.clone(), move output.sort)
         result.args = move output.bindings
+        result.sublink_id = std.sync.next_unique_id()
+        result.outer_slots = move outer_slots
+        result.cacheable = cacheable
         return result
     }
     if (try expr.get("BoolExpr")) is .Ok(node) {
@@ -385,19 +400,71 @@ priv fn catalog_add_outer(mut scope: Vec<CatalogColumn>, columns: [CatalogColumn
     }
 }
 
+priv fn collect_outer_refs(expr: Scalar, inner_width: u64, mut slots: Vec<u64>) -> bool {
+    if expr.op is .Call(name) {
+        if name == "uuidv7" || name == "uuidv4" || name == "gen_random_uuid" || name == "set_config" {
+            return false
+        }
+    }
+    if expr.op is .OuterAggregate(_) || expr.op is .Unavailable {
+        return false
+    }
+    if expr.op is .Exists(_) || expr.op is .Subquery(_, _) {
+        if !expr.cacheable { return false }
+        for s in expr.outer_slots {
+            if s >= inner_width && !slots.contains(s - inner_width) { slots.push(s - inner_width) }
+        }
+        return true
+    }
+    if expr.op is .Membership(_) {
+        if !expr.cacheable { return false }
+        if !collect_outer_refs(expr.args[0], inner_width, mut slots) { return false }
+        for s in expr.outer_slots {
+            if s >= inner_width && !slots.contains(s - inner_width) { slots.push(s - inner_width) }
+        }
+        return true
+    }
+    if expr.op is .Input(pos) {
+        if pos >= inner_width && !slots.contains(pos - inner_width) { slots.push(pos - inner_width) }
+        return true
+    }
+    for arg in expr.args {
+        if !collect_outer_refs(arg, inner_width, mut slots) { return false }
+    }
+    true
+}
+
+priv fn sublink_outer_slots(enabled: bool, bindings: [Scalar], inner_width: u64) -> (bool, Vec<u64>) {
+    let slots: Vec<u64> = []
+    if !enabled { return (false, move slots) }
+    for expr in bindings {
+        if !collect_outer_refs(expr, inner_width, mut slots) {
+            let empty: Vec<u64> = []
+            return (false, move empty)
+        }
+    }
+    (true, move slots)
+}
+
 // A nested SELECT sees the current scope one level farther out. Bind
 // without an outer row, then evaluate against the same slot layout.
 priv fn catalog_nested(data: CatalogData, query: std.json.Value, columns: [CatalogColumn], row: [Option<str>])
     -> CatalogRows fails { NotFound, Diagnostic } {
+    let changes = ScalarEffects {}
+    catalog_nested_with(mut changes, data, query, columns, row)?
+}
+
+priv fn catalog_nested_with(mut changes: ScalarEffects, data: CatalogData, query: std.json.Value, columns: [CatalogColumn], row: [Option<str>])
+    -> CatalogRows fails { NotFound, Diagnostic } {
     let outer: Vec<CatalogColumn> = []
     catalog_add_outer(mut outer, columns)
     if (try query.get("fromClause")) is .Ok(_) || (try query.get("valuesLists")) is .Ok(_) || attribute(query, "op")? != "SETOP_NONE" {
-        return catalog_select(data, query, outer, row, true)?
+        return catalog_select_with(mut changes, data, query, outer, row, true)?
     }
     parser.value_fields(query, ["targetList", "whereClause", "sortClause", "limitOption", "op"])?
     let input = CatalogRows { columns: move outer }
     if !row.is_empty() { input.rows.push(row.to_vec()) }
-    catalog_project(data, move input, query, row.is_empty())?
+    catalog_project_with(mut changes, data, move input, query, row.is_empty())?
 }
 
 // Only the empty publication catalog uses a series over an int2vector.
@@ -558,6 +625,18 @@ priv fn catalog_call(data: CatalogData, columns: [CatalogColumn], call: std.json
     parser.value_fields(call, ["funcname", "args", "funcformat", "location"])?
     let name = catalog_name(call.get("funcname")?)?
     if !special.is_empty() && name != special { fail NotFound {} }
+    if name == "booleq" || name == "boolne" {
+        let args = catalog_arguments(call, name, 2)?
+        let left = catalog_expr(data, columns, args.at(0)?)?
+        let right = catalog_expr(data, columns, args.at(1)?)?
+        if (left.field.oid != 16 && left.field.oid != 705) || (right.field.oid != 16 && right.field.oid != 705) {
+            fail Diagnostic { code: "42883", position: parser.value_location(call) }
+        }
+        let result = catalog_compare(catalog_truth(move left)?, catalog_truth(move right)?,
+            if name == "booleq" { "=" } else { "<>" }, parser.value_location(call))?
+        result.field.name = name.clone()
+        return result
+    }
     if name == "round" || name == "trunc" {
         let args = call.get("args")?
         if args.len() < 1 || args.len() > 2 { fail NotFound {} }
@@ -570,6 +649,13 @@ priv fn catalog_call(data: CatalogData, columns: [CatalogColumn], call: std.json
         return result
     }
     if (try call.get("args")) is .Err(_) {
+        if name == "now" || name == "clock_timestamp" {
+            return .{ field: .{ name: name.clone(), oid: 1184 }, op: .Call(name) }
+        }
+        if name == "uuidv7" || name == "uuidv4" || name == "gen_random_uuid" {
+            return .{ field: .{ name: name.clone(), oid: 2950 }, op: .Call(name), position: parser.value_location(call) }
+        }
+        if name == "pg_backend_pid" && data.pid != 0 { return scalar(name, 23, .Some("${data.pid}")) }
         if name == "version" { return scalar(name, 25, .Some("PostgreSQL 18.7 (Zerolith DB)")) }
         if name == "current_database" { return scalar(name, 19, .Some(data.database.clone())) }
         if name == "current_schema" { return current_schema(data) }
@@ -597,7 +683,7 @@ priv fn catalog_call(data: CatalogData, columns: [CatalogColumn], call: std.json
         for schema in active_schemas(data, flag.value == .Some("t")) { items.push("v$schema") }
         return scalar(name, 1003, .Some(array_pack(vector(move items))))
     }
-    let oid = match name { "json_build_object" => 114u64, "pg_type_is_visible" => 16u64, "to_regtype" => 2206u64, "pg_relation_is_publishable" | "pg_table_is_visible" => 16u64, "to_regclass" | "pg_partition_ancestors" => 2205u64, _ => 25u64 }
+    let oid = match name { "pg_blocking_pids" => 1007u64, "pg_isolation_test_session_is_blocked" => 16u64, "json_build_object" => 114u64, "pg_type_is_visible" => 16u64, "to_regtype" => 2206u64, "pg_relation_is_publishable" | "pg_table_is_visible" => 16u64, "to_regclass" | "pg_partition_ancestors" => 2205u64, _ => 25u64 }
     let result = scalar(name, oid, .None, parser.value_location(call))
     result.op = .Call(name.clone())
     let .Ok(args) = try call.get("args") else { fail NotFound {} }
@@ -621,9 +707,16 @@ priv fn catalog_call(data: CatalogData, columns: [CatalogColumn], call: std.json
             if array != 1002 && array != 1003 && array != 1028 { fail Diagnostic { code: "42883", position: result.position } }
             if args.len() == 3 { [array, 25u64, 25u64] } else { [array, 25u64] }
         },
-        "to_regtype" | "to_regclass" | "current_setting" => [25],
+        "to_regtype" | "to_regclass" => [25],
+        "current_setting" | "set_config" | "pg_blocking_pids" | "pg_isolation_test_session_is_blocked" =>
+            session_signature(name, args.len()),
         "pg_table_is_visible" | "pg_type_is_visible" => [26],
         "obj_description" => if args.len() == 1 { [26] } else { [26, 19] },
+        "uuidv7" => { result.field.oid = 2950; [1186] },
+        "uuid_extract_version" => { result.field.oid = 21; [2950] },
+        "uuid_extract_timestamp" => { result.field.oid = 1184; [2950] },
+        "pg_input_error_info" => { result.field.oid = 2249; [25, 25] },
+        "pg_input_is_valid" => { result.field.oid = 16; [25, 25] },
         "replace" => [25, 25, 25],
         "btrim" => [25, 25],
         "col_description" => [26, 23],
@@ -643,6 +736,7 @@ priv fn catalog_call(data: CatalogData, columns: [CatalogColumn], call: std.json
     for i in 0..types.len() {
         let source = result.args[i].field.oid
         if source == types[i] || source == 705 { continue }
+        if (name == "pg_input_is_valid" || name == "pg_input_error_info") && (source == 1042 || source == 1043) { continue }
         if types[i] == 25 && source == 19 { continue }
         if types[i] == 2205 && (source == 26 || catalog_integer(source)) { continue }
         if types[i] == 26 && (catalog_integer(source) || catalog_oid_alias(source)) { continue }
@@ -654,6 +748,10 @@ priv fn catalog_call(data: CatalogData, columns: [CatalogColumn], call: std.json
         // The catalog subset resolves numeric relation identities only.
         if types[i] == 2205 && arg.field.oid == 705 {
             arg = catalog_coerce(move arg, 26) ?? fail NotFound {}
+        }
+        if types[i] == 1007 && arg.field.oid == 705 {
+            if arg.value is .Some(raw) { arg.value = .Some(array_text(23, std.bytes.of_str(raw))?) }
+            arg.field.oid = 1007
         }
         result.args[i] = catalog_coerce(move arg, types[i])?
     }
@@ -784,4 +882,44 @@ priv fn catalog_in(data: CatalogData, columns: [CatalogColumn], move lhs: Scalar
         result.args[0] = move bound
     }
     result
+}
+
+priv fn session_signature(name: str, count: u64) -> Vec<u64> {
+    match name {
+        "current_setting" => if count == 1 { [25] } else { [25,16] },
+        "set_config" => [25,25,16],
+        "pg_blocking_pids" => [23],
+        "pg_isolation_test_session_is_blocked" => [23,1007],
+        _ => [],
+    }
+}
+
+// Infer parameters from the function signature and text concatenation
+// before catalog_expr binds the expression, including unnamed Parse.
+priv fn session_parameters(node: std.json.Value, mut params: Parameters, mut data: CatalogData)
+    fails { NotFound, Diagnostic } {
+    if node.is_array() {
+        for i in 0..node.len() { session_parameters(node.at(i)?, mut params, mut data)? }
+    } else if node is .Object { keys, .. } {
+        if (try node.get("FuncCall")) is .Ok(call) && (try call.get("args")) is .Ok(args) {
+            let types = session_signature(catalog_name(call.get("funcname")?)?, args.len())
+            if types.len() == args.len() {
+                for i in 0..args.len() {
+                    catalog_parameter(args.at(i)?, mut params, mut data, types[i].to_u32(), parser.value_location(call))?
+                }
+            }
+        }
+        if (try node.get("A_Expr")) is .Ok(op) && (try catalog_name(op.get("name")?)) is .Ok("||") {
+            for key in ["lexpr", "rexpr"] {
+                let arg = op.get(key)?
+                if (try arg.get("ParamRef")) is .Ok(param) {
+                    let n = param.get("number")?.as_u64() ?? fail NotFound {}
+                    if n > params.types.len() || (n > 0 && params.types[n-1] == 0) {
+                        catalog_parameter(arg, mut params, mut data, 25, 0)?
+                    }
+                }
+            }
+        }
+        for i in 0..keys.len() { session_parameters(node.get(keys.get(i))?, mut params, mut data)? }
+    }
 }

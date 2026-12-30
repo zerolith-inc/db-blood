@@ -15,29 +15,29 @@ test "direct Query errors identify the first invalid expression in characters ac
         defer transactions.Engine.close(move e)
         let s = Session.new(0)
         assert s.execute(mut e, 1, "CREATE TABLE n(k bigint PRIMARY KEY, j bigint)", .Heap)?.results == [.Command("CREATE TABLE")]
-        for (sql, code, position) in [
-            ("DELETE FROM private", "42P01", 13i32),
-            ("/* 猫 */ SELECT * FROM private", "42P01", 23),
-            ("SELECT * FROM n WHERE k='abc' ORDER BY nothing", "22P02", 25),
-            ("SELECT * FROM n WHERE unknown=1", "42703", 23),
-            ("SELECT * FROM n ORDER BY nothing", "42703", 26),
-            ("UPDATE n SET k='oops' WHERE j='bad'", "22P02", 31),
-            ("UPDATE n SET k='oops' WHERE j=1", "22P02", 16),
-            ("UPDATE n SET mystery=1", "42703", 14),
-            ("INSERT INTO n VALUES(1,2),(3,'oops')", "22P02", 30),
-            ("INSERT INTO n VALUES(1,2,3)", "42601", 26),
-            ("INSERT INTO n VALUES(1),(2,3)", "42601", 26),
-            ("CREATE TABLE y(id bigint primary key, id bigint primary key)", "42P16", 49),
-            ("ALTER TABLE n ADD j bigint PRIMARY KEY", "42701", 0),
-            ("ALTER TABLE n ADD x bigint PRIMARY KEY", "42P16", 0),
-            ("BEGIN; DELETE FROM n WHERE j=E'\\xff'", "22021", 0),
+        for (sql, code, position, message) in [
+            ("DELETE FROM private", "42P01", 13i32, ""),
+            ("/* 猫 */ SELECT * FROM private", "42P01", 23, ""),
+            ("SELECT * FROM n WHERE k='abc' ORDER BY nothing", "22P02", 25, "invalid input syntax for type bigint: \"abc\""),
+            ("SELECT * FROM n WHERE unknown=1", "42703", 23, ""),
+            ("SELECT * FROM n ORDER BY nothing", "42703", 26, ""),
+            ("UPDATE n SET k='oops' WHERE j='bad'", "22P02", 31, "invalid input syntax for type bigint: \"bad\""),
+            ("UPDATE n SET k='oops' WHERE j=1", "22P02", 16, "invalid input syntax for type bigint: \"oops\""),
+            ("UPDATE n SET mystery=1", "42703", 14, ""),
+            ("INSERT INTO n VALUES(1,2),(3,'oops')", "22P02", 30, "invalid input syntax for type bigint: \"oops\""),
+            ("INSERT INTO n VALUES(1,2,3)", "42601", 26, ""),
+            ("INSERT INTO n VALUES(1),(2,3)", "42601", 26, ""),
+            ("CREATE TABLE y(id bigint primary key, id bigint primary key)", "42P16", 49, ""),
+            ("ALTER TABLE n ADD j bigint PRIMARY KEY", "42701", 0, ""),
+            ("ALTER TABLE n ADD x bigint PRIMARY KEY", "42P16", 0, ""),
+            ("BEGIN; DELETE FROM n WHERE j=E'\\xff'", "22021", 0, ""),
         ] {
             let result = s.execute(mut e, 2, sql, .Heap)?
             assert result.state is .Idle && !result.waiting
-            assert result.results == [.Failure(.{ code: code.clone(), position })]
+            assert result.results == [.Failure(.{ code: code.clone(), position, message: message.clone() })]
         }
         let explicit = s.execute(mut e, 3, "BEGIN; /*猫*/ SELECT * FROM n WHERE k='abc'", .Heap)?
-        assert explicit.results == [.Command("BEGIN"), .Failure(.{ code: "22P02", position: 38 })]
+        assert explicit.results == [.Command("BEGIN"), .Failure(.{ code: "22P02", position: 38, message: "invalid input syntax for type bigint: \"abc\"" })]
         assert explicit.state is .InError
         assert s.execute(mut e, 4, "ROLLBACK", .Heap)?.state is .Idle
     }
@@ -196,7 +196,7 @@ test "unknown inputs resolve before bigint assignment and index columns need an 
         let s = Session.new(0)
         let _ = s.query(mut e, 1, "CREATE TABLE t(k bigint)")?
         let bad = s.query(mut e, 2, "INSERT INTO t VALUES(9223372036854775808),('bad')")?
-        assert bad.results == [.Failure(.{ code:"22P02", position:44 })]
+        assert bad.results == [.Failure(.{ code:"22P02", position:44, message: "invalid input syntax for type bigint: \"bad\"" })]
         for name in ["xmin","xmax","cmin","cmax"] {
             assert s.query(mut e, 3, "CREATE INDEX foo ON t($name)")?.results == [.Failure(.{ code:"42704" })]
         }
@@ -216,6 +216,58 @@ test "VALUES resolves numeric literals within each row before arity and assignme
             assert s.query(mut e, 2, "INSERT INTO n VALUES$values")?.results == [.Failure(.{ code:"22003", position:28 })]
         }
         assert s.query(mut e, 3, "INSERT INTO n VALUES(1,2,$n)")?.results == [.Failure(.{ code:"22003", position:26 })]
-        assert s.query(mut e, 4, "INSERT INTO n VALUES('bad',1),(2,$n)")?.results == [.Failure(.{ code:"22P02", position:22 })]
+        assert s.query(mut e, 4, "INSERT INTO n VALUES('bad',1),(2,$n)")?.results == [.Failure(.{ code:"22P02", position:22, message: "invalid input syntax for type bigint: \"bad\"" })]
+    }
+}
+
+@tag("native")
+test "Simple Query preserves PostgreSQL input details and hints through error recovery" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        for (sql, expected) in [
+            ("SELECT '123.45'::numeric(4,2)", Diagnostic { code: "22003", message: "numeric field overflow",
+                detail: "A field with precision 4, scale 2 must round to an absolute value less than 10^2." }),
+            ("SELECT '2000-15-01'::date", .{ code: "22008", position: 8, message: "date/time field value out of range: \"2000-15-01\"",
+                hint: "Perhaps you need a different \"DateStyle\" setting." }),
+            ("SELECT '{1,}'::int[]", .{ code: "22P02", position: 8, message: "malformed array literal: \"{1,}\"",
+                detail: "Unexpected \"}\" character." }),
+            ("SELECT 'aaa'::jsonb", .{ code: "22P02", position: 8, message: "invalid input syntax for type json",
+                detail: "Token \"aaa\" is invalid." }),
+            ("SELECT 2147483647 + 1", .{ code: "22003", message: "integer out of range" }),
+        ] {
+            let reply = s.query(mut e, 1, sql)?
+            assert reply.state is .Idle && reply.results == [.Failure(expected.clone())]
+        }
+        let .Rows { rows, .. } = s.query(mut e, 2, "SELECT booleq(true,true), boolne(false,true), booleq(NULL,true)")?.results[0] else { fail NotFound {} }
+        assert rows == [[.Some("t"), .Some("t"), .None]]
+    }
+}
+
+@tag("native")
+test "foreign key errors distinguish the referencing and referenced table" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+        let _ = s.query(mut e, 1, "CREATE TABLE p(id int PRIMARY KEY); CREATE TABLE r(x int REFERENCES p); INSERT INTO p VALUES(1); INSERT INTO r VALUES(1)")?
+        let .Failure(child) = s.query(mut e, 2, "INSERT INTO r VALUES(2)")?.results[0] else { fail NotFound {} }
+        assert child.code == "23503" && child.table == "r" && child.constraint == "r_x_fkey"
+        assert child.detail == "Key (x)=(2) is not present in table \"p\"."
+        let .Failure(parent) = s.query(mut e, 3, "DELETE FROM p")?.results[0] else { fail NotFound {} }
+        assert parent.code == "23503" && parent.table == "r" && parent.constraint == "r_x_fkey"
+        assert parent.message == "update or delete on table \"p\" violates foreign key constraint \"r_x_fkey\" on table \"r\""
+        assert parent.detail == "Key (id)=(1) is still referenced from table \"r\"."
+        let s2 = Session.new(0)
+        let _ = s.query(mut e, 4, "CREATE TABLE dl(id int PRIMARY KEY, v int); INSERT INTO dl VALUES (1,0),(2,0)")?
+        let _ = s.query(mut e, 5, "BEGIN; UPDATE dl SET v=1 WHERE id=1")?
+        let _ = s2.query(mut e, 6, "BEGIN; UPDATE dl SET v=2 WHERE id=2")?
+        assert s.query(mut e, 7, "UPDATE dl SET v=3 WHERE id=2")?.waiting
+        let .Failure(dead) = s2.query(mut e, 8, "UPDATE dl SET v=4 WHERE id=1")?.results[0] else { fail NotFound {} }
+        assert dead.code == "40P01" && dead.detail.contains("waits for ShareLock on transaction") &&
+            dead.hint == "See server log for query details."
     }
 }

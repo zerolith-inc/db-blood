@@ -18,7 +18,7 @@ priv fn describe(mut out: std.bytes.Bytes, fields: Vec<executor.Field>, formats:
             2278 => 4, // void
             23 | 24 | 1082 | 700 | 2205 | 2206 => 4, // int4, regproc, regclass
             20 | 701 | 1083 | 1114 | 1184 => 8,  // int8, float8
-            2211 | 2277 | 17 | 22 | 25 | 1042 | 3802 | 114 | 194 | 1034 | 1700 | 1043 => -1, // varlena
+            2211 | 2249 | 2277 | 17 | 22 | 25 | 1042 | 3802 | 114 | 194 | 1034 | 1700 | 1043 => -1, // varlena
             26 | 28 => 4,  // oid, xid
             _ => fail Error.InvalidReply,
         }
@@ -54,8 +54,8 @@ priv fn typed_rows(mut out: std.bytes.Bytes, rows: [executor.TypedRow], fields: 
 
 priv fn notice(mut out: std.bytes.Bytes, warning: executor.TransactionWarning) fails { Error } {
     let (severity, code, message) = match warning {
-        .SchemaExists => ("NOTICE", "42P06", "schema already exists, skipping"),
-        .RelationExists => ("NOTICE", "42P07", "relation already exists, skipping"),
+        .SchemaExists(name) => ("NOTICE", "42P06", "schema \"$name\" already exists, skipping"),
+        .RelationExists(name) => ("NOTICE", "42P07", "relation \"$name\" already exists, skipping"),
         .Skipped => ("NOTICE", "00000", "object does not exist, skipping"),
         .LocalOutside => ("WARNING", "25P01", "SET LOCAL can only be used in transaction blocks"),
         .NoTransaction => ("WARNING", "25P01", "there is no transaction in progress"),
@@ -64,15 +64,55 @@ priv fn notice(mut out: std.bytes.Bytes, warning: executor.TransactionWarning) f
     pgcodec.diagnostic(mut out, 'N', .{ severity, code, message }) ?? fail Error.InvalidReply
 }
 
+// Prefer the producer's wording when multiple conditions share a SQLSTATE.
+// Do not synthesize identifiers or type names absent from the diagnostic.
+priv fn primary_message(error: executor.Diagnostic) -> str {
+    match error.code {
+        "22001" if error.datatype.starts_with("bit varying(") => "bit string too long for type ${error.datatype}",
+        "22001" if !error.datatype.is_empty() => "value too long for type ${error.datatype}",
+        "22003" if error.datatype == "numeric" => "numeric field overflow",
+        "22003" if !error.datatype.is_empty() => "${error.datatype} out of range",
+        "22012" => "division by zero",
+        "23502" if !error.table.is_empty() && !error.column.is_empty() =>
+            "null value in column \"${error.column}\" of relation \"${error.table}\" violates not-null constraint",
+        "23503" if !error.table.is_empty() && !error.constraint.is_empty() =>
+            "insert or update on table \"${error.table}\" violates foreign key constraint \"${error.constraint}\"",
+        "23514" if !error.table.is_empty() && !error.constraint.is_empty() =>
+            "new row for relation \"${error.table}\" violates check constraint \"${error.constraint}\"",
+        "42P01" if !error.table.is_empty() => "relation \"${error.table}\" does not exist",
+        "42P07" if !error.table.is_empty() => "relation \"${error.table}\" already exists",
+        "42703" if !error.column.is_empty() => "column \"${error.column}\" does not exist",
+        "42501" => "permission denied",
+        "42601" => "syntax error",
+        "55P03" if !error.table.is_empty() => "could not obtain lock on relation \"${error.table}\"",
+        "55P03" => "canceling statement due to lock timeout",
+        "57014" => "canceling statement due to user request",
+        "23505" if !error.constraint.is_empty() => "duplicate key value violates unique constraint \"${error.constraint}\"",
+        "25P02" => "current transaction is aborted, commands ignored until end of transaction block",
+        "40001" if error.dependency => "could not serialize access due to read/write dependencies among transactions",
+        "40001" => "could not serialize access due to concurrent update",
+        "40P01" => "deadlock detected",
+        _ => "SQLSTATE ${error.code}",
+    }
+}
+
 priv fn diagnostic(mut out: std.bytes.Bytes, error: executor.Diagnostic) fails { Error } {
-    pgcodec.diagnostic(mut out, 'E', .{ severity: "ERROR", code: error.code.clone(), message: "SQLSTATE ${error.code}",
+    let message = if !error.message.is_empty() { error.message.clone() } else { primary_message(error) }
+    let detail = if !error.detail.is_empty() { error.detail.clone() }
+        else if error.code == "40001" && error.dependency { "Reason code: Canceled on identification as a pivot, during write." }
+        else { "" }
+    let hint = if !error.hint.is_empty() { error.hint.clone() }
+        else if error.code == "40001" && error.dependency { "The transaction might succeed if retried." }
+        else if error.code == "40P01" { "See server log for query details." }
+        else { "" }
+    pgcodec.diagnostic(mut out, 'E', .{ severity: "ERROR", code: error.code.clone(), message, detail, hint,
         position: error.position, schema: error.schema.clone(), table: error.table.clone(), column: error.column.clone(),
         datatype: error.datatype.clone(), constraint: error.constraint.clone() }) ?? fail Error.InvalidReply
 }
 
 // Simple Query and extended Sync share the last value reported on this connection.
 // Flush and suspended replies never publish a setting.
-priv fn ready(mut out: std.bytes.Bytes, mut h: Handshake, state: executor.State, name: Option<str>, interval: str) fails { Error } {
+priv fn ready(mut out: std.bytes.Bytes, mut h: Handshake, state: executor.State, name: Option<str>, interval: str, date: str = "ISO, MDY", zone: str = "UTC") fails { Error } {
     let value = match name {
         .Some(text) => clean_application_name(text),
         .None => h.startup_name.clone(),
@@ -81,21 +121,31 @@ priv fn ready(mut out: std.bytes.Bytes, mut h: Handshake, state: executor.State,
         application_status(mut out, value)?
         h.reported_name = value
     }
-    if interval != h.reported_interval {
+    for (key, current, prior) in [("DateStyle", date.clone(), h.reported_date.clone()), ("IntervalStyle", interval.clone(), h.reported_interval.clone()),
+        ("TimeZone", zone.clone(), h.reported_zone.clone())] {
+        if current == prior { continue }
         let at = pgcodec.begin_frame(mut out, 'S')
-        out.push_str("IntervalStyle\0")
-        pgcodec.cstring(mut out, interval) ?? fail Error.InvalidReply
+        pgcodec.cstring(mut out, key) ?? fail Error.InvalidReply
+        pgcodec.cstring(mut out, current) ?? fail Error.InvalidReply
         pgcodec.end_frame(mut out, at) ?? fail Error.InvalidReply
-        h.reported_interval = interval.clone()
     }
+    h.reported_date = date.clone()
+    h.reported_interval = interval.clone()
+    h.reported_zone = zone.clone()
     let status: u8 = match state { .Idle => 'I', .InTrans => 'T', .InError => 'E' }
     out.push_bytes(['Z', 0, 0, 0, 5, status])
 }
 
 // Each execute/resume reply carries only newly completed statements.
+pub fn Handshake.encode(mut h: Handshake, reply: executor.Reply) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(128)
+    h.append_reply(mut out, reply)?
+    out.into_vec()
+}
+
 pub fn Handshake.append_reply(mut h: Handshake, mut out: std.bytes.Bytes, reply: executor.Reply) fails { Error } {
     encode_results(mut out, reply, true, [])?
-    if !reply.waiting { ready(mut out, mut h, reply.state, reply.application_name, reply.interval_style)? }
+    if !reply.waiting { ready(mut out, mut h, reply.state, reply.application_name, reply.interval_style, reply.date_style, reply.time_zone)? }
 }
 
 priv fn failed_rows(mut out: std.bytes.Bytes, reply: executor.Reply, simple: bool) fails { Error } {
