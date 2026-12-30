@@ -3,11 +3,18 @@
 from pathlib import Path
 import json
 import runpy
-import tempfile
+import subprocess
 
 PLAN = runpy.run_path(str(Path(__file__).with_name("ci_plan.py")))
 ALL_GROUPS = list(PLAN["ALL_GROUPS"])
 plan = PLAN["plan"]
+
+
+def jobs(workflow):
+    path = Path(__file__).parents[1] / "workflows" / workflow
+    return json.loads(subprocess.check_output([
+        "ruby", "-ryaml", "-rjson", "-e",
+        'puts YAML.load_file(ARGV.first, aliases: true)["jobs"].to_json', path]))
 
 
 def test_stages_cover_all_required_observations():
@@ -19,44 +26,30 @@ def test_stages_cover_all_required_observations():
 
 
 def test_engine_runs_outside_matrix_but_stays_in_collection():
-    with tempfile.TemporaryDirectory() as directory:
-        path = Path(directory) / "outputs"
-        for change in ("pkg/sql.blood", "docs/readme.md", "verification/rust/main.rs", "flake.nix"):
-            path.write_text("")
-            PLAN["main"](["--event", "pull_request", "--files", change, "--github-output", str(path)])
-            outputs = dict(line.split("=", 1) for line in path.read_text().splitlines())
-            groups = plan("pull_request", [change])["groups"]
-            assert outputs["groups_csv"] == ",".join(groups)
-            assert (outputs["has_checks"] == "true") == ("engine-blood" in groups)
-            assert json.loads(outputs["matrix"]) == [g for g in groups if g != "engine-blood"]
+    workflow = jobs("verify.yml")
+    matrix = workflow["checks"]["strategy"]["matrix"]
+    assert matrix == {"group": "${{ fromJSON(needs.plan.outputs.groups) }}",
+                      "exclude": [{"group": "engine-blood"}]}
+    collect = next(s for s in workflow["verify"]["steps"] if s.get("id") == "collect")
+    assert collect["env"]["GROUPS_CSV"] == "${{ join(fromJSON(needs.plan.outputs.groups), ',') }}"
+    for change in ("pkg/sql.blood", "docs/readme.md", "verification/rust/main.rs", "flake.nix"):
+        result = plan("pull_request", [change])
+        outputs = PLAN["outputs"](result)
+        groups = outputs["groups"]
+        assert groups == result["groups"]
+        assert outputs["has_checks"] == ("engine-blood" in groups)
+        assert list(outputs["stages"]) == groups
+        assert [stage for g in groups for stage in outputs["stages"][g]] == list(PLAN["stages"](groups))
+
+    script = Path(__file__).with_name("ci_plan.py")
+    lines = subprocess.check_output(["python3", "-I", script, ""], text=True).splitlines()
+    values = {k: json.loads(v) for k, v in (line.split("=", 1) for line in lines)}
+    assert values["groups"] == ALL_GROUPS and values["full"] and values["run_rust"]
 
 
 def test_official_suite_reuse():
-    matching_run = runpy.run_path(str(Path(__file__).with_name("pg_reuse.py")))["matching_run"]
-    source = dict(id=42, event="pull_request", path=".github/workflows/pg-official.yml",
-                  head_repository={"full_name": "owner/db"}, head_sha="tip",
-                  status="completed", conclusion="success", run_attempt=2)
-    evidence = dict(name="pg-official-2-base-tree", expired=False, size_in_bytes=4096)
-
-    def match(*, run=source, artifact=evidence, base="base", tree="tree", parents=("base", "tip")):
-        replies = {
-            "workflows/pg-official.yml/runs?event=pull_request&head_sha=tip&per_page=1":
-                {"workflow_runs": [run]},
-            "runs/42/artifacts": {"artifacts": [artifact]},
-        }
-        return matching_run(replies.__getitem__, "owner/db", base, tree, parents)
-
-    assert match() == 42
-    assert match(parents=("base",)) is None
-    assert match(parents=("other", "tip")) is None
-    assert match(tree="changed") is None
-    assert match(base="other", parents=("other", "tip")) is None
-    for change in (dict(conclusion="failure"), dict(status="in_progress"), dict(run_attempt=3),
-                   dict(head_repository={"full_name": "fork/db"}), dict(head_sha="other"),
-                   dict(event="push"), dict(path="different.yml")):
-        assert match(run=source | change) is None
-    for change in (dict(name="pg-official-2"), dict(expired=True), dict(size_in_bytes=0)):
-        assert match(artifact=evidence | change) is None
+    verify = runpy.run_path(str(Path(__file__).with_name("pg_reuse.py")))["verify"]
+    verify(jobs("pg-official.yml")["official-suites"]["steps"])
 
 
 def test_non_pr_always_full():

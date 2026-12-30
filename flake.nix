@@ -49,41 +49,6 @@
             ln -s ${./formal/postgres/harness} "$out/${pkgs.python3.sitePackages}/harness"
           '');
           blood = pkgs.callPackage ./nix/blood.nix { };
-          # Allow base-revision evidence catalog queries against archived 0.0.25 trees
-          # during the 0.0.25 -> 0.0.28 toolchain transition while running all candidate
-          # builds and tests on Blood 0.0.28.
-          blood025 = pkgs.callPackage ./nix/blood.nix {
-            version = "0.0.25";
-            sources = {
-              x86_64-linux = {
-                archive = "blood-0.0.25-linux-x86_64.tar.gz";
-                hash = "sha256-DF6Qh37aKhdFANvgLzezWwxedxp+YJGbPrQstRf9foQ=";
-              };
-              aarch64-linux = {
-                archive = "blood-0.0.25-linux-arm64.tar.gz";
-                hash = "sha256-aKDdCfQ4buijnEEghX4BX8lK+hgwypg0G7eg+ylLIkk=";
-              };
-              aarch64-darwin = {
-                archive = "blood-0.0.25-macos-arm64.tar.gz";
-                hash = "sha256-1IDxPIBaEagpKX/V3MnLDO9x+8u6yuh3Jd0+2qvb5WY=";
-              };
-            };
-          };
-          bloodDev = pkgs.runCommand "blood-dev-${blood.version}" { } ''
-            mkdir -p "$out/bin"
-            ln -s "${blood}/bin/blood-dev" "$out/bin/blood-dev"
-            ln -s "${blood}/bin/std-store" "$out/bin/std-store"
-            ln -s "${blood}/bin/share" "$out/bin/share"
-            ln -s "${blood}/share" "$out/share"
-            cat > "$out/bin/blood" <<'EOF'
-            #!${pkgs.runtimeShell}
-            if [ -f workspace.blood ] && grep -Fq 'toolchain: "0.0.25"' workspace.blood; then
-              exec "${blood025}/bin/blood" "$@"
-            fi
-            exec "${blood}/bin/blood" "$@"
-            EOF
-            chmod 0755 "$out/bin/blood"
-          '';
           ael = mkAel system pkgs;
           # nixpkgs omits the SONAME symlink and postgres_deparse.h. Use the
           # static archive and its public headers from the same pinned source.
@@ -201,7 +166,7 @@
           };
         in
         {
-          inherit ael blood bloodDev bloodPkgShellHook harness pgQuery pgPglz bloodCC zerolith releaseDeps;
+          inherit ael blood bloodPkgShellHook harness pgQuery pgPglz bloodCC zerolith releaseDeps;
         };
 
       mkContainer = pkgs: zerolith:
@@ -284,7 +249,7 @@
             in {
               default = pkgs.mkShell {
                 packages = with pkgs; [
-                  common.ael common.bloodDev common.bloodCC lean4 tlaplus alloy6 z3 postgresql_18
+                  common.ael common.blood common.bloodCC lean4 tlaplus alloy6 z3 postgresql_18
                   common.pgQuery common.pgPglz llhttp
                   (python3.withPackages (p: [ common.harness p.hypothesis p.psycopg p.sqlalchemy p.alembic p.django p.pytest ]))
                   (ruby.withPackages (p: [ p.activerecord p.pg ]))
@@ -329,7 +294,7 @@
           portableShells = {
             default = pkgs.mkShell {
               packages = with pkgs; [
-                common.ael common.bloodDev common.bloodCC postgresql_18
+                common.ael common.blood common.bloodCC postgresql_18
                 common.pgQuery common.pgPglz llhttp curl openssl git jq shfmt
                 (python3.withPackages (p: [ common.harness p.psycopg ]))
               ];

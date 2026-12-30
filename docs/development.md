@@ -203,6 +203,10 @@ The release build checks every field against the Lean output.
 | `tools/verify independent` | Three local PostgreSQL replicas, SQLancer, Elle and Apalache |
 | `tools/verify all` | CI runs quick, stress and independent on trusted revisions |
 | `tools/verify soak 60` | One minute of pgbench followed by restart and reconciliation. Weekly CI uses 3,600 seconds. |
+| `tools/perf-check` | Counterbalanced `ABBA` scaling ratios, equivalent-SQL parity and optional `--save-baseline` / `--compare-baseline` regression checks on a release server |
+| `tools/perf-profile` | Repeatable workload latency, `/proc` memory/I/O counters and optional `--strace` syscall summary in `target/evidence/perf-profile.json` |
+| `python3 -I formal/perf_fuzz.py --bin target/zerolith --compare-pg` | Seeded replayable SQL, portal, savepoint and branch equivalence and tail-latency cliff checks against PostgreSQL 18 |
+| `tools/eval-review --validate` | Validate the pinned historical review benchmark corpus offline (`--run` in `.#review` scores live reviewer recall and false positives) |
 
 See [Choosing verification methods and understanding their limits](verification-tools.md) and the separate
 [comparison workspace](../verification/rust/README.md). CI runs those Rust fixtures in their own job.
