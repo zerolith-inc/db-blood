@@ -1,8 +1,7 @@
 namespace branches
 
-// Share an immutable base Catalog plus dyadically merged sealed ReadChunks across
-// publications so worker snapshots allocate O(1) delta state without re-cloning
-// retained history. Workers never mutate Catalog or share mutable BlockCache state.
+// Reuse an immutable base Catalog and sealed ReadChunks across publications.
+// Workers never mutate Catalog or share mutable BlockCache state.
 pub struct ReadBase {
     priv database: types.DatabaseId,
     priv catalog: Catalog,
@@ -32,33 +31,33 @@ pub struct ReadDelta {
     priv nodes: Vec<Node>,
 }
 
-pub linear struct ReadImage {
+// Build the chunk handle vector once per generation. A reader pins the
+// generation in constant time and supplies its own cut on every lookup.
+priv struct ReadGeneration {
     priv base: std.sync.Shared<ReadBase>,
     priv chunks: Vec<std.sync.Shared<ReadChunk>>,
-    priv delta: std.sync.Shared<ReadDelta>,
+    priv delta: ReadDelta,
+}
+
+pub linear struct ReadImage {
+    priv generation: std.sync.Shared<ReadGeneration>,
 }
 
 pub fn ReadImage.share(image: ReadImage) -> ReadImage {
-    let shared_chunks: Vec<std.sync.Shared<ReadChunk>> = Vec.new_linear()
-    for i in 0..image.chunks.len() {
-        shared_chunks.push_linear(image.chunks[i].share())
-    }
-    .{
-        base: image.base.share(),
-        chunks: move shared_chunks,
-        delta: image.delta.share(),
-    }
+    .{ generation: image.generation.share() }
 }
 
 pub fn ReadImage.base_version(image: ReadImage) -> u64 {
-    image.base.with { b => b.catalog.version }
+    image.generation.with { g => g.base.with { b => b.catalog.version } }
 }
 
 pub fn release_read_image(move image: ReadImage) {
-    let ReadImage { base, chunks, delta } = move image
-    std.sync.Shared.release(move base)
-    chunks.drain_with { move ch => std.sync.Shared.release(move ch) }
-    std.sync.Shared.release(move delta)
+    let ReadImage { generation } = move image
+    std.sync.Shared.release_with(move generation) { move g =>
+        let ReadGeneration { base, chunks, .. } = move g
+        std.sync.Shared.release(move base)
+        chunks.drain_with { move ch => std.sync.Shared.release(move ch) }
+    }
 }
 
 priv fn release_read_chunks(move chunks: Vec<ReadChunkSlot>) {
@@ -295,11 +294,12 @@ pub fn Database.shared_read_image(mut db: Database, reader: u64) -> (u64, ReadIm
     let delta_nodes = if db.read_covered < total {
         db.catalog.nodes.slice(db.read_covered, total)
     } else { Vec<Node>.new() }
-    let built = ReadImage {
+    let generation = ReadGeneration {
         base: move active_base,
         chunks: move snap_chunks,
-        delta: std.sync.Shared.new(ReadDelta { first_slot: db.read_covered, runs: move runs, nodes: move delta_nodes }),
+        delta: .{ first_slot: db.read_covered, runs: move runs, nodes: move delta_nodes },
     }
+    let built = ReadImage { generation: std.sync.Shared.new(move generation) }
     let out = built.share()
     let prev = std.mem.replace(mut db.read_cache, .Some((ver, gen, move built)))
     release_optional_read_cache(move prev)
@@ -474,9 +474,8 @@ priv fn origin_with(base: ReadBase, chunks: [std.sync.Shared<ReadChunk>], delta:
 }
 
 pub fn ReadImage.origin_at(image: ReadImage, cut: u64, key: Vec<u8>, mut checks: ReadChecks) -> Option<(u64, Vec<u8>)> {
-    let chunks_view = image.chunks.view_of()
-    image.base.with { base =>
-        image.delta.with { delta => origin_with(base, chunks_view, delta, cut, key, mut checks) }
+    image.generation.with { g =>
+        g.base.with { base => origin_with(base, g.chunks.view_of(), g.delta, cut, key, mut checks) }
     }
 }
 
@@ -704,10 +703,9 @@ priv fn scan_bounded_with(base: ReadBase, chunks: [std.sync.Shared<ReadChunk>], 
 pub fn ReadImage.scan_bounded_at(image: ReadImage, cut: u64, lower: Vec<u8>, upper: Option<Vec<u8>>,
     limit: u64, reverse: bool, mut checks: ReadChecks, cancelled: std.sync.Atomic<bool>)
     -> Vec<types.Change> fails { Error } {
-    let chunks_view = image.chunks.view_of()
-    let result = image.base.with { base =>
-        image.delta.with { delta =>
-            try scan_bounded_with(base, chunks_view, delta, cut, lower, upper, limit, reverse, mut checks, cancelled)
+    let result = image.generation.with { g =>
+        g.base.with { base =>
+            try scan_bounded_with(base, g.chunks.view_of(), g.delta, cut, lower, upper, limit, reverse, mut checks, cancelled)
         }
     }
     result?
@@ -772,8 +770,8 @@ priv fn verify_with(base: ReadBase, runs: commit.ReadRuns, checks: ReadChecks,
 
 pub fn ReadImage.verify(image: ReadImage, checks: ReadChecks, mut cache: ReadCache, cancelled: std.sync.Atomic<bool>)
     needs { std.sys.Fs } fails { Error } {
-    let verified = image.base.with { base =>
-        image.delta.with { delta => try verify_with(base, delta.runs, checks, mut cache, cancelled) }
+    let verified = image.generation.with { g =>
+        g.base.with { base => try verify_with(base, g.delta.runs, checks, mut cache, cancelled) }
     }
     verified?
 }
