@@ -556,9 +556,10 @@ a private Unix socket only to create the database and install the verifier.
 The [SQLx 0.9.1 comparison](../verification/rust/README.md) uses one pool slot
 and the same SCRAM login on loopback without TLS on PostgreSQL 18.7 and Blood.
 It keeps the driver's UTF8, `DateStyle=ISO, MDY`, UTC and `extra_float_digits=2`
-startup settings. The local server accepts the three positive values of
-`extra_float_digits` that select PostgreSQL's shortest output mode. This check
-covers bigint and bytea, with no float queries or precision changes.
+startup settings. The local server accepts `extra_float_digits` from `-15` to `3`, selecting
+shortest round-trip output for positive values and reduced decimal precision
+for zero and negative values as in PostgreSQL 18.7. This SQLx check covers
+bigint and bytea, with no float queries or precision changes.
 After a duplicate key error and a failed follow-up insert, the client rolls
 back and reads back binary rows on the same physical connection and again
 after reconnecting. This covers `main`. Repeating the workflow on a fork

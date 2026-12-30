@@ -115,7 +115,7 @@ if GITHUB_RUN_ID=42 CHECKS_RESULT=success tools/readiness collect --groups model
     echo "accepted missing incremental model witnesses" >&2
     exit 1
 fi
-grep -Fq 'TLC rejected  only 0/215 results' log || { cat log; exit 1; }
+grep -Fq 'TLC rejected  only 0/220 results' log || { cat log; exit 1; }
 if GITHUB_RUN_ID=42 CHECKS_RESULT=success tools/readiness collect --groups unknown >log 2>&1; then
     echo "accepted unknown incremental group" >&2
     exit 1
