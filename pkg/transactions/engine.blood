@@ -49,7 +49,7 @@ priv struct Transaction {
     reservations: Map<(Vec<u8>, u64, bool), u64> = Map.new(),
     scopes: Vec<Savepoint>,
     next_scope: u64,
-    reads: Vec<branches.ReadSpan>,
+    reads: ReadSpanSet = .{},
     ssi: SerializableState = .{},
     // Like reads, durable allocation versions survive ROLLBACK TO.
     own_allocations: std.BTreeSet<u64>,
@@ -249,7 +249,7 @@ priv fn begin_with(mut e: Engine, level: Isolation, read_only: bool, access: bra
     e.slots.insert(id, e.active.len())
     e.active.push(.{
         id, branch: access.target(), access, level, read_only, reader: access.reader() ?? 0, executing: false, failed: false,
-        visible_edits: 0, prior_edits: 0, prior_ranges: 0, ranges: [], scopes: [], next_scope: 1, reads: [],
+        visible_edits: 0, prior_edits: 0, prior_ranges: 0, ranges: [], scopes: [], next_scope: 1, reads: .{},
         own_allocations: std.BTreeSet.new(), locked: .None, waiting: .None, relation: .None,
     })
     id
@@ -663,7 +663,7 @@ priv struct PendingBatchTx {
 }
 
 pub fn Engine.can_batch_commit(e: Engine, id: u64) -> bool fails { Error } {
-    if e.majority_log() { return false }
+    if !e.db.supports_batch_writes() { return false }
     let tx = e.active[index(e, id)?]
     if tx.executing || tx.relation.is_some() || tx.waiting.is_some() || tx.failed { return false }
     if tx.level is .Serializable || tx.tracking.is_some() { return false }
@@ -727,6 +727,34 @@ priv struct PreparedBatchEntry {
     shared: Option<PendingSharedCounters>,
     counter_idx: Option<u64>,
     commit_idx: u64,
+    taken_from_write: Vec<(u64, u64)> = [],
+    overwritten_entries: Vec<(u64, types.Change)> = [],
+}
+
+priv fn sort_range_changes_owned(move changes: Vec<types.Change>) -> Vec<types.Change> {
+    let latest: std.BTreeMap<Vec<u8>, u64> = std.BTreeMap.new()
+    for i in 0..changes.len() {
+        latest.insert(changes[i].key.clone(), i)
+    }
+    let out: Vec<types.Change> = Vec.with_capacity(latest.len())
+    latest.for_each { _, idx =>
+        out.push(std.mem.replace(mut changes[idx], .{ key: [], value: .None }))
+    }
+    move out
+}
+
+priv fn restore_taken_batch_edits(mut e: Engine, mut entry: PreparedBatchEntry, mut writes: Vec<branches.BatchWrite>) {
+    if entry.id == 0 || entry.commit_idx == std.u64.MAX { return }
+    let .Ok(i) = try index(e, entry.id) else { return }
+    let ci = entry.commit_idx
+    for (entry_pos, write_pos) in entry.taken_from_write {
+        e.active[i].edits.entries[entry_pos] =
+            std.mem.replace(mut writes[ci].changes[write_pos], .{ key: [], value: .None })
+    }
+    for (entry_pos, saved_change) in move std.mem.replace(mut entry.overwritten_entries, []) {
+        e.active[i].edits.entries[entry_pos] = move saved_change
+    }
+    entry.taken_from_write.clear()
 }
 
 priv fn settle_shared_counter(mut e: Engine, counter_idx: Option<u64>, move shared: Option<PendingSharedCounters>) {
@@ -739,11 +767,11 @@ priv fn settle_shared_counter(mut e: Engine, counter_idx: Option<u64>, move shar
     }
 }
 
-priv fn finalize_batch_tx(mut e: Engine, i: u64, changes: [types.Change], commit_version: Option<u64>,
+priv fn finalize_batch_tx(mut e: Engine, i: u64, commit_version: Option<u64>,
     counter_idx: Option<u64>, move shared: Option<PendingSharedCounters>) -> Result<Resolution, CommitError> {
     let account = e.active[i].account
     let cost = e.active[i].cost
-    let witness = serial_witness(mut e, i, changes)
+    let witness = serial_witness_version(mut e, i, commit_version)
     if (try remove_transaction(mut e, i)) is .Err(berr) {
         if account is .Some(slot) { refund(mut e.accounts[slot].usage, cost) }
         if move shared is .Some(sc) { refund_shared_counter(mut e, sc) }
@@ -822,17 +850,63 @@ priv fn flush_prepared_chunk(mut e: Engine, at_now: u64, mut chunk: Vec<PendingB
             outcomes[entry.pos] = .Err(abort_batch_tx(mut e, entry.id)? ?? .Branch(berr))
             continue
         }
-        // Keep the log intact for single-commit fallback. Only the last
-        // offset of each key can reach the WAL.
-        let log = e.active[i].edits
-        let changes: Vec<types.Change> = Vec.with_capacity(log.places.len() + range_changes.len())
-        log.places.for_each { _, key_slot =>
-            let offsets = log.keys[key_slot].positions
-            changes.push(log.entries[offsets[offsets.len() - 1]].clone())
+        // Move each key's latest surviving entry directly along the sorted
+        // EditLog chain without cloning payloads. Record slot positions so
+        // single-commit fallback can restore the EditLog if write_batch fails.
+        let key_count = e.active[i].edits.places.len()
+        let log_changes: Vec<types.Change> = Vec.with_capacity(key_count)
+        let log_positions: Vec<u64> = Vec.with_capacity(key_count)
+        let key_slot = e.active[i].edits.head
+        while key_slot != NO_LINK {
+            let offsets = e.active[i].edits.keys[key_slot].positions
+            let last_pos = offsets[offsets.len() - 1]
+            log_positions.push(last_pos)
+            log_changes.push(std.mem.replace(mut e.active[i].edits.entries[last_pos], .{ key: [], value: .None }))
+            key_slot = e.active[i].edits.keys[key_slot].next
         }
-        if !range_changes.is_empty() {
-            for item in move range_changes { changes.push(move item) }
-            changes.sort_by { a, b => a.key.cmp(b.key) }
+        let taken_from_write: Vec<(u64, u64)> = Vec.with_capacity(key_count)
+        let overwritten_entries: Vec<(u64, types.Change)> = []
+        let changes: Vec<types.Change> = if range_changes.is_empty() {
+            for k in 0..log_positions.len() {
+                taken_from_write.push((log_positions[k], k))
+            }
+            move log_changes
+        } else {
+            let ordered_ranges = sort_range_changes_owned(move range_changes)
+            let merged: Vec<types.Change> = Vec.with_capacity(log_changes.len() + ordered_ranges.len())
+            let a = 0u64
+            let b = 0u64
+            while a < log_changes.len() && b < ordered_ranges.len() {
+                match std.bytes.cmp(log_changes[a].key, ordered_ranges[b].key) {
+                    .Less => {
+                        let w_idx = merged.len()
+                        merged.push(std.mem.replace(mut log_changes[a], .{ key: [], value: .None }))
+                        taken_from_write.push((log_positions[a], w_idx))
+                        a += 1
+                    },
+                    .Greater => {
+                        merged.push(std.mem.replace(mut ordered_ranges[b], .{ key: [], value: .None }))
+                        b += 1
+                    },
+                    .Equal => {
+                        overwritten_entries.push((log_positions[a], std.mem.replace(mut log_changes[a], .{ key: [], value: .None })))
+                        merged.push(std.mem.replace(mut ordered_ranges[b], .{ key: [], value: .None }))
+                        a += 1
+                        b += 1
+                    },
+                }
+            }
+            while a < log_changes.len() {
+                let w_idx = merged.len()
+                merged.push(std.mem.replace(mut log_changes[a], .{ key: [], value: .None }))
+                taken_from_write.push((log_positions[a], w_idx))
+                a += 1
+            }
+            while b < ordered_ranges.len() {
+                merged.push(std.mem.replace(mut ordered_ranges[b], .{ key: [], value: .None }))
+                b += 1
+            }
+            move merged
         }
         let coalesced_ranges = changes.is_empty() && (has_durable_ranges(e.active[i]) || entry.shared.is_some())
         if changes.is_empty() && !coalesced_ranges {
@@ -869,6 +943,8 @@ priv fn flush_prepared_chunk(mut e: Engine, at_now: u64, mut chunk: Vec<PendingB
         active_entries.push(.{
             pos: entry.pos, id: entry.id, actor: move entry.actor,
             shared: move entry.shared, counter_idx, commit_idx,
+            taken_from_write: move taken_from_write,
+            overwritten_entries: move overwritten_entries,
         })
     }
     if writes.is_empty() {
@@ -881,7 +957,7 @@ priv fn flush_prepared_chunk(mut e: Engine, at_now: u64, mut chunk: Vec<PendingB
         return
     }
 
-    let batch_outcome: Result<Vec<u64>, branches.Error> = try { .Ok(e.db.write_batch(at_now, writes)?) } catch {
+    let batch_outcome: Result<Vec<u64>, branches.Error> = try { .Ok(e.db.write_batch(at_now, mut writes)?) } catch {
         branches.Error.Capacity => .Err(.Capacity),
         branches.Error.Invalid => .Err(.Invalid),
         branches.Error.Unavailable => .Err(.Unavailable),
@@ -917,11 +993,11 @@ priv fn flush_prepared_chunk(mut e: Engine, at_now: u64, mut chunk: Vec<PendingB
                 }
                 if (try index(e, entry.id)) is .Ok(i) {
                     if entry.commit_idx == std.u64.MAX {
-                        outcomes[entry.pos] = finalize_batch_tx(mut e, i, [], .None, entry.counter_idx, move entry.shared)
+                        outcomes[entry.pos] = finalize_batch_tx(mut e, i, .None, entry.counter_idx, move entry.shared)
                     } else {
                         let v = versions[entry.commit_idx]
                         if v > 0 && v - 1 == e.schedule_head { e.schedule_head = v }
-                        outcomes[entry.pos] = finalize_batch_tx(mut e, i, writes[entry.commit_idx].changes, .Some(v), entry.counter_idx, move entry.shared)
+                        outcomes[entry.pos] = finalize_batch_tx(mut e, i, .Some(v), entry.counter_idx, move entry.shared)
                     }
                 } else if move entry.shared is .Some(sc) {
                     refund_shared_counter(mut e, sc)
@@ -929,6 +1005,9 @@ priv fn flush_prepared_chunk(mut e: Engine, at_now: u64, mut chunk: Vec<PendingB
             }
         },
         .Err(.Capacity | .Invalid | .Conflict) => {
+            for m in 0..active_entries.len() {
+                restore_taken_batch_edits(mut e, mut active_entries[m], mut writes)
+            }
             for m in 0..active_entries.len() {
                 let id = active_entries[m].id
                 let pos = active_entries[m].pos
@@ -1019,7 +1098,7 @@ priv fn commit_batch_entries(mut e: Engine, now: u64, mut entries: Vec<CommitBat
         let id = entries[pos].id
         if id == 0 {
             let shared = std.mem.replace(mut entries[pos].shared, .None)
-            if e.majority_log() {
+            if !e.db.supports_batch_writes() {
                 flush_prepared_chunk(mut e, now, mut chunk, mut outcomes)?
                 if move shared is .Some(sc) {
                     if run_commit_step(mut e, .PublishShared(.None, move sc, now))? is .Err(cerr) {
@@ -1053,7 +1132,7 @@ priv fn commit_batch_entries(mut e: Engine, now: u64, mut entries: Vec<CommitBat
             outcomes[pos] = .Err(.Tx(.Invalid))
             continue
         }
-        if e.majority_log() || e.active[i].failed || (e.active[i].level is .Serializable) || e.active[i].tracking.is_some() {
+        if !e.db.supports_batch_writes() || e.active[i].failed || (e.active[i].level is .Serializable) || e.active[i].tracking.is_some() {
             flush_prepared_chunk(mut e, now, mut chunk, mut outcomes)?
             if move shared is .Some(sc) {
                 if run_commit_step(mut e, .PublishShared(.Some(id), move sc, now))? is .Err(cerr) {

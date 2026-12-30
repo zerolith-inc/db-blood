@@ -3,7 +3,14 @@ namespace executor
 // A forward-only heap cursor keeps the declaration reader and only the
 // current output row between requests (FETCH 0 may return it again).
 priv struct CursorScan {
-    table: catalog.Table, slots: Vec<u64>, needed: Vec<bool>, next: u64 = 1, high: u64,
+    table: catalog.Table,
+    slots: Vec<u64>,
+    needed: Vec<bool>,
+    filter: Option<Scalar> = .None,
+    filter_slots: Vec<u64> = [],
+    eval_data: CatalogData = .{},
+    next: u64 = 1,
+    high: u64,
 }
 
 // Positions are one-based, with zero before the first row and len + 1
@@ -41,30 +48,146 @@ priv fn cursor_savepoint(mut s: Session, depth: u64, rollback: bool) {
 // The wire portal namespace cannot contain NUL.
 priv fn cursor_reader(name: str) -> str { "\0$name" }
 
+priv fn streamable_cursor_filter(table: catalog.Table, expr: Scalar, mut filter_needed: Vec<bool>) -> bool {
+    if expr.subplan.is_some() || !expr.domain.is_empty() { return false }
+    match expr.op {
+        .Literal => true,
+        .Input(pos) => {
+            if pos >= filter_needed.len() || custom_field(table.columns[pos]) { return false }
+            filter_needed[pos] = true
+            true
+        },
+        .Convert => {
+            let oid = expr.field.oid
+            if oid >= 16384 || oid == 2205 || oid == 2206 || oid == 24 || oid == 4089 { return false }
+            for arg in expr.args { if !streamable_cursor_filter(table, arg, mut filter_needed) { return false } }
+            true
+        },
+        .Collate | .RowOrder(_) | .Compare(_) | .Distinct(_) | .BooleanTest(_) | .IsNull(_) |
+        .Not | .And | .Or | .ArrayOp(_) | .Quantified(_, _) | .In(_, _) | .Case(_) |
+        .Bitwise(_) | .Math(_) | .Choose(_) | .NullIf | .KeySet(_) | .KeyPart(_) |
+        .Subscript | .Concat => {
+            for arg in expr.args { if !streamable_cursor_filter(table, arg, mut filter_needed) { return false } }
+            true
+        },
+        .Call(name) => {
+            if !reusable_call_name(name) { return false }
+            for arg in expr.args { if !streamable_cursor_filter(table, arg, mut filter_needed) { return false } }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn cursor_cell_text(value: keys.Value) -> Option<str> {
+    match value {
+        .Null => .None,
+        .Int2(n) => .Some("$n"),
+        .Int4(n) => .Some("$n"),
+        .Bigint(n) => .Some("$n"),
+        .Text(text) => .Some(text.clone()),
+        .Bytea(bytes) => .Some(bytea_text(bytes)),
+    }
+}
+
+priv fn accept_cursor_cells(scan: CursorScan, cells: [keys.Value]) -> bool fails { Diagnostic } {
+    let .Some(pred) = scan.filter else { return true }
+    let row: Vec<Option<str>> = Vec.filled(cells.len(), Option<str>.None)
+    for pos in scan.filter_slots {
+        row[pos] = cursor_cell_text(cells[pos])
+    }
+    let matched = try { catalog_eval(scan.eval_data, [], row, pred)? } catch {
+        NotFound {} => fail Diagnostic { code: "0A000" },
+        _ => ?,
+    }
+    matched == .Some("t")
+}
+
 // The committed row counter bounds the scan only without private inserts.
 // Keep the ordinary materializer for views, RLS, nontrivial expressions,
-// sorting, and queries that could exceed the catalog evaluator's row cap.
+// sorting, and subqueries.
 priv fn forward_cursor(mut e: transactions.Engine, s: Session, query: std.json.Value, sources: [HeapSource],
     mut params: Parameters, binary: bool) -> Option<SqlCursor>
     fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
     if e.logical_cost(s.tx)?.rows != 0 { return .None }
-    let .Some(projection) = direct_projection(mut e, s, query, sources, mut params.decoded)? else { return .None }
-    let DirectProjection { table, fields, slots, needed } = move projection
-    if e.private_definition(s.tx, catalog.table_key(table.name)?)? { return .None }
-    let oid = object_id(mut e, s.tx, table.name)?
+    if sources.len != 1 || sources[0].temporary ||
+        (try parser.value_fields(query, ["targetList", "fromClause", "whereClause", "op", "limitOption"])) is .Err(_) {
+        return .None
+    }
+    if (try attribute(query, "op")) != .Ok("SETOP_NONE") ||
+        (try attribute(query, "limitOption")) == .Ok("LIMIT_OPTION_WITH_TIES") {
+        return .None
+    }
+    let .Ok(from) = try query.get("fromClause") else { return .None }
+    if from.len() != 1 { return .None }
+    let .Ok(var) = try { from.at(0)?.get("RangeVar")? } else { return .None }
+    let .Ok(targets) = try query.get("targetList") else { return .None }
+    for i in 0..targets.len() {
+        if (try { targets.at(i)?.get("ResTarget")?.get("val")?.get("ColumnRef")? }) is .Err(_) { return .None }
+    }
+    let (heap, input) = open_heap(mut e, s, sources[0], mut params.decoded)?
+    if heap.access.enabled || !heap.table.view.is_empty() { return .None }
+    if e.private_definition(s.tx, catalog.table_key(heap.table.name)?)? { return .None }
+    let eval_data = CatalogData {
+        types: catalog_types(),
+        user_name: current_user(s),
+        login: session_user(s),
+        time_zone: session_zone(s),
+        date_style: date_style(s),
+        interval_style: s.interval_style(),
+    }
+    let aliases: Set<str> = Set.new()
+    let bound: Option<CatalogRows> = try {
+        let named = named_source(move input, var, mut aliases)?
+        catalog_project(eval_data, move named, query, true)?
+    }
+    let .Some(output) = move bound else { return .None }
+    let fields: Vec<Field> = []
+    let slots: Vec<u64> = []
+    let needed = Vec.filled(heap.table.columns.len(), false)
+    for i in 0..output.columns.len() {
+        let .Input(pos) = output.bindings[i].op else { return .None }
+        if pos >= needed.len() || custom_field(heap.table.columns[pos]) { return .None }
+        needed[pos] = true
+        slots.push(pos)
+        fields.push(output.columns[i].field.clone())
+    }
+    let filter: Option<Scalar> = .None
+    let filter_slots: Vec<u64> = []
+    if (try query.get("whereClause")).is_ok() {
+        if output.bindings.len() <= output.columns.len() { return .None }
+        let pred = output.bindings[output.columns.len()].clone()
+        let filter_needed = Vec.filled(heap.table.columns.len(), false)
+        if !streamable_cursor_filter(heap.table, pred, mut filter_needed) { return .None }
+        for pos in 0..filter_needed.len() {
+            if filter_needed[pos] {
+                needed[pos] = true
+                filter_slots.push(pos)
+            }
+        }
+        filter = .Some(move pred)
+    }
+    let oid = object_id(mut e, s.tx, heap.table.name)?
     let .Some(counter) = e.get(s.tx, catalog.counter(oid))? else { return .None }
     if counter.len() != 8 { fail catalog.Error.Corrupt }
     let high = std.bytes.load_u64_be(counter, 0)
-    if high > 100000 { return .None }
     .Some(.{ fields, rows: [], depth: s.saved_settings.len(), hold: false, binary, scroll: false, error: .None,
-        scan: .Some(.{ table, slots, needed, high }) })
+        scan: .Some(.{
+            table: move heap.table, slots, needed,
+            filter: move filter, filter_slots, eval_data: move eval_data,
+            high,
+        }) })
 }
 
 priv fn fill_cursor(mut e: transactions.Engine, tx: u64, mut scan: CursorScan, mut rows: Vec<Vec<Option<str>>>, fields: Vec<Field>, demand: u64)
     needs { std.sys.Clock } fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
-    let page = Fetch { until: e.deadline(), sources: std.mem.replace(mut scan.slots, []) }
-    let width = std.num.min(demand, 1024u64)
+    let page = Fetch {
+        until: e.deadline(),
+        time_zone: scan.eval_data.time_zone.clone(),
+        sources: std.mem.replace(mut scan.slots, []),
+    }
     let remaining = demand
+    let width = std.num.min(if scan.filter.is_some() { std.num.max(demand, 64u64) } else { demand }, 1024u64)
     while remaining > 0 && scan.next <= scan.high {
         check_time(e.deadline())?
         let end = std.num.min(scan.next + width, scan.high + 1)
@@ -72,6 +195,7 @@ priv fn fill_cursor(mut e: transactions.Engine, tx: u64, mut scan: CursorScan, m
         for entry in entries {
             let .Some(bytes) = entry.value else { fail catalog.Error.Corrupt }
             let cells = catalog.decode_projected(scan.table, bytes, scan.needed)?
+            if !accept_cursor_cells(scan, cells)? { continue }
             page.data.push(.{ id: 0, values: move cells })
             remaining -= 1
             if remaining == 0 {
@@ -81,7 +205,11 @@ priv fn fill_cursor(mut e: transactions.Engine, tx: u64, mut scan: CursorScan, m
         }
         if remaining == 0 { break }
         scan.next = end
-        width = if entries.is_empty() { std.num.min(width * 2, 1024u64) } else { std.num.min(remaining, 1024u64) }
+        width = if scan.filter.is_some() || entries.is_empty() {
+            std.num.min(std.num.max(width * 2, 64u64), 1024u64)
+        } else {
+            std.num.min(remaining, 1024u64)
+        }
     }
     let .Rows { rows: fetched, .. } = take_rows(mut page, fields)? else { fail catalog.Error.Corrupt }
     scan.slots = move page.sources

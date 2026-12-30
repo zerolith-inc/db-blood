@@ -64,6 +64,50 @@ priv fn forget_serial_commits(mut e: Engine, i: u64) {
     e.serial.insert(branch, move history)
 }
 
+priv struct SpanNode {
+    span: branches.ReadSpan,
+    prev: u64 = NO_LINK,
+    next: u64 = NO_LINK,
+}
+
+priv struct ReadSpanSet {
+    tree: std.BTreeMap<Vec<u8>, u64> = std.BTreeMap.new(),
+    nodes: Vec<SpanNode> = [],
+    free: Vec<u64> = [],
+    head: u64 = NO_LINK,
+    tail: u64 = NO_LINK,
+}
+
+priv fn read_spans_empty(s: ReadSpanSet) -> bool {
+    s.head == NO_LINK
+}
+
+priv fn read_spans_len(s: ReadSpanSet) -> u64 {
+    s.nodes.len() - s.free.len()
+}
+
+priv fn read_spans_vec(s: ReadSpanSet) -> Vec<branches.ReadSpan> {
+    let out: Vec<branches.ReadSpan> = Vec.with_capacity(read_spans_len(s))
+    let cur = s.head
+    while cur != NO_LINK {
+        out.push(s.nodes[cur].span.clone())
+        cur = s.nodes[cur].next
+    }
+    move out
+}
+
+priv fn into_read_spans(mut s: ReadSpanSet) -> Vec<branches.ReadSpan> {
+    let out: Vec<branches.ReadSpan> = Vec.with_capacity(read_spans_len(s))
+    let cur = s.head
+    while cur != NO_LINK {
+        let next = s.nodes[cur].next
+        out.push(std.mem.replace(mut s.nodes[cur].span, .{ lower: [], upper: .None }))
+        cur = next
+    }
+    s = .{}
+    move out
+}
+
 priv fn covers(span: branches.ReadSpan, key: Vec<u8>) -> bool {
     if span.upper is .Some(end) && key >= end { return false }
     span.lower <= key
@@ -74,34 +118,75 @@ priv fn reads_span(reads: [branches.ReadSpan], key: Vec<u8>) -> bool {
     at > 0 && covers(reads[at - 1], key)
 }
 
+priv fn reads_span_set(s: ReadSpanSet, key: Vec<u8>) -> bool {
+    if s.head == NO_LINK { return false }
+    let at = seek_link(s.tree, key)
+    if at != NO_LINK && s.nodes[at].span.lower == key {
+        return covers(s.nodes[at].span, key)
+    }
+    let prev = if at == NO_LINK { s.tail } else { s.nodes[at].prev }
+    prev != NO_LINK && covers(s.nodes[prev].span, key)
+}
+
 priv fn reads_key(points: Set<Vec<u8>>, reads: [branches.ReadSpan], key: Vec<u8>) -> bool {
     points.contains(key) || reads_span(reads, key)
 }
 
-// Merge touching half-open intervals even when the scan returned no rows.
-// A missing upper bound dominates every finite endpoint.
-priv fn record_span(mut reads: Vec<branches.ReadSpan>, move span: branches.ReadSpan) {
+priv fn reads_key_active(points: Set<Vec<u8>>, reads: ReadSpanSet, key: Vec<u8>) -> bool {
+    points.contains(key) || reads_span_set(reads, key)
+}
+
+priv fn unlink_span_node(mut s: ReadSpanSet, slot: u64) {
+    let prev = s.nodes[slot].prev
+    let next = s.nodes[slot].next
+    if prev == NO_LINK { s.head = next } else { s.nodes[prev].next = next }
+    if next == NO_LINK { s.tail = prev } else { s.nodes[next].prev = prev }
+    s.nodes[slot].prev = NO_LINK
+    s.nodes[slot].next = NO_LINK
+}
+
+// Merge touching half-open intervals in O(log N) amortized time across
+// ascending, descending, and arbitrary scan orders.
+priv fn record_span(mut s: ReadSpanSet, move span: branches.ReadSpan) {
     if span.upper is .Some(end) && span.lower >= end { return }
-    let first = reads.view_of().partition_point { r => r.upper is .Some(end) && end < span.lower }
-    let after = first
-    while after < reads.len() {
-        if span.upper is .Some(end) && end < reads[after].lower { break }
-        if reads[after].lower < span.lower { span.lower = reads[after].lower.clone() }
-        if span.upper is .Some(end) && (reads[after].upper.is_none() || (reads[after].upper is .Some(hi) && end < hi)) {
-            span.upper = reads[after].upper.clone()
+    let at = seek_link(s.tree, span.lower)
+    let prev = if at == NO_LINK { s.tail } else { s.nodes[at].prev }
+    let touches_prev = prev != NO_LINK && (s.nodes[prev].span.upper.is_none() ||
+        (s.nodes[prev].span.upper is .Some(end) && end >= span.lower))
+    if touches_prev {
+        if s.nodes[prev].span.upper.is_none() { return }
+        if span.upper is .Some(hi) && s.nodes[prev].span.upper is .Some(p_hi) && hi <= p_hi { return }
+    }
+    let cur = if touches_prev { prev } else { at }
+    while cur != NO_LINK {
+        if span.upper is .Some(end) && end < s.nodes[cur].span.lower { break }
+        if s.nodes[cur].span.lower < span.lower {
+            span.lower = s.nodes[cur].span.lower.clone()
         }
-        after += 1
+        if span.upper is .Some(end) && (s.nodes[cur].span.upper.is_none() ||
+            (s.nodes[cur].span.upper is .Some(hi) && end < hi)) {
+            span.upper = s.nodes[cur].span.upper.clone()
+        }
+        let next = s.nodes[cur].next
+        let _ = s.tree.remove(s.nodes[cur].span.lower)
+        unlink_span_node(mut s, cur)
+        s.nodes[cur].span = .{ lower: [], upper: .None }
+        s.free.push(cur)
+        cur = next
     }
-    if first == after {
-        let inserted = try reads.insert(first, move span)
-        assert inserted.is_ok()
-        return
+    let ins_prev = if cur == NO_LINK { s.tail } else { s.nodes[cur].prev }
+    let lower_key = span.lower.clone()
+    let slot = if (try s.free.pop()) is .Ok(reused) {
+        s.nodes[reused] = .{ span: move span, prev: ins_prev, next: cur }
+        reused
+    } else {
+        let fresh = s.nodes.len()
+        s.nodes.push(.{ span: move span, prev: ins_prev, next: cur })
+        fresh
     }
-    reads[first] = move span
-    if after == first + 1 { return }
-    let removed = after - first - 1
-    for j in after..reads.len() { reads.swap(j - removed, j) }
-    reads.truncate(reads.len() - removed)
+    if ins_prev == NO_LINK { s.head = slot } else { s.nodes[ins_prev].next = slot }
+    if cur == NO_LINK { s.tail = slot } else { s.nodes[cur].prev = slot }
+    s.tree.insert(move lower_key, slot)
 }
 
 // If another publication replaced the version R saw before P took
@@ -128,7 +213,7 @@ priv fn incoming(e: Engine, pivot: Transaction, key: Vec<u8>) -> bool {
     for tx in e.active {
         if tx.id == pivot.id || !serial_peer(tx, pivot.branch) || tx.ssi.doomed { continue }
         if tx.read_only && tx.ssi.cut < out { continue }
-        if reads_key(tx.points, tx.reads, key) && same_version(e, pivot.branch, key, tx.ssi.cut, pivot.ssi.cut) { return true }
+        if reads_key_active(tx.points, tx.reads, key) && same_version(e, pivot.branch, key, tx.ssi.cut, pivot.ssi.cut) { return true }
     }
     false
 }
@@ -308,8 +393,21 @@ priv fn serial_witness(mut e: Engine, i: u64, changes: [types.Change]) -> Option
     let keys: Set<Vec<u8>> = Set.new()
     for change in changes { let _ = keys.insert(change.key.clone()) }
     let points = std.mem.replace(mut e.active[i].points, Set.new())
-    let reads = std.mem.replace(mut e.active[i].reads, [])
+    let reads = into_read_spans(mut e.active[i].reads)
     .Some(.{ id: e.active[i].id, branch, cut, version: cut, first_out: e.active[i].ssi.first_out, points, reads, writes: keys })
+}
+
+priv fn serial_witness_version(mut e: Engine, i: u64, commit_version: Option<u64>) -> Option<SerializableCommit> {
+    let branch = e.active[i].branch
+    if !serial_peer(e.active[i], branch) { return .None }
+    let .Some(history) = e.serial.get_view(branch) else { return .None }
+    let cut = e.active[i].ssi.cut
+    if history.cuts.len() < 2 { return .None }
+    let keys: Set<Vec<u8>> = if commit_version is .Some(v) { e.db.version_write_keys(v) } else { Set.new() }
+    if keys.is_empty() && history.cuts.first_cloned() is .Some((oldest, _)) && oldest >= cut { return .None }
+    let points = std.mem.replace(mut e.active[i].points, Set.new())
+    let reads = into_read_spans(mut e.active[i].reads)
+    .Some(.{ id: e.active[i].id, branch, cut, version: cut, first_out: e.active[i].ssi.first_out, points, reads, writes: move keys })
 }
 
 priv fn remember_commit(mut e: Engine, move witness: Option<SerializableCommit>, version: u64 = 0) {
@@ -329,7 +427,7 @@ priv fn remember_commit(mut e: Engine, move witness: Option<SerializableCommit>,
         for i in 0..e.active.len() {
             if !serial_peer(e.active[i], branch) || e.active[i].read_only { continue }
             for key in peer.writes.items_view() {
-                if reads_key(e.active[i].points, e.active[i].reads, key) {
+                if reads_key_active(e.active[i].points, e.active[i].reads, key) {
                     readers.push(i)
                     break
                 }

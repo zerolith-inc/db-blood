@@ -338,7 +338,7 @@ priv fn execute_frame(mut c: Client, mut e: transactions.Engine) -> Option<execu
 priv fn dispatch(mut c: Client, mut e: transactions.Engine, in_batch: bool = false)
     needs { std.sys.Clock, std.sys.Fs, commit.Events, parser.PgQuery, executor.Pglz }
     fails { pgwire.Error, transactions.Error, branches.Error, commit.Error, std.sys.IoError } {
-    c.session.set_defer_commit(in_batch && !e.majority_log() && c.meter.is_none())
+    c.session.set_defer_commit(in_batch && c.meter.is_none())
     defer c.session.set_defer_commit(false)
     let maybe_reply = execute_frame(mut c, mut e)?
     if c.session.has_deferred_commit() {
@@ -393,6 +393,22 @@ priv fn flush_deferred_commits(mut clients: Vec<Client>, pending: [PendingClient
     let ids: Vec<u64> = Vec.with_capacity(pending.len())
     for entry in pending { ids.push(entry.tx_id) }
     let outcomes = try { e.finish_queued_commits(commit_now, ids)? } catch {
+        commit.Error.Unknown if e.majority_log() => {
+            for entry in pending {
+                let j = entry.slot
+                clients[j].session.abandon_deferred_commit()
+                end_session(mut clients[j], mut e, "08007", "transaction outcome unknown")?
+            }
+            return
+        },
+        commit.Error.Unavailable if e.majority_log() => {
+            for entry in pending {
+                let j = entry.slot
+                clients[j].session.abandon_deferred_commit()
+                end_session(mut clients[j], mut e, "57P03", "WAL majority unavailable")?
+            }
+            return
+        },
         _ => fail branches.Error.Unavailable,
     }
     for m in 0..pending.len() {
@@ -417,6 +433,10 @@ priv fn flush_deferred_commits(mut clients: Vec<Client>, pending: [PendingClient
             .Err(.Branch(.Invalid)) => {
                 clients[j].session.abandon_deferred_commit()
                 reject_target(mut clients[j], mut e)?
+            },
+            .Err(.Branch(.Unavailable)) if e.majority_log() => {
+                clients[j].session.abandon_deferred_commit()
+                end_session(mut clients[j], mut e, "57P03", "WAL majority unavailable")?
             },
             .Err(_) => fail branches.Error.Unavailable,
         }
@@ -684,7 +704,7 @@ priv fn Schedule.refresh(mut schedule: Schedule, mut e: transactions.Engine, now
         if schedule.deadline is .None { return }
         if schedule.deadline is .Some(at) && !e.reached(at, now) { return }
     }
-    let roots = e.roots(now, false)?
+    let roots = e.cached_roots(now)?
     schedule.live.clear()
     schedule.deadline = .None
     for root in roots {
@@ -1069,9 +1089,9 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
                 let done = !(clients[i].query is .Waiting) && clients[i].output.len() == 0
                 refresh_meter(mut clients[i], mut engine, done)?
                 if prepare(mut clients[i], turn) {
-                    if service_frame(mut clients[i], mut engine, !replicated)? {
+                    if service_frame(mut clients[i], mut engine, true)? {
                         prepared = true
-                        if !replicated && clients[i].session.deferred_commit_item() is .Some((at_now, tx_id)) {
+                        if clients[i].session.deferred_commit_item() is .Some((at_now, tx_id)) {
                             if sync_commits.is_empty() { sync_now = at_now }
                             else if at_now > sync_now { sync_now = at_now }
                             sync_commits.push(.{ slot: i, tx_id })
@@ -1090,13 +1110,13 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
                     c.queued == 0 && c.meter.is_none() && c.input.len() == 0 && !c.sending() {
                     deactivate(mut active, mut clients, index)?
                 } else { index += 1 }
-                if !replicated && sync_commits.len() >= 32 {
+                if sync_commits.len() >= 32 {
                     flush_deferred_commits(mut clients, sync_commits, sync_now, mut engine)?
                     for entry in sync_commits { update_watch(mut clients[entry.slot], mut poll, true)? }
                     sync_commits.clear()
                 }
             }
-            if !replicated && !sync_commits.is_empty() {
+            if !sync_commits.is_empty() {
                 flush_deferred_commits(mut clients, sync_commits, sync_now, mut engine)?
                 for entry in sync_commits { update_watch(mut clients[entry.slot], mut poll, true)? }
             }
@@ -1131,7 +1151,7 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
                 clients[j].queued = 0
                 batched.push(j)
                 let tag: Option<u8> = if clients[j].query is .Idle { clients[j].cycle.buffered(clients[j].input.view_of()) } else { .None }
-                let granted = service_frame(mut clients[j], mut engine, !replicated)?
+                let granted = service_frame(mut clients[j], mut engine, true)?
                 // The socket is already paused. Before a new cancellation
                 // target, probe admission without rearming the SQL socket.
                 // Yield to the regular intake on any new event or pressure.
@@ -1174,7 +1194,7 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
                         if other { intake_ready = true; break }
                     }
                     clients[j].query = .Idle
-                    if !service_frame(mut clients[j], mut engine, !replicated)? { break }
+                    if !service_frame(mut clients[j], mut engine, true)? { break }
                     steps += 1
                 }
                 let joined = clients[j].session.deferred_commit_item()
@@ -1188,7 +1208,7 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
                     served_expired = current_expired
                     if branch is .Some(id) { last = id }
                 }
-                if replicated || !granted || !joined.is_some() || !(clients[j].query is .Complete) || deferred || slot.is_some() ||
+                if !granted || !joined.is_some() || !(clients[j].query is .Complete) || deferred || slot.is_some() ||
                     intake_ready || clients[j].meter.is_some() || clients[j].input.len() != 0 ||
                     pending_commits.is_empty() || pending_commits.len() >= 32 || batched.len() >= 32 ||
                     wall_seconds() != batch_now {
@@ -1229,7 +1249,7 @@ priv fn serve_sql(mut engine: transactions.Engine, replicated: bool, network: Ne
                 current_expired = next_expired
                 current = .Some((k, next_branch))
             }
-            if !replicated { flush_deferred_commits(mut clients, pending_commits, batch_now, mut engine)? }
+            flush_deferred_commits(mut clients, pending_commits, batch_now, mut engine)?
             for idx in batched { update_watch(mut clients[idx], mut poll, true)? }
         }
         service_operator(mut admin, mut poll, mut engine)?

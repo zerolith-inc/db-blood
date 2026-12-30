@@ -88,7 +88,7 @@ test "wave5 long snapshot keeps point and unbounded empty range witnesses" {
         }
         assert e.scan(reader, [100], .None)?.is_empty()
         assert e.scan(reader, [0], .None)?.is_empty()
-        assert e.active[index(e, reader)?].reads.len() == 1
+        assert read_spans_len(e.active[index(e, reader)?].reads) == 1
         assert try { put(mut e, reader, 254, 42)?; false } catch { Error.Serialization => true, _ => ? }
         assert e.serialization_dependency(reader)
         assert e.commit_tx(reader, 1)? == .RolledBack
@@ -465,5 +465,81 @@ test "wave5 batched read set delta validation ssi range tree and incremental cou
         for res in settled { assert res is .Ok(.Published(_)) }
         assert e.db.latest(0, [98])? == .Some(counter_bytes(128))
         assert e.counter_prefix[0].is_empty()
+    }
+}
+
+@tag("native")
+test "wave5 descending disjoint range scans coalesce and detect rw conflicts in O(N log N)" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+
+        let reader = e.begin(0, .Serializable, false)?
+        e.start(reader, 1)?
+        let total = 240u64
+        let step = total
+        while step > 0 {
+            step -= 1
+            let lo = (step * 2).to_u16()
+            let hi = lo + 1
+            assert e.scan(reader, [(lo >> 8).to_u8(), (lo & 255).to_u8()],
+                .Some([(hi >> 8).to_u8(), (hi & 255).to_u8()]))?.is_empty()
+        }
+        let spans = read_spans_vec(e.active[index(e, reader)?].reads)
+        assert spans.len() == total
+        for k in 0..total {
+            let lo = (k * 2).to_u16()
+            let hi = lo + 1
+            assert spans[k].lower == [(lo >> 8).to_u8(), (lo & 255).to_u8()]
+            assert spans[k].upper == .Some([(hi >> 8).to_u8(), (hi & 255).to_u8()])
+        }
+
+        // Bridge the gaps in descending order so all 240 spans coalesce down to 1 interval [0..480).
+        let bridge = total
+        while bridge > 0 {
+            bridge -= 1
+            let lo = (bridge * 2 + 1).to_u16()
+            let hi = lo + 1
+            assert e.scan(reader, [(lo >> 8).to_u8(), (lo & 255).to_u8()],
+                .Some([(hi >> 8).to_u8(), (hi & 255).to_u8()]))?.is_empty()
+        }
+        assert read_spans_len(e.active[index(e, reader)?].reads) == 1
+        let merged = read_spans_vec(e.active[index(e, reader)?].reads)
+        assert merged[0].lower == [0, 0] && merged[0].upper == .Some([1, 224])
+        put_key(mut e, reader, [9, 9], 1)?
+        e.end_statement(reader)?
+
+        // Concurrent serializable writer touching an interior key triggers rw-antidependency conflict.
+        let writer = e.begin(0, .Serializable, false)?
+        e.start(writer, 1)?
+        assert e.get(writer, [9, 9])?.is_none()
+        put_key(mut e, writer, [0, 173], 42)?
+        e.end_statement(writer)?
+        assert e.commit_tx(writer, 1)? is .Published(_)
+        assert try { let _ = e.commit_tx(reader, 1)?; false }
+            catch { Error.Serialization => true, _ => ? }
+
+        // Zero-clone group-commit fallback: if one batch entry targets an expired branch (.Invalid),
+        // moved EditLog payloads are restored and surviving peers commit via single-commit fallback.
+        let fork_id = e.request(10, branches.Actor { principal: "admin" }, "f_exp",
+            .Fork { branch: 0, at: .Head, name: "exp", ttl: .Some(5) })?.version
+        let good = e.begin_at(0, .ReadCommitted, false, 12)?
+        e.start_at(good, 12)?
+        let large = Vec.filled(4096, 0x5au8)
+        assert e.lock(good, [42, 1], .Wait)? is .Locked(_)
+        e.stage(good, .{ key: [42, 1], value: .Some(large.clone()) })?
+        e.end_statement(good)?
+        let expiring = e.begin_at(fork_id, .ReadCommitted, false, 12)?
+        e.start_at(expiring, 12)?
+        assert e.lock(expiring, [42, 2], .Wait)? is .Locked(_)
+        e.stage(expiring, .{ key: [42, 2], value: .Some([7]) })?
+        e.end_statement(expiring)?
+        e.enqueue_commit(good, 12)?
+        e.enqueue_commit(expiring, 12)?
+        let fallback_res = e.finish_queued_commits(20, [good, expiring])?
+        assert fallback_res[0] is .Ok(.Published(_))
+        assert fallback_res[1] == .Err(.Branch(.Invalid))
+        assert e.db.latest(0, [42, 1])? == .Some(large)
     }
 }

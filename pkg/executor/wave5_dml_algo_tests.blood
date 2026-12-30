@@ -253,3 +253,100 @@ test "wave5 direct logical byte counts match v2 frames for moved composite keys 
     assert logical_size(table,.Update,old,old)? == logical_record(id,table,1,.Update,old,old)?.len()
     assert logical_size(table,.Delete,changed,[])? == logical_record(id,table,1,.Delete,changed,[])?.len()
 }
+
+@tag("native")
+test "wave5 streaming NO SCROLL cursors with WHERE, O(1) cast index, and per-revision auth cache" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, commit.Silent, parser.PgQuery, Pglz } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_engine("data", .Create)?
+        defer transactions.Engine.close(move e)
+        let s = Session.new(0)
+
+        // 1. Streaming NO SCROLL cursor with WHERE predicate and high > 100,000 streams on demand.
+        let _ = s.query_live(mut e, """
+            CREATE TABLE cur_stream(k int PRIMARY KEY, v text);
+            INSERT INTO cur_stream SELECT n, 'item-' || n::text FROM generate_series(1, 500) g(n)
+            """)?
+        // Bump table row counter above 100,000 to prove forward_cursor streams without falling back.
+        let bump_tx = e.begin(0, .ReadCommitted, false)?
+        e.start(bump_tx, 0)?
+        let oid = object_id(mut e, bump_tx, "cur_stream")?
+        let high_bytes: Vec<u8> = []
+        high_bytes.push_u64_be(150000)
+        put(mut e, bump_tx, catalog.counter(oid), .Some(high_bytes))?
+        e.end_statement(bump_tx)?
+        let _ = e.commit_tx(bump_tx, 0)?
+
+        e.trace_scans()
+        assert s.query_live(mut e, "BEGIN; DECLARE c_where NO SCROLL CURSOR FOR SELECT v FROM cur_stream WHERE v <> 'item-1' AND k >= 2")?.results ==
+            [.Command("BEGIN"), .Command("DECLARE CURSOR")]
+        // Zero heap scans at DECLARE for a filtered NO SCROLL cursor!
+        assert e.take_scans().is_empty()
+        let f1 = s.query_live(mut e, "FETCH 2 FROM c_where")?
+        assert f1.results == [.Rows {
+            tag: "FETCH 2",
+            fields: [.{ name: "v", oid: 25 }],
+            rows: [[.Some("item-2")], [.Some("item-3")]],
+            path: .Heap,
+        }]
+        // Only the initial chunk was scanned, not 150,000 locators.
+        assert e.take_scans().len() <= 2
+        let _ = s.query_live(mut e, "CLOSE c_where; COMMIT")?
+
+        // Deferred evaluation error in streaming WHERE only fails when FETCH reaches the offending row.
+        let _ = s.query_live(mut e, """
+            BEGIN;
+            DECLARE c_err NO SCROLL CURSOR FOR SELECT k FROM cur_stream WHERE 1 / (2 - k) = 1;
+            SAVEPOINT sp
+            """)?
+        let ok_first = s.query_live(mut e, "FETCH 1 FROM c_err")?
+        assert ok_first.results == [.Rows {
+            tag: "FETCH 1",
+            fields: [.{ name: "k", oid: 23 }],
+            rows: [[.Some("1")]],
+            path: .Heap,
+        }]
+        assert failures(s.query_live(mut e, "FETCH 1 FROM c_err")?) == ["22012"]
+        let _ = s.query_live(mut e, "ROLLBACK TO sp")?
+        assert failures(s.query_live(mut e, "FETCH 1 FROM c_err")?) == ["55000"]
+        let _ = s.query_live(mut e, "ROLLBACK")?
+
+        // 2. O(1) explicit parameter cast index across many explicitly cast parameters.
+        let _ = s.query_live(mut e, "CREATE TABLE cast_target(id int PRIMARY KEY, a int, b varchar(16), c int, d varchar(16))")?
+        let _ = s.parse_live(mut e, r"INSERT INTO cast_target VALUES ($1::int4, $2::int4, $3::varchar, $4::int4, $5::varchar)", [], "many_casts")?
+        let inputs: Vec<pgcodec.Input> = [
+            .{ format: 0, bytes: .Some(std.bytes.of_str("7")) },
+            .{ format: 0, bytes: .Some(std.bytes.of_str("11")) },
+            .{ format: 0, bytes: .Some(std.bytes.of_str("hello")) },
+            .{ format: 0, bytes: .Some(std.bytes.of_str("13")) },
+            .{ format: 0, bytes: .Some(std.bytes.of_str("world")) },
+        ]
+        let _ = s.resolve_live(mut e, .Some(0), .{ count: 5, values: inputs }, "many_casts", "p_casts")?
+        let exec_cast = s.execute_live(mut e, 0, "p_casts")?
+        assert exec_cast.results == [.Command("INSERT 0 1")]
+        let _ = s.sync_live(mut e)?
+
+        // 3. Per-revision authorization cache across multi-table join and live REVOKE invalidation.
+        let _ = s.query_live(mut e, """
+            CREATE ROLE parent_r;
+            CREATE ROLE child_r;
+            GRANT parent_r TO child_r;
+            CREATE TABLE a1(id int PRIMARY KEY);
+            CREATE TABLE a2(id int PRIMARY KEY);
+            CREATE TABLE a3(id int PRIMARY KEY);
+            INSERT INTO a1 VALUES (1);
+            INSERT INTO a2 VALUES (1);
+            INSERT INTO a3 VALUES (1);
+            GRANT SELECT ON a1 TO parent_r;
+            GRANT SELECT ON a2 TO parent_r;
+            GRANT SELECT ON a3 TO parent_r;
+            SET ROLE child_r
+            """)?
+        let j_ok = s.query_live(mut e, "SELECT a1.id FROM a1 JOIN a2 ON a1.id = a2.id JOIN a3 ON a2.id = a3.id")?
+        assert j_ok.results[0] is .Rows { rows: jr, .. } && jr == [[.Some("1")]]
+        assert s.decoded.auth.len() == 1 && s.decoded.auth[0].usage_roles.contains("child_r")
+        let _ = s.query_live(mut e, "RESET ROLE; REVOKE SELECT ON a3 FROM parent_r; SET ROLE child_r")?
+        assert failures(s.query_live(mut e, "SELECT a1.id FROM a1 JOIN a2 ON a1.id = a2.id JOIN a3 ON a2.id = a3.id")?) == ["42501"]
+        let _ = s.query_live(mut e, "RESET ROLE")?
+    }
+}
