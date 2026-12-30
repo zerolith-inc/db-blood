@@ -35,7 +35,7 @@ priv struct SerialHistory {
     cuts: std.BTreeSet<(u64, u64)> = std.BTreeSet.new(),
     expiry: std.BTreeSet<(u64, u64)> = std.BTreeSet.new(),
     peers: Map<u64, SerializableCommit> = Map.new(),
-    writers: Map<Vec<u8>, KeyWriters> = Map.new(),
+    writers: std.BTreeMap<Vec<u8>, KeyWriters> = std.BTreeMap.new(),
 }
 
 @derive(Copy)
@@ -199,9 +199,15 @@ priv fn writes_key(e: Engine, tx: Transaction, key: Vec<u8>, cut: u64) -> bool {
 }
 
 priv fn writes_span(e: Engine, tx: Transaction, span: branches.ReadSpan, cut: u64) -> bool {
-    for change in tx.edits.entries {
-        if covers(span, change.key) && same_version(e, tx.branch, change.key, cut, tx.ssi.cut) { return true }
+    let hi: std.Bound<Vec<u8>> = match span.upper {
+        .Some(end) => .Excluded(end.clone()),
+        .None => .Unbounded,
     }
+    let hit = false
+    tx.edits.places.for_each_range(.Included(span.lower.clone()), hi) { key, _ =>
+        if !hit && same_version(e, tx.branch, key, cut, tx.ssi.cut) { hit = true }
+    }
+    if hit { return true }
     for r in tx.ranges {
         if !(r.kind is .Shared) && covers(span, r.key) && same_version(e, tx.branch, r.key, cut, tx.ssi.cut) { return true }
     }
@@ -249,19 +255,31 @@ priv fn serial_read(mut e: Engine, i: u64, move span: branches.ReadSpan) fails {
     let cut = e.active[i].ssi.cut
     let read_only = e.active[i].read_only
     let first = 0u64
+    let doomed_by_pivot = false
     if e.serial.get_view(branch) is .Some(history) {
-        for peer in history.peers.values_view() {
-            if peer.version <= cut { continue }
-            for key in peer.writes.items_view() {
-                if !covers(span, key) { continue }
+        let hi: std.Bound<Vec<u8>> = match span.upper {
+            .Some(end) => .Excluded(end.clone()),
+            .None => .Unbounded,
+        }
+        history.writers.for_each_range(.Included(span.lower.clone()), hi) { _, writers =>
+            if doomed_by_pivot { return }
+            let live = writers.entries.view_of()[writers.begin..]
+            let at = live.partition_point { w => w.version <= cut }
+            for peer in live[at..] {
                 if peer.first_out != 0 && (!read_only || peer.first_out <= cut) {
-                    if !same_version(e, branch, key, cut, peer.cut) { continue }
-                    return reject_dependency(mut e, i, 2)?
+                    let same = if cut >= peer.cut { true } else {
+                        at == live.len() || live[at].version > peer.cut
+                    }
+                    if !same { continue }
+                    doomed_by_pivot = true
+                    return
                 }
                 if first == 0 || peer.version < first { first = peer.version }
-                break
             }
         }
+    }
+    if doomed_by_pivot {
+        return reject_dependency(mut e, i, 2)?
     }
     if first != 0 && !read_only && !e.active[i].ssi.doomed {
         mark_out(mut e, i, first)

@@ -182,13 +182,38 @@ priv fn prepare_batch_write(w: BatchWrite) -> Edit fails { Error } {
     }
 }
 
-priv fn validate_batch_charge(c: Catalog, mut totals: Map<str, (u64, u64)>, charge: WorkCharge) fails { Error } {
+priv fn peek_batch_charge(c: Catalog, totals: Map<str, (u64, u64)>, charge: WorkCharge) -> (u64, u64) fails { Error } {
     if !valid_charge(charge) { fail Error.Invalid }
     let (rows, bytes) = totals.get_cloned_str(charge.principal) ?? (if account_index(c, charge.principal) is .Some(i) {
         (c.spent[i].rows, c.spent[i].write_bytes)
     } else { (0u64, 0u64) })
     if charge.rows > std.u64.MAX - rows || charge.write_bytes > std.u64.MAX - bytes { fail Error.Invalid }
-    totals.insert(charge.principal.clone(), (rows + charge.rows, bytes + charge.write_bytes))
+    (rows + charge.rows, bytes + charge.write_bytes)
+}
+
+priv fn validate_batch_charge(c: Catalog, mut totals: Map<str, (u64, u64)>, charge: WorkCharge) fails { Error } {
+    let next = peek_batch_charge(c, totals, charge)?
+    totals.insert(charge.principal.clone(), next)
+}
+
+pub struct BatchPrefix {
+    priv writes: Vec<BatchWrite> = [],
+    priv spent: Map<str, (u64, u64)> = Map.new(),
+    priv bytes: u64 = 0,
+    priv min_expiry: u64 = std.u64.MAX,
+    priv catalog_version: u64 = std.u64.MAX,
+}
+
+pub fn BatchPrefix.new() -> BatchPrefix { BatchPrefix {} }
+
+pub fn BatchPrefix.is_empty(p: BatchPrefix) -> bool { p.writes.is_empty() }
+
+pub fn BatchPrefix.clear(mut p: BatchPrefix) {
+    p.writes.clear()
+    p.spent = Map.new()
+    p.bytes = 0
+    p.min_expiry = std.u64.MAX
+    p.catalog_version = std.u64.MAX
 }
 
 pub fn Database.observed_time(db: Database) -> u64 { db.observed }
@@ -266,6 +291,71 @@ pub fn Database.can_write_batch(mut db: Database, now: u64, writes: [BatchWrite]
     // can_append adds one frame header. Include all other headers in the
     // length, so both paths check the same IO_MAX and disk reservation.
     admit_append(db.journal, bytes - commit.ENTRY_OVERHEAD, deadline_wal(db.deadlines))
+}
+
+priv fn refresh_batch_prefix(c: Catalog, now: u64, mut prefix: BatchPrefix) fails { Error } {
+    let spent: Map<str, (u64, u64)> = Map.new()
+    let min_expiry = std.u64.MAX
+    for write in prefix.writes {
+        let root = live_root(c, write.branch)?
+        if expired(c.live[root], now) { fail Error.Invalid }
+        if c.live[root].expires_at is .Some(exp) && exp < min_expiry { min_expiry = exp }
+        if write.charge is .Some(charge) { validate_batch_charge(c, mut spent, charge)? }
+    }
+    prefix.spent = move spent
+    prefix.min_expiry = min_expiry
+    prefix.catalog_version = c.version
+}
+
+pub fn Database.push_batch_prefix(db: Database, mut prefix: BatchPrefix, move tail: BatchWrite) fails { Error } {
+    if prefix.writes.is_empty() {
+        prefix.spent = Map.new()
+        prefix.bytes = 0
+        prefix.min_expiry = std.u64.MAX
+        prefix.catalog_version = db.catalog.version
+    }
+    let tail_bytes = batch_length(tail)? + commit.ENTRY_OVERHEAD
+    prefix.bytes = prefix.bytes.saturating_add(tail_bytes)
+    if prefix.catalog_version == db.catalog.version {
+        match try live_root(db.catalog, tail.branch) {
+            .Ok(root) => {
+                if db.catalog.live[root].expires_at is .Some(exp) && exp < prefix.min_expiry {
+                    prefix.min_expiry = exp
+                }
+                if tail.charge is .Some(charge) && (try validate_batch_charge(db.catalog, mut prefix.spent, charge)).is_err() {
+                    prefix.catalog_version = std.u64.MAX
+                }
+            },
+            .Err(_) => { prefix.catalog_version = std.u64.MAX },
+        }
+    }
+    prefix.writes.push(move tail)
+}
+
+// Validate a tentative tail write against an accumulated prefix in O(|tail|)
+// whenever the catalog cut and prefix TTLs are unchanged. If an earlier queued
+// branch expired at now, validate the tentative tail on its own.
+pub fn Database.can_write_after_prefix(mut db: Database, now: u64, mut prefix: BatchPrefix, move tail: BatchWrite) -> bool
+    needs { std.sys.Fs, commit.Events } fails { Error } {
+    if prefix.writes.is_empty() { return db.can_write_batch(now, [move tail])? }
+    if !(db.journal is .Local(_)) && !(db.journal is .Remote(_, _, _)) { fail Error.Invalid }
+    start_publication(mut db, now)?
+    if prefix.catalog_version != db.catalog.version || now >= prefix.min_expiry {
+        if (try refresh_batch_prefix(db.catalog, now, mut prefix)) is .Err(err) {
+            if err is .Invalid { return db.can_write_batch(now, [move tail])? }
+            fail err
+        }
+    }
+    let total_count = prefix.writes.len() + 1
+    if total_count > std.u64.MAX - db.catalog.version { fail Error.Invalid }
+    let root = live_root(db.catalog, tail.branch)?
+    if expired(db.catalog.live[root], now) { fail Error.Invalid }
+    if tail.charge is .Some(charge) {
+        let _ = peek_batch_charge(db.catalog, prefix.spent, charge)?
+    }
+    let tail_bytes = batch_length(tail)? + commit.ENTRY_OVERHEAD
+    let total_bytes = prefix.bytes.saturating_add(tail_bytes)
+    admit_append(db.journal, total_bytes - commit.ENTRY_OVERHEAD, deadline_wal(db.deadlines))
 }
 
 // Validate and durably sync all frames before advancing the in-memory catalog.
@@ -623,6 +713,14 @@ pub fn Database.changed_except(mut db: Database, access: Access, reader: u64, lo
 pub fn Database.changed_admitted(db: Database, access: Access, reader: u64, lower: Vec<u8>, upper: Option<Vec<u8>>,
     excluded: std.BTreeSet<u64>) -> bool fails { Error } {
     changed_since(db, db.admitted_cut(access)?, reader, lower, upper, excluded)?
+}
+
+pub fn Database.reads_changed_admitted(db: Database, access: Access, reader: u64, points: Set<Vec<u8>>,
+    spans: [ReadSpan], excluded: std.BTreeSet<u64>) -> bool fails { Error } {
+    let head = db.admitted_cut(access)?
+    let base = db.cut(reader)?
+    let result = delta_reads_changed(db.catalog, head, base, points, spans, excluded)
+    match result { .Complete => false, .Unrelated => fail .Invalid, .Stopped => true }
 }
 
 priv fn changed_since(db: Database, head: u64, reader: u64, lower: Vec<u8>, upper: Option<Vec<u8>>,

@@ -94,14 +94,168 @@ priv fn latest_common(c: Catalog, joins: Vec<Merge>, a: Map<u64, u64>, b: Map<u6
 priv struct SharedCut { at: Position, foreign: bool }
 
 // A cut can be a latest common view only at an endpoint, a fork source,
-// or an approval source. Sweep those positions newest first. Each selected
-// view sends its label to the newest cut it knows on every branch. Older
-// cuts inherit the labels, retaining only the oldest per originating branch.
-priv struct Label { at: Position, facts: Map<u64, u64> }
+// or an approval source. Sweep those positions newest first. Euler intervals
+// over the fork forest answer pure-fork ancestry in O(log deg) without
+// per-label ancestor maps, while 1-hop propagation prunes dominated labels.
+@derive(Copy)
+priv struct ForkChild { tin: u64, tout: u64, cut: u64 }
 
-priv fn covers_label(labels: Vec<Label>, i: u64, j: u64) -> bool {
-    let at = labels[j].at
-    if labels[i].facts.get_cloned(at.branch) is .Some(cut) { return cut >= at.cut }
+priv struct ForkNode {
+    id: u64,
+    birth: Option<Position> = .None,
+    min_cut: u64 = std.u64.MAX,
+    tin: u64 = 0,
+    tout: u64 = 0,
+    raw_children: Vec<u64> = [],
+    children: Vec<ForkChild> = [],
+    joins: Vec<u64> = [],
+}
+
+priv struct ForkGraph {
+    slots: Map<u64, u64> = Map.new(),
+    nodes: Vec<ForkNode> = [],
+    join_targets: Vec<u64> = [],
+    join_sources: Vec<u64> = [],
+    join_reach: Vec<Vec<u64>> = [],
+}
+
+priv fn ensure_fork_branch(c: Catalog, mut graph: ForkGraph, branch: u64) -> u64 {
+    if graph.slots.lookup(branch) is .Some(existing) { return existing }
+    let chain: Vec<(u64, Option<Position>)> = []
+    let cur = branch
+    while !graph.slots.contains(cur) {
+        let parent = birth(c, cur)
+        chain.push((cur, parent))
+        let .Some(pos) = parent else { break }
+        if pos.branch == cur { break }
+        cur = pos.branch
+    }
+    let idx = 0u64
+    while (try chain.pop()) is .Ok((id, parent)) {
+        if graph.slots.lookup(id) is .Some(existing) { idx = existing; continue }
+        idx = graph.nodes.len()
+        let min_cut = if id == 0 { 0u64 } else if parent.is_some() { id } else { std.u64.MAX }
+        graph.slots.insert(id, idx)
+        graph.nodes.push(.{ id, birth: parent, min_cut })
+        if parent is .Some(pos) && graph.slots.lookup(pos.branch) is .Some(p_idx) && p_idx != idx {
+            graph.nodes[p_idx].raw_children.push(idx)
+            if pos.cut < graph.nodes[p_idx].min_cut { graph.nodes[p_idx].min_cut = pos.cut }
+        }
+    }
+    idx
+}
+
+priv fn fork_reaches(graph: ForkGraph, u_idx: u64, u_cut: u64, v_idx: u64, v_cut: u64) -> bool {
+    if u_idx == v_idx { return u_cut >= v_cut }
+    let anc = graph.nodes[v_idx]
+    let desc = graph.nodes[u_idx]
+    if !(anc.tin < desc.tin && desc.tin <= anc.tout) { return false }
+    let k = anc.children.view_of().partition_point { ch => ch.tout < desc.tin }
+    k < anc.children.len() && anc.children[k].cut >= v_cut
+}
+
+priv fn build_fork_graph(c: Catalog, joins: Vec<Merge>, roots: Vec<Position>) -> ForkGraph {
+    let graph = ForkGraph {}
+    for at in roots {
+        let idx = ensure_fork_branch(c, mut graph, at.branch)
+        if at.cut < graph.nodes[idx].min_cut { graph.nodes[idx].min_cut = at.cut }
+    }
+    for m_idx in 0..joins.len() {
+        let m = joins[m_idx]
+        let t_idx = ensure_fork_branch(c, mut graph, m.target)
+        let s_idx = ensure_fork_branch(c, mut graph, m.source.branch)
+        if m.version < graph.nodes[t_idx].min_cut { graph.nodes[t_idx].min_cut = m.version }
+        if m.source.cut < graph.nodes[s_idx].min_cut { graph.nodes[s_idx].min_cut = m.source.cut }
+        graph.nodes[t_idx].joins.push(m_idx)
+        graph.join_targets.push(t_idx)
+        graph.join_sources.push(s_idx)
+    }
+    // Iterative Euler tour across every root in the fork forest.
+    let clock = 0u64
+    let stack: Vec<(u64, u64)> = []
+    for root_idx in 0..graph.nodes.len() {
+        if graph.nodes[root_idx].birth is .Some(pos) &&
+            graph.slots.lookup(pos.branch) is .Some(p_idx) && p_idx != root_idx { continue }
+        clock += 1
+        graph.nodes[root_idx].tin = clock
+        stack.push((root_idx, 0))
+        while !stack.is_empty() {
+            let top = stack.len() - 1
+            let (u, next_child) = stack[top]
+            if next_child < graph.nodes[u].raw_children.len() {
+                let ch = graph.nodes[u].raw_children[next_child]
+                stack[top] = (u, next_child + 1)
+                clock += 1
+                graph.nodes[ch].tin = clock
+                stack.push((ch, 0))
+            } else {
+                graph.nodes[u].tout = clock
+                stack.truncate(top)
+                if !stack.is_empty() {
+                    let (p, _) = stack[stack.len() - 1]
+                    let fork_cut = if graph.nodes[u].birth is .Some(pos) { pos.cut } else { 0u64 }
+                    graph.nodes[p].children.push(.{
+                        tin: graph.nodes[u].tin,
+                        tout: graph.nodes[u].tout,
+                        cut: fork_cut,
+                    })
+                }
+            }
+        }
+    }
+    // Precompute transitive approval reachability among the M approvals.
+    let m_count = joins.len()
+    for start in 0..m_count {
+        let seen = Vec.filled(m_count, false)
+        seen[start] = true
+        let reached: Vec<u64> = [start]
+        let cursor = 0u64
+        while cursor < reached.len() {
+            let cur = reached[cursor]
+            cursor += 1
+            let src_idx = graph.join_sources[cur]
+            let src_cut = joins[cur].source.cut
+            for cand in 0..m_count {
+                if !seen[cand] && fork_reaches(graph, src_idx, src_cut, graph.join_targets[cand], joins[cand].version) {
+                    seen[cand] = true
+                    reached.push(cand)
+                }
+            }
+        }
+        graph.join_reach.push(move reached)
+    }
+    move graph
+}
+
+priv struct Label { at: Position, branch_idx: u64, approvals: Vec<u64> }
+
+priv fn label_approvals(graph: ForkGraph, joins: Vec<Merge>, branch_idx: u64, cut: u64) -> Vec<u64> {
+    let m_count = joins.len()
+    if m_count == 0 { return [] }
+    let seen = Vec.filled(m_count, false)
+    let out: Vec<u64> = []
+    for cand in 0..m_count {
+        if !seen[cand] && fork_reaches(graph, branch_idx, cut, graph.join_targets[cand], joins[cand].version) {
+            for r in graph.join_reach[cand] {
+                if !seen[r] {
+                    seen[r] = true
+                    out.push(r)
+                }
+            }
+        }
+    }
+    move out
+}
+
+priv fn covers_label(graph: ForkGraph, joins: Vec<Merge>, labels: Vec<Label>, i: u64, j: u64) -> bool {
+    let u = labels[i]
+    let v = labels[j]
+    if fork_reaches(graph, u.branch_idx, u.at.cut, v.branch_idx, v.at.cut) { return true }
+    for m_idx in u.approvals {
+        if fork_reaches(graph, graph.join_sources[m_idx], joins[m_idx].source.cut, v.branch_idx, v.at.cut) {
+            return true
+        }
+    }
     false
 }
 
@@ -109,7 +263,7 @@ priv fn covers_label(labels: Vec<Label>, i: u64, j: u64) -> bool {
 // If B does not contain A, their latest common views include this cut:
 // a newer shared view would be a selected descendant older than A. Otherwise
 // A itself covers the intersection of every pair reaching the cut.
-priv fn shared_here(labels: Vec<Label>, active: Map<u64, u64>, branch: u64) -> Option<bool> {
+priv fn shared_here(graph: ForkGraph, joins: Vec<Merge>, labels: Vec<Label>, active: Map<u64, u64>, branch: u64) -> Option<bool> {
     if active.len() < 2 { return .None }
     let origins = active.keys()
     let a = labels.len()
@@ -120,56 +274,142 @@ priv fn shared_here(labels: Vec<Label>, active: Map<u64, u64>, branch: u64) -> O
     let b = labels.len()
     for origin in origins {
         let i = active.get_cloned(origin)?
-        if !covers_label(labels, i, a) && (b == labels.len() || labels[i].at.cut < labels[b].at.cut) { b = i }
+        if !covers_label(graph, joins, labels, i, a) && (b == labels.len() || labels[i].at.cut < labels[b].at.cut) { b = i }
     }
     if b == labels.len() { return .None }
     // B, the oldest label outside A, is minimal too. At least one of
     // the two is foreign. Test that one against all other foreign labels.
     let witness = if labels[a].at.branch != branch { a } else { b }
     for origin in origins {
-        if origin != branch && !covers_label(labels, active.get_cloned(origin)?, witness) { return .Some(true) }
+        if origin != branch && !covers_label(graph, joins, labels, active.get_cloned(origin)?, witness) { return .Some(true) }
     }
     .Some(false)
 }
 
-priv fn close_common(c: Catalog, joins: Vec<Merge>, roots: Vec<Position>) -> Vec<SharedCut> {
-    let result: Vec<SharedCut> = []
-    let slots: Map<u64, u64> = Map.new()
-    let pending: std.BTreeMap<u64, u64> = std.BTreeMap.new()
-    for at in roots {
-        if slots.contains(at.cut) { continue }
-        slots.insert(at.cut, result.len())
-        result.push(.{ at, foreign: false })
-        pending.insert(at.cut, at.branch)
+// Any active label older than a descendant that covers it and permanently
+// foreign below dest_cut dominates that descendant for every remaining check.
+priv fn pruned_outgoing(graph: ForkGraph, joins: Vec<Merge>, labels: Vec<Label>, active: Map<u64, u64>, dest_cut: u64) -> Vec<u64> {
+    let ids: Vec<u64> = Vec.with_capacity(active.len())
+    let guard = labels.len()
+    for origin in active.keys_view() {
+        let .Some(i) = active.lookup(origin) else { continue }
+        ids.push(i)
+        if dest_cut < graph.nodes[labels[i].branch_idx].min_cut &&
+            (guard == labels.len() || labels[i].at.cut < labels[guard].at.cut) {
+            guard = i
+        }
     }
-    let incoming: Map<u64, Vec<u64>> = Map.new()
+    if guard == labels.len() || ids.len() < 2 { return move ids }
+    let kept: Vec<u64> = Vec.with_capacity(ids.len())
+    for i in ids {
+        if i != guard && labels[i].at.cut > labels[guard].at.cut && covers_label(graph, joins, labels, i, guard) {
+            continue
+        }
+        kept.push(i)
+    }
+    move kept
+}
+
+priv fn merge_arrivals(labels: Vec<Label>, mut active: Map<u64, u64>, arrivals: [u64]) {
+    for i in arrivals {
+        let origin = labels[i].at.branch
+        if active.lookup(origin) is .Some(old) && labels[old].at.cut <= labels[i].at.cut { continue }
+        active.insert(origin, i)
+    }
+}
+
+priv fn close_common(c: Catalog, joins: Vec<Merge>, roots: Vec<Position>) -> Vec<SharedCut> {
+    if roots.is_empty() { return [] }
+    let graph = build_fork_graph(c, joins, roots)
+    let result: Vec<SharedCut> = []
+    let slots: Map<(u64, u64), u64> = Map.new()
+    let pending: std.BTreeSet<(u64, u64)> = std.BTreeSet.new()
+    for at in roots {
+        let key = (at.branch, at.cut)
+        if slots.contains(key) { continue }
+        slots.insert(key, result.len())
+        result.push(.{ at, foreign: false })
+        pending.insert((at.cut, at.branch))
+    }
+    let next_join_pos: Vec<u64> = Vec.with_capacity(graph.nodes.len())
+    for b_idx in 0..graph.nodes.len() {
+        next_join_pos.push(graph.nodes[b_idx].joins.len())
+    }
+    let birth_scheduled = Vec.filled(graph.nodes.len(), false)
+    let birth_arrivals: Map<(u64, u64), Vec<u64>> = Map.new()
+    let incoming: Map<(u64, u64), Vec<u64>> = Map.new()
     let lines: Map<u64, Map<u64, u64>> = Map.new()
     let labels: Vec<Label> = []
     while pending.pop_last() is .Some((cut, branch)) {
+        let .Some(b_idx) = graph.slots.lookup(branch) else { continue }
         let active = lines.remove(branch) ?? Map.new()
-        if incoming.remove(cut) is .Some(arrivals) {
-            for i in arrivals {
-                let origin = labels[i].at.branch
-                if active.get_cloned(origin) is .Some(old) && labels[old].at.cut <= labels[i].at.cut { continue }
-                active.insert(origin, i)
+        let event_key = (branch, cut)
+        if incoming.remove(event_key) is .Some(arrivals) {
+            merge_arrivals(labels, mut active, arrivals)
+        }
+        if birth_arrivals.remove(event_key) is .Some(children) {
+            for child_idx in children {
+                let child_branch = graph.nodes[child_idx].id
+                if cut < graph.nodes[child_idx].min_cut {
+                    if lines.remove(child_branch) is .Some(child_active) {
+                        let forwarded = pruned_outgoing(graph, joins, labels, child_active, cut)
+                        merge_arrivals(labels, mut active, forwarded)
+                    }
+                } else if lines.get_view(child_branch) is .Some(child_active) {
+                    let forwarded = pruned_outgoing(graph, joins, labels, child_active, cut)
+                    merge_arrivals(labels, mut active, forwarded)
+                }
             }
         }
-        let shared = shared_here(labels, active, branch)
-        if shared.is_some() || slots.contains(cut) {
+        let shared = shared_here(graph, joins, labels, active, branch)
+        if shared.is_some() || slots.contains(event_key) {
             let at = Position { branch, cut }
-            if slots.get_cloned(cut) is .Some(i) { result[i].foreign = shared ?? false }
+            if slots.lookup(event_key) is .Some(i) { result[i].foreign = shared ?? false }
             else { result.push(.{ at, foreign: shared ?? false }) }
-            let facts = known(c, joins, [at])
-            for ancestor in facts.keys() {
-                if ancestor == branch { continue }
-                let .Some(older) = facts.get_cloned(ancestor) else { continue }
-                pending.insert(older, ancestor)
-                let arrivals = incoming.remove(older) ?? []
-                arrivals.push(labels.len())
-                incoming.insert(older, move arrivals)
-            }
+            let approvals = label_approvals(graph, joins, b_idx, cut)
             active.insert(branch, labels.len())
-            labels.push(.{ at, facts: move facts })
+            labels.push(.{ at, branch_idx: b_idx, approvals: move approvals })
+        }
+        if !active.is_empty() {
+            let branch_joins = graph.nodes[b_idx].joins
+            while next_join_pos[b_idx] > 0 && joins[branch_joins[next_join_pos[b_idx] - 1]].version > cut {
+                next_join_pos[b_idx] -= 1
+            }
+            while next_join_pos[b_idx] > 0 && joins[branch_joins[next_join_pos[b_idx] - 1]].version == cut {
+                next_join_pos[b_idx] -= 1
+                let m = joins[branch_joins[next_join_pos[b_idx]]]
+                let forwarded = pruned_outgoing(graph, joins, labels, active, m.source.cut)
+                if !forwarded.is_empty() {
+                    let dest_key = (m.source.branch, m.source.cut)
+                    let arrivals = incoming.remove(dest_key) ?? []
+                    for item in forwarded { arrivals.push(item) }
+                    incoming.insert(dest_key, move arrivals)
+                    pending.insert((m.source.cut, m.source.branch))
+                }
+            }
+            if next_join_pos[b_idx] > 0 {
+                let next_ver = joins[branch_joins[next_join_pos[b_idx] - 1]].version
+                pending.insert((next_ver, branch))
+            }
+            if !birth_scheduled[b_idx] && graph.nodes[b_idx].birth is .Some(parent) && parent.branch != branch {
+                birth_scheduled[b_idx] = true
+                if parent.cut < cut {
+                    let parent_key = (parent.branch, parent.cut)
+                    let children = birth_arrivals.remove(parent_key) ?? []
+                    children.push(b_idx)
+                    birth_arrivals.insert(parent_key, move children)
+                    pending.insert((parent.cut, parent.branch))
+                } else {
+                    let forwarded = pruned_outgoing(graph, joins, labels, active, parent.cut)
+                    if !forwarded.is_empty() {
+                        let parent_key = (parent.branch, parent.cut)
+                        let arrivals = incoming.remove(parent_key) ?? []
+                        for item in forwarded { arrivals.push(item) }
+                        incoming.insert(parent_key, move arrivals)
+                        pending.insert((parent.cut, parent.branch))
+                    }
+                }
+            }
         }
         lines.insert(branch, move active)
     }

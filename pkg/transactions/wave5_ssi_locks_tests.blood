@@ -286,3 +286,125 @@ test "wave5 temporary serial rollback keeps each prior creation and its latest l
         e.abort(tx)?
     }
 }
+
+@tag("native")
+test "wave5 shared lock counts and nokeyupdate queues scale linearly and keep shortest hard cycle" {
+    let m = locks.Manager.new()
+    for owner in 1..513u64 {
+        assert m.acquire(owner, 0, [7], .TableAccessShare, .Wait) is .Granted
+        assert m.acquire(owner, 0, [8], .KeyShare, .Wait) is .Granted
+    }
+    assert m.acquire(999, 0, [7], .TableAccessExclusive, .Nowait) is .Unavailable
+    assert m.acquire(999, 0, [8], .Update, .Nowait) is .Unavailable
+    for owner in 1..513u64 { m.finish(owner) }
+    assert m.acquire(999, 0, [7], .TableAccessExclusive, .Nowait) is .Granted
+    assert m.acquire(999, 0, [8], .Update, .Nowait) is .Granted
+    m.finish(999)
+
+    assert m.acquire_in(1, 0, [1], .NoKeyUpdate, .Wait, 1) is .Granted
+    for owner in 2..194u64 {
+        if owner == 193 {
+            assert m.acquire_in(owner, 0, [2], .NoKeyUpdate, .Wait, 1) is .Granted
+        }
+        assert m.acquire_in(owner, 0, [1], .NoKeyUpdate, .Wait, 1) is .Waiting
+        assert m.blocked(owner)
+    }
+    assert m.acquire_in(1, 0, [2], .NoKeyUpdate, .Wait, 1) is .Deadlock
+    assert m.take_cycle() == [(1u64, .NoKeyUpdate, [2u8]), (193u64, .NoKeyUpdate, [1u8]), (2u64, .NoKeyUpdate, [1u8])]
+    m.finish(1)
+    for owner in 2..194u64 {
+        assert !m.blocked(owner)
+        assert m.acquire_in(owner, 0, [1], .NoKeyUpdate, .Wait, 1) is .Granted
+        m.finish(owner)
+    }
+}
+
+priv fn put_key(mut e: Engine, tx: u64, key: Vec<u8>, value: u8)
+    needs { std.r#test.Asserts } fails { Error, branches.Error } {
+    assert e.lock(tx, key, .Wait)? is .Locked(_)
+    e.stage(tx, .{ key: key.clone(), value: .Some([value]) })?
+}
+
+@tag("native")
+test "wave5 batched read set delta validation ssi range tree and incremental counter prefix" {
+    provide { std.sim.SimDisk, std.sys.SimFs, commit.Silent } {
+        std.sys.Fs.make_dir_all("data")?
+        let e = open_store(.Create)?
+        defer Engine.close(move e)
+
+        // 1. Batched read-set delta validation across many disjoint points and spans.
+        let s1 = e.begin(0, .Serializable, false)?
+        e.start(s1, 1)?
+        for k in 0..120u64 {
+            let p: Vec<u8> = [1, k.to_u8()]
+            assert e.get(s1, p)?.is_none()
+            let lo: Vec<u8> = [2, (k * 2).to_u8()]
+            let hi: Vec<u8> = [2, (k * 2 + 1).to_u8()]
+            assert e.scan(s1, lo, .Some(hi))?.is_empty()
+        }
+        put(mut e, s1, 9, 1)?
+        e.end_statement(s1)?
+        let other = e.begin(0, .ReadCommitted, false)?
+        e.start(other, 1)?
+        put_key(mut e, other, [3, 0], 1)?
+        e.end_statement(other)?
+        assert e.commit_tx(other, 1)? is .Published(_)
+        assert e.commit_tx(s1, 1)? is .Published(_)
+
+        let s2 = e.begin(0, .Serializable, false)?
+        e.start(s2, 1)?
+        for k in 0..120u64 {
+            assert e.get(s2, [1, k.to_u8()])?.is_none()
+            assert e.scan(s2, [2, (k * 2).to_u8()], .Some([2, (k * 2 + 1).to_u8()]))?.is_empty()
+        }
+        put(mut e, s2, 9, 2)?
+        e.end_statement(s2)?
+        let collider = e.begin(0, .ReadCommitted, false)?
+        e.start(collider, 1)?
+        put_key(mut e, collider, [2, 238], 7)?
+        e.end_statement(collider)?
+        assert e.commit_tx(collider, 1)? is .Published(_)
+        assert try { let _ = e.commit_tx(s2, 1)?; false } catch { Error.Serialization => true, _ => ? }
+
+        // 2. BTree-indexed SSI range-read witness lookup across disjoint empty scans.
+        let pin_reader = e.begin(0, .Serializable, false)?
+        e.start(pin_reader, 1)?
+        for k in 0..150u64 {
+            let w = e.begin(0, .Serializable, false)?
+            e.start(w, 1)?
+            assert e.get(w, [8, 0])?.is_none()
+            put_key(mut e, w, [4, k.to_u8()], 1)?
+            e.end_statement(w)?
+            assert e.commit_tx(w, 1)? is .Published(_)
+        }
+        for k in 0..200u64 {
+            assert e.scan(pin_reader, [5, k.to_u8()], .Some([5, (k + 1).to_u8()]))?.is_empty()
+        }
+        assert e.scan(pin_reader, [4, 149], .Some([4, 150]))?.is_empty()
+        assert try { put_key(mut e, pin_reader, [8, 0], 1)?; false }
+            catch { Error.Serialization => true, _ => ? }
+        assert e.commit_tx(pin_reader, 1)? == .RolledBack
+
+        // 3. Incremental BatchPrefix sizing across 128 staged shared-counter commits.
+        let queued: Vec<u64> = []
+        for n in 0..128u64 {
+            let tx = e.with_deferred_commit_staging(true) { mut e =>
+                let id = e.begin_at(0, .ReadCommitted, false, 2)?
+                e.batch_allocations { mut e =>
+                    e.start_at(id, 2)?
+                    assert e.reserve_shared(id, 2, [98], 1, 1000, 0)? == .Some(n)
+                    put_key(mut e, id, [7, n.to_u8()], 1)?
+                    e.end_statement(id)?
+                }?
+                e.enqueue_commit(id, 2)?
+                id
+            }?
+            queued.push(tx)
+        }
+        let settled = e.finish_queued_commits(2, queued)?
+        assert settled.len() == 128
+        for res in settled { assert res is .Ok(.Published(_)) }
+        assert e.db.latest(0, [98])? == .Some(counter_bytes(128))
+        assert e.counter_prefix.is_empty()
+    }
+}
