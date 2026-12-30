@@ -7,25 +7,52 @@ test "wave5 joined writes and one-row locking Execute visit a source snapshot on
         let e = open_engine("data", .Create)?
         defer transactions.Engine.close(move e)
         let s = Session.new(0)
-        let tuples: Vec<str> = []
-        for i in 1..33 { tuples.push("($i,0)") }
-        let values = std.text.join(tuples, ",")
-        let _ = s.query_live(mut e, "CREATE TABLE t(id int PRIMARY KEY,v int); CREATE TABLE u(id int,v int); INSERT INTO t VALUES $values; INSERT INTO u VALUES $values")?
-        assert s.query_live(mut e, "UPDATE t SET v=u.id FROM u WHERE t.id=u.id")?.results == [.Command("UPDATE 32")]
+        let _ = s.query_live(mut e, """
+            CREATE TABLE t(id int PRIMARY KEY, v int);
+            CREATE TABLE u(id int, v int);
+            INSERT INTO t SELECT g, 0 FROM generate_series(1, 600) g;
+            INSERT INTO u SELECT g, g * 2 FROM generate_series(1, 600) g
+            """)?
+        assert s.query_live(mut e, "UPDATE t SET v=u.id FROM u WHERE t.id=u.id")?.results == [.Command("UPDATE 600")]
         for lock in ["UPDATE", "SHARE SKIP LOCKED"] {
             let _ = s.query_live(mut e, "BEGIN")?
             let _ = s.parse_live(mut e, "SELECT v FROM t ORDER BY id FOR $lock")?
             let _ = s.resolve_live(mut e, .Some(0))?
             e.trace_scans()
-            for i in 1..33 {
+            for i in 1..601 {
                 let page = s.execute_live(mut e, 1)?
                 assert page.suspended && page.results[0] is .Rows { rows, .. } && rows == [[.Some("$i")]]
+                if i < 600 {
+                    assert s.portals.get_view("") is .Some(p) && p.execution is .Ready(pend) &&
+                        pend.fetch.candidates.len() == 600 && pend.fetch.locked_emitted == i
+                } else {
+                    assert s.portals.get_view("") is .Some(p) && p.execution is .Finished
+                }
             }
+            let done = s.execute_live(mut e, 1)?
+            assert !done.suspended
             assert e.take_scans().len() == 1
             assert s.sync_live(mut e)? == .InTrans
             let _ = s.query_live(mut e, "COMMIT")?
         }
-        assert s.query_live(mut e, "DELETE FROM t USING u WHERE t.id=u.id")?.results == [.Command("DELETE 32")]
+        let _ = s.query_live(mut e, "BEGIN")?
+        let _ = s.parse_live(mut e, "SELECT t.v FROM t JOIN u ON t.id = u.id ORDER BY t.id FOR UPDATE")?
+        let _ = s.resolve_live(mut e, .Some(0))?
+        for i in 1..601 {
+            let page = s.execute_live(mut e, 1)?
+            assert page.suspended && page.results[0] is .Rows { rows, .. } && rows == [[.Some("$i")]]
+            if i < 600 {
+                assert s.portals.get_view("") is .Some(p) && p.execution is .Ready(pend) &&
+                    pend.fetch.candidates.len() == 600 && pend.fetch.join_right_ids.len() == 600 && pend.fetch.locked_emitted == i
+            } else {
+                assert s.portals.get_view("") is .Some(p) && p.execution is .Finished
+            }
+        }
+        let join_done = s.execute_live(mut e, 1)?
+        assert !join_done.suspended
+        assert s.sync_live(mut e)? == .InTrans
+        let _ = s.query_live(mut e, "COMMIT")?
+        assert s.query_live(mut e, "DELETE FROM t USING u WHERE t.id=u.id")?.results == [.Command("DELETE 600")]
     }
 }
 
@@ -108,11 +135,21 @@ test "wave5 merge probes distinct composite keys and keeps duplicate matches" {
             let sql = "MERGE INTO t USING (VALUES (2,1),(4,1)) s(b,a) ON t.b=s.b AND t.a=s.a WHEN MATCHED THEN UPDATE SET v=1 WHEN NOT MATCHED THEN INSERT VALUES(s.a,s.b,2)"
             assert s.query(mut e, 3, sql)?.results == [.Command("MERGE 2")]
             for span in e.take_scans() { assert span.lower != heap.lower }
-            let duplicate = "MERGE INTO t USING (VALUES (2,1),(2,1)) s(b,a) ON t.b=s.b AND t.a=s.a WHEN MATCHED THEN UPDATE SET v=3"
+            let duplicate = "MERGE INTO t USING (VALUES (2,1,10),(2,1,20)) s(b,a,w) ON t.b=s.b AND t.a=s.a WHEN MATCHED THEN UPDATE SET v=s.w"
             assert failures(s.query(mut e, 3, duplicate)?) == ["21000"]
             assert s.query(mut e, 3, "SELECT v FROM t WHERE a=1 AND b=2")?.results[0] is .Rows { rows, .. } && rows == [[.Some("1")]]
+            let guarded_dup = "MERGE INTO t USING (VALUES (2,1,10),(2,1,20)) s(b,a,w) ON t.b=s.b AND t.a=s.a WHEN MATCHED AND s.w > 15 THEN UPDATE SET v=s.w"
+            assert s.query(mut e, 3, guarded_dup)?.results == [.Command("MERGE 1")]
+            assert s.query(mut e, 3, "SELECT v FROM t WHERE a=1 AND b=2")?.results[0] is .Rows { rows: g_rows, .. } && g_rows == [[.Some("20")]]
             let _ = s.query(mut e, 3, "DROP TABLE t")?
         }
+        let _ = s.query(mut e, 3, "CREATE TABLE t_sm(a smallint PRIMARY KEY, v int); INSERT INTO t_sm VALUES (7, 0)")?
+        let sm_heap = catalog.heap_group("t_sm")?
+        e.trace_scans()
+        assert s.query(mut e, 3, "MERGE INTO t_sm USING (VALUES (7), (100000)) s(a) ON t_sm.a = s.a WHEN MATCHED THEN UPDATE SET v = 9")?.results ==
+            [.Command("MERGE 1")]
+        for span in e.take_scans() { assert span.lower != sm_heap.lower }
+        assert s.query(mut e, 3, "SELECT v FROM t_sm WHERE a = 7")?.results[0] is .Rows { rows: sm_rows, .. } && sm_rows == [[.Some("9")]]
     }
 }
 
