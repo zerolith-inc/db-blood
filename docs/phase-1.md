@@ -8,6 +8,10 @@ The single Linux **Blood** binary supports [local storage](branch-kv.md), [trans
 
 See the [implementation milestones](milestones.md) for the development sequence and acceptance criteria at each stage.
 
+The [performance review](design-assessment.md#performance-review) records evidence
+and open questions for the [work bounds](../.ael/performance.k) separately from
+correctness. Passing a workflow alone leaves its general cost bounds unproven.
+
 ## Default behavior for agent workloads
 
 | Situation | Specified behavior | What to expect |

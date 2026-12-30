@@ -182,7 +182,7 @@ ael.Flow("phase_one_acceptance") {
     statement = "Require reproducible installation, client workflows, transaction schedules, branching, authorization, archival recovery and replicated failover before declaring Phase 1 complete."
     mode = "pipeline"
     steps = [
-        ref.flow("before_implementation"),
+        ref.flow("before_implementation"), ref.flow("performance_evidence"),
         ref.flow("preflight_cases"), ref.flow("retained_index_cases"), ref.flow("decision_recovery_cases"),
         ref.flow("archive_gc_cases"), ref.flow("logical_meter_cases"), ref.flow("fork_recovery_cases"), ref.flow("authority_retry_cases"),
         ref.flow("blood_reference"), ref.flow("protected_branch_cases"), ref.flow("portable_sql_cases"),

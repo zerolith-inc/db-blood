@@ -1,5 +1,9 @@
 # Engine architecture and package ownership
 
+For improvement investigations, start with the [design assessment](design-assessment.md).
+In a design brief, cite the affected questions and [work bounds](../.ael/performance.k)
+where applicable. Revisit the evidence when the owning path changes.
+
 Use this map to locate the single owner of a rule before editing `.blood` code. To inspect contracts and live signatures in `nix develop`:
 
 ```sh
