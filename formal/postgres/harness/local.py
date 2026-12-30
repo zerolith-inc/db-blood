@@ -1,6 +1,7 @@
 """Authenticated loopback fixtures for the Blood and PostgreSQL clients."""
 import os
 import secrets
+import shutil
 import signal
 import socket
 import subprocess
@@ -58,12 +59,20 @@ def configured(root):
         os.environ.update(previous)
 
 
+def init_cluster(data):
+    subprocess.run(["initdb", "-D", data, "-U", "postgres", "--no-locale", "-E", "UTF8",
+                    "--auth-local=trust", "--auth-host=reject"], check=True, stdout=subprocess.DEVNULL)
+
+
 @contextmanager
 def postgres_reference(root, port):
     """Use the configured verifier on TCP. Only bootstrap uses the private Unix socket."""
     data = root / "pg"
-    subprocess.run(["initdb", "-D", data, "-U", "postgres", "--no-locale", "-E", "UTF8",
-                    "--auth-local=trust", "--auth-host=reject"], check=True, stdout=subprocess.DEVNULL)
+    if template := os.environ.get("ZDB_PROBE_TEMPLATE"):
+        # Copy before starting PostgreSQL. Never link writable database files.
+        shutil.copytree(template, data)
+    else:
+        init_cluster(data)
     (data / "pg_hba.conf").write_text(
         "local postgres postgres trust\nhostnossl main postgres 127.0.0.1/32 scram-sha-256\n"
     )
