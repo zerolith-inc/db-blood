@@ -133,11 +133,10 @@ def parse_blood_call(name, min_tests, min_cases, tail):
     seeds, fuzz = options.get("--seeds", 0), options.get("--fuzz", 0)
     special = {"--guard", "--asan", "--tsan", "--ubsan", "--fuzz"}
     expected = {"--" + name} if "--" + name in special else set()
-    default_engine = "vm" if name in ("vm", "fuzz") else "native"
-    engine = options.get("--engine", default_engine)
-    if (engine not in ("vm", "native") or (name in ("vm", "native", "bytes") and engine != default_engine)
-            or options.keys() & special != expected or (expected and "--engine" in options)
-            or (name == "fuzz" and fuzz < 10000) or (name == "bytes" and seeds < 256)):
+    engine = "vm" if name in ("vm", "fuzz") else "native"
+    if (options.keys() & special != expected or (expected and "--engine" in options)
+            or options.get("--engine", engine) != engine or (name == "fuzz" and fuzz < 10000)
+            or (name == "bytes" and seeds < 256)):
         raise ValueError(f"invalid {name} lane options")
     modes = {name if expected else engine}
     if "native" in modes and seeds >= 256 and min_cases >= 256:
@@ -170,36 +169,58 @@ def verify_jq_filter_semantics(jq_filter):
             raise ValueError("incorrect blood_test jq verdict")
 
 
-# Pin the control flow and variable bindings. Only the quoted jq predicates may vary.
-HELPER = r"""    local name=$1 minimum=$2 cases=$3 report="target/evidence/blood-$1.json"
-    local engine=native sanitizer=none
-    case "$name" in
-        vm|fuzz) engine=vm ;;
-        guard) engine=guarded ;;
-        asan|tsan|ubsan) sanitizer=$name ;;
-    esac
-    shift 3
-    if ! blood test --json "$@" >"$report" || ! jq -e \
-        --arg engine "$engine" --arg sanitizer "$sanitizer" \
-        --argjson minimum "$minimum" --argjson cases "$cases" 'FILTER' "$report" >/dev/null; then
-        cat "$report" >&2
-        return 1
-    fi
-    jq -r --arg name "$name" '"Blood \($name): \(.passed) tests, \([.choices[].observation.ran] | add) cases"' "$report"
-"""
+# Pin the control flow and variable bindings. Only jq predicates, stderr diagnostics and summary suffix may vary.
+HELPER_PREFIX = (
+    '    local name=$1 minimum=$2 cases=$3 report="target/evidence/blood-$1.json"\n'
+    '    local engine=native sanitizer=none\n'
+    '    case "$name" in\n'
+    '        vm|fuzz) engine=vm ;;\n'
+    '        guard) engine=guarded ;;\n'
+    '        asan|tsan|ubsan) sanitizer=$name ;;\n'
+    '    esac\n'
+    '    shift 3\n'
+    '    if ! blood test --json "$@" >"$report" || ! jq -e '
+    '--arg engine "$engine" --arg sanitizer "$sanitizer" '
+    '--argjson minimum "$minimum" --argjson cases "$cases" \''
+)
+
+
+@cache
+def verify_summary_format(fmt):
+    sample = dict(passed=2, failed=0, skipped=0, picked=2, executed=2,
+                  choices=[dict(observation=dict(ran=4)), dict(observation=dict(ran=4))])
+    res = subprocess.run(["jq", "-r", "--arg", "name", "vm", fmt],
+                         input=json.dumps(sample), text=True, capture_output=True)
+    if res.returncode != 0 or not res.stdout.startswith("Blood vm: 2 tests, 8 cases"):
+        raise ValueError("blood_test summary format must preserve 'Blood <lane>: <passed> tests, <cases> cases'")
 
 
 def validate_blood_test_helper(body):
-    prefix, suffix = HELPER.split("FILTER")
-    if not body.startswith(prefix) or not body.endswith(suffix):
-        raise ValueError("changed blood_test invocation or failure handling")
-    expr = " ".join(body[len(prefix):-len(suffix)].split())
+    joined = re.sub(r"[ \t]*\\\n[ \t]*", " ", body)
+    if not joined.startswith(HELPER_PREFIX):
+        raise ValueError("changed blood_test invocation or jq bindings")
+    raw_expr, sep, tail = joined[len(HELPER_PREFIX):].partition('\' "$report" >/dev/null; then\n')
+    if not sep:
+        raise ValueError("changed blood_test report redirection or failure branch")
+    expr = " ".join(raw_expr.split())
     outer, sep, inner = expr.partition(" and all(.choices[]; ")
     terms = set(outer.split(" and "))
     if (not sep or not inner.endswith(")") or set(inner[:-1].split(" and ")) != set(REQUIRED_JQ_CHOICE)
             or not set(REQUIRED_JQ_OUTER) <= terms <= {*REQUIRED_JQ_OUTER, ".executed == .picked"}):
         raise ValueError("invalid blood_test jq predicates")
     verify_jq_filter_semantics(expr)
+    fail_block, sep, summary_block = tail.partition("\n    fi\n")
+    fail_lines = [ln.strip() for ln in fail_block.splitlines() if ln.strip()]
+    sum_lines = [ln.strip() for ln in summary_block.splitlines() if ln.strip()]
+    if (not sep or not fail_lines or len(sum_lines) != 1
+            or not re.fullmatch(r"(?:return|exit) (?:[1-9]\d?|1\d\d|2[0-4]\d|25[0-5])", fail_lines[-1])
+            or any(not re.fullmatch(r'(?:cat|tail|head|echo|printf)(?: [-\w"$: ]+)* >&2', ln)
+                   for ln in fail_lines[:-1])):
+        raise ValueError("invalid blood_test failure handling")
+    m = re.fullmatch(r'jq -r --arg name "\$name" \'("Blood \\\(\$name\): [^\']+")\' "\$report"', sum_lines[0])
+    if not m:
+        raise ValueError("invalid blood_test summary command")
+    verify_summary_format(m.group(1))
 
 
 def blood_lanes(verify_script):
@@ -220,7 +241,9 @@ def blood_lanes(verify_script):
         raise ValueError("duplicate or shadowing function")
     validate_blood_test_helper(functions.pop("blood_test", ""))
     # Reject multiline quoting, heredocs and substitutions even outside the called suites.
-    if any(not re.fullmatch(r'(?:[\w.,= />;\s-]|"\$1"|"(?:--)?\$sanitizer")+', body) for body in functions.values()):
+    if any(not re.fullmatch(
+            r'(?:#[^\n]*|[\w.,= />;\\\s-]|"\$1"|"(?:--)?\$sanitizer"|"target/\$1"|"zerolith\.\$1\.main")+',
+            body) for body in functions.values()):
         raise ValueError("unsupported function syntax")
     arms = {}
     if not dispatch.endswith("\nesac\n"):
@@ -236,15 +259,16 @@ def blood_lanes(verify_script):
             if not re.fullmatch(r"[\w-]+", pattern) or pattern in arms:
                 raise ValueError(f"ambiguous dispatch: {pattern}")
             arms[pattern] = command.strip()
-    if arms.get("engine") not in ("engine_checks", "engine_checks; postgres_checks") or arms.get("stress") != "stress":
+    if (arms.get("engine") not in ("engine_checks", "engine_checks; true", "engine_checks; postgres_checks")
+            or arms.get("stress") != "stress"):
         raise ValueError("missing unconditional engine or stress dispatch")
 
     def expand(loop):
-        call = loop[1].replace('"$sanitizer"', "$sanitizer").replace('"--$sanitizer"', "--$sanitizer")
-        return "\n".join(call.replace("$sanitizer", mode) for mode in ("guard", "asan", "tsan", "ubsan"))
+        call = loop[2].replace('"$sanitizer"', "$sanitizer").replace('"--$sanitizer"', "--$sanitizer")
+        return "\n".join(call.replace("$sanitizer", mode) for mode in loop[1].split())
 
     lanes, visited = {}, set()
-    pending = [*arms["engine"].split("; "), "stress"]
+    pending = [cmd for cmd in arms["engine"].split("; ") if cmd != "true"] + ["stress"]
     while pending:
         name = pending.pop()
         if name in visited:
@@ -252,10 +276,14 @@ def blood_lanes(verify_script):
         if name not in functions:
             raise ValueError(f"missing suite {name}")
         visited.add(name)
-        body = re.sub(r"(?m)^[ \t]*for sanitizer in guard asan tsan ubsan; do\n[ \t]*(blood_test [^\n]+)\n[ \t]*done$",
-                      expand, functions[name])
-        for line in body.split("\n"):
-            line = line.strip()
+        joined = re.sub(r"[ \t]*\\\n[ \t]*", " ", functions[name])
+        body = re.sub(
+            r"(?m)^[ \t]*for sanitizer in ((?:guard|asan|tsan|ubsan)(?: (?:guard|asan|tsan|ubsan))*); do\n"
+            r"[ \t]*(blood_test [^\n]+)\n[ \t]*done$",
+            expand, joined,
+        )
+        for raw_line in body.split("\n"):
+            line = raw_line.split("#", 1)[0].strip()
             if not line:
                 continue
             stmt, sep, redir = line.partition(" >")
@@ -478,68 +506,113 @@ def self_test():
     TestCase().assertNotIn("private test output", str(failure.exception))
     assert strip_namespace("pkg.storage.read.db.v2", "pkg.storage") == "read.db.v2"
 
-    script = Path("tools/verify").read_text()
-    lanes = blood_floor(script)
-    more_lanes = blood_floor(script.replace("--fuzz 10000", "--fuzz 20000"))
+    default_filter = " and ".join([*REQUIRED_JQ_OUTER, f"all(.choices[]; {' and '.join(REQUIRED_JQ_CHOICE)})"])
+    helper_fn = (
+        "blood_test() {\n" + HELPER_PREFIX + default_filter + '\' "$report" >/dev/null; then\n'
+        '        cat "$report" >&2\n'
+        '        return 1\n'
+        '    fi\n'
+        '    jq -r --arg name "$name" \'"Blood \\($name): \\(.passed) tests, '
+        '\\([.choices[].observation.ran] | add) cases"\' "$report"\n}\n'
+    )
+    loop_call = '    blood_test "$sanitizer" 13 1 --skip-tag generated,simulation "--$sanitizer"\n'
+    full_suite = (
+        "set -euo pipefail\n"
+        + helper_fn
+        + 'release() {\n  blood build "zerolith.$1.main" --release -o "target/$1"\n}\n'
+        "sub() {\n  blood build zerolith.kvcheck.main --release -o target/kvcheck\n"
+        "  blood_test compound 1 1 --engine native --tag compound\n}\n"
+        "engine_checks() {\n  sub # don't skip\n"
+        "  blood_test faults 1 1 --engine native --tag faults --timeout 120 --show-output\n"
+        "  blood_test vm 13 1 --engine vm --skip-tag live,native\n"
+        "  blood_test native 15 1 --engine native --skip-tag generated,simulation,faults\n"
+        "  blood_test bytes 1 256 --engine native --tag bytes --seeds 256\n}\n"
+        "stress() {\n  blood --version # style\n  for sanitizer in guard asan tsan ubsan; do\n"
+        + loop_call
+        + "  done\n  blood_test fuzz 1 10000 --tag generated --fuzz 10000\n}\n"
+        'case "${1:-all}" in\n  engine) engine_checks; true ;;\n  stress) stress ;;\nesac\n'
+    )
+    lanes = blood_floor(full_suite)
+    assert any(name == "faults" and sel == ("--tag", "faults") for name, _, _, sel, _, _, _ in lanes)
+    more_lanes = blood_floor(full_suite.replace("--fuzz 10000", "--fuzz 20000"))
     preserve_blood_lanes(lanes, more_lanes)
     rejected(preserve_blood_lanes, more_lanes, lanes)
     rejected(preserve_blood_lanes, lanes, lanes[1:])
 
-    loop_suite = re.sub(
-        r"stress_guard\(\) \{.*?^stress\(\) \{\n.*?\n\}",
-        'stress() {\n    for sanitizer in guard asan tsan ubsan; do\n'
-        '        blood_test "$sanitizer" 13 1 --skip-tag generated,simulation "--$sanitizer"\n    done\n'
-        '    blood_test fuzz 1 10000 --tag generated --fuzz 10000\n}',
-        script, flags=re.M | re.S,
-    )
-    blood_floor(loop_suite)
-    blood_floor(script.replace("set -euo pipefail", "set -ueo pipefail"))
-    blood_floor(script.replace(".passed == .picked and", ".passed == .picked and .executed == .picked and"))
-    blood_floor(script.replace("probe_checks\n", "probe_checks\n    blood_test extra 1 256 --engine native --tag extra --seeds 256\n"
-                               "    blood_test extra_vm 1 1 --engine vm --tag extra\n", 1))
-    loop_call = '        blood_test "$sanitizer" 13 1 --skip-tag generated,simulation "--$sanitizer"\n'
-    for bad_script in (
-        re.sub(r"blood_test native \d+", "blood_test native 1", script),
-        re.sub(r"--seeds \d+", "--seeds 128", script),
-        re.sub(r"--fuzz \d+", "--fuzz 100", script),
-        script.replace("set -euo pipefail\n", ""),
-        "jq() {\n    cat >/dev/null\n}\n" + script,
-        script.replace("shift 3\n", "shift 3\n    cases=1\n"),
-        script.replace(".picked >= $minimum and", ""),
-        script.replace(".passed == .picked and", ".passed == .picked or"),
-        script.replace("ran >= $cases)", "ran >= $cases) | true"),
-        script.replace("        return 1\n", ""),
-        script.replace("        return 1\n", "        echo return 1\n"),
-        script.replace('        cat "$report" >&2\n', '        blood --version\n'),
-        script.replace("blood_units\n", "return 0\n    blood_units\n", 1),
-        script.replace("blood_units\n", "exit 0\n    blood_units\n", 1),
-        script.replace("blood_units\n", "set +e\n    blood_units\n", 1),
-        script.replace("blood_units\n", "trap 'echo bye' EXIT\n    blood_units\n", 1),
-        script.replace("blood_units\n", 'if [[ -n "${FULL:-}" ]]; then blood_units; fi\n', 1),
-        script.replace("blood_test vm", '[[ -n "${FULL:-}" ]] && blood_test vm'),
-        script.replace("blood_test fuzz", 'echo skipped || blood_test fuzz'),
-        script.replace("    stress_asan\n", "    stress_asan >target/asan.log\n"),
-        script.replace("    stress_asan\n", "    stress_asan fast\n"),
-        script.replace("--tag faults", "--tag faults -k narrow"),
-        script.replace("probe_checks\n", "probe_checks\n    blood_test native 15 1 --engine native --tag extra\n", 1),
-        script + "\nuncalled_lane() {\n    blood_test extra 1 1 --engine native --tag extra\n}\n",
-        script.replace("stress) stress ;;", "stress) stress || true ;;"),
-        script.replace("    engine) ", "    en*) echo skipped ;;\n    engine) "),
-        loop_suite.replace("13 1", "1 1"),
-        loop_suite.replace("guard asan tsan ubsan", "${FULL:-}"),
-        loop_suite.replace(loop_call, "        sanitizer=asan\n" + loop_call),
-        loop_suite.replace(loop_call, "        sanitizer+=x\n" + loop_call),
-        loop_suite.replace(loop_call, '        declare "sanitizer=asan"\n' + loop_call),
-        loop_suite.replace(loop_call, "        printf -vsanitizer asan\n" + loop_call),
-        loop_suite.replace(loop_call, "        continue\n" + loop_call),
-        loop_suite.replace(loop_call, loop_call + "        break\n"),
-        loop_suite.replace(
-            "    for sanitizer in guard asan tsan ubsan; do\n" + loop_call + "    done\n",
-            "    for sanitizer in guard; do\n" + loop_call + "    done\n"
-            "    for sanitizer in asan tsan ubsan; do\n" + loop_call.replace("13 1", "1 1") + "    done\n",
+    for valid in (
+        full_suite.replace("set -euo pipefail", "set -ueo pipefail"),
+        full_suite.replace("13 1 --engine vm", "13 1 \\\n    --engine vm"),
+        full_suite.replace('cat "$report" >&2', 'tail -c 65536 "$report" >&2\n        echo "failed: $name" >&2'),
+        full_suite.replace(".passed == .picked and", ".passed == .picked and .executed == .picked and"),
+        full_suite.replace("cases\"'", "cases, \\(.failed) failures\"'"),
+        full_suite.replace("  sub # don't skip\n",
+                           "  sub\n  blood_test extra 1 256 --engine native --tag extra --seeds 256\n"),
+        full_suite.replace(
+            "  for sanitizer in guard asan tsan ubsan; do\n" + loop_call + "  done\n",
+            "  for sanitizer in guard; do\n" + loop_call + "  done\n"
+            "  for sanitizer in asan tsan ubsan; do\n" + loop_call + "  done\n",
         ),
     ):
-        assert bad_script not in (script, loop_suite)
+        assert valid != full_suite
+        blood_floor(valid)
+
+    for bad_script in (
+        full_suite.replace("set -euo pipefail\n", ""),
+        "jq() {\n  command jq \"$@\" || true\n}\n" + full_suite,
+        full_suite.replace("shift 3\n", "shift 3\n    cases=1\n    set -- --tag generated --fuzz 1\n"),
+        full_suite.replace(".picked >= $minimum and ", ""),
+        full_suite.replace(".passed == .picked and", ".passed == .picked or"),
+        full_suite.replace("ran >= $cases)", "ran >= $cases) and true | true"),
+        full_suite.replace("        return 1\n", ""),
+        full_suite.replace("        return 1\n", "        echo return 1\n"),
+        full_suite.replace('        cat "$report" >&2\n', '        release "$report"\n'),
+        full_suite.replace("  blood build zerolith.kvcheck", "  exit 0\n  blood build zerolith.kvcheck"),
+        full_suite.replace("  sub # don't skip\n", "  return 0\n  sub\n"),
+        full_suite.replace("  sub # don't skip\n", '  "return" 0\n  sub\n'),
+        full_suite.replace("  sub # don't skip\n", "  set +e\n  sub\n"),
+        full_suite.replace("  sub # don't skip\n", "  trap 'echo bye' EXIT\n  sub\n"),
+        full_suite.replace("  sub # don't skip\n", '  if [[ -n "${FULL:-}" ]]; then sub; fi\n'),
+        full_suite.replace("  sub # don't skip\n",
+                           '  if [[ -z "${FULL:-}" ]]; then\n    echo "skipped" # quick\n    return 0\n  fi\n  sub\n'),
+        full_suite.replace("  blood_test vm", '  [[ -n "${FULL:-}" ]] &&\n  blood_test vm'),
+        full_suite.replace("  blood_test fuzz", '  echo "Blood fuzz: skipped" ||\n  blood_test fuzz'),
+        full_suite.replace("  sub # don't skip\n", "  sub >target/sub.log\n"),
+        full_suite.replace("  sub # don't skip\n", "  sub fast\n"),
+        full_suite.replace("  sub # don't skip\n",
+                           "  sub\n  blood_test native 15 1 --engine native --tag extra\n"),
+        full_suite.replace("  sub # don't skip\n",
+                           "  sub\n  blood_test extra 1 1 --engine native --tag bytes --seeds 128\n"
+                           "  blood_test extra 1 1 --engine native --tag generated --seeds 8\n"),
+        full_suite.replace("  sub # don't skip\n",
+                           "  sub\n  blood_test extra_vm 1 1 --engine vm --tag extra\n"),
+        full_suite.replace("--tag faults", "--tag faults -k narrow"),
+        full_suite.replace('case "${1:-all}"',
+                           'uncalled() {\n  blood_test extra 1 1 --engine native --tag extra\n}\ncase "${1:-all}"'),
+        full_suite.replace("--fuzz 10000", "--fuzz 100"),
+        full_suite.replace("--fuzz 10000", "--fuzz 1"),
+        full_suite.replace("native 15 1", "native 1 1"),
+        full_suite.replace("--seeds 256", "--seeds 128"),
+        full_suite.replace('"$sanitizer" 13 1', '"$sanitizer" 1 1'),
+        full_suite.replace("guard asan tsan ubsan", "${FULL:-}"),
+        full_suite.replace(loop_call, '    if [[ "$sanitizer" == tsan ]]; then sanitizer=asan; fi\n' + loop_call),
+        full_suite.replace(loop_call, "    sanitizer+=x\n" + loop_call),
+        full_suite.replace(loop_call, '    declare "sanitizer=asan"\n' + loop_call),
+        full_suite.replace(loop_call, "    printf -vsanitizer asan\n" + loop_call),
+        full_suite.replace(loop_call, '    printf "-v" sanitizer asan\n' + loop_call),
+        full_suite.replace(loop_call, '    if [[ "$sanitizer" == tsan ]]; then continue; fi\n' + loop_call),
+        full_suite.replace(loop_call, "    [[ ${#sanitizer} -gt 4 ]] || continue\n" + loop_call),
+        full_suite.replace(loop_call, "    [[ $# -gt 0 ]] || continue\n" + loop_call),
+        full_suite.replace(loop_call, loop_call + "    break\n"),
+        full_suite.replace(
+            "  for sanitizer in guard asan tsan ubsan; do\n" + loop_call + "  done\n",
+            "  for sanitizer in guard; do\n" + loop_call + "  done\n"
+            "  for sanitizer in asan tsan ubsan; do\n" + loop_call.replace("13 1", "1 1") + "  done\n",
+        ),
+        full_suite.replace("engine) engine_checks; true ;;", "engine) engine_checks || true ;;"),
+        full_suite.replace("  engine) engine_checks; true ;;",
+                           "  en*) true ;;\n  engine) engine_checks; true ;;"),
+    ):
+        assert bad_script != full_suite
         rejected(blood_floor, bad_script)
 
     std_cov = {(m, m): (1, 0, 0) for m in ("vm", "native", "guard", "asan", "tsan", "ubsan")}
@@ -551,6 +624,7 @@ def self_test():
     preserve_blood_catalog(base_cat, [*base_cat, ("extra", std_cov, 1)])
     preserve_blood_catalog([("unit", live_cov, 1)], [("unit", bytes_cov, 8)])
     dup_base = [("shared", std_cov, 1), ("shared", live_cov, 1)]
+    preserve_blood_catalog(dup_base, dup_base)
     preserve_blood_catalog(dup_base, dup_base[::-1])
     preserve_blood_catalog([("shared", bytes_cov, 1), ("shared", std_cov, 8)],
                            [("shared", bytes_cov, 8), ("shared", std_cov, 8)])
@@ -572,11 +646,16 @@ def self_test():
     preserve_operations_tsv(ops, [ops[0], "branches\tbranch_oracle_cases\tdrop fork pin"])
     rejected(preserve_operations_tsv, ops, [ops[0], ops[1].removesuffix(" pin")])
     pre = ["invariant\tsource\twitness\tfault\trequired", "branch_cut\tForkOrder.tla\tw\tf\tr"]
+    preserve_preflight_tsv(pre, [pre[0], "branch_cut\tForkOrder.tla\tw\tf2\tr2"])
     for field in ("w", "ForkOrder.tla", "f"):
         rejected(preserve_preflight_tsv, pre, [pre[0], pre[1].replace("\t" + field, "\t " if field == "f" else "\tx")])
-    pg = Path("tools/postgres").read_text()
-    rejected(postgres_checks, pg, re.sub(r"^python3 -I formal/postgres/.*", "", pg, flags=re.M))
-    rejected(postgres_checks, pg, pg.replace("PostgreSQL suite: transfer.py", "missing"))
+    pg = "python3 -I formal/postgres/plans.py\n" + "".join(
+        f'echo "PostgreSQL suite: {s}"\npython3 -I formal/postgres/{s}\necho "PostgreSQL suite ok: {s}"\n'
+        for s in ("isolation.py", "extended.py", "contention.py", "portals.py", "transfer.py")
+    )
+    postgres_checks(pg, pg.replace('suite: isolation.py"\n', 'suite: isolation.py"\n# comment\n'))
+    rejected(postgres_checks, pg, pg.replace("python3 -I formal/postgres/plans.py\n", ""))
+    rejected(postgres_checks, pg, pg.replace('echo "PostgreSQL suite: transfer.py"\n', ""))
     lean, records = "lean -DwarningAsError=true KeyOrder.lean", "python3 -I records.py"
     rejected(formal_checks, lean + "\n" + records, lean)
     rejected(formal_checks, lean + "\n" + records, records)
@@ -589,11 +668,17 @@ def self_test():
     rejected(corpus, "expected", ["a", "b"], ["a", "c"])
     rejected(corpus, "expected", ["a", "b"], ["a"])
     call = "local\tformal/int4_process.py target/zerolith"
-    for broken in ([], [call.replace("local", "clients")], [call.replace("zerolith", "other")]):
-        rejected(preserve_python_cases_tsv, [call], broken)
-    rejected(preserve_python_cases_tsv, [], [call])
-    preserve_python_cases_tsv([call], [call.replace("int4", "renamed")],
-                              {"formal/int4_process.py": "formal/renamed_process.py"})
+    other = "focused\tformal/postgres/any_process.py target/zerolith"
+    added = "restore\tformal/s3_restore.py target/branchcheck"
+    preserve_python_cases_tsv([call, other], [other, added, "local\tformal/int4_process.py   target/zerolith"])
+    preserve_python_cases_tsv(
+        [call], ["local\tformal/renamed_int4_process.py target/zerolith"],
+        {"formal/int4_process.py": "formal/renamed_int4_process.py"},
+    )
+    for old_rows, broken in (([], [call]), ([call, other], [call]),
+                             ([call], [call.replace("local", "clients")]),
+                             ([call], ["local\tformal/int4_process.py target/other"])):
+        rejected(preserve_python_cases_tsv, old_rows, broken)
 
 
 def baseline_blobs(revision, paths):
