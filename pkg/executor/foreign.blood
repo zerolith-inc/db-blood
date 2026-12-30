@@ -29,6 +29,7 @@ priv struct ReferenceRows {
 priv struct References {
     cascades: Map<str,Cascade> = Map.new(),
     rows: ReferenceRows = .{},
+    deferred_keys: Map<(str, str, bool), Map<Vec<u8>, Set<u64>>> = Map.new(),
     unique: Vec<(str, catalog.Index, bool)> = [],
     immediate: Vec<ParentCheck> = [],
     mode: Option<bool> = .None,
@@ -435,6 +436,7 @@ priv fn parent_change(mut e: transactions.Engine, tx: u64, now: u64, parent: cat
                         e.record_row(tx, logical_record(object, current, id, .Delete, prior.values, [])?.len())?
                         e.stage(tx, .{ key, value: .None })?
                         index_row(mut e, tx, current, indexes, prior, false, mut cascade.bound)?
+                        untrack_deferred_row(current, indexes, prior, false, mut refs, mut cascade.bound)?
                     } else {
                         let changes: Vec<(u64, keys.Value)> = []
                         let same = true
@@ -502,9 +504,77 @@ priv fn check_references(mut e: transactions.Engine, tx: u64, now: u64, mut refs
 // Deferrable unique mappings cannot use an immediate key-to-heap pointer:
 // a multi-row UPDATE can temporarily assign the same key to two tuples.
 // Lock the key at write time and recheck all live entries at trigger time.
-priv fn queue_unique(table: catalog.Table, indexes: [WriteIndex], mut refs: References, temporary: bool = false) {
+priv fn append_pending_references(mut dst: Vec<ReferenceEvent>, move src: Vec<ReferenceEvent>) {
+    for event in move src {
+        let dup = if event is .Unique { table: ev_t, index: ev_idx, temporary: ev_temp } {
+            for prior in dst {
+                if prior is .Unique { table: pt, index: pidx, temporary: ptemp } &&
+                    ptemp == ev_temp && pt == ev_t && pidx.name == ev_idx.name { break true }
+            } else { false }
+        } else { false }
+        if !dup { dst.push(move event) }
+    }
+}
+
+priv fn untrack_deferred_row(table: catalog.Table, indexes: [WriteIndex], old: Record, temporary: bool,
+    mut refs: References, mut bound: StoredExpressions) fails { catalog.Error, Diagnostic } {
+    if refs.deferred_keys.is_empty() { return }
     for item in indexes {
         if !item.index.deferrable { continue }
+        let cache_key = (table.name.clone(), item.index.name.clone(), temporary)
+        if !refs.deferred_keys.contains(cache_key) { continue }
+        let .Some(old_k) = uniqueness_key(table, item, old, mut bound)? else { continue }
+        let by_key = refs.deferred_keys.remove(cache_key.clone()) ?? Map.new()
+        if by_key.remove(old_k.clone()) is .Some(ids) {
+            let _ = ids.remove(old.id)
+            if !ids.is_empty() { by_key.insert(old_k, move ids) }
+        }
+        refs.deferred_keys.insert(cache_key, move by_key)
+    }
+}
+
+priv fn queue_unique(mut e: transactions.Engine, tx: u64, table: catalog.Table, indexes: [WriteIndex],
+    row: Record, old: Option<Record>, mut refs: References, mut bound: StoredExpressions, temporary: bool = false)
+    fails { Diagnostic, catalog.Error, transactions.Error, branches.Error } {
+    for item in indexes {
+        if !item.index.deferrable { continue }
+        if old is .Some(prev) &&
+            key_values(prev.values, item.index.column, item.index.tail) == key_values(row.values, item.index.column, item.index.tail) &&
+            index_member(table, item.index, prev, mut bound)? == index_member(table, item.index, row, mut bound)? {
+            continue
+        }
+        let .Some(ukey) = uniqueness_key(table, item, row, mut bound)? else {
+            if old is .Some(prev) { untrack_deferred_row(table, [item.clone()], prev, temporary, mut refs, mut bound)? }
+            continue
+        }
+        let cache_key = (table.name.clone(), item.index.name.clone(), temporary)
+        let by_key: Map<Vec<u8>, Set<u64>> = if refs.deferred_keys.remove(cache_key.clone()) is .Some(existing_map) {
+            if old is .Some(prev) && uniqueness_key(table, item, prev, mut bound)? is .Some(old_k) {
+                if existing_map.remove(old_k.clone()) is .Some(old_ids) {
+                    let _ = old_ids.remove(prev.id)
+                    if !old_ids.is_empty() { existing_map.insert(old_k, move old_ids) }
+                }
+            }
+            let cur_ids = existing_map.remove(ukey.clone()) ?? Set.new()
+            cur_ids.insert(row.id)
+            existing_map.insert(ukey.clone(), move cur_ids)
+            move existing_map
+        } else {
+            let loaded: Map<Vec<u8>, Set<u64>> = Map.new()
+            let group = catalog.heap_group(table.name)?
+            for entry in e.reference_rows(tx, group.lower, group.upper)? {
+                let .Some(bytes) = entry.value else { continue }
+                let existing = Record { id: catalog.locator(entry.key)?, values: catalog.decode_row(table, bytes)? }
+                let .Some(k) = uniqueness_key(table, item, existing, mut bound)? else { continue }
+                let ids = loaded.remove(k.clone()) ?? Set.new()
+                ids.insert(existing.id)
+                loaded.insert(move k, move ids)
+            }
+            move loaded
+        }
+        let conflicted = by_key.get_view(ukey) is .Some(ids) && ids.len() > 1
+        refs.deferred_keys.insert(cache_key, move by_key)
+        if !conflicted { continue }
         if refs.mode ?? item.index.deferred {
             let exists = for event in refs.pending {
                 if event is .Unique { table: ev_table, index, temporary: ev_temp } &&
@@ -533,11 +603,15 @@ priv fn check_unique(mut e: transactions.Engine, tx: u64, owner: str, index: cat
             let row = Record { id: catalog.locator(entry.key)?, values: catalog.decode_row(table,bytes)? }
             if uniqueness_key(table,item,row, mut bound)? is .Some(key) && !seen.insert(key) {
                 let (schema, name) = relation_parts(owner)
+                let err_schema = if temporary {
+                    let .Some(ns) = temporary_namespace(mut e, tx)? else { fail catalog.Error.Corrupt }
+                    "pg_temp_$ns"
+                } else { schema }
                 let names: Vec<str> = [table.columns[index.column].name.clone()]
                 for pos in index.tail { names.push(table.columns[pos].name.clone()) }
                 let values = key_values(row.values,index.column,index.tail)
                 let detail = "Key (${std.text.join(names, ", ")})=(${foreign_values(values)}) already exists."
-                fail Diagnostic { code: "23505", schema: if temporary { "pg_temp" } else { schema }, table: name, constraint: local_name(index.name), detail }
+                fail Diagnostic { code: "23505", schema: err_schema, table: name, constraint: local_name(index.name), detail }
             }
         }
     } catch {
